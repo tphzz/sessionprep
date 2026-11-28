@@ -390,3 +390,71 @@ def test_slot_a_auto_insert_avid_trim_and_always_activates_non_zero():
     assert s2.tracks[4].slot_a_trim.is_active is True
     assert s2.tracks[4].slot_a_trim.is_bypassed is False
     assert s2.tracks[4].slot_a_trim.gain_db == pytest.approx(-7.0, abs=0.1)
+
+
+@pytest.mark.parametrize(
+    ("pref", "expected_pid", "expected_name", "target_db", "expected_db"),
+    [
+        ("auto", "trim", "Trim", -3.5, -3.5),
+        ("trim", "trim", "Trim", -5.2, -5.2),
+        ("trackcontrol", "trackcontrol", "TrackControl", 12.0, 12.0),
+        ("protility", "protility", "Protility", 19.5, 19.5),
+    ],
+)
+def test_donorless_slot_a_trim_synthesis_mono_and_stereo_roundtrip(
+    pref: str, expected_pid: str, expected_name: str, target_db: float, expected_db: float,
+):
+    # Blank console with ZERO Slot A donors and Mono track[1] + Stereo track[4]
+    empty = {i: _wrap_slots([_slot_2625_empty()]) for i in range(6)}
+    raw = _build_plugin_trim_ptx(slot_overrides=empty, k1_mono=True)
+    # Strip all 0x1017 entries from 0x1018 to exercise true cold-start plugin registration!
+    dec, xd = decrypt_ptx(raw)
+    c1018 = next(c for c in iter_top_chunks(dec) if c.tag == 0x1018)
+    empty_1018 = _zchunk(0x1018, struct.pack("<I", 0), ver=1)
+    from sessionpreplib.ptx.codec import shift_index_0002
+
+    buf = bytearray(dec)
+    delta = len(empty_1018) - len(c1018.raw)
+    buf[c1018.offset : c1018.offset + len(c1018.raw)] = empty_1018
+    shift_index_0002(buf, c1018.offset + len(c1018.raw), delta)
+    raw_blank = encrypt_ptx(bytes(buf), xd)
+
+    s0 = PtxSession.from_bytes(raw_blank)
+    assert s0.plugins == []
+    mono_name = next(t.name for t in s0.tracks if t.format == "Mono")
+    stereo_name = next(t.name for t in s0.tracks if t.format == "Stereo")
+
+    patched, meta = patch_slot_a_trim_gains(
+        raw_blank,
+        {mono_name: target_db, stereo_name: target_db},
+        preferred_plugin_id=pref,
+        allow_donorless_synthesis=True,
+    )
+    validate_index_0002(decrypt_ptx(patched)[0])
+    assert meta[mono_name]["synthesized"] is True and meta[mono_name]["plugin"] == expected_name
+    assert meta[stereo_name]["synthesized"] is True and meta[stereo_name]["plugin"] == expected_name
+
+    s1 = PtxSession.from_bytes(patched)
+    for tname in (mono_name, stereo_name):
+        trim = s1.track_by_name(tname).slot_a_trim  # type: ignore[union-attr]
+        assert trim is not None
+        assert trim.plugin_id == expected_pid
+        assert trim.is_active is True and trim.is_bypassed is False
+        assert trim.is_clean_donor is True
+        assert trim.gain_db == pytest.approx(expected_db, abs=0.1)
+
+
+def test_preferred_plugin_id_selects_matching_donor_over_more_common_donor():
+    # Two TrackControl donors + one Protility donor -> explicit 'protility' must pick Protility!
+    wrappers = {
+        0: _wrap_slots([_slot_2616(0, _build_1038_trackcontrol(b"RTST", 0.0))]),
+        1: _wrap_slots([_slot_2616(0, _build_1038_trackcontrol(b"RTST", 0.0))]),
+        2: _wrap_slots([_slot_2616(3, _build_1038_protility(b"jccc", 0.0))]),
+        4: _wrap_slots([_slot_2625_empty()]),
+    }
+    raw = _build_plugin_trim_ptx(slot_overrides=wrappers)
+    s = PtxSession.from_bytes(raw)
+    patched, meta = patch_slot_a_trim_gains(raw, {s.tracks[4].name: -4.5}, preferred_plugin_id="protility")
+    assert meta[s.tracks[4].name]["plugin"] == "Protility"
+    assert meta[s.tracks[4].name].get("synthesized") is None
+    assert PtxSession.from_bytes(patched).tracks[4].slot_a_trim.plugin_id == "protility"

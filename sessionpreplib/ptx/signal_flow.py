@@ -19,10 +19,13 @@ from ..signal_flow import (
     build_signal_flow,
     pan_gains,
 )
+from ..signal_flow.trim_codecs import select_preferred_trim_donor
+from .aax_catalog import AaxTrimAvailability
 from .models import PtxTrack, SlotATrimInfo
 from .parser import PtxSession
 from .plugin_trim import avid_trim_db_to_step, avid_trim_step_to_db
 from .queries import vcas_for_track
+from .writer_plugins import synthetic_trim_info_and_1017
 
 __all__ = [
     "LeafAudioInput",
@@ -67,7 +70,41 @@ def _adapt_slot_a_trim(trim: SlotATrimInfo | None) -> TrimPluginInfo | None:
     )
 
 
-def ptx_to_mixer_session(ptx: PtxSession) -> MixerSession:
+def _resolve_ptx_donor_trims_by_format(
+    tracks: list[MixerTrack],
+    *,
+    preferred_trim_plugin: str,
+    allow_donorless_synthesis: bool,
+    aax_availability: AaxTrimAvailability | None,
+) -> dict[str, TrimPluginInfo] | None:
+    pref = (preferred_trim_plugin or "auto").strip().lower()
+    if pref == "auto" and not allow_donorless_synthesis:
+        return None
+    by_fmt: dict[str, TrimPluginInfo] = {}
+    for fmt in ("Mono", "Stereo"):
+        donor = select_preferred_trim_donor(tracks, fmt, preferred_plugin_id=pref)
+        if donor is not None and donor.slot_a_trim is not None:
+            by_fmt[fmt] = donor.slot_a_trim
+            continue
+        if not allow_donorless_synthesis:
+            continue
+        synth_pid = "trim" if pref == "auto" else pref
+        if aax_availability is not None and not aax_availability.is_available(synth_pid):
+            continue
+        info, _ = synthetic_trim_info_and_1017(synth_pid, fmt)
+        adapted = _adapt_slot_a_trim(info)
+        if adapted is not None:
+            by_fmt[fmt] = adapted
+    return by_fmt
+
+
+def ptx_to_mixer_session(
+    ptx: PtxSession,
+    *,
+    preferred_trim_plugin: str = "auto",
+    allow_donorless_synthesis: bool = False,
+    aax_availability: AaxTrimAvailability | None = None,
+) -> MixerSession:
     """Adapt a parsed Pro Tools :class:`PtxSession` into a DAW-agnostic :class:`MixerSession`."""
     tracks: list[MixerTrack] = []
     for trk in ptx.tracks:
@@ -113,7 +150,17 @@ def ptx_to_mixer_session(ptx: PtxSession) -> MixerSession:
                 slot_a_trim=_adapt_slot_a_trim(trk.slot_a_trim),
             )
         )
-    return MixerSession(sample_rate=ptx.info.sample_rate or 0, tracks=tuple(tracks))
+    donor_by_fmt = _resolve_ptx_donor_trims_by_format(
+        tracks,
+        preferred_trim_plugin=preferred_trim_plugin,
+        allow_donorless_synthesis=allow_donorless_synthesis,
+        aax_availability=aax_availability,
+    )
+    return MixerSession(
+        sample_rate=ptx.info.sample_rate or 0,
+        tracks=tuple(tracks),
+        donor_trim_by_format=donor_by_fmt,
+    )
 
 
 def build_annotated_signal_flow(
@@ -125,15 +172,24 @@ def build_annotated_signal_flow(
     attenuate_only: bool = False,
     include_sends: bool = False,
     strict_slot_a: bool = True,
+    allow_missing_donor: bool = False,
     allow_leaf_convergence: bool = False,
     leaf_loader: Callable[[str], LeafAudioInput | None] | None = None,
     leaf_gains: Mapping[str, tuple[float, ...]] | None = None,
     bus_fader_overrides: Mapping[str, float] | None = None,
+    preferred_trim_plugin: str = "auto",
+    allow_donorless_synthesis: bool = False,
+    aax_availability: AaxTrimAvailability | None = None,
     progress_cb: Callable[[int, int, str], None] | None = None,
     cancel_cb: Callable[[], bool] | None = None,
 ) -> SignalFlowGraph:
     """Reconstruct the Pro Tools signal-flow DAG, sum audio in float64, and stage bus faders."""
-    mixer = ptx_to_mixer_session(ptx)
+    mixer = ptx_to_mixer_session(
+        ptx,
+        preferred_trim_plugin=preferred_trim_plugin,
+        allow_donorless_synthesis=allow_donorless_synthesis,
+        aax_availability=aax_availability,
+    )
     cfg = dict(config or {})
     pan_law_db = float(cfg.get("protools_pan_law_db", -3.0))
     return build_signal_flow(
@@ -146,6 +202,7 @@ def build_annotated_signal_flow(
         attenuate_only=attenuate_only,
         include_sends=include_sends,
         strict_slot_a=strict_slot_a,
+        allow_missing_donor=allow_missing_donor,
         allow_leaf_convergence=allow_leaf_convergence,
         leaf_loader=leaf_loader,
         leaf_gains=leaf_gains,

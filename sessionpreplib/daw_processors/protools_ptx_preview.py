@@ -13,6 +13,7 @@ import soundfile as sf
 
 from ..models import SessionContext, TrackContext
 from ..ptx import (
+    AaxTrimAvailability,
     LeafAudioInput,
     PtxGroup,
     PtxSession,
@@ -31,6 +32,7 @@ from .protools_ptx import (
     plan_empty_folders_and_vcas,
     plan_folder_groups_and_vcas,
     resolve_protools_track_staging,
+    resolve_protools_trim_availability,
 )
 
 
@@ -345,6 +347,7 @@ def preview_protools_signal_flow(
     *,
     auto_route: bool = True,
     gain_mode: str = GAIN_MODE_CLIP_AND_FADER,
+    trim_plugin: str = "auto",
     auto_group_folders: bool = True,
     link_template_vcas: bool = True,
     group_type: str = "Mix/Edit",
@@ -352,12 +355,16 @@ def preview_protools_signal_flow(
     pan_law_db: float = -3.0,
     remove_unused_aux_tracks: bool = True,
     bus_fader_overrides: Mapping[str, float] | None = None,
+    aax_availability: AaxTrimAvailability | None = None,
     progress_cb: Callable[[int, int, str], None] | None = None,
     cancel_cb: Callable[[], bool] | None = None,
 ) -> SignalFlowGraph:
     """Compute an offline annotated Pro Tools signal-flow preview directly from a ``.ptxt`` template."""
     ptx = PtxSession.from_file(ptxt_path)
     log_ptx_audit_caveats(ptx.audit(), str(ptxt_path))
+    resolved_trim, allow_synth, avail, _trim_warn = resolve_protools_trim_availability(
+        trim_plugin, aax_availability=aax_availability,
+    )
     excluded: dict[str, str] = {}
     leaf_entries, leaf_gains = _inject_virtual_leaves(
         ptx, session, assignments, folders,
@@ -379,6 +386,9 @@ def preview_protools_signal_flow(
         leaf_loader=lambda name: _load_preview_leaf(name, leaf_entries, excluded),
         leaf_gains=leaf_gains,
         bus_fader_overrides=bus_fader_overrides,
+        preferred_trim_plugin=resolved_trim,
+        allow_donorless_synthesis=allow_synth,
+        aax_availability=avail,
         progress_cb=progress_cb,
         cancel_cb=cancel_cb,
     )

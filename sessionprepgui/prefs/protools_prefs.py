@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import os
 import platform
 from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QColor
+from PySide6.QtGui import QColor, QStandardItemModel
 from PySide6.QtWidgets import (
     QComboBox,
     QFileDialog,
@@ -24,6 +25,8 @@ from PySide6.QtWidgets import (
 )
 
 from sessionpreplib.daw_processors.protools import default_protools_templates_dir
+from sessionpreplib.daw_processors.protools_ptx import PROTOOLS_TRIM_PLUGIN_LABELS
+from sessionpreplib.ptx import AaxTrimAvailability, probe_supported_trim_plugins
 
 from ..theme import COLORS
 from .param_form import PathPicker
@@ -418,3 +421,146 @@ def install_protools_mode_wiring(
     if isinstance(mode_combo, QComboBox):
         mode_combo.currentIndexChanged.connect(lambda _idx: apply_mode())
     apply_mode()
+
+
+_NO_CACHE_TOOLTIP_NOTE = (
+    "Local Pro Tools AAX plugin cache not found on this machine; "
+    "all supported gain plugins remain selectable."
+)
+_TRIM_WARNING_COMBO_STYLE = (
+    f"QComboBox {{ border: 1px solid {COLORS['attention']}; color: {COLORS['attention']}; }} "
+    f"QComboBox:focus {{ border: 2px solid {COLORS['information']}; color: {COLORS['attention']}; }}"
+)
+_TRIM_WARNING_BANNER_STYLE = (
+    "QWidget#protoolsTrimWarningBanner { background-color: #2a251b; "
+    f"border: 1px solid #4a3f29; border-left: 3px solid {COLORS['attention']}; border-radius: 3px; }}"
+)
+
+
+def _build_trim_warning_banner() -> tuple[QWidget, QLabel]:
+    banner = QWidget()
+    banner.setObjectName("protoolsTrimWarningBanner")
+    banner.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+    banner.setStyleSheet(_TRIM_WARNING_BANNER_STYLE)
+    b_lay = QHBoxLayout(banner)
+    b_lay.setContentsMargins(10, 6, 10, 6)
+    label = QLabel("")
+    label.setWordWrap(True)
+    label.setStyleSheet("border: none; background: transparent; color: #f0c060; font-size: 9pt;")
+    b_lay.addWidget(label, 1)
+    banner.setVisible(False)
+    return banner, label
+
+
+def _find_param_row_layout(page: QWidget, target: QWidget) -> QVBoxLayout | None:
+    outer = page.layout()
+    if not isinstance(outer, QVBoxLayout):
+        return None
+    companions: tuple[QWidget, ...] = tuple(getattr(target, "_param_row_widgets", ()))
+    sub_label = companions[1] if len(companions) >= 2 else None
+    for i in range(outer.count()):
+        item = outer.itemAt(i)
+        sub_lay = item.layout() if item is not None else None
+        if not isinstance(sub_lay, QVBoxLayout):
+            continue
+        if sub_label is not None and sub_lay.indexOf(sub_label) >= 0:
+            return sub_lay
+    return None
+
+
+def _apply_aax_trim_combo_items(
+    combo: QComboBox,
+    avail: AaxTrimAvailability,
+    base_labels: dict[str, str],
+) -> None:
+    model = combo.model()
+    std_model = model if isinstance(model, QStandardItemModel) else None
+    for idx in range(combo.count()):
+        pid = str(combo.itemData(idx) or "auto").strip().lower()
+        base = base_labels.get(pid, combo.itemText(idx))
+        item = std_model.item(idx) if std_model is not None else None
+        if not avail.cache_available or avail.is_available(pid):
+            combo.setItemText(idx, base)
+            if item is not None:
+                item.setFlags(item.flags() | Qt.ItemFlag.ItemIsEnabled)
+                if avail.cache_available and pid == "trim":
+                    item.setToolTip("Avid Trim ships with Pro Tools and is always available.")
+                elif avail.cache_available and pid in ("trackcontrol", "protility"):
+                    item.setToolTip(f"{base} verified in local Pro Tools AAX plugin cache.")
+                else:
+                    item.setToolTip("")
+        else:
+            combo.setItemText(idx, f"{base} (not installed)")
+            if item is not None:
+                item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEnabled)
+                item.setToolTip(f"{base} was not found in the local Pro Tools AAX plugin cache.")
+
+
+def _install_no_cache_tooltip_hook(combo: QComboBox) -> None:
+    orig_set_ref = getattr(combo, "_set_param_reference", None)
+
+    def _append_no_cache_tip() -> None:
+        tip = combo.toolTip()
+        if _NO_CACHE_TOOLTIP_NOTE not in tip:
+            sep = "<br/><br/>" if tip else ""
+            combo.setToolTip(f"{tip}{sep}<i>{_NO_CACHE_TOOLTIP_NOTE}</i>")
+
+    if callable(orig_set_ref):
+        def _wrapped_set_ref(*args: Any, **kwargs: Any) -> None:
+            orig_set_ref(*args, **kwargs)
+            _append_no_cache_tip()
+
+        combo._set_param_reference = _wrapped_set_ref  # type: ignore[attr-defined]
+    _append_no_cache_tip()
+
+
+def install_protools_trim_plugin_wiring(
+    page: QWidget,
+    widgets: list[tuple[str, QWidget]],
+    *,
+    availability: AaxTrimAvailability | None = None,
+) -> Callable[[], None]:
+    """Bind AAX cache cross-validation gating and inline recovery banner to ``protools_trim_plugin``."""
+    combo = dict(widgets).get("protools_trim_plugin")
+    if not isinstance(combo, QComboBox):
+        return lambda: None
+    avail = availability if availability is not None else probe_supported_trim_plugins()
+    base_labels = {
+        str(combo.itemData(i) or "auto").strip().lower(): (
+            PROTOOLS_TRIM_PLUGIN_LABELS.get(str(combo.itemData(i) or "auto").strip().lower())
+            or combo.itemText(i)
+        )
+        for i in range(combo.count())
+    }
+    _apply_aax_trim_combo_items(combo, avail, base_labels)
+    if not avail.cache_available:
+        _install_no_cache_tooltip_hook(combo)
+
+    banner, banner_label = _build_trim_warning_banner()
+    row_layout = _find_param_row_layout(page, combo)
+    page_layout = page.layout()
+    if row_layout is not None:
+        row_layout.addWidget(banner)
+    elif isinstance(page_layout, QVBoxLayout):
+        page_layout.addWidget(banner)
+
+    def sync_warning() -> None:
+        pid = str(combo.currentData() or "auto").strip().lower()
+        if avail.cache_available and not avail.is_available(pid):
+            base = base_labels.get(pid, pid)
+            banner_label.setText(
+                f"\u26a0 {base} was not found in the local Pro Tools AAX plugin cache. "
+                "Your saved setting is preserved; donor-free Slot A auto-insertion will be skipped "
+                "unless the template provides a donor. Choose an installed plugin or click Reset to revert."
+            )
+            banner.setVisible(True)
+            combo.setStyleSheet(_TRIM_WARNING_COMBO_STYLE)
+        else:
+            banner.setVisible(False)
+            combo.setStyleSheet("")
+
+    combo._trim_warning_banner = banner  # type: ignore[attr-defined]
+    combo._aax_trim_availability = avail  # type: ignore[attr-defined]
+    combo.currentIndexChanged.connect(lambda _idx: sync_warning())
+    sync_warning()
+    return sync_warning

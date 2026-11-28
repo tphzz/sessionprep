@@ -367,9 +367,15 @@ def inspect_vst3_slot1_trim(
     )
 
 
-def has_calibrated_vst3_trim_donor(donors: Iterable[Vst3TrimDonor]) -> bool:
+def has_calibrated_vst3_trim_donor(
+    donors: Iterable[Vst3TrimDonor],
+    *,
+    preferred_plugin_id: str = "auto",
+) -> bool:
     """Return True when at least one verified clean, calibrated VST3 Trim donor exists."""
-    return select_vst3_trim_donor(donors, "Stereo", require_calibrated=True) is not None
+    return select_vst3_trim_donor(
+        donors, "Stereo", require_calibrated=True, preferred_plugin_id=preferred_plugin_id,
+    ) is not None
 
 
 def select_vst3_trim_donor(
@@ -377,17 +383,22 @@ def select_vst3_trim_donor(
     track_format: str,
     *,
     require_calibrated: bool = False,
+    preferred_plugin_id: str = "auto",
 ) -> Vst3TrimDonor | None:
     """Select the cleanest VST3 Trim donor, preferring *track_format* then channel-agnostic fallback.
 
+    When *preferred_plugin_id* is not ``'auto'``, strictly restricts candidates to that plugin ID.
     When *require_calibrated* is ``True``, only verified clean calibrated donors are eligible.
     When ``False`` (Phase 1 unity insert), verified clean donors are preferred and uncalibrated
     valid-state template donors serve as a fallback (dirty calibrated donors remain excluded).
     """
+    pref = (preferred_plugin_id or "auto").strip().lower()
     all_donors = list(donors)
     eligible = [
         d for d in all_donors
-        if d.device_id and d.has_valid_state and (
+        if d.device_id and d.has_valid_state
+        and (pref == "auto" or d.plugin_id == pref)
+        and (
             (d.is_calibrated and d.trim_info.is_clean_donor)
             if require_calibrated
             else (d.trim_info.is_clean_donor if d.is_calibrated else True)

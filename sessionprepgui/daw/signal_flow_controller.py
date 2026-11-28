@@ -140,6 +140,7 @@ class SignalFlowWorker(QThread):
                 self._folders,
                 gain_mode=str(self._options.get("gain_mode", GAIN_MODE_TRIM_AND_FADER)),
                 insert_track_trim=bool(self._options.get("insert_track_trim", True)),
+                trim_plugin=str(self._options.get("trim_plugin", "auto") or "auto"),
                 apply_trim_gain=bool(self._options.get("apply_trim_gain", False)),
                 stage_bus_faders=bool(self._options.get("stage_bus_faders", True)),
                 pan_law_db=float(self._options.get("pan_law_db", -3.0)),
@@ -155,6 +156,7 @@ class SignalFlowWorker(QThread):
             self._folders,
             auto_route=bool(self._options.get("auto_route", True)),
             gain_mode=str(self._options.get("gain_mode", GAIN_MODE_CLIP_AND_FADER)),
+            trim_plugin=str(self._options.get("trim_plugin", "auto") or "auto"),
             auto_group_folders=bool(self._options.get("auto_group_folders", True)),
             link_template_vcas=bool(self._options.get("link_template_vcas", True)),
             group_type=str(self._options.get("group_type", "Mix/Edit")),
@@ -203,7 +205,7 @@ class SignalFlowController(QObject):
         self._get_dp_options = get_dp_options
 
         self._worker: SignalFlowWorker | None = None
-        self._topology_cache: dict[tuple[str, float], TemplateTopologySummary | DawProjectTopologySummary] = {}
+        self._topology_cache: dict[tuple[str, float, str], TemplateTopologySummary | DawProjectTopologySummary] = {}
         self._current_topology: TemplateTopologySummary | DawProjectTopologySummary | None = None
         self._stale_ids: set[str] = set()
         self._cancelled_ids: set[str] = set()
@@ -283,6 +285,7 @@ class SignalFlowController(QObject):
             return {
                 "gain_mode": GAIN_MODE_TRIM_AND_FADER,
                 "insert_track_trim": True,
+                "trim_plugin": "auto",
                 "apply_trim_gain": False,
                 "stage_bus_faders": True,
                 "pan_law_db": -3.0,
@@ -334,10 +337,12 @@ class SignalFlowController(QObject):
             self._current_topology = None
             return None
         try:
-            key = (str(tpl_path), tpl_path.stat().st_mtime)
+            flat = self._state.flat_config()
+            dp_trim = str(flat.get("dawproject_trim_plugin", "auto") or "auto") if isinstance(dp, DawProjectDawProcessor) else ""
+            key = (str(tpl_path), tpl_path.stat().st_mtime, dp_trim)
             if key not in self._topology_cache:
                 if isinstance(dp, DawProjectDawProcessor):
-                    self._topology_cache[key] = inspect_dawproject_template_topology(tpl_path)
+                    self._topology_cache[key] = inspect_dawproject_template_topology(tpl_path, trim_plugin=dp_trim)
                 else:
                     self._topology_cache[key] = inspect_protools_template_topology(tpl_path)
             self._current_topology = self._topology_cache[key]

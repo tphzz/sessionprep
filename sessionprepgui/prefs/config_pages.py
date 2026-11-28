@@ -37,7 +37,12 @@ from .param_form import (
     _read_widget,
     _set_widget_value,
 )
-from .protools_prefs import ProToolsTemplatesWidget, install_protools_mode_wiring
+from .protools_prefs import (
+    ProToolsTemplatesWidget,
+    _set_param_row_enabled,
+    install_protools_mode_wiring,
+    install_protools_trim_plugin_wiring,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -579,6 +584,30 @@ def _register_processor_pages(tree, build_page, register_page, repair_params) ->
     register_page(repair_item, repairs, "processors.corrective")
 
 
+def install_dawproject_trim_wiring(widgets: list[tuple[str, QWidget]]) -> Callable[[], None]:
+    """Disable ``dawproject_trim_plugin`` only when both Slot 1 Trim checkboxes are unchecked."""
+    by_key = dict(widgets)
+    trim_combo = by_key.get("dawproject_trim_plugin")
+    insert_cb = by_key.get("dawproject_insert_track_trim")
+    apply_cb = by_key.get("dawproject_apply_trim_gain")
+    if trim_combo is None:
+        return lambda: None
+
+    def apply_state() -> None:
+        enabled = bool(
+            (isinstance(insert_cb, QCheckBox) and insert_cb.isChecked())
+            or (isinstance(apply_cb, QCheckBox) and apply_cb.isChecked())
+        )
+        _set_param_row_enabled(trim_combo, enabled)
+
+    if isinstance(insert_cb, QCheckBox):
+        insert_cb.toggled.connect(lambda _checked: apply_state())
+    if isinstance(apply_cb, QCheckBox):
+        apply_cb.toggled.connect(lambda _checked: apply_state())
+    apply_state()
+    return apply_state
+
+
 def _register_daw_pages(
     tree,
     preset: dict[str, Any],
@@ -609,11 +638,13 @@ def _register_daw_pages(
             tpl_widget.set_templates(dp_sections.get(dp.id, {}).get("dawproject_templates", []))
             daw_custom_widgets["dawproject"] = tpl_widget
             pg.layout().insertWidget(pg.layout().count() - 1, tpl_widget)
+            install_dawproject_trim_wiring(widgets_dict.get(section_key, []))
         elif dp.id == "protools":
             pt_widget = ProToolsTemplatesWidget()
             pt_widget.set_templates(dp_sections.get(dp.id, {}).get("protools_templates", []))
             daw_custom_widgets["protools"] = pt_widget
             install_protools_mode_wiring(pg, widgets_dict.get(section_key, []), pt_widget)
+            install_protools_trim_plugin_wiring(pg, widgets_dict.get(section_key, []))
         register_page(child, pg, section_key)
     return daw_custom_widgets
 

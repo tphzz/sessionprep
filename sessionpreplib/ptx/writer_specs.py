@@ -177,6 +177,8 @@ class OfflinePtxWriteRequest:
     delete_track_names: tuple[str, ...] = ()
     clip_gains_db: Mapping[str, float] = field(default_factory=lambda: _EMPTY_MAP)
     slot_a_trims_db: Mapping[str, float] = field(default_factory=lambda: _EMPTY_MAP)
+    slot_a_trim_plugin: str = "auto"
+    allow_donorless_trim_synthesis: bool = False
     track_volumes_db: Mapping[str, float] = field(default_factory=lambda: _EMPTY_MAP)
     track_states: Mapping[str, PtxTrackStatePatch | Mapping[str, Any]] = field(default_factory=lambda: _EMPTY_STATE_MAP)
     markers: tuple[OfflineMarkerRequest, ...] = ()

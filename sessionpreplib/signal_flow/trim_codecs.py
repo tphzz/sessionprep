@@ -242,14 +242,23 @@ def patch_protility_vc2_xml(xml_bytes: bytes, gain_db: float) -> bytes:
     return new_xml_str.encode("utf-8") + (b"\x00" if had_nul else b"")
 
 
-def select_preferred_trim_donor(tracks: Iterable[Any], track_format: str) -> Any | None:
-    """Return the cleanest verified donor track for the most-used Slot A Trim matching *track_format*."""
+def select_preferred_trim_donor(
+    tracks: Iterable[Any],
+    track_format: str,
+    *,
+    preferred_plugin_id: str = "auto",
+) -> Any | None:
+    """Return the cleanest verified donor track for the preferred Slot A Trim matching *track_format*."""
     if track_format not in ("Mono", "Stereo"):
         return None
+    pref = (preferred_plugin_id or "auto").strip().lower()
     track_list = list(tracks)
     clean_candidates = [
         trk for trk in track_list
-        if trk.slot_a_trim is not None and trk.slot_a_trim.is_clean_donor and trk.format == track_format
+        if trk.slot_a_trim is not None
+        and trk.slot_a_trim.is_clean_donor
+        and trk.format == track_format
+        and (pref == "auto" or trk.slot_a_trim.plugin_id == pref)
     ]
     if not clean_candidates:
         return None

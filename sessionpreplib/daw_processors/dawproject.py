@@ -27,6 +27,7 @@ from .dawproject_signal_flow import (
     dawproject_config_params,
     dawproject_host_limits,
     dawproject_xml_to_mixer_session,
+    normalize_dawproject_trim_plugin,
     patch_dawproject_channel_volumes_xml,
     prune_orphaned_submix_channels_xml,
     resolve_dawproject_track_staging,
@@ -315,12 +316,14 @@ def _insert_leaf_vst3_trims(
     donors: tuple[Any, ...],
     *,
     apply_trim_gain: bool,
+    trim_plugin: str = "auto",
     next_id: Any,
     used_members: set[str],
     state_counter: list[int],
     extra_blobs: dict[str, bytes],
 ) -> dict[str, TrackStagingPlan]:
     """Insert Slot 1 VST3 trims onto leaf audio tracks; fail-closed leaf faders if gain patch fails."""
+    pref = normalize_dawproject_trim_plugin(trim_plugin)
     plan_overrides: dict[str, TrackStagingPlan] = {}
     reset_vols: dict[str, float] = {}
     for _tname, trk_el, _tc, plan, fmt in leaf_xml_records:
@@ -329,7 +332,11 @@ def _insert_leaf_vst3_trims(
             continue
         cid = (ch_el.get("id") or "").strip()
         need_gain = apply_trim_gain and abs(plan.trim_gain_db) >= 0.05
-        donor = select_vst3_trim_donor(donors, fmt, require_calibrated=need_gain) if donors else None
+        donor = (
+            select_vst3_trim_donor(donors, fmt, require_calibrated=need_gain, preferred_plugin_id=pref)
+            if donors
+            else None
+        )
         gain_applied = False
         if donor is not None:
             meta = insert_vst3_trim_slot1_xml(
@@ -359,12 +366,14 @@ def _patch_graph_bus_trims(
     mmap: Any,
     read_member: Any,
     *,
+    trim_plugin: str = "auto",
     next_id: Any,
     used_members: set[str],
     state_counter: list[int],
     extra_blobs: dict[str, bytes],
 ) -> set[str]:
     """Patch or auto-insert calibrated Slot 1 VST3 trims on staged busses; return failed channel IDs."""
+    pref = normalize_dawproject_trim_plugin(trim_plugin)
     rec_trims = graph.recommended_slot_a_trims()
     if not rec_trims:
         return set()
@@ -379,9 +388,9 @@ def _patch_graph_bus_trims(
                 failed_cids.add(cid)
             continue
         if node.slot_a_trim_auto_insert:
-            donor = select_vst3_trim_donor(mmap.donors, node.format, require_calibrated=True)
+            donor = select_vst3_trim_donor(mmap.donors, node.format, require_calibrated=True, preferred_plugin_id=pref)
             if donor is None:
-                log.warning("No calibrated VST3 donor to auto-insert Slot 1 Trim on bus %r.", bus_name)
+                log.warning("No calibrated VST3 donor (%s) to auto-insert Slot 1 Trim on bus %r.", pref, bus_name)
                 failed_cids.add(cid)
                 continue
             meta = insert_vst3_trim_slot1_xml(
@@ -455,6 +464,7 @@ def _apply_signal_flow_and_trims(
     *,
     gain_mode: str,
     insert_track_trim: bool,
+    trim_plugin: str = "auto",
     apply_trim_gain: bool,
     stage_bus_faders: bool,
     pan_law_db: float,
@@ -466,6 +476,7 @@ def _apply_signal_flow_and_trims(
     """Insert Slot 1 VST3 trims on leaves/busses, run signal-flow DAG, and patch staged channel volumes."""
     if not leaf_xml_records:
         return None
+    pref = normalize_dawproject_trim_plugin(trim_plugin)
     names_lc = {m.replace("\\", "/").lower(): m for m in source.namelist()}
 
     def _read_member(rel: str) -> bytes | None:
@@ -474,17 +485,26 @@ def _apply_signal_flow_and_trims(
 
     next_id = _next_xml_id_factory(root)
     state_counter = [0]
-    mmap = dawproject_xml_to_mixer_session(root, _read_member, apply_trim_gain=apply_trim_gain)
+    mmap = dawproject_xml_to_mixer_session(
+        root, _read_member, apply_trim_gain=apply_trim_gain, preferred_trim_plugin=pref,
+    )
+    if pref != "auto" and (insert_track_trim or apply_trim_gain):
+        if not any(d.trim_info.plugin_id == pref for d in mmap.donors):
+            log.warning(
+                "Requested DAWproject VST3 gain insert %r not found as a valid donor in template; "
+                "skipping Slot 1 trim auto-insertion.",
+                pref,
+            )
     plan_overrides = (
         _insert_leaf_vst3_trims(
-            root, leaf_xml_records, mmap.donors, apply_trim_gain=apply_trim_gain,
+            root, leaf_xml_records, mmap.donors, apply_trim_gain=apply_trim_gain, trim_plugin=pref,
             next_id=next_id, used_members=used_members, state_counter=state_counter, extra_blobs=extra_blobs,
         )
         if insert_track_trim
         else {}
     )
     leaf_cids, leaf_entries, leaf_gains = _collect_leaf_signal_flow_inputs(leaf_xml_records, plan_overrides, mmap)
-    cal_donor = select_vst3_trim_donor(mmap.donors, "Stereo", require_calibrated=True)
+    cal_donor = select_vst3_trim_donor(mmap.donors, "Stereo", require_calibrated=True, preferred_plugin_id=pref)
     limits = dawproject_host_limits(
         fader_ceiling_db,
         leaf_trim_min_db=cal_donor.trim_info.min_db if cal_donor else None,
@@ -492,7 +512,7 @@ def _apply_signal_flow_and_trims(
     )
     allow_conv = (
         apply_trim_gain
-        and has_calibrated_vst3_trim_donor(mmap.donors)
+        and has_calibrated_vst3_trim_donor(mmap.donors, preferred_plugin_id=pref)
         and gain_mode == GAIN_MODE_TRIM_AND_FADER
         and stage_bus_faders
     )
@@ -506,7 +526,7 @@ def _apply_signal_flow_and_trims(
     )
     failed_bus_cids = (
         _patch_graph_bus_trims(
-            root, graph, mmap, _read_member, next_id=next_id,
+            root, graph, mmap, _read_member, trim_plugin=pref, next_id=next_id,
             used_members=used_members, state_counter=state_counter, extra_blobs=extra_blobs,
         )
         if apply_trim_gain
@@ -606,6 +626,7 @@ def _save_template(
                 source, root, session, leaf_xml_records,
                 gain_mode=str(opts.get("gain_mode", GAIN_MODE_TRIM_AND_FADER)),
                 insert_track_trim=bool(opts.get("insert_track_trim", True)),
+                trim_plugin=str(opts.get("trim_plugin", "auto") or "auto"),
                 apply_trim_gain=bool(opts.get("apply_trim_gain", False)),
                 stage_bus_faders=bool(opts.get("stage_bus_faders", True)),
                 pan_law_db=float(opts.get("pan_law_db", -3.0)),
@@ -985,6 +1006,7 @@ class DawProjectDawProcessor(DawProcessor):
         return {
             "gain_mode": str(cfg.get("dawproject_gain_mode", GAIN_MODE_TRIM_AND_FADER)),
             "insert_track_trim": bool(cfg.get("dawproject_insert_track_trim", True)),
+            "trim_plugin": normalize_dawproject_trim_plugin(cfg.get("dawproject_trim_plugin")),
             "apply_trim_gain": bool(cfg.get("dawproject_apply_trim_gain", False)),
             "stage_bus_faders": bool(cfg.get("dawproject_stage_bus_faders", True)),
             "pan_law_db": float(cfg.get("dawproject_pan_law_db", -3.0)),
@@ -1039,8 +1061,11 @@ class DawProjectDawProcessor(DawProcessor):
             actual = names_lc.get(rel.replace("\\", "/").lower())
             return template.read(actual) if actual else None
 
-        mmap = dawproject_xml_to_mixer_session(root, _read_member, apply_trim_gain=True)
-        donor = select_vst3_trim_donor(mmap.donors, "Stereo", require_calibrated=True)
+        pref = normalize_dawproject_trim_plugin(opts.get("trim_plugin"))
+        mmap = dawproject_xml_to_mixer_session(
+            root, _read_member, apply_trim_gain=True, preferred_trim_plugin=pref,
+        )
+        donor = select_vst3_trim_donor(mmap.donors, "Stereo", require_calibrated=True, preferred_plugin_id=pref)
         if donor is None:
             return False, None, None
         return True, donor.trim_info.min_db, donor.trim_info.max_db

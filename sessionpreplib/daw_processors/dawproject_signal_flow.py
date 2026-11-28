@@ -55,6 +55,18 @@ VALID_DAWPROJECT_GAIN_MODES = (
     GAIN_MODE_NONE,
 )
 
+VALID_DAWPROJECT_TRIM_PLUGINS = ("auto", "trackcontrol", "protility")
+DAWPROJECT_TRIM_PLUGIN_LABELS: dict[str, str] = {
+    "auto": "Auto (Template)",
+    "trackcontrol": "DMG Audio TrackControl",
+    "protility": "Process.Audio Protility",
+}
+
+
+def normalize_dawproject_trim_plugin(value: str | None) -> str:
+    pid = (value or "auto").strip().lower()
+    return pid if pid in VALID_DAWPROJECT_TRIM_PLUGINS else "auto"
+
 
 def dawproject_config_params() -> list[ParamSpec]:
     """Return DAWproject gain-staging, VST3 Trim, and signal-flow bus parameters."""
@@ -78,6 +90,18 @@ def dawproject_config_params() -> list[ParamSpec]:
             description=(
                 "Clone the template's verified VST3 Trim plugin (TrackControl / Protility) into "
                 "Slot 1 of newly created audio tracks."
+            ),
+        ),
+        ParamSpec(
+            key="dawproject_trim_plugin",
+            type=str,
+            default="auto",
+            choices=list(VALID_DAWPROJECT_TRIM_PLUGINS),
+            choice_labels=dict(DAWPROJECT_TRIM_PLUGIN_LABELS),
+            label="Gain Insert Plugin (Slot 1)",
+            description=(
+                "Preferred VST3 gain-trim plugin cloned from the .dawproject template into Slot 1. "
+                "Auto picks the template's most-used donor; explicit choices require a matching donor in the template (warns and skips if absent)."
             ),
         ),
         ParamSpec(
@@ -520,8 +544,10 @@ def dawproject_xml_to_mixer_session(
     read_member: Callable[[str], bytes | None] | None = None,
     *,
     apply_trim_gain: bool = False,
+    preferred_trim_plugin: str = "auto",
 ) -> DawProjectMixerMap:
     """Adapt a DAWproject ``project.xml`` element tree into a DAW-agnostic :class:`MixerSession`."""
+    pref = normalize_dawproject_trim_plugin(preferred_trim_plugin)
     reader = read_member or (lambda _p: None)
     raw_entries = _collect_raw_channels(root)
     master_cid = _identify_master_channel_id(raw_entries)
@@ -551,10 +577,10 @@ def dawproject_xml_to_mixer_session(
     if apply_trim_gain and donors:
         donor_by_fmt = {}
         for fmt in ("Mono", "Stereo"):
-            chosen = select_vst3_trim_donor(donors, fmt, require_calibrated=True)
+            chosen = select_vst3_trim_donor(donors, fmt, require_calibrated=True, preferred_plugin_id=pref)
             if chosen is not None:
                 donor_by_fmt[fmt] = chosen.trim_info
-        if not donor_by_fmt:
+        if not donor_by_fmt and pref == "auto":
             donor_by_fmt = None
 
     mixer = MixerSession(
@@ -596,6 +622,8 @@ def _inspect_topology_from_root(
     root: Any,
     mmap: DawProjectMixerMap,
     template_path: str | Path,
+    *,
+    preferred_trim_plugin: str = "auto",
 ) -> DawProjectTopologySummary:
     raw_entries = _collect_raw_channels(root)
     ch_meta: dict[str, tuple[str, str | None]] = {}
@@ -646,8 +674,9 @@ def _inspect_topology_from_root(
 
     if structure is not None:
         _walk(structure, None)
-    best_donor = select_vst3_trim_donor(mmap.donors, "Stereo", require_calibrated=False)
-    cal_donor = select_vst3_trim_donor(mmap.donors, "Stereo", require_calibrated=True)
+    pref = normalize_dawproject_trim_plugin(preferred_trim_plugin)
+    best_donor = select_vst3_trim_donor(mmap.donors, "Stereo", require_calibrated=False, preferred_plugin_id=pref)
+    cal_donor = select_vst3_trim_donor(mmap.donors, "Stereo", require_calibrated=True, preferred_plugin_id=pref)
     return DawProjectTopologySummary(
         template_path=str(template_path),
         by_id=by_id,
@@ -659,8 +688,13 @@ def _inspect_topology_from_root(
     )
 
 
-def inspect_dawproject_template_topology(template_path: str | Path) -> DawProjectTopologySummary:
+def inspect_dawproject_template_topology(
+    template_path: str | Path,
+    *,
+    trim_plugin: str = "auto",
+) -> DawProjectTopologySummary:
     """Parse a ``.dawproject`` template ZIP offline and return per-folder routing metadata."""
+    pref = normalize_dawproject_trim_plugin(trim_plugin)
     path = Path(template_path)
     with zipfile.ZipFile(path, "r") as zf:
         root = ET.fromstring(zf.read("project.xml"))
@@ -670,8 +704,10 @@ def inspect_dawproject_template_topology(template_path: str | Path) -> DawProjec
             actual = names_lc.get(rel.replace("\\", "/").lower())
             return zf.read(actual) if actual else None
 
-        mmap = dawproject_xml_to_mixer_session(root, _read_member, apply_trim_gain=True)
-    return _inspect_topology_from_root(root, mmap, path)
+        mmap = dawproject_xml_to_mixer_session(
+            root, _read_member, apply_trim_gain=True, preferred_trim_plugin=pref,
+        )
+    return _inspect_topology_from_root(root, mmap, path, preferred_trim_plugin=pref)
 
 
 def _expand_param_bounds(vol_el: Any, val: float, *, fmt: str) -> None:
@@ -938,6 +974,7 @@ def preview_dawproject_signal_flow(
     *,
     gain_mode: str = GAIN_MODE_TRIM_AND_FADER,
     insert_track_trim: bool = True,
+    trim_plugin: str = "auto",
     apply_trim_gain: bool = False,
     stage_bus_faders: bool = True,
     pan_law_db: float = -3.0,
@@ -947,6 +984,7 @@ def preview_dawproject_signal_flow(
     cancel_cb: Callable[[], bool] | None = None,
 ) -> SignalFlowGraph:
     """Compute an offline annotated DAWproject signal-flow preview directly from a ``.dawproject`` template."""
+    pref = normalize_dawproject_trim_plugin(trim_plugin)
     path = Path(template_path)
     with zipfile.ZipFile(path, "r") as zf:
         root = ET.fromstring(zf.read("project.xml"))
@@ -956,9 +994,11 @@ def preview_dawproject_signal_flow(
             actual = names_lc.get(rel.replace("\\", "/").lower())
             return zf.read(actual) if actual else None
 
-        mmap = dawproject_xml_to_mixer_session(root, _read_member, apply_trim_gain=apply_trim_gain)
-    topo = _inspect_topology_from_root(root, mmap, path)
-    cal_donor = select_vst3_trim_donor(mmap.donors, "Stereo", require_calibrated=True)
+        mmap = dawproject_xml_to_mixer_session(
+            root, _read_member, apply_trim_gain=apply_trim_gain, preferred_trim_plugin=pref,
+        )
+    topo = _inspect_topology_from_root(root, mmap, path, preferred_trim_plugin=pref)
+    cal_donor = select_vst3_trim_donor(mmap.donors, "Stereo", require_calibrated=True, preferred_plugin_id=pref)
     effective_leaf_apply = bool(apply_trim_gain and insert_track_trim and cal_donor is not None)
     lt_min = cal_donor.trim_info.min_db if cal_donor is not None else None
     lt_max = cal_donor.trim_info.max_db if cal_donor is not None else None
@@ -977,7 +1017,7 @@ def preview_dawproject_signal_flow(
     attenuate_only = gain_mode != GAIN_MODE_TRIM_UNITY
     allow_convergence = (
         apply_trim_gain
-        and has_calibrated_vst3_trim_donor(mmap.donors)
+        and has_calibrated_vst3_trim_donor(mmap.donors, preferred_plugin_id=pref)
         and gain_mode == GAIN_MODE_TRIM_AND_FADER
         and stage_bus_faders
     )

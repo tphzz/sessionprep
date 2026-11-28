@@ -35,6 +35,15 @@ from ..signal_flow.trim_codecs import (
 )
 from .codec import decrypt_ptx, encrypt_ptx, find_subchunks, shift_index_0002, validate_index_0002
 from .models import PtxCorruptFileError, PtxNotFoundError, PtxPluginInfo, PtxValidationError, SlotATrimInfo
+from .writer_plugins import (
+    build_aax_insert_2616,
+    build_avid_trim_1038,
+    build_protility_1038,
+    build_trackcontrol_1038,
+    ensure_plugin_registered_1018,
+    find_top_chunk_offset,
+    synthetic_trim_info_and_1017,
+)
 
 log = logging.getLogger(__name__)
 
@@ -388,9 +397,14 @@ class _SlotAEmptyLocation:
     slot0_end: int
 
 
-def select_preferred_slot_a_trim_donor(session: Any, track_format: str) -> Any | None:
-    """Return the cleanest verified donor track for the most-used Slot A Trim matching *track_format*."""
-    return select_preferred_trim_donor(session.tracks, track_format)
+def select_preferred_slot_a_trim_donor(
+    session: Any,
+    track_format: str,
+    *,
+    preferred_plugin_id: str = "auto",
+) -> Any | None:
+    """Return the cleanest verified donor track for the preferred Slot A Trim matching *track_format*."""
+    return select_preferred_trim_donor(session.tracks, track_format, preferred_plugin_id=preferred_plugin_id)
 
 
 def _first_slot_in_2627(b2627: bytes, p2627: int) -> tuple[int, int, int] | None:
@@ -717,13 +731,103 @@ def _apply_one_slot_a_auto_insert(
     }
 
 
+def _build_synthetic_trim_1038(trim_info: SlotATrimInfo, track_format: str, clamped_db: float) -> bytes:
+    if trim_info.plugin_id == "trim":
+        return build_avid_trim_1038(avid_trim_db_to_step(clamped_db))
+    if trim_info.plugin_id == "trackcontrol":
+        return build_trackcontrol_1038(track_format, clamped_db)
+    if trim_info.plugin_id == "protility":
+        return build_protility_1038(track_format, clamped_db)
+    raise PtxValidationError(f"Unsupported donor-free Slot A Trim plugin ID: {trim_info.plugin_id!r}")
+
+
+def _apply_one_slot_a_synthetic_insert(
+    dec: bytearray,
+    c2624_off: int,
+    trk_idx: int,
+    trk_uuid_hex: str,
+    trk_name: str,
+    trk_format: str,
+    plugin_index: int,
+    trim_info: SlotATrimInfo,
+    clamped_db: float,
+    *,
+    activate_if_inactive: bool,
+) -> dict[str, Any]:
+    loc = _locate_slot_a_empty_2625(dec, c2624_off, trk_idx, trk_uuid_hex)
+    if loc is None:
+        raise PtxValidationError(f"Track {trk_name!r} does not have an empty Insert Slot A (0x2625) for auto-insert.")
+    is_active = bool(abs(clamped_db) >= 0.05 or activate_if_inactive)
+    state_1038 = _build_synthetic_trim_1038(trim_info, trk_format, clamped_db)
+    new_2616 = build_aax_insert_2616(plugin_index, state_1038, is_active=is_active, is_bypassed=False)
+    delta = len(new_2616) - (loc.slot0_end - loc.slot0_start)
+    _validate_and_shift_span_ancestors(dec, loc.ancestors, loc.slot0_start, loc.slot0_end, delta)
+    dec[loc.slot0_start : loc.slot0_end] = new_2616
+    if delta != 0:
+        shift_index_0002(dec, loc.slot0_end, delta)
+    return {
+        "plugin": trim_info.plugin_name,
+        "previous_db": 0.0,
+        "target_db": clamped_db,
+        "activated": is_active,
+        "unbypassed": False,
+        "auto_inserted": True,
+        "synthesized": True,
+    }
+
+
+@dataclass(frozen=True)
+class _SlotATarget:
+    trk_index: int
+    trk_uuid_hex: str
+    trk_name: str
+    trk_format: str
+    trim_info: SlotATrimInfo
+    clamped_db: float
+    donor_trk: Any | None = None
+    synth_entry_1017: bytes | None = None
+
+
+def _resolve_empty_slot_a_source(
+    session: Any,
+    trk: Any,
+    *,
+    allow_auto_insert: bool,
+    preferred_plugin_id: str,
+    allow_donorless_synthesis: bool,
+) -> tuple[SlotATrimInfo, Any | None, bytes | None]:
+    slot_a_ins = next((ins for ins in trk.inserts if ins.slot_index == 0), None)
+    if slot_a_ins is not None:
+        plug = slot_a_ins.plugin_name or slot_a_ins.fourcc or "unknown plugin"
+        raise PtxValidationError(
+            f"Track {trk.name!r} does not have a validated Slot A Trim plugin "
+            f"(Insert Slot A is occupied by {plug!r})."
+        )
+    if not allow_auto_insert:
+        raise PtxValidationError(f"Track {trk.name!r} does not have a validated Slot A Trim plugin.")
+    pref = (preferred_plugin_id or "auto").strip().lower()
+    donor_trk = select_preferred_slot_a_trim_donor(session, trk.format, preferred_plugin_id=pref)
+    if donor_trk is not None and donor_trk.slot_a_trim is not None:
+        return donor_trk.slot_a_trim, donor_trk, None
+    if allow_donorless_synthesis and trk.format in ("Mono", "Stereo"):
+        synth_pid = "trim" if pref == "auto" else pref
+        trim_info, entry_1017 = synthetic_trim_info_and_1017(synth_pid, trk.format)
+        return trim_info, None, entry_1017
+    raise PtxValidationError(
+        f"Track {trk.name!r} ({trk.format}) has an empty Slot A, but no matching "
+        f"{trk.format} Slot A Trim donor exists in the session."
+    )
+
+
 def _resolve_slot_a_targets(
     session: Any,
     track_gains_db: dict[str, float],
     *,
     allow_auto_insert: bool,
-) -> list[tuple[int, str, str, SlotATrimInfo, float, Any | None]]:
-    targets: list[tuple[int, str, str, SlotATrimInfo, float, Any | None]] = []
+    preferred_plugin_id: str = "auto",
+    allow_donorless_synthesis: bool = False,
+) -> list[_SlotATarget]:
+    targets: list[_SlotATarget] = []
     seen_keys: set[str] = set()
     for name, raw_db in track_gains_db.items():
         if isinstance(raw_db, bool) or not math.isfinite(float(raw_db)):
@@ -736,28 +840,21 @@ def _resolve_slot_a_targets(
             raise PtxValidationError(f"Duplicate Slot A trim target resolving to track {trk.name!r}.")
         seen_keys.add(key)
         donor_trk = None
+        synth_1017: bytes | None = None
         trim_info = trk.slot_a_trim
         if trim_info is None:
-            slot_a_ins = next((ins for ins in trk.inserts if ins.slot_index == 0), None)
-            if slot_a_ins is not None:
-                plug = slot_a_ins.plugin_name or slot_a_ins.fourcc or "unknown plugin"
-                raise PtxValidationError(
-                    f"Track {trk.name!r} does not have a validated Slot A Trim plugin "
-                    f"(Insert Slot A is occupied by {plug!r})."
-                )
-            if not allow_auto_insert:
-                raise PtxValidationError(f"Track {trk.name!r} does not have a validated Slot A Trim plugin.")
-            donor_trk = select_preferred_slot_a_trim_donor(session, trk.format)
-            if donor_trk is None or donor_trk.slot_a_trim is None:
-                raise PtxValidationError(
-                    f"Track {trk.name!r} ({trk.format}) has an empty Slot A, but no matching "
-                    f"{trk.format} Slot A Trim donor exists in the session."
-                )
-            trim_info = donor_trk.slot_a_trim
+            trim_info, donor_trk, synth_1017 = _resolve_empty_slot_a_source(
+                session, trk,
+                allow_auto_insert=allow_auto_insert,
+                preferred_plugin_id=preferred_plugin_id,
+                allow_donorless_synthesis=allow_donorless_synthesis,
+            )
         prec = 2 if trim_info.plugin_id == "trim" else 1
         clamped = _norm_zero(round(max(trim_info.min_db, min(trim_info.max_db, float(raw_db))), prec))
-        targets.append((trk.index, trk.uuid_hex, trk.name, trim_info, clamped, donor_trk))
-    targets.sort(key=lambda item: item[0], reverse=True)
+        targets.append(_SlotATarget(
+            trk.index, trk.uuid_hex, trk.name, trk.format, trim_info, clamped, donor_trk, synth_1017,
+        ))
+    targets.sort(key=lambda item: item.trk_index, reverse=True)
     return targets
 
 
@@ -769,30 +866,55 @@ def _patch_slot_a_trim_decrypted(
     activate_if_inactive: bool = True,
     unbypass_if_bypassed: bool = False,
     allow_auto_insert: bool = True,
+    preferred_plugin_id: str = "auto",
+    allow_donorless_synthesis: bool = False,
 ) -> dict[str, Any]:
     c2624 = session.chunk_map.get(0x2624)
     if c2624 is None:
         raise PtxCorruptFileError("Session missing 0x2624 mixer chunk.")
-    targets = _resolve_slot_a_targets(session, track_gains_db, allow_auto_insert=allow_auto_insert)
+    targets = _resolve_slot_a_targets(
+        session, track_gains_db,
+        allow_auto_insert=allow_auto_insert,
+        preferred_plugin_id=preferred_plugin_id,
+        allow_donorless_synthesis=allow_donorless_synthesis,
+    )
     dec_bytes = bytes(buf)
     donor_blobs: dict[str, bytes] = {}
-    for _, _, _, _, _, donor_trk in targets:
-        if donor_trk is not None:
-            dkey = donor_trk.uuid_hex or f"idx:{donor_trk.index}"
+    for tgt in targets:
+        if tgt.donor_trk is not None:
+            dkey = tgt.donor_trk.uuid_hex or f"idx:{tgt.donor_trk.index}"
             if dkey not in donor_blobs:
-                donor_blobs[dkey] = _extract_pristine_donor_2616(dec_bytes, c2624.offset, donor_trk)
+                donor_blobs[dkey] = _extract_pristine_donor_2616(dec_bytes, c2624.offset, tgt.donor_trk)
+
+    extra_registered: dict[tuple[str, str], int] = {}
+    synth_indices: dict[int, int] = {}
+    for tgt in targets:
+        if tgt.synth_entry_1017 is not None:
+            synth_indices[tgt.trk_index] = ensure_plugin_registered_1018(
+                buf, session, tgt.trim_info, tgt.synth_entry_1017, extra_registered,
+            )
+    c2624_off = find_top_chunk_offset(buf, 0x2624) if synth_indices else c2624.offset
+    if c2624_off < 0:
+        raise PtxCorruptFileError("Session missing 0x2624 mixer chunk.")
+
     meta: dict[str, Any] = {}
-    for trk_idx, trk_uuid_hex, trk_name, trim_info, clamped_db, donor_trk in targets:
-        if donor_trk is not None:
-            dkey = donor_trk.uuid_hex or f"idx:{donor_trk.index}"
-            meta[trk_name] = _apply_one_slot_a_auto_insert(
-                buf, c2624.offset, trk_idx, trk_uuid_hex, trk_name,
-                donor_blobs[dkey], trim_info, clamped_db,
+    for tgt in targets:
+        if tgt.donor_trk is not None:
+            dkey = tgt.donor_trk.uuid_hex or f"idx:{tgt.donor_trk.index}"
+            meta[tgt.trk_name] = _apply_one_slot_a_auto_insert(
+                buf, c2624_off, tgt.trk_index, tgt.trk_uuid_hex, tgt.trk_name,
+                donor_blobs[dkey], tgt.trim_info, tgt.clamped_db,
+                activate_if_inactive=activate_if_inactive,
+            )
+        elif tgt.synth_entry_1017 is not None:
+            meta[tgt.trk_name] = _apply_one_slot_a_synthetic_insert(
+                buf, c2624_off, tgt.trk_index, tgt.trk_uuid_hex, tgt.trk_name, tgt.trk_format,
+                synth_indices[tgt.trk_index], tgt.trim_info, tgt.clamped_db,
                 activate_if_inactive=activate_if_inactive,
             )
         else:
-            meta[trk_name] = _apply_one_slot_a_patch(
-                buf, c2624.offset, trk_idx, trk_uuid_hex, trk_name, trim_info, clamped_db,
+            meta[tgt.trk_name] = _apply_one_slot_a_patch(
+                buf, c2624_off, tgt.trk_index, tgt.trk_uuid_hex, tgt.trk_name, tgt.trim_info, tgt.clamped_db,
                 activate_if_inactive=activate_if_inactive,
                 unbypass_if_bypassed=unbypass_if_bypassed,
             )
@@ -807,6 +929,8 @@ def patch_slot_a_trim_gains_on_buffer(
     activate_if_inactive: bool = True,
     unbypass_if_bypassed: bool = False,
     allow_auto_insert: bool = True,
+    preferred_plugin_id: str = "auto",
+    allow_donorless_synthesis: bool = False,
 ) -> dict[str, Any]:
     """Patch (or auto-insert into empty Slot A) validated Slot A Trim gains in-place on a ``PtxBuffer``."""
     if not track_gains_db:
@@ -816,6 +940,8 @@ def patch_slot_a_trim_gains_on_buffer(
         activate_if_inactive=activate_if_inactive,
         unbypass_if_bypassed=unbypass_if_bypassed,
         allow_auto_insert=allow_auto_insert,
+        preferred_plugin_id=preferred_plugin_id,
+        allow_donorless_synthesis=allow_donorless_synthesis,
     )
     ptx_buf.invalidate()
     return meta
@@ -829,6 +955,8 @@ def patch_slot_a_trim_gains_on_session(
     activate_if_inactive: bool = True,
     unbypass_if_bypassed: bool = False,
     allow_auto_insert: bool = True,
+    preferred_plugin_id: str = "auto",
+    allow_donorless_synthesis: bool = False,
 ) -> tuple[bytes, dict[str, Any]]:
     """Patch (or auto-insert into empty Slot A) validated Slot A Trim gains on *session*."""
     if not track_gains_db:
@@ -841,5 +969,7 @@ def patch_slot_a_trim_gains_on_session(
         activate_if_inactive=activate_if_inactive,
         unbypass_if_bypassed=unbypass_if_bypassed,
         allow_auto_insert=allow_auto_insert,
+        preferred_plugin_id=preferred_plugin_id,
+        allow_donorless_synthesis=allow_donorless_synthesis,
     )
     return encrypt_ptx(bytes(buf), xor_delta, k0=k0), meta

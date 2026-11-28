@@ -3,6 +3,14 @@
 Low-level Z-chunk serializers and ``0x0002`` offset-index primitives live in ``sessionpreplib.ptx.lowlevel``.
 """
 
+from .aax_catalog import (
+    AaxPluginCatalog,
+    AaxPluginVariant,
+    AaxTrimAvailability,
+    default_aax_cache_dirs,
+    default_aax_plugin_dirs,
+    probe_supported_trim_plugins,
+)
 from .arrangement import (
     ResolvedAudioEvent,
     ResolvedMidiEvent,
@@ -189,6 +197,9 @@ from .writer_media_mutations import AudioFileWriteSpec
 from .writer_primitives import generate_ptx_uuid
 
 __all__ = [
+    "AaxPluginCatalog",
+    "AaxPluginVariant",
+    "AaxTrimAvailability",
     "AUDIO_FORMAT_MAP",
     "AUDIO_PULL_01_MAP",
     "AUDIO_PULL_4_MAP",
@@ -303,6 +314,8 @@ __all__ = [
     "decode_insert_parameters",
     "decode_plugin_automation_value",
     "decode_ticks_relative",
+    "default_aax_cache_dirs",
+    "default_aax_plugin_dirs",
     "decrypt_ptx",
     "effective_send_volume_db",
     "effective_track_volume_db",
@@ -337,6 +350,7 @@ __all__ = [
     "patch_slot_a_trim_gains",
     "patch_track_states",
     "patch_track_volumes",
+    "probe_supported_trim_plugins",
     "resolve_audio_events",
     "resolve_midi_events",
     "resolve_video_events",

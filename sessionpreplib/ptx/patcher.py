@@ -875,6 +875,8 @@ def patch_slot_a_trim_gains(
     activate_if_inactive: bool = True,
     unbypass_if_bypassed: bool = False,
     allow_auto_insert: bool = True,
+    preferred_plugin_id: str = "auto",
+    allow_donorless_synthesis: bool = False,
 ) -> tuple[bytes, dict[str, Any]]:
     """Patch (or auto-insert into empty Slot A) validated Slot A Trim plugin gains across tracks."""
     if not track_gains_db:
@@ -885,6 +887,8 @@ def patch_slot_a_trim_gains(
         activate_if_inactive=activate_if_inactive,
         unbypass_if_bypassed=unbypass_if_bypassed,
         allow_auto_insert=allow_auto_insert,
+        preferred_plugin_id=preferred_plugin_id,
+        allow_donorless_synthesis=allow_donorless_synthesis,
     )
     return ptx_buf.to_encrypted(), meta
 

@@ -10,6 +10,7 @@ from typing import Any
 
 from ..models import SessionContext, TrackContext
 from ..ptx import (
+    AaxTrimAvailability,
     PtxSession,
     PtxSessionAudit,
     PtxSignalPathRef,
@@ -24,9 +25,11 @@ from .protools_ptx import (
     EmptyTrackCleanupPlan,
     FolderGroupAction,
     ProToolsTrackStaging,
+    has_template_trim_donor,
     plan_empty_folders_and_vcas,
     plan_folder_groups_and_vcas,
     resolve_protools_track_staging,
+    resolve_protools_trim_availability,
 )
 from .protools_ptx_media import TargetAudioSpec, resolve_target_audio_spec
 from .protools_ptx_preview import (
@@ -86,6 +89,8 @@ class ProToolsCreationPlan:
     signal_flow: SignalFlowGraph | None = None
     recommended_faders_db: dict[str, float] = field(default_factory=dict)
     recommended_slot_a_trims_db: dict[str, float] = field(default_factory=dict)
+    trim_plugin: str = "auto"
+    allow_donorless_trim_synthesis: bool = True
     expand_folder_names: tuple[str, ...] = ()
     excluded_tracks: dict[str, str] = field(default_factory=dict)
     warnings: tuple[str, ...] = ()
@@ -272,6 +277,11 @@ def _compute_plan_signal_flow(
     stage_bus_faders: bool,
     pan_law_db: float,
     bus_fader_overrides: Mapping[str, float] | None,
+    preferred_trim_plugin: str,
+    allow_donorless_synthesis: bool,
+    aax_availability: AaxTrimAvailability | None,
+    strict_slot_a: bool,
+    allow_missing_donor: bool,
     progress_cb: Callable[[int, int, str], None] | None,
     cancel_cb: Callable[[], bool] | None,
 ) -> SignalFlowGraph:
@@ -280,11 +290,15 @@ def _compute_plan_signal_flow(
         ptx, None, sf_cfg,
         stage_bus_faders=stage_bus_faders,
         attenuate_only=(gain_mode != GAIN_MODE_CLIP_UNITY),
-        strict_slot_a=True,
+        strict_slot_a=strict_slot_a,
+        allow_missing_donor=allow_missing_donor,
         allow_leaf_convergence=(gain_mode == GAIN_MODE_CLIP_AND_FADER and stage_bus_faders),
         leaf_loader=lambda name: load_preview_leaf(name, leaf_entries, excluded),
         leaf_gains=leaf_gains,
         bus_fader_overrides=bus_fader_overrides,
+        preferred_trim_plugin=preferred_trim_plugin,
+        allow_donorless_synthesis=allow_donorless_synthesis,
+        aax_availability=aax_availability,
         progress_cb=progress_cb,
         cancel_cb=cancel_cb,
     )
@@ -362,6 +376,7 @@ def build_protools_creation_plan(
     track_order: Mapping[str, list[str]] | None = None,
     auto_route: bool = True,
     gain_mode: str = GAIN_MODE_CLIP_AND_FADER,
+    trim_plugin: str = "auto",
     auto_group_folders: bool = True,
     link_template_vcas: bool = True,
     group_type: str = "Mix/Edit",
@@ -369,6 +384,7 @@ def build_protools_creation_plan(
     pan_law_db: float = -3.0,
     remove_unused_aux_tracks: bool = True,
     bus_fader_overrides: Mapping[str, float] | None = None,
+    aax_availability: AaxTrimAvailability | None = None,
     compute_signal_flow: bool = True,
     progress_cb: Callable[[int, int, str], None] | None = None,
     cancel_cb: Callable[[], bool] | None = None,
@@ -378,9 +394,17 @@ def build_protools_creation_plan(
     if 0x2519 not in ptx.chunk_map:
         raise ValueError(f"Pro Tools template lacks 0x2519 track metadata: {ptxt_path}")
     audit = ptx.audit()
+    resolved_trim, allow_synth, avail, trim_warn = resolve_protools_trim_availability(
+        trim_plugin, aax_availability=aax_availability,
+    )
+    if trim_warn and has_template_trim_donor(ptx, resolved_trim):
+        trim_warn = None
     bundle = _plan_audio_tracks(
         ptx, session, assignments, folders, track_order, auto_route=auto_route, gain_mode=gain_mode,
     )
+    warnings = list(bundle.warnings)
+    if trim_warn:
+        warnings.append(trim_warn)
     audio_spec = resolve_target_audio_spec(
         bundle.chosen_tracks, template_sample_rate=ptx.info.sample_rate, template_bit_depth=ptx.info.bit_depth,
     )
@@ -393,7 +417,10 @@ def build_protools_creation_plan(
         _compute_plan_signal_flow(
             ptx, session, bundle.leaf_entries, bundle.leaf_gains, bundle.excluded,
             gain_mode=gain_mode, stage_bus_faders=stage_bus_faders, pan_law_db=pan_law_db,
-            bus_fader_overrides=bus_fader_overrides, progress_cb=progress_cb, cancel_cb=cancel_cb,
+            bus_fader_overrides=bus_fader_overrides, preferred_trim_plugin=resolved_trim,
+            allow_donorless_synthesis=allow_synth, aax_availability=avail,
+            strict_slot_a=True, allow_missing_donor=(trim_warn is not None),
+            progress_cb=progress_cb, cancel_cb=cancel_cb,
         )
         if compute_signal_flow and bundle.leaf_entries
         else None
@@ -408,6 +435,7 @@ def build_protools_creation_plan(
         source_audio_paths=tuple(dict.fromkeys(pt.source_filepath for pt in bundle.planned)),
         group_actions=tuple(group_actions), cleanup_plan=cleanup_plan, template_audit=audit,
         signal_flow=graph, recommended_faders_db=faders, recommended_slot_a_trims_db=trims,
+        trim_plugin=resolved_trim, allow_donorless_trim_synthesis=allow_synth,
         expand_folder_names=expand_folders,
-        excluded_tracks=bundle.excluded, warnings=tuple(bundle.warnings),
+        excluded_tracks=bundle.excluded, warnings=tuple(warnings),
     )

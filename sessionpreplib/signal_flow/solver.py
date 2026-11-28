@@ -210,8 +210,8 @@ def _analyze_trim_topology(
     limits: HostGainLimits = PROTOOLS_GAIN_LIMITS,
     *,
     has_synthetic_donors: bool = False,
-) -> tuple[set[str], set[str], set[str], bool]:
-    """Return ``(has_downstream_trim, terminal_nodes, post_terminal_nodes, has_trim_capability)``."""
+) -> tuple[set[str], set[str], set[str], bool, bool]:
+    """Return ``(has_downstream_trim, terminal_nodes, post_terminal_nodes, has_trim_capability, synthetic_only)``."""
     main_in_deg: dict[str, int] = {name: 0 for name in audio_tracks}
     main_adj: dict[str, list[str]] = {name: [] for name in audio_tracks}
     for edge in edges:
@@ -225,6 +225,7 @@ def _analyze_trim_topology(
             main_in_deg[edge.target] += 1
 
     trim_nodes = {name for name, trk in audio_tracks.items() if _has_usable_slot_a_trim(trk, limits)}
+    synthetic_only = (not trim_nodes) and has_synthetic_donors
     has_trim_capability = bool(trim_nodes) or has_synthetic_donors
     raw_downstream = {
         name for name in audio_tracks
@@ -246,13 +247,15 @@ def _analyze_trim_topology(
                 continue
             if trk.slot_a_trim is not None and trk.slot_a_trim.is_bypassed:
                 continue
+            if synthetic_only and not _has_empty_slot_a(trk):
+                continue
             if name in terminal_nodes or (trk.track_type == "Aux" and _has_active_unbypassed_inserts(trk)):
                 effective_trim.add(name)
     has_downstream_trim = {
         name for name in audio_tracks
         if bool(_bfs_active_nodes(name, main_adj, audio_tracks, limits=limits) & (effective_trim - {name}))
     }
-    return has_downstream_trim, terminal_nodes, post_terminal_nodes, has_trim_capability
+    return has_downstream_trim, terminal_nodes, post_terminal_nodes, has_trim_capability, synthetic_only
 
 
 def _slot_a_blocked_message(trk: MixerTrack, slot_a_ins: MixerInsert) -> str:
@@ -275,10 +278,13 @@ def _bus_requires_slot_a_trim(
     has_template_trims: bool,
     is_terminal: bool,
     is_post_terminal: bool,
+    synthetic_only: bool = False,
 ) -> bool:
     if not has_template_trims or is_post_terminal or trk.track_type not in ("RoutingFolder", "Aux"):
         return False
     if trk.slot_a_trim is not None and trk.slot_a_trim.is_bypassed:
+        return False
+    if synthetic_only and not _has_empty_slot_a(trk):
         return False
     return is_terminal or (trk.track_type == "Aux" and _has_active_unbypassed_inserts(trk))
 
@@ -293,6 +299,8 @@ def _resolve_bus_slot_a_trim(
     is_post_terminal: bool,
     donor_trim_by_format: Mapping[str, TrimPluginInfo],
     strict_slot_a: bool = True,
+    allow_missing_donor: bool = False,
+    synthetic_only: bool = False,
     limits: HostGainLimits = PROTOOLS_GAIN_LIMITS,
 ) -> TrimPluginInfo | None:
     """Return existing or auto-inserted Slot A Trim spec for *trk*, raising or recording on blocked Slot A."""
@@ -301,7 +309,8 @@ def _resolve_bus_slot_a_trim(
     if _has_usable_slot_a_trim(trk, limits) and trk.slot_a_trim is not None:
         return trk.slot_a_trim
     if not _bus_requires_slot_a_trim(
-        trk, has_template_trims=has_template_trims, is_terminal=is_terminal, is_post_terminal=is_post_terminal,
+        trk, has_template_trims=has_template_trims, is_terminal=is_terminal,
+        is_post_terminal=is_post_terminal, synthetic_only=synthetic_only,
     ):
         return None
     if abs(needed_trim_db) < 0.05:
@@ -320,7 +329,7 @@ def _resolve_bus_slot_a_trim(
             f"no matching {trk.format} Slot A Trim donor exists in this template."
         )
         node.slot_a_blocked_error = msg
-        if strict_slot_a:
+        if strict_slot_a and not allow_missing_donor:
             raise ValueError(msg)
         return None
     node.slot_a_trim_id = donor_trim.plugin_id
@@ -460,6 +469,8 @@ def _plan_bus_node_staging(
     target_rms_db: float,
     bus_override_db: float | None,
     strict_slot_a: bool = True,
+    allow_missing_donor: bool = False,
+    synthetic_only: bool = False,
     carry_db: float = 0.0,
     limits: HostGainLimits = PROTOOLS_GAIN_LIMITS,
 ) -> float:
@@ -487,7 +498,8 @@ def _plan_bus_node_staging(
         _resolve_bus_slot_a_trim(
             trk, node, needed_trim_db=needed_trim, has_template_trims=has_template_trims,
             is_terminal=is_terminal, is_post_terminal=is_post_terminal,
-            donor_trim_by_format=donor_trim_by_format, strict_slot_a=strict_slot_a, limits=limits,
+            donor_trim_by_format=donor_trim_by_format, strict_slot_a=strict_slot_a,
+            allow_missing_donor=allow_missing_donor, synthetic_only=synthetic_only, limits=limits,
         )
         if active_feeders >= 1
         else None
@@ -499,7 +511,8 @@ def _plan_bus_node_staging(
             bus_override_db=bus_override_db, carry_db=carry_db, limits=limits,
         )
     if _bus_requires_slot_a_trim(
-        trk, has_template_trims=has_template_trims, is_terminal=is_terminal, is_post_terminal=is_post_terminal,
+        trk, has_template_trims=has_template_trims, is_terminal=is_terminal,
+        is_post_terminal=is_post_terminal, synthetic_only=synthetic_only,
     ):
         return carry_db
     if _should_stage_fader_only_bus(
@@ -714,6 +727,8 @@ def _evaluate_bus_node(
     *,
     bus_override_db: float | None = None,
     strict_slot_a: bool = True,
+    allow_missing_donor: bool = False,
+    synthetic_only: bool = False,
     carry_db: float = 0.0,
     limits: HostGainLimits = PROTOOLS_GAIN_LIMITS,
 ) -> tuple[np.ndarray, np.ndarray, float]:
@@ -738,7 +753,8 @@ def _evaluate_bus_node(
         is_post_terminal=is_post_terminal, has_template_trims=has_template_trims,
         donor_trim_by_format=donor_trim_by_format, target_peak_db=target_peak_db,
         target_rms_db=target_rms_db, bus_override_db=bus_override_db,
-        strict_slot_a=strict_slot_a, carry_db=carry_db, limits=limits,
+        strict_slot_a=strict_slot_a, allow_missing_donor=allow_missing_donor,
+        synthetic_only=synthetic_only, carry_db=carry_db, limits=limits,
     )
     node.governing = gov if node.staged else None
     post_trim_buf, post_buf = _apply_bus_trim_and_post_fader(
@@ -807,6 +823,8 @@ def _run_dag_traversal(
     cancel_cb: Callable[[], bool] | None,
     *,
     strict_slot_a: bool = True,
+    allow_missing_donor: bool = False,
+    synthetic_only: bool = False,
     leaf_fader_shift_db: float = 0.0,
     leaf_cache: dict[str, LeafAudioInput | None] | None = None,
     limits: HostGainLimits = PROTOOLS_GAIN_LIMITS,
@@ -848,6 +866,7 @@ def _run_dag_traversal(
                 name in post_terminal_nodes, has_template_trims, donor_trim_by_format,
                 silence_det, cfg,
                 bus_override_db=overrides_map.get(lk), strict_slot_a=strict_slot_a,
+                allow_missing_donor=allow_missing_donor, synthetic_only=synthetic_only,
                 carry_db=in_carry, limits=limits,
             )
             carry_out[name] = out_carry
@@ -976,6 +995,8 @@ def _solve_with_convergence(
     cancel_cb: Callable[[], bool] | None,
     *,
     strict_slot_a: bool,
+    allow_missing_donor: bool,
+    synthetic_only: bool,
     allow_leaf_convergence: bool,
     limits: HostGainLimits,
 ) -> tuple[dict[str, SignalFlowNode], float, int]:
@@ -994,7 +1015,8 @@ def _solve_with_convergence(
             downstream_trim_nodes, terminal_nodes, post_terminal_nodes,
             has_template_trims, donor_trim_by_format, silence_det, cfg,
             leaf_loader, progress_cb if passes == 1 else None, cancel_cb,
-            strict_slot_a=strict_slot_a, leaf_fader_shift_db=leaf_shift_db,
+            strict_slot_a=strict_slot_a, allow_missing_donor=allow_missing_donor,
+            synthetic_only=synthetic_only, leaf_fader_shift_db=leaf_shift_db,
             leaf_cache=leaf_cache, limits=limits,
         )
         if not can_converge or passes >= _MAX_CONVERGENCE_PASSES:
@@ -1017,6 +1039,7 @@ def build_signal_flow(
     attenuate_only: bool = False,
     include_sends: bool = False,
     strict_slot_a: bool = True,
+    allow_missing_donor: bool = False,
     allow_leaf_convergence: bool = False,
     leaf_loader: Callable[[str], LeafAudioInput | None] | None = None,
     leaf_gains: Mapping[str, tuple[float, ...]] | None = None,
@@ -1054,8 +1077,10 @@ def build_signal_flow(
     for edge in edges:
         outgoing[edge.source].append(edge)
 
-    downstream_trim_nodes, terminal_nodes, post_terminal_nodes, has_template_trims = _analyze_trim_topology(
-        audio_tracks, edges, limits=host_limits, has_synthetic_donors=bool(mixer.donor_trim_by_format),
+    downstream_trim_nodes, terminal_nodes, post_terminal_nodes, has_template_trims, synthetic_only = (
+        _analyze_trim_topology(
+            audio_tracks, edges, limits=host_limits, has_synthetic_donors=bool(mixer.donor_trim_by_format),
+        )
     )
     donor_trim_by_format = _resolve_donor_trims(mixer, audio_tracks, has_template_trims)
     nodes, leaf_shift_db, passes = _solve_with_convergence(
@@ -1065,7 +1090,8 @@ def build_signal_flow(
         downstream_trim_nodes, terminal_nodes, post_terminal_nodes,
         has_template_trims, donor_trim_by_format, silence_det, cfg,
         leaf_loader, progress_cb, cancel_cb,
-        strict_slot_a=strict_slot_a, allow_leaf_convergence=allow_leaf_convergence, limits=host_limits,
+        strict_slot_a=strict_slot_a, allow_missing_donor=allow_missing_donor,
+        synthetic_only=synthetic_only, allow_leaf_convergence=allow_leaf_convergence, limits=host_limits,
     )
     blocked = {name: n.slot_a_blocked_error for name, n in nodes.items() if n.slot_a_blocked_error}
     val_rep = validate_signal_flow_balance(

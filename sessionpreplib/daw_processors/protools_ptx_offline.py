@@ -134,6 +134,8 @@ def _build_write_request(
         delete_track_names=delete_names,
         clip_gains_db=clip_gains,
         slot_a_trims_db=dict(plan.recommended_slot_a_trims_db),
+        slot_a_trim_plugin=plan.trim_plugin,
+        allow_donorless_trim_synthesis=plan.allow_donorless_trim_synthesis,
         track_volumes_db=dict(plan.recommended_faders_db),
         track_states=track_states,
         group_requests=group_reqs,

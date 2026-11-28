@@ -150,13 +150,16 @@ def test_offline_template_topology_preview_overrides_vca_and_json_report(tmp_pat
     graph = preview_protools_signal_flow(
         console_ptxt, session, assignments, folders,
         gain_mode=GAIN_MODE_CLIP_AND_FADER,
-        bus_fader_overrides={"KIK": -2.5, "SNR": float("nan")},
+        bus_fader_overrides={"MIX1": -2.5, "SNR": float("nan")},
     )
     assert "Bad.wav" in graph.excluded_tracks
     assert "Missing.wav" in graph.excluded_tracks
-    assert graph.nodes["KIK"].staged is True
-    assert graph.nodes["KIK"].recommended_fader_db == pytest.approx(-2.5, abs=0.05)
-    assert graph.nodes["KIK"].is_overridden is True
+    # With donor-free Avid Trim synthesis active under auto mode, terminal bus MIX1 stages via Slot A Trim
+    assert graph.nodes["MIX1"].staged is True
+    assert graph.nodes["MIX1"].slot_a_trim_auto_insert is True
+    assert graph.nodes["MIX1"].slot_a_trim_id == "trim"
+    assert graph.nodes["MIX1"].recommended_fader_db == pytest.approx(-2.5, abs=0.05)
+    assert graph.nodes["MIX1"].is_overridden is True
 
     # Stale prepared audio raises a clear actionable error when Use Processed is enabled
     stale_sess = SessionContext(
@@ -175,7 +178,7 @@ def test_offline_template_topology_preview_overrides_vca_and_json_report(tmp_pat
     save_json(session, session.config, str(out_json), [])
     payload = json.loads(out_json.read_text(encoding="utf-8"))
     assert "daw_signal_flow" in payload
-    assert payload["daw_signal_flow"]["protools_0"]["nodes"]["KIK"]["recommended_fader_db"] == pytest.approx(-2.5, abs=0.05)
+    assert payload["daw_signal_flow"]["protools_0"]["nodes"]["MIX1"]["recommended_fader_db"] == pytest.approx(-2.5, abs=0.05)
     assert payload["daw_signal_flow"]["protools_0"]["nodes"]["KIK"]["pre_fader_rms_db"] is None
 
 

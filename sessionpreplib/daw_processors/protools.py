@@ -231,6 +231,7 @@ class ProToolsDawProcessor(DawProcessor):
         )
         self._auto_route_folders: bool = bool(config.get("protools_auto_route_folders", True))
         self._gain_mode: str = str(config.get("protools_gain_mode", GAIN_MODE_CLIP_AND_FADER))
+        self._trim_plugin: str = str(config.get("protools_trim_plugin", "auto") or "auto").strip().lower()
         self._auto_group_folders: bool = bool(config.get("protools_auto_group_folders", True))
         self._link_template_vcas: bool = bool(config.get("protools_link_template_vcas", True))
         self._group_type: str = str(config.get("protools_group_type", "Mix/Edit"))
@@ -891,6 +892,7 @@ class ProToolsDawProcessor(DawProcessor):
             orig_bytes, meta, graph = run_post_close_ptx_enhancement(
                 created_session_path, session, created_tracks,
                 gain_mode=self._gain_mode,
+                trim_plugin=self._trim_plugin,
                 auto_group_folders=self._auto_group_folders,
                 link_template_vcas=self._link_template_vcas,
                 group_type=self._group_type,
@@ -1085,6 +1087,7 @@ class ProToolsDawProcessor(DawProcessor):
                 track_order=pt_state.get("track_order"),
                 auto_route=self._auto_route_folders,
                 gain_mode=self._gain_mode,
+                trim_plugin=self._trim_plugin,
                 auto_group_folders=self._auto_group_folders,
                 link_template_vcas=self._link_template_vcas,
                 group_type=self._group_type,

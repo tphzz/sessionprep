@@ -77,6 +77,7 @@ def _item(name, port):
             "project_name": name,
             "session_config": {
                 "daw_processors": {"protools": {
+                    "protools_transfer_backend": "ptsl_hybrid",
                     "protools_port": port,
                     "protools_project_dir": f"projects/{name}",
                     "protools_templates": [{"group": "Mix", "name": "Template"}],

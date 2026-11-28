@@ -436,7 +436,12 @@ def _apply_post_patches_on_buffer(
     if request.clip_gains_db:
         builder.set_clip_gains(request.clip_gains_db)
     if request.slot_a_trims_db:
-        builder.set_slot_a_trim_gains(request.slot_a_trims_db, activate_if_inactive=True)
+        builder.set_slot_a_trim_gains(
+            request.slot_a_trims_db,
+            activate_if_inactive=True,
+            preferred_plugin_id=request.slot_a_trim_plugin,
+            allow_donorless_synthesis=request.allow_donorless_trim_synthesis,
+        )
     if request.track_volumes_db:
         builder.set_track_volumes(request.track_volumes_db)
     if request.track_states:

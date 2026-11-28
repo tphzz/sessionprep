@@ -159,6 +159,7 @@ class DawTransferController(QObject):
         return {
             "auto_route": bool(flat.get("protools_auto_route_folders", True)),
             "gain_mode": str(flat.get("protools_gain_mode", "clip_gain_and_fader")),
+            "trim_plugin": str(flat.get("protools_trim_plugin", "auto") or "auto"),
             "auto_group_folders": bool(flat.get("protools_auto_group_folders", True)),
             "link_template_vcas": bool(flat.get("protools_link_template_vcas", True)),
             "group_type": str(flat.get("protools_group_type", "Mix/Edit")),
@@ -173,6 +174,7 @@ class DawTransferController(QObject):
         return {
             "gain_mode": str(flat.get("dawproject_gain_mode", "trim_and_fader")),
             "insert_track_trim": bool(flat.get("dawproject_insert_track_trim", True)),
+            "trim_plugin": str(flat.get("dawproject_trim_plugin", "auto") or "auto"),
             "apply_trim_gain": bool(flat.get("dawproject_apply_trim_gain", False)),
             "stage_bus_faders": bool(flat.get("dawproject_stage_bus_faders", True)),
             "pan_law_db": float(flat.get("dawproject_pan_law_db", -3.0)),

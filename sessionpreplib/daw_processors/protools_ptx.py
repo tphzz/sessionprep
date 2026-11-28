@@ -14,6 +14,7 @@ import soundfile as sf
 
 from ..models import ParamSpec, SessionContext, TrackContext
 from ..ptx import (
+    AaxTrimAvailability,
     LeafAudioInput,
     PtxPatchBuilder,
     PtxSession,
@@ -21,6 +22,7 @@ from ..ptx import (
     PtxTrack,
     SignalFlowGraph,
     build_annotated_signal_flow,
+    probe_supported_trim_plugins,
 )
 from ..ptx.models import PTX_MAGIC
 from ..signal_flow import (
@@ -41,6 +43,36 @@ VALID_GAIN_MODES = (
     GAIN_MODE_NONE,
 )
 
+VALID_PROTOOLS_TRIM_PLUGINS = ("auto", "trim", "trackcontrol", "protility")
+PROTOOLS_TRIM_PLUGIN_LABELS: dict[str, str] = {
+    "auto": "Auto (Template / Avid Trim)",
+    "trim": "Avid Trim",
+    "trackcontrol": "DMG Audio TrackControl",
+    "protility": "Process.Audio Protility",
+}
+
+
+def resolve_protools_trim_availability(
+    trim_plugin: str,
+    *,
+    aax_availability: AaxTrimAvailability | None = None,
+) -> tuple[str, bool, AaxTrimAvailability | None, str | None]:
+    """Validate *trim_plugin* against local AAX cache; return ``(pid, allow_synthesis, avail, warning)``."""
+    pid = (trim_plugin or "auto").strip().lower()
+    if pid not in VALID_PROTOOLS_TRIM_PLUGINS:
+        pid = "auto"
+    if pid in ("auto", "trim"):
+        return pid, True, aax_availability, None
+    avail = aax_availability if aax_availability is not None else probe_supported_trim_plugins()
+    if avail.is_available(pid):
+        return pid, True, avail, None
+    label = PROTOOLS_TRIM_PLUGIN_LABELS.get(pid, pid)
+    warning = (
+        f"Selected Pro Tools gain insert '{label}' was not found in the local AAX plugin cache; "
+        "skipping donor-free Slot A auto-insertion."
+    )
+    return pid, False, avail, warning
+
 
 def ptx_config_params() -> list[ParamSpec]:
     """Return Pro Tools ``.ptx`` routing, clip-gain, VCA grouping, and bus-staging parameters."""
@@ -57,6 +89,17 @@ def ptx_config_params() -> list[ParamSpec]:
             description=(
                 "How Peak-Capped RMS normalization is applied in Pro Tools: Clip Gain pre-insert + inverse Fader "
                 "balance (default), Clip Gain with unity faders, Fader only, or None."
+            ),
+        ),
+        ParamSpec(
+            key="protools_trim_plugin", type=str, default="auto",
+            choices=list(VALID_PROTOOLS_TRIM_PLUGINS),
+            choice_labels=dict(PROTOOLS_TRIM_PLUGIN_LABELS),
+            label="Gain Insert Plugin (Slot A)",
+            description=(
+                "Preferred Slot A gain-trim plugin auto-inserted on busses when needed. "
+                "Auto prefers the template's donor and falls back to stock Avid Trim; "
+                "third-party choices are cross-validated against the local AAX plugin cache."
             ),
         ),
         ParamSpec(
@@ -744,6 +787,8 @@ def apply_post_close_ptx_patches(
     clear_input_tracks: list[str] | None = None,
     clip_gains_db: dict[str, float] | None = None,
     slot_a_trims_db: dict[str, float] | None = None,
+    slot_a_trim_plugin: str = "auto",
+    allow_donorless_trim_synthesis: bool = True,
     track_volumes_db: dict[str, float] | None = None,
     group_actions: list[FolderGroupAction] | None = None,
 ) -> tuple[bytes, dict[str, Any]]:
@@ -754,7 +799,12 @@ def apply_post_close_ptx_patches(
         if clip_gains_db:
             builder.set_clip_gains(clip_gains_db)
         if slot_a_trims_db:
-            builder.set_slot_a_trim_gains(slot_a_trims_db, activate_if_inactive=True)
+            builder.set_slot_a_trim_gains(
+                slot_a_trims_db,
+                activate_if_inactive=True,
+                preferred_plugin_id=slot_a_trim_plugin,
+                allow_donorless_synthesis=allow_donorless_trim_synthesis,
+            )
         if track_volumes_db:
             builder.set_track_volumes(track_volumes_db)
         if group_actions:
@@ -842,32 +892,31 @@ def _merge_graph_volumes(
     return graph.recommended_slot_a_trims()
 
 
-def run_post_close_ptx_enhancement(
-    session_path: str | Path,
-    session: SessionContext,
-    created_tracks: list[tuple[str, str, ProToolsTrackStaging, TrackContext]],
-    *,
-    gain_mode: str = GAIN_MODE_CLIP_AND_FADER,
-    auto_group_folders: bool = True,
-    link_template_vcas: bool = True,
-    group_type: str = "Mix/Edit",
-    stage_bus_faders: bool = True,
-    pan_law_db: float = -3.0,
-    bus_fader_overrides: Mapping[str, float] | None = None,
-) -> tuple[bytes | None, dict[str, Any], SignalFlowGraph | None]:
-    """Build signal-flow DAG, clip-gain/fader maps, and VCA groups, then patch ``.ptx`` atomically."""
-    if not created_tracks or not is_valid_ptx_file(session_path):
-        return None, {"cleared_inputs": {}, "clip_gains": {}, "slot_a_trims": {}, "volumes": {}, "groups": []}, None
+def has_template_trim_donor(ptx: PtxSession, plugin_id: str) -> bool:
+    """Return True when *ptx* already contains a clean Slot A Trim donor matching *plugin_id*."""
+    pid = (plugin_id or "auto").strip().lower()
+    return any(
+        trk.slot_a_trim is not None
+        and trk.slot_a_trim.is_clean_donor
+        and (pid == "auto" or trk.slot_a_trim.plugin_id == pid)
+        for trk in ptx.tracks
+    )
 
-    raw_bytes = Path(session_path).read_bytes()
-    ptx = PtxSession.from_bytes(raw_bytes)
-    log_ptx_audit_caveats(ptx.audit(), str(session_path))
+
+def _collect_post_close_leaf_maps(
+    created_tracks: list[tuple[str, str, ProToolsTrackStaging, TrackContext]],
+) -> tuple[
+    list[str],
+    dict[str, float],
+    dict[str, float],
+    dict[str, tuple[TrackContext, ProToolsTrackStaging]],
+    dict[str, tuple[float, float, float]],
+]:
     clip_gains_db: dict[str, float] = {}
     track_volumes_db: dict[str, float] = {}
     leaf_entries: dict[str, tuple[TrackContext, ProToolsTrackStaging]] = {}
     leaf_gains: dict[str, tuple[float, float, float]] = {}
     created_names: list[str] = []
-
     for created_name, _tid, staging, track in created_tracks:
         created_names.append(created_name)
         if abs(staging.clip_gain_db) >= 0.05:
@@ -876,7 +925,41 @@ def run_post_close_ptx_enhancement(
             track_volumes_db[created_name] = staging.fader_db
         leaf_entries[created_name.lower()] = (track, staging)
         leaf_gains[created_name] = (staging.clip_gain_db, staging.fader_db, staging.baked_gain_db)
+    return created_names, clip_gains_db, track_volumes_db, leaf_entries, leaf_gains
 
+
+def run_post_close_ptx_enhancement(
+    session_path: str | Path,
+    session: SessionContext,
+    created_tracks: list[tuple[str, str, ProToolsTrackStaging, TrackContext]],
+    *,
+    gain_mode: str = GAIN_MODE_CLIP_AND_FADER,
+    trim_plugin: str = "auto",
+    auto_group_folders: bool = True,
+    link_template_vcas: bool = True,
+    group_type: str = "Mix/Edit",
+    stage_bus_faders: bool = True,
+    pan_law_db: float = -3.0,
+    bus_fader_overrides: Mapping[str, float] | None = None,
+    aax_availability: AaxTrimAvailability | None = None,
+) -> tuple[bytes | None, dict[str, Any], SignalFlowGraph | None]:
+    """Build signal-flow DAG, clip-gain/fader maps, and VCA groups, then patch ``.ptx`` atomically."""
+    if not created_tracks or not is_valid_ptx_file(session_path):
+        return None, {"cleared_inputs": {}, "clip_gains": {}, "slot_a_trims": {}, "volumes": {}, "groups": []}, None
+
+    raw_bytes = Path(session_path).read_bytes()
+    ptx = PtxSession.from_bytes(raw_bytes)
+    log_ptx_audit_caveats(ptx.audit(), str(session_path))
+    resolved_trim, allow_synth, avail, trim_warn = resolve_protools_trim_availability(
+        trim_plugin, aax_availability=aax_availability,
+    )
+    if trim_warn and has_template_trim_donor(ptx, resolved_trim):
+        trim_warn = None
+    if trim_warn:
+        log.warning(trim_warn)
+    created_names, clip_gains_db, track_volumes_db, leaf_entries, leaf_gains = _collect_post_close_leaf_maps(
+        created_tracks
+    )
     group_actions = (
         plan_folder_groups_and_vcas(ptx, created_names, link_vcas=link_template_vcas, group_type=group_type)
         if auto_group_folders
@@ -884,24 +967,25 @@ def run_post_close_ptx_enhancement(
     )
     dag_ptx = _apply_group_actions_in_memory(raw_bytes, group_actions) if group_actions else ptx
     sf_cfg = {**session.config, "protools_pan_law_db": pan_law_db}
-    attenuate_only = gain_mode != GAIN_MODE_CLIP_UNITY
-
-    def _lazy_leaf(track_name: str) -> LeafAudioInput | None:
-        pair = leaf_entries.get(track_name.lower())
-        return _load_leaf_audio_input(pair[0], pair[1]) if pair is not None else None
-
     graph: SignalFlowGraph | None = None
     slot_a_trims_db: dict[str, float] = {}
     if leaf_entries:
         graph = build_annotated_signal_flow(
             dag_ptx, None, sf_cfg,
             stage_bus_faders=stage_bus_faders,
-            attenuate_only=attenuate_only,
+            attenuate_only=(gain_mode != GAIN_MODE_CLIP_UNITY),
             strict_slot_a=True,
+            allow_missing_donor=(trim_warn is not None),
             allow_leaf_convergence=(gain_mode == GAIN_MODE_CLIP_AND_FADER and stage_bus_faders),
-            leaf_loader=_lazy_leaf,
+            leaf_loader=lambda name: (
+                _load_leaf_audio_input(*leaf_entries[name.lower()])
+                if name.lower() in leaf_entries else None
+            ),
             leaf_gains=leaf_gains,
             bus_fader_overrides=bus_fader_overrides,
+            preferred_trim_plugin=resolved_trim,
+            allow_donorless_synthesis=allow_synth,
+            aax_availability=avail,
         )
         slot_a_trims_db = _merge_graph_volumes(graph, created_names, track_volumes_db)
 
@@ -913,6 +997,8 @@ def run_post_close_ptx_enhancement(
         clear_input_tracks=created_names or None,
         clip_gains_db=clip_gains_db or None,
         slot_a_trims_db=slot_a_trims_db or None,
+        slot_a_trim_plugin=resolved_trim,
+        allow_donorless_trim_synthesis=allow_synth,
         track_volumes_db=track_volumes_db or None,
         group_actions=group_actions or None,
     )

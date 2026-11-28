@@ -720,6 +720,21 @@ post-close pass with automatic rollback if Pro Tools fails to reopen the session
   - `fader_only`: Leaves Clip Gain at `0.0 dB` and applies `fader_offset` only
     when transferring gain-baked prepared WAVs.
   - `none`: Leaves both Clip Gain and Track Faders untouched.
+- **Gain Insert Plugin (`protools_trim_plugin`, default `auto`):** Selects the
+  preferred Slot A gain-trim plugin auto-inserted on busses when needed:
+  - `auto` (`Auto (Template / Avid Trim)`): Prefers the template's cleanest
+    matching-format donor (`TrackControl > Trim > Protility`) and falls back to
+    donor-free stock **Avid Trim** synthesis if the template has no donor.
+  - `trim` (`Avid Trim`), `trackcontrol` (`DMG Audio TrackControl`), `protility`
+    (`Process.Audio Protility`): Prefers a matching template donor of that
+    plugin, or synthesizes donor-free when validated. On Windows and macOS with
+    a local Pro Tools AAX plugin cache, third-party choices are cross-validated
+    in Preferences (uncached choices are disabled with a `(not installed)`
+    suffix, while any previously saved uncached value is preserved verbatim with
+    an inline recovery banner; Avid `Trim` is always enabled). On Linux or
+    machines without a local AAX cache, all choices remain selectable. Existing
+    validated Slot A template trims are always patched in place and never
+    overwritten.
 - **Automatic Per-Folder Groups & Template VCA Linking (`protools_auto_group_folders`, `protools_link_template_vcas`, defaults `true`; `protools_group_type`, default `Mix/Edit`):**
   Creates or updates a Mix/Edit group per populated folder and links each group
   to its matching template VCA master (supporting up to 104 groups across all
@@ -766,13 +781,17 @@ post-close pass with automatic rollback if Pro Tools fails to reopen the session
   exports the annotated graph (including `recommended_slot_a_trims`,
   `balance_validation`, and `leaf_fader_shift_db`) under `daw_signal_flow` in
   JSON reports.
-- **DAWproject Mix Templates, VST3 Slot 1 Trim & Signal Flow (`dawproject_gain_mode`, `dawproject_insert_track_trim`, `dawproject_apply_trim_gain`, `dawproject_stage_bus_faders`, `dawproject_pan_law_db`, `dawproject_remove_unused_buses`):**
+- **DAWproject Mix Templates, VST3 Slot 1 Trim & Signal Flow (`dawproject_gain_mode`, `dawproject_insert_track_trim`, `dawproject_trim_plugin`, `dawproject_apply_trim_gain`, `dawproject_stage_bus_faders`, `dawproject_pan_law_db`, `dawproject_remove_unused_buses`):**
   DAWproject always exports atomically from a pre-existing `.dawproject` template
   (preserving the template untouched). In Phase 3, **Routing & Folders** shows each
   folder's bus channel, VST3 Slot 1 Trim donor status (excluding VST2 plugins), and
   output routing chain, while **Signal Flow** provides the same **Table** and
   **Graph** inspector capped at each template's `fader_ceiling_db` (default `+6.0 dB`).
-  Verified VST3 Trim donors (**DMG Audio TrackControl** / **Process.Audio Protility**)
-  clone into Slot 1 at unity (`0.0 dB`) by default; experimental `.vstpreset` gain
-  patching (`dawproject_apply_trim_gain`, default `false`) stays opt-in until
-  calibrated against your target DAW.
+  `dawproject_trim_plugin` (`auto`, `trackcontrol`, `protility`; default `auto`)
+  selects which verified VST3 Trim donor (**DMG Audio TrackControl** or
+  **Process.Audio Protility**) is cloned into Slot 1: `auto` picks the template's
+  most-used donor, while an explicit choice strictly filters template donors and
+  warns/skips Slot 1 auto-insertion if absent (never substituting the other
+  plugin). Matched VST3 Trim donors clone into Slot 1 at unity (`0.0 dB`) by
+  default; experimental `.vstpreset` gain patching (`dawproject_apply_trim_gain`,
+  default `false`) stays opt-in until calibrated against your target DAW.
