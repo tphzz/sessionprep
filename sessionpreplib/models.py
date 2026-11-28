@@ -15,6 +15,41 @@ class ConfigError(Exception):
     """Raised when configuration validation fails."""
 
 
+VALID_PARAM_IMPACT_SCOPES: frozenset[str] = frozenset({
+    "phase1",
+    "phase2",
+    "phase3",
+    "display",
+    "restart",
+})
+
+PARAM_IMPACT_LABELS: dict[str, str] = {
+    "phase1": "Re-runs Phase 1",
+    "phase2": "Re-runs Phase 2",
+    "phase3": "Applies in Phase 3",
+    "display": "Display only",
+    "restart": "Requires restart",
+}
+
+
+@dataclass(frozen=True)
+class ParamHelp:
+    """Structured user-facing behavioral documentation for a :class:`ParamSpec`.
+
+    Pure data (GUI-agnostic) consumed by Preferences and Session Config help
+    docks, popovers, tooltips, and documentation generators.
+    """
+
+    summary: str
+    what_it_controls: str
+    option_effects: dict[Any, str] | None = None
+    effect_low: str | None = None
+    effect_high: str | None = None
+    when_to_adjust: tuple[str, ...] = ()
+    interactions: tuple[str, ...] = ()
+    impact_scope: str = ""
+
+
 @dataclass(frozen=True)
 class ParamSpec:
     """Declarative specification for a single configuration parameter.
@@ -38,6 +73,8 @@ class ParamSpec:
     nullable: bool = False           # True if None is valid
     presentation_only: bool = False  # True → changing this key never requires re-analysis
     widget_hint: str | None = None   # rendering hint for the GUI widget factory (never read by the library)
+    group: str | None = None         # optional semantic section card title in GUI
+    help: ParamHelp | None = None    # optional structured behavioral documentation
 
 
 class Severity(Enum):

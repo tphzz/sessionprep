@@ -141,7 +141,7 @@ See [DEVELOPMENT.md](DEVELOPMENT.md) for full development setup, building, and a
 
 ### Configuration & logging
 
-- **Preferences (`File → Preferences`):** Stored in `sessionprep.config.json` in your user config directory (`Global` tab for HiDPI scale, project directory, colors, and group presets; `Config Presets` tab for named Analysis/Detector/Processor/DAW parameter presets).
+- **Preferences (`File → Preferences`):** Stored in `sessionprep.config.json` in your user config directory (`Global` tab for HiDPI scale, project directory, colors, and group presets; `Config Presets` tab for named Analysis/Detector/Processor/DAW parameter presets). Settings are organized into semantic section cards with a live **Filter settings…** search box, collapsible **PTSL Connection Settings** in Pro Tools offline mode, live **Signal Chain Preview** strips for Pro Tools and DAWproject gain staging, and an on-demand **Setting Help** dock (`?` button or `F1`, `Esc` to close) explaining what every parameter controls, how options or lower/higher values affect your mix, interactions, and lifecycle impact.
 - **Session overrides:** Phase 2 **Config** inherits from the selected preset and tracks per-session overrides with blue change markers; individual reset buttons or **Revert to Preset** restore preset values. DAW and report display changes apply immediately without reanalysis.
 - **Logging:** A rotating log file (`sessionprep.log`) is written to the same config directory. Set `SP_LOG_LEVEL` to `DEBUG`, `INFO` (default), `WARNING`, or `NONE` to control verbosity.
 

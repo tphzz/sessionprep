@@ -54,6 +54,7 @@ warn_unused_ignores = true
 files = [
     "sessionpreplib/paths.py",
     "sessionpreplib/models.py",
+    "sessionpreplib/param_help.py",
     "sessionpreplib/gain_staging.py",
     "sessionpreplib/topology.py",
     "sessionpreplib/file_io.py",
@@ -123,6 +124,10 @@ files = [
     "sessionprepgui/daw/signal_flow_panel.py",
     "sessionprepgui/daw/signal_flow_graph_view.py",
     "sessionprepgui/daw/signal_flow_controller.py",
+    "sessionprepgui/prefs/section_card.py",
+    "sessionprepgui/prefs/help_dock.py",
+    "sessionprepgui/prefs/help_controller.py",
+    "sessionprepgui/prefs/signal_chain_preview.py",
     "sessionprepgui/prefs/protools_prefs.py",
     "sessionprepgui/detail/controller.py",
     "sessionprepgui/detail/repair_preview.py",

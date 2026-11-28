@@ -43,6 +43,7 @@ from .protools_prefs import (
     install_protools_mode_wiring,
     install_protools_trim_plugin_wiring,
 )
+from .signal_chain_preview import build_dawproject_signal_chain_preview
 
 
 # ---------------------------------------------------------------------------
@@ -580,7 +581,6 @@ def _register_processor_pages(tree, build_page, register_page, repair_params) ->
 
     repair_item = QTreeWidgetItem(proc_parent, ["Corrective processing"])
     repairs = build_page("processors.corrective", repair_params)
-    repairs.layout().insertWidget(0, QLabel("<b>Automatically select matching repairs</b>"))
     register_page(repair_item, repairs, "processors.corrective")
 
 
@@ -637,8 +637,19 @@ def _register_daw_pages(
             tpl_widget = DawProjectTemplatesWidget()
             tpl_widget.set_templates(dp_sections.get(dp.id, {}).get("dawproject_templates", []))
             daw_custom_widgets["dawproject"] = tpl_widget
-            pg.layout().insertWidget(pg.layout().count() - 1, tpl_widget)
-            install_dawproject_trim_wiring(widgets_dict.get(section_key, []))
+            cards = getattr(pg, "_section_cards", {})
+            general_card = cards.get("General & Mix Templates")
+            if general_card is not None:
+                general_card.add_extra_widget(tpl_widget)
+            else:
+                pg.layout().insertWidget(pg.layout().count() - 1, tpl_widget)
+            dp_widgets = widgets_dict.get(section_key, [])
+            install_dawproject_trim_wiring(dp_widgets)
+            dp_preview = build_dawproject_signal_chain_preview(dp_widgets)
+            gain_card = cards.get("Gain Staging & Slot 1 VST3 Trim")
+            if gain_card is not None:
+                gain_card.add_extra_widget(dp_preview)
+            pg._signal_chain_preview = dp_preview  # type: ignore[attr-defined]
         elif dp.id == "protools":
             pt_widget = ProToolsTemplatesWidget()
             pt_widget.set_templates(dp_sections.get(dp.id, {}).get("protools_templates", []))
@@ -667,10 +678,12 @@ def build_config_pages(
         def reset(key: str, widget: QWidget) -> None:
             on_reset(f"{prefix}.{key}", widget)
 
+        collapsible = frozenset({"PTSL Connection Settings"}) if section == "daw_processors.protools" else None
         page, widgets_dict[section] = _build_param_page(
             params,
             _config_section_values(preset, section),
             on_reset=reset if on_reset is not None else None,
+            collapsible_groups=collapsible,
         )
         return page
 
@@ -705,10 +718,10 @@ def load_config_widgets(
         reference = (None if reference_preset is None
                      else _config_section_values(reference_preset, section))
         for key, widget in widgets:
-            _set_widget_value(widget, values.get(key, widget._param_spec.default))
             if reference is not None:
                 widget._set_param_reference(
                     preset_value=reference.get(key, widget._param_spec.default))
+            _set_widget_value(widget, values.get(key, widget._param_spec.default))
 
     for processor_id, widget in (daw_custom_widgets or {}).items():
         values = _config_section_values(preset, f"daw_processors.{processor_id}")

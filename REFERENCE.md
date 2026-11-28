@@ -685,7 +685,7 @@ post-close pass with automatic rollback if Pro Tools fails to reopen the session
   present, Phase 3 **Fetch** reads folder topology offline in milliseconds without
   launching Pro Tools. **Transfer Mode** defaults to **Offline .ptx Writer**
   (`offline_ptx`), with **Live PTSL + .ptx Hybrid** (`ptsl_hybrid`) available as an
-  option. Offline mode disables PTSL connection controls in Preferences, validates local template/project
+  option. Offline mode auto-collapses and disables PTSL connection controls in Preferences, validates local template/project
   readiness offline in Phase 3 without PTSL prompts, stages BWF/UMID-linked WAVs into
   `<project_dir>/<session_name>/Audio Files/` (resampling/converting if needed), and
   writes complete Pro Tools `.ptx` sessions directly from `.ptxt`/`.ptx` templates

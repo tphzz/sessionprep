@@ -127,7 +127,7 @@ def test_generated_reset_faces_follow_existing_field_paint_and_hit_target(qapp, 
             y
             for y in range(round(origin.y() * scale),
                            round((origin.y() + widget.height()) * scale))
-            if image.pixelColor(x, y).name() != "#1e1e1e"
+            if image.pixelColor(x, y).name() not in {"#1e1e1e", "#242424"}
         ]
         assert rows
         return min(rows), max(rows) + 1

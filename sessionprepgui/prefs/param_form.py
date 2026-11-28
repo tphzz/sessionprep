@@ -17,13 +17,20 @@ from PySide6.QtGui import QIcon, QPainter, QPixmap
 
 from ..controls import FormActionButton, FormBrowseButton, FormDoubleSpinBox, FormSpinBox
 from ..icons import icon
-from ..theme import CONTENT_INSET, argb_to_qcolor as _argb_to_qcolor
+from ..theme import COLORS, CONTENT_INSET, argb_to_qcolor as _argb_to_qcolor
+from sessionpreplib.param_help import (
+    group_param_specs,
+    resolve_choice_labels,
+    resolve_param_help,
+)
+from .section_card import CollapsibleSectionCard, SettingsSectionCard
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
     QFileDialog,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -141,17 +148,23 @@ def _build_widget(
     value: Any,
     *,
     reset_to_preset: Callable[[QWidget], None] | None = None,
+    embedded_path_picker: bool = False,
 ) -> QWidget:
     """Create an appropriate input widget for a ParamSpec and set its value."""
     hint = getattr(spec, "widget_hint", None)
     if hint in _PATH_HINT_MODES:
-        picker = PathPicker(spec, mode=_PATH_HINT_MODES[hint], reset_to_preset=reset_to_preset)
+        picker = PathPicker(
+            spec,
+            mode=_PATH_HINT_MODES[hint],
+            reset_to_preset=reset_to_preset,
+            embedded_in_row=embedded_path_picker,
+        )
         _set_widget_value(picker, value)
         return picker
 
     if spec.choices is not None:
         w: QWidget = QComboBox()
-        choice_labels = getattr(spec, "choice_labels", None) or {}
+        choice_labels = resolve_choice_labels(spec)
         for c in spec.choices:
             w.addItem(choice_labels.get(c, str(c)), c)
         idx = w.findData(value)
@@ -247,52 +260,96 @@ def _reference(spec: Any, preset_value: Any) -> tuple[str, Any]:
 
 
 def _format_choice_list(spec: Any) -> str:
-    labels = getattr(spec, "choice_labels", None) or {}
+    labels = resolve_choice_labels(spec)
     if labels:
         return ", ".join(f"{labels[c]} ({c})" if c in labels else str(c) for c in spec.choices)
     return ", ".join(str(c) for c in spec.choices)
 
 
 def _format_ref_value(spec: Any, value: Any) -> str:
-    labels = getattr(spec, "choice_labels", None) or {}
+    labels = resolve_choice_labels(spec)
     if value in labels:
         return labels[value]
     return str(value)
 
 
 def _build_tooltip(spec: Any, *, preset_value: Any = _BUILT_IN) -> str:
-    """Build a rich tooltip with key, reference value, and range info."""
-    parts = [f"<b>{spec.label}</b>"]
-    if spec.description:
-        parts.append(f"<br/>{spec.description}")
-    parts.append(f"<br/><br/>Config key: <code>{spec.key}</code>")
-    label, value = _reference(spec, preset_value)
-    parts.append(f"<br/>{label}: <b>{escape(_format_ref_value(spec, value))}</b>")
-    if spec.min is not None or spec.max is not None:
-        lo = str(spec.min) if spec.min is not None else "\u2212\u221e"
-        hi = str(spec.max) if spec.max is not None else "\u221e"
-        parts.append(f"<br/>Range: {lo} \u2013 {hi}")
-    if spec.choices:
-        parts.append(f"<br/>Choices: {escape(_format_choice_list(spec))}")
-    return "".join(parts)
+    """Build a concise 2-line behavioral hover tooltip with reference value."""
+    help_info = resolve_param_help(spec)
+    title = escape(str(spec.label or spec.key))
+    summary = escape(help_info.summary)
+    ref_label, ref_value = _reference(spec, preset_value)
+    shown = ref_value if ref_value == "(empty)" else _format_ref_value(spec, ref_value)
+    return (
+        f"<b>{title}</b><br/>{summary}<br/>"
+        f"<span style='color:{COLORS['metadata']};'>{ref_label}: "
+        f"<b>{escape(str(shown))}</b> &nbsp;&bull;&nbsp; "
+        "Click ? or press F1 for details</span>"
+    )
 
 
 def _build_subtext(spec: Any, *, preset_value: Any = _BUILT_IN) -> str:
-    """Build visible subtext with description, type, range, and reference."""
-    parts = []
-    if spec.description:
-        parts.append(spec.description)
-    meta = [f"Type: {_type_label(spec.type)}"]
-    if spec.min is not None or spec.max is not None:
-        lo = str(spec.min) if spec.min is not None else "\u2212\u221e"
-        hi = str(spec.max) if spec.max is not None else "\u221e"
-        meta.append(f"Range: {lo} \u2013 {hi}")
-    if spec.choices:
-        meta.append(f"Choices: {_format_choice_list(spec)}")
-    label, value = _reference(spec, preset_value)
-    meta.append(f"{label}: {_format_ref_value(spec, value)}")
-    parts.append("  \u2022  ".join(meta))
-    return "\n".join(parts)
+    """Return empty string in Preferences (summary lives in tooltip/Help) or Preset ref in Session Config."""
+    if preset_value is _BUILT_IN:
+        return ""
+    ref_label, ref_value = _reference(spec, preset_value)
+    shown = ref_value if value_is_empty(ref_value) else _format_ref_value(spec, ref_value)
+    return f"{ref_label}: {shown}"
+
+
+def value_is_empty(val: Any) -> bool:
+    return val == "(empty)"
+
+
+_PARAM_ROW_STYLE = f"""
+    QFrame#paramRowContainer {{
+        background-color: transparent;
+        border: none;
+        border-left: 3px solid transparent;
+        border-radius: 3px;
+    }}
+    QFrame#paramRowContainer:hover {{
+        background-color: #2a2a2a;
+    }}
+    QFrame#paramRowContainer[selectedRow="true"] {{
+        background-color: #262e39;
+        border-left: 3px solid {COLORS["information"]};
+    }}
+"""
+
+
+class _RowHelpButton(QPushButton):
+    """Compact round inline ``?`` button (TabFocus only so clicks never leave a blue ring)."""
+
+    def __init__(self, spec: Any, parent: QWidget | None = None) -> None:
+        super().__init__("?", parent)
+        name = str(getattr(spec, "label", "") or getattr(spec, "key", "setting"))
+        self.setObjectName("paramHelpButton")
+        self.setFixedSize(22, 22)
+        self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip(f"Show help for {name} (F1)")
+        self.setAccessibleName(f"Help for {name}")
+        self.setStyleSheet(
+            f"QPushButton#paramHelpButton {{ background-color: #2f2f2f; color: {COLORS['metadata']}; "
+            "border: 1px solid #484848; border-radius: 11px; padding: 0; font-size: 8.5pt; font-weight: 600; } "
+            f"QPushButton#paramHelpButton:hover {{ background-color: #3f3f3f; color: {COLORS['heading']}; "
+            f"border-color: {COLORS['information']}; }} "
+            f"QPushButton#paramHelpButton:focus {{ border: 2px solid {COLORS['information']}; }}"
+        )
+
+    def event(self, event) -> bool:
+        if event.type() == QEvent.Type.ShortcutOverride and event.key() == Qt.Key.Key_Space:
+            event.accept()
+            return True
+        return super().event(event)
+
+    def keyPressEvent(self, event) -> None:
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            self.click()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
 
 class ConfigResetButton(FormActionButton):
@@ -382,21 +439,29 @@ class _FieldResetButton(ConfigResetButton):
 
 def _set_param_reference(
     spec: Any, editor: QWidget, label: QLabel, subtext: QLabel, reset: QPushButton,
-    *, preset_value: Any = _BUILT_IN,
+    *, preset_value: Any = _BUILT_IN, target: QWidget | None = None,
 ) -> None:
     tooltip = _build_tooltip(spec, preset_value=preset_value)
     for widget in (editor, label, subtext):
         widget.setToolTip(tooltip)
-    subtext.setText(_build_subtext(spec, preset_value=preset_value))
+    owner = target if target is not None else editor
+    row_container = getattr(owner, "_param_row_container", None)
+    if isinstance(row_container, QWidget):
+        row_container.setToolTip(tooltip)
+    sub_text = _build_subtext(spec, preset_value=preset_value)
+    subtext.setText(sub_text)
+    subtext.setVisible(bool(sub_text))
+    ref_label, ref_value = _reference(spec, preset_value)
+    owner._param_ref_label = ref_label
+    owner._param_ref_value = spec.default if preset_value is _BUILT_IN else preset_value
     name = spec.label or spec.key
     if preset_value is _BUILT_IN:
         reset.setAccessibleName(f"Reset {name} to default")
         value = "empty" if spec.default == "" else _format_ref_value(spec, spec.default)
-        reset.setToolTip(f"Reset to default ({value})")
+        reset.setToolTip(f"<p>Reset to default ({escape(str(value))})</p>")
     else:
         reset.setAccessibleName(f"Use preset value for {name}")
-        _, value = _reference(spec, preset_value)
-        shown = value if value == "(empty)" else _format_ref_value(spec, value)
+        shown = ref_value if ref_value == "(empty)" else _format_ref_value(spec, ref_value)
         reset.setToolTip(f"<p>Use preset value for {escape(name)}<br/>{escape(str(shown))}</p>")
 
 
@@ -440,6 +505,7 @@ class PathPicker(QWidget):
         file_filter: str = "",
         show_recursive: bool = False,
         reset_to_preset: Callable[[QWidget], None] | None = None,
+        embedded_in_row: bool = False,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -449,7 +515,10 @@ class PathPicker(QWidget):
         self._file_filter = file_filter
         self._show_recursive = show_recursive
         self._reset_to_preset = reset_to_preset
+        self._embedded_in_row = embedded_in_row
         self._line_edit: QLineEdit
+        self._browse_btn: FormBrowseButton
+        self._reset_btn: _FieldResetButton
         self._recursive_cb: QCheckBox | None = None
         self._build_ui()
 
@@ -482,47 +551,52 @@ class PathPicker(QWidget):
         spec = self._spec
         placeholder = "" if spec.default else "(system default)"
 
-        # Input row: label | line-edit | Browse… | ↺
         self._line_edit = QLineEdit()
+        self._line_edit.setMinimumWidth(100)
         self._line_edit.setPlaceholderText(placeholder)
         self._line_edit.textEdited.connect(self._on_text_edited)
 
         browse_btn = FormBrowseButton()
         browse_btn.setToolTip("Open file browser")
         browse_btn.clicked.connect(self._browse)
+        self._browse_btn = browse_btn
 
         reset_btn = _FieldResetButton(browse_btn)
         reset_btn.clicked.connect(self._reset_path)
-
-        name_lbl = QLabel(f"<b>{spec.label}</b>")
+        self._reset_btn = reset_btn
 
         input_row = QHBoxLayout()
         input_row.setContentsMargins(0, 0, 0, 0)
-        input_row.setSpacing(8)
-        input_row.addWidget(name_lbl, 0)
+        input_row.setSpacing(6)
+        name_lbl: QLabel | None = None
+        if not self._embedded_in_row:
+            name_lbl = QLabel(f"<b>{escape(str(spec.label))}</b>")
+            input_row.addWidget(name_lbl, 0)
         input_row.addWidget(self._line_edit, 1)
         input_row.addWidget(browse_btn)
         input_row.addWidget(reset_btn)
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
-        outer.setSpacing(2)
+        outer.setSpacing(3)
         outer.addLayout(input_row)
 
-        # Optional recursive checkbox (FOLDER mode only)
         if self._show_recursive and self._mode is PathPickerMode.FOLDER:
             self._recursive_cb = QCheckBox("Include subfolders")
             outer.addWidget(self._recursive_cb)
 
-        # Description subtext — matches _build_param_page visual style
-        sub = QLabel()
-        sub.setTextFormat(Qt.TextFormat.PlainText)
-        sub.setWordWrap(True)
-        sub.setStyleSheet("color: #888; font-size: 9pt;")
-        outer.addWidget(sub)
-        self._set_param_reference = partial(
-            _set_param_reference, spec, self._line_edit, name_lbl, sub, reset_btn)
-        self._set_param_reference()
+        self._param_row_container = self
+        self._param_row_layout = outer
+        if not self._embedded_in_row:
+            assert name_lbl is not None
+            sub = QLabel()
+            sub.setTextFormat(Qt.TextFormat.PlainText)
+            sub.setWordWrap(True)
+            sub.setStyleSheet(f"color: {COLORS['metadata']}; font-size: 8.5pt;")
+            outer.addWidget(sub)
+            self._set_param_reference = partial(
+                _set_param_reference, spec, self._line_edit, name_lbl, sub, reset_btn, target=self)
+            self._set_param_reference()
 
     def _reset_path(self) -> None:
         if self._reset_to_preset is None:
@@ -560,66 +634,106 @@ class PathPicker(QWidget):
 SETTINGS_PAGE_MARGIN = CONTENT_INSET
 
 
+def _build_param_row(
+    spec: Any,
+    val: Any,
+    *,
+    reset_to_preset: Callable[[QWidget], None] | None = None,
+) -> tuple[QWidget, QWidget]:
+    """Build one compact selectable parameter row widget and return ``(row_container, editor)``."""
+    w = _build_widget(spec, val, reset_to_preset=reset_to_preset, embedded_path_picker=True)
+    reference = val if reset_to_preset is not None else _BUILT_IN
+
+    row_container = QFrame()
+    row_container.setObjectName("paramRowContainer")
+    row_container.setProperty("selectedRow", False)
+    row_container.setStyleSheet(_PARAM_ROW_STYLE)
+    param_box = QVBoxLayout(row_container)
+    param_box.setContentsMargins(6, 4, 6, 4)
+    param_box.setSpacing(2)
+
+    row = QHBoxLayout()
+    row.setContentsMargins(0, 0, 0, 0)
+    row.setSpacing(6)
+    name_label = QLabel(f"<b>{escape(str(spec.label))}</b>", row_container)
+    name_label.setStyleSheet("background: transparent;")
+    help_btn = _RowHelpButton(spec, row_container)
+    row.addWidget(name_label, 0)
+    row.addWidget(help_btn, 0)
+    w.setParent(row_container)
+
+    if isinstance(w, PathPicker):
+        row.addWidget(w, 1)
+        reset_btn: QPushButton = w._reset_btn
+    else:
+        row.addStretch(1)
+        row.addWidget(w, 0)
+        reset_btn = _FieldResetButton(w)
+        reset_btn.setParent(row_container)
+        reset = (
+            partial(_set_widget_value, w, spec.default)
+            if reset_to_preset is None
+            else partial(reset_to_preset, w)
+        )
+        reset_btn.clicked.connect(lambda _checked=False, action=reset: action())
+        row.addWidget(reset_btn, 0)
+    param_box.addLayout(row)
+
+    sub_label = QLabel(row_container)
+    sub_label.setTextFormat(Qt.TextFormat.PlainText)
+    sub_label.setWordWrap(True)
+    sub_label.setStyleSheet(f"color: {COLORS['metadata']}; font-size: 8.5pt; background: transparent;")
+    param_box.addWidget(sub_label)
+
+    w._param_row_widgets = (name_label, sub_label, reset_btn)
+    w._param_row_container = row_container
+    w._param_row_layout = param_box
+    w._param_help_button = help_btn
+    editor_target = w._line_edit if isinstance(w, PathPicker) else w
+    w._set_param_reference = partial(
+        _set_param_reference, spec, editor_target, name_label, sub_label, reset_btn, target=w
+    )
+    w._set_param_reference(preset_value=reference)
+    return row_container, w
+
+
 def _build_param_page(
     params: list[Any],
     values: dict[str, Any],
-    *, on_reset: Callable[[str, QWidget], None] | None = None,
+    *,
+    on_reset: Callable[[str, QWidget], None] | None = None,
+    collapsible_groups: frozenset[str] | set[str] | None = None,
 ) -> tuple[QWidget, list[tuple[str, QWidget]]]:
-    """Build a scrollable form page for a list of ParamSpecs.
+    """Build a grouped section-card form page for a list of ParamSpecs.
 
     Returns ``(page_widget, [(key, widget), ...])``
     """
     page = QWidget()
     outer = QVBoxLayout(page)
     outer.setContentsMargins(
-        SETTINGS_PAGE_MARGIN, SETTINGS_PAGE_MARGIN, SETTINGS_PAGE_MARGIN, SETTINGS_PAGE_MARGIN)
-    outer.setSpacing(12)
+        SETTINGS_PAGE_MARGIN, SETTINGS_PAGE_MARGIN, SETTINGS_PAGE_MARGIN, SETTINGS_PAGE_MARGIN
+    )
+    outer.setSpacing(10)
     widgets: list[tuple[str, QWidget]] = []
-    for spec in params:
-        val = values.get(spec.key, spec.default)
-        reset_to_preset = partial(on_reset, spec.key) if on_reset is not None else None
-        w = _build_widget(spec, val, reset_to_preset=reset_to_preset)
-        reference = val if reset_to_preset is not None else _BUILT_IN
+    section_cards: dict[str, SettingsSectionCard] = {}
+    collapsible = collapsible_groups or ()
 
-        # Self-contained widgets (e.g. PathPicker) already render their own
-        # label, subtext, and reset button — add them directly.
-        if isinstance(w, PathPicker):
-            w._set_param_reference(preset_value=reference)
-            outer.addWidget(w)
-            widgets.append((spec.key, w))
-            continue
+    for group_title, group_specs in group_param_specs(params):
+        card: SettingsSectionCard
+        if group_title in collapsible:
+            card = CollapsibleSectionCard(group_title, expanded=True, parent=page)
+        else:
+            card = SettingsSectionCard(group_title, parent=page)
+        for spec in group_specs:
+            val = values.get(spec.key, spec.default)
+            reset_to_preset = partial(on_reset, spec.key) if on_reset is not None else None
+            row_container, editor = _build_param_row(spec, val, reset_to_preset=reset_to_preset)
+            card.add_row(row_container)
+            widgets.append((spec.key, editor))
+        outer.addWidget(card)
+        section_cards[group_title] = card
 
-        row = QHBoxLayout()
-        row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(8)
-        name_label = QLabel(f"<b>{spec.label}</b>")
-        row.addWidget(name_label, 1)
-        row.addWidget(w, 0)
-
-        reset_btn = _FieldResetButton(w)
-        reset = (partial(_set_widget_value, w, spec.default)
-                 if reset_to_preset is None else partial(reset_to_preset, w))
-        reset_btn.clicked.connect(lambda _checked=False, action=reset: action())
-        row.addWidget(reset_btn)
-
-        param_box = QVBoxLayout()
-        param_box.setContentsMargins(0, 0, 0, 0)
-        param_box.setSpacing(2)
-        param_box.addLayout(row)
-
-        sub_label = QLabel()
-        sub_label.setTextFormat(Qt.TextFormat.PlainText)
-        sub_label.setWordWrap(True)
-        sub_label.setStyleSheet("color: #888; font-size: 9pt;")
-        param_box.addWidget(sub_label)
-        w._param_row_widgets = (name_label, sub_label, reset_btn)
-        w._set_param_reference = partial(
-            _set_param_reference, spec, w, name_label, sub_label, reset_btn)
-        w._set_param_reference(preset_value=reference)
-
-        outer.addLayout(param_box)
-        widgets.append((spec.key, w))
-
+    page._section_cards = section_cards  # type: ignore[attr-defined]
     outer.addStretch()
     return page, widgets
 

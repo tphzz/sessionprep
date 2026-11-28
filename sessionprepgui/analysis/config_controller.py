@@ -33,6 +33,7 @@ from sessionpreplib.rendering import build_diagnostic_summary
 from ..change_marker import MARKER_COLUMN_WIDTH, set_item_marker, set_tab_marker
 from ..controls import content_splitter, fit_navigation_pane, inset_pane, settings_scroll_area
 from ..prefs.config_pages import _config_section_values
+from ..prefs.help_controller import SettingsHelpController
 from ..prefs.param_form import ConfigResetButton, _read_widget, _set_widget_value
 from ..prefs.param_widgets import build_config_pages, load_config_widgets
 from ..settings import build_defaults, save_config
@@ -84,6 +85,7 @@ class SessionConfigController(QObject):
 
         self.session_widgets: dict[str, list[tuple[str, QWidget]]] = {}
         self.session_page_index: dict[int, int] = {}
+        self.session_item_keys: dict[int, str] = {}
         self.session_dirty_items: dict[str, Any] = {}
         self.session_daw_custom_widgets: dict[str, Any] = {}
         self._loading_widgets = False
@@ -99,6 +101,8 @@ class SessionConfigController(QObject):
         layout.setContentsMargins(DETAIL_TAB_INSET, DETAIL_TAB_INSET, DETAIL_TAB_INSET, 0)
         layout.setSpacing(0)
 
+        self.help_controller = SettingsHelpController(page, dock_parent=page)
+
         desc = QLabel(
             "Session-local config adjustments. Changes here apply only to the current session."
         )
@@ -108,32 +112,54 @@ class SessionConfigController(QObject):
         layout.addSpacing(DETAIL_TAB_INSET)
 
         layout.addLayout(self._build_header())
-        layout.addWidget(self._build_tree_and_stack(), 1)
+        body_row = QHBoxLayout()
+        body_row.setContentsMargins(0, 0, 0, 0)
+        body_row.setSpacing(0)
+        body_row.addWidget(self._build_tree_and_stack(), 1)
+        body_row.addWidget(self.help_controller.dock, 0)
+        layout.addLayout(body_row, 1)
         self._build_session_pages()
 
         self.session_tree.expandAll()
         first = self.session_tree.topLevelItem(0)
         if first:
             self.session_tree.setCurrentItem(first)
+            self.help_controller.set_active_page(self.session_item_keys.get(id(first), "analysis"))
         return page
 
-    def _build_header(self) -> QHBoxLayout:
-        header = QHBoxLayout()
-        header.setSpacing(8)
-        header.addWidget(QLabel("Config Preset:"))
+    def _build_header(self) -> QVBoxLayout:
+        wrapper = QVBoxLayout()
+        wrapper.setContentsMargins(0, 0, 0, 4)
+        wrapper.setSpacing(4)
+
+        preset_row = QHBoxLayout()
+        preset_row.setContentsMargins(0, 0, 0, 0)
+        preset_row.setSpacing(8)
+        preset_row.addWidget(QLabel("Config Preset:"))
         self.config_preset_combo = QComboBox()
-        self.config_preset_combo.setMinimumWidth(140)
+        self.config_preset_combo.setMinimumWidth(110)
         self.populate_config_preset_combo()
         self.config_preset_combo.currentTextChanged.connect(self.on_config_preset_changed)
-        header.addWidget(self.config_preset_combo)
-        header.addStretch()
+        preset_row.addWidget(self.config_preset_combo)
+        preset_row.addStretch()
         reset_btn = ConfigResetButton("Revert to Preset")
         reset_btn.setToolTip(
             "Discard all session-specific changes and reload from the selected config preset."
         )
         reset_btn.clicked.connect(self.on_session_config_reset)
-        header.addWidget(reset_btn)
-        return header
+        preset_row.addWidget(reset_btn)
+        wrapper.addLayout(preset_row)
+
+        tools_row = QHBoxLayout()
+        tools_row.setContentsMargins(0, 0, 0, 0)
+        tools_row.setSpacing(8)
+        self.filter_edit = self.help_controller.build_filter_edit(min_width=120)
+        self.filter_edit.setMaximumWidth(16777215)
+        tools_row.addWidget(self.filter_edit, 1)
+        self.help_toggle_btn = self.help_controller.build_help_toggle_button()
+        tools_row.addWidget(self.help_toggle_btn, 0)
+        wrapper.addLayout(tools_row)
+        return wrapper
 
     def _build_tree_and_stack(self):
         splitter = content_splitter()
@@ -164,6 +190,14 @@ class SessionConfigController(QObject):
             self.session_page_index[id(tree_item)] = idx
             if dirty_key:
                 self.session_dirty_items[dirty_key] = tree_item
+                self.session_item_keys[id(tree_item)] = dirty_key
+                self.help_controller.register_page(
+                    dirty_key,
+                    page,
+                    tree_item.text(0),
+                    self.session_widgets.get(dirty_key, []),
+                    tree_item=tree_item,
+                )
 
         self.session_daw_custom_widgets = build_config_pages(
             self.session_tree,
@@ -180,6 +214,9 @@ class SessionConfigController(QObject):
         idx = self.session_page_index.get(id(current))
         if idx is not None:
             self.session_stack.setCurrentIndex(idx)
+        key = self.session_item_keys.get(id(current))
+        if key:
+            self.help_controller.set_active_page(key)
 
     # ── Preset combo & widget loading ────────────────────────────────────
 
@@ -232,6 +269,7 @@ class SessionConfigController(QObject):
         finally:
             self._loading_widgets = False
         self.refresh_dirty_indicators()
+        self.help_controller.refresh_active()
 
     # ── Reset & edit handlers ────────────────────────────────────────────
 

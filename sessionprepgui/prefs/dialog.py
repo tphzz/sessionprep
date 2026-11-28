@@ -10,6 +10,7 @@ import copy
 import re
 from typing import Any
 
+from PySide6.QtCore import Qt
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -17,6 +18,7 @@ from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
     QDoubleSpinBox,
+    QHBoxLayout,
     QHeaderView,
     QLineEdit,
     QMessageBox,
@@ -31,6 +33,7 @@ from PySide6.QtWidgets import (
 
 from ..settings import _build_default_config_preset
 from .config_pages import build_config_pages, load_config_widgets, read_config_widgets
+from .help_controller import SettingsHelpController
 from .page_colors import ColorsPage
 from .page_general import GeneralPage
 from .page_groups import GroupsPage
@@ -130,6 +133,25 @@ class PreferencesDialog(QDialog):
             "Default",
         )
 
+    def _active_help_controller(self) -> SettingsHelpController:
+        if self._tabs.currentIndex() == self._global_tab_index:
+            return self._global_help_ctrl
+        return self._preset_help_ctrl
+
+    def keyPressEvent(self, event) -> None:
+        key = event.key()
+        if key == Qt.Key.Key_Escape:
+            ctrl = self._active_help_controller()
+            if ctrl.is_help_visible():
+                ctrl.close_help(restore_focus=True)
+                event.accept()
+                return
+        elif key == Qt.Key.Key_F1:
+            self._active_help_controller().open_help_for_focused()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
     # ── UI construction ───────────────────────────────────────────────
 
     def _init_ui(self) -> None:
@@ -162,50 +184,102 @@ class PreferencesDialog(QDialog):
     def _build_global_tab(self) -> QWidget:
         tab = QWidget()
         layout = QVBoxLayout(tab)
-        layout.setContentsMargins(WINDOW_MARGIN, 0, WINDOW_MARGIN, 0)
+        layout.setContentsMargins(WINDOW_MARGIN, WINDOW_MARGIN, WINDOW_MARGIN, 0)
+        layout.setSpacing(0)
+
+        self._global_help_ctrl = SettingsHelpController(tab, dock_parent=tab)
+        hdr = QHBoxLayout()
+        hdr.setContentsMargins(0, 0, 0, 4)
+        hdr.setSpacing(8)
+        hdr.addStretch(1)
+        self._global_filter_edit = self._global_help_ctrl.build_filter_edit(tab)
+        self._global_help_btn = self._global_help_ctrl.build_help_toggle_button(tab)
+        hdr.addWidget(self._global_filter_edit)
+        hdr.addWidget(self._global_help_btn)
+        layout.addLayout(hdr)
 
         splitter = content_splitter()
-        self._global_tree = QTreeWidget()
-        self._global_tree.setColumnCount(2)
-        self._global_tree.setHeaderHidden(True)
-        self._global_tree.setMinimumWidth(140)
-        self._global_tree.setMaximumWidth(200)
-        self._global_tree.header().setStretchLastSection(False)
-        self._global_tree.header().setSectionResizeMode(0, QHeaderView.Stretch)
-        self._global_tree.header().setSectionResizeMode(1, QHeaderView.Fixed)
-        self._global_tree.setColumnWidth(1, MARKER_COLUMN_WIDTH)
+        self._global_tree = self._make_nav_tree(140, 200)
         splitter.addWidget(inset_pane(
             self._global_tree, (0, WINDOW_MARGIN, WINDOW_MARGIN, WINDOW_MARGIN)))
-
         self._global_stack = QStackedWidget()
         splitter.addWidget(inset_pane(self._global_stack, (0, 0, 0, WINDOW_MARGIN)))
         splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
         fit_navigation_pane(splitter)
-        layout.addWidget(splitter, 1)
+
+        body = QHBoxLayout()
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(0)
+        body.addWidget(splitter, 1)
+        body.addWidget(self._global_help_ctrl.dock, 0)
+        layout.addLayout(body, 1)
 
         self._global_page_index: dict[int, int] = {}
+        self._global_item_keys: dict[int, str] = {}
+        self._populate_global_pages()
+        return tab
 
-        def add(label: str, page: QWidget) -> QTreeWidgetItem:
+    def _populate_global_pages(self) -> None:
+        def add(key: str, label: str, page: QWidget) -> QTreeWidgetItem:
             item = QTreeWidgetItem(self._global_tree, [label, ""])
             item.setFont(0, QFont("", -1, QFont.Bold))
-            self._register_page(item, page,
-                                self._global_stack, self._global_page_index)
+            self._register_page(item, page, self._global_stack, self._global_page_index)
+            self._global_item_keys[id(item)] = key
             return item
 
-        self._global_items["general"] = add("General", self._general_page)
-        self._global_items["colors"] = add("Colors", self._colors_page)
-        self._global_items["groups"] = add("Groups", self._groups_page)
+        self._global_items["general"] = add("general", "General", self._general_page)
+        self._global_items["colors"] = add("colors", "Colors", self._colors_page)
+        self._global_items["groups"] = add("groups", "Groups", self._groups_page)
+        self._global_help_ctrl.register_page(
+            "general",
+            self._general_page.param_page,
+            "General",
+            self._general_page.param_widgets,
+            tree_item=self._global_items["general"],
+        )
+        self._global_help_ctrl.register_page(
+            "colors",
+            self._colors_page,
+            "Colors",
+            [],
+            tree_item=self._global_items["colors"],
+        )
+        self._global_help_ctrl.register_page(
+            "groups",
+            self._groups_page,
+            "Groups",
+            [],
+            tree_item=self._global_items["groups"],
+        )
+        self._global_help_ctrl.set_active_page("general")
 
         self._global_tree.expandAll()
         first = self._global_tree.topLevelItem(0)
         if first:
             self._global_tree.setCurrentItem(first)
-        self._global_tree.currentItemChanged.connect(
-            lambda cur, _: self._on_tree_selection(
-                cur, self._global_stack, self._global_page_index))
+        self._global_tree.currentItemChanged.connect(self._on_global_tree_changed)
 
-        return tab
+    def _on_global_tree_changed(
+        self, cur: QTreeWidgetItem | None, _prev: QTreeWidgetItem | None
+    ) -> None:
+        self._on_tree_selection(cur, self._global_stack, self._global_page_index)
+        if cur is not None:
+            key = self._global_item_keys.get(id(cur))
+            if key:
+                self._global_help_ctrl.set_active_page(key)
+
+    def _make_nav_tree(self, min_w: int, max_w: int) -> QTreeWidget:
+        tree = QTreeWidget()
+        tree.setColumnCount(2)
+        tree.setHeaderHidden(True)
+        tree.setMinimumWidth(min_w)
+        tree.setMaximumWidth(max_w)
+        tree.header().setStretchLastSection(False)
+        tree.header().setSectionResizeMode(0, QHeaderView.Stretch)
+        tree.header().setSectionResizeMode(1, QHeaderView.Fixed)
+        tree.setColumnWidth(1, MARKER_COLUMN_WIDTH)
+        return tree
 
     def _build_preset_tab(self) -> QWidget:
         tab = QWidget()
@@ -213,6 +287,7 @@ class PreferencesDialog(QDialog):
         layout.setContentsMargins(WINDOW_MARGIN, WINDOW_MARGIN, WINDOW_MARGIN, 0)
         layout.setSpacing(0)
 
+        self._preset_help_ctrl = SettingsHelpController(tab, dock_parent=tab)
         self._cfg_panel = NamedPresetPanel(
             list(self._config_presets_data),
             label="Config Preset:",
@@ -223,45 +298,58 @@ class PreferencesDialog(QDialog):
         self._cfg_panel.preset_duplicated.connect(self._on_cfg_duplicated)
         self._cfg_panel.preset_renamed.connect(self._on_cfg_renamed)
         self._cfg_panel.preset_deleted.connect(self._on_cfg_deleted)
-        layout.addWidget(self._cfg_panel)
+
+        top_bar = QHBoxLayout()
+        top_bar.setContentsMargins(0, 0, 0, 4)
+        top_bar.setSpacing(8)
+        top_bar.addWidget(self._cfg_panel, 1)
+        self._preset_filter_edit = self._preset_help_ctrl.build_filter_edit(tab)
+        self._preset_help_btn = self._preset_help_ctrl.build_help_toggle_button(tab)
+        top_bar.addWidget(self._preset_filter_edit)
+        top_bar.addWidget(self._preset_help_btn)
+        layout.addLayout(top_bar)
 
         splitter = content_splitter()
-        self._preset_tree = QTreeWidget()
-        self._preset_tree.setColumnCount(2)
-        self._preset_tree.setHeaderHidden(True)
-        self._preset_tree.setMinimumWidth(180)
-        self._preset_tree.setMaximumWidth(250)
-        self._preset_tree.header().setStretchLastSection(False)
-        self._preset_tree.header().setSectionResizeMode(0, QHeaderView.Stretch)
-        self._preset_tree.header().setSectionResizeMode(1, QHeaderView.Fixed)
-        self._preset_tree.setColumnWidth(1, MARKER_COLUMN_WIDTH)
+        self._preset_tree = self._make_nav_tree(180, 250)
         splitter.addWidget(inset_pane(
             self._preset_tree, (0, WINDOW_MARGIN, WINDOW_MARGIN, WINDOW_MARGIN)))
-
         self._preset_stack = QStackedWidget()
         splitter.addWidget(inset_pane(self._preset_stack, (0, 0, 0, WINDOW_MARGIN)))
         splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
         fit_navigation_pane(splitter)
-        layout.addWidget(splitter, 1)
+
+        body = QHBoxLayout()
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(0)
+        body.addWidget(splitter, 1)
+        body.addWidget(self._preset_help_ctrl.dock, 0)
+        layout.addLayout(body, 1)
 
         self._preset_page_index: dict[int, int] = {}
+        self._preset_item_keys: dict[int, str] = {}
         self._cfg_daw_custom_widgets = build_config_pages(
             self._preset_tree,
             self._active_preset(),
             self._cfg_widgets,
             self._register_preset_page,
         )
-
         self._preset_tree.expandAll()
         first = self._preset_tree.topLevelItem(0)
         if first:
             self._preset_tree.setCurrentItem(first)
-        self._preset_tree.currentItemChanged.connect(
-            lambda cur, _: self._on_tree_selection(
-                cur, self._preset_stack, self._preset_page_index))
-
+            self._preset_help_ctrl.set_active_page(self._preset_item_keys.get(id(first), "analysis"))
+        self._preset_tree.currentItemChanged.connect(self._on_preset_tree_changed)
         return tab
+
+    def _on_preset_tree_changed(
+        self, cur: QTreeWidgetItem | None, _prev: QTreeWidgetItem | None
+    ) -> None:
+        self._on_tree_selection(cur, self._preset_stack, self._preset_page_index)
+        if cur is not None:
+            key = self._preset_item_keys.get(id(cur))
+            if key:
+                self._preset_help_ctrl.set_active_page(key)
 
     # ── Tree/stack navigation ─────────────────────────────────────────
 
@@ -278,6 +366,14 @@ class PreferencesDialog(QDialog):
             item, page, self._preset_stack, self._preset_page_index)
         if dirty_key:
             self._preset_items[dirty_key] = item
+            self._preset_item_keys[id(item)] = dirty_key
+            self._preset_help_ctrl.register_page(
+                dirty_key,
+                page,
+                item.text(0),
+                self._cfg_widgets.get(dirty_key, []),
+                tree_item=item,
+            )
 
     def _on_tree_selection(self, current: QTreeWidgetItem | None,
                            stack: QStackedWidget,
@@ -449,6 +545,7 @@ class PreferencesDialog(QDialog):
                 self._cfg_widgets, preset, self._cfg_daw_custom_widgets)
         finally:
             self._loading_cfg_widgets = False
+        self._preset_help_ctrl.refresh_active()
 
     # ── Config preset signal handlers ────────────────────────────────
 

@@ -29,7 +29,8 @@ from sessionpreplib.daw_processors.protools_ptx import PROTOOLS_TRIM_PLUGIN_LABE
 from sessionpreplib.ptx import AaxTrimAvailability, probe_supported_trim_plugins
 
 from ..theme import COLORS
-from .param_form import PathPicker
+from .section_card import CollapsibleSectionCard, SettingsSectionCard
+from .signal_chain_preview import build_protools_signal_chain_preview
 
 PTSL_ONLY_PARAM_KEYS: frozenset[str] = frozenset({
     "protools_temp_dir",
@@ -81,33 +82,30 @@ class ProToolsTemplatesWidget(QWidget):
         top_divider.setStyleSheet(f"color: {COLORS['accent']};")
         layout.addWidget(top_divider)
 
-        header_row = QHBoxLayout()
-        header_row.setContentsMargins(0, 0, 0, 0)
-        header_row.setSpacing(8)
-        title_box = QVBoxLayout()
-        title_box.setContentsMargins(0, 0, 0, 0)
-        title_box.setSpacing(2)
-        title_box.addWidget(QLabel("<b>Pro Tools Templates</b>"))
+        layout.addWidget(QLabel("<b>Pro Tools Templates</b>"))
         sub = QLabel(
             "Group + Name resolves from ~/Documents/Pro Tools/Session Templates on Windows/macOS. "
             "Select a row to Browse .ptxt\u2026 or Clear Path (explicit path required on Linux)."
         )
         sub.setWordWrap(True)
-        sub.setStyleSheet(f"color: {COLORS['metadata']}; font-size: 9pt;")
-        title_box.addWidget(sub)
-        header_row.addLayout(title_box, 1)
+        sub.setStyleSheet(f"color: {COLORS['metadata']}; font-size: 8.5pt;")
+        layout.addWidget(sub)
 
+        btn_row = QHBoxLayout()
+        btn_row.setContentsMargins(0, 0, 0, 0)
+        btn_row.setSpacing(6)
         self._add_btn = QPushButton("+ Add Template")
         self._browse_btn = QPushButton("Browse .ptxt\u2026")
         self._clear_btn = QPushButton("Clear Path")
         self._remove_btn = QPushButton("Remove")
         for btn in (self._add_btn, self._browse_btn, self._clear_btn, self._remove_btn):
-            header_row.addWidget(btn)
+            btn_row.addWidget(btn)
+        btn_row.addStretch(1)
         self._add_btn.clicked.connect(self._on_add)
         self._browse_btn.clicked.connect(self._on_browse_ptxt)
         self._clear_btn.clicked.connect(self._on_clear_path)
         self._remove_btn.clicked.connect(self._on_remove)
-        layout.addLayout(header_row)
+        layout.addLayout(btn_row)
 
         self._table = self._build_table()
         layout.addWidget(self._table, 1)
@@ -122,9 +120,9 @@ class ProToolsTemplatesWidget(QWidget):
         gh = table.horizontalHeader()
         gh.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         gh.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
-        gh.resizeSection(0, 145)
+        gh.resizeSection(0, 120)
         gh.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
-        gh.resizeSection(1, 215)
+        gh.resizeSection(1, 175)
         gh.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
@@ -337,35 +335,8 @@ class ProToolsTemplatesWidget(QWidget):
         self.templates_changed.emit()
 
 
-def _build_ptsl_section_banner() -> tuple[QWidget, QLabel]:
-    wrapper = QWidget()
-    w_lay = QVBoxLayout(wrapper)
-    w_lay.setContentsMargins(0, 4, 0, 2)
-    w_lay.setSpacing(6)
-
-    divider = QFrame()
-    divider.setFrameShape(QFrame.Shape.HLine)
-    divider.setStyleSheet(f"color: {COLORS['accent']};")
-    w_lay.addWidget(divider)
-
-    banner = QWidget()
-    banner.setObjectName("ptslModeBanner")
-    banner.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-    b_lay = QHBoxLayout(banner)
-    b_lay.setContentsMargins(10, 6, 10, 6)
-    label = QLabel("")
-    label.setWordWrap(True)
-    label.setStyleSheet("border: none; background: transparent;")
-    b_lay.addWidget(label, 1)
-    w_lay.addWidget(banner)
-    wrapper._banner_frame = banner  # type: ignore[attr-defined]
-    return wrapper, label
-
-
 def _set_param_row_enabled(widget: QWidget, enabled: bool) -> None:
     widget.setEnabled(enabled)
-    if isinstance(widget, PathPicker):
-        return
     for companion in getattr(widget, "_param_row_widgets", ()):
         companion.setEnabled(enabled)
 
@@ -375,20 +346,26 @@ def install_protools_mode_wiring(
     widgets: list[tuple[str, QWidget]],
     templates_widget: ProToolsTemplatesWidget,
 ) -> None:
-    """Mount ProToolsTemplatesWidget + PTSL banner and bind Transfer Mode disabling."""
-    layout = page.layout()
-    if not isinstance(layout, QVBoxLayout):
-        return
+    """Mount templates table, live Signal Chain Preview, and collapsible PTSL Transfer Mode wiring."""
     by_key = dict(widgets)
-    temp_widget = by_key.get("protools_temp_dir")
-    insert_idx = layout.indexOf(temp_widget) if temp_widget is not None else -1
-    if insert_idx < 0:
-        insert_idx = min(3, layout.count())
-    layout.insertWidget(insert_idx, templates_widget)
-    banner_wrapper, banner_label = _build_ptsl_section_banner()
-    layout.insertWidget(insert_idx + 1, banner_wrapper)
-    banner_frame: QWidget = banner_wrapper._banner_frame  # type: ignore[attr-defined]
+    cards: dict[str, SettingsSectionCard] = getattr(page, "_section_cards", {})
 
+    transfer_card = cards.get("Transfer & Templates")
+    if transfer_card is not None:
+        transfer_card.add_extra_widget(templates_widget)
+    else:
+        layout = page.layout()
+        if isinstance(layout, QVBoxLayout):
+            layout.insertWidget(min(3, layout.count()), templates_widget)
+
+    gain_card = cards.get("Gain Staging & Bus Calibration")
+    preview = build_protools_signal_chain_preview(widgets)
+    if gain_card is not None:
+        gain_card.add_extra_widget(preview)
+    page._signal_chain_preview = preview  # type: ignore[attr-defined]
+
+    ptsl_card = cards.get("PTSL Connection Settings")
+    page._ptsl_section_card = ptsl_card  # type: ignore[attr-defined]
     mode_combo = by_key.get("protools_transfer_backend")
     ptsl_widgets = [by_key[k] for k in PTSL_ONLY_PARAM_KEYS if k in by_key]
 
@@ -397,26 +374,13 @@ def install_protools_mode_wiring(
         is_offline = str(backend or "offline_ptx") == "offline_ptx"
         for w in ptsl_widgets:
             _set_param_row_enabled(w, not is_offline)
-        if is_offline:
-            banner_frame.setStyleSheet(
-                "QWidget#ptslModeBanner { background-color: #2d2d2d; "
-                "border: 1px solid #3a3a3a; border-left: 3px solid #6b6b6b; border-radius: 3px; }"
-            )
-            banner_label.setText(
-                "PTSL Connection Settings (7 parameters) \u2014 Inactive in Offline .ptx Writer mode. "
-                "No running Pro Tools instance, gRPC port, or temporary folder required."
-            )
-            banner_label.setStyleSheet(f"border: none; background: transparent; color: {COLORS['metadata']};")
-        else:
-            banner_frame.setStyleSheet(
-                "QWidget#ptslModeBanner { background-color: #282f38; "
-                f"border: 1px solid #3a3a3a; border-left: 3px solid {COLORS['information']}; border-radius: 3px; }}"
-            )
-            banner_label.setText(
-                "PTSL Connection Settings (7 parameters) \u2014 Active in Live PTSL + .ptx Hybrid mode. "
-                "Connects to a running Pro Tools instance via PTSL gRPC."
-            )
-            banner_label.setStyleSheet(f"border: none; background: transparent; color: {COLORS['text']};")
+        if isinstance(ptsl_card, CollapsibleSectionCard):
+            if is_offline:
+                ptsl_card.set_badge("Inactive in Offline .ptx mode", tone="muted")
+                ptsl_card.set_expanded(False)
+            else:
+                ptsl_card.set_badge("Active in Live PTSL mode", tone="info")
+                ptsl_card.set_expanded(True)
 
     if isinstance(mode_combo, QComboBox):
         mode_combo.currentIndexChanged.connect(lambda _idx: apply_mode())
@@ -453,6 +417,9 @@ def _build_trim_warning_banner() -> tuple[QWidget, QLabel]:
 
 
 def _find_param_row_layout(page: QWidget, target: QWidget) -> QVBoxLayout | None:
+    direct = getattr(target, "_param_row_layout", None)
+    if isinstance(direct, QVBoxLayout):
+        return direct
     outer = page.layout()
     if not isinstance(outer, QVBoxLayout):
         return None
