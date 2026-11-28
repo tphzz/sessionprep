@@ -21,6 +21,7 @@ from .arrangement import (
 from .codec import (
     decode_slot_mask,
     decrypt_ptx,
+    find_2589_trailer_offset,
     find_subchunks,
     format_ptsl_uuid,
     group_id_to_label,
@@ -1086,7 +1087,9 @@ class PtxSession:
                 continue
             trk = self.tracks[tidx]
             if trk.is_folder or trk.track_type in ("BasicFolder", "RoutingFolder"):
-                trk.is_folder_open = not bool(entry[-7])
+                tail_off = find_2589_trailer_offset(entry)
+                if tail_off is not None:
+                    trk.is_folder_open = not bool(entry[tail_off + 1])
 
     def _parse_markers(self) -> None:
         self.markers = parse_markers_2030(self.chunks, self.info.sample_rate, tracks=self.tracks)

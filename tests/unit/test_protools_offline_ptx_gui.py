@@ -10,10 +10,14 @@ from typing import Any
 import pytest
 
 pytest.importorskip("PySide6")
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication, QComboBox, QFileDialog, QMessageBox, QStackedWidget, QTreeWidget
 
 from sessionpreplib.config import classify_structured_config_change, validate_structured_config
-from sessionpreplib.daw_processors.protools import ProToolsDawProcessor
+from sessionpreplib.daw_processors.protools import (
+    ProToolsDawProcessor,
+    default_protools_templates_dir,
+)
 from sessionpreplib.models import SessionContext, TrackContext, TransferEntry
 from sessionprepgui.daw.controller import DawTransferController
 from sessionprepgui.prefs.config_pages import (
@@ -264,3 +268,162 @@ def test_protools_config_params_order_and_choice_labels():
         "offline_ptx": "Offline .ptx Writer",
         "ptsl_hybrid": "Live PTSL + .ptx Hybrid",
     }
+
+
+@pytest.mark.parametrize("os_name", ["Windows", "Darwin"])
+def test_default_protools_templates_dir_windows_and_macos(tmp_path: Path, monkeypatch, os_name: str):
+    home = tmp_path / "userhome"
+    monkeypatch.setattr(platform, "system", lambda: os_name)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    assert default_protools_templates_dir() == home / "Documents" / "Pro Tools" / "Session Templates"
+
+
+@pytest.mark.parametrize("os_name", ["Linux", "FreeBSD"])
+def test_default_protools_templates_dir_other_os_is_none(tmp_path: Path, monkeypatch, os_name: str):
+    monkeypatch.setattr(platform, "system", lambda: os_name)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    assert default_protools_templates_dir() is None
+
+
+@pytest.mark.parametrize("os_name", ["Windows", "Darwin"])
+def test_protools_templates_browse_starts_at_os_default_location(
+    qapp, tmp_path: Path, monkeypatch, os_name: str
+):
+    home = tmp_path / "home"
+    templates_dir = home / "Documents" / "Pro Tools" / "Session Templates"
+    group_dir = templates_dir / "bnz"
+    group_dir.mkdir(parents=True)
+    monkeypatch.setattr(platform, "system", lambda: os_name)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+
+    seen_starts: list[str] = []
+
+    def _fake_open(_parent, _caption, start_dir, _filter):
+        seen_starts.append(start_dir)
+        return ("", "")
+
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", _fake_open)
+    w = ProToolsTemplatesWidget()
+    try:
+        w.set_templates([
+            {"group": "", "name": "EmptyGroup"},
+            {"group": "bnz", "name": "WithGroup"},
+            {"group": "MissingGroup", "name": "NoGroupDir"},
+            {"group": "..", "name": "TraversalGroup"},
+            {"group": "bnz", "name": "Explicit", "ptxt_path": "~/custom/Mix.ptxt"},
+        ])
+        for row in range(5):
+            w._table.selectRow(row)
+            w._on_browse_ptxt()
+        assert seen_starts == [
+            str(templates_dir),
+            str(group_dir.resolve()),
+            str(templates_dir),
+            str(templates_dir),
+            str(home / "custom" / "Mix.ptxt"),
+        ]
+    finally:
+        _dispose(w)
+
+
+def test_protools_templates_browse_fallback_when_default_missing_and_linux_empty(
+    qapp, tmp_path: Path, monkeypatch
+):
+    home = tmp_path / "home"
+    docs_dir = home / "Documents"
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+
+    seen_starts: list[str] = []
+    monkeypatch.setattr(
+        QFileDialog,
+        "getOpenFileName",
+        lambda _p, _c, start_dir, _f: (seen_starts.append(start_dir) or "", ""),
+    )
+    w = ProToolsTemplatesWidget()
+    try:
+        # Windows/macOS: walks up missing Session Templates -> Pro Tools -> Documents -> ""
+        monkeypatch.setattr(platform, "system", lambda: "Windows")
+        w.set_templates([{"group": "bnz", "name": "MixA"}])
+        w._table.selectRow(0)
+        w._on_browse_ptxt()
+        assert seen_starts[-1] == ""
+
+        docs_dir.mkdir(parents=True)
+        w._on_browse_ptxt()
+        assert seen_starts[-1] == str(docs_dir)
+
+        pt_dir = docs_dir / "Pro Tools"
+        pt_dir.mkdir()
+        w._on_browse_ptxt()
+        assert seen_starts[-1] == str(pt_dir)
+
+        # Non-Windows/macOS (Linux/FreeBSD): no default even if the folder exists on disk,
+        # while an explicit row path still takes precedence.
+        (pt_dir / "Session Templates").mkdir(parents=True)
+        for os_name in ("Linux", "FreeBSD"):
+            monkeypatch.setattr(platform, "system", lambda o=os_name: o)
+            w._on_browse_ptxt()
+            assert seen_starts[-1] == ""
+
+        w.set_templates([{"group": "Linux", "name": "MixL", "ptxt_path": "/opt/tpl/MixL.ptxt"}])
+        w._table.selectRow(0)
+        w._on_browse_ptxt()
+        assert seen_starts[-1] == str(Path("/opt/tpl/MixL.ptxt"))
+    finally:
+        _dispose(w)
+
+
+def test_protools_templates_group_column_disabled_when_explicit_path_set(qapp, monkeypatch):
+    w = ProToolsTemplatesWidget()
+    try:
+        monkeypatch.setattr(platform, "system", lambda: "Windows")
+        w.set_templates([
+            {"group": "bnz", "name": "MixA", "ptxt_path": "D:/Templates/MixA.ptxt"},
+            {"group": "Mixing", "name": "MixB"},
+        ])
+        # Row 0 has an explicit path -> Template Group cell is non-editable (still selectable)
+        g0 = w._table.item(0, 0)
+        g1 = w._table.item(1, 0)
+        assert not (g0.flags() & Qt.ItemFlag.ItemIsEditable)
+        assert bool(g0.flags() & Qt.ItemFlag.ItemIsSelectable)
+        assert bool(g0.flags() & Qt.ItemFlag.ItemIsEnabled)
+        assert g0.text() == "bnz" and g0.toolTip()
+        assert bool(g1.flags() & Qt.ItemFlag.ItemIsEditable)
+        assert g1.toolTip() == ""
+
+        # Clearing path re-enables Template Group editing and preserves group value
+        w._table.selectRow(0)
+        w._on_clear_path()
+        assert bool(w._table.item(0, 0).flags() & Qt.ItemFlag.ItemIsEditable)
+        assert w._table.item(0, 0).text() == "bnz" and w._table.item(0, 0).toolTip() == ""
+
+        # Adding an empty row and picking a file via Browse disables Template Group
+        # and displays a muted em-dash without leaking it to get_templates().
+        w._on_add()
+        w._table.selectRow(2)
+        assert bool(w._table.item(2, 0).flags() & Qt.ItemFlag.ItemIsEditable)
+        monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *a, **k: ("/studio/NewMix.ptxt", ""))
+        w._on_browse_ptxt()
+        g2 = w._table.item(2, 0)
+        assert not (g2.flags() & Qt.ItemFlag.ItemIsEditable)
+        assert g2.text() == "\u2014"
+        assert w.get_templates()[2] == {"group": "", "name": "NewMix", "ptxt_path": "/studio/NewMix.ptxt"}
+
+        # Clearing path on row 2 restores empty editable cell (not em-dash)
+        w._on_clear_path()
+        assert bool(w._table.item(2, 0).flags() & Qt.ItemFlag.ItemIsEditable)
+        assert w._table.item(2, 0).text() == ""
+
+        # Manually typing a path into col 2 also disables col 0; clearing col 2 re-enables it
+        w._table.item(1, 2).setText("D:/Templates/MixB.ptxt")
+        assert not (w._table.item(1, 0).flags() & Qt.ItemFlag.ItemIsEditable)
+        assert w.get_templates()[1] == {"group": "Mixing", "name": "MixB", "ptxt_path": "D:/Templates/MixB.ptxt"}
+        w._table.item(1, 2).setText("")
+        assert bool(w._table.item(1, 0).flags() & Qt.ItemFlag.ItemIsEditable)
+        assert w.get_templates()[1] == {"group": "Mixing", "name": "MixB"}
+    finally:
+        _dispose(w)

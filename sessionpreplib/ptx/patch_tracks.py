@@ -8,6 +8,7 @@ from typing import Any
 
 from ._document import PtxBuffer, assemble_top_chunks, iter_mixer_strips, patch_static_0x260a_curve
 from .codec import (
+    find_2589_trailer_offset,
     find_subchunk_spans,
     find_zchunk_offset,
     parse_control_curve,
@@ -331,17 +332,23 @@ def _patch_2587_states_in_place(
             tidx = struct.unpack_from("<H", buf, hit + 9)[0]
             st = states_by_idx.get(tidx)
             if st is not None:
+                ver = struct.unpack_from("<H", buf, hit + 1)[0]
+                tail_rel = find_2589_trailer_offset(buf[hit:e_end])
+                tail_abs = (hit + tail_rel) if tail_rel is not None else -1
+                tail_len = (e_end - tail_abs) if tail_abs >= 0 else 0
                 if "hidden" in st:
                     hid = bool(st["hidden"])
                     struct.pack_into("<H", buf, hit + 11, 0 if hid else 1)
-                    buf[e_end - 8] = 1 if hid else 0
-                    buf[e_end - 6] = 1 if hid else 0
-                if "folder_open" in st:
-                    buf[e_end - 7] = 0 if st["folder_open"] else 1
+                    if tail_abs >= 0:
+                        buf[tail_abs] = 1 if hid else 0
+                        buf[tail_abs + 2] = 1 if hid else 0
+                if "folder_open" in st and tail_abs >= 0:
+                    buf[tail_abs + 1] = 0 if st["folder_open"] else 1
                 if "height" in st:
                     px, _ = _resolve_height_px(st["height"])
                     struct.pack_into("<H", buf, hit + 13, px)
-                    struct.pack_into("<H", buf, e_end - 2, px)
+                    if tail_abs >= 0 and ver >= 11 and tail_len >= 8:
+                        struct.pack_into("<H", buf, tail_abs + 6, px)
         scan = e_end
 
 

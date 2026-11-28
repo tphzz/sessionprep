@@ -12,6 +12,7 @@ from ..ptx import (
     OfflineGroupRequest,
     OfflinePtxWriteRequest,
     OfflinePtxWriteResult,
+    PtxTrackStatePatch,
     write_offline_ptx_session,
 )
 from .protools_ptx_media import (
@@ -70,6 +71,22 @@ def _build_track_and_clip_gain_requests(
     return tuple(track_reqs), clip_gains
 
 
+def _build_expand_track_states(
+    expand_folder_names: tuple[str, ...],
+    delete_names: tuple[str, ...],
+) -> dict[str, PtxTrackStatePatch]:
+    delete_lc = {name.lower() for name in delete_names}
+    seen_lc: set[str] = set()
+    states: dict[str, PtxTrackStatePatch] = {}
+    for folder_name in expand_folder_names:
+        key_lc = folder_name.lower()
+        if key_lc in delete_lc or key_lc in seen_lc:
+            continue
+        seen_lc.add(key_lc)
+        states[folder_name] = PtxTrackStatePatch(is_folder_open=True)
+    return states
+
+
 def _build_write_request(
     plan: ProToolsCreationPlan,
     staged: StagedSessionDir,
@@ -104,6 +121,7 @@ def _build_write_request(
         for ga in plan.group_actions
         if ga.op in ("add", "modify")
     )
+    track_states = _build_expand_track_states(plan.expand_folder_names, delete_names)
     vol_serial, vol_label = get_volume_info(staged.session_dir)
     return OfflinePtxWriteRequest(
         ptxt_path=Path(plan.ptxt_path),
@@ -117,6 +135,7 @@ def _build_write_request(
         clip_gains_db=clip_gains,
         slot_a_trims_db=dict(plan.recommended_slot_a_trims_db),
         track_volumes_db=dict(plan.recommended_faders_db),
+        track_states=track_states,
         group_requests=group_reqs,
         volume_serial_u32=vol_serial,
         volume_label=vol_label,

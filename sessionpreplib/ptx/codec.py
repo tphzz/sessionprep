@@ -343,6 +343,19 @@ def find_subchunks(buf: bytes, tag16: int, start: int = 9) -> list[bytes]:
     return [raw for _, raw in find_subchunk_spans(buf, tag16, start)]
 
 
+def find_2589_trailer_offset(entry: bytes | bytearray) -> int | None:
+    """Return the byte offset of the post-``0x2038``/``0x203A`` UI trailer inside a ``0x2589`` entry."""
+    best = -1
+    for tag in (0x2038, 0x203A):
+        for off, raw in find_subchunk_spans(entry, tag):
+            end = off + len(raw)
+            if end > best:
+                best = end
+    if best < 0 or len(entry) - best < 3 or entry[best] == 0x5A:
+        return None
+    return best
+
+
 def resize_zchunk_ancestors(buf: bytearray, ancestor_offsets: list[int] | tuple[int, ...], delta: int) -> None:
     """Adjust the ``<I`` size headers of enclosing Z-chunks at *ancestor_offsets* by *delta*."""
     if delta == 0:

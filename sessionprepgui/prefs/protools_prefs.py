@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import platform
+from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import Qt, Signal
@@ -22,6 +23,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from sessionpreplib.daw_processors.protools import default_protools_templates_dir
+
 from ..theme import COLORS
 from .param_form import PathPicker
 
@@ -36,6 +39,16 @@ PTSL_ONLY_PARAM_KEYS: frozenset[str] = frozenset({
 })
 
 _PATH_ROLE = int(Qt.ItemDataRole.UserRole) + 1
+_GROUP_ROLE = int(Qt.ItemDataRole.UserRole) + 2
+_EDITABLE_FLAGS = (
+    Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsEditable
+)
+_DISABLED_GROUP_FLAGS = Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
+_DISABLED_GROUP_PLACEHOLDER = "\u2014"
+_DISABLED_GROUP_TOOLTIP = (
+    "Template Group is not used when an explicit .ptxt file path is set. "
+    "Click Clear Path to edit."
+)
 
 
 def _auto_ptxt_placeholder(group: str, name: str) -> str:
@@ -140,6 +153,33 @@ class ProToolsTemplatesWidget(QWidget):
         raw = item.data(_PATH_ROLE)
         return str(raw).strip() if raw else ""
 
+    def _raw_group(self, row: int) -> str:
+        item = self._table.item(row, 0)
+        if item is None:
+            return ""
+        raw = item.data(_GROUP_ROLE)
+        if raw is not None:
+            return str(raw).strip()
+        return item.text().strip()
+
+    def _apply_group_item(self, row: int, group: str, has_explicit_path: bool) -> None:
+        cleaned = group.strip()
+        item = self._table.item(row, 0)
+        if item is None:
+            item = QTableWidgetItem()
+            self._table.setItem(row, 0, item)
+        item.setData(_GROUP_ROLE, cleaned)
+        if has_explicit_path:
+            item.setText(cleaned or _DISABLED_GROUP_PLACEHOLDER)
+            item.setFlags(_DISABLED_GROUP_FLAGS)
+            item.setForeground(QColor(COLORS["metadata"]))
+            item.setToolTip(_DISABLED_GROUP_TOOLTIP)
+        else:
+            item.setText(cleaned)
+            item.setFlags(_EDITABLE_FLAGS)
+            item.setData(Qt.ItemDataRole.ForegroundRole, None)
+            item.setToolTip("")
+
     def _apply_path_item(self, row: int, group: str, name: str, raw_path: str) -> None:
         cleaned = raw_path.strip()
         item = self._table.item(row, 2)
@@ -153,6 +193,7 @@ class ProToolsTemplatesWidget(QWidget):
         else:
             item.setText(_auto_ptxt_placeholder(group, name))
             item.setForeground(QColor(COLORS["metadata"]))
+        self._apply_group_item(row, group, bool(cleaned))
 
     def set_templates(self, templates: list[dict[str, Any]]) -> None:
         self._table.blockSignals(True)
@@ -162,7 +203,6 @@ class ProToolsTemplatesWidget(QWidget):
             group = str(tpl.get("group", "") or "").strip()
             name = str(tpl.get("name", "") or "").strip()
             ptxt_path = str(tpl.get("ptxt_path") or tpl.get("path") or "").strip()
-            self._table.setItem(row, 0, QTableWidgetItem(group))
             self._table.setItem(row, 1, QTableWidgetItem(name))
             self._apply_path_item(row, group, name, ptxt_path)
         self._table.blockSignals(False)
@@ -171,9 +211,8 @@ class ProToolsTemplatesWidget(QWidget):
     def get_templates(self) -> list[dict[str, Any]]:
         templates: list[dict[str, Any]] = []
         for row in range(self._table.rowCount()):
-            g_item = self._table.item(row, 0)
             n_item = self._table.item(row, 1)
-            group = g_item.text().strip() if g_item else ""
+            group = self._raw_group(row)
             name = n_item.text().strip() if n_item else ""
             ptxt_path = self._raw_ptxt_path(row)
             if name or group or ptxt_path:
@@ -185,18 +224,21 @@ class ProToolsTemplatesWidget(QWidget):
 
     def _on_cell_changed(self, row: int, col: int) -> None:
         self._table.blockSignals(True)
-        g_item = self._table.item(row, 0)
         n_item = self._table.item(row, 1)
-        group = g_item.text().strip() if g_item else ""
         name = n_item.text().strip() if n_item else ""
         if col == 2:
+            group = self._raw_group(row)
             p_item = self._table.item(row, 2)
             entered = p_item.text().strip() if p_item else ""
             placeholder = _auto_ptxt_placeholder(group, name)
             raw = "" if (not entered or entered == placeholder or entered.startswith("(Auto \u2014 ") or entered.startswith("(Required on Linux")) else entered
             self._apply_path_item(row, group, name, raw)
-        elif not self._raw_ptxt_path(row):
+        elif col == 0 and not self._raw_ptxt_path(row):
+            g_item = self._table.item(row, 0)
+            group = g_item.text().strip() if g_item else ""
             self._apply_path_item(row, group, name, "")
+        elif not self._raw_ptxt_path(row):
+            self._apply_path_item(row, self._raw_group(row), name, "")
         self._table.blockSignals(False)
         self._sync_selection_buttons()
         self.templates_changed.emit()
@@ -205,7 +247,6 @@ class ProToolsTemplatesWidget(QWidget):
         row = self._table.rowCount()
         self._table.blockSignals(True)
         self._table.setRowCount(row + 1)
-        self._table.setItem(row, 0, QTableWidgetItem(""))
         self._table.setItem(row, 1, QTableWidgetItem(""))
         self._apply_path_item(row, "", "", "")
         self._table.blockSignals(False)
@@ -216,11 +257,41 @@ class ProToolsTemplatesWidget(QWidget):
         self._sync_selection_buttons()
         self.templates_changed.emit()
 
+    def _browse_start_dir(self, row: int) -> str:
+        raw = self._raw_ptxt_path(row)
+        if raw:
+            try:
+                return str(Path(raw).expanduser())
+            except (OSError, RuntimeError, ValueError):
+                return raw
+        try:
+            default_dir = default_protools_templates_dir()
+        except (OSError, RuntimeError):
+            return ""
+        if default_dir is None:
+            return ""
+        group = self._raw_group(row)
+        if group:
+            try:
+                base_resolved = default_dir.resolve()
+                group_resolved = (default_dir / group).resolve()
+                if group_resolved.is_relative_to(base_resolved) and group_resolved.is_dir():
+                    return str(group_resolved)
+            except (OSError, ValueError):
+                pass
+        for candidate in (default_dir, default_dir.parent, default_dir.parent.parent):
+            try:
+                if candidate.is_dir():
+                    return str(candidate)
+            except (OSError, ValueError):
+                continue
+        return ""
+
     def _on_browse_ptxt(self) -> None:
         row = self._selected_row()
         if row < 0:
             return
-        start = self._raw_ptxt_path(row)
+        start = self._browse_start_dir(row)
         path, _ = QFileDialog.getOpenFileName(
             self,
             "Select Pro Tools Template (.ptxt)",
@@ -230,9 +301,8 @@ class ProToolsTemplatesWidget(QWidget):
         if not path:
             return
         self._table.blockSignals(True)
-        g_item = self._table.item(row, 0)
         n_item = self._table.item(row, 1)
-        group = g_item.text().strip() if g_item else ""
+        group = self._raw_group(row)
         name = n_item.text().strip() if n_item else ""
         if not name:
             name = os.path.splitext(os.path.basename(path))[0]
@@ -247,9 +317,8 @@ class ProToolsTemplatesWidget(QWidget):
         if row < 0 or not self._raw_ptxt_path(row):
             return
         self._table.blockSignals(True)
-        g_item = self._table.item(row, 0)
         n_item = self._table.item(row, 1)
-        group = g_item.text().strip() if g_item else ""
+        group = self._raw_group(row)
         name = n_item.text().strip() if n_item else ""
         self._apply_path_item(row, group, name, "")
         self._table.blockSignals(False)

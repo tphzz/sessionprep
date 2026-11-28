@@ -4,7 +4,9 @@ from __future__ import annotations
 
 
 import os
+import platform
 import time
+from pathlib import Path
 from typing import Any
 
 from ..models import ParamSpec
@@ -43,6 +45,13 @@ _parse_argb = ptslh.parse_argb
 _srgb_to_linear = ptslh.srgb_to_linear
 _rgb_to_lab = ptslh.rgb_to_lab
 _closest_palette_index = ptslh.closest_palette_index
+
+
+def default_protools_templates_dir() -> Path | None:
+    """Return the default Pro Tools Session Templates directory on Windows/macOS, else ``None``."""
+    if platform.system() not in ("Windows", "Darwin"):
+        return None
+    return Path.home() / "Documents" / "Pro Tools" / "Session Templates"
 
 
 def _ptsl_connection_params() -> list[ParamSpec]:
@@ -303,21 +312,16 @@ class ProToolsDawProcessor(DawProcessor):
         return template_file
 
     def _template_file_and_mtime(self):
-        import platform
-        from pathlib import Path
-
         if self._instance_ptxt_path:
             explicit = Path(self._instance_ptxt_path).expanduser()
             try:
                 return explicit, (explicit.stat().st_mtime if explicit.is_file() else None)
             except OSError:
                 return explicit, None
-        if platform.system() not in ("Windows", "Darwin"):
+        templates_dir = default_protools_templates_dir()
+        if templates_dir is None:
             return None, None
-        template_file = (
-            Path.home() / "Documents" / "Pro Tools" / "Session Templates"
-            / self._instance_group / f"{self._instance_name}.ptxt"
-        )
+        template_file = templates_dir / self._instance_group / f"{self._instance_name}.ptxt"
         try:
             return template_file, (template_file.stat().st_mtime if template_file.is_file() else None)
         except OSError:

@@ -86,6 +86,7 @@ class ProToolsCreationPlan:
     signal_flow: SignalFlowGraph | None = None
     recommended_faders_db: dict[str, float] = field(default_factory=dict)
     recommended_slot_a_trims_db: dict[str, float] = field(default_factory=dict)
+    expand_folder_names: tuple[str, ...] = ()
     excluded_tracks: dict[str, str] = field(default_factory=dict)
     warnings: tuple[str, ...] = ()
 
@@ -313,6 +314,45 @@ def _plan_groups_and_cleanup(
     return group_actions, cleanup_plan
 
 
+def _norm_uuid_key(value: str) -> str:
+    return value.strip().strip("{}").replace("-", "").lower()
+
+
+def _collect_expand_routing_folders(
+    ptx: PtxSession,
+    cleanup_plan: EmptyTrackCleanupPlan,
+) -> tuple[str, ...]:
+    """Return surviving RoutingFolder names (plus any enclosing BasicFolder ancestors) to expand."""
+    deleted_lc = {t.name.lower() for t in cleanup_plan.empty_folders}
+    by_uuid = {
+        _norm_uuid_key(t.uuid_hex or t.uuid_braced): t
+        for t in ptx.tracks
+        if (t.uuid_hex or t.uuid_braced)
+    }
+    target_ids: set[int] = set()
+    for trk in ptx.tracks:
+        if trk.track_type != "RoutingFolder" or trk.name.lower() in deleted_lc:
+            continue
+        cur: PtxTrack | None = trk
+        visited: set[int] = set()
+        while cur is not None and id(cur) not in visited:
+            visited.add(id(cur))
+            if cur.track_type in ("RoutingFolder", "BasicFolder") and cur.name.lower() not in deleted_lc:
+                target_ids.add(id(cur))
+            parent_key = _norm_uuid_key(cur.parent_folder_uuid) if cur.parent_folder_uuid else ""
+            cur = by_uuid.get(parent_key) if parent_key else None
+    seen_lc: set[str] = set()
+    names: list[str] = []
+    for trk in ptx.tracks:
+        if trk.track_type not in ("RoutingFolder", "BasicFolder") or id(trk) not in target_ids:
+            continue
+        name_lc = trk.name.lower()
+        if name_lc not in seen_lc:
+            seen_lc.add(name_lc)
+            names.append(trk.name)
+    return tuple(names)
+
+
 def build_protools_creation_plan(
     ptxt_path: str | Path,
     session: SessionContext,
@@ -359,6 +399,7 @@ def build_protools_creation_plan(
         else None
     )
     faders, trims = _collect_fader_targets(bundle.planned, graph)
+    expand_folders = _collect_expand_routing_folders(ptx, cleanup_plan)
     return ProToolsCreationPlan(
         ptxt_path=str(ptxt_path),
         session_name=(session.project_name or "").strip() or "Session",
@@ -367,5 +408,6 @@ def build_protools_creation_plan(
         source_audio_paths=tuple(dict.fromkeys(pt.source_filepath for pt in bundle.planned)),
         group_actions=tuple(group_actions), cleanup_plan=cleanup_plan, template_audit=audit,
         signal_flow=graph, recommended_faders_db=faders, recommended_slot_a_trims_db=trims,
+        expand_folder_names=expand_folders,
         excluded_tracks=bundle.excluded, warnings=tuple(bundle.warnings),
     )

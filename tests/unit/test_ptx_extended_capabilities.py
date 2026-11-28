@@ -566,3 +566,80 @@ def test_offline_writer_synthesizes_all_track_types_markers_states_and_builder(t
     )
     with pytest.raises(PtxValidationError, match="Unsupported non-Audio track_type"):
         write_offline_ptx_session(bad_req)
+
+
+def test_2589_v10_folder_open_hidden_height_preserves_2038_subchunk():
+    """Pro Tools 2025.12 ``0x2589`` v10 (6-byte trailer) parses and patches without corrupting ``0x2038``."""
+    from sessionpreplib.ptx.codec import find_2589_trailer_offset, find_subchunks, find_zchunk_offset, resize_zchunk_ancestors
+
+    raw_v11 = _build_blank_modern_ptx(with_tracks=True)
+    # Downgrade every 0x2589 entry inside 0x2587 from v11 (8-byte trailer) to v10 (6-byte trailer)
+    # and mark Bus_Folder (track index 1) collapsed at tail[1] (offset -5 in v10, not -7).
+    dec, delta = decrypt_ptx(raw_v11)
+    buf = bytearray(dec)
+    c2587_off = find_zchunk_offset(buf, 0x2587)
+    c2551_off = find_zchunk_offset(buf, 0x2551, c2587_off + 9)
+    c258b_off = find_zchunk_offset(buf, 0x258B, c2551_off + 9)
+    c258a_off = find_zchunk_offset(buf, 0x258A, c258b_off + 9)
+    scan = c258a_off + 9
+    total_delta = 0
+    while True:
+        hit = find_zchunk_offset(buf, 0x2589, scan, c2587_off + 7 + struct.unpack_from("<I", buf, c2587_off + 3)[0])
+        if hit < 0:
+            break
+        sz = struct.unpack_from("<I", buf, hit + 3)[0]
+        e_end = hit + 7 + sz
+        tidx = struct.unpack_from("<H", buf, hit + 9)[0]
+        struct.pack_into("<H", buf, hit + 1, 10)
+        struct.pack_into("<I", buf, hit + 3, sz - 2)
+        del buf[e_end - 2 : e_end]
+        total_delta -= 2
+        e_end -= 2
+        tail_rel = find_2589_trailer_offset(buf[hit:e_end])
+        assert tail_rel is not None and (e_end - (hit + tail_rel)) == 6
+        if tidx == 1:
+            buf[hit + tail_rel + 1] = 1  # collapsed in v10 layout
+        scan = e_end
+    resize_zchunk_ancestors(buf, (c258a_off, c258b_off, c2551_off, c2587_off), total_delta)
+    raw_v10 = encrypt_ptx(bytes(buf), delta)
+
+    s_before = PtxSession.from_bytes(raw_v10)
+    assert s_before.track_by_name("Bus_Folder").is_folder_open is False  # type: ignore[union-attr]
+    before_2038_by_idx = {
+        struct.unpack_from("<H", e, 9)[0]: find_subchunks(e, 0x2038)
+        for e in find_subchunks(s_before.chunk_map[0x2587].raw, 0x2589)
+    }
+
+    patched, _ = patch_track_states(raw_v10, {"Bus_Folder": {"folder_open": True, "hidden": True, "height": "Mini"}})
+    s_after = PtxSession.from_bytes(patched)
+    bf = s_after.track_by_name("Bus_Folder")
+    assert bf is not None
+    assert bf.is_folder_open is True
+    assert bf.is_hidden is True
+    assert bf.track_height_name == "Mini"
+    # Verify 0x2038 subchunk is byte-exact (uncorrupted), tail[3:6] untouched, and header height patched
+    for entry in find_subchunks(s_after.chunk_map[0x2587].raw, 0x2589):
+        tidx = struct.unpack_from("<H", entry, 9)[0]
+        tail_rel = find_2589_trailer_offset(entry)
+        assert tail_rel is not None and len(entry) - tail_rel == 6
+        assert find_subchunks(entry, 0x2038) == before_2038_by_idx[tidx]
+        if tidx == 1:
+            assert struct.unpack_from("<H", entry, 13)[0] == 23
+            assert entry[tail_rel:] == b"\x01\x00\x01\x00\x00\x00"
+
+
+def test_find_2589_trailer_offset_variants_and_guards():
+    from sessionpreplib.ptx.codec import find_2589_trailer_offset
+
+    z2037 = build_zchunk(0x2037, b"", version=1)
+    z2038 = build_zchunk(0x2038, z2037 + b"\x00", version=1)
+    z203a = build_zchunk(0x203A, z2037 + b"\x01", version=1)
+    prefix = b"\x00" * 10
+    # v7 (3-byte trailer), v9 (5-byte), and 0x203A Instrument entry
+    for tag_chunk, tail in ((z2038, b"\x00\x01\x00"), (z2038, b"\x00\x01\x00\x00\x00"), (z203a, b"\x00\x00\x00\x00\x00")):
+        entry = build_zchunk(0x2589, prefix + tag_chunk + tail, version=9)
+        off = find_2589_trailer_offset(entry)
+        assert off is not None and entry[off:] == tail
+    # Truncated (< 3 bytes) and trailing Z-chunk (0x5A) are rejected safely
+    assert find_2589_trailer_offset(build_zchunk(0x2589, prefix + z2038 + b"\x00\x00", version=7)) is None
+    assert find_2589_trailer_offset(build_zchunk(0x2589, prefix + z2038 + z2037, version=11)) is None
