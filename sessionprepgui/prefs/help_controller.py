@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import shiboken6
@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QTreeWidget,
     QTreeWidgetItem,
@@ -98,6 +99,7 @@ class _RegisteredPage:
     widgets: list[tuple[str, QWidget]]
     tree_item: QTreeWidgetItem | None
     empty_label: QLabel | None = None
+    extra_widgets: list[QWidget] = field(default_factory=list)
 
 
 def _spec_matches_query(spec: Any, query: str) -> bool:
@@ -159,6 +161,7 @@ class SettingsHelpController(QObject):
         self._pages: dict[str, _RegisteredPage] = {}
         self._editor_to_entry: dict[QWidget, tuple[str, Any, QWidget]] = {}
         self._row_watch_to_entry: dict[QWidget, tuple[str, Any, QWidget]] = {}
+        self._row_container_to_entry: dict[QWidget, tuple[str, Any, QWidget]] = {}
         self._selected_by_page: dict[str, tuple[Any, QWidget]] = {}
         self._active_page_key: str | None = None
         self._active_editor: QWidget | None = None
@@ -214,7 +217,11 @@ class SettingsHelpController(QObject):
         tree_item: QTreeWidgetItem | None = None,
     ) -> None:
         """Attach row selection, Help triggers, and filter support to all rows on *page_widget*."""
-        empty_label = self._ensure_empty_label(page_widget) if widgets else None
+        extra_widgets = [
+            w for w in getattr(page_widget, "_extra_help_widgets", ())
+            if isinstance(w, QWidget) and getattr(w, "_param_spec", None) is not None
+        ]
+        empty_label = self._ensure_empty_label(page_widget) if (widgets or extra_widgets) else None
         self._pages[page_key] = _RegisteredPage(
             page_key=page_key,
             page_widget=page_widget,
@@ -222,11 +229,16 @@ class SettingsHelpController(QObject):
             widgets=list(widgets),
             tree_item=tree_item,
             empty_label=empty_label,
+            extra_widgets=extra_widgets,
         )
         for _key, editor in widgets:
             spec = getattr(editor, "_param_spec", None)
             if spec is not None:
                 self._wire_editor(page_key, spec, editor)
+        for extra in extra_widgets:
+            extra_spec = getattr(extra, "_param_spec", None)
+            if extra_spec is not None:
+                self._wire_editor(page_key, extra_spec, extra)
 
     def _ensure_empty_label(self, page_widget: QWidget) -> QLabel | None:
         layout = page_widget.layout()
@@ -246,11 +258,13 @@ class SettingsHelpController(QObject):
 
         row_container = getattr(editor, "_param_row_container", None)
         if isinstance(row_container, QWidget):
+            self._row_container_to_entry[row_container] = entry
             self._watch_row_clicks(row_container, entry)
         for comp in getattr(editor, "_param_row_widgets", ()):
             if isinstance(comp, QWidget):
                 self._watch_row_clicks(comp, entry)
-        self._watch_row_clicks(editor, entry)
+        if not (isinstance(row_container, QWidget) and editor.isAncestorOf(row_container)):
+            self._watch_row_clicks(editor, entry)
 
         help_btn = getattr(editor, "_param_help_button", None)
         if isinstance(help_btn, QPushButton):
@@ -306,6 +320,62 @@ class SettingsHelpController(QObject):
         if pair is None or not _is_valid(pair[1]):
             return None
         return pair
+
+    def _visible_page_entries(self, page: _RegisteredPage) -> list[tuple[Any, QWidget]]:
+        """Return selectable rows on *page* in visual card order, skipping hidden/collapsed rows."""
+        ordered: list[tuple[Any, QWidget]] = []
+        cards: dict[str, SettingsSectionCard] = getattr(page.page_widget, "_section_cards", {})
+        by_row: dict[QWidget, tuple[Any, QWidget]] = {}
+        for _k, ed in page.widgets:
+            rc = getattr(ed, "_param_row_container", None)
+            if isinstance(rc, QWidget) and hasattr(ed, "_param_spec"):
+                by_row[rc] = (ed._param_spec, ed)
+        if cards:
+            for card in cards.values():
+                if card.isHidden() or (isinstance(card, CollapsibleSectionCard) and not card.is_expanded()):
+                    continue
+                for rc in card.row_widgets:
+                    if not rc.isHidden() and rc in by_row:
+                        ordered.append(by_row[rc])
+                for extra in card.extra_widgets:
+                    extra_spec = getattr(extra, "_param_spec", None)
+                    if extra in page.extra_widgets and not extra.isHidden() and extra_spec is not None:
+                        ordered.append((extra_spec, extra))
+            return ordered
+        for _k, ed in page.widgets:
+            rc = getattr(ed, "_param_row_container", None)
+            target = rc if isinstance(rc, QWidget) else ed
+            ed_spec = getattr(ed, "_param_spec", None)
+            if not target.isHidden() and ed_spec is not None:
+                ordered.append((ed_spec, ed))
+        return ordered
+
+    def _scroll_row_into_view(self, row_container: QWidget) -> None:
+        parent = row_container.parentWidget()
+        while parent is not None:
+            if isinstance(parent, QScrollArea):
+                parent.ensureWidgetVisible(row_container, 0, 24)
+                return
+            parent = parent.parentWidget()
+
+    def step_selected_row(self, delta: int) -> bool:
+        """Move row selection up/down by *delta* on the active page and scroll into view."""
+        page = self._pages.get(self._active_page_key or "")
+        if page is None or delta == 0:
+            return False
+        entries = self._visible_page_entries(page)
+        if not entries:
+            return False
+        cur = self.selected_row_for_page(page.page_key)
+        idx = next((i for i, (_s, ed) in enumerate(entries) if cur and ed is cur[1]), -1)
+        next_idx = (0 if delta > 0 else len(entries) - 1) if idx < 0 else max(0, min(len(entries) - 1, idx + delta))
+        spec, editor = entries[next_idx]
+        self.select_row(page.page_key, spec, editor)
+        rc = getattr(editor, "_param_row_container", None)
+        if isinstance(rc, QWidget) and _is_valid(rc):
+            rc.setFocus(Qt.FocusReason.OtherFocusReason)
+            self._scroll_row_into_view(rc)
+        return True
 
     def set_active_page(self, page_key: str) -> None:
         """Track the currently visible page and sync an open Help Dock to its selected row or overview."""
@@ -391,6 +461,9 @@ class SettingsHelpController(QObject):
     def _on_row_help_clicked(
         self, page_key: str, spec: Any, editor: QWidget, button: QPushButton
     ) -> None:
+        if self.is_help_visible() and self._active_editor is editor:
+            self.close_help(restore_focus=button.hasFocus())
+            return
         self.select_row(page_key, spec, editor)
         restore_target: QWidget | None = button if button.hasFocus() else None
         self.show_help_for_widget(spec, editor, caller=restore_target, anchor=button)
@@ -492,10 +565,23 @@ class SettingsHelpController(QObject):
                 self._filter_edit.clear()
                 return True
 
+        if etype == QEvent.Type.KeyPress and watched in self._row_container_to_entry:
+            key = getattr(event, "key", lambda: None)()
+            if key == Qt.Key.Key_Up:
+                self.step_selected_row(-1)
+                return True
+            if key == Qt.Key.Key_Down:
+                self.step_selected_row(1)
+                return True
+
         if etype == QEvent.Type.MouseButtonPress and watched in self._row_watch_to_entry:
             page_key, spec, editor = self._row_watch_to_entry[watched]
             if _is_valid(editor):
                 self.select_row(page_key, spec, editor)
+                if watched in self._row_container_to_entry or isinstance(watched, QLabel):
+                    rc = getattr(editor, "_param_row_container", None)
+                    if isinstance(rc, QWidget) and _is_valid(rc):
+                        rc.setFocus(Qt.FocusReason.MouseFocusReason)
         elif etype == QEvent.Type.FocusIn and watched in self._editor_to_entry:
             page_key, spec, editor = self._editor_to_entry[watched]
             if _is_valid(editor):
@@ -588,6 +674,11 @@ class SettingsHelpController(QObject):
         return None
 
     def _filter_page(self, page: _RegisteredPage, query: str, active: bool) -> int:
+        if not page.widgets and not page.extra_widgets:
+            custom_filter = getattr(page.page_widget, "apply_filter", None)
+            if callable(custom_filter):
+                return int(custom_filter(query if active else ""))
+            return 0
         matches = 0
         for _key, editor in page.widgets:
             spec = getattr(editor, "_param_spec", None)
@@ -596,11 +687,17 @@ class SettingsHelpController(QObject):
             row.setVisible(matched)
             if matched:
                 matches += 1
+        for extra in page.extra_widgets:
+            spec = getattr(extra, "_param_spec", None)
+            matched = True if not active else _spec_matches_query(spec, query)
+            extra.setVisible(matched)
+            if matched:
+                matches += 1
         cards: dict[str, SettingsSectionCard] = getattr(page.page_widget, "_section_cards", {})
         for card in cards.values():
             card_visible = card.update_filter_visibility(filter_active=active)
             if active and card_visible and isinstance(card, CollapsibleSectionCard):
                 card.set_expanded(True)
         if page.empty_label is not None:
-            page.empty_label.setVisible(active and bool(page.widgets) and matches == 0)
+            page.empty_label.setVisible(active and bool(page.widgets or page.extra_widgets) and matches == 0)
         return matches

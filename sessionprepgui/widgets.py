@@ -472,7 +472,7 @@ class _ColorCell(QPushButton):
     """One cell in the color grid — shows color name on a colored background."""
 
     def __init__(self, name: str, argb: str, selected: bool = False,
-                 parent=None):
+                 *, hide_text_below_width: int = 0, parent=None):
         super().__init__(name, parent)
         qc = _argb_to_qcolor(argb)
         text_col = _contrast_text(qc)
@@ -493,6 +493,16 @@ class _ColorCell(QPushButton):
             f"}}"
         )
         self.color_name = name
+        self._hide_text_below_width = hide_text_below_width
+        if name:
+            self.setToolTip(name)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self._hide_text_below_width > 0:
+            shown = "" if self.width() < self._hide_text_below_width else self.color_name
+            if self.text() != shown:
+                self.setText(shown)
 
 
 class ColorGridPopup(QFrame):
@@ -791,7 +801,7 @@ class ColorGridPanel(QWidget):
             argb = entry.get("argb", "#ff888888")
             row, col = divmod(i, self.COLUMNS)
             num_rows = max(num_rows, row + 1)
-            cell = _ColorCell(name, argb, parent=self)
+            cell = _ColorCell(name, argb, hide_text_below_width=44, parent=self)
             if self._stretch_vertical:
                 # Override _ColorCell's setFixedSize — allow dynamic sizing
                 cell.setMinimumSize(20, self._cell_height)

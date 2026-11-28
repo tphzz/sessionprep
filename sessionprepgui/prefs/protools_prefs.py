@@ -26,11 +26,44 @@ from PySide6.QtWidgets import (
 
 from sessionpreplib.daw_processors.protools import default_protools_templates_dir
 from sessionpreplib.daw_processors.protools_ptx import PROTOOLS_TRIM_PLUGIN_LABELS
+from sessionpreplib.models import ParamHelp, ParamSpec
 from sessionpreplib.ptx import AaxTrimAvailability, probe_supported_trim_plugins
 
 from ..theme import COLORS
+from .param_form import _PARAM_ROW_STYLE, _RowHelpButton, _build_tooltip
 from .section_card import CollapsibleSectionCard, SettingsSectionCard
 from .signal_chain_preview import build_protools_signal_chain_preview
+
+_PROTOOLS_TEMPLATES_SPEC = ParamSpec(
+    key="protools_templates",
+    type=list,
+    default=[],
+    label="Pro Tools Templates",
+    group="Transfer & Templates",
+    help=ParamHelp(
+        summary=(
+            "Named Pro Tools mix templates (.ptxt) selectable in Phase 3. "
+            "Group + Name resolves from ~/Documents/Pro Tools/Session Templates on Windows/macOS."
+        ),
+        what_it_controls=(
+            "Configures the list of Pro Tools mix templates offered in Phase 3 DAW Transfer. "
+            "On Windows and macOS, Group + Name resolves automatically from "
+            "~/Documents/Pro Tools/Session Templates/<group>/<name>.ptxt unless an explicit "
+            ".ptxt file path is set. On Linux, an explicit .ptxt path is required."
+        ),
+        when_to_adjust=(
+            "Add one entry for each Pro Tools mix template you routinely start sessions from.",
+            "Select a row and click Browse .ptxt\u2026 to point to a template stored outside the "
+            "standard Pro Tools folder, or click Clear Path to return to automatic resolution.",
+        ),
+        interactions=(
+            "Templates containing a supported gain plugin on Slot A can also act as donors "
+            "during Offline .ptx creation.",
+            "Leaving explicit paths empty keeps Config Presets portable across Windows and macOS.",
+        ),
+        impact_scope="phase3",
+    ),
+)
 
 PTSL_ONLY_PARAM_KEYS: frozenset[str] = frozenset({
     "protools_temp_dir",
@@ -82,14 +115,29 @@ class ProToolsTemplatesWidget(QWidget):
         top_divider.setStyleSheet(f"color: {COLORS['accent']};")
         layout.addWidget(top_divider)
 
-        layout.addWidget(QLabel("<b>Pro Tools Templates</b>"))
-        sub = QLabel(
-            "Group + Name resolves from ~/Documents/Pro Tools/Session Templates on Windows/macOS. "
-            "Select a row to Browse .ptxt\u2026 or Clear Path (explicit path required on Linux)."
-        )
-        sub.setWordWrap(True)
-        sub.setStyleSheet(f"color: {COLORS['metadata']}; font-size: 8.5pt;")
-        layout.addWidget(sub)
+        header_row = QFrame(self)
+        header_row.setObjectName("paramRowContainer")
+        header_row.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        header_row.setProperty("selectedRow", False)
+        header_row.setStyleSheet(_PARAM_ROW_STYLE)
+        hdr_lay = QHBoxLayout(header_row)
+        hdr_lay.setContentsMargins(6, 4, 6, 4)
+        hdr_lay.setSpacing(6)
+        title_lbl = QLabel("<b>Pro Tools Templates</b>", header_row)
+        title_lbl.setStyleSheet("background: transparent;")
+        help_btn = _RowHelpButton(_PROTOOLS_TEMPLATES_SPEC, header_row)
+        tip = _build_tooltip(_PROTOOLS_TEMPLATES_SPEC)
+        header_row.setToolTip(tip)
+        title_lbl.setToolTip(tip)
+        hdr_lay.addWidget(title_lbl, 0)
+        hdr_lay.addWidget(help_btn, 0)
+        hdr_lay.addStretch(1)
+        layout.addWidget(header_row)
+
+        self._param_spec = _PROTOOLS_TEMPLATES_SPEC
+        self._param_row_container = header_row
+        self._param_row_widgets = (title_lbl,)
+        self._param_help_button = help_btn
 
         btn_row = QHBoxLayout()
         btn_row.setContentsMargins(0, 0, 0, 0)
@@ -127,7 +175,8 @@ class ProToolsTemplatesWidget(QWidget):
         table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
         table.setAlternatingRowColors(True)
-        table.setMinimumHeight(130)
+        table.setMinimumHeight(88)
+        table.setMaximumHeight(160)
         table.itemSelectionChanged.connect(self._sync_selection_buttons)
         table.cellChanged.connect(self._on_cell_changed)
         return table
@@ -357,6 +406,7 @@ def install_protools_mode_wiring(
         layout = page.layout()
         if isinstance(layout, QVBoxLayout):
             layout.insertWidget(min(3, layout.count()), templates_widget)
+    page._extra_help_widgets = [templates_widget]  # type: ignore[attr-defined]
 
     gain_card = cards.get("Gain Staging & Bus Calibration")
     preview = build_protools_signal_chain_preview(widgets)

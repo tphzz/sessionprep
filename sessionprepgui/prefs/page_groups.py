@@ -41,6 +41,7 @@ class GroupsPage(QWidget):
         self._color_provider = color_provider
         self._all_colors_provider = all_colors_provider
         self._presets_data: dict[str, list[dict]] = {}
+        self._filter_query = ""
         self._init_ui()
 
     # ── Page interface ────────────────────────────────────────────────
@@ -76,6 +77,11 @@ class GroupsPage(QWidget):
 
     def active_preset_name(self) -> str:
         return self._panel.current_name
+
+    def apply_filter(self, query: str) -> int:
+        """Filter visible rows in the active group preset table."""
+        self._filter_query = query.strip()
+        return self._groups_widget.apply_filter(self._filter_query)
 
     # ── UI setup ─────────────────────────────────────────────────────
 
@@ -126,6 +132,8 @@ class GroupsPage(QWidget):
     def _load_preset(self, name: str) -> None:
         groups = self._presets_data.get(name, [])
         self._groups_widget.set_groups(groups)
+        if self._filter_query:
+            self._groups_widget.apply_filter(self._filter_query)
 
     def _save_current(self) -> None:
         name = self._panel.current_name

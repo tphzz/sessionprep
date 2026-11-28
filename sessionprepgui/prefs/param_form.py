@@ -267,9 +267,15 @@ def _format_choice_list(spec: Any) -> str:
 
 
 def _format_ref_value(spec: Any, value: Any) -> str:
+    if isinstance(value, (list, tuple)):
+        return "(none)" if not value else ", ".join(str(v) for v in value)
     labels = resolve_choice_labels(spec)
-    if value in labels:
-        return labels[value]
+    if labels:
+        try:
+            if value in labels:
+                return labels[value]
+        except TypeError:
+            pass
     return str(value)
 
 
@@ -646,6 +652,7 @@ def _build_param_row(
 
     row_container = QFrame()
     row_container.setObjectName("paramRowContainer")
+    row_container.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
     row_container.setProperty("selectedRow", False)
     row_container.setStyleSheet(_PARAM_ROW_STYLE)
     param_box = QVBoxLayout(row_container)

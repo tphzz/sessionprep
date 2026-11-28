@@ -151,10 +151,16 @@ class SettingsSectionCard(QFrame):
             self.setVisible(True)
             return True
         any_row_visible = any(not row.isHidden() for row in self._row_widgets)
+        any_spec_extra = any(
+            hasattr(extra, "_param_spec") and not extra.isHidden()
+            for extra in self._extra_widgets
+        )
+        card_visible = any_row_visible or any_spec_extra
         for extra in self._extra_widgets:
-            extra.setVisible(any_row_visible)
-        self.setVisible(any_row_visible)
-        return any_row_visible
+            if not hasattr(extra, "_param_spec"):
+                extra.setVisible(any_row_visible)
+        self.setVisible(card_visible)
+        return card_visible
 
 
 class _SectionToggleButton(QPushButton):

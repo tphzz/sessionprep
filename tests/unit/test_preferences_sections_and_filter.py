@@ -203,17 +203,83 @@ def test_help_buttons_sit_consistently_beside_labels_and_protools_templates_subt
                     f"{name}.{key}: (?) should precede editor ({help_left} vs {editor_left})"
                 )
 
-        # Open 340 px Help Dock on Pro Tools and verify ProToolsTemplatesWidget subtext stays full width!
+        # Open 340 px Help Dock on Pro Tools and verify ProToolsTemplatesWidget uses a compact
+        # selectable header + (?) help button (no bulky inline paragraph) and opens Templates help!
         dlg.select_preset_section("daw_processors.protools")
-        dlg._preset_help_btn.click()
-        qapp.processEvents()
         qapp.processEvents()
         tpl_widget = dlg._cfg_daw_custom_widgets["protools"]
-        sub_lbl = next(
-            lbl for lbl in tpl_widget.findChildren(QLabel)
-            if "Session Templates" in lbl.text()
-        )
-        assert sub_lbl.width() >= tpl_widget.width() - 12
-        assert sub_lbl.width() >= 380
+        assert not any("Session Templates" in lbl.text() for lbl in tpl_widget.findChildren(QLabel))
+        tpl_title = tpl_widget._param_row_widgets[0]
+        tpl_row = tpl_widget._param_row_container
+        tpl_help = tpl_widget._param_help_button
+        tpl_lbl_right = tpl_title.mapTo(tpl_row, QPoint(tpl_title.width(), 0)).x()
+        tpl_help_left = tpl_help.mapTo(tpl_row, QPoint(0, 0)).x()
+        assert 0 <= tpl_help_left - tpl_lbl_right <= 16
+        assert tpl_widget._table.minimumHeight() <= 96
+        assert tpl_widget._table.maximumHeight() <= 160
+
+        tpl_help.click()
+        qapp.processEvents()
+        assert dlg._preset_help_ctrl.dock.isVisible()
+        assert dlg._preset_help_ctrl.dock.active_key == "protools_templates"
+        tpl_help_text = dlg._preset_help_ctrl.dock.panel.browser.toPlainText()
+        assert "Session Templates" in tpl_help_text
+        assert "Applies in Phase 3" in tpl_help_text
+    finally:
+        dispose_window(dlg)
+
+
+def test_global_filter_filters_colors_and_groups_tables_and_color_grid_hides_narrow_text(qapp):
+    cfg = build_defaults()
+    dlg = PreferencesDialog(cfg)
+    try:
+        dlg.resize(1150, 700)
+        dlg.show()
+        qapp.processEvents()
+
+        # Global › Colors: filtering hides non-matching rows without altering saved palette
+        dlg._global_tree.setCurrentItem(dlg._global_items["colors"])
+        qapp.processEvents()
+        total_colors = dlg._colors_page._table.rowCount()
+        assert total_colors > 10
+        saved_before = dlg._colors_page.current_values()
+
+        dlg._global_filter_edit.setText("Blue")
+        qapp.processEvents()
+        visible_colors = [
+            r for r in range(total_colors) if not dlg._colors_page._table.isRowHidden(r)
+        ]
+        assert 0 < len(visible_colors) < total_colors
+        assert not dlg._global_items["colors"].isHidden()
+        assert dlg._colors_page.current_values() == saved_before
+
+        # Narrow ColorGridPanel cells (with 340 px Help Dock open) hide clipped text but keep tooltips
+        dlg._global_filter_edit.clear()
+        dlg._global_help_btn.click()
+        qapp.processEvents()
+        qapp.processEvents()
+        first_cell = dlg._colors_page._grid_preview._layout.itemAt(0).widget()
+        assert first_cell.width() < 44
+        assert first_cell.text() == ""
+        assert first_cell.toolTip() == first_cell.color_name
+
+        # Global › Groups: filtering hides non-matching group rows without altering saved groups
+        dlg._global_tree.setCurrentItem(dlg._global_items["groups"])
+        qapp.processEvents()
+        grp_table = dlg._groups_page._groups_widget.table
+        total_groups = grp_table.rowCount()
+        assert total_groups > 2
+        groups_before = dlg._groups_page.current_values()
+
+        dlg._global_filter_edit.setText("Kick")
+        qapp.processEvents()
+        visible_groups = [r for r in range(total_groups) if not grp_table.isRowHidden(r)]
+        assert 0 < len(visible_groups) < total_groups
+        assert not dlg._global_items["groups"].isHidden()
+        assert dlg._groups_page.current_values() == groups_before
+
+        dlg._global_filter_edit.clear()
+        qapp.processEvents()
+        assert all(not grp_table.isRowHidden(r) for r in range(total_groups))
     finally:
         dispose_window(dlg)

@@ -88,6 +88,24 @@ def test_preferences_help_dock_open_options_numeric_focus_follow_and_esc(qapp):
         assert "Lower" in pan_text and "Higher" in pan_text
         assert "Effect of value" in pan_text
 
+        # Up/Down arrow keys on the selected row container step rows and live-update Help Dock!
+        QTest.keyClick(pan_spin._param_row_container, Qt.Key.Key_Up)
+        _settle(qapp)
+        assert ctrl.dock.active_key != "protools_pan_law_db"
+        QTest.keyClick(dlg.focusWidget() or pan_spin._param_row_container, Qt.Key.Key_Down)
+        _settle(qapp)
+        assert ctrl.dock.active_key == "protools_pan_law_db"
+
+        # Second click on the same row's (?) button toggles Help Dock closed cleanly!
+        pan_spin._param_help_button.click()
+        _settle(qapp)
+        assert not ctrl.dock.isVisible()
+        assert not dlg._preset_help_btn.isChecked()
+        pan_spin._param_help_button.click()
+        _settle(qapp)
+        assert ctrl.dock.isVisible()
+        assert ctrl.dock.active_key == "protools_pan_law_db"
+
         # Pressing Esc closes ONLY the Help Dock — NOT PreferencesDialog!
         QTest.keyClick(pan_spin, Qt.Key.Key_Escape)
         _settle(qapp)

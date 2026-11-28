@@ -37,6 +37,7 @@ class ColorsPage(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self._filter_query = ""
         self._init_ui()
 
     # ── Page interface ────────────────────────────────────────────────
@@ -53,6 +54,28 @@ class ColorsPage(QWidget):
                 row, entry.get("name", ""), entry.get("argb", "#ff888888"))
         self._table.blockSignals(False)
         self._refresh_preview()
+        if self._filter_query:
+            self.apply_filter(self._filter_query)
+
+    def apply_filter(self, query: str) -> int:
+        """Filter visible color rows by name or ARGB hex without altering palette data."""
+        self._filter_query = query.strip()
+        q = self._filter_query.lower()
+        matches = 0
+        for row in range(self._table.rowCount()):
+            name_item = self._table.item(row, 1)
+            swatch_item = self._table.item(row, 2)
+            haystack = " ".join(
+                [
+                    name_item.text() if name_item else "",
+                    str(swatch_item.data(Qt.UserRole) or "") if swatch_item else "",
+                ]
+            ).lower()
+            matched = not q or q in haystack
+            self._table.setRowHidden(row, not matched)
+            if matched:
+                matches += 1
+        return matches
 
     def commit(self, config: dict) -> None:
         config["colors"] = self.current_values()
@@ -233,6 +256,8 @@ class ColorsPage(QWidget):
             self._set_color_row(row, entry["name"], entry["argb"])
         self._table.blockSignals(False)
         self._refresh_preview()
+        if self._filter_query:
+            self.apply_filter(self._filter_query)
 
     def _refresh_preview(self):
         """Rebuild the grid preview from the current table state."""

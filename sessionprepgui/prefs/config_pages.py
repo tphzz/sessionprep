@@ -146,6 +146,31 @@ class GroupsTableWidget(QWidget):
     def table(self) -> QTableWidget:
         return self._table
 
+    def apply_filter(self, query: str) -> int:
+        """Filter visible group rows by name, color, DAW target, or match pattern."""
+        q = query.strip().lower()
+        matches = 0
+        for row in range(self._table.rowCount()):
+            name_item = self._table.item(row, 0)
+            color_picker = self._table.cellWidget(row, 1)
+            daw_item = self._table.item(row, 3)
+            match_combo = self._table.cellWidget(row, 4)
+            pattern_item = self._table.item(row, 5)
+            haystack = " ".join(
+                [
+                    name_item.text() if name_item else "",
+                    color_picker.currentColor() if hasattr(color_picker, "currentColor") else "",
+                    daw_item.text() if daw_item else "",
+                    match_combo.currentText() if isinstance(match_combo, QComboBox) else "",
+                    pattern_item.text() if pattern_item else "",
+                ]
+            ).lower()
+            matched = not q or q in haystack
+            self._table.setRowHidden(row, not matched)
+            if matched:
+                matches += 1
+        return matches
+
     # ── Row helpers ───────────────────────────────────────────────────
 
     def _set_row(self, row: int, name: str, color: str,

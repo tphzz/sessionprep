@@ -75,9 +75,15 @@ def _format_type_name(spec_type: Any) -> str:
 def _format_value_display(spec: Any, value: Any) -> str:
     if value == "":
         return "(empty)"
+    if isinstance(value, (list, tuple)):
+        return "(none)" if not value else ", ".join(str(v) for v in value)
     labels = resolve_choice_labels(spec)
-    if value in labels:
-        return labels[value]
+    if labels:
+        try:
+            if value in labels:
+                return labels[value]
+        except TypeError:
+            pass
     return str(value)
 
 
