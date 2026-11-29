@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import struct
 
-from .codec import find_zchunk_offset, iter_top_chunks
+from .codec import find_zchunk_offset, iter_top_chunks, parse_chunk_tree
 from .models import PtxChunk, PtxCorruptFileError
 from .writer_primitives import (
     PtxIndex0002,
@@ -85,17 +85,32 @@ def _scan_counted_container(buf: bytes, chunk: PtxChunk) -> tuple[list[tuple[int
 
 
 def _parse_2519_offsets(buf: bytes, chunk: PtxChunk) -> _Parsed2519Offsets:
-    end = chunk.offset + 7 + chunk.size
+    end = min(len(buf), chunk.offset + 7 + chunk.size)
     pos = chunk.offset + 19  # skip 9B header + 10B prefix
+    if pos + 4 > end:
+        raise PtxCorruptFileError("Truncated 0x2519 chunk header")
     cnt_a = struct.unpack_from("<I", buf, pos)[0]
-    pos += 4 + cnt_a * 2
+    pos += 4
+    if cnt_a > (end - pos) // 2:
+        raise PtxCorruptFileError(f"0x2519 header count {cnt_a} exceeds chunk bounds")
+    pos += cnt_a * 2
+    if pos + 4 > end:
+        raise PtxCorruptFileError("Truncated 0x2519 track count")
     tcnt = struct.unpack_from("<I", buf, pos)[0]
     pos += 4
+    if tcnt > (end - pos) // 27:
+        raise PtxCorruptFileError(f"0x2519 track count {tcnt} exceeds chunk bounds")
     for _ in range(tcnt):
+        if pos + 6 > end:
+            raise PtxCorruptFileError("Truncated 0x2519 track header entry")
         pos += 2
         nlen = struct.unpack_from("<I", buf, pos)[0]
+        if nlen > end - (pos + 4) or pos + 4 + nlen + 21 > end:
+            raise PtxCorruptFileError("Truncated 0x2519 track name entry")
         pos += 4 + nlen + 21
     p1_items, pos = _walk_counted_children(buf, pos, end, tcnt)
+    if pos + 4 > end:
+        raise PtxCorruptFileError("Truncated 0x2519 pass-2 count")
     tcnt2 = struct.unpack_from("<I", buf, pos)[0]
     p2_items, pos = _walk_counted_children(buf, pos + 4, end, tcnt2)
 
@@ -150,7 +165,9 @@ def _find_2627_after_head(buf: bytes, start: int, end: int) -> int | None:
 
 
 def _scan_2624_offsets(buf: bytes, chunk: PtxChunk) -> tuple[list[int], list[_Parsed2624StripRack]]:
-    end = chunk.offset + 7 + chunk.size
+    end = min(len(buf), chunk.offset + 7 + chunk.size)
+    if chunk.offset + 13 > end:
+        raise PtxCorruptFileError("Truncated 0x2624 mixer chunk")
     count = struct.unpack_from("<I", buf, chunk.offset + 9)[0]
     strips, _ = _walk_counted_children(buf, chunk.offset + 13, end, count)
     strip_offsets = [off for _, off, _ in strips]
@@ -548,3 +565,180 @@ def apply_inserted_top_chunk_index_0002(
             PtxIndexEntry([PtxIndexPathStep(inserted_tag, -1, _ZERO5)], [_occ(target.offset)])
         )
     replace_index_0002_chunk(buf, shifted)
+
+
+# ── Deterministic From-Scratch 0x0002 Directory Builder ──────────────
+# Portions derived from knobmob/ptx-session-kit (MIT), Copyright (c) 2026 John Forward / knobmob prod.
+
+_DIR_FIXED_PATHS: tuple[tuple[int, ...], ...] = (
+    (0x1015, 0x4829),
+    (0x1054, 0x4828),
+    (0x2016, 0x258B, 0x2501),
+    (0x2016, 0x258B, 0x258A, 0x2581, 0x2056),
+    (0x2016, 0x258B, 0x258A, 0x2581, 0x2066),
+    (0x206A, 0x2074),
+    (0x207B, 0x4530),
+    (0x2428, 0x1054),
+    (0x2428, 0x1054, 0x4828),
+    (0x242E, 0x1058),
+    (0x2430, 0x1055),
+    (0x2587, 0x2551, 0x258B, 0x2501),
+    (0x2587, 0x2551, 0x258B, 0x2553, 0x2583, 0x2581, 0x2056),
+    (0x2587, 0x2551, 0x258B, 0x2553, 0x2583, 0x2581, 0x2066),
+    (0x2587, 0x2551, 0x258B, 0x258A, 0x2581, 0x2056),
+    (0x2587, 0x2551, 0x258B, 0x258A, 0x2581, 0x2066),
+    (0x2597, 0x2588, 0x2056),
+    (0x2597, 0x2588, 0x2066),
+)
+
+_LIST_CHILD_TAG: dict[int, int | None] = {
+    0x0F3D: 0x0F3C,
+    0x1015: 0x1014,
+    0x1054: 0x1052,
+    0x1055: None,
+    0x1058: 0x1057,
+    0x2424: 0x2423,
+    0x2426: 0x2425,
+    0x2519: 0x251A,
+    0x251B: 0x251C,
+    0x2624: 0xFFFF,  # sentinel: all direct children
+    0x4828: None,
+    0x4829: None,
+}
+
+
+def _meta5(flag: int, idx: int = 0) -> bytes:
+    return struct.pack("<BI", flag & 0xFF, idx & 0xFFFF_FFFF)
+
+
+def _split_251a_children(node: PtxChunk) -> tuple[list[PtxChunk], list[PtxChunk]]:
+    items = [k for k in node.children if k.tag == 0x251A]
+    for i in range(1, len(items)):
+        prev_end = items[i - 1].offset + 7 + items[i - 1].size
+        if items[i].offset - prev_end == 4:
+            return items[:i], items[i:]
+    return [], items
+
+
+def _find_child(node: PtxChunk, tag: int) -> PtxChunk | None:
+    return next((k for k in node.children if k.tag == tag), None)
+
+
+def _collect_2519_entries(node: PtxChunk, out: list[PtxIndexEntry]) -> None:
+    ga, gb = _split_251a_children(node)
+    h = len(gb)
+    out.append(PtxIndexEntry(
+        [PtxIndexPathStep(0x2519, -1, _meta5(0, 0)), PtxIndexPathStep(0x251A, node.offset, _meta5(0, 0))],
+        [PtxIndexOccurrence(1, tuple(x.offset for x in ga))],
+    ))
+    for idx, k in enumerate(gb, 1):
+        out.append(PtxIndexEntry(
+            [PtxIndexPathStep(0x2519, -1, _meta5(1, idx)), PtxIndexPathStep(0x251A, node.offset, _meta5(0, 0))],
+            [_occ(k.offset)],
+        ))
+    b = _find_child(node, 0x251B)
+    if b is not None:
+        cs = [x for x in b.children if x.tag == 0x251C]
+        out.append(PtxIndexEntry(
+            [PtxIndexPathStep(0x2519, -1, _meta5(1, h)), PtxIndexPathStep(0x251B, node.offset, _meta5(1, 0))],
+            [_occ(b.offset), *(_occ(x.offset) for x in cs)],
+        ))
+        for jdx, x in enumerate(cs, 1):
+            out.append(PtxIndexEntry(
+                [
+                    PtxIndexPathStep(0x2519, -1, _meta5(1, h)),
+                    PtxIndexPathStep(0x251B, node.offset, _meta5(1, jdx)),
+                    PtxIndexPathStep(0x251C, b.offset, _meta5(0, 0)),
+                ],
+                [_occ(x.offset)],
+            ))
+    c = _find_child(node, 0x2716)
+    if c is not None:
+        out.append(PtxIndexEntry(
+            [PtxIndexPathStep(0x2519, -1, _meta5(1, h)), PtxIndexPathStep(0x2716, node.offset, _meta5(0, 0))],
+            [_occ(c.offset)],
+        ))
+
+
+def _collect_2624_entries(node: PtxChunk, out: list[PtxIndexEntry]) -> None:
+    for idx, k in enumerate(node.children, 1):
+        if k.tag == 0x2621:
+            t = _find_child(k, 0x2627)
+            if t is not None:
+                out.append(PtxIndexEntry(
+                    [
+                        PtxIndexPathStep(0x2624, -1, _meta5(1, idx)),
+                        PtxIndexPathStep(0x2621, node.offset, _meta5(0, 0)),
+                        PtxIndexPathStep(0x2627, k.offset, _meta5(0, 0)),
+                    ],
+                    [_occ(t.offset)],
+                ))
+        else:
+            b = _find_child(k, 0x261B)
+            t = _find_child(b, 0x2627) if b is not None else None
+            if b is not None and t is not None:
+                out.append(PtxIndexEntry(
+                    [
+                        PtxIndexPathStep(0x2624, -1, _meta5(1, idx)),
+                        PtxIndexPathStep(k.tag, node.offset, _meta5(0, 0)),
+                        PtxIndexPathStep(0x261B, k.offset, _meta5(0, 0)),
+                        PtxIndexPathStep(0x2627, b.offset, _meta5(0, 0)),
+                    ],
+                    [_occ(t.offset)],
+                ))
+
+
+def build_index_0002_from_scratch(decrypted_buf: bytes | bytearray) -> PtxIndex0002:
+    """Build a complete deterministic ``0x0002`` offset index directly from the chunk tree (zero donor needed)."""
+    tree = parse_chunk_tree(bytes(decrypted_buf))
+    by_tag: dict[int, PtxChunk] = {}
+    tag_order: list[int] = []
+    for node in tree:
+        if node.offset > 0x14 and node.tag != 0x0002:
+            if node.tag not in by_tag:
+                tag_order.append(node.tag)
+            by_tag[node.tag] = node
+    tops: list[tuple[int, PtxChunk]] = [(tag, by_tag[tag]) for tag in tag_order]
+    entries: list[PtxIndexEntry] = []
+
+    for tag, node in tops:
+        fl = 1 if tag in _LIST_CHILD_TAG else 0
+        occs = [_occ(node.offset)]
+        if tag == 0x2519:
+            _, gb = _split_251a_children(node)
+            occs.extend(_occ(k.offset) for k in gb)
+        elif tag in _LIST_CHILD_TAG and _LIST_CHILD_TAG[tag] is not None:
+            lct = _LIST_CHILD_TAG[tag]
+            for k in node.children:
+                if lct == 0xFFFF or k.tag == lct:
+                    occs.append(_occ(k.offset))
+        entries.append(PtxIndexEntry([PtxIndexPathStep(tag, -1, _meta5(fl, 0))], occs))
+
+    for path in _DIR_FIXED_PATHS:
+        cur = by_tag.get(path[0])
+        if cur is None:
+            continue
+        steps = [PtxIndexPathStep(path[0], -1, _meta5(1 if path[0] in _LIST_CHILD_TAG else 0, 0))]
+        ok = True
+        for ct in path[1:]:
+            nxt = _find_child(cur, ct)
+            if nxt is None:
+                ok = False
+                break
+            steps.append(PtxIndexPathStep(ct, cur.offset, _meta5(1 if ct in _LIST_CHILD_TAG else 0, 0)))
+            cur = nxt
+        if ok:
+            occs = [_occ(cur.offset)]
+            last_ct = path[-1]
+            if last_ct in _LIST_CHILD_TAG and _LIST_CHILD_TAG[last_ct] not in (None, 0xFFFF):
+                lct = _LIST_CHILD_TAG[last_ct]
+                occs.extend(_occ(k.offset) for k in cur.children if k.tag == lct)
+            entries.append(PtxIndexEntry(steps, occs))
+
+    if (n2519 := by_tag.get(0x2519)) is not None:
+        _collect_2519_entries(n2519, entries)
+    if (n2624 := by_tag.get(0x2624)) is not None:
+        _collect_2624_entries(n2624, entries)
+
+    entries.sort(key=lambda e: [(s.tag, struct.unpack_from("<I", s.meta, 1)[0]) for s in e.path])
+    return PtxIndex0002(version=2, entries=entries)

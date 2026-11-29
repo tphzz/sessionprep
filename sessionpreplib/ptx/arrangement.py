@@ -125,7 +125,7 @@ def _build_audio_event(
     tl = session.timeline
     rate = clip.playback_rate if (clip and clip.playback_rate > 0) else 1.0
     base_len = (clip.timeline_length_samples or clip.length_samples) if clip else fallback_len
-    total_len = base_len * loop_count if (loop_count and loop_count > 1) else base_len
+    total_len = base_len * loop_count if (loop_count and 1 < loop_count < 0xFFFF_0000) else base_len
     sync = round((clip.sync_point_samples if clip else 0) / rate)
     raw_start = start_smp - sync
     src_off = clip.start_sample if clip else 0
@@ -302,6 +302,7 @@ def resolve_audio_events(
     attach_fades: bool = True,
     trim_overlaps: bool = False,
     include_muted: bool = True,
+    max_loop_expansions: int = 1024,
 ) -> list[ResolvedAudioEvent]:
     """Join placements, clips, files, fades, clip gain, and compound clips for one track."""
     track = _resolve_track(session, track_or_name)
@@ -312,12 +313,17 @@ def resolve_audio_events(
     comps_by_idx: dict[int, PtxCompoundClip] = {cp.index: cp for cp in session.compound_clips}
     af_by_idx = {af.index: af for af in session.audio_files}
     cg_by_idx = {cg.index: cg for cg in session.clip_gain_curves}
+    loop_cap = max(1, int(max_loop_expansions))
     events: list[ResolvedAudioEvent] = []
     for plc in placements:
         if plc.is_compound and expand_compounds and plc.clip_index in comps_by_idx:
             comp = comps_by_idx[plc.clip_index]
-            loops = max(1, plc.loop_count or 1)
             stride = comp.length_samples or plc.length_samples
+            raw_loops = plc.loop_count if (plc.loop_count and plc.loop_count > 0) else 1
+            if raw_loops >= 0xFFFF_0000 or stride <= 0:
+                loops = 1
+            else:
+                loops = min(raw_loops, loop_cap)
             for loop_i in range(loops):
                 for mem in comp.members:
                     ev_muted = plc.is_muted or mem.is_muted

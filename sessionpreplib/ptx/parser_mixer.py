@@ -24,10 +24,14 @@ from .models import (
     PtxPluginInfo,
     PtxPluginState,
     PtxSend,
+    PtxSettingsFile,
     PtxSignalPath,
     PtxSignalPathRef,
     PtxTrack,
 )
+from .plugin_trim_reader import inspect_slot_a_trim
+
+_ELASTIC_ALGORITHMS = ("Polyphonic", "Rhythmic", "Monophonic", "Varispeed", "X-Form")
 
 
 class SignalPathResolver(Protocol):
@@ -157,23 +161,27 @@ def parse_complete_controls_state(raw: bytes) -> dict[str, int | float]:
         return {}
     pos = min(starts)
     controls: dict[str, int | float] = {}
-    while pos + 8 <= len(raw):
+    while pos + 4 <= len(raw):
         kind = raw[pos : pos + 2]
         if kind not in (b"l_", b"d_"):
             break
-        tag = raw[pos + 2 : pos + 8].rstrip(b"\x00").decode("ascii", errors="replace")
+        nul = raw.find(b"\x00", pos + 2)
+        if nul == -1 or nul - pos > 128:
+            break
+        tag = raw[pos + 2 : nul].decode("ascii", errors="replace")
+        val_pos = pos + (((nul - pos + 1) + 3) & ~3)
         if kind == b"l_":
-            if pos + 12 > len(raw):
+            if val_pos + 4 > len(raw):
                 break
-            controls[tag] = int(struct.unpack_from(">i", raw, pos + 8)[0])
-            pos += 12
+            controls[tag] = int(struct.unpack_from(">i", raw, val_pos)[0])
+            pos = val_pos + 4
         else:
-            if pos + 16 > len(raw):
+            if val_pos + 8 > len(raw):
                 break
-            val = float(struct.unpack_from(">d", raw, pos + 8)[0])
+            val = float(struct.unpack_from(">d", raw, val_pos)[0])
             if math.isfinite(val):
                 controls[tag] = val
-            pos += 16
+            pos = val_pos + 8
     return controls
 
 
@@ -181,12 +189,16 @@ def parse_plugin_state_1038(s1038: bytes) -> PtxPluginState | None:
     """Parse an AAX plugin preset/state payload from insert chunk ``0x1038``."""
     if len(s1038) < 73:
         return None
+    inner_len = struct.unpack_from("<I", s1038, 13)[0]
+    inner_end = min(len(s1038), 17 + inner_len) if inner_len >= 56 else len(s1038)
+    be_sz = struct.unpack_from(">I", s1038, 17)[0]
+    payload_end = (17 + be_sz) if (56 <= be_sz <= inner_end - 17) else inner_end
     m4 = s1038[25:29].decode("ascii", errors="replace")
     p4 = s1038[29:33].decode("ascii", errors="replace")
     t4 = s1038[33:37].decode("ascii", errors="replace")
     st4 = s1038[37:41].decode("ascii", errors="replace")
     label = s1038[41:73].split(b"\x00", 1)[0].decode("utf-8", errors="replace")
-    payload = s1038[73:]
+    payload = s1038[73:payload_end]
     return PtxPluginState(
         manufacturer_4cc=m4,
         product_4cc=p4,
@@ -195,7 +207,7 @@ def parse_plugin_state_1038(s1038: bytes) -> PtxPluginState | None:
         state_label=label,
         payload_size=len(payload),
         payload_b64=base64.b64encode(payload).decode("ascii"),
-        controls=parse_complete_controls_state(s1038),
+        controls=parse_complete_controls_state(s1038[:inner_end]),
     )
 
 
@@ -217,9 +229,14 @@ def parse_plugin_automation_2614(slot_blk: bytes) -> list[PtxPluginAutomationLan
         cb_pos = lane.find(cb, 9)
         if cb_pos == -1:
             continue
-        pname, _ = read_lp_str(lane, cb_pos + len(cb), max_len=256)
+        pname, after_name = read_lp_str(lane, cb_pos + len(cb), max_len=256)
         ptag = "?"
-        if len(lane) >= 8 and struct.unpack_from("<I", lane, len(lane) - 8)[0] == 4:
+        id_off = after_name + 12
+        if id_off + 4 <= len(lane):
+            cand_id, _ = read_lp_str(lane, id_off, max_len=128)
+            if cand_id:
+                ptag = cand_id
+        if ptag == "?" and len(lane) >= 8 and struct.unpack_from("<I", lane, len(lane) - 8)[0] == 4:
             ptag = lane[-4:].decode("ascii", errors="replace")
         norm_pts = [PtxAutomationPoint(pt.position, pt.value / 2147483648.0) for pt in raw_pts if math.isfinite(pt.value)]
         lanes.append(PtxPluginAutomationLane(ptag, pname, timebase, norm_pts))
@@ -445,6 +462,79 @@ def parse_vca_mixer(track: PtxTrack, blk: bytes) -> None:
         track.mute_automation = lane
 
 
+def parse_user_delay(blk: bytes) -> int:
+    """Decode signed ``i32`` track user delay in samples from ``0x261B`` / ``0x2621``.
+
+    Portions derived from knobmob/ptx-session-kit (MIT), Copyright (c) 2026 John Forward / knobmob prod.
+    """
+    s261b = find_subchunks(blk, 0x261B)
+    container = s261b[0] if s261b else blk
+    d_chunks = find_subchunks(container, 0x260D)
+    if not d_chunks:
+        return 0
+    last_d = d_chunks[-1]
+    pos = container.rfind(last_d)
+    if pos == -1:
+        return 0
+    after = pos + len(last_d)
+    # After final 0x260D: 4B [01,01,0a,00] + 40B running nums (10 * u32) + 4B i32 user_delay + 4B u32(8).
+    if after + 52 <= len(container) and container[after : after + 4] == b"\x01\x01\x0a\x00":
+        tag8 = struct.unpack_from("<I", container, after + 48)[0]
+        if tag8 == 8:
+            return int(struct.unpack_from("<i", container, after + 44)[0])
+    return 0
+
+
+def parse_elastic_mode_and_params(blk: bytes) -> tuple[str | None, dict[str, int | float]]:
+    """Decode Elastic Audio algorithm (``0x200B``) and parameters (``0x252C`` ``elck``)."""
+    mode: str | None = None
+    params: dict[str, int | float] = {}
+    for c200b in find_subchunks(blk, 0x200B):
+        for algo in _ELASTIC_ALGORITHMS:
+            if algo.encode("ascii") in c200b:
+                mode = algo
+                break
+        for c252c in find_subchunks(c200b, 0x252C):
+            decoded = parse_complete_controls_state(c252c)
+            if decoded:
+                params.update(decoded)
+    return mode, params
+
+
+def parse_mpe_mode(blk: bytes) -> str | None:
+    """Decode MPE mode (``'off'``, ``'poly'``, ``'mono'``) from MIDI/Instrument ``0x2010``."""
+    for c2010 in find_subchunks(blk, 0x2010):
+        body = c2010[9:]
+        if len(body) >= 24:
+            code = body[-1]
+            if code in (0, 1, 2):
+                return ("off", "poly", "mono")[code]
+    return None
+
+
+def parse_settings_files_2027(raw: bytes) -> list[PtxSettingsFile]:
+    """Parse preset locator table ``0x2027`` -> ``0x2064``."""
+    out: list[PtxSettingsFile] = []
+    for idx, c2064 in enumerate(find_subchunks(raw, 0x2064)):
+        body = c2064[9:]
+        strings: list[str] = []
+        pos = 0
+        while pos + 4 <= len(body):
+            nlen = struct.unpack_from("<I", body, pos)[0]
+            if 1 <= nlen <= 200 and pos + 4 + nlen <= len(body):
+                cand = body[pos + 4 : pos + 4 + nlen]
+                if all(32 <= b < 127 for b in cand):
+                    strings.append(cand.decode("ascii"))
+                    pos += 4 + nlen
+                    continue
+            pos += 1
+        name = strings[-1] if strings else ""
+        folder = strings[-2] if len(strings) >= 2 else ""
+        plugin_name = strings[0] if len(strings) >= 3 else ""
+        out.append(PtxSettingsFile(index=idx, name=name, folder=folder, plugin_name=plugin_name))
+    return out
+
+
 def parse_track_input(
     track: PtxTrack,
     blk: bytes,
@@ -452,6 +542,7 @@ def parse_track_input(
     io_paths: list[PtxSignalPath],
 ) -> None:
     """Resolve track input from pre-``0x4856`` UUID slot or pre-``0x2627`` raw I/O index fallback."""
+    track.user_delay_samples = parse_user_delay(blk)
     s2627 = find_subchunks(blk, 0x2627)
     if s2627:
         p27 = blk.find(s2627[0], 9)
@@ -464,14 +555,18 @@ def parse_track_input(
         h4856 = blk.rfind(s4856_list[-1])
         pre = blk[max(0, h4856 - 480) : h4856]
         for match in re.finditer(re.escape(UUID_PREFIX), pre):
-            ref = resolve_uuid(pre[match.start() : match.start() + 16])
+            uid = pre[match.start() : match.start() + 16]
+            ref = resolve_uuid(uid)
             if ref is not None:
                 track.input_path = ref
+                if match.start() + 18 <= len(pre):
+                    track.input_type = int(pre[match.start() + 17])
                 return
         return
     if track.input_path_raw_index is not None and track.input_path_raw_index < len(io_paths):
         sp = io_paths[track.input_path_raw_index]
         track.input_path = PtxSignalPathRef(sp.name, sp.kind, sp.uuid_hex, None)
+        track.input_type = 2 if sp.kind == "bus" else 0
 
 
 def _extract_260e_ref_and_active(
@@ -515,6 +610,11 @@ def parse_track_outputs_and_sends(
                 track.is_output_active = is_active
                 if derive_inactive_from_output and not is_active:
                     track.is_inactive = True
+            if len(e_list) > 1:
+                for extra_e in e_list[1:]:
+                    extra_ref, _ = _extract_260e_ref_and_active(extra_e, resolve_uuid)
+                    if extra_ref is not None:
+                        track.additional_outputs.append(extra_ref)
             track.volume_db = p.volume_db
             track.is_muted = p.is_muted
             track.lfe_db = p.lfe_db
@@ -568,7 +668,7 @@ def _parse_insert_flags_and_state(
     state = parse_plugin_state_1038(s1038[0]) if s1038 else None
     if s2613:
         b13 = s2613[0]
-        if default_active and s1038:
+        if s1038:
             p38 = b13.find(s1038[0], 9)
             if p38 != -1 and p38 + len(s1038[0]) < len(b13):
                 is_active = bool(b13[p38 + len(s1038[0])])
@@ -589,6 +689,8 @@ def parse_track_inserts(
     blk: bytes,
     plugins: list[PtxPluginInfo],
     resolve_uuid: SignalPathResolver,
+    *,
+    settings_files: list[PtxSettingsFile] | None = None,
 ) -> None:
     """Decode track inserts A..J (``0x2627`` -> ``0x2625``/``0x2616``/``0x2617``)."""
     s2627 = find_subchunks(blk, 0x2627)
@@ -607,12 +709,18 @@ def parse_track_inserts(
         if tag == 0x2625:
             si += 1
         elif tag == 0x2616:
-            _append_insert_slot(track, si, b27[pos:end], plugins, resolve_uuid, default_active=True)
+            _append_insert_slot(
+                track, si, b27[pos:end], plugins, resolve_uuid,
+                default_active=True, multi_mono=False, settings_files=settings_files,
+            )
             si += 1
         elif tag == 0x2617:
             inner = find_subchunks(b27[pos:end], 0x2616)
             if inner:
-                _append_insert_slot(track, si, inner[0], plugins, resolve_uuid, default_active=False)
+                _append_insert_slot(
+                    track, si, inner[0], plugins, resolve_uuid,
+                    default_active=False, multi_mono=True, settings_files=settings_files,
+                )
             si += 1
         pos = end
 
@@ -625,6 +733,8 @@ def _append_insert_slot(
     resolve_uuid: SignalPathResolver,
     *,
     default_active: bool,
+    multi_mono: bool = False,
+    settings_files: list[PtxSettingsFile] | None = None,
 ) -> None:
     s2626 = find_subchunks(slot_blk, 0x2626)
     if s2626:
@@ -635,16 +745,25 @@ def _append_insert_slot(
     sc_ref = _extract_260e_ref_and_active(sc_chunks[0], resolve_uuid)[0] if sc_chunks else None
     is_active, is_bypassed, state = _parse_insert_flags_and_state(slot_blk, default_active=default_active)
     automation = parse_plugin_automation_2614(slot_blk)
+    settings_idx: int | None = None
+    settings_name = ""
+    s2613 = find_subchunks(slot_blk, 0x2613)
+    if s2613 and len(s2613[0]) >= 11:
+        raw_si = struct.unpack_from("<H", s2613[0], 9)[0]
+        if raw_si != 0xFFFF:
+            settings_idx = raw_si
+            if settings_files and raw_si < len(settings_files):
+                settings_name = settings_files[raw_si].name
     slot = SEND_SLOTS[slot_index] if slot_index < len(SEND_SLOTS) else str(slot_index)
     track.inserts.append(
         PtxInsert(
             slot, slot_index, plug_idx, plug_name, bundle_id, fourcc,
             is_active, is_bypassed, sc_ref, state=state, automation=automation,
+            multi_mono=multi_mono, settings_index=settings_idx, settings_file=settings_name,
         )
     )
     # Only direct 0x2616 slots (default_active=True) are eligible for Slot A Trim patching/donors.
     if default_active and slot_index == 0 and plug_idx is not None and plug_idx < len(plugins):
-        from .plugin_trim import inspect_slot_a_trim
         track.slot_a_trim = inspect_slot_a_trim(
             slot_blk, plugins[plug_idx],
             is_active=is_active, is_bypassed=is_bypassed,

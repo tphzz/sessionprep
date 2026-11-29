@@ -12,9 +12,13 @@ from typing import Any
 from ._document import (
     PtxBuffer,
     assemble_top_chunks,
+    atomic_ptx_buffer,
     iter_mixer_strips,
     patch_static_0x260a_curve,
+    resolve_track,
+    run_validated_bytes_patch,
     validate_decrypted_ptx_pair,
+    write_1029_state_field,
 )
 from .codec import (
     atomic_write_bytes,
@@ -24,6 +28,7 @@ from .codec import (
     find_zchunk_offset,
     group_id_to_label,
     iter_top_chunks,
+    read_file_bounded,
     read_lp_str,
     resize_zchunk_ancestors,
     shift_index_0002,
@@ -51,7 +56,10 @@ _GROUP_TYPE_TO_CODE = {v.lower(): k for k, v in GROUP_TYPE_MAP.items()}
 def _require_finite_db(value: float, label: str) -> float:
     if isinstance(value, bool):
         raise PtxValidationError(f"{label} must be numeric, got {value!r}")
-    val = float(value)
+    try:
+        val = float(value)
+    except (TypeError, ValueError) as exc:
+        raise PtxValidationError(f"{label} must be numeric, got {value!r}") from exc
     if not math.isfinite(val):
         raise PtxValidationError(f"{label} must be finite, got {value!r}")
     return val
@@ -75,12 +83,11 @@ def _patch_mixer_block_volume(buf: bytearray, blk_off: int, blk: bytes, val_tent
             prev_db = round(prev_raw / 10.0, 1)
             wrote = True
         p1029_spans = find_subchunk_spans(d0, 0x1029)
-        if p1029_spans and len(p1029_spans[0][1]) >= 100:
-            p1029_off = d0_off + p1029_spans[0][0]
-            prev_db = round(struct.unpack_from("<i", buf, p1029_off + 10)[0] / 10.0, 1)
-            struct.pack_into("<i", buf, p1029_off + 10, val_tenths)
-            struct.pack_into("<i", buf, p1029_off + 96, val_tenths)
-            wrote = True
+        if p1029_spans:
+            prev_i = write_1029_state_field(buf, d0_off + p1029_spans[0][0], len(p1029_spans[0][1]), "volume", val_tenths)
+            if prev_i is not None:
+                prev_db = round(prev_i / 10.0, 1)
+                wrote = True
         if not wrote:
             raise PtxCorruptFileError(f"Track {tname!r} 0x260d block has no writable volume fields")
         return prev_db if prev_db is not None else 0.0
@@ -117,18 +124,26 @@ def patch_track_volumes_on_buffer(
     c2624 = session.chunk_map.get(0x2624)
     if c2624 is None or c2624.offset + 13 > len(ptx_buf.data):
         raise PtxCorruptFileError("Missing or truncated 0x2624 mixer chunk in .ptx")
+    strips = [
+        (span, *targets_by_uuid[span.uuid16])
+        for span in iter_mixer_strips(ptx_buf.data, c2624.offset)
+        if span.uuid16 is not None and span.uuid16 in targets_by_uuid
+    ]
+    found_names = {tname for _, tname, _ in strips}
+    missing = [nm for nm, _ in targets_by_uuid.values() if nm not in found_names]
+    if missing:
+        raise PtxCorruptFileError(f"Could not locate mixer blocks for track(s): {missing}")
+    snapshot = bytes(ptx_buf.data)
     changes: dict[str, dict[str, float]] = {}
-    for span in iter_mixer_strips(ptx_buf.data, c2624.offset):
-        if span.uuid16 is not None and span.uuid16 in targets_by_uuid:
-            tname, target_db = targets_by_uuid[span.uuid16]
+    try:
+        for span, tname, target_db in strips:
             val_tenths = int(round(target_db * 10.0))
             blk = bytes(ptx_buf.data[span.offset : span.end])
             prev_db = _patch_mixer_block_volume(ptx_buf.data, span.offset, blk, val_tenths, tname)
             changes[tname] = {"previous_db": prev_db, "target_db": round(val_tenths / 10.0, 1)}
-
-    missing = [nm for nm, _ in targets_by_uuid.values() if nm not in changes]
-    if missing:
-        raise PtxCorruptFileError(f"Could not locate mixer blocks for track(s): {missing}")
+    except Exception:
+        ptx_buf.replace_data(bytearray(snapshot))
+        raise
     ptx_buf.invalidate()
     return changes
 
@@ -138,9 +153,7 @@ def patch_track_volumes(
     track_volumes_db: dict[str, float],
 ) -> tuple[bytes, dict[str, dict[str, float]]]:
     """Patch static main-fader volumes (``-144.0`` to ``+12.0 dB``, ``0.1 dB`` resolution)."""
-    ptx_buf = PtxBuffer.from_encrypted(ptx_raw)
-    changes = patch_track_volumes_on_buffer(ptx_buf, track_volumes_db)
-    return ptx_buf.to_encrypted(), changes
+    return run_validated_bytes_patch(ptx_raw, lambda buf: patch_track_volumes_on_buffer(buf, track_volumes_db))
 
 
 def _parse_2637_records(raw: bytes) -> tuple[list[bytearray], bytes]:
@@ -201,21 +214,26 @@ def patch_clip_gains_on_buffer(
         if clip.clip_gain_curve_index >= 0:
             curve_refcounts[clip.clip_gain_curve_index] = curve_refcounts.get(clip.clip_gain_curve_index, 0) + 1
     chunk_end = min(len(ptx_buf.data), c262a.offset + 7 + c262a.size)
-    patched_count = _apply_clip_gain_writes(
-        ptx_buf.data, c262a.offset, chunk_end, clip_targets, records, curve_refcounts, clip_lengths, summary,
-    )
-    if patched_count != len(clip_targets):
-        raise PtxCorruptFileError(f"Patched {patched_count}/{len(clip_targets)} target clips in 0x262a")
-    new_2637 = _build_2637_chunk(records, version=(c2637.version if c2637 is not None else 1), trailer=trailer)
-    if c2637 is not None:
-        splice_top_chunk(ptx_buf.data, 0x2637, new_2637)
-    else:
-        old_dec = bytes(ptx_buf.data)
-        template_idx = parse_index_0002(old_dec) if 0x0002 in session.chunk_map else None
-        new_buf = assemble_top_chunks(old_dec, {}, insertions=((0x2637, new_2637, (0x204D, 0x2031)),))
-        if template_idx is not None:
-            apply_inserted_top_chunk_index_0002(new_buf, template_idx, 0x2637, new_2637)
-        ptx_buf.replace_data(new_buf)
+    snapshot = bytes(ptx_buf.data)
+    try:
+        patched_count = _apply_clip_gain_writes(
+            ptx_buf.data, c262a.offset, chunk_end, clip_targets, records, curve_refcounts, clip_lengths, summary,
+        )
+        if patched_count != len(clip_targets):
+            raise PtxCorruptFileError(f"Patched {patched_count}/{len(clip_targets)} target clips in 0x262a")
+        new_2637 = _build_2637_chunk(records, version=(c2637.version if c2637 is not None else 1), trailer=trailer)
+        if c2637 is not None:
+            splice_top_chunk(ptx_buf.data, 0x2637, new_2637)
+        else:
+            old_dec = bytes(ptx_buf.data)
+            template_idx = parse_index_0002(old_dec) if 0x0002 in session.chunk_map else None
+            new_buf = assemble_top_chunks(old_dec, {}, insertions=((0x2637, new_2637, (0x204D, 0x2031)),))
+            if template_idx is not None:
+                apply_inserted_top_chunk_index_0002(new_buf, template_idx, 0x2637, new_2637)
+            ptx_buf.replace_data(new_buf)
+    except Exception:
+        ptx_buf.replace_data(bytearray(snapshot))
+        raise
     ptx_buf.invalidate()
     return summary
 
@@ -225,9 +243,71 @@ def patch_clip_gains(
     track_clip_gains_db: dict[str, float],
 ) -> tuple[bytes, dict[str, dict[str, Any]]]:
     """Patch static Clip Gain (``-144.0`` to ``+36.0 dB``) via ``0x2637`` curves & ``0x2628`` links."""
-    ptx_buf = PtxBuffer.from_encrypted(ptx_raw)
-    summary = patch_clip_gains_on_buffer(ptx_buf, track_clip_gains_db)
-    return ptx_buf.to_encrypted(), summary
+    return run_validated_bytes_patch(ptx_raw, lambda buf: patch_clip_gains_on_buffer(buf, track_clip_gains_db))
+
+
+def patch_clip_gain_at_on_buffer(
+    ptx_buf: PtxBuffer,
+    track_ref: TrackRef,
+    clip_start_sample: int,
+    gain_db: float,
+) -> dict[str, Any]:
+    """Patch static Clip Gain on the clip placement at *clip_start_sample*, allocating a dedicated ``0x2637`` curve if needed."""
+    val_db = _require_finite_db(gain_db, f"Clip gain on {track_ref!r} at {clip_start_sample}")
+    clamped = max(-144.0, min(36.0, val_db))
+    session = ptx_buf.session
+    trk = resolve_track(ptx_buf, track_ref, expected_types=("Audio",))
+    target_plcs = [c for c in trk.clips if not c.is_compound and c.start_sample == clip_start_sample]
+    if not target_plcs:
+        raise PtxNotFoundError(f"No clip at sample {clip_start_sample} on track {trk.name!r}")
+    cidxs = sorted({p.clip_index for p in target_plcs})
+    for ci in cidxs:
+        if not (0 <= ci < len(session.clips)):
+            raise PtxCorruptFileError(f"Clip index {ci} out of range on track {trk.name!r}")
+    c262a = session.chunk_map.get(0x262A)
+    if c262a is None:
+        raise PtxCorruptFileError("Missing 0x262a clips chunk in .ptx")
+    c2637 = session.chunk_map.get(0x2637)
+    records, trailer = _parse_2637_records(c2637.raw) if c2637 is not None else ([], b"")
+    curve_refcounts: dict[int, int] = {}
+    clip_lengths: dict[int, int] = {}
+    for clip in session.clips:
+        clip_lengths[clip.index] = clip.length_samples
+        if clip.clip_gain_curve_index >= 0:
+            curve_refcounts[clip.clip_gain_curve_index] = curve_refcounts.get(clip.clip_gain_curve_index, 0) + 1
+    clip_targets: dict[int, tuple[list[str], float]] = {ci: ([trk.name], clamped) for ci in cidxs}
+    summary: dict[str, dict[str, Any]] = {
+        trk.name: {"target_db": round(clamped, 2), "clamped": clamped != val_db, "clip_count": len(cidxs)}
+    }
+    chunk_end = min(len(ptx_buf.data), c262a.offset + 7 + c262a.size)
+    snapshot = bytes(ptx_buf.data)
+    try:
+        patched = _apply_clip_gain_writes(
+            ptx_buf.data, c262a.offset, chunk_end, clip_targets, records, curve_refcounts, clip_lengths, summary,
+        )
+        if patched != len(clip_targets):
+            raise PtxCorruptFileError(f"Patched {patched}/{len(clip_targets)} target clips in 0x262a")
+        new_2637 = _build_2637_chunk(records, version=(c2637.version if c2637 is not None else 1), trailer=trailer)
+        if c2637 is not None:
+            splice_top_chunk(ptx_buf.data, 0x2637, new_2637)
+        else:
+            old_dec = bytes(ptx_buf.data)
+            template_idx = parse_index_0002(old_dec) if 0x0002 in session.chunk_map else None
+            new_buf = assemble_top_chunks(old_dec, {}, insertions=((0x2637, new_2637, (0x204D, 0x2031)),))
+            if template_idx is not None:
+                apply_inserted_top_chunk_index_0002(new_buf, template_idx, 0x2637, new_2637)
+            ptx_buf.replace_data(new_buf)
+    except Exception:
+        ptx_buf.replace_data(bytearray(snapshot))
+        raise
+    ptx_buf.invalidate()
+    curve_indices = sorted({
+        ptx_buf.session.clips[ci].clip_gain_curve_index
+        for ci in cidxs
+        if ci < len(ptx_buf.session.clips) and ptx_buf.session.clips[ci].clip_gain_curve_index >= 0
+    })
+    summary[trk.name]["curve_indices"] = curve_indices
+    return summary
 
 
 def _resolve_clip_gain_targets(
@@ -244,13 +324,21 @@ def _resolve_clip_gain_targets(
         if trk is None:
             raise PtxNotFoundError(f"Track {tname!r} not found in .ptx session")
         clamped = max(-144.0, min(36.0, val_db))
-        indices = sorted({pl.clip_index for pl in trk.clips})
+        indices = sorted({pl.clip_index for pl in trk.clips if not pl.is_compound})
         if not indices:
             if skip_empty_tracks:
                 summary[trk.name] = {"target_db": round(clamped, 2), "clamped": clamped != val_db, "clip_count": 0}
                 continue
-            raise PtxValidationError(f"Track {trk.name!r} has no placed clips to patch")
+            has_compound = any(pl.is_compound for pl in trk.clips)
+            msg = (
+                f"Track {trk.name!r} only contains compound clip groups (dissolve first to patch clip gain)"
+                if has_compound
+                else f"Track {trk.name!r} has no placed clips to patch"
+            )
+            raise PtxValidationError(msg)
         for ci in indices:
+            if not (0 <= ci < len(session.clips)):
+                raise PtxCorruptFileError(f"Clip index {ci} on track {trk.name!r} out of range")
             existing = clip_targets.get(ci)
             if existing is not None:
                 prev_tracks, prev_db = existing
@@ -363,15 +451,22 @@ def patch_clear_track_inputs_on_buffer(
     if c2624 is None or c2624.offset + 13 > len(ptx_buf.data):
         raise PtxCorruptFileError("Missing or truncated 0x2624 mixer chunk in .ptx")
     edits, changes = _locate_input_clear_edits(ptx_buf.data, c2624.offset, targets_by_uuid)
-    for blk_off, p_in, nlen, p261b_off in reversed(edits):
-        edit_end = blk_off + p_in + 4 + nlen + 16
-        ptx_buf.data[blk_off + p_in : edit_end] = b"\x00" * 20
-        if nlen != 0:
-            ancestors = [a for a in (p261b_off, blk_off, c2624.offset) if a is not None]
-            resize_zchunk_ancestors(ptx_buf.data, ancestors, -nlen)
-            shift_index_0002(ptx_buf.data, edit_end, -nlen)
-    if edits:
-        ptx_buf.invalidate()
+    with atomic_ptx_buffer(ptx_buf):
+        for blk_off, p_in, nlen, p261b_off in reversed(edits):
+            edit_end = blk_off + p_in + 4 + nlen + 16
+            ptx_buf.data[blk_off + p_in : edit_end] = b"\x00" * 20
+            if blk_off + p_in + 21 < len(ptx_buf.data):
+                ptx_buf.data[blk_off + p_in + 21] = 0
+            # Also clear pre-0x2627 raw input index to 0xFFFF
+            s2627 = find_subchunk_spans(bytes(ptx_buf.data[blk_off : blk_off + p_in]), 0x2627)
+            if s2627 and s2627[0][0] >= 3:
+                struct.pack_into("<H", ptx_buf.data, blk_off + s2627[0][0] - 3, 0xFFFF)
+            if nlen != 0:
+                ancestors = [a for a in (p261b_off, blk_off, c2624.offset) if a is not None]
+                resize_zchunk_ancestors(ptx_buf.data, ancestors, -nlen)
+                shift_index_0002(ptx_buf.data, edit_end, -nlen)
+        if edits:
+            ptx_buf.invalidate()
     return changes
 
 
@@ -382,11 +477,8 @@ def patch_clear_track_inputs(
     """Clear the assigned input path (to ``No Input``) on the named Audio tracks in ``0x2624``."""
     if not track_names:
         return ptx_raw, {}
-    ptx_buf = PtxBuffer.from_encrypted(ptx_raw)
-    changes = patch_clear_track_inputs_on_buffer(ptx_buf, track_names)
-    if not changes:
-        return ptx_raw, {}
-    return ptx_buf.to_encrypted(), changes
+    patched, changes = run_validated_bytes_patch(ptx_raw, lambda buf: patch_clear_track_inputs_on_buffer(buf, track_names))
+    return (patched, changes) if changes else (ptx_raw, {})
 
 
 def _find_enclosing_261b_in_block(blk: bytes, blk_off: int, p_in: int, nlen: int) -> int | None:
@@ -426,7 +518,7 @@ def _find_261c_input_slot(blk: bytes) -> tuple[int, int, str] | None:
         p_hdr = h + len(cand)
         if p_hdr + 57 > len(blk):
             continue
-        if blk[p_hdr : p_hdr + 4] != b"\x01\x01\x0a\x00" or blk[p_hdr + 44 : p_hdr + 53] != b"\x00\x00\x00\x00\x08\x00\x00\x00\x00":
+        if blk[p_hdr : p_hdr + 4] != b"\x01\x01\x0a\x00" or blk[p_hdr + 48 : p_hdr + 53] != b"\x08\x00\x00\x00\x00":
             continue
         p_in = p_hdr + 53
         nlen = struct.unpack_from("<I", blk, p_in)[0]
@@ -635,9 +727,10 @@ def patch_add_group_on_buffer(
         edit_list.append(new_202a)
     if gtype_code in (1, 2):
         mix_list.append(new_202a)
-    splice_top_chunk(ptx_buf.data, 0x202B, _build_202b(edit_list, mix_list, trailer=trailer, version=c202b.version))
-    _set_vca_track_group_names(ptx_buf.data, vca_updates)
-    ptx_buf.invalidate()
+    with atomic_ptx_buffer(ptx_buf):
+        splice_top_chunk(ptx_buf.data, 0x202B, _build_202b(edit_list, mix_list, trailer=trailer, version=c202b.version))
+        _set_vca_track_group_names(ptx_buf.data, vca_updates)
+        ptx_buf.invalidate()
     return {
         "action": "add_group", "name": gname, "id_number": id_num, "id_letter": resolved_letter,
         "group_type": GROUP_TYPE_MAP[gtype_code],
@@ -661,14 +754,15 @@ def patch_add_group(
     color_index: int = 0xFFFE,
 ) -> tuple[bytes, dict[str, Any]]:
     """Add a new Edit/Mix/Mix-Edit group (with optional VCA link) to a ``.ptx`` buffer."""
-    ptx_buf = PtxBuffer.from_encrypted(ptx_raw)
-    info = patch_add_group_on_buffer(
-        ptx_buf, name, member_tracks, vca_track=vca_track, group_type=group_type,
-        id_letter=id_letter, is_edit_active=is_edit_active, is_mix_active=is_mix_active,
-        follow_globals=follow_globals, include_rulers=include_rulers,
-        attributes=attributes, color_index=color_index,
+    return run_validated_bytes_patch(
+        ptx_raw,
+        lambda buf: patch_add_group_on_buffer(
+            buf, name, member_tracks, vca_track=vca_track, group_type=group_type,
+            id_letter=id_letter, is_edit_active=is_edit_active, is_mix_active=is_mix_active,
+            follow_globals=follow_globals, include_rulers=include_rulers,
+            attributes=attributes, color_index=color_index,
+        ),
     )
-    return ptx_buf.to_encrypted(), info
 
 
 def patch_delete_group_on_buffer(ptx_buf: PtxBuffer, name: str) -> dict[str, Any]:
@@ -693,17 +787,16 @@ def patch_delete_group_on_buffer(ptx_buf: PtxBuffer, name: str) -> dict[str, Any
         vtrk = session.tracks[existing.vca_track_index]
         vca_updates[bytes.fromhex(vtrk.uuid_hex)] = ("", 0)
         cleared_vca = vtrk.name
-    splice_top_chunk(ptx_buf.data, 0x202B, _build_202b(new_edit, new_mix, trailer=trailer, version=c202b.version))
-    _set_vca_track_group_names(ptx_buf.data, vca_updates)
-    ptx_buf.invalidate()
+    with atomic_ptx_buffer(ptx_buf):
+        splice_top_chunk(ptx_buf.data, 0x202B, _build_202b(new_edit, new_mix, trailer=trailer, version=c202b.version))
+        _set_vca_track_group_names(ptx_buf.data, vca_updates)
+        ptx_buf.invalidate()
     return {"action": "delete_group", "name": existing.name, "cleared_vca_track": cleared_vca}
 
 
 def patch_delete_group(ptx_raw: bytes, name: str) -> tuple[bytes, dict[str, Any]]:
     """Delete an existing group from a ``.ptx`` buffer and clear any linked VCA assignment."""
-    ptx_buf = PtxBuffer.from_encrypted(ptx_raw)
-    info = patch_delete_group_on_buffer(ptx_buf, name)
-    return ptx_buf.to_encrypted(), info
+    return run_validated_bytes_patch(ptx_raw, lambda buf: patch_delete_group_on_buffer(buf, name))
 
 
 def _replace_in_202a_list(lst: list[bytes], old_low: str, new_202a: bytes, should_exist: bool) -> list[bytes]:
@@ -808,9 +901,10 @@ def patch_modify_group_on_buffer(
     old_low = existing.name.lower()
     new_edit = _replace_in_202a_list(edit_list, old_low, new_edit_202a, gtype_code in (0, 2))
     new_mix = _replace_in_202a_list(mix_list, old_low, new_mix_202a, gtype_code in (1, 2))
-    splice_top_chunk(ptx_buf.data, 0x202B, _build_202b(new_edit, new_mix, trailer=trailer, version=c202b.version))
-    _set_vca_track_group_names(ptx_buf.data, vca_updates)
-    ptx_buf.invalidate()
+    with atomic_ptx_buffer(ptx_buf):
+        splice_top_chunk(ptx_buf.data, 0x202B, _build_202b(new_edit, new_mix, trailer=trailer, version=c202b.version))
+        _set_vca_track_group_names(ptx_buf.data, vca_updates)
+        ptx_buf.invalidate()
     return {
         "action": "modify_group",
         "name": target_name,
@@ -835,14 +929,15 @@ def patch_modify_group(
     include_rulers: bool | None = None,
 ) -> tuple[bytes, dict[str, Any]]:
     """Modify an existing group's name, members, or VCA wiring inside a ``.ptx`` buffer."""
-    ptx_buf = PtxBuffer.from_encrypted(ptx_raw)
-    info = patch_modify_group_on_buffer(
-        ptx_buf, name, new_name=new_name, member_tracks=member_tracks, add_tracks=add_tracks,
-        remove_tracks=remove_tracks, vca_track=vca_track, group_type=group_type,
-        is_edit_active=is_edit_active, is_mix_active=is_mix_active,
-        follow_globals=follow_globals, include_rulers=include_rulers,
+    return run_validated_bytes_patch(
+        ptx_raw,
+        lambda buf: patch_modify_group_on_buffer(
+            buf, name, new_name=new_name, member_tracks=member_tracks, add_tracks=add_tracks,
+            remove_tracks=remove_tracks, vca_track=vca_track, group_type=group_type,
+            is_edit_active=is_edit_active, is_mix_active=is_mix_active,
+            follow_globals=follow_globals, include_rulers=include_rulers,
+        ),
     )
-    return ptx_buf.to_encrypted(), info
 
 
 def _compute_modified_vca(
@@ -893,16 +988,17 @@ def patch_slot_a_trim_gains(
     """Patch (or auto-insert into empty Slot A) validated Slot A Trim plugin gains across tracks."""
     if not track_gains_db:
         return raw_ptx, {}
-    ptx_buf = PtxBuffer.from_encrypted(raw_ptx)
-    meta = patch_slot_a_trim_gains_on_buffer(
-        ptx_buf, track_gains_db,
-        activate_if_inactive=activate_if_inactive,
-        unbypass_if_bypassed=unbypass_if_bypassed,
-        allow_auto_insert=allow_auto_insert,
-        preferred_plugin_id=preferred_plugin_id,
-        allow_donorless_synthesis=allow_donorless_synthesis,
+    return run_validated_bytes_patch(
+        raw_ptx,
+        lambda buf: patch_slot_a_trim_gains_on_buffer(
+            buf, track_gains_db,
+            activate_if_inactive=activate_if_inactive,
+            unbypass_if_bypassed=unbypass_if_bypassed,
+            allow_auto_insert=allow_auto_insert,
+            preferred_plugin_id=preferred_plugin_id,
+            allow_donorless_synthesis=allow_donorless_synthesis,
+        ),
     )
-    return ptx_buf.to_encrypted(), meta
 
 
 def apply_atomic_ptx_patch(
@@ -911,7 +1007,7 @@ def apply_atomic_ptx_patch(
 ) -> tuple[bytes, Any]:
     """Validate and atomically write patched ``.ptx`` bytes, returning ``(original_bytes, metadata)``."""
     target = Path(session_path)
-    original_bytes = target.read_bytes()
+    original_bytes = read_file_bounded(target, label=".ptx file")
     patched_bytes, metadata = transform_fn(original_bytes)
     _validate_patched_ptx(original_bytes, patched_bytes)
     atomic_write_bytes(target, patched_bytes)

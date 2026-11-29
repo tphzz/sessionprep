@@ -17,6 +17,7 @@ from .codec import (
     read_lp_str,
 )
 from .models import (
+    AUDIO_PULL_CODE_MAP,
     COUNTER_FORMAT_MAP,
     CROSSFADE_LINK_MAP,
     EDIT_MODE_MAP,
@@ -29,6 +30,7 @@ from .models import (
     MARKER_REFERENCE_MAP,
     MARKER_TIME_PROPS,
     MIDI_CONTROL_LANE_TYPE_MAP,
+    RECORD_MODE_MAP,
     TICK_MASK_56,
     TICKS_PER_QUARTER,
     UUID_PREFIX,
@@ -38,11 +40,13 @@ from .models import (
     PtxClip,
     PtxClipGainBreakpoint,
     PtxClipGainCurve,
+    PtxClipLoop,
     PtxClipPlacement,
     PtxCompoundClip,
     PtxCompoundClipMember,
     PtxFade,
     PtxFadePlacement,
+    PtxKeySignature,
     PtxMarker,
     PtxMeterEvent,
     PtxMidiChunk,
@@ -51,6 +55,9 @@ from .models import (
     PtxMidiControlLane,
     PtxMidiNote,
     PtxMidiPlacement,
+    PtxMidiProgramBank,
+    PtxMidiSysEx,
+    PtxMpeCurve,
     PtxPlaylist,
     PtxSessionInfo,
     PtxTempoEvent,
@@ -71,6 +78,9 @@ def _join_session_path(parts: list[str]) -> str:
         return ""
     if re.match(r"^[A-Za-z]:$", cleaned[0]) or cleaned[0].startswith("\\"):
         return "\\".join(cleaned)
+    if parts[0].startswith("/"):
+        rest = [p.strip("/") for p in cleaned if p.strip("/")]
+        return "/" + "/".join(rest)
     if len(cleaned) >= 2 and cleaned[1] in _MAC_TOP_DIRS:
         return "/" + "/".join(cleaned[1:])
     return "/Volumes/" + "/".join(cleaned)
@@ -81,18 +91,37 @@ def parse_session_start_204d(raw: bytes, info: PtxSessionInfo) -> None:
     body = raw[9:]
     if len(body) < 13:
         return
-    fps_code = struct.unpack_from("<I", body, 0)[0]
+    base_fps_code = struct.unpack_from("<I", body, 0)[0]
     start_frames = struct.unpack_from("<I", body, 9)[0]
+    fps_code = base_fps_code
+    embedded_start_tc = ""
+    if len(body) >= 44:
+        ln1 = struct.unpack_from("<I", body, 25)[0] if len(body) >= 29 else 0
+        q = (29 + ln1) if (0 < ln1 <= 32 and 29 + ln1 + 4 <= len(body)) else 40
+        if q + 4 <= len(body):
+            ext_code = struct.unpack_from("<I", body, q)[0]
+            if ext_code in FPS_CODE_MAP:
+                fps_code = ext_code
+        if q + 16 <= len(body):
+            ln2 = struct.unpack_from("<I", body, q + 12)[0]
+            if 0 < ln2 <= 32 and q + 16 + ln2 <= len(body):
+                cand_tc = body[q + 16 : q + 16 + ln2].decode("ascii", errors="replace")
+                if re.match(r"^\d{2}:\d{2}:\d{2}[:;]\d{2}$", cand_tc):
+                    embedded_start_tc = cand_tc
     info.fps_code = fps_code
     info.start_frames = start_frames
     fps_info = FPS_CODE_MAP.get(fps_code)
+    base_info = FPS_CODE_MAP.get(base_fps_code)
     if fps_info is not None:
         real_fps, _nominal, label, is_drop = fps_info
         info.frame_rate = real_fps
         info.frame_rate_label = label
         info.is_drop_frame = is_drop
-        info.start_seconds = round(start_frames / real_fps, 6)
-        info.start_timecode = format_timecode(start_frames, fps_code)
+        eff_base_fps = base_info[0] if base_info is not None else real_fps
+        info.start_seconds = round(start_frames / eff_base_fps, 6)
+        info.start_timecode = embedded_start_tc or format_timecode(
+            start_frames, base_fps_code if base_info is not None else fps_code,
+        )
     if len(body) > 17:
         info.feet_frames_rate = FEET_FRAMES_RATE_MAP.get(body[17], "")
     if len(body) >= 40 and struct.unpack_from("<I", body, 25)[0] == 11:
@@ -139,6 +168,49 @@ def parse_session_ui_state(chunk_map: dict[int, PtxChunk], info: PtxSessionInfo)
     c2066 = chunk_map.get(0x2066)
     if c2066 and len(c2066.body) > 266 and not info.grid_relative:
         info.grid_relative = bool(c2066.body[266])
+    c2023 = chunk_map.get(0x2023)
+    if c2023 and len(c2023.body) >= 64:
+        pcode = struct.unpack_from("<H", c2023.body, 62)[0]
+        if pcode in AUDIO_PULL_CODE_MAP:
+            info.pull_code = pcode
+            if info.audio_pull_rate in ("", "None"):
+                info.audio_pull_rate = AUDIO_PULL_CODE_MAP[pcode]
+    c2058 = chunk_map.get(0x2058)
+    if c2058 and len(c2058.body) >= 65:
+        info.loop_playback = bool(c2058.body[26])
+        rec_code = c2058.body[32]
+        if rec_code in RECORD_MODE_MAP:
+            info.record_mode_code = rec_code
+            info.record_mode = RECORD_MODE_MAP[rec_code]
+    c204b = chunk_map.get(0x204B)
+    if c204b and len(c204b.body) >= 4 and not info.start_timecode:
+        cand_tc, _ = read_lp_str(c204b.body, 0, max_len=32)
+        if re.match(r"^\d{2}:\d{2}:\d{2}[:;]\d{2}$", cand_tc):
+            info.start_timecode = cand_tc
+    c202e = chunk_map.get(0x202E)
+    if c202e and len(c202e.body) >= 6:
+        info.write_enables = tuple(c202e.body[: min(16, len(c202e.body))])
+
+
+def parse_key_signatures_2433(raw: bytes) -> list[PtxKeySignature]:
+    """Decode Key Signature ruler events from ``0x2433`` -> ``0x2432``.
+
+    Portions derived from knobmob/ptx-session-kit (MIT), Copyright (c) 2026 John Forward / knobmob prod.
+    """
+    out: list[PtxKeySignature] = []
+    for sub in find_subchunks(raw, 0x2432):
+        body = sub[9:]
+        if len(body) < 11:
+            continue
+        raw_t = int.from_bytes(body[:7], "little")
+        tick = decode_ticks_relative(raw_t)
+        is_major = bool(body[8])
+        is_sharp = bool(body[9])
+        count = min(7, int(body[10]))
+        sharps = count if is_sharp else -count
+        out.append(PtxKeySignature(tick=tick, is_major=is_major, sharps=sharps))
+    out.sort(key=lambda ks: ks.tick)
+    return out
 
 
 def parse_tempo_2028(raw: bytes) -> tuple[list[PtxTempoEvent], int, float | None]:
@@ -209,9 +281,18 @@ def parse_meter_2029(raw: bytes) -> list[PtxMeterEvent]:
     max_entries = min(count, (len(body) - pos) // 36)
     for _ in range(max_entries):
         tick_raw = struct.unpack_from("<Q", body, pos)[0]
-        click_val, num, den = struct.unpack_from("<III", body, pos + 8)
+        bar_num, num, den = struct.unpack_from("<III", body, pos + 8)
+        click_val = struct.unpack_from("<H", body, pos + 22)[0]
         if tick_raw >= ZERO_TICKS and num > 0 and den > 0:
-            meters.append(PtxMeterEvent(tick=tick_raw - ZERO_TICKS, numerator=num, denominator=den, click_value=click_val))
+            meters.append(
+                PtxMeterEvent(
+                    tick=tick_raw - ZERO_TICKS,
+                    numerator=num,
+                    denominator=den,
+                    click_value=click_val,
+                    bar=max(1, bar_num),
+                )
+            )
         pos += 36
     return meters
 
@@ -588,7 +669,7 @@ def _resolve_clip_gain(
     if 0 <= cg_idx < len(curves):
         bps = list(curves[cg_idx].breakpoints)
         if bps:
-            gdb = round(bps[0].gain_db, 2)
+            gdb = round(max(-144.0, min(144.0, bps[0].gain_db)), 2)
             glin = 0.0 if gdb <= -144.0 else round(10.0 ** (gdb / 20.0), 6)
             return glin, gdb, bps
     return 1.0, 0.0, []
@@ -672,7 +753,17 @@ def parse_compound_clips(c262c_raw: bytes | None, c2428_raw: bytes | None) -> li
             s28 = find_subchunks(sub, 0x2628)
             core = _parse_region_core_2628(s28[0]) if s28 else None
             if core is not None:
-                compounds.append(PtxCompoundClip(idx, core[0], core[1], core[3]))
+                mpl_idx: int | None = None
+                s23 = find_subchunks(sub, 0x2523)
+                if s23:
+                    b23 = s23[0]
+                    s26 = find_subchunks(b23, 0x2526)
+                    if s26:
+                        p26 = b23.find(s26[0], 9)
+                        post26 = b23[p26 + len(s26[0]) :] if p26 != -1 else b""
+                        if len(post26) >= 20:
+                            mpl_idx = struct.unpack_from("<I", post26, 16)[0]
+                compounds.append(PtxCompoundClip(idx, core[0], core[1], core[3], member_playlist_index=mpl_idx))
     if c2428_raw:
         member_lists: list[list[PtxCompoundClipMember]] = []
         for s54 in find_subchunks(c2428_raw, 0x1054):
@@ -692,8 +783,9 @@ def parse_compound_clips(c262c_raw: bytes | None, c2428_raw: bytes | None) -> li
                         )
                 member_lists.append(members)
         for idx, comp in enumerate(compounds):
-            if idx < len(member_lists):
-                comp.members = member_lists[idx]
+            mpl_i = comp.member_playlist_index if comp.member_playlist_index is not None else idx
+            if 0 <= mpl_i < len(member_lists):
+                comp.members = member_lists[mpl_i]
     return compounds
 
 
@@ -730,6 +822,23 @@ def parse_timeline_lanes_1054(
     return lanes
 
 
+def _decode_clip_loop_242b(s242b: bytes) -> PtxClipLoop | None:
+    """Decode full ``0x242B`` clip-loop metadata (57-byte body)."""
+    body = s242b[9:]
+    if len(body) < 31:
+        return None
+    mode = body[0]
+    bars, beats, ticks_v = struct.unpack_from("<III", body, 11)
+    count = struct.unpack_from("<I", body, 27)[0]
+    trim = int.from_bytes(body[31:38], "little") if len(body) >= 39 else 0
+    is_ticks = bool(body[38] == 0x40) if len(body) >= 39 else False
+    iter_s = int.from_bytes(body[39:46], "little") if len(body) >= 47 else 0
+    return PtxClipLoop(
+        mode=mode, bars=bars, beats=beats, ticks=ticks_v,
+        count=count, trim_samples=trim, iteration_samples=iter_s, is_ticks=is_ticks,
+    )
+
+
 def _decode_lane_event(
     s4f: bytes,
     is_fade: bool,
@@ -760,7 +869,12 @@ def _decode_lane_event(
         return
     is_comp = len(s4f) > 27 and s4f[27] == 1
     lp_chunks = find_subchunks(s4f, 0x242B)
-    loop_count = lp_chunks[0][36] if (lp_chunks and len(lp_chunks[0]) > 36) else None
+    clip_loop = _decode_clip_loop_242b(lp_chunks[0]) if lp_chunks else None
+    loop_count = (
+        clip_loop.count
+        if clip_loop is not None
+        else (lp_chunks[0][36] if (lp_chunks and len(lp_chunks[0]) > 36) else None)
+    )
     if is_comp and idx in comps_by_idx:
         comp = comps_by_idx[idx]
         cname, afname, clen, clip_obj = comp.name, "", comp.length_samples, None
@@ -770,7 +884,12 @@ def _decode_lane_event(
         afname = clip_obj.audio_file_name if clip_obj else ""
         clen = (clip_obj.timeline_length_samples or clip_obj.length_samples) if clip_obj else 0
     is_edit_locked = bool(s4f[10])
-    is_time_locked = (len(s4f) > 39 and bool(s4f[39])) or is_edit_locked
+    tlock_off = 39
+    if len(s4f) >= 38 and s4f[29] == 0x5A:
+        loop_sz = struct.unpack_from("<I", s4f, 32)[0]
+        if loop_sz >= 2 and 29 + 7 + loop_sz + 10 < len(s4f):
+            tlock_off = 29 + 7 + loop_sz + 10
+    is_time_locked = (len(s4f) > tlock_off and bool(s4f[tlock_off])) or is_edit_locked
     is_muted = bool(s4f[9]) or (flags != 0 and (flags & 2) == 0)
     lane_clips.append(
         PtxClipPlacement(
@@ -788,6 +907,7 @@ def _decode_lane_event(
             clip_gain_breakpoints=list(clip_obj.clip_gain_breakpoints) if clip_obj else [],
             ara_plugin_name=clip_obj.ara_plugin_name if clip_obj else "",
             ara_modification_uuid=clip_obj.ara_modification_uuid if clip_obj else "",
+            clip_loop=clip_loop,
         )
     )
 
@@ -882,6 +1002,7 @@ def _decode_playlist_1014(
                         clip_gain_breakpoints=list(plc.clip_gain_breakpoints),
                         ara_plugin_name=plc.ara_plugin_name,
                         ara_modification_uuid=plc.ara_modification_uuid,
+                        clip_loop=plc.clip_loop,
                     )
                 )
             for fpl in lanes[lidx][2]:
@@ -920,8 +1041,9 @@ def _parse_midi_chunks_2000(raw: bytes) -> list[PtxMidiChunk]:
         if mend > len(raw):
             break
         notes = _parse_mdnlb_notes(raw, pos + 12, mend)
-        lanes = _parse_mdcds_lanes(raw, pos + 12, mend)
-        chunks.append(PtxMidiChunk(index=len(chunks), notes=notes, control_lanes=lanes))
+        lanes, mpe_curves = _parse_mdcds_lanes(raw, pos + 12, mend)
+        sysex = _parse_mdtel_sysex(raw, pos + 12, mend)
+        chunks.append(PtxMidiChunk(index=len(chunks), notes=notes, control_lanes=lanes, sysex=sysex, mpe_curves=mpe_curves))
         pos = mend
     return chunks
 
@@ -942,8 +1064,23 @@ def _parse_mdnlb_notes(raw: bytes, start: int, end: int) -> list[PtxMidiNote]:
     return notes
 
 
-def _parse_mdcds_lanes(raw: bytes, start: int, end: int) -> list[PtxMidiControlLane]:
+def _decode_mdcd_points(raw: bytes, cd: int, cend: int, ctype: int) -> tuple[list[PtxMidiControlEvent], int]:
+    nev = struct.unpack_from("<I", raw, cd + 10)[0]
+    r = cd + 14
+    evs: list[PtxMidiControlEvent] = []
+    for _ in range(min(nev, (cend - r) // 12)):
+        tick = decode_ticks_relative(struct.unpack_from("<Q", raw, r)[0] & TICK_MASK_56)
+        val = struct.unpack_from("<I", raw, r + 8)[0]
+        if ctype == 1 and val >= 0x8000_0000:
+            val -= 0x1_0000_0000
+        evs.append(PtxMidiControlEvent(tick=tick, value=val))
+        r += 12
+    return evs, r
+
+
+def _parse_mdcds_lanes(raw: bytes, start: int, end: int) -> tuple[list[PtxMidiControlLane], list[PtxMpeCurve]]:
     lanes: list[PtxMidiControlLane] = []
+    mpe_curves: list[PtxMpeCurve] = []
     k = raw.find(b"MdCDS", start, end)
     while k != -1 and k + 11 <= end:
         csz = struct.unpack_from("<I", raw, k + 7)[0]
@@ -952,22 +1089,66 @@ def _parse_mdcds_lanes(raw: bytes, start: int, end: int) -> list[PtxMidiControlL
         cd = raw.find(b"MdCD\x01", k + 5, cend)
         if ss != -1 and cd != -1 and ss + 15 <= cend and cd + 14 <= cend:
             ctype = raw[ss + 10]
-            cnum = struct.unpack_from("<I", raw, ss + 11)[0]
-            nev = struct.unpack_from("<I", raw, cd + 10)[0]
-            r = cd + 14
-            evs: list[PtxMidiControlEvent] = []
-            for _ in range(min(nev, (cend - r) // 12)):
-                tick = decode_ticks_relative(struct.unpack_from("<Q", raw, r)[0] & TICK_MASK_56)
-                val = struct.unpack_from("<I", raw, r + 8)[0]
-                if ctype == 1 and val >= 0x8000_0000:
-                    val -= 0x1_0000_0000
-                evs.append(PtxMidiControlEvent(tick=tick, value=val))
-                r += 12
+            cnum = raw[ss + 11] if ctype in (1, 2, 3, 4, 5) else struct.unpack_from("<I", raw, ss + 11)[0]
+            evs, sub_pos = _decode_mdcd_points(raw, cd, cend, ctype)
+            pbanks: list[PtxMidiProgramBank] = []
+            if ctype == 3:
+                for ev in evs:
+                    v = ev.value & 0xFFFF_FFFF
+                    bank = (v >> 8) & 0x3FFF
+                    pbanks.append(PtxMidiProgramBank(ev.tick, v & 0xFF, (bank >> 7) & 0x7F, bank & 0x7F))
             lanes.append(
-                PtxMidiControlLane(ctype, MIDI_CONTROL_LANE_TYPE_MAP.get(ctype, f"type_{ctype}"), cnum, evs)
+                PtxMidiControlLane(
+                    ctype, MIDI_CONTROL_LANE_TYPE_MAP.get(ctype, f"type_{ctype}"), cnum, evs, program_banks=pbanks,
+                )
             )
+            if ss + 19 <= cend and raw[ss + 17 : ss + 19] != b"\xff\xff":
+                _parse_mpe_subcurves(raw, sub_pos, cend, mpe_curves)
         k = raw.find(b"MdCDS", max(k + 5, cend), end)
-    return lanes
+    return lanes, mpe_curves
+
+
+def _parse_mpe_subcurves(raw: bytes, sub_pos: int, cend: int, out: list[PtxMpeCurve]) -> None:
+    pos = sub_pos
+    while pos < cend:
+        ss = raw.find(b"Mdss", pos, cend)
+        if ss == -1 or ss + 24 > cend:
+            break
+        cd = raw.find(b"MdCD\x01", ss + 4, cend)
+        if cd == -1 or cd + 14 > cend:
+            break
+        sm = raw[ss + 10 : ss + 24]
+        evs, next_pos = _decode_mdcd_points(raw, cd, cend, sm[0])
+        if sm[5] == 4 and sm[7:9] != b"\xff\xff":
+            ns = decode_ticks_relative(int.from_bytes(sm[9:14], "little"))
+            out.append(
+                PtxMpeCurve(
+                    sm[0], MIDI_CONTROL_LANE_TYPE_MAP.get(sm[0], f"type_{sm[0]}"),
+                    sm[1], sm[6], sm[7], sm[8], ns, evs,
+                )
+            )
+        pos = max(next_pos, cd + 14)
+
+
+def _parse_mdtel_sysex(raw: bytes, start: int, end: int) -> list[PtxMidiSysEx]:
+    out: list[PtxMidiSysEx] = []
+    tel = raw.find(b"MdTEL", start, end)
+    if tel == -1 or tel + 15 > end:
+        return out
+    tlen = struct.unpack_from("<I", raw, tel + 7)[0]
+    cnt = struct.unpack_from("<I", raw, tel + 11)[0]
+    tend = min(end, tel + 11 + tlen)
+    p = tel + 15
+    for _ in range(min(cnt, 65536)):
+        if p + 19 > tend:
+            break
+        tick = decode_ticks_relative(int.from_bytes(raw[p : p + 5], "little"))
+        pay_len = struct.unpack_from("<I", raw, p + 15)[0]
+        if p + 19 + pay_len > tend:
+            break
+        out.append(PtxMidiSysEx(tick=tick, data=bytes(raw[p + 19 : p + 19 + pay_len])))
+        p += 19 + pay_len
+    return out
 
 
 def _parse_midi_clips_2634(raw: bytes) -> list[PtxMidiClip]:
@@ -1009,6 +1190,8 @@ def _parse_midi_playlists_1058(
             clen = mc.length_ticks if mc else 0
             t0 = ticks_to_seconds(tempo_events, start_tick, default_bpm)
             t1 = ticks_to_seconds(tempo_events, start_tick + clen, default_bpm) if clen > 0 else t0
+            lp_chunks = find_subchunks(s4f, 0x242B)
+            clip_loop = _decode_clip_loop_242b(lp_chunks[0]) if lp_chunks else None
             dest.append(
                 PtxMidiPlacement(
                     clip_index=cidx,
@@ -1016,9 +1199,10 @@ def _parse_midi_playlists_1058(
                     start_tick=start_tick,
                     length_ticks=clen,
                     flags=flags,
-                    is_muted=(flags != 0 and (flags & 2) == 0),
+                    is_muted=bool(s4f[9]) or (flags != 0 and (flags & 2) == 0),
                     start_seconds=round(t0, 4),
                     duration_seconds=round(t1 - t0, 4) if clen > 0 else None,
+                    clip_loop=clip_loop,
                 )
             )
     return playlists

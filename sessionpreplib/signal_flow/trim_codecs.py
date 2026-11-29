@@ -178,8 +178,24 @@ def protility_db_to_norm(gain_db: float) -> float:
 def _find_protility_active_slot_span(xml_str: str) -> tuple[int, int] | None:
     slot_match = _PROTILITY_ACTIVE_SLOT_RE.search(xml_str)
     slot_tag = f"slot{slot_match.group(1)}" if slot_match else "slotA"
-    m = re.search(rf"<{slot_tag}\b[^>]*>.*?</{slot_tag}>", xml_str, flags=re.DOTALL)
-    return (m.start(), m.end()) if m else None
+    close_tok = f"</{slot_tag}>"
+    close_idx = xml_str.find(close_tok)
+    if close_idx == -1:
+        return None
+    open_prefix = f"<{slot_tag}"
+    search_pos = 0
+    while search_pos < close_idx:
+        open_idx = xml_str.find(open_prefix, search_pos, close_idx)
+        if open_idx == -1:
+            return None
+        after_name = open_idx + len(open_prefix)
+        if after_name < close_idx and xml_str[after_name] in (" ", "\t", "\r", "\n", ">", "/"):
+            gt_idx = xml_str.find(">", after_name, close_idx)
+            if gt_idx == -1:
+                return None
+            return (open_idx, close_idx + len(close_tok))
+        search_pos = after_name
+    return None
 
 
 def _is_protility_slot_clean(xml_str: str, slot_xml: str) -> bool:

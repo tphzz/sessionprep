@@ -327,7 +327,7 @@ def test_parse_inserts_2617_guard_nan_safety_ara2_sequential_and_json():
     assert [a.name for a in sess.ara_plugins] == ["Melodyne"] and sess.ara_bindings[0].audio_source_ids == ["src-1"]
     vox = sess.track_by_name("Vox")
     assert vox is not None and vox.slot_a_trim is None and vox.pan_left is None
-    assert [(ins.slot, ins.slot_index, ins.is_active) for ins in vox.inserts] == [("A", 0, False), ("C", 2, True)]
+    assert [(ins.slot, ins.slot_index, ins.is_active) for ins in vox.inserts] == [("A", 0, True), ("C", 2, True)]
     assert "bad" not in vox.inserts[0].state.controls and vox.inserts[0].state.controls["frq1"] == pytest.approx(120.5)
     assert vox.inserts[0].automation[0].points[1].value == pytest.approx(0.5)
     assert json.loads(json.dumps(sess.to_dict(), allow_nan=False))["info"]["sample_rate"] == 48000

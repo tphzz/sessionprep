@@ -306,7 +306,7 @@ def is_track_audible(
 def effective_send_volume_db(
     session: PtxSessionLike,
     track_or_name: PtxTrack | str,
-    send_slot: str,
+    send_slot: str | int,
     at_seconds: float = 0.0,
 ) -> float | None:
     """Evaluate a send's effective volume dB at *at_seconds* (``-144.0`` when muted/inactive/``-inf``)."""

@@ -6,7 +6,7 @@ from dataclasses import asdict
 import struct
 from typing import Any
 
-from ._document import PtxBuffer, assemble_top_chunks
+from ._document import PtxBuffer, assemble_top_chunks, atomic_ptx_buffer, run_validated_bytes_patch
 from .codec import splice_top_chunk, walk_sequential_zchunks
 from .models import (
     PtxCorruptFileError,
@@ -16,6 +16,7 @@ from .models import (
     TrackRef,
 )
 from .parser import PtxSession
+from .patch_timing import patch_timeline_transport_on_buffer
 from .writer_chunks import (
     patch_session_audio_format_1028_decrypted,
     patch_session_timecode_204d_decrypted,
@@ -73,8 +74,11 @@ def patch_session_settings_on_buffer(
     post_roll_samples: int | None = None,
     timeline_in_sample: int | None = None,
     timeline_out_sample: int | None = None,
+    pull_code: int | None = None,
+    loop_playback: bool | None = None,
+    record_mode: str | int | None = None,
 ) -> dict[str, Any]:
-    """Patch ``0x1028``, ``0x204D``, and UI counter/edit/roll/selection settings in-place on *ptx_buf*."""
+    """Patch ``0x1028``, ``0x204D``, ``0x2023``, ``0x2058``, and UI settings in-place on *ptx_buf*."""
     merged = _merge_session_settings(
         settings,
         {
@@ -87,24 +91,34 @@ def patch_session_settings_on_buffer(
             "smart_tool_enabled": smart_tool_enabled, "pre_roll_enabled": pre_roll_enabled,
             "pre_roll_samples": pre_roll_samples, "post_roll_enabled": post_roll_enabled,
             "post_roll_samples": post_roll_samples, "timeline_in_sample": timeline_in_sample,
-            "timeline_out_sample": timeline_out_sample,
+            "timeline_out_sample": timeline_out_sample, "pull_code": pull_code,
+            "loop_playback": loop_playback, "record_mode": record_mode,
         },
     )
     changes: dict[str, Any] = {}
-    audio_kw = {k: merged.get(k) for k in _AUDIO_FIELDS}
-    if any(v is not None for v in audio_kw.values()):
-        patch_session_audio_format_1028_decrypted(ptx_buf.data, **audio_kw)
-        changes.update({k: v for k, v in audio_kw.items() if v is not None})
-    tc_kw = {k: merged.get(k) for k in _TC_FIELDS}
-    if any(v is not None for v in tc_kw.values()):
-        patch_session_timecode_204d_decrypted(ptx_buf.data, **tc_kw)
-        changes.update({k: v for k, v in tc_kw.items() if v is not None})
-    ui_kw = {k: merged.get(k) for k in _UI_FIELDS}
-    if any(v is not None for v in ui_kw.values()):
-        applied = patch_session_ui_state_decrypted(ptx_buf.data, **ui_kw)
-        changes.update({k: v for k, v in ui_kw.items() if v is not None and k in applied})
-    if changes:
-        ptx_buf.invalidate()
+    with atomic_ptx_buffer(ptx_buf):
+        audio_kw = {k: merged.get(k) for k in _AUDIO_FIELDS}
+        if any(v is not None for v in audio_kw.values()):
+            patch_session_audio_format_1028_decrypted(ptx_buf.data, **audio_kw)
+            changes.update({k: v for k, v in audio_kw.items() if v is not None})
+        tc_kw = {k: merged.get(k) for k in _TC_FIELDS}
+        if any(v is not None for v in tc_kw.values()):
+            patch_session_timecode_204d_decrypted(ptx_buf.data, **tc_kw)
+            changes.update({k: v for k, v in tc_kw.items() if v is not None})
+        ui_kw = {k: merged.get(k) for k in _UI_FIELDS}
+        if any(v is not None for v in ui_kw.values()):
+            applied = patch_session_ui_state_decrypted(ptx_buf.data, **ui_kw)
+            changes.update({k: v for k, v in ui_kw.items() if v is not None and k in applied})
+        if changes:
+            ptx_buf.invalidate()
+        tr_pull = merged.get("pull_code")
+        tr_loop = merged.get("loop_playback")
+        tr_rec = merged.get("record_mode")
+        if any(v is not None for v in (tr_pull, tr_loop, tr_rec)):
+            tr_res = patch_timeline_transport_on_buffer(
+                ptx_buf, pull=tr_pull, loop_playback=tr_loop, record_mode=tr_rec,
+            )
+            changes.update(tr_res)
     return changes
 
 
@@ -134,23 +148,28 @@ def patch_session_settings(
     post_roll_samples: int | None = None,
     timeline_in_sample: int | None = None,
     timeline_out_sample: int | None = None,
+    pull_code: int | None = None,
+    loop_playback: bool | None = None,
+    record_mode: str | int | None = None,
 ) -> tuple[bytes, dict[str, Any]]:
-    """Patch ``0x1028``, ``0x204D``, and UI counter/edit/roll/selection settings in place."""
-    ptx_buf = PtxBuffer.from_encrypted(ptx_raw)
-    changes = patch_session_settings_on_buffer(
-        ptx_buf, settings,
-        sample_rate=sample_rate, bit_depth=bit_depth, audio_format=audio_format,
-        is_interleaved=is_interleaved, audio_pull_rate=audio_pull_rate,
-        video_pull_rate=video_pull_rate, fps_code=fps_code, start_frames=start_frames,
-        feet_frames_rate=feet_frames_rate, session_length=session_length,
-        main_counter_format=main_counter_format, sub_counter_format=sub_counter_format,
-        edit_mode=edit_mode, grid_relative=grid_relative, edit_tool=edit_tool,
-        smart_tool_enabled=smart_tool_enabled, pre_roll_enabled=pre_roll_enabled,
-        pre_roll_samples=pre_roll_samples, post_roll_enabled=post_roll_enabled,
-        post_roll_samples=post_roll_samples, timeline_in_sample=timeline_in_sample,
-        timeline_out_sample=timeline_out_sample,
+    """Patch ``0x1028``, ``0x204D``, ``0x2023``, ``0x2058``, and UI settings in place."""
+    return run_validated_bytes_patch(
+        ptx_raw,
+        lambda buf: patch_session_settings_on_buffer(
+            buf, settings,
+            sample_rate=sample_rate, bit_depth=bit_depth, audio_format=audio_format,
+            is_interleaved=is_interleaved, audio_pull_rate=audio_pull_rate,
+            video_pull_rate=video_pull_rate, fps_code=fps_code, start_frames=start_frames,
+            feet_frames_rate=feet_frames_rate, session_length=session_length,
+            main_counter_format=main_counter_format, sub_counter_format=sub_counter_format,
+            edit_mode=edit_mode, grid_relative=grid_relative, edit_tool=edit_tool,
+            smart_tool_enabled=smart_tool_enabled, pre_roll_enabled=pre_roll_enabled,
+            pre_roll_samples=pre_roll_samples, post_roll_enabled=post_roll_enabled,
+            post_roll_samples=post_roll_samples, timeline_in_sample=timeline_in_sample,
+            timeline_out_sample=timeline_out_sample, pull_code=pull_code,
+            loop_playback=loop_playback, record_mode=record_mode,
+        ),
     )
-    return ptx_buf.to_encrypted(), changes
 
 
 def _split_2030_markers(c2030_raw: bytes) -> tuple[int, list[bytes], bytes]:
@@ -269,16 +288,17 @@ def patch_add_marker(
     window_configuration: bool = False,
 ) -> tuple[bytes, dict[str, Any]]:
     """Add a Memory Location / Marker to ``0x2030`` (Main Ruler or Track marker)."""
-    ptx_buf = PtxBuffer.from_encrypted(ptx_raw)
-    info = patch_add_marker_on_buffer(
-        ptx_buf, name, start_pos,
-        number=number, end_pos=end_pos, reference=reference, time_properties=time_properties,
-        comments=comments, color_index=color_index, color_rgb=color_rgb, track=track,
-        zoom_settings=zoom_settings, pre_post_roll_times=pre_post_roll_times,
-        track_visibility=track_visibility, track_heights=track_heights,
-        group_enables=group_enables, window_configuration=window_configuration,
+    return run_validated_bytes_patch(
+        ptx_raw,
+        lambda buf: patch_add_marker_on_buffer(
+            buf, name, start_pos,
+            number=number, end_pos=end_pos, reference=reference, time_properties=time_properties,
+            comments=comments, color_index=color_index, color_rgb=color_rgb, track=track,
+            zoom_settings=zoom_settings, pre_post_roll_times=pre_post_roll_times,
+            track_visibility=track_visibility, track_heights=track_heights,
+            group_enables=group_enables, window_configuration=window_configuration,
+        ),
     )
-    return ptx_buf.to_encrypted(), info
 
 
 def patch_delete_marker_on_buffer(ptx_buf: PtxBuffer, number: int) -> dict[str, Any]:
@@ -306,6 +326,4 @@ def patch_delete_marker_on_buffer(ptx_buf: PtxBuffer, number: int) -> dict[str, 
 
 def patch_delete_marker(ptx_raw: bytes, number: int) -> tuple[bytes, dict[str, Any]]:
     """Delete an existing Memory Location / Marker by its 1-based number from ``0x2030``."""
-    ptx_buf = PtxBuffer.from_encrypted(ptx_raw)
-    info = patch_delete_marker_on_buffer(ptx_buf, number)
-    return ptx_buf.to_encrypted(), info
+    return run_validated_bytes_patch(ptx_raw, lambda buf: patch_delete_marker_on_buffer(buf, number))

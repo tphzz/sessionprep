@@ -429,7 +429,10 @@ def mutate_1015_and_1054_media(
     """Rebuild ``0x1015`` playlists & ``0x1054`` lanes by appending *new_tracks* after surviving entries."""
     ver_1015 = struct.unpack_from("<H", c1015_raw, 1)[0]
     ver_1054 = struct.unpack_from("<H", c1054_raw, 1)[0]
-    audio_tracks = [nt for nt in new_tracks if nt.track_type == "Audio"]
+    audio_tracks = sorted(
+        (nt for nt in new_tracks if nt.track_type == "Audio"),
+        key=lambda nt: nt.playlist_index,
+    )
     added_playlists = [
         build_playlist_1014_v9(
             nt.track_name, nt.lane_indices, nt.playlist_uuid16,
@@ -537,7 +540,10 @@ def mutate_1058_midi_tracks(
         old_count = struct.unpack_from("<I", c1058_raw, 9)[0]
         base_entries, end_pos = walk_sequential_zchunks(c1058_raw, 13, old_count, expected_tag=0x1057)
         trailer = c1058_raw[end_pos:]
-    midi_tracks = [nt for nt in new_tracks if nt.track_type in ("Midi", "Instrument")]
+    midi_tracks = sorted(
+        (nt for nt in new_tracks if nt.track_type in ("Midi", "Instrument")),
+        key=lambda nt: nt.midi_index if nt.midi_index is not None else 0,
+    )
     added = [build_midi_track_1057(nt.track_name, nt.midi_uuid16) for nt in midi_tracks]
     all_entries = [*base_entries, *added]
     body = struct.pack("<I", len(all_entries)) + b"".join(all_entries) + trailer

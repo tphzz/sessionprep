@@ -23,9 +23,12 @@ from ..signal_flow.trim_codecs import select_preferred_trim_donor
 from .aax_catalog import AaxTrimAvailability
 from .models import PtxTrack, SlotATrimInfo
 from .parser import PtxSession
-from .plugin_trim import avid_trim_db_to_step, avid_trim_step_to_db
+from .plugin_trim_reader import (
+    avid_trim_db_to_step,
+    avid_trim_step_to_db,
+    build_synthetic_slot_a_trim_info,
+)
 from .queries import vcas_for_track
-from .writer_plugins import synthetic_trim_info_and_1017
 
 __all__ = [
     "LeafAudioInput",
@@ -91,7 +94,7 @@ def _resolve_ptx_donor_trims_by_format(
         synth_pid = "trim" if pref == "auto" else pref
         if aax_availability is not None and not aax_availability.is_available(synth_pid):
             continue
-        info, _ = synthetic_trim_info_and_1017(synth_pid, fmt)
+        info = build_synthetic_slot_a_trim_info(synth_pid, fmt)
         adapted = _adapt_slot_a_trim(info)
         if adapted is not None:
             by_fmt[fmt] = adapted

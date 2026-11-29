@@ -11,10 +11,10 @@ from .codec import (
     find_zchunk_offset,
     read_zchunk_at,
     resize_zchunk_ancestors,
+    split_202b,
     walk_sequential_zchunks,
 )
 from .models import PtxCorruptFileError, PtxUnsupportedTemplateError, PtxValidationError
-from .parser import split_202b
 from .writer_blueprints import (
     TRACK_TYPE_TO_251A,
     OutputBusSpec,

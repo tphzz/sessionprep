@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import asdict
+import json
 import os
 from pathlib import Path
 import re
 import struct
-from typing import TYPE_CHECKING, Any
+from typing import Any, Self
 
 from .arrangement import (
     ResolvedAudioEvent,
@@ -28,7 +29,9 @@ from .codec import (
     iter_top_chunks,
     lookup_pt_color_rgb,
     parse_chunk_tree,
+    read_file_bounded,
     read_lp_str,
+    split_202b as split_202b,
 )
 from .models import (
     AUDIO_FORMAT_MAP,
@@ -48,14 +51,18 @@ from .models import (
     PtxFade,
     PtxGroup,
     PtxGroupAttributes,
+    PtxInsert,
+    PtxKeySignature,
     PtxMarker,
     PtxMeterEvent,
     PtxMidiChunk,
     PtxMidiClip,
     PtxMidiPlacement,
+    PtxNotFoundError,
     PtxPlaylist,
     PtxPluginInfo,
     PtxSessionInfo,
+    PtxSettingsFile,
     PtxSignalPath,
     PtxSignalPathRef,
     PtxTempoEvent,
@@ -66,6 +73,9 @@ from .models import (
 from .parser_mixer import (
     parse_ara_bindings_4820,
     parse_ara_registry_4823,
+    parse_elastic_mode_and_params,
+    parse_mpe_mode,
+    parse_settings_files_2027,
     parse_track_flags,
     parse_track_input,
     parse_track_inserts,
@@ -78,6 +88,7 @@ from .parser_timeline import (
     parse_clips_262a,
     parse_compound_clips,
     parse_fades_2630,
+    parse_key_signatures_2433,
     parse_markers_2030,
     parse_meter_2029,
     parse_midi_data,
@@ -105,35 +116,6 @@ from .queries import (
     vcas_for_track,
 )
 from .timeline import PtxTimeline
-
-if TYPE_CHECKING:
-    from .models import PtxInsert
-
-
-def split_202b(raw_202b: bytes) -> tuple[list[bytes], list[bytes], bytes]:
-    """Split a ``0x202b`` chunk into ``(edit_202a_list, mix_202a_list, trailer)``."""
-    pos = 9
-    edit_list, pos = _read_202a_list(raw_202b, pos, "edit")
-    mix_list, pos = _read_202a_list(raw_202b, pos, "mix")
-    return edit_list, mix_list, raw_202b[pos:]
-
-
-def _read_202a_list(raw: bytes, pos: int, label: str) -> tuple[list[bytes], int]:
-    if pos + 4 > len(raw):
-        raise RuntimeError(f"Truncated {label} group count inside 0x202b")
-    count = struct.unpack_from("<I", raw, pos)[0]
-    pos += 4
-    items: list[bytes] = []
-    for _ in range(count):
-        if pos + 9 > len(raw) or raw[pos] != 0x5A:
-            raise RuntimeError(f"Corrupt {label} group list inside 0x202b")
-        sz = struct.unpack_from("<I", raw, pos + 3)[0]
-        end = pos + 7 + sz
-        if sz < 2 or end > len(raw):
-            raise RuntimeError(f"Truncated {label} group entry inside 0x202b")
-        items.append(raw[pos:end])
-        pos = end
-    return items, pos
 
 
 def _parse_group_attrs_258e(chunk_258e: bytes) -> PtxGroupAttributes:
@@ -264,8 +246,9 @@ def _parse_ptx_paths_2067(raw: bytes) -> tuple[str, list[str]]:
 class PtxSession:
     """General-purpose decoded Pro Tools ``.ptx`` or ``.ptxt`` session (v10+)."""
 
-    def __init__(self, decrypted: bytes, xor_delta: int = 0, file_path: str | None = None):
+    def __init__(self, decrypted: bytes, xor_delta: int = 0, file_path: str | None = None, *, k0: int = 0):
         self.decrypted = decrypted
+        self._k0 = k0
         self.info = PtxSessionInfo(file_path=file_path, xor_delta=xor_delta, file_size=len(decrypted))
         self.chunks: list[PtxChunk] = iter_top_chunks(decrypted)
         self.chunk_map: dict[int, PtxChunk] = {c.tag: c for c in self.chunks}
@@ -296,6 +279,8 @@ class PtxSession:
         self.video_files: list[str] = []
         self.video_clips: list[PtxVideoClip] = []
         self.video_playlists: dict[str, list[PtxVideoPlacement]] = {}
+        self.key_signatures: list[PtxKeySignature] = []
+        self.settings_files: list[PtxSettingsFile] = []
         self._io1022_by_uuid: dict[bytes, PtxSignalPath] = {}
         self._sp2603_by_uuid: dict[bytes, PtxSignalPath] = {}
         self._sp2603_by_name: dict[str, PtxSignalPath] = {}
@@ -304,15 +289,68 @@ class PtxSession:
         self._parse_all()
 
     @classmethod
-    def from_file(cls, path: str | Path) -> PtxSession:
-        raw = Path(path).read_bytes()
-        dec, delta = decrypt_ptx(raw)
-        return cls(dec, xor_delta=delta, file_path=os.path.abspath(str(path)))
+    def open(cls, path: str | Path) -> Self:
+        """Ergonomic alias for :meth:`from_file`."""
+        return cls.from_file(path)
 
     @classmethod
-    def from_bytes(cls, raw: bytes, file_path: str | None = None) -> PtxSession:
+    def from_file(cls, path: str | Path) -> Self:
+        raw = read_file_bounded(path, label=".ptx file")
         dec, delta = decrypt_ptx(raw)
-        return cls(dec, xor_delta=delta, file_path=file_path)
+        k0 = (raw[0x14] ^ 0x5A) if len(raw) > 0x14 else 0
+        return cls(dec, xor_delta=delta, file_path=os.path.abspath(str(path)), k0=k0)
+
+    @classmethod
+    def from_bytes(cls, raw: bytes, file_path: str | None = None) -> Self:
+        dec, delta = decrypt_ptx(raw)
+        k0 = (raw[0x14] ^ 0x5A) if len(raw) > 0x14 else 0
+        return cls(dec, xor_delta=delta, file_path=file_path, k0=k0)
+
+    def __repr__(self) -> str:
+        sr = self.info.sample_rate or 0
+        bd = self.info.bit_depth or 0
+        fps = self.info.frame_rate_label or "?"
+        return f"{type(self).__name__}(tracks={len(self.tracks)}, clips={len(self.clips)}, sr={sr}, bd={bd}, fps={fps!r})"
+
+    def marker(self, name_or_number: str | int) -> PtxMarker:
+        """Return the matching memory location / marker or raise :class:`PtxNotFoundError`."""
+        if isinstance(name_or_number, int) and not isinstance(name_or_number, bool):
+            found = self.timeline.marker_by_number(name_or_number)
+        else:
+            found = self.timeline.marker_by_name(str(name_or_number))
+        if found is None:
+            raise PtxNotFoundError(f"Marker {name_or_number!r} not found in session")
+        return found
+
+    def track(self, name_or_index: str | int) -> PtxTrack:
+        """Return the matching track or raise :class:`PtxNotFoundError`."""
+        if isinstance(name_or_index, int) and not isinstance(name_or_index, bool):
+            if 0 <= name_or_index < len(self.tracks):
+                return self.tracks[name_or_index]
+            raise PtxNotFoundError(f"Track index {name_or_index} out of range (0..{len(self.tracks) - 1})")
+        found = self.track_by_name(str(name_or_index))
+        if found is None:
+            avail = [t.name for t in self.tracks[:10]]
+            raise PtxNotFoundError(f"Track {name_or_index!r} not found (available: {avail})")
+        return found
+
+    def bus(self, name: str) -> PtxSignalPath:
+        """Return the matching signal path / bus or raise :class:`PtxNotFoundError`."""
+        found = self.signal_path_by_name(name)
+        if found is None:
+            raise PtxNotFoundError(f"Signal path {name!r} not found in session")
+        return found
+
+    def group(self, name: str, kind: str = "edit") -> PtxGroup:
+        """Return the matching group or raise :class:`PtxNotFoundError`."""
+        found = self.group_by_name(name, kind=kind)
+        if found is None:
+            raise PtxNotFoundError(f"Group {name!r} ({kind}) not found in session")
+        return found
+
+    def to_json(self, *, indent: int | None = 2) -> str:
+        """Serialize the parsed session structure to JSON."""
+        return json.dumps(self.to_dict(), indent=indent, default=str)
 
     @property
     def timeline(self) -> PtxTimeline:
@@ -428,7 +466,7 @@ class PtxSession:
         return is_track_audible(self, track_or_name, at_seconds, include_vca=include_vca)
 
     def effective_send_volume_db(
-        self, track_or_name: PtxTrack | str, send_slot: str, at_seconds: float = 0.0
+        self, track_or_name: PtxTrack | str, send_slot: str | int, at_seconds: float = 0.0
     ) -> float | None:
         """Evaluate a track send's volume dB at *at_seconds*."""
         return effective_send_volume_db(self, track_or_name, send_slot, at_seconds)
@@ -559,6 +597,8 @@ class PtxSession:
             "video_files": list(self.video_files),
             "video_clips": [asdict(vc) for vc in self.video_clips],
             "video_playlists": {k: [asdict(ev) for ev in v] for k, v in self.video_playlists.items()},
+            "key_signatures": [asdict(ks) for ks in self.key_signatures],
+            "settings_files": [asdict(sf) for sf in self.settings_files],
         }
 
     def _routing_row(
@@ -611,9 +651,11 @@ class PtxSession:
             ("session start", self._parse_session_start),
             ("tempo", self._parse_tempo),
             ("meter", self._parse_meter),
+            ("key signatures", self._parse_key_signatures),
             ("I/O setup", self._parse_io_setup_1022),
             ("signal paths", self._parse_signal_paths_2603),
             ("plugins", self._parse_plugins_1018),
+            ("settings files", self._parse_settings_files),
             ("ARA2", self._parse_ara_chunks),
             ("tracks", self._parse_tracks_2519),
             ("folders", self._parse_folder_tree_210c),
@@ -775,6 +817,16 @@ class PtxSession:
             self.plugins.append(PtxPluginInfo(idx, name, m4, p4, t4, bundle))
             pos = end
 
+    def _parse_settings_files(self) -> None:
+        c = self.chunk_map.get(0x2027)
+        if c:
+            self.settings_files = parse_settings_files_2027(c.raw)
+
+    def _parse_key_signatures(self) -> None:
+        c = self.chunk_map.get(0x2433) or self.chunk_map.get(0x271B)
+        if c:
+            self.key_signatures = parse_key_signatures_2433(c.raw)
+
     def _parse_ara_chunks(self) -> None:
         c4823 = self.chunk_map.get(0x4823)
         if c4823:
@@ -903,6 +955,13 @@ class PtxSession:
                 track.track_type = "Vca"
                 track.format = "None"
             parse_track_flags(track, blk, self.ara_plugins)
+            ea_mode, ea_params = parse_elastic_mode_and_params(blk)
+            if ea_mode is not None:
+                track.elastic_mode = ea_mode
+            if ea_params:
+                track.elastic_params = ea_params
+            if track.track_type in ("Midi", "Instrument"):
+                track.mpe_mode = parse_mpe_mode(blk)
             if track.track_type == "Vca":
                 parse_vca_mixer(track, blk)
                 continue
@@ -911,7 +970,10 @@ class PtxSession:
                 track, blk, self._resolve_sp_uuid,
                 derive_inactive_from_output=(track.uuid_hex in self._tracks_missing_tail_active),
             )
-            parse_track_inserts(track, blk, self.plugins, self._resolve_sp_uuid)
+            parse_track_inserts(
+                track, blk, self.plugins, self._resolve_sp_uuid,
+                settings_files=self.settings_files,
+            )
 
     def _match_mixer_track(self, blk: bytes, by_uuid: dict[bytes, PtxTrack], index: int) -> PtxTrack | None:
         uoff = blk.find(UUID_PREFIX, 0, min(256, len(blk)))

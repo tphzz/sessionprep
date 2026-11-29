@@ -12,6 +12,7 @@ Supports three verified AAX gain-trim plugins in Insert Slot A:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 import logging
 import math
 import struct
@@ -19,22 +20,24 @@ from typing import Any
 import zlib
 
 from ..signal_flow.trim_codecs import (
-    PROTILITY_MAX_DB,
-    PROTILITY_MIN_DB,
-    TRACKCONTROL_MAX_DB,
-    TRACKCONTROL_MIN_DB,
-    decode_trackcontrol_dgct_zip,
-    extract_trackcontrol_gain,
     norm_zero as _norm_zero,
     patch_protility_vc2_xml,
     patch_trackcontrol_dgct_zip,
     protility_db_to_norm,
-    read_protility_vc2_xml,
     select_preferred_trim_donor,
-    trackcontrol_norm_to_db,
 )
-from .codec import decrypt_ptx, encrypt_ptx, find_subchunks, shift_index_0002, validate_index_0002
-from .models import PtxCorruptFileError, PtxNotFoundError, PtxPluginInfo, PtxValidationError, SlotATrimInfo
+from .codec import find_subchunks, shift_index_0002, validate_index_0002
+from .models import PtxCorruptFileError, PtxNotFoundError, PtxValidationError, SlotATrimInfo
+from .plugin_trim_reader import (
+    _AVID_OFF_I32,
+    SLOT_A_TRIM_SPECS as SLOT_A_TRIM_SPECS,
+    SlotATrimSpec as SlotATrimSpec,
+    _avid_trim_step_to_i32,
+    avid_trim_db_to_step as avid_trim_db_to_step,
+    avid_trim_step_to_db as avid_trim_step_to_db,
+    inspect_slot_a_trim as inspect_slot_a_trim,
+    match_slot_a_trim_spec as match_slot_a_trim_spec,
+)
 from .writer_plugins import (
     build_aax_insert_2616,
     build_avid_trim_1038,
@@ -47,22 +50,6 @@ from .writer_plugins import (
 
 log = logging.getLogger(__name__)
 
-_AVID_OFF_I32 = -0x80000000
-
-
-@dataclass(frozen=True)
-class SlotATrimSpec:
-    """Strict AAX identity and valid gain range for a supported Slot A trim plugin."""
-
-    plugin_id: str
-    display_name: str
-    manufacturer_4cc: str
-    product_4cc: str
-    type_4ccs: tuple[str, ...]
-    bundle_ids: tuple[str, ...]
-    min_db: float
-    max_db: float
-
 
 @dataclass(frozen=True)
 class _SlotALocation:
@@ -73,230 +60,6 @@ class _SlotALocation:
     p2613: int
     p1038: int
     len1038: int
-
-
-SLOT_A_TRIM_SPECS: tuple[SlotATrimSpec, ...] = (
-    SlotATrimSpec(
-        plugin_id="trackcontrol",
-        display_name="TrackControl",
-        manufacturer_4cc="DMGA",
-        product_4cc="TrCt",
-        type_4ccs=("RTMN", "RTST"),
-        bundle_ids=("com.dmgaudio.TrackControl.aax",),
-        min_db=TRACKCONTROL_MIN_DB,
-        max_db=TRACKCONTROL_MAX_DB,
-    ),
-    SlotATrimSpec(
-        plugin_id="trim",
-        display_name="Trim",
-        manufacturer_4cc="Digi",
-        product_4cc="Trim",
-        type_4ccs=("TR11",),
-        bundle_ids=("com.avid.aax.trim",),
-        min_db=-144.0,
-        max_db=6.0,
-    ),
-    SlotATrimSpec(
-        plugin_id="protility",
-        display_name="Protility",
-        manufacturer_4cc="PrAu",
-        product_4cc="PrTy",
-        type_4ccs=("jcbb", "jccc"),
-        bundle_ids=("com.Process.Audio.Protility",),
-        min_db=PROTILITY_MIN_DB,
-        max_db=PROTILITY_MAX_DB,
-    ),
-)
-
-# Calibrated against Pro Tools Studio 2026.11 AAX Avid Trim (TR11, +6 dB default mode)
-# with multi-segment Pro Tools 10-bit log taper below -24 dB.
-_AVID_TRIM_TAPER: tuple[tuple[float, int], ...] = (
-    (-144.0, 0),
-    (-90.0, 18),
-    (-60.0, 58),
-    (-48.0, 92),
-    (-36.0, 150),
-    (-30.0, 194),
-    (-24.0, 250),
-    (-12.0, 473),
-    (-6.0, 622),
-    (0.0, 772),
-    (6.0, 1023),
-)
-
-_MONO_ONLY_4CCS = frozenset({"RTMN", "jcbb"})
-_STEREO_ONLY_4CCS = frozenset({"RTST", "jccc"})
-
-
-def match_slot_a_trim_spec(pinfo: PtxPluginInfo) -> SlotATrimSpec | None:
-    """Match *pinfo* strictly by AAX 4CC triple and bundle ID."""
-    for spec in SLOT_A_TRIM_SPECS:
-        if (
-            pinfo.manufacturer_4cc == spec.manufacturer_4cc
-            and pinfo.product_4cc == spec.product_4cc
-            and pinfo.type_4cc in spec.type_4ccs
-            and (not pinfo.bundle_id or pinfo.bundle_id in spec.bundle_ids)
-        ):
-            return spec
-    return None
-
-
-def avid_trim_db_to_step(db: float) -> int:
-    """Convert dB in ``[-144.0, +6.0]`` to Avid Trim's 10-bit step ``0..1023``."""
-    if db <= _AVID_TRIM_TAPER[0][0]:
-        return 0
-    if db >= _AVID_TRIM_TAPER[-1][0]:
-        return 1023
-    for i in range(len(_AVID_TRIM_TAPER) - 1):
-        d0, s0 = _AVID_TRIM_TAPER[i]
-        d1, s1 = _AVID_TRIM_TAPER[i + 1]
-        if d0 <= db <= d1:
-            t = (db - d0) / (d1 - d0)
-            return max(0, min(1023, int(round(s0 + t * (s1 - s0)))))
-    return 772
-
-
-def avid_trim_step_to_db(step: int) -> float:
-    """Convert Avid Trim's 10-bit step ``0..1023`` back to dB."""
-    s = max(0, min(1023, int(step)))
-    if s <= 0:
-        return -144.0
-    if s >= 1023:
-        return 6.0
-    for i in range(len(_AVID_TRIM_TAPER) - 1):
-        d0, s0 = _AVID_TRIM_TAPER[i]
-        d1, s1 = _AVID_TRIM_TAPER[i + 1]
-        if s0 <= s <= s1:
-            t = (s - s0) / (s1 - s0)
-            return _norm_zero(round(d0 + t * (d1 - d0), 2))
-    return 6.0
-
-
-def _avid_trim_step_to_i32(step: int) -> int:
-    s = max(0, min(1023, int(step)))
-    if s >= 1023:
-        return 0x7FFFFFFE
-    return ((s << 22) | (s << 12) | (s << 2)) - 0x80000000
-
-
-def _avid_trim_i32_to_step(raw_i32: int) -> int:
-    u = (raw_i32 + (1 << 31)) / float((1 << 32) - 1)
-    return max(0, min(1023, int(round(u * 1023.0))))
-
-
-def _read_trackcontrol_state(b1038: bytes, expected_tag: bytes) -> tuple[float, bool] | None:
-    if expected_tag not in b1038[:64]:
-        return None
-    dgct = b1038.find(b"DGCT")
-    ep = b1038.find(b"d_2dl \x00\x00", 0, dgct) if dgct >= 20 else -1
-    if ep == -1 or ep + 16 > dgct:
-        return None
-    chunk_start = dgct - 20
-    chunk_len = struct.unpack_from(">I", b1038, chunk_start)[0]
-    zpos = b1038.find(b"ZIP ", dgct)
-    z_end = chunk_start + chunk_len
-    if zpos == -1 or z_end > len(b1038) or zpos + 4 >= z_end:
-        return None
-    try:
-        js, _trailing = decode_trackcontrol_dgct_zip(b1038[zpos + 4 : z_end])
-        parsed = extract_trackcontrol_gain(js)
-        if parsed is not None:
-            return parsed
-        elck_val = struct.unpack_from(">d", b1038, ep + 8)[0]
-        return (trackcontrol_norm_to_db(elck_val), False) if math.isfinite(elck_val) else None
-    except (ValueError, TypeError, KeyError, zlib.error, UnicodeDecodeError):
-        return None
-
-
-def _read_avid_trim_db(b1038: bytes, expected_tag: bytes) -> float | None:
-    tag_pos = b1038.find(expected_tag + b"All ", 0, 48)
-    if tag_pos < 8 or tag_pos + 64 > len(b1038):
-        return None
-    raw_gain, flag1, flag2, flag3 = struct.unpack_from(">iiii", b1038, tag_pos + 48)
-    # Fail closed if +12 dB output range, Mute, or Phase switch deviates from default +6 dB OFF state.
-    if (flag1, flag2, flag3) != (_AVID_OFF_I32, _AVID_OFF_I32, _AVID_OFF_I32):
-        return None
-    return avid_trim_step_to_db(_avid_trim_i32_to_step(raw_gain))
-
-
-def _read_protility_state(b1038: bytes, expected_tag: bytes) -> tuple[float, bool] | None:
-    if expected_tag not in b1038[:64]:
-        return None
-    juce = b1038.find(b"juce")
-    gp = b1038.find(b"d_GAIN\x00\x00", 0, juce) if juce >= 20 else -1
-    if gp == -1 or gp + 16 > juce:
-        return None
-    chunk_start = juce - 20
-    chunk_len = struct.unpack_from(">I", b1038, chunk_start)[0]
-    chunk_end = chunk_start + chunk_len
-    if chunk_end > len(b1038):
-        return None
-    vc2 = b1038.find(b"VC2!", juce, chunk_end)
-    if vc2 == -1 or vc2 + 8 > chunk_end:
-        return None
-    xml_len = struct.unpack_from("<I", b1038, vc2 + 4)[0]
-    xml_start = vc2 + 8
-    if xml_start + xml_len > chunk_end:
-        return None
-    return read_protility_vc2_xml(b1038[xml_start : xml_start + xml_len])
-
-
-def inspect_slot_a_trim(
-    slot_blk: bytes,
-    pinfo: PtxPluginInfo,
-    *,
-    is_active: bool,
-    is_bypassed: bool,
-    track_format: str = "",
-    has_sidechain: bool = False,
-) -> SlotATrimInfo | None:
-    """Validate Slot A plugin identity and state blob, returning decoded gain info or ``None``."""
-    spec = match_slot_a_trim_spec(pinfo)
-    if spec is None:
-        return None
-    if track_format == "Mono" and pinfo.type_4cc in _STEREO_ONLY_4CCS:
-        return None
-    if track_format == "Stereo" and pinfo.type_4cc in _MONO_ONLY_4CCS:
-        return None
-    s1038 = find_subchunks(slot_blk, 0x1038)
-    # Fail closed on missing or Multi-Mono (>1) 0x1038 plugin state blocks.
-    if len(s1038) != 1:
-        return None
-    b1038 = s1038[0]
-    expected_tag = f"{pinfo.manufacturer_4cc}{pinfo.product_4cc}{pinfo.type_4cc}".encode("latin1")
-    is_clean = False
-    if spec.plugin_id == "trackcontrol":
-        state = _read_trackcontrol_state(b1038, expected_tag)
-        if state is None:
-            return None
-        gain_db, is_clean = state
-    elif spec.plugin_id == "trim":
-        t_db = _read_avid_trim_db(b1038, expected_tag)
-        if t_db is None:
-            return None
-        gain_db, is_clean = t_db, True
-    elif spec.plugin_id == "protility":
-        state = _read_protility_state(b1038, expected_tag)
-        if state is None:
-            return None
-        gain_db, is_clean = state
-    else:
-        return None
-    if has_sidechain or (track_format and track_format not in ("Mono", "Stereo")):
-        is_clean = False
-    fourcc = f"{pinfo.manufacturer_4cc}/{pinfo.product_4cc}/{pinfo.type_4cc}"
-    return SlotATrimInfo(
-        plugin_id=spec.plugin_id,
-        plugin_name=spec.display_name,
-        fourcc=fourcc,
-        bundle_id=pinfo.bundle_id,
-        gain_db=gain_db,
-        min_db=spec.min_db,
-        max_db=spec.max_db,
-        is_active=is_active,
-        is_bypassed=is_bypassed,
-        is_clean_donor=is_clean,
-    )
 
 
 def _patch_trackcontrol_1038(b1038: bytes, gain_db: float, expected_tag: bytes) -> bytes:
@@ -317,14 +80,22 @@ def _patch_trackcontrol_1038(b1038: bytes, gain_db: float, expected_tag: bytes) 
     z_end = chunk_start + old_chunk_len
     if zpos == -1 or z_end > len(buf) or zpos + 4 >= z_end:
         raise PtxValidationError("TrackControl DGCT ZIP payload out of bounds.")
-    new_zip, norm = patch_trackcontrol_dgct_zip(bytes(buf[zpos + 4 : z_end]), gain_db)
+    try:
+        new_zip, norm = patch_trackcontrol_dgct_zip(bytes(buf[zpos + 4 : z_end]), gain_db)
+    except (ValueError, zlib.error, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise PtxCorruptFileError(f"Corrupt TrackControl DGCT payload: {exc}") from exc
     struct.pack_into(">d", buf, ep + 8, norm)
 
     delta = len(new_zip) - (z_end - (zpos + 4))
+    new_chunk_len = old_chunk_len + delta
+    new_inner_len = old_inner_len + delta
+    new_outer_sz = struct.unpack_from("<I", buf, 3)[0] + delta
+    if not (20 <= new_chunk_len <= 0xFFFF_FFFF and 0 <= new_inner_len <= 0xFFFF_FFFF and 2 <= new_outer_sz <= 0xFFFF_FFFF):
+        raise PtxCorruptFileError("TrackControl 0x1038 resized length out of uint32 bounds.")
     buf[zpos + 4 : z_end] = new_zip
-    struct.pack_into(">I", buf, chunk_start, old_chunk_len + delta)
-    struct.pack_into("<I", buf, 13, old_inner_len + delta)
-    struct.pack_into("<I", buf, 3, struct.unpack_from("<I", buf, 3)[0] + delta)
+    struct.pack_into(">I", buf, chunk_start, new_chunk_len)
+    struct.pack_into("<I", buf, 13, new_inner_len)
+    struct.pack_into("<I", buf, 3, new_outer_sz)
     return bytes(buf)
 
 
@@ -367,13 +138,21 @@ def _patch_protility_1038(b1038: bytes, gain_db: float, expected_tag: bytes) -> 
     xml_start = vc2 + 8
     if xml_start + old_xml_len > chunk_end:
         raise PtxValidationError("Protility XML payload out of bounds.")
-    new_xml_bytes = patch_protility_vc2_xml(bytes(buf[xml_start : xml_start + old_xml_len]), gain_db)
+    try:
+        new_xml_bytes = patch_protility_vc2_xml(bytes(buf[xml_start : xml_start + old_xml_len]), gain_db)
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise PtxCorruptFileError(f"Corrupt Protility VC2! XML payload: {exc}") from exc
     delta = len(new_xml_bytes) - old_xml_len
+    new_chunk_len = old_chunk_len + delta
+    new_inner_len = old_inner_len + delta
+    new_outer_sz = struct.unpack_from("<I", buf, 3)[0] + delta
+    if not (20 <= new_chunk_len <= 0xFFFF_FFFF and 0 <= new_inner_len <= 0xFFFF_FFFF and 2 <= new_outer_sz <= 0xFFFF_FFFF):
+        raise PtxCorruptFileError("Protility 0x1038 resized length out of uint32 bounds.")
     buf[xml_start : xml_start + old_xml_len] = new_xml_bytes
     struct.pack_into("<I", buf, vc2 + 4, len(new_xml_bytes))
-    struct.pack_into(">I", buf, chunk_start, old_chunk_len + delta)
-    struct.pack_into("<I", buf, 13, old_inner_len + delta)
-    struct.pack_into("<I", buf, 3, struct.unpack_from("<I", buf, 3)[0] + delta)
+    struct.pack_into(">I", buf, chunk_start, new_chunk_len)
+    struct.pack_into("<I", buf, 13, new_inner_len)
+    struct.pack_into("<I", buf, 3, new_outer_sz)
     return bytes(buf)
 
 
@@ -649,6 +428,8 @@ def _activate_slot_a_in_place(dec: bytearray, p2613: int, p2616_end: int, p1038_
             p0e_end = p2613 + rel_0e + len(s260e[0])
             if p0e_end < p13_end and dec[p0e_end] in (0, 1):
                 dec[p0e_end] = 1
+            if p0e_end + 63 < p13_end and dec[p0e_end + 63] in (0, 1):
+                dec[p0e_end + 63] = 1
     return True
 
 
@@ -830,7 +611,13 @@ def _resolve_slot_a_targets(
     targets: list[_SlotATarget] = []
     seen_keys: set[str] = set()
     for name, raw_db in track_gains_db.items():
-        if isinstance(raw_db, bool) or not math.isfinite(float(raw_db)):
+        if isinstance(raw_db, bool):
+            raise PtxValidationError(f"Non-finite Slot A trim gain for track {name!r}: {raw_db!r}")
+        try:
+            gain_val = float(raw_db)
+        except (TypeError, ValueError) as exc:
+            raise PtxValidationError(f"Non-numeric Slot A trim gain for track {name!r}: {raw_db!r}") from exc
+        if not math.isfinite(gain_val):
             raise PtxValidationError(f"Non-finite Slot A trim gain for track {name!r}: {raw_db!r}")
         trk = session.track_by_name(name)
         if trk is None:
@@ -918,7 +705,8 @@ def _patch_slot_a_trim_decrypted(
                 activate_if_inactive=activate_if_inactive,
                 unbypass_if_bypassed=unbypass_if_bypassed,
             )
-    validate_index_0002(bytes(buf))
+    if not validate_index_0002(bytes(buf)):
+        raise PtxCorruptFileError("Slot A Trim patch produced an invalid 0x0002 index")
     return meta
 
 
@@ -935,41 +723,18 @@ def patch_slot_a_trim_gains_on_buffer(
     """Patch (or auto-insert into empty Slot A) validated Slot A Trim gains in-place on a ``PtxBuffer``."""
     if not track_gains_db:
         return {}
-    meta = _patch_slot_a_trim_decrypted(
-        ptx_buf.data, ptx_buf.session, track_gains_db,
-        activate_if_inactive=activate_if_inactive,
-        unbypass_if_bypassed=unbypass_if_bypassed,
-        allow_auto_insert=allow_auto_insert,
-        preferred_plugin_id=preferred_plugin_id,
-        allow_donorless_synthesis=allow_donorless_synthesis,
-    )
-    ptx_buf.invalidate()
-    return meta
-
-
-def patch_slot_a_trim_gains_on_session(
-    raw_ptx: bytes,
-    session: Any,
-    track_gains_db: dict[str, float],
-    *,
-    activate_if_inactive: bool = True,
-    unbypass_if_bypassed: bool = False,
-    allow_auto_insert: bool = True,
-    preferred_plugin_id: str = "auto",
-    allow_donorless_synthesis: bool = False,
-) -> tuple[bytes, dict[str, Any]]:
-    """Patch (or auto-insert into empty Slot A) validated Slot A Trim gains on *session*."""
-    if not track_gains_db:
-        return raw_ptx, {}
-    dec_bytes, xor_delta = decrypt_ptx(raw_ptx)
-    k0 = raw_ptx[0x14] ^ 0x5A
-    buf = bytearray(dec_bytes)
-    meta = _patch_slot_a_trim_decrypted(
-        buf, session, track_gains_db,
-        activate_if_inactive=activate_if_inactive,
-        unbypass_if_bypassed=unbypass_if_bypassed,
-        allow_auto_insert=allow_auto_insert,
-        preferred_plugin_id=preferred_plugin_id,
-        allow_donorless_synthesis=allow_donorless_synthesis,
-    )
-    return encrypt_ptx(bytes(buf), xor_delta, k0=k0), meta
+    snapshot = bytes(ptx_buf.data)
+    try:
+        meta = _patch_slot_a_trim_decrypted(
+            ptx_buf.data, ptx_buf.session, track_gains_db,
+            activate_if_inactive=activate_if_inactive,
+            unbypass_if_bypassed=unbypass_if_bypassed,
+            allow_auto_insert=allow_auto_insert,
+            preferred_plugin_id=preferred_plugin_id,
+            allow_donorless_synthesis=allow_donorless_synthesis,
+        )
+        ptx_buf.invalidate()
+        return meta
+    except Exception:
+        ptx_buf.replace_data(bytearray(snapshot))
+        raise

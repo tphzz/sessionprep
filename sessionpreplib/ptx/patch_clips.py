@@ -6,7 +6,7 @@ from collections.abc import Mapping, Sequence
 import struct
 from typing import Any
 
-from ._document import PtxBuffer, assemble_top_chunks
+from ._document import PtxBuffer, assemble_top_chunks, atomic_ptx_buffer, run_validated_bytes_patch
 from .codec import (
     find_zchunk_offset,
     read_zchunk_at,
@@ -25,6 +25,7 @@ from .parser import PtxSession
 from .writer_chunks import serialize_fade_262f, serialize_placement_104f
 from .writer_index import apply_rebuilt_index_0002
 from .writer_primitives import build_zchunk, encode_lp_str, parse_index_0002
+from .writer_specs import OfflineFadeRequest
 
 
 def _rewrite_clip_2629_name(c2629: bytes, new_name: str) -> bytes:
@@ -86,9 +87,7 @@ def patch_rename_clips_on_buffer(ptx_buf: PtxBuffer, renames: Mapping[str, str])
 
 def patch_rename_clips(ptx_raw: bytes, renames: Mapping[str, str]) -> tuple[bytes, dict[str, str]]:
     """Rename one or more audio clips inside ``0x262A`` -> ``0x2629`` -> ``0x2628`` and rebuild ``0x0002``."""
-    ptx_buf = PtxBuffer.from_encrypted(ptx_raw)
-    summary = patch_rename_clips_on_buffer(ptx_buf, renames)
-    return ptx_buf.to_encrypted(), summary
+    return run_validated_bytes_patch(ptx_raw, lambda buf: patch_rename_clips_on_buffer(buf, renames))
 
 
 def _resolve_audio_track_lanes(session: PtxSession, track_name: str) -> tuple[PtxTrack, set[int]]:
@@ -120,14 +119,19 @@ def _patch_104f_entry(
         return False
     if (struct.unpack_from("<Q", buf, hit + 16)[0] & TICK_MASK_56) != start_sample:
         return False
+    tlock_off = 39
+    if fsz >= 31 and buf[hit + 29] == 0x5A:
+        loop_sz = struct.unpack_from("<I", buf, hit + 32)[0]
+        if loop_sz >= 2 and 29 + 7 + loop_sz + 10 < 7 + fsz:
+            tlock_off = 29 + 7 + loop_sz + 10
     if is_muted is not None:
         buf[hit + 9] = 1 if is_muted else 0
     if is_edit_locked is not None:
         buf[hit + 10] = 1 if is_edit_locked else 0
-        if is_edit_locked:
-            buf[hit + 39] = 1
-    if is_time_locked is not None:
-        buf[hit + 39] = 1 if (is_time_locked or bool(buf[hit + 10])) else 0
+        if is_edit_locked and tlock_off < 7 + fsz:
+            buf[hit + tlock_off] = 1
+    if is_time_locked is not None and tlock_off < 7 + fsz:
+        buf[hit + tlock_off] = 1 if (is_time_locked or bool(buf[hit + 10])) else 0
     if color_index is not None:
         struct.pack_into("<H", buf, hit + 25, color_index)
     return True
@@ -245,23 +249,24 @@ def patch_clip_attributes_on_buffer(
         raise PtxCorruptFileError("Missing or truncated 0x1054 timeline lanes chunk in .ptx")
     cnt = struct.unpack_from("<I", ptx_buf.data, c1054.offset + 9)[0]
     pos, end = c1054.offset + 13, c1054.offset + len(c1054.raw)
-    patched_count = 0
-    for lane_idx in range(cnt):
-        if pos + 9 > end or ptx_buf.data[pos] != 0x5A:
-            break
-        l_end = pos + 7 + struct.unpack_from("<I", ptx_buf.data, pos + 3)[0]
-        if l_end > end:
-            break
-        if lane_idx in target_lanes:
-            patched_count += _patch_104f_in_lane(
-                ptx_buf.data, pos, l_end, start_sample, allowed_indices,
-                is_muted=is_muted, is_time_locked=is_time_locked,
-                is_edit_locked=is_edit_locked, color_index=color_index,
-            )
-        pos = l_end
-    if patched_count == 0:
-        raise PtxNotFoundError(f"No clip placement found on track {trk.name!r} at start_sample={start_sample}")
-    ptx_buf.invalidate()
+    with atomic_ptx_buffer(ptx_buf):
+        patched_count = 0
+        for lane_idx in range(cnt):
+            if pos + 9 > end or ptx_buf.data[pos] != 0x5A:
+                break
+            l_end = pos + 7 + struct.unpack_from("<I", ptx_buf.data, pos + 3)[0]
+            if l_end > end:
+                break
+            if lane_idx in target_lanes:
+                patched_count += _patch_104f_in_lane(
+                    ptx_buf.data, pos, l_end, start_sample, allowed_indices,
+                    is_muted=is_muted, is_time_locked=is_time_locked,
+                    is_edit_locked=is_edit_locked, color_index=color_index,
+                )
+            pos = l_end
+        if patched_count == 0:
+            raise PtxNotFoundError(f"No clip placement found on track {trk.name!r} at start_sample={start_sample}")
+        ptx_buf.invalidate()
     return {"track_name": trk.name, "start_sample": start_sample, "lanes_patched": patched_count}
 
 
@@ -279,14 +284,15 @@ def patch_clip_attributes(
     clip_index: int | None = None,
 ) -> tuple[bytes, dict[str, Any]]:
     """Patch ``0x104F`` clip placement mute, time-lock, edit-lock, and/or color_index in place."""
-    ptx_buf = PtxBuffer.from_encrypted(ptx_raw)
-    info = patch_clip_attributes_on_buffer(
-        ptx_buf, track_name, start_sample, attrs,
-        is_muted=is_muted, is_time_locked=is_time_locked,
-        is_edit_locked=is_edit_locked, color_index=color_index,
-        clip_name=clip_name, clip_index=clip_index,
+    return run_validated_bytes_patch(
+        ptx_raw,
+        lambda buf: patch_clip_attributes_on_buffer(
+            buf, track_name, start_sample, attrs,
+            is_muted=is_muted, is_time_locked=is_time_locked,
+            is_edit_locked=is_edit_locked, color_index=color_index,
+            clip_name=clip_name, clip_index=clip_index,
+        ),
     )
-    return ptx_buf.to_encrypted(), info
 
 
 def _insert_fades_into_lane_1052(
@@ -407,8 +413,6 @@ def patch_add_fade_on_buffer(
     crossfade_link: str = "equal_power",
 ) -> dict[str, Any]:
     """Append a fade-in, fade-out, or crossfade to ``0x2630`` and place it in ``0x1054`` in-place on *ptx_buf*."""
-    from .writer_specs import OfflineFadeRequest
-
     req = OfflineFadeRequest(
         track_name=track_name, fade_type=fade_type, start_sample=start_sample,
         total_samples=total_samples, pre_samples=pre_samples, shape=shape, crossfade_link=crossfade_link,
@@ -428,9 +432,10 @@ def patch_add_fade(
     crossfade_link: str = "equal_power",
 ) -> tuple[bytes, dict[str, Any]]:
     """Append a fade-in, fade-out, or crossfade to ``0x2630`` and place it on *track_name* in ``0x1054``."""
-    ptx_buf = PtxBuffer.from_encrypted(ptx_raw)
-    info = patch_add_fade_on_buffer(
-        ptx_buf, track_name, fade_type, start_sample, total_samples,
-        pre_samples=pre_samples, shape=shape, crossfade_link=crossfade_link,
+    return run_validated_bytes_patch(
+        ptx_raw,
+        lambda buf: patch_add_fade_on_buffer(
+            buf, track_name, fade_type, start_sample, total_samples,
+            pre_samples=pre_samples, shape=shape, crossfade_link=crossfade_link,
+        ),
     )
-    return ptx_buf.to_encrypted(), info

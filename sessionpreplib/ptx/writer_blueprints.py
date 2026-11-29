@@ -4,16 +4,17 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+import math
 import struct
 import uuid
 
-from .models import ZERO_TICKS, PtxValidationError
+from .models import PtxAutomationPoint, PtxValidationError
 from .writer_chunks import (
     serialize_audio_desc_1001,
     serialize_clip_core_2628_dims,
     serialize_playlist_1014,
 )
-from .writer_primitives import build_zchunk, encode_lp_str
+from .writer_primitives import build_zchunk, encode_auto_curve_260a, encode_lp_str
 
 _PAN_MONO: tuple[int, ...] = (0, 0, 100, 100, 100, 100, 100, 0, 0, 100, 100, 100, 100, 100, 0, 0)
 _PAN_STEREO_MAIN: tuple[int, ...] = (-100, -100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 0, 0)
@@ -153,8 +154,10 @@ def build_output_bus_260e(
     bus_name: str,
     *,
     parent_uuid16: bytes | None = None,
+    is_active: bool = True,
+    stem_code: int | None = None,
 ) -> bytes:
-    """Serialize a Pro Tools ``0x260E`` (v9) Main Output bus descriptor Z-chunk."""
+    """Serialize a Pro Tools ``0x260E`` (v9) Main Output or Send destination bus descriptor."""
     _check_bytes_len(bus_uuid16, 16, "bus_uuid16")
     _check_uint(bus_ptsl_index, 0xFFFE, "bus_ptsl_index")
     is_subpath = parent_uuid16 is not None
@@ -164,11 +167,13 @@ def build_output_bus_260e(
             raise PtxValidationError("parent_uuid16 must be non-zero for subpaths (use None for primary paths)")
     bus_id = bus_ptsl_index + 1
     parent_bytes = parent_uuid16 if parent_uuid16 is not None else (b"\x00" * 16)
-    sub_flags = b"\x00\x00" if is_subpath else b"\x01\x01"
-    tail_flags = b"\x00\x0c\x00\x00" if is_subpath else b"\x00\x0c\x01\x00"
+    st = (0 if is_subpath else 1) if stem_code is None else (stem_code & 0xFF)
+    act_b = 1 if is_active else 0
+    sub_flags = bytes([st, st])
+    tail_flags = bytes([0x00, 0x0C, st, 0x00])
     body = (
         struct.pack("<H", bus_id)
-        + b"\x01\x01"  # present=1, active=1
+        + bytes([act_b, act_b])
         + bus_uuid16
         + parent_bytes
         + encode_lp_str(bus_name)
@@ -177,39 +182,67 @@ def build_output_bus_260e(
     return build_zchunk(0x260E, body, version=9)
 
 
-def _build_auto_curve_260a(value: int, *, ticks_timebase: bool = False) -> bytes:
-    """Serialize a single-breakpoint ``0x260A`` (v1) automation parameter curve at time 0."""
-    origin = ZERO_TICKS if ticks_timebase else 0
-    body = (
-        struct.pack("<HHI", 0x4601, 1, 20)
-        + bytes([1 if ticks_timebase else 0, 0])
-        + struct.pack("<II", 1, 2)  # 1 breakpoint, curve type 2
-        + struct.pack("<Q", origin)
-        + struct.pack("<I", value & 0xFFFF_FFFF)
+def build_signal_path_2602(
+    name: str,
+    bus_uuid16: bytes,
+    channel_indices: Sequence[int],
+    *,
+    track_format: str = "Stereo",
+    is_mapped_to_output: bool = False,
+    parent_io_index: int = 0xFFFF,
+    parent_uuid16: bytes | None = None,
+    is_active: bool = True,
+) -> bytes:
+    """Serialize a clean-room ``0x2602`` (v14) signal path (bus or subpath) with ``0x2601`` (v1).
+
+    Portions derived from knobmob/ptx-session-kit (MIT), Copyright (c) 2026 John Forward / knobmob prod.
+    """
+    _check_bytes_len(bus_uuid16, 16, "bus_uuid16")
+    if parent_uuid16 is not None:
+        _check_bytes_len(parent_uuid16, 16, "parent_uuid16")
+    _lw, _mw, ext_w, expected_ch = resolve_track_format_codes(None, track_format)
+    if len(channel_indices) != expected_ch:
+        raise PtxValidationError(
+            f"Signal path {name!r} ({track_format}) expects {expected_ch} channel indices, got {len(channel_indices)}"
+        )
+    fmt_b = ext_w & 0xFF
+    p_uuid = parent_uuid16 if parent_uuid16 is not None else (b"\x00" * 16)
+    c2601 = build_zchunk(0x2601, struct.pack("<I", 0), version=1)
+    path_tail = (
+        bytes([0xFF, 0x00, fmt_b, 0, 0, 0, 0, 0, 0, 0x01, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0, fmt_b])
+        + (b"\x00" * 6)
+        + b"\xFE\xFF"
     )
-    return build_zchunk(0x260A, body, version=1)
-
-
-def _build_pan_bank_260c(values: Sequence[int], *, ticks_timebase: bool = False) -> bytes:
-    return build_zchunk(
-        0x260C,
-        b"".join(b"\x01" + _build_auto_curve_260a(v, ticks_timebase=ticks_timebase) for v in values),
-        version=2,
-    )
-
-
-def _build_mixer_dsp_1029(*, is_stereo: bool, is_send: bool, is_muted: bool = False) -> bytes:
-    """Serialize ``0x1029`` (v14) mixer DSP initial + live state (volume, LFE, pan array, mute, divergence)."""
-    mute_b = 1 if is_muted else 0
-    pans = _PAN_MONO if not is_stereo else (_PAN_STEREO_SEND if is_send else _PAN_STEREO_MAIN)
-    lfe_and_pans = struct.pack("<i16i", -1440, *pans)  # 68 B: default LFE (-144 dB) + 16 pan slots
     body = (
-        bytes([1, 0, 0, 0, 0, mute_b, 0, 0, 0])
-        + lfe_and_pans
+        bytes([0x02, fmt_b])
+        + encode_lp_str(name)
+        + struct.pack("<I", len(channel_indices))
+        + struct.pack(f"<{len(channel_indices)}H", *channel_indices)
+        + struct.pack("<H", parent_io_index & 0xFFFF)
+        + bytes([1 if is_active else 0, 1 if is_mapped_to_output else 0])
+        + bus_uuid16
+        + p_uuid
+        + c2601
+        + path_tail
+    )
+    return build_zchunk(0x2602, body, version=14)
+
+
+def _serialize_dsp_1029(
+    *,
+    post_byte: int,
+    level_tenths: int,
+    is_muted: bool,
+    pans: Sequence[int],
+) -> bytes:
+    """Serialize ``0x1029`` (v14) mixer DSP initial + live state block."""
+    state_block = struct.pack("<iii16i", level_tenths, 1 if is_muted else 0, -1440, *pans)
+    body = (
+        bytes([post_byte])
+        + state_block
         + b"\x00\x00"
         + struct.pack("<ii", 100, 100)
-        + bytes([0, 0, 0, 0, mute_b, 0, 0, 0])
-        + lfe_and_pans
+        + state_block
         + (b"\x00" * 8)
         + struct.pack("<II", 1, 1) + (b"\x00" * 40)
         + struct.pack("<II", 1, 1) + (b"\x00" * 32)
@@ -217,6 +250,130 @@ def _build_mixer_dsp_1029(*, is_stereo: bool, is_send: bool, is_muted: bool = Fa
         + struct.pack("<ii", 50, 50)
     )
     return build_zchunk(0x1029, body, version=14)
+
+
+def _build_send_dsp_1029(
+    *,
+    is_stereo_track: bool,
+    is_stereo_bus: bool,
+    level_tenths: int,
+    is_muted: bool,
+    is_pre_fader: bool,
+    pan_left: int,
+    pan_right: int,
+) -> bytes:
+    """Serialize ``0x1029`` (v14) mixer DSP state for a populated send slot with aligned initial + live blocks."""
+    pans = list(_PAN_STEREO_SEND if (is_stereo_track or is_stereo_bus) else _PAN_MONO)
+    if is_stereo_track:
+        pans[0] = pans[1] = pan_left
+        pans[7] = pans[8] = pan_right
+    elif is_stereo_bus:
+        pans[0] = pans[1] = pan_left
+    return _serialize_dsp_1029(
+        post_byte=0 if is_pre_fader else 1,
+        level_tenths=level_tenths,
+        is_muted=is_muted,
+        pans=pans,
+    )
+
+
+def _build_panner_bank_260c(
+    first_points: Sequence[PtxAutomationPoint], *, timebase: str = "Samples",
+) -> bytes:
+    v0 = int(round(first_points[0].value)) if first_points else 0
+    defaults = (v0, v0, 100, 100, 100, 100, 100, 100, 0, 0, 1, 0, 0, 0)
+    parts: list[bytes] = []
+    for idx, val in enumerate(defaults):
+        pts = first_points if (idx == 0 and first_points) else [PtxAutomationPoint(0, float(val))]
+        parts.append(b"\x01" + encode_auto_curve_260a(pts, timebase=timebase))
+    return build_zchunk(0x260C, b"".join(parts), version=2)
+
+
+def build_populated_send_260d(
+    bus: OutputBusSpec,
+    *,
+    is_stereo_track: bool,
+    level_db: float = 0.0,
+    is_pre_fader: bool = False,
+    is_muted: bool = False,
+    is_active: bool = True,
+    pan_left: int | None = None,
+    pan_right: int | None = None,
+    timebase: str = "Samples",
+    volume_points: Sequence[PtxAutomationPoint] | None = None,
+    mute_points: Sequence[PtxAutomationPoint] | None = None,
+    pan_left_points: Sequence[PtxAutomationPoint] | None = None,
+    pan_right_points: Sequence[PtxAutomationPoint] | None = None,
+) -> bytes:
+    """Serialize a populated mixer send ``0x260D`` (v6) targeting *bus*.
+
+    Portions derived from knobmob/ptx-session-kit (MIT), Copyright (c) 2026 John Forward / knobmob prod.
+    """
+    if isinstance(level_db, bool) or not isinstance(level_db, (int, float)) or not math.isfinite(float(level_db)):
+        raise PtxValidationError(f"Send level_db must be finite, got {level_db!r}")
+    for plbl, pval in (("pan_left", pan_left), ("pan_right", pan_right)):
+        if pval is not None and (isinstance(pval, bool) or not isinstance(pval, (int, float)) or not math.isfinite(float(pval))):
+            raise PtxValidationError(f"Send {plbl} must be a finite integer, got {pval!r}")
+    is_stereo_bus = bus.channel_count >= 2
+    p_l = (-100 if is_stereo_track else 0) if pan_left is None else max(-100, min(100, int(pan_left)))
+    p_r = (100 if is_stereo_track else 0) if pan_right is None else max(-100, min(100, int(pan_right)))
+    vol_pts = list(volume_points) if volume_points else [PtxAutomationPoint(0, round(max(-144.0, min(12.0, float(level_db))) * 10.0))]
+    mute_pts = list(mute_points) if mute_points else [PtxAutomationPoint(0, 1.0 if is_muted else 0.0)]
+    pl_pts = list(pan_left_points) if pan_left_points else [PtxAutomationPoint(0, float(p_l))]
+    pr_pts = list(pan_right_points) if pan_right_points else [PtxAutomationPoint(0, float(p_r))]
+    t0 = int(round(vol_pts[0].value))
+    m0 = bool(round(mute_pts[0].value))
+    c1029 = _build_send_dsp_1029(
+        is_stereo_track=is_stereo_track, is_stereo_bus=is_stereo_bus,
+        level_tenths=t0, is_muted=m0, is_pre_fader=is_pre_fader,
+        pan_left=int(round(pl_pts[0].value)), pan_right=int(round(pr_pts[0].value)),
+    )
+    c260e = build_output_bus_260e(
+        bus.ptsl_index, bus.uuid16, bus.name,
+        parent_uuid16=bus.parent_uuid16, is_active=is_active,
+        stem_code=1 if is_stereo_bus else 0,
+    )
+    empty_pan = build_zchunk(0x260C, b"\x00" * 14, version=2)
+    pan1 = _build_panner_bank_260c(pl_pts, timebase=timebase) if is_stereo_bus else empty_pan
+    pan2 = _build_panner_bank_260c(pr_pts, timebase=timebase) if (is_stereo_bus and is_stereo_track) else empty_pan
+    c485a = build_zchunk(0x485A, b"\x00\x00\x00\x00\x01", version=2)
+    body = (
+        c1029
+        + struct.pack("<H", 1) + c260e
+        + b"\x01" + encode_auto_curve_260a(vol_pts, timebase=timebase)
+        + b"\x01" + encode_auto_curve_260a(mute_pts, timebase=timebase)
+        + b"\x00"
+        + pan1 + pan2
+        + (b"\x00" * 9)
+        + c485a
+    )
+    return build_zchunk(0x260D, body, version=6)
+
+
+def build_empty_send_260d(*, is_stereo: bool) -> bytes:
+    """Serialize an empty mixer send slot ``0x260D`` (v6)."""
+    return _build_empty_send_260d(is_stereo=is_stereo)
+
+
+def _build_auto_curve_260a(value: int, *, ticks_timebase: bool = False) -> bytes:
+    """Serialize a single-breakpoint ``0x260A`` (v1) automation parameter curve at time 0."""
+    tb = "Ticks" if ticks_timebase else "Samples"
+    return encode_auto_curve_260a([PtxAutomationPoint(0, float(value))], timebase=tb)
+
+
+def _build_pan_bank_260c(values: Sequence[int], *, ticks_timebase: bool = False) -> bytes:
+    tb = "Ticks" if ticks_timebase else "Samples"
+    return build_zchunk(
+        0x260C,
+        b"".join(b"\x01" + encode_auto_curve_260a([PtxAutomationPoint(0, float(v))], timebase=tb) for v in values),
+        version=2,
+    )
+
+
+def _build_mixer_dsp_1029(*, is_stereo: bool, is_send: bool, is_muted: bool = False) -> bytes:
+    """Serialize ``0x1029`` (v14) mixer DSP initial + live state (volume, LFE, pan array, mute, divergence)."""
+    pans = _PAN_MONO if not is_stereo else (_PAN_STEREO_SEND if is_send else _PAN_STEREO_MAIN)
+    return _serialize_dsp_1029(post_byte=1, level_tenths=0, is_muted=is_muted, pans=pans)
 
 
 def _build_main_channel_260d(
@@ -277,15 +434,22 @@ def _build_empty_inserts_2627(slot_count: int = 11) -> bytes:
     return build_zchunk(0x2627, struct.pack("<H", slot_count) + empty_slot * slot_count, version=1)
 
 
-def _build_output_mirror_4856(output_bus_260e: bytes | None, *, bus_channels: int = 2) -> bytes:
-    del bus_channels  # Pro Tools always writes (2, 2) in 0x4856/0x485E even for mono busses (live-verified).
+def build_output_mirror_4856(output_buses_260e: Sequence[bytes]) -> bytes:
+    """Build ``0x4856`` (v4) output mirror container supporting 0, 1, or multiple outputs."""
     prefix = (b"\x00" * 8) + struct.pack("<I", 1) + (b"\x00" * 8) + struct.pack("<Ii", 1, -1)
-    if output_bus_260e is None:
+    if not output_buses_260e:
         mid = struct.pack("<I", 1) + (b"\x00" * 5) + struct.pack("<IiI", 1, -1, 0)
         return build_zchunk(0x4856, prefix + struct.pack("<I", 0) + mid + b"\x01", version=4)
     c485e = build_zchunk(0x485E, struct.pack("<HH", 2, 2) + b"\x00\x00\x00", version=2)
-    mid = struct.pack("<HHI", 2, 2, 1) + (b"\x00" * 5) + struct.pack("<IiI", 1, -1, 1)
-    return build_zchunk(0x4856, prefix + struct.pack("<I", 1) + output_bus_260e + mid + c485e + b"\x01", version=4)
+    count = len(output_buses_260e)
+    mid = struct.pack("<HHI", 2, 2, 1) + (b"\x00" * 5) + struct.pack("<IiI", 1, -1, count)
+    body = prefix + struct.pack("<I", count) + b"".join(output_buses_260e) + mid + (c485e * count) + b"\x01"
+    return build_zchunk(0x4856, body, version=4)
+
+
+def _build_output_mirror_4856(output_bus_260e: bytes | None, *, bus_channels: int = 2) -> bytes:
+    del bus_channels  # Pro Tools always writes (2, 2) in 0x4856/0x485E even for mono busses (live-verified).
+    return build_output_mirror_4856([output_bus_260e] if output_bus_260e is not None else [])
 
 
 def _build_track_view_200b(

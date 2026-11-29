@@ -29,6 +29,7 @@ include-package-data = true
 include = ["sessionpreplib*", "sessionprepgui*"]
 
 [tool.setuptools.package-data]
+sessionpreplib = ["py.typed"]
 sessionprepgui = ["res/*"]
 
 [tool.pytest.ini_options]
@@ -80,30 +81,7 @@ files = [
     "sessionpreplib/signal_flow/math.py",
     "sessionpreplib/signal_flow/analysis.py",
     "sessionpreplib/signal_flow/solver.py",
-    "sessionpreplib/ptx/__init__.py",
-    "sessionpreplib/ptx/models.py",
-    "sessionpreplib/ptx/aax_catalog.py",
-    "sessionpreplib/ptx/codec.py",
-    "sessionpreplib/ptx/parser.py",
-    "sessionpreplib/ptx/parser_mixer.py",
-    "sessionpreplib/ptx/parser_timeline.py",
-    "sessionpreplib/ptx/timeline.py",
-    "sessionpreplib/ptx/arrangement.py",
-    "sessionpreplib/ptx/queries.py",
-    "sessionpreplib/ptx/plugin_controls.py",
-    "sessionpreplib/ptx/patch_builder.py",
-    "sessionpreplib/ptx/writer_primitives.py",
-    "sessionpreplib/ptx/writer_chunks.py",
-    "sessionpreplib/ptx/writer_index.py",
-    "sessionpreplib/ptx/writer_blueprints.py",
-    "sessionpreplib/ptx/writer_media_mutations.py",
-    "sessionpreplib/ptx/writer_track_mutations.py",
-    "sessionpreplib/ptx/writer_specs.py",
-    "sessionpreplib/ptx/writer_plugins.py",
-    "sessionpreplib/ptx/writer.py",
-    "sessionpreplib/ptx/patcher.py",
-    "sessionpreplib/ptx/signal_flow.py",
-    "sessionpreplib/ptx/signal_flow_analysis.py",
+    "sessionpreplib/ptx",
     "sessionpreplib/daw_processors/protools_ptx.py",
     "sessionpreplib/daw_processors/protools_ptx_media.py",
     "sessionpreplib/daw_processors/protools_ptx_offline.py",
@@ -144,7 +122,6 @@ files = [
     "sessionprepgui/analysis/analysis_controller.py",
     "sessionprepgui/analysis/persistence_controller.py",
     "sessionprepgui/analysis/worker.py",
-    "sessionpreplib/ptx/plugin_trim.py",
 ]
 
 [project.optional-dependencies]

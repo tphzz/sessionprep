@@ -15,7 +15,7 @@ from pathlib import Path
 import platform
 from typing import Any
 
-from .plugin_trim import SLOT_A_TRIM_SPECS, SlotATrimSpec
+from .plugin_trim_reader import SLOT_A_TRIM_SPECS, SlotATrimSpec
 
 AAX_PLUGIN_TYPE_AUDIOSUITE = 1
 AAX_PLUGIN_TYPE_NATIVE = 3
@@ -23,6 +23,7 @@ AAX_PLUGIN_TYPE_DSP = 8
 
 _CACHE_SUFFIXES = ("_daepluginrunner.plugincache.txt", "_protools.plugincache.txt")
 _TRIM_CACHE_HINTS = ("trackcontrol", "protility", "trim")
+_MAX_CACHE_FILE_BYTES = 64 * 1024 * 1024
 
 
 def default_aax_cache_dirs() -> tuple[Path, ...]:
@@ -185,40 +186,43 @@ def _apply_plugin_field(fields: dict[str, Any], key: str, val: str) -> None:
 
 def parse_aax_cache_file(cache_file: Path) -> tuple[str, int, list[AaxPluginVariant]]:
     """Parse one ``.plugincache.txt`` file into ``(file_name, modification_date, variants)``."""
-    text = cache_file.read_text(encoding="latin-1")
     file_name = ""
     mod_date = 0
     variants: list[AaxPluginVariant] = []
     current: dict[str, Any] | None = None
+    bytes_read = 0
 
-    for raw_line in text.splitlines():
-        tabs = len(raw_line) - len(raw_line.lstrip("\t"))
-        stripped = raw_line.strip()
-        if not stripped or ":" not in stripped:
-            continue
-        key, _, val = stripped.partition(":")
-        key = key.strip()
-        val = val.strip()
-        if tabs == 0 and key == "file entry":
-            if current is not None:
-                built = _build_variant_from_fields(current, file_name, mod_date, cache_file)
-                if built is not None:
-                    variants.append(built)
-                current = None
-            file_name = ""
-            mod_date = 0
-        elif tabs == 1 and key == "fileName":
-            file_name = val
-        elif tabs == 1 and key == "modificationDate":
-            mod_date = _safe_int(val, 0)
-        elif tabs == 1 and key == "plugin":
-            if current is not None:
-                built = _build_variant_from_fields(current, file_name, mod_date, cache_file)
-                if built is not None:
-                    variants.append(built)
-            current = {}
-        elif tabs == 2 and current is not None:
-            _apply_plugin_field(current, key, val)
+    with cache_file.open("rb") as fh:
+        while raw_bytes := fh.readline(_MAX_CACHE_FILE_BYTES - bytes_read + 1):
+            bytes_read += len(raw_bytes)
+            if bytes_read > _MAX_CACHE_FILE_BYTES:
+                raise OSError(f"AAX cache file {cache_file.name} exceeds {_MAX_CACHE_FILE_BYTES} bytes")
+            raw_line = raw_bytes.decode("latin-1").rstrip("\r\n")
+            tabs = len(raw_line) - len(raw_line.lstrip("\t"))
+            stripped = raw_line.strip()
+            if not stripped or ":" not in stripped:
+                continue
+            key, _, val = stripped.partition(":")
+            key, val = key.strip(), val.strip()
+            if tabs == 0 and key == "file entry":
+                if current is not None:
+                    built = _build_variant_from_fields(current, file_name, mod_date, cache_file)
+                    if built is not None:
+                        variants.append(built)
+                    current = None
+                file_name, mod_date = "", 0
+            elif tabs == 1 and key == "fileName":
+                file_name = val
+            elif tabs == 1 and key == "modificationDate":
+                mod_date = _safe_int(val, 0)
+            elif tabs == 1 and key == "plugin":
+                if current is not None:
+                    built = _build_variant_from_fields(current, file_name, mod_date, cache_file)
+                    if built is not None:
+                        variants.append(built)
+                current = {}
+            elif tabs == 2 and current is not None:
+                _apply_plugin_field(current, key, val)
 
     if current is not None:
         built = _build_variant_from_fields(current, file_name, mod_date, cache_file)
@@ -268,10 +272,14 @@ def _list_cache_files(cache_dirs: Sequence[Path]) -> list[Path]:
         if not cdir.is_dir():
             continue
         try:
+            root_resolved = cdir.resolve()
             with os.scandir(cdir) as it:
                 for entry in it:
-                    if entry.is_file() and _is_cache_filename(entry.name):
-                        found.append(Path(entry.path))
+                    if not (entry.is_file() and _is_cache_filename(entry.name)):
+                        continue
+                    resolved = Path(entry.path).resolve()
+                    if resolved.is_relative_to(root_resolved):
+                        found.append(resolved)
         except OSError:
             continue
     return found

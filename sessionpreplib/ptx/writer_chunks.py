@@ -9,7 +9,8 @@ import struct
 from typing import Any
 import uuid
 
-from .codec import decrypt_ptx, encrypt_ptx, find_zchunk_offset, iter_top_chunks
+from .codec import decrypt_ptx, encrypt_ptx, find_zchunk_offset, format_timecode, iter_top_chunks
+from .writer_timing import RC_BASE_MAP, patch_204d_fps_in_buffer
 from .models import (
     AUDIO_FORMAT_MAP,
     AUDIO_PULL_4_MAP,
@@ -40,6 +41,7 @@ _VALID_BIT_DEPTHS = VALID_PROTOOLS_BIT_DEPTHS
 _AUDIO_FORMAT_TO_CODE = {v.upper(): k for k, v in AUDIO_FORMAT_MAP.items()}
 _FEET_FRAMES_TO_CODE = {v: k for k, v in FEET_FRAMES_RATE_MAP.items()}
 _PULL_4_TO_CODE = {v: k for k, v in AUDIO_PULL_4_MAP.items() if v}
+_PULL_4_TO_CODE["+4.1667%"] = _PULL_4_TO_CODE.get("+4%", 1)
 _PULL_01_TO_CODE = {v: k for k, v in AUDIO_PULL_01_MAP.items() if v}
 _MARKER_REF_TO_CODE = {v.lower(): k for k, v in MARKER_REFERENCE_MAP.items()}
 _MARKER_PROP_TO_CODE = {v.lower(): k for k, v in MARKER_TIME_PROPS.items()}
@@ -48,7 +50,7 @@ _EDIT_MODE_TO_CODE = {v.lower(): k for k, v in EDIT_MODE_MAP.items()}
 _EDIT_TOOL_TO_CODE = {v.lower(): k for k, v in EDIT_TOOL_MAP.items()}
 _FADE_SHAPE_TO_CODE = {v.lower(): k for k, v in FADE_SHAPE_MAP.items()}
 _CROSSFADE_LINK_TO_CODE = {v.lower(): k for k, v in CROSSFADE_LINK_MAP.items()}
-_SESSION_LENGTH_RE = re.compile(r"^(\d{2}):(\d{2}):(\d{2})([:;])(\d{2})$")
+_SESSION_LENGTH_RE = re.compile(r"^(\d{2}):(\d{2}):(\d{2})([:;])(\d{2})$", re.ASCII)
 _MARKER_VIEW_DEFAULT_68 = bytes.fromhex(
     "000000000000f0bfffffffffffffffffffffffffffbfffffffffffffffbf"
     "00000000000000400000000000000040ffffffff090000000000000000000000000100000000"
@@ -241,32 +243,40 @@ def patch_session_timecode_204d_decrypted(
 
     body_off = c204d.offset + 9
     body_len = len(c204d.raw) - 9
+    ln1 = struct.unpack_from("<I", buf, body_off + 25)[0] if body_len >= 29 else 0
+    q = 29 + ln1 if (ln1 <= 32 and body_len >= 29 + ln1) else 40
     eff_fps = fps_code if fps_code is not None else struct.unpack_from("<I", buf, body_off)[0]
-    len_bytes = _validate_session_length(session_length, eff_fps) if session_length is not None else None
-    if len_bytes is not None and (body_len < 40 or struct.unpack_from("<I", buf, body_off + 25)[0] != 11):
+    eff_rc = fps_code if fps_code is not None else (
+        struct.unpack_from("<I", buf, body_off + q)[0] if body_len >= q + 4 else eff_fps
+    )
+    rc_base = RC_BASE_MAP.get(eff_rc, eff_rc)
+    sf2: int | None = None
+    if start_frames is not None:
+        sf2 = start_frames * 4 if rc_base in (5, 8) else start_frames
+        if sf2 > 0xFFFF_FFFF:
+            raise PtxValidationError(f"start_frames exceeds u32 sf2 limit: {start_frames}")
+    len_bytes = _validate_session_length(session_length, eff_rc) if session_length is not None else None
+    if len_bytes is not None and (body_len < 40 or ln1 != 11):
         raise PtxUnsupportedTemplateError("0x204D chunk lacks 11-byte session_length field")
     if ff_code is not None and body_len <= 17:
         raise PtxUnsupportedTemplateError("0x204D chunk too short to patch feet_frames_rate")
     if fps_code is not None:
-        struct.pack_into("<I", buf, body_off, fps_code)
-        if body_len >= 44:
-            struct.pack_into("<I", buf, body_off + 40, fps_code)
-        sep = ord(";") if FPS_CODE_MAP[fps_code][3] else ord(":")
-        for tc_off in (29, 56):
-            if (
-                body_len >= tc_off + 11
-                and struct.unpack_from("<I", buf, body_off + tc_off - 4)[0] == 11
-                and buf[body_off + tc_off + 8] in (ord(":"), ord(";"))
-            ):
-                buf[body_off + tc_off + 8] = sep
+        recompute_tc: str | None = None
+        if start_frames is None and body_len >= q + 27 and struct.unpack_from("<I", buf, body_off + q + 12)[0] == 11:
+            recompute_tc = bytes(buf[body_off + q + 16 : body_off + q + 27]).decode("ascii", errors="ignore")
+        patch_204d_fps_in_buffer(buf, c204d.offset, len(c204d.raw), fps_code, recompute_tc=recompute_tc)
     if len_bytes is not None:
         buf[body_off + 29 : body_off + 40] = len_bytes
-        if body_len >= 67 and struct.unpack_from("<I", buf, body_off + 52)[0] == 11:
-            buf[body_off + 56 : body_off + 67] = len_bytes
-    if start_frames is not None:
+    if start_frames is not None and sf2 is not None:
         struct.pack_into("<I", buf, body_off + 9, start_frames)
-        if body_len >= 48:
-            struct.pack_into("<I", buf, body_off + 44, start_frames)
+        if body_len >= q + 8:
+            struct.pack_into("<I", buf, body_off + q + 4, sf2)
+        if body_len >= q + 27 and struct.unpack_from("<I", buf, body_off + q + 12)[0] == 11 and eff_rc in FPS_CODE_MAP:
+            base_nom = FPS_CODE_MAP[rc_base][1] if rc_base in FPS_CODE_MAP else FPS_CODE_MAP[eff_rc][1]
+            tc_scale = max(1, FPS_CODE_MAP[eff_rc][1] // base_nom)
+            tc_bytes = format_timecode(start_frames * tc_scale, eff_rc).encode("ascii")
+            if len(tc_bytes) == 11:
+                buf[body_off + q + 16 : body_off + q + 27] = tc_bytes
     if ff_code is not None:
         buf[body_off + 17] = ff_code
 
@@ -718,6 +728,7 @@ def serialize_placement_104f(
     is_muted: bool = False,
     is_time_locked: bool = False,
     is_edit_locked: bool = False,
+    is_compound: bool = False,
     version: int = 10,
 ) -> bytes:
     """Serialize a single 44-byte ``0x104f`` clip or fade placement Z-chunk."""
@@ -732,13 +743,14 @@ def serialize_placement_104f(
     mute_b = 1 if is_muted else 0
     elock_b = 1 if is_edit_locked else 0
     tlock_b = 1 if (is_time_locked or is_edit_locked) else 0
+    comp_b = 1 if is_compound else 0
     body = (
         bytes([mute_b, elock_b])
         + struct.pack("<I", clip_index)
         + b"\x00"
         + struct.pack("<Q", start_sample)
         + struct.pack("<BH", flags, color_index)
-        + b"\x00\x00\x00\x00"
+        + bytes([comp_b, 0, 0, 0])
         + b"\xff" * 8
         + bytes([tlock_b, 0, 0, 0, 0])
     )
@@ -771,8 +783,7 @@ def serialize_fade_262f(
         if shape_code is None:
             raise PtxValidationError(f"Unsupported fade shape: {shape!r}")
         hdr = (b"\x00" * 5) + bytes([(len(b1) << 4) | len(b1), 0, 0])
-        out_shape = 2 if shape_code == 0 else shape_code
-        body = hdr + b1 + b1 + bytes([2, 1]) + (b"\x00" * 10) + bytes([out_shape, 0xFF, 0xFF])
+        body = hdr + b1 + b1 + bytes([2, 1]) + (b"\x00" * 10) + bytes([shape_code, 0x00, 0x00])
     elif ftype == "crossfade":
         pre = total_samples // 2 if pre_samples is None else pre_samples
         if isinstance(pre, bool) or pre < 0 or pre > total_samples:

@@ -35,6 +35,30 @@ def _iter_functions(tree: ast.AST, prefix: str = ""):
         elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
             length = (child.end_lineno or child.lineno) - child.lineno + 1
             yield f"{prefix}{child.name}", length
+            yield from _iter_functions(child, f"{prefix}{child.name}.")
+
+
+def _extract_dynamic_import_arg(node: ast.Call) -> str | None:
+    fn = node.func
+    is_import_module = (isinstance(fn, ast.Attribute) and fn.attr == "import_module") or (
+        isinstance(fn, ast.Name) and fn.id == "import_module"
+    )
+    is_dunder_import = isinstance(fn, ast.Name) and fn.id == "__import__"
+    if not (is_import_module or is_dunder_import):
+        return None
+    if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+        return node.args[0].value
+    for kw in node.keywords:
+        if kw.arg == "name" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+            return kw.value.value
+    return None
+
+
+def _resolve_relative_import(pkg: str, level: int, module: str | None) -> str:
+    base = pkg.split(".")
+    if level > 1:
+        base = base[: -(level - 1)]
+    return ".".join(base + ([module] if module else []))
 
 
 def test_sessionpreplib_has_no_gui_or_cli_imports():
@@ -44,16 +68,19 @@ def test_sessionpreplib_has_no_gui_or_cli_imports():
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         rel = path.relative_to(REPO_ROOT).as_posix()
         for node in ast.walk(tree):
+            names: list[str] = []
             if isinstance(node, ast.Import):
                 names = [a.name for a in node.names]
             elif isinstance(node, ast.ImportFrom) and node.module:
                 names = [node.module]
-            else:
-                continue
+            elif isinstance(node, ast.Call):
+                dyn = _extract_dynamic_import_arg(node)
+                if dyn:
+                    names = [dyn]
             for name in names:
-                top = name.split(".", 1)[0]
+                top = name.lstrip(".").split(".", 1)[0]
                 if top in FORBIDDEN_LIBRARY_IMPORTS:
-                    violations.append(f"{rel}:{node.lineno} imports {name}")
+                    violations.append(f"{rel}:{getattr(node, 'lineno', 0)} imports {name}")
     assert not violations, "Library boundary violations:\n" + "\n".join(violations)
 
 
@@ -77,19 +104,19 @@ def test_sessionpreplib_import_graph_is_acyclic():
                     if alias.name in mods and alias.name != mod:
                         graph[mod].add(alias.name)
             elif isinstance(node, ast.ImportFrom):
-                if node.level > 0:
-                    base = pkg.split(".")
-                    if node.level > 1:
-                        base = base[: -(node.level - 1)]
-                    target = ".".join(base + ([node.module] if node.module else []))
-                else:
-                    target = node.module or ""
+                target = _resolve_relative_import(pkg, node.level, node.module) if node.level > 0 else (node.module or "")
                 if node.module and target in mods and target != mod:
                     graph[mod].add(target)
                 for alias in node.names:
                     sub = f"{target}.{alias.name}" if target else alias.name
                     if sub in mods and sub != mod:
                         graph[mod].add(sub)
+            elif isinstance(node, ast.Call):
+                dyn = _extract_dynamic_import_arg(node)
+                if dyn:
+                    target = _resolve_relative_import(pkg, len(dyn) - len(dyn.lstrip(".")), dyn.lstrip(".")) if dyn.startswith(".") else dyn
+                    if target in mods and target != mod:
+                        graph[mod].add(target)
 
     index: dict[str, int] = {}
     low: dict[str, int] = {}
@@ -225,3 +252,76 @@ def test_qthread_workers_do_not_shadow_finished():
                         if isinstance(target, ast.Name) and target.id == "finished":
                             violations.append(f"{rel}::{node.name} shadows QThread.finished")
     assert not violations, "QThread.finished shadowing violations:\n" + "\n".join(violations)
+
+
+def test_ptx_layer_boundaries():
+    """Enforce strict L0..L5 layering across all sessionpreplib.ptx modules (relative, absolute, and importlib)."""
+    ptx_dir = REPO_ROOT / "sessionpreplib" / "ptx"
+    layer_rank: dict[str, int] = {
+        "models": 0,
+        "wav_probe": 1, "codec": 1, "units": 1, "writer_primitives": 1, "stock_plugins": 1,
+        "plugin_trim_reader": 1, "aax_catalog": 1, "tfx_presets": 1, "plugin_controls": 1,
+        "timeline": 2, "arrangement": 2, "queries": 2, "signal_flow": 2, "signal_flow_analysis": 2,
+        "parser_mixer": 2,
+        "parser_timeline": 2, "parser": 2, "writer_timing": 2, "writer_skeleton": 2,
+        "writer_chunks": 2, "writer_blueprints": 2, "writer_index": 2, "writer_plugins": 2,
+        "writer_midi": 2, "writer_specs": 2, "writer_media_mutations": 2, "writer_track_mutations": 2,
+        "_document": 3, "lowlevel": 3, "plugin_trim": 3, "patcher": 3, "patch_tracks": 3,
+        "patch_clips": 3, "patch_clip_ops": 3, "patch_session": 3, "patch_routing": 3,
+        "patch_timing": 3, "patch_automation": 3, "patch_midi": 3, "patch_inserts": 3,
+        "patch_builder": 4, "writer": 4, "editor": 4, "builder": 4, "diagnostics": 4,
+        "session": 5, "__init__": 5,
+    }
+    actual_mods = {
+        ".".join(p.relative_to(ptx_dir).with_suffix("").parts)
+        for p in ptx_dir.rglob("*.py")
+    }
+    unclassified = sorted(actual_mods - set(layer_rank))
+    assert not unclassified, f"Unclassified ptx modules (add to layer_rank): {unclassified}"
+
+    def _ptx_target_mod(full_name: str) -> str | None:
+        if full_name == "sessionpreplib.ptx":
+            return "__init__"
+        if full_name.startswith("sessionpreplib.ptx."):
+            return full_name.split(".")[2]
+        return None
+
+    violations: list[str] = []
+    for path in sorted(ptx_dir.rglob("*.py")):
+        mod_name = ".".join(path.relative_to(ptx_dir).with_suffix("").parts)
+        pkg = "sessionpreplib.ptx" if mod_name == "__init__" else f"sessionpreplib.ptx.{mod_name}".rsplit(".", 1)[0]
+        src_rank = layer_rank[mod_name]
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            targets: list[str] = []
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if (t := _ptx_target_mod(alias.name)) is not None:
+                        targets.append(t)
+            elif isinstance(node, ast.ImportFrom):
+                resolved = _resolve_relative_import(pkg, node.level, node.module) if node.level > 0 else (node.module or "")
+                if (t := _ptx_target_mod(resolved)) is not None:
+                    if t == "__init__" and node.level > 0 and node.module is None:
+                        targets.extend(a.name if a.name in layer_rank else "__init__" for a in node.names)
+                    else:
+                        targets.append(t)
+                        if t == "__init__":
+                            for alias in node.names:
+                                if alias.name in layer_rank:
+                                    targets.append(alias.name)
+            elif isinstance(node, ast.Call):
+                dyn = _extract_dynamic_import_arg(node)
+                if dyn:
+                    resolved = (
+                        _resolve_relative_import(pkg, len(dyn) - len(dyn.lstrip(".")), dyn.lstrip("."))
+                        if dyn.startswith(".")
+                        else dyn
+                    )
+                    if (t := _ptx_target_mod(resolved)) is not None:
+                        targets.append(t)
+            for target in targets:
+                if target in layer_rank and layer_rank[target] > src_rank:
+                    violations.append(
+                        f"{mod_name}.py (L{src_rank}) -> .{target} (L{layer_rank[target]}) at line {getattr(node, 'lineno', 0)}"
+                    )
+    assert not violations, "PTX layer boundary violations:\n" + "\n".join(violations)

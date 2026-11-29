@@ -13,6 +13,7 @@ from .codec import normalize_ptx_uuid16, walk_sequential_zchunks
 from .models import (
     TICK_MASK_56,
     PtxChunk,
+    PtxGroupAttributes,
     PtxSessionSettings,
     PtxTrackStatePatch,
     PtxUnsupportedTemplateError,
@@ -173,6 +174,7 @@ class OfflineGroupRequest:
     group_type: str = "Mix/Edit"
     is_edit_active: bool = False
     is_mix_active: bool = False
+    attributes: PtxGroupAttributes | None = None
 
 
 @dataclass(frozen=True)
@@ -222,6 +224,7 @@ class OfflinePtxWriteRequest:
     timeline_out_sample: int | None = None
     deselect_all_tracks: bool = True
     template_path: Path | None = None
+    track_order: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.ptxt_path is not None and self.template_path is not None and self.ptxt_path != self.template_path:

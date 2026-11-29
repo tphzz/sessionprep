@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import bisect
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Literal, Protocol
 
 PTX_MAGIC = b"\x030010111100101011"
@@ -26,6 +27,9 @@ class PtxValidationError(PtxError, ValueError):
 class PtxNotFoundError(PtxValidationError, KeyError):
     """Raised when a referenced track, group, marker, or clip is absent from a ``.ptx`` session."""
 
+    def __str__(self) -> str:
+        return Exception.__str__(self)
+
 
 class PtxUnsupportedTemplateError(PtxError, ValueError):
     """Raised when a ``.ptx``/``.ptxt`` template uses an unsupported format or schema version."""
@@ -37,6 +41,9 @@ class PtxCorruptFileError(PtxError, RuntimeError):
 ZERO_TICKS = 1_000_000_000_000  # 0xE8D4A51000 timeline tick origin
 TICKS_PER_QUARTER = 960_000
 TICK_MASK_56 = 0x00FF_FFFF_FFFF_FFFF
+RC_BASE_MAP: dict[int, int] = {
+    15: 9, 16: 1, 10: 2, 17: 2, 11: 3, 18: 3, 12: 5, 19: 5, 13: 7, 20: 7, 14: 8, 21: 8,
+}
 
 TRACK_TYPE_MAP: dict[int, str] = {
     0: "Audio",
@@ -211,9 +218,31 @@ MIDI_CONTROL_LANE_TYPE_MAP: dict[int, str] = {
     1: "pitch_bend",
     2: "cc",
     3: "program_change",
+    4: "channel_pressure",
+    5: "poly_pressure",
 }
 
-# Timecode frame-rate codes observed in chunk 0x204d:
+# Audio/Video pull codes observed in chunk 0x2023 offset 62 (derived from knobmob/ptx-session-kit, MIT).
+AUDIO_PULL_CODE_MAP: dict[int, str] = {
+    12000: "None",
+    12011: "+0.1%",
+    11988: "-0.1%",
+    12500: "+4.1667%",
+    12512: "+4.1667% +0.1%",
+    12487: "+4.1667% -0.1%",
+    11520: "-4%",
+    11531: "-4% +0.1%",
+    11508: "-4% -0.1%",
+}
+
+RECORD_MODE_MAP: dict[int, str] = {
+    0: "Normal",
+    1: "Loop",
+    2: "Destructive",
+    3: "QuickPunch",
+}
+
+# All 19 Pro Tools SMPTE timecode frame-rate codes observed in 0x204d / 0x204b:
 # code -> (real_fps, nominal_fps, label, is_drop_frame)
 FPS_CODE_MAP: dict[int, tuple[float, int, str, bool]] = {
     1: (24.0, 24, "24", False),
@@ -223,6 +252,18 @@ FPS_CODE_MAP: dict[int, tuple[float, int, str, bool]] = {
     7: (30.0, 30, "30", False),
     8: (30.0, 30, "30 drop", True),
     9: (24000.0 / 1001.0, 24, "23.976", False),
+    10: (50.0, 50, "50", False),
+    11: (60000.0 / 1001.0, 60, "59.94 non-drop", False),
+    12: (60000.0 / 1001.0, 60, "59.94 drop", True),
+    13: (60.0, 60, "60", False),
+    14: (60.0, 60, "60 drop", True),
+    15: (48000.0 / 1001.0, 48, "47.952", False),
+    16: (48.0, 48, "48", False),
+    17: (100.0, 100, "100", False),
+    18: (120000.0 / 1001.0, 120, "119.88 non-drop", False),
+    19: (120000.0 / 1001.0, 120, "119.88 drop", True),
+    20: (120.0, 120, "120", False),
+    21: (120.0, 120, "120 drop", True),
 }
 
 # Pro Tools 12 track colour palette (69 swatches: 3 rows of 23).
@@ -311,6 +352,12 @@ class PtxSessionInfo:
     post_roll_samples: int = 0
     timeline_in_sample: int | None = None
     timeline_out_sample: int | None = None
+    pull_code: int | None = None
+    loop_playback: bool = False
+    record_mode_code: int = 0
+    record_mode: str = "Normal"
+    write_enables: tuple[int, ...] | None = None
+    conductor_enabled: bool | None = None
 
 
 @dataclass
@@ -321,6 +368,8 @@ class PtxTempoEvent:
     bpm: float
     seconds: float = 0.0
     is_ramp: bool = False
+    end_bpm: float | None = None
+    curve_shape: float = 0.0
 
 
 @dataclass
@@ -331,6 +380,23 @@ class PtxMeterEvent:
     numerator: int
     denominator: int
     click_value: int = 0
+    bar: int = 1
+
+
+@dataclass
+class PtxKeySignature:
+    """Key signature ruler event from ``0x271B`` -> ``0x2433`` -> ``0x2432``."""
+
+    tick: int
+    is_major: bool = True
+    sharps: int = 0
+
+    @property
+    def key_name(self) -> str:
+        major = ("Cb", "Gb", "Db", "Ab", "Eb", "Bb", "F", "C", "G", "D", "A", "E", "B", "F#", "C#")
+        minor = ("Ab", "Eb", "Bb", "F", "C", "G", "D", "A", "E", "B", "F#", "C#", "G#", "D#", "A#")
+        idx = max(0, min(14, self.sharps + 7))
+        return f"{major[idx] if self.is_major else minor[idx]} {'major' if self.is_major else 'minor'}"
 
 
 @dataclass
@@ -490,6 +556,17 @@ class PtxSend:
     lfe_or_trim_automation: PtxAutomationLane | None = None
     pan_left_automation: PtxAutomationLane | None = None
     pan_right_automation: PtxAutomationLane | None = None
+    follow_main_pan: bool = True
+
+
+@dataclass
+class PtxSettingsFile:
+    """Preset locator entry from ``0x2027`` -> ``0x2064``."""
+
+    index: int
+    name: str
+    folder: str = ""
+    plugin_name: str = ""
 
 
 @dataclass
@@ -597,10 +674,19 @@ class PtxInsert:
     sidechain: PtxSignalPathRef | None = None
     state: PtxPluginState | None = None
     automation: list[PtxPluginAutomationLane] = field(default_factory=list)
+    multi_mono: bool = False
+    settings_index: int | None = None
+    settings_file: str = ""
 
     def control_value(self, tag: str) -> int | float | None:
-        """Return a raw ``Complete Controls State`` parameter value by 4-6 char *tag*."""
-        return self.state.controls.get(tag) if self.state is not None else None
+        """Return a raw ``Complete Controls State`` parameter value by 4-6 char *tag* (optional ``d_``/``l_`` prefix)."""
+        if self.state is None:
+            return None
+        if tag in self.state.controls:
+            return self.state.controls[tag]
+        if tag.startswith(("d_", "l_")) and len(tag) > 2:
+            return self.state.controls.get(tag[2:])
+        return None
 
     def automation_by_tag(self, tag: str) -> PtxPluginAutomationLane | None:
         return next((lane for lane in self.automation if lane.parameter_tag == tag), None)
@@ -777,6 +863,20 @@ class PtxCompoundClipMember:
 
 
 @dataclass
+class PtxClipLoop:
+    """Full clip loop metadata from ``0x242B`` attached to an audio or MIDI placement."""
+
+    mode: int = 0
+    bars: int = 0
+    beats: int = 0
+    ticks: int = 0
+    count: int = 0
+    trim_samples: int = 0
+    iteration_samples: int = 0
+    is_ticks: bool = False
+
+
+@dataclass
 class PtxCompoundClip:
     """Compound clip / clip group definition from ``0x262c`` & ``0x2428``."""
 
@@ -785,6 +885,7 @@ class PtxCompoundClip:
     offset_samples: int = 0
     length_samples: int = 0
     members: list[PtxCompoundClipMember] = field(default_factory=list)
+    member_playlist_index: int | None = None
 
 
 @dataclass
@@ -841,6 +942,7 @@ class PtxClipPlacement:
     clip_gain_breakpoints: list[PtxClipGainBreakpoint] = field(default_factory=list)
     ara_plugin_name: str = ""
     ara_modification_uuid: str = ""
+    clip_loop: PtxClipLoop | None = None
 
 
 @dataclass
@@ -877,13 +979,46 @@ class PtxMidiControlEvent:
 
 
 @dataclass
+class PtxMidiProgramBank:
+    """Decoded MIDI program change + bank select event (``kind == 3``)."""
+
+    tick: int
+    program: int
+    bank_msb: int = 0
+    bank_lsb: int = 0
+
+
+@dataclass
+class PtxMidiSysEx:
+    """Decoded MIDI System Exclusive event from ``0x2000`` ``MdTEL``."""
+
+    tick: int
+    data: bytes
+
+
+@dataclass
+class PtxMpeCurve:
+    """Per-note MPE expression curve inside an MPE ``MdCDS`` container."""
+
+    lane_type_code: int
+    lane_type: str
+    controller_number: int
+    mpe_channel: int
+    key: int
+    velocity: int
+    note_start_tick: int
+    events: list[PtxMidiControlEvent] = field(default_factory=list)
+
+
+@dataclass
 class PtxMidiControlLane:
     """MIDI controller lane from ``0x2000`` ``MdCDS``."""
 
     lane_type_code: int
-    lane_type: str  # "pitch_bend", "cc", "program_change", or "type_N"
+    lane_type: str  # "pitch_bend", "cc", "program_change", "channel_pressure", "poly_pressure", or "type_N"
     controller_number: int
     events: list[PtxMidiControlEvent] = field(default_factory=list)
+    program_banks: list[PtxMidiProgramBank] = field(default_factory=list)
 
 
 @dataclass
@@ -893,6 +1028,8 @@ class PtxMidiChunk:
     index: int
     notes: list[PtxMidiNote] = field(default_factory=list)
     control_lanes: list[PtxMidiControlLane] = field(default_factory=list)
+    sysex: list[PtxMidiSysEx] = field(default_factory=list)
+    mpe_curves: list[PtxMpeCurve] = field(default_factory=list)
 
 
 @dataclass
@@ -918,6 +1055,7 @@ class PtxMidiPlacement:
     is_muted: bool = False
     start_seconds: float | None = None
     duration_seconds: float | None = None
+    clip_loop: PtxClipLoop | None = None
 
 
 @dataclass
@@ -999,16 +1137,40 @@ class PtxTrack:
     alternate_playlists: list[PtxPlaylist] = field(default_factory=list)
     midi_clips: list[PtxMidiPlacement] = field(default_factory=list)
     video_clips: list[PtxVideoPlacement] = field(default_factory=list)
+    user_delay_samples: int = 0
+    input_type: int = 0
+    elastic_mode: str | None = None
+    elastic_params: dict[str, int | float] = field(default_factory=dict)
+    mpe_mode: str | None = None
+    additional_outputs: list[PtxSignalPathRef] = field(default_factory=list)
 
-    def insert_by_slot(self, slot: str) -> PtxInsert | None:
-        """Return the insert assigned to *slot* (``'A'..'J'``, case-insensitive), or ``None``."""
-        target = slot.strip().upper()
+    def insert_by_slot(self, slot: str | int) -> PtxInsert | None:
+        """Return the insert assigned to *slot* (``'A'..'J'`` or ``0..9``), or ``None``."""
+        if isinstance(slot, int) and not isinstance(slot, bool):
+            return next((ins for ins in self.inserts if ins.slot_index == slot), None)
+        target = str(slot).strip().upper()
+        if target.isascii() and target.isdigit():
+            idx = int(target)
+            return next((ins for ins in self.inserts if ins.slot_index == idx), None)
         return next((ins for ins in self.inserts if ins.slot.upper() == target), None)
 
-    def send_by_slot(self, slot: str) -> PtxSend | None:
-        """Return the send assigned to *slot* (``'A'..'J'``, case-insensitive), or ``None``."""
-        target = slot.strip().upper()
+    def send_by_slot(self, slot: str | int) -> PtxSend | None:
+        """Return the send assigned to *slot* (``'A'..'J'`` or ``0..9``), or ``None``."""
+        if isinstance(slot, int) and not isinstance(slot, bool):
+            return next((snd for snd in self.sends if snd.slot_index == slot), None)
+        target = str(slot).strip().upper()
+        if target.isascii() and target.isdigit():
+            idx = int(target)
+            return next((snd for snd in self.sends if snd.slot_index == idx), None)
         return next((snd for snd in self.sends if snd.slot.upper() == target), None)
+
+    def insert(self, slot: str | int) -> PtxInsert | None:
+        """Ergonomic alias for :meth:`insert_by_slot`."""
+        return self.insert_by_slot(slot)
+
+    def send(self, slot: str | int) -> PtxSend | None:
+        """Ergonomic alias for :meth:`send_by_slot`."""
+        return self.send_by_slot(slot)
 
 
 class PtxTimeConverter(Protocol):
@@ -1018,6 +1180,7 @@ class PtxTimeConverter(Protocol):
     def seconds_to_samples(self, seconds: float) -> int: ...
     def ticks_to_seconds(self, tick: int) -> float: ...
     def seconds_to_ticks(self, seconds: float) -> int: ...
+    def bar_beat_to_ticks(self, bar: int, beat: int = 1, ticks: int = 0) -> int: ...
 
 
 class PtxSessionLike(Protocol):
@@ -1099,6 +1262,9 @@ class PtxSessionSettings:
     post_roll_samples: int | None = None
     timeline_in_sample: int | None = None
     timeline_out_sample: int | None = None
+    pull_code: int | None = None
+    loop_playback: bool | None = None
+    record_mode: str | int | None = None
 
     def has_any(self) -> bool:
         """Return ``True`` when at least one setting field is non-``None``."""
@@ -1157,3 +1323,134 @@ class PtxPatchResult:
     patched_bytes: bytes
     original_bytes: bytes
     summary: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class PtxBusRequest:
+    """Request to create an internal Pro Tools bus path in ``0x2603``."""
+
+    name: str
+    track_format: str = "Stereo"
+    create_subpaths: bool = True
+    uuid_hex: str | None = None
+
+
+@dataclass(frozen=True)
+class PtxSendPatch:
+    """Per-slot send parameter patch (any ``None`` field is preserved)."""
+
+    bus_name: str | None = None
+    level_db: float | None = None
+    is_pre_fader: bool | None = None
+    is_muted: bool | None = None
+    is_inactive: bool | None = None
+    pan_left: int | None = None
+    pan_right: int | None = None
+
+
+@dataclass(frozen=True)
+class PtxSendRequest:
+    """Request to create or replace a mixer send on Slot A..J."""
+
+    track_name: str
+    slot: str | int
+    bus_name: str
+    level_db: float = 0.0
+    is_pre_fader: bool = False
+    is_muted: bool = False
+    is_inactive: bool = False
+    pan_left: int | None = None
+    pan_right: int | None = None
+
+
+@dataclass(frozen=True)
+class PtxInsertRequest:
+    """Request to insert a stock Avid or locally installed third-party AAX plugin on Slot A..J."""
+
+    track_name: str
+    slot: str | int
+    plugin: Any
+    preset: Any = None
+    params: dict[str, Any] | None = None
+    sidechain_bus: str | None = None
+    is_bypassed: bool = False
+    is_active: bool = True
+    multi_mono: bool = False
+
+
+@dataclass(frozen=True)
+class PtxMidiClipRequest:
+    """Request to add a synthesized MIDI clip onto a MIDI or Instrument track."""
+
+    track_name: str
+    name: str
+    start_tick: int
+    length_ticks: int
+    notes: tuple[PtxMidiNote, ...] = ()
+    control_lanes: tuple[PtxMidiControlLane, ...] = ()
+    sysex: tuple[PtxMidiSysEx, ...] = ()
+    is_muted: bool = False
+    clip_loop: PtxClipLoop | None = None
+
+
+@dataclass(frozen=True)
+class PtxRelinkIssue:
+    """Single media relink, format, or clip-bounds issue found by :func:`relink_check`."""
+
+    filename: str
+    kind: Literal["missing", "format_mismatch", "clip_out_of_bounds", "corrupt_audio"]
+    detail: str
+
+
+@dataclass(frozen=True)
+class PtxRelinkReport:
+    """Structured preflight report returned by :func:`relink_check`."""
+
+    ok: bool
+    checked_files: int
+    matched_files: dict[str, Path] = field(default_factory=dict)
+    issues: tuple[PtxRelinkIssue, ...] = ()
+
+    @property
+    def missing_count(self) -> int:
+        return sum(1 for i in self.issues if i.kind == "missing")
+
+
+@dataclass(frozen=True)
+class PtxDirectoryCheckResult:
+    """Verification result comparing a file's stored ``0x0002`` directory against a fresh tree build."""
+
+    is_valid: bool
+    is_exact: bool
+    stored_entry_count: int
+    rebuilt_entry_count: int
+    differences: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class PtxChunkDiff:
+    """Single top-level Z-chunk difference between two ``.ptx`` payloads."""
+
+    tag: int
+    status: Literal["added", "removed", "modified"]
+    before_size: int
+    after_size: int
+    delta_bytes: int
+
+
+@dataclass(frozen=True)
+class PtxSessionDiff:
+    """High-level semantic diff between two :class:`PtxSession` instances."""
+
+    is_equal: bool
+    info_changes: dict[str, tuple[Any, Any]] = field(default_factory=dict)
+    added_tracks: tuple[str, ...] = ()
+    removed_tracks: tuple[str, ...] = ()
+    changed_tracks: dict[str, dict[str, tuple[Any, Any]]] = field(default_factory=dict)
+    added_buses: tuple[str, ...] = ()
+    removed_buses: tuple[str, ...] = ()
+    added_markers: tuple[str, ...] = ()
+    removed_markers: tuple[str, ...] = ()
+    tempo_changed: bool = False
+    meter_changed: bool = False
+    key_signatures_changed: bool = False

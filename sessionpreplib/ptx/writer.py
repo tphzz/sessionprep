@@ -13,6 +13,7 @@ from .codec import (
     atomic_write_bytes,
     iter_top_chunks,
     normalize_ptx_uuid16,
+    read_file_bounded,
     validate_index_0002,
 )
 from .models import (
@@ -28,6 +29,7 @@ from .patch_session import patch_session_settings_on_buffer
 from .writer_blueprints import resolve_track_format_codes
 from .writer_chunks import serialize_directory_tree_103a
 from .writer_index import apply_rebuilt_index_0002
+from .writer_skeleton import create_blank_ptx_decrypted
 from .writer_media_mutations import (
     AudioFileWriteSpec,
     ClipWriteSpec,
@@ -463,6 +465,7 @@ def _queue_group_requests(builder: PtxPatchBuilder, group_requests: Sequence[Any
             builder.add_group(
                 grp.name, grp.member_tracks, vca_track=grp.vca_track, group_type=grp.group_type,
                 is_edit_active=grp.is_edit_active, is_mix_active=grp.is_mix_active,
+                attributes=grp.attributes,
             )
         elif grp.action == "add_members":
             kwargs: dict[str, Any] = {
@@ -570,7 +573,7 @@ def _verify_written_buffer(
 
 
 def _prepare_validated_base(
-    template_bytes: bytes,
+    template_source: bytes | PtxBuffer,
     request: OfflinePtxWriteRequest,
 ) -> tuple[PtxBuffer, list[PtxChunk], dict[str, Any]]:
     eff_settings = request.effective_session_settings()
@@ -578,7 +581,11 @@ def _prepare_validated_base(
         raise PtxValidationError(f"Unsupported Pro Tools sample rate: {eff_settings.sample_rate!r}")
     if eff_settings.bit_depth is None or isinstance(eff_settings.bit_depth, bool) or eff_settings.bit_depth not in VALID_PROTOOLS_BIT_DEPTHS:
         raise PtxValidationError(f"Unsupported Pro Tools bit depth: {eff_settings.bit_depth!r}")
-    ptx_buf = PtxBuffer.from_encrypted(template_bytes)
+    ptx_buf = (
+        PtxBuffer(bytearray(template_source.data), template_source.xor_delta, template_source.k0)
+        if isinstance(template_source, PtxBuffer)
+        else PtxBuffer.from_encrypted(template_source)
+    )
     validate_template_supported(iter_top_chunks(bytes(ptx_buf.data), strict=True))
     settings_summary = patch_session_settings_on_buffer(ptx_buf, eff_settings)
     return ptx_buf, iter_top_chunks(bytes(ptx_buf.data), strict=True), settings_summary
@@ -586,7 +593,7 @@ def _prepare_validated_base(
 
 def _plan_folder_uuids(
     session: PtxSession,
-    request: OfflinePtxWriteRequest,
+    extra_tracks: Sequence[OfflineNonAudioTrackRequest],
     delete_lc: set[str],
 ) -> tuple[dict[str, bytes], dict[int, bytes]]:
     folder_uuid_by_name_lc = {
@@ -595,7 +602,7 @@ def _plan_folder_uuids(
         if trk.name.lower() not in delete_lc and trk.track_type in _FOLDER_TRACK_TYPES and trk.uuid_hex
     }
     preassigned_extra_uuids: dict[int, bytes] = {}
-    for idx, extra in enumerate(request.extra_tracks):
+    for idx, extra in enumerate(extra_tracks):
         uid = normalize_ptx_uuid16(extra.track_uuid_hex) if extra.track_uuid_hex is not None else generate_ptx_uuid()
         preassigned_extra_uuids[idx] = uid
         if extra.track_type in _FOLDER_TRACK_TYPES:
@@ -603,12 +610,12 @@ def _plan_folder_uuids(
     return folder_uuid_by_name_lc, preassigned_extra_uuids
 
 
-def build_offline_ptx_bytes(
-    template_bytes: bytes,
+def build_offline_ptx_buffer(
+    template_source: bytes | PtxBuffer,
     request: OfflinePtxWriteRequest,
-) -> tuple[bytes, OfflinePtxWriteResult]:
-    """Synthesize a complete encrypted Pro Tools ``.ptx`` buffer purely in memory from *template_bytes*."""
-    base_buf, top_chunks, settings_summary = _prepare_validated_base(template_bytes, request)
+) -> tuple[PtxBuffer, OfflinePtxWriteResult]:
+    """Synthesize a validated decrypted ``PtxBuffer`` purely in memory from *template_source*."""
+    base_buf, top_chunks, settings_summary = _prepare_validated_base(template_source, request)
     dec_base, session = bytes(base_buf.data), base_buf.session
     baseline_warnings = tuple(session.warnings)
     validate_write_request(session, request)
@@ -616,7 +623,17 @@ def build_offline_ptx_bytes(
     by_tag = {c.tag: c.raw for c in top_chunks}
     delete_lc = {n.lower() for n in request.delete_track_names}
     deleted_old_indices = [i for i, trk in enumerate(session.tracks) if trk.name.lower() in delete_lc]
-    folder_uuid_by_name_lc, preassigned_extra_uuids = _plan_folder_uuids(session, request, delete_lc)
+    ordered_tracks = request.tracks
+    ordered_extra = request.extra_tracks
+    if request.track_order:
+        order_map = {n.lower(): i for i, n in enumerate(request.track_order)}
+        ordered_tracks = tuple(
+            t for _i, t in sorted(enumerate(ordered_tracks), key=lambda it: (order_map.get(it[1].track_name.lower(), len(order_map)), it[0]))
+        )
+        ordered_extra = tuple(
+            t for _i, t in sorted(enumerate(ordered_extra), key=lambda it: (order_map.get(it[1].track_name.lower(), len(order_map)), it[0]))
+        )
+    folder_uuid_by_name_lc, preassigned_extra_uuids = _plan_folder_uuids(session, ordered_extra, delete_lc)
 
     survival = plan_existing_media_survival(
         by_tag.get(0x1015) or _empty_optional_chunk(0x1015),
@@ -626,7 +643,7 @@ def build_offline_ptx_bytes(
     base_af_count = _chunk_u32_count(by_tag[0x1004], "0x1004") if 0x1004 in by_tag else 0
     base_clip_count = _chunk_u32_count(by_tag[0x262A], "0x262A") if 0x262A in by_tag else 0
     audio_specs, clips = _prepare_clips_and_specs(
-        session, request.tracks, request.audio_files, folder_uuid_by_name_lc,
+        session, ordered_tracks, request.audio_files, folder_uuid_by_name_lc,
         base_audio_file_index=base_af_count, base_clip_index=base_clip_count,
         base_lane_index=len(survival.lanes), base_playlist_index=len(survival.playlists),
     )
@@ -634,10 +651,18 @@ def build_offline_ptx_bytes(
         by_tag.get(0x1058) or _empty_optional_chunk(0x1058), by_tag[0x2624], deleted_old_indices,
     )
     extra_specs = _prepare_non_audio_specs(
-        session, request.extra_tracks, folder_uuid_by_name_lc, preassigned_extra_uuids,
+        session, ordered_extra, folder_uuid_by_name_lc, preassigned_extra_uuids,
         base_midi_index=len(midi_survival.entries),
     )
     new_specs = (*audio_specs, *extra_specs)
+    if request.track_order:
+        order_map = {n.lower(): i for i, n in enumerate(request.track_order)}
+        new_specs = tuple(
+            spec for _i, spec in sorted(
+                enumerate(new_specs),
+                key=lambda item: (order_map.get(item[1].track_name.lower(), len(order_map)), item[0]),
+            )
+        )
     layout, old_to_new, folder_insertions, deleted_uuids, deleted_actual = _compute_unified_layout(
         session, new_specs, request.delete_track_names,
     )
@@ -655,18 +680,37 @@ def build_offline_ptx_bytes(
         base_clip_count + len(clips), len(survival.playlists) + len(audio_specs),
         baseline_warnings=baseline_warnings,
     )
-    return final_buf.to_encrypted(), OfflinePtxWriteResult(
+    return final_buf, OfflinePtxWriteResult(
         ptx_path=request.output_ptx_path, created_tracks=created_names,
         deleted_tracks=deleted_actual, patch_summary=summary,
     )
 
 
+def build_offline_ptx_bytes(
+    template_bytes: bytes,
+    request: OfflinePtxWriteRequest,
+) -> tuple[bytes, OfflinePtxWriteResult]:
+    """Synthesize a complete encrypted Pro Tools ``.ptx`` buffer purely in memory from *template_bytes*."""
+    final_buf, result = build_offline_ptx_buffer(template_bytes, request)
+    return final_buf.to_encrypted(), result
+
+
 def write_offline_ptx_session(request: OfflinePtxWriteRequest) -> OfflinePtxWriteResult:
-    """Create a complete Pro Tools ``.ptx`` session on disk directly from a ``.ptxt``/``.ptx`` template offline."""
-    if request.ptxt_path is None:
-        raise PtxValidationError("write_offline_ptx_session requires ptxt_path; use build_offline_ptx_bytes for in-memory bytes")
+    """Create a complete Pro Tools ``.ptx`` session on disk from a template or donorlessly from scratch."""
     if request.output_ptx_path is None:
         raise PtxValidationError("write_offline_ptx_session requires output_ptx_path; use build_offline_ptx_bytes for in-memory bytes")
-    final_enc, result = build_offline_ptx_bytes(request.ptxt_path.read_bytes(), request)
-    atomic_write_bytes(request.output_ptx_path, final_enc)
+    if request.ptxt_path is not None:
+        base_src: bytes | PtxBuffer = read_file_bounded(request.ptxt_path, label=".ptxt template")
+    else:
+        eff = request.effective_session_settings()
+        plain, delta, k0 = create_blank_ptx_decrypted(
+            sample_rate=eff.sample_rate or 48000,
+            bit_depth=eff.bit_depth or 24,
+            audio_format=eff.audio_format or "WAV",
+            is_interleaved=True if eff.is_interleaved is None else eff.is_interleaved,
+            fps_code=eff.fps_code if eff.fps_code is not None else 1,
+        )
+        base_src = PtxBuffer(plain, delta, k0)
+    final_buf, result = build_offline_ptx_buffer(base_src, request)
+    atomic_write_bytes(request.output_ptx_path, final_buf.to_encrypted())
     return result

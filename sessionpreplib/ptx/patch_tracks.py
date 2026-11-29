@@ -6,7 +6,15 @@ from collections.abc import Mapping
 import struct
 from typing import Any
 
-from ._document import PtxBuffer, assemble_top_chunks, iter_mixer_strips, patch_static_0x260a_curve
+from ._document import (
+    PtxBuffer,
+    assemble_top_chunks,
+    atomic_ptx_buffer,
+    iter_mixer_strips,
+    patch_static_0x260a_curve,
+    run_validated_bytes_patch,
+    write_1029_state_field,
+)
 from .codec import (
     find_2589_trailer_offset,
     find_subchunk_spans,
@@ -26,8 +34,10 @@ from .models import (
     PtxValidationError,
 )
 from .parser import PtxSession
-from .writer_index import apply_rebuilt_index_0002
-from .writer_primitives import build_zchunk, encode_lp_str, parse_index_0002
+from .writer_blueprints import build_audio_ui_entry_2589
+from .writer_index import apply_rebuilt_index_0002, build_index_0002_from_scratch
+from .writer_primitives import build_zchunk, encode_lp_str, parse_index_0002, serialize_index_0002
+from .writer_skeleton import build_ui_state_2587_for_tracks
 from .writer_track_mutations import (
     extract_261c_active_playlist_index,
     parse_2519_sections,
@@ -92,10 +102,8 @@ def _patch_strip_mute(buf: bytearray, blk_off: int, blk: bytes, mute: bool) -> N
         c1_rel, c1_raw = curves[1]
         patch_static_0x260a_curve(buf, d0_off + c1_rel, c1_raw, flag, param_label="Track mute")
         p1029_spans = find_subchunk_spans(d0, 0x1029)
-        if p1029_spans and len(p1029_spans[0][1]) >= 101:
-            off_29 = d0_off + p1029_spans[0][0]
-            buf[off_29 + 14] = flag
-            buf[off_29 + 100] = flag
+        if p1029_spans:
+            write_1029_state_field(buf, d0_off + p1029_spans[0][0], len(p1029_spans[0][1]), "mute", flag)
         return
     s2610_spans = find_subchunk_spans(blk, 0x2610)
     if s2610_spans:
@@ -391,6 +399,34 @@ def _validate_track_state_map(
     return by_uuid, by_idx, summary
 
 
+def _insert_synthesized_2587(ptx_buf: PtxBuffer, session: PtxSession) -> tuple[int, int]:
+    """Synthesize and insert a canonical ``0x2587`` UI-state chunk on a ``0x2587``-less session."""
+    entries = [
+        build_audio_ui_entry_2589(
+            track_index=t.index,
+            is_visible=not t.is_hidden,
+            height_px=t.track_height_px or 97,
+            is_folder_open=t.is_folder_open,
+        )
+        for t in session.tracks
+    ]
+    c2587_bytes = build_ui_state_2587_for_tracks(entries)
+    c0003 = session.chunk_map.get(0x0003)
+    c0002 = session.chunk_map.get(0x0002)
+    ins_off = c0003.offset if c0003 is not None else (c0002.offset if c0002 is not None else len(ptx_buf.data))
+    has_idx = c0002 is not None
+    if has_idx and c0002 is not None:
+        del ptx_buf.data[c0002.offset :]
+    ins_off = min(ins_off, len(ptx_buf.data))
+    ptx_buf.data[ins_off:ins_off] = c2587_bytes
+    if has_idx:
+        idx_off = len(ptx_buf.data)
+        rebuilt_idx = build_index_0002_from_scratch(bytes(ptx_buf.data))
+        ptx_buf.data.extend(serialize_index_0002(rebuilt_idx))
+        struct.pack_into("<I", ptx_buf.data, 0x1B, idx_off)
+    return ins_off, len(c2587_bytes)
+
+
 def patch_track_states_on_buffer(
     ptx_buf: PtxBuffer,
     track_states: Mapping[str, PtxTrackStatePatch | Mapping[str, Any]],
@@ -403,27 +439,33 @@ def patch_track_states_on_buffer(
     c2624 = session.chunk_map.get(0x2624)
     if c2624 is None or c2624.offset + 13 > len(ptx_buf.data):
         raise PtxCorruptFileError("Missing or truncated 0x2624 mixer chunk in .ptx")
-    matched: set[bytes] = set()
-    for span in iter_mixer_strips(ptx_buf.data, c2624.offset):
-        if span.uuid16 is not None and span.uuid16 in by_uuid:
-            blk = bytes(ptx_buf.data[span.offset : span.end])
-            _apply_single_strip_states(ptx_buf.data, span.offset, blk, by_uuid[span.uuid16])
-            matched.add(span.uuid16)
-    if len(matched) != len(by_uuid):
-        raise PtxCorruptFileError(f"Located {len(matched)}/{len(by_uuid)} target mixer strips in 0x2624")
-    c2519 = session.chunk_map.get(0x2519)
-    if c2519 is not None:
-        _patch_2519_states_in_place(ptx_buf.data, c2519.offset, c2519.raw, by_idx, len(session.tracks))
-    c2587 = session.chunk_map.get(0x2587)
-    if c2587 is not None:
-        _patch_2587_states_in_place(ptx_buf.data, c2587.offset, len(c2587.raw), by_idx)
-    tb_audio = {
-        trk.name.lower(): (str(by_idx[trk.index]["timebase"]).strip().lower() == "ticks")
-        for trk in session.tracks
-        if trk.index in by_idx and "timebase" in by_idx[trk.index] and trk.track_type == "Audio"
-    }
-    _patch_1054_lane_timebases(ptx_buf.data, session, tb_audio)
-    ptx_buf.invalidate()
+    with atomic_ptx_buffer(ptx_buf):
+        matched: set[bytes] = set()
+        for span in iter_mixer_strips(ptx_buf.data, c2624.offset):
+            if span.uuid16 is not None and span.uuid16 in by_uuid:
+                blk = bytes(ptx_buf.data[span.offset : span.end])
+                _apply_single_strip_states(ptx_buf.data, span.offset, blk, by_uuid[span.uuid16])
+                matched.add(span.uuid16)
+        if len(matched) != len(by_uuid):
+            raise PtxCorruptFileError(f"Located {len(matched)}/{len(by_uuid)} target mixer strips in 0x2624")
+        c2519 = session.chunk_map.get(0x2519)
+        if c2519 is not None:
+            _patch_2519_states_in_place(ptx_buf.data, c2519.offset, c2519.raw, by_idx, len(session.tracks))
+        c2587 = session.chunk_map.get(0x2587)
+        if c2587 is not None:
+            _patch_2587_states_in_place(ptx_buf.data, c2587.offset, len(c2587.raw), by_idx)
+        elif any("folder_open" in st for st in by_idx.values()):
+            off_87, len_87 = _insert_synthesized_2587(ptx_buf, session)
+            _patch_2587_states_in_place(ptx_buf.data, off_87, len_87, by_idx)
+            ptx_buf.invalidate()
+            session = ptx_buf.session
+        tb_audio = {
+            trk.name.lower(): (str(by_idx[trk.index]["timebase"]).strip().lower() == "ticks")
+            for trk in session.tracks
+            if trk.index in by_idx and "timebase" in by_idx[trk.index] and trk.track_type == "Audio"
+        }
+        _patch_1054_lane_timebases(ptx_buf.data, session, tb_audio)
+        ptx_buf.invalidate()
     return summary
 
 
@@ -432,9 +474,7 @@ def patch_track_states(
     track_states: Mapping[str, PtxTrackStatePatch | Mapping[str, Any]],
 ) -> tuple[bytes, dict[str, dict[str, Any]]]:
     """Patch per-track mute, solo, solo_safe, inactive, hidden, folder_open, color_index, height, and timebase."""
-    ptx_buf = PtxBuffer.from_encrypted(ptx_raw)
-    summary = patch_track_states_on_buffer(ptx_buf, track_states)
-    return ptx_buf.to_encrypted(), summary
+    return run_validated_bytes_patch(ptx_raw, lambda buf: patch_track_states_on_buffer(buf, track_states))
 
 
 def _rewrite_2107_names(c2107_raw: bytes, rename_by_uuid: Mapping[bytes, str]) -> bytes:
@@ -575,9 +615,14 @@ def _rewrite_counted_item_names(
             out_items.append(it)
             continue
         new_name = renames_by_idx.get(idx)
-        if new_name is None and not renames_by_idx:
+        if new_name is None:
             old_name = it[13 : 13 + nlen].decode("utf-8", "replace")
-            new_name = fallback_renames_lc.get(old_name.lower())
+            if not renames_by_idx:
+                new_name = fallback_renames_lc.get(old_name.lower())
+            if new_name is None and "." in old_name:
+                base, suffix = old_name.rsplit(".", 1)
+                if suffix.isascii() and suffix.isdigit() and base.lower() in fallback_renames_lc:
+                    new_name = f"{fallback_renames_lc[base.lower()]}.{suffix}"
         if new_name is not None:
             iver = struct.unpack_from("<H", it, 1)[0]
             out_items.append(build_zchunk(item_tag, encode_lp_str(new_name) + it[13 + nlen :], version=iver))
@@ -659,9 +704,7 @@ def patch_rename_tracks_on_buffer(ptx_buf: PtxBuffer, renames: Mapping[str, str]
 
 def patch_rename_tracks(ptx_raw: bytes, renames: Mapping[str, str]) -> tuple[bytes, dict[str, str]]:
     """Rename tracks across ``0x2107``, ``0x2519``, ``0x2624``, ``0x1015``, ``0x1058`` and rebuild ``0x0002``."""
-    ptx_buf = PtxBuffer.from_encrypted(ptx_raw)
-    summary = patch_rename_tracks_on_buffer(ptx_buf, renames)
-    return ptx_buf.to_encrypted(), summary
+    return run_validated_bytes_patch(ptx_raw, lambda buf: patch_rename_tracks_on_buffer(buf, renames))
 
 
 def _safe_2015_primary_offset(b15: bytes, fend: int) -> int | None:
@@ -691,35 +734,34 @@ def patch_deselect_all_tracks_on_buffer(ptx_buf: PtxBuffer) -> int:
         return 0
     buf = ptx_buf.data
     deselected = 0
-    for strip in iter_mixer_strips(buf, c2624.offset):
-        blk = bytes(buf[strip.offset : strip.end])
-        s15_spans = find_subchunk_spans(blk, 0x2015)
-        if not s15_spans:
-            continue
-        p15, b15 = s15_spans[-1]
-        if len(b15) < 18 or b15[9] != 0x5A:
-            continue
-        f_sz = struct.unpack_from("<I", b15, 12)[0]
-        f_tag = struct.unpack_from("<H", b15, 16)[0]
-        fend = 16 + f_sz
-        if f_tag not in (0x2038, 0x203A, 0x203B) or f_sz < 2 or fend >= len(b15):
-            continue
-        abs15 = strip.offset + p15
-        was_selected = buf[abs15 + fend] != 0
-        primary_rel = _safe_2015_primary_offset(b15, fend)
-        if was_selected:
-            buf[abs15 + fend] = 0
-        if primary_rel is not None:
-            struct.pack_into("<I", buf, abs15 + primary_rel, 0)
-        if was_selected or primary_rel is not None:
-            deselected += 1
-    if deselected:
-        ptx_buf.invalidate()
+    with atomic_ptx_buffer(ptx_buf):
+        for strip in iter_mixer_strips(buf, c2624.offset):
+            blk = bytes(buf[strip.offset : strip.end])
+            s15_spans = find_subchunk_spans(blk, 0x2015)
+            if not s15_spans:
+                continue
+            p15, b15 = s15_spans[-1]
+            if len(b15) < 18 or b15[9] != 0x5A:
+                continue
+            f_sz = struct.unpack_from("<I", b15, 12)[0]
+            f_tag = struct.unpack_from("<H", b15, 16)[0]
+            fend = 16 + f_sz
+            if f_tag not in (0x2038, 0x203A, 0x203B) or f_sz < 2 or fend >= len(b15):
+                continue
+            abs15 = strip.offset + p15
+            was_selected = buf[abs15 + fend] != 0
+            primary_rel = _safe_2015_primary_offset(b15, fend)
+            if was_selected:
+                buf[abs15 + fend] = 0
+            if primary_rel is not None:
+                struct.pack_into("<I", buf, abs15 + primary_rel, 0)
+            if was_selected or primary_rel is not None:
+                deselected += 1
+        if deselected:
+            ptx_buf.invalidate()
     return deselected
 
 
 def patch_deselect_all_tracks(ptx_raw: bytes) -> tuple[bytes, int]:
     """Deselect all tracks in *ptx_raw* and return ``(patched_bytes, deselected_count)``."""
-    ptx_buf = PtxBuffer.from_encrypted(ptx_raw)
-    count = patch_deselect_all_tracks_on_buffer(ptx_buf)
-    return ptx_buf.to_encrypted(), count
+    return run_validated_bytes_patch(ptx_raw, patch_deselect_all_tracks_on_buffer)

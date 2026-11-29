@@ -820,3 +820,33 @@ post-close pass with automatic rollback if Pro Tools fails to reopen the session
   plugin). Matched VST3 Trim donors clone into Slot 1 at unity (`0.0 dB`) by
   default; experimental `.vstpreset` gain patching (`dawproject_apply_trim_gain`,
   default `false`) stays opt-in until calibrated against your target DAW.
+
+### Standalone Pro Tools `.ptx` Library (`sessionpreplib.ptx`)
+
+`sessionpreplib.ptx` also provides a self-contained, pure-Python Pro Tools `.ptx`/`.ptxt`
+parser, surgical editor, donorless session synthesizer, and diagnostics toolkit:
+
+- **Inspect & Edit (`PtxSession.open(path).edit(save_to=...)`):** Fluent transactional editor
+  (`PtxSessionEditor`, `TrackEditor`, `ClipEditor`) supporting human-friendly units
+  (`"bar:5"`, `"1:2:0"`, `"250ms"`, `"01:00:05:00"`, `Ticks.from_ppq(960)`, `"C4"`,
+  `"D minor"`, `"A".."J"`, `"red"`), bus creation/renaming, track I/O & sidechain routing,
+  sends (slots `A..J`), user delay, folder reparenting, track removal, tempo/meter/key-signature
+  maps, extended FPS (`23.976`..`120`) & pull rates, track/send/clip-gain/plugin automation,
+  MIDI clips (`notes`, `cc`, `pitch_bend`, `sysex`, `loop`), audio clip ops
+  (`move_to`, `trim`, `split`, `duplicate_to`, `delete`, `set_loop`, `set_sync_point`,
+  `set_fade_in`, `set_fade_out`, `add_crossfade`, clip groups, alternate playlists), and inserts.
+- **Zero-Donor Synthesis (`PtxSessionBuilder`, `PtxSessionSpec`, `create_blank_ptx_bytes`):**
+  Build complete Pro Tools sessions and `.ptxt` templates from scratch with zero
+  donor/template files required (supporting `stereo` and `5.1` I/O presets, all 8 track
+  types, interleaved track order preservation, WAV/AIFF deduplication, and full template
+  JSON round-trip via `PtxSessionBuilder.to_spec()` / `PtxSessionSpec` for session settings,
+  tempo/meter/key-signature rulers, buses, tracks, sends, inserts, markers, and groups).
+  `write_offline_ptx_session()` also accepts `ptxt_path=None` to synthesize donorless sessions.
+- **Inserts & Presets (`STOCK_AVID_PLUGINS`, `AaxPluginCatalog`, `AaxPresetLibrary`):**
+  Native donor-free encoders for all 17 stock Avid AAX plugins across `elck`, `All `,
+  `MD_3`, and `PiII` state formats, multi-mono (`0x2617`), sidechain buses, bypass/active
+  toggles, in-place `elck` parameter edits, local `AAXPlugInCache` third-party plugin
+  lookup, and `.tfx` preset loading/application (`read_tfx_preset`).
+- **Diagnostics (`relink_check`, `verify_directory_0002`, `rebuild_directory_0002`, `diff_ptx_sessions`, `diff_ptx_chunks`):**
+  Streaming RIFF/WAVE, RF64 (`ds64`), and AIFF/AIFC relink preflight, `0x0002` offset-directory
+  verification and full rebuild (including indexless sessions), and semantic/chunk-level diffs.

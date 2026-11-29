@@ -8,6 +8,7 @@ import math
 from typing import Any
 
 from .models import PtxInsert
+from .stock_plugins import decode_stock_binary_params, lookup_stock_plugin
 
 _SLOPE_DB_PER_OCT: dict[int, int] = {0: 6, 1: 12, 2: 18, 3: 24}
 
@@ -180,37 +181,43 @@ _PLUGIN_DECODERS: dict[str, Callable[[Mapping[str, int | float]], dict[str, Any]
 
 _PRODUCT_4CC_TO_PLUGIN: dict[str, str] = {
     "EQ7B": "EQ3 7-Band",
+    "47e3": "EQ3 7-Band",
     "EQ1B": "EQ3 1-Band",
+    "1be3": "EQ3 1-Band",
     "CpLm": "Dyn3 Compressor/Limiter",
+    "dn3c": "Dyn3 Compressor/Limiter",
     "DEss": "Dyn3 De-Esser",
+    "dn3d": "Dyn3 De-Esser",
     "ExpG": "Dyn3 Expander/Gate",
+    "dn3e": "Dyn3 Expander/Gate",
 }
 
 
 def decode_insert_parameters(insert: PtxInsert) -> DecodedPluginParameters | None:
-    """Decode human-readable parameters for a supported stock AAX plugin insert, or ``None``."""
-    if insert.state is None or not insert.state.controls:
+    """Decode human-readable parameters for any supported stock Avid AAX plugin insert, or ``None``."""
+    if insert.state is None:
         return None
     canonical_name = insert.plugin_name
-    decoder = _PLUGIN_DECODERS.get(canonical_name)
-    if decoder is None and insert.fourcc:
-        parts = insert.fourcc.split("/")
-        prod4 = parts[1] if len(parts) >= 2 else ""
-        mapped = _PRODUCT_4CC_TO_PLUGIN.get(prod4)
-        if mapped is not None:
-            canonical_name = mapped
-            decoder = _PLUGIN_DECODERS.get(mapped)
-    if decoder is None:
-        return None
-    params = decoder(insert.state.controls)
-    if params is None:
-        return None
-    return DecodedPluginParameters(
-        plugin_name=canonical_name,
-        fourcc=insert.fourcc,
-        parameters=params,
-        raw_controls=dict(insert.state.controls),
-    )
+    if insert.state.controls:
+        decoder = _PLUGIN_DECODERS.get(canonical_name)
+        if decoder is None and insert.fourcc:
+            parts = insert.fourcc.split("/")
+            prod4 = parts[1] if len(parts) >= 2 else ""
+            mapped = _PRODUCT_4CC_TO_PLUGIN.get(prod4)
+            if mapped is not None:
+                canonical_name = mapped
+                decoder = _PLUGIN_DECODERS.get(mapped)
+        if decoder is not None:
+            params = decoder(insert.state.controls)
+            if params is not None:
+                return DecodedPluginParameters(canonical_name, insert.fourcc, params, dict(insert.state.controls))
+        stock_elck = lookup_stock_plugin(canonical_name)
+        if stock_elck is not None and stock_elck.fmt == "elck":
+            return DecodedPluginParameters(stock_elck.name, insert.fourcc, dict(insert.state.controls), dict(insert.state.controls))
+    bin_params = decode_stock_binary_params(canonical_name, insert.state.state_type_4cc, insert.state.raw_bytes)
+    if bin_params is not None:
+        return DecodedPluginParameters(canonical_name, insert.fourcc, bin_params, dict(insert.state.controls))
+    return None
 
 
 def _lin(lo: float, hi: float) -> Callable[[float], float]:

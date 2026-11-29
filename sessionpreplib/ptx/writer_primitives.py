@@ -137,7 +137,7 @@ def encode_control_curve(
     if extra_count > 0xFFFF:
         raise PtxValidationError(f"Control curve exceeds u16 extra-point limit: {extra_count}")
 
-    payload = bytearray(struct.pack("<HIHHQ", tb_code, 1, vsize, extra_count, pos0))
+    payload = bytearray(struct.pack("<HIHHQ", tb_code, len(pts), vsize, extra_count, pos0))
     payload.extend(_pack_control_value(pts[0].value, vsize, signed_int32=signed_int32))
     for pt in pts[1:]:
         delta_pos = int(pt.position) - base_pos
@@ -146,6 +146,102 @@ def encode_control_curve(
         payload.extend(struct.pack("<I", delta_pos))
         payload.extend(_pack_control_value(pt.value, vsize, signed_int32=signed_int32))
     return struct.pack("<BBHI", flags, 0x46, 1, len(payload)) + bytes(payload)
+
+
+def encode_auto_curve_260a(
+    points: Sequence[PtxAutomationPoint],
+    *,
+    timebase: str = "Samples",
+    version: int = 1,
+) -> bytes:
+    """Serialize a single- or multi-point mixer automation curve into a ``0x260A`` Z-chunk."""
+    raw_curve = encode_control_curve(timebase, points, 2, flags=1, signed_int32=False)
+    return build_zchunk(0x260A, raw_curve + b"\x00\x00", version=version)
+
+
+def encode_plugin_auto_lane_260b(
+    points: Sequence[PtxAutomationPoint],
+    *,
+    timebase: str = "Samples",
+    discrete_steps: int | None = None,
+) -> bytes:
+    """Serialize normalized ``[0.0..1.0]`` breakpoints into a plugin automation ``0x260B`` Z-chunk.
+
+    Portions derived from knobmob/ptx-session-kit (MIT), Copyright (c) 2026 John Forward / knobmob prod.
+    """
+    if not points:
+        raise PtxValidationError("Plugin automation lane requires at least one breakpoint")
+    if timebase not in ("Samples", "Ticks"):
+        raise PtxValidationError(f"Unsupported plugin automation timebase: {timebase!r} (expected 'Samples' or 'Ticks')")
+    if discrete_steps is not None and (
+        isinstance(discrete_steps, bool) or not isinstance(discrete_steps, int) or not (0 <= discrete_steps <= 0x7FFF_FFFF)
+    ):
+        raise PtxValidationError(f"discrete_steps out of valid range: {discrete_steps!r}")
+    for p in points:
+        if isinstance(p.position, bool) or not isinstance(p.position, int) or p.position < 0:
+            raise PtxValidationError(f"Plugin automation position must be a non-negative int: {p.position!r}")
+    pts = sorted(points, key=lambda p: p.position)
+    is_ticks = timebase == "Ticks"
+    first_pos = (ZERO_TICKS + pts[0].position) if is_ticks else pts[0].position
+    if first_pos > 0xFFFF_FFFF_FFFF_FFFF:
+        raise PtxValidationError(f"Plugin automation position exceeds u64 range: {pts[0].position}")
+
+    def _to_i32(val: float) -> int:
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            raise PtxValidationError(f"Plugin automation value must be numeric: {val!r}")
+        fv = float(val)
+        if not math.isfinite(fv):
+            raise PtxValidationError(f"Plugin automation value must be finite: {val!r}")
+        if discrete_steps is not None and discrete_steps >= 2:
+            if discrete_steps == 2:
+                return 1 if fv >= 0.5 else 0
+            denom = discrete_steps - 1
+            return int(round(max(0.0, min(1.0, fv)) * denom))
+        clamped = max(0.0, min(1.0, fv))
+        scaled = int(round((clamped - 0.5) * 2_147_483_648.0))
+        return max(-0x8000_0000, min(0x7FFF_FFFF, scaled))
+
+    extra = len(pts) - 1
+    if extra > 0xFFFF:
+        raise PtxValidationError(f"Plugin automation lane supports at most 65536 points, got {len(pts)}")
+    tb_code = 1 if is_ticks else 0
+    payload = bytearray(struct.pack("<HIHHQi", tb_code, len(pts), 4, extra, first_pos, _to_i32(pts[0].value)))
+    base = int(pts[0].position)
+    for pt in pts[1:]:
+        delta = int(pt.position) - base
+        if not (0 <= delta <= 0xFFFF_FFFF):
+            raise PtxValidationError(f"Plugin automation delta out of u32 range: {delta}")
+        payload.extend(struct.pack("<Ii", delta, _to_i32(pt.value)))
+    body = struct.pack("<BBHI", 1, 0x46, 1, len(payload)) + bytes(payload) + b"\x00\x00"
+    return build_zchunk(0x260B, body, version=1)
+
+
+def build_plugin_auto_entry_260f(
+    param_name: str,
+    param_id: str,
+    param_index: int,
+    points: Sequence[PtxAutomationPoint],
+    *,
+    timebase: str = "Samples",
+    meta4: bytes = b"\x00\x00\x00\x00",
+    discrete_steps: int | None = None,
+) -> bytes:
+    """Build a ``0x260F`` (v2) plugin parameter automation entry wrapping ``0x260B``."""
+    if isinstance(param_index, bool) or not isinstance(param_index, int) or not (0 <= param_index <= 0xFFFF_FFFF):
+        raise PtxValidationError(f"param_index out of u32 range: {param_index!r}")
+    if len(meta4) != 4:
+        raise PtxValidationError(f"meta4 must be 4 bytes, got {len(meta4)}")
+    c260b = encode_plugin_auto_lane_260b(points, timebase=timebase, discrete_steps=discrete_steps)
+    body = (
+        b"\x01"
+        + c260b
+        + encode_lp_str(param_name)
+        + struct.pack("<I", param_index)
+        + meta4
+        + struct.pack("<I", 0)
+        + encode_lp_str(param_id)
+    )
+    return build_zchunk(0x260F, body, version=2)
 
 
 def serialize_clip_gain_2637(

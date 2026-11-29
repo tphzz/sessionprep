@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import Counter
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import struct
 import tempfile
 
@@ -86,9 +86,12 @@ def format_timecode(start_frames: int, fps_code: int) -> str:
     _real_fps, nominal_fps, _label, is_drop = entry
     frames = start_frames
     if is_drop:
-        ten_min, one_min = 17982, 1798
+        scale = max(1, nominal_fps // 30)
+        drop_per_min = 2 * scale
+        one_min = 60 * nominal_fps - drop_per_min
+        ten_min = 600 * nominal_fps - 9 * drop_per_min
         q, rem = divmod(frames, ten_min)
-        frames += 18 * q + (2 * ((rem - 2) // one_min) if rem > 1 else 0)
+        frames += (9 * drop_per_min) * q + (drop_per_min * ((rem - drop_per_min) // one_min) if rem >= drop_per_min else 0)
     hours = frames // (3600 * nominal_fps)
     minutes = (frames // (60 * nominal_fps)) % 60
     seconds = (frames // nominal_fps) % 60
@@ -153,7 +156,11 @@ def decrypt_ptx(raw: bytes) -> tuple[bytes, int]:
     k0 = raw[0x14] ^ 0x5A
     nblocks = (len(raw) + 0xFFF) // 0x1000
     if nblocks <= 1:
-        return _apply_block_xor(raw, 0, k0), 0
+        dec = _apply_block_xor(raw, 0, k0)
+        if not _is_plausible_ptx_plaintext(dec):
+            raise PtxCorruptFileError("Decrypted .ptx payload has corrupt or truncated top-level Z-chunk structure")
+        delta = _derive_ptx_xor_delta(raw[0x13]) if xor_type == 0x05 else 0
+        return dec, delta
 
     if xor_type == 0x05:
         alg_delta = _derive_ptx_xor_delta(raw[0x13])
@@ -162,7 +169,10 @@ def decrypt_ptx(raw: bytes) -> tuple[bytes, int]:
             return alg_dec, alg_delta
 
     mode_delta = _estimate_mode_xor_delta(raw, nblocks)
-    return _apply_block_xor(raw, mode_delta, k0), mode_delta
+    mode_dec = _apply_block_xor(raw, mode_delta, k0)
+    if not _is_plausible_ptx_plaintext(mode_dec):
+        raise PtxCorruptFileError("Decrypted .ptx payload failed Z-chunk structural validation")
+    return mode_dec, mode_delta
 
 
 def encrypt_ptx(decrypted: bytes, delta: int, k0: int = 0) -> bytes:
@@ -193,29 +203,58 @@ def iter_top_chunks(buf: bytes, *, strict: bool = False) -> list[PtxChunk]:
     return chunks
 
 
+_LEAF_ZCHUNK_TAGS: frozenset[int] = frozenset({
+    0x0002, 0x0003, 0x0F3C, 0x1000, 0x1001, 0x1014, 0x1017, 0x1028, 0x1029, 0x1033,
+    0x1038, 0x103A, 0x2000, 0x2010, 0x2023, 0x2024, 0x2028, 0x2029, 0x2037, 0x204D,
+    0x2056, 0x2058, 0x2066, 0x210B, 0x210C, 0x242B, 0x2433, 0x258E, 0x2602, 0x260A,
+    0x260B, 0x260E, 0x2611, 0x2625, 0x2626, 0x2628, 0x262F, 0x2633, 0x4301, 0x4420,
+})
+_COUNTED_LIST_ZCHUNK_TAGS: frozenset[int] = frozenset({
+    0x0F3D, 0x1004, 0x1015, 0x1018, 0x1054, 0x1058, 0x202B, 0x2107, 0x2603,
+    0x2624, 0x262A, 0x2630, 0x2634, 0x2637,
+})
+
+
+def _is_plausible_zchunk_tag(tag: int) -> bool:
+    return (
+        tag in (0x0002, 0x0003, 0x0F3C, 0x0F3D)
+        or (0x1000 <= tag <= 0x10FF)
+        or (0x2000 <= tag <= 0x27FF)
+        or (0x4300 <= tag <= 0x48FF)
+    )
+
+
 def _parse_chunk_node(buf: bytes, pos: int, max_end: int, depth: int) -> PtxChunk | None:
     if depth > 32 or pos + 9 > max_end or buf[pos] != 0x5A:
         return None
     version = struct.unpack_from("<H", buf, pos + 1)[0]
-    if version >= 0x1000:
+    if version >= 0x0100:
         return None
     size = struct.unpack_from("<I", buf, pos + 3)[0]
     end = pos + 7 + size
     if size < 2 or end > max_end:
         return None
     tag = struct.unpack_from("<H", buf, pos + 7)[0]
+    if depth > 0 and not _is_plausible_zchunk_tag(tag):
+        return None
     children: list[PtxChunk] = []
-    scan = pos + 9
-    while scan < end:
-        hit = buf.find(b"\x5A", scan, end)
-        if hit == -1:
-            break
-        child = _parse_chunk_node(buf, hit, end, depth + 1)
-        if child is not None:
-            children.append(child)
-            scan = child.offset + 7 + child.size
+    if tag not in _LEAF_ZCHUNK_TAGS:
+        if tag == 0x104F:
+            scan = pos + 29
+        elif tag in _COUNTED_LIST_ZCHUNK_TAGS:
+            scan = pos + 13
         else:
-            scan = hit + 1
+            scan = pos + 9
+        while scan < end:
+            hit = buf.find(b"\x5A", scan, end)
+            if hit == -1:
+                break
+            child = _parse_chunk_node(buf, hit, end, depth + 1)
+            if child is not None:
+                children.append(child)
+                scan = child.offset + 7 + child.size
+            else:
+                scan = hit + 1
     return PtxChunk(offset=pos, version=version, size=size, tag=tag, raw=buf[pos:end], children=children)
 
 
@@ -357,15 +396,18 @@ def find_2589_trailer_offset(entry: bytes | bytearray) -> int | None:
 
 
 def resize_zchunk_ancestors(buf: bytearray, ancestor_offsets: list[int] | tuple[int, ...], delta: int) -> None:
-    """Adjust the ``<I`` size headers of enclosing Z-chunks at *ancestor_offsets* by *delta*."""
+    """Atomically adjust the ``<I`` size headers of enclosing Z-chunks at *ancestor_offsets* by *delta*."""
     if delta == 0:
         return
+    updates: list[tuple[int, int]] = []
     for off in ancestor_offsets:
         if off < 0 or off + 7 > len(buf) or buf[off] != 0x5A:
             raise PtxCorruptFileError(f"Invalid ancestor Z-chunk at offset 0x{off:x}")
         new_sz = struct.unpack_from("<I", buf, off + 3)[0] + delta
         if not (2 <= new_sz <= 0xFFFF_FFFF):
             raise PtxCorruptFileError(f"Ancestor Z-chunk size out of u32 bounds at 0x{off:x}: {new_sz}")
+        updates.append((off, new_sz))
+    for off, new_sz in updates:
         struct.pack_into("<I", buf, off + 3, new_sz)
 
 
@@ -464,43 +506,50 @@ def _validate_index_entry(buf: bytes, pos: int, body_end: int) -> int:
     return pos
 
 
-def _shift_index_entry(buf: bytearray, pos: int, body_end: int, threshold: int, delta: int) -> int:
-    if pos + 4 > body_end:
+def _shift_index_entry(
+    full_buf: bytearray,
+    c2_work: bytearray,
+    pos: int,
+    rel_end: int,
+    threshold: int,
+    delta: int,
+) -> int:
+    if pos + 4 > rel_end:
         raise PtxCorruptFileError("Truncated 0x0002 chunk offset index")
-    depth = struct.unpack_from("<I", buf, pos)[0]
+    depth = struct.unpack_from("<I", c2_work, pos)[0]
     pos += 4
-    if depth > (body_end - pos) // 11:
+    if depth > (rel_end - pos) // 11:
         raise PtxCorruptFileError(f"0x0002 path depth {depth} exceeds chunk bounds")
     for _ in range(depth):
-        poff = struct.unpack_from("<i", buf, pos + 2)[0]
+        poff = struct.unpack_from("<i", c2_work, pos + 2)[0]
         if poff != -1:
             if poff >= threshold:
                 poff += delta
-            if not (0 <= poff < len(buf) and buf[poff] == 0x5A):
+            if not (0 <= poff < len(full_buf) and full_buf[poff] == 0x5A):
                 raise PtxCorruptFileError(f"0x0002 path offset 0x{poff:x} does not point to a Z-chunk")
-            struct.pack_into("<i", buf, pos + 2, poff)
+            struct.pack_into("<i", c2_work, pos + 2, poff)
         pos += 11
-    if pos + 4 > body_end:
+    if pos + 4 > rel_end:
         raise PtxCorruptFileError("Truncated 0x0002 occurrence count")
-    occ_cnt = struct.unpack_from("<I", buf, pos)[0]
+    occ_cnt = struct.unpack_from("<I", c2_work, pos)[0]
     pos += 4
-    if occ_cnt > (body_end - pos) // 11:
+    if occ_cnt > (rel_end - pos) // 11:
         raise PtxCorruptFileError(f"0x0002 occurrence count {occ_cnt} exceeds chunk bounds")
     for _ in range(occ_cnt):
-        if pos + 5 > body_end:
+        if pos + 5 > rel_end:
             raise PtxCorruptFileError("Truncated 0x0002 occurrence header")
-        _b0, byte_len, off_cnt = struct.unpack_from("<BHH", buf, pos)
+        _b0, byte_len, off_cnt = struct.unpack_from("<BHH", c2_work, pos)
         pos += 5
-        if byte_len != 4 * off_cnt or pos + byte_len + 6 > body_end:
+        if byte_len != 4 * off_cnt or pos + byte_len + 6 > rel_end:
             raise PtxCorruptFileError(f"Invalid 0x0002 occurrence bounds (byte_len={byte_len}, count={off_cnt})")
         for j in range(off_cnt):
             off_pos = pos + 4 * j
-            off = struct.unpack_from("<I", buf, off_pos)[0]
+            off = struct.unpack_from("<I", c2_work, off_pos)[0]
             if off >= threshold:
                 off += delta
-            if not (0 <= off < len(buf) and buf[off] == 0x5A):
+            if not (0 <= off < len(full_buf) and full_buf[off] == 0x5A):
                 raise PtxCorruptFileError(f"0x0002 chunk offset 0x{off:x} does not point to a Z-chunk")
-            struct.pack_into("<I", buf, off_pos, off)
+            struct.pack_into("<I", c2_work, off_pos, off)
         pos += byte_len + 6
     return pos
 
@@ -510,6 +559,8 @@ def validate_index_0002(buf: bytes) -> bool:
     chunks = iter_top_chunks(buf, strict=True)
     c2 = next((c for c in reversed(chunks) if c.tag == 0x0002), None)
     if c2 is None:
+        if len(buf) >= 0x1F and struct.unpack_from("<I", buf, 0x1B)[0] != 0:
+            raise PtxCorruptFileError("Header 0x1B referenced 0x0002 index, but 0x0002 chunk is missing")
         return False
     if len(buf) >= 0x1F:
         ptr = struct.unpack_from("<I", buf, 0x1B)[0]
@@ -529,7 +580,7 @@ def validate_index_0002(buf: bytes) -> bool:
 
 
 def shift_index_0002(buf: bytearray, threshold: int, delta: int) -> None:
-    """Shift all ``>= threshold`` file offsets in ``0x0002`` by *delta* and update ``0x1B``."""
+    """Atomically shift all ``>= threshold`` file offsets in ``0x0002`` by *delta* and update ``0x1B``."""
     if delta == 0:
         return
     chunks = iter_top_chunks(bytes(buf), strict=True)
@@ -538,31 +589,112 @@ def shift_index_0002(buf: bytearray, threshold: int, delta: int) -> None:
         if len(buf) >= 0x1F and struct.unpack_from("<I", buf, 0x1B)[0] != 0:
             raise PtxCorruptFileError("Header 0x1B referenced 0x0002 index, but 0x0002 chunk is missing")
         return
+    body_end = c2.offset + 7 + c2.size
+    if c2.offset + 13 > body_end:
+        raise PtxCorruptFileError("Truncated 0x0002 body")
+    c2_work = bytearray(buf[c2.offset : body_end])
+    rel_end = len(c2_work)
+    entry_count = struct.unpack_from("<I", c2_work, 9)[0]
+    pos = 13
+    for _ in range(entry_count):
+        pos = _shift_index_entry(buf, c2_work, pos, rel_end, threshold, delta)
+    if pos != rel_end:
+        raise PtxCorruptFileError(f"0x0002 parse ended at {c2.offset + pos}, expected {body_end}")
     if len(buf) >= 0x1F:
         struct.pack_into("<I", buf, 0x1B, c2.offset)
-    body_end = c2.offset + 7 + c2.size
-    pos = c2.offset + 9
-    if pos + 4 > body_end:
-        raise PtxCorruptFileError("Truncated 0x0002 body")
-    entry_count = struct.unpack_from("<I", buf, pos)[0]
-    pos += 4
-    for _ in range(entry_count):
-        pos = _shift_index_entry(buf, pos, body_end, threshold, delta)
-    if pos != body_end:
-        raise PtxCorruptFileError(f"0x0002 parse ended at {pos}, expected {body_end}")
+    buf[c2.offset : body_end] = c2_work
 
 
 def splice_top_chunk(buf: bytearray, tag: int, new_chunk_bytes: bytes) -> int:
-    """Replace top-level chunk *tag* with *new_chunk_bytes* and shift ``0x0002`` offsets."""
+    """Atomically replace top-level chunk *tag* with *new_chunk_bytes* and shift ``0x0002`` offsets."""
     chunks = iter_top_chunks(bytes(buf), strict=True)
     target = next((c for c in reversed(chunks) if c.tag == tag), None)
     if target is None:
         raise PtxCorruptFileError(f"Top-level chunk 0x{tag:04x} not found in .ptx")
     old_end = target.offset + 7 + target.size
     delta = len(new_chunk_bytes) - (old_end - target.offset)
-    buf[target.offset : old_end] = new_chunk_bytes
-    shift_index_0002(buf, old_end, delta)
+    snapshot = bytes(buf)
+    try:
+        buf[target.offset : old_end] = new_chunk_bytes
+        shift_index_0002(buf, old_end, delta)
+    except Exception:
+        buf[:] = snapshot
+        raise
     return delta
+
+
+_MAX_PTX_FILE_BYTES = 256 * 1024 * 1024
+_WINDOWS_DEVICE_NAMES: frozenset[str] = frozenset({
+    "con", "prn", "aux", "nul",
+    *(f"com{i}" for i in range(1, 10)),
+    *(f"lpt{i}" for i in range(1, 10)),
+})
+
+
+def is_unc_or_network_path(raw_path: str | Path) -> bool:
+    """Return True if *raw_path* targets a Windows UNC, device, or network share path."""
+    s = os.fspath(raw_path).strip()
+    if not s:
+        return False
+    norm = s.replace("/", "\\")
+    if norm.startswith(("\\\\", "\\?\\", "\\.\\", "\\??\\")):
+        return True
+    try:
+        if PureWindowsPath(norm).drive.startswith("\\\\"):
+            return True
+    except ValueError:
+        return True
+    return False
+
+
+def is_unsafe_local_path(raw_path: str | Path) -> bool:
+    """Return True if *raw_path* is a network/UNC, NUL-byte, ADS, drive-relative, or device path."""
+    raw = os.fspath(raw_path)
+    if "\x00" in raw or is_unc_or_network_path(raw):
+        return True
+    norm = raw.strip().replace("/", "\\")
+    if not norm:
+        return False
+    has_drive = len(norm) >= 2 and norm[0].isascii() and norm[0].isalpha() and norm[1] == ":"
+    if has_drive and (len(norm) == 2 or norm[2] != "\\"):
+        return True
+    tail = norm[2:] if has_drive else norm
+    if ":" in tail:
+        return True
+    for part in tail.split("\\"):
+        if not part:
+            continue
+        stem = part.split(".", 1)[0].strip().lower()
+        if stem in _WINDOWS_DEVICE_NAMES:
+            return True
+    return False
+
+
+def is_safe_basename(filename: str) -> bool:
+    """Return True if *filename* is a single safe path component with no traversal or device name."""
+    if not filename or filename in (".", "..") or "/" in filename or "\\" in filename or ":" in filename or "\x00" in filename:
+        return False
+    if filename.split(".", 1)[0].strip().lower() in _WINDOWS_DEVICE_NAMES:
+        return False
+    p = Path(filename)
+    return not p.is_absolute() and p.name == filename
+
+
+def read_file_bounded(
+    path: str | Path,
+    *,
+    max_bytes: int = _MAX_PTX_FILE_BYTES,
+    label: str = "File",
+) -> bytes:
+    """Read *path* from a single file descriptor with an explicit byte limit and local-path guard."""
+    p = Path(path)
+    if is_unsafe_local_path(p):
+        raise PtxValidationError(f"Refusing to read unsafe or network path: {p}")
+    with p.open("rb") as fh:
+        data = fh.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise PtxCorruptFileError(f"{label} exceeds {max_bytes} byte safety limit: {p}")
+    return data
 
 
 def atomic_write_bytes(target_path: str | Path, payload: bytes) -> None:
@@ -582,7 +714,10 @@ def atomic_write_bytes(target_path: str | Path, payload: bytes) -> None:
         os.replace(tmp_name, target)
     except BaseException:
         if handle is not None:
-            handle.close()
+            try:
+                handle.close()
+            except OSError:
+                pass
         elif fd_owned:
             try:
                 os.close(fd)
@@ -594,3 +729,29 @@ def atomic_write_bytes(target_path: str | Path, payload: bytes) -> None:
             except OSError:
                 pass
         raise
+
+
+def _read_202a_list(raw: bytes, pos: int, label: str) -> tuple[list[bytes], int]:
+    if pos + 4 > len(raw):
+        raise PtxCorruptFileError(f"Truncated {label} group count inside 0x202b")
+    count = struct.unpack_from("<I", raw, pos)[0]
+    pos += 4
+    items: list[bytes] = []
+    for _ in range(count):
+        if pos + 9 > len(raw) or raw[pos] != 0x5A:
+            raise PtxCorruptFileError(f"Corrupt {label} group list inside 0x202b")
+        sz = struct.unpack_from("<I", raw, pos + 3)[0]
+        end = pos + 7 + sz
+        if sz < 2 or end > len(raw):
+            raise PtxCorruptFileError(f"Truncated {label} group entry inside 0x202b")
+        items.append(raw[pos:end])
+        pos = end
+    return items, pos
+
+
+def split_202b(raw_202b: bytes) -> tuple[list[bytes], list[bytes], bytes]:
+    """Split a ``0x202b`` chunk into ``(edit_202a_list, mix_202a_list, trailer)``."""
+    pos = 9
+    edit_list, pos = _read_202a_list(raw_202b, pos, "edit")
+    mix_list, pos = _read_202a_list(raw_202b, pos, "mix")
+    return edit_list, mix_list, raw_202b[pos:]

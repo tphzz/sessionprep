@@ -570,7 +570,7 @@ def test_offline_writer_synthesizes_all_track_types_markers_states_and_builder(t
 
 def test_2589_v10_folder_open_hidden_height_preserves_2038_subchunk():
     """Pro Tools 2025.12 ``0x2589`` v10 (6-byte trailer) parses and patches without corrupting ``0x2038``."""
-    from sessionpreplib.ptx.codec import find_2589_trailer_offset, find_subchunks, find_zchunk_offset, resize_zchunk_ancestors
+    from sessionpreplib.ptx.codec import find_2589_trailer_offset, find_subchunks, find_zchunk_offset, resize_zchunk_ancestors, shift_index_0002
 
     raw_v11 = _build_blank_modern_ptx(with_tracks=True)
     # Downgrade every 0x2589 entry inside 0x2587 from v11 (8-byte trailer) to v10 (6-byte trailer)
@@ -601,6 +601,7 @@ def test_2589_v10_folder_open_hidden_height_preserves_2038_subchunk():
             buf[hit + tail_rel + 1] = 1  # collapsed in v10 layout
         scan = e_end
     resize_zchunk_ancestors(buf, (c258a_off, c258b_off, c2551_off, c2587_off), total_delta)
+    shift_index_0002(buf, c2587_off + 9, total_delta)
     raw_v10 = encrypt_ptx(bytes(buf), delta)
 
     s_before = PtxSession.from_bytes(raw_v10)
