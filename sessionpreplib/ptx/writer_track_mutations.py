@@ -313,7 +313,11 @@ def mutate_2587_ui_state(
             new_items.append(bytes(surv))
         elif slot.new_track is not None:
             new_items.append(
-                build_audio_ui_entry_2589(track_index=new_idx, is_folder_open=slot.new_track.is_folder_open)
+                build_audio_ui_entry_2589(
+                    track_index=new_idx,
+                    is_folder_open=slot.new_track.is_folder_open,
+                    track_type=slot.new_track.track_type,
+                )
             )
     new_blob = b"".join(new_items)
     buf = bytearray(c2587_raw)

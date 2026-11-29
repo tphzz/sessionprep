@@ -21,12 +21,12 @@ _PAN_STEREO_MAIN: tuple[int, ...] = (-100, -100, 100, 100, 100, 100, 100, 100, 1
 _PAN_STEREO_SEND: tuple[int, ...] = (-100, -100, 100, 100, 100, 100, 100, -100, -100, 100, 100, 100, 100, 100, 0, 0)
 
 _AUTO_PAN_BANK_MONO: tuple[int, ...] = (0, 0, 100, 100, 100, 100, 100, 100, 0, 0, 1, 0, 0, 0)
-_AUTO_PAN_BANK_STEREO_L: tuple[int, ...] = (0xFF9C, 0xFF9C, 100, 100, 100, 100, 100, 100, 0, 0, 1, 0, 0, 0)
+_AUTO_PAN_BANK_STEREO_L: tuple[int, ...] = (-100, -100, 100, 100, 100, 100, 100, 100, 0, 0, 1, 0, 0, 0)
 _AUTO_PAN_BANK_STEREO_R: tuple[int, ...] = (100, 100, 100, 100, 100, 100, 100, 100, 0, 0, 1, 0, 0, 0)
 
 _DEFAULT_TRACK_HEIGHT_PX = 0x61  # Pro Tools Medium track height (97 px)
 _DEFAULT_COLOR_SENTINEL = bytes.fromhex("efffdfbf")
-_DEFAULT_LFE_CURVE_RAW = 0x0000FA60  # -1440 (-144.0 dB / -inf) default LFE automation curve value
+_DEFAULT_LFE_CURVE_RAW = -1440  # -144.0 dB (-inf) default LFE automation curve value
 
 TRACK_TYPE_TO_251A: dict[str, tuple[int, bool]] = {
     "Audio": (0, False),
@@ -122,23 +122,27 @@ def build_audio_ui_entry_2589(
     is_visible: bool = True,
     height_px: int = _DEFAULT_TRACK_HEIGHT_PX,
     is_folder_open: bool = True,
+    track_type: str = "Audio",
 ) -> bytes:
-    """Build a canonical 283-byte ``0x2589`` (v11) per-track UI state entry."""
+    """Build a canonical ``0x2589`` (v11) per-track UI state entry (waveform for Audio, volume otherwise)."""
     _check_uint(track_index, 0xFFFF, "track_index")
     _check_uint(height_px, 0xFFFF, "height_px")
+    if not isinstance(track_type, str):
+        raise PtxValidationError(f"track_type must be a string, got {track_type!r}")
     closed_b = 0 if is_folder_open else 1
     hid_b = 0 if is_visible else 1
+    view_chunk = _z_2038(0) if track_type.strip().lower() == "audio" else _z_203b(1)
     body = (
         struct.pack("<HHH", track_index, 1 if is_visible else 0, height_px)
-        + _z_203b(1)
+        + view_chunk
         + b"\x00" + struct.pack("<IHHHH", 2, 0x3D09, 0, 0, 0x0017)
-        + _z_203b(1)
+        + view_chunk
         + b"\x00" + struct.pack("<H", 0x3D09) + b"\x00" + struct.pack("<d", 0.5) + (b"\x00" * 18) + struct.pack("<I", 1)
         + _z_2580()
         + struct.pack("<dIi", -1.0, 0, -1)
         + _z_2038(0)
-        + _z_203b(1)
-        + _z_203b(1)
+        + view_chunk
+        + view_chunk
         + _z_2038(0)
         + bytes([hid_b, closed_b, hid_b, 0, 0, 0]) + struct.pack("<H", height_px)
     )

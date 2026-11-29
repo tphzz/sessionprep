@@ -407,6 +407,7 @@ def _insert_synthesized_2587(ptx_buf: PtxBuffer, session: PtxSession) -> tuple[i
             is_visible=not t.is_hidden,
             height_px=t.track_height_px or 97,
             is_folder_open=t.is_folder_open,
+            track_type=t.track_type,
         )
         for t in session.tracks
     ]

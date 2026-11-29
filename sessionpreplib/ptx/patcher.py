@@ -174,11 +174,11 @@ def _parse_2637_records(raw: bytes) -> tuple[list[bytearray], bytes]:
     return records, raw[pos:]
 
 
-def _build_static_clip_gain_record(gain_db: float, length_samples: int = 0) -> bytearray:
+def _build_static_clip_gain_record(gain_db: float, start_sample: int = 0) -> bytearray:
     """Build a 30-byte Pro Tools ``0x2637`` single-point static Clip Gain record."""
-    clamped_len = min(max(0, int(length_samples)), 0xFFFFFFFF)
+    clamped_start = min(max(0, int(start_sample)), 0xFFFF_FFFF_FFFF_FFFF)
     return bytearray(
-        struct.pack("<BBHIHIHHIIf", 1, 0x46, 1, 22, 0, 1, 4, 0, clamped_len, 0, float(gain_db))
+        struct.pack("<BBHIHIHHQf", 1, 0x46, 1, 22, 0, 1, 4, 0, clamped_start, float(gain_db))
     )
 
 
@@ -208,16 +208,16 @@ def patch_clip_gains_on_buffer(
     c2637 = session.chunk_map.get(0x2637)
     records, trailer = _parse_2637_records(c2637.raw) if c2637 is not None else ([], b"")
     curve_refcounts: dict[int, int] = {}
-    clip_lengths: dict[int, int] = {}
+    clip_starts: dict[int, int] = {}
     for clip in session.clips:
-        clip_lengths[clip.index] = clip.length_samples
+        clip_starts[clip.index] = clip.start_sample
         if clip.clip_gain_curve_index >= 0:
             curve_refcounts[clip.clip_gain_curve_index] = curve_refcounts.get(clip.clip_gain_curve_index, 0) + 1
     chunk_end = min(len(ptx_buf.data), c262a.offset + 7 + c262a.size)
     snapshot = bytes(ptx_buf.data)
     try:
         patched_count = _apply_clip_gain_writes(
-            ptx_buf.data, c262a.offset, chunk_end, clip_targets, records, curve_refcounts, clip_lengths, summary,
+            ptx_buf.data, c262a.offset, chunk_end, clip_targets, records, curve_refcounts, clip_starts, summary,
         )
         if patched_count != len(clip_targets):
             raise PtxCorruptFileError(f"Patched {patched_count}/{len(clip_targets)} target clips in 0x262a")
@@ -270,9 +270,9 @@ def patch_clip_gain_at_on_buffer(
     c2637 = session.chunk_map.get(0x2637)
     records, trailer = _parse_2637_records(c2637.raw) if c2637 is not None else ([], b"")
     curve_refcounts: dict[int, int] = {}
-    clip_lengths: dict[int, int] = {}
+    clip_starts: dict[int, int] = {}
     for clip in session.clips:
-        clip_lengths[clip.index] = clip.length_samples
+        clip_starts[clip.index] = clip.start_sample
         if clip.clip_gain_curve_index >= 0:
             curve_refcounts[clip.clip_gain_curve_index] = curve_refcounts.get(clip.clip_gain_curve_index, 0) + 1
     clip_targets: dict[int, tuple[list[str], float]] = {ci: ([trk.name], clamped) for ci in cidxs}
@@ -283,7 +283,7 @@ def patch_clip_gain_at_on_buffer(
     snapshot = bytes(ptx_buf.data)
     try:
         patched = _apply_clip_gain_writes(
-            ptx_buf.data, c262a.offset, chunk_end, clip_targets, records, curve_refcounts, clip_lengths, summary,
+            ptx_buf.data, c262a.offset, chunk_end, clip_targets, records, curve_refcounts, clip_starts, summary,
         )
         if patched != len(clip_targets):
             raise PtxCorruptFileError(f"Patched {patched}/{len(clip_targets)} target clips in 0x262a")
@@ -360,7 +360,7 @@ def _apply_clip_gain_writes(
     clip_targets: dict[int, tuple[list[str], float]],
     records: list[bytearray],
     curve_refcounts: dict[int, int],
-    clip_lengths: dict[int, int],
+    clip_starts: dict[int, int],
     summary: dict[str, dict[str, Any]],
 ) -> int:
     pos = base + 9
@@ -376,7 +376,7 @@ def _apply_clip_gain_writes(
                 if ci in clip_targets:
                     _write_single_clip_gain(
                         buf, pos, sub_end, ci, clip_targets[ci], records,
-                        curve_refcounts, clip_lengths.get(ci, 0), summary,
+                        curve_refcounts, clip_starts.get(ci, 0), summary,
                     )
                     patched += 1
                 ci += 1
@@ -401,7 +401,7 @@ def _write_single_clip_gain(
     target: tuple[list[str], float],
     records: list[bytearray],
     curve_refcounts: dict[int, int],
-    length_samples: int,
+    start_sample: int,
     summary: dict[str, dict[str, Any]],
 ) -> None:
     track_names, target_db = target
@@ -422,7 +422,7 @@ def _write_single_clip_gain(
         if cur_idx >= 0 and cur_idx in curve_refcounts:
             curve_refcounts[cur_idx] = max(0, curve_refcounts[cur_idx] - 1)
         new_idx = len(records)
-        records.append(_build_static_clip_gain_record(target_db, length_samples))
+        records.append(_build_static_clip_gain_record(target_db, start_sample))
         curve_refcounts[new_idx] = 1
         struct.pack_into("<i", buf, idx_off, new_idx)
     new_lin = 0.0 if target_db <= -144.0 else float(10.0 ** (target_db / 20.0))

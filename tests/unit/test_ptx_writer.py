@@ -181,7 +181,10 @@ def _build_clean_template_ptxt(
         0x258A,
         build_zchunk(0x2581, b"\x00" * 8, version=3)
         + cnt_le
-        + b"".join(build_audio_ui_entry_2589(track_index=i) for i in range(len(tracks))),
+        + b"".join(
+            build_audio_ui_entry_2589(track_index=i, track_type=("Audio" if tc == 0 else "Aux"))
+            for i, (_nm, tc, _uid, _a, _b) in enumerate(tracks)
+        ),
         version=2,
     )
     c2587 = build_zchunk(0x2587, build_zchunk(0x2551, build_zchunk(0x258B, c258a, version=1), version=3), version=1)
@@ -273,10 +276,12 @@ def test_structured_builders_are_blob_free_and_validate_inputs():
 
     uid, bus_uid = generate_ptx_uuid(), generate_ptx_uuid()
     ui_raw = build_audio_ui_entry_2589()
+    ui_aux = build_audio_ui_entry_2589(track_type="Aux")
     st_routed = build_audio_mixer_strip_261c("Synth", uid, 2, (118, bus_uid, "KIK"), track_ordinal_1based=2, id_base=8000, color_index=29)
     st_routed_2 = build_audio_mixer_strip_261c("Synth", uid, 2, (118, bus_uid, "KIK"), track_ordinal_1based=2, id_base=8000, color_index=29)
     mo_unrouted = build_audio_mixer_strip_261c("Kick", uid, 1, None, track_ordinal_1based=3, id_base=8010, color_index=25)
-    assert len(ui_raw) == 283
+    assert len(ui_raw) == 271
+    assert len(ui_aux) == 283
     assert st_routed != st_routed_2  # fresh unique send-slot UUIDv4s per synthesized strip
     for chunk in (ui_raw, st_routed, mo_unrouted):
         low = chunk.lower()
@@ -1279,3 +1284,168 @@ def test_offline_ptx_expands_enclosing_basic_folder_and_handles_edge_cases(tmp_p
     t_b = PtxTrack(index=1, name="B", track_type="RoutingFolder", uuid_hex="b" * 32, uuid_braced="{bbbbbbbb-bbbbbbbb-bbbbbbbb-bbbbbbbb}", format="Stereo", parent_folder_uuid="{aaaaaaaa-aaaaaaaa-aaaaaaaa-aaaaaaaa}")
     assert _collect_expand_routing_folders(SimpleNamespace(tracks=[t_a, t_b]), EmptyTrackCleanupPlan([], [], {})) == ("A", "B")  # type: ignore[arg-type]
     assert list(_build_expand_track_states(("KIK", "kik", "VOX"), ("vox",)).keys()) == ["KIK"]
+
+
+def test_offline_ptx_audio_waveform_view_pan_lfe_and_clip_gain_breakpoint(tmp_path: Path):
+    """Audio tracks default to waveform 0x2589, stereo pan/LFE stay signed, and 0x2637 uses clip start_sample."""
+    from sessionpreplib.ptx import OfflineClipSpec, OfflineNonAudioTrackRequest, PtxValidationError
+    from sessionpreplib.ptx.codec import find_subchunks, parse_control_curve
+
+    assert len(build_audio_ui_entry_2589(track_type=" audio ")) == 271
+    with pytest.raises(PtxValidationError):
+        build_audio_ui_entry_2589(track_type=123)  # type: ignore[arg-type]
+
+    ptxt = tmp_path / "Template.ptxt"
+    ptxt.write_bytes(_build_clean_template_ptxt())
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    kick_wav = _write_wav(src_dir / "Kick.wav", 48000, 2, frames=48000)
+    snare_wav = _write_wav(src_dir / "Snare.wav", 48000, 1, frames=48000)
+    staged = stage_session_audio_files(tmp_path, "Out", [kick_wav, snare_wav], TargetAudioSpec(48000, 24))
+    af_specs = tuple(
+        AudioFileWriteSpec(f.filename, f.sample_rate, f.channels, f.bit_depth, f.length_samples, f.file_id8, f.smpte_umid32, f.filetime_u64)
+        for f in staged.staged_files
+    )
+    res = write_offline_ptx_session(OfflinePtxWriteRequest(
+        ptxt_path=ptxt, output_ptx_path=staged.ptx_path, session_dir=staged.session_dir,
+        sample_rate=48000, bit_depth=24, audio_files=af_specs,
+        tracks=(
+            OfflineAudioTrackRequest(
+                "Kick", channels=2, parent_folder_name="KIK",
+                clips=(OfflineClipSpec(0, "Kick-01", length_samples=12000, timeline_start_sample=8000, source_start_sample=4000),),
+            ),
+            OfflineAudioTrackRequest(
+                "Snare", channels=1, parent_folder_name="KIK",
+                audio_file_index=1, length_samples=48000, clip_base_name="Snare",
+            ),
+        ),
+        extra_tracks=(
+            OfflineNonAudioTrackRequest("AuxBus", "Aux", channels=2),
+            OfflineNonAudioTrackRequest("InstTrack", "Instrument", channels=2),
+        ),
+        clip_gains_db={"Kick": -10.8, "Snare": -6.0},
+    ))
+
+    dec, _ = decrypt_ptx(res.ptx_path.read_bytes())
+    assert validate_index_0002(dec) is True
+    sess = PtxSession.from_file(res.ptx_path)
+    entries_2589 = find_subchunks(sess.chunk_map[0x2587].raw, 0x2589)
+    assert len(entries_2589) == len(sess.tracks)
+    by_name = {t.name: (t, entries_2589[i]) for i, t in enumerate(sess.tracks)}
+
+    for audio_name in ("Kick", "Snare"):
+        _t, ui = by_name[audio_name]
+        assert len(ui) == 271 and len(find_subchunks(ui, 0x2038)) == 6 and len(find_subchunks(ui, 0x203B)) == 2
+    for non_audio_name in ("AuxBus", "InstTrack"):
+        _t, ui = by_name[non_audio_name]
+        assert len(ui) == 283 and len(find_subchunks(ui, 0x2038)) == 2 and len(find_subchunks(ui, 0x203B)) == 6
+
+    for stereo_name in ("Kick", "AuxBus", "InstTrack"):
+        trk, _ui = by_name[stereo_name]
+        assert trk.pan_left == -100 and trk.pan_right == 100 and trk.lfe_db == -144.0
+    snare_trk, _ = by_name["Snare"]
+    assert snare_trk.pan_left == 0 and snare_trk.pan_right == 0 and snare_trk.lfe_db == -144.0
+    # Verify BOTH pan_left[0] and pan_left[1] in Kick's 0x260C left-panner bank decode to -100 (never 32767)
+    kick_strip = find_subchunks(sess.chunk_map[0x2624].raw, 0x261C)[0]
+    pan_l_lanes = find_subchunks(find_subchunks(find_subchunks(kick_strip, 0x260D)[0], 0x260C)[0], 0x260A)
+    assert [parse_control_curve(pan_l_lanes[i], 9)[1][0].value for i in (0, 1)] == [-100, -100]  # type: ignore[index]
+
+    kick_clips = [c for c in sess.clips if c.name.startswith("Kick-01.")]
+    assert len(kick_clips) == 2
+    for kc in kick_clips:
+        assert kc.start_sample == 4000 and kc.clip_gain_breakpoints[0].sample == 4000
+        assert kc.clip_gain_breakpoints[0].gain_db == pytest.approx(-10.8, abs=1e-4)
+    snare_clip = next(c for c in sess.clips if c.name == "Snare")
+    assert snare_clip.clip_gain_breakpoints[0].sample == 0
+    assert snare_clip.clip_gain_breakpoints[0].gain_db == pytest.approx(-6.0, abs=1e-4)
+
+
+def test_synthesized_2587_and_271b_audio_state_patching(tmp_path: Path):
+    """Synthesizing missing 0x2587 emits waveform for Audio, volume for non-Audio, and patches 271 B cleanly."""
+    from sessionpreplib.ptx import patch_track_states
+    from sessionpreplib.ptx.codec import find_subchunks
+
+    no_ui_ptxt = tmp_path / "NoUI.ptxt"
+    no_ui_ptxt.write_bytes(_build_clean_template_ptxt(include_2587=False))
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    w2 = _write_wav(src_dir / "Kick.wav", 48000, 1, frames=4800)
+    st = stage_session_audio_files(tmp_path, "NoUIOut", [w2], TargetAudioSpec(48000, 24))
+    af = tuple(
+        AudioFileWriteSpec(f.filename, f.sample_rate, f.channels, f.bit_depth, f.length_samples, f.file_id8, f.smpte_umid32, f.filetime_u64)
+        for f in st.staged_files
+    )
+    r2 = write_offline_ptx_session(OfflinePtxWriteRequest(
+        ptxt_path=no_ui_ptxt, output_ptx_path=st.ptx_path, session_dir=st.session_dir,
+        sample_rate=48000, bit_depth=24, audio_files=af,
+        tracks=(OfflineAudioTrackRequest("Kick", channels=1, parent_folder_name="KIK", audio_file_index=0, length_samples=4800, clip_base_name="Kick"),),
+    ))
+    assert 0x2587 not in PtxSession.from_file(r2.ptx_path).chunk_map
+
+    # Trigger _insert_synthesized_2587 via folder_open + patch Audio height/hidden simultaneously
+    patched_bytes, _ = patch_track_states(
+        r2.ptx_path.read_bytes(), {"KIK": {"folder_open": False}, "Kick": {"height": "Large", "hidden": True}},
+    )
+    dec2, _ = decrypt_ptx(patched_bytes)
+    assert validate_index_0002(dec2) is True
+    s2 = PtxSession.from_bytes(patched_bytes)
+    e2 = find_subchunks(s2.chunk_map[0x2587].raw, 0x2589)
+    m2 = {t.name: (t, e2[i]) for i, t in enumerate(s2.tracks)}
+    kick_t, kick_ui = m2["Kick"]
+    kik_t, kik_ui = m2["KIK"]
+    assert len(kick_ui) == 271 and len(find_subchunks(kick_ui, 0x2038)) == 6
+    assert kick_t.track_height_name == "Large" and kick_t.is_hidden is True
+    assert len(kik_ui) == 283 and len(find_subchunks(kik_ui, 0x203B)) == 6 and kik_t.is_folder_open is False
+
+    # Re-patching an existing 271 B Audio 0x2589 entry updates trailer without corrupting 0x2038 subchunks
+    repatched, _ = patch_track_states(patched_bytes, {"Kick": {"height": "Small", "hidden": False}})
+    s3 = PtxSession.from_bytes(repatched)
+    kick3_idx = s3.track_by_name("Kick").index  # type: ignore[union-attr]
+    kick3_ui = find_subchunks(s3.chunk_map[0x2587].raw, 0x2589)[kick3_idx]
+    assert len(kick3_ui) == 271 and len(find_subchunks(kick3_ui, 0x2038)) == 6
+    assert s3.tracks[kick3_idx].track_height_name == "Small" and s3.tracks[kick3_idx].is_hidden is False
+
+
+def test_static_clip_gain_record_u64_and_patch_clip_gain_at(tmp_path: Path):
+    """_build_static_clip_gain_record handles u64/clamped starts and patch_clip_gain_at anchors at clip.start_sample."""
+    from sessionpreplib.ptx import OfflineClipSpec, PtxPatchBuilder
+    from sessionpreplib.ptx.parser_timeline import parse_clip_gain_curves_2637
+    from sessionpreplib.ptx.patcher import _build_2637_chunk, _build_static_clip_gain_record
+
+    big_pos = (1 << 33) + 123
+    recs = [
+        _build_static_clip_gain_record(-3.5, big_pos),
+        _build_static_clip_gain_record(1.25, -50),
+        _build_static_clip_gain_record(2.0, (1 << 64) + 99),
+    ]
+    assert all(len(r) == 30 for r in recs)
+    curves = parse_clip_gain_curves_2637(_build_2637_chunk(recs), 48000)
+    assert curves[0].breakpoints[0].sample == big_pos and curves[0].breakpoints[0].gain_db == pytest.approx(-3.5, abs=1e-4)
+    assert curves[1].breakpoints[0].sample == 0 and curves[1].breakpoints[0].gain_db == pytest.approx(1.25, abs=1e-4)
+    assert curves[2].breakpoints[0].sample == 0xFFFF_FFFF_FFFF_FFFF
+
+    ptxt = tmp_path / "Template.ptxt"
+    ptxt.write_bytes(_build_clean_template_ptxt())
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    w = _write_wav(src_dir / "Kick.wav", 48000, 1, frames=48000)
+    st = stage_session_audio_files(tmp_path, "AtOut", [w], TargetAudioSpec(48000, 24))
+    af = tuple(
+        AudioFileWriteSpec(f.filename, f.sample_rate, f.channels, f.bit_depth, f.length_samples, f.file_id8, f.smpte_umid32, f.filetime_u64)
+        for f in st.staged_files
+    )
+    r = write_offline_ptx_session(OfflinePtxWriteRequest(
+        ptxt_path=ptxt, output_ptx_path=st.ptx_path, session_dir=st.session_dir,
+        sample_rate=48000, bit_depth=24, audio_files=af,
+        tracks=(OfflineAudioTrackRequest(
+            "Kick", channels=1, parent_folder_name="KIK",
+            clips=(OfflineClipSpec(0, "Kick-01", length_samples=12000, timeline_start_sample=8000, source_start_sample=4000),),
+        ),),
+    ))
+    updated, _report = PtxPatchBuilder.from_bytes(r.ptx_path.read_bytes()).set_clip_gain_at("Kick", 8000, -7.25).build()
+    dec_at, _ = decrypt_ptx(updated)
+    assert validate_index_0002(dec_at) is True
+    s_at = PtxSession.from_bytes(updated)
+    clip = next(c for c in s_at.clips if c.name == "Kick-01")
+    assert clip.start_sample == 4000 and clip.clip_gain_breakpoints[0].sample == 4000
+    assert clip.clip_gain_breakpoints[0].gain_db == pytest.approx(-7.25, abs=1e-4)
