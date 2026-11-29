@@ -783,6 +783,7 @@ class WaveformPanel(QWidget):
         transport.installEventFilter(self)
         self._transport = transport
         self._transport_compact = False
+        self._transport_tier = 0
         transport.setFixedHeight(32)
         transport.setStyleSheet(
             "#wfTransport { background-color: #2d2d2d;"
@@ -833,15 +834,43 @@ class WaveformPanel(QWidget):
 
         return transport
 
-    def _transport_full_width(self) -> int:
-        """Width the transport needs with labelled Play/Stop buttons."""
+    def _transport_needed_width(self, *, icon_only: bool, extra_tier: int) -> int:
+        """Compute stable transport width for a compaction tier from live hints."""
         layout = self._transport.layout()
+        if layout is None:
+            return 0
         margins = layout.contentsMargins()
-        buttons = sum(self._labelled_width(b) for b in (self.play_btn, self.stop_btn))
-        extra_w = sum(w.sizeHint().width() for w in getattr(self, "_extra_transport_widgets", ()) if w.isVisible())
-        widgets = sum(1 for i in range(layout.count()) if layout.itemAt(i).widget())
-        return (margins.left() + margins.right() + layout.spacing() * max(0, widgets - 1) + buttons
-                + self._COMBO_MIN_WIDTH + extra_w + self.time_label.sizeHint().width())
+        buttons = (
+            self._ICON_ONLY_WIDTH * 2
+            if icon_only
+            else sum(self._labelled_width(b) for b in (self.play_btn, self.stop_btn))
+        )
+        extra_w = 0
+        for w in getattr(self, "_extra_transport_widgets", ()):
+            if w.isHidden():
+                continue
+            width_fn = getattr(w, "width_for_tier", None)
+            extra_w += int(width_fn(extra_tier)) if callable(width_fn) else w.sizeHint().width()
+        visible_widgets = 0
+        for i in range(layout.count()):
+            item = layout.itemAt(i)
+            widget = item.widget() if item is not None else None
+            if widget is not None and not widget.isHidden():
+                visible_widgets += 1
+        combo_w = max(self._COMBO_MIN_WIDTH, min(self._play_mode_combo.sizeHint().width(), 180))
+        return (
+            margins.left()
+            + margins.right()
+            + layout.spacing() * max(0, visible_widgets - 1)
+            + buttons
+            + combo_w
+            + extra_w
+            + self.time_label.sizeHint().width()
+        )
+
+    def _transport_full_width(self) -> int:
+        """Width the transport needs with labelled Play/Stop buttons and full extra controls."""
+        return self._transport_needed_width(icon_only=False, extra_tier=0)
 
     def _labelled_width(self, button: QPushButton) -> int:
         if not self._transport_compact:
@@ -849,24 +878,38 @@ class WaveformPanel(QWidget):
         return getattr(button, "_labelled_width", button.sizeHint().width())
 
     def _update_transport_compact(self) -> None:
-        """Play/Stop become icon-only when the transport would not fit."""
-        full = self._transport_full_width()
+        """Progressively compact Play/Stop and tiered extra controls with hysteresis."""
         width = self._transport.width()
-        if self._transport_compact:
-            compact = width < full + self._COMPACT_HYSTERESIS
-        else:
-            compact = width < full
-        if compact == self._transport_compact:
+        if width <= 0:
             return
-        self._transport_compact = compact
-        for button, label in ((self.play_btn, "Play"), (self.stop_btn, "Stop")):
-            if compact:
-                button.setText("")
-                button.setFixedWidth(self._ICON_ONLY_WIDTH)
-            else:
-                button.setMinimumWidth(0)
-                button.setMaximumWidth(16777215)
-                button.setText(label)
+        tier0_need = self._transport_needed_width(icon_only=False, extra_tier=0)
+        tier1_need = self._transport_needed_width(icon_only=True, extra_tier=1)
+        hyst = self._COMPACT_HYSTERESIS
+        cur = getattr(self, "_transport_tier", int(self._transport_compact))
+        if width >= tier0_need + (hyst if cur > 0 else 0):
+            target = 0
+        elif width >= tier1_need + (hyst if cur > 1 else 0):
+            target = 1
+        else:
+            target = 2
+        if target == cur:
+            return
+        self._transport_tier = target
+        compact = target > 0
+        if compact != self._transport_compact:
+            self._transport_compact = compact
+            for button, label in ((self.play_btn, "Play"), (self.stop_btn, "Stop")):
+                if compact:
+                    button.setText("")
+                    button.setFixedWidth(self._ICON_ONLY_WIDTH)
+                else:
+                    button.setMinimumWidth(0)
+                    button.setMaximumWidth(16777215)
+                    button.setText(label)
+        for w in getattr(self, "_extra_transport_widgets", ()):
+            set_tier = getattr(w, "set_prefix_tier", None)
+            if callable(set_tier):
+                set_tier(target)
 
     def eventFilter(self, watched, event):
         if watched is getattr(self, "_transport", None) and event.type() == QEvent.Resize:
@@ -954,6 +997,7 @@ class WaveformPanel(QWidget):
             self._play_mode_combo.setCurrentIndex(0)
 
         self._play_mode_combo.blockSignals(False)
+        self._update_transport_compact()
 
     # ------------------------------------------------------------------
     # Display mode (internal)

@@ -845,6 +845,8 @@ class SessionPrepWindow(QMainWindow):
             self._daw_ctrl.strip_ctrl.stop_preview()
         if index != _PHASE_TOPOLOGY:
             self._topology_ctrl.dismiss_overwrite_prompt()
+        if index == _PHASE_SETUP:
+            self._daw_ctrl.on_phase_entered()
         if hasattr(self, "_space_shortcut"):
             self._space_shortcut.setEnabled(
                 index != _PHASE_SETUP or self._daw_ctrl.page.wf_panel.is_expanded()

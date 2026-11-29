@@ -751,11 +751,17 @@ post-close pass with automatic rollback if Pro Tools fails to reopen the session
   - **Phase 3 Live Preview & Per-Track Overrides:** Phase 3 displays a `Strip`
     status column for Pro Tools targets (`Auto (On) · N`, `Auto (Off)`,
     `Force On · N`, `Force Off`, `Custom (...) · N`, or `⚠ All below thr`) and an
-    expandable bottom **Waveform preview** with immediate live sliders,
-    real-time subclip/pad/threshold overlays, **Skip stripped gaps** audition
-    playback, **Apply to \<Group\>** (skipping `Force Off` tracks),
-    session-local **Save as Session Default**, and an interactive amber recovery
-    banner (`Lower Threshold (-6 dB)` / `Force Off`) when a track falls entirely
+    expandable bottom **Waveform preview** (automatically expanded once per
+    session on entering Phase 3 or switching to Pro Tools whenever at least one
+    track has Strip Silence enabled, auto-selecting the first stripped track if
+    no row is selected, and respecting manual collapse for the rest of the
+    session) with immediate live sliders, real-time subclip/pad/threshold
+    overlays, a Phase 3-only 3-way **Stripped gaps** transport toggle
+    (`Play` through stripped gaps / `Stop` on stripped gaps for clip-by-clip
+    Spacebar auditioning / `Skip` stripped gaps, default `Skip`),
+    **Apply to \<Group\>** (skipping `Force Off` tracks), session-local
+    **Save as Session Default**, and an interactive amber recovery banner
+    (`Lower Threshold (-6 dB)` / `Force Off`) when a track falls entirely
     below threshold.
   - **Offline `.ptx` & Live PTSL Execution:** Offline `.ptx` mode emits the
     unplaced whole-file parent clip plus channel-linked child subclips, applies

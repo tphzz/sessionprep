@@ -312,6 +312,10 @@ class DawTransferController(QObject):
         self.page.ptx_summary_label.setText(summary)
         self.page.ptx_summary_label.setToolTip(summary)
 
+    def on_phase_entered(self) -> None:
+        """Evaluate Phase 3 default UI state (such as Strip Silence waveform auto-expand)."""
+        self.strip_ctrl.maybe_auto_expand_for_strip_silence()
+
     def sync_protools_ui_mode(self) -> None:
         mode = self.signal_flow_ctrl.active_daw_mode()
         self.page.set_daw_mode(mode)
@@ -319,10 +323,12 @@ class DawTransferController(QObject):
         if mode == "basic":
             self._last_leaf_shift_db = 0.0
             self.page.set_leaf_balance_summary("")
+            self.strip_ctrl.on_daw_mode_deactivated()
             return
         self.signal_flow_ctrl.sync_from_session()
         if mode == "dawproject":
             self._sync_dawproject_summary()
+            self.strip_ctrl.on_daw_mode_deactivated()
             return
         self._refresh_protools_summary_text()
 
@@ -521,6 +527,9 @@ class DawTransferController(QObject):
         self._refresh_offline_ptx_readiness()
         self.populate_folder_tree()
         self.setup_table_refresh_requested.emit()
+        current_phase = getattr(self._shell, "current_phase", None)
+        if callable(current_phase) and current_phase() == _PHASE_SETUP:
+            self.strip_ctrl.maybe_auto_expand_for_strip_silence()
         self.update_lifecycle_buttons()
 
     # ── Connectivity check & Fetch ───────────────────────────────────────

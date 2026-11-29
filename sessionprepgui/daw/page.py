@@ -34,6 +34,7 @@ from ..tracks.table_widgets import (
     _SetupDragTable,
 )
 from ..waveform import WaveformPanel
+from .gap_mode_selector import StrippedGapsModeSelector
 from .signal_flow_panel import SignalFlowPanel
 from .strip_bar import StripSilenceSubBar
 
@@ -73,20 +74,6 @@ QToolButton#fetchSplitButton::menu-button:hover {
 
 class _SpaceSafeToolButton(QToolButton):
     """Accept Space ShortcutOverride while focused so global playback Space never steals activation."""
-
-    def event(self, event: QEvent) -> bool:
-        if (
-            event.type() == QEvent.Type.ShortcutOverride
-            and isinstance(event, QKeyEvent)
-            and event.key() == Qt.Key.Key_Space
-        ):
-            event.accept()
-            return True
-        return super().event(event)
-
-
-class _SpaceSafeCheckBox(QCheckBox):
-    """Accept Space ShortcutOverride while focused so Space toggles the checkbox instead of playback."""
 
     def event(self, event: QEvent) -> bool:
         if (
@@ -164,10 +151,8 @@ class DawSetupPage(QWidget):
         self.strip_bar = StripSilenceSubBar(panel)
         panel.insert_body_banner(self.strip_bar)
 
-        self.skip_gaps_cb = _SpaceSafeCheckBox("Skip stripped gaps", panel)
-        self.skip_gaps_cb.setToolTip("Jump over stripped silent gaps during Phase 3 waveform playback")
-        self.skip_gaps_cb.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        panel.add_transport_control(self.skip_gaps_cb)
+        self.gap_mode_selector = StrippedGapsModeSelector(panel)
+        panel.add_transport_control(self.gap_mode_selector)
         return panel
 
     def _build_toolbar(self) -> QToolBar:
@@ -508,7 +493,7 @@ class DawSetupPage(QWidget):
         is_protools = mode == "protools"
         self.setup_table.setColumnHidden(7, not is_protools)
         self.wf_panel.set_header_control_wanted(self.strip_toggle_btn, is_protools)
-        self.wf_panel.set_transport_control_visible(self.skip_gaps_cb, is_protools)
+        self.wf_panel.set_transport_control_visible(self.gap_mode_selector, is_protools)
         if not is_protools:
             self.strip_bar.hide()
             self.strip_badge_label.setProperty("wantedVisible", False)
