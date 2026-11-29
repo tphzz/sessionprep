@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 import struct
 from typing import Any
 
@@ -289,7 +289,12 @@ def patch_clip_attributes(
     return ptx_buf.to_encrypted(), info
 
 
-def _insert_fade_into_lane_1052(lane_raw: bytes, fade_index: int, start_sample: int) -> bytes:
+def _insert_fades_into_lane_1052(
+    lane_raw: bytes, fade_placements: Sequence[tuple[int, int]]
+) -> bytes:
+    """Insert one or more ``(fade_index, start_sample)`` placements into a ``0x1052`` lane sorted by time."""
+    if not fade_placements:
+        return lane_raw
     ver = struct.unpack_from("<H", lane_raw, 1)[0]
     nlen = struct.unpack_from("<I", lane_raw, 9)[0]
     cnt_off = 13 + nlen
@@ -298,8 +303,14 @@ def _insert_fade_into_lane_1052(lane_raw: bytes, fade_index: int, start_sample: 
     old_cnt = struct.unpack_from("<I", lane_raw, cnt_off)[0]
     old_items, after = walk_sequential_zchunks(lane_raw, cnt_off + 4, old_cnt, expected_tag=0x1050)
     tail = lane_raw[after:]
-    fade_104f = serialize_placement_104f(fade_index, start_sample, flags=1, color_index=0xFFFE)
-    fade_1050 = build_zchunk(0x1050, fade_104f + b"\x01\x01\x01", version=3)
+    added = [
+        build_zchunk(
+            0x1050,
+            serialize_placement_104f(fidx, smp, flags=1, color_index=0xFFFE) + b"\x01\x01\x01",
+            version=3,
+        )
+        for fidx, smp in fade_placements
+    ]
 
     def _ev_key(w1050: bytes) -> tuple[int, int]:
         p4f = find_zchunk_offset(w1050, 0x104F, 9)
@@ -310,9 +321,78 @@ def _insert_fade_into_lane_1052(lane_raw: bytes, fade_index: int, start_sample: 
             return smp, is_f
         return 0, 1
 
-    new_items = sorted([*old_items, fade_1050], key=_ev_key)
+    new_items = sorted([*old_items, *added], key=_ev_key)
     body = lane_raw[9:cnt_off] + struct.pack("<I", len(new_items)) + b"".join(new_items) + tail
     return build_zchunk(0x1052, body, version=ver)
+
+
+def patch_add_fades_on_buffer(
+    ptx_buf: PtxBuffer,
+    fades: Sequence[Any],
+) -> list[dict[str, Any]]:
+    """Batch-append multiple fade requests to ``0x2630`` and ``0x1054`` in a single O(F) pass."""
+    if not fades:
+        return []
+    session = ptx_buf.session
+    c1054 = session.chunk_map.get(0x1054)
+    if c1054 is None or len(c1054.raw) < 13:
+        raise PtxCorruptFileError("Missing or truncated 0x1054 timeline lanes chunk in .ptx")
+    c2630 = session.chunk_map.get(0x2630)
+    if c2630 is not None and len(c2630.raw) >= 13:
+        fver = struct.unpack_from("<H", c2630.raw, 1)[0]
+        fcnt = struct.unpack_from("<I", c2630.raw, 9)[0]
+        old_fades, f_end = walk_sequential_zchunks(c2630.raw, 13, fcnt, expected_tag=0x262F)
+        f_tail = c2630.raw[f_end:]
+    else:
+        fver, old_fades, f_tail = 1, [], b""
+
+    next_idx = len(old_fades)
+    new_fade_chunks: list[bytes] = []
+    lane_adds: dict[int, list[tuple[int, int]]] = {}
+    lane_cache: dict[str, tuple[Any, set[int]]] = {}
+    results: list[dict[str, Any]] = []
+    for req in fades:
+        tname = req.track_name
+        cached = lane_cache.get(tname)
+        if cached is None:
+            cached = _resolve_audio_track_lanes(session, tname)
+            lane_cache[tname] = cached
+        trk, target_lanes = cached
+        new_fade_chunks.append(serialize_fade_262f(
+            req.fade_type, req.total_samples,
+            pre_samples=req.pre_samples, shape=req.shape, crossfade_link=req.crossfade_link,
+        ))
+        f_idx = next_idx
+        next_idx += 1
+        for lane_i in target_lanes:
+            lane_adds.setdefault(lane_i, []).append((f_idx, req.start_sample))
+        results.append({
+            "action": "add_fade", "track_name": trk.name, "fade_type": req.fade_type,
+            "fade_index": f_idx, "start_sample": req.start_sample, "total_samples": req.total_samples,
+        })
+
+    all_fades = [*old_fades, *new_fade_chunks]
+    new_2630 = build_zchunk(0x2630, struct.pack("<I", len(all_fades)) + b"".join(all_fades) + f_tail, version=fver)
+    lver, lcnt = struct.unpack_from("<H", c1054.raw, 1)[0], struct.unpack_from("<I", c1054.raw, 9)[0]
+    old_lanes, l_end = walk_sequential_zchunks(c1054.raw, 13, lcnt, expected_tag=0x1052)
+    new_lanes = [
+        _insert_fades_into_lane_1052(ln, lane_adds[i]) if i in lane_adds else ln
+        for i, ln in enumerate(old_lanes)
+    ]
+    new_1054 = build_zchunk(0x1054, struct.pack("<I", len(new_lanes)) + b"".join(new_lanes) + c1054.raw[l_end:], version=lver)
+    old_dec = bytes(ptx_buf.data)
+    template_idx = parse_index_0002(old_dec)
+    replacements: dict[int, bytes] = {0x1054: new_1054}
+    insertions: tuple[tuple[int, bytes, tuple[int, ...]], ...] = ()
+    if 0x2630 in session.chunk_map:
+        replacements[0x2630] = new_2630
+    else:
+        insertions = ((0x2630, new_2630, (0x2504, 0x262A)),)
+    out = assemble_top_chunks(old_dec, replacements, insertions=insertions)
+    if template_idx is not None:
+        apply_rebuilt_index_0002(out, template_idx, old_dec)
+    ptx_buf.replace_data(out)
+    return results
 
 
 def patch_add_fade_on_buffer(
@@ -327,43 +407,13 @@ def patch_add_fade_on_buffer(
     crossfade_link: str = "equal_power",
 ) -> dict[str, Any]:
     """Append a fade-in, fade-out, or crossfade to ``0x2630`` and place it in ``0x1054`` in-place on *ptx_buf*."""
-    session = ptx_buf.session
-    trk, target_lanes = _resolve_audio_track_lanes(session, track_name)
-    c1054 = session.chunk_map.get(0x1054)
-    if c1054 is None or len(c1054.raw) < 13:
-        raise PtxCorruptFileError("Missing or truncated 0x1054 timeline lanes chunk in .ptx")
-    fade_chunk = serialize_fade_262f(
-        fade_type, total_samples, pre_samples=pre_samples, shape=shape, crossfade_link=crossfade_link,
+    from .writer_specs import OfflineFadeRequest
+
+    req = OfflineFadeRequest(
+        track_name=track_name, fade_type=fade_type, start_sample=start_sample,
+        total_samples=total_samples, pre_samples=pre_samples, shape=shape, crossfade_link=crossfade_link,
     )
-    c2630 = session.chunk_map.get(0x2630)
-    if c2630 is not None and len(c2630.raw) >= 13:
-        fver, fcnt = struct.unpack_from("<H", c2630.raw, 1)[0], struct.unpack_from("<I", c2630.raw, 9)[0]
-        old_fades, f_end = walk_sequential_zchunks(c2630.raw, 13, fcnt, expected_tag=0x262F)
-        fade_idx = len(old_fades)
-        new_2630 = build_zchunk(0x2630, struct.pack("<I", fade_idx + 1) + b"".join([*old_fades, fade_chunk]) + c2630.raw[f_end:], version=fver)
-    else:
-        fade_idx = 0
-        new_2630 = build_zchunk(0x2630, struct.pack("<I", 1) + fade_chunk, version=1)
-    lver, lcnt = struct.unpack_from("<H", c1054.raw, 1)[0], struct.unpack_from("<I", c1054.raw, 9)[0]
-    old_lanes, l_end = walk_sequential_zchunks(c1054.raw, 13, lcnt, expected_tag=0x1052)
-    new_lanes = [_insert_fade_into_lane_1052(ln, fade_idx, start_sample) if i in target_lanes else ln for i, ln in enumerate(old_lanes)]
-    new_1054 = build_zchunk(0x1054, struct.pack("<I", len(new_lanes)) + b"".join(new_lanes) + c1054.raw[l_end:], version=lver)
-    old_dec = bytes(ptx_buf.data)
-    template_idx = parse_index_0002(old_dec)
-    replacements = {0x1054: new_1054}
-    insertions: tuple[tuple[int, bytes, tuple[int, ...]], ...] = ()
-    if 0x2630 in session.chunk_map:
-        replacements[0x2630] = new_2630
-    else:
-        insertions = ((0x2630, new_2630, (0x2504, 0x262A)),)
-    out = assemble_top_chunks(old_dec, replacements, insertions=insertions)
-    if template_idx is not None:
-        apply_rebuilt_index_0002(out, template_idx, old_dec)
-    ptx_buf.replace_data(out)
-    return {
-        "action": "add_fade", "track_name": trk.name, "fade_type": fade_type,
-        "fade_index": fade_idx, "start_sample": start_sample, "total_samples": total_samples,
-    }
+    return patch_add_fades_on_buffer(ptx_buf, (req,))[0]
 
 
 def patch_add_fade(

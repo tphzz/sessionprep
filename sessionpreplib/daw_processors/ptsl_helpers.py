@@ -24,6 +24,14 @@ log = logging.getLogger(__name__)
 VOLUME_AUTOMATION_ENABLED = False
 
 PTSL_COMMAND_ID_FALLBACKS: dict[str, int] = {
+    # Core & Pro Tools 2025.06 subclip / edit additions.
+    "CId_Clear": 23,
+    "CId_SelectTracksByName": 73,
+    "CId_SetTimelineSelection": 81,
+    "CId_SetMainCounterFormat": 100,
+    "CId_GetMainCounterFormat": 102,
+    "CId_SpotClipsByID": 124,
+    "CId_CreateAudioClips": 127,
     # Pro Tools 2025.10 additions.
     "CId_CreateSignalPath": 146,
     "CId_SetTrackMainOutputAssignments": 147,
@@ -305,6 +313,22 @@ def get_selected_track_names(engine) -> list[str]:
             if track.get("track_attributes", {}).get("is_selected") in ("SetExplicitly", "TAState_SetExplicitly")]
 
 
+def deselect_all_tracks(
+    engine,
+    *,
+    batch_job_id: str | None = None,
+    progress: int = 0,
+) -> None:
+    """Clear all track selections in the open Pro Tools session via ``CId_SelectTracksByName``."""
+    run_command(
+        engine,
+        "CId_SelectTracksByName",
+        {"track_names": [], "selection_mode": "SM_Replace"},
+        batch_job_id=batch_job_id,
+        progress=progress,
+    )
+
+
 def get_session_audio_dir(engine) -> str:
     """Return the session's ``Audio Files`` folder path."""
     session_ptx = engine.session_path()
@@ -545,23 +569,126 @@ def create_track(  # pylint: disable=too-many-positional-arguments
 def spot_clips(
     engine, clip_ids: list[str], track_id: str,
     batch_job_id: str | None = None, progress: int = 0,
+    start_sample: int = 0,
 ) -> None:
-    """Spot clips on a track at the session start (sample 0)."""
-    from ptsl import PTSL_pb2 as pt
+    """Spot clips on a track at *start_sample* (default sample 0)."""
     run_command(
-        engine, pt.CommandId.CId_SpotClipsByID,
+        engine, "CId_SpotClipsByID",
         {
             "src_clips": clip_ids,
             "dst_track_id": track_id,
             "dst_location_data": {
                 "location_type": "SLType_Start",
                 "location": {
-                    "location": "0",
+                    "location": str(int(start_sample)),
                     "time_type": "TLType_Samples",
                 },
             },
         },
         batch_job_id=batch_job_id, progress=progress)
+
+
+def create_audio_clips(
+    engine,
+    file_id: str | list[str] | tuple[str, ...],
+    regions: list[tuple[int, int]],
+    *,
+    base_name: str,
+    channels: int,
+    batch_job_id: str | None = None,
+    progress: int = 0,
+) -> list[list[str]]:
+    """Create non-destructive mono/stereo subclips via ``CId_CreateAudioClips`` (PT >= 2025.06)."""
+    if channels not in (1, 2):
+        raise ValueError(f"Unsupported channel count for CId_CreateAudioClips: {channels}")
+    file_ids = [file_id] if isinstance(file_id, str) else [str(f) for f in file_id if f]
+    if not file_ids:
+        raise ValueError("Missing destination file_id for CId_CreateAudioClips")
+    fmt = "SFormat_Stereo" if channels == 2 else "SFormat_Mono"
+    multi_mono = len(file_ids) == channels and channels > 1
+    clip_list = []
+    for idx, (start_smp, end_smp) in enumerate(regions, start=1):
+        clip_info = [
+            {
+                "file_id": file_ids[ch_i] if multi_mono else file_ids[0],
+                "src_start_point": {"position": int(start_smp), "time_type": "BTType_Samples"},
+                "src_end_point": {"position": int(end_smp), "time_type": "BTType_Samples"},
+                "src_channel": {"index": 0 if multi_mono else ch_i},
+            }
+            for ch_i in range(channels)
+        ]
+        clip_list.append({
+            "name": f"{base_name}-{idx:02d}",
+            "channel_format": fmt,
+            "clip_info": clip_info,
+        })
+    resp = run_command(
+        engine, "CId_CreateAudioClips", {"clip_list": clip_list},
+        batch_job_id=batch_job_id, progress=progress,
+    )
+    return [list(item.get("clip_ids") or ()) for item in (resp or {}).get("clip_list", ())]
+
+
+def clear_silent_gaps_fallback(
+    engine,
+    track_name: str,
+    regions: list[tuple[int, int]],
+    total_samples: int,
+    *,
+    batch_job_id: str | None = None,
+    progress: int = 0,
+) -> None:
+    """Fallback for Pro Tools < 2025.06: switch counter to Samples, select track, and Clear gaps."""
+    gaps: list[tuple[int, int]] = []
+    cursor = 0
+    for start_smp, end_smp in regions:
+        if start_smp > cursor:
+            gaps.append((cursor, start_smp))
+        cursor = max(cursor, end_smp)
+    if cursor < total_samples:
+        gaps.append((cursor, total_samples))
+    if not gaps:
+        return
+    prev_setting: str | None = None
+    prev_type: str | None = None
+    try:
+        cur_resp = run_command(engine, "CId_GetMainCounterFormat", {}, batch_job_id=batch_job_id, progress=progress)
+        prev_setting = (cur_resp or {}).get("current_setting")
+        prev_type = (cur_resp or {}).get("current_type")
+    except Exception:
+        prev_setting = None
+        prev_type = None
+    run_command(
+        engine, "CId_SetMainCounterFormat", {"time_scale": "Samples"},
+        batch_job_id=batch_job_id, progress=progress,
+    )
+    try:
+        run_command(
+            engine, "CId_SelectTracksByName",
+            {"track_names": [track_name], "selection_mode": "SM_Replace"},
+            batch_job_id=batch_job_id, progress=progress,
+        )
+        for gap_start, gap_end in gaps:
+            run_command(
+                engine, "CId_SetTimelineSelection",
+                {"in_time": str(int(gap_start)), "out_time": str(int(gap_end))},
+                batch_job_id=batch_job_id, progress=progress,
+            )
+            run_command(engine, "CId_Clear", {}, batch_job_id=batch_job_id, progress=progress)
+    finally:
+        restore_body: dict[str, Any] | None = None
+        if prev_setting and prev_setting not in ("Samples", "TOOptions_Samples"):
+            restore_body = {"time_scale": prev_setting}
+        elif prev_type and prev_type != "TLType_Samples":
+            restore_body = {"location_type": prev_type}
+        if restore_body is not None:
+            try:
+                run_command(
+                    engine, "CId_SetMainCounterFormat", restore_body,
+                    batch_job_id=batch_job_id, progress=progress,
+                )
+            except Exception:
+                pass
 
 
 def colorize_tracks(

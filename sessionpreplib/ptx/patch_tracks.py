@@ -662,3 +662,64 @@ def patch_rename_tracks(ptx_raw: bytes, renames: Mapping[str, str]) -> tuple[byt
     ptx_buf = PtxBuffer.from_encrypted(ptx_raw)
     summary = patch_rename_tracks_on_buffer(ptx_buf, renames)
     return ptx_buf.to_encrypted(), summary
+
+
+def _safe_2015_primary_offset(b15: bytes, fend: int) -> int | None:
+    """Return relative offset of the trailing v21 primary-selected u32 inside *b15*, or ``None`` if unsafe."""
+    if len(b15) < 26:
+        return None
+    ver = struct.unpack_from("<H", b15, 1)[0]
+    if ver < 21:
+        return None
+    primary_rel = len(b15) - 4
+    if primary_rel < fend + 8:
+        return None
+    last_sub_end = fend + 2
+    for tag in (0x2580, 0x2434, 0x2038, 0x203A, 0x203B):
+        for rel, sub in find_subchunk_spans(b15, tag, start=9):
+            last_sub_end = max(last_sub_end, rel + len(sub))
+    if primary_rel < last_sub_end:
+        return None
+    return primary_rel if struct.unpack_from("<I", b15, primary_rel)[0] == 1 else None
+
+
+def patch_deselect_all_tracks_on_buffer(ptx_buf: PtxBuffer) -> int:
+    """Clear per-track selection and primary-focus flags in every ``0x2624`` strip's ``0x2015`` block."""
+    session = ptx_buf.session
+    c2624 = session.chunk_map.get(0x2624)
+    if c2624 is None:
+        return 0
+    buf = ptx_buf.data
+    deselected = 0
+    for strip in iter_mixer_strips(buf, c2624.offset):
+        blk = bytes(buf[strip.offset : strip.end])
+        s15_spans = find_subchunk_spans(blk, 0x2015)
+        if not s15_spans:
+            continue
+        p15, b15 = s15_spans[-1]
+        if len(b15) < 18 or b15[9] != 0x5A:
+            continue
+        f_sz = struct.unpack_from("<I", b15, 12)[0]
+        f_tag = struct.unpack_from("<H", b15, 16)[0]
+        fend = 16 + f_sz
+        if f_tag not in (0x2038, 0x203A, 0x203B) or f_sz < 2 or fend >= len(b15):
+            continue
+        abs15 = strip.offset + p15
+        was_selected = buf[abs15 + fend] != 0
+        primary_rel = _safe_2015_primary_offset(b15, fend)
+        if was_selected:
+            buf[abs15 + fend] = 0
+        if primary_rel is not None:
+            struct.pack_into("<I", buf, abs15 + primary_rel, 0)
+        if was_selected or primary_rel is not None:
+            deselected += 1
+    if deselected:
+        ptx_buf.invalidate()
+    return deselected
+
+
+def patch_deselect_all_tracks(ptx_raw: bytes) -> tuple[bytes, int]:
+    """Deselect all tracks in *ptx_raw* and return ``(patched_bytes, deselected_count)``."""
+    ptx_buf = PtxBuffer.from_encrypted(ptx_raw)
+    count = patch_deselect_all_tracks_on_buffer(ptx_buf)
+    return ptx_buf.to_encrypted(), count

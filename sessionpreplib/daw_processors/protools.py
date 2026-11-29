@@ -13,7 +13,16 @@ from ..models import ParamSpec
 from ..daw_processor import DawProcessor
 from ..models import DawCommand, DawCommandResult, SessionContext, TrackContext
 from ..log import dbg
-from ..ptx import PtxSession, atomic_write_bytes
+from ..ptx import OfflineFadeRequest, PtxSession, atomic_write_bytes
+from ..strip_silence import (
+    STRIP_SCOPE_GROUP_OPT_IN,
+    StripPeakEnvelope,
+    StripSilenceParams,
+    StripSilenceResult,
+    compute_peak_envelopes_parallel,
+    compute_strip_regions_for_file,
+    compute_strip_regions_from_envelope,
+)
 from . import ptsl_helpers as ptslh
 from .protools_ptx import (
     GAIN_MODE_CLIP_AND_FADER,
@@ -24,7 +33,9 @@ from .protools_ptx import (
     is_valid_ptx_file,
     ptx_config_params,
     resolve_protools_track_staging,
+    resolve_protools_track_strip,
     run_post_close_ptx_enhancement,
+    strip_silence_config_params,
 )
 from .protools_ptx_offline import execute_offline_ptx_creation
 from .protools_ptx_plan import build_protools_creation_plan
@@ -210,7 +221,7 @@ class ProToolsDawProcessor(DawProcessor):
                 "ptsl_hybrid": "Live PTSL + .ptx Hybrid",
             },
         )
-        return [base[0], transfer_mode, *base[1:]] + _ptsl_connection_params() + ptx_config_params()
+        return [base[0], transfer_mode, *base[1:]] + ptx_config_params() + strip_silence_config_params() + _ptsl_connection_params()
 
     def configure(self, config: dict[str, Any]) -> None:
         saved = config.get(f"{self.id}_enabled")
@@ -238,6 +249,8 @@ class ProToolsDawProcessor(DawProcessor):
         self._stage_bus_faders: bool = bool(config.get("protools_stage_bus_faders", True))
         self._pan_law_db: float = float(config.get("protools_pan_law_db", -3.0))
         self._remove_unused_aux_tracks: bool = bool(config.get("protools_remove_unused_aux_tracks", True))
+        self._strip_scope: str = str(config.get("protools_strip_scope", STRIP_SCOPE_GROUP_OPT_IN) or STRIP_SCOPE_GROUP_OPT_IN)
+        self._strip_params: StripSilenceParams = StripSilenceParams.from_mapping(config, prefix="protools_strip_")
         raw_backend = config.get("protools_transfer_backend")
         self._transfer_backend: str = (str(raw_backend).strip().lower() if raw_backend else "offline_ptx")
         self._connection_settings = ProToolsConnectionSettings.from_config(config)
@@ -708,6 +721,7 @@ class ProToolsDawProcessor(DawProcessor):
     def _import_transfer_audio(self, engine, valid_work, batch_job_id, record):
         all_filepaths = list(dict.fromkeys(media.filepath for _, media, _, _ in valid_work))
         clip_id_map: dict[str, list[str]] = {}
+        file_id_map: dict[str, list[str]] = {}
         import_failures: dict[str, str] = {}
         try:
             import_resp = ptslh.batch_import_audio(engine, all_filepaths, batch_job_id=batch_job_id, progress=25)
@@ -717,7 +731,11 @@ class ProToolsDawProcessor(DawProcessor):
                     orig = entry.get("original_input_path", "")
                     dest_list = entry.get("destination_file_list", [])
                     if dest_list and dest_list[0].get("clip_id_list"):
-                        clip_id_map[os.path.normcase(orig)] = list(dest_list[0]["clip_id_list"])
+                        norm = os.path.normcase(orig)
+                        clip_id_map[norm] = list(dest_list[0]["clip_id_list"])
+                        fids = [str(d["file_id"]) for d in dest_list if d.get("file_id")]
+                        if fids:
+                            file_id_map[norm] = fids
                 for fail in import_resp.get("failure_list", []):
                     fail_path = fail.get("file_path") or fail.get("original_input_path", "")
                     import_failures[os.path.normcase(fail_path)] = (
@@ -725,14 +743,121 @@ class ProToolsDawProcessor(DawProcessor):
                     )
         except Exception as exc:
             record("batch_import", error=str(exc))
-            return None, None
-        return clip_id_map, import_failures
+            return None, None, None
+        return clip_id_map, file_id_map, import_failures
+
+    def _compute_live_strip_result(
+        self, session: SessionContext, entry_id: str | None, group_label: str,
+        staging: ProToolsTrackStaging, *, src_sr: int, session_sr: int,
+        envelopes: dict[str, StripPeakEnvelope] | None = None,
+    ) -> StripSilenceResult | None:
+        pt_state = session.daw_state.get(self.id, {})
+        overrides = pt_state.get("strip_overrides")
+        dec = resolve_protools_track_strip(
+            session, entry_id or "", group_label,
+            scope=self._strip_scope, base_params=self._strip_params,
+            strip_overrides=overrides if isinstance(overrides, dict) else None,
+        )
+        if not dec.enabled:
+            return None
+        env = envelopes.get(staging.filepath) if envelopes is not None else None
+        if env is not None:
+            res = compute_strip_regions_from_envelope(env, dec.params, gain_db=staging.clip_gain_db)
+        else:
+            res = compute_strip_regions_for_file(staging.filepath, dec.params, gain_db=staging.clip_gain_db)
+        return _rescale_strip_result(res, src_sr, session_sr)
+
+    def _spot_one_live_track(
+        self, engine, created_name: str, tid: str, track: TrackContext,
+        clip_ids: list[str], file_ids: list[str], strip_res: StripSilenceResult | None,
+        batch_job_id, pct: int, strip_fades: list[OfflineFadeRequest],
+    ) -> None:
+        if strip_res is None:
+            ptslh.spot_clips(engine, clip_ids, tid, batch_job_id=batch_job_id, progress=pct)
+            return
+        if strip_res.all_below_threshold and strip_res.kept_whole_fallback:
+            log.warning("Strip Silence: '%s' is entirely below threshold; keeping whole clip untouched.", created_name)
+        if not strip_res.regions:
+            return
+        whole = (
+            len(strip_res.regions) == 1
+            and strip_res.regions[0].start_sample == 0
+            and strip_res.regions[0].end_sample == strip_res.total_samples
+        )
+        if whole:
+            ptslh.spot_clips(engine, clip_ids, tid, batch_job_id=batch_job_id, progress=pct)
+            return
+        region_pairs = [(r.start_sample, r.end_sample) for r in strip_res.regions]
+        spotted_via_subclips = False
+        if file_ids:
+            try:
+                created_ids = ptslh.create_audio_clips(
+                    engine, file_ids, region_pairs, base_name=created_name,
+                    channels=track.channels, batch_job_id=batch_job_id, progress=pct,
+                )
+                if len(created_ids) == len(strip_res.regions) and all(created_ids):
+                    for sub_ids, reg in zip(created_ids, strip_res.regions):
+                        ptslh.spot_clips(
+                            engine, sub_ids, tid, batch_job_id=batch_job_id,
+                            progress=pct, start_sample=reg.start_sample,
+                        )
+                    spotted_via_subclips = True
+            except Exception as exc:
+                log.info("CreateAudioClips unavailable for %r (%s); falling back to Clear gaps.", created_name, exc)
+        if not spotted_via_subclips:
+            ptslh.spot_clips(engine, clip_ids, tid, batch_job_id=batch_job_id, progress=pct)
+            try:
+                ptslh.clear_silent_gaps_fallback(
+                    engine, created_name, region_pairs, strip_res.total_samples,
+                    batch_job_id=batch_job_id, progress=pct,
+                )
+            except Exception as exc:
+                log.warning("Strip Silence Clear fallback failed for %r (%s); whole clip preserved.", created_name, exc)
+                return
+        for reg in strip_res.regions:
+            if reg.fade_in_samples > 0:
+                strip_fades.append(OfflineFadeRequest(created_name, "in", reg.start_sample, reg.fade_in_samples))
+            if reg.fade_out_samples > 0:
+                strip_fades.append(
+                    OfflineFadeRequest(created_name, "out", reg.end_sample - reg.fade_out_samples, reg.fade_out_samples)
+                )
+
+    def _precompute_live_strip_envelopes(
+        self,
+        session: SessionContext,
+        work_by_folder: dict[str, list[tuple[str, TrackContext, list[str], list[str], ProToolsTrackStaging]]],
+        entry_by_file_name: dict[tuple[str, str], Any],
+    ) -> dict[str, StripPeakEnvelope]:
+        pt_state = session.daw_state.get(self.id, {})
+        strip_overrides = pt_state.get("strip_overrides")
+        strip_paths: list[str] = []
+        for folder_items in work_by_folder.values():
+            for name, track, _cids, _fids, staging in folder_items:
+                man_entry = entry_by_file_name.get((name, track.filename))
+                grp = (man_entry.group if man_entry else None) or track.group or ""
+                dec = resolve_protools_track_strip(
+                    session, man_entry.entry_id if man_entry else "", grp,
+                    scope=self._strip_scope, base_params=self._strip_params,
+                    strip_overrides=strip_overrides if isinstance(strip_overrides, dict) else None,
+                )
+                if dec.enabled and staging.filepath and os.path.isfile(staging.filepath):
+                    strip_paths.append(staging.filepath)
+        return compute_peak_envelopes_parallel(strip_paths, ignore_errors=True) if strip_paths else {}
 
     def _spot_transfer_tracks(
-        self, engine, valid_work, folder_map, clip_id_map, import_failures,
-        group_palette_idx, batch_job_id, progress_cb, record,
+        self, engine, session: SessionContext, valid_work, folder_map, clip_id_map, file_id_map,
+        import_failures, group_palette_idx, batch_job_id, progress_cb, record,
     ):
-        work_by_folder: dict[str, list[tuple[str, TrackContext, list[str], ProToolsTrackStaging]]] = {}
+        entry_by_file_name = {
+            (os.path.splitext(e.daw_track_name)[0], e.output_filename): e
+            for e in session.transfer_manifest
+        }
+        work_by_folder: dict[str, list[tuple[str, TrackContext, list[str], list[str], ProToolsTrackStaging]]] = {}
+        rate_enum, _ = self._get_optimal_session_specs(session)
+        try:
+            session_sr = int(rate_enum.split("_", 1)[1])
+        except (IndexError, ValueError):
+            session_sr = 48000
         for folder_id, staging, name, track in valid_work:
             key = os.path.normcase(staging.filepath)
             clip_ids = clip_id_map.get(key)
@@ -740,28 +865,43 @@ class ProToolsDawProcessor(DawProcessor):
                 record("import_audio", name, error=import_failures.get(
                     key, f"Pro Tools returned no clips for '{staging.filepath}'."))
                 continue
-            work_by_folder.setdefault(folder_id, []).append((name, track, clip_ids, staging))
+            raw_fids = file_id_map.get(key, [])
+            fids = [raw_fids] if isinstance(raw_fids, str) else list(raw_fids)
+            work_by_folder.setdefault(folder_id, []).append((name, track, clip_ids, fids, staging))
 
         total_spot = sum(len(items) for items in work_by_folder.values())
         if total_spot == len(valid_work):
             record("batch_import")
 
+        envelopes = self._precompute_live_strip_envelopes(session, work_by_folder, entry_by_file_name)
+
         color_groups: dict[int, list[str]] = {}
         created_tracks: list[tuple[str, str, ProToolsTrackStaging, TrackContext]] = []
+        strip_fades: list[OfflineFadeRequest] = []
         attempted = 0
         for fid, folder_items in work_by_folder.items():
             folder_name = folder_map[fid]["name"]
-            for name, track, clip_ids, staging in reversed(folder_items):
+            for name, track, clip_ids, file_ids, staging in reversed(folder_items):
                 attempted += 1
                 pct = 30 + int(50 * attempted / total_spot)
                 track_format = "TF_Mono" if track.channels == 1 else "TF_Stereo"
+                man_entry = entry_by_file_name.get((name, track.filename))
+                group_label = (man_entry.group if man_entry else None) or track.group or ""
                 try:
+                    strip_res = self._compute_live_strip_result(
+                        session, man_entry.entry_id if man_entry else None, group_label,
+                        staging, src_sr=track.samplerate or session_sr, session_sr=session_sr,
+                        envelopes=envelopes,
+                    )
                     tid, created_name = ptslh.create_track_with_name(
                         engine, name, track_format,
                         insertion_point_track_name=folder_name, insertion_point_position="TIPoint_First",
                         batch_job_id=batch_job_id, progress=pct,
                     )
-                    ptslh.spot_clips(engine, clip_ids, tid, batch_job_id=batch_job_id, progress=pct)
+                    self._spot_one_live_track(
+                        engine, created_name, tid, track, clip_ids, file_ids, strip_res,
+                        batch_job_id, pct, strip_fades,
+                    )
                     record("spot_clip", created_name)
                     created_tracks.append((created_name, tid, staging, track))
                     if track.group in group_palette_idx:
@@ -770,7 +910,7 @@ class ProToolsDawProcessor(DawProcessor):
                     record("spot_clip", name, error=str(exc))
                 if progress_cb:
                     progress_cb(pct, 100, f"Transferred {len(created_tracks)}/{total_spot} tracks")
-        return color_groups, created_tracks
+        return color_groups, created_tracks, strip_fades
 
     def _apply_transfer_colors_and_faders(self, engine, color_groups, created_tracks, batch_job_id, record) -> None:
         for cidx, names in color_groups.items():
@@ -881,6 +1021,7 @@ class ProToolsDawProcessor(DawProcessor):
     def _apply_post_close_ptx_pass(
         self, engine, session: SessionContext, created_session_path: str, created_tracks,
         close_when_done: bool, progress_cb, record,
+        strip_fades: list[OfflineFadeRequest] | None = None,
     ) -> None:
         if progress_cb:
             progress_cb(96, 100, "Applying Clip Gain, VCA groups, and bus staging...")
@@ -899,6 +1040,7 @@ class ProToolsDawProcessor(DawProcessor):
                 stage_bus_faders=self._stage_bus_faders,
                 pan_law_db=self._pan_law_db,
                 bus_fader_overrides=overrides if isinstance(overrides, dict) else None,
+                fades=strip_fades,
             )
         except Exception as exc:
             record("patch_ptx", session.project_name, error=str(exc))
@@ -920,7 +1062,8 @@ class ProToolsDawProcessor(DawProcessor):
             if info.get("cleared"):
                 record("clear_input", tname, previous_input=info.get("previous_input"))
         for tname, info in meta["clip_gains"].items():
-            record("set_clip_gain", tname, clip_gain_db=info["target_db"])
+            if info.get("clip_count", 1) > 0:
+                record("set_clip_gain", tname, clip_gain_db=info["target_db"])
         for tname, info in (meta.get("slot_a_trims") or {}).items():
             record(
                 "set_slot_a_trim", tname,
@@ -938,6 +1081,7 @@ class ProToolsDawProcessor(DawProcessor):
     def _finalize_transfer_session(
         self, engine, session: SessionContext, created_session_path: str, created_tracks,
         close_when_done: bool, progress_cb, record,
+        strip_fades: list[OfflineFadeRequest] | None = None,
     ) -> None:
         needs_ptx_pass = self._needs_post_close_ptx_pass(created_session_path, created_tracks)
         operation = "close_session" if close_when_done else "save_session"
@@ -947,6 +1091,10 @@ class ProToolsDawProcessor(DawProcessor):
                 progress_cb(98, 100, msg)
             if not ptslh.session_matches_path(engine, created_session_path):
                 raise RuntimeError("Pro Tools switched sessions before SessionPrep could save this project.")
+            try:
+                ptslh.deselect_all_tracks(engine)
+            except Exception as exc:
+                log.debug("Could not deselect all tracks via PTSL before save: %s", exc)
             if close_when_done or needs_ptx_pass:
                 ptslh.close_session(engine, save_on_close=True, delay=self._command_delay)
                 if needs_ptx_pass and ptslh.is_session_open(engine):
@@ -961,6 +1109,7 @@ class ProToolsDawProcessor(DawProcessor):
             if is_valid_ptx_file(created_session_path):
                 self._apply_post_close_ptx_pass(
                     engine, session, created_session_path, created_tracks, close_when_done, progress_cb, record,
+                    strip_fades=strip_fades,
                 )
             elif not close_when_done:
                 try:
@@ -981,6 +1130,7 @@ class ProToolsDawProcessor(DawProcessor):
         batch_job_id: str | None = None
         created_session_path: str | None = None
         created_tracks: list[tuple[str, str, ProToolsTrackStaging, TrackContext]] = []
+        strip_fades: list[OfflineFadeRequest] = []
         try:
             if progress_cb:
                 progress_cb(0, 100, "Connecting to Pro Tools...")
@@ -996,11 +1146,16 @@ class ProToolsDawProcessor(DawProcessor):
             if progress_cb:
                 progress_cb(20, 100, "Importing audio to clip list...")
 
-            clip_id_map, import_failures = self._import_transfer_audio(engine, valid_work, batch_job_id, record)
+            imported = self._import_transfer_audio(engine, valid_work, batch_job_id, record)
+            if len(imported) == 3:
+                clip_id_map, file_id_map, import_failures = imported
+            else:
+                clip_id_map, import_failures = imported
+                file_id_map = {}
             if clip_id_map is None:
                 return
-            color_groups, created_tracks = self._spot_transfer_tracks(
-                engine, valid_work, folder_map, clip_id_map, import_failures,
+            color_groups, created_tracks, strip_fades = self._spot_transfer_tracks(
+                engine, session, valid_work, folder_map, clip_id_map, file_id_map or {}, import_failures,
                 group_palette_idx, batch_job_id, progress_cb, record,
             )
             self._apply_transfer_colors_and_faders(engine, color_groups, created_tracks, batch_job_id, record)
@@ -1021,6 +1176,7 @@ class ProToolsDawProcessor(DawProcessor):
                 if created_session_path:
                     self._finalize_transfer_session(
                         engine, session, created_session_path, created_tracks, close_when_done, progress_cb, record,
+                        strip_fades=strip_fades,
                     )
                 engine.close()
 
@@ -1077,6 +1233,7 @@ class ProToolsDawProcessor(DawProcessor):
             return
         pt_state = session.daw_state.get(self.id, {})
         overrides = pt_state.get("bus_fader_overrides")
+        strip_overrides = pt_state.get("strip_overrides")
         try:
             if progress_cb:
                 progress_cb(5, 100, "Planning offline Pro Tools session...")
@@ -1095,6 +1252,9 @@ class ProToolsDawProcessor(DawProcessor):
                 pan_law_db=self._pan_law_db,
                 remove_unused_aux_tracks=self._remove_unused_aux_tracks,
                 bus_fader_overrides=overrides if isinstance(overrides, dict) else None,
+                strip_scope=self._strip_scope,
+                strip_params=self._strip_params,
+                strip_overrides=strip_overrides if isinstance(strip_overrides, dict) else None,
             )
             for fname, reason in plan.excluded_tracks.items():
                 record("plan_track", fname, error=reason)
@@ -1107,6 +1267,8 @@ class ProToolsDawProcessor(DawProcessor):
                 )
                 return
             output = execute_offline_ptx_creation(plan, self._project_dir, progress_cb=progress_cb)
+            for warn in output.strip_warnings:
+                log.warning(warn)
             self._record_offline_write_results(session, output, record)
         except Exception as exc:
             record("create_session", session.project_name, error=str(exc))
@@ -1167,3 +1329,33 @@ class ProToolsDawProcessor(DawProcessor):
         commands: list[DawCommand],
     ) -> list[DawCommandResult]:
         return []
+
+
+def _rescale_strip_result(
+    res: StripSilenceResult, src_sr: int, dst_sr: int
+) -> StripSilenceResult:
+    """Rescale Strip Silence sample boundaries when *src_sr* differs from Pro Tools session *dst_sr*."""
+    if src_sr <= 0 or dst_sr <= 0 or src_sr == dst_sr:
+        return res
+    from sessionpreplib.strip_silence import StripRegion
+
+    scale = dst_sr / float(src_sr)
+    new_total = max(0, int(round(res.total_samples * scale)))
+    scaled: list[StripRegion] = []
+    prev_end = 0
+    for reg in res.regions:
+        s = max(prev_end, min(new_total, int(round(reg.start_sample * scale))))
+        e = max(s, min(new_total, int(round(reg.end_sample * scale))))
+        if e <= s:
+            continue
+        length = e - s
+        half = length // 2
+        f_in = 0 if (reg.fade_in_samples <= 0 or s == 0) else min(half, max(1, int(round(reg.fade_in_samples * scale))))
+        f_out = 0 if (reg.fade_out_samples <= 0 or e == new_total) else min(half, max(1, int(round(reg.fade_out_samples * scale))))
+        scaled.append(StripRegion(s, e, fade_in_samples=f_in, fade_out_samples=f_out))
+        prev_end = e
+    kept = sum(r.length_samples for r in scaled)
+    ratio = max(0.0, min(1.0, 1.0 - (kept / float(new_total)))) if new_total > 0 else 0.0
+    return StripSilenceResult(
+        tuple(scaled), new_total, kept, ratio, res.all_below_threshold, res.kept_whole_fallback,
+    )

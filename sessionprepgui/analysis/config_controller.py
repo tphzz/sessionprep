@@ -319,7 +319,7 @@ class SessionConfigController(QObject):
             widget.currentIndexChanged.connect(edited)
         elif isinstance(widget, QCheckBox):
             widget.toggled.connect(edited)
-        elif isinstance(widget, (QSpinBox, QDoubleSpinBox)):
+        elif isinstance(widget, (QSpinBox, QDoubleSpinBox)) or hasattr(widget, "valueChanged"):
             widget.valueChanged.connect(edited)
         elif isinstance(widget, QLineEdit):
             widget.textChanged.connect(edited)

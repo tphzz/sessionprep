@@ -24,7 +24,7 @@ from ..analysis.worker import AudioLoadWorker
 from ..helpers import fmt_time
 from ..shell import MainWindowShell
 from ..state import WorkspaceState
-from ..tracks.table_widgets import TrackCol, _PHASE_ANALYSIS, _PHASE_TOPOLOGY, _TAB_FILE
+from ..tracks.table_widgets import TrackCol, _PHASE_ANALYSIS, _PHASE_SETUP, _PHASE_TOPOLOGY, _TAB_FILE
 from ..waveform.compute import WaveformLoadWorker
 from ..waveform.peakcache import peak_source_key
 from .report import visualizable_issues
@@ -79,6 +79,7 @@ class TrackDetailController(QObject):
         repair_preview: RepairPreview | None = None,
         topology_ctrl: TopologyController | None = None,
         on_find_table_row: Callable[[str], int] | None = None,
+        on_phase3_toggle_play: Callable[[], None] | None = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
@@ -95,6 +96,7 @@ class TrackDetailController(QObject):
         self._repair_preview = repair_preview
         self._topology_ctrl = topology_ctrl
         self._on_find_table_row = on_find_table_row
+        self._on_phase3_toggle_play = on_phase3_toggle_play
 
         # Owned workers & generation state
         self.wf_worker: Any = None
@@ -753,6 +755,9 @@ class TrackDetailController(QObject):
 
     @Slot()
     def toggle_play(self) -> None:
+        if self._shell.current_phase() == _PHASE_SETUP and self._on_phase3_toggle_play is not None:
+            self._on_phase3_toggle_play()
+            return
         preview = self._repair_preview
         if self._playback.is_playing or (preview and preview.pending_play is not None):
             if preview:
@@ -811,7 +816,10 @@ class TrackDetailController(QObject):
 
     @Slot(int)
     def on_cursor_updated(self, sample_pos: int) -> None:
-        if self._shell.current_phase() == _PHASE_TOPOLOGY and self._topology_ctrl is not None:
+        phase = self._shell.current_phase()
+        if phase == _PHASE_SETUP:
+            return
+        if phase == _PHASE_TOPOLOGY and self._topology_ctrl is not None:
             self._topology_ctrl.page.wf_panel.waveform.set_cursor(sample_pos)
             self._topology_ctrl.update_time_label(sample_pos)
             return
@@ -820,7 +828,10 @@ class TrackDetailController(QObject):
 
     @Slot()
     def on_playback_finished(self) -> None:
-        if self._shell.current_phase() == _PHASE_TOPOLOGY and self._topology_ctrl is not None:
+        phase = self._shell.current_phase()
+        if phase == _PHASE_SETUP:
+            return
+        if phase == _PHASE_TOPOLOGY and self._topology_ctrl is not None:
             self._topology_ctrl.stop_preview()
             return
         self._wf_panel.stop_btn.setEnabled(False)

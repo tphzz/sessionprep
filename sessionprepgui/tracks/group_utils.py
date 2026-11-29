@@ -6,6 +6,8 @@ from typing import Any
 
 from PySide6.QtGui import QColor, QIcon, QPixmap
 
+from sessionpreplib.strip_silence import default_group_strip_silence
+
 from ..state import WorkspaceState
 from ..theme import PT_DEFAULT_COLORS, argb_to_qcolor as _argb_to_qcolor, normalize_color_name
 
@@ -82,10 +84,16 @@ def normalize_session_groups(
         name = str(group.get("name", "")).strip()
         if not name:
             continue
+        strip_on = (
+            bool(group["strip_silence"])
+            if "strip_silence" in group
+            else default_group_strip_silence(name, is_new_group=False)
+        )
         normalized.append({
             "name": name,
             "color": normalize_color_name(group.get("color", ""), colors),
             "gain_linked": bool(group.get("gain_linked", False)),
+            "strip_silence": strip_on,
             "daw_target": group.get("daw_target", ""),
             "match_method": group.get("match_method", "contains"),
             "match_pattern": group.get("match_pattern", ""),

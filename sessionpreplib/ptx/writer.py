@@ -29,6 +29,7 @@ from .writer_blueprints import resolve_track_format_codes
 from .writer_chunks import serialize_directory_tree_103a
 from .writer_index import apply_rebuilt_index_0002
 from .writer_media_mutations import (
+    AudioFileWriteSpec,
     ClipWriteSpec,
     MediaSurvivalPlan,
     MidiSurvivalPlan,
@@ -149,9 +150,88 @@ def _resolve_parent_uuid(
     return None
 
 
+def _channel_suffixes(channels: int) -> tuple[str, ...]:
+    if channels == 1:
+        return ("",)
+    if channels == 2:
+        return (".L", ".R")
+    return tuple(f".Ch{k + 1}" for k in range(channels))
+
+
+def _emit_track_clips(
+    req: OfflineAudioTrackRequest,
+    resolved_ch: int,
+    audio_files: Sequence[AudioFileWriteSpec],
+    clips: list[ClipWriteSpec],
+    *,
+    base_audio_file_index: int,
+    base_clip_index: int,
+) -> tuple[tuple[int, ...], tuple[tuple[tuple[int, int, int, int, bool, bool, bool], ...], ...], int, bool, bool, bool, int]:
+    req_clips = req.resolved_clips()
+    if not req_clips:
+        return (), (), req.start_sample, False, False, False, 0xFFFE
+    suffixes = _channel_suffixes(resolved_ch)
+    if len(req_clips) == 1:
+        c0 = req_clips[0]
+        af0 = audio_files[c0.audio_file_index]
+        is_whole = c0.source_start_sample == 0 and c0.length_samples == af0.length_samples
+        if is_whole or not req.clips:
+            target_af = base_audio_file_index + c0.audio_file_index
+            c_list: list[int] = []
+            for ch_i, suf in enumerate(suffixes):
+                c_list.append(base_clip_index + len(clips))
+                clips.append(_make_clip_spec(
+                    f"{c0.clip_base_name}{suf}", c0.length_samples, target_af, ch_i,
+                    start_sample=c0.source_start_sample, sync_point_samples=c0.sync_point_samples,
+                    orig_timestamp=c0.orig_timestamp, user_timestamp=c0.user_timestamp,
+                ))
+            return (
+                tuple(c_list), (), c0.timeline_start_sample, c0.is_muted,
+                bool(c0.is_time_locked or c0.is_edit_locked), c0.is_edit_locked, c0.color_index,
+            )
+
+    # Multi-subclip or trimmed subclip: emit unplaced whole-file parent clips per referenced audio file,
+    # then emit each child subclip and place it on each channel lane (matching Pro Tools Strip Silence layout).
+    parent_emitted: set[int] = set()
+    distinct_afs = {c.audio_file_index for c in req_clips}
+    parent_base = req.parent_clip_base_name.strip() or req.track_name
+    per_ch_placements: list[list[tuple[int, int, int, int, bool, bool, bool]]] = [[] for _ in range(resolved_ch)]
+    for clip in req_clips:
+        af = audio_files[clip.audio_file_index]
+        target_af = base_audio_file_index + clip.audio_file_index
+        if clip.audio_file_index not in parent_emitted:
+            parent_emitted.add(clip.audio_file_index)
+            p_name = parent_base if len(distinct_afs) == 1 else f"{parent_base}_{clip.audio_file_index}"
+            for ch_i, suf in enumerate(suffixes):
+                clips.append(_make_clip_spec(
+                    f"{p_name}{suf}", af.length_samples, target_af, ch_i,
+                    start_sample=0, sync_point_samples=0,
+                    orig_timestamp=clip.orig_timestamp, user_timestamp=clip.user_timestamp,
+                ))
+        tlock = bool(clip.is_time_locked or clip.is_edit_locked)
+        for ch_i, suf in enumerate(suffixes):
+            c_idx = base_clip_index + len(clips)
+            clips.append(_make_clip_spec(
+                f"{clip.clip_base_name}{suf}", clip.length_samples, target_af, ch_i,
+                start_sample=clip.source_start_sample, sync_point_samples=clip.sync_point_samples,
+                orig_timestamp=clip.orig_timestamp, user_timestamp=clip.user_timestamp,
+            ))
+            per_ch_placements[ch_i].append(
+                (c_idx, clip.timeline_start_sample, 3, clip.color_index, clip.is_muted, tlock, clip.is_edit_locked)
+            )
+    lane_placements = tuple(tuple(entries) for entries in per_ch_placements)
+    first_clip_ids = tuple(entries[0][0] for entries in lane_placements)
+    c0 = req_clips[0]
+    return (
+        first_clip_ids, lane_placements, c0.timeline_start_sample, c0.is_muted,
+        bool(c0.is_time_locked or c0.is_edit_locked), c0.is_edit_locked, c0.color_index,
+    )
+
+
 def _prepare_clips_and_specs(
     session: PtxSession,
     requests: Sequence[OfflineAudioTrackRequest],
+    audio_files: Sequence[AudioFileWriteSpec],
     folder_uuid_by_name_lc: Mapping[str, bytes],
     *,
     base_audio_file_index: int = 0,
@@ -167,29 +247,10 @@ def _prepare_clips_and_specs(
         out_bus = resolve_output_bus(session, req.output_bus_name) if req.output_bus_name else None
         lane_indices = tuple(range(next_lane, next_lane + resolved_ch))
         next_lane += resolved_ch
-        clip = req.resolved_clip()
-        if clip is None:
-            clip_indices: tuple[int, ...] = ()
-            tl_start, c_muted, c_tlock, c_elock, c_color = req.start_sample, False, False, False, 0xFFFE
-        else:
-            target_af_idx = base_audio_file_index + clip.audio_file_index
-            suffixes = ("",) if resolved_ch == 1 else ((".L", ".R") if resolved_ch == 2 else tuple(f".Ch{k + 1}" for k in range(resolved_ch)))
-            c_list: list[int] = []
-            for ch_i, suf in enumerate(suffixes):
-                c_list.append(base_clip_index + len(clips))
-                clips.append(_make_clip_spec(
-                    f"{clip.clip_base_name}{suf}", clip.length_samples, target_af_idx, ch_i,
-                    start_sample=clip.source_start_sample, sync_point_samples=clip.sync_point_samples,
-                    orig_timestamp=clip.orig_timestamp, user_timestamp=clip.user_timestamp,
-                ))
-            clip_indices = tuple(c_list)
-            tl_start, c_muted, c_tlock, c_elock, c_color = (
-                clip.timeline_start_sample,
-                clip.is_muted,
-                bool(clip.is_time_locked or clip.is_edit_locked),
-                clip.is_edit_locked,
-                clip.color_index,
-            )
+        clip_indices, lane_placements, tl_start, c_muted, c_tlock, c_elock, c_color = _emit_track_clips(
+            req, resolved_ch, audio_files, clips,
+            base_audio_file_index=base_audio_file_index, base_clip_index=base_clip_index,
+        )
         parent_uid = _resolve_parent_uuid(req.parent_folder_uuid_hex, req.parent_folder_name, folder_uuid_by_name_lc)
         specs.append(NewAudioTrackSpec(
             track_name=req.track_name, track_uuid16=generate_ptx_uuid(),
@@ -198,7 +259,8 @@ def _prepare_clips_and_specs(
             color_index=req.color_index, clip_indices=clip_indices,
             lane_indices=lane_indices, playlist_index=base_playlist_index + req_offset,
             start_sample=tl_start, track_format=req.track_format,
-            clip_muted=c_muted, clip_time_locked=c_tlock, clip_edit_locked=c_elock, clip_color_index=c_color,
+            clip_muted=c_muted, clip_time_locked=c_tlock, clip_edit_locked=c_elock,
+            clip_color_index=c_color, lane_placements=lane_placements,
         ))
     return tuple(specs), tuple(clips)
 
@@ -427,6 +489,7 @@ def _apply_post_patches_on_buffer(
     has_work = bool(
         request.clip_gains_db or request.slot_a_trims_db or request.track_volumes_db
         or request.track_states or request.markers or request.fades or request.group_requests
+        or request.deselect_all_tracks
     )
     if not has_work:
         summary = empty_patch_summary()
@@ -434,7 +497,7 @@ def _apply_post_patches_on_buffer(
         return ptx_buf, summary
     builder = PtxPatchBuilder.from_buffer(ptx_buf)
     if request.clip_gains_db:
-        builder.set_clip_gains(request.clip_gains_db)
+        builder.set_clip_gains(request.clip_gains_db, skip_empty_tracks=True)
     if request.slot_a_trims_db:
         builder.set_slot_a_trim_gains(
             request.slot_a_trims_db,
@@ -446,11 +509,8 @@ def _apply_post_patches_on_buffer(
         builder.set_track_volumes(request.track_volumes_db)
     if request.track_states:
         builder.set_track_states(request.track_states)
-    for f in request.fades:
-        builder.add_fade(
-            f.track_name, f.fade_type, f.start_sample, f.total_samples,
-            pre_samples=f.pre_samples, shape=f.shape, crossfade_link=f.crossfade_link,
-        )
+    if request.fades:
+        builder.add_fades(request.fades)
     for m in request.markers:
         builder.add_marker(
             m.name, m.start_pos,
@@ -462,6 +522,8 @@ def _apply_post_patches_on_buffer(
             group_enables=m.group_enables, window_configuration=m.window_configuration,
         )
     _queue_group_requests(builder, request.group_requests)
+    if request.deselect_all_tracks:
+        builder.deselect_all_tracks()
     out_buf, summary = builder.build_buffer(validate=False)
     summary["session_settings"].update(session_settings_summary)
     return out_buf, summary
@@ -564,7 +626,7 @@ def build_offline_ptx_bytes(
     base_af_count = _chunk_u32_count(by_tag[0x1004], "0x1004") if 0x1004 in by_tag else 0
     base_clip_count = _chunk_u32_count(by_tag[0x262A], "0x262A") if 0x262A in by_tag else 0
     audio_specs, clips = _prepare_clips_and_specs(
-        session, request.tracks, folder_uuid_by_name_lc,
+        session, request.tracks, request.audio_files, folder_uuid_by_name_lc,
         base_audio_file_index=base_af_count, base_clip_index=base_clip_count,
         base_lane_index=len(survival.lanes), base_playlist_index=len(survival.playlists),
     )

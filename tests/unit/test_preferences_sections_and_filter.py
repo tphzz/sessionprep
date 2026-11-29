@@ -75,6 +75,7 @@ def test_protools_ptsl_drawer_auto_collapses_in_offline_and_expands_in_hybrid(qa
             "Transfer & Templates",
             "Gain Staging & Bus Calibration",
             "Routing, Groups & Cleanup",
+            "Strip Silence (Subclip Placement)",
             "PTSL Connection Settings",
         ]
 

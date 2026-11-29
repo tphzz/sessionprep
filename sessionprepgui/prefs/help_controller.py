@@ -252,9 +252,18 @@ class SettingsHelpController(QObject):
 
     def _wire_editor(self, page_key: str, spec: Any, editor: QWidget) -> None:
         entry = (page_key, spec, editor)
-        focus_target = editor._line_edit if isinstance(editor, PathPicker) else editor
-        self._editor_to_entry[focus_target] = entry
-        focus_target.installEventFilter(self)
+        if isinstance(editor, PathPicker):
+            focus_targets: tuple[QWidget, ...] = (editor._line_edit,)
+        elif hasattr(editor, "slider") and hasattr(editor, "spin") and isinstance(
+            getattr(editor, "slider", None), QWidget
+        ):
+            focus_targets = (editor.slider, editor.spin)
+        else:
+            focus_targets = (editor,)
+        for target in focus_targets:
+            self._editor_to_entry[target] = entry
+            target.installEventFilter(self)
+            self._watch_row_clicks(target, entry)
 
         row_container = getattr(editor, "_param_row_container", None)
         if isinstance(row_container, QWidget):
@@ -294,7 +303,7 @@ class SettingsHelpController(QObject):
             editor.currentIndexChanged.connect(_refresh)
         elif isinstance(editor, QCheckBox):
             editor.toggled.connect(_refresh)
-        elif isinstance(editor, (QSpinBox, QDoubleSpinBox)):
+        elif isinstance(editor, (QSpinBox, QDoubleSpinBox)) or hasattr(editor, "valueChanged"):
             editor.valueChanged.connect(_refresh)
         elif isinstance(editor, QLineEdit):
             editor.textChanged.connect(_refresh)

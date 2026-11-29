@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import numpy as np
 
 from PySide6.QtCore import Qt, QTimer, Signal
@@ -50,6 +52,8 @@ class WaveformWidget(QWidget):
         self._show_markers: bool = False
         self._governing_peak_sample: int = -1
         self._governing_peak_db: float | None = None
+        # Optional Phase 3 Strip Silence live preview overlay (pure read-only paint)
+        self._strip_overlay: tuple[Any, float, float, float, str, tuple[int, ...]] | None = None
         # Loading / display state
         self._loading: bool = False
         self._display_mode: str = "waveform"
@@ -110,6 +114,7 @@ class WaveformWidget(QWidget):
         self._issues = []
         self._governing_peak_sample = -1
         self._governing_peak_db = None
+        self._strip_overlay = None
         self._rms_window_samples = 0
         self._wf_renderer.set_track_data(
             self._channels,
@@ -430,11 +435,168 @@ class WaveformWidget(QWidget):
         painter.setRenderHint(QPainter.Antialiasing, True)
         x0, draw_w = self._draw_area()
         draw_h = h - self._MARGIN_BOTTOM
+        self._paint_strip_silence_overlay(painter, x0, draw_w, draw_h)
         self._paint_governing_peak(painter, x0, draw_w, draw_h)
         self._paint_playback_cursor(painter, x0, draw_w, draw_h)
         if self._mouse_y >= 0:
             self._paint_mouse_crosshair(painter, w, x0, draw_w, draw_h)
         painter.end()
+
+    def set_strip_silence_overlay(
+        self,
+        result: Any | None,
+        *,
+        threshold_db: float = -60.0,
+        start_pad_ms: float = 25.0,
+        end_pad_ms: float = 100.0,
+        clip_base_name: str = "",
+    ) -> None:
+        """Set or update live Strip Silence overlay without rebuilding the waveform pixmap (<1 ms)."""
+        if result is None:
+            self._strip_overlay = None
+        else:
+            regions = getattr(result, "regions", ())
+            starts = tuple(r.start_sample for r in regions)
+            self._strip_overlay = (
+                result,
+                float(threshold_db),
+                float(start_pad_ms),
+                float(end_pad_ms),
+                str(clip_base_name or ""),
+                starts,
+            )
+        self.update()
+
+    def clear_strip_silence_overlay(self) -> None:
+        if self._strip_overlay is not None:
+            self._strip_overlay = None
+            self.update()
+
+    def _paint_strip_silence_overlay(
+        self, painter: QPainter, x0: int, draw_w: int, draw_h: float
+    ) -> None:
+        if self._strip_overlay is None or self._total_samples <= 0 or draw_w <= 0 or draw_h <= 0:
+            return
+        result, thr_db, start_pad_ms, end_pad_ms, base_name, starts = self._strip_overlay
+        regions = getattr(result, "regions", ())
+        sr = max(1, int(self._samplerate))
+        start_pad_smp = int(round(start_pad_ms * sr / 1000.0))
+        end_pad_smp = int(round(end_pad_ms * sr / 1000.0))
+        dh = int(draw_h)
+
+        painter.save()
+        painter.setClipRect(x0, 0, draw_w, dh)
+        lo, hi = self._visible_strip_slice(regions, starts)
+        self._paint_stripped_gaps(painter, x0, draw_w, dh, regions, lo, hi, sr)
+        self._paint_kept_regions(painter, x0, draw_w, dh, regions, lo, hi, start_pad_smp, end_pad_smp, base_name)
+        self._paint_strip_threshold_lines(painter, x0, draw_w, draw_h, thr_db)
+        painter.restore()
+
+    def _visible_strip_slice(self, regions: Any, starts: tuple[int, ...]) -> tuple[int, int]:
+        from bisect import bisect_left, bisect_right
+
+        n = len(regions)
+        if n == 0:
+            return 0, 0
+        lo = max(0, bisect_right(starts, self._view_start) - 1)
+        if lo < n and regions[lo].end_sample <= self._view_start:
+            lo += 1
+        hi = bisect_left(starts, self._view_end)
+        return lo, hi
+
+    def _paint_stripped_gaps(
+        self, painter: QPainter, x0: int, draw_w: int, dh: int, regions: Any, lo: int, hi: int, sr: int
+    ) -> None:
+        gaps: list[tuple[int, int]] = []
+        cursor = regions[lo - 1].end_sample if lo > 0 else 0
+        for idx in range(lo, hi):
+            reg = regions[idx]
+            if reg.start_sample > cursor:
+                gaps.append((cursor, reg.start_sample))
+            cursor = max(cursor, reg.end_sample)
+        next_start = regions[hi].start_sample if hi < len(regions) else self._total_samples
+        if cursor < next_start:
+            gaps.append((cursor, next_start))
+        veil = QColor(10, 12, 16, 155)
+        painter.setFont(QFont("Consolas", 7))
+        badge_left = x0 + draw_w - 138
+        for gs, ge in gaps:
+            if ge <= self._view_start or gs >= self._view_end:
+                continue
+            gx0 = max(x0, x0 + self._sample_to_x(max(gs, self._view_start), draw_w))
+            gx1 = min(x0 + draw_w, x0 + self._sample_to_x(min(ge, self._view_end), draw_w))
+            gw = gx1 - gx0
+            if gw <= 0:
+                continue
+            painter.fillRect(int(gx0), 0, int(gw), dh, veil)
+            if gw >= 76:
+                dur_s = (ge - gs) / float(sr)
+                label_y = 28 if (gx0 + 84 > badge_left) else 13
+                painter.setPen(QColor(150, 160, 175, 170))
+                painter.drawText(int(gx0 + 5), label_y, f"STRIPPED {dur_s:.1f}s")
+
+    def _paint_kept_regions(
+        self, painter: QPainter, x0: int, draw_w: int, dh: int,
+        regions: Any, lo: int, hi: int, start_pad_smp: int, end_pad_smp: int, base_name: str,
+    ) -> None:
+        keep_fill = QColor(68, 204, 204, 26)
+        keep_border = QPen(QColor(68, 204, 204, 190), 1)
+        start_fill = QColor(85, 165, 255, 45)
+        end_fill = QColor(230, 162, 60, 45)
+        label_pen = QColor(150, 235, 235, 225)
+        painter.setFont(QFont("Consolas", 7, QFont.Bold))
+        fm = painter.fontMetrics()
+        badge_left = x0 + draw_w - 138
+        for idx in range(lo, hi):
+            reg = regions[idx]
+            rx0 = max(x0, x0 + self._sample_to_x(max(reg.start_sample, self._view_start), draw_w))
+            rx1 = min(x0 + draw_w, x0 + self._sample_to_x(min(reg.end_sample, self._view_end), draw_w))
+            rw = rx1 - rx0
+            if rw <= 0:
+                continue
+            painter.fillRect(int(rx0), 0, int(rw), dh, keep_fill)
+            if start_pad_smp > 0 and reg.start_sample > 0:
+                px1 = min(rx1, x0 + self._sample_to_x(min(reg.start_sample + start_pad_smp, reg.end_sample), draw_w))
+                if px1 > rx0:
+                    painter.fillRect(int(rx0), 0, int(px1 - rx0), dh, start_fill)
+            if end_pad_smp > 0 and reg.end_sample < self._total_samples:
+                px0 = max(rx0, x0 + self._sample_to_x(max(reg.end_sample - end_pad_smp, reg.start_sample), draw_w))
+                if rx1 > px0:
+                    painter.fillRect(int(px0), 0, int(rx1 - px0), dh, end_fill)
+            painter.setPen(keep_border)
+            painter.drawRect(int(rx0), 0, max(1, int(rw) - 1), dh - 1)
+            if rw >= 42 and base_name:
+                lbl = f"{base_name}-{idx + 1:02d}"
+                elided = fm.elidedText(lbl, Qt.TextElideMode.ElideMiddle, max(0, int(rw) - 8))
+                text_w = fm.horizontalAdvance(elided)
+                label_y = 28 if (rx0 + 4 + text_w > badge_left) else 12
+                painter.setPen(label_pen)
+                painter.drawText(int(rx0 + 4), label_y, elided)
+
+    def _paint_strip_threshold_lines(
+        self, painter: QPainter, x0: int, draw_w: int, draw_h: float, thr_db: float
+    ) -> None:
+        if self._display_mode == "spectrogram" or self._num_channels <= 0:
+            return
+        thr_lin = float(10.0 ** (thr_db / 20.0))
+        lane_h = draw_h / self._num_channels
+        pen = QPen(QColor(230, 162, 60, 175), 1, Qt.DashLine)
+        painter.setPen(pen)
+        for ch in range(self._num_channels):
+            mid_y = ch * lane_h + lane_h / 2.0
+            dy = thr_lin * (lane_h / 2.0) * 0.85 * self._vscale
+            y_hi = max(ch * lane_h + 1, min((ch + 1) * lane_h - 1, mid_y - dy))
+            y_lo = max(ch * lane_h + 1, min((ch + 1) * lane_h - 1, mid_y + dy))
+            painter.drawLine(x0, int(round(y_hi)), x0 + draw_w, int(round(y_hi)))
+            painter.drawLine(x0, int(round(y_lo)), x0 + draw_w, int(round(y_lo)))
+        lbl = f"\u00b1Threshold: {thr_db:.1f} dB"
+        painter.setFont(QFont("Consolas", 7))
+        fm = painter.fontMetrics()
+        tw = fm.horizontalAdvance(lbl) + 8
+        rx = x0 + draw_w - tw - 6
+        painter.fillRect(int(rx), 4, int(tw), 14, QColor(30, 24, 14, 210))
+        painter.setPen(QColor(240, 192, 96, 235))
+        painter.drawText(int(rx + 4), 14, lbl)
 
     def _paint_governing_peak(self, painter: QPainter, x0: int, draw_w: int, draw_h: float) -> None:
         if self._total_samples <= 0 or self._governing_peak_sample < 0:

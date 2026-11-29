@@ -411,7 +411,7 @@ class PreferencesDialog(QDialog):
                 lambda *_: self._update_dirty_indicators())
         elif isinstance(widget, QCheckBox):
             widget.toggled.connect(lambda *_: self._update_dirty_indicators())
-        elif isinstance(widget, (QSpinBox, QDoubleSpinBox)):
+        elif isinstance(widget, (QSpinBox, QDoubleSpinBox)) or hasattr(widget, "valueChanged"):
             widget.valueChanged.connect(
                 lambda *_: self._update_dirty_indicators())
         elif isinstance(widget, QLineEdit):

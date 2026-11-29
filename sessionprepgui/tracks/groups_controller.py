@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
 )
 
 from sessionpreplib.gain_staging import apply_group_gains
+from sessionpreplib.strip_silence import default_group_strip_silence
 
 from ..settings import build_defaults
 from ..shell import MainWindowShell
@@ -185,10 +186,18 @@ class GroupsController(QObject):
         daw_target: str = "",
         match_method: str = "contains",
         match_pattern: str = "",
+        *,
+        strip_silence: bool | None = None,
     ) -> None:
         table = self.page.table
         name_item = QTableWidgetItem(name)
         name_item.setData(Qt.ItemDataRole.UserRole, name)
+        eff_strip = (
+            default_group_strip_silence(name, is_new_group=False)
+            if strip_silence is None
+            else bool(strip_silence)
+        )
+        name_item.setData(Qt.ItemDataRole.UserRole + 1, eff_strip)
         table.setItem(row, 0, name_item)
 
         colors = self._state.config.get("colors", PT_DEFAULT_COLORS)
@@ -238,6 +247,7 @@ class GroupsController(QObject):
                 g.get("daw_target", ""),
                 g.get("match_method", "contains"),
                 g.get("match_pattern", ""),
+                strip_silence=g.get("strip_silence"),
             )
         table.blockSignals(False)
         self.refresh_dirty_indicators()
@@ -343,7 +353,11 @@ class GroupsController(QObject):
         table.insertRow(row)
         color_names = self.color_names_from_config()
         default_color = color_names[0] if color_names else ""
-        self._set_tab_row(row, self._unique_group_name(), default_color, False)
+        new_name = self._unique_group_name()
+        self._set_tab_row(
+            row, new_name, default_color, False,
+            strip_silence=default_group_strip_silence(new_name, is_new_group=True),
+        )
         table.scrollToBottom()
         item = table.item(row, 0)
         if item is not None:
@@ -379,6 +393,7 @@ class GroupsController(QObject):
                 entry.get("daw_target", ""),
                 entry.get("match_method", "contains"),
                 entry.get("match_pattern", ""),
+                strip_silence=entry.get("strip_silence"),
             )
         table.blockSignals(False)
         vh.blockSignals(False)
@@ -767,10 +782,17 @@ def _read_groups_table(table: QTableWidget, row_indices: Any) -> list[dict[str, 
         daw_item = table.item(row, 3)
         match_combo: Any = table.cellWidget(row, 4)
         pattern_item = table.item(row, 5)
+        strip_data = name_item.data(Qt.ItemDataRole.UserRole + 1)
+        strip_on = (
+            bool(strip_data)
+            if strip_data is not None
+            else default_group_strip_silence(name, is_new_group=False)
+        )
         groups.append({
             "name": name,
             "color": color,
             "gain_linked": chk.isChecked() if chk else False,
+            "strip_silence": strip_on,
             "daw_target": daw_item.text().strip() if daw_item else "",
             "match_method": match_combo.currentText() if match_combo else "contains",
             "match_pattern": pattern_item.text().strip() if pattern_item else "",

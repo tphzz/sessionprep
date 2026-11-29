@@ -709,6 +709,13 @@ def _validate_daw_state(states: dict) -> None:
                 raise ValueError(f"Invalid bus fader overrides for '{processor_id}'.")
         if "signal_flow" in state and state["signal_flow"] is not None and not isinstance(state["signal_flow"], dict):
             raise ValueError(f"Invalid signal flow cache for '{processor_id}'.")
+        if "strip_overrides" in state:
+            so = state["strip_overrides"]
+            if not isinstance(so, dict) or any(
+                not isinstance(k, str) or not isinstance(v, dict)
+                for k, v in so.items()
+            ):
+                raise ValueError(f"Invalid strip silence overrides for '{processor_id}'.")
 
 
 def _validate_editable_fields(raw: dict) -> None:
@@ -720,6 +727,8 @@ def _validate_editable_fields(raw: dict) -> None:
                 raise ValueError(f"Invalid session group '{key}': expected text.")
         if "gain_linked" in group and not isinstance(group["gain_linked"], bool):
             raise ValueError("Invalid session group 'gain_linked': expected a boolean.")
+        if "strip_silence" in group and not isinstance(group["strip_silence"], bool):
+            raise ValueError("Invalid session group 'strip_silence': expected a boolean.")
     for pair in raw.get("prepare_errors", []):
         if not isinstance(pair, (list, tuple)) or len(pair) != 2 or not all(isinstance(v, str) for v in pair):
             raise ValueError("Each Prepare error must contain a filename and message.")

@@ -36,6 +36,7 @@ from sessionpreplib.config import (
     migrate_legacy_config,
     validate_structured_config,
 )
+from sessionpreplib.strip_silence import default_group_strip_silence
 from .theme import PT_DEFAULT_COLORS
 
 log = logging.getLogger(__name__)
@@ -258,6 +259,25 @@ _DEFAULT_GROUPS: list[dict[str, Any]] = [
         "match_pattern": "fx,sfx,effect",
     },
 ]
+for _grp in _DEFAULT_GROUPS:
+    _grp["strip_silence"] = default_group_strip_silence(str(_grp["name"]), is_new_group=False)
+
+
+def normalize_group_entries(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Backfill missing ``strip_silence`` flags on legacy group entries conservatively."""
+    normalized: list[dict[str, Any]] = []
+    for raw in entries:
+        if not isinstance(raw, dict):
+            continue
+        item = copy.deepcopy(raw)
+        if "strip_silence" not in item:
+            item["strip_silence"] = default_group_strip_silence(
+                str(item.get("name", "")), is_new_group=False
+            )
+        else:
+            item["strip_silence"] = bool(item["strip_silence"])
+        normalized.append(item)
+    return normalized
 
 
 def _build_default_config_preset() -> dict[str, Any]:
@@ -476,9 +496,13 @@ def _merge_structured(
             dp = default_presets[preset_name]
             _merge_config_preset(dp, migrated_preset)
 
-    # -- group_presets: replace wholesale per preset --
+    # -- group_presets: replace wholesale per preset, backfilling missing strip_silence --
     if "group_presets" in overrides and isinstance(overrides["group_presets"], dict):
-        merged["group_presets"] = copy.deepcopy(overrides["group_presets"])
+        merged["group_presets"] = {
+            pname: normalize_group_entries(plist)
+            for pname, plist in overrides["group_presets"].items()
+            if isinstance(plist, list)
+        }
 
     return merged
 

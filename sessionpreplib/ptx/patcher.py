@@ -177,12 +177,18 @@ def _build_2637_chunk(records: list[bytearray], version: int = 1, trailer: bytes
 def patch_clip_gains_on_buffer(
     ptx_buf: PtxBuffer,
     track_clip_gains_db: Mapping[str, float],
+    *,
+    skip_empty_tracks: bool = False,
 ) -> dict[str, dict[str, Any]]:
     """Patch static Clip Gain (``-144.0`` to ``+36.0 dB``) in-place on a decrypted ``PtxBuffer``."""
     if not track_clip_gains_db:
         raise PtxValidationError("track_clip_gains_db must be a non-empty {track_name: db} dict")
     session = ptx_buf.session
-    clip_targets, summary = _resolve_clip_gain_targets(session, track_clip_gains_db)
+    clip_targets, summary = _resolve_clip_gain_targets(
+        session, track_clip_gains_db, skip_empty_tracks=skip_empty_tracks
+    )
+    if not clip_targets:
+        return summary
     c262a = session.chunk_map.get(0x262A)
     if c262a is None:
         raise PtxCorruptFileError("Missing 0x262a clips chunk in .ptx")
@@ -225,7 +231,10 @@ def patch_clip_gains(
 
 
 def _resolve_clip_gain_targets(
-    session: PtxSession, track_clip_gains_db: Mapping[str, float]
+    session: PtxSession,
+    track_clip_gains_db: Mapping[str, float],
+    *,
+    skip_empty_tracks: bool = False,
 ) -> tuple[dict[int, tuple[list[str], float]], dict[str, dict[str, Any]]]:
     clip_targets: dict[int, tuple[list[str], float]] = {}
     summary: dict[str, dict[str, Any]] = {}
@@ -237,6 +246,9 @@ def _resolve_clip_gain_targets(
         clamped = max(-144.0, min(36.0, val_db))
         indices = sorted({pl.clip_index for pl in trk.clips})
         if not indices:
+            if skip_empty_tracks:
+                summary[trk.name] = {"target_db": round(clamped, 2), "clamped": clamped != val_db, "clip_count": 0}
+                continue
             raise PtxValidationError(f"Track {trk.name!r} has no placed clips to patch")
         for ci in indices:
             existing = clip_targets.get(ci)

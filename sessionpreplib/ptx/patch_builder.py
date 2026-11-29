@@ -20,6 +20,7 @@ from .models import (
 )
 from .patch_clips import (
     patch_add_fade_on_buffer,
+    patch_add_fades_on_buffer,
     patch_clip_attributes_on_buffer,
     patch_rename_clips_on_buffer,
 )
@@ -29,6 +30,7 @@ from .patch_session import (
     patch_session_settings_on_buffer,
 )
 from .patch_tracks import (
+    patch_deselect_all_tracks_on_buffer,
     patch_rename_tracks_on_buffer,
     patch_track_states_on_buffer,
 )
@@ -61,6 +63,7 @@ def empty_patch_summary() -> dict[str, Any]:
         "clip_attributes": [],
         "fades": [],
         "markers": [],
+        "deselected_tracks": 0,
     }
 
 
@@ -128,13 +131,18 @@ class PtxPatchBuilder:
         self._steps.append(_step)
         return self
 
-    def set_clip_gains(self, track_clip_gains_db: Mapping[str, float]) -> PtxPatchBuilder:
+    def set_clip_gains(
+        self, track_clip_gains_db: Mapping[str, float], *, skip_empty_tracks: bool = False
+    ) -> PtxPatchBuilder:
         gains = dict(track_clip_gains_db)
         if not gains:
             return self
 
         def _step(ptx_buf: PtxBuffer, summary: dict[str, Any]) -> None:
-            _merge_track_summary(summary["clip_gains"], patch_clip_gains_on_buffer(ptx_buf, gains))
+            _merge_track_summary(
+                summary["clip_gains"],
+                patch_clip_gains_on_buffer(ptx_buf, gains, skip_empty_tracks=skip_empty_tracks),
+            )
 
         self._steps.append(_step)
         return self
@@ -379,6 +387,18 @@ class PtxPatchBuilder:
         self._steps.append(_step)
         return self
 
+    def add_fades(self, fades: Sequence[Any]) -> PtxPatchBuilder:
+        """Queue a batch of fade requests applied in a single O(F) ``0x2630``/``0x1054`` pass."""
+        batch = tuple(fades)
+        if not batch:
+            return self
+
+        def _step(ptx_buf: PtxBuffer, summary: dict[str, Any]) -> None:
+            summary["fades"].extend(patch_add_fades_on_buffer(ptx_buf, batch))
+
+        self._steps.append(_step)
+        return self
+
     def add_marker(
         self,
         name: str,
@@ -417,6 +437,13 @@ class PtxPatchBuilder:
     def delete_marker(self, number: int) -> PtxPatchBuilder:
         def _step(ptx_buf: PtxBuffer, summary: dict[str, Any]) -> None:
             summary["markers"].append(patch_delete_marker_on_buffer(ptx_buf, number))
+
+        self._steps.append(_step)
+        return self
+
+    def deselect_all_tracks(self) -> PtxPatchBuilder:
+        def _step(ptx_buf: PtxBuffer, summary: dict[str, Any]) -> None:
+            summary["deselected_tracks"] = int(summary.get("deselected_tracks", 0)) + patch_deselect_all_tracks_on_buffer(ptx_buf)
 
         self._steps.append(_step)
         return self

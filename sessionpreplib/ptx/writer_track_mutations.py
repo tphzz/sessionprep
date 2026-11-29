@@ -57,6 +57,7 @@ class NewAudioTrackSpec:
     clip_time_locked: bool = False
     clip_edit_locked: bool = False
     clip_color_index: int = 0xFFFE
+    lane_placements: tuple[tuple[tuple[int, int, int, int, bool, bool, bool], ...], ...] = ()
 
 
 @dataclass(frozen=True)

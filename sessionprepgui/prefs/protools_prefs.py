@@ -75,6 +75,16 @@ PTSL_ONLY_PARAM_KEYS: frozenset[str] = frozenset({
     "protools_template_create_timeout",
 })
 
+STRIP_SILENCE_DEPENDENT_KEYS: frozenset[str] = frozenset({
+    "protools_strip_threshold_db",
+    "protools_strip_min_duration_ms",
+    "protools_strip_start_pad_ms",
+    "protools_strip_end_pad_ms",
+    "protools_strip_micro_fade_ms",
+    "protools_strip_detection_ref",
+    "protools_strip_all_silent_policy",
+})
+
 _PATH_ROLE = int(Qt.ItemDataRole.UserRole) + 1
 _GROUP_ROLE = int(Qt.ItemDataRole.UserRole) + 2
 _EDITABLE_FLAGS = (
@@ -435,6 +445,36 @@ def install_protools_mode_wiring(
     if isinstance(mode_combo, QComboBox):
         mode_combo.currentIndexChanged.connect(lambda _idx: apply_mode())
     apply_mode()
+
+
+def install_protools_strip_silence_wiring(
+    page: QWidget,
+    widgets: list[tuple[str, QWidget]],
+) -> Callable[[], None]:
+    """Bind dynamic scope badge and dependent-row enable state for Strip Silence."""
+    by_key = dict(widgets)
+    scope_combo = by_key.get("protools_strip_scope")
+    dependent = [by_key[k] for k in STRIP_SILENCE_DEPENDENT_KEYS if k in by_key]
+    cards = getattr(page, "_section_cards", {})
+    strip_card = cards.get("Strip Silence (Subclip Placement)")
+
+    def apply_scope() -> None:
+        scope = str(scope_combo.currentData() or "group_opt_in") if isinstance(scope_combo, QComboBox) else "group_opt_in"
+        is_off = scope == "off"
+        for w in dependent:
+            _set_param_row_enabled(w, not is_off)
+        if isinstance(strip_card, SettingsSectionCard):
+            if scope == "off":
+                strip_card.set_badge("Off", tone="muted")
+            elif scope == "all_tracks":
+                strip_card.set_badge("All Tracks", tone="attention")
+            else:
+                strip_card.set_badge("Group Opt-In", tone="info")
+
+    if isinstance(scope_combo, QComboBox):
+        scope_combo.currentIndexChanged.connect(lambda _idx: apply_scope())
+    apply_scope()
+    return apply_scope
 
 
 _NO_CACHE_TOOLTIP_NOTE = (

@@ -71,9 +71,22 @@ class OfflineAudioTrackRequest:
     clip_color_index: int = 0xFFFE
     parent_folder_name: str | None = None
     clip: OfflineClipSpec | None = None
+    clips: tuple[OfflineClipSpec, ...] = ()
+    parent_clip_base_name: str = ""
+
+    def resolved_clips(self) -> tuple[OfflineClipSpec, ...]:
+        """Return all normalized ``OfflineClipSpec`` entries for this track (0, 1, or N)."""
+        if self.clips:
+            if self.clip is not None or self.audio_file_index is not None:
+                raise PtxValidationError(
+                    f"Track {self.track_name!r}: specify clips, clip, or audio_file_index, not multiple"
+                )
+            return tuple(self.clips)
+        single = self.resolved_clip()
+        return (single,) if single is not None else ()
 
     def resolved_clip(self) -> OfflineClipSpec | None:
-        """Return the normalized ``OfflineClipSpec`` when this track carries an audio clip."""
+        """Return the normalized ``OfflineClipSpec`` when this track carries a single audio clip."""
         if self.clip is not None:
             if self.audio_file_index is not None:
                 raise PtxValidationError(
@@ -207,6 +220,7 @@ class OfflinePtxWriteRequest:
     post_roll_samples: int | None = None
     timeline_in_sample: int | None = None
     timeline_out_sample: int | None = None
+    deselect_all_tracks: bool = True
     template_path: Path | None = None
 
     def __post_init__(self) -> None:
@@ -318,6 +332,45 @@ def _validate_parent_ref(
         raise PtxValidationError(f"Track {track_name!r} targets missing, non-folder, or deleted parent folder {parent_name!r}")
 
 
+def _validate_single_clip_spec(
+    request: OfflinePtxWriteRequest,
+    track_name: str,
+    resolved_ch: int,
+    clip: OfflineClipSpec,
+) -> None:
+    if isinstance(clip.timeline_start_sample, bool) or not (0 <= clip.timeline_start_sample <= TICK_MASK_56):
+        raise PtxValidationError(f"Track {track_name!r} start_sample out of range: {clip.timeline_start_sample!r}")
+    if isinstance(clip.color_index, bool) or not (0 <= clip.color_index <= 0xFFFF):
+        raise PtxValidationError(f"Track {track_name!r} clip_color_index out of range: {clip.color_index!r}")
+    if clip.is_edit_locked and clip.is_time_locked is False:
+        raise PtxValidationError(f"Track {track_name!r}: clip is_edit_locked=True requires is_time_locked=True")
+    for lbl, val in (
+        ("clip_start_sample", clip.source_start_sample),
+        ("length_samples", clip.length_samples),
+        ("clip_sync_point_samples", clip.sync_point_samples),
+        ("clip_orig_timestamp", clip.orig_timestamp),
+        ("clip_user_timestamp", clip.user_timestamp),
+    ):
+        if isinstance(val, bool) or not (0 <= val <= 0xFFFF_FFFF_FFFF_FFFF):
+            raise PtxValidationError(f"Track {track_name!r} {lbl} out of u64 range: {val!r}")
+    if isinstance(clip.audio_file_index, bool) or not (0 <= clip.audio_file_index < len(request.audio_files)):
+        raise PtxValidationError(
+            f"Track {track_name!r} audio_file_index {clip.audio_file_index} out of range (0..{len(request.audio_files) - 1})"
+        )
+    af = request.audio_files[clip.audio_file_index]
+    if resolved_ch > af.channels:
+        raise PtxValidationError(
+            f"Track {track_name!r} requires {resolved_ch} channels but audio file {clip.audio_file_index} has {af.channels}"
+        )
+    if clip.length_samples <= 0 or clip.source_start_sample + clip.length_samples > af.length_samples:
+        raise PtxValidationError(
+            f"Track {track_name!r} clip range [{clip.source_start_sample}..{clip.source_start_sample + clip.length_samples}] "
+            f"invalid for audio file length {af.length_samples}"
+        )
+    if not clip.clip_base_name or not clip.clip_base_name.strip():
+        raise PtxValidationError(f"Track {track_name!r} clip_base_name must not be empty")
+
+
 def _validate_audio_track_request(
     session: PtxSession,
     request: OfflinePtxWriteRequest,
@@ -335,39 +388,17 @@ def _validate_audio_track_request(
     _lw, _mw, _ew, resolved_ch = resolve_track_format_codes(req.channels, req.track_format)
     if isinstance(req.color_index, bool) or not (0 <= req.color_index <= 0xFFFF):
         raise PtxValidationError(f"Track {req.track_name!r} color_index out of range: {req.color_index!r}")
-    clip = req.resolved_clip()
-    if clip is not None:
-        if isinstance(clip.timeline_start_sample, bool) or not (0 <= clip.timeline_start_sample <= TICK_MASK_56):
-            raise PtxValidationError(f"Track {req.track_name!r} start_sample out of range: {clip.timeline_start_sample!r}")
-        if isinstance(clip.color_index, bool) or not (0 <= clip.color_index <= 0xFFFF):
-            raise PtxValidationError(f"Track {req.track_name!r} clip_color_index out of range: {clip.color_index!r}")
-        if clip.is_edit_locked and clip.is_time_locked is False:
-            raise PtxValidationError(f"Track {req.track_name!r}: clip is_edit_locked=True requires is_time_locked=True")
-        for lbl, val in (
-            ("clip_start_sample", clip.source_start_sample),
-            ("length_samples", clip.length_samples),
-            ("clip_sync_point_samples", clip.sync_point_samples),
-            ("clip_orig_timestamp", clip.orig_timestamp),
-            ("clip_user_timestamp", clip.user_timestamp),
-        ):
-            if isinstance(val, bool) or not (0 <= val <= 0xFFFF_FFFF_FFFF_FFFF):
-                raise PtxValidationError(f"Track {req.track_name!r} {lbl} out of u64 range: {val!r}")
-        if isinstance(clip.audio_file_index, bool) or not (0 <= clip.audio_file_index < len(request.audio_files)):
-            raise PtxValidationError(
-                f"Track {req.track_name!r} audio_file_index {clip.audio_file_index} out of range (0..{len(request.audio_files) - 1})"
-            )
-        af = request.audio_files[clip.audio_file_index]
-        if resolved_ch > af.channels:
-            raise PtxValidationError(
-                f"Track {req.track_name!r} requires {resolved_ch} channels but audio file {clip.audio_file_index} has {af.channels}"
-            )
-        if clip.length_samples <= 0 or clip.source_start_sample + clip.length_samples > af.length_samples:
-            raise PtxValidationError(
-                f"Track {req.track_name!r} clip range [{clip.source_start_sample}..{clip.source_start_sample + clip.length_samples}] "
-                f"invalid for audio file length {af.length_samples}"
-            )
-        if not clip.clip_base_name or not clip.clip_base_name.strip():
-            raise PtxValidationError(f"Track {req.track_name!r} clip_base_name must not be empty")
+    clips = req.resolved_clips()
+    if clips:
+        prev_end = -1
+        for clip in clips:
+            _validate_single_clip_spec(request, req.track_name, resolved_ch, clip)
+            if prev_end >= 0 and clip.timeline_start_sample < prev_end:
+                raise PtxValidationError(
+                    f"Track {req.track_name!r} clips must be sorted and non-overlapping "
+                    f"(clip at {clip.timeline_start_sample} overlaps previous end {prev_end})"
+                )
+            prev_end = clip.timeline_start_sample + clip.length_samples
     elif isinstance(req.start_sample, bool) or not (0 <= req.start_sample <= TICK_MASK_56):
         raise PtxValidationError(f"Track {req.track_name!r} start_sample out of range: {req.start_sample!r}")
     _validate_parent_ref(req.track_name, req.parent_folder_uuid_hex, req.parent_folder_name, folder_uuids_alive, folder_names_alive_lc)

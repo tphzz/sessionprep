@@ -956,6 +956,7 @@ class PtxTrack:
     color_index: int = 0xFFFE
     is_hidden: bool = False
     is_inactive: bool = False
+    is_selected: bool = False
     timebase: str = "Samples"
     parent_folder_name: str = ""
     parent_folder_uuid: str = ""

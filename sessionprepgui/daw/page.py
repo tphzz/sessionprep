@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QSize, Qt, QTimer
-from PySide6.QtGui import QAction
+from PySide6.QtCore import QEvent, QSize, Qt, QTimer
+from PySide6.QtGui import QAction, QKeyEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -33,10 +33,13 @@ from ..tracks.table_widgets import (
     _FolderDropTree,
     _SetupDragTable,
 )
+from ..waveform import WaveformPanel
 from .signal_flow_panel import SignalFlowPanel
+from .strip_bar import StripSilenceSubBar
 
 _SETUP_TABLE_EXTRA_WIDTH = 30
 _SETUP_RIGHT_MIN_WIDTH = 360
+_SETUP_TRACK_NAME_MIN_WIDTH = 110
 
 _FETCH_BUTTON_STYLE = """
 QToolButton#fetchSplitButton {
@@ -68,6 +71,34 @@ QToolButton#fetchSplitButton::menu-button:hover {
 """
 
 
+class _SpaceSafeToolButton(QToolButton):
+    """Accept Space ShortcutOverride while focused so global playback Space never steals activation."""
+
+    def event(self, event: QEvent) -> bool:
+        if (
+            event.type() == QEvent.Type.ShortcutOverride
+            and isinstance(event, QKeyEvent)
+            and event.key() == Qt.Key.Key_Space
+        ):
+            event.accept()
+            return True
+        return super().event(event)
+
+
+class _SpaceSafeCheckBox(QCheckBox):
+    """Accept Space ShortcutOverride while focused so Space toggles the checkbox instead of playback."""
+
+    def event(self, event: QEvent) -> bool:
+        if (
+            event.type() == QEvent.Type.ShortcutOverride
+            and isinstance(event, QKeyEvent)
+            and event.key() == Qt.Key.Key_Space
+        ):
+            event.accept()
+            return True
+        return super().event(event)
+
+
 class DawSetupPage(QWidget):
     """Pure UI container for Phase 3 (DAW Transfer)."""
 
@@ -91,7 +122,53 @@ class DawSetupPage(QWidget):
         self.splitter.setStretchFactor(1, 1)
         self.schedule_splitter_fit()
 
-        self.main_layout.addWidget(self.splitter, 1)
+        self.wf_panel = self._build_waveform_panel()
+        self.wf_toggle = self.wf_panel.disclosure_button
+
+        self.v_splitter = content_splitter(Qt.Orientation.Vertical)
+        self.v_splitter.addWidget(self.splitter)
+        self.v_splitter.addWidget(self.wf_panel)
+        self.v_splitter.setCollapsible(1, False)
+        self.v_splitter.setSizes([680, 320])
+        self.wf_panel.set_expanded(False)
+        self.main_layout.addWidget(self.v_splitter, 1)
+
+    def _build_waveform_panel(self) -> WaveformPanel:
+        panel = WaveformPanel(analysis_mode=False)
+        panel.setVisible(True)
+
+        self.strip_toggle_btn = _SpaceSafeToolButton(panel)
+        self.strip_toggle_btn.setText("\u2713 Strip Silence")
+        self.strip_toggle_btn.setCheckable(True)
+        self.strip_toggle_btn.setChecked(True)
+        self.strip_toggle_btn.setToolTip("Show or hide live Strip Silence preview overlay and sliders")
+        self.strip_toggle_btn.toggled.connect(
+            lambda checked: self.strip_toggle_btn.setText("\u2713 Strip Silence" if checked else "Strip Silence")
+        )
+        self.strip_toggle_btn.setStyleSheet(
+            "QToolButton { padding: 0 8px; border: 2px solid transparent; border-radius: 3px; }"
+            "QToolButton:checked { background-color: #1b4146; color: #5ae6e6; border: 1px solid #389499; }"
+            f"QToolButton:focus, QToolButton:checked:focus {{ border: 2px solid {COLORS['information']}; }}"
+        )
+        panel.add_header_tool_button(self.strip_toggle_btn)
+
+        self.strip_badge_label = QLabel("", panel)
+        self.strip_badge_label.setObjectName("stripSummaryBadge")
+        self.strip_badge_label.setProperty("wantedVisible", False)
+        self.strip_badge_label.setStyleSheet(
+            "QLabel#stripSummaryBadge { background-color: #252e36; color: #a6e0e6; "
+            "border: 1px solid #3d5a66; border-radius: 9px; padding: 1px 8px; margin-right: 6px; font-size: 8.5pt; }"
+        )
+        panel.set_header_status_badge(self.strip_badge_label)
+
+        self.strip_bar = StripSilenceSubBar(panel)
+        panel.insert_body_banner(self.strip_bar)
+
+        self.skip_gaps_cb = _SpaceSafeCheckBox("Skip stripped gaps", panel)
+        self.skip_gaps_cb.setToolTip("Jump over stripped silent gaps during Phase 3 waveform playback")
+        self.skip_gaps_cb.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        panel.add_transport_control(self.skip_gaps_cb)
+        return panel
 
     def _build_toolbar(self) -> QToolBar:
         toolbar = QToolBar("Session Setup")
@@ -172,9 +249,9 @@ class DawSetupPage(QWidget):
 
     def _build_setup_table(self) -> _SetupDragTable:
         table = _SetupDragTable()
-        table.setColumnCount(7)
+        table.setColumnCount(8)
         table.setHorizontalHeaderLabels(
-            ["Track Name", "\u2713", "File", "Ch", "Clip Gain", "Fader Gain", "Group"]
+            ["Track Name", "\u2713", "File", "Ch", "Clip Gain", "Fader Gain", "Group", "Strip"]
         )
         table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         table.setSelectionMode(QTableWidget.SelectionMode.ExtendedSelection)
@@ -197,11 +274,13 @@ class DawSetupPage(QWidget):
         sh.setSectionResizeMode(4, QHeaderView.ResizeMode.Interactive)
         sh.setSectionResizeMode(5, QHeaderView.ResizeMode.Interactive)
         sh.setSectionResizeMode(6, QHeaderView.ResizeMode.Interactive)
-        sh.resizeSection(2, 180)
+        sh.setSectionResizeMode(7, QHeaderView.ResizeMode.Interactive)
+        sh.resizeSection(2, 170)
         sh.resizeSection(3, 30)
-        sh.resizeSection(4, 90)
-        sh.resizeSection(5, 90)
-        sh.resizeSection(6, 110)
+        sh.resizeSection(4, 86)
+        sh.resizeSection(5, 86)
+        sh.resizeSection(6, 100)
+        sh.resizeSection(7, 124)
         return table
 
     def _build_left_pane(self) -> QWidget:
@@ -426,6 +505,17 @@ class DawSetupPage(QWidget):
         if mode != "protools":
             self.rollback_banner.hide()
             self.offline_not_ready_banner.hide()
+        is_protools = mode == "protools"
+        self.setup_table.setColumnHidden(7, not is_protools)
+        self.wf_panel.set_header_control_wanted(self.strip_toggle_btn, is_protools)
+        self.wf_panel.set_transport_control_visible(self.skip_gaps_cb, is_protools)
+        if not is_protools:
+            self.strip_bar.hide()
+            self.strip_badge_label.setProperty("wantedVisible", False)
+            self.strip_badge_label.hide()
+            self.wf_panel.waveform.clear_strip_silence_overlay()
+        else:
+            self.strip_bar.setVisible(self.strip_toggle_btn.isChecked())
         pane_border = f"1px solid {COLORS['border']}" if enriched else "none"
         self.right_tabs.setStyleSheet(
             f"QTabWidget::pane {{ border: none; border-top: {pane_border}; margin: 0; padding: 0; }}"
@@ -501,9 +591,15 @@ class DawSetupPage(QWidget):
     def table_content_width(self) -> int:
         header = self.setup_table.horizontalHeader()
         for col in range(self.setup_table.columnCount()):
-            header.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
+            if not self.setup_table.isColumnHidden(col):
+                header.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
         self.setup_table.resizeColumnsToContents()
-        width = sum(header.sectionSize(col) for col in range(self.setup_table.columnCount()))
+        col0_w = max(_SETUP_TRACK_NAME_MIN_WIDTH, header.sectionSize(0))
+        width = col0_w + sum(
+            header.sectionSize(col)
+            for col in range(1, self.setup_table.columnCount())
+            if not self.setup_table.isColumnHidden(col)
+        )
         self.apply_table_column_modes()
         return width + self.setup_table.verticalHeader().width() + _SETUP_TABLE_EXTRA_WIDTH
 

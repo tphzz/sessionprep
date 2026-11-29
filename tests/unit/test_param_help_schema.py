@@ -96,10 +96,10 @@ def test_explicit_param_help_and_group_override_registry():
 
 def test_all_builtin_params_have_complete_structured_help_and_groups():
     specs = _collect_all_specs()
-    # 75 library specs + 7 GUI Global General specs = 82 total
-    assert len(_collect_library_specs()) == 75
-    if len(specs) > 75:
-        assert len(specs) == 82
+    # 83 library specs + 7 GUI Global General specs = 90 total
+    assert len(_collect_library_specs()) == 83
+    if len(specs) > 83:
+        assert len(specs) == 90
 
     seen_keys: set[str] = set()
     for spec in specs:
@@ -151,6 +151,7 @@ def test_group_param_specs_orders_protools_and_general_cleanly():
         "Transfer & Templates",
         "Gain Staging & Bus Calibration",
         "Routing, Groups & Cleanup",
+        "Strip Silence (Subclip Placement)",
         "PTSL Connection Settings",
     ]
     pt_counts: dict[str, int] = {
@@ -160,6 +161,7 @@ def test_group_param_specs_orders_protools_and_general_cleanly():
         "Transfer & Templates": 3,
         "Gain Staging & Bus Calibration": 4,
         "Routing, Groups & Cleanup": 5,
+        "Strip Silence (Subclip Placement)": 8,
         "PTSL Connection Settings": 7,
     }
 

@@ -504,6 +504,7 @@ class SessionPrepWindow(QMainWindow):
             repair_preview=self._repair_preview,
             topology_ctrl=self._topology_ctrl,
             on_find_table_row=lambda fn: self._table_ctrl.find_table_row(fn),
+            on_phase3_toggle_play=lambda: self._daw_ctrl.strip_ctrl.toggle_play(),
             parent=self,
         )
 
@@ -524,6 +525,7 @@ class SessionPrepWindow(QMainWindow):
                 getattr(self, "_analysis_ctrl", None) is not None
                 and self._analysis_ctrl.is_prepare_running()
             ),
+            playback=self._playback,
             parent=self,
         )
         self._table_ctrl = TrackTableController(
@@ -641,6 +643,7 @@ class SessionPrepWindow(QMainWindow):
         self._table_ctrl.setup_column_modes_requested.connect(self._daw_ctrl.page.apply_table_column_modes)
         self._table_ctrl.setup_splitter_fit_requested.connect(self._daw_ctrl.page.schedule_splitter_fit)
         self._table_ctrl.setup_table_populating_changed.connect(self._daw_ctrl.set_setup_table_populating)
+        self._table_ctrl.setup_table_populated.connect(self._daw_ctrl.strip_ctrl.refresh_setup_table_cells)
         self._table_ctrl.prepare_stale_requested.connect(self._analysis_ctrl.mark_prepare_stale)
         self._table_ctrl.prepare_stale_requested.connect(self._daw_ctrl.mark_signal_flow_stale)
         self._table_ctrl.repair_plan_requested.connect(
@@ -686,6 +689,16 @@ class SessionPrepWindow(QMainWindow):
         self._daw_ctrl.clear_workspace_requested.connect(self._persistence_ctrl.clear_workspace)
         self._daw_ctrl.edit_daw_config_requested.connect(self._open_daw_session_config)
         self._daw_ctrl.open_log_viewer_requested.connect(self._on_open_log_viewer)
+        self._daw_ctrl.session_config_overrides_changed.connect(
+            lambda: self._config_ctrl.load_session_widgets(self._state.effective_session_config())
+        )
+        self._daw_ctrl.page.wf_toggle.toggled.connect(
+            lambda expanded: (
+                self._space_shortcut.setEnabled(bool(expanded))
+                if hasattr(self, "_space_shortcut") and self._active_phase == _PHASE_SETUP
+                else None
+            )
+        )
         self._batch_ctrl.batch_mode_changed.connect(lambda _c: self._daw_ctrl.update_lifecycle_buttons())
         self._batch_ctrl.batch_mode_changed.connect(
             lambda _c: self._topology_ctrl.dismiss_overwrite_prompt()
@@ -828,10 +841,14 @@ class SessionPrepWindow(QMainWindow):
             self._topology_ctrl.stop_preview()
         elif prev_phase == _PHASE_ANALYSIS and index != _PHASE_ANALYSIS:
             self._detail_ctrl.stop()
+        elif prev_phase == _PHASE_SETUP and index != _PHASE_SETUP:
+            self._daw_ctrl.strip_ctrl.stop_preview()
         if index != _PHASE_TOPOLOGY:
             self._topology_ctrl.dismiss_overwrite_prompt()
         if hasattr(self, "_space_shortcut"):
-            self._space_shortcut.setEnabled(index != _PHASE_SETUP)
+            self._space_shortcut.setEnabled(
+                index != _PHASE_SETUP or self._daw_ctrl.page.wf_panel.is_expanded()
+            )
         if index == _PHASE_TOPOLOGY and self._topology_ctrl.pending_sources:
             self._analysis_ctrl.check_reopened_layout_sources()
         self._progress.on_phase_changed(index)

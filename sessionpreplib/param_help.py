@@ -146,6 +146,14 @@ PARAM_GROUP_REGISTRY: dict[str, str] = {
     "protools_link_template_vcas": "Routing, Groups & Cleanup",
     "protools_group_type": "Routing, Groups & Cleanup",
     "protools_remove_unused_aux_tracks": "Routing, Groups & Cleanup",
+    "protools_strip_scope": "Strip Silence (Subclip Placement)",
+    "protools_strip_threshold_db": "Strip Silence (Subclip Placement)",
+    "protools_strip_min_duration_ms": "Strip Silence (Subclip Placement)",
+    "protools_strip_start_pad_ms": "Strip Silence (Subclip Placement)",
+    "protools_strip_end_pad_ms": "Strip Silence (Subclip Placement)",
+    "protools_strip_micro_fade_ms": "Strip Silence (Subclip Placement)",
+    "protools_strip_detection_ref": "Strip Silence (Subclip Placement)",
+    "protools_strip_all_silent_policy": "Strip Silence (Subclip Placement)",
     "protools_temp_dir": "PTSL Connection Settings",
     "protools_company_name": "PTSL Connection Settings",
     "protools_application_name": "PTSL Connection Settings",
@@ -191,6 +199,7 @@ PREFERRED_GROUP_ORDER: tuple[str, ...] = (
     "Transfer & Templates",
     "Gain Staging & Bus Calibration",
     "Routing, Groups & Cleanup",
+    "Strip Silence (Subclip Placement)",
     "PTSL Connection Settings",
     # DAWproject
     "General & Mix Templates",
@@ -1146,6 +1155,156 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         ),
         interactions=(
             "Active only when Transfer Mode = Live PTSL + .ptx Hybrid.",
+        ),
+        impact_scope="phase3",
+    ),
+    "protools_strip_scope": ParamHelp(
+        summary="Selects which tracks receive automatic non-destructive Strip Silence subclip placement.",
+        what_it_controls=(
+            "Controls whether SessionPrep splits silent gaps into non-destructive Pro Tools subclips "
+            "during Phase 3 DAW Transfer. The original full WAV file remains intact in the Clip List so "
+            "clip handles can always be extended later in Pro Tools."
+        ),
+        option_effects={
+            "off": "Disables automatic Strip Silence globally; individual tracks can still be opted in via Force On or Custom in Phase 3.",
+            "group_opt_in": "Applies Strip Silence only to tracks whose group has Strip Silence enabled in Preferences -> Global -> Groups (with per-track Phase 3 overrides). Recommended conservative default.",
+            "all_tracks": "Applies Strip Silence to every audio track unless overridden to Force Off in Phase 3.",
+        },
+        when_to_adjust=(
+            "Keep Opt-in by group for safe cleanup on spot mics and vocals without touching rooms, overheads, or sustained ambience.",
+            "Switch to Off if you prefer untouched whole-file clips across the entire session.",
+        ),
+        interactions=(
+            "Group opt-ins are configured in Preferences -> Global -> Groups; per-track overrides and live preview live in Phase 3 -> Waveform preview.",
+            "Works in both Offline .ptx Writer and Live PTSL + .ptx Hybrid modes.",
+        ),
+        impact_scope="phase3",
+    ),
+    "protools_strip_threshold_db": ParamHelp(
+        summary="Peak level (in dBFS) below which audio is treated as silence when creating subclips.",
+        what_it_controls=(
+            "Sets the channel-linked peak detection threshold used to separate active audio from silence. "
+            "Stereo and multichannel tracks evaluate the maximum peak across all channels together so "
+            "L/R clips never split at different positions."
+        ),
+        effect_low="Conservative (−72 to −60 dB): removes only true silence/floor noise while preserving faint room bleed and decay tails.",
+        effect_high="Tight spot-mic gate (−48 to −30 dB): isolates close-mic hits (toms, snare, kick) against neighboring bleed.",
+        when_to_adjust=(
+            "Keep at −60.0 dB for safe conservative session-wide defaults.",
+            "Tune live per track in Phase 3 -> Waveform preview where dragging the slider updates cut markings immediately.",
+        ),
+        interactions=(
+            "Evaluated against Raw or Post-Clip Gain peaks according to Detection Reference.",
+            "Tracks with DC offset above this threshold are safely left untouched as a single whole clip.",
+        ),
+        impact_scope="phase3",
+    ),
+    "protools_strip_min_duration_ms": ParamHelp(
+        summary="Shortest silent gap (in ms) between active phrases that will be stripped.",
+        what_it_controls=(
+            "Bridges any internal silent pause shorter than this duration so musical pauses, breaths, and "
+            "drum fills stay continuous. Leading and trailing silence before the first or after the last "
+            "active phrase trims directly to Clip Start Pad / Clip End Pad (matching Pro Tools Strip Silence)."
+        ),
+        effect_low="Tighter editing (100–500 ms): cuts shorter pauses between hits or phrases, producing more subclips.",
+        effect_high="Conservative (1500–3000 ms): strips only long empty passages such as unused verses or tom rests.",
+        when_to_adjust=(
+            "Keep at 1500 ms so natural gaps between phrases stay intact.",
+            "Lower to 400–800 ms on close-miked toms or percussive spot mics.",
+        ),
+        interactions=(
+            "Works with Clip Start Pad and Clip End Pad — overlapping padded regions merge automatically into one continuous subclip.",
+        ),
+        impact_scope="phase3",
+    ),
+    "protools_strip_start_pad_ms": ParamHelp(
+        summary="Pre-roll margin (in ms) preserved ahead of every detected audio onset.",
+        what_it_controls=(
+            "Extends each kept subclip earlier than the first above-threshold block so soft consonant "
+            "attacks, breaths, and stick/pick transients are never clipped. Touching or overlapping "
+            "padded subclips merge cleanly into one clip."
+        ),
+        effect_low="Tighter leading cuts (0–10 ms); minimal bleed before hits, higher risk of cutting soft attacks.",
+        effect_high="Generous pre-roll (50–250 ms); preserves inhales, pick noise, and swelling entrances.",
+        when_to_adjust=(
+            "Keep at 25 ms for safe transient and vocal-onset protection.",
+            "Keep Clip Start Pad >= Boundary Micro-Fade so the fade-in finishes before the main transient.",
+        ),
+        interactions=(
+            "When Clip Start Pad is shorter than Boundary Micro-Fade, the in-clip fade-in ramps across the start of the active transient.",
+        ),
+        impact_scope="phase3",
+    ),
+    "protools_strip_end_pad_ms": ParamHelp(
+        summary="Post-roll release margin (in ms) preserved after every active audio phrase.",
+        what_it_controls=(
+            "Extends each kept subclip past the last above-threshold block so natural instrument ring-out, "
+            "vocal tails, and room decay fade smoothly instead of chopping abruptly."
+        ),
+        effect_low="Shorter tails (10–40 ms); tighter gating on fast percussive hits.",
+        effect_high="Longer tails (150–1000 ms); protects cymbal wash, acoustic sustain, and reverb decay.",
+        when_to_adjust=(
+            "Keep at 100 ms for clean conservative release protection.",
+            "Raise to 250–500 ms on resonant toms, acoustic guitars, or reverberant vocals.",
+        ),
+        interactions=(
+            "Adjacent subclips whose End Pad and Start Pad touch or overlap merge into a single subclip automatically.",
+        ),
+        impact_scope="phase3",
+    ),
+    "protools_strip_micro_fade_ms": ParamHelp(
+        summary="Fade-in and fade-out duration (in ms) written onto internal Strip Silence cut edges.",
+        what_it_controls=(
+            "Adds short, click-free boundary fades at every newly created internal subclip edge (never at "
+            "file start sample 0 or file end). Automatically clamped to at most half the clip length so "
+            "fade-in and fade-out never collide on short regions. Set to 0.0 ms to disable."
+        ),
+        effect_low="Crisper cuts (0–2 ms); 0.0 ms omits fades completely.",
+        effect_high="Softer transitions (5–20 ms); smoother room-tone cross-ins on noisy tracks.",
+        when_to_adjust=(
+            "Keep at 3.0 ms for transparent click-free edits.",
+            "Set to 0.0 ms if you prefer to apply custom batch fades inside Pro Tools afterward.",
+        ),
+        interactions=(
+            "Best kept <= Clip Start Pad so fade-ins stay inside the pre-roll margin before transients.",
+        ),
+        impact_scope="phase3",
+    ),
+    "protools_strip_detection_ref": ParamHelp(
+        summary="Selects whether Strip Threshold compares against raw source audio or post-Clip Gain audio.",
+        what_it_controls=(
+            "Determines whether Phase 2's Clip Gain adjustment is factored into the Strip Silence "
+            "threshold comparison. Raw source audio keeps threshold behavior identical regardless of "
+            "normalization changes; Post-Clip Gain matches the level audible after Pro Tools Clip Gain."
+        ),
+        option_effects={
+            "raw": "Evaluate peaks on the unmodified source audio (or prepared file if Use Processed is checked). Recommended predictable default.",
+            "post_gain": "Shift the effective detection level by each track's Phase 2 Clip Gain offset before comparing against Strip Threshold.",
+        },
+        when_to_adjust=(
+            "Keep Raw source audio so quiet stems do not unexpectedly lose threshold margin when boosted.",
+            "Switch to Post-Clip Gain if you prefer setting thresholds in normalized post-Clip Gain dBFS.",
+        ),
+        interactions=(
+            "Only differs from Raw when Pro Tools Gain Staging applies a non-zero Clip Gain offset.",
+        ),
+        impact_scope="phase3",
+    ),
+    "protools_strip_all_silent_policy": ParamHelp(
+        summary="Safety rule when an opted-in track remains entirely below Strip Threshold.",
+        what_it_controls=(
+            "Protects quiet tracks (such as room mics, subtle pads, or mis-thresholded stems) from "
+            "disappearing silently during transfer when no block exceeds Strip Threshold."
+        ),
+        option_effects={
+            "keep_whole_warn": "Keep the full original clip untouched on the track and highlight an amber warning in Phase 3. Recommended safe default.",
+            "skip_empty": "Create the track cleanly with zero audio clips placed on the timeline.",
+        },
+        when_to_adjust=(
+            "Keep 'Keep whole clip untouched + warn' unless you intentionally want silent stems created as empty tracks.",
+        ),
+        interactions=(
+            "Clip Gain staging automatically skips 0-clip tracks when Skip empty track is selected.",
         ),
         impact_scope="phase3",
     ),

@@ -117,6 +117,7 @@ class TrackTableController(QObject):
     setup_column_modes_requested = Signal()
     setup_splitter_fit_requested = Signal()
     setup_table_populating_changed = Signal(bool)
+    setup_table_populated = Signal()
     prepare_stale_requested = Signal()
     repair_plan_requested = Signal(object, bool)       # (tracks, refresh_anchors)
     analyze_enabled_requested = Signal(bool)
@@ -353,10 +354,13 @@ class TrackTableController(QObject):
             self.setup_table_populating_changed.emit(False)
 
         if not manifest:
+            self.setup_table_populated.emit()
             return
+        self.setup_table_populated.emit()
         sh = table.horizontalHeader()
         for col in range(table.columnCount()):
-            sh.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
+            if not table.isColumnHidden(col):
+                sh.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
         table.resizeColumnsToContents()
         self.setup_column_modes_requested.emit()
         self.setup_splitter_fit_requested.emit()
@@ -445,6 +449,12 @@ class TrackTableController(QObject):
         grp_item.setFlags(grp_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
         grp_item.setForeground(QColor(COLORS["text"]))
         table.setItem(row, 6, grp_item)
+
+        if table.columnCount() > 7:
+            strip_item = _SortableItem("", (3, 0, entry.daw_track_name))
+            strip_item.setFlags(strip_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            strip_item.setForeground(QColor(COLORS["dim"]))
+            table.setItem(row, 7, strip_item)
 
         group_utils.apply_row_group_color(table, self._state, row, grp, gcm)
 

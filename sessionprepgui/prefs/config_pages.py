@@ -28,6 +28,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from sessionpreplib.strip_silence import default_group_strip_silence
+
 from ..controls import FormBrowseButton, FormDoubleSpinBox
 from ..widgets import ColorPickerButton
 
@@ -41,6 +43,7 @@ from .protools_prefs import (
     ProToolsTemplatesWidget,
     _set_param_row_enabled,
     install_protools_mode_wiring,
+    install_protools_strip_silence_wiring,
     install_protools_trim_plugin_wiring,
 )
 from .signal_chain_preview import build_dawproject_signal_chain_preview
@@ -85,10 +88,16 @@ class GroupsTableWidget(QWidget):
         layout.setSpacing(6)
 
         self._table = QTableWidget()
-        self._table.setColumnCount(6)
+        self._table.setColumnCount(7)
         self._table.setHorizontalHeaderLabels(
-            ["Name", "Color", "Gain-Linked", "DAW Target",
+            ["Name", "Color", "Gain-Linked", "Strip Silence", "DAW Target",
              "Match", "Match Pattern"])
+        strip_hdr = self._table.horizontalHeaderItem(3)
+        if strip_hdr is not None:
+            strip_hdr.setToolTip(
+                "Opt this group in to Pro Tools Strip Silence when scope is 'Opt-in by group'. "
+                "Built-in presets enable spot mics/vocals conservatively; newly added groups start checked."
+            )
         vh = self._table.verticalHeader()
         vh.setSectionsMovable(True)
         vh.sectionMoved.connect(self._on_row_moved)
@@ -101,12 +110,14 @@ class GroupsTableWidget(QWidget):
         gh.resizeSection(1, 160)
         gh.setSectionResizeMode(2, QHeaderView.Fixed)
         gh.resizeSection(2, 80)
-        gh.setSectionResizeMode(3, QHeaderView.Interactive)
-        gh.resizeSection(3, 140)
-        gh.setSectionResizeMode(4, QHeaderView.Fixed)
-        gh.resizeSection(4, 90)
-        gh.setSectionResizeMode(5, QHeaderView.Interactive)
-        gh.resizeSection(5, 200)
+        gh.setSectionResizeMode(3, QHeaderView.Fixed)
+        gh.resizeSection(3, 88)
+        gh.setSectionResizeMode(4, QHeaderView.Interactive)
+        gh.resizeSection(4, 130)
+        gh.setSectionResizeMode(5, QHeaderView.Fixed)
+        gh.resizeSection(5, 104)
+        gh.setSectionResizeMode(6, QHeaderView.Interactive)
+        gh.resizeSection(6, 190)
         self._table.cellChanged.connect(self._on_cell_changed)
         layout.addWidget(self._table, 1)
 
@@ -132,11 +143,19 @@ class GroupsTableWidget(QWidget):
         self._table.setRowCount(0)
         self._table.setRowCount(len(groups))
         for row, g in enumerate(groups):
+            name = g.get("name", "")
+            strip_on = (
+                bool(g["strip_silence"])
+                if "strip_silence" in g
+                else default_group_strip_silence(str(name), is_new_group=False)
+            )
             self._set_row(
-                row, g.get("name", ""), g.get("color", ""),
+                row, name, g.get("color", ""),
                 g.get("gain_linked", False), g.get("daw_target", ""),
                 g.get("match_method", "contains"),
-                g.get("match_pattern", ""))
+                g.get("match_pattern", ""),
+                strip_silence=strip_on,
+            )
         self._table.blockSignals(False)
 
     def get_groups(self) -> list[dict]:
@@ -153,9 +172,9 @@ class GroupsTableWidget(QWidget):
         for row in range(self._table.rowCount()):
             name_item = self._table.item(row, 0)
             color_picker = self._table.cellWidget(row, 1)
-            daw_item = self._table.item(row, 3)
-            match_combo = self._table.cellWidget(row, 4)
-            pattern_item = self._table.item(row, 5)
+            daw_item = self._table.item(row, 4)
+            match_combo = self._table.cellWidget(row, 5)
+            pattern_item = self._table.item(row, 6)
             haystack = " ".join(
                 [
                     name_item.text() if name_item else "",
@@ -173,13 +192,26 @@ class GroupsTableWidget(QWidget):
 
     # ── Row helpers ───────────────────────────────────────────────────
 
+    def _make_centered_checkbox(self, checked: bool, accessible_name: str) -> QWidget:
+        chk = QCheckBox()
+        chk.setChecked(checked)
+        chk.setAccessibleName(accessible_name)
+        chk.toggled.connect(lambda *_: self.groups_changed.emit())
+        container = QWidget()
+        lay = QHBoxLayout(container)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setAlignment(Qt.AlignCenter)
+        lay.addWidget(chk)
+        return container
+
     def _set_row(self, row: int, name: str, color: str,
                  gain_linked: bool, daw_target: str = "",
                  match_method: str = "contains",
-                 match_pattern: str = ""):
+                 match_pattern: str = "",
+                 *,
+                 strip_silence: bool = False):
         # pylint: disable=too-many-positional-arguments
-        name_item = QTableWidgetItem(name)
-        self._table.setItem(row, 0, name_item)
+        self._table.setItem(row, 0, QTableWidgetItem(name))
 
         if self._all_colors_provider:
             colors = self._all_colors_provider()
@@ -192,17 +224,9 @@ class GroupsTableWidget(QWidget):
         color_picker.colorChanged.connect(lambda *_: self.groups_changed.emit())
         self._table.setCellWidget(row, 1, color_picker)
 
-        chk = QCheckBox()
-        chk.setChecked(gain_linked)
-        chk.toggled.connect(lambda *_: self.groups_changed.emit())
-        chk_container = QWidget()
-        chk_layout = QHBoxLayout(chk_container)
-        chk_layout.setContentsMargins(0, 0, 0, 0)
-        chk_layout.setAlignment(Qt.AlignCenter)
-        chk_layout.addWidget(chk)
-        self._table.setCellWidget(row, 2, chk_container)
-
-        self._table.setItem(row, 3, QTableWidgetItem(daw_target))
+        self._table.setCellWidget(row, 2, self._make_centered_checkbox(gain_linked, f"Gain-Linked for {name}"))
+        self._table.setCellWidget(row, 3, self._make_centered_checkbox(strip_silence, f"Strip Silence for {name}"))
+        self._table.setItem(row, 4, QTableWidgetItem(daw_target))
 
         match_combo = QComboBox()
         match_combo.addItems(["contains", "regex"])
@@ -213,78 +237,50 @@ class GroupsTableWidget(QWidget):
             lambda _text, combo=match_combo: self._validate_pattern_for_combo(combo))
         match_combo.currentTextChanged.connect(
             lambda *_: self.groups_changed.emit())
-        self._table.setCellWidget(row, 4, match_combo)
+        self._table.setCellWidget(row, 5, match_combo)
 
-        pattern_item = QTableWidgetItem(match_pattern)
-        self._table.setItem(row, 5, pattern_item)
+        self._table.setItem(row, 6, QTableWidgetItem(match_pattern))
         self._validate_pattern_cell(row)
 
     def _validate_pattern_for_combo(self, combo: QWidget) -> None:
         for row in range(self._table.rowCount()):
-            if self._table.cellWidget(row, 4) is combo:
+            if self._table.cellWidget(row, 5) is combo:
                 self._validate_pattern_cell(row)
                 return
 
+    def _read_row_dict(self, row: int) -> dict | None:
+        name_item = self._table.item(row, 0)
+        if not name_item:
+            return None
+        name = name_item.text().strip()
+        if not name:
+            return None
+        color_picker = self._table.cellWidget(row, 1)
+        color = color_picker.currentColor() if color_picker else ""
+        gl_c = self._table.cellWidget(row, 2)
+        gl_chk = gl_c.findChild(QCheckBox) if gl_c else None
+        ss_c = self._table.cellWidget(row, 3)
+        ss_chk = ss_c.findChild(QCheckBox) if ss_c else None
+        daw_item = self._table.item(row, 4)
+        match_combo = self._table.cellWidget(row, 5)
+        pattern_item = self._table.item(row, 6)
+        return {
+            "name": name,
+            "color": color,
+            "gain_linked": gl_chk.isChecked() if gl_chk else False,
+            "strip_silence": ss_chk.isChecked() if ss_chk else False,
+            "daw_target": daw_item.text().strip() if daw_item else "",
+            "match_method": match_combo.currentText() if match_combo else "contains",
+            "match_pattern": pattern_item.text().strip() if pattern_item else "",
+        }
+
     def _read_groups(self) -> list[dict]:
-        groups: list[dict] = []
-        for row in range(self._table.rowCount()):
-            name_item = self._table.item(row, 0)
-            if not name_item:
-                continue
-            name = name_item.text().strip()
-            if not name:
-                continue
-            color_picker = self._table.cellWidget(row, 1)
-            color = color_picker.currentColor() if color_picker else ""
-            chk_container = self._table.cellWidget(row, 2)
-            gain_linked = False
-            if chk_container:
-                chk = chk_container.findChild(QCheckBox)
-                if chk:
-                    gain_linked = chk.isChecked()
-            daw_item = self._table.item(row, 3)
-            daw_target = daw_item.text().strip() if daw_item else ""
-            match_combo = self._table.cellWidget(row, 4)
-            match_method = match_combo.currentText() if match_combo else "contains"
-            pattern_item = self._table.item(row, 5)
-            match_pattern = pattern_item.text().strip() if pattern_item else ""
-            groups.append({
-                "name": name, "color": color, "gain_linked": gain_linked,
-                "daw_target": daw_target, "match_method": match_method,
-                "match_pattern": match_pattern,
-            })
-        return groups
+        return [g for r in range(self._table.rowCount()) if (g := self._read_row_dict(r)) is not None]
 
     def _read_groups_visual_order(self) -> list[dict]:
         vh = self._table.verticalHeader()
-        n = self._table.rowCount()
-        visual_to_logical = sorted(range(n), key=vh.visualIndex)
-        groups: list[dict] = []
-        for logical in visual_to_logical:
-            name_item = self._table.item(logical, 0)
-            if not name_item:
-                continue
-            name = name_item.text().strip()
-            if not name:
-                continue
-            cc = self._table.cellWidget(logical, 1)
-            color = cc.currentColor() if cc else ""
-            chk_c = self._table.cellWidget(logical, 2)
-            gl = False
-            if chk_c:
-                chk = chk_c.findChild(QCheckBox)
-                if chk:
-                    gl = chk.isChecked()
-            daw_item = self._table.item(logical, 3)
-            dt = daw_item.text().strip() if daw_item else ""
-            mc = self._table.cellWidget(logical, 4)
-            mm = mc.currentText() if mc else "contains"
-            pi = self._table.item(logical, 5)
-            mp = pi.text().strip() if pi else ""
-            groups.append({"name": name, "color": color,
-                           "gain_linked": gl, "daw_target": dt,
-                           "match_method": mm, "match_pattern": mp})
-        return groups
+        visual_to_logical = sorted(range(self._table.rowCount()), key=vh.visualIndex)
+        return [g for logical in visual_to_logical if (g := self._read_row_dict(logical)) is not None]
 
     # ── Live color refresh ────────────────────────────────────────────
 
@@ -351,13 +347,13 @@ class GroupsTableWidget(QWidget):
                 self._table.blockSignals(True)
                 item.setText(self._unique_name(name))
                 self._table.blockSignals(False)
-        elif col == 5:
+        elif col == 6:
             self._validate_pattern_cell(row)
         self.groups_changed.emit()
 
     def _validate_pattern_cell(self, row: int):
-        match_combo = self._table.cellWidget(row, 4)
-        pattern_item = self._table.item(row, 5)
+        match_combo = self._table.cellWidget(row, 5)
+        pattern_item = self._table.item(row, 6)
         if not pattern_item:
             return
         method = match_combo.currentText() if match_combo else "contains"
@@ -381,7 +377,11 @@ class GroupsTableWidget(QWidget):
         self._table.insertRow(row)
         color_names, _ = self._color_provider()
         default_color = color_names[0] if color_names else ""
-        self._set_row(row, self._unique_name(), default_color, False)
+        name = self._unique_name()
+        self._set_row(
+            row, name, default_color, False,
+            strip_silence=default_group_strip_silence(name, is_new_group=True),
+        )
         self._table.scrollToBottom()
         self._table.editItem(self._table.item(row, 0))
         self.groups_changed.emit()
@@ -406,7 +406,9 @@ class GroupsTableWidget(QWidget):
                 row, entry["name"], entry["color"],
                 entry["gain_linked"], entry.get("daw_target", ""),
                 entry.get("match_method", "contains"),
-                entry.get("match_pattern", ""))
+                entry.get("match_pattern", ""),
+                strip_silence=bool(entry.get("strip_silence", False)),
+            )
         self._table.blockSignals(False)
         vh.blockSignals(False)
         self.groups_changed.emit()
@@ -422,7 +424,9 @@ class GroupsTableWidget(QWidget):
                 row, entry["name"], entry["color"],
                 entry["gain_linked"], entry.get("daw_target", ""),
                 entry.get("match_method", "contains"),
-                entry.get("match_pattern", ""))
+                entry.get("match_pattern", ""),
+                strip_silence=bool(entry.get("strip_silence", False)),
+            )
         self._table.blockSignals(False)
         self.groups_changed.emit()
 
@@ -679,8 +683,10 @@ def _register_daw_pages(
             pt_widget = ProToolsTemplatesWidget()
             pt_widget.set_templates(dp_sections.get(dp.id, {}).get("protools_templates", []))
             daw_custom_widgets["protools"] = pt_widget
-            install_protools_mode_wiring(pg, widgets_dict.get(section_key, []), pt_widget)
-            install_protools_trim_plugin_wiring(pg, widgets_dict.get(section_key, []))
+            pt_widgets = widgets_dict.get(section_key, [])
+            install_protools_mode_wiring(pg, pt_widgets, pt_widget)
+            install_protools_strip_silence_wiring(pg, pt_widgets)
+            install_protools_trim_plugin_wiring(pg, pt_widgets)
         register_page(child, pg, section_key)
     return daw_custom_widgets
 

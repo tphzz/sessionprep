@@ -121,6 +121,7 @@ from .patch_session import (
     patch_session_settings,
 )
 from .patch_tracks import (
+    patch_deselect_all_tracks,
     patch_rename_tracks,
     patch_track_states,
 )
@@ -343,6 +344,7 @@ __all__ = [
     "patch_clip_gains",
     "patch_delete_group",
     "patch_delete_marker",
+    "patch_deselect_all_tracks",
     "patch_modify_group",
     "patch_rename_clips",
     "patch_rename_tracks",

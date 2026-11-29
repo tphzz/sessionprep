@@ -290,7 +290,6 @@ def _build_output_mirror_4856(output_bus_260e: bytes | None, *, bus_channels: in
 
 def _build_track_view_200b(
     *,
-    is_stereo: bool,
     color_index: int,
     view_mode_id: int = 4,
     track_ordinal_1based: int = 0,
@@ -306,7 +305,7 @@ def _build_track_view_200b(
     c2434 = build_zchunk(0x2434, struct.pack("<I", view_mode_id) + b"\x00\x00\x00\x3c\x00", version=1)
     b2015 = (
         _z_2038(0)
-        + bytes([1 if is_stereo else 0, 1]) + struct.pack("<IH", 0, 0x005C) + (b"\x00" * 5) + struct.pack("<d", 0.5) + b"\x01"
+        + bytes([0, 1]) + struct.pack("<IH", 0, 0x005C) + (b"\x00" * 5) + struct.pack("<d", 0.5) + b"\x01"
         + c2104
         + b"\x01" + struct.pack("<HH", color_index, 1)
         + struct.pack("<IBI", 2, 1, _DEFAULT_TRACK_HEIGHT_PX)
@@ -413,7 +412,7 @@ def _build_non_audio_view_container(
     c2434 = build_zchunk(0x2434, struct.pack("<I", 4) + b"\x00\x00\x00\x3c\x00", version=1)
     b2015 = (
         stub
-        + b"\x01\x01" + struct.pack("<IH", 0, 0x005C) + (b"\x00" * 5) + struct.pack("<d", 0.5) + b"\x00"
+        + b"\x00\x01" + struct.pack("<IH", 0, 0x005C) + (b"\x00" * 5) + struct.pack("<d", 0.5) + b"\x00"
         + b"\x01" + struct.pack("<HH", color_index, 1)
         + struct.pack("<IBI", 0x3D09, 1, _DEFAULT_TRACK_HEIGHT_PX)
         + struct.pack("<IH", 2, 0x3D09) + (b"\x00" * 11) + struct.pack("<I", 7) + (b"\x00" * 4) + b"\x01"
@@ -422,7 +421,7 @@ def _build_non_audio_view_container(
         + stub
         + b"\x00" + struct.pack("<I", 1)
         + _z_2580()
-        + struct.pack("<II", 0, 1)
+        + struct.pack("<II", 0, 0)
     )
     c2015 = build_zchunk(0x2015, b2015, version=21)
     b200a = (
@@ -461,7 +460,7 @@ def build_audio_mixer_strip_261c(
         track_format=track_format, send_uuids16=send_uuids16,
     )
     c200b = _build_track_view_200b(
-        is_stereo=(resolved_ch >= 2), color_index=color_index, track_ordinal_1based=track_ordinal_1based,
+        color_index=color_index, track_ordinal_1based=track_ordinal_1based,
     )
     mid_gap = struct.pack("<IHHHH", playlist_index, 1, playlist_index, 0, 0xFFFF)
     tail = (b"\x00" * 17) + struct.pack("<I", playlist_index) + b"\x01" + (b"\x00" * 14) + b"\x01"
@@ -572,13 +571,13 @@ def build_basic_folder_mixer_strip_263b(
     c2434 = build_zchunk(0x2434, struct.pack("<I", 4) + b"\x00\x00\x00\x3c\x00", version=1)
     b2015 = (
         _z_2038(0)
-        + b"\x01\x01" + struct.pack("<IH", 0, 0x005C) + (b"\x00" * 5) + struct.pack("<d", 0.5) + b"\x00\x00"
+        + b"\x00\x01" + struct.pack("<IH", 0, 0x005C) + (b"\x00" * 5) + struct.pack("<d", 0.5) + b"\x00\x00"
         + struct.pack("<HHIBI", color_index, 1, 0x3D09, 1, _DEFAULT_TRACK_HEIGHT_PX)
         + struct.pack("<IH", 2, 0x3D09) + (b"\x00" * 11) + struct.pack("<I", 7) + (b"\x00" * 4) + b"\x01"
         + c2434
         + struct.pack("<I", track_ordinal_1based)
         + _z_2038(0)
-        + (b"\x00" * 9) + struct.pack("<I", 1)
+        + (b"\x00" * 9) + struct.pack("<I", 0)
     )
     c2015 = build_zchunk(0x2015, b2015, version=21)
     b200a = (

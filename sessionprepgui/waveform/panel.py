@@ -326,8 +326,51 @@ class WaveformPanel(QWidget):
                 group.triggered.connect(self._update_power_legend)
             self._update_power_legend()
         body_layout.addWidget(self._build_transport())
+        self._header_badge: QWidget | None = None
+        self._extra_transport_widgets: list[QWidget] = []
+        self._body_layout = body_layout
         layout.addWidget(self._body, 1)
         self.disclosure_button.toggled.connect(self.set_expanded)
+
+    def add_header_tool_button(self, button: QToolButton) -> None:
+        """Append a checkable tool button into the canonical header's overflow-aware control row."""
+        button.setFocusPolicy(Qt.StrongFocus)
+        self._view_toolbar.add_control(button)
+        self._set_header_tab_order()
+
+    def set_header_status_badge(self, widget: QWidget) -> None:
+        """Place a compact status pill directly before the 5 zoom buttons in the header."""
+        header_row = self.preview_header.layout()
+        if isinstance(header_row, QHBoxLayout):
+            insert_idx = max(1, header_row.count() - len(self._zoom_buttons))
+            header_row.insertWidget(insert_idx, widget, 0)
+            self._header_badge = widget
+            widget.setVisible(self._expanded and bool(widget.property("wantedVisible")))
+
+    def insert_body_banner(self, widget: QWidget) -> None:
+        """Insert a strip/banner widget at the top of the collapsible body above the waveform."""
+        self._body_layout.insertWidget(0, widget)
+
+    def add_transport_control(self, widget: QWidget) -> None:
+        """Insert an extra transport control beside ``_play_mode_combo`` before ``time_label``."""
+        t_lay = self._transport.layout()
+        if isinstance(t_lay, QHBoxLayout):
+            idx = t_lay.indexOf(self.time_label)
+            if idx >= 0:
+                t_lay.insertWidget(idx, widget)
+            else:
+                t_lay.addWidget(widget)
+            self._extra_transport_widgets.append(widget)
+            self._update_transport_compact()
+
+    def set_header_control_wanted(self, control: QWidget, wanted: bool) -> None:
+        """Show or hide a view-toolbar control cleanly through the public API."""
+        self._view_toolbar.set_wanted(control, wanted)
+
+    def set_transport_control_visible(self, widget: QWidget, visible: bool) -> None:
+        """Show or hide an extra transport control and recalculate compact Play/Stop width."""
+        widget.setVisible(visible)
+        self._update_transport_compact()
 
     def _build_preview_header(self) -> QWidget:
         header = QWidget()
@@ -478,6 +521,8 @@ class WaveformPanel(QWidget):
         self.disclosure_button.setIcon(icon("chevron-down" if expanded else "chevron-up"))
         self._body.setVisible(expanded)
         self._view_toolbar.setVisible(expanded)
+        if self._header_badge is not None:
+            self._header_badge.setVisible(expanded and bool(self._header_badge.property("wantedVisible")))
         self.setMaximumHeight(16777215 if expanded else 32)
         self.setSizePolicy(QSizePolicy.Preferred,
                            QSizePolicy.Expanding if expanded else QSizePolicy.Fixed)
@@ -793,9 +838,10 @@ class WaveformPanel(QWidget):
         layout = self._transport.layout()
         margins = layout.contentsMargins()
         buttons = sum(self._labelled_width(b) for b in (self.play_btn, self.stop_btn))
+        extra_w = sum(w.sizeHint().width() for w in getattr(self, "_extra_transport_widgets", ()) if w.isVisible())
         widgets = sum(1 for i in range(layout.count()) if layout.itemAt(i).widget())
         return (margins.left() + margins.right() + layout.spacing() * max(0, widgets - 1) + buttons
-                + self._COMBO_MIN_WIDTH + self.time_label.sizeHint().width())
+                + self._COMBO_MIN_WIDTH + extra_w + self.time_label.sizeHint().width())
 
     def _labelled_width(self, button: QPushButton) -> int:
         if not self._transport_compact:

@@ -439,6 +439,16 @@ def mutate_1015_and_1054_media(
     ]
     added_lanes: list[bytes] = []
     for nt in audio_tracks:
+        if nt.lane_placements:
+            if len(nt.lane_placements) != len(nt.lane_indices):
+                raise PtxValidationError(
+                    f"Track {nt.track_name!r} lane_placements count ({len(nt.lane_placements)}) != lane_indices count ({len(nt.lane_indices)})"
+                )
+            for lane_entries in nt.lane_placements:
+                added_lanes.append(
+                    serialize_lane_1052(nt.track_name, lane_entries, wrap_1050=True, wrap_version=3, lane_version=3)
+                )
+            continue
         if nt.clip_indices and len(nt.clip_indices) != len(nt.lane_indices):
             raise PtxValidationError(
                 f"Track {nt.track_name!r} clip_indices count ({len(nt.clip_indices)}) != lane_indices count ({len(nt.lane_indices)})"

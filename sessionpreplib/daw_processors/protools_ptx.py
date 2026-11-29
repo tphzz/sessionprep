@@ -16,6 +16,7 @@ from ..models import ParamSpec, SessionContext, TrackContext
 from ..ptx import (
     AaxTrimAvailability,
     LeafAudioInput,
+    OfflineFadeRequest,
     PtxPatchBuilder,
     PtxSession,
     PtxSessionAudit,
@@ -25,12 +26,26 @@ from ..ptx import (
     probe_supported_trim_plugins,
 )
 from ..ptx.models import PTX_MAGIC
+from ..ptx.patch_builder import empty_patch_summary
 from ..signal_flow import (
     GAIN_MODE_CLIP_AND_FADER,
     GAIN_MODE_CLIP_UNITY,
     GAIN_MODE_FADER_ONLY,
     GAIN_MODE_NONE,
     resolve_track_staging,
+)
+from ..strip_silence import (
+    STRIP_ALL_SILENT_KEEP_WHOLE,
+    STRIP_ALL_SILENT_SKIP_EMPTY,
+    STRIP_REF_POST_GAIN,
+    STRIP_REF_RAW,
+    STRIP_SCOPE_ALL_TRACKS,
+    STRIP_SCOPE_GROUP_OPT_IN,
+    STRIP_SCOPE_OFF,
+    ResolvedTrackStrip,
+    StripSilenceParams,
+    default_group_strip_silence,
+    resolve_track_strip_decision,
 )
 from . import ptsl_helpers as ptslh
 
@@ -140,6 +155,108 @@ def ptx_config_params() -> list[ParamSpec]:
             ),
         ),
     ]
+
+
+def strip_silence_config_params() -> list[ParamSpec]:
+    """Return conservative Pro Tools Strip Silence (non-destructive subclip) parameters."""
+    return [
+        ParamSpec(
+            key="protools_strip_scope", type=str, default=STRIP_SCOPE_GROUP_OPT_IN,
+            choices=[STRIP_SCOPE_OFF, STRIP_SCOPE_GROUP_OPT_IN, STRIP_SCOPE_ALL_TRACKS],
+            choice_labels={
+                STRIP_SCOPE_OFF: "Off (disabled globally)",
+                STRIP_SCOPE_GROUP_OPT_IN: "Opt-in by group (per-track override)",
+                STRIP_SCOPE_ALL_TRACKS: "All audio tracks (per-track override)",
+            },
+            label="Strip Silence Scope",
+            description="Controls which audio tracks receive non-destructive Strip Silence subclip placement.",
+        ),
+        ParamSpec(
+            key="protools_strip_threshold_db", type=float, default=-60.0, min=-96.0, max=-6.0,
+            widget_hint="slider",
+            label="Strip Threshold (dB)",
+            description="Peak level below which audio is treated as silence when creating non-destructive subclips.",
+        ),
+        ParamSpec(
+            key="protools_strip_min_duration_ms", type=int, default=1500, min=10, max=10000,
+            widget_hint="slider",
+            label="Min Strip Duration (ms)",
+            description="Minimum silent gap duration between active phrases before splitting into separate subclips.",
+        ),
+        ParamSpec(
+            key="protools_strip_start_pad_ms", type=int, default=25, min=0, max=2000,
+            widget_hint="slider",
+            label="Clip Start Pad (ms)",
+            description="Pre-roll margin added before each detected audio onset to preserve breath and attack transients.",
+        ),
+        ParamSpec(
+            key="protools_strip_end_pad_ms", type=int, default=100, min=0, max=5000,
+            widget_hint="slider",
+            label="Clip End Pad (ms)",
+            description="Release margin added after each active phrase to protect natural decay and room tails.",
+        ),
+        ParamSpec(
+            key="protools_strip_micro_fade_ms", type=float, default=3.0, min=0.0, max=50.0,
+            widget_hint="slider",
+            label="Boundary Micro-Fade (ms)",
+            description="Non-overlapping fade-in/fade-out length written on internal Strip Silence cut edges (0 disables).",
+        ),
+        ParamSpec(
+            key="protools_strip_detection_ref", type=str, default=STRIP_REF_RAW,
+            choices=[STRIP_REF_RAW, STRIP_REF_POST_GAIN],
+            choice_labels={
+                STRIP_REF_RAW: "Raw source audio (pre-Clip Gain)",
+                STRIP_REF_POST_GAIN: "Post-Clip Gain audio",
+            },
+            label="Detection Reference",
+            description="Whether Strip Threshold is evaluated against raw source peaks or post-Clip Gain peaks.",
+        ),
+        ParamSpec(
+            key="protools_strip_all_silent_policy", type=str, default=STRIP_ALL_SILENT_KEEP_WHOLE,
+            choices=[STRIP_ALL_SILENT_KEEP_WHOLE, STRIP_ALL_SILENT_SKIP_EMPTY],
+            choice_labels={
+                STRIP_ALL_SILENT_KEEP_WHOLE: "Keep whole clip untouched + warn",
+                STRIP_ALL_SILENT_SKIP_EMPTY: "Skip empty track (no clip placed)",
+            },
+            label="If Entire Track Is Below Threshold",
+            description="Safety behavior when every block of an opted-in track falls below Strip Threshold.",
+        ),
+    ]
+
+
+def resolve_group_strip_opt_in(group_name: str | None, session: SessionContext) -> bool:
+    """Return whether *group_name* is opted in to Strip Silence in *session*'s active groups."""
+    if not group_name:
+        return False
+    gui_cfg = session.config.get("gui")
+    groups = gui_cfg.get("groups", []) if isinstance(gui_cfg, dict) else []
+    target_lc = group_name.strip().lower()
+    for g in groups:
+        if isinstance(g, dict) and str(g.get("name", "")).strip().lower() == target_lc:
+            if "strip_silence" in g:
+                return bool(g["strip_silence"])
+            return default_group_strip_silence(group_name, is_new_group=False)
+    return default_group_strip_silence(group_name, is_new_group=False)
+
+
+def resolve_protools_track_strip(
+    session: SessionContext,
+    entry_id: str,
+    group_name: str | None,
+    *,
+    scope: str,
+    base_params: StripSilenceParams,
+    strip_overrides: Mapping[str, Any] | None = None,
+) -> ResolvedTrackStrip:
+    """Resolve effective Strip Silence settings for one Phase 3 track entry."""
+    override = strip_overrides.get(entry_id) if isinstance(strip_overrides, Mapping) else None
+    group_opt_in = resolve_group_strip_opt_in(group_name, session)
+    return resolve_track_strip_decision(
+        scope=scope,
+        group_opt_in=group_opt_in,
+        base_params=base_params,
+        override=override if isinstance(override, Mapping) else None,
+    )
 
 
 @dataclass(frozen=True)
@@ -791,13 +908,15 @@ def apply_post_close_ptx_patches(
     allow_donorless_trim_synthesis: bool = True,
     track_volumes_db: dict[str, float] | None = None,
     group_actions: list[FolderGroupAction] | None = None,
+    fades: Sequence[OfflineFadeRequest] | None = None,
+    deselect_all_tracks: bool = True,
 ) -> tuple[bytes, dict[str, Any]]:
-    """Apply No Input, Clip Gain, Slot A Trim, Track/Bus Faders, and Folder Groups/VCAs in one atomic pass."""
+    """Apply No Input, Clip Gain, Slot A Trim, Track/Bus Faders, Fades, Folder Groups/VCAs, and clean deselection."""
     with PtxPatchBuilder.from_file(session_path) as builder:
         if clear_input_tracks:
             builder.clear_track_inputs(clear_input_tracks)
         if clip_gains_db:
-            builder.set_clip_gains(clip_gains_db)
+            builder.set_clip_gains(clip_gains_db, skip_empty_tracks=True)
         if slot_a_trims_db:
             builder.set_slot_a_trim_gains(
                 slot_a_trims_db,
@@ -807,8 +926,12 @@ def apply_post_close_ptx_patches(
             )
         if track_volumes_db:
             builder.set_track_volumes(track_volumes_db)
+        if fades:
+            builder.add_fades(fades)
         if group_actions:
             _queue_group_actions(builder, group_actions)
+        if deselect_all_tracks:
+            builder.deselect_all_tracks()
         return builder.commit()
 
 
@@ -942,10 +1065,11 @@ def run_post_close_ptx_enhancement(
     pan_law_db: float = -3.0,
     bus_fader_overrides: Mapping[str, float] | None = None,
     aax_availability: AaxTrimAvailability | None = None,
+    fades: Sequence[OfflineFadeRequest] | None = None,
 ) -> tuple[bytes | None, dict[str, Any], SignalFlowGraph | None]:
     """Build signal-flow DAG, clip-gain/fader maps, and VCA groups, then patch ``.ptx`` atomically."""
     if not created_tracks or not is_valid_ptx_file(session_path):
-        return None, {"cleared_inputs": {}, "clip_gains": {}, "slot_a_trims": {}, "volumes": {}, "groups": []}, None
+        return None, empty_patch_summary(), None
 
     raw_bytes = Path(session_path).read_bytes()
     ptx = PtxSession.from_bytes(raw_bytes)
@@ -989,8 +1113,8 @@ def run_post_close_ptx_enhancement(
         )
         slot_a_trims_db = _merge_graph_volumes(graph, created_names, track_volumes_db)
 
-    if not (created_names or clip_gains_db or slot_a_trims_db or track_volumes_db or group_actions):
-        return None, {"cleared_inputs": {}, "clip_gains": {}, "slot_a_trims": {}, "volumes": {}, "groups": []}, graph
+    if not (created_names or clip_gains_db or slot_a_trims_db or track_volumes_db or group_actions or fades):
+        return None, empty_patch_summary(), graph
 
     orig_bytes, meta = apply_post_close_ptx_patches(
         session_path,
@@ -1001,5 +1125,6 @@ def run_post_close_ptx_enhancement(
         allow_donorless_trim_synthesis=allow_synth,
         track_volumes_db=track_volumes_db or None,
         group_actions=group_actions or None,
+        fades=fades or None,
     )
     return orig_bytes, meta, graph

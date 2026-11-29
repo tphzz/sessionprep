@@ -340,6 +340,22 @@ def parse_2015_metadata(blk: bytes, *, start: int = 9) -> tuple[str, int | None,
     return comment, color_idx, is_solo_safe, first_2038, height_px
 
 
+def _parse_2015_is_selected(blk: bytes, *, start: int = 9) -> bool:
+    """Return True when a track mixer strip's ``0x2015`` view block marks the track selected."""
+    s15 = find_subchunks(blk, 0x2015, start=start)
+    if not s15:
+        return False
+    b15 = s15[-1]
+    if len(b15) < 18 or b15[9] != 0x5A:
+        return False
+    f_sz = struct.unpack_from("<I", b15, 12)[0]
+    f_tag = struct.unpack_from("<H", b15, 16)[0]
+    fend = 16 + f_sz
+    if f_tag not in (0x2038, 0x203A, 0x203B) or f_sz < 2 or fend >= len(b15):
+        return False
+    return bool(b15[fend])
+
+
 def _parse_midi_strip_timebase(track: PtxTrack, blk: bytes, strip_tag: int) -> None:
     if track.track_type == "Midi" or strip_tag == 0x2620:
         s2611 = find_subchunks(blk, 0x2611)
@@ -384,6 +400,7 @@ def parse_track_flags(track: PtxTrack, blk: bytes, ara_plugins: list[PtxAraPlugi
     if comment:
         track.comment = comment
     track.is_solo_safe = solo_safe
+    track.is_selected = _parse_2015_is_selected(blk, start=9)
     if height_px is not None:
         track.track_height_px = height_px
         track.track_height_name = TRACK_HEIGHT_MAP.get(height_px, f"{height_px}px")

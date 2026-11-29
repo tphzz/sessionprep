@@ -19,6 +19,11 @@ from ..ptx import (
     build_annotated_signal_flow,
     closest_pt_color_index,
 )
+from ..strip_silence import (
+    STRIP_SCOPE_GROUP_OPT_IN,
+    ResolvedTrackStrip,
+    StripSilenceParams,
+)
 from .protools_ptx import (
     GAIN_MODE_CLIP_AND_FADER,
     GAIN_MODE_CLIP_UNITY,
@@ -29,6 +34,7 @@ from .protools_ptx import (
     plan_empty_folders_and_vcas,
     plan_folder_groups_and_vcas,
     resolve_protools_track_staging,
+    resolve_protools_track_strip,
     resolve_protools_trim_availability,
 )
 from .protools_ptx_media import TargetAudioSpec, resolve_target_audio_spec
@@ -72,6 +78,7 @@ class PlannedAudioTrack:
     staging: ProToolsTrackStaging
     color_index: int = 0xFFFE
     group_label: str = ""
+    strip_decision: ResolvedTrackStrip | None = None
 
 
 @dataclass(frozen=True)
@@ -156,6 +163,7 @@ def _build_planned_track(
     *,
     auto_route: bool,
     warnings: list[str],
+    strip_decision: ResolvedTrackStrip | None = None,
 ) -> PlannedAudioTrack:
     raw_bus = resolve_ancestor_routing_bus(ptx, folder_trk) if auto_route else None
     sp = ptx.signal_path_by_name(raw_bus) if raw_bus else None
@@ -188,6 +196,7 @@ def _build_planned_track(
         source_filepath=staging.filepath, staging=staging,
         color_index=_resolve_group_color_index(group_label, session),
         group_label=group_label,
+        strip_decision=strip_decision,
     )
 
 
@@ -200,6 +209,9 @@ def _plan_audio_tracks(
     *,
     auto_route: bool,
     gain_mode: str,
+    strip_scope: str = STRIP_SCOPE_GROUP_OPT_IN,
+    strip_params: StripSilenceParams | None = None,
+    strip_overrides: Mapping[str, Any] | None = None,
 ) -> _PlannedTracksBundle:
     if session.config.get("_use_processed") is True and session.prepare_state != "ready":
         raise ValueError("Prepared audio is out of date. Run Prepare again (or uncheck Use Processed).")
@@ -207,6 +219,7 @@ def _plan_audio_tracks(
     out_map = {t.filename: t for t in session.output_tracks}
     folder_lookup = {str(f.get("id", "")): f for f in folders}
     used_names = {t.name.lower() for t in ptx.tracks}
+    base_strip = (strip_params or StripSilenceParams()).validated()
 
     planned: list[PlannedAudioTrack] = []
     leaf_entries: dict[str, tuple[TrackContext, ProToolsTrackStaging]] = {}
@@ -235,9 +248,14 @@ def _plan_audio_tracks(
         except (ValueError, OSError) as exc:
             excluded[track.filename] = str(exc)
             continue
+        group_label = entry.group or track.group or ""
+        strip_dec = resolve_protools_track_strip(
+            session, eid, group_label,
+            scope=strip_scope, base_params=base_strip, strip_overrides=strip_overrides,
+        )
         item = _build_planned_track(
             ptx, session, eid, entry, track, folder_trk, staging, used_names,
-            auto_route=auto_route, warnings=warnings,
+            auto_route=auto_route, warnings=warnings, strip_decision=strip_dec,
         )
         planned.append(item)
         leaf_entries[item.track_name.lower()] = (track, staging)
@@ -385,6 +403,9 @@ def build_protools_creation_plan(
     remove_unused_aux_tracks: bool = True,
     bus_fader_overrides: Mapping[str, float] | None = None,
     aax_availability: AaxTrimAvailability | None = None,
+    strip_scope: str = STRIP_SCOPE_GROUP_OPT_IN,
+    strip_params: StripSilenceParams | None = None,
+    strip_overrides: Mapping[str, Any] | None = None,
     compute_signal_flow: bool = True,
     progress_cb: Callable[[int, int, str], None] | None = None,
     cancel_cb: Callable[[], bool] | None = None,
@@ -400,7 +421,9 @@ def build_protools_creation_plan(
     if trim_warn and has_template_trim_donor(ptx, resolved_trim):
         trim_warn = None
     bundle = _plan_audio_tracks(
-        ptx, session, assignments, folders, track_order, auto_route=auto_route, gain_mode=gain_mode,
+        ptx, session, assignments, folders, track_order,
+        auto_route=auto_route, gain_mode=gain_mode,
+        strip_scope=strip_scope, strip_params=strip_params, strip_overrides=strip_overrides,
     )
     warnings = list(bundle.warnings)
     if trim_warn:

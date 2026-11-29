@@ -2490,6 +2490,14 @@ the dummy channels to enable the Mel Spectrogram, RMS envelope, and audio playba
 If a peak cache finishes building *while* the UI is blocked loading audio, the UI
 aggressively pushes the new peak cache to instantly resolve the loading state.
 
+### 18.6 Pro Tools Strip Silence Engine & Phase 3 Live Preview
+
+Non-destructive Strip Silence is layered strictly across library DSP, `.ptx`/PTSL backends, and a dedicated Phase 3 preview controller (zero Strip Silence UI in Phase 2):
+
+- **Pure DSP (`sessionpreplib/strip_silence.py`):** Computes a compact 1 ms channel-linked `StripPeakEnvelope` in bounded streaming chunks (`compute_peak_envelope`, `compute_peak_envelope_for_file`) and vectorized subclip intervals (`compute_strip_regions_from_envelope` in `< 1 ms` typical), plus `resolve_track_strip_decision` and `default_group_strip_silence`.
+- **Offline `.ptx` & Live PTSL (`sessionpreplib/ptx/writer.py`, `writer_media_mutations.py`, `patch_clips.py`, `daw_processors/protools_ptx*.py`, `ptsl_helpers.py`, `protools.py`):** `OfflineAudioTrackRequest.clips` emits unplaced parent clips + sorted non-overlapping child subclips across `0x262A`/`0x1054`/`0x2637`; `patch_add_fades_on_buffer` / `PtxPatchBuilder.add_fades` writes all micro-fades in one O(F) pass; Live PTSL rescales mixed-SR coordinates and uses `CId_CreateAudioClips` (`127`) + `CId_SpotClipsByID` (`124`) with a `< 2025.06` Samples-counter `SetTimelineSelection` + `Clear` fallback.
+- **Phase 3 Preview & Preferences GUI (`sessionprepgui/daw/strip_bar.py`, `strip_controller.py`, `prefs/param_form.py`, `prefs/protools_prefs.py`, `waveform/widget.py`, `waveform/panel.py`):** `StripSilencePreviewController` manages a bounded LRU envelope cache (`OrderedDict`, max 64, keyed by `(filepath, st_mtime_ns)`), generation-guarded background workers (`_StripEnvelopeWorker`, `_Phase3AudioWorker`, `WaveformLoadWorker`), immediate read-only `WaveformWidget` overlays (`set_strip_silence_overlay`), `Skip stripped gaps` playback cursor jumping (`next_kept_playback_sample`), and dotted `session_overrides` defaults without mutating global Preferences or adding state to `SessionPrepWindow` mixins.
+
 ---
 
 ## 19. Migration Notes

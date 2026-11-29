@@ -29,6 +29,7 @@ from ..tracks.group_utils import group_color_map, normalize_session_groups, tint
 from ..tracks.table_widgets import _PHASE_SETUP, _SETUP_RIGHT_PLACEHOLDER, _SETUP_RIGHT_TREE
 from .page import DawSetupPage
 from .signal_flow_controller import SignalFlowController
+from .strip_controller import StripSilencePreviewController
 
 log = logging.getLogger(__name__)
 
@@ -42,6 +43,7 @@ class DawTransferController(QObject):
     edit_protools_config_requested = Signal()
     edit_daw_config_requested = Signal(str)
     open_log_viewer_requested = Signal()
+    session_config_overrides_changed = Signal()
 
     def __init__(
         self,
@@ -51,6 +53,7 @@ class DawTransferController(QObject):
         on_capture_session_state: Callable[[], dict[str, Any]],
         on_enqueue_batch_item: Callable[[Any], bool],
         on_is_prepare_running: Callable[[], bool],
+        playback: Any = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
@@ -76,6 +79,11 @@ class DawTransferController(QObject):
             get_dp_options=self._dawproject_options,
             parent=self,
         )
+        self.strip_ctrl = StripSilencePreviewController(
+            self._state, self._shell, self.page, playback=playback, parent=self
+        )
+        self.strip_ctrl.strip_summary_changed.connect(self._refresh_protools_summary_text)
+        self.strip_ctrl.session_config_overrides_changed.connect(self._on_strip_session_defaults_saved)
         self._shell.register_phase_progress_layout(_PHASE_SETUP, self.page.main_layout)
         self._connect_page_signals()
         self.configure_daw_processors()
@@ -123,6 +131,7 @@ class DawTransferController(QObject):
         self._last_leaf_shift_db = 0.0
         self.page.edit_config_btn.setEnabled(False)
         self.signal_flow_ctrl.clear_workspace()
+        self.strip_ctrl.clear_workspace()
         self.page.right_stack.setCurrentIndex(_SETUP_RIGHT_PLACEHOLDER)
         self.page.project_name_edit.clear()
         self._refresh_offline_ptx_readiness()
@@ -136,12 +145,22 @@ class DawTransferController(QObject):
     def dispose(self) -> None:
         self.pending_after_check = None
         self.signal_flow_ctrl.dispose()
+        self.strip_ctrl.dispose()
         for attr in ("check_worker", "fetch_worker", "transfer_worker"):
             worker = getattr(self, attr, None)
             if isinstance(worker, QThread) and isValid(worker) and worker.isRunning():
                 worker.requestInterruption()
                 worker.wait()
             setattr(self, attr, None)
+
+    def _on_strip_session_defaults_saved(self) -> None:
+        """Immediately apply session-local Strip Silence defaults to active DAW processors."""
+        flat = self._state.flat_config()
+        for dp in self._state.daw_processors:
+            dp.configure(flat)
+        if self._state.active_daw_processor is not None:
+            self._state.active_daw_processor.configure(flat)
+        self.session_config_overrides_changed.emit()
 
     def mark_signal_flow_stale(self) -> None:
         """Invalidate any cached Signal Flow preview after Phase 2 or config edits."""
@@ -305,6 +324,11 @@ class DawTransferController(QObject):
         if mode == "dawproject":
             self._sync_dawproject_summary()
             return
+        self._refresh_protools_summary_text()
+
+    def _refresh_protools_summary_text(self) -> None:
+        if self.signal_flow_ctrl.active_daw_mode() != "protools":
+            return
         opts = self._protools_ptx_options()
         route_s = "On" if opts["auto_route"] else "Off"
         grp_s = f"On ({opts['group_type']})" if opts["auto_group_folders"] else "Off"
@@ -312,9 +336,11 @@ class DawTransferController(QObject):
         bus_s = f"On ({opts['pan_law_db']:.1f} dB pan law)" if opts["stage_bus_faders"] else "Off"
         is_offline = _is_offline_ptx_processor(self._state.active_daw_processor)
         prefix = "Pro Tools (Offline .ptx)" if is_offline else "Pro Tools (Live PTSL + .ptx)"
+        strip_s = self.strip_ctrl.format_summary_fragment()
+        tail = f"  \u00b7  {strip_s}" if strip_s else ""
         summary = (
             f"{prefix}: Gain: {opts['gain_mode']}  \u00b7  Auto-route: {route_s}  \u00b7  "
-            f"Groups: {grp_s}{vca_s}  \u00b7  Bus staging: {bus_s}"
+            f"Groups: {grp_s}{vca_s}  \u00b7  Bus staging: {bus_s}{tail}"
         )
         self.page.ptx_summary_label.setText(summary)
         self.page.ptx_summary_label.setToolTip(summary)
@@ -430,6 +456,7 @@ class DawTransferController(QObject):
         self.configure_daw_processors()
         self.populate_daw_combo(self.matching_daw_id(active_id, previous))
         self.signal_flow_ctrl.mark_stale()
+        self.strip_ctrl.refresh_setup_table_cells()
         self.update_lifecycle_buttons()
 
     def daw_operation_running(self) -> bool:
@@ -665,6 +692,7 @@ class DawTransferController(QObject):
         self.update_use_processed_action()
         self.setup_table_refresh_requested.emit()
         self.signal_flow_ctrl.mark_stale()
+        self.strip_ctrl.invalidate_audio_cache()
 
     def update_use_processed_action(self) -> None:
         cb = self.page.use_processed_cb
@@ -1230,6 +1258,9 @@ class DawTransferController(QObject):
             remove_act.triggered.connect(
                 lambda _c=False, eid=entry_id: self.remove_transfer_entry(eid)
             )
+        selected_ids = self.strip_ctrl._selected_entry_ids()
+        target_ids = selected_ids if entry_id in selected_ids else [entry_id]
+        self.strip_ctrl.append_context_menu_actions(menu, target_ids, entry_id)
         menu.exec(self.page.setup_table.viewport().mapToGlobal(pos))
 
     def duplicate_transfer_entry(self, source_entry_id: str) -> None:
@@ -1332,6 +1363,11 @@ class DawTransferController(QObject):
                 track_order[folder_id] = kept
             else:
                 track_order.pop(folder_id, None)
+        strip_overrides = dp_state.get("strip_overrides")
+        if isinstance(strip_overrides, dict):
+            for entry_id in list(strip_overrides):
+                if entry_id not in valid_ids:
+                    strip_overrides.pop(entry_id, None)
 
     def remove_transfer_entry(self, entry_id: str) -> None:
         if not self._state.session:

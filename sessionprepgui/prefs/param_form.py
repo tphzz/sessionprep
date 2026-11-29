@@ -12,7 +12,7 @@ from html import escape
 from typing import Any, Protocol, runtime_checkable
 from collections.abc import Callable
 
-from PySide6.QtCore import QEvent, QPoint, QRect, QSize, Qt, Signal
+from PySide6.QtCore import QEvent, QLocale, QPoint, QRect, QSize, Qt, Signal
 from PySide6.QtGui import QIcon, QPainter, QPixmap
 
 from ..controls import FormActionButton, FormBrowseButton, FormDoubleSpinBox, FormSpinBox
@@ -35,6 +35,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QPushButton,
+    QSlider,
     QSpinBox,
     QStyle,
     QStyleOptionButton,
@@ -143,6 +144,157 @@ def _build_double_spin_widget(spec: Any, value: Any) -> QWidget:
     return w
 
 
+class SliderSpinWidget(QWidget):
+    """Inline horizontal QSlider paired with a native Fusion spinbox.
+
+    Hides the slider automatically inside narrow panes (row width < 340 px) and
+    ignores mouse-wheel events while unfocused so scrolling forms never mutates values.
+    """
+
+    valueChanged = Signal(object)
+    _NARROW_HIDE_PX = 340
+
+    def __init__(self, spec: Any, value: Any, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._param_spec = spec
+        self._is_float = spec.type in ((int, float), float)
+        self._lo = float(spec.min) if spec.min is not None else -100.0
+        self._hi = float(spec.max) if spec.max is not None else 100.0
+        self._step = self._choose_slider_step(spec)
+        self._steps = max(1, int(round((self._hi - self._lo) / self._step)))
+        self._syncing = False
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(8)
+
+        self.slider = QSlider(Qt.Orientation.Horizontal, self)
+        self.slider.setRange(0, self._steps)
+        self.slider.setMinimumWidth(84)
+        self.slider.setMaximumWidth(150)
+        self.slider.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.slider.installEventFilter(self)
+
+        suffix = self._unit_suffix(spec)
+        if self._is_float:
+            self.spin: QSpinBox | QDoubleSpinBox = _build_double_spin_widget(spec, value)  # type: ignore[assignment]
+            self.spin.setDecimals(1)
+            self.spin.setLocale(QLocale.c())
+            if suffix:
+                self.spin.setSuffix(suffix)
+        else:
+            sb = FormSpinBox(self)
+            sb.setMinimum(int(self._lo))
+            sb.setMaximum(int(self._hi))
+            if suffix:
+                sb.setSuffix(suffix)
+            sb.setValue(int(value) if value is not None else int(spec.default))
+            self.spin = sb
+        self.spin.setFixedWidth(92)
+        self.spin.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.spin.installEventFilter(self)
+
+        lay.addWidget(self.slider, 1)
+        lay.addWidget(self.spin, 0)
+        self.setValue(value if value is not None else spec.default)
+        self.slider.valueChanged.connect(self._on_slider_changed)
+        self.spin.valueChanged.connect(self._on_spin_changed)
+
+    @staticmethod
+    def _unit_suffix(spec: Any) -> str:
+        label = str(getattr(spec, "label", "") or "")
+        if "(dB)" in label:
+            return " dB"
+        if "(ms)" in label:
+            return " ms"
+        return ""
+
+    @staticmethod
+    def _choose_slider_step(spec: Any) -> float:
+        key = str(getattr(spec, "key", ""))
+        if "threshold" in key or "fade" in key:
+            return 0.5
+        if "min_duration" in key:
+            return 25.0
+        if "pad" in key:
+            return 5.0
+        hi = float(spec.max) if spec.max is not None else 100.0
+        lo = float(spec.min) if spec.min is not None else 0.0
+        span = hi - lo
+        return 0.5 if spec.type in ((int, float), float) else max(1.0, round(span / 200.0))
+
+    def eventFilter(self, watched: Any, event: QEvent) -> bool:
+        if watched in (self.slider, self.spin):
+            if event.type() == QEvent.Type.Wheel and not watched.hasFocus():
+                event.ignore()
+                return True
+            if event.type() == QEvent.Type.ShortcutOverride and getattr(event, "key", lambda: None)() == Qt.Key.Key_Space:
+                event.accept()
+                return True
+        if watched is self.parentWidget() and event.type() == QEvent.Type.Resize:
+            self._update_narrow_visibility()
+        return super().eventFilter(watched, event)
+
+    def showEvent(self, event: Any) -> None:
+        super().showEvent(event)
+        parent = self.parentWidget()
+        if parent is not None:
+            parent.installEventFilter(self)
+        self._update_narrow_visibility()
+
+    def resizeEvent(self, event: Any) -> None:
+        super().resizeEvent(event)
+        self._update_narrow_visibility()
+
+    def _update_narrow_visibility(self) -> None:
+        parent = self.parentWidget()
+        avail = parent.width() if parent is not None and parent.width() > 0 else self.width()
+        self.slider.setVisible(avail <= 0 or avail >= self._NARROW_HIDE_PX)
+
+    def value(self) -> int | float:
+        return float(self.spin.value()) if self._is_float else int(self.spin.value())
+
+    def setValue(self, val: Any) -> None:
+        self._syncing = True
+        try:
+            num = float(val)
+            clamped = max(self._lo, min(self._hi, num))
+            if self._is_float:
+                self.spin.setValue(clamped)  # type: ignore[arg-type]
+            else:
+                self.spin.setValue(int(round(clamped)))  # type: ignore[arg-type]
+            pos = int(round((clamped - self._lo) / self._step))
+            self.slider.setValue(max(0, min(self._steps, pos)))
+        finally:
+            self._syncing = False
+
+    def _on_slider_changed(self, pos: int) -> None:
+        if self._syncing:
+            return
+        val = max(self._lo, min(self._hi, self._lo + pos * self._step))
+        self._syncing = True
+        try:
+            if self._is_float:
+                self.spin.setValue(round(val, 2))  # type: ignore[arg-type]
+            else:
+                self.spin.setValue(int(round(val)))  # type: ignore[arg-type]
+        finally:
+            self._syncing = False
+        self.valueChanged.emit(self.value())
+
+    def _on_spin_changed(self, _val: Any) -> None:
+        if self._syncing:
+            return
+        cur = float(self.spin.value())
+        pos = int(round((cur - self._lo) / self._step))
+        self._syncing = True
+        try:
+            self.slider.setValue(max(0, min(self._steps, pos)))
+        finally:
+            self._syncing = False
+        self.valueChanged.emit(self.value())
+
+
 def _build_widget(
     spec: Any,
     value: Any,
@@ -161,6 +313,8 @@ def _build_widget(
         )
         _set_widget_value(picker, value)
         return picker
+    if hint == "slider" and spec.type in (int, float, (int, float)):
+        return SliderSpinWidget(spec, value)
 
     if spec.choices is not None:
         w: QWidget = QComboBox()
@@ -198,6 +352,9 @@ def _set_widget_value(widget: QWidget, value: Any) -> None:
     if isinstance(widget, PathPicker):   # checked before QLineEdit (PathPicker contains one)
         widget.set_value(str(value) if value is not None else "")
         return
+    if isinstance(widget, SliderSpinWidget):
+        widget.setValue(value)
+        return
     if isinstance(widget, QComboBox):
         idx = widget.findData(value)
         if idx >= 0:
@@ -219,6 +376,8 @@ def _set_widget_value(widget: QWidget, value: Any) -> None:
 def _read_widget(widget: QWidget) -> Any:
     """Read the current value from a widget created by _build_widget."""
     if isinstance(widget, PathPicker):   # checked before QLineEdit (PathPicker contains one)
+        return widget.value()
+    if isinstance(widget, SliderSpinWidget):
         return widget.value()
     spec = widget._param_spec
     if isinstance(widget, QComboBox):
@@ -675,7 +834,8 @@ def _build_param_row(
     else:
         row.addStretch(1)
         row.addWidget(w, 0)
-        reset_btn = _FieldResetButton(w)
+        reset_companion = w.spin if isinstance(w, SliderSpinWidget) else w
+        reset_btn = _FieldResetButton(reset_companion)
         reset_btn.setParent(row_container)
         reset = (
             partial(_set_widget_value, w, spec.default)

@@ -739,6 +739,31 @@ post-close pass with automatic rollback if Pro Tools fails to reopen the session
   Creates or updates a Mix/Edit group per populated folder and links each group
   to its matching template VCA master (supporting up to 104 groups across all
   four Pro Tools banks).
+- **Non-Destructive Strip Silence (`protools_strip_scope`, default `group_opt_in`; `protools_strip_threshold_db`, default `-60.0`; `protools_strip_min_duration_ms`, default `1500`; `protools_strip_start_pad_ms`, default `25`; `protools_strip_end_pad_ms`, default `100`; `protools_strip_micro_fade_ms`, default `3.0`; `protools_strip_detection_ref`, default `raw`; `protools_strip_all_silent_policy`, default `keep_whole_warn`):**
+  Splits silent gaps out of opted-in audio tracks as non-destructive Pro Tools
+  subclips while preserving the full whole-file parent clip in the Clip List so
+  any edge can be trimmed out later inside Pro Tools:
+  - **Scope & Group Opt-In:** Defaults conservatively to `group_opt_in` (only
+    groups checked in **Preferences › Global › Groups › Strip Silence** — built-in
+    `Kick`, `Snare`, `Toms`, `VOX`, `BGs`, `FX` — are stripped; sustained/ambient
+    groups stay whole; newly added groups start checked). Can also be set to
+    `off` (disabled globally, overridable per track) or `all_tracks`.
+  - **Phase 3 Live Preview & Per-Track Overrides:** Phase 3 displays a `Strip`
+    status column for Pro Tools targets (`Auto (On) · N`, `Auto (Off)`,
+    `Force On · N`, `Force Off`, `Custom (...) · N`, or `⚠ All below thr`) and an
+    expandable bottom **Waveform preview** with immediate live sliders,
+    real-time subclip/pad/threshold overlays, **Skip stripped gaps** audition
+    playback, **Apply to \<Group\>** (skipping `Force Off` tracks),
+    session-local **Save as Session Default**, and an interactive amber recovery
+    banner (`Lower Threshold (-6 dB)` / `Force Off`) when a track falls entirely
+    below threshold.
+  - **Offline `.ptx` & Live PTSL Execution:** Offline `.ptx` mode emits the
+    unplaced whole-file parent clip plus channel-linked child subclips, applies
+    uniform Clip Gain to all placed subclips, and writes internal boundary
+    micro-fades in a single pass. Live PTSL mode uses `CreateAudioClips` +
+    `SpotClipsByID` on Pro Tools `2025.06+` (with a `SetMainCounterFormat` +
+    `SetTimelineSelection` + `Clear` fallback on older versions) and adds
+    boundary micro-fades in the post-close `.ptx` pass.
 - **Signal-Flow Bus Gain Staging, Slot A Trim Plugins & Phase 3 Inspector (`protools_stage_bus_faders`, default `true`; `protools_pan_law_db`, default `-3.0`):**
   Reconstructs the template's audio routing graph, sums the time-aligned,
   gain-adjusted audio tracks in topological order to measure summed Peak dBFS,
