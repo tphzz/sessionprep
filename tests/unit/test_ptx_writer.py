@@ -277,11 +277,14 @@ def test_structured_builders_are_blob_free_and_validate_inputs():
     uid, bus_uid = generate_ptx_uuid(), generate_ptx_uuid()
     ui_raw = build_audio_ui_entry_2589()
     ui_aux = build_audio_ui_entry_2589(track_type="Aux")
+    ui_midi = build_audio_ui_entry_2589(track_type="Midi")
+    ui_inst = build_audio_ui_entry_2589(track_type="Instrument")
     st_routed = build_audio_mixer_strip_261c("Synth", uid, 2, (118, bus_uid, "KIK"), track_ordinal_1based=2, id_base=8000, color_index=29)
     st_routed_2 = build_audio_mixer_strip_261c("Synth", uid, 2, (118, bus_uid, "KIK"), track_ordinal_1based=2, id_base=8000, color_index=29)
     mo_unrouted = build_audio_mixer_strip_261c("Kick", uid, 1, None, track_ordinal_1based=3, id_base=8010, color_index=25)
     assert len(ui_raw) == 271
     assert len(ui_aux) == 283
+    assert len(ui_midi) == 273 and len(ui_inst) == 273
     assert st_routed != st_routed_2  # fresh unique send-slot UUIDv4s per synthesized strip
     for chunk in (ui_raw, st_routed, mo_unrouted):
         low = chunk.lower()
@@ -1292,6 +1295,8 @@ def test_offline_ptx_audio_waveform_view_pan_lfe_and_clip_gain_breakpoint(tmp_pa
     from sessionpreplib.ptx.codec import find_subchunks, parse_control_curve
 
     assert len(build_audio_ui_entry_2589(track_type=" audio ")) == 271
+    assert len(build_audio_ui_entry_2589(track_type=" midi ")) == 273
+    assert len(build_audio_ui_entry_2589(track_type=" instrument ")) == 273
     with pytest.raises(PtxValidationError):
         build_audio_ui_entry_2589(track_type=123)  # type: ignore[arg-type]
 
@@ -1322,6 +1327,7 @@ def test_offline_ptx_audio_waveform_view_pan_lfe_and_clip_gain_breakpoint(tmp_pa
         extra_tracks=(
             OfflineNonAudioTrackRequest("AuxBus", "Aux", channels=2),
             OfflineNonAudioTrackRequest("InstTrack", "Instrument", channels=2),
+            OfflineNonAudioTrackRequest("MidiTrack", "Midi"),
         ),
         clip_gains_db={"Kick": -10.8, "Snare": -6.0},
     ))
@@ -1336,9 +1342,15 @@ def test_offline_ptx_audio_waveform_view_pan_lfe_and_clip_gain_breakpoint(tmp_pa
     for audio_name in ("Kick", "Snare"):
         _t, ui = by_name[audio_name]
         assert len(ui) == 271 and len(find_subchunks(ui, 0x2038)) == 6 and len(find_subchunks(ui, 0x203B)) == 2
-    for non_audio_name in ("AuxBus", "InstTrack"):
-        _t, ui = by_name[non_audio_name]
-        assert len(ui) == 283 and len(find_subchunks(ui, 0x2038)) == 2 and len(find_subchunks(ui, 0x203B)) == 6
+    for midi_name in ("InstTrack", "MidiTrack"):
+        _t, ui = by_name[midi_name]
+        c3a = find_subchunks(ui, 0x203A)
+        assert len(ui) == 273 and not find_subchunks(ui, 0x2038) and not find_subchunks(ui, 0x203B)
+        assert [struct.unpack_from("<H", c, len(c) - 2)[0] for c in c3a] == [
+            0x0101, 0x0101, 0x0303, 0x0303, 0x0101, 0x0101, 0x0101, 0x0101,
+        ]
+    _t, aux_ui = by_name["AuxBus"]
+    assert len(aux_ui) == 283 and len(find_subchunks(aux_ui, 0x2038)) == 2 and len(find_subchunks(aux_ui, 0x203B)) == 6
 
     for stereo_name in ("Kick", "AuxBus", "InstTrack"):
         trk, _ui = by_name[stereo_name]
@@ -1361,8 +1373,8 @@ def test_offline_ptx_audio_waveform_view_pan_lfe_and_clip_gain_breakpoint(tmp_pa
 
 
 def test_synthesized_2587_and_271b_audio_state_patching(tmp_path: Path):
-    """Synthesizing missing 0x2587 emits waveform for Audio, volume for non-Audio, and patches 271 B cleanly."""
-    from sessionpreplib.ptx import patch_track_states
+    """Synthesizing missing 0x2587 emits waveform/notes/volume by track type and patches 271/273 B cleanly."""
+    from sessionpreplib.ptx import OfflineNonAudioTrackRequest, patch_track_states
     from sessionpreplib.ptx.codec import find_subchunks
 
     no_ui_ptxt = tmp_path / "NoUI.ptxt"
@@ -1379,12 +1391,14 @@ def test_synthesized_2587_and_271b_audio_state_patching(tmp_path: Path):
         ptxt_path=no_ui_ptxt, output_ptx_path=st.ptx_path, session_dir=st.session_dir,
         sample_rate=48000, bit_depth=24, audio_files=af,
         tracks=(OfflineAudioTrackRequest("Kick", channels=1, parent_folder_name="KIK", audio_file_index=0, length_samples=4800, clip_base_name="Kick"),),
+        extra_tracks=(OfflineNonAudioTrackRequest("MidiTrack", "Midi"),),
     ))
     assert 0x2587 not in PtxSession.from_file(r2.ptx_path).chunk_map
 
-    # Trigger _insert_synthesized_2587 via folder_open + patch Audio height/hidden simultaneously
+    # Trigger _insert_synthesized_2587 via folder_open + patch Audio and Midi states simultaneously
     patched_bytes, _ = patch_track_states(
-        r2.ptx_path.read_bytes(), {"KIK": {"folder_open": False}, "Kick": {"height": "Large", "hidden": True}},
+        r2.ptx_path.read_bytes(),
+        {"KIK": {"folder_open": False}, "Kick": {"height": "Large", "hidden": True}, "MidiTrack": {"height": "Large", "hidden": True}},
     )
     dec2, _ = decrypt_ptx(patched_bytes)
     assert validate_index_0002(dec2) is True
@@ -1393,17 +1407,25 @@ def test_synthesized_2587_and_271b_audio_state_patching(tmp_path: Path):
     m2 = {t.name: (t, e2[i]) for i, t in enumerate(s2.tracks)}
     kick_t, kick_ui = m2["Kick"]
     kik_t, kik_ui = m2["KIK"]
+    midi_t, midi_ui = m2["MidiTrack"]
     assert len(kick_ui) == 271 and len(find_subchunks(kick_ui, 0x2038)) == 6
     assert kick_t.track_height_name == "Large" and kick_t.is_hidden is True
+    assert len(midi_ui) == 273 and len(find_subchunks(midi_ui, 0x203A)) == 8
+    assert midi_t.track_height_name == "Large" and midi_t.is_hidden is True
     assert len(kik_ui) == 283 and len(find_subchunks(kik_ui, 0x203B)) == 6 and kik_t.is_folder_open is False
 
-    # Re-patching an existing 271 B Audio 0x2589 entry updates trailer without corrupting 0x2038 subchunks
-    repatched, _ = patch_track_states(patched_bytes, {"Kick": {"height": "Small", "hidden": False}})
+    # Re-patching existing 271 B Audio & 273 B MIDI 0x2589 entries updates trailers without corrupting view subchunks
+    repatched, _ = patch_track_states(
+        patched_bytes, {"Kick": {"height": "Small", "hidden": False}, "MidiTrack": {"height": "Small", "hidden": False}},
+    )
+    dec3, _ = decrypt_ptx(repatched)
+    assert validate_index_0002(dec3) is True
     s3 = PtxSession.from_bytes(repatched)
-    kick3_idx = s3.track_by_name("Kick").index  # type: ignore[union-attr]
-    kick3_ui = find_subchunks(s3.chunk_map[0x2587].raw, 0x2589)[kick3_idx]
-    assert len(kick3_ui) == 271 and len(find_subchunks(kick3_ui, 0x2038)) == 6
-    assert s3.tracks[kick3_idx].track_height_name == "Small" and s3.tracks[kick3_idx].is_hidden is False
+    e3 = find_subchunks(s3.chunk_map[0x2587].raw, 0x2589)
+    for nm, exp_len, exp_tag, exp_cnt in (("Kick", 271, 0x2038, 6), ("MidiTrack", 273, 0x203A, 8)):
+        t3 = s3.track_by_name(nm)
+        assert t3 is not None and t3.track_height_name == "Small" and t3.is_hidden is False
+        assert len(e3[t3.index]) == exp_len and len(find_subchunks(e3[t3.index], exp_tag)) == exp_cnt
 
 
 def test_static_clip_gain_record_u64_and_patch_clip_gain_at(tmp_path: Path):

@@ -107,13 +107,18 @@ def _z_2038(flag: int = 0) -> bytes:
     return build_zchunk(0x2038, _z_2037() + bytes([flag]), version=1)
 
 
+def _z_203a(val: int = 0x0101) -> bytes:
+    return build_zchunk(0x203A, _z_2037() + struct.pack("<H", val), version=2)
+
+
 def _z_203b(val: int = 1) -> bytes:
     return build_zchunk(0x203B, _z_2037() + struct.pack("<I", val), version=1)
 
 
-def _z_2580() -> bytes:
+def _z_2580(lane_chunk: bytes | None = None) -> bytes:
+    lane = _z_203b(1) if lane_chunk is None else lane_chunk
     gap = struct.pack("<HHIHI", 0xFFFF, 0, 0xFFFF, 0, 0xFFFF_FFFF)
-    return build_zchunk(0x2580, b"\x00" + _z_203b(1) + gap + _z_203b(1) + b"\x00\xff\xff", version=5)
+    return build_zchunk(0x2580, b"\x00" + lane + gap + lane + b"\x00\xff\xff", version=5)
 
 
 def build_audio_ui_entry_2589(
@@ -124,26 +129,32 @@ def build_audio_ui_entry_2589(
     is_folder_open: bool = True,
     track_type: str = "Audio",
 ) -> bytes:
-    """Build a canonical ``0x2589`` (v11) per-track UI state entry (waveform for Audio, volume otherwise)."""
+    """Build a canonical ``0x2589`` (v11) per-track UI state entry (waveform/notes/volume by track type)."""
     _check_uint(track_index, 0xFFFF, "track_index")
     _check_uint(height_px, 0xFFFF, "height_px")
     if not isinstance(track_type, str):
         raise PtxValidationError(f"track_type must be a string, got {track_type!r}")
     closed_b = 0 if is_folder_open else 1
     hid_b = 0 if is_visible else 1
-    view_chunk = _z_2038(0) if track_type.strip().lower() == "audio" else _z_203b(1)
+    tt_norm = track_type.strip().lower()
+    if tt_norm == "audio":
+        view_chunk, anchor_chunk, c2580 = _z_2038(0), _z_2038(0), _z_2580()
+    elif tt_norm in ("midi", "instrument"):
+        view_chunk, anchor_chunk, c2580 = _z_203a(0x0101), _z_203a(0x0101), _z_2580(_z_203a(0x0303))
+    else:
+        view_chunk, anchor_chunk, c2580 = _z_203b(1), _z_2038(0), _z_2580()
     body = (
         struct.pack("<HHH", track_index, 1 if is_visible else 0, height_px)
         + view_chunk
         + b"\x00" + struct.pack("<IHHHH", 2, 0x3D09, 0, 0, 0x0017)
         + view_chunk
         + b"\x00" + struct.pack("<H", 0x3D09) + b"\x00" + struct.pack("<d", 0.5) + (b"\x00" * 18) + struct.pack("<I", 1)
-        + _z_2580()
+        + c2580
         + struct.pack("<dIi", -1.0, 0, -1)
-        + _z_2038(0)
+        + anchor_chunk
         + view_chunk
         + view_chunk
-        + _z_2038(0)
+        + anchor_chunk
         + bytes([hid_b, closed_b, hid_b, 0, 0, 0]) + struct.pack("<H", height_px)
     )
     return build_zchunk(0x2589, body, version=11)
@@ -761,10 +772,6 @@ def build_basic_folder_mixer_strip_263b(
     return build_zchunk(0x263B, c2619 + b"\x01\x00\x00" + c4701 + b"\x00", version=5)
 
 
-def _z_203a(val: int = 0x0101) -> bytes:
-    return build_zchunk(0x203A, _z_2037() + struct.pack("<H", val), version=2)
-
-
 def _build_midi_control_2611(*, is_instrument: bool) -> bytes:
     b2036 = (
         bytes([0x60]) + (b"\x00" * 7) + bytes([0x40]) + (b"\x00" * 7)
@@ -777,11 +784,7 @@ def _build_midi_control_2611(*, is_instrument: bool) -> bytes:
 
 def _build_midi_view_2010(*, color_index: int, track_ordinal_1based: int) -> bytes:
     c2434 = build_zchunk(0x2434, struct.pack("<I", 4) + b"\x00\x00\x00\x3c\x00", version=1)
-    c2580 = build_zchunk(
-        0x2580,
-        b"\x00" + _z_203a(0x0303) + struct.pack("<HHIHI", 0xFFFF, 0, 0xFFFF, 0, 0xFFFF_FFFF) + _z_203a(0x0303) + b"\x00\xff\xff",
-        version=5,
-    )
+    c2580 = _z_2580(_z_203a(0x0303))
     b2015 = (
         _z_203a(0x0101)
         + b"\x00\x01" + struct.pack("<IH", 0, 0x005C) + (b"\x00" * 5) + struct.pack("<d", 33.0 / 62.0) + b"\x00"

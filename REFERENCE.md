@@ -691,9 +691,10 @@ post-close pass with automatic rollback if Pro Tools fails to reopen the session
   writes complete Pro Tools `.ptx` sessions directly from `.ptxt`/`.ptx` templates
   (including templates with pre-existing audio tracks, clips, and playlists) —
   including folder placement, `No Input`, Routing Folder bus output assignment, track
-  colors, whole-file clips spotted at sample 0, Clip Gain, Slot A Trim, Track/Bus
-  Faders, VCA-linked Folder Groups, and empty folder/VCA/orphaned Aux cleanup — with
-  no running Pro Tools instance required.
+  colors, native Edit Window track views (`waveform` for Audio, `notes`/`clips` for
+  MIDI/Instrument, `volume` for Aux/Folder/VCA/Master), whole-file or stripped clips,
+  Clip Gain, Slot A Trim, Track/Bus Faders, VCA-linked Folder Groups, and empty
+  folder/VCA/orphaned Aux cleanup — with no running Pro Tools instance required.
 - **Automatic Folder Output Routing (`protools_auto_route_folders`, default `true`), Empty Folder/VCA & Orphaned Aux Cleanup (`protools_remove_unused_aux_tracks`, default `true`), and Audio Track `No Input` Clearing:**
   Routes each newly created audio track's Main Output to its parent Routing
   Folder's input bus (walking up through nested Basic Folders when necessary),
