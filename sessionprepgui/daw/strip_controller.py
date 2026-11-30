@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import logging
 import os
@@ -18,6 +19,10 @@ from shiboken6 import isValid
 import soundfile as sf
 
 from sessionpreplib.audio import format_duration
+from sessionpreplib.daw_processors.dawproject_signal_flow import (
+    GAIN_MODE_TRIM_AND_FADER,
+    resolve_dawproject_track_staging,
+)
 from sessionpreplib.daw_processors.protools_ptx import (
     GAIN_MODE_CLIP_AND_FADER,
     resolve_protools_track_staging,
@@ -234,6 +239,7 @@ class StripSilencePreviewController(QObject):
         page: DawSetupPage,
         playback: PlaybackController | None = None,
         *,
+        get_dawproject_topology: Callable[[], Any] | None = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
@@ -241,6 +247,7 @@ class StripSilencePreviewController(QObject):
         self._shell = shell
         self._page = page
         self._playback = playback
+        self._get_dawproject_topology = get_dawproject_topology
 
         self._envelopes: OrderedDict[tuple[str, int], StripPeakEnvelope] = OrderedDict()
         self._audio_cache: OrderedDict[tuple[str, int], tuple[np.ndarray, int, dict[str, Any]]] = OrderedDict()
@@ -368,11 +375,24 @@ class StripSilencePreviewController(QObject):
         dp = self._state.active_daw_processor
         return dp is not None and str(getattr(dp, "id", "")).startswith("protools")
 
+    def is_dawproject_active(self) -> bool:
+        dp = self._state.active_daw_processor
+        return dp is not None and str(getattr(dp, "id", "")).startswith("dawproject")
+
+    def is_strip_silence_supported(self) -> bool:
+        return self.is_protools_active() or self.is_dawproject_active()
+
+    def _active_strip_key_prefix(self) -> str:
+        return "dawproject_strip_" if self.is_dawproject_active() else "protools_strip_"
+
     def _strip_scope(self) -> str:
-        return str(self._state.flat_config().get("protools_strip_scope", STRIP_SCOPE_GROUP_OPT_IN))
+        key = f"{self._active_strip_key_prefix()}scope"
+        return str(self._state.flat_config().get(key, STRIP_SCOPE_GROUP_OPT_IN))
 
     def _base_params(self) -> StripSilenceParams:
-        return StripSilenceParams.from_mapping(self._state.flat_config(), prefix="protools_strip_")
+        return StripSilenceParams.from_mapping(
+            self._state.flat_config(), prefix=self._active_strip_key_prefix()
+        )
 
     def _strip_overrides(self, *, create: bool = False) -> dict[str, dict[str, Any]]:
         session, dp = self._state.session, self._state.active_daw_processor
@@ -437,10 +457,38 @@ class StripSilencePreviewController(QObject):
         trk = next((t for t in session.output_tracks if t.filename == entry.output_filename), None)
         if trk is None:
             return 0.0
-        gain_mode = str(self._state.flat_config().get("protools_gain_mode", GAIN_MODE_CLIP_AND_FADER))
+        flat = self._state.flat_config()
+        if self.is_dawproject_active():
+            dp = self._state.active_daw_processor
+            gain_mode = str(flat.get("dawproject_gain_mode", GAIN_MODE_TRIM_AND_FADER))
+            insert_trim = bool(flat.get("dawproject_insert_track_trim", True))
+            apply_trim = bool(flat.get("dawproject_apply_trim_gain", False))
+            ceiling = float(getattr(dp, "fader_ceiling_db", 6.0)) if dp is not None else 6.0
+            topo = self._get_dawproject_topology() if self._get_dawproject_topology is not None else None
+            fmt = "Stereo" if (trk.channels and trk.channels >= 2) else "Mono"
+            fmt_bounds = getattr(topo, "calibrated_bounds_by_format", {}).get(fmt) if topo is not None else None
+            if fmt_bounds is None and topo is not None and bool(getattr(topo, "has_calibrated_donor", False)):
+                dmin, dmax = getattr(topo, "donor_min_db", None), getattr(topo, "donor_max_db", None)
+                if dmin is not None and dmax is not None:
+                    fmt_bounds = (float(dmin), float(dmax))
+            eff_apply = apply_trim and insert_trim and (fmt_bounds is not None)
+            try:
+                dp_staging = resolve_dawproject_track_staging(
+                    session,
+                    trk,
+                    gain_mode=gain_mode,
+                    apply_trim_gain=eff_apply,
+                    fader_ceiling_db=ceiling,
+                    leaf_trim_min_db=fmt_bounds[0] if fmt_bounds is not None else None,
+                    leaf_trim_max_db=fmt_bounds[1] if fmt_bounds is not None else None,
+                )
+                return float(dp_staging.trim_gain_db)
+            except Exception:
+                return 0.0
+        gain_mode = str(flat.get("protools_gain_mode", GAIN_MODE_CLIP_AND_FADER))
         try:
-            staging = resolve_protools_track_staging(session, trk, gain_mode=gain_mode)
-            return float(staging.clip_gain_db)
+            pt_staging = resolve_protools_track_staging(session, trk, gain_mode=gain_mode)
+            return float(pt_staging.clip_gain_db)
         except Exception:
             pr = next(iter(trk.processor_results.values()), None) if trk.processor_results else None
             return float(pr.gain_db) if pr is not None else 0.0
@@ -474,7 +522,7 @@ class StripSilencePreviewController(QObject):
     # ── Setup table Column 7 cells & summary bar ─────────────────────────
 
     def on_daw_mode_deactivated(self) -> None:
-        """Clear Strip Silence playback/overlay state when switching away from Pro Tools."""
+        """Clear Strip Silence playback/overlay state when switching to a DAW without Strip Silence."""
         self._current_result = None
         self._active_clip_end = None
 
@@ -482,7 +530,7 @@ class StripSilencePreviewController(QObject):
         """Populate Column 7 (Strip) for all rows and schedule missing envelopes."""
         table = self._page.setup_table
         session = self._state.session
-        if session is None or not self.is_protools_active():
+        if session is None or not self.is_strip_silence_supported():
             self._current_result = None
             self._active_clip_end = None
             self.strip_summary_changed.emit()
@@ -589,7 +637,7 @@ class StripSilencePreviewController(QObject):
         if generation != self._env_generation or not isinstance(env, StripPeakEnvelope):
             return
         self._put_envelope(filepath, int(mtime_ns), env)
-        if self._state.session is None or not self.is_protools_active():
+        if self._state.session is None or not self.is_strip_silence_supported():
             return
         for entry in self._state.session.transfer_manifest:
             if self._resolve_audio_path(entry) == filepath:
@@ -601,8 +649,8 @@ class StripSilencePreviewController(QObject):
         self.strip_summary_changed.emit()
 
     def format_summary_fragment(self) -> str:
-        """Return compact summary snippet appended to Phase 3 Pro Tools summary bar (O(N) cached)."""
-        if not self.is_protools_active():
+        """Return compact summary snippet appended to Phase 3 DAW summary bar (O(N) cached)."""
+        if not self.is_strip_silence_supported():
             return ""
         scope = self._strip_scope()
         session = self._state.session
@@ -664,7 +712,7 @@ class StripSilencePreviewController(QObject):
     def _first_strip_enabled_row(self) -> int | None:
         table = self._page.setup_table
         session = self._state.session
-        if session is None or not self.is_protools_active():
+        if session is None or not self.is_strip_silence_supported():
             return None
         entry_map = {e.entry_id: e for e in session.transfer_manifest}
         for row in range(table.rowCount()):
@@ -680,7 +728,7 @@ class StripSilencePreviewController(QObject):
         if (
             self._auto_expanded_this_session
             or self._user_manually_collapsed
-            or not self.is_protools_active()
+            or not self.is_strip_silence_supported()
             or self._state.session is None
             or self._page.setup_table.rowCount() <= 0
         ):
@@ -711,13 +759,13 @@ class StripSilencePreviewController(QObject):
 
     @Slot(bool)
     def _on_strip_toggle(self, checked: bool) -> None:
-        is_pt = self.is_protools_active()
-        self._page.strip_bar.setVisible(checked and is_pt)
+        supported = self.is_strip_silence_supported()
+        self._page.strip_bar.setVisible(checked and supported)
         self._recompute_active_overlay()
 
     def _sync_active_entry_ui(self) -> None:
         entry = self._find_entry(self._active_entry_id)
-        if entry is None or not self.is_protools_active():
+        if entry is None or not self.is_strip_silence_supported():
             self._current_result = None
             self._active_clip_end = None
             self._page.strip_bar.set_all_silent_warning("", -60.0, False)
@@ -744,7 +792,7 @@ class StripSilencePreviewController(QObject):
 
     def _recompute_active_overlay(self) -> tuple[ResolvedTrackStrip | None, StripSilenceResult | None]:
         entry = self._find_entry(self._active_entry_id)
-        if entry is None or not self.is_protools_active() or not self._page.strip_toggle_btn.isChecked():
+        if entry is None or not self.is_strip_silence_supported() or not self._page.strip_toggle_btn.isChecked():
             self._current_result = None
             self._active_clip_end = None
             self._page.wf_panel.waveform.clear_strip_silence_overlay()
@@ -789,7 +837,7 @@ class StripSilencePreviewController(QObject):
 
     def _set_badge(self, text: str) -> None:
         badge = self._page.strip_badge_label
-        wanted = bool(text) and self.is_protools_active() and self._page.strip_toggle_btn.isChecked()
+        wanted = bool(text) and self.is_strip_silence_supported() and self._page.strip_toggle_btn.isChecked()
         badge.setText(text)
         badge.setProperty("wantedVisible", wanted)
         badge.setVisible(wanted and self._page.wf_panel.is_expanded())
@@ -797,7 +845,7 @@ class StripSilencePreviewController(QObject):
     @Slot()
     def _on_params_changed(self) -> None:
         entry = self._find_entry(self._active_entry_id)
-        if entry is None or not self.is_protools_active():
+        if entry is None or not self.is_strip_silence_supported():
             return
         params = self._page.strip_bar.read_params(self._base_params())
         overrides = self._strip_overrides(create=True)
@@ -820,7 +868,7 @@ class StripSilencePreviewController(QObject):
 
     def set_entries_override(self, entry_ids: list[str], mode: str) -> None:
         """Apply a Strip Silence override mode to one or more Phase 3 manifest entries."""
-        if not entry_ids or not self.is_protools_active():
+        if not entry_ids or not self.is_strip_silence_supported():
             return
         overrides = self._strip_overrides(create=True)
         cur_params = self._page.strip_bar.read_params(self._base_params())
@@ -862,15 +910,18 @@ class StripSilencePreviewController(QObject):
     def _on_save_session_default(self) -> None:
         params = self._page.strip_bar.read_params(self._base_params())
         ov = self._state.session_overrides
-        prefix = "daw_processors.protools."
-        ov[f"{prefix}protools_strip_threshold_db"] = params.threshold_db
-        ov[f"{prefix}protools_strip_min_duration_ms"] = int(round(params.min_strip_duration_ms))
-        ov[f"{prefix}protools_strip_start_pad_ms"] = int(round(params.start_pad_ms))
-        ov[f"{prefix}protools_strip_end_pad_ms"] = int(round(params.end_pad_ms))
-        ov[f"{prefix}protools_strip_micro_fade_ms"] = params.micro_fade_ms
+        if self.is_dawproject_active():
+            section, key_prefix, label = "daw_processors.dawproject.", "dawproject_strip_", "DAWproject"
+        else:
+            section, key_prefix, label = "daw_processors.protools.", "protools_strip_", "Pro Tools"
+        ov[f"{section}{key_prefix}threshold_db"] = params.threshold_db
+        ov[f"{section}{key_prefix}min_duration_ms"] = int(round(params.min_strip_duration_ms))
+        ov[f"{section}{key_prefix}start_pad_ms"] = int(round(params.start_pad_ms))
+        ov[f"{section}{key_prefix}end_pad_ms"] = int(round(params.end_pad_ms))
+        ov[f"{section}{key_prefix}micro_fade_ms"] = params.micro_fade_ms
         self.session_config_overrides_changed.emit()
         self.refresh_setup_table_cells()
-        self._shell.show_status("Saved Strip Silence parameters as session-local Pro Tools defaults.")
+        self._shell.show_status(f"Saved Strip Silence parameters as session-local {label} defaults.")
 
     @Slot()
     def _on_lower_threshold(self) -> None:
@@ -886,8 +937,8 @@ class StripSilencePreviewController(QObject):
     # ── Context menu integration ─────────────────────────────────────────
 
     def append_context_menu_actions(self, menu: QMenu, entry_ids: list[str], clicked_entry_id: str) -> None:
-        """Append Pro Tools Strip Silence override and preview actions to the setup-table menu."""
-        if not self.is_protools_active() or not entry_ids:
+        """Append Strip Silence override and preview actions to the setup-table menu."""
+        if not self.is_strip_silence_supported() or not entry_ids:
             return
         menu.addSeparator()
         sub = menu.addMenu("Strip Silence")
@@ -1135,7 +1186,7 @@ class StripSilencePreviewController(QObject):
 
     def _effective_gap_mode(self) -> str:
         if (
-            not self.is_protools_active()
+            not self.is_strip_silence_supported()
             or self._current_result is None
             or not self._current_result.regions
         ):

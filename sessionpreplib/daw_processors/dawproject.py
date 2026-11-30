@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import logging
 import math
 import os
@@ -25,14 +25,29 @@ from ..signal_flow import (
     TrackStagingPlan,
     build_signal_flow,
 )
+from ..strip_silence import (
+    STRIP_SCOPE_GROUP_OPT_IN,
+    StripPeakEnvelope,
+    StripSilenceParams,
+    StripSilenceResult,
+    compute_peak_envelopes_parallel,
+    compute_strip_regions_for_file,
+    compute_strip_regions_from_envelope,
+)
 from .dawproject_signal_flow import (
+    DawprojectTemplateAudit,
+    audit_dawproject_template,
     dawproject_config_params,
     dawproject_host_limits,
+    dawproject_strip_silence_config_params,
     dawproject_xml_to_mixer_session,
     normalize_dawproject_trim_plugin,
     patch_dawproject_channel_volumes_xml,
     prune_orphaned_submix_channels_xml,
+    read_dawproject_project_xml,
     resolve_dawproject_track_staging,
+    resolve_dawproject_track_strip,
+    strip_known_audio_ext as _strip_known_audio_ext,
 )
 from .dawproject_vst3 import (
     has_calibrated_vst3_trim_donor,
@@ -44,6 +59,48 @@ from .dawproject_vst3 import (
 
 log = logging.getLogger(__name__)
 _model_registry_lock = RLock()
+
+
+def _dedup_against_template(base_name: str, template_names_lc: set[str]) -> str:
+    """Disambiguate *base_name* only when it collides with a pre-existing template track name."""
+    low = base_name.strip().lower()
+    if not low or low not in template_names_lc:
+        return base_name
+    n = 2
+    while f"{base_name}_{n}".lower() in template_names_lc:
+        n += 1
+    resolved = f"{base_name}_{n}"
+    template_names_lc.add(resolved.lower())
+    return resolved
+
+
+def _build_metadata_xml(source: zipfile.ZipFile, project_name: str) -> bytes | None:
+    """Ensure ``metadata.xml`` carries ``<Title>`` when absent/empty, preserving existing template metadata."""
+    from lxml import etree
+
+    title_text = (project_name or "").strip()
+    names_lc = {m.replace("\\", "/").lower(): m for m in source.namelist()}
+    existing_member = names_lc.get("metadata.xml")
+    if existing_member is None:
+        meta = etree.Element("MetaData")
+        if title_text:
+            t_el = etree.SubElement(meta, "Title")
+            t_el.text = title_text
+        return etree.tostring(meta, xml_declaration=True, encoding="UTF-8")
+    if not title_text:
+        return None
+    try:
+        meta = etree.fromstring(source.read(existing_member))
+    except Exception:
+        return None
+    existing_title = meta.find("Title")
+    if existing_title is not None and (existing_title.text or "").strip():
+        return None
+    if existing_title is None:
+        existing_title = etree.Element("Title")
+        meta.insert(0, existing_title)
+    existing_title.text = title_text
+    return etree.tostring(meta, xml_declaration=True, encoding="UTF-8")
 
 
 def _with_model_registry(method):
@@ -78,7 +135,7 @@ def _load_template_project(template: zipfile.ZipFile):
     from dawproject import Project, Referenceable
     from lxml import etree
 
-    root = etree.fromstring(template.read("project.xml"))
+    root = etree.fromstring(read_dawproject_project_xml(template))
     Referenceable.reset_id()
     reserved = (n[2:] for n in root.xpath("//@id") if n.startswith("id") and n[2:].isdecimal())
     Referenceable.ID = max(map(int, reserved), default=-1) + 1
@@ -312,23 +369,38 @@ def _load_transfer_leaf_audio(track: TrackContext, plan: TrackStagingPlan) -> Le
     )
 
 
+@dataclass(slots=True)
+class _DawprojectPatchTelemetry:
+    """Granular Slot 1 Trim and fader changes recorded during archive save."""
+
+    leaf_trims: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
+    bus_trims: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
+    patched_faders: dict[str, float] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class _ArchivePatchState:
+    next_id: Any
+    used_members: set[str]
+    state_counter: list[int]
+    extra_blobs: dict[str, bytes]
+    telemetry: _DawprojectPatchTelemetry | None = None
+
+
 def _insert_leaf_vst3_trims(
     root: Any,
     leaf_xml_records: list[tuple[str, Any, TrackContext, TrackStagingPlan, str]],
     donors: tuple[Any, ...],
+    patch_state: _ArchivePatchState,
     *,
     apply_trim_gain: bool,
     trim_plugin: str = "auto",
-    next_id: Any,
-    used_members: set[str],
-    state_counter: list[int],
-    extra_blobs: dict[str, bytes],
 ) -> dict[str, TrackStagingPlan]:
     """Insert Slot 1 VST3 trims onto leaf audio tracks; fail-closed leaf faders if gain patch fails."""
     pref = normalize_dawproject_trim_plugin(trim_plugin)
     plan_overrides: dict[str, TrackStagingPlan] = {}
     reset_vols: dict[str, float] = {}
-    for _tname, trk_el, _tc, plan, fmt in leaf_xml_records:
+    for tname, trk_el, _tc, plan, fmt in leaf_xml_records:
         ch_el = trk_el.find("Channel")
         if ch_el is None:
             continue
@@ -342,11 +414,13 @@ def _insert_leaf_vst3_trims(
         gain_applied = False
         if donor is not None:
             meta = insert_vst3_trim_slot1_xml(
-                ch_el, donor, make_element=_make_lxml_element, next_xml_id=next_id,
-                used_members=used_members, state_counter=state_counter,
-                extra_archive_blobs=extra_blobs, apply_gain_db=plan.trim_gain_db if need_gain else None,
+                ch_el, donor, make_element=_make_lxml_element, next_xml_id=patch_state.next_id,
+                used_members=patch_state.used_members, state_counter=patch_state.state_counter,
+                extra_archive_blobs=patch_state.extra_blobs, apply_gain_db=plan.trim_gain_db if need_gain else None,
             )
             gain_applied = bool(meta.get("gain_applied"))
+            if patch_state.telemetry is not None:
+                patch_state.telemetry.leaf_trims.append((tname, meta))
         if need_gain and not gain_applied and abs(plan.baked_gain_db) < 1e-9:
             log.warning("VST3 Trim gain patch skipped/failed on leaf %r; resetting fader to 0.0 dB.", cid)
             if cid:
@@ -357,7 +431,7 @@ def _insert_leaf_vst3_trims(
                 )
     if reset_vols:
         patch_dawproject_channel_volumes_xml(
-            root, reset_vols, make_element=_make_lxml_element, next_xml_id=next_id,
+            root, reset_vols, make_element=_make_lxml_element, next_xml_id=patch_state.next_id,
         )
     return plan_overrides
 
@@ -367,12 +441,9 @@ def _patch_graph_bus_trims(
     graph: SignalFlowGraph,
     mmap: Any,
     read_member: Any,
+    patch_state: _ArchivePatchState,
     *,
     trim_plugin: str = "auto",
-    next_id: Any,
-    used_members: set[str],
-    state_counter: list[int],
-    extra_blobs: dict[str, bytes],
 ) -> set[str]:
     """Patch or auto-insert calibrated Slot 1 VST3 trims on staged busses; return failed channel IDs."""
     pref = normalize_dawproject_trim_plugin(trim_plugin)
@@ -396,19 +467,28 @@ def _patch_graph_bus_trims(
                 failed_cids.add(cid)
                 continue
             meta = insert_vst3_trim_slot1_xml(
-                ch_el, donor, make_element=_make_lxml_element, next_xml_id=next_id,
-                used_members=used_members, state_counter=state_counter,
-                extra_archive_blobs=extra_blobs, apply_gain_db=target_db,
+                ch_el, donor, make_element=_make_lxml_element, next_xml_id=patch_state.next_id,
+                used_members=patch_state.used_members, state_counter=patch_state.state_counter,
+                extra_archive_blobs=patch_state.extra_blobs, apply_gain_db=target_db,
             )
             if not meta.get("gain_applied"):
                 failed_cids.add(cid)
+            elif patch_state.telemetry is not None:
+                patch_state.telemetry.bus_trims.append((bus_name, {**meta, "auto_inserted": True}))
         elif not patch_vst3_trim_slot1_xml(
             ch_el, target_db, read_member, make_element=_make_lxml_element,
-            next_xml_id=next_id, used_members=used_members,
-            state_counter=state_counter, extra_archive_blobs=extra_blobs,
+            next_xml_id=patch_state.next_id, used_members=patch_state.used_members,
+            state_counter=patch_state.state_counter, extra_archive_blobs=patch_state.extra_blobs,
         ):
             log.warning("Could not patch Slot 1 VST3 Trim on bus %r; skipping compensating fader.", bus_name)
             failed_cids.add(cid)
+        elif patch_state.telemetry is not None:
+            patch_state.telemetry.bus_trims.append((bus_name, {
+                "plugin": node.slot_a_trim_plugin or "",
+                "target_db": round(float(target_db), 1),
+                "gain_applied": True,
+                "auto_inserted": False,
+            }))
     return failed_cids
 
 
@@ -420,6 +500,7 @@ def _patch_graph_channel_volumes(
     next_id: Any,
     *,
     skip_cids: set[str] | None = None,
+    telemetry: _DawprojectPatchTelemetry | None = None,
 ) -> None:
     blocked = skip_cids or set()
     vols_to_patch: dict[str, float] = {}
@@ -433,9 +514,13 @@ def _patch_graph_channel_volumes(
         if cid and cid not in blocked and cid not in vols_to_patch:
             vols_to_patch[cid] = bus_db
     if vols_to_patch:
-        patch_dawproject_channel_volumes_xml(
+        patched = patch_dawproject_channel_volumes_xml(
             root, vols_to_patch, make_element=_make_lxml_element, next_xml_id=next_id,
         )
+        if telemetry is not None:
+            for cid, fader_db in patched.items():
+                nm = mmap.node_by_channel_id.get(cid, cid)
+                telemetry.patched_faders[nm] = fader_db
 
 
 def _collect_leaf_signal_flow_inputs(
@@ -495,6 +580,8 @@ def _apply_signal_flow_and_trims(
     opts: _DawprojectStageOptions,
     used_members: set[str],
     extra_blobs: dict[str, bytes],
+    *,
+    telemetry: _DawprojectPatchTelemetry | None = None,
 ) -> SignalFlowGraph | None:
     """Insert Slot 1 VST3 trims on leaves/busses, run signal-flow DAG, and patch staged channel volumes."""
     if not leaf_xml_records:
@@ -507,12 +594,16 @@ def _apply_signal_flow_and_trims(
         return source.read(actual) if actual else None
 
     next_id = _next_xml_id_factory(root)
-    state_counter = [0]
+    patch_state = _ArchivePatchState(next_id, used_members, [0], extra_blobs, telemetry)
     mmap = dawproject_xml_to_mixer_session(
         root, _read_member, apply_trim_gain=opts.apply_trim_gain, preferred_trim_plugin=pref,
     )
     if pref != "auto" and (opts.insert_track_trim or opts.apply_trim_gain):
-        if not any(d.trim_info.plugin_id == pref for d in mmap.donors):
+        has_usable = (
+            select_vst3_trim_donor(mmap.donors, "Stereo", require_calibrated=False, preferred_plugin_id=pref) is not None
+            or select_vst3_trim_donor(mmap.donors, "Mono", require_calibrated=False, preferred_plugin_id=pref) is not None
+        )
+        if not has_usable:
             log.warning(
                 "Requested DAWproject VST3 gain insert %r not found as a valid donor in template; "
                 "skipping Slot 1 trim auto-insertion.",
@@ -520,14 +611,17 @@ def _apply_signal_flow_and_trims(
             )
     plan_overrides = (
         _insert_leaf_vst3_trims(
-            root, leaf_xml_records, mmap.donors, apply_trim_gain=opts.apply_trim_gain, trim_plugin=pref,
-            next_id=next_id, used_members=used_members, state_counter=state_counter, extra_blobs=extra_blobs,
+            root, leaf_xml_records, mmap.donors, patch_state,
+            apply_trim_gain=opts.apply_trim_gain, trim_plugin=pref,
         )
         if opts.insert_track_trim
         else {}
     )
     leaf_cids, leaf_entries, leaf_gains = _collect_leaf_signal_flow_inputs(leaf_xml_records, plan_overrides, mmap)
-    cal_donor = select_vst3_trim_donor(mmap.donors, "Stereo", require_calibrated=True, preferred_plugin_id=pref)
+    cal_donor = (
+        select_vst3_trim_donor(mmap.donors, "Stereo", require_calibrated=True, preferred_plugin_id=pref)
+        or select_vst3_trim_donor(mmap.donors, "Mono", require_calibrated=True, preferred_plugin_id=pref)
+    )
     limits = dawproject_host_limits(
         opts.fader_ceiling_db,
         leaf_trim_min_db=cal_donor.trim_info.min_db if cal_donor else None,
@@ -548,14 +642,13 @@ def _apply_signal_flow_and_trims(
         leaf_gains=leaf_gains, bus_fader_overrides=opts.bus_fader_overrides,
     )
     failed_bus_cids = (
-        _patch_graph_bus_trims(
-            root, graph, mmap, _read_member, trim_plugin=pref, next_id=next_id,
-            used_members=used_members, state_counter=state_counter, extra_blobs=extra_blobs,
-        )
+        _patch_graph_bus_trims(root, graph, mmap, _read_member, patch_state, trim_plugin=pref)
         if opts.apply_trim_gain
         else set()
     )
-    _patch_graph_channel_volumes(root, graph, mmap, leaf_cids, next_id, skip_cids=failed_bus_cids)
+    _patch_graph_channel_volumes(
+        root, graph, mmap, leaf_cids, next_id, skip_cids=failed_bus_cids, telemetry=telemetry,
+    )
     return graph
 
 
@@ -565,6 +658,8 @@ def _write_dawproject_archive(
     root: Any,
     extra_blobs: dict[str, bytes],
     embedded_files: list[tuple[str, str]],
+    *,
+    metadata_bytes: bytes | None = None,
 ) -> None:
     from lxml import etree
 
@@ -576,11 +671,13 @@ def _write_dawproject_archive(
             etree.tostring(root, xml_declaration=True, encoding="UTF-8"),
             compress_type=zipfile.ZIP_DEFLATED,
         )
-        if "metadata.xml" not in source.namelist():
+        if metadata_bytes is not None:
+            archive.writestr("metadata.xml", metadata_bytes, compress_type=zipfile.ZIP_DEFLATED)
+        elif "metadata.xml" not in {m.replace("\\", "/").lower() for m in source.namelist()}:
             archive.writestr("metadata.xml", "<MetaData/>", compress_type=zipfile.ZIP_DEFLATED)
         for member in source.infolist():
             norm = member.filename.replace("\\", "/").lower()
-            if norm == "project.xml" or norm in extra_lc:
+            if norm == "project.xml" or norm in extra_lc or (metadata_bytes is not None and norm == "metadata.xml"):
                 continue
             _copy_zip_member(source, archive, member)
         for blob_path, blob_bytes in extra_blobs.items():
@@ -599,6 +696,7 @@ class _TemplateSaveSpec:
     session: SessionContext | None = None
     stage_options: _DawprojectStageOptions | None = None
     used_members: set[str] | None = None
+    telemetry: _DawprojectPatchTelemetry | None = None
 
 
 def _save_template(
@@ -647,8 +745,13 @@ def _save_template(
         if spec.session is not None and leaf_xml_records:
             graph = _apply_signal_flow_and_trims(
                 source, root, spec.session, leaf_xml_records, opts, members_seen, extra_blobs,
+                telemetry=spec.telemetry,
             )
-        _write_dawproject_archive(stream, source, root, extra_blobs, spec.embedded_files)
+        project_name = str(getattr(spec.session, "project_name", "") or "") if spec.session is not None else ""
+        meta_bytes = _build_metadata_xml(source, project_name)
+        _write_dawproject_archive(
+            stream, source, root, extra_blobs, spec.embedded_files, metadata_bytes=meta_bytes,
+        )
     return removed_folders, removed_buses, graph
 
 
@@ -753,7 +856,7 @@ class DawProjectDawProcessor(DawProcessor):
 
     @classmethod
     def config_params(cls) -> list[ParamSpec]:
-        return super().config_params() + dawproject_config_params()
+        return super().config_params() + dawproject_config_params() + dawproject_strip_silence_config_params()
 
     def __init__(
         self,
@@ -766,6 +869,8 @@ class DawProjectDawProcessor(DawProcessor):
         self._instance_index = instance_index
         self._template_name = template_name
         self._template_path = template_path
+        self._strip_scope: str = STRIP_SCOPE_GROUP_OPT_IN
+        self._strip_params: StripSilenceParams = StripSilenceParams()
         if instance_index is not None:
             self.id = f"dawproject_{instance_index}"
             self.name = f"DAWproject \u2013 {template_name}"
@@ -814,21 +919,49 @@ class DawProjectDawProcessor(DawProcessor):
         if saved is None:
             config[f"{self.id}_enabled"] = config.get("dawproject_enabled", True)
         super().configure(config)
+        self._strip_scope = str(
+            config.get("dawproject_strip_scope", STRIP_SCOPE_GROUP_OPT_IN) or STRIP_SCOPE_GROUP_OPT_IN
+        )
+        self._strip_params = StripSilenceParams.from_mapping(config, prefix="dawproject_strip_")
 
     # ── Lifecycle ──────────────────────────────────────────────────────
 
     def check_connectivity(self) -> tuple[bool, str]:
-        if not self._template_path:
-            return False, "No template file configured."
-        if not os.path.isfile(self._template_path):
-            return False, f"Template not found: {self._template_path}"
-        try:
-            with zipfile.ZipFile(self._template_path, "r") as zf:
-                if "project.xml" not in zf.namelist():
-                    return False, "Template ZIP missing project.xml."
-        except zipfile.BadZipFile:
-            return False, "Template file is not a valid ZIP archive."
+        audit = audit_dawproject_template(self._template_path, insert_track_trim=False, apply_trim_gain=False)
+        if not audit.is_valid:
+            return False, audit.errors[0] if audit.errors else "Invalid DAWproject template."
         return True, f"Template OK: {os.path.basename(self._template_path)}"
+
+    def audit_template(
+        self,
+        session: SessionContext | None = None,
+        *,
+        config: dict[str, Any] | None = None,
+    ) -> DawprojectTemplateAudit:
+        """Audit the configured ``.dawproject`` template against optional *session* assignments."""
+        cfg = config if config is not None else ((session.config or {}) if session is not None else {})
+        rates: list[int] = []
+        channels: list[int] = []
+        if session is not None:
+            dp_state = session.daw_state.get(self.id, {})
+            assignments = dp_state.get("assignments") or {}
+            out_map = {t.filename: t for t in session.output_tracks}
+            for entry in session.transfer_manifest:
+                if entry.entry_id in assignments:
+                    tc = out_map.get(entry.output_filename)
+                    if tc is not None:
+                        if tc.samplerate and tc.samplerate > 0:
+                            rates.append(int(tc.samplerate))
+                        if tc.channels and tc.channels > 0:
+                            channels.append(int(tc.channels))
+        return audit_dawproject_template(
+            self._template_path,
+            trim_plugin=normalize_dawproject_trim_plugin(cfg.get("dawproject_trim_plugin")),
+            insert_track_trim=bool(cfg.get("dawproject_insert_track_trim", True)),
+            apply_trim_gain=bool(cfg.get("dawproject_apply_trim_gain", False)),
+            track_sample_rates=tuple(rates),
+            track_channel_counts=tuple(channels),
+        )
 
     @_with_model_registry
     def fetch(
@@ -876,6 +1009,8 @@ class DawProjectDawProcessor(DawProcessor):
             new_state["track_order"] = track_order
         if isinstance(dp_state.get("bus_fader_overrides"), dict) and dp_state["bus_fader_overrides"]:
             new_state["bus_fader_overrides"] = dict(dp_state["bus_fader_overrides"])
+        if isinstance(dp_state.get("strip_overrides"), dict) and dp_state["strip_overrides"]:
+            new_state["strip_overrides"] = dict(dp_state["strip_overrides"])
         session.daw_state[self.id] = dict(new_state)
         return session
 
@@ -963,18 +1098,129 @@ class DawProjectDawProcessor(DawProcessor):
                 work.append((eid, fid))
         return work
 
+    def _effective_strip_settings(
+        self, session: SessionContext,
+    ) -> tuple[str, StripSilenceParams, dict[str, Any] | None]:
+        cfg = session.config or {}
+        scope = str(cfg.get("dawproject_strip_scope", self._strip_scope) or STRIP_SCOPE_GROUP_OPT_IN)
+        merged_strip = {f"dawproject_strip_{k}": v for k, v in self._strip_params.to_dict().items()}
+        for key, val in cfg.items():
+            if isinstance(key, str) and key.startswith("dawproject_strip_"):
+                merged_strip[key] = val
+        params = StripSilenceParams.from_mapping(merged_strip, prefix="dawproject_strip_")
+        dp_state = session.daw_state.get(self.id, {})
+        raw_ov = dp_state.get("strip_overrides")
+        return scope, params, raw_ov if isinstance(raw_ov, dict) else None
+
+    @staticmethod
+    def _build_track_clips(
+        track_name: str,
+        track_color: str | None,
+        out_tc: TrackContext,
+        audio_channels: int,
+        archive_audio_path: str | None,
+        strip_res: StripSilenceResult | None,
+    ) -> list[Any]:
+        from dawproject import Audio, Clip, FileReference, TimeUnit
+
+        if archive_audio_path is None:
+            return []
+        sr = float(out_tc.samplerate) if out_tc.samplerate and out_tc.samplerate > 0 else 48000.0
+        if strip_res is not None:
+            if not strip_res.regions:
+                return []
+            whole = (
+                len(strip_res.regions) == 1
+                and strip_res.regions[0].start_sample == 0
+                and strip_res.regions[0].end_sample == strip_res.total_samples
+            )
+            if not whole:
+                clips: list[Any] = []
+                multi = len(strip_res.regions) > 1
+                for idx, reg in enumerate(strip_res.regions, 1):
+                    t_start = reg.start_sample / sr
+                    t_end = reg.end_sample / sr
+                    dur = reg.length_samples / sr
+                    fade_in = (reg.fade_in_samples / sr) if reg.fade_in_samples > 0 else None
+                    fade_out = (reg.fade_out_samples / sr) if reg.fade_out_samples > 0 else None
+                    fade_unit = TimeUnit.SECONDS if (fade_in is not None or fade_out is not None) else None
+                    audio = Audio(
+                        time_unit=TimeUnit.SECONDS,
+                        file=FileReference(path=archive_audio_path, external=False),
+                        sample_rate=int(round(sr)),
+                        channels=audio_channels,
+                        duration=out_tc.duration_sec,
+                    )
+                    clips.append(
+                        Clip(
+                            content=audio,
+                            time=t_start,
+                            duration=dur,
+                            content_time_unit=TimeUnit.SECONDS,
+                            play_start=t_start,
+                            play_stop=t_end,
+                            fade_time_unit=fade_unit,
+                            fade_in_time=fade_in,
+                            fade_out_time=fade_out,
+                            name=f"{track_name}-{idx:02d}" if multi else track_name,
+                            color=track_color,
+                        )
+                    )
+                return clips
+
+        audio = Audio(
+            time_unit=TimeUnit.SECONDS,
+            file=FileReference(path=archive_audio_path, external=False),
+            sample_rate=int(round(sr)),
+            channels=audio_channels,
+            duration=out_tc.duration_sec,
+        )
+        return [
+            Clip(
+                content=audio,
+                time=0.0,
+                duration=out_tc.duration_sec,
+                content_time_unit=TimeUnit.SECONDS,
+                name=track_name,
+                color=track_color,
+            )
+        ]
+
     def _build_track_addition(
-        self, session, folder_track, dest_channel, entry, out_tc, plan: TrackStagingPlan, archive_audio_path: str,
+        self,
+        session: SessionContext,
+        folder_track: Any,
+        dest_channel: Any,
+        entry: Any,
+        out_tc: TrackContext,
+        plan: TrackStagingPlan,
+        archive_audio_path: str | None,
+        *,
+        strip_res: StripSilenceResult | None = None,
+        template_track_names_lc: set[str] | None = None,
     ):
         from dawproject import (
-            Audio, BoolParameter, Channel, Clip, Clips, ContentType,
-            FileReference, Lanes, MixerRole, RealParameter, TimeUnit, Track, Unit,
+            BoolParameter, Channel, Clips, ContentType,
+            Lanes, MixerRole, RealParameter, TimeUnit, Track, Unit,
         )
 
-        track_name = os.path.splitext(entry.daw_track_name)[0]
+        raw_name = (entry.daw_track_name or "").strip() or (out_tc.filename or "").strip() or "Track"
+        base_name = _strip_known_audio_ext(raw_name)
+        track_name = (
+            _dedup_against_template(base_name, template_track_names_lc)
+            if template_track_names_lc is not None
+            else base_name
+        )
         track_color = self._resolve_track_color(entry.group, session)
         volume = _db_to_linear(plan.fader_db)
         audio_channels = out_tc.channels if (out_tc.channels and out_tc.channels > 0) else 2
+        if audio_channels > 2:
+            log.warning(
+                "DAWproject track %r has %d channels (>2); embedding exact audioChannels while "
+                "signal-flow summing approximates as Stereo.",
+                track_name,
+                audio_channels,
+            )
         channel = Channel(
             role=MixerRole.REGULAR,
             audio_channels=audio_channels,
@@ -994,22 +1240,10 @@ class DawProjectDawProcessor(DawProcessor):
             loaded=True,
             channel=channel,
         )
-        audio = Audio(
-            time_unit=TimeUnit.SECONDS,
-            file=FileReference(path=archive_audio_path, external=False),
-            sample_rate=out_tc.samplerate,
-            channels=audio_channels,
-            duration=out_tc.duration_sec,
+        clips = self._build_track_clips(
+            track_name, track_color, out_tc, audio_channels, archive_audio_path, strip_res,
         )
-        clip = Clip(
-            content=audio,
-            time=0.0,
-            duration=out_tc.duration_sec,
-            content_time_unit=TimeUnit.SECONDS,
-            name=track_name,
-            color=track_color,
-        )
-        track_lane = Lanes(track=new_track, time_unit=TimeUnit.SECONDS, lanes=[Clips(clips=[clip])])
+        track_lane = Lanes(track=new_track, time_unit=TimeUnit.SECONDS, lanes=[Clips(clips=clips)])
         return track_name, (folder_track, new_track, track_lane, dest_channel, out_tc, plan)
 
     def _stage_options_from_session(self, session: SessionContext) -> dict[str, Any]:
@@ -1037,6 +1271,7 @@ class DawProjectDawProcessor(DawProcessor):
             if path.resolve() == Path(template.filename).resolve():
                 raise ValueError("Choose a different output path to preserve the DAWproject template.")
             path.parent.mkdir(parents=True, exist_ok=True)
+            telemetry = _DawprojectPatchTelemetry()
             removed_folders, removed_buses, graph = _save_template(
                 template, root,
                 _TemplateSaveSpec(
@@ -1045,10 +1280,24 @@ class DawProjectDawProcessor(DawProcessor):
                     session=session,
                     stage_options=_DawprojectStageOptions.from_mapping(self._stage_options_from_session(session)),
                     used_members=used_members,
+                    telemetry=telemetry,
                 ),
             )
             if graph is not None:
                 session.daw_state.setdefault(self.id, {})["signal_flow"] = graph.to_dict()
+            for tname, info in telemetry.leaf_trims:
+                results.append(DawCommandResult(DawCommand("set_slot_a_trim", tname, {
+                    "plugin": info.get("plugin"), "trim_db": info.get("target_db", 0.0),
+                    "gain_applied": bool(info.get("gain_applied")), "scope": "track",
+                }), True))
+            for bname, info in telemetry.bus_trims:
+                results.append(DawCommandResult(DawCommand("set_slot_a_trim", bname, {
+                    "plugin": info.get("plugin"), "trim_db": info.get("target_db", 0.0),
+                    "gain_applied": bool(info.get("gain_applied")),
+                    "auto_inserted": bool(info.get("auto_inserted", False)), "scope": "bus",
+                }), True))
+            for node_name, fader_db in telemetry.patched_faders.items():
+                results.append(DawCommandResult(DawCommand("set_fader", node_name, {"fader_db": fader_db}), True))
             for fname in removed_folders:
                 results.append(DawCommandResult(DawCommand("remove_empty_folder", fname, {}), True))
             for bname in removed_buses:
@@ -1067,10 +1316,10 @@ class DawProjectDawProcessor(DawProcessor):
         template: zipfile.ZipFile,
         root: Any,
         opts: dict[str, Any],
-    ) -> tuple[bool, float | None, float | None]:
-        """Verify upfront whether calibrated leaf Trim gain can be applied without balance inversion."""
+    ) -> dict[str, tuple[float, float]]:
+        """Verify upfront per-format (Mono/Stereo) calibrated leaf Trim gain bounds."""
         if not (opts["apply_trim_gain"] and opts["insert_track_trim"]):
-            return False, None, None
+            return {}
         names_lc = {m.replace("\\", "/").lower(): m for m in template.namelist()}
 
         def _read_member(rel: str) -> bytes | None:
@@ -1081,23 +1330,112 @@ class DawProjectDawProcessor(DawProcessor):
         mmap = dawproject_xml_to_mixer_session(
             root, _read_member, apply_trim_gain=True, preferred_trim_plugin=pref,
         )
-        donor = select_vst3_trim_donor(mmap.donors, "Stereo", require_calibrated=True, preferred_plugin_id=pref)
-        if donor is None:
-            return False, None, None
-        return True, donor.trim_info.min_db, donor.trim_info.max_db
+        bounds: dict[str, tuple[float, float]] = {}
+        for fmt in ("Mono", "Stereo"):
+            donor = select_vst3_trim_donor(mmap.donors, fmt, require_calibrated=True, preferred_plugin_id=pref)
+            if donor is not None:
+                bounds[fmt] = (donor.trim_info.min_db, donor.trim_info.max_db)
+        return bounds
+
+    def _resolve_track_strip_result(
+        self,
+        session: SessionContext,
+        entry: Any,
+        out_tc: TrackContext,
+        plan: TrackStagingPlan,
+        envelopes: Mapping[str, StripPeakEnvelope],
+    ) -> StripSilenceResult | None:
+        scope, base_params, strip_overrides = self._effective_strip_settings(session)
+        group_label = entry.group or out_tc.group or ""
+        dec = resolve_dawproject_track_strip(
+            session, entry.entry_id, group_label,
+            scope=scope, base_params=base_params, strip_overrides=strip_overrides,
+        )
+        if not dec.enabled:
+            return None
+        env = envelopes.get(plan.filepath)
+        if env is not None:
+            res = compute_strip_regions_from_envelope(env, dec.params, gain_db=plan.trim_gain_db)
+        else:
+            res = compute_strip_regions_for_file(plan.filepath, dec.params, gain_db=plan.trim_gain_db)
+        if res.all_below_threshold and res.kept_whole_fallback:
+            log.warning(
+                "DAWproject Strip Silence: '%s' is entirely below threshold; keeping whole clip untouched.",
+                entry.daw_track_name,
+            )
+        return res
+
+    def _precompute_strip_envelopes(
+        self,
+        session: SessionContext,
+        prepared_work: list[tuple[str, str, Any, dict[str, Any], Any, TrackContext, TrackStagingPlan]],
+    ) -> dict[str, StripPeakEnvelope]:
+        scope, base_params, strip_overrides = self._effective_strip_settings(session)
+        paths: list[str] = []
+        for eid, _fid, _ft, _fd, entry, out_tc, plan in prepared_work:
+            group_label = entry.group or out_tc.group or ""
+            dec = resolve_dawproject_track_strip(
+                session, eid, group_label,
+                scope=scope, base_params=base_params, strip_overrides=strip_overrides,
+            )
+            if dec.enabled and plan.filepath and os.path.isfile(plan.filepath):
+                paths.append(plan.filepath)
+        return compute_peak_envelopes_parallel(paths, ignore_errors=True) if paths else {}
+
+    def _prepare_transfer_work(
+        self,
+        session: SessionContext,
+        work: list[tuple[str, str]],
+        folder_track_map: dict[str, Any],
+        folder_dict_map: dict[str, Any],
+        opts: dict[str, Any],
+        leaf_trim_bounds: Mapping[str, tuple[float, float]],
+        results: list[DawCommandResult],
+    ) -> list[tuple[str, str, Any, dict[str, Any], Any, TrackContext, TrackStagingPlan]]:
+        manifest_map = {e.entry_id: e for e in session.transfer_manifest}
+        out_track_map = {t.filename: t for t in session.output_tracks}
+        prepared: list[tuple[str, str, Any, dict[str, Any], Any, TrackContext, TrackStagingPlan]] = []
+        for eid, fid in work:
+            folder_track, folder_dict, entry = folder_track_map.get(fid), folder_dict_map.get(fid), manifest_map.get(eid)
+            out_tc = out_track_map.get(entry.output_filename) if entry else None
+            if not folder_track or not folder_dict or not entry or not out_tc:
+                results.append(DawCommandResult(
+                    DawCommand("add_track", eid, {"folder_id": fid}), False,
+                    f"Folder, manifest entry, or output track not found: {fid} / {eid}",
+                ))
+                continue
+            fmt = "Stereo" if (out_tc.channels and out_tc.channels >= 2) else "Mono"
+            bounds = leaf_trim_bounds.get(fmt)
+            try:
+                plan = resolve_dawproject_track_staging(
+                    session, out_tc,
+                    gain_mode=opts["gain_mode"],
+                    apply_trim_gain=bounds is not None,
+                    fader_ceiling_db=opts["fader_ceiling_db"],
+                    leaf_trim_min_db=bounds[0] if bounds is not None else None,
+                    leaf_trim_max_db=bounds[1] if bounds is not None else None,
+                )
+            except ValueError as exc:
+                results.append(DawCommandResult(DawCommand("add_track", eid, {"folder_id": fid}), False, str(exc)))
+                continue
+            prepared.append((eid, fid, folder_track, folder_dict, entry, out_tc, plan))
+        return prepared
 
     def _add_tracks(self, session, output_path, progress_cb, template, root, project):
         dp_state = session.daw_state.get(self.id, {})
         opts = self._stage_options_from_session(session)
-        eff_leaf_apply, lt_min, lt_max = self._resolve_leaf_trim_capability(template, root, opts)
+        leaf_trim_bounds = self._resolve_leaf_trim_capability(template, root, opts)
         folder_track_map: dict[str, Any] = {}
         folder_parent_map: dict[str, Any] = {}
         self._build_folder_map(project.structure, folder_track_map, folder_parent_map)
         master_channel = _find_master_channel(root, project)
         folder_dict_map = {f["id"]: f for f in dp_state.get("folders", [])}
-        manifest_map = {e.entry_id: e for e in session.transfer_manifest}
-        out_track_map = {t.filename: t for t in session.output_tracks}
         used_members = {m.replace("\\", "/").lower() for m in template.namelist()}
+        template_track_names_lc = {
+            str(t.get("name") or "").strip().lower()
+            for t in root.findall(".//Structure//Track")
+            if not _is_folder_xml_element(t) and (t.get("name") or "").strip()
+        }
         embedded_by_source: dict[str, str] = {}
         embedded_files: list[tuple[str, str]] = []
 
@@ -1107,42 +1445,47 @@ class DawProjectDawProcessor(DawProcessor):
             progress_cb(0, total, "Building DAWproject\u2026")
 
         results: list[DawCommandResult] = []
+        prepared_work = self._prepare_transfer_work(
+            session, work, folder_track_map, folder_dict_map, opts, leaf_trim_bounds, results,
+        )
+        envelopes = self._precompute_strip_envelopes(session, prepared_work)
         additions = []
-        for step, (eid, fid) in enumerate(work):
-            folder_track = folder_track_map.get(fid)
-            folder_dict = folder_dict_map.get(fid)
-            entry = manifest_map.get(eid)
-            out_tc = out_track_map.get(entry.output_filename) if entry else None
-            if not folder_track or not folder_dict or not entry or not out_tc:
+        for step, (eid, _fid, folder_track, folder_dict, entry, out_tc, plan) in enumerate(prepared_work):
+            try:
+                strip_res = self._resolve_track_strip_result(session, entry, out_tc, plan, envelopes)
+            except (OSError, RuntimeError, ValueError) as exc:
+                log.warning("DAWproject Strip Silence failed for '%s': %s", eid, exc)
                 results.append(DawCommandResult(
-                    DawCommand("add_track", eid, {"folder_id": fid}), False,
-                    f"Folder, manifest entry, or output track not found: {fid} / {eid}",
+                    DawCommand("add_track", eid, {"folder": folder_dict.get("name", "")}),
+                    False,
+                    f"Strip Silence failed: {exc}",
                 ))
                 continue
-            try:
-                plan = resolve_dawproject_track_staging(
-                    session, out_tc,
-                    gain_mode=opts["gain_mode"],
-                    apply_trim_gain=eff_leaf_apply,
-                    fader_ceiling_db=opts["fader_ceiling_db"],
-                    leaf_trim_min_db=lt_min,
-                    leaf_trim_max_db=lt_max,
-                )
-            except ValueError as exc:
-                results.append(DawCommandResult(DawCommand("add_track", eid, {"folder_id": fid}), False, str(exc)))
-                continue
-            arcname, needs_write = _allocate_archive_audio_path(plan.filepath, used_members, embedded_by_source)
-            if needs_write:
-                embedded_files.append((plan.filepath, arcname))
+            arcname: str | None = None
+            if strip_res is None or strip_res.regions:
+                arcname, needs_write = _allocate_archive_audio_path(plan.filepath, used_members, embedded_by_source)
+                if needs_write:
+                    embedded_files.append((plan.filepath, arcname))
             dest_channel = _resolve_channel_destination(folder_track, folder_parent_map, master_channel)
             log.debug("%s: file=%s -> %s, trim=%+.2f dB, fader=%+.2f dB", eid, plan.filepath, arcname, plan.trim_gain_db, plan.fader_db)
             track_name, addition = self._build_track_addition(
                 session, folder_track, dest_channel, entry, out_tc, plan, arcname,
+                strip_res=strip_res, template_track_names_lc=template_track_names_lc,
             )
             additions.append(addition)
             results.append(DawCommandResult(
                 DawCommand("add_track", eid, {"folder": folder_dict.get("name", ""), "fader_db": plan.fader_db}), True,
             ))
+            if strip_res is not None:
+                results.append(DawCommandResult(
+                    DawCommand("strip_silence", track_name, {
+                        "clips": len(strip_res.regions),
+                        "stripped_pct": round(strip_res.stripped_ratio * 100.0, 1),
+                        "all_below_threshold": strip_res.all_below_threshold,
+                        "kept_whole_fallback": strip_res.kept_whole_fallback,
+                    }),
+                    True,
+                ))
             if progress_cb:
                 progress_cb(step + 1, total, f"Added {track_name} ({step + 1}/{total})")
 

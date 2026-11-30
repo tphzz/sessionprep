@@ -87,7 +87,12 @@ class _FakeShell:
 
 
 def _make_config(
-    ptxt_path: str, proj_dir: str, backend: str = "offline_ptx", *, add_dawproject: bool = False
+    ptxt_path: str,
+    proj_dir: str,
+    backend: str = "offline_ptx",
+    *,
+    add_dawproject: bool = False,
+    dawproject_path: str | None = None,
 ) -> dict[str, Any]:
     cfg = build_defaults()
     preset = cfg["config_presets"]["Default"]
@@ -97,7 +102,9 @@ def _make_config(
     pt["protools_templates"] = [{"group": "bnz", "name": "MixTpl", "ptxt_path": ptxt_path}]
     if add_dawproject:
         dp = preset["daw_processors"]["dawproject"]
-        dp["dawproject_templates"] = [{"name": "DP", "template_path": str(Path(proj_dir) / "t.dawproject")}]
+        dp["dawproject_templates"] = [
+            {"name": "DP", "template_path": dawproject_path or str(Path(proj_dir) / "t.dawproject")}
+        ]
     return cfg
 
 
@@ -243,7 +250,19 @@ def test_phase3_offline_ptx_ready_not_ready_stale_race_fetch_and_switch(qapp, tm
         ctrl._on_daw_fetch_result(False, "Corrupt .ptxt", None)
 
         # Valid .ptxt + missing Project directory -> Not-Ready banner visible, Create disabled
-        state.config = _make_config(str(ptxt), str(tmp_path / "MissingDir"), "offline_ptx", add_dawproject=True)
+        import zipfile
+        valid_dp = tmp_path / "valid.dawproject"
+        with zipfile.ZipFile(valid_dp, "w") as zf:
+            zf.writestr(
+                "project.xml",
+                '<?xml version="1.0" encoding="UTF-8"?><Project version="1.0"><Structure>'
+                '<Track id="t_m" name="Master" contentType="audio" loaded="true">'
+                '<Channel id="c_m" role="master" audioChannels="2"/></Track></Structure></Project>',
+            )
+        state.config = _make_config(
+            str(ptxt), str(tmp_path / "MissingDir"), "offline_ptx",
+            add_dawproject=True, dawproject_path=str(valid_dp),
+        )
         ctrl.refresh_from_config()
         assert ctrl.page.daw_check_label.text() == "\u25b2 Offline .ptx not ready"
         assert ctrl.page.offline_not_ready_banner.isVisibleTo(ctrl.page) and not ctrl.page.transfer_action.isEnabled()

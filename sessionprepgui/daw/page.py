@@ -489,12 +489,13 @@ class DawSetupPage(QWidget):
             self.no_donor_banner.hide()
         if mode != "protools":
             self.rollback_banner.hide()
+        if mode not in ("protools", "dawproject"):
             self.offline_not_ready_banner.hide()
-        is_protools = mode == "protools"
-        self.setup_table.setColumnHidden(7, not is_protools)
-        self.wf_panel.set_header_control_wanted(self.strip_toggle_btn, is_protools)
-        self.wf_panel.set_transport_control_visible(self.gap_mode_selector, is_protools)
-        if not is_protools:
+        strip_supported = mode in ("protools", "dawproject")
+        self.setup_table.setColumnHidden(7, not strip_supported)
+        self.wf_panel.set_header_control_wanted(self.strip_toggle_btn, strip_supported)
+        self.wf_panel.set_transport_control_visible(self.gap_mode_selector, strip_supported)
+        if not strip_supported:
             self.strip_bar.hide()
             self.strip_badge_label.setProperty("wantedVisible", False)
             self.strip_badge_label.hide()
@@ -553,9 +554,12 @@ class DawSetupPage(QWidget):
     def clear_rollback_notice(self) -> None:
         self.rollback_banner.hide()
 
-    def set_offline_not_ready_notice(self, message: str) -> None:
-        """Show or hide the amber Offline .ptx not-ready recovery banner."""
+    def set_offline_not_ready_notice(
+        self, message: str, *, button_text: str | None = None
+    ) -> None:
+        """Show or hide the amber offline-template not-ready recovery banner."""
         if message:
+            self.open_pt_settings_btn.setText(button_text or "Open Pro Tools Settings\u2026")
             self.offline_not_ready_label.setText(message)
             self.offline_not_ready_banner.show()
         else:

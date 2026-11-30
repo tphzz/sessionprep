@@ -340,7 +340,7 @@ def test_phase3_apply_to_group_save_session_default_wrap_and_non_protools_hide(q
         page.resize(1500, 860)
         qapp.processEvents()
         assert page.strip_bar._two_row_mode is False
-        page.set_daw_mode("dawproject")
+        page.set_daw_mode("basic")
         assert page.setup_table.isColumnHidden(7) and not page.strip_bar.isVisible() and not page.gap_mode_selector.isVisible()
     finally:
         daw_ctrl.dispose()
@@ -777,6 +777,7 @@ def test_phase3_daw_switch_dawproject_to_protools_preserves_auto_select_and_over
     cfg = build_defaults()
     dp_cfg = cfg["config_presets"]["Default"]["daw_processors"]["dawproject"]
     dp_cfg["dawproject_enabled"] = True
+    dp_cfg["dawproject_strip_scope"] = STRIP_SCOPE_OFF
     dp_cfg["dawproject_templates"] = [{"name": "Studio", "template_path": str(tmp_path / "t.dawproject")}]
     pt_cfg = cfg["config_presets"]["Default"]["daw_processors"]["protools"]
     pt_cfg["protools_enabled"] = True
@@ -803,13 +804,12 @@ def test_phase3_daw_switch_dawproject_to_protools_preserves_auto_select_and_over
     daw_ctrl.setup_table_refresh_requested.connect(tbl_ctrl.populate_setup_table)
     tbl_ctrl.setup_table_populated.connect(daw_ctrl.strip_ctrl.refresh_setup_table_cells)
     try:
-        # Start on DAWproject -> waveform stays collapsed, gap selector hidden
+        # Start on DAWproject (Strip Silence off) -> waveform stays collapsed
         dp_idx = next(i for i in range(daw_ctrl.page.daw_combo.count()) if "dawproject" in daw_ctrl.page.daw_combo.itemText(i).lower())
         pt_idx = next(i for i in range(daw_ctrl.page.daw_combo.count()) if "pro tools" in daw_ctrl.page.daw_combo.itemText(i).lower())
         daw_ctrl.page.daw_combo.setCurrentIndex(dp_idx)
         qapp.processEvents()
         assert not daw_ctrl.page.wf_panel.is_expanded()
-        assert daw_ctrl.page.gap_mode_selector.isHidden()
 
         # Switch to Pro Tools -> table rebuilds, auto-expands, keeps row 1 (02_Snare.wav) selected + overlay live!
         daw_ctrl.page.daw_combo.setCurrentIndex(pt_idx)

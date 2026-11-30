@@ -75,15 +75,19 @@ PTSL_ONLY_PARAM_KEYS: frozenset[str] = frozenset({
     "protools_template_create_timeout",
 })
 
-STRIP_SILENCE_DEPENDENT_KEYS: frozenset[str] = frozenset({
-    "protools_strip_threshold_db",
-    "protools_strip_min_duration_ms",
-    "protools_strip_start_pad_ms",
-    "protools_strip_end_pad_ms",
-    "protools_strip_micro_fade_ms",
-    "protools_strip_detection_ref",
-    "protools_strip_all_silent_policy",
-})
+STRIP_SILENCE_DEPENDENT_SUFFIXES: tuple[str, ...] = (
+    "threshold_db",
+    "min_duration_ms",
+    "start_pad_ms",
+    "end_pad_ms",
+    "micro_fade_ms",
+    "detection_ref",
+    "all_silent_policy",
+)
+
+STRIP_SILENCE_DEPENDENT_KEYS: frozenset[str] = frozenset(
+    f"protools_strip_{suffix}" for suffix in STRIP_SILENCE_DEPENDENT_SUFFIXES
+)
 
 _PATH_ROLE = int(Qt.ItemDataRole.UserRole) + 1
 _GROUP_ROLE = int(Qt.ItemDataRole.UserRole) + 2
@@ -447,14 +451,20 @@ def install_protools_mode_wiring(
     apply_mode()
 
 
-def install_protools_strip_silence_wiring(
+def install_strip_silence_wiring(
     page: QWidget,
     widgets: list[tuple[str, QWidget]],
+    *,
+    prefix: str = "protools_strip_",
 ) -> Callable[[], None]:
     """Bind dynamic scope badge and dependent-row enable state for Strip Silence."""
     by_key = dict(widgets)
-    scope_combo = by_key.get("protools_strip_scope")
-    dependent = [by_key[k] for k in STRIP_SILENCE_DEPENDENT_KEYS if k in by_key]
+    scope_combo = by_key.get(f"{prefix}scope")
+    dependent = [
+        by_key[k]
+        for suffix in STRIP_SILENCE_DEPENDENT_SUFFIXES
+        if (k := f"{prefix}{suffix}") in by_key
+    ]
     cards = getattr(page, "_section_cards", {})
     strip_card = cards.get("Strip Silence (Subclip Placement)")
 
@@ -475,6 +485,14 @@ def install_protools_strip_silence_wiring(
         scope_combo.currentIndexChanged.connect(lambda _idx: apply_scope())
     apply_scope()
     return apply_scope
+
+
+def install_protools_strip_silence_wiring(
+    page: QWidget,
+    widgets: list[tuple[str, QWidget]],
+) -> Callable[[], None]:
+    """Bind dynamic scope badge and dependent-row enable state for Pro Tools Strip Silence."""
+    return install_strip_silence_wiring(page, widgets, prefix="protools_strip_")
 
 
 _NO_CACHE_TOOLTIP_NOTE = (

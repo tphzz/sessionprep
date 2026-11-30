@@ -171,6 +171,14 @@ PARAM_GROUP_REGISTRY: dict[str, str] = {
     "dawproject_stage_bus_faders": "Bus Staging & Cleanup",
     "dawproject_pan_law_db": "Bus Staging & Cleanup",
     "dawproject_remove_unused_buses": "Bus Staging & Cleanup",
+    "dawproject_strip_scope": "Strip Silence (Subclip Placement)",
+    "dawproject_strip_threshold_db": "Strip Silence (Subclip Placement)",
+    "dawproject_strip_min_duration_ms": "Strip Silence (Subclip Placement)",
+    "dawproject_strip_start_pad_ms": "Strip Silence (Subclip Placement)",
+    "dawproject_strip_end_pad_ms": "Strip Silence (Subclip Placement)",
+    "dawproject_strip_micro_fade_ms": "Strip Silence (Subclip Placement)",
+    "dawproject_strip_detection_ref": "Strip Silence (Subclip Placement)",
+    "dawproject_strip_all_silent_policy": "Strip Silence (Subclip Placement)",
 }
 
 # Explicit display ordering for pages whose ParamSpec list order differs from card order.
@@ -199,12 +207,14 @@ PREFERRED_GROUP_ORDER: tuple[str, ...] = (
     "Transfer & Templates",
     "Gain Staging & Bus Calibration",
     "Routing, Groups & Cleanup",
-    "Strip Silence (Subclip Placement)",
-    "PTSL Connection Settings",
-    # DAWproject
+    # DAWproject (precedes shared Strip Silence card)
     "General & Mix Templates",
     "Gain Staging & Slot 1 VST3 Trim",
     "Bus Staging & Cleanup",
+    # Shared DAW Strip Silence (4th card on both Pro Tools and DAWproject)
+    "Strip Silence (Subclip Placement)",
+    # Pro Tools (collapsed drawer last)
+    "PTSL Connection Settings",
 )
 
 
@@ -1457,6 +1467,142 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         ),
         interactions=(
             "Runs during Phase 3 DAWproject export after folder assignment.",
+        ),
+        impact_scope="phase3",
+    ),
+    "dawproject_strip_scope": ParamHelp(
+        summary="Controls which audio tracks receive non-destructive Strip Silence subclip placement in DAWproject exports.",
+        what_it_controls=(
+            "Splits silent gaps out of intermittent tracks by writing multiple non-destructive <Clip> regions "
+            "(playStart/playStop + micro-fades) referencing the single embedded audio file."
+        ),
+        option_effects={
+            "off": "Disables Strip Silence globally unless overridden per track in Phase 3.",
+            "group_opt_in": "Applies Strip Silence only to opted-in groups (e.g. Kick, Snare, Toms, Vox, BGs, FX) plus per-track overrides. Recommended default.",
+            "all_tracks": "Applies Strip Silence to every audio track unless explicitly forced off per track.",
+        },
+        when_to_adjust=(
+            "Keep 'Opt-in by group' for safe defaults on spot mics and vocals while leaving room mics and overheads untouched.",
+        ),
+        interactions=(
+            "Uses the per-group Strip Silence checkboxes in Global > Groups and per-track overrides in Phase 3.",
+        ),
+        impact_scope="phase3",
+    ),
+    "dawproject_strip_threshold_db": ParamHelp(
+        summary="Peak level (in dBFS) below which audio is treated as silence when creating DAWproject subclips.",
+        what_it_controls=(
+            "Compares 1 ms channel-linked peak blocks against this threshold to decide which passages are active "
+            "and which silent gaps can be removed non-destructively."
+        ),
+        effect_low="More conservative (−72 to −96 dB); preserves very quiet detail and room tails.",
+        effect_high="More aggressive (−48 to −24 dB); cuts higher-level bleed between phrases.",
+        when_to_adjust=(
+            "Keep at −60.0 dB for a conservative default; tune per track live in the Phase 3 waveform preview.",
+        ),
+        interactions=(
+            "Evaluated against Raw source audio or Post-Slot 1 Trim audio depending on Detection Reference.",
+        ),
+        impact_scope="phase3",
+    ),
+    "dawproject_strip_min_duration_ms": ParamHelp(
+        summary="Minimum silent gap length (in ms) required before splitting a track into separate <Clip> subclips.",
+        what_it_controls=(
+            "Prevents rapid micro-chopping between closely spaced hits or syllables; gaps shorter than this "
+            "duration stay continuous inside one clip."
+        ),
+        effect_low="Splits shorter pauses (100–500 ms); produces more individual clips.",
+        effect_high="Splits only long silent passages (2000–5000 ms); keeps phrases intact.",
+        when_to_adjust=(
+            "Keep at 1500 ms for clean musical phrasing; shorten for sparse spot hits if desired.",
+        ),
+        interactions=(
+            "Overlapping Clip Start Pad and Clip End Pad margins merge adjacent subclips automatically.",
+        ),
+        impact_scope="phase3",
+    ),
+    "dawproject_strip_start_pad_ms": ParamHelp(
+        summary="Pre-roll margin (in ms) preserved ahead of every detected audio onset.",
+        what_it_controls=(
+            "Extends each kept <Clip> earlier than the first above-threshold block so breaths, pick attacks, "
+            "and soft transients are never truncated."
+        ),
+        effect_low="Tighter leading edges (0–10 ms); higher risk of clipping soft attacks.",
+        effect_high="Generous pre-roll (50–250 ms); preserves inhales and swelling entrances.",
+        when_to_adjust=(
+            "Keep at 25 ms (and >= Boundary Micro-Fade) so fade-ins complete before the main transient.",
+        ),
+        interactions=(
+            "Touching or overlapping padded subclips merge cleanly into one continuous <Clip>.",
+        ),
+        impact_scope="phase3",
+    ),
+    "dawproject_strip_end_pad_ms": ParamHelp(
+        summary="Post-roll release margin (in ms) preserved after every active audio phrase.",
+        what_it_controls=(
+            "Extends each kept <Clip> past the last above-threshold block so natural instrument sustain, "
+            "vocal tails, and room decay fade cleanly."
+        ),
+        effect_low="Shorter tails (10–40 ms); tighter gating on dry percussive hits.",
+        effect_high="Longer tails (150–1000 ms); protects cymbal wash and resonant decays.",
+        when_to_adjust=(
+            "Keep at 100 ms by default; raise for resonant toms, acoustic guitars, or reverberant vocals.",
+        ),
+        interactions=(
+            "Touching or overlapping End Pad and Start Pad margins merge adjacent clips automatically.",
+        ),
+        impact_scope="phase3",
+    ),
+    "dawproject_strip_micro_fade_ms": ParamHelp(
+        summary="Fade-in and fade-out duration (in ms) written via fadeInTime/fadeOutTime on internal Strip Silence cut edges.",
+        what_it_controls=(
+            "Adds short, click-free boundary fades at every newly created internal subclip edge (never at "
+            "file start or file end). Automatically clamped to at most half the clip length. Set to 0.0 ms to disable."
+        ),
+        effect_low="Crisper cuts (0–2 ms); 0.0 ms omits fade attributes completely.",
+        effect_high="Softer transitions (5–20 ms); smoother room-tone transitions on noisy tracks.",
+        when_to_adjust=(
+            "Keep at 3.0 ms for transparent click-free edits.",
+        ),
+        interactions=(
+            "Best kept <= Clip Start Pad so fade-ins finish inside the pre-roll margin.",
+        ),
+        impact_scope="phase3",
+    ),
+    "dawproject_strip_detection_ref": ParamHelp(
+        summary="Selects whether Strip Threshold compares against raw source audio or post-Slot 1 Trim audio.",
+        what_it_controls=(
+            "Determines whether the track's calibrated Slot 1 VST3 Trim offset is applied before comparing "
+            "peaks against Strip Threshold. When Apply Gain to Inserted VST3 Trim is off (unity mode), "
+            "post-trim gain is 0.0 dB so both modes match."
+        ),
+        option_effects={
+            "raw": "Evaluate peaks on the unmodified source audio (or prepared file if Use Processed is checked). Recommended predictable default.",
+            "post_gain": "Shift the effective detection level by the track's effective Slot 1 VST3 Trim gain before comparing against Strip Threshold.",
+        },
+        when_to_adjust=(
+            "Keep Raw source audio for predictable threshold behavior independent of trim gain changes.",
+        ),
+        interactions=(
+            "Only differs from Raw when Apply Gain to Inserted VST3 Trim is enabled with a calibrated VST3 donor.",
+        ),
+        impact_scope="phase3",
+    ),
+    "dawproject_strip_all_silent_policy": ParamHelp(
+        summary="Safety rule when an opted-in track remains entirely below Strip Threshold.",
+        what_it_controls=(
+            "Protects quiet tracks from silently vanishing during DAWproject export when no block exceeds "
+            "Strip Threshold."
+        ),
+        option_effects={
+            "keep_whole_warn": "Keep the full original clip untouched on the track and log a warning. Recommended safe default.",
+            "skip_empty": "Create the track cleanly with an empty <Clips/> lane and no audio clip placed.",
+        },
+        when_to_adjust=(
+            "Keep 'Keep whole clip untouched + warn' unless you intentionally want silent stems exported as empty tracks.",
+        ),
+        interactions=(
+            "When 'Skip empty track' triggers, unreferenced audio is not embedded unless another track uses the same file.",
         ),
         impact_scope="phase3",
     ),

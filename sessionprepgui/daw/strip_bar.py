@@ -245,7 +245,7 @@ class StripSilenceSubBar(QFrame):
 
         self.save_default_btn = _SpaceSafeButton("Save as Session Default", self)
         self.save_default_btn.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self.save_default_btn.setToolTip("Save current Strip Silence parameters to session-local Pro Tools config overrides")
+        self.save_default_btn.setToolTip("Save current Strip Silence parameters to session-local DAW config overrides")
         self.save_default_btn.clicked.connect(self.save_session_default_clicked.emit)
         row.addWidget(self.save_default_btn, 0)
         return row

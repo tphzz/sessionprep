@@ -45,6 +45,7 @@ from .protools_prefs import (
     install_protools_mode_wiring,
     install_protools_strip_silence_wiring,
     install_protools_trim_plugin_wiring,
+    install_strip_silence_wiring,
 )
 from .signal_chain_preview import build_dawproject_signal_chain_preview
 
@@ -102,7 +103,7 @@ class GroupsTableWidget(QWidget):
         strip_hdr = self._table.horizontalHeaderItem(3)
         if strip_hdr is not None:
             strip_hdr.setToolTip(
-                "Opt this group in to Pro Tools Strip Silence when scope is 'Opt-in by group'. "
+                "Opt this group in to Strip Silence (Pro Tools & DAWproject) when scope is 'Opt-in by group'. "
                 "Built-in presets enable spot mics/vocals conservatively; newly added groups start checked."
             )
         vh = self._table.verticalHeader()
@@ -681,6 +682,7 @@ def _register_daw_pages(
                 pg.layout().insertWidget(pg.layout().count() - 1, tpl_widget)
             dp_widgets = widgets_dict.get(section_key, [])
             install_dawproject_trim_wiring(dp_widgets)
+            install_strip_silence_wiring(pg, dp_widgets, prefix="dawproject_strip_")
             dp_preview = build_dawproject_signal_chain_preview(dp_widgets)
             gain_card = cards.get("Gain Staging & Slot 1 VST3 Trim")
             if gain_card is not None:

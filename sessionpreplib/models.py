@@ -216,6 +216,7 @@ class DawprojectDawState(TypedDict, total=False):
     assignments: dict[str, str]
     track_order: dict[str, list[str]]
     bus_fader_overrides: dict[str, float]
+    strip_overrides: dict[str, dict[str, Any]]
     signal_flow: dict[str, Any] | None
     template_path: str
     output_path: str

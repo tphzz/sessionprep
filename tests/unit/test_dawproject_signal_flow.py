@@ -630,10 +630,244 @@ def test_dawproject_transfer_end_to_end_trims_and_buses(tmp_path):
         # Zero duplicate ZIP entries
         names = zf.namelist()
         assert len(names) == len(set(names))
-        out_root = ET.fromstring(zf.read("project.xml"))
+        out_xml = zf.read("project.xml")
+        from dawproject_xsd_helper import assert_valid_dawproject_xml
+
+        assert_valid_dawproject_xml(out_xml)
+        out_root = ET.fromstring(out_xml)
         # Orphaned submix bus pruned, effect return preserved
         assert out_root.find(".//Channel[@id='ch_orphan_bus']") is None
         assert out_root.find(".//Channel[@id='ch_verb']") is not None
         # Leaf received Slot 1 TrackControl VST3
         lead_plug = out_root.find(".//Track[@name='Lead']/Channel/Devices/Vst3Plugin")
         assert lead_plug is not None and lead_plug.get("name") == "TrackControl"
+
+
+def test_mono_only_calibrated_vst3_donor_and_dotted_preview_track_name(tmp_path):
+    """Mono-only calibrated VST3 donor resolves Mono bounds/staging and preview preserves dotted track names."""
+    mono_tpl_xml = """<Project version="1.0">
+  <Application name="Cubase" version="14.0"/>
+  <Structure>
+    <Channel id="ch_master" role="master" audioChannels="2" name="Stereo Out"/>
+    <Track id="f_kik" name="KIK" contentType="tracks" loaded="true">
+      <Channel id="ch_kik" role="submix" audioChannels="2" name="KIK" destination="ch_master">
+        <Volume id="v_kik" value="1.0" unit="linear"/>
+      </Channel>
+      <Track id="t_donor_m" name="DonorMono" contentType="audio" loaded="true">
+        <Channel id="ch_dm" role="regular" audioChannels="1" destination="ch_kik">
+          <Devices>
+            <Vst3Plugin id="d_m" name="TrackControl" deviceID="56535444-4D47-4154-7243-740000000001"
+                        deviceName="TrackControl" deviceVendor="DMG Audio" deviceRole="audioFX" loaded="true">
+              <Enabled id="d_m_en" value="true"/><State path="plugins/tc_mono.vstpreset"/>
+            </Vst3Plugin>
+          </Devices>
+        </Channel>
+      </Track>
+    </Track>
+  </Structure>
+</Project>"""
+    tpl = tmp_path / "mono_donor.dawproject"
+    with zipfile.ZipFile(tpl, "w") as zf:
+        zf.writestr("project.xml", mono_tpl_xml)
+        zf.writestr("metadata.xml", "<MetaData/>")
+        zf.writestr("plugins/tc_mono.vstpreset", _make_trackcontrol_vstpreset(0.0, clean=True))
+
+    topo = inspect_dawproject_template_topology(tpl)
+    assert topo.donor_plugin_name == "TrackControl" and topo.has_calibrated_donor
+    assert "Mono" in topo.calibrated_bounds_by_format
+
+    wav = tmp_path / "Kick 1.5.wav"
+    sf.write(wav, _sine_stereo(-18.0, freq=100.0)[:, 0], 48000, subtype="PCM_24")
+    tc = TrackContext(
+        filename=wav.name, filepath=str(wav), audio_data=None, samplerate=48000, channels=1,
+        total_samples=24000, bitdepth="24", subtype="PCM_24", duration_sec=0.5,
+        processor_results={
+            "bimodal_normalize": ProcessorResult(
+                processor_id="bimodal_normalize", classification="Auto (RMS)", method="RMS",
+                gain_db=4.0, data={"fader_offset": -4.0},
+            )
+        },
+    )
+    session = SessionContext(
+        [tc], {"_use_processed": False}, output_tracks=[tc],
+        transfer_manifest=[TransferEntry("e1", wav.name, "Kick 1.5")],
+    )
+    graph = preview_dawproject_signal_flow(
+        tpl, session, {"e1": "f_kik"}, [{"id": "f_kik", "name": "KIK", "folder_type": "routing"}],
+        apply_trim_gain=True, insert_track_trim=True,
+    )
+    assert "Kick 1.5" in graph.nodes
+    assert graph.nodes["Kick 1.5"].leaf_trim_db == pytest.approx(4.0)
+
+
+def _make_raw_vst3_trackcontrol(
+    gain_db: float | None = 0.0,
+    *,
+    bypassed: bool = False,
+    trailing_bytes: bytes = b"",
+) -> bytes:
+    """Build a VST3 TrackControl .vstpreset matching real Cubase 16 / Bitwig 6 raw 'ZIP ' Comp framing."""
+    params: dict[str, float | int] | str
+    if bypassed and gain_db is None:
+        params = {"kBypass": 1}
+    elif gain_db is not None and (abs(gain_db) >= 1e-6 or bypassed):
+        params = {"kOpGain": round((gain_db + 200.0) / 218.0, 10)}
+        if bypassed:
+            params["kBypass"] = 1
+    else:
+        params = "default"
+    payload = json.dumps(
+        {"presets": [{"parameters": params, "name": "-"}], "ab": [{"parameters": params}], "settings": {"currentAB": 0}, "v102": True},
+        indent="\t",
+    ).encode() + b"\x00"
+    comp = b"ZIP " + zlib.compress(payload) + trailing_bytes
+    preset = VstPresetData(
+        version=1,
+        class_id="56534544475443547261636B436F6E74",
+        chunks=(VstPresetChunk(b"Comp", comp), VstPresetChunk(b"Cont", b"")),
+    )
+    return build_vstpreset(preset)
+
+
+def _make_flat_vst3_protility(
+    gain_db: float = 0.0,
+    *,
+    bypassed: bool = False,
+    modified: bool = False,
+) -> bytes:
+    """Build a VST3 Protility .vstpreset matching real Cubase 16 / Bitwig 6 flat <Protility> VC2! framing."""
+    mod = "1" if modified else "0"
+    byp = "1.0" if bypassed else "0.0"
+    xml = (
+        f'<?xml version="1.0" encoding="UTF-8"?> '
+        f'<Protility USER_PRESET="0" PRESET_MODIFIED="{mod}" version="1">'
+        f'<HIDDEN><PARAM id="BALANCE_LAW" value="0"/><PARAM id="PAN_LAW" value="1"/></HIDDEN>'
+        f'<Protility><PARAM id="GAIN" value="{gain_db:.1f}"/><PARAM id="PAN" value="0.0"/></Protility>'
+        f'<NOT_IN_PRESETS><PARAM id="BYPASS" value="{byp}"/></NOT_IN_PRESETS>'
+        f'<NOT_IN_PRESETS_HIDDEN><PARAM id="MID_SIDE_MODE" value="0"/></NOT_IN_PRESETS_HIDDEN>'
+        f"</Protility>"
+    ).encode()
+    trailer = (b"\x00" * 17) + b"JUCEPrivateData"
+    comp = b"VC2!" + struct.pack("<I", len(xml)) + xml + trailer
+    preset = VstPresetData(
+        version=1,
+        class_id="ABCDEF019182FAEB5072417550725479",
+        chunks=(VstPresetChunk(b"Comp", comp), VstPresetChunk(b"Cont", b"")),
+    )
+    return build_vstpreset(preset)
+
+
+def test_real_vst3_raw_trackcontrol_and_flat_protility_calibration_and_bypass():
+    """Real Cubase/Bitwig VST3 TrackControl (raw ZIP) and Protility (flat XML + JUCE trailer) calibrate, detect in-state bypass, and patch cleanly."""
+    tc_unity = _make_raw_vst3_trackcontrol(0.0)
+    tc_plus6 = _make_raw_vst3_trackcontrol(6.0)
+    tc_byp = _make_raw_vst3_trackcontrol(None, bypassed=True)
+    tc_trail = _make_raw_vst3_trackcontrol(0.0, trailing_bytes=b"EXTRA")
+
+    xml = """<Project version="1.0"><Structure>
+      <Track id="t1" name="TC_Bypassed" contentType="audio" loaded="true">
+        <Channel id="c1" role="regular" audioChannels="2" destination="cm">
+          <Devices>
+            <Vst3Plugin id="p1" deviceRole="audioFX" deviceName="TrackControl" deviceID="56534544475443547261636B436F6E74">
+              <Enabled value="true"/><State path="plugins/tc_byp.vstpreset"/>
+            </Vst3Plugin>
+          </Devices>
+        </Channel>
+      </Track>
+      <Track id="t2" name="TC_Plus6" contentType="audio" loaded="true">
+        <Channel id="c2" role="regular" audioChannels="2" destination="cm">
+          <Devices>
+            <Vst3Plugin id="p2" deviceRole="audioFX" deviceName="TrackControl" deviceID="56534544475443547261636B436F6E74">
+              <Enabled value="true"/><State path="plugins/tc_p6.vstpreset"/>
+            </Vst3Plugin>
+          </Devices>
+        </Channel>
+      </Track>
+      <Track id="t3" name="TC_Unity" contentType="audio" loaded="true">
+        <Channel id="c3" role="regular" audioChannels="1" destination="cm">
+          <Devices>
+            <Vst3Plugin id="p3" deviceRole="audioFX" deviceName="TrackControl" deviceID="56534544475443547261636B436F6E74">
+              <Enabled value="true"/><State path="plugins/tc_0.vstpreset"/>
+            </Vst3Plugin>
+          </Devices>
+        </Channel>
+      </Track>
+      <Channel id="cm" role="master" audioChannels="2" name="Stereo Out"/>
+    </Structure></Project>"""
+    blobs = {"plugins/tc_byp.vstpreset": tc_byp, "plugins/tc_p6.vstpreset": tc_plus6, "plugins/tc_0.vstpreset": tc_unity}
+    mmap = dawproject_xml_to_mixer_session(ET.fromstring(xml), blobs.get, apply_trim_gain=True)
+    assert all(d.is_calibrated for d in mmap.donors)
+    by_name = {t.name: t for t in mmap.mixer.tracks}
+    # Cubase leaves <Enabled value="true"/> on bypassed plugins; internal kBypass still flags Slot 1 bypassed
+    assert by_name["TC_Bypassed"].slot_a_trim.is_bypassed is True
+    assert by_name["TC_Bypassed"].slot_a_trim.is_active is False
+    assert by_name["TC_Bypassed"].inserts[0].is_bypassed is True
+    assert by_name["TC_Plus6"].slot_a_trim.gain_db == pytest.approx(6.0, abs=0.02)
+    assert by_name["TC_Unity"].slot_a_trim.gain_db == 0.0
+    # Trailing bytes after raw ZIP fail closed
+    assert patch_vst3_trim_preset(tc_trail, "trackcontrol", -6.0) is None
+
+    # Protility flat XML + 32-byte JUCEPrivateData trailer preserved byte-for-byte on patch
+    pr_0 = _make_flat_vst3_protility(0.0, bypassed=False, modified=False)
+    pr_byp = _make_flat_vst3_protility(0.0, bypassed=True, modified=False)
+    pr_expected_p6 = _make_flat_vst3_protility(6.0, bypassed=False, modified=True)
+    pr_patched = patch_vst3_trim_preset(pr_0, "protility", 6.0)
+    assert pr_patched == pr_expected_p6
+    assert patch_vst3_trim_preset(pr_byp, "protility", 6.0) == pr_expected_p6
+
+    # Unity-insert cloning from a bypassed calibrated donor resets it to active 0.0 dB instead of cloning bypass
+    byp_donor = next(d for d in mmap.donors if d.source_channel_id == "c1")
+    ch_leaf = ET.fromstring('<Channel id="c_leaf" role="regular"><Volume value="1.0" unit="linear"/></Channel>')
+    extra: dict[str, bytes] = {}
+    insert_vst3_trim_slot1_xml(
+        ch_leaf, byp_donor,
+        make_element=lambda tag, attrib=None: ET.Element(tag, attrib or {}),
+        next_xml_id=lambda: "id99",
+        used_members=set(), state_counter=[0], extra_archive_blobs=extra, apply_gain_db=None,
+    )
+    cloned_plug = ch_leaf.find("Devices/Vst3Plugin")
+    inspected = inspect_vst3_slot1_trim(cloned_plug, extra.get)
+    assert inspected is not None and inspected.is_calibrated
+    assert inspected.trim_info.is_bypassed is False
+    assert inspected.trim_info.gain_db == 0.0
+
+
+def test_vst3_dirty_unity_trackcontrol_rejected_and_malformed_blobs_fail_closed():
+    """Dirty TrackControl at 0 dB (HPF without kOpGain) is rejected in unity mode; unknown ZIP JSON fails closed."""
+    dirty_payload = json.dumps(
+        {"presets": [{"parameters": {"kHPF": 1}, "name": "-"}], "ab": [{"parameters": {"kHPF": 1}}], "settings": {"currentAB": 0}, "v102": True},
+    ).encode() + b"\x00"
+    dirty_tc = build_vstpreset(
+        VstPresetData(1, "56534544475443547261636B436F6E74", (VstPresetChunk(b"Comp", b"ZIP " + zlib.compress(dirty_payload)),))
+    )
+    plug_el = ET.fromstring(
+        '<Vst3Plugin id="p_dirty" deviceRole="audioFX" deviceName="TrackControl" '
+        'deviceID="56534544475443547261636B436F6E74"><Enabled value="true"/><State path="plugins/dirty.vstpreset"/></Vst3Plugin>'
+    )
+    donor = inspect_vst3_slot1_trim(plug_el, lambda _p: dirty_tc)
+    assert donor is not None
+    assert donor.is_calibrated is True
+    assert donor.trim_info.gain_db == 0.0
+    assert donor.trim_info.is_clean_donor is False
+    assert select_vst3_trim_donor([donor], "Stereo", require_calibrated=False) is None
+    assert select_vst3_trim_donor([donor], "Stereo", require_calibrated=True) is None
+
+    # Unrecognized raw 'ZIP ' JSON without TrackControl 'ab' slot returns None instead of silently no-oping
+    unrelated_zip = build_vstpreset(
+        VstPresetData(1, "56534544475443547261636B436F6E74", (VstPresetChunk(b"Comp", b"ZIP " + zlib.compress(b'{"foo": 1}')),))
+    )
+    assert patch_vst3_trim_preset(unrelated_zip, "trackcontrol", -6.0) is None
+
+    # Corrupt state blob passed to insert_vst3_trim_slot1_xml fails closed without aborting export
+    corrupt_donor = inspect_vst3_slot1_trim(plug_el, lambda _p: _make_raw_vst3_trackcontrol(6.0))
+    assert corrupt_donor is not None
+    bad_donor = type(corrupt_donor)(**{**corrupt_donor.__dict__, "state_bytes": b"NOT_A_VSTPRESET"})
+    ch = ET.fromstring('<Channel id="c_bad" role="regular"><Volume value="1.0" unit="linear"/></Channel>')
+    extra: dict[str, bytes] = {}
+    meta = insert_vst3_trim_slot1_xml(
+        ch, bad_donor,
+        make_element=lambda tag, attrib=None: ET.Element(tag, attrib or {}),
+        next_xml_id=lambda: "id1",
+        used_members=set(), state_counter=[0], extra_archive_blobs=extra, apply_gain_db=None,
+    )
+    assert meta["gain_applied"] is False and meta["state_path"] == "" and not extra

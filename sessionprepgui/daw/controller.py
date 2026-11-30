@@ -69,6 +69,8 @@ class DawTransferController(QObject):
         self.transfer_worker: DawTransferWorker | None = None
         self.setup_table_populating: bool = False
         self._offline_ptx_ready: bool | None = None
+        self._dawproject_ready: bool | None = None
+        self._last_dawproject_audit_warnings: tuple[str, ...] = ()
 
         self.page = DawSetupPage()
         self.signal_flow_ctrl = SignalFlowController(
@@ -80,9 +82,14 @@ class DawTransferController(QObject):
             parent=self,
         )
         self.strip_ctrl = StripSilencePreviewController(
-            self._state, self._shell, self.page, playback=playback, parent=self
+            self._state,
+            self._shell,
+            self.page,
+            playback=playback,
+            get_dawproject_topology=lambda: self.signal_flow_ctrl.current_topology,
+            parent=self,
         )
-        self.strip_ctrl.strip_summary_changed.connect(self._refresh_protools_summary_text)
+        self.strip_ctrl.strip_summary_changed.connect(self._refresh_active_daw_summary_text)
         self.strip_ctrl.session_config_overrides_changed.connect(self._on_strip_session_defaults_saved)
         self._shell.register_phase_progress_layout(_PHASE_SETUP, self.page.main_layout)
         self._connect_page_signals()
@@ -135,6 +142,8 @@ class DawTransferController(QObject):
         self.page.right_stack.setCurrentIndex(_SETUP_RIGHT_PLACEHOLDER)
         self.page.project_name_edit.clear()
         self._refresh_offline_ptx_readiness()
+        self._refresh_dawproject_readiness()
+        self.page.set_dawproject_donor_warning("")
 
     def has_running_workers(self) -> bool:
         for kind in (DawCheckWorker, DawFetchWorker, DawTransferWorker):
@@ -279,16 +288,17 @@ class DawTransferController(QObject):
             )
 
     def _sync_dawproject_summary(self) -> None:
+        if self.signal_flow_ctrl.active_daw_mode() != "dawproject":
+            return
         opts = self._dawproject_options()
         topo = self.signal_flow_ctrl.current_topology
         donor = getattr(topo, "donor_plugin_name", None) if topo is not None else None
         has_cal = bool(getattr(topo, "has_calibrated_donor", False))
+        no_donor_msg = ""
         if not opts["insert_track_trim"]:
             trim_s = "Off"
-            self.page.set_dawproject_donor_warning("")
         elif topo is None:
             trim_s = "Template unavailable"
-            self.page.set_dawproject_donor_warning("")
         elif donor:
             if opts["apply_trim_gain"] and has_cal:
                 mode_tag = "calibrated (Exp.)"
@@ -297,20 +307,28 @@ class DawTransferController(QObject):
             else:
                 mode_tag = "unity 0.0 dB"
             trim_s = f"{donor} ({mode_tag} \u00b7 VST2 excluded)"
-            self.page.set_dawproject_donor_warning("")
         else:
             trim_s = "No VST3 donor (VST2 excluded)"
-            self.page.set_dawproject_donor_warning(
-                "No VST3 Trim donor in template (VST2 excluded) \u2014 Slot 1 insert skipped"
-            )
+            no_donor_msg = "No VST3 Trim donor in template (VST2 excluded) \u2014 Slot 1 insert skipped"
+        if not self._last_dawproject_audit_warnings:
+            self.page.set_dawproject_donor_warning(no_donor_msg)
         bus_s = f"On (+{opts['fader_ceiling_db']:.1f} dB)" if opts["stage_bus_faders"] else "Off"
         prune_s = "On" if opts["remove_unused_buses"] else "Off"
+        strip_s = self.strip_ctrl.format_summary_fragment()
+        tail = f"  \u00b7  {strip_s}" if strip_s else ""
         summary = (
             f"DAWproject: Mode: {opts['gain_mode']}  \u00b7  VST3 Trim: {trim_s}  \u00b7  "
-            f"Bus staging: {bus_s}  \u00b7  Prune orphan buses: {prune_s}"
+            f"Bus staging: {bus_s}  \u00b7  Prune orphan buses: {prune_s}{tail}"
         )
         self.page.ptx_summary_label.setText(summary)
         self.page.ptx_summary_label.setToolTip(summary)
+
+    def _refresh_active_daw_summary_text(self) -> None:
+        mode = self.signal_flow_ctrl.active_daw_mode()
+        if mode == "dawproject":
+            self._sync_dawproject_summary()
+        elif mode == "protools":
+            self._refresh_protools_summary_text()
 
     def on_phase_entered(self) -> None:
         """Evaluate Phase 3 default UI state (such as Strip Silence waveform auto-expand)."""
@@ -320,6 +338,9 @@ class DawTransferController(QObject):
         mode = self.signal_flow_ctrl.active_daw_mode()
         self.page.set_daw_mode(mode)
         self.page.edit_config_btn.setEnabled(self._state.session is not None)
+        if mode != "dawproject":
+            self._dawproject_ready = None
+            self._last_dawproject_audit_warnings = ()
         if mode == "basic":
             self._last_leaf_shift_db = 0.0
             self.page.set_leaf_balance_summary("")
@@ -327,8 +348,8 @@ class DawTransferController(QObject):
             return
         self.signal_flow_ctrl.sync_from_session()
         if mode == "dawproject":
+            self._refresh_dawproject_readiness()
             self._sync_dawproject_summary()
-            self.strip_ctrl.on_daw_mode_deactivated()
             return
         self._refresh_protools_summary_text()
 
@@ -356,7 +377,8 @@ class DawTransferController(QObject):
         proc = self._state.active_daw_processor
         if not _is_offline_ptx_processor(proc):
             self._offline_ptx_ready = None
-            self.page.set_offline_not_ready_notice("")
+            if not _is_dawproject_processor(proc):
+                self.page.set_offline_not_ready_notice("")
             return
         ok, message = proc.check_connectivity()
         self._offline_ptx_ready = bool(ok)
@@ -371,6 +393,58 @@ class DawTransferController(QObject):
             self.page.daw_check_label.setStyleSheet("color: #e6a23c;")
             self.page.daw_check_label.setToolTip(message)
             self.page.set_offline_not_ready_notice(f"Offline .ptx not ready \u2014 {message}")
+
+    def _refresh_dawproject_readiness(self) -> None:
+        """Refresh compact toolbar readiness badge & audit/recovery banner for DAWproject."""
+        proc = self._state.active_daw_processor
+        if not _is_dawproject_processor(proc) or not hasattr(proc, "audit_template"):
+            self._dawproject_ready = None
+            self._last_dawproject_audit_warnings = ()
+            return
+        try:
+            audit = proc.audit_template(self._state.session, config=self._state.flat_config())
+        except Exception as exc:
+            self._dawproject_ready = False
+            self._last_dawproject_audit_warnings = ()
+            msg = str(exc) or "Invalid DAWproject template."
+            self.page.daw_check_label.setText("\u25b2 Template not ready")
+            self.page.daw_check_label.setStyleSheet("color: #e6a23c;")
+            self.page.daw_check_label.setToolTip(msg)
+            self.page.set_offline_not_ready_notice(
+                f"DAWproject template not ready \u2014 {msg}",
+                button_text="Open DAWproject Settings\u2026",
+            )
+            self.page.set_dawproject_donor_warning("")
+            return
+        if not audit.is_valid:
+            self._dawproject_ready = False
+            self._last_dawproject_audit_warnings = ()
+            err = audit.errors[0] if audit.errors else "Invalid DAWproject template."
+            self.page.daw_check_label.setText("\u25b2 Template not ready")
+            self.page.daw_check_label.setStyleSheet("color: #e6a23c;")
+            self.page.daw_check_label.setToolTip(err)
+            self.page.set_offline_not_ready_notice(
+                f"DAWproject template not ready \u2014 {err}",
+                button_text="Open DAWproject Settings\u2026",
+            )
+            self.page.set_dawproject_donor_warning("")
+            return
+        self._dawproject_ready = True
+        self._last_dawproject_audit_warnings = audit.warnings
+        self.page.set_offline_not_ready_notice("")
+        if audit.warnings:
+            n_warn = len(audit.warnings)
+            word = "warning" if n_warn == 1 else "warnings"
+            self.page.daw_check_label.setText(f"\u25b2 Template audit ({n_warn})")
+            self.page.daw_check_label.setStyleSheet("color: #e6a23c;")
+            self.page.daw_check_label.setToolTip("\n".join(audit.warnings))
+            body = audit.warnings[0] if n_warn == 1 else "\n     \u00b7 ".join(audit.warnings)
+            self.page.set_dawproject_donor_warning(f"Template audit ({n_warn} {word}): {body}")
+        else:
+            self.page.daw_check_label.setText("\u25cf Template ready")
+            self.page.daw_check_label.setStyleSheet(f"color: {COLORS['clean']};")
+            self.page.daw_check_label.setToolTip(audit.template_path)
+            self._sync_dawproject_summary()
 
     # ── DAW processor configuration & template bindings ──────────────────
 
@@ -451,6 +525,8 @@ class DawTransferController(QObject):
             self.page.set_dawproject_donor_warning("")
             self.page.set_offline_not_ready_notice("")
             self._offline_ptx_ready = None
+            self._dawproject_ready = None
+            self._last_dawproject_audit_warnings = ()
             self.signal_flow_ctrl.on_daw_processor_changed()
             self.sync_protools_ui_mode()
             self.update_lifecycle_buttons()
@@ -504,6 +580,7 @@ class DawTransferController(QObject):
             and has_assignments
             and not self._on_is_prepare_running()
             and self._offline_ptx_ready is not False
+            and self._dawproject_ready is not False
         )
         p.transfer_action.setText("Enqueue >>" if self._shell.is_batch_mode() else "Create")
         p.reset_manifest_action.setEnabled(
@@ -536,7 +613,12 @@ class DawTransferController(QObject):
 
     def run_daw_check_then(self, processor: Any, on_success: Callable[[], None]) -> None:
         self.pending_after_check = on_success
-        label = "Checking offline template\u2026" if _is_offline_ptx_processor(processor) else "Connecting\u2026"
+        if _is_offline_ptx_processor(processor):
+            label = "Checking offline template\u2026"
+        elif _is_dawproject_processor(processor):
+            label = "Checking DAWproject template\u2026"
+        else:
+            label = "Connecting\u2026"
         self.page.daw_check_label.setText(label)
         self.page.daw_check_label.setStyleSheet(f"color: {COLORS['dim']};")
         worker = DawCheckWorker(processor, parent=self)
@@ -563,6 +645,8 @@ class DawTransferController(QObject):
         if ok:
             if _is_offline_ptx_processor(worker._processor):
                 self._refresh_offline_ptx_readiness()
+            elif _is_dawproject_processor(worker._processor):
+                self._refresh_dawproject_readiness()
             else:
                 self.page.daw_check_label.setText(message)
                 self.page.daw_check_label.setStyleSheet(f"color: {COLORS['clean']};")
@@ -575,6 +659,9 @@ class DawTransferController(QObject):
             if _is_offline_ptx_processor(worker._processor):
                 self._refresh_offline_ptx_readiness()
                 self._shell.show_status(f"Offline .ptx not ready: {message}")
+            elif _is_dawproject_processor(worker._processor):
+                self._refresh_dawproject_readiness()
+                self._shell.show_status(f"DAWproject template not ready: {message}")
             else:
                 self.page.daw_check_label.setText("Connection failed")
                 self.page.daw_check_label.setStyleSheet(f"color: {COLORS['problems']};")
@@ -672,6 +759,7 @@ class DawTransferController(QObject):
                 self._shell.show_status(message)
         else:
             self._refresh_offline_ptx_readiness()
+            self._refresh_dawproject_readiness()
             self._shell.progress_fail(message)
             if not _is_offline_ptx_processor(processor):
                 QMessageBox.critical(
@@ -1105,9 +1193,8 @@ class DawTransferController(QObject):
                 for col in range(self.page.folder_tree.columnCount()):
                     track_item.setBackground(col, tint)
 
-    @Slot(list, str, int)
-    def assign_tracks_to_folder(
-        self, filenames: list[str], folder_id: str, insert_index: int = -1
+    def _assign_tracks_to_folder_impl(
+        self, filenames: list[str], folder_id: str, insert_index: int = -1, *, refresh: bool = True
     ) -> None:
         session, processor = self._state.session, self._state.active_daw_processor
         if not session or not processor:
@@ -1137,10 +1224,18 @@ class DawTransferController(QObject):
             for i, fname in enumerate(filenames):
                 order.insert(insert_index + i, fname)
 
-        self.populate_folder_tree()
-        self.setup_table_refresh_requested.emit()
-        self.signal_flow_ctrl.mark_stale()
-        self.update_lifecycle_buttons()
+        if refresh:
+            self.populate_folder_tree()
+            self._refresh_dawproject_readiness()
+            self.setup_table_refresh_requested.emit()
+            self.signal_flow_ctrl.mark_stale()
+            self.update_lifecycle_buttons()
+
+    @Slot(list, str, int)
+    def assign_tracks_to_folder(
+        self, filenames: list[str], folder_id: str, insert_index: int = -1
+    ) -> None:
+        self._assign_tracks_to_folder_impl(filenames, folder_id, insert_index, refresh=True)
 
     @Slot(list)
     def unassign_tracks(self, filenames: list[str]) -> None:
@@ -1160,6 +1255,7 @@ class DawTransferController(QObject):
                 except ValueError:
                     pass
         self.populate_folder_tree()
+        self._refresh_dawproject_readiness()
         self.setup_table_refresh_requested.emit()
         self.signal_flow_ctrl.mark_stale()
         self.update_lifecycle_buttons()
@@ -1192,6 +1288,7 @@ class DawTransferController(QObject):
         assignments.clear()
         track_order.clear()
         self.populate_folder_tree()
+        self._refresh_dawproject_readiness()
         self.setup_table_refresh_requested.emit()
         self.signal_flow_ctrl.mark_stale()
         self.update_lifecycle_buttons()
@@ -1234,8 +1331,13 @@ class DawTransferController(QObject):
 
         total = 0
         for folder_id, fnames in batch.items():
-            self.assign_tracks_to_folder(fnames, folder_id)
+            self._assign_tracks_to_folder_impl(fnames, folder_id, refresh=False)
             total += len(fnames)
+        self.populate_folder_tree()
+        self._refresh_dawproject_readiness()
+        self.setup_table_refresh_requested.emit()
+        self.signal_flow_ctrl.mark_stale()
+        self.update_lifecycle_buttons()
         self._shell.show_status(
             f"Auto-Assign: assigned {total} track(s) to {len(batch)} folder(s)."
         )
@@ -1347,6 +1449,7 @@ class DawTransferController(QObject):
         else:
             return
         self.prune_assignments_to_manifest()
+        self._refresh_dawproject_readiness()
         self.setup_table_refresh_requested.emit()
         self.populate_folder_tree()
         self.signal_flow_ctrl.mark_stale()
@@ -1387,6 +1490,7 @@ class DawTransferController(QObject):
                 if entry.entry_id != entry.output_filename:
                     del manifest[i]
                     self.prune_assignments_to_manifest()
+                    self._refresh_dawproject_readiness()
                     self.setup_table_refresh_requested.emit()
                     self.populate_folder_tree()
                     self.signal_flow_ctrl.mark_stale()
@@ -1424,6 +1528,10 @@ def _is_offline_ptx_processor(processor: Any) -> bool:
         and str(getattr(processor, "id", "")).startswith("protools")
         and getattr(processor, "transfer_backend", "offline_ptx") == "offline_ptx"
     )
+
+
+def _is_dawproject_processor(processor: Any) -> bool:
+    return processor is not None and str(getattr(processor, "id", "")).startswith("dawproject")
 
 
 def _folder_icon(color_hex: str) -> QIcon:

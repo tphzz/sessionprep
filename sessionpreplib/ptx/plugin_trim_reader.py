@@ -13,9 +13,9 @@ from ..signal_flow.trim_codecs import (
     TRACKCONTROL_MAX_DB,
     TRACKCONTROL_MIN_DB,
     decode_trackcontrol_dgct_zip,
-    extract_trackcontrol_gain,
+    extract_trackcontrol_state,
     norm_zero as _norm_zero,
-    read_protility_vc2_xml,
+    read_protility_vc2_state,
     trackcontrol_norm_to_db,
 )
 from .codec import find_subchunks
@@ -192,7 +192,7 @@ def _avid_trim_i32_to_step(raw_i32: int) -> int:
     return max(0, min(1023, int(round(u * 1023.0))))
 
 
-def _read_trackcontrol_state(b1038: bytes, expected_tag: bytes) -> tuple[float, bool] | None:
+def _read_trackcontrol_state(b1038: bytes, expected_tag: bytes) -> tuple[float, bool, bool] | None:
     if expected_tag not in b1038[:64]:
         return None
     dgct = b1038.find(b"DGCT")
@@ -207,11 +207,11 @@ def _read_trackcontrol_state(b1038: bytes, expected_tag: bytes) -> tuple[float, 
         return None
     try:
         js, _trailing = decode_trackcontrol_dgct_zip(b1038[zpos + 4 : z_end])
-        parsed = extract_trackcontrol_gain(js)
+        parsed = extract_trackcontrol_state(js)
         if parsed is not None:
             return parsed
         elck_val = struct.unpack_from(">d", b1038, ep + 8)[0]
-        return (trackcontrol_norm_to_db(elck_val), False) if math.isfinite(elck_val) else None
+        return (trackcontrol_norm_to_db(elck_val), False, False) if math.isfinite(elck_val) else None
     except (ValueError, TypeError, KeyError, zlib.error, UnicodeDecodeError):
         return None
 
@@ -226,7 +226,7 @@ def _read_avid_trim_db(b1038: bytes, expected_tag: bytes) -> float | None:
     return avid_trim_step_to_db(_avid_trim_i32_to_step(raw_gain))
 
 
-def _read_protility_state(b1038: bytes, expected_tag: bytes) -> tuple[float, bool] | None:
+def _read_protility_state(b1038: bytes, expected_tag: bytes) -> tuple[float, bool, bool] | None:
     if expected_tag not in b1038[:64]:
         return None
     juce = b1038.find(b"juce")
@@ -245,7 +245,7 @@ def _read_protility_state(b1038: bytes, expected_tag: bytes) -> tuple[float, boo
     xml_start = vc2 + 8
     if xml_start + xml_len > chunk_end:
         return None
-    return read_protility_vc2_xml(b1038[xml_start : xml_start + xml_len])
+    return read_protility_vc2_state(b1038[xml_start : xml_start + xml_len])
 
 
 def inspect_slot_a_trim(
@@ -271,11 +271,12 @@ def inspect_slot_a_trim(
     b1038 = s1038[0]
     expected_tag = f"{pinfo.manufacturer_4cc}{pinfo.product_4cc}{pinfo.type_4cc}".encode("latin1")
     is_clean = False
+    state_bypassed = False
     if spec.plugin_id == "trackcontrol":
         state = _read_trackcontrol_state(b1038, expected_tag)
         if state is None:
             return None
-        gain_db, is_clean = state
+        gain_db, is_clean, state_bypassed = state
     elif spec.plugin_id == "trim":
         t_db = _read_avid_trim_db(b1038, expected_tag)
         if t_db is None:
@@ -285,9 +286,10 @@ def inspect_slot_a_trim(
         state = _read_protility_state(b1038, expected_tag)
         if state is None:
             return None
-        gain_db, is_clean = state
+        gain_db, is_clean, state_bypassed = state
     else:
         return None
+    effective_bypassed = is_bypassed or state_bypassed
     if has_sidechain or (track_format and track_format not in ("Mono", "Stereo")):
         is_clean = False
     fourcc = f"{pinfo.manufacturer_4cc}/{pinfo.product_4cc}/{pinfo.type_4cc}"
@@ -300,6 +302,6 @@ def inspect_slot_a_trim(
         min_db=spec.min_db,
         max_db=spec.max_db,
         is_active=is_active,
-        is_bypassed=is_bypassed,
+        is_bypassed=effective_bypassed,
         is_clean_donor=is_clean,
     )

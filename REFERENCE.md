@@ -813,20 +813,37 @@ post-close pass with automatic rollback if Pro Tools fails to reopen the session
   exports the annotated graph (including `recommended_slot_a_trims`,
   `balance_validation`, and `leaf_fader_shift_db`) under `daw_signal_flow` in
   JSON reports.
-- **DAWproject Mix Templates, VST3 Slot 1 Trim & Signal Flow (`dawproject_gain_mode`, `dawproject_insert_track_trim`, `dawproject_trim_plugin`, `dawproject_apply_trim_gain`, `dawproject_stage_bus_faders`, `dawproject_pan_law_db`, `dawproject_remove_unused_buses`):**
+- **DAWproject Mix Templates, VST3 Slot 1 Trim, Non-Destructive Strip Silence, Template Audit & Signal Flow (`dawproject_gain_mode`, `dawproject_insert_track_trim`, `dawproject_trim_plugin`, `dawproject_apply_trim_gain`, `dawproject_stage_bus_faders`, `dawproject_pan_law_db`, `dawproject_remove_unused_buses`, `dawproject_strip_*`):**
   DAWproject always exports atomically from a pre-existing `.dawproject` template
-  (preserving the template untouched). In Phase 3, **Routing & Folders** shows each
+  (preserving the template untouched and validating emitted `project.xml` against
+  the official `DAWProject.xsd` 1.0 schema). Before export, SessionPrep audits the
+  template offline for archive/XML integrity, missing Master channels, sample-rate
+  mismatches against assigned tracks, external asset references, missing/unusable
+  VST3 Trim donors, and `>2ch` multichannel tracks (surfacing `● Template ready`,
+  non-blocking `▲ Template audit (N)` warnings, or blocking `▲ Template not ready`
+  recovery in Phase 3). Export preserves dotted track names (stripping only known
+  audio file extensions), deduplicates created track names against pre-existing
+  template tracks, populates `metadata.xml` `<Title>` from the project name when
+  absent, and emits granular `strip_silence`, `set_slot_a_trim`, and `set_fader`
+  entries in the transfer log. In Phase 3, **Routing & Folders** shows each
   folder's bus channel, VST3 Slot 1 Trim donor status (excluding VST2 plugins), and
   output routing chain, while **Signal Flow** provides the same **Table** and
   **Graph** inspector capped at each template's `fader_ceiling_db` (default `+6.0 dB`).
   `dawproject_trim_plugin` (`auto`, `trackcontrol`, `protility`; default `auto`)
   selects which verified VST3 Trim donor (**DMG Audio TrackControl** or
-  **Process.Audio Protility**) is cloned into Slot 1: `auto` picks the template's
-  most-used donor, while an explicit choice strictly filters template donors and
-  warns/skips Slot 1 auto-insertion if absent (never substituting the other
-  plugin). Matched VST3 Trim donors clone into Slot 1 at unity (`0.0 dB`) by
-  default; experimental `.vstpreset` gain patching (`dawproject_apply_trim_gain`,
-  default `false`) stays opt-in until calibrated against your target DAW.
+  **Process.Audio Protility**) is cloned into Slot 1 (resolving calibrated Mono
+  and Stereo donors independently): `auto` picks the template's most-used donor,
+  while an explicit choice strictly filters template donors and warns/skips Slot 1
+  auto-insertion if absent (never substituting the other plugin). Matched VST3 Trim
+  donors clone into Slot 1 at unity (`0.0 dB`) by default; experimental `.vstpreset`
+  gain patching (`dawproject_apply_trim_gain`, default `false`) stays opt-in until
+  calibrated against your target DAW. Non-destructive **Strip Silence**
+  (`dawproject_strip_*`) mirrors Pro Tools parity across Preferences, shared
+  **Global › Groups** opt-in, and Phase 3 live waveform preview (Column 7 `Strip`,
+  `StripSilenceSubBar`, auto-expanded `WaveformPanel`, and 3-way `Play | Stop | Skip`
+  stripped-gap playback), emitting XSD-compliant multi-`<Clip>` timelines with
+  internal boundary micro-fades referencing a single deduplicated embedded WAV per
+  track while honoring `keep_whole_warn` and `skip_empty` policies.
 
 ### Standalone Pro Tools `.ptx` Library (`sessionpreplib.ptx`)
 

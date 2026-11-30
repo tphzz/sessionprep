@@ -188,7 +188,12 @@ def test_slot_a_trim_parse_patch_activate_clamp_and_strict_refusal():
     t_tc, t_byp, t_trim, t_prot, t_proq = s.tracks[0], s.tracks[2], s.tracks[3], s.tracks[4], s.tracks[5]
 
     assert t_tc.slot_a_trim and t_tc.slot_a_trim.plugin_id == "trackcontrol" and not t_tc.slot_a_trim.is_active
-    assert t_byp.slot_a_trim and t_byp.slot_a_trim.is_bypassed and t_byp.slot_a_trim.gain_db == pytest.approx(-6.0, abs=0.05)
+    assert (
+        t_byp.slot_a_trim
+        and t_byp.slot_a_trim.is_active
+        and t_byp.slot_a_trim.is_bypassed
+        and t_byp.slot_a_trim.gain_db == pytest.approx(-6.0, abs=0.05)
+    )
     assert t_trim.slot_a_trim and t_trim.slot_a_trim.plugin_id == "trim"
     assert t_prot.slot_a_trim and t_prot.slot_a_trim.plugin_id == "protility"
     assert t_proq.slot_a_trim is None
@@ -197,7 +202,11 @@ def test_slot_a_trim_parse_patch_activate_clamp_and_strict_refusal():
         raw, {t_tc.name: 8.5, t_byp.name: -14.2, t_trim.name: 12.0, t_prot.name: -9.4},
         activate_if_inactive=True, unbypass_if_bypassed=False,
     )
-    assert meta[t_tc.name]["activated"] is True and meta[t_byp.name]["unbypassed"] is False
+    assert (
+        meta[t_tc.name]["activated"] is True
+        and meta[t_byp.name]["activated"] is False
+        and meta[t_byp.name]["unbypassed"] is False
+    )
     assert meta[t_trim.name]["target_db"] == 6.0
     s2 = PtxSession.from_bytes(patched)
     assert s2.track_by_name(t_tc.name).slot_a_trim.gain_db == pytest.approx(8.5, abs=0.05)

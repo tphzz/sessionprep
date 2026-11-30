@@ -13,6 +13,8 @@ from sessionpreplib.audio import load_track
 from sessionpreplib.daw_processors.dawproject import DawProjectDawProcessor
 from sessionpreplib.models import SessionContext, TransferEntry
 
+from dawproject_xsd_helper import assert_valid_dawproject_xml
+
 
 TEMPLATE_XML = """<Project version="1.0">
   <Application name="Fixture" version="1"/>
@@ -73,7 +75,9 @@ def test_reopen_template_and_measure_exported_media(archive_session, tmp_path, p
     results = adapter.transfer(session, str(output))
     assert all(r.success for r in results), [r.error for r in results]
     with ZipFile(output) as archive:
-        root = ET.fromstring(archive.read("project.xml"))
+        xml_bytes = archive.read("project.xml")
+        assert_valid_dawproject_xml(xml_bytes)
+        root = ET.fromstring(xml_bytes)
         assert ET.fromstring(archive.read("metadata.xml")).findtext("Title") == "Guide session"
         guide = root.find(".//Lanes[@track='guide']//File")
         np.testing.assert_array_equal(sf.read(BytesIO(archive.read(guide.attrib["path"])))[0], np.arange(8) / 16)
@@ -137,7 +141,9 @@ def test_missing_original_excludes_only_its_track(archive_session, tmp_path):
     results = adapter.transfer(session, str(output))
     assert [r.command.target for r in results if not r.success] == ["2"]
     with ZipFile(output) as archive:
-        root = ET.fromstring(archive.read("project.xml"))
+        xml_bytes = archive.read("project.xml")
+        assert_valid_dawproject_xml(xml_bytes)
+        root = ET.fromstring(xml_bytes)
         assert len(root.findall(".//Track[@id='keys']/Track")) == 1
 
 
@@ -210,7 +216,9 @@ def test_cubase_routing_channels_colors_and_basic_folder_fallback(tmp_path):
     assert all(r.success for r in results), [r.error for r in results]
 
     with ZipFile(output) as archive:
-        root = ET.fromstring(archive.read("project.xml"))
+        xml_bytes = archive.read("project.xml")
+        assert_valid_dawproject_xml(xml_bytes)
+        root = ET.fromstring(xml_bytes)
         names = archive.namelist()
         # Same source WAV referenced by two entries is embedded only once
         assert names.count("audio/Kick_In.wav") == 1
@@ -315,7 +323,9 @@ def test_bitwig_master_track_idless_channels_and_structure_comments(tmp_path):
     assert all(r.success for r in results), [r.error for r in results]
 
     with ZipFile(output) as archive:
-        root = ET.fromstring(archive.read("project.xml"))
+        xml_bytes = archive.read("project.xml")
+        assert_valid_dawproject_xml(xml_bytes)
+        root = ET.fromstring(xml_bytes)
         ids = [node.attrib["id"] for node in root.iter() if "id" in node.attrib]
         assert len(ids) == len(set(ids)), f"Duplicate IDs found: {ids}"
 
@@ -466,7 +476,9 @@ def test_prunes_empty_folders_vcas_and_dangling_lanes_while_protecting_routed_bu
     assert removed_buses == {"cSnare"}
 
     with ZipFile(output) as archive:
-        root = ET.fromstring(archive.read("project.xml"))
+        xml_bytes = archive.read("project.xml")
+        assert_valid_dawproject_xml(xml_bytes)
+        root = ET.fromstring(xml_bytes)
         for kept_id in ("f_kick", "f_drum_bus", "f_ref_protected", "f_vcas", "f_fx"):
             assert root.find(f".//Track[@id='{kept_id}']") is not None
         assert root.find(".//Channel[@id='ch_sub_snare']") is None
@@ -496,5 +508,64 @@ def test_preserves_standalone_submix_buses_when_remove_unused_buses_disabled(tmp
     assert all(r.success for r in keep_results), [r.error for r in keep_results]
     assert not any(r.command.command_type == "remove_unused_bus" for r in keep_results)
     with ZipFile(keep_out) as archive:
-        keep_root = ET.fromstring(archive.read("project.xml"))
+        keep_xml = archive.read("project.xml")
+        assert_valid_dawproject_xml(keep_xml)
+        keep_root = ET.fromstring(keep_xml)
         assert keep_root.find(".//Channel[@id='ch_sub_snare']") is not None
+
+
+def test_dawproject_export_hygiene_dotted_names_template_dedup_metadata_and_multichannel(tmp_path, caplog):
+    tpl = tmp_path / "Clean.dawproject"
+    tpl_xml = """<Project version="1.0">
+  <Application name="Fixture" version="1.0"/>
+  <Structure>
+    <Channel id="mixOut" role="master"/>
+    <Track id="f_main" name="Main" contentType="tracks">
+      <Channel id="mainBus" role="submix" destination="mixOut"/>
+      <Track id="t_guide" name="Guide" contentType="audio">
+        <Channel id="ch_guide" role="regular" destination="mainBus"/>
+      </Track>
+    </Track>
+  </Structure>
+  <Arrangement><Lanes timeUnit="seconds"/></Arrangement>
+</Project>"""
+    with ZipFile(tpl, "w") as zf:
+        zf.writestr("project.xml", tpl_xml)
+
+    sr = 48000
+    w_dot = tmp_path / "Kick 1.5.wav"
+    w_dup = tmp_path / "Guide.wav"
+    w_quad = tmp_path / "QuadRoom.wav"
+    sf.write(w_dot, np.zeros(sr // 10, dtype=np.float32), sr)
+    sf.write(w_dup, np.zeros(sr // 10, dtype=np.float32), sr)
+    sf.write(w_quad, np.zeros((sr // 10, 4), dtype=np.float32), sr)
+    tracks = [load_track(str(p)) for p in (w_dot, w_dup, w_quad)]
+    entries = [
+        TransferEntry("e1", w_dot.name, "Kick 1.5"),
+        TransferEntry("e2", w_dup.name, "Guide.wav"),
+        TransferEntry("e3", w_quad.name, "QuadRoom.wav"),
+    ]
+    dp = DawProjectDawProcessor(template_path=str(tpl))
+    session = SessionContext(
+        tracks=tracks, config={}, project_name="My Great Song",
+        output_tracks=tracks, transfer_manifest=entries,
+    )
+    dp.fetch(session)
+    session.daw_state[dp.id]["assignments"] = {"e1": "f_main", "e2": "f_main", "e3": "f_main"}
+
+    out = tmp_path / "Hygiene.dawproject"
+    with caplog.at_level("WARNING"):
+        results = dp.transfer(session, str(out))
+    assert all(r.success for r in results), [r.error for r in results]
+    assert any("4 channels (>2)" in rec.message for rec in caplog.records)
+
+    with ZipFile(out) as zf:
+        xml_bytes = zf.read("project.xml")
+        assert_valid_dawproject_xml(xml_bytes)
+        assert ET.fromstring(zf.read("metadata.xml")).findtext("Title") == "My Great Song"
+        root = ET.fromstring(xml_bytes)
+        child_names = [t.get("name") for t in root.findall(".//Track[@id='f_main']/Track")]
+        assert "Kick 1.5" in child_names
+        assert "Guide_2" in child_names
+        quad_trk = next(t for t in root.findall(".//Track[@id='f_main']/Track") if t.get("name") == "QuadRoom")
+        assert quad_trk.find("Channel").get("audioChannels") == "4"

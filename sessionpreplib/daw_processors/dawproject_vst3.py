@@ -26,10 +26,10 @@ from ..signal_flow.trim_codecs import (
     TRACKCONTROL_MIN_DB,
     TRIM_PLUGIN_TIE_ORDER,
     decode_trackcontrol_dgct_zip,
-    extract_trackcontrol_gain,
+    extract_trackcontrol_state,
     patch_protility_vc2_xml,
     patch_trackcontrol_dgct_zip,
-    read_protility_vc2_xml,
+    read_protility_vc2_state,
 )
 
 _VST3_MAGIC = b"VST3"
@@ -49,6 +49,7 @@ class Vst3TrimSpec:
     vendor_tokens: tuple[str, ...]
     min_db: float
     max_db: float
+    device_ids: tuple[str, ...] = ()
 
 
 VST3_TRIM_SPECS: tuple[Vst3TrimSpec, ...] = (
@@ -59,6 +60,7 @@ VST3_TRIM_SPECS: tuple[Vst3TrimSpec, ...] = (
         vendor_tokens=("dmg audio", "dmgaudio", "dmga"),
         min_db=TRACKCONTROL_MIN_DB,
         max_db=TRACKCONTROL_MAX_DB,
+        device_ids=("56534544475443547261636B436F6E74",),
     ),
     Vst3TrimSpec(
         plugin_id="protility",
@@ -67,6 +69,7 @@ VST3_TRIM_SPECS: tuple[Vst3TrimSpec, ...] = (
         vendor_tokens=("process.audio", "process audio", "prau"),
         min_db=PROTILITY_MIN_DB,
         max_db=PROTILITY_MAX_DB,
+        device_ids=("ABCDEF019182FAEB5072417550725479",),
     ),
 )
 
@@ -190,8 +193,22 @@ def replace_vstpreset_chunk(preset: VstPresetData, chunk_id: bytes, new_data: by
     return VstPresetData(version=preset.version, class_id=preset.class_id, chunks=tuple(out))
 
 
-def match_vst3_trim_spec(device_name: str, device_vendor: str = "") -> Vst3TrimSpec | None:
-    """Match a ``<Vst3Plugin>`` strictly by known Trim plugin name and vendor."""
+def _normalize_device_id(device_id: str) -> str:
+    return (device_id or "").replace("-", "").strip().upper()
+
+
+def match_vst3_trim_spec(
+    device_name: str,
+    device_vendor: str = "",
+    *,
+    device_id: str = "",
+) -> Vst3TrimSpec | None:
+    """Match a ``<Vst3Plugin>`` by verified VST3 class ID or known Trim plugin name and vendor."""
+    norm_id = _normalize_device_id(device_id)
+    if norm_id:
+        for spec in VST3_TRIM_SPECS:
+            if any(_normalize_device_id(cid) == norm_id for cid in spec.device_ids):
+                return spec
     name_low = (device_name or "").strip().lower()
     if not name_low:
         return None
@@ -215,18 +232,28 @@ def _has_trailing_zlib_bytes(compressed: bytes) -> bool:
     return bool(decomp.unused_data)
 
 
-def _decode_comp_trim_state(plugin_id: str, comp_data: bytes) -> tuple[float, bool] | None:
-    """Inspect a VST3 ``Comp`` chunk for known ``DGCT`` (TrackControl) or ``VC2!`` (Protility) payloads."""
+def _find_trackcontrol_zip_offset(comp_data: bytes) -> int:
+    """Locate ``b'ZIP '`` in raw VST3 TrackControl ``Comp`` chunks (offset 0) or ``DGCT``-wrapped blobs."""
+    if comp_data.startswith(b"ZIP "):
+        return 0
+    dgct = comp_data.find(b"DGCT")
+    return comp_data.find(b"ZIP ", dgct) if dgct != -1 else -1
+
+
+def _decode_comp_trim_state(plugin_id: str, comp_data: bytes) -> tuple[float, bool, bool] | None:
+    """Inspect a VST3 ``Comp`` chunk for TrackControl (raw/DGCT ``ZIP ``) or Protility (``VC2!`` XML).
+
+    Returns ``(gain_db, is_clean, state_is_bypassed)`` or ``None`` if unrecognized/uncalibrated.
+    """
     if plugin_id == "trackcontrol":
-        dgct = comp_data.find(b"DGCT")
-        zpos = comp_data.find(b"ZIP ", dgct) if dgct != -1 else -1
+        zpos = _find_trackcontrol_zip_offset(comp_data)
         if zpos != -1 and zpos + 4 < len(comp_data):
             zslice = comp_data[zpos + 4 :]
             if _has_trailing_zlib_bytes(zslice):
                 return None
             try:
                 js, _trailing = decode_trackcontrol_dgct_zip(zslice)
-                return extract_trackcontrol_gain(js)
+                return extract_trackcontrol_state(js)
             except Exception:
                 return None
     elif plugin_id == "protility":
@@ -235,27 +262,29 @@ def _decode_comp_trim_state(plugin_id: str, comp_data: bytes) -> tuple[float, bo
             xml_len = struct.unpack_from("<I", comp_data, vc2 + 4)[0]
             xml_start = vc2 + 8
             if xml_start + xml_len <= len(comp_data):
-                return read_protility_vc2_xml(comp_data[xml_start : xml_start + xml_len])
+                return read_protility_vc2_state(comp_data[xml_start : xml_start + xml_len])
     return None
 
 
 def patch_vst3_trim_preset(raw_preset: bytes, plugin_id: str, gain_db: float) -> bytes | None:
     """Patch a calibrated VST3 ``.vstpreset`` ``Comp`` chunk to *gain_db*, or return ``None`` if uncalibrated."""
-    if not math.isfinite(float(gain_db)):
+    if isinstance(gain_db, bool) or not math.isfinite(float(gain_db)):
         raise ValueError(f"Non-finite VST3 Trim gain: {gain_db!r}")
     preset = parse_vstpreset(raw_preset)
     comp = extract_vstpreset_chunk(preset, b"Comp")
     if comp is None:
         return None
     if plugin_id == "trackcontrol":
-        dgct = comp.find(b"DGCT")
-        zpos = comp.find(b"ZIP ", dgct) if dgct != -1 else -1
+        zpos = _find_trackcontrol_zip_offset(comp)
         if zpos == -1 or zpos + 4 >= len(comp):
             return None
         zslice = comp[zpos + 4 :]
         if _has_trailing_zlib_bytes(zslice):
             return None
-        new_zip, _norm = patch_trackcontrol_dgct_zip(zslice, gain_db)
+        try:
+            new_zip, _norm = patch_trackcontrol_dgct_zip(zslice, gain_db)
+        except (ValueError, zlib.error, UnicodeDecodeError):
+            return None
         new_comp = comp[: zpos + 4] + new_zip
         return build_vstpreset(replace_vstpreset_chunk(preset, b"Comp", new_comp))
     if plugin_id == "protility":
@@ -270,6 +299,19 @@ def patch_vst3_trim_preset(raw_preset: bytes, plugin_id: str, gain_db: float) ->
         new_comp = comp[: vc2 + 4] + struct.pack("<I", len(new_xml)) + new_xml + comp[xml_start + old_len :]
         return build_vstpreset(replace_vstpreset_chunk(preset, b"Comp", new_comp))
     return None
+
+
+@dataclass(frozen=True)
+class _StateInspection:
+    """Decoded inspection result for a ``<Vst3Plugin><State/>`` preset blob."""
+
+    state_path: str
+    state_bytes: bytes | None
+    gain_db: float = 0.0
+    is_clean: bool = False
+    is_bypassed: bool = False
+    is_calibrated: bool = False
+    has_valid_state: bool = True
 
 
 def _xml_bool(val: str | None, default: bool) -> bool:
@@ -287,25 +329,33 @@ def _inspect_state_blob(
     state_el: Any,
     plugin_id: str,
     read_member: Callable[[str], bytes | None],
-) -> tuple[str, bytes | None, float, bool, bool, bool]:
-    """Return ``(state_path, state_bytes, gain_db, is_clean_decoded, is_calibrated, has_valid_state)``."""
+) -> _StateInspection:
+    """Inspect a ``<State>`` XML node and its embedded ``.vstpreset`` ``Comp`` chunk."""
     if state_el is None:
-        return "", None, 0.0, False, False, True
-    if _xml_bool(state_el.get("external"), False):
-        return str(state_el.get("path") or "").strip(), None, 0.0, False, False, False
+        return _StateInspection("", None, has_valid_state=True)
     state_path = str(state_el.get("path") or "").strip()
+    if _xml_bool(state_el.get("external"), False):
+        return _StateInspection(state_path, None, has_valid_state=False)
     raw_blob = read_member(state_path) if state_path else None
     if raw_blob is None:
-        return state_path, None, 0.0, False, False, False
+        return _StateInspection(state_path, None, has_valid_state=False)
     try:
         preset = parse_vstpreset(raw_blob)
     except ValueError:
-        return state_path, None, 0.0, False, False, False
+        return _StateInspection(state_path, None, has_valid_state=False)
     comp = extract_vstpreset_chunk(preset, b"Comp")
     decoded = _decode_comp_trim_state(plugin_id, comp) if comp is not None else None
     if decoded is not None:
-        return state_path, raw_blob, decoded[0], decoded[1], True, True
-    return state_path, raw_blob, 0.0, False, False, True
+        return _StateInspection(
+            state_path=state_path,
+            state_bytes=raw_blob,
+            gain_db=decoded[0],
+            is_clean=decoded[1],
+            is_bypassed=decoded[2],
+            is_calibrated=True,
+            has_valid_state=True,
+        )
+    return _StateInspection(state_path, raw_blob, has_valid_state=True)
 
 
 def inspect_vst3_slot1_trim(
@@ -324,23 +374,21 @@ def inspect_vst3_slot1_trim(
     orig_dev_name = str(device_elem.get("deviceName") or "").strip()
     dev_name = orig_dev_name or str(device_elem.get("name") or "")
     dev_vendor = str(device_elem.get("deviceVendor") or "")
-    spec = match_vst3_trim_spec(dev_name, dev_vendor)
+    device_id = str(device_elem.get("deviceID") or "").strip()
+    spec = match_vst3_trim_spec(dev_name, dev_vendor, device_id=device_id)
     if spec is None:
         return None
-    device_id = str(device_elem.get("deviceID") or "").strip()
     is_loaded = _xml_bool(device_elem.get("loaded"), True)
     enabled_el = device_elem.find("Enabled")
     is_enabled = _xml_bool(enabled_el.get("value"), True) if enabled_el is not None else True
-    is_bypassed = not is_enabled
 
-    state_path, state_bytes, gain_db, decoded_clean, is_calibrated, has_valid_state = _inspect_state_blob(
-        device_elem.find("State"), spec.plugin_id, read_member,
-    )
-    is_clean = bool(device_id) and is_calibrated and decoded_clean
+    state = _inspect_state_blob(device_elem.find("State"), spec.plugin_id, read_member)
+    is_bypassed = (not is_enabled) or state.is_bypassed
+    is_clean = bool(device_id) and state.is_calibrated and state.is_clean
     trim_info = TrimPluginInfo(
         plugin_id=spec.plugin_id,
         plugin_name=spec.display_name,
-        gain_db=gain_db,
+        gain_db=state.gain_db,
         min_db=spec.min_db,
         max_db=spec.max_db,
         is_active=is_loaded and not is_bypassed,
@@ -356,14 +404,14 @@ def inspect_vst3_slot1_trim(
         plugin_version=str(device_elem.get("pluginVersion") or ""),
         device_role=str(device_elem.get("deviceRole") or "audioFX"),
         track_format=track_format,
-        state_path=state_path,
-        state_bytes=state_bytes,
+        state_path=state.state_path,
+        state_bytes=state.state_bytes,
         trim_info=trim_info,
         source_channel_id=source_channel_id,
         source_index=source_index,
         device_name=orig_dev_name or spec.display_name,
-        is_calibrated=is_calibrated,
-        has_valid_state=has_valid_state,
+        is_calibrated=state.is_calibrated,
+        has_valid_state=state.has_valid_state,
     )
 
 
@@ -455,9 +503,12 @@ def insert_vst3_trim_slot1_xml(
 ) -> dict[str, Any]:
     """Insert a cloned VST3 Trim ``<Vst3Plugin>`` into Slot 1 of *channel_elem* (XSD-ordered).
 
-    When *apply_gain_db* is ``None``, writes the pristine donor ``.vstpreset`` unchanged
-    (unity insertion without gain adjustment).
+    When *apply_gain_db* is ``None``, writes the pristine donor ``.vstpreset`` unchanged when it is
+    already an active unity (``0.0 dB``) preset, or resets calibrated bypassed / non-zero donors to
+    active ``0.0 dB`` unity so fresh tracks never inherit a bypassed or pre-gained state.
     """
+    if apply_gain_db is not None and (isinstance(apply_gain_db, bool) or not math.isfinite(float(apply_gain_db))):
+        raise ValueError(f"Non-finite VST3 Trim gain: {apply_gain_db!r}")
     devices_el = channel_elem.find("Devices")
     if devices_el is None:
         devices_el = make_element("Devices")
@@ -483,15 +534,26 @@ def insert_vst3_trim_slot1_xml(
     patched_gain = False
     state_arcname = ""
     if donor.state_bytes is not None:
-        blob = donor.state_bytes
+        blob: bytes | None = donor.state_bytes
         if apply_gain_db is not None:
-            patched = patch_vst3_trim_preset(blob, donor.plugin_id, apply_gain_db)
+            try:
+                patched = patch_vst3_trim_preset(donor.state_bytes, donor.plugin_id, apply_gain_db)
+            except ValueError:
+                patched, blob = None, None
             if patched is not None:
                 blob = patched
                 patched_gain = True
-        state_arcname = allocate_plugin_state_path(donor.plugin_id, used_members, state_counter)
-        extra_archive_blobs[state_arcname] = blob
-        plugin_el.append(make_element("State", {"path": state_arcname}))
+            elif donor.is_calibrated and (donor.trim_info.is_bypassed or abs(donor.trim_info.gain_db) >= 0.05):
+                blob = None
+        elif donor.is_calibrated and (donor.trim_info.is_bypassed or abs(donor.trim_info.gain_db) >= 0.05):
+            try:
+                blob = patch_vst3_trim_preset(donor.state_bytes, donor.plugin_id, 0.0)
+            except ValueError:
+                blob = None
+        if blob is not None:
+            state_arcname = allocate_plugin_state_path(donor.plugin_id, used_members, state_counter)
+            extra_archive_blobs[state_arcname] = blob
+            plugin_el.append(make_element("State", {"path": state_arcname}))
 
     devices_el.insert(0, plugin_el)
     return {
@@ -529,7 +591,11 @@ def patch_vst3_trim_slot1_xml(
     if _local_tag(plugin_el.tag) != "Vst3Plugin":
         return False
     dev_name = str(plugin_el.get("deviceName") or plugin_el.get("name") or "")
-    spec = match_vst3_trim_spec(dev_name, str(plugin_el.get("deviceVendor") or ""))
+    spec = match_vst3_trim_spec(
+        dev_name,
+        str(plugin_el.get("deviceVendor") or ""),
+        device_id=str(plugin_el.get("deviceID") or ""),
+    )
     if spec is None:
         return False
     state_el = plugin_el.find("State")

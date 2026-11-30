@@ -31,8 +31,10 @@ from sessionpreplib.signal_flow import (
     decode_trackcontrol_dgct_zip,
     decompress_bounded,
     extract_trackcontrol_gain,
+    extract_trackcontrol_state,
     patch_protility_vc2_xml,
     patch_trackcontrol_dgct_zip,
+    read_protility_vc2_state,
     read_protility_vc2_xml,
     resolve_track_staging,
     select_preferred_trim_donor,
@@ -521,3 +523,68 @@ def test_trim_codecs_trackcontrol_protility_and_donor_selection():
     t_mono = MixerTrack("Mono", "Aux", "Mono", index=3, slot_a_trim=_make_trackcontrol_trim(0.0, is_clean=True))
     chosen = select_preferred_trim_donor((t_dirty, t_clean_nz, t_clean_z, t_mono), "Stereo")
     assert chosen is t_clean_z
+
+
+def test_vst3_trackcontrol_and_protility_flat_state_and_bypass_codecs():
+    """TrackControl kBypass and Protility flat VST3 XML decode, detect dirty/bypass states, and clear bypass on patch."""
+    # TrackControl bypassed state with no kOpGain (exact Cubase/Bitwig VST3 JSON shape)
+    tc_byp_obj = {
+        "presets": [{"parameters": {"kBypass": 1}, "name": "-"}],
+        "ab": [{"parameters": {"kBypass": 1}}],
+        "settings": {"currentAB": 0, "lastAB": 1},
+        "v102": True,
+    }
+    assert extract_trackcontrol_state(tc_byp_obj) == (0.0, True, True)
+    assert extract_trackcontrol_gain(tc_byp_obj) == (0.0, True)
+
+    tc_byp_zip = zlib.compress(json.dumps(tc_byp_obj).encode("utf-8") + b"\x00")
+    patched_zip, _norm = patch_trackcontrol_dgct_zip(tc_byp_zip, 6.0)
+    js_patched, trailing = decode_trackcontrol_dgct_zip(patched_zip)
+    assert trailing == b"\x00"
+    assert extract_trackcontrol_state(js_patched) == (6.0, True, False)
+    assert "kBypass" not in js_patched["ab"][0]["parameters"]
+    assert "kBypass" not in js_patched["presets"][0]["parameters"]
+
+    # Non-finite or boolean kOpGain/kBypass validation
+    with pytest.raises(ValueError, match="Non-finite"):
+        extract_trackcontrol_state({"settings": {"currentAB": 0}, "ab": [{"parameters": {"kBypass": float("nan")}}]})
+    with pytest.raises(ValueError, match="Non-numeric"):
+        extract_trackcontrol_state({"settings": {"currentAB": 0}, "ab": [{"parameters": {"kOpGain": True}}]})
+
+    # Protility flat VST3 XML (Cubase 16 & Bitwig 6 exact layout, no <slotA>/<slotB>)
+    flat_xml = (
+        b'<?xml version="1.0" encoding="UTF-8"?> '
+        b'<Protility USER_PRESET="0" PRESET_MODIFIED="0" version="1">'
+        b'<HIDDEN><PARAM id="BALANCE_LAW" value="0"/><PARAM id="PAN_LAW" value="1"/></HIDDEN>'
+        b'<Protility><PARAM id="GAIN" value="0.0"/><PARAM id="PAN" value="0.0"/></Protility>'
+        b'<NOT_IN_PRESETS><PARAM id="BYPASS" value="1.0"/></NOT_IN_PRESETS>'
+        b'<NOT_IN_PRESETS_HIDDEN><PARAM id="MID_SIDE_MODE" value="0"/></NOT_IN_PRESETS_HIDDEN>'
+        b"</Protility>"
+    )
+    assert read_protility_vc2_state(flat_xml) == (0.0, True, True)
+    assert read_protility_vc2_xml(flat_xml) == (0.0, True)
+
+    patched_flat = patch_protility_vc2_xml(flat_xml, -12.0)
+    assert not patched_flat.endswith(b"\x00")
+    assert b'PRESET_MODIFIED="1"' in patched_flat
+    assert b'<PARAM id="GAIN" value="-12.0"/>' in patched_flat
+    assert b'<PARAM id="BYPASS" value="0.0"/>' in patched_flat
+    assert read_protility_vc2_state(patched_flat) == (-12.0, True, False)
+
+    # Non-default MID_SIDE_MODE marks flat Protility dirty; truncated or slotted XML does not fall back to flat
+    dirty_flat = flat_xml.replace(b'id="MID_SIDE_MODE" value="0"', b'id="MID_SIDE_MODE" value="1"')
+    assert read_protility_vc2_state(dirty_flat) == (0.0, False, True)
+    malformed_slotted = b'<Protility activeSlot="A"><slotA><PARAM id="GAIN" value="0.0"/></Protility>'
+    unclosed_slotted = b'<Protility><slotA><PARAM id="GAIN" value="0.0"/></Protility>'
+    truncated_nested = b'<Protility PRESET_MODIFIED="0"><Protility><PARAM id="GAIN" value="0.0"/></Protility>'
+    assert read_protility_vc2_state(malformed_slotted) is None
+    assert read_protility_vc2_state(unclosed_slotted) is None
+    assert read_protility_vc2_state(truncated_nested) is None
+
+    # Invalid TrackControl currentAB (bool or None) raises ValueError; empty dict is clean unity
+    assert extract_trackcontrol_state({"settings": {"currentAB": 0}, "ab": [{"parameters": {}}]}) == (0.0, True, False)
+    assert extract_trackcontrol_state({"settings": {"currentAB": 0}, "ab": [{"parameters": {"kHPF": 1}}]}) == (0.0, False, False)
+    with pytest.raises(ValueError, match="currentAB"):
+        extract_trackcontrol_state({"settings": {"currentAB": True}, "ab": [{"parameters": "default"}]})
+    with pytest.raises(ValueError, match="currentAB"):
+        extract_trackcontrol_state({"settings": {"currentAB": None}, "ab": [{"parameters": "default"}]})
