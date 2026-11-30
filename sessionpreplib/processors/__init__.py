@@ -1,15 +1,15 @@
 # pylint: disable=cyclic-import
-from .bimodal_normalize import BimodalNormalizeProcessor
+from .peak_capped_rms import PeakCappedRmsProcessor
 
 
 def default_processors():
     """Returns all built-in audio processors."""
     return [
-        BimodalNormalizeProcessor(),
+        PeakCappedRmsProcessor(),
     ]
 
 
 __all__ = [
     "default_processors",
-    "BimodalNormalizeProcessor",
+    "PeakCappedRmsProcessor",
 ]

@@ -138,6 +138,8 @@ class SubsonicDetector(TrackDetector):
         dict[int | None, list[tuple[int, int, float]]],
     ]:
         data = track.audio_data
+        if data is None:
+            return [], {}, {}, {}
         nch = track.channels
         channels_to_analyze: list[tuple[int | None, np.ndarray]] = (
             [(ch, data[:, ch]) for ch in range(nch)]

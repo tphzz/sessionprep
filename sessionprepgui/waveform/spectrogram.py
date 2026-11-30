@@ -346,11 +346,14 @@ class SpectrogramRenderer:
         tick_pen = QPen(label_color, 1)
         grid_color = QColor(COLORS["accent"])
         grid_color.setAlpha(35)
-        grid_pen = QPen(grid_color, 1, Qt.DotLine)
+        grid_pen = QPen(grid_color, 1, Qt.PenStyle.DotLine)
         used_ys: list[int] = []
-        if self.band != "full":
-            ticks = np.linspace(mel_min, mel_max, 3)
-        for freq in ticks:
+        tick_values: list[float] = (
+            [float(v) for v in np.linspace(mel_min, mel_max, 3)]
+            if self.band != "full"
+            else [float(v) for v in ticks]
+        )
+        for freq in tick_values:
             mel = _hz_to_mel(freq) if self.band == "full" else freq
             if mel < mel_min or mel > mel_max:
                 continue

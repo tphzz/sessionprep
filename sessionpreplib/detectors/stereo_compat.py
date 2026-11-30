@@ -137,14 +137,14 @@ class StereoCompatDetector(TrackDetector):
         severity: Severity,
         result_data: dict,
         whole_mono_loss: float,
-        corr_threshold: float,
-        mono_threshold: float,
-        corr_warn: bool,
-        mono_warn: bool,
         has_attention_regions: bool,
         issues: list[IssueLocation],
         detail_lines: list[str],
     ) -> DetectorResult:
+        corr_threshold = float(self.corr_warn)
+        mono_threshold = float(self.mono_loss_warn_db)
+        corr_warn = bool(result_data.get("corr_warn"))
+        mono_warn = bool(result_data.get("mono_warn"))
         summary_parts: list[str] = []
         if corr_warn and result_data["lr_corr"] is not None:
             summary_parts.append(f"corr {result_data['lr_corr']:.2f} (< {corr_threshold:g})")
@@ -234,7 +234,6 @@ class StereoCompatDetector(TrackDetector):
 
         return self._build_issue_result(
             track, severity, result_data, whole_mono_loss,
-            corr_threshold, mono_threshold, corr_warn, mono_warn,
             has_attention_regions, issues, detail_lines,
         )
 

@@ -381,7 +381,7 @@ def test_wave2_and_wave3_typed_apis_folder_nesting_and_guards() -> None:
     assert pbuf.to_encrypted() == ptx_bytes
 
 
-def test_review_fixes_smarttool_template_path_midi_2620_and_ptx_error_normalization() -> None:
+def test_smarttool_template_path_midi_2620_and_ptx_error_normalization() -> None:
     """Verify SmartTool UI patching, template_path alias, 0x2620 pl_cnt>=2, virgin delete_marker, and PtxError."""
     from pathlib import Path
     from sessionpreplib.ptx import (

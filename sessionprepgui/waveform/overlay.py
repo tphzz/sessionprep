@@ -140,7 +140,7 @@ def draw_time_scale(
     tick_pen = QPen(QColor(COLORS["dim"]), 1)
     grid_color = QColor(COLORS["accent"])
     grid_color.setAlpha(25)
-    grid_pen = QPen(grid_color, 1, Qt.DotLine)
+    grid_pen = QPen(grid_color, 1, Qt.PenStyle.DotLine)
 
     first_tick = (int(view_start_sec / interval) + 1) * interval
     if abs(view_start_sec / interval - round(view_start_sec / interval)) < 1e-9:

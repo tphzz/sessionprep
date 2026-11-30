@@ -60,7 +60,7 @@ _DIM = QColor(COLORS["metadata"])
 _EMPTY = "\u2014"  # em-dash for unwired slots
 _HIGHLIGHT_BG = QColor(120, 70, 180, 100)  # violet usage highlight
 _DROP_TARGET_BG = QColor(120, 80, 180, 100)  # brighter violet for drop target
-_TRANSPARENT = QBrush(Qt.NoBrush)
+_TRANSPARENT = QBrush(Qt.BrushStyle.NoBrush)
 
 # Internal MIME type for channel reorder within the output tree
 MIME_REORDER = "application/x-sessionprep-reorder"
@@ -82,20 +82,20 @@ class OutputTree(QTreeWidget):
 
         self.setColumnCount(5)
         self.setHeaderLabels(["File", "Ch", "SR", "Bit", "Duration"])
-        self.header().setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        self.header().setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         h = self.header()
         h.setSectionsMovable(True)
-        h.setSectionResizeMode(COL_NAME, QHeaderView.Interactive)
+        h.setSectionResizeMode(COL_NAME, QHeaderView.ResizeMode.Interactive)
         self.setColumnWidth(COL_NAME, 380)
         for col in (COL_CH, COL_SR, COL_BIT, COL_DUR):
-            h.setSectionResizeMode(col, QHeaderView.Interactive)
+            h.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
 
-        self.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.itemDoubleClicked.connect(self._on_double_click)
         self.itemChanged.connect(self._on_item_changed)
         self._editing_item: QTreeWidgetItem | None = None
         self._editing_ext: str = ""
-        self.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.setAlternatingRowColors(True)
         self.setRootIsDecorated(True)
         self.setAcceptDrops(True)
@@ -125,7 +125,7 @@ class OutputTree(QTreeWidget):
 
     def _on_double_click(self, item, column):
         """Start inline edit on file-level items, stripping the extension."""
-        data = item.data(COL_NAME, Qt.UserRole)
+        data = item.data(COL_NAME, Qt.ItemDataRole.UserRole)
         if not data or data[0] != "file" or column != COL_NAME:
             return
         filename = data[1]
@@ -146,7 +146,7 @@ class OutputTree(QTreeWidget):
         self._editing_item = None
         self._editing_ext = ""
 
-        old_data = item.data(COL_NAME, Qt.UserRole)
+        old_data = item.data(COL_NAME, Qt.ItemDataRole.UserRole)
         if not old_data or old_data[0] != "file":
             return
         old_filename = old_data[1]
@@ -172,7 +172,7 @@ class OutputTree(QTreeWidget):
         # Update item data so _save_state captures the new key
         self.blockSignals(True)
         item.setText(COL_NAME, new_filename)
-        item.setData(COL_NAME, Qt.UserRole, ("file", new_filename))
+        item.setData(COL_NAME, Qt.ItemDataRole.UserRole, ("file", new_filename))
         self.blockSignals(False)
         self.topology_modified.emit()
 
@@ -195,7 +195,7 @@ class OutputTree(QTreeWidget):
         source_removals: list[tuple[str, int, str, int]] = []
 
         for item in items:
-            data = item.data(COL_NAME, Qt.UserRole)
+            data = item.data(COL_NAME, Qt.ItemDataRole.UserRole)
             if not data:
                 continue
             if data[0] == "file":
@@ -254,9 +254,9 @@ class OutputTree(QTreeWidget):
         # past the last real item and has empty space to drop onto.
         for _ in range(6):
             spacer = QTreeWidgetItem()
-            spacer.setFlags(Qt.NoItemFlags)
+            spacer.setFlags(Qt.ItemFlag.NoItemFlags)
             spacer.setText(COL_NAME, "")
-            spacer.setData(COL_NAME, Qt.UserRole, ("spacer",))
+            spacer.setData(COL_NAME, Qt.ItemDataRole.UserRole, ("spacer",))
             self.addTopLevelItem(spacer)
 
         self.expandAll()
@@ -266,8 +266,8 @@ class OutputTree(QTreeWidget):
         """Build a top-level file item with channel children."""
         file_item = QTreeWidgetItem()
         file_item.setFlags(
-            (file_item.flags() | Qt.ItemIsDropEnabled | Qt.ItemIsEditable)
-            & ~Qt.ItemIsDragEnabled)
+            (file_item.flags() | Qt.ItemFlag.ItemIsDropEnabled | Qt.ItemFlag.ItemIsEditable)
+            & ~Qt.ItemFlag.ItemIsDragEnabled)
         file_item.setText(COL_NAME, entry.output_filename)
         file_item.setForeground(COL_NAME, FILE_COLOR_OK)
         file_item.setText(COL_CH, str(entry.output_channels))
@@ -284,7 +284,7 @@ class OutputTree(QTreeWidget):
             file_item.setForeground(COL_DUR, _DIM)
 
         file_item.setData(
-            COL_NAME, Qt.UserRole, ("file", entry.output_filename))
+            COL_NAME, Qt.ItemDataRole.UserRole, ("file", entry.output_filename))
 
         # Build per-channel children
         for ch in range(entry.output_channels):
@@ -305,9 +305,9 @@ class OutputTree(QTreeWidget):
                     sources.append((src.input_filename, route.source_channel))
 
         ch_item = QTreeWidgetItem()
-        ch_item.setFlags(ch_item.flags() | Qt.ItemIsDragEnabled)
+        ch_item.setFlags(ch_item.flags() | Qt.ItemFlag.ItemIsDragEnabled)
         ch_item.setData(
-            COL_NAME, Qt.UserRole,
+            COL_NAME, Qt.ItemDataRole.UserRole,
             ("channel", entry.output_filename, target_ch))
 
         if len(sources) == 0:
@@ -330,7 +330,7 @@ class OutputTree(QTreeWidget):
                 src_item.setText(COL_NAME, f"{inp_fn} [ch{src_ch}]")
                 src_item.setForeground(COL_NAME, QColor(COLORS["clean"]))
                 src_item.setData(
-                    COL_NAME, Qt.UserRole,
+                    COL_NAME, Qt.ItemDataRole.UserRole,
                     ("source", entry.output_filename, target_ch,
                      inp_fn, src_ch))
                 ch_item.addChild(src_item)
@@ -352,14 +352,14 @@ class OutputTree(QTreeWidget):
         scroll_val = self.verticalScrollBar().value()
         selected_keys: list[tuple] = []
         for item in self.selectedItems():
-            data = item.data(COL_NAME, Qt.UserRole)
+            data = item.data(COL_NAME, Qt.ItemDataRole.UserRole)
             if data:
                 selected_keys.append(data)
         collapsed: set[str] = set()
         for i in range(self.topLevelItemCount()):
-            item = self.topLevelItem(i)
-            if not item.isExpanded():
-                data = item.data(COL_NAME, Qt.UserRole)
+            top_item = self.topLevelItem(i)
+            if top_item is not None and not top_item.isExpanded():
+                data = top_item.data(COL_NAME, Qt.ItemDataRole.UserRole)
                 if data and data[0] == "file":
                     collapsed.add(data[1])
         return {"scroll": scroll_val, "selected": selected_keys,
@@ -370,7 +370,9 @@ class OutputTree(QTreeWidget):
         collapsed = state.get("collapsed", set())
         for i in range(self.topLevelItemCount()):
             item = self.topLevelItem(i)
-            data = item.data(COL_NAME, Qt.UserRole)
+            if item is None:
+                continue
+            data = item.data(COL_NAME, Qt.ItemDataRole.UserRole)
             if data and data[0] == "file" and data[1] in collapsed:
                 item.setExpanded(False)
 
@@ -387,17 +389,19 @@ class OutputTree(QTreeWidget):
         """Select items whose UserRole data is in *key_set*."""
         for i in range(self.topLevelItemCount()):
             fi = self.topLevelItem(i)
-            data = fi.data(COL_NAME, Qt.UserRole)
+            if fi is None:
+                continue
+            data = fi.data(COL_NAME, Qt.ItemDataRole.UserRole)
             if data and data in key_set:
                 fi.setSelected(True)
             for j in range(fi.childCount()):
                 ch = fi.child(j)
-                cd = ch.data(COL_NAME, Qt.UserRole)
+                cd = ch.data(COL_NAME, Qt.ItemDataRole.UserRole)
                 if cd and cd in key_set:
                     ch.setSelected(True)
                 for k in range(ch.childCount()):
                     src = ch.child(k)
-                    sd = src.data(COL_NAME, Qt.UserRole)
+                    sd = src.data(COL_NAME, Qt.ItemDataRole.UserRole)
                     if sd and sd in key_set:
                         src.setSelected(True)
 
@@ -421,6 +425,8 @@ class OutputTree(QTreeWidget):
         hl = QBrush(_HIGHLIGHT_BG)
         for i in range(self.topLevelItemCount()):
             fi = self.topLevelItem(i)
+            if fi is None:
+                continue
             for j in range(fi.childCount()):
                 ch_item = fi.child(j)
                 if self._item_references(ch_item, input_filename,
@@ -437,6 +443,8 @@ class OutputTree(QTreeWidget):
         """Return the first output item (file, channel, or source) referencing `input_filename`."""
         for i in range(self.topLevelItemCount()):
             fi = self.topLevelItem(i)
+            if fi is None:
+                continue
             # Check the output file itself
             if self._item_references(fi, input_filename, None):
                 return fi
@@ -454,6 +462,8 @@ class OutputTree(QTreeWidget):
         """Remove all usage-highlight backgrounds."""
         for i in range(self.topLevelItemCount()):
             fi = self.topLevelItem(i)
+            if fi is None:
+                continue
             self._set_row_bg(fi, _TRANSPARENT)
             for j in range(fi.childCount()):
                 ch = fi.child(j)
@@ -473,7 +483,7 @@ class OutputTree(QTreeWidget):
         source_channel: int | None,
     ) -> bool:
         """Return True if *item*'s UserRole data references the given input."""
-        data = item.data(COL_NAME, Qt.UserRole)
+        data = item.data(COL_NAME, Qt.ItemDataRole.UserRole)
         if not data:
             return False
         # Channel item: ("channel", output_fn, target_ch)
@@ -540,7 +550,7 @@ class OutputTree(QTreeWidget):
         """Encode dragged channel items for internal reorder."""
         payload = []
         for item in items:
-            data = item.data(COL_NAME, Qt.UserRole)
+            data = item.data(COL_NAME, Qt.ItemDataRole.UserRole)
             if data and data[0] == "channel":
                 payload.append({
                     "output_filename": data[1],
@@ -565,11 +575,11 @@ class OutputTree(QTreeWidget):
         drag.setMimeData(mime)
         rect = self.visualItemRect(items[0])
         pixmap = QPixmap(self.viewport().size())
-        pixmap.fill(Qt.transparent)
+        pixmap.fill(Qt.GlobalColor.transparent)
         self.viewport().render(pixmap, rect.topLeft(), rect)
         pixmap = pixmap.copy(0, 0, rect.width(), rect.height())
         faded = QPixmap(pixmap.size())
-        faded.fill(Qt.transparent)
+        faded.fill(Qt.GlobalColor.transparent)
         painter = QPainter(faded)
         painter.setOpacity(0.5)
         painter.drawPixmap(0, 0, pixmap)
@@ -650,10 +660,10 @@ class OutputTree(QTreeWidget):
         if mime.hasFormat(MIME_REORDER) or mime.hasFormat(MIME_CHANNEL):
             item = self.itemAt(event.position().toPoint())
             # Treat spacer items as empty area
-            if item and item.data(COL_NAME, Qt.UserRole) == ("spacer",):
+            if item and item.data(COL_NAME, Qt.ItemDataRole.UserRole) == ("spacer",):
                 item = None
             if item:
-                data = item.data(COL_NAME, Qt.UserRole)
+                data = item.data(COL_NAME, Qt.ItemDataRole.UserRole)
                 if data and data[0] in ("file", "channel"):
                     # For reorder drags, only allow channel-level targets
                     if mime.hasFormat(MIME_REORDER):
@@ -711,7 +721,7 @@ class OutputTree(QTreeWidget):
         target_item = self.itemAt(event.position().toPoint())
         if not target_item:
             return None
-        target_data = target_item.data(COL_NAME, Qt.UserRole)
+        target_data = target_item.data(COL_NAME, Qt.ItemDataRole.UserRole)
         if not target_data:
             return None
 
@@ -795,7 +805,7 @@ class OutputTree(QTreeWidget):
 
         target_item = self.itemAt(event.position().toPoint())
         # Treat spacer items as empty area
-        if target_item and target_item.data(COL_NAME, Qt.UserRole) == ("spacer",):
+        if target_item and target_item.data(COL_NAME, Qt.ItemDataRole.UserRole) == ("spacer",):
             target_item = None
         if not target_item:
             # Drop on empty area → create a new output track
@@ -803,7 +813,7 @@ class OutputTree(QTreeWidget):
             self._drop_on_empty(payload)
             return
 
-        target_data = target_item.data(COL_NAME, Qt.UserRole)
+        target_data = target_item.data(COL_NAME, Qt.ItemDataRole.UserRole)
         if not target_data:
             event.ignore()
             return
@@ -819,7 +829,7 @@ class OutputTree(QTreeWidget):
         """Handle drop of channels onto a file node → append as new channels."""
         _, output_filename = target_data
 
-        if not payload:
+        if not payload or self._topo is None:
             return
 
         channels = [
@@ -831,6 +841,8 @@ class OutputTree(QTreeWidget):
 
     def _drop_on_channel(self, target_data, payload: list[dict]):
         """Handle drop of channel(s) onto a channel node."""
+        if self._topo is None or not payload:
+            return
         _, output_filename, target_ch = target_data
 
         if len(payload) != 1:
@@ -869,9 +881,9 @@ class OutputTree(QTreeWidget):
             dlg.setText(
                 f"Channel {target_ch} already has source(s).\n\n"
                 "Replace existing or sum together?")
-            btn_replace = dlg.addButton("Replace", QMessageBox.AcceptRole)
-            btn_sum = dlg.addButton("Sum", QMessageBox.ActionRole)
-            dlg.addButton("Cancel", QMessageBox.RejectRole)
+            btn_replace = dlg.addButton("Replace", QMessageBox.ButtonRole.AcceptRole)
+            btn_sum = dlg.addButton("Sum", QMessageBox.ButtonRole.ActionRole)
+            dlg.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
             dlg.exec()
             clicked = dlg.clickedButton()
             if clicked == btn_replace:
@@ -934,7 +946,7 @@ class OutputTree(QTreeWidget):
                 self, "New Output Track",
                 "Name for the new output track (with extension):",
                 first_name)
-            if dialog.exec() != QDialog.Accepted:
+            if dialog.exec() != QDialog.DialogCode.Accepted:
                 return
             name = dialog.textValue().strip()
             if not name:
@@ -977,7 +989,7 @@ class OutputTree(QTreeWidget):
             self._menu_background(pos)
             return
 
-        data = item.data(COL_NAME, Qt.UserRole)
+        data = item.data(COL_NAME, Qt.ItemDataRole.UserRole)
         if not data:
             return
 
@@ -1097,12 +1109,12 @@ class OutputTree(QTreeWidget):
         spin.selectAll()
         layout.addWidget(spin)
         buttons = QDialogButtonBox(
-            QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(dlg.accept)
         buttons.rejected.connect(dlg.reject)
         layout.addWidget(buttons)
         spin.setFocus()
-        if dlg.exec() == QDialog.Accepted:
+        if dlg.exec() == QDialog.DialogCode.Accepted:
             return spin.value()
         return 0
 
@@ -1113,7 +1125,7 @@ class OutputTree(QTreeWidget):
         items = self.selectedItems()
         selected_files = set()
         for item in items:
-            data = item.data(COL_NAME, Qt.UserRole)
+            data = item.data(COL_NAME, Qt.ItemDataRole.UserRole)
             if data and data[0] == "file":
                 selected_files.add(data[1])
 

@@ -4,7 +4,7 @@ from urllib.parse import quote
 import pytest
 pytest.importorskip("PySide6")
 from PySide6.QtCore import QUrl
-from PySide6.QtWidgets import QApplication, QAbstractScrollArea
+from PySide6.QtWidgets import QApplication
 
 from sessionpreplib.models import DetectorResult, SessionContext, Severity, TrackContext
 from sessionpreplib.rendering import build_diagnostic_summary
@@ -190,7 +190,7 @@ def test_external_clear_releases_session_and_disclosure_state(qapp):
     assert browser.help_row("d00") is None
 
 
-def test_review_selects_identity_after_sort_and_refreshes_selected_widgets(qapp):
+def test_summary_review_selects_identity_after_sort_and_refreshes_selected_widgets(qapp):
     from PySide6.QtCore import Qt
     from PySide6.QtWidgets import QTableWidgetItem
     from sessionprepgui.widgets import BatchEditTableWidget

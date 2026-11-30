@@ -899,18 +899,22 @@ def _load_preview_leaf(
         return None
 
 
+@dataclass(frozen=True, slots=True)
+class _PreviewLeafOptions:
+    gain_mode: str
+    apply_trim_gain: bool
+    fader_ceiling_db: float
+    leaf_trim_min_db: float | None
+    leaf_trim_max_db: float | None
+
+
 def _inject_virtual_preview_leaves(
     mmap: DawProjectMixerMap,
     topo: DawProjectTopologySummary,
     session: SessionContext,
     assignments: Mapping[str, str],
     folders: list[dict[str, Any]],
-    *,
-    gain_mode: str,
-    apply_trim_gain: bool,
-    fader_ceiling_db: float,
-    leaf_trim_min_db: float | None,
-    leaf_trim_max_db: float | None,
+    opts: _PreviewLeafOptions,
     excluded: dict[str, str],
 ) -> tuple[MixerSession, dict[str, tuple[TrackContext, TrackStagingPlan]], dict[str, tuple[float, float, float, float]]]:
     if session.config.get("_use_processed") is True and session.prepare_state != "ready":
@@ -932,10 +936,10 @@ def _inject_virtual_preview_leaves(
         dest_cid = fmeta.resolved_routing_channel_id if fmeta else mmap.master_channel_id
         try:
             plan = resolve_dawproject_track_staging(
-                session, track, gain_mode=gain_mode, apply_trim_gain=apply_trim_gain,
-                fader_ceiling_db=fader_ceiling_db,
-                leaf_trim_min_db=leaf_trim_min_db,
-                leaf_trim_max_db=leaf_trim_max_db,
+                session, track, gain_mode=opts.gain_mode, apply_trim_gain=opts.apply_trim_gain,
+                fader_ceiling_db=opts.fader_ceiling_db,
+                leaf_trim_min_db=opts.leaf_trim_min_db,
+                leaf_trim_max_db=opts.leaf_trim_max_db,
             )
         except (ValueError, OSError) as exc:
             excluded[track.filename] = str(exc)
@@ -1006,10 +1010,11 @@ def preview_dawproject_signal_flow(
     excluded: dict[str, str] = {}
     mixer, leaf_entries, leaf_gains = _inject_virtual_preview_leaves(
         mmap, topo, session, assignments, folders,
-        gain_mode=gain_mode, apply_trim_gain=effective_leaf_apply,
-        fader_ceiling_db=fader_ceiling_db,
-        leaf_trim_min_db=lt_min, leaf_trim_max_db=lt_max,
-        excluded=excluded,
+        _PreviewLeafOptions(
+            gain_mode=gain_mode, apply_trim_gain=effective_leaf_apply,
+            fader_ceiling_db=fader_ceiling_db, leaf_trim_min_db=lt_min, leaf_trim_max_db=lt_max,
+        ),
+        excluded,
     )
     limits = dawproject_host_limits(
         fader_ceiling_db, leaf_trim_min_db=lt_min, leaf_trim_max_db=lt_max,

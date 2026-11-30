@@ -387,7 +387,7 @@ def test_non_audio_strip_builders_exact_structure() -> None:
     assert struct.unpack_from("<H", bf, 7)[0] == 0x263B and len(bf) == 385
 
 
-def test_review_regressions_rename_sizes_vca_inactive_204d_sep_and_instrument_0002(tmp_path: Path) -> None:
+def test_rename_chunk_sizes_vca_inactive_204d_sep_and_instrument_0002(tmp_path: Path) -> None:
     from sessionpreplib.ptx.codec import find_subchunks, read_zchunk_at, walk_sequential_zchunks
     from sessionpreplib.ptx.writer_track_mutations import mutate_2030_markers_for_track_map
 

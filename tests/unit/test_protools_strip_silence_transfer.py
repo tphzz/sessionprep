@@ -163,7 +163,10 @@ def test_live_ptsl_create_audio_clips_and_pre_2025_06_fallback(tmp_path: Path, m
     assert strip_res is not None and len(strip_res.regions) == 2
 
     # 1. PT >= 2025.06 path
-    dp._spot_one_live_track(object(), "Snare_Live", "tid_1", t_snare, ["whole_1"], ["file_uuid_1"], strip_res, "bj1", 50, fades)
+    from sessionpreplib.daw_processors.protools import _LiveSpotItem
+
+    spot_item = _LiveSpotItem("Snare_Live", "tid_1", t_snare, ["whole_1"], ["file_uuid_1"])
+    dp._spot_one_live_track(object(), spot_item, strip_res, "bj1", 50, fades)
     assert calls[0] == ("create", (["file_uuid_1"], 2))
     assert [c[0] for c in calls[1:]] == ["spot", "spot"]
     assert len(fades) > 0
@@ -178,7 +181,7 @@ def test_live_ptsl_create_audio_clips_and_pre_2025_06_fallback(tmp_path: Path, m
         return {"current_setting": "BarsBeats"} if cmd == "CId_GetMainCounterFormat" else {}
 
     monkeypatch.setattr(ptslh, "run_command", _fake_run)
-    dp._spot_one_live_track(object(), "Snare_Live", "tid_1", t_snare, ["whole_1"], ["file_uuid_1"], strip_res, "bj1", 50, fades)
+    dp._spot_one_live_track(object(), spot_item, strip_res, "bj1", 50, fades)
     assert calls[0] == ("spot", (["whole_1"], "tid_1", 0))
     assert ("CId_SetMainCounterFormat", {"time_scale": "Samples"}, "bj1") in calls
     assert ("CId_SelectTracksByName", {"track_names": ["Snare_Live"], "selection_mode": "SM_Replace"}, "bj1") in calls

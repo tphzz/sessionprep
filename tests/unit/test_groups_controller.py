@@ -5,7 +5,7 @@ from __future__ import annotations
 from PySide6.QtWidgets import QMessageBox, QTableWidgetItem, QWidget
 
 from sessionpreplib.models import ProcessorResult, SessionContext, TrackContext
-from sessionpreplib.processors.bimodal_normalize import BimodalNormalizeProcessor
+from sessionpreplib.processors.peak_capped_rms import PeakCappedRmsProcessor
 from sessionprepgui.settings import build_defaults
 from sessionprepgui.state import WorkspaceState
 from sessionprepgui.tracks.groups_controller import GroupsController, match_track_to_group
@@ -54,7 +54,7 @@ def test_groups_controller_auto_group_and_linked_gain_update(_font_app, monkeypa
     shell = _StubShell()
     table = _DraggableTrackTable()
     table.setColumnCount(8)
-    proc = BimodalNormalizeProcessor()
+    proc = PeakCappedRmsProcessor()
     proc.configure({})
 
     t1 = TrackContext("kick.wav", "/tmp/kick.wav", None, 48000, 1, 48000, "24-bit", "PCM_24", 1.0)

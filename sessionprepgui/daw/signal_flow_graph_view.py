@@ -44,7 +44,7 @@ from sessionpreplib.signal_flow import (
     trace_signal_flow_path,
 )
 
-from ..theme import COLORS, FILE_COLOR_SUSTAINED, FILE_COLOR_TRANSIENT
+from ..theme import COLORS, FILE_COLOR_RMS_TARGET, FILE_COLOR_PEAK_CAPPED
 
 _ZOOM_MIN = 0.45
 _ZOOM_MAX = 1.85
@@ -125,9 +125,9 @@ def _role_badge(role: str, node: dict[str, Any], *, daw_mode: str = "protools") 
         return "ERR", COLORS["problems"]
     gov = node.get("governing")
     if node.get("staged") and gov == "Peak":
-        return "Peak", FILE_COLOR_TRANSIENT.name()
+        return "Peak", FILE_COLOR_PEAK_CAPPED.name()
     if node.get("staged") and gov == "RMS":
-        return "RMS", FILE_COLOR_SUSTAINED.name()
+        return "RMS", FILE_COLOR_RMS_TARGET.name()
     return "", COLORS["metadata"]
 
 
@@ -187,13 +187,13 @@ def _card_metric_lines(
     if staging_enabled and node.get("staged") and strat in ("trim_and_fader", "trim_only"):
         auto_tag = " (auto)" if node.get("slot_a_trim_auto_insert") else ""
         trim_txt = f"{_fmt_num(node.get('recommended_trim_db', 0.0), signed=True)} dB{auto_tag}"
-        trim_col = FILE_COLOR_TRANSIENT.name()
+        trim_col = FILE_COLOR_PEAK_CAPPED.name()
     else:
         trim_txt, trim_col = "\u2014", COLORS["metadata"]
     fdr_txt = f"{_fmt_num(node.get('recommended_fader_db', 0.0), signed=True)} dB" + (" *" if node.get("is_overridden") else "")
     fdr_col = _OVERRIDE_BORDER if node.get("is_overridden") else COLORS["text"]
     net_col = (
-        FILE_COLOR_TRANSIENT.name() if role == "terminal"
+        FILE_COLOR_PEAK_CAPPED.name() if role == "terminal"
         else (_OVERRIDE_BORDER if (node.get("is_overridden") or abs(net_val) > 0.15) else COLORS["clean"])
     )
     return [

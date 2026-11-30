@@ -920,7 +920,7 @@ def set_track_color(
     track_ids: list[str] | None = None,
     batch_job_id: str | None = None,
     progress: int = 0,
-) -> dict:
+) -> dict | None:
     """Set the color of one or more tracks by palette index.
 
     Either *track_names* or *track_ids* must be provided.

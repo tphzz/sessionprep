@@ -1,7 +1,8 @@
 """Resolve detector evidence and sparse track choices into a reproducible render."""
-from dataclasses import replace
+from dataclasses import dataclass, replace
 import math
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -190,9 +191,20 @@ def _resolve_repair_recipe(track, source, config, consider_dc, consider_low, hig
     return recipe, measurements, dc_audio, low, sub, measure_low
 
 
+@dataclass(frozen=True, slots=True)
+class _ResolvedRepairEvidence:
+    measurements: dict[str, Any]
+    dc_audio: np.ndarray | None
+    low: dict[str, Any]
+    sub: Any
+    measure_low: bool
+
+
 def _evaluate_corrected_track(
-    source, recipe, config, verification, dc_audio, low, sub, high_rate, measure_low, measurements
+    source, recipe, config, verification, resolved: _ResolvedRepairEvidence, high_rate,
 ):
+    measurements, dc_audio = resolved.measurements, resolved.dc_audio
+    low, sub, measure_low = resolved.low, resolved.sub, resolved.measure_low
     data, rate = source.audio_data, source.samplerate
     audio = (
         dc_audio
@@ -270,8 +282,12 @@ def plan_repairs(track, config, verification=None):
     )
     if recipe.active:
         gain_track, checked = _evaluate_corrected_track(
-            source, recipe, config, verification, dc_audio, low, sub,
-            high_rate, measure_low, measurements,
+            source,
+            recipe,
+            config,
+            verification,
+            _ResolvedRepairEvidence(measurements, dc_audio, low, sub, measure_low),
+            high_rate,
         )
     else:
         gain_track, checked = source, None

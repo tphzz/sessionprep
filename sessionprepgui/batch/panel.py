@@ -87,14 +87,14 @@ class _BatchTable(QTableWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setSelectionBehavior(QTableWidget.SelectRows)
-        self.setSelectionMode(QTableWidget.SingleSelection)
-        self.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
+        self.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.setDragEnabled(True)
         self.setAcceptDrops(True)
         self.viewport().setAcceptDrops(True)
-        self.setDragDropMode(QAbstractItemView.DragDrop)
-        self.setDefaultDropAction(Qt.MoveAction)
+        self.setDragDropMode(QAbstractItemView.DragDropMode.DragDrop)
+        self.setDefaultDropAction(Qt.DropAction.MoveAction)
         self.setDropIndicatorShown(False)
 
         self._insert_line_y: int | None = None
@@ -113,12 +113,12 @@ class _BatchTable(QTableWidget):
 
         # Render the row into a pixmap
         pixmap = QPixmap(rect.size())
-        pixmap.fill(Qt.transparent)
+        pixmap.fill(Qt.GlobalColor.transparent)
         self.viewport().render(pixmap, QPoint(0, 0), rect)
 
         # Create a new pixmap with 50% opacity
         transparent_pixmap = QPixmap(pixmap.size())
-        transparent_pixmap.fill(Qt.transparent)
+        transparent_pixmap.fill(Qt.GlobalColor.transparent)
 
         painter = QPainter(transparent_pixmap)
         painter.setOpacity(0.5)
@@ -210,7 +210,7 @@ class _BatchTable(QTableWidget):
 
         # Ignore at the Qt level to prevent the default QTableWidget item deletion,
         # but accept the event to stop propagation.
-        event.setDropAction(Qt.IgnoreAction)
+        event.setDropAction(Qt.DropAction.IgnoreAction)
         event.accept()
 
         if source_row != target_row:
@@ -264,10 +264,10 @@ class BatchQueueDock(QDockWidget):
         self._table.verticalHeader().setVisible(False)
 
         header = self._table.horizontalHeader()
-        header.setSectionResizeMode(0, QHeaderView.Interactive)
-        header.setSectionResizeMode(1, QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(2, QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(3, QHeaderView.Stretch)
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
 
         layout.addWidget(self._table)
 
@@ -312,7 +312,7 @@ class BatchQueueDock(QDockWidget):
             return
 
         row = selected[0].row()
-        item_id = self._table.item(row, 0).data(Qt.UserRole)
+        item_id = self._table.item(row, 0).data(Qt.ItemDataRole.UserRole)
         item = next((i for i in self._items if i.id == item_id), None)
         if item:
             self.open_project_requested.emit(item)
@@ -370,7 +370,7 @@ class BatchQueueDock(QDockWidget):
             self._table.insertRow(i)
 
             name_item = QTableWidgetItem(item.project_name)
-            name_item.setData(Qt.UserRole, item.id)
+            name_item.setData(Qt.ItemDataRole.UserRole, item.id)
             self._table.setItem(i, 0, name_item)
 
             self._table.setItem(i, 1, QTableWidgetItem(item.daw_processor_name))
@@ -422,7 +422,7 @@ class BatchQueueDock(QDockWidget):
         if row < 0:
             return
 
-        item_id = self._table.item(row, 0).data(Qt.UserRole)
+        item_id = self._table.item(row, 0).data(Qt.ItemDataRole.UserRole)
         item = next((i for i in self._items if i.id == item_id), None)
         if not item:
             return

@@ -154,7 +154,7 @@ class WaveformRenderer:
         # Adaptive Antialiasing: High channel counts pack polygons into just a few pixels.
         # Sub-pixel rendering at that density takes 1000ms+ and provides no visual benefit.
         use_aa = ctx.wf_antialias and (ctx.num_channels <= 12)
-        painter.setRenderHint(QPainter.Antialiasing, use_aa)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, use_aa)
 
         self._build_peaks(ctx)
         if ctx.show_rms_lr or ctx.show_rms_avg:
@@ -168,7 +168,7 @@ class WaveformRenderer:
         if ctx.show_rms_lr or ctx.show_rms_avg:
             self._draw_rms_overlay(painter, ctx, nch, lane_h)
 
-        painter.setRenderHint(QPainter.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         if ctx.show_markers:
             self._draw_markers(painter, ctx, nch, lane_h)
 
@@ -389,7 +389,7 @@ class WaveformRenderer:
             grad.setColorAt(0.5, color_mid)
             grad.setColorAt(1.0, color_edge)
 
-            painter.setPen(Qt.NoPen)
+            painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor(COLORS["bg"]))
             painter.drawPolygon(env_poly)
             painter.setBrush(grad)
@@ -398,7 +398,7 @@ class WaveformRenderer:
             outline_alpha = max(100, min(200, int(200 - spp * 0.1)))
             outline = QColor(color)
             outline.setAlpha(outline_alpha)
-            painter.setBrush(Qt.NoBrush)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.setPen(QPen(outline, ctx.wf_line_width))
             top_poly = QPolygonF([QPointF(xs[i], ys_top[i]) for i in range(n_pts)])
             bot_poly = QPolygonF([QPointF(xs[i], ys_bot[i]) for i in range(n_pts)])
@@ -406,7 +406,7 @@ class WaveformRenderer:
             painter.drawPolyline(bot_poly)
 
             center_color = QColor(160, 100, 220, 160)
-            painter.setPen(QPen(center_color, 2, Qt.DotLine))
+            painter.setPen(QPen(center_color, 2, Qt.PenStyle.DotLine))
             painter.drawLine(ctx.x0, int(mid_y), ctx.x0 + ctx.draw_w, int(mid_y))
 
             painter.setClipping(False)
@@ -431,7 +431,7 @@ class WaveformRenderer:
             mid_y = y_off + lane_h / 2.0
             scale = (lane_h / 2.0) * 0.85 * ctx.vscale
             painter.setClipRect(ctx.x0, int(y_off), ctx.draw_w, int(lane_h))
-            painter.setBrush(Qt.NoBrush)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
             if ctx.show_rms_lr:
                 ch_env = self._rms_envelope[ch]
                 n_rms = len(ch_env)
@@ -441,9 +441,10 @@ class WaveformRenderer:
                 painter.drawPolyline(QPolygonF(
                     [QPointF(rxs[i], rys[i]) for i in range(n_rms)]))
             if ctx.show_rms_avg and len(self._rms_combined) > 0:
-                n_comb = len(self._rms_combined)
+                comb = np.asarray(self._rms_combined, dtype=np.float64)
+                n_comb = len(comb)
                 cxs = np.arange(n_comb, dtype=np.float64) + ctx.x0
-                cys = mid_y - self._rms_combined * scale
+                cys = mid_y - comb * scale
                 painter.setPen(comb_pen)
                 painter.drawPolyline(QPolygonF(
                     [QPointF(cxs[i], cys[i]) for i in range(n_comb)]))
@@ -460,7 +461,7 @@ class WaveformRenderer:
         text_h = fm.height()
         grid_color = QColor(COLORS["accent"])
         grid_color.setAlpha(35)
-        grid_pen = QPen(grid_color, 1, Qt.DotLine)
+        grid_pen = QPen(grid_color, 1, Qt.PenStyle.DotLine)
         label_color = QColor(COLORS["dim"])
         tick_pen = QPen(label_color, 1)
         full_right = ctx.x0 + ctx.draw_w + ctx.margin_right
@@ -561,7 +562,7 @@ class WaveformRenderer:
         """Draw peak and max RMS marker vertical lines."""
         self._ensure_peak_computed()
         self._ensure_rms_max_computed()
-        marker_font = QFont("Consolas", 7, QFont.Bold)
+        marker_font = QFont("Consolas", 7, QFont.Weight.Bold)
         _CROSS_HALF = 6
         if self._peak_sample >= 0:
             px = ctx.x0 + self._sample_to_x(self._peak_sample, ctx)

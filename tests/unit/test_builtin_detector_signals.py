@@ -22,7 +22,7 @@ from sessionpreplib.detectors import (
     TailExceedanceDetector,
     UltrasonicDetector,
 )
-from sessionpreplib.processors.bimodal_normalize import BimodalNormalizeProcessor
+from sessionpreplib.processors.peak_capped_rms import PeakCappedRmsProcessor
 from sessionpreplib.models import SessionContext, Severity, TrackContext
 from sessionpreplib.pipeline import Pipeline
 from sessionpreplib.rendering import build_diagnostic_summary
@@ -490,7 +490,7 @@ def test_ultrasonic_requires_sustained_energy_at_an_eligible_sample_rate():
 
 def test_peak_capped_rms_distinguishes_a_steady_sine_from_an_isolated_impulse():
     time = np.arange(8000) / 8000
-    proc = BimodalNormalizeProcessor()
+    proc = PeakCappedRmsProcessor()
     proc.configure({})
     tone = proc.process(_track(0.5 * np.sin(2 * np.pi * 250 * time)))
     assert tone.data["governing"] == "RMS"

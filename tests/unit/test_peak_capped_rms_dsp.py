@@ -32,7 +32,7 @@ from sessionpreplib.detectors import DCOffsetDetector, SilenceDetector
 from sessionpreplib.gain_staging import apply_group_gains
 from sessionpreplib.models import SessionContext, TrackContext
 from sessionpreplib.pipeline import Pipeline
-from sessionpreplib.processors.bimodal_normalize import BimodalNormalizeProcessor
+from sessionpreplib.processors.peak_capped_rms import PeakCappedRmsProcessor
 from sessionpreplib.ptx.models import PtxSignalPathRef, PtxTrack, SlotATrimInfo
 from sessionpreplib.ptx.signal_flow import LeafAudioInput, build_annotated_signal_flow
 from sessionpreplib.repair_verification import RepairVerification
@@ -58,12 +58,12 @@ def _track(samples: np.ndarray, sr: int, name: str = "Track.wav", subtype: str =
 
 
 def _run_norm(track: TrackContext, **cfg):
-    proc = BimodalNormalizeProcessor()
+    proc = PeakCappedRmsProcessor()
     proc.configure({**default_config(), **cfg})
     return proc, proc.process(track)
 
 
-def _apply_norm(proc: BimodalNormalizeProcessor, samples: np.ndarray, sr: int, res) -> np.ndarray:
+def _apply_norm(proc: PeakCappedRmsProcessor, samples: np.ndarray, sr: int, res) -> np.ndarray:
     return proc.apply(_track(samples, sr), res)
 
 
@@ -385,7 +385,7 @@ def test_m7_measure_true_peak_calibrated_across_all_rates(sr):
 
 
 def test_m7_fs_over_4_inter_sample_peak_and_lazy_gate_bounds(tmp_path):
-    from sessionpreplib.processors.bimodal_normalize import update_post_gain_metrics
+    from sessionpreplib.processors.peak_capped_rms import update_post_gain_metrics
 
     sr = 48000
     n = 12 * sr  # P95 unaffected by 20 ms burst (< 5% of windows)
@@ -431,7 +431,7 @@ def test_m7_fs_over_4_inter_sample_peak_and_lazy_gate_bounds(tmp_path):
         sf.write(wav, over_sig, sr, subtype=subtype)
         t_io = load_track(str(wav))
         t_io.classification_override = "RMS"
-        pipe = Pipeline([SilenceDetector()], [BimodalNormalizeProcessor()], default_config(), max_workers=1)
+        pipe = Pipeline([SilenceDetector()], [PeakCappedRmsProcessor()], default_config(), max_workers=1)
         sess = SessionContext([t_io], default_config())
         pipe.analyze_phase1(sess)
         pipe.analyze_phase2(sess)
@@ -463,7 +463,7 @@ def test_m8_linked_group_auto_and_overrides(override_a, override_b):
     tr_b.classification_override = override_b
     tr_c.classification_override = "Skip"
 
-    proc = BimodalNormalizeProcessor()
+    proc = PeakCappedRmsProcessor()
     proc.configure(default_config())
     session = SessionContext([tr_a, tr_b, tr_c, tr_d, tr_e], default_config(), processors=[proc])
     for t in session.tracks:
@@ -512,7 +512,7 @@ def test_m9_recall_determinism_and_legacy_migration(tmp_path):
     outputs = []
     for workers in (1, 4):
         tr = load_track(str(p_wav))
-        pipe = Pipeline([SilenceDetector(), DCOffsetDetector()], [BimodalNormalizeProcessor()], default_config(), max_workers=workers)
+        pipe = Pipeline([SilenceDetector(), DCOffsetDetector()], [PeakCappedRmsProcessor()], default_config(), max_workers=workers)
         sess = SessionContext([tr], default_config())
         pipe.analyze_phase1(sess)
         pipe.analyze_phase2(sess)
@@ -653,7 +653,7 @@ def test_m11_subnormals_flushed_and_float_range_linear():
     from sessionpreplib.models import ProcessorResult
 
     sr = 48000
-    proc = BimodalNormalizeProcessor()
+    proc = PeakCappedRmsProcessor()
     proc.configure(default_config())
     sub = np.array([1e-310, -1e-310, 1e-200, 0.25], dtype=np.float64)
     out = _apply_norm(proc, sub, sr, ProcessorResult(proc.id, -6.0, "Auto (RMS)", ""))
@@ -709,7 +709,7 @@ def test_m12_neutral_bypass_zero_latency(sr):
     sine = 10.0 ** (-6.0 / 20.0) * np.sin(2.0 * np.pi * 1000.0 * t)
     noise = rng.standard_normal(sr)
     noise *= 10.0 ** (-18.0 / 20.0) / math.sqrt(float(np.mean(noise ** 2)))
-    proc = BimodalNormalizeProcessor()
+    proc = PeakCappedRmsProcessor()
     proc.configure(default_config())
     for sig in (sine, noise):
         # Neutral 0.0 dB is bit-exact
@@ -862,7 +862,7 @@ def test_dsp_regression_repaired_track_true_peak_accuracy(tmp_path):
     sf.write(p_us, sig_us, sr, subtype="DOUBLE")
     tr_us = load_track(str(p_us))
     tr_us.repair_overrides = {"ultrasonic": True}
-    pipe = Pipeline([SilenceDetector()], [BimodalNormalizeProcessor()], default_config(), max_workers=1)
+    pipe = Pipeline([SilenceDetector()], [PeakCappedRmsProcessor()], default_config(), max_workers=1)
     sess = SessionContext([tr_us], default_config())
     pipe.analyze_phase1(sess)
     pipe.analyze_phase2(sess)
@@ -903,7 +903,7 @@ def test_dsp_regression_unloaded_skip_roundtrip_and_isp_retention(tmp_path):
     wav = tmp_path / "isp_reload.wav"
     sf.write(wav, sig, sr, subtype="DOUBLE")
     tr = load_track(str(wav))
-    proc = BimodalNormalizeProcessor()
+    proc = PeakCappedRmsProcessor()
     proc.configure(default_config())
     r_auto = proc.process(tr)
     tr.processor_results[proc.id] = r_auto
@@ -943,7 +943,7 @@ def test_dsp_regression_skip_and_noise_floor_ignore_manual_gain(tmp_path):
     tr_skip.classification_override = "Skip"
     tr_skip.manual_gain_db = 6.0
     tr_nf.manual_gain_db = 6.0
-    pipe = Pipeline([SilenceDetector()], [BimodalNormalizeProcessor()], default_config(), max_workers=1)
+    pipe = Pipeline([SilenceDetector()], [PeakCappedRmsProcessor()], default_config(), max_workers=1)
     sess = SessionContext([tr_skip, tr_nf], default_config())
     pipe.analyze_phase1(sess)
     pipe.analyze_phase2(sess)
@@ -1025,3 +1025,65 @@ def test_dsp_regression_html_overshoot_group_and_signal_flow_quarantine():
     assert g.nodes["PRINT"].staged is False  # post-terminal RoutingFolder stays exempt
     layout = compute_signal_flow_graph_layout(g, active_only=True)
     assert "Snare" in layout.nodes
+
+
+def test_rms_measurement_key_enforces_cache_settings_and_migrates_legacy_session_keys():
+    from sessionprepgui.session.io import _deser_processor_result, _ser_processor_result
+    from sessionpreplib.models import ProcessorResult, RmsMeasurementKey
+
+    sr = 48000
+    sig = 10.0 ** (-12.0 / 20.0) * np.sin(2.0 * np.pi * 440.0 * np.arange(sr) / sr)
+    tr = _track(sig, sr, "Lead.wav")
+    proc, res = _run_norm(tr, window=400, rms_stereo_mode="average")
+    assert isinstance(res.measurement_key, RmsMeasurementKey)
+    assert res.measurement_key.window_ms == 400
+    assert not any(k.startswith("_measured_") for k in res.data)
+
+    # Round-trip typed RmsMeasurementKey through session persistence
+    restored = _deser_processor_result(_ser_processor_result(res))
+    assert restored.measurement_key == res.measurement_key
+
+    # Legacy .spsession payloads with _measured_* dict keys migrate cleanly into RmsMeasurementKey
+    legacy_payload = _ser_processor_result(res)
+    legacy_payload.pop("measurement_key", None)
+    legacy_payload["data"].update({
+        "_measured_window_ms": 400,
+        "_measured_stereo_mode": "average",
+        "_measured_gate_relative_db": -40.0,
+        "_measured_anchor_spec": "p95",
+    })
+    migrated = _deser_processor_result(legacy_payload)
+    assert migrated.measurement_key == RmsMeasurementKey(400, "average", -40.0, "p95")
+    assert not any(k.startswith("_measured_") for k in migrated.data)
+
+    # Hybrid payload carrying both measurement_key and legacy _measured_* keys strips legacy keys
+    hybrid_payload = _ser_processor_result(res)
+    hybrid_payload["data"]["_measured_window_ms"] = 200
+    hybrid_payload["data"]["_measured_anchor_spec"] = "max"
+    hybrid = _deser_processor_result(hybrid_payload)
+    assert hybrid.measurement_key == res.measurement_key
+    assert not any(k.startswith("_measured_") for k in hybrid.data)
+
+    # Corrupt measurement_key raises ValueError cleanly instead of TypeError
+    for bad_mkey in (
+        "not-a-dict",
+        {"window_ms": None, "stereo_mode": "average", "gate_relative_db": -40.0, "anchor_spec": "p95"},
+        {"window_ms": True, "stereo_mode": "average", "gate_relative_db": -40.0, "anchor_spec": "p95"},
+        {"window_ms": 400, "stereo_mode": "average", "gate_relative_db": float("nan"), "anchor_spec": "p95"},
+    ):
+        corrupt = _ser_processor_result(res)
+        corrupt["measurement_key"] = bad_mkey
+        with pytest.raises(ValueError, match="Invalid measurement_key"):
+            _deser_processor_result(corrupt)
+
+    # Cached re-evaluation without audio_data rejects mismatched analysis settings
+    cached_track = _track(sig, sr, "Lead.wav")
+    cached_track.audio_data = None
+    cached_track.processor_results[proc.id] = ProcessorResult(
+        processor_id=proc.id, gain_db=res.gain_db, classification=res.classification,
+        method=res.method, data=dict(res.data), measurement_key=res.measurement_key,
+    )
+    proc_mismatch = PeakCappedRmsProcessor()
+    proc_mismatch.configure({**default_config(), "window": 200})
+    with pytest.raises(ValueError, match="do not match current analysis settings"):
+        proc_mismatch.process(cached_track)

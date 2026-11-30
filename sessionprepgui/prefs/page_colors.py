@@ -68,7 +68,7 @@ class ColorsPage(QWidget):
             haystack = " ".join(
                 [
                     name_item.text() if name_item else "",
-                    str(swatch_item.data(Qt.UserRole) or "") if swatch_item else "",
+                    str(swatch_item.data(Qt.ItemDataRole.UserRole) or "") if swatch_item else "",
                 ]
             ).lower()
             matched = not q or q in haystack
@@ -113,17 +113,17 @@ class ColorsPage(QWidget):
         self._table.setColumnCount(3)
         self._table.setHorizontalHeaderLabels(["#", "Name", "Color"])
         self._table.verticalHeader().setVisible(False)
-        self._table.setSelectionBehavior(QTableWidget.SelectRows)
-        self._table.setSelectionMode(QTableWidget.SingleSelection)
+        self._table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self._table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
         ch = self._table.horizontalHeader()
-        ch.setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
-        ch.setSectionResizeMode(0, QHeaderView.Fixed)
+        ch.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        ch.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
         ch.resizeSection(0, 36)
-        ch.setSectionResizeMode(1, QHeaderView.Stretch)
-        ch.setSectionResizeMode(2, QHeaderView.Fixed)
+        ch.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        ch.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
         ch.resizeSection(2, 60)
         self._table.cellDoubleClicked.connect(self._on_swatch_dbl_click)
-        self._table.keyPressEvent = self._table_key_press
+        self._table.installEventFilter(self)
         layout.addWidget(self._table, 1)
 
         btn_row = QHBoxLayout()
@@ -157,16 +157,16 @@ class ColorsPage(QWidget):
 
     def _set_color_row(self, row: int, name: str, argb: str) -> None:
         idx_item = QTableWidgetItem(str(row + 1))
-        idx_item.setFlags(idx_item.flags() & ~Qt.ItemIsEditable)
+        idx_item.setFlags(idx_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
         idx_item.setForeground(QColor("#888888"))
         self._table.setItem(row, 0, idx_item)
 
         self._table.setItem(row, 1, QTableWidgetItem(name))
 
         swatch_item = QTableWidgetItem()
-        swatch_item.setFlags(swatch_item.flags() & ~Qt.ItemIsEditable)
+        swatch_item.setFlags(swatch_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
         swatch_item.setBackground(_argb_to_qcolor(argb))
-        swatch_item.setData(Qt.UserRole, argb)
+        swatch_item.setData(Qt.ItemDataRole.UserRole, argb)
         swatch_item.setToolTip(argb)
         self._table.setItem(row, 2, swatch_item)
 
@@ -178,7 +178,7 @@ class ColorsPage(QWidget):
             if not name_item or not swatch_item:
                 continue
             name = name_item.text().strip()
-            argb = swatch_item.data(Qt.UserRole) or "#ff888888"
+            argb = swatch_item.data(Qt.ItemDataRole.UserRole) or "#ff888888"
             if name:
                 colors.append({"name": name, "argb": argb})
         return colors
@@ -192,7 +192,7 @@ class ColorsPage(QWidget):
             if not swatch_item:
                 continue
             name = name_item.text().strip() if name_item else ""
-            argb = swatch_item.data(Qt.UserRole) or "#ff888888"
+            argb = swatch_item.data(Qt.ItemDataRole.UserRole) or "#ff888888"
             colors.append({"name": name, "argb": argb})
         return colors
 
@@ -212,7 +212,7 @@ class ColorsPage(QWidget):
             if item and item.text().strip() == name:
                 swatch = self._table.item(row, 2)
                 if swatch:
-                    return swatch.data(Qt.UserRole)
+                    return swatch.data(Qt.ItemDataRole.UserRole)
         return None
 
     # ── Slot handlers ─────────────────────────────────────────────────
@@ -223,13 +223,13 @@ class ColorsPage(QWidget):
         item = self._table.item(row, 2)
         if not item:
             return
-        current = _argb_to_qcolor(item.data(Qt.UserRole) or "#ff888888")
+        current = _argb_to_qcolor(item.data(Qt.ItemDataRole.UserRole) or "#ff888888")
         color = QColorDialog.getColor(
-            current, self, "Select Color", QColorDialog.ShowAlphaChannel)
+            current, self, "Select Color", QColorDialog.ColorDialogOption.ShowAlphaChannel)
         if color.isValid():
             argb = f"#{color.alpha():02x}{color.red():02x}{color.green():02x}{color.blue():02x}"
             item.setBackground(color)
-            item.setData(Qt.UserRole, argb)
+            item.setData(Qt.ItemDataRole.UserRole, argb)
             item.setToolTip(argb)
             self._refresh_preview()
 
@@ -238,7 +238,9 @@ class ColorsPage(QWidget):
         self._table.insertRow(row)
         self._set_color_row(row, "New Color", "#ff888888")
         self._table.scrollToBottom()
-        self._table.editItem(self._table.item(row, 1))
+        name_item = self._table.item(row, 1)
+        if name_item is not None:
+            self._table.editItem(name_item)
         self._refresh_preview()
 
     def _on_remove(self) -> None:
@@ -272,14 +274,17 @@ class ColorsPage(QWidget):
             if item:
                 self._table.scrollToItem(item)
 
-    def _table_key_press(self, event):
-        """Clear the name column when Delete is pressed on a selected row."""
-        if event.key() in (Qt.Key_Delete, Qt.Key_Backspace):
-            row = self._table.currentRow()
-            if row >= 0:
-                item = self._table.item(row, 1)
-                if item:
-                    item.setText("")
-                    self._refresh_preview()
-                return
-        QTableWidget.keyPressEvent(self._table, event)
+    def eventFilter(self, watched, event) -> bool:
+        """Clear the name column when Delete/Backspace is pressed on a selected row."""
+        from PySide6.QtCore import QEvent
+
+        if watched is self._table and event.type() == QEvent.Type.KeyPress:
+            if event.key() in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
+                row = self._table.currentRow()
+                if row >= 0:
+                    item = self._table.item(row, 1)
+                    if item:
+                        item.setText("")
+                        self._refresh_preview()
+                    return True
+        return super().eventFilter(watched, event)

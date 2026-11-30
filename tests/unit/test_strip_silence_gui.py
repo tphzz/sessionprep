@@ -627,9 +627,43 @@ def test_gap_mode_selector_keyboard_compaction_and_phase_boundaries(qapp, tmp_pa
         qapp.processEvents()
 
 
-def test_three_way_gap_playback_state_machine_stop_skip_play_and_mid_switch(qapp, tmp_path: Path):
+class _FakeStripPlayback:
+    def __init__(self) -> None:
+        self.is_playing = False
+        self.play_start_sample = 0
+        self.plays: list[int] = []
+        self.stops = 0
+
+    def play(self, _audio, _sr, start: int, **_kw) -> None:
+        self.is_playing = True
+        self.play_start_sample = start
+        self.plays.append(start)
+
+    def stop(self) -> None:
+        self.is_playing = False
+        self.stops += 1
+
+
+def _setup_gap_playback_controller(tmp_path: Path):
     from sessionpreplib.strip_silence import StripSilenceResult
 
+    regions = (StripRegion(1000, 2000), StripRegion(5000, 7000))
+    _state, _shell, daw_ctrl, _tbl = _build_phase3_fixture(tmp_path)
+    ctrl = daw_ctrl.strip_ctrl
+    page = daw_ctrl.page
+    fake = _FakeStripPlayback()
+    ctrl._playback = fake  # type: ignore[assignment]
+    audio = np.zeros((10000, 1), dtype=np.float32)
+    ctrl._cached_audio = ("fake.wav", audio, 48000)
+    ctrl._current_result = StripSilenceResult(
+        regions=regions, total_samples=10000, kept_samples=3000, stripped_ratio=0.7,
+        all_below_threshold=False, kept_whole_fallback=False,
+    )
+    page.wf_panel.waveform.set_audio(audio, 48000)
+    return daw_ctrl, ctrl, page, fake, regions
+
+
+def test_gap_playback_stop_mode_clip_stepping_and_seek(qapp, tmp_path: Path):
     regions = (StripRegion(1000, 2000), StripRegion(5000, 7000))
     assert active_clip_end_sample(500, regions) is None
     assert active_clip_end_sample(1500, regions) == 2000
@@ -641,65 +675,42 @@ def test_three_way_gap_playback_state_machine_stop_skip_play_and_mid_switch(qapp
     assert resolve_playback_start(0, regions, GAP_MODE_PLAY) == (0, None)
     assert resolve_playback_start(0, (), GAP_MODE_STOP) == (0, None)
 
-    class _FakePlayback:
-        def __init__(self) -> None:
-            self.is_playing = False
-            self.play_start_sample = 0
-            self.plays: list[int] = []
-            self.stops = 0
-
-        def play(self, _audio, _sr, start: int, **_kw) -> None:
-            self.is_playing = True
-            self.play_start_sample = start
-            self.plays.append(start)
-
-        def stop(self) -> None:
-            self.is_playing = False
-            self.stops += 1
-
-    state, _shell, daw_ctrl, _tbl = _build_phase3_fixture(tmp_path)
-    ctrl = daw_ctrl.strip_ctrl
-    page = daw_ctrl.page
-    fake = _FakePlayback()
-    ctrl._playback = fake  # type: ignore[assignment]
-    audio = np.zeros((10000, 1), dtype=np.float32)
-    ctrl._cached_audio = ("fake.wav", audio, 48000)
-    ctrl._current_result = StripSilenceResult(
-        regions=regions, total_samples=10000, kept_samples=3000, stripped_ratio=0.7,
-        all_below_threshold=False, kept_whole_fallback=False,
-    )
-    page.wf_panel.waveform.set_audio(audio, 48000)
+    daw_ctrl, ctrl, page, fake, _regions = _setup_gap_playback_controller(tmp_path)
     try:
-        # 1. Stop on stripped gaps: clip-by-clip Spacebar auditioning
         page.gap_mode_selector.set_mode(GAP_MODE_STOP)
         page.wf_panel.waveform.set_cursor(0)
         ctrl.play_preview()
         assert fake.plays[-1] == 1000 and ctrl._active_clip_end == 2000
-        ctrl._on_cursor_updated(2120)  # timer tick overshoots Clip 1 end
+        ctrl._on_cursor_updated(2120)
         assert not ctrl._playing and page.wf_panel.waveform._cursor_sample == 2000
 
-        # Pressing Play again from gap start (2000) jumps to Clip 2 (5000..7000)
         ctrl.play_preview()
         assert fake.plays[-1] == 5000 and ctrl._active_clip_end == 7000
         ctrl._on_cursor_updated(7050)
         assert not ctrl._playing and page.wf_panel.waveform._cursor_sample == 7000
 
-        # Pressing Play from trailing silence (7000) wraps cleanly to Clip 1 (1000)
         ctrl.play_preview()
         assert fake.plays[-1] == 1000 and ctrl._active_clip_end == 2000
-        # Manual Stop inside clip returns cursor to play start
         ctrl._on_cursor_updated(1500)
         ctrl.stop_preview(return_to_start=True)
         assert page.wf_panel.waveform._cursor_sample == 1000
 
-        # Seek while playing in Stop mode: into Clip 2 updates boundary; into gap stops cleanly
         ctrl.play_preview()
         ctrl._on_wf_seek(5400)
         assert ctrl._playing and fake.plays[-1] == 5400 and ctrl._active_clip_end == 7000
         ctrl._on_wf_seek(3000)
         assert not ctrl._playing and page.wf_panel.waveform._cursor_sample == 3000
+    finally:
+        daw_ctrl.dispose()
+        page.deleteLater()
+        qapp.processEvents()
 
-        # 2. Play through stripped gaps: plays continuously across gaps + mid-playback switches
+
+def test_gap_playback_play_through_mid_switch_empty_and_deactivation(qapp, tmp_path: Path):
+    from sessionpreplib.strip_silence import StripSilenceResult
+
+    daw_ctrl, ctrl, page, fake, regions = _setup_gap_playback_controller(tmp_path)
+    try:
         page.gap_mode_selector.set_mode(GAP_MODE_PLAY)
         page.wf_panel.waveform.set_cursor(0)
         ctrl.play_preview()
@@ -707,11 +718,9 @@ def test_three_way_gap_playback_state_machine_stop_skip_play_and_mid_switch(qapp
         ctrl._on_cursor_updated(3200)
         assert ctrl._playing and page.wf_panel.waveform._cursor_sample == 3200
 
-        # Mid-playback Play -> Stop while inside a gap stops at current playhead
         page.gap_mode_selector.set_mode(GAP_MODE_STOP)
         assert not ctrl._playing and page.wf_panel.waveform._cursor_sample == 3200
 
-        # Mid-playback Play -> Skip while inside a gap jumps to next kept clip (5000)
         page.gap_mode_selector.set_mode(GAP_MODE_PLAY)
         page.wf_panel.waveform.set_cursor(3200)
         ctrl.play_preview()
@@ -720,7 +729,6 @@ def test_three_way_gap_playback_state_machine_stop_skip_play_and_mid_switch(qapp
         ctrl._on_cursor_updated(7050)
         assert not ctrl._playing and page.wf_panel.waveform._cursor_sample == 7000
 
-        # 3. Zero-gap / skip_empty track (regions == ()): plays continuously, selector stays enabled
         ctrl._current_result = StripSilenceResult(
             regions=(), total_samples=10000, kept_samples=0, stripped_ratio=1.0,
             all_below_threshold=True, kept_whole_fallback=False,
@@ -733,7 +741,6 @@ def test_three_way_gap_playback_state_machine_stop_skip_play_and_mid_switch(qapp
         ctrl._on_cursor_updated(4500)
         assert ctrl._playing and page.wf_panel.waveform._cursor_sample == 4500
 
-        # 4. Unchecking Strip Silence or switching DAW away from Pro Tools clears stale result & stop boundary
         ctrl._current_result = StripSilenceResult(
             regions=regions, total_samples=10000, kept_samples=3000, stripped_ratio=0.7,
             all_below_threshold=False, kept_whole_fallback=False,
@@ -744,7 +751,7 @@ def test_three_way_gap_playback_state_machine_stop_skip_play_and_mid_switch(qapp
         page.strip_toggle_btn.setChecked(False)
         qapp.processEvents()
         assert ctrl._current_result is None and ctrl._active_clip_end is None
-        ctrl._on_cursor_updated(3200)  # now plays continuously with Strip Silence unchecked
+        ctrl._on_cursor_updated(3200)
         assert ctrl._playing and page.wf_panel.waveform._cursor_sample == 3200
 
         page.strip_toggle_btn.setChecked(True)

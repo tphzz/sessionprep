@@ -209,43 +209,8 @@ def test_protools_fetch_preserves_overrides_and_session_io_validates_daw_state()
         _validate_daw_state({"protools_0": {"folders": [], "assignments": {}, "signal_flow": "corrupt"}})
 
 
-def test_signal_flow_panel_states_spinbox_focus_wheel_narrow_and_formatting(qapp):
-    panel = SignalFlowPanel()
-    panel.resize(1100, 700)
-    panel.show()
-
-    # Controls bar splits actions across two narrow-safe rows (never sums buttons + checkbox + target on one line)
-    row1_min_w = (
-        panel.view_toggle.minimumSizeHint().width()
-        + panel.refresh_btn.minimumSizeHint().width()
-        + panel.reset_all_btn.minimumSizeHint().width()
-        + 36
-    )
-    assert panel.controls_bar.minimumSizeHint().width() <= row1_min_w
-    assert panel.controls_bar.minimumSizeHint().width() < row1_min_w + panel.active_only_cb.minimumSizeHint().width()
-
-    # Empty state with 0 assigned tracks vs assigned tracks ready to compute
-    panel.show_empty(assigned_count=0, folder_count=0)
-    assert not panel.compute_empty_btn.isEnabled()
-    panel.show_empty(assigned_count=3, folder_count=2, template_name="Mix.ptxt")
-    assert panel.compute_empty_btn.isEnabled()
-
-    # Busy state disables Refresh & Reset Overrides, and Escape emits cancel_requested
-    cancelled: list[bool] = []
-    panel.cancel_requested.connect(lambda: cancelled.append(True))
-    panel.show_busy(5, 10, "Summing...")
-    assert not panel.refresh_btn.isEnabled()
-    assert not panel.reset_all_btn.isEnabled()
-    esc = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier)
-    panel.keyPressEvent(esc)
-    assert cancelled == [True]
-
-    # Error state card
-    panel.show_error("Template missing", "Cannot find Mix.ptxt")
-    assert "Template missing" in panel.error_title.text()
-
-    # Graph with 0.0 dBFS Master peak, Slot A Trim aux, parked aux, validation strip, path bar, and graph view
-    graph = {
+def _sample_signal_flow_graph() -> dict:
+    return {
         "target_peak_db": -6.0, "target_rms_db": -18.0, "pan_law_db": -3.0, "dbfs_convention": "standard",
         "topological_order": ["Kick", "KIK", "cKIK", "cBAS", "MIX 1", "Master", "RYT-PA"],
         "edges": [
@@ -260,14 +225,8 @@ def test_signal_flow_panel_states_spinbox_focus_wheel_narrow_and_formatting(qapp
         "recommended_bus_faders": {"cBAS": -4.5, "MIX 1": -1.9},
         "recommended_slot_a_trims": {"cBAS": 4.5},
         "balance_validation": {
-            "status": "verified",
-            "converged": True,
-            "passes": 1,
-            "leaf_fader_shift_db": 0.0,
-            "global_path_delta_db": -7.9,
-            "max_balance_spread_db": 0.0,
-            "active_leaf_count": 1,
-            "staged_bus_count": 2,
+            "status": "verified", "converged": True, "passes": 1, "leaf_fader_shift_db": 0.0,
+            "global_path_delta_db": -7.9, "max_balance_spread_db": 0.0, "active_leaf_count": 1, "staged_bus_count": 2,
             "summary": "Balance invariant verified (±0.0 dB across 1 tracks) · Global path Δ: -7.9 dB · 2 staged busses",
         },
         "nodes": {
@@ -280,133 +239,173 @@ def test_signal_flow_panel_states_spinbox_focus_wheel_narrow_and_formatting(qapp
             "RYT-PA": {"track_name": "RYT-PA", "track_type": "Aux", "classification": "Silent", "staged": False, "is_overridden": False, "is_parallel_parked": True, "upstream_tracks": [], "active_inserts": []},
         },
     }
-    panel.show_graph(graph, staging_enabled=True)
-    assert not panel.reset_all_btn.isEnabled()
-    assert panel.balance_banner.isVisible() and panel.cycle_banner.isVisible() and panel.excluded_banner.isVisible()
-    assert "active inserts unsimulated" in panel._balance_lbl.text()
-    assert "cBAS (SSL 4K E)" in panel.balance_banner.toolTip()
-    assert "TrackControl" not in panel.balance_banner.toolTip()
-    # 0.0 dBFS Master post-fader peak must not fall back to pre-fader -4.0 dB
-    assert "Master Peak: 0.0 dB" in panel.footer_label.text()
-    assert "cBAS (Trim +4.5 dB, Fader -4.5 dB)" in panel.footer_label.text()
-    assert panel.path_bar.isVisible() and "Path:" in panel.path_bar.text()
 
-    # Tier header rows are non-selectable; 9 calculation columns show Slot A Trim, Bus Fader, Net Δ, and Notes
-    assert not (panel.table.item(0, 0).flags() & Qt.ItemFlag.ItemIsSelectable)
-    row_by_name = {
-        panel.table.item(r, 0).text(): r
-        for r in range(panel.table.rowCount())
-        if panel.table.item(r, 0) is not None
-    }
-    assert panel.table.item(row_by_name["cKIK"], 5).text() == "-3.5 dB (fixed)"
-    assert "+4.5 dB (TC)" in panel.table.item(row_by_name["cBAS"], 3).text()
-    assert panel.table.item(row_by_name["cBAS"], 7).text() == "0.0 dB \u2713"
-    assert "Slot A TrackControl: +4.5 dB" in panel.table.item(row_by_name["cBAS"], 8).text()
-    assert "RYT-PA" not in row_by_name
 
-    # _SelectedWhiteTextDelegate forces #ffffff text across all cells when row is selected
-    from PySide6.QtWidgets import QStyle, QStyleOptionViewItem
-    opt = QStyleOptionViewItem()
-    opt.state |= QStyle.StateFlag.State_Selected
-    panel.table.itemDelegate().initStyleOption(opt, panel.table.model().index(row_by_name["cBAS"], 3))
-    assert opt.palette.color(opt.palette.ColorRole.Text).name().lower() == "#ffffff"
-    assert opt.palette.color(opt.palette.ColorRole.HighlightedText).name().lower() == "#ffffff"
-
-    # [Table | Graph] toggle switches views cleanly, claims Space ShortcutOverride, and renders DAG cards
-    space_ovr = QKeyEvent(QEvent.Type.ShortcutOverride, Qt.Key.Key_Space, Qt.KeyboardModifier.NoModifier)
-    assert panel.view_toggle.table_btn.event(space_ovr) is True and space_ovr.isAccepted()
-    panel.view_toggle.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Right, Qt.KeyboardModifier.NoModifier))
-    assert panel.view_stack.currentIndex() == 1
-    assert "cBAS" in panel.graph_view._card_items
-    # _NodeCardItem boundingRect encompasses focus ring (-2.5..+2.5)
-    cbas_card = panel.graph_view._card_items["cBAS"]
-    assert cbas_card.boundingRect().left() <= -3.5 and cbas_card.boundingRect().top() <= -3.5
-    # Graph view claims Space/Escape ShortcutOverride and Escape clears selection + hides path_bar
-    g_space = QKeyEvent(QEvent.Type.ShortcutOverride, Qt.Key.Key_Space, Qt.KeyboardModifier.NoModifier)
-    assert panel.graph_view.view.event(g_space) is True and g_space.isAccepted()
-    panel.graph_view.select_node("MIX 1", emit=True)
-    assert "MIX 1" in panel.path_bar.text()
-    panel.graph_view.view.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier))
-    assert panel._selected_node is None and not panel.path_bar.isVisible()
-    panel.graph_view.zoom_in()
-    assert panel.graph_view.view.zoom_percent() > 100
-    panel.graph_view.zoom_reset()
-    assert panel.graph_view.view.zoom_percent() == 100
-    # Narrow pane stays valid without graph/table/hidden-page bloat pushing width past controls_bar's row 1
-    assert panel.graph_view.minimumSizeHint().width() <= 360
-    assert panel.table.minimumSizeHint().width() <= 360
-    narrow_w = max(360, panel.controls_bar.minimumSizeHint().width())
-    assert panel.minimumSizeHint().width() <= narrow_w
-    panel.resize(narrow_w, 640)
-    qapp.processEvents()
-    assert panel.width() == narrow_w
-    panel.view_toggle.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Left, Qt.KeyboardModifier.NoModifier))
-    assert panel.view_stack.currentIndex() == 0
-
-    # Unchecking Active path only reveals parked parallel aux
-    panel.active_only_cb.setChecked(False)
-    visible_all = [panel.table.item(r, 0).text() for r in range(panel.table.rowCount()) if panel.table.item(r, 0)]
-    assert "RYT-PA" in visible_all
-
-    # BusFaderSpinBox StrongFocus, keyboardTracking=False, ignores wheel when unfocused
-    spin = BusFaderSpinBox()
-    assert spin.focusPolicy() == Qt.FocusPolicy.StrongFocus
-    assert spin.keyboardTracking() is False
-    spin.setValue(-1.9)
-    ev = QWheelEvent(
-        QPointF(5, 5), QPointF(5, 5), QPoint(0, 0), QPoint(0, 120),
-        Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False,
-    )
-    spin.wheelEvent(ev)
-    assert not ev.isAccepted()
-    assert spin.value() == pytest.approx(-1.9)
-
-    # Manual override uses scoped #overrideCell tint, enables Reset Overrides, and sets accessible names
-    graph["nodes"]["MIX 1"]["is_overridden"] = True
-    graph["nodes"]["MIX 1"]["recommended_fader_db"] = -1.0
-    graph["balance_validation"]["status"] = "override_drift"
-    graph["balance_validation"]["summary"] = "Balance shifted by override (MIX 1 +0.9 dB · spread 0.9 dB)"
-    panel.show_graph(graph, staging_enabled=True)
-    assert panel.reset_all_btn.isEnabled()
-    assert panel._balance_btn is not None and panel._balance_btn.isVisible()
-    mix_row = next(r for r in range(panel.table.rowCount()) if panel.table.item(r, 0) and panel.table.item(r, 0).text() == "MIX 1")
-    override_cell = panel.table.cellWidget(mix_row, 5)
-    assert override_cell is not None and override_cell.objectName() == "overrideCell"
-    assert panel._spin_by_bus["MIX 1"].accessibleName() == "MIX 1 target fader (dB)"
-
-    # Blocked Slot A shows red SLOT A BLOCKED row & red balance strip even while Table & Graph remain visible
-    graph["nodes"]["MIX 1"]["slot_a_blocked_error"] = "Insert Slot A is occupied by non-trim plugin 'SSL G-Master'."
-    graph["balance_validation"]["status"] = "blocked"
-    graph["balance_validation"]["summary"] = "Slot A blocked on MIX 1 (1 bus)"
-    panel.show_graph(graph, staging_enabled=True)
-    blk_row = next(r for r in range(panel.table.rowCount()) if panel.table.item(r, 0) and panel.table.item(r, 0).text() == "MIX 1")
-    assert panel.table.item(blk_row, 3).text() == "SLOT A BLOCKED"
-    assert panel.table.item(blk_row, 7).text() == "BLOCKED"
-    graph["nodes"]["MIX 1"].pop("slot_a_blocked_error")
-    graph["balance_validation"]["status"] = "verified"
-
-    # Staging disabled -> read-only banner shown, Master stays "(fixed)", eligible bus shows "(staging off)", footer/notes hide staged text
-    panel.show_graph(graph, staging_enabled=False)
-    assert panel.disabled_banner.isVisible()
-    assert not panel.reset_all_btn.isEnabled()
-    assert "Staged on Create: none" in panel.footer_label.text()
-    assert "SLOT A TRIM" not in panel.table.item(0, 0).text()
-    row_by_name_off = {
-        panel.table.item(r, 0).text(): r
-        for r in range(panel.table.rowCount())
-        if panel.table.item(r, 0) is not None
-    }
-    assert panel.table.item(row_by_name_off["Master"], 5).text() == "0.0 dB (fixed)"
-    assert "(staging off)" in panel.table.item(row_by_name_off["KIK"], 5).text()
-    assert "(staging off)" in panel.table.item(row_by_name_off["MIX 1"], 5).text()
-    assert "Slot A TrackControl" not in panel.table.item(row_by_name_off["cBAS"], 8).text()
+def _close_panel(panel: SignalFlowPanel, qapp) -> None:
     panel.close()
     panel.deleteLater()
     qapp.sendPostedEvents(None, QEvent.Type.DeferredDelete)
     qapp.processEvents()
 
 
-def test_daw_controller_protools_tabs_enriched_tree_marker_and_rollback(qapp, tmp_path, monkeypatch):
+def test_signal_flow_panel_states_and_table_formatting(qapp):
+    from PySide6.QtWidgets import QStyle, QStyleOptionViewItem
+
+    panel = SignalFlowPanel()
+    panel.resize(1100, 700)
+    panel.show()
+    try:
+        row1_min_w = (
+            panel.view_toggle.minimumSizeHint().width()
+            + panel.refresh_btn.minimumSizeHint().width()
+            + panel.reset_all_btn.minimumSizeHint().width()
+            + 36
+        )
+        assert panel.controls_bar.minimumSizeHint().width() <= row1_min_w
+        assert panel.controls_bar.minimumSizeHint().width() < row1_min_w + panel.active_only_cb.minimumSizeHint().width()
+
+        panel.show_empty(assigned_count=0, folder_count=0)
+        assert not panel.compute_empty_btn.isEnabled()
+        panel.show_empty(assigned_count=3, folder_count=2, template_name="Mix.ptxt")
+        assert panel.compute_empty_btn.isEnabled()
+
+        cancelled: list[bool] = []
+        panel.cancel_requested.connect(lambda: cancelled.append(True))
+        panel.show_busy(5, 10, "Summing...")
+        assert not panel.refresh_btn.isEnabled() and not panel.reset_all_btn.isEnabled()
+        panel.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier))
+        assert cancelled == [True]
+
+        panel.show_error("Template missing", "Cannot find Mix.ptxt")
+        assert "Template missing" in panel.error_title.text()
+
+        panel.show_graph(_sample_signal_flow_graph(), staging_enabled=True)
+        assert not panel.reset_all_btn.isEnabled()
+        assert panel.balance_banner.isVisible() and panel.cycle_banner.isVisible() and panel.excluded_banner.isVisible()
+        assert "active inserts unsimulated" in panel._balance_lbl.text()
+        assert "cBAS (SSL 4K E)" in panel.balance_banner.toolTip()
+        assert "TrackControl" not in panel.balance_banner.toolTip()
+        assert "Master Peak: 0.0 dB" in panel.footer_label.text()
+        assert "cBAS (Trim +4.5 dB, Fader -4.5 dB)" in panel.footer_label.text()
+        assert panel.path_bar.isVisible() and "Path:" in panel.path_bar.text()
+
+        assert not (panel.table.item(0, 0).flags() & Qt.ItemFlag.ItemIsSelectable)
+        row_by_name = {
+            panel.table.item(r, 0).text(): r
+            for r in range(panel.table.rowCount())
+            if panel.table.item(r, 0) is not None
+        }
+        assert panel.table.item(row_by_name["cKIK"], 5).text() == "-3.5 dB (fixed)"
+        assert "+4.5 dB (TC)" in panel.table.item(row_by_name["cBAS"], 3).text()
+        assert panel.table.item(row_by_name["cBAS"], 7).text() == "0.0 dB \u2713"
+        assert "Slot A TrackControl: +4.5 dB" in panel.table.item(row_by_name["cBAS"], 8).text()
+        assert "RYT-PA" not in row_by_name
+
+        opt = QStyleOptionViewItem()
+        opt.state |= QStyle.StateFlag.State_Selected
+        panel.table.itemDelegate().initStyleOption(opt, panel.table.model().index(row_by_name["cBAS"], 3))
+        assert opt.palette.color(opt.palette.ColorRole.Text).name().lower() == "#ffffff"
+        assert opt.palette.color(opt.palette.ColorRole.HighlightedText).name().lower() == "#ffffff"
+    finally:
+        _close_panel(panel, qapp)
+
+
+def test_signal_flow_panel_graph_view_narrow_layout_and_spinbox_wheel(qapp):
+    panel = SignalFlowPanel()
+    panel.resize(1100, 700)
+    panel.show()
+    try:
+        panel.show_graph(_sample_signal_flow_graph(), staging_enabled=True)
+        space_ovr = QKeyEvent(QEvent.Type.ShortcutOverride, Qt.Key.Key_Space, Qt.KeyboardModifier.NoModifier)
+        assert panel.view_toggle.table_btn.event(space_ovr) is True and space_ovr.isAccepted()
+        panel.view_toggle.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Right, Qt.KeyboardModifier.NoModifier))
+        assert panel.view_stack.currentIndex() == 1 and "cBAS" in panel.graph_view._card_items
+        cbas_card = panel.graph_view._card_items["cBAS"]
+        assert cbas_card.boundingRect().left() <= -3.5 and cbas_card.boundingRect().top() <= -3.5
+
+        g_space = QKeyEvent(QEvent.Type.ShortcutOverride, Qt.Key.Key_Space, Qt.KeyboardModifier.NoModifier)
+        assert panel.graph_view.view.event(g_space) is True and g_space.isAccepted()
+        panel.graph_view.select_node("MIX 1", emit=True)
+        assert "MIX 1" in panel.path_bar.text()
+        panel.graph_view.view.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier))
+        assert panel._selected_node is None and not panel.path_bar.isVisible()
+        panel.graph_view.zoom_in()
+        assert panel.graph_view.view.zoom_percent() > 100
+        panel.graph_view.zoom_reset()
+        assert panel.graph_view.view.zoom_percent() == 100
+
+        assert panel.graph_view.minimumSizeHint().width() <= 360 and panel.table.minimumSizeHint().width() <= 360
+        narrow_w = max(360, panel.controls_bar.minimumSizeHint().width())
+        assert panel.minimumSizeHint().width() <= narrow_w
+        panel.resize(narrow_w, 640)
+        qapp.processEvents()
+        assert panel.width() == narrow_w
+        panel.view_toggle.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Left, Qt.KeyboardModifier.NoModifier))
+        assert panel.view_stack.currentIndex() == 0
+
+        panel.active_only_cb.setChecked(False)
+        visible_all = [panel.table.item(r, 0).text() for r in range(panel.table.rowCount()) if panel.table.item(r, 0)]
+        assert "RYT-PA" in visible_all
+
+        spin = BusFaderSpinBox()
+        assert spin.focusPolicy() == Qt.FocusPolicy.StrongFocus and spin.keyboardTracking() is False
+        spin.setValue(-1.9)
+        ev = QWheelEvent(
+            QPointF(5, 5), QPointF(5, 5), QPoint(0, 0), QPoint(0, 120),
+            Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False,
+        )
+        spin.wheelEvent(ev)
+        assert not ev.isAccepted() and spin.value() == pytest.approx(-1.9)
+    finally:
+        _close_panel(panel, qapp)
+
+
+def test_signal_flow_panel_overrides_blocked_slot_a_and_staging_disabled(qapp):
+    panel = SignalFlowPanel()
+    panel.resize(1100, 700)
+    panel.show()
+    try:
+        graph = _sample_signal_flow_graph()
+        graph["nodes"]["MIX 1"]["is_overridden"] = True
+        graph["nodes"]["MIX 1"]["recommended_fader_db"] = -1.0
+        graph["balance_validation"]["status"] = "override_drift"
+        graph["balance_validation"]["summary"] = "Balance shifted by override (MIX 1 +0.9 dB · spread 0.9 dB)"
+        panel.show_graph(graph, staging_enabled=True)
+        assert panel.reset_all_btn.isEnabled()
+        assert panel._balance_btn is not None and panel._balance_btn.isVisible()
+        mix_row = next(r for r in range(panel.table.rowCount()) if panel.table.item(r, 0) and panel.table.item(r, 0).text() == "MIX 1")
+        override_cell = panel.table.cellWidget(mix_row, 5)
+        assert override_cell is not None and override_cell.objectName() == "overrideCell"
+        assert panel._spin_by_bus["MIX 1"].accessibleName() == "MIX 1 target fader (dB)"
+
+        graph["nodes"]["MIX 1"]["slot_a_blocked_error"] = "Insert Slot A is occupied by non-trim plugin 'SSL G-Master'."
+        graph["balance_validation"]["status"] = "blocked"
+        graph["balance_validation"]["summary"] = "Slot A blocked on MIX 1 (1 bus)"
+        panel.show_graph(graph, staging_enabled=True)
+        blk_row = next(r for r in range(panel.table.rowCount()) if panel.table.item(r, 0) and panel.table.item(r, 0).text() == "MIX 1")
+        assert panel.table.item(blk_row, 3).text() == "SLOT A BLOCKED"
+        assert panel.table.item(blk_row, 7).text() == "BLOCKED"
+        graph["nodes"]["MIX 1"].pop("slot_a_blocked_error")
+        graph["balance_validation"]["status"] = "verified"
+
+        panel.show_graph(graph, staging_enabled=False)
+        assert panel.disabled_banner.isVisible() and not panel.reset_all_btn.isEnabled()
+        assert "Staged on Create: none" in panel.footer_label.text()
+        assert "SLOT A TRIM" not in panel.table.item(0, 0).text()
+        row_by_name_off = {
+            panel.table.item(r, 0).text(): r
+            for r in range(panel.table.rowCount())
+            if panel.table.item(r, 0) is not None
+        }
+        assert panel.table.item(row_by_name_off["Master"], 5).text() == "0.0 dB (fixed)"
+        assert "(staging off)" in panel.table.item(row_by_name_off["KIK"], 5).text()
+        assert "(staging off)" in panel.table.item(row_by_name_off["MIX 1"], 5).text()
+        assert "Slot A TrackControl" not in panel.table.item(row_by_name_off["cBAS"], 8).text()
+    finally:
+        _close_panel(panel, qapp)
+
+
+def _make_protools_daw_controller(qapp, tmp_path, monkeypatch):
     ptxt = tmp_path / "Mix.ptxt"
     ptxt.write_bytes(_build_nested_folder_ptx(folder_has_input=True))
     ptx_ref = PtxSession.from_bytes(ptxt.read_bytes())
@@ -430,7 +429,6 @@ def test_daw_controller_protools_tabs_enriched_tree_marker_and_rollback(qapp, tm
         tracks=[tc], output_tracks=[tc], config={"_use_processed": False}, project_name="Song",
         transfer_manifest=[TransferEntry("Kick.wav", "Kick.wav", "Kick")],
     )
-
     ctrl = DawTransferController(
         state, _make_shell(qapp),
         on_capture_session_state=lambda: {},
@@ -453,85 +451,86 @@ def test_daw_controller_protools_tabs_enriched_tree_marker_and_rollback(qapp, tm
     ctrl.page.show()
     ctrl.sync_protools_ui_mode()
     qapp.processEvents()
-    assert ctrl.page.right_tabs.documentMode() is True
-    assert ctrl.page.right_tabs.tabBar().width() == ctrl.page.right_tabs.width()
-    assert ctrl.page.right_tabs.isTabEnabled(1) is True
-    assert ctrl.page.right_tabs.tabText(0) == "Routing && Folders"
-    assert ctrl.page.signal_flow_panel.back_routing_btn.text() == "Back to Routing && Folders"
-    ctrl.populate_folder_tree()
+    return ctrl, state, pt_cfg, pt
 
-    # Pro Tools mode exposes 4-column enriched tree & tabs
-    assert ctrl.page.folder_tree.columnCount() == 4
-    kik_item = ctrl.page.folder_tree.topLevelItem(0)
-    assert kik_item.text(1) == "Bus: KIK"
-    assert "KIK-VCA" in kik_item.text(2)
 
-    # Disabling auto_route & auto_group_folders updates enriched folder tree labels accurately
-    pt_cfg["protools_auto_route_folders"] = False
-    pt_cfg["protools_auto_group_folders"] = False
-    ctrl.populate_folder_tree()
-    kik_off = ctrl.page.folder_tree.topLevelItem(0)
-    assert kik_off.text(2) == "Auto-grouping off"
-    child_off = next(kik_off.child(i) for i in range(kik_off.childCount()) if kik_off.child(i).text(0) == "Kick.wav")
-    assert child_off.text(3) == "Auto-route off"
+def test_daw_controller_protools_tabs_and_enriched_folder_tree(qapp, tmp_path, monkeypatch):
+    ctrl, _state, pt_cfg, _pt = _make_protools_daw_controller(qapp, tmp_path, monkeypatch)
+    try:
+        assert ctrl.page.right_tabs.documentMode() is True
+        assert ctrl.page.right_tabs.tabBar().width() == ctrl.page.right_tabs.width()
+        assert ctrl.page.right_tabs.isTabEnabled(1) is True
+        assert ctrl.page.right_tabs.tabText(0) == "Routing && Folders"
+        assert ctrl.page.signal_flow_panel.back_routing_btn.text() == "Back to Routing && Folders"
+        ctrl.populate_folder_tree()
 
-    # Manual override sets MarkerTabBar blue dot on Signal Flow tab and counts both fader & Slot A Trim busses
-    bar = ctrl.page.right_tabs.tabBar()
-    assert isinstance(bar, MarkerTabBar)
-    ctrl.signal_flow_ctrl._update_tab_chrome(
-        {"recommended_bus_faders": {"KIK": -1.1}, "recommended_slot_a_trims": {"cKIK": 4.5}},
-        {"KIK": -2.0},
-    )
-    assert bar.is_marked(1) is True
-    assert "2 busses staged" in ctrl.page.right_tabs.tabText(1)
-    # Left leaf-balance footer respects gain_mode and stage_bus_faders
-    sf_sample = {
-        "leaf_fader_shift_db": -3.5,
-        "nodes": {
-            "Kick": {"track_type": "Audio", "baked_gain_db": 0.0, "clip_gain_db": -8.0, "recommended_fader_db": 4.5, "post_fader_peak_db": -3.5},
-        },
-    }
-    pt_cfg["protools_gain_mode"] = "clip_gain_and_fader"
-    pt_cfg["protools_stage_bus_faders"] = True
-    ctrl._update_leaf_balance_footer(sf_sample)
-    assert "headroom shift" in ctrl.page.setup_footer_label.text()
-    pt_cfg["protools_stage_bus_faders"] = False
-    ctrl._update_leaf_balance_footer(sf_sample)
-    assert "headroom shift" not in ctrl.page.setup_footer_label.text()
-    pt_cfg["protools_gain_mode"] = "clip_gain_unity"
-    ctrl._update_leaf_balance_footer(sf_sample)
-    assert "Unity-fader mode" in ctrl.page.setup_footer_label.text()
-    pt_cfg["protools_gain_mode"] = "clip_gain_and_fader"
-    pt_cfg["protools_stage_bus_faders"] = True
-    # Staging disabled hides staged count & marker dot in tab chrome
-    ctrl.signal_flow_ctrl._update_tab_chrome(
-        {"recommended_bus_faders": {"KIK": -1.1}, "recommended_slot_a_trims": {"cKIK": 4.5}},
-        {"KIK": -2.0},
-        staging_enabled=False,
-    )
-    assert bar.is_marked(1) is False
-    assert ctrl.page.right_tabs.tabText(1) == "Signal Flow"
+        assert ctrl.page.folder_tree.columnCount() == 4
+        kik_item = ctrl.page.folder_tree.topLevelItem(0)
+        assert kik_item.text(1) == "Bus: KIK" and "KIK-VCA" in kik_item.text(2)
 
-    # Rollback notice stays visible above tabs even when Signal Flow tab is active
-    ctrl.page.right_tabs.setCurrentIndex(1)
-    err_res = [DawCommandResult(DawCommand("reopen_session", "Song", {}), False, error="Reopen failed; rolled back")]
-    ctrl._sync_transfer_signal_flow_and_rollback(
-        SimpleNamespace(_processor=pt, _session=state.session, _origin_session=state.session), err_res,
-    )
-    assert not ctrl.page.rollback_banner.isHidden()
+        pt_cfg["protools_auto_route_folders"] = False
+        pt_cfg["protools_auto_group_folders"] = False
+        ctrl.populate_folder_tree()
+        kik_off = ctrl.page.folder_tree.topLevelItem(0)
+        assert kik_off.text(2) == "Auto-grouping off"
+        child_off = next(kik_off.child(i) for i in range(kik_off.childCount()) if kik_off.child(i).text(0) == "Kick.wav")
+        assert child_off.text(3) == "Auto-route off"
+    finally:
+        ctrl.page.close()
+        ctrl.dispose()
 
-    # Switching to non-Pro-Tools hides tabs/summary/rollback, removes pane border & top margin, restores 1-col tree
-    ctrl.page.set_protools_mode(False)
-    assert ctrl.page.right_tabs.tabBar().isHidden()
-    assert ctrl.page.right_tabs.isTabEnabled(1) is False
-    assert ctrl.page.right_tabs.currentIndex() == 0
-    assert ctrl.page.ptx_summary_bar.isHidden()
-    assert ctrl.page.rollback_banner.isHidden()
-    assert "border-top: none" in ctrl.page.right_tabs.styleSheet()
-    assert ctrl.page._routing_tab_layout.contentsMargins().top() == 0
-    assert ctrl.page.folder_tree.columnCount() == 1
-    ctrl.page.close()
-    ctrl.dispose()
+
+def test_daw_controller_signal_flow_tab_chrome_footer_rollback_and_mode_switch(qapp, tmp_path, monkeypatch):
+    ctrl, state, pt_cfg, pt = _make_protools_daw_controller(qapp, tmp_path, monkeypatch)
+    try:
+        bar = ctrl.page.right_tabs.tabBar()
+        assert isinstance(bar, MarkerTabBar)
+        ctrl.signal_flow_ctrl._update_tab_chrome(
+            {"recommended_bus_faders": {"KIK": -1.1}, "recommended_slot_a_trims": {"cKIK": 4.5}},
+            {"KIK": -2.0},
+        )
+        assert bar.is_marked(1) is True
+        assert "2 busses staged" in ctrl.page.right_tabs.tabText(1)
+
+        sf_sample = {
+            "leaf_fader_shift_db": -3.5,
+            "nodes": {
+                "Kick": {"track_type": "Audio", "baked_gain_db": 0.0, "clip_gain_db": -8.0, "recommended_fader_db": 4.5, "post_fader_peak_db": -3.5},
+            },
+        }
+        pt_cfg["protools_gain_mode"] = "clip_gain_and_fader"
+        pt_cfg["protools_stage_bus_faders"] = True
+        ctrl._update_leaf_balance_footer(sf_sample)
+        assert "headroom shift" in ctrl.page.setup_footer_label.text()
+        pt_cfg["protools_stage_bus_faders"] = False
+        ctrl._update_leaf_balance_footer(sf_sample)
+        assert "headroom shift" not in ctrl.page.setup_footer_label.text()
+        pt_cfg["protools_gain_mode"] = "clip_gain_unity"
+        ctrl._update_leaf_balance_footer(sf_sample)
+        assert "Unity-fader mode" in ctrl.page.setup_footer_label.text()
+
+        ctrl.signal_flow_ctrl._update_tab_chrome(
+            {"recommended_bus_faders": {"KIK": -1.1}, "recommended_slot_a_trims": {"cKIK": 4.5}},
+            {"KIK": -2.0},
+            staging_enabled=False,
+        )
+        assert bar.is_marked(1) is False and ctrl.page.right_tabs.tabText(1) == "Signal Flow"
+
+        ctrl.page.right_tabs.setCurrentIndex(1)
+        err_res = [DawCommandResult(DawCommand("reopen_session", "Song", {}), False, error="Reopen failed; rolled back")]
+        ctrl._sync_transfer_signal_flow_and_rollback(
+            SimpleNamespace(_processor=pt, _session=state.session, _origin_session=state.session), err_res,
+        )
+        assert not ctrl.page.rollback_banner.isHidden()
+
+        ctrl.page.set_protools_mode(False)
+        assert ctrl.page.right_tabs.tabBar().isHidden() and ctrl.page.right_tabs.isTabEnabled(1) is False
+        assert ctrl.page.right_tabs.currentIndex() == 0 and ctrl.page.ptx_summary_bar.isHidden()
+        assert ctrl.page.rollback_banner.isHidden() and "border-top: none" in ctrl.page.right_tabs.styleSheet()
+        assert ctrl.page._routing_tab_layout.contentsMargins().top() == 0 and ctrl.page.folder_tree.columnCount() == 1
+    finally:
+        ctrl.page.close()
+        ctrl.dispose()
 
 
 def test_setup_table_clip_gain_baked_display_and_gain_modes(qapp, tmp_path):

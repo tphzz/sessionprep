@@ -121,7 +121,12 @@ _PATH_HINT_MODES = {
 }
 
 
-def _build_double_spin_widget(spec: Any, value: Any) -> QWidget:
+def _set_widget_meta(widget: QWidget, name: str, value: Any) -> None:
+    """Attach internal param-form metadata to a Qt editor widget."""
+    setattr(widget, name, value)
+
+
+def _build_double_spin_widget(spec: Any, value: Any) -> QDoubleSpinBox:
     w = FormDoubleSpinBox()
     lo = float(spec.min) if spec.min is not None else -999999.0
     hi = float(spec.max) if spec.max is not None else 999999.0
@@ -177,11 +182,12 @@ class SliderSpinWidget(QWidget):
 
         suffix = self._unit_suffix(spec)
         if self._is_float:
-            self.spin: QSpinBox | QDoubleSpinBox = _build_double_spin_widget(spec, value)  # type: ignore[assignment]
-            self.spin.setDecimals(1)
-            self.spin.setLocale(QLocale.c())
+            dsb = _build_double_spin_widget(spec, value)
+            dsb.setDecimals(1)
+            dsb.setLocale(QLocale.c())
             if suffix:
-                self.spin.setSuffix(suffix)
+                dsb.setSuffix(suffix)
+            self.spin: QSpinBox | QDoubleSpinBox = dsb
         else:
             sb = FormSpinBox(self)
             sb.setMinimum(int(self._lo))
@@ -259,10 +265,10 @@ class SliderSpinWidget(QWidget):
         try:
             num = float(val)
             clamped = max(self._lo, min(self._hi, num))
-            if self._is_float:
-                self.spin.setValue(clamped)  # type: ignore[arg-type]
+            if isinstance(self.spin, QDoubleSpinBox):
+                self.spin.setValue(clamped)
             else:
-                self.spin.setValue(int(round(clamped)))  # type: ignore[arg-type]
+                self.spin.setValue(int(round(clamped)))
             pos = int(round((clamped - self._lo) / self._step))
             self.slider.setValue(max(0, min(self._steps, pos)))
         finally:
@@ -274,10 +280,10 @@ class SliderSpinWidget(QWidget):
         val = max(self._lo, min(self._hi, self._lo + pos * self._step))
         self._syncing = True
         try:
-            if self._is_float:
-                self.spin.setValue(round(val, 2))  # type: ignore[arg-type]
+            if isinstance(self.spin, QDoubleSpinBox):
+                self.spin.setValue(round(val, 2))
             else:
-                self.spin.setValue(int(round(val)))  # type: ignore[arg-type]
+                self.spin.setValue(int(round(val)))
         finally:
             self._syncing = False
         self.valueChanged.emit(self.value())
@@ -317,33 +323,38 @@ def _build_widget(
         return SliderSpinWidget(spec, value)
 
     if spec.choices is not None:
-        w: QWidget = QComboBox()
+        combo = QComboBox()
         choice_labels = resolve_choice_labels(spec)
         for c in spec.choices:
-            w.addItem(choice_labels.get(c, str(c)), c)
-        idx = w.findData(value)
+            combo.addItem(choice_labels.get(c, str(c)), c)
+        idx = combo.findData(value)
         if idx >= 0:
-            w.setCurrentIndex(idx)
+            combo.setCurrentIndex(idx)
+        w: QWidget = combo
     elif spec.type is bool:
-        w = QCheckBox()
-        w.setChecked(bool(value))
+        chk = QCheckBox()
+        chk.setChecked(bool(value))
+        w = chk
     elif spec.type is int:
-        w = FormSpinBox()
-        w.setMinimum(int(spec.min) if spec.min is not None else -999999)
-        w.setMaximum(int(spec.max) if spec.max is not None else 999999)
-        w.setValue(int(value) if value is not None else int(spec.default))
+        sb = FormSpinBox()
+        sb.setMinimum(int(spec.min) if spec.min is not None else -999999)
+        sb.setMaximum(int(spec.max) if spec.max is not None else 999999)
+        sb.setValue(int(value) if value is not None else int(spec.default))
+        w = sb
     elif spec.type in ((int, float), float):
         w = _build_double_spin_widget(spec, value)
     elif spec.type is list:
-        w = QLineEdit()
-        w.setText(", ".join(str(x) for x in value) if isinstance(value, list) else (str(value) if value else ""))
-        w.setPlaceholderText("comma-separated values")
-        _fit_line_edit(w)
+        le = QLineEdit()
+        le.setText(", ".join(str(x) for x in value) if isinstance(value, list) else (str(value) if value else ""))
+        le.setPlaceholderText("comma-separated values")
+        _fit_line_edit(le)
+        w = le
     else:
-        w = QLineEdit()
-        w.setText(str(value) if value is not None else "")
-        _fit_line_edit(w)
-    w._param_spec = spec
+        le = QLineEdit()
+        le.setText(str(value) if value is not None else "")
+        _fit_line_edit(le)
+        w = le
+    _set_widget_meta(w, "_param_spec", spec)
     return w
 
 
@@ -364,7 +375,7 @@ def _set_widget_value(widget: QWidget, value: Any) -> None:
     elif isinstance(widget, QSpinBox):
         widget.setValue(int(value))
     elif isinstance(widget, QDoubleSpinBox):
-        widget.setDecimals(_spin_decimals(widget._param_spec, value))
+        widget.setDecimals(_spin_decimals(getattr(widget, "_param_spec", None), value))
         widget.setValue(float(value))
     elif isinstance(widget, QLineEdit):
         if isinstance(value, list):
@@ -379,7 +390,7 @@ def _read_widget(widget: QWidget) -> Any:
         return widget.value()
     if isinstance(widget, SliderSpinWidget):
         return widget.value()
-    spec = widget._param_spec
+    spec = getattr(widget, "_param_spec", None)
     if isinstance(widget, QComboBox):
         return widget.currentData()
     if isinstance(widget, QCheckBox):
@@ -390,7 +401,7 @@ def _read_widget(widget: QWidget) -> Any:
         return widget.value()
     if isinstance(widget, QLineEdit):
         text = widget.text().strip()
-        if spec.type is list:
+        if spec is not None and spec.type is list:
             if not text:
                 return []
             return [s.strip() for s in text.split(",") if s.strip()]
@@ -571,7 +582,7 @@ class _FieldResetButton(ConfigResetButton):
             top += (companion.height() - height) // 2
         option.rect = QRect(0, top, self.width(), height)
         with QStylePainter(self) as painter:
-            painter.drawControl(QStyle.CE_PushButton, option)
+            painter.drawControl(QStyle.ControlElement.CE_PushButton, option)
 
     def _paint_spin_box_face(self, option: QStyleOptionButton, top: int) -> None:
         spin_box = self._companion
@@ -580,26 +591,30 @@ class _FieldResetButton(ConfigResetButton):
         scale = self.devicePixelRatioF()
         surface = QPixmap(QSize(self.width(), spin_box.height()) * scale)
         surface.setDevicePixelRatio(scale)
-        surface.fill(Qt.transparent)
+        surface.fill(Qt.GlobalColor.transparent)
 
         spin_option = QStyleOptionSpinBox()
-        spin_box.initStyleOption(spin_option)
+        if isinstance(spin_box, QAbstractSpinBox):
+            spin_box.initStyleOption(spin_option)
         style = spin_box.style()
-        frame = style.subControlRect(QStyle.CC_SpinBox, spin_option, QStyle.SC_SpinBoxFrame, spin_box)
+        frame = style.subControlRect(QStyle.ComplexControl.CC_SpinBox, spin_option, QStyle.SubControl.SC_SpinBoxFrame, spin_box)
         frame.setHeight(min(frame.height(), int(surface.deviceIndependentSize().height())))
         inset = self._spin_frame_width(spin_option)
         frame = frame.adjusted(0, inset, 0, -inset)
         height = min(frame.height(), self.height())
         option.rect = QRect(0, frame.y() + (frame.height() - height) // 2, self.width(), height)
 
-        with QStylePainter(surface, self) as painter:
-            painter.drawControl(QStyle.CE_PushButton, option)
+        style_painter = QStylePainter(surface, self)
+        try:
+            style_painter.drawControl(QStyle.ControlElement.CE_PushButton, option)
+        finally:
+            style_painter.end()
         with QPainter(self) as painter:
             painter.drawPixmap(QPoint(0, top), surface)
 
     def _spin_frame_width(self, option=None) -> int:
         companion = self._companion
-        return companion.style().pixelMetric(QStyle.PM_DefaultFrameWidth, option, companion)
+        return companion.style().pixelMetric(QStyle.PixelMetric.PM_DefaultFrameWidth, option, companion)
 
 
 def _set_param_reference(
@@ -617,8 +632,8 @@ def _set_param_reference(
     subtext.setText(sub_text)
     subtext.setVisible(bool(sub_text))
     ref_label, ref_value = _reference(spec, preset_value)
-    owner._param_ref_label = ref_label
-    owner._param_ref_value = spec.default if preset_value is _BUILT_IN else preset_value
+    _set_widget_meta(owner, "_param_ref_label", ref_label)
+    _set_widget_meta(owner, "_param_ref_value", spec.default if preset_value is _BUILT_IN else preset_value)
     name = spec.label or spec.key
     if preset_value is _BUILT_IN:
         reset.setAccessibleName(f"Reset {name} to default")
@@ -852,15 +867,16 @@ def _build_param_row(
     sub_label.setStyleSheet(f"color: {COLORS['metadata']}; font-size: 8.5pt; background: transparent;")
     param_box.addWidget(sub_label)
 
-    w._param_row_widgets = (name_label, sub_label, reset_btn)
-    w._param_row_container = row_container
-    w._param_row_layout = param_box
-    w._param_help_button = help_btn
+    _set_widget_meta(w, "_param_row_widgets", (name_label, sub_label, reset_btn))
+    _set_widget_meta(w, "_param_row_container", row_container)
+    _set_widget_meta(w, "_param_row_layout", param_box)
+    _set_widget_meta(w, "_param_help_button", help_btn)
     editor_target = w._line_edit if isinstance(w, PathPicker) else w
-    w._set_param_reference = partial(
+    set_ref = partial(
         _set_param_reference, spec, editor_target, name_label, sub_label, reset_btn, target=w
     )
-    w._set_param_reference(preset_value=reference)
+    _set_widget_meta(w, "_set_param_reference", set_ref)
+    set_ref(preset_value=reference)
     return row_container, w
 
 

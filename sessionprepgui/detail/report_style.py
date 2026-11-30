@@ -57,7 +57,7 @@ def configure_report_browser(
 ) -> None:
     """Make report panes follow the platform application font and DPI."""
     app = QApplication.instance()
-    font = QFont(app.font() if app is not None else browser.font())
+    font = QFont(app.font() if isinstance(app, QApplication) else browser.font())
     if screen is None:
         screen = browser.screen() or QGuiApplication.primaryScreen()
     scale = content_scale * report_font_scale(screen)

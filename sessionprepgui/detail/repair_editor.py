@@ -29,7 +29,7 @@ _CUTOFF = next(spec for spec in REPAIR_PARAMS if spec.key == "repair_low_cut_hz"
 
 def _label(text="", *, muted=False):
     label = QLabel(text)
-    label.setTextFormat(Qt.PlainText)
+    label.setTextFormat(Qt.TextFormat.PlainText)
     label.setWordWrap(True)
     label.setMinimumWidth(0)
     if muted:
@@ -42,11 +42,11 @@ def _control_pair(control, name):
     layout = QHBoxLayout(box)
     layout.setContentsMargins(0, 0, 0, 0)
     layout.setSpacing(8)
-    layout.addWidget(control, 0, Qt.AlignVCenter)
+    layout.addWidget(control, 0, Qt.AlignmentFlag.AlignVCenter)
     reset = _FieldResetButton(control)
     reset.setToolTip(f"Reset {name} to preset")
     reset.setAccessibleName(reset.toolTip())
-    layout.addWidget(reset, 0, Qt.AlignVCenter)
+    layout.addWidget(reset, 0, Qt.AlignmentFlag.AlignVCenter)
     layout.addStretch()
     return box, reset
 
@@ -105,8 +105,8 @@ def _disclosure(text):
     button.setText(text)
     button.setCheckable(True)
     button.setAutoRaise(True)
-    button.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
-    button.setFocusPolicy(Qt.StrongFocus)
+    button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+    button.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
     button.setIconSize(QSize(16, 16))
     button.setIcon(icon("chevron-right"))
     button.toggled.connect(lambda opened: button.setIcon(icon("chevron-down" if opened else "chevron-right")))
@@ -119,20 +119,20 @@ class _RepairRow(QFrame):
         self.setObjectName("trackRepairRow")
         self.toggle = _disclosure(title)
         font = QFont(self.toggle.font())
-        font.setWeight(QFont.DemiBold)
+        font.setWeight(QFont.Weight.DemiBold)
         self.toggle.setFont(font)
         self.description = _label(muted=True)
         self.state = _label(muted=True)
         self.verdict = _label()
         self.verdict.setFont(font)
         self.verdict.hide()
-        self.state.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.state.setAlignment(Qt.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.choice = QComboBox()
         self.choice.setAccessibleName(title)
         for text, value in (("Use preset (Off)", None), ("On", True), ("Off", False)):
             self.choice.addItem(text, value)
         self.choice.setSizeAdjustPolicy(QComboBox.AdjustToContents)
-        self.choice.setFocusPolicy(Qt.StrongFocus)
+        self.choice.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.controls, self.reset = _control_pair(self.choice, title)
         self.choice.currentIndexChanged.connect(lambda _: on_change(key, self.choice.currentData()))
         self.reset.clicked.connect(lambda: on_change(key, None))
@@ -145,7 +145,7 @@ class _RepairRow(QFrame):
         self.band.setAttribute(Qt.WA_TransparentForMouseEvents)
         self.band.setStyleSheet(f"background:{COLORS['surface']}; border:0;")
         self.grid.addWidget(self.band, 0, 0, 1, 4)
-        self.grid.addWidget(self.toggle, 0, 0, Qt.AlignLeft)
+        self.grid.addWidget(self.toggle, 0, 0, Qt.AlignmentFlag.AlignLeft)
         self.toggle.setStyleSheet(
             f"QToolButton {{background:transparent; color:{COLORS['information']}; border:1px solid transparent;}}"
             f"QToolButton:checked {{color:{COLORS['text']};}}"
@@ -156,10 +156,10 @@ class _RepairRow(QFrame):
         self.fields = QVBoxLayout(self.details)
         self.fields.setSpacing(10)
         self.evidence = _label()
-        self.evidence.setTextFormat(Qt.RichText)
-        self.evidence.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+        self.evidence.setTextFormat(Qt.TextFormat.RichText)
+        self.evidence.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
         self.evidence.setMaximumWidth(640)
-        self.evidence.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.evidence.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.fields.addWidget(self.evidence)
         self.grid.addWidget(self.details, 4, 0, 1, 4)
         self.editable = True
@@ -187,9 +187,9 @@ class _RepairRow(QFrame):
         title_font = QFont(self.font())
         if opened and self._narrow:
             title_font.setPointSizeF(title_font.pointSizeF() * 1.3)
-            title_font.setWeight(QFont.Bold)
+            title_font.setWeight(QFont.Weight.Bold)
         else:
-            title_font.setWeight(QFont.DemiBold)
+            title_font.setWeight(QFont.Weight.DemiBold)
         if self.toggle.font() != title_font:
             self.toggle.setFont(title_font)
         self.state.setText(self.choice.currentText() if self.editable else
@@ -218,7 +218,7 @@ class _RepairRow(QFrame):
             else:
                 self.grid.addWidget(self.state, 0, 3)
             self.state.setWordWrap(self._narrow)
-            self.state.setAlignment((Qt.AlignLeft if wrap_state else Qt.AlignRight) | Qt.AlignVCenter)
+            self.state.setAlignment((Qt.AlignmentFlag.AlignLeft if wrap_state else Qt.AlignRight) | Qt.AlignmentFlag.AlignVCenter)
             if opened:
                 self.grid.addWidget(self.description, 2 if wrap_verdict else 1, 0, 1, 4)
             elif has_verdict:
@@ -226,7 +226,7 @@ class _RepairRow(QFrame):
             else:
                 self.grid.addWidget(self.description, 0, 1, 1, 2)
             if self._narrow:
-                self.grid.addWidget(self.controls, 3, 0, 1, 4, Qt.AlignLeft)
+                self.grid.addWidget(self.controls, 3, 0, 1, 4, Qt.AlignmentFlag.AlignLeft)
             else:
                 self.grid.addWidget(self.controls, 0, 3, Qt.AlignRight)
             indent = 0 if self._narrow else 38
@@ -266,17 +266,17 @@ class TrackRepairEditor(QFrame):
         header = QHBoxLayout()
         self.back_button = FormActionButton("Back to findings")
         self.back_button.setToolTip("Back to findings (Alt+Left)")
-        header.addWidget(self.back_button, 0, Qt.AlignLeft | Qt.AlignTop)
+        header.addWidget(self.back_button, 0, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
         self.filename = _label(muted=True)
         self.filename.setWordWrap(False)
-        self.filename.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.filename.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         header.addWidget(self.filename, 1)
         self.body.addLayout(header)
         self.title = _label("Track repairs")
         self.title.setWordWrap(False)
-        self.title.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         font = QFont(self.title.font())
-        font.setWeight(QFont.Bold)
+        font.setWeight(QFont.Weight.Bold)
         font.setPointSizeF(font.pointSizeF() * 1.25)
         self.title.setFont(font)
         self.body.addWidget(self.title)
@@ -292,7 +292,7 @@ class TrackRepairEditor(QFrame):
 
     def _build_cutoff_and_peak(self) -> None:
         self.cutoff = _CutoffSpinBox()
-        self.cutoff.setRange(_CUTOFF.min, _CUTOFF.max)
+        self.cutoff.setRange(float(_CUTOFF.min or 0.0), float(_CUTOFF.max or 0.0))
         self.cutoff.setSingleStep(1)
         self.cutoff.setKeyboardTracking(False)
         self.cutoff.setAccessibleName("Cutoff (Hz)")
@@ -322,23 +322,23 @@ class TrackRepairEditor(QFrame):
 
     def _build_recovery_section(self) -> None:
         self.boundary = _disclosure("Boundary settling")
-        self.body.addWidget(self.boundary, 0, Qt.AlignLeft)
+        self.body.addWidget(self.boundary, 0, Qt.AlignmentFlag.AlignLeft)
         self.boundary_details = _label()
         self.boundary_details.setStyleSheet(f"color:{COLORS['attention']};")
         self.body.addWidget(self.boundary_details)
         self.boundary.toggled.connect(self.boundary_details.setVisible)
         self.recovery_title = _label("Output gain needs adjustment")
         title_font = QFont(self.recovery_title.font())
-        title_font.setWeight(QFont.DemiBold)
+        title_font.setWeight(QFont.Weight.DemiBold)
         self.recovery_title.setFont(title_font)
         self.body.addWidget(self.recovery_title)
         self.error = QTextBrowser()
         self.error.setAccessibleName("Repair error")
-        self.error.setWordWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
-        self.error.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
-        self.error.setFocusPolicy(Qt.ClickFocus)
-        self.error.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.error.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.error.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+        self.error.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.error.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        self.error.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.error.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.error.setStyleSheet(f"color:{COLORS['attention']}; background:transparent; border:0; padding:0;")
         self.error.document().setDocumentMargin(0)
         self.error.document().documentLayout().documentSizeChanged.connect(
@@ -351,11 +351,11 @@ class TrackRepairEditor(QFrame):
         self.body.addWidget(self.recovery_detail)
         self.adjust_gain = FormActionButton("Adjust Gain")
         self.adjust_gain.clicked.connect(lambda: self.adjustGainRequested.emit(self.track))
-        self.body.addWidget(self.adjust_gain, 0, Qt.AlignLeft)
+        self.body.addWidget(self.adjust_gain, 0, Qt.AlignmentFlag.AlignLeft)
         self.body.addStretch()
 
     def _wire_tab_order_and_events(self) -> None:
-        order = [self.back_button]
+        order: list[QWidget] = [self.back_button]
         for key, row in self.rows.items():
             order.extend((row.toggle, row.choice, row.reset))
             if key == "low_cut":
@@ -413,7 +413,7 @@ class TrackRepairEditor(QFrame):
             self.select_repair(next((key for key in self.rows if key in options.rows), None))
         if focus_removed:
             target = next((row.toggle for key, row in self.rows.items() if key in options.rows), self.back_button)
-            target.setFocus(Qt.OtherFocusReason)
+            target.setFocus(Qt.FocusReason.OtherFocusReason)
         self.empty.setVisible(not options.available)
 
     def _update_row_verdicts_and_choices(

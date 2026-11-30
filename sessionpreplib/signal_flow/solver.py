@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 import logging
 import math
 from typing import Any
@@ -51,6 +52,41 @@ log = logging.getLogger(__name__)
 
 _CONVERGENCE_TOL_DB = 0.15
 _MAX_CONVERGENCE_PASSES = 4
+
+
+@dataclass(frozen=True, slots=True)
+class _SolverContext:
+    """Immutable run-wide configuration, topology sets, and callbacks for signal-flow DAG evaluation."""
+
+    order: list[str]
+    audio_tracks: dict[str, MixerTrack]
+    outgoing: dict[str, list[SignalFlowEdge]]
+    leaf_map: dict[str, LeafAudioInput]
+    gains_map: dict[str, tuple[float, ...]]
+    overrides_map: dict[str, float]
+    session_sr: int
+    pan_law_db: float
+    target_peak_db: float
+    target_rms_db: float
+    stage_bus_faders: bool
+    attenuate_only: bool
+    max_bus_fader_db: float
+    max_gain_db: float
+    downstream_trim_nodes: set[str]
+    terminal_nodes: set[str]
+    post_terminal_nodes: set[str]
+    has_template_trims: bool
+    donor_trim_by_format: Mapping[str, TrimPluginInfo]
+    silence_det: SilenceDetector
+    cfg: Mapping[str, Any]
+    leaf_loader: Callable[[str], LeafAudioInput | None] | None
+    progress_cb: Callable[[int, int, str], None] | None
+    cancel_cb: Callable[[], bool] | None
+    strict_slot_a: bool = True
+    allow_missing_donor: bool = False
+    synthetic_only: bool = False
+    allow_leaf_convergence: bool = False
+    limits: HostGainLimits = PROTOOLS_GAIN_LIMITS
 
 
 def _build_routing_edges(
@@ -272,64 +308,44 @@ def _slot_a_blocked_message(trk: MixerTrack, slot_a_ins: MixerInsert) -> str:
     )
 
 
-def _bus_requires_slot_a_trim(
-    trk: MixerTrack,
-    *,
-    has_template_trims: bool,
-    is_terminal: bool,
-    is_post_terminal: bool,
-    synthetic_only: bool = False,
-) -> bool:
-    if not has_template_trims or is_post_terminal or trk.track_type not in ("RoutingFolder", "Aux"):
+def _bus_requires_slot_a_trim(trk: MixerTrack, ctx: _SolverContext) -> bool:
+    if not ctx.has_template_trims or trk.name in ctx.post_terminal_nodes or trk.track_type not in ("RoutingFolder", "Aux"):
         return False
     if trk.slot_a_trim is not None and trk.slot_a_trim.is_bypassed:
         return False
-    if synthetic_only and not _has_empty_slot_a(trk):
+    if ctx.synthetic_only and not _has_empty_slot_a(trk):
         return False
-    return is_terminal or (trk.track_type == "Aux" and _has_active_unbypassed_inserts(trk))
+    return trk.name in ctx.terminal_nodes or (trk.track_type == "Aux" and _has_active_unbypassed_inserts(trk))
 
 
 def _resolve_bus_slot_a_trim(
     trk: MixerTrack,
     node: SignalFlowNode,
-    *,
     needed_trim_db: float,
-    has_template_trims: bool,
-    is_terminal: bool,
-    is_post_terminal: bool,
-    donor_trim_by_format: Mapping[str, TrimPluginInfo],
-    strict_slot_a: bool = True,
-    allow_missing_donor: bool = False,
-    synthetic_only: bool = False,
-    limits: HostGainLimits = PROTOOLS_GAIN_LIMITS,
+    ctx: _SolverContext,
 ) -> TrimPluginInfo | None:
     """Return existing or auto-inserted Slot A Trim spec for *trk*, raising or recording on blocked Slot A."""
-    if is_post_terminal:
+    if trk.name in ctx.post_terminal_nodes:
         return None
-    if _has_usable_slot_a_trim(trk, limits) and trk.slot_a_trim is not None:
+    if _has_usable_slot_a_trim(trk, ctx.limits) and trk.slot_a_trim is not None:
         return trk.slot_a_trim
-    if not _bus_requires_slot_a_trim(
-        trk, has_template_trims=has_template_trims, is_terminal=is_terminal,
-        is_post_terminal=is_post_terminal, synthetic_only=synthetic_only,
-    ):
-        return None
-    if abs(needed_trim_db) < 0.05:
+    if not _bus_requires_slot_a_trim(trk, ctx) or abs(needed_trim_db) < 0.05:
         return None
     slot_a_ins = next((ins for ins in trk.inserts if ins.slot_index == 0), None)
     if slot_a_ins is not None:
         msg = _slot_a_blocked_message(trk, slot_a_ins)
         node.slot_a_blocked_error = msg
-        if strict_slot_a:
+        if ctx.strict_slot_a:
             raise ValueError(msg)
         return None
-    donor_trim = donor_trim_by_format.get(trk.format)
+    donor_trim = ctx.donor_trim_by_format.get(trk.format)
     if donor_trim is None:
         msg = (
             f"Cannot auto-insert Slot A Trim on {trk.format} bus {trk.name!r}: "
             f"no matching {trk.format} Slot A Trim donor exists in this template."
         )
         node.slot_a_blocked_error = msg
-        if strict_slot_a and not allow_missing_donor:
+        if ctx.strict_slot_a and not ctx.allow_missing_donor:
             raise ValueError(msg)
         return None
     node.slot_a_trim_id = donor_trim.plugin_id
@@ -388,18 +404,18 @@ def _apply_trim_staging(
     trim_spec: TrimPluginInfo,
     raw: float,
     base_fader: float,
+    ctx: _SolverContext,
     *,
-    attenuate_only: bool,
-    is_terminal: bool,
-    bus_override_db: float | None,
     carry_db: float = 0.0,
-    limits: HostGainLimits = PROTOOLS_GAIN_LIMITS,
 ) -> float:
+    limits = ctx.limits
+    is_terminal = node.track_name in ctx.terminal_nodes
+    bus_override_db = ctx.overrides_map.get(node.track_name.lower())
     active_tpl = node.template_trim_db if node.slot_a_trim_active else 0.0
     node.staged = True
     node.trim_clamped_excess_db = 0.0
     out_carry = carry_db
-    if attenuate_only and not is_terminal:
+    if ctx.attenuate_only and not is_terminal:
         target_trim = _quantize_slot_a_trim(raw, trim_spec)
         fader_floor = min(base_fader, limits.leaf_shift_floor_db)
         unc_fader = base_fader + active_tpl - target_trim - carry_db
@@ -412,7 +428,7 @@ def _apply_trim_staging(
             node.trim_clamped_excess_db = round(max(0.0, auto_trim - raw), 2)
         node.staging_strategy = "trim_and_fader"
         out_carry = round(carry_db + (auto_trim - active_tpl) + (auto_fader - base_fader), 4)
-    elif attenuate_only and is_terminal:
+    elif ctx.attenuate_only and is_terminal:
         auto_trim = _quantize_slot_a_trim(min(active_tpl, raw), trim_spec)
         auto_fader = base_fader
         node.staging_strategy = "trim_only"
@@ -436,16 +452,18 @@ def _compute_needed_trim_db(
     raw: float,
     base_fader: float,
     active_tpl: float,
+    ctx: _SolverContext,
     *,
-    attenuate_only: bool,
     is_terminal: bool,
-    limits: HostGainLimits,
 ) -> float:
-    if attenuate_only and is_terminal:
+    if ctx.attenuate_only and is_terminal:
         return norm_zero(round(min(active_tpl, raw) - active_tpl, 1))
-    if attenuate_only:
-        fader_floor = min(base_fader, limits.leaf_shift_floor_db)
-        bounded = max(base_fader + active_tpl - limits.fader_max_db, min(base_fader + active_tpl - fader_floor, raw))
+    if ctx.attenuate_only:
+        fader_floor = min(base_fader, ctx.limits.leaf_shift_floor_db)
+        bounded = max(
+            base_fader + active_tpl - ctx.limits.fader_max_db,
+            min(base_fader + active_tpl - fader_floor, raw),
+        )
         return norm_zero(round(bounded - active_tpl, 1))
     return norm_zero(round(raw - active_tpl, 1))
 
@@ -455,27 +473,14 @@ def _plan_bus_node_staging(
     node: SignalFlowNode,
     pre_in_pk: float | None,
     pre_in_rms: float | None,
+    ctx: _SolverContext,
     *,
-    stage_bus_faders: bool,
-    attenuate_only: bool,
-    max_bus_fader_db: float,
-    max_gain_db: float,
-    has_downstream_trim: bool,
-    is_terminal: bool,
-    is_post_terminal: bool,
-    has_template_trims: bool,
-    donor_trim_by_format: Mapping[str, TrimPluginInfo],
-    target_peak_db: float,
-    target_rms_db: float,
-    bus_override_db: float | None,
-    strict_slot_a: bool = True,
-    allow_missing_donor: bool = False,
-    synthetic_only: bool = False,
     carry_db: float = 0.0,
-    limits: HostGainLimits = PROTOOLS_GAIN_LIMITS,
 ) -> float:
+    is_terminal = trk.name in ctx.terminal_nodes
+    is_post_terminal = trk.name in ctx.post_terminal_nodes
     if (
-        not stage_bus_faders
+        not ctx.stage_bus_faders
         or is_post_terminal
         or node.is_muted
         or node.is_inactive
@@ -487,46 +492,31 @@ def _plan_bus_node_staging(
         return carry_db
     active_feeders = len(node.upstream_tracks)
     raw = compute_unconstrained_bus_gain(
-        pre_in_pk, pre_in_rms, target_peak_db, target_rms_db, max_gain_db=max_gain_db,
+        pre_in_pk, pre_in_rms, ctx.target_peak_db, ctx.target_rms_db, max_gain_db=ctx.max_gain_db,
     )
     base_fader = norm_zero(round(node.template_fader_db, 1))
     active_tpl = node.template_trim_db if node.slot_a_trim_active else 0.0
-    needed_trim = _compute_needed_trim_db(
-        raw, base_fader, active_tpl, attenuate_only=attenuate_only, is_terminal=is_terminal, limits=limits,
-    )
-    trim_spec = (
-        _resolve_bus_slot_a_trim(
-            trk, node, needed_trim_db=needed_trim, has_template_trims=has_template_trims,
-            is_terminal=is_terminal, is_post_terminal=is_post_terminal,
-            donor_trim_by_format=donor_trim_by_format, strict_slot_a=strict_slot_a,
-            allow_missing_donor=allow_missing_donor, synthetic_only=synthetic_only, limits=limits,
-        )
-        if active_feeders >= 1
-        else None
-    )
+    needed_trim = _compute_needed_trim_db(raw, base_fader, active_tpl, ctx, is_terminal=is_terminal)
+    trim_spec = _resolve_bus_slot_a_trim(trk, node, needed_trim, ctx) if active_feeders >= 1 else None
     if trim_spec is not None:
-        return _apply_trim_staging(
-            node, trim_spec, raw, base_fader,
-            attenuate_only=attenuate_only, is_terminal=is_terminal,
-            bus_override_db=bus_override_db, carry_db=carry_db, limits=limits,
-        )
-    if _bus_requires_slot_a_trim(
-        trk, has_template_trims=has_template_trims, is_terminal=is_terminal,
-        is_post_terminal=is_post_terminal, synthetic_only=synthetic_only,
-    ):
+        return _apply_trim_staging(node, trim_spec, raw, base_fader, ctx, carry_db=carry_db)
+    if _bus_requires_slot_a_trim(trk, ctx):
         return carry_db
     if _should_stage_fader_only_bus(
-        node, active_feeders, has_downstream_trim=has_downstream_trim, is_terminal=is_terminal,
+        node, active_feeders,
+        has_downstream_trim=(trk.name in ctx.downstream_trim_nodes),
+        is_terminal=is_terminal,
     ):
         node.staged = True
         node.staging_strategy = "fader_only"
         auto_db = norm_zero(compute_bus_target_fader(
-            pre_in_pk, pre_in_rms, target_peak_db, target_rms_db,
-            attenuate_only=attenuate_only, max_fader_db=max_bus_fader_db,
-            base_fader_db=base_fader, max_gain_db=max_gain_db, limits=limits,
+            pre_in_pk, pre_in_rms, ctx.target_peak_db, ctx.target_rms_db,
+            attenuate_only=ctx.attenuate_only, max_fader_db=ctx.max_bus_fader_db,
+            base_fader_db=base_fader, max_gain_db=ctx.max_gain_db, limits=ctx.limits,
         ))
         node.auto_fader_db = auto_db
-        node.recommended_fader_db, node.is_overridden = _apply_fader_override(auto_db, bus_override_db, limits)
+        bus_ovr = ctx.overrides_map.get(trk.name.lower())
+        node.recommended_fader_db, node.is_overridden = _apply_fader_override(auto_db, bus_ovr, ctx.limits)
         node.net_gain_delta_db = norm_zero(round(node.recommended_fader_db - base_fader, 2))
     return carry_db
 
@@ -594,14 +584,9 @@ def _evaluate_leaf_node(
     trk: MixerTrack,
     node: SignalFlowNode,
     leaf: LeafAudioInput,
-    session_sr: int,
-    silence_det: SilenceDetector,
-    cfg: Mapping[str, Any],
-    target_peak_db: float,
-    target_rms_db: float,
+    ctx: _SolverContext,
     *,
     leaf_fader_shift_db: float = 0.0,
-    limits: HostGainLimits = PROTOOLS_GAIN_LIMITS,
 ) -> tuple[np.ndarray, np.ndarray]:
     is_mono = trk.format == "Mono"
     empty = empty_like_format(is_mono)
@@ -611,17 +596,17 @@ def _evaluate_leaf_node(
         node.classification = "Error"
         node.non_finite_error = "Non-finite samples in leaf audio"
         return empty, empty
-    base_buf = resample_if_needed(norm, leaf.samplerate, session_sr)
-    eff_clip = clamp_clip_gain(leaf.clip_gain_db, limits)
-    eff_ltrim = clamp_leaf_trim_gain(leaf.trim_gain_db, limits)
-    pre_buf = base_buf * db_to_lin(eff_clip + eff_ltrim, limits)
+    base_buf = resample_if_needed(norm, leaf.samplerate, ctx.session_sr)
+    eff_clip = clamp_clip_gain(leaf.clip_gain_db, ctx.limits)
+    eff_ltrim = clamp_leaf_trim_gain(leaf.trim_gain_db, ctx.limits)
+    pre_buf = base_buf * db_to_lin(eff_clip + eff_ltrim, ctx.limits)
     pre_pk, pre_rms, cls_label, gov, err = measure_buffer(
-        pre_buf, session_sr, silence_det, cfg, target_peak_db, target_rms_db,
+        pre_buf, ctx.session_sr, ctx.silence_det, ctx.cfg, ctx.target_peak_db, ctx.target_rms_db,
     )
     node.pre_fader_peak_db, node.pre_fader_rms_db = round_opt(pre_pk), round_opt(pre_rms)
     node.classification, node.governing, node.is_transient = cls_label, gov, (gov == "Peak")
     node.non_finite_error = err
-    eff_fader = clamp_fader_db(leaf.fader_db + leaf_fader_shift_db, limits)
+    eff_fader = clamp_fader_db(leaf.fader_db + leaf_fader_shift_db, ctx.limits)
     node.baked_gain_db = round(clamp_baked_gain(leaf.baked_gain_db), 2)
     node.clip_gain_db = round(eff_clip, 2)
     node.leaf_trim_db = round(eff_ltrim, 2)
@@ -632,7 +617,7 @@ def _evaluate_leaf_node(
     if node.is_muted or node.is_inactive or err:
         return empty, empty
     total_db = eff_fader + node.vca_offset_db
-    post_gain = db_to_lin(total_db, limits)
+    post_gain = db_to_lin(total_db, ctx.limits)
     if post_gain <= 0.0 or not has_audible_energy(pre_buf):
         return pre_buf, empty
     post_buf = pre_buf * post_gain
@@ -649,13 +634,7 @@ def _apply_bus_trim_and_post_fader(
     pre_buf: np.ndarray,
     pre_in_pk: float | None,
     pre_in_rms: float | None,
-    session_sr: int,
-    pan_law_db: float,
-    target_peak_db: float,
-    target_rms_db: float,
-    silence_det: SilenceDetector,
-    cfg: Mapping[str, Any],
-    limits: HostGainLimits = PROTOOLS_GAIN_LIMITS,
+    ctx: _SolverContext,
 ) -> tuple[np.ndarray, np.ndarray]:
     is_mono = trk.format == "Mono"
     empty = empty_like_format(is_mono)
@@ -666,7 +645,7 @@ def _apply_bus_trim_and_post_fader(
     else:
         eff_trim_db = 0.0
 
-    trim_lin = db_to_lin(eff_trim_db, limits)
+    trim_lin = db_to_lin(eff_trim_db, ctx.limits)
     if trim_lin <= 0.0:
         post_trim_buf = empty
         node.pre_fader_peak_db, node.pre_fader_rms_db = None, None
@@ -681,7 +660,7 @@ def _apply_bus_trim_and_post_fader(
     if node.is_muted or node.is_inactive:
         return empty, empty
     total_db = node.recommended_fader_db + node.vca_offset_db
-    post_gain = db_to_lin(total_db, limits)
+    post_gain = db_to_lin(total_db, ctx.limits)
     if post_gain <= 0.0 or not has_audible_energy(post_trim_buf):
         return post_trim_buf, empty
     post_buf = post_trim_buf * post_gain
@@ -692,9 +671,9 @@ def _apply_bus_trim_and_post_fader(
         or (trk.pan_right is not None and trk.pan_right != 100)
     )
     if has_non_identity_stereo_pan:
-        panned_post = pan_stereo(post_buf, trk.pan_left, trk.pan_right, pan_law_db)
+        panned_post = pan_stereo(post_buf, trk.pan_left, trk.pan_right, ctx.pan_law_db)
         post_pk, post_rms, _, _, _ = measure_buffer(
-            panned_post, session_sr, silence_det, cfg, target_peak_db, target_rms_db,
+            panned_post, ctx.session_sr, ctx.silence_det, ctx.cfg, ctx.target_peak_db, ctx.target_rms_db,
         )
         node.post_fader_peak_db, node.post_fader_rms_db = round_opt(post_pk), round_opt(post_rms)
     else:
@@ -709,34 +688,15 @@ def _evaluate_bus_node(
     trk: MixerTrack,
     node: SignalFlowNode,
     pre_buf: np.ndarray | None,
-    session_sr: int,
-    pan_law_db: float,
-    target_peak_db: float,
-    target_rms_db: float,
-    stage_bus_faders: bool,
-    attenuate_only: bool,
-    max_bus_fader_db: float,
-    max_gain_db: float,
-    has_downstream_trim: bool,
-    is_terminal: bool,
-    is_post_terminal: bool,
-    has_template_trims: bool,
-    donor_trim_by_format: Mapping[str, TrimPluginInfo],
-    silence_det: SilenceDetector,
-    cfg: Mapping[str, Any],
+    ctx: _SolverContext,
     *,
-    bus_override_db: float | None = None,
-    strict_slot_a: bool = True,
-    allow_missing_donor: bool = False,
-    synthetic_only: bool = False,
     carry_db: float = 0.0,
-    limits: HostGainLimits = PROTOOLS_GAIN_LIMITS,
 ) -> tuple[np.ndarray, np.ndarray, float]:
     empty = empty_like_format(trk.format == "Mono")
     if pre_buf is None or pre_buf.shape[0] == 0:
         return empty, empty, carry_db
     pre_in_pk, pre_in_rms, cls_label, gov, err = measure_buffer(
-        pre_buf, session_sr, silence_det, cfg, target_peak_db, target_rms_db,
+        pre_buf, ctx.session_sr, ctx.silence_det, ctx.cfg, ctx.target_peak_db, ctx.target_rms_db,
     )
     node.pre_insert_peak_db, node.pre_insert_rms_db = round_opt(pre_in_pk), round_opt(pre_in_rms)
     node.classification, node.is_transient = cls_label, (gov == "Peak")
@@ -745,49 +705,33 @@ def _evaluate_bus_node(
         node.governing = None
         return empty, empty, carry_db
 
-    out_carry = _plan_bus_node_staging(
-        trk, node, pre_in_pk, pre_in_rms,
-        stage_bus_faders=stage_bus_faders, attenuate_only=attenuate_only,
-        max_bus_fader_db=max_bus_fader_db, max_gain_db=max_gain_db,
-        has_downstream_trim=has_downstream_trim, is_terminal=is_terminal,
-        is_post_terminal=is_post_terminal, has_template_trims=has_template_trims,
-        donor_trim_by_format=donor_trim_by_format, target_peak_db=target_peak_db,
-        target_rms_db=target_rms_db, bus_override_db=bus_override_db,
-        strict_slot_a=strict_slot_a, allow_missing_donor=allow_missing_donor,
-        synthetic_only=synthetic_only, carry_db=carry_db, limits=limits,
-    )
+    out_carry = _plan_bus_node_staging(trk, node, pre_in_pk, pre_in_rms, ctx, carry_db=carry_db)
     node.governing = gov if node.staged else None
-    post_trim_buf, post_buf = _apply_bus_trim_and_post_fader(
-        trk, node, pre_buf, pre_in_pk, pre_in_rms, session_sr, pan_law_db,
-        target_peak_db, target_rms_db, silence_det, cfg, limits=limits,
-    )
+    post_trim_buf, post_buf = _apply_bus_trim_and_post_fader(trk, node, pre_buf, pre_in_pk, pre_in_rms, ctx)
     return post_trim_buf, post_buf, out_carry
 
 
 def _propagate_outgoing(
     source_name: str,
-    src_trk: MixerTrack,
     pre_buf: np.ndarray,
     post_buf: np.ndarray,
-    out_edges: list[SignalFlowEdge],
-    audio_tracks: dict[str, MixerTrack],
     nodes: dict[str, SignalFlowNode],
     accumulators: dict[str, np.ndarray | None],
-    pan_law_db: float,
-    limits: HostGainLimits = PROTOOLS_GAIN_LIMITS,
+    ctx: _SolverContext,
 ) -> None:
-    for edge in out_edges:
+    src_trk = ctx.audio_tracks[source_name]
+    for edge in ctx.outgoing[source_name]:
         if edge.kind == "main":
             raw_src = post_buf
         else:
             src_buf = pre_buf if edge.is_pre_fader else post_buf
-            gain = db_to_lin(float(edge.send_volume_db or 0.0), limits)
+            gain = db_to_lin(float(edge.send_volume_db or 0.0), ctx.limits)
             if src_buf.shape[0] == 0 or gain <= 0.0:
                 continue
             raw_src = src_buf * gain
         if not has_audible_energy(raw_src):
             continue
-        contrib = adapt_for_target(raw_src, src_trk, audio_tracks[edge.target], pan_law_db)
+        contrib = adapt_for_target(raw_src, src_trk, ctx.audio_tracks[edge.target], ctx.pan_law_db)
         if not has_audible_energy(contrib):
             continue
         if source_name not in nodes[edge.target].upstream_tracks:
@@ -796,83 +740,43 @@ def _propagate_outgoing(
 
 
 def _run_dag_traversal(
-    order: list[str],
-    audio_tracks: dict[str, MixerTrack],
     nodes: dict[str, SignalFlowNode],
-    outgoing: dict[str, list[SignalFlowEdge]],
-    leaf_map: dict[str, LeafAudioInput],
-    gains_map: dict[str, tuple[float, ...]],
-    overrides_map: dict[str, float],
-    session_sr: int,
-    pan_law_db: float,
-    target_peak_db: float,
-    target_rms_db: float,
-    stage_bus_faders: bool,
-    attenuate_only: bool,
-    max_bus_fader_db: float,
-    max_gain_db: float,
-    downstream_trim_nodes: set[str],
-    terminal_nodes: set[str],
-    post_terminal_nodes: set[str],
-    has_template_trims: bool,
-    donor_trim_by_format: Mapping[str, TrimPluginInfo],
-    silence_det: SilenceDetector,
-    cfg: Mapping[str, Any],
-    leaf_loader: Callable[[str], LeafAudioInput | None] | None,
-    progress_cb: Callable[[int, int, str], None] | None,
-    cancel_cb: Callable[[], bool] | None,
+    ctx: _SolverContext,
     *,
-    strict_slot_a: bool = True,
-    allow_missing_donor: bool = False,
-    synthetic_only: bool = False,
     leaf_fader_shift_db: float = 0.0,
     leaf_cache: dict[str, LeafAudioInput | None] | None = None,
-    limits: HostGainLimits = PROTOOLS_GAIN_LIMITS,
+    report_progress: bool = True,
 ) -> None:
-    accumulators: dict[str, np.ndarray | None] = {name: None for name in audio_tracks}
+    accumulators: dict[str, np.ndarray | None] = {name: None for name in ctx.audio_tracks}
     carry_out: dict[str, float] = {}
-    total = len(order)
-    for idx, name in enumerate(order, 1):
-        if cancel_cb is not None and cancel_cb():
+    total = len(ctx.order)
+    for idx, name in enumerate(ctx.order, 1):
+        if ctx.cancel_cb is not None and ctx.cancel_cb():
             raise InterruptedError("Signal-flow computation cancelled.")
-        if progress_cb is not None:
-            progress_cb(idx, total, name)
-        trk, node = audio_tracks[name], nodes[name]
+        if report_progress and ctx.progress_cb is not None:
+            ctx.progress_cb(idx, total, name)
+        trk, node = ctx.audio_tracks[name], nodes[name]
         lk = name.lower()
-        if lk in leaf_map:
-            leaf: LeafAudioInput | None = leaf_map[lk]
+        if lk in ctx.leaf_map:
+            leaf: LeafAudioInput | None = ctx.leaf_map[lk]
         elif leaf_cache is not None and lk in leaf_cache:
             leaf = leaf_cache[lk]
-        elif leaf_loader is not None and lk in gains_map:
-            leaf = leaf_loader(name)
+        elif ctx.leaf_loader is not None and lk in ctx.gains_map:
+            leaf = ctx.leaf_loader(name)
             if leaf_cache is not None:
                 leaf_cache[lk] = leaf
         else:
             leaf = None
         if leaf is not None:
-            pre_buf, post_buf = _evaluate_leaf_node(
-                trk, node, leaf, session_sr, silence_det, cfg, target_peak_db, target_rms_db,
-                leaf_fader_shift_db=leaf_fader_shift_db, limits=limits,
-            )
+            pre_buf, post_buf = _evaluate_leaf_node(trk, node, leaf, ctx, leaf_fader_shift_db=leaf_fader_shift_db)
             carry_out[name] = 0.0
         else:
             acc = accumulators.pop(name, None)
             in_carries = [carry_out.get(u, 0.0) for u in node.upstream_tracks]
             in_carry = (sum(in_carries) / len(in_carries)) if in_carries else 0.0
-            pre_buf, post_buf, out_carry = _evaluate_bus_node(
-                trk, node, acc, session_sr, pan_law_db, target_peak_db, target_rms_db,
-                stage_bus_faders, attenuate_only, max_bus_fader_db, max_gain_db,
-                name in downstream_trim_nodes, name in terminal_nodes,
-                name in post_terminal_nodes, has_template_trims, donor_trim_by_format,
-                silence_det, cfg,
-                bus_override_db=overrides_map.get(lk), strict_slot_a=strict_slot_a,
-                allow_missing_donor=allow_missing_donor, synthetic_only=synthetic_only,
-                carry_db=in_carry, limits=limits,
-            )
+            pre_buf, post_buf, out_carry = _evaluate_bus_node(trk, node, acc, ctx, carry_db=in_carry)
             carry_out[name] = out_carry
-        _propagate_outgoing(
-            name, trk, pre_buf, post_buf, outgoing[name], audio_tracks, nodes, accumulators, pan_law_db, limits,
-        )
+        _propagate_outgoing(name, pre_buf, post_buf, nodes, accumulators, ctx)
 
 
 def _compute_next_leaf_shift_step(
@@ -921,24 +825,19 @@ def _parse_overrides_map(bus_fader_overrides: Mapping[str, float] | None) -> dic
 
 
 def _init_signal_flow_nodes(
-    audio_tracks: Mapping[str, MixerTrack],
-    leaf_map: Mapping[str, LeafAudioInput],
-    gains_map: Mapping[str, tuple[float, ...]],
-    terminal_nodes: set[str],
-    post_terminal_nodes: set[str],
+    ctx: _SolverContext,
     leaf_fader_shift_db: float,
-    limits: HostGainLimits = PROTOOLS_GAIN_LIMITS,
 ) -> dict[str, SignalFlowNode]:
     nodes: dict[str, SignalFlowNode] = {}
-    for name, trk in audio_tracks.items():
+    for name, trk in ctx.audio_tracks.items():
         lk = name.lower()
-        if lk in leaf_map:
-            inp = leaf_map[lk]
+        if lk in ctx.leaf_map:
+            inp = ctx.leaf_map[lk]
             meta: tuple[float, ...] | None = (
                 inp.clip_gain_db, inp.fader_db, inp.baked_gain_db, inp.trim_gain_db,
             )
         else:
-            meta = gains_map.get(lk)
+            meta = ctx.gains_map.get(lk)
         if meta is not None and abs(leaf_fader_shift_db) >= 0.05:
             clip = meta[0] if len(meta) >= 1 else 0.0
             fdr = meta[1] if len(meta) >= 2 else 0.0
@@ -946,8 +845,8 @@ def _init_signal_flow_nodes(
             ltrim = meta[3] if len(meta) >= 4 else 0.0
             meta = (clip, fdr + leaf_fader_shift_db, baked, ltrim)
         nodes[name] = _make_initial_node(
-            trk, meta, is_terminal=(name in terminal_nodes),
-            is_post_terminal=(name in post_terminal_nodes), limits=limits,
+            trk, meta, is_terminal=(name in ctx.terminal_nodes),
+            is_post_terminal=(name in ctx.post_terminal_nodes), limits=ctx.limits,
         )
     return nodes
 
@@ -968,60 +867,22 @@ def _resolve_donor_trims(
     return donor_trim_by_format
 
 
-def _solve_with_convergence(
-    order: list[str],
-    audio_tracks: dict[str, MixerTrack],
-    outgoing: dict[str, list[SignalFlowEdge]],
-    leaf_map: dict[str, LeafAudioInput],
-    gains_map: dict[str, tuple[float, ...]],
-    overrides_map: dict[str, float],
-    session_sr: int,
-    eff_pan_law: float,
-    target_peak_db: float,
-    target_rms_db: float,
-    stage_bus_faders: bool,
-    attenuate_only: bool,
-    max_bus_fader_db: float,
-    max_gain_db: float,
-    downstream_trim_nodes: set[str],
-    terminal_nodes: set[str],
-    post_terminal_nodes: set[str],
-    has_template_trims: bool,
-    donor_trim_by_format: Mapping[str, TrimPluginInfo],
-    silence_det: SilenceDetector,
-    cfg: Mapping[str, Any],
-    leaf_loader: Callable[[str], LeafAudioInput | None] | None,
-    progress_cb: Callable[[int, int, str], None] | None,
-    cancel_cb: Callable[[], bool] | None,
-    *,
-    strict_slot_a: bool,
-    allow_missing_donor: bool,
-    synthetic_only: bool,
-    allow_leaf_convergence: bool,
-    limits: HostGainLimits,
-) -> tuple[dict[str, SignalFlowNode], float, int]:
-    can_converge = allow_leaf_convergence and stage_bus_faders and attenuate_only
+def _solve_with_convergence(ctx: _SolverContext) -> tuple[dict[str, SignalFlowNode], float, int]:
+    can_converge = ctx.allow_leaf_convergence and ctx.stage_bus_faders and ctx.attenuate_only
     leaf_cache: dict[str, LeafAudioInput | None] | None = {} if can_converge else None
     leaf_shift_db, passes, nodes = 0.0, 0, {}
     while True:
         passes += 1
-        nodes = _init_signal_flow_nodes(
-            audio_tracks, leaf_map, gains_map, terminal_nodes, post_terminal_nodes, leaf_shift_db, limits,
-        )
+        nodes = _init_signal_flow_nodes(ctx, leaf_shift_db)
         _run_dag_traversal(
-            order, audio_tracks, nodes, outgoing, leaf_map, gains_map, overrides_map,
-            session_sr, eff_pan_law, target_peak_db, target_rms_db,
-            stage_bus_faders, attenuate_only, max_bus_fader_db, max_gain_db,
-            downstream_trim_nodes, terminal_nodes, post_terminal_nodes,
-            has_template_trims, donor_trim_by_format, silence_det, cfg,
-            leaf_loader, progress_cb if passes == 1 else None, cancel_cb,
-            strict_slot_a=strict_slot_a, allow_missing_donor=allow_missing_donor,
-            synthetic_only=synthetic_only, leaf_fader_shift_db=leaf_shift_db,
-            leaf_cache=leaf_cache, limits=limits,
+            nodes, ctx,
+            leaf_fader_shift_db=leaf_shift_db,
+            leaf_cache=leaf_cache,
+            report_progress=(passes == 1),
         )
         if not can_converge or passes >= _MAX_CONVERGENCE_PASSES:
             break
-        step = _compute_next_leaf_shift_step(nodes, limits)
+        step = _compute_next_leaf_shift_step(nodes, ctx.limits)
         if step < 0.1:
             break
         leaf_shift_db = round(leaf_shift_db - step, 1)
@@ -1061,38 +922,35 @@ def build_signal_flow(
 
     silence_det = SilenceDetector()
     silence_det.configure(cfg)
-
     leaf_map = {k.lower(): v for k, v in (leaf_audio or {}).items()}
     gains_map = {k.lower(): v for k, v in (leaf_gains or {}).items()}
-    overrides_map = _parse_overrides_map(bus_fader_overrides)
     session_sr = (
         mixer.sample_rate
         if mixer.sample_rate > 0
         else next((inp.samplerate for inp in leaf_map.values() if inp.samplerate > 0), 48000)
     )
-
     audio_tracks, edges = _build_routing_edges(mixer, include_sends=include_sends, limits=host_limits)
     order, cycles = _topological_sort(list(audio_tracks), edges)
     outgoing: dict[str, list[SignalFlowEdge]] = {name: [] for name in audio_tracks}
     for edge in edges:
         outgoing[edge.source].append(edge)
 
-    downstream_trim_nodes, terminal_nodes, post_terminal_nodes, has_template_trims, synthetic_only = (
-        _analyze_trim_topology(
-            audio_tracks, edges, limits=host_limits, has_synthetic_donors=bool(mixer.donor_trim_by_format),
-        )
+    downstream_trim, terminal, post_terminal, has_trims, synthetic_only = _analyze_trim_topology(
+        audio_tracks, edges, limits=host_limits, has_synthetic_donors=bool(mixer.donor_trim_by_format),
     )
-    donor_trim_by_format = _resolve_donor_trims(mixer, audio_tracks, has_template_trims)
-    nodes, leaf_shift_db, passes = _solve_with_convergence(
-        order, audio_tracks, outgoing, leaf_map, gains_map, overrides_map,
-        session_sr, eff_pan_law, target_peak_db, target_rms_db,
-        stage_bus_faders, attenuate_only, max_bus_fader_db, max_gain_db,
-        downstream_trim_nodes, terminal_nodes, post_terminal_nodes,
-        has_template_trims, donor_trim_by_format, silence_det, cfg,
-        leaf_loader, progress_cb, cancel_cb,
-        strict_slot_a=strict_slot_a, allow_missing_donor=allow_missing_donor,
-        synthetic_only=synthetic_only, allow_leaf_convergence=allow_leaf_convergence, limits=host_limits,
+    ctx = _SolverContext(
+        order=order, audio_tracks=audio_tracks, outgoing=outgoing,
+        leaf_map=leaf_map, gains_map=gains_map, overrides_map=_parse_overrides_map(bus_fader_overrides),
+        session_sr=session_sr, pan_law_db=eff_pan_law, target_peak_db=target_peak_db,
+        target_rms_db=target_rms_db, stage_bus_faders=stage_bus_faders, attenuate_only=attenuate_only,
+        max_bus_fader_db=max_bus_fader_db, max_gain_db=max_gain_db,
+        downstream_trim_nodes=downstream_trim, terminal_nodes=terminal, post_terminal_nodes=post_terminal,
+        has_template_trims=has_trims, donor_trim_by_format=_resolve_donor_trims(mixer, audio_tracks, has_trims),
+        silence_det=silence_det, cfg=cfg, leaf_loader=leaf_loader, progress_cb=progress_cb, cancel_cb=cancel_cb,
+        strict_slot_a=strict_slot_a, allow_missing_donor=allow_missing_donor, synthetic_only=synthetic_only,
+        allow_leaf_convergence=allow_leaf_convergence, limits=host_limits,
     )
+    nodes, leaf_shift_db, passes = _solve_with_convergence(ctx)
     blocked = {name: n.slot_a_blocked_error for name, n in nodes.items() if n.slot_a_blocked_error}
     val_rep = validate_signal_flow_balance(
         mixer, nodes, edges, attenuate_only=attenuate_only, passes=passes,

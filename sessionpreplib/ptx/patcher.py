@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 import math
 from pathlib import Path
 import struct
@@ -584,18 +584,36 @@ def _serialize_group_attrs_258e(attrs: PtxGroupAttributes) -> bytes:
     return build_zchunk(0x258E, bytes(b), version=5)
 
 
+@dataclass(frozen=True, slots=True)
+class _GroupActiveFlags:
+    is_edit_active: bool
+    is_mix_active: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _GroupModSpec:
+    source_name: str
+    target_name: str
+    is_edit_active: bool | None
+    is_mix_active: bool | None
+    follow_globals: bool | None
+    include_rulers: bool | None
+
+
 def _serialize_group_202a(
     name: str,
     group_type_code: int,
     id_number: int,
-    is_edit_active: bool,
-    is_mix_active: bool,
+    active_flags: _GroupActiveFlags,
     member_indices: list[int],
+    *,
     color_index: int = 0xFFFE,
     flags: int = 0x0001,
     vca_track_index: int | None = None,
     attributes: PtxGroupAttributes | None = None,
 ) -> bytes:
+    is_edit_active = active_flags.is_edit_active
+    is_mix_active = active_flags.is_mix_active
     name_b = name.encode("utf-8")
     attrs = attributes if attributes is not None else PtxGroupAttributes(follow_globals=True)
     vca_u16 = vca_track_index if vca_track_index is not None else 0xFFFF
@@ -717,7 +735,8 @@ def patch_add_group_on_buffer(
     vca_idx, vca_name, vca_updates = _resolve_vca_assignment(session, vca_track, member_indices, gname, id_num, gtype_code)
     attrs = _resolve_new_group_attributes(attributes, follow_globals, include_rulers)
     new_202a = _serialize_group_202a(
-        gname, gtype_code, id_num, is_edit_active, is_mix_active, member_indices, color_index, 0x0001, vca_idx, attrs,
+        gname, gtype_code, id_num, _GroupActiveFlags(is_edit_active, is_mix_active), member_indices,
+        color_index=color_index, flags=0x0001, vca_track_index=vca_idx, attributes=attrs,
     )
     c202b = session.chunk_map.get(0x202B)
     if c202b is None:
@@ -817,37 +836,31 @@ def _replace_in_202a_list(lst: list[bytes], old_low: str, new_202a: bytes, shoul
 def _serialize_modified_group_pair(
     session: PtxSession,
     existing: PtxGroup,
-    name: str,
-    target_name: str,
+    mod: _GroupModSpec,
     gtype_code: int,
     member_indices: list[int],
     vca_idx: int | None,
-    *,
-    is_edit_active: bool | None,
-    is_mix_active: bool | None,
-    follow_globals: bool | None,
-    include_rulers: bool | None,
 ) -> tuple[bytes, bytes]:
     attrs = PtxGroupAttributes(**asdict(existing.attributes)) if existing.attributes else PtxGroupAttributes(follow_globals=True)
-    if follow_globals is not None:
-        attrs.follow_globals = follow_globals
-    if include_rulers is not None:
-        attrs.include_rulers = include_rulers
-    edit_ex = session.group_by_name(name, kind="edit") or existing
-    mix_ex = session.group_by_name(name, kind="mix") or existing
-    e_edit_act = edit_ex.is_edit_active if is_edit_active is None else bool(is_edit_active)
-    e_mix_act = edit_ex.is_mix_active if is_mix_active is None else bool(is_mix_active)
-    m_edit_act = mix_ex.is_edit_active if is_edit_active is None else bool(is_edit_active)
-    m_mix_act = mix_ex.is_mix_active if is_mix_active is None else bool(is_mix_active)
+    if mod.follow_globals is not None:
+        attrs.follow_globals = mod.follow_globals
+    if mod.include_rulers is not None:
+        attrs.include_rulers = mod.include_rulers
+    edit_ex = session.group_by_name(mod.source_name, kind="edit") or existing
+    mix_ex = session.group_by_name(mod.source_name, kind="mix") or existing
+    e_edit_act = edit_ex.is_edit_active if mod.is_edit_active is None else bool(mod.is_edit_active)
+    e_mix_act = edit_ex.is_mix_active if mod.is_mix_active is None else bool(mod.is_mix_active)
+    m_edit_act = mix_ex.is_edit_active if mod.is_edit_active is None else bool(mod.is_edit_active)
+    m_mix_act = mix_ex.is_mix_active if mod.is_mix_active is None else bool(mod.is_mix_active)
     new_edit = _serialize_group_202a(
-        target_name, gtype_code, existing.id_number, e_edit_act, e_mix_act,
-        member_indices, existing.color_index, 0x0001, vca_idx, attrs,
+        mod.target_name, gtype_code, existing.id_number, _GroupActiveFlags(e_edit_act, e_mix_act), member_indices,
+        color_index=existing.color_index, flags=0x0001, vca_track_index=vca_idx, attributes=attrs,
     )
     if (m_edit_act, m_mix_act) == (e_edit_act, e_mix_act):
         return new_edit, new_edit
     new_mix = _serialize_group_202a(
-        target_name, gtype_code, existing.id_number, m_edit_act, m_mix_act,
-        member_indices, existing.color_index, 0x0001, vca_idx, attrs,
+        mod.target_name, gtype_code, existing.id_number, _GroupActiveFlags(m_edit_act, m_mix_act), member_indices,
+        color_index=existing.color_index, flags=0x0001, vca_track_index=vca_idx, attributes=attrs,
     )
     return new_edit, new_mix
 
@@ -890,9 +903,12 @@ def patch_modify_group_on_buffer(
     member_indices = sorted(members)
     vca_idx, vca_name, vca_updates = _compute_modified_vca(session, existing, vca_track, member_indices, target_name, gtype_code)
     new_edit_202a, new_mix_202a = _serialize_modified_group_pair(
-        session, existing, name, target_name, gtype_code, member_indices, vca_idx,
-        is_edit_active=is_edit_active, is_mix_active=is_mix_active,
-        follow_globals=follow_globals, include_rulers=include_rulers,
+        session,
+        existing,
+        _GroupModSpec(name, target_name, is_edit_active, is_mix_active, follow_globals, include_rulers),
+        gtype_code,
+        member_indices,
+        vca_idx,
     )
     c202b = session.chunk_map.get(0x202B)
     if c202b is None:

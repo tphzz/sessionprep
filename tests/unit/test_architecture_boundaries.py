@@ -5,16 +5,40 @@ from __future__ import annotations
 import ast
 from collections import defaultdict
 from pathlib import Path
+import re
+import tomllib
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MAX_FUNCTION_LINES = 80
+MAX_INTERNAL_FUNCTION_PARAMS = 9
+MAX_TEST_FUNCTION_LINES = 120
 FORBIDDEN_LIBRARY_IMPORTS = ("PySide6", "PyQt5", "PyQt6", "shiboken6", "sessionprepgui", "rich")
 
 # Ratchet allowlist for legacy functions exceeding MAX_FUNCTION_LINES (empty: all decomposed).
 LEGACY_LONG_FUNCTIONS: dict[tuple[str, str], int] = {}
 
+# Ratchet allowlist for internal helpers exceeding MAX_INTERNAL_FUNCTION_PARAMS (empty: all grouped).
+LEGACY_WIDE_INTERNAL_FUNCTIONS: dict[tuple[str, str], int] = {}
+
 # Freeze ratchet on legacy SessionPrepWindow mixins (empty: all mixins retired).
 LEGACY_MIXIN_METHOD_LIMITS: dict[tuple[str, str], int] = {}
+
+_RETIRED_DOMAIN_TOKENS = (
+    "BimodalNormalizeProcessor",
+    "FILE_COLOR_TRANSIENT",
+    "FILE_COLOR_SUSTAINED",
+    "AudioClassifierDetector",
+)
+_RETIRED_MEASURED_KEYS = (
+    "_measured_window_ms",
+    "_measured_stereo_mode",
+    "_measured_gate_relative_db",
+    "_measured_anchor_spec",
+)
+_LEGACY_MEASURED_KEY_ALLOWLIST = frozenset({"sessionprepgui/session/io.py"})
+_PROCESS_TEST_NAME_RE = re.compile(
+    r"(^test_review_|_review_regressions|_review_fixes|_round\d+)"
+)
 
 
 def _production_files() -> list[Path]:
@@ -325,3 +349,90 @@ def test_ptx_layer_boundaries():
                         f"{mod_name}.py (L{src_rank}) -> .{target} (L{layer_rank[target]}) at line {getattr(node, 'lineno', 0)}"
                     )
     assert not violations, "PTX layer boundary violations:\n" + "\n".join(violations)
+
+
+def _iter_function_nodes(tree: ast.AST, prefix: str = ""):
+    for child in ast.iter_child_nodes(tree):
+        if isinstance(child, ast.ClassDef):
+            yield from _iter_function_nodes(child, f"{prefix}{child.name}.")
+        elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            yield f"{prefix}{child.name}", child
+            yield from _iter_function_nodes(child, f"{prefix}{child.name}.")
+
+
+def test_internal_function_parameter_limit():
+    """Internal production helpers (_*, non-dunder) must stay <= MAX_INTERNAL_FUNCTION_PARAMS."""
+    violations: list[str] = []
+    seen_wide: set[tuple[str, str]] = set()
+    for path in _production_files():
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for qname, node in _iter_function_nodes(tree):
+            name = node.name
+            if not name.startswith("_") or (name.startswith("__") and name.endswith("__")):
+                continue
+            args = [a.arg for a in node.args.posonlyargs + node.args.args + node.args.kwonlyargs]
+            if args and args[0] in ("self", "cls"):
+                args = args[1:]
+            if len(args) > MAX_INTERNAL_FUNCTION_PARAMS:
+                key = (rel, qname)
+                seen_wide.add(key)
+                limit = LEGACY_WIDE_INTERNAL_FUNCTIONS.get(key)
+                if limit is None:
+                    violations.append(
+                        f"{rel}::{qname} takes {len(args)} params (exceeds {MAX_INTERNAL_FUNCTION_PARAMS}-param ceiling)"
+                    )
+                elif len(args) > limit:
+                    violations.append(
+                        f"{rel}::{qname} grew to {len(args)} params (ratchet ceiling is {limit})"
+                    )
+    stale = sorted(set(LEGACY_WIDE_INTERNAL_FUNCTIONS) - seen_wide)
+    assert not violations, "Internal parameter plumbing violations:\n" + "\n".join(violations)
+    assert not stale, "Remove refactored helpers from LEGACY_WIDE_INTERNAL_FUNCTIONS:\n" + "\n".join(
+        f"  {p}::{q}" for p, q in stale
+    )
+
+
+def test_mypy_covers_entire_codebase():
+    """[tool.mypy] files must cover entire package roots rather than an opt-in file allowlist."""
+    pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    mypy_files = pyproject.get("tool", {}).get("mypy", {}).get("files", [])
+    expected_roots = {"sessionpreplib", "sessionprepgui", "sessionprep.py"}
+    assert expected_roots <= set(mypy_files), f"Missing package roots in [tool.mypy].files: {mypy_files}"
+    per_file_entries = [f for f in mypy_files if "/" in f or "\\" in f]
+    assert not per_file_entries, f"Use package roots instead of explicit per-file mypy allowlists: {per_file_entries}"
+
+
+def test_no_retired_domain_names():
+    """Prevent reintroduction of retired bimodal/classifier identifiers and _measured_* magic dict keys."""
+    retired_module = REPO_ROOT / "sessionpreplib" / "processors" / "bimodal_normalize.py"
+    assert not retired_module.exists(), "Retired module bimodal_normalize.py must not exist (use peak_capped_rms.py)"
+    violations: list[str] = []
+    for path in _production_files():
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        text = path.read_text(encoding="utf-8")
+        for token in _RETIRED_DOMAIN_TOKENS:
+            if token in text:
+                violations.append(f"{rel} references retired symbol {token!r}")
+        if rel not in _LEGACY_MEASURED_KEY_ALLOWLIST:
+            for key in _RETIRED_MEASURED_KEYS:
+                if key in text:
+                    violations.append(f"{rel} references retired magic dict key {key!r} (use RmsMeasurementKey)")
+    assert not violations, "Retired domain naming violations:\n" + "\n".join(violations)
+
+
+def test_unit_test_hygiene():
+    """Unit test functions must stay <= MAX_TEST_FUNCTION_LINES and use behavior-based names."""
+    violations: list[str] = []
+    for path in sorted((REPO_ROOT / "tests" / "unit").rglob("test_*.py")):
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) or not node.name.startswith("test_"):
+                continue
+            length = (node.end_lineno or node.lineno) - node.lineno + 1
+            if length > MAX_TEST_FUNCTION_LINES:
+                violations.append(f"{rel}::{node.name} is {length} lines (exceeds {MAX_TEST_FUNCTION_LINES}-line cap)")
+            if _PROCESS_TEST_NAME_RE.search(node.name):
+                violations.append(f"{rel}::{node.name} uses a process/review-round name instead of behavior")
+    assert not violations, "Unit test hygiene violations:\n" + "\n".join(violations)

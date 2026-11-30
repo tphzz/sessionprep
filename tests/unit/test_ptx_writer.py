@@ -293,8 +293,9 @@ def test_structured_builders_are_blob_free_and_validate_inputs():
     assert st_routed[:1] == b"Z" and b"Synth" in st_routed and b"KIK" in st_routed and st_routed.count(uid) == 3
     assert mo_unrouted[:1] == b"Z" and b"Kick" in mo_unrouted and b"BUS" not in mo_unrouted and mo_unrouted.count(uid) == 3
     # No-output 0x4856 must omit 0x260E and 0x485E (63 bytes exact, prevents Pro Tools GlobalRenderer assertion)
-    p4856 = mo_unrouted.find(b"\x56\x48") - 7
-    assert struct.unpack_from("<I", mo_unrouted, p4856 + 3)[0] + 7 == 63
+    from sessionpreplib.ptx.lowlevel import find_subchunk_spans
+    spans_4856 = find_subchunk_spans(mo_unrouted, 0x4856)
+    assert len(spans_4856) == 1 and len(spans_4856[0][1]) == 63
     assert build_output_bus_260e(118, bus_uid, "KIK")[:1] == b"Z"
     assert build_track_summary_2519("Kick", uid, 1, 2).endswith(b"\x02\x00\x00")
     assert build_track_entry_251a("Kick", uid, 1, 2, color_index=25)[:1] == b"Z"
@@ -743,26 +744,24 @@ def test_template_with_preexisting_audio_append_and_delete(tmp_path: Path):
     assert all(expected == actual for expected, actual in audio_view_ordinals)
 
 
-def test_review_edge_cases_playlist_ownership_fades_strides_and_guards(tmp_path: Path):
-    """Lock down edge cases: non-Audio name collisions, renamed playlists, fade tails, alternate playlists, guards."""
-    from sessionpreplib.ptx.codec import splice_top_chunk
+def test_playlist_ownership_non_audio_collisions_and_alt_playlist_strides():
+    """Deleting non-Audio tracks spares Audio playlists; alternate 0x261C playlists remap u16/u32 strides."""
+    from sessionpreplib.ptx.codec import read_zchunk_at as _read_zchunk_at
     from sessionpreplib.ptx.writer_chunks import serialize_lane_1052
-    from sessionpreplib.ptx.writer_track_mutations import (
-        extract_261c_playlist_indices as _extract_261c_playlist_indices,
-        _remap_261c_strip_indices,
-    )
     from sessionpreplib.ptx.writer_media_mutations import (
         _parse_playlist_1014_meta,
         _remap_playlist_1014_lanes,
         mutate_0f3d_volumes,
         plan_existing_media_survival,
     )
+    from sessionpreplib.ptx.writer_track_mutations import (
+        _remap_261c_strip_indices,
+        extract_261c_playlist_indices as _extract_261c_playlist_indices,
+    )
 
-    # 1. Deleting a non-Audio track named 'VOX' must NOT delete a surviving Audio track's playlist named 'VOX',
-    #    while deleting an Audio track whose playlist is renamed 'AltLead' MUST delete 'AltLead' via 0x261C ownership.
     pl0 = build_playlist_1014_v9("VOX", (0,), generate_ptx_uuid(), is_stereo=False)
     pl1 = build_playlist_1014_v9("AltLead", (1,), generate_ptx_uuid(), is_stereo=False)
-    pl2 = build_playlist_1014_v9("SharedEnd", (1, 2), generate_ptx_uuid(), is_stereo=True)  # shares lane 1 with pl1!
+    pl2 = build_playlist_1014_v9("SharedEnd", (1, 2), generate_ptx_uuid(), is_stereo=True)
     c1015 = build_zchunk(0x1015, struct.pack("<I", 3) + pl0 + pl1 + pl2 + build_zchunk(0x4829, b"\x00" * 4, version=2), version=2)
     lanes = [serialize_lane_1052(f"L{i}", [(i, 0, 3, 0xFFFE)], wrap_1050=True, wrap_version=3, lane_version=3) for i in range(3)]
     c1054 = build_zchunk(0x1054, struct.pack("<I", 3) + b"".join(lanes) + build_zchunk(0x4828, b"\x00" * 4, version=2), version=2)
@@ -777,38 +776,48 @@ def test_review_edge_cases_playlist_ownership_fades_strides_and_guards(tmp_path:
     )
     assert [_parse_playlist_1014_meta(p)[0] for p in surv.playlists] == ["VOX", "SharedEnd"]
     assert surv.old_playlist_to_new == {0: 0, 2: 1}
-    assert len(surv.lanes) == 3  # lane 1 survived because SharedEnd still references it!
+    assert len(surv.lanes) == 3
 
-    # 2. Alternate playlists (pl_cnt == 2) for both 2-byte (<H) and 4-byte (<I) mid_gap strides + error on malformed gap
-    from sessionpreplib.ptx.codec import read_zchunk_at as _read_zchunk_at
     _, _, mid_off = _read_zchunk_at(st_keep2, 9, expected_tag=0x261B)
     _, raw_200b, tail_off = _read_zchunk_at(st_keep2, mid_off + 12, expected_tag=0x200B)
     st_alt_u16 = build_zchunk(
         0x261C, st_keep2[9:mid_off] + struct.pack("<IHHHHH", 2, 2, 2, 3, 0, 0xFFFF) + raw_200b + st_keep2[tail_off:], version=6,
     )
     assert _extract_261c_playlist_indices(st_alt_u16) == {2, 3}
-    remapped_u16 = _remap_261c_strip_indices(st_alt_u16, {2: 0, 3: 1}, 5)
-    assert _extract_261c_playlist_indices(remapped_u16) == {0, 1}
+    assert _extract_261c_playlist_indices(_remap_261c_strip_indices(st_alt_u16, {2: 0, 3: 1}, 5)) == {0, 1}
     st_alt_u32 = build_zchunk(
         0x261C, st_keep2[9:mid_off] + struct.pack("<IHIIH", 2, 2, 2, 3, 0xFFFF) + raw_200b + st_keep2[tail_off:], version=6,
     )
     assert _extract_261c_playlist_indices(st_alt_u32) == {2, 3}
-    remapped_u32 = _remap_261c_strip_indices(st_alt_u32, {2: 0, 3: 1}, 5)
-    assert _extract_261c_playlist_indices(remapped_u32) == {0, 1}
+    assert _extract_261c_playlist_indices(_remap_261c_strip_indices(st_alt_u32, {2: 0, 3: 1}, 5)) == {0, 1}
     with pytest.raises(RuntimeError, match="missing playlist index"):
         _remap_261c_strip_indices(st_alt_u16, {2: 0}, 5)
     st_bad_gap = build_zchunk(0x261C, st_keep2[9:mid_off] + b"\x00" * 11 + raw_200b + st_keep2[tail_off:], version=6)
     with pytest.raises(RuntimeError, match="Unrecognized 0x261C mid_gap"):
         _extract_261c_playlist_indices(st_bad_gap)
+    with pytest.raises(ValueError, match="exactly one of old_index or new_track"):
+        TrackSlotOp()
+    with pytest.raises(RuntimeError, match="Truncated 0x1014"):
+        _parse_playlist_1014_meta(build_zchunk(0x1014, struct.pack("<I", 50) + b"abc", version=9))
+    with pytest.raises(RuntimeError, match="missing lane"):
+        _remap_playlist_1014_lanes(pl0, {99: 0})
+    bad_0f3c = build_zchunk(0x0F3C, struct.pack("<I", 0) + struct.pack("<II", 1, 999), version=1)
+    with pytest.raises(RuntimeError, match="Truncated 0x0F3C"):
+        mutate_0f3d_volumes(build_zchunk(0x0F3D, struct.pack("<I", 1) + bad_0f3c, version=1), 2, "V", "d:\\")
 
-    # 3. Template with fade-file 0x1003 in 0x1004 trailing_tail + delete-only (0 new tracks) + shared audio_file_index
+
+def test_fade_1003_tail_delete_only_shared_audio_and_2519_gap_bytes(tmp_path: Path):
+    """Fade-file 0x1003 in 0x1004 tail does not shift indices; delete-only and validation guards hold."""
+    from sessionpreplib.ptx.codec import splice_top_chunk
+    from sessionpreplib.ptx.models import PtxChunk
+    from sessionpreplib.ptx.writer_index import _parse_2519_offsets
+
     ptxt = tmp_path / "FadeTpl.ptxt"
     raw_tpl = _build_clean_template_ptxt()
     dec_tpl, delta = decrypt_ptx(raw_tpl)
     buf_tpl = bytearray(dec_tpl)
     c1004_orig = next(c.raw for c in iter_top_chunks(dec_tpl, strict=True) if c.tag == 0x1004)
     fade_1003 = build_audio_file_entry_1003(48000, 1, 24, 128, file_id8=b"\x99" * 8, smpte_umid32=b"\x88" * 32, filetime_u64=1, tree_node_index=0)
-    # Inject a fade-file 0x1003 in trailing_tail while main header count stays 0!
     c1004_with_fade = build_zchunk(0x1004, c1004_orig[9:-17] + struct.pack("<I", 1) + fade_1003 + c1004_orig[-13:], version=3)
     splice_top_chunk(buf_tpl, 0x1004, c1004_with_fade)
     ptxt.write_bytes(encrypt_ptx(bytes(buf_tpl), delta))
@@ -826,20 +835,17 @@ def test_review_edge_cases_playlist_ownership_fades_strides_and_guards(tmp_path:
         sample_rate=48000, bit_depth=24, audio_files=afs,
         tracks=(
             OfflineAudioTrackRequest("TrkA", 2, kik_uid, "KIK", 0, 4800, "SharedA"),
-            OfflineAudioTrackRequest("TrkB", 2, kik_uid, "KIK", 0, 4800, "SharedB"),  # shares audio_file_index=0
+            OfflineAudioTrackRequest("TrkB", 2, kik_uid, "KIK", 0, 4800, "SharedB"),
         ),
     ))
-    parsed_sh = PtxSession.from_file(res_shared.ptx_path)
-    assert [c.audio_file_index for c in parsed_sh.clips] == [0, 0, 0, 0]  # NOT shifted by fade 0x1003!
+    assert [c.audio_file_index for c in PtxSession.from_file(res_shared.ptx_path).clips] == [0, 0, 0, 0]
 
-    # Delete-only (0 new tracks, 0 staged files) on populated session
     res_del_only = write_offline_ptx_session(OfflinePtxWriteRequest(
         ptxt_path=res_shared.ptx_path, output_ptx_path=tmp_path / "DelOnly.ptx", session_dir=st_run.session_dir,
         sample_rate=48000, bit_depth=24, audio_files=(), tracks=(), delete_track_names=("TrkB",),
     ))
     assert [p.name for p in PtxSession.from_file(res_del_only.ptx_path).playlists] == ["TrkA"]
 
-    # 4. Validation & malformed-chunk guards + writer_index 0x2519 non-0x5A gap bytes
     with pytest.raises(ValueError, match="requires 2 channels"):
         write_offline_ptx_session(OfflinePtxWriteRequest(
             ptxt_path=ptxt, output_ptx_path=tmp_path / "BadCh.ptx", session_dir=st_run.session_dir,
@@ -858,49 +864,26 @@ def test_review_edge_cases_playlist_ownership_fades_strides_and_guards(tmp_path:
             sample_rate=48000, bit_depth=24, audio_files=(afs[0],),
             tracks=(OfflineAudioTrackRequest("TrkC", 2, kik_uid, "KIK", 0, 4800, "SharedC"),),
         ))
-    with pytest.raises(ValueError, match="exactly one of old_index or new_track"):
-        TrackSlotOp()
-    with pytest.raises(RuntimeError, match="Truncated 0x1014"):
-        _parse_playlist_1014_meta(build_zchunk(0x1014, struct.pack("<I", 50) + b"abc", version=9))
-    with pytest.raises(RuntimeError, match="missing lane"):
-        _remap_playlist_1014_lanes(pl0, {99: 0})
-    bad_0f3c = build_zchunk(0x0F3C, struct.pack("<I", 0) + struct.pack("<II", 1, 999), version=1)
-    with pytest.raises(RuntimeError, match="Truncated 0x0F3C"):
-        mutate_0f3d_volumes(build_zchunk(0x0F3D, struct.pack("<I", 1) + bad_0f3c, version=1), 2, "V", "d:\\")
 
-    # writer_index.py:120 non-0x5A gap bytes between 0x2716 and 0x251B inside 0x2519
-    from sessionpreplib.ptx.models import PtxChunk
-    from sessionpreplib.ptx.writer_index import _parse_2519_offsets
     c2716 = build_zchunk(0x2716, b"\x00\x00\x00\x00", version=1)
     c251b = build_zchunk(0x251B, b"\x00\x00\x00\x00", version=1)
-    # 0x2519 body: 10B hdr + cnt_a=0 + tcnt=0 + tcnt2=0 + c2716 + 4B non-0x5A gap + c251b
     fake_2519 = build_zchunk(0x2519, (b"\x00" * 10) + struct.pack("<III", 0, 0, 0) + c2716 + b"\xaa\xbb\xcc\xdd" + c251b, version=9)
     parsed_2519 = _parse_2519_offsets(fake_2519, PtxChunk(offset=0, version=9, size=len(fake_2519) - 7, tag=0x2519, raw=fake_2519))
     assert parsed_2519.c2716_offset == 9 + 22
     assert parsed_2519.c251b_offset == 9 + 22 + len(c2716) + 4
 
 
-def test_virgin_template_2587_siblings_hidden_tracks_top_level_and_guards(tmp_path: Path, monkeypatch):
-    """Verify virgin-template synthesis, canonical ordering, 0x2587 sibling shifts, hidden tracks, top-level/empty tracks, and guards."""
-    from sessionpreplib.ptx import (
-        PtxUnsupportedTemplateError,
-        PtxValidationError,
-        normalize_ptx_uuid16,
-    )
-    from sessionpreplib.ptx.lowlevel import OutputBusSpec
-    from sessionpreplib.ptx.writer_track_mutations import mutate_2519_tracks
+def _build_virgin_template_with_2587_sibling(tmp_path: Path) -> tuple[Path, bytes, int, list]:
+    from sessionpreplib.ptx.writer_primitives import replace_index_0002_chunk
 
-    # 1. Virgin template missing 0x0F3D, 0x1004, 0x2637, 0x262A, 0x1054, 0x1015, 0x210C PLUS 0x2587 sibling after 0x258A!
     raw_base = _build_clean_template_ptxt(include_0f3d=False, include_2587=True)
     dec_base, delta = decrypt_ptx(raw_base)
     top = iter_top_chunks(dec_base, strict=True)
-    # Remove optional virgin-omitted chunks and append a sibling 0x2586 inside 0x2587->0x2551 AFTER 0x258B/0x258A!
     omit_tags = {0x0F3D, 0x1004, 0x2637, 0x262A, 0x1054, 0x1015, 0x210C}
     old_2587 = next(c for c in top if c.tag == 0x2587)
     sib_2056 = build_zchunk(0x2056, b"\x01\x02\x03\x04", version=6)
     sib_2586 = build_zchunk(0x2586, sib_2056, version=1)
-    # Rebuild 0x2587 -> 0x2551 -> (0x258B, 0x2586)
-    old_258b = old_2587.raw[18:]  # inside 0x2587(9) + 0x2551(9)
+    old_258b = old_2587.raw[18:]
     new_2587 = build_zchunk(0x2587, build_zchunk(0x2551, old_258b + sib_2586, version=3), version=1)
 
     out_tpl = bytearray(dec_base[:0x1F])
@@ -922,31 +905,32 @@ def test_virgin_template_2587_siblings_hidden_tracks_top_level_and_guards(tmp_pa
         e for e in old_idx.entries
         if e.path and e.path[0].tag not in omit_tags and e.path[0].tag != 0x2587
     ]
-    # Add 0x2587 + post-0x258A sibling 0x2586->0x2056 entries!
     virgin_entries.append(PtxIndexEntry([PtxIndexPathStep(0x2587, -1)], [PtxIndexOccurrence(1, (o2587,))]))
     virgin_entries.append(PtxIndexEntry(
         [PtxIndexPathStep(0x2587, -1), PtxIndexPathStep(0x2551, o2587), PtxIndexPathStep(0x2586, o2551), PtxIndexPathStep(0x2056, o2586)],
         [PtxIndexOccurrence(1, (o2056,))],
     ))
-    # Recompute static offsets via apply_rebuilt_index_0002
-    o0002 = len(out_tpl)
-    struct.pack_into("<I", out_tpl, 0x1B, o0002)
+    struct.pack_into("<I", out_tpl, 0x1B, len(out_tpl))
     out_tpl.extend(serialize_index_0002(PtxIndex0002(version=2, entries=virgin_entries)))
-    # Fix shifted pre-existing entries once so virgin_ptxt is valid before writing
     virgin_dec = bytearray(out_tpl)
     rebuilt_v = rebuild_index_0002(PtxIndex0002(version=2, entries=virgin_entries), dec_base, bytes(virgin_dec))
-    # Restore exact 0x2587 sibling offsets (since dec_base had smaller 0x2587)
     rebuilt_v.entries[-2] = PtxIndexEntry([PtxIndexPathStep(0x2587, -1)], [PtxIndexOccurrence(1, (o2587,))])
     rebuilt_v.entries[-1] = PtxIndexEntry(
         [PtxIndexPathStep(0x2587, -1), PtxIndexPathStep(0x2551, o2587), PtxIndexPathStep(0x2586, o2551), PtxIndexPathStep(0x2056, o2586)],
         [PtxIndexOccurrence(1, (o2056,))],
     )
-    from sessionpreplib.ptx.writer_primitives import replace_index_0002_chunk
     replace_index_0002_chunk(virgin_dec, rebuilt_v)
     assert validate_index_0002(bytes(virgin_dec)) is True
-
     virgin_ptxt = tmp_path / "Virgin.ptxt"
     virgin_ptxt.write_bytes(encrypt_ptx(bytes(virgin_dec), delta))
+    return virgin_ptxt, dec_base, delta, top
+
+
+def test_virgin_template_synthesis_2587_sibling_shifts_and_top_level_tracks(tmp_path: Path):
+    """Virgin template synthesis preserves 0x2587 sibling shifts, canonical chunk order, and index idempotency."""
+    from sessionpreplib.ptx import normalize_ptx_uuid16
+
+    virgin_ptxt, dec_base, _delta, _top = _build_virgin_template_with_2587_sibling(tmp_path)
     wav = _write_wav(tmp_path / "Lead.wav", 48000, 1, frames=4800)
     proj_root = tmp_path / "out"
     proj_root.mkdir()
@@ -957,14 +941,9 @@ def test_virgin_template_2587_siblings_hidden_tracks_top_level_and_guards(tmp_pa
     )
     kik_trk = PtxSession.from_file(virgin_ptxt).track_by_name("KIK")
     assert kik_trk is not None
-    # Create: 1 foldered track (using braced UUID!), 1 top-level track with start_sample=480, 1 empty Audio track, + clip gain!
     res = write_offline_ptx_session(OfflinePtxWriteRequest(
-        ptxt_path=virgin_ptxt,
-        output_ptx_path=staged.ptx_path,
-        session_dir=staged.session_dir,
-        sample_rate=48000,
-        bit_depth=24,
-        audio_files=(af,),
+        ptxt_path=virgin_ptxt, output_ptx_path=staged.ptx_path, session_dir=staged.session_dir,
+        sample_rate=48000, bit_depth=24, audio_files=(af,),
         tracks=(
             OfflineAudioTrackRequest("FolderLead", 1, kik_trk.uuid_braced, "KIK", 0, 4800, "Lead"),
             OfflineAudioTrackRequest("TopLevel", 1, None, None, 0, 4800, "LeadTop", start_sample=480),
@@ -973,7 +952,7 @@ def test_virgin_template_2587_siblings_hidden_tracks_top_level_and_guards(tmp_pa
         clip_gains_db={"FolderLead": -2.5},
     ))
     dec_out, _ = decrypt_ptx(res.ptx_path.read_bytes())
-    assert validate_index_0002(dec_out) is True  # proves 0x2587 sibling 0x2586->0x2056 shifted accurately AND synthesized chunks indexed!
+    assert validate_index_0002(dec_out) is True
     sess_out = PtxSession.from_file(res.ptx_path)
     assert [t.name for t in sess_out.tracks] == ["KIK", "FolderLead", "KIK-VCA", "VOX", "VOX-VCA", "TopLevel", "EmptyAudio"]
     assert sess_out.track_by_name("TopLevel").parent_folder_name == ""
@@ -981,50 +960,54 @@ def test_virgin_template_2587_siblings_hidden_tracks_top_level_and_guards(tmp_pa
     assert sess_out.track_by_name("EmptyAudio").clips == []
     out_tags = [c.tag for c in iter_top_chunks(dec_out, strict=True)]
     assert 0x0F3D in out_tags and 0x2637 in out_tags and 0x262A in out_tags
-    # Canonical ordering: 0x2637 and 0x262A must appear BEFORE 0x1054, 0x1015, 0x210C, 0x2107, 0x2624
     assert out_tags.index(0x2637) < out_tags.index(0x1054)
     assert out_tags.index(0x262A) < out_tags.index(0x1054)
     assert out_tags.index(0x210C) < out_tags.index(0x2107)
 
-    # Idempotency: rebuild_index_0002(idx, dec, dec) must NOT fabricate entries for unindexed pre-existing chunks
     raw_idx_base = parse_index_0002(dec_base)
     assert raw_idx_base is not None
-    stripped_entries = [e for e in raw_idx_base.entries if not (e.path and e.path[0].tag == 0x210C)]
-    stripped_idx = PtxIndex0002(version=raw_idx_base.version, entries=stripped_entries)
+    stripped_idx = PtxIndex0002(
+        version=raw_idx_base.version,
+        entries=[e for e in raw_idx_base.entries if not (e.path and e.path[0].tag == 0x210C)],
+    )
     idem_idx = rebuild_index_0002(stripped_idx, dec_base, dec_base)
     assert not any(e.path and e.path[0].tag == 0x210C for e in idem_idx.entries)
+    assert len(normalize_ptx_uuid16(kik_trk.uuid_braced)) == 16
 
-    # 2. Hidden track preservation in mutate_2519_tracks (visible_order == 0 stays 0!)
-    u1, u2, u3 = generate_ptx_uuid(), generate_ptx_uuid(), generate_ptx_uuid()
-    r1 = build_track_summary_2519("Vis1", u1, 1, 1)
-    r2 = build_track_summary_2519("Hid2", u2, 1, 0)  # hidden!
-    r3 = build_track_summary_2519("Vis3", u3, 1, 2)
-    e1 = build_track_entry_251a("Vis1", u1, 1, 1)
-    e2 = build_track_entry_251a("Hid2", u2, 1, 0)
-    e3 = build_track_entry_251a("Vis3", u3, 1, 2)
-    c2519_hid = build_zchunk(
-        0x2519,
-        (b"\x00" * 10) + struct.pack("<II", 0, 3) + r1 + r2 + r3 + e1 + e2 + e3 + struct.pack("<I", 3) + e1 + e2 + e3,
-        version=9,
-    )
-    mut_hid = mutate_2519_tracks(c2519_hid, [TrackSlotOp(old_index=0), TrackSlotOp(old_index=1), TrackSlotOp(old_index=2)])
+
+def test_hidden_track_order_mono_bus_mirror_and_writer_validation_guards(tmp_path: Path):
+    """Hidden tracks retain visible_order=0, mono 0x485E emits (2, 2), and invalid write requests raise."""
+    from sessionpreplib.ptx import PtxUnsupportedTemplateError, PtxValidationError
+    from sessionpreplib.ptx.codec import find_subchunks
+    from sessionpreplib.ptx.lowlevel import OutputBusSpec
     from sessionpreplib.ptx.writer_track_mutations import (
+        mutate_2519_tracks,
         parse_2519_sections as _parse_2519_sections,
     )
-    _, rows_h, p1_h, _, _ = _parse_2519_sections(mut_hid)
-    vis_orders = [struct.unpack_from("<H", r, len(r) - 3)[0] for r in rows_h]
-    assert vis_orders == [1, 0, 2]
 
-    # 3. Mono OutputBusSpec resolves cleanly and emits Pro Tools' canonical (2, 2) 0x4856/0x485E mirror
+    u1, u2, u3 = generate_ptx_uuid(), generate_ptx_uuid(), generate_ptx_uuid()
+    r1, r2, r3 = build_track_summary_2519("Vis1", u1, 1, 1), build_track_summary_2519("Hid2", u2, 1, 0), build_track_summary_2519("Vis3", u3, 1, 2)
+    e1, e2, e3 = build_track_entry_251a("Vis1", u1, 1, 1), build_track_entry_251a("Hid2", u2, 1, 0), build_track_entry_251a("Vis3", u3, 1, 2)
+    c2519_hid = build_zchunk(0x2519, (b"\x00" * 10) + struct.pack("<II", 0, 3) + r1 + r2 + r3 + e1 + e2 + e3 + struct.pack("<I", 3) + e1 + e2 + e3, version=9)
+    mut_hid = mutate_2519_tracks(c2519_hid, [TrackSlotOp(old_index=0), TrackSlotOp(old_index=1), TrackSlotOp(old_index=2)])
+    _, rows_h, _, _, _ = _parse_2519_sections(mut_hid)
+    assert [struct.unpack_from("<H", r, len(r) - 3)[0] for r in rows_h] == [1, 0, 2]
+
     mono_strip = build_audio_mixer_strip_261c(
         "MonoOut", generate_ptx_uuid(), 1, OutputBusSpec(4, generate_ptx_uuid(), "Bus 1", channel_count=1),
         track_ordinal_1based=1, id_base=100,
     )
-    from sessionpreplib.ptx.codec import find_subchunks
-    s485e = find_subchunks(mono_strip, 0x485E)[0]
-    assert s485e[9:13] == b"\x02\x00\x02\x00"
+    assert find_subchunks(mono_strip, 0x485E)[0][9:13] == b"\x02\x00\x02\x00"
 
-    # 4. Strict validation guards: non-folder parent, unresolved output_bus_name, empty track_name, link_vca without vca, legacy 0x2519
+    virgin_ptxt, dec_base, delta, top = _build_virgin_template_with_2587_sibling(tmp_path)
+    wav = _write_wav(tmp_path / "Lead.wav", 48000, 1, frames=4800)
+    proj_root = tmp_path / "out"
+    proj_root.mkdir()
+    staged = stage_session_audio_files(proj_root, "GuardRun", [wav], TargetAudioSpec(48000, 24))
+    af = AudioFileWriteSpec(
+        staged.staged_files[0].filename, 48000, 1, 24, 4800,
+        staged.staged_files[0].file_id8, staged.staged_files[0].smpte_umid32, staged.staged_files[0].filetime_u64,
+    )
     vca_trk = PtxSession.from_file(virgin_ptxt).track_by_name("KIK-VCA")
     assert vca_trk is not None
     with pytest.raises(PtxValidationError, match="non-folder"):
@@ -1045,7 +1028,7 @@ def test_virgin_template_2587_siblings_hidden_tracks_top_level_and_guards(tmp_pa
             sample_rate=48000, bit_depth=24, audio_files=(), tracks=(),
             group_requests=(OfflineGroupRequest("G", "link_vca", (), vca_track=None),),
         ))
-    # Legacy 0x2519 v7 and missing 0x1028 rejected cleanly with PtxUnsupportedTemplateError
+
     legacy_dec = bytearray(dec_base)
     c2519_ch = next(c for c in top if c.tag == 0x2519)
     struct.pack_into("<H", legacy_dec, c2519_ch.offset + 1, 7)
@@ -1079,11 +1062,32 @@ def test_virgin_template_2587_siblings_hidden_tracks_top_level_and_guards(tmp_pa
             tracks=(OfflineAudioTrackRequest("BadColor", 1, None, None, None, color_index=70000),),
         ))
 
-    # 5. _verify_written_buffer ignores pre-existing baseline warnings but fails on newly introduced parser warnings
-    from sessionpreplib.ptx import PtxCorruptFileError
-    from sessionpreplib.ptx import writer as writer_mod
+
+def test_verify_written_buffer_baseline_warnings_and_corrupt_0002(tmp_path: Path, monkeypatch):
+    """_verify_written_buffer ignores baseline warnings, fails on new warnings, and rejects corrupt 0x0002."""
+    from sessionpreplib.ptx import PtxCorruptFileError, writer as writer_mod
     from sessionpreplib.ptx._document import PtxBuffer
     from sessionpreplib.ptx.writer import _verify_written_buffer
+
+    virgin_ptxt, _dec_base, _delta, _top = _build_virgin_template_with_2587_sibling(tmp_path)
+    wav = _write_wav(tmp_path / "Lead.wav", 48000, 1, frames=4800)
+    proj_root = tmp_path / "out"
+    proj_root.mkdir()
+    staged = stage_session_audio_files(proj_root, "VerifyRun", [wav], TargetAudioSpec(48000, 24))
+    af = AudioFileWriteSpec(
+        staged.staged_files[0].filename, 48000, 1, 24, 4800,
+        staged.staged_files[0].file_id8, staged.staged_files[0].smpte_umid32, staged.staged_files[0].filetime_u64,
+    )
+    kik_trk = PtxSession.from_file(virgin_ptxt).track_by_name("KIK")
+    assert kik_trk is not None
+    res = write_offline_ptx_session(OfflinePtxWriteRequest(
+        ptxt_path=virgin_ptxt, output_ptx_path=staged.ptx_path, session_dir=staged.session_dir,
+        sample_rate=48000, bit_depth=24, audio_files=(af,),
+        tracks=(
+            OfflineAudioTrackRequest("FolderLead", 1, kik_trk.uuid_braced, "KIK", 0, 4800, "Lead"),
+            OfflineAudioTrackRequest("TopLevel", 1, None, None, 0, 4800, "LeadTop", start_sample=480),
+        ),
+    ))
     sess_ok = PtxSession.from_file(res.ptx_path)
     raw_ok = res.ptx_path.read_bytes()
     dec_ok, delta_ok = decrypt_ptx(raw_ok)
@@ -1111,7 +1115,6 @@ def test_virgin_template_2587_siblings_hidden_tracks_top_level_and_guards(tmp_pa
         )
     monkeypatch.setattr(writer_mod, "PtxSession", orig_session_cls)
 
-    # Corrupting 0x0002 raises PtxCorruptFileError
     bad_idx_dec = bytearray(dec_ok)
     struct.pack_into("<I", bad_idx_dec, 0x1B, 0x1F)
     with pytest.raises(PtxCorruptFileError, match="0x0002"):
@@ -1120,7 +1123,6 @@ def test_virgin_template_2587_siblings_hidden_tracks_top_level_and_guards(tmp_pa
             expected_track_count=len(sess_ok.tracks), created_names=[],
             expected_audio_file_count=1, expected_clip_count=2, expected_playlist_count=len(sess_ok.playlists),
         )
-    assert len(normalize_ptx_uuid16(kik_trk.uuid_braced)) == 16
 
 
 def test_output_bus_260e_root_and_mono_subpath_resolution():

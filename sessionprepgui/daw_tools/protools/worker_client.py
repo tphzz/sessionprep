@@ -324,9 +324,9 @@ class ProToolsWorkerClient(QObject):
                     "Check the SessionPrep installation, then click Connect to try again.",
                 ),
             )
-        elif self._process.state() == QProcess.Running:
+        elif self._process.state() == QProcess.ProcessState.Running:
             self._send_pending(request_id)
-        elif self._process.state() == QProcess.NotRunning:
+        elif self._process.state() == QProcess.ProcessState.NotRunning:
             log.error(
                 "Pro Tools worker request failed: process is not running; "
                 "stderr_summary=%s",
@@ -363,13 +363,13 @@ class ProToolsWorkerClient(QObject):
             return
 
         state = process.state()
-        if state == QProcess.NotRunning:
+        if state == QProcess.ProcessState.NotRunning:
             self._process = None
             self._connected = False
             process.deleteLater()
             return
 
-        if state == QProcess.Running:
+        if state == QProcess.ProcessState.Running:
             self._send_shutdown_request(process)
 
         QTimer.singleShot(
@@ -425,7 +425,7 @@ class ProToolsWorkerClient(QObject):
         process.closeWriteChannel()
 
     def _terminate_process_if_current(self, process: QProcess):
-        if self._process is not process or process.state() == QProcess.NotRunning:
+        if self._process is not process or process.state() == QProcess.ProcessState.NotRunning:
             return
         log.debug(
             "Terminating Pro Tools worker after graceful shutdown timeout: "
@@ -435,7 +435,7 @@ class ProToolsWorkerClient(QObject):
         process.terminate()
 
     def _kill_process_if_current(self, process: QProcess):
-        if self._process is not process or process.state() == QProcess.NotRunning:
+        if self._process is not process or process.state() == QProcess.ProcessState.NotRunning:
             return
         log.warning(
             "Killing Pro Tools worker after terminate timeout: state=%s",

@@ -125,8 +125,8 @@ class _NumericItem(QTableWidgetItem):
     """Table item that sorts by numeric value stored in UserRole."""
 
     def __lt__(self, other):
-        left = self.data(Qt.UserRole)
-        right = other.data(Qt.UserRole)
+        left = self.data(Qt.ItemDataRole.UserRole)
+        right = other.data(Qt.ItemDataRole.UserRole)
         if isinstance(left, int) and isinstance(right, int):
             return left < right
         return super().__lt__(other)
@@ -215,7 +215,7 @@ class TrackHeightTool(QWidget):
         self._combos: dict[str, QComboBox] = {}
         self._preview_tracks: list[dict[str, Any]] = []
         self._sort_column = COL_TYPE
-        self._sort_order = Qt.AscendingOrder
+        self._sort_order = Qt.SortOrder.AscendingOrder
         self._init_ui()
         self._load_from_config()
 
@@ -240,7 +240,7 @@ class TrackHeightTool(QWidget):
         self._status.setStyleSheet("color: #888; font-size: 8pt;")
         self._status.hide()
         layout.addWidget(self._status)
-        self._bottom_stretch = QSpacerItem(0, 0, QSizePolicy.Minimum, QSizePolicy.Fixed)
+        self._bottom_stretch = QSpacerItem(0, 0, QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
         layout.addItem(self._bottom_stretch)
         self._update_mode_visibility()
         self._update_dirty_state()
@@ -306,28 +306,28 @@ class TrackHeightTool(QWidget):
         )
         self._table.verticalHeader().setVisible(False)
         self._table.setAlternatingRowColors(True)
-        self._table.setSelectionMode(QAbstractItemView.NoSelection)
+        self._table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
         header = self._table.horizontalHeader()
         header.setSectionsClickable(True)
         header.setSortIndicatorShown(True)
         header.sectionClicked.connect(self._on_header_clicked)
-        header.setSectionResizeMode(COL_TYPE, QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(COL_MATCHED, QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(COL_CURRENT, QHeaderView.Stretch)
-        header.setSectionResizeMode(COL_PRESET, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(COL_TYPE, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(COL_MATCHED, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(COL_CURRENT, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(COL_PRESET, QHeaderView.ResizeMode.ResizeToContents)
         layout.addWidget(self._table, 1)
 
         for row, (track_type, label) in enumerate(TRACK_TYPES):
             type_item = QTableWidgetItem(label)
-            type_item.setData(Qt.UserRole, track_type)
-            type_item.setFlags(type_item.flags() & ~Qt.ItemIsEditable)
+            type_item.setData(Qt.ItemDataRole.UserRole, track_type)
+            type_item.setFlags(type_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
             self._table.setItem(row, COL_TYPE, type_item)
             count_item = _NumericItem("0")
-            count_item.setData(Qt.UserRole, 0)
-            count_item.setFlags(count_item.flags() & ~Qt.ItemIsEditable)
+            count_item.setData(Qt.ItemDataRole.UserRole, 0)
+            count_item.setFlags(count_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
             self._table.setItem(row, COL_MATCHED, count_item)
             current_item = QTableWidgetItem("")
-            current_item.setFlags(current_item.flags() & ~Qt.ItemIsEditable)
+            current_item.setFlags(current_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
             self._table.setItem(row, COL_CURRENT, current_item)
             combo = QComboBox()
             for value, text in HEIGHT_CHOICES:
@@ -338,7 +338,7 @@ class TrackHeightTool(QWidget):
             self._combos[track_type] = combo
             self._table.setCellWidget(row, COL_PRESET, combo)
 
-        self._sort_table(COL_TYPE, Qt.AscendingOrder)
+        self._sort_table(COL_TYPE, Qt.SortOrder.AscendingOrder)
 
     def preferred_expanded_height_for_width(self, width: int) -> int:
         """Return the height needed to show the controls and table comfortably."""
@@ -557,7 +557,7 @@ class TrackHeightTool(QWidget):
                 0,
                 0 if not is_all else 1,
                 QSizePolicy.Minimum,
-                QSizePolicy.Fixed if not is_all else QSizePolicy.Expanding,
+                QSizePolicy.Policy.Fixed if not is_all else QSizePolicy.Policy.Expanding,
             )
             widget_layout = self.layout()
             if widget_layout is not None:
@@ -571,12 +571,12 @@ class TrackHeightTool(QWidget):
             return
         if column == self._sort_column:
             order = (
-                Qt.DescendingOrder
-                if self._sort_order == Qt.AscendingOrder
-                else Qt.AscendingOrder
+                Qt.SortOrder.DescendingOrder
+                if self._sort_order == Qt.SortOrder.AscendingOrder
+                else Qt.SortOrder.AscendingOrder
             )
         else:
-            order = Qt.AscendingOrder
+            order = Qt.SortOrder.AscendingOrder
         self._sort_table(column, order)
 
     def _sort_table(self, column: int, order: Qt.SortOrder):
@@ -659,17 +659,20 @@ class TrackHeightTool(QWidget):
 
         for row in range(self._table.rowCount()):
             item = self._table.item(row, COL_TYPE)
-            track_type = item.data(Qt.UserRole)
-            count = counts.get(track_type, 0)
             count_item = self._table.item(row, COL_MATCHED)
+            current_item = self._table.item(row, COL_CURRENT)
+            if item is None or count_item is None or current_item is None:
+                continue
+            track_type = item.data(Qt.ItemDataRole.UserRole)
+            count = counts.get(track_type, 0)
             count_item.setText(str(count))
-            count_item.setData(Qt.UserRole, count)
+            count_item.setData(Qt.ItemDataRole.UserRole, count)
             heights = current.get(track_type, Counter())
             text = ", ".join(
                 f"{height.replace('THeight_', '')}: {count}"
                 for height, count in sorted(heights.items())
             )
-            self._table.item(row, COL_CURRENT).setText(text)
+            current_item.setText(text)
 
         self._sort_table(self._sort_column, self._sort_order)
         self._set_success_status(
@@ -705,12 +708,12 @@ class TrackHeightTool(QWidget):
                 self._apply_btn.setEnabled(True)
                 self._set_warning_status("No height selected")
                 return
-            track_ids = [track.get("id") for track in scoped if track.get("id")]
+            track_ids = [str(tid) for track in scoped if (tid := track.get("id"))]
             if not track_ids:
                 self._apply_btn.setEnabled(True)
                 self._set_warning_status("No matching tracks in scope")
                 return
-            self._request_height_changes({all_height: track_ids})
+            self._request_height_changes({str(all_height): track_ids})
             return
 
         heights = preset.get("heights", {})
@@ -729,6 +732,8 @@ class TrackHeightTool(QWidget):
         self._request_height_changes(by_height)
 
     def _request_height_changes(self, by_height: dict[str, list[str]]):
+        if self._client is None:
+            return
         pending = len(by_height)
         changed = sum(len(track_ids) for track_ids in by_height.values())
         failures: list[str] = []

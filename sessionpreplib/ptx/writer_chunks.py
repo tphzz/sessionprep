@@ -388,35 +388,44 @@ def _patch_grid_relative_chunks(
                 applied.add("grid_relative")
 
 
+@dataclass(frozen=True, slots=True)
+class _UiStateArgs:
+    main_counter_format: str | None
+    sub_counter_format: str | None
+    edit_mode: str | None
+    grid_relative: bool | None
+    edit_tool: str | None
+    smart_tool_enabled: bool | None
+    pre_roll_samples: int | None
+    post_roll_samples: int | None
+    timeline_in_sample: int | None
+    timeline_out_sample: int | None
+
+
 def _validate_ui_state_args(
-    main_counter_format: str | None,
-    sub_counter_format: str | None,
-    edit_mode: str | None,
-    grid_relative: bool | None,
-    edit_tool: str | None,
-    smart_tool_enabled: bool | None,
-    pre_roll_samples: int | None,
-    post_roll_samples: int | None,
-    timeline_in_sample: int | None,
-    timeline_out_sample: int | None,
+    spec: _UiStateArgs,
 ) -> tuple[int | None, int | None, int | None, bool | None, int | None, bool | None]:
-    mc_code = _COUNTER_FMT_TO_CODE.get(main_counter_format.strip().lower()) if main_counter_format is not None else None
-    if main_counter_format is not None and mc_code is None:
-        raise PtxValidationError(f"Unsupported main_counter_format: {main_counter_format!r}")
-    sc_code = _COUNTER_FMT_TO_CODE.get(sub_counter_format.strip().lower()) if sub_counter_format is not None else None
-    if sub_counter_format is not None and sc_code is None:
-        raise PtxValidationError(f"Unsupported sub_counter_format: {sub_counter_format!r}")
-    em_code, grid_rel = _resolve_edit_mode_and_grid(edit_mode, grid_relative)
-    tool_code, smart_flag = _resolve_edit_tool_and_smart(edit_tool, smart_tool_enabled)
+    mc_code = _COUNTER_FMT_TO_CODE.get(spec.main_counter_format.strip().lower()) if spec.main_counter_format is not None else None
+    if spec.main_counter_format is not None and mc_code is None:
+        raise PtxValidationError(f"Unsupported main_counter_format: {spec.main_counter_format!r}")
+    sc_code = _COUNTER_FMT_TO_CODE.get(spec.sub_counter_format.strip().lower()) if spec.sub_counter_format is not None else None
+    if spec.sub_counter_format is not None and sc_code is None:
+        raise PtxValidationError(f"Unsupported sub_counter_format: {spec.sub_counter_format!r}")
+    em_code, grid_rel = _resolve_edit_mode_and_grid(spec.edit_mode, spec.grid_relative)
+    tool_code, smart_flag = _resolve_edit_tool_and_smart(spec.edit_tool, spec.smart_tool_enabled)
     for lbl, val in (
-        ("pre_roll_samples", pre_roll_samples),
-        ("post_roll_samples", post_roll_samples),
-        ("timeline_in_sample", timeline_in_sample),
-        ("timeline_out_sample", timeline_out_sample),
+        ("pre_roll_samples", spec.pre_roll_samples),
+        ("post_roll_samples", spec.post_roll_samples),
+        ("timeline_in_sample", spec.timeline_in_sample),
+        ("timeline_out_sample", spec.timeline_out_sample),
     ):
         if val is not None and (isinstance(val, bool) or not (0 <= val <= TICK_MASK_56)):
             raise PtxValidationError(f"{lbl} out of 56-bit range: {val!r}")
-    if timeline_in_sample is not None and timeline_out_sample is not None and timeline_out_sample < timeline_in_sample:
+    if (
+        spec.timeline_in_sample is not None
+        and spec.timeline_out_sample is not None
+        and spec.timeline_out_sample < spec.timeline_in_sample
+    ):
         raise PtxValidationError("timeline_out_sample must be >= timeline_in_sample")
     return mc_code, sc_code, em_code, grid_rel, tool_code, smart_flag
 
@@ -548,9 +557,18 @@ def patch_session_ui_state_decrypted(
 ) -> set[str]:
     """Patch counters, edit mode/tool, pre/post roll, and timeline selection in-place, returning applied keys."""
     mc_code, sc_code, em_code, grid_rel, tool_code, smart_flag = _validate_ui_state_args(
-        main_counter_format, sub_counter_format, edit_mode, grid_relative,
-        edit_tool, smart_tool_enabled, pre_roll_samples, post_roll_samples,
-        timeline_in_sample, timeline_out_sample,
+        _UiStateArgs(
+            main_counter_format=main_counter_format,
+            sub_counter_format=sub_counter_format,
+            edit_mode=edit_mode,
+            grid_relative=grid_relative,
+            edit_tool=edit_tool,
+            smart_tool_enabled=smart_tool_enabled,
+            pre_roll_samples=pre_roll_samples,
+            post_roll_samples=post_roll_samples,
+            timeline_in_sample=timeline_in_sample,
+            timeline_out_sample=timeline_out_sample,
+        )
     )
     by_tag = {c.tag: (c.offset, len(c.raw)) for c in iter_top_chunks(bytes(buf), strict=True)}
     work = bytearray(buf)

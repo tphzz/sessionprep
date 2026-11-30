@@ -777,16 +777,15 @@ def test_signal_flow_validation_states_blocked_override_caveat_layout_and_path()
         )
 
 
-def test_signal_flow_dsp_review_regressions():
+def test_signal_flow_baked_gain_avid_trim_precision_and_parallel_parked_aux():
     from sessionpreplib.ptx import patch_slot_a_trim_gains, trace_signal_flow_path
-    from sessionpreplib.ptx.models import SlotATrimInfo
     from sessionpreplib.ptx.plugin_trim import avid_trim_db_to_step, avid_trim_step_to_db
     from tests.unit.test_ptx_plugin_trim import _build_plugin_trim_ptx
 
     _tc_trim, _trk, _wrap, _PtxSend, _PtxRef = _make_trim_session_fixture()
     sr = 48000
 
-    # 1. Prepared (gain-baked) WAVs with distinct baked_gain_db validate with 0.0 dB spread
+    # Prepared (gain-baked) WAVs with distinct baked_gain_db validate with 0.0 dB spread
     prep_tracks = [
         _trk(0, "K1", "Audio", out_bus="KIK"),
         _trk(1, "V1", "Audio", out_bus="VOX"),
@@ -808,7 +807,7 @@ def test_signal_flow_dsp_review_regressions():
     tr_prep = trace_signal_flow_path(g_prep.to_dict(), "K1")
     assert "baked" in tr_prep.equation_text
 
-    # 2. Avid Trim 2-decimal precision survives patch_slot_a_trim_gains without step jump (step 251 = -23.95 dB, step 874 = +2.44 dB)
+    # Avid Trim 2-decimal precision survives patch_slot_a_trim_gains without step jump
     raw_ptx = _build_plugin_trim_ptx()
     ptx_t = PtxSession.from_bytes(raw_ptx)
     avid_trk = next(t for t in ptx_t.tracks if t.slot_a_trim and t.slot_a_trim.plugin_id == "trim")
@@ -819,7 +818,7 @@ def test_signal_flow_dsp_review_regressions():
         got = re_ptx.track_by_name(avid_trk.name).slot_a_trim.gain_db
         assert avid_trim_db_to_step(got) == step
 
-    # 3. Parallel-parked Aux (-144 dB) ahead of active bus on same bus is skipped by path delta & path trace
+    # Parallel-parked Aux (-144 dB) ahead of active bus on same bus is skipped by path delta & path trace
     pa_tracks = [
         _trk(0, "K1", "Audio", out_bus="KIK"),
         _trk(1, "V1", "Audio", out_bus="VOX"),
@@ -843,7 +842,14 @@ def test_signal_flow_dsp_review_regressions():
     assert g_pa.balance_validation["max_balance_spread_db"] <= 0.1
     assert "MIX1" in trace_signal_flow_path(g_pa.to_dict(), "K1").path_nodes
 
-    # 4. Parked leaf (-144 dB) does NOT block convergence; leaf into muted folder excluded from spread; VCA near floor safe
+
+def test_signal_flow_convergence_excludes_parked_muted_and_guards_vca_floor():
+    from sessionpreplib.ptx.models import PtxGroup
+
+    _tc_trim, _trk, _wrap, _PtxSend, _PtxRef = _make_trim_session_fixture()
+    sr = 48000
+    hot = _sustained_tone(sr, 0.3, 10.0 ** (-6.0 / 20.0), freq=100.0)
+
     conv_tracks = [
         _trk(0, "K1", "Audio", out_bus="KIK"),
         _trk(1, "K2", "Audio", out_bus="KIK"),
@@ -856,7 +862,6 @@ def test_signal_flow_dsp_review_regressions():
         _trk(8, "MIX1", "Aux", in_bus="MIX1", out_bus="Out 1-2", trim=_tc_trim()),
     ]
     conv_tracks[6].is_muted = True
-    hot = _sustained_tone(sr, 0.3, 10.0 ** (-6.0 / 20.0), freq=100.0)
     conv_leaves = {
         "K1": LeafAudioInput(hot, sr, 0.0, 0.0),
         "K2": LeafAudioInput(hot, sr, 0.0, 0.0),
@@ -871,27 +876,7 @@ def test_signal_flow_dsp_review_regressions():
     assert "DEAD_L" not in g_c.balance_validation["track_path_deltas"]
     assert "PARK" not in g_c.balance_validation["track_path_deltas"]
 
-    # 5. Lower-floor clamp keeps active bus above -140 dB (never silences to -144 dB -inf mute) and preserves net_gain_delta_db=0
-    low_tracks = [
-        _trk(0, "K1", "Audio", out_bus="cLOW"),
-        _trk(1, "V1", "Audio", out_bus="MIX1"),
-        _trk(2, "cLOW", "Aux", in_bus="cLOW", out_bus="MIX1", vol=-135.0, trim=_tc_trim()),
-        _trk(3, "MIX1", "Aux", in_bus="MIX1", out_bus="Out 1-2", trim=_tc_trim()),
-    ]
-    low_leaves = {
-        "K1": LeafAudioInput(_sustained_tone(sr, 0.3, 10.0 ** (-32.0 / 20.0), freq=100.0), sr, 0.0, 0.0),
-        "V1": LeafAudioInput(_sustained_tone(sr, 0.3, 10.0 ** (-20.0 / 20.0), freq=440.0), sr, 0.0, 0.0),
-    }
-    g_low = build_annotated_signal_flow(
-        _wrap(low_tracks), low_leaves, {"target_peak": -6.0, "target_rms": -18.0},
-        stage_bus_faders=True, attenuate_only=True,
-    )
-    assert g_low.nodes["cLOW"].recommended_fader_db == pytest.approx(-136.0, abs=0.05)
-    assert g_low.nodes["cLOW"].recommended_trim_db == pytest.approx(1.0, abs=0.05)
-    assert abs(g_low.nodes["cLOW"].net_gain_delta_db) <= 0.05
-
-    # 5b. Active leaf with negative VCA offset near floor is never pushed into silence by convergence
-    from sessionpreplib.ptx.models import PtxGroup
+    # Active leaf with negative VCA offset near floor is never pushed into silence by convergence
     vca_tracks = [
         _trk(0, "K1", "Audio", out_bus="KIK"),
         _trk(1, "K2", "Audio", out_bus="KIK"),
@@ -920,7 +905,35 @@ def test_signal_flow_dsp_review_regressions():
     assert g_vca.nodes["V1"].post_fader_peak_db is not None
     assert g_vca.nodes["V1"].recommended_fader_db + g_vca.nodes["V1"].vca_offset_db > -140.0
 
-    # 6. Terminal bus with active template Trim -4.0 dB never boosts to 0.0 dB under attenuate_only=True
+
+def test_signal_flow_floor_clamp_terminal_attenuate_override_masking_and_equation():
+    from sessionpreplib.ptx import trace_signal_flow_path
+    from sessionpreplib.ptx.models import SlotATrimInfo
+
+    _tc_trim, _trk, _wrap, _PtxSend, _PtxRef = _make_trim_session_fixture()
+    sr = 48000
+    hot = _sustained_tone(sr, 0.3, 10.0 ** (-6.0 / 20.0), freq=100.0)
+
+    # Lower-floor clamp keeps active bus above -140 dB and preserves net_gain_delta_db=0
+    low_tracks = [
+        _trk(0, "K1", "Audio", out_bus="cLOW"),
+        _trk(1, "V1", "Audio", out_bus="MIX1"),
+        _trk(2, "cLOW", "Aux", in_bus="cLOW", out_bus="MIX1", vol=-135.0, trim=_tc_trim()),
+        _trk(3, "MIX1", "Aux", in_bus="MIX1", out_bus="Out 1-2", trim=_tc_trim()),
+    ]
+    low_leaves = {
+        "K1": LeafAudioInput(_sustained_tone(sr, 0.3, 10.0 ** (-32.0 / 20.0), freq=100.0), sr, 0.0, 0.0),
+        "V1": LeafAudioInput(_sustained_tone(sr, 0.3, 10.0 ** (-20.0 / 20.0), freq=440.0), sr, 0.0, 0.0),
+    }
+    g_low = build_annotated_signal_flow(
+        _wrap(low_tracks), low_leaves, {"target_peak": -6.0, "target_rms": -18.0},
+        stage_bus_faders=True, attenuate_only=True,
+    )
+    assert g_low.nodes["cLOW"].recommended_fader_db == pytest.approx(-136.0, abs=0.05)
+    assert g_low.nodes["cLOW"].recommended_trim_db == pytest.approx(1.0, abs=0.05)
+    assert abs(g_low.nodes["cLOW"].net_gain_delta_db) <= 0.05
+
+    # Terminal bus with active template Trim -4.0 dB never boosts under attenuate_only=True
     term_tracks = [
         _trk(0, "K1", "Audio", out_bus="MIX1"),
         _trk(1, "V1", "Audio", out_bus="MIX1"),
@@ -937,7 +950,7 @@ def test_signal_flow_dsp_review_regressions():
     assert g_term.nodes["MIX1"].recommended_trim_db <= -4.0
     assert g_term.nodes["MIX1"].net_gain_delta_db <= 0.0
 
-    # 7. Override on Bus A does NOT mask genuinely clamped Bus B (converged must stay False)
+    # Override on Bus A does NOT mask genuinely clamped Bus B
     mask_tracks = [
         _trk(0, "K1", "Audio", out_bus="cKIK"),
         _trk(1, "K2", "Audio", out_bus="cKIK"),
@@ -959,7 +972,7 @@ def test_signal_flow_dsp_review_regressions():
     assert g_mask.balance_validation["converged"] is False
     assert "cKIK" in g_mask.balance_validation["clamped_busses"]
 
-    # 8. Path equation formats +0.0 explicitly when chained after trim (never "-2.50.0")
+    # Path equation formats +0.0 explicitly when chained after trim (never "-2.50.0")
     eq_graph = {
         "nodes": {
             "K1": {"track_type": "Audio", "clip_gain_db": -6.0, "recommended_fader_db": 0.0, "pre_fader_peak_db": -6.0, "post_fader_peak_db": -6.0},

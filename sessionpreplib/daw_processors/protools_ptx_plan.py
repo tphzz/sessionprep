@@ -151,34 +151,62 @@ def _strip_known_audio_ext(name: str) -> str:
     return name
 
 
+@dataclass(frozen=True, slots=True)
+class _TrackPlanOptions:
+    auto_route: bool
+    gain_mode: str
+    strip_scope: str = STRIP_SCOPE_GROUP_OPT_IN
+    strip_params: StripSilenceParams | None = None
+    strip_overrides: Mapping[str, Any] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _SignalFlowPlanOptions:
+    gain_mode: str
+    stage_bus_faders: bool
+    pan_law_db: float
+    bus_fader_overrides: Mapping[str, float] | None
+    preferred_trim_plugin: str
+    allow_donorless_synthesis: bool
+    aax_availability: AaxTrimAvailability | None
+    strict_slot_a: bool
+    allow_missing_donor: bool
+    progress_cb: Callable[[int, int, str], None] | None
+    cancel_cb: Callable[[], bool] | None
+
+
+@dataclass(slots=True)
+class _TrackPlanState:
+    ptx: PtxSession
+    session: SessionContext
+    auto_route: bool
+    used_names: set[str]
+    warnings: list[str]
+
+
 def _build_planned_track(
-    ptx: PtxSession,
-    session: SessionContext,
-    eid: str,
+    state: _TrackPlanState,
     entry: Any,
     track: TrackContext,
     folder_trk: PtxTrack,
     staging: ProToolsTrackStaging,
-    used_names: set[str],
-    *,
-    auto_route: bool,
-    warnings: list[str],
     strip_decision: ResolvedTrackStrip | None = None,
 ) -> PlannedAudioTrack:
-    raw_bus = resolve_ancestor_routing_bus(ptx, folder_trk) if auto_route else None
+    ptx = state.ptx
+    raw_bus = resolve_ancestor_routing_bus(ptx, folder_trk) if state.auto_route else None
     sp = ptx.signal_path_by_name(raw_bus) if raw_bus else None
     target_bus = raw_bus if (raw_bus and sp is not None and sp.uuid_hex) else None
-    if auto_route and raw_bus and target_bus is None:
-        warnings.append(
+    if state.auto_route and raw_bus and target_bus is None:
+        state.warnings.append(
             f"Folder {folder_trk.name!r} input {raw_bus!r} is not an internal Pro Tools bus; {entry.daw_track_name!r} left unrouted."
         )
-    elif auto_route and not raw_bus:
-        warnings.append(
+    elif state.auto_route and not raw_bus:
+        state.warnings.append(
             f"Folder {folder_trk.name!r} has no ancestor Routing Folder bus; {entry.daw_track_name!r} left unrouted."
         )
     raw_name = (entry.daw_track_name or "").strip() or (track.filename or "").strip() or "Track"
     base_name = _strip_known_audio_ext(raw_name)
-    tname = unique_virtual_name(base_name, used_names)
+    tname = unique_virtual_name(base_name, state.used_names)
     fmt = "Stereo" if track.channels >= 2 else "Mono"
     main_out = PtxSignalPathRef(target_bus, "bus", sp.uuid_hex) if (target_bus and sp is not None) else None
     group_label = entry.group or track.group or ""
@@ -190,11 +218,11 @@ def _build_planned_track(
         )
     )
     return PlannedAudioTrack(
-        entry_id=eid, track_name=tname, channels=track.channels, track_format=fmt,
+        entry_id=entry.entry_id, track_name=tname, channels=track.channels, track_format=fmt,
         parent_folder_name=folder_trk.name, parent_folder_uuid=folder_trk.uuid_braced,
         output_bus_name=target_bus, output_bus_uuid_hex=sp.uuid_hex if (target_bus and sp is not None) else "",
         source_filepath=staging.filepath, staging=staging,
-        color_index=_resolve_group_color_index(group_label, session),
+        color_index=_resolve_group_color_index(group_label, state.session),
         group_label=group_label,
         strip_decision=strip_decision,
     )
@@ -206,27 +234,21 @@ def _plan_audio_tracks(
     assignments: Mapping[str, str],
     folders: list[dict[str, Any]],
     track_order: Mapping[str, list[str]] | None,
-    *,
-    auto_route: bool,
-    gain_mode: str,
-    strip_scope: str = STRIP_SCOPE_GROUP_OPT_IN,
-    strip_params: StripSilenceParams | None = None,
-    strip_overrides: Mapping[str, Any] | None = None,
+    options: _TrackPlanOptions,
 ) -> _PlannedTracksBundle:
     if session.config.get("_use_processed") is True and session.prepare_state != "ready":
         raise ValueError("Prepared audio is out of date. Run Prepare again (or uncheck Use Processed).")
     manifest_map = {e.entry_id: e for e in session.transfer_manifest}
     out_map = {t.filename: t for t in session.output_tracks}
     folder_lookup = {str(f.get("id", "")): f for f in folders}
-    used_names = {t.name.lower() for t in ptx.tracks}
-    base_strip = (strip_params or StripSilenceParams()).validated()
+    state = _TrackPlanState(ptx, session, options.auto_route, {t.name.lower() for t in ptx.tracks}, [])
+    base_strip = (options.strip_params or StripSilenceParams()).validated()
 
     planned: list[PlannedAudioTrack] = []
     leaf_entries: dict[str, tuple[TrackContext, ProToolsTrackStaging]] = {}
     leaf_gains: dict[str, tuple[float, float, float]] = {}
     chosen_tracks: list[TrackContext] = []
     excluded: dict[str, str] = {}
-    warnings: list[str] = []
 
     for eid, fid in _ordered_entry_pairs(assignments, track_order):
         entry = manifest_map.get(eid)
@@ -238,30 +260,27 @@ def _plan_audio_tracks(
             or folder_trk is None
             or folder_trk.track_type not in ("RoutingFolder", "BasicFolder")
         ):
-            warnings.append(f"Skipped assignment {eid!r}: missing manifest entry, track, or template folder.")
+            state.warnings.append(f"Skipped assignment {eid!r}: missing manifest entry, track, or template folder.")
             continue
         if track.channels < 1 or track.channels > 2:
             excluded[track.filename] = f"Unsupported channel count {track.channels}"
             continue
         try:
-            staging = resolve_protools_track_staging(session, track, gain_mode=gain_mode)
+            staging = resolve_protools_track_staging(session, track, gain_mode=options.gain_mode)
         except (ValueError, OSError) as exc:
             excluded[track.filename] = str(exc)
             continue
         group_label = entry.group or track.group or ""
         strip_dec = resolve_protools_track_strip(
             session, eid, group_label,
-            scope=strip_scope, base_params=base_strip, strip_overrides=strip_overrides,
+            scope=options.strip_scope, base_params=base_strip, strip_overrides=options.strip_overrides,
         )
-        item = _build_planned_track(
-            ptx, session, eid, entry, track, folder_trk, staging, used_names,
-            auto_route=auto_route, warnings=warnings, strip_decision=strip_dec,
-        )
+        item = _build_planned_track(state, entry, track, folder_trk, staging, strip_dec)
         planned.append(item)
         leaf_entries[item.track_name.lower()] = (track, staging)
         leaf_gains[item.track_name] = (staging.clip_gain_db, staging.fader_db, staging.baked_gain_db)
         chosen_tracks.append(track)
-    return _PlannedTracksBundle(planned, leaf_entries, leaf_gains, chosen_tracks, excluded, warnings)
+    return _PlannedTracksBundle(planned, leaf_entries, leaf_gains, chosen_tracks, excluded, state.warnings)
 
 
 def _collect_fader_targets(
@@ -287,40 +306,27 @@ def _collect_fader_targets(
 def _compute_plan_signal_flow(
     ptx: PtxSession,
     session: SessionContext,
-    leaf_entries: dict[str, tuple[TrackContext, ProToolsTrackStaging]],
-    leaf_gains: dict[str, tuple[float, float, float]],
-    excluded: dict[str, str],
-    *,
-    gain_mode: str,
-    stage_bus_faders: bool,
-    pan_law_db: float,
-    bus_fader_overrides: Mapping[str, float] | None,
-    preferred_trim_plugin: str,
-    allow_donorless_synthesis: bool,
-    aax_availability: AaxTrimAvailability | None,
-    strict_slot_a: bool,
-    allow_missing_donor: bool,
-    progress_cb: Callable[[int, int, str], None] | None,
-    cancel_cb: Callable[[], bool] | None,
+    bundle: _PlannedTracksBundle,
+    opts: _SignalFlowPlanOptions,
 ) -> SignalFlowGraph:
-    sf_cfg = {**session.config, "protools_pan_law_db": pan_law_db}
+    sf_cfg = {**session.config, "protools_pan_law_db": opts.pan_law_db}
     graph = build_annotated_signal_flow(
         ptx, None, sf_cfg,
-        stage_bus_faders=stage_bus_faders,
-        attenuate_only=(gain_mode != GAIN_MODE_CLIP_UNITY),
-        strict_slot_a=strict_slot_a,
-        allow_missing_donor=allow_missing_donor,
-        allow_leaf_convergence=(gain_mode == GAIN_MODE_CLIP_AND_FADER and stage_bus_faders),
-        leaf_loader=lambda name: load_preview_leaf(name, leaf_entries, excluded),
-        leaf_gains=leaf_gains,
-        bus_fader_overrides=bus_fader_overrides,
-        preferred_trim_plugin=preferred_trim_plugin,
-        allow_donorless_synthesis=allow_donorless_synthesis,
-        aax_availability=aax_availability,
-        progress_cb=progress_cb,
-        cancel_cb=cancel_cb,
+        stage_bus_faders=opts.stage_bus_faders,
+        attenuate_only=(opts.gain_mode != GAIN_MODE_CLIP_UNITY),
+        strict_slot_a=opts.strict_slot_a,
+        allow_missing_donor=opts.allow_missing_donor,
+        allow_leaf_convergence=(opts.gain_mode == GAIN_MODE_CLIP_AND_FADER and opts.stage_bus_faders),
+        leaf_loader=lambda name: load_preview_leaf(name, bundle.leaf_entries, bundle.excluded),
+        leaf_gains=bundle.leaf_gains,
+        bus_fader_overrides=opts.bus_fader_overrides,
+        preferred_trim_plugin=opts.preferred_trim_plugin,
+        allow_donorless_synthesis=opts.allow_donorless_synthesis,
+        aax_availability=opts.aax_availability,
+        progress_cb=opts.progress_cb,
+        cancel_cb=opts.cancel_cb,
     )
-    graph.excluded_tracks = dict(excluded)
+    graph.excluded_tracks = dict(bundle.excluded)
     return graph
 
 
@@ -422,12 +428,9 @@ def build_protools_creation_plan(
         trim_warn = None
     bundle = _plan_audio_tracks(
         ptx, session, assignments, folders, track_order,
-        auto_route=auto_route, gain_mode=gain_mode,
-        strip_scope=strip_scope, strip_params=strip_params, strip_overrides=strip_overrides,
+        _TrackPlanOptions(auto_route, gain_mode, strip_scope, strip_params, strip_overrides),
     )
-    warnings = list(bundle.warnings)
-    if trim_warn:
-        warnings.append(trim_warn)
+    warnings = list(bundle.warnings) + ([trim_warn] if trim_warn else [])
     audio_spec = resolve_target_audio_spec(
         bundle.chosen_tracks, template_sample_rate=ptx.info.sample_rate, template_bit_depth=ptx.info.bit_depth,
     )
@@ -436,18 +439,14 @@ def build_protools_creation_plan(
         auto_group_folders=auto_group_folders, link_template_vcas=link_template_vcas,
         group_type=group_type, remove_unused_aux_tracks=remove_unused_aux_tracks,
     )
-    graph = (
-        _compute_plan_signal_flow(
-            ptx, session, bundle.leaf_entries, bundle.leaf_gains, bundle.excluded,
-            gain_mode=gain_mode, stage_bus_faders=stage_bus_faders, pan_law_db=pan_law_db,
-            bus_fader_overrides=bus_fader_overrides, preferred_trim_plugin=resolved_trim,
-            allow_donorless_synthesis=allow_synth, aax_availability=avail,
-            strict_slot_a=True, allow_missing_donor=(trim_warn is not None),
-            progress_cb=progress_cb, cancel_cb=cancel_cb,
-        )
-        if compute_signal_flow and bundle.leaf_entries
-        else None
+    sf_opts = _SignalFlowPlanOptions(
+        gain_mode=gain_mode, stage_bus_faders=stage_bus_faders, pan_law_db=pan_law_db,
+        bus_fader_overrides=bus_fader_overrides, preferred_trim_plugin=resolved_trim,
+        allow_donorless_synthesis=allow_synth, aax_availability=avail,
+        strict_slot_a=True, allow_missing_donor=(trim_warn is not None),
+        progress_cb=progress_cb, cancel_cb=cancel_cb,
     )
+    graph = _compute_plan_signal_flow(ptx, session, bundle, sf_opts) if (compute_signal_flow and bundle.leaf_entries) else None
     faders, trims = _collect_fader_targets(bundle.planned, graph)
     expand_folders = _collect_expand_routing_folders(ptx, cleanup_plan)
     return ProToolsCreationPlan(

@@ -34,7 +34,7 @@ from sessionpreplib.signal_flow import trace_signal_flow_path
 from ..controls import FormActionButton
 from ..icons import icon, icon_path
 from ..prefs.param_form import ConfigResetButton
-from ..theme import COLORS, FILE_COLOR_SUSTAINED, FILE_COLOR_TRANSIENT
+from ..theme import COLORS, FILE_COLOR_RMS_TARGET, FILE_COLOR_PEAK_CAPPED
 from .signal_flow_graph_view import SignalFlowGraphView
 
 _STACK_EMPTY = 0
@@ -390,7 +390,7 @@ def _format_slot_a_cell(
     if node.get("staged") and plug and strat in ("trim_and_fader", "trim_only"):
         trim_db = _safe_float(node.get("recommended_trim_db"))
         tag = "auto" if node.get("slot_a_trim_auto_insert") else _TRIM_SHORT_TAG.get(str(plug), str(plug)[:3])
-        return f"{_format_db(trim_db, signed=True)} ({tag})", FILE_COLOR_TRANSIENT.name(), True
+        return f"{_format_db(trim_db, signed=True)} ({tag})", FILE_COLOR_PEAK_CAPPED.name(), True
     return "\u2014", COLORS["metadata"], False
 
 
@@ -1146,7 +1146,7 @@ class SignalFlowPanel(QWidget):
         net_val = _safe_float(node.get("net_gain_delta_db"))
         base = _format_db(net_val, signed=True)
         if node.get("is_terminal") and abs(net_val) >= 0.05:
-            return f"{base} (T)", FILE_COLOR_TRANSIENT.name(), True
+            return f"{base} (T)", FILE_COLOR_PEAK_CAPPED.name(), True
         if overridden or (staged and not node.get("is_terminal") and abs(net_val) > 0.15):
             return f"{base} \u26a0", COLORS["attention"], True
         if staged:
@@ -1186,7 +1186,7 @@ class SignalFlowPanel(QWidget):
             gov_txt, gov_col, gov_bold = "Error", COLORS["problems"], True
         elif staged and gov in ("Peak", "RMS"):
             gov_txt = str(gov)
-            gov_col = FILE_COLOR_TRANSIENT.name() if gov == "Peak" else FILE_COLOR_SUSTAINED.name()
+            gov_col = FILE_COLOR_PEAK_CAPPED.name() if gov == "Peak" else FILE_COLOR_RMS_TARGET.name()
             gov_bold = True
         else:
             gov_txt, gov_col, gov_bold = "\u2014", COLORS["dim"], False

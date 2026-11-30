@@ -783,11 +783,11 @@ def test_regression_shared_wav_dedup_fade_out_tempo_and_rf64(tmp_path: Path) -> 
 
 
 # ---------------------------------------------------------------------------
-# Four-Review Remediation Regression Suite (P0 / P1 / P2)
+# Hardening, Security, Binary Codec, and API Contract Regressions
 # ---------------------------------------------------------------------------
 
 
-def test_review_51_skeleton_expansion_and_corrupt_ptx_rejection() -> None:
+def test_51_skeleton_expansion_and_corrupt_ptx_rejection() -> None:
     """5.1 <=4KB skeletons keep valid xor_delta when expanded past 4KB; garbage payloads raise."""
     from sessionpreplib.ptx.models import PTX_MAGIC, PtxCorruptFileError
 
@@ -807,7 +807,7 @@ def test_review_51_skeleton_expansion_and_corrupt_ptx_rejection() -> None:
         decrypt_ptx(garbage)
 
 
-def test_review_instrument_0x2621_full_mixer_and_bus_rename() -> None:
+def test_instrument_0x2621_full_mixer_and_bus_rename() -> None:
     """Instrument tracks (0x2621 without 0x261B) support inserts, sends, I/O, delay, auto, and bus rename."""
     b = PtxSessionBuilder(sample_rate=48000)
     syn_out = b.add_bus("SynthOut", format="Stereo")
@@ -840,7 +840,7 @@ def test_review_instrument_0x2621_full_mixer_and_bus_rename() -> None:
     assert len(ins.automation) == 1 and validate_index_0002(sess.decrypted)
 
 
-def test_review_1029_live_dsp_alignment_stock_trim_and_tfx(tmp_path: Path) -> None:
+def test_1029_live_dsp_alignment_stock_trim_and_tfx(tmp_path: Path) -> None:
     """0x1029 live fields align at +96/+100/+108/+136; Stock Trim defaults to 0.0 dB; multi-chunk .tfx count=1."""
     from sessionpreplib.ptx.codec import find_subchunk_spans
     from sessionpreplib.ptx.stock_plugins import build_stock_plugin_1038, lookup_stock_plugin
@@ -918,7 +918,7 @@ def test_review_1029_live_dsp_alignment_stock_trim_and_tfx(tmp_path: Path) -> No
     assert struct.unpack_from("<I", c1038, 9)[0] == 1
 
 
-def test_review_260b_scale_high_fps_pulls_midi_mute_and_multimono() -> None:
+def test_260b_scale_high_fps_pulls_midi_mute_and_multimono() -> None:
     """Verify 0x260B round-trip, high-FPS 50/59.94DF/60/120 start TC, +4% pulls, MIDI mute, and 0x2617 active."""
     from sessionpreplib.ptx import decode_plugin_automation_value
     from sessionpreplib.ptx.codec import format_timecode
@@ -959,7 +959,7 @@ def test_review_260b_scale_high_fps_pulls_midi_mute_and_multimono() -> None:
     assert [decode_plugin_automation_value("EQ3 1-Band", "", pt.value, parameter_name="Master Bypass") for pt in byp_lane.points] == [0.0, 1.0]
 
 
-def test_review_surround_playlist_fade_boundary_compound_and_oom(tmp_path: Path) -> None:
+def test_surround_playlist_fade_boundary_compound_and_oom(tmp_path: Path) -> None:
     """Surround 7.1.4 playlist works; adjacent fade-in untouched on move/delete; compound clips & OOM guarded."""
     wav = _write_test_wav(tmp_path / "Stem.wav", sr=48000, channels=1, frames=48000)
     b = PtxSessionBuilder(sample_rate=48000)
@@ -996,7 +996,7 @@ def test_review_surround_playlist_fade_boundary_compound_and_oom(tmp_path: Path)
     assert len(evs) <= 16
 
 
-def test_review_units_timeline_diagnostics_and_wav_probe(tmp_path: Path) -> None:
+def test_units_timeline_diagnostics_and_wav_probe(tmp_path: Path) -> None:
     """Hardened units, BarBeat markers, WAV fmt-after-data, path-traversal guard, and chunk duplicate diff."""
     from sessionpreplib.ptx import PtxAudioFile, PtxBarBeat, PtxMarker, Ticks
     from sessionpreplib.ptx.wav_probe import probe_wav_header
@@ -1049,7 +1049,7 @@ def test_review_units_timeline_diagnostics_and_wav_probe(tmp_path: Path) -> None
     assert not rep.ok and rep.missing_count == 1
 
 
-def test_review_ergonomic_editor_builder_and_api_polish(tmp_path: Path) -> None:
+def test_ergonomic_editor_builder_and_api_polish(tmp_path: Path) -> None:
     """Tick auto, send preservation, context warning/save_to, split+gain, missing WAV fail-fast, and to_spec."""
     from sessionpreplib.ptx.models import PtxSessionSettings
     from sessionpreplib.ptx.session import PtxSession as CanonicalSession
@@ -1105,7 +1105,7 @@ def test_review_ergonomic_editor_builder_and_api_polish(tmp_path: Path) -> None:
     assert any(c.start_sample == 192000 and c.is_muted for c in s2.track("Kick").clips)
 
 
-def test_review_round2_high_fps_subpaths_to_spec_and_editor_atomicity(tmp_path: Path) -> None:
+def test_high_fps_subpaths_to_spec_and_editor_atomicity(tmp_path: Path) -> None:
     """High-FPS frame scaling, stereo subpath bus rename, to_spec bar/plugin fidelity, post-save warn, atomic rollback."""
     from sessionpreplib.ptx import PtxBuffer
     from sessionpreplib.ptx.patch_session import patch_session_settings_on_buffer
@@ -1165,32 +1165,19 @@ def test_review_round2_high_fps_subpaths_to_spec_and_editor_atomicity(tmp_path: 
     assert probe_audio_header(aiff_path) == (48000, 2, 24, 48000)
 
 
-def test_review_round3_binary_security_atomicity_and_api_regressions(tmp_path: Path) -> None:
-    """Verify all round-3 fresh-review fixes across binary format, security, atomicity, and API ergonomics."""
-    from dataclasses import replace as dc_replace
-
+def test_204d_session_length_powr_dither_and_high_fps_validation() -> None:
+    """0x204D session_length/start_frames, POW-r Dither 8B payload, and high-FPS validation."""
     from sessionpreplib.ptx import (
         BarBeatLike,
-        PtxBuffer,
-        Seconds,
         create_blank_ptx_bytes,
         parse_record_mode_code,
-        patch_rename_bus,
         patch_session_settings,
-        rebuild_directory_0002,
-        verify_directory_0002,
     )
-    from sessionpreplib.ptx._document import splice_nested
     from sessionpreplib.ptx.codec import decrypt_ptx
-    from sessionpreplib.ptx.diagnostics import _is_safe_basename, _is_unc_or_network_path
-    from sessionpreplib.ptx.patch_clip_ops import patch_move_clip_on_buffer
-    from sessionpreplib.ptx.patch_timing import patch_timeline_transport_on_buffer
-    from sessionpreplib.ptx.patch_tracks import patch_track_states_on_buffer
     from sessionpreplib.ptx.stock_plugins import build_stock_plugin_1038, decode_stock_binary_params, lookup_stock_plugin
-    from sessionpreplib.ptx.writer_midi import serialize_midi_clip_2633
+    from sessionpreplib.ptx.writer_chunks import patch_session_timecode_204d_decrypted
     from sessionpreplib.ptx.writer_timing import compute_start_frames_204d, patch_204d_fps_in_buffer
 
-    # 1. 0x204D session_length must NOT overwrite start_timecode; start_frames updates sf2 (DF x4) and start_timecode
     raw_tc = create_blank_ptx_bytes(fps_code=1, start_timecode="01:00:00:00", session_length="24:00:00:00")
     raw_len, _ = patch_session_settings(raw_tc, session_length="12:00:00:00")
     s_len = PtxSession.from_bytes(raw_len)
@@ -1204,7 +1191,6 @@ def test_review_round3_binary_security_atomicity_and_api_regressions(tmp_path: P
     assert struct.unpack_from("<I", s_df2.chunk_map[0x204D].raw, 9 + 44)[0] == 7200
     assert s_df2.info.start_timecode == "00:01:00;02"
 
-    # 2. POW-r Dither 8-byte All payload decodes cleanly without 0x1038 trailer leak; BarBeatLike exported
     assert BarBeatLike is not None and parse_record_mode_code("QuickPunch") == 3
     powr_1038 = build_stock_plugin_1038(lookup_stock_plugin("POW-r Dither"), use_stereo=True)
     assert decode_stock_binary_params("POW-r Dither", "All ", powr_1038[73:-4]) is not None
@@ -1213,7 +1199,6 @@ def test_review_round3_binary_security_atomicity_and_api_regressions(tmp_path: P
     s_powr = PtxSession.from_bytes(b_powr.to_bytes())
     assert s_powr.track("M").insert("A").state.payload_size == 8
 
-    # 3. Compact non-drop FPS strings + strict compute_start_frames_204d + atomic patch_204d_fps_in_buffer
     assert parse_fps_code("29.97ndf") == 3
     assert parse_fps_code("29.97non-drop") == 3
     with pytest.raises(PtxValidationError):
@@ -1228,13 +1213,38 @@ def test_review_round3_binary_security_atomicity_and_api_regressions(tmp_path: P
         patch_204d_fps_in_buffer(buf_tc, c204d.offset, len(c204d.raw), 999)
     assert bytes(buf_tc) == snap_tc
 
-    # 4. Security: mixed-slash UNC & ADS / NUL rejection
+    raw60 = create_blank_ptx_bytes(fps_code=13, start_timecode="01:00:00:00")
+    raw60_p, _ = patch_session_settings(raw60, start_frames=108000)
+    assert PtxSession.from_bytes(raw60_p).info.start_timecode == "01:00:00:00"
+    raw5994 = create_blank_ptx_bytes(fps_code=12, start_timecode="01:00:00;00")
+    raw5994_p, _ = patch_session_settings(raw5994, start_frames=1800)
+    assert PtxSession.from_bytes(raw5994_p).info.start_timecode == "00:01:00;04"
+    buf_ov = bytearray(dec_tc)
+    snap_ov = bytes(buf_ov)
+    with pytest.raises(PtxValidationError):
+        patch_session_timecode_204d_decrypted(buf_ov, fps_code=5, start_frames=0x8000_0000)
+    assert bytes(buf_ov) == snap_ov
+
+
+def test_unc_ads_path_guards_indexless_ptx_and_multi_meter() -> None:
+    """UNC/ADS/NUL rejection, bounds checks, indexless .ptx support, and multi-meter accumulation."""
+    from sessionpreplib.ptx import (
+        PtxBuffer,
+        Seconds,
+        create_blank_ptx_bytes,
+        rebuild_directory_0002,
+        verify_directory_0002,
+    )
+    from sessionpreplib.ptx._document import splice_nested
+    from sessionpreplib.ptx.diagnostics import _is_safe_basename, _is_unc_or_network_path
+    from sessionpreplib.ptx.patch_timing import patch_timeline_transport_on_buffer
+    from sessionpreplib.ptx.writer_midi import serialize_midi_clip_2633
+
     for unc in (r"\/192.0.2.1\share\a.wav", r"/\192.0.2.1\share\a.wav", r"/\?\UNC\192.0.2.1\share\a.wav"):
         assert _is_unc_or_network_path(unc) is True
     assert _is_safe_basename("foo.wav:ads") is False
     assert _is_safe_basename("foo\x00.wav") is False
 
-    # 5. Exception discipline, bounds, & indexless .ptx support
     with pytest.raises(PtxValidationError):
         splice_nested(bytearray(b"abcdef"), -2, -1, b"X", ())
     with pytest.raises(PtxValidationError):
@@ -1243,6 +1253,8 @@ def test_review_round3_binary_security_atomicity_and_api_regressions(tmp_path: P
         parse_slot_index("²")
     with pytest.raises(PtxValidationError):
         parse_time_to_samples(Seconds(1e308))
+
+    raw_tc = create_blank_ptx_bytes(fps_code=1, start_timecode="01:00:00:00", session_length="24:00:00:00")
     buf_idxless = PtxBuffer.from_encrypted(raw_tc)
     c0002 = buf_idxless.session.chunk_map[0x0002]
     del buf_idxless.data[c0002.offset :]
@@ -1252,7 +1264,6 @@ def test_review_round3_binary_security_atomicity_and_api_regressions(tmp_path: P
     rebuilt_raw = rebuild_directory_0002(buf_idxless.to_encrypted())
     assert verify_directory_0002(bytearray(rebuilt_raw)).is_valid is True
 
-    # 6. Multi-meter bar-to-tick accumulation (builder + editor + 0x2029 bar round-trip)
     b_mm = PtxSessionBuilder(sample_rate=48000, tempo=120.0)
     b_mm.set_meter_map([(1, 3, 4), (5, 4, 4)])
     assert b_mm.meter_events[1].tick == 11_520_000 and b_mm.meter_events[1].bar == 5
@@ -1263,7 +1274,8 @@ def test_review_round3_binary_security_atomicity_and_api_regressions(tmp_path: P
         s_mm2 = PtxSession.from_bytes(ed_mm.to_bytes())
     assert s_mm2.meter_events[1].tick == 11_520_000 and s_mm2.meter_events[1].bar == 5
 
-    # 7. Rename bus by UUID + atomic rollback on patch_track_states_on_buffer + clip_move upper bound
+
+def _build_rich_roundtrip_builder(tmp_path: Path) -> tuple[PtxSessionBuilder, Path]:
     wav = _write_test_wav(tmp_path / "Clip.wav", sr=48000, channels=1, frames=48000)
     b_ed = PtxSessionBuilder(sample_rate=48000, tempo=120.0, loop_playback=True, record_mode="QuickPunch")
     bus_h = b_ed.add_bus("OldBus", format="Stereo")
@@ -1275,9 +1287,22 @@ def test_review_round3_binary_security_atomicity_and_api_regressions(tmp_path: P
     b_ed.add_audio_track("T2", format="Mono").automate_mute([(0, False), (48000, True)])
     b_ed.add_midi_track("MidiTrk")
     b_ed.add_group("G1", ["T1", "T2"], active=False)
-    assert b_ed.track("T1").name == "T1"
+    return b_ed, wav
 
-    # Full PtxSessionSpec JSON file round-trip
+
+def test_builder_spec_roundtrip_bus_uuid_rename_and_clip_trim_trailer(tmp_path: Path) -> None:
+    """Spec JSON round-trip, bus rename by UUID, atomic state rollback, and 0x2629 trim trailer."""
+    from sessionpreplib.ptx import PtxBuffer, patch_rename_bus, verify_directory_0002
+    from sessionpreplib.ptx.codec import find_subchunk_spans, splice_top_chunk
+    from sessionpreplib.ptx.patch_clip_ops import (
+        patch_move_clip_on_buffer,
+        patch_place_clip_on_buffer,
+        patch_trim_clip_on_buffer,
+    )
+    from sessionpreplib.ptx.patch_tracks import patch_track_states_on_buffer
+
+    b_ed, _wav = _build_rich_roundtrip_builder(tmp_path)
+    assert b_ed.track("T1").name == "T1"
     spec_file = tmp_path / "template.json"
     b_ed.to_spec().to_json_file(spec_file)
     b_rt = PtxSessionBuilder.from_spec(PtxSessionSpec.from_json_file(spec_file))
@@ -1285,16 +1310,15 @@ def test_review_round3_binary_security_atomicity_and_api_regressions(tmp_path: P
     assert b_rt.track("MidiTrk")._t.timebase == "Ticks"
     assert b_rt.track("T1")._t.is_solo_safe is True and b_rt.track("T1")._t.playlists == ["T1Alt"]
     assert b_rt.track("T1")._t.inserts[0].sidechain_bus == "OldBus" and b_rt.track("T1")._t.inserts[0].is_bypassed is True
+    assert PtxSession.from_bytes(b_rt.to_bytes()).track("DRUMS").is_folder_open is False
 
     raw_ed = b_ed.to_bytes()
     s_ed = PtxSession.from_bytes(raw_ed)
     assert s_ed.track("T1").volume_automation is not None and s_ed.track("T1").volume_automation.timebase == "Ticks"
-    # Rename bus by UUID
     old_bus_uuid = next(p.uuid_hex for p in s_ed.signal_paths if p.name == "OldBus")
     raw_u, res_u = patch_rename_bus(raw_ed, old_bus_uuid, "NewBus")
     assert res_u["occurrences"] > 0 and PtxSession.from_bytes(raw_u).signal_path_by_name("NewBus") is not None
 
-    # Atomic rollback on patch_track_states_on_buffer
     buf_st = PtxBuffer.from_encrypted(raw_ed)
     snap_st = bytes(buf_st.data)
     with pytest.raises((PtxValidationError, PtxNotFoundError)):
@@ -1302,10 +1326,6 @@ def test_review_round3_binary_security_atomicity_and_api_regressions(tmp_path: P
     assert bytes(buf_st.data) == snap_st and buf_st.session.track("T1").is_muted is False
     with pytest.raises(PtxValidationError):
         patch_move_clip_on_buffer(buf_st, "T1", 0, 1 << 60)
-
-    # 7b. _apply_2629_trim(clone=True) preserves 0x262A trailer and mints a fresh clip_guid16
-    from sessionpreplib.ptx.codec import find_subchunk_spans, splice_top_chunk
-    from sessionpreplib.ptx.patch_clip_ops import patch_place_clip_on_buffer, patch_trim_clip_on_buffer
 
     buf_tr = PtxBuffer.from_encrypted(raw_ed)
     patch_place_clip_on_buffer(buf_tr, "T1", 0, 96000)
@@ -1324,7 +1344,16 @@ def test_review_round3_binary_security_atomicity_and_api_regressions(tmp_path: P
     assert s_tr.chunk_map[0x262A].raw.endswith(trailer)
     assert verify_directory_0002(buf_tr.to_encrypted()).is_valid is True
 
-    # 8. Editor: discard() + new edit still warns; cascade_folder_children updates track(0); SR override; fade validation
+
+def test_editor_discard_cascade_loop_cap_and_donorless_folder_close(tmp_path: Path) -> None:
+    """Editor discard/cascade/fade guards, non-compound loop cap, and 0x2587-stripped folder close."""
+    from dataclasses import replace as dc_replace
+    from sessionpreplib.ptx import PtxBuffer, rebuild_directory_0002, verify_directory_0002
+
+    b_ed, wav = _build_rich_roundtrip_builder(tmp_path)
+    s_ed = PtxSession.from_bytes(b_ed.to_bytes())
+    assert s_ed.track("DRUMS").is_folder_open is False
+
     with pytest.warns(ResourceWarning):
         with s_ed.edit() as ed_d:
             ed_d.track("T1").set_volume(-3.0)
@@ -1344,31 +1373,10 @@ def test_review_round3_binary_security_atomicity_and_api_regressions(tmp_path: P
     assert next(m for m in s_c.markers if m.name == "OneSec").start_sample == 96000
     assert s_c.relink_check(search_dirs=[tmp_path]).ok is True
 
-    # 9. Non-compound loop_count=0xFFFFFFFF guarded in arrangement.py
     pl_t1 = next(p for p in s_ed.playlists if p.name == "T1")
     pl_t1.placements[0] = dc_replace(pl_t1.placements[0], loop_count=0xFFFF_FFFF)
     assert s_ed.resolve_audio_events("T1")[0].length_samples == 48000
 
-    # 10. High-FPS start_frames scaling (60 fps & 59.94 DF) + atomic sf2 overflow rejection
-    from sessionpreplib.ptx.writer_chunks import patch_session_timecode_204d_decrypted
-
-    raw60 = create_blank_ptx_bytes(fps_code=13, start_timecode="01:00:00:00")
-    raw60_p, _ = patch_session_settings(raw60, start_frames=108000)
-    assert PtxSession.from_bytes(raw60_p).info.start_timecode == "01:00:00:00"
-    raw5994 = create_blank_ptx_bytes(fps_code=12, start_timecode="01:00:00;00")
-    raw5994_p, _ = patch_session_settings(raw5994, start_frames=1800)
-    assert PtxSession.from_bytes(raw5994_p).info.start_timecode == "00:01:00;04"
-    dec_ov, _ = decrypt_ptx(raw_tc)
-    buf_ov = bytearray(dec_ov)
-    snap_ov = bytes(buf_ov)
-    with pytest.raises(PtxValidationError):
-        patch_session_timecode_204d_decrypted(buf_ov, fps_code=5, start_frames=0x8000_0000)
-    assert bytes(buf_ov) == snap_ov
-
-    # 11. Zero-donor set_folder_open(False) (builder, spec round-trip, and 0x2587-stripped editor) + clip_gain_db guards
-    assert s_ed.track("DRUMS").is_folder_open is False
-    assert PtxSession.from_bytes(b_rt.to_bytes()).track("DRUMS").is_folder_open is False
-    # Strip 0x2587 from a donorless session with an open folder, then close via PtxSessionEditor
     b_op = PtxSessionBuilder(sample_rate=48000)
     f_op = b_op.add_folder("F", routing=True, format="Stereo")
     b_op.add_audio_track("A1", format="Mono", folder=f_op)
@@ -1389,38 +1397,20 @@ def test_review_round3_binary_security_atomicity_and_api_regressions(tmp_path: P
         b_op.track("A1").add_clip(wav, clip_gain_db="bad")  # type: ignore[arg-type]
 
 
-def test_review_round4_binary_codec_and_patcher_regressions(tmp_path: Path) -> None:
-    """Round-3 four-review regressions: binary codecs, track_order, chunk tree, high-FPS TC, loops, fades, orphans."""
-    import struct
-
+def test_1028_bit_depth_interleaved_avid_trim_codec_and_high_fps_tc() -> None:
+    """0x1028 bit_depth/interleaved offsets, unified Avid Trim codec, and high-FPS timecode."""
     from sessionpreplib.ptx import (
-        AudioFileWriteSpec,
-        OfflineAudioTrackRequest,
-        OfflineClipSpec,
-        OfflineNonAudioTrackRequest,
-        OfflinePtxWriteRequest,
-        PtxClipLoop,
-        PtxPatchBuilder,
-        PtxSession,
-        PtxSessionBuilder,
-        PtxValidationError,
-        build_offline_ptx_bytes,
         create_blank_ptx_bytes,
         decode_insert_parameters,
         patch_session_settings,
-        rebuild_directory_0002,
-        verify_directory_0002,
     )
-    from sessionpreplib.ptx.patch_clip_ops import _apply_2629_trim
     from sessionpreplib.ptx.plugin_trim_reader import avid_trim_db_to_step
 
-    # 1. 0x1028 bit_depth + is_interleaved byte offsets
     for bd, ilv in ((16, False), (16, True), (24, False), (24, True), (32, False), (32, True)):
         s_fmt = PtxSession.from_bytes(create_blank_ptx_bytes(bit_depth=bd, is_interleaved=ilv))
         assert s_fmt.info.bit_depth == bd
         assert s_fmt.info.is_interleaved is ilv
 
-    # 2. Unified Avid Trim binary codec (stock_plugins vs plugin_trim_reader vs decode_insert_parameters)
     for target_db in (-90.0, -60.0, -30.0, -6.0, 0.0, 6.0):
         bt = PtxSessionBuilder(sample_rate=48000)
         bt.add_audio_track("T", format="Stereo").add_insert("A", "Trim", params={"gain_db": target_db})
@@ -1436,7 +1426,28 @@ def test_review_round4_binary_codec_and_patcher_regressions(tmp_path: Path) -> N
     with pytest.raises(PtxValidationError):
         avid_trim_db_to_step(float("nan"))
 
-    # 3. OfflinePtxWriteRequest.track_order preserves Audio (0x1015/0x1054) and MIDI (0x1058) wiring
+    raw60 = create_blank_ptx_bytes(fps_code=13, start_timecode="01:00:00:00")
+    s60 = PtxSession.from_bytes(raw60)
+    assert s60.timeline.seconds_to_timecode(0.0, include_session_start=True) == "01:00:00:00"
+    assert s60.timeline.seconds_to_timecode(1.0, include_session_start=True) == "01:00:01:00"
+    raw60_len, _ = patch_session_settings(raw60, session_length="12:00:00:45")
+    assert PtxSession.from_bytes(raw60_len).info.session_length_timecode == "12:00:00:45"
+    s120 = PtxSession.from_bytes(create_blank_ptx_bytes(fps_code=15, start_timecode="01:00:00:00"))
+    assert s120.timeline.seconds_to_timecode(0.0, include_session_start=True) == "01:00:00:00"
+
+
+def test_offline_track_order_preserves_audio_and_midi_wiring() -> None:
+    """OfflinePtxWriteRequest.track_order preserves Audio (0x1015/0x1054) and MIDI (0x1058) wiring."""
+    from sessionpreplib.ptx import (
+        AudioFileWriteSpec,
+        OfflineAudioTrackRequest,
+        OfflineClipSpec,
+        OfflineNonAudioTrackRequest,
+        OfflinePtxWriteRequest,
+        build_offline_ptx_bytes,
+        create_blank_ptx_bytes,
+    )
+
     raw_blank = create_blank_ptx_bytes(sample_rate=48000)
     af0 = AudioFileWriteSpec("kick.wav", 48000, 1, 24, 48000, b"\x11" * 8, b"\x00" * 32, 0)
     af1 = AudioFileWriteSpec("snare.wav", 48000, 1, 24, 48000, b"\x22" * 8, b"\x00" * 32, 0)
@@ -1465,7 +1476,13 @@ def test_review_round4_binary_codec_and_patcher_regressions(tmp_path: Path) -> N
     assert s_ord_m.track("Synth").midi_clips[0].clip_name == "SynthPart"
     assert s_ord_m.track("Piano").midi_clips[0].clip_name == "PianoPart"
 
-    # 4. parse_chunk_tree 0x5A payload guard + 0x104F 0x242B is_time_locked offset + fade-out "standard" + case-mismatch curve
+
+def test_loop_fades_playlist_rename_orphan_compaction_and_v4_trim(tmp_path: Path) -> None:
+    """0x5A payload guard, loop/time-lock/fade-out, playlist rename, orphan compaction, and v4 0x2628 trim."""
+    from sessionpreplib.ptx import PtxBuffer, PtxClipLoop, rebuild_directory_0002, verify_directory_0002
+    from sessionpreplib.ptx.codec import find_subchunk_spans
+    from sessionpreplib.ptx.patch_clip_ops import _apply_2629_trim
+
     wav = tmp_path / "loop_test.wav"
     _write_test_wav(wav, frames=48000, channels=1, sr=48000)
     b_lp = PtxSessionBuilder(sample_rate=48000)
@@ -1482,13 +1499,12 @@ def test_review_round4_binary_codec_and_patcher_regressions(tmp_path: Path) -> N
     plc = s_lp.track("Vox").clips[0]
     assert plc.clip_loop is not None and plc.clip_loop.count == 4 and plc.is_time_locked is True
     assert any(f.fade_type == "out" and f.shape_name == "standard" for f in s_lp.fades)
-    # Case-mismatch set_clip_gain_curve_at
+
     raw_cg, _ = PtxPatchBuilder.from_bytes(raw_lp2).set_clip_gain_curve_at("vox", 0x0E00005A, [(0, 0.0), (24000, -6.0)]).build()
     s_cg = PtxSession.from_bytes(raw_cg)
     assert len(s_cg.clip_gain_curves[-1].breakpoints) == 2
     assert abs(s_cg.clip_gain_curves[-1].breakpoints[-1].gain_db - (-6.0)) < 0.2
 
-    # 5. Alternate playlist rename + track removal orphan compaction
     with s_lp.edit() as ed_rn:
         ed_rn.track("Vox").rename("LeadVox")
         raw_rn = ed_rn.to_bytes()
@@ -1503,20 +1519,6 @@ def test_review_round4_binary_codec_and_patcher_regressions(tmp_path: Path) -> N
         ed_rm.track("Keep").rename("Drop")
         raw_rm = ed_rm.to_bytes()
     assert PtxSession.from_bytes(raw_rm).track("Drop").clips == []
-
-    # 6. High-FPS timeline.seconds_to_timecode & 60 fps session_length validation
-    raw60 = create_blank_ptx_bytes(fps_code=13, start_timecode="01:00:00:00")
-    s60 = PtxSession.from_bytes(raw60)
-    assert s60.timeline.seconds_to_timecode(0.0, include_session_start=True) == "01:00:00:00"
-    assert s60.timeline.seconds_to_timecode(1.0, include_session_start=True) == "01:00:01:00"
-    raw60_len, _ = patch_session_settings(raw60, session_length="12:00:00:45")
-    assert PtxSession.from_bytes(raw60_len).info.session_length_timecode == "12:00:00:45"
-    s120 = PtxSession.from_bytes(create_blank_ptx_bytes(fps_code=15, start_timecode="01:00:00:00"))
-    assert s120.timeline.seconds_to_timecode(0.0, include_session_start=True) == "01:00:00:00"
-
-    # 7. _apply_2629_trim(clone=True) does not overwrite trailing 16B on v4 0x2628
-    from sessionpreplib.ptx import PtxBuffer
-    from sessionpreplib.ptx.codec import find_subchunk_spans
 
     buf_v4 = PtxBuffer.from_encrypted(raw_lp)
     c262a_v4 = buf_v4.session.chunk_map[0x262A]
@@ -1533,60 +1535,8 @@ def test_review_round4_binary_codec_and_patcher_regressions(tmp_path: Path) -> N
     assert cloned_28[-16:] == tail16
 
 
-def test_review_round4_security_identity_and_api_regressions(tmp_path: Path) -> None:
-    """Round-3 four-review regressions: ReDoS, UNC/ADS/device safety, atomic buffers, unified PtxSession, API."""
-    import struct
-    import time
-
-    from sessionpreplib.ptx import (
-        PtxBuffer,
-        PtxCorruptFileError,
-        PtxGroupAttributes,
-        PtxInsertRequest,
-        PtxNotFoundError,
-        PtxPatchBuilder,
-        PtxSession,
-        PtxSessionBuilder,
-        PtxSessionEditor,
-        PtxSessionSpec,
-        PtxTrackStatePatch,
-        PtxValidationError,
-        format_key_signature,
-        parse_note_number,
-        parse_pull_code,
-        parse_time_to_ticks,
-        patch_add_insert,
-        patch_slot_a_trim_gains,
-        patch_track_volumes,
-        rebuild_directory_0002,
-        relink_check,
-        verify_directory_0002,
-    )
-    from sessionpreplib.ptx._document import validate_decrypted_ptx_pair
-    from sessionpreplib.ptx.codec import decrypt_ptx, is_safe_basename, is_unsafe_local_path
-    from sessionpreplib.ptx.patch_automation import patch_track_automation_on_buffer
-    from sessionpreplib.ptx.patch_routing import patch_track_user_delay_on_buffer
-    from sessionpreplib.ptx.patch_tracks import patch_deselect_all_tracks_on_buffer, patch_track_states_on_buffer
-    from sessionpreplib.ptx.plugin_trim import _patch_protility_1038, _patch_trackcontrol_1038
-    from sessionpreplib.ptx.units import build_sequential_meter_events
-    from sessionpreplib.ptx.wav_probe import probe_audio_header, probe_wav_header
-    from sessionpreplib.signal_flow.trim_codecs import patch_protility_vc2_xml
-
-    # 1. Protility VC2! linear scan (no O(N^2) ReDoS)
-    evil_xml = b"<root>" + b"<slotA>" * 15000
-    t0 = time.monotonic()
-    with pytest.raises(ValueError):
-        patch_protility_vc2_xml(evil_xml, -3.0)
-    assert time.monotonic() - t0 < 0.25
-
-    # 2. UNC / \??\UNC / ADS / drive-relative / Windows device-name blocking
-    assert is_unsafe_local_path(r"\\evil\share\a.wav") is True
-    assert is_unsafe_local_path(r"\??\UNC\evil\share\a.wav") is True
-    assert is_unsafe_local_path(r"C:\tmp\ok.wav:evilstream") is True
-    assert is_unsafe_local_path("C:ok.wav") is True
-    assert is_unsafe_local_path(r"C:\tmp\CON.wav") is True
-    assert is_safe_basename("CON.wav") is False
-    assert is_safe_basename("NUL") is False
+def _build_unified_security_fixture(tmp_path: Path) -> tuple[PtxSessionBuilder, bytes, Path]:
+    from sessionpreplib.ptx import PtxGroupAttributes
 
     b = PtxSessionBuilder(sample_rate=48000, start_timecode="01:00:00:00")
     bus1 = b.add_bus("Bus 1", format="Stereo")
@@ -1601,15 +1551,64 @@ def test_review_round4_security_identity_and_api_regressions(tmp_path: Path) -> 
     raw = b.to_bytes()
     ptx_path = tmp_path / "unified.ptx"
     ptx_path.write_bytes(raw)
+    return b, raw, ptx_path
 
-    # UNC Path preset rejected in patch_add_insert
+
+def test_protility_linear_scan_and_unsafe_local_path_blocking(tmp_path: Path) -> None:
+    """Protility VC2! linear scan (no ReDoS) and UNC/ADS/device/non-ASCII path rejection."""
+    import time
+
+    from sessionpreplib.ptx import OfflinePtxWriteRequest, PtxInsertRequest, patch_add_insert, write_offline_ptx_session
+    from sessionpreplib.ptx.codec import is_safe_basename, is_unsafe_local_path
+    from sessionpreplib.ptx.wav_probe import probe_aiff_header
+    from sessionpreplib.signal_flow.trim_codecs import patch_protility_vc2_xml, read_protility_vc2_xml
+
+    evil_xml = b"<root>" + b"<slotA>" * 15000
+    t0 = time.monotonic()
+    with pytest.raises(ValueError):
+        patch_protility_vc2_xml(evil_xml, -3.0)
+    assert time.monotonic() - t0 < 0.25
+
+    t_lin = time.monotonic()
+    assert read_protility_vc2_xml(("<VC2>" + "<slotA " * 30000 + "</slotA></VC2>").encode("utf-8")) is None
+    assert time.monotonic() - t_lin < 0.25
+
+    assert is_unsafe_local_path(r"\\evil\share\a.wav") is True
+    assert is_unsafe_local_path(r"\??\UNC\evil\share\a.wav") is True
+    assert is_unsafe_local_path(r"C:\tmp\ok.wav:evilstream") is True
+    assert is_unsafe_local_path("C:ok.wav") is True
+    assert is_unsafe_local_path(r"C:\tmp\CON.wav") is True
+    assert is_unsafe_local_path("\u00e9:\\foo.wav") is True
+    assert is_safe_basename("CON.wav") is False
+    assert is_safe_basename("NUL") is False
+
+    b, raw, _ptx_path = _build_unified_security_fixture(tmp_path)
     for bad_preset in (Path(r"\\evil\share\p.tfx"), r"\??\UNC\evil\share\p.tfx"):
         with pytest.raises(PtxValidationError):
             patch_add_insert(raw, PtxInsertRequest("T1", "B", "EQ3 7-Band", preset=bad_preset))
     with pytest.raises(PtxValidationError):
         b.track("T1").add_clip(r"\\evil\share\a.wav")
+    with pytest.raises(PtxValidationError):
+        PtxSessionBuilder(tempo="abc")  # type: ignore[arg-type]
+    with pytest.raises(PtxValidationError):
+        PtxSessionSpec.from_json('{"tempo": NaN}')
+    with pytest.raises(PtxValidationError):
+        write_offline_ptx_session(
+            OfflinePtxWriteRequest(ptxt_path=Path(r"\\evil\share\tpl.ptxt"), output_ptx_path=tmp_path / "out.ptx")
+        )
+    bad_aiff = tmp_path / "bad_bd.aiff"
+    bad_comm = struct.pack(">hIh", 1, 100, 32760) + b"\x40\x0e\xbb\x80\x00\x00\x00\x00\x00\x00"
+    bad_form = b"AIFF" + b"COMM" + struct.pack(">I", len(bad_comm)) + bad_comm
+    bad_aiff.write_bytes(b"FORM" + struct.pack(">I", len(bad_form)) + bad_form)
+    assert probe_aiff_header(bad_aiff) is None
 
-    # 3. Unified PtxSession class identity across all entry points
+
+def test_unified_ptx_session_identity_and_track_routing_api(tmp_path: Path) -> None:
+    """Unified PtxSession identity across entry points, send/control helpers, and set_output semantics."""
+    from sessionpreplib.ptx import PtxBuffer, PtxSessionEditor
+    from sessionpreplib.ptx.lowlevel import PtxBuffer as LowLevelPtxBuffer
+
+    b, raw, ptx_path = _build_unified_security_fixture(tmp_path)
     buf_pub = PtxBuffer.from_encrypted(raw)
     assert isinstance(buf_pub.session, PtxSession)
     assert hasattr(buf_pub.session, "edit") and hasattr(buf_pub.session, "relink_check")
@@ -1619,7 +1618,11 @@ def test_review_round4_security_identity_and_api_regressions(tmp_path: Path) -> 
     pb_buf, _ = PtxPatchBuilder.from_bytes(raw).build_buffer()
     assert isinstance(pb_buf.session, PtxSession)
 
-    # 4. effective_send_volume_db(int), control_value("d_gai2"), PtxGroupAttributes JSON round-trip, set_output(None)
+    ll_buf = LowLevelPtxBuffer.from_encrypted(raw)
+    _ = ll_buf.session
+    up_buf, _ = PtxPatchBuilder.from_buffer(ll_buf).build_buffer()
+    assert isinstance(up_buf.session, PtxSession) and hasattr(up_buf.session, "edit")
+
     s = buf_pub.session
     assert s.effective_send_volume_db("T1", 0) == s.effective_send_volume_db("T1", "A")
     assert s.effective_send_volume_db("T1", 0) == pytest.approx(-6.0, abs=0.2)
@@ -1630,14 +1633,40 @@ def test_review_round4_security_identity_and_api_regressions(tmp_path: Path) -> 
     g_rt = next(g for g in s_spec.groups if g.name == "G1")
     assert g_rt.attributes.follow_globals is False and g_rt.attributes.main_volume is True
     assert g_rt.attributes.insert_controls == ["a", "b"]
-    # set_output(None) clears both main_output and additional_outputs (no silent promotion)
+
     with s.edit() as ed_out:
         ed_out.track("T1").set_output(None)
         raw_no_out = ed_out.to_bytes()
     s_no_out = PtxSession.from_bytes(raw_no_out)
     assert s_no_out.track("T1").main_output is None and s_no_out.track("T1").additional_outputs == []
 
-    # 5. Live start_frames override, pull aliases, eager validation, int TrackRef, rebuild_directory_0002(Path)
+    with s.edit() as ed_setout:
+        ed_setout.track("T1").set_output("Bus 2")
+        raw_so = ed_setout.to_bytes()
+    s_so = PtxSession.from_bytes(raw_so)
+    assert s_so.track("T1").main_output is not None and s_so.track("T1").main_output.name == "Bus 2"
+
+    with s.edit() as ed_fps:
+        ed_fps.set_timecode(fps="30").add_marker("At1h0m2s", at="01:00:02:00")
+        raw_fps_m = ed_fps.to_bytes()
+    assert next(m for m in PtxSession.from_bytes(raw_fps_m).markers if m.name == "At1h0m2s").start_sample == 2 * 48000
+
+
+def test_editor_start_frames_int_trackref_and_aifc_relink_safety(tmp_path: Path) -> None:
+    """Live start_frames override, int TrackRef patching, .aifc probe, and relink UNC blocking."""
+    from sessionpreplib.ptx import (
+        PtxBuffer,
+        PtxTrackStatePatch,
+        parse_pull_code,
+        rebuild_directory_0002,
+        relink_check,
+        verify_directory_0002,
+    )
+    from sessionpreplib.ptx.wav_probe import probe_audio_header
+
+    b, raw, ptx_path = _build_unified_security_fixture(tmp_path)
+    s = PtxBuffer.from_encrypted(raw).session
+
     with s.edit() as ed_tc:
         ed_tc.set_session_settings(start_frames=86400 * 2).add_marker("TwoHrPlus5", at="02:00:05:00")
         raw_tc = ed_tc.to_bytes()
@@ -1649,6 +1678,7 @@ def test_review_round4_security_identity_and_api_regressions(tmp_path: Path) -> 
         PtxSessionBuilder().add_folder("BF", routing=False, volume_db=-3.0)
     with pytest.raises(PtxValidationError):
         b.add_bus("Bus 1")
+
     raw_idx, _ = (
         PtxPatchBuilder.from_bytes(raw)
         .set_track_volumes({1: -4.5})
@@ -1661,9 +1691,7 @@ def test_review_round4_security_identity_and_api_regressions(tmp_path: Path) -> 
     assert s_idx.track("T1_Idx").volume_db == pytest.approx(-4.5, abs=0.2) and s_idx.track("T1_Idx").is_muted is True
     assert verify_directory_0002(rebuild_directory_0002(ptx_path)).is_valid is True
 
-    # 6. .aifc probing + relink_check positional search_dir + UNC blocked even with allow_external_paths=True
     aifc_path = tmp_path / "tone.aifc"
-    # Minimal valid AIFF-C header (FORM + AIFC + COMM + SSND)
     comm_body = struct.pack(">hIh", 1, 1000, 16) + b"\x40\x0e\xbb\x80\x00\x00\x00\x00\x00\x00" + b"NONE\x00\x00"
     comm_chunk = b"COMM" + struct.pack(">I", len(comm_body)) + comm_body
     form_body = b"AIFC" + comm_chunk
@@ -1677,7 +1705,31 @@ def test_review_round4_security_identity_and_api_regressions(tmp_path: Path) -> 
     s_aifc.audio_files[0].filename = "missing_tone.aifc"
     assert relink_check(s_aifc, tmp_path, allow_external_paths=True).ok is False
 
-    # 7. Stale 0x2587 + 0x1054 timebase in same patch_track_states_on_buffer call + atomic rollbacks
+
+def test_patch_buffer_atomic_rollbacks_and_malformed_input_rejection(tmp_path: Path) -> None:
+    """0x2587+0x1054 co-patching, atomic rollbacks, duplicate chunk rejection, and malformed input guards."""
+    from sessionpreplib.ptx import (
+        PtxBuffer,
+        PtxCorruptFileError,
+        PtxTrackStatePatch,
+        format_key_signature,
+        parse_note_number,
+        parse_time_to_ticks,
+        patch_slot_a_trim_gains,
+        patch_track_volumes,
+        rebuild_directory_0002,
+        verify_directory_0002,
+    )
+    from sessionpreplib.ptx._document import validate_decrypted_ptx_pair
+    from sessionpreplib.ptx.codec import decrypt_ptx
+    from sessionpreplib.ptx.patch_automation import patch_track_automation_on_buffer
+    from sessionpreplib.ptx.patch_routing import patch_track_user_delay_on_buffer
+    from sessionpreplib.ptx.patch_tracks import patch_deselect_all_tracks_on_buffer, patch_track_states_on_buffer
+    from sessionpreplib.ptx.plugin_trim import _patch_protility_1038, _patch_trackcontrol_1038
+    from sessionpreplib.ptx.units import build_sequential_meter_events
+    from sessionpreplib.ptx.wav_probe import probe_wav_header
+
+    _b, raw, _ptx_path = _build_unified_security_fixture(tmp_path)
     buf_87 = PtxBuffer.from_encrypted(raw)
     c87 = buf_87.session.chunk_map[0x2587]
     del buf_87.data[c87.offset : c87.offset + len(c87.raw)]
@@ -1698,7 +1750,6 @@ def test_review_round4_security_identity_and_api_regressions(tmp_path: Path) -> 
     assert bytes(buf_87.data) == snap
     assert patch_deselect_all_tracks_on_buffer(buf_87) >= 0
 
-    # 8. validate_decrypted_ptx_pair indexless 0x1B + duplicate 0x1028 + WAV format guards + input hygiene
     dec, dlt = decrypt_ptx(raw)
     dup_dec = bytearray(dec)
     c1028 = PtxSession.from_bytes(raw).chunk_map[0x1028]
@@ -1734,45 +1785,3 @@ def test_review_round4_security_identity_and_api_regressions(tmp_path: Path) -> 
             + b"PrAuPrTyjccc" + b"d_GAIN\x00\x00" + b"\x00" * 8 + struct.pack(">I", 40) + b"\x00" * 16 + b"juce" + b"VC2!" + struct.pack("<I", 8) + b"<badxml>",
             -3.0, b"PrAuPrTyjccc",
         )
-
-    # 9. Round-4 polish regressions: set_output("Bus") without additional=, FPS-only start_seconds,
-    #    lowlevel PtxBuffer upgrade, Protility <slotA * N + </slotA> linear scan, writer.ptxt_path UNC, non-ASCII drive, AIFF bd>64.
-    from sessionpreplib.ptx import OfflinePtxWriteRequest, write_offline_ptx_session
-    from sessionpreplib.ptx.lowlevel import PtxBuffer as LowLevelPtxBuffer
-    from sessionpreplib.ptx.wav_probe import probe_aiff_header
-    from sessionpreplib.signal_flow.trim_codecs import read_protility_vc2_xml
-
-    with s.edit() as ed_setout:
-        ed_setout.track("T1").set_output("Bus 2")
-        raw_so = ed_setout.to_bytes()
-    s_so = PtxSession.from_bytes(raw_so)
-    assert s_so.track("T1").main_output is not None and s_so.track("T1").main_output.name == "Bus 2"
-
-    with s.edit() as ed_fps:
-        ed_fps.set_timecode(fps="30").add_marker("At1h0m2s", at="01:00:02:00")
-        raw_fps_m = ed_fps.to_bytes()
-    assert next(m for m in PtxSession.from_bytes(raw_fps_m).markers if m.name == "At1h0m2s").start_sample == 2 * 48000
-
-    ll_buf = LowLevelPtxBuffer.from_encrypted(raw)
-    _ = ll_buf.session
-    up_buf, _ = PtxPatchBuilder.from_buffer(ll_buf).build_buffer()
-    assert isinstance(up_buf.session, PtxSession) and hasattr(up_buf.session, "edit")
-
-    t_lin = time.monotonic()
-    assert read_protility_vc2_xml(("<VC2>" + "<slotA " * 30000 + "</slotA></VC2>").encode("utf-8")) is None
-    assert time.monotonic() - t_lin < 0.25
-
-    assert is_unsafe_local_path("\u00e9:\\foo.wav") is True
-    with pytest.raises(PtxValidationError):
-        PtxSessionBuilder(tempo="abc")  # type: ignore[arg-type]
-    with pytest.raises(PtxValidationError):
-        PtxSessionSpec.from_json('{"tempo": NaN}')
-    with pytest.raises(PtxValidationError):
-        write_offline_ptx_session(
-            OfflinePtxWriteRequest(ptxt_path=Path(r"\\evil\share\tpl.ptxt"), output_ptx_path=tmp_path / "out.ptx")
-        )
-    bad_aiff = tmp_path / "bad_bd.aiff"
-    bad_comm = struct.pack(">hIh", 1, 100, 32760) + b"\x40\x0e\xbb\x80\x00\x00\x00\x00\x00\x00"
-    bad_form = b"AIFF" + b"COMM" + struct.pack(">I", len(bad_comm)) + bad_comm
-    bad_aiff.write_bytes(b"FORM" + struct.pack(">I", len(bad_form)) + bad_form)
-    assert probe_aiff_header(bad_aiff) is None

@@ -132,6 +132,32 @@ def _probe_disk_audio_spec(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _TrackInit:
+    """Bundled track creation attributes for :meth:`PtxSessionBuilder._add_track`."""
+
+    name: str
+    track_type: str
+    format: str = "Stereo"
+    folder: TrackBuilder | str | None = None
+    input: BusHandle | str | None = None
+    output: OutputBusArg = _UNSET_BUS
+    color: ColorSpec | None = None
+    volume_db: float | None = None
+    pan_left: int | None = None
+    pan_right: int | None = None
+    muted: bool = False
+    soloed: bool = False
+    solo_safe: bool = False
+    hidden: bool = False
+    inactive: bool = False
+    folder_open: bool | None = None
+    height: str | int | None = None
+    user_delay: int = 0
+    timebase: Literal["Samples", "Ticks"] = "Samples"
+    timebase_explicit: bool = False
+
+
 @dataclass
 class _PlannedTrack:
     name: str
@@ -780,27 +806,20 @@ class PtxSessionBuilder:
         )
         return self
 
-    def _add_track(
-        self, name: str, track_type: str, *, format: str = "Stereo", folder: TrackBuilder | str | None = None,
-        input: BusHandle | str | None = None, output: OutputBusArg = _UNSET_BUS, color: ColorSpec | None = None,
-        volume_db: float | None = None, pan_left: int | None = None, pan_right: int | None = None,
-        muted: bool = False, soloed: bool = False, solo_safe: bool = False, hidden: bool = False,
-        inactive: bool = False, folder_open: bool | None = None, height: str | int | None = None,
-        user_delay: int = 0, timebase: Literal["Samples", "Ticks"] = "Samples", timebase_explicit: bool = False,
-    ) -> TrackBuilder:
-        no_ch = track_type in ("BasicFolder", "Vca", "Midi")
-        nch = 0 if no_ch else resolve_track_format_codes(None, format)[3]
-        out_val: str | None | _UnsetType = output.name if isinstance(output, BusHandle) else output
+    def _add_track(self, spec: _TrackInit) -> TrackBuilder:
+        no_ch = spec.track_type in ("BasicFolder", "Vca", "Midi")
+        nch = 0 if no_ch else resolve_track_format_codes(None, spec.format)[3]
+        out_val: str | None | _UnsetType = spec.output.name if isinstance(spec.output, BusHandle) else spec.output
         planned = _PlannedTrack(
-            name=name, track_type=track_type, track_format="None" if no_ch else format, channels=nch,
-            folder_name=folder.name if isinstance(folder, TrackBuilder) else folder,
-            input_bus=input.name if isinstance(input, BusHandle) else input,
+            name=spec.name, track_type=spec.track_type, track_format="None" if no_ch else spec.format, channels=nch,
+            folder_name=spec.folder.name if isinstance(spec.folder, TrackBuilder) else spec.folder,
+            input_bus=spec.input.name if isinstance(spec.input, BusHandle) else spec.input,
             output_bus=out_val,
-            color_index=parse_color_index(color) if color is not None else 0xFFFE,
-            volume_db=volume_db, pan_left=pan_left, pan_right=pan_right,
-            is_muted=muted, is_soloed=soloed, is_solo_safe=solo_safe, is_hidden=hidden,
-            is_inactive=inactive, is_folder_open=folder_open, height=height,
-            user_delay_samples=user_delay, timebase=timebase, timebase_explicit=timebase_explicit,
+            color_index=parse_color_index(spec.color) if spec.color is not None else 0xFFFE,
+            volume_db=spec.volume_db, pan_left=spec.pan_left, pan_right=spec.pan_right,
+            is_muted=spec.muted, is_soloed=spec.soloed, is_solo_safe=spec.solo_safe, is_hidden=spec.hidden,
+            is_inactive=spec.inactive, is_folder_open=spec.folder_open, height=spec.height,
+            user_delay_samples=spec.user_delay, timebase=spec.timebase, timebase_explicit=spec.timebase_explicit,
         )
         self._tracks.append(planned)
         return TrackBuilder(self, planned)
@@ -837,11 +856,11 @@ class PtxSessionBuilder:
             raise PtxValidationError(
                 f"BasicFolder {name!r} does not support audio routing/volume/pan parameters; pass routing=True"
             )
-        return self._add_track(
+        return self._add_track(_TrackInit(
             name, "RoutingFolder" if routing else "BasicFolder",
             format=format, folder=parent if parent is not None else folder, input=input, output=output,
             color=color, volume_db=volume_db, pan_left=pan_left, pan_right=pan_right,
-        )
+        ))
 
     def add_audio_track(
         self, name: str, *, format: str = "Stereo", folder: TrackBuilder | str | None = None,
@@ -850,10 +869,10 @@ class PtxSessionBuilder:
         pan_left: int | None = None, pan_right: int | None = None,
     ) -> TrackBuilder:
         """Add an Audio track."""
-        return self._add_track(
+        return self._add_track(_TrackInit(
             name, "Audio", format=format, folder=folder, input=input, output=output,
             color=color, volume_db=volume_db, pan_left=pan_left, pan_right=pan_right,
-        )
+        ))
 
     def add_aux_track(
         self, name: str, *, format: str = "Stereo", folder: TrackBuilder | str | None = None,
@@ -862,25 +881,25 @@ class PtxSessionBuilder:
         pan_left: int | None = None, pan_right: int | None = None,
     ) -> TrackBuilder:
         """Add an Aux Input track."""
-        return self._add_track(
+        return self._add_track(_TrackInit(
             name, "Aux", format=format, folder=folder, input=input, output=output,
             color=color, volume_db=volume_db, pan_left=pan_left, pan_right=pan_right,
-        )
+        ))
 
     def add_master_track(
         self, name: str = "Master", *, format: str = "Stereo", output: OutputBusArg = _UNSET_BUS,
         color: ColorSpec | None = None, volume_db: float | None = None,
     ) -> TrackBuilder:
         """Add a Master Fader track."""
-        return self._add_track(name, "Master", format=format, output=output, color=color, volume_db=volume_db)
+        return self._add_track(_TrackInit(name, "Master", format=format, output=output, color=color, volume_db=volume_db))
 
     def add_vca_track(self, name: str, *, folder: TrackBuilder | str | None = None, color: ColorSpec | None = None, volume_db: float | None = None) -> TrackBuilder:
         """Add a VCA Master track."""
-        return self._add_track(name, "Vca", format="None", folder=folder, color=color, volume_db=volume_db)
+        return self._add_track(_TrackInit(name, "Vca", format="None", folder=folder, color=color, volume_db=volume_db))
 
     def add_midi_track(self, name: str, *, folder: TrackBuilder | str | None = None, color: ColorSpec | None = None) -> TrackBuilder:
         """Add a MIDI track (Ticks timebase)."""
-        return self._add_track(name, "Midi", format="None", folder=folder, color=color, timebase="Ticks")
+        return self._add_track(_TrackInit(name, "Midi", format="None", folder=folder, color=color, timebase="Ticks"))
 
     def add_instrument_track(
         self, name: str, *, format: str = "Stereo", folder: TrackBuilder | str | None = None,
@@ -888,10 +907,10 @@ class PtxSessionBuilder:
         pan_left: int | None = None, pan_right: int | None = None,
     ) -> TrackBuilder:
         """Add an Instrument track (Ticks timebase)."""
-        return self._add_track(
+        return self._add_track(_TrackInit(
             name, "Instrument", format=format, folder=folder, output=output, color=color,
             volume_db=volume_db, pan_left=pan_left, pan_right=pan_right, timebase="Ticks",
-        )
+        ))
 
     def add_group(
         self, name: str, tracks: Sequence[TrackBuilder | str], *,
@@ -1035,7 +1054,7 @@ class PtxSessionBuilder:
         tb_explicit = "timebase" in tr and tr["timebase"] is not None
         tb_val = normalize_timebase(str(tr["timebase"])) if tb_explicit else default_tb
         out_arg: OutputBusArg = tr["output"] if "output" in tr else _UNSET_BUS
-        tb = b._add_track(
+        tb = b._add_track(_TrackInit(
             tr["name"], ttype, format=tr.get("format", "Stereo"),
             folder=tr.get("folder"), input=tr.get("input"), output=out_arg,
             color=tr.get("color"), volume_db=tr.get("volume_db"),
@@ -1045,7 +1064,7 @@ class PtxSessionBuilder:
             inactive=bool(tr.get("inactive", False)), folder_open=tr.get("folder_open"),
             height=tr.get("height"), user_delay=int(tr.get("user_delay", 0)),
             timebase=tb_val, timebase_explicit=tb_explicit,
-        )
+        ))
         if tr.get("additional_outputs"):
             tb._t.additional_outputs = [str(x) for x in tr["additional_outputs"]]
         for pl in tr.get("playlists", ()):

@@ -6,7 +6,7 @@ import base64
 import bisect
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, Protocol, TypedDict
 
 PTX_MAGIC = b"\x030010111100101011"
 UUID_PREFIX = b"\x00\x00\x00\x00\x2a\x00\x00\x00"
@@ -1316,13 +1316,42 @@ class PtxClipAttributesPatch:
     clip_index: int | None = None
 
 
+class PatchSummary(TypedDict):
+    """Structured mutation summary produced by ``PtxPatchBuilder``."""
+
+    cleared_inputs: dict[str, Any]
+    clip_gains: dict[str, Any]
+    slot_a_trims: dict[str, Any]
+    volumes: dict[str, Any]
+    groups: list[Any]
+    session_settings: dict[str, Any]
+    track_states: dict[str, Any]
+    renamed_tracks: dict[str, Any]
+    renamed_clips: dict[str, Any]
+    clip_attributes: list[Any]
+    fades: list[Any]
+    markers: list[Any]
+    deselected_tracks: int
+    buses: list[Any]
+    routing: list[Any]
+    sends: list[Any]
+    user_delays: dict[str, Any]
+    folders: list[Any]
+    removed_tracks: list[Any]
+    timing: list[Any]
+    automation: list[Any]
+    midi: list[Any]
+    clip_ops: list[Any]
+    inserts: list[Any]
+
+
 @dataclass(frozen=True)
 class PtxPatchResult:
     """Structured result returned by ``PtxPatchBuilder.build_result()``."""
 
     patched_bytes: bytes
     original_bytes: bytes
-    summary: dict[str, Any]
+    summary: PatchSummary
 
 
 @dataclass(frozen=True)

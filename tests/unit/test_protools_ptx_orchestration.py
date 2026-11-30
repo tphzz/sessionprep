@@ -382,12 +382,7 @@ def test_ptsl_delete_tracks_helper(monkeypatch):
     assert bjid == "bj1" and prog == 94
 
 
-def test_empty_folder_and_cascading_vca_cleanup_plan_and_execution(monkeypatch):
-    from sessionpreplib.daw_processors import ptsl_helpers as ptslh
-    from sessionpreplib.daw_processors.protools_ptx import (
-        execute_empty_folder_cleanup,
-        plan_empty_folders_and_vcas,
-    )
+def _build_cleanup_test_session():
     from sessionpreplib.ptx.models import PtxGroup, PtxSend, PtxSignalPathRef, PtxTrack
 
     def _trk(
@@ -404,35 +399,27 @@ def test_empty_folder_and_cascading_vca_cleanup_plan_and_execution(monkeypatch):
         )
 
     tracks = [
-        # Populated folder + empty nested basic subfolder
         _trk(0, "KIK", "RoutingFolder", in_bus="KIK", out_bus="SUB_DRM"),
         _trk(1, "Kick_In", "Audio", parent="KIK", out_bus="KIK"),
         _trk(2, "KIK-EmptySub", "BasicFolder", parent="KIK"),
-        # Empty routing folders fed by surviving main_output / send -> protected!
         _trk(3, "SUB_DRM", "RoutingFolder", in_bus="SUB_DRM", out_bus="MIX"),
         _trk(4, "SEND_BUS", "RoutingFolder", in_bus="SEND_BUS", out_bus="MIX"),
-        # Empty folders (one feeding downstream cHIT -> ALLHIT, one with single contained VCA)
         _trk(5, "HIT", "RoutingFolder", in_bus="HIT", out_bus="cHIT"),
         _trk(6, "HIT-Sub", "BasicFolder", parent="HIT"),
         _trk(7, "RIS", "RoutingFolder", in_bus="RIS", out_bus="cHIT"),
         _trk(8, "RIS-VCA", "Vca", parent="RIS"),
-        # Dedicated VCA-organizer folder holding surviving VCAs, standalone unlinked PRINT-VCA, and unused HIT-VCA
         _trk(9, "VCAs", "BasicFolder"),
         _trk(10, "KIK-VCA", "Vca", parent="VCAs"),
         _trk(11, "HIT-VCA", "Vca", parent="VCAs"),
         _trk(12, "PRINT-VCA", "Vca", parent="VCAs"),
         _trk(13, "ALL-VCA", "Vca", parent="VCAs"),
-        # 3-tier cascading super-VCAs: HIT-VCA/RIS-VCA -> SFX-VCA -> ALL-SFX-VCA
         _trk(14, "SFX-VCA", "Vca"),
         _trk(15, "ALL-SFX-VCA", "Vca"),
-        # FX folder with pre-existing Aux return + VCA -> stays!
         _trk(16, "FXRV", "RoutingFolder", in_bus="FXRV", out_bus="MIX"),
         _trk(17, "RV-CLS", "Aux", parent="FXRV", in_bus="RV-CLS", out_bus="FXRV", sends=["SEND_BUS"]),
         _trk(18, "RV-VCA", "Vca", parent="FXRV"),
-        # Folder containing a VCA controlling surviving Kick_In -> both VCA and folder stay!
         _trk(19, "ORPHAN", "BasicFolder"),
         _trk(20, "GLOBAL-VCA", "Vca", parent="ORPHAN"),
-        # Downstream Aux chain orphaned by deleting HIT/RIS -> removed; standalone un-wired FX return -> protected!
         _trk(21, "cHIT", "Aux", in_bus="cHIT", out_bus="ALLHIT", sends=["HIT-PA"]),
         _trk(22, "HIT-PA", "Aux", in_bus="HIT-PA", out_bus="ALLHIT"),
         _trk(23, "ALLHIT", "Aux", in_bus="ALLHIT", out_bus="MIX"),
@@ -446,8 +433,13 @@ def test_empty_folder_and_cascading_vca_cleanup_plan_and_execution(monkeypatch):
         PtxGroup(4, "RV-VCA", "mix", "Mix/Edit", 4, "d", vca_track_name="RV-VCA", member_names=["RV-CLS"]),
         PtxGroup(5, "GLOBAL-VCA", "mix", "Mix/Edit", 5, "e", vca_track_name="GLOBAL-VCA", member_names=["Kick_In"]),
     ]
-    ptx = SimpleNamespace(tracks=tracks, groups=groups)
+    return SimpleNamespace(tracks=tracks, groups=groups), tracks
 
+
+def test_empty_folder_and_cascading_vca_cleanup_plan():
+    from sessionpreplib.daw_processors.protools_ptx import plan_empty_folders_and_vcas
+
+    ptx, _tracks = _build_cleanup_test_session()
     plan_keep = plan_empty_folders_and_vcas(ptx, remove_unused_aux_tracks=False)
     assert plan_keep.orphaned_auxes == ()
 
@@ -458,17 +450,18 @@ def test_empty_folder_and_cascading_vca_cleanup_plan_and_execution(monkeypatch):
     assert set(folder_names) == {"KIK-EmptySub", "HIT-Sub", "HIT", "RIS"}
     assert folder_names.index("HIT-Sub") < folder_names.index("HIT")
     assert set(vca_names) == {"HIT-VCA", "RIS-VCA", "SFX-VCA", "ALL-SFX-VCA"}
-    assert set(aux_names) == {"cHIT", "HIT-PA", "ALLHIT"}  # Causally orphaned chain removed; RV-CLS & DLY-RET preserved!
+    assert set(aux_names) == {"cHIT", "HIT-PA", "ALLHIT"}
     assert "RV-CLS" not in aux_names and "DLY-RET" not in aux_names
-    assert "VCAs" not in folder_names
-    assert "ORPHAN" not in folder_names
-    assert "PRINT-VCA" not in vca_names
-    assert "GLOBAL-VCA" not in vca_names
-    assert "ALL-VCA" not in vca_names
-    assert "KIK-VCA" not in vca_names
-    assert "RV-VCA" not in vca_names
+    assert "VCAs" not in folder_names and "ORPHAN" not in folder_names
+    for kept_vca in ("PRINT-VCA", "GLOBAL-VCA", "ALL-VCA", "KIK-VCA", "RV-VCA"):
+        assert kept_vca not in vca_names
 
-    # Verify PTSL execution: VCAs first, then orphaned Auxes, then folders deepest-first, keep_folder_members=True
+
+def test_empty_folder_cleanup_execution_ordering_partial_failure_and_isolation(monkeypatch):
+    from sessionpreplib.daw_processors import ptsl_helpers as ptslh
+    from sessionpreplib.daw_processors.protools_ptx import execute_empty_folder_cleanup
+
+    ptx, tracks = _build_cleanup_test_session()
     calls: list[tuple[list[str], bool]] = []
 
     def fake_delete_tracks(engine, *, track_ids=None, keep_folder_members=True, **_kw):
@@ -485,12 +478,13 @@ def test_empty_folder_and_cascading_vca_cleanup_plan_and_execution(monkeypatch):
     assert all(keep for _, keep in calls)
     id_to_name = {t.uuid_braced: t.name for t in tracks}
     batches = [{id_to_name[i] for i in batch} for batch, _ in calls]
-    assert batches[0] == {"HIT-VCA", "RIS-VCA", "SFX-VCA", "ALL-SFX-VCA"}
-    assert batches[1] == {"cHIT", "HIT-PA", "ALLHIT"}
-    assert batches[2] == {"KIK-EmptySub", "HIT-Sub"}
-    assert batches[3] == {"HIT", "RIS"}
+    assert batches == [
+        {"HIT-VCA", "RIS-VCA", "SFX-VCA", "ALL-SFX-VCA"},
+        {"cHIT", "HIT-PA", "ALLHIT"},
+        {"KIK-EmptySub", "HIT-Sub"},
+        {"HIT", "RIS"},
+    ]
 
-    # Partial failure (success_count < len) reconciles against live track_list and skips parent of failed child
     hit_sub_id = next(t.uuid_braced for t in tracks if t.name == "HIT-Sub")
     remaining_ids = {t.uuid_braced for t in tracks}
 
@@ -498,19 +492,18 @@ def test_empty_folder_and_cascading_vca_cleanup_plan_and_execution(monkeypatch):
         deleted = 0
         for tid in track_ids or ():
             if tid == hit_sub_id:
-                continue  # Simulate Pro Tools refusing to delete HIT-Sub
+                continue
             remaining_ids.discard(tid)
             deleted += 1
         return deleted
 
     fake_engine = SimpleNamespace(track_list=lambda: [{"id": i, "name": id_to_name[i]} for i in remaining_ids])
     monkeypatch.setattr(ptslh, "delete_tracks", fake_partial_delete)
-    p_folders, p_vcas, p_auxes, p_errors = execute_empty_folder_cleanup(fake_engine, ptx, live)
+    p_folders, _p_vcas, p_auxes, p_errors = execute_empty_folder_cleanup(fake_engine, ptx, live)
     assert "KIK-EmptySub" in p_folders and "RIS" in p_folders and set(p_auxes) == {"cHIT", "HIT-PA", "ALLHIT"}
-    assert "HIT-Sub" not in p_folders and "HIT" not in p_folders  # Parent HIT skipped after HIT-Sub failed
+    assert "HIT-Sub" not in p_folders and "HIT" not in p_folders
     assert any(op == "remove_empty_folder" and "HIT-Sub" in tgt for op, tgt, _ in p_errors)
 
-    # Exception in delete_tracks is isolated into errors without raising
     monkeypatch.setattr(ptslh, "delete_tracks", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("PTSL boom")))
     e_folders, e_vcas, e_auxes, e_errors = execute_empty_folder_cleanup(object(), ptx, live)
     assert e_folders == [] and e_vcas == [] and e_auxes == []

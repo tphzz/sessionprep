@@ -221,17 +221,21 @@ def apply_virtual_folder_groups(
 _apply_virtual_folder_groups = apply_virtual_folder_groups
 
 
+@dataclass(frozen=True, slots=True)
+class _VirtualLeafOptions:
+    auto_route: bool
+    gain_mode: str
+    auto_group_folders: bool
+    link_template_vcas: bool
+    group_type: str
+
+
 def _inject_virtual_leaves(
     ptx: PtxSession,
     session: SessionContext,
     assignments: Mapping[str, str],
     folders: list[dict[str, Any]],
-    *,
-    auto_route: bool,
-    gain_mode: str,
-    auto_group_folders: bool,
-    link_template_vcas: bool,
-    group_type: str,
+    opts: _VirtualLeafOptions,
     excluded: dict[str, str],
 ) -> tuple[dict[str, tuple[TrackContext, ProToolsTrackStaging]], dict[str, tuple[float, float, float]]]:
     if session.config.get("_use_processed") is True and session.prepare_state != "ready":
@@ -249,11 +253,11 @@ def _inject_virtual_leaves(
         folder_trk = _find_folder_track(ptx, fid, folder_lookup) if fid else None
         if track is None or folder_trk is None:
             continue
-        target_bus = _resolve_ancestor_routing_bus(ptx, folder_trk) if auto_route else None
-        if auto_route and not target_bus:
+        target_bus = _resolve_ancestor_routing_bus(ptx, folder_trk) if opts.auto_route else None
+        if opts.auto_route and not target_bus:
             continue
         try:
-            staging = resolve_protools_track_staging(session, track, gain_mode=gain_mode)
+            staging = resolve_protools_track_staging(session, track, gain_mode=opts.gain_mode)
         except (ValueError, OSError) as exc:
             excluded[track.filename] = str(exc)
             continue
@@ -271,9 +275,9 @@ def _inject_virtual_leaves(
         leaf_gains[vname] = (staging.clip_gain_db, staging.fader_db, staging.baked_gain_db)
         virtual_names.append(vname)
 
-    if auto_group_folders and virtual_names:
+    if opts.auto_group_folders and virtual_names:
         _apply_virtual_folder_groups(
-            ptx, virtual_names, link_template_vcas=link_template_vcas, group_type=group_type,
+            ptx, virtual_names, link_template_vcas=opts.link_template_vcas, group_type=opts.group_type,
         )
     return leaf_entries, leaf_gains
 
@@ -368,9 +372,11 @@ def preview_protools_signal_flow(
     excluded: dict[str, str] = {}
     leaf_entries, leaf_gains = _inject_virtual_leaves(
         ptx, session, assignments, folders,
-        auto_route=auto_route, gain_mode=gain_mode,
-        auto_group_folders=auto_group_folders, link_template_vcas=link_template_vcas,
-        group_type=group_type, excluded=excluded,
+        _VirtualLeafOptions(
+            auto_route=auto_route, gain_mode=gain_mode,
+            auto_group_folders=auto_group_folders, link_template_vcas=link_template_vcas, group_type=group_type,
+        ),
+        excluded,
     )
     _prune_preview_empty_branches(ptx, remove_unused_aux_tracks=remove_unused_aux_tracks)
     sf_cfg = dict(session.config)

@@ -15,7 +15,7 @@ from sessionprepgui.tracks.table_controller import TrackTableController
 from sessionprepgui.state import WorkspaceState
 from sessionpreplib.detectors.subsonic import SubsonicDetector
 from sessionpreplib.models import CorrectedAnalysis, DetectorResult, IssueLocation, SessionContext, Severity, TrackContext
-from sessionpreplib.processors.bimodal_normalize import BimodalNormalizeProcessor
+from sessionpreplib.processors.peak_capped_rms import PeakCappedRmsProcessor
 from sessionpreplib.repair_verification import local_rumble
 from sessionpreplib.repairs import RepairRecipe
 
@@ -610,7 +610,7 @@ def test_last_saved_cutoff_can_be_reset_and_back_releases_space_to_transport(edi
 
 def test_processing_menu_tracks_findings_without_hiding_normalization(editor_pane):
     _, _, track, session = editor_pane
-    session.processors = [BimodalNormalizeProcessor()]
+    session.processors = [PeakCappedRmsProcessor()]
     session.processors[0].configure({})
     track.repair_recipe = RepairRecipe()
     track.repair_measurements.clear()

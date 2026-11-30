@@ -43,7 +43,7 @@ class FormBrowseButton(FormActionButton):
         return super().sizeHint().expandedTo(QSize(80, 0))
 
 
-def content_splitter(orientation=Qt.Horizontal) -> QSplitter:
+def content_splitter(orientation=Qt.Orientation.Horizontal) -> QSplitter:
     """Use one painted logical pixel while Qt keeps its larger drag region."""
     splitter = QSplitter(orientation)
     splitter.setHandleWidth(1)
@@ -69,12 +69,13 @@ def settings_scroll_area(page: QWidget) -> QScrollArea:
     """Inset a settings form from the divider and from a visible scroll rail."""
     scroll = QScrollArea()
     scroll.setWidgetResizable(True)
-    scroll.setFrameShape(QScrollArea.NoFrame)
+    scroll.setFrameShape(QScrollArea.Shape.NoFrame)
     layout = page.layout()
 
     def fit_right_gutter(low: int, high: int) -> None:
         right = CONTENT_INSET if high > low else 0
-        layout.setContentsMargins(CONTENT_INSET, CONTENT_INSET, right, 0)
+        if layout is not None:
+            layout.setContentsMargins(CONTENT_INSET, CONTENT_INSET, right, 0)
 
     fit_right_gutter(0, 0)
     scroll.verticalScrollBar().rangeChanged.connect(fit_right_gutter)
@@ -89,8 +90,8 @@ class _PrimaryActionBinding(QObject):
         self.action = action
         self._refreshing = False
         button.setProperty("primaryAction", True)
-        button.setFocusPolicy(Qt.StrongFocus)
-        button.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        button.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         button.setFixedHeight(32)
         button.setIconSize(QSize(16, 16))
         button.installEventFilter(self)
@@ -98,7 +99,7 @@ class _PrimaryActionBinding(QObject):
         self.refresh()
 
     def eventFilter(self, watched, event):
-        if event.type() == QEvent.FontChange:
+        if event.type() == QEvent.Type.FontChange:
             self.refresh()
         return super().eventFilter(watched, event)
 
@@ -130,8 +131,8 @@ def bind_primary_action(toolbar: QToolBar, action: QAction) -> QToolButton:
     button = toolbar.widgetForAction(action)
     if not isinstance(button, QToolButton):
         raise TypeError("Primary actions must already belong to a toolbar")
-    if not hasattr(button, "_primary_action_binding"):
-        button._primary_action_binding = _PrimaryActionBinding(button, action)
+    if button.findChild(_PrimaryActionBinding) is None:
+        _PrimaryActionBinding(button, action)
     return button
 
 

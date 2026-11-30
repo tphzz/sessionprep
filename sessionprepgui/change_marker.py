@@ -34,8 +34,8 @@ def _paint_dot(painter: QPainter, slot: QRectF, color: str) -> None:
     dot = QRectF(slot.center().x() - diameter / 2, slot.center().y() - diameter / 2,
                  diameter, diameter)
     painter.save()
-    painter.setRenderHint(QPainter.Antialiasing)
-    painter.setPen(Qt.NoPen)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setPen(Qt.PenStyle.NoPen)
     painter.setBrush(QColor(color))
     painter.drawEllipse(dot)
     painter.restore()
@@ -65,7 +65,7 @@ class _ChangeMarkerEngine(QIconEngine):
         scale = max(float(scale), 1.0)
         pixmap = QPixmap(QSize(max(1, round(size.width() * scale)),
                                max(1, round(size.height() * scale))))
-        pixmap.fill(Qt.transparent)
+        pixmap.fill(Qt.GlobalColor.transparent)
         pixmap.setDevicePixelRatio(scale)
         painter = QPainter(pixmap)
         self.paint(painter, QRect(0, 0, size.width(), size.height()), mode, state)
@@ -101,7 +101,7 @@ def set_item_marker(item: QTreeWidgetItem, column: int, marked: bool,
     text = (PARENT_TOOLTIP if item.childCount() else tooltip) if marked else ""
     item.setIcon(column, change_marker_icon() if marked else QIcon())
     item.setToolTip(column, text)
-    item.setData(column, Qt.AccessibleDescriptionRole, text or None)
+    item.setData(column, Qt.ItemDataRole.AccessibleDescriptionRole, text or None)
 
 
 class ChangeMarkerSlot(QWidget):
@@ -168,21 +168,21 @@ class MarkerTabBar(QTabBar):
         return self.tabData(index) == _MARKABLE
 
     def set_marked(self, index: int, marked: bool) -> None:
-        current = self.tabButton(index, QTabBar.RightSide)
+        current = self.tabButton(index, QTabBar.ButtonPosition.RightSide)
         if marked and not isinstance(current, _TabSpacer):
-            self.setTabButton(index, QTabBar.RightSide, _TabSpacer(self))
+            self.setTabButton(index, QTabBar.ButtonPosition.RightSide, _TabSpacer(self))
             self._sync_spacers()
         elif not marked and isinstance(current, _TabSpacer):
-            self.setTabButton(index, QTabBar.RightSide, None)
+            self.setTabButton(index, QTabBar.ButtonPosition.RightSide, None)
             current.hide()
             current.deleteLater()
         self.update()
 
     def is_marked(self, index: int) -> bool:
-        return isinstance(self.tabButton(index, QTabBar.RightSide), _TabSpacer)
+        return isinstance(self.tabButton(index, QTabBar.ButtonPosition.RightSide), _TabSpacer)
 
     def _label_width(self, index: int) -> int:
-        return self.fontMetrics().size(Qt.TextShowMnemonic, self.tabText(index)).width()
+        return self.fontMetrics().size(Qt.TextFlag.TextShowMnemonic, self.tabText(index)).width()
 
     def _option(self, index: int) -> QStyleOptionTab:
         option = QStyleOptionTab()
@@ -191,7 +191,7 @@ class MarkerTabBar(QTabBar):
 
     def _sync_spacers(self) -> None:
         for index in range(self.count()):
-            spacer = self.tabButton(index, QTabBar.RightSide)
+            spacer = self.tabButton(index, QTabBar.ButtonPosition.RightSide)
             if not isinstance(spacer, _TabSpacer):
                 continue
             # The tab the style would draw for the label alone (its own padding
@@ -199,17 +199,17 @@ class MarkerTabBar(QTabBar):
             option = self._option(index)
             style = self.style()
             content = QSize(
-                self._label_width(index) + style.pixelMetric(QStyle.PM_TabBarTabHSpace, option, self),
-                self.fontMetrics().height() + style.pixelMetric(QStyle.PM_TabBarTabVSpace, option, self))
-            plain = style.sizeFromContents(QStyle.CT_TabBarTab, option, content, self).width()
+                self._label_width(index) + style.pixelMetric(QStyle.PixelMetric.PM_TabBarTabHSpace, option, self),
+                self.fontMetrics().height() + style.pixelMetric(QStyle.PixelMetric.PM_TabBarTabVSpace, option, self))
+            plain = style.sizeFromContents(QStyle.ContentsType.CT_TabBarTab, option, content, self).width()
             without_spacer = super().tabSizeHint(index).width() - spacer.width()
             width = max(1, plain + MARKER_GAP + MARKER_DOT - without_spacer)
             if width != spacer.width():
                 spacer.setFixedSize(width, MARKER_SLOT)
                 # Resizing a side button does not re-lay out the tabs; attaching
                 # it again does (detach first: re-setting the same widget hides it).
-                self.setTabButton(index, QTabBar.RightSide, None)
-                self.setTabButton(index, QTabBar.RightSide, spacer)
+                self.setTabButton(index, QTabBar.ButtonPosition.RightSide, None)
+                self.setTabButton(index, QTabBar.ButtonPosition.RightSide, spacer)
 
     def event(self, event):
         if event.type() in (QEvent.Polish, QEvent.StyleChange, QEvent.FontChange, QEvent.Show):
@@ -340,7 +340,7 @@ _MARKED_BUTTON_RULE = (
 
 
 def _button_slot(button: QPushButton) -> ChangeMarkerSlot | None:
-    return button.findChild(ChangeMarkerSlot, options=Qt.FindDirectChildrenOnly)
+    return button.findChild(ChangeMarkerSlot, options=Qt.FindChildOption.FindDirectChildrenOnly)
 
 
 def set_button_marker(button: QPushButton, marked: bool, tooltip: str) -> None:
@@ -357,7 +357,7 @@ def set_button_marker(button: QPushButton, marked: bool, tooltip: str) -> None:
         button.setStyleSheet(sheet)
         slot.set_marked(marked)
         button.updateGeometry()  # the resize that follows re-places the dot
-        placer = button.findChild(_ButtonMarkerFilter, options=Qt.FindDirectChildrenOnly)
+        placer = button.findChild(_ButtonMarkerFilter, options=Qt.FindChildOption.FindDirectChildrenOnly)
         if placer is not None:
             placer.place()
     button.setToolTip(tooltip if marked else "")

@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from PySide6.QtWidgets import QDoubleSpinBox, QTableWidget, QTableWidgetItem
 
 from sessionpreplib.models import ProcessorResult, SessionContext, TrackContext, TransferEntry
-from sessionpreplib.processors.bimodal_normalize import BimodalNormalizeProcessor
+from sessionpreplib.processors.peak_capped_rms import PeakCappedRmsProcessor
 from sessionprepgui.state import WorkspaceState
 from sessionprepgui.tracks.table_controller import TrackTableController
 from sessionprepgui.tracks.table_widgets import _DraggableTrackTable, _SetupDragTable
@@ -31,7 +31,7 @@ def test_track_table_controller_populates_ok_silent_and_error_rows(_font_app):
     t_silent = _make_track("sil.wav", gain_db=0.0, cls="Silent")
     t_err = _make_track("bad.wav", status="Error: corrupt")
 
-    proc = BimodalNormalizeProcessor()
+    proc = PeakCappedRmsProcessor()
     proc.configure({})
     session = SessionContext([t_ok, t_silent, t_err], {}, processors=[proc])
     state = WorkspaceState()

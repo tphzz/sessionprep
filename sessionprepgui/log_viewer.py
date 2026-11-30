@@ -108,8 +108,8 @@ class LogViewerWindow(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Log Viewer")
-        self.setWindowFlag(Qt.Window, True)
-        self.setAttribute(Qt.WA_DeleteOnClose, False)
+        self.setWindowFlag(Qt.WindowType.Window, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, False)
         self.setMinimumSize(700, 360)
         self.resize(1000, 650)
 
@@ -142,9 +142,9 @@ class LogViewerWindow(QDialog):
 
         self._table = QTableWidget(0, 4, self)
         self._table.setHorizontalHeaderLabels(["Time", "Level", "Logger", "Message"])
-        self._table.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        self._table.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self._table.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self._table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self._table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self._table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self._table.setAlternatingRowColors(True)
         self._table.setWordWrap(False)
         self._table.setStyleSheet(
@@ -154,10 +154,10 @@ class LogViewerWindow(QDialog):
         self._table.verticalHeader().setDefaultSectionSize(20)
         self._table.verticalHeader().setMinimumSectionSize(18)
         header = self._table.horizontalHeader()
-        header.setSectionResizeMode(0, QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(1, QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(2, QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(3, QHeaderView.Stretch)
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
         self._table.itemSelectionChanged.connect(self._update_copy_enabled)
         layout.addWidget(self._table, 1)
 
@@ -176,7 +176,7 @@ class LogViewerWindow(QDialog):
         bottom.addWidget(self._follow_cb)
 
         spacer = QWidget(self)
-        spacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         bottom.addWidget(spacer)
 
         self._copy_all_btn = FormActionButton("Copy All Rows", self)
@@ -277,7 +277,7 @@ class LogViewerWindow(QDialog):
         ):
             item = QTableWidgetItem(value)
             if column in (0, 1):
-                item.setTextAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+                item.setTextAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
             self._table.setItem(row, column, item)
 
     def _trim_rows(self) -> None:

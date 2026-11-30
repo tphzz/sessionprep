@@ -95,7 +95,9 @@ class NamedPresetPanel(QWidget):
         btn = FormActionButton(text)
         if tooltip:
             btn.setToolTip(tooltip)
-        self.layout().addWidget(btn)
+        layout = self.layout()
+        if layout is not None:
+            layout.addWidget(btn)
         return btn
 
     def _init_ui(self, initial_names: list[str], label: str) -> None:
@@ -212,8 +214,8 @@ class NamedPresetPanel(QWidget):
         reply = QMessageBox.question(
             self, "Delete Preset",
             f"Delete the preset \u201c{current}\u201d?",
-            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
-        if reply != QMessageBox.Yes:
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+        if reply != QMessageBox.StandardButton.Yes:
             return
         idx = self._combo.findText(current)
         self._combo.blockSignals(True)

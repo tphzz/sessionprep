@@ -8,10 +8,15 @@ import os
 import re
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
+InvalidVersion: type[Exception]
+Version: Callable[[str], object] | None
 try:
-    from packaging.version import InvalidVersion, Version
+    from packaging.version import InvalidVersion as _PkgInvalidVersion, Version as _PkgVersion
+    InvalidVersion = _PkgInvalidVersion
+    Version = _PkgVersion
 except ModuleNotFoundError:
     InvalidVersion = ValueError
     Version = None
@@ -157,9 +162,10 @@ def resolve_ref_version(ref_type: str, ref_name: str, commit: str) -> str:
             if nearest not in versions:
                 raise VersionResolutionError("Could not resolve the nearest version tag") from None
             base = versions[nearest]
-            distance = _git(["rev-list", "--count", f"{nearest}..{commit}"], cwd=root)
-            if distance is None or not distance.isdigit():
+            counted = _git(["rev-list", "--count", f"{nearest}..{commit}"], cwd=root)
+            if counted is None or not counted.isdigit():
                 raise VersionResolutionError("Could not count commits since the version tag") from None
+            distance = counted
     # Do not stack a second dev/local suffix on an already-development base.
     base = base.split("+", 1)[0].split(".dev", 1)[0]
     return _normalize_version(

@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import inspect
 import logging
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from numbers import Integral
+from typing import Any
 from urllib.parse import quote
 from ..icons import icon_path
 
@@ -13,7 +14,7 @@ from sessionpreplib.chunks import chunk_sizes, STANDARD_CHUNKS, detect_origin
 from sessionpreplib.detector import TrackDetector
 from sessionpreplib.repair_verification import CheckOutcome, audition_results, detector_check, original_report_track, separate_rumble_finding
 from .repair_options import track_repair_options
-from ..theme import COLORS, FILE_COLOR_TRANSIENT, FILE_COLOR_SUSTAINED
+from ..theme import COLORS, FILE_COLOR_PEAK_CAPPED, FILE_COLOR_RMS_TARGET
 from ..helpers import esc
 from .report_style import REPORT_SECTION_HEADING, REPORT_SECTION_SIZE, REPORT_TITLE_SIZE
 from .verification import (
@@ -565,13 +566,13 @@ def render_fader_table_html(session) -> str:
             is_clipped = bool(clip_r.data.get("is_clipped"))
 
         if "Peak" in classification:
-            type_color = FILE_COLOR_TRANSIENT.name()
+            type_color = FILE_COLOR_PEAK_CAPPED.name()
         elif classification == "Noise Floor":
             type_color = COLORS["attention"]
         elif classification == "Skip":
             type_color = COLORS["dim"]
         else:
-            type_color = FILE_COLOR_SUSTAINED.name()
+            type_color = FILE_COLOR_RMS_TARGET.name()
         status_color = COLORS["problems"] if is_clipped else COLORS["clean"]
         status_label = "CLIP" if is_clipped else "OK"
 
@@ -765,20 +766,32 @@ def _build_finding_row_dict(
     }
 
 
+@dataclass(frozen=True, slots=True)
+class _FindingEntry:
+    row_id: str
+    det_id: str
+    result: Any
+    local_check: Any
+
+
+@dataclass(frozen=True, slots=True)
+class _FindingRowContext:
+    track: Any
+    original_track: Any
+    repairs: Any
+    config: dict[str, Any]
+    pending: bool
+    show_clean: bool
+
+
 def _prepare_finding_row(
-    row_id: str,
-    det_id: str,
-    result,
-    local_check,
-    *,
-    track,
-    original_track,
-    detector,
-    repairs,
-    config: dict,
-    pending: bool,
-    show_clean: bool,
+    finding: _FindingEntry,
+    detector: Any,
+    context: _FindingRowContext,
 ) -> dict | None:
+    row_id, det_id, result, local_check = finding.row_id, finding.det_id, finding.result, finding.local_check
+    track, original_track, repairs = context.track, context.original_track, context.repairs
+    config, pending, show_clean = context.config, context.pending, context.show_clean
     is_local = local_check is not None
     check = None
     paired = track.repair_recipe.active or pending or track._cache.get("repair_error")
@@ -809,8 +822,8 @@ def _prepare_finding_row(
     if not show_clean and severity == "clean" and not (check and check.corrected and check.corrected.error):
         return None
     if detector:
-        context = original_track if check and result is check.original else track
-        fragment = detector.render_html(result, context)
+        render_track = original_track if check and result is check.original else track
+        fragment = detector.render_html(result, render_track)
         if not fragment:
             return None
     else:
@@ -862,19 +875,10 @@ def prepare_track_report(track, session=None, *, show_clean: bool = True,
         pending = bool(track._cache.get("repair_verification_pending"))
         config = session.config if session else {}
         original_track = original_report_track(track, session)
+        finding_ctx = _FindingRowContext(track, original_track, repairs, config, pending, show_clean)
         for row_id, det_id, result, local_check in _track_findings(track, config):
             row = _prepare_finding_row(
-                row_id,
-                det_id,
-                result,
-                local_check,
-                track=track,
-                original_track=original_track,
-                detector=det_map.get(det_id),
-                repairs=repairs,
-                config=config,
-                pending=pending,
-                show_clean=show_clean,
+                _FindingEntry(row_id, det_id, result, local_check), det_map.get(det_id), finding_ctx
             )
             if row is not None:
                 rows.append(row)

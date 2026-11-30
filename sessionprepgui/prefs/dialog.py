@@ -32,7 +32,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..settings import _build_default_config_preset
-from .config_pages import build_config_pages, load_config_widgets, read_config_widgets
+from .config_pages import TemplateEditorWidget, build_config_pages, load_config_widgets, read_config_widgets
 from .help_controller import SettingsHelpController
 from .page_colors import ColorsPage
 from .page_general import GeneralPage
@@ -77,7 +77,7 @@ class PreferencesDialog(QDialog):
 
         # Pipeline widget registry (built by build_config_pages)
         self._cfg_widgets: dict = {}
-        self._cfg_daw_custom_widgets: dict[str, QWidget] = {}
+        self._cfg_daw_custom_widgets: dict[str, TemplateEditorWidget] = {}
 
         # Pages
         self._general_page = GeneralPage()
@@ -171,9 +171,9 @@ class PreferencesDialog(QDialog):
         install_tab_marker(self._tabs, self._global_tab_index)
         install_tab_marker(self._tabs, self._preset_tab_index)
 
-        btn_box = QDialogButtonBox(QDialogButtonBox.Cancel | QDialogButtonBox.Save)
+        btn_box = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel | QDialogButtonBox.StandardButton.Save)
         btn_box.setContentsMargins(WINDOW_MARGIN, 0, WINDOW_MARGIN, 0)
-        self._save_btn = btn_box.button(QDialogButtonBox.Save)
+        self._save_btn = btn_box.button(QDialogButtonBox.StandardButton.Save)
         self._save_btn.setText("Save Preferences")
         install_button_marker(self._save_btn)
         self._save_btn.setDefault(True)
@@ -223,7 +223,7 @@ class PreferencesDialog(QDialog):
     def _populate_global_pages(self) -> None:
         def add(key: str, label: str, page: QWidget) -> QTreeWidgetItem:
             item = QTreeWidgetItem(self._global_tree, [label, ""])
-            item.setFont(0, QFont("", -1, QFont.Bold))
+            item.setFont(0, QFont("", -1, QFont.Weight.Bold))
             self._register_page(item, page, self._global_stack, self._global_page_index)
             self._global_item_keys[id(item)] = key
             return item
@@ -276,8 +276,8 @@ class PreferencesDialog(QDialog):
         tree.setMinimumWidth(min_w)
         tree.setMaximumWidth(max_w)
         tree.header().setStretchLastSection(False)
-        tree.header().setSectionResizeMode(0, QHeaderView.Stretch)
-        tree.header().setSectionResizeMode(1, QHeaderView.Fixed)
+        tree.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        tree.header().setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
         tree.setColumnWidth(1, MARKER_COLUMN_WIDTH)
         return tree
 

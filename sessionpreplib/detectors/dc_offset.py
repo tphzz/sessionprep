@@ -46,7 +46,8 @@ class DCOffsetDetector(TrackDetector):
         self.warn_db = config.get("dc_offset_warn_db", -40.0)
 
     def analyze(self, track: TrackContext) -> DetectorResult:
-        if is_silent(track):
+        data = track.audio_data
+        if is_silent(track) or data is None:
             return DetectorResult(
                 detector_id=self.id,
                 severity=Severity.CLEAN,
@@ -55,7 +56,6 @@ class DCOffsetDetector(TrackDetector):
                 data={"dc_db": float(-np.inf), "dc_warn": False},
             )
 
-        data = track.audio_data
         means = np.atleast_1d(np.mean(data, axis=0, dtype=np.float64)) if data.size else np.array([])
         dc_linear = float(np.max(np.abs(means), initial=0))
         dc_db = linear_to_db(dc_linear)

@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from types import SimpleNamespace
-
+from sessionpreplib.daw_processors import DawProjectDawProcessor, ProToolsDawProcessor
 from sessionpreplib.models import SessionContext, TrackContext
+from sessionpreplib.topology import TopologyMapping
 from sessionprepgui.settings import build_defaults
 from sessionprepgui.state import WorkspaceState
 
@@ -34,13 +34,13 @@ def test_workspace_state_emits_signals_on_transitions(_font_app):
         duration_sec=1.0,
     )
     session = SessionContext(tracks=[track], config={})
-    dp = SimpleNamespace(id="dawproject", fader_ceiling_db=12.0)
+    dp = DawProjectDawProcessor()
 
     state.session = session
     state.session = session  # identity repeat does not re-emit
     state.current_track = track
     state.summary = {"total_files": 1}
-    state.topo_topology = SimpleNamespace(entries=[])
+    state.topo_topology = TopologyMapping(entries=[])
     state.session_groups = [{"name": "Drums"}]
     state.active_daw_processor = dp
     state.selected_detector_overlays = {"clipping"}
@@ -59,7 +59,7 @@ def test_workspace_state_flat_config_includes_overrides_and_fader_ceiling(_font_
     cfg = build_defaults()
     state = WorkspaceState(config=cfg)
     state.session_overrides["analysis.window"] = 250
-    state.active_daw_processor = SimpleNamespace(id="pt", fader_ceiling_db=12.0)
+    state.active_daw_processor = ProToolsDawProcessor()
 
     flat = state.flat_config()
     assert flat["window"] == 250

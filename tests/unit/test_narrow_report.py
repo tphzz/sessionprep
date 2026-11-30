@@ -14,7 +14,7 @@ from sessionprepgui.detail.help_panel import FileReportPane, stack_two_column_ro
 from sessionprepgui.detail.report import prepare_track_report, render_prepared_track_report
 from sessionprepgui.theme import COLORS
 from sessionpreplib.models import DetectorResult, ProcessorResult, SessionContext, Severity, TrackContext
-from sessionpreplib.processors.bimodal_normalize import BimodalNormalizeProcessor
+from sessionpreplib.processors.peak_capped_rms import PeakCappedRmsProcessor
 
 
 @pytest.fixture(scope="module")
@@ -51,7 +51,7 @@ class _Detector:
 
 
 def _session(classification="Sustained", method="RMS", **data):
-    processor = BimodalNormalizeProcessor()
+    processor = PeakCappedRmsProcessor()
     processor.configure({})
     values = {"detected_peak_db": -9.1, "detected_rms_db": -22.0, "rms_anchor_label": "p95",
               "target_peak": -6.0, "target_rms": -16.0, "gain_for_peak": 3.1,
@@ -71,7 +71,7 @@ def _session(classification="Sustained", method="RMS", **data):
 # ── Normalization ────────────────────────────────────────────────────────
 
 def _normalization(**kw):
-    processor = BimodalNormalizeProcessor()
+    processor = PeakCappedRmsProcessor()
     processor.configure({})
     track, session = _session(**kw)
     result = track.processor_results[processor.id]
@@ -114,11 +114,11 @@ def test_prepared_report_carries_a_narrow_header():
 
 
 def test_processors_without_narrow_fall_back_to_their_compact_fragment():
-    class CompactOnly(BimodalNormalizeProcessor):
+    class CompactOnly(PeakCappedRmsProcessor):
         def render_html(self, result, track=None, *, verbose=False, compact=False):
             return "<div>COMPACT</div>" if compact else "<div>WIDE</div>"
 
-    class Legacy(BimodalNormalizeProcessor):
+    class Legacy(PeakCappedRmsProcessor):
         def render_html(self, result, track=None, *, verbose=False):
             return "<div>LEGACY</div>"
 
@@ -324,7 +324,7 @@ def test_restacking_help_keeps_the_reading_passage(qapp, pane, monkeypatch):
 
 
 def test_kwargs_processor_gets_its_compact_fragment_in_the_narrow_layout():
-    class KwargsOnly(BimodalNormalizeProcessor):
+    class KwargsOnly(PeakCappedRmsProcessor):
         def render_html(self, result, track=None, **kw):
             return "<div>COMPACT</div>" if kw.get("compact") else "<div>WIDE</div>"
 
@@ -336,7 +336,7 @@ def test_kwargs_processor_gets_its_compact_fragment_in_the_narrow_layout():
 
 
 def test_failing_layout_variants_fall_back_to_the_wider_fragment():
-    class Fragile(BimodalNormalizeProcessor):
+    class Fragile(PeakCappedRmsProcessor):
         def render_html(self, result, track=None, *, verbose=False, compact=False, narrow=False):
             if narrow:
                 raise ValueError("narrow renderer bug")

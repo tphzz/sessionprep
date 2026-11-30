@@ -28,14 +28,14 @@ def create_runtime_daw_processors(
     """
     processors: list[DawProcessor] = []
 
-    for inst in ProToolsDawProcessor.create_instances(flat_config):
-        inst.configure(flat_config)
-        if include_disabled or inst.enabled:
-            processors.append(inst)
+    for pt_inst in ProToolsDawProcessor.create_instances(flat_config):
+        pt_inst.configure(flat_config)
+        if include_disabled or pt_inst.enabled:
+            processors.append(pt_inst)
 
-    for inst in DawProjectDawProcessor.create_instances(flat_config):
-        inst.configure(flat_config)
-        if include_disabled or inst.enabled:
-            processors.append(inst)
+    for dp_inst in DawProjectDawProcessor.create_instances(flat_config):
+        dp_inst.configure(flat_config)
+        if include_disabled or dp_inst.enabled:
+            processors.append(dp_inst)
 
     return processors

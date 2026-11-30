@@ -23,7 +23,7 @@ from sessionprepgui.tracks.phase2_page import Phase2Page
 from sessionprepgui.tracks.table_controller import _mode_display_info
 from sessionprepgui.widgets import TableCellDoubleSpinBox
 from sessionpreplib.models import ProcessorResult, SessionContext, TrackContext
-from sessionpreplib.processors.bimodal_normalize import BimodalNormalizeProcessor
+from sessionpreplib.processors.peak_capped_rms import PeakCappedRmsProcessor
 
 
 @pytest.fixture(scope="module")
@@ -77,7 +77,7 @@ def test_mode_display_info_labels_and_group_tooltips():
 
 
 def test_report_browser_peak_link_emits_peak_jump_requested(qapp):
-    proc = BimodalNormalizeProcessor()
+    proc = PeakCappedRmsProcessor()
     proc.configure({})
     tr = _mk_track("Vocal.wav")
     tr.processor_results[proc.id] = ProcessorResult(
@@ -266,7 +266,7 @@ def test_gui_live_aes17_toggle_and_preferences_validation_and_mode_refresh(qapp,
     page = Phase2Page(build_defaults())
     try:
         state = WorkspaceState(config=build_defaults())
-        proc = BimodalNormalizeProcessor()
+        proc = PeakCappedRmsProcessor()
         proc.configure({"dbfs_convention": "standard"})
         tr = _mk_track("Lead.wav")
         tr.processor_results[proc.id] = ProcessorResult(

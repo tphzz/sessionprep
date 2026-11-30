@@ -33,6 +33,7 @@ from sessionpreplib.detector import TrackDetector
 from sessionpreplib.detectors import default_detectors
 from sessionpreplib.models import (
     CorrectedAnalysis,
+    RmsMeasurementKey,
     DetectorResult,
     IssueLocation,
     LifecyclePhase,
@@ -213,7 +214,7 @@ def _deser_issue(d: dict) -> IssueLocation:
 
 
 def _ser_detector_result(r: DetectorResult) -> dict:
-    nonfinite = []
+    nonfinite: list[str] = []
     result = {
         "detector_id": r.detector_id,
         "severity": r.severity.value,
@@ -293,7 +294,36 @@ def _ser_processor_result(r: ProcessorResult) -> dict:
         result["gain_db_nonfinite"] = str(r.gain_db)
     if nonfinite:
         result["nonfinite"] = nonfinite
+    if r.measurement_key is not None:
+        result["measurement_key"] = asdict(r.measurement_key)
     return result
+
+
+_LEGACY_MEASURED_KEYS = (
+    "_measured_window_ms",
+    "_measured_stereo_mode",
+    "_measured_gate_relative_db",
+    "_measured_anchor_spec",
+)
+
+
+def _validate_measurement_key_fields(
+    window_ms: Any, stereo_mode: Any, gate_relative_db: Any, anchor_spec: Any,
+) -> RmsMeasurementKey:
+    if (
+        type(window_ms) is not int
+        or not isinstance(stereo_mode, str)
+        or type(gate_relative_db) not in (int, float)
+        or not math.isfinite(float(gate_relative_db))
+        or not isinstance(anchor_spec, str)
+    ):
+        raise ValueError("Invalid measurement_key in processor result.")
+    return RmsMeasurementKey(
+        window_ms=window_ms,
+        stereo_mode=stereo_mode,
+        gate_relative_db=float(gate_relative_db),
+        anchor_spec=anchor_spec,
+    )
 
 
 def _deser_processor_result(d: dict) -> ProcessorResult:
@@ -308,6 +338,26 @@ def _deser_processor_result(d: dict) -> ProcessorResult:
     else:
         raw_g = d.get("gain_db", 0.0)
         gain_db = float(raw_g) if raw_g is not None else 0.0
+    mkey: RmsMeasurementKey | None = None
+    raw_mkey = d.get("measurement_key")
+    if raw_mkey is not None:
+        if not isinstance(raw_mkey, dict) or not {"window_ms", "stereo_mode", "gate_relative_db", "anchor_spec"} <= raw_mkey.keys():
+            raise ValueError("Invalid measurement_key in processor result.")
+        mkey = _validate_measurement_key_fields(
+            raw_mkey["window_ms"],
+            raw_mkey["stereo_mode"],
+            raw_mkey["gate_relative_db"],
+            raw_mkey["anchor_spec"],
+        )
+    elif all(k in data for k in _LEGACY_MEASURED_KEYS):
+        mkey = _validate_measurement_key_fields(
+            data["_measured_window_ms"],
+            data["_measured_stereo_mode"],
+            data["_measured_gate_relative_db"],
+            data["_measured_anchor_spec"],
+        )
+    for k in _LEGACY_MEASURED_KEYS:
+        data.pop(k, None)
     return ProcessorResult(
         processor_id=d["processor_id"],
         gain_db=gain_db,
@@ -315,6 +365,7 @@ def _deser_processor_result(d: dict) -> ProcessorResult:
         method=d.get("method", ""),
         data=data,
         error=d.get("error"),
+        measurement_key=mkey,
     )
 
 
@@ -376,13 +427,14 @@ def _serialize_track(track: TrackContext) -> dict:
     if track.source_file_revision is not None:
         data["source_file_revision"] = track.source_file_revision
     if matches_file and track.corrected_analysis is not None and track.repair_recipe.active:
-        data["corrected_analysis"] = {
+        corrected_payload: dict[str, Any] = {
             "key": track.corrected_analysis.key,
             "results": {k: _ser_detector_result(v) for k, v in track.corrected_analysis.results.items()},
         }
         if track.corrected_analysis.support_results:
-            data["corrected_analysis"]["support_results"] = {
+            corrected_payload["support_results"] = {
                 k: _ser_detector_result(v) for k, v in track.corrected_analysis.support_results.items()}
+        data["corrected_analysis"] = corrected_payload
     if track.repair_measurements:
         data["repair_measurements"] = _make_json_safe(track.repair_measurements)
     if "repair_error" in track._cache:

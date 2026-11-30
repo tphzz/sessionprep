@@ -4,6 +4,7 @@ from __future__ import annotations
 from concurrent.futures import CancelledError
 from dataclasses import dataclass
 from functools import lru_cache
+from typing import Any
 
 import numpy as np
 from scipy import fft, signal
@@ -354,7 +355,23 @@ def _endpoint_model(band, start, stop, rate, quantum, previous):
         span = min(span * 2, limit)
 
 
-def _window_amplitudes(channel, start, stop, rate, weights, n_fft, quantum, bands, previous, cutoffs):
+@dataclass(frozen=True, slots=True)
+class _WindowAmplitudeSpec:
+    start: int
+    stop: int
+    rate: float
+    weights: np.ndarray
+    n_fft: int
+    cutoffs: list[np.ndarray]
+    quantum: float
+    bands: list[_EndpointBand]
+    previous: list[Any]
+
+
+def _window_amplitudes(channel: np.ndarray, spec: _WindowAmplitudeSpec):
+    start, stop = spec.start, spec.stop
+    rate, weights, n_fft, cutoffs = spec.rate, spec.weights, spec.n_fft, spec.cutoffs
+    quantum, bands, previous = spec.quantum, spec.bands, spec.previous
     residual = channel[start:stop]
     if len(residual) == 1:
         level = abs(residual[0] * weights[0])
@@ -470,7 +487,8 @@ def _peak_spectrogram(channels, rate, width, hop, window, frequencies, max_colum
             if not frame.any():
                 continue
             spectrum, boundaries = _window_amplitudes(
-                channel, lo, hi, rate, weights, n_fft, quanta[ch], bands[ch], previous[ch], cutoffs
+                channel,
+                _WindowAmplitudeSpec(lo, hi, rate, weights, n_fft, cutoffs, quanta[ch], bands[ch], previous[ch]),
             )
             amplitude = spectrum[first:last + 1]
             if cutoffs:

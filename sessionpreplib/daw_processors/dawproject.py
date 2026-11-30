@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from dataclasses import dataclass
 import logging
 import math
 import os
@@ -14,7 +16,7 @@ from typing import Any
 
 from ..daw_processor import DawProcessor
 from ..file_io import atomic_writer
-from ..models import DawCommand, DawCommandResult, ParamSpec, SessionContext, TrackContext
+from ..models import DawCommand, DawCommandResult, DawprojectDawState, ParamSpec, SessionContext, TrackContext
 from ..signal_flow import (
     GAIN_MODE_TRIM_AND_FADER,
     GAIN_MODE_TRIM_UNITY,
@@ -456,27 +458,48 @@ def _collect_leaf_signal_flow_inputs(
     return leaf_cids, leaf_entries, leaf_gains
 
 
+@dataclass(frozen=True, slots=True)
+class _DawprojectStageOptions:
+    gain_mode: str = GAIN_MODE_TRIM_AND_FADER
+    insert_track_trim: bool = True
+    trim_plugin: str = "auto"
+    apply_trim_gain: bool = False
+    stage_bus_faders: bool = True
+    pan_law_db: float = -3.0
+    remove_unused_buses: bool = True
+    fader_ceiling_db: float = 6.0
+    bus_fader_overrides: dict[str, float] | None = None
+
+    @classmethod
+    def from_mapping(cls, raw: Mapping[str, Any] | None) -> _DawprojectStageOptions:
+        opts = raw or {}
+        overrides = opts.get("bus_fader_overrides")
+        return cls(
+            gain_mode=str(opts.get("gain_mode", GAIN_MODE_TRIM_AND_FADER)),
+            insert_track_trim=bool(opts.get("insert_track_trim", True)),
+            trim_plugin=str(opts.get("trim_plugin", "auto") or "auto"),
+            apply_trim_gain=bool(opts.get("apply_trim_gain", False)),
+            stage_bus_faders=bool(opts.get("stage_bus_faders", True)),
+            pan_law_db=float(opts.get("pan_law_db", -3.0)),
+            remove_unused_buses=bool(opts.get("remove_unused_buses", True)),
+            fader_ceiling_db=float(opts.get("fader_ceiling_db", 6.0)),
+            bus_fader_overrides=overrides if isinstance(overrides, dict) else None,
+        )
+
+
 def _apply_signal_flow_and_trims(
     source: zipfile.ZipFile,
     root: Any,
     session: SessionContext,
     leaf_xml_records: list[tuple[str, Any, TrackContext, TrackStagingPlan, str]],
-    *,
-    gain_mode: str,
-    insert_track_trim: bool,
-    trim_plugin: str = "auto",
-    apply_trim_gain: bool,
-    stage_bus_faders: bool,
-    pan_law_db: float,
-    fader_ceiling_db: float,
-    bus_fader_overrides: dict[str, float] | None,
+    opts: _DawprojectStageOptions,
     used_members: set[str],
     extra_blobs: dict[str, bytes],
 ) -> SignalFlowGraph | None:
     """Insert Slot 1 VST3 trims on leaves/busses, run signal-flow DAG, and patch staged channel volumes."""
     if not leaf_xml_records:
         return None
-    pref = normalize_dawproject_trim_plugin(trim_plugin)
+    pref = normalize_dawproject_trim_plugin(opts.trim_plugin)
     names_lc = {m.replace("\\", "/").lower(): m for m in source.namelist()}
 
     def _read_member(rel: str) -> bytes | None:
@@ -486,9 +509,9 @@ def _apply_signal_flow_and_trims(
     next_id = _next_xml_id_factory(root)
     state_counter = [0]
     mmap = dawproject_xml_to_mixer_session(
-        root, _read_member, apply_trim_gain=apply_trim_gain, preferred_trim_plugin=pref,
+        root, _read_member, apply_trim_gain=opts.apply_trim_gain, preferred_trim_plugin=pref,
     )
-    if pref != "auto" and (insert_track_trim or apply_trim_gain):
+    if pref != "auto" and (opts.insert_track_trim or opts.apply_trim_gain):
         if not any(d.trim_info.plugin_id == pref for d in mmap.donors):
             log.warning(
                 "Requested DAWproject VST3 gain insert %r not found as a valid donor in template; "
@@ -497,39 +520,39 @@ def _apply_signal_flow_and_trims(
             )
     plan_overrides = (
         _insert_leaf_vst3_trims(
-            root, leaf_xml_records, mmap.donors, apply_trim_gain=apply_trim_gain, trim_plugin=pref,
+            root, leaf_xml_records, mmap.donors, apply_trim_gain=opts.apply_trim_gain, trim_plugin=pref,
             next_id=next_id, used_members=used_members, state_counter=state_counter, extra_blobs=extra_blobs,
         )
-        if insert_track_trim
+        if opts.insert_track_trim
         else {}
     )
     leaf_cids, leaf_entries, leaf_gains = _collect_leaf_signal_flow_inputs(leaf_xml_records, plan_overrides, mmap)
     cal_donor = select_vst3_trim_donor(mmap.donors, "Stereo", require_calibrated=True, preferred_plugin_id=pref)
     limits = dawproject_host_limits(
-        fader_ceiling_db,
+        opts.fader_ceiling_db,
         leaf_trim_min_db=cal_donor.trim_info.min_db if cal_donor else None,
         leaf_trim_max_db=cal_donor.trim_info.max_db if cal_donor else None,
     )
     allow_conv = (
-        apply_trim_gain
+        opts.apply_trim_gain
         and has_calibrated_vst3_trim_donor(mmap.donors, preferred_plugin_id=pref)
-        and gain_mode == GAIN_MODE_TRIM_AND_FADER
-        and stage_bus_faders
+        and opts.gain_mode == GAIN_MODE_TRIM_AND_FADER
+        and opts.stage_bus_faders
     )
     graph = build_signal_flow(
         mmap.mixer, None, dict(session.config),
-        host_limits=limits, pan_law_db=pan_law_db,
-        stage_bus_faders=stage_bus_faders, attenuate_only=(gain_mode != GAIN_MODE_TRIM_UNITY),
+        host_limits=limits, pan_law_db=opts.pan_law_db,
+        stage_bus_faders=opts.stage_bus_faders, attenuate_only=(opts.gain_mode != GAIN_MODE_TRIM_UNITY),
         strict_slot_a=False, allow_leaf_convergence=allow_conv,
         leaf_loader=lambda nm: _load_transfer_leaf_audio(*leaf_entries[nm.lower()]) if nm.lower() in leaf_entries else None,
-        leaf_gains=leaf_gains, bus_fader_overrides=bus_fader_overrides,
+        leaf_gains=leaf_gains, bus_fader_overrides=opts.bus_fader_overrides,
     )
     failed_bus_cids = (
         _patch_graph_bus_trims(
             root, graph, mmap, _read_member, trim_plugin=pref, next_id=next_id,
             used_members=used_members, state_counter=state_counter, extra_blobs=extra_blobs,
         )
-        if apply_trim_gain
+        if opts.apply_trim_gain
         else set()
     )
     _patch_graph_channel_volumes(root, graph, mmap, leaf_cids, next_id, skip_cids=failed_bus_cids)
@@ -566,34 +589,38 @@ def _write_dawproject_archive(
             archive.write(src_filepath, arcname=arcname, compress_type=zipfile.ZIP_STORED)
 
 
+@dataclass(frozen=True, slots=True)
+class _TemplateSaveSpec:
+    output_path: Path
+    project: Any
+    additions: list[Any]
+    embedded_files: list[tuple[str, str]]
+    replace_existing: bool
+    session: SessionContext | None = None
+    stage_options: _DawprojectStageOptions | None = None
+    used_members: set[str] | None = None
+
+
 def _save_template(
-    source,
-    root,
-    output_path,
-    project,
-    additions,
-    embedded_files,
-    replace_existing,
-    *,
-    session: SessionContext | None = None,
-    stage_options: dict[str, Any] | None = None,
-    used_members: set[str] | None = None,
+    source: zipfile.ZipFile,
+    root: Any,
+    spec: _TemplateSaveSpec,
 ) -> tuple[list[str], list[str], SignalFlowGraph | None]:
     """Append new tracks, prune empty folders/buses, apply VST3 trims/signal flow, and write ZIP."""
     from lxml import etree
 
-    template = Path(source.filename)
-    opts = stage_options or {}
-    members_seen = used_members if used_members is not None else {m.replace("\\", "/").lower() for m in source.namelist()}
+    template = Path(source.filename or "")
+    opts = spec.stage_options or _DawprojectStageOptions()
+    members_seen = spec.used_members if spec.used_members is not None else {m.replace("\\", "/").lower() for m in source.namelist()}
     extra_blobs: dict[str, bytes] = {}
-    with atomic_writer(output_path, binary=True, replace_existing=replace_existing) as stream:
+    with atomic_writer(spec.output_path, binary=True, replace_existing=spec.replace_existing) as stream:
         for item in root.iterfind(".//*[@path]"):
             path = item.get("path")
             if (item.get("external") in ("true", "1") and path and "://" not in path
                     and not Path(path).is_absolute() and not PureWindowsPath(path).is_absolute()):
                 item.set("path", (template.parent / path).resolve().as_posix())
 
-        folders, channels = _index_structure_elements(root, project)
+        folders, channels = _index_structure_elements(root, spec.project)
         arrangement = root.find("Arrangement")
         if arrangement is None:
             arrangement = etree.Element("Arrangement")
@@ -604,7 +631,7 @@ def _save_template(
             arrangement.insert(0, lanes)
 
         leaf_xml_records: list[tuple[str, Any, TrackContext, TrackStagingPlan, str]] = []
-        for folder, track, lane, dest_channel, out_tc, plan in additions:
+        for folder, track, lane, dest_channel, out_tc, plan in spec.additions:
             element = folders[folder.id]
             if dest_channel is not None and dest_channel.id in channels:
                 channels[dest_channel.id].set("id", dest_channel.id)
@@ -615,27 +642,13 @@ def _save_template(
             leaf_xml_records.append((track.name or "", trk_el, out_tc, plan, fmt))
 
         removed_folders, removed_dests = _prune_empty_dawproject_folders(root)
-        removed_buses = (
-            prune_orphaned_submix_channels_xml(root, removed_dests)
-            if bool(opts.get("remove_unused_buses", True))
-            else []
-        )
+        removed_buses = prune_orphaned_submix_channels_xml(root, removed_dests) if opts.remove_unused_buses else []
         graph: SignalFlowGraph | None = None
-        if session is not None and leaf_xml_records:
+        if spec.session is not None and leaf_xml_records:
             graph = _apply_signal_flow_and_trims(
-                source, root, session, leaf_xml_records,
-                gain_mode=str(opts.get("gain_mode", GAIN_MODE_TRIM_AND_FADER)),
-                insert_track_trim=bool(opts.get("insert_track_trim", True)),
-                trim_plugin=str(opts.get("trim_plugin", "auto") or "auto"),
-                apply_trim_gain=bool(opts.get("apply_trim_gain", False)),
-                stage_bus_faders=bool(opts.get("stage_bus_faders", True)),
-                pan_law_db=float(opts.get("pan_law_db", -3.0)),
-                fader_ceiling_db=float(opts.get("fader_ceiling_db", 6.0)),
-                bus_fader_overrides=opts.get("bus_fader_overrides"),
-                used_members=members_seen,
-                extra_blobs=extra_blobs,
+                source, root, spec.session, leaf_xml_records, opts, members_seen, extra_blobs,
             )
-        _write_dawproject_archive(stream, source, root, extra_blobs, embedded_files)
+        _write_dawproject_archive(stream, source, root, extra_blobs, spec.embedded_files)
     return removed_folders, removed_buses, graph
 
 
@@ -855,7 +868,7 @@ class DawProjectDawProcessor(DawProcessor):
         }
         track_order = {fid: eids for fid, eids in track_order.items() if eids}
 
-        new_state: dict[str, Any] = {
+        new_state: DawprojectDawState = {
             "folders": folders,
             "assignments": assignments,
         }
@@ -863,7 +876,7 @@ class DawProjectDawProcessor(DawProcessor):
             new_state["track_order"] = track_order
         if isinstance(dp_state.get("bus_fader_overrides"), dict) and dp_state["bus_fader_overrides"]:
             new_state["bus_fader_overrides"] = dict(dp_state["bus_fader_overrides"])
-        session.daw_state[self.id] = new_state
+        session.daw_state[self.id] = dict(new_state)
         return session
 
     def _walk_structure(
@@ -1025,11 +1038,14 @@ class DawProjectDawProcessor(DawProcessor):
                 raise ValueError("Choose a different output path to preserve the DAWproject template.")
             path.parent.mkdir(parents=True, exist_ok=True)
             removed_folders, removed_buses, graph = _save_template(
-                template, root, path, project, additions, embedded_files,
-                replace_existing=not session.config.get("_batch_transfer", False),
-                session=session,
-                stage_options=self._stage_options_from_session(session),
-                used_members=used_members,
+                template, root,
+                _TemplateSaveSpec(
+                    output_path=path, project=project, additions=additions, embedded_files=embedded_files,
+                    replace_existing=not session.config.get("_batch_transfer", False),
+                    session=session,
+                    stage_options=_DawprojectStageOptions.from_mapping(self._stage_options_from_session(session)),
+                    used_members=used_members,
+                ),
             )
             if graph is not None:
                 session.daw_state.setdefault(self.id, {})["signal_flow"] = graph.to_dict()

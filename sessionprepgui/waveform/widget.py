@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -15,6 +16,18 @@ from .compute import WaveformLoadWorker, _mel_to_hz  # noqa: F401 (re-export)
 from .overlay import draw_issue_overlays, draw_time_scale, issue_y_bounds
 from .renderer import WaveformRenderCtx, WaveformRenderer
 from .spectrogram import SpecRenderCtx, SpectrogramRenderer
+
+
+@dataclass(frozen=True, slots=True)
+class _KeptRegionPaintSpec:
+    x0: int
+    draw_w: int
+    draw_h: int
+    lo: int
+    hi: int
+    start_pad_smp: int
+    end_pad_smp: int
+    base_name: str
 
 
 class WaveformWidget(QWidget):
@@ -82,7 +95,7 @@ class WaveformWidget(QWidget):
         self._scroll_timer.timeout.connect(self._flush_scroll)
         self.setMinimumHeight(80)
         self.setMouseTracking(True)
-        self.setFocusPolicy(Qt.StrongFocus)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
     # ── Data management ────────────────────────────────────────────────────
 
@@ -368,18 +381,18 @@ class WaveformWidget(QWidget):
         self._bg_pixmap._logical_size = sz
 
         bg_painter = QPainter(self._bg_pixmap)
-        bg_painter.setRenderHint(QPainter.Antialiasing, True)
+        bg_painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         bg_painter.fillRect(0, 0, w, h, QColor(COLORS["bg"]))
 
         if self._loading:
             bg_painter.setPen(QPen(QColor(COLORS["dim"])))
-            bg_painter.drawText(self.rect(), Qt.AlignCenter, "Loading waveform\u2026")
+            bg_painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "Loading waveform\u2026")
             bg_painter.end()
             return
 
         if not self._channels or self._total_samples == 0:
             bg_painter.setPen(QPen(QColor(COLORS["dim"])))
-            bg_painter.drawText(self.rect(), Qt.AlignCenter, "No waveform")
+            bg_painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "No waveform")
             bg_painter.end()
             return
 
@@ -415,7 +428,7 @@ class WaveformWidget(QWidget):
             painter.setPen(QPen(QColor(COLORS["dim"])))
             painter.drawText(
                 self.rect(),
-                Qt.AlignCenter,
+                Qt.AlignmentFlag.AlignCenter,
                 "Loading waveform…" if self._loading else "No waveform",
             )
             painter.end()
@@ -432,7 +445,7 @@ class WaveformWidget(QWidget):
         elif self._bg_pixmap is not None:
             painter.drawPixmap(0, 0, self._bg_pixmap)
 
-        painter.setRenderHint(QPainter.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         x0, draw_w = self._draw_area()
         draw_h = h - self._MARGIN_BOTTOM
         self._paint_strip_silence_overlay(painter, x0, draw_w, draw_h)
@@ -488,7 +501,11 @@ class WaveformWidget(QWidget):
         painter.setClipRect(x0, 0, draw_w, dh)
         lo, hi = self._visible_strip_slice(regions, starts)
         self._paint_stripped_gaps(painter, x0, draw_w, dh, regions, lo, hi, sr)
-        self._paint_kept_regions(painter, x0, draw_w, dh, regions, lo, hi, start_pad_smp, end_pad_smp, base_name)
+        self._paint_kept_regions(
+            painter,
+            regions,
+            _KeptRegionPaintSpec(x0, draw_w, dh, lo, hi, start_pad_smp, end_pad_smp, base_name),
+        )
         self._paint_strip_threshold_lines(painter, x0, draw_w, draw_h, thr_db)
         painter.restore()
 
@@ -536,15 +553,17 @@ class WaveformWidget(QWidget):
                 painter.drawText(int(gx0 + 5), label_y, f"STRIPPED {dur_s:.1f}s")
 
     def _paint_kept_regions(
-        self, painter: QPainter, x0: int, draw_w: int, dh: int,
-        regions: Any, lo: int, hi: int, start_pad_smp: int, end_pad_smp: int, base_name: str,
+        self, painter: QPainter, regions: Any, spec: _KeptRegionPaintSpec,
     ) -> None:
+        x0, draw_w, dh = spec.x0, spec.draw_w, spec.draw_h
+        lo, hi = spec.lo, spec.hi
+        start_pad_smp, end_pad_smp, base_name = spec.start_pad_smp, spec.end_pad_smp, spec.base_name
         keep_fill = QColor(68, 204, 204, 26)
         keep_border = QPen(QColor(68, 204, 204, 190), 1)
         start_fill = QColor(85, 165, 255, 45)
         end_fill = QColor(230, 162, 60, 45)
         label_pen = QColor(150, 235, 235, 225)
-        painter.setFont(QFont("Consolas", 7, QFont.Bold))
+        painter.setFont(QFont("Consolas", 7, QFont.Weight.Bold))
         fm = painter.fontMetrics()
         badge_left = x0 + draw_w - 138
         for idx in range(lo, hi):
@@ -580,7 +599,7 @@ class WaveformWidget(QWidget):
             return
         thr_lin = float(10.0 ** (thr_db / 20.0))
         lane_h = draw_h / self._num_channels
-        pen = QPen(QColor(230, 162, 60, 175), 1, Qt.DashLine)
+        pen = QPen(QColor(230, 162, 60, 175), 1, Qt.PenStyle.DashLine)
         painter.setPen(pen)
         for ch in range(self._num_channels):
             mid_y = ch * lane_h + lane_h / 2.0
@@ -607,9 +626,9 @@ class WaveformWidget(QWidget):
         if not (x0 <= px <= x0 + draw_w):
             return
         color = QColor("#cc77ff")
-        painter.setPen(QPen(color, 1, Qt.DashLine))
+        painter.setPen(QPen(color, 1, Qt.PenStyle.DashLine))
         painter.drawLine(px, 0, px, int(draw_h))
-        painter.setFont(QFont("Consolas", 7, QFont.Bold))
+        painter.setFont(QFont("Consolas", 7, QFont.Weight.Bold))
         painter.setPen(color)
         label = "Peak"
         lw = painter.fontMetrics().horizontalAdvance(label)
@@ -629,7 +648,7 @@ class WaveformWidget(QWidget):
         cursor_y, cursor_label = self._cursor_y_readout(draw_h)
         if not (0 <= cursor_y <= int(draw_h)):
             return
-        painter.setPen(QPen(QColor(255, 255, 255, 80), 1, Qt.DotLine))
+        painter.setPen(QPen(QColor(255, 255, 255, 80), 1, Qt.PenStyle.DotLine))
         painter.drawLine(x0, cursor_y, x0 + draw_w, cursor_y)
         if not cursor_label:
             return
@@ -652,7 +671,7 @@ class WaveformWidget(QWidget):
                 return int(draw_h * (1.0 - frac)), label
             return -1, ""
         nch = self._num_channels
-        if nch > 0 and draw_h > 0:
+        if nch > 0 and draw_h > 0 and self._cursor_y_value is not None:
             lane_h = draw_h / nch
             ch = min(self._cursor_y_channel, nch - 1)
             mid_y = ch * lane_h + lane_h / 2.0
@@ -666,7 +685,7 @@ class WaveformWidget(QWidget):
         self, painter: QPainter, w: int, x0: int, draw_w: int, draw_h: float
     ) -> None:
         mx, my = self._mouse_x, self._mouse_y
-        painter.setPen(QPen(QColor(200, 200, 200, 60), 1, Qt.DashLine))
+        painter.setPen(QPen(QColor(200, 200, 200, 60), 1, Qt.PenStyle.DashLine))
         painter.drawLine(0, my, w, my)
         if mx >= 0:
             painter.drawLine(mx, 0, mx, int(draw_h))
@@ -683,11 +702,11 @@ class WaveformWidget(QWidget):
                 lx = max(x0, min(mx - ttw // 2, x0 + draw_w - ttw))
                 painter.drawText(int(lx), tfm.ascent() + 2, time_label)
         if self._display_mode == "spectrogram":
-            self._spec_renderer.draw_freq_guide(painter, self._make_spec_ctx(x0, draw_w, draw_h), my)
+            self._spec_renderer.draw_freq_guide(painter, self._make_spec_ctx(x0, draw_w, int(draw_h)), my)
         elif self._num_channels > 0:
             lane_h = draw_h / self._num_channels
             self._wf_renderer.draw_db_guide(
-                painter, self._make_wf_ctx(x0, draw_w, draw_h), self._num_channels, lane_h, my
+                painter, self._make_wf_ctx(x0, draw_w, int(draw_h)), self._num_channels, lane_h, my
             )
 
     # ── Qt event handlers ──────────────────────────────────────────────────

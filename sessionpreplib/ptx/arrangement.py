@@ -105,29 +105,39 @@ def _select_playlist_data(
     return playlist, [], []
 
 
+@dataclass(frozen=True, slots=True)
+class _AudioEventLookup:
+    session: PtxSessionLike
+    track_name: str
+    pl_name: str
+    audio_files_by_idx: dict[int, PtxAudioFile]
+    curves_by_idx: dict[int, PtxClipGainCurve]
+
+
+@dataclass(frozen=True, slots=True)
+class _AudioEventPlacement:
+    channel: int
+    start_smp: int
+    clip: PtxClip | None
+    fallback_name: str
+    fallback_len: int
+    is_muted: bool
+    is_covered: bool
+    loop_count: int | None
+    compound_group_name: str | None
+
+
 def _build_audio_event(
-    session: PtxSessionLike,
-    track_name: str,
-    pl_name: str,
-    channel: int,
-    start_smp: int,
-    clip: PtxClip | None,
-    *,
-    audio_files_by_idx: dict[int, PtxAudioFile],
-    curves_by_idx: dict[int, PtxClipGainCurve],
-    fallback_name: str,
-    fallback_len: int,
-    is_muted: bool,
-    is_covered: bool,
-    loop_count: int | None,
-    compound_group_name: str | None,
+    lookup: _AudioEventLookup,
+    plc: _AudioEventPlacement,
 ) -> ResolvedAudioEvent:
-    tl = session.timeline
+    tl = lookup.session.timeline
+    clip = plc.clip
     rate = clip.playback_rate if (clip and clip.playback_rate > 0) else 1.0
-    base_len = (clip.timeline_length_samples or clip.length_samples) if clip else fallback_len
-    total_len = base_len * loop_count if (loop_count and 1 < loop_count < 0xFFFF_0000) else base_len
+    base_len = (clip.timeline_length_samples or clip.length_samples) if clip else plc.fallback_len
+    total_len = base_len * plc.loop_count if (plc.loop_count and 1 < plc.loop_count < 0xFFFF_0000) else base_len
     sync = round((clip.sync_point_samples if clip else 0) / rate)
-    raw_start = start_smp - sync
+    raw_start = plc.start_smp - sync
     src_off = clip.start_sample if clip else 0
     if raw_start < 0:
         head_trim = -raw_start
@@ -136,13 +146,13 @@ def _build_audio_event(
         src_off += round(head_trim * rate)
     else:
         adj_start = raw_start
-    af = audio_files_by_idx.get(clip.audio_file_index) if (clip and clip.audio_file_index is not None) else None
-    curve = curves_by_idx.get(clip.clip_gain_curve_index) if (clip and clip.clip_gain_curve_index >= 0) else None
+    af = lookup.audio_files_by_idx.get(clip.audio_file_index) if (clip and clip.audio_file_index is not None) else None
+    curve = lookup.curves_by_idx.get(clip.clip_gain_curve_index) if (clip and clip.clip_gain_curve_index >= 0) else None
     return ResolvedAudioEvent(
-        track_name=track_name,
-        playlist_name=pl_name,
-        channel=channel,
-        clip_name=clip.name if clip else fallback_name,
+        track_name=lookup.track_name,
+        playlist_name=lookup.pl_name,
+        channel=plc.channel,
+        clip_name=clip.name if clip else plc.fallback_name,
         audio_file=af,
         start_sample=adj_start,
         length_samples=total_len,
@@ -155,10 +165,10 @@ def _build_audio_event(
         warp_markers=tuple(clip.warp_markers) if clip else (),
         clip_gain_db=clip.gain_db if clip else 0.0,
         clip_gain_curve=curve,
-        is_muted=is_muted,
-        is_covered=is_covered,
-        loop_count=loop_count,
-        compound_group_name=compound_group_name,
+        is_muted=plc.is_muted,
+        is_covered=plc.is_covered,
+        loop_count=plc.loop_count,
+        compound_group_name=plc.compound_group_name,
         ara_plugin_name=clip.ara_plugin_name if clip else "",
         ara_modification_uuid=clip.ara_modification_uuid if clip else "",
     )
@@ -311,8 +321,11 @@ def resolve_audio_events(
     pl_name, placements, fade_placements = _select_playlist_data(session, track, playlist)
     clips_by_idx = {c.index: c for c in session.clips}
     comps_by_idx: dict[int, PtxCompoundClip] = {cp.index: cp for cp in session.compound_clips}
-    af_by_idx = {af.index: af for af in session.audio_files}
-    cg_by_idx = {cg.index: cg for cg in session.clip_gain_curves}
+    lookup = _AudioEventLookup(
+        session=session, track_name=track.name, pl_name=pl_name,
+        audio_files_by_idx={af.index: af for af in session.audio_files},
+        curves_by_idx={cg.index: cg for cg in session.clip_gain_curves},
+    )
     loop_cap = max(1, int(max_loop_expansions))
     events: list[ResolvedAudioEvent] = []
     for plc in placements:
@@ -320,38 +333,31 @@ def resolve_audio_events(
             comp = comps_by_idx[plc.clip_index]
             stride = comp.length_samples or plc.length_samples
             raw_loops = plc.loop_count if (plc.loop_count and plc.loop_count > 0) else 1
-            if raw_loops >= 0xFFFF_0000 or stride <= 0:
-                loops = 1
-            else:
-                loops = min(raw_loops, loop_cap)
+            loops = 1 if (raw_loops >= 0xFFFF_0000 or stride <= 0) else min(raw_loops, loop_cap)
             for loop_i in range(loops):
                 for mem in comp.members:
                     ev_muted = plc.is_muted or mem.is_muted
                     if not include_muted and ev_muted:
                         continue
                     pos = max(0, plc.start_sample + loop_i * stride + (mem.start_sample - comp.offset_samples))
-                    events.append(
-                        _build_audio_event(
-                            session, track.name, pl_name, plc.channel, pos, clips_by_idx.get(mem.clip_index),
-                            audio_files_by_idx=af_by_idx, curves_by_idx=cg_by_idx,
-                            fallback_name=f"clip_{mem.clip_index}", fallback_len=0,
-                            is_muted=ev_muted, is_covered=plc.is_covered or mem.is_covered,
-                            loop_count=None, compound_group_name=comp.name,
-                        )
-                    )
+                    events.append(_build_audio_event(
+                        lookup,
+                        _AudioEventPlacement(
+                            plc.channel, pos, clips_by_idx.get(mem.clip_index),
+                            f"clip_{mem.clip_index}", 0, ev_muted, plc.is_covered or mem.is_covered, None, comp.name,
+                        ),
+                    ))
             continue
         if not include_muted and plc.is_muted:
             continue
         clip_obj = None if plc.is_compound else clips_by_idx.get(plc.clip_index)
-        events.append(
-            _build_audio_event(
-                session, track.name, pl_name, plc.channel, plc.start_sample, clip_obj,
-                audio_files_by_idx=af_by_idx, curves_by_idx=cg_by_idx,
-                fallback_name=plc.clip_name, fallback_len=plc.length_samples,
-                is_muted=plc.is_muted, is_covered=plc.is_covered,
-                loop_count=plc.loop_count, compound_group_name=plc.clip_name if plc.is_compound else None,
-            )
-        )
+        events.append(_build_audio_event(
+            lookup,
+            _AudioEventPlacement(
+                plc.channel, plc.start_sample, clip_obj, plc.clip_name, plc.length_samples,
+                plc.is_muted, plc.is_covered, plc.loop_count, plc.clip_name if plc.is_compound else None,
+            ),
+        ))
     if attach_fades:
         events = _attach_channel_fades(events, fade_placements, {f.index: f for f in session.fades})
     if trim_overlaps:

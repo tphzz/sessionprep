@@ -175,7 +175,7 @@ def test_tab_departure_preserves_multiple_selected_rows_and_current_track(qapp, 
     assert_file_visible(owner, tracks[1])
 
 
-def test_review_enables_file_before_switching_to_its_content(qapp, window):
+def test_summary_review_enables_file_before_switching_to_its_content(qapp, window):
     owner, tracks = window
     owner.phase2_page.detail_tabs.setCurrentIndex(0)
     owner.phase2_page.detail_tabs.setTabEnabled(1, False)

@@ -6,7 +6,7 @@ Depends on sessionpreplib.  Not portable to other apps as-is.
 from __future__ import annotations
 
 import re
-from typing import Any
+from typing import Any, Protocol
 from collections.abc import Callable
 
 from PySide6.QtCore import Qt, Signal
@@ -57,6 +57,13 @@ from .signal_chain_preview import build_dawproject_signal_chain_preview
 ColorProvider = Callable[[], tuple[list[str], Callable[[str], str | None]]]
 
 
+class TemplateEditorWidget(Protocol):
+    """Protocol shared by DAW template list editor widgets."""
+
+    def set_templates(self, templates: list[dict[str, Any]]) -> None: ...
+    def get_templates(self) -> list[dict[str, Any]]: ...
+
+
 # ---------------------------------------------------------------------------
 # GroupsTableWidget
 # ---------------------------------------------------------------------------
@@ -101,22 +108,22 @@ class GroupsTableWidget(QWidget):
         vh = self._table.verticalHeader()
         vh.setSectionsMovable(True)
         vh.sectionMoved.connect(self._on_row_moved)
-        self._table.setSelectionBehavior(QTableWidget.SelectRows)
-        self._table.setSelectionMode(QTableWidget.SingleSelection)
+        self._table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self._table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
         gh = self._table.horizontalHeader()
-        gh.setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
-        gh.setSectionResizeMode(0, QHeaderView.Stretch)
-        gh.setSectionResizeMode(1, QHeaderView.Fixed)
+        gh.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        gh.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        gh.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
         gh.resizeSection(1, 160)
-        gh.setSectionResizeMode(2, QHeaderView.Fixed)
+        gh.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
         gh.resizeSection(2, 80)
-        gh.setSectionResizeMode(3, QHeaderView.Fixed)
+        gh.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
         gh.resizeSection(3, 88)
-        gh.setSectionResizeMode(4, QHeaderView.Interactive)
+        gh.setSectionResizeMode(4, QHeaderView.ResizeMode.Interactive)
         gh.resizeSection(4, 130)
-        gh.setSectionResizeMode(5, QHeaderView.Fixed)
+        gh.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
         gh.resizeSection(5, 104)
-        gh.setSectionResizeMode(6, QHeaderView.Interactive)
+        gh.setSectionResizeMode(6, QHeaderView.ResizeMode.Interactive)
         gh.resizeSection(6, 190)
         self._table.cellChanged.connect(self._on_cell_changed)
         layout.addWidget(self._table, 1)
@@ -200,7 +207,7 @@ class GroupsTableWidget(QWidget):
         container = QWidget()
         lay = QHBoxLayout(container)
         lay.setContentsMargins(0, 0, 0, 0)
-        lay.setAlignment(Qt.AlignCenter)
+        lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
         lay.addWidget(chk)
         return container
 
@@ -453,19 +460,19 @@ class DawProjectTemplatesWidget(QWidget):
 
         self._table = QTableWidget()
         self._table.setProperty("formCellEditors", True)
-        self._table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        self._table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
         self._table.setColumnCount(3)
         self._table.setHorizontalHeaderLabels(
             ["Name", "Template Path", "Fader Ceiling (dB)"])
         gh = self._table.horizontalHeader()
-        gh.setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
-        gh.setSectionResizeMode(0, QHeaderView.Interactive)
+        gh.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        gh.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
         gh.resizeSection(0, 180)
-        gh.setSectionResizeMode(1, QHeaderView.Stretch)
-        gh.setSectionResizeMode(2, QHeaderView.Fixed)
+        gh.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        gh.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
         gh.resizeSection(2, 120)
-        self._table.setSelectionBehavior(QTableWidget.SelectRows)
-        self._table.setSelectionMode(QTableWidget.SingleSelection)
+        self._table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self._table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
         self._table.cellChanged.connect(lambda r, c: self.templates_changed.emit())
         layout.addWidget(self._table, 1)
 
@@ -541,7 +548,7 @@ class DawProjectTemplatesWidget(QWidget):
         ceiling_cell = QWidget()
         ceiling_layout = QHBoxLayout(ceiling_cell)
         ceiling_layout.setContentsMargins(0, 0, 0, 0)
-        ceiling_layout.addWidget(ceiling_spin, 1, Qt.AlignVCenter)
+        ceiling_layout.addWidget(ceiling_spin, 1, Qt.AlignmentFlag.AlignVCenter)
         self._table.setCellWidget(row, 2, ceiling_cell)
 
     def _browse_template(self, line_edit: QLineEdit):
@@ -595,7 +602,7 @@ def _register_processor_pages(tree, build_page, register_page, repair_params) ->
     from sessionpreplib.processors import default_processors
 
     proc_parent = QTreeWidgetItem(tree, ["Processors"])
-    proc_parent.setFont(0, QFont("", -1, QFont.Bold))
+    proc_parent.setFont(0, QFont("", -1, QFont.Weight.Bold))
     register_page(
         proc_parent,
         _make_section_placeholder("Select a processor from the tree to configure."),
@@ -643,12 +650,12 @@ def _register_daw_pages(
     widgets_dict: dict,
     build_page,
     register_page,
-) -> dict[str, QWidget]:
+) -> dict[str, TemplateEditorWidget]:
     from sessionpreplib.daw_processors import default_daw_processors
 
-    daw_custom_widgets: dict[str, QWidget] = {}
+    daw_custom_widgets: dict[str, TemplateEditorWidget] = {}
     daw_parent = QTreeWidgetItem(tree, ["DAW Processors"])
-    daw_parent.setFont(0, QFont("", -1, QFont.Bold))
+    daw_parent.setFont(0, QFont("", -1, QFont.Weight.Bold))
     register_page(
         daw_parent,
         _make_section_placeholder("Select a DAW processor from the tree to configure."),
@@ -678,7 +685,7 @@ def _register_daw_pages(
             gain_card = cards.get("Gain Staging & Slot 1 VST3 Trim")
             if gain_card is not None:
                 gain_card.add_extra_widget(dp_preview)
-            pg._signal_chain_preview = dp_preview  # type: ignore[attr-defined]
+            pg._signal_chain_preview = dp_preview
         elif dp.id == "protools":
             pt_widget = ProToolsTemplatesWidget()
             pt_widget.set_templates(dp_sections.get(dp.id, {}).get("protools_templates", []))
@@ -698,32 +705,37 @@ def build_config_pages(
     register_page: Callable[[QTreeWidgetItem, QWidget, str | None], None],
     *,
     on_reset: Callable[[str, QWidget], None] | None = None,
-) -> dict[str, QWidget]:
+) -> dict[str, TemplateEditorWidget]:
     """Build the common config tree pages (Analysis, Detectors, Processors, DAW Processors)."""
     from sessionpreplib.config import ANALYSIS_PARAMS, PRESENTATION_PARAMS, REPAIR_PARAMS
     from sessionpreplib.detectors import default_detectors
 
     def build_page(section: str, params: list[Any]) -> QWidget:
         prefix = "presentation" if section == "_presentation" else section
+        reset_cb: Callable[[str, QWidget], None] | None = None
+        if on_reset is not None:
+            reset_fn = on_reset
 
-        def reset(key: str, widget: QWidget) -> None:
-            on_reset(f"{prefix}.{key}", widget)
+            def _reset(key: str, widget: QWidget) -> None:
+                reset_fn(f"{prefix}.{key}", widget)
+
+            reset_cb = _reset
 
         collapsible = frozenset({"PTSL Connection Settings"}) if section == "daw_processors.protools" else None
         page, widgets_dict[section] = _build_param_page(
             params,
             _config_section_values(preset, section),
-            on_reset=reset if on_reset is not None else None,
+            on_reset=reset_cb,
             collapsible_groups=collapsible,
         )
         return page
 
     item = QTreeWidgetItem(tree, ["Analysis"])
-    item.setFont(0, QFont("", -1, QFont.Bold))
+    item.setFont(0, QFont("", -1, QFont.Weight.Bold))
     register_page(item, build_page("analysis", ANALYSIS_PARAMS), "analysis")
 
     det_parent = QTreeWidgetItem(tree, ["Detectors"])
-    det_parent.setFont(0, QFont("", -1, QFont.Bold))
+    det_parent.setFont(0, QFont("", -1, QFont.Weight.Bold))
     register_page(det_parent, build_page("_presentation", PRESENTATION_PARAMS), "_presentation")
     for det in default_detectors():
         params = det.config_params()
@@ -739,7 +751,7 @@ def build_config_pages(
 def load_config_widgets(
     widgets_dict: dict,
     preset: dict[str, Any],
-    daw_custom_widgets: dict[str, QWidget] | None = None,
+    daw_custom_widgets: dict[str, TemplateEditorWidget] | None = None,
     *,
     reference_preset: dict[str, Any] | None = None,
 ) -> None:
@@ -761,7 +773,7 @@ def load_config_widgets(
 
 def read_config_widgets(
     widgets_dict: dict,
-    daw_custom_widgets: dict[str, QWidget] | None = None,
+    daw_custom_widgets: dict[str, TemplateEditorWidget] | None = None,
 ) -> dict[str, Any]:
     """Read current widget values into a structured config dict."""
     from sessionpreplib.detectors import default_detectors

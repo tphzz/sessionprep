@@ -400,7 +400,7 @@ def test_monitor_font_refresh_preserves_report_and_help_reading_positions(qapp, 
 
 def test_stock_normalization_report_stays_readable_with_help_at_large_scale(qapp, pane, form_font):
     from sessionpreplib.models import ProcessorResult
-    from sessionpreplib.processors.bimodal_normalize import BimodalNormalizeProcessor
+    from sessionpreplib.processors.peak_capped_rms import PeakCappedRmsProcessor
 
     class Screen:
         def devicePixelRatio(self):
@@ -409,7 +409,7 @@ def test_stock_normalization_report_stays_readable_with_help_at_large_scale(qapp
             return 96.0
 
     session, current = _session()
-    processor = BimodalNormalizeProcessor()
+    processor = PeakCappedRmsProcessor()
     processor.configure({})
     session.processors = [processor]
     current.processor_results[processor.id] = ProcessorResult(

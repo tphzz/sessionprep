@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, cast
+from typing import cast
 
 from ._document import PtxBuffer as _BasePtxBuffer
 from .aax_catalog import AaxPluginCatalog
@@ -12,7 +12,7 @@ from .diagnostics import relink_check as _relink_check
 from .editor import PtxSessionEditor as _BasePtxSessionEditor
 from .models import PtxRelinkReport
 from .parser import PtxSession as _BasePtxSession
-from .patch_builder import PtxPatchBuilder as _BasePtxPatchBuilder
+from .patch_builder import PatchSummary, PtxPatchBuilder as _BasePtxPatchBuilder
 from .tfx_presets import AaxPresetLibrary
 
 
@@ -63,7 +63,7 @@ class PtxPatchBuilder(_BasePtxPatchBuilder):
 
     _buffer_cls = PtxBuffer
 
-    def build_buffer(self, *, validate: bool = True) -> tuple[PtxBuffer, dict[str, Any]]:
+    def build_buffer(self, *, validate: bool = True) -> tuple[PtxBuffer, PatchSummary]:
         """Execute queued steps on a single decrypted :class:`PtxBuffer` and return ``(buffer, summary)``."""
         buf, summary = super().build_buffer(validate=validate)
         return cast(PtxBuffer, buf), summary

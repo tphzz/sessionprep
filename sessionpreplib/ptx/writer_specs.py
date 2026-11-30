@@ -12,6 +12,7 @@ from typing import Any
 from .codec import normalize_ptx_uuid16, walk_sequential_zchunks
 from .models import (
     TICK_MASK_56,
+    PatchSummary,
     PtxChunk,
     PtxGroupAttributes,
     PtxSessionSettings,
@@ -277,7 +278,7 @@ class OfflinePtxWriteResult:
     ptx_path: Path | None
     created_tracks: tuple[str, ...]
     deleted_tracks: tuple[str, ...]
-    patch_summary: dict[str, Any]
+    patch_summary: PatchSummary
 
 
 def validate_template_supported(top_chunks: Sequence[PtxChunk]) -> None:

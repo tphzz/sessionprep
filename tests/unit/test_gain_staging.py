@@ -14,7 +14,7 @@ from sessionpreplib.daw_processor import resolve_transfer_audio
 from sessionpreplib.detectors import SilenceDetector
 from sessionpreplib.models import SessionContext, TrackContext
 from sessionpreplib.pipeline import Pipeline
-from sessionpreplib.processors.bimodal_normalize import BimodalNormalizeProcessor
+from sessionpreplib.processors.peak_capped_rms import PeakCappedRmsProcessor
 from sessionpreplib.reports import save_json
 
 
@@ -24,7 +24,7 @@ def _evaluate(samples, rate, filename="Bass_01.wav", **settings):
         channels=1, total_samples=len(samples), duration_sec=len(samples) / rate,
         bitdepth="64-bit float", subtype="DOUBLE",
     )
-    proc = BimodalNormalizeProcessor()
+    proc = PeakCappedRmsProcessor()
     proc.configure(settings)
     return proc.process(track)
 
@@ -42,7 +42,7 @@ def test_held_pcm_note_keeps_rms_normalization_across_input_trims(tmp_path, trim
     rms = np.sqrt(np.mean(source[480:960]**2))
     gain = 10**(-18 / 20) / rms
     track = load_track(str(path))
-    pipeline = Pipeline([SilenceDetector()], [BimodalNormalizeProcessor()])
+    pipeline = Pipeline([SilenceDetector()], [PeakCappedRmsProcessor()])
     session = SessionContext([track], {})
     pipeline.analyze_phase1(session)
     pipeline.analyze_phase2(session)
@@ -66,7 +66,7 @@ def test_post_repair_signal_determines_peak_capped_rms_gain_and_report(tmp_path)
     sf.write(path, samples, rate, subtype="PCM_24")
     track = load_track(str(path))
     track.repair_overrides["dc_remove"] = True
-    proc = BimodalNormalizeProcessor()
+    proc = PeakCappedRmsProcessor()
     pipeline = Pipeline([SilenceDetector()], [proc], {})
     session = SessionContext([track], {})
     pipeline.analyze_phase1(session)
@@ -153,7 +153,7 @@ def test_reported_target_gain_and_decoded_stereo_pcm(tmp_path, stereo_mode, anch
     track.classification_override = override
     config = dict(window=1, rms_anchor=anchor, rms_percentile=75, stereo_mode=stereo_mode,
                   dbfs_convention=convention, target_rms=-18.0, target_peak=-6.0, fader_headroom_db=0)
-    processor = BimodalNormalizeProcessor()
+    processor = PeakCappedRmsProcessor()
     pipeline = Pipeline([SilenceDetector()], [processor], config, max_workers=1)
     session = SessionContext([track], config)
     pipeline.analyze_phase1(session)
@@ -202,7 +202,7 @@ def test_linked_and_bypassed_tracks_reach_receipts_and_manifest_with_one_headroo
         track.manual_gain_db = manual
         tracks.append(track)
     tracks[3].processor_skip.add("bimodal_normalize")
-    pipeline = Pipeline([SilenceDetector()], [BimodalNormalizeProcessor()],
+    pipeline = Pipeline([SilenceDetector()], [PeakCappedRmsProcessor()],
                         config, max_workers=1)
     session = SessionContext(tracks, config)
     pipeline.analyze_phase1(session)
@@ -234,7 +234,7 @@ def test_linked_and_bypassed_tracks_reach_receipts_and_manifest_with_one_headroo
 
     # Raising the -4 dB Room anchor to unity raises Snare from +3 to +7,
     # above the DAW's +6 dB maximum. The planner preserves relative balance.
-    anchor_pipeline = Pipeline([SilenceDetector()], [BimodalNormalizeProcessor()],
+    anchor_pipeline = Pipeline([SilenceDetector()], [PeakCappedRmsProcessor()],
                                dict(config, anchor="room l"), max_workers=1)
     anchor_pipeline.plan(session, preserve_selections={track.filename for track in tracks})
     faders = [t.processor_results["bimodal_normalize"].data["fader_offset"] for t in tracks]

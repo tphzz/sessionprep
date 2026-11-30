@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import TypedDict
+
 import numpy as np
 
 from ..models import ParamSpec
@@ -15,6 +17,15 @@ from ..audio import (
     parse_rms_anchor_override,
     resolve_rms_anchor,
 )
+
+
+class _TailRegion(TypedDict):
+    start_sample: int
+    end_sample: int
+    start_time: str
+    end_time: str
+    max_exceed_db: float
+    max_rms_db: float
 
 
 class TailExceedanceDetector(TrackDetector):
@@ -106,7 +117,7 @@ class TailExceedanceDetector(TrackDetector):
             },
         )
 
-    def _scan_tail_regions(self, track: TrackContext, anchor_mean: float) -> list[dict]:
+    def _scan_tail_regions(self, track: TrackContext, anchor_mean: float) -> list[_TailRegion]:
         window_means = get_rms_window_means(track, self.window_ms, self.stereo_mode)
         if window_means.size == 0:
             return []
@@ -140,7 +151,7 @@ class TailExceedanceDetector(TrackDetector):
 
         data_shape_0 = int(track.audio_data.shape[0]) if track.audio_data is not None else 0
         thresh_mean = anchor_mean * (10.0 ** (float(self.tail_min_exceed_db) / 10.0))
-        regions = []
+        regions: list[_TailRegion] = []
         for s_i, e_i in zip(starts, ends):
             i_start, i_end = int(idx[s_i]), int(idx[e_i])
             h_start = int(active_hop_indices[i_start])
@@ -169,7 +180,7 @@ class TailExceedanceDetector(TrackDetector):
 
     def _build_tail_result(
         self,
-        regions: list[dict],
+        regions: list[_TailRegion],
         samplerate: int,
         rms_anchor_db: float,
         rms_anchor_label: str = "",

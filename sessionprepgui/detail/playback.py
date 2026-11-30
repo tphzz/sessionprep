@@ -63,8 +63,15 @@ class PlaybackController(QObject):
 
     @property
     def is_playing(self) -> bool:
-        return (self._pending is not None
-                or (self._stream is not None and not self._monitor.stopping and self._stream.active))
+        return (
+            self._pending is not None
+            or (
+                self._stream is not None
+                and self._monitor is not None
+                and not self._monitor.stopping
+                and self._stream.active
+            )
+        )
 
     @property
     def play_start_sample(self) -> int:

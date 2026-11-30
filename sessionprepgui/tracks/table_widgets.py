@@ -65,7 +65,7 @@ def _make_analysis_cell(html: str, sort_key: int) -> tuple[QLabel, _SortableItem
     lbl.setStyleSheet(
         "QLabel { background: transparent; font-size: 8pt;"
         " font-family: Consolas, monospace; padding: 0 4px; }")
-    lbl.setTextFormat(Qt.RichText)
+    lbl.setTextFormat(Qt.TextFormat.RichText)
     item = _SortableItem("", sort_key)
     return lbl, item
 
@@ -194,7 +194,7 @@ class _SetupDragTable(BatchEditTableWidget):
         entry_ids: set[str] = set()
         for item in items:
             if item.column() == 0 and item.text():  # col 0 = Track Name
-                eid = item.data(Qt.UserRole)
+                eid = item.data(Qt.ItemDataRole.UserRole)
                 entry_ids.add(eid if eid else item.text())
         if not entry_ids:
             return super().mimeData(items)
@@ -226,7 +226,7 @@ class _SetupDragTable(BatchEditTableWidget):
         w = max(fm.horizontalAdvance(ln) for ln in lines) + 12
         h = line_h * len(lines) + 6
         pix = QPixmap(w, h)
-        pix.fill(Qt.transparent)
+        pix.fill(Qt.GlobalColor.transparent)
         painter = QPainter(pix)
         painter.setOpacity(0.75)
         painter.fillRect(pix.rect(), QColor(COLORS["accent"]))
@@ -270,8 +270,8 @@ class _FolderDropTree(QTreeWidget):
 
     def mimeData(self, items):
         filenames = [
-            it.data(0, Qt.UserRole) for it in items
-            if it.data(0, Qt.UserRole + 1) == "track"
+            it.data(0, Qt.ItemDataRole.UserRole) for it in items
+            if it.data(0, Qt.ItemDataRole.UserRole + 1) == "track"
         ]
         if not filenames:
             return None  # block drag of non-track items (folders)
@@ -303,14 +303,14 @@ class _FolderDropTree(QTreeWidget):
         item = self.itemAt(pos)
         if not item:
             return None, -1
-        kind = item.data(0, Qt.UserRole + 1)
+        kind = item.data(0, Qt.ItemDataRole.UserRole + 1)
         if kind == "folder":
-            return item.data(0, Qt.UserRole), -1
+            return item.data(0, Qt.ItemDataRole.UserRole), -1
         if kind == "track":
             parent = item.parent()
-            if not parent or parent.data(0, Qt.UserRole + 1) != "folder":
+            if not parent or parent.data(0, Qt.ItemDataRole.UserRole + 1) != "folder":
                 return None, -1
-            folder_id = parent.data(0, Qt.UserRole)
+            folder_id = parent.data(0, Qt.ItemDataRole.UserRole)
             idx = parent.indexOfChild(item)
             rect = self.visualItemRect(item)
             mid = rect.top() + rect.height() // 2
@@ -333,7 +333,7 @@ class _FolderDropTree(QTreeWidget):
         folder_id, idx = self._resolve_drop(pos)
         if folder_id is not None:
             item = self.itemAt(pos)
-            if item and item.data(0, Qt.UserRole + 1) == "track":
+            if item and item.data(0, Qt.ItemDataRole.UserRole + 1) == "track":
                 self._update_insert_line(item, pos.y())
             else:
                 self._clear_insert_line()
@@ -397,8 +397,8 @@ class _FolderDropTree(QTreeWidget):
         if event.key() in (Qt.Key_Delete, Qt.Key_Backspace):
             filenames = []
             for item in self.selectedItems():
-                if item.data(0, Qt.UserRole + 1) == "track":
-                    filenames.append(item.data(0, Qt.UserRole))
+                if item.data(0, Qt.ItemDataRole.UserRole + 1) == "track":
+                    filenames.append(item.data(0, Qt.ItemDataRole.UserRole))
             if filenames:
                 self.tracks_unassigned.emit(filenames)
             return

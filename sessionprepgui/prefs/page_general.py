@@ -280,7 +280,9 @@ class GeneralPage(QWidget):
 
     def _init_ui(self) -> None:
         self._param_page, self._widgets = _build_param_page(_APP_PARAMS, {})
-        self._param_page.layout().setContentsMargins(0, 0, 0, 0)
+        param_layout = self._param_page.layout()
+        if param_layout is not None:
+            param_layout.setContentsMargins(0, 0, 0, 0)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self._param_page)

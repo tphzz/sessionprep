@@ -15,7 +15,9 @@ def output_name_dialog(parent, title: str, label: str, name: str = "") -> QInput
     dialog.setLabelText(label)
     dialog.setTextValue(name)
     dialog.sizeHint()  # Create Qt's lazy layout before setting its margins.
-    dialog.layout().setContentsMargins(*(CONTENT_INSET,) * 4)
+    layout = dialog.layout()
+    if layout is not None:
+        layout.setContentsMargins(*(CONTENT_INSET,) * 4)
     return dialog
 
 
@@ -102,13 +104,13 @@ def add_output_tracks_dialog(parent, topology, colors=None) -> list[tuple[str, i
     ch_spin.valueChanged.connect(lambda *_: _update_preview())
     _update_preview()
 
-    buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+    buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
     buttons.accepted.connect(dlg.accept)
     buttons.rejected.connect(dlg.reject)
     outer.addWidget(buttons)
     name_edit.setFocus()
 
-    if dlg.exec() != QDialog.Accepted:
+    if dlg.exec() != QDialog.DialogCode.Accepted:
         return []
     base_name = name_edit.text().strip()
     if not base_name:

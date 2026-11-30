@@ -3,17 +3,19 @@
 from __future__ import annotations
 
 
+from dataclasses import dataclass
 import os
 import platform
 import time
 from pathlib import Path
 from typing import Any
 
-from ..models import ParamSpec
 from ..daw_processor import DawProcessor
-from ..models import DawCommand, DawCommandResult, SessionContext, TrackContext
+from ..models import DawCommand, DawCommandResult, ParamSpec, ProToolsDawState, SessionContext, TrackContext
 from ..log import dbg
 from ..ptx import OfflineFadeRequest, PtxSession, atomic_write_bytes
+from ..ptx.models import PatchSummary
+from ..ptx.patch_builder import empty_patch_summary
 from ..strip_silence import (
     STRIP_SCOPE_GROUP_OPT_IN,
     StripPeakEnvelope,
@@ -56,6 +58,22 @@ _parse_argb = ptslh.parse_argb
 _srgb_to_linear = ptslh.srgb_to_linear
 _rgb_to_lab = ptslh.rgb_to_lab
 _closest_palette_index = ptslh.closest_palette_index
+
+
+@dataclass(frozen=True, slots=True)
+class _LiveSpotItem:
+    created_name: str
+    track_id: str
+    track: TrackContext
+    clip_ids: list[str]
+    file_ids: list[str]
+
+
+@dataclass(frozen=True, slots=True)
+class _LiveImportBundle:
+    clip_id_map: dict[str, Any]
+    file_id_map: dict[str, Any]
+    import_failures: dict[str, str]
 
 
 def default_protools_templates_dir() -> Path | None:
@@ -360,7 +378,7 @@ class ProToolsDawProcessor(DawProcessor):
         old_assignments: dict[str, str] = pt_state.get("assignments", {})
         valid_ids = {f["id"] for f in folders}
         assignments = {fname: fid for fname, fid in old_assignments.items() if fid in valid_ids}
-        new_state: dict[str, Any] = {"folders": folders, "assignments": assignments}
+        new_state: ProToolsDawState = {"folders": folders, "assignments": assignments}
         old_overrides = pt_state.get("bus_fader_overrides")
         if isinstance(old_overrides, dict) and old_overrides:
             new_state["bus_fader_overrides"] = dict(old_overrides)
@@ -369,7 +387,7 @@ class ProToolsDawProcessor(DawProcessor):
             pruned_order = {fid: list(order) for fid, order in old_order.items() if fid in valid_ids and isinstance(order, list)}
             if pruned_order:
                 new_state["track_order"] = pruned_order
-        session.daw_state[self.id] = new_state
+        session.daw_state[self.id] = dict(new_state)
 
     def _delete_temp_session_folder(self, temp_session_name: str, temp_session_path: str) -> None:
         import shutil
@@ -768,10 +786,13 @@ class ProToolsDawProcessor(DawProcessor):
         return _rescale_strip_result(res, src_sr, session_sr)
 
     def _spot_one_live_track(
-        self, engine, created_name: str, tid: str, track: TrackContext,
-        clip_ids: list[str], file_ids: list[str], strip_res: StripSilenceResult | None,
-        batch_job_id, pct: int, strip_fades: list[OfflineFadeRequest],
+        self, engine, item: _LiveSpotItem,
+        strip_res: StripSilenceResult | None, batch_job_id, pct: int,
+        strip_fades: list[OfflineFadeRequest],
     ) -> None:
+        created_name, tid, track, clip_ids, file_ids = (
+            item.created_name, item.track_id, item.track, item.clip_ids, item.file_ids,
+        )
         if strip_res is None:
             ptslh.spot_clips(engine, clip_ids, tid, batch_job_id=batch_job_id, progress=pct)
             return
@@ -845,9 +866,13 @@ class ProToolsDawProcessor(DawProcessor):
         return compute_peak_envelopes_parallel(strip_paths, ignore_errors=True) if strip_paths else {}
 
     def _spot_transfer_tracks(
-        self, engine, session: SessionContext, valid_work, folder_map, clip_id_map, file_id_map,
-        import_failures, group_palette_idx, batch_job_id, progress_cb, record,
+        self, engine, session: SessionContext, valid_work, folder_map,
+        import_bundle: _LiveImportBundle,
+        group_palette_idx, batch_job_id, progress_cb, record,
     ):
+        clip_id_map = import_bundle.clip_id_map
+        file_id_map = import_bundle.file_id_map
+        import_failures = import_bundle.import_failures
         entry_by_file_name = {
             (os.path.splitext(e.daw_track_name)[0], e.output_filename): e
             for e in session.transfer_manifest
@@ -899,8 +924,8 @@ class ProToolsDawProcessor(DawProcessor):
                         batch_job_id=batch_job_id, progress=pct,
                     )
                     self._spot_one_live_track(
-                        engine, created_name, tid, track, clip_ids, file_ids, strip_res,
-                        batch_job_id, pct, strip_fades,
+                        engine, _LiveSpotItem(created_name, tid, track, clip_ids, file_ids),
+                        strip_res, batch_job_id, pct, strip_fades,
                     )
                     record("spot_clip", created_name)
                     created_tracks.append((created_name, tid, staging, track))
@@ -1026,7 +1051,7 @@ class ProToolsDawProcessor(DawProcessor):
         if progress_cb:
             progress_cb(96, 100, "Applying Clip Gain, VCA groups, and bus staging...")
         orig_bytes: bytes | None = None
-        meta: dict[str, Any] = {"clip_gains": {}, "volumes": {}, "groups": []}
+        meta: PatchSummary = empty_patch_summary()
         graph = None
         overrides = session.daw_state.get(self.id, {}).get("bus_fader_overrides")
         try:
@@ -1155,7 +1180,8 @@ class ProToolsDawProcessor(DawProcessor):
             if clip_id_map is None:
                 return
             color_groups, created_tracks, strip_fades = self._spot_transfer_tracks(
-                engine, session, valid_work, folder_map, clip_id_map, file_id_map or {}, import_failures,
+                engine, session, valid_work, folder_map,
+                _LiveImportBundle(clip_id_map, file_id_map or {}, import_failures),
                 group_palette_idx, batch_job_id, progress_cb, record,
             )
             self._apply_transfer_colors_and_faders(engine, color_groups, created_tracks, batch_job_id, record)

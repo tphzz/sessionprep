@@ -119,7 +119,7 @@ class _ToolTabs(QWidget):
 
         self._current_index = index
         widget = self._widgets[index]
-        widget.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        widget.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self._content_layout.addWidget(widget)
         widget.show()
         self.updateGeometry()
@@ -153,12 +153,12 @@ class ProToolsUtilsWindow(QDialog):
     def __init__(self, config: dict, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Pro Tools Utils")
-        self.setWindowFlag(Qt.Window, True)
+        self.setWindowFlag(Qt.WindowType.Window, True)
         self.setMinimumSize(600, 220)
-        self.setAttribute(Qt.WA_DeleteOnClose, False)  # reuse window
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, False)  # reuse window
 
         self._config = config
-        self._engine = None
+        self._engine: ProToolsWorkerClient | None = None
         self._last_connection_error = ""
         self._connection_title = "Disconnected"
         self._connection_hint = ""
@@ -369,11 +369,11 @@ class ProToolsUtilsWindow(QDialog):
         was_visible = self.isVisible()
         flags = self.windowFlags()
         if checked:
-            flags |= Qt.WindowStaysOnTopHint
+            flags |= Qt.WindowType.WindowStaysOnTopHint
         else:
-            flags &= ~Qt.WindowStaysOnTopHint
+            flags &= ~Qt.WindowType.WindowStaysOnTopHint
         # Ensure standard title-bar buttons survive the flag change
-        flags |= Qt.WindowCloseButtonHint | Qt.WindowMinMaxButtonsHint
+        flags |= Qt.WindowType.WindowCloseButtonHint | Qt.WindowType.WindowMinMaxButtonsHint
         self.setWindowFlags(flags)
         if was_visible:
             self._set_geometry_programmatically(geo)

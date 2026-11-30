@@ -76,19 +76,19 @@ class LengthConsistencyDetector(SessionDetector):
 
         results = []
         for t in ok_tracks:
-            eq = track_eq_map.get(t.filename)
-            if eq is None:
+            eq_val = track_eq_map.get(t.filename)
+            if eq_val is None:
                 continue
-            if eq != int(most_common_len):
-                eq_fmt = format_duration(int(eq), int(most_common_sr))
+            if eq_val != int(most_common_len):
+                eq_fmt = format_duration(int(eq_val), int(most_common_sr))
                 results.append(DetectorResult(
                     detector_id=self.id,
                     severity=Severity.INFO,
-                    summary=f"length mismatch ({int(eq)} samples / {eq_fmt})",
+                    summary=f"length mismatch ({int(eq_val)} samples / {eq_fmt})",
                     data={
                         "expected_samples": int(most_common_len),
                         "expected_duration_fmt": most_common_len_fmt,
-                        "actual_samples": int(eq),
+                        "actual_samples": int(eq_val),
                         "actual_duration_fmt": eq_fmt,
                         "filename": t.filename,
                     },

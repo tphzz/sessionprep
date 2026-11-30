@@ -525,21 +525,16 @@ def _build_synthetic_trim_1038(trim_info: SlotATrimInfo, track_format: str, clam
 def _apply_one_slot_a_synthetic_insert(
     dec: bytearray,
     c2624_off: int,
-    trk_idx: int,
-    trk_uuid_hex: str,
-    trk_name: str,
-    trk_format: str,
+    tgt: _SlotATarget,
     plugin_index: int,
-    trim_info: SlotATrimInfo,
-    clamped_db: float,
     *,
     activate_if_inactive: bool,
 ) -> dict[str, Any]:
-    loc = _locate_slot_a_empty_2625(dec, c2624_off, trk_idx, trk_uuid_hex)
+    loc = _locate_slot_a_empty_2625(dec, c2624_off, tgt.trk_index, tgt.trk_uuid_hex)
     if loc is None:
-        raise PtxValidationError(f"Track {trk_name!r} does not have an empty Insert Slot A (0x2625) for auto-insert.")
-    is_active = bool(abs(clamped_db) >= 0.05 or activate_if_inactive)
-    state_1038 = _build_synthetic_trim_1038(trim_info, trk_format, clamped_db)
+        raise PtxValidationError(f"Track {tgt.trk_name!r} does not have an empty Insert Slot A (0x2625) for auto-insert.")
+    is_active = bool(abs(tgt.clamped_db) >= 0.05 or activate_if_inactive)
+    state_1038 = _build_synthetic_trim_1038(tgt.trim_info, tgt.trk_format, tgt.clamped_db)
     new_2616 = build_aax_insert_2616(plugin_index, state_1038, is_active=is_active, is_bypassed=False)
     delta = len(new_2616) - (loc.slot0_end - loc.slot0_start)
     _validate_and_shift_span_ancestors(dec, loc.ancestors, loc.slot0_start, loc.slot0_end, delta)
@@ -547,9 +542,9 @@ def _apply_one_slot_a_synthetic_insert(
     if delta != 0:
         shift_index_0002(dec, loc.slot0_end, delta)
     return {
-        "plugin": trim_info.plugin_name,
+        "plugin": tgt.trim_info.plugin_name,
         "previous_db": 0.0,
-        "target_db": clamped_db,
+        "target_db": tgt.clamped_db,
         "activated": is_active,
         "unbypassed": False,
         "auto_inserted": True,
@@ -695,8 +690,7 @@ def _patch_slot_a_trim_decrypted(
             )
         elif tgt.synth_entry_1017 is not None:
             meta[tgt.trk_name] = _apply_one_slot_a_synthetic_insert(
-                buf, c2624_off, tgt.trk_index, tgt.trk_uuid_hex, tgt.trk_name, tgt.trk_format,
-                synth_indices[tgt.trk_index], tgt.trim_info, tgt.clamped_db,
+                buf, c2624_off, tgt, synth_indices[tgt.trk_index],
                 activate_if_inactive=activate_if_inactive,
             )
         else:

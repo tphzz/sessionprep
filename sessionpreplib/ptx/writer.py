@@ -24,7 +24,7 @@ from .models import (
     PtxValidationError,
 )
 from .parser import PtxSession
-from .patch_builder import PtxPatchBuilder, empty_patch_summary
+from .patch_builder import PatchSummary, PtxPatchBuilder, empty_patch_summary
 from .patch_session import patch_session_settings_on_buffer
 from .writer_blueprints import resolve_track_format_codes
 from .writer_chunks import serialize_directory_tree_103a
@@ -488,7 +488,7 @@ def _apply_post_patches_on_buffer(
     ptx_buf: PtxBuffer,
     request: OfflinePtxWriteRequest,
     session_settings_summary: dict[str, Any],
-) -> tuple[PtxBuffer, dict[str, Any]]:
+) -> tuple[PtxBuffer, PatchSummary]:
     has_work = bool(
         request.clip_gains_db or request.slot_a_trims_db or request.track_volumes_db
         or request.track_states or request.markers or request.fades or request.group_requests

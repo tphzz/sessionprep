@@ -6,6 +6,7 @@ import os
 import re
 import sys
 from bisect import bisect_right
+from dataclasses import dataclass
 from hashlib import file_digest, sha256
 from typing import Any
 
@@ -828,19 +829,26 @@ def _whole_subsonic_ratio(ac: np.ndarray, samplerate: int, cutoff_hz: float, sil
     return min(0.0, 10 * (math.log10(band) - math.log10(total))) if band > 0 else -math.inf
 
 
+@dataclass(frozen=True, slots=True)
+class _SubsonicWindowSpec:
+    nperseg: int
+    hop_samples: int
+    n_frames: int
+    abs_gate_db: float
+    silence_rms: float
+
+
 def _windowed_subsonic_ratios(
     padded: np.ndarray,
     ac: np.ndarray,
-    original_size: int,
     samplerate: int,
     cutoff_hz: float,
-    nperseg: int,
-    hop_samples: int,
-    n_frames: int,
-    abs_gate_db: float,
-    silence_rms: float,
+    spec: _SubsonicWindowSpec,
 ) -> list[tuple[int, int, float]]:
     """Compute per-window STFT subsonic ratios with silence and absolute-power gates."""
+    original_size = ac.size
+    nperseg, hop_samples, n_frames = spec.nperseg, spec.hop_samples, spec.n_frames
+    abs_gate_db, silence_rms = spec.abs_gate_db, spec.silence_rms
     noverlap = nperseg - hop_samples
     nfft = 1 << (nperseg - 1).bit_length()
 
@@ -919,8 +927,11 @@ def subsonic_stft_analysis(
         return whole_ratio, []
 
     results = _windowed_subsonic_ratios(
-        padded, ac, original_size, samplerate, cutoff_hz,
-        nperseg, hop_samples, n_frames, abs_gate_db, silence_rms,
+        padded,
+        ac,
+        samplerate,
+        cutoff_hz,
+        _SubsonicWindowSpec(nperseg, hop_samples, n_frames, abs_gate_db, silence_rms),
     )
     return whole_ratio, results
 

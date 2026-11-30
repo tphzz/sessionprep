@@ -176,8 +176,8 @@ class GroupsPage(QWidget):
             self, "Restore Defaults",
             f"Replace all groups in \u201c{current}\u201d with the "
             f"built-in defaults?\n\nThis cannot be undone.",
-            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
-        if reply != QMessageBox.Yes:
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+        if reply != QMessageBox.StandardButton.Yes:
             return
         self._presets_data[current] = copy.deepcopy(_DEFAULT_GROUPS)
         self._load_preset(current)

@@ -48,8 +48,8 @@ UNASSIGNED_INPUT_TEXT = QColor("#e0e0e0")
 FILE_COLOR_ERROR = QColor("#ff4444")
 FILE_COLOR_WARNING = QColor(COLORS["attention"])
 FILE_COLOR_SILENT = QColor("#888888")
-FILE_COLOR_TRANSIENT = QColor("#cc77ff")
-FILE_COLOR_SUSTAINED = QColor("#44cccc")
+FILE_COLOR_PEAK_CAPPED = QColor("#cc77ff")
+FILE_COLOR_RMS_TARGET = QColor("#44cccc")
 
 # ---------------------------------------------------------------------------
 # Default color palette (69 colors, ARGB format)
@@ -356,7 +356,7 @@ class _DesktopStyle(QProxyStyle):
             return
 
         # Paint inside the native rail, retaining Fusion's frame and step buttons.
-        inset = (0, 1, 0, -1) if option.orientation == Qt.Horizontal else (1, 0, -1, 0)
+        inset = (0, 1, 0, -1) if option.orientation == Qt.Orientation.Horizontal else (1, 0, -1, 0)
         if option.subControls & QStyle.SC_ScrollBarGroove:
             groove = self.subControlRect(control, option, QStyle.SC_ScrollBarGroove, widget)
             painter.fillRect(groove.adjusted(*inset), _SCROLLBAR_TRACK)
@@ -403,27 +403,28 @@ def apply_dark_theme(window: QWidget) -> None:
     text = QColor(COLORS["text"])
     highlight = QColor("#2a6db5")
 
-    palette.setColor(QPalette.Window, bg)
-    palette.setColor(QPalette.WindowText, text)
-    palette.setColor(QPalette.Base, bg_alt)
-    palette.setColor(QPalette.AlternateBase, QColor(COLORS["alt_row"]))
-    palette.setColor(QPalette.ToolTipBase, bg_alt)
-    palette.setColor(QPalette.ToolTipText, text)
-    palette.setColor(QPalette.Text, text)
-    palette.setColor(QPalette.Button, accent)
-    palette.setColor(QPalette.ButtonText, text)
-    palette.setColor(QPalette.BrightText, QColor("#ffffff"))
-    palette.setColor(QPalette.Link, QColor(COLORS["information"]))
-    palette.setColor(QPalette.Highlight, highlight)
-    palette.setColor(QPalette.HighlightedText, QColor("#ffffff"))
+    palette.setColor(QPalette.ColorRole.Window, bg)
+    palette.setColor(QPalette.ColorRole.WindowText, text)
+    palette.setColor(QPalette.ColorRole.Base, bg_alt)
+    palette.setColor(QPalette.ColorRole.AlternateBase, QColor(COLORS["alt_row"]))
+    palette.setColor(QPalette.ColorRole.ToolTipBase, bg_alt)
+    palette.setColor(QPalette.ColorRole.ToolTipText, text)
+    palette.setColor(QPalette.ColorRole.Text, text)
+    palette.setColor(QPalette.ColorRole.Button, accent)
+    palette.setColor(QPalette.ColorRole.ButtonText, text)
+    palette.setColor(QPalette.ColorRole.BrightText, QColor("#ffffff"))
+    palette.setColor(QPalette.ColorRole.Link, QColor(COLORS["information"]))
+    palette.setColor(QPalette.ColorRole.Highlight, highlight)
+    palette.setColor(QPalette.ColorRole.HighlightedText, QColor("#ffffff"))
 
     # Disabled state
-    palette.setColor(QPalette.Disabled, QPalette.Text, QColor("#666666"))
-    palette.setColor(QPalette.Disabled, QPalette.ButtonText, QColor("#666666"))
+    palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Text, QColor("#666666"))
+    palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.ButtonText, QColor("#666666"))
 
-    if not _has_desktop_style(app):
-        style = _DesktopStyle("Fusion")
-        app.setStyle(style)
-        _desktop_style = style
-    app.setPalette(palette)
+    if isinstance(app, QApplication):
+        if not _has_desktop_style(app):
+            style = _DesktopStyle("Fusion")
+            app.setStyle(style)
+            _desktop_style = style
+        app.setPalette(palette)
     window.setStyleSheet(STYLESHEET)

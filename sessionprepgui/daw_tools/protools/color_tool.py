@@ -183,6 +183,8 @@ class ColorTool(QWidget):
         self._apply_color(entry.get("argb", ""), entry.get("name", ""))
 
     def _apply_color(self, argb: str, name: str):
+        if self._client is None:
+            return
         pt_index = ptslh.closest_palette_index(argb, self._pt_palette)
         if pt_index is None:
             self._set_status("Could not match color", "#f44336")
@@ -212,6 +214,8 @@ class ColorTool(QWidget):
             self._set_status("No tracks selected in Pro Tools", "#ff9800")
             return
         selected_count = len(selected)
+        if self._client is None:
+            return
         self._client.request(
             "set_track_color",
             {"color_index": color_index, "track_names": selected},

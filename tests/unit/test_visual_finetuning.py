@@ -10,7 +10,7 @@ from PySide6.QtGui import QColor, QIcon
 from PySide6.QtWidgets import QApplication, QPushButton, QTabWidget, QTreeWidget, QTreeWidgetItem, QWidget
 
 from sessionpreplib.models import DetectorResult, ProcessorResult, SessionContext, Severity, TrackContext
-from sessionpreplib.processors.bimodal_normalize import BimodalNormalizeProcessor
+from sessionpreplib.processors.peak_capped_rms import PeakCappedRmsProcessor
 from sessionprepgui.change_marker import (
     MARKER_COLUMN_WIDTH, MARKER_DOT, MARKER_GAP, PARENT_TOOLTIP, ChangeMarkerSlot, change_marker_icon,
     install_button_marker, install_tab_marker, is_button_marked, is_tab_marked,
@@ -194,7 +194,7 @@ def _track(**kw):
 
 
 def _normalized_session(classification="Sustained", method="RMS → -16 dB", **data):
-    processor = BimodalNormalizeProcessor()
+    processor = PeakCappedRmsProcessor()
     processor.configure({})
     values = {"detected_peak_db": -15.0, "detected_rms_db": -21.0, "rms_anchor_label": "p95",
               "target_peak": -6.0, "target_rms": -16.0, "gain_for_peak": 9.0,
@@ -345,7 +345,7 @@ def test_tab_mark_moves_with_its_tab(qapp):
 def test_legacy_processor_without_compact_keeps_the_file_report(monkeypatch):
     from sessionpreplib.processor import AudioProcessor
 
-    class Legacy(BimodalNormalizeProcessor):
+    class Legacy(PeakCappedRmsProcessor):
         def render_html(self, result, track=None, *, verbose=False):  # pre-compact signature
             return "<div>LEGACY</div>"
 

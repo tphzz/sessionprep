@@ -9,7 +9,7 @@ from collections.abc import Collection
 
 from .audio import INACTIVE_NORMALIZATION_CLASSIFICATIONS
 from .models import GainStagingSummary, ProcessorResult, SessionContext, TrackContext
-from .processors.bimodal_normalize import update_post_gain_metrics
+from .processors.peak_capped_rms import update_post_gain_metrics
 
 log = logging.getLogger(__name__)
 

@@ -542,13 +542,18 @@ def test_bus_slot1_trim_patching_auto_insert_and_uncalibrated_leaf_fallback(tmp_
 
     extra_blobs: dict[str, bytes] = {}
     used_members = {"project.xml", "metadata.xml", "plugins/tc_vox.vstpreset", "plugins/tc_dirty.vstpreset"}
+    from sessionpreplib.daw_processors.dawproject import _DawprojectStageOptions
+
     with zipfile.ZipFile(tpl_path, "r") as zf:
         graph = _apply_signal_flow_and_trims(
             zf, root, session,
             [("Vox 1", trk1_el, t1, p1, "Stereo"), ("Vox 2", trk2_el, t2, p2, "Stereo")],
-            gain_mode=GAIN_MODE_TRIM_AND_FADER, insert_track_trim=True, apply_trim_gain=True,
-            stage_bus_faders=True, pan_law_db=-3.0, fader_ceiling_db=6.0,
-            bus_fader_overrides=None, used_members=used_members, extra_blobs=extra_blobs,
+            _DawprojectStageOptions(
+                gain_mode=GAIN_MODE_TRIM_AND_FADER, insert_track_trim=True, apply_trim_gain=True,
+                stage_bus_faders=True, pan_law_db=-3.0, fader_ceiling_db=6.0,
+                bus_fader_overrides=None,
+            ),
+            used_members, extra_blobs,
         )
 
     assert graph is not None

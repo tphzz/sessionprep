@@ -145,7 +145,7 @@ class FileReportPane(QWidget):
         self.help_browser.setAccessibleName("Detector explanation")
         self.help_browser.setOpenLinks(False)
         self.help_browser.setOpenExternalLinks(False)
-        self.help_browser.setWordWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
+        self.help_browser.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
         self.help_browser.document().setDocumentMargin(16)
         panel_layout.addWidget(self.help_browser, 1)
         self.help_browser.installEventFilter(self)
@@ -164,10 +164,10 @@ class FileReportPane(QWidget):
         context.setWordWrap(True)
         context.setStyleSheet(f"color:{COLORS['metadata']};")
         self.help_title = QLabel()
-        self.help_title.setTextFormat(Qt.PlainText)
+        self.help_title.setTextFormat(Qt.TextFormat.PlainText)
         self.help_title.setWordWrap(True)
         title_font = QFont(self.help_title.font())
-        title_font.setWeight(QFont.DemiBold)
+        title_font.setWeight(QFont.Weight.DemiBold)
         self.help_title.setFont(title_font)
         titles.addWidget(context)
         titles.addWidget(self.help_title)
@@ -180,9 +180,9 @@ class FileReportPane(QWidget):
         self.close_button.setFixedSize(32, 32)
         self.close_button.setToolTip("Close detector help (Esc)")
         self.close_button.setAccessibleName("Close detector help")
-        self.close_button.setFocusPolicy(Qt.StrongFocus)
+        self.close_button.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.close_button.clicked.connect(lambda: self.close_help())
-        header_layout.addWidget(self.close_button, 0, Qt.AlignTop)
+        header_layout.addWidget(self.close_button, 0, Qt.AlignmentFlag.AlignTop)
         return header
 
     @property
@@ -327,7 +327,7 @@ class FileReportPane(QWidget):
         self.report.set_active_help(key)
         self.report.restore_reading_anchor(anchor)
         help_scroll = self.help_browser.verticalScrollBar().value()
-        self.help_browser.setFocus(Qt.OtherFocusReason)
+        self.help_browser.setFocus(Qt.FocusReason.OtherFocusReason)
         self.help_browser.verticalScrollBar().setValue(help_scroll)
 
     def _report_changed(self):

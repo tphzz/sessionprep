@@ -31,6 +31,7 @@ from .report import visualizable_issues
 
 if TYPE_CHECKING:
     from PySide6.QtWidgets import QTabWidget
+    from sessionpreplib.models import TrackContext
     from ..topology.controller import TopologyController
     from ..tracks.table_widgets import _DraggableTrackTable
     from ..waveform.panel import WaveformPanel
@@ -277,8 +278,8 @@ class TrackDetailController(QObject):
                     except RuntimeError:
                         pass
 
-    def _setup_waveform_preview_state(self, track: Any) -> None:
-        key = peak_source_key(getattr(track, "filepath", None))
+    def _setup_waveform_preview_state(self, track: TrackContext) -> None:
+        key = peak_source_key(track.filepath)
         self.waveform_unavailable_generation = None
         self.waveform_context_generation = None
         if key in self._state.peak_cache:
@@ -323,7 +324,7 @@ class TrackDetailController(QObject):
         self._cancel_load_workers()
         self._setup_waveform_preview_state(track)
 
-        fn = getattr(track, "filename", None)
+        fn = track.filename
         if fn:
             log.debug("[Trace] load_waveform UI setup for '%s': %.2f ms", fn, (time.perf_counter() - t0) * 1000)
 
@@ -418,7 +419,7 @@ class TrackDetailController(QObject):
         self.waveform_unavailable_generation = None
         self.waveform_context_generation = self._file_report.context_generation
 
-        key = peak_source_key(getattr(track, "filepath", None))
+        key = peak_source_key(track.filepath) if track is not None else None
         if key and not result.get("corrected"):
             if key in self._state.peak_cache:
                 wf.set_peak_data(self._state.peak_cache[key])
@@ -449,7 +450,7 @@ class TrackDetailController(QObject):
             return
         wf = self._wf_panel.waveform
         wf.set_peak_data(peak_data)
-        if getattr(wf, "_loading", False):
+        if wf._loading:
             wf.set_preview_mode(cur_track.channels, cur_track.total_samples, cur_track.samplerate, peak_data)
 
     def refresh_repair_preview(self, track: Any) -> None:

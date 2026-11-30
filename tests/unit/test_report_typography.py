@@ -26,7 +26,7 @@ from sessionpreplib.models import (
     Severity,
     TrackContext,
 )
-from sessionpreplib.processors.bimodal_normalize import BimodalNormalizeProcessor
+from sessionpreplib.processors.peak_capped_rms import PeakCappedRmsProcessor
 
 
 @pytest.fixture(scope="module")
@@ -276,7 +276,7 @@ def test_track_detail_and_report_fragments_use_relative_typography():
     _assert_detector_badge_does_not_wrap(det_html)
     assert "font-size:0.82em" in det_html
 
-    processor = BimodalNormalizeProcessor()
+    processor = PeakCappedRmsProcessor()
     processor.configure({})
     proc_html = processor.render_html(
         ProcessorResult(

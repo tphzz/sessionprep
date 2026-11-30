@@ -26,7 +26,7 @@ from ..ptx import (
     probe_supported_trim_plugins,
 )
 from ..ptx.models import PTX_MAGIC
-from ..ptx.patch_builder import empty_patch_summary
+from ..ptx.patch_builder import PatchSummary, empty_patch_summary
 from ..signal_flow import (
     GAIN_MODE_CLIP_AND_FADER,
     GAIN_MODE_CLIP_UNITY,
@@ -910,7 +910,7 @@ def apply_post_close_ptx_patches(
     group_actions: list[FolderGroupAction] | None = None,
     fades: Sequence[OfflineFadeRequest] | None = None,
     deselect_all_tracks: bool = True,
-) -> tuple[bytes, dict[str, Any]]:
+) -> tuple[bytes, PatchSummary]:
     """Apply No Input, Clip Gain, Slot A Trim, Track/Bus Faders, Fades, Folder Groups/VCAs, and clean deselection."""
     with PtxPatchBuilder.from_file(session_path) as builder:
         if clear_input_tracks:
@@ -1066,7 +1066,7 @@ def run_post_close_ptx_enhancement(
     bus_fader_overrides: Mapping[str, float] | None = None,
     aax_availability: AaxTrimAvailability | None = None,
     fades: Sequence[OfflineFadeRequest] | None = None,
-) -> tuple[bytes | None, dict[str, Any], SignalFlowGraph | None]:
+) -> tuple[bytes | None, PatchSummary, SignalFlowGraph | None]:
     """Build signal-flow DAG, clip-gain/fader maps, and VCA groups, then patch ``.ptx`` atomically."""
     if not created_tracks or not is_valid_ptx_file(session_path):
         return None, empty_patch_summary(), None

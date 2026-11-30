@@ -486,7 +486,7 @@ sessionpreplib/
         length_consistency.py    # LengthConsistencyDetector (session-level)
     processors/
         __init__.py              # Exports all processors; provides default_processors()
-        bimodal_normalize.py     # BimodalNormalizeProcessor (Peak-Capped RMS, id="bimodal_normalize")
+        peak_capped_rms.py       # PeakCappedRmsProcessor (Peak-Capped RMS, persisted id="bimodal_normalize")
         mono_downmix.py          # MonoDownmixProcessor (stub)
     daw_processors/
         __init__.py              # Exports all DAW processors; provides default_daw_processors()
@@ -1097,7 +1097,7 @@ def default_detectors() -> list[TrackDetector | SessionDetector]:
     return [
         SilenceDetector(), ClippingDetector(), DCOffsetDetector(),
         StereoCompatDetector(), DualMonoDetector(),
-        OneSidedSilenceDetector(), SubsonicDetector(), AudioClassifierDetector(),
+        OneSidedSilenceDetector(), SubsonicDetector(),
         TailExceedanceDetector(), FormatConsistencyDetector(), LengthConsistencyDetector(),
     ]
 ```
@@ -1106,7 +1106,7 @@ def default_detectors() -> list[TrackDetector | SessionDetector]:
 
 ## 7. Audio Processors
 
-Whole-track repairs form a pre-normalization stage. `repair_plan.plan_repairs` combines numeric evidence with preset defaults and sparse per-track choices. The immutable `RepairRecipe` and `repairs.render_corrected` are shared by planning, print and audition. `RepairVerification` pairs the original results with enabled signal-detector measurements on the corrected samples. Normalization reuses the corrected classifier. Original evidence is reusable across repair choices when its source and detector settings match. File, repair review and the plots read the saved results. GUI workers validate source revisions and publish only to the track and repair request that initiated the work.
+Whole-track repairs form a pre-normalization stage. `repair_plan.plan_repairs` combines numeric evidence with preset defaults and sparse per-track choices. The immutable `RepairRecipe` and `repairs.render_corrected` are shared by planning, print and audition. `RepairVerification` pairs the original results with enabled signal-detector measurements on the corrected samples. Normalization reuses the corrected peak and RMS measurements. Original evidence is reusable across repair choices when its source and detector settings match. File, repair review and the plots read the saved results. GUI workers validate source revisions and publish only to the track and repair request that initiated the work.
 
 `audition.RepairAudition` holds the sample-aligned source and correction. `monitor.MonitorPlayback` applies their common pad, channel routing and 10 ms fades using buffers allocated before the device opens. Device callbacks advance their own cursor. The GUI requests source changes and releases, and closes or reopens the device after the release drains. The same monitor handles direct file playback.
 
@@ -1164,7 +1164,7 @@ sorting by priority.
   audio.
 - **`apply()`** — performs the audio transformation. Only called in execute mode.
 
-### 7.3 BimodalNormalizeProcessor (`bimodal_normalize.py` — Peak-Capped RMS)
+### 7.3 PeakCappedRmsProcessor (`peak_capped_rms.py` — Peak-Capped RMS)
 
 - **ID:** `bimodal_normalize` (retained for backward compatibility) | **Name:** `"Peak-Capped RMS"` | **Shorthand:** `BN` | **Priority:** `PRIORITY_NORMALIZE` (100)
 - **Shared leaf helpers (`sessionpreplib/audio.py`):** `block_window_sums()`, `resolve_rms_anchor()`, `find_governing_and_next_peak(exclusion_ms=100.0)`, `measure_true_peak_db()` (bounded-memory overlap-save `resample_poly`, `4× <= 48k`, `2× < 192k`, `1× >= 192k`), `compute_peak_capped_gain()`, `INACTIVE_NORMALIZATION_CLASSIFICATIONS`, `NOISE_FLOOR_PEAK_DB = -70.0`, `AES17_OFFSET = 10 * log10(2)`.
@@ -1213,7 +1213,7 @@ This final adjustment can place another track above the host's fader ceiling.
 
 ```python
 def default_processors() -> list[AudioProcessor]:
-    return [BimodalNormalizeProcessor(), MonoDownmixProcessor()]
+    return [PeakCappedRmsProcessor(), MonoDownmixProcessor()]
 ```
 
 ---
@@ -1503,9 +1503,9 @@ Output goes to stderr with timestamps and caller class names.
 
 Example output:
 ```
-[22:29:05.304 Pipeline] detector audio_classifier on 01_KickTrigger.wav: 577.3 ms
-[22:29:05.304 Pipeline] all detectors on 01_KickTrigger.wav: 1203.4 ms
-[22:29:05.304 Pipeline] analyze phase (track detectors): 27 tracks in 8170.2 ms (302.6 ms/track avg)
+[22:29:05.304 Pipeline] detector tail_exceedance on 01_KickTrigger.wav: 18.4 ms
+[22:29:05.304 Pipeline] all detectors on 01_KickTrigger.wav: 142.7 ms
+[22:29:05.304 Pipeline] analyze phase (track detectors): 27 tracks in 1840.2 ms (68.2 ms/track avg)
 ```
 
 ### 9.6 Parallel Execution
@@ -2510,7 +2510,7 @@ Non-destructive Strip Silence is layered strictly across library DSP, `.ptx`/PTS
 | `analyze_audio()`                                         | `audio.py` (DSP) + individual detectors                         |
 | `check_clipping()` / `detect_clipping_ranges()`           | `audio.py` + `detectors/clipping.py`                            |
 | `subsonic_ratio_db()`                                     | `audio.py` (`subsonic_stft_analysis`) + `detectors/subsonic.py` |
-| `calculate_gain()`                                        | `processors/bimodal_normalize.py`                               |
+| `calculate_gain()`                                        | `processors/peak_capped_rms.py`                                 |
 | `matches_keywords()`                                      | `utils.py`                                                      |
 | `parse_group_specs()` / `assign_groups()`                 | `utils.py`                                                      |
 | `build_session_overview()`                                | Session-level detectors + `rendering.py`                        |
@@ -2581,3 +2581,41 @@ the full monitor geometry has an aspect ratio of at least 2:1. Normal displays
 retain `0.82`; existing minimum sizes, margins, centering, user resizing and
 content-dependent height remain. Focused detector action, Help, shared splitter
 and monitor-geometry tests cover these contracts.
+
+---
+
+## 20. Code Quality & Automated Architecture Guardrails
+
+The unit test suite (`tests/unit/test_architecture_boundaries.py`) and static
+tools (`ruff`, `mypy`) enforce the following engineering invariants on every
+change:
+
+1. **Function size and parameter plumbing:** Production functions/methods in
+   `sessionpreplib/`, `sessionprepgui/`, `sessionprep.py`, and
+   `sessionprep-gui.py` must stay at **≤ 80 physical lines** (target ≤ 60), and
+   internal helpers (`_*`, non-dunder) must take **≤ 9 parameters** (target ≤ 8,
+   excluding `self`/`cls`). Bundle shared helper context/options into small
+   frozen dataclasses instead of threading wide parameter lists across call
+   layers.
+2. **Package-wide static typing & structured payloads:** `[tool.mypy] files` in
+   `pyproject.toml` covers entire package roots (`sessionpreplib`,
+   `sessionprepgui`, `sessionprep.py`) with zero per-file allowlists and zero
+   errors. Cross-module payloads use typed dataclasses or `TypedDict` contracts
+   (such as `RmsMeasurementKey`, `NormalizationData`, `ProToolsDawState`,
+   `DawprojectDawState`, and `PatchSummary`) rather than ad-hoc string-keyed
+   dictionaries or `getattr()` on known models.
+3. **Domain naming alignment:** Internal modules, classes, and theme tokens
+   track the active domain design (`PeakCappedRmsProcessor` in
+   `peak_capped_rms.py`, `FILE_COLOR_PEAK_CAPPED` / `FILE_COLOR_RMS_TARGET`),
+   while backward compatibility for persisted config/session/JSON IDs (such as
+   `"bimodal_normalize"`) is isolated strictly to ID constants and migration /
+   deserialization boundaries.
+4. **Focused, behavior-named unit tests:** Unit test functions in
+   `tests/unit/test_*.py` must stay **≤ 120 lines**, be named after the
+   behavior or invariant verified (never review rounds), and reserve mocks for
+   true external boundaries (DAW/PTSL IPC, audio devices, Qt modals, filesystem
+   fault injection) rather than lightweight internal models.
+5. **Layering & acyclicity:** `sessionpreplib` has zero GUI/CLI imports and an
+   acyclic internal import graph; `sessionpreplib.ptx` enforces strict L0–L5
+   layering; `SessionPrepWindow` composes controllers without mixins; and
+   `QThread` subclasses never shadow `QThread.finished`.

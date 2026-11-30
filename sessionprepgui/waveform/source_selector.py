@@ -21,7 +21,7 @@ class AuditionSourceSelector(QFrame):
         super().__init__(parent)
         self.setObjectName("auditionSource")
         self.setAccessibleName("Audition source")
-        self.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.setStyleSheet("""
             QFrame#auditionSource { border: 1px solid #555; border-radius: 3px; background: #555; }
             QToolButton#auditionSegment { border: none; background: #3a3a3a; color: #ddd;
@@ -61,7 +61,7 @@ class AuditionSourceSelector(QFrame):
         button.setChecked(True)
         self.setFocusProxy(button)
         for part in self.buttons:
-            part.setFocusPolicy(Qt.StrongFocus if part is button else Qt.ClickFocus)
+            part.setFocusPolicy(Qt.FocusPolicy.StrongFocus if part is button else Qt.FocusPolicy.ClickFocus)
 
     def eventFilter(self, watched, event):
         kind = event.type()

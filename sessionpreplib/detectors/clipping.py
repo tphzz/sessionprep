@@ -51,7 +51,8 @@ class ClippingDetector(TrackDetector):
         self.max_ranges = config.get("clip_report_max_ranges", 10)
 
     def analyze(self, track: TrackContext) -> DetectorResult:
-        if is_silent(track):
+        data = track.audio_data
+        if is_silent(track) or data is None:
             return DetectorResult(
                 detector_id=self.id,
                 severity=Severity.CLEAN,
@@ -61,7 +62,7 @@ class ClippingDetector(TrackDetector):
             )
 
         runs, ranges, channels = clipping_evidence(
-            track.audio_data, self.consecutive, self.max_ranges, subtype=track.subtype
+            data, self.consecutive, self.max_ranges, subtype=track.subtype
         )
 
         if runs == 0:

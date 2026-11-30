@@ -4,7 +4,7 @@ import builtins
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
-from typing import Any
+from typing import Any, TypedDict
 
 import numpy as np
 
@@ -143,6 +143,84 @@ class CorrectedAnalysis:
     support_results: dict[str, DetectorResult] = field(default_factory=dict, repr=False)
 
 
+@dataclass(frozen=True, slots=True)
+class RmsMeasurementKey:
+    """Analysis settings under which a Peak-Capped RMS measurement was taken."""
+
+    window_ms: int
+    stereo_mode: str
+    gate_relative_db: float
+    anchor_spec: str
+
+
+class NormalizationData(TypedDict, total=False):
+    """Typed payload carried in PeakCappedRmsProcessor ``ProcessorResult.data``."""
+
+    gain_db_individual: float
+    mode: str
+    governing: str
+    is_manual_override: bool
+    forced_by_pattern: bool
+    rms_anchor_active: bool
+    boost_clamped: bool
+    noise_floor_held: bool
+    target_peak: float
+    target_rms: float
+    max_gain_db: float
+    detected_peak_db: float
+    detected_rms_db: float
+    rms_max_db: float
+    rms_anchor_label: str
+    effective_window_ms: float
+    governing_peak_sample: int | None
+    governing_peak_time_s: float | None
+    next_peak_db: float | None
+    next_peak_sample: int | None
+    next_peak_time_s: float | None
+    next_peak_exclusion_ms: float
+    gain_for_peak: float
+    gain_for_rms: float
+    effective_crest_db: float
+    stereo_mode: str
+    rms_weighting: str
+    source_true_peak_db: float | None
+    post_peak_db: float
+    post_rms_db: float
+    post_true_peak_db: float | None
+    true_peak_unverified: bool
+    peak_warning_level: str
+    fader_offset: float
+    fader_rebalance_shift: float
+    group_limited: bool
+    group_governing_track: str | None
+    group_governing_constraint: str | None
+
+
+class ProToolsDawState(TypedDict, total=False):
+    """Persisted per-instance state for Pro Tools templates in ``SessionContext.daw_state``."""
+
+    folders: list[dict[str, Any]]
+    assignments: dict[str, str]
+    track_order: dict[str, list[str]]
+    bus_fader_overrides: dict[str, float]
+    strip_overrides: dict[str, dict[str, Any]]
+    signal_flow: dict[str, Any] | None
+    template_path: str
+    output_path: str
+
+
+class DawprojectDawState(TypedDict, total=False):
+    """Persisted per-instance state for DAWproject templates in ``SessionContext.daw_state``."""
+
+    folders: list[dict[str, Any]]
+    assignments: dict[str, str]
+    track_order: dict[str, list[str]]
+    bus_fader_overrides: dict[str, float]
+    signal_flow: dict[str, Any] | None
+    template_path: str
+    output_path: str
+
+
 @dataclass
 class ProcessorResult:
     processor_id: str
@@ -151,6 +229,7 @@ class ProcessorResult:
     method: str
     data: dict[str, Any] = field(default_factory=dict)
     error: str | None = None
+    measurement_key: RmsMeasurementKey | None = None
 
 
 @dataclass
@@ -259,13 +338,13 @@ class SessionContext:
     config: dict[str, Any]
     groups: dict[str, str] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
-    detectors: list = field(default_factory=list)
-    processors: list = field(default_factory=list)
-    daw_state: dict[str, Any] = field(default_factory=dict)
+    detectors: list[Any] = field(default_factory=list)
+    processors: list[Any] = field(default_factory=list)
+    daw_state: dict[str, dict[str, Any]] = field(default_factory=dict)
     daw_command_log: list[DawCommandResult] = field(default_factory=list)
     prepare_state: str = "none"
     # Channel topology: None means "not yet configured" (use build_default_topology)
-    topology: Any = None  # TopologyMapping | None — typed as Any to avoid circular import
+    topology: Any = None  # TopologyMapping | None — acyclic bottom-layer model
     output_tracks: list[TrackContext] = field(default_factory=list)
     transfer_manifest: list[TransferEntry] = field(default_factory=list)
     base_transfer_manifest: list[TransferEntry] = field(default_factory=list)

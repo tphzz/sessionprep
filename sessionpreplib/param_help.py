@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from .models import PARAM_IMPACT_LABELS, VALID_PARAM_IMPACT_SCOPES, ParamHelp
+from .models import PARAM_IMPACT_LABELS, VALID_PARAM_IMPACT_SCOPES, ParamHelp, ParamSpec
 
 # ---------------------------------------------------------------------------
 # Shared detector *_report_as metadata
@@ -737,7 +737,7 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         impact_scope="phase2",
     ),
 
-    # ── Processors -> Peak-Capped RMS (Bimodal Normalize) ───────────────
+    # ── Processors -> Peak-Capped RMS (`bimodal_normalize`) ─────────────
     "bimodal_normalize_enabled": ParamHelp(
         summary="Enables the Peak-Capped RMS gain-staging processor during Phase 2 analysis and preparation.",
         what_it_controls=(
@@ -1467,57 +1467,54 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
 # Pure resolver helpers (explicit ParamSpec fields always win over registry)
 # ---------------------------------------------------------------------------
 
-def resolve_param_help(spec: Any) -> ParamHelp:
+def resolve_param_help(spec: ParamSpec) -> ParamHelp:
     """Return structured :class:`ParamHelp` for *spec*, falling back cleanly."""
-    explicit = getattr(spec, "help", None)
-    if isinstance(explicit, ParamHelp):
-        return explicit
-    key = getattr(spec, "key", "")
+    if isinstance(spec.help, ParamHelp):
+        return spec.help
+    key = spec.key
     if key in PARAM_HELP_REGISTRY:
         return PARAM_HELP_REGISTRY[key]
-    if isinstance(key, str) and key.endswith("_report_as"):
+    if key.endswith("_report_as"):
         return REPORT_AS_HELP
-    desc = str(getattr(spec, "description", "") or "").strip()
-    scope = "display" if getattr(spec, "presentation_only", False) else "phase2"
+    desc = str(spec.description or "").strip()
+    scope = "display" if spec.presentation_only else "phase2"
     return ParamHelp(
-        summary=desc or str(getattr(spec, "label", "") or key),
+        summary=desc or str(spec.label or key),
         what_it_controls=desc or "Controls this parameter's behavior.",
         impact_scope=scope,
     )
 
 
-def resolve_param_group(spec: Any) -> str:
+def resolve_param_group(spec: ParamSpec) -> str:
     """Return the semantic section card title for *spec*."""
-    explicit = getattr(spec, "group", None)
-    if isinstance(explicit, str) and explicit.strip():
-        return explicit.strip()
-    key = getattr(spec, "key", "")
+    if isinstance(spec.group, str) and spec.group.strip():
+        return spec.group.strip()
+    key = spec.key
     if key in PARAM_GROUP_REGISTRY:
         return PARAM_GROUP_REGISTRY[key]
-    if isinstance(key, str) and key.endswith("_report_as"):
+    if key.endswith("_report_as"):
         return "Reporting"
     return "General"
 
 
-def resolve_choice_labels(spec: Any) -> dict[Any, str]:
+def resolve_choice_labels(spec: ParamSpec) -> dict[Any, str]:
     """Return GUI display labels for *spec*'s choices (explicit fields win)."""
-    explicit = getattr(spec, "choice_labels", None)
-    if isinstance(explicit, dict) and explicit:
-        return dict(explicit)
-    key = getattr(spec, "key", "")
+    if isinstance(spec.choice_labels, dict) and spec.choice_labels:
+        return dict(spec.choice_labels)
+    key = spec.key
     if key in PARAM_CHOICE_LABELS:
         return dict(PARAM_CHOICE_LABELS[key])
-    if isinstance(key, str) and key.endswith("_report_as"):
+    if key.endswith("_report_as"):
         return dict(REPORT_AS_CHOICE_LABELS)
     return {}
 
 
-def resolve_impact_scope(spec: Any) -> str:
+def resolve_impact_scope(spec: ParamSpec) -> str:
     """Return normalized impact scope key for *spec*."""
     help_info = resolve_param_help(spec)
     if help_info.impact_scope in VALID_PARAM_IMPACT_SCOPES:
         return help_info.impact_scope
-    return "display" if getattr(spec, "presentation_only", False) else "phase2"
+    return "display" if spec.presentation_only else "phase2"
 
 
 def impact_scope_label(scope: str) -> str:
@@ -1525,9 +1522,9 @@ def impact_scope_label(scope: str) -> str:
     return PARAM_IMPACT_LABELS.get(scope, "")
 
 
-def group_param_specs(params: list[Any]) -> list[tuple[str, list[Any]]]:
+def group_param_specs(params: list[ParamSpec]) -> list[tuple[str, list[ParamSpec]]]:
     """Partition *params* into ordered ``(group_title, [specs...])`` sections."""
-    buckets: dict[str, list[Any]] = {}
+    buckets: dict[str, list[ParamSpec]] = {}
     for spec in params:
         title = resolve_param_group(spec)
         buckets.setdefault(title, []).append(spec)

@@ -31,7 +31,7 @@ def track_table_extra_width(table: QTableWidget) -> int:
     """Return frame/header/scrollbar padding not included in column widths."""
     vertical = table.verticalHeader()
     vheader = vertical.width() if vertical.isVisible() else 0
-    scrollbar = table.style().pixelMetric(QStyle.PM_ScrollBarExtent)
+    scrollbar = table.style().pixelMetric(QStyle.PixelMetric.PM_ScrollBarExtent)
     frame = table.frameWidth() * 2
     return vheader + scrollbar + frame + 4
 
@@ -96,14 +96,14 @@ def apply_track_table_layout(table: QTableWidget) -> TrackTableLayout:
     for col, width in layout.column_widths.items():
         if col == 0:
             continue
-        header.setSectionResizeMode(col, QHeaderView.Interactive)
+        header.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
         header.resizeSection(col, width)
 
     if table.columnCount() > 0:
         header.setMinimumSectionSize(24)
         # File takes the free width but never less than its minimum (Stretch
         # would squeeze it); see _DraggableTrackTable.fit_file_column.
-        header.setSectionResizeMode(0, QHeaderView.Fixed)   # auto-fitted, not dragged
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)   # auto-fitted, not dragged
         header.resizeSection(0, layout.column_widths.get(0, TRACK_TABLE_FILE_MIN_WIDTH))
         if hasattr(table, "fit_file_column"):
             table.fit_file_column()

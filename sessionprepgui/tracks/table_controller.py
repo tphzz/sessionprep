@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass
 import math
 from typing import TYPE_CHECKING, Any
 
@@ -17,7 +18,7 @@ from PySide6.QtWidgets import (
 )
 
 from sessionpreplib.audio import NOISE_FLOOR_PEAK_DB
-from sessionpreplib.processors.bimodal_normalize import update_post_gain_metrics
+from sessionpreplib.processors.peak_capped_rms import update_post_gain_metrics
 from sessionpreplib.utils import protools_sort_key
 
 from ..change_marker import change_marker_icon
@@ -30,8 +31,8 @@ from ..theme import (
     FILE_COLOR_ERROR,
     FILE_COLOR_OK,
     FILE_COLOR_SILENT,
-    FILE_COLOR_SUSTAINED,
-    FILE_COLOR_TRANSIENT,
+    FILE_COLOR_RMS_TARGET,
+    FILE_COLOR_PEAK_CAPPED,
 )
 from ..widgets import BatchComboBox, BatchToolButton, TableCellDoubleSpinBox
 from . import group_utils
@@ -43,6 +44,18 @@ if TYPE_CHECKING:
     from .table_widgets import _DraggableTrackTable, _SetupDragTable
 
 _ANCHOR_LABELS = ["Default", "Max", "P99", "P95", "P90", "P85"]
+
+
+@dataclass(frozen=True, slots=True)
+class _SetupRowContext:
+    out_map: dict[str, Any]
+    assignments: dict[str, str]
+    group_color_map: dict[str, str]
+    group_color_rank: dict[str, int]
+    group_link_map: dict[str, bool]
+    pt_gain_mode: str
+    leaf_shift_db: float
+    fader_ceiling_db: float
 _ANCHOR_TO_OVERRIDE: dict[str, str | None] = {
     "Default": None,
     "Max": "max",
@@ -86,13 +99,13 @@ def _mode_display_info(track: Any, pr: Any) -> tuple[str, str | None, str, str]:
     if override is None:
         if grp_limited:
             label = "Auto (Grp)"
-            color = FILE_COLOR_TRANSIENT.name() if grp_constraint == "Peak" else FILE_COLOR_SUSTAINED.name()
+            color = FILE_COLOR_PEAK_CAPPED.name() if grp_constraint == "Peak" else FILE_COLOR_RMS_TARGET.name()
         else:
             label = f"Auto ({gov})"
-            color = FILE_COLOR_TRANSIENT.name() if gov == "Peak" else FILE_COLOR_SUSTAINED.name()
+            color = FILE_COLOR_PEAK_CAPPED.name() if gov == "Peak" else FILE_COLOR_RMS_TARGET.name()
     else:
         label = f"{override} (Grp)" if grp_limited else override
-        color = FILE_COLOR_TRANSIENT.name() if override == "Peak" else FILE_COLOR_SUSTAINED.name()
+        color = FILE_COLOR_PEAK_CAPPED.name() if override == "Peak" else FILE_COLOR_RMS_TARGET.name()
 
     tips: list[str] = []
     if grp_limited and grp_track:
@@ -344,11 +357,18 @@ class TrackTableController(QObject):
                 )
                 leaf_shift_db = self._read_leaf_shift_db(dp_state) if can_shift else 0.0
 
+            setup_ctx = _SetupRowContext(
+                out_map=out_map,
+                assignments=assignments,
+                group_color_map=gcm,
+                group_color_rank=gcm_rank,
+                group_link_map=glm,
+                pt_gain_mode=pt_gain_mode,
+                leaf_shift_db=leaf_shift_db,
+                fader_ceiling_db=fader_ceiling_db,
+            )
             for row, entry in enumerate(manifest):
-                self._populate_setup_row(
-                    row, entry, out_map, assignments, gcm, gcm_rank, glm,
-                    pt_gain_mode, leaf_shift_db, fader_ceiling_db,
-                )
+                self._populate_setup_row(row, entry, setup_ctx)
         finally:
             table.setSortingEnabled(True)
             self.setup_table_populating_changed.emit(False)
@@ -381,15 +401,11 @@ class TrackTableController(QObject):
         self,
         row: int,
         entry: Any,
-        out_map: dict[str, Any],
-        assignments: dict[str, str],
-        gcm: dict[str, str],
-        gcm_rank: dict[str, int],
-        glm: dict[str, bool],
-        pt_gain_mode: str = "clip_gain_and_fader",
-        leaf_shift_db: float = 0.0,
-        fader_ceiling_db: float = 12.0,
+        ctx: _SetupRowContext,
     ) -> None:
+        out_map, assignments = ctx.out_map, ctx.assignments
+        gcm, gcm_rank, glm = ctx.group_color_map, ctx.group_color_rank, ctx.group_link_map
+        pt_gain_mode, leaf_shift_db, fader_ceiling_db = ctx.pt_gain_mode, ctx.leaf_shift_db, ctx.fader_ceiling_db
         table = self._setup_table
         assert table is not None
         track = out_map.get(entry.output_filename)

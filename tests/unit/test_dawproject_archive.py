@@ -372,8 +372,7 @@ def test_embedded_audio_io_failure_rolls_back_atomically(archive_session, tmp_pa
     assert target.read_bytes() == prior
 
 
-def test_prunes_empty_folders_vcas_and_dangling_lanes_while_protecting_routed_buses(tmp_path):
-    xml = """<Project version="1.0">
+_EMPTY_PRUNE_TEMPLATE_XML = """<Project version="1.0">
   <Application name="Cubase" version="14"/>
   <Structure>
     <Track id="f_kick" name="Kick" contentType="tracks" loaded="true">
@@ -435,20 +434,25 @@ def test_prunes_empty_folders_vcas_and_dangling_lanes_while_protecting_routed_bu
     <Scene id="sc_keep"><ClipSlot track="f_kick"/></Scene>
   </Scenes>
 </Project>"""
+
+
+def _make_empty_prune_fixture(tmp_path):
     template = tmp_path / "EmptyPrune.dawproject"
     with ZipFile(template, "w") as archive:
-        archive.writestr("project.xml", xml)
+        archive.writestr("project.xml", _EMPTY_PRUNE_TEMPLATE_XML)
         archive.writestr("metadata.xml", "<MetaData/>")
-    template_bytes_before = template.read_bytes()
-
     wav = tmp_path / "Kick.wav"
     sf.write(wav, np.full(480, 0.25), 48000, subtype="PCM_16")
-    track = load_track(str(wav))
+    return template, load_track(str(wav)), DawProjectDawProcessor(template_path=str(template))
+
+
+def test_prunes_empty_folders_vcas_and_dangling_lanes_while_protecting_routed_buses(tmp_path):
+    template, track, adapter = _make_empty_prune_fixture(tmp_path)
+    template_bytes_before = template.read_bytes()
     session = SessionContext(
         [track], {"_use_processed": False}, output_tracks=[track],
         prepare_state="ready", transfer_manifest=[TransferEntry("e1", track.filename, "Kick")],
     )
-    adapter = DawProjectDawProcessor(template_path=str(template))
     adapter.fetch(session)
     session.daw_state[adapter.id]["assignments"] = {"e1": "f_kick"}
 
@@ -463,24 +467,14 @@ def test_prunes_empty_folders_vcas_and_dangling_lanes_while_protecting_routed_bu
 
     with ZipFile(output) as archive:
         root = ET.fromstring(archive.read("project.xml"))
-        # Populated Kick, externally-fed DrumBus, externally-referenced RefProtected, VCAs organizer, FX survive
-        assert root.find(".//Track[@id='f_kick']") is not None
-        assert root.find(".//Track[@id='f_drum_bus']") is not None
-        assert root.find(".//Track[@id='f_ref_protected']") is not None
-        assert root.find(".//Track[@id='f_vcas']") is not None
-        assert root.find(".//Track[@id='f_fx']") is not None
-        # Orphaned standalone submix cSnare (previously fed only by removed f_snare) is pruned by default
+        for kept_id in ("f_kick", "f_drum_bus", "f_ref_protected", "f_vcas", "f_fx"):
+            assert root.find(f".//Track[@id='{kept_id}']") is not None
         assert root.find(".//Channel[@id='ch_sub_snare']") is None
-        # Empty Snare (VCA only), chained ChainA->ChainB, nested OuterEmpty/InnerEmpty, ID-less BitwigUnused removed
         for gone_id in ("f_snare", "t_snare_vca", "f_chain_a", "f_chain_b", "f_outer_empty", "f_inner_empty"):
             assert root.find(f".//Track[@id='{gone_id}']") is None
         assert root.find(".//Track[@name='BitwigUnused']") is None
-        # Standalone automation Points targeting deleted p_snare_vol inside surviving f_kick lane was pruned
         assert root.find(".//Target[@parameter='p_snare_vol']") is None
-        # Empty Scene sc_empty removed (no invalid empty <Scene/>); sc_keep preserved
-        assert root.find(".//Scene[@id='sc_empty']") is None
-        assert root.find(".//Scene[@id='sc_keep']") is not None
-        # Zero dangling IDREFs anywhere
+        assert root.find(".//Scene[@id='sc_empty']") is None and root.find(".//Scene[@id='sc_keep']") is not None
         all_ids = {el.get("id") for el in root.iter() if el.get("id")}
         for attr in ("track", "destination", "reference", "parameter"):
             for el in root.iter():
@@ -488,7 +482,9 @@ def test_prunes_empty_folders_vcas_and_dangling_lanes_while_protecting_routed_bu
                 if ref is not None:
                     assert ref in all_ids, f"Dangling {attr}={ref!r} on <{el.tag}>"
 
-    # When dawproject_remove_unused_buses=False, standalone submix cSnare is preserved
+
+def test_preserves_standalone_submix_buses_when_remove_unused_buses_disabled(tmp_path):
+    _template, track, adapter = _make_empty_prune_fixture(tmp_path)
     keep_session = SessionContext(
         [track], {"_use_processed": False, "dawproject_remove_unused_buses": False}, output_tracks=[track],
         prepare_state="ready", transfer_manifest=[TransferEntry("e1", track.filename, "Kick")],

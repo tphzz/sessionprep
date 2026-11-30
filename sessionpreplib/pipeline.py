@@ -4,7 +4,7 @@ import os
 import time
 import math
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from decimal import Decimal, ROUND_CEILING
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -19,7 +19,7 @@ from collections.abc import Collection
 import numpy as np
 
 from .gain_staging import apply_group_gains
-from .processors.bimodal_normalize import update_post_gain_metrics
+from .processors.peak_capped_rms import update_post_gain_metrics
 from .models import (
     ConfigError,
     DetectorResult,
@@ -43,6 +43,25 @@ from .utils import (
 )
 
 log = logging.getLogger(__name__)
+
+
+@dataclass(slots=True)
+class _PrepareRunContext:
+    """Run-wide state shared across ``Pipeline._prepare_single_entry`` calls."""
+
+    root: Path
+    destinations: Counter[Path]
+    input_paths: set[Path]
+    sources: dict[str, TrackContext]
+    prior: dict[str, TrackContext]
+    rerouted: set[int]
+    rendered: dict[str, Any]
+    original: dict[str, Any]
+    applied: dict[str, list[str]]
+    source_errors: dict[str, str]
+    unity: dict[str, Any]
+    source_gaps: dict[str, Any]
+    gain_adjustments: dict[str, dict[str, float]]
 
 
 class Pipeline:
@@ -485,45 +504,42 @@ class Pipeline:
             current_signature, dry_revision = _write_atomic(dry, dry_audio, src.samplerate, "FLOAT")
         return str(dry), current_signature, dry_revision, measurements
 
-    def _prepare_single_entry(
-        self, index, entry, root, destinations, input_paths, sources, prior, rerouted,
-        rendered, original, applied, source_errors, unity, source_gaps, gain_adjustments,
-    ):
+    def _prepare_single_entry(self, index: int, entry: Any, ctx: _PrepareRunContext):
         from .topology import resolve_entry_audio
 
         name = entry.output_filename
         names = [s.input_filename for s in entry.sources]
         for source in names:
-            if source in source_errors:
-                raise ValueError(f"{source}: {source_errors[source]}")
-        src = sources[names[0]]
-        if any(sources[n].samplerate != src.samplerate for n in names):
+            if source in ctx.source_errors:
+                raise ValueError(f"{source}: {ctx.source_errors[source]}")
+        src = ctx.sources[names[0]]
+        if any(ctx.sources[n].samplerate != src.samplerate for n in names):
             raise ValueError("Routed sources have different sample rates")
-        dest = (root / name).resolve()
-        if destinations[dest] != 1:
+        dest = (ctx.root / name).resolve()
+        if ctx.destinations[dest] != 1:
             raise ValueError("Multiple output tracks use this filename")
-        if not dest.is_relative_to(root) or dest in input_paths or dest.is_relative_to(root / ".routed"):
+        if not dest.is_relative_to(ctx.root) or dest in ctx.input_paths or dest.is_relative_to(ctx.root / ".routed"):
             raise ValueError("Prepared output must be separate from its source")
-        audio = resolve_entry_audio(entry, rendered)
+        audio = resolve_entry_audio(entry, ctx.rendered)
         try:
             if len(set(names)) == 1:
-                self._check_source_headroom(audio, src, original[src.filename][0], applied[src.filename], entry)
+                self._check_source_headroom(audio, src, ctx.original[src.filename][0], ctx.applied[src.filename], entry)
             else:
                 check_output_headroom(audio, src.subtype)
         except OutputHeadroomError as overload:
             advice = overload.adjustment
             if advice is not None:
-                prev = gain_adjustments.get(src.filename)
+                prev = ctx.gain_adjustments.get(src.filename)
                 if prev is None or (advice["reduction_db"], advice["peak_db"]) > (prev["reduction_db"], prev["peak_db"]):
-                    gain_adjustments[src.filename] = advice
+                    ctx.gain_adjustments[src.filename] = advice
             raise
 
-        fader = _routed_fader(entry, sources, rendered, applied)
-        identity = index not in rerouted
+        fader = _routed_fader(entry, ctx.sources, ctx.rendered, ctx.applied)
+        identity = index not in ctx.rerouted
         if identity:
             measurements = deepcopy(src.repair_measurements)
-            if src.filename in source_gaps:
-                measurements["boundary_settling"] = source_gaps[src.filename]
+            if src.filename in ctx.source_gaps:
+                measurements["boundary_settling"] = ctx.source_gaps[src.filename]
             elif "boundary_settling" in measurements:
                 for key in ("boundary_settling", "low_cut_resolved", "subsonic_resolved"):
                     measurements.pop(key, None)
@@ -531,10 +547,10 @@ class Pipeline:
             dry_path, dry_signature, dry_revision = src.filepath, src.source_file_signature, src.source_file_revision
         else:
             dry_path, dry_signature, dry_revision, measurements = self._prepare_routed_dry_source(
-                entry, names, src, root, prior, sources, original, unity,
+                entry, names, src, ctx.root, ctx.prior, ctx.sources, ctx.original, ctx.unity,
             )
 
-        ids = list(dict.fromkeys(pid for n in names for pid in applied[n]))
+        ids = list(dict.fromkeys(pid for n in names for pid in ctx.applied[n]))
         out = replace(
             src, filename=name, filepath=dry_path, processed_filepath=str(dest),
             audio_data=None, total_samples=len(audio), channels=entry.output_channels,
@@ -614,16 +630,18 @@ class Pipeline:
         output_tracks, errors = [], []
         gain_adjustments: dict[str, dict[str, float]] = {}
         input_paths = {Path(t.filepath).resolve() for t in session.tracks if t.filepath}
+        prep_ctx = _PrepareRunContext(
+            root=root, destinations=destinations, input_paths=input_paths, sources=sources,
+            prior=prior, rerouted=rerouted, rendered=rendered, original=original, applied=applied,
+            source_errors=source_errors, unity=unity, source_gaps=source_gaps, gain_adjustments=gain_adjustments,
+        )
         for index, entry in enumerate(topology.entries):
             name = entry.output_filename
             step = len(needed) + index
             if progress_cb:
                 progress_cb(step, expected, f"Writing {name}")
             try:
-                out = self._prepare_single_entry(
-                    index, entry, root, destinations, input_paths, sources, prior, rerouted,
-                    rendered, original, applied, source_errors, unity, source_gaps, gain_adjustments,
-                )
+                out = self._prepare_single_entry(index, entry, prep_ctx)
                 output_tracks.append(out)
                 written.append(name)
                 self._emit("track.prepared", filename=name, index=index, total=len(topology.entries))

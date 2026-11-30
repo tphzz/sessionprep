@@ -22,7 +22,7 @@ from ..audio import (
     parse_rms_anchor_override,
     resolve_rms_anchor,
 )
-from ..models import ParamSpec, ProcessorResult, TrackContext
+from ..models import NormalizationData, ParamSpec, ProcessorResult, RmsMeasurementKey, TrackContext
 from ..processor import AudioProcessor, PRIORITY_NORMALIZE
 from ..repairs import render_corrected
 
@@ -44,10 +44,6 @@ _PRESERVED_SOURCE_KEYS = (
     "next_peak_time_s",
     "next_peak_exclusion_ms",
     "source_true_peak_db",
-    "_measured_window_ms",
-    "_measured_stereo_mode",
-    "_measured_gate_relative_db",
-    "_measured_anchor_spec",
 )
 
 
@@ -102,8 +98,8 @@ def _resolve_source_audio_for_true_peak(
         return source_audio, track.samplerate
     if track is None:
         return None, 0
-    recipe = getattr(track, "repair_recipe", None)
-    repair_active = bool(recipe and getattr(recipe, "active", False))
+    recipe = track.repair_recipe
+    repair_active = bool(recipe.active)
     if track.audio_data is not None:
         if repair_active:
             return render_corrected(track.audio_data, track.samplerate, recipe), track.samplerate
@@ -169,7 +165,7 @@ def update_post_gain_metrics(
     d["peak_warning_level"] = compute_peak_warning_level(post_peak, post_tp)
 
 
-class BimodalNormalizeProcessor(AudioProcessor):
+class PeakCappedRmsProcessor(AudioProcessor):
     """Peak-Capped RMS track normalizer (pure broadband scalar gain).
 
     Latency: 0 samples (no filtering, look-ahead, or delay).
@@ -253,8 +249,9 @@ class BimodalNormalizeProcessor(AudioProcessor):
         method: str = "None",
         error: str | None = None,
         extra: dict[str, Any] | None = None,
+        measurement_key: RmsMeasurementKey | None = None,
     ) -> ProcessorResult:
-        data: dict[str, Any] = {
+        data: NormalizationData = {
             "gain_db_individual": 0.0,
             "mode": mode,
             "governing": governing,
@@ -273,20 +270,22 @@ class BimodalNormalizeProcessor(AudioProcessor):
             "stereo_mode": self.stereo_mode,
             "rms_weighting": "unweighted",
         }
+        payload: dict[str, Any] = dict(data)
         if extra:
-            data.update(extra)
+            payload.update(extra)
         return ProcessorResult(
             processor_id=self.id,
             gain_db=0.0,
             classification=classification,
             method=method,
-            data=data,
+            data=payload,
             error=error,
+            measurement_key=measurement_key,
         )
 
     def _effective_anchor_spec(self, track: TrackContext) -> str:
         mode, pct = parse_rms_anchor_override(
-            getattr(track, "rms_anchor_override", None), self.rms_anchor_mode, self.rms_percentile,
+            track.rms_anchor_override, self.rms_anchor_mode, self.rms_percentile,
         )
         return "max" if mode == "max" else f"p{pct:g}"
 
@@ -338,12 +337,13 @@ class BimodalNormalizeProcessor(AudioProcessor):
         prior = track.processor_results.get(self.id)
         if prior and "detected_peak_db" in prior.data and "detected_rms_db" in prior.data:
             d = prior.data
-            if (
-                ("_measured_window_ms" in d and d["_measured_window_ms"] != self.window_ms)
-                or ("_measured_stereo_mode" in d and d["_measured_stereo_mode"] != self.stereo_mode)
-                or ("_measured_gate_relative_db" in d and d["_measured_gate_relative_db"] != self.gate_relative_db)
-                or ("_measured_anchor_spec" in d and d["_measured_anchor_spec"] != self._effective_anchor_spec(track))
-            ):
+            expected_key = RmsMeasurementKey(
+                window_ms=self.window_ms,
+                stereo_mode=self.stereo_mode,
+                gate_relative_db=self.gate_relative_db,
+                anchor_spec=self._effective_anchor_spec(track),
+            )
+            if prior.measurement_key is not None and prior.measurement_key != expected_key:
                 raise ValueError("Cached Peak-Capped RMS metrics do not match current analysis settings")
             peak_info = {
                 "peak_db": _safe_db(d["detected_peak_db"]),
@@ -390,11 +390,13 @@ class BimodalNormalizeProcessor(AudioProcessor):
                 "effective_window_ms": anchor["effective_window_ms"],
                 "post_peak_db": peak_db,
                 "post_rms_db": rms_anchor_db,
-                "_measured_window_ms": self.window_ms,
-                "_measured_stereo_mode": self.stereo_mode,
-                "_measured_gate_relative_db": self.gate_relative_db,
-                "_measured_anchor_spec": anchor_spec,
             },
+            measurement_key=RmsMeasurementKey(
+                window_ms=self.window_ms,
+                stereo_mode=self.stereo_mode,
+                gate_relative_db=self.gate_relative_db,
+                anchor_spec=anchor_spec,
+            ),
         )
 
     def process(self, track: TrackContext) -> ProcessorResult:
@@ -409,7 +411,14 @@ class BimodalNormalizeProcessor(AudioProcessor):
 
         override = migrate_legacy_override(track.classification_override)
         if override == "Skip":
-            return self._no_gain_result("Skip", mode="Skip", governing="Skip", extra=self._prior_source_snapshot(track))
+            prior = track.processor_results.get(self.id)
+            return self._no_gain_result(
+                "Skip",
+                mode="Skip",
+                governing="Skip",
+                extra=self._prior_source_snapshot(track),
+                measurement_key=prior.measurement_key if prior is not None else None,
+            )
 
         peak_info, anchor, cached_src_tp = self._measure_inputs(track)
         peak_db = float(peak_info["peak_db"])
@@ -428,7 +437,7 @@ class BimodalNormalizeProcessor(AudioProcessor):
         if not math.isfinite(gain):
             return self._no_gain_result("Error", governing="Error", error="Computed normalization gain is non-finite")
 
-        data: dict[str, Any] = {
+        data: NormalizationData = {
             "gain_db_individual": float(gain), "mode": mode, "governing": governing,
             "is_manual_override": is_manual, "forced_by_pattern": forced_pat,
             "rms_anchor_active": governing == "RMS", "boost_clamped": boost_clamped,
@@ -445,13 +454,21 @@ class BimodalNormalizeProcessor(AudioProcessor):
             "gain_for_peak": float(gain_for_peak), "gain_for_rms": float(gain_for_rms),
             "effective_crest_db": float(peak_db - rms_anchor_db),
             "stereo_mode": self.stereo_mode, "rms_weighting": "unweighted",
-            "_measured_window_ms": self.window_ms, "_measured_stereo_mode": self.stereo_mode,
-            "_measured_gate_relative_db": self.gate_relative_db, "_measured_anchor_spec": anchor_spec,
         }
         if cached_src_tp is not None:
             data["source_true_peak_db"] = cached_src_tp
         result = ProcessorResult(
-            processor_id=self.id, gain_db=float(gain), classification=classification, method=method, data=data,
+            processor_id=self.id,
+            gain_db=float(gain),
+            classification=classification,
+            method=method,
+            data=dict(data),
+            measurement_key=RmsMeasurementKey(
+                window_ms=self.window_ms,
+                stereo_mode=self.stereo_mode,
+                gate_relative_db=self.gate_relative_db,
+                anchor_spec=anchor_spec,
+            ),
         )
         # Pass track.audio_data directly as source_audio because Pipeline._plan_track invokes
         # process(gain_track) where gain_track.audio_data is already the post-repair PCM.
