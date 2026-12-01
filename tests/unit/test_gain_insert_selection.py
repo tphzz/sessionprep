@@ -188,9 +188,11 @@ def test_protools_offline_transfer_synthesizes_chosen_trim_plugin_on_donorless_t
     assert ProToolsDawProcessor.config_params()  # smoke check param registration
 
 
-def test_dawproject_trim_plugin_filters_donors_and_warns_without_substituting(tmp_path: Path, caplog):
-    # Template has TrackControl on VOX and Protility on DRM -> explicit choice must select matching donor,
-    # and choosing a plugin absent from a TrackControl-only template skips Slot 1 insertion cleanly.
+def test_dawproject_trim_plugin_uses_template_donor_and_synthesizes_explicit_choice(tmp_path: Path):
+    # Template has TrackControl only:
+    # - explicit 'trackcontrol' selects the template TrackControl donor;
+    # - explicit 'protility' NEVER substitutes TrackControl; it synthesizes verified VST3 Protility!
+    # - 'auto' stays strictly donor-only on a zero-donor template.
     tc_preset = _make_trackcontrol_vstpreset(0.0)
     pr_preset = _make_protility_vstpreset(0.0)
 
@@ -211,11 +213,11 @@ def test_dawproject_trim_plugin_filters_donors_and_warns_without_substituting(tm
         )
     assert select_vst3_trim_donor(mmap_tc.donors, "Stereo", preferred_plugin_id="trackcontrol") is not None
     assert select_vst3_trim_donor(mmap_tc.donors, "Stereo", preferred_plugin_id="protility") is None
-    assert mmap_tc.mixer.donor_trim_by_format and "Stereo" in mmap_tc.mixer.donor_trim_by_format
-    assert mmap_pr.mixer.donor_trim_by_format == {}
+    assert mmap_tc.mixer.donor_trim_by_format and mmap_tc.mixer.donor_trim_by_format["Stereo"].plugin_id == "trackcontrol"
+    assert mmap_pr.mixer.donor_trim_by_format and mmap_pr.mixer.donor_trim_by_format["Stereo"].plugin_id == "protility"
 
     # Transfer with dawproject_trim_plugin='protility' on a TrackControl-only template:
-    # must warn and NOT substitute TrackControl on the newly created audio track!
+    # must synthesize verified VST3 Protility (never substituting TrackControl!)
     wav = _write_loud_wav(tmp_path / "Vox.wav", peak=0.5, channels=2)
     tc = TrackContext("Vox.wav", str(wav), None, 48000, 2, 9600, "24", "PCM_24", 0.2)
     dp = DawProjectDawProcessor.create_instances({
@@ -224,44 +226,30 @@ def test_dawproject_trim_plugin_filters_donors_and_warns_without_substituting(tm
     dp.configure({"dawproject_enabled": True})
     sess = SessionContext(
         tracks=[tc], output_tracks=[tc],
-        config={"dawproject_insert_track_trim": True, "dawproject_trim_plugin": "protility", "dawproject_apply_trim_gain": False},
-        project_name="NoSubstRun",
+        config={"dawproject_insert_track_trim": True, "dawproject_trim_plugin": "protility", "dawproject_apply_trim_gain": True},
+        project_name="SynthProtilityRun",
         transfer_manifest=[TransferEntry("Vox.wav", "Vox.wav", "LeadVox")],
         daw_state={dp.id: {"folders": [{"id": "f_vox", "name": "VOX"}], "assignments": {"Vox.wav": "f_vox"}}},
     )
     out_file = tmp_path / "out.dawproject"
-    caplog.clear()
-    with caplog.at_level("WARNING"):
-        results = dp.transfer(sess, str(out_file))
+    results = dp.transfer(sess, str(out_file))
     assert results and all(r.success for r in results)
-    assert any("protility" in rec.message.lower() for rec in caplog.records)
     with zipfile.ZipFile(out_file, "r") as zf:
         out_root = ET.fromstring(zf.read("project.xml"))
-    lead_trk = next(t for t in out_root.iter("Track") if t.get("name") == "LeadVox")
-    assert lead_trk.find("Channel/Devices/Vst3Plugin") is None
+        lead_trk = next(t for t in out_root.iter("Track") if t.get("name") == "LeadVox")
+        plug = lead_trk.find("Channel/Devices/Vst3Plugin")
+        assert plug is not None
+        assert plug.get("deviceName") == "Protility"
+        assert plug.get("deviceID") == "ABCDEF019182FAEB5072417550725479"
+        state_path = plug.find("State").get("path")
+        assert state_path in zf.namelist() and zf.read(state_path)[:4] == b"VST3"
 
-    # Signal flow preview with explicit 'protility' on TrackControl-only template also stays clean
+    # Signal flow preview with explicit 'protility' on TrackControl-only template resolves calibrated Protility
     prev = preview_dawproject_signal_flow(
         tc_only_tpl, sess, {"Vox.wav": "f_vox"}, [{"id": "f_vox", "name": "VOX"}],
         trim_plugin="protility", apply_trim_gain=True,
     )
-    assert prev is not None
-    assert pr_preset[:4] == b"VST3"
-
-    # Bus-only path (insert_track_trim=False, apply_trim_gain=True) also emits missing-donor warning
-    out_bus_only = tmp_path / "out_bus_only.dawproject"
-    sess_bus = SessionContext(
-        tracks=[tc], output_tracks=[tc],
-        config={"dawproject_insert_track_trim": False, "dawproject_trim_plugin": "protility", "dawproject_apply_trim_gain": True},
-        project_name="BusOnlyWarnRun",
-        transfer_manifest=[TransferEntry("Vox.wav", "Vox.wav", "LeadVox")],
-        daw_state={dp.id: {"folders": [{"id": "f_vox", "name": "VOX"}], "assignments": {"Vox.wav": "f_vox"}}},
-    )
-    caplog.clear()
-    with caplog.at_level("WARNING"):
-        res_bus = dp.transfer(sess_bus, str(out_bus_only))
-    assert res_bus and all(r.success for r in res_bus)
-    assert any("protility" in rec.message.lower() for rec in caplog.records)
+    assert prev is not None and pr_preset[:4] == b"VST3"
 
 
 def test_protools_donorless_occupied_mix_bus_slot_a_falls_back_to_fader_without_crashing():

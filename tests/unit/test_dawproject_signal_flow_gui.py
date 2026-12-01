@@ -319,7 +319,8 @@ def test_dawproject_signal_flow_table_graph_and_unity_path_equation(tmp_path):
         panel.set_daw_context("dawproject", fader_ceiling_db=6.0, apply_trim_gain=True)
         panel.show_graph(g_cal, staging_enabled=True)
         assert panel.table.horizontalHeaderItem(3).text() == "Slot 1 Trim"
-        assert "Trim: Calibrated (Exp.)" in panel.target_label.text()
+        assert "Trim: Calibrated" in panel.target_label.text()
+        assert "(Exp.)" not in panel.target_label.text()
         assert "Ceiling: +6.0 dB" in panel.target_label.text()
         assert "Atomic .dawproject ZIP export" in panel.footer_label.text()
         assert panel._spin_by_bus and all(s.maximum() == pytest.approx(6.0) for s in panel._spin_by_bus.values())
@@ -335,7 +336,7 @@ def test_dawproject_signal_flow_table_graph_and_unity_path_equation(tmp_path):
         panel._update_path_bar("cVOX")
         assert "Trim" in panel.path_bar.text()
         assert " CG " not in panel.path_bar.text()
-        assert "Unity 0.0 dB (Default)" in panel.target_label.text()
+        assert "Unity 0.0 dB" in panel.target_label.text()
     finally:
         dispose_window(panel)
 
@@ -379,3 +380,55 @@ def test_dawproject_signal_flow_controller_async_worker(tmp_path):
     finally:
         sf_ctrl.dispose()
         dispose_window(tabs)
+
+
+def test_dawproject_graduated_default_per_track_tree_db_and_clip_gain_gui_mode(tmp_path):
+    """Graduated Apply Gain=True shows per-track dB in Routing tree; Clip Gain mode switches Col 4 header & neutral tree text."""
+    _qapp()
+    state, session, ctrl, table_ctrl, dummy_tbl = _build_daw_fixture(tmp_path, apply_trim_gain=True)
+    try:
+        _select_combo(ctrl, "Cubase Mix")
+        dp = state.active_daw_processor
+        assert isinstance(dp, DawProjectDawProcessor)
+        session.daw_state[dp.id] = {
+            "folders": [{"id": "f_vox", "name": "VOX", "folder_type": "routing", "index": 0, "parent_id": None}],
+            "assignments": {"e1": "f_vox"},
+            "track_order": {"f_vox": ["e1"]},
+        }
+        ctrl.sync_protools_ui_mode()
+        ctrl.populate_folder_tree()
+        table_ctrl.populate_setup_table()
+
+        assert "(Exp.)" not in ctrl.page.ptx_summary_label.text()
+        assert "TrackControl (calibrated" in ctrl.page.ptx_summary_label.text()
+        vox_item = ctrl.page.folder_tree.topLevelItem(0)
+        assert vox_item.text(2) == "Children: TrackControl (VST3, calibrated)"
+        assert vox_item.child(0).text(2) == "TrackControl (VST3, +8.0 dB)"
+
+        # Switch to Clip Gain + Inverse Fader with insert_track_trim=False
+        dp_cfg = state.config["config_presets"]["Default"]["daw_processors"]["dawproject"]
+        dp_cfg["dawproject_gain_mode"] = "clip_gain_and_fader"
+        dp_cfg["dawproject_insert_track_trim"] = False
+        ctrl.sync_protools_ui_mode()
+        ctrl.populate_folder_tree()
+        table_ctrl.populate_setup_table()
+
+        assert ctrl.page.setup_table.horizontalHeaderItem(4).text() == "Clip Gain"
+        assert ctrl.page.setup_table.item(0, 4).text() == "+8.0 dB"
+        assert ctrl.page.setup_table.item(0, 5).text() == "-8.0 dB"
+        assert "VST3 Trim: Off" in ctrl.page.ptx_summary_label.text()
+        assert ctrl.page.folder_tree.topLevelItem(0).text(2) == "Insert off (Clip Gain)"
+        assert ctrl.page.folder_tree.topLevelItem(0).child(0).text(2) == "\u2014"
+
+        # Fader-only mode with insert_track_trim=True reports unity 0.0 dB (never "calibrated")
+        dp_cfg["dawproject_gain_mode"] = "fader_only"
+        dp_cfg["dawproject_insert_track_trim"] = True
+        ctrl.sync_protools_ui_mode()
+        ctrl.populate_folder_tree()
+        assert "unity 0.0 dB" in ctrl.page.ptx_summary_label.text()
+        assert "calibrated" not in ctrl.page.ptx_summary_label.text()
+        assert ctrl.page.folder_tree.topLevelItem(0).text(2) == "Children: TrackControl (VST3, 0.0 dB)"
+    finally:
+        ctrl.dispose()
+        dispose_window(dummy_tbl)
+        dispose_window(ctrl.page)

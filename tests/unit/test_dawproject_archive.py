@@ -102,10 +102,12 @@ def test_reopen_template_and_measure_exported_media(archive_session, tmp_path, p
             assert float(vol.get("max")) >= float(vol.get("value"))
             clip = root.find(f".//Lanes[@track='{track.get('id')}']/Clips/Clip")
             assert clip.get("name") == "Keys part"
-            assert clip.get("contentTimeUnit") == "seconds"
+            assert clip.get("enable") == "true"
             assert float(clip.get("time")) == 0
             assert float(clip.get("duration")) == pytest.approx(3 / 48000)
-            file = clip.find("Audio/File")
+            inner = clip.find("Clips/Clip")
+            assert inner is not None and inner.get("contentTimeUnit") == "seconds"
+            file = inner.find("Audio/File")
             assert file.get("external") == "false"
             arc_path = file.get("path")
             assert arc_path.startswith("audio/")
@@ -168,7 +170,7 @@ CUBASE_ROUTING_TEMPLATE = """<Project version="1.0">
       <Channel id="id0" role="master" audioChannels="2" name="Kick" destination="id75"/>
       <Track id="id326" name="Kick Sub" contentType="tracks" loaded="true"/>
     </Track>
-    <Track id="id427" name="Input/Output" contentType="tracks" loaded="true"/>
+    <Track id="id427" name="Room Basic" contentType="tracks" loaded="true"/>
     <Channel id="id75" role="submix" audioChannels="2" name="cKick" destination="id150"/>
     <Channel id="id150" role="submix" audioChannels="2" name="Mix 01" destination="id175"/>
     <Channel id="id200" role="master" audioChannels="2" name="AIO 5/6 (E5K In)"/>
@@ -281,7 +283,7 @@ def test_embedded_audio_disambiguates_template_and_duplicate_basenames(tmp_path)
         assert archive.read("audio/guide_3.wav") == wav_b.read_bytes()
         root = ET.fromstring(archive.read("project.xml"))
         paths = [
-            root.find(f".//Lanes[@track='{t.get('id')}']/Clips/Clip/Audio/File").get("path")
+            root.find(f".//Lanes[@track='{t.get('id')}']/Clips/Clip/Clips/Clip/Audio/File").get("path")
             for t in root.findall(".//Track[@id='keys']/Track")
         ]
         assert paths == ["audio/guide_2.wav", "audio/guide_3.wav"]

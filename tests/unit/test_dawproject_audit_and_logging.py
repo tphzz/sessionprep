@@ -64,7 +64,7 @@ def test_audit_dawproject_template_reports_sr_mismatch_external_donor_and_multic
 
     audit = audit_dawproject_template(
         tpl,
-        trim_plugin="protility",
+        trim_plugin="auto",
         insert_track_trim=True,
         apply_trim_gain=True,
         track_sample_rates=(48000,),
@@ -78,8 +78,30 @@ def test_audit_dawproject_template_reports_sr_mismatch_external_donor_and_multic
     joined = "\n".join(audit.warnings)
     assert "Sample-rate mismatch" in joined
     assert "external file" in joined
-    assert "Protility" in joined
+    assert "No VST3 Trim donor" in joined
     assert "exceed 2 channels" in joined
+
+    # Explicit 'protility' on zero-donor template synthesizes cleanly (calibrated, no missing-donor warning)
+    synth_audit = audit_dawproject_template(
+        tpl,
+        trim_plugin="protility",
+        insert_track_trim=True,
+        apply_trim_gain=True,
+    )
+    assert synth_audit.is_valid
+    assert synth_audit.donor_plugin_name == "Protility"
+    assert synth_audit.has_calibrated_donor is True
+    assert not any("VST3 Trim donor" in w for w in synth_audit.warnings)
+
+    # Clip Gain mode on a Cubase template emits explicit Cubase import caveat
+    cg_audit = audit_dawproject_template(
+        tpl,
+        gain_mode="clip_gain_and_fader",
+        insert_track_trim=False,
+        apply_trim_gain=False,
+    )
+    assert cg_audit.is_valid
+    assert any("Cubase" in w and "Clip Gain" in w for w in cg_audit.warnings)
 
 
 def test_audit_dawproject_template_warns_when_master_channel_missing(tmp_path: Path):
@@ -183,8 +205,12 @@ def test_audit_dawproject_template_flags_unusable_explicit_donor_and_corrupt_def
     tpl = tmp_path / "Stateless.dawproject"
     with ZipFile(tpl, "w") as zf:
         zf.writestr("project.xml", stateless_xml)
-    audit = audit_dawproject_template(tpl, trim_plugin="trackcontrol", insert_track_trim=True, apply_trim_gain=False)
-    assert audit.is_valid and any("TrackControl" in w for w in audit.warnings)
+    # In 'auto' mode, missing .vstpreset member makes the template donor unusable -> warns
+    audit = audit_dawproject_template(tpl, trim_plugin="auto", insert_track_trim=True, apply_trim_gain=False)
+    assert audit.is_valid and any("No VST3 Trim donor" in w for w in audit.warnings)
+    # In explicit 'trackcontrol' mode, hybrid synthesis recovers cleanly with calibrated TrackControl
+    audit_synth = audit_dawproject_template(tpl, trim_plugin="trackcontrol", insert_track_trim=True, apply_trim_gain=True)
+    assert audit_synth.is_valid and audit_synth.has_calibrated_donor and audit_synth.donor_plugin_name == "TrackControl"
 
     # Corrupted deflate payload must return is_valid=False without raising zlib.error / BadZipFile
     corrupt_deflate = tmp_path / "BadDeflate.dawproject"

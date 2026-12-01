@@ -459,7 +459,8 @@ class SignalFlowPanel(QWidget):
         self._staging_enabled = True
         self._daw_mode = "protools"
         self._fader_ceiling_db = 12.0
-        self._apply_trim_gain = False
+        self._apply_trim_gain = True
+        self._gain_mode = ""
         self._selected_node: str | None = None
         self._spin_by_bus: dict[str, BusFaderSpinBox] = {}
         self._row_by_node: dict[str, int] = {}
@@ -782,12 +783,14 @@ class SignalFlowPanel(QWidget):
         daw_mode: str,
         *,
         fader_ceiling_db: float = 12.0,
-        apply_trim_gain: bool = False,
+        apply_trim_gain: bool = True,
+        gain_mode: str = "",
     ) -> None:
         """Configure DAW-specific terminology, Slot 1 vs. Slot A headers, and fader ceiling."""
         self._daw_mode = "dawproject" if daw_mode == "dawproject" else "protools"
         self._fader_ceiling_db = float(fader_ceiling_db) if math.isfinite(float(fader_ceiling_db)) else 12.0
         self._apply_trim_gain = bool(apply_trim_gain)
+        self._gain_mode = str(gain_mode or "")
         col3_hdr = self.table.horizontalHeaderItem(3)
         if col3_hdr is not None:
             col3_hdr.setText("Slot 1 Trim" if self._daw_mode == "dawproject" else "Slot A Trim (est.)")
@@ -963,7 +966,7 @@ class SignalFlowPanel(QWidget):
         conv = str(graph_dict.get("dbfs_convention", "standard"))
         rms_off = dbfs_offset({"dbfs_convention": conv})
         if self._daw_mode == "dawproject":
-            trim_lbl = "Calibrated (Exp.)" if self._apply_trim_gain else "Unity 0.0 dB (Default)"
+            trim_lbl = "Calibrated" if self._apply_trim_gain else "Unity 0.0 dB"
             self.target_label.setText(
                 f"Trim: {trim_lbl} \u00b7 Ceiling: +{self._fader_ceiling_db:.1f} dB \u00b7 Pan: {pan_law:.1f} dB"
             )
@@ -1279,10 +1282,14 @@ class SignalFlowPanel(QWidget):
         if self._last_graph is None or not node_name:
             self.path_bar.hide()
             return
+        use_trim_lbl = self._daw_mode == "dawproject" and self._gain_mode not in (
+            "clip_gain_and_fader",
+            "clip_gain_unity",
+        )
         trace = trace_signal_flow_path(
             self._last_graph,
             node_name,
-            leaf_pre_label="Trim" if self._daw_mode == "dawproject" else "CG",
+            leaf_pre_label="Trim" if use_trim_lbl else "CG",
         )
         if not trace.equation_text:
             self.path_bar.hide()

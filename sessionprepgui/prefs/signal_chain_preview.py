@@ -97,12 +97,15 @@ def compute_dawproject_signal_chain(
     else:
         slot1_stage = ("Slot 1 Trim (off)", False)
 
+    is_clip_mode = mode in ("clip_gain_and_fader", "clip_gain_unity")
     if mode == "trim_and_fader":
         if insert_track_trim and apply_trim_gain:
             fader_stage = ("Track Fader (\u2212g)", True)
         else:
             fader_stage = ("Track Fader (0 dB / \u2212g if prepared)", False)
-    elif mode == "trim_unity":
+    elif mode == "clip_gain_and_fader":
+        fader_stage = ("Track Fader (\u2212g)", True)
+    elif mode in ("trim_unity", "clip_gain_unity"):
         fader_stage = ("Track Fader (0 dB)", False)
     elif mode == "fader_only":
         fader_stage = ("Track Fader (0 dB / \u2212g if prepared)", True)
@@ -112,13 +115,16 @@ def compute_dawproject_signal_chain(
     bus_stage = (
         f"Submix Bus ({pan_str}, staged)" if stage_bus_faders else "Submix Bus (template)"
     )
-    return [
-        ("Source WAV", True),
+    stages: list[tuple[str, bool]] = [("Source WAV", True)]
+    if is_clip_mode:
+        stages.append(("Clip Gain (+g)", True))
+    stages.extend([
         slot1_stage,
         ("Track Inserts", True),
         fader_stage,
         (bus_stage, stage_bus_faders),
-    ]
+    ])
+    return stages
 
 
 def _render_chain_html(stages: list[tuple[str, bool]]) -> str:
@@ -239,7 +245,7 @@ def build_dawproject_signal_chain_preview(
         mode = str(mode_w.currentData() or "trim_and_fader") if isinstance(mode_w, QComboBox) and shiboken6.isValid(mode_w) else "trim_and_fader"
         ins = insert_w.isChecked() if isinstance(insert_w, QCheckBox) and shiboken6.isValid(insert_w) else True
         trim = str(trim_w.currentData() or "auto") if isinstance(trim_w, QComboBox) and shiboken6.isValid(trim_w) else "auto"
-        app = apply_w.isChecked() if isinstance(apply_w, QCheckBox) and shiboken6.isValid(apply_w) else False
+        app = apply_w.isChecked() if isinstance(apply_w, QCheckBox) and shiboken6.isValid(apply_w) else True
         bus = bus_w.isChecked() if isinstance(bus_w, QCheckBox) and shiboken6.isValid(bus_w) else True
         pan = float(pan_w.value()) if isinstance(pan_w, QDoubleSpinBox) and shiboken6.isValid(pan_w) else -3.0
         preview.set_stages(

@@ -523,7 +523,7 @@ class DawSetupPage(QWidget):
         self.folder_tree.setColumnCount(4)
         if mode == "dawproject":
             labels = ["Folder / Track", "Bus Channel", "Slot 1 Trim (VST3)", "Output Routing"]
-            widths = (220, 115, 215, 220)
+            widths = (210, 110, 270, 220)
         else:
             labels = ["Folder / Track", "Input Bus", "Planned Group & VCA", "Output Routing"]
             widths = (220, 115, 195, 210)
@@ -533,6 +533,12 @@ class DawSetupPage(QWidget):
             hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
             self.folder_tree.setColumnWidth(col, width)
         hdr.setStretchLastSection(True)
+
+    def set_setup_gain_column_label(self, label: str) -> None:
+        """Update Setup Table column 4 header text (e.g., ``Slot 1 Trim`` vs. ``Clip Gain``)."""
+        hdr_item = self.setup_table.horizontalHeaderItem(4)
+        if hdr_item is not None:
+            hdr_item.setText(label)
 
     def set_protools_mode(self, enabled: bool) -> None:
         """Backward-compatible wrapper for toggling Pro Tools enriched mode."""

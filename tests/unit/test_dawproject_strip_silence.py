@@ -85,14 +85,21 @@ def test_dawproject_strip_silence_emits_multi_subclips_and_micro_fades(tmp_path:
             t0 = float(clip.get("time") or 0.0)
             dur = float(clip.get("duration") or 0.0)
             ps = float(clip.get("playStart") or 0.0)
-            pe = float(clip.get("playStop") or 0.0)
             assert t0 == pytest.approx(ps, abs=1e-6)
-            assert dur == pytest.approx(pe - ps, abs=1e-6)
-            assert clip.get("contentTimeUnit") == "seconds"
+            assert clip.get("playStop") is None
+            assert clip.get("enable") == "true"
+            assert dur > 0.4
             assert clip.get("fadeTimeUnit") == "seconds"
             assert float(clip.get("fadeInTime") or 0.0) == pytest.approx(0.003, abs=1e-4)
             assert float(clip.get("fadeOutTime") or 0.0) == pytest.approx(0.003, abs=1e-4)
-            file_el = clip.find("Audio/File")
+            inner = clip.find("Clips/Clip")
+            assert inner is not None
+            assert float(inner.get("time") or 0.0) == 0.0
+            assert float(inner.get("duration") or 0.0) == pytest.approx(5.0, abs=1e-4)
+            assert inner.get("contentTimeUnit") == "seconds"
+            assert float(inner.get("playStart") or 0.0) == 0.0
+            assert float(inner.get("playStop") or 0.0) == pytest.approx(5.0, abs=1e-4)
+            file_el = inner.find("Audio/File")
             assert file_el is not None and file_el.get("path") == "audio/Snare.wav"
 
 

@@ -18,6 +18,8 @@ from ..daw_processor import DawProcessor
 from ..file_io import atomic_writer
 from ..models import DawCommand, DawCommandResult, DawprojectDawState, ParamSpec, SessionContext, TrackContext
 from ..signal_flow import (
+    GAIN_MODE_CLIP_AND_FADER,
+    GAIN_MODE_CLIP_UNITY,
     GAIN_MODE_TRIM_AND_FADER,
     GAIN_MODE_TRIM_UNITY,
     LeafAudioInput,
@@ -41,6 +43,9 @@ from .dawproject_signal_flow import (
     dawproject_host_limits,
     dawproject_strip_silence_config_params,
     dawproject_xml_to_mixer_session,
+    is_cubase_synthetic_io_folder,
+    is_cubase_template_app,
+    normalize_dawproject_channel_order_xml,
     normalize_dawproject_trim_plugin,
     patch_dawproject_channel_volumes_xml,
     prune_orphaned_submix_channels_xml,
@@ -53,7 +58,7 @@ from .dawproject_vst3 import (
     has_calibrated_vst3_trim_donor,
     insert_vst3_trim_slot1_xml,
     patch_vst3_trim_slot1_xml,
-    select_vst3_trim_donor,
+    resolve_vst3_trim_donor,
 )
 
 
@@ -349,7 +354,7 @@ def _load_transfer_leaf_audio(track: TrackContext, plan: TrackStagingPlan) -> Le
         return LeafAudioInput(
             np.asarray(track.audio_data, dtype=np.float64),
             track.samplerate,
-            clip_gain_db=0.0,
+            clip_gain_db=plan.clip_gain_db,
             fader_db=plan.fader_db,
             baked_gain_db=plan.baked_gain_db,
             trim_gain_db=plan.trim_gain_db,
@@ -362,7 +367,7 @@ def _load_transfer_leaf_audio(track: TrackContext, plan: TrackStagingPlan) -> Le
     return LeafAudioInput(
         np.asarray(samples, dtype=np.float64),
         int(sr),
-        clip_gain_db=0.0,
+        clip_gain_db=plan.clip_gain_db,
         fader_db=plan.fader_db,
         baked_gain_db=plan.baked_gain_db,
         trim_gain_db=plan.trim_gain_db,
@@ -406,10 +411,8 @@ def _insert_leaf_vst3_trims(
             continue
         cid = (ch_el.get("id") or "").strip()
         need_gain = apply_trim_gain and abs(plan.trim_gain_db) >= 0.05
-        donor = (
-            select_vst3_trim_donor(donors, fmt, require_calibrated=need_gain, preferred_plugin_id=pref)
-            if donors
-            else None
+        donor = resolve_vst3_trim_donor(
+            donors, fmt, require_calibrated=need_gain, preferred_plugin_id=pref,
         )
         gain_applied = False
         if donor is not None:
@@ -461,7 +464,9 @@ def _patch_graph_bus_trims(
                 failed_cids.add(cid)
             continue
         if node.slot_a_trim_auto_insert:
-            donor = select_vst3_trim_donor(mmap.donors, node.format, require_calibrated=True, preferred_plugin_id=pref)
+            donor = resolve_vst3_trim_donor(
+                mmap.donors, node.format, require_calibrated=True, preferred_plugin_id=pref,
+            )
             if donor is None:
                 log.warning("No calibrated VST3 donor (%s) to auto-insert Slot 1 Trim on bus %r.", pref, bus_name)
                 failed_cids.add(cid)
@@ -539,7 +544,7 @@ def _collect_leaf_signal_flow_inputs(
         if cid and node_name:
             leaf_cids.append(cid)
             leaf_entries[node_name.lower()] = (tc, eff_plan)
-            leaf_gains[node_name] = (0.0, eff_plan.fader_db, eff_plan.baked_gain_db, eff_plan.trim_gain_db)
+            leaf_gains[node_name] = (eff_plan.clip_gain_db, eff_plan.fader_db, eff_plan.baked_gain_db, eff_plan.trim_gain_db)
     return leaf_cids, leaf_entries, leaf_gains
 
 
@@ -548,7 +553,7 @@ class _DawprojectStageOptions:
     gain_mode: str = GAIN_MODE_TRIM_AND_FADER
     insert_track_trim: bool = True
     trim_plugin: str = "auto"
-    apply_trim_gain: bool = False
+    apply_trim_gain: bool = True
     stage_bus_faders: bool = True
     pan_law_db: float = -3.0
     remove_unused_buses: bool = True
@@ -563,7 +568,7 @@ class _DawprojectStageOptions:
             gain_mode=str(opts.get("gain_mode", GAIN_MODE_TRIM_AND_FADER)),
             insert_track_trim=bool(opts.get("insert_track_trim", True)),
             trim_plugin=str(opts.get("trim_plugin", "auto") or "auto"),
-            apply_trim_gain=bool(opts.get("apply_trim_gain", False)),
+            apply_trim_gain=bool(opts.get("apply_trim_gain", True)),
             stage_bus_faders=bool(opts.get("stage_bus_faders", True)),
             pan_law_db=float(opts.get("pan_law_db", -3.0)),
             remove_unused_buses=bool(opts.get("remove_unused_buses", True)),
@@ -598,17 +603,6 @@ def _apply_signal_flow_and_trims(
     mmap = dawproject_xml_to_mixer_session(
         root, _read_member, apply_trim_gain=opts.apply_trim_gain, preferred_trim_plugin=pref,
     )
-    if pref != "auto" and (opts.insert_track_trim or opts.apply_trim_gain):
-        has_usable = (
-            select_vst3_trim_donor(mmap.donors, "Stereo", require_calibrated=False, preferred_plugin_id=pref) is not None
-            or select_vst3_trim_donor(mmap.donors, "Mono", require_calibrated=False, preferred_plugin_id=pref) is not None
-        )
-        if not has_usable:
-            log.warning(
-                "Requested DAWproject VST3 gain insert %r not found as a valid donor in template; "
-                "skipping Slot 1 trim auto-insertion.",
-                pref,
-            )
     plan_overrides = (
         _insert_leaf_vst3_trims(
             root, leaf_xml_records, mmap.donors, patch_state,
@@ -619,24 +613,28 @@ def _apply_signal_flow_and_trims(
     )
     leaf_cids, leaf_entries, leaf_gains = _collect_leaf_signal_flow_inputs(leaf_xml_records, plan_overrides, mmap)
     cal_donor = (
-        select_vst3_trim_donor(mmap.donors, "Stereo", require_calibrated=True, preferred_plugin_id=pref)
-        or select_vst3_trim_donor(mmap.donors, "Mono", require_calibrated=True, preferred_plugin_id=pref)
+        resolve_vst3_trim_donor(mmap.donors, "Stereo", require_calibrated=True, preferred_plugin_id=pref)
+        or resolve_vst3_trim_donor(mmap.donors, "Mono", require_calibrated=True, preferred_plugin_id=pref)
     )
     limits = dawproject_host_limits(
         opts.fader_ceiling_db,
         leaf_trim_min_db=cal_donor.trim_info.min_db if cal_donor else None,
         leaf_trim_max_db=cal_donor.trim_info.max_db if cal_donor else None,
     )
-    allow_conv = (
-        opts.apply_trim_gain
-        and has_calibrated_vst3_trim_donor(mmap.donors, preferred_plugin_id=pref)
-        and opts.gain_mode == GAIN_MODE_TRIM_AND_FADER
-        and opts.stage_bus_faders
+    allow_conv = opts.stage_bus_faders and (
+        opts.gain_mode == GAIN_MODE_CLIP_AND_FADER
+        or (
+            opts.apply_trim_gain
+            and opts.insert_track_trim
+            and has_calibrated_vst3_trim_donor(mmap.donors, preferred_plugin_id=pref)
+            and opts.gain_mode == GAIN_MODE_TRIM_AND_FADER
+        )
     )
+    attenuate_only = opts.gain_mode not in (GAIN_MODE_TRIM_UNITY, GAIN_MODE_CLIP_UNITY)
     graph = build_signal_flow(
         mmap.mixer, None, dict(session.config),
         host_limits=limits, pan_law_db=opts.pan_law_db,
-        stage_bus_faders=opts.stage_bus_faders, attenuate_only=(opts.gain_mode != GAIN_MODE_TRIM_UNITY),
+        stage_bus_faders=opts.stage_bus_faders, attenuate_only=attenuate_only,
         strict_slot_a=False, allow_leaf_convergence=allow_conv,
         leaf_loader=lambda nm: _load_transfer_leaf_audio(*leaf_entries[nm.lower()]) if nm.lower() in leaf_entries else None,
         leaf_gains=leaf_gains, bus_fader_overrides=opts.bus_fader_overrides,
@@ -735,7 +733,10 @@ def _save_template(
                 channels[dest_channel.id].set("id", dest_channel.id)
             trk_el = track.to_xml()
             element.append(trk_el)
-            lanes.append(lane.to_xml())
+            lane_el = lane.to_xml()
+            for outer_clip in lane_el.findall("./Clips/Clip"):
+                outer_clip.set("enable", "true")
+            lanes.append(lane_el)
             fmt = "Stereo" if (out_tc.channels and out_tc.channels >= 2) else "Mono"
             leaf_xml_records.append((track.name or "", trk_el, out_tc, plan, fmt))
 
@@ -747,6 +748,7 @@ def _save_template(
                 source, root, spec.session, leaf_xml_records, opts, members_seen, extra_blobs,
                 telemetry=spec.telemetry,
             )
+        normalize_dawproject_channel_order_xml(root)
         project_name = str(getattr(spec.session, "project_name", "") or "") if spec.session is not None else ""
         meta_bytes = _build_metadata_xml(source, project_name)
         _write_dawproject_archive(
@@ -817,6 +819,67 @@ def _resolve_channel_destination(folder_track, folder_parent_map: dict[str, Any]
 def _db_to_linear(db: float) -> float:
     """Convert decibels to linear gain (0 dB → 1.0)."""
     return math.pow(10.0, db / 20.0)
+
+
+@dataclass(frozen=True, slots=True)
+class _NestedClipSpec:
+    """Parameters for building a 2-level nested DAWproject audio clip."""
+
+    archive_audio_path: str
+    sr: float
+    audio_channels: int
+    full_duration_sec: float
+    clip_time: float
+    clip_duration: float
+    name: str
+    color: str | None = None
+    fade_in_sec: float | None = None
+    fade_out_sec: float | None = None
+    clip_gain_db: float = 0.0
+
+
+def _build_nested_audio_clip(spec: _NestedClipSpec) -> Any:
+    """Build a live-verified 2-level nested ``<Clip><Clips><Clip>`` for Cubase 16 & Bitwig 6."""
+    from dawproject import (
+        Audio, AutomationTarget, Clip, Clips, ExpressionType,
+        FileReference, Interpolation, Lanes, Points, RealPoint, TimeUnit, Unit,
+    )
+
+    audio = Audio(
+        time_unit=TimeUnit.SECONDS,
+        file=FileReference(path=spec.archive_audio_path, external=False),
+        sample_rate=int(round(spec.sr)),
+        channels=spec.audio_channels,
+        duration=spec.full_duration_sec,
+    )
+    inner_content: Any = audio
+    if math.isfinite(spec.clip_gain_db) and abs(spec.clip_gain_db) >= 0.05:
+        pts = Points(
+            target=AutomationTarget(expression=ExpressionType.GAIN),
+            unit=Unit.LINEAR,
+            points=[RealPoint(time=0.0, value=_db_to_linear(spec.clip_gain_db), interpolation=Interpolation.LINEAR)],
+        )
+        inner_content = Lanes(lanes=[audio, pts])
+    inner_clip = Clip(
+        content=inner_content,
+        time=0.0,
+        duration=spec.full_duration_sec,
+        content_time_unit=TimeUnit.SECONDS,
+        play_start=0.0,
+        play_stop=spec.full_duration_sec,
+    )
+    fade_unit = TimeUnit.SECONDS if (spec.fade_in_sec is not None or spec.fade_out_sec is not None) else None
+    return Clip(
+        content=Clips(clips=[inner_clip]),
+        time=spec.clip_time,
+        duration=spec.clip_duration,
+        play_start=spec.clip_time,
+        fade_time_unit=fade_unit,
+        fade_in_time=spec.fade_in_sec,
+        fade_out_time=spec.fade_out_sec,
+        name=spec.name,
+        color=spec.color,
+    )
 
 
 def _argb_to_rgb_hex(argb: str) -> str | None:
@@ -957,8 +1020,9 @@ class DawProjectDawProcessor(DawProcessor):
         return audit_dawproject_template(
             self._template_path,
             trim_plugin=normalize_dawproject_trim_plugin(cfg.get("dawproject_trim_plugin")),
+            gain_mode=str(cfg.get("dawproject_gain_mode", GAIN_MODE_TRIM_AND_FADER)),
             insert_track_trim=bool(cfg.get("dawproject_insert_track_trim", True)),
-            apply_trim_gain=bool(cfg.get("dawproject_apply_trim_gain", False)),
+            apply_trim_gain=bool(cfg.get("dawproject_apply_trim_gain", True)),
             track_sample_rates=tuple(rates),
             track_channel_counts=tuple(channels),
         )
@@ -979,11 +1043,16 @@ class DawProjectDawProcessor(DawProcessor):
             ) from exc
 
         with zipfile.ZipFile(self._template_path) as template:
-            _, project = _load_template_project(template)
+            root, project = _load_template_project(template)
 
         folders: list[dict[str, Any]] = []
         self._walk_structure(
-            project.structure, folders, parent_id=None, counter=[0])
+            project.structure,
+            folders,
+            parent_id=None,
+            counter=[0],
+            is_cubase_app=is_cubase_template_app(root),
+        )
 
         # Preserve existing assignments, track order, and bus overrides where IDs still match
         dp_state = session.daw_state.get(self.id, {})
@@ -1020,22 +1089,37 @@ class DawProjectDawProcessor(DawProcessor):
         folders: list[dict[str, Any]],
         parent_id: str | None,
         counter: list[int],
+        *,
+        is_cubase_app: bool = False,
     ) -> None:
-        """Recursively collect folder tracks from the project structure."""
+        """Recursively collect assignable folder tracks from the project structure."""
         for track in tracks:
-            if _is_folder_track(track):
-                folder_type = "routing" if track.channel else "basic"
-                folders.append({
-                    "id": track.id,
-                    "name": track.name or "(unnamed)",
-                    "folder_type": folder_type,
-                    "index": counter[0],
-                    "parent_id": parent_id,
-                })
-                counter[0] += 1
-                self._walk_structure(
-                    track.tracks, folders, parent_id=track.id,
-                    counter=counter)
+            if not _is_folder_track(track):
+                continue
+            if is_cubase_synthetic_io_folder(
+                track.name,
+                parent_id=parent_id,
+                has_channel=track.channel is not None,
+                has_children=bool(track.tracks),
+                is_cubase_app=is_cubase_app,
+            ):
+                continue
+            folder_type = "routing" if track.channel else "basic"
+            folders.append({
+                "id": track.id,
+                "name": track.name or "(unnamed)",
+                "folder_type": folder_type,
+                "index": counter[0],
+                "parent_id": parent_id,
+            })
+            counter[0] += 1
+            self._walk_structure(
+                track.tracks,
+                folders,
+                parent_id=track.id,
+                counter=counter,
+                is_cubase_app=is_cubase_app,
+            )
 
     def default_output_path(self, session: SessionContext) -> str:
         """Compute the default ``.dawproject`` output path (pure, Qt-free)."""
@@ -1120,12 +1204,15 @@ class DawProjectDawProcessor(DawProcessor):
         audio_channels: int,
         archive_audio_path: str | None,
         strip_res: StripSilenceResult | None,
+        *,
+        clip_gain_db: float = 0.0,
     ) -> list[Any]:
-        from dawproject import Audio, Clip, FileReference, TimeUnit
-
         if archive_audio_path is None:
             return []
         sr = float(out_tc.samplerate) if out_tc.samplerate and out_tc.samplerate > 0 else 48000.0
+        full_dur = float(out_tc.duration_sec) if out_tc.duration_sec > 0 else (
+            float(out_tc.total_samples) / sr if out_tc.total_samples > 0 else 0.0
+        )
         if strip_res is not None:
             if not strip_res.regions:
                 return []
@@ -1139,52 +1226,35 @@ class DawProjectDawProcessor(DawProcessor):
                 multi = len(strip_res.regions) > 1
                 for idx, reg in enumerate(strip_res.regions, 1):
                     t_start = reg.start_sample / sr
-                    t_end = reg.end_sample / sr
                     dur = reg.length_samples / sr
                     fade_in = (reg.fade_in_samples / sr) if reg.fade_in_samples > 0 else None
                     fade_out = (reg.fade_out_samples / sr) if reg.fade_out_samples > 0 else None
-                    fade_unit = TimeUnit.SECONDS if (fade_in is not None or fade_out is not None) else None
-                    audio = Audio(
-                        time_unit=TimeUnit.SECONDS,
-                        file=FileReference(path=archive_audio_path, external=False),
-                        sample_rate=int(round(sr)),
-                        channels=audio_channels,
-                        duration=out_tc.duration_sec,
-                    )
-                    clips.append(
-                        Clip(
-                            content=audio,
-                            time=t_start,
-                            duration=dur,
-                            content_time_unit=TimeUnit.SECONDS,
-                            play_start=t_start,
-                            play_stop=t_end,
-                            fade_time_unit=fade_unit,
-                            fade_in_time=fade_in,
-                            fade_out_time=fade_out,
-                            name=f"{track_name}-{idx:02d}" if multi else track_name,
-                            color=track_color,
-                        )
-                    )
+                    clips.append(_build_nested_audio_clip(_NestedClipSpec(
+                        archive_audio_path=archive_audio_path,
+                        sr=sr,
+                        audio_channels=audio_channels,
+                        full_duration_sec=full_dur,
+                        clip_time=t_start,
+                        clip_duration=dur,
+                        name=f"{track_name}-{idx:02d}" if multi else track_name,
+                        color=track_color,
+                        fade_in_sec=fade_in,
+                        fade_out_sec=fade_out,
+                        clip_gain_db=clip_gain_db,
+                    )))
                 return clips
 
-        audio = Audio(
-            time_unit=TimeUnit.SECONDS,
-            file=FileReference(path=archive_audio_path, external=False),
-            sample_rate=int(round(sr)),
-            channels=audio_channels,
-            duration=out_tc.duration_sec,
-        )
-        return [
-            Clip(
-                content=audio,
-                time=0.0,
-                duration=out_tc.duration_sec,
-                content_time_unit=TimeUnit.SECONDS,
-                name=track_name,
-                color=track_color,
-            )
-        ]
+        return [_build_nested_audio_clip(_NestedClipSpec(
+            archive_audio_path=archive_audio_path,
+            sr=sr,
+            audio_channels=audio_channels,
+            full_duration_sec=full_dur,
+            clip_time=0.0,
+            clip_duration=full_dur,
+            name=track_name,
+            color=track_color,
+            clip_gain_db=clip_gain_db,
+        ))]
 
     def _build_track_addition(
         self,
@@ -1242,6 +1312,7 @@ class DawProjectDawProcessor(DawProcessor):
         )
         clips = self._build_track_clips(
             track_name, track_color, out_tc, audio_channels, archive_audio_path, strip_res,
+            clip_gain_db=plan.clip_gain_db,
         )
         track_lane = Lanes(track=new_track, time_unit=TimeUnit.SECONDS, lanes=[Clips(clips=clips)])
         return track_name, (folder_track, new_track, track_lane, dest_channel, out_tc, plan)
@@ -1254,7 +1325,7 @@ class DawProjectDawProcessor(DawProcessor):
             "gain_mode": str(cfg.get("dawproject_gain_mode", GAIN_MODE_TRIM_AND_FADER)),
             "insert_track_trim": bool(cfg.get("dawproject_insert_track_trim", True)),
             "trim_plugin": normalize_dawproject_trim_plugin(cfg.get("dawproject_trim_plugin")),
-            "apply_trim_gain": bool(cfg.get("dawproject_apply_trim_gain", False)),
+            "apply_trim_gain": bool(cfg.get("dawproject_apply_trim_gain", True)),
             "stage_bus_faders": bool(cfg.get("dawproject_stage_bus_faders", True)),
             "pan_law_db": float(cfg.get("dawproject_pan_law_db", -3.0)),
             "remove_unused_buses": bool(cfg.get("dawproject_remove_unused_buses", True)),
@@ -1332,7 +1403,9 @@ class DawProjectDawProcessor(DawProcessor):
         )
         bounds: dict[str, tuple[float, float]] = {}
         for fmt in ("Mono", "Stereo"):
-            donor = select_vst3_trim_donor(mmap.donors, fmt, require_calibrated=True, preferred_plugin_id=pref)
+            donor = resolve_vst3_trim_donor(
+                mmap.donors, fmt, require_calibrated=True, preferred_plugin_id=pref,
+            )
             if donor is not None:
                 bounds[fmt] = (donor.trim_info.min_db, donor.trim_info.max_db)
         return bounds
@@ -1353,11 +1426,12 @@ class DawProjectDawProcessor(DawProcessor):
         )
         if not dec.enabled:
             return None
+        pre_gain_db = plan.trim_gain_db + plan.clip_gain_db
         env = envelopes.get(plan.filepath)
         if env is not None:
-            res = compute_strip_regions_from_envelope(env, dec.params, gain_db=plan.trim_gain_db)
+            res = compute_strip_regions_from_envelope(env, dec.params, gain_db=pre_gain_db)
         else:
-            res = compute_strip_regions_for_file(plan.filepath, dec.params, gain_db=plan.trim_gain_db)
+            res = compute_strip_regions_for_file(plan.filepath, dec.params, gain_db=pre_gain_db)
         if res.all_below_threshold and res.kept_whole_fallback:
             log.warning(
                 "DAWproject Strip Silence: '%s' is entirely below threshold; keeping whole clip untouched.",
@@ -1421,6 +1495,34 @@ class DawProjectDawProcessor(DawProcessor):
             prepared.append((eid, fid, folder_track, folder_dict, entry, out_tc, plan))
         return prepared
 
+    @staticmethod
+    def _record_track_transfer_results(
+        results: list[DawCommandResult],
+        eid: str,
+        track_name: str,
+        folder_name: str,
+        plan: TrackStagingPlan,
+        strip_res: StripSilenceResult | None,
+    ) -> None:
+        results.append(DawCommandResult(
+            DawCommand("add_track", eid, {"folder": folder_name, "fader_db": plan.fader_db}), True,
+        ))
+        has_clips = strip_res is None or bool(strip_res.regions)
+        if has_clips and abs(plan.clip_gain_db) >= 0.05:
+            results.append(DawCommandResult(
+                DawCommand("set_clip_gain", track_name, {"clip_gain_db": round(plan.clip_gain_db, 1)}), True,
+            ))
+        if strip_res is not None:
+            results.append(DawCommandResult(
+                DawCommand("strip_silence", track_name, {
+                    "clips": len(strip_res.regions),
+                    "stripped_pct": round(strip_res.stripped_ratio * 100.0, 1),
+                    "all_below_threshold": strip_res.all_below_threshold,
+                    "kept_whole_fallback": strip_res.kept_whole_fallback,
+                }),
+                True,
+            ))
+
     def _add_tracks(self, session, output_path, progress_cb, template, root, project):
         dp_state = session.daw_state.get(self.id, {})
         opts = self._stage_options_from_session(session)
@@ -1473,19 +1575,9 @@ class DawProjectDawProcessor(DawProcessor):
                 strip_res=strip_res, template_track_names_lc=template_track_names_lc,
             )
             additions.append(addition)
-            results.append(DawCommandResult(
-                DawCommand("add_track", eid, {"folder": folder_dict.get("name", ""), "fader_db": plan.fader_db}), True,
-            ))
-            if strip_res is not None:
-                results.append(DawCommandResult(
-                    DawCommand("strip_silence", track_name, {
-                        "clips": len(strip_res.regions),
-                        "stripped_pct": round(strip_res.stripped_ratio * 100.0, 1),
-                        "all_below_threshold": strip_res.all_below_threshold,
-                        "kept_whole_fallback": strip_res.kept_whole_fallback,
-                    }),
-                    True,
-                ))
+            self._record_track_transfer_results(
+                results, eid, track_name, str(folder_dict.get("name", "")), plan, strip_res,
+            )
             if progress_cb:
                 progress_cb(step + 1, total, f"Added {track_name} ({step + 1}/{total})")
 

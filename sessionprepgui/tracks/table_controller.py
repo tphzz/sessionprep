@@ -303,6 +303,37 @@ class TrackTableController(QObject):
 
     # ── Phase 3 setup table population ───────────────────────────────────
 
+    def _resolve_setup_staging_context(
+        self, dp_state: dict[str, Any],
+    ) -> tuple[str, float, float]:
+        from sessionpreplib.daw_processors.dawproject import DawProjectDawProcessor
+        from sessionpreplib.daw_processors.protools import ProToolsDawProcessor
+
+        active_dp = self._state.active_daw_processor
+        if isinstance(active_dp, ProToolsDawProcessor):
+            flat = self._state.flat_config()
+            mode = str(flat.get("protools_gain_mode", "clip_gain_and_fader"))
+            can_shift = mode == "clip_gain_and_fader" and bool(flat.get("protools_stage_bus_faders", True))
+            return mode, (self._read_leaf_shift_db(dp_state) if can_shift else 0.0), 12.0
+        if isinstance(active_dp, DawProjectDawProcessor):
+            flat = self._state.flat_config()
+            mode = str(flat.get("dawproject_gain_mode", "trim_and_fader"))
+            ceiling = float(active_dp.fader_ceiling_db)
+            topo = self._on_get_dawproject_topology() if self._on_get_dawproject_topology is not None else None
+            has_cal = bool(getattr(topo, "has_calibrated_donor", False))
+            stage_buses = bool(flat.get("dawproject_stage_bus_faders", True))
+            can_shift = stage_buses and (
+                mode == "clip_gain_and_fader"
+                or (
+                    bool(flat.get("dawproject_apply_trim_gain", True))
+                    and bool(flat.get("dawproject_insert_track_trim", True))
+                    and has_cal
+                    and mode == "trim_and_fader"
+                )
+            )
+            return mode, (self._read_leaf_shift_db(dp_state) if can_shift else 0.0), ceiling
+        return "clip_gain_and_fader", 0.0, 12.0
+
     @Slot()
     def populate_setup_table(self) -> None:
         """Refresh the Session Setup track table from the transfer manifest."""
@@ -324,38 +355,13 @@ class TrackTableController(QObject):
             gcm_rank = group_utils.group_rank_map(self._state)
             glm = group_utils.gain_linked_map(self._state)
 
-            from sessionpreplib.daw_processors.dawproject import DawProjectDawProcessor
-            from sessionpreplib.daw_processors.protools import ProToolsDawProcessor
-
-            assignments: dict[str, str] = {}
-            leaf_shift_db = 0.0
-            fader_ceiling_db = 12.0
-            if session.daw_state and self._state.active_daw_processor:
-                dp_state = session.daw_state.get(self._state.active_daw_processor.id, {})
-                assignments = dp_state.get("assignments", {})
-            else:
-                dp_state = {}
-            pt_gain_mode = "clip_gain_and_fader"
-            active_dp = self._state.active_daw_processor
-            if isinstance(active_dp, ProToolsDawProcessor):
-                flat = self._state.flat_config()
-                pt_gain_mode = str(flat.get("protools_gain_mode", "clip_gain_and_fader"))
-                can_shift = pt_gain_mode == "clip_gain_and_fader" and bool(flat.get("protools_stage_bus_faders", True))
-                leaf_shift_db = self._read_leaf_shift_db(dp_state) if can_shift else 0.0
-            elif isinstance(active_dp, DawProjectDawProcessor):
-                flat = self._state.flat_config()
-                pt_gain_mode = str(flat.get("dawproject_gain_mode", "trim_and_fader"))
-                fader_ceiling_db = float(active_dp.fader_ceiling_db)
-                topo = self._on_get_dawproject_topology() if self._on_get_dawproject_topology is not None else None
-                has_cal = bool(getattr(topo, "has_calibrated_donor", False))
-                can_shift = (
-                    bool(flat.get("dawproject_apply_trim_gain", False))
-                    and bool(flat.get("dawproject_insert_track_trim", True))
-                    and has_cal
-                    and pt_gain_mode == "trim_and_fader"
-                    and bool(flat.get("dawproject_stage_bus_faders", True))
-                )
-                leaf_shift_db = self._read_leaf_shift_db(dp_state) if can_shift else 0.0
+            dp_state = (
+                session.daw_state.get(self._state.active_daw_processor.id, {})
+                if session.daw_state and self._state.active_daw_processor
+                else {}
+            )
+            assignments: dict[str, str] = dp_state.get("assignments", {})
+            pt_gain_mode, leaf_shift_db, fader_ceiling_db = self._resolve_setup_staging_context(dp_state)
 
             setup_ctx = _SetupRowContext(
                 out_map=out_map,
@@ -498,7 +504,7 @@ class TrackTableController(QObject):
             topo = self._on_get_dawproject_topology() if self._on_get_dawproject_topology is not None else None
             has_cal = bool(getattr(topo, "has_calibrated_donor", False))
             apply_trim = (
-                bool(flat.get("dawproject_apply_trim_gain", False))
+                bool(flat.get("dawproject_apply_trim_gain", True))
                 and bool(flat.get("dawproject_insert_track_trim", True))
                 and has_cal
             )
@@ -512,11 +518,16 @@ class TrackTableController(QObject):
             except ValueError:
                 dp_staging = None
             if dp_staging is not None:
-                if abs(dp_staging.baked_gain_db) >= 0.05 and abs(dp_staging.trim_gain_db) < 0.05:
-                    trim_text = "0.0 dB (baked)"
+                pre_gain = (
+                    dp_staging.clip_gain_db
+                    if pt_gain_mode in ("clip_gain_and_fader", "clip_gain_unity")
+                    else dp_staging.trim_gain_db
+                )
+                if abs(dp_staging.baked_gain_db) >= 0.05 and abs(pre_gain) < 0.05:
+                    pre_text = "0.0 dB (baked)"
                 else:
-                    trim_text = self._fmt_signed_db(dp_staging.trim_gain_db)
-                return trim_text, dp_staging.trim_gain_db, self._fmt_signed_db(dp_staging.fader_db), dp_staging.fader_db
+                    pre_text = self._fmt_signed_db(pre_gain)
+                return pre_text, pre_gain, self._fmt_signed_db(dp_staging.fader_db), dp_staging.fader_db
             return "0.0 dB", 0.0, "0.0 dB", 0.0
         if isinstance(dp, ProToolsDawProcessor) and track is not None and session is not None:
             try:

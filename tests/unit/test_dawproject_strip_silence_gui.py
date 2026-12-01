@@ -118,7 +118,9 @@ def _make_trackcontrol_vstpreset() -> bytes:
     )
 
 
-def _write_template_dawproject(path: Path, *, sample_rate: int | None = None, with_donor: bool = True) -> Path:
+def _write_template_dawproject(
+    path: Path, *, sample_rate: int | None = None, with_donor: bool = True, app_name: str = "TestDAW",
+) -> Path:
     donor_xml = (
         '<Devices><Vst3Plugin id="vst3_trim" name="TrackControl" deviceName="TrackControl" '
         'deviceVendor="DMG Audio" deviceID="56535444-4D47-4154-7243-740000000001" deviceRole="audioFX" loaded="true">'
@@ -135,7 +137,7 @@ def _write_template_dawproject(path: Path, *, sample_rate: int | None = None, wi
     project_xml = (
         '<?xml version="1.0" encoding="UTF-8"?>\n'
         '<Project version="1.0">'
-        '<Application name="TestDAW" version="1.0"/>'
+        f'<Application name="{app_name}" version="16.0.5"/>'
         '<Transport><Tempo value="120.0" unit="bpm"/></Transport>'
         '<Structure>'
         '<Track id="t_master" name="Master" contentType="audio" loaded="true">'
@@ -158,7 +160,12 @@ def _write_template_dawproject(path: Path, *, sample_rate: int | None = None, wi
 
 
 def _build_dawproject_controller(
-    tmp_path: Path, template_path: Path, *, trim_plugin: str = "auto", apply_trim_gain: bool = False
+    tmp_path: Path,
+    template_path: Path,
+    *,
+    trim_plugin: str = "auto",
+    apply_trim_gain: bool = False,
+    gain_mode: str = "trim_and_fader",
 ):
     wav_snr = tmp_path / "Snare_Top.wav"
     wav_oh = tmp_path / "OH_L.wav"
@@ -170,6 +177,7 @@ def _build_dawproject_controller(
     dp_cfg = state.config["config_presets"]["Default"]["daw_processors"]["dawproject"]
     dp_cfg["dawproject_enabled"] = True
     dp_cfg["dawproject_templates"] = [{"name": "Test Mix", "template_path": str(template_path), "fader_ceiling_db": 6.0}]
+    dp_cfg["dawproject_gain_mode"] = gain_mode
     dp_cfg["dawproject_trim_plugin"] = trim_plugin
     dp_cfg["dawproject_apply_trim_gain"] = apply_trim_gain
     dp_cfg["dawproject_strip_scope"] = STRIP_SCOPE_GROUP_OPT_IN
@@ -305,6 +313,16 @@ def test_dawproject_phase3_strip_silence_post_gain_respects_apply_trim_flag(qapp
     finally:
         ctrl_nd.dispose()
 
+    # Clip Gain mode feeds clip_gain_db into post_gain Strip Silence preview even without a VST3 donor
+    state_cg, _shell_cg, ctrl_cg = _build_dawproject_controller(
+        tmp_path, tpl_no_donor, apply_trim_gain=False, gain_mode="clip_gain_and_fader",
+    )
+    try:
+        entry_cg = state_cg.session.transfer_manifest[0]
+        assert ctrl_cg.strip_ctrl._entry_clip_gain_db(entry_cg, StripSilenceParams(detection_ref=STRIP_REF_POST_GAIN)) == pytest.approx(5.0)
+    finally:
+        ctrl_cg.dispose()
+
 
 def test_dawproject_phase3_template_readiness_ready_audit_warnings_and_not_ready(qapp, tmp_path):
     tpl_ok = _write_template_dawproject(tmp_path / "ready.dawproject", sample_rate=48000, with_donor=True)
@@ -317,16 +335,31 @@ def test_dawproject_phase3_template_readiness_ready_audit_warnings_and_not_ready
     finally:
         ctrl.dispose()
 
-    tpl_warn = _write_template_dawproject(tmp_path / "warn44k.dawproject", sample_rate=44100, with_donor=True)
+    # Explicit Protility auto-synthesizes on TrackControl-only template (only SR mismatch warns = 1)
+    tpl_warn = _write_template_dawproject(
+        tmp_path / "warn44k.dawproject", sample_rate=44100, with_donor=True, app_name="Cubase",
+    )
     _state_w, _shell_w, ctrl_w = _build_dawproject_controller(tmp_path, tpl_warn, trim_plugin="protility")
     try:
-        assert ctrl_w.page.daw_check_label.text() == "\u25b2 Template audit (2)"
-        assert not ctrl_w.page.offline_not_ready_banner.isVisibleTo(ctrl_w.page)
+        assert ctrl_w.page.daw_check_label.text() == "\u25b2 Template audit (1)"
         assert ctrl_w.page.no_donor_banner.isVisibleTo(ctrl_w.page)
-        assert "44100 Hz" in ctrl_w.page.no_donor_label.text() and "Protility" in ctrl_w.page.no_donor_label.text()
-        assert ctrl_w.page.transfer_action.isEnabled()
+        assert "44100 Hz" in ctrl_w.page.no_donor_label.text()
+        assert "Protility" not in ctrl_w.page.no_donor_label.text()
     finally:
         ctrl_w.dispose()
+
+    # Cubase template + Clip Gain mode + SR mismatch produces 2 non-blocking audit warnings
+    _state_cg, _shell_cg, ctrl_cg = _build_dawproject_controller(
+        tmp_path, tpl_warn, gain_mode="clip_gain_and_fader",
+    )
+    try:
+        assert ctrl_cg.page.daw_check_label.text() == "\u25b2 Template audit (2)"
+        assert not ctrl_cg.page.offline_not_ready_banner.isVisibleTo(ctrl_cg.page)
+        assert ctrl_cg.page.no_donor_banner.isVisibleTo(ctrl_cg.page)
+        assert "44100 Hz" in ctrl_cg.page.no_donor_label.text() and "Cubase" in ctrl_cg.page.no_donor_label.text()
+        assert ctrl_cg.page.transfer_action.isEnabled()
+    finally:
+        ctrl_cg.dispose()
 
     _state_bad, _shell_bad, ctrl_bad = _build_dawproject_controller(tmp_path, tmp_path / "missing.dawproject")
     try:

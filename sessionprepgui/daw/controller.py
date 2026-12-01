@@ -18,6 +18,10 @@ from shiboken6 import isValid
 
 from sessionpreplib.config import flatten_structured_config
 from sessionpreplib.daw_processors import create_runtime_daw_processors
+from sessionpreplib.daw_processors.dawproject_signal_flow import (
+    CLIP_GAIN_DAWPROJECT_MODES,
+    resolve_dawproject_track_staging,
+)
 from sessionpreplib.models import SessionContext, TransferEntry
 
 from ..analysis.worker import DawCheckWorker, DawFetchWorker, DawTransferWorker
@@ -203,27 +207,32 @@ class DawTransferController(QObject):
             "gain_mode": str(flat.get("dawproject_gain_mode", "trim_and_fader")),
             "insert_track_trim": bool(flat.get("dawproject_insert_track_trim", True)),
             "trim_plugin": str(flat.get("dawproject_trim_plugin", "auto") or "auto"),
-            "apply_trim_gain": bool(flat.get("dawproject_apply_trim_gain", False)),
+            "apply_trim_gain": bool(flat.get("dawproject_apply_trim_gain", True)),
             "stage_bus_faders": bool(flat.get("dawproject_stage_bus_faders", True)),
             "pan_law_db": float(flat.get("dawproject_pan_law_db", -3.0)),
             "remove_unused_buses": bool(flat.get("dawproject_remove_unused_buses", True)),
             "fader_ceiling_db": float(dp.fader_ceiling_db) if dp is not None else 6.0,
         }
 
+    def _dawproject_can_shift(self, opts: dict[str, Any]) -> bool:
+        if not opts["stage_bus_faders"]:
+            return False
+        if opts["gain_mode"] == "clip_gain_and_fader":
+            return True
+        topo = self.signal_flow_ctrl.current_topology
+        has_cal = bool(getattr(topo, "has_calibrated_donor", False))
+        return bool(
+            opts["apply_trim_gain"]
+            and opts["insert_track_trim"]
+            and has_cal
+            and opts["gain_mode"] == "trim_and_fader"
+        )
+
     @Slot(object)
     def _on_signal_flow_updated(self, graph_dict: dict[str, Any] | None) -> None:
         mode = self.signal_flow_ctrl.active_daw_mode()
         if mode == "dawproject":
-            opts = self._dawproject_options()
-            topo = self.signal_flow_ctrl.current_topology
-            has_cal = bool(getattr(topo, "has_calibrated_donor", False))
-            can_shift = (
-                opts["apply_trim_gain"]
-                and opts["insert_track_trim"]
-                and has_cal
-                and opts["gain_mode"] == "trim_and_fader"
-                and opts["stage_bus_faders"]
-            )
+            can_shift = self._dawproject_can_shift(self._dawproject_options())
         elif mode == "protools":
             opts = self._protools_ptx_options()
             can_shift = opts["gain_mode"] == "clip_gain_and_fader" and opts["stage_bus_faders"]
@@ -243,6 +252,7 @@ class DawTransferController(QObject):
             return
         is_dp = mode == "dawproject"
         opts = self._dawproject_options() if is_dp else self._protools_ptx_options()
+        is_dp_clip = is_dp and opts["gain_mode"] in CLIP_GAIN_DAWPROJECT_MODES
         nodes = graph_dict.get("nodes") or {}
         leaf_sums: list[float] = []
         for n in nodes.values():
@@ -251,7 +261,7 @@ class DawTransferController(QObject):
             if n.get("post_fader_peak_db") is None or n.get("is_muted") or n.get("is_inactive") or n.get("is_parallel_parked"):
                 continue
             bk = float(n.get("baked_gain_db") or 0.0)
-            pre = float(n.get("leaf_trim_db") or 0.0) if is_dp else float(n.get("clip_gain_db") or 0.0)
+            pre = float(n.get("clip_gain_db") or 0.0) if (not is_dp or is_dp_clip) else float(n.get("leaf_trim_db") or 0.0)
             fd = float(n.get("recommended_fader_db") or 0.0)
             leaf_sums.append(round(bk + pre + fd, 1))
         if not leaf_sums:
@@ -259,16 +269,14 @@ class DawTransferController(QObject):
             return
         spread = round(max(leaf_sums) - min(leaf_sums), 1)
         const_sum = sorted(leaf_sums)[len(leaf_sums) // 2]
-        topo = self.signal_flow_ctrl.current_topology
-        has_cal = bool(getattr(topo, "has_calibrated_donor", False))
         can_shift = (
-            (opts["apply_trim_gain"] and opts["insert_track_trim"] and has_cal and opts["gain_mode"] == "trim_and_fader" and opts["stage_bus_faders"])
+            self._dawproject_can_shift(opts)
             if is_dp
             else (opts["gain_mode"] == "clip_gain_and_fader" and opts["stage_bus_faders"])
         )
         shift = float(graph_dict.get("leaf_fader_shift_db") or 0.0) if can_shift else 0.0
         sum_txt = "0.0 dB" if abs(const_sum) < 0.05 else f"{const_sum:+.1f} dB"
-        pre_lbl = "slot 1 trim" if is_dp else "clip gain"
+        pre_lbl = "slot 1 trim" if (is_dp and not is_dp_clip) else "clip gain"
         if opts["gain_mode"] in ("clip_gain_unity", "trim_unity"):
             self.page.set_leaf_balance_summary(
                 f"Unity-fader mode: {len(leaf_sums)} active tracks (per-track {pre_lbl}, 0.0 dB faders)",
@@ -291,6 +299,9 @@ class DawTransferController(QObject):
         if self.signal_flow_ctrl.active_daw_mode() != "dawproject":
             return
         opts = self._dawproject_options()
+        is_clip_mode = opts["gain_mode"] in CLIP_GAIN_DAWPROJECT_MODES
+        is_trim_mode = opts["gain_mode"] in ("trim_and_fader", "trim_unity")
+        self.page.set_setup_gain_column_label("Clip Gain" if is_clip_mode else "Slot 1 Trim")
         topo = self.signal_flow_ctrl.current_topology
         donor = getattr(topo, "donor_plugin_name", None) if topo is not None else None
         has_cal = bool(getattr(topo, "has_calibrated_donor", False))
@@ -300,9 +311,9 @@ class DawTransferController(QObject):
         elif topo is None:
             trim_s = "Template unavailable"
         elif donor:
-            if opts["apply_trim_gain"] and has_cal:
-                mode_tag = "calibrated (Exp.)"
-            elif opts["apply_trim_gain"]:
+            if opts["apply_trim_gain"] and has_cal and is_trim_mode:
+                mode_tag = "calibrated"
+            elif opts["apply_trim_gain"] and is_trim_mode:
                 mode_tag = "unity 0.0 dB · uncalibrated"
             else:
                 mode_tag = "unity 0.0 dB"
@@ -1063,12 +1074,15 @@ class DawTransferController(QObject):
         item.setText(1, ch_txt)
         item.setForeground(1, QColor(COLORS["text"] if bus_name else COLORS["metadata"]))
 
+        is_clip_mode = opts["gain_mode"] in CLIP_GAIN_DAWPROJECT_MODES
+        is_trim_mode = opts["gain_mode"] in ("trim_and_fader", "trim_unity")
         if not opts["insert_track_trim"]:
-            trim_txt, trim_col = "Insert off", COLORS["dim"]
+            trim_txt = "Insert off (Clip Gain)" if (is_clip_mode and member_count > 0) else "Insert off"
+            trim_col = COLORS["dim"]
         elif topo is None or member_count == 0:
             trim_txt, trim_col = "\u2014", COLORS["dim"]
         elif donor:
-            tag = "calibrated" if (opts["apply_trim_gain"] and has_cal) else "0.0 dB"
+            tag = "calibrated" if (opts["apply_trim_gain"] and has_cal and is_trim_mode) else "0.0 dB"
             trim_txt, trim_col = f"Children: {donor} (VST3, {tag})", COLORS["clean"]
         else:
             trim_txt, trim_col = "No VST3 donor", COLORS["attention"]
@@ -1119,7 +1133,32 @@ class DawTransferController(QObject):
         item.setText(3, route_txt)
         item.setForeground(3, QColor(COLORS["metadata"] if populated else COLORS["dim"]))
 
-    def _decorate_track_columns(self, track_item: QTreeWidgetItem, folder: dict[str, Any]) -> None:
+    def _dawproject_track_trim_tag(
+        self, track: Any, topo: Any, opts: dict[str, Any], *, has_cal: bool,
+    ) -> str:
+        is_clip_mode = opts["gain_mode"] in CLIP_GAIN_DAWPROJECT_MODES
+        if is_clip_mode or not (opts["apply_trim_gain"] and has_cal):
+            return "0.0 dB"
+        session = self._state.session
+        if track is None or session is None:
+            return "calibrated"
+        try:
+            plan = resolve_dawproject_track_staging(
+                session,
+                track,
+                gain_mode=opts["gain_mode"],
+                apply_trim_gain=True,
+                fader_ceiling_db=float(opts["fader_ceiling_db"]),
+                leaf_trim_min_db=getattr(topo, "donor_min_db", None),
+                leaf_trim_max_db=getattr(topo, "donor_max_db", None),
+            )
+            return "0.0 dB" if abs(plan.trim_gain_db) < 0.05 else f"{plan.trim_gain_db:+.1f} dB"
+        except ValueError:
+            return "calibrated"
+
+    def _decorate_track_columns(
+        self, track_item: QTreeWidgetItem, folder: dict[str, Any], *, track: Any = None,
+    ) -> None:
         topo = self.signal_flow_ctrl.current_topology
         meta = topo.lookup(str(folder.get("id", "")), str(folder.get("name", ""))) if topo else None
         track_item.setText(1, "\u2014")
@@ -1129,7 +1168,7 @@ class DawTransferController(QObject):
             donor = getattr(topo, "donor_plugin_name", None) if topo is not None else None
             has_cal = bool(getattr(topo, "has_calibrated_donor", False))
             if opts["insert_track_trim"] and donor:
-                tag = "calibrated" if (opts["apply_trim_gain"] and has_cal) else "0.0 dB"
+                tag = self._dawproject_track_trim_tag(track, topo, opts, has_cal=has_cal)
                 track_item.setText(2, f"{donor} (VST3, {tag})")
                 track_item.setForeground(2, QColor(COLORS["metadata"]))
             else:
@@ -1183,10 +1222,10 @@ class DawTransferController(QObject):
         track_item.setFlags(
             (track_item.flags() | Qt.ItemFlag.ItemIsDragEnabled) & ~Qt.ItemFlag.ItemIsDropEnabled
         )
-        if self.page.folder_tree.columnCount() >= 4:
-            self._decorate_track_columns(track_item, folder)
         out_fn = te.output_filename if te else fname
         tc = track_map.get(out_fn)
+        if self.page.folder_tree.columnCount() >= 4:
+            self._decorate_track_columns(track_item, folder, track=tc)
         if tc and tc.group:
             tint = tint_group_color(self._state, tc.group, gcm)
             if tint:

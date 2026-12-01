@@ -462,7 +462,7 @@ class StripSilencePreviewController(QObject):
             dp = self._state.active_daw_processor
             gain_mode = str(flat.get("dawproject_gain_mode", GAIN_MODE_TRIM_AND_FADER))
             insert_trim = bool(flat.get("dawproject_insert_track_trim", True))
-            apply_trim = bool(flat.get("dawproject_apply_trim_gain", False))
+            apply_trim = bool(flat.get("dawproject_apply_trim_gain", True))
             ceiling = float(getattr(dp, "fader_ceiling_db", 6.0)) if dp is not None else 6.0
             topo = self._get_dawproject_topology() if self._get_dawproject_topology is not None else None
             fmt = "Stereo" if (trk.channels and trk.channels >= 2) else "Mono"
@@ -482,7 +482,7 @@ class StripSilencePreviewController(QObject):
                     leaf_trim_min_db=fmt_bounds[0] if fmt_bounds is not None else None,
                     leaf_trim_max_db=fmt_bounds[1] if fmt_bounds is not None else None,
                 )
-                return float(dp_staging.trim_gain_db)
+                return float(dp_staging.trim_gain_db + dp_staging.clip_gain_db)
             except Exception:
                 return 0.0
         gain_mode = str(flat.get("protools_gain_mode", GAIN_MODE_CLIP_AND_FADER))
@@ -678,7 +678,8 @@ class StripSilencePreviewController(QObject):
         total_n = len(session.transfer_manifest)
         if pending and total_clips == 0:
             return f"Strip Silence: {active_n}/{total_n} tracks (scanning\u2026)"
-        return f"Strip Silence: {active_n}/{total_n} tracks ({total_clips} subclips)"
+        clip_word = "subclip" if total_clips == 1 else "subclips"
+        return f"Strip Silence: {active_n}/{total_n} tracks ({total_clips} {clip_word})"
 
     # ── Selection, expansion & live slider handlers ──────────────────────
 

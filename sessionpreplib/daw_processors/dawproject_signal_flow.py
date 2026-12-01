@@ -25,6 +25,8 @@ import soundfile as sf
 from ..models import ParamSpec, SessionContext, TrackContext
 from ..signal_flow import (
     DAWPROJECT_GAIN_LIMITS,
+    GAIN_MODE_CLIP_AND_FADER,
+    GAIN_MODE_CLIP_UNITY,
     GAIN_MODE_FADER_ONLY,
     GAIN_MODE_NONE,
     GAIN_MODE_TRIM_AND_FADER,
@@ -57,7 +59,7 @@ from .dawproject_vst3 import (
     Vst3TrimDonor,
     has_calibrated_vst3_trim_donor,
     inspect_vst3_slot1_trim,
-    select_vst3_trim_donor,
+    resolve_vst3_trim_donor,
 )
 
 log = logging.getLogger(__name__)
@@ -65,9 +67,74 @@ log = logging.getLogger(__name__)
 VALID_DAWPROJECT_GAIN_MODES = (
     GAIN_MODE_TRIM_AND_FADER,
     GAIN_MODE_TRIM_UNITY,
+    GAIN_MODE_CLIP_AND_FADER,
+    GAIN_MODE_CLIP_UNITY,
     GAIN_MODE_FADER_ONLY,
     GAIN_MODE_NONE,
 )
+
+CLIP_GAIN_DAWPROJECT_MODES = frozenset({
+    GAIN_MODE_CLIP_AND_FADER,
+    GAIN_MODE_CLIP_UNITY,
+})
+
+_CHANNEL_XSD_CHILD_ORDER: dict[str, int] = {
+    "Devices": 0,
+    "Mute": 1,
+    "Pan": 2,
+    "Sends": 3,
+    "Volume": 4,
+}
+
+_DEVICE_BASE_XSD_CHILD_ORDER: dict[str, int] = {
+    "Parameters": 0,
+    "Enabled": 1,
+    "State": 2,
+}
+
+_XSD_CHILD_ORDER_BY_PARENT: dict[str, dict[str, int]] = {
+    "Channel": _CHANNEL_XSD_CHILD_ORDER,
+    "Send": {"Enable": 0, "Pan": 1, "Volume": 2},
+    "Device": _DEVICE_BASE_XSD_CHILD_ORDER,
+    "Vst2Plugin": _DEVICE_BASE_XSD_CHILD_ORDER,
+    "Vst3Plugin": _DEVICE_BASE_XSD_CHILD_ORDER,
+    "ClapPlugin": _DEVICE_BASE_XSD_CHILD_ORDER,
+    "AuPlugin": _DEVICE_BASE_XSD_CHILD_ORDER,
+    "BuiltinDevice": _DEVICE_BASE_XSD_CHILD_ORDER,
+    "Equalizer": {
+        **_DEVICE_BASE_XSD_CHILD_ORDER,
+        "Band": 3,
+        "InputGain": 4,
+        "OutputGain": 5,
+    },
+    "Band": {"Freq": 0, "Gain": 1, "Q": 2, "Enabled": 3},
+    "Compressor": {
+        **_DEVICE_BASE_XSD_CHILD_ORDER,
+        "Attack": 3,
+        "AutoMakeup": 4,
+        "InputGain": 5,
+        "OutputGain": 6,
+        "Ratio": 7,
+        "Release": 8,
+        "Threshold": 9,
+    },
+    "NoiseGate": {
+        **_DEVICE_BASE_XSD_CHILD_ORDER,
+        "Attack": 3,
+        "Range": 4,
+        "Ratio": 5,
+        "Release": 6,
+        "Threshold": 7,
+    },
+    "Limiter": {
+        **_DEVICE_BASE_XSD_CHILD_ORDER,
+        "Attack": 3,
+        "InputGain": 4,
+        "OutputGain": 5,
+        "Release": 6,
+        "Threshold": 7,
+    },
+}
 
 VALID_DAWPROJECT_TRIM_PLUGINS = ("auto", "trackcontrol", "protility")
 DAWPROJECT_TRIM_PLUGIN_LABELS: dict[str, str] = {
@@ -93,7 +160,8 @@ def dawproject_config_params() -> list[ParamSpec]:
             label="Gain Staging Mode",
             description=(
                 "How normalization gain is staged in DAWproject: Slot 1 VST3 Trim + inverse Fader "
-                "(default), Slot 1 Trim with unity faders, Fader only, or None."
+                "(default), Slot 1 Trim with unity faders, Clip Gain + inverse Fader, Clip Gain with "
+                "unity faders, Fader only, or None."
             ),
         ),
         ParamSpec(
@@ -102,7 +170,7 @@ def dawproject_config_params() -> list[ParamSpec]:
             default=True,
             label="Insert VST3 Trim on Audio Tracks (Slot 1)",
             description=(
-                "Clone the template's verified VST3 Trim plugin (TrackControl / Protility) into "
+                "Insert a verified VST3 Trim plugin (TrackControl / Protility) into "
                 "Slot 1 of newly created audio tracks."
             ),
         ),
@@ -114,18 +182,19 @@ def dawproject_config_params() -> list[ParamSpec]:
             choice_labels=dict(DAWPROJECT_TRIM_PLUGIN_LABELS),
             label="Gain Insert Plugin (Slot 1)",
             description=(
-                "Preferred VST3 gain-trim plugin cloned from the .dawproject template into Slot 1. "
-                "Auto picks the template's most-used donor; explicit choices require a matching donor in the template (warns and skips if absent)."
+                "Preferred VST3 gain-trim plugin inserted into Slot 1. Auto uses the template's "
+                "donor (donor-only); explicit TrackControl/Protility clones from the template or "
+                "synthesizes a calibrated VST3 preset automatically when no donor is present."
             ),
         ),
         ParamSpec(
             key="dawproject_apply_trim_gain",
             type=bool,
-            default=False,
-            label="Apply Gain to Inserted VST3 Trim (Experimental)",
+            default=True,
+            label="Apply Gain to Inserted VST3 Trim",
             description=(
-                "Patch the VST3 .vstpreset gain value directly. Keep off to insert unity (0.0 dB) "
-                "TrackControl/Protility instances until calibrated against your target DAW."
+                "Patch the calibrated VST3 .vstpreset gain value directly for TrackControl and "
+                "Protility (verified in Cubase 16 & Bitwig 6). Uncheck to insert unity (0.0 dB) instances."
             ),
         ),
         ParamSpec(
@@ -208,11 +277,11 @@ def dawproject_strip_silence_config_params() -> list[ParamSpec]:
             key="dawproject_strip_detection_ref", type=str, default=STRIP_REF_RAW,
             choices=[STRIP_REF_RAW, STRIP_REF_POST_GAIN],
             choice_labels={
-                STRIP_REF_RAW: "Raw source audio (pre-Slot 1 Trim)",
-                STRIP_REF_POST_GAIN: "Post-Slot 1 Trim audio",
+                STRIP_REF_RAW: "Raw source audio (pre-Trim / Clip Gain)",
+                STRIP_REF_POST_GAIN: "Post-Trim / Clip Gain audio",
             },
             label="Detection Reference",
-            description="Whether Strip Threshold is evaluated against raw source peaks or post-Slot 1 Trim peaks.",
+            description="Whether Strip Threshold is evaluated against raw source peaks or post-Slot 1 Trim / Clip Gain peaks.",
         ),
         ParamSpec(
             key="dawproject_strip_all_silent_policy", type=str, default=STRIP_ALL_SILENT_KEEP_WHOLE,
@@ -287,6 +356,73 @@ def strip_known_audio_ext(name: str) -> str:
     if ext.lower() in _KNOWN_AUDIO_EXTENSIONS and stem.strip():
         return stem.strip()
     return name
+
+
+def is_cubase_template_app(root: Any) -> bool:
+    """Return True when ``<Application name="...">`` identifies Steinberg Cubase or Nuendo."""
+    app_el = root.find("Application") if root is not None else None
+    if app_el is None:
+        return False
+    app_name = str(app_el.get("name") or "").strip().lower()
+    return app_name.startswith("cubase") or app_name.startswith("nuendo")
+
+
+def is_cubase_synthetic_io_folder(
+    name: str | None,
+    *,
+    parent_id: str | None,
+    has_channel: bool,
+    has_children: bool,
+    is_cubase_app: bool,
+) -> bool:
+    """Return True for Cubase's empty synthetic top-level ``Input/Output`` folder track."""
+    return (
+        is_cubase_app
+        and parent_id is None
+        and not has_channel
+        and not has_children
+        and (name or "").strip().lower() == "input/output"
+    )
+
+
+def normalize_dawproject_channel_order_xml(root: Any) -> int:
+    """Reorder ``<Channel>``, ``<Send>``, and device children into strict ``DAWProject.xsd`` 1.0 order.
+
+    Returns the number of parent elements reordered. Non-element nodes (such as XML
+    comments) are preserved safely without raising on callable ``.tag`` attributes.
+    """
+    reordered = 0
+    for parent_el in list(root.iter()):
+        if not isinstance(getattr(parent_el, "tag", None), str):
+            continue
+        order_map = _XSD_CHILD_ORDER_BY_PARENT.get(_local_tag(parent_el.tag))
+        if order_map is None:
+            continue
+        children = list(parent_el)
+        if len(children) < 2:
+            continue
+        elem_ranks = [
+            order_map.get(_local_tag(c.tag), 99)
+            for c in children
+            if isinstance(getattr(c, "tag", None), str)
+        ]
+        if elem_ranks == sorted(elem_ranks):
+            continue
+        indexed = list(enumerate(children))
+        indexed.sort(
+            key=lambda pair: (
+                order_map.get(_local_tag(pair[1].tag), 99)
+                if isinstance(getattr(pair[1], "tag", None), str)
+                else 100,
+                pair[0],
+            )
+        )
+        for child in children:
+            parent_el.remove(child)
+        for _orig_idx, child in indexed:
+            parent_el.append(child)
+        reordered += 1
+    return reordered
 
 
 def read_dawproject_project_xml(zf: zipfile.ZipFile) -> bytes:
@@ -378,16 +514,16 @@ def resolve_dawproject_track_staging(
     track: TrackContext,
     *,
     gain_mode: str = GAIN_MODE_TRIM_AND_FADER,
-    apply_trim_gain: bool = False,
+    apply_trim_gain: bool = True,
     fader_ceiling_db: float = 6.0,
     leaf_trim_min_db: float | None = None,
     leaf_trim_max_db: float | None = None,
 ) -> TrackStagingPlan:
-    """Resolve DAWproject transfer media, Slot 1 Trim gain, and Track Fader dB.
+    """Resolve DAWproject transfer media, Slot 1 Trim / Clip Gain, and Track Fader dB.
 
-    When *apply_trim_gain* is ``False`` (Phase 1 unity-insert mode) on un-normalized audio,
+    When *apply_trim_gain* is ``False`` (unity-insert mode) on un-normalized audio in trim modes,
     pre-insert Trim and inverse Fader both remain ``0.0 dB`` so rough-mix balance is never
-    inverted before VST3 preset gain calibration is enabled. On prepared (gain-baked) audio,
+    inverted without the matching pre-insert gain. On prepared (gain-baked) audio,
     Track Fader carries ``prepared_fader_db`` in balance-preserving modes.
     """
     mode = gain_mode if gain_mode in VALID_DAWPROJECT_GAIN_MODES else GAIN_MODE_TRIM_AND_FADER
@@ -703,7 +839,7 @@ def dawproject_xml_to_mixer_session(
     root: Any,
     read_member: Callable[[str], bytes | None] | None = None,
     *,
-    apply_trim_gain: bool = False,
+    apply_trim_gain: bool = True,
     preferred_trim_plugin: str = "auto",
 ) -> DawProjectMixerMap:
     """Adapt a DAWproject ``project.xml`` element tree into a DAW-agnostic :class:`MixerSession`."""
@@ -734,10 +870,12 @@ def dawproject_xml_to_mixer_session(
         node_by_ch_id[cid] = track.name
 
     donor_by_fmt: dict[str, Any] | None = None
-    if apply_trim_gain and donors:
+    if apply_trim_gain and (donors or pref != "auto"):
         donor_by_fmt = {}
         for fmt in ("Mono", "Stereo"):
-            chosen = select_vst3_trim_donor(donors, fmt, require_calibrated=True, preferred_plugin_id=pref)
+            chosen = resolve_vst3_trim_donor(
+                donors, fmt, require_calibrated=True, preferred_plugin_id=pref,
+            )
             if chosen is not None:
                 donor_by_fmt[fmt] = chosen.trim_info
         if not donor_by_fmt and pref == "auto":
@@ -778,6 +916,65 @@ def _format_output_chain(
     return " \u2192 ".join(parts)
 
 
+@dataclass(frozen=True, slots=True)
+class _TopologyWalkContext:
+    raw_entries: list[tuple[Any | None, Any, str, str]]
+    ch_meta: dict[str, tuple[str, str | None]]
+    master_cid: str | None
+    is_cubase: bool
+    by_id: dict[str, DawProjectFolderMeta]
+    by_name: dict[str, DawProjectFolderMeta]
+
+
+def _walk_topology_folders(
+    elem: Any,
+    ancestor_cid: str | None,
+    ctx: _TopologyWalkContext,
+    *,
+    is_top_level: bool,
+) -> None:
+    for trk in elem.findall("Track"):
+        if not _is_folder_elem(trk):
+            continue
+        fid = str(trk.get("id") or "")
+        fname = str(trk.get("name") or "(unnamed)")
+        ch_el = trk.find("Channel")
+        if is_cubase_synthetic_io_folder(
+            fname,
+            parent_id=None if is_top_level else "parent",
+            has_channel=ch_el is not None,
+            has_children=bool(trk.findall("Track")),
+            is_cubase_app=ctx.is_cubase,
+        ):
+            continue
+        own_cid = (ch_el.get("id") or "").strip() if ch_el is not None else None
+        if ch_el is not None and not own_cid:
+            for t_el, c_el, _, syn_cid in ctx.raw_entries:
+                if t_el is trk and c_el is ch_el:
+                    own_cid = syn_cid
+                    break
+        resolved_cid = own_cid or ancestor_cid or ctx.master_cid
+        bus_name = ctx.ch_meta[own_cid][0] if (own_cid and own_cid in ctx.ch_meta) else None
+        resolved_name = ctx.ch_meta[resolved_cid][0] if (resolved_cid and resolved_cid in ctx.ch_meta) else bus_name
+        chain_start = ctx.ch_meta[own_cid][1] if (own_cid and own_cid in ctx.ch_meta) else resolved_cid
+        if own_cid and chain_start is None:
+            chain_start = ctx.master_cid
+        meta = DawProjectFolderMeta(
+            folder_id=fid,
+            folder_name=fname,
+            folder_type="routing" if ch_el is not None else "basic",
+            bus_channel_id=own_cid,
+            bus_channel_name=bus_name,
+            resolved_routing_channel_id=resolved_cid,
+            output_chain=_format_output_chain(chain_start, ctx.ch_meta, ctx.master_cid),
+            resolved_routing_channel_name=resolved_name,
+        )
+        if fid:
+            ctx.by_id[fid] = meta
+        ctx.by_name.setdefault(fname.lower(), meta)
+        _walk_topology_folders(trk, own_cid or ancestor_cid, ctx, is_top_level=False)
+
+
 def _inspect_topology_from_root(
     root: Any,
     mmap: DawProjectMixerMap,
@@ -797,52 +994,25 @@ def _inspect_topology_from_root(
     by_id: dict[str, DawProjectFolderMeta] = {}
     by_name: dict[str, DawProjectFolderMeta] = {}
     structure = root.find("Structure")
-
-    def _walk(elem: Any, ancestor_cid: str | None) -> None:
-        for trk in elem.findall("Track"):
-            if not _is_folder_elem(trk):
-                continue
-            fid = str(trk.get("id") or "")
-            fname = str(trk.get("name") or "(unnamed)")
-            ch_el = trk.find("Channel")
-            own_cid = (ch_el.get("id") or "").strip() if ch_el is not None else None
-            if ch_el is not None and not own_cid:
-                for t_el, c_el, _, syn_cid in raw_entries:
-                    if t_el is trk and c_el is ch_el:
-                        own_cid = syn_cid
-                        break
-            resolved_cid = own_cid or ancestor_cid or mmap.master_channel_id
-            bus_name = ch_meta[own_cid][0] if (own_cid and own_cid in ch_meta) else None
-            resolved_name = ch_meta[resolved_cid][0] if (resolved_cid and resolved_cid in ch_meta) else bus_name
-            chain_start = ch_meta[own_cid][1] if (own_cid and own_cid in ch_meta) else resolved_cid
-            if own_cid and chain_start is None:
-                chain_start = mmap.master_channel_id
-            meta = DawProjectFolderMeta(
-                folder_id=fid,
-                folder_name=fname,
-                folder_type="routing" if ch_el is not None else "basic",
-                bus_channel_id=own_cid,
-                bus_channel_name=bus_name,
-                resolved_routing_channel_id=resolved_cid,
-                output_chain=_format_output_chain(chain_start, ch_meta, mmap.master_channel_id),
-                resolved_routing_channel_name=resolved_name,
-            )
-            if fid:
-                by_id[fid] = meta
-            by_name.setdefault(fname.lower(), meta)
-            _walk(trk, own_cid or ancestor_cid)
-
     if structure is not None:
-        _walk(structure, None)
+        walk_ctx = _TopologyWalkContext(
+            raw_entries=raw_entries,
+            ch_meta=ch_meta,
+            master_cid=mmap.master_channel_id,
+            is_cubase=is_cubase_template_app(root),
+            by_id=by_id,
+            by_name=by_name,
+        )
+        _walk_topology_folders(structure, None, walk_ctx, is_top_level=True)
     pref = normalize_dawproject_trim_plugin(preferred_trim_plugin)
     best_donor = (
-        select_vst3_trim_donor(mmap.donors, "Stereo", require_calibrated=False, preferred_plugin_id=pref)
-        or select_vst3_trim_donor(mmap.donors, "Mono", require_calibrated=False, preferred_plugin_id=pref)
+        resolve_vst3_trim_donor(mmap.donors, "Stereo", require_calibrated=False, preferred_plugin_id=pref)
+        or resolve_vst3_trim_donor(mmap.donors, "Mono", require_calibrated=False, preferred_plugin_id=pref)
     )
     cal_bounds = calibrated_vst3_donor_bounds(mmap.donors, preferred_plugin_id=pref)
     cal_donor = (
-        select_vst3_trim_donor(mmap.donors, "Stereo", require_calibrated=True, preferred_plugin_id=pref)
-        or select_vst3_trim_donor(mmap.donors, "Mono", require_calibrated=True, preferred_plugin_id=pref)
+        resolve_vst3_trim_donor(mmap.donors, "Stereo", require_calibrated=True, preferred_plugin_id=pref)
+        or resolve_vst3_trim_donor(mmap.donors, "Mono", require_calibrated=True, preferred_plugin_id=pref)
     )
     return DawProjectTopologySummary(
         template_path=str(template_path),
@@ -859,6 +1029,7 @@ def _inspect_topology_from_root(
 @dataclass(frozen=True, slots=True)
 class _AuditCheckOptions:
     pref: str
+    gain_mode: str
     insert_track_trim: bool
     apply_trim_gain: bool
     tpl_sr: int | None
@@ -889,17 +1060,18 @@ def _collect_audit_warnings(
         warnings.append(
             f"Template references {ext_count} external file(s); relative paths will be rebased on export."
         )
-    if opts.insert_track_trim or opts.apply_trim_gain:
-        if opts.pref != "auto" and topo.donor_plugin_name is None:
-            label = DAWPROJECT_TRIM_PLUGIN_LABELS.get(opts.pref, opts.pref)
+    if opts.gain_mode in CLIP_GAIN_DAWPROJECT_MODES and is_cubase_template_app(root):
+        warnings.append(
+            "Cubase/Nuendo template with Clip Gain mode: Cubase ignores DAWproject clip-gain lanes on import "
+            "(use Slot 1 VST3 Trim + Inverse Fader for cross-DAW gain staging)."
+        )
+    trim_mode_active = opts.gain_mode in (GAIN_MODE_TRIM_AND_FADER, GAIN_MODE_TRIM_UNITY)
+    if opts.insert_track_trim or (opts.apply_trim_gain and trim_mode_active):
+        if opts.pref == "auto" and opts.insert_track_trim and topo.donor_plugin_name is None:
             warnings.append(
-                f"Selected VST3 gain insert '{label}' not found in template; Slot 1 auto-insertion will be skipped."
+                "No VST3 Trim donor in template (VST2 excluded) \u2014 select TrackControl/Protility to synthesize or add a template donor."
             )
-        elif opts.insert_track_trim and topo.donor_plugin_name is None:
-            warnings.append(
-                "No VST3 Trim donor in template (VST2 excluded) \u2014 Slot 1 insert skipped."
-            )
-        elif opts.apply_trim_gain and not topo.has_calibrated_donor:
+        elif opts.apply_trim_gain and trim_mode_active and not topo.has_calibrated_donor:
             warnings.append(
                 "Template has no calibrated VST3 Trim donor; leaf tracks will stay at unity (0.0 dB) to protect balance."
             )
@@ -916,8 +1088,9 @@ def audit_dawproject_template(
     template_path: str | Path,
     *,
     trim_plugin: str = "auto",
+    gain_mode: str = GAIN_MODE_TRIM_AND_FADER,
     insert_track_trim: bool = True,
-    apply_trim_gain: bool = False,
+    apply_trim_gain: bool = True,
     track_sample_rates: tuple[int, ...] = (),
     track_channel_counts: tuple[int, ...] = (),
 ) -> DawprojectTemplateAudit:
@@ -929,6 +1102,7 @@ def audit_dawproject_template(
     if not path.is_file():
         return DawprojectTemplateAudit(path_str, is_valid=False, errors=(f"Template not found: {path_str}",))
     pref = normalize_dawproject_trim_plugin(trim_plugin)
+    mode = gain_mode if gain_mode in VALID_DAWPROJECT_GAIN_MODES else GAIN_MODE_TRIM_AND_FADER
     try:
         with zipfile.ZipFile(path, "r") as zf:
             names_lc = {m.replace("\\", "/").lower(): m for m in zf.namelist()}
@@ -956,6 +1130,7 @@ def audit_dawproject_template(
         topo,
         _AuditCheckOptions(
             pref=pref,
+            gain_mode=mode,
             insert_track_trim=insert_track_trim,
             apply_trim_gain=apply_trim_gain,
             tpl_sr=tpl_sr,
@@ -1174,14 +1349,14 @@ def _load_preview_leaf(
         if not np.all(np.isfinite(arr)):
             excluded[track.filename] = "Non-finite samples (NaN/Inf)"
             return None
-        return LeafAudioInput(arr, track.samplerate, 0.0, plan.fader_db, plan.baked_gain_db, plan.trim_gain_db)
+        return LeafAudioInput(arr, track.samplerate, plan.clip_gain_db, plan.fader_db, plan.baked_gain_db, plan.trim_gain_db)
     try:
         samples, sr = sf.read(plan.filepath, dtype="float64", always_2d=False)
         arr = np.asarray(samples, dtype=np.float64)
         if not np.all(np.isfinite(arr)):
             excluded[track.filename] = "Non-finite samples (NaN/Inf)"
             return None
-        return LeafAudioInput(arr, int(sr), 0.0, plan.fader_db, plan.baked_gain_db, plan.trim_gain_db)
+        return LeafAudioInput(arr, int(sr), plan.clip_gain_db, plan.fader_db, plan.baked_gain_db, plan.trim_gain_db)
     except Exception as exc:
         excluded[track.filename] = str(exc)
         return None
@@ -1253,7 +1428,7 @@ def _inject_virtual_preview_leaves(
             )
         )
         leaf_entries[vname.lower()] = (track, plan)
-        leaf_gains[vname] = (0.0, plan.fader_db, plan.baked_gain_db, plan.trim_gain_db)
+        leaf_gains[vname] = (plan.clip_gain_db, plan.fader_db, plan.baked_gain_db, plan.trim_gain_db)
 
     combined = MixerSession(
         sample_rate=mmap.mixer.sample_rate,
@@ -1267,11 +1442,18 @@ def calibrated_vst3_donor_bounds(
     donors: tuple[Vst3TrimDonor, ...],
     *,
     preferred_plugin_id: str = "auto",
+    allow_synthesize: bool = True,
 ) -> dict[str, tuple[float, float]]:
     """Return per-format (``Mono``/``Stereo``) calibrated VST3 trim gain bounds."""
     bounds: dict[str, tuple[float, float]] = {}
     for fmt in ("Mono", "Stereo"):
-        cd = select_vst3_trim_donor(donors, fmt, require_calibrated=True, preferred_plugin_id=preferred_plugin_id)
+        cd = resolve_vst3_trim_donor(
+            donors,
+            fmt,
+            require_calibrated=True,
+            preferred_plugin_id=preferred_plugin_id,
+            allow_synthesize=allow_synthesize,
+        )
         if cd is not None:
             bounds[fmt] = (cd.trim_info.min_db, cd.trim_info.max_db)
     return bounds
@@ -1286,7 +1468,7 @@ def preview_dawproject_signal_flow(
     gain_mode: str = GAIN_MODE_TRIM_AND_FADER,
     insert_track_trim: bool = True,
     trim_plugin: str = "auto",
-    apply_trim_gain: bool = False,
+    apply_trim_gain: bool = True,
     stage_bus_faders: bool = True,
     pan_law_db: float = -3.0,
     fader_ceiling_db: float = 6.0,
@@ -1326,12 +1508,15 @@ def preview_dawproject_signal_flow(
     limits = dawproject_host_limits(
         fader_ceiling_db, leaf_trim_min_db=lt_min, leaf_trim_max_db=lt_max,
     )
-    attenuate_only = gain_mode != GAIN_MODE_TRIM_UNITY
-    allow_convergence = (
-        apply_trim_gain
-        and has_calibrated_vst3_trim_donor(mmap.donors, preferred_plugin_id=pref)
-        and gain_mode == GAIN_MODE_TRIM_AND_FADER
-        and stage_bus_faders
+    attenuate_only = gain_mode not in (GAIN_MODE_TRIM_UNITY, GAIN_MODE_CLIP_UNITY)
+    allow_convergence = stage_bus_faders and (
+        gain_mode == GAIN_MODE_CLIP_AND_FADER
+        or (
+            apply_trim_gain
+            and insert_track_trim
+            and has_calibrated_vst3_trim_donor(mmap.donors, preferred_plugin_id=pref)
+            and gain_mode == GAIN_MODE_TRIM_AND_FADER
+        )
     )
     graph = build_signal_flow(
         mixer,

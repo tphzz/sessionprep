@@ -81,6 +81,8 @@ PARAM_CHOICE_LABELS: dict[str, dict[Any, str]] = {
     "dawproject_gain_mode": {
         "trim_and_fader": "Slot 1 Trim + Inverse Fader",
         "trim_unity": "Slot 1 Trim (Unity Faders)",
+        "clip_gain_and_fader": "Clip Gain + Inverse Fader (Bitwig / spec)",
+        "clip_gain_unity": "Clip Gain (Unity Faders, Bitwig / spec)",
         "fader_only": "Fader Only",
         "none": "None",
     },
@@ -1351,73 +1353,77 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
     "dawproject_gain_mode": ParamHelp(
         summary="Controls how Phase 2 normalization gain and inverse faders are written into DAWproject.",
         what_it_controls=(
-            "Determines how track gain staging is split between pre-insert Slot 1 VST3 Trim (when "
-            "experimental gain patching is enabled) and DAWproject channel faders."
+            "Determines how track gain staging is split between pre-insert Slot 1 VST3 Trim "
+            "(or DAWproject Clip Gain) and DAWproject channel faders."
         ),
         option_effects={
-            "trim_and_fader": "Stages +g pre-insert (when Apply Gain is enabled) and writes −g inverse channel faders to preserve rough-mix balance. Recommended default.",
-            "trim_unity": "Stages +g pre-insert (when Apply Gain is enabled) and keeps all channel faders at 0.0 dB unity.",
-            "fader_only": "Leaves Slot 1 Trim at 0.0 dB; writes inverse channel faders (−g) when exporting Phase 2 prepared audio via Use Processed, or 0.0 dB on unprocessed sources.",
+            "trim_and_fader": "Stages +g pre-insert via Slot 1 VST3 Trim and writes −g inverse channel faders to preserve rough-mix balance. Recommended cross-DAW default (verified in Cubase 16 & Bitwig 6).",
+            "trim_unity": "Stages +g pre-insert via Slot 1 VST3 Trim and keeps all channel faders at 0.0 dB unity.",
+            "clip_gain_and_fader": "Writes DAWproject Clip Gain (+g) with −g inverse channel faders. Verified in Bitwig Studio 6; Cubase 16 ignores DAWproject clip-gain lanes on import.",
+            "clip_gain_unity": "Writes DAWproject Clip Gain (+g) with 0.0 dB unity faders. Verified in Bitwig Studio 6; Cubase 16 ignores DAWproject clip-gain lanes on import.",
+            "fader_only": "Leaves Slot 1 Trim and Clip Gain at 0.0 dB; writes inverse channel faders (−g) when exporting Phase 2 prepared audio via Use Processed, or 0.0 dB on unprocessed sources.",
             "none": "Transfers tracks at unity (0.0 dB) with no Phase 2 gain staging or inverse balance faders.",
         },
         when_to_adjust=(
-            "Keep Slot 1 Trim + Inverse Fader for balanced rough mixes with pre-insert gain staging.",
-            "When Use Processed is checked in Phase 3, pre-insert trim gain is suppressed automatically while inverse faders stay preserved — switch to None only if you want 0.0 dB unity faders.",
+            "Keep Slot 1 Trim + Inverse Fader for cross-DAW pre-insert gain staging with rough-mix balance intact (works in both Cubase 16 and Bitwig 6).",
+            "Choose Clip Gain + Inverse Fader (or Unity) only for hosts like Bitwig Studio 6 that import DAWproject clip-gain lanes.",
+            "When Use Processed is checked in Phase 3, pre-insert trim/clip gain is suppressed automatically while inverse faders stay preserved — switch to None only if you want 0.0 dB unity faders.",
         ),
         interactions=(
-            "Watch the live Signal Chain Preview below for the exact Slot 1 Trim, Track Fader, and Bus flow.",
-            "Pre-insert VST3 gain patching requires 'Apply Gain to Inserted VST3 Trim (Experimental)'; when off on unprocessed sources, both Slot 1 Trim and Track Fader stay at 0.0 dB.",
+            "Watch the live Signal Chain Preview below for the exact Clip Gain, Slot 1 Trim, Track Fader, and Bus flow.",
+            "Pre-insert VST3 gain patching uses 'Apply Gain to Inserted VST3 Trim' (enabled by default); when unchecked on unprocessed sources in trim modes, both Slot 1 Trim and Track Fader stay at 0.0 dB.",
         ),
         impact_scope="phase3",
     ),
     "dawproject_insert_track_trim": ParamHelp(
-        summary="Clones a verified Slot 1 VST3 trim plugin from your template onto every imported audio track.",
+        summary="Inserts a verified Slot 1 VST3 trim plugin onto every imported audio track.",
         what_it_controls=(
-            "Copies a supported VST3 trim plugin (DMG TrackControl or Process.Audio Protility) found in "
-            "your .dawproject template into Slot 1 of each created audio track, ready for immediate "
-            "pre-insert trim control."
+            "Places a supported VST3 trim plugin (DMG TrackControl or Process.Audio Protility) into "
+            "Slot 1 of each created audio track—cloning from your .dawproject template or synthesizing "
+            "a calibrated preset when an explicit plugin is selected."
         ),
         when_to_adjust=(
             "Keep enabled so every track starts with a calibrated Slot 1 trim insert ready to tweak.",
-            "Disable if you prefer clean insert racks with no auto-cloned VST3 plugins.",
+            "Disable if you prefer clean insert racks with no auto-inserted VST3 plugins (or when using Clip Gain modes).",
         ),
         interactions=(
             "Gain Insert Plugin (Slot 1) stays active whenever either this OR 'Apply Gain to Inserted VST3 Trim' is checked.",
-            "Inserts at unity (0.0 dB) unless Apply Gain is also enabled.",
+            "In Clip Gain, Fader Only, or None modes, enabled Slot 1 inserts stay safely at unity (0.0 dB).",
         ),
         impact_scope="phase3",
     ),
     "dawproject_trim_plugin": ParamHelp(
-        summary="Selects which supported VST3 trim donor plugin to clone from the .dawproject template into Slot 1.",
+        summary="Selects which supported VST3 trim plugin to insert into Slot 1 (template donor or auto-synthesized).",
         what_it_controls=(
-            "Chooses the preferred VST3 trim plugin when cloning Slot 1 trim inserts on audio tracks "
-            "or calibrated submix busses. DAWproject clones plugin state directly from your template — "
-            "if an explicit plugin is absent from the template, cloning warns and safely skips."
+            "Chooses the preferred VST3 trim plugin for Slot 1 on audio tracks and calibrated submix "
+            "busses. Auto uses the template's donor only (never injecting an uninstalled plugin); "
+            "explicit TrackControl or Protility clones from the template when present or automatically "
+            "synthesizes a calibrated VST3 .vstpreset on zero-donor templates."
         ),
         option_effects={
-            "auto": "Automatically picks the most-used supported trim donor already present in the .dawproject template.",
-            "trackcontrol": "Clone only DMG Audio TrackControl VST3 from the template (warns and skips if absent).",
-            "protility": "Clone only Process.Audio Protility VST3 from the template (warns and skips if absent).",
+            "auto": "Automatically picks the most-used supported trim donor already present in the .dawproject template (donor-only; skips cleanly if none exists).",
+            "trackcontrol": "Use DMG Audio TrackControl VST3 (clones from template if present, or synthesizes a calibrated VST3 preset automatically).",
+            "protility": "Use Process.Audio Protility VST3 (clones from template if present, or synthesizes a calibrated VST3 preset automatically).",
         },
         when_to_adjust=(
-            "Keep Auto so any template with TrackControl or Protility works out of the box.",
-            "Choose a specific plugin if your template carries both and you want deterministic Slot 1 selection.",
+            "Keep Auto when your template already carries your preferred trim donor.",
+            "Choose TrackControl or Protility explicitly to enable zero-donor synthesis on templates that do not contain a trim plugin yet.",
         ),
         interactions=(
-            "Automatically disabled only when BOTH 'Insert VST3 Trim on Audio Tracks' and 'Apply Gain to Inserted VST3 Trim' are unchecked.",
+            "Automatically disabled only when BOTH 'Insert VST3 Trim on Audio Tracks (Slot 1)' and 'Apply Gain to Inserted VST3 Trim' are unchecked.",
         ),
         impact_scope="phase3",
     ),
     "dawproject_apply_trim_gain": ParamHelp(
-        summary="Patches the computed dB gain directly into cloned VST3 .vstpreset state (experimental).",
+        summary="Patches the computed dB gain directly into inserted VST3 .vstpreset state.",
         what_it_controls=(
-            "When enabled, SessionPrep writes the exact gain value directly into the cloned TrackControl "
-            "or Protility .vstpreset binary state for tracks and calibrated busses. When off, cloned "
-            "plugins are inserted safely at unity (0.0 dB)."
+            "When enabled (default), SessionPrep writes the exact calibrated gain value directly into "
+            "TrackControl or Protility VST3 .vstpreset binary state for tracks and staged busses "
+            "(verified in Cubase 16 & Bitwig 6). Uncheck to insert plugins safely at unity (0.0 dB)."
         ),
         when_to_adjust=(
-            "Keep off until you have verified TrackControl/Protility .vstpreset recall in your target DAW.",
-            "Enable once verified to get full automatic pre-insert VST3 gain staging on tracks and busses.",
+            "Keep enabled for full automatic pre-insert VST3 gain staging on tracks and busses.",
+            "Uncheck if you want Slot 1 TrackControl/Protility plugins inserted at unity (0.0 dB) for manual dialing.",
         ),
         interactions=(
             "Also enables Gain Insert Plugin (Slot 1) even when track-level insertion is unchecked, for calibrated bus Slot 1 auto-insertion.",
@@ -1570,21 +1576,21 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         impact_scope="phase3",
     ),
     "dawproject_strip_detection_ref": ParamHelp(
-        summary="Selects whether Strip Threshold compares against raw source audio or post-Slot 1 Trim audio.",
+        summary="Selects whether Strip Threshold compares against raw source audio or post-Trim / Clip Gain audio.",
         what_it_controls=(
-            "Determines whether the track's calibrated Slot 1 VST3 Trim offset is applied before comparing "
-            "peaks against Strip Threshold. When Apply Gain to Inserted VST3 Trim is off (unity mode), "
-            "post-trim gain is 0.0 dB so both modes match."
+            "Determines whether the track's pre-insert gain (calibrated Slot 1 VST3 Trim or DAWproject "
+            "Clip Gain) is applied before comparing peaks against Strip Threshold. When no pre-insert "
+            "gain is active (unity mode), post-gain is 0.0 dB so both options match."
         ),
         option_effects={
             "raw": "Evaluate peaks on the unmodified source audio (or prepared file if Use Processed is checked). Recommended predictable default.",
-            "post_gain": "Shift the effective detection level by the track's effective Slot 1 VST3 Trim gain before comparing against Strip Threshold.",
+            "post_gain": "Shift the effective detection level by the track's effective Slot 1 VST3 Trim or Clip Gain before comparing against Strip Threshold.",
         },
         when_to_adjust=(
-            "Keep Raw source audio for predictable threshold behavior independent of trim gain changes.",
+            "Keep Raw source audio for predictable threshold behavior independent of trim or clip-gain changes.",
         ),
         interactions=(
-            "Only differs from Raw when Apply Gain to Inserted VST3 Trim is enabled with a calibrated VST3 donor.",
+            "Differs from Raw when Apply Gain to Inserted VST3 Trim is enabled with a calibrated/synthesized VST3 plugin or when a Clip Gain mode is active.",
         ),
         impact_scope="phase3",
     ),

@@ -95,6 +95,28 @@ def test_compute_dawproject_signal_chain_across_modes_and_checkboxes():
     assert ("Slot 1 Trim (off)", False) in off
     assert ("Track Fader (0 dB)", False) in off
 
+    clip_fader = compute_dawproject_signal_chain(
+        gain_mode="clip_gain_and_fader",
+        insert_track_trim=True,
+        trim_plugin="auto",
+        apply_trim_gain=True,
+        stage_bus_faders=True,
+        pan_law_db=-3.0,
+    )
+    assert clip_fader[:3] == [("Source WAV", True), ("Clip Gain (+g)", True), ("Slot 1 Auto (0 dB)", True)]
+    assert ("Track Fader (\u2212g)", True) in clip_fader
+
+    clip_unity_off = compute_dawproject_signal_chain(
+        gain_mode="clip_gain_unity",
+        insert_track_trim=False,
+        trim_plugin="auto",
+        apply_trim_gain=True,
+        stage_bus_faders=True,
+        pan_law_db=-3.0,
+    )
+    assert clip_unity_off[:3] == [("Source WAV", True), ("Clip Gain (+g)", True), ("Slot 1 Trim (off)", False)]
+    assert ("Track Fader (0 dB)", False) in clip_unity_off
+
 
 def test_signal_chain_preview_escapes_html_in_unknown_plugin_labels(qapp):
     preview = SignalChainPreviewWidget()
@@ -151,16 +173,22 @@ def test_signal_chain_previews_update_live_in_protools_and_dawproject_pages(qapp
         assert ("Clip Gain (+g)", True) in pt_preview.stages
         assert ("Bus Slot A (Auto)", True) in pt_preview.stages
 
-        # DAWproject live preview updates on apply_trim_gain + insert_track_trim + trim_plugin
+        # DAWproject live preview defaults to graduated active (+g / −g) and updates on mode/plugin changes
         dp_preview = pages["daw_processors.dawproject"]._signal_chain_preview
         assert isinstance(dp_preview, SignalChainPreviewWidget)
         dp_fields = dict(widgets_dict["daw_processors.dawproject"])
         dp_apply = dp_fields["dawproject_apply_trim_gain"]
         dp_trim = dp_fields["dawproject_trim_plugin"]
-        assert isinstance(dp_apply, QCheckBox) and isinstance(dp_trim, QComboBox)
+        dp_mode = dp_fields["dawproject_gain_mode"]
+        assert isinstance(dp_apply, QCheckBox) and isinstance(dp_trim, QComboBox) and isinstance(dp_mode, QComboBox)
+        assert dp_apply.isChecked() is True
+        assert ("Slot 1 Auto (+g)", True) in dp_preview.stages
+        assert ("Track Fader (\u2212g)", True) in dp_preview.stages
         dp_trim.setCurrentIndex(dp_trim.findData("trackcontrol"))
-        dp_apply.setChecked(True)
         assert ("Slot 1 TrackControl (+g)", True) in dp_preview.stages
+        dp_mode.setCurrentIndex(dp_mode.findData("clip_gain_and_fader"))
+        assert ("Clip Gain (+g)", True) in dp_preview.stages
+        assert ("Slot 1 TrackControl (0 dB)", True) in dp_preview.stages
     finally:
         dispose_window(tree)
         dispose_window(stack)

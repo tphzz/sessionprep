@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+import json
 import math
 import struct
 from typing import Any
@@ -27,9 +28,11 @@ from ..signal_flow.trim_codecs import (
     TRIM_PLUGIN_TIE_ORDER,
     decode_trackcontrol_dgct_zip,
     extract_trackcontrol_state,
+    norm_zero,
     patch_protility_vc2_xml,
     patch_trackcontrol_dgct_zip,
     read_protility_vc2_state,
+    trackcontrol_db_to_norm,
 )
 
 _VST3_MAGIC = b"VST3"
@@ -415,14 +418,161 @@ def inspect_vst3_slot1_trim(
     )
 
 
+_TRACKCONTROL_VST3_CLASS_ID = "56534544475443547261636B436F6E74"
+_PROTILITY_VST3_CLASS_ID = "ABCDEF019182FAEB5072417550725479"
+_JUCE_PRIVATE_DATA_TRAILER = (b"\x00" * 17) + b"JUCEPrivateData"
+_PROTILITY_VST3_XML_TEMPLATE = (
+    '<?xml version="1.0" encoding="UTF-8"?> '
+    '<Protility USER_PRESET="0" PRESET_MODIFIED="{modified}" version="1">'
+    '<HIDDEN><PARAM id="BALANCE_LAW" value="0"/><PARAM id="PAN_LAW" value="1"/></HIDDEN>'
+    '<Protility>'
+    '<PARAM id="BASS_MONO_ENABLED" value="0.0"/><PARAM id="BASS_MONO_FREQ" value="10.0"/>'
+    '<PARAM id="DUAL_PAN_L" value="-100.0"/><PARAM id="DUAL_PAN_R" value="100.0"/>'
+    '<PARAM id="GAIN" value="{gain}"/><PARAM id="GAIN_L" value="0.0"/>'
+    '<PARAM id="GAIN_MODE" value="0.0"/><PARAM id="GAIN_R" value="0.0"/>'
+    '<PARAM id="HP_ENABLED" value="0.0"/><PARAM id="HP_FREQ" value="10.0"/>'
+    '<PARAM id="HP_SLOPE" value="1.0"/><PARAM id="MID_GAIN" value="100.0"/>'
+    '<PARAM id="MONO_MODE" value="0.0"/><PARAM id="PAN" value="0.0"/>'
+    '<PARAM id="PAN_MODE" value="0.0"/><PARAM id="PHASE_INVERT_L" value="0.0"/>'
+    '<PARAM id="PHASE_INVERT_LINK" value="1.0"/><PARAM id="PHASE_INVERT_R" value="0.0"/>'
+    '<PARAM id="PHASE_SHIFT" value="10.0"/><PARAM id="PHASE_SHIFT_ENABLED" value="0.0"/>'
+    '<PARAM id="SIDE_GAIN" value="100.0"/><PARAM id="STEREO_MODE" value="0.0"/>'
+    '<PARAM id="TIMING_ENABLED" value="0.0"/><PARAM id="TIMING_LINK" value="1.0"/>'
+    '<PARAM id="TIMING_MS_L" value="0.0"/><PARAM id="TIMING_MS_R" value="0.0"/>'
+    '<PARAM id="TIMING_SAMPLES_L" value="0.0"/><PARAM id="TIMING_SAMPLES_R" value="0.0"/>'
+    '<PARAM id="TIMING_TYPE" value="0.0"/><PARAM id="TRIM" value="100.0"/>'
+    '<PARAM id="WIDTH" value="100.0"/><PARAM id="WIDTH_ENABLED" value="1.0"/>'
+    '<PARAM id="WIDTH_MODE" value="0.0"/>'
+    '</Protility>'
+    '<NOT_IN_PRESETS><PARAM id="BYPASS" value="0.0"/></NOT_IN_PRESETS>'
+    '<NOT_IN_PRESETS_HIDDEN><PARAM id="MID_SIDE_MODE" value="0"/></NOT_IN_PRESETS_HIDDEN>'
+    '</Protility>'
+)
+
+
+def synthesize_trackcontrol_vstpreset(gain_db: float = 0.0) -> bytes:
+    """Synthesize a cross-DAW verified DMG Audio TrackControl VST3 ``.vstpreset`` blob."""
+    if isinstance(gain_db, bool) or not math.isfinite(float(gain_db)):
+        raise ValueError(f"Non-finite TrackControl gain: {gain_db!r}")
+    clamped = max(TRACKCONTROL_MIN_DB, min(TRACKCONTROL_MAX_DB, float(gain_db)))
+    params: Any = "default" if abs(clamped) < 1e-9 else {"kOpGain": round(trackcontrol_db_to_norm(clamped), 10)}
+    obj = {
+        "presets": [{"parameters": params, "name": "-"}],
+        "ab": [{"parameters": params}],
+        "settings": {
+            "uimode": 0,
+            "zoomState": 0,
+            "freeWidth": 559,
+            "freeHeight": 480,
+            "grZoomed": False,
+            "currentAB": 0,
+            "lastAB": 1,
+        },
+        "v102": True,
+    }
+    comp = b"ZIP " + zlib.compress(json.dumps(obj, indent="\t", allow_nan=False).encode() + b"\x00")
+    preset = VstPresetData(
+        version=1,
+        class_id=_TRACKCONTROL_VST3_CLASS_ID,
+        chunks=(VstPresetChunk(b"Comp", comp), VstPresetChunk(b"Cont", b"")),
+    )
+    return build_vstpreset(preset)
+
+
+def synthesize_protility_vstpreset(gain_db: float = 0.0) -> bytes:
+    """Synthesize a cross-DAW verified Process.Audio Protility VST3 ``.vstpreset`` blob."""
+    if isinstance(gain_db, bool) or not math.isfinite(float(gain_db)):
+        raise ValueError(f"Non-finite Protility gain: {gain_db!r}")
+    clamped = norm_zero(round(max(PROTILITY_MIN_DB, min(PROTILITY_MAX_DB, float(gain_db))), 1))
+    modified = "1" if abs(clamped) >= 1e-9 else "0"
+    xml_bytes = _PROTILITY_VST3_XML_TEMPLATE.format(modified=modified, gain=f"{clamped:.1f}").encode()
+    comp = b"VC2!" + struct.pack("<I", len(xml_bytes)) + xml_bytes + _JUCE_PRIVATE_DATA_TRAILER
+    preset = VstPresetData(
+        version=1,
+        class_id=_PROTILITY_VST3_CLASS_ID,
+        chunks=(VstPresetChunk(b"Comp", comp), VstPresetChunk(b"Cont", b"")),
+    )
+    return build_vstpreset(preset)
+
+
+def synthesize_vst3_trim_donor(plugin_id: str, track_format: str = "Stereo") -> Vst3TrimDonor | None:
+    """Create a synthetic calibrated VST3 Trim donor for explicit ``trackcontrol`` or ``protility`` choices."""
+    pid = (plugin_id or "").strip().lower()
+    spec = next((s for s in VST3_TRIM_SPECS if s.plugin_id == pid), None)
+    if spec is None or not spec.device_ids:
+        return None
+    if pid == "trackcontrol":
+        state_bytes = synthesize_trackcontrol_vstpreset(0.0)
+    elif pid == "protility":
+        state_bytes = synthesize_protility_vstpreset(0.0)
+    else:
+        return None
+    trim_info = TrimPluginInfo(
+        plugin_id=spec.plugin_id,
+        plugin_name=spec.display_name,
+        gain_db=0.0,
+        min_db=spec.min_db,
+        max_db=spec.max_db,
+        is_active=True,
+        is_bypassed=False,
+        is_clean_donor=True,
+        precision_decimals=1,
+    )
+    return Vst3TrimDonor(
+        plugin_id=spec.plugin_id,
+        plugin_name=spec.display_name,
+        device_id=spec.device_ids[0],
+        device_vendor="",
+        plugin_version="",
+        device_role="audioFX",
+        track_format=track_format,
+        state_path="",
+        state_bytes=state_bytes,
+        trim_info=trim_info,
+        source_channel_id="",
+        source_index=-1,
+        device_name=spec.display_name,
+        is_calibrated=True,
+        has_valid_state=True,
+    )
+
+
+def resolve_vst3_trim_donor(
+    donors: Iterable[Vst3TrimDonor],
+    track_format: str,
+    *,
+    require_calibrated: bool = False,
+    preferred_plugin_id: str = "auto",
+    allow_synthesize: bool = True,
+) -> Vst3TrimDonor | None:
+    """Select a template VST3 donor, falling back to verified synthesis only for explicit plugin choices."""
+    chosen = select_vst3_trim_donor(
+        donors,
+        track_format,
+        require_calibrated=require_calibrated,
+        preferred_plugin_id=preferred_plugin_id,
+    )
+    if chosen is not None or not allow_synthesize:
+        return chosen
+    pref = (preferred_plugin_id or "auto").strip().lower()
+    if pref == "auto":
+        return None
+    return synthesize_vst3_trim_donor(pref, track_format)
+
+
 def has_calibrated_vst3_trim_donor(
     donors: Iterable[Vst3TrimDonor],
     *,
     preferred_plugin_id: str = "auto",
+    allow_synthesize: bool = True,
 ) -> bool:
-    """Return True when at least one verified clean, calibrated VST3 Trim donor exists."""
-    return select_vst3_trim_donor(
-        donors, "Stereo", require_calibrated=True, preferred_plugin_id=preferred_plugin_id,
+    """Return True when a verified clean, calibrated VST3 Trim donor (or explicit synth) is available."""
+    return resolve_vst3_trim_donor(
+        donors,
+        "Stereo",
+        require_calibrated=True,
+        preferred_plugin_id=preferred_plugin_id,
+        allow_synthesize=allow_synthesize,
     ) is not None
 
 

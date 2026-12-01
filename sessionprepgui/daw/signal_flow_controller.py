@@ -141,7 +141,7 @@ class SignalFlowWorker(QThread):
                 gain_mode=str(self._options.get("gain_mode", GAIN_MODE_TRIM_AND_FADER)),
                 insert_track_trim=bool(self._options.get("insert_track_trim", True)),
                 trim_plugin=str(self._options.get("trim_plugin", "auto") or "auto"),
-                apply_trim_gain=bool(self._options.get("apply_trim_gain", False)),
+                apply_trim_gain=bool(self._options.get("apply_trim_gain", True)),
                 stage_bus_faders=bool(self._options.get("stage_bus_faders", True)),
                 pan_law_db=float(self._options.get("pan_law_db", -3.0)),
                 fader_ceiling_db=float(self._options.get("fader_ceiling_db", 6.0)),
@@ -286,7 +286,7 @@ class SignalFlowController(QObject):
                 "gain_mode": GAIN_MODE_TRIM_AND_FADER,
                 "insert_track_trim": True,
                 "trim_plugin": "auto",
-                "apply_trim_gain": False,
+                "apply_trim_gain": True,
                 "stage_bus_faders": True,
                 "pan_law_db": -3.0,
                 "remove_unused_buses": True,
@@ -301,13 +301,16 @@ class SignalFlowController(QObject):
         topo = self._current_topology
         has_cal = bool(isinstance(topo, DawProjectTopologySummary) and topo.has_calibrated_donor)
         eff_apply = (
-            bool(opts.get("apply_trim_gain", False))
-            and bool(opts.get("insert_track_trim", True))
-            and has_cal
+            bool(opts.get("apply_trim_gain", True)) and has_cal
             if mode == "dawproject"
             else False
         )
-        self._panel.set_daw_context(mode, fader_ceiling_db=ceil, apply_trim_gain=eff_apply)
+        self._panel.set_daw_context(
+            mode,
+            fader_ceiling_db=ceil,
+            apply_trim_gain=eff_apply,
+            gain_mode=str(opts.get("gain_mode", "")),
+        )
         return opts
 
     def _active_template_path(self) -> Path | None:
