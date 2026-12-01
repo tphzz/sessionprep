@@ -266,6 +266,19 @@ class _ViewControlRow(QWidget):
         self.more_menu.addAction(action)
 
 
+class _TransportBar(QWidget):
+    """Transport bar whose minimum width reflects its most compact tier."""
+
+    def __init__(self, panel: WaveformPanel, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._panel = panel
+
+    def minimumSizeHint(self) -> QSize:
+        hint = super().minimumSizeHint()
+        min_w = self._panel._transport_min_width()
+        return QSize(min_w if min_w > 0 else hint.width(), hint.height())
+
+
 class WaveformPanel(QWidget):
     """Composite widget: preview header + WaveformWidget + transport bar.
 
@@ -372,6 +385,7 @@ class WaveformPanel(QWidget):
             else:
                 t_lay.addWidget(widget)
             self._extra_transport_widgets.append(widget)
+            self._transport.updateGeometry()
             self._update_transport_compact()
 
     def set_header_control_wanted(self, control: QWidget, wanted: bool) -> None:
@@ -791,7 +805,7 @@ class WaveformPanel(QWidget):
     _COMPACT_HYSTERESIS = 8
 
     def _build_transport(self) -> QWidget:
-        transport = QWidget()
+        transport = _TransportBar(self)
         transport.setObjectName("wfTransport")
         transport.installEventFilter(self)
         self._transport = transport
@@ -846,6 +860,33 @@ class WaveformPanel(QWidget):
         layout.addStretch()
 
         return transport
+
+    def _transport_min_width(self) -> int:
+        """Minimum width at the most compact tier (icon-only Play/Stop, Tier 2 extras)."""
+        layout = self._transport.layout() if hasattr(self, "_transport") else None
+        if layout is None or not hasattr(self, "time_label"):
+            return 0
+        margins = layout.contentsMargins()
+        extra_w = sum(
+            w.minimumSizeHint().width()
+            for w in getattr(self, "_extra_transport_widgets", ())
+            if not w.isHidden()
+        )
+        visible_widgets = 0
+        for i in range(layout.count()):
+            item = layout.itemAt(i)
+            widget = item.widget() if item is not None else None
+            if widget is not None and not widget.isHidden():
+                visible_widgets += 1
+        return (
+            margins.left()
+            + margins.right()
+            + layout.spacing() * max(0, visible_widgets - 1)
+            + self._ICON_ONLY_WIDTH * 2
+            + self._COMBO_MIN_WIDTH
+            + extra_w
+            + self.time_label.minimumSizeHint().width()
+        )
 
     def _transport_needed_width(self, *, icon_only: bool, extra_tier: int) -> int:
         """Compute stable transport width for a compaction tier from live hints."""

@@ -30,7 +30,7 @@ def default_aax_cache_dirs() -> tuple[Path, ...]:
     """Return default Pro Tools ``AAXPlugInCache`` directories on Windows/macOS, else ``()``."""
     sys_name = platform.system()
     if sys_name == "Windows":
-        dirs = [Path(r"C:\Users\Public\Pro Tools\AAXPlugInCache")]
+        dirs = [Path("C:/Users/Public/Pro Tools/AAXPlugInCache")]
         appdata = os.environ.get("APPDATA", "").strip()
         if appdata:
             dirs.append(Path(appdata) / "Avid" / "Pro Tools")
@@ -47,7 +47,7 @@ def default_aax_plugin_dirs() -> tuple[Path, ...]:
     """Return default Pro Tools ``.aaxplugin`` installation directories on Windows/macOS."""
     sys_name = platform.system()
     if sys_name == "Windows":
-        return (Path(r"C:\Program Files\Common Files\Avid\Audio\Plug-Ins"),)
+        return (Path("C:/Program Files/Common Files/Avid/Audio/Plug-Ins"),)
     if sys_name == "Darwin":
         return (Path("/Library/Application Support/Avid/Audio/Plug-Ins"),)
     return ()
