@@ -16,6 +16,7 @@ import secrets
 import shutil
 import stat
 import struct
+import sys
 import tempfile
 import time
 
@@ -308,7 +309,7 @@ _WIN_FILETIME_EPOCH_DIFF = 116444736000000000  # 100ns intervals between 1601-01
 def get_volume_info(path: str | Path) -> tuple[int, str]:
     """Return ``(volume_serial_u32, volume_label)`` for *path* (Windows API with safe fallback)."""
     resolved = Path(path).resolve()
-    if os.name == "nt":
+    if sys.platform == "win32":
         try:
             root = str(resolved.anchor or resolved)
             vol_buf = ctypes.create_unicode_buffer(261)
