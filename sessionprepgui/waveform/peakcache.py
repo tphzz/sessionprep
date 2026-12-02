@@ -28,11 +28,16 @@ Binary ``.peaks`` format
 from __future__ import annotations
 
 import hashlib
+import math
 import os
 import struct
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from sessionpreplib.topology import TopologyEntry
 
 # Samples-per-bin for each mip level (ascending = coarser)
 MIP_BINS = (256, 1024, 4096, 16384)
@@ -349,3 +354,98 @@ def peaks_path_for(peaks_dir: str, filepath: str) -> str:
     digest = hashlib.sha256(os.fsencode(os.path.normcase(identity))).hexdigest()
     # Older stem-only entries can refer to another file with the same mtime.
     return os.path.join(peaks_dir, "by-source", f"{digest}.peaks")
+
+
+def _collect_single_target_routes(
+    entry: TopologyEntry,
+    source_peaks: dict[str, PeakData],
+) -> tuple[dict[int, tuple[PeakData, int, float]], list[PeakData]] | None:
+    """Map each output channel to a single ``(PeakData, src_ch, gain)`` route if exact."""
+    out_ch = entry.output_channels
+    if out_ch <= 0 or not entry.sources:
+        return None
+
+    used: list[PeakData] = []
+    seen_names: set[str] = set()
+    target_map: dict[int, tuple[PeakData, int, float]] = {}
+    ref_sr: int | None = None
+    ref_spbs: tuple[int, ...] | None = None
+
+    for src in entry.sources:
+        peaks = source_peaks.get(src.input_filename)
+        if peaks is None or not peaks.levels:
+            return None
+        spbs = tuple(lvl.samples_per_bin for lvl in peaks.levels)
+        if any(spb <= 0 for spb in spbs):
+            return None
+        if ref_sr is None:
+            ref_sr, ref_spbs = peaks.samplerate, spbs
+        elif peaks.samplerate != ref_sr or spbs != ref_spbs:
+            return None
+        if src.input_filename not in seen_names:
+            seen_names.add(src.input_filename)
+            used.append(peaks)
+        for route in src.routes:
+            gain = float(route.gain)
+            if not math.isfinite(gain):
+                return None
+            if not 0 <= route.source_channel < peaks.channels:
+                return None
+            if not 0 <= route.target_channel < out_ch:
+                return None
+            if route.target_channel in target_map:
+                return None  # Summed target channel cannot be derived from per-channel peaks.
+            target_map[route.target_channel] = (peaks, route.source_channel, gain)
+
+    return (target_map, used) if used else None
+
+
+def compose_entry_peaks(
+    entry: TopologyEntry,
+    source_peaks: dict[str, PeakData],
+) -> PeakData | None:
+    """Derive exact ``PeakData`` for a non-summing ``TopologyEntry`` from cached source peaks."""
+    collected = _collect_single_target_routes(entry, source_peaks)
+    if collected is None:
+        return None
+    target_map, used = collected
+    out_ch = entry.output_channels
+
+    if (
+        len(used) == 1
+        and out_ch == used[0].channels
+        and len(target_map) == out_ch
+        and all(target_map[c] == (used[0], c, 1.0) for c in range(out_ch))
+    ):
+        return used[0]
+
+    max_samples = max(p.total_samples for p in used)
+    ref_levels = used[0].levels
+    levels: list[MipLevel] = []
+    for lvl_idx, ref_lvl in enumerate(ref_levels):
+        spb = ref_lvl.samples_per_bin
+        n_bins = max(p.levels[lvl_idx].data.shape[0] for p in used)
+        data = np.zeros((n_bins, out_ch, 2), dtype=np.float32)
+        for tgt_ch, (peaks, src_ch, gain) in target_map.items():
+            src_lvl = peaks.levels[lvl_idx].data[:, src_ch, :]
+            src_bins = src_lvl.shape[0]
+            if gain == 1.0:
+                data[:src_bins, tgt_ch, :] = src_lvl
+            elif gain >= 0.0:
+                data[:src_bins, tgt_ch, :] = src_lvl * np.float32(gain)
+            else:
+                g = np.float32(gain)
+                data[:src_bins, tgt_ch, 0] = src_lvl[:, 1] * g
+                data[:src_bins, tgt_ch, 1] = src_lvl[:, 0] * g
+            if peaks.total_samples < max_samples and peaks.total_samples % spb != 0 and src_bins > 0:
+                data[src_bins - 1, tgt_ch, 0] = min(data[src_bins - 1, tgt_ch, 0], np.float32(0.0))
+                data[src_bins - 1, tgt_ch, 1] = max(data[src_bins - 1, tgt_ch, 1], np.float32(0.0))
+        levels.append(MipLevel(samples_per_bin=spb, data=data))
+
+    return PeakData(
+        channels=out_ch,
+        samplerate=used[0].samplerate,
+        total_samples=max_samples,
+        source_mtime=0,
+        levels=levels,
+    )

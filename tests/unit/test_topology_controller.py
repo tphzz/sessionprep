@@ -269,3 +269,255 @@ def test_topology_controller_waveform_failed_clears_worker_and_loading(_font_app
         ctrl.page.deleteLater()
         shell.parent_widget.deleteLater()
         _font_app.processEvents()
+
+
+def test_compose_entry_peaks_matches_exact_routed_audio_and_rejects_summed():
+    from sessionprepgui.waveform.peakcache import build_peaks, compose_entry_peaks
+    from sessionpreplib.topology import (
+        ChannelRoute,
+        TopologyEntry,
+        TopologySource,
+        passthrough_routes,
+        resolve_entry_audio,
+        sum_to_mono,
+    )
+
+    rng = np.random.default_rng(7)
+    stereo = (rng.standard_normal((2000, 2)) * 0.25).astype(np.float64)
+    # All-positive partial-tail (1100 % 256 != 0) & exact-multiple (1024 % 256 == 0)
+    partial_tail = np.full(1100, 0.5, dtype=np.float64)
+    exact_mult = np.full(1024, 0.5, dtype=np.float64)
+    p_stereo = build_peaks(stereo, 48000)
+    p_partial = build_peaks(partial_tail, 48000)
+    p_exact = build_peaks(exact_mult, 48000)
+    peaks_map = {"stereo.wav": p_stereo, "partial.wav": p_partial, "exact.wav": p_exact}
+    audio_map = {
+        "stereo.wav": (stereo, 48000),
+        "partial.wav": (partial_tail, 48000),
+        "exact.wav": (exact_mult, 48000),
+    }
+
+    # 1:1 passthrough returns the cached PeakData directly
+    pass_entry = TopologyEntry("stereo.wav", 2, [TopologySource("stereo.wav", passthrough_routes(2))])
+    assert compose_entry_peaks(pass_entry, peaks_map) is p_stereo
+
+    # Merge + polarity flip + partial-tail zero-clamp + exact-multiple non-clamp
+    routed_entry = TopologyEntry(
+        "merged.wav",
+        3,
+        [
+            TopologySource("stereo.wav", [ChannelRoute(1, 0, gain=-0.5)]),
+            TopologySource("partial.wav", [ChannelRoute(0, 1, gain=1.0)]),
+            TopologySource("exact.wav", [ChannelRoute(0, 2, gain=1.0)]),
+        ],
+    )
+    composed = compose_entry_peaks(routed_entry, peaks_map)
+    expected = build_peaks(resolve_entry_audio(routed_entry, audio_map), 48000)
+    assert composed is not None
+    assert (composed.channels, composed.total_samples, composed.samplerate) == (
+        expected.channels, expected.total_samples, expected.samplerate,
+    )
+    for got_lvl, exp_lvl in zip(composed.levels, expected.levels):
+        assert got_lvl.samples_per_bin == exp_lvl.samples_per_bin
+        np.testing.assert_allclose(got_lvl.data, exp_lvl.data, atol=1e-6)
+    # Partial tail bin [1024:1100) padded with 0.0 clamps min to 0.0; exact bin [768:1024) stays 0.5
+    assert float(composed.levels[0].data[4, 1, 0]) == 0.0
+    assert float(composed.levels[0].data[3, 2, 0]) == 0.5
+
+    # Rejects summed target, SR mismatch, mip mismatch, out-of-range route, and non-finite gain
+    assert compose_entry_peaks(TopologyEntry("s.wav", 1, [TopologySource("stereo.wav", sum_to_mono(2))]), peaks_map) is None
+    sr_peaks = {"a.wav": p_stereo, "b.wav": build_peaks(partial_tail, 44100)}
+    assert compose_entry_peaks(
+        TopologyEntry("m.wav", 2, [TopologySource("a.wav", [ChannelRoute(0, 0)]), TopologySource("b.wav", [ChannelRoute(0, 1)])]),
+        sr_peaks,
+    ) is None
+    mip_peaks = {"a.wav": p_stereo, "b.wav": build_peaks(np.full(512, 0.2), 48000)}
+    assert compose_entry_peaks(
+        TopologyEntry("m.wav", 2, [TopologySource("a.wav", [ChannelRoute(0, 0)]), TopologySource("b.wav", [ChannelRoute(0, 1)])]),
+        mip_peaks,
+    ) is None
+    assert compose_entry_peaks(TopologyEntry("o.wav", 1, [TopologySource("stereo.wav", [ChannelRoute(5, 0)])]), peaks_map) is None
+    assert compose_entry_peaks(TopologyEntry("g.wav", 1, [TopologySource("stereo.wav", [ChannelRoute(0, 0, gain=float("nan"))])]), peaks_map) is None
+
+
+def test_phase1_output_waveform_uses_instant_peak_preview_and_skips_stft_in_waveform_mode(_font_app, tmp_path):
+    from sessionprepgui.waveform.peakcache import build_peaks, peak_source_key
+    from sessionpreplib.topology import ChannelRoute, TopologyEntry, TopologyMapping, TopologySource
+
+    sr = 48000
+    t = np.linspace(0, 0.2, int(sr * 0.2), endpoint=False)
+    stereo = np.column_stack([np.sin(2 * np.pi * 220 * t), np.cos(2 * np.pi * 440 * t)])
+    wav = tmp_path / "drums.wav"
+    sf.write(wav, stereo, sr)
+    track = load_track(str(wav))
+    track.filename = "drums.wav"
+    track.audio_data = None
+
+    state = WorkspaceState(config=build_defaults())
+    state.source_dir = str(tmp_path)
+    state.topo_source_tracks = [track]
+    state.session = SessionContext(tracks=[track], config={})
+    state.peak_cache[peak_source_key(str(wav))] = build_peaks(stereo, sr)
+    state.topo_topology = TopologyMapping(entries=[
+        TopologyEntry("drums.wav", 2, [TopologySource("drums.wav", [ChannelRoute(0, 0), ChannelRoute(1, 1)])]),
+        TopologyEntry("drums_R.wav", 1, [TopologySource("drums.wav", [ChannelRoute(1, 0)])]),
+    ])
+
+    shell = _StubShell()
+    ctrl = TopologyController(state, shell, _StubPlayback())
+    try:
+        for out_name, expected_ch in (("drums.wav", 2), ("drums_R.wav", 1)):
+            ctrl.load_output_waveform(out_name)
+            wf = ctrl.page.wf_panel.waveform
+            # Instant preview is visible immediately before background decode completes
+            assert not wf.is_loading
+            assert wf._num_channels == expected_ch
+            assert wf._wf_renderer._peak_data is not None
+
+            for worker_attr in ("resolve_worker", "wf_worker"):
+                worker = getattr(ctrl, worker_attr)
+                if worker is not None:
+                    assert worker.wait(5000)
+                for _ in range(10):
+                    _font_app.processEvents()
+
+            # In waveform mode, STFT spectrogram is skipped and peaks remain attached
+            assert wf._spec_renderer._spec_db is None
+            assert wf._wf_renderer._peak_data is not None
+            assert ctrl.page.wf_panel.play_btn.isEnabled()
+
+        # Switching to spectrogram mode computes STFT lazily on demand
+        ctrl.page.wf_panel.spec_action.trigger()
+        for _ in range(5):
+            _font_app.processEvents()
+        if ctrl.wf_worker is not None:
+            assert ctrl.wf_worker.wait(5000)
+            for _ in range(10):
+                _font_app.processEvents()
+        assert ctrl.page.wf_panel.waveform._spec_renderer._spec_db is not None
+    finally:
+        ctrl.dispose()
+        ctrl.page.deleteLater()
+        shell.parent_widget.deleteLater()
+        _font_app.processEvents()
+
+
+def test_resolve_entry_audio_passthrough_returns_independent_float64_copy_and_dedupes_reads(tmp_path, monkeypatch):
+    from sessionprepgui.analysis.worker import TopoAudioResolveWorker
+    from sessionpreplib.topology import ChannelRoute, TopologyEntry, TopologySource, passthrough_routes, resolve_entry_audio
+
+    src_arr = np.array([[0.25, -0.5], [0.5, -0.25]], dtype=np.float32)
+    entry = TopologyEntry("out.wav", 2, [TopologySource("in.wav", passthrough_routes(2))])
+    resolved = resolve_entry_audio(entry, {"in.wav": (src_arr, 48000)})
+    assert resolved.dtype == np.float64 and resolved.flags.c_contiguous
+    np.testing.assert_allclose(resolved, src_arr.astype(np.float64))
+    resolved[0, 0] = 0.99
+    assert float(src_arr[0, 0]) == 0.25
+
+    wav = tmp_path / "dup.wav"
+    sf.write(wav, src_arr, 48000)
+    read_calls = 0
+    orig_read = sf.read
+
+    def counting_read(*args, **kwargs):
+        nonlocal read_calls
+        read_calls += 1
+        return orig_read(*args, **kwargs)
+
+    monkeypatch.setattr(sf, "read", counting_read)
+    dup_entry = TopologyEntry(
+        "dup_out.wav",
+        2,
+        [
+            TopologySource("dup.wav", [ChannelRoute(0, 0)]),
+            TopologySource("dup.wav", [ChannelRoute(1, 1)]),
+        ],
+    )
+    worker = TopoAudioResolveWorker(dup_entry, str(tmp_path))
+    worker.run()
+    assert read_calls == 1
+
+    # Mono (N, 1) passthrough squeezes to C-contiguous 1-D float64
+    mono_2d = np.array([[0.1], [-0.2], [0.3]], dtype=np.float32)
+    mono_res = resolve_entry_audio(
+        TopologyEntry("m.wav", 1, [TopologySource("m.wav", passthrough_routes(1))]),
+        {"m.wav": (mono_2d, 48000)},
+    )
+    assert mono_res.ndim == 1 and mono_res.dtype == np.float64 and mono_res.flags.c_contiguous
+    assert resolve_entry_audio(TopologyEntry("empty.wav", 2, []), {}).shape == (0, 2)
+
+
+def test_phase1_preview_guards_stale_cache_spectrogram_race_topology_edit_and_async_peaks(_font_app, tmp_path):
+    from sessionprepgui.waveform.peakcache import build_peaks, peak_source_key
+    from sessionpreplib.topology import ChannelRoute, TopologyEntry, TopologyMapping, TopologySource
+
+    sr = 48000
+    a_sig = np.full((2048, 2), 0.25, dtype=np.float64)
+    b_sig = np.full((2048, 2), 0.5, dtype=np.float64)
+    wav_a, wav_b = tmp_path / "a.wav", tmp_path / "b.wav"
+    sf.write(wav_a, a_sig, sr)
+    sf.write(wav_b, b_sig, sr)
+    t_a, t_b = load_track(str(wav_a)), load_track(str(wav_b))
+    t_a.filename, t_b.filename = "a.wav", "b.wav"
+    t_a.audio_data = t_b.audio_data = None
+    key_a, key_b = peak_source_key(str(wav_a)), peak_source_key(str(wav_b))
+
+    state = WorkspaceState(config=build_defaults())
+    state.source_dir = str(tmp_path)
+    state.topo_source_tracks = [t_a, t_b]
+    state.session = SessionContext(tracks=[t_a, t_b], config={})
+    state.peak_cache[key_a] = build_peaks(a_sig, sr)
+    state.topo_topology = TopologyMapping(entries=[
+        TopologyEntry("a.wav", 2, [TopologySource("a.wav", [ChannelRoute(0, 0), ChannelRoute(1, 1)])]),
+        TopologyEntry("b_mono.wav", 1, [TopologySource("b.wav", [ChannelRoute(0, 0)])]),
+    ])
+    shell = _StubShell()
+    ctrl = TopologyController(state, shell, _StubPlayback())
+    try:
+        # 1. Input preview survives topology edit without breaking Play/Spectrogram cache
+        ctrl._selected_side = "input"
+        ctrl.cached_audio = (str(wav_a), a_sig, a_sig, sr)
+        ctrl.notify_topology_changed()
+        assert ctrl.cached_audio is not None and ctrl.cached_audio[0] == str(wav_a)
+
+        # 2. Switching to b_mono.wav clears stale cached_audio; mid-flight Spectrogram switch does not paint Track A
+        ctrl.load_output_waveform("b_mono.wav")
+        assert ctrl.cached_audio is None
+        assert ctrl._wf_pending_output_keys == frozenset({key_b})
+        # Unrelated peak completion is ignored
+        ctrl.on_peak_file_done(key_a, state.peak_cache[key_a])
+        assert ctrl._wf_pending_output_entry is not None
+        # Matching peak completion populates composed peak preview
+        state.peak_cache[key_b] = build_peaks(b_sig, sr)
+        ctrl.on_peak_file_done(key_b, state.peak_cache[key_b])
+        assert ctrl._wf_pending_output_entry is None and ctrl._wf_composed_peaks is not None
+        # Mid-flight switch to Spectrogram enters loading cleanly without launching stale Track A
+        if ctrl.resolve_worker is not None:
+            ctrl._on_display_mode_changed("spectrogram")
+            assert ctrl.page.wf_panel.waveform.is_loading
+            assert ctrl.wf_worker is None
+        for attr in ("resolve_worker", "wf_worker"):
+            w = getattr(ctrl, attr)
+            if w is not None:
+                assert w.wait(5000)
+            for _ in range(10):
+                _font_app.processEvents()
+
+        # 3. Loading an output while already in Spectrogram mode keeps loading state (no premature preview flash)
+        ctrl.page.wf_panel.spec_action.trigger()
+        ctrl.load_output_waveform("a.wav")
+        assert ctrl.page.wf_panel.waveform.is_loading
+        assert not ctrl._wf_preview_ready
+
+        # 4. Empty output selection after topology edit resets waveform request & pending peak state
+        ctrl._selected_side = "output"
+        ctrl.page.output_tree.clearSelection()
+        ctrl.notify_topology_changed()
+        assert ctrl.wf_peak_path is None
+        assert ctrl._wf_composed_peaks is None
+        assert ctrl._wf_pending_output_entry is None
+    finally:
+        ctrl.dispose()
+        ctrl.page.deleteLater()
+        shell.parent_widget.deleteLater()
+        _font_app.processEvents()

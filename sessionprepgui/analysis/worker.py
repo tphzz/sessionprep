@@ -508,6 +508,8 @@ class TopoAudioResolveWorker(QThread):
             for src in self._entry.sources:
                 if self._cancelled:
                     return
+                if src.input_filename in track_audio:
+                    continue
                 path = os.path.join(self._source_dir, src.input_filename)
                 data, file_sr = sf.read(path, dtype='float64')
                 track_audio[src.input_filename] = (data, file_sr)
