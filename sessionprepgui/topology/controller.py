@@ -34,7 +34,8 @@ from ..theme import COLORS
 from ..tracks.table_widgets import _PHASE_ANALYSIS, _PHASE_SETUP, _PHASE_TOPOLOGY
 from ..waveform.compute import WaveformLoadWorker
 from ..waveform.detach import WaveformDetachController
-from ..waveform.peakcache import compose_entry_peaks, peak_source_key
+from ..waveform.panel import WaveformPanel
+from ..waveform.peakcache import compose_entry_peaks, compose_multi_peaks, peak_source_key
 from . import operations as ops
 from .dialogs import add_output_tracks_dialog
 from .page import TopologyPage
@@ -102,11 +103,14 @@ class TopologyController(QObject):
         self._wf_composed_peaks: Any = None
         self._wf_pending_output_entry: Any = None
         self._wf_pending_output_keys: frozenset[str] = frozenset()
+        self._wf_pending_multi: tuple[str, list[tuple[Any, str, list[int] | None]]] | None = None
+        self._wf_pending_multi_keys: frozenset[str] = frozenset()
+        self.pending_play: bool = False
         self.detach_ctrl = WaveformDetachController(
             self.page.wf_panel,
             self.page.v_splitter,
             phase_title="Track Layout",
-            on_toggle_playback=self._toggle_playback,
+            on_toggle_playback=self.toggle_playback,
             parent=self,
         )
 
@@ -215,12 +219,24 @@ class TopologyController(QObject):
 
     def set_phase_active(self, active: bool) -> None:
         """Show/hide a detached Phase 1 waveform window to follow the active phase tab."""
+        if not active and self.pending_play:
+            self.stop_preview(return_to_start=False)
         self.detach_ctrl.set_owner_active(active)
 
-    def _toggle_playback(self) -> None:
-        if self._playback.is_playing:
+    def _has_pending_audio_load(self) -> bool:
+        return any(w is not None for w in (self.audio_worker, self.resolve_worker, self.multi_worker))
+
+    def _can_start_preview_play(self) -> bool:
+        return self.cached_audio is not None or (self._wf_preview_ready and self._has_pending_audio_load())
+
+    def toggle_playback(self) -> None:
+        """Toggle Phase 1 preview playback, queueing playback while audio is still decoding."""
+        if self._sel_timer.isActive():
+            self._sel_timer.stop()
+            self._do_selection_changed()
+        if self._playback.is_playing or self.pending_play:
             self.stop_preview()
-        elif self.cached_audio is not None:
+        elif self.cached_audio is not None or self._has_pending_audio_load():
             self.play_preview()
 
     @Slot(bool)
@@ -276,6 +292,7 @@ class TopologyController(QObject):
                 self.begin_waveform_request("none")
                 self.cancel_preview_workers()
                 self.cached_audio = None
+                self.stop_preview(return_to_start=False)
                 self.page.wf_panel.waveform.set_audio(None, 44100)
                 self.page.wf_panel.play_btn.setEnabled(False)
                 self._selected_side = None
@@ -704,6 +721,9 @@ class TopologyController(QObject):
         self._wf_composed_peaks = None
         self._wf_pending_output_entry = None
         self._wf_pending_output_keys = frozenset()
+        self._wf_pending_multi = None
+        self._wf_pending_multi_keys = frozenset()
+        self.pending_play = False
         log.debug(
             "Phase 1 waveform request #%d: kind=%s peak=%r files=%d channels=%d labels=%d %s",
             self.wf_request_id, kind, peak_path, file_count, channel_count, labels_count, description,
@@ -723,23 +743,53 @@ class TopologyController(QObject):
                 self._wf_preview_ready = wf.set_preview_mode(
                     peak_data.channels, peak_data.total_samples, peak_data.samplerate, peak_data
                 )
+                if self._wf_preview_ready and not self._playback.is_playing and not self.pending_play:
+                    self.page.wf_panel.play_btn.setEnabled(self._can_start_preview_play())
             return
         entry = self._wf_pending_output_entry
-        if entry is None or source_key not in self._wf_pending_output_keys:
+        if entry is not None and source_key in self._wf_pending_output_keys:
+            if not all(k in self._state.peak_cache for k in self._wf_pending_output_keys):
+                return
+            self._wf_pending_output_entry = None
+            self._wf_pending_output_keys = frozenset()
+            composed = self._compose_output_peaks(entry, self.track_map())
+            if composed is None:
+                return
+            self._wf_composed_peaks = composed
+            if getattr(wf, "_loading", False):
+                if wf._display_mode != "spectrogram":
+                    self._wf_preview_ready = wf.set_preview_mode(
+                        composed.channels, composed.total_samples, composed.samplerate, composed
+                    )
+                    if self._wf_preview_ready and not self._playback.is_playing and not self.pending_play:
+                        self.page.wf_panel.play_btn.setEnabled(self._can_start_preview_play())
+            else:
+                wf.set_peak_data(composed)
             return
-        if not all(k in self._state.peak_cache for k in self._wf_pending_output_keys):
+        pending_multi = self._wf_pending_multi
+        if pending_multi is None or source_key not in self._wf_pending_multi_keys:
             return
-        self._wf_pending_output_entry = None
-        self._wf_pending_output_keys = frozenset()
-        composed = self._compose_output_peaks(entry, self.track_map())
-        if composed is None:
+        if not all(k in self._state.peak_cache for k in self._wf_pending_multi_keys):
             return
+        self._wf_pending_multi = None
+        self._wf_pending_multi_keys = frozenset()
+        composed_multi = self._compose_multi_peaks(pending_multi[0], pending_multi[1])
+        if composed_multi is None:
+            return
+        composed, preview_labels = composed_multi
         self._wf_composed_peaks = composed
-        wf.set_peak_data(composed)
-        if getattr(wf, "_loading", False) and wf._display_mode != "spectrogram":
-            self._wf_preview_ready = wf.set_preview_mode(
-                composed.channels, composed.total_samples, composed.samplerate, composed
-            )
+        if getattr(wf, "_loading", False):
+            if wf._display_mode != "spectrogram":
+                self._wf_preview_ready = wf.set_preview_mode(
+                    composed.channels, composed.total_samples, composed.samplerate, composed
+                )
+                if self._wf_preview_ready:
+                    self.page.wf_panel.update_play_mode_channels(composed.channels, labels=preview_labels)
+                    self.update_time_label(0)
+                    if not self._playback.is_playing and not self.pending_play:
+                        self.page.wf_panel.play_btn.setEnabled(self._can_start_preview_play())
+        else:
+            wf.set_peak_data(composed)
 
     def _load_input_from_items(self, file_items: list[Any], channel_items: list[Any] | None = None) -> None:
         if not file_items and not channel_items:
@@ -789,17 +839,24 @@ class TopologyController(QObject):
         self.cached_audio = None
         self.pending_labels = None
         self.cached_labels = None
-        self.page.wf_panel.play_btn.setEnabled(False)
         log.debug("[Trace] load_input_waveform setup for '%s': %.2f ms", filename, (time.perf_counter() - t0) * 1000)
 
         from ..analysis.worker import AudioLoadWorker
 
         worker = AudioLoadWorker(track, parent=self)
         self.audio_worker = worker
+        self.page.wf_panel.play_btn.setEnabled(self._wf_preview_ready)
         worker.completed.connect(lambda t, fp=track.filepath, rid=request_id: self._on_audio_loaded(t, fp, rid))
         worker.error.connect(lambda msg, rid=request_id: self._on_audio_error(msg, rid))
         worker.finished.connect(worker.deleteLater)
         worker.start()
+
+    def _on_cached_audio_ready(self) -> None:
+        if self.pending_play:
+            self.pending_play = False
+            self.play_preview()
+        elif not self._playback.is_playing:
+            self.page.wf_panel.play_btn.setEnabled(True)
 
     def _on_audio_loaded(self, track: Any, filepath: str, request_id: int | None = None) -> None:
         if not self.is_current_waveform_request(request_id):
@@ -807,14 +864,20 @@ class TopologyController(QObject):
             return
         self.audio_worker = None
         if track.audio_data is None:
+            self.stop_preview(return_to_start=False)
+            self.page.wf_panel.waveform.set_loading(False)
             return
         self.cached_audio = (filepath, track.audio_data, track.audio_data, track.samplerate)
+        self._on_cached_audio_ready()
         self.show_waveform(track.audio_data, track.samplerate, request_id=request_id)
 
     def _on_audio_error(self, message: str, request_id: int) -> None:
         if not self.is_current_waveform_request(request_id):
             return
         self.audio_worker = None
+        self.pending_play = False
+        self.page.wf_panel.stop_btn.setEnabled(False)
+        self.page.wf_panel.play_btn.setEnabled(False)
         self.page.wf_panel.waveform.set_loading(False)
         self._shell.show_status(f"Audio load error: {message}")
 
@@ -933,12 +996,12 @@ class TopologyController(QObject):
         self.cached_audio = None
         self.pending_labels = None
         self.cached_labels = None
-        self.page.wf_panel.play_btn.setEnabled(False)
 
         from ..analysis.worker import TopoAudioResolveWorker
 
         worker = TopoAudioResolveWorker(entry, self._state.source_dir, parent=self)
         self.resolve_worker = worker
+        self.page.wf_panel.play_btn.setEnabled(self._wf_preview_ready)
         worker.completed.connect(
             lambda audio, sr, ck=cache_key, rid=request_id: self._on_resolve_done(audio, sr, rid, ck)
         )
@@ -958,12 +1021,18 @@ class TopologyController(QObject):
             return
         self.resolve_worker = None
         self.cached_audio = (cache_key, audio_data, audio_data, samplerate)
+        self._on_cached_audio_ready()
         self.show_waveform(audio_data, samplerate, request_id=request_id)
 
     def _on_resolve_error(self, message: str, request_id: int) -> None:
         if not self.is_current_waveform_request(request_id):
             return
         self.resolve_worker = None
+        self.pending_play = False
+        self._wf_pending_output_entry = None
+        self._wf_pending_output_keys = frozenset()
+        self.page.wf_panel.stop_btn.setEnabled(False)
+        self.page.wf_panel.play_btn.setEnabled(False)
         self.page.wf_panel.waveform.set_loading(False)
         self._shell.show_status(f"Preview error: {message}")
 
@@ -980,6 +1049,87 @@ class TopologyController(QObject):
             return
         self._start_multi_worker("output", items)
 
+    def _compose_multi_peaks(
+        self,
+        side: str,
+        items: list[tuple[Any, str, list[int] | None]],
+    ) -> tuple[Any, list[str]] | None:
+        """Compose instant stacked ``PeakData`` + lane labels from cached source peaks."""
+        tmap = self.track_map() if side == "output" else {}
+        sources: list[tuple[Any, list[int] | None]] = []
+        labels: list[str] = []
+        for target, name, ch_keep in items:
+            if side == "input":
+                key = peak_source_key(target)
+                peaks = self._state.peak_cache.get(key) if key else None
+            else:
+                peaks = self._compose_output_peaks(target, tmap)
+            if peaks is None:
+                return None
+            sources.append((peaks, ch_keep))
+            labels.extend(WaveformPanel.format_track_channel_labels(name, peaks.channels, ch_keep))
+        composed = compose_multi_peaks(sources)
+        return (composed, labels) if composed is not None else None
+
+    def _collect_missing_multi_peak_keys(
+        self,
+        side: str,
+        items: list[tuple[Any, str, list[int] | None]],
+    ) -> list[str] | None:
+        """Return missing peak cache keys when all selected items are peak-composable."""
+        tmap = self.track_map() if side == "output" else {}
+        missing: list[str] = []
+        seen: set[str] = set()
+        for target, _name, _ch_keep in items:
+            if side == "input":
+                key = peak_source_key(target)
+                if not key:
+                    return None
+                if key not in self._state.peak_cache and key not in seen:
+                    seen.add(key)
+                    missing.append(key)
+                continue
+            if not _entry_has_unique_targets(target):
+                return None
+            for src in target.sources:
+                track = tmap.get(src.input_filename)
+                src_key = peak_source_key(track.filepath) if track is not None else None
+                if not src_key:
+                    return None
+                if src_key not in self._state.peak_cache and src_key not in seen:
+                    seen.add(src_key)
+                    missing.append(src_key)
+        return missing
+
+    def _setup_multi_preview(
+        self,
+        side: str,
+        items: list[tuple[Any, str, list[int] | None]],
+    ) -> None:
+        wf = self.page.wf_panel.waveform
+        spec_mode = wf._display_mode == "spectrogram"
+        composed_multi = self._compose_multi_peaks(side, items)
+        if composed_multi is not None:
+            composed, preview_labels = composed_multi
+            self._wf_composed_peaks = composed
+            if spec_mode:
+                wf.set_loading(True)
+            else:
+                self._wf_preview_ready = wf.set_preview_mode(
+                    composed.channels, composed.total_samples, composed.samplerate, composed
+                )
+                if self._wf_preview_ready:
+                    self.page.wf_panel.update_play_mode_channels(composed.channels, labels=preview_labels)
+                    self.update_time_label(0)
+            return
+        wf.set_loading(True)
+        missing = self._collect_missing_multi_peak_keys(side, items)
+        if missing:
+            self._wf_pending_multi = (side, list(items))
+            self._wf_pending_multi_keys = frozenset(missing)
+            for src_key in missing:
+                self.peak_prioritize_requested.emit(src_key)
+
     def _start_multi_worker(self, side: str, items: list[tuple[Any, str, list[int] | None]]) -> None:
         request_id = self.begin_waveform_request(
             f"{side}-multi",
@@ -993,8 +1143,7 @@ class TopologyController(QObject):
         self.pending_labels = None
         self.cached_labels = None
         self.cached_lane_sides = None
-        self.page.wf_panel.waveform.set_loading(True)
-        self.page.wf_panel.play_btn.setEnabled(False)
+        self._setup_multi_preview(side, items)
 
         from ..analysis.worker import TopoMultiAudioWorker
 
@@ -1009,6 +1158,7 @@ class TopologyController(QObject):
             pan_law_db=pan_law_db,
         )
         self.multi_worker = worker
+        self.page.wf_panel.play_btn.setEnabled(self._wf_preview_ready)
         worker.completed.connect(
             lambda display, playback, sr, labels, rid=request_id, w=worker: self.on_multi_done(
                 display,
@@ -1050,12 +1200,18 @@ class TopologyController(QObject):
                 f"Multi-track preview: {len(labels)} ch "
                 f"({pan_law:g} dB pan law, {applied_gain_db:+.1f} dB monitor trim)"
             )
+        self._on_cached_audio_ready()
         self.show_waveform(display_audio, samplerate, labels=labels, request_id=request_id)
 
     def _on_multi_error(self, message: str, request_id: int) -> None:
         if not self.is_current_waveform_request(request_id):
             return
         self.multi_worker = None
+        self.pending_play = False
+        self._wf_pending_multi = None
+        self._wf_pending_multi_keys = frozenset()
+        self.page.wf_panel.stop_btn.setEnabled(False)
+        self.page.wf_panel.play_btn.setEnabled(False)
         self.page.wf_panel.waveform.set_loading(False)
         self._shell.show_status(f"Multi-track load error: {message}")
 
@@ -1123,6 +1279,10 @@ class TopologyController(QObject):
         if not self.is_current_waveform_request(request_id):
             return
         self.wf_worker = None
+        self.cached_audio = None
+        if self._playback.is_playing or self.pending_play:
+            self.stop_preview(return_to_start=False)
+        self.page.wf_panel.play_btn.setEnabled(False)
         self.page.wf_panel.waveform.set_loading(False)
         self._shell.show_status(f"Waveform error: {message}")
 
@@ -1131,9 +1291,15 @@ class TopologyController(QObject):
             log.debug("Discarding stale phase 1 waveform result for request #%s", request_id)
             return
         self.wf_worker = None
-        self._wf_preview_ready = False
         wf = self.page.wf_panel.waveform
-        wf.set_precomputed(result)
+        preserve_view = (
+            self._wf_preview_ready
+            and wf._num_channels == len(result["channels"])
+            and wf._total_samples == result["total_samples"]
+            and wf._samplerate == result["samplerate"]
+        )
+        self._wf_preview_ready = False
+        wf.set_precomputed(result, preserve_view=preserve_view)
         key = self.wf_peak_path
         if self._wf_composed_peaks is not None:
             wf.set_peak_data(self._wf_composed_peaks)
@@ -1142,8 +1308,8 @@ class TopologyController(QObject):
         elif key:
             self.peak_prioritize_requested.emit(key)
         self.page.wf_panel.update_play_mode_channels(len(result["channels"]), labels=self.pending_labels)
-        self.page.wf_panel.play_btn.setEnabled(True)
-        self.update_time_label(0)
+        self.page.wf_panel.play_btn.setEnabled(not self._playback.is_playing and not self.pending_play)
+        self.update_time_label(wf._cursor_sample if (preserve_view or self._playback.is_playing) else 0)
 
     # ── Spectrogram & playback slots ─────────────────────────────────────
 
@@ -1192,7 +1358,13 @@ class TopologyController(QObject):
     @Slot()
     def play_preview(self) -> None:
         if not self.cached_audio:
+            if self._has_pending_audio_load():
+                self.pending_play = True
+                self.page.wf_panel.play_btn.setEnabled(False)
+                self.page.wf_panel.stop_btn.setEnabled(True)
+                self._shell.show_status("Preparing playback\u2026")
             return
+        self.pending_play = False
         _, display_audio, playback_audio, samplerate = self.cached_audio
         self.stop_preview()
         start = self.page.wf_panel.waveform._cursor_sample
@@ -1223,11 +1395,12 @@ class TopologyController(QObject):
 
     @Slot()
     def stop_preview(self, *, return_to_start: bool = True) -> None:
+        self.pending_play = False
         was_playing = self._playback.is_playing
         start_sample = self._playback.play_start_sample
         self._playback.stop()
         self.page.wf_panel.stop_btn.setEnabled(False)
-        self.page.wf_panel.play_btn.setEnabled(self.cached_audio is not None)
+        self.page.wf_panel.play_btn.setEnabled(self._can_start_preview_play())
         if was_playing and return_to_start:
             self.page.wf_panel.waveform.set_cursor(start_sample)
             self.update_time_label(start_sample)
@@ -1239,15 +1412,20 @@ class TopologyController(QObject):
         self.update_time_label(sample)
 
     def update_time_label(self, current_sample: int) -> None:
-        if not self.cached_audio:
-            return
-        _, display_audio, _playback, sr = self.cached_audio
-        if display_audio is None:
-            total = 0
-        elif isinstance(display_audio, list):
-            total = display_audio[0].shape[0] if display_audio else 0
+        if self.cached_audio:
+            _, display_audio, _playback, sr = self.cached_audio
+            if display_audio is None:
+                total = 0
+            elif isinstance(display_audio, list):
+                total = display_audio[0].shape[0] if display_audio else 0
+            else:
+                total = display_audio.shape[0]
         else:
-            total = display_audio.shape[0]
+            wf = self.page.wf_panel.waveform
+            total = wf._total_samples
+            sr = wf._samplerate
+            if total <= 0 or sr <= 0:
+                return
         self.page.wf_panel.time_label.setText(
             f"{format_duration(current_sample, sr)} / {format_duration(total, sr)}"
         )
@@ -1327,12 +1505,13 @@ def _collect_multi_output_specs(
     file_items: list[Any] | None,
     channel_items: list[Any] | None,
 ) -> list[tuple[Any, str, list[int] | None]]:
+    entry_map = {e.output_filename: e for e in topo.entries}
     items: list[tuple[Any, str, list[int] | None]] = []
     for fi in file_items or []:
         data = fi.data(0, Qt.ItemDataRole.UserRole)
         if not data or data[0] != "file":
             continue
-        entry = next((e for e in topo.entries if e.output_filename == data[1]), None)
+        entry = entry_map.get(data[1])
         if entry:
             items.append((entry, os.path.splitext(data[1])[0], None))
     ch_map: dict[str, list[int]] = {}
@@ -1341,7 +1520,7 @@ def _collect_multi_output_specs(
         if data and data[0] == "channel":
             ch_map.setdefault(data[1], []).append(data[2])
     for out_fn, channels in ch_map.items():
-        entry = next((e for e in topo.entries if e.output_filename == out_fn), None)
+        entry = entry_map.get(out_fn)
         if entry:
             items.append((entry, os.path.splitext(out_fn)[0], sorted(channels)))
     return items

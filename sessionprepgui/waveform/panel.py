@@ -1089,6 +1089,21 @@ class WaveformPanel(QWidget):
             return f"Ch {ch} ({labels[ch]})"
         return f"Ch {ch}"
 
+    @staticmethod
+    def format_track_channel_labels(
+        name: str,
+        orig_n_ch: int,
+        channels_to_keep: list[int] | None = None,
+    ) -> list[str]:
+        """Return per-lane display labels for a track or selected channel subset."""
+        if channels_to_keep is not None:
+            return [f"{name} Ch{c}" for c in channels_to_keep]
+        names = WaveformPanel._CHANNEL_LABELS.get(orig_n_ch)
+        return [
+            f"{name} {names[c]}" if names and c < len(names) else f"{name} Ch{c}"
+            for c in range(orig_n_ch)
+        ]
+
     def update_play_mode_channels(self, n_channels: int,
                                    labels: list[str] | None = None):
         """Rebuild per-channel entries in the play-mode combo.

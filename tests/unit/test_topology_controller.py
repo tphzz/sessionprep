@@ -636,3 +636,221 @@ def test_phase1_multi_track_solo_preserves_stereo_sides_and_pan_law_wiring(_font
         ctrl.page.deleteLater()
         shell.parent_widget.deleteLater()
         _font_app.processEvents()
+
+
+def test_phase1_multi_selection_instant_peak_preview_and_view_preservation(_font_app, tmp_path):
+    from sessionprepgui.waveform.peakcache import build_peaks, peak_source_key
+    from sessionpreplib.topology import (
+        ChannelRoute,
+        TopologyEntry,
+        TopologyMapping,
+        TopologySource,
+        sum_to_mono,
+    )
+
+    sr = 48000
+    sig_a = np.column_stack([np.full(4096, 0.25), np.full(4096, -0.25)])
+    sig_b = np.full(2048, 0.5, dtype=np.float64)
+    wav_a, wav_b = tmp_path / "drums.wav", tmp_path / "bass.wav"
+    sf.write(wav_a, sig_a, sr)
+    sf.write(wav_b, sig_b, sr)
+    t_a, t_b = load_track(str(wav_a)), load_track(str(wav_b))
+    t_a.filename, t_b.filename = "drums.wav", "bass.wav"
+    t_a.audio_data = t_b.audio_data = None
+    key_a, key_b = peak_source_key(str(wav_a)), peak_source_key(str(wav_b))
+
+    state = WorkspaceState(config=build_defaults())
+    state.source_dir = str(tmp_path)
+    state.topo_source_tracks = [t_a, t_b]
+    state.session = SessionContext(tracks=[t_a, t_b], config={})
+    state.peak_cache[key_a] = build_peaks(sig_a, sr)
+    state.peak_cache[key_b] = build_peaks(sig_b, sr)
+    state.topo_topology = TopologyMapping(entries=[
+        TopologyEntry("drums.wav", 2, [TopologySource("drums.wav", [ChannelRoute(0, 0), ChannelRoute(1, 1)])]),
+        TopologyEntry("bass.wav", 1, [TopologySource("bass.wav", [ChannelRoute(0, 0)])]),
+        TopologyEntry("summed.wav", 1, [TopologySource("drums.wav", sum_to_mono(2))]),
+    ])
+
+    shell = _StubShell()
+    ctrl = TopologyController(state, shell, _StubPlayback())
+    prioritized: list[str] = []
+    ctrl.peak_prioritize_requested.connect(prioritized.append)
+    try:
+        ctrl.populate()
+        # 1. Multi-input instant peak preview + view/scroll/cursor preservation across audio completion
+        in_items = [ctrl.page.input_tree.topLevelItem(i) for i in range(2)]
+        ctrl.load_multi_input(in_items, None)
+        wf = ctrl.page.wf_panel.waveform
+        assert not wf.is_loading
+        assert wf._num_channels == 3
+        assert wf._total_samples == 4096
+        assert wf._wf_renderer._peak_data is not None
+        assert wf._channel_labels == ("drums L", "drums R", "bass M")
+        assert "/ 00:00.085" in ctrl.page.wf_panel.time_label.text()
+
+        # Simulate user zoom/scroll/seek before background decode finishes
+        wf.resize(400, 90)
+        wf._sync_vertical_scroll()
+        wf._view_start, wf._view_end = 512, 2048
+        wf._vscroll_px = 20
+        wf._cursor_sample = 1024
+        ctrl._on_wf_seek(1024)
+        assert "00:00.021 / 00:00.085" in ctrl.page.wf_panel.time_label.text()
+
+        for attr in ("multi_worker", "wf_worker"):
+            w = getattr(ctrl, attr)
+            if w is not None:
+                assert w.wait(5000)
+            for _ in range(10):
+                _font_app.processEvents()
+        assert wf._view_start == 512 and wf._view_end == 2048
+        assert wf._vscroll_px == 20
+        assert wf._cursor_sample == 1024
+        assert wf._wf_renderer._peak_data is not None
+        assert ctrl.page.wf_panel.play_btn.isEnabled()
+
+        # 2. Multi-output instant peak preview + summed output fallback
+        out_items = [ctrl.page.output_tree.topLevelItem(i) for i in range(2)]
+        ctrl.load_multi_output(out_items, None)
+        assert not wf.is_loading and wf._num_channels == 3
+        assert wf._wf_renderer._peak_data is not None
+
+        summed_items = [ctrl.page.output_tree.topLevelItem(1), ctrl.page.output_tree.topLevelItem(2)]
+        ctrl.load_multi_output(summed_items, None)
+        assert wf.is_loading and ctrl._wf_composed_peaks is None
+
+        # 3. Missing peak triggers prioritization, async preview, and late post-load attachment
+        saved_b = state.peak_cache.pop(key_b)
+        prioritized.clear()
+        ctrl.load_multi_input(in_items, None)
+        assert wf.is_loading
+        assert key_b in prioritized
+        assert ctrl._wf_pending_multi_keys == frozenset({key_b})
+        # Let decode finish BEFORE peak arrives, then deliver late peak
+        for attr in ("multi_worker", "wf_worker"):
+            w = getattr(ctrl, attr)
+            if w is not None:
+                assert w.wait(5000)
+            for _ in range(10):
+                _font_app.processEvents()
+        assert not wf.is_loading and wf._wf_renderer._peak_data is None
+        state.peak_cache[key_b] = saved_b
+        ctrl.on_peak_file_done(key_b, saved_b)
+        assert wf._wf_renderer._peak_data is not None
+
+        # 4. Spectrogram mode suppresses premature preview flash while keeping composed peaks
+        ctrl.page.wf_panel.spec_action.trigger()
+        ctrl.load_multi_input(in_items, None)
+        assert wf.is_loading and not ctrl._wf_preview_ready
+        assert ctrl._wf_composed_peaks is not None
+    finally:
+        ctrl.dispose()
+        ctrl.page.deleteLater()
+        shell.parent_widget.deleteLater()
+        _font_app.processEvents()
+
+
+def test_phase1_pending_play_starts_on_first_space_and_cancels_cleanly(_font_app, tmp_path):
+    from sessionprepgui.waveform.peakcache import build_peaks, peak_source_key
+
+    class _RecordingPlayback(_StubPlayback):
+        def __init__(self) -> None:
+            super().__init__()
+            self.starts: list[int] = []
+
+        def play(self, _audio, _sr, start=0, **_kw) -> None:
+            self.starts.append(start)
+            self.is_playing = True
+            self.play_start_sample = start
+
+    sr = 48000
+    sig_a, sig_b = np.full(4096, 0.25), np.full(4096, 0.5)
+    wav_a, wav_b = tmp_path / "a.wav", tmp_path / "b.wav"
+    sf.write(wav_a, sig_a, sr)
+    sf.write(wav_b, sig_b, sr)
+    t_a, t_b = load_track(str(wav_a)), load_track(str(wav_b))
+    t_a.filename, t_b.filename = "a.wav", "b.wav"
+    t_a.audio_data = t_b.audio_data = None
+    key_a, key_b = peak_source_key(str(wav_a)), peak_source_key(str(wav_b))
+
+    state = WorkspaceState(config=build_defaults())
+    state.source_dir = str(tmp_path)
+    state.topo_source_tracks = [t_a, t_b]
+    state.session = SessionContext(tracks=[t_a, t_b], config={})
+    state.peak_cache[key_a] = build_peaks(sig_a, sr)
+    state.peak_cache[key_b] = build_peaks(sig_b, sr)
+
+    shell = _StubShell()
+    pb = _RecordingPlayback()
+    ctrl = TopologyController(state, shell, pb)
+    try:
+        ctrl.populate()
+        in_items = [ctrl.page.input_tree.topLevelItem(i) for i in range(2)]
+
+        # 1. Instant preview enables Play immediately; Space queues pending_play & starts at seek pos
+        ctrl.load_multi_input(in_items, None)
+        wf = ctrl.page.wf_panel.waveform
+        assert not wf.is_loading and ctrl.page.wf_panel.play_btn.isEnabled()
+        wf._cursor_sample = 1234
+        ctrl.toggle_playback()
+        assert ctrl.pending_play is True
+        assert not ctrl.page.wf_panel.play_btn.isEnabled()
+        assert ctrl.page.wf_panel.stop_btn.isEnabled()
+
+        for attr in ("multi_worker", "wf_worker"):
+            w = getattr(ctrl, attr)
+            if w is not None:
+                assert w.wait(5000)
+            for _ in range(10):
+                _font_app.processEvents()
+        assert pb.is_playing and pb.starts == [1234]
+        assert not ctrl.pending_play
+        assert not ctrl.page.wf_panel.play_btn.isEnabled()
+        assert ctrl.page.wf_panel.stop_btn.isEnabled()
+
+        # 2. Second Space while pending_play cancels cleanly without starting playback
+        ctrl.stop_preview()
+        ctrl.load_multi_input(in_items, None)
+        ctrl.toggle_playback()
+        assert ctrl.pending_play is True
+        ctrl.toggle_playback()
+        assert ctrl.pending_play is False
+        assert ctrl.page.wf_panel.play_btn.isEnabled()
+        assert not ctrl.page.wf_panel.stop_btn.isEnabled()
+        for attr in ("multi_worker", "wf_worker"):
+            w = getattr(ctrl, attr)
+            if w is not None:
+                assert w.wait(5000)
+            for _ in range(10):
+                _font_app.processEvents()
+        assert not pb.is_playing and len(pb.starts) == 1
+
+        # 3. Switching phase away cancels pending_play; in-loading async peak enables Play
+        saved_b = state.peak_cache.pop(key_b)
+        ctrl.load_multi_input(in_items, None)
+        assert wf.is_loading and not ctrl.page.wf_panel.play_btn.isEnabled()
+        state.peak_cache[key_b] = saved_b
+        ctrl.on_peak_file_done(key_b, saved_b)
+        assert not wf.is_loading and ctrl.page.wf_panel.play_btn.isEnabled()
+        ctrl.toggle_playback()
+        assert ctrl.pending_play is True
+        ctrl.set_phase_active(False)
+        assert ctrl.pending_play is False
+
+        # 4. AudioLoadWorker returning audio_data=None clears pending_play & transport buttons
+        ctrl.cancel_preview_workers()
+        ctrl.cached_audio = None
+        rid = ctrl.begin_waveform_request("input-file", peak_path=str(wav_a))
+        ctrl.audio_worker = object()
+        ctrl._wf_preview_ready = True
+        ctrl.play_preview()
+        assert ctrl.pending_play is True and ctrl.page.wf_panel.stop_btn.isEnabled()
+        ctrl._on_audio_loaded(SimpleNamespace(audio_data=None, samplerate=sr), str(wav_a), rid)
+        assert not ctrl.pending_play
+        assert not ctrl.page.wf_panel.stop_btn.isEnabled()
+        assert not ctrl.page.wf_panel.play_btn.isEnabled()
+    finally:
+        ctrl.dispose()
+        ctrl.page.deleteLater()
+        shell.parent_widget.deleteLater()
+        _font_app.processEvents()

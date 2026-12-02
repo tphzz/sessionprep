@@ -797,23 +797,24 @@ class TrackDetailController(QObject):
             self._on_phase3_toggle_play()
             return
         preview = self._repair_preview
-        if self._playback.is_playing or (preview and preview.pending_play is not None):
+        topo_pending = bool(self._topology_ctrl is not None and self._topology_ctrl.pending_play)
+        if self._playback.is_playing or (preview and preview.pending_play is not None) or topo_pending:
             if preview:
                 preview.pending_play = None
+            if topo_pending and not self._playback.is_playing and self._topology_ctrl is not None:
+                self._topology_ctrl.stop_preview(return_to_start=False)
+                return
             self._playback.stop()
             self._wf_panel.stop_btn.setEnabled(False)
             if self._state.current_track is not None:
                 self._wf_panel.play_btn.setEnabled(True)
             if self._topology_ctrl is not None:
-                self._topology_ctrl.page.wf_panel.stop_btn.setEnabled(False)
-                self._topology_ctrl.page.wf_panel.play_btn.setEnabled(
-                    self._topology_ctrl.cached_audio is not None
-                )
+                self._topology_ctrl.stop_preview(return_to_start=False)
             return
 
         if self._shell.current_phase() == _PHASE_TOPOLOGY:
-            if self._topology_ctrl is not None and self._topology_ctrl.cached_audio is not None:
-                self._topology_ctrl.play_preview()
+            if self._topology_ctrl is not None:
+                self._topology_ctrl.toggle_playback()
         elif self._shell.current_phase() == _PHASE_ANALYSIS and self._state.current_track is not None:
             self.play()
 

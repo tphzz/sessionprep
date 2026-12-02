@@ -583,7 +583,7 @@ class TopoMultiAudioWorker(QThread):
                     required_files.add(os.path.join(self._source_dir, src.input_filename))
 
         audio_cache: dict[str, tuple] = {}
-        max_workers = min(4, os.cpu_count() or 1)
+        max_workers = min(8, os.cpu_count() or 1)
         log.debug(
             "[Trace] TopoMultiAudioWorker loading %d unique files with %d workers",
             len(required_files),
@@ -632,14 +632,10 @@ class TopoMultiAudioWorker(QThread):
         if data.ndim == 1:
             data = data.reshape(-1, 1)
         orig_n_ch = data.shape[1]
+        labels = WaveformPanel.format_track_channel_labels(name, orig_n_ch, channels_to_keep)
         if channels_to_keep is not None:
             sides = [TopoMultiAudioWorker._channel_stereo_side(orig_n_ch, c) for c in channels_to_keep]
-            return data[:, channels_to_keep], [f"{name} Ch{c}" for c in channels_to_keep], sides
-        names = WaveformPanel._CHANNEL_LABELS.get(orig_n_ch)
-        labels = [
-            f"{name} {names[c]}" if names and c < len(names) else f"{name} Ch{c}"
-            for c in range(orig_n_ch)
-        ]
+            return data[:, channels_to_keep], labels, sides
         sides = [TopoMultiAudioWorker._channel_stereo_side(orig_n_ch, c) for c in range(orig_n_ch)]
         return data, labels, sides
 
@@ -693,8 +689,11 @@ class TopoMultiAudioWorker(QThread):
             if a.shape[0] < max_samples:
                 pad = np.zeros((max_samples - a.shape[0], a.shape[1]), dtype=np.float64)
                 a = np.vstack([a, pad])
-            for c in range(a.shape[1]):
-                display_audio.append(np.ascontiguousarray(a[:, c]))
+            if a.shape[1] == 1 and a.flags.c_contiguous:
+                display_audio.append(a[:, 0])
+            else:
+                for c in range(a.shape[1]):
+                    display_audio.append(np.ascontiguousarray(a[:, c]))
 
         summed = sum_tracks_for_monitoring(track_arrays, pan_law_db=pan_law_db)
         labels = [lbl for lst in track_labels_list for lbl in lst]
@@ -712,6 +711,7 @@ class TopoMultiAudioWorker(QThread):
             log.debug("[Trace] TopoMultiAudioWorker completed parallel I/O in %.2f ms", (time.perf_counter() - t0) * 1000)
             t_process = time.perf_counter()
             resolved = self._resolve_items(audio_cache)
+            audio_cache.clear()
             if resolved is None:
                 return
             track_arrays, track_ch_counts, track_labels_list, lane_sides, sr = resolved
@@ -720,6 +720,8 @@ class TopoMultiAudioWorker(QThread):
             display_audio, playback, labels, applied_gain_db = self._assemble_display_and_playback(
                 track_arrays, track_ch_counts, track_labels_list, pan_law_db=self._pan_law_db
             )
+            if self._cancelled:
+                return
             self.lane_sides = lane_sides
             self.applied_gain_db = applied_gain_db
             log.debug(

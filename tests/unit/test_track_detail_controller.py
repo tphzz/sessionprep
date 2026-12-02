@@ -184,6 +184,23 @@ def test_toggle_play_ignores_phase3_and_allows_phase2(_font_app):
         phase[0] = 2
         ctrl.toggle_play()
         assert not ctrl._playback.is_playing
+
+        # Space on Phase 1 delegates to TopologyController.toggle_playback & cancels pending_play
+        from sessionprepgui.topology import TopologyController
+
+        topo = TopologyController(state, shell, ctrl._playback)
+        ctrl._topology_ctrl = topo
+        try:
+            phase[0] = 0  # _PHASE_TOPOLOGY (Phase 1)
+            topo.multi_worker = object()
+            ctrl.toggle_play()
+            assert topo.pending_play is True
+            ctrl.toggle_play()
+            assert topo.pending_play is False
+        finally:
+            topo.multi_worker = None
+            topo.dispose()
+            topo.page.deleteLater()
     finally:
         ctrl.dispose()
         for w in widgets:

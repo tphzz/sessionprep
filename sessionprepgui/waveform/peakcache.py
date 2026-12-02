@@ -293,41 +293,42 @@ def query_peaks_fast(
 
     spb = best_level.samples_per_bin
     n_bins = best_level.data.shape[0]
+    if n_bins <= 0:
+        return [(np.zeros(width, dtype=np.float64),
+                 np.zeros(width, dtype=np.float64))
+                for _ in range(peak_data.channels)]
 
     # Compute bin edges for each pixel
-    pixel_start_samples = view_start + np.arange(width, dtype=np.int64) * view_len // width
-    pixel_end_samples = view_start + (np.arange(width, dtype=np.int64) + 1) * view_len // width
+    px_idx = np.arange(width, dtype=np.int64)
+    pixel_start_samples = view_start + px_idx * view_len // width
+    pixel_end_samples = view_start + (px_idx + 1) * view_len // width
 
     bin_starts = np.clip(pixel_start_samples // spb, 0, n_bins - 1).astype(np.intp)
     bin_ends = np.clip((pixel_end_samples + spb - 1) // spb, 1, n_bins).astype(np.intp)
+    bin_ends = np.maximum(bin_ends, bin_starts + 1)
 
-    # Ensure bin_ends > bin_starts
-    too_small = bin_ends <= bin_starts
-    bin_ends[too_small] = bin_starts[too_small] + 1
-    bin_ends = np.clip(bin_ends, 0, n_bins)
-    bin_starts = np.clip(bin_starts, 0, n_bins - 1)
+    # Vectorised min/max reduction across all channels simultaneously.
+    # Because pixel_end[px] == pixel_start[px + 1], bin_ends[px] is either
+    # reduceat's segment end or exactly one straddling bin past it.
+    end_limit = int(bin_ends[-1])
+    lvl = best_level.data[:end_limit]
+    mins_2d = np.minimum.reduceat(lvl[:, :, 0], bin_starts, axis=0)
+    maxs_2d = np.maximum.reduceat(lvl[:, :, 1], bin_starts, axis=0)
 
-    result: list[tuple[np.ndarray, np.ndarray]] = []
-    for ch in range(peak_data.channels):
-        ch_mins = best_level.data[:, ch, 0]  # (n_bins,)
-        ch_maxs = best_level.data[:, ch, 1]  # (n_bins,)
+    r_end = np.empty(width, dtype=np.intp)
+    if width > 1:
+        r_end[:-1] = np.where(bin_starts[1:] > bin_starts[:-1], bin_starts[1:], bin_starts[:-1] + 1)
+    r_end[-1] = end_limit
 
-        mins_out = np.empty(width, dtype=np.float64)
-        maxs_out = np.empty(width, dtype=np.float64)
+    extra = bin_ends > r_end
+    if extra.any():
+        extra_idx = bin_ends[extra] - 1
+        mins_2d[extra] = np.minimum(mins_2d[extra], best_level.data[extra_idx, :, 0])
+        maxs_2d[extra] = np.maximum(maxs_2d[extra], best_level.data[extra_idx, :, 1])
 
-        for px in range(width):
-            b0 = int(bin_starts[px])
-            b1 = int(bin_ends[px])
-            if b0 < b1 and b0 < n_bins:
-                mins_out[px] = ch_mins[b0:b1].min()
-                maxs_out[px] = ch_maxs[b0:b1].max()
-            else:
-                mins_out[px] = 0.0
-                maxs_out[px] = 0.0
-
-        result.append((mins_out, maxs_out))
-
-    return result
+    mins_f64 = np.ascontiguousarray(mins_2d.T, dtype=np.float64)
+    maxs_f64 = np.ascontiguousarray(maxs_2d.T, dtype=np.float64)
+    return [(mins_f64[ch], maxs_f64[ch]) for ch in range(peak_data.channels)]
 
 
 def get_source_mtime(filepath: str) -> int:
@@ -445,6 +446,110 @@ def compose_entry_peaks(
     return PeakData(
         channels=out_ch,
         samplerate=used[0].samplerate,
+        total_samples=max_samples,
+        source_mtime=0,
+        levels=levels,
+    )
+
+
+def _validate_multi_peak_sources(
+    sources: list[tuple[PeakData, list[int] | None]],
+) -> tuple[int, tuple[int, ...], int, list[tuple[PeakData, list[int]]]] | None:
+    """Validate and normalize multi-track ``PeakData`` sources for stacking."""
+    if not sources:
+        return None
+    ref_sr: int | None = None
+    target_spbs: tuple[int, ...] = ()
+    max_samples = 0
+    normalized: list[tuple[PeakData, list[int]]] = []
+    for peaks, ch_keep in sources:
+        if peaks is None or not peaks.levels or peaks.channels <= 0:
+            return None
+        spbs = tuple(lvl.samples_per_bin for lvl in peaks.levels)
+        if any(spb <= 0 for spb in spbs):
+            return None
+        if ref_sr is None:
+            ref_sr, target_spbs = peaks.samplerate, spbs
+        else:
+            if peaks.samplerate != ref_sr:
+                return None
+            shorter = min(len(spbs), len(target_spbs))
+            if spbs[:shorter] != target_spbs[:shorter]:
+                return None
+            if len(spbs) > len(target_spbs):
+                target_spbs = spbs
+        if ch_keep is None:
+            indices = list(range(peaks.channels))
+        elif not ch_keep or any(not 0 <= c < peaks.channels for c in ch_keep):
+            return None
+        else:
+            indices = list(ch_keep)
+        max_samples = max(max_samples, peaks.total_samples)
+        normalized.append((peaks, indices))
+    if ref_sr is None or not target_spbs:
+        return None
+    for peaks, _ in normalized:
+        for lvl_idx in range(len(peaks.levels), len(target_spbs)):
+            if peaks.total_samples > target_spbs[lvl_idx]:
+                return None
+    return ref_sr, target_spbs, max_samples, normalized
+
+
+def compose_multi_peaks(
+    sources: list[tuple[PeakData, list[int] | None]],
+) -> PeakData | None:
+    """Stack per-channel mipmaps from multiple cached ``PeakData`` objects.
+
+    Supports channel subsets (*channels_to_keep*) and mixed durations (shorter
+    tracks are zero-padded to the longest track, including coarser mip levels
+    not present in short files).  Returns ``None`` if any source is incompatible.
+    """
+    validated = _validate_multi_peak_sources(sources)
+    if validated is None:
+        return None
+    ref_sr, target_spbs, max_samples, normalized = validated
+    if len(normalized) == 1 and normalized[0][1] == list(range(normalized[0][0].channels)):
+        return normalized[0][0]
+
+    total_channels = sum(len(indices) for _, indices in normalized)
+    levels: list[MipLevel] = []
+    for lvl_idx, spb in enumerate(target_spbs):
+        n_bins = max(
+            p.levels[lvl_idx].data.shape[0]
+            for p, _ in normalized
+            if lvl_idx < len(p.levels)
+        )
+        data = np.zeros((n_bins, total_channels, 2), dtype=np.float32)
+        dst_ch = 0
+        for peaks, indices in normalized:
+            dst_end = dst_ch + len(indices)
+            if lvl_idx < len(peaks.levels):
+                src_lvl = peaks.levels[lvl_idx].data[:, indices, :]
+                src_bins = src_lvl.shape[0]
+                data[:src_bins, dst_ch:dst_end, :] = src_lvl
+                if peaks.total_samples < max_samples and peaks.total_samples % spb != 0 and src_bins > 0:
+                    data[src_bins - 1, dst_ch:dst_end, 0] = np.minimum(
+                        data[src_bins - 1, dst_ch:dst_end, 0], np.float32(0.0)
+                    )
+                    data[src_bins - 1, dst_ch:dst_end, 1] = np.maximum(
+                        data[src_bins - 1, dst_ch:dst_end, 1], np.float32(0.0)
+                    )
+            else:
+                coarsest = peaks.levels[-1].data[:, indices, :]
+                if coarsest.shape[0] > 0 and n_bins > 0:
+                    b0_min = coarsest[:, :, 0].min(axis=0)
+                    b0_max = coarsest[:, :, 1].max(axis=0)
+                    if peaks.total_samples < max_samples and peaks.total_samples < spb:
+                        b0_min = np.minimum(b0_min, np.float32(0.0))
+                        b0_max = np.maximum(b0_max, np.float32(0.0))
+                    data[0, dst_ch:dst_end, 0] = b0_min
+                    data[0, dst_ch:dst_end, 1] = b0_max
+            dst_ch = dst_end
+        levels.append(MipLevel(samples_per_bin=spb, data=data))
+
+    return PeakData(
+        channels=total_channels,
+        samplerate=ref_sr,
         total_samples=max_samples,
         source_mtime=0,
         levels=levels,
