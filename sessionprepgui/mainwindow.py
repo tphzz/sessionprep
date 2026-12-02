@@ -43,7 +43,7 @@ from .progress import ProgressCoordinator
 from .settings import DEFAULT_SCALE_FACTOR, build_defaults, load_config, save_config
 from .state import WorkspaceState
 from .status_prompt import StatusBarPromptCoordinator
-from .theme import apply_dark_theme
+from .theme import STYLESHEET, apply_dark_app_style
 from .topology import TopologyController
 from .tracks import (
     GroupsController,
@@ -145,12 +145,16 @@ class SessionPrepWindow(QMainWindow):
         dbg(f"PlaybackController (sounddevice): {(time.perf_counter() - t0) * 1000:.1f} ms")
 
         t0 = time.perf_counter()
+        apply_dark_app_style()
+        dbg(f"apply_dark_app_style: {(time.perf_counter() - t0) * 1000:.1f} ms")
+
+        t0 = time.perf_counter()
         self._init_ui()
         dbg(f"_init_ui: {(time.perf_counter() - t0) * 1000:.1f} ms")
 
         t0 = time.perf_counter()
-        apply_dark_theme(self)
-        dbg(f"apply_dark_theme: {(time.perf_counter() - t0) * 1000:.1f} ms")
+        self.setStyleSheet(STYLESHEET)
+        dbg(f"setStyleSheet: {(time.perf_counter() - t0) * 1000:.1f} ms")
 
         self._apply_initial_window_geometry()
         self._space_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Space), self)
@@ -271,6 +275,8 @@ class SessionPrepWindow(QMainWindow):
 
     def _log_startup_size_hints(self) -> None:
         """Log the largest propagated size hints for startup diagnosis."""
+        if not log.isEnabledFor(logging.DEBUG):
+            return
         phase_info = (
             f" phase_current={self._phase_tabs.currentIndex()}"
             f" phase_min_hint={_size_text(self._phase_tabs.minimumSizeHint())}"

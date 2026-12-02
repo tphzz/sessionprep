@@ -12,8 +12,6 @@ from typing import Any
 
 import numpy as np
 import soundfile as sf
-from scipy import fft
-from scipy.signal import ZoomFFT, resample_poly, stft as scipy_stft
 
 from .models import TrackContext
 from .paths import DEFAULT_STEREO_WINDOW_MS
@@ -588,6 +586,8 @@ def find_governing_and_next_peak(
 
 def _chunked_channel_true_peak(ch: np.ndarray, factor: int, chunk_size: int = 65536, pad: int = 64) -> float:
     """Compute oversampled peak of one 1-D channel in bounded-memory overlap-save blocks."""
+    from scipy.signal import resample_poly
+
     n = len(ch)
     if n <= chunk_size + 2 * pad:
         return float(np.max(np.abs(resample_poly(ch, factor, 1))))
@@ -807,12 +807,16 @@ def _whole_subsonic_ratio(ac: np.ndarray, samplerate: int, cutoff_hz: float, sil
     if last == n // 2:
         return 0.0
 
+    from scipy import fft
+
     if n <= 262144 or fft.next_fast_len(n, real=True) == n or last > n // 16:
         bins = fft.rfft(ac, norm="forward")[1:last + 1]
     else:
         # An exact-length FFT of a multi-minute, prime-length stem can need
         # several times the source's memory. Evaluate only the low-frequency
         # DFT bins in bounded blocks on the same whole-file frequency grid.
+        from scipy.signal import ZoomFFT
+
         width = 65536
         transform = ZoomFFT(width, [1 / n, (last + 1) / n], m=last, fs=1)
         radians = -2j * np.pi * np.arange(1, last + 1) / n
@@ -858,6 +862,8 @@ def _windowed_subsonic_ratios(
         s = i * hop_samples
         e = min(s + nperseg, original_size)
         rms_arr[i] = np.sqrt(np.mean(ac[s:e] ** 2))
+
+    from scipy.signal import stft as scipy_stft
 
     _f, _t, Zxx = scipy_stft(
         padded, fs=samplerate, nperseg=nperseg, nfft=nfft,

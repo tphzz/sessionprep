@@ -12,7 +12,6 @@ from threading import Lock
 from typing import Any
 
 import numpy as np
-from scipy import signal
 
 
 @dataclass(frozen=True)
@@ -42,6 +41,8 @@ class RepairRecipe:
 
 @lru_cache(maxsize=16)
 def _ultrasonic_taps(sample_rate: int) -> np.ndarray:
+    from scipy import signal
+
     # 20–24 kHz transition. The extra design margin keeps the whole stopband
     # below -80 dB, including its first sidelobe.
     count, beta = signal.kaiserord(86, 4000 / (sample_rate / 2))
@@ -50,6 +51,8 @@ def _ultrasonic_taps(sample_rate: int) -> np.ndarray:
 
 def _apply_highpass(data, sos):
     """Carry the IIR history across blocks and retire inaudibly small delay states."""
+    from scipy import signal
+
     state = np.zeros((len(sos), 2, *data.shape[1:]), dtype=np.float64)
     output = np.empty_like(data)
     for start in range(0, len(data), 4096):
@@ -80,6 +83,8 @@ def render_corrected(audio: np.ndarray, sample_rate: int, recipe: RepairRecipe) 
         raise ValueError("High-pass cutoff must be below Nyquist")
     if not recipe.active or not data.size:
         return data
+
+    from scipy import signal
 
     result = np.asarray(data, dtype=np.float64)
     if recipe.low_cut_hz is not None or recipe.dc_remove:
@@ -382,6 +387,8 @@ class _BandGeometry:
 
 
 def _build_band_geometry(width: int, rate: Any, low: Any, high: Any) -> _BandGeometry:
+    from scipy import signal
+
     bin_hz = rate / width
     nyquist = rate / 2
     freqs = np.fft.rfftfreq(width, 1 / rate)
@@ -422,6 +429,8 @@ def _find_local_peaks(powers: np.ndarray) -> np.ndarray:
     left = powers[:-2]
     right = powers[2:]
     if np.any(mid == right):
+        from scipy import signal
+
         return signal.find_peaks(powers)[0]
     return np.flatnonzero((mid > left) & (mid > right)) + 1
 

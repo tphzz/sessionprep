@@ -8,7 +8,6 @@ import os
 from typing import Any
 
 import numpy as np
-from scipy.signal import resample_poly
 
 from ..audio import (
     INACTIVE_NORMALIZATION_CLASSIFICATIONS,
@@ -165,6 +164,8 @@ def adapt_for_target(
 def resample_if_needed(buf: np.ndarray, src_sr: int, dst_sr: int) -> np.ndarray:
     if src_sr <= 0 or dst_sr <= 0 or src_sr == dst_sr or buf.shape[0] == 0:
         return buf
+    from scipy.signal import resample_poly
+
     gcd = math.gcd(src_sr, dst_sr)
     return np.asarray(resample_poly(buf, dst_sr // gcd, src_sr // gcd, axis=0), dtype=np.float64)
 

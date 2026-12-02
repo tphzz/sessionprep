@@ -275,7 +275,13 @@ def _list_cache_files(cache_dirs: Sequence[Path]) -> list[Path]:
             root_resolved = cdir.resolve()
             with os.scandir(cdir) as it:
                 for entry in it:
-                    if not (entry.is_file() and _is_cache_filename(entry.name)):
+                    if not _is_cache_filename(entry.name):
+                        continue
+                    if not entry.is_symlink():
+                        if entry.is_file(follow_symlinks=False):
+                            found.append(root_resolved / entry.name)
+                        continue
+                    if not entry.is_file(follow_symlinks=True):
                         continue
                     resolved = Path(entry.path).resolve()
                     if resolved.is_relative_to(root_resolved):
@@ -323,7 +329,7 @@ class AaxPluginCatalog:
             else all_files
         )
         installed_bundles: set[str] | None = None
-        if verify_installed:
+        if verify_installed and target_files:
             resolved_plugin_dirs = (
                 tuple(Path(p) for p in plugin_dirs) if plugin_dirs is not None else default_aax_plugin_dirs()
             )

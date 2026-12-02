@@ -7,7 +7,6 @@ from functools import lru_cache
 from typing import Any
 
 import numpy as np
-from scipy import fft, signal
 
 from .audio import validate_analysis_level
 
@@ -90,6 +89,8 @@ class _EndpointBand:
     """A decimated baseband measurement at DC or Nyquist, with a known FIR support."""
 
     def __init__(self, channel, width, high):
+        from scipy import signal
+
         self.channel = channel
         self.high = high
         self.width = width
@@ -169,6 +170,8 @@ class _EdgeLine:
 @lru_cache(maxsize=32)
 def _bias_weights(count, alternating):
     """Unit response at DC or Nyquist, evaluated at the observation rate."""
+    from scipy import signal
+
     taper = signal.windows.blackmanharris(count)
     taper /= taper.sum()
     if alternating:
@@ -369,6 +372,8 @@ class _WindowAmplitudeSpec:
 
 
 def _window_amplitudes(channel: np.ndarray, spec: _WindowAmplitudeSpec):
+    from scipy import fft
+
     start, stop = spec.start, spec.stop
     rate, weights, n_fft, cutoffs = spec.rate, spec.weights, spec.n_fft, spec.cutoffs
     quantum, bands, previous = spec.quantum, spec.bands, spec.previous
@@ -467,6 +472,8 @@ def _peak_spectrogram(channels, rate, width, hop, window, frequencies, max_colum
         centers, ncols, column, times, n_fft, first, last,
         lower_count, cutoffs, edges, empty_rows, nearest_empty,
     ) = _build_spectrogram_grid(frames, rate, width, hop, frequencies, max_columns)
+    from scipy import signal
+
     levels = np.full((len(frequencies), ncols), -200.0, dtype=np.float32)
     taper = signal.get_window(window, width)
 

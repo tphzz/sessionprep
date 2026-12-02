@@ -401,7 +401,10 @@ class SignalFlowController(QObject):
         if dp is None:
             self._update_tab_chrome(None, {})
             return
-        self.refresh_template_topology()
+        if self._state.session is not None:
+            self.refresh_template_topology()
+        else:
+            self._current_topology = None
         dp_state = self._dp_state()
         graph_dict = dp_state.get("signal_flow")
         overrides = dp_state.get("bus_fader_overrides") or {}

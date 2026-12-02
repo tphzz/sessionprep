@@ -122,7 +122,6 @@ class DawSetupPage(QWidget):
 
     def _build_waveform_panel(self) -> WaveformPanel:
         panel = WaveformPanel(analysis_mode=False)
-        panel.setVisible(True)
 
         self.strip_toggle_btn = _SpaceSafeToolButton(panel)
         self.strip_toggle_btn.setText("\u2713 Strip Silence")

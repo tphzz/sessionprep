@@ -389,12 +389,12 @@ def _has_desktop_style(app: QApplication) -> bool:
     )
 
 
-def apply_dark_theme(window: QWidget) -> None:
-    """Apply the dark palette and stylesheet to the application and window."""
+def apply_dark_app_style() -> None:
+    """Install the dark Fusion proxy style and palette on the QApplication."""
     global _desktop_style
-    if isinstance(window, QApplication):
-        raise TypeError("apply_dark_theme() expects a QWidget, not QApplication")
     app = QApplication.instance()
+    if not isinstance(app, QApplication):
+        return
 
     palette = QPalette()
     bg = QColor(COLORS["bg"])
@@ -421,10 +421,16 @@ def apply_dark_theme(window: QWidget) -> None:
     palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Text, QColor("#666666"))
     palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.ButtonText, QColor("#666666"))
 
-    if isinstance(app, QApplication):
-        if not _has_desktop_style(app):
-            style = _DesktopStyle("Fusion")
-            app.setStyle(style)
-            _desktop_style = style
-        app.setPalette(palette)
+    if not _has_desktop_style(app):
+        style = _DesktopStyle("Fusion")
+        app.setStyle(style)
+        _desktop_style = style
+    app.setPalette(palette)
+
+
+def apply_dark_theme(window: QWidget) -> None:
+    """Apply the dark palette and stylesheet to the application and window."""
+    if isinstance(window, QApplication):
+        raise TypeError("apply_dark_theme() expects a QWidget, not QApplication")
+    apply_dark_app_style()
     window.setStyleSheet(STYLESHEET)

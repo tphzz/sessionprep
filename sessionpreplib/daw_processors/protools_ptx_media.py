@@ -21,7 +21,6 @@ import tempfile
 import time
 
 import numpy as np
-from scipy.signal import resample_poly
 import soundfile as sf
 
 from ..models import TrackContext
@@ -229,6 +228,8 @@ def _stream_convert_same_rate(src: Path, dst: Path, spec: TargetAudioSpec, chann
 
 def _stream_resample_wav(src: Path, dst: Path, spec: TargetAudioSpec, src_sr: int, channels: int) -> tuple[int, int]:
     """Single-pass seek-free polyphase-aligned overlap-save resampler."""
+    from scipy.signal import resample_poly
+
     divisor = math.gcd(spec.sample_rate, src_sr)
     up, down = spec.sample_rate // divisor, src_sr // divisor
     step = max(down, (_SRC_BLOCK_FRAMES // down) * down)
@@ -290,6 +291,8 @@ def _convert_and_write_wav(src: Path, dst: Path, spec: TargetAudioSpec) -> tuple
     arr = np.asarray(samples, dtype=np.float64)
     if not np.all(np.isfinite(arr)):
         raise ValueError(f"Non-finite audio samples in {src.name}")
+    from scipy.signal import resample_poly
+
     divisor = math.gcd(spec.sample_rate, src_sr)
     arr = resample_poly(arr, spec.sample_rate // divisor, src_sr // divisor, axis=0)
     if spec.bit_depth in (16, 24):

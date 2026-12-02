@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (
 from sessionpreplib.daw_processors.protools import default_protools_templates_dir
 from sessionpreplib.daw_processors.protools_ptx import PROTOOLS_TRIM_PLUGIN_LABELS
 from sessionpreplib.models import ParamHelp, ParamSpec
-from sessionpreplib.ptx import AaxTrimAvailability, probe_supported_trim_plugins
+from sessionpreplib.ptx.aax_catalog import AaxTrimAvailability, probe_supported_trim_plugins
 
 from ..theme import COLORS
 from .param_form import _PARAM_ROW_STYLE, _RowHelpButton, _build_tooltip

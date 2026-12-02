@@ -141,6 +141,4 @@ class TopologyPage(QWidget):
 
     @staticmethod
     def _build_waveform_panel() -> WaveformPanel:
-        panel = WaveformPanel(analysis_mode=False)
-        panel.setVisible(True)
-        return panel
+        return WaveformPanel(analysis_mode=False)

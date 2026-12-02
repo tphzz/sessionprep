@@ -1,35 +1,159 @@
+from __future__ import annotations
+
 import os
 import sys
 import argparse
 from io import TextIOWrapper
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
-from sessionpreplib.logging_setup import setup_logging
-
-try:
-    from rich.console import Console
-    from rich.table import Table
-    from rich.panel import Panel
-    from rich.progress import Progress, SpinnerColumn, BarColumn, TextColumn
+if TYPE_CHECKING:
     from rich import box
-except ImportError:
-    print("Error: The 'rich' library is required for the CLI but not installed.", file=sys.stderr)
-    print("Please install it with: pip install sessionprep[cli] (or uv sync --extra cli)", file=sys.stderr)
-    sys.exit(1)
+    from rich.console import Console
+    from rich.panel import Panel
+    from rich.progress import BarColumn, Progress, SpinnerColumn, TextColumn
+    from rich.table import Table
+    from sessionpreplib.audio import AUDIO_EXTENSIONS, discover_audio_files
+    from sessionpreplib.config import default_config, merge_configs, validate_config_fields
+    from sessionpreplib.detectors import default_detectors
+    from sessionpreplib.events import EventBus
+    from sessionpreplib.file_io import BACKUP_RECEIPT_SUFFIX
+    from sessionpreplib.logging_setup import setup_logging
+    from sessionpreplib.pipeline import Pipeline, load_session
+    from sessionpreplib.processors import default_processors
+    from sessionpreplib.rendering import build_diagnostic_summary, render_diagnostic_summary_text
+    from sessionpreplib.reports import build_warnings, format_boundary_settling, generate_report, save_json
+    from sessionpreplib.utils import protools_sort_key
 
-from sessionpreplib import __version__
-from sessionpreplib.pipeline import Pipeline, load_session
-from sessionpreplib.detectors import default_detectors
-from sessionpreplib.processors import default_processors
-from sessionpreplib.config import default_config, merge_configs, validate_config_fields
-from sessionpreplib.rendering import build_diagnostic_summary, render_diagnostic_summary_text
-from sessionpreplib.reports import build_warnings, format_boundary_settling, generate_report, save_json
-from sessionpreplib.utils import protools_sort_key
-from sessionpreplib.audio import AUDIO_EXTENSIONS, discover_audio_files
-from sessionpreplib.events import EventBus
-from sessionpreplib.file_io import BACKUP_RECEIPT_SUFFIX
+_CLI_RUNTIME_LOADED = False
 
-console = Console()
+_CLI_RUNTIME_EXPORTS = frozenset({
+    "box",
+    "Console",
+    "Panel",
+    "BarColumn",
+    "Progress",
+    "SpinnerColumn",
+    "TextColumn",
+    "Table",
+    "console",
+    "AUDIO_EXTENSIONS",
+    "discover_audio_files",
+    "default_config",
+    "merge_configs",
+    "validate_config_fields",
+    "default_detectors",
+    "EventBus",
+    "BACKUP_RECEIPT_SUFFIX",
+    "setup_logging",
+    "Pipeline",
+    "load_session",
+    "default_processors",
+    "build_diagnostic_summary",
+    "render_diagnostic_summary_text",
+    "build_warnings",
+    "format_boundary_settling",
+    "generate_report",
+    "save_json",
+    "protools_sort_key",
+})
+
+
+def _load_rich_runtime() -> dict[str, Any]:
+    """Import Rich components on demand for CLI rendering."""
+    try:
+        from rich import box as _box
+        from rich.console import Console as _Console
+        from rich.panel import Panel as _Panel
+        from rich.progress import (
+            BarColumn as _BarColumn,
+            Progress as _Progress,
+            SpinnerColumn as _SpinnerColumn,
+            TextColumn as _TextColumn,
+        )
+        from rich.table import Table as _Table
+    except ImportError:
+        print("Error: The 'rich' library is required for the CLI but not installed.", file=sys.stderr)
+        print("Please install it with: pip install sessionprep[cli] (or uv sync --extra cli)", file=sys.stderr)
+        sys.exit(1)
+    return {
+        "box": _box,
+        "Console": _Console,
+        "Panel": _Panel,
+        "BarColumn": _BarColumn,
+        "Progress": _Progress,
+        "SpinnerColumn": _SpinnerColumn,
+        "TextColumn": _TextColumn,
+        "Table": _Table,
+        "console": _Console(),
+    }
+
+
+def _load_cli_runtime() -> None:
+    """Import heavy Rich and sessionpreplib modules only after CLI arguments parse."""
+    global _CLI_RUNTIME_LOADED
+    if _CLI_RUNTIME_LOADED:
+        return
+    rich_exports = _load_rich_runtime()
+    from sessionpreplib import audio, config, detectors, events, file_io, logging_setup
+    from sessionpreplib import pipeline, processors, rendering, reports, utils
+
+    exports: dict[str, Any] = {
+        **rich_exports,
+        "AUDIO_EXTENSIONS": audio.AUDIO_EXTENSIONS,
+        "discover_audio_files": audio.discover_audio_files,
+        "default_config": config.default_config,
+        "merge_configs": config.merge_configs,
+        "validate_config_fields": config.validate_config_fields,
+        "default_detectors": detectors.default_detectors,
+        "EventBus": events.EventBus,
+        "BACKUP_RECEIPT_SUFFIX": file_io.BACKUP_RECEIPT_SUFFIX,
+        "setup_logging": logging_setup.setup_logging,
+        "Pipeline": pipeline.Pipeline,
+        "load_session": pipeline.load_session,
+        "default_processors": processors.default_processors,
+        "build_diagnostic_summary": rendering.build_diagnostic_summary,
+        "render_diagnostic_summary_text": rendering.render_diagnostic_summary_text,
+        "build_warnings": reports.build_warnings,
+        "format_boundary_settling": reports.format_boundary_settling,
+        "generate_report": reports.generate_report,
+        "save_json": reports.save_json,
+        "protools_sort_key": utils.protools_sort_key,
+    }
+    module_globals = globals()
+    for name, value in exports.items():
+        module_globals.setdefault(name, value)
+    _CLI_RUNTIME_LOADED = True
+
+
+def _get_console() -> Console:
+    """Return the active CLI Rich Console, initializing the CLI runtime on first use."""
+    _load_cli_runtime()
+    active_console: Console = globals()["console"]
+    return active_console
+
+
+def __getattr__(name: str) -> Any:
+    """Resolve deferred CLI module exports on first attribute access."""
+    if name == "__version__":
+        from sessionpreplib._version import __version__
+
+        globals()["__version__"] = __version__
+        return __version__
+    if name in _CLI_RUNTIME_EXPORTS:
+        _load_cli_runtime()
+        return globals()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+class _LazyVersionAction(argparse.Action):
+    """Resolve ``sessionpreplib._version`` only when ``--version`` is passed."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        from sessionpreplib._version import __version__
+
+        sys.stdout.write(f"sessionprep {__version__}\n")
+        parser.exit()
 
 
 def positive_int(value):
@@ -107,7 +231,13 @@ def parse_arguments():
         description="SessionPrep",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    parser.add_argument("--version", action="version", version=f"sessionprep {__version__}")
+    parser.add_argument(
+        "--version",
+        nargs=0,
+        default=argparse.SUPPRESS,
+        action=_LazyVersionAction,
+        help="show program's version number and exit",
+    )
     parser.add_argument("directory", type=str, help="Source directory containing audio tracks (.wav, .aif, .aiff)")
     parser.add_argument("--target_rms", type=float, default=-18.0, help="Target RMS level (dBFS)")
     parser.add_argument("--target_peak", type=float, default=-6.0, help="Peak ceiling / Peak-target level (dBFS)")
@@ -140,6 +270,7 @@ def parse_arguments():
 # ---------------------------------------------------------------------------
 
 def print_diagnostic_summary(summary):
+    console = _get_console()
     problems = summary.get("problems") or []
     attention = summary.get("attention") or []
     information = summary.get("information") or []
@@ -197,6 +328,7 @@ def print_diagnostic_summary(summary):
 
 def _prepare_cli_destinations(source, output, backup, filenames, report, json_report):
     """Check every requested write against the input audio, rendered audio and backups."""
+    _load_cli_runtime()
     source, output = Path(source).resolve(), Path(output).resolve()
     backup = Path(backup).resolve() if backup is not None else None
     if backup is None and output == source:
@@ -275,6 +407,7 @@ def _resolve_cli_force_peak(args) -> str:
 
 
 def _build_cli_config(args, source_dir: str) -> dict:
+    _load_cli_runtime()
     cli_overrides = {
         "target_rms": args.target_rms,
         "target_peak": args.target_peak,
@@ -316,6 +449,7 @@ def _build_cli_config(args, source_dir: str) -> dict:
 
 
 def _print_header_and_groups(args, is_overwriting: bool, session=None) -> None:
+    console = _get_console()
     if session is None:
         rms_anchor_label = f"{args.rms_anchor}" + (
             f" P{args.rms_percentile:g}" if args.rms_anchor == "percentile" else ""
@@ -366,6 +500,7 @@ def _print_header_and_groups(args, is_overwriting: bool, session=None) -> None:
 def _load_and_analyze_cli_session(
     args, source_dir: str, output_dir: str, backup_dir: str | None, config: dict, pipeline: Pipeline, event_bus: EventBus,
 ):
+    console = _get_console()
     with Progress(
         SpinnerColumn(), TextColumn("[progress.description]{task.description}"),
         BarColumn(), TextColumn("{task.completed}/{task.total}"), console=console,
@@ -402,6 +537,7 @@ def _load_and_analyze_cli_session(
 
 
 def _print_repair_notices(session) -> None:
+    console = _get_console()
     flags = {"dc_remove": "dc", "low_cut": "subsonic", "ultrasonic": "ultrasonic"}
     for track in session.tracks:
         if track.repair_recipe.active:
@@ -418,6 +554,7 @@ def _print_repair_notices(session) -> None:
 
 
 def _print_fader_table(session, write_errors: dict[str, str]) -> None:
+    console = _get_console()
     table = Table(box=box.ROUNDED, title="Fader Offsets")
     table.add_column("Track", style="cyan", max_width=30)
     table.add_column("Format", style="dim")
@@ -456,6 +593,7 @@ def _print_fader_table(session, write_errors: dict[str, str]) -> None:
 
 
 def _execute_cli_session(args, session, pipeline: Pipeline, event_bus: EventBus, output_dir: str, backup_dir: str | None, is_overwriting: bool, config: dict, diagnostic_summary: dict) -> int:
+    console = _get_console()
     with Progress(
         SpinnerColumn(), TextColumn("[progress.description]{task.description}"),
         BarColumn(), TextColumn("{task.completed}/{task.total}"), console=console,
@@ -492,6 +630,7 @@ def process_files():
             and sys.stdout.errors in {"strict", "surrogateescape", "surrogatepass"}):
         sys.stdout.reconfigure(errors="backslashreplace")
     args = parse_arguments()
+    console = _get_console()
     setup_logging()
     source_dir = args.directory
     if not os.path.isdir(source_dir):

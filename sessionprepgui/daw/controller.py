@@ -343,6 +343,8 @@ class DawTransferController(QObject):
 
     def on_phase_entered(self) -> None:
         """Evaluate Phase 3 default UI state (such as Strip Silence waveform auto-expand)."""
+        if self._state.session is not None and self.signal_flow_ctrl.current_topology is None:
+            self.sync_protools_ui_mode()
         self.strip_ctrl.maybe_auto_expand_for_strip_silence()
 
     def sync_protools_ui_mode(self) -> None:
@@ -359,7 +361,12 @@ class DawTransferController(QObject):
             return
         self.signal_flow_ctrl.sync_from_session()
         if mode == "dawproject":
-            self._refresh_dawproject_readiness()
+            if self._state.session is not None or self._shell.current_phase() == _PHASE_SETUP:
+                self._refresh_dawproject_readiness()
+                self.update_lifecycle_buttons()
+            else:
+                self._dawproject_ready = None
+                self._last_dawproject_audit_warnings = ()
             self._sync_dawproject_summary()
             return
         self._refresh_protools_summary_text()
