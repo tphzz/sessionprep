@@ -32,6 +32,11 @@
   #define AppCli "sessionprep-" + ARCH_SUFFIX + ".exe"
 #endif
 #define AppIconSrc      "..\..\sessionprepgui\res\sessionprep.ico"
+#if VER >= 0x06040000
+  #define AppIconHash   GetSHA256OfFile(AddBackslash(SourcePath) + AppIconSrc)
+#else
+  #define AppIconHash   GetSHA1OfFile(AddBackslash(SourcePath) + AppIconSrc)
+#endif
 
 ; ---------------------------------------------------------------------------
 ; Setup
@@ -113,21 +118,27 @@ Name: "addtopath"; \
 ; ---------------------------------------------------------------------------
 
 [Files]
-#if ARCH_SUFFIX == "win-universal"
-Source: "..\..\{#DIST_DIR}\x64\sessionprep-gui.dist\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs; Check: not IsArm64
-Source: "..\..\{#DIST_DIR}\x64\sessionprep.dist\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs; Check: not IsArm64
-Source: "..\..\{#DIST_DIR}\arm64\sessionprep-gui.dist\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs; Check: IsArm64
-Source: "..\..\{#DIST_DIR}\arm64\sessionprep.dist\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs; Check: IsArm64
-#else
-Source: "..\..\{#DIST_DIR}\sessionprep-gui.dist\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs
-Source: "..\..\{#DIST_DIR}\sessionprep.dist\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs
-#endif
-
 ; Icon, used by the uninstaller entry and shortcuts.
+; Placed before architecture-specific solid blocks so x64 installs never
+; decompress the skipped arm64 payload to reach it, and skipped on upgrades
+; when an identical icon already exists so Windows shell/taskhostw icon handles
+; cannot stall DeleteFileW. Note: restartreplace applies in admin (all-users)
+; mode and is ignored in non-admin per-user installs.
 Source: "{#AppIconSrc}"; \
   DestDir: "{app}"; \
   DestName: "sessionprep.ico"; \
-  Flags: ignoreversion
+  Flags: ignoreversion restartreplace; \
+  Check: NeedsIconInstall
+
+#if ARCH_SUFFIX == "win-universal"
+Source: "..\..\{#DIST_DIR}\x64\sessionprep-gui.dist\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs solidbreak; Check: not IsArm64
+Source: "..\..\{#DIST_DIR}\x64\sessionprep.dist\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs; Check: not IsArm64
+Source: "..\..\{#DIST_DIR}\arm64\sessionprep-gui.dist\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs solidbreak; Check: IsArm64
+Source: "..\..\{#DIST_DIR}\arm64\sessionprep.dist\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs; Check: IsArm64
+#else
+Source: "..\..\{#DIST_DIR}\sessionprep-gui.dist\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs solidbreak
+Source: "..\..\{#DIST_DIR}\sessionprep.dist\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs
+#endif
 
 ; ---------------------------------------------------------------------------
 ; Shortcuts
@@ -139,11 +150,43 @@ Name: "{group}\{#AppName}"; \
   IconFilename: "{app}\sessionprep.ico"; \
   Tasks: startmenu
 
+[UninstallDelete]
+; Ensure sessionprep.ico and an empty install folder are removed even if a
+; reinstall skipped writing an already-present icon without a prior unins000.dat.
+Type: files; Name: "{app}\sessionprep.ico"
+Type: dirifempty; Name: "{app}"
+
 ; ---------------------------------------------------------------------------
 ; Code - PATH add/remove
 ; ---------------------------------------------------------------------------
 
 [Code]
+
+{ Avoid deleting/replacing an identical sessionprep.ico during in-place upgrades;
+  Windows shell/taskhostw icon-cache handles can otherwise block DeleteFileW. }
+function NeedsIconInstall: Boolean;
+var
+  IconPath: string;
+begin
+  IconPath := ExpandConstant('{app}\sessionprep.ico');
+  if not FileExists(IconPath) then
+  begin
+    Result := True;
+    Exit;
+  end;
+  try
+#if VER >= 0x06040000
+    Result := CompareText(GetSHA256OfFile(IconPath), '{#AppIconHash}') <> 0;
+#else
+    Result := CompareText(GetSHA1OfFile(IconPath), '{#AppIconHash}') <> 0;
+#endif
+  except
+    { If the existing icon cannot even be opened for hashing, leave it alone
+      rather than stalling the install on a locked file. }
+    Log('Skipping sessionprep.ico update: ' + GetExceptionMessage);
+    Result := False;
+  end;
+end;
 
 #if ARCH_SUFFIX == "win-universal"
 function GetGuiExe(Param: String): String;

@@ -154,3 +154,30 @@ def test_inno_compile_uses_iscc_path_as_one_argument(inno_environment, monkeypat
     installer.compile_installer(stage, output, "0.3.5", "win-x64", "dist_nuitka")
     assert calls[0][0] == str(selected.resolve())
     assert calls[0][1] == "/O" + str(output)
+
+
+def test_inno_universal_isolates_arch_solid_blocks_and_guards_icon_overwrite():
+    text = (ROOT / "packaging/windows/sessionprep-common.isinc").read_text(encoding="utf-8")
+    files_section = text.split("[Files]", 1)[1].split("[Icons]", 1)[0]
+
+    icon_pos = files_section.index('DestName: "sessionprep.ico"')
+    x64_pos = files_section.index(r"x64\sessionprep-gui.dist\*")
+    arm64_pos = files_section.index(r"arm64\sessionprep-gui.dist\*")
+    assert icon_pos < x64_pos < arm64_pos
+
+    icon_block = files_section[:x64_pos]
+    assert "Check: NeedsIconInstall" in icon_block
+    assert "restartreplace" in icon_block
+    assert "GetSHA256OfFile(AddBackslash(SourcePath) + AppIconSrc)" in text
+    assert "GetSHA1OfFile(AddBackslash(SourcePath) + AppIconSrc)" in text
+    assert "function NeedsIconInstall: Boolean;" in text
+
+    for line in files_section.splitlines():
+        if "sessionprep-gui.dist" in line:
+            assert "solidbreak" in line
+        elif "sessionprep.dist" in line:
+            assert "solidbreak" not in line
+
+    uninstall_section = text.split("[UninstallDelete]", 1)[1].split("[Code]", 1)[0]
+    assert 'Name: "{app}\\sessionprep.ico"' in uninstall_section
+    assert 'Type: dirifempty; Name: "{app}"' in uninstall_section
