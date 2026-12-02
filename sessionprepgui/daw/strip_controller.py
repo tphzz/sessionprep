@@ -50,6 +50,7 @@ from sessionpreplib.strip_silence import (
 from ..theme import COLORS
 from ..tracks.table_widgets import _PHASE_SETUP, _SortableItem
 from ..waveform.compute import WaveformLoadWorker
+from ..waveform.detach import WaveformDetachController
 from ..waveform.peakcache import peak_source_key
 from .gap_mode_selector import GAP_MODE_PLAY, GAP_MODE_SKIP, GAP_MODE_STOP
 
@@ -268,6 +269,13 @@ class StripSilencePreviewController(QObject):
         self._audio_worker: _Phase3AudioWorker | None = None
         self._wf_worker: WaveformLoadWorker | None = None
         self._env_worker: _StripEnvelopeWorker | None = None
+        self.detach_ctrl = WaveformDetachController(
+            self._page.wf_panel,
+            self._page.v_splitter,
+            phase_title="DAW Transfer",
+            on_toggle_playback=self.toggle_play,
+            parent=self,
+        )
 
         self._connect_signals()
 
@@ -339,9 +347,14 @@ class StripSilencePreviewController(QObject):
         if self._page.wf_panel.is_expanded() and self._active_entry_id:
             self._load_active_entry_audio(force=True)
 
+    def set_phase_active(self, active: bool) -> None:
+        """Show/hide a detached Phase 3 waveform window to follow the active phase tab."""
+        self.detach_ctrl.set_owner_active(active)
+
     def dispose(self) -> None:
         """Stop playback and wait for all background preview threads cleanly."""
         self.stop_preview(return_to_start=False)
+        self.detach_ctrl.dispose()
         self._cancel_workers(wait=True)
 
     def _cancel_workers(self, *, wait: bool) -> None:

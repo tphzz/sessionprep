@@ -22,20 +22,35 @@ _SEVERITY_BORDER = {
 }
 
 
-def issue_y_bounds(issue, height, mode, channels, axis_min, axis_max, linear):
+def issue_y_bounds(
+    issue,
+    height,
+    mode,
+    channels,
+    axis_min,
+    axis_max,
+    linear,
+    *,
+    vscroll_px: int = 0,
+    lane_height: float | None = None,
+):
     """Return the visible half-open pixel interval for painting and hit testing."""
+    h_int = max(0, int(height))
     if mode == "waveform" and issue.channel is not None:
-        if not 0 <= issue.channel < channels:
+        if not 0 <= issue.channel < channels or h_int <= 0:
             return 0, 0
-        return int(height * issue.channel / channels), int(height * (issue.channel + 1) / channels)
+        lh = lane_height if (lane_height is not None and lane_height > 0.0) else (height / channels)
+        top = max(0, min(h_int, int(issue.channel * lh - vscroll_px)))
+        bottom = max(0, min(h_int, int((issue.channel + 1) * lh - vscroll_px)))
+        return (top, bottom) if bottom > top else (0, 0)
     if mode == "spectrogram" and axis_max > axis_min:
         def edge(hz, fallback):
             if hz is None:
                 return fallback
             axis_value = hz if linear else _hz_to_mel(hz)
-            return max(0, min(int(height), int(height * (axis_max - axis_value) / (axis_max - axis_min))))
-        return edge(issue.freq_max_hz, 0), edge(issue.freq_min_hz, int(height))
-    return 0, int(height)
+            return max(0, min(h_int, int(height * (axis_max - axis_value) / (axis_max - axis_min))))
+        return edge(issue.freq_max_hz, 0), edge(issue.freq_min_hz, h_int)
+    return 0, h_int
 
 
 def draw_issue_overlays(
@@ -53,6 +68,9 @@ def draw_issue_overlays(
     mel_view_min: float,
     mel_view_max: float,
     linear_frequency: bool = False,
+    *,
+    vscroll_px: int = 0,
+    lane_height: float | None = None,
 ):  # pylint: disable=too-many-positional-arguments
     """Draw detector issue overlays.  Works in both waveform and spectrogram modes."""
     if not issues or not enabled_overlays:
@@ -78,8 +96,17 @@ def draw_issue_overlays(
         rx = ix1
         rw = max(ix2 - ix1, 2)
 
-        ry, bottom = issue_y_bounds(issue, draw_h, display_mode, num_channels,
-                                    mel_view_min, mel_view_max, linear_frequency)
+        ry, bottom = issue_y_bounds(
+            issue,
+            draw_h,
+            display_mode,
+            num_channels,
+            mel_view_min,
+            mel_view_max,
+            linear_frequency,
+            vscroll_px=vscroll_px,
+            lane_height=lane_height,
+        )
         rh = bottom - ry
         if rh <= 0:
             continue

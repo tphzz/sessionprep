@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 from PySide6.QtCore import QObject, QSignalBlocker, QThread, QTimer, Qt, Signal, Slot
 from PySide6.QtGui import QAction
+from PySide6.QtWidgets import QSplitter, QWidget
 from shiboken6 import isValid
 
 from sessionpreplib.audio import get_window_samples
@@ -26,6 +27,7 @@ from ..shell import MainWindowShell
 from ..state import WorkspaceState
 from ..tracks.table_widgets import TrackCol, _PHASE_ANALYSIS, _PHASE_SETUP, _PHASE_TOPOLOGY, _TAB_FILE
 from ..waveform.compute import WaveformLoadWorker
+from ..waveform.detach import WaveformDetachController
 from ..waveform.peakcache import peak_source_key
 from .report import visualizable_issues
 
@@ -107,9 +109,44 @@ class TrackDetailController(QObject):
         self.waveform_unavailable_generation: int | None = None
         self._corrected_overlay_track: Any = None
         self._corrected_overlay_labels: set[str] = set()
+        self._phase_active: bool = False
+        parent_splitter = wf_panel.parentWidget() if isinstance(wf_panel, QWidget) else None
+        self.detach_ctrl: WaveformDetachController | None = (
+            WaveformDetachController(
+                wf_panel,
+                parent_splitter,
+                phase_title="Analysis & Preparation",
+                on_toggle_playback=self._toggle_phase2_playback,
+                parent=self,
+            )
+            if isinstance(parent_splitter, QSplitter)
+            else None
+        )
+        if self.detach_ctrl is not None and self._detail_tabs is not None:
+            self._detail_tabs.currentChanged.connect(lambda _idx: self._sync_detach_visibility())
+            self._sync_detach_visibility()
+
+    def set_phase_active(self, active: bool) -> None:
+        """Follow Phase 2 + File sub-tab visibility for any detached waveform window."""
+        self._phase_active = bool(active)
+        self._sync_detach_visibility()
+
+    def _sync_detach_visibility(self) -> None:
+        if self.detach_ctrl is not None:
+            on_file_tab = self._detail_tabs is None or self._detail_tabs.currentIndex() == _TAB_FILE
+            self.detach_ctrl.set_owner_active(self._phase_active and on_file_tab)
+
+    def _toggle_phase2_playback(self) -> None:
+        preview = self._repair_preview
+        if self._playback.is_playing or (preview is not None and preview.pending_play is not None):
+            self.stop()
+        elif self._state.current_track is not None:
+            self.play()
 
     def dispose(self) -> None:
         """Stop all detail waveform/audio load threads cleanly."""
+        if self.detach_ctrl is not None:
+            self.detach_ctrl.dispose()
         for attr in ("wf_worker", "audio_load_worker"):
             worker = getattr(self, attr, None)
             if isinstance(worker, QThread) and isValid(worker) and worker.isRunning():

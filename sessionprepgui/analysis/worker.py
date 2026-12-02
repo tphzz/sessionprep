@@ -535,7 +535,15 @@ class TopoMultiAudioWorker(QThread):
     completed = Signal(object, object, int, list)  # display, playback, sr, labels
     error = Signal(str)
 
-    def __init__(self, items: list, side: str, source_dir: str, parent=None):
+    def __init__(
+        self,
+        items: list,
+        side: str,
+        source_dir: str,
+        parent=None,
+        *,
+        pan_law_db: float = -3.0,
+    ):
         """
         Parameters
         ----------
@@ -546,12 +554,17 @@ class TopoMultiAudioWorker(QThread):
             ``"input"`` or ``"output"``.
         source_dir : str
             Root directory for source audio files.
+        pan_law_db : float
+            Mono-to-stereo centering pan law in dB (e.g. ``-3.0``, ``0.0``, ``-6.0``).
         """
         super().__init__(parent)
         self._items = items
         self._side = side
         self._source_dir = source_dir
+        self._pan_law_db = float(pan_law_db)
         self._cancelled = False
+        self.lane_sides: list[int | None] = []
+        self.applied_gain_db: float = 0.0
 
     def cancel(self):
         self._cancelled = True
@@ -594,26 +607,47 @@ class TopoMultiAudioWorker(QThread):
         return None if self._cancelled else audio_cache
 
     @staticmethod
+    def _channel_stereo_side(orig_n_ch: int, orig_ch_idx: int) -> int | None:
+        """Map an original channel index to stereo side ``0`` (L), ``1`` (R), or ``None`` (center/mono)."""
+        if orig_n_ch <= 1:
+            return None
+        if orig_n_ch == 2:
+            return orig_ch_idx if orig_ch_idx in (0, 1) else None
+        if orig_n_ch == 3:
+            return orig_ch_idx if orig_ch_idx in (0, 1) else None
+        if orig_n_ch == 5:
+            return {0: 0, 1: 1, 2: None, 3: 0, 4: 1}.get(orig_ch_idx)
+        if orig_n_ch == 6:
+            return {0: 0, 1: 1, 2: None, 3: None, 4: 0, 5: 1}.get(orig_ch_idx)
+        if orig_n_ch == 8:
+            return {0: 0, 1: 1, 2: None, 3: None, 4: 0, 5: 1, 6: 0, 7: 1}.get(orig_ch_idx)
+        if orig_n_ch % 2 == 1 and orig_ch_idx == orig_n_ch - 1:
+            return None
+        return orig_ch_idx % 2
+
+    @staticmethod
     def _slice_and_label_channels(data, name: str, channels_to_keep) -> tuple:
         from sessionprepgui.waveform.panel import WaveformPanel
 
         if data.ndim == 1:
             data = data.reshape(-1, 1)
+        orig_n_ch = data.shape[1]
         if channels_to_keep is not None:
-            return data[:, channels_to_keep], [f"{name} Ch{c}" for c in channels_to_keep]
-        n_ch = data.shape[1]
-        names = WaveformPanel._CHANNEL_LABELS.get(n_ch)
+            sides = [TopoMultiAudioWorker._channel_stereo_side(orig_n_ch, c) for c in channels_to_keep]
+            return data[:, channels_to_keep], [f"{name} Ch{c}" for c in channels_to_keep], sides
+        names = WaveformPanel._CHANNEL_LABELS.get(orig_n_ch)
         labels = [
             f"{name} {names[c]}" if names and c < len(names) else f"{name} Ch{c}"
-            for c in range(n_ch)
+            for c in range(orig_n_ch)
         ]
-        return data, labels
+        sides = [TopoMultiAudioWorker._channel_stereo_side(orig_n_ch, c) for c in range(orig_n_ch)]
+        return data, labels, sides
 
     def _resolve_items(self, audio_cache: dict[str, tuple]):
         import os
         from sessionpreplib.topology import resolve_entry_audio
 
-        track_arrays, track_ch_counts, track_labels_list = [], [], []
+        track_arrays, track_ch_counts, track_labels_list, lane_sides = [], [], [], []
         sr = 44100
         for item in self._items:
             if self._cancelled:
@@ -634,16 +668,25 @@ class TopoMultiAudioWorker(QThread):
                     track_audio[src.input_filename] = (data_s, file_sr)
                     sr = file_sr
                 data = resolve_entry_audio(entry, track_audio)
-            sliced, ch_labels = self._slice_and_label_channels(data, name, channels_to_keep)
+            sliced, ch_labels, ch_sides = self._slice_and_label_channels(data, name, channels_to_keep)
             track_arrays.append(sliced)
             track_ch_counts.append(sliced.shape[1])
             track_labels_list.append(ch_labels)
-        return track_arrays, track_ch_counts, track_labels_list, sr
+            lane_sides.extend(ch_sides)
+        return track_arrays, track_ch_counts, track_labels_list, lane_sides, sr
 
     @staticmethod
-    def _assemble_display_and_playback(track_arrays, track_ch_counts, track_labels_list):
+    def _assemble_display_and_playback(
+        track_arrays,
+        track_ch_counts,
+        track_labels_list,
+        *,
+        pan_law_db: float = -3.0,
+    ):
         import numpy as np
+        from sessionpreplib.monitor import sum_tracks_for_monitoring
 
+        del track_ch_counts
         display_audio = []
         max_samples = max(a.shape[0] for a in track_arrays)
         for a in track_arrays:
@@ -653,15 +696,9 @@ class TopoMultiAudioWorker(QThread):
             for c in range(a.shape[1]):
                 display_audio.append(np.ascontiguousarray(a[:, c]))
 
-        max_ch = max(track_ch_counts)
-        playback = np.zeros((max_samples, max_ch), dtype=np.float64)
-        for a in track_arrays:
-            playback[:a.shape[0], :a.shape[1]] += a
-        playback /= len(track_arrays)
-        if playback.shape[1] == 1:
-            playback = playback[:, 0]
+        summed = sum_tracks_for_monitoring(track_arrays, pan_law_db=pan_law_db)
         labels = [lbl for lst in track_labels_list for lbl in lst]
-        return display_audio, playback, labels
+        return display_audio, summed.audio, labels, summed.applied_gain_db
 
     def run(self):
         import time
@@ -677,17 +714,20 @@ class TopoMultiAudioWorker(QThread):
             resolved = self._resolve_items(audio_cache)
             if resolved is None:
                 return
-            track_arrays, track_ch_counts, track_labels_list, sr = resolved
+            track_arrays, track_ch_counts, track_labels_list, lane_sides, sr = resolved
             if self._cancelled or not track_arrays:
                 return
-            display_audio, playback, labels = self._assemble_display_and_playback(
-                track_arrays, track_ch_counts, track_labels_list
+            display_audio, playback, labels, applied_gain_db = self._assemble_display_and_playback(
+                track_arrays, track_ch_counts, track_labels_list, pan_law_db=self._pan_law_db
             )
+            self.lane_sides = lane_sides
+            self.applied_gain_db = applied_gain_db
             log.debug(
-                "[Trace] TopoMultiAudioWorker finished %d items (Total: %.2f ms, Process/Stack: %.2f ms)",
+                "[Trace] TopoMultiAudioWorker finished %d items (Total: %.2f ms, Process/Stack: %.2f ms, Trim: %+.2f dB)",
                 len(self._items),
                 (time.perf_counter() - t0) * 1000,
                 (time.perf_counter() - t_process) * 1000,
+                applied_gain_db,
             )
             self.completed.emit(display_audio, playback, sr, labels)
         except Exception as exc:

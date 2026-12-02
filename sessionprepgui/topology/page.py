@@ -36,13 +36,13 @@ class TopologyPage(QWidget):
         self.wf_panel = self._build_waveform_panel()
         self.wf_toggle = self.wf_panel.disclosure_button
 
-        v_splitter = content_splitter(Qt.Orientation.Vertical)
-        v_splitter.addWidget(h_splitter)
-        v_splitter.addWidget(self.wf_panel)
-        v_splitter.setCollapsible(1, False)
-        v_splitter.setSizes([700, 300])
+        self.v_splitter = content_splitter(Qt.Orientation.Vertical)
+        self.v_splitter.addWidget(h_splitter)
+        self.v_splitter.addWidget(self.wf_panel)
+        self.v_splitter.setCollapsible(1, False)
+        self.v_splitter.setSizes([700, 300])
         self.wf_panel.set_expanded(False)
-        self.main_layout.addWidget(v_splitter, 1)
+        self.main_layout.addWidget(self.v_splitter, 1)
 
     def _build_toolbar(self, recursive_scan: bool) -> QToolBar:
         toolbar = QToolBar()

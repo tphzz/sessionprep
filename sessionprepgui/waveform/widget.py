@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Any
 
 import numpy as np
@@ -14,7 +15,7 @@ from PySide6.QtWidgets import QToolTip, QWidget
 from ..theme import COLORS
 from .compute import WaveformLoadWorker, _mel_to_hz  # noqa: F401 (re-export)
 from .overlay import draw_issue_overlays, draw_time_scale, issue_y_bounds
-from .renderer import WaveformRenderCtx, WaveformRenderer
+from .renderer import WAVEFORM_AMPLITUDE_FILL, WaveformRenderCtx, WaveformRenderer
 from .spectrogram import SpecRenderCtx, SpectrogramRenderer
 
 
@@ -34,10 +35,12 @@ class WaveformWidget(QWidget):
     """Draws per-channel audio waveforms with issue overlays and playback cursor."""
 
     position_clicked = Signal(int)  # sample index
+    vertical_scroll_changed = Signal(int, int, int)  # (value_px, page_step_px, max_scroll_px)
 
     _MARGIN_LEFT = 38
     _MARGIN_RIGHT = 38
     _MARGIN_BOTTOM = 20
+    _MIN_LANE_HEIGHT = 40
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -84,9 +87,12 @@ class WaveformWidget(QWidget):
         self._resize_timer.setSingleShot(True)
         self._resize_timer.setInterval(150)
         self._resize_timer.timeout.connect(self._flush_resize)
-        # Scroll inversion
+        # Scroll inversion & vertical lane scroll
         self._invert_h: bool = False
         self._invert_v: bool = False
+        self._vscroll_px: int = 0
+        self._channel_labels: tuple[str, ...] = ()
+        self._last_vscroll_state: tuple[int, int, int] = (0, 0, 0)
         # Scroll throttle
         self._scroll_pending: bool = False
         self._scroll_timer: QTimer = QTimer(self)
@@ -124,6 +130,8 @@ class WaveformWidget(QWidget):
         self._view_start = 0
         self._view_end = self._total_samples
         self._vscale = 1.0
+        self._vscroll_px = 0
+        self._channel_labels = ()
         self._issues = []
         self._governing_peak_sample = -1
         self._governing_peak_db = None
@@ -134,6 +142,7 @@ class WaveformWidget(QWidget):
             peak_dirty=bool(self._channels),
         )
         self._spec_renderer.reset(samplerate)
+        self._sync_vertical_scroll()
         self._invalidate_bg()
 
     def _peak_data_matches_current_waveform(self, peak_data) -> bool:
@@ -185,7 +194,10 @@ class WaveformWidget(QWidget):
             self._channels = []
             self._num_channels = 0
             self._total_samples = 0
+            self._vscroll_px = 0
+            self._channel_labels = ()
             self._wf_renderer.reset()
+        self._sync_vertical_scroll()
         self._invalidate_bg()
 
     def set_unavailable(self):
@@ -193,10 +205,13 @@ class WaveformWidget(QWidget):
         self._loading = False
         self._channels = []
         self._num_channels = self._total_samples = 0
+        self._vscroll_px = 0
+        self._channel_labels = ()
         self._governing_peak_sample = -1
         self._governing_peak_db = None
         self._wf_renderer.reset()
         self._spec_renderer.set_spec_data(None)
+        self._sync_vertical_scroll()
         self._invalidate_bg()
 
     def set_preview_mode(self, channels_count: int, total_samples: int,
@@ -219,6 +234,8 @@ class WaveformWidget(QWidget):
         self._view_start = 0
         self._view_end = max(1, self._total_samples)
         self._vscale = 1.0
+        self._vscroll_px = 0
+        self._channel_labels = ()
         self._rms_window_samples = 0
 
         self._wf_renderer.set_track_data(
@@ -238,6 +255,7 @@ class WaveformWidget(QWidget):
             self.set_loading(True)
             return False
         self._loading = False
+        self._sync_vertical_scroll()
         self._invalidate_bg()
         log.debug("[Trace] WaveformWidget.set_preview_mode finished in %.2f ms", (time.perf_counter() - t0) * 1000)
         return True
@@ -262,6 +280,7 @@ class WaveformWidget(QWidget):
             self._view_start = 0
             self._view_end = self._total_samples
             self._vscale = self._fit_vscale
+            self._vscroll_px = 0
         self._rms_window_samples = result["rms_window_samples"]
         self._wf_renderer.set_track_data(
             self._channels,
@@ -281,6 +300,7 @@ class WaveformWidget(QWidget):
             self._spec_renderer.reset(result["samplerate"])
             self._spec_renderer.set_spec_data(result.get("spec_db"))
         self._loading = False
+        self._sync_vertical_scroll()
         self._invalidate_bg()
         log.debug("[Trace] WaveformWidget.set_precomputed finished in %.2f ms", (time.perf_counter() - t0) * 1000)
 
@@ -346,7 +366,59 @@ class WaveformWidget(QWidget):
         offset = max(0, min(int(x / w * view_len), view_len - 1))
         return self._view_start + offset
 
+    def _lane_layout(self, draw_h: float) -> tuple[float, int]:
+        """Return ``(lane_h, content_h)`` enforcing ``_MIN_LANE_HEIGHT`` in Waveform mode."""
+        dh = max(0.0, float(draw_h))
+        if self._display_mode != "waveform" or self._num_channels <= 0 or dh <= 0.0:
+            return dh, int(dh)
+        lane_h = max(float(self._MIN_LANE_HEIGHT), dh / self._num_channels)
+        content_h = int(math.ceil(lane_h * self._num_channels))
+        return lane_h, content_h
+
+    def _compute_vertical_scroll_state(self, draw_h: int | None = None) -> tuple[int, int, int]:
+        page_step = max(0, (self.height() - self._MARGIN_BOTTOM) if draw_h is None else int(draw_h))
+        if self._loading or self._display_mode != "waveform" or self._num_channels <= 0 or page_step <= 0:
+            return 0, page_step, 0
+        _, content_h = self._lane_layout(page_step)
+        max_scroll = max(0, content_h - page_step)
+        value = max(0, min(self._vscroll_px, max_scroll))
+        return value, page_step, max_scroll
+
+    def _sync_vertical_scroll(self, draw_h: int | None = None) -> None:
+        value, page_step, max_scroll = self._compute_vertical_scroll_state(draw_h)
+        self._vscroll_px = value
+        state = (value, page_step, max_scroll)
+        if state != self._last_vscroll_state:
+            self._last_vscroll_state = state
+            self.vertical_scroll_changed.emit(value, page_step, max_scroll)
+
+    @property
+    def vertical_scroll_state(self) -> tuple[int, int, int]:
+        """Current ``(value_px, page_step_px, max_scroll_px)`` vertical scroll metrics."""
+        return self._compute_vertical_scroll_state()
+
+    def set_vertical_scroll(self, px: int) -> None:
+        """Scroll multi-channel waveform lanes vertically to pixel offset *px*."""
+        _, page_step, max_scroll = self._compute_vertical_scroll_state()
+        clamped = max(0, min(int(px), max_scroll))
+        changed = clamped != self._vscroll_px
+        self._vscroll_px = clamped
+        state = (clamped, page_step, max_scroll)
+        if state != self._last_vscroll_state:
+            self._last_vscroll_state = state
+            self.vertical_scroll_changed.emit(clamped, page_step, max_scroll)
+        if changed:
+            self._invalidate_bg()
+
+    def set_channel_labels(self, labels: list[str] | tuple[str, ...] | None) -> None:
+        """Set optional per-lane labels rendered subtly in the top-left of each lane."""
+        new_labels = tuple(str(lbl) for lbl in labels) if labels else ()
+        if new_labels != self._channel_labels:
+            self._channel_labels = new_labels
+            self._invalidate_bg()
+
     def _make_wf_ctx(self, x0: int, draw_w: int, draw_h: int) -> WaveformRenderCtx:
+        lane_h, _ = self._lane_layout(draw_h)
         return WaveformRenderCtx(
             x0=x0, draw_w=draw_w, draw_h=draw_h,
             margin_right=self._MARGIN_RIGHT,
@@ -356,6 +428,8 @@ class WaveformWidget(QWidget):
             show_rms_lr=self._show_rms_lr, show_rms_avg=self._show_rms_avg,
             show_markers=self._show_markers,
             wf_antialias=self._wf_antialias, wf_line_width=self._wf_line_width,
+            vscroll_px=self._vscroll_px, lane_height=lane_h,
+            channel_labels=self._channel_labels,
         )
 
     def _make_spec_ctx(self, x0: int, draw_w: int, draw_h: int) -> SpecRenderCtx:
@@ -397,7 +471,9 @@ class WaveformWidget(QWidget):
             return
 
         x0, draw_w = self._draw_area()
-        draw_h = h - self._MARGIN_BOTTOM
+        draw_h = max(0, h - self._MARGIN_BOTTOM)
+        self._sync_vertical_scroll(draw_h)
+        lane_h, _ = self._lane_layout(draw_h)
 
         if self._display_mode == "spectrogram":
             self._spec_renderer.paint(bg_painter, self._make_spec_ctx(x0, draw_w, draw_h))
@@ -411,6 +487,8 @@ class WaveformWidget(QWidget):
             self._display_mode, self._num_channels,
             self._spec_renderer.mel_view_min, self._spec_renderer.mel_view_max,
             self._spec_renderer.band != "full",
+            vscroll_px=self._vscroll_px,
+            lane_height=lane_h if self._display_mode == "waveform" else None,
         )
         draw_time_scale(bg_painter, x0, draw_w, draw_h,
                         self._view_start, self._view_end, self._samplerate)
@@ -595,19 +673,24 @@ class WaveformWidget(QWidget):
     def _paint_strip_threshold_lines(
         self, painter: QPainter, x0: int, draw_w: int, draw_h: float, thr_db: float
     ) -> None:
-        if self._display_mode == "spectrogram" or self._num_channels <= 0:
+        if self._display_mode == "spectrogram" or self._num_channels <= 0 or draw_h <= 0:
             return
         thr_lin = float(10.0 ** (thr_db / 20.0))
-        lane_h = draw_h / self._num_channels
+        lane_h, _ = self._lane_layout(draw_h)
         pen = QPen(QColor(230, 162, 60, 175), 1, Qt.PenStyle.DashLine)
         painter.setPen(pen)
         for ch in range(self._num_channels):
-            mid_y = ch * lane_h + lane_h / 2.0
-            dy = thr_lin * (lane_h / 2.0) * 0.85 * self._vscale
-            y_hi = max(ch * lane_h + 1, min((ch + 1) * lane_h - 1, mid_y - dy))
-            y_lo = max(ch * lane_h + 1, min((ch + 1) * lane_h - 1, mid_y + dy))
-            painter.drawLine(x0, int(round(y_hi)), x0 + draw_w, int(round(y_hi)))
-            painter.drawLine(x0, int(round(y_lo)), x0 + draw_w, int(round(y_lo)))
+            y_off = ch * lane_h - self._vscroll_px
+            if y_off + lane_h <= 0 or y_off >= draw_h:
+                continue
+            mid_y = y_off + lane_h / 2.0
+            dy = thr_lin * (lane_h / 2.0) * WAVEFORM_AMPLITUDE_FILL * self._vscale
+            y_hi = max(y_off + 1, min(y_off + lane_h - 1, mid_y - dy))
+            y_lo = max(y_off + 1, min(y_off + lane_h - 1, mid_y + dy))
+            if 0 <= y_hi < draw_h:
+                painter.drawLine(x0, int(round(y_hi)), x0 + draw_w, int(round(y_hi)))
+            if 0 <= y_lo < draw_h:
+                painter.drawLine(x0, int(round(y_lo)), x0 + draw_w, int(round(y_lo)))
         lbl = f"\u00b1Threshold: {thr_db:.1f} dB"
         painter.setFont(QFont("Consolas", 7))
         fm = painter.fontMetrics()
@@ -672,10 +755,10 @@ class WaveformWidget(QWidget):
             return -1, ""
         nch = self._num_channels
         if nch > 0 and draw_h > 0 and self._cursor_y_value is not None:
-            lane_h = draw_h / nch
+            lane_h, _ = self._lane_layout(draw_h)
             ch = min(self._cursor_y_channel, nch - 1)
-            mid_y = ch * lane_h + lane_h / 2.0
-            scale = (lane_h / 2.0) * 0.85 * self._vscale
+            mid_y = ch * lane_h - self._vscroll_px + lane_h / 2.0
+            scale = (lane_h / 2.0) * WAVEFORM_AMPLITUDE_FILL * self._vscale
             amp = abs(self._cursor_y_value)
             label = f"{20.0 * np.log10(amp):.1f} dBFS" if amp > 0 else "-\u221e dBFS"
             return int(mid_y - self._cursor_y_value * scale), label
@@ -685,6 +768,8 @@ class WaveformWidget(QWidget):
         self, painter: QPainter, w: int, x0: int, draw_w: int, draw_h: float
     ) -> None:
         mx, my = self._mouse_x, self._mouse_y
+        if my >= draw_h:
+            return
         painter.setPen(QPen(QColor(200, 200, 200, 60), 1, Qt.PenStyle.DashLine))
         painter.drawLine(0, my, w, my)
         if mx >= 0:
@@ -703,8 +788,8 @@ class WaveformWidget(QWidget):
                 painter.drawText(int(lx), tfm.ascent() + 2, time_label)
         if self._display_mode == "spectrogram":
             self._spec_renderer.draw_freq_guide(painter, self._make_spec_ctx(x0, draw_w, int(draw_h)), my)
-        elif self._num_channels > 0:
-            lane_h = draw_h / self._num_channels
+        elif self._num_channels > 0 and draw_h > 0:
+            lane_h, _ = self._lane_layout(draw_h)
             self._wf_renderer.draw_db_guide(
                 painter, self._make_wf_ctx(x0, draw_w, int(draw_h)), self._num_channels, lane_h, my
             )
@@ -715,6 +800,7 @@ class WaveformWidget(QWidget):
         if not self._is_resizing:
             self._is_resizing = True
             self._stale_pixmap = self._bg_pixmap
+        self._sync_vertical_scroll()
         self._resize_timer.start()
         # Invalidate deferred to _flush_resize for fast-draft dragging
         super().resizeEvent(event)
@@ -747,12 +833,12 @@ class WaveformWidget(QWidget):
                     self._cursor_y_value = None
             else:
                 nch = self._num_channels
-                if nch > 0 and draw_h > 0:
-                    lane_h = draw_h / nch
-                    ch = int(my / lane_h) if lane_h > 0 else 0
+                if nch > 0 and draw_h > 0 and 0 <= my < draw_h:
+                    lane_h, _ = self._lane_layout(draw_h)
+                    ch = int((my + self._vscroll_px) / lane_h) if lane_h > 0 else 0
                     ch = max(0, min(ch, nch - 1))
-                    mid_y = ch * lane_h + lane_h / 2.0
-                    scale = (lane_h / 2.0) * 0.85 * self._vscale
+                    mid_y = ch * lane_h - self._vscroll_px + lane_h / 2.0
+                    scale = (lane_h / 2.0) * WAVEFORM_AMPLITUDE_FILL * self._vscale
                     if scale > 0:
                         self._cursor_y_value = (mid_y - my) / scale
                         self._cursor_y_channel = ch
@@ -797,6 +883,7 @@ class WaveformWidget(QWidget):
                 rms_px = x0 + self._sample_to_x(self._wf_renderer.rms_max_sample, draw_w)
                 if abs(mx - rms_px) <= _MARKER_PX_TOL:
                     tips.append(f"Max RMS: {self._wf_renderer.rms_max_db:.1f} dBFS")
+        lane_h, _ = self._lane_layout(draw_h)
         for issue in self._issues:
             if issue.label not in self._enabled_overlays:
                 continue
@@ -804,9 +891,17 @@ class WaveformWidget(QWidget):
             s_end = issue.sample_end if issue.sample_end is not None else s_start
             if sample < s_start - tolerance or sample > s_end + tolerance:
                 continue
-            top, bottom = issue_y_bounds(issue, draw_h, self._display_mode, nch,
-                                         self._spec_renderer.mel_view_min, self._spec_renderer.mel_view_max,
-                                         self._spec_renderer.band != "full")
+            top, bottom = issue_y_bounds(
+                issue,
+                draw_h,
+                self._display_mode,
+                nch,
+                self._spec_renderer.mel_view_min,
+                self._spec_renderer.mel_view_max,
+                self._spec_renderer.band != "full",
+                vscroll_px=self._vscroll_px,
+                lane_height=lane_h if self._display_mode == "waveform" else None,
+            )
             if not top <= my < bottom or not x0 <= mx < x0 + draw_w:
                 continue
             tips.append(issue.description)
@@ -841,10 +936,26 @@ class WaveformWidget(QWidget):
             self._wheel_freq_scroll(delta)
         elif shift:
             self._wheel_horizontal_scroll(delta)
+        elif self._wheel_vertical_lane_scroll(delta):
+            pass
         else:
             event.ignore()
             return
         event.accept()
+
+    def _wheel_vertical_lane_scroll(self, delta: int) -> bool:
+        if self._display_mode != "waveform":
+            return False
+        _, _, max_scroll = self._compute_vertical_scroll_state()
+        if max_scroll <= 0:
+            return False
+        step = max(self._MIN_LANE_HEIGHT, int(round(abs(delta) / 120.0 * self._MIN_LANE_HEIGHT * 1.5)))
+        # Wheel down (delta < 0) scrolls down (+step); wheel up (delta > 0) scrolls up (-step)
+        offset = -step if delta > 0 else step
+        if self._invert_v:
+            offset = -offset
+        self.set_vertical_scroll(self._vscroll_px + offset)
+        return True
 
     def _wheel_vertical_zoom(self, event, delta: int) -> None:
         if self._display_mode == "spectrogram":
@@ -1058,6 +1169,7 @@ class WaveformWidget(QWidget):
             return
         self._display_mode = mode
         self._spec_renderer.invalidate()
+        self._sync_vertical_scroll()
         self._invalidate_bg()
 
     def set_invert_scroll(self, mode: str):

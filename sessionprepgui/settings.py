@@ -36,6 +36,10 @@ from sessionpreplib.config import (
     migrate_legacy_config,
     validate_structured_config,
 )
+from sessionpreplib.monitor import (
+    DEFAULT_MONITOR_PAN_LAW,
+    format_monitor_pan_law_choice,
+)
 from sessionpreplib.strip_silence import default_group_strip_silence
 from .theme import PT_DEFAULT_COLORS
 
@@ -65,6 +69,7 @@ _APP_DEFAULTS: dict[str, Any] = {
     "spectrogram_colormap": "magma",
     "default_project_dir": "",
     "invert_scroll": "default",
+    "monitor_pan_law_db": DEFAULT_MONITOR_PAN_LAW,
     "active_config_preset": "Default",
     "active_group_preset": "Default",
     "active_protools_track_height_preset": "Default",
@@ -474,6 +479,9 @@ def _merge_structured(
         for k, v in overrides["app"].items():
             if k in app_defaults:
                 app_defaults[k] = v
+        app_defaults["monitor_pan_law_db"] = format_monitor_pan_law_choice(
+            app_defaults.get("monitor_pan_law_db", DEFAULT_MONITOR_PAN_LAW)
+        )
 
     # -- colors: replace wholesale --
     if "colors" in overrides and isinstance(overrides["colors"], list):

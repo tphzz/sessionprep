@@ -442,6 +442,12 @@ class SessionPrepWindow(QMainWindow):
         self._phase_tabs.setTabEnabled(_PHASE_SETUP, False)
         self._active_phase: int = self._phase_tabs.currentIndex()
         self._phase_tabs.currentChanged.connect(self._on_phase_tab_changed)
+        self._topology_ctrl.set_phase_active(self._active_phase == _PHASE_TOPOLOGY)
+        self._detail_ctrl.set_phase_active(self._active_phase == _PHASE_ANALYSIS)
+        self._daw_ctrl.strip_ctrl.set_phase_active(self._active_phase == _PHASE_SETUP)
+        invert_scroll = self._state.config.get("app", {}).get("invert_scroll", "default")
+        self._topology_ctrl.page.wf_panel.waveform.set_invert_scroll(invert_scroll)
+        self._daw_ctrl.page.wf_panel.waveform.set_invert_scroll(invert_scroll)
 
         self.setCentralWidget(self._phase_tabs)
         self.show_status("Open a directory containing .wav / .aif files to begin.")
@@ -837,6 +843,9 @@ class SessionPrepWindow(QMainWindow):
     def _on_phase_tab_changed(self, index: int) -> None:
         prev_phase = self._active_phase
         self._active_phase = index
+        self._topology_ctrl.set_phase_active(index == _PHASE_TOPOLOGY)
+        self._detail_ctrl.set_phase_active(index == _PHASE_ANALYSIS)
+        self._daw_ctrl.strip_ctrl.set_phase_active(index == _PHASE_SETUP)
         if prev_phase == _PHASE_TOPOLOGY and index != _PHASE_TOPOLOGY:
             self._topology_ctrl.stop_preview()
         elif prev_phase == _PHASE_ANALYSIS and index != _PHASE_ANALYSIS:
@@ -892,7 +901,9 @@ class SessionPrepWindow(QMainWindow):
 
     @Slot()
     def _on_preferences(self, initial_preset_section: Any = None) -> None:
-        old_scale = self._state.config.get("app", {}).get("scale_factor", DEFAULT_SCALE_FACTOR)
+        old_app = self._state.config.get("app", {})
+        old_scale = old_app.get("scale_factor", DEFAULT_SCALE_FACTOR)
+        old_pan_law = old_app.get("monitor_pan_law_db")
         old_config = self._state.effective_session_config()
         old_group_preset = self._state.config.get("group_presets", {}).get(
             self._state.active_session_preset
@@ -916,9 +927,12 @@ class SessionPrepWindow(QMainWindow):
         impact = classify_structured_config_change(old_config, new_config)
         self._topology_ctrl.dismiss_overwrite_prompt()
         self.show_status("Preferences saved.")
-        self._phase2_page.wf_panel.waveform.set_invert_scroll(
-            self._state.config.get("app", {}).get("invert_scroll", "default")
-        )
+        invert_scroll = self._state.config.get("app", {}).get("invert_scroll", "default")
+        self._topology_ctrl.page.wf_panel.waveform.set_invert_scroll(invert_scroll)
+        self._phase2_page.wf_panel.waveform.set_invert_scroll(invert_scroll)
+        self._daw_ctrl.page.wf_panel.waveform.set_invert_scroll(invert_scroll)
+        if self._state.config.get("app", {}).get("monitor_pan_law_db") != old_pan_law:
+            self._topology_ctrl.on_monitor_pan_law_changed()
 
         self._groups_ctrl.populate_group_preset_combo()
         self._config_ctrl.populate_config_preset_combo()

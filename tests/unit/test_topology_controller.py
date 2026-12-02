@@ -521,3 +521,118 @@ def test_phase1_preview_guards_stale_cache_spectrogram_race_topology_edit_and_as
         ctrl.page.deleteLater()
         shell.parent_widget.deleteLater()
         _font_app.processEvents()
+
+
+def test_phase1_multi_track_solo_preserves_stereo_sides_and_pan_law_wiring(_font_app, tmp_path):
+    import soundfile as sf
+    from sessionprepgui.analysis.worker import TopoMultiAudioWorker
+    from sessionprepgui.settings import _merge_structured
+    from sessionpreplib.monitor import MonitorPlayback
+
+    class _RecordingPlayback(_StubPlayback):
+        def __init__(self) -> None:
+            super().__init__()
+            self.calls: list[tuple[np.ndarray, int, int, str, int | None]] = []
+
+        def play(self, audio, sr, start=0, mode="as_is", channel=None, **_kw) -> None:
+            self.calls.append((audio, sr, start, mode, channel))
+            self.is_playing = True
+
+    # 1. Verify settings._merge_structured preserves string/float pan law and falls back on invalid
+    assert _merge_structured(build_defaults(), {"app": {"monitor_pan_law_db": -6.0}})["app"]["monitor_pan_law_db"] == "-6"
+    assert _merge_structured(build_defaults(), {"app": {"monitor_pan_law_db": 0.0}})["app"]["monitor_pan_law_db"] == "0"
+    assert _merge_structured(build_defaults(), {"app": {"monitor_pan_law_db": "bad"}})["app"]["monitor_pan_law_db"] == "-3"
+
+    # 2. Run real TopoMultiAudioWorker across -3 / 0 / -6 dB pan laws on stereo + mono files
+    sr, n = 48000, 1024
+    t = np.arange(n, dtype=np.float64) / sr
+    stereo_data = np.zeros((n, 2), dtype=np.float64)
+    stereo_data[: n // 2, 1] = 0.5 * np.sin(2.0 * np.pi * 1000.0 * t[: n // 2])
+    mono_data = np.zeros(n, dtype=np.float64)
+    mono_data[n // 2 :] = 0.5 * np.sin(2.0 * np.pi * 1000.0 * t[n // 2 :])
+    p_stereo = str(tmp_path / "stereo.wav")
+    p_mono = str(tmp_path / "mono.wav")
+    sf.write(p_stereo, stereo_data, sr, subtype="DOUBLE")
+    sf.write(p_mono, mono_data, sr, subtype="DOUBLE")
+
+    worker_results: dict[float, tuple[list[np.ndarray], np.ndarray, list[str], list[int | None]]] = {}
+    for pan_db in (0.0, -3.0, -6.0):
+        w = TopoMultiAudioWorker([(p_stereo, "St"), (p_mono, "Mo")], "input", str(tmp_path), pan_law_db=pan_db)
+        captured: list[tuple] = []
+        w.completed.connect(lambda d, pb_a, r, lbls, out=captured: out.append((d, pb_a, r, lbls)))
+        w.run()
+        assert len(captured) == 1
+        disp, pb_a, _, lbls = captured[0]
+        worker_results[pan_db] = (disp, pb_a, lbls, list(w.lane_sides))
+        ratio = float(np.max(np.abs(pb_a[n // 2 :, 0])) / np.max(np.abs(pb_a[: n // 2, 1])))
+        assert abs(ratio - 10.0 ** (pan_db / 20.0)) < 1e-5
+
+    # 3. Verify TopologyController solo routing: channel_as_is preserves L/R side, channel_mono centers
+    cfg = build_defaults()
+    cfg["app"]["monitor_pan_law_db"] = "0"
+    state = WorkspaceState(config=cfg)
+    shell = _StubShell()
+    pb = _RecordingPlayback()
+    ctrl = TopologyController(state, shell, pb)
+    try:
+        disp, summed, lbls, sides = worker_results[0.0]
+        assert sides == [0, 1, None]
+        ctrl.on_multi_done(disp, summed, sr, lbls, ctrl.wf_request_id, lane_sides=sides, applied_gain_db=5.0)
+        ctrl.page.wf_panel.update_play_mode_channels(3, labels=lbls)
+
+        def _select_mode(target):
+            idx = next(
+                i for i in range(ctrl.page.wf_panel._play_mode_combo.count())
+                if ctrl.page.wf_panel._play_mode_combo.itemData(i) == target
+            )
+            ctrl.page.wf_panel._play_mode_combo.setCurrentIndex(idx)
+            ctrl.play_preview()
+
+        # Stereo Left lane (ch 0) As-is -> Left speaker only ([L, 0])
+        _select_mode(("channel_as_is", 0))
+        audio_l, _, _, mode_l, _ = pb.calls[-1]
+        assert mode_l == "as_is" and audio_l.shape == (n, 2)
+        assert float(np.max(np.abs(audio_l[:, 1]))) == 0.0
+
+        # Stereo Right lane (ch 1) As-is -> Right speaker only ([0, R])
+        _select_mode(("channel_as_is", 1))
+        audio_r, _, _, mode_r, _ = pb.calls[-1]
+        assert mode_r == "as_is" and audio_r.shape == (n, 2)
+        assert float(np.max(np.abs(audio_r[:, 0]))) == 0.0 and float(np.max(np.abs(audio_r[:, 1]))) > 0.1
+        out_buf = np.zeros((n, 2), dtype=np.float32)
+        MonitorPlayback(audio_r, sr, 0, mode="as_is").render(out_buf)
+        assert float(np.max(np.abs(out_buf[:, 0]))) == 0.0 and float(np.max(np.abs(out_buf[:, 1]))) > 0.1
+
+        # Stereo Right lane (ch 1) Mono -> centered mono
+        _select_mode(("channel_mono", 1))
+        assert pb.calls[-1][3] == "mono"
+
+        # Mono lane (ch 2) As-is -> centered mono; verify status trim telemetry & multichannel sides
+        _select_mode(("channel_as_is", 2))
+        assert pb.calls[-1][3] == "mono"
+        assert any("+5.0 dB monitor trim" in msg for msg in shell.status_messages)
+        prev_count = len(shell.status_messages)
+        ctrl.on_multi_done(disp, summed, sr, lbls, ctrl.wf_request_id, lane_sides=sides, applied_gain_db=0.01)
+        assert len(shell.status_messages) == prev_count
+        assert [TopoMultiAudioWorker._channel_stereo_side(3, c) for c in range(3)] == [0, 1, None]
+        assert [TopoMultiAudioWorker._channel_stereo_side(5, c) for c in range(5)] == [0, 1, None, 0, 1]
+        assert [TopoMultiAudioWorker._channel_stereo_side(6, c) for c in range(6)] == [0, 1, None, None, 0, 1]
+        assert [TopoMultiAudioWorker._channel_stereo_side(8, c) for c in range(8)] == [0, 1, None, None, 0, 1, 0, 1]
+
+        # 4. Verify on_monitor_pan_law_changed triggers refresh for both cached and in-flight multi loads
+        refreshes: list[str] = []
+        ctrl._do_selection_changed = lambda: refreshes.append(ctrl._sel_side)  # type: ignore[method-assign]
+        ctrl._selected_side = "input"
+        ctrl.on_monitor_pan_law_changed()
+        assert refreshes == ["input"] and ctrl.cached_audio is None
+
+        # In-flight worker race (cached_audio is None while multi_worker is active)
+        ctrl.multi_worker = object()
+        ctrl.on_monitor_pan_law_changed()
+        assert refreshes == ["input", "input"]
+    finally:
+        ctrl.multi_worker = None
+        ctrl.dispose()
+        ctrl.page.deleteLater()
+        shell.parent_widget.deleteLater()
+        _font_app.processEvents()

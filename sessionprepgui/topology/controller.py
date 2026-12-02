@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
 )
 
 from sessionpreplib.audio import format_duration
+from sessionpreplib.monitor import DEFAULT_MONITOR_PAN_LAW, parse_monitor_pan_law_db
 from sessionpreplib.topology import build_default_topology
 
 from ..controls import set_action_busy
@@ -32,6 +33,7 @@ from ..state import WorkspaceState
 from ..theme import COLORS
 from ..tracks.table_widgets import _PHASE_ANALYSIS, _PHASE_SETUP, _PHASE_TOPOLOGY
 from ..waveform.compute import WaveformLoadWorker
+from ..waveform.detach import WaveformDetachController
 from ..waveform.peakcache import compose_entry_peaks, peak_source_key
 from . import operations as ops
 from .dialogs import add_output_tracks_dialog
@@ -90,6 +92,7 @@ class TopologyController(QObject):
         self.multi_worker: Any = None
         self.cached_audio: tuple[str, Any, Any, int] | None = None
         self.cached_labels: list[str] | None = None
+        self.cached_lane_sides: list[int | None] | None = None
         self.pending_labels: list[str] | None = None
         self.wf_request_id: int = 0
         self.wf_request_kind: str | None = None
@@ -99,6 +102,13 @@ class TopologyController(QObject):
         self._wf_composed_peaks: Any = None
         self._wf_pending_output_entry: Any = None
         self._wf_pending_output_keys: frozenset[str] = frozenset()
+        self.detach_ctrl = WaveformDetachController(
+            self.page.wf_panel,
+            self.page.v_splitter,
+            phase_title="Track Layout",
+            on_toggle_playback=self._toggle_playback,
+            parent=self,
+        )
 
         self._connect_page_signals()
 
@@ -193,6 +203,7 @@ class TopologyController(QObject):
                 self.apply_worker.requestInterruption()
             self.apply_worker.wait()
         self.apply_worker = None
+        self.detach_ctrl.dispose()
         for worker in self.findChildren(QThread):
             if isValid(worker) and worker.isRunning():
                 cancel_fn = getattr(worker, "cancel", None)
@@ -201,6 +212,16 @@ class TopologyController(QObject):
                 else:
                     worker.requestInterruption()
                 worker.wait()
+
+    def set_phase_active(self, active: bool) -> None:
+        """Show/hide a detached Phase 1 waveform window to follow the active phase tab."""
+        self.detach_ctrl.set_owner_active(active)
+
+    def _toggle_playback(self) -> None:
+        if self._playback.is_playing:
+            self.stop_preview()
+        elif self.cached_audio is not None:
+            self.play_preview()
 
     @Slot(bool)
     def _on_recursive_toggled(self, checked: bool) -> None:
@@ -971,16 +992,32 @@ class TopologyController(QObject):
         self.cached_audio = None
         self.pending_labels = None
         self.cached_labels = None
+        self.cached_lane_sides = None
         self.page.wf_panel.waveform.set_loading(True)
         self.page.wf_panel.play_btn.setEnabled(False)
 
         from ..analysis.worker import TopoMultiAudioWorker
 
-        worker = TopoMultiAudioWorker(items, side, self._state.source_dir or "", parent=self)
+        pan_law_db = parse_monitor_pan_law_db(
+            self._state.config.get("app", {}).get("monitor_pan_law_db", DEFAULT_MONITOR_PAN_LAW)
+        )
+        worker = TopoMultiAudioWorker(
+            items,
+            side,
+            self._state.source_dir or "",
+            parent=self,
+            pan_law_db=pan_law_db,
+        )
         self.multi_worker = worker
         worker.completed.connect(
-            lambda display, playback, sr, labels, rid=request_id: self.on_multi_done(
-                display, playback, sr, labels, rid
+            lambda display, playback, sr, labels, rid=request_id, w=worker: self.on_multi_done(
+                display,
+                playback,
+                sr,
+                labels,
+                rid,
+                lane_sides=list(w.lane_sides),
+                applied_gain_db=w.applied_gain_db,
             )
         )
         worker.error.connect(lambda msg, rid=request_id: self._on_multi_error(msg, rid))
@@ -994,6 +1031,9 @@ class TopologyController(QObject):
         samplerate: int,
         labels: list[str],
         request_id: int | None = None,
+        *,
+        lane_sides: list[int | None] | None = None,
+        applied_gain_db: float | None = None,
     ) -> None:
         if not self.is_current_waveform_request(request_id):
             log.debug("Discarding stale phase 1 multi-load for request #%s", request_id)
@@ -1001,6 +1041,15 @@ class TopologyController(QObject):
         self.multi_worker = None
         self.cached_audio = ("__multi__", display_audio, playback_audio, samplerate)
         self.cached_labels = labels
+        self.cached_lane_sides = lane_sides
+        if applied_gain_db is not None and abs(applied_gain_db) >= 0.05:
+            pan_law = parse_monitor_pan_law_db(
+                self._state.config.get("app", {}).get("monitor_pan_law_db", DEFAULT_MONITOR_PAN_LAW)
+            )
+            self._shell.show_status(
+                f"Multi-track preview: {len(labels)} ch "
+                f"({pan_law:g} dB pan law, {applied_gain_db:+.1f} dB monitor trim)"
+            )
         self.show_waveform(display_audio, samplerate, labels=labels, request_id=request_id)
 
     def _on_multi_error(self, message: str, request_id: int) -> None:
@@ -1129,15 +1178,45 @@ class TopologyController(QObject):
     def _on_spec_ceil_changed(self, action: QAction) -> None:
         self.page.wf_panel.waveform.set_spec_db_ceil(float(action.data()))
 
+    def on_monitor_pan_law_changed(self) -> None:
+        """Refresh active or in-flight multi-track preview audio when pan law changes."""
+        has_active_multi = (
+            self.cached_audio is not None and self.cached_audio[0] == "__multi__"
+        ) or self.multi_worker is not None
+        if has_active_multi and self._selected_side in ("input", "output"):
+            self.cached_audio = None
+            self.cached_lane_sides = None
+            self._sel_side = self._selected_side
+            self._do_selection_changed()
+
     @Slot()
     def play_preview(self) -> None:
         if not self.cached_audio:
             return
-        _, _display, playback_audio, samplerate = self.cached_audio
+        _, display_audio, playback_audio, samplerate = self.cached_audio
         self.stop_preview()
         start = self.page.wf_panel.waveform._cursor_sample
         mode, channel = self.page.wf_panel.play_mode
-        self._playback.play(playback_audio, samplerate, start, mode=mode, channel=channel)
+        if (
+            isinstance(display_audio, list)
+            and mode in ("channel_as_is", "channel_mono")
+            and channel is not None
+            and 0 <= channel < len(display_audio)
+        ):
+            lane = np.asarray(display_audio[channel], dtype=np.float64)
+            side = (
+                self.cached_lane_sides[channel]
+                if self.cached_lane_sides is not None and channel < len(self.cached_lane_sides)
+                else None
+            )
+            if mode == "channel_as_is" and side in (0, 1):
+                stereo = np.zeros((lane.shape[0], 2), dtype=np.float64)
+                stereo[:, side] = lane
+                self._playback.play(stereo, samplerate, start, mode="as_is", channel=None)
+            else:
+                self._playback.play(lane, samplerate, start, mode="mono", channel=None)
+        else:
+            self._playback.play(playback_audio, samplerate, start, mode=mode, channel=channel)
         if self._playback.is_playing:
             self.page.wf_panel.play_btn.setEnabled(False)
             self.page.wf_panel.stop_btn.setEnabled(True)

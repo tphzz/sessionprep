@@ -1,4 +1,8 @@
 """Sample-aligned file monitoring with bounded storage for device callbacks."""
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass
 from functools import lru_cache
 import math
 
@@ -6,6 +10,209 @@ import numpy as np
 
 
 _DEVICE_MIN_NORMAL = float(np.finfo(np.float32).tiny)
+
+VALID_MONITOR_PAN_LAWS: tuple[str, ...] = ("-3", "0", "-6")
+DEFAULT_MONITOR_PAN_LAW: str = "-3"
+DEFAULT_MONITOR_TARGET_PEAK_DB: float = -1.0
+DEFAULT_MONITOR_MAX_BOOST_DB: float = 12.0
+DEFAULT_MONITOR_BOOST_FLOOR_DB: float = -60.0
+_MIN_MONITOR_PAN_LAW_DB: float = -60.0
+_MIN_MONITOR_TARGET_PEAK_DB: float = -120.0
+_MAX_MONITOR_BOOST_DB: float = 60.0
+_ITU_FOLD_GAIN: float = 10.0 ** (-3.0 / 20.0)
+
+
+@dataclass(frozen=True)
+class MonitorSumResult:
+    """Calibrated multi-track monitoring sum and its uniform leveling telemetry."""
+
+    audio: np.ndarray
+    raw_peak: float
+    applied_gain_db: float
+    pan_law_db: float
+
+
+def parse_monitor_pan_law_db(value: object) -> float:
+    """Resolve a persisted or numeric pan-law preference to ``-3.0``, ``0.0``, or ``-6.0`` dB."""
+    text = str(value).strip() if value is not None else ""
+    if text in VALID_MONITOR_PAN_LAWS:
+        return float(text)
+    try:
+        numeric = float(text)
+    except ValueError:
+        return float(DEFAULT_MONITOR_PAN_LAW)
+    for valid in VALID_MONITOR_PAN_LAWS:
+        if math.isclose(numeric, float(valid), abs_tol=1e-6):
+            return float(valid)
+    return float(DEFAULT_MONITOR_PAN_LAW)
+
+
+def format_monitor_pan_law_choice(value: object) -> str:
+    """Normalize a persisted or numeric pan-law value to its canonical choice token."""
+    return str(int(round(parse_monitor_pan_law_db(value))))
+
+
+def _normalize_monitor_tracks(
+    track_arrays: Sequence[np.ndarray],
+) -> tuple[list[np.ndarray], int, int]:
+    """Validate and normalize monitoring inputs to finite 2-D float64 arrays."""
+    if not track_arrays:
+        raise ValueError("At least one track array is required for monitoring sum.")
+    normalized: list[np.ndarray] = []
+    max_samples = 0
+    max_ch = 0
+    for arr in track_arrays:
+        a = np.asarray(arr, dtype=np.float64)
+        if a.ndim == 1:
+            a = a[:, np.newaxis]
+        elif a.ndim != 2 or a.shape[1] < 1:
+            raise ValueError(f"Track audio must be 1-D or 2-D with >= 1 channel, got shape {a.shape}.")
+        if a.shape[0] > 0:
+            low = float(np.min(a))
+            high = float(np.max(a))
+            if not (math.isfinite(low) and math.isfinite(high)):
+                raise ValueError("Preview contains non-finite samples.")
+        normalized.append(a)
+        max_samples = max(max_samples, a.shape[0])
+        max_ch = max(max_ch, a.shape[1])
+    return normalized, max_samples, max_ch
+
+
+def _fold_track_to_stereo(arr: np.ndarray, pan_gain: float, out: np.ndarray) -> None:
+    """Accumulate one 2-D track symmetrically into stereo L/R monitoring buffer."""
+    n, ch = arr.shape
+    if n == 0:
+        return
+    if ch == 1:
+        mono = arr[:, 0] if pan_gain == 1.0 else arr[:, 0] * pan_gain
+        out[:n, 0] += mono
+        out[:n, 1] += mono
+    elif ch == 2:
+        out[:n, 0] += arr[:, 0]
+        out[:n, 1] += arr[:, 1]
+    elif ch == 3:
+        # LCR: Left, Right, centered Center
+        center = arr[:, 2] if pan_gain == 1.0 else arr[:, 2] * pan_gain
+        out[:n, 0] += arr[:, 0] + center
+        out[:n, 1] += arr[:, 1] + center
+    elif ch == 5:
+        # 5.0 (SMPTE L, R, C, Ls, Rs): ITU-R BS.775 -3 dB Center and Surround
+        center = arr[:, 2] * _ITU_FOLD_GAIN
+        out[:n, 0] += arr[:, 0] + center + arr[:, 3] * _ITU_FOLD_GAIN
+        out[:n, 1] += arr[:, 1] + center + arr[:, 4] * _ITU_FOLD_GAIN
+    elif ch == 6:
+        # 5.1 (SMPTE L, R, C, LFE, Ls, Rs): BS.775-style symmetric fold (centered C & LFE)
+        center_lfe = (arr[:, 2] + arr[:, 3]) * _ITU_FOLD_GAIN
+        out[:n, 0] += arr[:, 0] + center_lfe + arr[:, 4] * _ITU_FOLD_GAIN
+        out[:n, 1] += arr[:, 1] + center_lfe + arr[:, 5] * _ITU_FOLD_GAIN
+    elif ch == 8:
+        # 7.1 (SMPTE L, R, C, LFE, BL, BR, SL, SR): symmetric centered C/LFE + -3 dB surrounds
+        center_lfe = (arr[:, 2] + arr[:, 3]) * _ITU_FOLD_GAIN
+        out[:n, 0] += arr[:, 0] + center_lfe + (arr[:, 4] + arr[:, 6]) * _ITU_FOLD_GAIN
+        out[:n, 1] += arr[:, 1] + center_lfe + (arr[:, 5] + arr[:, 7]) * _ITU_FOLD_GAIN
+    else:
+        pair_count = (ch // 2) * 2
+        out[:n, 0] += np.sum(arr[:, 0:pair_count:2], axis=1)
+        out[:n, 1] += np.sum(arr[:, 1:pair_count:2], axis=1)
+        if ch % 2 == 1:
+            tail = arr[:, -1] if pan_gain == 1.0 else arr[:, -1] * pan_gain
+            out[:n, 0] += tail
+            out[:n, 1] += tail
+
+
+def _apply_uniform_leveling(
+    out: np.ndarray,
+    raw_peak: float,
+    *,
+    target_peak_db: float,
+    max_boost_db: float,
+    boost_floor_db: float,
+) -> float:
+    """Apply two-stage FTZ-safe uniform sample-peak leveling and flush subnormals."""
+    if raw_peak <= _DEVICE_MIN_NORMAL:
+        out.fill(0.0)
+        return 0.0
+    raw_peak_db = 20.0 * math.log10(raw_peak)
+    if raw_peak_db > target_peak_db:
+        applied_gain_db = target_peak_db - raw_peak_db
+    elif raw_peak_db >= boost_floor_db and max_boost_db > 0.0:
+        applied_gain_db = min(target_peak_db - raw_peak_db, max_boost_db)
+    else:
+        applied_gain_db = 0.0
+    if applied_gain_db != 0.0:
+        # Two-stage sqrt gain keeps multipliers normal even at max-finite float64 peaks.
+        half_gain = 10.0 ** (applied_gain_db / 40.0)
+        out *= half_gain
+        out *= half_gain
+    out[np.abs(out) < _DEVICE_MIN_NORMAL] = 0.0
+    return applied_gain_db
+
+
+def sum_tracks_for_monitoring(
+    track_arrays: Sequence[np.ndarray],
+    *,
+    pan_law_db: float = -3.0,
+    target_peak_db: float = DEFAULT_MONITOR_TARGET_PEAK_DB,
+    max_boost_db: float = DEFAULT_MONITOR_MAX_BOOST_DB,
+    boost_floor_db: float = DEFAULT_MONITOR_BOOST_FLOOR_DB,
+) -> MonitorSumResult:
+    """Sum multiple tracks for offline listening-aid monitoring with uniform leveling.
+
+    Latency: 0 samples (purely linear, stateless offline sum; never printed to output).
+    Channel folding: All-mono inputs return 1-D mono; mixed or stereo/multichannel inputs
+    fold symmetrically to 2-ch stereo (mono centered by ``10 ** (pan_law_db / 20)``,
+    LCR/5.0/5.1 folded with symmetric L/R & centered C/LFE) so L/R balance is preserved.
+    Ceiling & worst-case output: Uniform sample-peak leveling bounds output sample peak
+    to ``<= 10 ** (target_peak_db / 20)`` (default ``-1.0 dBFS`` sample peak; inter-sample
+    peaks on bright/hot stems may exceed sample peak). Upward boost is capped at
+    ``max_boost_db`` and gated off below ``boost_floor_db`` (default ``-60.0 dBFS``) so
+    silent noise floors never wind up. Subnormal samples are flushed to exact ``0.0``.
+    """
+    if not (math.isfinite(pan_law_db) and _MIN_MONITOR_PAN_LAW_DB <= pan_law_db <= 0.0):
+        raise ValueError(f"pan_law_db must be in [{_MIN_MONITOR_PAN_LAW_DB}, 0.0], got {pan_law_db!r}.")
+    if not (math.isfinite(target_peak_db) and _MIN_MONITOR_TARGET_PEAK_DB <= target_peak_db <= 0.0):
+        raise ValueError(f"target_peak_db must be in [{_MIN_MONITOR_TARGET_PEAK_DB}, 0.0], got {target_peak_db!r}.")
+    if not (math.isfinite(max_boost_db) and 0.0 <= max_boost_db <= _MAX_MONITOR_BOOST_DB):
+        raise ValueError(f"max_boost_db must be in [0.0, {_MAX_MONITOR_BOOST_DB}], got {max_boost_db!r}.")
+    if not (math.isfinite(boost_floor_db) and _MIN_MONITOR_TARGET_PEAK_DB <= boost_floor_db <= 0.0):
+        raise ValueError(f"boost_floor_db must be in [{_MIN_MONITOR_TARGET_PEAK_DB}, 0.0], got {boost_floor_db!r}.")
+
+    normalized, max_samples, max_ch = _normalize_monitor_tracks(track_arrays)
+    out_ch = 1 if max_ch == 1 else 2
+    out = np.zeros((max_samples, out_ch), dtype=np.float64)
+    pan_gain = 10.0 ** (pan_law_db / 20.0)
+
+    with np.errstate(over="ignore", invalid="ignore"):
+        for a in normalized:
+            if out_ch == 1:
+                if a.shape[0] > 0:
+                    out[:a.shape[0], 0] += a[:, 0]
+            else:
+                _fold_track_to_stereo(a, pan_gain, out)
+
+    if max_samples == 0:
+        audio = out[:, 0] if out_ch == 1 else out
+        return MonitorSumResult(audio=audio, raw_peak=0.0, applied_gain_db=0.0, pan_law_db=pan_law_db)
+
+    low = float(np.min(out))
+    high = float(np.max(out))
+    if not (math.isfinite(low) and math.isfinite(high)):
+        raise ValueError("Monitoring sum overflowed to non-finite samples.")
+    raw_peak = max(-low, high)
+    applied_gain_db = _apply_uniform_leveling(
+        out,
+        raw_peak,
+        target_peak_db=target_peak_db,
+        max_boost_db=max_boost_db,
+        boost_floor_db=boost_floor_db,
+    )
+    audio = np.ascontiguousarray(out[:, 0]) if out_ch == 1 else out
+    return MonitorSumResult(
+        audio=audio,
+        raw_peak=raw_peak,
+        applied_gain_db=applied_gain_db,
+        pan_law_db=pan_law_db,
+    )
 
 
 class MonitorPad:

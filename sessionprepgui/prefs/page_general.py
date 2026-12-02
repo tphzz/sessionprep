@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
 )
 
 from sessionpreplib.models import ParamHelp, ParamSpec
+from sessionpreplib.monitor import DEFAULT_MONITOR_PAN_LAW, VALID_MONITOR_PAN_LAWS
 from sessionprepgui.settings import DEFAULT_SCALE_FACTOR
 
 from .param_form import (
@@ -197,31 +198,67 @@ _APP_PARAMS = [
         choice_labels={
             "default": "Default",
             "horizontal": "Horizontal (timeline pan)",
-            "vertical": "Vertical (frequency pan)",
+            "vertical": "Vertical (lanes & frequency)",
             "both": "Both axes",
         },
         label="Invert mouse-wheel scrolling",
         description=(
             "Reverses the scroll direction in the waveform/spectrogram view. "
             "'horizontal' inverts Shift+wheel (timeline panning), "
-            "'vertical' inverts Shift+Alt+wheel (frequency panning), "
+            "'vertical' inverts multi-channel lane scrolling and Shift+Alt+wheel (frequency panning), "
             "'both' inverts both axes."
         ),
         group="Waveform & Reports",
         help=ParamHelp(
-            summary="Reverses mouse-wheel panning direction in the waveform and spectrogram views.",
+            summary="Reverses mouse-wheel scrolling and panning direction in waveform and spectrogram views.",
             what_it_controls=(
-                "Matches SessionPrep's waveform/spectrogram Shift+wheel and Shift+Alt+wheel panning "
-                "direction to your OS trackpad ('Natural Scrolling') or mouse preference."
+                "Matches SessionPrep's waveform channel-lane scrolling, Shift+wheel timeline panning, "
+                "and Shift+Alt+wheel spectrogram frequency panning to your OS trackpad ('Natural Scrolling') "
+                "or mouse preference."
             ),
             option_effects={
-                "default": "Standard desktop scroll direction on both timeline and frequency axes.",
+                "default": "Standard desktop scroll direction on both horizontal and vertical axes.",
                 "horizontal": "Reverses Shift+wheel timeline panning only.",
-                "vertical": "Reverses Shift+Alt+wheel spectrogram frequency panning only.",
-                "both": "Reverses both horizontal timeline and vertical frequency panning.",
+                "vertical": "Reverses multi-channel waveform lane scrolling and Shift+Alt+wheel spectrogram frequency panning.",
+                "both": "Reverses both horizontal timeline panning and vertical lane/frequency scrolling.",
             },
             when_to_adjust=(
                 "Set to Horizontal or Both if you use macOS Natural Scrolling or inverted trackpad gestures.",
+            ),
+            impact_scope="display",
+        ),
+    ),
+    ParamSpec(
+        key="monitor_pan_law_db", type=str, default=DEFAULT_MONITOR_PAN_LAW,
+        choices=list(VALID_MONITOR_PAN_LAWS),
+        choice_labels={
+            "-3": "-3 dB (Equal Power)",
+            "0": "0 dB (Unity / Reaper)",
+            "-6": "-6 dB (Linear)",
+        },
+        label="Multi-track mono pan law",
+        description=(
+            "Centering gain applied to mono tracks when auditioning multiple tracks "
+            "together in stereo."
+        ),
+        group="Waveform & Reports",
+        help=ParamHelp(
+            summary="Mono-to-stereo centering pan law used when auditioning multiple tracks together.",
+            what_it_controls=(
+                "Centers mono tracks into L/R when auditioning multiple tracks together. "
+                "Paired with uniform -1.0 dBFS sample-peak leveling (up to +12 dB boost on quiet "
+                "sums, noise-floor gated below -60 dBFS) so stereo imaging and relative track "
+                "balance stay true."
+            ),
+            option_effects={
+                "-3": "Equal-power mono-in-stereo centering (-3 dB per side). Balanced default for mixed mono + stereo sessions.",
+                "0": "Unity center sum (0 dB per side), matching Reaper's default pan law.",
+                "-6": "Linear center attenuation (-6 dB per side) for softer mono stems against wide stereo buses.",
+            },
+            when_to_adjust=(
+                "Keep -3 dB (Equal Power) for natural loudness balance between mono and stereo stems.",
+                "Switch to 0 dB (Unity / Reaper) to match Reaper's default unity center sum.",
+                "Switch to -6 dB (Linear) if mono stems feel too forward against wide stereo buses.",
             ),
             impact_scope="display",
         ),

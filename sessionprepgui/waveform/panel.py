@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QEvent, QMargins, QPointF, QSize, Qt, Signal
-from PySide6.QtGui import QAction, QActionGroup, QIcon, QPainter, QPixmap, QStandardItemModel
+from PySide6.QtGui import QAction, QActionGroup, QColor, QIcon, QPainter, QPalette, QPixmap, QStandardItemModel
 from PySide6.QtWidgets import (
     QApplication,
     QBoxLayout,
@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QMenu,
     QPushButton,
+    QScrollBar,
     QStyle,
     QStyleOptionToolButton,
     QStylePainter,
@@ -301,11 +302,14 @@ class WaveformPanel(QWidget):
     audition_source_changed = Signal(bool)
     inspection_band_changed = Signal(str)
     preview_retry = Signal()
+    detach_requested = Signal()
 
     def __init__(self, analysis_mode: bool = True, parent=None):
         super().__init__(parent)
         self._analysis_mode = analysis_mode
         self._expanded = True
+        self._detached = False
+        self._detachable = False
         self._content_available = False
         self._show_audition_source = False
         self.corrected = False
@@ -340,7 +344,7 @@ class WaveformPanel(QWidget):
             notice.addWidget(self.preview_retry_button)
             self.preview_notice.hide()
             body_layout.addWidget(self.preview_notice)
-        body_layout.addWidget(self.waveform, 1)
+        body_layout.addWidget(self._build_plot_area(), 1)
         if analysis_mode:
             self.power_legend = QLabel()
             self.power_legend.setContentsMargins(32, 0, CONTENT_INSET, 0)
@@ -356,6 +360,43 @@ class WaveformPanel(QWidget):
         layout.addWidget(self._body, 1)
         self.disclosure_button.toggled.connect(self.set_expanded)
 
+    def _build_plot_area(self) -> QWidget:
+        """Build the horizontal plot row: WaveformWidget + auto-hiding vertical scrollbar."""
+        row_widget = QWidget()
+        row_layout = QHBoxLayout(row_widget)
+        row_layout.setContentsMargins(0, 0, 0, 0)
+        row_layout.setSpacing(0)
+        row_layout.addWidget(self.waveform, 1)
+
+        self._vscroll_container = QWidget()
+        self._vscroll_container.setObjectName("waveformVerticalScrollContainer")
+        # Use QPalette rather than setStyleSheet so child QScrollBar keeps _DesktopStyle painting.
+        pal = self._vscroll_container.palette()
+        pal.setColor(QPalette.ColorRole.Window, QColor(COLORS["bg"]))
+        self._vscroll_container.setPalette(pal)
+        self._vscroll_container.setAutoFillBackground(True)
+        sb_layout = QVBoxLayout(self._vscroll_container)
+        sb_layout.setContentsMargins(0, 0, 0, WaveformWidget._MARGIN_BOTTOM)
+        sb_layout.setSpacing(0)
+        self._vscroll_bar = QScrollBar(Qt.Orientation.Vertical)
+        self._vscroll_bar.setObjectName("waveformVerticalScrollBar")
+        self._vscroll_bar.setSingleStep(WaveformWidget._MIN_LANE_HEIGHT)
+        self._vscroll_bar.valueChanged.connect(self.waveform.set_vertical_scroll)
+        sb_layout.addWidget(self._vscroll_bar, 1)
+        self._vscroll_container.setVisible(False)
+        row_layout.addWidget(self._vscroll_container, 0)
+
+        self.waveform.vertical_scroll_changed.connect(self._on_waveform_vscroll_changed)
+        return row_widget
+
+    def _on_waveform_vscroll_changed(self, value: int, page_step: int, max_scroll: int) -> None:
+        self._vscroll_bar.blockSignals(True)
+        self._vscroll_bar.setRange(0, max(0, max_scroll))
+        self._vscroll_bar.setPageStep(max(1, page_step))
+        self._vscroll_bar.setValue(max(0, min(value, max(0, max_scroll))))
+        self._vscroll_bar.blockSignals(False)
+        self._vscroll_container.setVisible(max_scroll > 0)
+
     def add_header_tool_button(self, button: QToolButton) -> None:
         """Append a checkable tool button into the canonical header's overflow-aware control row."""
         button.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
@@ -366,7 +407,8 @@ class WaveformPanel(QWidget):
         """Place a compact status pill directly before the 5 zoom buttons in the header."""
         header_row = self.preview_header.layout()
         if isinstance(header_row, QHBoxLayout):
-            insert_idx = max(1, header_row.count() - len(self._zoom_buttons))
+            first_zoom_idx = header_row.indexOf(self._zoom_buttons[0]) if self._zoom_buttons else -1
+            insert_idx = first_zoom_idx if first_zoom_idx >= 0 else max(1, header_row.count())
             header_row.insertWidget(insert_idx, widget, 0)
             self._header_badge = widget
             widget.setVisible(self._expanded and bool(widget.property("wantedVisible")))
@@ -450,16 +492,58 @@ class WaveformPanel(QWidget):
             button.clicked.connect(callback)
             row.addWidget(button)
             self._zoom_buttons.append(button)
+
+        self.detach_btn = QToolButton()
+        self.detach_btn.setObjectName("waveformDetachButton")
+        self.detach_btn.setIcon(icon("detach"))
+        self.detach_btn.setIconSize(QSize(20, 20))
+        self.detach_btn.setFixedSize(32, 32)
+        self.detach_btn.setToolTip("Detach waveform preview into a separate window")
+        self.detach_btn.setAccessibleName("Detach waveform preview")
+        self.detach_btn.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.detach_btn.clicked.connect(self.detach_requested)
+        self.detach_btn.setVisible(False)
+        row.addWidget(self.detach_btn)
         return header
 
     def _set_header_tab_order(self) -> None:
-        """Keyboard order follows the row: disclosure, view controls, », zoom."""
+        """Keyboard order follows the row: disclosure, view controls, », zoom, detach."""
         chain = [self.disclosure_button, *self._view_toolbar.controls,
-                 self._view_toolbar.more_button, *self._zoom_buttons]
+                 self._view_toolbar.more_button, *self._zoom_buttons, self.detach_btn]
         for control in self._view_toolbar.controls:
             control.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         for first, second in zip(chain, chain[1:]):
             QWidget.setTabOrder(first, second)
+
+    def set_detachable(self, detachable: bool) -> None:
+        """Show or hide the right-edge Detach/Re-attach button."""
+        self._detachable = bool(detachable)
+        self.detach_btn.setVisible(self._detachable)
+
+    def _set_vertical_policy_preserving_stretch(self, policy: QSizePolicy.Policy) -> None:
+        sp = self.sizePolicy()
+        sp.setHorizontalPolicy(QSizePolicy.Policy.Preferred)
+        sp.setVerticalPolicy(policy)
+        self.setSizePolicy(sp)
+
+    def set_detached_ui(self, detached: bool) -> None:
+        """Adapt header controls for detached floating-window vs docked state."""
+        self._detached = bool(detached)
+        self.disclosure_button.setVisible(not self._detached)
+        if self._detached:
+            self.detach_btn.setIcon(icon("attach"))
+            self.detach_btn.setToolTip("Re-attach waveform preview to main window")
+            self.detach_btn.setAccessibleName("Re-attach waveform preview")
+            self.setMaximumHeight(16777215)
+            self._set_vertical_policy_preserving_stretch(QSizePolicy.Policy.Expanding)
+        else:
+            self.detach_btn.setIcon(icon("detach"))
+            self.detach_btn.setToolTip("Detach waveform preview into a separate window")
+            self.detach_btn.setAccessibleName("Detach waveform preview")
+        self.detach_btn.setVisible(self._detachable)
+
+    def is_detached(self) -> bool:
+        return self._detached
 
     def is_expanded(self) -> bool:
         return self._expanded
@@ -532,6 +616,8 @@ class WaveformPanel(QWidget):
     def set_expanded(self, expanded: bool) -> None:
         """Change visibility only; retain the waveform, workers and viewport."""
         expanded = bool(expanded)
+        if self._detached and not expanded:
+            return
         if self._expanded == expanded:
             return
         parent = self.parentWidget()
@@ -549,8 +635,9 @@ class WaveformPanel(QWidget):
         if self._header_badge is not None:
             self._header_badge.setVisible(expanded and bool(self._header_badge.property("wantedVisible")))
         self.setMaximumHeight(16777215 if expanded else 32)
-        self.setSizePolicy(QSizePolicy.Policy.Preferred,
-                           QSizePolicy.Policy.Expanding if expanded else QSizePolicy.Policy.Fixed)
+        self._set_vertical_policy_preserving_stretch(
+            QSizePolicy.Policy.Expanding if expanded else QSizePolicy.Policy.Fixed
+        )
         if not expanded and splitter and index >= 0 and self._expanded_splitter_sizes is not None:
             sizes = list(self._expanded_splitter_sizes)
             header_height = self.preview_header.height()
@@ -1054,6 +1141,7 @@ class WaveformPanel(QWidget):
             self._play_mode_combo.setCurrentIndex(0)
 
         self._play_mode_combo.blockSignals(False)
+        self.waveform.set_channel_labels(labels)
         self._update_transport_compact()
 
     # ------------------------------------------------------------------

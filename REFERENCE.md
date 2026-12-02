@@ -488,14 +488,15 @@ In JSON schema `2.0`, use only tracks with `processing.status == "written"` for 
 
 ### 6.1 Mouse
 
-| Action                   | Effect                                                                          |
-|--------------------------|---------------------------------------------------------------------------------|
-| **Click**                | Set playback cursor position                                                    |
-| **Hover**                | Crosshair guide with dBFS readout (waveform) or frequency readout (spectrogram) |
-| **Ctrl + wheel**         | Horizontal zoom (centered on pointer)                                           |
-| **Ctrl + Shift + wheel** | Vertical zoom (amplitude in waveform, frequency range in spectrogram)           |
-| **Shift + Alt + wheel**  | Scroll up / down (frequency pan, spectrogram mode)                              |
-| **Shift + wheel**        | Scroll left / right                                                             |
+| Action                   | Effect                                                                               |
+|--------------------------|--------------------------------------------------------------------------------------|
+| **Click**                | Set playback cursor position                                                         |
+| **Hover**                | Crosshair guide with dBFS readout (waveform) or frequency readout (spectrogram)      |
+| **Wheel (unmodified)**   | Scroll vertically through channel lanes when multi-channel overflow is active        |
+| **Ctrl + wheel**         | Horizontal zoom (centered on pointer)                                                |
+| **Ctrl + Shift + wheel** | Vertical zoom (amplitude in waveform, frequency range in spectrogram)                |
+| **Shift + Alt + wheel**  | Scroll up / down (frequency pan, spectrogram mode)                                   |
+| **Shift + wheel**        | Scroll left / right                                                                  |
 
 ### 6.2 Keyboard Shortcuts
 
@@ -537,6 +538,9 @@ Display settings and playback controls remain available when expanded.
 | **Zoom out at cursor**       | Zoom out at cursor                                                                                |
 | **Scale up**                 | Scale up (amplitude in waveform, frequency range in spectrogram)                                  |
 | **Scale down**               | Scale down (amplitude in waveform, frequency range in spectrogram)                                |
+| **Detach / Re-attach**       | Pop the live waveform preview into a floating window (or dock it back) across Phases 1–3          |
+
+When many channels are displayed in Waveform mode, each lane keeps a `40 px` minimum height with subtle per-lane channel/track labels, a pinned bottom time axis, and an automatic vertical scrollbar (unmodified mouse wheel scrolls lanes vertically; static per-lane dB tick stacks hide automatically below `48 px` lane height while live hover dBFS readouts stay active). Detaching moves the live panel into a separate window with a compact docked placeholder strip in the main splitter, follows the active phase tab (and Phase 2's File tab), and preserves playback, zoom, scroll, and overlays without reloading.
 
 ### 6.4 Playback Controls
 
@@ -544,8 +548,10 @@ Display settings and playback controls remain available when expanded.
 |------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | **▶ Play** | Start playback from cursor position                                                                                                                          |
 | **■ Stop** | Stop playback and return cursor to start position                                                                                                            |
-| **M**      | Toggle mono playback — folds stereo to mono via (L+R)/2 for auditioning mono compatibility. Latched: toggle once, then play/stop freely. Orange when active. |
-| **Space**  | Toggle play/stop (global shortcut)                                                                                                                           |
+| **As-is / Mono / Channel** | Select stereo/multichannel audition, mono fold-down, or per-channel solo (`As-is` preserves stereo/surround L/R side; `Mono` centers the soloed lane). |
+| **Space**  | Toggle play/stop (works in both the main window and a focused detached waveform window without stealing Space from focused buttons or text inputs)          |
+
+When auditioning multiple selected tracks together in Phase 1 Track Layout, mono tracks are centered equally into Left and Right using **Preferences › Global › General › Waveform & Reports › Multi-track mono pan law** (`-3 dB (Equal Power)` default, `0 dB (Unity / Reaper)`, or `-6 dB (Linear)`), multichannel stems fold symmetrically to stereo, and a single uniform sample-peak trim levels the mix to `-1.0 dBFS` (up to `+12 dB` boost on quiet sums, gated off below `-60 dBFS` noise floor so relative balance and stereo imaging remain intact).
 
 ---
 

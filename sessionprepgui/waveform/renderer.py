@@ -4,12 +4,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import logging
+import math
 
 import numpy as np
 
 from sessionpreplib.audio import max_momentary_rms, squared_sample_prefix
 
-from PySide6.QtCore import QPointF, Qt
+from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import (QColor, QFont, QLinearGradient, QPainter,
                            QPen, QPolygonF)
 
@@ -21,7 +22,30 @@ _CHANNEL_COLORS = [
     "#4488cc", "#cc8844", "#88cc44", "#cc4488",
 ]
 
+_FALLBACK_CHANNEL_LABELS: dict[int, tuple[str, ...]] = {
+    2: ("L", "R"),
+    3: ("L", "R", "C"),
+    4: ("L", "R", "BL", "BR"),
+    5: ("L", "R", "C", "Ls", "Rs"),
+    6: ("L", "R", "C", "LFE", "BL", "BR"),
+    8: ("L", "R", "C", "LFE", "BL", "BR", "SL", "SR"),
+}
+
+WAVEFORM_AMPLITUDE_FILL: float = 0.94
+COMPACT_DB_SCALE_MIN_LANE_PX: float = 48.0
+_DB_TICKS: tuple[int, ...] = (0, -3, -6, -12, -18, -24, -36, -48, -60)
+_MIN_TICK_SPACING: int = 18
+
 log = logging.getLogger(__name__)
+
+
+def _visible_lane_range(nch: int, lane_h: float, draw_h: int, vscroll_px: int) -> tuple[int, int]:
+    """Return half-open channel index range ``[first, last)`` intersecting ``[0, draw_h)``."""
+    if nch <= 0 or lane_h <= 0.0 or draw_h <= 0:
+        return 0, 0
+    first = max(0, int(vscroll_px // lane_h))
+    last = min(nch, int(math.ceil((vscroll_px + draw_h) / lane_h)))
+    return first, max(first, last)
 
 
 @dataclass
@@ -41,6 +65,9 @@ class WaveformRenderCtx:
     show_markers: bool
     wf_antialias: bool
     wf_line_width: int
+    vscroll_px: int = 0
+    lane_height: float = 0.0
+    channel_labels: tuple[str, ...] = ()
 
 
 class WaveformRenderer:
@@ -150,7 +177,7 @@ class WaveformRenderer:
         self._rms_cache_key = (0, 0, 0)
 
     def paint(self, painter: QPainter, ctx: WaveformRenderCtx):
-        """Full waveform draw pass: envelope + dB scale + RMS + markers."""
+        """Full waveform draw pass: envelope + dB scale + RMS + labels + markers."""
         # Adaptive Antialiasing: High channel counts pack polygons into just a few pixels.
         # Sub-pixel rendering at that density takes 1000ms+ and provides no visual benefit.
         use_aa = ctx.wf_antialias and (ctx.num_channels <= 12)
@@ -160,37 +187,42 @@ class WaveformRenderer:
         if ctx.show_rms_lr or ctx.show_rms_avg:
             self._build_rms_envelope(ctx)
         nch = ctx.num_channels
-        if nch == 0:
+        if nch == 0 or ctx.draw_h <= 0:
             return
-        lane_h = ctx.draw_h / nch
-        self._draw_db_scale(painter, ctx, nch, lane_h)
-        self._draw_waveform_channels(painter, ctx, nch, lane_h)
+        lane_h = ctx.lane_height if ctx.lane_height > 0.0 else (ctx.draw_h / nch)
+        first_ch, last_ch = _visible_lane_range(nch, lane_h, ctx.draw_h, ctx.vscroll_px)
+        self._draw_db_scale(painter, ctx, first_ch, last_ch, lane_h)
+        self._draw_waveform_channels(painter, ctx, nch, first_ch, last_ch, lane_h)
         if ctx.show_rms_lr or ctx.show_rms_avg:
-            self._draw_rms_overlay(painter, ctx, nch, lane_h)
+            self._draw_rms_overlay(painter, ctx, first_ch, last_ch, lane_h)
+        self._draw_channel_labels(painter, ctx, nch, first_ch, last_ch, lane_h)
 
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         if ctx.show_markers:
-            self._draw_markers(painter, ctx, nch, lane_h)
+            self._draw_markers(painter, ctx, nch, first_ch, last_ch, lane_h)
 
     def draw_db_guide(self, painter: QPainter, ctx: WaveformRenderCtx,
                       nch: int, lane_h: float, my: float):
         # pylint: disable=too-many-positional-arguments
         """Draw dBFS readout labels at mouse y position (called from paintEvent)."""
-        mouse_ch = int(my / lane_h) if lane_h > 0 else 0
+        if lane_h <= 0 or nch <= 0 or ctx.draw_h <= 0:
+            return
+        mouse_ch = int((my + ctx.vscroll_px) / lane_h)
         mouse_ch = max(0, min(mouse_ch, nch - 1))
-        ch_y_off = mouse_ch * lane_h
+        ch_y_off = mouse_ch * lane_h - ctx.vscroll_px
         ch_mid_y = ch_y_off + lane_h / 2.0
-        ch_scale = (lane_h / 2.0) * 0.85 * ctx.vscale
+        ch_scale = (lane_h / 2.0) * WAVEFORM_AMPLITUDE_FILL * ctx.vscale
         if ch_scale > 0:
             amp = abs(ch_mid_y - my) / ch_scale
             db_label = f"{20.0 * np.log10(amp):.1f}" if amp > 0 else "-\u221e"
             painter.setFont(QFont("Consolas", 7))
-            label_color = QColor(180, 180, 180, 120)
+            label_color = QColor(180, 180, 180, 150)
             painter.setPen(label_color)
             fm = painter.fontMetrics()
             tw = fm.horizontalAdvance(db_label)
-            painter.drawText(ctx.x0 - 5 - tw, int(ch_y_off) + fm.ascent() + 1, db_label)
-            painter.drawText(ctx.x0 + ctx.draw_w + 5, int(ch_y_off) + fm.ascent() + 1, db_label)
+            text_y = max(fm.ascent() + 1, min(int(ch_y_off) + fm.ascent() + 1, ctx.draw_h - 2))
+            painter.drawText(ctx.x0 - 5 - tw, text_y, db_label)
+            painter.drawText(ctx.x0 + ctx.draw_w + 5, text_y, db_label)
 
     @property
     def peak_sample(self) -> int:
@@ -343,22 +375,29 @@ class WaveformRenderer:
         self._peaks_cache = [self._peaks_for_view(ch_data, vs, ve, width) for ch_data in channels]
         self._cached_view = cache_key
 
-    def _draw_waveform_channels(self, painter: QPainter,
-                                ctx: WaveformRenderCtx,
-                                nch: int, lane_h: float):
-        """Draw filled waveform envelopes and centre lines for all channels."""
+    def _draw_waveform_channels(
+        self,
+        painter: QPainter,
+        ctx: WaveformRenderCtx,
+        nch: int,
+        first_ch: int,
+        last_ch: int,
+        lane_h: float,
+    ):
+        """Draw filled waveform envelopes and centre lines for visible channels."""
         widget_w = ctx.x0 + ctx.draw_w + ctx.margin_right
-        view_len = ctx.view_end - ctx.view_start
-        spp = view_len / max(ctx.draw_w, 1)
+        spp = (ctx.view_end - ctx.view_start) / max(ctx.draw_w, 1)
 
-        for ch in range(nch):
-            y_off = ch * lane_h
+        for ch in range(first_ch, last_ch):
+            y_off = ch * lane_h - ctx.vscroll_px
             mid_y = y_off + lane_h / 2.0
-            scale = (lane_h / 2.0) * 0.85 * ctx.vscale
+            scale = (lane_h / 2.0) * WAVEFORM_AMPLITUDE_FILL * ctx.vscale
 
-            lane_top = int(y_off)
-            lane_bot = int(y_off + lane_h)
-            painter.setClipRect(ctx.x0, lane_top, ctx.draw_w, lane_bot - lane_top)
+            clip_top = max(0, int(y_off))
+            clip_bot = min(ctx.draw_h, int(y_off + lane_h))
+            if clip_bot <= clip_top:
+                continue
+            painter.setClipRect(ctx.x0, clip_top, ctx.draw_w, clip_bot - clip_top)
 
             color = QColor(_CHANNEL_COLORS[ch % len(_CHANNEL_COLORS)])
             if ch >= len(self._peaks_cache):
@@ -369,21 +408,17 @@ class WaveformRenderer:
                 painter.setClipping(False)
                 continue
             mins, maxs = self._peaks_cache[ch]
-
             n_pts = len(mins)
             xs = np.arange(n_pts, dtype=np.float64) + ctx.x0
             ys_top = mid_y - maxs * scale
             ys_bot = mid_y - mins * scale
-
             env_x = np.concatenate([xs, xs[::-1]])
             env_y = np.concatenate([ys_top, ys_bot[::-1]])
-            env_poly = QPolygonF([QPointF(env_x[i], env_y[i])
-                                  for i in range(len(env_x))])
+            env_poly = QPolygonF([QPointF(env_x[i], env_y[i]) for i in range(len(env_x))])
 
             grad = QLinearGradient(0, y_off, 0, y_off + lane_h)
-            color_edge = QColor(color)
+            color_edge, color_mid = QColor(color), QColor(color)
             color_edge.setAlpha(30)
-            color_mid = QColor(color)
             color_mid.setAlpha(140)
             grad.setColorAt(0.0, color_edge)
             grad.setColorAt(0.5, color_mid)
@@ -395,42 +430,48 @@ class WaveformRenderer:
             painter.setBrush(grad)
             painter.drawPolygon(env_poly)
 
-            outline_alpha = max(100, min(200, int(200 - spp * 0.1)))
             outline = QColor(color)
-            outline.setAlpha(outline_alpha)
+            outline.setAlpha(max(100, min(200, int(200 - spp * 0.1))))
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.setPen(QPen(outline, ctx.wf_line_width))
-            top_poly = QPolygonF([QPointF(xs[i], ys_top[i]) for i in range(n_pts)])
-            bot_poly = QPolygonF([QPointF(xs[i], ys_bot[i]) for i in range(n_pts)])
-            painter.drawPolyline(top_poly)
-            painter.drawPolyline(bot_poly)
+            painter.drawPolyline(QPolygonF([QPointF(xs[i], ys_top[i]) for i in range(n_pts)]))
+            painter.drawPolyline(QPolygonF([QPointF(xs[i], ys_bot[i]) for i in range(n_pts)]))
 
-            center_color = QColor(160, 100, 220, 160)
-            painter.setPen(QPen(center_color, 2, Qt.PenStyle.DotLine))
+            painter.setPen(QPen(QColor(160, 100, 220, 160), 2, Qt.PenStyle.DotLine))
             painter.drawLine(ctx.x0, int(mid_y), ctx.x0 + ctx.draw_w, int(mid_y))
-
             painter.setClipping(False)
 
             if ch < nch - 1:
                 sep_y = int(y_off + lane_h)
-                painter.setPen(QPen(QColor("#555555"), 1))
-                painter.drawLine(0, sep_y, widget_w, sep_y)
+                if 0 < sep_y < ctx.draw_h:
+                    painter.setPen(QPen(QColor("#555555"), 1))
+                    painter.drawLine(0, sep_y, widget_w, sep_y)
 
-    def _draw_rms_overlay(self, painter: QPainter, ctx: WaveformRenderCtx,
-                          nch: int, lane_h: float):
-        """Draw per-channel and combined RMS envelope lines."""
+    def _draw_rms_overlay(
+        self,
+        painter: QPainter,
+        ctx: WaveformRenderCtx,
+        first_ch: int,
+        last_ch: int,
+        lane_h: float,
+    ):
+        """Draw per-channel and combined RMS envelope lines for visible channels."""
         if not self._rms_envelope:
             return
         lw = ctx.wf_line_width
         ch_pen = QPen(QColor(255, 220, 60, 200), float(lw))
         comb_pen = QPen(QColor(255, 100, 40, 220), float(lw) * 1.5)
-        for ch in range(nch):
+        for ch in range(first_ch, last_ch):
             if ch >= len(self._rms_envelope):
                 break
-            y_off = ch * lane_h
+            y_off = ch * lane_h - ctx.vscroll_px
             mid_y = y_off + lane_h / 2.0
-            scale = (lane_h / 2.0) * 0.85 * ctx.vscale
-            painter.setClipRect(ctx.x0, int(y_off), ctx.draw_w, int(lane_h))
+            scale = (lane_h / 2.0) * WAVEFORM_AMPLITUDE_FILL * ctx.vscale
+            clip_top = max(0, int(y_off))
+            clip_bot = min(ctx.draw_h, int(y_off + lane_h))
+            if clip_bot <= clip_top:
+                continue
+            painter.setClipRect(ctx.x0, clip_top, ctx.draw_w, clip_bot - clip_top)
             painter.setBrush(Qt.BrushStyle.NoBrush)
             if ctx.show_rms_lr:
                 ch_env = self._rms_envelope[ch]
@@ -450,79 +491,138 @@ class WaveformRenderer:
                     [QPointF(cxs[i], cys[i]) for i in range(n_comb)]))
             painter.setClipping(False)
 
-    def _draw_db_scale(self, painter: QPainter, ctx: WaveformRenderCtx,
-                       nch: int, lane_h: float):
-        """Draw dB measurement scale on left/right margins and grid lines."""
-        _DB_TICKS = [0, -3, -6, -12, -18, -24, -36, -48, -60]
-        _MIN_TICK_SPACING = 18
-        scale_font = QFont("Consolas", 7)
-        painter.setFont(scale_font)
+    @staticmethod
+    def _resolve_lane_label(ctx: WaveformRenderCtx, nch: int, ch: int) -> str:
+        if ch < len(ctx.channel_labels) and ctx.channel_labels[ch]:
+            return ctx.channel_labels[ch]
+        if nch <= 1:
+            return ""
+        fallback = _FALLBACK_CHANNEL_LABELS.get(nch)
+        if fallback and ch < len(fallback):
+            return fallback[ch]
+        return f"Ch {ch}"
+
+    def _draw_channel_labels(
+        self,
+        painter: QPainter,
+        ctx: WaveformRenderCtx,
+        nch: int,
+        first_ch: int,
+        last_ch: int,
+        lane_h: float,
+    ) -> None:
+        """Render subtle top-left per-lane channel/track labels inside visible lanes."""
+        if lane_h < 24.0 or ctx.draw_w < 60:
+            return
+        font = QFont("Consolas", 7)
+        painter.setFont(font)
+        fm = painter.fontMetrics()
+        pill_h = fm.height() + 2
+        max_text_w = max(24, min(260, ctx.draw_w - 18))
+        bg_color = QColor(20, 20, 20, 208)
+        fg_color = QColor(204, 204, 204, 230)
+
+        for ch in range(first_ch, last_ch):
+            raw = self._resolve_lane_label(ctx, nch, ch)
+            if not raw:
+                continue
+            y_off = ch * lane_h - ctx.vscroll_px
+            clip_top = max(0, int(y_off))
+            clip_bot = min(ctx.draw_h, int(y_off + lane_h))
+            if clip_bot - clip_top < pill_h + 2:
+                continue
+            text = fm.elidedText(raw, Qt.TextElideMode.ElideRight, max_text_w)
+            tw = fm.horizontalAdvance(text)
+            pill_y = max(clip_top + 2, int(y_off) + 2)
+            if pill_y + pill_h > clip_bot:
+                continue
+            painter.setClipRect(ctx.x0, clip_top, ctx.draw_w, clip_bot - clip_top)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(bg_color)
+            painter.drawRoundedRect(QRectF(ctx.x0 + 4, pill_y, tw + 8, pill_h), 2.0, 2.0)
+            painter.setPen(fg_color)
+            painter.drawText(ctx.x0 + 8, pill_y + fm.ascent() + 1, text)
+            painter.setClipping(False)
+
+    @staticmethod
+    def _collect_visible_db_ticks(
+        lane_top: int,
+        lane_bot: int,
+        mid_y: float,
+        lane_h: float,
+        scale: float,
+        text_h: int,
+    ) -> list[tuple[int, float, float]]:
+        """Collect non-colliding symmetric dB tick positions for one lane."""
+        visible: list[tuple[int, float, float]] = []
+        used_ys: list[float] = []
+        for db_val in _DB_TICKS:
+            pixel_offset = (10.0 ** (db_val / 20.0)) * scale
+            if pixel_offset >= lane_h / 2.0:
+                continue
+            y_top = mid_y - pixel_offset
+            y_bot = mid_y + pixel_offset
+            if y_top < lane_top + text_h or y_bot > lane_bot - text_h:
+                continue
+            if db_val != 0 and (y_bot - y_top) < _MIN_TICK_SPACING:
+                continue
+            if any(
+                abs(uy - y_top) < _MIN_TICK_SPACING or (db_val != 0 and abs(uy - y_bot) < _MIN_TICK_SPACING)
+                for uy in used_ys
+            ):
+                continue
+            visible.append((db_val, y_top, y_bot))
+            used_ys.append(y_top)
+            if db_val != 0:
+                used_ys.append(y_bot)
+        return visible
+
+    def _draw_db_scale(
+        self,
+        painter: QPainter,
+        ctx: WaveformRenderCtx,
+        first_ch: int,
+        last_ch: int,
+        lane_h: float,
+    ):
+        """Draw non-colliding dB scale on left/right margins for tall (>= 48 px) lanes."""
+        if lane_h < COMPACT_DB_SCALE_MIN_LANE_PX:
+            return
+        painter.setFont(QFont("Consolas", 7))
         fm = painter.fontMetrics()
         text_h = fm.height()
         grid_color = QColor(COLORS["accent"])
         grid_color.setAlpha(35)
         grid_pen = QPen(grid_color, 1, Qt.PenStyle.DotLine)
-        label_color = QColor(COLORS["dim"])
-        tick_pen = QPen(label_color, 1)
+        tick_pen = QPen(QColor(COLORS["dim"]), 1)
+        conn_pen = QPen(QColor(45, 45, 45), 1)
         full_right = ctx.x0 + ctx.draw_w + ctx.margin_right
-        for ch in range(nch):
-            y_off = ch * lane_h
+        for ch in range(first_ch, last_ch):
+            y_off = ch * lane_h - ctx.vscroll_px
             mid_y = y_off + lane_h / 2.0
-            scale = (lane_h / 2.0) * 0.85 * ctx.vscale
-            lane_top = int(y_off)
-            lane_bot = int(y_off + lane_h)
-            painter.setClipRect(0, lane_top, full_right, lane_bot - lane_top)
-            visible_ticks: list[tuple[int, float, float]] = []
-            used_ys: list[float] = []
-            for db_val in _DB_TICKS:
-                amp = 10.0 ** (db_val / 20.0)
-                pixel_offset = amp * scale
-                if pixel_offset >= lane_h / 2.0:
-                    continue
-                y_top = mid_y - pixel_offset
-                y_bot = mid_y + pixel_offset
-                if y_top < lane_top + text_h or y_bot > lane_bot - text_h:
-                    continue
-                too_close = False
-                for uy in used_ys:
-                    if abs(uy - y_top) < _MIN_TICK_SPACING:
-                        too_close = True
-                        break
-                    if db_val != 0 and abs(uy - y_bot) < _MIN_TICK_SPACING:
-                        too_close = True
-                        break
-                if too_close:
-                    continue
-                visible_ticks.append((db_val, y_top, y_bot))
-                used_ys.append(y_top)
-                if db_val != 0:
-                    used_ys.append(y_bot)
-            for db_val, y_top, y_bot in visible_ticks:
+            scale = (lane_h / 2.0) * WAVEFORM_AMPLITUDE_FILL * ctx.vscale
+            lane_top, lane_bot = int(y_off), int(y_off + lane_h)
+            clip_top, clip_bot = max(0, lane_top), min(ctx.draw_h, lane_bot)
+            if clip_bot <= clip_top:
+                continue
+            painter.setClipRect(0, clip_top, full_right, clip_bot - clip_top)
+            ticks = self._collect_visible_db_ticks(lane_top, lane_bot, mid_y, lane_h, scale, text_h)
+            for db_val, y_top, y_bot in ticks:
                 label = str(db_val)
-                painter.setPen(grid_pen)
-                painter.drawLine(ctx.x0, int(y_top), ctx.x0 + ctx.draw_w, int(y_top))
-                if db_val != 0:
-                    painter.drawLine(ctx.x0, int(y_bot), ctx.x0 + ctx.draw_w, int(y_bot))
-                painter.setPen(tick_pen)
-                text_w = fm.horizontalAdvance(label)
-                lx = ctx.x0 - 5 - text_w
-                painter.drawText(int(lx), int(y_top + text_h / 3), label)
-                if db_val != 0:
-                    painter.drawText(int(lx), int(y_bot + text_h / 3), label)
-                rx = ctx.x0 + ctx.draw_w + 5
-                painter.drawText(int(rx), int(y_top + text_h / 3), label)
-                if db_val != 0:
-                    painter.drawText(int(rx), int(y_bot + text_h / 3), label)
-                painter.drawLine(ctx.x0 - 3, int(y_top), ctx.x0, int(y_top))
-                painter.drawLine(ctx.x0 + ctx.draw_w, int(y_top), ctx.x0 + ctx.draw_w + 3, int(y_top))
-                if db_val != 0:
-                    painter.drawLine(ctx.x0 - 3, int(y_bot), ctx.x0, int(y_bot))
-                    painter.drawLine(ctx.x0 + ctx.draw_w, int(y_bot), ctx.x0 + ctx.draw_w + 3, int(y_bot))
-                conn_color = QColor(45, 45, 45)
-                painter.setPen(QPen(conn_color, 1))
-                painter.drawLine(0, int(y_top), full_right, int(y_top))
-                if db_val != 0:
-                    painter.drawLine(0, int(y_bot), full_right, int(y_bot))
+                lx = int(ctx.x0 - 5 - fm.horizontalAdvance(label))
+                rx = int(ctx.x0 + ctx.draw_w + 5)
+                ys = (y_top,) if db_val == 0 else (y_top, y_bot)
+                for y in ys:
+                    yi = int(y)
+                    painter.setPen(conn_pen)
+                    painter.drawLine(ctx.x0, yi, ctx.x0 + ctx.draw_w, yi)
+                    painter.setPen(grid_pen)
+                    painter.drawLine(ctx.x0, yi, ctx.x0 + ctx.draw_w, yi)
+                    painter.setPen(tick_pen)
+                    painter.drawText(lx, int(y + text_h / 3), label)
+                    painter.drawText(rx, int(y + text_h / 3), label)
+                    painter.drawLine(ctx.x0 - 3, yi, ctx.x0, yi)
+                    painter.drawLine(ctx.x0 + ctx.draw_w, yi, ctx.x0 + ctx.draw_w + 3, yi)
             painter.setClipping(False)
 
     def _ensure_peak_computed(self):
@@ -557,8 +657,15 @@ class WaveformRenderer:
         self._rms_max_sample, self._rms_max_db, self._rms_max_amplitude = (
             max_momentary_rms(prefixes, self._rms_window_samples))
 
-    def _draw_markers(self, painter: QPainter, ctx: WaveformRenderCtx,
-                      nch: int, lane_h: float):
+    def _draw_markers(
+        self,
+        painter: QPainter,
+        ctx: WaveformRenderCtx,
+        nch: int,
+        first_ch: int,
+        last_ch: int,
+        lane_h: float,
+    ):
         """Draw peak and max RMS marker vertical lines."""
         self._ensure_peak_computed()
         self._ensure_rms_max_computed()
@@ -573,15 +680,16 @@ class WaveformRenderer:
                 painter.setFont(marker_font)
                 painter.setPen(peak_color)
                 painter.drawText(px + 3, 12, "P")
-                if 0 <= self._peak_channel < nch:
+                if first_ch <= self._peak_channel < min(nch, last_ch):
                     ch = self._peak_channel
                     amp = self._peak_amplitude
-                    y_off = ch * lane_h
+                    y_off = ch * lane_h - ctx.vscroll_px
                     mid_y = y_off + lane_h / 2.0
-                    scale = (lane_h / 2.0) * 0.85 * ctx.vscale
+                    scale = (lane_h / 2.0) * WAVEFORM_AMPLITUDE_FILL * ctx.vscale
                     cy = int(mid_y - amp * scale)
-                    painter.setPen(QPen(peak_color, 1))
-                    painter.drawLine(px - _CROSS_HALF, cy, px + _CROSS_HALF, cy)
+                    if 0 <= cy < ctx.draw_h:
+                        painter.setPen(QPen(peak_color, 1))
+                        painter.drawLine(px - _CROSS_HALF, cy, px + _CROSS_HALF, cy)
         if self._rms_max_sample >= 0:
             rx = ctx.x0 + self._sample_to_x(self._rms_max_sample, ctx)
             if ctx.x0 <= rx <= ctx.x0 + ctx.draw_w:
@@ -594,12 +702,13 @@ class WaveformRenderer:
                 amp = self._rms_max_amplitude
                 if amp > 0:
                     painter.setPen(QPen(rms_color, 1))
-                    for ch in range(nch):
-                        y_off = ch * lane_h
+                    for ch in range(first_ch, last_ch):
+                        y_off = ch * lane_h - ctx.vscroll_px
                         mid_y = y_off + lane_h / 2.0
-                        scale = (lane_h / 2.0) * 0.85 * ctx.vscale
+                        scale = (lane_h / 2.0) * WAVEFORM_AMPLITUDE_FILL * ctx.vscale
                         cy = int(mid_y - amp * scale)
-                        painter.drawLine(rx - _CROSS_HALF, cy, rx + _CROSS_HALF, cy)
+                        if 0 <= cy < ctx.draw_h:
+                            painter.drawLine(rx - _CROSS_HALF, cy, rx + _CROSS_HALF, cy)
 
     def _build_rms_envelope(self, ctx: WaveformRenderCtx):
         """Compute per-channel AND combined RMS envelopes for ctx.draw_w pixels."""
