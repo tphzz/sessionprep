@@ -18,39 +18,75 @@ Conceptually, it works a bit like **Automatic Delay Compensation (ADC) for stati
 <table>
   <tr>
     <td width="33%">
-      <a href="https://github.com/user-attachments/assets/5cc16b4a-a43b-44c8-8716-ecd771a61972">
-        <img width="1600" height="982" alt="image" src="https://github.com/user-attachments/assets/5cc16b4a-a43b-44c8-8716-ecd771a61972" />
+      <a href="https://github.com/user-attachments/assets/173c8c58-76dc-4373-bf55-8841afa1d1a7">
+        <img width="1920" height="1080" alt="01-phase1-tracklayout" src="https://github.com/user-attachments/assets/173c8c58-76dc-4373-bf55-8841afa1d1a7" />
       </a>
     </td>
     <td width="33%">
-      <a href="https://github.com/user-attachments/assets/87af84e9-b704-418a-9258-ff3f4d8ca38a">
-        <img width="1602" height="979" alt="image" src="https://github.com/user-attachments/assets/87af84e9-b704-418a-9258-ff3f4d8ca38a" />
+      <a href="https://github.com/user-attachments/assets/2ab93e57-187f-43e5-bea4-5426f6983f94">
+        <img width="1920" height="1080" alt="02-phase2-analysis_and_prep" src="https://github.com/user-attachments/assets/2ab93e57-187f-43e5-bea4-5426f6983f94" />
       </a>
     </td>
     <td width="33%">
-      <a href="https://github.com/user-attachments/assets/f6632479-fc35-4b0d-9098-edc937e2767e">
-        <img width="1599" height="975" alt="image" src="https://github.com/user-attachments/assets/f6632479-fc35-4b0d-9098-edc937e2767e" />
+      <a href="https://github.com/user-attachments/assets/36e3f6b3-8a22-4f7a-9a62-6d6c10218e26">
+        <img width="1920" height="1080" alt="03-phase2-spectogram" src="https://github.com/user-attachments/assets/36e3f6b3-8a22-4f7a-9a62-6d6c10218e26" />
       </a>
     </td>
   </tr>
   <tr>
     <td width="33%">
-      <a href="https://github.com/user-attachments/assets/690c7a0c-0943-4d3c-8bac-e4329a392fdb">
-        <img width="1602" height="982" alt="image" src="https://github.com/user-attachments/assets/690c7a0c-0943-4d3c-8bac-e4329a392fdb" />
+      <a href="https://github.com/user-attachments/assets/bf869946-53ed-4318-982e-12dcf1439414">
+        <img width="1920" height="1080" alt="04-phase2-config" src="https://github.com/user-attachments/assets/bf869946-53ed-4318-982e-12dcf1439414" />
       </a>
     </td>
     <td width="33%">
-      <a href="https://github.com/user-attachments/assets/b629009f-1b9e-4650-8036-2940be348a1c">
-        <img width="1601" height="981" alt="image" src="https://github.com/user-attachments/assets/b629009f-1b9e-4650-8036-2940be348a1c" />
+      <a href="https://github.com/user-attachments/assets/b83e00fa-baf9-4c0a-8ee4-f0d084c6f67d">
+        <img width="1920" height="1080" alt="05-daw-transfer-template-assignment" src="https://github.com/user-attachments/assets/b83e00fa-baf9-4c0a-8ee4-f0d084c6f67d" />
       </a>
     </td>
     <td width="33%">
-      <a href="https://github.com/user-attachments/assets/54a0bcaf-4241-4d65-a661-168c96b9dcb8">
-        <img width="1147" height="732" alt="image" src="https://github.com/user-attachments/assets/54a0bcaf-4241-4d65-a661-168c96b9dcb8" />
+      <a href="https://github.com/user-attachments/assets/9b9602bd-aad3-467c-a561-43dcf4671ff6">
+        <img width="1920" height="1080" alt="06-daw-transfer-signalflow-table" src="https://github.com/user-attachments/assets/9b9602bd-aad3-467c-a561-43dcf4671ff6" />
       </a>
-    </td>    
+    </td>
+  </tr>
+  <tr>
+    <td width="33%">
+      <a href="https://github.com/user-attachments/assets/4e72a121-6f52-4c52-b869-a320f3e0d009">
+        <img width="1920" height="1080" alt="07-daw-transfer-signalflow-graph" src="https://github.com/user-attachments/assets/4e72a121-6f52-4c52-b869-a320f3e0d009" />
+      </a>
+    </td>
+    <td width="33%">
+      <a href="https://github.com/user-attachments/assets/5caf9310-98a5-4f4e-957a-00e8a32c6fbd">
+        <img width="1920" height="1080" alt="08-preferences-01" src="https://github.com/user-attachments/assets/5caf9310-98a5-4f4e-957a-00e8a32c6fbd" />
+      </a>
+    </td>
+    <td width="33%">
+      <a href="https://github.com/user-attachments/assets/590c1135-597e-48b9-97bf-39b36ce3a9b5">
+        <img width="1920" height="1080" alt="09-preferences-02" src="https://github.com/user-attachments/assets/590c1135-597e-48b9-97bf-39b36ce3a9b5" />
+      </a>
+    </td>
+  </tr>
+  <tr>
+    <td width="33%">
+      <a href="https://github.com/user-attachments/assets/744d0003-3538-4630-83b1-db0bd18c744b">
+        <img width="1920" height="1080" alt="10-preferences-03" src="https://github.com/user-attachments/assets/744d0003-3538-4630-83b1-db0bd18c744b" />
+      </a>
+    </td>
+    <td width="33%">
+      <a href="https://github.com/user-attachments/assets/fbef5178-84c3-4461-826a-1f06979bd892">
+        <img width="1920" height="1080" alt="11-protools-utils-01" src="https://github.com/user-attachments/assets/fbef5178-84c3-4461-826a-1f06979bd892" />
+      </a>
+    </td>
+    <td width="33%">
+      <a href="https://github.com/user-attachments/assets/2155452f-47ea-4ca3-a4bc-7679305e3c30">
+        <img width="1920" height="1080" alt="12-protools-utils-02" src="https://github.com/user-attachments/assets/2155452f-47ea-4ca3-a4bc-7679305e3c30" />
+      </a>
+    </td>
   </tr>
 </table>
+
+
 
 ---
 
