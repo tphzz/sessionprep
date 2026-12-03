@@ -247,8 +247,8 @@ Windows and Linux builds exercise the newly compiled CLI on a generated WAV
 and verify its rendered samples and JSON report. On every platform, including
 the GUI-only macOS bundles, the GUI must enter the Qt event loop, load its
 packaged icon, decode the WAV with the expected sample digest and close.
-The packaged worker must answer its self-test on
-platforms that ship PTSL. The ordinary regression gate collects both unit and
+The packaged Pro Tools Utils worker must answer its PTSL self-test on
+platforms that ship `py-ptsl`. The ordinary regression gate collects both unit and
 offline integration tests and lists skip reasons and the slowest tests.
 
 The manually dispatched **Check fresh installs and DSP performance** job runs

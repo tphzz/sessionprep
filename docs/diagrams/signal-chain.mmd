@@ -1,0 +1,14 @@
+flowchart LR
+    classDef src fill:#1e293b,stroke:#64748b,color:#e6edf3,stroke-width:1.2px
+    classDef gain fill:#172554,stroke:#3b82f6,color:#dbeafe,stroke-width:1.4px
+    classDef ins fill:#132f28,stroke:#10b981,color:#d1fae5,stroke-width:1.4px
+    classDef fdr fill:#172a3a,stroke:#38bdf8,color:#e0f2fe,stroke-width:1.4px
+    classDef bus fill:#272115,stroke:#d97706,color:#fef3c7,stroke-width:1.3px
+
+    SRC["Source Audio File\n(.wav / .aif / .aiff)\nUnmodified original"]:::src
+    PRE["Step 1: Pre-Insert Gain (+g)\nPro Tools Clip Gain,\nDAWproject Slot 1 Trim / Clip Gain,\nor optional prepared WAV"]:::gain
+    INS["Step 2: Insert Chain\nPlugins & hardware inserts\nsee calibrated nominal level\n(-18 RMS / -6 peak default)"]:::ins
+    FDR["Step 3: Inverse Fader (-g)\nCounteracts +g to keep\nincoming file-level balance\n(+ shared headroom shift)"]:::fdr
+    BUS["Subgroup / Stem / Mix Bus\nRecursive bus staging repeats\nSteps 1-3 at insert-bearing busses"]:::bus
+
+    SRC --> PRE --> INS --> FDR --> BUS

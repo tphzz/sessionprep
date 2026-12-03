@@ -1,0 +1,18 @@
+flowchart LR
+    classDef trigger fill:#1e293b,stroke:#64748b,color:#e6edf3,stroke-width:1.2px
+    classDef worker fill:#172554,stroke:#3b82f6,color:#dbeafe,stroke-width:1.4px
+    classDef store fill:#272115,stroke:#d97706,color:#fef3c7,stroke-width:1.3px
+    classDef render fill:#132f28,stroke:#10b981,color:#d1fae5,stroke-width:1.4px
+
+    OPEN["Folder Open /\nSession Restore"]:::trigger
+    CTRL["Persistence Controller\nstart_peak_build()"]:::worker
+    WORKER["PeakBuildWorker\n(background thread pool)"]:::worker
+    DISK[("Disk Cache\nsp_peaks/by-source/*.peaks\n(SPK1 · 4 mip levels)")]:::store
+    MEM["In-Memory Cache\nstate.peak_cache"]:::store
+    REND["WaveformRenderer\nset_peak_data()"]:::render
+    PAINT["query_peaks_fast()\nImmediate multi-track paint"]:::render
+
+    OPEN --> CTRL --> WORKER
+    WORKER --> DISK
+    WORKER --> MEM
+    MEM --> REND --> PAINT

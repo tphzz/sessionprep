@@ -1,147 +1,125 @@
 # SessionPrep
 
-Batch audio preflight, peak-capped RMS normalizer, and recursive multi-stage DAW gain-staging tool for mix session preparation.
+Free, open-source, offline audio preparation tool for macOS, Windows, and Linux.
 
-SessionPrep audits raw multitracks for technical problems, calibrates track levels for predictable insert drive while preserving the incoming file-level balance (the rough mix when multitracks were exported post-fader), and — for Pro Tools templates — extends that same static compensation recursively across every subgroup, stem, and mix bus in your routing graph as an initial linear starting point before you ever press Play.
+Every engineer prepares mix sessions a little differently. SessionPrep offers one structured, adjustable workflow across three phases: organizing track layout, running technical diagnostics and optional repairs, and creating a gain-staged, color-coded, routed session for Pro Tools or DAWproject.
 
-Conceptually, it works a bit like **Automatic Delay Compensation (ADC) for static gain structure**: each track and insert-bearing bus gets the pre-insert trim its plugins expect (e.g., to reach an initial target level per bus), paired with an inverse post-insert fader so every path from leaf track to Mix Bus accumulates the exact same net linear gain.
+It checks raw multitracks (`.wav`, `.aif`, `.aiff`) for common technical issues, brings track levels into a consistent starting range for analog-modeled plugins or hardware inserts while preserving the incoming file-level balance (matching the rough mix whenever multitracks were printed post-fader), and extends that same static compensation recursively across subgroup, stem, and mix busses in your Pro Tools or DAWproject mix template.
 
-> This is a **deterministic preflight and starting-point generator** — not a dynamic real-time AGC, not an AI auto-mixer, and not a non-linear plugin simulator. Bus trims are **initial linear estimates** computed from incoming file levels assuming unity pass-through for unsimulated active inserts and initial fader positions; once you move faders, add non-unity track plugins, or drive FX sends, downstream bus levels will naturally shift.
+Think of it like delay compensation for static gain structure: each track and insert-bearing bus gets a pre-insert trim paired with an inverse post-insert fader, so parallel branches of different bus depths accumulate the same net linear gain.
 
-![Recursive Multi-Stage Peak-Capped RMS Gain Staging](docs/images/multi-stage-gain-staging.svg)
+> SessionPrep is a deterministic preflight and starting-point tool, not a real-time auto-leveler, AI mixer, or non-linear plugin simulator. Bus trims are initial linear estimates computed from incoming file levels assuming unity pass-through for active inserts and initial fader positions; once your EQs, compressors, fader moves, or post-fader sends kick in, downstream levels will naturally move.
 
-- Every insert chain (`Kick`, `Vocal`, `cKIK`, `cVOX`, `ALLDRM`, `MIX 1`) starts at its Peak-Capped RMS target (`-18 dBFS RMS` capped at `-6 dBFS peak`, initial linear estimate), and `MIX 1` stays below pre-fader overload with its fader at `0.0 dB`.
-- Each track arrives at `Master` shifted by the exact same `-11.8 dB` (`-4.0 dB` shared leaf headroom shift + `-7.8 dB` `MIX 1` trim → `0.0 dB` relative incoming-balance change), even though `Kick` passes through more bus tiers than `Vocal`.
+![Recursive Multi-Stage Peak-Capped RMS Gain Staging](docs/diagrams/multi-stage-gain-staging.png)
+
+- Each insert chain (`Kick`, `Vocal`, `cKIK`, `cVOX`, `ALLDRM`, `MIX 1`) starts in its Peak-Capped RMS target range (`-18 dBFS` RMS capped at `-6 dBFS` peak by default, initial linear estimate), while `MIX 1` stays below pre-fader overload with its fader at `0.0 dB`.
+- Every track arrives at `Master` shifted by the same `-11.8 dB` (`-4.0 dB` shared leaf headroom shift plus `-7.8 dB` `MIX 1` trim, `0.0 dB` relative incoming-balance shift), even when `Kick` runs through more bus stages than `Vocal`.
 
 ## Screenshots
 
 <table>
   <tr>
     <td width="33%">
-      <a href="https://github.com/user-attachments/assets/173c8c58-76dc-4373-bf55-8841afa1d1a7">
-        <img width="1920" height="1080" alt="01-phase1-tracklayout" src="https://github.com/user-attachments/assets/173c8c58-76dc-4373-bf55-8841afa1d1a7" />
+      <a href="https://github.com/user-attachments/assets/5cc16b4a-a43b-44c8-8716-ecd771a61972">
+        <img width="1600" height="982" alt="image" src="https://github.com/user-attachments/assets/5cc16b4a-a43b-44c8-8716-ecd771a61972" />
       </a>
     </td>
     <td width="33%">
-      <a href="https://github.com/user-attachments/assets/2ab93e57-187f-43e5-bea4-5426f6983f94">
-        <img width="1920" height="1080" alt="02-phase2-analysis_and_prep" src="https://github.com/user-attachments/assets/2ab93e57-187f-43e5-bea4-5426f6983f94" />
+      <a href="https://github.com/user-attachments/assets/87af84e9-b704-418a-9258-ff3f4d8ca38a">
+        <img width="1602" height="979" alt="image" src="https://github.com/user-attachments/assets/87af84e9-b704-418a-9258-ff3f4d8ca38a" />
       </a>
     </td>
     <td width="33%">
-      <a href="https://github.com/user-attachments/assets/36e3f6b3-8a22-4f7a-9a62-6d6c10218e26">
-        <img width="1920" height="1080" alt="03-phase2-spectogram" src="https://github.com/user-attachments/assets/36e3f6b3-8a22-4f7a-9a62-6d6c10218e26" />
-      </a>
-    </td>
-  </tr>
-  <tr>
-    <td width="33%">
-      <a href="https://github.com/user-attachments/assets/bf869946-53ed-4318-982e-12dcf1439414">
-        <img width="1920" height="1080" alt="04-phase2-config" src="https://github.com/user-attachments/assets/bf869946-53ed-4318-982e-12dcf1439414" />
-      </a>
-    </td>
-    <td width="33%">
-      <a href="https://github.com/user-attachments/assets/b83e00fa-baf9-4c0a-8ee4-f0d084c6f67d">
-        <img width="1920" height="1080" alt="05-daw-transfer-template-assignment" src="https://github.com/user-attachments/assets/b83e00fa-baf9-4c0a-8ee4-f0d084c6f67d" />
-      </a>
-    </td>
-    <td width="33%">
-      <a href="https://github.com/user-attachments/assets/9b9602bd-aad3-467c-a561-43dcf4671ff6">
-        <img width="1920" height="1080" alt="06-daw-transfer-signalflow-table" src="https://github.com/user-attachments/assets/9b9602bd-aad3-467c-a561-43dcf4671ff6" />
+      <a href="https://github.com/user-attachments/assets/f6632479-fc35-4b0d-9098-edc937e2767e">
+        <img width="1599" height="975" alt="image" src="https://github.com/user-attachments/assets/f6632479-fc35-4b0d-9098-edc937e2767e" />
       </a>
     </td>
   </tr>
   <tr>
     <td width="33%">
-      <a href="https://github.com/user-attachments/assets/4e72a121-6f52-4c52-b869-a320f3e0d009">
-        <img width="1920" height="1080" alt="07-daw-transfer-signalflow-graph" src="https://github.com/user-attachments/assets/4e72a121-6f52-4c52-b869-a320f3e0d009" />
+      <a href="https://github.com/user-attachments/assets/690c7a0c-0943-4d3c-8bac-e4329a392fdb">
+        <img width="1602" height="982" alt="image" src="https://github.com/user-attachments/assets/690c7a0c-0943-4d3c-8bac-e4329a392fdb" />
       </a>
     </td>
     <td width="33%">
-      <a href="https://github.com/user-attachments/assets/5caf9310-98a5-4f4e-957a-00e8a32c6fbd">
-        <img width="1920" height="1080" alt="08-preferences-01" src="https://github.com/user-attachments/assets/5caf9310-98a5-4f4e-957a-00e8a32c6fbd" />
+      <a href="https://github.com/user-attachments/assets/b629009f-1b9e-4650-8036-2940be348a1c">
+        <img width="1601" height="981" alt="image" src="https://github.com/user-attachments/assets/b629009f-1b9e-4650-8036-2940be348a1c" />
       </a>
     </td>
     <td width="33%">
-      <a href="https://github.com/user-attachments/assets/590c1135-597e-48b9-97bf-39b36ce3a9b5">
-        <img width="1920" height="1080" alt="09-preferences-02" src="https://github.com/user-attachments/assets/590c1135-597e-48b9-97bf-39b36ce3a9b5" />
-      </a>
-    </td>
-  </tr>
-  <tr>
-    <td width="33%">
-      <a href="https://github.com/user-attachments/assets/744d0003-3538-4630-83b1-db0bd18c744b">
-        <img width="1920" height="1080" alt="10-preferences-03" src="https://github.com/user-attachments/assets/744d0003-3538-4630-83b1-db0bd18c744b" />
-      </a>
-    </td>
-    <td width="33%">
-      <a href="https://github.com/user-attachments/assets/fbef5178-84c3-4461-826a-1f06979bd892">
-        <img width="1920" height="1080" alt="11-protools-utils-01" src="https://github.com/user-attachments/assets/fbef5178-84c3-4461-826a-1f06979bd892" />
-      </a>
-    </td>
-    <td width="33%">
-      <a href="https://github.com/user-attachments/assets/2155452f-47ea-4ca3-a4bc-7679305e3c30">
-        <img width="1920" height="1080" alt="12-protools-utils-02" src="https://github.com/user-attachments/assets/2155452f-47ea-4ca3-a4bc-7679305e3c30" />
+      <a href="https://github.com/user-attachments/assets/54a0bcaf-4241-4d65-a661-168c96b9dcb8">
+        <img width="1147" height="732" alt="image" src="https://github.com/user-attachments/assets/54a0bcaf-4241-4d65-a661-168c96b9dcb8" />
       </a>
     </td>
   </tr>
 </table>
 
-
-
 ---
 
 ## How It Works
 
-SessionPrep operates in three phases:
+SessionPrep is organized into three phases:
 
-| Phase | Name                   | What happens                                                                                                                                                                                                                                                                                                                                                                                                              | When                           |
-|-------|------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|--------------------------------|
-| **1** | Track Layout           | Define how source tracks map to output files: channel routing, reordering, splitting, merging. Recommends layout cleanups from Phase 1 diagnostics (dropping silent files, extracting active channels from dual-mono and one-sided silence). Drag-and-drop between input/output trees with optional recursive subfolder scanning. Writes outputs to `sp_01_tracklayout/` and peak caches to `sp_peaks/`. | GUI Phase 1 (always available) |
-| **2** | Analysis & Preparation | Format checks, digital clipping, DC offset, stereo compatibility, silence, subsonic/ultrasonic content, unweighted RMS anchor & governing/next-highest peak measurement, tail exceedance, and optional corrective repairs (DC, subsonic, ultrasonic). Computes track-level Peak-Capped RMS normalization and inverse fader offsets; optionally writes prepared WAVs to `sp_02_prepared/`. | GUI Phase 2 / CLI              |
-| **3** | DAW Transfer           | Transfer tracks into DAW sessions with per-track naming, folder assignment, and unattended batch queuing. DAWproject exports self-contained archives with embedded audio, fader offsets, and empty-folder cleanup. Pro Tools transfers automate folder output routing, `No Input` clearing, empty folder/VCA/orphaned Aux cleanup, VCA-linked folder Groups, two-level Clip Gain + Track Fader staging, and recursive multi-stage Peak-Capped RMS bus gain staging with an offline Signal Flow inspector. | GUI Phase 3 |
+| Phase | Name | What happens | Where |
+|---|---|---|---|
+| 1 | Track Layout | Compare input and output layouts side by side before analysis runs: drop silent exports, collapse dual-mono stereo bounces or one-sided silent files to mono, split stereo to mono, rejoin split L/R files, merge paired mono tracks into stereo, and reorder channels via drag-and-drop. Supports recursive subfolder scanning, instant multi-track peak preview, and calibrated multi-track audition. Writes routed outputs to `sp_01_tracklayout/` and peak caches to `sp_peaks/`. | GUI Phase 1 |
+| 2 | Analysis & Preparation | Runs format and length checks, digital clipping, DC offset, stereo compatibility, silence, dual-mono, one-sided silence, subsonic/ultrasonic energy, RMS anchor, governing/next-highest peak, and tail exceedance checks. Includes optional whole-track corrective repairs (DC, subsonic, ultrasonic) with Original vs. Corrected audition, Auto-Group color/gain-linking rules, Peak-Capped RMS gain staging, and optional prepared WAV export to `sp_02_prepared/`. | GUI Phase 2 / CLI |
+| 3 | DAW Transfer | Creates a new Pro Tools `.ptx` session or self-contained `.dawproject` archive directly from your template (leaving templates and original files untouched). Handles track naming, track duplication, folder assignment, automatic routing, empty-branch cleanup, two-level gain staging, recursive multi-stage bus staging with an offline Signal Flow inspector, optional non-destructive Strip Silence with live waveform preview, and unattended batch queueing (`.spbatch`). | GUI Phase 3 |
 
-### Diagnostics & corrective repairs
+### Diagnostics, waveform inspection & corrective repairs
 
-Findings are organized into four categories: **PROBLEMS** (clipping, format/length mismatches), **ATTENTION** (DC offset, subsonic/ultrasonic energy, silence, tail exceedances), **INFORMATION** (stereo compatibility, dual-mono), and **CLEAN**.
+Findings are grouped into four categories: PROBLEMS (file errors, clipping, format mismatches), ATTENTION (DC offset, localized stereo compatibility issues, silence, one-sided silence, tail exceedances, grouping overlaps), INFORMATION (length mismatches, whole-file stereo compatibility, dual-mono, subsonic/ultrasonic content), and CLEAN.
 
-In Phase 2, **Track repairs…** lets you enable whole-track DC, subsonic, or ultrasonic filters per track or via presets, audition **Original** vs. **Corrected** in the waveform/spectrogram preview, and verify that the rechecked finding clears (`✓ Correction applied`). For every detector and GUI control detail, see [REFERENCE.md](REFERENCE.md).
+- Waveform and spectrogram inspection: Switch between waveform and spectrogram views (`Full`, `Low 0–100 Hz`, and `High 20 kHz–Nyquist`), toggle per-detector overlays (with frequency bounds in spectrogram mode), view scrollable multi-channel lanes, or detach the live preview into a floating window that follows you across Phases 1–3.
+- Optional Track repairs: In Phase 2, Track repairs lets you enable whole-track DC removal, a subsonic low-cut filter (5–40 Hz, default 10 Hz), or an ultrasonic filter (for sources at 50 kHz and above), audition Original against Corrected audio with a 10 ms crossfade before gain is applied, and verify that the rechecked finding clears.
+
+For every detector and GUI control detail, see [docs/REFERENCE.md](docs/REFERENCE.md).
 
 ### Track-level Peak-Capped RMS normalization
 
-Rather than guessing track classes with brittle heuristic thresholds, SessionPrep applies one continuous, deterministic **Peak-Capped RMS** rule to every track:
+SessionPrep applies a single volume change — no compression, limiting, or saturation — using one continuous rule:
 
 ```text
 gain = min(target_rms - rms_anchor, target_peak - sample_peak, max_gain_db)
 ```
 
-- **Target RMS (`--target_rms`, default `-18 dBFS`):** Anchored to loud chorus sections (default P95 of gated 400 ms unweighted RMS windows), driving sustained vocals, guitars, basses, 808s, and compressed drum loops into a consistent operating range for level-sensitive inserts.
-- **Peak ceiling (`--target_peak`, default `-6 dBFS`):** Automatically caps high-crest transients (acoustic kicks, snares, percussion) whenever effective crest exceeds `target_peak − target_rms` (`12 dB` at default targets), preserving clean transient headroom without clipping.
-- **Safety guards:** Tracks at or below `-70.0 dBFS` peak hold at `0.0 dB` (**Noise Floor Hold**), and automatic boost is bounded by `--max_gain_db` (default `+24.0 dB`, max `+36.0 dB`) so room tone or dither never winds up.
-- **Explicit per-track & pattern overrides:** Force **Peak** mode (via Phase 2 Mode dropdown or `--force_peak <regex>`, e.g. `kick|snare|tom`) when a drum chain expects fixed peak levels, force **RMS** mode (bypassing the peak ceiling with lazy oversampled `dBTP` headroom warnings) when one isolated plosive caps a vocal, or choose **Skip**.
+- Target RMS (`--target_rms`, default `-18 dBFS`): Anchored by default to P95 of gated 400 ms unweighted RMS windows (40 dB relative gate), setting the level from loud chorus sections rather than silence or one isolated shout.
+- Peak ceiling (`--target_peak`, default `-6 dBFS`): Automatically caps sharp transients whenever effective crest exceeds `target_peak - target_rms` (`12 dB` at default targets), leaving clean headroom for hardware inserts and level-sensitive plugins.
+- Safety guards: Tracks at or below `-70.0 dBFS` peak stay at `0.0 dB` (Noise Floor hold), and automatic boost is capped by `--max_gain_db` (default `+24.0 dB`, range `0–36 dB`).
+- Per-track overrides & grouping: Override any track to Auto, Peak (or via `--force_peak <regex>`), RMS (bypassing the peak ceiling, with lazy oversampled `dBTP` headroom warnings above `-5.5 dBFS`), or Skip. Gain-linked groups (such as multi-mic drums) share the most conservative gain in the group so internal kit balance stays intact.
 
-Each gain adjustment is paired with an inverse fader offset so the incoming file-level balance is preserved (matching the producer's rough mix when multitracks were exported post-fader, or matching a raw unity import when tracks were exported pre-fader at unity).
+Each gain adjustment is paired with an inverse fader offset (plus an optional uniform headroom shift or named anchor track at `0 dB`) so the incoming file-level balance is preserved.
 
 ### Recursive multi-stage bus gain staging (Pro Tools & DAWproject)
 
-Calibrating individual tracks does not keep summed subgroups, stems, or the mix bus at target level: a few quiet tracks summed onto a subgroup can under-drive bus inserts, while many tracks summed onto a drum bus or mix bus can overload them.
+Adjusting track clip gain and counter-adjusting track faders puts incoming balance back into your busses — which means summed subgroups, stems, and the mix bus can still arrive too hot or too quiet.
 
-When transferring to a Pro Tools or DAWproject mix template, SessionPrep reconstructs the template's routing DAG (`Audio → Routing Folders → Subgroup/Stem Busses → Mix Bus → Master`), sums the time-aligned, gain-adjusted Main Output audio in `float64` topological order (accounting for pan law, mono/stereo adaptation, mutes, and VCAs), evaluates the same Peak-Capped RMS rule at each summing node, and applies compensation across every bus tier:
+When preparing a Pro Tools or DAWproject mix template, SessionPrep reads the template's routing tree (`Audio → Routing Folders → Subgroup/Stem Busses → Mix Bus → Master`), sums your time-aligned, gain-adjusted audio offline in `float64` topological order (accounting for pan law, mono/stereo adaptation, mutes, and VCAs), and evaluates the same Peak-Capped RMS rule at each summing stage:
 
-- **Pure summing folders** (zero inserts) stay at `0.0 dB` unity.
-- **Intermediate insert-bearing busses** set a validated pre-insert trim plugin (**DMG Audio TrackControl**, **Avid Trim** in default `+6 dB` mode on Pro Tools, or **Process.Audio Protility** — AAX Slot A on Pro Tools; VST3-only Slot 1 on DAWproject, excluding VST2) to `+g` pre-insert, paired with an inverse `-g` post-insert Bus Fader offset (or pre-insert trim with unity faders in `clip_gain_unity` / `trim_unity` mode).
-- **Terminal Mix Bus** applies a single attenuate-only pre-insert trim with its fader at unity (`0.0 dB`), protecting post-terminal serial Mix Busses and `Master`.
-- **Configurable Gain Insert Plugin & missing/blocked trim slot handling:** Choose your preferred gain-trim plugin in Preferences / Session Config for both **Pro Tools** (`protools_trim_plugin`: `Auto (Template / Avid Trim)`, `Avid Trim`, `DMG Audio TrackControl`, or `Process.Audio Protility`) and **DAWproject** (`dawproject_trim_plugin`: `Auto (Template)`, `DMG Audio TrackControl`, or `Process.Audio Protility`). Existing validated Slot A / Slot 1 template trims are always patched in place and never overwritten. On Pro Tools, SessionPrep cross-validates third-party choices against the local Pro Tools AAX plugin cache on Windows/macOS (stock Avid `Trim` is always enabled; Linux/missing-cache skips gating) and synthesizes validated plugins donor-free when a template has no matching donor, while gracefully falling back to bus faders if a donorless template's Mix Bus Slot A is occupied by a non-trim plugin. On DAWproject, verified VST3 Trim donors (`TrackControl` / `Protility`) clone strictly from matching template donors at unity (`0.0 dB`) by default (warning and skipping if an explicit choice is absent from the template) unless experimental `.vstpreset` gain patching (`dawproject_apply_trim_gain`) is enabled.
-- **Offline `.ptxt` template inspection & pure offline `.ptx` session creation (default):** When a local Pro Tools `.ptxt` template is accessible (either in `~/Documents/Pro Tools/Session Templates/` on Windows/macOS or via an explicit `.ptxt` path configured per template on Windows, macOS, or Linux), Phase 3 **Fetch** and **Signal Flow** preview read the template structure offline without launching Pro Tools. By default, **Transfer Mode** uses **Offline .ptx Writer** (`protools_transfer_backend = "offline_ptx"`), creating complete Pro Tools `.ptx` sessions and BWF/UMID-linked `Audio Files/` folders directly on disk without PTSL or a running Pro Tools instance (with **Live PTSL + .ptx Hybrid** selectable in Preferences).
-- **Non-Destructive Pro Tools Strip Silence (Subclip Placement & Live Phase 3 Preview):** Opt-in per group (conservatively enabled by default for spot mics and intermittent sources — `Kick`, `Snare`, `Toms`, `VOX`, `BGs`, `FX` — while sustained/ambient groups stay untouched, and newly created groups default on) with per-track overrides (`Follow Group`, `Force On`, `Force Off`, `Custom Parameters`). Phase 3 includes an expandable bottom **Waveform preview** with immediate live sliders (`Threshold`, `Min Strip`, `Start Pad`, `End Pad`, `Micro-Fade`), real-time region/pad/threshold overlays, **Skip stripped gaps** audition playback, and all-silent safety guards. Both **Offline .ptx Writer** (parent whole-file clip + non-destructive child subclips + uniform Clip Gain + boundary micro-fades) and **Live PTSL + .ptx Hybrid** (`CreateAudioClips` + `SpotClipsByID`, with a Pro Tools `< 2025.06` fallback) preserve the full underlying audio file non-destructively so edges can always be trimmed out in Pro Tools.
-- **Initial linear estimate & model boundaries:** While algebraic balance invariance (`Δ_bus = 0.0 dB`) is exact at session open, bus input levels and trim values are **initial linear estimates** — they reflect incoming file levels (which equal the rough mix only when multitracks were printed post-fader; unity exports calibrate busses to the unity tracking sum), assume unity pass-through for unsimulated active track/bus inserts (flagged in the Signal Flow inspector with `N active inserts unsimulated ⓘ`), exclude post-fader FX sends, and will naturally shift once you adjust faders or non-unity plugins during mixing. Active **pre-fader sends** tap after Clip Gain / Trim and before the inverse fader and are flagged explicitly in the Signal Flow balance validator.
+- Pure summing folders (no inserts) stay at `0.0 dB` unity.
+- Intermediate insert-bearing busses receive a pre-insert trim plugin in Slot A (Pro Tools) or Slot 1 (DAWproject) paired with an inverse post-insert bus fader offset, keeping parallel branches of unequal depth balanced.
+- The terminal Mix Bus receives a single attenuate-only pre-insert trim with its fader left at unity (`0.0 dB`), leaving downstream mastering/metering busses and `Master` untouched.
+- Configurable gain-trim plugins & safety checks: Choose your preferred gain plugin in Preferences or Session Config — Avid Trim, DMG Audio TrackControl, or Process.Audio Protility for Pro Tools (third-party choices are cross-checked against the local AAX plugin cache on Windows/macOS), and DMG Audio TrackControl or Process.Audio Protility (VST3) for DAWproject (calibrated `.vstpreset` gain patching is enabled by default, with a unity `0.0 dB` option). Existing validated Slot A / Slot 1 trims are patched in place and never overwritten; if Slot A / Slot 1 is occupied by another plugin, SessionPrep stops and reports it instead of guessing.
+- Direct offline session creation: For Pro Tools, SessionPrep reads `.ptxt` templates directly (auto-resolved from `~/Documents/Pro Tools/Session Templates/` on Windows/macOS, or via an explicit `.ptxt` path on any OS) and writes a new `.ptx` session with BWF/UMID-linked `Audio Files/` directly on disk — Pro Tools does not need to be open. It also automates folder output routing, `No Input` clearing, empty folder/VCA/orphaned Aux cleanup, per-folder Mix/Edit groups, and template VCA linking. For DAWproject (Fender Studio Pro, Cubase, Bitwig Studio, and other compatible hosts), it audits the template offline, normalizes the XML to the DAWproject 1.0 schema, embeds audio, prunes empty folders, and supports Slot 1 VST3 trim or optional Clip Gain lanes.
+- Non-destructive Strip Silence (Pro Tools & DAWproject): Opt-in per group (defaulting on for spot-mic and intermittent groups such as `Kick`, `Snare`, `Toms`, `VOX`, `BGs`, and `FX`, and off for sustained/ambient groups) with per-track overrides (`Follow Group`, `Force On`, `Force Off`, `Custom Parameters`). Phase 3 includes an expandable live waveform preview with threshold/duration/pad/micro-fade sliders, real-time overlays, a 3-way stripped-gap playback toggle (`Play | Stop | Skip`), group apply, and all-silent guards. Both Pro Tools and DAWproject exports preserve the complete underlying audio file non-destructively so clip edges can always be dragged back out.
+- Signal Flow inspector & model boundaries: Phase 3's Signal Flow tab lets you inspect the calculated bus tree as a Table or an auto-routed Graph, trace per-track path equations, check balance verification (including unsimulated active inserts and pre-fader send caveats), and set manual per-bus fader overrides. Remember that bus trims are initial linear estimates before mix-time plugin gain changes, fader moves, or post-fader sends — level-match when comparing against the client's rough mix.
 
 #### Why this runs offline instead of as a plugin
 
-1. **Plugins cannot see the mixer DAG or write DAW controls:** Standard AAX/VST3/AU plugins (including ARA2) only see their own track/clip buffer — they have no visibility into the bus routing graph and cannot set native Clip Gain or Track/Bus Faders.
-2. **Multi-tier sums cannot settle in one real-time pass:** Downstream stem and mix busses depend on upstream subgroup levels; real-time plugins require playing the entire song through (and re-playing if upstream stages change).
-3. **Host-level offline visibility:** By working directly on the source PCM files and the DAW session/template file (`.ptx`/`.ptxt` + PTSL, or `.dawproject`), SessionPrep computes, verifies, and applies the complete gain structure atomically before mixing starts.
+1. Plugins only see their own track buffer — standard AAX/VST3/AU plugins cannot inspect your template's bus routing tree or write native DAW clip gain, track faders, and bus faders.
+2. Multi-stage bus sums depend on actual waveform overlap across the whole song and cannot settle in a single real-time pass.
+3. Working offline on the source audio and template files lets SessionPrep compute, verify, and write the complete starting session before you press Play.
 
-For the full engineering background, see [TECHNICAL.md](TECHNICAL.md). For complete Pro Tools transfer and parameter details, see [REFERENCE.md §9](REFERENCE.md#9-pro-tools-transfer-automation-ptx--ptsl).
+For the engineering background, see [docs/TECHNICAL.md](docs/TECHNICAL.md). For complete transfer and parameter details, see [docs/REFERENCE.md §9](docs/REFERENCE.md#9-daw-transfer-pro-tools--dawproject).
+
+### Pro Tools Utils (optional companion window)
+
+Under `Tools → Pro Tools Utils…`, SessionPrep includes a small standalone companion window that connects to a running Pro Tools session over PTSL (with an optional Always on Top toggle):
+
+- Color Picker: Apply colors from your SessionPrep palette directly to selected tracks in Pro Tools (perceptually matched to the Pro Tools palette).
+- Track Heights: Save and apply named track-height presets across all tracks, visible tracks, or selected tracks — either uniformly or per track type.
+
+See [docs/REFERENCE.md §8](docs/REFERENCE.md#8-pro-tools-utils-window) for details.
 
 ---
 
@@ -149,38 +127,38 @@ For the full engineering background, see [TECHNICAL.md](TECHNICAL.md). For compl
 
 ### 1. Download standalone executables (recommended, no Python required)
 
-Download `sessionprep-gui` (GUI) or `sessionprep` (CLI) from the releases page.
+Download `sessionprep-gui` (GUI) or `sessionprep` (CLI) from the GitHub Releases page.
 
-| Executable        | Description                                                  |
-|-------------------|--------------------------------------------------------------|
-| `sessionprep-gui` | GUI application (interactive analysis, waveform, DAW transfer) |
-| `sessionprep`     | Command-line tool (scripting, batch workflows, CI)           |
+| Executable | Description |
+|---|---|
+| `sessionprep-gui` | Desktop GUI (track layout, diagnostics, waveform/spectrogram, repairs, DAW transfer, Pro Tools Utils) |
+| `sessionprep` | Command-line tool (scripting, batch analysis/processing, JSON/text reports) |
 
-The All Platforms workflow produces one Windows installer (native x64/ARM64), separate macOS ARM64/Intel DMGs, and Linux packages for both architectures. See [build and release details](packaging/github/README.sessionprep.md).
+Releases include a unified Windows installer (x64/ARM64), separate macOS Apple Silicon and Intel DMGs, and Linux packages (`.tar.gz`, `.deb`, `.rpm`) for x64 and ARM64. See [packaging/github/README.sessionprep.md](packaging/github/README.sessionprep.md) for build details.
 
 ### 2. Run from source (optional)
 
 ```bash
-git clone <repo-url>
+git clone https://github.com/tphzz/sessionprep.git
 cd sessionprep
 uv run --extra gui python sessionprep-gui.py             # run the GUI
 uv run --extra cli python sessionprep.py /path/to/tracks # run the CLI
 ```
 
-See [DEVELOPMENT.md](DEVELOPMENT.md) for full development setup, building, and architecture details.
+See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) for development setup, testing, and building standalone binaries.
 
-### 3. Typical workflow
+### 3. Typical GUI workflow
 
-1. **Launch `sessionprep-gui`** and open a multitrack directory.
-2. **Phase 1 (Track Layout):** Review layout recommendations (silent drops, dual-mono splits, unassigned channels) and click **Apply** if you want cleaned/routed source files.
-3. **Phase 2 (Analysis & Preparation):** Review **Summary** and per-track **File** findings (use **Visualize**, **Help**, **Track repairs…**, or **Alt+Shift** multi-track batch edits as needed), then click **Prepare** if you want gain-baked/repaired WAVs.
-4. **Phase 3 (DAW Transfer):** Choose Pro Tools or DAWproject, assign tracks to template folders, inspect the offline **Signal Flow** preview (with optional per-bus fader overrides), and click **Create**.
+1. Open a multitrack folder (`File → Open Folder…`, `Ctrl+O`) or reload a saved `.spsession` (`Ctrl+Shift+O`).
+2. Phase 1 (Track Layout): Review layout recommendations (silent drops, dual-mono or one-sided silence cleanups), adjust channel routing if needed, audition tracks, and click Apply to write routed copies.
+3. Phase 2 (Analysis & Preparation): Check Summary and per-track File findings (using Visualize, Help, Track repairs, or `Alt+Shift` batch edits across selected rows), run Auto-Group to organize and color-code tracks, and optionally click Prepare to export repaired or gain-baked WAVs.
+4. Phase 3 (DAW Transfer): Pick a Pro Tools or DAWproject template, assign tracks to template folders (manually or with Auto-Assign), review the Signal Flow table/graph and optional Strip Silence preview, and click Create (or queue multiple sessions via `File → Batch Processing Mode`).
 
-### Configuration & logging
+### Configuration, sessions & logging
 
-- **Preferences (`File → Preferences`):** Stored in `sessionprep.config.json` in your user config directory (`Global` tab for HiDPI scale, project directory, colors, and group presets; `Config Presets` tab for named Analysis/Detector/Processor/DAW parameter presets). Settings are organized into semantic section cards with a live **Filter settings…** search box, collapsible **PTSL Connection Settings** in Pro Tools offline mode, live **Signal Chain Preview** strips for Pro Tools and DAWproject gain staging, and an on-demand **Setting Help** dock (`?` button or `F1`, `Esc` to close) explaining what every parameter controls, how options or lower/higher values affect your mix, interactions, and lifecycle impact.
-- **Session overrides:** Phase 2 **Config** inherits from the selected preset and tracks per-session overrides with blue change markers; individual reset buttons or **Revert to Preset** restore preset values. DAW and report display changes apply immediately without reanalysis.
-- **Logging:** A rotating log file (`sessionprep.log`) is written to the same config directory. Set `SP_LOG_LEVEL` to `DEBUG`, `INFO` (default), `WARNING`, or `NONE` to control verbosity.
+- Preferences (`File → Preferences`, `Ctrl+,`): Saved in `sessionprep.config.json` in your user config directory (`Global` tab for HiDPI scale, pan law, project directory, colors, and group presets; `Config Presets` tab for named Analysis, Detector, Processor, and DAW presets). Includes a live Filter settings search box, live Signal Chain Preview strips, and an on-demand Setting Help dock (`?` or `F1`, `Esc` to close).
+- Session overrides & `.spsession` files: Phase 2 Config inherits from the active preset and marks per-session overrides with blue dots; individual reset buttons or Revert to Preset restore preset values. Sessions can be saved and reopened (`.spsession`) without re-running analysis.
+- Logging: A rotating log file (`sessionprep.log`) is stored in your user config directory and can be inspected via `Tools → Log Viewer`. Set `SP_LOG_LEVEL` to `DEBUG`, `INFO` (default), `WARNING`, or `NONE` to adjust verbosity.
 
 ---
 
@@ -201,7 +179,7 @@ sessionprep /path/to/tracks -x
 sessionprep /path/to/tracks --fix dc --fix subsonic --low-cut-hz 10 --execute
 ```
 
-Omit `--execute` to review selections first. Add `--fix ultrasonic` for eligible high-rate files.
+Omit `--execute` to preview selections first. Add `--fix ultrasonic` for eligible files at 50 kHz or higher.
 
 ### Force peak targeting by track name & cap maximum boost
 ```bash
@@ -238,22 +216,21 @@ sessionprep /path/to/tracks -x --report my_report.txt --json my_report.json
 sessionprep /path/to/tracks -x --group Kick:kick,kick_sub --group OH:overhead,oh --group Toms:tom
 ```
 
-Groups use `Name:pattern1,pattern2` syntax. Patterns support substring, glob (`*`/`?`), or exact match (suffix `$`). First match wins; if a file matches multiple groups a warning is printed.
+Groups use `Name:pattern1,pattern2` syntax. Patterns support substring, glob (`*`/`?`), or exact match (suffix `$`). First match wins; overlapping matches emit a warning.
 
 ---
 
 ## Documentation
 
-| Document                         | Contents                                                         |
-|----------------------------------|------------------------------------------------------------------|
-| [README.md](README.md)           | Overview, mental model, installation, quick start, CLI usage     |
-| [REFERENCE.md](REFERENCE.md)     | Detector reference, analysis metrics, GUI controls, Pro Tools `.ptx` automation |
-| [TECHNICAL.md](TECHNICAL.md)     | Audio engineering background, Peak-Capped RMS & multi-stage gain-staging theory |
-| [DEVELOPMENT.md](DEVELOPMENT.md) | Development setup, building, library & `.ptx` architecture       |
-| [KANBAN.md](KANBAN.md)           | Backlog and planned features                                     |
+| Document | Contents |
+|---|---|
+| [README.md](README.md) | Overview, workflow, installation, quick start, CLI usage |
+| [docs/REFERENCE.md](docs/REFERENCE.md) | Detectors, metrics, GUI controls, Pro Tools Utils, DAW transfer reference |
+| [docs/TECHNICAL.md](docs/TECHNICAL.md) | Audio engineering background, Peak-Capped RMS & multi-stage gain-staging theory |
+| [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) | Development setup, building, library & GUI architecture |
 
 ---
 
 ## License
 
-LGPL-3.0-or-later. See [LICENSE](LICENSE).
+LGPL-3.0-or-later. See [LICENSE](LICENSE) and [docs/THIRD_PARTY_NOTICES.md](docs/THIRD_PARTY_NOTICES.md).

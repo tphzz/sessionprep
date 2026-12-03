@@ -1,0 +1,27 @@
+flowchart LR
+    classDef kick fill:#172554,stroke:#3b82f6,color:#dbeafe,stroke-width:1.4px
+    classDef vocal fill:#132f28,stroke:#14b8a6,color:#ccfbf1,stroke-width:1.4px
+    classDef folder fill:#1e293b,stroke:#64748b,color:#e6edf3,stroke-width:1.2px
+    classDef terminal fill:#172a3a,stroke:#38bdf8,color:#e0f2fe,stroke-width:1.6px
+    classDef master fill:#132f20,stroke:#22c55e,color:#dcfce7,stroke-width:1.5px
+    classDef stub fill:#161b22,stroke:#475569,color:#94a3b8,stroke-width:1.1px,stroke-dasharray:4 3
+
+    KICK["Kick (Audio Track)\nClip Gain: -5.5 dB\nIns: -6.0 dBFS pk\nFader: +1.5 dB  |  Net: -4.0"]:::kick
+    KIK_F["KIK (Folder)\nSumming (0 ins)\nFader: 0.0 dB\nNet: 0.0 dB"]:::folder
+    CKIK["cKIK (Subgroup Aux)\nIn: -4.5 pk → Trim: -1.5\nIns: -6.0 dBFS pk\nFader: +1.5 | Net: 0.0"]:::kick
+    ALLDRM["ALLDRM (Stem Aux)\nIn: -1.8 pk → Trim: -4.2\nIns: -6.0 dBFS pk\nFader: +4.2 | Net: 0.0"]:::kick
+    OTHER_DRUMS["+ other drums\n(cSNR, cOH)"]:::stub
+
+    VOCAL["Vocal (Audio Track)\nClip Gain: -7.0 dB\nIns: -18.0 dBFS RMS\nFader: +3.0 dB  |  Net: -4.0"]:::vocal
+    VOX_F["VOX (Folder)\nSumming (0 ins)\nFader: 0.0 dB\nNet: 0.0 dB"]:::folder
+    CVOX["cVOX (Subgroup Aux)\nIn: -15.0 RMS → Trim: -3.0\nIns: -18.0 dBFS RMS\nFader: +3.0 | Net: 0.0"]:::vocal
+    OTHER_STEMS["+ other stems\n(Bass, Synths, FX)"]:::stub
+
+    MIX1["MIX 1 (Terminal Mix Bus)\nIn: +1.8 pk (hot)\nTrim: -7.8 dB (attenuate-only)\nIns: -6.0 pk / -18.0 RMS\nFader: 0.0 dB (unity)"]:::terminal
+    MASTER["Master\nPeak: -6.0 dBFS\nRMS: -18.0 dBFS\nBoth paths: -11.8 dB\n(0.0 dB balance shift)"]:::master
+
+    KICK --> KIK_F --> CKIK --> ALLDRM --> MIX1
+    OTHER_DRUMS -.-> ALLDRM
+    VOCAL --> VOX_F --> CVOX -->|"direct to Mix Bus"| MIX1
+    OTHER_STEMS -.-> MIX1
+    MIX1 --> MASTER

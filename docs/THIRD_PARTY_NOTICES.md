@@ -1,7 +1,6 @@
 # Third-Party Notices
 
-SessionPrep incorporates binary format specifications, lookup tables, and
-clean-room encoding/decoding structures derived from the following open-source
+SessionPrep uses open-source references and definitions from the following
 projects:
 
 ## knobmob/ptx-session-kit
