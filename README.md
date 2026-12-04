@@ -6,18 +6,19 @@ Every mixing engineer prepares sessions differently. SessionPrep offers one stru
 
 Static preflight and gain staging only — no compression, limiting, saturation, or AI mixing.
 
-| | |
-|---|---|
-| **Download** | Standalone installers & bundles on [GitHub Releases](https://github.com/tphzz/sessionprep/releases) for Windows, macOS, and Linux (no Python required) |
-| **Input audio** | `.wav`, `.aif`, `.aiff` (mono, stereo, and multichannel; optional recursive subfolder scan) |
-| **Output** | **Pro Tools (`.ptx`)** created directly offline from `.ptxt` templates without Pro Tools open · **DAWproject (`.dawproject`)** for Fender Studio Pro, Cubase, Bitwig Studio, and other compatible hosts · optional prepared WAVs and fader reports for any DAW |
+- **Download:** Standalone installers & bundles on [GitHub Releases](https://github.com/tphzz/sessionprep/releases) for Windows, macOS, and Linux (no Python required)
+- **Input audio:** `.wav`, `.aif`, `.aiff` (mono, stereo, and multichannel; optional recursive subfolder scan)
+- **Output:** **Pro Tools (`.ptx`)** created directly offline from `.ptxt` templates without Pro Tools open · **DAWproject (`.dawproject`)** for Fender Studio Pro, Cubase, Bitwig Studio, and other compatible hosts · optional prepared WAVs and fader reports for any DAW
 
-<p align="center">
-  <a href="https://youtu.be/iOVXXCRCYNA">
-    <img width="520" alt="SessionPrep walkthrough video on YouTube" src="https://img.youtube.com/vi/iOVXXCRCYNA/maxresdefault.jpg" />
-  </a><br>
-  <sub><a href="https://youtu.be/iOVXXCRCYNA">▶ Watch the SessionPrep walkthrough on YouTube</a></sub>
-</p>
+---
+
+## Walkthrough
+
+<a href="https://youtu.be/iOVXXCRCYNA">
+  <img width="520" alt="SessionPrep walkthrough video on YouTube" src="https://img.youtube.com/vi/iOVXXCRCYNA/maxresdefault.jpg" />
+</a>
+
+[Watch the SessionPrep walkthrough on YouTube](https://youtu.be/iOVXXCRCYNA)
 
 ---
 
