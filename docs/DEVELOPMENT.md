@@ -62,21 +62,26 @@ uv sync --all-extras
 
 `uv sync --all-extras` reads `pyproject.toml`, creates `.venv/`, and installs core runtime dependencies, optional CLI and GUI extras, and the `dev` group from `uv.lock`. Running `uv sync` without `--all-extras` installs only core + dev dependencies (GUI tests require the `gui` extra).
 
-### 1.3 Running the CLI
+### 1.3 Running from Source (GUI & CLI)
 
-See [CLI.md](CLI.md) for CLI flags, usage examples, and Python automation snippets.
+For CLI flags, examples, and Python automation snippets, see [CLI.md](CLI.md).
 
 ```bash
-# Via uv (recommended during development)
-uv run python sessionprep.py <directory> [options]
+# Desktop GUI (via uv)
+uv run --extra gui python sessionprep-gui.py
 
-# Or activate the venv and run directly
+# CLI (via uv)
+uv run --extra cli python sessionprep.py <directory> [options]
+
+# Or activate the venv after `uv sync --all-extras` and run directly
 # Windows:
 .venv\Scripts\activate
+python sessionprep-gui.py
 python sessionprep.py <directory> [options]
 
 # macOS/Linux:
 source .venv/bin/activate
+python sessionprep-gui.py
 python sessionprep.py <directory> [options]
 ```
 

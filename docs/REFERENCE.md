@@ -19,6 +19,7 @@ Detailed reference for every detector, analysis metric, corrective repair, GUI c
 7. [GUI Track Table Controls](#7-gui-track-table-controls)
 8. [Pro Tools Utils Window](#8-pro-tools-utils-window)
 9. [DAW Transfer (Pro Tools & DAWproject)](#9-daw-transfer-pro-tools--dawproject)
+10. [Preferences, Sessions, Workspace Folders & Logging](#10-preferences-sessions-workspace-folders--logging)
 
 ---
 
@@ -677,3 +678,32 @@ Configured via `dawproject_templates` (name, `.dawproject` template path, and `f
 
 - **Offline audit:** Writes atomically from an existing `.dawproject` template without modifying it, normalizes `<Channel>`, `<Send>`, and built-in device child sequences into DAWproject 1.0 schema order, and excludes Cubase's empty top-level `Input/Output` folder from assignable folders. Audits archive/XML integrity, Master channels, sample-rate mismatches, external asset references, VST3 Trim donors, Cubase/Nuendo Clip Gain caveats, and `>2ch` tracks — surfacing `● Template ready`, non-blocking `▲ Template audit (N)`, or blocking `▲ Template not ready`.
 - **Track naming & pruning:** Preserves dotted track names (stripping only known audio extensions), deduplicates against pre-existing template tracks, sets `metadata.xml` `<Title>` from the project name when absent, prunes empty template folders (and optionally unused busses) while keeping pre-populated folders and standalone submix/master channels, and logs every action.
+
+---
+
+## 10. Preferences, Sessions, Workspace Folders & Logging
+
+### 10.1 Phase 1 Track Layout & Workspace Folders
+
+Before Phase 2 analysis runs, Phase 1 (**Track Layout**) lets you compare incoming source files and planned output tracks side by side: drop flagged silent exports, collapse dual-mono stereo bounces or one-sided silent files to mono, split stereo to mono, rejoin split L/R files, merge paired mono tracks into stereo, and reorder channels via drag-and-drop (with recursive subfolder scanning, instant peak preview, and calibrated multi-track audition).
+
+SessionPrep leaves original source files untouched and writes working outputs into dedicated subfolders inside the session directory:
+
+| Folder / File | Purpose |
+|---|---|
+| `sp_01_tracklayout/` | Routed/reorganized audio files written by Phase 1 **Apply** |
+| `sp_02_prepared/` | Optional repaired and/or gain-baked WAV copies written by Phase 2 **Prepare** |
+| `sp_peaks/` | Binary waveform peak caches (`SPK1`) for fast multi-track waveform display |
+| `processed/` | Default output folder for CLI execute mode (`-x`) |
+| `*.spsession` | Saved interactive GUI session state (reopens without re-running analysis) |
+| `*.spbatch` | Saved Phase 3 Batch Processing queue |
+
+### 10.2 Preferences & Session Overrides
+
+- **Global Preferences** (`File → Preferences`, `Ctrl+,`): Persisted in `sessionprep.config.json` inside your OS user config directory. Organized into **Global** (HiDPI scale, multi-track mono pan law, default project directory, color palette, group presets) and **Config Presets** (named Analysis, Detector, Processor, and DAW presets). Includes a live **Filter settings** search box, live **Signal Chain Preview** strips, and an on-demand **Setting Help** dock (`?` or `F1`, `Esc` to close).
+- **Per-session overrides:** Phase 2's **Config** tab inherits from the active preset and marks per-session overrides with blue dots; individual reset buttons or **Revert to Preset** restore preset defaults.
+- **Opening & saving sessions:** Open a multitrack folder (`File → Open Folder…`, `Ctrl+O`) or reload a saved `.spsession` (`Ctrl+Shift+O`).
+
+### 10.3 Logging
+
+SessionPrep writes a rotating log file (`sessionprep.log`, `1 MB` max, 5 backups) in your user config directory, viewable inside the app via `Tools → Log Viewer`. Control verbosity with the `SP_LOG_LEVEL` environment variable: `DEBUG`, `INFO` (default), `WARNING`, `ERROR`, `CRITICAL`, or `NONE`.
