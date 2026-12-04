@@ -9,8 +9,6 @@ except ImportError:
 
 from sessionpreplib.daw_processors import ptsl_helpers
 
-def pytest_configure(config):
-    config.addinivalue_line("markers", "ptsl_live: mark test to require a live Pro Tools connection")
 
 @pytest.fixture(scope="session")
 def live_engine():

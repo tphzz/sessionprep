@@ -12,6 +12,24 @@ _REPORT_AS_MAP: dict[str, Severity] = {
     "info": Severity.INFO,
 }
 
+DETECTOR_BADGE_WIDTH_PX = 118
+DETECTOR_BADGE_FONT_SIZE = "0.82em"
+
+
+def detector_badge_cell_html(sev_color: str, sev_label: str) -> str:
+    """Return a no-wrap severity badge table cell for report rows."""
+    return (
+        f'<td width="{DETECTOR_BADGE_WIDTH_PX}" '
+        f'style="background-color:{sev_color}; color:#000;'
+        f' width:{DETECTOR_BADGE_WIDTH_PX}px;'
+        f' min-width:{DETECTOR_BADGE_WIDTH_PX}px;'
+        f' white-space:nowrap;'
+        f' font-weight:bold; font-size:{DETECTOR_BADGE_FONT_SIZE};'
+        f' text-align:center; padding:2px 8px;">'
+        f'{sev_label}</td>'
+    )
+
+
 def _report_as_param(det_id: str) -> ParamSpec:
     """Build a detector-specific ``report_as`` ParamSpec."""
     return ParamSpec(
@@ -123,10 +141,7 @@ class TrackDetector(ABC):
         )
         return (
             f'<tr>'
-            f'<td width="90" style="background-color:{sev_color}; color:#000;'
-            f' font-weight:bold; font-size:8pt; text-align:center;'
-            f' padding:2px 8px;">'
-            f'{sev_label}</td>'
+            f'{detector_badge_cell_html(sev_color, sev_label)}'
             f'<td style="padding-left:6px; white-space:nowrap;">'
             f'<a href="detector:{self.id}" style="color:#dddddd;'
             f' text-decoration:none;"><b>{self.id}</b></a></td>'
@@ -207,10 +222,7 @@ class SessionDetector(ABC):
         )
         return (
             f'<tr>'
-            f'<td width="90" style="background-color:{sev_color}; color:#000;'
-            f' font-weight:bold; font-size:8pt; text-align:center;'
-            f' padding:2px 8px;">'
-            f'{sev_label}</td>'
+            f'{detector_badge_cell_html(sev_color, sev_label)}'
             f'<td style="padding-left:6px; white-space:nowrap;">'
             f'<a href="detector:{self.id}" style="color:#dddddd;'
             f' text-decoration:none;"><b>{self.id}</b></a></td>'
@@ -221,3 +233,44 @@ class SessionDetector(ABC):
 
     def clean_message(self) -> str | None:
         return None
+
+
+def topo_sort_detectors(detectors: list[TrackDetector]) -> list[TrackDetector]:
+    """Topological sort by ``depends_on``; raises ConfigError on cycle or missing dep."""
+    from .models import ConfigError
+
+    by_id: dict[str, TrackDetector] = {}
+    for detector in detectors:
+        if detector.id in by_id:
+            raise ConfigError(f"Duplicate detector ID: {detector.id}")
+        by_id[detector.id] = detector
+    all_ids = set(by_id.keys())
+
+    for d in detectors:
+        for dep in (d.depends_on or []):
+            if dep not in all_ids:
+                raise ConfigError(
+                    f"Detector '{d.id}' depends on '{dep}' which does not exist"
+                )
+
+    in_degree = {d.id: 0 for d in detectors}
+    adjacency: dict[str, list[str]] = {d.id: [] for d in detectors}
+    for d in detectors:
+        for dep in (d.depends_on or []):
+            adjacency[dep].append(d.id)
+            in_degree[d.id] += 1
+
+    queue = [did for did, deg in in_degree.items() if deg == 0]
+    sorted_ids: list[str] = []
+    while queue:
+        node = queue.pop(0)
+        sorted_ids.append(node)
+        for neighbor in adjacency.get(node, []):
+            in_degree[neighbor] -= 1
+            if in_degree[neighbor] == 0:
+                queue.append(neighbor)
+
+    if len(sorted_ids) != len(detectors):
+        raise ConfigError("Cyclic dependency detected among track detectors")
+
+    return [by_id[did] for did in sorted_ids]

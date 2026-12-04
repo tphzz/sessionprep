@@ -1,0 +1,39 @@
+flowchart TB
+    classDef entry fill:#1e293b,stroke:#64748b,color:#e6edf3,stroke-width:1.2px
+    classDef gui fill:#172a3a,stroke:#38bdf8,color:#e0f2fe,stroke-width:1.3px
+    classDef lib fill:#172554,stroke:#3b82f6,color:#dbeafe,stroke-width:1.4px
+    classDef dsp fill:#132f28,stroke:#10b981,color:#d1fae5,stroke-width:1.3px
+    classDef daw fill:#272115,stroke:#d97706,color:#fef3c7,stroke-width:1.3px
+
+    subgraph Frontends ["Frontends (zero DSP logic)"]
+        direction LR
+        CLI["sessionprep.py (CLI)\nargparse + lazy Rich"]:::entry
+        GUI["sessionprepgui (PySide6)\nSessionPrepWindow + 9 controllers\nWaveformPanel · Preferences · Pro Tools Utils"]:::gui
+    end
+
+    subgraph CoreLib ["sessionpreplib (core library — zero GUI/CLI imports)"]
+        direction LR
+        subgraph PipeLayer ["Batch & Audio Pipeline"]
+            direction TB
+            QUEUE["SessionQueue / SessionJob"]:::lib
+            PIPE["Pipeline\nanalyze_phase1/2 · plan · prepare · execute"]:::lib
+            DET["Detectors (11)\nTopo-sorted track & session checks"]:::dsp
+            PROC["Repairs & PeakCappedRmsProcessor\nDC / HPF / FIR · gain staging · faders"]:::dsp
+            QUEUE --> PIPE
+            PIPE --> DET
+            PIPE --> PROC
+        end
+
+        subgraph DawLayer ["DAW Integration (outside Pipeline)"]
+            direction TB
+            DAWPROC["DawProcessor ABC\nProToolsDawProcessor\nDawProjectDawProcessor"]:::daw
+            SF["signal_flow\nDAG summing · recursive bus staging\ntrim codecs · balance validation"]:::daw
+            PTX["ptx & strip_silence\nOffline .ptx/.ptxt I/O\nStrip Silence DSP"]:::daw
+            DAWPROC --> SF
+            DAWPROC --> PTX
+        end
+    end
+
+    CLI --> PIPE
+    GUI --> PIPE
+    GUI --> DAWPROC

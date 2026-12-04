@@ -77,11 +77,11 @@ def build_default_topology(tracks: list[TrackContext]) -> TopologyMapping:
     for track in tracks:
         if track.status != "OK":
             continue
-            
+
         # Consult detector results if any component has a topology recommendation
         action = None
         action_ch = 0
-        
+
         if track.detector_results:
             for res in track.detector_results.values():
                 act = res.data.get("topology_action")
@@ -91,10 +91,10 @@ def build_default_topology(tracks: list[TrackContext]) -> TopologyMapping:
                         action_ch = res.data.get("topology_channel", 0)
                     if act == "drop":
                         break  # 'drop' is highest priority, stop checking others
-                    
+
         if action == "drop":
             continue
-            
+
         if action == "extract_channel":
             entries.append(TopologyEntry(
                 output_filename=track.filename,
@@ -121,6 +121,33 @@ def build_default_topology(tracks: list[TrackContext]) -> TopologyMapping:
 # Validation
 # ---------------------------------------------------------------------------
 
+def _try_resolve_passthrough(
+    entry: TopologyEntry,
+    track_audio: dict[str, tuple[Any, int]],
+) -> Any | None:
+    """Return a contiguous float64 copy for exact 1:1 unity passthrough, else None."""
+    if len(entry.sources) != 1 or entry.output_channels <= 0:
+        return None
+    src = entry.sources[0]
+    audio, _sr = track_audio[src.input_filename]
+    n_ch = 1 if audio.ndim == 1 else audio.shape[1]
+    if n_ch != entry.output_channels or len(src.routes) != entry.output_channels:
+        return None
+    targets = {
+        r.target_channel
+        for r in src.routes
+        if r.source_channel == r.target_channel and r.gain == 1.0
+    }
+    if targets != set(range(entry.output_channels)):
+        return None
+    import numpy as np
+
+    out_pass = np.array(audio, dtype=np.float64, copy=True, order="C")
+    if entry.output_channels == 1 and out_pass.ndim == 2:
+        return np.ascontiguousarray(out_pass[:, 0])
+    return out_pass
+
+
 def resolve_entry_audio(
     entry: TopologyEntry,
     track_audio: dict[str, tuple[Any, int]],
@@ -146,38 +173,43 @@ def resolve_entry_audio(
 
     # Determine output length from the longest source
     max_samples = 0
+    samplerate = None
     for src in entry.sources:
-        audio, _sr = track_audio[src.input_filename]
-        n = audio.shape[0]
-        max_samples = max(max_samples, n)
+        audio, rate = track_audio[src.input_filename]
+        if samplerate is not None and rate != samplerate:
+            raise ValueError("Routed sources have different sample rates")
+        samplerate = rate
+        max_samples = max(max_samples, audio.shape[0])
 
-    if max_samples == 0:
-        if entry.output_channels == 1:
-            return np.zeros(0, dtype=np.float64)
-        return np.zeros((0, entry.output_channels), dtype=np.float64)
+    passthrough = _try_resolve_passthrough(entry, track_audio)
+    if passthrough is not None:
+        return passthrough
 
     # Allocate output buffer
     out = np.zeros((max_samples, entry.output_channels), dtype=np.float64)
+    written = [False] * entry.output_channels
 
     for src in entry.sources:
         audio, _sr = track_audio[src.input_filename]
-        # Normalise to 2-D: (samples, channels)
-        if audio.ndim == 1:
-            audio_2d = audio[:, np.newaxis]
-        else:
-            audio_2d = audio
+        audio_2d = audio[:, np.newaxis] if audio.ndim == 1 else audio
 
         for route in src.routes:
             src_ch = route.source_channel
             tgt_ch = route.target_channel
-            if src_ch < audio_2d.shape[1]:
-                n = audio_2d.shape[0]
+            if not 0 <= src_ch < audio_2d.shape[1]:
+                raise ValueError(f"{src.input_filename}: source channel {src_ch} out of range")
+            if not 0 <= tgt_ch < entry.output_channels:
+                raise ValueError(f"{entry.output_filename}: target channel {tgt_ch} out of range")
+            n = audio_2d.shape[0]
+            if not written[tgt_ch] and route.gain == 1.0:
+                out[:n, tgt_ch] = audio_2d[:, src_ch]
+            elif route.gain == 1.0:
+                out[:n, tgt_ch] += audio_2d[:, src_ch]
+            else:
                 out[:n, tgt_ch] += audio_2d[:, src_ch] * route.gain
+            written[tgt_ch] = True
 
-    # Squeeze mono to 1-D
-    if entry.output_channels == 1:
-        return out[:, 0]
-    return out
+    return out[:, 0] if entry.output_channels == 1 else out
 
 
 def build_transfer_manifest(
@@ -200,10 +232,7 @@ def build_transfer_manifest(
     preserved: list = []
     valid_outputs = {e.output_filename for e in mapping.entries}
     if existing_manifest:
-        # Count how many entries exist per output_filename in the old manifest
         from collections import Counter
-        old_counts: Counter = Counter(
-            e.output_filename for e in existing_manifest)
         seen: Counter = Counter()
         for e in existing_manifest:
             seen[e.output_filename] += 1

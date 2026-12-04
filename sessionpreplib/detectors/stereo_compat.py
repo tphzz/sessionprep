@@ -2,12 +2,12 @@ from __future__ import annotations
 
 import math
 
-import numpy as np
 
 from ..models import ParamSpec
-from ..detector import TrackDetector
+from ..detector import TrackDetector, detector_badge_cell_html
 from ..models import DetectorResult, IssueLocation, Severity, TrackContext
 from ..audio import is_silent, windowed_stereo_correlation
+from ..paths import DEFAULT_STEREO_WINDOW_MS
 
 
 class StereoCompatDetector(TrackDetector):
@@ -50,7 +50,7 @@ class StereoCompatDetector(TrackDetector):
                 ),
             ),
             ParamSpec(
-                key="corr_window_ms", type=int, default=250,
+                key="corr_window_ms", type=int, default=DEFAULT_STEREO_WINDOW_MS,
                 min=100, max=5000,
                 label="Analysis window (ms)",
                 description=(
@@ -79,7 +79,7 @@ class StereoCompatDetector(TrackDetector):
             "<b>Correlation values</b><br/>"
             "<table style='margin:4px 0; font-size:8pt;'>"
             "<tr><td><b>+1.0</b></td><td style='padding-left:8px;'>"
-            "Identical L/R (dual mono) \u2014 perfect mono compatibility</td></tr>"
+            "Perfect positive correlation; channel levels may differ.</td></tr>"
             "<tr><td><b>+0.5 to +1.0</b></td><td style='padding-left:8px;'>"
             "Typical stereo \u2014 good mono compatibility</td></tr>"
             "<tr><td><b>0.0</b></td><td style='padding-left:8px;'>"
@@ -118,126 +118,46 @@ class StereoCompatDetector(TrackDetector):
         self.corr_warn = config.get("corr_warn", -0.3)
         self.mono_loss_warn_db = config.get("mono_loss_warn_db", 6.0)
         self.windowed = config.get("corr_windowed", True)
-        self.window_ms = config.get("corr_window_ms", 500)
+        self.window_ms = config.get("corr_window_ms", DEFAULT_STEREO_WINDOW_MS)
         self.max_regions = config.get("corr_max_regions", 20)
 
-    def analyze(self, track: TrackContext) -> DetectorResult:
-        if is_silent(track):
-            return DetectorResult(
-                detector_id=self.id,
-                severity=Severity.CLEAN,
-                summary="silent track",
-                data={"lr_corr": None, "mono_loss_db": None,
-                      "corr_warn": False, "mono_warn": False},
-            )
-
-        data = track.audio_data
-        if data is None or data.ndim < 2 or data.shape[1] < 2:
-            return DetectorResult(
-                detector_id=self.id,
-                severity=Severity.CLEAN,
-                summary="not stereo",
-                data={"lr_corr": None, "mono_loss_db": None,
-                      "corr_warn": False, "mono_warn": False},
-            )
-
-        if data.shape[1] > 2:
-            return DetectorResult(
-                detector_id=self.id,
-                severity=Severity.CLEAN,
-                summary="multichannel (>2ch), skipped",
-                data={"lr_corr": None, "mono_loss_db": None,
-                      "corr_warn": False, "mono_warn": False},
-            )
-
-        left = data[:, 0]
-        right = data[:, 1]
-
-        whole_corr, whole_mono_loss, win_results = windowed_stereo_correlation(
-            left, right, track.samplerate,
-            window_ms=int(self.window_ms),
+    def _non_applicable(self, summary: str) -> DetectorResult:
+        return DetectorResult(
+            detector_id=self.id,
+            severity=Severity.CLEAN,
+            summary=summary,
+            applicable=False,
+            data={"lr_corr": None, "mono_loss_db": None,
+                  "corr_warn": False, "mono_warn": False},
         )
 
+    def _build_issue_result(
+        self,
+        track: TrackContext,
+        severity: Severity,
+        result_data: dict,
+        whole_mono_loss: float,
+        has_attention_regions: bool,
+        issues: list[IssueLocation],
+        detail_lines: list[str],
+    ) -> DetectorResult:
         corr_threshold = float(self.corr_warn)
         mono_threshold = float(self.mono_loss_warn_db)
-
-        # Whole-file warnings
-        corr_warn = (not math.isnan(whole_corr)
-                     and whole_corr < corr_threshold)
-        mono_warn = (math.isfinite(whole_mono_loss)
-                     and whole_mono_loss > mono_threshold)
-
-        result_data: dict = {
-            "lr_corr": whole_corr if not math.isnan(whole_corr) else None,
-            "mono_loss_db": whole_mono_loss if math.isfinite(whole_mono_loss) else (
-                float('inf') if whole_mono_loss == float('inf') else None),
-            "corr_warn": corr_warn,
-            "mono_warn": mono_warn,
-        }
-
-        # If nothing triggers at whole-file level, return CLEAN early
-        # (windowed analysis can still upgrade to ATTENTION below)
-        any_whole_warn = corr_warn or mono_warn
-
-        # --- Windowed analysis ---
-        issues: list[IssueLocation] = []
-        detail_lines: list[str] = []
-        windowed_regions: list[dict] = []
-        has_attention_regions = False
-
-        if self.windowed and win_results:
-            windowed_regions = self._windowed_analysis(
-                track, win_results, corr_threshold, mono_threshold,
-                issues, detail_lines, any_whole_warn,
-            )
-            result_data["windowed_regions"] = windowed_regions
-            has_attention_regions = len(issues) > 0
-
-            if windowed_regions:
-                min_corr = min(r["min_corr"] for r in windowed_regions)
-                max_loss = max(r["max_mono_loss_db"] for r in windowed_regions
-                               if math.isfinite(r["max_mono_loss_db"]))  \
-                    if any(math.isfinite(r["max_mono_loss_db"])
-                           for r in windowed_regions) else 0.0
-                result_data["min_window_corr"] = min_corr
-                result_data["max_window_mono_loss_db"] = max_loss
-
-        # --- Determine severity ---
-        if has_attention_regions:
-            severity = Severity.ATTENTION
-        elif any_whole_warn:
-            severity = Severity.INFO
-        else:
-            return DetectorResult(
-                detector_id=self.id,
-                severity=Severity.CLEAN,
-                summary="stereo compatibility OK",
-                data=result_data,
-            )
-
-        # --- Build summary ---
+        corr_warn = bool(result_data.get("corr_warn"))
+        mono_warn = bool(result_data.get("mono_warn"))
         summary_parts: list[str] = []
         if corr_warn and result_data["lr_corr"] is not None:
-            summary_parts.append(
-                f"corr {result_data['lr_corr']:.2f} (< {corr_threshold:g})")
+            summary_parts.append(f"corr {result_data['lr_corr']:.2f} (< {corr_threshold:g})")
         if mono_warn and result_data["mono_loss_db"] is not None:
-            ml = result_data["mono_loss_db"]
-            if math.isfinite(ml):
-                summary_parts.append(
-                    f"mono loss {ml:.1f} dB (> {mono_threshold:g} dB)")
-            else:
-                summary_parts.append(
-                    f"mono loss \u221e dB (> {mono_threshold:g} dB)")
+            summary_parts.append(
+                f"mono loss {format_mono_loss(whole_mono_loss)} (> {mono_threshold:g} dB)"
+            )
         if has_attention_regions and not summary_parts:
-            # Whole-file OK but regions are bad
             mc = result_data.get("min_window_corr")
             if mc is not None:
-                summary_parts.append(
-                    f"regions: min corr {mc:.2f}")
+                summary_parts.append(f"regions: min corr {mc:.2f}")
 
         summary = ", ".join(summary_parts) if summary_parts else "stereo compat issue"
-
-        # Whole-file issue span as fallback when no windowed regions
         if not issues:
             issues.append(IssueLocation(
                 sample_start=0,
@@ -264,6 +184,59 @@ class StereoCompatDetector(TrackDetector):
             issues=issues,
         )
 
+    def analyze(self, track: TrackContext) -> DetectorResult:
+        if is_silent(track):
+            return self._non_applicable("silent track")
+
+        data = track.audio_data
+        if data is None or data.ndim < 2 or data.shape[1] < 2:
+            return self._non_applicable("not stereo")
+        if data.shape[1] > 2:
+            return self._non_applicable("multichannel (>2ch), skipped")
+
+        whole_corr, whole_mono_loss, win_results = windowed_stereo_correlation(
+            data[:, 0], data[:, 1], track.samplerate,
+            window_ms=int(self.window_ms), include_windows=self.windowed,
+        )
+        corr_threshold = float(self.corr_warn)
+        mono_threshold = float(self.mono_loss_warn_db)
+        corr_warn = not math.isnan(whole_corr) and whole_corr < corr_threshold
+        mono_warn = whole_mono_loss > mono_threshold
+
+        result_data: dict = {
+            "lr_corr": whole_corr if not math.isnan(whole_corr) else None,
+            "mono_loss_db": None if math.isnan(whole_mono_loss) else whole_mono_loss,
+            "corr_warn": corr_warn,
+            "mono_warn": mono_warn,
+        }
+
+        issues: list[IssueLocation] = []
+        detail_lines: list[str] = []
+        has_attention_regions = False
+        if self.windowed and win_results:
+            result_data.update(self._windowed_analysis(
+                track, win_results, corr_threshold, mono_threshold,
+                issues, detail_lines,
+            ))
+            has_attention_regions = bool(issues)
+
+        if has_attention_regions:
+            severity = Severity.ATTENTION
+        elif corr_warn or mono_warn:
+            severity = Severity.INFO
+        else:
+            return DetectorResult(
+                detector_id=self.id,
+                severity=Severity.CLEAN,
+                summary="stereo compatibility OK",
+                data=result_data,
+            )
+
+        return self._build_issue_result(
+            track, severity, result_data, whole_mono_loss,
+            has_attention_regions, issues, detail_lines,
+        )
+
     # ------------------------------------------------------------------
     # Windowed analysis helper
     # ------------------------------------------------------------------
@@ -276,16 +249,12 @@ class StereoCompatDetector(TrackDetector):
         mono_threshold: float,
         issues: list[IssueLocation],
         detail_lines: list[str],
-        any_whole_warn: bool = False,
-    ) -> list[dict]:
+    ) -> dict:
         """Merge per-window results into contiguous regions.
 
         A window is flagged if its correlation is below *corr_threshold*
         **or** its mono loss exceeds *mono_threshold*.
 
-        If no threshold-based regions are found but the whole-file analysis
-        triggered a warning, falls back to marking active-signal windows
-        so ATTENTION always has at least one overlay.
         """
         max_reg = int(self.max_regions)
 
@@ -293,22 +262,23 @@ class StereoCompatDetector(TrackDetector):
         regions = self._merge_regions(
             win_results, corr_threshold, mono_threshold)
 
-        # Fallback: if no regions found but whole-file warned,
-        # mark active-signal windows so ATTENTION has at least one overlay
-        if not regions and any_whole_warn:
-            regions = self._find_active_regions(
-                win_results, track.samplerate, int(self.window_ms))
-
-        # Sort by worst correlation (ascending) and cap
-        regions.sort(key=lambda r: r["min_corr"])
+        if not regions:
+            return {"windowed_regions": []}
+        min_corr = min((r["min_corr"] for r in regions if r["min_corr"] is not None), default=None)
+        max_loss = max(r["max_mono_loss_db"] for r in regions)
+        # Complete cancellations come first. For equal correlations prefer
+        # the greater mono loss. The display cap never changes the extrema.
+        regions.sort(key=lambda r: (r["max_mono_loss_db"] != math.inf,
+                                    r["min_corr"] if r["min_corr"] is not None else math.inf,
+                                    -r["max_mono_loss_db"]))
         regions = regions[:max_reg]
 
         # Build issues and detail lines
         for reg in regions:
-            corr_str = f"corr {reg['min_corr']:.2f}"
+            corr_str = _format_correlation(reg["min_corr"])
             loss = reg["max_mono_loss_db"]
-            if math.isfinite(loss) and loss > 0.01:
-                loss_str = f" / mono loss {loss:.1f} dB"
+            if loss > 0.01:
+                loss_str = f" / mono loss {format_mono_loss(loss)}"
             else:
                 loss_str = ""
 
@@ -331,14 +301,15 @@ class StereoCompatDetector(TrackDetector):
             detail_lines.append(
                 f"Windowed: {len(regions)} region(s) with poor stereo compat")
             loss = worst["max_mono_loss_db"]
-            loss_part = f" / mono loss {loss:.1f} dB" if math.isfinite(loss) else ""
+            loss_part = f" / mono loss {format_mono_loss(loss)}"
             t_s = worst["sample_start"] / track.samplerate
             t_e = worst["sample_end"] / track.samplerate
             detail_lines.append(
-                f"Worst: corr {worst['min_corr']:.2f}{loss_part} "
+                f"Worst: {_format_correlation(worst['min_corr'])}{loss_part} "
                 f"at {_fmt_time(t_s)}\u2013{_fmt_time(t_e)}")
 
-        return regions
+        return {"windowed_regions": regions, "min_window_corr": min_corr,
+                "max_window_mono_loss_db": max_loss}
 
     @staticmethod
     def _merge_regions(
@@ -350,65 +321,23 @@ class StereoCompatDetector(TrackDetector):
         regions: list[dict] = []
         current: dict | None = None
         for s_start, s_end, corr, mono_loss in win_results:
-            if math.isnan(corr):
-                # Silent window — close current region
-                if current is not None:
-                    regions.append(current)
-                    current = None
-                continue
-            exceeds = (corr < corr_threshold
-                       or (math.isfinite(mono_loss)
-                           and mono_loss > mono_threshold))
-            if exceeds:
+            if corr < corr_threshold or mono_loss > mono_threshold:
                 if current is None:
                     current = {
                         "sample_start": s_start,
                         "sample_end": s_end,
-                        "min_corr": corr,
-                        "max_mono_loss_db": mono_loss if math.isfinite(mono_loss) else 0.0,
+                        "min_corr": None if math.isnan(corr) else corr,
+                        "max_mono_loss_db": mono_loss,
                     }
                 else:
                     current["sample_end"] = s_end
-                    current["min_corr"] = min(current["min_corr"], corr)
-                    ml = mono_loss if math.isfinite(mono_loss) else 0.0
-                    current["max_mono_loss_db"] = max(
-                        current["max_mono_loss_db"], ml)
+                    if not math.isnan(corr) and (current["min_corr"] is None or corr < current["min_corr"]):
+                        current["min_corr"] = corr
+                    current["max_mono_loss_db"] = max(current["max_mono_loss_db"], mono_loss)
             else:
                 if current is not None:
                     regions.append(current)
                     current = None
-        if current is not None:
-            regions.append(current)
-        return regions
-
-    @staticmethod
-    def _find_active_regions(
-        win_results: list[tuple[int, int, float, float]],
-        samplerate: int,
-        window_ms: int,
-    ) -> list[dict]:
-        """Mark active-signal windows as regions (fallback)."""
-        regions: list[dict] = []
-        current: dict | None = None
-        for s_start, s_end, corr, mono_loss in win_results:
-            if math.isnan(corr):
-                if current is not None:
-                    regions.append(current)
-                    current = None
-                continue
-            if current is None:
-                current = {
-                    "sample_start": s_start,
-                    "sample_end": s_end,
-                    "min_corr": corr,
-                    "max_mono_loss_db": mono_loss if math.isfinite(mono_loss) else 0.0,
-                }
-            else:
-                current["sample_end"] = s_end
-                current["min_corr"] = min(current["min_corr"], corr)
-                ml = mono_loss if math.isfinite(mono_loss) else 0.0
-                current["max_mono_loss_db"] = max(
-                    current["max_mono_loss_db"], ml)
         if current is not None:
             regions.append(current)
         return regions
@@ -442,10 +371,8 @@ class StereoCompatDetector(TrackDetector):
             parts.append(f"corr {lr_corr:.2f}")
 
         mono_loss = d.get("mono_loss_db")
-        if mono_loss is not None and math.isfinite(mono_loss):
-            parts.append(f"mono loss {mono_loss:.1f} dB")
-        elif mono_loss == float('inf'):
-            parts.append("mono loss \u221e dB")
+        if mono_loss is not None and not math.isnan(mono_loss):
+            parts.append(f"mono loss {format_mono_loss(mono_loss)}")
 
         regions = d.get("windowed_regions", [])
         if regions:
@@ -455,10 +382,7 @@ class StereoCompatDetector(TrackDetector):
 
         return (
             f'<tr>'
-            f'<td width="90" style="background-color:{sev_color}; color:#000;'
-            f' font-weight:bold; font-size:8pt; text-align:center;'
-            f' padding:2px 8px;">'
-            f'{sev_label}</td>'
+            f'{detector_badge_cell_html(sev_color, sev_label)}'
             f'<td style="padding-left:6px; white-space:nowrap;">'
             f'<a href="detector:{self.id}" style="color:#dddddd;'
             f' text-decoration:none;"><b>{self.id}</b></a></td>'
@@ -469,6 +393,14 @@ class StereoCompatDetector(TrackDetector):
 
     def clean_message(self) -> str | None:
         return "No stereo compatibility issues detected"
+
+
+def format_mono_loss(value: float) -> str:
+    return "∞ dB" if value == math.inf else f"{value:.1f} dB"
+
+
+def _format_correlation(value: float | None) -> str:
+    return "correlation unavailable" if value is None else f"corr {value:.2f}"
 
 
 def _fmt_time(seconds: float) -> str:

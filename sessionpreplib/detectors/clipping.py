@@ -3,7 +3,7 @@ from __future__ import annotations
 from ..models import ParamSpec
 from ..detector import TrackDetector
 from ..models import DetectorResult, IssueLocation, Severity, TrackContext
-from ..audio import detect_clipping_ranges, is_silent
+from ..audio import clipping_evidence, is_silent
 
 
 class ClippingDetector(TrackDetector):
@@ -18,7 +18,7 @@ class ClippingDetector(TrackDetector):
             ParamSpec(
                 key="clip_consecutive", type=int, default=3, min=1,
                 label="Consecutive clipped samples",
-                description="Minimum consecutive samples at full scale to count as a clipping run.",
+                description="Minimum consecutive near-full-scale samples to count as a clipping run.",
             ),
             ParamSpec(
                 key="clip_report_max_ranges", type=int, default=10, min=1,
@@ -31,8 +31,8 @@ class ClippingDetector(TrackDetector):
     def html_help(cls) -> str:
         return (
             "<b>Description</b><br/>"
-            "Detects digital clipping — runs of consecutive samples at full "
-            "scale (0 dBFS). A configurable minimum run length avoids false "
+            "Detects runs of samples at or near full scale, including either rail "
+            "of an 8-bit PCM file. A configurable minimum run length avoids false "
             "positives from isolated full-scale samples."
             "<br/><br/>"
             "<b>Results</b><br/>"
@@ -51,16 +51,18 @@ class ClippingDetector(TrackDetector):
         self.max_ranges = config.get("clip_report_max_ranges", 10)
 
     def analyze(self, track: TrackContext) -> DetectorResult:
-        if is_silent(track):
+        data = track.audio_data
+        if is_silent(track) or data is None:
             return DetectorResult(
                 detector_id=self.id,
                 severity=Severity.CLEAN,
                 summary="silent track",
+                applicable=False,
                 data={"is_clipped": False, "runs": 0, "ranges": []},
             )
 
-        runs, ranges = detect_clipping_ranges(
-            track.audio_data, self.consecutive, self.max_ranges
+        runs, ranges, channels = clipping_evidence(
+            data, self.consecutive, self.max_ranges, subtype=track.subtype
         )
 
         if runs == 0:
@@ -88,7 +90,7 @@ class ClippingDetector(TrackDetector):
             detector_id=self.id,
             severity=Severity.PROBLEM,
             summary=f"clipping detected ({runs} clipped ranges)",
-            data={"is_clipped": True, "runs": runs, "ranges": ranges},
+            data={"is_clipped": True, "runs": runs, "ranges": ranges, "affected_channels": channels},
             detail_lines=detail,
             hint="request reprint / check limiting",
             issues=issues,

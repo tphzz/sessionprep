@@ -1,0 +1,1401 @@
+"""Phase 3 Strip Silence live waveform preview, table cell, and playback controller."""
+
+from __future__ import annotations
+
+from collections import OrderedDict
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import logging
+import os
+from pathlib import Path
+import threading
+from typing import TYPE_CHECKING, Any
+
+import numpy as np
+from PySide6.QtCore import QObject, QThread, Qt, Signal, Slot
+from PySide6.QtGui import QColor
+from PySide6.QtWidgets import QMenu
+from shiboken6 import isValid
+import soundfile as sf
+
+from sessionpreplib.audio import format_duration
+from sessionpreplib.daw_processors.dawproject_signal_flow import (
+    GAIN_MODE_TRIM_AND_FADER,
+    resolve_dawproject_track_staging,
+)
+from sessionpreplib.daw_processors.protools_ptx import (
+    GAIN_MODE_CLIP_AND_FADER,
+    resolve_protools_track_staging,
+)
+from sessionpreplib.strip_silence import (
+    STRIP_OVERRIDE_CUSTOM,
+    STRIP_OVERRIDE_FOLLOW,
+    STRIP_OVERRIDE_FORCE_OFF,
+    STRIP_OVERRIDE_FORCE_ON,
+    STRIP_REF_POST_GAIN,
+    STRIP_SCOPE_GROUP_OPT_IN,
+    STRIP_SCOPE_OFF,
+    ResolvedTrackStrip,
+    StripPeakEnvelope,
+    StripRegion,
+    StripSilenceParams,
+    StripSilenceResult,
+    compute_peak_envelope,
+    compute_peak_envelope_for_file,
+    compute_strip_regions_from_envelope,
+    default_group_strip_silence,
+    resolve_track_strip_decision,
+)
+
+from ..theme import COLORS
+from ..tracks.table_widgets import _PHASE_SETUP, _SortableItem
+from ..waveform.compute import WaveformLoadWorker
+from ..waveform.detach import WaveformDetachController
+from ..waveform.peakcache import peak_source_key
+from .gap_mode_selector import GAP_MODE_PLAY, GAP_MODE_SKIP, GAP_MODE_STOP
+
+if TYPE_CHECKING:
+    from ..detail.playback import PlaybackController
+    from ..shell import MainWindowShell
+    from ..state import WorkspaceState
+    from .page import DawSetupPage
+
+log = logging.getLogger(__name__)
+
+_MAX_ENVELOPE_CACHE = 128
+_MAX_AUDIO_CACHE_BYTES = 128 * 1024 * 1024
+_STRIP_COL = 7
+
+
+def next_kept_playback_sample(sample: int, regions: tuple[StripRegion, ...]) -> int | None:
+    """Return jump sample if *sample* falls in a stripped gap, ``-1`` past end, else ``None``."""
+    if not regions:
+        return None
+    for reg in regions:
+        if reg.start_sample <= sample < reg.end_sample:
+            return None
+        if reg.start_sample > sample:
+            return reg.start_sample
+    return -1
+
+
+def active_clip_end_sample(sample: int, regions: tuple[StripRegion, ...]) -> int | None:
+    """Return ``end_sample`` of the kept region containing *sample*, or ``None`` if in a gap."""
+    for reg in regions:
+        if reg.start_sample <= sample < reg.end_sample:
+            return reg.end_sample
+        if reg.start_sample > sample:
+            return None
+    return None
+
+
+def resolve_playback_start(
+    sample: int, regions: tuple[StripRegion, ...], gap_mode: str
+) -> tuple[int, int | None]:
+    """Return ``(start_sample, stop_boundary_or_None)`` for Play under *gap_mode*."""
+    if gap_mode == GAP_MODE_PLAY or not regions:
+        return sample, None
+    jump = next_kept_playback_sample(sample, regions)
+    if jump == -1:
+        start = regions[0].start_sample
+    elif jump is not None:
+        start = jump
+    else:
+        start = sample
+    clip_end = active_clip_end_sample(start, regions) if gap_mode == GAP_MODE_STOP else None
+    return start, clip_end
+
+
+def _safe_mtime_ns(path: str) -> int:
+    try:
+        return os.stat(path).st_mtime_ns
+    except OSError:
+        return 0
+
+
+def _build_fast_waveform_result(audio: np.ndarray, sr: int) -> dict[str, Any]:
+    """Build WaveformWidget precomputed payload without computing a 2-second mel spectrogram."""
+    channels = [audio[:, c] for c in range(audio.shape[1])] if audio.ndim == 2 else [audio]
+    total = int(audio.shape[0])
+    peak_sample, peak_channel, peak_db, peak_amp = 0, 0, float("-inf"), 0.0
+    if total > 0 and channels:
+        best_abs = -1.0
+        for ch_idx, ch in enumerate(channels):
+            p_max = int(np.argmax(ch))
+            p_min = int(np.argmin(ch))
+            v_max, v_min = float(ch[p_max]), float(ch[p_min])
+            pos, val = (p_min, v_min) if abs(v_min) > abs(v_max) else (p_max, v_max)
+            if abs(val) > best_abs:
+                best_abs = abs(val)
+                peak_sample, peak_channel, peak_amp = pos, ch_idx, val
+        if best_abs > 0.0:
+            peak_db = float(20.0 * np.log10(best_abs))
+    return {
+        "channels": channels,
+        "total_samples": total,
+        "samplerate": sr,
+        "rms_window_samples": 0,
+        "peak_sample": peak_sample,
+        "peak_channel": peak_channel,
+        "peak_db": peak_db,
+        "peak_amplitude": peak_amp,
+        "rms_cumsums": [],
+        "rms_max_sample": -1,
+        "rms_max_db": float("-inf"),
+        "rms_max_amplitude": 0.0,
+        "spec_db": None,
+    }
+
+
+class _StripEnvelopeWorker(QThread):
+    """Background worker computing compact 1 ms peak envelopes concurrently for Phase 3 tracks."""
+
+    envelope_ready = Signal(int, str, object, object)
+
+    def __init__(self, generation: int, jobs: list[tuple[str, int]], parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._generation = generation
+        self._jobs = list(jobs)
+        self._cancelled = threading.Event()
+
+    def cancel(self) -> None:
+        """Request thread-safe cancellation across the worker pool."""
+        self._cancelled.set()
+        self.requestInterruption()
+
+    def _compute_one(self, filepath: str, mtime_ns: int) -> tuple[str, int, StripPeakEnvelope | None]:
+        if self._cancelled.is_set():
+            return filepath, mtime_ns, None
+        try:
+            return filepath, mtime_ns, compute_peak_envelope_for_file(filepath)
+        except Exception as exc:
+            log.debug("Strip Silence envelope skipped for %s: %s", filepath, exc)
+            return filepath, mtime_ns, None
+
+    def run(self) -> None:
+        if not self._jobs or self._cancelled.is_set():
+            return
+        if len(self._jobs) == 1:
+            fp, mt, env = self._compute_one(*self._jobs[0])
+            if env is not None and not self._cancelled.is_set():
+                self.envelope_ready.emit(self._generation, fp, mt, env)
+            return
+        workers = min(6, max(2, os.cpu_count() or 4), len(self._jobs))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(self._compute_one, fp, mt) for fp, mt in self._jobs]
+            for fut in as_completed(futures):
+                if self._cancelled.is_set():
+                    for pending in futures:
+                        pending.cancel()
+                    return
+                fp, mt, env = fut.result()
+                if env is not None and not self._cancelled.is_set():
+                    self.envelope_ready.emit(self._generation, fp, mt, env)
+
+
+class _Phase3AudioWorker(QThread):
+    """Background audio reader + fast waveform prep for Phase 3 expandable waveform preview."""
+
+    loaded = Signal(int, str, object, object, int, object, object)
+    failed = Signal(int, str)
+
+    def __init__(
+        self, request_id: int, filepath: str, mtime_ns: int, *, need_envelope: bool, parent: QObject | None = None
+    ) -> None:
+        super().__init__(parent)
+        self._request_id = request_id
+        self._filepath = filepath
+        self._mtime_ns = mtime_ns
+        self._need_envelope = need_envelope
+
+    def run(self) -> None:
+        if self.isInterruptionRequested():
+            return
+        try:
+            audio, sr = sf.read(self._filepath, dtype="float32", always_2d=True)
+            if self.isInterruptionRequested():
+                return
+            env = compute_peak_envelope(audio, int(sr)) if self._need_envelope else None
+            if self.isInterruptionRequested():
+                return
+            wf_result = _build_fast_waveform_result(audio, int(sr))
+        except Exception as exc:
+            if not self.isInterruptionRequested():
+                self.failed.emit(self._request_id, str(exc))
+            return
+        if not self.isInterruptionRequested():
+            self.loaded.emit(self._request_id, self._filepath, self._mtime_ns, audio, int(sr), env, wf_result)
+
+
+class StripSilencePreviewController(QObject):
+    """Owns Phase 3 Strip Silence live preview, Column 7 cells, overrides, and playback."""
+
+    strip_summary_changed = Signal()
+    session_config_overrides_changed = Signal()
+
+    def __init__(
+        self,
+        state: WorkspaceState,
+        shell: MainWindowShell,
+        page: DawSetupPage,
+        playback: PlaybackController | None = None,
+        *,
+        get_dawproject_topology: Callable[[], Any] | None = None,
+        parent: QObject | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._state = state
+        self._shell = shell
+        self._page = page
+        self._playback = playback
+        self._get_dawproject_topology = get_dawproject_topology
+
+        self._envelopes: OrderedDict[tuple[str, int], StripPeakEnvelope] = OrderedDict()
+        self._audio_cache: OrderedDict[tuple[str, int], tuple[np.ndarray, int, dict[str, Any]]] = OrderedDict()
+        self._audio_cache_bytes: int = 0
+        self._entry_summary: dict[str, tuple[bool, int | None]] = {}
+        self._active_entry_id: str | None = None
+        self._loaded_source_key: tuple[str, int] | None = None
+        self._loading_source_key: tuple[str, int] | None = None
+        self._cached_audio: tuple[str, np.ndarray, int] | None = None
+        self._current_result: StripSilenceResult | None = None
+        self._audio_request_id: int = 0
+        self._env_generation: int = 0
+        self._playing: bool = False
+        self._active_clip_end: int | None = None
+        self._auto_expanded_this_session: bool = False
+        self._user_manually_collapsed: bool = False
+        self._programmatic_wf_toggle: bool = False
+        self._audio_worker: _Phase3AudioWorker | None = None
+        self._wf_worker: WaveformLoadWorker | None = None
+        self._env_worker: _StripEnvelopeWorker | None = None
+        self.detach_ctrl = WaveformDetachController(
+            self._page.wf_panel,
+            self._page.v_splitter,
+            phase_title="DAW Transfer",
+            on_toggle_playback=self.toggle_play,
+            parent=self,
+        )
+
+        self._connect_signals()
+
+    def _connect_signals(self) -> None:
+        p = self._page
+        p.setup_table.selectionModel().selectionChanged.connect(self._on_table_selection_changed)
+        p.wf_toggle.toggled.connect(self._on_wf_toggled)
+        p.strip_toggle_btn.toggled.connect(self._on_strip_toggle)
+        p.strip_bar.params_changed.connect(self._on_params_changed)
+        p.strip_bar.override_mode_changed.connect(self._on_override_mode_changed)
+        p.strip_bar.reset_to_group_clicked.connect(self._on_reset_to_group)
+        p.strip_bar.apply_to_group_clicked.connect(self._on_apply_to_group)
+        p.strip_bar.save_session_default_clicked.connect(self._on_save_session_default)
+        p.strip_bar.lower_threshold_clicked.connect(self._on_lower_threshold)
+        p.strip_bar.force_off_clicked.connect(self._on_force_off)
+        p.wf_panel.play_clicked.connect(self.play_preview)
+        p.wf_panel.stop_clicked.connect(self.stop_preview)
+        p.wf_panel.position_clicked.connect(self._on_wf_seek)
+        p.gap_mode_selector.mode_changed.connect(self._on_gap_mode_changed)
+        p.wf_panel.display_mode_changed.connect(self._on_display_mode_changed)
+        p.wf_panel.fft_group.triggered.connect(lambda a: p.wf_panel.waveform.set_spec_fft(int(a.data())))
+        p.wf_panel.win_group.triggered.connect(lambda a: p.wf_panel.waveform.set_spec_window(a.data()))
+        p.wf_panel.cmap_group.triggered.connect(lambda a: p.wf_panel.waveform.set_colormap(a.data()))
+        p.wf_panel.floor_group.triggered.connect(lambda a: p.wf_panel.waveform.set_spec_db_floor(float(a.data())))
+        p.wf_panel.ceil_group.triggered.connect(lambda a: p.wf_panel.waveform.set_spec_db_ceil(float(a.data())))
+        if self._playback is not None:
+            self._playback.cursor_updated.connect(self._on_cursor_updated)
+            self._playback.playback_finished.connect(self._on_playback_finished)
+
+    # ── Lifecycle & cache management ─────────────────────────────────────
+
+    def clear_workspace(self) -> None:
+        """Cancel workers, stop preview audio, clear envelope cache, and reset waveform."""
+        self.stop_preview(return_to_start=False)
+        self._cancel_workers(wait=False)
+        self._envelopes.clear()
+        self._audio_cache.clear()
+        self._audio_cache_bytes = 0
+        self._entry_summary.clear()
+        self._active_entry_id = None
+        self._loaded_source_key = None
+        self._loading_source_key = None
+        self._cached_audio = None
+        self._current_result = None
+        self._active_clip_end = None
+        self._auto_expanded_this_session = False
+        self._user_manually_collapsed = False
+        self._set_wf_expanded_programmatic(False)
+        self._page.wf_panel.waveform.clear_strip_silence_overlay()
+        self._page.wf_panel.waveform.set_audio(None, 44100)
+        self._page.wf_panel.play_btn.setEnabled(False)
+        self._page.wf_panel.stop_btn.setEnabled(False)
+        self._page.strip_bar.set_all_silent_warning("", -60.0, False)
+        self._set_badge("")
+
+    def invalidate_audio_cache(self) -> None:
+        """Reload audio and re-scan envelopes after Use Processed or config changes."""
+        self.stop_preview(return_to_start=False)
+        self._cancel_workers(wait=False)
+        self._envelopes.clear()
+        self._audio_cache.clear()
+        self._audio_cache_bytes = 0
+        self._entry_summary.clear()
+        self._loaded_source_key = None
+        self._loading_source_key = None
+        self._cached_audio = None
+        self._active_clip_end = None
+        self.refresh_setup_table_cells()
+        if self._page.wf_panel.is_expanded() and self._active_entry_id:
+            self._load_active_entry_audio(force=True)
+
+    def set_phase_active(self, active: bool) -> None:
+        """Show/hide a detached Phase 3 waveform window to follow the active phase tab."""
+        self.detach_ctrl.set_owner_active(active)
+
+    def dispose(self) -> None:
+        """Stop playback and wait for all background preview threads cleanly."""
+        self.stop_preview(return_to_start=False)
+        self.detach_ctrl.dispose()
+        self._cancel_workers(wait=True)
+
+    def _cancel_workers(self, *, wait: bool) -> None:
+        self._audio_request_id += 1
+        self._env_generation += 1
+        seen: set[int] = set()
+        workers: list[QThread] = []
+        for attr in ("_audio_worker", "_wf_worker", "_env_worker"):
+            w = getattr(self, attr, None)
+            setattr(self, attr, None)
+            if isinstance(w, QThread) and isValid(w) and id(w) not in seen:
+                seen.add(id(w))
+                workers.append(w)
+        for child in self.findChildren(QThread):
+            if isValid(child) and id(child) not in seen:
+                seen.add(id(child))
+                workers.append(child)
+        for worker in workers:
+            if worker.isRunning():
+                cancel_fn = getattr(worker, "cancel", None)
+                if callable(cancel_fn):
+                    cancel_fn()
+                else:
+                    worker.requestInterruption()
+                if wait:
+                    worker.wait()
+
+    # ── Resolution helpers ───────────────────────────────────────────────
+
+    def is_protools_active(self) -> bool:
+        dp = self._state.active_daw_processor
+        return dp is not None and str(getattr(dp, "id", "")).startswith("protools")
+
+    def is_dawproject_active(self) -> bool:
+        dp = self._state.active_daw_processor
+        return dp is not None and str(getattr(dp, "id", "")).startswith("dawproject")
+
+    def is_strip_silence_supported(self) -> bool:
+        return self.is_protools_active() or self.is_dawproject_active()
+
+    def _active_strip_key_prefix(self) -> str:
+        return "dawproject_strip_" if self.is_dawproject_active() else "protools_strip_"
+
+    def _strip_scope(self) -> str:
+        key = f"{self._active_strip_key_prefix()}scope"
+        return str(self._state.flat_config().get(key, STRIP_SCOPE_GROUP_OPT_IN))
+
+    def _base_params(self) -> StripSilenceParams:
+        return StripSilenceParams.from_mapping(
+            self._state.flat_config(), prefix=self._active_strip_key_prefix()
+        )
+
+    def _strip_overrides(self, *, create: bool = False) -> dict[str, dict[str, Any]]:
+        session, dp = self._state.session, self._state.active_daw_processor
+        if session is None or dp is None:
+            return {}
+        if create:
+            dp_state = session.daw_state.setdefault(dp.id, {})
+            overrides = dp_state.setdefault("strip_overrides", {})
+            return overrides if isinstance(overrides, dict) else {}
+        dp_state = session.daw_state.get(dp.id, {})
+        overrides = dp_state.get("strip_overrides", {}) if isinstance(dp_state, dict) else {}
+        return overrides if isinstance(overrides, dict) else {}
+
+    def _group_opt_in(self, group_name: str | None) -> bool:
+        if not group_name:
+            return False
+        target = group_name.strip().lower()
+        for grp in self._state.session_groups:
+            if isinstance(grp, dict) and str(grp.get("name", "")).strip().lower() == target:
+                if "strip_silence" in grp:
+                    return bool(grp["strip_silence"])
+                return default_group_strip_silence(group_name, is_new_group=False)
+        return default_group_strip_silence(group_name, is_new_group=False)
+
+    def resolve_entry(self, entry: Any) -> ResolvedTrackStrip:
+        overrides = self._strip_overrides(create=False)
+        raw_ov = overrides.get(entry.entry_id)
+        return resolve_track_strip_decision(
+            scope=self._strip_scope(),
+            group_opt_in=self._group_opt_in(entry.group),
+            base_params=self._base_params(),
+            override=raw_ov if isinstance(raw_ov, dict) else None,
+        )
+
+    def _find_entry(self, entry_id: str | None) -> Any | None:
+        session = self._state.session
+        if not session or not entry_id:
+            return None
+        return next((e for e in session.transfer_manifest if e.entry_id == entry_id), None)
+
+    def _resolve_audio_path(self, entry: Any) -> str | None:
+        session = self._state.session
+        if session is None:
+            return None
+        if self._page.use_processed_cb.isChecked() and self._state.source_dir:
+            out_folder = str(self._state.config.get("app", {}).get("phase2_output_folder", "sp_02_prepared"))
+            cand = Path(self._state.source_dir) / out_folder / entry.output_filename
+            if cand.is_file():
+                return str(cand)
+        for trk in session.output_tracks:
+            if trk.filename == entry.output_filename and trk.filepath:
+                return str(trk.filepath)
+        for trk in session.tracks:
+            if trk.filename == entry.output_filename and trk.filepath:
+                return str(trk.filepath)
+        return None
+
+    def _entry_clip_gain_db(self, entry: Any, params: StripSilenceParams) -> float:
+        if params.detection_ref != STRIP_REF_POST_GAIN or self._state.session is None:
+            return 0.0
+        session = self._state.session
+        trk = next((t for t in session.output_tracks if t.filename == entry.output_filename), None)
+        if trk is None:
+            return 0.0
+        flat = self._state.flat_config()
+        if self.is_dawproject_active():
+            dp = self._state.active_daw_processor
+            gain_mode = str(flat.get("dawproject_gain_mode", GAIN_MODE_TRIM_AND_FADER))
+            insert_trim = bool(flat.get("dawproject_insert_track_trim", True))
+            apply_trim = bool(flat.get("dawproject_apply_trim_gain", True))
+            ceiling = float(getattr(dp, "fader_ceiling_db", 6.0)) if dp is not None else 6.0
+            topo = self._get_dawproject_topology() if self._get_dawproject_topology is not None else None
+            fmt = "Stereo" if (trk.channels and trk.channels >= 2) else "Mono"
+            fmt_bounds = getattr(topo, "calibrated_bounds_by_format", {}).get(fmt) if topo is not None else None
+            if fmt_bounds is None and topo is not None and bool(getattr(topo, "has_calibrated_donor", False)):
+                dmin, dmax = getattr(topo, "donor_min_db", None), getattr(topo, "donor_max_db", None)
+                if dmin is not None and dmax is not None:
+                    fmt_bounds = (float(dmin), float(dmax))
+            eff_apply = apply_trim and insert_trim and (fmt_bounds is not None)
+            try:
+                dp_staging = resolve_dawproject_track_staging(
+                    session,
+                    trk,
+                    gain_mode=gain_mode,
+                    apply_trim_gain=eff_apply,
+                    fader_ceiling_db=ceiling,
+                    leaf_trim_min_db=fmt_bounds[0] if fmt_bounds is not None else None,
+                    leaf_trim_max_db=fmt_bounds[1] if fmt_bounds is not None else None,
+                )
+                return float(dp_staging.trim_gain_db + dp_staging.clip_gain_db)
+            except Exception:
+                return 0.0
+        gain_mode = str(flat.get("protools_gain_mode", GAIN_MODE_CLIP_AND_FADER))
+        try:
+            pt_staging = resolve_protools_track_staging(session, trk, gain_mode=gain_mode)
+            return float(pt_staging.clip_gain_db)
+        except Exception:
+            pr = next(iter(trk.processor_results.values()), None) if trk.processor_results else None
+            return float(pr.gain_db) if pr is not None else 0.0
+
+    def _put_envelope(self, filepath: str, mtime_ns: int, env: StripPeakEnvelope) -> None:
+        key = (filepath, mtime_ns)
+        self._envelopes[key] = env
+        self._envelopes.move_to_end(key)
+        while len(self._envelopes) > _MAX_ENVELOPE_CACHE:
+            self._envelopes.popitem(last=False)
+
+    def _get_envelope(self, filepath: str | None) -> tuple[StripPeakEnvelope | None, int]:
+        if not filepath:
+            return None, 0
+        mtime = _safe_mtime_ns(filepath)
+        env = self._envelopes.get((filepath, mtime))
+        if env is not None:
+            self._envelopes.move_to_end((filepath, mtime))
+        return env, mtime
+
+    def _compute_result(self, entry: Any, decision: ResolvedTrackStrip) -> StripSilenceResult | None:
+        if not decision.enabled:
+            return None
+        path = self._resolve_audio_path(entry)
+        env, _ = self._get_envelope(path)
+        if env is None:
+            return None
+        gain_db = self._entry_clip_gain_db(entry, decision.params)
+        return compute_strip_regions_from_envelope(env, decision.params, gain_db=gain_db)
+
+    # ── Setup table Column 7 cells & summary bar ─────────────────────────
+
+    def on_daw_mode_deactivated(self) -> None:
+        """Clear Strip Silence playback/overlay state when switching to a DAW without Strip Silence."""
+        self._current_result = None
+        self._active_clip_end = None
+
+    def refresh_setup_table_cells(self) -> None:
+        """Populate Column 7 (Strip) for all rows and schedule missing envelopes."""
+        table = self._page.setup_table
+        session = self._state.session
+        if session is None or not self.is_strip_silence_supported():
+            self._current_result = None
+            self._active_clip_end = None
+            self.strip_summary_changed.emit()
+            return
+
+        entry_map = {e.entry_id: e for e in session.transfer_manifest}
+        missing_jobs: list[tuple[str, int]] = []
+        seen_paths: set[str] = set()
+        self._entry_summary.clear()
+
+        was_sorting = table.isSortingEnabled()
+        table.setSortingEnabled(False)
+        try:
+            for row in range(table.rowCount()):
+                item0 = table.item(row, 0)
+                eid = item0.data(Qt.ItemDataRole.UserRole) if item0 else None
+                entry = entry_map.get(eid) if isinstance(eid, str) else None
+                if entry is None:
+                    continue
+                decision = self.resolve_entry(entry)
+                result = self._compute_result(entry, decision)
+                self._entry_summary[entry.entry_id] = (
+                    decision.enabled,
+                    len(result.regions) if (decision.enabled and result is not None) else None,
+                )
+                self._set_strip_cell(row, entry, decision, result)
+                if decision.enabled and result is None:
+                    path = self._resolve_audio_path(entry)
+                    if path and path not in seen_paths and os.path.isfile(path):
+                        seen_paths.add(path)
+                        job = (path, _safe_mtime_ns(path))
+                        if entry.entry_id == self._active_entry_id:
+                            missing_jobs.insert(0, job)
+                        else:
+                            missing_jobs.append(job)
+        finally:
+            table.setSortingEnabled(was_sorting)
+
+        if missing_jobs:
+            self._start_envelope_worker(missing_jobs)
+        self._sync_active_entry_ui()
+        self.strip_summary_changed.emit()
+        current_phase = getattr(self._shell, "current_phase", None)
+        if callable(current_phase) and current_phase() == _PHASE_SETUP:
+            self.maybe_auto_expand_for_strip_silence()
+
+    def _set_strip_cell(
+        self, row: int, entry: Any, decision: ResolvedTrackStrip, result: StripSilenceResult | None
+    ) -> None:
+        text, sort_val, color, tip = _format_strip_cell(entry, decision, result)
+        existing = self._page.setup_table.item(row, _STRIP_COL)
+        if isinstance(existing, _SortableItem):
+            existing._sort_key = sort_val
+            existing.setText(text)
+            existing.setForeground(QColor(color))
+            existing.setToolTip(tip)
+            return
+        item = _SortableItem(text, sort_val)
+        item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+        item.setForeground(QColor(color))
+        item.setToolTip(tip)
+        self._page.setup_table.setItem(row, _STRIP_COL, item)
+
+    def _update_row_cell_for_entry(
+        self,
+        entry_id: str,
+        *,
+        decision: ResolvedTrackStrip | None = None,
+        result: StripSilenceResult | None = None,
+        precomputed: bool = False,
+    ) -> None:
+        entry = self._find_entry(entry_id)
+        if entry is None:
+            return
+        dec = decision if decision is not None else self.resolve_entry(entry)
+        res = result if precomputed else self._compute_result(entry, dec)
+        self._entry_summary[entry_id] = (dec.enabled, len(res.regions) if (dec.enabled and res is not None) else None)
+        table = self._page.setup_table
+        sorting_strip_col = table.isSortingEnabled() and table.horizontalHeader().sortIndicatorSection() == _STRIP_COL
+        if sorting_strip_col:
+            table.setSortingEnabled(False)
+        try:
+            for row in range(table.rowCount()):
+                it0 = table.item(row, 0)
+                if it0 is not None and it0.data(Qt.ItemDataRole.UserRole) == entry_id:
+                    self._set_strip_cell(row, entry, dec, res)
+                    return
+        finally:
+            if sorting_strip_col:
+                table.setSortingEnabled(True)
+
+    def _start_envelope_worker(self, jobs: list[tuple[str, int]]) -> None:
+        if self._env_worker is not None and isValid(self._env_worker) and self._env_worker.isRunning():
+            self._env_worker.cancel()
+        self._env_generation += 1
+        worker = _StripEnvelopeWorker(self._env_generation, jobs, parent=self)
+        self._env_worker = worker
+        worker.envelope_ready.connect(self._on_envelope_ready)
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+
+    @Slot(int, str, object, object)
+    def _on_envelope_ready(self, generation: int, filepath: str, mtime_ns: Any, env: Any) -> None:
+        if generation != self._env_generation or not isinstance(env, StripPeakEnvelope):
+            return
+        self._put_envelope(filepath, int(mtime_ns), env)
+        if self._state.session is None or not self.is_strip_silence_supported():
+            return
+        for entry in self._state.session.transfer_manifest:
+            if self._resolve_audio_path(entry) == filepath:
+                self._update_row_cell_for_entry(entry.entry_id)
+        if self._active_entry_id:
+            active = self._find_entry(self._active_entry_id)
+            if active is not None and self._resolve_audio_path(active) == filepath:
+                self._recompute_active_overlay()
+        self.strip_summary_changed.emit()
+
+    def format_summary_fragment(self) -> str:
+        """Return compact summary snippet appended to Phase 3 DAW summary bar (O(N) cached)."""
+        if not self.is_strip_silence_supported():
+            return ""
+        scope = self._strip_scope()
+        session = self._state.session
+        if session is None or not session.transfer_manifest:
+            return "Strip Silence: Off" if scope == STRIP_SCOPE_OFF else "Strip Silence: On"
+        active_n = 0
+        total_clips = 0
+        pending = False
+        for entry in session.transfer_manifest:
+            cached = self._entry_summary.get(entry.entry_id)
+            if cached is None:
+                dec = self.resolve_entry(entry)
+                res = self._compute_result(entry, dec) if dec.enabled else None
+                cached = (dec.enabled, len(res.regions) if (dec.enabled and res is not None) else None)
+                self._entry_summary[entry.entry_id] = cached
+            enabled, clip_count = cached
+            if enabled:
+                active_n += 1
+                if clip_count is None:
+                    pending = True
+                else:
+                    total_clips += clip_count
+        if scope == STRIP_SCOPE_OFF and active_n == 0:
+            return "Strip Silence: Off"
+        total_n = len(session.transfer_manifest)
+        if pending and total_clips == 0:
+            return f"Strip Silence: {active_n}/{total_n} tracks (scanning\u2026)"
+        clip_word = "subclip" if total_clips == 1 else "subclips"
+        return f"Strip Silence: {active_n}/{total_n} tracks ({total_clips} {clip_word})"
+
+    # ── Selection, expansion & live slider handlers ──────────────────────
+
+    @Slot()
+    def _on_table_selection_changed(self) -> None:
+        rows = self._selected_entry_ids()
+        self._active_entry_id = rows[0] if rows else None
+        self._sync_active_entry_ui()
+        if self._page.wf_panel.is_expanded() and self._active_entry_id:
+            self._load_active_entry_audio(force=False)
+
+    def _selected_entry_ids(self) -> list[str]:
+        table = self._page.setup_table
+        ids: list[str] = []
+        seen: set[str] = set()
+        for idx in table.selectionModel().selectedRows():
+            it0 = table.item(idx.row(), 0)
+            eid = it0.data(Qt.ItemDataRole.UserRole) if it0 else None
+            if eid and eid not in seen:
+                seen.add(eid)
+                ids.append(eid)
+        return ids
+
+    def _set_wf_expanded_programmatic(self, expanded: bool) -> None:
+        self._programmatic_wf_toggle = True
+        try:
+            self._page.wf_panel.set_expanded(expanded)
+        finally:
+            self._programmatic_wf_toggle = False
+
+    def _first_strip_enabled_row(self) -> int | None:
+        table = self._page.setup_table
+        session = self._state.session
+        if session is None or not self.is_strip_silence_supported():
+            return None
+        entry_map = {e.entry_id: e for e in session.transfer_manifest}
+        for row in range(table.rowCount()):
+            it0 = table.item(row, 0)
+            eid = it0.data(Qt.ItemDataRole.UserRole) if it0 else None
+            entry = entry_map.get(eid) if isinstance(eid, str) else None
+            if entry is not None and self.resolve_entry(entry).enabled:
+                return row
+        return None
+
+    def maybe_auto_expand_for_strip_silence(self) -> bool:
+        """Auto-expand Phase 3 waveform preview once per session when >= 1 track has Strip Silence = On."""
+        if (
+            self._auto_expanded_this_session
+            or self._user_manually_collapsed
+            or not self.is_strip_silence_supported()
+            or self._state.session is None
+            or self._page.setup_table.rowCount() <= 0
+        ):
+            return False
+        first_strip_row = self._first_strip_enabled_row()
+        if first_strip_row is None:
+            return False
+        self._auto_expanded_this_session = True
+        if not self._page.wf_panel.is_expanded():
+            if not self._selected_entry_ids():
+                self._page.setup_table.selectRow(first_strip_row)
+            self._set_wf_expanded_programmatic(True)
+        return True
+
+    @Slot(bool)
+    def _on_wf_toggled(self, expanded: bool) -> None:
+        if not self._programmatic_wf_toggle:
+            self._user_manually_collapsed = not expanded
+        self._page.wf_panel.set_expanded(expanded)
+        if not expanded:
+            self.stop_preview(return_to_start=False)
+            return
+        if not self._active_entry_id and self._page.setup_table.rowCount() > 0:
+            target_row = self._first_strip_enabled_row()
+            self._page.setup_table.selectRow(target_row if target_row is not None else 0)
+        self._sync_active_entry_ui()
+        self._load_active_entry_audio(force=False)
+
+    @Slot(bool)
+    def _on_strip_toggle(self, checked: bool) -> None:
+        supported = self.is_strip_silence_supported()
+        self._page.strip_bar.setVisible(checked and supported)
+        self._recompute_active_overlay()
+
+    def _sync_active_entry_ui(self) -> None:
+        entry = self._find_entry(self._active_entry_id)
+        if entry is None or not self.is_strip_silence_supported():
+            self._current_result = None
+            self._active_clip_end = None
+            self._page.strip_bar.set_all_silent_warning("", -60.0, False)
+            self._set_badge("")
+            self._page.wf_panel.waveform.clear_strip_silence_overlay()
+            return
+        decision = self.resolve_entry(entry)
+        trk = next((t for t in self._state.session.output_tracks if t.filename == entry.output_filename), None) if self._state.session else None
+        ch_n = trk.channels if trk else 1
+        ch_txt = "Stereo" if ch_n == 2 else ("Mono" if ch_n == 1 else f"{ch_n}ch")
+        sliders_enabled = decision.mode != STRIP_OVERRIDE_FORCE_OFF and (
+            decision.enabled or decision.mode == STRIP_OVERRIDE_CUSTOM
+        )
+        self._page.strip_bar.set_track_context(
+            track_name=entry.daw_track_name,
+            channel_text=ch_txt,
+            group_name=entry.group or "",
+            group_opt_in=decision.group_opt_in,
+            override_mode=decision.mode,
+            params=decision.params,
+            sliders_enabled=sliders_enabled,
+        )
+        self._recompute_active_overlay()
+
+    def _recompute_active_overlay(self) -> tuple[ResolvedTrackStrip | None, StripSilenceResult | None]:
+        entry = self._find_entry(self._active_entry_id)
+        if entry is None or not self.is_strip_silence_supported() or not self._page.strip_toggle_btn.isChecked():
+            self._current_result = None
+            self._active_clip_end = None
+            self._page.wf_panel.waveform.clear_strip_silence_overlay()
+            self._page.strip_bar.set_all_silent_warning("", -60.0, False)
+            self._set_badge("")
+            return None, None
+        decision = self.resolve_entry(entry)
+        result = self._compute_result(entry, decision)
+        self._current_result = result
+        if self._playing:
+            if self._effective_gap_mode() == GAP_MODE_STOP and result is not None and result.regions:
+                self._active_clip_end = active_clip_end_sample(
+                    self._page.wf_panel.waveform._cursor_sample, result.regions
+                )
+            else:
+                self._active_clip_end = None
+        if not decision.enabled or result is None:
+            self._page.wf_panel.waveform.clear_strip_silence_overlay()
+            self._page.strip_bar.set_all_silent_warning("", -60.0, False)
+            self._set_badge("Off" if not decision.enabled else "Scanning\u2026")
+            return decision, result
+        gain_db = self._entry_clip_gain_db(entry, decision.params)
+        eff_thr_db = decision.params.threshold_db - gain_db
+        self._page.wf_panel.waveform.set_strip_silence_overlay(
+            result,
+            threshold_db=eff_thr_db,
+            start_pad_ms=decision.params.start_pad_ms,
+            end_pad_ms=decision.params.end_pad_ms,
+            clip_base_name=entry.daw_track_name,
+        )
+        self._page.strip_bar.set_all_silent_warning(
+            entry.daw_track_name, decision.params.threshold_db, result.all_below_threshold
+        )
+        if result.all_below_threshold:
+            self._set_badge("All below threshold")
+        else:
+            pct = result.stripped_ratio * 100.0
+            n = len(result.regions)
+            lbl = "subclip" if n == 1 else "subclips"
+            self._set_badge(f"{n} {lbl} \u00b7 {pct:.1f}% stripped")
+        return decision, result
+
+    def _set_badge(self, text: str) -> None:
+        badge = self._page.strip_badge_label
+        wanted = bool(text) and self.is_strip_silence_supported() and self._page.strip_toggle_btn.isChecked()
+        badge.setText(text)
+        badge.setProperty("wantedVisible", wanted)
+        badge.setVisible(wanted and self._page.wf_panel.is_expanded())
+
+    @Slot()
+    def _on_params_changed(self) -> None:
+        entry = self._find_entry(self._active_entry_id)
+        if entry is None or not self.is_strip_silence_supported():
+            return
+        params = self._page.strip_bar.read_params(self._base_params())
+        overrides = self._strip_overrides(create=True)
+        overrides[entry.entry_id] = {"mode": STRIP_OVERRIDE_CUSTOM, "params": params.to_dict()}
+        self._page.strip_bar.set_override_mode(STRIP_OVERRIDE_CUSTOM, reset_enabled=True)
+        decision, result = self._recompute_active_overlay()
+        if decision is not None:
+            self._update_row_cell_for_entry(
+                entry.entry_id, decision=decision, result=result, precomputed=True,
+            )
+        else:
+            self._update_row_cell_for_entry(entry.entry_id)
+        self.strip_summary_changed.emit()
+
+    @Slot(str)
+    def _on_override_mode_changed(self, mode: str) -> None:
+        if not self._active_entry_id:
+            return
+        self.set_entries_override([self._active_entry_id], mode)
+
+    def set_entries_override(self, entry_ids: list[str], mode: str) -> None:
+        """Apply a Strip Silence override mode to one or more Phase 3 manifest entries."""
+        if not entry_ids or not self.is_strip_silence_supported():
+            return
+        overrides = self._strip_overrides(create=True)
+        cur_params = self._page.strip_bar.read_params(self._base_params())
+        for eid in entry_ids:
+            if mode == STRIP_OVERRIDE_FOLLOW:
+                overrides.pop(eid, None)
+            elif mode == STRIP_OVERRIDE_CUSTOM:
+                overrides[eid] = {"mode": STRIP_OVERRIDE_CUSTOM, "params": cur_params.to_dict()}
+            else:
+                overrides[eid] = {"mode": mode}
+        self.refresh_setup_table_cells()
+
+    @Slot()
+    def _on_reset_to_group(self) -> None:
+        if self._active_entry_id:
+            self.set_entries_override([self._active_entry_id], STRIP_OVERRIDE_FOLLOW)
+
+    @Slot()
+    def _on_apply_to_group(self) -> None:
+        entry = self._find_entry(self._active_entry_id)
+        session = self._state.session
+        if entry is None or session is None or not entry.group:
+            return
+        params = self._page.strip_bar.read_params(self._base_params())
+        overrides = self._strip_overrides(create=True)
+        applied = 0
+        for other in session.transfer_manifest:
+            if other.group != entry.group:
+                continue
+            existing = overrides.get(other.entry_id)
+            if isinstance(existing, dict) and existing.get("mode") == STRIP_OVERRIDE_FORCE_OFF:
+                continue
+            overrides[other.entry_id] = {"mode": STRIP_OVERRIDE_CUSTOM, "params": params.to_dict()}
+            applied += 1
+        self.refresh_setup_table_cells()
+        self._shell.show_status(f"Applied Strip Silence settings to {applied} track(s) in '{entry.group}'.")
+
+    @Slot()
+    def _on_save_session_default(self) -> None:
+        params = self._page.strip_bar.read_params(self._base_params())
+        ov = self._state.session_overrides
+        if self.is_dawproject_active():
+            section, key_prefix, label = "daw_processors.dawproject.", "dawproject_strip_", "DAWproject"
+        else:
+            section, key_prefix, label = "daw_processors.protools.", "protools_strip_", "Pro Tools"
+        ov[f"{section}{key_prefix}threshold_db"] = params.threshold_db
+        ov[f"{section}{key_prefix}min_duration_ms"] = int(round(params.min_strip_duration_ms))
+        ov[f"{section}{key_prefix}start_pad_ms"] = int(round(params.start_pad_ms))
+        ov[f"{section}{key_prefix}end_pad_ms"] = int(round(params.end_pad_ms))
+        ov[f"{section}{key_prefix}micro_fade_ms"] = params.micro_fade_ms
+        self.session_config_overrides_changed.emit()
+        self.refresh_setup_table_cells()
+        self._shell.show_status(f"Saved Strip Silence parameters as session-local {label} defaults.")
+
+    @Slot()
+    def _on_lower_threshold(self) -> None:
+        cur = self._page.strip_bar.threshold_ctrl.value()
+        self._page.strip_bar.threshold_ctrl.set_value(max(-96.0, cur - 6.0))
+        self._on_params_changed()
+
+    @Slot()
+    def _on_force_off(self) -> None:
+        if self._active_entry_id:
+            self.set_entries_override([self._active_entry_id], STRIP_OVERRIDE_FORCE_OFF)
+
+    # ── Context menu integration ─────────────────────────────────────────
+
+    def append_context_menu_actions(self, menu: QMenu, entry_ids: list[str], clicked_entry_id: str) -> None:
+        """Append Strip Silence override and preview actions to the setup-table menu."""
+        if not self.is_strip_silence_supported() or not entry_ids:
+            return
+        menu.addSeparator()
+        sub = menu.addMenu("Strip Silence")
+        for label, mode in (
+            ("Follow Group", STRIP_OVERRIDE_FOLLOW),
+            ("Force On", STRIP_OVERRIDE_FORCE_ON),
+            ("Force Off", STRIP_OVERRIDE_FORCE_OFF),
+        ):
+            act = sub.addAction(label)
+            act.triggered.connect(lambda _c=False, ids=list(entry_ids), m=mode: self.set_entries_override(ids, m))
+        custom_act = sub.addAction("Custom Parameters\u2026")
+        custom_act.triggered.connect(
+            lambda _c=False, ids=list(entry_ids), cid=clicked_entry_id: self._open_custom_preview(ids, cid)
+        )
+        preview_act = menu.addAction("Preview Strip Silence in Waveform")
+        preview_act.triggered.connect(lambda _c=False, cid=clicked_entry_id: self.preview_entry(cid))
+
+    def _open_custom_preview(self, entry_ids: list[str], clicked_entry_id: str) -> None:
+        self.set_entries_override(entry_ids, STRIP_OVERRIDE_CUSTOM)
+        self.preview_entry(clicked_entry_id)
+
+    def preview_entry(self, entry_id: str) -> None:
+        """Select *entry_id*, expand the waveform drawer, and enable the Strip Silence overlay."""
+        table = self._page.setup_table
+        for row in range(table.rowCount()):
+            it0 = table.item(row, 0)
+            if it0 is not None and it0.data(Qt.ItemDataRole.UserRole) == entry_id:
+                table.selectRow(row)
+                break
+        self._active_entry_id = entry_id
+        self._user_manually_collapsed = False
+        self._page.strip_toggle_btn.setChecked(True)
+        self._set_wf_expanded_programmatic(True)
+        self._sync_active_entry_ui()
+        self._load_active_entry_audio(force=False)
+
+    # ── Audio & waveform loading ─────────────────────────────────────────
+
+    def _put_audio_cache(self, filepath: str, mtime_ns: int, audio: np.ndarray, sr: int, wf_res: dict[str, Any]) -> None:
+        nbytes = int(audio.nbytes)
+        if nbytes > _MAX_AUDIO_CACHE_BYTES:
+            return
+        key = (filepath, mtime_ns)
+        old = self._audio_cache.pop(key, None)
+        if old is not None:
+            self._audio_cache_bytes -= int(old[0].nbytes)
+        self._audio_cache[key] = (audio, sr, wf_res)
+        self._audio_cache_bytes += nbytes
+        while self._audio_cache_bytes > _MAX_AUDIO_CACHE_BYTES and len(self._audio_cache) > 1:
+            _k, (evicted, _sr, _wf) = self._audio_cache.popitem(last=False)
+            self._audio_cache_bytes -= int(evicted.nbytes)
+
+    def _apply_waveform_result(
+        self, filepath: str, mtime_ns: int, audio: np.ndarray, sr: int, wf_res: dict[str, Any], *, preserve_view: bool = False
+    ) -> None:
+        wf = self._page.wf_panel.waveform
+        self._loaded_source_key = (filepath, mtime_ns)
+        self._cached_audio = (filepath, audio, sr)
+        wf.set_precomputed(wf_res, preserve_view=preserve_view)
+        pk = peak_source_key(filepath)
+        peak_data = self._state.peak_cache.get(pk) if pk else None
+        if peak_data is not None:
+            wf.set_peak_data(peak_data)
+        self._page.wf_panel.update_play_mode_channels(len(wf_res["channels"]))
+        self._page.wf_panel.play_btn.setEnabled(True)
+        self._update_time_label(wf._cursor_sample if preserve_view else 0)
+        self._recompute_active_overlay()
+
+    def _start_spectrogram_worker(
+        self, filepath: str, mtime_ns: int, audio: np.ndarray, sr: int, request_id: int, *, preserve_view: bool = False
+    ) -> None:
+        if self._wf_worker is not None and isValid(self._wf_worker) and self._wf_worker.isRunning():
+            cancel_fn = getattr(self._wf_worker, "cancel", None)
+            if callable(cancel_fn):
+                cancel_fn()
+            else:
+                self._wf_worker.requestInterruption()
+        wf = self._page.wf_panel.waveform
+        worker = WaveformLoadWorker(
+            audio, sr, 0, spec_n_fft=wf.spec_n_fft, spec_window=wf.spec_window,
+            compute_spectrogram=True, parent=self,
+        )
+        self._wf_worker = worker
+        worker.completed.connect(
+            lambda res, r=request_id, fp=filepath, mt=mtime_ns, pv=preserve_view: self._on_wf_loaded(res, r, fp, mt, pv)
+        )
+        worker.failed.connect(lambda msg, r=request_id: self._on_audio_failed(r, msg))
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+
+    def _cancel_active_audio_workers(self) -> None:
+        self._loading_source_key = None
+        if self._audio_worker is not None and isValid(self._audio_worker) and self._audio_worker.isRunning():
+            self._audio_worker.requestInterruption()
+        if self._wf_worker is not None and isValid(self._wf_worker) and self._wf_worker.isRunning():
+            cancel_fn = getattr(self._wf_worker, "cancel", None)
+            if callable(cancel_fn):
+                cancel_fn()
+            else:
+                self._wf_worker.requestInterruption()
+
+    def _load_active_entry_audio(self, *, force: bool) -> None:
+        entry = self._find_entry(self._active_entry_id)
+        if entry is None:
+            return
+        path = self._resolve_audio_path(entry)
+        if not path or not os.path.isfile(path):
+            self.stop_preview(return_to_start=False)
+            self._cancel_active_audio_workers()
+            self._audio_request_id += 1
+            self._loaded_source_key = None
+            self._cached_audio = None
+            self._page.wf_panel.waveform.set_audio(None, 44100)
+            self._page.wf_panel.play_btn.setEnabled(False)
+            self._update_time_label(0)
+            return
+        env, mtime = self._get_envelope(path)
+        source_key = (path, mtime)
+        if not force and source_key == self._loaded_source_key and self._cached_audio is not None:
+            self._recompute_active_overlay()
+            return
+        if (
+            not force
+            and source_key == self._loading_source_key
+            and self._audio_worker is not None
+            and isValid(self._audio_worker)
+            and self._audio_worker.isRunning()
+        ):
+            return
+
+        self.stop_preview(return_to_start=False)
+        self._cancel_active_audio_workers()
+        self._audio_request_id += 1
+        rid = self._audio_request_id
+        wf = self._page.wf_panel.waveform
+        cached = None if force else self._audio_cache.get(source_key)
+        if cached is not None:
+            self._audio_cache.move_to_end(source_key)
+            audio, sr, wf_res = cached
+            self._apply_waveform_result(path, mtime, audio, sr, wf_res)
+            if wf._display_mode == "spectrogram" and wf_res.get("spec_db") is None:
+                self._start_spectrogram_worker(path, mtime, audio, sr, rid, preserve_view=True)
+            return
+
+        self._loaded_source_key = None
+        self._loading_source_key = None
+        self._cached_audio = None
+        self._active_clip_end = None
+        pk = peak_source_key(path)
+        peak_data = self._state.peak_cache.get(pk) if pk else None
+        if peak_data is not None and wf._display_mode != "spectrogram":
+            wf.set_preview_mode(peak_data.channels, peak_data.total_samples, peak_data.samplerate, peak_data)
+            self._recompute_active_overlay()
+        else:
+            wf.set_loading(True)
+        self._page.wf_panel.play_btn.setEnabled(False)
+
+        worker = _Phase3AudioWorker(rid, path, mtime, need_envelope=(env is None), parent=self)
+        self._audio_worker = worker
+        self._loading_source_key = source_key
+        worker.loaded.connect(self._on_audio_loaded)
+        worker.failed.connect(self._on_audio_failed)
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+
+    @Slot(int, str, object, object, int, object, object)
+    def _on_audio_loaded(
+        self, request_id: int, filepath: str, mtime_ns: Any, audio: Any, sr: int, env: Any, wf_res: Any
+    ) -> None:
+        if request_id != self._audio_request_id:
+            return
+        self._audio_worker = None
+        self._loading_source_key = None
+        mt = int(mtime_ns)
+        if isinstance(env, StripPeakEnvelope):
+            self._put_envelope(filepath, mt, env)
+            if self._state.session is not None:
+                for entry in self._state.session.transfer_manifest:
+                    if self._resolve_audio_path(entry) == filepath:
+                        self._update_row_cell_for_entry(entry.entry_id)
+            elif self._active_entry_id:
+                self._update_row_cell_for_entry(self._active_entry_id)
+            self.strip_summary_changed.emit()
+
+        self._put_audio_cache(filepath, mt, audio, sr, wf_res)
+        wf = self._page.wf_panel.waveform
+        if wf._display_mode == "spectrogram":
+            self._loaded_source_key = (filepath, mt)
+            self._cached_audio = (filepath, audio, sr)
+            self._start_spectrogram_worker(filepath, mt, audio, sr, request_id, preserve_view=False)
+        else:
+            self._apply_waveform_result(filepath, mt, audio, sr, wf_res, preserve_view=False)
+
+    @Slot(int, str)
+    def _on_audio_failed(self, request_id: int, message: str) -> None:
+        if request_id != self._audio_request_id:
+            return
+        self._audio_worker = None
+        self._wf_worker = None
+        self._loaded_source_key = None
+        self._loading_source_key = None
+        self._cached_audio = None
+        self._active_clip_end = None
+        self._page.wf_panel.waveform.set_loading(False)
+        self._shell.show_status(f"Phase 3 preview error: {message}")
+
+    def _on_wf_loaded(
+        self, result: dict[str, Any], request_id: int, filepath: str, mtime_ns: int, preserve_view: bool
+    ) -> None:
+        if request_id != self._audio_request_id:
+            return
+        self._wf_worker = None
+        cached = self._audio_cache.get((filepath, mtime_ns))
+        if cached is not None and result.get("spec_db") is not None:
+            cached[2]["spec_db"] = result["spec_db"]
+        wf = self._page.wf_panel.waveform
+        wf.set_precomputed(result, preserve_view=preserve_view)
+        pk = peak_source_key(filepath)
+        peak_data = self._state.peak_cache.get(pk) if pk else None
+        if peak_data is not None:
+            wf.set_peak_data(peak_data)
+        self._page.wf_panel.update_play_mode_channels(len(result["channels"]))
+        self._page.wf_panel.play_btn.setEnabled(True)
+        self._update_time_label(wf._cursor_sample if preserve_view else 0)
+        self._recompute_active_overlay()
+
+    @Slot(str)
+    def _on_display_mode_changed(self, mode: str) -> None:
+        if mode == "spectrogram" and self._cached_audio is not None and self._loaded_source_key is not None:
+            if getattr(self._page.wf_panel.waveform._spec_renderer, "_spec_data", None) is None:
+                fp, audio, sr = self._cached_audio
+                self._audio_request_id += 1
+                self._start_spectrogram_worker(
+                    fp, self._loaded_source_key[1], audio, sr, self._audio_request_id, preserve_view=True,
+                )
+
+    # ── Playback & 3-way stripped-gap handling ───────────────────────────
+
+    @Slot()
+    def toggle_play(self) -> None:
+        if self._playing:
+            self.stop_preview()
+        elif self._cached_audio is not None:
+            self.play_preview()
+
+    def _effective_gap_mode(self) -> str:
+        if (
+            not self.is_strip_silence_supported()
+            or self._current_result is None
+            or not self._current_result.regions
+        ):
+            return GAP_MODE_PLAY
+        return self._page.gap_mode_selector.mode()
+
+    def _stop_at_sample(self, sample: int) -> None:
+        """Stop playback without returning to play start and snap cursor/time to *sample*."""
+        self.stop_preview(return_to_start=False)
+        self._page.wf_panel.waveform.set_cursor(sample)
+        self._update_time_label(sample)
+
+    def _restart_playback_at(self, sample: int) -> bool:
+        if self._playback is None or self._cached_audio is None:
+            return False
+        _, audio, sr = self._cached_audio
+        mode, channel = self._page.wf_panel.play_mode
+        self._playback.play(audio, sr, sample, mode=mode, channel=channel)
+        if not self._playback.is_playing:
+            self._playing = False
+            self._active_clip_end = None
+            self._page.wf_panel.stop_btn.setEnabled(False)
+            self._page.wf_panel.play_btn.setEnabled(True)
+            return False
+        self._page.wf_panel.waveform.set_cursor(sample)
+        self._update_time_label(sample)
+        return True
+
+    @Slot()
+    def play_preview(self) -> None:
+        if self._playback is None or self._cached_audio is None:
+            return
+        _, audio, sr = self._cached_audio
+        cursor = self._page.wf_panel.waveform._cursor_sample
+        gap_mode = self._effective_gap_mode()
+        regions = self._current_result.regions if self._current_result is not None else ()
+        start, clip_end = resolve_playback_start(cursor, regions, gap_mode)
+        if start != cursor:
+            self._page.wf_panel.waveform.set_cursor(start)
+            self._update_time_label(start)
+        mode, channel = self._page.wf_panel.play_mode
+        self._playing = True
+        self._active_clip_end = clip_end
+        self._playback.play(audio, sr, start, mode=mode, channel=channel)
+        if self._playback.is_playing:
+            self._page.wf_panel.play_btn.setEnabled(False)
+            self._page.wf_panel.stop_btn.setEnabled(True)
+        else:
+            self._playing = False
+            self._active_clip_end = None
+
+    @Slot()
+    def stop_preview(self, *, return_to_start: bool = True) -> None:
+        was_playing = self._playing
+        start_sample = self._playback.play_start_sample if self._playback is not None else 0
+        self._playing = False
+        self._active_clip_end = None
+        if self._playback is not None and was_playing:
+            self._playback.stop()
+        self._page.wf_panel.stop_btn.setEnabled(False)
+        self._page.wf_panel.play_btn.setEnabled(self._cached_audio is not None)
+        if was_playing and return_to_start:
+            self._page.wf_panel.waveform.set_cursor(start_sample)
+            self._update_time_label(start_sample)
+
+    @Slot(str)
+    def _on_gap_mode_changed(self, new_mode: str) -> None:
+        if new_mode != GAP_MODE_STOP:
+            self._active_clip_end = None
+        if not self._playing or self._effective_gap_mode() == GAP_MODE_PLAY:
+            return
+        assert self._current_result is not None
+        regions = self._current_result.regions
+        cur = self._page.wf_panel.waveform._cursor_sample
+        if new_mode == GAP_MODE_STOP:
+            clip_end = active_clip_end_sample(cur, regions)
+            if clip_end is not None:
+                self._active_clip_end = clip_end
+            else:
+                self._stop_at_sample(cur)
+        elif new_mode == GAP_MODE_SKIP:
+            jump = next_kept_playback_sample(cur, regions)
+            if jump == -1:
+                self._stop_at_sample(cur)
+            elif jump is not None:
+                self._restart_playback_at(jump)
+
+    @Slot(int)
+    def _on_wf_seek(self, sample: int) -> None:
+        if not (self._playing and self._cached_audio is not None and self._playback is not None):
+            self._update_time_label(sample)
+            return
+        gap_mode = self._effective_gap_mode()
+        regions = self._current_result.regions if self._current_result is not None else ()
+        if gap_mode == GAP_MODE_STOP and regions:
+            clip_end = active_clip_end_sample(sample, regions)
+            if clip_end is None:
+                self._stop_at_sample(sample)
+                return
+            self._active_clip_end = clip_end
+        elif gap_mode == GAP_MODE_SKIP and regions:
+            jump = next_kept_playback_sample(sample, regions)
+            if jump == -1:
+                self._stop_at_sample(sample)
+                return
+            if jump is not None:
+                sample = jump
+        self._restart_playback_at(sample)
+
+    @Slot(int)
+    def _on_cursor_updated(self, sample: int) -> None:
+        if not self._playing or self._shell.current_phase() != _PHASE_SETUP:
+            return
+        gap_mode = self._effective_gap_mode()
+        if gap_mode == GAP_MODE_STOP and self._current_result is not None:
+            regions = self._current_result.regions
+            end_boundary = self._active_clip_end
+            if end_boundary is None:
+                end_boundary = active_clip_end_sample(sample, regions)
+                self._active_clip_end = end_boundary
+            if end_boundary is None:
+                self._stop_at_sample(sample)
+                return
+            if sample >= end_boundary:
+                self._stop_at_sample(end_boundary)
+                return
+        elif gap_mode == GAP_MODE_SKIP and self._current_result is not None:
+            regions = self._current_result.regions
+            jump = next_kept_playback_sample(sample, regions)
+            if jump == -1:
+                self._stop_at_sample(regions[-1].end_sample)
+                return
+            if jump is not None:
+                self._restart_playback_at(jump)
+                return
+        self._page.wf_panel.waveform.set_cursor(sample)
+        self._update_time_label(sample)
+
+    @Slot()
+    def _on_playback_finished(self) -> None:
+        if not self._playing:
+            return
+        self._playing = False
+        self._active_clip_end = None
+        self._page.wf_panel.stop_btn.setEnabled(False)
+        self._page.wf_panel.play_btn.setEnabled(self._cached_audio is not None)
+        self._page.wf_panel.waveform.set_cursor(0)
+        self._update_time_label(0)
+
+    def _update_time_label(self, sample: int) -> None:
+        if self._cached_audio is None:
+            self._page.wf_panel.time_label.setText("00:00 / 00:00")
+            return
+        _, audio, sr = self._cached_audio
+        total = int(audio.shape[0])
+        self._page.wf_panel.time_label.setText(f"{format_duration(sample, sr)} / {format_duration(total, sr)}")
+
+
+def _format_strip_cell(
+    entry: Any, decision: ResolvedTrackStrip, result: StripSilenceResult | None
+) -> tuple[str, tuple[int, int, str], str, str]:
+    """Return ``(label, sort_key, color_hex, tooltip)`` for Column 7 (Strip)."""
+    p = decision.params
+    if decision.mode == STRIP_OVERRIDE_FORCE_OFF:
+        return ("Force Off", (2, 0, entry.daw_track_name), COLORS["attention"], "Per-track override: Force Off")
+    if not decision.enabled:
+        lbl = "Off (Global)" if decision.scope == STRIP_SCOPE_OFF else "Auto (Off)"
+        tip = "Strip Silence globally disabled" if decision.scope == STRIP_SCOPE_OFF else (
+            f"Following group '{entry.group or '(None)'}' (Strip Silence off)"
+        )
+        return (lbl, (3, 0, entry.daw_track_name), COLORS["dim"], tip)
+
+    if decision.mode == STRIP_OVERRIDE_CUSTOM:
+        prefix = f"Custom ({p.threshold_db:g})"
+        active_color = COLORS["information"]
+    elif decision.mode == STRIP_OVERRIDE_FORCE_ON:
+        prefix = "Force On"
+        active_color = COLORS["information"]
+    else:
+        prefix = "Auto (On)"
+        active_color = COLORS["clean"]
+
+    if result is None:
+        return (f"{prefix} \u00b7 \u2026", (1, 0, entry.daw_track_name), COLORS["information"], "Computing peak envelope\u2026")
+    if result.all_below_threshold:
+        tip = (
+            f"{entry.daw_track_name} is entirely below {p.threshold_db:.1f} dB.\n"
+            f"Policy: {p.all_silent_policy}."
+        )
+        return ("\u26a0 All below thr", (0, 0, entry.daw_track_name), COLORS["attention"], tip)
+    n = len(result.regions)
+    pct = result.stripped_ratio * 100.0
+    tip = (
+        f"{prefix}: {n} subclip(s), {pct:.1f}% stripped\n"
+        f"Threshold {p.threshold_db:.1f} dB \u00b7 Min {p.min_strip_duration_ms:.0f} ms \u00b7 "
+        f"Pads {p.start_pad_ms:.0f}/{p.end_pad_ms:.0f} ms \u00b7 Micro-fade {p.micro_fade_ms:.1f} ms"
+    )
+    return (f"{prefix} \u00b7 {n}", (1, -n, entry.daw_track_name), active_color, tip)

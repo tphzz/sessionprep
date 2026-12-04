@@ -1,12 +1,19 @@
 from __future__ import annotations
 
 import json
+import math
 import os
-import platform
+import re
+from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any
 
-from .models import ParamSpec
+from .audio import legacy_patterns_to_regex, migrate_legacy_override as migrate_legacy_override
+from .models import ConfigError as ConfigError, ParamSpec
+from .paths import (
+    DEFAULT_STEREO_WINDOW_MS as DEFAULT_STEREO_WINDOW_MS,
+    get_app_dir as get_app_dir,
+)
 
 PRESET_SCHEMA_VERSION = "1.0"
 
@@ -20,32 +27,6 @@ _INTERNAL_KEYS = {
     "json",
     "_source_dir",
 }
-
-
-def get_app_dir() -> str:
-    """Return the OS-specific configuration directory for SessionPrep."""
-    system = platform.system()
-    if system == "Windows":
-        base = os.environ.get("APPDATA")
-        if not base:
-            base = os.path.expanduser("~")
-        return os.path.join(base, "sessionprep")
-    if system == "Darwin":
-        return os.path.join(
-            os.path.expanduser("~"),
-            "Library",
-            "Application Support",
-            "sessionprep",
-        )
-    # Linux / BSD / …
-    base = os.environ.get("XDG_CONFIG_HOME")
-    if not base:
-        base = os.path.join(os.path.expanduser("~"), ".config")
-    return os.path.join(base, "sessionprep")
-
-
-class ConfigError(Exception):
-    """Raised when configuration validation fails."""
 
 
 @dataclass
@@ -63,50 +44,77 @@ class ConfigFieldError:
     message: str
 
 
+@dataclass(frozen=True)
+class ConfigChangeImpact:
+    """Lifecycle impact of changing one structured config preset."""
+
+    phase1_keys: frozenset[str] = frozenset()
+    phase2_keys: frozenset[str] = frozenset()
+    presentation_keys: frozenset[str] = frozenset()
+    daw_keys: frozenset[str] = frozenset()
+    repair_keys: frozenset[str] = frozenset()
+
+    @property
+    def changed(self) -> bool:
+        return bool(
+            self.phase1_keys
+            or self.phase2_keys
+            or self.presentation_keys
+            or self.daw_keys
+            or self.repair_keys
+        )
+
+    @property
+    def requires_phase1(self) -> bool:
+        return bool(self.phase1_keys)
+
+    @property
+    def requires_phase2(self) -> bool:
+        return bool(self.phase2_keys)
+
+    @property
+    def presentation_only(self) -> bool:
+        return self.changed and not (
+            self.phase1_keys or self.phase2_keys or self.daw_keys or self.repair_keys
+        )
+
+    @property
+    def daw_only(self) -> bool:
+        return self.changed and not (
+            self.phase1_keys or self.phase2_keys or self.presentation_keys or self.repair_keys
+        )
+
+
 def default_config() -> dict[str, Any]:
-    """Returns the built-in default configuration."""
-    return {
-        "target_rms": -18.0,
-        "target_peak": -6.0,
-        "crest_threshold": 12.0,
-        "clip_consecutive": 3,
-        "clip_report_max_ranges": 10,
-        "dc_offset_warn_db": -40.0,
-        "corr_warn": -0.3,
-        "dual_mono_eps": 1e-5,
-        "mono_loss_warn_db": 6.0,
-        "one_sided_silence_db": -80.0,
-        "subsonic_hz": 30.0,
-        "subsonic_warn_ratio_db": -20.0,
-        "window": 400,
-        "stereo_mode": "avg",
-        "rms_anchor": "percentile",
-        "rms_percentile": 95.0,
-        "gate_relative_db": 40.0,
-        "tail_max_regions": 20,
-        "tail_min_exceed_db": 3.0,
-        "tail_hop_ms": 10,
-        "force_transient": [],
-        "force_sustained": [],
+    """Returns the built-in default configuration derived from ParamSpec definitions."""
+    from .detectors import default_detectors
+    from .processors import default_processors
+
+    cfg: dict[str, Any] = {}
+    for spec in (*ANALYSIS_PARAMS, *PRESENTATION_PARAMS, *REPAIR_PARAMS):
+        cfg[spec.key] = deepcopy(spec.default)
+    for component in (*default_detectors(), *default_processors()):
+        for spec in component.config_params():
+            cfg[spec.key] = deepcopy(spec.default)
+    cfg.update({
         "group": [],
         "anchor": None,
-        "fader_headroom_db": 8.0,
         "execute": False,
         "overwrite": False,
         "output_folder": "processed",
         "backup": "_originals",
         "report": "sessionprep.txt",
         "json": "sessionprep.json",
-    }
+    })
+    return cfg
 
 
 def merge_configs(*configs: dict[str, Any]) -> dict[str, Any]:
+    """Merge multiple config dicts left-to-right (later overrides earlier).
+
+    List values (``group``) are concatenated.
     """
-    Merge multiple config dicts left-to-right.
-    Later values override earlier ones.
-    List values (force_transient, force_sustained, group) are concatenated.
-    """
-    _LIST_KEYS = {"force_transient", "force_sustained", "group"}
+    _LIST_KEYS = {"group"}
     result: dict[str, Any] = {}
     for cfg in configs:
         for k, v in cfg.items():
@@ -122,15 +130,67 @@ def merge_configs(*configs: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+_RETIRED_FLAT_KEYS = frozenset({
+    "audio_classifier_enabled",
+    "crest_threshold",
+    "decay_lookahead_ms",
+    "decay_db_threshold",
+    "sparse_density_threshold",
+    "force_sustained",
+})
+
+
+def migrate_legacy_config(raw: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    """Migrate retired 3-metric classifier keys in flat or structured config dicts."""
+    cfg = deepcopy(raw)
+    notices: list[str] = []
+
+    if isinstance(cfg.get("detectors"), dict) and "audio_classifier" in cfg["detectors"]:
+        cfg["detectors"].pop("audio_classifier", None)
+        notices.append("Removed retired 'detectors.audio_classifier' configuration.")
+
+    procs = cfg.get("processors")
+    if isinstance(procs, dict) and isinstance(procs.get("bimodal_normalize"), dict):
+        bn = procs["bimodal_normalize"]
+        if "force_transient" in bn:
+            pattern = legacy_patterns_to_regex(bn.pop("force_transient"))
+            if pattern and not bn.get("force_peak"):
+                bn["force_peak"] = pattern
+            notices.append(f"Migrated legacy 'processors.bimodal_normalize.force_transient' to 'force_peak' = {pattern!r}.")
+        for retired in ("force_sustained", "crest_threshold"):
+            if retired in bn:
+                bn.pop(retired, None)
+                notices.append(f"Removed retired key 'processors.bimodal_normalize.{retired}'.")
+
+    if "force_transient" in cfg:
+        ft = cfg.pop("force_transient")
+        pattern = legacy_patterns_to_regex(ft)
+        if pattern:
+            if isinstance(procs, dict):
+                bn = procs.setdefault("bimodal_normalize", {})
+                if isinstance(bn, dict) and not bn.get("force_peak"):
+                    bn["force_peak"] = pattern
+            elif not cfg.get("force_peak"):
+                cfg["force_peak"] = pattern
+            notices.append(f"Migrated legacy 'force_transient' to 'force_peak' = {pattern!r}.")
+
+    for key in sorted(_RETIRED_FLAT_KEYS):
+        if key in cfg:
+            cfg.pop(key, None)
+            notices.append(f"Removed retired key '{key}'.")
+
+    return cfg, notices
+
+
 def load_preset(path: str) -> dict[str, Any]:
     """
-    Load a JSON preset file. Returns a partial config dict.
+    Load a JSON preset file. Returns a partial config dict (migrated if legacy).
     Raises ConfigError if the file cannot be read or parsed.
     """
     if not os.path.isfile(path):
         raise ConfigError(f"Preset file not found: {path}")
     try:
-        with open(path, "r", encoding="utf-8") as f:
+        with open(path, encoding="utf-8") as f:
             data = json.load(f)
     except json.JSONDecodeError as e:
         raise ConfigError(f"Invalid JSON in preset file {path}: {e}") from e
@@ -146,7 +206,8 @@ def load_preset(path: str) -> dict[str, Any]:
     preset = {
         k: v for k, v in data.items() if k not in ("schema_version", "_description")
     }
-    return preset
+    migrated, _ = migrate_legacy_config(preset)
+    return migrated
 
 
 def save_preset(
@@ -187,7 +248,7 @@ ANALYSIS_PARAMS: list[ParamSpec] = [
         default=400,
         min=1,
         label="RMS window size (ms)",
-        description="Momentary-loudness window used for RMS analysis.",
+        description="Unweighted RMS analysis window length in milliseconds.",
     ),
     ParamSpec(
         key="stereo_mode",
@@ -251,10 +312,11 @@ ANALYSIS_PARAMS: list[ParamSpec] = [
         type=str,
         default="standard",
         choices=["standard", "aes17"],
+        presentation_only=True,
         label="dBFS convention",
         description=(
             "Standard: 0 dBFS = full-scale digital. "
-            "AES17: 0 dBFS = RMS of a full-scale sine (+3.01 dB offset)."
+            "AES17: +3.01 dB offset applied to RMS readouts/targets only (sample peaks stay unshifted)."
         ),
     ),
     # -- Global processing defaults ------------------------------------------
@@ -300,6 +362,77 @@ PRESENTATION_PARAMS: list[ParamSpec] = [
 # ---------------------------------------------------------------------------
 
 
+def _validate_numeric_range(
+    spec: ParamSpec,
+    value: int | float,
+) -> ConfigFieldError | None:
+    if isinstance(value, float) and not math.isfinite(value):
+        return ConfigFieldError(spec.key, value, f"{spec.label} must be finite.")
+    if spec.min is not None:
+        if spec.min_exclusive and value <= spec.min:
+            return ConfigFieldError(
+                spec.key, value, f"{spec.label} must be greater than {spec.min}."
+            )
+        if not spec.min_exclusive and value < spec.min:
+            return ConfigFieldError(
+                spec.key, value, f"{spec.label} must be at least {spec.min}."
+            )
+    if spec.max is not None:
+        if spec.max_exclusive and value >= spec.max:
+            return ConfigFieldError(
+                spec.key, value, f"{spec.label} must be less than {spec.max}."
+            )
+        if not spec.max_exclusive and value > spec.max:
+            return ConfigFieldError(
+                spec.key, value, f"{spec.label} must be at most {spec.max}."
+            )
+    return None
+
+
+def _validate_single_param(
+    spec: ParamSpec,
+    value: Any,
+) -> ConfigFieldError | None:
+    if value is None:
+        if spec.nullable:
+            return None
+        return ConfigFieldError(spec.key, value, f"{spec.label} must not be empty.")
+
+    expected = spec.type
+    if expected is not bool and isinstance(value, bool):
+        return ConfigFieldError(
+            spec.key,
+            value,
+            f"{spec.label} must be {_type_label(expected)}, got boolean.",
+        )
+    if not isinstance(value, expected):
+        return ConfigFieldError(
+            spec.key,
+            value,
+            f"{spec.label} must be {_type_label(expected)}, got {type(value).__name__}.",
+        )
+
+    if spec.choices is not None and value not in spec.choices:
+        opts = ", ".join(repr(c) for c in spec.choices)
+        return ConfigFieldError(spec.key, value, f"{spec.label} must be one of {opts}.")
+
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        err = _validate_numeric_range(spec, value)
+        if err is not None:
+            return err
+
+    if spec.item_type is not None and isinstance(value, list):
+        for i, item in enumerate(value):
+            if not isinstance(item, spec.item_type):
+                return ConfigFieldError(
+                    spec.key,
+                    value,
+                    f"{spec.label}[{i}] must be {spec.item_type.__name__}, "
+                    f"got {type(item).__name__}.",
+                )
+    return None
+
+
 def validate_param_values(
     params: list[ParamSpec],
     values: dict[str, Any],
@@ -311,117 +444,25 @@ def validate_param_values(
     (they will receive their default).
     """
     errors: list[ConfigFieldError] = []
-
     for spec in params:
         if spec.key not in values:
             continue
-
-        value = values[spec.key]
-
-        # -- nullable --
-        if value is None:
-            if spec.nullable:
-                continue
-            errors.append(
-                ConfigFieldError(
-                    spec.key,
-                    value,
-                    f"{spec.label} must not be empty.",
-                )
-            )
-            continue
-
-        # -- type (bool ⊄ int guard) --
-        expected = spec.type
-        if expected is not bool and isinstance(value, bool):
-            errors.append(
-                ConfigFieldError(
-                    spec.key,
-                    value,
-                    f"{spec.label} must be {_type_label(expected)}, got boolean.",
-                )
-            )
-            continue
-        if not isinstance(value, expected):
-            errors.append(
-                ConfigFieldError(
-                    spec.key,
-                    value,
-                    f"{spec.label} must be {_type_label(expected)}, "
-                    f"got {type(value).__name__}.",
-                )
-            )
-            continue
-
-        # -- choices --
-        if spec.choices is not None and value not in spec.choices:
-            opts = ", ".join(repr(c) for c in spec.choices)
-            errors.append(
-                ConfigFieldError(
-                    spec.key,
-                    value,
-                    f"{spec.label} must be one of {opts}.",
-                )
-            )
-            continue
-
-        # -- numeric range --
-        if isinstance(value, (int, float)) and not isinstance(value, bool):
-            if spec.min is not None:
-                if spec.min_exclusive and value <= spec.min:
-                    errors.append(
-                        ConfigFieldError(
-                            spec.key,
-                            value,
-                            f"{spec.label} must be greater than {spec.min}.",
-                        )
-                    )
-                    continue
-                if not spec.min_exclusive and value < spec.min:
-                    errors.append(
-                        ConfigFieldError(
-                            spec.key,
-                            value,
-                            f"{spec.label} must be at least {spec.min}.",
-                        )
-                    )
-                    continue
-            if spec.max is not None:
-                if spec.max_exclusive and value >= spec.max:
-                    errors.append(
-                        ConfigFieldError(
-                            spec.key,
-                            value,
-                            f"{spec.label} must be less than {spec.max}.",
-                        )
-                    )
-                    continue
-                if not spec.max_exclusive and value > spec.max:
-                    errors.append(
-                        ConfigFieldError(
-                            spec.key,
-                            value,
-                            f"{spec.label} must be at most {spec.max}.",
-                        )
-                    )
-                    continue
-
-        # -- list items --
-        if spec.item_type is not None and isinstance(value, list):
-            for i, item in enumerate(value):
-                if not isinstance(item, spec.item_type):
-                    errors.append(
-                        ConfigFieldError(
-                            spec.key,
-                            value,
-                            f"{spec.label}[{i}] must be "
-                            f"{spec.item_type.__name__}, "
-                            f"got {type(item).__name__}.",
-                        )
-                    )
-                    break
-
+        err = _validate_single_param(spec, values[spec.key])
+        if err is not None:
+            errors.append(err)
     return errors
+
+
+REPAIR_PARAMS = [
+    ParamSpec("repair_auto_dc", bool, False, "DC removal",
+              "Automatically select 2 Hz DC removal when a track has a persistent signed bias."),
+    ParamSpec("repair_auto_low_cut", bool, False, "Subsonic filter",
+              "Automatically select the low cut for sustained infrasonic energy after DC treatment."),
+    ParamSpec("repair_auto_ultrasonic", bool, False, "Ultrasonic filter",
+              "Automatically select filtering for sustained ultrasonic content on high-rate sources."),
+    ParamSpec("repair_low_cut_hz", (int, float), 10.0, "Low-cut cutoff (Hz)",
+              "Whole-track high-pass corner for subsonic filtering.", min=5, max=40),
+]
 
 
 def _all_param_specs() -> list[ParamSpec]:
@@ -432,7 +473,7 @@ def _all_param_specs() -> list[ParamSpec]:
 
     from .daw_processors import default_daw_processors
 
-    specs = list(ANALYSIS_PARAMS)
+    specs = [*ANALYSIS_PARAMS, *REPAIR_PARAMS]
     for det in default_detectors():
         specs.extend(det.config_params())
     for proc in default_processors():
@@ -442,13 +483,52 @@ def _all_param_specs() -> list[ParamSpec]:
     return specs
 
 
+def _validate_normalization_invariants(
+    values: dict[str, Any],
+    *,
+    prefix: str = "",
+) -> list[ConfigFieldError]:
+    """Check cross-field Peak-Capped RMS invariants (target_rms <= target_peak, valid regex)."""
+    errors: list[ConfigFieldError] = []
+    t_rms = values.get("target_rms")
+    t_peak = values.get("target_peak")
+    if (
+        isinstance(t_rms, (int, float)) and not isinstance(t_rms, bool)
+        and isinstance(t_peak, (int, float)) and not isinstance(t_peak, bool)
+        and math.isfinite(float(t_rms)) and math.isfinite(float(t_peak))
+        and float(t_rms) > float(t_peak)
+    ):
+        errors.append(
+            ConfigFieldError(
+                f"{prefix}target_rms",
+                t_rms,
+                f"Target RMS ({t_rms} dBFS) must not exceed Peak ceiling ({t_peak} dBFS).",
+            )
+        )
+    pattern = values.get("force_peak")
+    if isinstance(pattern, str) and pattern.strip():
+        try:
+            re.compile(pattern)
+        except re.error as exc:
+            errors.append(
+                ConfigFieldError(
+                    f"{prefix}force_peak",
+                    pattern,
+                    f"Force peak pattern is not a valid regular expression: {exc}.",
+                )
+            )
+    return errors
+
+
 def validate_config_fields(config: dict[str, Any]) -> list[ConfigFieldError]:
     """Validate a **flat** config dict against all known :class:`ParamSpec`
     definitions (analysis + every detector + every processor).
 
     Returns structured errors.  Never raises.
     """
-    return validate_param_values(_all_param_specs(), config)
+    errors = validate_param_values(_all_param_specs(), config)
+    errors.extend(_validate_normalization_invariants(config))
+    return errors
 
 
 def validate_config(config: dict[str, Any]) -> None:
@@ -507,6 +587,7 @@ def build_structured_defaults() -> dict[str, Any]:
         params = proc.config_params()
         if params:
             structured["processors"][proc.id] = {p.key: p.default for p in params}
+    structured["processors"]["corrective"] = {p.key: p.default for p in REPAIR_PARAMS}
 
     for dp in default_daw_processors():
         params = dp.config_params()
@@ -547,12 +628,138 @@ def strip_presentation_keys(structured: dict[str, Any]) -> dict[str, Any]:
             pres_keys[("processors", proc.id)] = keys
 
     stripped = copy.deepcopy(structured)
+    for spec in ANALYSIS_PARAMS:
+        if spec.presentation_only and isinstance(stripped.get("analysis"), dict):
+            stripped["analysis"].pop(spec.key, None)
+    if isinstance(stripped.get("presentation"), dict):
+        for spec in PRESENTATION_PARAMS:
+            if spec.presentation_only:
+                stripped["presentation"].pop(spec.key, None)
     for (section_type, comp_id), keys in pres_keys.items():
         section = stripped.get(section_type, {}).get(comp_id)
         if isinstance(section, dict):
             for k in keys:
                 section.pop(k, None)
     return stripped
+
+
+_FLAT_PRESET_SECTIONS = ("analysis", "presentation")
+_COMPONENT_PRESET_SECTIONS = ("detectors", "processors", "daw_processors")
+
+
+def _structured_config_values(config: dict[str, Any]) -> dict[str, Any]:
+    """Index preset fields by the same qualified keys used for change impacts."""
+    values: dict[str, Any] = {}
+    for section in _FLAT_PRESET_SECTIONS:
+        fields = config.get(section)
+        if isinstance(fields, dict):
+            values.update((f"{section}.{key}", value) for key, value in fields.items())
+    for section in _COMPONENT_PRESET_SECTIONS:
+        components = config.get(section)
+        if isinstance(components, dict):
+            for component, fields in components.items():
+                if isinstance(fields, dict):
+                    values.update(
+                        (f"{section}.{component}.{key}", value)
+                        for key, value in fields.items()
+                    )
+    return values
+
+
+def resolve_session_config(
+    preset: dict[str, Any], overrides: dict[str, Any],
+) -> dict[str, Any]:
+    """Combine a preset and explicit per-field overrides without sharing state."""
+    effective = deepcopy(preset)
+    for path, value in overrides.items():
+        section, _, field = path.partition(".")
+        if section in _FLAT_PRESET_SECTIONS and field:
+            effective.setdefault(section, {})[field] = deepcopy(value)
+        elif section in _COMPONENT_PRESET_SECTIONS:
+            component, _, key = field.rpartition(".")
+            if not component or not key:
+                continue
+            effective.setdefault(section, {}).setdefault(component, {})[key] = deepcopy(value)
+    return effective
+
+
+def infer_session_overrides(
+    preset: dict[str, Any], saved_config: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Preserve saved differences when a legacy session lacks override metadata."""
+    if not isinstance(saved_config, dict):
+        return {}
+    defaults = _structured_config_values(preset)
+    return {
+        path: deepcopy(value)
+        for path, value in _structured_config_values(saved_config).items()
+        if path not in defaults or value != defaults[path]
+    }
+
+
+def _known_config_impacts() -> tuple[dict[tuple[str, str | None, str], str], dict[str, str]]:
+    from .daw_processors import default_daw_processors
+    from .detectors import default_detectors
+    from .models import LifecyclePhase
+    from .processors import default_processors
+
+    known: dict[tuple[str, str | None, str], str] = {}
+    for spec in ANALYSIS_PARAMS:
+        known[("analysis", None, spec.key)] = "presentation" if spec.presentation_only else "phase2"
+    for spec in PRESENTATION_PARAMS:
+        known[("presentation", None, spec.key)] = "presentation"
+    for spec in REPAIR_PARAMS:
+        known[("processors", "corrective", spec.key)] = "repair"
+
+    detector_phase: dict[str, str] = {}
+    for det in default_detectors():
+        impact = "phase1" if getattr(det, "phase", LifecyclePhase.PHASE2) == LifecyclePhase.PHASE1 else "phase2"
+        detector_phase[det.id] = impact
+        for spec in det.config_params():
+            known[("detectors", det.id, spec.key)] = "presentation" if spec.presentation_only else impact
+    for proc in default_processors():
+        for spec in proc.config_params():
+            known[("processors", proc.id, spec.key)] = "presentation" if spec.presentation_only else "phase2"
+    for dp in default_daw_processors():
+        for spec in dp.config_params():
+            known[("daw_processors", dp.id, spec.key)] = "presentation" if spec.presentation_only else "daw"
+    return known, detector_phase
+
+
+def classify_structured_config_change(
+    old: dict[str, Any],
+    new: dict[str, Any],
+) -> ConfigChangeImpact:
+    """Classify how changing one structured config preset affects analysis."""
+    known, detector_phase = _known_config_impacts()
+
+    def _impact_for(section: str, component: str | None, key: str) -> str:
+        if (hit := known.get((section, component, key))) is not None:
+            return hit
+        if section == "presentation":
+            return "presentation"
+        if section == "detectors" and component:
+            return detector_phase.get(component, "phase2")
+        return "daw" if section == "daw_processors" else "phase2"
+
+    changed: dict[str, set[str]] = {k: set() for k in ("phase1", "phase2", "presentation", "daw", "repair")}
+    old_values = _structured_config_values(old)
+    new_values = _structured_config_values(new)
+    for path in old_values.keys() | new_values.keys():
+        if old_values.get(path) != new_values.get(path):
+            section, _, key = path.partition(".")
+            component = None
+            if section in _COMPONENT_PRESET_SECTIONS:
+                component, _, key = key.rpartition(".")
+            changed[_impact_for(section, component, key)].add(path)
+
+    return ConfigChangeImpact(
+        phase1_keys=frozenset(changed["phase1"]),
+        phase2_keys=frozenset(changed["phase2"]),
+        presentation_keys=frozenset(changed["presentation"]),
+        daw_keys=frozenset(changed["daw"]),
+        repair_keys=frozenset(changed["repair"]),
+    )
 
 
 def flatten_structured_config(structured: dict[str, Any]) -> dict[str, Any]:
@@ -575,76 +782,70 @@ def flatten_structured_config(structured: dict[str, Any]) -> dict[str, Any]:
     return flat
 
 
+def _validate_daw_templates(dp_id: str, section: dict[str, Any]) -> list[ConfigFieldError]:
+    key = f"{dp_id}_templates"
+    path = f"daw_processors.{dp_id}.{key}"
+    templates = section.get(key, [])
+    if not isinstance(templates, list):
+        return [ConfigFieldError(path, templates, "Expected a list of templates.")]
+    errors = []
+    fields = ("name", "group", "ptxt_path", "path") if dp_id == "protools" else ("name", "template_path")
+    for index, template in enumerate(templates):
+        if not isinstance(template, dict) or any(not isinstance(template.get(f, ""), str) for f in fields):
+            errors.append(ConfigFieldError(f"{path}[{index}]", template, "Invalid template row."))
+            continue
+        if dp_id == "dawproject":
+            ceiling = template.get("fader_ceiling_db", 6.0)
+            try:
+                valid = not isinstance(ceiling, bool) and math.isfinite(float(ceiling))
+            except (TypeError, ValueError, OverflowError):
+                valid = False
+            if not valid:
+                errors.append(ConfigFieldError(f"{path}[{index}].fader_ceiling_db", ceiling,
+                                               "Expected a finite fader ceiling in dB."))
+    return errors
+
+
+def _prefix_errors(prefix: str, errs: list[ConfigFieldError]) -> list[ConfigFieldError]:
+    return [ConfigFieldError(f"{prefix}.{e.key}", e.value, e.message) for e in errs]
+
+
 def validate_structured_config(
     structured: dict[str, Any],
 ) -> list[ConfigFieldError]:
-    """Validate a structured config dict section by section.
-
-    Returns a flat list of :class:`ConfigFieldError` (with the ``key``
-    prefixed by the section for disambiguation, e.g. ``"detectors.clipping.clip_consecutive"``).
-    """
+    """Validate a structured config dict section by section."""
     from .detectors import default_detectors
     from .processors import default_processors
     from .daw_processors import default_daw_processors
 
-    errors: list[ConfigFieldError] = []
-
-    # Analysis section
-    errors.extend(
-        validate_param_values(
-            ANALYSIS_PARAMS,
-            structured.get("analysis", {}),
-        )
+    errors: list[ConfigFieldError] = validate_param_values(
+        ANALYSIS_PARAMS, structured.get("analysis", {}),
     )
-
-    # Detector sections
     det_map = {d.id: d for d in default_detectors()}
-    det_sections = structured.get("detectors", {})
-    for det_id, section in det_sections.items():
+    for det_id, section in structured.get("detectors", {}).items():
         det = det_map.get(det_id)
-        if det is None or not isinstance(section, dict):
-            continue
-        for err in validate_param_values(det.config_params(), section):
-            errors.append(
-                ConfigFieldError(
-                    f"detectors.{det_id}.{err.key}",
-                    err.value,
-                    err.message,
-                )
-            )
+        if det is not None and isinstance(section, dict):
+            errors.extend(_prefix_errors(f"detectors.{det_id}", validate_param_values(det.config_params(), section)))
 
-    # Processor sections
     proc_map = {p.id: p for p in default_processors()}
-    proc_sections = structured.get("processors", {})
-    for proc_id, section in proc_sections.items():
-        proc = proc_map.get(proc_id)
-        if proc is None or not isinstance(section, dict):
+    for proc_id, section in structured.get("processors", {}).items():
+        if not isinstance(section, dict):
             continue
-        for err in validate_param_values(proc.config_params(), section):
-            errors.append(
-                ConfigFieldError(
-                    f"processors.{proc_id}.{err.key}",
-                    err.value,
-                    err.message,
-                )
-            )
+        specs = REPAIR_PARAMS if proc_id == "corrective" else (proc_map[proc_id].config_params() if proc_id in proc_map else None)
+        if specs is None:
+            continue
+        errors.extend(_prefix_errors(f"processors.{proc_id}", validate_param_values(specs, section)))
+        if proc_id == "bimodal_normalize":
+            errors.extend(_validate_normalization_invariants(section, prefix="processors.bimodal_normalize."))
 
-    # DAW Processor sections
     dp_map = {dp.id: dp for dp in default_daw_processors()}
-    dp_sections = structured.get("daw_processors", {})
-    for dp_id, section in dp_sections.items():
+    for dp_id, section in structured.get("daw_processors", {}).items():
         dp = dp_map.get(dp_id)
         if dp is None or not isinstance(section, dict):
             continue
-        for err in validate_param_values(dp.config_params(), section):
-            errors.append(
-                ConfigFieldError(
-                    f"daw_processors.{dp_id}.{err.key}",
-                    err.value,
-                    err.message,
-                )
-            )
-
+        if dp_id in ("protools", "dawproject"):
+            errors.extend(_validate_daw_templates(dp_id, section))
+        errors.extend(_prefix_errors(f"daw_processors.{dp_id}", validate_param_values(dp.config_params(), section)))
     return errors
 
 

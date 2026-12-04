@@ -5,7 +5,7 @@ from .stereo_compat import StereoCompatDetector
 from .dual_mono import DualMonoDetector
 from .one_sided_silence import OneSidedSilenceDetector
 from .subsonic import SubsonicDetector
-from .audio_classifier import AudioClassifierDetector
+from .ultrasonic import UltrasonicDetector
 from .tail_exceedance import TailExceedanceDetector
 from .format_consistency import FormatConsistencyDetector
 from .length_consistency import LengthConsistencyDetector
@@ -21,7 +21,7 @@ def default_detectors():
         DualMonoDetector(),
         OneSidedSilenceDetector(),
         SubsonicDetector(),
-        AudioClassifierDetector(),
+        UltrasonicDetector(),
         TailExceedanceDetector(),
         FormatConsistencyDetector(),
         LengthConsistencyDetector(),
@@ -42,7 +42,7 @@ __all__ = [
     "DualMonoDetector",
     "OneSidedSilenceDetector",
     "SubsonicDetector",
-    "AudioClassifierDetector",
+    "UltrasonicDetector",
     "TailExceedanceDetector",
     "FormatConsistencyDetector",
     "LengthConsistencyDetector",

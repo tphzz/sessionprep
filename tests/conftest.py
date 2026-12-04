@@ -1,4 +1,7 @@
 import json
+import os
+from pathlib import Path
+import sys
 from unittest.mock import MagicMock
 
 import pytest
@@ -7,6 +10,66 @@ try:
     from ptsl import PTSL_pb2 as pt
 except ImportError:
     pt = None
+
+
+def pytest_addoption(parser):
+    parser.addoption(
+        "--ptsl-live", action="store_true",
+        help="Run tests that create disposable sessions in a running Pro Tools host",
+    )
+
+
+def pytest_configure(config):
+    config.addinivalue_line("markers", "ptsl_live: mark test to require a live Pro Tools connection")
+
+
+@pytest.fixture(autouse=True)
+def _flush_qt_deferred_deletes():
+    """Flush pending Qt DeferredDelete events after each test when QApplication exists."""
+    yield
+    if "PySide6.QtWidgets" not in sys.modules:
+        return
+    from PySide6.QtCore import QEvent
+    from PySide6.QtWidgets import QApplication
+
+    app = QApplication.instance()
+    if app is not None:
+        app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        app.processEvents()
+
+
+@pytest.fixture(scope="session")
+def _font_app():
+    """Keep the fallback face registered for the lifetime of headless Qt tests."""
+    from PySide6.QtGui import QFont, QFontDatabase
+    from PySide6.QtWidgets import QApplication
+
+    app = QApplication.instance() or QApplication([])
+    original = app.font()
+    font_id = -1
+    windows_directory = os.environ.get("WINDIR")
+    if windows_directory and app.platformName() == "offscreen" and not QFontDatabase.families():
+        font_file = Path(windows_directory) / "Fonts" / "segoeui.ttf"
+        font_id = QFontDatabase.addApplicationFont(str(font_file))
+        if font_id >= 0:
+            app.setFont(QFont(QFontDatabase.applicationFontFamilies(font_id)[0], 9))
+    yield app
+    if font_id >= 0:
+        app.setFont(original)
+        QFontDatabase.removeApplicationFont(font_id)
+
+
+@pytest.fixture
+def form_font(_font_app):
+    """Restore the application's font after a geometry test changes its size."""
+    from PySide6.QtGui import QFontDatabase, QFontInfo
+
+    original = _font_app.font()
+    if not QFontDatabase.families() or not QFontInfo(original).family():
+        pytest.skip("Form geometry requires a resolved platform font")
+    yield
+    _font_app.setFont(original)
+
 
 @pytest.fixture
 def mock_engine():

@@ -12,15 +12,77 @@ import json
 import math
 import os
 from typing import Any
+from uuid import uuid4
 
 import logging
 
+from sessionpreplib.log import dbg
+
 log = logging.getLogger(__name__)
+
+# Private PTSL volume breakpoint writes are temporarily disabled.
+VOLUME_AUTOMATION_ENABLED = False
+
+PTSL_COMMAND_ID_FALLBACKS: dict[str, int] = {
+    # Core & Pro Tools 2025.06 subclip / edit additions.
+    "CId_Clear": 23,
+    "CId_SelectTracksByName": 73,
+    "CId_SetTimelineSelection": 81,
+    "CId_SetMainCounterFormat": 100,
+    "CId_GetMainCounterFormat": 102,
+    "CId_SpotClipsByID": 124,
+    "CId_CreateAudioClips": 127,
+    # Pro Tools 2025.10 additions.
+    "CId_CreateSignalPath": 146,
+    "CId_SetTrackMainOutputAssignments": 147,
+    "CId_SetTrackColor": 153,
+    "CId_GetTrackPlaylists": 154,
+    "CId_SetTrackTimebase": 155,
+    "CId_GetColorPalette": 156,
+    "CId_DeleteTracks": 157,
+    "CId_WriteSelectedTranscriptionToJSONFile": 159,
+    # Pro Tools 2026.04 additions.
+    "CId_SetTrackHeight": 160,
+    "CId_ClearTrackMainOutputAssignments": 161,
+    "CId_ShowRendererWindow": 162,
+    "CId_GetRendererOutSignalPath": 163,
+    "CId_DeleteSignalPaths": 164,
+    "CId_GetTrackMainOutputAssignments": 165,
+}
+
+
+def command_id(command: int | str) -> int:
+    """Resolve a PTSL command name or numeric ID to an integer enum value.
+
+    Newer Pro Tools servers accept the numeric command ID in the request
+    header even when the installed py-ptsl generated enum wrapper is stale.
+    The fallback IDs are sourced from the current PTSL changelog/proto.
+    """
+    if isinstance(command, int):
+        return command
+    if not isinstance(command, str):
+        raise TypeError(f"PTSL command must be int or str, got {type(command)!r}")
+
+    from ptsl import PTSL_pb2 as pt
+
+    try:
+        return int(getattr(pt.CommandId, command))
+    except AttributeError:
+        pass
+
+    try:
+        return PTSL_COMMAND_ID_FALLBACKS[command]
+    except KeyError as exc:
+        raise ValueError(
+            f"Unknown PTSL command {command!r}; update "
+            "PTSL_COMMAND_ID_FALLBACKS from the current PTSL proto if this "
+            "command is newer than py-ptsl."
+        ) from exc
 
 
 # ── Low-level request / response ─────────────────────────────────────
 
-def run_command(engine, command_id, body: dict,
+def run_command(engine, command, body: dict,
                 batch_job_id: str | None = None,
                 progress: int = 0) -> dict | None:
     """Send a PTSL command, optionally within a batch job.
@@ -32,7 +94,9 @@ def run_command(engine, command_id, body: dict,
 
     Args:
         engine: A connected py-ptsl ``Engine`` instance.
-        command_id: PTSL ``CommandId`` enum value.
+        command: PTSL ``CommandId`` enum value, raw numeric ID, or command
+            name string. Newer command names can be resolved through
+            ``PTSL_COMMAND_ID_FALLBACKS`` when py-ptsl is stale.
         body: Request body dict (will be JSON-serialised).
         batch_job_id: If set, includes the batch job header.
         progress: Batch job progress percentage (0-100).
@@ -46,10 +110,11 @@ def run_command(engine, command_id, body: dict,
     from ptsl import PTSL_pb2 as pt
     from google.protobuf import json_format
 
+    resolved_command_id = command_id(command)
     header_kwargs: dict[str, Any] = {
         "task_id": "",
         "session_id": engine.client.session_id,
-        "command": command_id,
+        "command": resolved_command_id,
         "version": 2025,
         "version_minor": 10,
         "version_revision": 0,
@@ -127,20 +192,58 @@ def extract_track_id(resp: dict) -> str:
             f"Failed to extract track_id from create response: {resp}"
         ) from e
 
+def extract_track_name(resp: dict, fallback: str = "") -> str:
+    """Extract the created track name from a CId_CreateNewTracks response."""
+    try:
+        return resp['created_track_names'][0] or fallback
+    except (KeyError, IndexError, TypeError):
+        return fallback
+
+
+def extract_created_track(resp: dict, fallback_name: str = "") -> tuple[str, str]:
+    """Extract the created track ID and display name from a create response."""
+    return extract_track_id(resp), extract_track_name(resp, fallback_name)
+
 
 # ── Session queries ──────────────────────────────────────────────────
 
-def is_session_open(engine) -> bool:
-    """Check if Pro Tools currently has a session open.
+def _only_no_open_session(error) -> bool:
+    from ptsl import PTSL_pb2 as pt
+    return bool(error.error_responses) and all(
+        item.command_error_type == pt.PT_NoOpenedSession for item in error.error_responses)
 
-    Returns True if a session is open, False otherwise.
-    """
+
+def is_session_open(engine) -> bool:
+    """Return False only when Pro Tools explicitly reports that no session is open."""
+    from ptsl.errors import CommandError
     try:
-        # If a session is open, session_name() will return a non-empty string.
         name = engine.session_name()
-        return bool(name)
-    except Exception:
-        # PTSL commands typically fail if no session is open.
+    except CommandError as exc:
+        if _only_no_open_session(exc):
+            return False
+        raise
+    if not name:
+        raise RuntimeError("Pro Tools returned an empty session name. Cannot verify the open session.")
+    return True
+
+
+def session_matches_path(engine, expected_path: str) -> bool:
+    """Check ownership before saving or closing a session created by a transfer."""
+    from ptsl.errors import CommandError
+
+    try:
+        current_path = engine.session_path()
+    except CommandError as exc:
+        if not _only_no_open_session(exc):
+            raise
+        return False
+    if not current_path:
+        return False
+    if os.path.normcase(os.path.abspath(current_path)) == os.path.normcase(os.path.abspath(expected_path)):
+        return True
+    try:
+        return os.path.samefile(current_path, expected_path)
+    except OSError:
         return False
 
 def wait_for_host_ready(engine, timeout: float = 25.0, sleep_time: float = 0.5) -> bool:
@@ -151,20 +254,39 @@ def wait_for_host_ready(engine, timeout: float = 25.0, sleep_time: float = 0.5) 
     import time
     from ptsl import ops
 
+    dbg(f"PTSL HostReadyCheck polling start: timeout={timeout:.1f}s sleep={sleep_time:.2f}s")
     start_time = time.time()
+    attempt = 0
+    last_log_second = -1
     while time.time() - start_time < timeout:
+        attempt += 1
         op = ops.HostReadyCheck()
         try:
             # We run the operation directly through the client so we can inspect the response
             engine.client.run(op)
             if op.response and getattr(op.response, "is_host_ready", False):
+                dbg(
+                    "PTSL HostReadyCheck ready: "
+                    f"attempt={attempt} elapsed={time.time() - start_time:.1f}s"
+                )
                 return True
-        except Exception:
+        except Exception as exc:
             # Ignore temporary gRPC errors, timeout, or parsing failures while waking up
-            pass
+            elapsed = time.time() - start_time
+            elapsed_second = int(elapsed)
+            if elapsed_second != last_log_second and elapsed_second % 5 == 0:
+                dbg(
+                    "PTSL HostReadyCheck temporary failure: "
+                    f"attempt={attempt} elapsed={elapsed:.1f}s error={exc}"
+                )
+                last_log_second = elapsed_second
 
         time.sleep(sleep_time)
 
+    dbg(
+        "PTSL HostReadyCheck timed out: "
+        f"attempts={attempt} elapsed={time.time() - start_time:.1f}s timeout={timeout:.1f}s"
+    )
     return False
 
 def get_color_palette(engine, target: str = "CPTarget_Tracks") -> list[str]:
@@ -185,18 +307,26 @@ def get_selected_track_names(engine) -> list[str]:
     not implicit children of selected folders (``SetImplicitly``).
     """
     from ptsl import PTSL_pb2 as pt
-    try:
-        resp = run_command(
-            engine, pt.CommandId.CId_GetTrackList, {})
-        tracks = (resp or {}).get("track_list", [])
-        selected = []
-        for t in tracks:
-            attrs = t.get("track_attributes", {})
-            if attrs.get("is_selected") == "SetExplicitly":
-                selected.append(t["name"])
-        return selected
-    except Exception:
-        return []
+    resp = run_command(engine, pt.CommandId.CId_GetTrackList,
+                       {"pagination_request": {"limit": 0, "offset": 0}})
+    return [track["name"] for track in (resp or {}).get("track_list", [])
+            if track.get("track_attributes", {}).get("is_selected") in ("SetExplicitly", "TAState_SetExplicitly")]
+
+
+def deselect_all_tracks(
+    engine,
+    *,
+    batch_job_id: str | None = None,
+    progress: int = 0,
+) -> None:
+    """Clear all track selections in the open Pro Tools session via ``CId_SelectTracksByName``."""
+    run_command(
+        engine,
+        "CId_SelectTracksByName",
+        {"track_names": [], "selection_mode": "SM_Replace"},
+        batch_job_id=batch_job_id,
+        progress=progress,
+    )
 
 
 def get_session_audio_dir(engine) -> str:
@@ -212,15 +342,33 @@ def create_session_from_template(  # pylint: disable=too-many-positional-argumen
     template_group: str, template_name: str,
     sample_rate: str = "SR_48000",
     bit_depth: str = "Bit24",
+    timeout: float = 60.0,
 ) -> None:
     """Create a new Pro Tools session from a template.
-    
+
     Paths use native OS separators. CId_CreateSession automatically opens the session.
     """
     from ptsl import PTSL_pb2 as pt
 
     location = os.path.abspath(session_location)
-    os.makedirs(location, exist_ok=True)
+    if not session_name or session_name in (".", "..") or any(char in session_name for char in "/\\:"):
+        raise ValueError("Choose a Pro Tools project name without path separators.")
+    session_dir = os.path.join(location, session_name)
+    session_path = os.path.join(session_dir, f"{session_name}.ptx")
+    if os.path.lexists(session_dir):
+        raise RuntimeError(f"The Pro Tools project directory already exists at '{session_dir}'. Choose a different project name.")
+    write_probe = os.path.join(location, f".sessionprep-write-{uuid4().hex}")
+    try:
+        os.makedirs(location, exist_ok=True)
+        # tempfile.mkdtemp can retry PermissionError on Windows when os.access
+        # says the directory is writable even though its ACL denies new folders.
+        os.mkdir(write_probe)
+        os.rmdir(write_probe)
+    except OSError as exc:
+        raise RuntimeError(
+            f"The Pro Tools session directory '{location}' is not writable. "
+            "Choose a writable directory in Preferences or Phase 2."
+        ) from exc
 
     body = {
         "session_name": session_name,
@@ -236,27 +384,43 @@ def create_session_from_template(  # pylint: disable=too-many-positional-argumen
         "is_cloud_project": False,
     }
 
+    dbg(
+        "PTSL create_session_from_template start: "
+        f"name={session_name!r}, location={location!r}, "
+        f"template={template_group!r}/{template_name!r}, "
+        f"sample_rate={sample_rate!r}, bit_depth={bit_depth!r}, timeout={timeout:.1f}s"
+    )
+
     # 1. Create the session (Pro Tools automatically opens it as well)
     run_command(engine, pt.CommandId.CId_CreateSession, body)
+    dbg(f"PTSL CId_CreateSession returned for {session_name!r}")
+    _wait_for_session_file(session_path, template_group, template_name, timeout)
 
-    # Wait until Pro Tools actually loads the template and writes the PTX file.
-    # It can take a few seconds for the background creation to finish.
+
+def _wait_for_session_file(session_path: str, template_group: str, template_name: str, timeout: float) -> None:
+    """Wait until Pro Tools writes the PTX document on disk."""
     import time
-    session_dir = os.path.join(location, session_name)
-    session_path = os.path.join(session_dir, f"{session_name}.ptx")
 
-    success = False
-    for _ in range(15):  # Wait up to 7.5 seconds
+    dbg(f"Waiting for Pro Tools session file: {session_path!r}")
+    start_time = time.monotonic()
+    last_log_second = -1
+    while time.monotonic() - start_time < timeout:
         if os.path.isfile(session_path):
-            success = True
-            break
+            dbg(f"Pro Tools session file appeared: elapsed={time.monotonic() - start_time:.1f}s path={session_path!r}")
+            return
+        elapsed = time.monotonic() - start_time
+        elapsed_second = int(elapsed)
+        if elapsed_second != last_log_second and elapsed_second % 5 == 0:
+            dbg(f"Still waiting for Pro Tools session file: elapsed={elapsed:.1f}s timeout={timeout:.1f}s path={session_path!r}")
+            last_log_second = elapsed_second
         time.sleep(0.5)
 
-    if not success:
-        raise RuntimeError(
-            f"Pro Tools failed to create the session. Please check if the "
-            f"template '{template_group} / {template_name}' actually exists."
-        )
+    elapsed = time.monotonic() - start_time
+    dbg(f"Timed out waiting for Pro Tools session file: elapsed={elapsed:.1f}s timeout={timeout:.1f}s path={session_path!r}")
+    raise RuntimeError(
+        f"Pro Tools failed to create the session at '{session_path}' within {timeout:g} seconds. "
+        f"Check the destination and template '{template_group} / {template_name}' in Pro Tools."
+    )
 
 def close_session(engine, save_on_close: bool = False, delay: float = 0.5) -> None:
     """Close the current Pro Tools session."""
@@ -300,12 +464,8 @@ def create_batch_job(engine, name: str, description: str,
 def complete_batch_job(engine, batch_job_id: str) -> None:
     """Complete a PTSL batch job."""
     from ptsl import PTSL_pb2 as pt
-    try:
-        run_command(engine, pt.CommandId.CId_CompleteBatchJob,
-                    {"id": batch_job_id})
-        log.debug("Batch job completed")
-    except Exception as exc:
-        log.debug(f"CompleteBatchJob failed: {exc}")
+    run_command(engine, pt.CommandId.CId_CompleteBatchJob, {"id": batch_job_id})
+    log.debug("Batch job completed")
 
 
 def cancel_batch_job(engine, batch_job_id: str) -> None:
@@ -339,17 +499,20 @@ def batch_import_audio(
 
 # ── Track operations ─────────────────────────────────────────────────
 
-def create_track(  # pylint: disable=too-many-positional-arguments
+def create_track_with_name(  # pylint: disable=too-many-positional-arguments
     engine, name: str, track_format: str,
     track_type: str = "TT_Audio",
     timebase: str = "TTB_Samples",
     folder_name: str | None = None,
     batch_job_id: str | None = None, progress: int = 0,
-) -> str:
-    """Create a new track and return its track ID.
+    insertion_point_track_name: str | None = None,
+    insertion_point_position: str | None = None,
+) -> tuple[str, str]:
+    """Create a new track and return ``(track_id, created_track_name)``.
 
     When *folder_name* is given the track is inserted as the last child
-    of that folder.
+    of that folder.  Explicit insertion point arguments can override this
+    for order-sensitive workflows.
     """
     from ptsl import PTSL_pb2 as pt
     body: dict[str, Any] = {
@@ -359,35 +522,173 @@ def create_track(  # pylint: disable=too-many-positional-arguments
         "track_type": track_type,
         "track_timebase": timebase,
     }
-    if folder_name is not None:
+    if insertion_point_track_name is not None:
+        body["insertion_point_track_name"] = insertion_point_track_name
+        body["insertion_point_position"] = (
+            insertion_point_position or "TIPoint_Last"
+        )
+    elif folder_name is not None:
         body["insertion_point_track_name"] = folder_name
         body["insertion_point_position"] = "TIPoint_Last"
     resp = run_command(
         engine, pt.CommandId.CId_CreateNewTracks, body,
         batch_job_id=batch_job_id, progress=progress)
-    return extract_track_id(resp or {})
+    return extract_created_track(resp or {}, name)
+
+
+def create_track(  # pylint: disable=too-many-positional-arguments
+    engine, name: str, track_format: str,
+    track_type: str = "TT_Audio",
+    timebase: str = "TTB_Samples",
+    folder_name: str | None = None,
+    batch_job_id: str | None = None, progress: int = 0,
+    insertion_point_track_name: str | None = None,
+    insertion_point_position: str | None = None,
+) -> str:
+    """Create a new track and return its track ID.
+
+    When *folder_name* is given the track is inserted as the last child
+    of that folder.  Explicit insertion point arguments can override this
+    for order-sensitive workflows.
+    """
+    track_id, _ = create_track_with_name(
+        engine,
+        name,
+        track_format,
+        track_type=track_type,
+        timebase=timebase,
+        folder_name=folder_name,
+        batch_job_id=batch_job_id,
+        progress=progress,
+        insertion_point_track_name=insertion_point_track_name,
+        insertion_point_position=insertion_point_position,
+    )
+    return track_id
 
 
 def spot_clips(
     engine, clip_ids: list[str], track_id: str,
     batch_job_id: str | None = None, progress: int = 0,
+    start_sample: int = 0,
 ) -> None:
-    """Spot clips on a track at the session start (sample 0)."""
-    from ptsl import PTSL_pb2 as pt
+    """Spot clips on a track at *start_sample* (default sample 0)."""
     run_command(
-        engine, pt.CommandId.CId_SpotClipsByID,
+        engine, "CId_SpotClipsByID",
         {
             "src_clips": clip_ids,
             "dst_track_id": track_id,
             "dst_location_data": {
                 "location_type": "SLType_Start",
                 "location": {
-                    "location": "0",
+                    "location": str(int(start_sample)),
                     "time_type": "TLType_Samples",
                 },
             },
         },
         batch_job_id=batch_job_id, progress=progress)
+
+
+def create_audio_clips(
+    engine,
+    file_id: str | list[str] | tuple[str, ...],
+    regions: list[tuple[int, int]],
+    *,
+    base_name: str,
+    channels: int,
+    batch_job_id: str | None = None,
+    progress: int = 0,
+) -> list[list[str]]:
+    """Create non-destructive mono/stereo subclips via ``CId_CreateAudioClips`` (PT >= 2025.06)."""
+    if channels not in (1, 2):
+        raise ValueError(f"Unsupported channel count for CId_CreateAudioClips: {channels}")
+    file_ids = [file_id] if isinstance(file_id, str) else [str(f) for f in file_id if f]
+    if not file_ids:
+        raise ValueError("Missing destination file_id for CId_CreateAudioClips")
+    fmt = "SFormat_Stereo" if channels == 2 else "SFormat_Mono"
+    multi_mono = len(file_ids) == channels and channels > 1
+    clip_list = []
+    for idx, (start_smp, end_smp) in enumerate(regions, start=1):
+        clip_info = [
+            {
+                "file_id": file_ids[ch_i] if multi_mono else file_ids[0],
+                "src_start_point": {"position": int(start_smp), "time_type": "BTType_Samples"},
+                "src_end_point": {"position": int(end_smp), "time_type": "BTType_Samples"},
+                "src_channel": {"index": 0 if multi_mono else ch_i},
+            }
+            for ch_i in range(channels)
+        ]
+        clip_list.append({
+            "name": f"{base_name}-{idx:02d}",
+            "channel_format": fmt,
+            "clip_info": clip_info,
+        })
+    resp = run_command(
+        engine, "CId_CreateAudioClips", {"clip_list": clip_list},
+        batch_job_id=batch_job_id, progress=progress,
+    )
+    return [list(item.get("clip_ids") or ()) for item in (resp or {}).get("clip_list", ())]
+
+
+def clear_silent_gaps_fallback(
+    engine,
+    track_name: str,
+    regions: list[tuple[int, int]],
+    total_samples: int,
+    *,
+    batch_job_id: str | None = None,
+    progress: int = 0,
+) -> None:
+    """Fallback for Pro Tools < 2025.06: switch counter to Samples, select track, and Clear gaps."""
+    gaps: list[tuple[int, int]] = []
+    cursor = 0
+    for start_smp, end_smp in regions:
+        if start_smp > cursor:
+            gaps.append((cursor, start_smp))
+        cursor = max(cursor, end_smp)
+    if cursor < total_samples:
+        gaps.append((cursor, total_samples))
+    if not gaps:
+        return
+    prev_setting: str | None = None
+    prev_type: str | None = None
+    try:
+        cur_resp = run_command(engine, "CId_GetMainCounterFormat", {}, batch_job_id=batch_job_id, progress=progress)
+        prev_setting = (cur_resp or {}).get("current_setting")
+        prev_type = (cur_resp or {}).get("current_type")
+    except Exception:
+        prev_setting = None
+        prev_type = None
+    run_command(
+        engine, "CId_SetMainCounterFormat", {"time_scale": "Samples"},
+        batch_job_id=batch_job_id, progress=progress,
+    )
+    try:
+        run_command(
+            engine, "CId_SelectTracksByName",
+            {"track_names": [track_name], "selection_mode": "SM_Replace"},
+            batch_job_id=batch_job_id, progress=progress,
+        )
+        for gap_start, gap_end in gaps:
+            run_command(
+                engine, "CId_SetTimelineSelection",
+                {"in_time": str(int(gap_start)), "out_time": str(int(gap_end))},
+                batch_job_id=batch_job_id, progress=progress,
+            )
+            run_command(engine, "CId_Clear", {}, batch_job_id=batch_job_id, progress=progress)
+    finally:
+        restore_body: dict[str, Any] | None = None
+        if prev_setting and prev_setting not in ("Samples", "TOOptions_Samples"):
+            restore_body = {"time_scale": prev_setting}
+        elif prev_type and prev_type != "TLType_Samples":
+            restore_body = {"location_type": prev_type}
+        if restore_body is not None:
+            try:
+                run_command(
+                    engine, "CId_SetMainCounterFormat", restore_body,
+                    batch_job_id=batch_job_id, progress=progress,
+                )
+            except Exception:
+                pass
 
 
 def colorize_tracks(
@@ -425,7 +726,7 @@ def colorize_tracks(
 #        +12.0  →  +12 dB  (fader fully up)
 #          0.0  →    0 dB  (unity gain)
 #         -6.0  →   -6 dB
-#        -18.0  →  -18 dB  (SessionPrep sustained target)
+#        -18.0  →  -18 dB  (SessionPrep target RMS)
 #        -80.0  →  -80 dB  (near silence)
 #      The proto's -1.0/+1.0 range likely applies only to pan, mute,
 #      LFE, and plugin parameter controls — not volume.
@@ -472,7 +773,8 @@ def set_track_volume(
         batch_job_id: Optional batch job ID (from ``create_batch_job``).
         progress:     Batch job progress percentage (0–100).
 
-    Requires Pro Tools 2025.10+.
+    Introduced in Pro Tools 2025.10. The host must allow the private
+    volume automation command for this connection.
     """
     from ptsl import PTSL_pb2 as pt
     log.debug(f"set_track_volume: id={track_id}, value={volume_db}")
@@ -515,7 +817,8 @@ def set_track_volume_by_trackname(
         batch_job_id: Optional batch job ID (from ``create_batch_job``).
         progress:     Batch job progress percentage (0–100).
 
-    Requires Pro Tools 2025.10+.
+    Introduced in Pro Tools 2025.10. The host must allow the private
+    volume automation command for this connection.
     """
     from ptsl import PTSL_pb2 as pt
     log.debug(f"set_track_volume_by_trackname: name={track_name}, value={volume}")
@@ -617,7 +920,7 @@ def set_track_color(
     track_ids: list[str] | None = None,
     batch_job_id: str | None = None,
     progress: int = 0,
-) -> dict:
+) -> dict | None:
     """Set the color of one or more tracks by palette index.
 
     Either *track_names* or *track_ids* must be provided.
@@ -631,3 +934,171 @@ def set_track_color(
     return run_command(
         engine, "CId_SetTrackColor", body,
         batch_job_id=batch_job_id, progress=progress)
+
+
+def set_track_height(
+    engine,
+    height: str,
+    track_names: list[str] | None = None,
+    track_ids: list[str] | None = None,
+    batch_job_id: str | None = None,
+    progress: int = 0,
+) -> dict | None:
+    """Set the edit/mix window height for one or more tracks."""
+    body: dict[str, Any] = {"height": height}
+    if track_names:
+        body["track_names"] = track_names
+    if track_ids:
+        body["track_ids"] = track_ids
+    return run_command(
+        engine, "CId_SetTrackHeight", body,
+        batch_job_id=batch_job_id, progress=progress)
+
+
+def set_track_main_output_assignments(
+    engine,
+    signalpath_ids: list[str],
+    track_names: list[str] | None = None,
+    track_ids: list[str] | None = None,
+    batch_job_id: str | None = None,
+    progress: int = 0,
+) -> dict | None:
+    """Set one or more tracks' main output paths to signal path IDs."""
+    body: dict[str, Any] = {"signalpath_ids": signalpath_ids}
+    if track_names:
+        body["track_names"] = track_names
+    if track_ids:
+        body["track_ids"] = track_ids
+    return run_command(
+        engine, "CId_SetTrackMainOutputAssignments", body,
+        batch_job_id=batch_job_id, progress=progress)
+
+
+def get_track_main_output_assignments(
+    engine,
+    track_ids: list[str],
+    batch_job_id: str | None = None,
+    progress: int = 0,
+) -> list[str]:
+    """Return signal path IDs assigned to the track's main output.
+
+    ``CId_GetTrackMainOutputAssignments`` was added in PTSL 2026.04 and may
+    not be present in older py-ptsl generated enum wrappers.
+    """
+    resp = run_command(
+        engine, "CId_GetTrackMainOutputAssignments",
+        {"track_ids": track_ids},
+        batch_job_id=batch_job_id, progress=progress)
+    return list((resp or {}).get("signalpath_ids", []))
+
+
+def open_session(engine, session_path: str) -> None:
+    """Open an existing Pro Tools ``.ptx`` session via ``CId_OpenSession``."""
+    run_command(engine, "CId_OpenSession", {"session_path": os.path.abspath(session_path)})
+
+
+def delete_tracks(
+    engine,
+    *,
+    track_ids: list[str] | None = None,
+    track_names: list[str] | None = None,
+    keep_folder_members: bool = True,
+    keep_alternate_playlists: bool = False,
+    coalesce_automation: bool = False,
+    batch_job_id: str | None = None,
+    progress: int = 0,
+) -> int:
+    """Delete tracks via ``CId_DeleteTracks`` (PTSL 2025.10+) and return ``success_count``."""
+    body: dict[str, Any] = {
+        "delete_track_behavior_options": {
+            "keep_folder_members": keep_folder_members,
+            "keep_alternate_playlists": keep_alternate_playlists,
+            "coalesce_automation": coalesce_automation,
+        },
+    }
+    if track_ids:
+        body["track_ids"] = list(track_ids)
+    if track_names:
+        body["track_names"] = list(track_names)
+    if not body.get("track_ids") and not body.get("track_names"):
+        return 0
+    resp = run_command(
+        engine, "CId_DeleteTracks", body,
+        batch_job_id=batch_job_id, progress=progress,
+    )
+    return int((resp or {}).get("success_count", 0))
+
+
+_NON_OUTPUT_TRACK_TYPES = frozenset({
+    "TType_Vca", "Vca", "TT_Vca",
+    "TType_BasicFolder", "BasicFolder", "TT_BasicFolder",
+    "TType_Master", "Master", "TT_Master",
+    "TType_Tempo", "TType_Markers", "TType_Meter",
+    "TType_KeySignature", "TType_ChordSymbols",
+    "TType_Midi", "Midi", "TT_Midi",
+    "TType_Video", "Video", "TT_Video",
+})
+
+
+def _live_track_attr(track: Any, field: str, default: str = "") -> str:
+    if isinstance(track, dict):
+        return str(track.get(field, default) or default)
+    return str(getattr(track, field, default) or default)
+
+
+def calibrate_signalpath_base(
+    engine,
+    ptx: Any,
+    live_tracks: list[Any],
+) -> tuple[int, int, list[str]]:
+    """Calibrate ``live_signalpath_id == hex(base + ptx_0x2603_index)`` via consensus voting.
+
+    Returns ``(base_int, verified_track_count, warnings)``.
+    Raises ``RuntimeError`` if no routed tracks can be matched between PTSL and ``ptx``.
+    """
+    ptx_by_uuid = {t.uuid_braced.lower(): t for t in ptx.tracks if t.uuid_braced}
+    votes: dict[int, list[str]] = {}
+    for lt in live_tracks:
+        track_id = _live_track_attr(lt, "id")
+        track_name = _live_track_attr(lt, "name")
+        ptx_track = ptx_by_uuid.get(track_id.lower())
+        if (
+            ptx_track is None
+            or ptx_track.track_type in _NON_OUTPUT_TRACK_TYPES
+            or ptx_track.main_output is None
+            or ptx_track.main_output.ptsl_index is None
+        ):
+            continue
+        try:
+            sp_ids = get_track_main_output_assignments(engine, [track_id])
+        except Exception:
+            continue
+        if len(sp_ids) != 1 or not isinstance(sp_ids[0], str):
+            continue
+        try:
+            live_int = int(sp_ids[0], 16)
+        except (ValueError, TypeError):
+            continue
+        cand_base = live_int - ptx_track.main_output.ptsl_index
+        if cand_base < 0:
+            continue
+        votes.setdefault(cand_base, []).append(track_name)
+
+    if not votes:
+        raise RuntimeError(
+            "Could not calibrate PTSL signalpath base: no routed tracks matched between live PTSL and .ptx."
+        )
+    max_votes = max(len(tracks) for tracks in votes.values())
+    top_bases = [base for base, tracks in votes.items() if len(tracks) == max_votes]
+    if len(top_bases) > 1:
+        raise RuntimeError(
+            f"Ambiguous PTSL signalpath base calibration: tied consensus across {[hex(b) for b in top_bases]}."
+        )
+    best_base = top_bases[0]
+    agreed = votes[best_base]
+    warnings = [
+        f"{len(tracks)} track(s) ({tracks[:4]}) disagree with consensus base {hex(best_base)} (got {hex(base)})."
+        for base, tracks in votes.items()
+        if base != best_base
+    ]
+    return best_base, len(agreed), warnings

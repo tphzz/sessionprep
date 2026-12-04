@@ -2,286 +2,798 @@
 
 from __future__ import annotations
 
-import copy
+from collections.abc import Callable
 import json
+import logging
 import os
 import sys
 import time
 from typing import Any
 
-from PySide6.QtCore import Qt, Slot, QSize
-from PySide6.QtGui import (
-    QAction, QFont, QIcon, QKeySequence, QShortcut,
-)
+from PySide6.QtCore import QSize, QThread, QTimer, Qt, Slot
+from PySide6.QtGui import QAction, QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
-    QComboBox,
-    QFileDialog,
-    QHeaderView,
-    QLabel,
     QMainWindow,
     QMessageBox,
-    QProgressBar,
-    QSizePolicy,
-    QSplitter,
     QStackedWidget,
-    QTableWidget,
-    QTabWidget,
-    QToolBar,
-    QVBoxLayout,
     QStatusBar,
+    QTabWidget,
+    QVBoxLayout,
     QWidget,
 )
+from shiboken6 import isValid
 
-from sessionpreplib.config import (
-    default_config,
-    flatten_structured_config,
-)
+from sessionpreplib.config import ConfigChangeImpact, classify_structured_config_change
 from sessionpreplib.detectors import detector_help_map
 
-from .settings import (
-    load_config, save_config,
-    resolve_config_preset, build_defaults,
+from .analysis import (
+    AnalysisPrepareController,
+    SessionConfigController,
+    SessionPersistenceController,
 )
-from .theme import COLORS, apply_dark_theme
+from .batch import BatchQueueController
+from .daw import DawTransferController
+from .detail import PlaybackController, TrackDetailController
+from .detail.repair_preview import RepairPreview
+from .detail.report_style import wrap_report_html
 from .log import dbg
 from .prefs import PreferencesDialog
-from .detail import render_track_detail_html, PlaybackController, DetailMixin
-from .waveform import WaveformPanel, WaveformLoadWorker
-from .widgets import ProgressPanel
-from .analysis import (
-    AnalysisMixin,
-    AudioLoadWorker, BatchReanalyzeWorker, DawCheckWorker,
-    DawFetchWorker, DawTransferWorker, PrepareWorker,
-)
+from .progress import ProgressCoordinator
+from .settings import DEFAULT_SCALE_FACTOR, build_defaults, load_config, save_config
+from .state import WorkspaceState
+from .status_prompt import StatusBarPromptCoordinator
+from .theme import STYLESHEET, apply_dark_app_style
+from .topology import TopologyController
 from .tracks import (
-    TrackColumnsMixin, GroupsMixin,
-    _HelpBrowser, _DraggableTrackTable, _TAB_FILE, _TAB_GROUPS, _TAB_SESSION,
-    _PAGE_TABS,
-    _PHASE_ANALYSIS, _PHASE_SETUP,
+    GroupsController,
+    Phase2Page,
+    TrackTableController,
+    _PHASE_ANALYSIS,
+    _PHASE_SETUP,
+    _PHASE_TOPOLOGY,
+    _TAB_SESSION,
 )
-from .daw import DawMixin
-from .topology import TopologyMixin
-from .batch import BatchQueueDock, BatchManager
+from .window_geometry import (
+    FALLBACK_STARTUP_SIZE,
+    calculate_startup_geometry,
+    screen_for_startup,
+)
+
+log = logging.getLogger(__name__)
+
+MAIN_WINDOW_MIN_HEIGHT_HINT = 360
 
 
-class SessionPrepWindow(  # pylint: disable=too-many-ancestors
-    QMainWindow,
-    AnalysisMixin, TrackColumnsMixin,
-                        GroupsMixin, DawMixin, TopologyMixin, DetailMixin):
-    def __init__(self):
+def _size_text(size: QSize) -> str:
+    return f"{size.width()}x{size.height()}"
+
+
+def _rect_text(rect: Any) -> str:
+    return f"{rect.x()},{rect.y()} {rect.width()}x{rect.height()}"
+
+
+def _window_state_text(state: Any) -> str:
+    value = getattr(state, "value", None)
+    if value is None:
+        return str(state)
+    return f"{state} ({value})"
+
+
+class _CurrentPageTabWidget(QTabWidget):
+    """Tab widget whose minimum hints are based on the active page."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.currentChanged.connect(lambda _index: self.updateGeometry())
+
+    def minimumSizeHint(self) -> QSize:
+        hint = self._current_page_hint(super().minimumSizeHint(), minimum=True)
+        return QSize(hint.width(), min(hint.height(), MAIN_WINDOW_MIN_HEIGHT_HINT))
+
+    def sizeHint(self) -> QSize:
+        return self._current_page_hint(super().sizeHint(), minimum=False)
+
+    def _current_page_hint(self, base: QSize, *, minimum: bool) -> QSize:
+        current = self.currentWidget()
+        stack = self.findChild(QStackedWidget, "qt_tabwidget_stackedwidget")
+        if current is None or stack is None:
+            return base
+
+        stack_hint = stack.minimumSizeHint() if minimum else stack.sizeHint()
+        page_hint = current.minimumSizeHint() if minimum else current.sizeHint()
+        tab_hint = (
+            self.tabBar().minimumSizeHint()
+            if minimum
+            else self.tabBar().sizeHint()
+        )
+
+        chrome_w = max(0, base.width() - stack_hint.width())
+        chrome_h = max(0, base.height() - stack_hint.height())
+        return QSize(
+            max(page_hint.width(), tab_hint.width()) + chrome_w,
+            page_hint.height() + chrome_h,
+        )
+
+
+class SessionPrepWindow(QMainWindow):
+    """Thin top-level composition shell hosting WorkspaceState and phase controllers."""
+
+    def __init__(self) -> None:
         t_init = time.perf_counter()
         super().__init__()
         self.setWindowTitle("SessionPrep")
         self.setWindowIcon(_app_icon())
 
-        # Size and center on the primary screen, clamped to available space
-        screen = QApplication.primaryScreen()
-        if screen:
-            avail = screen.availableGeometry()
-            w = min(1600, avail.width() - 40)
-            h = min(950, avail.height() - 40)
-            self.resize(w, h)
-            self.move(
-                avail.x() + (avail.width() - w) // 2,
-                avail.y() + (avail.height() - h) // 2,
-            )
-        else:
-            self.resize(1600, 950)
+        t0 = time.perf_counter()
+        loaded_config = load_config()
+        dbg(f"load_config: {(time.perf_counter() - t0) * 1000:.1f} ms")
+        self._state = WorkspaceState(self, config=loaded_config)
+        self._state.recursive_scan = loaded_config.get("app", {}).get("recursive_scan", False)
 
-        self._session = None
-        self._summary = None
-        self._source_dir = None
-        self._topology_dir = None  # path to sp_01_tracklayout/ after Phase 1 Apply
-        self._topo_source_tracks = []  # original source tracks for Phase 1 input table
-        self._topo_topology = None  # Phase 1 topology (separate from session.topology)
-        self._worker = None
-        self._batch_worker: BatchReanalyzeWorker | None = None
-        self._batch_filenames: set[str] = set()
-        self._wf_worker: WaveformLoadWorker | None = None
-        self._audio_load_worker: AudioLoadWorker | None = None
-        self._current_track = None
-        self._session_groups: list[dict] = []
-        self._prev_group_assignments: dict[str, str | None] = {}
-        self._active_session_preset: str = "Default"
-        self._recursive_scan: bool = False
-        self._session_config: dict[str, Any] | None = None
-        self._session_widgets: dict[str, list[tuple[str, QWidget]]] = {}
-        self._pt_utils_window = None  # singleton Pro Tools Utils window
+        self._pt_utils_window: Any = None
+        self._log_viewer_window: Any = None
+        self._report_screen_connection: Any = None
+        self._close_after_daw = False
 
         t0 = time.perf_counter()
         self._detector_help = detector_help_map()
         dbg(f"detector_help_map: {(time.perf_counter() - t0) * 1000:.1f} ms")
 
-        self._daw_check_worker: DawCheckWorker | None = None
-        self._pending_after_check = None
-        self._daw_fetch_worker: DawFetchWorker | None = None
-        self._daw_transfer_worker: DawTransferWorker | None = None
-        self._prepare_worker: PrepareWorker | None = None
-
-        self._batch_manager = BatchManager(self)
-        self._batch_manager.finished.connect(self._on_batch_finished)
-        self._batch_manager.item_finished.connect(self._on_batch_item_finished)
-
-        # Load persistent GUI configuration (four-section structure)
-        t0 = time.perf_counter()
-        self._config = load_config()
-        dbg(f"load_config: {(time.perf_counter() - t0) * 1000:.1f} ms")
-        self._active_config_preset_name: str = self._config.get(
-            "app", {}).get("active_config_preset", "Default")
-        self._recursive_scan = self._config.get(
-            "app", {}).get("recursive_scan", False)
-
-        # Instantiate and configure DAW processors
-        t0 = time.perf_counter()
-        self._daw_processors: list = []
-        self._active_daw_processor = None
-        self._configure_daw_processors()
-        dbg(f"daw_processors: {(time.perf_counter() - t0) * 1000:.1f} ms")
-
-        # Playback controller
         t0 = time.perf_counter()
         self._playback = PlaybackController(self)
-        self._playback.cursor_updated.connect(self._on_cursor_updated)
-        self._playback.playback_finished.connect(self._on_playback_finished)
-        self._playback.error.connect(self._on_playback_error)
-        dbg(f"PlaybackController (sounddevice): "
-            f"{(time.perf_counter() - t0) * 1000:.1f} ms")
+        dbg(f"PlaybackController (sounddevice): {(time.perf_counter() - t0) * 1000:.1f} ms")
+
+        t0 = time.perf_counter()
+        apply_dark_app_style()
+        dbg(f"apply_dark_app_style: {(time.perf_counter() - t0) * 1000:.1f} ms")
 
         t0 = time.perf_counter()
         self._init_ui()
         dbg(f"_init_ui: {(time.perf_counter() - t0) * 1000:.1f} ms")
 
-        self._batch_dock = BatchQueueDock(self)
-        self._batch_dock.load_requested.connect(self._on_load_batch_item)
-        self._batch_dock.run_batch_requested.connect(self._batch_manager.start_batch)
-        self._batch_dock.run_single_requested.connect(self._batch_manager.start_single)
-        self._batch_dock.open_project_requested.connect(self._on_open_batch_project_folder)
-        self.addDockWidget(Qt.RightDockWidgetArea, self._batch_dock)
-        self._batch_dock.hide()  # hidden by default
-
-        self._batch_manager.started.connect(self._on_batch_started)
-        self._batch_manager.batch_progress_value.connect(self._batch_dock.update_progress)
-        self._batch_manager.batch_progress_message.connect(self._status_bar.showMessage)
-
         t0 = time.perf_counter()
-        apply_dark_theme(self)
-        dbg(f"apply_dark_theme: {(time.perf_counter() - t0) * 1000:.1f} ms")
+        self.setStyleSheet(STYLESHEET)
+        dbg(f"setStyleSheet: {(time.perf_counter() - t0) * 1000:.1f} ms")
 
-        # Spacebar toggles play/stop
-        self._space_shortcut = QShortcut(QKeySequence(Qt.Key_Space), self)
-        self._space_shortcut.activated.connect(self._on_toggle_play)
+        self._apply_initial_window_geometry()
+        self._space_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Space), self)
+        self._space_shortcut.activated.connect(self._detail_ctrl.toggle_play)
 
-        dbg(f"SessionPrepWindow.__init__ total: "
-            f"{(time.perf_counter() - t_init) * 1000:.1f} ms")
+        dbg(f"SessionPrepWindow.__init__ total: {(time.perf_counter() - t_init) * 1000:.1f} ms")
 
-    # ── Config helpers ───────────────────────────────────────────────────
+    # ── Public controller, page & state accessors ────────────────────────
 
-    def _flat_config(self) -> dict[str, Any]:
-        """Return a flat config dict from the active config preset.
+    @property
+    def state(self) -> WorkspaceState:
+        """Shared cross-phase desktop workspace state."""
+        return self._state
 
-        If a session config exists (user edited session Config tab), the
-        current widget values take precedence over the global config preset.
-        """
-        if self._session_config is not None:
-            # Read live widget values so edits take effect immediately
-            structured = self._read_session_config()
-            flat = dict(default_config())
-            flat.update(flatten_structured_config(structured))
-            return flat
-        preset = resolve_config_preset(
-            self._config, self._active_config_preset_name)
-        flat = dict(default_config())
-        flat.update(flatten_structured_config(preset))
-        return flat
+    @property
+    def progress_coordinator(self) -> ProgressCoordinator:
+        """Per-phase global progress bar coordinator."""
+        return self._progress
 
-    def _active_preset(self) -> dict[str, Any]:
-        """Return the active config preset's structured dict."""
-        return resolve_config_preset(
-            self._config, self._active_config_preset_name)
+    @property
+    def status_prompt(self) -> StatusBarPromptCoordinator:
+        """Status bar inline prompt coordinator."""
+        return self._status_prompt
 
-    # ── UI setup ──────────────────────────────────────────────────────────
+    @property
+    def phase2_page(self) -> Phase2Page:
+        """Phase 2 (Analysis & Preparation) page container."""
+        return self._phase2_page
 
-    def _init_ui(self):
+    @property
+    def batch_controller(self) -> BatchQueueController:
+        """Batch queue dock, manager, and persistence controller."""
+        return self._batch_ctrl
+
+    @property
+    def topology_controller(self) -> TopologyController:
+        """Phase 1 (Track Layout) controller."""
+        return self._topology_ctrl
+
+    @property
+    def daw_controller(self) -> DawTransferController:
+        """Phase 3 (DAW Transfer) controller."""
+        return self._daw_ctrl
+
+    @property
+    def detail_controller(self) -> TrackDetailController:
+        """Phase 2 (File detail, waveform & playback) controller."""
+        return self._detail_ctrl
+
+    @property
+    def track_table_controller(self) -> TrackTableController:
+        """Phase 2 & Phase 3 track table controller."""
+        return self._table_ctrl
+
+    @property
+    def groups_controller(self) -> GroupsController:
+        """Phase 2 Groups controller."""
+        return self._groups_ctrl
+
+    @property
+    def config_controller(self) -> SessionConfigController:
+        """Phase 2 Session Config controller."""
+        return self._config_ctrl
+
+    @property
+    def analysis_controller(self) -> AnalysisPrepareController:
+        """Phase 1/2 analysis, repair-planning, and Prepare controller."""
+        return self._analysis_ctrl
+
+    @property
+    def persistence_controller(self) -> SessionPersistenceController:
+        """Folder open, .spsession save/load, workspace clear, and peak cache controller."""
+        return self._persistence_ctrl
+
+    @property
+    def repair_preview(self) -> RepairPreview:
+        """File-tab repair audition preview coordinator."""
+        return self._repair_preview
+
+    # ── Startup geometry ─────────────────────────────────────────────────
+
+    def _apply_initial_window_geometry(self) -> None:
+        """Size and center the main window on the most relevant screen."""
+        screen = screen_for_startup()
+        if screen is None:
+            self.resize(FALLBACK_STARTUP_SIZE)
+            log.debug(
+                "Startup geometry: no screen detected; fallback_size=%s actual=%s",
+                _size_text(FALLBACK_STARTUP_SIZE),
+                _rect_text(self.geometry()),
+            )
+            return
+
+        available = screen.availableGeometry()
+        full = screen.geometry()
+        minimum_hint = self.minimumSizeHint()
+        minimum_size = self.minimumSize()
+        geometry = calculate_startup_geometry(available, minimum_hint)
+        log.debug(
+            "Startup geometry request: screen=%r dpr=%.2f full=%s available=%s "
+            "minimum_hint=%s minimum_size=%s requested=%s",
+            screen.name(),
+            screen.devicePixelRatio(),
+            _rect_text(full),
+            _rect_text(available),
+            _size_text(minimum_hint),
+            _size_text(minimum_size),
+            _rect_text(geometry),
+        )
+        self.setGeometry(geometry)
+        log.debug(
+            "Startup geometry applied before show: requested=%s actual=%s frame=%s",
+            _rect_text(geometry),
+            _rect_text(self.geometry()),
+            _rect_text(self.frameGeometry()),
+        )
+        self._log_startup_size_hints()
+
+    def _log_startup_size_hints(self) -> None:
+        """Log the largest propagated size hints for startup diagnosis."""
+        if not log.isEnabledFor(logging.DEBUG):
+            return
+        phase_info = (
+            f" phase_current={self._phase_tabs.currentIndex()}"
+            f" phase_min_hint={_size_text(self._phase_tabs.minimumSizeHint())}"
+            f" phase_size_hint={_size_text(self._phase_tabs.sizeHint())}"
+        )
+        central = self.centralWidget()
+        log.debug(
+            "Startup geometry hints: window_min_hint=%s window_size_hint=%s "
+            "central_min_hint=%s central_size_hint=%s%s",
+            _size_text(self.minimumSizeHint()),
+            _size_text(self.sizeHint()),
+            _size_text(central.minimumSizeHint()) if central else "none",
+            _size_text(central.sizeHint()) if central else "none",
+            phase_info,
+        )
+        for index in range(self._phase_tabs.count()):
+            page = self._phase_tabs.widget(index)
+            if page is None:
+                continue
+            log.debug(
+                "Startup geometry phase tab: index=%d title=%r visible=%s "
+                "min_hint=%s size_hint=%s min_size=%s",
+                index,
+                self._phase_tabs.tabText(index),
+                page.isVisibleTo(self),
+                _size_text(page.minimumSizeHint()),
+                _size_text(page.sizeHint()),
+                _size_text(page.minimumSize()),
+            )
+        self._log_large_hint_contributors()
+
+    def _log_large_hint_contributors(self) -> None:
+        contributors = []
+        for widget in self.findChildren(QWidget):
+            hint = widget.minimumSizeHint()
+            size_hint = widget.sizeHint()
+            if hint.height() <= 120 and size_hint.height() <= 180:
+                continue
+            contributors.append((
+                max(hint.height(), size_hint.height()),
+                type(widget).__name__,
+                widget.objectName() or "-",
+                _size_text(hint),
+                _size_text(size_hint),
+                _size_text(widget.minimumSize()),
+                widget.isVisibleTo(self),
+            ))
+        contributors.sort(reverse=True)
+        for _, cls_name, object_name, hint_str, size_hint_str, min_size_str, visible in contributors[:12]:
+            log.debug(
+                "Startup geometry hint contributor: class=%s object=%s "
+                "visible=%s min_hint=%s size_hint=%s min_size=%s",
+                cls_name,
+                object_name,
+                visible,
+                hint_str,
+                size_hint_str,
+                min_size_str,
+            )
+
+    # ── MainWindowShell protocol methods ─────────────────────────────────
+
+    def show_status(self, message: str) -> None:
+        self._status_prompt.show_status(message)
+
+    def show_status_prompt(
+        self,
+        prefix: str,
+        highlight: str,
+        suffix: str,
+        *,
+        tooltip: str,
+        on_accept: Callable[[], None],
+        on_cancel: Callable[[], None] | None = None,
+        accept_label: str = "Overwrite",
+        cancel_label: str = "Cancel",
+        accept_description: str = "",
+        cancel_description: str = "",
+        return_focus_widget: QWidget | None = None,
+    ) -> None:
+        self._status_prompt.show_prompt(
+            prefix,
+            highlight,
+            suffix,
+            tooltip=tooltip,
+            on_accept=on_accept,
+            on_cancel=on_cancel,
+            accept_label=accept_label,
+            cancel_label=cancel_label,
+            accept_description=accept_description,
+            cancel_description=cancel_description,
+            return_focus_widget=return_focus_widget,
+        )
+
+    def dismiss_status_prompt(
+        self, *, status_message: str | None = None, restore_focus: bool = False
+    ) -> None:
+        self._status_prompt.dismiss(
+            status_message=status_message,
+            restore_focus=restore_focus,
+        )
+
+    def progress_start(self, text: str, *, owner: Any = None) -> None:
+        self._progress.start(text, owner=owner)
+
+    def progress_message(self, text: str) -> None:
+        self._progress.message(text)
+
+    def progress_value(self, current: int, total: int) -> None:
+        self._progress.value(current, total)
+
+    def progress_finish(self, text: str) -> None:
+        self._progress.finish(text)
+
+    def progress_fail(self, text: str) -> None:
+        self._progress.fail(text)
+
+    def clear_progress(self) -> None:
+        self._progress.clear()
+
+    def set_phase_enabled(self, phase_index: int, enabled: bool) -> None:
+        self._phase_tabs.setTabEnabled(phase_index, enabled)
+
+    def switch_to_phase(self, phase_index: int) -> None:
+        self._phase_tabs.setCurrentIndex(phase_index)
+
+    def current_phase(self) -> int:
+        return self._phase_tabs.currentIndex()
+
+    def is_phase_enabled(self, phase_index: int) -> bool:
+        return self._phase_tabs.isTabEnabled(phase_index)
+
+    def register_phase_progress_layout(self, phase_index: int, layout: QVBoxLayout) -> None:
+        self._progress.register_phase_layout(phase_index, layout)
+
+    def dialog_parent(self) -> QWidget:
+        return self
+
+    def is_batch_mode(self) -> bool:
+        return bool(getattr(self, "_batch_ctrl", None) and self._batch_ctrl.is_batch_mode)
+
+    def is_closing_after_daw(self) -> bool:
+        return bool(self._close_after_daw)
+
+    def resume_close_after_daw(self) -> None:
+        self._resume_close_after_daw()
+
+    def set_window_title(self, title: str) -> None:
+        self.setWindowTitle(title)
+
+    # ── UI setup & controller composition ────────────────────────────────
+
+    def _init_ui(self) -> None:
+        self._init_status_bar()
         self._init_menus()
 
-        # ── Top-level phase tabs ──────────────────────────────────────────
-        self._phase_tabs = QTabWidget()
+        self._phase_tabs = _CurrentPageTabWidget()
         self._phase_tabs.setObjectName("phaseTabs")
         self._phase_tabs.setDocumentMode(True)
+        self._progress = ProgressCoordinator(self._phase_tabs.currentIndex, parent=self)
 
-        # Tab 0 — Phase 1: Track Layout (landing page)
-        self._phase_tabs.addTab(
-            self._build_topology_page(),
-            "Phase 1: Track Layout")
+        self._create_controllers()
+        self._wire_controllers()
 
-        # Tab 1 — Phase 2: Analysis & Preparation
-        analysis_page = QWidget()
-        analysis_layout = QVBoxLayout(analysis_page)
-        analysis_layout.setContentsMargins(0, 0, 0, 0)
-        analysis_layout.setSpacing(0)
-        self._init_analysis_toolbar()
-        analysis_layout.addWidget(self._analysis_toolbar)
-        self._main_splitter = QSplitter(Qt.Horizontal)
-        self._main_splitter.addWidget(self._build_left_panel())
-        self._main_splitter.addWidget(self._build_right_panel())
-        self._main_splitter.setStretchFactor(0, 3)
-        self._main_splitter.setStretchFactor(1, 2)
-        self._main_splitter.setSizes([620, 480])
-        analysis_layout.addWidget(self._main_splitter, 1)
-        self._phase_tabs.addTab(
-            analysis_page, "Phase 2: Analysis && Preparation")
+        self._phase_tabs.addTab(self._topology_ctrl.page, "Phase 1: Track Layout")
+        self._phase_tabs.addTab(self._phase2_page, "Phase 2: Analysis && Preparation")
         self._phase_tabs.setTabEnabled(_PHASE_ANALYSIS, False)
-
-        # Tab 2 — Phase 3: DAW Transfer
-        self._phase_tabs.addTab(
-            self._build_setup_page(), "Phase 3: DAW Transfer")
+        self._phase_tabs.addTab(self._daw_ctrl.page, "Phase 3: DAW Transfer")
         self._phase_tabs.setTabEnabled(_PHASE_SETUP, False)
+        self._active_phase: int = self._phase_tabs.currentIndex()
         self._phase_tabs.currentChanged.connect(self._on_phase_tab_changed)
+        self._topology_ctrl.set_phase_active(self._active_phase == _PHASE_TOPOLOGY)
+        self._detail_ctrl.set_phase_active(self._active_phase == _PHASE_ANALYSIS)
+        self._daw_ctrl.strip_ctrl.set_phase_active(self._active_phase == _PHASE_SETUP)
+        invert_scroll = self._state.config.get("app", {}).get("invert_scroll", "default")
+        self._topology_ctrl.page.wf_panel.waveform.set_invert_scroll(invert_scroll)
+        self._daw_ctrl.page.wf_panel.waveform.set_invert_scroll(invert_scroll)
 
         self.setCentralWidget(self._phase_tabs)
+        self.show_status("Open a directory containing .wav / .aif files to begin.")
 
-        self._status_bar = QStatusBar()
-        self._status_bar.setStyleSheet(
-            "QStatusBar { background-color: #1e1e1e; border-top: 1px solid #444; }"
-            "QStatusBar::item { border: none; }")
+    def _init_status_bar(self) -> None:
+        self._status_bar = QStatusBar(self)
+        self._status_prompt = StatusBarPromptCoordinator(self._status_bar)
         self.setStatusBar(self._status_bar)
-        self._status_bar.showMessage("Open a directory containing .wav / .aif files to begin.")
 
-    def _init_menus(self):
+    def _create_controllers(self) -> None:
+        self._create_phase_controllers()
+        self._create_lifecycle_controllers()
+
+    def _create_phase_controllers(self) -> None:
+        self._topology_ctrl = TopologyController(self._state, self, self._playback, parent=self)
+
+        invert_scroll = self._state.config.get("app", {}).get("invert_scroll", "default")
+        self._phase2_page = Phase2Page(self._detector_help, invert_scroll=invert_scroll, parent=self)
+        self.register_phase_progress_layout(_PHASE_ANALYSIS, self._phase2_page.main_layout)
+
+        self._groups_ctrl = GroupsController(
+            self._state,
+            self,
+            track_table=self._phase2_page.track_table,
+            detail_tabs=self._phase2_page.detail_tabs,
+            on_find_table_row=lambda fn: self._table_ctrl.find_table_row(fn),
+            parent=self,
+        )
+        self._phase2_page.add_groups_tab(self._groups_ctrl.page)
+
+        self._config_ctrl = SessionConfigController(
+            self._state,
+            self,
+            detail_tabs=self._phase2_page.detail_tabs,
+            on_is_repair_pending_or_running=lambda: self._analysis_ctrl.is_repair_pending_or_running(),
+            parent=self,
+        )
+        self._phase2_page.add_config_tab(self._config_ctrl.page)
+
+        self._repair_preview = RepairPreview(
+            self._state,
+            self._phase2_page.wf_panel,
+            self._phase2_page.file_report,
+            self._playback,
+            get_detail_ctrl=lambda: self._detail_ctrl,
+            is_track_repair_pending=self._is_track_repair_pending,
+            parent=self,
+        )
+        self._detail_ctrl = TrackDetailController(
+            self._state,
+            self,
+            summary_view=self._phase2_page.summary_view,
+            file_report=self._phase2_page.file_report,
+            file_review=self._phase2_page.file_review,
+            repair_editor=self._phase2_page.repair_editor,
+            detail_tabs=self._phase2_page.detail_tabs,
+            track_table=self._phase2_page.track_table,
+            wf_panel=self._phase2_page.wf_panel,
+            playback=self._playback,
+            repair_preview=self._repair_preview,
+            topology_ctrl=self._topology_ctrl,
+            on_find_table_row=lambda fn: self._table_ctrl.find_table_row(fn),
+            on_phase3_toggle_play=lambda: self._daw_ctrl.strip_ctrl.toggle_play(),
+            parent=self,
+        )
+
+    def _create_lifecycle_controllers(self) -> None:
+        self._batch_ctrl = BatchQueueController(
+            self._state,
+            self,
+            self,
+            on_restore_session=lambda data: self._persistence_ctrl.restore_session_state(data),
+            parent=self,
+        )
+        self._daw_ctrl = DawTransferController(
+            self._state,
+            self,
+            on_capture_session_state=lambda: self._persistence_ctrl.capture_session_state(),
+            on_enqueue_batch_item=self._batch_ctrl.enqueue_item,
+            on_is_prepare_running=lambda: (
+                getattr(self, "_analysis_ctrl", None) is not None
+                and self._analysis_ctrl.is_prepare_running()
+            ),
+            playback=self._playback,
+            parent=self,
+        )
+        self._table_ctrl = TrackTableController(
+            self._state,
+            self,
+            track_table=self._phase2_page.track_table,
+            setup_table=self._daw_ctrl.page.setup_table,
+            main_splitter=self._phase2_page.main_splitter,
+            right_stack=self._phase2_page.right_stack,
+            detail_tabs=self._phase2_page.detail_tabs,
+            on_create_group_combo=self._groups_ctrl.create_group_combo,
+            on_is_analysis_running=lambda: self._analysis_ctrl.is_analysis_running(),
+            on_is_repair_running=lambda: self._analysis_ctrl.is_repair_running(),
+            on_get_dawproject_topology=lambda: self._daw_ctrl.signal_flow_ctrl.current_topology,
+            parent=self,
+        )
+        self._analysis_ctrl = AnalysisPrepareController(
+            self._state,
+            self,
+            phase2_page=self._phase2_page,
+            topology_ctrl=self._topology_ctrl,
+            detail_ctrl=self._detail_ctrl,
+            table_ctrl=self._table_ctrl,
+            groups_ctrl=self._groups_ctrl,
+            config_ctrl=self._config_ctrl,
+            repair_preview=self._repair_preview,
+            get_project_name=lambda: self._daw_ctrl.page.project_name_edit.text().strip(),
+            parent=self,
+        )
+        self._persistence_ctrl = SessionPersistenceController(
+            self._state,
+            self,
+            phase2_page=self._phase2_page,
+            topology_ctrl=self._topology_ctrl,
+            daw_ctrl=self._daw_ctrl,
+            detail_ctrl=self._detail_ctrl,
+            table_ctrl=self._table_ctrl,
+            groups_ctrl=self._groups_ctrl,
+            config_ctrl=self._config_ctrl,
+            save_session_action=self._save_session_action,
+            on_progress_owner=lambda: self._progress.owner,
+            on_is_save_blocked=self._analysis_ctrl.is_save_blocked,
+            parent=self,
+        )
+
+    def _wire_controllers(self) -> None:
+        self._wire_menus_and_playback()
+        self._wire_phase1_and_phase2_pages()
+        self._wire_controller_signals()
+
+    def _wire_menus_and_playback(self) -> None:
+        self._open_action.triggered.connect(self._persistence_ctrl.open_directory_dialog)
+        self._load_session_action.triggered.connect(self._persistence_ctrl.load_session_dialog)
+        self._load_batch_action.triggered.connect(self._batch_ctrl.load_queue)
+        self._save_session_action.triggered.connect(self._persistence_ctrl.save_session_dialog)
+        self._save_batch_action.triggered.connect(self._batch_ctrl.save_queue)
+        self._batch_ctrl.bind_batch_mode_action(self._batch_mode_action)
+
+        self._playback.cursor_updated.connect(self._detail_ctrl.on_cursor_updated)
+        self._playback.playback_finished.connect(self._detail_ctrl.on_playback_finished)
+        self._playback.error.connect(self._detail_ctrl.on_playback_error)
+        self._state.config_changed.connect(self._update_tools_menu)
+
+    def _wire_phase1_and_phase2_pages(self) -> None:
+        self._topology_ctrl.open_folder_requested.connect(self._persistence_ctrl.open_directory_dialog)
+        self._topology_ctrl.reanalyze_requested.connect(self._persistence_ctrl.reanalyze_topology)
+        self._topology_ctrl.topology_edited.connect(self._analysis_ctrl.mark_prepare_stale)
+        self._topology_ctrl.layout_applied.connect(lambda _out_dir: self._analysis_ctrl.analyze())
+        self._topology_ctrl.peak_prioritize_requested.connect(self._persistence_ctrl.prioritize_peak)
+
+        p2 = self._phase2_page
+        p2.analyze_action.triggered.connect(self._analysis_ctrl.analyze)
+        p2.auto_group_action.triggered.connect(self._groups_ctrl.auto_group)
+        p2.prepare_action.triggered.connect(self._analysis_ctrl.prepare)
+        p2.track_table.cellClicked.connect(self._table_ctrl.on_row_clicked)
+        p2.track_table.currentCellChanged.connect(self._table_ctrl.on_current_cell_changed)
+        p2.summary_view.reviewRequested.connect(self._detail_ctrl.review_summary_file)
+        p2.file_report.reviewRequested.connect(self._detail_ctrl.review_summary_file)
+        p2.file_report.repairRequested.connect(
+            lambda key: self._detail_ctrl.open_track_repairs(self._state.current_track, key)
+        )
+        p2.file_report.visualizeRequested.connect(self._detail_ctrl.visualize_detector)
+        p2.file_report.peakJumpRequested.connect(self._detail_ctrl.jump_to_peak)
+        p2.file_report.sourceLocationsRequested.connect(self._detail_ctrl.show_source_locations)
+        p2.file_report.verificationRetryRequested.connect(self._detail_ctrl.retry_detector_verification)
+        p2.file_report.reportChanged.connect(self._detail_ctrl.on_file_report_context_changed)
+        p2.repair_editor.choiceChanged.connect(self._analysis_ctrl.set_track_repair_choice)
+        p2.repair_editor.adjustGainRequested.connect(self._analysis_ctrl.adjust_failed_output_gain)
+        p2.file_review.processingFocusRequested.connect(self._detail_ctrl.focus_processing_menu)
+
+        wf = p2.wf_panel
+        wf.play_clicked.connect(self._detail_ctrl.play)
+        wf.stop_clicked.connect(self._detail_ctrl.stop)
+        wf.position_clicked.connect(self._detail_ctrl.on_waveform_seek)
+        wf.display_mode_changed.connect(self._detail_ctrl.on_display_mode_changed)
+        wf.fft_group.triggered.connect(self._detail_ctrl.on_spec_fft_changed)
+        wf.win_group.triggered.connect(self._detail_ctrl.on_spec_window_changed)
+        wf.cmap_group.triggered.connect(self._detail_ctrl.on_spec_cmap_changed)
+        wf.floor_group.triggered.connect(self._detail_ctrl.on_spec_floor_changed)
+        wf.ceil_group.triggered.connect(self._detail_ctrl.on_spec_ceil_changed)
+
+    def _wire_controller_signals(self) -> None:
+        self._wire_table_and_group_signals()
+        self._wire_config_and_detail_signals()
+        self._wire_lifecycle_and_daw_signals()
+
+    def _wire_table_and_group_signals(self) -> None:
+        self._table_ctrl.track_selected.connect(self._detail_ctrl.show_track_detail)
+        self._table_ctrl.file_report_refresh_requested.connect(self._detail_ctrl.refresh_file_report)
+        self._table_ctrl.waveform_issues_refresh_requested.connect(self._detail_ctrl.refresh_waveform_issues)
+        self._table_ctrl.track_repairs_requested.connect(
+            lambda track: self._detail_ctrl.open_track_repairs(track)
+        )
+        self._table_ctrl.linked_group_levels_requested.connect(self._groups_ctrl.apply_linked_group_levels)
+        self._table_ctrl.setup_column_modes_requested.connect(self._daw_ctrl.page.apply_table_column_modes)
+        self._table_ctrl.setup_splitter_fit_requested.connect(self._daw_ctrl.page.schedule_splitter_fit)
+        self._table_ctrl.setup_table_populating_changed.connect(self._daw_ctrl.set_setup_table_populating)
+        self._table_ctrl.setup_table_populated.connect(self._daw_ctrl.strip_ctrl.refresh_setup_table_cells)
+        self._table_ctrl.prepare_stale_requested.connect(self._analysis_ctrl.mark_prepare_stale)
+        self._table_ctrl.prepare_stale_requested.connect(self._daw_ctrl.mark_signal_flow_stale)
+        self._table_ctrl.repair_plan_requested.connect(
+            lambda tracks, anchors: self._analysis_ctrl.queue_repair_plan(tracks, refresh_anchors=anchors)
+        )
+        self._table_ctrl.analyze_enabled_requested.connect(self._phase2_page.analyze_action.setEnabled)
+
+        self._groups_ctrl.setup_table_refresh_requested.connect(self._table_ctrl.populate_setup_table)
+        self._groups_ctrl.file_tab_refresh_requested.connect(self._table_ctrl.refresh_file_tab)
+        self._groups_ctrl.mode_cells_refresh_requested.connect(self._table_ctrl.refresh_mode_column)
+        self._groups_ctrl.prepare_stale_requested.connect(self._analysis_ctrl.mark_prepare_stale)
+        self._groups_ctrl.prepare_stale_requested.connect(self._daw_ctrl.mark_signal_flow_stale)
+        self._groups_ctrl.detail_tab_dirty_changed.connect(self._config_ctrl.set_detail_tab_dirty)
+        self._groups_ctrl.auto_fit_requested.connect(self._table_ctrl.auto_fit_track_table)
+
+    def _wire_config_and_detail_signals(self) -> None:
+        self._config_ctrl.daw_refresh_requested.connect(self._refresh_daw_processors_from_config)
+        self._config_ctrl.prepare_stale_requested.connect(self._analysis_ctrl.mark_prepare_stale)
+        self._config_ctrl.prepare_stale_requested.connect(self._daw_ctrl.mark_signal_flow_stale)
+        self._config_ctrl.config_impact_applied.connect(lambda _imp: self._daw_ctrl.mark_signal_flow_stale())
+        self._config_ctrl.repair_plan_requested.connect(self._analysis_ctrl.queue_repair_plan)
+        self._config_ctrl.reanalyze_phase1_requested.connect(self._persistence_ctrl.reanalyze_topology)
+        self._config_ctrl.reanalyze_phase2_requested.connect(self._analysis_ctrl.analyze)
+        self._config_ctrl.groups_dirty_refresh_requested.connect(self._groups_ctrl.refresh_dirty_indicators)
+        self._config_ctrl.processing_column_refresh_requested.connect(self._table_ctrl.refresh_processing_column)
+        self._config_ctrl.analysis_column_refresh_requested.connect(self._table_ctrl.refresh_analysis_column)
+        self._config_ctrl.summary_render_requested.connect(self._detail_ctrl.render_summary)
+        self._config_ctrl.file_report_refresh_requested.connect(self._detail_ctrl.refresh_file_report)
+        self._config_ctrl.waveform_issues_refresh_requested.connect(self._detail_ctrl.refresh_waveform_issues)
+        self._config_ctrl.waveform_colormap_changed.connect(self._phase2_page.wf_panel.waveform.set_colormap)
+
+        self._detail_ctrl.repair_plan_requested.connect(
+            lambda tracks, reval: self._analysis_ctrl.queue_repair_plan(tracks, revalidate_source=reval)
+        )
+        self._detail_ctrl.peak_prioritize_requested.connect(self._persistence_ctrl.prioritize_peak)
+        self._repair_preview.revalidate_repair_requested.connect(
+            lambda track: self._analysis_ctrl.queue_repair_plan([track], revalidate_source=True)
+        )
+        self._repair_preview.invalid_source_detected.connect(self._on_repair_preview_invalid_source)
+
+    def _wire_lifecycle_and_daw_signals(self) -> None:
+        self._daw_ctrl.setup_table_refresh_requested.connect(self._table_ctrl.populate_setup_table)
+        self._daw_ctrl.clear_workspace_requested.connect(self._persistence_ctrl.clear_workspace)
+        self._daw_ctrl.edit_daw_config_requested.connect(self._open_daw_session_config)
+        self._daw_ctrl.open_log_viewer_requested.connect(self._on_open_log_viewer)
+        self._daw_ctrl.session_config_overrides_changed.connect(
+            lambda: self._config_ctrl.load_session_widgets(self._state.effective_session_config())
+        )
+        self._daw_ctrl.page.wf_toggle.toggled.connect(
+            lambda expanded: (
+                self._space_shortcut.setEnabled(bool(expanded))
+                if hasattr(self, "_space_shortcut") and self._active_phase == _PHASE_SETUP
+                else None
+            )
+        )
+        self._batch_ctrl.batch_mode_changed.connect(lambda _c: self._daw_ctrl.update_lifecycle_buttons())
+        self._batch_ctrl.batch_mode_changed.connect(
+            lambda _c: self._topology_ctrl.dismiss_overwrite_prompt()
+        )
+        self._batch_ctrl.clear_workspace_requested.connect(self._persistence_ctrl.clear_workspace)
+        self._batch_ctrl.close_ready.connect(self.close)
+
+        self._persistence_ctrl.workspace_clearing.connect(self._detail_ctrl.stop)
+        self._persistence_ctrl.workspace_clearing.connect(self._topology_ctrl.clear_workspace)
+        self._persistence_ctrl.workspace_clearing.connect(self._analysis_ctrl.cancel_all_workers)
+        self._persistence_ctrl.workspace_cleared.connect(lambda _k: self._daw_ctrl.clear_workspace())
+        self._persistence_ctrl.workspace_cleared.connect(lambda _k: self._detail_ctrl.clear_workspace())
+        self._persistence_ctrl.workspace_cleared.connect(lambda _k: self._groups_ctrl.clear_workspace())
+        self._persistence_ctrl.phase1_analysis_requested.connect(self._analysis_ctrl.run_phase1_analysis)
+        self._persistence_ctrl.peak_file_ready.connect(self._topology_ctrl.on_peak_file_done)
+        self._persistence_ctrl.peak_file_ready.connect(self._detail_ctrl.on_peak_file_done)
+        self._persistence_ctrl.repair_plan_requested.connect(
+            lambda tracks, vo: self._analysis_ctrl.queue_repair_plan(tracks, verification_only=vo)
+        )
+        self._persistence_ctrl.prepare_button_refresh_requested.connect(
+            self._analysis_ctrl.update_prepare_button
+        )
+        self._persistence_ctrl.tools_menu_refresh_requested.connect(self._update_tools_menu)
+
+        self._analysis_ctrl.save_enabled_changed.connect(self._save_session_action.setEnabled)
+        self._analysis_ctrl.peak_build_requested.connect(self._persistence_ctrl.on_peak_build_requested)
+        self._analysis_ctrl.prepare_state_changed.connect(self._daw_ctrl.update_lifecycle_buttons)
+        self._analysis_ctrl.prepare_state_changed.connect(self._daw_ctrl.update_use_processed_action)
+        self._analysis_ctrl.phase1_completed.connect(lambda _s: self._daw_ctrl.sync_protools_ui_mode())
+        self._analysis_ctrl.analysis_completed.connect(self._on_analysis_completed_for_daw)
+        self._analysis_ctrl.prepare_completed.connect(lambda _s: self._table_ctrl.populate_setup_table())
+        self._analysis_ctrl.prepare_completed.connect(lambda _s: self._daw_ctrl.mark_signal_flow_stale())
+
+    @Slot(object, object)
+    def _on_analysis_completed_for_daw(self, _session: Any, _summary: Any) -> None:
+        self._daw_ctrl.sync_protools_ui_mode()
+        self._daw_ctrl.mark_signal_flow_stale()
+
+    def _is_track_repair_pending(self, filename: str) -> bool:
+        plan = self._analysis_ctrl.repair_plan_worker
+        return filename in self._analysis_ctrl.repair_plan_pending or bool(
+            plan and any(t.filename == filename for t in plan.tracks)
+        )
+
+    @Slot(object)
+    def _on_repair_preview_invalid_source(self, track: Any) -> None:
+        self._analysis_ctrl.mark_prepare_stale()
+        self._table_ctrl.refresh_file_tab(track)
+        self._detail_ctrl.refresh_track_repair_editor(track)
+        self._table_ctrl.update_track_row(track.filename)
+        self._detail_ctrl.refresh_verified_summary()
+        self._analysis_ctrl.update_prepare_button()
+
+    # ── Menus ────────────────────────────────────────────────────────────
+
+    def _init_menus(self) -> None:
         file_menu = self.menuBar().addMenu("&File")
 
-        open_action = QAction("Open &Folder...", self)
-        open_action.setShortcut("Ctrl+O")
-        open_action.triggered.connect(self._on_open_path)
-        file_menu.addAction(open_action)
+        self._open_action = QAction("Open &Folder...", self)
+        self._open_action.setShortcut("Ctrl+O")
+        file_menu.addAction(self._open_action)
 
-        load_session_action = QAction("&Load Session...", self)
-        load_session_action.setShortcut("Ctrl+Shift+O")
-        load_session_action.triggered.connect(self._on_load_session)
-        file_menu.addAction(load_session_action)
+        self._load_session_action = QAction("&Load Session...", self)
+        self._load_session_action.setShortcut("Ctrl+Shift+O")
+        file_menu.addAction(self._load_session_action)
 
-        load_batch_action = QAction("Load Batch Queue...", self)
-        load_batch_action.triggered.connect(self._on_load_batch_queue)
-        file_menu.addAction(load_batch_action)
+        self._load_batch_action = QAction("Load Batch Queue...", self)
+        file_menu.addAction(self._load_batch_action)
 
         file_menu.addSeparator()
 
         self._save_session_action = QAction("&Save Session...", self)
         self._save_session_action.setShortcut("Ctrl+S")
         self._save_session_action.setEnabled(False)
-        self._save_session_action.triggered.connect(self._on_save_session)
         file_menu.addAction(self._save_session_action)
 
         self._save_batch_action = QAction("Save Batch Queue...", self)
-        self._save_batch_action.triggered.connect(self._on_save_batch_queue)
         file_menu.addAction(self._save_batch_action)
 
         file_menu.addSeparator()
 
         self._batch_mode_action = QAction("Batch Processing Mode", self)
         self._batch_mode_action.setCheckable(True)
-        self._batch_mode_action.toggled.connect(self._on_batch_mode_toggled)
         file_menu.addAction(self._batch_mode_action)
 
         file_menu.addSeparator()
@@ -304,613 +816,274 @@ class SessionPrepWindow(  # pylint: disable=too-many-ancestors
         quit_action.triggered.connect(self.close)
         file_menu.addAction(quit_action)
 
-        # ── Tools menu ────────────────────────────────────────────────
         tools_menu = self.menuBar().addMenu("&Tools")
+
+        self._log_viewer_action = QAction("Log Viewer", self)
+        self._log_viewer_action.triggered.connect(self._on_open_log_viewer)
+        tools_menu.addAction(self._log_viewer_action)
+
+        tools_menu.addSeparator()
 
         self._pt_utils_action = QAction("Pro Tools Utils\u2026", self)
         self._pt_utils_action.triggered.connect(self._on_open_pt_utils)
         tools_menu.addAction(self._pt_utils_action)
         self._update_tools_menu()
 
-    @Slot()
-    def _on_save_batch_queue(self):
-        if not self._batch_dock.has_items:
-            QMessageBox.information(self, "Save Batch Queue", "The batch queue is empty.")
+    # ── Screen fonts, phase tab changes & HTML helper ────────────────────
+
+    def _refresh_report_browser_fonts(self, screen: Any = None) -> None:
+        self._phase2_page.refresh_report_fonts(screen or self.screen() or screen_for_startup())
+
+    def _install_report_screen_refresh(self) -> None:
+        """Refresh report font scale when the window moves between screens."""
+        handle = self.windowHandle()
+        if handle is None:
             return
-
-        start_dir = self._config.get("app", {}).get("default_project_dir", "") or ""
-        path, _ = QFileDialog.getSaveFileName(
-            self, "Save Batch Queue", start_dir,
-            "Batch Queue Files (*.spbatch);;All Files (*)"
-        )
-        if not path:
-            return
-
-        try:
-            state = self._batch_dock.get_state()
-            with open(path, "w", encoding="utf-8") as f:
-                json.dump(state, f, indent=2)
-            self._status_bar.showMessage(f"Batch queue saved to {path}")
-        except Exception as exc:
-            QMessageBox.critical(self, "Save Batch Queue Failed", f"Could not save batch queue:\n\n{exc}")
-
-    @Slot()
-    def _on_load_batch_queue(self):
-        start_dir = self._config.get("app", {}).get("default_project_dir", "") or ""
-        path, _ = QFileDialog.getOpenFileName(
-            self, "Load Batch Queue", start_dir,
-            "Batch Queue Files (*.spbatch);;All Files (*)"
-        )
-        if not path:
-            return
-
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                state = json.load(f)
-        except Exception as exc:
-            QMessageBox.critical(self, "Load Batch Queue Failed", f"Could not load batch queue:\n\n{exc}")
-            return
-
-        if not isinstance(state, list):
-            QMessageBox.critical(self, "Invalid File", "The selected file is not a valid batch queue format.")
-            return
-
-        append = False
-        if self._batch_dock.has_items:
-            msg = QMessageBox(self)
-            msg.setWindowTitle("Load Batch Queue")
-            msg.setText("How would you like to load the batch queue?")
-
-            replace_btn = msg.addButton("Replace", QMessageBox.AcceptRole)
-            append_btn = msg.addButton("Append", QMessageBox.AcceptRole)
-            cancel_btn = msg.addButton("Cancel", QMessageBox.RejectRole)
-
-            msg.exec()
-
-            if msg.clickedButton() == cancel_btn:
-                return
-            if msg.clickedButton() == append_btn:
-                append = True
-
-        self._batch_dock.load_state(state, append=append)
-
-        self._batch_mode_action.setChecked(True)
-        self._clear_workspace()
-        self._status_bar.showMessage(f"Batch queue loaded from {path}")
-
-    @Slot(bool)
-    def _on_batch_mode_toggled(self, checked: bool):
-        self._batch_dock.setVisible(checked)
-        self._update_daw_lifecycle_buttons()
-
-    @Slot(object)
-    def _on_load_batch_item(self, item):
-        if self._session:
-            reply = QMessageBox.question(
-                self, "Load Session",
-                "You have an active session in the workspace. Discard current workspace and load from queue?",
-                QMessageBox.Yes | QMessageBox.No
+        if self._report_screen_connection is None:
+            self._report_screen_connection = handle.screenChanged.connect(
+                self._refresh_report_browser_fonts
             )
-            if reply != QMessageBox.Yes:
-                return
-        self._restore_session_state(item.session_state)
-        self._batch_dock.remove_item(item.id)
-
-    @Slot(object)
-    def _on_open_batch_project_folder(self, item):
-        daw_processor = None
-        for dp in self._daw_processors:
-            if dp.id == item.daw_processor_id:
-                daw_processor = dp
-                break
-
-        if not daw_processor:
-            QMessageBox.warning(
-                self, "Open Project Folder",
-                f"The configured DAW processor '{item.daw_processor_name}' is not available."
-            )
-            return
-
-        project_dir = getattr(daw_processor, "project_dir", "").strip()
-
-        if not project_dir:
-            QMessageBox.information(
-                self, "Open Project Folder",
-                f"No project directory configured for {daw_processor.name}."
-            )
-            return
-
-        import os
-        from PySide6.QtGui import QDesktopServices
-        from PySide6.QtCore import QUrl
-
-        # For DAWs like DAWproject that specify a full output path (e.g. .dawproject file)
-        # we try to just open the directory containing it if the output path exists.
-        if item.output_path and os.path.exists(os.path.dirname(item.output_path)):
-            QDesktopServices.openUrl(QUrl.fromLocalFile(os.path.dirname(item.output_path)))
-            return
-
-        # Otherwise, try the conventional project directory approach
-        target_path = os.path.join(project_dir, item.project_name) if item.project_name else project_dir
-
-        if os.path.isdir(target_path):
-            QDesktopServices.openUrl(QUrl.fromLocalFile(target_path))
-        elif os.path.isdir(project_dir):
-            QDesktopServices.openUrl(QUrl.fromLocalFile(project_dir))
-        else:
-            QMessageBox.warning(
-                self, "Open Project Folder",
-                f"The directory does not exist:\n\n{project_dir}"
-            )
-
-    @Slot()
-    def _on_batch_started(self):
-        self._batch_dock.set_running_state(True)
-
-    @Slot()
-    def _on_batch_finished(self):
-        self._batch_dock.set_running_state(False)
-        self._status_bar.showMessage("Batch processing complete.")
-
-    @Slot(str, str, str)
-    def _on_batch_item_finished(self, item_id: str, status: str, result_text: str):
-        self._batch_dock.update_item(item_id, status, result_text)
-
-    def _init_analysis_toolbar(self):
-        self._analysis_toolbar = QToolBar("Analysis")
-        self._analysis_toolbar.setIconSize(QSize(16, 16))
-        self._analysis_toolbar.setMovable(False)
-        self._analysis_toolbar.setFloatable(False)
-
-        self._open_action = QAction("Open Folder", self)
-        self._open_action.triggered.connect(self._on_open_path)
-        self._analysis_toolbar.addAction(self._open_action)
-
-        self._analysis_toolbar.addSeparator()
-
-        self._analyze_action = QAction("Reanalyze", self)
-        self._analyze_action.setEnabled(False)
-        self._analyze_action.triggered.connect(self._on_analyze)
-        self._analysis_toolbar.addAction(self._analyze_action)
-
-        self._analysis_toolbar.addSeparator()
-
-        self._analysis_toolbar.addWidget(QLabel("  Group:"))
-        self._group_preset_combo = QComboBox()
-        self._group_preset_combo.setMinimumWidth(120)
-        self._populate_group_preset_combo()
-        self._group_preset_combo.currentTextChanged.connect(
-            self._on_group_preset_changed)
-        self._analysis_toolbar.addWidget(self._group_preset_combo)
-
-        self._analysis_toolbar.addSeparator()
-
-        self._analysis_toolbar.addWidget(QLabel("  Config:"))
-        self._config_preset_combo = QComboBox()
-        self._config_preset_combo.setMinimumWidth(120)
-        self._populate_config_preset_combo()
-        self._config_preset_combo.currentTextChanged.connect(
-            self._on_toolbar_config_preset_changed)
-        self._analysis_toolbar.addWidget(self._config_preset_combo)
-
-        # ── Spacer ─────────────────────────────────────────────────────
-        spacer = QWidget()
-        spacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
-        self._analysis_toolbar.addWidget(spacer)
-
-        # ── Right: Auto-Group + Prepare buttons ──────────────────────
-        self._auto_group_action = QAction("Auto-Group", self)
-        self._auto_group_action.setEnabled(False)
-        self._auto_group_action.triggered.connect(self._on_auto_group)
-        self._analysis_toolbar.addAction(self._auto_group_action)
-
-        self._prepare_action = QAction("Prepare", self)
-        self._prepare_action.setEnabled(False)
-        self._prepare_action.triggered.connect(self._on_prepare)
-        self._analysis_toolbar.addAction(self._prepare_action)
-
-    def _populate_config_preset_combo(self):
-        """Fill the config-preset combo from config, preserving the current selection."""
-        presets = self._config.get("config_presets",
-                                   build_defaults().get("config_presets", {}))
-        active = self._active_config_preset_name
-        self._config_preset_combo.blockSignals(True)
-        self._config_preset_combo.clear()
-        for name in presets:
-            self._config_preset_combo.addItem(name)
-        idx = self._config_preset_combo.findText(active)
-        if idx >= 0:
-            self._config_preset_combo.setCurrentIndex(idx)
-        elif self._config_preset_combo.count() > 0:
-            self._config_preset_combo.setCurrentIndex(0)
-        self._config_preset_combo.blockSignals(False)
-
-    def _populate_group_preset_combo(self):
-        """Fill the group-preset combo from config, preserving the current selection."""
-        presets = self._config.get("group_presets",
-                                   build_defaults().get("group_presets", {}))
-        active = self._active_session_preset
-        self._group_preset_combo.blockSignals(True)
-        self._group_preset_combo.clear()
-        for name in presets:
-            self._group_preset_combo.addItem(name)
-        idx = self._group_preset_combo.findText(active)
-        if idx >= 0:
-            self._group_preset_combo.setCurrentIndex(idx)
-        elif self._group_preset_combo.count() > 0:
-            self._group_preset_combo.setCurrentIndex(0)
-        self._group_preset_combo.blockSignals(False)
-
-    # ── Panel builders ────────────────────────────────────────────────────
-
-    def _build_left_panel(self) -> QWidget:
-        panel = QWidget()
-        layout = QVBoxLayout(panel)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(0)
-
-        # Track table
-        self._track_table = _DraggableTrackTable()
-        self._track_table.setColumnCount(8)
-        self._track_table.setHorizontalHeaderLabels(
-            ["File", "Ch", "Analysis", "Classification", "Gain",
-             "RMS Anchor", "Group", "Processing"]
-        )
-        self._track_table.setSelectionBehavior(QTableWidget.SelectRows)
-        self._track_table.setSelectionMode(QTableWidget.ExtendedSelection)
-        self._track_table.setEditTriggers(QTableWidget.NoEditTriggers)
-        self._track_table.verticalHeader().setDefaultSectionSize(24)
-        self._track_table.verticalHeader().setVisible(False)
-        self._track_table.setMinimumWidth(300)
-        self._track_table.setShowGrid(True)
-        self._track_table.setAlternatingRowColors(True)
-        self._track_table.setSortingEnabled(True)
-
-        header = self._track_table.horizontalHeader()
-        header.setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
-        header.setSectionResizeMode(0, QHeaderView.Stretch)
-        header.setSectionResizeMode(1, QHeaderView.Fixed)
-        header.setSectionResizeMode(2, QHeaderView.Interactive)
-        header.setSectionResizeMode(3, QHeaderView.Interactive)
-        header.setSectionResizeMode(4, QHeaderView.Interactive)
-        header.setSectionResizeMode(5, QHeaderView.Interactive)
-        header.setSectionResizeMode(6, QHeaderView.Interactive)
-        header.setSectionResizeMode(7, QHeaderView.Interactive)
-        header.resizeSection(1, 30)
-        header.resizeSection(2, 150)
-        header.resizeSection(3, 120)
-        header.resizeSection(4, 90)
-        header.resizeSection(5, 100)
-        header.resizeSection(6, 140)
-        header.resizeSection(7, 130)
-
-        self._track_table.cellClicked.connect(self._on_row_clicked)
-        self._track_table.currentCellChanged.connect(self._on_current_cell_changed)
-        layout.addWidget(self._track_table)
-
-        return panel
-
-    def _build_right_panel(self) -> QWidget:
-        """Build the right-hand side: a stacked widget that toggles between
-        a progress page (during analysis) and a tab widget (after analysis).
-        """
-        self._right_stack = QStackedWidget()
-        self._right_stack.setMinimumWidth(400)
-
-        # ── Page 0: progress ──────────────────────────────────────────────
-        progress_page = QWidget()
-        progress_layout = QVBoxLayout(progress_page)
-        progress_layout.setContentsMargins(40, 0, 40, 0)
-
-        progress_layout.addStretch(2)
-
-        self._progress_label = QLabel("Analyzing\u2026")
-        self._progress_label.setAlignment(Qt.AlignCenter)
-        self._progress_label.setStyleSheet(
-            f"color: {COLORS['dim']}; font-size: 11pt;"
-        )
-        progress_layout.addWidget(self._progress_label)
-
-        self._progress_bar = QProgressBar()
-        self._progress_bar.setRange(0, 0)  # indeterminate
-        self._progress_bar.setTextVisible(False)
-        self._progress_bar.setFixedHeight(6)
-        progress_layout.addWidget(self._progress_bar)
-
-        progress_layout.addStretch(3)
-        self._right_stack.addWidget(progress_page)  # index 0
-
-        # ── Page 1: tabs (Summary / File) ─────────────────────────────────
-        self._detail_tabs = QTabWidget()
-        self._detail_tabs.setDocumentMode(True)
-        self._detail_tabs.currentChanged.connect(self._on_detail_tab_changed)
-
-        # Summary tab — single QTextBrowser
-        self._summary_view = self._make_report_browser()
-        self._detail_tabs.addTab(self._summary_view, "Summary")
-
-        # File tab — vertical splitter (report + waveform)
-        self._file_splitter = QSplitter(Qt.Vertical)
-
-        self._file_report = self._make_report_browser()
-        self._file_splitter.addWidget(self._file_report)
-
-        # Waveform panel (toolbar + waveform + transport)
-        self._wf_panel = WaveformPanel(analysis_mode=True)
-        self._wf_panel.play_clicked.connect(self._on_play)
-        self._wf_panel.stop_clicked.connect(self._on_stop)
-        self._wf_panel.position_clicked.connect(self._on_waveform_seek)
-        self._wf_panel.display_mode_changed.connect(self._on_display_mode_changed)
-        self._wf_panel.waveform.set_invert_scroll(
-            self._config.get("app", {}).get("invert_scroll", "default"))
-
-        # Backward-compat aliases for DetailMixin / other mixins
-        self._waveform = self._wf_panel.waveform
-        self._wf_container = self._wf_panel
-        self._overlay_btn = self._wf_panel.overlay_btn
-        self._overlay_menu = self._wf_panel.overlay_menu
-        self._markers_toggle = self._wf_panel.markers_toggle
-        self._rms_lr_toggle = self._wf_panel.rms_lr_toggle
-        self._rms_avg_toggle = self._wf_panel.rms_avg_toggle
-        self._wf_settings_btn = self._wf_panel.wf_settings_btn
-        self._spec_settings_btn = self._wf_panel.spec_settings_btn
-        self._wf_action = self._wf_panel.wf_action
-        self._spec_action = self._wf_panel.spec_action
-        self._display_mode_btn = self._wf_panel.display_mode_btn
-        self._cmap_group = self._wf_panel.cmap_group
-        self._play_btn = self._wf_panel.play_btn
-        self._stop_btn = self._wf_panel.stop_btn
-        self._time_label = self._wf_panel.time_label
-
-        # Connect spectrogram action groups to DetailMixin slots
-        self._wf_panel.fft_group.triggered.connect(self._on_spec_fft_changed)
-        self._wf_panel.win_group.triggered.connect(self._on_spec_window_changed)
-        self._wf_panel.cmap_group.triggered.connect(self._on_spec_cmap_changed)
-        self._wf_panel.floor_group.triggered.connect(self._on_spec_floor_changed)
-        self._wf_panel.ceil_group.triggered.connect(self._on_spec_ceil_changed)
-
-        self._file_splitter.addWidget(self._wf_panel)
-
-        self._file_splitter.setStretchFactor(0, 3)
-        self._file_splitter.setStretchFactor(1, 1)
-        self._file_splitter.setSizes([500, 180])
-
-        self._detail_tabs.addTab(self._file_splitter, "File")
-        self._detail_tabs.setTabEnabled(_TAB_FILE, False)
-
-        # Groups tab — session-local group editor
-        self._detail_tabs.addTab(self._build_groups_tab(), "Groups")
-        self._detail_tabs.setTabEnabled(_TAB_GROUPS, False)
-
-        # Config tab — per-session config overrides
-        self._detail_tabs.addTab(
-            self._build_session_settings_tab(), "Config")
-        self._detail_tabs.setTabEnabled(_TAB_SESSION, False)
-
-        # Container for tabs + prepare progress panel
-        tabs_container = QWidget()
-        tabs_layout = QVBoxLayout(tabs_container)
-        tabs_layout.setContentsMargins(0, 0, 0, 0)
-        tabs_layout.setSpacing(0)
-        tabs_layout.addWidget(self._detail_tabs, 1)
-
-        # Prepare progress panel (hidden by default)
-        self._prepare_progress = ProgressPanel()
-        tabs_layout.addWidget(self._prepare_progress)
-
-        self._right_stack.addWidget(tabs_container)  # index 1
-
-        # Start on the tabs page (summary empty until first analysis)
-        self._right_stack.setCurrentIndex(_PAGE_TABS)
-
-        return self._right_stack
+        self._refresh_report_browser_fonts(handle.screen())
 
     @Slot(int)
-    def _on_detail_tab_changed(self, index: int):
-        """Explicitly hide the File tab content when leaving it.
-
-        QTabWidget with setDocumentMode(True) can fail to fully hide
-        the previous tab's widget (QSplitter + custom-painted waveform),
-        causing visual bleed-through on other tabs.  Work around this by
-        explicitly managing _file_splitter visibility.
-        """
-        fs = getattr(self, "_file_splitter", None)
-        if fs is not None:
-            fs.setVisible(index == _TAB_FILE)
-
-    def _make_report_browser(self):
-        """Create a consistently styled QTextBrowser for reports."""
-        browser = _HelpBrowser(self._detector_help)
-        font = QFont("Consolas", 10)
-        font.setStyleHint(QFont.Monospace)
-        browser.setFont(font)
-        return browser
-
-    # ── Slots: phase tabs ─────────────────────────────────────────────────
-
-    @Slot(int)
-    def _on_phase_tab_changed(self, index: int):
+    def _on_phase_tab_changed(self, index: int) -> None:
+        prev_phase = self._active_phase
+        self._active_phase = index
+        self._topology_ctrl.set_phase_active(index == _PHASE_TOPOLOGY)
+        self._detail_ctrl.set_phase_active(index == _PHASE_ANALYSIS)
+        self._daw_ctrl.strip_ctrl.set_phase_active(index == _PHASE_SETUP)
+        if prev_phase == _PHASE_TOPOLOGY and index != _PHASE_TOPOLOGY:
+            self._topology_ctrl.stop_preview()
+        elif prev_phase == _PHASE_ANALYSIS and index != _PHASE_ANALYSIS:
+            self._detail_ctrl.stop()
+        elif prev_phase == _PHASE_SETUP and index != _PHASE_SETUP:
+            self._daw_ctrl.strip_ctrl.stop_preview()
+        if index != _PHASE_TOPOLOGY:
+            self._topology_ctrl.dismiss_overwrite_prompt()
         if index == _PHASE_SETUP:
-            self._setup_table.resizeColumnsToContents()
-            # Shrink the splitter's left pane to fit the table content
-            total = sum(
-                self._setup_table.columnWidth(c)
-                for c in range(self._setup_table.columnCount())
-            ) + self._setup_table.verticalHeader().width() + 30  # margin
-            remaining = self._setup_splitter.width() - total
-            if remaining > 0:
-                self._setup_splitter.setSizes([total, remaining])
-
-    # ── HTML helpers ──────────────────────────────────────────────────────
+            self._daw_ctrl.on_phase_entered()
+        if hasattr(self, "_space_shortcut"):
+            self._space_shortcut.setEnabled(
+                index != _PHASE_SETUP or self._daw_ctrl.page.wf_panel.is_expanded()
+            )
+        if index == _PHASE_TOPOLOGY and self._topology_ctrl.pending_sources:
+            self._analysis_ctrl.check_reopened_layout_sources()
+        self._progress.on_phase_changed(index)
+        if index == _PHASE_SETUP:
+            self._daw_ctrl.page.schedule_splitter_fit()
 
     @staticmethod
     def _wrap_html(body: str) -> str:
         """Wrap HTML content in a styled <body> tag."""
-        return (
-            f'<body style="background-color:{COLORS["bg"]}; color:{COLORS["text"]};'
-            f' font-family:Consolas,monospace; font-size:10pt; padding:12px;">'
-            f'{body}</body>'
+        return wrap_report_html(body)
+
+    # ── Preferences & Tools ──────────────────────────────────────────────
+
+    @Slot()
+    def _refresh_daw_processors_from_config(self) -> None:
+        """Rebuild DAW processors and related Phase 3 UI from current config."""
+        self._daw_ctrl.refresh_from_config()
+        self._update_tools_menu()
+
+    @Slot(str)
+    def _open_daw_session_config(self, daw_name: str) -> None:
+        """Jump from Phase 3's summary/recovery bar to Phase 2 › Config › <DAW> (or Preferences)."""
+        if self._state.session is None:
+            section = (
+                "daw_processors.dawproject"
+                if (daw_name or "").strip().lower() == "dawproject"
+                else "daw_processors.protools"
+            )
+            self._on_preferences(initial_preset_section=section)
+            return
+        self._phase_tabs.setCurrentIndex(_PHASE_ANALYSIS)
+        self._phase2_page.detail_tabs.setCurrentIndex(_TAB_SESSION)
+        self._config_ctrl.select_daw_processor_page(daw_name or "Pro Tools")
+
+    @Slot()
+    def _open_protools_session_config(self) -> None:
+        """Jump from Phase 3's read-only summary bar to Phase 2 › Config › Pro Tools."""
+        self._open_daw_session_config("Pro Tools")
+
+    @Slot()
+    def _on_preferences(self, initial_preset_section: Any = None) -> None:
+        old_app = self._state.config.get("app", {})
+        old_scale = old_app.get("scale_factor", DEFAULT_SCALE_FACTOR)
+        old_pan_law = old_app.get("monitor_pan_law_db")
+        old_config = self._state.effective_session_config()
+        old_group_preset = self._state.config.get("group_presets", {}).get(
+            self._state.active_session_preset
         )
 
-    # ── Preferences ───────────────────────────────────────────────────────
-
-    @Slot()
-    def _on_preferences(self):
-        old_scale = self._config.get("app", {}).get("scale_factor", 1.0)
-        old_preset = copy.deepcopy(self._active_preset())
-
-        dlg = PreferencesDialog(self._config, parent=self)
+        section = initial_preset_section if isinstance(initial_preset_section, str) else None
+        dlg = PreferencesDialog(self._state.config, parent=self, initial_preset_section=section)
         dlg.exec()
-        if dlg.saved:
-            self._config = dlg.result_config()
-            save_config(self._config)
-            self._active_config_preset_name = self._config.get(
-                "app", {}).get("active_config_preset", "Default")
-            self._status_bar.showMessage("Preferences saved.")
-            self._waveform.set_invert_scroll(
-                self._config.get("app", {}).get("invert_scroll", "default"))
+        if not dlg.saved:
+            return
 
-            # Refresh preset combos (presets may have been added/removed/renamed)
-            self._populate_group_preset_combo()
-            self._populate_config_preset_combo()
+        self._state.config = dlg.result_config()
+        save_config(self._state.config)
+        if self._state.session is not None:
+            name = dlg.preset_name_after_save(self._state.active_config_preset_name)
+            self._state.active_config_preset_name = self._state.existing_config_preset_name(name)
+        else:
+            self._state.active_config_preset_name = self._state.default_config_preset_name()
 
-            # Offer to merge if the session's active preset was modified
-            if self._session:
-                preset_name = self._active_session_preset
-                presets = self._config.get("group_presets",
-                                          build_defaults().get("group_presets", {}))
-                if preset_name in presets:
-                    preset_groups = presets[preset_name]
-                    if preset_groups != self._session_groups:
-                        ans = QMessageBox.question(
-                            self, "Update session groups?",
-                            f'The group preset \u201c{preset_name}\u201d'
-                            " has changed.\n\n"
-                            "Update the current session\u2019s groups"
-                            " to match?\n\n"
-                            "\u2022 Track assignments will be preserved"
-                            " where group names match.\n"
-                            "\u2022 Unmatched tracks will be set to"
-                            " (None).",
-                            QMessageBox.Yes | QMessageBox.No,
-                            QMessageBox.Yes,
-                        )
-                        if ans == QMessageBox.Yes:
-                            self._merge_groups_from_preset()
-                            self._status_bar.showMessage(
-                                "Session groups updated from preset.")
+        new_config = self._state.effective_session_config()
+        impact = classify_structured_config_change(old_config, new_config)
+        self._topology_ctrl.dismiss_overwrite_prompt()
+        self.show_status("Preferences saved.")
+        invert_scroll = self._state.config.get("app", {}).get("invert_scroll", "default")
+        self._topology_ctrl.page.wf_panel.waveform.set_invert_scroll(invert_scroll)
+        self._phase2_page.wf_panel.waveform.set_invert_scroll(invert_scroll)
+        self._daw_ctrl.page.wf_panel.waveform.set_invert_scroll(invert_scroll)
+        if self._state.config.get("app", {}).get("monitor_pan_law_db") != old_pan_law:
+            self._topology_ctrl.on_monitor_pan_law_changed()
 
-            # Re-configure DAW processors (enabled flag may have changed)
-            self._configure_daw_processors()
-            self._populate_daw_combo()
-            self._daw_check_label.setText("")
-            self._update_daw_lifecycle_buttons()
-            self._update_tools_menu()
+        self._groups_ctrl.populate_group_preset_combo()
+        self._config_ctrl.populate_config_preset_combo()
+        self._config_ctrl.load_session_widgets(new_config)
+        self._config_ctrl.refresh_effective_config(impact)
+        self._maybe_merge_updated_group_preset(old_group_preset)
+        self._update_tools_menu()
+        if self._pt_utils_window is not None:
+            self._pt_utils_window.update_config(self._state.config)
+        self._notify_preferences_impact(impact, old_scale)
 
-            # Update Pro Tools Utils window if open
-            if self._pt_utils_window is not None:
-                self._pt_utils_window.update_config(self._config)
+    def _maybe_merge_updated_group_preset(self, old_group_preset: Any) -> None:
+        if not self._state.session:
+            return
+        preset_name = self._state.active_session_preset
+        presets = self._state.config.get(
+            "group_presets", build_defaults().get("group_presets", {})
+        )
+        if preset_name not in presets:
+            return
+        preset_groups = presets[preset_name]
+        if preset_groups == old_group_preset or preset_groups == self._state.session_groups:
+            return
+        ans = QMessageBox.question(
+            self,
+            "Update session groups?",
+            f'The group preset \u201c{preset_name}\u201d has changed.\n\n'
+            "Update the current session\u2019s groups to match?\n\n"
+            "\u2022 Track assignments will be preserved where group names match.\n"
+            "\u2022 Unmatched tracks will be set to (None).",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        if ans == QMessageBox.StandardButton.Yes:
+            self._groups_ctrl.merge_groups_from_preset()
+            self.show_status("Session groups updated from preset.")
 
-            if self._source_dir:
-                from sessionpreplib.config import strip_presentation_keys
-                new_preset = self._active_preset()
-                old_stripped = strip_presentation_keys(old_preset)
-                new_stripped = strip_presentation_keys(new_preset)
-                if new_stripped != old_stripped:
-                    if self._session_config is not None:
-                        # Session has local config — don't auto-re-analyze
-                        preset_name = self._active_config_preset_name
-                        QMessageBox.information(
-                            self, "Config preset updated",
-                            f"The config preset \u201c{preset_name}\u201d"
-                            " has been updated in Preferences.\n\n"
-                            "Your current session still uses its own"
-                            " config. To apply the new preset defaults,"
-                            " use \u201cReset to Preset Defaults\u201d"
-                            " in the Config tab or switch presets via"
-                            " the toolbar.",
-                        )
-                    else:
-                        self._on_analyze()
-                elif new_preset != old_preset:
-                    # Only presentation keys changed — lightweight refresh
-                    self._refresh_presentation()
-                else:
-                    # GUI-only change — just refresh reports and colormap
-                    self._render_summary()
-                    cmap = self._config.get("app", {}).get(
-                        "spectrogram_colormap", "magma")
-                    self._waveform.set_colormap(cmap)
-                    if self._current_track:
-                        html = render_track_detail_html(
-                            self._current_track, self._session,
-                            show_clean=self._show_clean,
-                            verbose=self._verbose)
-                        self._file_report.setHtml(self._wrap_html(html))
+    def _notify_preferences_impact(self, impact: ConfigChangeImpact, old_scale: Any) -> None:
+        if not (impact.presentation_keys and self._state.session):
+            self._config_ctrl.refresh_config_changed_display()
+        if self._state.source_dir and (impact.requires_phase1 or impact.requires_phase2):
+            phase = "Track Layout" if impact.requires_phase1 else "Phase 2 analysis"
+            repair_active = self._analysis_ctrl.is_repair_pending_or_running()
+            message = (
+                f"Repair checks update automatically. Rerun {phase} to refresh the full session."
+                if repair_active
+                else f"Rerun {phase} to update results for the current session."
+            )
+            QMessageBox.information(
+                self,
+                "Config preset updated",
+                f"Inherited settings have been updated from Preferences. {message}",
+            )
+        elif impact.daw_keys:
+            self.show_status("Preferences saved. Phase 3 settings updated.")
 
-            # Prompt restart if scale factor changed
-            new_scale = self._config.get("app", {}).get("scale_factor", 1.0)
-            if new_scale != old_scale:
-                QMessageBox.information(
-                    self, "Restart required",
-                    f"HiDPI scale factor changed from {old_scale} to {new_scale}.\n"
-                    "Please restart SessionPrep for the new scaling to take effect.",
-                )
-    # ── Tools menu ─────────────────────────────────────────────────────────
-
-    def _update_tools_menu(self):
-        """Enable/disable Tools menu entries based on active config."""
-        preset = self._active_preset()
-        pt_section = preset.get("daw_processors", {}).get("protools", {})
-        pt_enabled = pt_section.get("protools_enabled", False)
-        self._pt_utils_action.setEnabled(pt_enabled)
+        new_scale = self._state.config.get("app", {}).get("scale_factor", DEFAULT_SCALE_FACTOR)
+        if new_scale != old_scale:
+            QMessageBox.information(
+                self,
+                "Restart required",
+                f"HiDPI scale factor changed from {old_scale} to {new_scale}.\n"
+                "Please restart SessionPrep for the new scaling to take effect.",
+            )
 
     @Slot()
-    def _on_open_pt_utils(self):
+    def _update_tools_menu(self) -> None:
+        """Enable/disable Tools menu entries based on active config."""
+        preset = self._state.active_preset()
+        pt_section = preset.get("daw_processors", {}).get("protools", {})
+        self._pt_utils_action.setEnabled(pt_section.get("protools_enabled", False))
+
+    @Slot()
+    def _on_open_log_viewer(self) -> None:
+        """Open (or activate) the detached log viewer window."""
+        from .log_viewer import LogViewerWindow
+
+        if self._log_viewer_window is None:
+            self._log_viewer_window = LogViewerWindow()
+        self._log_viewer_window.show()
+        self._log_viewer_window.raise_()
+        self._log_viewer_window.activateWindow()
+
+    @Slot()
+    def _on_open_pt_utils(self) -> None:
         """Open (or activate) the Pro Tools Utils window."""
         from .daw_tools.protools.window import ProToolsUtilsWindow
+
         if self._pt_utils_window is None:
-            self._pt_utils_window = ProToolsUtilsWindow(
-                self._config, parent=self)
+            self._pt_utils_window = ProToolsUtilsWindow(self._state.config)
         else:
-            self._pt_utils_window.update_config(self._config)
+            self._pt_utils_window.update_config(self._state.config)
+        self._pt_utils_window.prepare_for_show()
         self._pt_utils_window.show()
         self._pt_utils_window.raise_()
         self._pt_utils_window.activateWindow()
 
     @Slot()
-    def _on_about(self):
+    def _on_about(self) -> None:
         from sessionpreplib import __version__ as ver
+
         QMessageBox.about(
             self,
             "About SessionPrep",
-            f"<h2>SessionPrep</h2>"
-            f"<p>Version {ver}</p>"
-            f"<p>Batch audio analyzer and normalizer<br/>"
-            f"for mix session preparation.</p>",
+            f"<h2>SessionPrep</h2><p>Version {ver}</p>",
         )
 
-    def closeEvent(self, event):
-        if self._batch_dock.has_items:
-            reply = QMessageBox.warning(
-                self, "Pending Batch Items",
-                "You have pending sessions in the batch queue. Are you sure you want to quit?",
-                QMessageBox.Yes | QMessageBox.No
-            )
-            if reply != QMessageBox.Yes:
-                event.ignore()
-                return
+    @Slot()
+    def _resume_close_after_daw(self) -> None:
+        if self._close_after_daw:
+            self.close()
 
-        self._playback.stop()
+    def closeEvent(self, event: Any) -> None:
+        if self._batch_ctrl.confirm_or_defer_close(closing_after_daw=self._close_after_daw):
+            event.ignore()
+            return
+        self._daw_ctrl.pending_after_check = None
+        if self._daw_ctrl.has_running_workers():
+            self._close_after_daw = True
+            event.ignore()
+            return
 
-        # Stop active background tasks cleanly so ThreadPoolExecutor can terminate
-        from PySide6.QtCore import QThread
-        for worker_attr in ["_worker", "_phase1_worker", "_topo_apply_worker", "_setup_worker"]:
-            worker = getattr(self, worker_attr, None)
-            if isinstance(worker, QThread) and worker.isRunning():
-                if hasattr(worker, "cancel"):
-                    worker.cancel()
-                worker.wait(500)
+        self._close_after_daw = False
+        self._topology_ctrl.dismiss_overwrite_prompt()
+        self._batch_ctrl.reset_close_flag()
+        for detached in (self._pt_utils_window, self._log_viewer_window):
+            if detached is not None and isValid(detached):
+                detached.close()
+        self._playback.close()
+        self._repair_preview.close()
+
+        self._analysis_ctrl.dispose()
+        self._persistence_ctrl.dispose()
+        self._topology_ctrl.dispose()
+        self._daw_ctrl.dispose()
+        self._detail_ctrl.dispose()
+
+        for worker in self.findChildren(QThread):
+            if isValid(worker) and worker.isRunning():
+                cancel_fn = getattr(worker, "cancel", None)
+                if callable(cancel_fn):
+                    cancel_fn()
+                else:
+                    worker.requestInterruption()
+                worker.wait()
 
         super().closeEvent(event)
 
@@ -918,6 +1091,7 @@ class SessionPrepWindow(  # pylint: disable=too-many-ancestors
 # ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
+
 
 def _app_icon() -> QIcon:
     """Load the application icon from the res/ directory."""
@@ -932,25 +1106,64 @@ def _app_icon() -> QIcon:
     return icon
 
 
-def main():
-    from sessionpreplib.logging_setup import setup_logging
-    setup_logging()
+def _apply_startup_scale_env() -> None:
+    """Apply configured HiDPI scale factor before QApplication is constructed."""
+    from .settings import (
+        DEFAULT_SCALE_FACTOR as _default_scale,
+        config_path as _cfg_path,
+        startup_scale_factor_from_raw_config as _startup_scale,
+    )
 
-    t_main = time.perf_counter()
-
-    # Apply HiDPI scale factor before QApplication is created.
-    # Read directly from JSON to avoid the validate-and-overwrite path
-    # in load_config() which could reset the file to defaults.
-    import json as _json
-    from .settings import config_path as _cfg_path
+    scale = _default_scale
     try:
-        with open(_cfg_path(), "r", encoding="utf-8") as _f:
-            _raw = _json.load(_f)
-        scale = _raw.get("app", {}).get("scale_factor")
-        if scale is not None and float(scale) != 1.0:
-            os.environ["QT_SCALE_FACTOR"] = str(float(scale))
+        with open(_cfg_path(), encoding="utf-8") as handle:
+            raw = json.load(handle)
+        scale = _startup_scale(raw)
     except Exception:
         pass
+    if scale is not None and float(scale) != 1.0:
+        os.environ["QT_SCALE_FACTOR"] = str(float(scale))
+
+
+def _schedule_smoke_check(app: QApplication, window: SessionPrepWindow, smoke_files: Any) -> None:
+    def check_window() -> None:
+        try:
+            if not window.isVisible() or app.windowIcon().pixmap(32, 32).isNull():
+                raise RuntimeError("Qt main window or packaged icon did not load")
+            from hashlib import sha256
+            from sessionpreplib import __version__
+            from sessionpreplib.audio import load_track
+
+            audio_file, receipt_file = smoke_files
+            track = load_track(str(audio_file))
+            assert track.audio_data is not None
+            with receipt_file.open("x", encoding="utf-8") as receipt:
+                json.dump(
+                    dict(
+                        version=__version__,
+                        rate=track.samplerate,
+                        frames=track.total_samples,
+                        pcm_sha256=sha256(
+                            track.audio_data.astype("<f8", copy=False)
+                        ).hexdigest(),
+                    ),
+                    receipt,
+                )
+        except Exception:
+            log.exception("GUI smoke test failed")
+            app.exit(1)
+        else:
+            window.close()
+
+    QTimer.singleShot(0, check_window)
+
+
+def main(*, smoke_files: Any = None) -> None:
+    from sessionpreplib.logging_setup import setup_logging
+
+    setup_logging()
+    t_main = time.perf_counter()
+    _apply_startup_scale_env()
 
     t0 = time.perf_counter()
     app = QApplication(sys.argv)
@@ -964,7 +1177,26 @@ def main():
 
     t0 = time.perf_counter()
     window.show()
+    window._install_report_screen_refresh()
     dbg(f"window.show: {(time.perf_counter() - t0) * 1000:.1f} ms")
+    log.debug(
+        "Startup geometry after show: actual=%s frame=%s window_state=%s",
+        _rect_text(window.geometry()),
+        _rect_text(window.frameGeometry()),
+        _window_state_text(window.windowState()),
+    )
+    QTimer.singleShot(
+        0,
+        lambda: log.debug(
+            "Startup geometry after event loop starts: actual=%s frame=%s window_state=%s",
+            _rect_text(window.geometry()),
+            _rect_text(window.frameGeometry()),
+            _window_state_text(window.windowState()),
+        ),
+    )
+
+    if smoke_files is not None:
+        _schedule_smoke_check(app, window, smoke_files)
 
     dbg(f"main() total: {(time.perf_counter() - t_main) * 1000:.1f} ms")
     sys.exit(app.exec())

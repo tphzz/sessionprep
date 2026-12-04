@@ -33,13 +33,21 @@ from sessionpreplib.config import (
     PRESENTATION_PARAMS,
     build_structured_defaults,
     get_app_dir,
+    migrate_legacy_config,
     validate_structured_config,
 )
+from sessionpreplib.monitor import (
+    DEFAULT_MONITOR_PAN_LAW,
+    format_monitor_pan_law_choice,
+)
+from sessionpreplib.strip_silence import default_group_strip_silence
 from .theme import PT_DEFAULT_COLORS
 
 log = logging.getLogger(__name__)
 
 CONFIG_FILENAME = "sessionprep.config.json"
+DEFAULT_SCALE_FACTOR = 1.15
+SCALE_FACTOR_DEFAULT_VERSION = 2
 
 # ---------------------------------------------------------------------------
 # Presentation defaults  (config-preset-scoped)
@@ -52,7 +60,8 @@ _PRESENTATION_DEFAULTS: dict[str, Any] = {p.key: p.default for p in PRESENTATION
 # ---------------------------------------------------------------------------
 
 _APP_DEFAULTS: dict[str, Any] = {
-    "scale_factor": 1.0,
+    "scale_factor": DEFAULT_SCALE_FACTOR,
+    "_scale_factor_default_version": SCALE_FACTOR_DEFAULT_VERSION,
     "report_verbosity": "normal",
     "phase1_output_folder": "sp_01_tracklayout",
     "phase2_output_folder": "sp_02_prepared",
@@ -60,8 +69,34 @@ _APP_DEFAULTS: dict[str, Any] = {
     "spectrogram_colormap": "magma",
     "default_project_dir": "",
     "invert_scroll": "default",
+    "monitor_pan_law_db": DEFAULT_MONITOR_PAN_LAW,
     "active_config_preset": "Default",
     "active_group_preset": "Default",
+    "active_protools_track_height_preset": "Default",
+    "protools_track_height_presets": {
+        "Default": {
+            "scope": "all",
+            "mode": "track_type",
+            "all_height": "THeight_Small",
+            "heights": {
+                "TT_Audio": "THeight_Small",
+                "TT_Aux": "THeight_Small",
+                "TT_Instrument": "THeight_Small",
+                "TT_Midi": "THeight_Small",
+                "TT_Master": "THeight_Medium",
+                "TT_Vca": "THeight_Medium",
+                "TT_BasicFolder": "THeight_Medium",
+                "TT_RoutingFolder": "THeight_Medium",
+                "TT_Video": "THeight_Mini",
+                "TT_Tempo": "THeight_Mini",
+                "TT_Markers": "THeight_Mini",
+                "TT_Meter": "THeight_Mini",
+                "TT_KeySignature": "THeight_Mini",
+                "TT_ChordSymbols": "THeight_Mini",
+                "TT_CompLane": "THeight_Mini",
+            },
+        },
+    },
 }
 
 # ---------------------------------------------------------------------------
@@ -120,7 +155,7 @@ _DEFAULT_GROUPS: list[dict[str, Any]] = [
     },
     {
         "name": "Loops",
-        "color": "Cafe Royale Light",
+        "color": "Cafe Royale",
         "gain_linked": False,
         "daw_target": "Loops",
         "match_method": "contains",
@@ -146,7 +181,7 @@ _DEFAULT_GROUPS: list[dict[str, Any]] = [
     },
     {
         "name": "A.Gtr",
-        "color": "Lima Dark",
+        "color": "Lima",
         "gain_linked": False,
         "daw_target": "A.Gtr",
         "match_method": "contains",
@@ -205,7 +240,7 @@ _DEFAULT_GROUPS: list[dict[str, Any]] = [
     # Vocals
     {
         "name": "VOX",
-        "color": "Dodger Blue Dark",
+        "color": "Dodger Blue",
         "gain_linked": False,
         "daw_target": "VOX",
         "match_method": "contains",
@@ -229,6 +264,25 @@ _DEFAULT_GROUPS: list[dict[str, Any]] = [
         "match_pattern": "fx,sfx,effect",
     },
 ]
+for _grp in _DEFAULT_GROUPS:
+    _grp["strip_silence"] = default_group_strip_silence(str(_grp["name"]), is_new_group=False)
+
+
+def normalize_group_entries(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Backfill missing ``strip_silence`` flags on legacy group entries conservatively."""
+    normalized: list[dict[str, Any]] = []
+    for raw in entries:
+        if not isinstance(raw, dict):
+            continue
+        item = copy.deepcopy(raw)
+        if "strip_silence" not in item:
+            item["strip_silence"] = default_group_strip_silence(
+                str(item.get("name", "")), is_new_group=False
+            )
+        else:
+            item["strip_silence"] = bool(item["strip_silence"])
+        normalized.append(item)
+    return normalized
 
 
 def _build_default_config_preset() -> dict[str, Any]:
@@ -282,6 +336,27 @@ def config_path() -> str:
     return os.path.join(get_app_dir(), CONFIG_FILENAME)
 
 
+def normalize_scale_factor(value: Any) -> float:
+    """Return a valid app scale factor, falling back to the default."""
+    try:
+        scale = float(value)
+    except (TypeError, ValueError):
+        return DEFAULT_SCALE_FACTOR
+    return scale
+
+
+def startup_scale_factor_from_raw_config(raw: dict[str, Any]) -> float:
+    """Resolve scale factor from raw JSON before QApplication is created."""
+    if not isinstance(raw, dict):
+        return DEFAULT_SCALE_FACTOR
+    app = raw.get("app")
+    if not isinstance(app, dict):
+        return DEFAULT_SCALE_FACTOR
+    if _needs_scale_default_migration(app):
+        return DEFAULT_SCALE_FACTOR
+    return normalize_scale_factor(app.get("scale_factor"))
+
+
 # ---------------------------------------------------------------------------
 # Load / Save
 # ---------------------------------------------------------------------------
@@ -306,7 +381,7 @@ def load_config() -> dict[str, Any]:
 
     # -- Read --
     try:
-        with open(path, "r", encoding="utf-8") as f:
+        with open(path, encoding="utf-8") as f:
             data = json.load(f)
     except (json.JSONDecodeError, OSError) as exc:
         log.warning("Cannot read config (%s) — recreating from defaults", exc)
@@ -330,6 +405,8 @@ def load_config() -> dict[str, Any]:
     app_data = data.get("app", {})
     if "output_folder" in app_data and "phase2_output_folder" not in app_data:
         app_data["phase2_output_folder"] = app_data.pop("output_folder")
+    if isinstance(app_data, dict):
+        _migrate_scale_default(app_data)
 
     # -- Merge: defaults ← file overrides --
     merged = _merge_structured(defaults, data)
@@ -402,6 +479,9 @@ def _merge_structured(
         for k, v in overrides["app"].items():
             if k in app_defaults:
                 app_defaults[k] = v
+        app_defaults["monitor_pan_law_db"] = format_monitor_pan_law_choice(
+            app_defaults.get("monitor_pan_law_db", DEFAULT_MONITOR_PAN_LAW)
+        )
 
     # -- colors: replace wholesale --
     if "colors" in overrides and isinstance(overrides["colors"], list):
@@ -413,19 +493,47 @@ def _merge_structured(
         for preset_name, preset_data in overrides["config_presets"].items():
             if not isinstance(preset_data, dict):
                 continue
+            migrated_preset, _ = migrate_legacy_config(preset_data)
             if preset_name not in default_presets:
-                # User-created preset — take as-is
-                default_presets[preset_name] = copy.deepcopy(preset_data)
+                # User-created preset — backfill any newly added default keys while preserving user values
+                base = _build_default_config_preset()
+                _merge_config_preset(base, migrated_preset)
+                default_presets[preset_name] = base
                 continue
             # Merge into default preset structure
             dp = default_presets[preset_name]
-            _merge_config_preset(dp, preset_data)
+            _merge_config_preset(dp, migrated_preset)
 
-    # -- group_presets: replace wholesale per preset --
+    # -- group_presets: replace wholesale per preset, backfilling missing strip_silence --
     if "group_presets" in overrides and isinstance(overrides["group_presets"], dict):
-        merged["group_presets"] = copy.deepcopy(overrides["group_presets"])
+        merged["group_presets"] = {
+            pname: normalize_group_entries(plist)
+            for pname, plist in overrides["group_presets"].items()
+            if isinstance(plist, list)
+        }
 
     return merged
+
+
+def _needs_scale_default_migration(app_data: dict[str, Any]) -> bool:
+    version = app_data.get("_scale_factor_default_version")
+    if version == SCALE_FACTOR_DEFAULT_VERSION:
+        return False
+    try:
+        scale = float(app_data.get("scale_factor", 1.0))
+    except (TypeError, ValueError):
+        scale = 1.0
+    return scale == 1.0
+
+
+def _migrate_scale_default(app_data: dict[str, Any]) -> None:
+    if _needs_scale_default_migration(app_data):
+        app_data["scale_factor"] = DEFAULT_SCALE_FACTOR
+    else:
+        app_data["scale_factor"] = normalize_scale_factor(
+            app_data.get("scale_factor")
+        )
+    app_data["_scale_factor_default_version"] = SCALE_FACTOR_DEFAULT_VERSION
 
 
 def _merge_config_preset(

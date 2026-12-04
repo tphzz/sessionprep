@@ -1,10 +1,10 @@
 """Reusable Qt widgets for batch-edit workflows.
 
-The two classes here — ``BatchEditTableWidget`` and ``BatchComboBox`` — provide
-a generic *multi-select → Alt+Shift+combo → apply to all* pattern that works
-for **any** QTableWidget with cell-widget dropdowns.  This replicates the
-behaviour found in DAWs, where Shift-selecting multiple tracks and
-Alt-clicking a control applies the change to all selected tracks.
+The table-edit classes here provide a generic
+*multi-select → Alt+Shift+combo → apply to all* pattern that works for
+**any** QTableWidget with cell-widget dropdowns.  This replicates the behaviour
+found in DAWs, where Shift-selecting multiple tracks and Alt-clicking a control
+applies the change to all selected tracks.
 
 How it works
 ------------
@@ -36,11 +36,12 @@ from __future__ import annotations
 
 import time as _time
 
-from PySide6.QtCore import Qt, QItemSelectionModel, QTimer, Signal, QPoint
-from PySide6.QtGui import QBrush, QColor
+from PySide6.QtCore import Qt, QItemSelectionModel, QLocale, QTimer, Signal, QPoint
+from PySide6.QtGui import QBrush, QColor, QPainter, QPalette, QTextDocument
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
+    QDoubleSpinBox,
     QFrame,
     QGridLayout,
     QLabel,
@@ -54,8 +55,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .prefs.param_form import _argb_to_qcolor
-from .theme import COLORS
+from .theme import COLORS, CONTENT_INSET, argb_to_qcolor as _argb_to_qcolor, normalize_color_name
 
 
 _SELECTION_COLOR = QColor(42, 109, 181, 160)  # semi-transparent blue
@@ -71,10 +71,17 @@ class ProgressPanel(QWidget):
 
     AUTO_HIDE_MS = 2000
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, horizontal_inset: int = CONTENT_INSET):
         super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setStyleSheet(
+            "ProgressPanel {"
+            f" background-color: {COLORS['bg']};"
+            " border-top: 1px solid #444444;"
+            "}"
+        )
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(6, 4, 6, 6)
+        layout.setContentsMargins(horizontal_inset, CONTENT_INSET, horizontal_inset, CONTENT_INSET)
         layout.setSpacing(3)
         self._label = QLabel("")
         self._label.setStyleSheet(
@@ -135,10 +142,12 @@ class _RowTintDelegate(QStyledItemDelegate):
         super().initStyleOption(option, index)
         bg = index.data(Qt.BackgroundRole)
         has_bg = (bg is not None and isinstance(bg, QBrush)
-                  and bg.style() != Qt.NoBrush)
+                  and bg.style() != Qt.BrushStyle.NoBrush)
         selected = bool(option.state & QStyle.State_Selected)
 
         if selected:
+            option.palette.setColor(QPalette.ColorRole.Text, QColor('#ffffff'))
+            option.palette.setColor(QPalette.ColorRole.HighlightedText, QColor('#ffffff'))
             option.state &= ~QStyle.State_Selected
             if has_bg:
                 gc = bg.color()
@@ -179,7 +188,60 @@ class BatchEditTableWidget(QTableWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self._selected_widget_rows = set()
         self.setItemDelegate(_RowTintDelegate(self))
+        # Sorting remaps persistent selections without selectionChanged.
+        model = self.model()
+        model.layoutChanged.connect(self._sync_widget_selection)
+        model.rowsInserted.connect(self._sync_widget_selection)
+        model.rowsRemoved.connect(self._sync_widget_selection)
+        model.modelReset.connect(self._sync_widget_selection)
+
+    def selectionChanged(self, selected, deselected):
+        super().selectionChanged(selected, deselected)
+        self._sync_widget_selection()
+
+    def _sync_widget_selection(self, *_args):
+        rows = {index.row() for index in self.selectionModel().selectedIndexes()}
+        previous = getattr(self, "_selected_widget_rows", set())
+        self._selected_widget_rows = rows
+        for row in previous.symmetric_difference(rows):
+            if row < self.rowCount():
+                self._refresh_cell_selection(row)
+
+    def setCellWidget(self, row, column, widget):
+        super().setCellWidget(row, column, widget)
+        self._refresh_cell_selection(row)
+
+    def _refresh_cell_selection(self, row):
+        selected = row in getattr(self, "_selected_widget_rows", set())
+        marker = "\n/* selected-row foreground */"
+        for col in range(self.columnCount()):
+            widget = self.cellWidget(row, col)
+            if widget is None:
+                continue
+            widget.setProperty("selectedRow", selected)
+            base = widget.styleSheet().split(marker, 1)[0]
+            spin_selector = ("QAbstractSpinBox:enabled"
+                             if widget.property("tableNumericEditor")
+                             else "QAbstractSpinBox")
+            rule = (f"QComboBox, {spin_selector}, QToolButton, QPushButton, QLabel"
+                    " { color: #ffffff; }")
+            widget.setStyleSheet(base + marker + rule if selected else base)
+            if isinstance(widget, QLabel):
+                original = widget.property("_semantic_html")
+                if selected and original is None and widget.textFormat() == Qt.TextFormat.RichText:
+                    original = widget.text()
+                    widget.setProperty("_semantic_html", original)
+                if original is not None:
+                    if selected:
+                        document = QTextDocument()
+                        document.setHtml(original)
+                        widget.setTextFormat(Qt.TextFormat.PlainText)
+                        widget.setText(document.toPlainText())
+                    else:
+                        widget.setTextFormat(Qt.TextFormat.RichText)
+                        widget.setText(original)
 
     # ── Row colouring ──────────────────────────────────────────────────────
 
@@ -208,7 +270,7 @@ class BatchEditTableWidget(QTableWidget):
                 # Snapshot the widget's original stylesheet on first visit
                 base_ss = w.property("_base_ss")
                 if base_ss is None:
-                    base_ss = w.styleSheet() or ""
+                    base_ss = (w.styleSheet() or "").split("\n/* selected-row foreground */", 1)[0]
                     w.setProperty("_base_ss", base_ss)
 
                 if rgb_str:
@@ -222,6 +284,8 @@ class BatchEditTableWidget(QTableWidget):
                             f"{wtype} {{ background-color: {rgb_str}; }}")
                 else:
                     w.setStyleSheet(base_ss)
+
+        self._refresh_cell_selection(row)
 
     def clear_row_color(self, row: int):
         """Remove any custom background from *row*."""
@@ -282,7 +346,7 @@ class BatchEditTableWidget(QTableWidget):
             return
         self.clearSelection()
         old_mode = self.selectionMode()
-        self.setSelectionMode(QTableWidget.MultiSelection)
+        self.setSelectionMode(QTableWidget.SelectionMode.MultiSelection)
         for row in range(self.rowCount()):
             item = self.item(row, key_column)
             if item and item.text() in keys:
@@ -290,7 +354,32 @@ class BatchEditTableWidget(QTableWidget):
         self.setSelectionMode(old_mode)
 
 
-class BatchComboBox(QComboBox):
+class TableCellComboBox(QComboBox):
+    """Combo box for table cells where wheel means table scroll."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+
+    def sizeHint(self):
+        size = super().sizeHint()
+        size.setWidth(max(size.width(),
+                          self.fontMetrics().horizontalAdvance(self.currentText()) + 42))
+        return size
+
+    def minimumSizeHint(self):
+        return self.sizeHint()
+
+    def wheelEvent(self, event):
+        """Let table views scroll instead of changing closed cell combos."""
+        popup = self.view()
+        if popup is not None and popup.isVisible():
+            super().wheelEvent(event)
+            return
+        event.ignore()
+
+
+class BatchComboBox(TableCellComboBox):
     """QComboBox that detects Alt+Shift on click for batch-edit mode.
 
     When the user holds **Alt+Shift** while clicking the combo,
@@ -317,6 +406,19 @@ class BatchComboBox(QComboBox):
         super().mousePressEvent(event)
 
 
+class TableCellDoubleSpinBox(QDoubleSpinBox):
+    """Double spin box for table cells where wheel means table scroll."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setLocale(QLocale.c())
+        self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        self.setProperty("tableNumericEditor", True)
+
+    def wheelEvent(self, event):
+        event.ignore()
+
+
 class BatchToolButton(QToolButton):
     """QToolButton that detects Alt+Shift on click for batch-edit mode.
 
@@ -332,7 +434,17 @@ class BatchToolButton(QToolButton):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self.setProperty("compactMenu", True)
         self.batch_mode: bool = False
+
+    def sizeHint(self):
+        size = super().sizeHint()
+        size.setWidth(max(size.width(),
+                          self.fontMetrics().horizontalAdvance(self.text()) + 42))
+        return size
+
+    def minimumSizeHint(self):
+        return self.sizeHint()
 
     def mousePressEvent(self, event):
         mods = QApplication.keyboardModifiers()
@@ -360,13 +472,13 @@ class _ColorCell(QPushButton):
     """One cell in the color grid — shows color name on a colored background."""
 
     def __init__(self, name: str, argb: str, selected: bool = False,
-                 parent=None):
+                 *, hide_text_below_width: int = 0, parent=None):
         super().__init__(name, parent)
         qc = _argb_to_qcolor(argb)
         text_col = _contrast_text(qc)
         rgb = f"rgb({qc.red()}, {qc.green()}, {qc.blue()})"
         self.setFixedSize(75, 36)
-        self.setCursor(Qt.PointingHandCursor)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
         border = "2px solid #ffffff" if selected else "1px solid #222"
         self.setStyleSheet(
             f"QPushButton {{"
@@ -381,6 +493,16 @@ class _ColorCell(QPushButton):
             f"}}"
         )
         self.color_name = name
+        self._hide_text_below_width = hide_text_below_width
+        if name:
+            self.setToolTip(name)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self._hide_text_below_width > 0:
+            shown = "" if self.width() < self._hide_text_below_width else self.color_name
+            if self.text() != shown:
+                self.setText(shown)
 
 
 class ColorGridPopup(QFrame):
@@ -395,8 +517,8 @@ class ColorGridPopup(QFrame):
                  selected_name: str = "",
                  selected_argb: str = "",
                  parent=None):
-        super().__init__(parent, Qt.Popup | Qt.FramelessWindowHint)
-        self.setFrameShape(QFrame.Box)
+        super().__init__(parent, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
+        self.setFrameShape(QFrame.Shape.Box)
         self.setStyleSheet(
             "ColorGridPopup {"
             "  background-color: #181818;"
@@ -452,9 +574,10 @@ class ColorPickerButton(QPushButton):
         self._argb_map: dict[str, str] = {
             c["name"]: c.get("argb", "#ff888888") for c in colors
         }
-        self.setCursor(Qt.PointingHandCursor)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.clicked.connect(self._show_popup)
         self._last_popup_close = 0.0
+        self._dirty_indicator = False
         self._update_appearance()
 
     def currentColor(self) -> str:
@@ -463,8 +586,16 @@ class ColorPickerButton(QPushButton):
 
     def setCurrentColor(self, name: str):
         """Set the current color by name (no signal emitted)."""
-        self._current = name
+        self._current = normalize_color_name(name, self._colors)
         self._update_appearance()
+
+    def setDirtyIndicator(self, dirty: bool) -> None:
+        """Show a small trailing dirty dot, painted vertically centered."""
+        dirty = bool(dirty)
+        if self._dirty_indicator == dirty:
+            return
+        self._dirty_indicator = dirty
+        self.update()
 
     def _update_appearance(self):
         """Update button text and background to reflect the current color."""
@@ -492,8 +623,22 @@ class ColorPickerButton(QPushButton):
                 "QPushButton:hover { border: 1px solid #aaa; }"
             )
 
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if not self._dirty_indicator:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setBrush(QColor("#e53935"))
+        painter.setPen(Qt.PenStyle.NoPen)
+        size = 6
+        x = max(6, self.width() - 13)
+        y = (self.height() - size) // 2
+        painter.drawEllipse(x, y, size, size)
+        painter.end()
+
     def _show_popup(self):
-        # Toggle: suppress reopening if popup just closed (Qt.Popup
+        # Toggle: suppress reopening if popup just closed (Qt.WindowType.Popup
         # auto-closes on outside click before our handler runs)
         if _time.monotonic() - self._last_popup_close < 0.3:
             return
@@ -529,6 +674,30 @@ class ColorPickerButton(QPushButton):
             self.colorChanged.emit(name)
 
 
+def _aspect_limited_grid_height(
+    width: int,
+    *,
+    columns: int,
+    row_count: int,
+    cell_height: int,
+    max_cell_height_to_width: float,
+    margins: tuple[int, int, int, int] = (4, 4, 4, 4),
+    spacing: int = 1,
+) -> int:
+    left, top, right, bottom = margins
+    horizontal_margins = left + right
+    vertical_margins = top + bottom
+    column_gaps = max(0, columns - 1) * spacing
+    row_gaps = max(0, row_count - 1) * spacing
+    usable_width = max(1, width - horizontal_margins - column_gaps)
+    cell_width = usable_width / columns
+    max_cell_height = max(
+        cell_height,
+        int(cell_width * max_cell_height_to_width),
+    )
+    return vertical_margins + row_count * max_cell_height + row_gaps
+
+
 class ColorGridPanel(QWidget):
     """Embeddable read-only color grid preview.
 
@@ -543,10 +712,13 @@ class ColorGridPanel(QWidget):
 
     def __init__(self, colors: list[dict[str, str]] | None = None,
                  cell_height: int = 22, stretch_vertical: bool = False,
+                 max_cell_height_to_width: float | None = None,
                  parent=None):
         super().__init__(parent)
         self._cell_height = cell_height
         self._stretch_vertical = stretch_vertical
+        self._max_cell_height_to_width = max_cell_height_to_width
+        self._row_count = 0
         self._layout = QGridLayout(self)
         self._layout.setContentsMargins(4, 4, 4, 4)
         self._layout.setSpacing(1)
@@ -557,9 +729,70 @@ class ColorGridPanel(QWidget):
         """Refresh the grid with a new color list."""
         while self._layout.count():
             item = self._layout.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
+            widget = item.widget() if item is not None else None
+            if widget is not None:
+                widget.deleteLater()
         self._populate(colors)
+
+    def aspect_limited_height_for_width(self, width: int) -> int:
+        """Return the grid height allowed by the configured cell aspect cap."""
+        if (
+            not self._stretch_vertical
+            or self._max_cell_height_to_width is None
+            or self._row_count <= 0
+            or width <= 0
+        ):
+            return self.sizeHint().height()
+
+        margins = self._layout.contentsMargins()
+        return _aspect_limited_grid_height(
+            width,
+            columns=self.COLUMNS,
+            row_count=self._row_count,
+            cell_height=self._cell_height,
+            max_cell_height_to_width=self._max_cell_height_to_width,
+            margins=(
+                margins.left(),
+                margins.top(),
+                margins.right(),
+                margins.bottom(),
+            ),
+            spacing=self._layout.spacing(),
+        )
+
+    def minimum_grid_height(self) -> int:
+        """Return the grid height using the configured minimum cell height."""
+        if self._row_count <= 0:
+            return self.sizeHint().height()
+        margins = self._layout.contentsMargins()
+        return _aspect_limited_grid_height(
+            1,
+            columns=self.COLUMNS,
+            row_count=self._row_count,
+            cell_height=self._cell_height,
+            max_cell_height_to_width=0.0,
+            margins=(
+                margins.left(),
+                margins.top(),
+                margins.right(),
+                margins.bottom(),
+            ),
+            spacing=self._layout.spacing(),
+        )
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._update_aspect_height_cap()
+
+    def _update_aspect_height_cap(self):
+        if (
+            self._stretch_vertical
+            and self._max_cell_height_to_width is not None
+            and self._row_count > 0
+        ):
+            self.setMaximumHeight(self.aspect_limited_height_for_width(self.width()))
+        else:
+            self.setMaximumHeight(16777215)
 
     def _populate(self, colors: list[dict[str, str]]):
         from PySide6.QtWidgets import QSizePolicy
@@ -569,17 +802,17 @@ class ColorGridPanel(QWidget):
             argb = entry.get("argb", "#ff888888")
             row, col = divmod(i, self.COLUMNS)
             num_rows = max(num_rows, row + 1)
-            cell = _ColorCell(name, argb, parent=self)
+            cell = _ColorCell(name, argb, hide_text_below_width=44, parent=self)
             if self._stretch_vertical:
                 # Override _ColorCell's setFixedSize — allow dynamic sizing
                 cell.setMinimumSize(20, self._cell_height)
                 cell.setMaximumSize(16777215, 16777215)  # QWIDGETSIZE_MAX
-                cell.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+                cell.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
             else:
                 cell.setFixedHeight(self._cell_height)
                 cell.setMinimumWidth(20)
-                cell.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-            cell.setCursor(Qt.PointingHandCursor)
+                cell.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            cell.setCursor(Qt.CursorShape.PointingHandCursor)
             cell.clicked.connect(
                 lambda _checked=False, idx=i: self.colorClicked.emit(idx))
             self._layout.addWidget(cell, row, col)
@@ -588,3 +821,5 @@ class ColorGridPanel(QWidget):
                 self._layout.setRowStretch(r, 1)
             for c in range(self.COLUMNS):
                 self._layout.setColumnStretch(c, 1)
+        self._row_count = num_rows
+        self._update_aspect_height_cap()

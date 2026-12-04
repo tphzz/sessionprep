@@ -13,7 +13,6 @@ from PySide6.QtWidgets import (
     QLabel,
     QMenu,
     QMessageBox,
-    QProgressBar,
     QPushButton,
     QTableWidget,
     QTableWidgetItem,
@@ -22,7 +21,8 @@ from PySide6.QtWidgets import (
     QHeaderView,
 )
 
-from ..theme import COLORS
+from ..theme import COLORS, CONTENT_INSET
+from ..widgets import ProgressPanel
 from ..session.io import serialize_session_state, deserialize_session_state
 
 
@@ -51,15 +51,32 @@ class BatchItem:
 
     @classmethod
     def from_dict(cls, data: dict) -> BatchItem:
+        if not isinstance(data, dict):
+            raise ValueError("Expected a batch item object.")
+        for key in ("id", "project_name", "daw_processor_id", "daw_processor_name", "output_path", "result_text"):
+            if key in data and not isinstance(data[key], str):
+                raise ValueError(f"Invalid {key}.")
+        if not data.get("project_name") or not data.get("daw_processor_id"):
+            raise ValueError("Missing project name or DAW processor.")
+        session_state = deserialize_session_state(data["session_state"])
+        if not session_state["source_dir"]:
+            raise ValueError("Missing source directory.")
+        status = data.get("status", "Pending")
+        result = data.get("result_text", "")
+        if status == "Running":
+            status = "Failed"
+            result = "Transfer was interrupted. Check the project destination before retrying."
+        if status not in ("Pending", "Success", "Failed"):
+            raise ValueError(f"Invalid batch status: {status}")
         return cls(
-            id=data.get("id", str(uuid.uuid4())),
+            id=data.get("id") or str(uuid.uuid4()),
             project_name=data.get("project_name", ""),
             daw_processor_id=data.get("daw_processor_id", ""),
             daw_processor_name=data.get("daw_processor_name", ""),
             output_path=data.get("output_path", ""),
-            session_state=deserialize_session_state(data.get("session_state", {})),
-            status=data.get("status", "Pending"),
-            result_text=data.get("result_text", ""),
+            session_state=session_state,
+            status=status,
+            result_text=result,
         )
 
 
@@ -70,14 +87,14 @@ class _BatchTable(QTableWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setSelectionBehavior(QTableWidget.SelectRows)
-        self.setSelectionMode(QTableWidget.SingleSelection)
-        self.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
+        self.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.setDragEnabled(True)
         self.setAcceptDrops(True)
         self.viewport().setAcceptDrops(True)
-        self.setDragDropMode(QAbstractItemView.DragDrop)
-        self.setDefaultDropAction(Qt.MoveAction)
+        self.setDragDropMode(QAbstractItemView.DragDropMode.DragDrop)
+        self.setDefaultDropAction(Qt.DropAction.MoveAction)
         self.setDropIndicatorShown(False)
 
         self._insert_line_y: int | None = None
@@ -96,12 +113,12 @@ class _BatchTable(QTableWidget):
 
         # Render the row into a pixmap
         pixmap = QPixmap(rect.size())
-        pixmap.fill(Qt.transparent)
+        pixmap.fill(Qt.GlobalColor.transparent)
         self.viewport().render(pixmap, QPoint(0, 0), rect)
 
         # Create a new pixmap with 50% opacity
         transparent_pixmap = QPixmap(pixmap.size())
-        transparent_pixmap.fill(Qt.transparent)
+        transparent_pixmap.fill(Qt.GlobalColor.transparent)
 
         painter = QPainter(transparent_pixmap)
         painter.setOpacity(0.5)
@@ -193,7 +210,7 @@ class _BatchTable(QTableWidget):
 
         # Ignore at the Qt level to prevent the default QTableWidget item deletion,
         # but accept the event to stop propagation.
-        event.setDropAction(Qt.IgnoreAction)
+        event.setDropAction(Qt.DropAction.IgnoreAction)
         event.accept()
 
         if source_row != target_row:
@@ -233,7 +250,7 @@ class BatchQueueDock(QDockWidget):
         container = QWidget()
         container.setMinimumWidth(450)
         layout = QVBoxLayout(container)
-        layout.setContentsMargins(4, 4, 4, 4)
+        layout.setContentsMargins(*(CONTENT_INSET,) * 4)
 
         # Table
         self._table = _BatchTable()
@@ -247,19 +264,15 @@ class BatchQueueDock(QDockWidget):
         self._table.verticalHeader().setVisible(False)
 
         header = self._table.horizontalHeader()
-        header.setSectionResizeMode(0, QHeaderView.Interactive)
-        header.setSectionResizeMode(1, QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(2, QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(3, QHeaderView.Stretch)
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
 
         layout.addWidget(self._table)
 
-        # Progress bar
-        self._progress_bar = QProgressBar()
-        self._progress_bar.setRange(0, 100)
-        self._progress_bar.setValue(0)
-        self._progress_bar.setVisible(False)
-        layout.addWidget(self._progress_bar)
+        self._progress_panel = ProgressPanel(horizontal_inset=0)
+        layout.addWidget(self._progress_panel)
 
         # Bottom bar
         bottom_layout = QHBoxLayout()
@@ -299,7 +312,7 @@ class BatchQueueDock(QDockWidget):
             return
 
         row = selected[0].row()
-        item_id = self._table.item(row, 0).data(Qt.UserRole)
+        item_id = self._table.item(row, 0).data(Qt.ItemDataRole.UserRole)
         item = next((i for i in self._items if i.id == item_id), None)
         if item:
             self.open_project_requested.emit(item)
@@ -337,15 +350,19 @@ class BatchQueueDock(QDockWidget):
 
     def set_running_state(self, is_running: bool):
         self._is_running = is_running
-        self._progress_bar.setVisible(is_running)
-        if not is_running:
-            self._progress_bar.setValue(0)
+        if is_running:
+            self._progress_panel.start("Batch processing...")
+            self._progress_panel.set_progress(0, 1)
+        else:
+            self._progress_panel.setVisible(False)
         self._clear_btn.setEnabled(not is_running)
         self._run_btn.setEnabled(not is_running and len(self.get_pending_items()) > 0)
 
+    def update_progress_message(self, message: str):
+        self._progress_panel.set_message(message)
+
     def update_progress(self, current: int, total: int):
-        self._progress_bar.setRange(0, total)
-        self._progress_bar.setValue(current)
+        self._progress_panel.set_progress(current, total)
 
     def _refresh_table(self):
         self._table.setRowCount(0)
@@ -353,7 +370,7 @@ class BatchQueueDock(QDockWidget):
             self._table.insertRow(i)
 
             name_item = QTableWidgetItem(item.project_name)
-            name_item.setData(Qt.UserRole, item.id)
+            name_item.setData(Qt.ItemDataRole.UserRole, item.id)
             self._table.setItem(i, 0, name_item)
 
             self._table.setItem(i, 1, QTableWidgetItem(item.daw_processor_name))
@@ -405,7 +422,7 @@ class BatchQueueDock(QDockWidget):
         if row < 0:
             return
 
-        item_id = self._table.item(row, 0).data(Qt.UserRole)
+        item_id = self._table.item(row, 0).data(Qt.ItemDataRole.UserRole)
         item = next((i for i in self._items if i.id == item_id), None)
         if not item:
             return
@@ -433,11 +450,22 @@ class BatchQueueDock(QDockWidget):
         return [item.to_dict() for item in self._items]
 
     def load_state(self, state: list[dict], append: bool = False):
-        if not append:
-            self._items.clear()
-            self._refresh_table()
-
-        for item_data in state:
-            new_item = BatchItem.from_dict(item_data)
-            # add_item handles duplicates and refreshing the table
-            self.add_item(new_item)
+        if self._is_running:
+            raise ValueError("Wait for the current batch to finish before loading a queue.")
+        items = list(self._items) if append else []
+        ids = {item.id for item in items}
+        names = {item.project_name.casefold() for item in items}
+        for row, record in enumerate(state, 1):
+            try:
+                item = BatchItem.from_dict(record)
+                if item.id in ids:
+                    raise ValueError(f"Duplicate item ID '{item.id}'.")
+                if item.project_name.casefold() in names:
+                    raise ValueError(f"Duplicate project name '{item.project_name}'.")
+            except (KeyError, ValueError, AttributeError, TypeError, IndexError) as exc:
+                raise ValueError(f"Queue item {row}: {exc}") from exc
+            items.append(item)
+            ids.add(item.id)
+            names.add(item.project_name.casefold())
+        self._items = items
+        self._refresh_table()

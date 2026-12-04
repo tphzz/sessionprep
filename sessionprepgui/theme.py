@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import shiboken6
+from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QPalette
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QProxyStyle, QStyle, QStyleOptionSlider, QWidget
+from .icons import icon_path
 
 
 # ---------------------------------------------------------------------------
@@ -11,6 +14,7 @@ from PySide6.QtWidgets import QApplication
 # ---------------------------------------------------------------------------
 
 COLORS = {
+    "metadata": "#aaaaaa",
     "problems": "#ff4444",
     "attention": "#ffaa00",
     "information": "#4499ff",
@@ -20,17 +24,32 @@ COLORS = {
     "text": "#dddddd",
     "heading": "#ffffff",
     "bg": "#1e1e1e",
+    "surface": "#2d2d2d",
+    "border": "#555555",
     "bg_alt": "#252525",
     "accent": "#3a3a3a",
+    "alt_row": "#2c2c2c",  # alternating (zebra) table/tree rows; subtle on bg_alt
 }
+
+# Logical-pixel margins measured from the content's own pane or window.
+CONTENT_INSET = 6
+REPORT_INSET = 12
+WINDOW_MARGIN = CONTENT_INSET
+
+_SCROLLBAR_TRACK = QColor("#2d2d2d")
+_SCROLLBAR_THUMB = QColor("#7d7d7d")
+_SCROLLBAR_HOVER = QColor("#909090")
+_SCROLLBAR_DRAG = QColor("#9e9e9e")
+_SCROLLBAR_DISABLED = QColor("#555555")
 
 # File list item colors by status
 FILE_COLOR_OK = QColor("#cccccc")
+UNASSIGNED_INPUT_TEXT = QColor("#e0e0e0")
 FILE_COLOR_ERROR = QColor("#ff4444")
 FILE_COLOR_WARNING = QColor(COLORS["attention"])
 FILE_COLOR_SILENT = QColor("#888888")
-FILE_COLOR_TRANSIENT = QColor("#cc77ff")
-FILE_COLOR_SUSTAINED = QColor("#44cccc")
+FILE_COLOR_PEAK_CAPPED = QColor("#cc77ff")
+FILE_COLOR_RMS_TARGET = QColor("#44cccc")
 
 # ---------------------------------------------------------------------------
 # Default color palette (69 colors, ARGB format)
@@ -114,35 +133,160 @@ PT_DEFAULT_COLORS: list[dict[str, str]] = [
 ]
 
 
+PT_COLOR_NAME_ALIASES = {
+    "Cafe Royale Light": "Cafe Royale",
+    "Caafe Royale Light": "Cafe Royale",
+    "Lima Dark": "Lima",
+    "Dodger Blue Dark": "Dodger Blue",
+}
+
+
+def argb_to_qcolor(argb: str) -> QColor:
+    """Parse a ``#AARRGGBB`` hex string into a QColor."""
+    s = argb.lstrip("#")
+    if len(s) == 8:
+        a, r, g, b = int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16), int(s[6:8], 16)
+        return QColor(r, g, b, a)
+    return QColor(argb)
+
+
+def normalize_color_name(
+    name: str,
+    colors: list[dict[str, str]] | None = None,
+) -> str:
+    """Return a known color name, resolving legacy names and falling back."""
+    palette = colors or PT_DEFAULT_COLORS
+    names = [c.get("name", "") for c in palette if c.get("name")]
+    if name in names:
+        return name
+    alias = PT_COLOR_NAME_ALIASES.get(name, name)
+    if alias in names:
+        return alias
+    return names[0] if names else ""
+
+
 # ---------------------------------------------------------------------------
 # Dark theme
 # ---------------------------------------------------------------------------
 
 STYLESHEET = """
-    QMainWindow { background-color: #1e1e1e; }
+    QMainWindow, QDialog { background-color: #1e1e1e; }
+    QMainWindow::separator { background-color: #555; }
     QMenuBar { background-color: #252525; color: #dddddd; }
     QMenuBar::item:selected { background-color: #3a3a3a; }
     QMenu { background-color: #2d2d2d; color: #dddddd; border: 1px solid #555; }
     QMenu::item:selected { background-color: #2a6db5; }
-    QToolBar { background-color: #2d2d2d; border-bottom: 1px solid #555; spacing: 6px; padding: 2px; }
+    QToolBar { background-color: #2d2d2d; border-bottom: 1px solid #555; spacing: 6px; padding: 2px 16px 2px 2px; }
+    QToolBar::separator { background-color: #888888; width: 1px; margin: 5px 6px; }
     QToolBar QToolButton { color: #dddddd; padding: 4px 8px; background: transparent; border: none; }
     QToolBar QToolButton:hover { background-color: #3a3a3a; }
-    QToolBar QToolButton:disabled { color: #666666; }
+    QToolBar QToolButton:disabled { color: #aaaaaa; }
     QToolBar QPushButton { color: #dddddd; padding: 4px 8px; background: transparent; border: none; border-radius: 0; }
     QToolBar QPushButton:hover { background-color: #3a3a3a; }
-    QToolBar QPushButton:disabled { color: #666666; background: transparent; }
-    QSplitter::handle { background-color: #555; width: 2px; }
+    QToolBar QPushButton:disabled { color: #aaaaaa; background: transparent; }
+    QToolBar QToolButton[primaryAction="true"] {
+        color: #4499ff; background: transparent; padding: 0 6px;
+        border: 2px solid transparent;
+    }
+    QToolBar QToolButton[primaryAction="true"]:hover:enabled {
+        color: #ffffff; background: #3a3a3a;
+    }
+    QToolBar QToolButton[primaryAction="true"]:disabled { color: #aaaaaa; }
+    QToolBar QToolButton[primaryAction="true"][primaryBusy="true"]:disabled { color: #4499ff; }
+    QToolBar QToolButton[primaryAction="true"]:focus { border-color: #4499ff; }
+    QComboBox {
+        color: #dddddd; background: #3a3a3a; border: 1px solid #555;
+        border-radius: 2px; padding: 2px 0 2px 8px;
+    }
+    QComboBox:disabled { color: #aaaaaa; background: #2d2d2d; }
+    QComboBox:focus { border-color: #4499ff; }
+    QDoubleSpinBox[tableNumericEditor="true"] {
+        color: #dddddd; background: #3a3a3a; border: 1px solid #555;
+        border-radius: 2px;
+    }
+    QDoubleSpinBox[tableNumericEditor="true"]:focus { border-color: #4499ff; }
+    QDoubleSpinBox[tableNumericEditor="true"]:disabled {
+        color: #aaaaaa; background: #2d2d2d;
+    }
+    QDoubleSpinBox[tableNumericEditor="true"]::up-button,
+    QDoubleSpinBox[tableNumericEditor="true"]::down-button {
+        border: none; background: transparent;
+    }
+    QDoubleSpinBox[tableNumericEditor="true"]::up-button:hover:enabled,
+    QDoubleSpinBox[tableNumericEditor="true"]::down-button:hover:enabled {
+        background: #4a4a4a;
+    }
+    QDoubleSpinBox[tableNumericEditor="true"]::up-button:pressed,
+    QDoubleSpinBox[tableNumericEditor="true"]::down-button:pressed {
+        background: #2a6db5;
+    }
+    QDoubleSpinBox[tableNumericEditor="true"]::up-arrow {
+        image: url("@UI_SPIN_UP@"); width: 10px; height: 10px;
+    }
+    QDoubleSpinBox[tableNumericEditor="true"]::down-arrow {
+        image: url("@UI_SPIN_DOWN@"); width: 10px; height: 10px;
+    }
+    QComboBox::drop-down { subcontrol-origin: padding; subcontrol-position: right center;
+                          width: 16px; border: none; padding: 0 8px; }
+    QComboBox::down-arrow { image: url("@UI_ARROW@"); width: 16px; height: 16px; }
+    QToolButton[compactMenu="true"] {
+        color: #dddddd; background: #3a3a3a; border: 1px solid #555;
+        border-radius: 2px; padding: 2px 32px 2px 8px;
+    }
+    QToolButton[compactMenu="true"]::menu-indicator {
+        image: url("@UI_ARROW@"); width: 16px; height: 16px;
+        subcontrol-position: right center; right: 8px;
+    }
+    QToolButton[compactMenu="true"]:focus { border-color: #4499ff; }
+    QSplitter::handle { background-color: #555; }
     QTableWidget { background-color: #252525; border: none; outline: none; gridline-color: #3a3a3a; }
     QTableWidget::item { padding: 2px 6px; }
+    QTableWidget[formCellEditors="true"]::item { padding-top: 0; padding-bottom: 0; }
     QTreeWidget { background-color: #252525; border: none; outline: none; }
     QTreeWidget::item { padding: 3px 4px; }
     QHeaderView::section { background-color: #2d2d2d; color: #dddddd; border: none; border-bottom: 1px solid #555; padding: 4px 6px; }
     QTextBrowser { background-color: #1e1e1e; border: none; }
     QPushButton { background-color: #3a3a3a; color: #dddddd; border: 1px solid #555; padding: 4px 12px; border-radius: 2px; }
+    QPushButton[formRowAction="true"] { padding-top: 3px; padding-bottom: 3px; }
     QPushButton:hover { background-color: #4a4a4a; }
     QPushButton:pressed { background-color: #2a6db5; }
     QPushButton:disabled { color: #666666; background-color: #2d2d2d; }
-    QStatusBar { background-color: #2d2d2d; color: #888888; }
+    QStatusBar { background-color: #1e1e1e; color: #888888; border-top: 1px solid #444; }
+    QStatusBar::item { border: none; }
+    QWidget#statusBarPrompt[statusPrompt="warning"] {
+        background-color: #2a251b;
+        border-top: 1px solid #ffaa00;
+        border-left: 3px solid #ffaa00;
+    }
+    QWidget#statusBarPrompt QLabel#statusBarPromptMessage {
+        color: #dddddd;
+        background: transparent;
+    }
+    QWidget#statusBarPrompt QPushButton {
+        background-color: #3a3a3a;
+        color: #dddddd;
+        border: 1px solid #555555;
+        border-radius: 2px;
+        padding: 2px 12px;
+    }
+    QWidget#statusBarPrompt QPushButton:hover { background-color: #4a4a4a; }
+    QWidget#statusBarPrompt QPushButton:pressed { background-color: #2a6db5; }
+    QWidget#statusBarPrompt QPushButton[promptAction="caution"] {
+        border: 1px solid #ffaa00;
+    }
+    QWidget#statusBarPrompt QPushButton[promptAction="caution"]:hover {
+        background-color: #4d4026;
+        border-color: #ffbb33;
+    }
+    QWidget#statusBarPrompt QPushButton[promptAction="caution"]:pressed {
+        background-color: #6b531f;
+        border-color: #ffaa00;
+    }
+    QWidget#statusBarPrompt QPushButton:focus,
+    QWidget#statusBarPrompt QPushButton[promptAction="caution"]:focus {
+        border: 2px solid #4499ff;
+        padding: 1px 11px;
+    }
     QTabWidget::pane { border-top: 1px solid #555; background-color: #1e1e1e; }
     QTabBar { background-color: #2d2d2d; qproperty-drawBase: 0; }
     QTabBar::tab {
@@ -177,10 +321,80 @@ STYLESHEET = """
     QProgressBar::chunk { background-color: #2a6db5; border-radius: 3px; }
 """
 
+STYLESHEET = (STYLESHEET
+              .replace("@UI_ARROW@", icon_path("chevron-down").as_posix())
+              .replace("@UI_SPIN_UP@", icon_path("spin-up").as_posix())
+              .replace("@UI_SPIN_DOWN@", icon_path("spin-down").as_posix()))
 
-def apply_dark_theme(window) -> None:
-    """Apply the dark palette and stylesheet to the application and window."""
+
+def tune_toolbar_checkbox(checkbox) -> None:
+    """Match toolbar checkbox label size without styling the native indicator."""
+    font = checkbox.font()
+    font.setPointSize(10)
+    checkbox.setFont(font)
+
+
+class _DesktopStyle(QProxyStyle):
+    def sizeFromContents(self, contents_type, option, contents_size, widget=None):
+        size = super().sizeFromContents(contents_type, option, contents_size, widget)
+        if (contents_type == QStyle.CT_SpinBox and widget is not None
+                and widget.property("formNumericEditor")):
+            # Fusion's spin hint is 3 px shorter and its frame paints 1 px
+            # inside each edge. Keep the font-dependent hint and add both gaps.
+            size.setHeight(size.height() + 5)
+        return size
+
+    def pixelMetric(self, metric, option=None, widget=None):
+        if metric == QStyle.PixelMetric.PM_DockWidgetSeparatorExtent:
+            # QMainWindow keeps its wider native drag target around the line.
+            return 1
+        return super().pixelMetric(metric, option, widget)
+
+    def drawComplexControl(self, control, option, painter, widget=None):
+        super().drawComplexControl(control, option, painter, widget)
+        if control != QStyle.CC_ScrollBar or not isinstance(option, QStyleOptionSlider):
+            return
+
+        # Paint inside the native rail, retaining Fusion's frame and step buttons.
+        inset = (0, 1, 0, -1) if option.orientation == Qt.Orientation.Horizontal else (1, 0, -1, 0)
+        if option.subControls & QStyle.SC_ScrollBarGroove:
+            groove = self.subControlRect(control, option, QStyle.SC_ScrollBarGroove, widget)
+            painter.fillRect(groove.adjusted(*inset), _SCROLLBAR_TRACK)
+        if option.subControls & QStyle.SC_ScrollBarSlider:
+            thumb = self.subControlRect(control, option, QStyle.SC_ScrollBarSlider, widget)
+            color = _SCROLLBAR_THUMB
+            if not option.state & QStyle.State_Enabled or option.minimum == option.maximum:
+                color = _SCROLLBAR_DISABLED
+            elif option.activeSubControls & QStyle.SC_ScrollBarSlider:
+                if option.state & QStyle.State_Sunken:
+                    color = _SCROLLBAR_DRAG
+                elif option.state & QStyle.State_MouseOver:
+                    color = _SCROLLBAR_HOVER
+            painter.fillRect(thumb.adjusted(*inset), color)
+
+
+_desktop_style: _DesktopStyle | None = None
+
+
+def _has_desktop_style(app: QApplication) -> bool:
+    """Return True when _DesktopStyle is active, even under a QStyleSheetStyle wrapper."""
+    current = app.style()
+    if isinstance(current, _DesktopStyle):
+        return True
+    return bool(
+        app.styleSheet()
+        and _desktop_style is not None
+        and shiboken6.isValid(_desktop_style)
+        and _desktop_style.parent() is current
+    )
+
+
+def apply_dark_app_style() -> None:
+    """Install the dark Fusion proxy style and palette on the QApplication."""
+    global _desktop_style
     app = QApplication.instance()
+    if not isinstance(app, QApplication):
+        return
 
     palette = QPalette()
     bg = QColor(COLORS["bg"])
@@ -189,23 +403,34 @@ def apply_dark_theme(window) -> None:
     text = QColor(COLORS["text"])
     highlight = QColor("#2a6db5")
 
-    palette.setColor(QPalette.Window, bg)
-    palette.setColor(QPalette.WindowText, text)
-    palette.setColor(QPalette.Base, bg_alt)
-    palette.setColor(QPalette.AlternateBase, accent)
-    palette.setColor(QPalette.ToolTipBase, bg_alt)
-    palette.setColor(QPalette.ToolTipText, text)
-    palette.setColor(QPalette.Text, text)
-    palette.setColor(QPalette.Button, accent)
-    palette.setColor(QPalette.ButtonText, text)
-    palette.setColor(QPalette.BrightText, QColor("#ffffff"))
-    palette.setColor(QPalette.Link, QColor(COLORS["information"]))
-    palette.setColor(QPalette.Highlight, highlight)
-    palette.setColor(QPalette.HighlightedText, QColor("#ffffff"))
+    palette.setColor(QPalette.ColorRole.Window, bg)
+    palette.setColor(QPalette.ColorRole.WindowText, text)
+    palette.setColor(QPalette.ColorRole.Base, bg_alt)
+    palette.setColor(QPalette.ColorRole.AlternateBase, QColor(COLORS["alt_row"]))
+    palette.setColor(QPalette.ColorRole.ToolTipBase, bg_alt)
+    palette.setColor(QPalette.ColorRole.ToolTipText, text)
+    palette.setColor(QPalette.ColorRole.Text, text)
+    palette.setColor(QPalette.ColorRole.Button, accent)
+    palette.setColor(QPalette.ColorRole.ButtonText, text)
+    palette.setColor(QPalette.ColorRole.BrightText, QColor("#ffffff"))
+    palette.setColor(QPalette.ColorRole.Link, QColor(COLORS["information"]))
+    palette.setColor(QPalette.ColorRole.Highlight, highlight)
+    palette.setColor(QPalette.ColorRole.HighlightedText, QColor("#ffffff"))
 
     # Disabled state
-    palette.setColor(QPalette.Disabled, QPalette.Text, QColor("#666666"))
-    palette.setColor(QPalette.Disabled, QPalette.ButtonText, QColor("#666666"))
+    palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Text, QColor("#666666"))
+    palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.ButtonText, QColor("#666666"))
 
+    if not _has_desktop_style(app):
+        style = _DesktopStyle("Fusion")
+        app.setStyle(style)
+        _desktop_style = style
     app.setPalette(palette)
+
+
+def apply_dark_theme(window: QWidget) -> None:
+    """Apply the dark palette and stylesheet to the application and window."""
+    if isinstance(window, QApplication):
+        raise TypeError("apply_dark_theme() expects a QWidget, not QApplication")
+    apply_dark_app_style()
     window.setStyleSheet(STYLESHEET)

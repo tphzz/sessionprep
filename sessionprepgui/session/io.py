@@ -6,7 +6,7 @@ without re-running analysis.
 
 Format versioning
 -----------------
-``CURRENT_VERSION`` is bumped whenever the schema changes.  ``_MIGRATIONS``
+``CURRENT_VERSION`` is bumped for incompatible schema changes.  ``_MIGRATIONS``
 maps version N → a callable that upgrades a raw dict from version N to N+1.
 ``load_session()`` applies all necessary migrations before returning.
 """
@@ -14,12 +14,29 @@ maps version N → a callable that upgrades a raw dict from version N to N+1.
 from __future__ import annotations
 
 import json
+import math
 import os
-from typing import Any, Callable
+from copy import deepcopy
+from dataclasses import asdict
+from typing import Any
+from collections.abc import Callable
 
+from sessionpreplib.audio import file_revision, legacy_patterns_to_regex
+from sessionpreplib.config import (
+    migrate_legacy_config,
+    migrate_legacy_override,
+    resolve_session_config,
+    validate_structured_config,
+)
+from sessionpreplib.file_io import atomic_writer
+from sessionpreplib.detector import TrackDetector
+from sessionpreplib.detectors import default_detectors
 from sessionpreplib.models import (
+    CorrectedAnalysis,
+    RmsMeasurementKey,
     DetectorResult,
     IssueLocation,
+    LifecyclePhase,
     ProcessorResult,
     Severity,
     TrackContext,
@@ -31,12 +48,83 @@ from sessionpreplib.topology import (
     TopologyMapping,
     TopologySource,
 )
+from sessionpreplib.repairs import RepairRecipe
 
 # ---------------------------------------------------------------------------
 # Version & migration table
 # ---------------------------------------------------------------------------
 
-CURRENT_VERSION: int = 6
+CURRENT_VERSION: int = 8
+
+
+def _migrate_v7_processor_result(pr: dict[str, Any], orig_override: str | None) -> None:
+    """Normalize legacy Transient/Sustained ProcessorResult fields to Peak-Capped RMS."""
+    cls = str(pr.get("classification", ""))
+    data = pr.setdefault("data", {})
+    if not isinstance(data, dict):
+        data = {}
+        pr["data"] = data
+    if cls.startswith("Transient"):
+        pr["classification"] = "Peak" if orig_override == "Transient" else "Auto (Peak)"
+        data.setdefault("mode", "Peak" if orig_override == "Transient" else "Auto")
+        data.setdefault("governing", "Peak")
+        data.setdefault("rms_anchor_active", False)
+    elif cls.startswith("Sustained"):
+        pr["classification"] = "Auto (RMS)"
+        data.setdefault("mode", "Auto")
+        data.setdefault("governing", "RMS")
+        data.setdefault("rms_anchor_active", True)
+
+
+def _migrate_v7_to_v8(d: dict) -> dict:
+    """Migrate v7 bimodal classifier sessions to v8 Peak-Capped RMS."""
+    out = deepcopy(d)
+    out["version"] = 8
+    out["_migrated_from_v7"] = True
+    if isinstance(out.get("session_config"), dict):
+        out["session_config"], _ = migrate_legacy_config(out["session_config"])
+    if isinstance(out.get("session_config_overrides"), dict):
+        cleaned_ov: dict[str, Any] = {}
+        for path, val in out["session_config_overrides"].items():
+            if not isinstance(path, str) or path.startswith("detectors.audio_classifier"):
+                continue
+            if path in ("processors.bimodal_normalize.force_sustained", "force_sustained"):
+                continue
+            if path in ("processors.bimodal_normalize.force_transient", "force_transient"):
+                pattern = legacy_patterns_to_regex(val)
+                if pattern:
+                    cleaned_ov["processors.bimodal_normalize.force_peak"] = pattern
+                continue
+            cleaned_ov[path] = val
+        out["session_config_overrides"] = cleaned_ov
+    has_auto_gain_shift = False
+    for bucket in ("tracks", "output_tracks"):
+        tracks = out.get(bucket)
+        if not isinstance(tracks, dict):
+            continue
+        for tdata in tracks.values():
+            if not isinstance(tdata, dict):
+                continue
+            orig_override = tdata.get("classification_override")
+            skipped = "bimodal_normalize" in (tdata.get("processor_skip") or ())
+            pr = (tdata.get("processor_results") or {}).get("bimodal_normalize")
+            if isinstance(pr, dict):
+                if bucket == "tracks" and not skipped and orig_override is None and str(pr.get("classification", "")).startswith("Transient"):
+                    has_auto_gain_shift = True
+                _migrate_v7_processor_result(pr, orig_override)
+            tdata["classification_override"] = migrate_legacy_override(orig_override)
+            det_res = tdata.get("detector_results")
+            if isinstance(det_res, dict):
+                det_res.pop("audio_classifier", None)
+            ca = tdata.get("corrected_analysis")
+            if isinstance(ca, dict):
+                for sub in ("results", "support_results"):
+                    if isinstance(ca.get(sub), dict):
+                        ca[sub].pop("audio_classifier", None)
+    if out.get("prepare_state") == "ready" and has_auto_gain_shift:
+        out["prepare_state"] = "stale"
+    return out
+
 
 # Each entry upgrades from key-version to key+1.
 _MIGRATIONS: dict[int, Callable[[dict], dict]] = {
@@ -66,12 +154,18 @@ _MIGRATIONS: dict[int, Callable[[dict], dict]] = {
         "output_tracks": {},
         "version": 6,
     },
+    6: lambda d: {**d, "version": 7},
+    7: _migrate_v7_to_v8,
 }
 
 
 def _migrate(data: dict) -> dict:
     """Upgrade *data* in-place from its stored version to CURRENT_VERSION."""
+    if not isinstance(data, dict):
+        raise ValueError("Expected a session object.")
     v = data.get("version", 1)
+    if type(v) is not int:
+        raise ValueError("Session version must be an integer.")
     if v > CURRENT_VERSION:
         raise ValueError(
             f"Session file was saved with a newer version of SessionPrep "
@@ -120,62 +214,176 @@ def _deser_issue(d: dict) -> IssueLocation:
 
 
 def _ser_detector_result(r: DetectorResult) -> dict:
-    return {
+    nonfinite: list[str] = []
+    result = {
         "detector_id": r.detector_id,
         "severity": r.severity.value,
         "summary": r.summary,
         "detail_lines": r.detail_lines,
         "hint": r.hint,
         "error": r.error,
-        "data": _make_json_safe(r.data),
+        "data": _make_json_safe(r.data, nonfinite),
         "issues": [_ser_issue(i) for i in r.issues],
     }
+    if nonfinite:
+        result["nonfinite"] = nonfinite
+    if not r.applicable:
+        result["applicable"] = False
+    return result
 
 
 def _deser_detector_result(d: dict) -> DetectorResult:
+    data = deepcopy(d.get("data", {}))
+    for path, value in d.get("nonfinite", []):
+        parent = data
+        for part in path[:-1]:
+            parent = parent[part]
+        parent[path[-1]] = float(value)
+    if d["detector_id"] == "subsonic" and "per_channel" in data:
+        data["per_channel"] = {int(ch): reading for ch, reading in data["per_channel"].items()}
     return DetectorResult(
         detector_id=d["detector_id"],
         severity=Severity(d["severity"]),
         summary=d.get("summary", ""),
-        data=d.get("data", {}),
+        data=data,
         detail_lines=d.get("detail_lines", []),
         hint=d.get("hint"),
         error=d.get("error"),
         issues=[_deser_issue(i) for i in d.get("issues", [])],
+        applicable=d.get("applicable", True),
     )
+
+
+def _read_verified_results(records: dict, track: TrackContext) -> dict[str, DetectorResult]:
+    results = {}
+    for key, entry in records.items():
+        if (entry["detector_id"] != key or not isinstance(entry.get("data"), dict)
+                or not isinstance(entry.get("applicable", True), bool)):
+            raise ValueError("Invalid saved detector evidence")
+        result = _deser_detector_result(entry)
+        for issue in result.issues:
+            start = issue.sample_start
+            end = start if issue.sample_end is None else issue.sample_end
+            channel = issue.channel
+            if (type(start) is not int or type(end) is not int
+                    or not 0 <= start <= end < track.total_samples
+                    or (channel is not None and (type(channel) is not int or not 0 <= channel < track.channels))):
+                raise ValueError("Invalid saved detector location")
+            low, high = issue.freq_min_hz, issue.freq_max_hz
+            for bound in (low, high):
+                if bound is not None and (type(bound) not in (float, int) or not math.isfinite(bound) or bound < 0):
+                    raise ValueError("Invalid saved detector frequency")
+            if low is not None and high is not None and high < low:
+                raise ValueError("Invalid saved detector frequency range")
+        results[key] = result
+    return results
 
 
 def _ser_processor_result(r: ProcessorResult) -> dict:
-    return {
+    nonfinite: list = []
+    gain_val = r.gain_db if isinstance(r.gain_db, (int, float)) and math.isfinite(float(r.gain_db)) else None
+    result = {
         "processor_id": r.processor_id,
-        "gain_db": r.gain_db,
+        "gain_db": gain_val,
         "classification": r.classification,
         "method": r.method,
-        "data": _make_json_safe(r.data),
+        "data": _make_json_safe(r.data, nonfinite),
         "error": r.error,
     }
+    if gain_val is None and isinstance(r.gain_db, (int, float)):
+        result["gain_db_nonfinite"] = str(r.gain_db)
+    if nonfinite:
+        result["nonfinite"] = nonfinite
+    if r.measurement_key is not None:
+        result["measurement_key"] = asdict(r.measurement_key)
+    return result
 
 
-def _deser_processor_result(d: dict) -> ProcessorResult:
-    return ProcessorResult(
-        processor_id=d["processor_id"],
-        gain_db=d.get("gain_db", 0.0),
-        classification=d.get("classification", ""),
-        method=d.get("method", ""),
-        data=d.get("data", {}),
-        error=d.get("error"),
+_LEGACY_MEASURED_KEYS = (
+    "_measured_window_ms",
+    "_measured_stereo_mode",
+    "_measured_gate_relative_db",
+    "_measured_anchor_spec",
+)
+
+
+def _validate_measurement_key_fields(
+    window_ms: Any, stereo_mode: Any, gate_relative_db: Any, anchor_spec: Any,
+) -> RmsMeasurementKey:
+    if (
+        type(window_ms) is not int
+        or not isinstance(stereo_mode, str)
+        or type(gate_relative_db) not in (int, float)
+        or not math.isfinite(float(gate_relative_db))
+        or not isinstance(anchor_spec, str)
+    ):
+        raise ValueError("Invalid measurement_key in processor result.")
+    return RmsMeasurementKey(
+        window_ms=window_ms,
+        stereo_mode=stereo_mode,
+        gate_relative_db=float(gate_relative_db),
+        anchor_spec=anchor_spec,
     )
 
 
-def _make_json_safe(obj: Any) -> Any:
+def _deser_processor_result(d: dict) -> ProcessorResult:
+    data = deepcopy(d.get("data", {}))
+    for path, value in d.get("nonfinite", []):
+        parent: Any = data
+        for part in path[:-1]:
+            parent = parent[part]
+        parent[path[-1]] = float(value)
+    if "gain_db_nonfinite" in d:
+        gain_db = float(d["gain_db_nonfinite"])
+    else:
+        raw_g = d.get("gain_db", 0.0)
+        gain_db = float(raw_g) if raw_g is not None else 0.0
+    mkey: RmsMeasurementKey | None = None
+    raw_mkey = d.get("measurement_key")
+    if raw_mkey is not None:
+        if not isinstance(raw_mkey, dict) or not {"window_ms", "stereo_mode", "gate_relative_db", "anchor_spec"} <= raw_mkey.keys():
+            raise ValueError("Invalid measurement_key in processor result.")
+        mkey = _validate_measurement_key_fields(
+            raw_mkey["window_ms"],
+            raw_mkey["stereo_mode"],
+            raw_mkey["gate_relative_db"],
+            raw_mkey["anchor_spec"],
+        )
+    elif all(k in data for k in _LEGACY_MEASURED_KEYS):
+        mkey = _validate_measurement_key_fields(
+            data["_measured_window_ms"],
+            data["_measured_stereo_mode"],
+            data["_measured_gate_relative_db"],
+            data["_measured_anchor_spec"],
+        )
+    for k in _LEGACY_MEASURED_KEYS:
+        data.pop(k, None)
+    return ProcessorResult(
+        processor_id=d["processor_id"],
+        gain_db=gain_db,
+        classification=d.get("classification", ""),
+        method=d.get("method", ""),
+        data=data,
+        error=d.get("error"),
+        measurement_key=mkey,
+    )
+
+
+def _make_json_safe(obj: Any, nonfinite: list | None = None, path: tuple = ()) -> Any:
     """Recursively convert non-JSON-serialisable values to safe equivalents."""
     if isinstance(obj, dict):
-        return {k: _make_json_safe(v) for k, v in obj.items()}
+        if nonfinite is None:
+            return {k: _make_json_safe(v) for k, v in obj.items()}
+        return {str(k): _make_json_safe(v, nonfinite, (*path, str(k))) for k, v in obj.items()}
     if isinstance(obj, (list, tuple)):
-        return [_make_json_safe(v) for v in obj]
+        if nonfinite is None:
+            return [_make_json_safe(v) for v in obj]
+        return [_make_json_safe(v, nonfinite, (*path, i)) for i, v in enumerate(obj)]
     if isinstance(obj, float):
         # Handle inf / nan
-        if obj != obj or obj == float("inf") or obj == float("-inf"):  # pylint: disable=comparison-with-itself
+        if not math.isfinite(obj):
+            if nonfinite is not None:
+                nonfinite.append([list(path), str(obj)])
             return None
         return obj
     if hasattr(obj, "value"):  # Enum
@@ -186,7 +394,7 @@ def _make_json_safe(obj: Any) -> Any:
 
 
 def _serialize_track(track: TrackContext) -> dict:
-    return {
+    data = {
         "status": track.status,
         "channels": track.channels,
         "samplerate": track.samplerate,
@@ -207,16 +415,41 @@ def _serialize_track(track: TrackContext) -> dict:
             for k, v in track.processor_results.items()
         },
     }
+    if track.repair_overrides:
+        data["repair_overrides"] = dict(track.repair_overrides)
+    if track.repair_recipe.active:
+        data["repair_recipe"] = asdict(track.repair_recipe)
+    matches_file = track.source_sample_digest is not None and track.detector_sample_digest == track.source_sample_digest
+    if matches_file and track.detector_analysis_key is not None:
+        data["detector_analysis_key"] = track.detector_analysis_key
+    if matches_file:
+        data["detector_sample_digest"] = track.detector_sample_digest
+    if track.source_file_revision is not None:
+        data["source_file_revision"] = track.source_file_revision
+    if matches_file and track.corrected_analysis is not None and track.repair_recipe.active:
+        corrected_payload: dict[str, Any] = {
+            "key": track.corrected_analysis.key,
+            "results": {k: _ser_detector_result(v) for k, v in track.corrected_analysis.results.items()},
+        }
+        if track.corrected_analysis.support_results:
+            corrected_payload["support_results"] = {
+                k: _ser_detector_result(v) for k, v in track.corrected_analysis.support_results.items()}
+        data["corrected_analysis"] = corrected_payload
+    if track.repair_measurements:
+        data["repair_measurements"] = _make_json_safe(track.repair_measurements)
+    if "repair_error" in track._cache:
+        data["repair_error"] = track._cache["repair_error"]
+    if track.manual_gain_db is not None:
+        data["manual_gain_db"] = track.manual_gain_db
+    if track.applied_processors:
+        data["applied_processors"] = list(track.applied_processors)
+    if track.source_file_signature is not None:
+        data["source_file_signature"] = list(track.source_file_signature)
+    return data
 
 
-def _deserialize_track(filename: str, source_dir: str, d: dict) -> TrackContext:
-    filepath = os.path.join(source_dir, filename)
-    # If file no longer exists, mark as error
-    if not os.path.isfile(filepath):
-        status = "Error"
-    else:
-        status = d.get("status", "OK")
-
+def _deserialize_track(filename: str, filepath: str, d: dict, *, output: bool = False) -> TrackContext:
+    status = d.get("status", "OK") if output or os.path.isfile(filepath) else "Error"
     track = TrackContext(
         filename=filename,
         filepath=filepath,
@@ -233,14 +466,56 @@ def _deserialize_track(filename: str, source_dir: str, d: dict) -> TrackContext:
     track.classification_override = d.get("classification_override")
     track.rms_anchor_override = d.get("rms_anchor_override")
     track.processor_skip = set(d.get("processor_skip", []))
+    track.repair_overrides = dict(d.get("repair_overrides", {}))
+    track.repair_recipe = RepairRecipe(**d.get("repair_recipe", {}))
+    track.detector_analysis_key = d.get("detector_analysis_key")
+    track.detector_sample_digest = d.get("detector_sample_digest")
+    track.source_sample_digest = track.detector_sample_digest
+    track.source_file_revision = d.get("source_file_revision")
+    track.repair_measurements = d.get("repair_measurements", {})
+    if d.get("repair_error"):
+        track._cache["repair_error"] = d["repair_error"]
+    track.manual_gain_db = d.get("manual_gain_db")
+    track.applied_processors = list(d.get("applied_processors", []))
+    if d.get("source_file_signature") is not None:
+        track.source_file_signature = tuple(d["source_file_signature"])
     track.detector_results = {
         k: _deser_detector_result(v)
         for k, v in d.get("detector_results", {}).items()
     }
+    verified = d.get("corrected_analysis")
+    if verified and track.repair_recipe.active and track.status == "OK":
+        try:
+            stat = os.stat(filepath)
+            if ((stat.st_size, stat.st_mtime_ns) == track.source_file_signature
+                    and track.source_file_revision is not None
+                    and isinstance(verified, dict) and isinstance(verified.get("key"), str)
+                    and isinstance(verified.get("results"), dict)
+                    and isinstance(verified.get("support_results", {}), dict)):
+                snapshot = CorrectedAnalysis(
+                    verified["key"], _read_verified_results(verified["results"], track),
+                    _read_verified_results(verified.get("support_results", {}), track))
+                revision = file_revision(filepath, stat, allow_digest=False)
+                if revision == track.source_file_revision:
+                    track.corrected_analysis = snapshot
+                elif revision is None:
+                    # Network volumes without a change stamp require a file
+                    # digest. The background planner validates it before reuse.
+                    track._cache["unvalidated_corrected_analysis"] = snapshot
+        except (OSError, KeyError, TypeError, ValueError, IndexError, AttributeError):
+            # An unavailable source or unreadable optional comparison needs a fresh check.
+            track.corrected_analysis = None
     track.processor_results = {
         k: _deser_processor_result(v)
         for k, v in d.get("processor_results", {}).items()
     }
+    if output:
+        track.processed_filepath = d.get("processed_filepath")
+        track.prepared_file_revision = d.get("prepared_file_revision")
+        track.prepared_fader_db = d.get("prepared_fader_db")
+        signature = d.get("prepared_file_signature")
+        if signature is not None:
+            track.prepared_file_signature = tuple(signature)
     return track
 
 
@@ -248,39 +523,71 @@ def _serialize_output_track(track: TrackContext) -> dict:
     d = _serialize_track(track)
     d["filepath"] = track.filepath
     d["processed_filepath"] = track.processed_filepath
+    if track.prepared_file_revision is not None:
+        d["prepared_file_revision"] = track.prepared_file_revision
+    if track.prepared_fader_db is not None:
+        d["prepared_fader_db"] = track.prepared_fader_db
+    if track.prepared_file_signature is not None:
+        d["prepared_file_signature"] = list(track.prepared_file_signature)
     return d
 
 
-def _deserialize_output_track(filename: str, d: dict) -> TrackContext:
-    filepath = d.get("filepath", filename)
-    status = d.get("status", "OK")
+_LAYOUT_SIGNAL_IDS = frozenset(
+    d.id for d in default_detectors() if isinstance(d, TrackDetector) and d.phase == LifecyclePhase.PHASE1
+)
 
-    track = TrackContext(
-        filename=filename,
-        filepath=filepath,
-        audio_data=None,
-        samplerate=d.get("samplerate", 0),
-        channels=d.get("channels", 0),
-        total_samples=d.get("total_samples", 0),
-        bitdepth=d.get("bitdepth", ""),
-        subtype=d.get("subtype", ""),
-        duration_sec=d.get("duration_sec", 0.0),
-        status=status,
-    )
-    track.processed_filepath = d.get("processed_filepath")
-    track.group = d.get("group")
-    track.classification_override = d.get("classification_override")
-    track.rms_anchor_override = d.get("rms_anchor_override")
-    track.processor_skip = set(d.get("processor_skip", []))
-    track.detector_results = {
-        k: _deser_detector_result(v)
-        for k, v in d.get("detector_results", {}).items()
-    }
-    track.processor_results = {
-        k: _deser_processor_result(v)
-        for k, v in d.get("processor_results", {}).items()
-    }
-    return track
+
+def capture_phase1_sources(tracks: list[TrackContext]) -> dict:
+    """Save measurements of the inputs independently of any edits to the layout."""
+    records = {}
+    for track in tracks:
+        if track.status != "OK" or not track.source_file_revision or not track.layout_analysis_key:
+            continue
+        results = {key: _ser_detector_result(result) for key, result in track.detector_results.items()
+                   if key in _LAYOUT_SIGNAL_IDS}
+        if results:
+            records[track.filename] = {
+                "revision": track.source_file_revision,
+                "signature": track.source_file_signature,
+                "settings": track.layout_analysis_key,
+                "results": results,
+            }
+    return records
+
+
+def restore_phase1_source(track: TrackContext, record: dict | None, verification) -> bool:
+    """Reuse a complete input measurement only when the original file still matches."""
+    try:
+        if (not isinstance(record, dict) or record["settings"] != verification.layout_settings_key
+                or record["results"].keys() != verification.layout_ids
+                or tuple(record["signature"]) != track.source_file_signature):
+            return False
+        stat = os.stat(track.filepath)
+        revision = file_revision(track.filepath, stat, allow_digest=False)
+        if (not revision or revision != record["revision"]
+                or (stat.st_size, stat.st_mtime_ns) != track.source_file_signature):
+            return False
+        results = _read_verified_results(record["results"], track)
+    except (OSError, TypeError, KeyError, ValueError, IndexError, AttributeError):
+        return False
+    track.detector_results.update(results)
+    track.layout_analysis_key = verification.layout_settings_key
+    track.source_file_revision = revision
+    return True
+
+
+def restore_layout_sources(data: dict, default_folder: str) -> str | None:
+    """Rebind Phase 2 tracks to their routed sources, including legacy sessions."""
+    if not data.get("topology_applied"):
+        return None
+    layout_dir = data.get("topology_dir") or os.path.join(data["source_dir"], default_folder)
+    for track in data.get("tracks", []):
+        track.filepath = os.path.join(layout_dir, track.filename)
+        if not os.path.isfile(track.filepath):
+            track.status = "Error"
+        elif track.status == "Error":
+            track.status = "OK"
+    return layout_dir
 
 
 # ---------------------------------------------------------------------------
@@ -382,12 +689,14 @@ def serialize_session_state(data: dict) -> dict:
         "source_dir": data.get("source_dir", ""),
         "active_config_preset": data.get("active_config_preset", "Default"),
         "session_config": data.get("session_config"),
+        "session_config_overrides": data.get("session_config_overrides"),
         "session_groups": data.get("session_groups", []),
         "daw_state": _make_json_safe(data.get("daw_state", {})),
         "tracks": {
             track.filename: _serialize_track(track)
             for track in data.get("tracks", [])
         },
+        "phase1_sources": data.get("phase1_sources", {}),
         "output_tracks": {
             track.filename: _serialize_output_track(track)
             for track in data.get("output_tracks", [])
@@ -398,7 +707,10 @@ def serialize_session_state(data: dict) -> dict:
             for e in data.get("transfer_manifest", [])
         ],
         "topology_applied": data.get("topology_applied", False),
+        "topology_dir": data.get("topology_dir"),
         "prepare_state": data.get("prepare_state", "none"),
+        "prepare_errors": data.get("prepare_errors", []),
+        "output_gain_adjustments": data.get("output_gain_adjustments", {}),
         "base_transfer_manifest": [
             _ser_transfer_entry(e)
             for e in data.get("base_transfer_manifest", [])
@@ -409,19 +721,120 @@ def serialize_session_state(data: dict) -> dict:
         "active_daw_processor_id": data.get("active_daw_processor_id"),
     }
 
+def _validate_daw_state(states: dict) -> None:
+    """Check the folder data consumed by the bundled adapters and their tree."""
+    for processor_id, state in states.items():
+        base, _, index = processor_id.partition("_")
+        if base not in ("dawproject", "protools") or (index and not index.isdecimal()):
+            continue
+        if not isinstance(state, dict):
+            raise ValueError(f"Expected an object for DAW state '{processor_id}'.")
+        folders = state.get("folders", [])
+        if not isinstance(folders, list):
+            raise ValueError(f"Invalid folders for '{processor_id}'.")
+        folder_ids = set()
+        for folder in folders:
+            if (not isinstance(folder, dict) or not isinstance(folder.get("id"), str)
+                    or not isinstance(folder.get("name"), str) or folder["id"] in folder_ids
+                    or type(folder.get("index", 0)) is not int
+                    or not isinstance(folder.get("folder_type", "basic"), str)
+                    or not isinstance(folder.get("parent_id"), (str, type(None)))):
+                raise ValueError(f"Invalid or duplicate folder in '{processor_id}'.")
+            folder_ids.add(folder["id"])
+        assignments = state.get("assignments", {})
+        if not isinstance(assignments, dict) or any(not isinstance(v, str) for v in assignments.values()):
+            raise ValueError(f"Invalid folder assignments for '{processor_id}'.")
+        order = state.get("track_order", {})
+        if not isinstance(order, dict) or any(
+                not isinstance(tracks, list) or any(not isinstance(name, str) for name in tracks)
+                for tracks in order.values()):
+            raise ValueError(f"Invalid track order for '{processor_id}'.")
+        if "bus_fader_overrides" in state:
+            overrides = state["bus_fader_overrides"]
+            if not isinstance(overrides, dict) or any(
+                not isinstance(k, str)
+                or isinstance(v, bool)
+                or not isinstance(v, (int, float))
+                or not math.isfinite(float(v))
+                for k, v in overrides.items()
+            ):
+                raise ValueError(f"Invalid bus fader overrides for '{processor_id}'.")
+        if "signal_flow" in state and state["signal_flow"] is not None and not isinstance(state["signal_flow"], dict):
+            raise ValueError(f"Invalid signal flow cache for '{processor_id}'.")
+        if "strip_overrides" in state:
+            so = state["strip_overrides"]
+            if not isinstance(so, dict) or any(
+                not isinstance(k, str) or not isinstance(v, dict)
+                for k, v in so.items()
+            ):
+                raise ValueError(f"Invalid strip silence overrides for '{processor_id}'.")
+
+
+def _validate_editable_fields(raw: dict) -> None:
+    for group in raw.get("session_groups", []):
+        if not isinstance(group, dict):
+            raise ValueError("Each session group must be an object.")
+        for key in ("name", "color", "daw_target", "match_method", "match_pattern"):
+            if key in group and not isinstance(group[key], str):
+                raise ValueError(f"Invalid session group '{key}': expected text.")
+        if "gain_linked" in group and not isinstance(group["gain_linked"], bool):
+            raise ValueError("Invalid session group 'gain_linked': expected a boolean.")
+        if "strip_silence" in group and not isinstance(group["strip_silence"], bool):
+            raise ValueError("Invalid session group 'strip_silence': expected a boolean.")
+    for pair in raw.get("prepare_errors", []):
+        if not isinstance(pair, (list, tuple)) or len(pair) != 2 or not all(isinstance(v, str) for v in pair):
+            raise ValueError("Each Prepare error must contain a filename and message.")
+    for name, advice in raw.get("output_gain_adjustments", {}).items():
+        if not isinstance(advice, dict) or not {"peak_db", "reduction_db"} <= advice.keys():
+            raise ValueError(f"Incomplete output gain adjustment for '{name}'.")
+        for key in ("peak_db", "reduction_db", "gain_db", "target_gain_db"):
+            if key in advice and (type(advice[key]) not in (float, int) or not math.isfinite(advice[key])):
+                raise ValueError(f"Invalid '{key}' in output gain adjustment for '{name}'.")
+    _validate_daw_state(raw.get("daw_state", {}))
+
+
 def deserialize_session_state(raw: dict) -> dict:
     """Deserialize a JSON-safe dict back into a session state dict."""
     raw = _migrate(raw)
+    for key, kind in (
+        ("source_dir", str), ("project_name", str), ("active_config_preset", str),
+        ("use_processed", bool), ("topology_applied", bool), ("recursive_scan", bool),
+        ("session_groups", list), ("tracks", dict), ("output_tracks", dict), ("daw_state", dict),
+        ("prepare_errors", list), ("output_gain_adjustments", dict), ("prepare_state", str),
+    ):
+        if key in raw and not isinstance(raw[key], kind):
+            raise ValueError(f"Invalid session field '{key}': expected {kind.__name__}.")
+    for key in ("topology_dir", "active_daw_processor_id"):
+        if raw.get(key) is not None and not isinstance(raw[key], str):
+            raise ValueError(f"Invalid session field '{key}': expected text.")
+    _validate_editable_fields(raw)
+    snapshot = raw.get("session_config")
+    overrides = raw.get("session_config_overrides")
+    for config in (snapshot, overrides):
+        if config is not None and not isinstance(config, dict):
+            raise ValueError("Session configuration must be an object.")
+    for config in (snapshot, resolve_session_config({}, overrides or {})):
+        if config:
+            for section in ("analysis", "presentation", "detectors", "processors", "daw_processors"):
+                values = config.get(section, {})
+                if not isinstance(values, dict):
+                    raise ValueError(f"Invalid session configuration: '{section}' must be an object.")
+                if section in ("detectors", "processors", "daw_processors") and any(
+                        not isinstance(component, dict) for component in values.values()):
+                    raise ValueError(f"Invalid session configuration: '{section}' contains an invalid component.")
+            errors = validate_structured_config(config)
+            if errors:
+                raise ValueError(f"Invalid session configuration: {errors[0].key}: {errors[0].message}")
 
     source_dir = raw.get("source_dir", "")
-
+    track_dir = (raw.get("topology_dir") or source_dir) if raw.get("topology_applied") else source_dir
     tracks = [
-        _deserialize_track(fname, source_dir, tdata)
+        _deserialize_track(fname, os.path.join(track_dir, fname), tdata)
         for fname, tdata in raw.get("tracks", {}).items()
     ]
 
     output_tracks = [
-        _deserialize_output_track(fname, tdata)
+        _deserialize_track(fname, tdata.get("filepath", fname), tdata, output=True)
         for fname, tdata in raw.get("output_tracks", {}).items()
     ]
 
@@ -435,14 +848,19 @@ def deserialize_session_state(raw: dict) -> dict:
         "source_dir": source_dir,
         "active_config_preset": raw.get("active_config_preset", "Default"),
         "session_config": raw.get("session_config"),
+        "session_config_overrides": raw.get("session_config_overrides"),
         "session_groups": raw.get("session_groups", []),
         "daw_state": raw.get("daw_state", {}),
         "tracks": tracks,
+        "phase1_sources": raw.get("phase1_sources", {}),
         "output_tracks": output_tracks,
         "topology": topology,
         "transfer_manifest": transfer_manifest,
         "topology_applied": raw.get("topology_applied", False),
+        "topology_dir": raw.get("topology_dir"),
         "prepare_state": raw.get("prepare_state", "none"),
+        "prepare_errors": raw.get("prepare_errors", []),
+        "output_gain_adjustments": raw.get("output_gain_adjustments", {}),
         "base_transfer_manifest": [
             _deser_transfer_entry(e)
             for e in raw.get("base_transfer_manifest", [])
@@ -451,6 +869,7 @@ def deserialize_session_state(raw: dict) -> dict:
         "recursive_scan": raw.get("recursive_scan", False),
         "project_name": raw.get("project_name", ""),
         "active_daw_processor_id": raw.get("active_daw_processor_id"),
+        "migrated_from_v7": bool(raw.get("_migrated_from_v7", False)),
     }
 
 def save_session(path: str, data: dict) -> None:
@@ -460,7 +879,7 @@ def save_session(path: str, data: dict) -> None:
     types except for ``TrackContext`` objects under ``"tracks"``).
     """
     payload = serialize_session_state(data)
-    with open(path, "w", encoding="utf-8") as fh:
+    with atomic_writer(path) as fh:
         json.dump(payload, fh, indent=2, ensure_ascii=False)
 
 
@@ -479,10 +898,10 @@ def load_session(path: str) -> dict:
     Raises ``ValueError`` on version mismatch or missing required fields.
     Raises ``json.JSONDecodeError`` / ``OSError`` on file errors.
     """
-    with open(path, "r", encoding="utf-8") as fh:
+    with open(path, encoding="utf-8") as fh:
         raw = json.load(fh)
 
-    if not raw.get("source_dir"):
+    if not isinstance(raw, dict) or not raw.get("source_dir"):
         raise ValueError("Session file is missing 'source_dir'.")
 
     return deserialize_session_state(raw)

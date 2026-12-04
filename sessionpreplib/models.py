@@ -1,11 +1,53 @@
 from __future__ import annotations
 
+import builtins
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
-from typing import Any
+from typing import Any, TypedDict
 
 import numpy as np
+
+from .repairs import RepairRecipe
+
+
+class ConfigError(Exception):
+    """Raised when configuration validation fails."""
+
+
+VALID_PARAM_IMPACT_SCOPES: frozenset[str] = frozenset({
+    "phase1",
+    "phase2",
+    "phase3",
+    "display",
+    "restart",
+})
+
+PARAM_IMPACT_LABELS: dict[str, str] = {
+    "phase1": "Re-runs Phase 1",
+    "phase2": "Re-runs Phase 2",
+    "phase3": "Applies in Phase 3",
+    "display": "Display only",
+    "restart": "Requires restart",
+}
+
+
+@dataclass(frozen=True)
+class ParamHelp:
+    """Structured user-facing behavioral documentation for a :class:`ParamSpec`.
+
+    Pure data (GUI-agnostic) consumed by Preferences and Session Config help
+    docks, popovers, tooltips, and documentation generators.
+    """
+
+    summary: str
+    what_it_controls: str
+    option_effects: dict[Any, str] | None = None
+    effect_low: str | None = None
+    effect_high: str | None = None
+    when_to_adjust: tuple[str, ...] = ()
+    interactions: tuple[str, ...] = ()
+    impact_scope: str = ""
 
 
 @dataclass(frozen=True)
@@ -17,7 +59,7 @@ class ParamSpec:
     valid range, allowed values, and human-readable labels.
     """
     key: str
-    type: type | tuple              # expected Python type(s)
+    type: builtins.type | tuple[builtins.type, ...]  # expected Python type(s)
     default: Any
     label: str                       # short UI label
     description: str = ""            # longer tooltip / help text
@@ -25,11 +67,14 @@ class ParamSpec:
     max: float | int | None = None   # inclusive upper bound (unless max_exclusive)
     min_exclusive: bool = False
     max_exclusive: bool = False
-    choices: list | None = None      # allowed string values
-    item_type: type | None = None    # element type for list fields
+    choices: list[Any] | None = None      # allowed string values
+    choice_labels: dict[Any, str] | None = None  # optional GUI display labels per choice (never read by library)
+    item_type: builtins.type | None = None    # element type for list fields
     nullable: bool = False           # True if None is valid
     presentation_only: bool = False  # True → changing this key never requires re-analysis
     widget_hint: str | None = None   # rendering hint for the GUI widget factory (never read by the library)
+    group: str | None = None         # optional semantic section card title in GUI
+    help: ParamHelp | None = None    # optional structured behavioral documentation
 
 
 class Severity(Enum):
@@ -86,6 +131,95 @@ class DetectorResult:
     hint: str | None = None
     error: str | None = None
     issues: list[IssueLocation] = field(default_factory=list)
+    applicable: bool = True
+
+
+@dataclass(frozen=True)
+class CorrectedAnalysis:
+    """Detector evidence measured on one complete repair at unity gain."""
+
+    key: str
+    results: dict[str, DetectorResult]
+    support_results: dict[str, DetectorResult] = field(default_factory=dict, repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class RmsMeasurementKey:
+    """Analysis settings under which a Peak-Capped RMS measurement was taken."""
+
+    window_ms: int
+    stereo_mode: str
+    gate_relative_db: float
+    anchor_spec: str
+
+
+class NormalizationData(TypedDict, total=False):
+    """Typed payload carried in PeakCappedRmsProcessor ``ProcessorResult.data``."""
+
+    gain_db_individual: float
+    mode: str
+    governing: str
+    is_manual_override: bool
+    forced_by_pattern: bool
+    rms_anchor_active: bool
+    boost_clamped: bool
+    noise_floor_held: bool
+    target_peak: float
+    target_rms: float
+    max_gain_db: float
+    detected_peak_db: float
+    detected_rms_db: float
+    rms_max_db: float
+    rms_anchor_label: str
+    effective_window_ms: float
+    governing_peak_sample: int | None
+    governing_peak_time_s: float | None
+    next_peak_db: float | None
+    next_peak_sample: int | None
+    next_peak_time_s: float | None
+    next_peak_exclusion_ms: float
+    gain_for_peak: float
+    gain_for_rms: float
+    effective_crest_db: float
+    stereo_mode: str
+    rms_weighting: str
+    source_true_peak_db: float | None
+    post_peak_db: float
+    post_rms_db: float
+    post_true_peak_db: float | None
+    true_peak_unverified: bool
+    peak_warning_level: str
+    fader_offset: float
+    fader_rebalance_shift: float
+    group_limited: bool
+    group_governing_track: str | None
+    group_governing_constraint: str | None
+
+
+class ProToolsDawState(TypedDict, total=False):
+    """Persisted per-instance state for Pro Tools templates in ``SessionContext.daw_state``."""
+
+    folders: list[dict[str, Any]]
+    assignments: dict[str, str]
+    track_order: dict[str, list[str]]
+    bus_fader_overrides: dict[str, float]
+    strip_overrides: dict[str, dict[str, Any]]
+    signal_flow: dict[str, Any] | None
+    template_path: str
+    output_path: str
+
+
+class DawprojectDawState(TypedDict, total=False):
+    """Persisted per-instance state for DAWproject templates in ``SessionContext.daw_state``."""
+
+    folders: list[dict[str, Any]]
+    assignments: dict[str, str]
+    track_order: dict[str, list[str]]
+    bus_fader_overrides: dict[str, float]
+    strip_overrides: dict[str, dict[str, Any]]
+    signal_flow: dict[str, Any] | None
+    template_path: str
+    output_path: str
 
 
 @dataclass
@@ -96,6 +230,7 @@ class ProcessorResult:
     method: str
     data: dict[str, Any] = field(default_factory=dict)
     error: str | None = None
+    measurement_key: RmsMeasurementKey | None = None
 
 
 @dataclass
@@ -144,6 +279,20 @@ class TrackContext:
     applied_processors: list[str] = field(default_factory=list)
     processor_skip: set[str] = field(default_factory=set)
     _cache: dict[str, Any] = field(default_factory=dict, repr=False)
+    repair_overrides: dict[str, bool | float] = field(default_factory=dict)
+    repair_recipe: RepairRecipe = field(default_factory=RepairRecipe)
+    repair_measurements: dict[str, Any] = field(default_factory=dict)
+    manual_gain_db: float | None = None
+    prepared_fader_db: float | None = None
+    prepared_file_signature: tuple[int, int] | None = None
+    prepared_file_revision: str | None = None
+    source_file_signature: tuple[int, int] | None = None
+    detector_analysis_key: str | None = None
+    corrected_analysis: CorrectedAnalysis | None = None
+    source_file_revision: str | None = None
+    detector_sample_digest: str | None = None
+    source_sample_digest: str | None = None
+    layout_analysis_key: str | None = None
 
 
 @dataclass
@@ -161,22 +310,50 @@ class TransferEntry:
 
 
 @dataclass
+class FormatConsensus:
+    """Session-wide dominant format and length consensus."""
+    most_common_sr: int | None = None
+    most_common_bd: str | None = None
+    most_common_len: int | None = None
+    most_common_len_fmt: str | None = None
+
+
+@dataclass
+class GainStagingSummary:
+    """Session-wide fader rebalance and anchor offsets for one audio processor."""
+    fader_rebalance_shift: float = 0.0
+    anchor_offset: float = 0.0
+
+
+@dataclass
+class ExecutionReceipts:
+    """Runtime receipts and error records from Prepare / Execute passes."""
+    executed_files: dict[str, dict[str, Any]] = field(default_factory=dict)
+    execute_errors: list[tuple[str, str]] = field(default_factory=list)
+    prepared_files: list[str] = field(default_factory=list)
+
+
+@dataclass
 class SessionContext:
     tracks: list[TrackContext]
     config: dict[str, Any]
     groups: dict[str, str] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
-    detectors: list = field(default_factory=list)
-    processors: list = field(default_factory=list)
-    daw_state: dict[str, Any] = field(default_factory=dict)
+    detectors: list[Any] = field(default_factory=list)
+    processors: list[Any] = field(default_factory=list)
+    daw_state: dict[str, dict[str, Any]] = field(default_factory=dict)
     daw_command_log: list[DawCommandResult] = field(default_factory=list)
     prepare_state: str = "none"
     # Channel topology: None means "not yet configured" (use build_default_topology)
-    topology: Any = None  # TopologyMapping | None — typed as Any to avoid circular import
+    topology: Any = None  # TopologyMapping | None — acyclic bottom-layer model
     output_tracks: list[TrackContext] = field(default_factory=list)
     transfer_manifest: list[TransferEntry] = field(default_factory=list)
     base_transfer_manifest: list[TransferEntry] = field(default_factory=list)
     project_name: str = ""
+    session_detector_results: dict[str, list[DetectorResult]] = field(default_factory=dict)
+    format_consensus: FormatConsensus = field(default_factory=FormatConsensus)
+    gain_staging: dict[str, GainStagingSummary] = field(default_factory=dict)
+    execution_receipts: ExecutionReceipts = field(default_factory=ExecutionReceipts)
 
 
 @dataclass

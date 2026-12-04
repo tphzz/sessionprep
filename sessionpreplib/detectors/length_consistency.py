@@ -36,7 +36,11 @@ class LengthConsistencyDetector(SessionDetector):
         if not ok_tracks:
             return []
 
-        most_common_sr = session.config.get("_most_common_sr")
+        most_common_sr = (
+            session.format_consensus.most_common_sr
+            if session.format_consensus.most_common_sr is not None
+            else session.config.get("_most_common_sr")
+        )
         if most_common_sr is None:
             # Compute it ourselves if format_consistency hasn't run
             from collections import Counter as C
@@ -64,25 +68,27 @@ class LengthConsistencyDetector(SessionDetector):
         most_common_len = eq_len_counter.most_common(1)[0][0]
         most_common_len_fmt = format_duration(int(most_common_len), int(most_common_sr))
 
-        # Store for other consumers
+        # Store on typed session consensus (and mirror to config for legacy consumers)
+        session.format_consensus.most_common_len = most_common_len
+        session.format_consensus.most_common_len_fmt = most_common_len_fmt
         session.config["_most_common_len"] = most_common_len
         session.config["_most_common_len_fmt"] = most_common_len_fmt
 
         results = []
         for t in ok_tracks:
-            eq = track_eq_map.get(t.filename)
-            if eq is None:
+            eq_val = track_eq_map.get(t.filename)
+            if eq_val is None:
                 continue
-            if eq != int(most_common_len):
-                eq_fmt = format_duration(int(eq), int(most_common_sr))
+            if eq_val != int(most_common_len):
+                eq_fmt = format_duration(int(eq_val), int(most_common_sr))
                 results.append(DetectorResult(
                     detector_id=self.id,
                     severity=Severity.INFO,
-                    summary=f"length mismatch ({int(eq)} samples / {eq_fmt})",
+                    summary=f"length mismatch ({int(eq_val)} samples / {eq_fmt})",
                     data={
                         "expected_samples": int(most_common_len),
                         "expected_duration_fmt": most_common_len_fmt,
-                        "actual_samples": int(eq),
+                        "actual_samples": int(eq_val),
                         "actual_duration_fmt": eq_fmt,
                         "filename": t.filename,
                     },

@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+from enum import IntEnum
 import json
 import os
 
-from PySide6.QtCore import Qt, Signal, QUrl, QMimeData, QPoint
+from PySide6.QtCore import QEvent, Qt, Signal, QUrl, QMimeData, QPoint
 from PySide6.QtGui import QColor, QDrag, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QLabel,
@@ -14,18 +15,35 @@ from PySide6.QtWidgets import (
     QTreeWidget,
 )
 
-from ..theme import COLORS
+from ..theme import COLORS, CONTENT_INSET
 from ..widgets import BatchEditTableWidget
 
 # ── Constants ────────────────────────────────────────────────────────────────
+
+
+class TrackCol(IntEnum):
+    """Column indices for the Phase 2 track table."""
+
+    FILE = 0
+    CHANNELS = 1
+    ANALYSIS = 2
+    CLASSIFICATION = 3
+    MODE = 3
+    GAIN = 4
+    ANCHOR = 5
+    GROUP = 6
+    PROCESSING = 7
+
 
 _TAB_SUMMARY = 0
 _TAB_FILE = 1
 _TAB_GROUPS = 2
 _TAB_SESSION = 3
 
-_PAGE_PROGRESS = 0
-_PAGE_TABS = 1
+# Groups and Config use the regular pane inset.
+DETAIL_TAB_INSET = CONTENT_INSET
+
+_PAGE_TABS = 0
 
 _PHASE_TOPOLOGY = 0
 _PHASE_ANALYSIS = 1
@@ -41,13 +59,13 @@ _MIME_TRACKS = "application/x-sessionprep-tracks"
 
 # ── Helper functions ─────────────────────────────────────────────────────────
 
-def _make_analysis_cell(html: str, sort_key: int) -> tuple[QLabel, '_SortableItem']:
+def _make_analysis_cell(html: str, sort_key: int) -> tuple[QLabel, _SortableItem]:
     """Create a QLabel + hidden sort item for the Analysis column."""
     lbl = QLabel(html)
     lbl.setStyleSheet(
         "QLabel { background: transparent; font-size: 8pt;"
         " font-family: Consolas, monospace; padding: 0 4px; }")
-    lbl.setTextFormat(Qt.RichText)
+    lbl.setTextFormat(Qt.TextFormat.RichText)
     item = _SortableItem("", sort_key)
     return lbl, item
 
@@ -77,7 +95,7 @@ class _HelpBrowser(QTextBrowser):
         self.setMouseTracking(True)
 
     def mouseMoveEvent(self, event):
-        anchor = self.anchorAt(event.pos())
+        anchor = self.anchorAt(event.position().toPoint())
         if anchor.startswith("detector:"):
             det_id = anchor[len("detector:"):]
             html = self._help_map.get(det_id)
@@ -96,11 +114,43 @@ class _HelpBrowser(QTextBrowser):
 class _DraggableTrackTable(BatchEditTableWidget):
     """BatchEditTableWidget with file-drag support for external applications."""
 
+    # The File column takes the free width but never less than this; when the
+    # pane is narrower than all columns the table scrolls horizontally.
+    FILE_COLUMN_MIN_WIDTH = 160  # = table_layout.TRACK_TABLE_FILE_MIN_WIDTH
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setDragEnabled(True)
         self.setDefaultDropAction(Qt.CopyAction)
+        self.setTextElideMode(Qt.ElideMiddle)   # long names keep their extension
         self._source_dir: str | None = None
+        self._fitting_file_column = False
+
+    def fit_file_column(self, *_args) -> None:
+        """Give column 0 the remaining width, at least FILE_COLUMN_MIN_WIDTH."""
+        if self._fitting_file_column or self.columnCount() == 0:
+            return
+        header = self.horizontalHeader()
+        others = sum(header.sectionSize(c) for c in range(1, self.columnCount())
+                     if not header.isSectionHidden(c))
+        width = max(self.FILE_COLUMN_MIN_WIDTH, self.viewport().width() - others)
+        if header.sectionSize(0) != width:
+            self._fitting_file_column = True
+            try:
+                header.resizeSection(0, width)
+            finally:
+                self._fitting_file_column = False
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.fit_file_column()
+
+    def viewportEvent(self, event):
+        # A vertical scroll bar appearing narrows the viewport, not the table.
+        result = super().viewportEvent(event)
+        if event.type() == QEvent.Resize:
+            self.fit_file_column()
+        return result
 
     def set_source_dir(self, path: str | None):
         self._source_dir = path
@@ -144,7 +194,7 @@ class _SetupDragTable(BatchEditTableWidget):
         entry_ids: set[str] = set()
         for item in items:
             if item.column() == 0 and item.text():  # col 0 = Track Name
-                eid = item.data(Qt.UserRole)
+                eid = item.data(Qt.ItemDataRole.UserRole)
                 entry_ids.add(eid if eid else item.text())
         if not entry_ids:
             return super().mimeData(items)
@@ -176,7 +226,7 @@ class _SetupDragTable(BatchEditTableWidget):
         w = max(fm.horizontalAdvance(ln) for ln in lines) + 12
         h = line_h * len(lines) + 6
         pix = QPixmap(w, h)
-        pix.fill(Qt.transparent)
+        pix.fill(Qt.GlobalColor.transparent)
         painter = QPainter(pix)
         painter.setOpacity(0.75)
         painter.fillRect(pix.rect(), QColor(COLORS["accent"]))
@@ -220,8 +270,8 @@ class _FolderDropTree(QTreeWidget):
 
     def mimeData(self, items):
         filenames = [
-            it.data(0, Qt.UserRole) for it in items
-            if it.data(0, Qt.UserRole + 1) == "track"
+            it.data(0, Qt.ItemDataRole.UserRole) for it in items
+            if it.data(0, Qt.ItemDataRole.UserRole + 1) == "track"
         ]
         if not filenames:
             return None  # block drag of non-track items (folders)
@@ -253,14 +303,14 @@ class _FolderDropTree(QTreeWidget):
         item = self.itemAt(pos)
         if not item:
             return None, -1
-        kind = item.data(0, Qt.UserRole + 1)
+        kind = item.data(0, Qt.ItemDataRole.UserRole + 1)
         if kind == "folder":
-            return item.data(0, Qt.UserRole), -1
+            return item.data(0, Qt.ItemDataRole.UserRole), -1
         if kind == "track":
             parent = item.parent()
-            if not parent or parent.data(0, Qt.UserRole + 1) != "folder":
+            if not parent or parent.data(0, Qt.ItemDataRole.UserRole + 1) != "folder":
                 return None, -1
-            folder_id = parent.data(0, Qt.UserRole)
+            folder_id = parent.data(0, Qt.ItemDataRole.UserRole)
             idx = parent.indexOfChild(item)
             rect = self.visualItemRect(item)
             mid = rect.top() + rect.height() // 2
@@ -283,7 +333,7 @@ class _FolderDropTree(QTreeWidget):
         folder_id, idx = self._resolve_drop(pos)
         if folder_id is not None:
             item = self.itemAt(pos)
-            if item and item.data(0, Qt.UserRole + 1) == "track":
+            if item and item.data(0, Qt.ItemDataRole.UserRole + 1) == "track":
                 self._update_insert_line(item, pos.y())
             else:
                 self._clear_insert_line()
@@ -347,8 +397,8 @@ class _FolderDropTree(QTreeWidget):
         if event.key() in (Qt.Key_Delete, Qt.Key_Backspace):
             filenames = []
             for item in self.selectedItems():
-                if item.data(0, Qt.UserRole + 1) == "track":
-                    filenames.append(item.data(0, Qt.UserRole))
+                if item.data(0, Qt.ItemDataRole.UserRole + 1) == "track":
+                    filenames.append(item.data(0, Qt.ItemDataRole.UserRole))
             if filenames:
                 self.tracks_unassigned.emit(filenames)
             return

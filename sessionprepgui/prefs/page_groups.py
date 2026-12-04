@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import copy
-from typing import Callable
+from collections.abc import Callable
 
-from PySide6.QtGui import QFont
+from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (
     QLabel,
     QVBoxLayout,
@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
 )
 
 from .config_pages import GroupsTableWidget
+from .param_form import SETTINGS_PAGE_MARGIN
 from .preset_panel import NamedPresetPanel
 
 
@@ -32,12 +33,15 @@ class GroupsPage(QWidget):
         live color table.
     """
 
+    groupsChanged = Signal()
+
     def __init__(self, color_provider: Callable,
                  all_colors_provider: Callable | None = None, parent=None):
         super().__init__(parent)
         self._color_provider = color_provider
         self._all_colors_provider = all_colors_provider
         self._presets_data: dict[str, list[dict]] = {}
+        self._filter_query = ""
         self._init_ui()
 
     # ── Page interface ────────────────────────────────────────────────
@@ -60,14 +64,30 @@ class GroupsPage(QWidget):
         config.setdefault("app", {})["active_group_preset"] = (
             self._panel.current_name)
 
+    def current_values(self) -> dict:
+        """Return the current group preset state, including visible edits."""
+        presets = copy.deepcopy(self._presets_data)
+        current = self._panel.current_name
+        if current:
+            presets[current] = self._groups_widget.get_groups()
+        return {
+            "group_presets": presets,
+            "active_group_preset": current,
+        }
+
     def active_preset_name(self) -> str:
         return self._panel.current_name
+
+    def apply_filter(self, query: str) -> int:
+        """Filter visible rows in the active group preset table."""
+        self._filter_query = query.strip()
+        return self._groups_widget.apply_filter(self._filter_query)
 
     # ── UI setup ─────────────────────────────────────────────────────
 
     def _init_ui(self) -> None:
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setContentsMargins(*(SETTINGS_PAGE_MARGIN,) * 4)
         layout.setSpacing(8)
 
         desc = QLabel(
@@ -90,21 +110,15 @@ class GroupsPage(QWidget):
         self._panel.preset_deleted.connect(self._on_deleted)
         layout.addWidget(self._panel)
 
-        # Reset-to-default button (groups-specific, not generic)
-        from PySide6.QtWidgets import QHBoxLayout, QPushButton
-        reset_row = QHBoxLayout()
-        reset_row.setContentsMargins(0, 0, 0, 0)
-        reset_btn = QPushButton("Reset to Default")
+        reset_btn = self._panel.add_trailing_button("Restore Defaults")
         reset_btn.setToolTip(
             "Replace the current preset's groups with the built-in defaults")
         reset_btn.clicked.connect(self._on_reset_default)
-        reset_row.addStretch()
-        reset_row.addWidget(reset_btn)
-        layout.addLayout(reset_row)
 
         self._groups_widget = GroupsTableWidget(
             color_provider=self._color_provider,
             all_colors_provider=self._all_colors_provider)
+        self._groups_widget.groups_changed.connect(self.groupsChanged.emit)
         layout.addWidget(self._groups_widget, 1)
 
     # ── Color refresh ─────────────────────────────────────────────────
@@ -118,6 +132,8 @@ class GroupsPage(QWidget):
     def _load_preset(self, name: str) -> None:
         groups = self._presets_data.get(name, [])
         self._groups_widget.set_groups(groups)
+        if self._filter_query:
+            self._groups_widget.apply_filter(self._filter_query)
 
     def _save_current(self) -> None:
         name = self._panel.current_name
@@ -130,33 +146,39 @@ class GroupsPage(QWidget):
         if old and old in self._presets_data:
             self._presets_data[old] = self._groups_widget.get_groups()
         self._load_preset(new)
+        self.groupsChanged.emit()
 
     def _on_added(self, name: str) -> None:
         self._presets_data[name] = []
         self._load_preset(name)
+        self.groupsChanged.emit()
 
     def _on_duplicated(self, source: str, new: str) -> None:
         self._presets_data[new] = copy.deepcopy(
             self._presets_data.get(source, []))
         self._load_preset(new)
+        self.groupsChanged.emit()
 
     def _on_renamed(self, old: str, new: str) -> None:
         self._presets_data[new] = self._presets_data.pop(old, [])
+        self.groupsChanged.emit()
 
     def _on_deleted(self, name: str) -> None:
         self._presets_data.pop(name, None)
         self._load_preset(self._panel.current_name)
+        self.groupsChanged.emit()
 
     def _on_reset_default(self) -> None:
         from ..settings import _DEFAULT_GROUPS
         from PySide6.QtWidgets import QMessageBox
         current = self._panel.current_name
         reply = QMessageBox.question(
-            self, "Reset to Default",
+            self, "Restore Defaults",
             f"Replace all groups in \u201c{current}\u201d with the "
             f"built-in defaults?\n\nThis cannot be undone.",
-            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
-        if reply != QMessageBox.Yes:
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+        if reply != QMessageBox.StandardButton.Yes:
             return
         self._presets_data[current] = copy.deepcopy(_DEFAULT_GROUPS)
         self._load_preset(current)
+        self.groupsChanged.emit()

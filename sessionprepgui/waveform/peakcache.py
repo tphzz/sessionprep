@@ -27,11 +27,17 @@ Binary ``.peaks`` format
 
 from __future__ import annotations
 
+import hashlib
+import math
 import os
 import struct
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from sessionpreplib.topology import TopologyEntry
 
 # Samples-per-bin for each mip level (ascending = coarser)
 MIP_BINS = (256, 1024, 4096, 16384)
@@ -86,24 +92,18 @@ def build_peaks(
     n_samples, n_channels = audio_data.shape
     levels: list[MipLevel] = []
 
-    # Force contiguous memory per channel once to avoid slow strided reductions.
-    # Taking .min(axis=1) on a (bins, spb, channels) array is catastrophically
-    # slow for stereo files because it traverses the non-contiguous spb axis.
+    # Reduce contiguous channels and include the last, possibly short, bin.
     channel_arrays = [np.ascontiguousarray(audio_data[:, c]) for c in range(n_channels)]
 
     for spb in MIP_BINS:
-        n_bins = n_samples // spb
-        if n_bins < 1:
-            continue
-        usable = n_bins * spb
-        
+        if not n_samples or (spb > n_samples and spb != MIP_BINS[0]):
+            break
+        starts = np.arange(0, n_samples, spb)
+
         ch_data = []
         for c_array in channel_arrays:
-            # Reshape contiguous 1D channel array to (n_bins, spb)
-            c_reshaped = c_array[:usable].reshape(n_bins, spb)
-            # Reductions over the contiguous inner axis are massively faster
-            c_mins = c_reshaped.min(axis=1)
-            c_maxs = c_reshaped.max(axis=1)
+            c_mins = np.minimum.reduceat(c_array, starts)
+            c_maxs = np.maximum.reduceat(c_array, starts)
             ch_data.append(np.stack([c_mins, c_maxs], axis=-1))
 
         # Stack into (n_bins, channels, 2)
@@ -199,6 +199,20 @@ def load_peaks(path: str, expected_mtime: int | None = None) -> PeakData | None:
 # Query
 # ---------------------------------------------------------------------------
 
+def _select_mip_level(
+    peak_data: PeakData,
+    samples_per_pixel: float,
+) -> MipLevel:
+    """Return the best peak-cache level for the current view density."""
+    best_level = peak_data.levels[0]
+    for lvl in peak_data.levels:
+        if lvl.samples_per_bin <= samples_per_pixel:
+            best_level = lvl
+        else:
+            break
+    return best_level
+
+
 def query_peaks(
     peak_data: PeakData,
     view_start: int,
@@ -224,14 +238,11 @@ def query_peaks(
                  np.zeros(width, dtype=np.float64))
                 for _ in range(peak_data.channels)]
 
-    # Choose the finest mip level where each pixel spans >= 1 bin
-    # (i.e. samples_per_bin <= samples_per_pixel)
+    # Choose the coarsest mip level that is still no wider than a pixel.
+    # If the view is more detailed than the finest cached level, keep using
+    # the finest level rather than falling back to the coarsest.
     samples_per_pixel = view_len / width
-    best_level = peak_data.levels[-1]  # fallback to coarsest
-    for lvl in peak_data.levels:
-        if lvl.samples_per_bin <= samples_per_pixel:
-            best_level = lvl
-            break
+    best_level = _select_mip_level(peak_data, samples_per_pixel)
 
     spb = best_level.samples_per_bin
     n_bins = best_level.data.shape[0]
@@ -278,66 +289,46 @@ def query_peaks_fast(
                 for _ in range(peak_data.channels)]
 
     samples_per_pixel = view_len / width
-    best_level = peak_data.levels[-1]
-    for lvl in peak_data.levels:
-        if lvl.samples_per_bin <= samples_per_pixel:
-            best_level = lvl
-            break
+    best_level = _select_mip_level(peak_data, samples_per_pixel)
 
     spb = best_level.samples_per_bin
     n_bins = best_level.data.shape[0]
+    if n_bins <= 0:
+        return [(np.zeros(width, dtype=np.float64),
+                 np.zeros(width, dtype=np.float64))
+                for _ in range(peak_data.channels)]
 
     # Compute bin edges for each pixel
-    pixel_start_samples = view_start + np.arange(width, dtype=np.int64) * view_len // width
-    pixel_end_samples = view_start + (np.arange(width, dtype=np.int64) + 1) * view_len // width
+    px_idx = np.arange(width, dtype=np.int64)
+    pixel_start_samples = view_start + px_idx * view_len // width
+    pixel_end_samples = view_start + (px_idx + 1) * view_len // width
 
     bin_starts = np.clip(pixel_start_samples // spb, 0, n_bins - 1).astype(np.intp)
     bin_ends = np.clip((pixel_end_samples + spb - 1) // spb, 1, n_bins).astype(np.intp)
+    bin_ends = np.maximum(bin_ends, bin_starts + 1)
 
-    # Ensure bin_ends > bin_starts
-    too_small = bin_ends <= bin_starts
-    bin_ends[too_small] = bin_starts[too_small] + 1
-    bin_ends = np.clip(bin_ends, 0, n_bins)
-    bin_starts = np.clip(bin_starts, 0, n_bins - 1)
+    # Vectorised min/max reduction across all channels simultaneously.
+    # Because pixel_end[px] == pixel_start[px + 1], bin_ends[px] is either
+    # reduceat's segment end or exactly one straddling bin past it.
+    end_limit = int(bin_ends[-1])
+    lvl = best_level.data[:end_limit]
+    mins_2d = np.minimum.reduceat(lvl[:, :, 0], bin_starts, axis=0)
+    maxs_2d = np.maximum.reduceat(lvl[:, :, 1], bin_starts, axis=0)
 
-    result: list[tuple[np.ndarray, np.ndarray]] = []
-    for ch in range(peak_data.channels):
-        ch_mins = best_level.data[:, ch, 0]  # (n_bins,)
-        ch_maxs = best_level.data[:, ch, 1]  # (n_bins,)
+    r_end = np.empty(width, dtype=np.intp)
+    if width > 1:
+        r_end[:-1] = np.where(bin_starts[1:] > bin_starts[:-1], bin_starts[1:], bin_starts[:-1] + 1)
+    r_end[-1] = end_limit
 
-        # Use reduceat for vectorised min/max across bin ranges
-        # Build unique start indices for reduceat
-        mins_out = np.empty(width, dtype=np.float64)
-        maxs_out = np.empty(width, dtype=np.float64)
+    extra = bin_ends > r_end
+    if extra.any():
+        extra_idx = bin_ends[extra] - 1
+        mins_2d[extra] = np.minimum(mins_2d[extra], best_level.data[extra_idx, :, 0])
+        maxs_2d[extra] = np.maximum(maxs_2d[extra], best_level.data[extra_idx, :, 1])
 
-        # reduceat needs strictly sorted start indices.
-        # Since our bin_starts are monotonically non-decreasing, we can use
-        # reduceat directly but must handle duplicate starts.
-        unique_starts, inverse = np.unique(bin_starts, return_inverse=True)
-
-        if len(unique_starts) > 0:
-            red_min = np.minimum.reduceat(ch_mins, unique_starts)
-            red_max = np.maximum.reduceat(ch_maxs, unique_starts)
-
-            # Map back to pixels — but reduceat covers [start_i, start_{i+1})
-            # which may not match our desired [bin_starts[px], bin_ends[px]).
-            # For correctness with variable-width bins, do a refined pass.
-            for px in range(width):
-                b0 = int(bin_starts[px])
-                b1 = int(bin_ends[px])
-                if b0 < b1 and b0 < n_bins:
-                    mins_out[px] = ch_mins[b0:b1].min()
-                    maxs_out[px] = ch_maxs[b0:b1].max()
-                else:
-                    mins_out[px] = 0.0
-                    maxs_out[px] = 0.0
-        else:
-            mins_out[:] = 0.0
-            maxs_out[:] = 0.0
-
-        result.append((mins_out, maxs_out))
-
-    return result
+    mins_f64 = np.ascontiguousarray(mins_2d.T, dtype=np.float64)
+    maxs_f64 = np.ascontiguousarray(maxs_2d.T, dtype=np.float64)
+    return [(mins_f64[ch], maxs_f64[ch]) for ch in range(peak_data.channels)]
 
 
 def get_source_mtime(filepath: str) -> int:
@@ -348,7 +339,218 @@ def get_source_mtime(filepath: str) -> int:
         return 0
 
 
-def peaks_path_for(peaks_dir: str, filename: str) -> str:
-    """Return the ``.peaks`` file path for a given audio filename."""
-    stem = os.path.splitext(os.path.basename(filename))[0]
-    return os.path.join(peaks_dir, f"{stem}.peaks")
+def peak_source_key(filepath: str | None) -> str | None:
+    """Identify the actual audio file shared by cache producers and previews."""
+    return os.path.normcase(os.path.abspath(filepath)) if filepath else None
+
+
+def peaks_path_for(peaks_dir: str, filepath: str) -> str:
+    """Use a relocatable source identity and keep the derived file inside the cache."""
+    identity = os.path.normpath(filepath)
+    if os.path.isabs(identity):
+        try:
+            identity = os.path.relpath(identity, os.path.dirname(peaks_dir))
+        except ValueError:
+            pass  # A shared cache on another Windows drive needs the absolute path.
+    digest = hashlib.sha256(os.fsencode(os.path.normcase(identity))).hexdigest()
+    # Older stem-only entries can refer to another file with the same mtime.
+    return os.path.join(peaks_dir, "by-source", f"{digest}.peaks")
+
+
+def _collect_single_target_routes(
+    entry: TopologyEntry,
+    source_peaks: dict[str, PeakData],
+) -> tuple[dict[int, tuple[PeakData, int, float]], list[PeakData]] | None:
+    """Map each output channel to a single ``(PeakData, src_ch, gain)`` route if exact."""
+    out_ch = entry.output_channels
+    if out_ch <= 0 or not entry.sources:
+        return None
+
+    used: list[PeakData] = []
+    seen_names: set[str] = set()
+    target_map: dict[int, tuple[PeakData, int, float]] = {}
+    ref_sr: int | None = None
+    ref_spbs: tuple[int, ...] | None = None
+
+    for src in entry.sources:
+        peaks = source_peaks.get(src.input_filename)
+        if peaks is None or not peaks.levels:
+            return None
+        spbs = tuple(lvl.samples_per_bin for lvl in peaks.levels)
+        if any(spb <= 0 for spb in spbs):
+            return None
+        if ref_sr is None:
+            ref_sr, ref_spbs = peaks.samplerate, spbs
+        elif peaks.samplerate != ref_sr or spbs != ref_spbs:
+            return None
+        if src.input_filename not in seen_names:
+            seen_names.add(src.input_filename)
+            used.append(peaks)
+        for route in src.routes:
+            gain = float(route.gain)
+            if not math.isfinite(gain):
+                return None
+            if not 0 <= route.source_channel < peaks.channels:
+                return None
+            if not 0 <= route.target_channel < out_ch:
+                return None
+            if route.target_channel in target_map:
+                return None  # Summed target channel cannot be derived from per-channel peaks.
+            target_map[route.target_channel] = (peaks, route.source_channel, gain)
+
+    return (target_map, used) if used else None
+
+
+def compose_entry_peaks(
+    entry: TopologyEntry,
+    source_peaks: dict[str, PeakData],
+) -> PeakData | None:
+    """Derive exact ``PeakData`` for a non-summing ``TopologyEntry`` from cached source peaks."""
+    collected = _collect_single_target_routes(entry, source_peaks)
+    if collected is None:
+        return None
+    target_map, used = collected
+    out_ch = entry.output_channels
+
+    if (
+        len(used) == 1
+        and out_ch == used[0].channels
+        and len(target_map) == out_ch
+        and all(target_map[c] == (used[0], c, 1.0) for c in range(out_ch))
+    ):
+        return used[0]
+
+    max_samples = max(p.total_samples for p in used)
+    ref_levels = used[0].levels
+    levels: list[MipLevel] = []
+    for lvl_idx, ref_lvl in enumerate(ref_levels):
+        spb = ref_lvl.samples_per_bin
+        n_bins = max(p.levels[lvl_idx].data.shape[0] for p in used)
+        data = np.zeros((n_bins, out_ch, 2), dtype=np.float32)
+        for tgt_ch, (peaks, src_ch, gain) in target_map.items():
+            src_lvl = peaks.levels[lvl_idx].data[:, src_ch, :]
+            src_bins = src_lvl.shape[0]
+            if gain == 1.0:
+                data[:src_bins, tgt_ch, :] = src_lvl
+            elif gain >= 0.0:
+                data[:src_bins, tgt_ch, :] = src_lvl * np.float32(gain)
+            else:
+                g = np.float32(gain)
+                data[:src_bins, tgt_ch, 0] = src_lvl[:, 1] * g
+                data[:src_bins, tgt_ch, 1] = src_lvl[:, 0] * g
+            if peaks.total_samples < max_samples and peaks.total_samples % spb != 0 and src_bins > 0:
+                data[src_bins - 1, tgt_ch, 0] = min(data[src_bins - 1, tgt_ch, 0], np.float32(0.0))
+                data[src_bins - 1, tgt_ch, 1] = max(data[src_bins - 1, tgt_ch, 1], np.float32(0.0))
+        levels.append(MipLevel(samples_per_bin=spb, data=data))
+
+    return PeakData(
+        channels=out_ch,
+        samplerate=used[0].samplerate,
+        total_samples=max_samples,
+        source_mtime=0,
+        levels=levels,
+    )
+
+
+def _validate_multi_peak_sources(
+    sources: list[tuple[PeakData, list[int] | None]],
+) -> tuple[int, tuple[int, ...], int, list[tuple[PeakData, list[int]]]] | None:
+    """Validate and normalize multi-track ``PeakData`` sources for stacking."""
+    if not sources:
+        return None
+    ref_sr: int | None = None
+    target_spbs: tuple[int, ...] = ()
+    max_samples = 0
+    normalized: list[tuple[PeakData, list[int]]] = []
+    for peaks, ch_keep in sources:
+        if peaks is None or not peaks.levels or peaks.channels <= 0:
+            return None
+        spbs = tuple(lvl.samples_per_bin for lvl in peaks.levels)
+        if any(spb <= 0 for spb in spbs):
+            return None
+        if ref_sr is None:
+            ref_sr, target_spbs = peaks.samplerate, spbs
+        else:
+            if peaks.samplerate != ref_sr:
+                return None
+            shorter = min(len(spbs), len(target_spbs))
+            if spbs[:shorter] != target_spbs[:shorter]:
+                return None
+            if len(spbs) > len(target_spbs):
+                target_spbs = spbs
+        if ch_keep is None:
+            indices = list(range(peaks.channels))
+        elif not ch_keep or any(not 0 <= c < peaks.channels for c in ch_keep):
+            return None
+        else:
+            indices = list(ch_keep)
+        max_samples = max(max_samples, peaks.total_samples)
+        normalized.append((peaks, indices))
+    if ref_sr is None or not target_spbs:
+        return None
+    for peaks, _ in normalized:
+        for lvl_idx in range(len(peaks.levels), len(target_spbs)):
+            if peaks.total_samples > target_spbs[lvl_idx]:
+                return None
+    return ref_sr, target_spbs, max_samples, normalized
+
+
+def compose_multi_peaks(
+    sources: list[tuple[PeakData, list[int] | None]],
+) -> PeakData | None:
+    """Stack per-channel mipmaps from multiple cached ``PeakData`` objects.
+
+    Supports channel subsets (*channels_to_keep*) and mixed durations (shorter
+    tracks are zero-padded to the longest track, including coarser mip levels
+    not present in short files).  Returns ``None`` if any source is incompatible.
+    """
+    validated = _validate_multi_peak_sources(sources)
+    if validated is None:
+        return None
+    ref_sr, target_spbs, max_samples, normalized = validated
+    if len(normalized) == 1 and normalized[0][1] == list(range(normalized[0][0].channels)):
+        return normalized[0][0]
+
+    total_channels = sum(len(indices) for _, indices in normalized)
+    levels: list[MipLevel] = []
+    for lvl_idx, spb in enumerate(target_spbs):
+        n_bins = max(
+            p.levels[lvl_idx].data.shape[0]
+            for p, _ in normalized
+            if lvl_idx < len(p.levels)
+        )
+        data = np.zeros((n_bins, total_channels, 2), dtype=np.float32)
+        dst_ch = 0
+        for peaks, indices in normalized:
+            dst_end = dst_ch + len(indices)
+            if lvl_idx < len(peaks.levels):
+                src_lvl = peaks.levels[lvl_idx].data[:, indices, :]
+                src_bins = src_lvl.shape[0]
+                data[:src_bins, dst_ch:dst_end, :] = src_lvl
+                if peaks.total_samples < max_samples and peaks.total_samples % spb != 0 and src_bins > 0:
+                    data[src_bins - 1, dst_ch:dst_end, 0] = np.minimum(
+                        data[src_bins - 1, dst_ch:dst_end, 0], np.float32(0.0)
+                    )
+                    data[src_bins - 1, dst_ch:dst_end, 1] = np.maximum(
+                        data[src_bins - 1, dst_ch:dst_end, 1], np.float32(0.0)
+                    )
+            else:
+                coarsest = peaks.levels[-1].data[:, indices, :]
+                if coarsest.shape[0] > 0 and n_bins > 0:
+                    b0_min = coarsest[:, :, 0].min(axis=0)
+                    b0_max = coarsest[:, :, 1].max(axis=0)
+                    if peaks.total_samples < max_samples and peaks.total_samples < spb:
+                        b0_min = np.minimum(b0_min, np.float32(0.0))
+                        b0_max = np.maximum(b0_max, np.float32(0.0))
+                    data[0, dst_ch:dst_end, 0] = b0_min
+                    data[0, dst_ch:dst_end, 1] = b0_max
+            dst_ch = dst_end
+        levels.append(MipLevel(samples_per_bin=spb, data=data))
+
+    return PeakData(
+        channels=total_channels,
+        samplerate=ref_sr,
+        total_samples=max_samples,
+        source_mtime=0,
+        levels=levels,
+    )

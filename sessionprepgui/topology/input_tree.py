@@ -7,13 +7,22 @@ channel children.  Supports drag of individual channels or whole files.
 from __future__ import annotations
 
 import json
+from html import escape
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QByteArray, QMimeData, QPoint, Qt, Signal
-from PySide6.QtGui import QColor, QDrag, QPixmap
-from PySide6.QtWidgets import QAbstractItemView, QHeaderView, QTreeWidget, QTreeWidgetItem
+from PySide6.QtCore import QByteArray, QMimeData, QPoint, QRect, Qt, Signal
+from PySide6.QtGui import QColor, QDrag, QFont, QFontMetrics, QPalette, QPixmap
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QHeaderView,
+    QStyle,
+    QStyledItemDelegate,
+    QStyleOptionViewItem,
+    QTreeWidget,
+    QTreeWidgetItem,
+)
 
-from ..theme import COLORS, FILE_COLOR_OK, FILE_COLOR_ERROR, FILE_COLOR_WARNING
+from ..theme import COLORS, FILE_COLOR_OK, FILE_COLOR_WARNING, UNASSIGNED_INPUT_TEXT
 from .operations import channel_label, used_channels
 
 if TYPE_CHECKING:
@@ -30,12 +39,90 @@ COL_SR = 2
 COL_BIT = 3
 COL_DUR = 4
 
-_DIM = QColor(COLORS["dim"])
+_DIM = QColor(COLORS["metadata"])
+_ROUTING_STATUS_ROLE = Qt.ItemDataRole.UserRole + 1
+_ROUTING_STATUS_COLOR = QColor(COLORS["clean"])
+_ROUTING_STATUS_GAP = 8
 
 
 def _format_duration(seconds: float) -> str:
     m, s = divmod(int(seconds), 60)
     return f"{m}:{s:02d}"
+
+
+def _set_routing_status(item: QTreeWidgetItem, status: str) -> None:
+    name = item.text(COL_NAME)
+    item.setData(COL_NAME, _ROUTING_STATUS_ROLE, status)
+    item.setData(COL_NAME, Qt.ItemDataRole.AccessibleTextRole, f"{name}, {status}")
+    tooltip = f"<p>{escape(name)}<br>{escape(status)}</p>"
+    for column in range(COL_DUR + 1):
+        item.setToolTip(column, tooltip)
+
+
+def _status_font(font: QFont) -> QFont:
+    font = QFont(font)
+    font.setWeight(QFont.Weight.DemiBold)
+    return font
+
+
+class _RoutingStatusDelegate(QStyledItemDelegate):
+    """Show source availability within the File cell."""
+
+    def _status(self, index):
+        if not index.parent().isValid() and self.parent().isExpanded(index):
+            return None
+        return index.data(_ROUTING_STATUS_ROLE)
+
+    def sizeHint(self, option, index):
+        size = super().sizeHint(option, index)
+        status = self._status(index)
+        if status:
+            opt = QStyleOptionViewItem(option)
+            self.initStyleOption(opt, index)
+            metrics = QFontMetrics(_status_font(opt.font))
+            size.setWidth(size.width() + _ROUTING_STATUS_GAP + metrics.horizontalAdvance(status))
+        return size
+
+    def paint(self, painter, option, index):
+        status = self._status(index)
+        if not status:
+            super().paint(painter, option, index)
+            return
+
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        widget = self.parent()
+        style = widget.style()
+        text_rect = style.subElementRect(QStyle.SE_ItemViewItemText, opt, widget)
+        margin = style.pixelMetric(QStyle.PM_FocusFrameHMargin, opt, widget) + 1
+        text_rect.adjust(margin, 0, -margin, 0)
+
+        font = _status_font(opt.font)
+        status_width = QFontMetrics(font).horizontalAdvance(status)
+        name_width = text_rect.width() - _ROUTING_STATUS_GAP - status_width
+        if name_width < opt.fontMetrics.horizontalAdvance("…"):
+            super().paint(painter, option, index)
+            return
+
+        opt.text = opt.fontMetrics.elidedText(opt.text, opt.textElideMode, name_width)
+        style.drawControl(QStyle.CE_ItemViewItem, opt, painter, widget)
+
+        start = text_rect.left() + opt.fontMetrics.horizontalAdvance(opt.text)
+        status_rect = QRect(start + _ROUTING_STATUS_GAP, text_rect.top(),
+                            status_width, text_rect.height())
+        status_rect = QStyle.visualRect(opt.direction, text_rect, status_rect)
+        if opt.state & QStyle.State_Selected:
+            color = opt.palette.color(QPalette.ColorRole.HighlightedText)
+        elif opt.state & QStyle.State_Enabled:
+            color = _ROUTING_STATUS_COLOR
+        else:
+            color = opt.palette.color(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Text)
+        painter.save()
+        painter.setClipRect(opt.rect, Qt.IntersectClip)
+        painter.setFont(font)
+        painter.setPen(color)
+        painter.drawText(status_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, status)
+        painter.restore()
 
 
 class InputTree(QTreeWidget):
@@ -50,16 +137,17 @@ class InputTree(QTreeWidget):
 
         self.setColumnCount(5)
         self.setHeaderLabels(["File", "Ch", "SR", "Bit", "Duration"])
-        self.header().setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        self.setItemDelegateForColumn(COL_NAME, _RoutingStatusDelegate(self))
+        self.header().setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         h = self.header()
         h.setSectionsMovable(True)
-        h.setSectionResizeMode(COL_NAME, QHeaderView.Interactive)
+        h.setSectionResizeMode(COL_NAME, QHeaderView.ResizeMode.Interactive)
         self.setColumnWidth(COL_NAME, 380)
         for col in (COL_CH, COL_SR, COL_BIT, COL_DUR):
-            h.setSectionResizeMode(col, QHeaderView.Interactive)
+            h.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
 
-        self.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        self.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.setAlternatingRowColors(True)
         self.setRootIsDecorated(True)
         self.setDragEnabled(True)
@@ -124,26 +212,21 @@ class InputTree(QTreeWidget):
         used = used_channels(topology) if topology else set()
 
         for track in ok_tracks:
-            # Check if ALL channels of this file are used
-            all_used = all(
-                (track.filename, ch) in used
+            unassigned = {
+                ch
                 for ch in range(track.channels)
-            )
-            any_used = any(
-                (track.filename, ch) in used
-                for ch in range(track.channels)
-            )
+                if (track.filename, ch) not in used
+            }
 
             # Check for Phase 1 detector warnings/suggestions
             p1_warnings = []
-            for det_id, res in track.detector_results.items():
+            for _det_id, res in track.detector_results.items():
                 if res.severity and res.severity.name != "CLEAN":
                     p1_warnings.append(res.summary)
 
+            file_color = FILE_COLOR_OK if unassigned else _DIM
             if p1_warnings:
                 file_color = FILE_COLOR_WARNING
-            else:
-                file_color = _DIM if all_used else FILE_COLOR_OK
 
             file_item = QTreeWidgetItem()
 
@@ -163,24 +246,27 @@ class InputTree(QTreeWidget):
             file_item.setText(COL_DUR, _format_duration(track.duration_sec))
             file_item.setForeground(COL_DUR, _DIM)
             file_item.setData(
-                COL_NAME, Qt.UserRole, ("file", track.filename))
+                COL_NAME, Qt.ItemDataRole.UserRole, ("file", track.filename))
             file_item.setFlags(
-                file_item.flags() | Qt.ItemIsDragEnabled)
+                file_item.flags() | Qt.ItemFlag.ItemIsDragEnabled)
+            if unassigned:
+                _set_routing_status(file_item, f"{len(unassigned)} unassigned")
 
             # Channel children
             for ch in range(track.channels):
                 label = channel_label(ch, track.channels)
                 ch_item = QTreeWidgetItem()
-                ch_text = f"{ch} ({label}): {track.filename}"
-                ch_item.setText(COL_NAME, ch_text)
-                ch_used = (track.filename, ch) in used
-                ch_item.setForeground(
-                    COL_NAME, _DIM if ch_used else FILE_COLOR_OK)
+                ch_item.setText(COL_NAME, f"{ch} ({label}): {track.filename}")
+                if ch in unassigned:
+                    ch_item.setForeground(COL_NAME, UNASSIGNED_INPUT_TEXT)
+                    _set_routing_status(ch_item, "Unassigned")
+                else:
+                    ch_item.setForeground(COL_NAME, _DIM)
                 ch_item.setData(
-                    COL_NAME, Qt.UserRole,
+                    COL_NAME, Qt.ItemDataRole.UserRole,
                     ("channel", track.filename, ch))
                 ch_item.setFlags(
-                    ch_item.flags() | Qt.ItemIsDragEnabled)
+                    ch_item.flags() | Qt.ItemFlag.ItemIsDragEnabled)
                 file_item.addChild(ch_item)
 
             self.addTopLevelItem(file_item)
@@ -198,14 +284,14 @@ class InputTree(QTreeWidget):
         scroll_val = self.verticalScrollBar().value()
         selected_keys: list[tuple] = []
         for item in self.selectedItems():
-            data = item.data(COL_NAME, Qt.UserRole)
+            data = item.data(COL_NAME, Qt.ItemDataRole.UserRole)
             if data:
                 selected_keys.append(data)
         collapsed: set[str] = set()
         for i in range(self.topLevelItemCount()):
-            item = self.topLevelItem(i)
-            if not item.isExpanded():
-                data = item.data(COL_NAME, Qt.UserRole)
+            top_item = self.topLevelItem(i)
+            if top_item is not None and not top_item.isExpanded():
+                data = top_item.data(COL_NAME, Qt.ItemDataRole.UserRole)
                 if data and data[0] == "file":
                     collapsed.add(data[1])
         return {"scroll": scroll_val, "selected": selected_keys,
@@ -216,7 +302,9 @@ class InputTree(QTreeWidget):
         collapsed = state.get("collapsed", set())
         for i in range(self.topLevelItemCount()):
             item = self.topLevelItem(i)
-            data = item.data(COL_NAME, Qt.UserRole)
+            if item is None:
+                continue
+            data = item.data(COL_NAME, Qt.ItemDataRole.UserRole)
             if data and data[0] == "file" and data[1] in collapsed:
                 item.setExpanded(False)
 
@@ -226,12 +314,14 @@ class InputTree(QTreeWidget):
             self.blockSignals(True)
             for i in range(self.topLevelItemCount()):
                 item = self.topLevelItem(i)
-                data = item.data(COL_NAME, Qt.UserRole)
+                if item is None:
+                    continue
+                data = item.data(COL_NAME, Qt.ItemDataRole.UserRole)
                 if data and data in key_set:
                     item.setSelected(True)
                 for j in range(item.childCount()):
                     child = item.child(j)
-                    cd = child.data(COL_NAME, Qt.UserRole)
+                    cd = child.data(COL_NAME, Qt.ItemDataRole.UserRole)
                     if cd and cd in key_set:
                         child.setSelected(True)
             self.blockSignals(False)
@@ -246,7 +336,9 @@ class InputTree(QTreeWidget):
         """Find the top-level file item matching `filename`."""
         for i in range(self.topLevelItemCount()):
             item = self.topLevelItem(i)
-            data = item.data(COL_NAME, Qt.UserRole)
+            if item is None:
+                continue
+            data = item.data(COL_NAME, Qt.ItemDataRole.UserRole)
             if data and data[0] == "file" and data[1] == filename:
                 return item
         return None
@@ -263,7 +355,7 @@ class InputTree(QTreeWidget):
         payload = []
         filenames = set()
         for item in items:
-            data = item.data(COL_NAME, Qt.UserRole)
+            data = item.data(COL_NAME, Qt.ItemDataRole.UserRole)
             if not data:
                 continue
             if data[0] == "channel":
@@ -280,7 +372,7 @@ class InputTree(QTreeWidget):
                 # Encode all channels of this file
                 for i in range(item.childCount()):
                     child = item.child(i)
-                    cd = child.data(COL_NAME, Qt.UserRole)
+                    cd = child.data(COL_NAME, Qt.ItemDataRole.UserRole)
                     if cd and cd[0] == "channel":
                         payload.append({
                             "input_filename": cd[1],
@@ -318,12 +410,12 @@ class InputTree(QTreeWidget):
         # Render the first item's row as a pixmap at 50% opacity
         rect = self.visualItemRect(items[0])
         pixmap = QPixmap(self.viewport().size())
-        pixmap.fill(Qt.transparent)
+        pixmap.fill(Qt.GlobalColor.transparent)
         self.viewport().render(pixmap, rect.topLeft(), rect)
         pixmap = pixmap.copy(0, 0, rect.width(), rect.height())
         # Apply 50% transparency
         faded = QPixmap(pixmap.size())
-        faded.fill(Qt.transparent)
+        faded.fill(Qt.GlobalColor.transparent)
         from PySide6.QtGui import QPainter
         painter = QPainter(faded)
         painter.setOpacity(0.5)
@@ -344,14 +436,14 @@ class InputTree(QTreeWidget):
         item = self.itemAt(pos)
         if not item:
             return
-        data = item.data(COL_NAME, Qt.UserRole)
+        data = item.data(COL_NAME, Qt.ItemDataRole.UserRole)
         if not data or data[0] != "file":
             return
         filename = data[1]
         # Collect all selected filenames (file-level only)
         selected = []
         for sel_item in self.selectedItems():
-            sd = sel_item.data(COL_NAME, Qt.UserRole)
+            sd = sel_item.data(COL_NAME, Qt.ItemDataRole.UserRole)
             if sd and sd[0] == "file":
                 selected.append(sd[1])
         global_pos = self.viewport().mapToGlobal(pos)

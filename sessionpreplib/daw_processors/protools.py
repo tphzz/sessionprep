@@ -3,20 +3,54 @@
 from __future__ import annotations
 
 
+from dataclasses import dataclass
 import os
+import platform
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
 from typing import Any
 
-from ..models import ParamSpec
 from ..daw_processor import DawProcessor
-from ..models import DawCommand, DawCommandResult, SessionContext
+from ..models import DawCommand, DawCommandResult, ParamSpec, ProToolsDawState, SessionContext, TrackContext
+from ..log import dbg
+from ..ptx import OfflineFadeRequest, PtxSession, atomic_write_bytes
+from ..ptx.models import PatchSummary
+from ..ptx.patch_builder import empty_patch_summary
+from ..strip_silence import (
+    STRIP_SCOPE_GROUP_OPT_IN,
+    StripPeakEnvelope,
+    StripSilenceParams,
+    StripSilenceResult,
+    compute_peak_envelopes_parallel,
+    compute_strip_regions_for_file,
+    compute_strip_regions_from_envelope,
+)
 from . import ptsl_helpers as ptslh
+from .protools_ptx import (
+    GAIN_MODE_CLIP_AND_FADER,
+    ProToolsTrackStaging,
+    execute_empty_folder_cleanup,
+    execute_folder_output_routing,
+    is_patchable_ptx_candidate,
+    is_valid_ptx_file,
+    ptx_config_params,
+    resolve_protools_track_staging,
+    resolve_protools_track_strip,
+    run_post_close_ptx_enhancement,
+    strip_silence_config_params,
+)
+from .protools_ptx_offline import execute_offline_ptx_creation
+from .protools_ptx_plan import build_protools_creation_plan
+from .protools_ptx_preview import read_template_folders_from_ptxt
+from .ptsl_connection import (
+    ProToolsConnectionSettings,
+    check_connectivity as check_ptsl_connectivity,
+    create_ptsl_engine,
+)
 
 import logging
 
 log = logging.getLogger(__name__)
-
 
 # Re-export color helpers from ptsl_helpers (private aliases for
 # backward compatibility within this module).
@@ -24,6 +58,99 @@ _parse_argb = ptslh.parse_argb
 _srgb_to_linear = ptslh.srgb_to_linear
 _rgb_to_lab = ptslh.rgb_to_lab
 _closest_palette_index = ptslh.closest_palette_index
+
+
+@dataclass(frozen=True, slots=True)
+class _LiveSpotItem:
+    created_name: str
+    track_id: str
+    track: TrackContext
+    clip_ids: list[str]
+    file_ids: list[str]
+
+
+@dataclass(frozen=True, slots=True)
+class _LiveImportBundle:
+    clip_id_map: dict[str, Any]
+    file_id_map: dict[str, Any]
+    import_failures: dict[str, str]
+
+
+def default_protools_templates_dir() -> Path | None:
+    """Return the default Pro Tools Session Templates directory on Windows/macOS, else ``None``."""
+    if platform.system() not in ("Windows", "Darwin"):
+        return None
+    return Path.home() / "Documents" / "Pro Tools" / "Session Templates"
+
+
+def _ptsl_connection_params() -> list[ParamSpec]:
+    return [
+        ParamSpec(
+            key="protools_temp_dir",
+            type=str,
+            default="",
+            label="Temporary project directory",
+            description=(
+                "Directory for temporary Pro Tools sessions during Live PTSL inspection "
+                "(PTSL only; leave empty for system temp)."
+            ),
+            widget_hint="path_picker_folder",
+        ),
+        ParamSpec(
+            key="protools_company_name",
+            type=str,
+            default="github.com",
+            label="Company Name",
+            description="Company name sent during the PTSL handshake (PTSL only).",
+        ),
+        ParamSpec(
+            key="protools_application_name",
+            type=str,
+            default="sessionprep",
+            label="Application Name",
+            description="Application name sent during the PTSL handshake (PTSL only).",
+        ),
+        ParamSpec(
+            key="protools_host",
+            type=str,
+            default="localhost",
+            label="Host",
+            description="Hostname or IP address of the Pro Tools PTSL server (PTSL only).",
+        ),
+        ParamSpec(
+            key="protools_port",
+            type=int,
+            default=31416,
+            label="Port",
+            description="Port number of the Pro Tools PTSL server (PTSL only).",
+            min=1,
+            max=65535,
+        ),
+        ParamSpec(
+            key="protools_command_delay",
+            type=float,
+            default=0.5,
+            label="Command Delay (s)",
+            description=(
+                "Seconds to wait between Pro Tools commands "
+                "(folder select, import, etc.; PTSL only)."
+            ),
+            min=0.1,
+            max=5.0,
+        ),
+        ParamSpec(
+            key="protools_template_create_timeout",
+            type=float,
+            default=60.0,
+            label="Template Create Timeout (s)",
+            description=(
+                "Seconds to wait for Pro Tools to create and open a session "
+                "from a template (PTSL only)."
+            ),
+            min=5.0,
+            max=300.0,
+        ),
+    ]
 
 
 class ProToolsDawProcessor(DawProcessor):
@@ -43,16 +170,21 @@ class ProToolsDawProcessor(DawProcessor):
         instance_index: int | None = None,
         instance_group: str = "",
         instance_name: str = "",
+        instance_ptxt_path: str = "",
     ):
         self._instance_index = instance_index
         self._instance_group = instance_group
-        self._instance_name = instance_name
+        self._instance_ptxt_path = instance_ptxt_path.strip()
+        self._instance_name = (
+            instance_name.strip()
+            or (os.path.splitext(os.path.basename(self._instance_ptxt_path))[0] if self._instance_ptxt_path else "")
+        )
         if instance_index is not None:
             self.id = f"protools_{instance_index}"
             if instance_group:
-                self.name = f"Pro Tools \u2013 {instance_group} / {instance_name}"
+                self.name = f"Pro Tools \u2013 {instance_group} / {self._instance_name}"
             else:
-                self.name = f"Pro Tools \u2013 {instance_name}"
+                self.name = f"Pro Tools \u2013 {self._instance_name}"
 
     @classmethod
     def create_instances(
@@ -62,8 +194,8 @@ class ProToolsDawProcessor(DawProcessor):
         """Create one processor instance per configured template.
 
         Reads ``protools_templates`` from *flat_config*.  Each entry
-        is a dict with key ``name`` and ``group``. Returns an empty list when no templates
-        are configured.
+        may provide ``group`` + ``name`` and/or an explicit ``ptxt_path`` (``path``).
+        Returns an empty list when no templates are configured.
         """
         templates = flat_config.get("protools_templates", [])
         if not isinstance(templates, list):
@@ -72,76 +204,42 @@ class ProToolsDawProcessor(DawProcessor):
         for idx, tpl in enumerate(templates):
             if not isinstance(tpl, dict):
                 continue
-            group = tpl.get("group", "").strip()
-            name = tpl.get("name", "").strip()
-            if not name or not group:
+            group = str(tpl.get("group", "") or "").strip()
+            name = str(tpl.get("name", "") or "").strip()
+            ptxt_path = str(tpl.get("ptxt_path") or tpl.get("path") or "").strip()
+            if not name and ptxt_path:
+                name = os.path.splitext(os.path.basename(ptxt_path))[0]
+            if not name or (not group and not ptxt_path):
                 continue
             instances.append(
                 cls(
                     instance_index=idx,
                     instance_group=group,
                     instance_name=name,
+                    instance_ptxt_path=ptxt_path,
                 )
             )
         return instances
 
     @classmethod
     def config_params(cls) -> list[ParamSpec]:
-        return super().config_params() + [
-            ParamSpec(
-                key="protools_temp_dir",
-                type=str,
-                default="",
-                label="Temporary project directory",
-                description=(
-                    "Directory where temporary Pro Tools projects are created "
-                    "from the referenced templates. Leave empty to use the system temp directory."
-                ),
-                widget_hint="path_picker_folder",
+        base = super().config_params()
+        transfer_mode = ParamSpec(
+            key="protools_transfer_backend",
+            type=str,
+            default="offline_ptx",
+            label="Transfer Mode",
+            description=(
+                "Write .ptx sessions and Audio Files/ directly offline (no Pro Tools required), "
+                "or control a running Pro Tools instance via PTSL + post-close .ptx patching."
             ),
-            ParamSpec(
-                key="protools_company_name",
-                type=str,
-                default="github.com",
-                label="Company Name",
-                description="Company name sent during the PTSL handshake.",
-            ),
-            ParamSpec(
-                key="protools_application_name",
-                type=str,
-                default="sessionprep",
-                label="Application Name",
-                description="Application name sent during the PTSL handshake.",
-            ),
-            ParamSpec(
-                key="protools_host",
-                type=str,
-                default="localhost",
-                label="Host",
-                description="Hostname or IP address of the Pro Tools PTSL server.",
-            ),
-            ParamSpec(
-                key="protools_port",
-                type=int,
-                default=31416,
-                label="Port",
-                description="Port number of the Pro Tools PTSL server.",
-                min=1,
-                max=65535,
-            ),
-            ParamSpec(
-                key="protools_command_delay",
-                type=float,
-                default=0.5,
-                label="Command Delay (s)",
-                description=(
-                    "Seconds to wait between Pro Tools commands "
-                    "(folder select, import, etc.)."
-                ),
-                min=0.1,
-                max=5.0,
-            ),
-        ]
+            choices=["offline_ptx", "ptsl_hybrid"],
+            choice_labels={
+                "offline_ptx": "Offline .ptx Writer",
+                "ptsl_hybrid": "Live PTSL + .ptx Hybrid",
+            },
+        )
+        return [base[0], transfer_mode, *base[1:]] + ptx_config_params() + strip_silence_config_params() + _ptsl_connection_params()
 
     def configure(self, config: dict[str, Any]) -> None:
         saved = config.get(f"{self.id}_enabled")
@@ -157,268 +255,336 @@ class ProToolsDawProcessor(DawProcessor):
         self._host: str = config.get("protools_host", "localhost")
         self._port: int = config.get("protools_port", 31416)
         self._command_delay: float = config.get("protools_command_delay", 0.5)
+        self._template_create_timeout: float = config.get(
+            "protools_template_create_timeout", 60.0
+        )
+        self._auto_route_folders: bool = bool(config.get("protools_auto_route_folders", True))
+        self._gain_mode: str = str(config.get("protools_gain_mode", GAIN_MODE_CLIP_AND_FADER))
+        self._trim_plugin: str = str(config.get("protools_trim_plugin", "auto") or "auto").strip().lower()
+        self._auto_group_folders: bool = bool(config.get("protools_auto_group_folders", True))
+        self._link_template_vcas: bool = bool(config.get("protools_link_template_vcas", True))
+        self._group_type: str = str(config.get("protools_group_type", "Mix/Edit"))
+        self._stage_bus_faders: bool = bool(config.get("protools_stage_bus_faders", True))
+        self._pan_law_db: float = float(config.get("protools_pan_law_db", -3.0))
+        self._remove_unused_aux_tracks: bool = bool(config.get("protools_remove_unused_aux_tracks", True))
+        self._strip_scope: str = str(config.get("protools_strip_scope", STRIP_SCOPE_GROUP_OPT_IN) or STRIP_SCOPE_GROUP_OPT_IN)
+        self._strip_params: StripSilenceParams = StripSilenceParams.from_mapping(config, prefix="protools_strip_")
+        raw_backend = config.get("protools_transfer_backend")
+        self._transfer_backend: str = (str(raw_backend).strip().lower() if raw_backend else "offline_ptx")
+        self._connection_settings = ProToolsConnectionSettings.from_config(config)
 
     def check_connectivity(self) -> tuple[bool, str]:
-        try:
-            from ptsl import Engine
-        except ImportError:
-            self._connected = False
-            return False, "py-ptsl package not installed"
-
-        engine = None
-        try:
-            address = f"{self._host}:{self._port}"
-            engine = Engine(
-                company_name=self._company_name,
-                application_name=self._application_name,
-                address=address,
-            )
-            version = engine.ptsl_version()
-            if version < 2025:
+        if self._transfer_backend == "offline_ptx":
+            template_file, _mtime = self._template_file_and_mtime()
+            if template_file is None or not is_valid_ptx_file(template_file):
                 self._connected = False
-                return False, "Protocol 2025 or newer required"
-
-            from . import ptsl_helpers as ptslh
-
-            if not ptslh.wait_for_host_ready(
-                engine, timeout=25.0, sleep_time=self._command_delay
-            ):
+                return False, f"Pro Tools template file not found or invalid: {template_file or self._instance_name}"
+            if not self._project_dir or not os.path.isdir(self._project_dir):
                 self._connected = False
-                return (
-                    False,
-                    "Connected, but Pro Tools is busy or not ready. Please bring its window to the front.",
-                )
-
+                return False, "Pro Tools 'Project directory' is not configured or does not exist."
             self._connected = True
-            return True, f"Protocol: {version}"
-        except Exception as e:
+            return True, f"Offline .ptx ready ({template_file.name})"
+        if self._transfer_backend != "ptsl_hybrid":
             self._connected = False
-            return False, str(e)
-        finally:
-            if engine is not None:
-                try:
-                    engine.close()
-                except Exception:
-                    pass
+            return False, f"Unknown Pro Tools transfer backend: {self._transfer_backend!r}"
+        ok, message = check_ptsl_connectivity(
+            self._connection_settings,
+            ready_timeout=25.0,
+        )
+        self._connected = ok
+        return ok, message
 
-    def fetch(self, session: SessionContext, progress_cb=None) -> SessionContext:
-        if not self._temp_dir:
-            raise RuntimeError(
-                "The 'Temporary project directory' is not configured in Preferences."
-            )
-        if not os.path.isdir(self._temp_dir):
-            raise RuntimeError(
-                f"The configured temporary project directory does not exist: {self._temp_dir}"
-            )
+    @property
+    def transfer_backend(self) -> str:
+        """Return the configured Pro Tools transfer backend (``'offline_ptx'`` or ``'ptsl_hybrid'``)."""
+        return getattr(self, "_transfer_backend", "offline_ptx")
 
-        # 1. Resolve Path to template file
-        import platform
-        from pathlib import Path
+    @property
+    def template_identity(self) -> tuple[str, ...]:
+        if self._instance_ptxt_path:
+            return ("protools", self._instance_group, self._instance_name, self._instance_ptxt_path)
+        return ("protools", self._instance_group, self._instance_name)
 
-        system = platform.system()
-        template_dir = None
-        if system == "Windows":
-            template_dir = Path.home() / "Documents" / "Pro Tools" / "Session Templates"
-        elif system == "Darwin":
-            template_dir = Path.home() / "Documents" / "Pro Tools" / "Session Templates"
+    def _track_list_with_retry(self, engine, *, timeout: float, sleep_time: float):
+        """Return the Pro Tools track list, retrying while a new session settles."""
+        start_time = time.time()
+        attempt = 0
+        last_error: Exception | None = None
+        while time.time() - start_time < timeout:
+            attempt += 1
+            try:
+                dbg(f"PTSL track_list attempt {attempt}")
+                tracks = engine.track_list()
+                dbg(
+                    "PTSL track_list succeeded: "
+                    f"attempt={attempt} elapsed={time.time() - start_time:.1f}s "
+                    f"tracks={len(tracks)}"
+                )
+                return tracks
+            except Exception as exc:
+                last_error = exc
+                dbg(
+                    "PTSL track_list not ready: "
+                    f"attempt={attempt} elapsed={time.time() - start_time:.1f}s "
+                    f"error={exc}"
+                )
+                time.sleep(sleep_time)
 
-        template_file = None
-        current_mtime = None
-        if template_dir:
-            # e.g SessionPrep / MiniTemplate.ptxt
-            template_file = (
-                template_dir / self._instance_group / f"{self._instance_name}.ptxt"
-            )
-            if template_file.is_file():
-                current_mtime = template_file.stat().st_mtime
+        msg = (
+            "Pro Tools created the temporary session, but did not provide the "
+            f"track list within {timeout:.1f} seconds."
+        )
+        if last_error is not None:
+            msg = f"{msg} Last error: {last_error}"
+        raise RuntimeError(msg)
 
-        # 2. Check Cache
-        from sessionpreplib.config import get_app_dir
+    def resolve_template_ptxt_path(self):
+        """Return the local ``.ptxt`` template path if supported on this OS, else ``None``."""
+        template_file, _mtime = self._template_file_and_mtime()
+        return template_file
+
+    def _template_file_and_mtime(self):
+        if self._instance_ptxt_path:
+            explicit = Path(self._instance_ptxt_path).expanduser()
+            try:
+                return explicit, (explicit.stat().st_mtime if explicit.is_file() else None)
+            except OSError:
+                return explicit, None
+        templates_dir = default_protools_templates_dir()
+        if templates_dir is None:
+            return None, None
+        template_file = templates_dir / self._instance_group / f"{self._instance_name}.ptxt"
+        try:
+            return template_file, (template_file.stat().st_mtime if template_file.is_file() else None)
+        except OSError:
+            return template_file, None
+
+    def _load_template_cache(self):
         import json
+        from pathlib import Path
+        from ..paths import get_app_dir
 
         cache_file = Path(get_app_dir()) / "pt_template_cache.json"
-        cache_data = {}
-        if cache_file.is_file():
+        if not cache_file.is_file():
+            return cache_file, {}
+        try:
+            with open(cache_file, encoding="utf-8") as f:
+                return cache_file, json.load(f)
+        except Exception:
+            return cache_file, {}
+
+    def _apply_fetched_folders(self, session: SessionContext, folders: list[dict[str, Any]]) -> None:
+        pt_state = session.daw_state.get(self.id, {})
+        old_assignments: dict[str, str] = pt_state.get("assignments", {})
+        valid_ids = {f["id"] for f in folders}
+        assignments = {fname: fid for fname, fid in old_assignments.items() if fid in valid_ids}
+        new_state: ProToolsDawState = {"folders": folders, "assignments": assignments}
+        old_overrides = pt_state.get("bus_fader_overrides")
+        if isinstance(old_overrides, dict) and old_overrides:
+            new_state["bus_fader_overrides"] = dict(old_overrides)
+        old_order = pt_state.get("track_order")
+        if isinstance(old_order, dict) and old_order:
+            pruned_order = {fid: list(order) for fid, order in old_order.items() if fid in valid_ids and isinstance(order, list)}
+            if pruned_order:
+                new_state["track_order"] = pruned_order
+        session.daw_state[self.id] = dict(new_state)
+
+    def _delete_temp_session_folder(self, temp_session_name: str, temp_session_path: str) -> None:
+        import shutil
+
+        target_dir = os.path.join(self._temp_dir, temp_session_name)
+        if not (
+            os.path.isdir(target_dir)
+            and os.path.dirname(os.path.abspath(target_dir)) == os.path.abspath(self._temp_dir)
+            and not os.path.islink(target_dir)
+            and os.path.isfile(temp_session_path)
+        ):
+            return
+        for _ in range(10):
             try:
-                with open(cache_file, "r", encoding="utf-8") as f:
-                    cache_data = json.load(f)
+                dbg(f"Deleting temporary Pro Tools session folder: {target_dir!r}")
+                shutil.rmtree(target_dir, ignore_errors=True)
+                if not os.path.exists(target_dir):
+                    dbg(f"Deleted temporary Pro Tools session folder: {target_dir!r}")
+                    break
             except Exception:
-                cache_data = {}
+                pass
+            time.sleep(0.5)
 
-        cache_key = f"{self._instance_group}/{self._instance_name}"
-        if current_mtime is not None and cache_key in cache_data:
-            entry = cache_data[cache_key]
-            if entry.get("mtime") == current_mtime:
-                # Fast Cache Hit
-                if progress_cb:
-                    progress_cb(
-                        100,
-                        100,
-                        f"Loaded structure for '{self._instance_name}' from cache.",
-                    )
+    def _read_template_folders_from_engine(self, engine, temp_session_path: str, pt) -> list[dict[str, Any]]:
+        if not ptslh.session_matches_path(engine, temp_session_path):
+            raise RuntimeError("Pro Tools switched sessions before SessionPrep could read the template folders.")
+        all_tracks = self._track_list_with_retry(
+            engine, timeout=self._template_create_timeout, sleep_time=self._command_delay,
+        )
+        if not ptslh.session_matches_path(engine, temp_session_path):
+            raise RuntimeError("Pro Tools switched sessions while SessionPrep was reading the template folders.")
+        folders: list[dict[str, Any]] = []
+        for track in all_tracks:
+            if track.type in (pt.TrackType.RoutingFolder, pt.TrackType.BasicFolder):
+                folders.append({
+                    "id": track.id,
+                    "name": track.name,
+                    "folder_type": "routing" if track.type == pt.TrackType.RoutingFolder else "basic",
+                    "index": track.index,
+                    "parent_id": track.parent_folder_id or None,
+                })
+        dbg(f"Read Pro Tools folder structure: folders={len(folders)}")
+        return folders
 
-                folders = entry.get("folders", [])
+    def _close_temp_fetch_session(self, engine, temp_session_name: str, temp_session_path: str) -> tuple[bool, Exception | None]:
+        try:
+            if not ptslh.session_matches_path(engine, temp_session_path):
+                raise RuntimeError("Pro Tools switched sessions before Fetch could close its temporary project.")
+            dbg(f"Closing temporary Pro Tools session: {temp_session_name!r}")
+            ptslh.close_session(engine)
+            if ptslh.is_session_open(engine):
+                raise RuntimeError("Pro Tools still reports an open session after CloseSession.")
+            return True, None
+        except Exception as exc:
+            log.debug(f"Failed to close temp session: {exc}")
+            dbg(f"Failed to close temporary Pro Tools session: {exc}")
+            return False, exc
 
-                pt_state = session.daw_state.get(self.id, {})
-                old_assignments: dict[str, str] = pt_state.get("assignments", {})
-                valid_ids = {f["id"] for f in folders}
-                assignments = {
-                    fname: fid
-                    for fname, fid in old_assignments.items()
-                    if fid in valid_ids
-                }
-
-                session.daw_state[self.id] = {
-                    "folders": folders,
-                    "assignments": assignments,
-                }
-                return session
+    def _fetch_folders_live(self, progress_cb) -> list[dict[str, Any]]:
+        import uuid
 
         try:
-            from ptsl import Engine
             from ptsl import PTSL_pb2 as pt
-        except ImportError:
-            return session
+        except ImportError as exc:
+            raise RuntimeError("Pro Tools Fetch requires py-ptsl.") from exc
 
         engine = None
         temp_session_name = None
+        temp_session_path = None
+        temp_closed = False
+        close_error = None
         try:
             if progress_cb:
                 progress_cb(10, 100, "Connecting to Pro Tools...")
-
-            address = f"{self._host}:{self._port}"
-            engine = Engine(
-                company_name=self._company_name,
-                application_name=self._application_name,
-                address=address,
-            )
-
+            engine = self._open_engine()
             if progress_cb:
                 progress_cb(15, 100, "Waiting for Pro Tools to become ready...")
-
-            if not ptslh.wait_for_host_ready(
-                engine, timeout=25.0, sleep_time=self._command_delay
-            ):
-                raise RuntimeError(
-                    "Pro Tools is busy or not ready. Please bring its window to the front to wake it."
-                )
-
+            if not ptslh.wait_for_host_ready(engine, timeout=25.0, sleep_time=self._command_delay):
+                raise RuntimeError("Pro Tools is busy or not ready. Please bring its window to the front to wake it.")
             if ptslh.is_session_open(engine):
                 raise RuntimeError("PRO_TOOLS_SESSION_OPEN")
 
-            import uuid
-
             temp_session_name = f"SessionPrep_Temp_{uuid.uuid4().hex[:8]}"
-
+            project_folder = os.path.join(self._temp_dir, temp_session_name)
+            if os.path.lexists(project_folder):
+                raise FileExistsError(f"The temporary project folder already exists: {project_folder}")
             if progress_cb:
-                progress_cb(
-                    30,
-                    100,
-                    f"Creating temporary session from template '{self._instance_group} / {self._instance_name}'...",
-                )
-
-            # Create the temporary session from the template
+                progress_cb(30, 100, f"Creating temporary session from template '{self._instance_group} / {self._instance_name}'...")
             ptslh.create_session_from_template(
-                engine,
-                temp_session_name,
-                self._temp_dir,
-                self._instance_group,
-                self._instance_name,
+                engine, temp_session_name, self._temp_dir,
+                self._instance_group, self._instance_name, timeout=self._template_create_timeout,
             )
-
+            temp_session_path = os.path.join(project_folder, f"{temp_session_name}.ptx")
+            if progress_cb:
+                progress_cb(65, 100, "Waiting for Pro Tools session to become ready...")
+            if not ptslh.wait_for_host_ready(engine, timeout=self._template_create_timeout, sleep_time=self._command_delay):
+                raise RuntimeError(
+                    f"Pro Tools created the temporary session, but did not become ready within {self._template_create_timeout:.1f} seconds."
+                )
             if progress_cb:
                 progress_cb(70, 100, "Reading track folder structure...")
-
-            all_tracks = engine.track_list()
-            folders: list[dict[str, Any]] = []
-            for track in all_tracks:
-                if track.type in (pt.TrackType.RoutingFolder, pt.TrackType.BasicFolder):
-                    folder_type = (
-                        "routing"
-                        if track.type == pt.TrackType.RoutingFolder
-                        else "basic"
-                    )
-                    folders.append(
-                        {
-                            "id": track.id,
-                            "name": track.name,
-                            "folder_type": folder_type,
-                            "index": track.index,
-                            "parent_id": track.parent_folder_id or None,
-                        }
-                    )
-
+            folders = self._read_template_folders_from_engine(engine, temp_session_path, pt)
             if progress_cb:
                 progress_cb(90, 100, "Cleaning up temporary session...")
-
-            # Preserve existing assignments where folder IDs still match
-            pt_state = session.daw_state.get(self.id, {})
-            old_assignments: dict[str, str] = pt_state.get("assignments", {})
-            valid_ids = {f["id"] for f in folders}
-            assignments = {
-                fname: fid for fname, fid in old_assignments.items() if fid in valid_ids
-            }
-
-            session.daw_state[self.id] = {
-                "folders": folders,
-                "assignments": assignments,
-            }
-
-            # Write cache
-            if current_mtime is not None:
-                cache_data[cache_key] = {"mtime": current_mtime, "folders": folders}
-                try:
-                    cache_file.parent.mkdir(parents=True, exist_ok=True)
-                    with open(cache_file, "w", encoding="utf-8") as f:
-                        json.dump(cache_data, f, indent=2, ensure_ascii=False)
-                except Exception as e:
-                    log.debug(f"Failed to write template cache: {e}")
-
-        except Exception:
-            raise
         finally:
             if engine is not None:
-                if temp_session_name:
-                    try:
-                        ptslh.close_session(engine)
-                    except Exception as e:
-                        log.debug(f"Failed to close temp session: {e}")
+                if temp_session_path and temp_session_name:
+                    temp_closed, close_error = self._close_temp_fetch_session(engine, temp_session_name, temp_session_path)
                 try:
                     engine.close()
                 except Exception:
                     pass
+            if temp_closed and temp_session_name and temp_session_path:
+                self._delete_temp_session_folder(temp_session_name, temp_session_path)
 
-            if temp_session_name:
-                # Defensive deletion of the temporary session folder
-                target_dir = os.path.join(self._temp_dir, temp_session_name)
-                ptx_file = os.path.join(target_dir, f"{temp_session_name}.ptx")
+        if close_error is not None:
+            raise RuntimeError(f"Failed to close the temporary Pro Tools session: {close_error}") from close_error
+        return folders
 
-                # Extreme safety checks to ensure we only delete what we created:
-                # 1. Ensure target_dir actually exists
-                # 2. Ensure target_dir is exactly a direct child of the configured temp dir
-                # 3. Ensure target_dir contains our specific UUID .ptx file
-                if (
-                    os.path.isdir(target_dir)
-                    and os.path.dirname(os.path.abspath(target_dir))
-                    == os.path.abspath(self._temp_dir)
-                    and os.path.isfile(ptx_file)
-                ):
-                    import shutil
-                    import time
+    def _save_template_cache(self, cache_file, cache_data: dict[str, Any], cache_key: str, mtime: float, folders: list[dict[str, Any]]) -> None:
+        import json
 
-                    # Retry loop to handle delayed file locks on Windows from Pro Tools closing
-                    for _ in range(10):  # Try for up to 5 seconds
-                        try:
-                            shutil.rmtree(target_dir, ignore_errors=True)
-                            if not os.path.exists(target_dir):
-                                break
-                        except Exception:
-                            pass
-                        time.sleep(0.5)
+        cache_data[cache_key] = {"mtime": mtime, "folders": folders}
+        try:
+            cache_file.parent.mkdir(parents=True, exist_ok=True)
+            with open(cache_file, "w", encoding="utf-8") as f:
+                json.dump(cache_data, f, indent=2, ensure_ascii=False)
+            dbg(f"Wrote Pro Tools template cache: {str(cache_file)!r}")
+        except Exception as e:
+            log.debug(f"Failed to write template cache: {e}")
+            dbg(f"Failed to write Pro Tools template cache: {e}")
 
+    def _try_fetch_folders_offline(self, template_file, progress_cb) -> list[dict[str, Any]] | None:
+        host_low = self._host.strip().lower()
+        local_allowed = (
+            self._transfer_backend == "offline_ptx"
+            or bool(self._instance_ptxt_path)
+            or host_low in ("", "localhost", "127.0.0.1", "::1")
+        )
+        if not local_allowed or template_file is None or not is_valid_ptx_file(template_file):
+            return None
+        try:
+            folders = read_template_folders_from_ptxt(template_file)
             if progress_cb:
-                progress_cb(100, 100, "Fetch complete")
+                progress_cb(80, 100, f"Read template '{self._instance_name}' offline.")
+            dbg(f"Read Pro Tools template folders offline from {str(template_file)!r}: folders={len(folders)}")
+            return folders
+        except Exception as exc:
+            log.warning("Offline .ptxt template fetch failed for %s (%s); falling back to PTSL.", template_file, exc)
+            return None
 
+    def fetch(
+        self,
+        session: SessionContext,
+        progress_cb=None,
+        ignore_cache: bool = False,
+    ) -> SessionContext:
+        template_file, current_mtime = self._template_file_and_mtime()
+        cache_file, cache_data = self._load_template_cache()
+        if self._instance_ptxt_path:
+            norm_path = os.path.normcase(os.path.normpath(os.path.expanduser(self._instance_ptxt_path)))
+            cache_key = f"{self._instance_group}/{self._instance_name}|{norm_path}"
+        else:
+            cache_key = f"{self._instance_group}/{self._instance_name}"
+        dbg(f"Pro Tools template fetch requested: key={cache_key} ignore_cache={ignore_cache}")
+
+        if not ignore_cache and current_mtime is not None and cache_key in cache_data:
+            entry = cache_data[cache_key]
+            if entry.get("mtime") == current_mtime:
+                dbg(f"Pro Tools template cache hit: key={cache_key!r} mtime={current_mtime}")
+                if progress_cb:
+                    progress_cb(100, 100, f"Loaded structure for '{self._instance_name}' from cache.")
+                self._apply_fetched_folders(session, entry.get("folders", []))
+                return session
+
+        offline_folders = self._try_fetch_folders_offline(template_file, progress_cb) if current_mtime is not None else None
+        if offline_folders is not None:
+            folders = offline_folders
+        elif self._transfer_backend == "offline_ptx" or (self._instance_ptxt_path and not self._instance_group):
+            raise RuntimeError(
+                f"Pro Tools template file not found or invalid for offline fetch: {template_file or self._instance_name}"
+            )
+        else:
+            if not self._temp_dir:
+                raise RuntimeError("The 'Temporary project directory' is not configured in Preferences.")
+            if not os.path.isdir(self._temp_dir):
+                raise RuntimeError(f"The configured temporary project directory does not exist: {self._temp_dir}")
+            dbg(
+                f"Pro Tools template cache miss: key={cache_key!r} "
+                f"template_file={str(template_file) if template_file else None!r} mtime={current_mtime}"
+            )
+            folders = self._fetch_folders_live(progress_cb)
+        self._apply_fetched_folders(session, folders)
+        if current_mtime is not None:
+            self._save_template_cache(cache_file, cache_data, cache_key, current_mtime, folders)
+        if progress_cb:
+            progress_cb(100, 100, "Fetch complete")
         return session
 
     def _resolve_group_color(
@@ -445,14 +611,7 @@ class ProToolsDawProcessor(DawProcessor):
 
     def _open_engine(self):
         """Create and return a connected PTSL Engine."""
-        from ptsl import Engine
-
-        address = f"{self._host}:{self._port}"
-        return Engine(
-            company_name=self._company_name,
-            application_name=self._application_name,
-            address=address,
-        )
+        return create_ptsl_engine(self._connection_settings)
 
     def _get_optimal_session_specs(self, session: SessionContext) -> tuple[str, str]:
         """Determine most common sample rate and bit depth from output tracks.
@@ -492,60 +651,15 @@ class ProToolsDawProcessor(DawProcessor):
             depth_map.get(common_depth, "Bit24"),
         )
 
-    def transfer(
-        self,
-        session: SessionContext,
-        output_path: str,
-        progress_cb=None,
-        close_when_done: bool = True,
-    ) -> list[DawCommandResult]:
-        """Create a new Pro Tools session from a template and import audio.
-
-        The transfer is structured in phases:
-          0. Connect and verify empty workspace
-          1. Determine optimal specs and create new session
-          2. Batch import all audio files in one call
-          3. Per-track: create track + spot clip  (parallel, 6 workers)
-          4. Batch colorize by group
-          5. Set fader offsets
-          6. Complete and save session
-
-        Args:
-            session: The current session context.
-            output_path: Not used for Pro Tools (it uses internal prefs).
-            progress_cb: Optional callable(current, total, message).
-
-        Returns:
-            List of DawCommandResult for each operation attempted.
-        """
-        log.debug("transfer() called")
-        try:
-            from ptsl import PTSL_pb2 as pt  # noqa: F401 – validates install
-        except ImportError:
-            log.debug("py-ptsl not installed")
-            return [
-                DawCommandResult(
-                    command=DawCommand("transfer", "", {}),
-                    success=False,
-                    error="py-ptsl package not installed",
-                )
-            ]
-
-        pt_state = session.daw_state.get(self.id, {})
+    def _ordered_transfer_work(
+        self, session: SessionContext, pt_state: dict[str, Any], record,
+    ) -> tuple[dict[str, Any], list[tuple[str, ProToolsTrackStaging, str, TrackContext]]]:
         assignments: dict[str, str] = pt_state.get("assignments", {})
-        folders = pt_state.get("folders", [])
+        folder_map = {f["id"]: f for f in pt_state.get("folders", [])}
         track_order = pt_state.get("track_order", {})
-
-        if not assignments:
-            log.debug("No assignments, returning early")
-            return []
-
-        # Build lookups
-        folder_map = {f["id"]: f for f in folders}
         manifest_map = {e.entry_id: e for e in session.transfer_manifest}
         out_track_map = {t.filename: t for t in session.output_tracks}
 
-        # Build ordered work list: [(entry_id, folder_id), ...]
         work: list[tuple[str, str]] = []
         seen: set[str] = set()
         for fid, ordered_names in track_order.items():
@@ -557,320 +671,678 @@ class ProToolsDawProcessor(DawProcessor):
             if eid not in seen:
                 work.append((eid, fid))
 
-        results: list[DawCommandResult] = []
-        engine = None
-        delay = self._command_delay
-        batch_job_id: str | None = None
+        valid_work: list[tuple[str, ProToolsTrackStaging, str, TrackContext]] = []
+        for entry_id, folder_id in work:
+            entry = manifest_map.get(entry_id)
+            if entry is None:
+                record("validate_track", entry_id, error="The assigned track is missing from the transfer list.")
+                continue
+            if folder_id not in folder_map:
+                record("validate_track", entry.daw_track_name,
+                       error="The assigned Pro Tools folder is missing. Fetch and assign this track again.")
+                continue
+            track = out_track_map.get(entry.output_filename)
+            if track is None:
+                record("validate_track", entry.daw_track_name, error="The output track is missing.")
+                continue
+            try:
+                staging = resolve_protools_track_staging(session, track, self._gain_mode)
+            except ValueError as exc:
+                record("validate_track", entry.daw_track_name, error=str(exc))
+                continue
+            valid_work.append((folder_id, staging, os.path.splitext(entry.daw_track_name)[0], track))
+        return folder_map, valid_work
 
+    def _create_transfer_session(self, engine, session: SessionContext, progress_cb, record) -> str:
+        if not self._project_dir:
+            raise RuntimeError("Pro Tools 'Project directory' is not configured.")
+        if not os.path.isdir(self._project_dir):
+            raise RuntimeError(f"Pro Tools 'Project directory' does not exist: {self._project_dir}")
+        if not session.project_name:
+            raise RuntimeError("Project name is empty.")
+        if ptslh.is_session_open(engine):
+            raise RuntimeError("A Pro Tools session is currently open. Save and close it in Pro Tools, then try again.")
+        if progress_cb:
+            progress_cb(5, 100, "Calculating audio specifications...")
+        rate_enum, depth_enum = self._get_optimal_session_specs(session)
+        if progress_cb:
+            progress_cb(10, 100, f"Creating session '{session.project_name}'...")
+        ptslh.create_session_from_template(
+            engine, session.project_name, self._project_dir,
+            self._instance_group, self._instance_name,
+            sample_rate=rate_enum, bit_depth=depth_enum, timeout=self._template_create_timeout,
+        )
+        created_path = os.path.join(self._project_dir, session.project_name, f"{session.project_name}.ptx")
+        record("create_session", session.project_name)
+        if not ptslh.wait_for_host_ready(engine, timeout=self._template_create_timeout, sleep_time=self._command_delay):
+            raise RuntimeError(
+                f"Pro Tools did not become ready within {self._template_create_timeout:g} seconds after creating the session."
+            )
+        if not ptslh.session_matches_path(engine, created_path):
+            raise RuntimeError("Pro Tools is no longer in the session created for this transfer.")
+        return created_path
+
+    def _build_group_palette(self, engine, session: SessionContext) -> dict[str, int]:
+        pt_palette = ptslh.get_color_palette(engine)
+        group_palette_idx: dict[str, int] = {}
+        if not pt_palette:
+            return group_palette_idx
+        for entry in session.transfer_manifest:
+            if entry.group and entry.group not in group_palette_idx:
+                argb = self._resolve_group_color(entry.group, session)
+                if argb:
+                    idx = _closest_palette_index(argb, pt_palette)
+                    if idx is not None:
+                        group_palette_idx[entry.group] = idx
+        return group_palette_idx
+
+    def _import_transfer_audio(self, engine, valid_work, batch_job_id, record):
+        all_filepaths = list(dict.fromkeys(media.filepath for _, media, _, _ in valid_work))
+        clip_id_map: dict[str, list[str]] = {}
+        file_id_map: dict[str, list[str]] = {}
+        import_failures: dict[str, str] = {}
+        try:
+            import_resp = ptslh.batch_import_audio(engine, all_filepaths, batch_job_id=batch_job_id, progress=25)
+            time.sleep(self._command_delay)
+            if import_resp:
+                for entry in import_resp.get("file_list", []):
+                    orig = entry.get("original_input_path", "")
+                    dest_list = entry.get("destination_file_list", [])
+                    if dest_list and dest_list[0].get("clip_id_list"):
+                        norm = os.path.normcase(orig)
+                        clip_id_map[norm] = list(dest_list[0]["clip_id_list"])
+                        fids = [str(d["file_id"]) for d in dest_list if d.get("file_id")]
+                        if fids:
+                            file_id_map[norm] = fids
+                for fail in import_resp.get("failure_list", []):
+                    fail_path = fail.get("file_path") or fail.get("original_input_path", "")
+                    import_failures[os.path.normcase(fail_path)] = (
+                        fail.get("failure_message") or "Pro Tools rejected the audio file."
+                    )
+        except Exception as exc:
+            record("batch_import", error=str(exc))
+            return None, None, None
+        return clip_id_map, file_id_map, import_failures
+
+    def _compute_live_strip_result(
+        self, session: SessionContext, entry_id: str | None, group_label: str,
+        staging: ProToolsTrackStaging, *, src_sr: int, session_sr: int,
+        envelopes: dict[str, StripPeakEnvelope] | None = None,
+    ) -> StripSilenceResult | None:
+        pt_state = session.daw_state.get(self.id, {})
+        overrides = pt_state.get("strip_overrides")
+        dec = resolve_protools_track_strip(
+            session, entry_id or "", group_label,
+            scope=self._strip_scope, base_params=self._strip_params,
+            strip_overrides=overrides if isinstance(overrides, dict) else None,
+        )
+        if not dec.enabled:
+            return None
+        env = envelopes.get(staging.filepath) if envelopes is not None else None
+        if env is not None:
+            res = compute_strip_regions_from_envelope(env, dec.params, gain_db=staging.clip_gain_db)
+        else:
+            res = compute_strip_regions_for_file(staging.filepath, dec.params, gain_db=staging.clip_gain_db)
+        return _rescale_strip_result(res, src_sr, session_sr)
+
+    def _spot_one_live_track(
+        self, engine, item: _LiveSpotItem,
+        strip_res: StripSilenceResult | None, batch_job_id, pct: int,
+        strip_fades: list[OfflineFadeRequest],
+    ) -> None:
+        created_name, tid, track, clip_ids, file_ids = (
+            item.created_name, item.track_id, item.track, item.clip_ids, item.file_ids,
+        )
+        if strip_res is None:
+            ptslh.spot_clips(engine, clip_ids, tid, batch_job_id=batch_job_id, progress=pct)
+            return
+        if strip_res.all_below_threshold and strip_res.kept_whole_fallback:
+            log.warning("Strip Silence: '%s' is entirely below threshold; keeping whole clip untouched.", created_name)
+        if not strip_res.regions:
+            return
+        whole = (
+            len(strip_res.regions) == 1
+            and strip_res.regions[0].start_sample == 0
+            and strip_res.regions[0].end_sample == strip_res.total_samples
+        )
+        if whole:
+            ptslh.spot_clips(engine, clip_ids, tid, batch_job_id=batch_job_id, progress=pct)
+            return
+        region_pairs = [(r.start_sample, r.end_sample) for r in strip_res.regions]
+        spotted_via_subclips = False
+        if file_ids:
+            try:
+                created_ids = ptslh.create_audio_clips(
+                    engine, file_ids, region_pairs, base_name=created_name,
+                    channels=track.channels, batch_job_id=batch_job_id, progress=pct,
+                )
+                if len(created_ids) == len(strip_res.regions) and all(created_ids):
+                    for sub_ids, reg in zip(created_ids, strip_res.regions):
+                        ptslh.spot_clips(
+                            engine, sub_ids, tid, batch_job_id=batch_job_id,
+                            progress=pct, start_sample=reg.start_sample,
+                        )
+                    spotted_via_subclips = True
+            except Exception as exc:
+                log.info("CreateAudioClips unavailable for %r (%s); falling back to Clear gaps.", created_name, exc)
+        if not spotted_via_subclips:
+            ptslh.spot_clips(engine, clip_ids, tid, batch_job_id=batch_job_id, progress=pct)
+            try:
+                ptslh.clear_silent_gaps_fallback(
+                    engine, created_name, region_pairs, strip_res.total_samples,
+                    batch_job_id=batch_job_id, progress=pct,
+                )
+            except Exception as exc:
+                log.warning("Strip Silence Clear fallback failed for %r (%s); whole clip preserved.", created_name, exc)
+                return
+        for reg in strip_res.regions:
+            if reg.fade_in_samples > 0:
+                strip_fades.append(OfflineFadeRequest(created_name, "in", reg.start_sample, reg.fade_in_samples))
+            if reg.fade_out_samples > 0:
+                strip_fades.append(
+                    OfflineFadeRequest(created_name, "out", reg.end_sample - reg.fade_out_samples, reg.fade_out_samples)
+                )
+
+    def _precompute_live_strip_envelopes(
+        self,
+        session: SessionContext,
+        work_by_folder: dict[str, list[tuple[str, TrackContext, list[str], list[str], ProToolsTrackStaging]]],
+        entry_by_file_name: dict[tuple[str, str], Any],
+    ) -> dict[str, StripPeakEnvelope]:
+        pt_state = session.daw_state.get(self.id, {})
+        strip_overrides = pt_state.get("strip_overrides")
+        strip_paths: list[str] = []
+        for folder_items in work_by_folder.values():
+            for name, track, _cids, _fids, staging in folder_items:
+                man_entry = entry_by_file_name.get((name, track.filename))
+                grp = (man_entry.group if man_entry else None) or track.group or ""
+                dec = resolve_protools_track_strip(
+                    session, man_entry.entry_id if man_entry else "", grp,
+                    scope=self._strip_scope, base_params=self._strip_params,
+                    strip_overrides=strip_overrides if isinstance(strip_overrides, dict) else None,
+                )
+                if dec.enabled and staging.filepath and os.path.isfile(staging.filepath):
+                    strip_paths.append(staging.filepath)
+        return compute_peak_envelopes_parallel(strip_paths, ignore_errors=True) if strip_paths else {}
+
+    def _spot_transfer_tracks(
+        self, engine, session: SessionContext, valid_work, folder_map,
+        import_bundle: _LiveImportBundle,
+        group_palette_idx, batch_job_id, progress_cb, record,
+    ):
+        clip_id_map = import_bundle.clip_id_map
+        file_id_map = import_bundle.file_id_map
+        import_failures = import_bundle.import_failures
+        entry_by_file_name = {
+            (os.path.splitext(e.daw_track_name)[0], e.output_filename): e
+            for e in session.transfer_manifest
+        }
+        work_by_folder: dict[str, list[tuple[str, TrackContext, list[str], list[str], ProToolsTrackStaging]]] = {}
+        rate_enum, _ = self._get_optimal_session_specs(session)
+        try:
+            session_sr = int(rate_enum.split("_", 1)[1])
+        except (IndexError, ValueError):
+            session_sr = 48000
+        for folder_id, staging, name, track in valid_work:
+            key = os.path.normcase(staging.filepath)
+            clip_ids = clip_id_map.get(key)
+            if not clip_ids or key in import_failures:
+                record("import_audio", name, error=import_failures.get(
+                    key, f"Pro Tools returned no clips for '{staging.filepath}'."))
+                continue
+            raw_fids = file_id_map.get(key, [])
+            fids = [raw_fids] if isinstance(raw_fids, str) else list(raw_fids)
+            work_by_folder.setdefault(folder_id, []).append((name, track, clip_ids, fids, staging))
+
+        total_spot = sum(len(items) for items in work_by_folder.values())
+        if total_spot == len(valid_work):
+            record("batch_import")
+
+        envelopes = self._precompute_live_strip_envelopes(session, work_by_folder, entry_by_file_name)
+
+        color_groups: dict[int, list[str]] = {}
+        created_tracks: list[tuple[str, str, ProToolsTrackStaging, TrackContext]] = []
+        strip_fades: list[OfflineFadeRequest] = []
+        attempted = 0
+        for fid, folder_items in work_by_folder.items():
+            folder_name = folder_map[fid]["name"]
+            for name, track, clip_ids, file_ids, staging in reversed(folder_items):
+                attempted += 1
+                pct = 30 + int(50 * attempted / total_spot)
+                track_format = "TF_Mono" if track.channels == 1 else "TF_Stereo"
+                man_entry = entry_by_file_name.get((name, track.filename))
+                group_label = (man_entry.group if man_entry else None) or track.group or ""
+                try:
+                    strip_res = self._compute_live_strip_result(
+                        session, man_entry.entry_id if man_entry else None, group_label,
+                        staging, src_sr=track.samplerate or session_sr, session_sr=session_sr,
+                        envelopes=envelopes,
+                    )
+                    tid, created_name = ptslh.create_track_with_name(
+                        engine, name, track_format,
+                        insertion_point_track_name=folder_name, insertion_point_position="TIPoint_First",
+                        batch_job_id=batch_job_id, progress=pct,
+                    )
+                    self._spot_one_live_track(
+                        engine, _LiveSpotItem(created_name, tid, track, clip_ids, file_ids),
+                        strip_res, batch_job_id, pct, strip_fades,
+                    )
+                    record("spot_clip", created_name)
+                    created_tracks.append((created_name, tid, staging, track))
+                    if track.group in group_palette_idx:
+                        color_groups.setdefault(group_palette_idx[track.group], []).append(created_name)
+                except Exception as exc:
+                    record("spot_clip", name, error=str(exc))
+                if progress_cb:
+                    progress_cb(pct, 100, f"Transferred {len(created_tracks)}/{total_spot} tracks")
+        return color_groups, created_tracks, strip_fades
+
+    def _apply_transfer_colors_and_faders(self, engine, color_groups, created_tracks, batch_job_id, record) -> None:
+        for cidx, names in color_groups.items():
+            try:
+                ptslh.colorize_tracks(engine, names, cidx, batch_job_id=batch_job_id, progress=90)
+                record("colorize_tracks", ", ".join(names))
+            except Exception as exc:
+                record("colorize_tracks", ", ".join(names), error=str(exc))
+
+        if not ptslh.VOLUME_AUTOMATION_ENABLED:
+            return
+        for name, t_id, staging, _track in created_tracks:
+            fader_db = staging.legacy_ptsl_fader_db
+            if fader_db == 0.0:
+                continue
+            try:
+                ptslh.set_track_volume(engine, t_id, fader_db, batch_job_id=batch_job_id, progress=95)
+                record("set_fader", name, fader_db=fader_db)
+            except Exception as exc:
+                detail = str(exc)
+                error = f"Could not write volume automation at sample 0. {detail}"
+                command_error = detail.casefold()
+                unavailable = (
+                    "private api has not been enabled in this session" in command_error
+                    or "pt_unsupportedcommand" in command_error
+                )
+                if unavailable:
+                    error += " SessionPrep stopped volume automation writes for this transfer."
+                record("set_fader", name, fader_db=fader_db, error=error)
+                if unavailable:
+                    break
+
+    def _apply_folder_output_routing(
+        self, engine, created_session_path: str, created_tracks, progress_cb, record,
+    ) -> None:
+        if not self._auto_route_folders or not created_tracks or not is_valid_ptx_file(created_session_path):
+            return
+        if not hasattr(engine, "track_list"):
+            return
+        try:
+            if not ptslh.session_matches_path(engine, created_session_path):
+                raise RuntimeError("Pro Tools switched sessions before SessionPrep could route track outputs.")
+            if progress_cb:
+                progress_cb(92, 100, "Routing tracks to parent folder busses...")
+            ptslh.save_session(engine)
+            ptx = PtxSession.from_file(created_session_path)
+            live_tracks = engine.track_list()
+            created_ids = {tid for _, tid, _, _ in created_tracks}
+            routed, route_errors, warnings = execute_folder_output_routing(engine, ptx, live_tracks, created_ids)
+            for warn in warnings:
+                log.warning("Pro Tools routing: %s", warn)
+            for entry in routed:
+                record("route_output", entry.track_name, bus=entry.target_bus_name, signalpath_id=entry.target_signalpath_id)
+            for target_label, err in route_errors:
+                record("route_output", target_label, error=err)
+        except Exception as exc:
+            record("route_output", "", error=str(exc))
+
+    def _remove_empty_folders_and_vcas(
+        self, engine, created_session_path: str, created_tracks, progress_cb, record,
+    ) -> None:
+        if not created_tracks or not is_valid_ptx_file(created_session_path):
+            return
+        if not hasattr(engine, "track_list"):
+            return
+        try:
+            if not ptslh.session_matches_path(engine, created_session_path):
+                raise RuntimeError("Pro Tools switched sessions before SessionPrep could remove empty folders.")
+            if progress_cb:
+                progress_cb(94, 100, "Removing empty folders, unused VCAs, and orphaned Auxes...")
+            ptslh.save_session(engine)
+            ptx = PtxSession.from_file(created_session_path)
+            live_tracks = engine.track_list()
+            del_folders, del_vcas, del_auxes, del_errors = execute_empty_folder_cleanup(
+                engine, ptx, live_tracks, remove_unused_aux_tracks=self._remove_unused_aux_tracks,
+            )
+            for fname in del_folders:
+                record("remove_empty_folder", fname)
+            for vname in del_vcas:
+                record("remove_unused_vca", vname)
+            for aname in del_auxes:
+                record("remove_unused_aux", aname)
+            for op, target_label, err in del_errors:
+                record(op, target_label, error=err)
+        except Exception as exc:
+            record("remove_empty_folder", "", error=str(exc))
+
+    def _rollback_and_reopen(
+        self, engine, session_name: str, created_session_path: str, orig_bytes: bytes | None, exc: Exception, record,
+    ) -> None:
+        if orig_bytes is None:
+            record("reopen_session", session_name, error=f"Could not reopen session: {exc}")
+            return
+        try:
+            atomic_write_bytes(created_session_path, orig_bytes)
+        except Exception as rb_exc:
+            record(
+                "reopen_session", session_name,
+                error=f"Reopen failed ({exc}); rollback of original .ptx also failed: {rb_exc}",
+            )
+            return
+        try:
+            ptslh.open_session(engine, created_session_path)
+        except Exception as reopen_exc:
+            log.warning("Reopen of rolled-back .ptx also failed: %s", reopen_exc)
+        record("reopen_session", session_name, error=f"Reopen failed after .ptx patch; rolled back: {exc}")
+
+    def _apply_post_close_ptx_pass(
+        self, engine, session: SessionContext, created_session_path: str, created_tracks,
+        close_when_done: bool, progress_cb, record,
+        strip_fades: list[OfflineFadeRequest] | None = None,
+    ) -> None:
+        if progress_cb:
+            progress_cb(96, 100, "Applying Clip Gain, VCA groups, and bus staging...")
+        orig_bytes: bytes | None = None
+        meta: PatchSummary = empty_patch_summary()
+        graph = None
+        overrides = session.daw_state.get(self.id, {}).get("bus_fader_overrides")
+        try:
+            orig_bytes, meta, graph = run_post_close_ptx_enhancement(
+                created_session_path, session, created_tracks,
+                gain_mode=self._gain_mode,
+                trim_plugin=self._trim_plugin,
+                auto_group_folders=self._auto_group_folders,
+                link_template_vcas=self._link_template_vcas,
+                group_type=self._group_type,
+                stage_bus_faders=self._stage_bus_faders,
+                pan_law_db=self._pan_law_db,
+                bus_fader_overrides=overrides if isinstance(overrides, dict) else None,
+                fades=strip_fades,
+            )
+        except Exception as exc:
+            record("patch_ptx", session.project_name, error=str(exc))
+            if not close_when_done:
+                try:
+                    ptslh.open_session(engine, created_session_path)
+                except Exception as reopen_exc:
+                    record("reopen_session", session.project_name, error=f"Could not reopen session after patch failure: {reopen_exc}")
+            return
+        if not close_when_done:
+            try:
+                ptslh.open_session(engine, created_session_path)
+            except Exception as exc:
+                self._rollback_and_reopen(engine, session.project_name, created_session_path, orig_bytes, exc, record)
+                return
+        if graph is not None:
+            session.daw_state.setdefault(self.id, {})["signal_flow"] = graph.to_dict()
+        for tname, info in (meta.get("cleared_inputs") or {}).items():
+            if info.get("cleared"):
+                record("clear_input", tname, previous_input=info.get("previous_input"))
+        for tname, info in meta["clip_gains"].items():
+            if info.get("clip_count", 1) > 0:
+                record("set_clip_gain", tname, clip_gain_db=info["target_db"])
+        for tname, info in (meta.get("slot_a_trims") or {}).items():
+            record(
+                "set_slot_a_trim", tname,
+                plugin=info.get("plugin"), trim_db=info.get("target_db"),
+                activated=info.get("activated"), auto_inserted=info.get("auto_inserted", False),
+            )
+        for tname, info in meta["volumes"].items():
+            record("set_fader_ptx", tname, fader_db=info["target_db"])
+        for grp in meta["groups"]:
+            record("set_group", grp["name"], vca_track=grp.get("vca_track"), members=grp.get("member_tracks", []))
+
+    def _needs_post_close_ptx_pass(self, created_session_path: str, created_tracks) -> bool:
+        return bool(created_tracks and is_patchable_ptx_candidate(created_session_path))
+
+    def _finalize_transfer_session(
+        self, engine, session: SessionContext, created_session_path: str, created_tracks,
+        close_when_done: bool, progress_cb, record,
+        strip_fades: list[OfflineFadeRequest] | None = None,
+    ) -> None:
+        needs_ptx_pass = self._needs_post_close_ptx_pass(created_session_path, created_tracks)
+        operation = "close_session" if close_when_done else "save_session"
+        try:
+            if progress_cb:
+                msg = "Saving and closing session..." if close_when_done else "Saving session..."
+                progress_cb(98, 100, msg)
+            if not ptslh.session_matches_path(engine, created_session_path):
+                raise RuntimeError("Pro Tools switched sessions before SessionPrep could save this project.")
+            try:
+                ptslh.deselect_all_tracks(engine)
+            except Exception as exc:
+                log.debug("Could not deselect all tracks via PTSL before save: %s", exc)
+            if close_when_done or needs_ptx_pass:
+                ptslh.close_session(engine, save_on_close=True, delay=self._command_delay)
+                if needs_ptx_pass and ptslh.is_session_open(engine):
+                    raise RuntimeError("Pro Tools still reports an open session after CloseSession.")
+            else:
+                ptslh.save_session(engine)
+            record(operation, session.project_name)
+        except Exception as exc:
+            record(operation, session.project_name, error=str(exc))
+            return
+        if needs_ptx_pass:
+            if is_valid_ptx_file(created_session_path):
+                self._apply_post_close_ptx_pass(
+                    engine, session, created_session_path, created_tracks, close_when_done, progress_cb, record,
+                    strip_fades=strip_fades,
+                )
+            elif not close_when_done:
+                try:
+                    ptslh.open_session(engine, created_session_path)
+                except Exception as exc:
+                    record("reopen_session", session.project_name, error=str(exc))
+
+    def _execute_transfer_ptsl_hybrid(
+        self,
+        session: SessionContext,
+        folder_map: dict[str, Any],
+        valid_work: list[tuple[str, ProToolsTrackStaging, str, TrackContext]],
+        progress_cb,
+        close_when_done: bool,
+        record,
+    ) -> None:
+        engine = None
+        batch_job_id: str | None = None
+        created_session_path: str | None = None
+        created_tracks: list[tuple[str, str, ProToolsTrackStaging, TrackContext]] = []
+        strip_fades: list[OfflineFadeRequest] = []
         try:
             if progress_cb:
                 progress_cb(0, 100, "Connecting to Pro Tools...")
             engine = self._open_engine()
-
             if progress_cb:
                 progress_cb(2, 100, "Waiting for Pro Tools to become ready...")
+            if not ptslh.wait_for_host_ready(engine, timeout=25.0, sleep_time=self._command_delay):
+                raise RuntimeError("Pro Tools is busy or not ready. Please bring its window to the front to wake it.")
 
-            if not ptslh.wait_for_host_ready(
-                engine, timeout=25.0, sleep_time=self._command_delay
-            ):
-                raise RuntimeError(
-                    "Pro Tools is busy or not ready. Please bring its window to the front to wake it."
-                )
-
-            # ── 0. Setup & Safety Checks ─────────────────────────
-
-            if not self._project_dir:
-                raise RuntimeError("Pro Tools 'Project directory' is not configured.")
-            if not os.path.isdir(self._project_dir):
-                raise RuntimeError(
-                    f"Pro Tools 'Project directory' does not exist: {self._project_dir}"
-                )
-            if not session.project_name:
-                raise RuntimeError("Project name is empty.")
-
-            if ptslh.is_session_open(engine):
-                raise RuntimeError("PRO_TOOLS_SESSION_OPEN")
-
-            if progress_cb:
-                progress_cb(5, 100, "Calculating audio specifications...")
-
-            rate_enum, depth_enum = self._get_optimal_session_specs(session)
-
-            # ── 1. Create New Session ────────────────────────────
-
-            if progress_cb:
-                progress_cb(10, 100, f"Creating session '{session.project_name}'...")
-
-            try:
-                ptslh.create_session_from_template(
-                    engine,
-                    session.project_name,
-                    self._project_dir,
-                    self._instance_group,
-                    self._instance_name,
-                    sample_rate=rate_enum,
-                    bit_depth=depth_enum,
-                )
-                results.append(
-                    DawCommandResult(
-                        command=DawCommand("create_session", session.project_name, {}),
-                        success=True,
-                    )
-                )
-            except Exception as e:
-                return [
-                    DawCommandResult(
-                        command=DawCommand("create_session", session.project_name, {}),
-                        success=False,
-                        error=str(e),
-                    )
-                ]
-
-            # Re-fetch color palette from the new session
-            pt_palette = ptslh.get_color_palette(engine)
-            group_palette_idx: dict[str, int] = {}
-            if pt_palette:
-                for entry in session.transfer_manifest:
-                    if entry.group and entry.group not in group_palette_idx:
-                        argb = self._resolve_group_color(entry.group, session)
-                        if argb:
-                            idx = _closest_palette_index(argb, pt_palette)
-                            if idx is not None:
-                                group_palette_idx[entry.group] = idx
-
-            audio_files_dir = ptslh.get_session_audio_dir(engine)
-
-            # Validate work items and collect filepaths
-            valid_work: list[tuple[str, str, str, str, str, Any]] = []
-            for eid, fid in work:
-                folder = folder_map.get(fid)
-                if not folder:
-                    continue
-                entry = manifest_map.get(eid)
-                if not entry:
-                    continue
-                out_tc = out_track_map.get(entry.output_filename)
-                audio_path = (
-                    (out_tc.processed_filepath or out_tc.filepath) if out_tc else None
-                )
-                if not out_tc or not audio_path:
-                    continue
-
-                filepath = os.path.abspath(audio_path)
-                track_stem = os.path.splitext(entry.daw_track_name)[0]
-                track_format = "TF_Mono" if out_tc.channels == 1 else "TF_Stereo"
-                valid_work.append(
-                    (eid, fid, filepath, track_stem, track_format, out_tc)
-                )
-
-            if not valid_work:
-                log.debug("No valid work items")
-                return results
-
-            # ── 2. Batch Import ──────────────────────────────────
-
-            batch_job_id = ptslh.create_batch_job(
-                engine, "SessionPrep Create", f"Importing {len(valid_work)} tracks"
-            )
-
+            created_session_path = self._create_transfer_session(engine, session, progress_cb, record)
+            group_palette_idx = self._build_group_palette(engine, session)
+            batch_job_id = ptslh.create_batch_job(engine, "SessionPrep Create", f"Importing {len(valid_work)} tracks")
             if progress_cb:
                 progress_cb(20, 100, "Importing audio to clip list...")
 
-            all_filepaths = list(dict.fromkeys(fp for _, _, fp, _, _, _ in valid_work))
-            clip_id_map: dict[str, list[str]] = {}
-            import_failures: set[str] = set()
-
-            try:
-                import_resp = ptslh.batch_import_audio(
-                    engine, all_filepaths, batch_job_id=batch_job_id, progress=25
-                )
-                time.sleep(delay)
-
-                if import_resp:
-                    for entry in import_resp.get("file_list", []):
-                        orig = entry.get("original_input_path", "")
-                        dest_list = entry.get("destination_file_list", [])
-                        if dest_list:
-                            ids = dest_list[0].get("clip_id_list", [])
-                            if ids:
-                                clip_id_map[os.path.normcase(orig)] = list(ids)
-                    for fail in import_resp.get("failure_list", []):
-                        fail_path = fail.get("original_input_path", "")
-                        import_failures.add(os.path.normcase(fail_path))
-
-                results.append(
-                    DawCommandResult(
-                        command=DawCommand("batch_import", "", {}), success=True
-                    )
-                )
-            except Exception as e:
+            imported = self._import_transfer_audio(engine, valid_work, batch_job_id, record)
+            if len(imported) == 3:
+                clip_id_map, file_id_map, import_failures = imported
+            else:
+                clip_id_map, import_failures = imported
+                file_id_map = {}
+            if clip_id_map is None:
+                return
+            color_groups, created_tracks, strip_fades = self._spot_transfer_tracks(
+                engine, session, valid_work, folder_map,
+                _LiveImportBundle(clip_id_map, file_id_map or {}, import_failures),
+                group_palette_idx, batch_job_id, progress_cb, record,
+            )
+            self._apply_transfer_colors_and_faders(engine, color_groups, created_tracks, batch_job_id, record)
+            if batch_job_id:
+                try:
+                    ptslh.complete_batch_job(engine, batch_job_id)
+                    batch_job_id = None
+                except Exception as exc:
+                    record("complete_batch", error=str(exc))
+            self._apply_folder_output_routing(engine, created_session_path, created_tracks, progress_cb, record)
+            self._remove_empty_folders_and_vcas(engine, created_session_path, created_tracks, progress_cb, record)
+        except Exception as exc:
+            record("transfer" if created_session_path else "create_session", session.project_name, error=str(exc))
+        finally:
+            if engine is not None:
                 if batch_job_id:
                     ptslh.cancel_batch_job(engine, batch_job_id)
-                return [
-                    DawCommandResult(
-                        command=DawCommand("batch_import", "", {}),
-                        success=False,
-                        error=str(e),
+                if created_session_path:
+                    self._finalize_transfer_session(
+                        engine, session, created_session_path, created_tracks, close_when_done, progress_cb, record,
+                        strip_fades=strip_fades,
                     )
-                ]
-
-            # ── 3. Parallel Track Creation + Spot ────────────────
-
-            color_groups: dict[int, list[str]] = {}
-            created_tracks: list[tuple[str, str, Any]] = []
-            spot_work = []
-            for step, (_, fid, filepath_val, track_stem, track_format, tc) in enumerate(
-                valid_work
-            ):
-                clip_ids = clip_id_map.get(os.path.normcase(filepath_val))
-                if not clip_ids or os.path.normcase(filepath_val) in import_failures:
-                    continue
-                spot_work.append(
-                    (step, fid, filepath_val, track_stem, track_format, tc, clip_ids)
-                )
-
-            def _create_and_spot(item):
-                (
-                    step_val,
-                    fid_val,
-                    _,
-                    track_stem_val,
-                    track_format_val,
-                    tc_val,
-                    clip_ids_val,
-                ) = item
-                folder_name = folder_map[fid_val]["name"]
-                pct = 30 + int(50 * step_val / max(len(valid_work), 1))
-
-                try:
-                    tid = ptslh.create_track(
-                        engine,
-                        track_stem_val,
-                        track_format_val,
-                        folder_name=folder_name,
-                        batch_job_id=batch_job_id,
-                        progress=pct,
-                    )
-                    ptslh.spot_clips(
-                        engine,
-                        clip_ids_val,
-                        tid,
-                        batch_job_id=batch_job_id,
-                        progress=pct,
-                    )
-
-                    cinfo = (
-                        (group_palette_idx[tc_val.group], track_stem_val)
-                        if tc_val.group in group_palette_idx
-                        else None
-                    )
-                    return True, (track_stem_val, tid, tc_val), cinfo, None
-                except Exception as ex:
-                    return False, None, None, str(ex)
-
-            with ThreadPoolExecutor(max_workers=6) as pool:
-                futures = [pool.submit(_create_and_spot, item) for item in spot_work]
-                for i, fut in enumerate(as_completed(futures)):
-                    ok, tinfo, cinfo, _ = fut.result()
-                    if ok:
-                        created_tracks.append(tinfo)
-                        if cinfo:
-                            color_groups.setdefault(cinfo[0], []).append(cinfo[1])
-                    if progress_cb:
-                        progress_cb(
-                            30 + int(50 * i / len(spot_work)),
-                            100,
-                            f"Created {i + 1}/{len(spot_work)} tracks",
-                        )
-
-            # ── 4. Colorize ──────────────────────────────────────
-
-            for cidx, names in color_groups.items():
-                try:
-                    ptslh.colorize_tracks(
-                        engine, names, cidx, batch_job_id=batch_job_id, progress=90
-                    )
-                except Exception:
-                    pass
-
-            # ── 5. Faders ────────────────────────────────────────
-
-            proc_id = "bimodal_normalize"
-            bn_enabled = session.config.get(f"{proc_id}_enabled", True)
-            if bn_enabled:
-                for _, t_id, tc in created_tracks:
-                    if proc_id in tc.processor_skip:
-                        continue
-                    pr = tc.processor_results.get(proc_id)
-                    if not pr or pr.classification in ("Silent", "Skip"):
-                        continue
-                    fader_db = pr.data.get("fader_offset", 0.0)
-                    log.debug(
-                        f"Fader logic for {t_id}: classification={pr.classification}, fader_db={fader_db}"
-                    )
-                    if fader_db == 0.0:
-                        continue
-                    try:
-                        ptslh.set_track_volume(
-                            engine,
-                            t_id,
-                            fader_db,
-                            batch_job_id=batch_job_id,
-                            progress=95,
-                        )
-                    except Exception as e:
-                        log.debug(f"Fader set failed for {t_id}: {e}")
-
-            # ── 6. Save & Close ──────────────────────────────────
-
-            if progress_cb:
-                msg = "Saving and closing session..." if close_when_done else "Saving session..."
-                progress_cb(98, 100, msg)
-
-            if batch_job_id:
-                ptslh.complete_batch_job(engine, batch_job_id)
-                batch_job_id = None
-
-            try:
-                if close_when_done:
-                    ptslh.close_session(engine, save_on_close=True, delay=delay)
-                    results.append(
-                        DawCommandResult(
-                            command=DawCommand("close_session", "", {}), success=True
-                        )
-                    )
-                else:
-                    ptslh.save_session(engine)
-                    results.append(
-                        DawCommandResult(
-                            command=DawCommand("save_session", "", {}), success=True
-                        )
-                    )
-            except Exception as e:
-                cmd_name = "close_session" if close_when_done else "save_session"
-                results.append(
-                    DawCommandResult(
-                        command=DawCommand(cmd_name, "", {}),
-                        success=False,
-                        error=str(e),
-                    )
-                )
-
-        except Exception as e:
-            results.append(
-                DawCommandResult(
-                    command=DawCommand("create_project", "", {}),
-                    success=False,
-                    error=str(e),
-                )
-            )
-        finally:
-            if batch_job_id and engine:
-                ptslh.cancel_batch_job(engine, batch_job_id)
-            if engine:
                 engine.close()
 
-        if progress_cb:
+    def _record_offline_write_results(self, session: SessionContext, output, record) -> None:
+        plan, staged, res = output.plan, output.staged, output.write_result
+        record("create_session", plan.session_name, path=str(staged.ptx_path))
+        for sf in staged.staged_files:
+            record("stage_audio", sf.filename, converted=sf.converted, sample_rate=sf.sample_rate, bit_depth=sf.bit_depth)
+        for pt in plan.tracks:
+            record("create_track", pt.track_name, folder=pt.parent_folder_name, bus=pt.output_bus_name)
+        for ftrk in plan.cleanup_plan.empty_folders:
+            record("remove_empty_folder", ftrk.name)
+        for vtrk in plan.cleanup_plan.unused_vcas:
+            record("remove_unused_vca", vtrk.name)
+        for atrk in plan.cleanup_plan.orphaned_auxes:
+            record("remove_unused_aux", atrk.name)
+        meta = res.patch_summary
+        for tname, info in (meta.get("clip_gains") or {}).items():
+            record("set_clip_gain", tname, clip_gain_db=info["target_db"])
+        for tname, info in (meta.get("slot_a_trims") or {}).items():
+            record(
+                "set_slot_a_trim", tname, plugin=info.get("plugin"),
+                trim_db=info.get("target_db"), activated=info.get("activated"),
+                auto_inserted=info.get("auto_inserted", False),
+            )
+        for tname, info in (meta.get("volumes") or {}).items():
+            record("set_fader_ptx", tname, fader_db=info["target_db"])
+        for grp in meta.get("groups") or ():
+            record("set_group", grp["name"], vca_track=grp.get("vca_track"), members=grp.get("member_tracks", []))
+        if plan.signal_flow is not None:
+            session.daw_state.setdefault(self.id, {})["signal_flow"] = plan.signal_flow.to_dict()
+
+    def _execute_transfer_offline_ptx(
+        self,
+        session: SessionContext,
+        folder_map: dict[str, Any],
+        valid_work: list[tuple[str, ProToolsTrackStaging, str, TrackContext]],
+        progress_cb,
+        record,
+    ) -> None:
+        del folder_map, valid_work
+        template_file, _mtime = self._template_file_and_mtime()
+        if template_file is None or not is_valid_ptx_file(template_file):
+            record(
+                "create_session", session.project_name,
+                error=f"Pro Tools template file not found or invalid: {template_file or self._instance_name}",
+            )
+            return
+        if not self._project_dir or not os.path.isdir(self._project_dir):
+            record(
+                "create_session", session.project_name,
+                error="Pro Tools 'Project directory' is not configured or does not exist.",
+            )
+            return
+        pt_state = session.daw_state.get(self.id, {})
+        overrides = pt_state.get("bus_fader_overrides")
+        strip_overrides = pt_state.get("strip_overrides")
+        try:
+            if progress_cb:
+                progress_cb(5, 100, "Planning offline Pro Tools session...")
+            plan = build_protools_creation_plan(
+                template_file, session,
+                pt_state.get("assignments") or {},
+                list(pt_state.get("folders") or ()),
+                track_order=pt_state.get("track_order"),
+                auto_route=self._auto_route_folders,
+                gain_mode=self._gain_mode,
+                trim_plugin=self._trim_plugin,
+                auto_group_folders=self._auto_group_folders,
+                link_template_vcas=self._link_template_vcas,
+                group_type=self._group_type,
+                stage_bus_faders=self._stage_bus_faders,
+                pan_law_db=self._pan_law_db,
+                remove_unused_aux_tracks=self._remove_unused_aux_tracks,
+                bus_fader_overrides=overrides if isinstance(overrides, dict) else None,
+                strip_scope=self._strip_scope,
+                strip_params=self._strip_params,
+                strip_overrides=strip_overrides if isinstance(strip_overrides, dict) else None,
+            )
+            for fname, reason in plan.excluded_tracks.items():
+                record("plan_track", fname, error=reason)
+            for warn in plan.warnings:
+                log.warning("Offline Pro Tools planning: %s", warn)
+            if not plan.tracks:
+                record(
+                    "create_session", session.project_name,
+                    error="No valid audio tracks remained to create after offline Pro Tools planning.",
+                )
+                return
+            output = execute_offline_ptx_creation(plan, self._project_dir, progress_cb=progress_cb)
+            for warn in output.strip_warnings:
+                log.warning(warn)
+            self._record_offline_write_results(session, output, record)
+        except Exception as exc:
+            record("create_session", session.project_name, error=str(exc))
+
+    def transfer(
+        self,
+        session: SessionContext,
+        output_path: str,
+        progress_cb=None,
+        close_when_done: bool = True,
+    ) -> list[DawCommandResult]:
+        """Create a new Pro Tools session from a template, import audio, route, and stage gains."""
+        log.debug("transfer() called (backend=%s)", self._transfer_backend)
+        if self._transfer_backend not in ("ptsl_hybrid", "offline_ptx"):
+            return [
+                DawCommandResult(
+                    DawCommand("transfer", session.project_name, {}),
+                    False,
+                    f"Unknown Pro Tools transfer backend: {self._transfer_backend!r}",
+                )
+            ]
+        if self._transfer_backend != "offline_ptx":
+            try:
+                from ptsl import PTSL_pb2 as pt  # noqa: F401 – validates install
+            except ImportError:
+                log.debug("py-ptsl not installed")
+                return [DawCommandResult(DawCommand("transfer", "", {}), False, "py-ptsl package not installed")]
+
+        pt_state = session.daw_state.get(self.id, {})
+        if not pt_state.get("assignments"):
+            log.debug("No assignments, returning early")
+            return []
+
+        results: list[DawCommandResult] = []
+
+        def record(operation: str, target: str = "", *, error: str | None = None, **params: Any) -> None:
+            results.append(DawCommandResult(DawCommand(operation, target, params), error is None, error))
+
+        folder_map, valid_work = self._ordered_transfer_work(session, pt_state, record)
+        if not valid_work:
+            return results
+
+        if self._transfer_backend == "offline_ptx":
+            self._execute_transfer_offline_ptx(session, folder_map, valid_work, progress_cb, record)
+        else:
+            self._execute_transfer_ptsl_hybrid(session, folder_map, valid_work, progress_cb, close_when_done, record)
+
+        if progress_cb and all(result.success for result in results):
             progress_cb(100, 100, "Project creation complete")
         return results
 
@@ -883,3 +1355,33 @@ class ProToolsDawProcessor(DawProcessor):
         commands: list[DawCommand],
     ) -> list[DawCommandResult]:
         return []
+
+
+def _rescale_strip_result(
+    res: StripSilenceResult, src_sr: int, dst_sr: int
+) -> StripSilenceResult:
+    """Rescale Strip Silence sample boundaries when *src_sr* differs from Pro Tools session *dst_sr*."""
+    if src_sr <= 0 or dst_sr <= 0 or src_sr == dst_sr:
+        return res
+    from sessionpreplib.strip_silence import StripRegion
+
+    scale = dst_sr / float(src_sr)
+    new_total = max(0, int(round(res.total_samples * scale)))
+    scaled: list[StripRegion] = []
+    prev_end = 0
+    for reg in res.regions:
+        s = max(prev_end, min(new_total, int(round(reg.start_sample * scale))))
+        e = max(s, min(new_total, int(round(reg.end_sample * scale))))
+        if e <= s:
+            continue
+        length = e - s
+        half = length // 2
+        f_in = 0 if (reg.fade_in_samples <= 0 or s == 0) else min(half, max(1, int(round(reg.fade_in_samples * scale))))
+        f_out = 0 if (reg.fade_out_samples <= 0 or e == new_total) else min(half, max(1, int(round(reg.fade_out_samples * scale))))
+        scaled.append(StripRegion(s, e, fade_in_samples=f_in, fade_out_samples=f_out))
+        prev_end = e
+    kept = sum(r.length_samples for r in scaled)
+    ratio = max(0.0, min(1.0, 1.0 - (kept / float(new_total)))) if new_total > 0 else 0.0
+    return StripSilenceResult(
+        tuple(scaled), new_total, kept, ratio, res.all_below_threshold, res.kept_whole_fallback,
+    )

@@ -1,0 +1,527 @@
+"""Interactive cached reports; detector Help is presented separately."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from math import ceil
+from urllib.parse import quote, unquote
+
+from PySide6.QtCore import QEvent, QPoint, Qt, QUrl, Signal
+from PySide6.QtGui import QTextCharFormat, QTextCursor, QTextDocument, QTextFormat
+from PySide6.QtWidgets import QApplication
+
+from ..controls import FormActionButton
+from ..theme import COLORS, REPORT_INSET
+from ..tracks.table_widgets import _HelpBrowser
+from .report import prepare_track_report, render_prepared_track_report, render_summary_html, select_report_source
+from .report_style import REPORT_CONTENT_SCALE, configure_report_browser, wrap_report_html
+
+# File report layouts by viewport width: wide, compact below 850 px, narrow
+# (stacked findings) below 460 px. Narrow is left again only at 476 px, so a
+# scroll bar appearing or disappearing after the switch cannot flip it back.
+COMPACT_BELOW = 850
+NARROW_BELOW = 460
+NARROW_EXIT_AT = 476
+
+
+def _scan_document(document):
+    """Return (finding-role ranges, anchor hrefs, anchor names) of a report document."""
+    inherited, hrefs, names = [], {}, {}
+    block = document.begin()
+    while block.isValid():
+        iterator = block.begin()
+        while not iterator.atEnd():
+            fragment = iterator.fragment()
+            if fragment.isValid():
+                char = fragment.charFormat()
+                # Keyword-sized text (title/section roles) keeps its size.
+                if (char.fontPointSize() <= 0 and char.font().pixelSize() < 0
+                        and not char.hasProperty(QTextFormat.FontSizeAdjustment)):
+                    inherited.append((fragment.position(), fragment.length()))
+                if char.anchorHref():
+                    href = char.anchorHref()
+                    start = fragment.position()
+                    end = start + fragment.length()
+                    if href not in hrefs:
+                        hrefs[href] = (start, end)
+                    elif hrefs[href][1] == start:
+                        hrefs[href] = (hrefs[href][0], end)
+                for name in char.anchorNames():
+                    names.setdefault(name, fragment.position())
+            iterator += 1
+        block = block.next()
+    # Processor bodies (normalization) and findings use the finding body role.
+    starts = [names[name] for name in ("report-processors", "report-findings") if name in names]
+    start = min(starts) if starts else None
+    ranges = [r for r in inherited if start is not None and r[0] >= start]
+    return ranges, hrefs, names
+
+
+def _apply_point_size(document, ranges, size):
+    if size <= 0 or not ranges:
+        return
+    fmt = QTextCharFormat()
+    fmt.setFontPointSize(size)
+    cursor = QTextCursor(document)
+    cursor.beginEditBlock()
+    for position, length in ranges:
+        cursor.setPosition(position)
+        cursor.setPosition(position + length, QTextCursor.KeepAnchor)
+        cursor.mergeCharFormat(fmt)
+    cursor.endEditBlock()
+
+
+def _apply_report_inset(document):
+    """Inset report text by the shared detail-tab inset on every side."""
+    root = document.rootFrame()
+    fmt = root.frameFormat()
+    fmt.setLeftMargin(REPORT_INSET)
+    fmt.setRightMargin(REPORT_INSET)
+    fmt.setTopMargin(REPORT_INSET)
+    fmt.setBottomMargin(REPORT_INSET)
+    root.setFrameFormat(fmt)
+
+
+@dataclass(frozen=True)
+class _ReadingAnchor:
+    generation: int
+    detector_id: str | None
+    position: int
+    top: int
+    scroll: int
+
+
+class ReportBrowser(_HelpBrowser):
+    """Render prepared content; retain disclosure by session, file and detector."""
+
+    reviewRequested = Signal(str)
+    helpRequested = Signal(str)
+    visualizeRequested = Signal(str)
+    sourceLocationsRequested = Signal(str, bool)
+    verificationRetryRequested = Signal()
+    repairRequested = Signal(str)
+    peakJumpRequested = Signal(int)
+    reportChanged = Signal()
+
+    def __init__(self, help_map, parent=None):
+        super().__init__(help_map, parent)
+        self.report_session = None
+        self.report_track = None
+        self._mode = None
+        self._track_key = None
+        self._prepared = None
+        self._states = {}
+        self._review_files = set()
+        self._anchor_positions = {}
+        self._named_positions = {}
+        self._finding_font_ranges = []
+        self._minimum_header_cache = None
+        self._generation = 0
+        self._layout = "wide"  # "wide", "compact" or "narrow"
+        self._active_help = None
+        self._repair_buttons = {}
+        self.repairs_button = self._make_repair_button("report-repairs:track", "Track repairs…")
+        self._focused_repair = ""
+        self.cursorPositionChanged.connect(self._update_repair_link_focus)
+        self.selectionChanged.connect(self._update_repair_link_focus)
+        self.anchorClicked.connect(self.activate_report_link)
+        self.setAccessibleName("Analysis report")
+
+    @property
+    def context_generation(self):
+        return self._generation
+
+    @property
+    def track_filename(self):
+        return self._track_key if self._mode == "file" else None
+
+    def visualization_labels(self, key):
+        if self._mode == "file" and self._prepared:
+            return next((r.get("visualize_labels", ()) for r in self._prepared["rows"]
+                         if r["id"] == key), ())
+        return ()
+
+    def help_row(self, key):
+        if self._mode == "file" and self._prepared:
+            return next((r for r in self._prepared["rows"]
+                         if r["id"] == key and r["help"]), None)
+        return None
+
+    def _use_session(self, session):
+        if session is not self.report_session:
+            self._states.clear()
+        self.report_session = session
+
+    def clear(self):
+        self._generation += 1
+        self.report_session = None
+        self.report_track = None
+        self._track_key = None
+        self._states.clear()
+        self._mode = None
+        self._prepared = None
+        self._active_help = None
+        self._review_files.clear()
+        self._anchor_positions.clear()
+        self._named_positions.clear()
+        self._finding_font_ranges.clear()
+        self._minimum_header_cache = None
+        self._sync_repair_buttons()
+        super().clear()
+        _apply_report_inset(self.document())
+        self.reportChanged.emit()
+
+    def setHtml(self, html):
+        """External loading/error messages invalidate interactive content."""
+        self.clear()
+        super().setHtml(html)
+        _apply_report_inset(self.document())
+
+    def present_track(self, track, session, *, show_clean=True, verbose=False, corrected=False):
+        same = session is self.report_session and track is self.report_track
+        anchor = self.capture_reading_anchor() if same else None
+        focused = self.textCursor().charFormat().anchorHref() if same and self.hasFocus() else ""
+        if not same:
+            self._generation += 1
+            if self.report_track is not track and self.track_filename == track.filename:
+                self._states.pop(track.filename, None)
+        self._use_session(session)
+        self.report_track = track
+        self._mode = "file"
+        self._track_key = track.filename
+        self._review_files.clear()
+        self._prepared = prepare_track_report(
+            track, session, show_clean=show_clean, verbose=verbose)
+        self._corrected = corrected
+        select_report_source(self._prepared, corrected)
+        expanded = self._states.setdefault(self._track_key, set())
+        expanded.intersection_update(r["id"] for r in self._prepared["rows"])
+        self.reportChanged.emit()
+        self._layout = self._wanted_layout()
+        self._render_track()
+        if self.hasFocus() and focused.startswith(("report-repair:", "report-repairs:")):
+            url = QUrl(focused)
+            if not self.focus_report_link(url.scheme(), url.path()):
+                self.focus_report_link("report-repairs", "track")
+        if anchor is not None:
+            self.restore_reading_anchor(anchor)
+        else:
+            self.verticalScrollBar().setValue(0)
+
+    def set_report_source(self, corrected):
+        if self._mode != "file" or self._corrected == corrected:
+            return
+        anchor = self.capture_reading_anchor()
+        self._corrected = corrected
+        select_report_source(self._prepared, corrected)
+        self._render_track()
+        self.restore_reading_anchor(anchor)
+
+    def present_summary(self, summary, session, *, show_clean=True):
+        same_session = session is self.report_session
+        self._generation += 1
+        self._use_session(session)
+        self._mode = "summary"
+        self.report_track = None
+        self._prepared = None
+        self._active_help = None
+        self.reportChanged.emit()
+        current_files = {track.filename for track in session.tracks}
+        self._review_files = {
+            ref["filename"]
+            for category in ("problems", "attention", "information", "clean")
+            if category != "clean" or show_clean
+            for group in summary.get(category) or []
+            for ref in group.get("item_refs") or []
+            if ref.get("filename") in current_files
+        }
+        scroll = self.verticalScrollBar().value() if same_session else 0
+        self._set_document(render_summary_html(
+            summary, show_faders=False, show_clean=show_clean, session=session))
+        self.verticalScrollBar().setValue(scroll)
+
+    def _set_document(self, html):
+        self._anchor_positions.clear()
+        super().setHtml(wrap_report_html(html))
+        _apply_report_inset(self.document())
+        self.document().documentLayout().documentSize()
+        ranges, hrefs, names = _scan_document(self.document())
+        self._anchor_positions = hrefs
+        self._named_positions = names
+        self._finding_font_ranges = ranges
+        self._apply_finding_font()
+        self._sync_repair_buttons()
+
+    def _apply_finding_font(self):
+        # Qt's HTML subset ignores em sizes. Use the native UI role without
+        # changing faces, emphasis, or explicit custom-renderer font sizes.
+        _apply_point_size(self.document(), self._finding_font_ranges,
+                          self.font().pointSizeF() / REPORT_CONTENT_SCALE)
+
+    def _render_track(self):
+        if self._mode == "file" and self._prepared is not None:
+            self._set_document(render_prepared_track_report(
+                self._prepared, expanded=self._states[self._track_key],
+                compact=self._layout == "compact", narrow=self._layout == "narrow",
+                active_help=self._active_help, action_size=self._repair_action_size))
+
+    def _make_repair_button(self, href, label):
+        button = FormActionButton(label, self.viewport())
+        button.setFont(QApplication.font())
+        button.setMinimumWidth(137 if href == "report-repairs:track" else 126)
+        # Its document link is the single tab stop in report reading order.
+        button.setFocusPolicy(Qt.NoFocus)
+        button.clicked.connect(lambda: self.activate_report_link(QUrl(href)))
+        button.hide()
+        self._repair_buttons[href] = button
+        return button
+
+    def _repair_action_size(self, scheme, key, label):
+        href = scheme + ":" + quote(key, safe="")
+        button = self._repair_buttons.get(href) or self._make_repair_button(href, label)
+        return button.sizeHint().expandedTo(button.minimumSize())
+
+    def _sync_repair_buttons(self):
+        for href in list(self._repair_buttons):
+            if href.startswith("report-repair:") and href not in self._anchor_positions:
+                button = self._repair_buttons.pop(href)
+                button.hide()
+                button.deleteLater()
+        self._position_repair_buttons()
+
+    def _position_repair_buttons(self):
+        for href, button in self._repair_buttons.items():
+            cursor = self._anchor_cursor(href=href)
+            table = cursor.currentTable() if cursor is not None else None
+            if table is None:
+                button.hide()
+                continue
+            # The inline table reserves the native face in the flowing document.
+            rect = self.document().documentLayout().frameBoundingRect(table).toAlignedRect()
+            rect.translate(-self.horizontalScrollBar().value(), -self.verticalScrollBar().value())
+            size = button.sizeHint().expandedTo(button.minimumSize())
+            x = rect.left() if self._layout == "narrow" else rect.right() - size.width() + 1
+            button.setGeometry(x, rect.center().y() - size.height() // 2, size.width(), size.height())
+            button.setVisible(self.viewport().rect().intersects(button.geometry()))
+        self._update_repair_link_focus()
+
+    def _update_repair_link_focus(self):
+        href = self.textCursor().charFormat().anchorHref() if self.hasFocus() else ""
+        focused = href if href in self._repair_buttons and href in self._anchor_positions else ""
+        if focused == self._focused_repair:
+            return
+        if self._focused_repair in self._repair_buttons:
+            self._repair_buttons[self._focused_repair].setStyleSheet("")
+        self._focused_repair = focused
+        if focused:
+            self._repair_buttons[focused].setStyleSheet(f"border:1px solid {COLORS['information']};")
+
+    def focusInEvent(self, event):
+        super().focusInEvent(event)
+        self._update_repair_link_focus()
+
+    def focusOutEvent(self, event):
+        super().focusOutEvent(event)
+        self._update_repair_link_focus()
+
+    def scrollContentsBy(self, dx, dy):
+        super().scrollContentsBy(dx, dy)
+        self._position_repair_buttons()
+
+    def _anchor_cursor(self, *, name=None, href=None, select=False):
+        if name is not None and name in self._named_positions:
+            start = end = self._named_positions[name]
+        elif href in self._anchor_positions:
+            start, end = self._anchor_positions[href]
+        else:
+            return None
+        cursor = QTextCursor(self.document())
+        cursor.setPosition(start)
+        if select:
+            cursor.setPosition(end, QTextCursor.KeepAnchor)
+        return cursor
+
+    def _row_cursor(self, key):
+        return self._anchor_cursor(href="report-details:" + quote(key, safe=""))
+
+    def _reading_cursor(self, key):
+        return (self._anchor_cursor(href="report-help:" + quote(key, safe=""))
+                or self._anchor_cursor(href="report-visualize:" + quote(key, safe=""))
+                or self._row_cursor(key))
+
+    def capture_reading_anchor(self):
+        """Pin visible content, rather than pixels that change during reflow."""
+        if not getattr(self, "_prepared", None):
+            return None
+        cursor = self.cursorForPosition(QPoint(1, 1))
+        detector_id = None
+        for row in self._prepared["rows"]:
+            candidate = self._reading_cursor(row["id"])
+            if candidate is not None and 0 <= self.cursorRect(candidate).top() < self.viewport().height():
+                detector_id, cursor = row["id"], candidate
+                break
+        return _ReadingAnchor(self._generation, detector_id, cursor.position(),
+                              self.cursorRect(cursor).top(), self.verticalScrollBar().value())
+
+    def restore_reading_anchor(self, anchor):
+        if anchor is None or anchor.generation != self._generation or self._prepared is None:
+            return
+        cursor = self._reading_cursor(anchor.detector_id) if anchor.detector_id is not None else None
+        if cursor is None:
+            cursor = QTextCursor(self.document())
+            cursor.setPosition(min(anchor.position, self.document().characterCount() - 1))
+        bar = self.verticalScrollBar()
+        bar.setValue(anchor.scroll)
+        bar.setValue(bar.value() + self.cursorRect(cursor).top() - anchor.top)
+
+    def minimum_header_width(self):
+        """Measure cached metadata only; custom detector details may still scroll."""
+        if self._mode != "file" or self._prepared is None:
+            return 0
+        # The narrow header is the narrowest layout the report renders.
+        prepared = self._prepared
+        return self._header_width(
+            prepared.get("header_narrow", prepared.get("header_compact", prepared["header"])))
+
+    def _header_width(self, header):
+        """Widget width the cached header needs without horizontal scrolling."""
+        key = (header, self.font().key())
+        cache = self._minimum_header_cache if isinstance(self._minimum_header_cache, dict) else {}
+        if key not in cache:
+            if len(cache) >= 12:  # wide/compact/narrow headers at a few fonts
+                cache.clear()
+            document = QTextDocument()
+            document.setDefaultFont(self.font())
+            document.setDefaultTextOption(self.document().defaultTextOption())
+            document.setHtml(wrap_report_html(header))
+            _apply_report_inset(document)
+            # Measure with the same finding body role the live document uses.
+            _apply_point_size(document, _scan_document(document)[0],
+                              self.font().pointSizeF() / REPORT_CONTENT_SCALE)
+            document.setTextWidth(1)
+            minimum = ceil(document.documentLayout().documentSize().width())
+            cache[key] = minimum + 2 * self.frameWidth() + self.verticalScrollBar().sizeHint().width()
+        self._minimum_header_cache = cache
+        return cache[key]
+
+    def _wanted_layout(self):
+        """Pick the widest layout whose header fits without horizontal scrolling."""
+        viewport = self.viewport().width()
+        file_report = self._mode == "file" and self._prepared is not None
+        narrow_below = NARROW_EXIT_AT if self._layout == "narrow" else NARROW_BELOW
+        if viewport < narrow_below or (file_report and self.width() < self._header_width(
+                self._prepared.get("header_compact", self._prepared["header"]))):
+            return "narrow"
+        if viewport < COMPACT_BELOW or (
+                file_report and self.width() < self._header_width(self._prepared["header"])):
+            return "compact"
+        return "wide"
+
+    def _update_layout(self):
+        layout = self._wanted_layout()
+        if layout != self._layout:
+            self._layout = layout
+            self._render_track()
+
+    def refresh_font(self, screen=None):
+        anchor = self.capture_reading_anchor()
+        configure_report_browser(self, screen)
+        self._apply_finding_font()
+        self._update_layout()
+        self.document().documentLayout().documentSize()
+        self.restore_reading_anchor(anchor)
+
+    def set_active_help(self, key):
+        if self._active_help != key:
+            anchor = self.capture_reading_anchor()
+            self._active_help = key
+            self._render_track()
+            self.restore_reading_anchor(anchor)
+
+    def focus_report_link(self, scheme, key):
+        scroll = self.verticalScrollBar().value()
+        cursor = self._anchor_cursor(href=scheme + ":" + quote(key, safe=""), select=True)
+        if cursor is not None:
+            self.setTextCursor(cursor)
+        elif self.textCursor().charFormat().anchorHref() not in self._anchor_positions:
+            self.setTextCursor(QTextCursor(self.document()))
+        self.setFocus(Qt.OtherFocusReason)
+        self.verticalScrollBar().setValue(scroll)
+        return cursor is not None
+
+    def resizeEvent(self, event):
+        anchor = self.capture_reading_anchor()
+        super().resizeEvent(event)
+        self._update_layout()
+        self._position_repair_buttons()
+        self.restore_reading_anchor(anchor)
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key_Space and self._focused_repair and not event.modifiers():
+            self.activate_report_link(QUrl(self._focused_repair))
+            event.accept()
+            return
+        # setHtml resets Qt's anchor focus; retain repeated keyboard activation.
+        if event.key() in (Qt.Key_Return, Qt.Key_Enter):
+            cursor = self.textCursor()
+            href = cursor.charFormat().anchorHref()
+            if not href:
+                cursor.movePosition(QTextCursor.NextCharacter, QTextCursor.KeepAnchor)
+                href = cursor.charFormat().anchorHref()
+            if QUrl(href).scheme() in {"report-review", "report-details", "report-help", "report-visualize",
+                                       "report-repair", "report-repairs", "report-original", "report-corrected",
+                                       "report-retry", "peak"}:
+                self.activate_report_link(QUrl(href))
+                event.accept()
+                return
+        super().keyPressEvent(event)
+
+    def event(self, event):
+        # Give the focused native report action Space ahead of playback.
+        if (event.type() == QEvent.ShortcutOverride and event.key() == Qt.Key_Space
+                and not event.modifiers() and self._focused_repair):
+            event.accept()
+            return True
+        return super().event(event)
+
+    def activate_report_link(self, url):
+        scheme = url.scheme()
+        key = unquote(url.path(QUrl.ComponentFormattingOption.FullyEncoded))
+        if scheme == "report-review":
+            if self._mode == "summary" and key in self._review_files:
+                self.reviewRequested.emit(key)
+            return
+        if self._mode != "file" or not self._prepared:
+            return
+        if scheme == "report-help":
+            if self.help_row(key) is not None:
+                self.helpRequested.emit(key)
+        elif scheme == "report-visualize":
+            if self.visualization_labels(key):
+                self.visualizeRequested.emit(key)
+        elif scheme in {"report-original", "report-corrected"}:
+            source = scheme.removeprefix("report-")
+            if any(r["id"] == key and r.get("location_source") == source for r in self._prepared["rows"]):
+                self.sourceLocationsRequested.emit(key, source == "corrected")
+        elif scheme == "report-retry":
+            if ((key == "track" and self._prepared.get("source_failure"))
+                    or any(r.get("retry") and r["id"] == key for r in self._prepared["rows"])):
+                self.verificationRetryRequested.emit()
+        elif scheme == "report-repairs" and key == "track" and self._prepared.get("can_review_repairs"):
+            self.repairRequested.emit("")
+        elif scheme == "report-repair":
+            if key in self._states[self._track_key] and any(
+                    row["id"] == key and row.get("review_repair") for row in self._prepared["rows"]):
+                self.repairRequested.emit(key)
+        elif scheme == "peak":
+            try:
+                sample = int(key)
+            except ValueError:
+                return
+            if sample >= 0:
+                self.peakJumpRequested.emit(sample)
+        elif scheme == "report-details" and any(r["id"] == key for r in self._prepared["rows"]):
+            anchor = self.capture_reading_anchor()
+            self._states[self._track_key].symmetric_difference_update({key})
+            self._render_track()
+            self.restore_reading_anchor(anchor)
+            self.focus_report_link(scheme, key)

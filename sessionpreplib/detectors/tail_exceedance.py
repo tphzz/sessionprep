@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import TypedDict
+
 import numpy as np
 
 from ..models import ParamSpec
@@ -12,14 +14,25 @@ from ..audio import (
     is_silent,
     linear_to_db,
     format_duration,
+    parse_rms_anchor_override,
+    resolve_rms_anchor,
 )
+
+
+class _TailRegion(TypedDict):
+    start_sample: int
+    end_sample: int
+    start_time: str
+    end_time: str
+    max_exceed_db: float
+    max_rms_db: float
 
 
 class TailExceedanceDetector(TrackDetector):
     id = "tail_exceedance"
     name = "Tail Regions Exceeded Anchor"
     shorthand = "TE"
-    depends_on = ["silence", "audio_classifier"]
+    depends_on = ["silence"]
 
     @classmethod
     def config_params(cls) -> list[ParamSpec]:
@@ -28,7 +41,7 @@ class TailExceedanceDetector(TrackDetector):
                 key="tail_min_exceed_db", type=(int, float), default=3.0,
                 min=0.0, min_exclusive=True,
                 label="Minimum tail exceedance (dB)",
-                description="RMS windows exceeding the anchor by at least this many dB are flagged.",
+                description="RMS windows exceeding the anchor by more than this many dB are flagged.",
             ),
             ParamSpec(
                 key="tail_max_regions", type=int, default=20, min=1,
@@ -63,16 +76,17 @@ class TailExceedanceDetector(TrackDetector):
         )
 
     def is_relevant(self, result: DetectorResult, track: TrackContext | None = None) -> bool:
-        """Tail exceedance is only meaningful when normalizing to the RMS anchor.
-
-        If the processor chose a peak-based method (Transient peak targeting
-        or Sustained peak-limited), the anchor is irrelevant and this
-        detector's result would be noise.
-        """
-        if track and track.processor_results:
-            pr = next(iter(track.processor_results.values()), None)
-            if pr and pr.method and "RMS" not in pr.method:
+        """Tail exceedance is only meaningful when effective normalization is RMS-anchored."""
+        if track is not None:
+            if "bimodal_normalize" in (track.processor_skip or ()):
                 return False
+            if track.processor_results:
+                pr = track.processor_results.get("bimodal_normalize")
+                if pr is not None:
+                    if "rms_anchor_active" in pr.data:
+                        return bool(pr.data["rms_anchor_active"])
+                    if pr.method and "RMS" not in pr.method:
+                        return False
         return True
 
     def configure(self, config):
@@ -86,66 +100,27 @@ class TailExceedanceDetector(TrackDetector):
         self.tail_max_regions = config.get("tail_max_regions", 20)
         self.tail_hop_ms = config.get("tail_hop_ms", 10)
 
-    def analyze(self, track: TrackContext) -> DetectorResult:
-        empty_data = {
-            "tail_regions": [],
-            "tail_summary": {
-                "regions": 0,
-                "total_duration_sec": 0.0,
-                "max_exceed_db": 0.0,
-                "anchor_db": float(-np.inf),
+    def _non_applicable(self, summary: str, anchor_db: float = float(-np.inf)) -> DetectorResult:
+        return DetectorResult(
+            detector_id=self.id,
+            severity=Severity.CLEAN,
+            summary=summary,
+            applicable=False,
+            data={
+                "tail_regions": [],
+                "tail_summary": {
+                    "regions": 0,
+                    "total_duration_sec": 0.0,
+                    "max_exceed_db": 0.0,
+                    "anchor_db": anchor_db,
+                },
             },
-        }
+        )
 
-        if is_silent(track):
-            return DetectorResult(
-                detector_id=self.id,
-                severity=Severity.CLEAN,
-                summary="silent track",
-                data=empty_data,
-            )
-
-        # Resolve per-track RMS anchor override
-        ov = getattr(track, "rms_anchor_override", None)
-        if ov == "max":
-            effective_mode = "max"
-        elif ov and ov.startswith("p"):
-            effective_mode = "percentile"
-        else:
-            effective_mode = self.rms_anchor_mode
-
-        if effective_mode != "percentile":
-            return DetectorResult(
-                detector_id=self.id,
-                severity=Severity.CLEAN,
-                summary="tail reporting only for percentile anchoring",
-                data=empty_data,
-            )
-
-        # Read anchor_mean from audio_classifier detector result
-        crest_result = track.detector_results.get("audio_classifier")
-        if crest_result is None:
-            return DetectorResult(
-                detector_id=self.id,
-                severity=Severity.CLEAN,
-                summary="audio_classifier result missing",
-                data=empty_data,
-            )
-
-        anchor_mean = crest_result.data.get("rms_anchor_mean", 0.0)
-        rms_anchor_db = crest_result.data.get("rms_anchor_db", float(-np.inf))
-
-        if anchor_mean <= 0:
-            empty_data["tail_summary"]["anchor_db"] = rms_anchor_db
-            return DetectorResult(
-                detector_id=self.id,
-                severity=Severity.CLEAN,
-                summary="anchor is zero",
-                data=empty_data,
-            )
-
-        # Get shared cached data
+    def _scan_tail_regions(self, track: TrackContext, anchor_mean: float) -> list[_TailRegion]:
         window_means = get_rms_window_means(track, self.window_ms, self.stereo_mode)
+        if window_means.size == 0:
+            return []
         gated = get_gated_rms_data(
             track, self.window_ms, self.stereo_mode, self.gate_relative_db
         )
@@ -154,86 +129,85 @@ class TailExceedanceDetector(TrackDetector):
         samplerate = track.samplerate
         floor = np.finfo(np.float64).tiny
 
-        hop_samples = max(1, int((self.tail_hop_ms / 1000) * samplerate))
+        # Peak-preserving max-pooling per hop ensures no mid-hop RMS burst is missed.
+        hop_samples = max(1, round(self.tail_hop_ms * samplerate / 1000))
         starts_all = np.arange(0, window_means.size, hop_samples, dtype=np.int64)
-        sampled_active_mask = active_mask[starts_all]
-        active_hop_indices = starts_all[sampled_active_mask]
-        sampled_means = window_means[active_hop_indices]
+        active_means = np.where(active_mask, window_means, 0.0)
+        pooled_means = np.maximum.reduceat(active_means, starts_all)
+        hop_active = np.maximum.reduceat(active_mask.astype(np.uint8), starts_all).astype(bool)
+        active_hop_indices = starts_all[hop_active]
+        sampled_means = pooled_means[hop_active]
+        if sampled_means.size == 0:
+            return []
 
         exceed_db = 10.0 * np.log10(np.maximum(sampled_means, floor) / anchor_mean)
-        mask = exceed_db > float(self.tail_min_exceed_db)
-
-        idx = np.flatnonzero(mask)
+        idx = np.flatnonzero(exceed_db > float(self.tail_min_exceed_db))
         if idx.size == 0:
-            return DetectorResult(
-                detector_id=self.id,
-                severity=Severity.CLEAN,
-                summary="no significant tail exceedances",
-                data={
-                    "tail_regions": [],
-                    "tail_summary": {
-                        "regions": 0,
-                        "total_duration_sec": 0.0,
-                        "max_exceed_db": 0.0,
-                        "anchor_db": float(rms_anchor_db),
-                    },
-                },
-            )
+            return []
 
-        splits = np.flatnonzero(np.diff(idx) > 1)
+        splits = np.flatnonzero(np.diff(active_hop_indices[idx]) > hop_samples)
         starts = np.concatenate(([0], splits + 1))
         ends = np.concatenate((splits, [idx.size - 1]))
 
         data_shape_0 = int(track.audio_data.shape[0]) if track.audio_data is not None else 0
-        regions = []
+        thresh_mean = anchor_mean * (10.0 ** (float(self.tail_min_exceed_db) / 10.0))
+        regions: list[_TailRegion] = []
         for s_i, e_i in zip(starts, ends):
-            i_start = int(idx[s_i])
-            i_end = int(idx[e_i])
-
-            sample_start = int(active_hop_indices[i_start])
-            sample_end = min(
-                int(active_hop_indices[i_end]) + window_samples, data_shape_0
-            )
-
-            region_exceed_max = float(np.max(exceed_db[i_start:i_end + 1]))
-            region_mean_max = float(np.max(sampled_means[i_start:i_end + 1]))
-            region_rms_max_db = linear_to_db(np.sqrt(region_mean_max))
-
+            i_start, i_end = int(idx[s_i]), int(idx[e_i])
+            h_start = int(active_hop_indices[i_start])
+            h_end = int(active_hop_indices[i_end])
+            # Refine region bounds to exact first/last exceeding active windows in boundary hops.
+            s_slice = active_means[h_start:min(h_start + hop_samples, window_means.size)]
+            s_hits = np.flatnonzero(s_slice > thresh_mean)
+            sample_start = h_start + (int(s_hits[0]) if s_hits.size else 0)
+            e_slice = active_means[h_end:min(h_end + hop_samples, window_means.size)]
+            e_hits = np.flatnonzero(e_slice > thresh_mean)
+            last_win = h_end + (int(e_hits[-1]) if e_hits.size else 0)
+            sample_end = min(last_win + window_samples, data_shape_0)
             regions.append({
                 "start_sample": sample_start,
                 "end_sample": sample_end,
                 "start_time": format_duration(sample_start, samplerate),
                 "end_time": format_duration(sample_end, samplerate),
-                "max_exceed_db": region_exceed_max,
-                "max_rms_db": region_rms_max_db,
+                "max_exceed_db": float(np.max(exceed_db[i_start:i_end + 1])),
+                "max_rms_db": linear_to_db(np.sqrt(float(np.max(sampled_means[i_start:i_end + 1])))),
             })
 
-        # Pick top regions by exceedance, keep chronological order
         regions.sort(key=lambda r: r["max_exceed_db"], reverse=True)
         regions = regions[:int(self.tail_max_regions)]
         regions.sort(key=lambda r: r["start_sample"])
+        return regions
 
-        total_duration_sec = sum(
-            (r["end_sample"] - r["start_sample"]) / samplerate for r in regions
-        )
+    def _build_tail_result(
+        self,
+        regions: list[_TailRegion],
+        samplerate: int,
+        rms_anchor_db: float,
+        rms_anchor_label: str = "",
+    ) -> DetectorResult:
+        covered_samples = 0
+        covered_end = 0
+        for region in regions:
+            start = max(covered_end, region["start_sample"])
+            covered_samples += max(0, region["end_sample"] - start)
+            covered_end = max(covered_end, region["end_sample"])
         max_exceed = max((r["max_exceed_db"] for r in regions), default=0.0)
 
         tail_summary = {
             "regions": len(regions),
-            "total_duration_sec": float(total_duration_sec),
+            "total_duration_sec": covered_samples / samplerate,
             "max_exceed_db": float(max_exceed),
             "anchor_db": float(rms_anchor_db),
+            "anchor_label": rms_anchor_label,
         }
-
         summary_text = (
             f"{len(regions)} tail region(s) exceed anchor "
             f"by >{self.tail_min_exceed_db:g} dB (max +{max_exceed:.1f} dB)"
         )
-
         issues = [
             IssueLocation(
                 sample_start=r["start_sample"],
-                sample_end=r["end_sample"],
+                sample_end=r["end_sample"] - 1,
                 channel=None,
                 severity=Severity.ATTENTION,
                 label="tail_exceedance",
@@ -246,7 +220,55 @@ class TailExceedanceDetector(TrackDetector):
             detector_id=self.id,
             severity=Severity.ATTENTION,
             summary=summary_text,
-            data={"tail_regions": regions, "tail_summary": tail_summary},
+            data={
+                "tail_regions": regions,
+                "tail_summary": tail_summary,
+                "rms_anchor_label": rms_anchor_label,
+            },
             hint="check for section-based riding",
             issues=issues,
         )
+
+    def analyze(self, track: TrackContext) -> DetectorResult:
+        if is_silent(track):
+            return self._non_applicable("silent track")
+
+        effective_mode, _ = parse_rms_anchor_override(
+            getattr(track, "rms_anchor_override", None), self.rms_anchor_mode, self.rms_percentile,
+        )
+        if effective_mode != "percentile":
+            return self._non_applicable("tail reporting only for percentile anchoring")
+
+        anchor = resolve_rms_anchor(
+            track,
+            self.window_ms,
+            self.stereo_mode,
+            self.gate_relative_db,
+            self.rms_anchor_mode,
+            self.rms_percentile,
+        )
+        anchor_mean = anchor["rms_anchor_mean"]
+        rms_anchor_db = anchor["rms_anchor_db"]
+        rms_anchor_label = str(anchor.get("rms_anchor_label", ""))
+        if anchor_mean <= 0:
+            return self._non_applicable("anchor is zero", anchor_db=rms_anchor_db)
+
+        regions = self._scan_tail_regions(track, anchor_mean)
+        if not regions:
+            return DetectorResult(
+                detector_id=self.id,
+                severity=Severity.CLEAN,
+                summary="no significant tail exceedances",
+                data={
+                    "tail_regions": [],
+                    "rms_anchor_label": rms_anchor_label,
+                    "tail_summary": {
+                        "regions": 0,
+                        "total_duration_sec": 0.0,
+                        "max_exceed_db": 0.0,
+                        "anchor_db": float(rms_anchor_db),
+                        "anchor_label": rms_anchor_label,
+                    },
+                },
+            )
+        return self._build_tail_result(regions, track.samplerate, rms_anchor_db, rms_anchor_label)

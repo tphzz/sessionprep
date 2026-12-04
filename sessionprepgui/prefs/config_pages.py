@@ -6,10 +6,11 @@ Depends on sessionpreplib.  Not portable to other apps as-is.
 from __future__ import annotations
 
 import re
-from typing import Any, Callable
+from typing import Any, Protocol
+from collections.abc import Callable
 
-from PySide6.QtCore import QSize, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QIcon
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -27,14 +28,26 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from sessionpreplib.strip_silence import default_group_strip_silence
+
+from ..controls import FormBrowseButton, FormDoubleSpinBox
 from ..widgets import ColorPickerButton
 
 from .param_form import (
+    SETTINGS_PAGE_MARGIN,
     _build_param_page,
-    _color_swatch_icon,
     _read_widget,
     _set_widget_value,
 )
+from .protools_prefs import (
+    ProToolsTemplatesWidget,
+    _set_param_row_enabled,
+    install_protools_mode_wiring,
+    install_protools_strip_silence_wiring,
+    install_protools_trim_plugin_wiring,
+    install_strip_silence_wiring,
+)
+from .signal_chain_preview import build_dawproject_signal_chain_preview
 
 
 # ---------------------------------------------------------------------------
@@ -43,6 +56,13 @@ from .param_form import (
 
 # Returns (color_names, argb_lookup_by_name).
 ColorProvider = Callable[[], tuple[list[str], Callable[[str], str | None]]]
+
+
+class TemplateEditorWidget(Protocol):
+    """Protocol shared by DAW template list editor widgets."""
+
+    def set_templates(self, templates: list[dict[str, Any]]) -> None: ...
+    def get_templates(self) -> list[dict[str, Any]]: ...
 
 
 # ---------------------------------------------------------------------------
@@ -76,28 +96,36 @@ class GroupsTableWidget(QWidget):
         layout.setSpacing(6)
 
         self._table = QTableWidget()
-        self._table.setColumnCount(6)
+        self._table.setColumnCount(7)
         self._table.setHorizontalHeaderLabels(
-            ["Name", "Color", "Gain-Linked", "DAW Target",
+            ["Name", "Color", "Gain-Linked", "Strip Silence", "DAW Target",
              "Match", "Match Pattern"])
+        strip_hdr = self._table.horizontalHeaderItem(3)
+        if strip_hdr is not None:
+            strip_hdr.setToolTip(
+                "Opt this group in to Strip Silence (Pro Tools & DAWproject) when scope is 'Opt-in by group'. "
+                "Built-in presets enable spot mics/vocals conservatively; newly added groups start checked."
+            )
         vh = self._table.verticalHeader()
         vh.setSectionsMovable(True)
         vh.sectionMoved.connect(self._on_row_moved)
-        self._table.setSelectionBehavior(QTableWidget.SelectRows)
-        self._table.setSelectionMode(QTableWidget.SingleSelection)
+        self._table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self._table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
         gh = self._table.horizontalHeader()
-        gh.setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
-        gh.setSectionResizeMode(0, QHeaderView.Stretch)
-        gh.setSectionResizeMode(1, QHeaderView.Fixed)
+        gh.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        gh.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        gh.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
         gh.resizeSection(1, 160)
-        gh.setSectionResizeMode(2, QHeaderView.Fixed)
+        gh.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
         gh.resizeSection(2, 80)
-        gh.setSectionResizeMode(3, QHeaderView.Interactive)
-        gh.resizeSection(3, 140)
-        gh.setSectionResizeMode(4, QHeaderView.Fixed)
-        gh.resizeSection(4, 90)
-        gh.setSectionResizeMode(5, QHeaderView.Interactive)
-        gh.resizeSection(5, 200)
+        gh.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
+        gh.resizeSection(3, 88)
+        gh.setSectionResizeMode(4, QHeaderView.ResizeMode.Interactive)
+        gh.resizeSection(4, 130)
+        gh.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
+        gh.resizeSection(5, 104)
+        gh.setSectionResizeMode(6, QHeaderView.ResizeMode.Interactive)
+        gh.resizeSection(6, 190)
         self._table.cellChanged.connect(self._on_cell_changed)
         layout.addWidget(self._table, 1)
 
@@ -123,11 +151,19 @@ class GroupsTableWidget(QWidget):
         self._table.setRowCount(0)
         self._table.setRowCount(len(groups))
         for row, g in enumerate(groups):
+            name = g.get("name", "")
+            strip_on = (
+                bool(g["strip_silence"])
+                if "strip_silence" in g
+                else default_group_strip_silence(str(name), is_new_group=False)
+            )
             self._set_row(
-                row, g.get("name", ""), g.get("color", ""),
+                row, name, g.get("color", ""),
                 g.get("gain_linked", False), g.get("daw_target", ""),
                 g.get("match_method", "contains"),
-                g.get("match_pattern", ""))
+                g.get("match_pattern", ""),
+                strip_silence=strip_on,
+            )
         self._table.blockSignals(False)
 
     def get_groups(self) -> list[dict]:
@@ -137,15 +173,53 @@ class GroupsTableWidget(QWidget):
     def table(self) -> QTableWidget:
         return self._table
 
+    def apply_filter(self, query: str) -> int:
+        """Filter visible group rows by name, color, DAW target, or match pattern."""
+        q = query.strip().lower()
+        matches = 0
+        for row in range(self._table.rowCount()):
+            name_item = self._table.item(row, 0)
+            color_picker = self._table.cellWidget(row, 1)
+            daw_item = self._table.item(row, 4)
+            match_combo = self._table.cellWidget(row, 5)
+            pattern_item = self._table.item(row, 6)
+            haystack = " ".join(
+                [
+                    name_item.text() if name_item else "",
+                    color_picker.currentColor() if hasattr(color_picker, "currentColor") else "",
+                    daw_item.text() if daw_item else "",
+                    match_combo.currentText() if isinstance(match_combo, QComboBox) else "",
+                    pattern_item.text() if pattern_item else "",
+                ]
+            ).lower()
+            matched = not q or q in haystack
+            self._table.setRowHidden(row, not matched)
+            if matched:
+                matches += 1
+        return matches
+
     # ── Row helpers ───────────────────────────────────────────────────
+
+    def _make_centered_checkbox(self, checked: bool, accessible_name: str) -> QWidget:
+        chk = QCheckBox()
+        chk.setChecked(checked)
+        chk.setAccessibleName(accessible_name)
+        chk.toggled.connect(lambda *_: self.groups_changed.emit())
+        container = QWidget()
+        lay = QHBoxLayout(container)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lay.addWidget(chk)
+        return container
 
     def _set_row(self, row: int, name: str, color: str,
                  gain_linked: bool, daw_target: str = "",
                  match_method: str = "contains",
-                 match_pattern: str = ""):
+                 match_pattern: str = "",
+                 *,
+                 strip_silence: bool = False):
         # pylint: disable=too-many-positional-arguments
-        name_item = QTableWidgetItem(name)
-        self._table.setItem(row, 0, name_item)
+        self._table.setItem(row, 0, QTableWidgetItem(name))
 
         if self._all_colors_provider:
             colors = self._all_colors_provider()
@@ -155,18 +229,12 @@ class GroupsTableWidget(QWidget):
                       for cn in color_names]
         color_picker = ColorPickerButton(colors, self._table)
         color_picker.setCurrentColor(color)
+        color_picker.colorChanged.connect(lambda *_: self.groups_changed.emit())
         self._table.setCellWidget(row, 1, color_picker)
 
-        chk = QCheckBox()
-        chk.setChecked(gain_linked)
-        chk_container = QWidget()
-        chk_layout = QHBoxLayout(chk_container)
-        chk_layout.setContentsMargins(0, 0, 0, 0)
-        chk_layout.setAlignment(Qt.AlignCenter)
-        chk_layout.addWidget(chk)
-        self._table.setCellWidget(row, 2, chk_container)
-
-        self._table.setItem(row, 3, QTableWidgetItem(daw_target))
+        self._table.setCellWidget(row, 2, self._make_centered_checkbox(gain_linked, f"Gain-Linked for {name}"))
+        self._table.setCellWidget(row, 3, self._make_centered_checkbox(strip_silence, f"Strip Silence for {name}"))
+        self._table.setItem(row, 4, QTableWidgetItem(daw_target))
 
         match_combo = QComboBox()
         match_combo.addItems(["contains", "regex"])
@@ -174,73 +242,53 @@ class GroupsTableWidget(QWidget):
         if mi >= 0:
             match_combo.setCurrentIndex(mi)
         match_combo.currentTextChanged.connect(
-            lambda _text, r=row: self._validate_pattern_cell(r))
-        self._table.setCellWidget(row, 4, match_combo)
+            lambda _text, combo=match_combo: self._validate_pattern_for_combo(combo))
+        match_combo.currentTextChanged.connect(
+            lambda *_: self.groups_changed.emit())
+        self._table.setCellWidget(row, 5, match_combo)
 
-        pattern_item = QTableWidgetItem(match_pattern)
-        self._table.setItem(row, 5, pattern_item)
+        self._table.setItem(row, 6, QTableWidgetItem(match_pattern))
         self._validate_pattern_cell(row)
 
-    def _read_groups(self) -> list[dict]:
-        groups: list[dict] = []
+    def _validate_pattern_for_combo(self, combo: QWidget) -> None:
         for row in range(self._table.rowCount()):
-            name_item = self._table.item(row, 0)
-            if not name_item:
-                continue
-            name = name_item.text().strip()
-            if not name:
-                continue
-            color_picker = self._table.cellWidget(row, 1)
-            color = color_picker.currentColor() if color_picker else ""
-            chk_container = self._table.cellWidget(row, 2)
-            gain_linked = False
-            if chk_container:
-                chk = chk_container.findChild(QCheckBox)
-                if chk:
-                    gain_linked = chk.isChecked()
-            daw_item = self._table.item(row, 3)
-            daw_target = daw_item.text().strip() if daw_item else ""
-            match_combo = self._table.cellWidget(row, 4)
-            match_method = match_combo.currentText() if match_combo else "contains"
-            pattern_item = self._table.item(row, 5)
-            match_pattern = pattern_item.text().strip() if pattern_item else ""
-            groups.append({
-                "name": name, "color": color, "gain_linked": gain_linked,
-                "daw_target": daw_target, "match_method": match_method,
-                "match_pattern": match_pattern,
-            })
-        return groups
+            if self._table.cellWidget(row, 5) is combo:
+                self._validate_pattern_cell(row)
+                return
+
+    def _read_row_dict(self, row: int) -> dict | None:
+        name_item = self._table.item(row, 0)
+        if not name_item:
+            return None
+        name = name_item.text().strip()
+        if not name:
+            return None
+        color_picker = self._table.cellWidget(row, 1)
+        color = color_picker.currentColor() if color_picker else ""
+        gl_c = self._table.cellWidget(row, 2)
+        gl_chk = gl_c.findChild(QCheckBox) if gl_c else None
+        ss_c = self._table.cellWidget(row, 3)
+        ss_chk = ss_c.findChild(QCheckBox) if ss_c else None
+        daw_item = self._table.item(row, 4)
+        match_combo = self._table.cellWidget(row, 5)
+        pattern_item = self._table.item(row, 6)
+        return {
+            "name": name,
+            "color": color,
+            "gain_linked": gl_chk.isChecked() if gl_chk else False,
+            "strip_silence": ss_chk.isChecked() if ss_chk else False,
+            "daw_target": daw_item.text().strip() if daw_item else "",
+            "match_method": match_combo.currentText() if match_combo else "contains",
+            "match_pattern": pattern_item.text().strip() if pattern_item else "",
+        }
+
+    def _read_groups(self) -> list[dict]:
+        return [g for r in range(self._table.rowCount()) if (g := self._read_row_dict(r)) is not None]
 
     def _read_groups_visual_order(self) -> list[dict]:
         vh = self._table.verticalHeader()
-        n = self._table.rowCount()
-        visual_to_logical = sorted(range(n), key=vh.visualIndex)
-        groups: list[dict] = []
-        for logical in visual_to_logical:
-            name_item = self._table.item(logical, 0)
-            if not name_item:
-                continue
-            name = name_item.text().strip()
-            if not name:
-                continue
-            cc = self._table.cellWidget(logical, 1)
-            color = cc.currentColor() if cc else ""
-            chk_c = self._table.cellWidget(logical, 2)
-            gl = False
-            if chk_c:
-                chk = chk_c.findChild(QCheckBox)
-                if chk:
-                    gl = chk.isChecked()
-            daw_item = self._table.item(logical, 3)
-            dt = daw_item.text().strip() if daw_item else ""
-            mc = self._table.cellWidget(logical, 4)
-            mm = mc.currentText() if mc else "contains"
-            pi = self._table.item(logical, 5)
-            mp = pi.text().strip() if pi else ""
-            groups.append({"name": name, "color": color,
-                           "gain_linked": gl, "daw_target": dt,
-                           "match_method": mm, "match_pattern": mp})
-        return groups
+        visual_to_logical = sorted(range(self._table.rowCount()), key=vh.visualIndex)
+        return [g for logical in visual_to_logical if (g := self._read_row_dict(logical)) is not None]
 
     # ── Live color refresh ────────────────────────────────────────────
 
@@ -268,6 +316,7 @@ class GroupsTableWidget(QWidget):
                     current = ""
             new_picker = ColorPickerButton(colors, self._table)
             new_picker.setCurrentColor(current)
+            new_picker.colorChanged.connect(lambda *_: self.groups_changed.emit())
             self._table.setCellWidget(row, 1, new_picker)
 
     # ── Name dedup ────────────────────────────────────────────────────
@@ -306,13 +355,13 @@ class GroupsTableWidget(QWidget):
                 self._table.blockSignals(True)
                 item.setText(self._unique_name(name))
                 self._table.blockSignals(False)
-        elif col == 5:
+        elif col == 6:
             self._validate_pattern_cell(row)
         self.groups_changed.emit()
 
     def _validate_pattern_cell(self, row: int):
-        match_combo = self._table.cellWidget(row, 4)
-        pattern_item = self._table.item(row, 5)
+        match_combo = self._table.cellWidget(row, 5)
+        pattern_item = self._table.item(row, 6)
         if not pattern_item:
             return
         method = match_combo.currentText() if match_combo else "contains"
@@ -336,7 +385,11 @@ class GroupsTableWidget(QWidget):
         self._table.insertRow(row)
         color_names, _ = self._color_provider()
         default_color = color_names[0] if color_names else ""
-        self._set_row(row, self._unique_name(), default_color, False)
+        name = self._unique_name()
+        self._set_row(
+            row, name, default_color, False,
+            strip_silence=default_group_strip_silence(name, is_new_group=True),
+        )
         self._table.scrollToBottom()
         self._table.editItem(self._table.item(row, 0))
         self.groups_changed.emit()
@@ -361,7 +414,9 @@ class GroupsTableWidget(QWidget):
                 row, entry["name"], entry["color"],
                 entry["gain_linked"], entry.get("daw_target", ""),
                 entry.get("match_method", "contains"),
-                entry.get("match_pattern", ""))
+                entry.get("match_pattern", ""),
+                strip_silence=bool(entry.get("strip_silence", False)),
+            )
         self._table.blockSignals(False)
         vh.blockSignals(False)
         self.groups_changed.emit()
@@ -377,7 +432,9 @@ class GroupsTableWidget(QWidget):
                 row, entry["name"], entry["color"],
                 entry["gain_linked"], entry.get("daw_target", ""),
                 entry.get("match_method", "contains"),
-                entry.get("match_pattern", ""))
+                entry.get("match_pattern", ""),
+                strip_silence=bool(entry.get("strip_silence", False)),
+            )
         self._table.blockSignals(False)
         self.groups_changed.emit()
 
@@ -403,18 +460,21 @@ class DawProjectTemplatesWidget(QWidget):
         layout.addWidget(QLabel("<b>Mix Templates</b>"))
 
         self._table = QTableWidget()
+        self._table.setProperty("formCellEditors", True)
+        self._table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
         self._table.setColumnCount(3)
         self._table.setHorizontalHeaderLabels(
             ["Name", "Template Path", "Fader Ceiling (dB)"])
         gh = self._table.horizontalHeader()
-        gh.setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
-        gh.setSectionResizeMode(0, QHeaderView.Interactive)
+        gh.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        gh.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
         gh.resizeSection(0, 180)
-        gh.setSectionResizeMode(1, QHeaderView.Stretch)
-        gh.setSectionResizeMode(2, QHeaderView.Fixed)
+        gh.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        gh.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
         gh.resizeSection(2, 120)
-        self._table.setSelectionBehavior(QTableWidget.SelectRows)
-        self._table.setSelectionMode(QTableWidget.SingleSelection)
+        self._table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self._table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
+        self._table.cellChanged.connect(lambda r, c: self.templates_changed.emit())
         layout.addWidget(self._table, 1)
 
         btn_row = QHBoxLayout()
@@ -451,7 +511,8 @@ class DawProjectTemplatesWidget(QWidget):
                 le = path_container.findChild(QLineEdit)
                 if le:
                     path = le.text().strip()
-            ceiling_widget = self._table.cellWidget(row, 2)
+            ceiling_cell = self._table.cellWidget(row, 2)
+            ceiling_widget = ceiling_cell.findChild(QDoubleSpinBox) if ceiling_cell else None
             ceiling = ceiling_widget.value() if ceiling_widget else 24.0
             if name or path:
                 templates.append({
@@ -471,20 +532,25 @@ class DawProjectTemplatesWidget(QWidget):
         path_layout.setSpacing(4)
         path_edit = QLineEdit(template_path)
         path_edit.setPlaceholderText("Path to .dawproject file")
+        path_edit.textChanged.connect(lambda *_: self.templates_changed.emit())
         path_layout.addWidget(path_edit, 1)
-        browse_btn = QPushButton("Browse\u2026")
-        browse_btn.setFixedWidth(80)
+        browse_btn = FormBrowseButton()
         browse_btn.clicked.connect(
             lambda _checked=False, le=path_edit: self._browse_template(le))
         path_layout.addWidget(browse_btn)
         self._table.setCellWidget(row, 1, path_container)
 
-        ceiling_spin = QDoubleSpinBox()
+        ceiling_spin = FormDoubleSpinBox()
         ceiling_spin.setRange(0.0, 48.0)
         ceiling_spin.setDecimals(1)
         ceiling_spin.setSuffix(" dB")
         ceiling_spin.setValue(fader_ceiling_db)
-        self._table.setCellWidget(row, 2, ceiling_spin)
+        ceiling_spin.valueChanged.connect(lambda *_: self.templates_changed.emit())
+        ceiling_cell = QWidget()
+        ceiling_layout = QHBoxLayout(ceiling_cell)
+        ceiling_layout.setContentsMargins(0, 0, 0, 0)
+        ceiling_layout.addWidget(ceiling_spin, 1, Qt.AlignmentFlag.AlignVCenter)
+        self._table.setCellWidget(row, 2, ceiling_cell)
 
     def _browse_template(self, line_edit: QLineEdit):
         path, _ = QFileDialog.getOpenFileName(
@@ -509,271 +575,210 @@ class DawProjectTemplatesWidget(QWidget):
         self.templates_changed.emit()
 
 
-# ---------------------------------------------------------------------------
-# ProToolsTemplatesWidget
-# ---------------------------------------------------------------------------
-
-class ProToolsTemplatesWidget(QWidget):
-    """Editable table of Pro Tools mix templates."""
-
-    templates_changed = Signal()
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self._init_ui()
-
-    def _init_ui(self):
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(6)
-
-        layout.addWidget(QLabel("<b>Pro Tools Templates</b>"))
-
-        self._table = QTableWidget()
-        self._table.setColumnCount(2)
-        self._table.setHorizontalHeaderLabels(["Template Group", "Template Name"])
-        gh = self._table.horizontalHeader()
-        gh.setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
-        gh.setSectionResizeMode(0, QHeaderView.Interactive)
-        gh.resizeSection(0, 150)
-        gh.setSectionResizeMode(1, QHeaderView.Stretch)
-        self._table.setSelectionBehavior(QTableWidget.SelectRows)
-        self._table.setSelectionMode(QTableWidget.SingleSelection)
-        self._table.cellChanged.connect(lambda r, c: self.templates_changed.emit())
-
-        # Ensure the table is tall enough to show ~3 rows comfortably
-        self._table.setMinimumHeight(130)
-
-        layout.addWidget(self._table, 1)
-
-        btn_row = QHBoxLayout()
-        btn_row.setContentsMargins(0, 0, 0, 0)
-        btn_row.setSpacing(6)
-        add_btn = QPushButton("Add")
-        add_btn.clicked.connect(self._on_add)
-        btn_row.addWidget(add_btn)
-        remove_btn = QPushButton("Remove")
-        remove_btn.clicked.connect(self._on_remove)
-        btn_row.addWidget(remove_btn)
-        btn_row.addStretch()
-        layout.addLayout(btn_row)
-
-    def set_templates(self, templates: list[dict]):
-        self._table.blockSignals(True)
-        self._table.setRowCount(0)
-        self._table.setRowCount(len(templates))
-        for row, tpl in enumerate(templates):
-            self._table.setItem(row, 0, QTableWidgetItem(tpl.get("group", "")))
-            self._table.setItem(row, 1, QTableWidgetItem(tpl.get("name", "")))
-        self._table.blockSignals(False)
-
-    def get_templates(self) -> list[dict]:
-        templates: list[dict] = []
-        for row in range(self._table.rowCount()):
-            group_item = self._table.item(row, 0)
-            group = group_item.text().strip() if group_item else ""
-            name_item = self._table.item(row, 1)
-            name = name_item.text().strip() if name_item else ""
-            if name or group:
-                templates.append({"group": group, "name": name})
-        return templates
-
-    def _on_add(self):
-        row = self._table.rowCount()
-        self._table.setRowCount(row + 1)
-        self._table.setItem(row, 0, QTableWidgetItem(""))
-        self._table.setItem(row, 1, QTableWidgetItem(""))
-        self._table.editItem(self._table.item(row, 0))
-        self.templates_changed.emit()
-
-    def _on_remove(self):
-        row = self._table.currentRow()
-        if row < 0:
-            return
-        self._table.removeRow(row)
-        self.templates_changed.emit()
+# ProToolsTemplatesWidget is implemented in .protools_prefs and re-exported above.
 
 
 # ---------------------------------------------------------------------------
 # Shared config page builder / loader / reader
 # ---------------------------------------------------------------------------
 
-def build_config_pages(
-    tree,
-    preset: dict[str, Any],
-    widgets_dict: dict,
-    register_page: Callable[[QTreeWidgetItem, QWidget], None],
-    *,
-    on_processor_enabled: Callable | None = None,
-    on_daw_config_changed: Callable | None = None,
-) -> dict[str, QWidget]:
-    """Build the common config tree pages (Analysis, Detectors, Processors, DAW Processors).
+def _config_section_values(preset: dict[str, Any], section: str) -> dict[str, Any]:
+    if section == "_presentation":
+        section = "presentation"
+    category, _, component = section.partition(".")
+    values = preset.get(category, {})
+    return values.get(component, {}) if component else values
 
-    Returns a dict mapping processor IDs to their custom widgets (e.g. dawproject, protools).
-    """
-    from sessionpreplib.config import ANALYSIS_PARAMS, PRESENTATION_PARAMS
-    from sessionpreplib.detectors import default_detectors
+
+def _make_section_placeholder(message: str) -> QWidget:
+    placeholder = QWidget()
+    layout = QVBoxLayout(placeholder)
+    layout.setContentsMargins(*(SETTINGS_PAGE_MARGIN,) * 4)
+    layout.addWidget(QLabel(message))
+    layout.addStretch()
+    return placeholder
+
+
+def _register_processor_pages(tree, build_page, register_page, repair_params) -> None:
     from sessionpreplib.processors import default_processors
-    from sessionpreplib.daw_processors import default_daw_processors
-
-    daw_custom_widgets: dict[str, QWidget] = {}
-
-    item = QTreeWidgetItem(tree, ["Analysis"])
-    item.setFont(0, QFont("", -1, QFont.Bold))
-    pg, wdg = _build_param_page(ANALYSIS_PARAMS, preset.get("analysis", {}))
-    widgets_dict["analysis"] = wdg
-    register_page(item, pg)
-
-    det_parent = QTreeWidgetItem(tree, ["Detectors"])
-    det_parent.setFont(0, QFont("", -1, QFont.Bold))
-    pg, wdg = _build_param_page(PRESENTATION_PARAMS, preset.get("presentation", {}))
-    widgets_dict["_presentation"] = wdg
-    register_page(det_parent, pg)
-
-    det_sections = preset.get("detectors", {})
-    for det in default_detectors():
-        params = det.config_params()
-        if not params:
-            continue
-        child = QTreeWidgetItem(det_parent, [det.name])
-        pg, wdg = _build_param_page(params, det_sections.get(det.id, {}))
-        widgets_dict[f"detectors.{det.id}"] = wdg
-        register_page(child, pg)
 
     proc_parent = QTreeWidgetItem(tree, ["Processors"])
-    proc_parent.setFont(0, QFont("", -1, QFont.Bold))
-    placeholder = QWidget()
-    pl = QVBoxLayout(placeholder)
-    pl.setContentsMargins(12, 12, 12, 12)
-    pl.addWidget(QLabel("Select a processor from the tree to configure."))
-    pl.addStretch()
-    register_page(proc_parent, placeholder)
-
-    proc_sections = preset.get("processors", {})
+    proc_parent.setFont(0, QFont("", -1, QFont.Weight.Bold))
+    register_page(
+        proc_parent,
+        _make_section_placeholder("Select a processor from the tree to configure."),
+        "_processors",
+    )
     for proc in default_processors():
         params = proc.config_params()
         if not params:
             continue
         child = QTreeWidgetItem(proc_parent, [proc.name])
-        pg, wdg = _build_param_page(params, proc_sections.get(proc.id, {}))
-        widgets_dict[f"processors.{proc.id}"] = wdg
-        register_page(child, pg)
-        if on_processor_enabled is not None:
-            enabled_key = f"{proc.id}_enabled"
-            for key, widget in wdg:
-                if key == enabled_key and isinstance(widget, QCheckBox):
-                    widget.toggled.connect(on_processor_enabled)
-                    break
+        register_page(child, build_page(f"processors.{proc.id}", params), f"processors.{proc.id}")
 
+    repair_item = QTreeWidgetItem(proc_parent, ["Corrective processing"])
+    repairs = build_page("processors.corrective", repair_params)
+    register_page(repair_item, repairs, "processors.corrective")
+
+
+def install_dawproject_trim_wiring(widgets: list[tuple[str, QWidget]]) -> Callable[[], None]:
+    """Disable ``dawproject_trim_plugin`` only when both Slot 1 Trim checkboxes are unchecked."""
+    by_key = dict(widgets)
+    trim_combo = by_key.get("dawproject_trim_plugin")
+    insert_cb = by_key.get("dawproject_insert_track_trim")
+    apply_cb = by_key.get("dawproject_apply_trim_gain")
+    if trim_combo is None:
+        return lambda: None
+
+    def apply_state() -> None:
+        enabled = bool(
+            (isinstance(insert_cb, QCheckBox) and insert_cb.isChecked())
+            or (isinstance(apply_cb, QCheckBox) and apply_cb.isChecked())
+        )
+        _set_param_row_enabled(trim_combo, enabled)
+
+    if isinstance(insert_cb, QCheckBox):
+        insert_cb.toggled.connect(lambda _checked: apply_state())
+    if isinstance(apply_cb, QCheckBox):
+        apply_cb.toggled.connect(lambda _checked: apply_state())
+    apply_state()
+    return apply_state
+
+
+def _register_daw_pages(
+    tree,
+    preset: dict[str, Any],
+    widgets_dict: dict,
+    build_page,
+    register_page,
+) -> dict[str, TemplateEditorWidget]:
+    from sessionpreplib.daw_processors import default_daw_processors
+
+    daw_custom_widgets: dict[str, TemplateEditorWidget] = {}
     daw_parent = QTreeWidgetItem(tree, ["DAW Processors"])
-    daw_parent.setFont(0, QFont("", -1, QFont.Bold))
-    placeholder2 = QWidget()
-    pl2 = QVBoxLayout(placeholder2)
-    pl2.setContentsMargins(12, 12, 12, 12)
-    pl2.addWidget(QLabel("Select a DAW processor from the tree to configure."))
-    pl2.addStretch()
-    register_page(daw_parent, placeholder2)
-
+    daw_parent.setFont(0, QFont("", -1, QFont.Weight.Bold))
+    register_page(
+        daw_parent,
+        _make_section_placeholder("Select a DAW processor from the tree to configure."),
+        "_daw_processors",
+    )
     dp_sections = preset.get("daw_processors", {})
     for dp in default_daw_processors():
         params = dp.config_params()
         if not params:
             continue
         child = QTreeWidgetItem(daw_parent, [dp.name])
-        pg, wdg = _build_param_page(params, dp_sections.get(dp.id, {}))
-        widgets_dict[f"daw_processors.{dp.id}"] = wdg
-        if on_daw_config_changed is not None:
-            enabled_key = f"{dp.id}_enabled"
-            for key, widget in wdg:
-                if key == enabled_key and isinstance(widget, QCheckBox):
-                    widget.toggled.connect(on_daw_config_changed)
-                    break
-
+        section_key = f"daw_processors.{dp.id}"
+        pg = build_page(section_key, params)
         if dp.id == "dawproject":
             tpl_widget = DawProjectTemplatesWidget()
             tpl_widget.set_templates(dp_sections.get(dp.id, {}).get("dawproject_templates", []))
             daw_custom_widgets["dawproject"] = tpl_widget
-            if on_daw_config_changed is not None:
-                tpl_widget.templates_changed.connect(on_daw_config_changed)
-            pg.layout().insertWidget(pg.layout().count() - 1, tpl_widget)
+            cards = getattr(pg, "_section_cards", {})
+            general_card = cards.get("General & Mix Templates")
+            if general_card is not None:
+                general_card.add_extra_widget(tpl_widget)
+            else:
+                pg.layout().insertWidget(pg.layout().count() - 1, tpl_widget)
+            dp_widgets = widgets_dict.get(section_key, [])
+            install_dawproject_trim_wiring(dp_widgets)
+            install_strip_silence_wiring(pg, dp_widgets, prefix="dawproject_strip_")
+            dp_preview = build_dawproject_signal_chain_preview(dp_widgets)
+            gain_card = cards.get("Gain Staging & Slot 1 VST3 Trim")
+            if gain_card is not None:
+                gain_card.add_extra_widget(dp_preview)
+            pg._signal_chain_preview = dp_preview
         elif dp.id == "protools":
             pt_widget = ProToolsTemplatesWidget()
             pt_widget.set_templates(dp_sections.get(dp.id, {}).get("protools_templates", []))
             daw_custom_widgets["protools"] = pt_widget
-            if on_daw_config_changed is not None:
-                pt_widget.templates_changed.connect(on_daw_config_changed)
-            pg.layout().insertWidget(3, pt_widget)
-
-        register_page(child, pg)
-
+            pt_widgets = widgets_dict.get(section_key, [])
+            install_protools_mode_wiring(pg, pt_widgets, pt_widget)
+            install_protools_strip_silence_wiring(pg, pt_widgets)
+            install_protools_trim_plugin_wiring(pg, pt_widgets)
+        register_page(child, pg, section_key)
     return daw_custom_widgets
+
+
+def build_config_pages(
+    tree,
+    preset: dict[str, Any],
+    widgets_dict: dict,
+    register_page: Callable[[QTreeWidgetItem, QWidget, str | None], None],
+    *,
+    on_reset: Callable[[str, QWidget], None] | None = None,
+) -> dict[str, TemplateEditorWidget]:
+    """Build the common config tree pages (Analysis, Detectors, Processors, DAW Processors)."""
+    from sessionpreplib.config import ANALYSIS_PARAMS, PRESENTATION_PARAMS, REPAIR_PARAMS
+    from sessionpreplib.detectors import default_detectors
+
+    def build_page(section: str, params: list[Any]) -> QWidget:
+        prefix = "presentation" if section == "_presentation" else section
+        reset_cb: Callable[[str, QWidget], None] | None = None
+        if on_reset is not None:
+            reset_fn = on_reset
+
+            def _reset(key: str, widget: QWidget) -> None:
+                reset_fn(f"{prefix}.{key}", widget)
+
+            reset_cb = _reset
+
+        collapsible = frozenset({"PTSL Connection Settings"}) if section == "daw_processors.protools" else None
+        page, widgets_dict[section] = _build_param_page(
+            params,
+            _config_section_values(preset, section),
+            on_reset=reset_cb,
+            collapsible_groups=collapsible,
+        )
+        return page
+
+    item = QTreeWidgetItem(tree, ["Analysis"])
+    item.setFont(0, QFont("", -1, QFont.Weight.Bold))
+    register_page(item, build_page("analysis", ANALYSIS_PARAMS), "analysis")
+
+    det_parent = QTreeWidgetItem(tree, ["Detectors"])
+    det_parent.setFont(0, QFont("", -1, QFont.Weight.Bold))
+    register_page(det_parent, build_page("_presentation", PRESENTATION_PARAMS), "_presentation")
+    for det in default_detectors():
+        params = det.config_params()
+        if not params:
+            continue
+        child = QTreeWidgetItem(det_parent, [det.name])
+        register_page(child, build_page(f"detectors.{det.id}", params), f"detectors.{det.id}")
+
+    _register_processor_pages(tree, build_page, register_page, REPAIR_PARAMS)
+    return _register_daw_pages(tree, preset, widgets_dict, build_page, register_page)
 
 
 def load_config_widgets(
     widgets_dict: dict,
     preset: dict[str, Any],
-    daw_custom_widgets: dict[str, QWidget] | None = None,
+    daw_custom_widgets: dict[str, TemplateEditorWidget] | None = None,
+    *,
+    reference_preset: dict[str, Any] | None = None,
 ) -> None:
-    """Load values from *preset* into widgets stored in *widgets_dict*."""
-    from sessionpreplib.detectors import default_detectors
-    from sessionpreplib.processors import default_processors
-    from sessionpreplib.daw_processors import default_daw_processors
+    """Load editor values and optionally refresh their selected-preset reference."""
+    for section, widgets in widgets_dict.items():
+        values = _config_section_values(preset, section)
+        reference = (None if reference_preset is None
+                     else _config_section_values(reference_preset, section))
+        for key, widget in widgets:
+            if reference is not None:
+                widget._set_param_reference(
+                    preset_value=reference.get(key, widget._param_spec.default))
+            _set_widget_value(widget, values.get(key, widget._param_spec.default))
 
-    if daw_custom_widgets is None:
-        daw_custom_widgets = {}
-
-    for key, widget in widgets_dict.get("analysis", []):
-        if key in preset.get("analysis", {}):
-            _set_widget_value(widget, preset["analysis"][key])
-
-    for key, widget in widgets_dict.get("_presentation", []):
-        if key in preset.get("presentation", {}):
-            _set_widget_value(widget, preset["presentation"][key])
-
-    det_sections = preset.get("detectors", {})
-    for det in default_detectors():
-        wkey = f"detectors.{det.id}"
-        if wkey not in widgets_dict:
-            continue
-        vals = det_sections.get(det.id, {})
-        for key, widget in widgets_dict[wkey]:
-            if key in vals:
-                _set_widget_value(widget, vals[key])
-
-    proc_sections = preset.get("processors", {})
-    for proc in default_processors():
-        wkey = f"processors.{proc.id}"
-        if wkey not in widgets_dict:
-            continue
-        vals = proc_sections.get(proc.id, {})
-        for key, widget in widgets_dict[wkey]:
-            if key in vals:
-                _set_widget_value(widget, vals[key])
-
-    dp_sections = preset.get("daw_processors", {})
-    for dp in default_daw_processors():
-        wkey = f"daw_processors.{dp.id}"
-        if wkey not in widgets_dict:
-            continue
-        vals = dp_sections.get(dp.id, {})
-        for key, widget in widgets_dict[wkey]:
-            if key in vals:
-                _set_widget_value(widget, vals[key])
-
-        if dp.id == "dawproject" and "dawproject" in daw_custom_widgets:
-            daw_custom_widgets["dawproject"].set_templates(vals.get("dawproject_templates", []))
-        elif dp.id == "protools" and "protools" in daw_custom_widgets:
-            daw_custom_widgets["protools"].set_templates(vals.get("protools_templates", []))
+    for processor_id, widget in (daw_custom_widgets or {}).items():
+        values = _config_section_values(preset, f"daw_processors.{processor_id}")
+        widget.set_templates(values.get(f"{processor_id}_templates", []))
 
 
 def read_config_widgets(
     widgets_dict: dict,
-    daw_custom_widgets: dict[str, QWidget] | None = None,
-    fallback_daw_sections: dict[str, dict] | None = None,
+    daw_custom_widgets: dict[str, TemplateEditorWidget] | None = None,
 ) -> dict[str, Any]:
     """Read current widget values into a structured config dict."""
     from sessionpreplib.detectors import default_detectors
-    from sessionpreplib.processors import default_processors
     from sessionpreplib.daw_processors import default_daw_processors
 
     if daw_custom_widgets is None:
@@ -802,16 +807,10 @@ def read_config_widgets(
         detectors[det.id] = section
     cfg["detectors"] = detectors
 
-    processors: dict[str, dict] = {}
-    for proc in default_processors():
-        wkey = f"processors.{proc.id}"
-        if wkey not in widgets_dict:
-            continue
-        section = {}
-        for key, widget in widgets_dict[wkey]:
-            section[key] = _read_widget(widget)
-        processors[proc.id] = section
-    cfg["processors"] = processors
+    cfg["processors"] = {
+        section.removeprefix("processors."): {key: _read_widget(w) for key, w in fields}
+        for section, fields in widgets_dict.items() if section.startswith("processors.")
+    }
 
     daw_procs: dict[str, dict] = {}
     for dp in default_daw_processors():
@@ -827,10 +826,6 @@ def read_config_widgets(
         elif dp.id == "protools" and "protools" in daw_custom_widgets:
             section["protools_templates"] = daw_custom_widgets["protools"].get_templates()
 
-        if fallback_daw_sections:
-            for gk, gv in fallback_daw_sections.get(dp.id, {}).items():
-                if gk not in section:
-                    section[gk] = gv
         daw_procs[dp.id] = section
     cfg["daw_processors"] = daw_procs
 

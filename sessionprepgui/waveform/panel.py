@@ -1,26 +1,290 @@
-"""Reusable waveform panel: toolbar + WaveformWidget + transport bar."""
+"""Reusable waveform panel: preview header (with view controls) + WaveformWidget + transport bar."""
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QAction, QActionGroup
+from PySide6.QtCore import QEvent, QMargins, QPointF, QSize, Qt, Signal
+from PySide6.QtGui import QAction, QActionGroup, QColor, QIcon, QPainter, QPalette, QPixmap, QStandardItemModel
 from PySide6.QtWidgets import (
+    QApplication,
+    QBoxLayout,
     QComboBox,
     QHBoxLayout,
     QLabel,
     QMenu,
     QPushButton,
+    QScrollBar,
     QStyle,
+    QStyleOptionToolButton,
+    QStylePainter,
+    QSplitter,
+    QSizePolicy,
     QToolButton,
     QVBoxLayout,
     QWidget,
+    QWidgetAction,
 )
 
+from ..controls import FormActionButton
+from ..icons import icon, icon_path
+from ..theme import COLORS, CONTENT_INSET
+from .compute import SPECTROGRAM_COLORMAPS
 from .widget import WaveformWidget
+from .source_selector import AuditionSourceSelector
+
+
+_PREVIEW_CHEVRON_SIZE = 16
+
+
+class _PreviewDisclosureButton(QToolButton):
+    """Keep keyboard focus visible without making pointer clicks look selected."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("waveformPreviewDisclosure")
+        self.setProperty("keyboardFocus", False)
+
+    def paintEvent(self, _event):
+        option = QStyleOptionToolButton()
+        self.initStyleOption(option)
+        if not option.icon.isNull():
+            artwork = option.icon.pixmap(option.iconSize, self.devicePixelRatioF())
+            scale = artwork.devicePixelRatio()
+            aligned = QPixmap(artwork.size())
+            aligned.setDevicePixelRatio(scale)
+            aligned.fill(Qt.GlobalColor.transparent)
+            # The shared menu centerline is one logical pixel below the
+            # disclosure artwork's default Fusion placement.
+            with QPainter(aligned) as painter:
+                painter.drawPixmap(QPointF(0, round(scale) / scale), artwork)
+            option.icon = QIcon(aligned)
+        with QStylePainter(self) as painter:
+            painter.drawComplexControl(QStyle.CC_ToolButton, option)
+
+    def _set_keyboard_focus(self, enabled: bool) -> None:
+        if self.property("keyboardFocus") == enabled:
+            return
+        self.setProperty("keyboardFocus", enabled)
+        self.style().unpolish(self)
+        self.style().polish(self)
+        self.update()
+
+    def focusInEvent(self, event):
+        self._set_keyboard_focus(event.reason() in (
+            Qt.TabFocusReason, Qt.BacktabFocusReason, Qt.ShortcutFocusReason))
+        super().focusInEvent(event)
+
+    def focusOutEvent(self, event):
+        self._set_keyboard_focus(False)
+        super().focusOutEvent(event)
+
+    def mousePressEvent(self, event):
+        self._set_keyboard_focus(False)
+        super().mousePressEvent(event)
+
+    def keyPressEvent(self, event):
+        self._set_keyboard_focus(True)
+        super().keyPressEvent(event)
+
+
+class _ViewControlRow(QWidget):
+    """Waveform view controls in the preview header row, with a » overflow menu.
+
+    The panel decides which controls are wanted (display mode, analysis mode);
+    the row decides which of those fit. Controls that do not fit move, from the
+    end, into the » menu: dropdowns become submenus and toggles checkable items
+    that click the real button, so every existing signal path is kept.
+    """
+
+    SPACING = 8
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._controls: list[QWidget] = []
+        self._wanted: dict[QWidget, bool] = {}
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(self.SPACING, 0, self.SPACING, 0)
+        layout.setSpacing(self.SPACING)
+        self.more_button = QToolButton(self)
+        self.more_button.setText("\u00bb")
+        self.more_button.setToolTip("More view controls")
+        self.more_button.setAccessibleName("More view controls")
+        self.more_button.setAutoRaise(True)
+        self.more_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.more_button.setObjectName("waveformMoreViewControls")
+        # "»" already says "more"; no extra menu arrow (approved design).
+        self.more_button.setStyleSheet(
+            "QToolButton#waveformMoreViewControls::menu-indicator { image: none; width: 0; }")
+        self.more_button.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.more_menu = QMenu(self.more_button)
+        self.more_menu.setToolTipsVisible(True)
+        self.more_menu.aboutToShow.connect(self._fill_menu)
+        self.more_button.setMenu(self.more_menu)
+        self.more_button.hide()
+        layout.addWidget(self.more_button)
+        layout.addStretch(1)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+
+    def add_control(self, control: QWidget) -> None:
+        layout = self.layout()
+        if isinstance(layout, QBoxLayout):
+            layout.insertWidget(layout.indexOf(self.more_button), control)
+        self._controls.append(control)
+        self._wanted[control] = True
+
+    @property
+    def controls(self) -> list[QWidget]:
+        return list(self._controls)
+
+    def set_wanted(self, control: QWidget, wanted: bool) -> None:
+        """Show or hide a control by panel logic (it may still overflow)."""
+        self._wanted[control] = bool(wanted)
+        self.updateGeometry()  # sizeHint depends on the wanted controls
+        self._relayout()
+
+    def is_wanted(self, control: QWidget) -> bool:
+        return self._wanted.get(control, False)
+
+    def overflowed(self) -> list[QWidget]:
+        """Wanted controls currently moved into the » menu."""
+        return [c for c in self._controls if self._wanted[c] and c.isHidden()]
+
+    def minimumSizeHint(self):
+        hint = super().minimumSizeHint()
+        margins = self.layout().contentsMargins()
+        return QSize(margins.left() + self.more_button.sizeHint().width() + margins.right(),
+                     hint.height())
+
+    def sizeHint(self):
+        hint = super().sizeHint()
+        margins = self.layout().contentsMargins()
+        wanted = [c for c in self._controls if self._wanted[c]]
+        width = sum(c.sizeHint().width() for c in wanted) + self.SPACING * max(0, len(wanted) - 1)
+        return QSize(margins.left() + width + margins.right(), hint.height())
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._relayout()
+
+    def event(self, event):
+        # A control's text change (e.g. "Detector Overlays (n)") posts a layout
+        # request without resizing the row: re-check what fits.
+        result = super().event(event)
+        if event.type() == QEvent.LayoutRequest:
+            self._relayout()
+        return result
+
+    def _relayout(self) -> None:
+        layout = self.layout()
+        margins = layout.contentsMargins() if layout is not None else QMargins()
+        available = self.width() - margins.left() - margins.right()
+        wanted = [c for c in self._controls if self._wanted[c]]
+        widths = [c.sizeHint().width() for c in wanted]
+        total = sum(widths) + self.SPACING * max(0, len(wanted) - 1)
+        fits = len(wanted)
+        if total > available:
+            # Reserve the » button, then keep the leading controls that fit.
+            room = available - self.more_button.sizeHint().width()
+            used, fits = 0, 0
+            for width in widths:
+                needed = used + width + self.SPACING
+                if needed > room:
+                    break
+                used, fits = needed, fits + 1
+        shown = set(wanted[:fits])
+        # Show » first so focus leaving an overflowing control can land on it.
+        overflow = fits < len(wanted)
+        self.more_button.setVisible(overflow)
+        focused = QApplication.focusWidget()
+        for control in self._controls:
+            visible = control in shown
+            if control.isHidden() == visible:
+                control.setVisible(visible)
+        if overflow and focused and any(
+                c.isHidden() and (c is focused or c.isAncestorOf(focused)) for c in self._controls):
+            self.more_button.setFocus(Qt.FocusReason.OtherFocusReason)
+
+    def _fill_menu(self) -> None:
+        # PySide's QMenu.clear() can destroy a borrowed QAction, including a
+        # submenu's menuAction(). The toolbar still needs those on the next track.
+        for action in self.more_menu.actions():
+            if action.parent() is not self.more_menu:
+                self.more_menu.removeAction(action)
+        self.more_menu.clear()
+        for control in self.overflowed():
+            if isinstance(control, AuditionSourceSelector):
+                action = QWidgetAction(self.more_menu)
+                group = QWidget(self.more_menu)
+                layout = QVBoxLayout(group)
+                layout.setContentsMargins(12, 5, 12, 7)
+                layout.setSpacing(4)
+                layout.addWidget(QLabel("Audition source", group))
+                selector = AuditionSourceSelector(group)
+                layout.addWidget(selector, 0, Qt.AlignmentFlag.AlignLeft)
+                selector.set_corrected(control.buttons[1].isChecked())
+                selector.buttons[1].setEnabled(control.buttons[1].isEnabled())
+                selector.buttons[1].setToolTip(control.buttons[1].toolTip())
+                selector.selected.connect(control.selected)
+                control.selected.connect(selector.set_corrected)
+                group.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+                group.setFocusProxy(selector)
+                action.setText("Audition source")
+                action.setDefaultWidget(group)
+                self.more_menu.addAction(action)
+                self.more_menu.addSeparator()
+                continue
+            if control.objectName() == "spectrogramRange":
+                self._menu_label("Spectrogram range")
+                if isinstance(control, (QPushButton, QToolButton)):
+                    spec_menu = control.menu()
+                    if spec_menu is not None:
+                        self.more_menu.addActions(spec_menu.actions())
+                self._menu_label(control.property("legendText"), secondary=True)
+                self.more_menu.addSeparator()
+                continue
+            if not isinstance(control, (QPushButton, QToolButton)):
+                continue
+            menu = control.menu()
+            if menu is not None:
+                menu.setTitle(control.text())
+                menu_action = self.more_menu.addMenu(menu)
+            else:
+                menu_action = self.more_menu.addAction(control.text())
+                menu_action.setCheckable(control.isCheckable())
+                menu_action.setChecked(control.isChecked())
+                menu_action.triggered.connect(lambda _checked=False, c=control: c.click())
+            menu_action.setEnabled(control.isEnabled())
+            menu_action.setToolTip(control.toolTip())
+
+    def _menu_label(self, text, *, secondary=False):
+        action = QWidgetAction(self.more_menu)
+        action.setText(text)
+        label = QLabel(text)
+        label.setContentsMargins(12, 3, 12, 3)
+        if secondary:
+            label.setStyleSheet(f"color: {COLORS['metadata']};")
+        label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        action.setDefaultWidget(label)
+        self.more_menu.addAction(action)
+
+
+class _TransportBar(QWidget):
+    """Transport bar whose minimum width reflects its most compact tier."""
+
+    def __init__(self, panel: WaveformPanel, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._panel = panel
+
+    def minimumSizeHint(self) -> QSize:
+        hint = super().minimumSizeHint()
+        min_w = self._panel._transport_min_width()
+        return QSize(min_w if min_w > 0 else hint.width(), hint.height())
 
 
 class WaveformPanel(QWidget):
-    """Composite widget: waveform toolbar + WaveformWidget + transport bar.
+    """Composite widget: preview header + WaveformWidget + transport bar.
+
+    The view controls sit in the preview header row after the disclosure (one
+    row in both phases); controls that do not fit move into a » menu.
 
     Parameters
     ----------
@@ -35,49 +299,409 @@ class WaveformPanel(QWidget):
     stop_clicked = Signal()
     position_clicked = Signal(int)
     display_mode_changed = Signal(str)
+    audition_source_changed = Signal(bool)
+    inspection_band_changed = Signal(str)
+    preview_retry = Signal()
+    detach_requested = Signal()
 
     def __init__(self, analysis_mode: bool = True, parent=None):
         super().__init__(parent)
         self._analysis_mode = analysis_mode
-
+        self._expanded = True
+        self._detached = False
+        self._detachable = False
+        self._content_available = False
+        self._show_audition_source = False
+        self.corrected = False
+        self.inspection_band = "full"
+        self._expanded_splitter_sizes: list[int] | None = None
+        self._button_labelled_widths: dict[QPushButton, int] = {}
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
-
-        # ── WaveformWidget (created first — toolbar references it) ───────
         self.waveform = WaveformWidget()
         self.waveform.position_clicked.connect(self.position_clicked)
+        self.preview_header = self._build_preview_header()
+        layout.addWidget(self.preview_header)
+        self._body = QWidget()
+        body_layout = QVBoxLayout(self._body)
+        body_layout.setContentsMargins(0, 0, 0, 0)
+        body_layout.setSpacing(0)
+        self._view_toolbar = self._build_toolbar()
+        header_layout = self.preview_header.layout()
+        if isinstance(header_layout, QBoxLayout):
+            header_layout.insertWidget(1, self._view_toolbar, 1)
+        self._set_header_tab_order()
+        if analysis_mode:
+            self.preview_notice = QWidget()
+            notice = QHBoxLayout(self.preview_notice)
+            notice.setContentsMargins(CONTENT_INSET, 1, CONTENT_INSET, 1)
+            self.preview_message = QLabel()
+            self.preview_message.setWordWrap(True)
+            notice.addWidget(self.preview_message, 1)
+            self.preview_retry_button = FormActionButton("Retry")
+            self.preview_retry_button.clicked.connect(self.preview_retry)
+            notice.addWidget(self.preview_retry_button)
+            self.preview_notice.hide()
+            body_layout.addWidget(self.preview_notice)
+        body_layout.addWidget(self._build_plot_area(), 1)
+        if analysis_mode:
+            self.power_legend = QLabel()
+            self.power_legend.setContentsMargins(32, 0, CONTENT_INSET, 0)
+            self.power_legend.setStyleSheet(f"color: {COLORS['metadata']};")
+            body_layout.addWidget(self.power_legend)
+            for group in (self.cmap_group, self.floor_group, self.ceil_group):
+                group.triggered.connect(self._update_power_legend)
+            self._update_power_legend()
+        body_layout.addWidget(self._build_transport())
+        self._header_badge: QWidget | None = None
+        self._extra_transport_widgets: list[QWidget] = []
+        self._body_layout = body_layout
+        layout.addWidget(self._body, 1)
+        self.disclosure_button.toggled.connect(self.set_expanded)
 
-        # ── Toolbar ──────────────────────────────────────────────────────
-        layout.addWidget(self._build_toolbar())
-        layout.addWidget(self.waveform, 1)
+    def _build_plot_area(self) -> QWidget:
+        """Build the horizontal plot row: WaveformWidget + auto-hiding vertical scrollbar."""
+        row_widget = QWidget()
+        row_layout = QHBoxLayout(row_widget)
+        row_layout.setContentsMargins(0, 0, 0, 0)
+        row_layout.setSpacing(0)
+        row_layout.addWidget(self.waveform, 1)
 
-        # ── Transport bar ────────────────────────────────────────────────
-        layout.addWidget(self._build_transport())
+        self._vscroll_container = QWidget()
+        self._vscroll_container.setObjectName("waveformVerticalScrollContainer")
+        # Use QPalette rather than setStyleSheet so child QScrollBar keeps _DesktopStyle painting.
+        pal = self._vscroll_container.palette()
+        pal.setColor(QPalette.ColorRole.Window, QColor(COLORS["bg"]))
+        self._vscroll_container.setPalette(pal)
+        self._vscroll_container.setAutoFillBackground(True)
+        sb_layout = QVBoxLayout(self._vscroll_container)
+        sb_layout.setContentsMargins(0, 0, 0, WaveformWidget._MARGIN_BOTTOM)
+        sb_layout.setSpacing(0)
+        self._vscroll_bar = QScrollBar(Qt.Orientation.Vertical)
+        self._vscroll_bar.setObjectName("waveformVerticalScrollBar")
+        self._vscroll_bar.setSingleStep(WaveformWidget._MIN_LANE_HEIGHT)
+        self._vscroll_bar.valueChanged.connect(self.waveform.set_vertical_scroll)
+        sb_layout.addWidget(self._vscroll_bar, 1)
+        self._vscroll_container.setVisible(False)
+        row_layout.addWidget(self._vscroll_container, 0)
 
-    # ------------------------------------------------------------------
-    # Toolbar
-    # ------------------------------------------------------------------
+        self.waveform.vertical_scroll_changed.connect(self._on_waveform_vscroll_changed)
+        return row_widget
 
-    def _build_toolbar(self) -> QWidget:
-        toolbar = QHBoxLayout()
-        toolbar.setContentsMargins(4, 2, 4, 2)
+    def _on_waveform_vscroll_changed(self, value: int, page_step: int, max_scroll: int) -> None:
+        self._vscroll_bar.blockSignals(True)
+        self._vscroll_bar.setRange(0, max(0, max_scroll))
+        self._vscroll_bar.setPageStep(max(1, page_step))
+        self._vscroll_bar.setValue(max(0, min(value, max(0, max_scroll))))
+        self._vscroll_bar.blockSignals(False)
+        self._vscroll_container.setVisible(max_scroll > 0)
 
+    def add_header_tool_button(self, button: QToolButton) -> None:
+        """Append a checkable tool button into the canonical header's overflow-aware control row."""
+        button.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self._view_toolbar.add_control(button)
+        self._set_header_tab_order()
+
+    def set_header_status_badge(self, widget: QWidget) -> None:
+        """Place a compact status pill directly before the 5 zoom buttons in the header."""
+        header_row = self.preview_header.layout()
+        if isinstance(header_row, QHBoxLayout):
+            first_zoom_idx = header_row.indexOf(self._zoom_buttons[0]) if self._zoom_buttons else -1
+            insert_idx = first_zoom_idx if first_zoom_idx >= 0 else max(1, header_row.count())
+            header_row.insertWidget(insert_idx, widget, 0)
+            self._header_badge = widget
+            widget.setVisible(self._expanded and bool(widget.property("wantedVisible")))
+
+    def insert_body_banner(self, widget: QWidget) -> None:
+        """Insert a strip/banner widget at the top of the collapsible body above the waveform."""
+        self._body_layout.insertWidget(0, widget)
+
+    def add_transport_control(self, widget: QWidget) -> None:
+        """Insert an extra transport control beside ``_play_mode_combo`` before ``time_label``."""
+        t_lay = self._transport.layout()
+        if isinstance(t_lay, QHBoxLayout):
+            idx = t_lay.indexOf(self.time_label)
+            if idx >= 0:
+                t_lay.insertWidget(idx, widget)
+            else:
+                t_lay.addWidget(widget)
+            self._extra_transport_widgets.append(widget)
+            self._transport.updateGeometry()
+            self._update_transport_compact()
+
+    def set_header_control_wanted(self, control: QWidget, wanted: bool) -> None:
+        """Show or hide a view-toolbar control cleanly through the public API."""
+        self._view_toolbar.set_wanted(control, wanted)
+
+    def set_transport_control_visible(self, widget: QWidget, visible: bool) -> None:
+        """Show or hide an extra transport control and recalculate compact Play/Stop width."""
+        widget.setVisible(visible)
+        self._update_transport_compact()
+
+    def _build_preview_header(self) -> QWidget:
+        header = QWidget()
+        header.setObjectName("waveformPreviewHeader")
+        header.setFixedHeight(32)
+        header.setStyleSheet("""
+            #waveformPreviewHeader { background: #2d2d2d; border-bottom: 1px solid #555; }
+            QToolButton { color: #ddd; background: transparent; border: 2px solid transparent;
+                          padding: 0 6px; }
+            QToolButton:hover { background: #3a3a3a; }
+            QToolButton:focus { border-color: #4499ff; }
+            QToolButton#waveformPreviewDisclosure:focus { border-color: transparent; }
+            QToolButton#waveformPreviewDisclosure[keyboardFocus="true"]:focus {
+                border-color: #4499ff;
+            }
+            QToolButton:disabled { color: #aaa; }
+        """)
+        row = QHBoxLayout(header)
+        row.setContentsMargins(CONTENT_INSET, 0, CONTENT_INSET, 0)
+        row.setSpacing(0)
+        self.disclosure_button = _PreviewDisclosureButton()
+        self.disclosure_button.setText("Waveform preview")
+        self.disclosure_button.setAccessibleName("Waveform preview")
+        self.disclosure_button.setToolTip("Show or hide the waveform preview")
+        self.disclosure_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.disclosure_button.setIcon(icon("chevron-down"))
+        self.disclosure_button.setIconSize(QSize(_PREVIEW_CHEVRON_SIZE, _PREVIEW_CHEVRON_SIZE))
+        self.disclosure_button.setCheckable(True)
+        self.disclosure_button.setChecked(True)
+        self.disclosure_button.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.disclosure_button.setFixedHeight(32)
+        row.addWidget(self.disclosure_button)
+        # The view-control row (inserted at index 1, stretch 1) takes the free
+        # width; while it is hidden (collapsed) this stretch keeps the
+        # disclosure left and the zoom group packed at the right.
+        row.addStretch()
+        self._zoom_buttons: list[QToolButton] = []
+        for name, tooltip, callback in (
+            ("fit", "Fit waveform", self.waveform.zoom_fit),
+            ("zoom-in", "Zoom in at cursor", self.waveform.zoom_in),
+            ("zoom-out", "Zoom out at cursor", self.waveform.zoom_out),
+            ("scale-up", "Scale up (vertical)", self.waveform.scale_up),
+            ("scale-down", "Scale down (vertical)", self.waveform.scale_down),
+        ):
+            button = QToolButton()
+            button.setIcon(icon(name))
+            button.setIconSize(QSize(20, 20))
+            button.setFixedSize(32, 32)
+            button.setToolTip(tooltip)
+            button.setAccessibleName(tooltip)
+            button.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+            button.clicked.connect(callback)
+            row.addWidget(button)
+            self._zoom_buttons.append(button)
+
+        self.detach_btn = QToolButton()
+        self.detach_btn.setObjectName("waveformDetachButton")
+        self.detach_btn.setIcon(icon("detach"))
+        self.detach_btn.setIconSize(QSize(20, 20))
+        self.detach_btn.setFixedSize(32, 32)
+        self.detach_btn.setToolTip("Detach waveform preview into a separate window")
+        self.detach_btn.setAccessibleName("Detach waveform preview")
+        self.detach_btn.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.detach_btn.clicked.connect(self.detach_requested)
+        self.detach_btn.setVisible(False)
+        row.addWidget(self.detach_btn)
+        return header
+
+    def _set_header_tab_order(self) -> None:
+        """Keyboard order follows the row: disclosure, view controls, », zoom, detach."""
+        chain = [self.disclosure_button, *self._view_toolbar.controls,
+                 self._view_toolbar.more_button, *self._zoom_buttons, self.detach_btn]
+        for control in self._view_toolbar.controls:
+            control.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        for first, second in zip(chain, chain[1:]):
+            QWidget.setTabOrder(first, second)
+
+    def set_detachable(self, detachable: bool) -> None:
+        """Show or hide the right-edge Detach/Re-attach button."""
+        self._detachable = bool(detachable)
+        self.detach_btn.setVisible(self._detachable)
+
+    def _set_vertical_policy_preserving_stretch(self, policy: QSizePolicy.Policy) -> None:
+        sp = self.sizePolicy()
+        sp.setHorizontalPolicy(QSizePolicy.Policy.Preferred)
+        sp.setVerticalPolicy(policy)
+        self.setSizePolicy(sp)
+
+    def set_detached_ui(self, detached: bool) -> None:
+        """Adapt header controls for detached floating-window vs docked state."""
+        self._detached = bool(detached)
+        self.disclosure_button.setVisible(not self._detached)
+        if self._detached:
+            self.detach_btn.setIcon(icon("attach"))
+            self.detach_btn.setToolTip("Re-attach waveform preview to main window")
+            self.detach_btn.setAccessibleName("Re-attach waveform preview")
+            self.setMaximumHeight(16777215)
+            self._set_vertical_policy_preserving_stretch(QSizePolicy.Policy.Expanding)
+        else:
+            self.detach_btn.setIcon(icon("detach"))
+            self.detach_btn.setToolTip("Detach waveform preview into a separate window")
+            self.detach_btn.setAccessibleName("Detach waveform preview")
+        self.detach_btn.setVisible(self._detachable)
+
+    def is_detached(self) -> bool:
+        return self._detached
+
+    def is_expanded(self) -> bool:
+        return self._expanded
+
+    def set_audition_available(self, available: bool, reason="", *, show=True):
+        self._show_audition_source = show
+        self._view_toolbar.set_wanted(self.source_selector, show and self._analysis_mode)
+        self.source_selector.buttons[1].setEnabled(available)
+        self.source_selector.buttons[1].setToolTip("" if available else reason)
+        if not available:
+            self.set_corrected(False)
+
+    def set_corrected(self, corrected: bool):
+        self.corrected = corrected
+        self.source_selector.set_corrected(corrected)
+
+    def _choose_source(self, corrected):
+        if self.corrected != corrected:
+            self.set_corrected(corrected)
+            self.audition_source_changed.emit(corrected)
+
+    def set_preview_notice(self, text="", *, retry=False):
+        self.preview_message.setText(text)
+        self.preview_retry_button.setVisible(retry)
+        self.preview_notice.setVisible(bool(text))
+
+    def _update_power_legend(self):
+        floor = self.floor_group.checkedAction().data()
+        ceil = self.ceil_group.checkedAction().data()
+        cmap = SPECTROGRAM_COLORMAPS[self.cmap_group.checkedAction().data()]
+        labels = []
+        for level in sorted({floor, ceil, *(db for db in (-60, -30) if floor < db < ceil)}):
+            idx = max(0, min(255, round(255 * (level - floor) / max(1, ceil - floor))))
+            r, g, b = cmap[idx][:3]
+            labels.append(f'<span style="color:#{r:02x}{g:02x}{b:02x}">■</span> {level:g}')
+        self.power_legend.setText("dBFS &nbsp; " + " &nbsp; ".join(labels))
+        description = f"dBFS  {floor:g} … {ceil:g} · both sources"
+        self.power_legend.setAccessibleName(description)
+        self.band_btn.setProperty("legendText", description)
+        self.power_legend.setVisible(self._analysis_mode and self.spec_action.isChecked() and self.width() > 400)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "power_legend"):
+            self.power_legend.setVisible(self._analysis_mode and self.spec_action.isChecked() and self.width() > 400)
+
+    def set_inspection_rate(self, samplerate):
+        high = self.band_actions["high"]
+        high.setEnabled(samplerate > 40000)
+        if self.inspection_band == "high" and not high.isEnabled():
+            self._choose_band("full")
+
+    def _choose_band(self, band):
+        self.inspection_band = band
+        self.band_actions[band].setChecked(True)
+        self.band_btn.setText(self.band_actions[band].text())
+        for menu in self._spec_transform_menus:
+            menu.setEnabled(band == "full")
+        self.inspection_band_changed.emit(band)
+
+    def set_content_available(self, available: bool) -> None:
+        """Update data availability without overriding the user's disclosure."""
+        self._content_available = available
+        self.disclosure_button.setAccessibleDescription(
+            "Audio preview available" if available else "No preview audio available")
+        if not available:
+            self.play_btn.setEnabled(False)
+            self.stop_btn.setEnabled(False)
+
+    def set_expanded(self, expanded: bool) -> None:
+        """Change visibility only; retain the waveform, workers and viewport."""
+        expanded = bool(expanded)
+        if self._detached and not expanded:
+            return
+        if self._expanded == expanded:
+            return
+        parent = self.parentWidget()
+        splitter = parent if isinstance(parent, QSplitter) else None
+        index = splitter.indexOf(self) if splitter else -1
+        if splitter and index >= 0:
+            splitter.setCollapsible(index, False)
+        if not expanded and splitter and index >= 0:
+            self._expanded_splitter_sizes = splitter.sizes()
+        self._expanded = expanded
+        self.disclosure_button.setChecked(expanded)
+        self.disclosure_button.setIcon(icon("chevron-down" if expanded else "chevron-up"))
+        self._body.setVisible(expanded)
+        self._view_toolbar.setVisible(expanded)
+        if self._header_badge is not None:
+            self._header_badge.setVisible(expanded and bool(self._header_badge.property("wantedVisible")))
+        self.setMaximumHeight(16777215 if expanded else 32)
+        self._set_vertical_policy_preserving_stretch(
+            QSizePolicy.Policy.Expanding if expanded else QSizePolicy.Policy.Fixed
+        )
+        if not expanded and splitter and index >= 0 and self._expanded_splitter_sizes is not None:
+            sizes = list(self._expanded_splitter_sizes)
+            header_height = self.preview_header.height()
+            remaining = max(0, sum(sizes) - header_height)
+            other_height = max(1, sum(size for i, size in enumerate(sizes) if i != index))
+            splitter.setSizes([
+                header_height if i == index else round(size * remaining / other_height)
+                for i, size in enumerate(sizes)
+            ])
+        if expanded and splitter and index >= 0:
+            saved_sizes = self._expanded_splitter_sizes
+            if saved_sizes is None:
+                cur_sizes = splitter.sizes()
+                total = sum(cur_sizes)
+                height = min(280, max(180, total // 3))
+                others = max(1, total - cur_sizes[index])
+                target_sizes = [max(0, round(size * (total - height) / others))
+                                if i != index else height for i, size in enumerate(cur_sizes)]
+            else:
+                target_sizes = list(saved_sizes)
+            available = sum(splitter.sizes())
+            previous = sum(target_sizes)
+            if available > 0 and previous > 0:
+                target_sizes = [round(size * available / previous) for size in target_sizes]
+            splitter.setSizes(target_sizes)
+        self.updateGeometry()
+
+    def _build_toolbar(self) -> _ViewControlRow:
+        toolbar = _ViewControlRow()
         toggle_style = (
             "QToolButton:checked { background-color: #2a6db5;"
-            " color: #ffffff; }")
-
+            " color: #ffffff; }"
+        )
+        chevron = icon_path("chevron-down").as_posix()
         dropdown_style = (
-            "QToolButton { padding-right: 30px; }"
+            "QToolButton { padding-right: 21px; }"
             "QToolButton::menu-indicator { subcontrol-position: right center;"
-            " subcontrol-origin: padding; right: 5px; }")
+            " subcontrol-origin: padding; right: 7px; top: 2px;"
+            f" width: {_PREVIEW_CHEVRON_SIZE}px; height: {_PREVIEW_CHEVRON_SIZE}px;"
+            f' image: url("{chevron}"); }}'
+        )
 
-        # Display mode dropdown
+        if self._analysis_mode:
+            self.source_selector = AuditionSourceSelector()
+            self.source_selector.selected.connect(self._choose_source)
+            toolbar.add_control(self.source_selector)
+            toolbar.set_wanted(self.source_selector, False)
+
+        self._build_display_mode_control(toolbar, dropdown_style)
+        self._build_spec_settings_control(toolbar, dropdown_style)
+        self._build_wf_settings_control(toolbar, dropdown_style)
+        self._build_analysis_overlay_controls(toolbar, dropdown_style, toggle_style)
+
+        if not self._analysis_mode:
+            for control in self._analysis_controls():
+                toolbar.set_wanted(control, False)
+        toolbar.setFixedHeight(32)
+        return toolbar
+
+    def _build_display_mode_control(self, toolbar: _ViewControlRow, dropdown_style: str) -> None:
         self.display_mode_btn = QToolButton()
         self.display_mode_btn.setText("Waveform")
-        self.display_mode_btn.setToolTip(
-            "Switch between Waveform and Spectrogram display")
-        self.display_mode_btn.setPopupMode(QToolButton.InstantPopup)
+        self.display_mode_btn.setToolTip("Switch between Waveform and Spectrogram display")
+        self.display_mode_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self.display_mode_btn.setAutoRaise(True)
         self.display_mode_btn.setStyleSheet(dropdown_style)
         display_menu = QMenu(self.display_mode_btn)
@@ -91,233 +715,215 @@ class WaveformPanel(QWidget):
         self._display_group.addAction(self.spec_action)
         self._display_group.triggered.connect(self._on_display_mode_changed)
         self.display_mode_btn.setMenu(display_menu)
-        toolbar.addWidget(self.display_mode_btn)
+        self.display_mode_btn.setAccessibleName("Waveform display mode")
+        toolbar.add_control(self.display_mode_btn)
 
-        toolbar.addSpacing(8)
+    def _add_choice_submenu(
+        self,
+        menu: QMenu,
+        title: str,
+        choices: list[tuple[str, object]],
+        default: object,
+    ) -> tuple[QMenu, QActionGroup]:
+        submenu = menu.addMenu(title)
+        group = QActionGroup(self)
+        for label, value in choices:
+            act = submenu.addAction(label)
+            act.setCheckable(True)
+            act.setData(value)
+            if value == default:
+                act.setChecked(True)
+            group.addAction(act)
+        return submenu, group
 
-        # Spectrogram settings dropdown
+    def _build_spec_settings_control(self, toolbar: _ViewControlRow, dropdown_style: str) -> None:
         self.spec_settings_btn = QToolButton()
         self.spec_settings_btn.setText("Display")
-        self.spec_settings_btn.setToolTip(
-            "Configure spectrogram display parameters")
-        self.spec_settings_btn.setPopupMode(QToolButton.InstantPopup)
+        self.spec_settings_btn.setToolTip("Configure spectrogram display parameters")
+        self.spec_settings_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self.spec_settings_btn.setAutoRaise(True)
         self.spec_settings_btn.setStyleSheet(dropdown_style)
         spec_menu = QMenu(self.spec_settings_btn)
 
-        # -- FFT Size submenu --
-        fft_menu = spec_menu.addMenu("FFT Size")
-        self.fft_group = QActionGroup(self)
-        for sz in (512, 1024, 2048, 4096, 8192):
-            act = fft_menu.addAction(str(sz))
-            act.setCheckable(True)
-            act.setData(sz)
-            if sz == 2048:
-                act.setChecked(True)
-            self.fft_group.addAction(act)
+        if self._analysis_mode:
+            self._build_band_control(toolbar, dropdown_style)
 
-        # -- Window submenu --
-        win_menu = spec_menu.addMenu("Window")
-        self.win_group = QActionGroup(self)
-        _WINDOW_MAP = [("Hann", "hann"), ("Hamming", "hamming"),
-                       ("Blackman-Harris", "blackmanharris")]
-        for label, key in _WINDOW_MAP:
-            act = win_menu.addAction(label)
-            act.setCheckable(True)
-            act.setData(key)
-            if key == "hann":
-                act.setChecked(True)
-            self.win_group.addAction(act)
-
-        # -- Color Theme submenu --
-        cmap_menu = spec_menu.addMenu("Color Theme")
-        self.cmap_group = QActionGroup(self)
-        for name in ("Magma", "Viridis", "Grayscale"):
-            act = cmap_menu.addAction(name)
-            act.setCheckable(True)
-            act.setData(name.lower())
-            if name == "Magma":
-                act.setChecked(True)
-            self.cmap_group.addAction(act)
-
-        # -- dB Floor submenu --
-        floor_menu = spec_menu.addMenu("dB Floor")
-        self.floor_group = QActionGroup(self)
-        for val in (-120, -100, -80, -60, -50, -40, -30, -20):
-            act = floor_menu.addAction(f"{val} dB")
-            act.setCheckable(True)
-            act.setData(val)
-            if val == -80:
-                act.setChecked(True)
-            self.floor_group.addAction(act)
-
-        # -- dB Ceiling submenu --
-        ceil_menu = spec_menu.addMenu("dB Ceiling")
-        self.ceil_group = QActionGroup(self)
-        for val in (-30, -20, -10, -5, 0):
-            act = ceil_menu.addAction(f"{val} dB")
-            act.setCheckable(True)
-            act.setData(val)
-            if val == 0:
-                act.setChecked(True)
-            self.ceil_group.addAction(act)
+        fft_menu, self.fft_group = self._add_choice_submenu(
+            spec_menu, "FFT Size", [(str(sz), sz) for sz in (512, 1024, 2048, 4096, 8192)], 2048
+        )
+        win_menu, self.win_group = self._add_choice_submenu(
+            spec_menu,
+            "Window",
+            [("Hann", "hann"), ("Hamming", "hamming"), ("Blackman-Harris", "blackmanharris")],
+            "hann",
+        )
+        self._spec_transform_menus = [fft_menu, win_menu]
+        _, self.cmap_group = self._add_choice_submenu(
+            spec_menu,
+            "Color Theme",
+            [(name, name.lower()) for name in ("Magma", "Viridis", "Grayscale")],
+            "magma",
+        )
+        floor_default = -100 if self._analysis_mode else -80
+        _, self.floor_group = self._add_choice_submenu(
+            spec_menu,
+            "dB Floor",
+            [(f"{val} dB", val) for val in (-120, -100, -80, -60, -50, -40, -30, -20)],
+            floor_default,
+        )
+        if self._analysis_mode:
+            self.waveform.set_spec_db_floor(-100)
+        _, self.ceil_group = self._add_choice_submenu(
+            spec_menu,
+            "dB Ceiling",
+            [(f"{val} dB", val) for val in (-30, -20, -10, -5, 0)],
+            0,
+        )
 
         self.spec_settings_btn.setMenu(spec_menu)
-        self.spec_settings_btn.setVisible(False)
-        toolbar.addWidget(self.spec_settings_btn)
+        self.spec_settings_btn.setAccessibleName("Spectrogram display options")
+        toolbar.add_control(self.spec_settings_btn)
+        toolbar.set_wanted(self.spec_settings_btn, False)
 
-        # Waveform settings dropdown
+    def _build_band_control(self, toolbar: _ViewControlRow, dropdown_style: str) -> None:
+        self.band_btn = QToolButton()
+        self.band_btn.setObjectName("spectrogramRange")
+        self.band_btn.setText("Full range")
+        self.band_btn.setAccessibleName("Spectrogram range")
+        self.band_btn.setToolTip("Select the frequency range for both sources")
+        self.band_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.band_btn.setAutoRaise(True)
+        self.band_btn.setStyleSheet(dropdown_style)
+        band_menu = QMenu(self.band_btn)
+        self.band_btn.setMenu(band_menu)
+        toolbar.add_control(self.band_btn)
+        toolbar.set_wanted(self.band_btn, False)
+        group = QActionGroup(band_menu)
+        self.band_actions = {}
+        for key, label in (("full", "Full range"), ("low", "0–100 Hz"), ("high", "20 kHz–Nyquist")):
+            action = band_menu.addAction(label)
+            action.setCheckable(True)
+            action.setChecked(key == "full")
+            action.setData(key)
+            group.addAction(action)
+            self.band_actions[key] = action
+        group.triggered.connect(lambda action: self._choose_band(action.data()))
+
+    def _build_wf_settings_control(self, toolbar: _ViewControlRow, dropdown_style: str) -> None:
         self.wf_settings_btn = QToolButton()
         self.wf_settings_btn.setText("Display")
-        self.wf_settings_btn.setToolTip(
-            "Configure waveform display parameters")
-        self.wf_settings_btn.setPopupMode(QToolButton.InstantPopup)
+        self.wf_settings_btn.setToolTip("Configure waveform display parameters")
+        self.wf_settings_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self.wf_settings_btn.setAutoRaise(True)
         self.wf_settings_btn.setStyleSheet(dropdown_style)
         wf_menu = QMenu(self.wf_settings_btn)
 
-        # -- Anti-Aliased Lines toggle --
         self.wf_aa_action = wf_menu.addAction("Anti-Aliased Lines")
         self.wf_aa_action.setCheckable(True)
         self.wf_aa_action.setChecked(False)
         self.wf_aa_action.toggled.connect(self.waveform.set_wf_antialias)
 
-        # -- Line Thickness submenu --
-        thick_menu = wf_menu.addMenu("Line Thickness")
-        self.wf_thick_group = QActionGroup(self)
-        for label, val in [("Thin (1px)", 1), ("Normal (2px)", 2)]:
-            act = thick_menu.addAction(label)
-            act.setCheckable(True)
-            act.setData(val)
-            if val == 1:
-                act.setChecked(True)
-            self.wf_thick_group.addAction(act)
+        _, self.wf_thick_group = self._add_choice_submenu(
+            wf_menu, "Line Thickness", [("Thin (1px)", 1), ("Normal (2px)", 2)], 1
+        )
         self.wf_thick_group.triggered.connect(
-            lambda a: self.waveform.set_wf_line_width(int(a.data())))
+            lambda a: self.waveform.set_wf_line_width(int(a.data()))
+        )
 
         self.wf_settings_btn.setMenu(wf_menu)
-        toolbar.addWidget(self.wf_settings_btn)
+        self.wf_settings_btn.setAccessibleName("Waveform display options")
+        toolbar.add_control(self.wf_settings_btn)
 
-        toolbar.addSpacing(8)
-
-        # Overlay dropdown (analysis-only)
+    def _build_analysis_overlay_controls(
+        self, toolbar: _ViewControlRow, dropdown_style: str, toggle_style: str
+    ) -> None:
         self.overlay_btn = QToolButton()
         self.overlay_btn.setText("Detector Overlays")
-        self.overlay_btn.setToolTip(
-            "Select detector overlays to display on the waveform")
-        self.overlay_btn.setPopupMode(QToolButton.InstantPopup)
+        self.overlay_btn.setToolTip("Select detector overlays to display on the waveform")
+        self.overlay_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self.overlay_btn.setAutoRaise(True)
         self.overlay_btn.setStyleSheet(dropdown_style)
         self.overlay_menu = QMenu(self.overlay_btn)
         self.overlay_btn.setMenu(self.overlay_menu)
-        toolbar.addWidget(self.overlay_btn)
+        self.overlay_btn.setAccessibleName("Detector overlays")
+        toolbar.add_control(self.overlay_btn)
 
-        toolbar.addSpacing(8)
-
-        # Markers toggle (analysis-only)
-        self.markers_toggle = QToolButton()
-        self.markers_toggle.setText("Peak / RMS Max")
-        self.markers_toggle.setToolTip(
-            "Toggle peak and maximum RMS markers on the waveform")
-        self.markers_toggle.setCheckable(True)
-        self.markers_toggle.setChecked(False)
-        self.markers_toggle.setAutoRaise(True)
-        self.markers_toggle.setStyleSheet(toggle_style)
-        self.markers_toggle.toggled.connect(self.waveform.toggle_markers)
-        toolbar.addWidget(self.markers_toggle)
-
-        toolbar.addSpacing(8)
-
-        # RMS L/R toggle (analysis-only)
-        self.rms_lr_toggle = QToolButton()
-        self.rms_lr_toggle.setText("RMS L/R")
-        self.rms_lr_toggle.setToolTip(
-            "Toggle per-channel RMS envelope overlay")
-        self.rms_lr_toggle.setCheckable(True)
-        self.rms_lr_toggle.setAutoRaise(True)
-        self.rms_lr_toggle.setStyleSheet(toggle_style)
-        self.rms_lr_toggle.toggled.connect(self.waveform.toggle_rms_lr)
-        toolbar.addWidget(self.rms_lr_toggle)
-
-        toolbar.addSpacing(4)
-
-        # RMS AVG toggle (analysis-only)
-        self.rms_avg_toggle = QToolButton()
-        self.rms_avg_toggle.setText("RMS AVG")
-        self.rms_avg_toggle.setToolTip(
-            "Toggle combined (average) RMS envelope overlay")
-        self.rms_avg_toggle.setCheckable(True)
-        self.rms_avg_toggle.setAutoRaise(True)
-        self.rms_avg_toggle.setStyleSheet(toggle_style)
-        self.rms_avg_toggle.toggled.connect(self.waveform.toggle_rms_avg)
-        toolbar.addWidget(self.rms_avg_toggle)
-
-        # Hide analysis-only controls when not in analysis mode
-        if not self._analysis_mode:
-            self.overlay_btn.setVisible(False)
-            self.markers_toggle.setVisible(False)
-            self.rms_lr_toggle.setVisible(False)
-            self.rms_avg_toggle.setVisible(False)
-
-        toolbar.addStretch()
-
-        # Zoom / scale buttons
-        style = self.style()
-
-        def _tb(text: str, tooltip: str, icon=None):
+        def _make_toggle(text: str, tooltip: str, accessible: str, slot) -> QToolButton:
             btn = QToolButton()
-            if icon is not None:
-                btn.setIcon(style.standardIcon(icon))
-            else:
-                btn.setText(text)
+            btn.setText(text)
             btn.setToolTip(tooltip)
+            btn.setCheckable(True)
+            btn.setChecked(False)
             btn.setAutoRaise(True)
-            toolbar.addWidget(btn)
+            btn.setStyleSheet(toggle_style)
+            btn.toggled.connect(slot)
+            btn.setAccessibleName(accessible)
+            toolbar.add_control(btn)
             return btn
 
-        _tb("Fit", "Zoom to fit entire file", QStyle.SP_BrowserReload
-             ).clicked.connect(self.waveform.zoom_fit)
-        _tb("+", "Zoom in at cursor"
-             ).clicked.connect(self.waveform.zoom_in)
-        _tb("\u2212", "Zoom out at cursor"
-             ).clicked.connect(self.waveform.zoom_out)
-        _tb("", "Scale up (vertical)", QStyle.SP_ArrowUp
-             ).clicked.connect(self.waveform.scale_up)
-        _tb("", "Scale down (vertical)", QStyle.SP_ArrowDown
-             ).clicked.connect(self.waveform.scale_down)
+        self.markers_toggle = _make_toggle(
+            "Peak / RMS Max",
+            "Toggle peak and maximum RMS markers on the waveform",
+            "Peak / RMS Max markers",
+            self.waveform.toggle_markers,
+        )
+        self.rms_lr_toggle = _make_toggle(
+            "RMS L/R",
+            "Toggle per-channel RMS envelope overlay",
+            "RMS L/R envelopes",
+            self.waveform.toggle_rms_lr,
+        )
+        self.rms_avg_toggle = _make_toggle(
+            "RMS AVG",
+            "Toggle combined (average) RMS envelope overlay",
+            "RMS AVG envelope",
+            self.waveform.toggle_rms_avg,
+        )
 
-        toolbar_widget = QWidget()
-        toolbar_widget.setLayout(toolbar)
-        toolbar_widget.setFixedHeight(28)
-        toolbar_widget.setStyleSheet(
-            "background-color: #2d2d2d; border-bottom: 1px solid #555;")
-        return toolbar_widget
+    def _analysis_controls(self) -> tuple[QToolButton, ...]:
+        return (self.overlay_btn, self.markers_toggle, self.rms_lr_toggle, self.rms_avg_toggle)
 
     # ------------------------------------------------------------------
     # Transport bar
     # ------------------------------------------------------------------
 
+    _COMBO_MIN_WIDTH = 120
+    _ICON_ONLY_WIDTH = 32
+    _COMPACT_HYSTERESIS = 8
+
     def _build_transport(self) -> QWidget:
-        transport = QWidget()
+        transport = _TransportBar(self)
         transport.setObjectName("wfTransport")
+        transport.installEventFilter(self)
+        self._transport = transport
+        self._transport_compact = False
+        self._transport_tier = 0
         transport.setFixedHeight(32)
         transport.setStyleSheet(
             "#wfTransport { background-color: #2d2d2d;"
             " border-top: 1px solid #555; }")
         layout = QHBoxLayout(transport)
-        layout.setContentsMargins(4, 2, 4, 2)
+        layout.setContentsMargins(CONTENT_INSET, 2, CONTENT_INSET, 2)
         layout.setSpacing(4)
 
         _BTN_H = 24
 
-        self.play_btn = QPushButton("\u25B6 Play")
+        self.play_btn = QPushButton("Play")
         self.play_btn.setFixedHeight(_BTN_H)
+        self.play_btn.setIcon(icon('play'))
+        self.play_btn.setIconSize(QSize(16, 16))
+        self.play_btn.setAccessibleName('Play')
+        self.play_btn.setToolTip('Play')
         self.play_btn.setEnabled(False)
         self.play_btn.clicked.connect(self.play_clicked)
         layout.addWidget(self.play_btn)
 
-        self.stop_btn = QPushButton("\u25A0 Stop")
+        self.stop_btn = QPushButton("Stop")
         self.stop_btn.setFixedHeight(_BTN_H)
+        self.stop_btn.setIcon(icon('stop'))
+        self.stop_btn.setIconSize(QSize(16, 16))
+        self.stop_btn.setAccessibleName('Stop')
+        self.stop_btn.setToolTip('Stop')
         self.stop_btn.setEnabled(False)
         self.stop_btn.clicked.connect(self.stop_clicked)
         layout.addWidget(self.stop_btn)
@@ -326,7 +932,7 @@ class WaveformPanel(QWidget):
         self._play_mode_combo = QComboBox()
         self._play_mode_combo.setFixedHeight(_BTN_H)
         self._play_mode_combo.setToolTip("Select playback channel routing")
-        self._play_mode_combo.setMinimumWidth(160)
+        self._play_mode_combo.setMinimumWidth(self._COMBO_MIN_WIDTH)
         self._play_mode_combo.addItem("As-is", ("as_is", None))
         self._play_mode_combo.addItem("Mono", ("mono", None))
         self._play_mode_combo.currentIndexChanged.connect(
@@ -341,6 +947,115 @@ class WaveformPanel(QWidget):
         layout.addStretch()
 
         return transport
+
+    def _transport_min_width(self) -> int:
+        """Minimum width at the most compact tier (icon-only Play/Stop, Tier 2 extras)."""
+        layout = self._transport.layout() if hasattr(self, "_transport") else None
+        if layout is None or not hasattr(self, "time_label"):
+            return 0
+        margins = layout.contentsMargins()
+        extra_w = sum(
+            w.minimumSizeHint().width()
+            for w in getattr(self, "_extra_transport_widgets", ())
+            if not w.isHidden()
+        )
+        visible_widgets = 0
+        for i in range(layout.count()):
+            item = layout.itemAt(i)
+            widget = item.widget() if item is not None else None
+            if widget is not None and not widget.isHidden():
+                visible_widgets += 1
+        return (
+            margins.left()
+            + margins.right()
+            + layout.spacing() * max(0, visible_widgets - 1)
+            + self._ICON_ONLY_WIDTH * 2
+            + self._COMBO_MIN_WIDTH
+            + extra_w
+            + self.time_label.minimumSizeHint().width()
+        )
+
+    def _transport_needed_width(self, *, icon_only: bool, extra_tier: int) -> int:
+        """Compute stable transport width for a compaction tier from live hints."""
+        layout = self._transport.layout()
+        if layout is None:
+            return 0
+        margins = layout.contentsMargins()
+        buttons = (
+            self._ICON_ONLY_WIDTH * 2
+            if icon_only
+            else sum(self._labelled_width(b) for b in (self.play_btn, self.stop_btn))
+        )
+        extra_w = 0
+        for w in getattr(self, "_extra_transport_widgets", ()):
+            if w.isHidden():
+                continue
+            width_fn = getattr(w, "width_for_tier", None)
+            extra_w += int(width_fn(extra_tier)) if callable(width_fn) else w.sizeHint().width()
+        visible_widgets = 0
+        for i in range(layout.count()):
+            item = layout.itemAt(i)
+            widget = item.widget() if item is not None else None
+            if widget is not None and not widget.isHidden():
+                visible_widgets += 1
+        combo_w = max(self._COMBO_MIN_WIDTH, min(self._play_mode_combo.sizeHint().width(), 180))
+        return (
+            margins.left()
+            + margins.right()
+            + layout.spacing() * max(0, visible_widgets - 1)
+            + buttons
+            + combo_w
+            + extra_w
+            + self.time_label.sizeHint().width()
+        )
+
+    def _transport_full_width(self) -> int:
+        """Width the transport needs with labelled Play/Stop buttons and full extra controls."""
+        return self._transport_needed_width(icon_only=False, extra_tier=0)
+
+    def _labelled_width(self, button: QPushButton) -> int:
+        if not self._transport_compact:
+            self._button_labelled_widths[button] = button.sizeHint().width()
+        return self._button_labelled_widths.get(button, button.sizeHint().width())
+
+    def _update_transport_compact(self) -> None:
+        """Progressively compact Play/Stop and tiered extra controls with hysteresis."""
+        width = self._transport.width()
+        if width <= 0:
+            return
+        tier0_need = self._transport_needed_width(icon_only=False, extra_tier=0)
+        tier1_need = self._transport_needed_width(icon_only=True, extra_tier=1)
+        hyst = self._COMPACT_HYSTERESIS
+        cur = getattr(self, "_transport_tier", int(self._transport_compact))
+        if width >= tier0_need + (hyst if cur > 0 else 0):
+            target = 0
+        elif width >= tier1_need + (hyst if cur > 1 else 0):
+            target = 1
+        else:
+            target = 2
+        if target == cur:
+            return
+        self._transport_tier = target
+        compact = target > 0
+        if compact != self._transport_compact:
+            self._transport_compact = compact
+            for button, label in ((self.play_btn, "Play"), (self.stop_btn, "Stop")):
+                if compact:
+                    button.setText("")
+                    button.setFixedWidth(self._ICON_ONLY_WIDTH)
+                else:
+                    button.setMinimumWidth(0)
+                    button.setMaximumWidth(16777215)
+                    button.setText(label)
+        for w in getattr(self, "_extra_transport_widgets", ()):
+            set_tier = getattr(w, "set_prefix_tier", None)
+            if callable(set_tier):
+                set_tier(target)
+
+    def eventFilter(self, watched, event):
+        if watched is getattr(self, "_transport", None) and event.type() == QEvent.Resize:
+            self._update_transport_compact()
+        return super().eventFilter(watched, event)
 
     # ------------------------------------------------------------------
     # Play-mode helpers
@@ -374,6 +1089,21 @@ class WaveformPanel(QWidget):
             return f"Ch {ch} ({labels[ch]})"
         return f"Ch {ch}"
 
+    @staticmethod
+    def format_track_channel_labels(
+        name: str,
+        orig_n_ch: int,
+        channels_to_keep: list[int] | None = None,
+    ) -> list[str]:
+        """Return per-lane display labels for a track or selected channel subset."""
+        if channels_to_keep is not None:
+            return [f"{name} Ch{c}" for c in channels_to_keep]
+        names = WaveformPanel._CHANNEL_LABELS.get(orig_n_ch)
+        return [
+            f"{name} {names[c]}" if names and c < len(names) else f"{name} Ch{c}"
+            for c in range(orig_n_ch)
+        ]
+
     def update_play_mode_channels(self, n_channels: int,
                                    labels: list[str] | None = None):
         """Rebuild per-channel entries in the play-mode combo.
@@ -400,7 +1130,10 @@ class WaveformPanel(QWidget):
             self._play_mode_combo.addItem("─────")
             sep_idx = self._play_mode_combo.count() - 1
             model = self._play_mode_combo.model()
-            model.item(sep_idx).setEnabled(False)
+            if isinstance(model, QStandardItemModel):
+                sep_item = model.item(sep_idx)
+                if sep_item is not None:
+                    sep_item.setEnabled(False)
 
             for ch in range(n_channels):
                 if labels and ch < len(labels):
@@ -423,6 +1156,8 @@ class WaveformPanel(QWidget):
             self._play_mode_combo.setCurrentIndex(0)
 
         self._play_mode_combo.blockSignals(False)
+        self.waveform.set_channel_labels(labels)
+        self._update_transport_compact()
 
     # ------------------------------------------------------------------
     # Display mode (internal)
@@ -436,13 +1171,17 @@ class WaveformPanel(QWidget):
         self.waveform.set_display_mode(mode)
 
         # Hide waveform-only toolbar controls in spectrogram mode
-        self.wf_settings_btn.setVisible(is_waveform)
+        row = self._view_toolbar
+        row.set_wanted(self.wf_settings_btn, is_waveform)
+        if hasattr(self, "band_btn"):
+            row.set_wanted(self.band_btn, self._analysis_mode and not is_waveform)
+            self._update_power_legend()
         if self._analysis_mode:
-            self.markers_toggle.setVisible(is_waveform)
-            self.rms_lr_toggle.setVisible(is_waveform)
-            self.rms_avg_toggle.setVisible(is_waveform)
+            row.set_wanted(self.markers_toggle, is_waveform)
+            row.set_wanted(self.rms_lr_toggle, is_waveform)
+            row.set_wanted(self.rms_avg_toggle, is_waveform)
         # Show spectrogram-only controls
-        self.spec_settings_btn.setVisible(not is_waveform)
+        row.set_wanted(self.spec_settings_btn, not is_waveform)
         self.display_mode_changed.emit(mode)
 
     # ------------------------------------------------------------------
@@ -452,7 +1191,12 @@ class WaveformPanel(QWidget):
     def set_analysis_mode(self, enabled: bool):
         """Show or hide analysis-specific toolbar controls."""
         self._analysis_mode = enabled
-        self.overlay_btn.setVisible(enabled)
-        self.markers_toggle.setVisible(enabled)
-        self.rms_lr_toggle.setVisible(enabled)
-        self.rms_avg_toggle.setVisible(enabled)
+        waveform_mode = self.wf_action.isChecked()
+        if hasattr(self, "band_btn"):
+            self._view_toolbar.set_wanted(self.source_selector, enabled and self._show_audition_source)
+            self._view_toolbar.set_wanted(self.band_btn, enabled and not waveform_mode)
+            self._update_power_legend()
+        for control in self._analysis_controls():
+            # Waveform-only toggles stay hidden in spectrogram mode.
+            wanted = enabled and (control is self.overlay_btn or waveform_mode)
+            self._view_toolbar.set_wanted(control, wanted)

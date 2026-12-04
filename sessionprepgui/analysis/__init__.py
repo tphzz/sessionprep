@@ -1,13 +1,18 @@
-"""Analysis subpackage: analysis mixin and background workers."""
+"""Analysis subpackage: session config/lifecycle controllers and background workers."""
 
-from .mixin import AnalysisMixin
+from .analysis_controller import AnalysisPrepareController, repair_settings_can_apply
+from .config_controller import SessionConfigController
+from .persistence_controller import SessionPersistenceController
 from .worker import (
     AudioLoadWorker, AnalyzeWorker, PrepareWorker,
-    BatchReanalyzeWorker, DawCheckWorker, DawFetchWorker, DawTransferWorker,
+    DawCheckWorker, DawFetchWorker, DawTransferWorker,
 )
 
 __all__ = [
-    "AnalysisMixin",
+    "AnalysisPrepareController",
+    "SessionConfigController",
+    "SessionPersistenceController",
+    "repair_settings_can_apply",
     "AudioLoadWorker", "AnalyzeWorker", "PrepareWorker",
-    "BatchReanalyzeWorker", "DawCheckWorker", "DawFetchWorker", "DawTransferWorker",
+    "DawCheckWorker", "DawFetchWorker", "DawTransferWorker",
 ]
