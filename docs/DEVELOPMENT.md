@@ -39,8 +39,8 @@ virtual environments, and Python version management. All configuration lives in
 
 ### 1.1 Prerequisites
 
-- **Python 3.13** (uv can install this for you)
-- **uv** — install via:
+- Python 3.13 (uv can install this for you)
+- uv — install via:
   ```
   # Windows (PowerShell)
   powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
@@ -53,17 +53,18 @@ virtual environments, and Python version management. All configuration lives in
 
 ```bash
 # Clone the repository
-git clone <repo-url>
+git clone https://github.com/tphzz/sessionprep.git
 cd sessionprep
 
-# Create virtual environment and install all dependencies (core + dev)
-uv sync
+# Create virtual environment and install all dependencies (core + CLI/GUI extras + dev)
+uv sync --all-extras
 ```
 
-`uv sync` reads `pyproject.toml`, creates `.venv/`, installs all dependencies
-(including the dev group), and generates `uv.lock` for reproducible installs.
+`uv sync --all-extras` reads `pyproject.toml`, creates `.venv/`, and installs core runtime dependencies, optional CLI and GUI extras, and the `dev` group from `uv.lock`. Running `uv sync` without `--all-extras` installs only core + dev dependencies (GUI tests require the `gui` extra).
 
 ### 1.3 Running the CLI
+
+See [CLI.md](CLI.md) for CLI flags, usage examples, and Python automation snippets.
 
 ```bash
 # Via uv (recommended during development)
@@ -132,7 +133,7 @@ SessionPrep uses Python's standard `logging` module with a rotating log file
 and optional stderr output. Logging is configured once at startup via
 `sessionpreplib.logging_setup.setup_logging()`.
 
-**Log file location** — `sessionprep.log` in the OS-specific config directory:
+Log file location — `sessionprep.log` in the OS-specific config directory:
 
 | Platform | Path                                                              |
 |----------|-------------------------------------------------------------------|
@@ -140,11 +141,11 @@ and optional stderr output. Logging is configured once at startup via
 | macOS    | `~/Library/Application Support/sessionprep/sessionprep.log`       |
 | Linux    | `$XDG_CONFIG_HOME/sessionprep/sessionprep.log` (default `~/.config/`) |
 
-The log file uses a `RotatingFileHandler` (5 MB max, 3 backups) and always
+The log file uses a `RotatingFileHandler` (1 MB max, 5 backups) and always
 appends across sessions. A stderr handler is added automatically when a
 terminal is attached.
 
-**Log level** is controlled via the `SP_LOG_LEVEL` environment variable:
+Log level is controlled via the `SP_LOG_LEVEL` environment variable:
 
 | Value      | Effect                              |
 |------------|-------------------------------------|
@@ -169,7 +170,7 @@ $env:SP_LOG_LEVEL = "DEBUG"; uv run python sessionprep-gui.py
 
 ## 2. Building & Distribution
 
-SessionPrep uses **Nuitka** for creating standalone executables.
+SessionPrep uses Nuitka for creating standalone executables.
 The build metadata is centralized in `build_conf.py`.
 
 ### Manual self-hosted CI
@@ -241,7 +242,7 @@ platform starts building, the checks job runs the non-live suite, including
 offline integration tests, and reports skips and the 15 slowest test phases.
 Reproduce it with `uv run --frozen --all-extras pytest -m "not ptsl_live" --durations=15 -rs`.
 Each platform also exercises the compiled executables after packaging and before upload.
-The manual **Check fresh installs and DSP performance** job tests isolated
+The manual Check fresh installs and DSP performance job tests isolated
 wheel and source installs and records timing and work counts separately.
 GUI tests that own a main window or Preferences dialog use
 `dispose_window` from `tests/unit/qt_helpers.py` at teardown. Closing a Qt
@@ -301,11 +302,11 @@ automatically by `build_conf.py`:
 | Linux x64     | `sessionprep-linux-x64`     | `sessionprep-gui-linux-x64`     |
 | Linux ARM64   | `sessionprep-linux-arm64`   | `sessionprep-gui-linux-arm64`   |
 
-**Note on macOS:** GUI builds always use `onedir` mode (producing a `.app`
+Note on macOS: GUI builds always use `onedir` mode (producing a `.app`
 bundle) rather than `--onefile` for macOS GUI apps. The build/packaging
 helpers package the `.app` bundle as a DMG (or zip archive) for distribution.
 
-**Prerequisites for GUI builds:** GUI dependencies must be installed:
+Prerequisites for GUI builds: GUI dependencies must be installed:
 `uv sync --extra gui`.
 
 ### 2.4 Python Package (pip-installable)
@@ -368,15 +369,15 @@ installed:
 sudo apt install gcc patchelf ccache libatomic1 libportaudio2
 
 # Fedora
-sudo dnf install gcc patchelf ccache libatomic-static
+sudo dnf install gcc patchelf ccache libatomic-static portaudio
 ```
 
-- **`gcc`**: The C compiler.
-- **`patchelf`**: Required by Nuitka to modify RPATHs in standalone binaries.
-- **`ccache`**: Speeds up recompilation. Optional for local Nuitka builds;
+- `gcc`: The C compiler.
+- `patchelf`: Required by Nuitka to modify RPATHs in standalone binaries.
+- `ccache`: Speeds up recompilation. Optional for local Nuitka builds;
   required by the self-hosted CI helpers to retain compiler caching.
-- **`libatomic`**: Required for linking NumPy extensions statically on some architectures/compilers.
-- **PortAudio runtime**: Required by `sounddevice` when importing the GUI and
+- `libatomic`: Required for linking NumPy extensions statically on some architectures/compilers.
+- PortAudio runtime: Required by `sounddevice` when importing the GUI and
   running GUI unit tests. On Ubuntu/Debian install `libportaudio2`; Python package
   installation alone does not supply it on Linux. Provision it in each Linux
   runner image, then rebuild/recreate the containers; no audio device is needed
@@ -407,7 +408,7 @@ contains the runner-image package list and image-build validation command.
 | `packaging`   | Runtime        | `sessionpreplib/_version.py` (version parsing)                                                              |
 | `soundfile`   | Runtime        | `sessionpreplib/audio.py` (WAV/AIFF I/O, bundles libsndfile)                                                |
 | `scipy`       | Runtime        | `sessionpreplib` (lazy-loaded for subsonic/ultrasonic filtering, STFT/FFT spectra, resampling)              |
-| `rich`        | Optional (cli) | `sessionprep.py` (CLI rendering: tables, panels, progress)                                                  |
+| `rich`        | Optional (cli) / Dev | `sessionprep.py` (CLI rendering: tables, panels, progress; also included in `dev`)                           |
 | `PySide6`     | Optional (gui) | `sessionprepgui` (Qt widgets, main window, waveform)                                                        |
 | `sounddevice` | Optional (gui) | `sessionprepgui/detail/playback.py` (audio playback via PortAudio)                                          |
 | `dawproject`  | Optional (gui) | `sessionpreplib/daw_processors/dawproject.py` (DAWproject file format library)                              |
@@ -416,7 +417,10 @@ contains the runner-image package list and image-build validation command.
 | `pytest-cov`  | Dev            | Coverage reporting                                                                                          |
 | `ruff`        | Dev            | Static linting                                                                                              |
 | `mypy`        | Dev            | Package-wide static type checking                                                                           |
+| `pylint`      | Dev            | Legacy linter (optional)                                                                                    |
 | `nuitka`      | Dev            | Standalone executable compilation                                                                           |
+| `zstandard`   | Dev            | Nuitka compression support                                                                                  |
+| `patchelf`    | Dev (non-Win)  | Linux/macOS binary RPATH patching during Nuitka builds                                                      |
 | `pyyaml`      | Dev            | Workflow YAML validation tests                                                                              |
 
 Core runtime dependencies (`numpy`, `packaging`, `soundfile`, `scipy`) are declared in
@@ -493,6 +497,7 @@ sessionpreplib/
         protools_ptx_offline.py  # Offline Pro Tools creation runner bridging plan, media stager, and writer
         protools_ptx_plan.py     # Declarative ProToolsCreationPlan builder (tracks, routing, colors, signal flow)
         protools_ptx_preview.py  # Offline .ptxt template folder/topology inspection & Signal Flow preview engine
+        ptsl_connection.py / ptsl_helpers.py  # Live PTSL client/helpers used by the optional Pro Tools Utils window
         dawproject.py            # DawProjectDawProcessor — self-contained .dawproject archive export & staging
         dawproject_vst3.py       # Pure-Python VST3 .vstpreset codec, donor selection & Slot 1 Trim XML helper
         dawproject_signal_flow.py # DAWproject XML->MixerSession adapter, audit, preview, bus patching & pruning
@@ -631,11 +636,11 @@ the overlay spans the full frequency range.
 
 Universal output of every detector. Serves three audiences:
 
-- **Machine readers** (processors, JSON export) read `data`.
-- **Human readers** (CLI, GUI, text report) read `summary`, `detail_lines`,
+- Machine readers (processors, JSON export) read `data`.
+- Human readers (CLI, GUI, text report) read `summary`, `detail_lines`,
   `hint`.
-- **Categorization logic** (diagnostic summary) reads `severity`.
-- **GUI waveform** reads `issues` for visual overlays.
+- Categorization logic (diagnostic summary) reads `severity`.
+- GUI waveform reads `issues` for visual overlays.
 
 ```python
 @dataclass
@@ -909,7 +914,7 @@ class SessionJob:
 
 Contains audio I/O, cached DSP helpers, and stateless DSP functions.
 
-**Cached helpers** (store results on `TrackContext._cache`):
+Cached helpers (store results on `TrackContext._cache`):
 
 - `get_peak(track) -> float` — peak linear amplitude
 - `get_peak_db(track) -> float`
@@ -922,7 +927,7 @@ Contains audio I/O, cached DSP helpers, and stateless DSP functions.
 - `get_stereo_channels_subsampled(track)` and `get_stereo_channels_dc_removed(track)` return sampled L/R arrays and their stride for approximate analysis.
 - `get_stereo_rms(track)` returns the two sampled linear RMS readings followed by their dB values. Each stereo helper returns `None` for inapplicable input.
 
-**Stateless DSP functions:**
+Stateless DSP functions:
 
 - `detect_clipping_ranges(data, threshold_count, max_ranges, *, subtype=None)` returns a count and inclusive `(start, end, channel)` ranges. Pass the encoding of the measured signal to recognize the positive 8-bit PCM rail.
 - `subsonic_stft_analysis` returns a whole-record AC band ratio in dB and optional local Hann-window readings for one channel. The global DFT uses the original sample count. For long, narrow-band transforms on awkward lengths, block transforms accumulate complex values on that same frequency grid. The detector requests local readings only for flagged channels.
@@ -931,12 +936,12 @@ Contains audio I/O, cached DSP helpers, and stateless DSP functions.
 - `db_to_linear(db) -> float`
 - `format_duration(samples, samplerate) -> str`
 
-**File discovery:**
+File discovery:
 
 - `discover_track(filepath) -> TrackContext` — reads audio file metadata (channels, samplerate, bitdepth, duration) without loading audio data. Sets `filename = os.path.basename(filepath)` — callers override with relative paths when recursive scanning is active.
 - `discover_audio_files(root_dir, recursive=False, skip_folders=None) -> list[str]` — returns a sorted list of audio file paths relative to *root_dir*. When `recursive=False`, returns bare filenames (flat `os.listdir`). When `True`, walks subdirectories via `os.walk(followlinks=False)` and returns forward-slash–separated relative paths (e.g. `"drums/01_Kick.wav"`). Directories whose name appears in `skip_folders` are pruned (e.g. `{"sp_01_tracklayout", "sp_02_prepared", "sp_peaks"}`). Results sorted by `protools_sort_key`.
 
-**File I/O:**
+File I/O:
 
 - `load_track(filepath) -> TrackContext` — reads WAV via soundfile, returns populated TrackContext. Sets `filename = os.path.basename(filepath)` — callers override with relative paths when recursive scanning is active.
 - `write_track(track, output_path) -> None` — writes audio_data preserving original subtype
@@ -988,101 +993,101 @@ cycles.
 
 #### 6.3.1 SilenceDetector (`silence.py`)
 
-- **ID:** `silence` | **Depends on:** (none)
-- **Data:** `{"is_silent": bool, "topology_action": "drop"}`
-- **Issues:** Whole-file `IssueLocation` (all channels) when track is silent
-- **Severity:** `ATTENTION` if silent, `CLEAN` otherwise
-- **Clean message:** `"No silent files detected"`
+- ID: `silence` | Depends on: (none)
+- Data: `{"is_silent": bool, "topology_action": "drop"}`
+- Issues: Whole-file `IssueLocation` (all channels) when track is silent
+- Severity: `ATTENTION` if silent, `CLEAN` otherwise
+- Clean message: `"No silent files detected"`
 
 #### 6.3.2 ClippingDetector (`clipping.py`)
 
-- **ID:** `clipping` | **Depends on:** `["silence"]`
-- **Config:** `clip_consecutive`, `clip_report_max_ranges`
-- **Data:** `{"is_clipped": bool, "runs": int, "ranges": list[tuple[int, int, int|None]]}` — each range is `(start, end, channel)`
-- **Issues:** Per-channel `IssueLocation` for each clipping range
-- **Severity:** `PROBLEM` if clipped, `CLEAN` otherwise
-- **Hint:** `"request reprint / check limiting"`
+- ID: `clipping` | Depends on: `["silence"]`
+- Config: `clip_consecutive`, `clip_report_max_ranges`
+- Data: `{"is_clipped": bool, "runs": int, "ranges": list[tuple[int, int, int|None]]}` — each range is `(start, end, channel)`
+- Issues: Per-channel `IssueLocation` for each clipping range
+- Severity: `PROBLEM` if clipped, `CLEAN` otherwise
+- Hint: `"request reprint / check limiting"`
 
 #### 6.3.3 DCOffsetDetector (`dc_offset.py`)
 
-- **ID:** `dc_offset` | **Depends on:** `["silence"]`
-- **Config:** `dc_offset_warn_db`
-- **Data:** `{"dc_db": float, "dc_warn": bool}`
-- **Issues:** Whole-file `IssueLocation` (all channels) when DC offset detected
-- **Severity:** `ATTENTION` if exceeds threshold, `CLEAN` otherwise
-- **Hint:** `"consider DC removal"`
+- ID: `dc_offset` | Depends on: `["silence"]`
+- Config: `dc_offset_warn_db`
+- Data: `{"dc_db": float, "dc_warn": bool}`
+- Issues: Whole-file `IssueLocation` (all channels) when DC offset detected
+- Severity: `ATTENTION` if exceeds threshold, `CLEAN` otherwise
+- Hint: `"consider DC removal"`
 
 #### 6.3.4 StereoCompatDetector (`stereo_compat.py`)
 
-- **ID:** `stereo_compat` | **Depends on:** `["silence"]`
-- **Config:** `corr_warn`, `mono_loss_warn_db`, `corr_windowed`, `corr_window_ms` (default 250 ms), `corr_max_regions`
-- **Data:** `{"lr_corr": float | None, "mono_loss_db": float | None, "corr_warn": bool, "mono_warn": bool, "windowed_regions": list}`
-- **Severity:** `ATTENTION` if windowed regions exceed threshold, `INFO` if whole-file only, `CLEAN` otherwise
-- **Windowed analysis:** per-window Pearson correlation + mono folddown loss, merged into regions with `IssueLocation` overlays
+- ID: `stereo_compat` | Depends on: `["silence"]`
+- Config: `corr_warn`, `mono_loss_warn_db`, `corr_windowed`, `corr_window_ms` (default 250 ms), `corr_max_regions`
+- Data: `{"lr_corr": float | None, "mono_loss_db": float | None, "corr_warn": bool, "mono_warn": bool, "windowed_regions": list}`
+- Severity: `ATTENTION` if windowed regions exceed threshold, `INFO` if whole-file only, `CLEAN` otherwise
+- Windowed analysis: per-window Pearson correlation + mono folddown loss, merged into regions with `IssueLocation` overlays
 
 #### 6.3.5 DualMonoDetector (`dual_mono.py`)
 
-- **ID:** `dual_mono` | **Depends on:** `["silence"]`
-- **Config:** `dual_mono_eps`
-- **Data:** `{"dual_mono": bool, "topology_action": "extract_channel", "topology_channel": 0}`
-- **Severity:** `INFO` if dual-mono, `CLEAN` otherwise
+- ID: `dual_mono` | Depends on: `["silence"]`
+- Config: `dual_mono_eps`
+- Data: `{"dual_mono": bool, "topology_action": "extract_channel", "topology_channel": 0}`
+- Severity: `INFO` if dual-mono, `CLEAN` otherwise
 
 #### 6.3.6 OneSidedSilenceDetector (`one_sided_silence.py`)
 
-- **ID:** `one_sided_silence` | **Depends on:** `["silence"]`
-- **Config:** `one_sided_silence_db`
-- **Data:** `{"one_sided_silence": bool, "one_sided_silence_side": str | None, "l_rms_db": float, "r_rms_db": float, "topology_action": "extract_channel", "topology_channel": int | None}`
-- **Issues:** Per-channel `IssueLocation` spanning the entire file for the silent channel
-- **Severity:** `ATTENTION` if detected, `CLEAN` otherwise
-- **Hint:** `"check stereo export / channel routing"`
+- ID: `one_sided_silence` | Depends on: `["silence"]`
+- Config: `one_sided_silence_db`
+- Data: `{"one_sided_silence": bool, "one_sided_silence_side": str | None, "l_rms_db": float, "r_rms_db": float, "topology_action": "extract_channel", "topology_channel": int | None}`
+- Issues: Per-channel `IssueLocation` spanning the entire file for the silent channel
+- Severity: `ATTENTION` if detected, `CLEAN` otherwise
+- Hint: `"check stereo export / channel routing"`
 
 #### 6.3.7 SubsonicDetector (`subsonic.py`)
 
-- **ID:** `subsonic` | **Depends on:** `["silence"]`
-- **Config:** `subsonic_hz`, `subsonic_warn_ratio_db`, `subsonic_windowed` (default `True`), `subsonic_window_ms`, `subsonic_max_regions`
-- **Data:** `{"subsonic_ratio_db": float, "subsonic_warn": bool, "per_channel": {ch: {"ratio_db", "warn"}}, "windowed_regions"?: list[dict]}`
-- **Per-channel analysis.** Subtract the stationary channel mean. Sum positive DFT-bin energy through the inclusive cutoff and divide by total AC energy. The combined reading is the highest channel ratio. Whole-record RMS below the silence gate yields no measurable ratio.
-- **Windowed analysis.** With `subsonic_windowed` enabled, local STFT windows on each flagged channel yield frequency-bounded `IssueLocation` regions with inclusive sample bounds. `subsonic_max_regions` caps the number displayed.
-  1. **Absolute subsonic power gate:** Each window's absolute subsonic energy level is checked (`window_rms_db + ratio_db`). Windows where this is below −40 dBFS are suppressed — their subsonic content is too quiet to matter regardless of the ratio. Prevents amp hum/noise in quiet gaps from producing false positives.
-  2. **Threshold relaxation:** The windowed threshold is relaxed by 6 dB below the configured threshold. Short windows have less frequency resolution, so borderline subsonic content that triggers the whole-file check may not reach the same threshold per-window.
-  3. **Active-signal fallback.** If no windows qualify on a flagged channel, mark windows within 20 dB of its loudest AC window. These locations carry an activity description with no measured local band ratio.
-  4. **Whole-file fallback.** A finding without local regions receives a whole-file location.
-- **Issues:** Per-region `IssueLocation` (with frequency bounds) in windowed mode; falls back to active-signal regions or whole-file span
-- **Severity:** `INFO` if a channel meets the threshold, `CLEAN` otherwise.
-- **Hint:** `"consider HPF ~{cutoff_hz} Hz"`
+- ID: `subsonic` | Depends on: `["silence"]`
+- Config: `subsonic_hz`, `subsonic_warn_ratio_db`, `subsonic_windowed` (default `True`), `subsonic_window_ms`, `subsonic_max_regions`
+- Data: `{"subsonic_ratio_db": float, "subsonic_warn": bool, "per_channel": {ch: {"ratio_db", "warn"}}, "windowed_regions"?: list[dict]}`
+- Per-channel analysis. Subtract the stationary channel mean. Sum positive DFT-bin energy through the inclusive cutoff and divide by total AC energy. The combined reading is the highest channel ratio. Whole-record RMS below the silence gate yields no measurable ratio.
+- Windowed analysis. With `subsonic_windowed` enabled, local STFT windows on each flagged channel yield frequency-bounded `IssueLocation` regions with inclusive sample bounds. `subsonic_max_regions` caps the number displayed.
+  1. Absolute subsonic power gate: Each window's absolute subsonic energy level is checked (`window_rms_db + ratio_db`). Windows where this is below −40 dBFS are suppressed — their subsonic content is too quiet to matter regardless of the ratio. Prevents amp hum/noise in quiet gaps from producing false positives.
+  2. Threshold relaxation: The windowed threshold is relaxed by 6 dB below the configured threshold. Short windows have less frequency resolution, so borderline subsonic content that triggers the whole-file check may not reach the same threshold per-window.
+  3. Active-signal fallback. If no windows qualify on a flagged channel, mark windows within 20 dB of its loudest AC window. These locations carry an activity description with no measured local band ratio.
+  4. Whole-file fallback. A finding without local regions receives a whole-file location.
+- Issues: Per-region `IssueLocation` (with frequency bounds) in windowed mode; falls back to active-signal regions or whole-file span
+- Severity: `INFO` if a channel meets the threshold, `CLEAN` otherwise.
+- Hint: `"consider HPF ~{cutoff_hz} Hz"`
 
 #### 6.3.8 UltrasonicDetector (`ultrasonic.py`)
 
-- **ID:** `ultrasonic` | **Depends on:** (none)
-- **Eligibility:** Sources with sample rate `>= 50 kHz` (returns `applicable=False` below 50 kHz)
-- **Data:** `{"eligible": bool, "regions": list[tuple[int, int, int]], ...}`
-- **Algorithm:** Evaluates each channel separately from `24.1 kHz` to Nyquist using 100 ms windows with 50% overlap; five consecutive windows must exceed both `-60 dBFS` RMS and `-35 dB` relative to program energy.
-- **Issues:** Frequency-bounded per-channel `IssueLocation` regions (`24.1 kHz` to Nyquist)
-- **Severity:** `INFO` if regions found, `CLEAN` otherwise
-- **Hint:** `"review ultrasonic filtering"`
+- ID: `ultrasonic` | Depends on: (none)
+- Eligibility: Sources with sample rate `>= 50 kHz` (returns `applicable=False` below 50 kHz)
+- Data: `{"eligible": bool, "regions": list[tuple[int, int, int]], ...}`
+- Algorithm: Evaluates each channel separately from `24.1 kHz` to Nyquist using 100 ms windows with 50% overlap; five consecutive windows must exceed both `-60 dBFS` RMS and `-35 dB` relative to program energy.
+- Issues: Frequency-bounded per-channel `IssueLocation` regions (`24.1 kHz` to Nyquist)
+- Severity: `INFO` if regions found, `CLEAN` otherwise
+- Hint: `"review ultrasonic filtering"`
 
 #### 6.3.9 TailExceedanceDetector (`tail_exceedance.py`)
 
-- **ID:** `tail_exceedance` | **Depends on:** `["silence"]` (no separate audio classifier; `AudioClassifierDetector` was retired in the Peak-Capped RMS rework)
-- **Config:** `window`, `stereo_mode`, `rms_anchor`, `rms_percentile`, `gate_relative_db`, `tail_min_exceed_db`, `tail_max_regions`, `tail_hop_ms`
-- **Data:** `{"tail_regions": list[dict], "tail_summary": {"regions", "total_duration_sec", "max_exceed_db", "anchor_db", "anchor_label"}, "rms_anchor_label": str}`
-- **Algorithm:** Uses `resolve_rms_anchor()` over cancellation-free `block_window_sums()` windows and peak-preserving max-pooling (`np.maximum.reduceat`) per hop with boundary-hop refinement so mid-hop bursts are never missed. `is_relevant()` checks `bimodal_normalize` `rms_anchor_active` and `processor_skip`.
-- **Issues:** Per-region `IssueLocation` (all channels) for each exceedance region
-- **Severity:** `ATTENTION` if regions found, `CLEAN` otherwise
+- ID: `tail_exceedance` | Depends on: `["silence"]` (no separate audio classifier; `AudioClassifierDetector` was retired in the Peak-Capped RMS rework)
+- Config: `window`, `stereo_mode`, `rms_anchor`, `rms_percentile`, `gate_relative_db`, `tail_min_exceed_db`, `tail_max_regions`, `tail_hop_ms`
+- Data: `{"tail_regions": list[dict], "tail_summary": {"regions", "total_duration_sec", "max_exceed_db", "anchor_db", "anchor_label"}, "rms_anchor_label": str}`
+- Algorithm: Uses `resolve_rms_anchor()` over cancellation-free `block_window_sums()` windows and peak-preserving max-pooling (`np.maximum.reduceat`) per hop with boundary-hop refinement so mid-hop bursts are never missed. `is_relevant()` checks `bimodal_normalize` `rms_anchor_active` and `processor_skip`.
+- Issues: Per-region `IssueLocation` (all channels) for each exceedance region
+- Severity: `ATTENTION` if regions found, `CLEAN` otherwise
 
 #### 6.3.10 FormatConsistencyDetector (`format_consistency.py`)
 
-- **Type:** SessionDetector | **ID:** `format_consistency`
-- **Data (per mismatch):** `{"filename", "expected_sr", "expected_bd", "actual_sr", "actual_bd", "mismatch_reasons"}`
+- Type: SessionDetector | ID: `format_consistency`
+- Data (per mismatch): `{"filename", "expected_sr", "expected_bd", "actual_sr", "actual_bd", "mismatch_reasons"}`
 - Stores dominant format consensus on `session.format_consensus` (`most_common_sr`, `most_common_bd`).
-- **Severity:** `PROBLEM` per mismatched file
+- Severity: `PROBLEM` per mismatched file
 
 #### 6.3.11 LengthConsistencyDetector (`length_consistency.py`)
 
-- **Type:** SessionDetector | **ID:** `length_consistency`
-- **Data (per mismatch):** `{"filename", "expected_samples", "expected_duration_fmt", "actual_samples", "actual_duration_fmt"}`
+- Type: SessionDetector | ID: `length_consistency`
+- Data (per mismatch): `{"filename", "expected_samples", "expected_duration_fmt", "actual_samples", "actual_duration_fmt"}`
 - Stores dominant length consensus on `session.format_consensus` (`most_common_len`, `most_common_len_fmt`).
-- **Severity:** `INFO` per mismatched file
+- Severity: `INFO` per mismatched file
 
 ### 6.4 Registration
 
@@ -1153,22 +1158,22 @@ sorting by priority.
 
 ### 7.2 process() vs apply() Split
 
-- **`process()`** — pure analysis, decides gain/classification/method. Runs in
+- `process()` — pure analysis, decides gain/classification/method. Runs in
   both dry-run and execute mode. GUI can call this to preview without modifying
   audio.
-- **`apply()`** — performs the audio transformation. Only called in execute mode.
+- `apply()` — performs the audio transformation. Only called in execute mode.
 
 ### 7.3 PeakCappedRmsProcessor (`peak_capped_rms.py` — Peak-Capped RMS)
 
-- **ID:** `bimodal_normalize` (retained for backward compatibility) | **Name:** `"Peak-Capped RMS"` | **Shorthand:** `BN` | **Priority:** `PRIORITY_NORMALIZE` (100)
-- **Shared leaf helpers (`sessionpreplib/audio.py`):** `block_window_sums()`, `resolve_rms_anchor()`, `find_governing_and_next_peak(exclusion_ms=100.0)`, `measure_true_peak_db()` (bounded-memory overlap-save `resample_poly`, `4× <= 48k`, `2× < 192k`, `1× >= 192k`), `compute_peak_capped_gain()`, `INACTIVE_NORMALIZATION_CLASSIFICATIONS`, `NOISE_FLOOR_PEAK_DB = -70.0`, `AES17_OFFSET = 10 * log10(2)`.
-- **Config:** `target_rms` (`-18.0`), `target_peak` (`-6.0`, validated `target_rms <= target_peak`), `max_gain_db` (`24.0`, `0..36`), `force_peak` (regex string).
-- **Logic:**
+- ID: `bimodal_normalize` (retained for backward compatibility) | Name: `"Peak-Capped RMS"` | Shorthand: `BN` | Priority: `PRIORITY_NORMALIZE` (100)
+- Shared leaf helpers (`sessionpreplib/audio.py`): `block_window_sums()`, `resolve_rms_anchor()`, `find_governing_and_next_peak(exclusion_ms=100.0)`, `measure_true_peak_db()` (bounded-memory overlap-save `resample_poly`, `4× <= 48k`, `2× < 192k`, `1× >= 192k`), `compute_peak_capped_gain()`, `INACTIVE_NORMALIZATION_CLASSIFICATIONS`, `NOISE_FLOOR_PEAK_DB = -70.0`, `AES17_OFFSET = 10 * log10(2)`.
+- Config: `target_rms` (`-18.0`), `target_peak` (`-6.0`, validated `target_rms <= target_peak`), `max_gain_db` (`24.0`, `0..36`), `force_peak` (regex string).
+- Logic:
   - `Silent` / `Skip` / `Noise Floor` (`peak <= -70.0 dBFS`) → `0.0 dB` bit-exact passthrough
   - `Auto` → `min(target_rms - rms_anchor, target_peak - peak, max_gain_db)` (`1e-9` tie-break to `Peak`)
   - `Peak` (override or `force_peak` match) → `min(target_peak - peak, max_gain_db)`
   - `RMS` (override) → `min(target_rms - rms_anchor, max_gain_db)` with lazy `dBTP` warnings above `-5.5 dBFS`
-- **Verification:** `RepairVerification` evidence schema version `7` (`dbfs_convention` marked `presentation_only=True`); headless DSP matrix M1–M13 in `tests/unit/test_peak_capped_rms_dsp.py` and GUI/CLI/v7→v8 migration tests in `tests/unit/test_peak_capped_rms_gui.py`.
+- Verification: `RepairVerification` evidence schema version `7` (`dbfs_convention` marked `presentation_only=True`); headless DSP matrix M1–M13 in `tests/unit/test_peak_capped_rms_dsp.py` and GUI/CLI/v7→v8 migration tests in `tests/unit/test_peak_capped_rms_gui.py`.
 
 ### 7.4 Group Levelling
 
@@ -1183,7 +1188,7 @@ The same calculation records each eligible inverse gain in
 `ProcessorResult.data["fader_offset"]`. Bypassed, failed and silent results
 are excluded from the group minimum, headroom calculation and anchor selection.
 
-**Headroom rebalancing:** Ensures no fader exceeds `ceiling - headroom`.
+Headroom rebalancing: Ensures no fader exceeds `ceiling - headroom`.
 The ceiling is set per-DAW processor via `_fader_ceiling_db` (e.g. +6 dB for
 DAWproject, +12 dB for Pro Tools). The headroom margin is configured via
 `fader_headroom_db` (default 8 dB). If the highest fader offset exceeds
@@ -1211,14 +1216,14 @@ creation and template inspection for external DAWs. Each concrete subclass
 handles one DAW format — `ProToolsDawProcessor` (`.ptx`/`.ptxt`) and
 `DawProjectDawProcessor` (`.dawproject`).
 
-**Key design decisions:**
+Key design decisions:
 
-- **One processor per DAW** — a single processor encapsulates template
+- One processor per DAW — a single processor encapsulates template
   inspection, gain staging, routing, cleanup, and file output for its DAW.
-- **One active at a time** — selected via the Phase 3 GUI toolbar dropdown.
-- **Outside the Pipeline** — the GUI orchestrates DAW operations directly;
+- One active at a time — selected via the Phase 3 GUI toolbar dropdown.
+- Outside the Pipeline — the GUI orchestrates DAW operations directly;
   `Pipeline` stays focused on audio analysis, planning, and preparation.
-- **Command model** — `DawCommand` is a plain dataclass carrying structured
+- Command model — `DawCommand` is a plain dataclass carrying structured
   parameters, and the owning `DawProcessor` dispatches execution and logs
   `DawCommandResult` entries.
 
@@ -1246,17 +1251,17 @@ class DawProcessor(ABC):
 
 ### 8.3 Lifecycle
 
-Called by the GUI, **not** by the Pipeline:
+Called by the GUI, not by the Pipeline:
 
-1. **`configure(config)`** — read `ParamSpec` values (including `enabled`)
-2. **`check_connectivity()`** — verify template/destination readiness and
+1. `configure(config)` — read `ParamSpec` values (including `enabled`)
+2. `check_connectivity()` — verify template/destination readiness and
    return `(ok, message)`.
-3. **`fetch(session)`** — read template folder hierarchy into
+3. `fetch(session)` — read template folder hierarchy into
    `session.daw_state[self.id]["folders"]` for Phase 3 track assignment.
-4. **`transfer(session)`** — create the target DAW session/archive from the
+4. `transfer(session)` — create the target DAW session/archive from the
    configured template, execute staging and cleanup steps, append results to
    `session.daw_command_log`, and record transfer output metadata.
-5. **`sync(session)`** — incremental update hook (currently returns an empty
+5. `sync(session)` — incremental update hook (currently returns an empty
    list for offline file-based session creation).
 
 ### 8.4 Execution & Undo Model
@@ -1300,13 +1305,13 @@ def default_daw_processors() -> list[DawProcessor]:
 Concrete `DawProcessor` for Avid Pro Tools mix templates (`.ptxt`/`.ptx`),
 reading templates and writing complete Pro Tools sessions directly on disk.
 
-- **ID:** `protools` (base); per-template instances via `create_instances()`
-- **Key modules:** `protools_ptx_preview.py` (offline template inspection &
+- ID: `protools` (base); per-template instances via `create_instances()`
+- Key modules: `protools_ptx_preview.py` (offline template inspection &
   Signal Flow preview), `protools_ptx_plan.py` (declarative creation plan),
   `protools_ptx_media.py` (BWF/UMID WAV staging, streaming copy/SRC, rollback),
   `protools_ptx_offline.py` (offline creation runner), `protools_ptx.py`
   (routing, cleanup, gain/group/VCA helpers), and `sessionpreplib/ptx/`.
-- **Lifecycle:**
+- Lifecycle:
   - `check_connectivity()`: Validates local template path and destination
     readiness offline.
   - `fetch(session)`: Reads the `.ptxt` template's folder tree and routing
@@ -1325,17 +1330,17 @@ reading templates and writing complete Pro Tools sessions directly on disk.
 File-based `DawProcessor` that generates self-contained `.dawproject` ZIP
 archives from an existing mix template.
 
-- **ID:** `dawproject` (base); `dawproject_0`, `dawproject_1`, … (per-template instances)
-- **Config:** `dawproject_templates` (list of `{name, template_path, fader_ceiling_db}`),
+- ID: `dawproject` (base); `dawproject_0`, `dawproject_1`, … (per-template instances)
+- Config: `dawproject_templates` (list of `{name, template_path, fader_ceiling_db}`),
   `dawproject_gain_mode` (default `trim_and_fader`), `dawproject_insert_track_trim`,
   `dawproject_trim_plugin` (`auto`, `trackcontrol`, `protility`),
   `dawproject_apply_trim_gain` (default `true`), `dawproject_stage_bus_faders`,
   `dawproject_pan_law_db`, `dawproject_remove_unused_buses`, and `dawproject_strip_*`.
-- **Key modules:** `dawproject.py`, `dawproject_vst3.py` (VST3 `.vstpreset`
+- Key modules: `dawproject.py`, `dawproject_vst3.py` (VST3 `.vstpreset`
   codec and Slot 1 Trim XML helper), and `dawproject_signal_flow.py`
   (template audit, XML→`MixerSession` adapter, Signal Flow preview, bus patching,
   and empty folder/bus pruning).
-- **Lifecycle:**
+- Lifecycle:
   - `check_connectivity()`: Validates the template archive and runs the offline
     template audit (XML integrity, Master channel, sample-rate checks, external
     references, VST3 trim donors, host caveats).
@@ -1348,7 +1353,7 @@ archives from an existing mix template.
     non-destructive nested Strip Silence subclips with micro-fades, and empty
     folder/bus pruning.
 
-**Config refresh:** Both transfer and Prepare paths in the GUI refresh
+Config refresh: Both transfer and Prepare paths in the GUI refresh
 `session.config` from the live session config widgets before starting the
 worker so post-analysis edits take effect immediately.
 
@@ -1396,13 +1401,13 @@ class Pipeline:
 enabling the GUI to offer processed files for DAW transfer without overwriting
 originals.
 
-**Behaviour:**
+Behaviour:
 
 1. Remove stale *audio* files from `output_dir` recursively (via
    `os.walk`), preserving non-audio artefacts (e.g. `.dawproject` files
    written by DAW transfer). Empty subdirectories are pruned afterwards.
 2. For each OK track, determine applicable processors: all enabled processors
-   whose ID is **not** in `track.processor_skip`.
+   whose ID is not in `track.processor_skip`.
 3. Filter to processors with a valid (non-error) `ProcessorResult`.
 4. Deep-copy `audio_data`, chain `apply()` calls in priority order.
 5. Write the processed audio to `output_dir/filename` (preserving original
@@ -1413,7 +1418,7 @@ originals.
 Tracks with no applicable processors are skipped (no file written,
 `processed_filepath` set to `None`).
 
-**Staleness:** The GUI transitions `prepare_state` from `"ready"` to `"stale"`
+Staleness: The GUI transitions `prepare_state` from `"ready"` to `"stale"`
 whenever gain, classification, RMS anchor, per-track processor selection, or
 re-analysis changes occur. The Prepare button and Use Processed toggle reflect
 the current state.
@@ -1426,34 +1431,34 @@ timings and transfer decisions via standard `logging.getLogger(__name__)`
 helper). Output goes to `sessionprep.log` and stderr when a terminal is
 attached.
 
-**Instrumented phases:**
+Instrumented phases:
 
-- **`analyze_phase1` / `analyze_phase2`:** per-detector per-track timing,
+- `analyze_phase1` / `analyze_phase2`: per-detector per-track timing,
   per-track totals, and phase totals with per-track averages.
-- **`plan`:** per-processor per-track timing, phase totals, and the fader
+- `plan`: per-processor per-track timing, phase totals, and the fader
   rebalance shift when applied.
-- **`transfer` (Pro Tools & DAWproject):** per-track media resolution, trim,
+- `transfer` (Pro Tools & DAWproject): per-track media resolution, trim,
   and fader traces (e.g. `file=... -> ..., trim=..., fader=...`).
 
 ### 9.6 Parallel Execution
 
 All three parallelizable stages use `concurrent.futures.ThreadPoolExecutor`:
 
-1. **File loading** (`load_session`): audio files are read from disk in
+1. File loading (`load_session`): audio files are read from disk in
    parallel. I/O-bound — threading gives significant speedup.
-2. **Track analysis** (`analyze_phase1` / `analyze_phase2`): per-track detector
+2. Track analysis (`analyze_phase1` / `analyze_phase2`): per-track detector
    chains run in parallel across files. Within a single track, detectors still
    run sequentially (topological order from `depends_on`). Session-level
    detectors run after all tracks complete (barrier).
-3. **Track planning** (`plan`): per-track processor chains run in parallel.
+3. Track planning (`plan`): per-track processor chains run in parallel.
    Group equalization and fader offsets run after all tracks complete.
 
-**Why threads, not processes:** Detector/processor compute is dominated by
+Why threads, not processes: Detector/processor compute is dominated by
 numpy FFT/RMS operations which release the GIL, giving real parallelism
 without the serialization overhead of multiprocessing (audio data arrays are
 large).
 
-**Thread safety:**
+Thread safety:
 - `EventBus` is protected by `threading.Lock` (safe to emit from pool threads).
 - Detector/processor instances are shared across threads but are read-only
   after `configure()` — `analyze()`/`process()` methods only read `self` and
@@ -1461,7 +1466,7 @@ large).
 - Progress counter in `AnalyzeWorker` uses `threading.Lock` for atomic
   increment + emit.
 
-**Worker count:** `max_workers` defaults to `min(os.cpu_count(), 8)`, capped
+Worker count: `max_workers` defaults to `min(os.cpu_count(), 8)`, capped
 at the number of tracks.
 
 `plan()` calls `apply_group_gains()` for group minima, inverse gains,
@@ -1688,7 +1693,7 @@ Serialized outputs carry an explicit version field:
 
 ### 15.1 Principles
 
-- **Partial results are always better than a crash.**
+- Partial results are always better than a crash.
 - Errors are isolated per-track, per-detector, and per-processor.
 - Configuration errors abort early (before any work starts).
 
@@ -1696,11 +1701,11 @@ Serialized outputs carry an explicit version field:
 
 | Failure                                | Policy                                                                                 |
 |----------------------------------------|----------------------------------------------------------------------------------------|
-| One detector throws on one track       | Store `DetectorResult` with `Severity.PROBLEM`, `error` field set; **continue**        |
-| One track file cannot be read          | Mark `TrackContext.status = "Error: ..."`, skip all detectors/processors; **continue** |
-| An audio processor throws on one track | Store `ProcessorResult` with `error` field set; skip audio write; **continue**         |
-| Config validation fails at startup     | **Abort** with descriptive error                                                       |
-| Cyclic detector dependency             | **Abort** at pipeline construction                                                     |
+| One detector throws on one track       | Store `DetectorResult` with `Severity.PROBLEM`, `error` field set; continue        |
+| One track file cannot be read          | Mark `TrackContext.status = "Error: ..."`, skip all detectors/processors; continue |
+| An audio processor throws on one track | Store `ProcessorResult` with `error` field set; skip audio write; continue         |
+| Config validation fails at startup     | Abort with descriptive error                                                       |
+| Cyclic detector dependency             | Abort at pipeline construction                                                     |
 
 ### 15.3 Implementation
 
@@ -1721,13 +1726,13 @@ Called at pipeline construction:
 
 ### 16.2 Config Validation
 
-Validation is **ParamSpec-driven**: each detector and processor declares
+Validation is ParamSpec-driven: each detector and processor declares
 its own parameters via `config_params() -> list[ParamSpec]`. Shared
 analysis, repair, and presentation parameters live in `ANALYSIS_PARAMS`,
 `REPAIR_PARAMS`, and `PRESENTATION_PARAMS` in `config.py`. See
 [Section 4.4](#44-paramspec) for the `ParamSpec` dataclass.
 
-**Validation entry points:**
+Validation entry points:
 
 | Function                                 | Input                        | Output                   | Use case                                                  |
 |------------------------------------------|------------------------------|--------------------------|-----------------------------------------------------------|
@@ -1736,13 +1741,13 @@ analysis, repair, and presentation parameters live in `ANALYSIS_PARAMS`,
 | `validate_structured_config(structured)` | structured dict              | `list[ConfigFieldError]` | Validate the GUI config file section by section           |
 | `validate_config(config)`                | flat dict                    | raises `ConfigError`     | Backward-compatible wrapper (CLI)                         |
 
-**Checks performed per field (in order):**
+Checks performed per field (in order):
 
-1. **Null check** — rejects `None` unless `nullable` is set
-2. **Type check** — validates Python type (with `bool ⊄ int` enforcement)
-3. **Enum check** — validates value against `choices` list
-4. **Range check** — validates numeric bounds (inclusive/exclusive)
-5. **List item check** — validates element types in list fields
+1. Null check — rejects `None` unless `nullable` is set
+2. Type check — validates Python type (with `bool ⊄ int` enforcement)
+3. Enum check — validates value against `choices` list
+4. Range check — validates numeric bounds (inclusive/exclusive)
+5. List item check — validates element types in list fields
 
 Errors from `validate_structured_config` prefix the key with the section
 path (e.g. `detectors.clipping.clip_consecutive`) for UI disambiguation.
@@ -1751,16 +1756,16 @@ path (e.g. `detectors.clipping.clip_consecutive`) for UI disambiguation.
 
 ## 17. CLI App (`sessionprep.py`)
 
-A thin shell (~680 lines) that delegates all analysis and processing to `sessionpreplib`:
+A thin shell (~680 lines) that delegates all analysis and processing to `sessionpreplib` (see [CLI.md](CLI.md) for user-facing flags and examples):
 
-1. **argparse & lazy runtime loading** — parses CLI arguments first and defers importing Rich and `sessionpreplib` runtime modules until needed so `--help` and `--version` exit quickly without loading DSP dependencies.
-2. **Config conversion** — merges parsed arguments with `default_config()` and validates fields.
-3. **Pipeline construction** — `default_detectors()` + `default_processors()`.
-4. **Rich rendering** — progress bars, panels, diagnostic summary, and fader table.
-5. **Report/JSON writing** — `generate_report()` and `save_json()` (schema `3.0`).
-6. **Backup handling** — backs up originals with receipt verification when `--overwrite` is used.
+1. argparse & lazy runtime loading — parses CLI arguments first and defers importing Rich and `sessionpreplib` runtime modules until needed so `--help` and `--version` exit quickly without loading DSP dependencies.
+2. Config conversion — merges parsed arguments with `default_config()` and validates fields.
+3. Pipeline construction — `default_detectors()` + `default_processors()`.
+4. Rich rendering — progress bars, panels, diagnostic summary, and fader table.
+5. Report/JSON writing — `generate_report()` and `save_json()` (schema `3.0`).
+6. Backup handling — backs up originals with receipt verification when `--overwrite` is used.
 
-The CLI contains **zero** analysis, detection, processing, or DSP logic.
+The CLI contains zero analysis, detection, processing, or DSP logic.
 
 ---
 
@@ -1852,7 +1857,7 @@ high. The report title uses the `x-large` CSS keyword and processor sections
 and "Detector findings" share `REPORT_SECTION_HEADING` (`medium`, semibold);
 Qt ignores `em` sizes, and keyword-sized text is excluded from the finding body
 font, which starts at the first processor body (`report-processors`).
-`Processor.render_html()` accepts `compact=True` and `narrow=True`;
+`AudioProcessor.render_html()` accepts `compact=True` and `narrow=True`;
 `prepare_track_report()` caches `header`, `header_compact` and `header_narrow`.
 Overrides written without a keyword keep working: a missing `narrow` falls back
 to the compact fragment, a missing `compact` to the wide one.
@@ -1985,7 +1990,7 @@ separator.
 | `prefs/help_controller.py` | `SettingsHelpController` owning `? Help` toggle, per-row `?` triggers, `F1`, 3-step `Esc` cascade, focus-follow, `< 900 px` responsive switching, and live `Filter settings…` across rows, cards, and navigation trees. |
 | `prefs/signal_chain_preview.py` | Read-only `SignalChainPreviewWidget` showing live Pro Tools and DAWproject gain-staging signal paths inside their Gain Staging cards. |
 | `prefs/param_form.py`     | Generic widget factory — `ParamSpec` protocol, `PathPickerMode`, `PathPicker`, `_RowHelpButton`, `_build_widget`, `_build_param_row`, grouped `_build_param_page`, `_set_widget_value`, `_read_widget`, concise tooltip/subtext builders, `sanitize_output_folder`. |
-| `prefs/preset_panel.py`   | **Portable** `NamedPresetPanel` — reusable CRUD widget for named presets with add/duplicate/rename/delete signals. |
+| `prefs/preset_panel.py`   | Portable `NamedPresetPanel` — reusable CRUD widget for named presets with add/duplicate/rename/delete signals. |
 | `prefs/config_pages.py`   | SessionPrep-specific builders: `GroupsTableWidget`, `DawProjectTemplatesWidget`, `build_config_pages`, `load_config_widgets`, `read_config_widgets`, `install_dawproject_trim_wiring`. |
 | `prefs/protools_prefs.py` | `ProToolsTemplatesWidget`, live Signal Chain Preview wiring, and `install_protools_trim_plugin_wiring` (AAX cache gating + inline recovery banner). |
 | `prefs/page_general.py`   | `GeneralPage` — app-level settings (`_APP_PARAMS` list drives `_build_param_page`; `widget_hint="path_picker_folder"` on `default_project_dir` auto-generates a `PathPicker`).                                                                                                                                                                                                                |
@@ -2013,14 +2018,14 @@ No circular imports. `settings`, `theme`, `helpers`, `widgets`, `state`, and `sh
 
 ### 18.4 Key Design Decisions
 
-- **BatchEditTableWidget** (`widgets.py`) is a generic `QTableWidget` subclass
+- BatchEditTableWidget (`widgets.py`) is a generic `QTableWidget` subclass
   that preserves multi-row selection when a persistent-editor cell widget (e.g.
   a `QComboBox`) receives focus.  The core mechanism is a `selectionCommand()`
   override that returns `NoUpdate` when Qt's internal
   `checkPersistentEditorFocus()` would otherwise `ClearAndSelect`.  This
   replicates the behaviour found in Pro Tools, where Shift-selecting multiple
   tracks and Alt-clicking a control (send, insert, etc.) applies the change to
-  all selected tracks.  The modifier key combination is **Alt+Shift**.
+  all selected tracks.  The modifier key combination is Alt+Shift.
   `BatchComboBox` detects this modifier on `mousePressEvent` and sets a
   `batch_mode` flag that the changed-slot inspects.  Combo signals should use
   `textActivated` (not `currentTextChanged`) so that re-selecting the same
@@ -2031,11 +2036,11 @@ No circular imports. `settings`, `theme`, `helpers`, `widgets`, `state`, and `sh
   used for individual repair edits. An RMS anchor edit also refreshes original
   classification and its dependent findings. Older worker results are discarded
   when a newer choice exists or the user opens another project.
-- **PlaybackController** encapsulates all `sounddevice` state with a
+- PlaybackController encapsulates all `sounddevice` state with a
   signal-based API (`cursor_updated`, `playback_finished`, `error`).
   `mainwindow.py` has zero direct `sd` usage.
-- **WaveformWidget** supports two display modes: **waveform** (default) and
-  **spectrogram**. Issue overlays from `IssueLocation` objects are rendered in
+- WaveformWidget supports two display modes: waveform (default) and
+  spectrogram. Issue overlays from `IssueLocation` objects are rendered in
   both modes. Per-channel regions are drawn in the corresponding channel lane;
   whole-file issues span all channels. Issues with `freq_min_hz`/`freq_max_hz`
   render as frequency-bounded rectangles in spectrogram mode (mapped via mel
@@ -2044,7 +2049,7 @@ No circular imports. `settings`, `theme`, `helpers`, `widgets`, `state`, and `sh
   are filtered by `_enabled_overlays` — only detectors checked in the Detector
   Overlays dropdown are painted/hoverable.
   Additional features:
-  - **Persistent preview header (`_ViewControlRow`)** — in all phases, view
+  - Persistent preview header (`_ViewControlRow`) — in all phases, view
     controls sit in the persistent preview header row after the disclosure
     (with `"»"` overflow when narrow), alongside Fit, Zoom In/Out, Scale
     Up/Down, and Detach/Re-attach icon buttons:
@@ -2061,56 +2066,56 @@ No circular imports. `settings`, `theme`, `helpers`, `widgets`, `state`, and `sh
       detector that produced issues for the current track (unchecked by default;
       detectors suppressed by `is_relevant()` are excluded; label shows the
       active count such as `"Detector Overlays (2)"`).
-  - **Spectrogram mode** — mel spectrogram (256 mel bins) computed via
+  - Spectrogram mode — mel spectrogram (256 mel bins) computed via
     `sessionpreplib.spectrum` in a background thread (`WaveformLoadWorker`).
     Configurable FFT size, window type, dB floor/ceiling, and colormap.
     Colormap registry (`SPECTROGRAM_COLORMAPS`): magma, viridis, grayscale
     (256-entry RGBA LUTs). Frequency axis with mel-spaced ticks at 50, 100,
     200, 500, 1k, 2k, 5k, 10k, 20k Hz. Cached `QImage` keyed by view
     params for efficient repainting.
-  - **Horizontal time scale** — time axis at the bottom of the waveform area.
-  - **dB measurement scale** (waveform mode) — left/right margins (30 px)
+  - Horizontal time scale — time axis at the bottom of the waveform area.
+  - dB measurement scale (waveform mode) — left/right margins (30 px)
     with dBFS tick labels (0, −3, −6, −12, −18, −24, −36, −48, −60), tick
     marks, and faint connector lines spanning the waveform area. Adaptive
     spacing (min 18 px between ticks, lane-edge padding to prevent
     cross-channel overlap). Scale adjusts dynamically with vertical resize
     and `_vscale`.
-  - **Peak marker ("P")** — dark violet solid vertical line at the sample
+  - Peak marker ("P") — dark violet solid vertical line at the sample
     with the highest absolute amplitude across all channels. A small
     horizontal crosshair is drawn at the peak amplitude on the owning
     channel only. Hovering shows "Peak: X.X dBFS" tooltip. Controlled
     by the "Peak / RMS Max" toggle (default: off).
-  - **Max RMS marker ("R")** — dark teal-blue solid vertical line at the
+  - Max RMS marker ("R") — dark teal-blue solid vertical line at the
     centre of the loudest momentary RMS window (combined across channels).
     Horizontal crosshair on the positive side of each channel lane.
     Hovering shows "Max RMS: X.X dBFS" tooltip. Controlled by the same
     "Peak / RMS Max" toggle.
-  - **RMS L/R overlay** — per-channel RMS envelope curve (yellow), toggled
+  - RMS L/R overlay — per-channel RMS envelope curve (yellow), toggled
     via the "RMS L/R" toolbar button.
-  - **RMS AVG overlay** — combined (average) RMS envelope curve (orange),
+  - RMS AVG overlay — combined (average) RMS envelope curve (orange),
     toggled via the "RMS AVG" toolbar button.
-  - **Mouse guide** — a thin grey dashed crosshair follows the mouse cursor.
+  - Mouse guide — a thin grey dashed crosshair follows the mouse cursor.
     In waveform mode, the corresponding dBFS value is shown at the scale
     margins. In spectrogram mode, the corresponding frequency (Hz) is shown.
     The guide disappears when the mouse leaves the widget.
-  - **Mouse navigation** — Ctrl+wheel for horizontal zoom, Ctrl+Shift+wheel
+  - Mouse navigation — Ctrl+wheel for horizontal zoom, Ctrl+Shift+wheel
     for vertical zoom (amplitude in waveform, frequency range in spectrogram),
     Shift+Alt+wheel for frequency panning (spectrogram only), Shift+wheel
     for horizontal scroll.
-- **`detail/report.py`** contains pure HTML-building functions (no widget references),
+- `detail/report.py` contains pure HTML-building functions (no widget references),
   making them independently testable.
-- **`prefs/` subpackage** implements a layered, portable preferences framework:
-  - **Portable layer** (`param_form.py`, `preset_panel.py`) has zero
+- `prefs/` subpackage implements a layered, portable preferences framework:
+  - Portable layer (`param_form.py`, `preset_panel.py`) has zero
     sessionpreplib dependency and can be copied to any PySide6 project.
-  - **App-specific layer** (`config_pages.py`, `page_*.py`, `dialog.py`)
+  - App-specific layer (`config_pages.py`, `page_*.py`, `dialog.py`)
     contains SessionPrep-specific builders, page classes, and the
     orchestrator dialog.
-  - **Widget factory** (`_build_widget`) resolves widgets in priority order:
+  - Widget factory (`_build_widget`) resolves widgets in priority order:
     (1) `widget_hint` override → `PathPicker` or future custom widgets,
     (2) `choices` → `QComboBox`, (3) `type` → spinbox/checkbox/line-edit.
     Adding a new custom widget type requires only a new branch in
     `_build_widget` and a `widget_hint=` on the relevant `ParamSpec`.
-  - **`PathPicker`** is a self-contained folder/file picker widget (label +
+  - `PathPicker` is a self-contained folder/file picker widget (label +
     `QLineEdit` + Browse + reset button + optional recursive checkbox).
     Activated by `widget_hint="path_picker_folder"` / `"path_picker_file"` /
     `"path_picker_save"`.
@@ -2119,65 +2124,65 @@ No circular imports. `settings`, `theme`, `helpers`, `widgets`, `state`, and `sh
     paired actions. The shared theme matches their painted height to dropdowns
     and text fields at the current font size. Numeric fields retain Qt steppers.
     DAWproject template rows size to these editors' preferred heights.
-  - **Field Reset** paints 16 px artwork within a target of at least 32 × 32 px.
+  - Field Reset paints 16 px artwork within a target of at least 32 × 32 px.
     Its face follows the painted height of the companion field or Browse
     button. A checkbox row centers a 24 px face on the indicator.
-  - **Page interface** — every page class (`GeneralPage`, `ColorsPage`,
+  - Page interface — every page class (`GeneralPage`, `ColorsPage`,
     `GroupsPage`) implements `load(config)`, `commit(config)`, and
     `validate() → str | None`. All read/write goes through `_set_widget_value`
     / `_read_widget`, which dispatch uniformly across all widget types
     including `PathPicker`.
-  - **`PreferencesDialog`** orchestrates the two-tab layout:
-    - **Global** tab — General, Colors, Groups pages in a tree + stacked widget.
-    - **Config Presets** tab — `NamedPresetPanel` CRUD + Analysis, Detectors,
+  - `PreferencesDialog` orchestrates the two-tab layout:
+    - Global tab — General, Colors, Groups pages in a tree + stacked widget.
+    - Config Presets tab — `NamedPresetPanel` CRUD + Analysis, Detectors,
       Processors, DAW Processors pages.
   - Each parameter gets a visible description subtext, a rich tooltip (key
     name, default, range), a `?` Setting Help trigger, and a `_FieldResetButton`
     with packaged SVG reset artwork (`icon("reset")`).
-- **Toolbar config preset chooser** — the analysis toolbar includes a
+- Toolbar config preset chooser — the analysis toolbar includes a
   "Config:" combo that shows available config presets. Switching presets
   with an active session warns the user, then resets session config and
   triggers re-analysis while preserving group assignments.
-- **Session Config tab** — a per-session config override editor (tree +
+- Session Config tab — a per-session config override editor (tree +
   stacked widget) that mirrors the Config Presets layout. Initialised from
   the active global config preset on first analysis. Edits take effect
   immediately via `WorkspaceState.flat_config()` without needing to save. A
   "Revert to Preset" button restores the selected preset values.
-- **HiDPI scaling** is applied via `QT_SCALE_FACTOR` environment variable,
+- HiDPI scaling is applied via `QT_SCALE_FACTOR` environment variable,
   read directly from the JSON config file before `QApplication` is created
   (bypassing the validate-and-merge path to avoid side effects).
-- **File-based processing pipeline** — an opt-in, non-destructive workflow
+- File-based processing pipeline — an opt-in, non-destructive workflow
   for generating processed audio files. The pipeline is controlled by three
   UI elements:
-  - **Prepare button** (analysis toolbar, right-aligned) — triggers
+  - Prepare button (analysis toolbar, right-aligned) — triggers
     `PrepareWorker` → `Pipeline.prepare()`. Text reflects staleness state:
     "Prepare" (never run), "Prepare ✓" (ready), "Prepare (!)" (stale).
     Enabled after analysis completes.
-  - **Processing column** (analysis table, column 7) — per-track multiselect
+  - Processing column (analysis table, column 7) — per-track multiselect
     `BatchToolButton` with a checkable `QMenu` listing enabled
     `AudioProcessor` instances (supporting `Alt+Shift` batch toggling across
     selected rows). Label shows "Default" (current selection matches each
     processor's configured `default` value), "None" (all skipped), or
     shorthands (e.g. `BN`) for non-default partial selections. Active
-    corrections give the button the label "Repairs". The **Track repairs…**
+    corrections give the button the label "Repairs". The Track repairs…
     action is also available with normalization disabled. Toggling a processor
     adds/removes its ID from `track.processor_skip` and marks the Prepare
     state as stale. Editable only in the analysis phase.
-  - **Use Processed toggle** (setup toolbar) — `QCheckBox("Use Processed")`
+  - Use Processed toggle (setup toolbar) — `QCheckBox("Use Processed")`
     that sets `session.config["_use_processed"]`. Label appends `"(!)"` when
     checked while `prepare_state == "stale"`. Enabled only when `prepare_state`
     is `"ready"` or `"stale"`. Both DAW adapters verify the selected file
     revision. Processed transfer requires a current Prepare and uses the fader
     offset recorded with the output; original transfer uses the routed source
     with pre-insert gain staging.
-  - **Staleness triggers** — changing gain, classification, RMS anchor,
+  - Staleness triggers — changing gain, classification, RMS anchor,
     per-track processor or repair selection, or re-analyzing transitions
     `prepare_state` from `"ready"` to `"stale"`, updating both the Prepare
     button and Use Processed toggle labels. Prepare takes a snapshot of its
     inputs. An edit during writing makes that output stale until the next Prepare.
-  - **Output directory** — `config["app"]["phase2_output_folder"]` defaults
+  - Output directory — `config["app"]["phase2_output_folder"]` defaults
     to `sp_02_prepared`, relative to the session source directory.
-- **Recursive folder scanning** — the Phase 1 toolbar includes a "Scan
+- Recursive folder scanning — the Phase 1 toolbar includes a "Scan
   subfolders" checkbox (`QCheckBox`) that enables recursive audio file
   discovery via `discover_audio_files()`. When enabled:
   - Subdirectories are walked via `os.walk(followlinks=False)`.
@@ -2195,19 +2200,19 @@ No circular imports. `settings`, `theme`, `helpers`, `widgets`, `state`, and `sh
     saved/restored in `.spsession` files.
   - `AnalyzeWorker` and `load_session()` both accept a `recursive`
     parameter so Phase 2 analysis also discovers files in subfolders.
-- **DAW integration** — the Phase 3 (DAW Transfer) tab provides a toolbar with
+- DAW integration — the Phase 3 (DAW Transfer) tab provides a toolbar with
   Fetch, Auto-Assign, Unassign All, Use Processed, and Create actions plus a
   combo box selecting the active DAW template target. The left side shows a
-  setup table with columns: **Track Name** (inline-editable), `✓` (assigned),
+  setup table with columns: Track Name (inline-editable), `✓` (assigned),
   File, Ch, Clip Gain (or Slot 1 Trim), Fader Gain, Group, and Strip. The right
-  side shows **Routing & Folders** (drag-and-drop `_FolderDropTree`, where
+  side shows Routing & Folders (drag-and-drop `_FolderDropTree`, where
   assigned tracks display `"track_name ← filename"` when renamed) and the
-  **Signal Flow** tab (`Table` and `Graph` DAG inspector with manual per-bus
+  Signal Flow tab (`Table` and `Graph` DAG inspector with manual per-bus
   fader overrides). The "Duplicate for DAW" context menu action creates
   additional manifest entries sharing the same output file with `-[N]`
   suffixed track names. Transfer runs asynchronously via `DawTransferWorker`,
   with a progress panel that auto-hides after completion.
-- **Waveform worker cancellation & multi-track preview** — `WaveformLoadWorker`
+- Waveform worker cancellation & multi-track preview — `WaveformLoadWorker`
   and `SpectrogramRecomputeWorker` carry a `threading.Event` cancellation flag
   checked between expensive phases so switching tracks avoids stale work.
   In Phase 1, selecting multiple tracks shows an immediate peak preview across
@@ -2217,7 +2222,7 @@ No circular imports. `settings`, `theme`, `helpers`, `widgets`, `state`, and `sh
   `monitor_pan_law_db` (`-3 dB`, `0 dB`, or `-6 dB`) with a uniform `-1.0 dBFS`
   peak trim. `WaveformPanel` can also be detached into a floating window
   (`waveform/detach.py`) that follows the active phase tab across Phases 1–3.
-- **Auto-Group** — the analysis toolbar includes an "Auto-Group" button
+- Auto-Group — the analysis toolbar includes an "Auto-Group" button
   (right-aligned, next to Prepare). When clicked, it reassigns all OK tracks
   to groups based on the active group preset's keyword matching rules (using
   `matches_keywords()` from `utils.py`). Tracks are matched against each
@@ -2225,16 +2230,16 @@ No circular imports. `settings`, `theme`, `helpers`, `widgets`, `state`, and `sh
   dialog shows the track count before proceeding. After assignment, the
   analysis table, setup table, and group combos are refreshed. The fader
   table in the report is also rebuilt to reflect the new groupings.
-- **DAW readiness & error handling** — when template validation or transfer
+- DAW readiness & error handling — when template validation or transfer
   fails (for example, a missing template file or destination error), the GUI
   surfaces an inline recovery banner / dialog with the actionable error while
   keeping toolbar controls available for retry.
-- **Config refresh before transfer/prepare** — `DawTransferController._do_transfer`
+- Config refresh before transfer/prepare — `DawTransferController._do_transfer`
   and `AnalysisPrepareController.prepare` refresh `session.config` from
   `self._state.flat_config()` before starting the worker, ensuring that
   processor or DAW setting changes made in the session Config tab after
   analysis take effect immediately.
-- The GUI contains **zero** analysis, detection, processing, or DSP logic —
+- The GUI contains zero analysis, detection, processing, or DSP logic —
   all analysis runs through `sessionpreplib` via `AnalyzeWorker`.
 
 ### 18.5 Persistent Configuration (`sessionprep.config.json`)
@@ -2248,7 +2253,7 @@ preferences directory:
 | macOS   | `~/Library/Application Support/sessionprep/sessionprep.config.json`               |
 | Linux   | `$XDG_CONFIG_HOME/sessionprep/sessionprep.config.json` (defaults to `~/.config/`) |
 
-**Four-section format** — separates global settings from named presets:
+Four-section format — separates global settings from named presets:
 
 ```json
 {
@@ -2301,31 +2306,31 @@ preferences directory:
 }
 ```
 
-- **`app`** — global application settings (HiDPI scale, colormap, monitor pan law,
+- `app` — global application settings (HiDPI scale, colormap, monitor pan law,
   scroll direction, default project directory, active preset names, Phase 1/2
   output folder names, peak cache folder, Pro Tools Track Heights presets); not
   consumed by the analysis pipeline
-- **`colors`** — global color palette (name + ARGB hex pairs), referenced
+- `colors` — global color palette (name + ARGB hex pairs), referenced
   by group presets
-- **`config_presets`** — named config presets, each containing five
+- `config_presets` — named config presets, each containing five
   sub-sections: `analysis`, `detectors`, `processors`, `daw_processors`,
   `presentation`. `app.active_config_preset` selects the initial preset
   for new projects. Each open project has its own selection under Phase 2
   Config.
-- **`group_presets`** — named group presets (lists of track group dicts
+- `group_presets` — named group presets (lists of track group dicts
   with name, color, gain-linked, strip-silence opt-in, and daw-target).
   Managed via the Preferences dialog (Global → Groups) and the Phase 2 Groups tab.
 
-Session-specific values (`group`, `anchor`) are **not** stored in the config file — they are per-session and saved in session project files.
+Session-specific values (`group`, `anchor`) are not stored in the config file — they are per-session and saved in session project files.
 
-**Config presets vs. session config:**
+Config presets vs. session config:
 
 Config presets define the defaults for analysis parameters, detector
 thresholds, processor targets, and DAW processor settings. A session stores
 the selected preset name and explicit overrides keyed by field, such as
 `daw_processors.protools.protools_project_dir`. `resolve_session_config()`
 overlays those values on the current preset. The GUI renders the effective
-fields, and `_flat_config()` flattens that model for workers. An edit that
+fields, and `WorkspaceState.flat_config()` flattens that model for workers. An edit that
 equals the preset still records an override. A generated field reset in
 Phase 2 removes that override and reloads the value from the selected preset.
 It uses the same effective-change routing as a field edit. The per-field
@@ -2341,7 +2346,7 @@ list before replacing or appending items. A transfer saved while running
 reopens as Failed with an interruption message and can be retried. File
 exports check for an existing destination before starting a queued transfer.
 
-**Lifecycle:**
+Lifecycle:
 
 1. On first launch, `build_defaults()` creates the file with all built-in
    defaults from every component's `config_params()`. A "Default" config
@@ -2353,13 +2358,13 @@ exports check for an existing destination before starting a queued transfer.
 4. `resolve_config_preset(config, name)` retrieves a named preset, merged
    with defaults. `flatten_structured_config()` converts a preset into a
    flat key-value dict for the pipeline and `AnalyzeWorker`.
-5. The **Preferences dialog** provides a two-tab UI for editing all settings.
+5. The Preferences dialog provides a two-tab UI for editing all settings.
    Saving refreshes the active project's inherited fields. Effective DAW
    changes rebuild the Phase 3 processors, and display changes refresh the
    reports. Analysis changes take effect on the relevant rerun. An in-flight
    Create uses the settings selected and validated when it started.
 
-The CLI is **not** affected by this file — it continues to use its own
+The CLI is not affected by this file — it continues to use its own
 `default_config()` + command-line arguments.
 
 ### 18.6 Waveform Peak Cache
@@ -2371,11 +2376,11 @@ as binary `.peaks` files in `sp_peaks/by-source/`. A digest of the relative
 audio path, including its extension, distinguishes equal basenames while
 allowing a project folder to move. Older stem-only entries are rebuilt on demand.
 
-**Architecture:**
+Architecture:
 
 ![Waveform Peak Cache](diagrams/waveform-peak-cache.png)
 
-**File format (`SPK1`):**
+File format (`SPK1`):
 
 | Field          | Size    | Description                           |
 |----------------|---------|---------------------------------------|
@@ -2394,7 +2399,7 @@ allowing a project folder to move. Older stem-only entries are rebuilt on demand
 Four mip levels at 256, 1024, 4096, and 16384 samples/bin. A 5-minute stereo
 48 kHz file produces ~1.2 MB of peak data total.
 
-**Integration points:**
+Integration points:
 
 - `settings.py` — `peak_cache_folder` default (`"sp_peaks"`), added to
   `skip_folders` so the cache directory is not scanned as audio content.
@@ -2415,11 +2420,11 @@ Four mip levels at 256, 1024, 4096, and 16384 samples/bin. A 5-minute stereo
 - `waveform/renderer.py` — `_build_peaks()` uses vectorized `query_peaks_fast()`
   when `PeakData` is available, falling back to raw-sample downsampling otherwise.
 
-**Staleness:** Each `.peaks` file stores the source file's `mtime`. On load,
+Staleness: Each `.peaks` file stores the source file's `mtime`. On load,
 `load_peaks()` compares the stored mtime against the current source file; stale
 caches return `None` and are silently rebuilt.
 
-**Instant Preview Mode (`set_preview_mode`):**
+Instant Preview Mode (`set_preview_mode`):
 To avoid visual delay while large audio files load from disk, the UI uses an
 Instant Preview Mode. When a track (or multi-track selection in Phase 1) has a
 valid `.peaks` cache, `WaveformWidget` initializes placeholder channels and
@@ -2433,14 +2438,14 @@ waveform renders without waiting.
 
 Non-destructive Strip Silence is shared across Pro Tools and DAWproject, layered cleanly across library DSP, DAW writers, and a dedicated Phase 3 preview controller (zero Strip Silence UI in Phase 2):
 
-- **Pure DSP (`sessionpreplib/strip_silence.py`):** Computes a compact 1 ms channel-linked `StripPeakEnvelope` in bounded streaming chunks (`compute_peak_envelope`, `compute_peak_envelope_for_file`) and vectorized subclip intervals (`compute_strip_regions_from_envelope`), plus `resolve_track_strip_decision` and `default_group_strip_silence`.
-- **Pro Tools & DAWproject export (`sessionpreplib/ptx/writer.py`, `daw_processors/protools_ptx*.py`, `daw_processors/dawproject.py`):** Pro Tools offline export emits the unplaced parent whole-file clip alongside sorted non-overlapping child subclips, uniform Clip Gain, and boundary micro-fades; DAWproject export emits cross-DAW 2-level nested `<Clips><Clip>` subclips with boundary micro-fades referencing one embedded WAV per track.
-- **Phase 3 Preview & Preferences GUI (`sessionprepgui/daw/strip_bar.py`, `strip_controller.py`, `gap_mode_selector.py`, `waveform/widget.py`, `waveform/panel.py`):** `StripSilencePreviewController` manages a bounded LRU envelope cache (`OrderedDict`, max 64, keyed by `(filepath, st_mtime_ns)`), generation-guarded background workers (`_StripEnvelopeWorker`, `_Phase3AudioWorker`, `WaveformLoadWorker`), live `WaveformWidget` overlays (`set_strip_silence_overlay`), 3-way stripped-gap playback (`Play | Stop | Skip` via `next_kept_playback_sample`), and dotted `session_overrides` defaults without mutating global Preferences.
+- Pure DSP (`sessionpreplib/strip_silence.py`): Computes a compact 1 ms channel-linked `StripPeakEnvelope` in bounded streaming chunks (`compute_peak_envelope`, `compute_peak_envelope_for_file`) and vectorized subclip intervals (`compute_strip_regions_from_envelope`), plus `resolve_track_strip_decision` and `default_group_strip_silence`.
+- Pro Tools & DAWproject export (`sessionpreplib/ptx/writer.py`, `daw_processors/protools_ptx*.py`, `daw_processors/dawproject.py`): Pro Tools offline export emits the unplaced parent whole-file clip alongside sorted non-overlapping child subclips, uniform Clip Gain, and boundary micro-fades; DAWproject export emits cross-DAW 2-level nested `<Clips><Clip>` subclips with boundary micro-fades referencing one embedded WAV per track.
+- Phase 3 Preview & Preferences GUI (`sessionprepgui/daw/strip_bar.py`, `strip_controller.py`, `gap_mode_selector.py`, `waveform/widget.py`, `waveform/panel.py`): `StripSilencePreviewController` manages a bounded LRU envelope cache (`OrderedDict`, max 64, keyed by `(filepath, st_mtime_ns)`), generation-guarded background workers (`_StripEnvelopeWorker`, `_Phase3AudioWorker`, `WaveformLoadWorker`), live `WaveformWidget` overlays (`set_strip_silence_overlay`), 3-way stripped-gap playback (`Play | Stop | Skip` via `next_kept_playback_sample`), and dotted `session_overrides` defaults without mutating global Preferences.
 
 ### 18.8 Pro Tools Utils (PTSL Companion Window) & Report Actions
 
-- **Pro Tools Utils (`sessionprepgui/daw_tools/protools/`):** A standalone utility window (`Tools → Pro Tools Utils…`) that manages an isolated PTSL worker process (`worker_client.py` / `worker_process.py`) to connect to a running Pro Tools session. It hosts the **Color Picker** tab (`color_tool.py`, applying SessionPrep palette colors via CIE L\*a\*b\* perceptual matching) and the **Track Heights** tab (`track_height_tool.py`, named presets stored under `app.protools_track_height_presets`). At first show, Pro Tools Utils uses `0.82 * 2 / 3` of available width when the full monitor aspect ratio is at least 2:1, and `0.82` on standard displays; centering, resizing, and content-fitted height are preserved.
-- **Detector finding Actions (`Visualize` / `Help`):** Prepared once with each File report (`Visualize` is offered only for valid in-bounds `IssueLocation` samples/channels and nonempty labels; `Help` stays independent). `ReportBrowser.visualizeRequested` dispatches cached links, `TrackDetailController` revalidates session/track/generation/relevance before applying the detector's overlays, expanding the panel, and fitting the timeline without altering RMS/marker toggles or Help. Worker-identity guards discard stale waveform/audio callbacks, and missing/read-error previews clear loading with a status-bar retry hint.
+- Pro Tools Utils (`sessionprepgui/daw_tools/protools/`): A standalone utility window (`Tools → Pro Tools Utils…`) that manages an isolated PTSL worker process (`worker_client.py` / `worker_process.py`) to connect to a running Pro Tools session. It hosts the Color Picker tab (`color_tool.py`, applying SessionPrep palette colors via CIE L\*a\*b\* perceptual matching) and the Track Heights tab (`track_height_tool.py`, named presets stored under `app.protools_track_height_presets`). At first show, Pro Tools Utils uses `0.82 * 2 / 3` of available width when the full monitor aspect ratio is at least 2:1, and `0.82` on standard displays; centering, resizing, and content-fitted height are preserved.
+- Detector finding Actions (`Visualize` / `Help`): Prepared once with each File report (`Visualize` is offered only for valid in-bounds `IssueLocation` samples/channels and nonempty labels; `Help` stays independent). `ReportBrowser.visualizeRequested` dispatches cached links, `TrackDetailController` revalidates session/track/generation/relevance before applying the detector's overlays, expanding the panel, and fitting the timeline without altering RMS/marker toggles or Help. Worker-identity guards discard stale waveform/audio callbacks, and missing/read-error previews clear loading with a status-bar retry hint.
 
 ---
 
@@ -2489,32 +2494,32 @@ The unit test suite (`tests/unit/test_architecture_boundaries.py`) and static
 tools (`ruff`, `mypy`) enforce the following engineering invariants on every
 change:
 
-1. **Function size and parameter plumbing:** Production functions/methods in
+1. Function size and parameter plumbing: Production functions/methods in
    `sessionpreplib/`, `sessionprepgui/`, `sessionprep.py`, and
-   `sessionprep-gui.py` must stay at **≤ 80 physical lines** (target ≤ 60), and
-   internal helpers (`_*`, non-dunder) must take **≤ 9 parameters** (target ≤ 8,
+   `sessionprep-gui.py` must stay at ≤ 80 physical lines (target ≤ 60), and
+   internal helpers (`_*`, non-dunder) must take ≤ 9 parameters (target ≤ 8,
    excluding `self`/`cls`). Bundle shared helper context/options into small
    frozen dataclasses instead of threading wide parameter lists across call
    layers.
-2. **Package-wide static typing & structured payloads:** `[tool.mypy] files` in
+2. Package-wide static typing & structured payloads: `[tool.mypy] files` in
    `pyproject.toml` covers entire package roots (`sessionpreplib`,
    `sessionprepgui`, `sessionprep.py`) with zero per-file allowlists and zero
    errors. Cross-module payloads use typed dataclasses or `TypedDict` contracts
    (such as `RmsMeasurementKey`, `NormalizationData`, `ProToolsDawState`,
    `DawprojectDawState`, and `PatchSummary`) rather than ad-hoc string-keyed
    dictionaries or `getattr()` on known models.
-3. **Domain naming alignment:** Internal modules, classes, and theme tokens
+3. Domain naming alignment: Internal modules, classes, and theme tokens
    track the active domain design (`PeakCappedRmsProcessor` in
    `peak_capped_rms.py`, `FILE_COLOR_PEAK_CAPPED` / `FILE_COLOR_RMS_TARGET`),
    while backward compatibility for persisted config/session/JSON IDs (such as
    `"bimodal_normalize"`) is isolated strictly to ID constants and migration /
    deserialization boundaries.
-4. **Focused, behavior-named unit tests:** Unit test functions in
-   `tests/unit/test_*.py` must stay **≤ 120 lines**, be named after the
+4. Focused, behavior-named unit tests: Unit test functions in
+   `tests/unit/test_*.py` must stay ≤ 120 lines, be named after the
    behavior or invariant verified (never review rounds), and reserve mocks for
    true external boundaries (Pro Tools Utils PTSL IPC, audio devices, Qt modals,
    filesystem fault injection) rather than lightweight internal models.
-5. **Layering & acyclicity:** `sessionpreplib` has zero GUI/CLI imports and an
+5. Layering & acyclicity: `sessionpreplib` has zero GUI/CLI imports and an
    acyclic internal import graph; `sessionpreplib.ptx` enforces strict internal
    layering; `SessionPrepWindow` composes controllers without mixins; and
    `QThread` subclasses never shadow `QThread.finished`.

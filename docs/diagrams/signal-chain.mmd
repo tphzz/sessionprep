@@ -9,6 +9,6 @@ flowchart LR
     PRE["Step 1: Pre-Insert Gain (+g)\nPro Tools Clip Gain,\nDAWproject Slot 1 Trim / Clip Gain,\nor optional prepared WAV"]:::gain
     INS["Step 2: Insert Chain\nPlugins & hardware inserts\nsee calibrated nominal level\n(-18 RMS / -6 peak default)"]:::ins
     FDR["Step 3: Inverse Fader (-g)\nCounteracts +g to keep\nincoming file-level balance\n(+ shared headroom shift)"]:::fdr
-    BUS["Subgroup / Stem / Mix Bus\nRecursive bus staging repeats\nSteps 1-3 at insert-bearing busses"]:::bus
+    BUS["Subgroup / Stem / Mix Bus\nRecursive bus staging trims\ninsert-bearing Auxes & Mix Bus"]:::bus
 
     SRC --> PRE --> INS --> FDR --> BUS

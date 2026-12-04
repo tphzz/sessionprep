@@ -4,7 +4,8 @@ This document is the detailed reference for every detector, analysis metric,
 processing stage, GUI control, and DAW transfer option in SessionPrep.
 
 For the technical rationale, see [TECHNICAL.md](TECHNICAL.md).
-For usage and quick start, see [README.md](../README.md).
+For desktop GUI quick start, see [README.md](../README.md).
+For CLI flags, examples, and Python automation, see [CLI.md](CLI.md).
 
 ---
 
@@ -72,7 +73,7 @@ A detector earns its place if it meets at least one of these criteria:
 
 - What it means: consecutive samples reach a decoded magnitude of 0.9999 or higher on the same channel. For signed or unsigned 8-bit PCM, the positive rail is 127/128 and the negative rail is −1. Corrected audio is checked before output encoding.
 - Why it matters: clipped prints are often unrecoverable and can distort downstream processing.
-- Controls: `--clip_consecutive`, `--clip_report_max_ranges` (the report threshold is the run length: how many consecutive near-full-scale samples are required to count as clipping).
+- Controls: `--clip_consecutive` (default `3`), `--clip_report_max_ranges` (default `10`; the report threshold is the run length: how many consecutive near-full-scale samples are required to count as clipping).
 - Categorization:
   - CLEAN: `No digital clipping detected`.
   - PROBLEMS: `Digital clipping` with per-file details.
@@ -81,7 +82,7 @@ A detector earns its place if it meets at least one of these criteria:
 
 - What it means: the file has a measurable DC component above `--dc_offset_warn_db`.
 - Why it matters: DC can reduce headroom, bias compressors/saturators, and skew metering.
-- Controls: `--dc_offset_warn_db`
+- Controls: `--dc_offset_warn_db` (default `-40.0 dBFS`)
 - Categorization:
   - CLEAN: `No DC offset issues detected`.
   - ATTENTION: `DC offset` with per-file details.
@@ -92,7 +93,7 @@ A detector earns its place if it meets at least one of these criteria:
   - correlation below `--corr_warn` and/or
   - mono fold-down loss above `--mono_loss_warn_db`
 - Why it matters: low or negative correlation indicates phase differences between channels that cause level loss or cancellation in mono playback (phone speakers, mono PA systems).
-- Controls: `--corr_warn`, `--mono_loss_warn_db`, plus config/GUI settings `corr_windowed`, `corr_window_ms` (default 250 ms), `corr_max_regions`.
+- Controls: `--corr_warn` (default `-0.3`), `--mono_loss_warn_db` (default `6.0 dB`), plus config/GUI settings `corr_windowed` (default on), `corr_window_ms` (default `250 ms`), `corr_max_regions` (default `20`).
 - Windowed analysis: when enabled, per-window Pearson correlation and mono fold-down loss are computed. Contiguous windows exceeding either threshold are merged into regions with waveform overlays.
 - Whole-file readings use all frames with the channel means removed over the entire track. Changing the local window or disabling localization preserves those readings. A channel with no AC signal makes correlation unavailable. A hard-panned signal still has a measurable 3.01 dB mono loss.
 - Complete cancellation in mono is reported as `∞ dB` loss. The JSON export records `mono_fully_cancelled: true` and `mono_loss_db: null` for this case. Finite losses keep their numeric dB value.
@@ -112,7 +113,7 @@ A detector earns its place if it meets at least one of these criteria:
 
 ### 2.8 Silent files
 
-- What it means: the file is all zeros (or effectively empty).
+- What it means: the file consists strictly of exact digital zeros (`peak == 0.0`) or has zero frames. Files containing low-level dither or room noise below `-70.0 dBFS` are not flagged here; they are instead held at `0.0 dB` by Peak-Capped RMS's Noise Floor hold.
 - Why it matters: may be intentional (placeholder) but is often an export issue.
 - Track Layout: triggers a layout recommendation (`topology_action: drop`) to omit the file from the session layout outputs.
 - Categorization:
@@ -123,7 +124,7 @@ A detector earns its place if it meets at least one of these criteria:
 
 - What it means: exactly one channel's RMS is at or below the configured level after subtracting that channel's mean. Both RMS readings use the entire file.
 - Why it matters: often an export, cabling, or routing mistake; importing it as stereo can cause unexpected balance issues.
-- Controls: `--one_sided_silence_db`
+- Controls: `--one_sided_silence_db` (default `-80.0 dBFS`)
 - Track Layout: triggers a layout recommendation (`topology_action: extract_channel`) to extract the active, non-silent channel into a mono output track.
 - Categorization:
   - CLEAN: `No one-sided silent stereo files detected`.
@@ -144,7 +145,7 @@ The detector subtracts each channel's whole-file mean before Hann windowing, pad
 
 #### Per-channel analysis (multi-channel files)
 
-For multi-channel files, each channel is analyzed independently. The combined ratio is the maximum (worst) of all per-channel ratios — avoiding the masking that a mono downmix can cause when subsonic content cancels across channels. If only one channel exceeds the threshold, the issue is reported for that specific channel; if all channels exceed it, a whole-file issue is reported.
+For multi-channel files, each channel is analyzed independently. The combined ratio is the maximum (worst) of all per-channel ratios — avoiding the masking that a mono downmix can cause when subsonic content cancels across channels. If only one channel exceeds the threshold, the issue is reported for that specific channel; if all channels exceed it, per-channel windowed regions are reported when `subsonic_windowed` is enabled, and a single whole-file issue is reported when windowed localization is disabled or yields no regions.
 
 Subsonic issues carry frequency bounds (`freq_min_hz=0`, `freq_max_hz=cutoff`) for frequency-bounded overlays in spectrogram mode.
 
@@ -164,10 +165,10 @@ If no windows cross the relaxed threshold (subsonic energy is spread evenly acro
 
 ### 2.11 Tail regions exceeded anchor
 
-- What it means: contiguous regions where momentary RMS exceeds the file's anchor by more than `--tail_min_exceed_db`.
+- What it means: contiguous regions where momentary RMS exceeds the file's anchor by more than `--tail_min_exceed_db`. Only applies when percentile anchoring (`rms_anchor != "max"`) is active and the track is RMS-governed (suppressed for `Auto (Peak)`, `Peak`, `Skip`, and `Group-limited` tracks).
 - Why it matters: highlights tracks that are quiet overall but occasionally much louder and may benefit from manual clip-gain rides.
-- Controls: `--tail_min_exceed_db`, `--tail_hop_ms`, `--tail_max_regions`
-- Each marked region covers consecutive, touching measurement windows above the threshold. A gated-out interval separates passages on either side of it.
+- Controls: `--tail_min_exceed_db` (default `3.0 dB`), `--tail_hop_ms` (default `10 ms`), `--tail_max_regions` (default `20`)
+- Each marked region merges consecutive `tail_hop_ms` (default `10 ms`) max-pooled hop bins whose 400 ms sliding RMS windows exceed the anchor threshold, then refines edges to the first and last exceeding window inside the boundary hops. A gated-out interval separates passages on either side of it.
 - Categorization:
   - ATTENTION: `Tail regions exceeded anchor` with per-file details.
 
@@ -235,9 +236,9 @@ In general, `max` is sensitive to single outliers (a breath pop, drum bleed spik
 
 1. Compute momentary RMS for each 400 ms window across the file.
 2. Gate: discard windows more than `--gate_relative_db` (default 40 dB) below the loudest window.
-3. Sort the remaining active windows by RMS value.
+3. Sort the remaining active windows by window mean-square power.
 4. Pick the 95th percentile value from that sorted list.
-5. Convert to dBFS → `rms_anchor_db`.
+5. Take the square root and convert to dBFS → `rms_anchor_db`.
 
 The anchor is then used to:
 - Compute the RMS-target gain candidate: `target_rms − anchor` (then capped by `target_peak − peak` and `max_gain_db`).
@@ -285,9 +286,9 @@ Normalization applies a static gain calculated by the Peak-Capped RMS rule (defa
 
 ### Optional corrective processing
 
-DC removal uses a first-order 2 Hz high-pass. Subsonic filter uses a second-order high-pass with a 10 Hz default and a 5–40 Hz range. Selecting both applies the stronger high-pass once. Automatic low-cut selection looks for sustained infrasonic energy on individual channels after any selected DC removal, while the broader subsonic advisory can also describe intentional bass. Ultrasonic filter preserves the band through 20 kHz and attenuates frequencies from 24 kHz by at least 80 dB on eligible sources (`>= 50 kHz`), with its FIR delay compensated. All three preserve sample count and channel layout.
+DC removal uses a causal minimum-phase first-order Butterworth IIR high-pass (`6 dB/oct` at `2 Hz`). Subsonic filter uses a causal minimum-phase second-order Butterworth IIR high-pass (`12 dB/oct`, `10 Hz` default, `5–40 Hz` range). Selecting both applies the stronger high-pass once. Because these minimum-phase IIR high-passes introduce low-frequency phase shift near their corner frequency, avoid enabling them asymmetrically on only one microphone of a phase-locked multi-mic pair (such as Kick In without Kick Out). Ultrasonic filter uses a zero-phase (delay-compensated linear-phase) Kaiser-windowed FIR that preserves the band through `20 kHz` and attenuates frequencies from `24 kHz` by at least `80 dB` on eligible sources (`>= 50 kHz`), avoiding passband phase shift while introducing symmetric pre- and post-ringing at sharp transients or edit boundaries. All three preserve sample count and channel layout.
 
-Automatic low-cut selection uses three consecutive 1 s windows at 50% overlap and evaluates AC energy up to the smaller of 20 Hz and the configured subsonic frequency. The repair's local meter subtracts the frame mean before applying a Hann window. An isolated stationary tone at or inside a band edge contributes its full windowed RMS, including energy that tapering a very low tone places in the zero-frequency bin; other energy is assigned by local frequency estimates. Only confidently in-band energy qualifies an automatic repair when components overlap at the edge.
+Automatic selection gates: automatic DC removal (`repair_auto_dc`) requires three consecutive `0.5 s` windows of the same sign exceeding `dc_offset_warn_db` (default `−40 dBFS`), not merely a whole-file mean warning. Automatic low-cut selection looks for sustained infrasonic energy on individual channels after any selected DC removal (while the broader subsonic advisory can also describe intentional bass); it uses three consecutive `1 s` windows at 50% overlap evaluating AC energy up to the smaller of `20 Hz` and the configured subsonic frequency, requiring both an absolute gate (`−50 dBFS` RMS) and the relative ratio gate (`subsonic_warn_ratio_db`, default `−20 dB`). The repair's local meter subtracts the frame mean before applying a Hann window. An isolated stationary tone at or inside a band edge contributes its full windowed RMS, including energy that tapering a very low tone places in the zero-frequency bin; other energy is assigned by local frequency estimates. Only confidently in-band energy qualifies an automatic repair when components overlap at the edge.
 
 Use `Preferences → Config Presets → Processors → Corrective processing` for automatic selection defaults. Phase 2 Config can override these for one project. File and the track's Processing menu offer `Track repairs…` when a detector finds a matching issue, a track has an applied repair or saved repair setting, or an output needs recovery. Expand a finding and choose `Review repair` to open its controls. If DC removal also clears Subsonic Content, both findings point to DC removal; remaining local rumble can still offer the subsonic filter. `Use preset` releases a track override. A Stereo Compatibility finding on its own offers `Visualize` and `Help`.
 
@@ -513,15 +514,15 @@ Phase 3 creates a fresh Pro Tools `.ptx` session or self-contained `.dawproject`
   - `none`: leaves both Clip Gain and Track Faders untouched.
 - Gain Insert Plugin (`protools_trim_plugin`, default `auto`): selects the preferred Slot A gain-trim plugin inserted on busses when needed:
   - `auto` (`Auto (Template / Avid Trim)`): prefers the template's cleanest matching-format donor (`TrackControl > Trim > Protility`) and falls back to stock Avid Trim if the template has none.
-  - `trim` (`Avid Trim`), `trackcontrol` (`DMG Audio TrackControl`), `protility` (`Process.Audio Protility`): prefers a matching template donor of that plugin or inserts a clean instance directly. On Windows and macOS with a local Pro Tools AAX plugin cache, third-party choices are cross-checked in Preferences (missing plugins are disabled with `(not installed)`, while any previously saved choice is preserved with an inline recovery banner; Avid Trim is always available). On Linux or without a local cache, all choices remain selectable. Existing validated Slot A trims are patched in place and never overwritten.
+  - `trim` (`Avid Trim`, `+6 dB` mode: `-144` to `+6 dB`), `trackcontrol` (`DMG Audio TrackControl`: `-200` to `+18 dB`), `protility` (`Process.Audio Protility`: `-60` to `+24 dB`): prefers a matching template donor of that plugin or inserts a clean instance directly. On Windows and macOS with a local Pro Tools AAX plugin cache, third-party choices are cross-checked in Preferences (missing plugins are disabled with `(not installed)`, while any previously saved choice is preserved with an inline recovery banner; Avid Trim is always available). On Linux or without a local cache, all choices remain selectable. Existing validated Slot A trims are patched in place and never overwritten. If a bus needs more gain than its trim plugin supports (for example above `+6 dB` on Avid Trim), the trim clamps at the plugin ceiling while the inverse fader tracks the clamped value so balance stays intact.
 - Automatic per-folder Groups & template VCA linking (`protools_auto_group_folders`, `protools_link_template_vcas`, defaults `true`; `protools_group_type`, default `Mix/Edit`): creates or updates a Mix/Edit group for each populated folder (left deselected by default) and links each group to its matching template VCA master.
 
 ### 9.3 Signal-Flow Bus Gain Staging & Phase 3 Inspector (Pro Tools & DAWproject)
 
-- Topological offline summing (`protools_stage_bus_faders` / `dawproject_stage_bus_faders`, default `true`; `protools_pan_law_db` / `dawproject_pan_law_db`, default `-3.0`): reconstructs the template's audio routing graph, sums the time-aligned, gain-adjusted audio tracks in topological order, and computes summed Peak dBFS, active RMS dBFS, and the governing Peak-Capped RMS constraint (`Governs`: `Peak` or `RMS` on staged busses; `—` on unstaged summing folders and `Master`).
-- Recursive staging rules: pure summing folders (zero inserts) stay at `0.0 dB` unity. Intermediate insert-bearing busses receive a pre-insert Slot A (Pro Tools) or Slot 1 (DAWproject) trim (`+g`, activating an inactive trim plugin automatically while respecting bypassed inserts) paired with an inverse post-insert bus fader offset (`-g` relative to the template fader), so unequal bus depths keep the same net linear gain (or trim only with unity faders in `clip_gain_unity` / `trim_unity` mode). The terminal Mix Bus applies a single attenuate-only headroom trim while keeping its fader at `0.0 dB` (sparse arrangements below target stay at `0.0 dB` rather than being boosted); post-terminal serial Mix Busses and `Master` stay untouched.
-- Occupied-slot safety & fallbacks: if a required staged bus has Slot A / Slot 1 occupied by a non-trim or unsupported plugin, SessionPrep stops and reports the conflict rather than overwriting the insert or guessing. On Pro Tools templates or branches without trim plugins, SessionPrep stages Routing Folders and multi-input Subgroup/Stem Auxes via bus faders while leaving single-input insert Auxes, Master Faders, and `-∞ dB` parallel auxes untouched.
-- Initial linear estimate & inspector: bus levels and trims are initial linear estimates computed assuming unity gain for unsimulated active inserts, initial fader positions, and excluded post-fader sends. In Phase 3, the Signal Flow tab provides both a Table and an auto-routed Graph view with path-equation tracing, a balance-verification banner (reporting path spread, global leaf-fader convergence shifts, pre-fader send caveats, and unsimulated active insert counts), and manual per-bus fader overrides (`Reset Overrides` or per-row reset). The annotated graph is also exported under `daw_signal_flow` in JSON reports.
+- Topological offline summing (`protools_stage_bus_faders` / `dawproject_stage_bus_faders`, default `true`; `protools_pan_law_db` / `dawproject_pan_law_db`, default `-3.0`): reconstructs the template's audio routing graph, sums the time-aligned, gain-adjusted audio tracks in topological order (modeling mono and stereo tracks/busses; `>2ch` tracks use channels 1–2 only), and computes summed Peak dBFS, active RMS dBFS, and the governing Peak-Capped RMS constraint (`Governs`: `Peak` or `RMS` on staged busses; `—` on unstaged summing folders and `Master`).
+- Recursive staging rules: pure summing folders (zero inserts) stay at `0.0 dB` unity. Automatic Slot A / Slot 1 trim insertion targets intermediate insert-bearing Aux busses and the terminal Mix Bus (intermediate Routing Folders are trimmed when they already carry a supported Slot A / Slot 1 trim plugin or act as the terminal bus). Each staged intermediate bus receives a pre-insert Slot A (Pro Tools) or Slot 1 (DAWproject) trim (`+g`, activating an inactive trim plugin automatically while respecting bypassed inserts) paired with an inverse post-insert bus fader offset (`-g` relative to the template fader), keeping unequal bus depths aligned within quantization tolerance (`±0.15 dB` verified by the balance validator, with rounding residuals propagated downstream and up to 4 iterative leaf-fader convergence passes) — or trim only with unity faders in `clip_gain_unity` / `trim_unity` mode. In balance-preserving modes, the terminal Mix Bus applies an attenuate-only headroom trim (capped at its active template trim, `0.0 dB` on unity templates) while keeping its template fader untouched (`0.0 dB` on unity templates); in unity-fader modes, sparse Mix Bus sums can also be boosted. Post-terminal serial Mix Busses and `Master` stay untouched.
+- Occupied-slot safety & fallbacks: on templates that already contain usable Slot A / Slot 1 trim plugins, if a required staged bus has Slot A / Slot 1 occupied by a non-trim or unsupported plugin, SessionPrep stops and reports the conflict rather than overwriting the insert or guessing. On zero-trim templates using automatic synthetic insertion, busses with an occupied Slot A / Slot 1 are left untouched (or fall back to fader-only staging on Pro Tools). On Pro Tools templates or branches without trim plugins, SessionPrep stages Routing Folders and multi-input Subgroup/Stem Auxes via bus faders while leaving single-input insert Auxes, Master Faders, and `-∞ dB` parallel auxes untouched; note that this `fader_only` bus fallback does not cancel locally and therefore shifts relative branch balance.
+- Initial linear estimate & inspector: bus levels and trims are initial linear estimates computed assuming unity gain for unsimulated active inserts, initial fader positions, and excluded sends (both post-fader FX sends and pre-fader sends). In Phase 3, the Signal Flow tab provides both a Table and an auto-routed Graph view with path-equation tracing, a balance-verification banner (reporting path spread, global leaf-fader convergence shifts, pre-fader send caveats, and unsimulated active insert counts), and manual per-bus fader overrides (`Reset Overrides` or per-row reset). The annotated graph is also exported under `daw_signal_flow` in JSON reports.
 
 ### 9.4 Non-Destructive Strip Silence (Pro Tools & DAWproject)
 
@@ -536,5 +537,5 @@ Available for both Pro Tools (`protools_strip_*`) and DAWproject (`dawproject_st
 Configured via `dawproject_templates` (each with a name, `.dawproject` template path, and `fader_ceiling_db`, default `+6.0 dB`) and parameters `dawproject_gain_mode`, `dawproject_insert_track_trim`, `dawproject_trim_plugin`, `dawproject_apply_trim_gain`, `dawproject_stage_bus_faders`, `dawproject_pan_law_db`, `dawproject_remove_unused_buses`, and `dawproject_strip_*`:
 
 - Template audit & schema normalization: DAWproject exports always write atomically from an existing `.dawproject` template (leaving the template untouched, normalizing `<Channel>`, `<Send>`, and built-in device child sequences into DAWproject 1.0 schema order, and excluding Cubase's empty top-level `Input/Output` folder track from assignable folders). Before export, SessionPrep audits the template offline for archive/XML integrity, missing Master channels, sample-rate mismatches against assigned tracks, external asset references, missing or unusable VST3 Trim donors, Cubase/Nuendo Clip Gain import caveats, and `>2ch` multichannel tracks — surfacing `● Template ready`, non-blocking `▲ Template audit (N)` notices, or blocking `▲ Template not ready` messages in Phase 3.
-- Gain modes & VST3 Slot 1 Trim: `dawproject_gain_mode` defaults to `trim_and_fader` (Slot 1 VST3 Trim `+g` paired with inverse fader `−g`), with `trim_unity`, optional `clip_gain_and_fader` / `clip_gain_unity` (writing DAWproject clip-gain lanes for hosts such as Bitwig Studio that import them, with an audit notice on Cubase/Nuendo templates), `fader_only`, and `none`. `dawproject_trim_plugin` (`auto`, `trackcontrol`, `protility`; default `auto`) selects which supported VST3 Trim plugin (DMG Audio TrackControl or Process.Audio Protility, excluding VST2) is placed in Slot 1: `auto` uses only the template's existing donor, while an explicit choice clones from the template when present or creates a clean calibrated `.vstpreset` automatically on zero-donor templates. Calibrated `.vstpreset` gain patching (`dawproject_apply_trim_gain`) is enabled by default (`true`); uncheck it to insert unity (`0.0 dB`) trims.
+- Gain modes & VST3 Slot 1 Trim: `dawproject_gain_mode` defaults to `trim_and_fader` (Slot 1 VST3 Trim `+g` paired with inverse fader `−g`), with `trim_unity`, optional `clip_gain_and_fader` / `clip_gain_unity` (writing DAWproject clip-gain lanes for hosts such as Bitwig Studio that import them, with an audit notice on Cubase/Nuendo templates), `fader_only`, and `none`. Leaf Slot 1 Trim is capped at `−200` to `+18 dB` and Clip Gain at `−144` to `+24 dB` (even if `--max_gain_db` is higher), with the inverse fader adjusted symmetrically whenever clamped so balance stays intact. `dawproject_trim_plugin` (`auto`, `trackcontrol`, `protility`; default `auto`) selects which supported VST3 Trim plugin (DMG Audio TrackControl `−200` to `+18 dB` or Process.Audio Protility `−60` to `+24 dB`, excluding VST2) is placed in Slot 1: `auto` uses only the template's existing donor, while an explicit choice clones from the template when present or creates a clean calibrated `.vstpreset` automatically on zero-donor templates. Calibrated `.vstpreset` gain patching (`dawproject_apply_trim_gain`) is enabled by default (`true`); uncheck it to insert unity (`0.0 dB`) trims.
 - Track naming, pruning & metadata: export preserves dotted track names (stripping only known audio extensions), deduplicates created names against pre-existing template tracks, sets `metadata.xml` `<Title>` from the project name when absent, prunes empty template folder tracks (and optionally unused busses) while preserving folders with pre-existing tracks and standalone submix/master channels, and logs each action in the transfer log.
