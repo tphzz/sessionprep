@@ -84,10 +84,15 @@ python sessionprep.py <directory> [options]
 
 ```bash
 uv run pytest
+uv run pytest -m "not ptsl_live"      # offline unit + integration tests
 uv run pytest --cov=sessionpreplib    # with coverage
 uv run ruff check sessionpreplib sessionprepgui sessionprep.py sessionprep-gui.py packaging build_conf.py build_nuitka.py
 uv run mypy
 ```
+
+Test-writing notes:
+- GUI tests that own a main window or Preferences dialog should call `dispose_window` from `tests/unit/qt_helpers.py` at teardown, because closing a Qt window can leave children alive for later style changes.
+- Platform-dependent unit tests must select the platform they exercise explicitly so Windows, macOS, and Linux behaviors remain verifiable on any host.
 
 ### 1.5 Adding Dependencies
 
@@ -173,91 +178,6 @@ $env:SP_LOG_LEVEL = "DEBUG"; uv run python sessionprep-gui.py
 SessionPrep uses Nuitka for creating standalone executables.
 The build metadata is centralized in `build_conf.py`.
 
-### Manual self-hosted CI
-
-Nuitka is the only supported executable builder. The Actions page offers
-`00 Full - All Platforms`, individual Windows/Linux architecture workflows, and
-macOS with an architecture selector. Every build is manually triggered.
-All Platforms alone creates unpublished tag-release or per-branch preview drafts;
-Debug builds and individual platforms attach artifacts only to their run.
-Notarization is an optional checkbox, default off even for tags.
-The release step logs asset filenames and retries transient uploads on the
-provisional draft. It retires the previous draft after verifying the full set.
-
-See [the build workflow guide](../packaging/github/README.sessionprep.md) for the
-hardware dependency lanes, runner prerequisites, adaptive Windows installer,
-persistent macOS signing, artifact validation and conditional release credentials.
-
-`uv run python build_nuitka.py all --debug` retains native symbols and build
-reports and attaches Windows GUI console diagnostics. It does not enable Nuitka's
-compiler-internal self-check mode. `--build-version` supplies the validated common
-CI version to both targets; normal local builds retain automatic Git resolution.
-The central version helper supports arbitrary branch names using the nearest
-reachable version tag and commit identity, ignoring technical preview tags.
-
-Windows CI enables Nuitka's `--low-memory` mode for both CLI and GUI, in Debug and
-Release builds. It limits C compilation to one job and reduces peak memory use
-at the cost of longer builds; Windows x64 overrides the job count with `--jobs 4`
-(`WINDOWS_PARALLEL_JOBS` in `packaging/github/build.py`) because warm-cache builds
-are dominated by clcache lookups. Native CI builds use stable per-platform build
-and environment folders so ccache/clcache hit across runs; see
-`packaging/github/README.sessionprep.md`. Local builds can opt in with
-`uv run python build_nuitka.py all --low-memory [--jobs N]`. See
-[Nuitka's memory guidance](https://nuitka.net/user-documentation/common-issue-solutions.html#memory-issues-and-compiler-bugs).
-
-Windows ARM64 builds retain `scipy.integrate._lebedev` as embedded Python bytecode
-using Nuitka's `--noinclude-custom-mode=scipy.integrate._lebedev:bytecode` option.
-Native ARM64 MSVC can exhaust its heap compiling this module's large generated
-C file even with one compiler job. The policy lives in `build_conf.py` and applies
-to CLI and GUI, Debug and Release, including local builds. The module remains
-available; SciPy signal processing and its native extensions remain included.
-Other platforms retain their normal compilation policy.
-
-macOS helpers use uv-managed CPython 3.13 for each selected architecture,
-validating the executable before signing or dependency setup. ARM64 and Intel
-builds remain sequential and use separate virtual environments. Python setup
-uses the runner account's cache rather than a privileged installer. Preinstalled
-interpreters can be selected per architecture; see
-[macOS Python setup](../packaging/macos/README.md#ci-python-interpreters).
-
-Windows helpers honor an explicit `CI_PYTHON` and reject an invalid override.
-Otherwise they check each `python.exe` on PATH, then standard CPython 3.13
-machine/per-user installer locations (including `Python313-arm64`). Selection
-requires Python 3.13 with the matching interpreter platform before MSVC activation
-and dependency setup. For custom locations, set `CI_PYTHON` to the executable;
-restart the runner service after changing its environment. Artifact suffixes
-also follow the interpreter architecture, including x64 Python on ARM64.
-Windows cleanup runs through PowerShell even after native validation fails;
-it can use the existing Python from PATH without requiring Git Bash setup.
-
-Installer packaging supports Inno Setup 6 and 7. Prefer `ISCC_PATH` with the
-full compiler path (for example, `C:\Program Files\Inno Setup 7\ISCC.exe`).
-The legacy `ISCC` variable, PATH, and standard machine/per-user locations are
-also supported. An invalid explicit path fails immediately. Run
-`python packaging/windows/build_installer.py check` to verify the compiler
-available to the current account before building.
-
-The dev-only PyYAML dependency supports semantic workflow tests. Before any
-platform starts building, the checks job runs the non-live suite, including
-offline integration tests, and reports skips and the 15 slowest test phases.
-Reproduce it with `uv run --frozen --all-extras pytest -m "not ptsl_live" --durations=15 -rs`.
-Each platform also exercises the compiled executables after packaging and before upload.
-The manual Check fresh installs and DSP performance job tests isolated
-wheel and source installs and records timing and work counts separately.
-GUI tests that own a main window or Preferences dialog use
-`dispose_window` from `tests/unit/qt_helpers.py` at teardown. Closing a Qt
-window can leave its children alive for later application-wide style changes.
-
-`actionlint` uses `.github/actionlint.yaml`
-for existing custom runner labels; its narrow queue-property exception covers
-GitHub's newer `queue: max`, which is independently checked by workflow tests.
-Native installer fixture tests compile all three Inno variants when Inno Setup
-is available; they never install or execute their payloads. Live runner, signing,
-notarization and installation/upgrade validation require manually initiated runs.
-
-Platform-dependent unit tests must select the platform they exercise explicitly
-so Windows, macOS, and Linux behaviors stay verifiable on any host.
-
 ### 2.1 Centralized Metadata (`build_conf.py`)
 
 All build metadata—target entry points, asset paths, platform-specific names,
@@ -284,9 +204,18 @@ uv run python build_nuitka.py gui
 
 # Clean cache before building
 uv run python build_nuitka.py --clean all
+
+# Optional flags: debug symbols/reports, low-memory mode, explicit compiler jobs
+uv run python build_nuitka.py all --debug
+uv run python build_nuitka.py all --low-memory --jobs 4
 ```
 
 Output goes to `dist_nuitka/`.
+
+Platform notes:
+- `--debug` retains native symbols and build reports and attaches Windows GUI console diagnostics.
+- `--low-memory` reduces peak C compiler memory usage (defaulting to 1 job unless overridden with `--jobs N`).
+- On Windows ARM64, `build_conf.py` retains `scipy.integrate._lebedev` as embedded Python bytecode (`--noinclude-custom-mode=scipy.integrate._lebedev:bytecode`) to avoid MSVC heap exhaustion on that generated C unit while keeping SciPy signal processing and native extensions compiled normally.
 
 ### 2.3 Platform Suffixes
 
@@ -328,19 +257,13 @@ After installation, the CLI is available as `sessionprep`.
 The version number is derived from Git; do not edit a hard-coded version in
 the codebase.
 
-- In GitHub Actions source checkouts, the resolver uses the built-in
-  `GITHUB_REF_TYPE` and `GITHUB_REF_NAME` after matching the full `GITHUB_SHA`
-  against the checkout. A tag must also resolve locally to that commit.
-  This works during the first isolated package installation in a detached
-  checkout, before the build-metadata command has run. Invalid CI identity
-  fails rather than reusing stale generated or installed metadata.
 - For local source checkouts, a valid exact tag supplies the normalized
   PEP 440 version.
 - Version-named branches retain their base and append a development suffix,
   for example `0.3.5.dev0+gb2f7cf6`. Other branches use the nearest reachable
   valid version tag, commit distance and hash, or base `0.0.0` without an ancestor.
 - Source archives can use generated metadata. Compiled/frozen apps use generated
-  or installed metadata and never invoke Git, including in a CI environment.
+  or installed metadata and never invoke Git at runtime.
 
 Everything else reads from this computed source:
 
@@ -374,20 +297,11 @@ sudo dnf install gcc patchelf ccache libatomic-static portaudio
 
 - `gcc`: The C compiler.
 - `patchelf`: Required by Nuitka to modify RPATHs in standalone binaries.
-- `ccache`: Speeds up recompilation. Optional for local Nuitka builds;
-  required by the self-hosted CI helpers to retain compiler caching.
+- `ccache`: Optional compiler cache that speeds up local Nuitka rebuilds.
 - `libatomic`: Required for linking NumPy extensions statically on some architectures/compilers.
 - PortAudio runtime: Required by `sounddevice` when importing the GUI and
-  running GUI unit tests. On Ubuntu/Debian install `libportaudio2`; Python package
-  installation alone does not supply it on Linux. Provision it in each Linux
-  runner image, then rebuild/recreate the containers; no audio device is needed
-  for the build-helper library-load preflight.
-
-The Linux CI helper checks `gcc`, `ccache`, `patchelf` and `nfpm` together and
-reports all missing commands before starting Nuitka. Install nFPM separately
-using [its official guide](https://nfpm.goreleaser.com/docs/install/); the Ubuntu
-package list above does not provide it. The [workflow guide](../packaging/github/README.sessionprep.md#runner-prerequisites)
-contains the runner-image package list and image-build validation command.
+  running GUI unit tests (`libportaudio2` on Ubuntu/Debian, `portaudio` on Fedora);
+  Python package installation alone does not supply it on Linux.
 
 ### 2.7 Project Structure for Packaging
 
@@ -421,7 +335,7 @@ contains the runner-image package list and image-build validation command.
 | `nuitka`      | Dev            | Standalone executable compilation                                                                           |
 | `zstandard`   | Dev            | Nuitka compression support                                                                                  |
 | `patchelf`    | Dev (non-Win)  | Linux/macOS binary RPATH patching during Nuitka builds                                                      |
-| `pyyaml`      | Dev            | Workflow YAML validation tests                                                                              |
+| `pyyaml`      | Dev            | YAML parsing for packaging and test utilities                                                               |
 
 Core runtime dependencies (`numpy`, `packaging`, `soundfile`, `scipy`) are declared in
 `[project].dependencies`. CLI (`rich`) and GUI (`PySide6`, `sounddevice`, `dawproject`,

@@ -167,8 +167,6 @@ Download the latest release from the GitHub Releases page:
 - macOS: separate Apple Silicon (`arm64`) and Intel (`x64`) `.dmg` bundles
 - Linux: `.tar.gz`, `.deb`, and `.rpm` packages for x64 and ARM64
 
-See [packaging/github/README.sessionprep.md](packaging/github/README.sessionprep.md) for packaging and build details.
-
 ### 2. Run from source (optional)
 
 ```bash
