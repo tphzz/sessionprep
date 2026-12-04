@@ -12,6 +12,13 @@ Static preflight and gain staging only — no compression, limiting, saturation,
 | **Input audio** | `.wav`, `.aif`, `.aiff` (mono, stereo, and multichannel; optional recursive subfolder scan) |
 | **Output** | **Pro Tools (`.ptx`)** created directly offline from `.ptxt` templates without Pro Tools open · **DAWproject (`.dawproject`)** for Fender Studio Pro, Cubase, Bitwig Studio, and other compatible hosts · optional prepared WAVs and fader reports for any DAW |
 
+<p align="center">
+  <a href="https://youtu.be/iOVXXCRCYNA">
+    <img width="520" alt="SessionPrep walkthrough video on YouTube" src="https://img.youtube.com/vi/iOVXXCRCYNA/maxresdefault.jpg" />
+  </a><br>
+  <sub><a href="https://youtu.be/iOVXXCRCYNA">▶ Watch the SessionPrep walkthrough on YouTube</a></sub>
+</p>
+
 ---
 
 ## Screenshots
