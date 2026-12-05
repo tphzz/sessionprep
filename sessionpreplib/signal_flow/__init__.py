@@ -22,7 +22,9 @@ from .math import (
     compute_unconstrained_bus_gain,
     pan_gains,
     planned_normalization_gains,
+    resolve_effective_gain_mode,
     resolve_track_staging,
+    signal_flow_attenuate_only,
 )
 from .models import (
     AUDIO_TRACK_TYPES,
@@ -131,7 +133,9 @@ __all__ = [
     "protility_db_to_norm",
     "read_protility_vc2_state",
     "read_protility_vc2_xml",
+    "resolve_effective_gain_mode",
     "resolve_track_staging",
+    "signal_flow_attenuate_only",
     "select_preferred_trim_donor",
     "trace_signal_flow_path",
     "trackcontrol_db_to_norm",

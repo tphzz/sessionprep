@@ -95,6 +95,14 @@ sessionprep /path/to/tracks -x --gate_relative_db 30
 sessionprep /path/to/tracks -x --anchor "Kick"
 ```
 
+### Raw / unmixed multitracks (unity faders)
+
+```bash
+sessionprep /path/to/tracks -x --unity-faders
+```
+
+Applies full Peak-Capped RMS gain staging and linked group gains while leaving all planned faders at `0.0 dB` unity (alias: `--ignore-balance`).
+
 ### Custom report filenames
 
 ```bash
@@ -152,6 +160,7 @@ Run `sessionprep --help` for the live flag list. For detailed explanations of ev
 | `--gate_relative_db` | `40.0` | Relative gate span below the loudest RMS window in dB |
 | `--fader_headroom_db` | `8.0` | Minimum dB of headroom at top of fader range (`0` disables) |
 | `--anchor` | none | Anchor track filename kept at `0.0 dB` fader offset |
+| `--unity-faders`, `--ignore-balance` | off | Ignore incoming mix balance: apply technical Peak-Capped RMS gain (and linked groups) only and leave all faders at `0.0 dB` unity |
 | `--group` | none | Repeatable `Name:pattern1,pattern2` gain-linked group specification |
 
 Deprecated compatibility flags `--force_transient` (mapped to `--force_peak`), `--force_sustained`, and `--crest_threshold` are still accepted with deprecation warnings to stderr.

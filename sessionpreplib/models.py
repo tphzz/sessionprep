@@ -191,6 +191,7 @@ class NormalizationData(TypedDict, total=False):
     peak_warning_level: str
     fader_offset: float
     fader_rebalance_shift: float
+    balance_ignored: bool
     group_limited: bool
     group_governing_track: str | None
     group_governing_constraint: str | None
@@ -323,6 +324,7 @@ class GainStagingSummary:
     """Session-wide fader rebalance and anchor offsets for one audio processor."""
     fader_rebalance_shift: float = 0.0
     anchor_offset: float = 0.0
+    balance_preserved: bool = True
 
 
 @dataclass
@@ -354,6 +356,7 @@ class SessionContext:
     format_consensus: FormatConsensus = field(default_factory=FormatConsensus)
     gain_staging: dict[str, GainStagingSummary] = field(default_factory=dict)
     execution_receipts: ExecutionReceipts = field(default_factory=ExecutionReceipts)
+    preserve_incoming_balance: bool = True
 
 
 @dataclass

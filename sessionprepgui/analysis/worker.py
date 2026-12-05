@@ -298,12 +298,22 @@ class AnalyzeWorker(QThread):
     completed = Signal(object, object, object)     # (session, diagnostic_summary)
     error = Signal(object, str)
 
-    def __init__(self, source_dir: str, config: dict, recursive: bool = False, track_settings=None, parent=None):
+    def __init__(
+        self,
+        source_dir: str,
+        config: dict,
+        recursive: bool = False,
+        track_settings=None,
+        parent=None,
+        *,
+        preserve_incoming_balance: bool = True,
+    ):
         super().__init__(parent)
         self.source_dir = source_dir
         self.config = config
         self.recursive = recursive
         self.track_settings = track_settings or {}
+        self.preserve_incoming_balance = bool(preserve_incoming_balance)
         self.layout_files = None
         self._event_bus = EventBus()
         self._is_cancelled = False
@@ -379,6 +389,7 @@ class AnalyzeWorker(QThread):
                 recursive=self.recursive,
                 filenames=self.layout_files,
             )
+            session.preserve_incoming_balance = self.preserve_incoming_balance
             for track in session.tracks:
                 _gui_source_samples(track.audio_data)
                 for key, value in self.track_settings.get(track.filename, {}).items():
@@ -748,6 +759,7 @@ class RepairPlanWorker(QThread):
     def __init__(self, session, tracks, config, parent=None, *, refresh_anchors=(), revalidate_sources=()):
         super().__init__(parent)
         self.session = session
+        self.preserve_incoming_balance = bool(getattr(session, "preserve_incoming_balance", True))
         self.config = dict(config)
         self.refresh_anchors = frozenset(refresh_anchors)
         self.revalidate_sources = frozenset(revalidate_sources)
@@ -775,7 +787,9 @@ class RepairPlanWorker(QThread):
         try:
             from sessionpreplib.models import SessionContext
             pipeline = Pipeline(default_detectors(), default_processors(), self.config, self._events)
-            snapshot = SessionContext(self.tracks, self.config)
+            snapshot = SessionContext(
+                self.tracks, self.config, preserve_incoming_balance=self.preserve_incoming_balance,
+            )
             pipeline.plan(snapshot, preserve_selections={t.filename for t in self.tracks},
                           refresh_anchors=self.refresh_anchors, revalidate_sources=self.revalidate_sources)
         except Exception as exc:

@@ -207,6 +207,8 @@ def _add_analysis_and_output_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--anchor", type=str, default=None, help="Anchor track filename (fader stays at 0dB)")
     parser.add_argument("--fader_headroom_db", type=float, default=8.0,
                         help="Minimum dB of headroom at top of DAW fader range (default: 8.0, 0=disable)")
+    parser.add_argument("--unity-faders", "--ignore-balance", dest="unity_faders", action="store_true",
+                        help="Ignore incoming mix balance: apply technical Peak-Capped RMS gain only and leave all faders at 0.0 dB unity")
     parser.add_argument("--force_peak", type=str, default="",
                         help="Case-insensitive regex pattern to force Peak-target mode (e.g. 'kick|snare|tom')")
     parser.add_argument("--force_transient", nargs='+', default=[], action='extend',
@@ -519,6 +521,7 @@ def _load_and_analyze_cli_session(
         event_bus.subscribe("track.analyze_complete", on_done)
         try:
             session = load_session(source_dir, config, event_bus=event_bus)
+            session.preserve_incoming_balance = not bool(getattr(args, "unity_faders", False))
             if not session.tracks:
                 raise ValueError(f"No audio files found in {source_dir}")
             if args.execute:

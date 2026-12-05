@@ -6,14 +6,19 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
     QCheckBox,
+    QHBoxLayout,
     QLabel,
-    QSizePolicy,
     QToolBar,
     QVBoxLayout,
     QWidget,
 )
 
-from ..controls import bind_primary_action, content_splitter
+from ..controls import (
+    ElidingStatusLabel,
+    FaderBalanceSelector,
+    bind_primary_action,
+    content_splitter,
+)
 from ..theme import COLORS, CONTENT_INSET, tune_toolbar_checkbox
 from ..waveform import WaveformPanel
 from .input_tree import InputTree
@@ -83,13 +88,9 @@ class TopologyPage(QWidget):
         self.remove_empty_action.setToolTip("Remove output tracks that have no wired source channels")
         toolbar.addAction(self.remove_empty_action)
 
-        self.status_label = QLabel("")
+        self.status_label = ElidingStatusLabel("")
         self.status_label.setStyleSheet(f"QLabel {{ color: {COLORS['dim']}; padding: 0 8px; }}")
         toolbar.addWidget(self.status_label)
-
-        spacer = QWidget()
-        spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-        toolbar.addWidget(spacer)
 
         self.collapse_action = QAction("Collapse All", self)
         self.collapse_action.setToolTip("Collapse all output tree nodes")
@@ -98,6 +99,19 @@ class TopologyPage(QWidget):
         self.expand_action = QAction("Expand All", self)
         self.expand_action.setToolTip("Expand all output tree nodes")
         toolbar.addAction(self.expand_action)
+
+        toolbar.addSeparator()
+
+        balance_wrap = QWidget()
+        balance_lay = QHBoxLayout(balance_wrap)
+        balance_lay.setContentsMargins(6, 0, 6, 0)
+        balance_lay.setSpacing(6)
+        self.balance_label = QLabel("Faders:")
+        self.balance_label.setStyleSheet(f"QLabel {{ color: {COLORS['text']}; }}")
+        balance_lay.addWidget(self.balance_label)
+        self.balance_selector = FaderBalanceSelector(balance_wrap)
+        balance_lay.addWidget(self.balance_selector)
+        toolbar.addWidget(balance_wrap)
 
         toolbar.addSeparator()
 

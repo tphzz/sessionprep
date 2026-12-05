@@ -40,7 +40,9 @@ from ..signal_flow import (
     SignalFlowGraph,
     TrackStagingPlan,
     build_signal_flow,
+    resolve_effective_gain_mode,
     resolve_track_staging,
+    signal_flow_attenuate_only,
 )
 from ..strip_silence import (
     STRIP_ALL_SILENT_KEEP_WHOLE,
@@ -1495,44 +1497,34 @@ def preview_dawproject_signal_flow(
     st_bounds = cal_bounds.get("Stereo") or next(iter(cal_bounds.values()), None)
     lt_min, lt_max = st_bounds if st_bounds is not None else (None, None)
 
+    eff_mode = resolve_effective_gain_mode(gain_mode, preserve_balance=bool(session.preserve_incoming_balance))
     excluded: dict[str, str] = {}
     mixer, leaf_entries, leaf_gains = _inject_virtual_preview_leaves(
         mmap, topo, session, assignments, folders,
         _PreviewLeafOptions(
-            gain_mode=gain_mode, apply_trim_gain=bool(cal_bounds),
+            gain_mode=eff_mode, apply_trim_gain=bool(cal_bounds),
             fader_ceiling_db=fader_ceiling_db, leaf_trim_min_db=lt_min, leaf_trim_max_db=lt_max,
             leaf_trim_bounds=cal_bounds,
         ),
         excluded,
     )
-    limits = dawproject_host_limits(
-        fader_ceiling_db, leaf_trim_min_db=lt_min, leaf_trim_max_db=lt_max,
-    )
-    attenuate_only = gain_mode not in (GAIN_MODE_TRIM_UNITY, GAIN_MODE_CLIP_UNITY)
+    limits = dawproject_host_limits(fader_ceiling_db, leaf_trim_min_db=lt_min, leaf_trim_max_db=lt_max)
+    attenuate_only = signal_flow_attenuate_only(eff_mode, preserve_balance=bool(session.preserve_incoming_balance))
     allow_convergence = stage_bus_faders and (
-        gain_mode == GAIN_MODE_CLIP_AND_FADER
+        eff_mode == GAIN_MODE_CLIP_AND_FADER
         or (
-            apply_trim_gain
-            and insert_track_trim
+            apply_trim_gain and insert_track_trim and eff_mode == GAIN_MODE_TRIM_AND_FADER
             and has_calibrated_vst3_trim_donor(mmap.donors, preferred_plugin_id=pref)
-            and gain_mode == GAIN_MODE_TRIM_AND_FADER
         )
     )
     graph = build_signal_flow(
-        mixer,
-        None,
-        dict(session.config),
-        host_limits=limits,
-        pan_law_db=pan_law_db,
-        stage_bus_faders=stage_bus_faders,
-        attenuate_only=attenuate_only,
-        strict_slot_a=False,
-        allow_leaf_convergence=allow_convergence,
+        mixer, None, dict(session.config),
+        host_limits=limits, pan_law_db=pan_law_db,
+        stage_bus_faders=stage_bus_faders, attenuate_only=attenuate_only,
+        strict_slot_a=False, allow_leaf_convergence=allow_convergence,
         leaf_loader=lambda name: _load_preview_leaf(name, leaf_entries, excluded),
-        leaf_gains=leaf_gains,
-        bus_fader_overrides=bus_fader_overrides,
-        progress_cb=progress_cb,
-        cancel_cb=cancel_cb,
+        leaf_gains=leaf_gains, bus_fader_overrides=bus_fader_overrides,
+        progress_cb=progress_cb, cancel_cb=cancel_cb,
     )
     graph.excluded_tracks = excluded
     return graph

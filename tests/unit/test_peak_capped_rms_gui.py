@@ -164,7 +164,7 @@ def test_signal_flow_panel_governs_column_estimates_and_exact_insert_count(qapp)
 
 
 def test_v7_to_v8_session_migration_overrides_config_and_stale(tmp_path):
-    assert CURRENT_VERSION == 8
+    assert CURRENT_VERSION >= 8
     wav = tmp_path / "Loop.wav"
     sf.write(wav, np.zeros(4800), 48000)
     raw = {

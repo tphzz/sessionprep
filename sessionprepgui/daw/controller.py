@@ -23,6 +23,7 @@ from sessionpreplib.daw_processors.dawproject_signal_flow import (
     resolve_dawproject_track_staging,
 )
 from sessionpreplib.models import SessionContext, TransferEntry
+from sessionpreplib.signal_flow import resolve_effective_gain_mode
 
 from ..analysis.worker import DawCheckWorker, DawFetchWorker, DawTransferWorker
 from ..controls import set_action_busy
@@ -138,6 +139,7 @@ class DawTransferController(QObject):
         self.page.folder_tree.clear()
         self.page.clear_rollback_notice()
         self.page.set_dawproject_donor_warning("")
+        self.page.set_gain_staging_warning("")
         self.page.set_leaf_balance_summary("")
         self._last_leaf_shift_db = 0.0
         self.page.edit_config_btn.setEnabled(False)
@@ -179,6 +181,41 @@ class DawTransferController(QObject):
         """Invalidate any cached Signal Flow preview after Phase 2 or config edits."""
         self.signal_flow_ctrl.mark_stale()
 
+    @Slot()
+    def on_balance_mode_changed(self) -> None:
+        """Refresh Phase 3 summaries, warnings, and Signal Flow staleness on Faders mode toggle."""
+        self.signal_flow_ctrl.mark_stale()
+        self._refresh_active_daw_summary_text()
+        dp_state = (
+            self._state.session.daw_state.get(self._state.active_daw_processor.id, {})
+            if self._state.session is not None and self._state.active_daw_processor is not None
+            else {}
+        )
+        self._update_leaf_balance_footer(dp_state.get("signal_flow"))
+
+    def _format_gain_mode_summary(self, opts: dict[str, Any]) -> str:
+        eff = str(opts["gain_mode"])
+        preset = str(opts.get("preset_gain_mode", eff))
+        if not opts.get("preserve_balance", True):
+            if preset != eff:
+                return f"{eff} (Faders: Unity)"
+            if preset in ("clip_gain_unity", "trim_unity", "none"):
+                return f"{eff} (Preset)"
+        return eff
+
+    def _sync_fader_only_warning(self, opts: dict[str, Any]) -> None:
+        if (
+            not opts.get("preserve_balance", True)
+            and opts.get("preset_gain_mode") == "fader_only"
+            and not self.page.use_processed_cb.isChecked()
+        ):
+            self.page.set_gain_staging_warning(
+                "Fader-only preset with unprocessed files and Faders: Unity has no pre-insert "
+                "gain stage \u2014 enable Use Processed or choose Clip Gain / Slot 1 Trim."
+            )
+            return
+        self.page.set_gain_staging_warning("")
+
     def _emit_edit_daw_config(self) -> None:
         if self.signal_flow_ctrl.active_daw_mode() == "dawproject":
             self.edit_daw_config_requested.emit("DAWproject")
@@ -188,9 +225,13 @@ class DawTransferController(QObject):
 
     def _protools_ptx_options(self) -> dict[str, Any]:
         flat = self._state.flat_config()
+        preserve = self._state.preserve_incoming_balance
+        preset_mode = str(flat.get("protools_gain_mode", "clip_gain_and_fader"))
         return {
             "auto_route": bool(flat.get("protools_auto_route_folders", True)),
-            "gain_mode": str(flat.get("protools_gain_mode", "clip_gain_and_fader")),
+            "preset_gain_mode": preset_mode,
+            "gain_mode": resolve_effective_gain_mode(preset_mode, preserve_balance=preserve),
+            "preserve_balance": preserve,
             "trim_plugin": str(flat.get("protools_trim_plugin", "auto") or "auto"),
             "auto_group_folders": bool(flat.get("protools_auto_group_folders", True)),
             "link_template_vcas": bool(flat.get("protools_link_template_vcas", True)),
@@ -203,8 +244,12 @@ class DawTransferController(QObject):
     def _dawproject_options(self) -> dict[str, Any]:
         flat = self._state.flat_config()
         dp = self.signal_flow_ctrl.active_dawproject_processor()
+        preserve = self._state.preserve_incoming_balance
+        preset_mode = str(flat.get("dawproject_gain_mode", "trim_and_fader"))
         return {
-            "gain_mode": str(flat.get("dawproject_gain_mode", "trim_and_fader")),
+            "preset_gain_mode": preset_mode,
+            "gain_mode": resolve_effective_gain_mode(preset_mode, preserve_balance=preserve),
+            "preserve_balance": preserve,
             "insert_track_trim": bool(flat.get("dawproject_insert_track_trim", True)),
             "trim_plugin": str(flat.get("dawproject_trim_plugin", "auto") or "auto"),
             "apply_trim_gain": bool(flat.get("dawproject_apply_trim_gain", True)),
@@ -277,7 +322,17 @@ class DawTransferController(QObject):
         shift = float(graph_dict.get("leaf_fader_shift_db") or 0.0) if can_shift else 0.0
         sum_txt = "0.0 dB" if abs(const_sum) < 0.05 else f"{const_sum:+.1f} dB"
         pre_lbl = "slot 1 trim" if (is_dp and not is_dp_clip) else "clip gain"
-        if opts["gain_mode"] in ("clip_gain_unity", "trim_unity"):
+        if not opts.get("preserve_balance", True) and opts["gain_mode"] == "none":
+            self.page.set_leaf_balance_summary(
+                f"Faders: Unity \u2014 {len(leaf_sums)} active tracks (0.0 dB faders)",
+                shifted=False,
+            )
+        elif not opts.get("preserve_balance", True) and opts["gain_mode"] in ("clip_gain_unity", "trim_unity"):
+            self.page.set_leaf_balance_summary(
+                f"Faders: Unity \u2014 {len(leaf_sums)} active tracks (per-track {pre_lbl}, 0.0 dB faders)",
+                shifted=False,
+            )
+        elif opts["gain_mode"] in ("clip_gain_unity", "trim_unity"):
             self.page.set_leaf_balance_summary(
                 f"Unity-fader mode: {len(leaf_sums)} active tracks (per-track {pre_lbl}, 0.0 dB faders)",
                 shifted=False,
@@ -323,16 +378,27 @@ class DawTransferController(QObject):
             no_donor_msg = "No VST3 Trim donor in template (VST2 excluded) \u2014 Slot 1 insert skipped"
         if not self._last_dawproject_audit_warnings:
             self.page.set_dawproject_donor_warning(no_donor_msg)
-        bus_s = f"On (+{opts['fader_ceiling_db']:.1f} dB)" if opts["stage_bus_faders"] else "Off"
+        is_unity_bus = (not opts.get("preserve_balance", True)) or opts["gain_mode"] in ("trim_unity", "clip_gain_unity")
+        can_trim_bus = bool(opts["apply_trim_gain"] and has_cal)
+        if not opts["stage_bus_faders"]:
+            bus_s = "Off"
+        elif is_unity_bus and can_trim_bus:
+            bus_s = "On (0 dB faders)"
+        elif is_unity_bus:
+            bus_s = f"On (fader fallback, +{opts['fader_ceiling_db']:.1f} dB)"
+        else:
+            bus_s = f"On (+{opts['fader_ceiling_db']:.1f} dB)"
         prune_s = "On" if opts["remove_unused_buses"] else "Off"
         strip_s = self.strip_ctrl.format_summary_fragment()
         tail = f"  \u00b7  {strip_s}" if strip_s else ""
+        mode_s = self._format_gain_mode_summary(opts)
         summary = (
-            f"DAWproject: Mode: {opts['gain_mode']}  \u00b7  VST3 Trim: {trim_s}  \u00b7  "
+            f"DAWproject: Mode: {mode_s}  \u00b7  VST3 Trim: {trim_s}  \u00b7  "
             f"Bus staging: {bus_s}  \u00b7  Prune orphan buses: {prune_s}{tail}"
         )
         self.page.ptx_summary_label.setText(summary)
         self.page.ptx_summary_label.setToolTip(summary)
+        self._sync_fader_only_warning(opts)
 
     def _refresh_active_daw_summary_text(self) -> None:
         mode = self.signal_flow_ctrl.active_daw_mode()
@@ -357,6 +423,7 @@ class DawTransferController(QObject):
         if mode == "basic":
             self._last_leaf_shift_db = 0.0
             self.page.set_leaf_balance_summary("")
+            self.page.set_gain_staging_warning("")
             self.strip_ctrl.on_daw_mode_deactivated()
             return
         self.signal_flow_ctrl.sync_from_session()
@@ -378,17 +445,25 @@ class DawTransferController(QObject):
         route_s = "On" if opts["auto_route"] else "Off"
         grp_s = f"On ({opts['group_type']})" if opts["auto_group_folders"] else "Off"
         vca_s = " + VCAs" if (opts["auto_group_folders"] and opts["link_template_vcas"]) else ""
-        bus_s = f"On ({opts['pan_law_db']:.1f} dB pan law)" if opts["stage_bus_faders"] else "Off"
+        is_unity_bus = (not opts.get("preserve_balance", True)) or opts["gain_mode"] == "clip_gain_unity"
+        bus_s = (
+            "On (0 dB faders)"
+            if (opts["stage_bus_faders"] and is_unity_bus)
+            else f"On ({opts['pan_law_db']:.1f} dB pan law)" if opts["stage_bus_faders"]
+            else "Off"
+        )
         is_offline = _is_offline_ptx_processor(self._state.active_daw_processor)
         prefix = "Pro Tools (Offline .ptx)" if is_offline else "Pro Tools (Live PTSL + .ptx)"
         strip_s = self.strip_ctrl.format_summary_fragment()
         tail = f"  \u00b7  {strip_s}" if strip_s else ""
+        mode_s = self._format_gain_mode_summary(opts)
         summary = (
-            f"{prefix}: Gain: {opts['gain_mode']}  \u00b7  Auto-route: {route_s}  \u00b7  "
+            f"{prefix}: Gain: {mode_s}  \u00b7  Auto-route: {route_s}  \u00b7  "
             f"Groups: {grp_s}{vca_s}  \u00b7  Bus staging: {bus_s}{tail}"
         )
         self.page.ptx_summary_label.setText(summary)
         self.page.ptx_summary_label.setToolTip(summary)
+        self._sync_fader_only_warning(opts)
 
     def _refresh_offline_ptx_readiness(self) -> None:
         """Refresh compact toolbar readiness badge & recovery banner for Offline .ptx mode."""
@@ -805,6 +880,7 @@ class DawTransferController(QObject):
         if self._state.session:
             self._state.session.config["_use_processed"] = checked
         self.update_use_processed_action()
+        self._refresh_active_daw_summary_text()
         self.setup_table_refresh_requested.emit()
         self.signal_flow_ctrl.mark_stale()
         self.strip_ctrl.invalidate_audio_cache()

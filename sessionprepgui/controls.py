@@ -1,12 +1,13 @@
 """Shared desktop controls and action behavior."""
-from PySide6.QtCore import QEvent, QObject, QSize, Qt
-from PySide6.QtGui import QAction, QIcon
+from PySide6.QtCore import QEvent, QObject, QSize, Qt, Signal
+from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPen
 from PySide6.QtWidgets import (
-    QDoubleSpinBox, QPushButton, QScrollArea, QSpinBox, QSplitter,
-    QToolBar, QToolButton, QVBoxLayout, QWidget,
+    QButtonGroup, QDoubleSpinBox, QFrame, QHBoxLayout, QLabel, QPushButton,
+    QScrollArea, QSizePolicy, QSpinBox, QSplitter, QToolBar, QToolButton,
+    QVBoxLayout, QWidget,
 )
 
-from .theme import CONTENT_INSET
+from .theme import COLORS, CONTENT_INSET
 
 
 class FormSpinBox(QSpinBox):
@@ -170,3 +171,176 @@ def fit_navigation_pane(splitter: QSplitter) -> None:
         return
     width = max(pane.minimumWidth(), pane.maximumWidth())
     splitter.setSizes([width] + [1 << 20] * (splitter.count() - 1))
+
+
+class ElidingStatusLabel(QLabel):
+    """Single-line toolbar status label that yields space cleanly and exposes full text via tooltip."""
+
+    def __init__(self, text: str = "", parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._full_text = ""
+        self.setMinimumWidth(0)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self.setText(text)
+
+    def minimumSizeHint(self) -> QSize:
+        return QSize(0, super().minimumSizeHint().height())
+
+    def sizeHint(self) -> QSize:
+        return QSize(0, super().sizeHint().height())
+
+    def fullText(self) -> str:
+        return self._full_text
+
+    def setText(self, text: str) -> None:
+        self._full_text = text or ""
+        self.setToolTip(self._full_text)
+        self._update_elided_text()
+
+    def clear(self) -> None:
+        self.setText("")
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._update_elided_text()
+
+    def _update_elided_text(self) -> None:
+        if not self._full_text:
+            if self.text():
+                super().setText("")
+            return
+        avail = max(0, self.contentsRect().width() - 16)
+        if avail <= 0:
+            if self.text():
+                super().setText("")
+            return
+        elided = self.fontMetrics().elidedText(self._full_text, Qt.TextElideMode.ElideRight, avail)
+        if elided != self.text():
+            super().setText(elided)
+
+
+class _SegmentedFocusRing(QWidget):
+    """Paint a 2 px keyboard focus outline over joined segments without shifting layout."""
+
+    def paintEvent(self, _event) -> None:
+        with QPainter(self) as painter:
+            painter.setPen(QPen(QColor(COLORS["information"]), 2))
+            painter.drawRoundedRect(self.rect().adjusted(1, 1, -1, -1), 2, 2)
+
+
+class FaderBalanceSelector(QFrame):
+    """Two-way session fader balance selector (Preserve Mix vs Unity 0.0 dB)."""
+
+    preserve_balance_changed = Signal(bool)
+
+    _STYLE = """
+        QFrame#faderBalanceSelector { border: 1px solid #555; border-radius: 3px; background: #555; }
+        QToolButton#faderBalanceSegment { border: none; background: #3a3a3a; color: #ddd;
+                                          padding: 1px 6px; }
+        QToolButton#faderBalanceSegment:checked { background: #2a6db5; color: white; font-weight: 600; }
+        QToolButton#faderBalanceSegment:disabled { background: #303030; color: #888; }
+    """
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("faderBalanceSelector")
+        self.setAccessibleName("Fader balance mode")
+        self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.setStyleSheet(self._STYLE)
+        row = QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(1)
+        self._group = QButtonGroup(self)
+        self.buttons: list[QToolButton] = []
+        specs = (
+            (
+                "Preserve Mix",
+                "Preserve incoming rough-mix balance using inverse fader offsets and "
+                "balance-preserving bus staging.",
+            ),
+            (
+                "Unity",
+                "Ignore incoming mix balance: apply technical Peak-Capped RMS pre-insert gain "
+                "(and linked groups) only, and leave track & bus faders at 0.0 dB unity. "
+                "Best for raw pre-fader or unmixed multitracks.",
+            ),
+        )
+        for index, (label, tip) in enumerate(specs):
+            btn = QToolButton(self)
+            btn.setObjectName("faderBalanceSegment")
+            btn.setText(label)
+            btn.setToolTip(tip)
+            btn.setCheckable(True)
+            btn.setMinimumSize(88, 24)
+            btn.setAccessibleName(f"Faders: {label}")
+            btn.installEventFilter(self)
+            self._group.addButton(btn, index)
+            self.buttons.append(btn)
+            row.addWidget(btn)
+        self._group.idClicked.connect(self._on_id_clicked)
+        self._ring = _SegmentedFocusRing(self)
+        self._ring.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self._ring.hide()
+        self.set_preserve_balance(True)
+
+    def _on_id_clicked(self, index: int) -> None:
+        preserve = index == 0
+        self._sync_focus_policies(preserve)
+        self.preserve_balance_changed.emit(preserve)
+
+    def _sync_focus_policies(self, preserve: bool) -> None:
+        active = self.buttons[0 if preserve else 1]
+        self.setFocusProxy(active)
+        for part in self.buttons:
+            part.setFocusPolicy(
+                Qt.FocusPolicy.StrongFocus if part is active else Qt.FocusPolicy.ClickFocus
+            )
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._ring.setGeometry(self.rect())
+
+    def preserve_balance(self) -> bool:
+        return bool(self.buttons[0].isChecked())
+
+    def set_preserve_balance(self, preserve: bool) -> None:
+        idx = 0 if preserve else 1
+        self._group.blockSignals(True)
+        self.buttons[idx].setChecked(True)
+        self._group.blockSignals(False)
+        self._sync_focus_policies(preserve)
+
+    def eventFilter(self, watched, event) -> bool:
+        kind = event.type()
+        keyboard: bool | None = None
+        if kind == QEvent.Type.FocusIn:
+            keyboard = event.reason() in (
+                Qt.FocusReason.TabFocusReason,
+                Qt.FocusReason.BacktabFocusReason,
+                Qt.FocusReason.ShortcutFocusReason,
+            )
+        elif kind in (QEvent.Type.FocusOut, QEvent.Type.MouseButtonPress):
+            keyboard = False
+        elif kind == QEvent.Type.KeyPress:
+            keyboard = True
+        if keyboard is not None and self.property("keyboardFocus") != keyboard:
+            self.setProperty("keyboardFocus", keyboard)
+            self._ring.setVisible(keyboard)
+        if kind == QEvent.Type.ShortcutOverride:
+            if event.key() == Qt.Key.Key_Space and not event.modifiers():
+                event.accept()
+                return True
+            return False
+        if kind == QEvent.Type.KeyPress and event.key() in (Qt.Key.Key_Left, Qt.Key.Key_Right):
+            target = self.buttons[0 if event.key() == Qt.Key.Key_Left else 1]
+            if target.isEnabled():
+                target.setFocus(Qt.FocusReason.ShortcutFocusReason)
+                target.click()
+            return True
+        if kind == QEvent.Type.KeyPress and event.key() in (
+            Qt.Key.Key_Space, Qt.Key.Key_Return, Qt.Key.Key_Enter,
+        ):
+            if isinstance(watched, QToolButton):
+                watched.click()
+            return True
+        return super().eventFilter(watched, event)

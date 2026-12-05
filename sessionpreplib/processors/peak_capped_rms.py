@@ -483,6 +483,7 @@ class PeakCappedRmsProcessor(AudioProcessor):
         verbose: bool = False,
         compact: bool = False,
         narrow: bool = False,
+        show_balance_toggle: bool = False,
     ) -> str:
         """Render Peak-Capped RMS summary, 5-column table, governing peak, and warnings."""
         d = result.data
@@ -509,7 +510,10 @@ class PeakCappedRmsProcessor(AudioProcessor):
         table_html = _build_result_table_html(
             result, d, rms_off, mode, governing, type_color, metadata, compact=compact, narrow=narrow,
         )
-        extras = _build_extras_html(result, d, track, rms_off, metadata, verbose=verbose)
+        extras = _build_extras_html(
+            result, d, track, rms_off, metadata,
+            verbose=verbose, show_balance_toggle=show_balance_toggle,
+        )
         return summary_line + table_html + extras
 
     def apply(self, track: TrackContext, result: ProcessorResult) -> np.ndarray:
@@ -708,6 +712,47 @@ def _build_result_table_html(
     )
 
 
+def _build_fader_balance_html(
+    result: ProcessorResult,
+    d: dict[str, Any],
+    metadata: str,
+    *,
+    show_balance_toggle: bool,
+) -> str:
+    rebalance = _safe_db(d.get("fader_rebalance_shift"), 0.0)
+    if d.get("balance_ignored"):
+        toggle = (
+            ' &middot; <a href="balance:preserve" style="color:#4499ff; text-decoration:none;">'
+            'Switch to Preserve Mix</a>'
+            if show_balance_toggle else ""
+        )
+        return (
+            f'<div style="margin-top:6px; color:{metadata};">'
+            f'Faders: Unity (0.0 dB &mdash; incoming mix balance ignored){toggle}</div>'
+        )
+    if rebalance != 0.0:
+        fader_off = _safe_db(d.get("fader_offset"), 0.0)
+        toggle = (
+            ' &middot; <a href="balance:unity" style="color:#4499ff; text-decoration:none;">'
+            'Switch to Unity</a>'
+            if show_balance_toggle else ""
+        )
+        return (
+            f'<div style="margin-top:6px; color:{metadata};">'
+            f'Fader rebalanced: {_fmt_rel_db(-rebalance)} dB shift'
+            f' &rarr; fader offset {_fmt_rel_db(fader_off)} dB{toggle}</div>'
+        )
+    if show_balance_toggle:
+        fader_off = _safe_db(d.get("fader_offset"), -result.gain_db)
+        return (
+            f'<div style="margin-top:6px; color:{metadata};">'
+            f'Faders: Preserve Mix (offset {_fmt_rel_db(fader_off)} dB) &middot; '
+            f'<a href="balance:unity" style="color:#4499ff; text-decoration:none;">'
+            f'Switch to Unity</a></div>'
+        )
+    return ""
+
+
 def _build_extras_html(
     result: ProcessorResult,
     d: dict[str, Any],
@@ -716,6 +761,7 @@ def _build_extras_html(
     metadata: str,
     *,
     verbose: bool,
+    show_balance_toggle: bool = False,
 ) -> str:
     parts: list[str] = []
     warn = str(d.get("peak_warning_level", "none"))
@@ -761,15 +807,9 @@ def _build_extras_html(
             f' &middot; next {next_str} (&plusmn;{int(d.get("next_peak_exclusion_ms", NEXT_PEAK_EXCLUSION_MS))} ms)</div>'
         )
 
-    rebalance = _safe_db(d.get("fader_rebalance_shift"), 0.0)
-    if rebalance != 0.0:
-        fader_off = _safe_db(d.get("fader_offset"), 0.0)
-        parts.append(
-            f'<div style="margin-top:6px; color:{metadata};">'
-            f'Fader rebalanced: {_fmt_rel_db(-rebalance)} dB shift'
-            f' &rarr; fader offset {_fmt_rel_db(fader_off)} dB</div>'
-        )
-
+    fader_html = _build_fader_balance_html(result, d, metadata, show_balance_toggle=show_balance_toggle)
+    if fader_html:
+        parts.append(fader_html)
     if verbose:
         parts.append(_render_verbose_metrics(d, rms_off, metadata))
     return "".join(parts)

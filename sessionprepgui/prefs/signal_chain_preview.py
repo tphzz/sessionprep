@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from html import escape
 from typing import Any
 
 import shiboken6
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -17,6 +18,8 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+
+from sessionpreplib.signal_flow import resolve_effective_gain_mode
 
 from ..theme import COLORS
 
@@ -42,9 +45,11 @@ def compute_protools_signal_chain(
     trim_plugin: str,
     stage_bus_faders: bool,
     pan_law_db: float,
+    preserve_balance: bool = True,
 ) -> list[tuple[str, bool]]:
     """Return ``[(stage_label, is_active), ...]`` for Pro Tools gain staging."""
-    mode = (gain_mode or "clip_gain_and_fader").strip().lower()
+    raw_mode = (gain_mode or "clip_gain_and_fader").strip().lower()
+    mode = resolve_effective_gain_mode(raw_mode, preserve_balance=preserve_balance)
     trim_name = _TRIM_SHORT_LABELS.get((trim_plugin or "auto").strip().lower(), trim_plugin or "Auto")
     pan_str = f"{pan_law_db:+.1f} dB" if pan_law_db != 0 else "0.0 dB"
 
@@ -61,10 +66,17 @@ def compute_protools_signal_chain(
         clip_stage = ("Clip Gain (off)", False)
         fader_stage = ("Track Fader (0 dB)", False)
 
+    if not stage_bus_faders:
+        bus_fader_label, bus_fader_active = "Bus Fader (template)", False
+    elif not preserve_balance or mode == "clip_gain_unity":
+        bus_fader_label, bus_fader_active = "Bus Fader (0 dB)", False
+    else:
+        bus_fader_label, bus_fader_active = "Bus Fader (staged)", True
+
     bus_stages = [
         (f"Pan Law ({pan_str})", stage_bus_faders),
         (f"Bus Slot A ({trim_name})", stage_bus_faders),
-        ("Bus Fader (staged)" if stage_bus_faders else "Bus Fader (template)", stage_bus_faders),
+        (bus_fader_label, bus_fader_active),
     ]
     return [
         ("Source WAV", True),
@@ -83,9 +95,11 @@ def compute_dawproject_signal_chain(
     apply_trim_gain: bool,
     stage_bus_faders: bool,
     pan_law_db: float,
+    preserve_balance: bool = True,
 ) -> list[tuple[str, bool]]:
     """Return ``[(stage_label, is_active), ...]`` for DAWproject gain staging."""
-    mode = (gain_mode or "trim_and_fader").strip().lower()
+    raw_mode = (gain_mode or "trim_and_fader").strip().lower()
+    mode = resolve_effective_gain_mode(raw_mode, preserve_balance=preserve_balance)
     trim_name = _TRIM_SHORT_LABELS.get((trim_plugin or "auto").strip().lower(), trim_plugin or "Auto")
     pan_str = f"{pan_law_db:+.1f} dB" if pan_law_db != 0 else "0.0 dB"
 
@@ -112,9 +126,16 @@ def compute_dawproject_signal_chain(
     else:
         fader_stage = ("Track Fader (0 dB)", False)
 
-    bus_stage = (
-        f"Submix Bus ({pan_str}, staged)" if stage_bus_faders else "Submix Bus (template)"
-    )
+    if not stage_bus_faders:
+        bus_stage = "Submix Bus (template)"
+    elif not preserve_balance or mode in ("trim_unity", "clip_gain_unity"):
+        bus_stage = (
+            f"Submix Bus ({pan_str}, 0 dB faders)"
+            if apply_trim_gain
+            else f"Submix Bus ({pan_str}, fader fallback)"
+        )
+    else:
+        bus_stage = f"Submix Bus ({pan_str}, staged)"
     stages: list[tuple[str, bool]] = [("Source WAV", True)]
     if is_clip_mode:
         stages.append(("Clip Gain (+g)", True))
@@ -149,9 +170,13 @@ def _render_chain_html(stages: list[tuple[str, bool]]) -> str:
 class SignalChainPreviewWidget(QFrame):
     """Compact read-only signal-flow strip that updates live as Gain Staging controls change."""
 
+    balance_switch_requested = Signal()
+
     def __init__(self, title: str = "Live Signal Chain Preview", parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._stages: list[tuple[str, bool]] = []
+        self._preserve_balance_getter: Callable[[], bool] | None = None
+        self._refresh_cb: Callable[[], None] | None = None
         self.setObjectName("signalChainPreview")
         self.setStyleSheet(_PREVIEW_STYLE)
 
@@ -175,6 +200,17 @@ class SignalChainPreviewWidget(QFrame):
         self._flow_label.setStyleSheet("background:transparent; font-size:8.5pt;")
         layout.addWidget(self._flow_label)
 
+        self._balance_notice = QLabel("", self)
+        self._balance_notice.setObjectName("signalChainBalanceNotice")
+        self._balance_notice.setTextFormat(Qt.TextFormat.RichText)
+        self._balance_notice.setWordWrap(True)
+        self._balance_notice.setStyleSheet(
+            f"background:transparent; color:{COLORS['metadata']}; font-size:8.5pt; padding-top:2px;"
+        )
+        self._balance_notice.linkActivated.connect(lambda _href: self.balance_switch_requested.emit())
+        self._balance_notice.hide()
+        layout.addWidget(self._balance_notice)
+
     @property
     def stages(self) -> list[tuple[str, bool]]:
         return list(self._stages)
@@ -182,6 +218,29 @@ class SignalChainPreviewWidget(QFrame):
     def set_stages(self, stages: list[tuple[str, bool]]) -> None:
         self._stages = list(stages)
         self._flow_label.setText(_render_chain_html(self._stages))
+
+    def set_balance_override_notice(self, active: bool) -> None:
+        if not active:
+            self._balance_notice.setText("")
+            self._balance_notice.hide()
+            return
+        self._balance_notice.setText(
+            f'Faders: Unity (0.0 dB) active for this session &mdash; preset dropdown unchanged &middot; '
+            f'<a href="balance:preserve" style="color:{COLORS["information"]}; text-decoration:none;">'
+            f'Switch to Preserve Mix</a>'
+        )
+        self._balance_notice.show()
+
+    def set_preserve_balance_provider(self, getter: Callable[[], bool] | None) -> None:
+        self._preserve_balance_getter = getter
+        self.refresh()
+
+    def preserve_balance_active(self) -> bool:
+        return True if self._preserve_balance_getter is None else bool(self._preserve_balance_getter())
+
+    def refresh(self) -> None:
+        if self._refresh_cb is not None:
+            self._refresh_cb()
 
 
 def _connect_preview_signals(widgets: list[QWidget | None], callback: Any) -> None:
@@ -212,15 +271,19 @@ def build_protools_signal_chain_preview(
         trim = str(trim_w.currentData() or "auto") if isinstance(trim_w, QComboBox) and shiboken6.isValid(trim_w) else "auto"
         bus = bus_w.isChecked() if isinstance(bus_w, QCheckBox) and shiboken6.isValid(bus_w) else True
         pan = float(pan_w.value()) if isinstance(pan_w, QDoubleSpinBox) and shiboken6.isValid(pan_w) else -3.0
+        preserve = preview.preserve_balance_active()
         preview.set_stages(
             compute_protools_signal_chain(
                 gain_mode=mode,
                 trim_plugin=trim,
                 stage_bus_faders=bus,
                 pan_law_db=pan,
+                preserve_balance=preserve,
             )
         )
+        preview.set_balance_override_notice(not preserve)
 
+    preview._refresh_cb = refresh
     _connect_preview_signals([mode_w, trim_w, bus_w, pan_w], refresh)
     refresh()
     return preview
@@ -248,6 +311,7 @@ def build_dawproject_signal_chain_preview(
         app = apply_w.isChecked() if isinstance(apply_w, QCheckBox) and shiboken6.isValid(apply_w) else True
         bus = bus_w.isChecked() if isinstance(bus_w, QCheckBox) and shiboken6.isValid(bus_w) else True
         pan = float(pan_w.value()) if isinstance(pan_w, QDoubleSpinBox) and shiboken6.isValid(pan_w) else -3.0
+        preserve = preview.preserve_balance_active()
         preview.set_stages(
             compute_dawproject_signal_chain(
                 gain_mode=mode,
@@ -256,9 +320,12 @@ def build_dawproject_signal_chain_preview(
                 apply_trim_gain=app,
                 stage_bus_faders=bus,
                 pan_law_db=pan,
+                preserve_balance=preserve,
             )
         )
+        preview.set_balance_override_notice(not preserve)
 
+    preview._refresh_cb = refresh
     _connect_preview_signals([mode_w, insert_w, trim_w, apply_w, bus_w, pan_w], refresh)
     refresh()
     return preview

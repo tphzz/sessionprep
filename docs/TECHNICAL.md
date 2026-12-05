@@ -2,7 +2,7 @@
 
 Every mixing engineer prepares sessions differently. Some jump straight into raw client exports and reach for a trim plugin only when a track feels too hot or too quiet. Others clip-gain every track by ear before touching a fader, normalize everything to a single loudness or peak figure, or work mostly with clean digital plugins inside a floating-point mix engine where nominal input level rarely matters for tone. All of those workflows produce great records.
 
-SessionPrep automates **one specific, opinionated approach**, and it will not fit every mixer or every project. It is built for engineers who like starting a mix with tracks and insert-bearing busses arriving in a consistent operating range — especially when feeding analog hardware inserts or level-sensitive analog emulations — while keeping the incoming rough-mix balance intact. Instead of dialing in trims and faders across dozens of tracks and busses by hand, SessionPrep handles that starting pass offline.
+SessionPrep automates **one specific, opinionated approach**, and it will not fit every mixer or every project. It is built for engineers who like starting a mix with tracks and insert-bearing busses arriving in a consistent operating range — especially when feeding analog hardware inserts or level-sensitive analog emulations — with a per-session choice to either preserve an incoming post-fader rough-mix balance or start unmixed raw multitracks cleanly with unity faders. Instead of dialing in trims and faders across dozens of tracks and busses by hand, SessionPrep handles that starting pass offline.
 
 For exact settings, thresholds, supported plugins, and DAW transfer options, see [REFERENCE.md](REFERENCE.md). For an overview of the desktop app, see [README.md](../README.md).
 
@@ -41,7 +41,7 @@ SessionPrep defaults to **`-18 dBFS` RMS** with a **`-6 dBFS` peak ceiling**. Th
 
 Clients and producers have often lived with their rough mix for weeks. How forward the vocal sits, how heavy the kick feels, or how tucked a percussion layer is may already be half-approved. Normalizing every track to one flat level erases those proportions, forcing you to rebuild a balance you already had.
 
-**Pre-fader vs. post-fader multitracks:** Preserving incoming file-level balance reproduces the rough mix's static level balance *only* when multitracks were exported post-fader (dry multitracks still omit automation, FX returns, and master-bus processing). If a client exported raw pre-fader files with no rough balance worth keeping, inverse faders only reproduce that raw balance and scatter your faders unnecessarily — in that case, staging the clips and starting with unity faders usually makes more sense.
+**Pre-fader vs. post-fader multitracks (`Faders: Preserve Mix` vs. `Unity`):** Preserving incoming file-level balance reproduces the rough mix's static level balance *only* when multitracks were exported post-fader (dry multitracks still omit automation, FX returns, and master-bus processing). If you audition the tracks together in Phase 1 and hear that the client exported raw pre-fader files with no rough balance worth keeping, inverse faders would only scatter your faders to reproduce an arbitrary raw print. Flipping the session to **Faders: Unity** keeps full Peak-Capped RMS pre-insert leveling, linked multi-mic groups, and Slot A / Slot 1 bus Trim leveling intact, while leaving all track and bus faders cleanly at `0.0 dB` so you can build your balance from unity with every insert already in its sweet spot.
 
 ---
 
@@ -125,9 +125,9 @@ Summed levels depend on how waveforms actually combine and cancel across the who
 
 #### Core rules & boundaries
 
-- **Only insert-bearing busses get staged:** Pure organizational folders with no inserts stay at `0.0 dB` unity. Staged busses get a pre-insert first-slot trim paired with an inverse bus fader.
-- **Shared headroom shift:** If any track or inverse bus fader would encroach on the DAW's fader ceiling, a uniform shift pulls all track faders down together — lowering the level hitting every bus (and its inverse bus fader) while keeping relative balance intact.
-- **Mix bus as a clean landing pad:** In balance-preserving modes, the main Mix Bus gets an attenuate-only first-slot trim while its template fader stays untouched (typically `0.0 dB`), leaving downstream mastering/metering busses and `Master` alone.
+- **Only insert-bearing busses get staged:** Pure organizational folders with no inserts stay at `0.0 dB` unity. In **Preserve Mix**, staged intermediate busses get a pre-insert first-slot trim paired with an inverse bus fader; in **Unity**, every staged bus still receives its pre-insert first-slot trim to level the summed signal into bus inserts while keeping all bus faders at `0.0 dB`.
+- **Shared headroom shift (`Preserve Mix`):** If any track or inverse bus fader would encroach on the DAW's fader ceiling, a uniform shift pulls all track faders down together — lowering the level hitting every bus (and its inverse bus fader) while keeping relative balance intact.
+- **Mix bus as a clean landing pad:** In `Preserve Mix`, the main Mix Bus gets an attenuate-only first-slot trim while its template fader stays untouched (typically `0.0 dB`). In `Unity`, sparse Mix Bus sums can also be boosted via first-slot trim while keeping the Mix Bus fader at `0.0 dB`. Downstream mastering/metering busses and `Master` stay untouched in both modes.
 - **Never overwrites your chain:** Existing first-slot trims are adjusted in place; SessionPrep never overwrites another plugin already sitting in the first insert slot.
 - **Linear starting estimate only:** Offline summing assumes template inserts pass audio at unity and excludes sends and FX returns *(see [Sends, parallel busses, and sidechains](#sends-parallel-busses-and-sidechains) below)*.
 

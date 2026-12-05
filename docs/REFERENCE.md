@@ -396,18 +396,23 @@ For automatic low-cut selection, the local meter subtracts each frame mean befor
 
 ## 5. Fader Restoration (Stage D)
 
-SessionPrep calculates inverse fader offsets matching the gain applied in Stage C, keeping incoming file-level balance intact (matching the rough mix whenever multitracks were exported post-fader; for pre-fader unity exports, inverse faders reproduce the raw unity import while track inserts still see calibrated levels).
+SessionPrep supports two session-level fader balance modes via the Phase 1 toolbar switch **Faders: `Preserve Mix` | `Unity`** (also toggleable from Phase 2's Summary and File reports without reanalyzing audio, or via `--unity-faders` / `--ignore-balance` in the CLI):
+
+- **Preserve Mix *(default)*:** Calculates inverse fader offsets matching the gain applied in Stage C, keeping incoming file-level balance intact (matching the rough mix whenever multitracks were exported post-fader).
+- **Unity:** Keeps full Peak-Capped RMS pre-insert gain (Stage C) and linked multi-mic group gains intact, skips headroom rebalancing and named fader anchors, and leaves all track and bus faders at `0.0 dB` unity — ideal for raw pre-fader or unmixed multitracks where auditioning in Phase 1 reveals no rough balance worth preserving.
 
 | Stage | Example: quiet synth pad |
 |---|---|
 | **Input** | `-24 dBFS` RMS |
 | **Pre-insert gain (Stage C)** | `+6.0 dB` (reaches `-18 dBFS` target) |
-| **Post-insert fader offset (Stage D)** | `-6.0 dB` (restores incoming balance) |
+| **Post-insert fader (`Preserve Mix`)** | `-6.0 dB` (restores incoming balance) |
+| **Post-insert fader (`Unity`)** | `0.0 dB` (unity fader start) |
 
-- **Grouping, headroom & anchors:** Linked tracks share the lowest individual gain among active members. Headroom rebalancing (`fader_headroom_db`, default `8.0 dB`) can shift all eligible faders down together; a named anchor then shifts them together so the first matching active track reads `0.0 dB` (taking priority over the headroom target, which can push another track above the DAW ceiling if a large upward shift is needed). Display convention toggles (`standard` vs. `aes17`) shift readouts and targets together without changing applied audio gain.
+- **Grouping, headroom & anchors:** Linked tracks always share the lowest individual gain among active members in both modes. In `Preserve Mix`, headroom rebalancing (`fader_headroom_db`, default `8.0 dB`) can shift all eligible faders down together; a named anchor then shifts them together so the first matching active track reads `0.0 dB` (taking priority over the headroom target, which can push another track above the DAW ceiling if a large upward shift is needed). In `Unity`, headroom shifting and named anchors are bypassed and every track fader stays at `0.0 dB`. Display convention toggles (`standard` vs. `aes17`) shift readouts and targets together without changing applied audio gain.
+- **Non-destructive DAW preset resolution:** Switching a session to **Faders: Unity** does not alter your saved Pro Tools or DAWproject preferences; Phase 3 automatically resolves balance-preserving presets (`clip_gain_and_fader` → `clip_gain_unity`, `trim_and_fader` → `trim_unity`, `fader_only` → `none`) while still running full Slot A / Slot 1 bus Trim leveling with `0.0 dB` bus faders.
 - **Pro Tools:** Phase 3 writes a new `.ptx` session with static Clip Gain, Track/Bus Faders, and Slot A Trim settings directly on disk (see [§9](#9-daw-transfer-pro-tools--dawproject)).
 - **DAWproject:** Phase 3 writes Slot 1 VST3 Trim (or optional Clip Gain lanes) and fader volumes directly into the `.dawproject` archive.
-- **CLI & JSON reports:** CLI execute mode writes `sessionprep.txt` and `sessionprep.json` (schema `3.0`). For delivery automation, consume only tracks where `processing.status == "written"` (planned and failed tracks have `null` applied values; manual trim with normalization bypassed carries a `0.0 dB` fader offset).
+- **CLI & JSON reports:** CLI execute mode writes `sessionprep.txt` and `sessionprep.json` (schema `3.0`, including `session.config.preserve_incoming_balance`). For delivery automation, consume only tracks where `processing.status == "written"` (planned and failed tracks have `null` applied values; manual trim with normalization bypassed carries a `0.0 dB` fader offset).
 
 ---
 
@@ -620,8 +625,8 @@ Reconstructs the template's audio routing DAG, sums time-aligned, gain-adjusted 
 #### Recursive staging rules
 
 - **Pure summing folders** (zero inserts): Stay at `0.0 dB` unity.
-- **Intermediate staged busses:** Automatic Slot A (Pro Tools) / Slot 1 (DAWproject) trim insertion targets intermediate insert-bearing **Aux busses** and the **terminal Mix Bus** (intermediate Routing Folders are trimmed when they already carry a supported Slot A / Slot 1 trim plugin or act as the terminal bus). Each staged intermediate bus receives a pre-insert trim (`+g`, activating an inactive trim plugin automatically while respecting bypassed inserts) paired with an inverse post-insert fader (`-g` relative to the template fader), aligning unequal bus depths within quantization tolerance (`±0.15 dB` verified by the balance validator, with rounding residuals propagated downstream and up to 4 iterative leaf-fader convergence passes). Unity-fader modes (`clip_gain_unity` / `trim_unity`) apply trim only with unity faders.
-- **Terminal Mix Bus & Master:** In balance-preserving modes, the terminal Mix Bus applies an attenuate-only headroom trim (capped at its active template trim, `0.0 dB` on unity templates) while keeping its template fader untouched (`0.0 dB` on unity templates). In unity-fader modes, sparse Mix Bus sums can also be boosted. Post-terminal serial Mix Busses and `Master` stay untouched.
+- **Intermediate staged busses:** Automatic Slot A (Pro Tools) / Slot 1 (DAWproject) trim insertion targets intermediate insert-bearing **Aux busses** and the **terminal Mix Bus** (intermediate Routing Folders are trimmed when they already carry a supported Slot A / Slot 1 trim plugin or act as the terminal bus). In balance-preserving modes, each staged intermediate bus receives a pre-insert trim (`+g`, activating an inactive trim plugin automatically while respecting bypassed inserts) paired with an inverse post-insert fader (`-g` relative to the template fader), aligning unequal bus depths within quantization tolerance (`±0.15 dB` verified by the balance validator, with rounding residuals propagated downstream and up to 4 iterative leaf-fader convergence passes). Under **Faders: Unity** or unity-fader presets (`clip_gain_unity` / `trim_unity`), every staged bus still receives its full Slot A / Slot 1 trim into inserts while keeping its bus fader at `0.0 dB` unity.
+- **Terminal Mix Bus & Master:** In balance-preserving modes, the terminal Mix Bus applies an attenuate-only headroom trim (capped at its active template trim, `0.0 dB` on unity templates) while keeping its template fader untouched (`0.0 dB` on unity templates). Under **Faders: Unity** or unity-fader presets, sparse Mix Bus sums can also be boosted via Slot A / Slot 1 trim while keeping the Mix Bus fader at unity. Post-terminal serial Mix Busses and `Master` stay untouched.
 
 #### Occupied-slot safety & fallbacks
 
@@ -685,7 +690,7 @@ Configured via `dawproject_templates` (name, `.dawproject` template path, and `f
 
 ### 10.1 Phase 1 Track Layout & Workspace Folders
 
-Before Phase 2 analysis runs, Phase 1 (**Track Layout**) lets you compare incoming source files and planned output tracks side by side: drop flagged silent exports, collapse dual-mono stereo bounces or one-sided silent files to mono, split stereo to mono, rejoin split L/R files, merge paired mono tracks into stereo, and reorder channels via drag-and-drop (with recursive subfolder scanning, instant peak preview, and calibrated multi-track audition).
+Before Phase 2 analysis runs, Phase 1 (**Track Layout**) lets you compare incoming source files and planned output tracks side by side: drop flagged silent exports, collapse dual-mono stereo bounces or one-sided silent files to mono, split stereo to mono, rejoin split L/R files, merge paired mono tracks into stereo, and reorder channels via drag-and-drop (with recursive subfolder scanning, instant peak preview, and calibrated multi-track audition). The toolbar also provides the session-level **Faders: `Preserve Mix` | `Unity`** switch so you can decide upfront — without editing your saved DAW presets — whether Phases 2 and 3 should preserve incoming file-level balance or start with unity `0.0 dB` faders.
 
 SessionPrep leaves original source files untouched and writes working outputs into dedicated subfolders inside the session directory:
 

@@ -19,13 +19,13 @@ from ..file_io import atomic_writer
 from ..models import DawCommand, DawCommandResult, DawprojectDawState, ParamSpec, SessionContext, TrackContext
 from ..signal_flow import (
     GAIN_MODE_CLIP_AND_FADER,
-    GAIN_MODE_CLIP_UNITY,
     GAIN_MODE_TRIM_AND_FADER,
-    GAIN_MODE_TRIM_UNITY,
     LeafAudioInput,
     SignalFlowGraph,
     TrackStagingPlan,
     build_signal_flow,
+    resolve_effective_gain_mode,
+    signal_flow_attenuate_only,
 )
 from ..strip_silence import (
     STRIP_SCOPE_GROUP_OPT_IN,
@@ -621,16 +621,21 @@ def _apply_signal_flow_and_trims(
         leaf_trim_min_db=cal_donor.trim_info.min_db if cal_donor else None,
         leaf_trim_max_db=cal_donor.trim_info.max_db if cal_donor else None,
     )
+    eff_mode = resolve_effective_gain_mode(
+        opts.gain_mode, preserve_balance=bool(session.preserve_incoming_balance),
+    )
     allow_conv = opts.stage_bus_faders and (
-        opts.gain_mode == GAIN_MODE_CLIP_AND_FADER
+        eff_mode == GAIN_MODE_CLIP_AND_FADER
         or (
             opts.apply_trim_gain
             and opts.insert_track_trim
             and has_calibrated_vst3_trim_donor(mmap.donors, preferred_plugin_id=pref)
-            and opts.gain_mode == GAIN_MODE_TRIM_AND_FADER
+            and eff_mode == GAIN_MODE_TRIM_AND_FADER
         )
     )
-    attenuate_only = opts.gain_mode not in (GAIN_MODE_TRIM_UNITY, GAIN_MODE_CLIP_UNITY)
+    attenuate_only = signal_flow_attenuate_only(
+        eff_mode, preserve_balance=bool(session.preserve_incoming_balance),
+    )
     graph = build_signal_flow(
         mmap.mixer, None, dict(session.config),
         host_limits=limits, pan_law_db=opts.pan_law_db,
@@ -1017,10 +1022,15 @@ class DawProjectDawProcessor(DawProcessor):
                             rates.append(int(tc.samplerate))
                         if tc.channels and tc.channels > 0:
                             channels.append(int(tc.channels))
+        raw_gain_mode = str(cfg.get("dawproject_gain_mode", GAIN_MODE_TRIM_AND_FADER))
+        eff_gain_mode = resolve_effective_gain_mode(
+            raw_gain_mode,
+            preserve_balance=bool(session.preserve_incoming_balance) if session is not None else True,
+        )
         return audit_dawproject_template(
             self._template_path,
             trim_plugin=normalize_dawproject_trim_plugin(cfg.get("dawproject_trim_plugin")),
-            gain_mode=str(cfg.get("dawproject_gain_mode", GAIN_MODE_TRIM_AND_FADER)),
+            gain_mode=eff_gain_mode,
             insert_track_trim=bool(cfg.get("dawproject_insert_track_trim", True)),
             apply_trim_gain=bool(cfg.get("dawproject_apply_trim_gain", True)),
             track_sample_rates=tuple(rates),
@@ -1321,8 +1331,12 @@ class DawProjectDawProcessor(DawProcessor):
         cfg = session.config or {}
         dp_state = session.daw_state.get(self.id, {})
         overrides = dp_state.get("bus_fader_overrides")
+        raw_mode = str(cfg.get("dawproject_gain_mode", GAIN_MODE_TRIM_AND_FADER))
+        eff_mode = resolve_effective_gain_mode(
+            raw_mode, preserve_balance=bool(session.preserve_incoming_balance),
+        )
         return {
-            "gain_mode": str(cfg.get("dawproject_gain_mode", GAIN_MODE_TRIM_AND_FADER)),
+            "gain_mode": eff_mode,
             "insert_track_trim": bool(cfg.get("dawproject_insert_track_trim", True)),
             "trim_plugin": normalize_dawproject_trim_plugin(cfg.get("dawproject_trim_plugin")),
             "apply_trim_gain": bool(cfg.get("dawproject_apply_trim_gain", True)),

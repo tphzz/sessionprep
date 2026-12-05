@@ -275,6 +275,7 @@ class BatchManager(QObject):
             transfer_manifest=state_dict.get("transfer_manifest", []),
             base_transfer_manifest=state_dict.get("base_transfer_manifest", []),
             project_name=state_dict.get("project_name", ""),
+            preserve_incoming_balance=bool(state_dict.get("preserve_incoming_balance", True)),
         )
         # Assuming topology and topology_applied are needed we could restore them too,
         # but for transfer, `transfer_manifest` and `output_tracks` (which we rebuilt during load) are key.

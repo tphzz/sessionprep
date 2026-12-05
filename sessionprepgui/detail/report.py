@@ -115,6 +115,20 @@ def render_summary_html(summary, *, show_faders=True, show_clean=True, session=N
         parts.append(f'<p style="color:{COLORS["metadata"]}; margin-top:0;">'
                      f'Session format: {esc(overview["most_common_sr"])} Hz / '
                      f'{esc(overview.get("most_common_bd", "?"))}</p>')
+    if session is not None:
+        if session.preserve_incoming_balance:
+            bal_html = (
+                f'Faders: Preserve Mix (inverse faders) &middot; '
+                f'<a href="balance:unity" style="color:{COLORS["information"]}; text-decoration:none;">'
+                f'Switch to Unity</a>'
+            )
+        else:
+            bal_html = (
+                f'Faders: Unity (0.0 dB &mdash; incoming mix balance ignored) &middot; '
+                f'<a href="balance:preserve" style="color:{COLORS["information"]}; text-decoration:none;">'
+                f'Switch to Preserve Mix</a>'
+            )
+        parts.append(f'<p style="color:{COLORS["metadata"]}; margin-top:0; margin-bottom:6px;">{bal_html}</p>')
     parts.append(f'<p style="color:{COLORS["metadata"]}; margin-top:0; margin-bottom:8px;">'
                  f'Attention {counts["attention"]} &middot; Information {counts["information"]}</p>')
     tracks = {t.filename: t for t in session.tracks} if session else {}
@@ -638,13 +652,14 @@ def _append_processor_parts(parts: list, track, proc_map: dict, *, verbose: bool
     for proc_id, pr in (track.processor_results or {}).items():
         proc_inst = proc_map.get(proc_id)
         if proc_inst:
-            html_fragment = proc_inst.render_html(pr, track, verbose=verbose)
+            render = proc_inst.render_html
+            extra_kw = {"show_balance_toggle": True} if _accepts(render, "show_balance_toggle") else {}
+            html_fragment = render(pr, track, verbose=verbose, **extra_kw)
             if not html_fragment:
                 continue
-            render = proc_inst.render_html
-            compact_fragment = _layout_variant(render, (pr, track), verbose, html_fragment, compact=True)
+            compact_fragment = _layout_variant(render, (pr, track), verbose, html_fragment, compact=True, **extra_kw)
             narrow_fragment = _layout_variant(
-                render, (pr, track), verbose, compact_fragment, compact=True, narrow=True
+                render, (pr, track), verbose, compact_fragment, compact=True, narrow=True, **extra_kw
             )
         else:
             html_fragment = compact_fragment = narrow_fragment = (

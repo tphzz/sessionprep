@@ -230,7 +230,10 @@ class SessionPersistenceController(QObject):
         self._state.topo_source_tracks = list(tracks)
         self._state.topo_topology = None
         self._state.session = SessionContext(
-            tracks=tracks, config={}, project_name=project_name
+            tracks=tracks,
+            config={},
+            project_name=project_name,
+            preserve_incoming_balance=self._state.preserve_incoming_balance,
         )
         self.workspace_opened.emit(path)
         self.phase1_analysis_requested.emit()
@@ -306,6 +309,7 @@ class SessionPersistenceController(QObject):
             "base_transfer_manifest": session.base_transfer_manifest if session else [],
             "use_processed": self._daw_ctrl.page.use_processed_cb.isChecked(),
             "recursive_scan": self._state.recursive_scan,
+            "preserve_incoming_balance": self._state.preserve_incoming_balance,
             "project_name": session.project_name if session else "",
         }
 
@@ -434,6 +438,8 @@ class SessionPersistenceController(QObject):
         if prepare_state == "ready" and (analysis_changed or repair_defaults_changed):
             prepare_state = "stale"
 
+        preserve_balance = bool(data.get("preserve_incoming_balance", True))
+        self._state.preserve_incoming_balance = preserve_balance
         session = SessionContext(
             tracks=data["tracks"],
             config=session_config_flat,
@@ -445,6 +451,7 @@ class SessionPersistenceController(QObject):
             transfer_manifest=data.get("transfer_manifest", []),
             base_transfer_manifest=data.get("base_transfer_manifest", []),
             project_name=data.get("project_name", ""),
+            preserve_incoming_balance=preserve_balance,
         )
         return session, analysis_changed, repair_defaults_changed
 

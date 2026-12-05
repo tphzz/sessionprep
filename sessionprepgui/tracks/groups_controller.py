@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from sessionpreplib.gain_staging import apply_group_gains
+from sessionpreplib.gain_staging import apply_group_gains, sync_output_track_gain_state
 from sessionpreplib.strip_silence import default_group_strip_silence
 
 from ..settings import build_defaults
@@ -725,6 +725,7 @@ class GroupsController(QObject):
                 headroom_db=session.config.get("fader_headroom_db", 8.0),
                 anchor=session.config.get("anchor"),
             )
+            sync_output_track_gain_state(session)
             if any(
                 pr.gain_db != gain or pr.data.get("fader_offset", 0.0) != fader
                 for pr, gain, fader in previous

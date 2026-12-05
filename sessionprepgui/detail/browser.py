@@ -100,6 +100,7 @@ class ReportBrowser(_HelpBrowser):
     verificationRetryRequested = Signal()
     repairRequested = Signal(str)
     peakJumpRequested = Signal(int)
+    balanceToggleRequested = Signal(bool)
     reportChanged = Signal()
 
     def __init__(self, help_map, parent=None):
@@ -469,7 +470,7 @@ class ReportBrowser(_HelpBrowser):
                 href = cursor.charFormat().anchorHref()
             if QUrl(href).scheme() in {"report-review", "report-details", "report-help", "report-visualize",
                                        "report-repair", "report-repairs", "report-original", "report-corrected",
-                                       "report-retry", "peak"}:
+                                       "report-retry", "peak", "balance"}:
                 self.activate_report_link(QUrl(href))
                 event.accept()
                 return
@@ -486,6 +487,10 @@ class ReportBrowser(_HelpBrowser):
     def activate_report_link(self, url):
         scheme = url.scheme()
         key = unquote(url.path(QUrl.ComponentFormattingOption.FullyEncoded))
+        if scheme == "balance":
+            if key in ("preserve", "unity"):
+                self.balanceToggleRequested.emit(key == "preserve")
+            return
         if scheme == "report-review":
             if self._mode == "summary" and key in self._review_files:
                 self.reviewRequested.emit(key)

@@ -54,7 +54,7 @@ from sessionpreplib.repairs import RepairRecipe
 # Version & migration table
 # ---------------------------------------------------------------------------
 
-CURRENT_VERSION: int = 8
+CURRENT_VERSION: int = 9
 
 
 def _migrate_v7_processor_result(pr: dict[str, Any], orig_override: str | None) -> None:
@@ -156,6 +156,11 @@ _MIGRATIONS: dict[int, Callable[[dict], dict]] = {
     },
     6: lambda d: {**d, "version": 7},
     7: _migrate_v7_to_v8,
+    8: lambda d: {
+        **d,
+        "preserve_incoming_balance": True,
+        "version": 9,
+    },
 }
 
 
@@ -717,6 +722,7 @@ def serialize_session_state(data: dict) -> dict:
         ],
         "use_processed": data.get("use_processed", False),
         "recursive_scan": data.get("recursive_scan", False),
+        "preserve_incoming_balance": bool(data.get("preserve_incoming_balance", True)),
         "project_name": data.get("project_name", ""),
         "active_daw_processor_id": data.get("active_daw_processor_id"),
     }
@@ -799,6 +805,7 @@ def deserialize_session_state(raw: dict) -> dict:
     for key, kind in (
         ("source_dir", str), ("project_name", str), ("active_config_preset", str),
         ("use_processed", bool), ("topology_applied", bool), ("recursive_scan", bool),
+        ("preserve_incoming_balance", bool),
         ("session_groups", list), ("tracks", dict), ("output_tracks", dict), ("daw_state", dict),
         ("prepare_errors", list), ("output_gain_adjustments", dict), ("prepare_state", str),
     ):
@@ -867,6 +874,7 @@ def deserialize_session_state(raw: dict) -> dict:
         ],
         "use_processed": raw.get("use_processed", False),
         "recursive_scan": raw.get("recursive_scan", False),
+        "preserve_incoming_balance": raw.get("preserve_incoming_balance", True),
         "project_name": raw.get("project_name", ""),
         "active_daw_processor_id": raw.get("active_daw_processor_id"),
         "migrated_from_v7": bool(raw.get("_migrated_from_v7", False)),

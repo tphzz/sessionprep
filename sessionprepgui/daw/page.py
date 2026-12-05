@@ -413,6 +413,25 @@ class DawSetupPage(QWidget):
         banner.hide()
         return banner
 
+    @staticmethod
+    def _build_amber_notice_banner(object_name: str) -> tuple[QWidget, QLabel]:
+        banner = QWidget()
+        banner.setObjectName(object_name)
+        banner.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        banner.setStyleSheet(
+            f"QWidget#{object_name} {{ background-color: #2a251b; border: 1px solid #5c4a26; "
+            f"border-left: 3px solid {COLORS['attention']}; border-radius: 2px; }}"
+        )
+        lay = QHBoxLayout(banner)
+        lay.setContentsMargins(8, 4, 8, 4)
+        lay.setSpacing(6)
+        label = QLabel("")
+        label.setWordWrap(True)
+        label.setStyleSheet(f"border: none; background: transparent; color: {COLORS['attention']};")
+        lay.addWidget(label, 1)
+        banner.hide()
+        return banner, label
+
     def _build_routing_tab(self) -> QWidget:
         tab = QWidget()
         self._routing_tab_layout = QVBoxLayout(tab)
@@ -448,24 +467,13 @@ class DawSetupPage(QWidget):
         self.ptx_summary_bar.hide()
         self._routing_tab_layout.addWidget(self.ptx_summary_bar)
 
-        self.no_donor_banner = QWidget()
-        self.no_donor_banner.setObjectName("dawNoDonorBanner")
-        self.no_donor_banner.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        self.no_donor_banner.setStyleSheet(
-            f"QWidget#dawNoDonorBanner {{ background-color: #2a251b; border: 1px solid #5c4a26; "
-            f"border-left: 3px solid {COLORS['attention']}; border-radius: 2px; }}"
-        )
-        nd_lay = QHBoxLayout(self.no_donor_banner)
-        nd_lay.setContentsMargins(8, 4, 8, 4)
-        nd_lay.setSpacing(6)
-        self.no_donor_label = QLabel("")
-        self.no_donor_label.setWordWrap(True)
-        self.no_donor_label.setStyleSheet(
-            f"border: none; background: transparent; color: {COLORS['attention']};"
-        )
-        nd_lay.addWidget(self.no_donor_label, 1)
-        self.no_donor_banner.hide()
+        self.no_donor_banner, self.no_donor_label = self._build_amber_notice_banner("dawNoDonorBanner")
         self._routing_tab_layout.addWidget(self.no_donor_banner)
+
+        self.gain_staging_warning_banner, self.gain_staging_warning_label = self._build_amber_notice_banner(
+            "dawGainStagingWarningBanner"
+        )
+        self._routing_tab_layout.addWidget(self.gain_staging_warning_banner)
 
         self.folder_tree = _FolderDropTree()
         self.folder_tree.setHeaderLabels(["Folder / Track"])
@@ -551,6 +559,15 @@ class DawSetupPage(QWidget):
         else:
             self.no_donor_label.setText("")
             self.no_donor_banner.hide()
+
+    def set_gain_staging_warning(self, message: str) -> None:
+        """Show or hide the amber right-pane gain-staging notice (e.g. fader_only + unprocessed + Unity)."""
+        if message:
+            self.gain_staging_warning_label.setText(f"\u26a0  {message}")
+            self.gain_staging_warning_banner.show()
+        else:
+            self.gain_staging_warning_label.setText("")
+            self.gain_staging_warning_banner.hide()
 
     def show_rollback_notice(self, detail: str) -> None:
         self.rollback_label.setText(f"\u2715  {detail}")

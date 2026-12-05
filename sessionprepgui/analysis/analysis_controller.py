@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
 from shiboken6 import isValid
 
 from sessionpreplib.detectors import default_detectors
+from sessionpreplib.gain_staging import apply_group_gains, sync_output_track_gain_state
 from sessionpreplib.models import LifecyclePhase, SessionContext, TrackContext
 from sessionpreplib.pipeline import Pipeline
 from sessionpreplib.repair_plan import check_source_signature
@@ -78,6 +79,7 @@ class AnalysisPrepareController(QObject):
     prepare_completed = Signal(object)              # SessionContext
     prepare_state_changed = Signal()
     save_enabled_changed = Signal(bool)
+    balance_mode_changed = Signal(bool)             # True=Preserve Mix, False=Unity
     peak_build_requested = Signal(object, object, object)  # (tracks, base_dir, additional_groups)
 
     def __init__(
@@ -287,6 +289,7 @@ class AnalysisPrepareController(QObject):
             self._on_reopened_sources_checked(session)
             return
 
+        session.preserve_incoming_balance = self._state.preserve_incoming_balance
         self._state.session = session
         self._state.topo_topology = build_default_topology(session.tracks)
         self._topology_ctrl.populate()
@@ -353,6 +356,46 @@ class AnalysisPrepareController(QObject):
         else:
             self._on_analyze_error(message)
 
+    @Slot(bool)
+    def set_preserve_incoming_balance(self, preserve: bool) -> None:
+        """Toggle session fader balance mode instantaneously without audio reanalysis."""
+        flag = bool(preserve)
+        changed = self._state.preserve_incoming_balance != flag
+        self._state.preserve_incoming_balance = flag
+        session = self._state.session
+        multi_source_conflict = False
+        if session is not None:
+            session.preserve_incoming_balance = flag
+            if session.processors:
+                linked = {
+                    name for name, is_linked in self._groups_ctrl.gain_linked_map().items() if is_linked
+                }
+                apply_group_gains(
+                    session,
+                    linked_groups=linked,
+                    headroom_db=session.config.get("fader_headroom_db", 8.0),
+                    anchor=session.config.get("anchor"),
+                )
+                multi_source_conflict = sync_output_track_gain_state(session)
+                if multi_source_conflict and session.prepare_state == "ready":
+                    session.prepare_state = "stale"
+                    self.update_prepare_button()
+                    self.prepare_state_changed.emit()
+            self._detail_ctrl.render_summary()
+            if self._state.current_track and self._state.current_track.status == "OK":
+                self._detail_ctrl.refresh_file_report(self._state.current_track)
+            if session.transfer_manifest:
+                self._table_ctrl.populate_setup_table()
+        self._config_ctrl.refresh_signal_chain_previews()
+        self.balance_mode_changed.emit(flag)
+        if multi_source_conflict:
+            self._shell.show_status(
+                "Faders: Preserve Mix \u2014 multi-source prepared track(s) require re-Prepare to restore balance."
+            )
+        elif changed and (self._state.topology_dir is not None or (session is not None and session.transfer_manifest)):
+            label = "Preserve Mix (inverse faders)" if flag else "Unity (0.0 dB)"
+            self._shell.show_status(f"Faders: {label} \u2014 Phase 2 & 3 updated, no re-apply needed.")
+
     # ── Phase 2 Analysis ─────────────────────────────────────────────────
 
     def _snapshot_track_settings(self) -> dict[str, dict[str, Any]]:
@@ -416,6 +459,7 @@ class AnalysisPrepareController(QObject):
             config,
             recursive=self._state.recursive_scan,
             track_settings=track_settings,
+            preserve_incoming_balance=self._state.preserve_incoming_balance,
             parent=self,
         )
         worker.finished.connect(worker.deleteLater)
@@ -489,6 +533,7 @@ class AnalysisPrepareController(QObject):
             session.base_transfer_manifest = prev.base_transfer_manifest
             session.daw_state = prev.daw_state
 
+        session.preserve_incoming_balance = self._state.preserve_incoming_balance
         self._state.session = session
         self._state.summary = summary
         self._phase2.analyze_action.setEnabled(True)

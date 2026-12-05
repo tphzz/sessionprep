@@ -2,7 +2,7 @@
 
 Free, open-source, offline mix-session preparation tool for macOS, Windows, and Linux.
 
-Every mixing engineer prepares sessions differently. SessionPrep offers one structured, adjustable workflow across three phases — organizing track layout, running technical diagnostics and optional repairs, and creating a gain-staged, color-coded, routed session from your own mix template while keeping the incoming balance intact. Original client files and mix templates are never modified.
+Every mixing engineer prepares sessions differently. SessionPrep offers one structured, adjustable workflow across three phases — organizing track layout, running technical diagnostics and optional repairs, and creating a gain-staged, color-coded, routed session from your own mix template, whether you want to preserve a post-fader rough mix or start raw multitracks cleanly with unity faders. Original client files and mix templates are never modified.
 
 Static preflight and gain staging only — no compression, limiting, saturation, or AI mixing.
 
@@ -110,7 +110,7 @@ Static preflight and gain staging only — no compression, limiting, saturation,
 SessionPrep keeps you in control at every step while automating the repetitive prep work:
 
 ### Phase 1 — Track Layout
-Sort out messy client exports before analysis runs. Compare incoming and planned layouts side by side to drop silent files, collapse dual-mono stereo bounces to mono, extract the active channel from one-sided silent stereo files, split stereo files, rejoin split L/R files, merge mono doubles into stereo, and audition single or multiple selected tracks right inside the waveform view.
+Sort out messy client exports before analysis runs. Compare incoming and planned layouts side by side to drop silent files, collapse dual-mono stereo bounces to mono, extract the active channel from one-sided silent stereo files, split stereo files, rejoin split L/R files, merge mono doubles into stereo, and audition single or multiple selected tracks right inside the waveform view. Choose the session's **Faders** mode (`Preserve Mix` or `Unity`) directly from the toolbar after hearing whether the incoming files carry a usable rough balance.
 
 ### Phase 2 — Diagnostics, Repairs & Track Gain Staging
 - **Preflight checks:** Catches format/length mismatches, digital clipping, DC offset, stereo phase/mono fold-down issues, subsonic rumble, ultrasonic content, and outlier loud bursts — with per-detector overlays in a detachable waveform/spectrogram viewer.
@@ -136,14 +136,14 @@ gain = min(target_rms - rms_anchor, target_peak - sample_peak, max_gain)
 
 By default it aims for `-18 dBFS` unweighted RMS (anchored to P95 of gated active audio so loud sections like choruses set the level rather than silence or one stray shout) with a `-6 dBFS` sample-peak ceiling — both adjustable. Sharp high-crest sources like drums hit the peak ceiling first; sustained tracks like controlled vocals, bass, or pads hit the RMS target first while peaks stay below `-6 dBFS`.
 
-By default, each track's pre-insert gain is paired with an inverse post-insert fader offset (plus a shared headroom shift if needed) to keep the incoming file-level balance intact — preserving the rough mix's static balance on post-fader exports (unity-fader modes are also available for pre-fader exports). Linked multi-mic groups share the lowest individual gain so kit and stereo balance stay untouched, and any track can be overridden to Auto, Peak, RMS, or Skip.
+By default (**Faders: Preserve Mix**), each track's pre-insert gain is paired with an inverse post-insert fader offset (plus a shared headroom shift if needed) to keep the incoming file-level balance intact — preserving the rough mix's static balance on post-fader exports. If the multitracks were exported raw/pre-fader without a rough balance worth keeping, switch the session to **Faders: Unity** in Phase 1 (or from Phase 2's Summary/File reports, or via `--unity-faders` in the CLI): SessionPrep still applies full Peak-Capped RMS pre-insert gain and linked multi-mic group gains, while leaving track and bus faders cleanly at `0.0 dB` unity. Any track can still be overridden to Auto, Peak, RMS, or Skip.
 
 ### Multi-stage bus staging (Pro Tools & DAWproject)
 Because track faders put the original balance back into your mixer, summing tracks into subgroups, stems, and a mix bus reintroduces level spread. SessionPrep sums your time-aligned audio offline through your template's real bus tree and applies the same Peak-Capped RMS rule at each insert-bearing bus:
 
 ![Multi-Stage Peak-Capped RMS Gain Staging](docs/diagrams/multi-stage-gain-staging.png)
 
-*Summing folders without inserts stay at unity; each insert-bearing bus gets a first-slot trim paired with an inverse bus fader so unequal routing depths stay balanced, while in balance-preserving modes the Mix Bus gets a single attenuate-only trim with its fader left untouched.*
+*Summing folders without inserts stay at unity; each insert-bearing bus gets a first-slot trim to level its summed inputs into inserts. In `Preserve Mix` mode, intermediate busses pair that trim with an inverse bus fader so unequal routing depths stay balanced while the Mix Bus gets an attenuate-only trim; in `Unity` mode, every staged bus still receives its first-slot trim while keeping all bus faders at `0.0 dB`.*
 
 - **Supported trim plugins & slot safety:** Uses stock Avid Trim (Pro Tools), DMG Audio TrackControl (AAX / VST3), or Process.Audio Protility (AAX / VST3). Existing first-slot trims are adjusted in place and SessionPrep never overwrites another plugin already sitting in Slot A / Slot 1.
 - **Why offline instead of a plugin:** Track plugins cannot read your template's routing tree or write native DAW clip gain and bus faders, and summed bus levels depend on how waveforms combine across the entire song.

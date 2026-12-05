@@ -21,6 +21,7 @@ from ..detectors.silence import SilenceDetector
 from ..models import SessionContext, TrackContext
 from .models import (
     GAIN_MODE_CLIP_AND_FADER,
+    GAIN_MODE_CLIP_UNITY,
     GAIN_MODE_FADER_ONLY,
     GAIN_MODE_NONE,
     GAIN_MODE_TRIM_AND_FADER,
@@ -280,6 +281,36 @@ def compute_bus_target_fader(
     return round(max(limits.fader_min_db, min(upper, raw)), 1)
 
 
+def resolve_effective_gain_mode(gain_mode: str, *, preserve_balance: bool = True) -> str:
+    """Resolve effective DAW gain mode given session-level *preserve_balance*.
+
+    Leaves *gain_mode* untouched when ``preserve_balance=True`` or when the
+    preset already selects a unity/none mode; otherwise maps balance-preserving
+    modes to their unity-fader equivalents so user DAW presets stay intact.
+    """
+    if preserve_balance:
+        return gain_mode
+    if gain_mode == GAIN_MODE_CLIP_AND_FADER:
+        return GAIN_MODE_CLIP_UNITY
+    if gain_mode == GAIN_MODE_TRIM_AND_FADER:
+        return GAIN_MODE_TRIM_UNITY
+    if gain_mode == GAIN_MODE_FADER_ONLY:
+        return GAIN_MODE_NONE
+    return gain_mode
+
+
+def signal_flow_attenuate_only(eff_mode: str, *, preserve_balance: bool = True) -> bool:
+    """Return whether Signal Flow bus staging should preserve rough-mix balance (attenuate-only).
+
+    When ``preserve_balance=False`` (``Faders: Unity``), every staged bus runs
+    ``trim_only`` with unity bus faders regardless of whether *eff_mode* resolved
+    to ``clip_gain_unity``, ``trim_unity``, or ``none`` (e.g. ``fader_only`` + prepared WAVs).
+    """
+    if not preserve_balance:
+        return False
+    return eff_mode not in (GAIN_MODE_CLIP_UNITY, GAIN_MODE_TRIM_UNITY)
+
+
 def planned_normalization_gains(session: SessionContext, track: TrackContext) -> tuple[float, float]:
     """Return ``(forward_gain_db, inverse_fader_db)`` planned for *track*."""
     proc_id = "bimodal_normalize"
@@ -287,16 +318,18 @@ def planned_normalization_gains(session: SessionContext, track: TrackContext) ->
     enabled = bool(session.config.get(f"{proc_id}_enabled", True))
     skipped = proc_id in track.processor_skip or proc_id in source.processor_skip
     result = track.processor_results.get(proc_id) or source.processor_results.get(proc_id)
+    preserve = bool(session.preserve_incoming_balance)
     if result is not None:
         if enabled and not skipped and not result.error and result.classification not in INACTIVE_NORMALIZATION_CLASSIFICATIONS:
             gain = float(result.gain_db)
-            fader = float(result.data.get("fader_offset", -gain))
+            fader = float(result.data.get("fader_offset", -gain)) if preserve else 0.0
             if math.isfinite(gain) and math.isfinite(fader):
-                return gain, fader
+                return gain + 0.0, fader + 0.0
         return 0.0, 0.0
     manual = track.manual_gain_db if track.manual_gain_db is not None else source.manual_gain_db
     if manual is not None and math.isfinite(float(manual)):
-        return float(manual), -float(manual)
+        gain_val = float(manual)
+        return gain_val + 0.0, ((-gain_val if preserve else 0.0) + 0.0)
     return 0.0, 0.0
 
 
@@ -321,7 +354,9 @@ def resolve_track_staging(
         clip-gain or leaf-trim range and the inverse fader is symmetrically adjusted so
         rough-mix balance remains exact.
     """
+    preserve_session = bool(session.preserve_incoming_balance)
     mode = gain_mode if gain_mode in VALID_GAIN_MODES else GAIN_MODE_CLIP_AND_FADER
+    mode = resolve_effective_gain_mode(mode, preserve_balance=preserve_session)
     forward_gain, planned_fader = planned_normalization_gains(session, track)
     media = resolve_transfer_audio(session, track)
     proc_path = track.processed_filepath
@@ -330,17 +365,22 @@ def resolve_track_staging(
         == os.path.normcase(os.path.realpath(proc_path))
     )
     baked = forward_gain if is_prepared else 0.0
+    use_trim = mode in (GAIN_MODE_TRIM_AND_FADER, GAIN_MODE_TRIM_UNITY)
+    preserve_balance = preserve_session and mode in (
+        GAIN_MODE_CLIP_AND_FADER,
+        GAIN_MODE_TRIM_AND_FADER,
+        GAIN_MODE_FADER_ONLY,
+    )
+    eff_prepared_fader = (media.fader_db + 0.0) if preserve_balance else 0.0
     if mode == GAIN_MODE_NONE:
-        return TrackStagingPlan(media.filepath, baked_gain_db=baked, prepared_fader_db=media.fader_db)
+        return TrackStagingPlan(media.filepath, baked_gain_db=baked, prepared_fader_db=eff_prepared_fader)
     if mode == GAIN_MODE_FADER_ONLY:
         return TrackStagingPlan(
             media.filepath,
-            fader_db=media.fader_db if is_prepared else 0.0,
+            fader_db=eff_prepared_fader if is_prepared else 0.0,
             baked_gain_db=baked,
-            prepared_fader_db=media.fader_db,
+            prepared_fader_db=eff_prepared_fader,
         )
-    use_trim = mode in (GAIN_MODE_TRIM_AND_FADER, GAIN_MODE_TRIM_UNITY)
-    preserve_balance = mode in (GAIN_MODE_CLIP_AND_FADER, GAIN_MODE_TRIM_AND_FADER)
     pre_db = 0.0 if is_prepared else forward_gain
     eff_planned_fader = planned_fader
     if not is_prepared and limits is not None:
@@ -348,12 +388,12 @@ def resolve_track_staging(
         if abs(clamped_pre - pre_db) > 1e-9:
             eff_planned_fader = eff_planned_fader + (pre_db - clamped_pre)
             pre_db = clamped_pre
-    fader_db = (media.fader_db if is_prepared else eff_planned_fader) if preserve_balance else 0.0
+    fader_db = (eff_prepared_fader if is_prepared else (eff_planned_fader + 0.0)) if preserve_balance else 0.0
     return TrackStagingPlan(
         filepath=media.filepath,
         clip_gain_db=0.0 if use_trim else pre_db,
         trim_gain_db=pre_db if use_trim else 0.0,
         fader_db=fader_db,
         baked_gain_db=baked,
-        prepared_fader_db=media.fader_db,
+        prepared_fader_db=eff_prepared_fader,
     )

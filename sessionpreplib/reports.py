@@ -91,9 +91,14 @@ def _report_group_lines(session: SessionContext, outcomes: dict[str, dict[str, A
 
 
 def _report_fader_lines(session: SessionContext, outcomes: dict[str, dict[str, Any]]) -> list[str]:
+    heading = (
+        "FADER POSITIONS (Set these in your DAW to restore original balance)"
+        if session.preserve_incoming_balance
+        else "FADER POSITIONS (Unity 0.0 dB — incoming mix balance ignored)"
+    )
     lines = [
         "-" * 80,
-        "FADER POSITIONS (Set these in your DAW to restore original balance)",
+        heading,
         "-" * 80, "",
         f"{'TRACK':<32} {'STATUS':<8} {'APPLIED GAIN':>12} {'FADER':>12}  TYPE / REPAIRS",
         "-" * 80,
@@ -213,8 +218,17 @@ def generate_report(
     lines.extend([
         "", "=" * 80, "HOW TO USE:",
         "1. Import the files marked written into your DAW",
-        "2. Apply the fader offsets (manually or via automation from the JSON export)",
-        "3. These offsets compensate the normalization gain applied to the prepared audio",
+        *(
+            [
+                "2. Apply the fader offsets (manually or via automation from the JSON export)",
+                "3. These offsets compensate the normalization gain applied to the prepared audio",
+            ]
+            if session.preserve_incoming_balance
+            else [
+                "2. Leave track faders at 0.0 dB unity (incoming mix balance ignored)",
+                "3. Technical Peak-Capped RMS gain is already baked into the prepared audio",
+            ]
+        ),
         "=" * 80,
     ])
     report_text = "\n".join(lines)
@@ -251,6 +265,7 @@ def save_json(
                 "rms_anchor": config.get("rms_anchor", "percentile"),
                 "rms_percentile": config.get("rms_percentile", 95.0),
                 "tail_hop_ms": config.get("tail_hop_ms", 10),
+                "preserve_incoming_balance": bool(session.preserve_incoming_balance),
             }
         },
         "tracks": tracks_data,

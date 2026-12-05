@@ -12,6 +12,7 @@ import numpy as np
 import soundfile as sf
 
 from ..models import SessionContext, TrackContext
+from ..signal_flow import resolve_effective_gain_mode, signal_flow_attenuate_only
 from ..ptx import (
     AaxTrimAvailability,
     LeafAudioInput,
@@ -25,7 +26,6 @@ from ..ptx import (
 )
 from .protools_ptx import (
     GAIN_MODE_CLIP_AND_FADER,
-    GAIN_MODE_CLIP_UNITY,
     ProToolsTrackStaging,
     _find_folder_vca,
     log_ptx_audit_caveats,
@@ -369,11 +369,14 @@ def preview_protools_signal_flow(
     resolved_trim, allow_synth, avail, _trim_warn = resolve_protools_trim_availability(
         trim_plugin, aax_availability=aax_availability,
     )
+    eff_mode = resolve_effective_gain_mode(
+        gain_mode, preserve_balance=bool(session.preserve_incoming_balance),
+    )
     excluded: dict[str, str] = {}
     leaf_entries, leaf_gains = _inject_virtual_leaves(
         ptx, session, assignments, folders,
         _VirtualLeafOptions(
-            auto_route=auto_route, gain_mode=gain_mode,
+            auto_route=auto_route, gain_mode=eff_mode,
             auto_group_folders=auto_group_folders, link_template_vcas=link_template_vcas, group_type=group_type,
         ),
         excluded,
@@ -381,8 +384,10 @@ def preview_protools_signal_flow(
     _prune_preview_empty_branches(ptx, remove_unused_aux_tracks=remove_unused_aux_tracks)
     sf_cfg = dict(session.config)
     sf_cfg["protools_pan_law_db"] = pan_law_db
-    attenuate_only = gain_mode != GAIN_MODE_CLIP_UNITY
-    allow_convergence = gain_mode == GAIN_MODE_CLIP_AND_FADER and stage_bus_faders
+    attenuate_only = signal_flow_attenuate_only(
+        eff_mode, preserve_balance=bool(session.preserve_incoming_balance),
+    )
+    allow_convergence = eff_mode == GAIN_MODE_CLIP_AND_FADER and stage_bus_faders
     graph = build_annotated_signal_flow(
         ptx, None, sf_cfg,
         stage_bus_faders=stage_bus_faders,

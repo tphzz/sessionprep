@@ -607,6 +607,9 @@ class SessionPrepWindow(QMainWindow):
         self._topology_ctrl.topology_edited.connect(self._analysis_ctrl.mark_prepare_stale)
         self._topology_ctrl.layout_applied.connect(lambda _out_dir: self._analysis_ctrl.analyze())
         self._topology_ctrl.peak_prioritize_requested.connect(self._persistence_ctrl.prioritize_peak)
+        self._topology_ctrl.preserve_balance_toggled.connect(
+            self._analysis_ctrl.set_preserve_incoming_balance
+        )
 
         p2 = self._phase2_page
         p2.analyze_action.triggered.connect(self._analysis_ctrl.analyze)
@@ -686,11 +689,17 @@ class SessionPrepWindow(QMainWindow):
         self._config_ctrl.file_report_refresh_requested.connect(self._detail_ctrl.refresh_file_report)
         self._config_ctrl.waveform_issues_refresh_requested.connect(self._detail_ctrl.refresh_waveform_issues)
         self._config_ctrl.waveform_colormap_changed.connect(self._phase2_page.wf_panel.waveform.set_colormap)
+        self._config_ctrl.balance_toggle_requested.connect(
+            self._analysis_ctrl.set_preserve_incoming_balance
+        )
 
         self._detail_ctrl.repair_plan_requested.connect(
             lambda tracks, reval: self._analysis_ctrl.queue_repair_plan(tracks, revalidate_source=reval)
         )
         self._detail_ctrl.peak_prioritize_requested.connect(self._persistence_ctrl.prioritize_peak)
+        self._detail_ctrl.balance_toggle_requested.connect(
+            self._analysis_ctrl.set_preserve_incoming_balance
+        )
         self._repair_preview.revalidate_repair_requested.connect(
             lambda track: self._analysis_ctrl.queue_repair_plan([track], revalidate_source=True)
         )
@@ -703,6 +712,9 @@ class SessionPrepWindow(QMainWindow):
         self._daw_ctrl.open_log_viewer_requested.connect(self._on_open_log_viewer)
         self._daw_ctrl.session_config_overrides_changed.connect(
             lambda: self._config_ctrl.load_session_widgets(self._state.effective_session_config())
+        )
+        self._analysis_ctrl.balance_mode_changed.connect(
+            lambda _preserve: self._daw_ctrl.on_balance_mode_changed()
         )
         self._daw_ctrl.page.wf_toggle.toggled.connect(
             lambda expanded: (

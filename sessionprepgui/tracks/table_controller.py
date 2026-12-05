@@ -308,16 +308,20 @@ class TrackTableController(QObject):
     ) -> tuple[str, float, float]:
         from sessionpreplib.daw_processors.dawproject import DawProjectDawProcessor
         from sessionpreplib.daw_processors.protools import ProToolsDawProcessor
+        from sessionpreplib.signal_flow import resolve_effective_gain_mode
 
         active_dp = self._state.active_daw_processor
+        preserve = self._state.preserve_incoming_balance
         if isinstance(active_dp, ProToolsDawProcessor):
             flat = self._state.flat_config()
-            mode = str(flat.get("protools_gain_mode", "clip_gain_and_fader"))
+            raw_mode = str(flat.get("protools_gain_mode", "clip_gain_and_fader"))
+            mode = resolve_effective_gain_mode(raw_mode, preserve_balance=preserve)
             can_shift = mode == "clip_gain_and_fader" and bool(flat.get("protools_stage_bus_faders", True))
             return mode, (self._read_leaf_shift_db(dp_state) if can_shift else 0.0), 12.0
         if isinstance(active_dp, DawProjectDawProcessor):
             flat = self._state.flat_config()
-            mode = str(flat.get("dawproject_gain_mode", "trim_and_fader"))
+            raw_mode = str(flat.get("dawproject_gain_mode", "trim_and_fader"))
+            mode = resolve_effective_gain_mode(raw_mode, preserve_balance=preserve)
             ceiling = float(active_dp.fader_ceiling_db)
             topo = self._on_get_dawproject_topology() if self._on_get_dawproject_topology is not None else None
             has_cal = bool(getattr(topo, "has_calibrated_donor", False))
@@ -332,7 +336,7 @@ class TrackTableController(QObject):
                 )
             )
             return mode, (self._read_leaf_shift_db(dp_state) if can_shift else 0.0), ceiling
-        return "clip_gain_and_fader", 0.0, 12.0
+        return resolve_effective_gain_mode("clip_gain_and_fader", preserve_balance=preserve), 0.0, 12.0
 
     @Slot()
     def populate_setup_table(self) -> None:
@@ -452,16 +456,9 @@ class TrackTableController(QObject):
         cg_item.setForeground(QColor(COLORS["metadata"] if "(baked)" in clip_text else COLORS["text"]))
         table.setItem(row, 4, cg_item)
 
-        fg_item = _SortableItem(fader_text, fader_val)
-        fg_item.setFlags(fg_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-        fg_item.setForeground(QColor(COLORS["information"] if shifted_row else COLORS["text"]))
-        if shifted_row:
-            from sessionpreplib.daw_processors.dawproject import DawProjectDawProcessor
-
-            bus_word = "buses" if isinstance(self._state.active_daw_processor, DawProjectDawProcessor) else "busses"
-            fg_item.setToolTip(
-                f"Includes {leaf_shift_db:+.1f} dB global leaf headroom shift so downstream {bus_word} converge."
-            )
+        fg_item = self._make_setup_fader_item(
+            fader_text, fader_val, pt_gain_mode=pt_gain_mode, shifted_row=shifted_row, leaf_shift_db=leaf_shift_db,
+        )
         table.setItem(row, 5, fg_item)
 
         grp = entry.group
@@ -479,6 +476,35 @@ class TrackTableController(QObject):
             table.setItem(row, 7, strip_item)
 
         group_utils.apply_row_group_color(table, self._state, row, grp, gcm)
+
+    def _make_setup_fader_item(
+        self,
+        fader_text: str,
+        fader_val: float,
+        *,
+        pt_gain_mode: str,
+        shifted_row: bool,
+        leaf_shift_db: float,
+    ) -> _SortableItem:
+        fg_item = _SortableItem(fader_text, fader_val)
+        fg_item.setFlags(fg_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+        is_unity_fader = (not self._state.preserve_incoming_balance) or pt_gain_mode in (
+            "clip_gain_unity", "trim_unity", "none",
+        )
+        fg_color = (
+            COLORS["information"] if shifted_row
+            else COLORS["metadata"] if (is_unity_fader and abs(fader_val) < 0.05)
+            else COLORS["text"]
+        )
+        fg_item.setForeground(QColor(fg_color))
+        if shifted_row:
+            from sessionpreplib.daw_processors.dawproject import DawProjectDawProcessor
+
+            bus_word = "buses" if isinstance(self._state.active_daw_processor, DawProjectDawProcessor) else "busses"
+            fg_item.setToolTip(
+                f"Includes {leaf_shift_db:+.1f} dB global leaf headroom shift so downstream {bus_word} converge."
+            )
+        return fg_item
 
     @staticmethod
     def _fmt_signed_db(val: float) -> str:

@@ -65,6 +65,7 @@ class TrackDetailController(QObject):
 
     repair_plan_requested = Signal(object, bool)  # (tracks, revalidate_source)
     peak_prioritize_requested = Signal(str)       # source_key
+    balance_toggle_requested = Signal(bool)       # True=Preserve Mix, False=Unity
 
     def __init__(
         self,
@@ -125,6 +126,10 @@ class TrackDetailController(QObject):
         if self.detach_ctrl is not None and self._detail_tabs is not None:
             self._detail_tabs.currentChanged.connect(lambda _idx: self._sync_detach_visibility())
             self._sync_detach_visibility()
+        if self._summary_view is not None and hasattr(self._summary_view, "balanceToggleRequested"):
+            self._summary_view.balanceToggleRequested.connect(self.balance_toggle_requested.emit)
+        if self._file_report is not None and hasattr(self._file_report, "balanceToggleRequested"):
+            self._file_report.balanceToggleRequested.connect(self.balance_toggle_requested.emit)
 
     def set_phase_active(self, active: bool) -> None:
         """Follow Phase 2 + File sub-tab visibility for any detached waveform window."""

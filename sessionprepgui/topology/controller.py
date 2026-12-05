@@ -54,6 +54,7 @@ class TopologyController(QObject):
     topology_edited = Signal()
     layout_applied = Signal(str)  # output_dir
     peak_prioritize_requested = Signal(str)  # source_key
+    preserve_balance_toggled = Signal(bool)  # True=Preserve Mix, False=Unity
 
     def __init__(
         self,
@@ -126,6 +127,9 @@ class TopologyController(QObject):
         p.remove_empty_action.triggered.connect(self.remove_empty_outputs)
         p.collapse_action.triggered.connect(lambda *_: p.output_tree.collapseAll())
         p.expand_action.triggered.connect(lambda *_: p.output_tree.expandAll())
+        p.balance_selector.set_preserve_balance(self._state.preserve_incoming_balance)
+        p.balance_selector.preserve_balance_changed.connect(self.preserve_balance_toggled.emit)
+        self._state.preserve_balance_changed.connect(p.balance_selector.set_preserve_balance)
         p.apply_action.triggered.connect(self.apply_topology)
 
         p.input_tree.context_menu_requested.connect(self._on_input_context_menu)
