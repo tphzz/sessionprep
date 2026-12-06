@@ -16,6 +16,7 @@ from sessionpreplib.models import SessionContext, TrackContext
 from sessionpreplib.pipeline import Pipeline
 from sessionpreplib.processors.peak_capped_rms import PeakCappedRmsProcessor
 from sessionpreplib.reports import save_json
+from sessionpreplib.signal_flow.math import GAIN_MODE_CLIP_AND_FADER, resolve_track_staging
 
 
 def _evaluate(samples, rate, filename="Bass_01.wav", **settings):
@@ -224,7 +225,9 @@ def test_linked_and_bypassed_tracks_reach_receipts_and_manifest_with_one_headroo
     for entry in session.transfer_manifest:
         output = outputs[entry.output_filename]
         media = resolve_transfer_audio(session, output)
-        assert media.fader_db == pytest.approx(expected[entry.output_filename])
+        assert media.fader_db == 0.0
+        staging = resolve_track_staging(session, output, GAIN_MODE_CLIP_AND_FADER)
+        assert staging.fader_db == pytest.approx(expected[entry.output_filename])
         assert entry.group == ("Pair" if entry.output_filename != "Snare.wav" else None)
     pipeline.execute(session, str(tmp_path / "printed"))
     report_path = tmp_path / "results.json"

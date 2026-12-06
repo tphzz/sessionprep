@@ -22,6 +22,7 @@ from PySide6.QtGui import QKeyEvent
 from PySide6.QtWidgets import QApplication
 
 from qt_helpers import dispose_window
+from sessionprepgui import settings
 from sessionprepgui.controls import GainStagingSelector
 from sessionprepgui.mainwindow import SessionPrepWindow
 from sessionprepgui.session.io import (
@@ -179,7 +180,18 @@ def test_gain_staging_off_mode_math_and_lossless_roundtrip(tmp_path) -> None:
     assert not pr_restored.data.get("gain_staging_off")
 
 
-def test_phase2_gain_mode_disabled_in_off_mode_while_processing_stays_active(qapp, tmp_path) -> None:
+def _configure_offline_ptx_settings(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(settings, "get_app_dir", lambda: str(tmp_path / "settings"))
+    cfg = settings.build_defaults()
+    pt_cfg = cfg["config_presets"]["Default"]["daw_processors"]["protools"]
+    pt_cfg["protools_enabled"] = True
+    pt_cfg["protools_transfer_backend"] = "offline_ptx"
+    pt_cfg["protools_templates"] = [{"group": "Templates", "name": "Mix"}]
+    settings.save_config(cfg)
+
+
+def test_phase2_gain_mode_disabled_in_off_mode_while_processing_stays_active(qapp, tmp_path, monkeypatch) -> None:
+    _configure_offline_ptx_settings(monkeypatch, tmp_path)
     win = SessionPrepWindow()
     try:
         assert win.phase2_page.track_table.horizontalHeaderItem(3).text() == "Gain Mode"
@@ -356,7 +368,8 @@ def test_unity_gain_prepare_skips_untouched_promotes_overshoot_and_auto_routes(t
     assert not is_repaired_transfer_track(session, next(t for t in session.output_tracks if t.filename == "Bias.wav"))
 
 
-def test_phase3_repaired_traceability_no_use_processed_and_strip_silence_source(qapp, tmp_path) -> None:
+def test_phase3_repaired_traceability_no_use_processed_and_strip_silence_source(qapp, tmp_path, monkeypatch) -> None:
+    _configure_offline_ptx_settings(monkeypatch, tmp_path)
     win = SessionPrepWindow()
     try:
         assert not hasattr(win.daw_controller.page, "use_processed_cb")

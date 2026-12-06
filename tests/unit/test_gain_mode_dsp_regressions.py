@@ -15,6 +15,7 @@ pytest.importorskip("PySide6")
 from PySide6.QtWidgets import QApplication
 
 from qt_helpers import dispose_window
+from sessionprepgui import settings
 from sessionprepgui.detail.report import render_fader_table_html
 from sessionprepgui.mainwindow import SessionPrepWindow
 from sessionpreplib.audio import load_track
@@ -375,7 +376,18 @@ def test_signal_flow_off_summary_and_ptsl_max_bit_depth() -> None:
     assert sr_str == "SR_48000" and depth_str == "Bit32Float"
 
 
-def test_phase2_repair_edit_after_prepare_updates_phase3_summary_tooltip_and_strip_cache(qapp, tmp_path) -> None:
+def _configure_offline_ptx_settings(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(settings, "get_app_dir", lambda: str(tmp_path / "settings"))
+    cfg = settings.build_defaults()
+    pt_cfg = cfg["config_presets"]["Default"]["daw_processors"]["protools"]
+    pt_cfg["protools_enabled"] = True
+    pt_cfg["protools_transfer_backend"] = "offline_ptx"
+    pt_cfg["protools_templates"] = [{"group": "Templates", "name": "Mix"}]
+    settings.save_config(cfg)
+
+
+def test_phase2_repair_edit_after_prepare_updates_phase3_summary_tooltip_and_strip_cache(qapp, tmp_path, monkeypatch) -> None:
+    _configure_offline_ptx_settings(monkeypatch, tmp_path)
     win = SessionPrepWindow()
     try:
         sr = 48000
