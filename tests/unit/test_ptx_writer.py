@@ -1473,3 +1473,52 @@ def test_static_clip_gain_record_u64_and_patch_clip_gain_at(tmp_path: Path):
     clip = next(c for c in s_at.clips if c.name == "Kick-01")
     assert clip.start_sample == 4000 and clip.clip_gain_breakpoints[0].sample == 4000
     assert clip.clip_gain_breakpoints[0].gain_db == pytest.approx(-7.25, abs=1e-4)
+
+
+def test_fallback_258a_resize_shift_grow_shrink_and_guards():
+    """Headerless 0x2551 fallback shifts post-0x258A siblings on grow/shrink and rejects invalid inputs."""
+    from sessionpreplib.ptx.models import PtxChunk
+    from sessionpreplib.ptx.writer_index import _compute_2587_internal_shift, _fallback_258a_resize_shift
+
+    def _make_2587(a_body: bytes, sib_body: bytes = b"\x00" * 10, *, with_wcount: bool = False) -> PtxChunk:
+        c258a = build_zchunk(0x258A, a_body, version=1)
+        c258b = build_zchunk(0x258B, c258a, version=1)
+        sib = build_zchunk(0x2586, sib_body, version=1)
+        prefix = struct.pack("<I", 2) if with_wcount else b""
+        c2551 = build_zchunk(0x2551, prefix + c258b + sib, version=3)
+        raw = build_zchunk(0x2587, c2551, version=1)
+        return PtxChunk(offset=0x1000, size=len(raw) - 7, version=1, tag=0x2587, raw=raw)
+
+    base = _make_2587(b"\x11" * 20)
+    grown = _make_2587(b"\x11" * 36)
+    shrunk = _make_2587(b"\x11" * 8)
+    sib_edited = _make_2587(b"\x11" * 20, sib_body=b"\x00" * 26)
+    wcount_ch = _make_2587(b"\x11" * 36, with_wcount=True)
+
+    # Grow (+16): entries inside 0x258A stay unshifted, trailing sibling shifts by +16, outside stays 0
+    sh_grow = _compute_2587_internal_shift([base], [grown])
+    assert sh_grow is not None and sh_grow.inner_delta == 16
+    assert sh_grow.adjust(base.offset + 4) == 0
+    assert sh_grow.adjust(sh_grow.list_start - 1) == 0
+    assert sh_grow.adjust(sh_grow.list_start) == 16
+    assert sh_grow.adjust(base.offset + len(base.raw) - 1) == 16
+    assert sh_grow.adjust(base.offset + len(base.raw)) == 0
+
+    # Shrink (-12): entries inside 0x258A stay 0, trailing sibling shifts by -12
+    sh_shrink = _compute_2587_internal_shift([base], [shrunk])
+    assert sh_shrink is not None and sh_shrink.inner_delta == -12
+    assert sh_shrink.adjust(sh_shrink.list_start - 1) == 0
+    assert sh_shrink.adjust(sh_shrink.list_start) == -12
+
+    # Guards: zero delta, non-0x258A sibling resize, asymmetric wcount/headerless, missing tags, truncated raw
+    assert _compute_2587_internal_shift([base], [base]) is None
+    assert _compute_2587_internal_shift([base], [sib_edited]) is None
+    assert _compute_2587_internal_shift([base], [wcount_ch]) is None
+    assert _compute_2587_internal_shift([wcount_ch], [grown]) is None
+    truncated = PtxChunk(offset=0x1000, size=4, version=1, tag=0x2587, raw=b"Z\x01\x00\x04\x00\x00\x00")
+    no_258a = PtxChunk(
+        offset=0x1000, size=20, version=1, tag=0x2587,
+        raw=build_zchunk(0x2587, build_zchunk(0x2551, build_zchunk(0x258B, b"\x00" * 6, version=1), version=3), version=1),
+    )
+    assert _fallback_258a_resize_shift(truncated, grown) is None
+    assert _fallback_258a_resize_shift(no_258a, grown) is None

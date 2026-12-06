@@ -385,6 +385,46 @@ def _build_2587_window_intervals(
     return intervals
 
 
+def _locate_258a_span(raw: bytes) -> tuple[int, int] | None:
+    """Return ``(start, end)`` of ``0x2551 -> 0x258B -> 0x258A`` inside a ``0x2587`` raw chunk."""
+    p2551 = find_zchunk_offset(raw, 0x2551, 9)
+    if p2551 < 0:
+        return None
+    p2551_end = p2551 + 7 + struct.unpack_from("<I", raw, p2551 + 3)[0]
+    p258b = find_zchunk_offset(raw, 0x258B, p2551 + 9, p2551_end)
+    if p258b < 0:
+        return None
+    p258b_end = p258b + 7 + struct.unpack_from("<I", raw, p258b + 3)[0]
+    p258a = find_zchunk_offset(raw, 0x258A, p258b + 9, p258b_end)
+    if p258a < 0:
+        return None
+    return p258a, p258a + 7 + struct.unpack_from("<I", raw, p258a + 3)[0]
+
+
+def _fallback_258a_resize_shift(old_ch: PtxChunk, new_ch: PtxChunk) -> _Shift2587 | None:
+    """Fallback ``0x258A``-end resize shift for minimal/headerless ``0x2551`` chunks."""
+    inner_delta = len(new_ch.raw) - len(old_ch.raw)
+    if inner_delta == 0:
+        return None
+    old_span = _locate_258a_span(old_ch.raw)
+    new_span = _locate_258a_span(new_ch.raw)
+    if old_span is None or new_span is None:
+        return None
+    old_a_start, old_a_end = old_span
+    new_a_start, new_a_end = new_span
+    delta_a = new_a_end - old_a_end
+    if new_a_start != old_a_start or delta_a == 0 or delta_a != inner_delta:
+        return None
+    return _Shift2587(
+        chunk_start=old_ch.offset,
+        chunk_end=old_ch.offset + len(old_ch.raw),
+        list_start=old_ch.offset + old_a_end,
+        list_end=old_ch.offset + old_a_end,
+        intervals=(),
+        inner_delta=delta_a,
+    )
+
+
 def _compute_2587_internal_shift(
     old_chunks: list[PtxChunk],
     new_chunks: list[PtxChunk],
@@ -396,6 +436,8 @@ def _compute_2587_internal_shift(
         return None
     old_list = _locate_2551_window_list(old_ch)
     new_list = _locate_2551_window_list(new_ch)
+    if old_list is None and new_list is None:
+        return _fallback_258a_resize_shift(old_ch, new_ch)
     if old_list is None or new_list is None:
         return None
     old_start, old_end, old_items = old_list
