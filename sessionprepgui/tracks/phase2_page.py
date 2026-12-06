@@ -56,11 +56,24 @@ class Phase2Page(QWidget):
 
         self.main_splitter = content_splitter()
         self.main_splitter.addWidget(self._build_left_panel())
-        self.main_splitter.addWidget(self._build_right_panel(invert_scroll))
+        self.main_splitter.addWidget(self._build_right_panel())
         self.main_splitter.setStretchFactor(0, 3)
         self.main_splitter.setStretchFactor(1, 2)
         self.main_splitter.setSizes([620, 480])
-        self.main_layout.addWidget(self.main_splitter, 1)
+
+        self.wf_panel = WaveformPanel(analysis_mode=True)
+        self.wf_panel.waveform.set_invert_scroll(invert_scroll)
+        self.multi_badge_label = WaveformPanel.make_multi_track_badge(self.wf_panel)
+        self.wf_panel.set_header_status_badge(self.multi_badge_label)
+
+        self.v_splitter = content_splitter(Qt.Orientation.Vertical)
+        self.v_splitter.addWidget(self.main_splitter)
+        self.v_splitter.addWidget(self.wf_panel)
+        self.v_splitter.setCollapsible(1, False)
+        self.v_splitter.setStretchFactor(0, 3)
+        self.v_splitter.setStretchFactor(1, 1)
+        self.v_splitter.setSizes([640, 260])
+        self.main_layout.addWidget(self.v_splitter, 1)
 
     def _build_toolbar(self) -> None:
         self.toolbar = QToolBar("Analysis", self)
@@ -89,7 +102,7 @@ class Phase2Page(QWidget):
         table = _DraggableTrackTable()
         table.setColumnCount(len(TrackCol))
         table.setHorizontalHeaderLabels(
-            ["File", "Ch", "Analysis", "Mode", "Gain", "RMS Anchor", "Group", "Processing"]
+            ["File", "Ch", "Analysis", "Gain Mode", "Gain", "RMS Anchor", "Group", "Processing"]
         )
         table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
@@ -126,7 +139,7 @@ class Phase2Page(QWidget):
         self.track_table = table
         return inset_pane(table, (0, 0, 0, 0))
 
-    def _build_right_panel(self, invert_scroll: Any) -> QWidget:
+    def _build_right_panel(self) -> QWidget:
         self.right_stack = QStackedWidget()
         self.right_stack.setMinimumWidth(400)
 
@@ -138,14 +151,14 @@ class Phase2Page(QWidget):
         self.summary_view = self._make_report_browser()
         self.detail_tabs.addTab(self.summary_view, "Summary")
 
-        self.detail_tabs.addTab(self._build_file_tab_widgets(invert_scroll), "File")
+        self.detail_tabs.addTab(self._build_file_tab_widgets(), "File")
         self.detail_tabs.setTabEnabled(_TAB_FILE, False)
 
         self.right_stack.addWidget(self.detail_tabs)
         self.right_stack.setCurrentIndex(_PAGE_TABS)
         return self.right_stack
 
-    def _build_file_tab_widgets(self, invert_scroll: Any) -> QWidget:
+    def _build_file_tab_widgets(self) -> QWidget:
         self.file_splitter = content_splitter(Qt.Orientation.Vertical)
 
         self.file_report = self._make_report_browser()
@@ -153,14 +166,6 @@ class Phase2Page(QWidget):
         self.file_review = FileReviewPane(self.file_report_pane, self.file_splitter)
         self.repair_editor = self.file_review.editor
         self.file_splitter.addWidget(self.file_review)
-
-        self.wf_panel = WaveformPanel(analysis_mode=True)
-        self.wf_panel.waveform.set_invert_scroll(invert_scroll)
-        self.file_splitter.addWidget(self.wf_panel)
-        self.file_splitter.setCollapsible(1, False)
-        self.file_splitter.setStretchFactor(0, 3)
-        self.file_splitter.setStretchFactor(1, 1)
-        self.file_splitter.setSizes([620, 272])
         return self.file_splitter
 
     def add_groups_tab(self, widget: QWidget) -> None:

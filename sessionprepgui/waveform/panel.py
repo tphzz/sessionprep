@@ -307,6 +307,7 @@ class WaveformPanel(QWidget):
     def __init__(self, analysis_mode: bool = True, parent=None):
         super().__init__(parent)
         self._analysis_mode = analysis_mode
+        self._multi_track_mode = False
         self._expanded = True
         self._detached = False
         self._detachable = False
@@ -403,6 +404,19 @@ class WaveformPanel(QWidget):
         self._view_toolbar.add_control(button)
         self._set_header_tab_order()
 
+    @staticmethod
+    def make_multi_track_badge(parent: QWidget | None = None) -> QLabel:
+        """Create the canonical right-aligned blue multi-track summary pill."""
+        badge = QLabel("", parent)
+        badge.setObjectName("multiTrackSummaryBadge")
+        badge.setProperty("wantedVisible", False)
+        badge.setStyleSheet(
+            "QLabel#multiTrackSummaryBadge { background-color: #1b3550; color: #a6d4ff; "
+            "border: 1px solid #35608a; border-radius: 9px; padding: 1px 8px; "
+            "margin-right: 6px; font-size: 8.5pt; }"
+        )
+        return badge
+
     def set_header_status_badge(self, widget: QWidget) -> None:
         """Place a compact status pill directly before the 5 zoom buttons in the header."""
         header_row = self.preview_header.layout()
@@ -448,7 +462,7 @@ class WaveformPanel(QWidget):
             QToolButton { color: #ddd; background: transparent; border: 2px solid transparent;
                           padding: 0 6px; }
             QToolButton:hover { background: #3a3a3a; }
-            QToolButton:focus { border-color: #4499ff; }
+            QToolButton[keyboardFocus="true"]:focus { border-color: #4499ff; }
             QToolButton#waveformPreviewDisclosure:focus { border-color: transparent; }
             QToolButton#waveformPreviewDisclosure[keyboardFocus="true"]:focus {
                 border-color: #4499ff;
@@ -550,7 +564,9 @@ class WaveformPanel(QWidget):
 
     def set_audition_available(self, available: bool, reason="", *, show=True):
         self._show_audition_source = show
-        self._view_toolbar.set_wanted(self.source_selector, show and self._analysis_mode)
+        self._view_toolbar.set_wanted(
+            self.source_selector, show and self._analysis_mode and not self._multi_track_mode
+        )
         self.source_selector.buttons[1].setEnabled(available)
         self.source_selector.buttons[1].setToolTip("" if available else reason)
         if not available:
@@ -1096,16 +1112,23 @@ class WaveformPanel(QWidget):
         channels_to_keep: list[int] | None = None,
     ) -> list[str]:
         """Return per-lane display labels for a track or selected channel subset."""
-        if channels_to_keep is not None:
-            return [f"{name} Ch{c}" for c in channels_to_keep]
         names = WaveformPanel._CHANNEL_LABELS.get(orig_n_ch)
+        if channels_to_keep is not None:
+            return [
+                f"{name} ({names[c]})" if names and c < len(names) else f"{name} (Ch{c})"
+                for c in channels_to_keep
+            ]
         return [
-            f"{name} {names[c]}" if names and c < len(names) else f"{name} Ch{c}"
+            f"{name} ({names[c]})" if names and c < len(names) else f"{name} (Ch{c})"
             for c in range(orig_n_ch)
         ]
 
-    def update_play_mode_channels(self, n_channels: int,
-                                   labels: list[str] | None = None):
+    def update_play_mode_channels(
+        self,
+        n_channels: int,
+        labels: list[str] | None = None,
+        color_indices: list[int] | None = None,
+    ):
         """Rebuild per-channel entries in the play-mode combo.
 
         Parameters
@@ -1157,6 +1180,7 @@ class WaveformPanel(QWidget):
 
         self._play_mode_combo.blockSignals(False)
         self.waveform.set_channel_labels(labels)
+        self.waveform.set_channel_color_indices(color_indices)
         self._update_transport_compact()
 
     # ------------------------------------------------------------------
@@ -1172,31 +1196,46 @@ class WaveformPanel(QWidget):
 
         # Hide waveform-only toolbar controls in spectrogram mode
         row = self._view_toolbar
+        single_analysis = self._analysis_mode and not self._multi_track_mode
         row.set_wanted(self.wf_settings_btn, is_waveform)
         if hasattr(self, "band_btn"):
-            row.set_wanted(self.band_btn, self._analysis_mode and not is_waveform)
+            row.set_wanted(self.band_btn, single_analysis and not is_waveform)
             self._update_power_legend()
         if self._analysis_mode:
-            row.set_wanted(self.markers_toggle, is_waveform)
-            row.set_wanted(self.rms_lr_toggle, is_waveform)
-            row.set_wanted(self.rms_avg_toggle, is_waveform)
+            row.set_wanted(self.markers_toggle, single_analysis and is_waveform)
+            row.set_wanted(self.rms_lr_toggle, single_analysis and is_waveform)
+            row.set_wanted(self.rms_avg_toggle, single_analysis and is_waveform)
         # Show spectrogram-only controls
         row.set_wanted(self.spec_settings_btn, not is_waveform)
         self.display_mode_changed.emit(mode)
 
     # ------------------------------------------------------------------
-    # analysis_mode setter
+    # analysis_mode / multi-track mode setters
     # ------------------------------------------------------------------
+
+    def set_multi_track_mode(self, enabled: bool) -> None:
+        """Auto-hide single-track-only analysis controls while 2+ tracks are stacked."""
+        flag = bool(enabled)
+        if self._multi_track_mode == flag:
+            return
+        self._multi_track_mode = flag
+        self._sync_analysis_toolbar_visibility()
 
     def set_analysis_mode(self, enabled: bool):
         """Show or hide analysis-specific toolbar controls."""
         self._analysis_mode = enabled
+        self._sync_analysis_toolbar_visibility()
+
+    def _sync_analysis_toolbar_visibility(self) -> None:
+        single_analysis = self._analysis_mode and not self._multi_track_mode
         waveform_mode = self.wf_action.isChecked()
         if hasattr(self, "band_btn"):
-            self._view_toolbar.set_wanted(self.source_selector, enabled and self._show_audition_source)
-            self._view_toolbar.set_wanted(self.band_btn, enabled and not waveform_mode)
+            self._view_toolbar.set_wanted(
+                self.source_selector, single_analysis and self._show_audition_source
+            )
+            self._view_toolbar.set_wanted(self.band_btn, single_analysis and not waveform_mode)
             self._update_power_legend()
         for control in self._analysis_controls():
             # Waveform-only toggles stay hidden in spectrogram mode.
-            wanted = enabled and (control is self.overlay_btn or waveform_mode)
+            wanted = single_analysis and (control is self.overlay_btn or waveform_mode)
             self._view_toolbar.set_wanted(control, wanted)

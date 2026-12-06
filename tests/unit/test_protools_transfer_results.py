@@ -162,10 +162,18 @@ def test_pro_tools_transfers_audio_without_sending_volume_automation_by_default(
 
 
 @pytest.mark.parametrize("write_fails", [False, True])
-def test_pro_tools_records_the_sample_zero_volume_write_result(transfer, monkeypatch, write_fails):
+def test_pro_tools_records_the_sample_zero_volume_write_result(transfer, tmp_path, monkeypatch, write_fails):
     monkeypatch.setattr(protools.ptslh, "VOLUME_AUTOMATION_ENABLED", True)
     processor_id = "bimodal_normalize"
-    transfer.session.output_tracks[0].processor_results[processor_id] = ProcessorResult(
+    trk = transfer.session.output_tracks[0]
+    baked = tmp_path / "baked_kick.wav"
+    baked.write_bytes(b"baked audio fixture")
+    trk.processed_filepath = str(baked)
+    trk.applied_processors = [processor_id]
+    trk.prepared_fader_db = -3.75
+    transfer.session.prepare_state = "ready"
+    transfer.session.config["_use_processed"] = True
+    trk.processor_results[processor_id] = ProcessorResult(
         processor_id, 3.75, "Sustained", "Bimodal", {"fader_offset": -3.75},
     )
     if write_fails:
@@ -197,11 +205,18 @@ def test_pro_tools_records_the_sample_zero_volume_write_result(transfer, monkeyp
     ids=["private-api-denied", "unsupported-command", "track-specific-error"],
 )
 def test_pro_tools_stops_volume_writes_only_on_a_capability_rejection(
-    transfer, monkeypatch, error, first_transfer_writes,
+    transfer, tmp_path, monkeypatch, error, first_transfer_writes,
 ):
     monkeypatch.setattr(protools.ptslh, "VOLUME_AUTOMATION_ENABLED", True)
     proc_id = "bimodal_normalize"
+    transfer.session.prepare_state = "ready"
+    transfer.session.config["_use_processed"] = True
     for track in transfer.session.output_tracks:
+        baked = tmp_path / f"baked_{track.filename}"
+        baked.write_bytes(b"baked audio fixture")
+        track.processed_filepath = str(baked)
+        track.applied_processors = [proc_id]
+        track.prepared_fader_db = -6.0
         track.processor_results[proc_id] = ProcessorResult(
             proc_id, 6.0, "Sustained", "Bimodal", {"fader_offset": -6.0},
         )

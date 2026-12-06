@@ -11,7 +11,13 @@ from sessionpreplib.config import (
     flatten_structured_config,
     resolve_session_config,
 )
-from sessionpreplib.models import SessionContext, TrackContext
+from sessionpreplib.models import (
+    GAIN_STAGING_PRESERVE_MIX,
+    GAIN_STAGING_UNITY,
+    VALID_GAIN_STAGING_MODES,
+    SessionContext,
+    TrackContext,
+)
 
 from .settings import resolve_config_preset
 
@@ -31,6 +37,8 @@ class WorkspaceState(QObject):
     groups_changed = Signal()
     daw_processor_changed = Signal(object)    # DawProcessor | None
     overlays_changed = Signal(object)         # set[str]
+    preserve_balance_changed = Signal(bool)   # True=Preserve Mix, False=Unity/Off
+    gain_staging_mode_changed = Signal(str)   # "preserve_mix" | "unity" | "off"
 
     def __init__(
         self,
@@ -46,6 +54,8 @@ class WorkspaceState(QObject):
         self._topo_source_tracks: list[TrackContext] = []
         self._topo_topology: Any = None
         self._recursive_scan: bool = False
+        self._preserve_incoming_balance: bool = True
+        self._gain_staging_mode: str = GAIN_STAGING_PRESERVE_MIX
         self._current_track: TrackContext | None = None
         self._selected_detector_overlays: set[str] = set()
         self._config: dict[str, Any] = config if config is not None else {}
@@ -119,6 +129,34 @@ class WorkspaceState(QObject):
     @recursive_scan.setter
     def recursive_scan(self, value: bool) -> None:
         self._recursive_scan = bool(value)
+
+    @property
+    def gain_staging_mode(self) -> str:
+        return self._gain_staging_mode
+
+    @gain_staging_mode.setter
+    def gain_staging_mode(self, value: str) -> None:
+        if value not in VALID_GAIN_STAGING_MODES:
+            raise ValueError(f"Invalid gain_staging_mode: {value!r}")
+        mode_changed = self._gain_staging_mode != value
+        self._gain_staging_mode = value
+        preserve = value == GAIN_STAGING_PRESERVE_MIX
+        preserve_changed = self._preserve_incoming_balance != preserve
+        self._preserve_incoming_balance = preserve
+        if self._session is not None:
+            self._session.set_gain_staging_mode(value)
+        if mode_changed:
+            self.gain_staging_mode_changed.emit(value)
+        if preserve_changed:
+            self.preserve_balance_changed.emit(preserve)
+
+    @property
+    def preserve_incoming_balance(self) -> bool:
+        return self._preserve_incoming_balance
+
+    @preserve_incoming_balance.setter
+    def preserve_incoming_balance(self, value: bool) -> None:
+        self.gain_staging_mode = GAIN_STAGING_PRESERVE_MIX if bool(value) else GAIN_STAGING_UNITY
 
     @property
     def current_track(self) -> TrackContext | None:
@@ -260,6 +298,7 @@ class WorkspaceState(QObject):
         self.topo_source_tracks = []
         self.topo_topology = None
         if not keep_session_config:
+            self.gain_staging_mode = GAIN_STAGING_PRESERVE_MIX
             self._session_overrides.clear()
             self.active_config_preset_name = self.default_config_preset_name()
         self.session_groups = []

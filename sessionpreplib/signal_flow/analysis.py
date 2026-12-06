@@ -234,7 +234,9 @@ def _trace_leaf_path_delta(
     return round(total, 2)
 
 
-def _format_validation_summary(rep: BalanceValidationReport, *, attenuate_only: bool) -> str:
+def _format_validation_summary(
+    rep: BalanceValidationReport, *, attenuate_only: bool, stage_bus_faders: bool = True
+) -> str:
     if rep.status == "error" and rep.non_finite_nodes:
         first, err = next(iter(rep.non_finite_nodes.items()))
         extra = f" (+{len(rep.non_finite_nodes) - 1} more)" if len(rep.non_finite_nodes) > 1 else ""
@@ -264,6 +266,8 @@ def _format_validation_summary(rep: BalanceValidationReport, *, attenuate_only: 
             f"(Pass {rep.passes} \u00b7 \u00b1{rep.max_balance_spread_db:.1f} dB)"
         )
     if not attenuate_only:
+        if not stage_bus_faders and rep.staged_bus_count == 0:
+            return "Gain staging off (0 busses staged)"
         return f"Unity-fader staging active ({rep.staged_bus_count} busses staged)"
     delta_txt = f"Global path \u0394: {_fmt_signed(rep.global_path_delta_db)} dB" if rep.global_path_delta_db is not None else "No active leaves"
     return (
@@ -331,6 +335,7 @@ def validate_signal_flow_balance(
     edges: list[Any],
     *,
     attenuate_only: bool,
+    stage_bus_faders: bool = True,
     passes: int = 1,
     leaf_fader_shift_db: float = 0.0,
     parallel_inf_db: float = _PARALLEL_INF_DB,
@@ -380,7 +385,9 @@ def validate_signal_flow_balance(
         non_finite_nodes=non_finite,
         pre_fader_send_caveats=caveats,
     )
-    rep.summary = _format_validation_summary(rep, attenuate_only=attenuate_only)
+    rep.summary = _format_validation_summary(
+        rep, attenuate_only=attenuate_only, stage_bus_faders=stage_bus_faders,
+    )
     return rep
 
 

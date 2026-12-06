@@ -511,7 +511,7 @@ class _RowHelpButton(QPushButton):
             "border: 1px solid #484848; border-radius: 11px; padding: 0; font-size: 8.5pt; font-weight: 600; } "
             f"QPushButton#paramHelpButton:hover {{ background-color: #3f3f3f; color: {COLORS['heading']}; "
             f"border-color: {COLORS['information']}; }} "
-            f"QPushButton#paramHelpButton:focus {{ border: 2px solid {COLORS['information']}; }}"
+            f'QPushButton#paramHelpButton[keyboardFocus="true"]:focus {{ border: 2px solid {COLORS["information"]}; }}'
         )
 
     def event(self, event) -> bool:

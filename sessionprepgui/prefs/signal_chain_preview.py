@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from html import escape
 from typing import Any
 
 import shiboken6
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -17,6 +18,13 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+
+from sessionpreplib.models import (
+    GAIN_STAGING_OFF,
+    GAIN_STAGING_PRESERVE_MIX,
+    GAIN_STAGING_UNITY,
+)
+from sessionpreplib.signal_flow import resolve_effective_gain_mode
 
 from ..theme import COLORS
 
@@ -42,9 +50,15 @@ def compute_protools_signal_chain(
     trim_plugin: str,
     stage_bus_faders: bool,
     pan_law_db: float,
+    preserve_balance: bool = True,
+    gain_staging_mode: str | None = None,
 ) -> list[tuple[str, bool]]:
     """Return ``[(stage_label, is_active), ...]`` for Pro Tools gain staging."""
-    mode = (gain_mode or "clip_gain_and_fader").strip().lower()
+    gs_mode = gain_staging_mode or (GAIN_STAGING_PRESERVE_MIX if preserve_balance else GAIN_STAGING_UNITY)
+    gs_off = gs_mode == GAIN_STAGING_OFF
+    eff_preserve = gs_mode == GAIN_STAGING_PRESERVE_MIX
+    raw_mode = (gain_mode or "clip_gain_and_fader").strip().lower()
+    mode = resolve_effective_gain_mode(raw_mode, gain_staging_mode=gs_mode)
     trim_name = _TRIM_SHORT_LABELS.get((trim_plugin or "auto").strip().lower(), trim_plugin or "Auto")
     pan_str = f"{pan_law_db:+.1f} dB" if pan_law_db != 0 else "0.0 dB"
 
@@ -56,15 +70,23 @@ def compute_protools_signal_chain(
         fader_stage = ("Track Fader (0 dB)", False)
     elif mode == "fader_only":
         clip_stage = ("Clip Gain (0 dB)", False)
-        fader_stage = ("Track Fader (0 dB / \u2212g if prepared)", True)
+        fader_stage = ("Track Fader (0 dB)", False)
     else:
         clip_stage = ("Clip Gain (off)", False)
         fader_stage = ("Track Fader (0 dB)", False)
 
+    eff_bus = stage_bus_faders and not gs_off
+    if not eff_bus:
+        bus_fader_label, bus_fader_active = ("Bus Fader (0 dB)" if gs_off else "Bus Fader (template)"), False
+    elif not eff_preserve or mode == "clip_gain_unity":
+        bus_fader_label, bus_fader_active = "Bus Fader (0 dB)", False
+    else:
+        bus_fader_label, bus_fader_active = "Bus Fader (staged)", True
+
     bus_stages = [
-        (f"Pan Law ({pan_str})", stage_bus_faders),
-        (f"Bus Slot A ({trim_name})", stage_bus_faders),
-        ("Bus Fader (staged)" if stage_bus_faders else "Bus Fader (template)", stage_bus_faders),
+        (f"Pan Law ({pan_str})", eff_bus),
+        (f"Bus Slot A ({trim_name})", eff_bus),
+        (bus_fader_label, bus_fader_active),
     ]
     return [
         ("Source WAV", True),
@@ -83,9 +105,15 @@ def compute_dawproject_signal_chain(
     apply_trim_gain: bool,
     stage_bus_faders: bool,
     pan_law_db: float,
+    preserve_balance: bool = True,
+    gain_staging_mode: str | None = None,
 ) -> list[tuple[str, bool]]:
     """Return ``[(stage_label, is_active), ...]`` for DAWproject gain staging."""
-    mode = (gain_mode or "trim_and_fader").strip().lower()
+    gs_mode = gain_staging_mode or (GAIN_STAGING_PRESERVE_MIX if preserve_balance else GAIN_STAGING_UNITY)
+    gs_off = gs_mode == GAIN_STAGING_OFF
+    eff_preserve = gs_mode == GAIN_STAGING_PRESERVE_MIX
+    raw_mode = (gain_mode or "trim_and_fader").strip().lower()
+    mode = resolve_effective_gain_mode(raw_mode, gain_staging_mode=gs_mode)
     trim_name = _TRIM_SHORT_LABELS.get((trim_plugin or "auto").strip().lower(), trim_plugin or "Auto")
     pan_str = f"{pan_law_db:+.1f} dB" if pan_law_db != 0 else "0.0 dB"
 
@@ -102,19 +130,23 @@ def compute_dawproject_signal_chain(
         if insert_track_trim and apply_trim_gain:
             fader_stage = ("Track Fader (\u2212g)", True)
         else:
-            fader_stage = ("Track Fader (0 dB / \u2212g if prepared)", False)
+            fader_stage = ("Track Fader (0 dB)", False)
     elif mode == "clip_gain_and_fader":
         fader_stage = ("Track Fader (\u2212g)", True)
-    elif mode in ("trim_unity", "clip_gain_unity"):
-        fader_stage = ("Track Fader (0 dB)", False)
-    elif mode == "fader_only":
-        fader_stage = ("Track Fader (0 dB / \u2212g if prepared)", True)
     else:
         fader_stage = ("Track Fader (0 dB)", False)
 
-    bus_stage = (
-        f"Submix Bus ({pan_str}, staged)" if stage_bus_faders else "Submix Bus (template)"
-    )
+    eff_bus = stage_bus_faders and not gs_off
+    if not eff_bus:
+        bus_stage = "Submix Bus (0 dB)" if gs_off else "Submix Bus (template)"
+    elif not eff_preserve or mode in ("trim_unity", "clip_gain_unity"):
+        bus_stage = (
+            f"Submix Bus ({pan_str}, 0 dB faders)"
+            if apply_trim_gain
+            else f"Submix Bus ({pan_str}, fader fallback)"
+        )
+    else:
+        bus_stage = f"Submix Bus ({pan_str}, staged)"
     stages: list[tuple[str, bool]] = [("Source WAV", True)]
     if is_clip_mode:
         stages.append(("Clip Gain (+g)", True))
@@ -122,7 +154,7 @@ def compute_dawproject_signal_chain(
         slot1_stage,
         ("Track Inserts", True),
         fader_stage,
-        (bus_stage, stage_bus_faders),
+        (bus_stage, eff_bus),
     ])
     return stages
 
@@ -149,9 +181,15 @@ def _render_chain_html(stages: list[tuple[str, bool]]) -> str:
 class SignalChainPreviewWidget(QFrame):
     """Compact read-only signal-flow strip that updates live as Gain Staging controls change."""
 
+    balance_switch_requested = Signal()
+    gain_staging_switch_requested = Signal(str)
+
     def __init__(self, title: str = "Live Signal Chain Preview", parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._stages: list[tuple[str, bool]] = []
+        self._preserve_balance_getter: Callable[[], bool] | None = None
+        self._gain_staging_mode_getter: Callable[[], str] | None = None
+        self._refresh_cb: Callable[[], None] | None = None
         self.setObjectName("signalChainPreview")
         self.setStyleSheet(_PREVIEW_STYLE)
 
@@ -175,6 +213,27 @@ class SignalChainPreviewWidget(QFrame):
         self._flow_label.setStyleSheet("background:transparent; font-size:8.5pt;")
         layout.addWidget(self._flow_label)
 
+        self._balance_notice = QLabel("", self)
+        self._balance_notice.setObjectName("signalChainBalanceNotice")
+        self._balance_notice.setTextFormat(Qt.TextFormat.RichText)
+        self._balance_notice.setWordWrap(True)
+        self._balance_notice.setStyleSheet(
+            f"background:transparent; color:{COLORS['metadata']}; font-size:8.5pt; padding-top:2px;"
+        )
+        self._balance_notice.linkActivated.connect(self._on_notice_link_activated)
+        self._balance_notice.hide()
+        layout.addWidget(self._balance_notice)
+
+    def _on_notice_link_activated(self, href: str) -> None:
+        if href.startswith("gain_staging:"):
+            target = href.removeprefix("gain_staging:")
+            self.gain_staging_switch_requested.emit(target)
+            if target == GAIN_STAGING_PRESERVE_MIX:
+                self.balance_switch_requested.emit()
+            return
+        self.gain_staging_switch_requested.emit(GAIN_STAGING_PRESERVE_MIX)
+        self.balance_switch_requested.emit()
+
     @property
     def stages(self) -> list[tuple[str, bool]]:
         return list(self._stages)
@@ -182,6 +241,49 @@ class SignalChainPreviewWidget(QFrame):
     def set_stages(self, stages: list[tuple[str, bool]]) -> None:
         self._stages = list(stages)
         self._flow_label.setText(_render_chain_html(self._stages))
+
+    def set_balance_override_notice(self, active: bool, *, mode: str | None = None) -> None:
+        eff_mode = mode if mode is not None else (GAIN_STAGING_UNITY if active else GAIN_STAGING_PRESERVE_MIX)
+        if eff_mode == GAIN_STAGING_PRESERVE_MIX:
+            self._balance_notice.setText("")
+            self._balance_notice.hide()
+            return
+        link_style = f'color:{COLORS["information"]}; text-decoration:none;'
+        if eff_mode == GAIN_STAGING_OFF:
+            self._balance_notice.setText(
+                f'Gain Staging: Off (0.0 dB) active for this session &mdash; preset dropdown unchanged &middot; '
+                f'<a href="gain_staging:preserve_mix" style="{link_style}">Preserve Mix</a> &middot; '
+                f'<a href="gain_staging:unity" style="{link_style}">Unity</a>'
+            )
+        else:
+            self._balance_notice.setText(
+                f'Gain Staging: Unity (0.0 dB faders) active for this session &mdash; preset dropdown unchanged &middot; '
+                f'<a href="gain_staging:preserve_mix" style="{link_style}">Preserve Mix</a> &middot; '
+                f'<a href="gain_staging:off" style="{link_style}">Off</a>'
+            )
+        self._balance_notice.show()
+
+    def set_gain_staging_mode_provider(self, getter: Callable[[], str] | None) -> None:
+        self._gain_staging_mode_getter = getter
+        self.refresh()
+
+    def set_preserve_balance_provider(self, getter: Callable[[], bool] | None) -> None:
+        self._preserve_balance_getter = getter
+        self.refresh()
+
+    def gain_staging_mode_active(self) -> str:
+        if self._gain_staging_mode_getter is not None:
+            return str(self._gain_staging_mode_getter())
+        return GAIN_STAGING_PRESERVE_MIX if self.preserve_balance_active() else GAIN_STAGING_UNITY
+
+    def preserve_balance_active(self) -> bool:
+        if self._gain_staging_mode_getter is not None:
+            return self._gain_staging_mode_getter() == GAIN_STAGING_PRESERVE_MIX
+        return True if self._preserve_balance_getter is None else bool(self._preserve_balance_getter())
+
+    def refresh(self) -> None:
+        if self._refresh_cb is not None:
+            self._refresh_cb()
 
 
 def _connect_preview_signals(widgets: list[QWidget | None], callback: Any) -> None:
@@ -212,15 +314,19 @@ def build_protools_signal_chain_preview(
         trim = str(trim_w.currentData() or "auto") if isinstance(trim_w, QComboBox) and shiboken6.isValid(trim_w) else "auto"
         bus = bus_w.isChecked() if isinstance(bus_w, QCheckBox) and shiboken6.isValid(bus_w) else True
         pan = float(pan_w.value()) if isinstance(pan_w, QDoubleSpinBox) and shiboken6.isValid(pan_w) else -3.0
+        gs_mode = preview.gain_staging_mode_active()
         preview.set_stages(
             compute_protools_signal_chain(
                 gain_mode=mode,
                 trim_plugin=trim,
                 stage_bus_faders=bus,
                 pan_law_db=pan,
+                gain_staging_mode=gs_mode,
             )
         )
+        preview.set_balance_override_notice(gs_mode != GAIN_STAGING_PRESERVE_MIX, mode=gs_mode)
 
+    preview._refresh_cb = refresh
     _connect_preview_signals([mode_w, trim_w, bus_w, pan_w], refresh)
     refresh()
     return preview
@@ -248,6 +354,7 @@ def build_dawproject_signal_chain_preview(
         app = apply_w.isChecked() if isinstance(apply_w, QCheckBox) and shiboken6.isValid(apply_w) else True
         bus = bus_w.isChecked() if isinstance(bus_w, QCheckBox) and shiboken6.isValid(bus_w) else True
         pan = float(pan_w.value()) if isinstance(pan_w, QDoubleSpinBox) and shiboken6.isValid(pan_w) else -3.0
+        gs_mode = preview.gain_staging_mode_active()
         preview.set_stages(
             compute_dawproject_signal_chain(
                 gain_mode=mode,
@@ -256,9 +363,12 @@ def build_dawproject_signal_chain_preview(
                 apply_trim_gain=app,
                 stage_bus_faders=bus,
                 pan_law_db=pan,
+                gain_staging_mode=gs_mode,
             )
         )
+        preview.set_balance_override_notice(gs_mode != GAIN_STAGING_PRESERVE_MIX, mode=gs_mode)
 
+    preview._refresh_cb = refresh
     _connect_preview_signals([mode_w, insert_w, trim_w, apply_w, bus_w, pan_w], refresh)
     refresh()
     return preview

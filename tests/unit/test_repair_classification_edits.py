@@ -180,11 +180,8 @@ def test_single_plain_classification_and_bypass_update_linked_gain_and_faders(pr
     assert result.gain_db == pytest.approx(shared)
     assert result.data["fader_offset"] == pytest.approx(-shared)
 
-    button = window.phase2_page.track_table.cellWidget(window.track_table_controller.find_table_row(repaired.filename), 7)
-    toggle = next(action for action in button.menu().actions() if action.data() == selected)
-    toggle.setChecked(False)
-    wait_for_edits(window)
-    assert selected in repaired.processor_skip
+    choose(window, repaired, 3, "Skip")
+    assert repaired.classification_override == "Skip"
     assert repaired.processor_results[selected].data["fader_offset"] == 0
     assert plain.processor_results[selected].gain_db == pytest.approx(individual)
     assert plain.processor_results[selected].data["fader_offset"] == pytest.approx(-individual)
@@ -231,14 +228,10 @@ def test_group_link_recomputes_named_anchor_after_edits_and_reopen(project, tmp_
     choose(window, restored_anchor, 3, "Peak")
     assert restored_anchor.classification_override == "Peak"
     check(window.state.session, [-2, -2, 1], [0, 0, -3])
-    button = window.phase2_page.track_table.cellWidget(window.track_table_controller.find_table_row(restored_anchor.filename), 7)
-    toggle = next(action for action in button.menu().actions() if action.data() == "bimodal_normalize")
-    toggle.setChecked(False)
-    wait_for_edits(window)
+    choose(window, restored_anchor, 3, "Skip")
     assert [t.processor_results["bimodal_normalize"].data["fader_offset"]
             for t in window.state.session.tracks] == pytest.approx([0, 2, -1])
-    toggle.setChecked(True)
-    wait_for_edits(window)
+    choose(window, restored_anchor, 3, "Peak")
     check(window.state.session, [-2, -2, 1], [0, 0, -3])
     link = window.groups_controller.page.table.cellWidget(0, 2).findChild(QCheckBox)
     link.click()

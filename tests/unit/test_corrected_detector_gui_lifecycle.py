@@ -88,7 +88,7 @@ def _open(window, monkeypatch, project):
 def _edit(window, track, key, value):
     row = window.track_table_controller.find_table_row(track.filename)
     processing = window.phase2_page.track_table.cellWidget(row, 7)
-    next(a for a in processing.menu().actions() if a.text() == "Track repairs…").trigger()
+    next(a for a in processing.menu().actions() if a.text() == "Configure && A/B in File pane\u2026").trigger()
     editor = window.phase2_page.repair_editor
     assert editor.track is track
     choice = editor.rows[key].choice

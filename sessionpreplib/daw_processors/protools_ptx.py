@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import logging
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import soundfile as sf
@@ -32,7 +32,9 @@ from ..signal_flow import (
     GAIN_MODE_CLIP_UNITY,
     GAIN_MODE_FADER_ONLY,
     GAIN_MODE_NONE,
+    resolve_effective_gain_mode,
     resolve_track_staging,
+    signal_flow_attenuate_only,
 )
 from ..strip_silence import (
     STRIP_ALL_SILENT_KEEP_WHOLE,
@@ -910,8 +912,10 @@ def apply_post_close_ptx_patches(
     group_actions: list[FolderGroupAction] | None = None,
     fades: Sequence[OfflineFadeRequest] | None = None,
     deselect_all_tracks: bool = True,
+    active_window: Literal["Edit", "Mix"] | None = "Edit",
+    edit_scroll_y: int | None = 0,
 ) -> tuple[bytes, PatchSummary]:
-    """Apply No Input, Clip Gain, Slot A Trim, Track/Bus Faders, Fades, Folder Groups/VCAs, and clean deselection."""
+    """Apply No Input, Clip Gain, Slot A Trim, Track/Bus Faders, Fades, Folder Groups/VCAs, clean deselection, and Edit top view."""
     with PtxPatchBuilder.from_file(session_path) as builder:
         if clear_input_tracks:
             builder.clear_track_inputs(clear_input_tracks)
@@ -932,6 +936,8 @@ def apply_post_close_ptx_patches(
             _queue_group_actions(builder, group_actions)
         if deselect_all_tracks:
             builder.deselect_all_tracks()
+        if active_window is not None or edit_scroll_y is not None:
+            builder.set_window_view(active_window=active_window, edit_scroll_y=edit_scroll_y)
         return builder.commit()
 
 
@@ -1081,35 +1087,29 @@ def run_post_close_ptx_enhancement(
         trim_warn = None
     if trim_warn:
         log.warning(trim_warn)
-    created_names, clip_gains_db, track_volumes_db, leaf_entries, leaf_gains = _collect_post_close_leaf_maps(
-        created_tracks
-    )
+    created_names, clip_gains_db, track_volumes_db, leaf_entries, leaf_gains = _collect_post_close_leaf_maps(created_tracks)
     group_actions = (
         plan_folder_groups_and_vcas(ptx, created_names, link_vcas=link_template_vcas, group_type=group_type)
-        if auto_group_folders
-        else []
+        if auto_group_folders else []
     )
     dag_ptx = _apply_group_actions_in_memory(raw_bytes, group_actions) if group_actions else ptx
     sf_cfg = {**session.config, "protools_pan_law_db": pan_law_db}
+    gs_mode = session.effective_gain_staging_mode()
+    eff_mode = resolve_effective_gain_mode(gain_mode, gain_staging_mode=gs_mode)
+    eff_stage_buses = bool(stage_bus_faders and session.gain_staging_enabled)
     graph: SignalFlowGraph | None = None
     slot_a_trims_db: dict[str, float] = {}
     if leaf_entries:
         graph = build_annotated_signal_flow(
             dag_ptx, None, sf_cfg,
-            stage_bus_faders=stage_bus_faders,
-            attenuate_only=(gain_mode != GAIN_MODE_CLIP_UNITY),
+            stage_bus_faders=eff_stage_buses,
+            attenuate_only=signal_flow_attenuate_only(eff_mode, gain_staging_mode=gs_mode),
             strict_slot_a=True,
             allow_missing_donor=(trim_warn is not None),
-            allow_leaf_convergence=(gain_mode == GAIN_MODE_CLIP_AND_FADER and stage_bus_faders),
-            leaf_loader=lambda name: (
-                _load_leaf_audio_input(*leaf_entries[name.lower()])
-                if name.lower() in leaf_entries else None
-            ),
-            leaf_gains=leaf_gains,
-            bus_fader_overrides=bus_fader_overrides,
-            preferred_trim_plugin=resolved_trim,
-            allow_donorless_synthesis=allow_synth,
-            aax_availability=avail,
+            allow_leaf_convergence=(eff_mode == GAIN_MODE_CLIP_AND_FADER and eff_stage_buses),
+            leaf_loader=lambda name: _load_leaf_audio_input(*leaf_entries[name.lower()]) if name.lower() in leaf_entries else None,
+            leaf_gains=leaf_gains, bus_fader_overrides=bus_fader_overrides,
+            preferred_trim_plugin=resolved_trim, allow_donorless_synthesis=allow_synth, aax_availability=avail,
         )
         slot_a_trims_db = _merge_graph_volumes(graph, created_names, track_volumes_db)
 

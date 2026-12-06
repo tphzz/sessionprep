@@ -56,7 +56,7 @@ _HEADER_HELP_STYLE = f"""
         color: {COLORS["heading"]};
         border: 1px solid {COLORS["information"]};
     }}
-    QPushButton#settingsHelpToggle:focus {{
+    QPushButton#settingsHelpToggle[keyboardFocus="true"]:focus {{
         border: 2px solid {COLORS["information"]};
     }}
 """

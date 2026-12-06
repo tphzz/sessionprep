@@ -685,7 +685,7 @@ def test_phase1_multi_selection_instant_peak_preview_and_view_preservation(_font
         assert wf._num_channels == 3
         assert wf._total_samples == 4096
         assert wf._wf_renderer._peak_data is not None
-        assert wf._channel_labels == ("drums L", "drums R", "bass M")
+        assert wf._channel_labels == ("drums (L)", "drums (R)", "bass (M)")
         assert "/ 00:00.085" in ctrl.page.wf_panel.time_label.text()
 
         # Simulate user zoom/scroll/seek before background decode finishes

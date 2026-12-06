@@ -155,14 +155,16 @@ def test_opening_prepared_session_reflects_changed_analysis_defaults_and_marks_a
 
 def test_source_choice_survives_reopen_and_resets_between_projects(project):
     saved = _queued_state(project)
-    for choice in (True, False, True):
-        saved["use_processed"] = choice
+    assert not hasattr(project.daw_controller.page, "use_processed_cb")
+    for mode in ("preserve_mix", "unity", "off"):
+        saved["gain_staging_mode"] = mode
+        saved["preserve_incoming_balance"] = mode == "preserve_mix"
         project.persistence_controller.restore_session_state(saved)
-        assert project.daw_controller.page.use_processed_cb.isChecked() is choice
-        assert project.daw_controller._transfer_config(project.state.session)["_use_processed"] is choice
-        assert project.batch_controller.manager._rehydrate_session(saved).config["_use_processed"] is choice
+        assert project.state.gain_staging_mode == mode
+        assert "_use_processed" not in project.daw_controller._transfer_config(project.state.session)
+        assert project.batch_controller.manager._rehydrate_session(saved).effective_gain_staging_mode() == mode
     project.persistence_controller.clear_workspace()
-    assert not project.daw_controller.page.use_processed_cb.isChecked()
+    assert project.state.gain_staging_mode == "preserve_mix"
 
 
 def test_reopening_with_missing_preset_uses_default_and_preserves_explicit_values(project):

@@ -393,8 +393,16 @@ class SignalFlowController(QObject):
                 self.sync_from_session()
             else:
                 self._panel.set_stale(True)
+                opts = self._active_options()
+                staging_on = bool(opts.get("stage_bus_faders", True))
+                self._update_tab_chrome(
+                    dp_state.get("signal_flow"),
+                    (dp_state.get("bus_fader_overrides") or {}) if staging_on else {},
+                    staging_enabled=staging_on,
+                )
         else:
             self._panel.show_empty(assigned_count=assigned, folder_count=folders, template_name=self._current_template_name())
+            self._update_tab_chrome(None, {}, staging_enabled=bool(self._active_options().get("stage_bus_faders", True)))
 
     def sync_from_session(self) -> None:
         dp = self.active_signal_flow_processor()
@@ -620,20 +628,13 @@ class SignalFlowController(QObject):
         *,
         staging_enabled: bool = True,
     ) -> None:
+        del graph_dict
         if self._right_tabs.count() < 2:
             return
-        if not staging_enabled:
-            self._right_tabs.setTabText(1, "Signal Flow")
-            set_tab_marker(self._right_tabs, 1, False, "")
-            return
-        rec = (graph_dict or {}).get("recommended_bus_faders") or {}
-        trims = (graph_dict or {}).get("recommended_slot_a_trims") or {}
-        count = len(set(rec) | set(trims))
-        plural = "buses" if self.active_daw_mode() == "dawproject" else "busses"
-        if count == 1:
-            self._right_tabs.setTabText(1, "Signal Flow (1 bus staged)")
-        elif count > 1:
-            self._right_tabs.setTabText(1, f"Signal Flow ({count} {plural} staged)")
-        else:
-            self._right_tabs.setTabText(1, "Signal Flow")
-        set_tab_marker(self._right_tabs, 1, bool(overrides), "Manual bus fader overrides active")
+        self._right_tabs.setTabText(1, "Signal Flow")
+        set_tab_marker(
+            self._right_tabs,
+            1,
+            bool(staging_enabled and overrides),
+            "Manual bus fader overrides active",
+        )

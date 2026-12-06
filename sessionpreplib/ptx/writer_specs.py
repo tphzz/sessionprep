@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 import struct
 from types import MappingProxyType
-from typing import Any
+from typing import Any, Literal
 
 from .codec import normalize_ptx_uuid16, walk_sequential_zchunks
 from .models import (
@@ -224,6 +224,8 @@ class OfflinePtxWriteRequest:
     timeline_in_sample: int | None = None
     timeline_out_sample: int | None = None
     deselect_all_tracks: bool = True
+    active_window: Literal["Edit", "Mix"] | None = None
+    edit_scroll_y: int | None = None
     template_path: Path | None = None
     track_order: tuple[str, ...] = ()
 
@@ -480,3 +482,15 @@ def validate_write_request(session: PtxSession, request: OfflinePtxWriteRequest)
             raise PtxValidationError(f"Unsupported offline group action {grp.action!r} for group {grp.name!r}")
         if grp.action == "link_vca" and (not grp.vca_track or not grp.vca_track.strip()):
             raise PtxValidationError(f"Group {grp.name!r} with action='link_vca' requires a non-empty vca_track")
+    if request.active_window is not None and request.active_window.strip().lower() not in ("edit", "mix"):
+        raise PtxValidationError(
+            f"Unsupported active_window {request.active_window!r} (expected 'Edit' or 'Mix')"
+        )
+    if request.edit_scroll_y is not None and (
+        isinstance(request.edit_scroll_y, bool)
+        or not isinstance(request.edit_scroll_y, int)
+        or not (0 <= request.edit_scroll_y <= 0xFFFF_FFFF)
+    ):
+        raise PtxValidationError(
+            f"edit_scroll_y must be an int in 0..4294967295, got {request.edit_scroll_y!r}"
+        )

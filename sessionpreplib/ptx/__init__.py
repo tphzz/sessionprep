@@ -188,6 +188,7 @@ from .patch_session import (
     patch_add_marker,
     patch_delete_marker,
     patch_session_settings,
+    patch_window_view,
 )
 from .patch_timing import (
     patch_key_signatures,
@@ -551,6 +552,7 @@ __all__ = [
     "patch_track_states",
     "patch_track_user_delay",
     "patch_track_volumes",
+    "patch_window_view",
     "plugin_lane_meta",
     "probe_supported_trim_plugins",
     "read_tfx_preset",

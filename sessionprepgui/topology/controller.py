@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+from collections import OrderedDict
 from collections.abc import Callable
 import subprocess
 import sys
@@ -41,9 +42,11 @@ from .dialogs import add_output_tracks_dialog
 from .page import TopologyPage
 
 if TYPE_CHECKING:
+    from ..analysis.worker import DecodedAudioCacheEntry
     from ..detail.playback import PlaybackController
 
 log = logging.getLogger(__name__)
+_MULTI_FILE_CACHE_MAX_BYTES = 512 * 1024 * 1024  # 512 MiB bounded float32 LRU cache
 
 
 class TopologyController(QObject):
@@ -54,6 +57,8 @@ class TopologyController(QObject):
     topology_edited = Signal()
     layout_applied = Signal(str)  # output_dir
     peak_prioritize_requested = Signal(str)  # source_key
+    preserve_balance_toggled = Signal(bool)  # True=Preserve Mix, False=Unity/Off
+    gain_staging_mode_changed = Signal(str)  # "preserve_mix" | "unity" | "off"
 
     def __init__(
         self,
@@ -75,7 +80,7 @@ class TopologyController(QObject):
         self._sel_side: str | None = None
         self._selected_side: str | None = None
         self._syncing_scroll = False
-        self._wf_expanded = False
+        self._wf_expanded = True
         self._sel_timer = QTimer(self.page)
         self._sel_timer.setSingleShot(True)
         self._sel_timer.setInterval(150)
@@ -92,6 +97,9 @@ class TopologyController(QObject):
         self.resolve_worker: Any = None
         self.multi_worker: Any = None
         self.cached_audio: tuple[str, Any, Any, int] | None = None
+        self._multi_file_cache: OrderedDict[str, DecodedAudioCacheEntry] = OrderedDict()
+        self._multi_file_cache_bytes: int = 0
+        self._multi_cache_epoch: int = 0
         self.cached_labels: list[str] | None = None
         self.cached_lane_sides: list[int | None] | None = None
         self.pending_labels: list[str] | None = None
@@ -126,6 +134,10 @@ class TopologyController(QObject):
         p.remove_empty_action.triggered.connect(self.remove_empty_outputs)
         p.collapse_action.triggered.connect(lambda *_: p.output_tree.collapseAll())
         p.expand_action.triggered.connect(lambda *_: p.output_tree.expandAll())
+        p.balance_selector.set_mode(self._state.gain_staging_mode)
+        p.balance_selector.mode_changed.connect(self.gain_staging_mode_changed.emit)
+        p.balance_selector.preserve_balance_changed.connect(self.preserve_balance_toggled.emit)
+        self._state.gain_staging_mode_changed.connect(p.balance_selector.set_mode)
         p.apply_action.triggered.connect(self.apply_topology)
 
         p.input_tree.context_menu_requested.connect(self._on_input_context_menu)
@@ -184,6 +196,9 @@ class TopologyController(QObject):
         self.begin_waveform_request("none")
         self.cancel_preview_workers()
         self.cached_audio = None
+        self._multi_cache_epoch += 1
+        self._multi_file_cache.clear()
+        self._multi_file_cache_bytes = 0
         self.stop_preview(return_to_start=False)
         self.pending_sources = []
         self.page.wf_panel.waveform.set_audio(None, 44100)
@@ -199,6 +214,9 @@ class TopologyController(QObject):
     def dispose(self) -> None:
         """Stop all Phase 1 background threads cleanly before window close."""
         self.cancel_preview_workers()
+        self._multi_cache_epoch += 1
+        self._multi_file_cache.clear()
+        self._multi_file_cache_bytes = 0
         if isinstance(self.apply_worker, QThread) and isValid(self.apply_worker) and self.apply_worker.isRunning():
             cancel_apply = getattr(self.apply_worker, "cancel", None)
             if callable(cancel_apply):
@@ -717,7 +735,10 @@ class TopologyController(QObject):
         self.wf_request_kind = kind
         self.wf_peak_path = peak_source_key(peak_path)
         self.wf_request_description = description
+        self._wf_file_count = int(file_count)
+        self.pending_color_indices: list[int] | None = None
         self._wf_preview_ready = False
+        self._set_multi_badge("")
         self._wf_composed_peaks = None
         self._wf_pending_output_entry = None
         self._wf_pending_output_keys = frozenset()
@@ -776,7 +797,7 @@ class TopologyController(QObject):
         composed_multi = self._compose_multi_peaks(pending_multi[0], pending_multi[1])
         if composed_multi is None:
             return
-        composed, preview_labels = composed_multi
+        composed, preview_labels, preview_colors = composed_multi
         self._wf_composed_peaks = composed
         if getattr(wf, "_loading", False):
             if wf._display_mode != "spectrogram":
@@ -784,7 +805,13 @@ class TopologyController(QObject):
                     composed.channels, composed.total_samples, composed.samplerate, composed
                 )
                 if self._wf_preview_ready:
-                    self.page.wf_panel.update_play_mode_channels(composed.channels, labels=preview_labels)
+                    self.page.wf_panel.update_play_mode_channels(
+                        composed.channels, labels=preview_labels, color_indices=preview_colors,
+                    )
+                    if len(pending_multi[1]) >= 2:
+                        self._set_multi_badge(
+                            f"{len(pending_multi[1])} tracks ({len(preview_labels)} ch) \u00b7 Summed monitor"
+                        )
                     self.update_time_label(0)
                     if not self._playback.is_playing and not self.pending_play:
                         self.page.wf_panel.play_btn.setEnabled(self._can_start_preview_play())
@@ -1053,12 +1080,13 @@ class TopologyController(QObject):
         self,
         side: str,
         items: list[tuple[Any, str, list[int] | None]],
-    ) -> tuple[Any, list[str]] | None:
-        """Compose instant stacked ``PeakData`` + lane labels from cached source peaks."""
+    ) -> tuple[Any, list[str], list[int]] | None:
+        """Compose instant stacked ``PeakData`` + lane labels & hue indices from cached peaks."""
         tmap = self.track_map() if side == "output" else {}
         sources: list[tuple[Any, list[int] | None]] = []
         labels: list[str] = []
-        for target, name, ch_keep in items:
+        color_indices: list[int] = []
+        for trk_idx, (target, name, ch_keep) in enumerate(items):
             if side == "input":
                 key = peak_source_key(target)
                 peaks = self._state.peak_cache.get(key) if key else None
@@ -1067,9 +1095,11 @@ class TopologyController(QObject):
             if peaks is None:
                 return None
             sources.append((peaks, ch_keep))
-            labels.extend(WaveformPanel.format_track_channel_labels(name, peaks.channels, ch_keep))
+            ch_labels = WaveformPanel.format_track_channel_labels(name, peaks.channels, ch_keep)
+            labels.extend(ch_labels)
+            color_indices.extend([trk_idx] * len(ch_labels))
         composed = compose_multi_peaks(sources)
-        return (composed, labels) if composed is not None else None
+        return (composed, labels, color_indices) if composed is not None else None
 
     def _collect_missing_multi_peak_keys(
         self,
@@ -1110,7 +1140,7 @@ class TopologyController(QObject):
         spec_mode = wf._display_mode == "spectrogram"
         composed_multi = self._compose_multi_peaks(side, items)
         if composed_multi is not None:
-            composed, preview_labels = composed_multi
+            composed, preview_labels, preview_colors = composed_multi
             self._wf_composed_peaks = composed
             if spec_mode:
                 wf.set_loading(True)
@@ -1119,7 +1149,13 @@ class TopologyController(QObject):
                     composed.channels, composed.total_samples, composed.samplerate, composed
                 )
                 if self._wf_preview_ready:
-                    self.page.wf_panel.update_play_mode_channels(composed.channels, labels=preview_labels)
+                    self.page.wf_panel.update_play_mode_channels(
+                        composed.channels, labels=preview_labels, color_indices=preview_colors,
+                    )
+                    if len(items) >= 2:
+                        self._set_multi_badge(
+                            f"{len(items)} tracks ({len(preview_labels)} ch) \u00b7 Summed monitor"
+                        )
                     self.update_time_label(0)
             return
         wf.set_loading(True)
@@ -1150,17 +1186,29 @@ class TopologyController(QObject):
         pan_law_db = parse_monitor_pan_law_db(
             self._state.config.get("app", {}).get("monitor_pan_law_db", DEFAULT_MONITOR_PAN_LAW)
         )
+        cache_epoch = self._multi_cache_epoch
         worker = TopoMultiAudioWorker(
             items,
             side,
             self._state.source_dir or "",
             parent=self,
             pan_law_db=pan_law_db,
+            file_cache=dict(self._multi_file_cache),
         )
         self.multi_worker = worker
         self.page.wf_panel.play_btn.setEnabled(self._wf_preview_ready)
-        worker.completed.connect(
-            lambda display, playback, sr, labels, rid=request_id, w=worker: self.on_multi_done(
+        def _handle_multi_done(
+            display: Any,
+            playback: Any,
+            sr: int,
+            labels: list[str],
+            rid: int = request_id,
+            w: Any = worker,
+            ep: int = cache_epoch,
+        ) -> None:
+            if self.is_current_waveform_request(rid):
+                self.pending_color_indices = list(w.lane_color_indices)
+            self.on_multi_done(
                 display,
                 playback,
                 sr,
@@ -1168,11 +1216,40 @@ class TopologyController(QObject):
                 rid,
                 lane_sides=list(w.lane_sides),
                 applied_gain_db=w.applied_gain_db,
+                newly_decoded=dict(w.newly_decoded),
+                cache_hits=list(w.cache_hits),
+                cache_epoch=ep,
             )
-        )
+
+        worker.completed.connect(_handle_multi_done)
         worker.error.connect(lambda msg, rid=request_id: self._on_multi_error(msg, rid))
         worker.finished.connect(worker.deleteLater)
         worker.start()
+
+    def _update_multi_file_cache(
+        self,
+        newly_decoded: dict[str, DecodedAudioCacheEntry] | None,
+        *,
+        cache_hits: list[str] | None = None,
+        cache_epoch: int | None = None,
+    ) -> None:
+        if cache_epoch is not None and cache_epoch != self._multi_cache_epoch:
+            return
+        for key in cache_hits or ():
+            if key in self._multi_file_cache:
+                self._multi_file_cache.move_to_end(key)
+        for key, entry in (newly_decoded or {}).items():
+            nbytes = int(entry.data.nbytes)
+            if nbytes > _MULTI_FILE_CACHE_MAX_BYTES:
+                continue
+            prev = self._multi_file_cache.pop(key, None)
+            if prev is not None:
+                self._multi_file_cache_bytes -= int(prev.data.nbytes)
+            self._multi_file_cache[key] = entry
+            self._multi_file_cache_bytes += nbytes
+        while self._multi_file_cache_bytes > _MULTI_FILE_CACHE_MAX_BYTES and self._multi_file_cache:
+            _old_key, old_entry = self._multi_file_cache.popitem(last=False)
+            self._multi_file_cache_bytes -= int(old_entry.data.nbytes)
 
     def on_multi_done(
         self,
@@ -1184,7 +1261,11 @@ class TopologyController(QObject):
         *,
         lane_sides: list[int | None] | None = None,
         applied_gain_db: float | None = None,
+        newly_decoded: dict[str, DecodedAudioCacheEntry] | None = None,
+        cache_hits: list[str] | None = None,
+        cache_epoch: int | None = None,
     ) -> None:
+        self._update_multi_file_cache(newly_decoded, cache_hits=cache_hits, cache_epoch=cache_epoch)
         if not self.is_current_waveform_request(request_id):
             log.debug("Discarding stale phase 1 multi-load for request #%s", request_id)
             return
@@ -1192,6 +1273,11 @@ class TopologyController(QObject):
         self.cached_audio = ("__multi__", display_audio, playback_audio, samplerate)
         self.cached_labels = labels
         self.cached_lane_sides = lane_sides
+        n_tracks = getattr(self, "_wf_file_count", 0)
+        if n_tracks >= 2:
+            self._set_multi_badge(f"{n_tracks} tracks ({len(labels)} ch) \u00b7 Summed monitor")
+        else:
+            self._set_multi_badge("")
         if applied_gain_db is not None and abs(applied_gain_db) >= 0.05:
             pan_law = parse_monitor_pan_law_db(
                 self._state.config.get("app", {}).get("monitor_pan_law_db", DEFAULT_MONITOR_PAN_LAW)
@@ -1202,6 +1288,15 @@ class TopologyController(QObject):
             )
         self._on_cached_audio_ready()
         self.show_waveform(display_audio, samplerate, labels=labels, request_id=request_id)
+
+    def _set_multi_badge(self, text: str) -> None:
+        badge = getattr(self.page, "multi_badge_label", None)
+        if badge is None:
+            return
+        wanted = bool(text)
+        badge.setText(text)
+        badge.setProperty("wantedVisible", wanted)
+        badge.setVisible(wanted and self.page.wf_panel.is_expanded())
 
     def _on_multi_error(self, message: str, request_id: int) -> None:
         if not self.is_current_waveform_request(request_id):
@@ -1307,7 +1402,11 @@ class TopologyController(QObject):
             wf.set_peak_data(self._state.peak_cache[key])
         elif key:
             self.peak_prioritize_requested.emit(key)
-        self.page.wf_panel.update_play_mode_channels(len(result["channels"]), labels=self.pending_labels)
+        self.page.wf_panel.update_play_mode_channels(
+            len(result["channels"]),
+            labels=self.pending_labels,
+            color_indices=getattr(self, "pending_color_indices", None),
+        )
         self.page.wf_panel.play_btn.setEnabled(not self._playback.is_playing and not self.pending_play)
         self.update_time_label(wf._cursor_sample if (preserve_view or self._playback.is_playing) else 0)
 
@@ -1357,6 +1456,9 @@ class TopologyController(QObject):
 
     @Slot()
     def play_preview(self) -> None:
+        if self._sel_timer.isActive():
+            self._sel_timer.stop()
+            self._do_selection_changed()
         if not self.cached_audio:
             if self._has_pending_audio_load():
                 self.pending_play = True

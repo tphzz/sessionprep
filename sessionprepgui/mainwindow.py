@@ -607,6 +607,9 @@ class SessionPrepWindow(QMainWindow):
         self._topology_ctrl.topology_edited.connect(self._analysis_ctrl.mark_prepare_stale)
         self._topology_ctrl.layout_applied.connect(lambda _out_dir: self._analysis_ctrl.analyze())
         self._topology_ctrl.peak_prioritize_requested.connect(self._persistence_ctrl.prioritize_peak)
+        self._topology_ctrl.gain_staging_mode_changed.connect(
+            self._analysis_ctrl.set_gain_staging_mode
+        )
 
         p2 = self._phase2_page
         p2.analyze_action.triggered.connect(self._analysis_ctrl.analyze)
@@ -614,6 +617,9 @@ class SessionPrepWindow(QMainWindow):
         p2.prepare_action.triggered.connect(self._analysis_ctrl.prepare)
         p2.track_table.cellClicked.connect(self._table_ctrl.on_row_clicked)
         p2.track_table.currentCellChanged.connect(self._table_ctrl.on_current_cell_changed)
+        sel_model = p2.track_table.selectionModel()
+        if sel_model is not None:
+            sel_model.selectionChanged.connect(self._table_ctrl.on_selection_changed)
         p2.summary_view.reviewRequested.connect(self._detail_ctrl.review_summary_file)
         p2.file_report.reviewRequested.connect(self._detail_ctrl.review_summary_file)
         p2.file_report.repairRequested.connect(
@@ -646,10 +652,14 @@ class SessionPrepWindow(QMainWindow):
 
     def _wire_table_and_group_signals(self) -> None:
         self._table_ctrl.track_selected.connect(self._detail_ctrl.show_track_detail)
+        self._table_ctrl.tracks_selection_changed.connect(self._detail_ctrl.on_tracks_selection_changed)
         self._table_ctrl.file_report_refresh_requested.connect(self._detail_ctrl.refresh_file_report)
         self._table_ctrl.waveform_issues_refresh_requested.connect(self._detail_ctrl.refresh_waveform_issues)
         self._table_ctrl.track_repairs_requested.connect(
             lambda track: self._detail_ctrl.open_track_repairs(track)
+        )
+        self._table_ctrl.track_repairs_toggled.connect(
+            self._analysis_ctrl.set_tracks_repair_choice
         )
         self._table_ctrl.linked_group_levels_requested.connect(self._groups_ctrl.apply_linked_group_levels)
         self._table_ctrl.setup_column_modes_requested.connect(self._daw_ctrl.page.apply_table_column_modes)
@@ -686,11 +696,16 @@ class SessionPrepWindow(QMainWindow):
         self._config_ctrl.file_report_refresh_requested.connect(self._detail_ctrl.refresh_file_report)
         self._config_ctrl.waveform_issues_refresh_requested.connect(self._detail_ctrl.refresh_waveform_issues)
         self._config_ctrl.waveform_colormap_changed.connect(self._phase2_page.wf_panel.waveform.set_colormap)
-
+        self._config_ctrl.gain_staging_mode_requested.connect(
+            self._analysis_ctrl.set_gain_staging_mode
+        )
         self._detail_ctrl.repair_plan_requested.connect(
             lambda tracks, reval: self._analysis_ctrl.queue_repair_plan(tracks, revalidate_source=reval)
         )
         self._detail_ctrl.peak_prioritize_requested.connect(self._persistence_ctrl.prioritize_peak)
+        self._detail_ctrl.gain_staging_mode_requested.connect(
+            self._analysis_ctrl.set_gain_staging_mode
+        )
         self._repair_preview.revalidate_repair_requested.connect(
             lambda track: self._analysis_ctrl.queue_repair_plan([track], revalidate_source=True)
         )
@@ -703,6 +718,9 @@ class SessionPrepWindow(QMainWindow):
         self._daw_ctrl.open_log_viewer_requested.connect(self._on_open_log_viewer)
         self._daw_ctrl.session_config_overrides_changed.connect(
             lambda: self._config_ctrl.load_session_widgets(self._state.effective_session_config())
+        )
+        self._analysis_ctrl.gain_staging_mode_changed.connect(
+            lambda _mode: self._daw_ctrl.on_balance_mode_changed()
         )
         self._daw_ctrl.page.wf_toggle.toggled.connect(
             lambda expanded: (
@@ -737,12 +755,11 @@ class SessionPrepWindow(QMainWindow):
 
         self._analysis_ctrl.save_enabled_changed.connect(self._save_session_action.setEnabled)
         self._analysis_ctrl.peak_build_requested.connect(self._persistence_ctrl.on_peak_build_requested)
-        self._analysis_ctrl.prepare_state_changed.connect(self._daw_ctrl.update_lifecycle_buttons)
-        self._analysis_ctrl.prepare_state_changed.connect(self._daw_ctrl.update_use_processed_action)
+        self._analysis_ctrl.prepare_state_changed.connect(self._daw_ctrl.on_prepare_state_changed)
         self._analysis_ctrl.phase1_completed.connect(lambda _s: self._daw_ctrl.sync_protools_ui_mode())
         self._analysis_ctrl.analysis_completed.connect(self._on_analysis_completed_for_daw)
         self._analysis_ctrl.prepare_completed.connect(lambda _s: self._table_ctrl.populate_setup_table())
-        self._analysis_ctrl.prepare_completed.connect(lambda _s: self._daw_ctrl.mark_signal_flow_stale())
+        self._analysis_ctrl.prepare_completed.connect(lambda _s: self._daw_ctrl.on_prepare_completed())
 
     @Slot(object, object)
     def _on_analysis_completed_for_daw(self, _session: Any, _summary: Any) -> None:
@@ -939,6 +956,8 @@ class SessionPrepWindow(QMainWindow):
         self._daw_ctrl.page.wf_panel.waveform.set_invert_scroll(invert_scroll)
         if self._state.config.get("app", {}).get("monitor_pan_law_db") != old_pan_law:
             self._topology_ctrl.on_monitor_pan_law_changed()
+            self._detail_ctrl.on_monitor_pan_law_changed()
+            self._daw_ctrl.strip_ctrl.on_monitor_pan_law_changed()
 
         self._groups_ctrl.populate_group_preset_combo()
         self._config_ctrl.populate_config_preset_combo()

@@ -87,7 +87,9 @@ def test_repair_link_choices_reset_and_source_evidence(editor_pane, app):
     assert whole == [["Measurement", "Original", "Corrected"],
                      ["Energy at or below 30 Hz", "−10.0 dB", "−28.9 dB"]]
     assert "−4.2 → −3.8 dBFS" in editor.peak.text()
-    assert not editor.rows["ultrasonic"].isVisible()
+    assert editor.rows["ultrasonic"].isVisible()
+    assert not editor.rows["ultrasonic"].editable
+    assert not editor.rows["ultrasonic"].toggle.isEnabled()
     row.choice.setCurrentIndex(2)
     row.reset.click()
     editor.cutoff.setValue(12)
@@ -164,7 +166,8 @@ def test_400px_editor_uses_whole_file_pane_and_detected_repairs_remain_reachable
     assert editor.width() == pane.scroll.viewport().width()
     assert editor.width() > report.width() and pane.scroll.horizontalScrollBar().maximum() == 0
     assert editor.title.text() == track.filename
-    assert {key for key, row in editor.rows.items() if row.toggle.isVisible()} == {"dc_remove", "low_cut"}
+    assert {key for key, row in editor.rows.items() if row.toggle.isVisible()} == {"dc_remove", "low_cut", "ultrasonic"}
+    assert not editor.rows["ultrasonic"].toggle.isEnabled()
     low = editor.rows["low_cut"]
     assert low.choice.isVisible() and low.reset.geometry().right() < low.width()
     dc = editor.rows["dc_remove"]
@@ -289,7 +292,7 @@ def test_track_with_existing_repair_keeps_entry_when_contextual_opener_disappear
     editor.back_button.click()
     assert report.textCursor().charFormat().anchorHref() == "report-repairs:track"
     QTest.keyClick(report, Qt.Key_Return)
-    assert editor.isVisible() and editor.rows["dc_remove"].toggle.isChecked()
+    assert editor.isVisible() and editor.rows["low_cut"].toggle.isChecked()
     editor.back_button.click()
     assert report.hasFocus() and "No findings to show." in report.toPlainText()
 
@@ -369,7 +372,7 @@ def test_processing_menu_opens_same_editor_and_restores_focus_without_normalizat
     window.activateWindow()
     app.processEvents()
     button = track_table.cellWidget(0, 7)
-    action, = [a for a in button.menu().actions() if a.text() == "Track repairs…"]
+    action, = [a for a in button.menu().actions() if a.text() == "Configure && A/B in File pane\u2026"]
     action.trigger()
     assert editor.track is track and editor.isVisible()
     QTest.mouseClick(editor.back_button, Qt.LeftButton)
@@ -524,7 +527,7 @@ def test_resolved_subsonic_link_opens_dc_and_back_returns_to_its_original_findin
     assert "Resolved by DC removal" in report.toPlainText()
     report.activate_report_link(QUrl("report-repair:subsonic"))
     assert editor.rows["dc_remove"].toggle.isChecked()
-    assert {key for key, row in editor.rows.items() if row.isVisible()} == {"dc_remove"}
+    assert {key for key, row in editor.rows.items() if row.isVisible()} == {"dc_remove", "low_cut", "ultrasonic"}
     editor.back_button.click()
     assert report.hasFocus() and report.textCursor().charFormat().anchorHref() == "report-repair:subsonic"
 
@@ -582,7 +585,7 @@ def test_last_saved_cutoff_can_be_reset_and_back_releases_space_to_transport(edi
     report = pane.report
     report.present_track(track, session)
     report.activate_report_link(QUrl("report-repairs:track"))
-    assert {k for k, row in editor.rows.items() if row.isVisible()} == {"low_cut"}
+    assert {k for k, row in editor.rows.items() if row.isVisible()} == {"dc_remove", "low_cut", "ultrasonic"}
     assert editor.cutoff.isVisible() and editor.cutoff_reset.isEnabled()
 
     def reset(t, key, value):
@@ -594,16 +597,15 @@ def test_last_saved_cutoff_can_be_reset_and_back_releases_space_to_transport(edi
     editor.choiceChanged.connect(reset)
     editor.cutoff_reset.setFocus()
     QTest.mouseClick(editor.cutoff_reset, Qt.LeftButton)
-    assert editor.empty.isVisible() and editor.back_button.hasFocus()
+    assert not editor.cutoff_reset.isEnabled()
     QTest.keyClick(editor.back_button, Qt.Key_Left, Qt.AltModifier)
     app.processEvents()
-    assert report.hasFocus() and not report.repairs_button.isVisible()
-    assert not report._focused_repair and not report.textCursor().charFormat().anchorHref()
-    report.activate_report_link(QUrl("report-repairs:track"))
-    assert not editor.isVisible()
+    assert report.hasFocus()
     played = []
     transport = QShortcut(QKeySequence(Qt.Key_Space), pane)
     transport.activated.connect(lambda: played.append(True))
+    report.setTextCursor(report.textCursor())
+    report.moveCursor(report.textCursor().MoveOperation.Start)
     QTest.keyClick(report, Qt.Key_Space)
     assert played == [True] and not editor.isVisible()
 
@@ -622,12 +624,14 @@ def test_processing_menu_tracks_findings_without_hiding_normalization(editor_pan
     table_ctrl = TrackTableController(state, SimpleNamespace(), track_table=track_table)
     table_ctrl.create_processing_button(0, track)
     button = track_table.cellWidget(0, 7)
-    normalization, separator, repairs = button.menu().actions()
-    assert repairs.isVisible() and separator.isVisible()
+    actions = button.menu().actions()
+    assert len(actions) == 5
+    dc_act, low_act, ultra_act, separator, configure_act = actions
+    assert all("Peak-Capped RMS" not in a.text() for a in actions)
+    assert separator.isSeparator() and configure_act.text() == "Configure && A/B in File pane\u2026"
+    assert not ultra_act.isEnabled() and "50 kHz" in ultra_act.text()
+    assert "recommended" in low_act.text()
     session.config["subsonic_enabled"] = False
     button.menu().aboutToShow.emit()
-    assert button.isEnabled() and normalization.isVisible() and normalization.isChecked()
-    assert not repairs.isVisible() and not separator.isVisible()
-    track.repair_overrides["low_cut"] = False
-    button.menu().aboutToShow.emit()
-    assert repairs.isVisible() and separator.isVisible()
+    assert button.isEnabled() and "recommended" not in low_act.text()
+    assert dc_act.isVisible() and low_act.isVisible() and configure_act.isVisible()

@@ -100,6 +100,8 @@ class ReportBrowser(_HelpBrowser):
     verificationRetryRequested = Signal()
     repairRequested = Signal(str)
     peakJumpRequested = Signal(int)
+    balanceToggleRequested = Signal(bool)
+    gainStagingModeRequested = Signal(str)
     reportChanged = Signal()
 
     def __init__(self, help_map, parent=None):
@@ -437,14 +439,15 @@ class ReportBrowser(_HelpBrowser):
             self._render_track()
             self.restore_reading_anchor(anchor)
 
-    def focus_report_link(self, scheme, key):
+    def focus_report_link(self, scheme, key, *, select: bool = True):
         scroll = self.verticalScrollBar().value()
-        cursor = self._anchor_cursor(href=scheme + ":" + quote(key, safe=""), select=True)
+        cursor = self._anchor_cursor(href=scheme + ":" + quote(key, safe=""), select=select)
         if cursor is not None:
             self.setTextCursor(cursor)
         elif self.textCursor().charFormat().anchorHref() not in self._anchor_positions:
             self.setTextCursor(QTextCursor(self.document()))
-        self.setFocus(Qt.OtherFocusReason)
+        if select:
+            self.setFocus(Qt.FocusReason.OtherFocusReason)
         self.verticalScrollBar().setValue(scroll)
         return cursor is not None
 
@@ -457,7 +460,7 @@ class ReportBrowser(_HelpBrowser):
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key_Space and self._focused_repair and not event.modifiers():
-            self.activate_report_link(QUrl(self._focused_repair))
+            self.activate_report_link(QUrl(self._focused_repair), from_keyboard=True)
             event.accept()
             return
         # setHtml resets Qt's anchor focus; retain repeated keyboard activation.
@@ -469,8 +472,8 @@ class ReportBrowser(_HelpBrowser):
                 href = cursor.charFormat().anchorHref()
             if QUrl(href).scheme() in {"report-review", "report-details", "report-help", "report-visualize",
                                        "report-repair", "report-repairs", "report-original", "report-corrected",
-                                       "report-retry", "peak"}:
-                self.activate_report_link(QUrl(href))
+                                       "report-retry", "peak", "balance", "gain_staging"}:
+                self.activate_report_link(QUrl(href), from_keyboard=True)
                 event.accept()
                 return
         super().keyPressEvent(event)
@@ -483,9 +486,21 @@ class ReportBrowser(_HelpBrowser):
             return True
         return super().event(event)
 
-    def activate_report_link(self, url):
+    def activate_report_link(self, url, *, from_keyboard: bool = False):
         scheme = url.scheme()
         key = unquote(url.path(QUrl.ComponentFormattingOption.FullyEncoded))
+        if scheme == "gain_staging":
+            if key in ("preserve_mix", "unity", "off"):
+                self.gainStagingModeRequested.emit(key)
+                if key in ("preserve_mix", "unity"):
+                    self.balanceToggleRequested.emit(key == "preserve_mix")
+            return
+        if scheme == "balance":
+            if key in ("preserve", "unity"):
+                mode = "preserve_mix" if key == "preserve" else "unity"
+                self.gainStagingModeRequested.emit(mode)
+                self.balanceToggleRequested.emit(key == "preserve")
+            return
         if scheme == "report-review":
             if self._mode == "summary" and key in self._review_files:
                 self.reviewRequested.emit(key)
@@ -524,4 +539,4 @@ class ReportBrowser(_HelpBrowser):
             self._states[self._track_key].symmetric_difference_update({key})
             self._render_track()
             self.restore_reading_anchor(anchor)
-            self.focus_report_link(scheme, key)
+            self.focus_report_link(scheme, key, select=from_keyboard)

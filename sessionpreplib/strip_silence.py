@@ -519,3 +519,32 @@ def resolve_track_strip_decision(
     else:
         enabled = bool(group_opt_in)
     return ResolvedTrackStrip(enabled, STRIP_OVERRIDE_FOLLOW, group_opt_in, eff_scope, validated_base)
+
+
+def merge_kept_regions(
+    region_lists: Sequence[Sequence[StripRegion]],
+) -> tuple[StripRegion, ...]:
+    """Return sorted non-overlapping union of kept regions across multiple tracks.
+
+    In multi-track Strip Silence monitoring, gaps outside this union are *shared gaps*
+    where every selected track is simultaneously silent, so ``Skip`` and ``Stop``
+    act strictly on shared gaps while individually stripped tracks are muted in the sum.
+    """
+    intervals: list[tuple[int, int]] = []
+    for regions in region_lists:
+        for reg in regions:
+            if reg.end_sample > reg.start_sample:
+                intervals.append((int(reg.start_sample), int(reg.end_sample)))
+    if not intervals:
+        return ()
+    intervals.sort()
+    merged: list[StripRegion] = []
+    cur_s, cur_e = intervals[0]
+    for s, e in intervals[1:]:
+        if s <= cur_e:
+            cur_e = max(cur_e, e)
+        else:
+            merged.append(StripRegion(cur_s, cur_e))
+            cur_s, cur_e = s, e
+    merged.append(StripRegion(cur_s, cur_e))
+    return tuple(merged)

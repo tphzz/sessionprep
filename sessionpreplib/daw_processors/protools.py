@@ -625,16 +625,17 @@ class ProToolsDawProcessor(DawProcessor):
         depths = []
         for t in session.output_tracks:
             bd = str(t.bitdepth).upper()
-            if "32" in bd:
+            st = str(getattr(t, "subtype", "") or "").upper()
+            if "32" in bd or "64" in bd or "FLOAT" in bd or "DOUBLE" in bd or st in ("FLOAT", "DOUBLE"):
                 depths.append(32)
             elif "24" in bd:
                 depths.append(24)
             elif "16" in bd:
                 depths.append(16)
 
-        # Default fallback
+        # Default fallback: pick highest bit depth so 32-bit float repaired tracks never clip.
         common_rate = Counter(rates).most_common(1)[0][0] if rates else 48000
-        common_depth = Counter(depths).most_common(1)[0][0] if depths else 24
+        common_depth = max(depths) if depths else 24
 
         rate_map = {
             44100: "SR_44100",

@@ -208,13 +208,25 @@ def test_rendered_and_original_samples_survive_reopening_with_exactly_one_gain(t
                              "topology_dir": str(layout), "tracks": session.tracks,
                              "output_tracks": session.output_tracks, "prepare_state": "ready"})
     saved = load_session(str(path))
-    reopened = SessionContext(saved["tracks"], {"_use_processed": False}, output_tracks=saved["output_tracks"],
+    reopened = SessionContext(saved["tracks"], {}, output_tracks=saved["output_tracks"],
                               prepare_state=saved["prepare_state"])
     output, = reopened.output_tracks
+    # Default Prepare writes unity-gain repaired WAVs; Phase 3 auto-routes them
+    # and applies Peak-Capped RMS non-destructively (never double-applying gain).
+    from sessionpreplib.signal_flow.math import GAIN_MODE_CLIP_AND_FADER, resolve_track_staging
+    auto = resolve_transfer_audio(reopened, output)
+    assert Path(auto.filepath) == Path(output.processed_filepath)
+    assert auto.fader_db == 0.0
+    np.testing.assert_allclose(sf.read(auto.filepath)[0], corrected, atol=1e-7)
+    staging = resolve_track_staging(reopened, output, GAIN_MODE_CLIP_AND_FADER)
+    assert staging.clip_gain_db == pytest.approx(gain)
+    assert staging.fader_db == pytest.approx(-gain)
+    np.testing.assert_allclose(
+        sf.read(auto.filepath)[0] * 10 ** ((staging.clip_gain_db + staging.fader_db) / 20),
+        corrected,
+        atol=1e-7,
+    )
+    reopened.config["_use_processed"] = False
     dry = resolve_transfer_audio(reopened, output)
     np.testing.assert_array_equal(sf.read(dry.filepath)[0], track.audio_data)
     assert dry.fader_db == 0.0
-    reopened.config["_use_processed"] = True
-    wet = resolve_transfer_audio(reopened, output)
-    assert wet.fader_db == pytest.approx(-gain)
-    np.testing.assert_allclose(sf.read(wet.filepath)[0] * 10 ** (wet.fader_db / 20), corrected, atol=1e-7)

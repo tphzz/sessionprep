@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import dataclass, replace
 import logging
+import os
 import threading
 
 import numpy as np
@@ -18,7 +19,11 @@ from sessionpreplib.detectors import default_detectors
 from sessionpreplib.processors import default_processors
 from sessionpreplib.rendering import build_diagnostic_summary
 from sessionpreplib.events import EventBus
-from sessionpreplib.models import LifecyclePhase
+from sessionpreplib.models import (
+    GAIN_STAGING_PRESERVE_MIX,
+    GAIN_STAGING_UNITY,
+    LifecyclePhase,
+)
 from sessionpreplib.repair_plan import check_source_signature
 
 log = logging.getLogger(__name__)
@@ -298,12 +303,29 @@ class AnalyzeWorker(QThread):
     completed = Signal(object, object, object)     # (session, diagnostic_summary)
     error = Signal(object, str)
 
-    def __init__(self, source_dir: str, config: dict, recursive: bool = False, track_settings=None, parent=None):
+    def __init__(
+        self,
+        source_dir: str,
+        config: dict,
+        recursive: bool = False,
+        track_settings=None,
+        parent=None,
+        *,
+        preserve_incoming_balance: bool = True,
+        gain_staging_mode: str | None = None,
+    ):
         super().__init__(parent)
         self.source_dir = source_dir
         self.config = config
         self.recursive = recursive
         self.track_settings = track_settings or {}
+        if gain_staging_mode is not None:
+            self.gain_staging_mode = gain_staging_mode
+        else:
+            self.gain_staging_mode = (
+                GAIN_STAGING_PRESERVE_MIX if bool(preserve_incoming_balance) else GAIN_STAGING_UNITY
+            )
+        self.preserve_incoming_balance = self.gain_staging_mode == GAIN_STAGING_PRESERVE_MIX
         self.layout_files = None
         self._event_bus = EventBus()
         self._is_cancelled = False
@@ -379,6 +401,7 @@ class AnalyzeWorker(QThread):
                 recursive=self.recursive,
                 filenames=self.layout_files,
             )
+            session.set_gain_staging_mode(self.gain_staging_mode)
             for track in session.tracks:
                 _gui_source_samples(track.audio_data)
                 for key, value in self.track_settings.get(track.filename, {}).items():
@@ -524,6 +547,20 @@ class TopoAudioResolveWorker(QThread):
             self.error.emit(str(exc))
 
 
+@dataclass(frozen=True)
+class DecodedAudioCacheEntry:
+    """Stat-validated immutable float32 decoded audio cache entry."""
+
+    sig: tuple[int, int]
+    data: np.ndarray
+    samplerate: int
+
+
+def normalize_audio_cache_key(path: str) -> str:
+    """Return a canonical cross-tree cache key for an audio file path."""
+    return os.path.normcase(os.path.abspath(path))
+
+
 class TopoMultiAudioWorker(QThread):
     """Load multiple tracks and produce stacked display + downmixed playback.
 
@@ -543,6 +580,7 @@ class TopoMultiAudioWorker(QThread):
         parent=None,
         *,
         pan_law_db: float = -3.0,
+        file_cache: dict[str, DecodedAudioCacheEntry] | None = None,
     ):
         """
         Parameters
@@ -556,22 +594,27 @@ class TopoMultiAudioWorker(QThread):
             Root directory for source audio files.
         pan_law_db : float
             Mono-to-stereo centering pan law in dB (e.g. ``-3.0``, ``0.0``, ``-6.0``).
+        file_cache : dict | None
+            Optional read-only snapshot mapping normalized path -> ``DecodedAudioCacheEntry``.
         """
         super().__init__(parent)
         self._items = items
         self._side = side
         self._source_dir = source_dir
         self._pan_law_db = float(pan_law_db)
+        self._file_cache = dict(file_cache) if file_cache else {}
         self._cancelled = False
         self.lane_sides: list[int | None] = []
+        self.lane_color_indices: list[int] = []
         self.applied_gain_db: float = 0.0
+        self.newly_decoded: dict[str, DecodedAudioCacheEntry] = {}
+        self.cache_hits: list[str] = []
 
     def cancel(self):
         self._cancelled = True
 
-    def _load_required_files(self) -> dict[str, tuple] | None:
+    def _load_required_files(self) -> dict[str, tuple[np.ndarray, int]] | None:
         from concurrent.futures import ThreadPoolExecutor, as_completed
-        import os
         import soundfile as sf
 
         required_files: set[str] = set()
@@ -582,28 +625,41 @@ class TopoMultiAudioWorker(QThread):
                 for src in item[0].sources:
                     required_files.add(os.path.join(self._source_dir, src.input_filename))
 
-        audio_cache: dict[str, tuple] = {}
-        max_workers = min(8, os.cpu_count() or 1)
-        log.debug(
-            "[Trace] TopoMultiAudioWorker loading %d unique files with %d workers",
-            len(required_files),
-            max_workers,
-        )
-        with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            fut_to_path = {pool.submit(sf.read, path, dtype="float64"): path for path in required_files}
-            for fut in as_completed(fut_to_path):
-                if self._cancelled:
-                    pool.shutdown(wait=False, cancel_futures=True)
-                    return None
-                path = fut_to_path[fut]
-                data, file_sr = fut.result()
-                log.debug(
-                    "[Trace] TopoMultiAudioWorker loaded '%s'. Shape: %s, %.1f MB",
-                    os.path.basename(path),
-                    data.shape,
-                    data.nbytes / (1024 * 1024),
-                )
-                audio_cache[path] = (data, file_sr)
+        audio_cache: dict[str, tuple[np.ndarray, int]] = {}
+        to_read: list[tuple[str, str, tuple[int, int] | None]] = []
+        for path in required_files:
+            key = normalize_audio_cache_key(path)
+            sig: tuple[int, int] | None = None
+            try:
+                st = os.stat(path)
+                sig = (st.st_mtime_ns, st.st_size)
+            except OSError:
+                sig = None
+            cached = self._file_cache.get(key)
+            if sig is not None and cached is not None and cached.sig == sig:
+                audio_cache[path] = (cached.data, cached.samplerate)
+                self.cache_hits.append(key)
+            else:
+                to_read.append((path, key, sig))
+        self._file_cache.clear()
+
+        if to_read:
+            max_workers = min(8, os.cpu_count() or 1, len(to_read))
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                fut_to_info = {
+                    pool.submit(sf.read, path, dtype="float32"): (path, key, sig)
+                    for path, key, sig in to_read
+                }
+                for fut in as_completed(fut_to_info):
+                    if self._cancelled:
+                        pool.shutdown(wait=False, cancel_futures=True)
+                        return None
+                    path, key, sig = fut_to_info[fut]
+                    data, file_sr = fut.result()
+                    data.setflags(write=False)
+                    audio_cache[path] = (data, file_sr)
+                    if sig is not None:
+                        self.newly_decoded[key] = DecodedAudioCacheEntry(sig=sig, data=data, samplerate=file_sr)
         return None if self._cancelled else audio_cache
 
     @staticmethod
@@ -644,7 +700,7 @@ class TopoMultiAudioWorker(QThread):
         from sessionpreplib.topology import resolve_entry_audio
 
         track_arrays, track_ch_counts, track_labels_list, lane_sides = [], [], [], []
-        sr = 44100
+        sr: int | None = None
         for item in self._items:
             if self._cancelled:
                 return None
@@ -652,7 +708,11 @@ class TopoMultiAudioWorker(QThread):
             channels_to_keep = item[2] if len(item) > 2 else None
             if self._side == "input":
                 data, file_sr = audio_cache[item[0]]
-                sr = file_sr
+                if sr is not None and int(file_sr) != sr:
+                    raise ValueError(
+                        f"Cannot stack tracks with mixed sample rates ({sr} Hz vs {int(file_sr)} Hz)."
+                    )
+                sr = int(file_sr)
             else:
                 entry = item[0]
                 track_audio = {}
@@ -661,15 +721,19 @@ class TopoMultiAudioWorker(QThread):
                         return None
                     path = os.path.join(self._source_dir, src.input_filename)
                     data_s, file_sr = audio_cache[path]
+                    if sr is not None and int(file_sr) != sr:
+                        raise ValueError(
+                            f"Cannot stack tracks with mixed sample rates ({sr} Hz vs {int(file_sr)} Hz)."
+                        )
+                    sr = int(file_sr)
                     track_audio[src.input_filename] = (data_s, file_sr)
-                    sr = file_sr
                 data = resolve_entry_audio(entry, track_audio)
             sliced, ch_labels, ch_sides = self._slice_and_label_channels(data, name, channels_to_keep)
             track_arrays.append(sliced)
             track_ch_counts.append(sliced.shape[1])
             track_labels_list.append(ch_labels)
             lane_sides.extend(ch_sides)
-        return track_arrays, track_ch_counts, track_labels_list, lane_sides, sr
+        return track_arrays, track_ch_counts, track_labels_list, lane_sides, (sr or 44100)
 
     @staticmethod
     def _assemble_display_and_playback(
@@ -687,13 +751,10 @@ class TopoMultiAudioWorker(QThread):
         max_samples = max(a.shape[0] for a in track_arrays)
         for a in track_arrays:
             if a.shape[0] < max_samples:
-                pad = np.zeros((max_samples - a.shape[0], a.shape[1]), dtype=np.float64)
+                pad = np.zeros((max_samples - a.shape[0], a.shape[1]), dtype=a.dtype)
                 a = np.vstack([a, pad])
-            if a.shape[1] == 1 and a.flags.c_contiguous:
-                display_audio.append(a[:, 0])
-            else:
-                for c in range(a.shape[1]):
-                    display_audio.append(np.ascontiguousarray(a[:, c]))
+            for c in range(a.shape[1]):
+                display_audio.append(a[:, c])
 
         summed = sum_tracks_for_monitoring(track_arrays, pan_law_db=pan_law_db)
         labels = [lbl for lst in track_labels_list for lbl in lst]
@@ -723,6 +784,9 @@ class TopoMultiAudioWorker(QThread):
             if self._cancelled:
                 return
             self.lane_sides = lane_sides
+            self.lane_color_indices = [
+                trk_idx for trk_idx, ch_n in enumerate(track_ch_counts) for _ in range(ch_n)
+            ]
             self.applied_gain_db = applied_gain_db
             log.debug(
                 "[Trace] TopoMultiAudioWorker finished %d items (Total: %.2f ms, Process/Stack: %.2f ms, Trim: %+.2f dB)",
@@ -748,6 +812,12 @@ class RepairPlanWorker(QThread):
     def __init__(self, session, tracks, config, parent=None, *, refresh_anchors=(), revalidate_sources=()):
         super().__init__(parent)
         self.session = session
+        self.gain_staging_mode = (
+            session.effective_gain_staging_mode()
+            if hasattr(session, "effective_gain_staging_mode")
+            else (GAIN_STAGING_PRESERVE_MIX if bool(getattr(session, "preserve_incoming_balance", True)) else GAIN_STAGING_UNITY)
+        )
+        self.preserve_incoming_balance = self.gain_staging_mode == GAIN_STAGING_PRESERVE_MIX
         self.config = dict(config)
         self.refresh_anchors = frozenset(refresh_anchors)
         self.revalidate_sources = frozenset(revalidate_sources)
@@ -775,7 +845,9 @@ class RepairPlanWorker(QThread):
         try:
             from sessionpreplib.models import SessionContext
             pipeline = Pipeline(default_detectors(), default_processors(), self.config, self._events)
-            snapshot = SessionContext(self.tracks, self.config)
+            snapshot = SessionContext(
+                self.tracks, self.config, gain_staging_mode=self.gain_staging_mode,
+            )
             pipeline.plan(snapshot, preserve_selections={t.filename for t in self.tracks},
                           refresh_anchors=self.refresh_anchors, revalidate_sources=self.revalidate_sources)
         except Exception as exc:

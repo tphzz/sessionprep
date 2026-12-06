@@ -12,6 +12,7 @@ from ..icons import icon_path
 
 from sessionpreplib.chunks import chunk_sizes, STANDARD_CHUNKS, detect_origin
 from sessionpreplib.detector import TrackDetector
+from sessionpreplib.models import GAIN_STAGING_OFF, GAIN_STAGING_PRESERVE_MIX
 from sessionpreplib.repair_verification import CheckOutcome, audition_results, detector_check, original_report_track, separate_rumble_finding
 from .repair_options import track_repair_options
 from ..theme import COLORS, FILE_COLOR_PEAK_CAPPED, FILE_COLOR_RMS_TARGET
@@ -101,6 +102,30 @@ def _table_header(labels, widths, *, table_width="100%"):
             '<tr>' + "".join(cells) + '</tr>')
 
 
+def _render_gain_staging_summary_line(session) -> str:
+    gs_mode = session.effective_gain_staging_mode()
+    link_style = f'color:{COLORS["information"]}; text-decoration:none;'
+    if gs_mode == GAIN_STAGING_PRESERVE_MIX:
+        bal_html = (
+            f'Gain Staging: Preserve Mix (inverse faders) &middot; Switch: '
+            f'<a href="gain_staging:unity" style="{link_style}">Unity</a> &middot; '
+            f'<a href="gain_staging:off" style="{link_style}">Off</a>'
+        )
+    elif gs_mode == GAIN_STAGING_OFF:
+        bal_html = (
+            f'Gain Staging: Off (0.0 dB pre-insert &amp; faders &mdash; repairs still available) &middot; Switch: '
+            f'<a href="gain_staging:preserve_mix" style="{link_style}">Preserve Mix</a> &middot; '
+            f'<a href="gain_staging:unity" style="{link_style}">Unity</a>'
+        )
+    else:
+        bal_html = (
+            f'Gain Staging: Unity (0.0 dB faders &mdash; incoming mix balance ignored) &middot; Switch: '
+            f'<a href="gain_staging:preserve_mix" style="{link_style}">Preserve Mix</a> &middot; '
+            f'<a href="gain_staging:off" style="{link_style}">Off</a>'
+        )
+    return f'<p style="color:{COLORS["metadata"]}; margin-top:0; margin-bottom:6px;">{bal_html}</p>'
+
+
 def render_summary_html(summary, *, show_faders=True, show_clean=True, session=None):
     """Render compact findings while keeping file and finding counts distinct."""
     categories = ("problems", "attention", "information", "clean")
@@ -115,6 +140,8 @@ def render_summary_html(summary, *, show_faders=True, show_clean=True, session=N
         parts.append(f'<p style="color:{COLORS["metadata"]}; margin-top:0;">'
                      f'Session format: {esc(overview["most_common_sr"])} Hz / '
                      f'{esc(overview.get("most_common_bd", "?"))}</p>')
+    if session is not None:
+        parts.append(_render_gain_staging_summary_line(session))
     parts.append(f'<p style="color:{COLORS["metadata"]}; margin-top:0; margin-bottom:8px;">'
                  f'Attention {counts["attention"]} &middot; Information {counts["information"]}</p>')
     tracks = {t.filename: t for t in session.tracks} if session else {}
@@ -556,21 +583,22 @@ def render_fader_table_html(session) -> str:
             )
             continue
 
-        classification = pr.classification if pr else "Unknown"
-        gain_db = pr.gain_db if pr else 0.0
-        fader_offset = pr.data.get("fader_offset", 0.0) if pr else 0.0
+        gs_off = bool(pr and pr.data.get("gain_staging_off"))
+        classification = "Off" if gs_off else (pr.classification if pr else "Unknown")
+        gain_db = 0.0 if gs_off else (pr.gain_db if pr else 0.0)
+        fader_offset = 0.0 if gs_off else (pr.data.get("fader_offset", 0.0) if pr else 0.0)
 
         is_clipped = False
         clip_r = t.detector_results.get("clipping")
         if clip_r:
             is_clipped = bool(clip_r.data.get("is_clipped"))
 
-        if "Peak" in classification:
+        if gs_off or classification == "Skip":
+            type_color = COLORS["dim"]
+        elif "Peak" in classification:
             type_color = FILE_COLOR_PEAK_CAPPED.name()
         elif classification == "Noise Floor":
             type_color = COLORS["attention"]
-        elif classification == "Skip":
-            type_color = COLORS["dim"]
         else:
             type_color = FILE_COLOR_RMS_TARGET.name()
         status_color = COLORS["problems"] if is_clipped else COLORS["clean"]
@@ -592,7 +620,7 @@ def render_fader_table_html(session) -> str:
         '<tr style="border-bottom:1px solid #555;">'
         f'<th align="left" style="color:{COLORS["heading"]}">Track</th>'
         f'<th align="left" style="color:{COLORS["heading"]}">Format</th>'
-        f'<th align="center" style="color:{COLORS["heading"]}">Mode</th>'
+        f'<th align="center" style="color:{COLORS["heading"]}">Gain Mode</th>'
         f'<th align="right" style="color:{COLORS["heading"]}">Gain</th>'
         f'<th align="right" style="color:{COLORS["heading"]}">Fader</th>'
         f'<th align="right" style="color:{COLORS["heading"]}">Status</th>'
@@ -638,13 +666,14 @@ def _append_processor_parts(parts: list, track, proc_map: dict, *, verbose: bool
     for proc_id, pr in (track.processor_results or {}).items():
         proc_inst = proc_map.get(proc_id)
         if proc_inst:
-            html_fragment = proc_inst.render_html(pr, track, verbose=verbose)
+            render = proc_inst.render_html
+            extra_kw = {"show_balance_toggle": True} if _accepts(render, "show_balance_toggle") else {}
+            html_fragment = render(pr, track, verbose=verbose, **extra_kw)
             if not html_fragment:
                 continue
-            render = proc_inst.render_html
-            compact_fragment = _layout_variant(render, (pr, track), verbose, html_fragment, compact=True)
+            compact_fragment = _layout_variant(render, (pr, track), verbose, html_fragment, compact=True, **extra_kw)
             narrow_fragment = _layout_variant(
-                render, (pr, track), verbose, compact_fragment, compact=True, narrow=True
+                render, (pr, track), verbose, compact_fragment, compact=True, narrow=True, **extra_kw
             )
         else:
             html_fragment = compact_fragment = narrow_fragment = (

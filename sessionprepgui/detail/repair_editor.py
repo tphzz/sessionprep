@@ -151,7 +151,7 @@ class _RepairRow(QFrame):
             f"QToolButton:checked {{color:{COLORS['text']};}}"
             f"QToolButton:disabled {{color:{COLORS['metadata']};}}"
             f"QToolButton:hover {{background:{COLORS['accent']};}}"
-            f"QToolButton:focus {{border-color:{COLORS['information']};}}")
+            f'QToolButton[keyboardFocus="true"]:focus {{border-color:{COLORS["information"]};}}')
         self.details = QWidget()
         self.fields = QVBoxLayout(self.details)
         self.fields.setSpacing(10)
@@ -280,7 +280,7 @@ class TrackRepairEditor(QFrame):
         font.setPointSizeF(font.pointSizeF() * 1.25)
         self.title.setFont(font)
         self.body.addWidget(self.title)
-        self.body.addWidget(_label("Whole track · before normalization", muted=True))
+        self.body.addWidget(_label("Whole track · unity gain (rendered by Prepare)", muted=True))
         self.empty = _label("No repairable findings.", muted=True)
         self.body.addWidget(self.empty)
         self.rows = {}
@@ -397,7 +397,17 @@ class TrackRepairEditor(QFrame):
         self._opening_finding = detector
         self.boundary.setChecked(False)
         options = options or track_repair_options(track, session)
-        first = next((key for key in self.rows if key in options.rows), None)
+        overrides = track.repair_overrides
+        priority = (
+            list(track.repair_recipe.applied_ids())
+            + [
+                k for k in self.rows
+                if k in overrides or (k == "low_cut" and "low_cut_hz" in overrides)
+            ]
+            + [k for k in self.rows if k in options.recommended]
+            + list(self.rows)
+        )
+        first = next((key for key in priority if key in options.rows), None)
         self.select_repair(options.targets.get(detector, first))
         self.refresh(track, session, options)
 
@@ -450,10 +460,11 @@ class TrackRepairEditor(QFrame):
 
     def _update_repair_sections(self, track, options, before, after, suggested, selected, config, overrides, checks) -> None:
         dc = self.rows["dc_remove"]
+        dc_suffix = " (subsumed by Subsonic filter)" if selected["low_cut"] else ""
         dc.description.setText(
-            "Suggested · 2 Hz high-pass"
+            f"Suggested · 2 Hz 1st-order high-pass{dc_suffix}"
             if options.targets.get("dc_offset") == "dc_remove" and not track.repair_recipe.dc_remove
-            else "2 Hz high-pass"
+            else f"2 Hz 1st-order high-pass{dc_suffix}"
         )
         dc_after = after.get("signed_dc", [])
         dc_values = [
@@ -469,11 +480,11 @@ class TrackRepairEditor(QFrame):
 
         low = self.rows["low_cut"]
         low.description.setText(
-            "Whole-track high-pass"
+            "12 dB/oct Butterworth high-pass (subsumes DC removal)"
             if selected["low_cut"]
-            else "Suggested"
+            else "Suggested · 12 dB/oct Butterworth high-pass (subsumes DC removal)"
             if "low_cut" in options.targets.values()
-            else options.attribution("subsonic")
+            else options.attribution("subsonic") or "12 dB/oct Butterworth high-pass (subsumes DC removal)"
         )
         self._set_low_evidence(before, after, checks["low_cut"])
         preset = config.get(_CUTOFF.key, _CUTOFF.default)
@@ -490,12 +501,15 @@ class TrackRepairEditor(QFrame):
         high = self.rows["ultrasonic"]
         original_high = before.get("ultrasonic", {})
         if track.samplerate < 50000:
-            high.description.setText(f"Requires at least 50 kHz · source is {track.samplerate / 1000:g} kHz")
+            high.description.setText(
+                f"Requires \u2265 50 kHz \u00b7 Available automatically for \u2265 50 kHz (88.2 / 96+ kHz) tracks "
+                f"(source is {track.samplerate / 1000:g} kHz)"
+            )
         elif suggested.get("ultrasonic"):
             duration = _qualifying_window_seconds(original_high.get("regions", []), track.samplerate)
             high.description.setText(f"Suggested · Qualifying windows span {duration:.2f} s")
         else:
-            high.description.setText("Audible passband through 20 kHz")
+            high.description.setText("Linear-phase FIR low-pass (20–24 kHz transition)")
         if original_high.get("eligible"):
             high_values = [
                 (

@@ -21,7 +21,16 @@ from PySide6.QtWidgets import (
 from shiboken6 import isValid
 
 from sessionpreplib.detectors import default_detectors
-from sessionpreplib.models import LifecyclePhase, SessionContext, TrackContext
+from sessionpreplib.gain_staging import apply_group_gains, sync_output_track_gain_state
+from sessionpreplib.models import (
+    GAIN_STAGING_OFF,
+    GAIN_STAGING_PRESERVE_MIX,
+    GAIN_STAGING_UNITY,
+    VALID_GAIN_STAGING_MODES,
+    LifecyclePhase,
+    SessionContext,
+    TrackContext,
+)
 from sessionpreplib.pipeline import Pipeline
 from sessionpreplib.repair_plan import check_source_signature
 from sessionpreplib.repairs import RepairRecipe
@@ -78,6 +87,8 @@ class AnalysisPrepareController(QObject):
     prepare_completed = Signal(object)              # SessionContext
     prepare_state_changed = Signal()
     save_enabled_changed = Signal(bool)
+    balance_mode_changed = Signal(bool)             # True=Preserve Mix, False=Unity/Off
+    gain_staging_mode_changed = Signal(str)         # "preserve_mix" | "unity" | "off"
     peak_build_requested = Signal(object, object, object)  # (tracks, base_dir, additional_groups)
 
     def __init__(
@@ -287,6 +298,7 @@ class AnalysisPrepareController(QObject):
             self._on_reopened_sources_checked(session)
             return
 
+        session.set_gain_staging_mode(self._state.gain_staging_mode)
         self._state.session = session
         self._state.topo_topology = build_default_topology(session.tracks)
         self._topology_ctrl.populate()
@@ -353,6 +365,70 @@ class AnalysisPrepareController(QObject):
         else:
             self._on_analyze_error(message)
 
+    @Slot(str)
+    def set_gain_staging_mode(self, mode: str) -> None:
+        """Switch session gain staging mode (Preserve Mix | Unity | Off) instantaneously."""
+        if mode not in VALID_GAIN_STAGING_MODES:
+            return
+        changed = self._state.gain_staging_mode != mode
+        self._state.gain_staging_mode = mode
+        session = self._state.session
+        multi_source_conflict = False
+        baked_off_conflict = False
+        if session is not None:
+            session.set_gain_staging_mode(mode)
+            if session.processors:
+                linked = {
+                    name for name, is_linked in self._groups_ctrl.gain_linked_map().items() if is_linked
+                }
+                apply_group_gains(
+                    session,
+                    linked_groups=linked,
+                    headroom_db=session.config.get("fader_headroom_db", 8.0),
+                    anchor=session.config.get("anchor"),
+                    allow_disk_reload=False,
+                )
+                multi_source_conflict = sync_output_track_gain_state(session)
+                from sessionpreplib.daw_processor import is_legacy_baked_prepared_track
+                baked_off_conflict = mode == GAIN_STAGING_OFF and any(
+                    is_legacy_baked_prepared_track(session, ot) for ot in session.output_tracks
+                )
+                if (multi_source_conflict or baked_off_conflict) and session.prepare_state == "ready":
+                    session.prepare_state = "stale"
+                    self.update_prepare_button()
+                    self.prepare_state_changed.emit()
+            self._table_ctrl.refresh_mode_column()
+            self._detail_ctrl.render_summary()
+            if self._state.current_track and self._state.current_track.status == "OK":
+                self._detail_ctrl.refresh_file_report(self._state.current_track)
+            if session.transfer_manifest:
+                self._table_ctrl.populate_setup_table()
+        self._config_ctrl.refresh_signal_chain_previews()
+        self.gain_staging_mode_changed.emit(mode)
+        self.balance_mode_changed.emit(mode == GAIN_STAGING_PRESERVE_MIX)
+        if multi_source_conflict:
+            self._shell.show_status(
+                "Gain Staging: Preserve Mix \u2014 multi-source prepared track(s) require re-Prepare to restore balance."
+            )
+        elif baked_off_conflict:
+            self._shell.show_status(
+                "Gain Staging: Off \u2014 legacy gain-baked prepared output(s) marked stale; re-Prepare if repairs are active."
+            )
+        elif changed and (self._state.topology_dir is not None or (session is not None and session.transfer_manifest)):
+            labels = {
+                GAIN_STAGING_PRESERVE_MIX: "Preserve Mix (inverse faders)",
+                GAIN_STAGING_UNITY: "Unity (0.0 dB faders)",
+                GAIN_STAGING_OFF: "Off (0.0 dB pre-insert & faders)",
+            }
+            self._shell.show_status(
+                f"Gain Staging: {labels[mode]} \u2014 Phase 2 & 3 updated, no re-apply needed."
+            )
+
+    @Slot(bool)
+    def set_preserve_incoming_balance(self, preserve: bool) -> None:
+        """Backward-compatible boolean toggle mapping True->Preserve Mix, False->Unity."""
+        self.set_gain_staging_mode(GAIN_STAGING_PRESERVE_MIX if bool(preserve) else GAIN_STAGING_UNITY)
+
     # ── Phase 2 Analysis ─────────────────────────────────────────────────
 
     def _snapshot_track_settings(self) -> dict[str, dict[str, Any]]:
@@ -416,6 +492,7 @@ class AnalysisPrepareController(QObject):
             config,
             recursive=self._state.recursive_scan,
             track_settings=track_settings,
+            gain_staging_mode=self._state.gain_staging_mode,
             parent=self,
         )
         worker.finished.connect(worker.deleteLater)
@@ -489,6 +566,7 @@ class AnalysisPrepareController(QObject):
             session.base_transfer_manifest = prev.base_transfer_manifest
             session.daw_state = prev.daw_state
 
+        session.set_gain_staging_mode(self._state.gain_staging_mode)
         self._state.session = session
         self._state.summary = summary
         self._phase2.analyze_action.setEnabled(True)
@@ -583,14 +661,23 @@ class AnalysisPrepareController(QObject):
     # ── Repair plan coalescing ───────────────────────────────────────────
 
     def set_track_repair_choice(self, track: Any, key: str, value: Any) -> None:
+        self.set_tracks_repair_choice([track], key, value)
+
+    def set_tracks_repair_choice(self, tracks: list[Any], key: str, value: Any) -> None:
         session = self._state.session
-        if session is None or not any(t is track for t in session.tracks) or track.status != "OK":
+        if session is None:
             return
-        if value is None:
-            track.repair_overrides.pop(key, None)
-        else:
-            track.repair_overrides[key] = value
-        self.queue_repair_plan([track])
+        targets: list[Any] = []
+        for track in tracks:
+            if not any(t is track for t in session.tracks) or track.status != "OK":
+                continue
+            if value is None:
+                track.repair_overrides.pop(key, None)
+            else:
+                track.repair_overrides[key] = value
+            targets.append(track)
+        if targets:
+            self.queue_repair_plan(targets)
 
     def queue_repair_plan(
         self,
@@ -882,8 +969,11 @@ class AnalysisPrepareController(QObject):
                 if box.clickedButton() is adjust:
                     self.adjust_failed_output_gain(track)
         else:
-            msg = f"Prepare complete: {prepared} file(s) written"
-            log.info("Prepare complete: %d file(s)", prepared)
+            if prepared > 0:
+                msg = f"Prepare complete: {prepared} repaired WAV(s) written"
+            else:
+                msg = "Prepare complete: ready for DAW Transfer (no repaired WAVs needed)"
+            log.info("Prepare complete: %d repaired file(s)", prepared)
             self._shell.progress_finish(msg)
             self._shell.show_status(msg)
             if session.transfer_manifest and not self.repair_plan_pending:

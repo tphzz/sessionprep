@@ -90,17 +90,18 @@ _APP_PARAMS = [
         ),
         group="Folders & Output Paths",
         help=ParamHelp(
-            summary="Subfolder inside the project directory where Phase 2 repaired/normalized audio is written.",
+            summary="Subfolder inside the project directory where Phase 2 unity-gain repaired audio is written.",
             what_it_controls=(
-                "Names the relative subfolder created when Phase 2 Prepare renders repaired or "
-                "normalized audio stems. Must be a single safe folder name without path separators."
+                "Names the relative subfolder created when Phase 2 Prepare renders unity-gain "
+                "repaired audio stems (DC removal, Subsonic filter, Ultrasonic filter). "
+                "Must be a single safe folder name without path separators."
             ),
             when_to_adjust=(
-                "Keep 'sp_02_prepared' to distinguish rendered stems cleanly from untouched source files.",
+                "Keep 'sp_02_prepared' to distinguish repaired stems cleanly from untouched source files.",
                 "Customize to fit a studio archival structure if needed.",
             ),
             interactions=(
-                "Applies on the next Phase 2 Prepare render; Phase 3 'Use Processed' imports from this folder.",
+                "Applies on the next Phase 2 Prepare render; Phase 3 automatically routes repaired WAVs from this folder.",
             ),
             impact_scope="phase2",
         ),

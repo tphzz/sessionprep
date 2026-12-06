@@ -11,7 +11,7 @@ import numpy as np
 
 from .audio import INACTIVE_NORMALIZATION_CLASSIFICATIONS, format_duration
 from .file_io import atomic_writer
-from .models import SessionContext
+from .models import GAIN_STAGING_OFF, GAIN_STAGING_PRESERVE_MIX, SessionContext
 from .utils import protools_sort_key
 
 
@@ -45,7 +45,9 @@ def _processing_outcomes(session: SessionContext) -> dict[str, dict[str, Any]]:
             error = error or result.error
         receipt = None if error else receipts.get(track.filename)
         evidence = receipt if receipt is not None else track.repair_measurements
-        if result is not None:
+        if not session.gain_staging_enabled:
+            planned_gain = 0.0
+        elif result is not None:
             planned_gain = result.gain_db if normalizing else 0.0
         else:
             planned_gain = track.manual_gain_db or 0.0
@@ -91,9 +93,16 @@ def _report_group_lines(session: SessionContext, outcomes: dict[str, dict[str, A
 
 
 def _report_fader_lines(session: SessionContext, outcomes: dict[str, dict[str, Any]]) -> list[str]:
+    gs_mode = session.effective_gain_staging_mode()
+    if gs_mode == GAIN_STAGING_OFF:
+        heading = "FADER POSITIONS (Gain Staging: Off — 0.0 dB gain and faders)"
+    elif gs_mode == GAIN_STAGING_PRESERVE_MIX:
+        heading = "FADER POSITIONS (Set these in your DAW to restore original balance)"
+    else:
+        heading = "FADER POSITIONS (Unity 0.0 dB — incoming mix balance ignored)"
     lines = [
         "-" * 80,
-        "FADER POSITIONS (Set these in your DAW to restore original balance)",
+        heading,
         "-" * 80, "",
         f"{'TRACK':<32} {'STATUS':<8} {'APPLIED GAIN':>12} {'FADER':>12}  TYPE / REPAIRS",
         "-" * 80,
@@ -213,8 +222,22 @@ def generate_report(
     lines.extend([
         "", "=" * 80, "HOW TO USE:",
         "1. Import the files marked written into your DAW",
-        "2. Apply the fader offsets (manually or via automation from the JSON export)",
-        "3. These offsets compensate the normalization gain applied to the prepared audio",
+        *(
+            [
+                "2. Leave gain and faders at 0.0 dB (Gain Staging: Off)",
+                "3. Only selected corrective audio repairs were applied",
+            ]
+            if session.effective_gain_staging_mode() == GAIN_STAGING_OFF
+            else [
+                "2. Apply the fader offsets (manually or via automation from the JSON export)",
+                "3. These offsets compensate the normalization gain applied to the prepared audio",
+            ]
+            if session.effective_gain_staging_mode() == GAIN_STAGING_PRESERVE_MIX
+            else [
+                "2. Leave track faders at 0.0 dB unity (incoming mix balance ignored)",
+                "3. Technical Peak-Capped RMS gain is already baked into the prepared audio",
+            ]
+        ),
         "=" * 80,
     ])
     report_text = "\n".join(lines)
@@ -251,6 +274,8 @@ def save_json(
                 "rms_anchor": config.get("rms_anchor", "percentile"),
                 "rms_percentile": config.get("rms_percentile", 95.0),
                 "tail_hop_ms": config.get("tail_hop_ms", 10),
+                "preserve_incoming_balance": bool(session.preserve_incoming_balance),
+                "gain_staging_mode": session.effective_gain_staging_mode(),
             }
         },
         "tracks": tracks_data,

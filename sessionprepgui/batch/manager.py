@@ -210,48 +210,44 @@ class BatchManager(QObject):
         cfg = getattr(mw, "_config", None)
         return cfg if isinstance(cfg, dict) else {}
 
-    def _rehydrate_session(self, state_dict: dict[str, Any]) -> SessionContext:
-        """Create a SessionContext instance from the captured dictionary state."""
-        from sessionpreplib.models import SessionContext
+    def _build_rehydrated_flat_config(
+        self, state_dict: dict[str, Any], main_config: dict[str, Any]
+    ) -> dict[str, Any]:
+        from sessionpreplib.config import default_config, flatten_structured_config
+        from sessionpreplib.daw_processors import default_daw_processors
         from sessionpreplib.detectors import default_detectors
         from sessionpreplib.processors import default_processors
-        from sessionpreplib.daw_processors import default_daw_processors
-        from sessionpreplib.config import default_config
+        from sessionprepgui.theme import PT_DEFAULT_COLORS
 
-        tracks = state_dict.get("tracks", [])
-        source_dir = state_dict.get("source_dir", "")
+        flat_config: dict[str, Any] = dict(default_config())
+        for component in (*default_detectors(), *default_processors(), *default_daw_processors()):
+            for param in getattr(component.__class__, "config_params", lambda: [])():
+                flat_config[param.key] = param.default
+        if state_dict.get("session_config"):
+            flat_config.update(flatten_structured_config(state_dict["session_config"]))
+        flat_config.setdefault("gui", {})["groups"] = state_dict.get("session_groups", [])
+        flat_config["gui"]["colors"] = main_config.get("colors", PT_DEFAULT_COLORS)
+        flat_config["_source_dir"] = state_dict.get("source_dir", "")
+        if "use_processed" in state_dict and state_dict["use_processed"] is not None:
+            flat_config["_use_processed"] = bool(state_dict["use_processed"])
+        flat_config["_prepare_errors"] = state_dict.get("prepare_errors", [])
+        return flat_config
+
+    def _rehydrate_session(self, state_dict: dict[str, Any]) -> SessionContext:
+        """Create a SessionContext instance from the captured dictionary state."""
+        from sessionpreplib.detectors import default_detectors
+        from sessionpreplib.models import (
+            GAIN_STAGING_PRESERVE_MIX,
+            GAIN_STAGING_UNITY,
+            VALID_GAIN_STAGING_MODES,
+            SessionContext,
+        )
+        from sessionpreplib.processors import default_processors
+
         main_config = self._main_config()
         app_config = main_config.get("app", {})
         restore_layout_sources(state_dict, app_config.get("phase1_output_folder", "sp_01_tracklayout"))
-
-        flat_config = dict(default_config())
-
-        # Inject defaults for all components so that toggles like protools_enabled exist
-        for det in default_detectors():
-            for param in getattr(det.__class__, "config_params", lambda: [])():
-                flat_config[param.key] = param.default
-        for proc in default_processors():
-            for param in getattr(proc.__class__, "config_params", lambda: [])():
-                flat_config[param.key] = param.default
-        for dp in default_daw_processors():
-            for param in getattr(dp.__class__, "config_params", lambda: [])():
-                flat_config[param.key] = param.default
-
-        if state_dict.get("session_config"):
-            from sessionpreplib.config import flatten_structured_config
-            flat_config.update(flatten_structured_config(state_dict["session_config"]))
-
-        # Re-inject the saved groups and colors for the DAW processor to use
-        # (This matches what _do_daw_transfer does before calling the worker)
-        flat_config.setdefault("gui", {})["groups"] = state_dict.get("session_groups", [])
-
-        # Colors come from the active global config via main_window.state.config.
-        from sessionprepgui.theme import PT_DEFAULT_COLORS
-        flat_config["gui"]["colors"] = main_config.get("colors", PT_DEFAULT_COLORS)
-
-        flat_config["_source_dir"] = source_dir
-        flat_config["_use_processed"] = state_dict.get("use_processed", False)
-        flat_config["_prepare_errors"] = state_dict.get("prepare_errors", [])
+        flat_config = self._build_rehydrated_flat_config(state_dict, main_config)
 
         all_detectors = default_detectors()
         for d in all_detectors:
@@ -264,8 +260,15 @@ class BatchManager(QObject):
                 all_processors.append(proc)
         all_processors.sort(key=lambda p: p.priority)
 
+        gs_mode = state_dict.get("gain_staging_mode")
+        if gs_mode not in VALID_GAIN_STAGING_MODES:
+            gs_mode = (
+                GAIN_STAGING_PRESERVE_MIX
+                if bool(state_dict.get("preserve_incoming_balance", True))
+                else GAIN_STAGING_UNITY
+            )
         session = SessionContext(
-            tracks=tracks,
+            tracks=state_dict.get("tracks", []),
             config=flat_config,
             groups={},
             detectors=all_detectors,
@@ -275,13 +278,9 @@ class BatchManager(QObject):
             transfer_manifest=state_dict.get("transfer_manifest", []),
             base_transfer_manifest=state_dict.get("base_transfer_manifest", []),
             project_name=state_dict.get("project_name", ""),
+            gain_staging_mode=gs_mode,
         )
-        # Assuming topology and topology_applied are needed we could restore them too,
-        # but for transfer, `transfer_manifest` and `output_tracks` (which we rebuilt during load) are key.
-        # Restore output_tracks directly from the state dict (added in v6 format)
-        # Rebuilding from topology would lose processor_results (e.g. fader_offset)
         session.output_tracks = state_dict.get("output_tracks", [])
-
         return session
 
     def _get_daw_processor(self, dp_id: str, flat_config: dict[str, Any]) -> DawProcessor | None:

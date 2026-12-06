@@ -62,7 +62,7 @@ _PANEL_STYLE = f"""
         padding: 0;
     }}
     QToolButton#paramHelpClose:hover {{ background-color: {COLORS["accent"]}; }}
-    QToolButton#paramHelpClose:focus {{ border-color: {COLORS["information"]}; }}
+    QToolButton#paramHelpClose[keyboardFocus="true"]:focus {{ border-color: {COLORS["information"]}; }}
 """
 
 

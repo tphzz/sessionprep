@@ -207,6 +207,10 @@ def _add_analysis_and_output_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--anchor", type=str, default=None, help="Anchor track filename (fader stays at 0dB)")
     parser.add_argument("--fader_headroom_db", type=float, default=8.0,
                         help="Minimum dB of headroom at top of DAW fader range (default: 8.0, 0=disable)")
+    parser.add_argument("--unity-faders", "--ignore-balance", dest="unity_faders", action="store_true",
+                        help="Ignore incoming mix balance: apply technical Peak-Capped RMS gain only and leave all faders at 0.0 dB unity")
+    parser.add_argument("--gain-staging-off", "--no-gain-staging", dest="gain_staging_off", action="store_true",
+                        help="Bypass Peak-Capped RMS gain staging session-wide (0.0 dB gain and faders; corrective --fix repairs still apply)")
     parser.add_argument("--force_peak", type=str, default="",
                         help="Case-insensitive regex pattern to force Peak-target mode (e.g. 'kick|snare|tom')")
     parser.add_argument("--force_transient", nargs='+', default=[], action='extend',
@@ -518,7 +522,19 @@ def _load_and_analyze_cli_session(
         on_done = lambda **data: progress.advance(task_id)  # noqa: E731
         event_bus.subscribe("track.analyze_complete", on_done)
         try:
+            from sessionpreplib.models import (
+                GAIN_STAGING_OFF,
+                GAIN_STAGING_PRESERVE_MIX,
+                GAIN_STAGING_UNITY,
+            )
+
             session = load_session(source_dir, config, event_bus=event_bus)
+            if bool(getattr(args, "gain_staging_off", False)):
+                session.set_gain_staging_mode(GAIN_STAGING_OFF)
+            elif bool(getattr(args, "unity_faders", False)):
+                session.set_gain_staging_mode(GAIN_STAGING_UNITY)
+            else:
+                session.set_gain_staging_mode(GAIN_STAGING_PRESERVE_MIX)
             if not session.tracks:
                 raise ValueError(f"No audio files found in {source_dir}")
             if args.execute:

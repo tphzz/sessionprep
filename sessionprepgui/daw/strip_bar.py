@@ -33,7 +33,7 @@ from ..theme import COLORS
 _WRAP_BREAKPOINT_PX = 1400
 
 _FOCUS_RING_STYLE = f"""
-    QPushButton:focus, QComboBox:focus, QSlider:focus, QSpinBox:focus, QDoubleSpinBox:focus {{
+    QPushButton[keyboardFocus="true"]:focus, QComboBox:focus, QSlider:focus, QSpinBox:focus, QDoubleSpinBox:focus {{
         border: 2px solid {COLORS['information']};
     }}
 """

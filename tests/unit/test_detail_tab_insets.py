@@ -185,13 +185,15 @@ def test_groups_and_config_pages_inset_every_edge(qapp, window, tab):
     assert bottom == page.height() - CONTENT_INSET
 
 
-def test_waveform_preview_stays_full_width_in_file_tab(qapp, window):
+def test_waveform_preview_stays_full_width_across_phase2_tabs(qapp, window):
     owner, tracks = window
     owner.phase2_page.file_report.present_track(tracks[0], owner.state.session)
-    page = _show_tab(qapp, owner, _TAB_FILE)
     panel = owner.phase2_page.wf_panel
-    assert panel.mapTo(page, QPoint(0, 0)).x() == 0
-    assert panel.width() == page.width()
+    for tab in (_TAB_SUMMARY, _TAB_FILE, _TAB_GROUPS, _TAB_SESSION):
+        _show_tab(qapp, owner, tab)
+        assert panel.isVisibleTo(owner.phase2_page)
+        assert panel.mapTo(owner.phase2_page, QPoint(0, 0)).x() == 0
+        assert panel.width() == owner.phase2_page.width()
 
 
 # ── Help dock ────────────────────────────────────────────────────────────

@@ -68,6 +68,7 @@ class WaveformRenderCtx:
     vscroll_px: int = 0
     lane_height: float = 0.0
     channel_labels: tuple[str, ...] = ()
+    channel_color_indices: tuple[int, ...] = ()
 
 
 class WaveformRenderer:
@@ -399,7 +400,8 @@ class WaveformRenderer:
                 continue
             painter.setClipRect(ctx.x0, clip_top, ctx.draw_w, clip_bot - clip_top)
 
-            color = QColor(_CHANNEL_COLORS[ch % len(_CHANNEL_COLORS)])
+            color_idx = ctx.channel_color_indices[ch] if ch < len(ctx.channel_color_indices) else ch
+            color = QColor(_CHANNEL_COLORS[color_idx % len(_CHANNEL_COLORS)])
             if ch >= len(self._peaks_cache):
                 log.warning(
                     "Skipping waveform channel %d because peak cache has only %d channel(s)",

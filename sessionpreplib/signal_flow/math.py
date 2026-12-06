@@ -16,11 +16,17 @@ from ..audio import (
     get_peak_db,
     resolve_rms_anchor,
 )
-from ..daw_processor import resolve_transfer_audio
+from ..daw_processor import is_legacy_baked_prepared_track, resolve_transfer_audio
 from ..detectors.silence import SilenceDetector
-from ..models import SessionContext, TrackContext
+from ..models import (
+    GAIN_STAGING_OFF,
+    GAIN_STAGING_PRESERVE_MIX,
+    SessionContext,
+    TrackContext,
+)
 from .models import (
     GAIN_MODE_CLIP_AND_FADER,
+    GAIN_MODE_CLIP_UNITY,
     GAIN_MODE_FADER_ONLY,
     GAIN_MODE_NONE,
     GAIN_MODE_TRIM_AND_FADER,
@@ -280,23 +286,77 @@ def compute_bus_target_fader(
     return round(max(limits.fader_min_db, min(upper, raw)), 1)
 
 
+def resolve_effective_gain_mode(
+    gain_mode: str,
+    *,
+    preserve_balance: bool = True,
+    gain_staging_mode: str | None = None,
+) -> str:
+    """Resolve effective DAW gain mode given session-level gain staging mode.
+
+    When ``gain_staging_mode == "off"``, returns ``GAIN_MODE_NONE`` (0.0 dB pre-insert
+    and faders). Otherwise maps balance-preserving modes to their unity-fader equivalents
+    when balance preservation is disabled, leaving user DAW presets intact.
+    """
+    if gain_staging_mode == GAIN_STAGING_OFF:
+        return GAIN_MODE_NONE
+    preserve = (
+        gain_staging_mode == GAIN_STAGING_PRESERVE_MIX
+        if gain_staging_mode is not None
+        else preserve_balance
+    )
+    if preserve:
+        return gain_mode
+    if gain_mode == GAIN_MODE_CLIP_AND_FADER:
+        return GAIN_MODE_CLIP_UNITY
+    if gain_mode == GAIN_MODE_TRIM_AND_FADER:
+        return GAIN_MODE_TRIM_UNITY
+    if gain_mode == GAIN_MODE_FADER_ONLY:
+        return GAIN_MODE_NONE
+    return gain_mode
+
+
+def signal_flow_attenuate_only(
+    eff_mode: str,
+    *,
+    preserve_balance: bool = True,
+    gain_staging_mode: str | None = None,
+) -> bool:
+    """Return whether Signal Flow bus staging should preserve rough-mix balance (attenuate-only)."""
+    if gain_staging_mode == GAIN_STAGING_OFF:
+        return False
+    preserve = (
+        gain_staging_mode == GAIN_STAGING_PRESERVE_MIX
+        if gain_staging_mode is not None
+        else preserve_balance
+    )
+    if not preserve:
+        return False
+    return eff_mode not in (GAIN_MODE_CLIP_UNITY, GAIN_MODE_TRIM_UNITY)
+
+
 def planned_normalization_gains(session: SessionContext, track: TrackContext) -> tuple[float, float]:
     """Return ``(forward_gain_db, inverse_fader_db)`` planned for *track*."""
+    gs_mode = session.effective_gain_staging_mode()
+    if gs_mode == GAIN_STAGING_OFF:
+        return 0.0, 0.0
     proc_id = "bimodal_normalize"
     source = next((t for t in session.tracks if t.filename == track.filename), track)
     enabled = bool(session.config.get(f"{proc_id}_enabled", True))
     skipped = proc_id in track.processor_skip or proc_id in source.processor_skip
     result = track.processor_results.get(proc_id) or source.processor_results.get(proc_id)
+    preserve = gs_mode == GAIN_STAGING_PRESERVE_MIX
     if result is not None:
         if enabled and not skipped and not result.error and result.classification not in INACTIVE_NORMALIZATION_CLASSIFICATIONS:
             gain = float(result.gain_db)
-            fader = float(result.data.get("fader_offset", -gain))
+            fader = float(result.data.get("fader_offset", -gain)) if preserve else 0.0
             if math.isfinite(gain) and math.isfinite(fader):
-                return gain, fader
+                return gain + 0.0, fader + 0.0
         return 0.0, 0.0
     manual = track.manual_gain_db if track.manual_gain_db is not None else source.manual_gain_db
     if manual is not None and math.isfinite(float(manual)):
-        return float(manual), -float(manual)
+        gain_val = float(manual)
+        return gain_val + 0.0, ((-gain_val if preserve else 0.0) + 0.0)
     return 0.0, 0.0
 
 
@@ -310,18 +370,18 @@ def resolve_track_staging(
     """Resolve transfer media plus pre-insert (Clip Gain or Trim) and Track Fader staging.
 
     Guarantees normalization gain is never double-applied or cancelled pre-insert:
-      - Un-normalized audio:
+      - Un-normalized audio (including unity-gain repaired WAVs):
         * ``clip_gain_and_fader`` / ``clip_gain_unity``: Clip Gain ``+gain_db`` (+ optional inverse fader).
         * ``trim_and_fader`` / ``trim_unity``: Leaf Trim ``+gain_db`` (+ optional inverse fader).
         * ``fader_only`` / ``none``: ``0.0 dB`` pre-insert and ``0.0 dB`` fader.
-      - Prepared (already gain-baked) WAV:
+      - Legacy gain-baked WAV (``"bimodal_normalize"`` in ``applied_processors``):
         * Clip Gain and Leaf Trim stay ``0.0 dB``; Track Fader carries ``prepared_fader_db``
           in ``clip_gain_and_fader``, ``trim_and_fader``, and ``fader_only`` modes.
-      - When *limits* is supplied on raw audio, pre-insert gain is clamped to the host's
-        clip-gain or leaf-trim range and the inverse fader is symmetrically adjusted so
-        rough-mix balance remains exact.
     """
+    gs_mode = session.effective_gain_staging_mode()
+    preserve_session = gs_mode == GAIN_STAGING_PRESERVE_MIX
     mode = gain_mode if gain_mode in VALID_GAIN_MODES else GAIN_MODE_CLIP_AND_FADER
+    mode = resolve_effective_gain_mode(mode, gain_staging_mode=gs_mode)
     forward_gain, planned_fader = planned_normalization_gains(session, track)
     media = resolve_transfer_audio(session, track)
     proc_path = track.processed_filepath
@@ -329,31 +389,41 @@ def resolve_track_staging(
         os.path.normcase(os.path.realpath(media.filepath))
         == os.path.normcase(os.path.realpath(proc_path))
     )
-    baked = forward_gain if is_prepared else 0.0
+    # Unity-gain repaired/rerouted WAVs have prepared_fader_db == 0.0 and do not
+    # carry "bimodal_normalize" in applied_processors; only gain-baked outputs
+    # (or legacy fixtures with _use_processed=True and non-zero/unset prepared_fader_db)
+    # suppress pre-insert gain.
+    is_gain_baked = is_prepared and is_legacy_baked_prepared_track(session, track)
+    baked = forward_gain if is_gain_baked else 0.0
+    use_trim = mode in (GAIN_MODE_TRIM_AND_FADER, GAIN_MODE_TRIM_UNITY)
+    preserve_balance = preserve_session and mode in (
+        GAIN_MODE_CLIP_AND_FADER,
+        GAIN_MODE_TRIM_AND_FADER,
+        GAIN_MODE_FADER_ONLY,
+    )
+    eff_prepared_fader = (media.fader_db + 0.0) if (preserve_balance and is_gain_baked) else 0.0
     if mode == GAIN_MODE_NONE:
-        return TrackStagingPlan(media.filepath, baked_gain_db=baked, prepared_fader_db=media.fader_db)
+        return TrackStagingPlan(media.filepath, baked_gain_db=baked, prepared_fader_db=eff_prepared_fader)
     if mode == GAIN_MODE_FADER_ONLY:
         return TrackStagingPlan(
             media.filepath,
-            fader_db=media.fader_db if is_prepared else 0.0,
+            fader_db=eff_prepared_fader if is_gain_baked else 0.0,
             baked_gain_db=baked,
-            prepared_fader_db=media.fader_db,
+            prepared_fader_db=eff_prepared_fader,
         )
-    use_trim = mode in (GAIN_MODE_TRIM_AND_FADER, GAIN_MODE_TRIM_UNITY)
-    preserve_balance = mode in (GAIN_MODE_CLIP_AND_FADER, GAIN_MODE_TRIM_AND_FADER)
-    pre_db = 0.0 if is_prepared else forward_gain
+    pre_db = 0.0 if is_gain_baked else forward_gain
     eff_planned_fader = planned_fader
-    if not is_prepared and limits is not None:
+    if not is_gain_baked and limits is not None:
         clamped_pre = clamp_leaf_trim_gain(pre_db, limits) if use_trim else clamp_clip_gain(pre_db, limits)
         if abs(clamped_pre - pre_db) > 1e-9:
             eff_planned_fader = eff_planned_fader + (pre_db - clamped_pre)
             pre_db = clamped_pre
-    fader_db = (media.fader_db if is_prepared else eff_planned_fader) if preserve_balance else 0.0
+    fader_db = (eff_prepared_fader if is_gain_baked else (eff_planned_fader + 0.0)) if preserve_balance else 0.0
     return TrackStagingPlan(
         filepath=media.filepath,
         clip_gain_db=0.0 if use_trim else pre_db,
         trim_gain_db=pre_db if use_trim else 0.0,
         fader_db=fader_db,
         baked_gain_db=baked,
-        prepared_fader_db=media.fader_db,
+        prepared_fader_db=eff_prepared_fader,
     )

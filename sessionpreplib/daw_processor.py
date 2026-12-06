@@ -23,10 +23,69 @@ class TransferAudio:
     fader_db: float
 
 
-def resolve_transfer_audio(session: SessionContext, track: TrackContext) -> TransferAudio:
-    """Resolve and verify the selected output before creating a DAW track."""
-    choice = session.config.get("_use_processed")
-    prepared = bool(track.processed_filepath) if choice is None else choice
+_REPAIR_PROCESSOR_IDS: frozenset[str] = frozenset({"dc_remove", "low_cut", "ultrasonic"})
+
+
+def track_has_baked_gain(track: TrackContext) -> bool:
+    """Return True if *track*'s prepared WAV has Peak-Capped RMS loudness baked into its PCM."""
+    return "bimodal_normalize" in (track.applied_processors or ())
+
+
+def is_legacy_baked_prepared_track(session: SessionContext, track: TrackContext) -> bool:
+    """Return True if a prepared WAV should be treated as carrying baked normalization gain."""
+    if track_has_baked_gain(track):
+        return True
+    return (
+        session.config.get("_use_processed") is True
+        and not track.applied_processors
+        and not track.repair_recipe.active
+        and (track.prepared_fader_db is None or abs(track.prepared_fader_db) > 0.0)
+    )
+
+
+def _required_repair_ids(session: SessionContext, track: TrackContext) -> set[str]:
+    """Return the corrective repair IDs active on *track* or any topology source feeding it."""
+    ids = set(track.repair_recipe.applied_ids())
+    by_name = {t.filename: t for t in session.tracks}
+    src = by_name.get(track.filename)
+    if src is not None:
+        ids.update(src.repair_recipe.applied_ids())
+    topo = getattr(session, "topology", None)
+    for entry in (getattr(topo, "entries", None) or ()):
+        if entry.output_filename == track.filename:
+            for s in entry.sources:
+                st = by_name.get(s.input_filename)
+                if st is not None:
+                    ids.update(st.repair_recipe.applied_ids())
+    return ids
+
+
+def is_repaired_transfer_track(session: SessionContext, track: TrackContext) -> bool:
+    """Return True if *track* (or any topology source feeding it) uses corrective repair audio."""
+    if _required_repair_ids(session, track):
+        return True
+    return any(pid in _REPAIR_PROCESSOR_IDS for pid in (track.applied_processors or ()))
+
+
+def _resolve_transfer_selection(
+    session: SessionContext, track: TrackContext, choice: Any,
+) -> tuple[bool, str, TrackContext]:
+    req_repairs = _required_repair_ids(session, track) if choice is None else set()
+    needs_repairs = bool(req_repairs)
+    if needs_repairs:
+        applied_set = set(track.applied_processors or ())
+        if session.prepare_state != "ready" or not track.processed_filepath or not req_repairs <= applied_set:
+            raise ValueError("Repaired audio is out of date or not yet rendered. Run Prepare in Phase 2 first.")
+    if choice is None:
+        prepared = needs_repairs or (bool(track.processed_filepath) and session.prepare_state != "none")
+    else:
+        prepared = bool(choice)
+    if prepared and not session.gain_staging_enabled and is_legacy_baked_prepared_track(session, track):
+        if choice is True or needs_repairs:
+            raise ValueError(
+                "Prepared audio has baked gain and cannot be used with Gain Staging: Off. Run Prepare again."
+            )
+        prepared = False
     path = track.processed_filepath if prepared else track.filepath
     source_track = track
     if not path:
@@ -41,6 +100,13 @@ def resolve_transfer_audio(session: SessionContext, track: TrackContext) -> Tran
             raise ValueError("The routed source is unavailable. Apply Track Layout and Prepare again.")
         path = source.filepath
         source_track = source
+    return prepared, path, source_track
+
+
+def resolve_transfer_audio(session: SessionContext, track: TrackContext) -> TransferAudio:
+    """Resolve and verify the selected output before creating a DAW track."""
+    choice = session.config.get("_use_processed")
+    prepared, path, source_track = _resolve_transfer_selection(session, track, choice)
 
     try:
         info = os.stat(path)
@@ -59,7 +125,7 @@ def resolve_transfer_audio(session: SessionContext, track: TrackContext) -> Tran
     fader_db = 0.0
     if prepared and track.prepared_fader_db is not None:
         fader_db = track.prepared_fader_db
-    elif prepared or choice is None:
+    elif prepared and is_legacy_baked_prepared_track(session, track):
         fader_db = _legacy_fader_db(session, track)
     if not isinstance(fader_db, (int, float)) or not math.isfinite(fader_db):
         raise ValueError("Invalid saved fader offset. Run Prepare again.")

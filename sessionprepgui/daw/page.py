@@ -6,7 +6,6 @@ from PySide6.QtCore import QEvent, QSize, Qt, QTimer
 from PySide6.QtGui import QAction, QKeyEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
-    QCheckBox,
     QComboBox,
     QHBoxLayout,
     QHeaderView,
@@ -27,7 +26,7 @@ from PySide6.QtWidgets import (
 
 from ..change_marker import install_tab_marker, use_marker_tab_bar
 from ..controls import FormActionButton, bind_primary_action, content_splitter
-from ..theme import COLORS, CONTENT_INSET, tune_toolbar_checkbox
+from ..theme import COLORS, CONTENT_INSET
 from ..tracks.table_widgets import (
     _SETUP_RIGHT_PLACEHOLDER,
     _FolderDropTree,
@@ -134,7 +133,7 @@ class DawSetupPage(QWidget):
         self.strip_toggle_btn.setStyleSheet(
             "QToolButton { padding: 0 8px; border: 2px solid transparent; border-radius: 3px; }"
             "QToolButton:checked { background-color: #1b4146; color: #5ae6e6; border: 1px solid #389499; }"
-            f"QToolButton:focus, QToolButton:checked:focus {{ border: 2px solid {COLORS['information']}; }}"
+            f'QToolButton[keyboardFocus="true"]:focus, QToolButton:checked[keyboardFocus="true"]:focus {{ border: 2px solid {COLORS["information"]}; }}'
         )
         panel.add_header_tool_button(self.strip_toggle_btn)
 
@@ -177,12 +176,6 @@ class DawSetupPage(QWidget):
         self.reset_manifest_action.setEnabled(False)
 
         toolbar.addSeparator()
-
-        self.use_processed_cb = QCheckBox("Use Processed")
-        tune_toolbar_checkbox(self.use_processed_cb)
-        self.use_processed_cb.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
-        self.use_processed_cb.setEnabled(False)
-        toolbar.addWidget(self.use_processed_cb)
         toolbar.addAction(self.reset_manifest_action)
 
         spacer = QWidget()
@@ -382,7 +375,7 @@ class DawSetupPage(QWidget):
         self.open_pt_settings_btn = FormActionButton("Open Pro Tools Settings\u2026")
         self.open_pt_settings_btn.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.open_pt_settings_btn.setStyleSheet(
-            f"QPushButton:focus {{ border: 2px solid {COLORS['information']}; }}"
+            f'QPushButton[keyboardFocus="true"]:focus {{ border: 2px solid {COLORS["information"]}; }}'
         )
         lay.addWidget(self.open_pt_settings_btn)
         w_lay.addWidget(banner)
@@ -407,11 +400,30 @@ class DawSetupPage(QWidget):
         self.open_log_btn = FormActionButton("Open Log Viewer")
         self.open_log_btn.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.open_log_btn.setStyleSheet(
-            f"QPushButton:focus {{ border: 2px solid {COLORS['information']}; }}"
+            f'QPushButton[keyboardFocus="true"]:focus {{ border: 2px solid {COLORS["information"]}; }}'
         )
         r_lay.addWidget(self.open_log_btn)
         banner.hide()
         return banner
+
+    @staticmethod
+    def _build_amber_notice_banner(object_name: str) -> tuple[QWidget, QLabel]:
+        banner = QWidget()
+        banner.setObjectName(object_name)
+        banner.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        banner.setStyleSheet(
+            f"QWidget#{object_name} {{ background-color: #2a251b; border: 1px solid #5c4a26; "
+            f"border-left: 3px solid {COLORS['attention']}; border-radius: 2px; }}"
+        )
+        lay = QHBoxLayout(banner)
+        lay.setContentsMargins(8, 4, 8, 4)
+        lay.setSpacing(6)
+        label = QLabel("")
+        label.setWordWrap(True)
+        label.setStyleSheet(f"border: none; background: transparent; color: {COLORS['attention']};")
+        lay.addWidget(label, 1)
+        banner.hide()
+        return banner, label
 
     def _build_routing_tab(self) -> QWidget:
         tab = QWidget()
@@ -441,31 +453,20 @@ class DawSetupPage(QWidget):
             f"QPushButton {{ border: 2px solid transparent; background: transparent; "
             f"color: {COLORS['information']}; font-weight: bold; padding: 0px 2px; border-radius: 2px; }}"
             f"QPushButton:hover {{ text-decoration: underline; }}"
-            f"QPushButton:focus {{ border: 2px solid {COLORS['information']}; }}"
+            f'QPushButton[keyboardFocus="true"]:focus {{ border: 2px solid {COLORS["information"]}; }}'
             f"QPushButton:disabled {{ color: {COLORS['dim']}; }}"
         )
         s_lay.addWidget(self.edit_config_btn)
         self.ptx_summary_bar.hide()
         self._routing_tab_layout.addWidget(self.ptx_summary_bar)
 
-        self.no_donor_banner = QWidget()
-        self.no_donor_banner.setObjectName("dawNoDonorBanner")
-        self.no_donor_banner.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        self.no_donor_banner.setStyleSheet(
-            f"QWidget#dawNoDonorBanner {{ background-color: #2a251b; border: 1px solid #5c4a26; "
-            f"border-left: 3px solid {COLORS['attention']}; border-radius: 2px; }}"
-        )
-        nd_lay = QHBoxLayout(self.no_donor_banner)
-        nd_lay.setContentsMargins(8, 4, 8, 4)
-        nd_lay.setSpacing(6)
-        self.no_donor_label = QLabel("")
-        self.no_donor_label.setWordWrap(True)
-        self.no_donor_label.setStyleSheet(
-            f"border: none; background: transparent; color: {COLORS['attention']};"
-        )
-        nd_lay.addWidget(self.no_donor_label, 1)
-        self.no_donor_banner.hide()
+        self.no_donor_banner, self.no_donor_label = self._build_amber_notice_banner("dawNoDonorBanner")
         self._routing_tab_layout.addWidget(self.no_donor_banner)
+
+        self.gain_staging_warning_banner, self.gain_staging_warning_label = self._build_amber_notice_banner(
+            "dawGainStagingWarningBanner"
+        )
+        self._routing_tab_layout.addWidget(self.gain_staging_warning_banner)
 
         self.folder_tree = _FolderDropTree()
         self.folder_tree.setHeaderLabels(["Folder / Track"])
@@ -551,6 +552,15 @@ class DawSetupPage(QWidget):
         else:
             self.no_donor_label.setText("")
             self.no_donor_banner.hide()
+
+    def set_gain_staging_warning(self, message: str) -> None:
+        """Show or hide the amber right-pane gain-staging notice (e.g. fader_only + unprocessed + Unity)."""
+        if message:
+            self.gain_staging_warning_label.setText(f"\u26a0  {message}")
+            self.gain_staging_warning_banner.show()
+        else:
+            self.gain_staging_warning_label.setText("")
+            self.gain_staging_warning_banner.hide()
 
     def show_rollback_notice(self, detail: str) -> None:
         self.rollback_label.setText(f"\u2715  {detail}")

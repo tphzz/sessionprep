@@ -200,7 +200,8 @@ def test_active_phase_following_across_all_three_phases_and_phase2_file_tab(_fon
         topo.set_phase_active(True)
         assert topo.detach_ctrl.window.isVisible()
 
-        # Phase 2: follows BOTH active main phase AND File sub-tab!
+        # Phase 2: full-width waveform persists across all 4 detail tabs (Summary/File/Groups/Config)
+        # and follows the active main phase tab.
         assert detail.detach_ctrl is not None
         p2_page.detail_tabs.setTabEnabled(_TAB_FILE, True)
         p2_page.detail_tabs.setCurrentIndex(_TAB_FILE)
@@ -209,7 +210,7 @@ def test_active_phase_following_across_all_three_phases_and_phase2_file_tab(_fon
         _font_app.processEvents()
         assert detail.detach_ctrl.window is not None and detail.detach_ctrl.window.isVisible()
         p2_page.detail_tabs.setCurrentIndex(_TAB_SUMMARY)
-        assert not detail.detach_ctrl.window.isVisible()
+        assert detail.detach_ctrl.window.isVisible()
         p2_page.detail_tabs.setCurrentIndex(_TAB_FILE)
         assert detail.detach_ctrl.window.isVisible()
         detail.set_phase_active(False)

@@ -67,6 +67,8 @@ class SessionConfigController(QObject):
     file_report_refresh_requested = Signal(object)  # TrackContext
     waveform_issues_refresh_requested = Signal()
     waveform_colormap_changed = Signal(str)
+    balance_toggle_requested = Signal(bool)
+    gain_staging_mode_requested = Signal(str)
 
     def __init__(
         self,
@@ -88,7 +90,11 @@ class SessionConfigController(QObject):
         self.session_item_keys: dict[int, str] = {}
         self.session_dirty_items: dict[str, Any] = {}
         self.session_daw_custom_widgets: dict[str, Any] = {}
+        self._signal_chain_previews: list[Any] = []
         self._loading_widgets = False
+        self._state.gain_staging_mode_changed.connect(
+            lambda _v: self.refresh_signal_chain_previews()
+        )
 
         self.page = self._build_tab()
 
@@ -188,6 +194,16 @@ class SessionConfigController(QObject):
         def _register_page(tree_item: Any, page: QWidget, dirty_key: str | None = None) -> None:
             idx = self.session_stack.addWidget(settings_scroll_area(page))
             self.session_page_index[id(tree_item)] = idx
+            preview = getattr(page, "_signal_chain_preview", None)
+            if preview is not None and hasattr(preview, "set_gain_staging_mode_provider"):
+                preview.set_gain_staging_mode_provider(lambda: self._state.gain_staging_mode)
+                preview.gain_staging_switch_requested.connect(self.gain_staging_mode_requested.emit)
+                preview.balance_switch_requested.connect(lambda: self.balance_toggle_requested.emit(True))
+                self._signal_chain_previews.append(preview)
+            elif preview is not None and hasattr(preview, "set_preserve_balance_provider"):
+                preview.set_preserve_balance_provider(lambda: self._state.preserve_incoming_balance)
+                preview.balance_switch_requested.connect(lambda: self.balance_toggle_requested.emit(True))
+                self._signal_chain_previews.append(preview)
             if dirty_key:
                 self.session_dirty_items[dirty_key] = tree_item
                 self.session_item_keys[id(tree_item)] = dirty_key
@@ -250,9 +266,16 @@ class SessionConfigController(QObject):
             combo.setCurrentIndex(0)
         combo.blockSignals(False)
 
+    def refresh_signal_chain_previews(self) -> None:
+        """Refresh embedded Pro Tools / DAWproject live signal-chain previews."""
+        for preview in self._signal_chain_previews:
+            if hasattr(preview, "refresh"):
+                preview.refresh()
+
     def init_session_config(self) -> None:
         self.populate_config_preset_combo()
         self.load_session_widgets(self._state.effective_session_config())
+        self.refresh_signal_chain_previews()
         if self._detail_tabs is not None:
             self._detail_tabs.setTabEnabled(_TAB_SESSION, True)
         self.refresh_phase2_dirty_indicators()

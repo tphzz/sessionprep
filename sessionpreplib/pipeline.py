@@ -62,6 +62,7 @@ class _PrepareRunContext:
     unity: dict[str, Any]
     source_gaps: dict[str, Any]
     gain_adjustments: dict[str, dict[str, float]]
+    bake_gain: bool = False
 
 
 class Pipeline:
@@ -414,12 +415,16 @@ class Pipeline:
     # Prepare (apply processors, write processed files)
     # ------------------------------------------------------------------
 
-    def _render_track(self, track: TrackContext) -> tuple[np.ndarray, np.ndarray, list[str]]:
-        """Render a verified source, retaining the signal just before output gain."""
+    def _render_track(
+        self, track: TrackContext, *, bake_gain: bool = True
+    ) -> tuple[np.ndarray, np.ndarray, list[str]]:
+        """Render a verified source, optionally applying Peak-Capped RMS gain."""
         assert track.audio_data is not None
         corrected = render_corrected(track.audio_data, track.samplerate, track.repair_recipe)
-        audio = corrected
         applied = track.repair_recipe.applied_ids()
+        if not bake_gain:
+            return corrected, corrected, applied
+        audio = corrected
         norm_handled_inactive = False
         for proc in self.audio_processors:
             pr = track.processor_results.get(proc.id)
@@ -452,7 +457,9 @@ class Pipeline:
                     raise ValueError("Manual gain produced non-finite output samples")
         return corrected, audio, applied
 
-    def _render_prepare_sources(self, needed, sources, routed_names, direct_names, expected, progress_cb):
+    def _render_prepare_sources(
+        self, needed, sources, routed_names, direct_names, expected, progress_cb, *, bake_gain: bool = False
+    ):
         rendered, original, applied, source_errors = {}, {}, {}, {}
         unity, source_gaps = {}, {}
         for step, name in enumerate(needed):
@@ -460,7 +467,7 @@ class Pipeline:
                 progress_cb(step, expected, f"Processing {name}")
             try:
                 track = source_for_render(sources[name])
-                corrected, audio, applied[name] = self._render_track(track)
+                corrected, audio, applied[name] = self._render_track(track, bake_gain=bake_gain)
                 original[name] = (track.audio_data, track.samplerate)
                 rendered[name] = (audio, track.samplerate)
                 if name in routed_names:
@@ -504,7 +511,59 @@ class Pipeline:
             current_signature, dry_revision = _write_atomic(dry, dry_audio, src.samplerate, "FLOAT")
         return str(dry), current_signature, dry_revision, measurements
 
-    def _prepare_single_entry(self, index: int, entry: Any, ctx: _PrepareRunContext):
+    def _resolve_prepare_write_format(
+        self, audio: np.ndarray, src: TrackContext, names: list[str], entry: Any, dest: Path, ctx: _PrepareRunContext
+    ) -> tuple[str, str]:
+        if not ctx.bake_gain:
+            try:
+                check_output_headroom(audio, src.subtype)
+                return src.subtype, src.bitdepth
+            except OutputHeadroomError:
+                if dest.suffix.lower() in (".wav", ".aif", ".aiff"):
+                    check_output_headroom(audio, "FLOAT")
+                    return "FLOAT", "32-bit Float"
+                raise
+        try:
+            if len(set(names)) == 1:
+                self._check_source_headroom(audio, src, ctx.original[src.filename][0], ctx.applied[src.filename], entry)
+            else:
+                check_output_headroom(audio, src.subtype)
+        except OutputHeadroomError as overload:
+            advice = overload.adjustment
+            if advice is not None:
+                prev = ctx.gain_adjustments.get(src.filename)
+                if prev is None or (advice["reduction_db"], advice["peak_db"]) > (prev["reduction_db"], prev["peak_db"]):
+                    ctx.gain_adjustments[src.filename] = advice
+            raise
+        return src.subtype, src.bitdepth
+
+    def _prepare_passthrough_entry(
+        self, name: str, entry: Any, src: TrackContext, ctx: _PrepareRunContext
+    ) -> tuple[TrackContext, bool]:
+        measurements = deepcopy(src.repair_measurements)
+        if "boundary_settling" in measurements:
+            for key in ("boundary_settling", "low_cut_resolved", "subsonic_resolved"):
+                measurements.pop(key, None)
+            measurements["corrected"] = deepcopy(measurements.get("original", {}))
+        out = replace(
+            src, filename=name, filepath=src.filepath, processed_filepath=None,
+            audio_data=None, total_samples=src.total_samples, channels=entry.output_channels,
+            duration_sec=src.duration_sec, applied_processors=[], prepared_fader_db=None,
+            prepared_file_signature=None, prepared_file_revision=None,
+            source_file_signature=src.source_file_signature, source_file_revision=src.source_file_revision,
+            source_sample_digest=src.source_sample_digest, detector_results=dict(src.detector_results),
+            detector_analysis_key=src.detector_analysis_key, detector_sample_digest=src.detector_sample_digest,
+            corrected_analysis=None, processor_results=deepcopy(src.processor_results), _cache={},
+            repair_overrides=dict(src.repair_overrides), repair_measurements=measurements,
+        )
+        src.processed_filepath = None
+        src.applied_processors = []
+        src.prepared_file_signature = None
+        src.prepared_file_revision = None
+        src.prepared_fader_db = None
+        return out, False
+
+    def _prepare_single_entry(self, index: int, entry: Any, ctx: _PrepareRunContext) -> tuple[TrackContext, bool]:
         from .topology import resolve_entry_audio
 
         name = entry.output_filename
@@ -518,24 +577,14 @@ class Pipeline:
         dest = (ctx.root / name).resolve()
         if ctx.destinations[dest] != 1:
             raise ValueError("Multiple output tracks use this filename")
+        identity = index not in ctx.rerouted
+        if not ctx.bake_gain and identity and not src.repair_recipe.active:
+            return self._prepare_passthrough_entry(name, entry, src, ctx)
         if not dest.is_relative_to(ctx.root) or dest in ctx.input_paths or dest.is_relative_to(ctx.root / ".routed"):
             raise ValueError("Prepared output must be separate from its source")
         audio = resolve_entry_audio(entry, ctx.rendered)
-        try:
-            if len(set(names)) == 1:
-                self._check_source_headroom(audio, src, ctx.original[src.filename][0], ctx.applied[src.filename], entry)
-            else:
-                check_output_headroom(audio, src.subtype)
-        except OutputHeadroomError as overload:
-            advice = overload.adjustment
-            if advice is not None:
-                prev = ctx.gain_adjustments.get(src.filename)
-                if prev is None or (advice["reduction_db"], advice["peak_db"]) > (prev["reduction_db"], prev["peak_db"]):
-                    ctx.gain_adjustments[src.filename] = advice
-            raise
-
-        fader = _routed_fader(entry, ctx.sources, ctx.rendered, ctx.applied)
-        identity = index not in ctx.rerouted
+        write_subtype, write_bitdepth = self._resolve_prepare_write_format(audio, src, names, entry, dest, ctx)
+        fader = _routed_fader(entry, ctx.sources, ctx.rendered, ctx.applied) if ctx.bake_gain else 0.0
         if identity:
             measurements = deepcopy(src.repair_measurements)
             if src.filename in ctx.source_gaps:
@@ -554,6 +603,7 @@ class Pipeline:
         out = replace(
             src, filename=name, filepath=dry_path, processed_filepath=str(dest),
             audio_data=None, total_samples=len(audio), channels=entry.output_channels,
+            subtype=write_subtype, bitdepth=write_bitdepth,
             duration_sec=len(audio) / src.samplerate, applied_processors=ids, prepared_fader_db=fader,
             source_file_signature=dry_signature, source_file_revision=dry_revision,
             source_sample_digest=src.source_sample_digest if identity else None,
@@ -564,14 +614,14 @@ class Pipeline:
             processor_results=deepcopy(src.processor_results), _cache={},
             repair_overrides=dict(src.repair_overrides), repair_measurements=measurements,
         )
-        out.prepared_file_signature, out.prepared_file_revision = _write_atomic(dest, audio, src.samplerate, src.subtype)
+        out.prepared_file_signature, out.prepared_file_revision = _write_atomic(dest, audio, src.samplerate, write_subtype)
         if identity:
             src.processed_filepath = str(dest)
             src.applied_processors = list(ids)
             src.prepared_file_signature = out.prepared_file_signature
             src.prepared_file_revision = out.prepared_file_revision
             src.prepared_fader_db = out.prepared_fader_db
-        return out
+        return out, True
 
     @staticmethod
     def _cleanup_obsolete_prepared_files(root: Path, input_paths: set[Path], output_tracks, prior) -> None:
@@ -603,8 +653,10 @@ class Pipeline:
         session: SessionContext,
         output_dir: str,
         progress_cb: Callable[[int, int, str], None] | None = None,
+        *,
+        bake_gain: bool = False,
     ) -> SessionContext:
-        """Render each output atomically. A failed retry retains its last successful render."""
+        """Render unity-gain repaired outputs atomically and build the transfer manifest."""
         from .topology import build_default_topology, build_transfer_manifest
 
         session.prepare_state = "stale" if session.output_tracks else "none"
@@ -612,7 +664,6 @@ class Pipeline:
         session.execution_receipts.prepared_files = written
         session.config["_prepared_files"] = written
         root = Path(output_dir).resolve()
-        root.mkdir(parents=True, exist_ok=True)
         topology = session.topology or build_default_topology(session.tracks)
         session.topology = topology
         sources = {t.filename: t for t in session.tracks if t.status == "OK"}
@@ -620,10 +671,15 @@ class Pipeline:
         rerouted = {i for i, entry in enumerate(topology.entries) if not _passthrough_entry(entry, sources)}
         routed_names = {s.input_filename for i in rerouted for s in topology.entries[i].sources}
         direct_names = {e.sources[0].input_filename for i, e in enumerate(topology.entries) if i not in rerouted}
+        if not bake_gain:
+            needed = dict.fromkeys(
+                name for name in needed
+                if name in routed_names or (name in sources and sources[name].repair_recipe.active)
+            )
         expected = len(needed) + len(topology.entries)
         destinations = Counter((root / e.output_filename).resolve() for e in topology.entries)
         rendered, original, applied, source_errors, unity, source_gaps = self._render_prepare_sources(
-            needed, sources, routed_names, direct_names, expected, progress_cb,
+            needed, sources, routed_names, direct_names, expected, progress_cb, bake_gain=bake_gain,
         )
 
         prior = {t.filename: t for t in session.output_tracks}
@@ -634,6 +690,7 @@ class Pipeline:
             root=root, destinations=destinations, input_paths=input_paths, sources=sources,
             prior=prior, rerouted=rerouted, rendered=rendered, original=original, applied=applied,
             source_errors=source_errors, unity=unity, source_gaps=source_gaps, gain_adjustments=gain_adjustments,
+            bake_gain=bake_gain,
         )
         for index, entry in enumerate(topology.entries):
             name = entry.output_filename
@@ -641,9 +698,10 @@ class Pipeline:
             if progress_cb:
                 progress_cb(step, expected, f"Writing {name}")
             try:
-                out = self._prepare_single_entry(index, entry, prep_ctx)
+                out, did_write = self._prepare_single_entry(index, entry, prep_ctx)
                 output_tracks.append(out)
-                written.append(name)
+                if did_write:
+                    written.append(name)
                 self._emit("track.prepared", filename=name, index=index, total=len(topology.entries))
             except Exception as exc:
                 errors.append((name, str(exc)))
@@ -711,6 +769,21 @@ class Pipeline:
         raise OutputHeadroomError(overload.peak_db, reduction, track.subtype,
                                   excess_db=overload.excess_db, adjustment=advice) from overload
 
+    def _resolve_execute_write_subtype(
+        self, audio: np.ndarray, source: TrackContext, applied: list[str], dst_filepath: Path, *, bake_gain: bool
+    ) -> str:
+        if bake_gain:
+            self._check_source_headroom(audio, source, source.audio_data, applied)
+            return source.subtype
+        try:
+            check_output_headroom(audio, source.subtype)
+            return source.subtype
+        except OutputHeadroomError:
+            if dst_filepath.suffix.lower() in (".wav", ".aif", ".aiff"):
+                check_output_headroom(audio, "FLOAT")
+                return "FLOAT"
+            raise
+
     # ------------------------------------------------------------------
     # Phase 3: Execute (apply gains, write files)
     # ------------------------------------------------------------------
@@ -758,15 +831,16 @@ class Pipeline:
                     record_backup_render = ensure_audio_backup(src_filepath, backup_path)
 
                 source = source_for_render(track)
-                corrected, audio, applied = self._render_track(source)
-                self._check_source_headroom(audio, source, source.audio_data, applied)
+                bake = session.gain_staging_enabled
+                corrected, audio, applied = self._render_track(source, bake_gain=bake)
+                write_subtype = self._resolve_execute_write_subtype(audio, source, applied, dst_filepath, bake_gain=bake)
                 settling = (boundary_settling(source.audio_data, corrected, source.samplerate)
                             if source.repair_recipe.active else [])
-                gain, fader = _resolved_output_gain_and_fader(track, applied)
+                gain, fader = _resolved_output_gain_and_fader(track, applied, bake_gain=bake)
                 if not np.isfinite([gain, fader]).all():
                     raise ValueError("Output gain and fader offset must be finite")
                 peak = linear_to_db(float(np.max(np.abs(audio)))) if audio.size else -np.inf
-                signature, revision = _write_atomic(dst_filepath, audio, track.samplerate, track.subtype,
+                signature, revision = _write_atomic(dst_filepath, audio, track.samplerate, write_subtype,
                                                     before_publish=record_backup_render)
                 for result in track.processor_results.values():
                     result.data["out_peak"] = peak
@@ -797,8 +871,12 @@ class Pipeline:
 # Helpers
 # --------------------------------------------------------------------------
 
-def _resolved_output_gain_and_fader(track: TrackContext, applied: list[str]) -> tuple[float, float]:
+def _resolved_output_gain_and_fader(
+    track: TrackContext, applied: list[str], *, bake_gain: bool = True
+) -> tuple[float, float]:
     """Return executed (gain_db, fader_db) consistent with applied processors."""
+    if not bake_gain:
+        return 0.0, 0.0
     norm = track.processor_results.get("bimodal_normalize")
     if norm is not None and "bimodal_normalize" in applied:
         gain = float(norm.gain_db)
@@ -861,7 +939,10 @@ def _write_atomic(destination: Path, audio: np.ndarray, sample_rate: int,
                             delete=False) as temp:
         path = Path(temp.name)
     try:
-        sf.write(path, audio, sample_rate, subtype=subtype)
+        write_kwargs: dict[str, Any] = {"subtype": subtype}
+        if destination.suffix.lower() == ".aif":
+            write_kwargs["format"] = "AIFF"
+        sf.write(path, audio, sample_rate, **write_kwargs)
         if before_publish is not None:
             before_publish(path)
         os.replace(path, destination)

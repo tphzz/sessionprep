@@ -483,11 +483,18 @@ class PeakCappedRmsProcessor(AudioProcessor):
         verbose: bool = False,
         compact: bool = False,
         narrow: bool = False,
+        show_balance_toggle: bool = False,
     ) -> str:
         """Render Peak-Capped RMS summary, 5-column table, governing peak, and warnings."""
         d = result.data
         cls_text = result.classification or "Unknown"
         metadata, muted = "#aaaaaa", "#888888"
+        if result.error or cls_text in ("Error", "Silent"):
+            return _render_inactive_html(cls_text, d, result.error, metadata, muted)
+        if d.get("gain_staging_off"):
+            return _render_gain_staging_off_html(
+                d, self._db_offset, metadata, muted, show_balance_toggle=show_balance_toggle,
+            )
         if cls_text in INACTIVE_NORMALIZATION_CLASSIFICATIONS:
             return _render_inactive_html(cls_text, d, result.error, metadata, muted)
 
@@ -509,7 +516,10 @@ class PeakCappedRmsProcessor(AudioProcessor):
         table_html = _build_result_table_html(
             result, d, rms_off, mode, governing, type_color, metadata, compact=compact, narrow=narrow,
         )
-        extras = _build_extras_html(result, d, track, rms_off, metadata, verbose=verbose)
+        extras = _build_extras_html(
+            result, d, track, rms_off, metadata,
+            verbose=verbose, show_balance_toggle=show_balance_toggle,
+        )
         return summary_line + table_html + extras
 
     def apply(self, track: TrackContext, result: ProcessorResult) -> np.ndarray:
@@ -552,6 +562,41 @@ def _fmt_rel_db(val: float) -> str:
     if not math.isfinite(val):
         return _fmt_inf(val)
     return _html_minus(f"{val:+.1f}")
+
+
+def _render_gain_staging_off_html(
+    d: dict[str, Any],
+    rms_off: float,
+    metadata: str,
+    muted: str,
+    *,
+    show_balance_toggle: bool,
+) -> str:
+    det_pk = _safe_db(d.get("detected_peak_db"))
+    det_rms = _safe_db(d.get("detected_rms_db"))
+    parts = [
+        f'<div><span style="color:{muted}; font-weight:bold;">Gain Staging: Off</span>'
+        f' &nbsp;&middot;&nbsp; <b>0.0 dB</b>'
+        f' &nbsp;&middot;&nbsp; <span style="color:{metadata};">'
+        f'Detected: peak {_fmt_abs_db(det_pk, 0.0)} dBFS &middot; '
+        f'RMS {_fmt_abs_db(det_rms, rms_off)} dBFS</span></div>'
+    ]
+    pk_sample = d.get("governing_peak_sample")
+    if pk_sample is not None:
+        pk_time = _format_peak_timestamp(d.get("governing_peak_time_s"))
+        parts.append(
+            f'<div style="margin-top:6px; color:{metadata};">'
+            f'Peak at <a href="peak:{int(pk_sample)}" style="color:#4499ff;">{pk_time}</a></div>'
+        )
+    if show_balance_toggle:
+        parts.append(
+            f'<div style="margin-top:6px; color:{metadata};">'
+            f'Bypassed in Phase 1 (Track Layout) &middot; Switch: '
+            f'<a href="gain_staging:preserve_mix" style="color:#4499ff; text-decoration:none;">Preserve Mix</a>'
+            f' &middot; '
+            f'<a href="gain_staging:unity" style="color:#4499ff; text-decoration:none;">Unity</a></div>'
+        )
+    return "".join(parts)
 
 
 def _render_inactive_html(
@@ -708,6 +753,52 @@ def _build_result_table_html(
     )
 
 
+def _build_fader_balance_html(
+    result: ProcessorResult,
+    d: dict[str, Any],
+    metadata: str,
+    *,
+    show_balance_toggle: bool,
+) -> str:
+    rebalance = _safe_db(d.get("fader_rebalance_shift"), 0.0)
+    if d.get("balance_ignored"):
+        toggle = (
+            ' &middot; Switch: '
+            '<a href="gain_staging:preserve_mix" style="color:#4499ff; text-decoration:none;">Preserve Mix</a>'
+            ' &middot; '
+            '<a href="gain_staging:off" style="color:#4499ff; text-decoration:none;">Off</a>'
+            if show_balance_toggle else ""
+        )
+        return (
+            f'<div style="margin-top:6px; color:{metadata};">'
+            f'Gain Staging: Unity (0.0 dB faders &mdash; incoming mix balance ignored){toggle}</div>'
+        )
+    if rebalance != 0.0:
+        fader_off = _safe_db(d.get("fader_offset"), 0.0)
+        toggle = (
+            ' &middot; Switch: '
+            '<a href="gain_staging:unity" style="color:#4499ff; text-decoration:none;">Unity</a>'
+            ' &middot; '
+            '<a href="gain_staging:off" style="color:#4499ff; text-decoration:none;">Off</a>'
+            if show_balance_toggle else ""
+        )
+        return (
+            f'<div style="margin-top:6px; color:{metadata};">'
+            f'Fader rebalanced: {_fmt_rel_db(-rebalance)} dB shift'
+            f' &rarr; fader offset {_fmt_rel_db(fader_off)} dB{toggle}</div>'
+        )
+    if show_balance_toggle:
+        fader_off = _safe_db(d.get("fader_offset"), -result.gain_db)
+        return (
+            f'<div style="margin-top:6px; color:{metadata};">'
+            f'Gain Staging: Preserve Mix (offset {_fmt_rel_db(fader_off)} dB) &middot; Switch: '
+            f'<a href="gain_staging:unity" style="color:#4499ff; text-decoration:none;">Unity</a>'
+            f' &middot; '
+            f'<a href="gain_staging:off" style="color:#4499ff; text-decoration:none;">Off</a></div>'
+        )
+    return ""
+
+
 def _build_extras_html(
     result: ProcessorResult,
     d: dict[str, Any],
@@ -716,6 +807,7 @@ def _build_extras_html(
     metadata: str,
     *,
     verbose: bool,
+    show_balance_toggle: bool = False,
 ) -> str:
     parts: list[str] = []
     warn = str(d.get("peak_warning_level", "none"))
@@ -761,15 +853,9 @@ def _build_extras_html(
             f' &middot; next {next_str} (&plusmn;{int(d.get("next_peak_exclusion_ms", NEXT_PEAK_EXCLUSION_MS))} ms)</div>'
         )
 
-    rebalance = _safe_db(d.get("fader_rebalance_shift"), 0.0)
-    if rebalance != 0.0:
-        fader_off = _safe_db(d.get("fader_offset"), 0.0)
-        parts.append(
-            f'<div style="margin-top:6px; color:{metadata};">'
-            f'Fader rebalanced: {_fmt_rel_db(-rebalance)} dB shift'
-            f' &rarr; fader offset {_fmt_rel_db(fader_off)} dB</div>'
-        )
-
+    fader_html = _build_fader_balance_html(result, d, metadata, show_balance_toggle=show_balance_toggle)
+    if fader_html:
+        parts.append(fader_html)
     if verbose:
         parts.append(_render_verbose_metrics(d, rms_off, metadata))
     return "".join(parts)

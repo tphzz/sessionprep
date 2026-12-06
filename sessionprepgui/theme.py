@@ -2,10 +2,21 @@
 
 from __future__ import annotations
 
+import html
+import re
 import shiboken6
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor, QPalette
-from PySide6.QtWidgets import QApplication, QProxyStyle, QStyle, QStyleOptionSlider, QWidget
+from PySide6.QtCore import QEvent, QObject, Qt
+from PySide6.QtGui import QColor, QFocusEvent, QKeyEvent, QPalette
+from PySide6.QtWidgets import (
+    QApplication,
+    QLabel,
+    QProxyStyle,
+    QPushButton,
+    QStyle,
+    QStyleOptionSlider,
+    QToolButton,
+    QWidget,
+)
 from .icons import icon_path
 
 
@@ -193,7 +204,7 @@ STYLESHEET = """
     }
     QToolBar QToolButton[primaryAction="true"]:disabled { color: #aaaaaa; }
     QToolBar QToolButton[primaryAction="true"][primaryBusy="true"]:disabled { color: #4499ff; }
-    QToolBar QToolButton[primaryAction="true"]:focus { border-color: #4499ff; }
+    QToolBar QToolButton[primaryAction="true"][keyboardFocus="true"]:focus { border-color: #4499ff; }
     QComboBox {
         color: #dddddd; background: #3a3a3a; border: 1px solid #555;
         border-radius: 2px; padding: 2px 0 2px 8px;
@@ -237,7 +248,7 @@ STYLESHEET = """
         image: url("@UI_ARROW@"); width: 16px; height: 16px;
         subcontrol-position: right center; right: 8px;
     }
-    QToolButton[compactMenu="true"]:focus { border-color: #4499ff; }
+    QToolButton[compactMenu="true"][keyboardFocus="true"]:focus { border-color: #4499ff; }
     QSplitter::handle { background-color: #555; }
     QTableWidget { background-color: #252525; border: none; outline: none; gridline-color: #3a3a3a; }
     QTableWidget::item { padding: 2px 6px; }
@@ -282,8 +293,8 @@ STYLESHEET = """
         background-color: #6b531f;
         border-color: #ffaa00;
     }
-    QWidget#statusBarPrompt QPushButton:focus,
-    QWidget#statusBarPrompt QPushButton[promptAction="caution"]:focus {
+    QWidget#statusBarPrompt QPushButton[keyboardFocus="true"]:focus,
+    QWidget#statusBarPrompt QPushButton[promptAction="caution"][keyboardFocus="true"]:focus {
         border: 2px solid #4499ff;
         padding: 1px 11px;
     }
@@ -374,6 +385,114 @@ class _DesktopStyle(QProxyStyle):
 
 
 _desktop_style: _DesktopStyle | None = None
+_ui_polish_filter: _AppUiPolishFilter | None = None
+
+_TOOLTIP_WRAP_THRESHOLD = 55
+_TOOLTIP_MAX_WIDTH = 360
+_TOOLTIP_RICH_MAX_WIDTH = 400
+_RICH_TEXT_TAG_RE = re.compile(r"</?[a-zA-Z][a-zA-Z0-9]*(?:\s[^>]*)?/?>")
+_KEYBOARD_FOCUS_REASONS = (
+    Qt.FocusReason.TabFocusReason,
+    Qt.FocusReason.BacktabFocusReason,
+    Qt.FocusReason.ShortcutFocusReason,
+)
+_KEYBOARD_FOCUS_KEYS = frozenset({
+    Qt.Key.Key_Tab,
+    Qt.Key.Key_Backtab,
+    Qt.Key.Key_Return,
+    Qt.Key.Key_Enter,
+    Qt.Key.Key_Space,
+    Qt.Key.Key_Left,
+    Qt.Key.Key_Right,
+    Qt.Key.Key_Up,
+    Qt.Key.Key_Down,
+    Qt.Key.Key_Home,
+    Qt.Key.Key_End,
+})
+_BUTTON_FOCUS_EVENTS = frozenset({
+    QEvent.Type.FocusIn,
+    QEvent.Type.FocusOut,
+    QEvent.Type.MouseButtonPress,
+    QEvent.Type.KeyPress,
+})
+
+
+def _clamp_tooltip_to_screen(label: QLabel) -> None:
+    """Keep an expanded QTipLabel inside the available screen geometry."""
+    screen = label.screen() or QApplication.screenAt(label.pos()) or QApplication.primaryScreen()
+    if screen is None:
+        return
+    avail = screen.availableGeometry()
+    geo = label.frameGeometry()
+    x, y = geo.x(), geo.y()
+    if geo.right() > avail.right():
+        x = max(avail.left(), avail.right() - geo.width() + 1)
+    if geo.bottom() > avail.bottom():
+        y = max(avail.top(), avail.bottom() - geo.height() + 1)
+    if x != geo.x() or y != geo.y():
+        label.move(x, y)
+
+
+def _format_tooltip_label(label: QLabel) -> None:
+    """Wrap long plain-text QTipLabel tooltips to a readable width."""
+    txt = label.text()
+    if not txt or label.property("_sp_fmt_txt") == txt:
+        return
+    if _RICH_TEXT_TAG_RE.search(txt):
+        label.setProperty("_sp_fmt_txt", txt)
+        label.setWordWrap(True)
+        label.setMaximumWidth(_TOOLTIP_RICH_MAX_WIDTH)
+        label.adjustSize()
+        _clamp_tooltip_to_screen(label)
+        return
+    if any(len(line) > _TOOLTIP_WRAP_THRESHOLD for line in txt.splitlines()):
+        escaped = html.escape(txt).replace("\n", "<br>")
+        formatted = f'<div style="margin:0;">{escaped}</div>'
+        label.setProperty("_sp_fmt_txt", formatted)
+        label.setText(formatted)
+        label.setWordWrap(True)
+        label.setMaximumWidth(_TOOLTIP_MAX_WIDTH)
+        label.adjustSize()
+        _clamp_tooltip_to_screen(label)
+    else:
+        label.setProperty("_sp_fmt_txt", txt)
+        label.setWordWrap(False)
+        if label.maximumWidth() != 16777215:
+            label.setMaximumWidth(16777215)
+            label.adjustSize()
+
+
+class _AppUiPolishFilter(QObject):
+    """App-wide readable tooltip wrapping and keyboard-only button focus tracking."""
+
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:
+        etype = event.type()
+        if etype in (QEvent.Type.Show, QEvent.Type.LayoutRequest):
+            if isinstance(obj, QLabel) and obj.inherits("QTipLabel"):
+                _format_tooltip_label(obj)
+            return False
+        if etype not in _BUTTON_FOCUS_EVENTS:
+            return False
+        if isinstance(obj, (QPushButton, QToolButton)) and obj.objectName() != "waveformPreviewDisclosure":
+            if etype == QEvent.Type.FocusIn and isinstance(event, QFocusEvent):
+                self._set_kb_focus(obj, event.reason() in _KEYBOARD_FOCUS_REASONS)
+            elif etype in (QEvent.Type.FocusOut, QEvent.Type.MouseButtonPress):
+                self._set_kb_focus(obj, False)
+            elif etype == QEvent.Type.KeyPress and isinstance(event, QKeyEvent):
+                if obj.hasFocus() and event.key() in _KEYBOARD_FOCUS_KEYS:
+                    self._set_kb_focus(obj, True)
+        return False
+
+    @staticmethod
+    def _set_kb_focus(widget: QWidget, enabled: bool) -> None:
+        if bool(widget.property("keyboardFocus")) == enabled:
+            return
+        widget.setProperty("keyboardFocus", enabled)
+        style = widget.style()
+        if style is not None:
+            style.unpolish(widget)
+            style.polish(widget)
+        widget.update()
 
 
 def _has_desktop_style(app: QApplication) -> bool:
@@ -391,7 +510,7 @@ def _has_desktop_style(app: QApplication) -> bool:
 
 def apply_dark_app_style() -> None:
     """Install the dark Fusion proxy style and palette on the QApplication."""
-    global _desktop_style
+    global _desktop_style, _ui_polish_filter
     app = QApplication.instance()
     if not isinstance(app, QApplication):
         return
@@ -425,6 +544,9 @@ def apply_dark_app_style() -> None:
         style = _DesktopStyle("Fusion")
         app.setStyle(style)
         _desktop_style = style
+    if _ui_polish_filter is None or not shiboken6.isValid(_ui_polish_filter):
+        _ui_polish_filter = _AppUiPolishFilter(app)
+        app.installEventFilter(_ui_polish_filter)
     app.setPalette(palette)
 
 
