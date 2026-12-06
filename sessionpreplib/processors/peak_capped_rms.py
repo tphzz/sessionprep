@@ -489,6 +489,12 @@ class PeakCappedRmsProcessor(AudioProcessor):
         d = result.data
         cls_text = result.classification or "Unknown"
         metadata, muted = "#aaaaaa", "#888888"
+        if result.error or cls_text in ("Error", "Silent"):
+            return _render_inactive_html(cls_text, d, result.error, metadata, muted)
+        if d.get("gain_staging_off"):
+            return _render_gain_staging_off_html(
+                d, self._db_offset, metadata, muted, show_balance_toggle=show_balance_toggle,
+            )
         if cls_text in INACTIVE_NORMALIZATION_CLASSIFICATIONS:
             return _render_inactive_html(cls_text, d, result.error, metadata, muted)
 
@@ -556,6 +562,41 @@ def _fmt_rel_db(val: float) -> str:
     if not math.isfinite(val):
         return _fmt_inf(val)
     return _html_minus(f"{val:+.1f}")
+
+
+def _render_gain_staging_off_html(
+    d: dict[str, Any],
+    rms_off: float,
+    metadata: str,
+    muted: str,
+    *,
+    show_balance_toggle: bool,
+) -> str:
+    det_pk = _safe_db(d.get("detected_peak_db"))
+    det_rms = _safe_db(d.get("detected_rms_db"))
+    parts = [
+        f'<div><span style="color:{muted}; font-weight:bold;">Gain Staging: Off</span>'
+        f' &nbsp;&middot;&nbsp; <b>0.0 dB</b>'
+        f' &nbsp;&middot;&nbsp; <span style="color:{metadata};">'
+        f'Detected: peak {_fmt_abs_db(det_pk, 0.0)} dBFS &middot; '
+        f'RMS {_fmt_abs_db(det_rms, rms_off)} dBFS</span></div>'
+    ]
+    pk_sample = d.get("governing_peak_sample")
+    if pk_sample is not None:
+        pk_time = _format_peak_timestamp(d.get("governing_peak_time_s"))
+        parts.append(
+            f'<div style="margin-top:6px; color:{metadata};">'
+            f'Peak at <a href="peak:{int(pk_sample)}" style="color:#4499ff;">{pk_time}</a></div>'
+        )
+    if show_balance_toggle:
+        parts.append(
+            f'<div style="margin-top:6px; color:{metadata};">'
+            f'Bypassed in Phase 1 (Track Layout) &middot; Switch: '
+            f'<a href="gain_staging:preserve_mix" style="color:#4499ff; text-decoration:none;">Preserve Mix</a>'
+            f' &middot; '
+            f'<a href="gain_staging:unity" style="color:#4499ff; text-decoration:none;">Unity</a></div>'
+        )
+    return "".join(parts)
 
 
 def _render_inactive_html(
@@ -722,19 +763,23 @@ def _build_fader_balance_html(
     rebalance = _safe_db(d.get("fader_rebalance_shift"), 0.0)
     if d.get("balance_ignored"):
         toggle = (
-            ' &middot; <a href="balance:preserve" style="color:#4499ff; text-decoration:none;">'
-            'Switch to Preserve Mix</a>'
+            ' &middot; Switch: '
+            '<a href="gain_staging:preserve_mix" style="color:#4499ff; text-decoration:none;">Preserve Mix</a>'
+            ' &middot; '
+            '<a href="gain_staging:off" style="color:#4499ff; text-decoration:none;">Off</a>'
             if show_balance_toggle else ""
         )
         return (
             f'<div style="margin-top:6px; color:{metadata};">'
-            f'Faders: Unity (0.0 dB &mdash; incoming mix balance ignored){toggle}</div>'
+            f'Gain Staging: Unity (0.0 dB faders &mdash; incoming mix balance ignored){toggle}</div>'
         )
     if rebalance != 0.0:
         fader_off = _safe_db(d.get("fader_offset"), 0.0)
         toggle = (
-            ' &middot; <a href="balance:unity" style="color:#4499ff; text-decoration:none;">'
-            'Switch to Unity</a>'
+            ' &middot; Switch: '
+            '<a href="gain_staging:unity" style="color:#4499ff; text-decoration:none;">Unity</a>'
+            ' &middot; '
+            '<a href="gain_staging:off" style="color:#4499ff; text-decoration:none;">Off</a>'
             if show_balance_toggle else ""
         )
         return (
@@ -746,9 +791,10 @@ def _build_fader_balance_html(
         fader_off = _safe_db(d.get("fader_offset"), -result.gain_db)
         return (
             f'<div style="margin-top:6px; color:{metadata};">'
-            f'Faders: Preserve Mix (offset {_fmt_rel_db(fader_off)} dB) &middot; '
-            f'<a href="balance:unity" style="color:#4499ff; text-decoration:none;">'
-            f'Switch to Unity</a></div>'
+            f'Gain Staging: Preserve Mix (offset {_fmt_rel_db(fader_off)} dB) &middot; Switch: '
+            f'<a href="gain_staging:unity" style="color:#4499ff; text-decoration:none;">Unity</a>'
+            f' &middot; '
+            f'<a href="gain_staging:off" style="color:#4499ff; text-decoration:none;">Off</a></div>'
         )
     return ""
 

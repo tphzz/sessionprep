@@ -19,7 +19,11 @@ from sessionpreplib.detectors import default_detectors
 from sessionpreplib.processors import default_processors
 from sessionpreplib.rendering import build_diagnostic_summary
 from sessionpreplib.events import EventBus
-from sessionpreplib.models import LifecyclePhase
+from sessionpreplib.models import (
+    GAIN_STAGING_PRESERVE_MIX,
+    GAIN_STAGING_UNITY,
+    LifecyclePhase,
+)
 from sessionpreplib.repair_plan import check_source_signature
 
 log = logging.getLogger(__name__)
@@ -308,13 +312,20 @@ class AnalyzeWorker(QThread):
         parent=None,
         *,
         preserve_incoming_balance: bool = True,
+        gain_staging_mode: str | None = None,
     ):
         super().__init__(parent)
         self.source_dir = source_dir
         self.config = config
         self.recursive = recursive
         self.track_settings = track_settings or {}
-        self.preserve_incoming_balance = bool(preserve_incoming_balance)
+        if gain_staging_mode is not None:
+            self.gain_staging_mode = gain_staging_mode
+        else:
+            self.gain_staging_mode = (
+                GAIN_STAGING_PRESERVE_MIX if bool(preserve_incoming_balance) else GAIN_STAGING_UNITY
+            )
+        self.preserve_incoming_balance = self.gain_staging_mode == GAIN_STAGING_PRESERVE_MIX
         self.layout_files = None
         self._event_bus = EventBus()
         self._is_cancelled = False
@@ -390,7 +401,7 @@ class AnalyzeWorker(QThread):
                 recursive=self.recursive,
                 filenames=self.layout_files,
             )
-            session.preserve_incoming_balance = self.preserve_incoming_balance
+            session.set_gain_staging_mode(self.gain_staging_mode)
             for track in session.tracks:
                 _gui_source_samples(track.audio_data)
                 for key, value in self.track_settings.get(track.filename, {}).items():
@@ -801,7 +812,12 @@ class RepairPlanWorker(QThread):
     def __init__(self, session, tracks, config, parent=None, *, refresh_anchors=(), revalidate_sources=()):
         super().__init__(parent)
         self.session = session
-        self.preserve_incoming_balance = bool(getattr(session, "preserve_incoming_balance", True))
+        self.gain_staging_mode = (
+            session.effective_gain_staging_mode()
+            if hasattr(session, "effective_gain_staging_mode")
+            else (GAIN_STAGING_PRESERVE_MIX if bool(getattr(session, "preserve_incoming_balance", True)) else GAIN_STAGING_UNITY)
+        )
+        self.preserve_incoming_balance = self.gain_staging_mode == GAIN_STAGING_PRESERVE_MIX
         self.config = dict(config)
         self.refresh_anchors = frozenset(refresh_anchors)
         self.revalidate_sources = frozenset(revalidate_sources)
@@ -830,7 +846,7 @@ class RepairPlanWorker(QThread):
             from sessionpreplib.models import SessionContext
             pipeline = Pipeline(default_detectors(), default_processors(), self.config, self._events)
             snapshot = SessionContext(
-                self.tracks, self.config, preserve_incoming_balance=self.preserve_incoming_balance,
+                self.tracks, self.config, gain_staging_mode=self.gain_staging_mode,
             )
             pipeline.plan(snapshot, preserve_selections={t.filename for t in self.tracks},
                           refresh_anchors=self.refresh_anchors, revalidate_sources=self.revalidate_sources)

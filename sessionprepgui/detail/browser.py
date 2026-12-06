@@ -101,6 +101,7 @@ class ReportBrowser(_HelpBrowser):
     repairRequested = Signal(str)
     peakJumpRequested = Signal(int)
     balanceToggleRequested = Signal(bool)
+    gainStagingModeRequested = Signal(str)
     reportChanged = Signal()
 
     def __init__(self, help_map, parent=None):
@@ -471,7 +472,7 @@ class ReportBrowser(_HelpBrowser):
                 href = cursor.charFormat().anchorHref()
             if QUrl(href).scheme() in {"report-review", "report-details", "report-help", "report-visualize",
                                        "report-repair", "report-repairs", "report-original", "report-corrected",
-                                       "report-retry", "peak", "balance"}:
+                                       "report-retry", "peak", "balance", "gain_staging"}:
                 self.activate_report_link(QUrl(href), from_keyboard=True)
                 event.accept()
                 return
@@ -488,8 +489,16 @@ class ReportBrowser(_HelpBrowser):
     def activate_report_link(self, url, *, from_keyboard: bool = False):
         scheme = url.scheme()
         key = unquote(url.path(QUrl.ComponentFormattingOption.FullyEncoded))
+        if scheme == "gain_staging":
+            if key in ("preserve_mix", "unity", "off"):
+                self.gainStagingModeRequested.emit(key)
+                if key in ("preserve_mix", "unity"):
+                    self.balanceToggleRequested.emit(key == "preserve_mix")
+            return
         if scheme == "balance":
             if key in ("preserve", "unity"):
+                mode = "preserve_mix" if key == "preserve" else "unity"
+                self.gainStagingModeRequested.emit(mode)
                 self.balanceToggleRequested.emit(key == "preserve")
             return
         if scheme == "report-review":

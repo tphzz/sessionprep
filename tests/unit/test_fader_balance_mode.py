@@ -179,28 +179,41 @@ def test_peak_capped_rms_html_and_summary_render_symmetric_balance_links() -> No
     apply_group_gains(session, linked_groups=set(), headroom_db=8.0, anchor=None)
 
     file_preserve = proc.render_html(trk.processor_results[proc.id], trk, show_balance_toggle=True)
-    assert "balance:unity" in file_preserve
-    assert "Switch to Unity" in file_preserve
+    assert "gain_staging:unity" in file_preserve
+    assert "gain_staging:off" in file_preserve
 
     summary_preserve = render_summary_html({"clean_count": 1, "total_ok": 1}, session=session)
-    assert "Faders: Preserve Mix" in summary_preserve
-    assert "balance:unity" in summary_preserve
+    assert "Gain Staging: Preserve Mix" in summary_preserve
+    assert "gain_staging:unity" in summary_preserve
+    assert "gain_staging:off" in summary_preserve
 
-    session.preserve_incoming_balance = False
+    session.set_gain_staging_mode("unity")
     apply_group_gains(session, linked_groups=set(), headroom_db=8.0, anchor=None)
 
     file_unity = proc.render_html(trk.processor_results[proc.id], trk, show_balance_toggle=True)
-    assert "Faders: Unity (0.0 dB" in file_unity
-    assert "balance:preserve" in file_unity
-    assert "Switch to Preserve Mix" in file_unity
+    assert "Gain Staging: Unity (0.0 dB" in file_unity
+    assert "gain_staging:preserve_mix" in file_unity
+    assert "gain_staging:off" in file_unity
 
     summary_unity = render_summary_html({"clean_count": 1, "total_ok": 1}, session=session)
-    assert "Faders: Unity" in summary_unity
-    assert "balance:preserve" in summary_unity
+    assert "Gain Staging: Unity" in summary_unity
+    assert "gain_staging:preserve_mix" in summary_unity
+
+    session.set_gain_staging_mode("off")
+    apply_group_gains(session, linked_groups=set(), headroom_db=8.0, anchor=None)
+
+    file_off = proc.render_html(trk.processor_results[proc.id], trk, show_balance_toggle=True)
+    assert "Gain Staging: Off" in file_off
+    assert "gain_staging:preserve_mix" in file_off
+    assert "gain_staging:unity" in file_off
+
+    summary_off = render_summary_html({"clean_count": 1, "total_ok": 1}, session=session)
+    assert "Gain Staging: Off" in summary_off
+    assert "gain_staging:preserve_mix" in summary_off
 
 
 def test_session_io_v8_to_v9_migration_and_unity_roundtrip() -> None:
-    assert CURRENT_VERSION == 9
+    assert CURRENT_VERSION == 10
     v8_raw = {
         "version": 8,
         "source_dir": "/tmp/session",
@@ -211,15 +224,19 @@ def test_session_io_v8_to_v9_migration_and_unity_roundtrip() -> None:
     }
     migrated = deserialize_session_state(v8_raw)
     assert migrated["preserve_incoming_balance"] is True
+    assert migrated["gain_staging_mode"] == "preserve_mix"
 
     payload = serialize_session_state({
         "source_dir": "/tmp/session",
         "preserve_incoming_balance": False,
     })
-    assert payload["version"] == 9
+    assert payload["version"] == 10
     assert payload["preserve_incoming_balance"] is False
+    assert payload["gain_staging_mode"] == "unity"
+    assert "use_processed" not in payload
     restored = deserialize_session_state(payload)
     assert restored["preserve_incoming_balance"] is False
+    assert restored["gain_staging_mode"] == "unity"
 
     bad = dict(payload, preserve_incoming_balance="no")
     with pytest.raises(ValueError, match="preserve_incoming_balance"):
@@ -391,11 +408,11 @@ def test_daw_controller_fader_only_unity_warning_and_summary(qapp) -> None:
 
     win = SessionPrepWindow()
     try:
+        assert not hasattr(win.daw_controller.page, "use_processed_cb")
         win.state.session_overrides = {
             "daw_processors.protools.protools_gain_mode": GAIN_MODE_FADER_ONLY
         }
-        win.daw_controller.page.use_processed_cb.setChecked(False)
-        win.analysis_controller.set_preserve_incoming_balance(False)
+        win.analysis_controller.set_gain_staging_mode("unity")
 
         opts = win.daw_controller._protools_ptx_options()
         assert opts["preset_gain_mode"] == GAIN_MODE_FADER_ONLY
@@ -403,8 +420,9 @@ def test_daw_controller_fader_only_unity_warning_and_summary(qapp) -> None:
         win.daw_controller._sync_fader_only_warning(opts)
         assert not win.daw_controller.page.gain_staging_warning_banner.isHidden()
 
-        win.daw_controller.page.use_processed_cb.setChecked(True)
-        win.daw_controller._sync_fader_only_warning(opts)
+        win.analysis_controller.set_gain_staging_mode("off")
+        opts_off = win.daw_controller._protools_ptx_options()
+        win.daw_controller._sync_fader_only_warning(opts_off)
         assert win.daw_controller.page.gain_staging_warning_banner.isHidden()
     finally:
         dispose_window(win)
@@ -584,7 +602,8 @@ def test_post_prepare_bidirectional_toggle_and_multi_source_conflict(tmp_path) -
     trk_a = _make_track("A.wav", +6.0)
     trk_a.filepath = str(raw_a)
     trk_a.processed_filepath = str(prep_a)
-    trk_a.prepared_fader_db = 0.0  # prepared while in Unity mode
+    trk_a.applied_processors = ["bimodal_normalize"]
+    trk_a.prepared_fader_db = 0.0  # prepared with baked gain while in Unity mode
 
     trk_b = _make_track("B.wav", -4.0)
     trk_b.filepath = str(raw_b)
@@ -592,11 +611,13 @@ def test_post_prepare_bidirectional_toggle_and_multi_source_conflict(tmp_path) -
     out_1to1 = _make_track("A.wav", +6.0)
     out_1to1.filepath = str(raw_a)
     out_1to1.processed_filepath = str(prep_a)
+    out_1to1.applied_processors = ["bimodal_normalize"]
     out_1to1.prepared_fader_db = 0.0
 
     out_multi = _make_track("AB.wav", +6.0)
     out_multi.filepath = str(prep_ab)
     out_multi.processed_filepath = str(prep_ab)
+    out_multi.applied_processors = ["bimodal_normalize"]
     out_multi.prepared_fader_db = 0.0
 
     topo = TopologyMapping(entries=[
@@ -854,6 +875,7 @@ def test_sync_output_track_gain_state_handles_split_stereo_and_active_plus_skip_
     out_gtr_l = _make_track("Guitar_L.wav", +6.0)
     out_gtr_l.processor_results[proc.id].data["fader_offset"] = 0.0
     out_gtr_l.processor_results[proc.id].data["balance_ignored"] = True
+    out_gtr_l.applied_processors = ["bimodal_normalize"]
     out_gtr_l.prepared_fader_db = 0.0
 
     # 2. Multi-source output combining active (+6 dB) with Skip (0 dB) -> must flag conflict
@@ -862,6 +884,7 @@ def test_sync_output_track_gain_state_handles_split_stereo_and_active_plus_skip_
     src_skip.processor_results[proc.id].classification = "Skip"
     src_skip.processor_results[proc.id].gain_db = 0.0
     out_skip_mix = _make_track("AB_Skip.wav", +6.0)
+    out_skip_mix.applied_processors = ["bimodal_normalize"]
     out_skip_mix.prepared_fader_db = 0.0
 
     # 3. Multi-source output combining active (+6 dB) with Silent -> no conflict, restores -6 dB
@@ -869,6 +892,7 @@ def test_sync_output_track_gain_state_handles_split_stereo_and_active_plus_skip_
     src_sil.processor_results[proc.id].classification = "Silent"
     src_sil.processor_results[proc.id].gain_db = 0.0
     out_sil_mix = _make_track("AC_Silent.wav", +6.0)
+    out_sil_mix.applied_processors = ["bimodal_normalize"]
     out_sil_mix.prepared_fader_db = 0.0
 
     topo_clean = TopologyMapping(entries=[

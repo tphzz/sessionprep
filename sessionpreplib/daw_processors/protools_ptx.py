@@ -1090,18 +1090,19 @@ def run_post_close_ptx_enhancement(
     )
     dag_ptx = _apply_group_actions_in_memory(raw_bytes, group_actions) if group_actions else ptx
     sf_cfg = {**session.config, "protools_pan_law_db": pan_law_db}
-    preserve = bool(session.preserve_incoming_balance)
-    eff_mode = resolve_effective_gain_mode(gain_mode, preserve_balance=preserve)
+    gs_mode = session.effective_gain_staging_mode()
+    eff_mode = resolve_effective_gain_mode(gain_mode, gain_staging_mode=gs_mode)
+    eff_stage_buses = bool(stage_bus_faders and session.gain_staging_enabled)
     graph: SignalFlowGraph | None = None
     slot_a_trims_db: dict[str, float] = {}
     if leaf_entries:
         graph = build_annotated_signal_flow(
             dag_ptx, None, sf_cfg,
-            stage_bus_faders=stage_bus_faders,
-            attenuate_only=signal_flow_attenuate_only(eff_mode, preserve_balance=preserve),
+            stage_bus_faders=eff_stage_buses,
+            attenuate_only=signal_flow_attenuate_only(eff_mode, gain_staging_mode=gs_mode),
             strict_slot_a=True,
             allow_missing_donor=(trim_warn is not None),
-            allow_leaf_convergence=(eff_mode == GAIN_MODE_CLIP_AND_FADER and stage_bus_faders),
+            allow_leaf_convergence=(eff_mode == GAIN_MODE_CLIP_AND_FADER and eff_stage_buses),
             leaf_loader=lambda name: _load_leaf_audio_input(*leaf_entries[name.lower()]) if name.lower() in leaf_entries else None,
             leaf_gains=leaf_gains, bus_fader_overrides=bus_fader_overrides,
             preferred_trim_plugin=resolved_trim, allow_donorless_synthesis=allow_synth, aax_availability=avail,

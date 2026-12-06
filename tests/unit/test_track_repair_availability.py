@@ -1,6 +1,5 @@
 """A track offers repairs for measured findings, saved settings and recovery."""
 from dataclasses import replace
-from types import SimpleNamespace
 
 import pytest
 
@@ -36,10 +35,12 @@ def test_only_matching_evidence_opens_controls(track, key, data, rate, expected)
     track.detector_results[key] = finding(key, **data)
     config = {"repair_auto_dc": True, "repair_auto_low_cut": True, "repair_auto_ultrasonic": True}
     session = SessionContext([track], config)
-    assert track_repair_options(track, session).rows == expected
-    assert prepare_track_report(track, session)["can_review_repairs"] is bool(expected)
+    options = track_repair_options(track, session)
+    assert options.rows == {"dc_remove", "low_cut", "ultrasonic"}
+    assert options.recommended == expected
+    assert prepare_track_report(track, session)["can_review_repairs"] is True
     for setting in ({f"{key}_enabled": False}, {f"{key}_report_as": "skip"}):
-        assert not track_repair_options(track, SessionContext([track], config | setting)).available
+        assert track_repair_options(track, SessionContext([track], config | setting)).recommended == set()
 
 
 @pytest.mark.parametrize(("key", "value", "row"), [
@@ -50,23 +51,23 @@ def test_saved_track_setting_always_retains_its_own_reset(track, key, value, row
     track.samplerate = 44100
     track.repair_overrides[key] = value
     options = track_repair_options(track)
-    assert options.rows == {row} and not options.targets
+    assert row in options.rows and not options.targets
 
 
 def test_new_corrected_finding_and_stale_or_failed_verification(track):
     track.detector_results["ultrasonic"] = replace(finding("ultrasonic", regions=[]), severity=Severity.CLEAN)
     track.repair_recipe = RepairRecipe(dc_remove=True)
     track.corrected_analysis = CorrectedAnalysis("verified", {"ultrasonic": finding("ultrasonic", regions=[[0, 10, 0]])})
-    assert track_repair_options(track).rows == {"dc_remove", "ultrasonic"}
+    assert track_repair_options(track).recommended == {"ultrasonic"}
     track._cache["repair_verification_pending"] = True
-    assert track_repair_options(track).rows == {"dc_remove"}
+    assert track_repair_options(track).recommended == set()
     track._cache.clear()
     track._cache["repair_error"] = "Source unavailable"
     options = track_repair_options(track)
-    assert options.rows == {"dc_remove"} and options.errors == ["Source unavailable"]
+    assert options.errors == ["Source unavailable"]
     track._cache.clear()
     track.repair_recipe = RepairRecipe()
-    assert not track_repair_options(track).available
+    assert track_repair_options(track).recommended == set()
 
 
 def test_multiple_active_repairs_do_not_claim_an_unproven_cause(track):
@@ -75,7 +76,7 @@ def test_multiple_active_repairs_do_not_claim_an_unproven_cause(track):
     track.corrected_analysis = CorrectedAnalysis("verified", {"subsonic": replace(
         finding("subsonic", subsonic_warn=False), severity=Severity.CLEAN)})
     options = track_repair_options(track)
-    assert options.rows == {"dc_remove", "ultrasonic"}
+    assert options.rows == {"dc_remove", "low_cut", "ultrasonic"}
     assert "subsonic" not in options.targets and not options.attribution("subsonic")
 
 
@@ -109,14 +110,15 @@ def test_output_recovery_is_accessible_only_on_the_affected_track(track):
     other = replace(track, filename="Other.wav")
     session = SessionContext([track, other], {"_prepare_errors": [(track.filename, "Could not write output")]})
     options = track_repair_options(track, session)
-    assert options.available and not options.rows and options.errors == ["Could not write output"]
-    assert not track_repair_options(other, session).available
+    assert options.available and options.errors == ["Could not write output"]
+    assert track_repair_options(other, session).errors == []
     session.config = {"_output_gain_adjustments": {track.filename: {"peak_db": 1.3, "reduction_db": 1.4}}}
     session.prepare_state = "stale"
     session.output_tracks = [replace(track, processed_filepath="previous.wav")]
     options = track_repair_options(track, session)
     assert options.available and options.has_stale_output and options.gain_adjustment["reduction_db"] == 1.4
-    assert not track_repair_options(other, session).available
+    other_options = track_repair_options(other, session)
+    assert other_options.gain_adjustment is None and not other_options.has_stale_output
 
 
 @pytest.mark.parametrize("state", [{"repair_verification_pending": True}, {"repair_error": "Source missing"}])

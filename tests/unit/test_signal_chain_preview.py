@@ -49,7 +49,7 @@ def test_compute_protools_signal_chain_across_modes_and_bus_staging():
         gain_mode="fader_only", trim_plugin="trim", stage_bus_faders=True, pan_law_db=0.0
     )
     assert ("Clip Gain (0 dB)", False) in fader_only
-    assert ("Track Fader (0 dB / \u2212g if prepared)", True) in fader_only
+    assert ("Track Fader (0 dB)", False) in fader_only
     assert ("Bus Slot A (Avid Trim)", True) in fader_only
 
     none_mode = compute_protools_signal_chain(
@@ -69,7 +69,7 @@ def test_compute_dawproject_signal_chain_across_modes_and_checkboxes():
         pan_law_db=-3.0,
     )
     assert ("Slot 1 Auto (0 dB)", True) in default
-    assert ("Track Fader (0 dB / \u2212g if prepared)", False) in default
+    assert ("Track Fader (0 dB)", False) in default
     assert ("Submix Bus (-3.0 dB, staged)", True) in default
 
     patched = compute_dawproject_signal_chain(
@@ -164,7 +164,7 @@ def test_signal_chain_previews_update_live_in_protools_and_dawproject_pages(qapp
         trim_combo.setCurrentIndex(trim_combo.findData("trim"))
         pan_spin.setValue(-4.5)
         bus_cb.setChecked(False)
-        assert ("Track Fader (0 dB / \u2212g if prepared)", True) in pt_preview.stages
+        assert ("Track Fader (0 dB)", False) in pt_preview.stages
         assert ("Bus Slot A (Avid Trim)", False) in pt_preview.stages
         assert ("Pan Law (-4.5 dB)", False) in pt_preview.stages
 

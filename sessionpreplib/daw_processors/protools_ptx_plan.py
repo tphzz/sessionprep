@@ -237,7 +237,7 @@ def _plan_audio_tracks(
     options: _TrackPlanOptions,
 ) -> _PlannedTracksBundle:
     if session.config.get("_use_processed") is True and session.prepare_state != "ready":
-        raise ValueError("Prepared audio is out of date. Run Prepare again (or uncheck Use Processed).")
+        raise ValueError("Prepared audio is out of date. Run Prepare again.")
     manifest_map = {e.entry_id: e for e in session.transfer_manifest}
     out_map = {t.filename: t for t in session.output_tracks}
     folder_lookup = {str(f.get("id", "")): f for f in folders}
@@ -310,18 +310,16 @@ def _compute_plan_signal_flow(
     opts: _SignalFlowPlanOptions,
 ) -> SignalFlowGraph:
     sf_cfg = {**session.config, "protools_pan_law_db": opts.pan_law_db}
-    eff_mode = resolve_effective_gain_mode(
-        opts.gain_mode, preserve_balance=bool(session.preserve_incoming_balance),
-    )
+    gs_mode = session.effective_gain_staging_mode()
+    eff_mode = resolve_effective_gain_mode(opts.gain_mode, gain_staging_mode=gs_mode)
+    eff_stage_buses = bool(opts.stage_bus_faders and session.gain_staging_enabled)
     graph = build_annotated_signal_flow(
         ptx, None, sf_cfg,
-        stage_bus_faders=opts.stage_bus_faders,
-        attenuate_only=signal_flow_attenuate_only(
-            eff_mode, preserve_balance=bool(session.preserve_incoming_balance),
-        ),
+        stage_bus_faders=eff_stage_buses,
+        attenuate_only=signal_flow_attenuate_only(eff_mode, gain_staging_mode=gs_mode),
         strict_slot_a=opts.strict_slot_a,
         allow_missing_donor=opts.allow_missing_donor,
-        allow_leaf_convergence=(eff_mode == GAIN_MODE_CLIP_AND_FADER and opts.stage_bus_faders),
+        allow_leaf_convergence=(eff_mode == GAIN_MODE_CLIP_AND_FADER and eff_stage_buses),
         leaf_loader=lambda name: load_preview_leaf(name, bundle.leaf_entries, bundle.excluded),
         leaf_gains=bundle.leaf_gains,
         bus_fader_overrides=opts.bus_fader_overrides,

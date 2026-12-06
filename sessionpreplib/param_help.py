@@ -913,13 +913,13 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         option_effects={
             "clip_gain_and_fader": "Writes +g to Clip Gain (pre-insert sweet spot) and −g to Track Fader (preserves rough-mix balance). Recommended default.",
             "clip_gain_unity": "Writes +g to Clip Gain and leaves all Track Faders at 0.0 dB unity — starts from an equal-loudness static canvas.",
-            "fader_only": "Leaves Clip Gain at 0.0 dB; writes inverse balance faders (−g) when transferring Phase 2 prepared audio via Use Processed, or 0.0 dB on unprocessed sources.",
+            "fader_only": "Leaves Clip Gain at 0.0 dB; writes inverse balance faders (−g) only when audio has baked normalization gain, or 0.0 dB on unity-gain sources.",
             "none": "Writes 0.0 dB Clip Gain and 0.0 dB Faders — transfers audio with no Phase 2 gain staging or inverse balance offsets.",
         },
         when_to_adjust=(
             "Keep Clip Gain + Inverse Fader when you want optimal insert levels AND the client's rough mix intact.",
             "Choose Clip Gain (Unity Faders) if you prefer every track starting at 0 dB with balanced nominal loudness.",
-            "When Use Processed is checked in Phase 3, Clip Gain is suppressed automatically while inverse faders stay preserved — keep Clip Gain + Inverse Fader or Fader Only unless you explicitly want 0.0 dB unity faders (None).",
+            "Phase 2 Prepare writes unity-gain repaired WAVs automatically routed into Phase 3, so Clip Gain and inverse faders stay non-destructive across both raw and repaired tracks.",
         ),
         interactions=(
             "Watch the live Signal Chain Preview below to see exact Clip Gain, Track Fader, and Bus Slot A staging.",
@@ -1290,7 +1290,7 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
             "normalization changes; Post-Clip Gain matches the level audible after Pro Tools Clip Gain."
         ),
         option_effects={
-            "raw": "Evaluate peaks on the unmodified source audio (or prepared file if Use Processed is checked). Recommended predictable default.",
+            "raw": "Evaluate peaks on the source audio transferred to the DAW (original file or auto-routed unity-gain repaired WAV). Recommended predictable default.",
             "post_gain": "Shift the effective detection level by each track's Phase 2 Clip Gain offset before comparing against Strip Threshold.",
         },
         when_to_adjust=(
@@ -1361,13 +1361,13 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
             "trim_unity": "Stages +g pre-insert via Slot 1 VST3 Trim and keeps all channel faders at 0.0 dB unity.",
             "clip_gain_and_fader": "Writes DAWproject Clip Gain (+g) with −g inverse channel faders. Verified in Bitwig Studio 6; Cubase 16 ignores DAWproject clip-gain lanes on import.",
             "clip_gain_unity": "Writes DAWproject Clip Gain (+g) with 0.0 dB unity faders. Verified in Bitwig Studio 6; Cubase 16 ignores DAWproject clip-gain lanes on import.",
-            "fader_only": "Leaves Slot 1 Trim and Clip Gain at 0.0 dB; writes inverse channel faders (−g) when exporting Phase 2 prepared audio via Use Processed, or 0.0 dB on unprocessed sources.",
+            "fader_only": "Leaves Slot 1 Trim and Clip Gain at 0.0 dB; writes inverse channel faders (−g) only when audio has baked normalization gain, or 0.0 dB on unity-gain sources.",
             "none": "Transfers tracks at unity (0.0 dB) with no Phase 2 gain staging or inverse balance faders.",
         },
         when_to_adjust=(
             "Keep Slot 1 Trim + Inverse Fader for cross-DAW pre-insert gain staging with rough-mix balance intact (works in both Cubase 16 and Bitwig 6).",
             "Choose Clip Gain + Inverse Fader (or Unity) only for hosts like Bitwig Studio 6 that import DAWproject clip-gain lanes.",
-            "When Use Processed is checked in Phase 3, pre-insert trim/clip gain is suppressed automatically while inverse faders stay preserved — switch to None only if you want 0.0 dB unity faders.",
+            "Phase 2 Prepare writes unity-gain repaired WAVs automatically routed into Phase 3, so Slot 1 Trim / Clip Gain and inverse faders stay non-destructive across both raw and repaired tracks.",
         ),
         interactions=(
             "Watch the live Signal Chain Preview below for the exact Clip Gain, Slot 1 Trim, Track Fader, and Bus flow.",
@@ -1583,7 +1583,7 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
             "gain is active (unity mode), post-gain is 0.0 dB so both options match."
         ),
         option_effects={
-            "raw": "Evaluate peaks on the unmodified source audio (or prepared file if Use Processed is checked). Recommended predictable default.",
+            "raw": "Evaluate peaks on the source audio transferred to the DAW (original file or auto-routed unity-gain repaired WAV). Recommended predictable default.",
             "post_gain": "Shift the effective detection level by the track's effective Slot 1 VST3 Trim or Clip Gain before comparing against Strip Threshold.",
         },
         when_to_adjust=(

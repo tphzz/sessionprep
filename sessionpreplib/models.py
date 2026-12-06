@@ -11,6 +11,16 @@ import numpy as np
 from .repairs import RepairRecipe
 
 
+GAIN_STAGING_PRESERVE_MIX = "preserve_mix"
+GAIN_STAGING_UNITY = "unity"
+GAIN_STAGING_OFF = "off"
+VALID_GAIN_STAGING_MODES: frozenset[str] = frozenset({
+    GAIN_STAGING_PRESERVE_MIX,
+    GAIN_STAGING_UNITY,
+    GAIN_STAGING_OFF,
+})
+
+
 class ConfigError(Exception):
     """Raised when configuration validation fails."""
 
@@ -192,6 +202,7 @@ class NormalizationData(TypedDict, total=False):
     fader_offset: float
     fader_rebalance_shift: float
     balance_ignored: bool
+    gain_staging_off: bool
     group_limited: bool
     group_governing_track: str | None
     group_governing_constraint: str | None
@@ -325,6 +336,7 @@ class GainStagingSummary:
     fader_rebalance_shift: float = 0.0
     anchor_offset: float = 0.0
     balance_preserved: bool = True
+    gain_staging_enabled: bool = True
 
 
 @dataclass
@@ -357,6 +369,35 @@ class SessionContext:
     gain_staging: dict[str, GainStagingSummary] = field(default_factory=dict)
     execution_receipts: ExecutionReceipts = field(default_factory=ExecutionReceipts)
     preserve_incoming_balance: bool = True
+    gain_staging_mode: str = GAIN_STAGING_PRESERVE_MIX
+
+    def __post_init__(self) -> None:
+        if self.gain_staging_mode not in VALID_GAIN_STAGING_MODES:
+            raise ValueError(f"Invalid gain_staging_mode: {self.gain_staging_mode!r}")
+        if self.gain_staging_mode == GAIN_STAGING_PRESERVE_MIX and not self.preserve_incoming_balance:
+            self.gain_staging_mode = GAIN_STAGING_UNITY
+        else:
+            self.preserve_incoming_balance = self.gain_staging_mode == GAIN_STAGING_PRESERVE_MIX
+
+    @property
+    def gain_staging_enabled(self) -> bool:
+        """Return False when session-wide Peak-Capped RMS gain staging is set to Off."""
+        return self.effective_gain_staging_mode() != GAIN_STAGING_OFF
+
+    def effective_gain_staging_mode(self) -> str:
+        """Return the effective 3-way gain staging mode, honoring legacy bool mutations."""
+        if self.gain_staging_mode == GAIN_STAGING_OFF:
+            return GAIN_STAGING_OFF
+        if not self.preserve_incoming_balance:
+            return GAIN_STAGING_UNITY
+        return self.gain_staging_mode
+
+    def set_gain_staging_mode(self, mode: str) -> None:
+        """Set the 3-way gain staging mode and keep ``preserve_incoming_balance`` synchronized."""
+        if mode not in VALID_GAIN_STAGING_MODES:
+            raise ValueError(f"Invalid gain_staging_mode: {mode!r}")
+        self.gain_staging_mode = mode
+        self.preserve_incoming_balance = mode == GAIN_STAGING_PRESERVE_MIX
 
 
 @dataclass

@@ -53,7 +53,7 @@ def test_partial_prepare_rejects_transfer_until_retry(tmp_path, monkeypatch, int
     pipeline = Pipeline([], [], config)
     session = SessionContext(tracks, config)
     dest = tmp_path / "prepared"
-    pipeline.prepare(session, str(dest))
+    pipeline.prepare(session, str(dest), bake_gain=True)
     assert session.prepare_state == "ready"
     originals = {Path(t.filepath): Path(t.filepath).read_bytes() for t in tracks}
     prior = {t.filename: (dest / t.filename).read_bytes() for t in tracks}
@@ -75,19 +75,19 @@ def test_partial_prepare_rejects_transfer_until_retry(tmp_path, monkeypatch, int
     if interruption == "encoder":
         with monkeypatch.context() as fault:
             fault.setattr(pipeline_module, "_write_atomic", fail_encoder)
-            pipeline.prepare(session, str(dest))
+            pipeline.prepare(session, str(dest), bake_gain=True)
         assert session.config["_prepared_files"] == ["A.wav"]
         assert session.config["_prepare_errors"] == [("B.wav", "encoder stopped")]
     else:
         with pytest.raises(InterruptedError):
-            pipeline.prepare(session, str(dest), progress_cb=cancel_before_second)
+            pipeline.prepare(session, str(dest), progress_cb=cancel_before_second, bake_gain=True)
     assert session.prepare_state == "stale"
     for output in session.output_tracks:
         with pytest.raises(ValueError, match="out of date"):
             resolve_transfer_audio(session, output)
     assert (dest / "A.wav").read_bytes() != prior["A.wav"]
     assert (dest / "B.wav").read_bytes() == prior["B.wav"]
-    pipeline.prepare(session, str(dest))
+    pipeline.prepare(session, str(dest), bake_gain=True)
     assert session.prepare_state == "ready"
     for track, level in zip(session.output_tracks, [1, 0.5], strict=True):
         published = resolve_transfer_audio(session, track)
@@ -111,7 +111,11 @@ def test_default_plan_uses_existing_gain_and_audio_even_for_flagged_material(tmp
         -6 - 20 * np.log10(np.max(np.abs(original))))
     track.processor_skip.add("bimodal_normalize")
     pipeline.prepare(session, str(tmp_path / "prepared"))
-    prepared, saved_rate = sf.read(tmp_path / "prepared" / track.filename)
+    assert session.prepare_state == "ready"
+    assert not (tmp_path / "prepared" / track.filename).exists()
+    assert session.output_tracks[0].processed_filepath is None
+    pipeline.prepare(session, str(tmp_path / "prepared_baked"), bake_gain=True)
+    prepared, saved_rate = sf.read(tmp_path / "prepared_baked" / track.filename)
     assert saved_rate == rate
     np.testing.assert_array_equal(prepared, original)
 
@@ -178,11 +182,12 @@ def test_normalization_uses_corrected_peak_and_each_render_starts_from_original(
     assert normalization.data["fader_offset"] == pytest.approx(-gain)
     output = tmp_path / "output"
     render = getattr(pipeline, writer)
+    expected_with_gain = corrected if writer == "prepare" else corrected * 10 ** (gain / 20)
     for _ in range(2):
         render(session, str(output))
         prepared, saved_rate = sf.read(output / track.filename)
         assert saved_rate == rate
-        np.testing.assert_allclose(prepared, corrected * 10 ** (gain / 20), rtol=1e-6, atol=1e-7)
+        np.testing.assert_allclose(prepared, expected_with_gain, rtol=1e-6, atol=1e-7)
         np.testing.assert_array_equal(track.audio_data, original)
 
     track.processor_skip.add("bimodal_normalize")
@@ -196,8 +201,12 @@ def test_normalization_uses_corrected_peak_and_each_render_starts_from_original(
     restored_gain = track.processor_results["bimodal_normalize"].gain_db
     assert restored_gain == pytest.approx(-6 - original_peak)
     render(session, str(output))
-    restored, _ = sf.read(output / track.filename)
-    np.testing.assert_allclose(restored, original * 10 ** (restored_gain / 20), rtol=1e-6, atol=1e-7)
+    if writer == "prepare":
+        assert session.output_tracks[0].processed_filepath is None
+        assert not (output / track.filename).exists()
+    else:
+        restored, _ = sf.read(output / track.filename)
+        np.testing.assert_allclose(restored, original * 10 ** (restored_gain / 20), rtol=1e-6, atol=1e-7)
     assert Path(track.filepath).read_bytes() == source_bytes
 
 
@@ -306,7 +315,7 @@ def test_overrange_pcm_reports_minimum_reduction_retains_prior_output_and_can_re
     sf.write(previous, [0.125, -0.0625], rate, subtype="PCM_16")
     previous_bytes = previous.read_bytes()
 
-    render = getattr(pipeline, writer)
+    render = (lambda s, d: pipeline.prepare(s, d, bake_gain=True)) if writer == "prepare" else pipeline.execute
     render(session, str(output))
 
     assert previous.read_bytes() == previous_bytes
@@ -358,7 +367,7 @@ def test_prepare_checks_each_routed_output_after_summing_sources(tmp_path):
     sf.write(old_sum, [-0.25, 0.25], rate, subtype="PCM_16")
     old_bytes = old_sum.read_bytes()
 
-    pipeline.prepare(session, str(output))
+    pipeline.prepare(session, str(output), bake_gain=True)
 
     assert old_sum.read_bytes() == old_bytes
     assert any(name == "Sum.wav" for name, _ in session.config["_prepare_errors"])
@@ -427,7 +436,7 @@ def test_prepare_freezes_settling_on_the_actual_routed_channels_before_gain(tmp_
             continue
         gap, = gaps
         samples, _ = sf.read(track.processed_filepath, always_2d=True)
-        untrimmed = samples[24000:, ch] * 10 ** (6 / 20)
+        untrimmed = samples[24000:, ch]
         audible = np.flatnonzero(np.abs(untrimmed) > 1e-6)
         assert (gap["channel"], gap["start_sample"], gap["end_sample"]) == (
             ch, 24000 + audible[0], 24000 + audible[-1])
@@ -458,14 +467,14 @@ def test_multi_source_prepare_only_publishes_a_representable_fader(tmp_path):
     for track, gain in zip(tracks, [6.0, 12.0]):
         track.manual_gain_db = gain
     pipeline.plan(session)
-    pipeline.prepare(session, str(target))
+    pipeline.prepare(session, str(target), bake_gain=True)
     assert session.prepare_state == "none" and not session.output_tracks
     assert "fader" in dict(session.config["_prepare_errors"])["Mix.wav"].lower()
     assert not list(target.rglob("*.wav"))
 
     tracks[1].manual_gain_db = 6.0
     pipeline.plan(session)
-    pipeline.prepare(session, str(target))
+    pipeline.prepare(session, str(target), bake_gain=True)
     assert session.prepare_state == "ready"
     previous = session.output_tracks[0]
     transfer = resolve_transfer_audio(session, previous)
@@ -476,7 +485,7 @@ def test_multi_source_prepare_only_publishes_a_representable_fader(tmp_path):
 
     tracks[1].manual_gain_db = 12.0
     pipeline.plan(session)
-    pipeline.prepare(session, str(target))
+    pipeline.prepare(session, str(target), bake_gain=True)
     assert session.prepare_state == "stale"
     assert session.output_tracks == [previous] and not session.config["_prepared_files"]
     assert Path(transfer.filepath).read_bytes() == saved
@@ -484,7 +493,7 @@ def test_multi_source_prepare_only_publishes_a_representable_fader(tmp_path):
         resolve_transfer_audio(session, previous)
 
     routes[1].routes[0].gain = 0.0
-    pipeline.prepare(session, str(target))
+    pipeline.prepare(session, str(target), bake_gain=True)
     assert session.prepare_state == "ready"
     assert resolve_transfer_audio(session, session.output_tracks[0]).fader_db == -6.0
 
@@ -496,7 +505,7 @@ def test_multi_source_prepare_only_publishes_a_representable_fader(tmp_path):
     pipeline.analyze_phase1(session)
     pipeline.analyze_phase2(session)
     pipeline.plan(session)
-    pipeline.prepare(session, str(target))
+    pipeline.prepare(session, str(target), bake_gain=True)
     assert session.prepare_state == "ready", session.config["_prepare_errors"]
     assert resolve_transfer_audio(session, session.output_tracks[0]).fader_db == -6.0
 
@@ -508,12 +517,12 @@ def test_prepare_rejects_nonfinite_fader_before_replacing_media(tmp_path, bad_fa
     pipeline, session = analyze([track])
     pipeline.plan(session)
     output = tmp_path / "prepared"
-    pipeline.prepare(session, str(output))
+    pipeline.prepare(session, str(output), bake_gain=True)
     previous = session.output_tracks[0]
     before = Path(previous.processed_filepath).read_bytes()
     track.processor_results["bimodal_normalize"].data["fader_offset"] = bad_fader
 
-    pipeline.prepare(session, str(output))
+    pipeline.prepare(session, str(output), bake_gain=True)
     assert session.prepare_state == "stale"
     assert session.config["_prepared_files"] == []
     assert "finite" in session.config["_prepare_errors"][0][1]

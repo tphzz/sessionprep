@@ -621,10 +621,10 @@ def _apply_signal_flow_and_trims(
         leaf_trim_min_db=cal_donor.trim_info.min_db if cal_donor else None,
         leaf_trim_max_db=cal_donor.trim_info.max_db if cal_donor else None,
     )
-    eff_mode = resolve_effective_gain_mode(
-        opts.gain_mode, preserve_balance=bool(session.preserve_incoming_balance),
-    )
-    allow_conv = opts.stage_bus_faders and (
+    gs_mode = session.effective_gain_staging_mode()
+    eff_mode = resolve_effective_gain_mode(opts.gain_mode, gain_staging_mode=gs_mode)
+    eff_stage_buses = bool(opts.stage_bus_faders and session.gain_staging_enabled)
+    allow_conv = eff_stage_buses and (
         eff_mode == GAIN_MODE_CLIP_AND_FADER
         or (
             opts.apply_trim_gain
@@ -633,13 +633,11 @@ def _apply_signal_flow_and_trims(
             and eff_mode == GAIN_MODE_TRIM_AND_FADER
         )
     )
-    attenuate_only = signal_flow_attenuate_only(
-        eff_mode, preserve_balance=bool(session.preserve_incoming_balance),
-    )
+    attenuate_only = signal_flow_attenuate_only(eff_mode, gain_staging_mode=gs_mode)
     graph = build_signal_flow(
         mmap.mixer, None, dict(session.config),
         host_limits=limits, pan_law_db=opts.pan_law_db,
-        stage_bus_faders=opts.stage_bus_faders, attenuate_only=attenuate_only,
+        stage_bus_faders=eff_stage_buses, attenuate_only=attenuate_only,
         strict_slot_a=False, allow_leaf_convergence=allow_conv,
         leaf_loader=lambda nm: _load_transfer_leaf_audio(*leaf_entries[nm.lower()]) if nm.lower() in leaf_entries else None,
         leaf_gains=leaf_gains, bus_fader_overrides=opts.bus_fader_overrides,
@@ -1025,7 +1023,7 @@ class DawProjectDawProcessor(DawProcessor):
         raw_gain_mode = str(cfg.get("dawproject_gain_mode", GAIN_MODE_TRIM_AND_FADER))
         eff_gain_mode = resolve_effective_gain_mode(
             raw_gain_mode,
-            preserve_balance=bool(session.preserve_incoming_balance) if session is not None else True,
+            gain_staging_mode=session.effective_gain_staging_mode() if session is not None else None,
         )
         return audit_dawproject_template(
             self._template_path,
@@ -1333,7 +1331,7 @@ class DawProjectDawProcessor(DawProcessor):
         overrides = dp_state.get("bus_fader_overrides")
         raw_mode = str(cfg.get("dawproject_gain_mode", GAIN_MODE_TRIM_AND_FADER))
         eff_mode = resolve_effective_gain_mode(
-            raw_mode, preserve_balance=bool(session.preserve_incoming_balance),
+            raw_mode, gain_staging_mode=session.effective_gain_staging_mode(),
         )
         return {
             "gain_mode": eff_mode,

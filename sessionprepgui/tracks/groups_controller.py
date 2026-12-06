@@ -724,6 +724,7 @@ class GroupsController(QObject):
                 linked_groups={name for name, linked in self.gain_linked_map().items() if linked},
                 headroom_db=session.config.get("fader_headroom_db", 8.0),
                 anchor=session.config.get("anchor"),
+                allow_disk_reload=False,
             )
             sync_output_track_gain_state(session)
             if any(

@@ -239,7 +239,7 @@ def _inject_virtual_leaves(
     excluded: dict[str, str],
 ) -> tuple[dict[str, tuple[TrackContext, ProToolsTrackStaging]], dict[str, tuple[float, float, float]]]:
     if session.config.get("_use_processed") is True and session.prepare_state != "ready":
-        raise ValueError("Prepared audio is out of date. Run Prepare again (or uncheck Use Processed).")
+        raise ValueError("Prepared audio is out of date. Run Prepare again.")
     out_map = {t.filename: t for t in session.output_tracks}
     folder_lookup = {str(f.get("id", "")): f for f in folders}
     leaf_entries: dict[str, tuple[TrackContext, ProToolsTrackStaging]] = {}
@@ -369,9 +369,9 @@ def preview_protools_signal_flow(
     resolved_trim, allow_synth, avail, _trim_warn = resolve_protools_trim_availability(
         trim_plugin, aax_availability=aax_availability,
     )
-    eff_mode = resolve_effective_gain_mode(
-        gain_mode, preserve_balance=bool(session.preserve_incoming_balance),
-    )
+    gs_mode = session.effective_gain_staging_mode()
+    eff_mode = resolve_effective_gain_mode(gain_mode, gain_staging_mode=gs_mode)
+    eff_stage_buses = bool(stage_bus_faders and session.gain_staging_enabled)
     excluded: dict[str, str] = {}
     leaf_entries, leaf_gains = _inject_virtual_leaves(
         ptx, session, assignments, folders,
@@ -384,13 +384,11 @@ def preview_protools_signal_flow(
     _prune_preview_empty_branches(ptx, remove_unused_aux_tracks=remove_unused_aux_tracks)
     sf_cfg = dict(session.config)
     sf_cfg["protools_pan_law_db"] = pan_law_db
-    attenuate_only = signal_flow_attenuate_only(
-        eff_mode, preserve_balance=bool(session.preserve_incoming_balance),
-    )
-    allow_convergence = eff_mode == GAIN_MODE_CLIP_AND_FADER and stage_bus_faders
+    attenuate_only = signal_flow_attenuate_only(eff_mode, gain_staging_mode=gs_mode)
+    allow_convergence = eff_mode == GAIN_MODE_CLIP_AND_FADER and eff_stage_buses
     graph = build_annotated_signal_flow(
         ptx, None, sf_cfg,
-        stage_bus_faders=stage_bus_faders,
+        stage_bus_faders=eff_stage_buses,
         attenuate_only=attenuate_only,
         strict_slot_a=False,
         allow_leaf_convergence=allow_convergence,

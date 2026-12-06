@@ -23,7 +23,14 @@ from sessionpreplib.config import (
     resolve_session_config,
 )
 from sessionpreplib.detectors import default_detectors
-from sessionpreplib.models import LifecyclePhase, SessionContext, TrackContext
+from sessionpreplib.models import (
+    GAIN_STAGING_PRESERVE_MIX,
+    GAIN_STAGING_UNITY,
+    VALID_GAIN_STAGING_MODES,
+    LifecyclePhase,
+    SessionContext,
+    TrackContext,
+)
 from sessionpreplib.pipeline import Pipeline
 from sessionpreplib.processors import default_processors
 from sessionpreplib.rendering import build_diagnostic_summary
@@ -233,7 +240,7 @@ class SessionPersistenceController(QObject):
             tracks=tracks,
             config={},
             project_name=project_name,
-            preserve_incoming_balance=self._state.preserve_incoming_balance,
+            gain_staging_mode=self._state.gain_staging_mode,
         )
         self.workspace_opened.emit(path)
         self.phase1_analysis_requested.emit()
@@ -307,9 +314,9 @@ class SessionPersistenceController(QObject):
             "prepare_errors": session.config.get("_prepare_errors", []) if session else [],
             "output_gain_adjustments": session.config.get("_output_gain_adjustments", {}) if session else {},
             "base_transfer_manifest": session.base_transfer_manifest if session else [],
-            "use_processed": self._daw_ctrl.page.use_processed_cb.isChecked(),
             "recursive_scan": self._state.recursive_scan,
             "preserve_incoming_balance": self._state.preserve_incoming_balance,
+            "gain_staging_mode": self._state.gain_staging_mode,
             "project_name": session.project_name if session else "",
         }
 
@@ -438,8 +445,14 @@ class SessionPersistenceController(QObject):
         if prepare_state == "ready" and (analysis_changed or repair_defaults_changed):
             prepare_state = "stale"
 
-        preserve_balance = bool(data.get("preserve_incoming_balance", True))
-        self._state.preserve_incoming_balance = preserve_balance
+        gs_mode = data.get("gain_staging_mode")
+        if gs_mode not in VALID_GAIN_STAGING_MODES:
+            gs_mode = (
+                GAIN_STAGING_PRESERVE_MIX
+                if bool(data.get("preserve_incoming_balance", True))
+                else GAIN_STAGING_UNITY
+            )
+        self._state.gain_staging_mode = gs_mode
         session = SessionContext(
             tracks=data["tracks"],
             config=session_config_flat,
@@ -451,7 +464,7 @@ class SessionPersistenceController(QObject):
             transfer_manifest=data.get("transfer_manifest", []),
             base_transfer_manifest=data.get("base_transfer_manifest", []),
             project_name=data.get("project_name", ""),
-            preserve_incoming_balance=preserve_balance,
+            gain_staging_mode=gs_mode,
         )
         return session, analysis_changed, repair_defaults_changed
 
@@ -531,10 +544,6 @@ class SessionPersistenceController(QObject):
         self._save_session_action.setEnabled(True)
         self.prepare_button_refresh_requested.emit()
 
-        use_processed = data.get("use_processed", False)
-        session.config["_use_processed"] = use_processed
-        self._daw_ctrl.page.use_processed_cb.setChecked(use_processed)
-        self._daw_ctrl.update_use_processed_action()
         self._daw_ctrl.sync_protools_ui_mode()
         self._daw_ctrl.update_lifecycle_buttons()
         if has_manifest and self._state.active_daw_processor:

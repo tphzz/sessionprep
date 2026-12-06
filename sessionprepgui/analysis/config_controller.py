@@ -68,6 +68,7 @@ class SessionConfigController(QObject):
     waveform_issues_refresh_requested = Signal()
     waveform_colormap_changed = Signal(str)
     balance_toggle_requested = Signal(bool)
+    gain_staging_mode_requested = Signal(str)
 
     def __init__(
         self,
@@ -91,7 +92,7 @@ class SessionConfigController(QObject):
         self.session_daw_custom_widgets: dict[str, Any] = {}
         self._signal_chain_previews: list[Any] = []
         self._loading_widgets = False
-        self._state.preserve_balance_changed.connect(
+        self._state.gain_staging_mode_changed.connect(
             lambda _v: self.refresh_signal_chain_previews()
         )
 
@@ -194,7 +195,12 @@ class SessionConfigController(QObject):
             idx = self.session_stack.addWidget(settings_scroll_area(page))
             self.session_page_index[id(tree_item)] = idx
             preview = getattr(page, "_signal_chain_preview", None)
-            if preview is not None and hasattr(preview, "set_preserve_balance_provider"):
+            if preview is not None and hasattr(preview, "set_gain_staging_mode_provider"):
+                preview.set_gain_staging_mode_provider(lambda: self._state.gain_staging_mode)
+                preview.gain_staging_switch_requested.connect(self.gain_staging_mode_requested.emit)
+                preview.balance_switch_requested.connect(lambda: self.balance_toggle_requested.emit(True))
+                self._signal_chain_previews.append(preview)
+            elif preview is not None and hasattr(preview, "set_preserve_balance_provider"):
                 preview.set_preserve_balance_provider(lambda: self._state.preserve_incoming_balance)
                 preview.balance_switch_requested.connect(lambda: self.balance_toggle_requested.emit(True))
                 self._signal_chain_previews.append(preview)

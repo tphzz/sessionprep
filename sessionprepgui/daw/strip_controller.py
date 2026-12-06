@@ -7,7 +7,6 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import logging
 import os
-from pathlib import Path
 import threading
 from typing import TYPE_CHECKING, Any
 
@@ -352,7 +351,7 @@ class StripSilencePreviewController(QObject):
         self._set_badge("")
 
     def invalidate_audio_cache(self) -> None:
-        """Reload audio and re-scan envelopes after Use Processed or config changes."""
+        """Reload audio and re-scan envelopes after Prepare or config changes."""
         self.stop_preview(return_to_start=False)
         self._cancel_workers(wait=False)
         self._envelopes.clear()
@@ -485,26 +484,35 @@ class StripSilencePreviewController(QObject):
         return next((e for e in session.transfer_manifest if e.entry_id == entry_id), None)
 
     def _resolve_audio_path(self, entry: Any) -> str | None:
+        from sessionpreplib.daw_processor import track_has_baked_gain
+
         session = self._state.session
         if session is None:
             return None
-        if self._page.use_processed_cb.isChecked() and self._state.source_dir:
-            out_folder = str(self._state.config.get("app", {}).get("phase2_output_folder", "sp_02_prepared"))
-            cand = Path(self._state.source_dir) / out_folder / entry.output_filename
-            if cand.is_file():
-                return str(cand)
+        use_prepared = session.prepare_state == "ready"
+        gs_enabled = session.gain_staging_enabled
         for trk in session.output_tracks:
-            if trk.filename == entry.output_filename and trk.filepath:
-                return str(trk.filepath)
+            if trk.filename == entry.output_filename:
+                allow_baked = gs_enabled or not track_has_baked_gain(trk)
+                if use_prepared and allow_baked and trk.processed_filepath and os.path.isfile(trk.processed_filepath):
+                    return str(trk.processed_filepath)
+                if trk.filepath:
+                    return str(trk.filepath)
         for trk in session.tracks:
-            if trk.filename == entry.output_filename and trk.filepath:
-                return str(trk.filepath)
+            if trk.filename == entry.output_filename:
+                allow_baked = gs_enabled or not track_has_baked_gain(trk)
+                if use_prepared and allow_baked and trk.processed_filepath and os.path.isfile(trk.processed_filepath):
+                    return str(trk.processed_filepath)
+                if trk.filepath:
+                    return str(trk.filepath)
         return None
 
     def _entry_clip_gain_db(self, entry: Any, params: StripSilenceParams) -> float:
         if params.detection_ref != STRIP_REF_POST_GAIN or self._state.session is None:
             return 0.0
         session = self._state.session
+        if not session.gain_staging_enabled:
+            return 0.0
         trk = next((t for t in session.output_tracks if t.filename == entry.output_filename), None)
         if trk is None:
             return 0.0
@@ -541,6 +549,8 @@ class StripSilencePreviewController(QObject):
             pt_staging = resolve_protools_track_staging(session, trk, gain_mode=gain_mode)
             return float(pt_staging.clip_gain_db)
         except Exception:
+            if gain_mode in ("none", "fader_only"):
+                return 0.0
             pr = next(iter(trk.processor_results.values()), None) if trk.processor_results else None
             return float(pr.gain_db) if pr is not None else 0.0
 

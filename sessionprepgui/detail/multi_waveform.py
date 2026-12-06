@@ -96,7 +96,8 @@ class Phase2MultiWaveformCoordinator(QObject):
         self._preview_ready = False
         if was_active and self._playback.is_playing:
             self._on_stop_single()
-        self._wf_panel.set_multi_track_mode(False)
+        if self._wf_panel is not None:
+            self._wf_panel.set_multi_track_mode(False)
         self._set_badge("")
         if clear_cache:
             self._cache_epoch += 1
@@ -386,6 +387,8 @@ class Phase2MultiWaveformCoordinator(QObject):
         )
 
     def _set_badge(self, text: str) -> None:
+        if self._wf_panel is None:
+            return
         badge = self._wf_panel._header_badge
         if not isinstance(badge, QLabel):
             return

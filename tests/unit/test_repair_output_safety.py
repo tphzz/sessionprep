@@ -29,14 +29,14 @@ def test_prepare_reopening_failed_repair_never_publishes_dry_audio(tmp_path):
     track, session = source_session(tmp_path)
     pipeline = Pipeline([])
     output = tmp_path / "prepared"
-    pipeline.prepare(session, str(output))
+    pipeline.prepare(session, str(output), bake_gain=True)
     destination = output / track.filename
     previous = destination.read_bytes()
     track.audio_data = None
     track.repair_overrides = {"ultrasonic": True}
     track._cache["repair_error"] = "Ultrasonic filtering requires a higher sample rate"
 
-    pipeline.prepare(session, str(output))
+    pipeline.prepare(session, str(output), bake_gain=True)
 
     assert session.prepare_state == "stale"
     assert track._cache["repair_error"] in session.config["_prepare_errors"][0][1]
@@ -64,12 +64,12 @@ def test_encoded_wave_overload_preserves_previous_file(tmp_path, subtype):
     track, session = source_session(tmp_path, subtype)
     output = tmp_path / "prepared"
     pipeline = Pipeline([])
-    pipeline.prepare(session, str(output))
+    pipeline.prepare(session, str(output), bake_gain=True)
     destination = output / track.filename
     previous = destination.read_bytes()
     track.repair_recipe = RepairRecipe(dc_remove=True)
 
-    pipeline.prepare(session, str(output))
+    pipeline.prepare(session, str(output), bake_gain=True)
 
     assert session.prepare_state == "stale"
     assert subtype in session.config["_prepare_errors"][0][1]
@@ -103,11 +103,11 @@ def test_peak_at_negative_full_scale_recovers_with_one_tenth_db_on_disk(tmp_path
     session = SessionContext([track], {})
     pipeline = Pipeline([])
     target = tmp_path / "prepared"
-    pipeline.prepare(session, str(target))
+    pipeline.prepare(session, str(target), bake_gain=True)
     adjustment = session.config["_output_gain_adjustments"][track.filename]
     assert adjustment["reduction_db"] == 0.1
     track.manual_gain_db -= adjustment["reduction_db"]
-    pipeline.prepare(session, str(target))
+    pipeline.prepare(session, str(target), bake_gain=True)
     assert session.prepare_state == "ready"
     np.testing.assert_array_equal(sf.read(target / track.filename)[0], [-1.0, 0.0])
 
@@ -136,14 +136,14 @@ def test_adjust_gain_recovers_positive_full_scale_through_a_routing_gain(tmp_pat
     session = SessionContext([track], {}, topology=topology)
     pipeline = Pipeline([])
     target = tmp_path / "prepared"
-    pipeline.prepare(session, str(target))
+    pipeline.prepare(session, str(target), bake_gain=True)
     adjustment = session.config["_output_gain_adjustments"][track.filename]
     # Applying gain before route summing rounds a -0.1 dB retry one ULP above
     # positive full scale. The actual encoder must accept the offered retry.
     assert adjustment["reduction_db"] == 0.2
     assert "0.2 dB" in session.config["_prepare_errors"][0][1]
     track.manual_gain_db = adjustment["gain_db"] - adjustment["reduction_db"]
-    pipeline.prepare(session, str(target))
+    pipeline.prepare(session, str(target), bake_gain=True)
     assert session.prepare_state == "ready"
     assert sf.read(target / path.name)[0].max() <= limit
 
@@ -198,15 +198,15 @@ def test_routed_retry_checks_the_exact_decimal_gain_the_user_can_select(
     session = SessionContext([track], {}, topology=topology)
     output = tmp_path / "out"
     pipeline = Pipeline([])
-    pipeline.prepare(session, str(output))
+    pipeline.prepare(session, str(output), bake_gain=True)
     advice = session.config["_output_gain_adjustments"][track.filename]
     assert advice["reduction_db"] == trim
     assert advice["target_gain_db"] == target_gain
     track.manual_gain_db = round(target_gain + 0.1, 1)
-    pipeline.prepare(session, str(output))
+    pipeline.prepare(session, str(output), bake_gain=True)
     assert not session.config["_prepared_files"]
     track.manual_gain_db = advice["target_gain_db"]
-    pipeline.prepare(session, str(output))
+    pipeline.prepare(session, str(output), bake_gain=True)
     assert session.prepare_state == "ready"
     assert sf.read(output / path.name)[0].min() >= -1
 
@@ -245,7 +245,7 @@ def test_fanout_offers_one_source_gain_that_recovers_all_its_outputs(tmp_path, r
         for gain in routing_gains
     ]
     pipeline = Pipeline([])
-    pipeline.prepare(session, str(output))
+    pipeline.prepare(session, str(output), bake_gain=True)
     assert len(session.config["_prepare_errors"]) == 2
     adjustment = session.config["_output_gain_adjustments"][track.filename]
     peak = 20 * np.log10(0.875 * max(routing_gains))
@@ -253,7 +253,7 @@ def test_fanout_offers_one_source_gain_that_recovers_all_its_outputs(tmp_path, r
     assert adjustment["reduction_db"] == pytest.approx(10.9)
 
     track.manual_gain_db = adjustment["gain_db"] - adjustment["reduction_db"]
-    pipeline.prepare(session, str(output))
+    pipeline.prepare(session, str(output), bake_gain=True)
     assert session.prepare_state == "ready" and not session.config["_prepare_errors"]
     assert set(session.config["_prepared_files"]) == {entry.output_filename for entry in session.topology.entries}
     for gain in routing_gains:
@@ -267,10 +267,10 @@ def test_retirement_cannot_unlink_the_new_revision_at_the_same_path(tmp_path):
     entry.output_filename = "Kick.wav"
     output = tmp_path / "prepared"
     pipeline = Pipeline([])
-    pipeline.prepare(session, str(output))
+    pipeline.prepare(session, str(output), bake_gain=True)
     entry.output_filename = "kick.wav" if os.name == "nt" else "./Kick.wav"
 
-    pipeline.prepare(session, str(output))
+    pipeline.prepare(session, str(output), bake_gain=True)
 
     destination = output / entry.output_filename
     assert session.prepare_state == "ready"
@@ -284,7 +284,7 @@ def test_retire_only_an_owned_unchanged_output(tmp_path, state):
     entry.output_filename = "Retired.wav"
     output = tmp_path / "prepared"
     pipeline = Pipeline([])
-    pipeline.prepare(session, str(output))
+    pipeline.prepare(session, str(output), bake_gain=True)
     retired = output / entry.output_filename
     if state == "replaced":
         sf.write(retired, [0.25, -0.125], 48000, subtype="PCM_16")
@@ -300,7 +300,7 @@ def test_retire_only_an_owned_unchanged_output(tmp_path, state):
     preserved = retired.read_bytes()
     entry.output_filename = "Current.wav"
 
-    pipeline.prepare(session, str(output))
+    pipeline.prepare(session, str(output), bake_gain=True)
 
     assert session.prepare_state == "ready"
     assert (output / "Current.wav").is_file()

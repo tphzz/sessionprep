@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
 
 from ..controls import (
     ElidingStatusLabel,
-    FaderBalanceSelector,
+    GainStagingSelector,
     bind_primary_action,
     content_splitter,
 )
@@ -106,10 +106,11 @@ class TopologyPage(QWidget):
         balance_lay = QHBoxLayout(balance_wrap)
         balance_lay.setContentsMargins(6, 0, 6, 0)
         balance_lay.setSpacing(6)
-        self.balance_label = QLabel("Faders:")
+        self.balance_label = QLabel("Gain Staging:")
         self.balance_label.setStyleSheet(f"QLabel {{ color: {COLORS['text']}; }}")
         balance_lay.addWidget(self.balance_label)
-        self.balance_selector = FaderBalanceSelector(balance_wrap)
+        self.balance_selector = GainStagingSelector(balance_wrap)
+        self.gain_staging_selector = self.balance_selector
         balance_lay.addWidget(self.balance_selector)
         toolbar.addWidget(balance_wrap)
 

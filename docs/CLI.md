@@ -103,6 +103,14 @@ sessionprep /path/to/tracks -x --unity-faders
 
 Applies full Peak-Capped RMS gain staging and linked group gains while leaving all planned faders at `0.0 dB` unity (alias: `--ignore-balance`).
 
+### Diagnostics & repairs only (bypass gain staging)
+
+```bash
+sessionprep /path/to/tracks -x --gain-staging-off --fix dc --fix subsonic
+```
+
+Bypasses Peak-Capped RMS gain staging (`0.0 dB` gain and `0.0 dB` faders) while still running all diagnostic detectors and applying requested corrective repairs (alias: `--no-gain-staging`). Any fixed-point `.wav`/`.aif`/`.aiff` filter overshoot above `0 dBFS` is promoted losslessly to 32-bit float.
+
 ### Custom report filenames
 
 ```bash
@@ -161,6 +169,7 @@ Run `sessionprep --help` for the live flag list. For detailed explanations of ev
 | `--fader_headroom_db` | `8.0` | Minimum dB of headroom at top of fader range (`0` disables) |
 | `--anchor` | none | Anchor track filename kept at `0.0 dB` fader offset |
 | `--unity-faders`, `--ignore-balance` | off | Ignore incoming mix balance: apply technical Peak-Capped RMS gain (and linked groups) only and leave all faders at `0.0 dB` unity |
+| `--gain-staging-off`, `--no-gain-staging` | off | Bypass Peak-Capped RMS gain staging (`0.0 dB` gain and faders) while keeping diagnostics and `--fix` corrective repairs active |
 | `--group` | none | Repeatable `Name:pattern1,pattern2` gain-linked group specification |
 
 Deprecated compatibility flags `--force_transient` (mapped to `--force_peak`), `--force_sustained`, and `--crest_threshold` are still accepted with deprecation warnings to stderr.

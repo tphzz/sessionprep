@@ -8,7 +8,7 @@ import pytest
 import soundfile as sf
 
 pytest.importorskip("PySide6")
-from PySide6.QtCore import QTimer, Qt
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QApplication, QDialog, QDoubleSpinBox, QFileDialog, QMessageBox, QPushButton,
 )
@@ -138,7 +138,7 @@ def save_dc_preference(window, monkeypatch, value):
 
 def open_editor(window, track):
     button = window.phase2_page.track_table.cellWidget(window.track_table_controller.find_table_row(track.filename), 7)
-    action, = [a for a in button.menu().actions() if a.text() == "Track repairs…"]
+    action, = [a for a in button.menu().actions() if a.text() == "Configure && A/B in File pane\u2026"]
     assert action.isVisible()
     action.trigger()
     assert window.phase2_page.repair_editor.track is track
@@ -366,22 +366,24 @@ def test_edit_while_preparing_requires_a_new_render_before_transfer(project, mon
     assert session.prepare_state == "stale" and track.repair_recipe.dc_remove
     output = next(t for t in session.output_tracks if t.filename == track.filename)
     assert output.repair_overrides == {} and not output.repair_recipe.active
-    np.testing.assert_array_equal(sf.read(output.processed_filepath)[0], track.audio_data)
-    session.config["_use_processed"] = True
+    assert output.processed_filepath is None
     with pytest.raises(ValueError, match="out of date"):
-        resolve_transfer_audio(session, output)
+        resolve_transfer_audio(session, track)
 
     window.phase2_page.prepare_action.trigger()
     idle(window)
     assert session.prepare_state == "ready"
     output = next(t for t in session.output_tracks if t.filename == track.filename)
     selected = resolve_transfer_audio(session, output)
+    assert Path(selected.filepath) == Path(output.processed_filepath) and selected.fader_db == 0.0
     expected = render_corrected(track.audio_data, track.samplerate, track.repair_recipe)
     np.testing.assert_allclose(sf.read(selected.filepath)[0], expected, atol=2**-15)
 
 
 @pytest.mark.parametrize("project", [True], indirect=True, ids=["normalization-enabled"])
 def test_gain_changed_during_output_write_requires_a_new_prepare(project, monkeypatch):
+    from sessionpreplib.signal_flow.math import GAIN_MODE_CLIP_AND_FADER, resolve_track_staging
+
     window = project
     session = window.state.session
     track = session.tracks[0]
@@ -389,7 +391,6 @@ def test_gain_changed_during_output_write_requires_a_new_prepare(project, monkey
     choice.setCurrentIndex(choice.findData(True))
     idle(window)
     assert track.repair_recipe.dc_remove
-    previous_gain = track.processor_results["bimodal_normalize"].gain_db
     ready, release = Event(), Event()
     write = pipeline_module._write_atomic
 
@@ -417,9 +418,9 @@ def test_gain_changed_during_output_write_requires_a_new_prepare(project, monkey
     assert window.phase2_page.analyze_action.isEnabled() and window._save_session_action.isEnabled()
     output = next(t for t in session.output_tracks if t.filename == track.filename)
     wet = render_corrected(track.audio_data, track.samplerate, track.repair_recipe)
-    np.testing.assert_allclose(sf.read(output.processed_filepath)[0], wet * 10 ** (previous_gain / 20), atol=2**-15)
+    # Unity-gain repaired WAV never bakes Peak-Capped RMS loudness into disk audio.
+    np.testing.assert_allclose(sf.read(output.processed_filepath)[0], wet, atol=2**-15)
     assert session.prepare_state == "stale"
-    session.config["_use_processed"] = True
     with pytest.raises(ValueError, match="out of date"):
         resolve_transfer_audio(session, output)
 
@@ -428,55 +429,31 @@ def test_gain_changed_during_output_write_requires_a_new_prepare(project, monkey
     assert session.prepare_state == "ready"
     output = next(t for t in session.output_tracks if t.filename == track.filename)
     selected = resolve_transfer_audio(session, output)
-    np.testing.assert_allclose(sf.read(selected.filepath)[0], wet * 10 ** (-12 / 20), atol=2**-15)
-    assert selected.fader_db == pytest.approx(track.processor_results["bimodal_normalize"].data["fader_offset"])
+    np.testing.assert_allclose(sf.read(selected.filepath)[0], wet, atol=2**-15)
+    assert selected.fader_db == 0.0
+    staging = resolve_track_staging(session, output, GAIN_MODE_CLIP_AND_FADER)
+    assert staging.clip_gain_db == pytest.approx(-12.0)
+    assert staging.fader_db == pytest.approx(track.processor_results["bimodal_normalize"].data["fader_offset"])
 
 
-def test_pcm_error_manual_dialog_cancel_apply_and_retry(project, monkeypatch):
+def test_pcm_error_manual_dialog_cancel_apply_and_retry(project):
     window = project
     track = window.state.session.tracks[1]
-    path = Path(window.state.session.output_tracks[1].processed_filepath)
-    original_wet = path.read_bytes()
     row = open_editor(window, track).rows["dc_remove"]
     row.choice.setCurrentIndex(row.choice.findData(True))
     idle(window)
     assert track.repair_recipe == RepairRecipe(dc_remove=True)
     assert not window.state.flat_config()["bimodal_normalize_enabled"]
-    actions = iter(("Cancel", "Apply gain"))
-    proposed = []
-    real_box, real_dialog = QMessageBox.exec, QDialog.exec
-
-    def choose_adjust(box):
-        assert box.windowTitle() == "Output gain needs adjustment"
-        button, = [b for b in box.buttons() if b.text() == "Adjust Gain"]
-        QTimer.singleShot(0, button.click)
-        return real_box(box)
-
-    def choose_gain(dialog):
-        assert dialog.windowTitle() == "Manual output gain"
-        proposed.append(dialog.findChild(QDoubleSpinBox).value())
-        label = next(actions)
-        button, = [b for b in dialog.findChildren(QPushButton) if b.text().replace("&", "") == label]
-        QTimer.singleShot(0, button.click)
-        return real_dialog(dialog)
-
-    monkeypatch.setattr(QMessageBox, "exec", choose_adjust)
-    monkeypatch.setattr(QDialog, "exec", choose_gain)
-    window.phase2_page.prepare_action.trigger()
-    idle(window)
-    assert track.manual_gain_db is None and path.read_bytes() == original_wet
-    window.phase2_page.prepare_action.trigger()
-    idle(window)
-    assert len(proposed) == 2 and proposed[0] == proposed[1] < 0
-    assert track.manual_gain_db == proposed[1] and path.read_bytes() == original_wet
+    # Unity-gain Prepare promotes fixed-point WAV overshoot losslessly to 32-bit FLOAT
+    # without clipping or forcing a manual gain reduction modal.
     window.phase2_page.prepare_action.trigger()
     idle(window)
     session = window.state.session
     assert session.prepare_state == "ready" and not session.config["_prepare_errors"]
     prepared = next(t for t in session.output_tracks if t.filename == track.filename)
+    assert prepared.processed_filepath is not None
+    assert sf.info(prepared.processed_filepath).subtype == "FLOAT"
     wet = render_corrected(track.audio_data, track.samplerate, track.repair_recipe)
-    np.testing.assert_allclose(sf.read(path)[0], wet * 10 ** (proposed[1] / 20), atol=2**-15)
-    for processed, expected in [(False, Path(track.filepath)), (True, path)]:
-        window.daw_controller.page.use_processed_cb.setChecked(processed)
-        selection = resolve_transfer_audio(session, prepared)
-        assert Path(selection.filepath) == expected and selection.fader_db == 0
+    np.testing.assert_allclose(sf.read(prepared.processed_filepath)[0], wet, atol=1e-6)
+    selection = resolve_transfer_audio(session, prepared)
+    assert Path(selection.filepath) == Path(prepared.processed_filepath) and selection.fader_db == 0.0

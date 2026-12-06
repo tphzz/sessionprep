@@ -17,12 +17,18 @@ from PySide6.QtWidgets import QFileDialog, QMenu, QMessageBox, QTreeWidgetItem
 from shiboken6 import isValid
 
 from sessionpreplib.config import flatten_structured_config
+from sessionpreplib.daw_processor import is_repaired_transfer_track
 from sessionpreplib.daw_processors import create_runtime_daw_processors
 from sessionpreplib.daw_processors.dawproject_signal_flow import (
     CLIP_GAIN_DAWPROJECT_MODES,
     resolve_dawproject_track_staging,
 )
-from sessionpreplib.models import SessionContext, TransferEntry
+from sessionpreplib.models import (
+    GAIN_STAGING_OFF,
+    GAIN_STAGING_PRESERVE_MIX,
+    SessionContext,
+    TransferEntry,
+)
 from sessionpreplib.signal_flow import resolve_effective_gain_mode
 
 from ..analysis.worker import DawCheckWorker, DawFetchWorker, DawTransferWorker
@@ -105,7 +111,6 @@ class DawTransferController(QObject):
     def _connect_page_signals(self) -> None:
         p = self.page
         p.reset_manifest_action.triggered.connect(self.reset_manifest)
-        p.use_processed_cb.toggled.connect(self._on_use_processed_toggled)
         p.fetch_action.clicked.connect(lambda _c=False: self.fetch(ignore_cache=False))
         p.fetch_cached_action.triggered.connect(lambda _c=False: self.fetch(ignore_cache=False))
         p.fetch_ignore_cache_action.triggered.connect(lambda _c=False: self.fetch(ignore_cache=True))
@@ -133,8 +138,6 @@ class DawTransferController(QObject):
 
     def clear_workspace(self) -> None:
         set_action_busy(self.page.transfer_action, False)
-        self.page.use_processed_cb.setChecked(False)
-        self.update_use_processed_action()
         self.page.setup_table.setRowCount(0)
         self.page.folder_tree.clear()
         self.page.clear_rollback_notice()
@@ -182,8 +185,26 @@ class DawTransferController(QObject):
         self.signal_flow_ctrl.mark_stale()
 
     @Slot()
+    def on_prepare_state_changed(self) -> None:
+        """Refresh Phase 3 controls, routing cues, summary, and Strip Silence cache on Prepare state change."""
+        self.update_lifecycle_buttons()
+        if self._state.session is not None and self._state.session.transfer_manifest:
+            self.populate_folder_tree()
+            self._refresh_active_daw_summary_text()
+        self.signal_flow_ctrl.mark_stale()
+        self.strip_ctrl.invalidate_audio_cache()
+
+    @Slot()
+    def on_prepare_completed(self) -> None:
+        """Refresh Phase 3 routing tree, summary bar, and Strip Silence cache after Prepare."""
+        self.populate_folder_tree()
+        self._refresh_active_daw_summary_text()
+        self.signal_flow_ctrl.mark_stale()
+        self.strip_ctrl.invalidate_audio_cache()
+
+    @Slot()
     def on_balance_mode_changed(self) -> None:
-        """Refresh Phase 3 summaries, warnings, and Signal Flow staleness on Faders mode toggle."""
+        """Refresh Phase 3 summaries, warnings, and Signal Flow staleness on Gain Staging switch."""
         self.signal_flow_ctrl.mark_stale()
         self._refresh_active_daw_summary_text()
         dp_state = (
@@ -196,22 +217,42 @@ class DawTransferController(QObject):
     def _format_gain_mode_summary(self, opts: dict[str, Any]) -> str:
         eff = str(opts["gain_mode"])
         preset = str(opts.get("preset_gain_mode", eff))
-        if not opts.get("preserve_balance", True):
+        gs_mode = str(opts.get("gain_staging_mode", GAIN_STAGING_PRESERVE_MIX))
+        if gs_mode == GAIN_STAGING_OFF:
+            return "Off (0.0 dB)"
+        if gs_mode != GAIN_STAGING_PRESERVE_MIX:
             if preset != eff:
-                return f"{eff} (Faders: Unity)"
+                return f"{eff} (Gain Staging: Unity)"
             if preset in ("clip_gain_unity", "trim_unity", "none"):
                 return f"{eff} (Preset)"
         return eff
 
+    def _repaired_wav_summary_fragment(self) -> str:
+        session = self._state.session
+        if session is None or not session.transfer_manifest:
+            return ""
+        out_map = {t.filename: t for t in session.output_tracks}
+        repaired = 0
+        for entry in session.transfer_manifest:
+            tc = out_map.get(entry.output_filename)
+            if tc is not None and is_repaired_transfer_track(session, tc):
+                repaired += 1
+        if repaired <= 0:
+            return ""
+        total = len(session.transfer_manifest)
+        if session.prepare_state != "ready":
+            return f"Repaired WAVs: {repaired}/{total} (re-Prepare needed)"
+        return f"Repaired WAVs: {repaired}/{total} auto-routed"
+
     def _sync_fader_only_warning(self, opts: dict[str, Any]) -> None:
         if (
-            not opts.get("preserve_balance", True)
+            opts.get("gain_staging_mode") != GAIN_STAGING_OFF
+            and not opts.get("preserve_balance", True)
             and opts.get("preset_gain_mode") == "fader_only"
-            and not self.page.use_processed_cb.isChecked()
         ):
             self.page.set_gain_staging_warning(
-                "Fader-only preset with unprocessed files and Faders: Unity has no pre-insert "
-                "gain stage \u2014 enable Use Processed or choose Clip Gain / Slot 1 Trim."
+                "Fader-only preset with Gain Staging: Unity has no pre-insert "
+                "gain stage \u2014 choose Clip Gain / Slot 1 Trim in Session Config."
             )
             return
         self.page.set_gain_staging_warning("")
@@ -225,18 +266,20 @@ class DawTransferController(QObject):
 
     def _protools_ptx_options(self) -> dict[str, Any]:
         flat = self._state.flat_config()
-        preserve = self._state.preserve_incoming_balance
+        gs_mode = self._state.gain_staging_mode
+        preserve = gs_mode == GAIN_STAGING_PRESERVE_MIX
         preset_mode = str(flat.get("protools_gain_mode", "clip_gain_and_fader"))
         return {
             "auto_route": bool(flat.get("protools_auto_route_folders", True)),
             "preset_gain_mode": preset_mode,
-            "gain_mode": resolve_effective_gain_mode(preset_mode, preserve_balance=preserve),
+            "gain_mode": resolve_effective_gain_mode(preset_mode, gain_staging_mode=gs_mode),
+            "gain_staging_mode": gs_mode,
             "preserve_balance": preserve,
             "trim_plugin": str(flat.get("protools_trim_plugin", "auto") or "auto"),
             "auto_group_folders": bool(flat.get("protools_auto_group_folders", True)),
             "link_template_vcas": bool(flat.get("protools_link_template_vcas", True)),
             "group_type": str(flat.get("protools_group_type", "Mix/Edit")),
-            "stage_bus_faders": bool(flat.get("protools_stage_bus_faders", True)),
+            "stage_bus_faders": (gs_mode != GAIN_STAGING_OFF) and bool(flat.get("protools_stage_bus_faders", True)),
             "pan_law_db": float(flat.get("protools_pan_law_db", -3.0)),
             "remove_unused_aux_tracks": bool(flat.get("protools_remove_unused_aux_tracks", True)),
         }
@@ -244,16 +287,18 @@ class DawTransferController(QObject):
     def _dawproject_options(self) -> dict[str, Any]:
         flat = self._state.flat_config()
         dp = self.signal_flow_ctrl.active_dawproject_processor()
-        preserve = self._state.preserve_incoming_balance
+        gs_mode = self._state.gain_staging_mode
+        preserve = gs_mode == GAIN_STAGING_PRESERVE_MIX
         preset_mode = str(flat.get("dawproject_gain_mode", "trim_and_fader"))
         return {
             "preset_gain_mode": preset_mode,
-            "gain_mode": resolve_effective_gain_mode(preset_mode, preserve_balance=preserve),
+            "gain_mode": resolve_effective_gain_mode(preset_mode, gain_staging_mode=gs_mode),
+            "gain_staging_mode": gs_mode,
             "preserve_balance": preserve,
             "insert_track_trim": bool(flat.get("dawproject_insert_track_trim", True)),
             "trim_plugin": str(flat.get("dawproject_trim_plugin", "auto") or "auto"),
             "apply_trim_gain": bool(flat.get("dawproject_apply_trim_gain", True)),
-            "stage_bus_faders": bool(flat.get("dawproject_stage_bus_faders", True)),
+            "stage_bus_faders": (gs_mode != GAIN_STAGING_OFF) and bool(flat.get("dawproject_stage_bus_faders", True)),
             "pan_law_db": float(flat.get("dawproject_pan_law_db", -3.0)),
             "remove_unused_buses": bool(flat.get("dawproject_remove_unused_buses", True)),
             "fader_ceiling_db": float(dp.fader_ceiling_db) if dp is not None else 6.0,
@@ -322,14 +367,19 @@ class DawTransferController(QObject):
         shift = float(graph_dict.get("leaf_fader_shift_db") or 0.0) if can_shift else 0.0
         sum_txt = "0.0 dB" if abs(const_sum) < 0.05 else f"{const_sum:+.1f} dB"
         pre_lbl = "slot 1 trim" if (is_dp and not is_dp_clip) else "clip gain"
-        if not opts.get("preserve_balance", True) and opts["gain_mode"] == "none":
+        if opts.get("gain_staging_mode") == GAIN_STAGING_OFF:
             self.page.set_leaf_balance_summary(
-                f"Faders: Unity \u2014 {len(leaf_sums)} active tracks (0.0 dB faders)",
+                f"Gain Staging: Off \u2014 {len(leaf_sums)} active tracks (0.0 dB pre-insert & faders)",
+                shifted=False,
+            )
+        elif not opts.get("preserve_balance", True) and opts["gain_mode"] == "none":
+            self.page.set_leaf_balance_summary(
+                f"Gain Staging: Unity \u2014 {len(leaf_sums)} active tracks (0.0 dB faders)",
                 shifted=False,
             )
         elif not opts.get("preserve_balance", True) and opts["gain_mode"] in ("clip_gain_unity", "trim_unity"):
             self.page.set_leaf_balance_summary(
-                f"Faders: Unity \u2014 {len(leaf_sums)} active tracks (per-track {pre_lbl}, 0.0 dB faders)",
+                f"Gain Staging: Unity \u2014 {len(leaf_sums)} active tracks (per-track {pre_lbl}, 0.0 dB faders)",
                 shifted=False,
             )
         elif opts["gain_mode"] in ("clip_gain_unity", "trim_unity"):
@@ -390,11 +440,12 @@ class DawTransferController(QObject):
             bus_s = f"On (+{opts['fader_ceiling_db']:.1f} dB)"
         prune_s = "On" if opts["remove_unused_buses"] else "Off"
         strip_s = self.strip_ctrl.format_summary_fragment()
-        tail = f"  \u00b7  {strip_s}" if strip_s else ""
+        rep_s = self._repaired_wav_summary_fragment()
+        extras = "".join(f"  \u00b7  {frag}" for frag in (rep_s, strip_s) if frag)
         mode_s = self._format_gain_mode_summary(opts)
         summary = (
             f"DAWproject: Mode: {mode_s}  \u00b7  VST3 Trim: {trim_s}  \u00b7  "
-            f"Bus staging: {bus_s}  \u00b7  Prune orphan buses: {prune_s}{tail}"
+            f"Bus staging: {bus_s}  \u00b7  Prune orphan buses: {prune_s}{extras}"
         )
         self.page.ptx_summary_label.setText(summary)
         self.page.ptx_summary_label.setToolTip(summary)
@@ -409,8 +460,12 @@ class DawTransferController(QObject):
 
     def on_phase_entered(self) -> None:
         """Evaluate Phase 3 default UI state (such as Strip Silence waveform auto-expand)."""
-        if self._state.session is not None and self.signal_flow_ctrl.current_topology is None:
-            self.sync_protools_ui_mode()
+        if self._state.session is not None:
+            if self.signal_flow_ctrl.current_topology is None:
+                self.sync_protools_ui_mode()
+            elif self._state.session.transfer_manifest:
+                self.populate_folder_tree()
+                self._refresh_active_daw_summary_text()
         self.strip_ctrl.maybe_auto_expand_for_strip_silence()
 
     def sync_protools_ui_mode(self) -> None:
@@ -455,11 +510,12 @@ class DawTransferController(QObject):
         is_offline = _is_offline_ptx_processor(self._state.active_daw_processor)
         prefix = "Pro Tools (Offline .ptx)" if is_offline else "Pro Tools (Live PTSL + .ptx)"
         strip_s = self.strip_ctrl.format_summary_fragment()
-        tail = f"  \u00b7  {strip_s}" if strip_s else ""
+        rep_s = self._repaired_wav_summary_fragment()
+        extras = "".join(f"  \u00b7  {frag}" for frag in (rep_s, strip_s) if frag)
         mode_s = self._format_gain_mode_summary(opts)
         summary = (
             f"{prefix}: Gain: {mode_s}  \u00b7  Auto-route: {route_s}  \u00b7  "
-            f"Groups: {grp_s}{vca_s}  \u00b7  Bus staging: {bus_s}{tail}"
+            f"Groups: {grp_s}{vca_s}  \u00b7  Bus staging: {bus_s}{extras}"
         )
         self.page.ptx_summary_label.setText(summary)
         self.page.ptx_summary_label.setToolTip(summary)
@@ -875,26 +931,6 @@ class DawTransferController(QObject):
         if self._state.session:
             self._state.session.project_name = sanitized
 
-    @Slot(bool)
-    def _on_use_processed_toggled(self, checked: bool) -> None:
-        if self._state.session:
-            self._state.session.config["_use_processed"] = checked
-        self.update_use_processed_action()
-        self._refresh_active_daw_summary_text()
-        self.setup_table_refresh_requested.emit()
-        self.signal_flow_ctrl.mark_stale()
-        self.strip_ctrl.invalidate_audio_cache()
-
-    def update_use_processed_action(self) -> None:
-        cb = self.page.use_processed_cb
-        if not self._state.session:
-            cb.setEnabled(False)
-            cb.setText("Use Processed")
-            return
-        state = self._state.session.prepare_state
-        cb.setEnabled(state in ("ready", "stale"))
-        cb.setText("Use Processed (!)" if state == "stale" and cb.isChecked() else "Use Processed")
-
     # ── Transfer & validation ────────────────────────────────────────────
 
     def _validate_transfer_target(self, processor: Any, project_name: str) -> bool:
@@ -989,7 +1025,7 @@ class DawTransferController(QObject):
             "colors": deepcopy(self._state.config.get("colors", PT_DEFAULT_COLORS)),
         }
         config["_source_dir"] = self._state.source_dir
-        config["_use_processed"] = self.page.use_processed_cb.isChecked()
+        config.pop("_use_processed", None)
         config["_output_folder"] = self._state.config.get("app", {}).get(
             "phase2_output_folder", "sp_02_prepared"
         )
@@ -1290,23 +1326,28 @@ class DawTransferController(QObject):
     ) -> None:
         track_item = QTreeWidgetItem(parent_item)
         te = entry_map.get(fname)
+        out_fn = te.output_filename if te else fname
+        tc = track_map.get(out_fn)
+        repaired_tag = (
+            "  (repaired WAV)"
+            if (tc is not None and self._state.session is not None and is_repaired_transfer_track(self._state.session, tc))
+            else ""
+        )
         if te:
             default_stem = os.path.splitext(te.output_filename)[0]
             label = (
-                f"{te.daw_track_name}  \u2190 {te.output_filename}"
+                f"{te.daw_track_name}  \u2190 {te.output_filename}{repaired_tag}"
                 if te.daw_track_name != default_stem
-                else fname
+                else f"{fname}{repaired_tag}"
             )
             track_item.setText(0, label)
         else:
-            track_item.setText(0, fname)
+            track_item.setText(0, f"{fname}{repaired_tag}")
         track_item.setData(0, Qt.ItemDataRole.UserRole, fname)
         track_item.setData(0, Qt.ItemDataRole.UserRole + 1, "track")
         track_item.setFlags(
             (track_item.flags() | Qt.ItemFlag.ItemIsDragEnabled) & ~Qt.ItemFlag.ItemIsDropEnabled
         )
-        out_fn = te.output_filename if te else fname
-        tc = track_map.get(out_fn)
         if self.page.folder_tree.columnCount() >= 4:
             self._decorate_track_columns(track_item, folder, track=tc)
         if tc and tc.group:

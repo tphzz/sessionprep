@@ -32,6 +32,9 @@ from sessionpreplib.file_io import atomic_writer
 from sessionpreplib.detector import TrackDetector
 from sessionpreplib.detectors import default_detectors
 from sessionpreplib.models import (
+    GAIN_STAGING_PRESERVE_MIX,
+    GAIN_STAGING_UNITY,
+    VALID_GAIN_STAGING_MODES,
     CorrectedAnalysis,
     RmsMeasurementKey,
     DetectorResult,
@@ -54,7 +57,7 @@ from sessionpreplib.repairs import RepairRecipe
 # Version & migration table
 # ---------------------------------------------------------------------------
 
-CURRENT_VERSION: int = 9
+CURRENT_VERSION: int = 10
 
 
 def _migrate_v7_processor_result(pr: dict[str, Any], orig_override: str | None) -> None:
@@ -160,6 +163,13 @@ _MIGRATIONS: dict[int, Callable[[dict], dict]] = {
         **d,
         "preserve_incoming_balance": True,
         "version": 9,
+    },
+    9: lambda d: {
+        **d,
+        "gain_staging_mode": (
+            GAIN_STAGING_PRESERVE_MIX if bool(d.get("preserve_incoming_balance", True)) else GAIN_STAGING_UNITY
+        ),
+        "version": 10,
     },
 }
 
@@ -689,7 +699,14 @@ def _deser_transfer_entry(d: dict) -> TransferEntry:
 
 def serialize_session_state(data: dict) -> dict:
     """Serialise a raw session state dict to a JSON-safe dict."""
-    return {
+    gs_mode = data.get("gain_staging_mode")
+    if gs_mode not in VALID_GAIN_STAGING_MODES:
+        gs_mode = (
+            GAIN_STAGING_PRESERVE_MIX
+            if bool(data.get("preserve_incoming_balance", True))
+            else GAIN_STAGING_UNITY
+        )
+    payload = {
         "version": CURRENT_VERSION,
         "source_dir": data.get("source_dir", ""),
         "active_config_preset": data.get("active_config_preset", "Default"),
@@ -720,12 +737,15 @@ def serialize_session_state(data: dict) -> dict:
             _ser_transfer_entry(e)
             for e in data.get("base_transfer_manifest", [])
         ],
-        "use_processed": data.get("use_processed", False),
         "recursive_scan": data.get("recursive_scan", False),
-        "preserve_incoming_balance": bool(data.get("preserve_incoming_balance", True)),
+        "preserve_incoming_balance": gs_mode == GAIN_STAGING_PRESERVE_MIX,
+        "gain_staging_mode": gs_mode,
         "project_name": data.get("project_name", ""),
         "active_daw_processor_id": data.get("active_daw_processor_id"),
     }
+    if "use_processed" in data and data["use_processed"] is not None:
+        payload["use_processed"] = bool(data["use_processed"])
+    return payload
 
 def _validate_daw_state(states: dict) -> None:
     """Check the folder data consumed by the bundled adapters and their tree."""
@@ -799,13 +819,11 @@ def _validate_editable_fields(raw: dict) -> None:
     _validate_daw_state(raw.get("daw_state", {}))
 
 
-def deserialize_session_state(raw: dict) -> dict:
-    """Deserialize a JSON-safe dict back into a session state dict."""
-    raw = _migrate(raw)
+def _validate_session_top_fields(raw: dict) -> None:
     for key, kind in (
         ("source_dir", str), ("project_name", str), ("active_config_preset", str),
         ("use_processed", bool), ("topology_applied", bool), ("recursive_scan", bool),
-        ("preserve_incoming_balance", bool),
+        ("preserve_incoming_balance", bool), ("gain_staging_mode", str),
         ("session_groups", list), ("tracks", dict), ("output_tracks", dict), ("daw_state", dict),
         ("prepare_errors", list), ("output_gain_adjustments", dict), ("prepare_state", str),
     ):
@@ -833,6 +851,12 @@ def deserialize_session_state(raw: dict) -> dict:
             if errors:
                 raise ValueError(f"Invalid session configuration: {errors[0].key}: {errors[0].message}")
 
+
+def deserialize_session_state(raw: dict) -> dict:
+    """Deserialize a JSON-safe dict back into a session state dict."""
+    raw = _migrate(raw)
+    _validate_session_top_fields(raw)
+
     source_dir = raw.get("source_dir", "")
     track_dir = (raw.get("topology_dir") or source_dir) if raw.get("topology_applied") else source_dir
     tracks = [
@@ -851,7 +875,17 @@ def deserialize_session_state(raw: dict) -> dict:
         for e in raw.get("transfer_manifest", [])
     ]
 
-    return {
+    gs_mode = raw.get("gain_staging_mode")
+    if gs_mode is None:
+        gs_mode = (
+            GAIN_STAGING_PRESERVE_MIX
+            if bool(raw.get("preserve_incoming_balance", True))
+            else GAIN_STAGING_UNITY
+        )
+    if gs_mode not in VALID_GAIN_STAGING_MODES:
+        raise ValueError(f"Invalid session field 'gain_staging_mode': {gs_mode!r}.")
+
+    result = {
         "source_dir": source_dir,
         "active_config_preset": raw.get("active_config_preset", "Default"),
         "session_config": raw.get("session_config"),
@@ -872,13 +906,16 @@ def deserialize_session_state(raw: dict) -> dict:
             _deser_transfer_entry(e)
             for e in raw.get("base_transfer_manifest", [])
         ],
-        "use_processed": raw.get("use_processed", False),
         "recursive_scan": raw.get("recursive_scan", False),
-        "preserve_incoming_balance": raw.get("preserve_incoming_balance", True),
+        "preserve_incoming_balance": gs_mode == GAIN_STAGING_PRESERVE_MIX,
+        "gain_staging_mode": gs_mode,
         "project_name": raw.get("project_name", ""),
         "active_daw_processor_id": raw.get("active_daw_processor_id"),
         "migrated_from_v7": bool(raw.get("_migrated_from_v7", False)),
     }
+    if "use_processed" in raw:
+        result["use_processed"] = bool(raw["use_processed"])
+    return result
 
 def save_session(path: str, data: dict) -> None:
     """Serialise *data* to a ``.spsession`` JSON file at *path*.

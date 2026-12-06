@@ -6,7 +6,6 @@ from PySide6.QtCore import QEvent, QSize, Qt, QTimer
 from PySide6.QtGui import QAction, QKeyEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
-    QCheckBox,
     QComboBox,
     QHBoxLayout,
     QHeaderView,
@@ -27,7 +26,7 @@ from PySide6.QtWidgets import (
 
 from ..change_marker import install_tab_marker, use_marker_tab_bar
 from ..controls import FormActionButton, bind_primary_action, content_splitter
-from ..theme import COLORS, CONTENT_INSET, tune_toolbar_checkbox
+from ..theme import COLORS, CONTENT_INSET
 from ..tracks.table_widgets import (
     _SETUP_RIGHT_PLACEHOLDER,
     _FolderDropTree,
@@ -177,12 +176,6 @@ class DawSetupPage(QWidget):
         self.reset_manifest_action.setEnabled(False)
 
         toolbar.addSeparator()
-
-        self.use_processed_cb = QCheckBox("Use Processed")
-        tune_toolbar_checkbox(self.use_processed_cb)
-        self.use_processed_cb.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
-        self.use_processed_cb.setEnabled(False)
-        toolbar.addWidget(self.use_processed_cb)
         toolbar.addAction(self.reset_manifest_action)
 
         spacer = QWidget()

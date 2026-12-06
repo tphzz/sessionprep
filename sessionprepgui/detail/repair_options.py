@@ -1,13 +1,14 @@
 """Resolve the repair controls and links for one track from stored evidence."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from sessionpreplib.repair_verification import (
     CheckOutcome, detector_check, local_band_regions, source_low_band,
 )
 
 REPAIR_NAMES = {"dc_remove": "DC removal", "low_cut": "Subsonic filter", "ultrasonic": "Ultrasonic filter"}
+REPAIR_SHORT_LABELS = {"dc_remove": "DC", "low_cut": "Sub", "ultrasonic": "Ultra"}
 DETECTOR_REPAIRS = {"dc_offset": "dc_remove", "subsonic": "low_cut", "subsonic-local": "low_cut",
                     "ultrasonic": "ultrasonic"}
 
@@ -19,6 +20,7 @@ class RepairOptions:
     errors: list[str]
     gain_adjustment: dict | None
     has_stale_output: bool = False
+    recommended: set[str] = field(default_factory=set)
 
     @property
     def available(self):
@@ -37,12 +39,10 @@ def track_repair_options(track, session=None):
     config = session.config if session else {}
     recipe = track.repair_recipe
     applied = recipe.applied_ids()
-    rows = set(applied)
-    overrides = track.repair_overrides
-    rows.update(REPAIR_NAMES.keys() & overrides.keys())
-    if "low_cut_hz" in overrides:
-        rows.add("low_cut")
+    # All corrective processors are always configurable per track from the File pane.
+    rows = set(REPAIR_NAMES.keys())
     targets = {}
+    recommended: set[str] = set()
 
     def add_finding(finding, repair, resolved):
         if resolved and repair not in applied:
@@ -51,6 +51,7 @@ def track_repair_options(track, session=None):
                 targets[finding] = applied[0]
         else:
             targets[finding] = repair
+            recommended.add(repair)
 
     suggested = track.repair_measurements.get("suggested", {})
     pending = bool(track._cache.get("repair_verification_pending"))
@@ -88,4 +89,4 @@ def track_repair_options(track, session=None):
     failure = track._cache.get("repair_error")
     if failure and failure not in errors:
         errors.append(failure)
-    return RepairOptions(rows, targets, errors, adjustment, stale)
+    return RepairOptions(rows, targets, errors, adjustment, stale, recommended=recommended)

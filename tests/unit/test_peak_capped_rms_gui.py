@@ -42,7 +42,7 @@ def test_phase2_mode_column_header_and_locale(qapp):
     spin = TableCellDoubleSpinBox()
     bus_spin = BusFaderSpinBox()
     try:
-        assert page.track_table.horizontalHeaderItem(3).text() == "Mode"
+        assert page.track_table.horizontalHeaderItem(3).text() == "Gain Mode"
         assert spin.locale().decimalPoint() == QLocale.c().decimalPoint() == "."
         assert bus_spin.locale().decimalPoint() == "."
     finally:

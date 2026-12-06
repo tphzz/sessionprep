@@ -7,6 +7,12 @@ from PySide6.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
+from sessionpreplib.models import (
+    GAIN_STAGING_OFF,
+    GAIN_STAGING_PRESERVE_MIX,
+    GAIN_STAGING_UNITY,
+)
+
 from .theme import COLORS, CONTENT_INSET
 
 
@@ -228,10 +234,36 @@ class _SegmentedFocusRing(QWidget):
             painter.drawRoundedRect(self.rect().adjusted(1, 1, -1, -1), 2, 2)
 
 
-class FaderBalanceSelector(QFrame):
-    """Two-way session fader balance selector (Preserve Mix vs Unity 0.0 dB)."""
+class GainStagingSelector(QFrame):
+    """Three-way session gain staging selector (Preserve Mix | Unity | Off)."""
 
+    mode_changed = Signal(str)
     preserve_balance_changed = Signal(bool)
+
+    _MODES: tuple[tuple[str, str, int, str], ...] = (
+        (
+            GAIN_STAGING_PRESERVE_MIX,
+            "Preserve Mix",
+            92,
+            "Apply Peak-Capped RMS pre-insert gain (Clip Gain / Slot 1 Trim) and inverse "
+            "track & bus faders to preserve the incoming rough-mix balance.",
+        ),
+        (
+            GAIN_STAGING_UNITY,
+            "Unity",
+            64,
+            "Apply Peak-Capped RMS pre-insert gain (and linked groups) only, leaving "
+            "track & bus faders at 0.0 dB unity. Best for raw or unmixed multitracks.",
+        ),
+        (
+            GAIN_STAGING_OFF,
+            "Off",
+            52,
+            "Bypass Peak-Capped RMS gain staging session-wide: leave Clip Gain / Slot 1 "
+            "Trim and all track & bus faders at 0.0 dB. Phase 2 corrective Processing "
+            "repairs remain available.",
+        ),
+    )
 
     _STYLE = """
         QFrame#faderBalanceSelector { border: 1px solid #555; border-radius: 3px; background: #555; }
@@ -244,7 +276,7 @@ class FaderBalanceSelector(QFrame):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("faderBalanceSelector")
-        self.setAccessibleName("Fader balance mode")
+        self.setAccessibleName("Gain staging mode")
         self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.setStyleSheet(self._STYLE)
         row = QHBoxLayout(self)
@@ -252,27 +284,15 @@ class FaderBalanceSelector(QFrame):
         row.setSpacing(1)
         self._group = QButtonGroup(self)
         self.buttons: list[QToolButton] = []
-        specs = (
-            (
-                "Preserve Mix",
-                "Preserve incoming rough-mix balance using inverse fader offsets and "
-                "balance-preserving bus staging.",
-            ),
-            (
-                "Unity",
-                "Ignore incoming mix balance: apply technical Peak-Capped RMS pre-insert gain "
-                "(and linked groups) only, and leave track & bus faders at 0.0 dB unity. "
-                "Best for raw pre-fader or unmixed multitracks.",
-            ),
-        )
-        for index, (label, tip) in enumerate(specs):
+        self._mode_index = {spec[0]: idx for idx, spec in enumerate(self._MODES)}
+        for index, (_mode_id, label, min_w, tip) in enumerate(self._MODES):
             btn = QToolButton(self)
             btn.setObjectName("faderBalanceSegment")
             btn.setText(label)
             btn.setToolTip(tip)
             btn.setCheckable(True)
-            btn.setMinimumSize(88, 24)
-            btn.setAccessibleName(f"Faders: {label}")
+            btn.setMinimumSize(min_w, 24)
+            btn.setAccessibleName(f"Gain Staging: {label}")
             btn.installEventFilter(self)
             self._group.addButton(btn, index)
             self.buttons.append(btn)
@@ -281,15 +301,16 @@ class FaderBalanceSelector(QFrame):
         self._ring = _SegmentedFocusRing(self)
         self._ring.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self._ring.hide()
-        self.set_preserve_balance(True)
+        self.set_mode(GAIN_STAGING_PRESERVE_MIX)
 
     def _on_id_clicked(self, index: int) -> None:
-        preserve = index == 0
-        self._sync_focus_policies(preserve)
-        self.preserve_balance_changed.emit(preserve)
+        mode = self._MODES[index][0]
+        self._sync_focus_policies(index)
+        self.mode_changed.emit(mode)
+        self.preserve_balance_changed.emit(mode == GAIN_STAGING_PRESERVE_MIX)
 
-    def _sync_focus_policies(self, preserve: bool) -> None:
-        active = self.buttons[0 if preserve else 1]
+    def _sync_focus_policies(self, active_index: int) -> None:
+        active = self.buttons[active_index]
         self.setFocusProxy(active)
         for part in self.buttons:
             part.setFocusPolicy(
@@ -300,15 +321,22 @@ class FaderBalanceSelector(QFrame):
         super().resizeEvent(event)
         self._ring.setGeometry(self.rect())
 
-    def preserve_balance(self) -> bool:
-        return bool(self.buttons[0].isChecked())
+    def mode(self) -> str:
+        idx = self._group.checkedId()
+        return self._MODES[idx][0] if 0 <= idx < len(self._MODES) else GAIN_STAGING_PRESERVE_MIX
 
-    def set_preserve_balance(self, preserve: bool) -> None:
-        idx = 0 if preserve else 1
+    def set_mode(self, mode: str) -> None:
+        idx = self._mode_index.get(mode, 0)
         self._group.blockSignals(True)
         self.buttons[idx].setChecked(True)
         self._group.blockSignals(False)
-        self._sync_focus_policies(preserve)
+        self._sync_focus_policies(idx)
+
+    def preserve_balance(self) -> bool:
+        return self.mode() == GAIN_STAGING_PRESERVE_MIX
+
+    def set_preserve_balance(self, preserve: bool) -> None:
+        self.set_mode(GAIN_STAGING_PRESERVE_MIX if preserve else GAIN_STAGING_UNITY)
 
     def eventFilter(self, watched, event) -> bool:
         kind = event.type()
@@ -331,8 +359,19 @@ class FaderBalanceSelector(QFrame):
                 event.accept()
                 return True
             return False
-        if kind == QEvent.Type.KeyPress and event.key() in (Qt.Key.Key_Left, Qt.Key.Key_Right):
-            target = self.buttons[0 if event.key() == Qt.Key.Key_Left else 1]
+        if kind == QEvent.Type.KeyPress and event.key() in (
+            Qt.Key.Key_Left, Qt.Key.Key_Right, Qt.Key.Key_Home, Qt.Key.Key_End,
+        ):
+            cur = max(0, self._group.checkedId())
+            if event.key() == Qt.Key.Key_Home:
+                nxt = 0
+            elif event.key() == Qt.Key.Key_End:
+                nxt = len(self.buttons) - 1
+            elif event.key() == Qt.Key.Key_Left:
+                nxt = max(0, cur - 1)
+            else:
+                nxt = min(len(self.buttons) - 1, cur + 1)
+            target = self.buttons[nxt]
             if target.isEnabled():
                 target.setFocus(Qt.FocusReason.ShortcutFocusReason)
                 target.click()
@@ -344,3 +383,6 @@ class FaderBalanceSelector(QFrame):
                 watched.click()
             return True
         return super().eventFilter(watched, event)
+
+
+FaderBalanceSelector = GainStagingSelector

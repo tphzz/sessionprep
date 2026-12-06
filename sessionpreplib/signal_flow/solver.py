@@ -953,8 +953,8 @@ def build_signal_flow(
     nodes, leaf_shift_db, passes = _solve_with_convergence(ctx)
     blocked = {name: n.slot_a_blocked_error for name, n in nodes.items() if n.slot_a_blocked_error}
     val_rep = validate_signal_flow_balance(
-        mixer, nodes, edges, attenuate_only=attenuate_only, passes=passes,
-        leaf_fader_shift_db=leaf_shift_db, parallel_inf_db=host_limits.parallel_inf_db,
+        mixer, nodes, edges, attenuate_only=attenuate_only, stage_bus_faders=stage_bus_faders,
+        passes=passes, leaf_fader_shift_db=leaf_shift_db, parallel_inf_db=host_limits.parallel_inf_db,
     )
     return SignalFlowGraph(
         session_sr, target_peak_db, target_rms_db, eff_pan_law, dbfs_conv,

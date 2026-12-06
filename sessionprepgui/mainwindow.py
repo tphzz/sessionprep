@@ -607,8 +607,8 @@ class SessionPrepWindow(QMainWindow):
         self._topology_ctrl.topology_edited.connect(self._analysis_ctrl.mark_prepare_stale)
         self._topology_ctrl.layout_applied.connect(lambda _out_dir: self._analysis_ctrl.analyze())
         self._topology_ctrl.peak_prioritize_requested.connect(self._persistence_ctrl.prioritize_peak)
-        self._topology_ctrl.preserve_balance_toggled.connect(
-            self._analysis_ctrl.set_preserve_incoming_balance
+        self._topology_ctrl.gain_staging_mode_changed.connect(
+            self._analysis_ctrl.set_gain_staging_mode
         )
 
         p2 = self._phase2_page
@@ -658,6 +658,9 @@ class SessionPrepWindow(QMainWindow):
         self._table_ctrl.track_repairs_requested.connect(
             lambda track: self._detail_ctrl.open_track_repairs(track)
         )
+        self._table_ctrl.track_repairs_toggled.connect(
+            self._analysis_ctrl.set_tracks_repair_choice
+        )
         self._table_ctrl.linked_group_levels_requested.connect(self._groups_ctrl.apply_linked_group_levels)
         self._table_ctrl.setup_column_modes_requested.connect(self._daw_ctrl.page.apply_table_column_modes)
         self._table_ctrl.setup_splitter_fit_requested.connect(self._daw_ctrl.page.schedule_splitter_fit)
@@ -693,16 +696,15 @@ class SessionPrepWindow(QMainWindow):
         self._config_ctrl.file_report_refresh_requested.connect(self._detail_ctrl.refresh_file_report)
         self._config_ctrl.waveform_issues_refresh_requested.connect(self._detail_ctrl.refresh_waveform_issues)
         self._config_ctrl.waveform_colormap_changed.connect(self._phase2_page.wf_panel.waveform.set_colormap)
-        self._config_ctrl.balance_toggle_requested.connect(
-            self._analysis_ctrl.set_preserve_incoming_balance
+        self._config_ctrl.gain_staging_mode_requested.connect(
+            self._analysis_ctrl.set_gain_staging_mode
         )
-
         self._detail_ctrl.repair_plan_requested.connect(
             lambda tracks, reval: self._analysis_ctrl.queue_repair_plan(tracks, revalidate_source=reval)
         )
         self._detail_ctrl.peak_prioritize_requested.connect(self._persistence_ctrl.prioritize_peak)
-        self._detail_ctrl.balance_toggle_requested.connect(
-            self._analysis_ctrl.set_preserve_incoming_balance
+        self._detail_ctrl.gain_staging_mode_requested.connect(
+            self._analysis_ctrl.set_gain_staging_mode
         )
         self._repair_preview.revalidate_repair_requested.connect(
             lambda track: self._analysis_ctrl.queue_repair_plan([track], revalidate_source=True)
@@ -717,8 +719,8 @@ class SessionPrepWindow(QMainWindow):
         self._daw_ctrl.session_config_overrides_changed.connect(
             lambda: self._config_ctrl.load_session_widgets(self._state.effective_session_config())
         )
-        self._analysis_ctrl.balance_mode_changed.connect(
-            lambda _preserve: self._daw_ctrl.on_balance_mode_changed()
+        self._analysis_ctrl.gain_staging_mode_changed.connect(
+            lambda _mode: self._daw_ctrl.on_balance_mode_changed()
         )
         self._daw_ctrl.page.wf_toggle.toggled.connect(
             lambda expanded: (
@@ -753,12 +755,11 @@ class SessionPrepWindow(QMainWindow):
 
         self._analysis_ctrl.save_enabled_changed.connect(self._save_session_action.setEnabled)
         self._analysis_ctrl.peak_build_requested.connect(self._persistence_ctrl.on_peak_build_requested)
-        self._analysis_ctrl.prepare_state_changed.connect(self._daw_ctrl.update_lifecycle_buttons)
-        self._analysis_ctrl.prepare_state_changed.connect(self._daw_ctrl.update_use_processed_action)
+        self._analysis_ctrl.prepare_state_changed.connect(self._daw_ctrl.on_prepare_state_changed)
         self._analysis_ctrl.phase1_completed.connect(lambda _s: self._daw_ctrl.sync_protools_ui_mode())
         self._analysis_ctrl.analysis_completed.connect(self._on_analysis_completed_for_daw)
         self._analysis_ctrl.prepare_completed.connect(lambda _s: self._table_ctrl.populate_setup_table())
-        self._analysis_ctrl.prepare_completed.connect(lambda _s: self._daw_ctrl.mark_signal_flow_stale())
+        self._analysis_ctrl.prepare_completed.connect(lambda _s: self._daw_ctrl.on_prepare_completed())
 
     @Slot(object, object)
     def _on_analysis_completed_for_daw(self, _session: Any, _summary: Any) -> None:
