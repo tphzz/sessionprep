@@ -794,22 +794,50 @@ def test_signal_flow_tab_chrome_truthful_fader_fallback(qapp) -> None:
     win = SessionPrepWindow()
     try:
         win.state.preserve_incoming_balance = False
-        sf_ctrl = win.daw_controller.signal_flow_ctrl
-        # When bus faders are all 0.0 dB, show · 0 dB faders
-        sf_ctrl._update_tab_chrome(
-            {"recommended_bus_faders": {"Drums": 0.0}, "recommended_slot_a_trims": {"Drums": -4.0}},
-            {},
+        panel = win.daw_controller.page.signal_flow_panel
+        # When bus faders are all 0.0 dB, status pill truthfully reports Unity 0 dB
+        panel.show_graph(
+            {
+                "recommended_bus_faders": {"Drums": 0.0},
+                "recommended_slot_a_trims": {"Drums": -4.0},
+                "balance_validation": {"status": "verified", "summary": "Unity-fader staging active (1 busses staged)"},
+                "nodes": {
+                    "Drums": {
+                        "track_name": "Drums", "track_type": "Aux", "classification": "Transient",
+                        "staged": True, "recommended_fader_db": 0.0, "auto_fader_db": 0.0,
+                        "slot_a_trim_plugin": "TrackControl", "recommended_trim_db": -4.0,
+                        "staging_strategy": "trim_only", "net_gain_delta_db": -4.0,
+                    },
+                },
+            },
             staging_enabled=True,
         )
-        assert "0 dB faders" in win.daw_controller.page.right_tabs.tabText(1)
+        assert "Unity 0 dB" in panel.status_pill.text()
+        assert "Slot A Trim \u00b7 0 dB Faders" in panel.table.item(0, 0).text()
 
-        # When a bus falls back to non-zero fader attenuation, do NOT falsely claim 0 dB faders
-        sf_ctrl._update_tab_chrome(
-            {"recommended_bus_faders": {"Drums": -6.0}, "recommended_slot_a_trims": {}},
-            {},
+        # When a bus falls back to non-zero fader attenuation, do NOT falsely claim Unity 0 dB
+        panel.show_graph(
+            {
+                "recommended_bus_faders": {"Drums": -6.0},
+                "recommended_slot_a_trims": {},
+                "balance_validation": {"status": "verified", "summary": "Unity-fader staging active (1 busses staged)"},
+                "nodes": {
+                    "Drums": {
+                        "track_name": "Drums", "track_type": "Aux", "classification": "Transient",
+                        "staged": True, "recommended_fader_db": -6.0, "auto_fader_db": -6.0,
+                        "staging_strategy": "fader_only", "net_gain_delta_db": -6.0,
+                    },
+                },
+            },
             staging_enabled=True,
         )
-        assert "0 dB faders" not in win.daw_controller.page.right_tabs.tabText(1)
+        assert "Unity 0 dB" not in panel.status_pill.text()
+        assert "Balance verified" not in panel.status_pill.text()
+        assert "Bus staging" in panel.status_pill.text()
+        assert "Inverse Fader" not in panel.table.item(0, 0).text()
+        drums_row = panel._row_by_node["Drums"]
+        assert panel.table.item(drums_row, 7).text() == "-6.0"
+        assert win.daw_controller.page.right_tabs.tabText(1) == "Signal Flow"
     finally:
         dispose_window(win)
 

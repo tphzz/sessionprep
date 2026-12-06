@@ -151,7 +151,7 @@ class _RepairRow(QFrame):
             f"QToolButton:checked {{color:{COLORS['text']};}}"
             f"QToolButton:disabled {{color:{COLORS['metadata']};}}"
             f"QToolButton:hover {{background:{COLORS['accent']};}}"
-            f"QToolButton:focus {{border-color:{COLORS['information']};}}")
+            f'QToolButton[keyboardFocus="true"]:focus {{border-color:{COLORS["information"]};}}')
         self.details = QWidget()
         self.fields = QVBoxLayout(self.details)
         self.fields.setSpacing(10)

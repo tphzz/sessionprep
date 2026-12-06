@@ -2,17 +2,22 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+import html
 import math
 from typing import Any
 
-from PySide6.QtCore import QEvent, QLocale, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QKeyEvent, QKeySequence, QPalette, QShortcut
+from PySide6.QtCore import QEvent, QLocale, QPoint, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QHideEvent, QKeyEvent, QKeySequence, QPalette, QResizeEvent, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QCheckBox,
     QDialog,
     QDialogButtonBox,
     QDoubleSpinBox,
+    QFrame,
+    QGridLayout,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -24,6 +29,7 @@ from PySide6.QtWidgets import (
     QStyledItemDelegate,
     QTableWidget,
     QTableWidgetItem,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -58,15 +64,124 @@ _TIER_BG = "#202226"
 _MASTER_BG = "#222a30"
 _BLOCKED_ROW_BG = "#2e1a1a"
 
-_FOCUS_BTN_QSS = f"QPushButton:focus {{ border: 2px solid {COLORS['information']}; }}"
+_FOCUS_BTN_QSS = f'QPushButton[keyboardFocus="true"]:focus {{ border: 2px solid {COLORS["information"]}; }}'
 _FLAT_LINK_QSS = (
     f"QPushButton {{ border: 2px solid transparent; background: transparent; "
     f"color: {COLORS['information']}; font-weight: bold; padding: 0px 2px; border-radius: 2px; }}"
     f"QPushButton:hover {{ text-decoration: underline; }}"
-    f"QPushButton:focus {{ border: 2px solid {COLORS['information']}; }}"
+    f'QPushButton[keyboardFocus="true"]:focus {{ border: 2px solid {COLORS["information"]}; }}'
     f"QPushButton:disabled {{ color: {COLORS['dim']}; }}"
 )
 _TRIM_SHORT_TAG = {"TrackControl": "TC", "Protility": "Pr", "Trim": "Tr"}
+_PILL_WRAP_WIDTH = 640
+_PILL_UNWRAP_WIDTH = 664
+_CB_WRAP_WIDTH = 440
+_CB_UNWRAP_WIDTH = 464
+_PILL_POPOVER_MAX_W = 360
+
+
+class _ControlsBarWidget(QWidget):
+    """Responsive controls bar whose minimum width matches the compact primary row (<= 360 px)."""
+
+    def __init__(self, primary_row_widgets: Callable[[], tuple[QWidget, ...]], parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._primary_widgets = primary_row_widgets
+
+    def minimumSizeHint(self) -> QSize:
+        hint = super().minimumSizeHint()
+        widgets = self._primary_widgets()
+        if not widgets:
+            return hint
+        min_w = sum(w.minimumSizeHint().width() for w in widgets) + 6 * max(0, len(widgets) - 1) + 14
+        return QSize(min(hint.width(), min_w, 340), hint.height())
+
+
+class _PathBarWidget(QWidget):
+    """On-demand contextual Path trace bar with explicit dismiss button."""
+
+    def __init__(self, on_dismiss: Callable[[], None], parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("sfPathBar")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setStyleSheet(
+            f"QWidget#sfPathBar {{ background-color: #1c2430; border: 1px solid {_INFO_BORDER}; "
+            f"border-left: 3px solid {COLORS['information']}; border-radius: 2px; }}"
+        )
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(8, 4, 4, 4)
+        lay.setSpacing(6)
+        self._label = QLabel("")
+        self._label.setWordWrap(True)
+        self._label.setStyleSheet(f"border: none; background: transparent; color: {COLORS['text']};")
+        lay.addWidget(self._label, 1)
+        self.dismiss_btn = QToolButton()
+        self.dismiss_btn.setText("\u00d7")
+        self.dismiss_btn.setFixedSize(24, 24)
+        self.dismiss_btn.setToolTip("Hide path trace")
+        self.dismiss_btn.setAccessibleName("Hide path trace")
+        self.dismiss_btn.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.dismiss_btn.setStyleSheet(
+            f"QToolButton {{ border: 1px solid transparent; background: transparent; "
+            f"color: #88a8cc; font-weight: bold; border-radius: 2px; }}"
+            f"QToolButton:hover {{ background-color: #27374b; color: #ffffff; }}"
+            f'QToolButton[keyboardFocus="true"]:focus {{ border: 2px solid {COLORS["information"]}; }}'
+        )
+        self.dismiss_btn.clicked.connect(on_dismiss)
+        lay.addWidget(self.dismiss_btn)
+        self.hide()
+
+    def text(self) -> str:
+        return self._label.text()
+
+    def setText(self, text: str) -> None:
+        self._label.setText(text)
+
+
+def _pill_qss(bg: str, border: str, fg: str) -> str:
+    return (
+        f"QPushButton {{ background-color: {bg}; border: 1px solid {border}; color: {fg}; "
+        f"border-radius: 12px; padding: 2px 10px; min-height: 20px; font-weight: 600; }}"
+        f"QPushButton:hover:enabled {{ border-color: {COLORS['information']}; }}"
+        f'QPushButton[keyboardFocus="true"]:focus {{ border: 2px solid {COLORS["information"]}; padding: 1px 9px; }}'
+        f"QPushButton:disabled {{ background-color: #252525; border-color: #444444; color: {COLORS['metadata']}; }}"
+    )
+
+
+class _StatusPillPopover(QFrame):
+    """Keyboard-accessible, screen-clamped <= 360 px detail popover for the Signal Flow status pill."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoMouseReplay, True)
+        self.setObjectName("sfStatusPopover")
+        self.setMaximumWidth(_PILL_POPOVER_MAX_W)
+        self.setStyleSheet(
+            f"QFrame#sfStatusPopover {{ background-color: #2b2b2b; border: 1px solid {COLORS['border']}; "
+            f"border-radius: 3px; }}"
+        )
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(12, 10, 12, 10)
+        lay.setSpacing(0)
+        self._body = QLabel("")
+        self._body.setWordWrap(True)
+        self._body.setTextFormat(Qt.TextFormat.RichText)
+        self._body.setMaximumWidth(_PILL_POPOVER_MAX_W - 24)
+        self._body.setStyleSheet(f"border: none; background: transparent; color: {COLORS['text']};")
+        lay.addWidget(self._body)
+
+    def show_below(self, anchor: QWidget, html_body: str, *, align_left: bool = False) -> None:
+        self._body.setText(html_body)
+        self.adjustSize()
+        dx = 0 if align_left else (anchor.width() - self.width())
+        pos = anchor.mapToGlobal(QPoint(dx, anchor.height() + 4))
+        screen = anchor.screen() or QApplication.screenAt(pos) or QApplication.primaryScreen()
+        if screen is not None:
+            avail = screen.availableGeometry()
+            x = max(avail.left(), min(pos.x(), avail.right() - self.width() + 1))
+            y = max(avail.top(), min(pos.y(), avail.bottom() - self.height() + 1))
+            pos = QPoint(x, y)
+        self.move(pos)
+        self.show()
 
 
 def _safe_float(val: Any, default: float = 0.0) -> float:
@@ -162,11 +277,11 @@ class _ViewModeToggle(QWidget):
             "QPushButton { padding: 1px 10px; border: 1px solid #444444; background-color: #2c2c2c; color: #cccccc; }"
             "QPushButton:hover { background-color: #3a3a3a; color: #ffffff; }"
             "QPushButton:checked { background-color: #2a6db5; border-color: #2a6db5; color: #ffffff; font-weight: bold; }"
-            f"QPushButton:focus {{ padding: 0px 9px; border: 2px solid {COLORS['information']}; }}"
+            f'QPushButton[keyboardFocus="true"]:focus {{ padding: 0px 9px; border: 2px solid {COLORS["information"]}; }}'
         )
         self.table_btn.setStyleSheet(
             base + "QPushButton { border-right: none; border-top-left-radius: 3px; border-bottom-left-radius: 3px; }"
-            f"QPushButton:focus {{ border-right: 2px solid {COLORS['information']}; }}"
+            f'QPushButton[keyboardFocus="true"]:focus {{ border-right: 2px solid {COLORS["information"]}; }}'
         )
         self.graph_btn.setStyleSheet(
             base + "QPushButton { border-top-right-radius: 3px; border-bottom-right-radius: 3px; }"
@@ -282,44 +397,98 @@ def _tier_heading(
     tier: int,
     *,
     has_trims: bool,
+    ignore_balance: bool = False,
+    all_faders_unity: bool = False,
     daw_mode: str = "protools",
     fader_ceiling_db: float = 12.0,
 ) -> str:
-    if daw_mode == "dawproject":
-        if tier == 1:
-            return (
-                "TIER 1 \u00b7 ROUTING FOLDERS (PURE SUMMING \u00b7 UNITY 0.0 dB)"
-                if has_trims
-                else "TIER 1 \u00b7 ROUTING FOLDERS (ELIGIBLE FOR BUS STAGING)"
-            )
-        if tier == 2:
-            return (
-                f"TIER 2 \u00b7 SUBMIX BUSES (SLOT 1 VST3 TRIM + INVERSE FADER \u2264 +{fader_ceiling_db:.1f} dB = 0.0 dB NET)"
-                if has_trims
-                else f"TIER 2 \u00b7 SUBMIX BUSES (FADER STAGING \u2264 +{fader_ceiling_db:.1f} dB CEILING)"
-            )
-        return (
-            "TIER 3 \u00b7 MIX BUS & MASTER (TERMINAL HEADROOM TRIM \u00b7 POST-TERMINAL EXEMPT)"
-            if has_trims
-            else "TIER 3 \u00b7 MIX BUS & MASTER (MASTER ANNOTATED ONLY)"
-        )
     if tier == 1:
+        return "TIER 1 \u00b7 ROUTING FOLDERS"
+    if tier == 3:
+        return "TIER 3 \u00b7 MIX BUS & MASTER"
+    if daw_mode == "dawproject":
+        if not has_trims:
+            return "TIER 2 \u00b7 SUBMIX BUSES"
+        if ignore_balance:
+            return (
+                "TIER 2 \u00b7 SUBMIX BUSES \u00b7 Slot 1 Trim \u00b7 0 dB Faders"
+                if all_faders_unity
+                else "TIER 2 \u00b7 SUBMIX BUSES \u00b7 Slot 1 Trim \u00b7 Fader Staging"
+            )
+        return f"TIER 2 \u00b7 SUBMIX BUSES \u00b7 Slot 1 Trim + Inverse Fader (\u2264 +{fader_ceiling_db:.1f} dB)"
+    if not has_trims:
+        return "TIER 2 \u00b7 SUBGROUP & STEM AUXES"
+    if ignore_balance:
         return (
-            "TIER 1 \u00b7 ROUTING FOLDERS (PASS-THROUGH \u00b7 STAGED DOWNSTREAM)"
-            if has_trims
-            else "TIER 1 \u00b7 ROUTING FOLDERS (ELIGIBLE FOR BUS STAGING)"
+            "TIER 2 \u00b7 SUBGROUP & STEM AUXES \u00b7 Slot A Trim \u00b7 0 dB Faders"
+            if all_faders_unity
+            else "TIER 2 \u00b7 SUBGROUP & STEM AUXES \u00b7 Slot A Trim \u00b7 Fader Staging"
         )
-    if tier == 2:
-        return (
-            "TIER 2 \u00b7 SUBGROUP & STEM AUXES (SLOT A TRIM + INVERSE FADER \u00b7 NET \u0394 = 0.0 dB)"
-            if has_trims
-            else "TIER 2 \u00b7 INSERT & SUBGROUP / STEM AUXES (SINGLE-INPUT FIXED, MULTI-INPUT ELIGIBLE)"
-        )
-    return (
-        "TIER 3 \u00b7 MIX BUS CHAIN & MASTER (TERMINAL TRIM ONLY \u00b7 MASTER ANNOTATED)"
-        if has_trims
-        else "TIER 3 \u00b7 MIX BUS CHAIN & MASTER (MASTER ANNOTATED ONLY)"
-    )
+    return "TIER 2 \u00b7 SUBGROUP & STEM AUXES \u00b7 Slot A Trim + Inverse Fader"
+
+
+def _staging_balance_modes(graph_dict: dict[str, Any], gain_mode: str = "") -> tuple[bool, bool]:
+    """Return ``(ignore_balance, all_faders_unity)`` truthfully separating balance mode from fader fallback."""
+    val = graph_dict.get("balance_validation") or {}
+    summary = str(val.get("summary") or "")
+    ignore_balance = summary.startswith("Unity-fader staging") or gain_mode in ("clip_gain_unity", "trim_unity")
+    rec = graph_dict.get("recommended_bus_faders") or {}
+    all_faders_unity = all(abs(_safe_float(v)) < 0.05 for v in rec.values())
+    return ignore_balance, all_faders_unity
+
+
+def _make_table_item(
+    text: str,
+    color: str | QColor,
+    *,
+    bold: bool = False,
+    blocked: bool = False,
+    is_master: bool = False,
+) -> QTableWidgetItem:
+    it = QTableWidgetItem(text)
+    it.setForeground(QColor(color))
+    if bold:
+        f = it.font()
+        f.setBold(True)
+        it.setFont(f)
+    if blocked:
+        it.setBackground(QColor(_BLOCKED_ROW_BG))
+    elif is_master:
+        it.setBackground(QColor(_MASTER_BG))
+    return it
+
+
+def _count_staged_buses(graph_dict: dict[str, Any], staging_enabled: bool) -> int:
+    if not staging_enabled:
+        return 0
+    rec = graph_dict.get("recommended_bus_faders") or {}
+    trims = graph_dict.get("recommended_slot_a_trims") or {}
+    return len(set(rec) | set(trims))
+
+
+def _master_peak_db(graph_dict: dict[str, Any]) -> float | None:
+    nodes = graph_dict.get("nodes") or {}
+    master = next((n for n in nodes.values() if isinstance(n, dict) and n.get("track_type") == "Master"), None)
+    if master is None:
+        return None
+    pk = master.get("post_fader_peak_db")
+    if pk is None:
+        pk = master.get("pre_fader_peak_db")
+    return None if pk is None else _safe_float(pk)
+
+
+def _format_num(val: Any, *, signed: bool = False) -> str:
+    if val is None or isinstance(val, bool):
+        return "\u2014"
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return "\u2014"
+    if not math.isfinite(num):
+        return "\u2014"
+    if abs(num) < 0.05:
+        return "0.0"
+    return f"{num:+.1f}" if signed else f"{num:.1f}"
 
 
 def _format_db(val: Any, offset: float = 0.0, *, signed: bool = False) -> str:
@@ -462,6 +631,10 @@ class SignalFlowPanel(QWidget):
         self._apply_trim_gain = True
         self._gain_mode = ""
         self._selected_node: str | None = None
+        self._pill_wrapped = False
+        self._cb_wrapped = False
+        self._pill_html = ""
+        self._status_popover = _StatusPillPopover(self)
         self._spin_by_bus: dict[str, BusFaderSpinBox] = {}
         self._row_by_node: dict[str, int] = {}
 
@@ -473,7 +646,7 @@ class SignalFlowPanel(QWidget):
         root.addWidget(self.controls_bar)
 
         self.balance_banner, self._balance_lbl, self._balance_btn = _make_banner(
-            _GREEN_BG, COLORS["clean"], _GREEN_BORDER, action_label="Action", flat_link=False,
+            _AMBER_BG, COLORS["attention"], _AMBER_BORDER, action_label="Action", flat_link=True,
         )
         assert self._balance_btn is not None
         self._balance_btn.hide()
@@ -482,7 +655,7 @@ class SignalFlowPanel(QWidget):
         root.addWidget(self.balance_banner)
 
         self.stale_banner, self._stale_lbl, self._stale_btn = _make_banner(
-            _INFO_BG, COLORS["information"], COLORS["accent"], action_label="Refresh Preview",
+            _INFO_BG, COLORS["information"], COLORS["accent"], action_label="Refresh",
         )
         assert self._stale_btn is not None
         self._stale_btn.clicked.connect(self.compute_requested.emit)
@@ -509,84 +682,123 @@ class SignalFlowPanel(QWidget):
         self.stack.addWidget(self._build_content_page())
         root.addWidget(self.stack, 1)
 
-        self.path_bar = QLabel("")
-        self.path_bar.setObjectName("sfPathBar")
-        self.path_bar.setStyleSheet(
-            f"QLabel#sfPathBar {{ background-color: #1c2430; border: 1px solid {_INFO_BORDER}; "
-            f"border-left: 3px solid {COLORS['information']}; color: {COLORS['text']}; padding: 4px 8px; }}"
-        )
-        self.path_bar.setWordWrap(True)
-        self.path_bar.hide()
+        self.path_bar = _PathBarWidget(self._dismiss_path_bar, self)
         root.addWidget(self.path_bar)
-
-        self.footer_label = QLabel("")
-        self.footer_label.setStyleSheet(
-            f"background-color: {COLORS['surface']}; border: 1px solid {COLORS['accent']}; "
-            f"color: {COLORS['metadata']}; padding: 4px 8px;"
-        )
-        self.footer_label.setWordWrap(True)
-        self.footer_label.hide()
-        root.addWidget(self.footer_label)
 
         self._esc_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
         self._esc_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         self._esc_shortcut.setEnabled(False)
         self._esc_shortcut.activated.connect(self._on_escape_pressed)
 
+    def path_text(self) -> str:
+        """Return the current contextual Path trace text."""
+        return self.path_bar.text()
+
+    def _dismiss_path_bar(self) -> None:
+        self._selected_node = None
+        self._sync_table_selection(None)
+        self.graph_view.select_node(None, emit=False)
+        self.path_bar.hide()
+
     def _build_controls_bar(self) -> QWidget:
-        bar = QWidget()
+        bar = _ControlsBarWidget(lambda: (self.view_toggle, self.refresh_btn, self.reset_all_btn))
         bar.setObjectName("sfControlsBar")
         bar.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         bar.setStyleSheet(
             f"QWidget#sfControlsBar {{ background-color: {COLORS['surface']}; "
             f"border: 1px solid {COLORS['accent']}; border-radius: 2px; }}"
         )
-        outer = QVBoxLayout(bar)
-        outer.setContentsMargins(6, 4, 8, 4)
-        outer.setSpacing(4)
+        self._ctrl_grid = QGridLayout(bar)
+        self._ctrl_grid.setContentsMargins(6, 4, 8, 4)
+        self._ctrl_grid.setHorizontalSpacing(6)
+        self._ctrl_grid.setVerticalSpacing(4)
 
-        row1 = QHBoxLayout()
-        row1.setContentsMargins(0, 0, 0, 0)
-        row1.setSpacing(6)
         self.view_toggle = _ViewModeToggle()
         self.view_toggle.mode_changed.connect(self._on_view_mode_changed)
-        row1.addWidget(self.view_toggle)
+        self._ctrl_grid.addWidget(self.view_toggle, 0, 0)
 
-        self.refresh_btn = FormActionButton("Refresh Preview")
+        self.refresh_btn = FormActionButton("Refresh")
+        self.refresh_btn.setToolTip("Refresh Signal Flow preview")
+        self.refresh_btn.setAccessibleName("Refresh Signal Flow preview")
         self.refresh_btn.setMinimumHeight(24)
         self.refresh_btn.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.refresh_btn.setStyleSheet(_FOCUS_BTN_QSS)
         self.refresh_btn.clicked.connect(self.compute_requested.emit)
-        row1.addWidget(self.refresh_btn)
+        self._ctrl_grid.addWidget(self.refresh_btn, 0, 1)
 
-        self.reset_all_btn = FormActionButton("Reset Overrides")
+        self.reset_all_btn = FormActionButton("Reset")
+        self.reset_all_btn.setToolTip("Reset all manual bus fader overrides")
+        self.reset_all_btn.setAccessibleName("Reset all manual bus fader overrides")
         self.reset_all_btn.setMinimumHeight(24)
         self.reset_all_btn.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.reset_all_btn.setStyleSheet(_FOCUS_BTN_QSS)
         self.reset_all_btn.setEnabled(False)
         self.reset_all_btn.clicked.connect(self.reset_all_overrides_requested.emit)
-        row1.addWidget(self.reset_all_btn)
-        row1.addStretch(1)
-        outer.addLayout(row1)
+        self._ctrl_grid.addWidget(self.reset_all_btn, 0, 2)
 
-        row2 = QHBoxLayout()
-        row2.setContentsMargins(0, 0, 0, 0)
-        row2.setSpacing(8)
-        self.active_only_cb = QCheckBox("Active path only")
+        self.active_only_cb = QCheckBox("Active only")
         self.active_only_cb.setChecked(True)
         self.active_only_cb.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.active_only_cb.setStyleSheet("border: none; background: transparent;")
         self.active_only_cb.setToolTip("Hide silent or -\u221e dB parked parallel aux tracks")
         self.active_only_cb.toggled.connect(self._on_active_only_changed)
-        row2.addWidget(self.active_only_cb)
+        self._ctrl_grid.addWidget(self.active_only_cb, 0, 3)
 
-        self.target_label = QLabel("Target: -6.0 dBFS pk / -18.0 dBFS RMS \u00b7 Pan law: -3.0 dB")
-        self.target_label.setStyleSheet(f"border: none; background: transparent; color: {COLORS['metadata']};")
-        self.target_label.setWordWrap(True)
-        self.target_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        row2.addWidget(self.target_label, 1)
-        outer.addLayout(row2)
+        self._ctrl_grid.setColumnStretch(4, 1)
+
+        self.status_pill = _ShortcutSafeButton("")
+        self.status_pill.setObjectName("sfStatusPill")
+        self.status_pill.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.status_pill.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.status_pill.setMinimumWidth(0)
+        self.status_pill.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+        self.status_pill.clicked.connect(self._toggle_status_popover)
+        self.status_pill.hide()
+        self._ctrl_grid.addWidget(self.status_pill, 0, 5, Qt.AlignmentFlag.AlignRight)
         return bar
+
+    def _toggle_status_popover(self) -> None:
+        if self._status_popover.isVisible():
+            self._status_popover.hide()
+        elif self._pill_html:
+            self._status_popover.show_below(self.status_pill, self._pill_html, align_left=self._pill_wrapped)
+
+    def _sync_pill_wrap(self, width: int) -> None:
+        left_w = (
+            self.view_toggle.sizeHint().width()
+            + self.refresh_btn.sizeHint().width()
+            + self.reset_all_btn.sizeHint().width()
+            + self.active_only_cb.sizeHint().width()
+            + 38
+        )
+        pill_w = self.status_pill.sizeHint().width() if self.status_pill.isVisible() else 0
+        wrap_thr = max(_PILL_WRAP_WIDTH, left_w + pill_w + 16)
+        unwrap_thr = max(_PILL_UNWRAP_WIDTH, wrap_thr + 24)
+        want_pill = width < wrap_thr if not self._pill_wrapped else width < unwrap_thr
+        want_cb = width < _CB_WRAP_WIDTH if not self._cb_wrapped else width < _CB_UNWRAP_WIDTH
+        if want_pill == self._pill_wrapped and want_cb == self._cb_wrapped:
+            return
+        self._pill_wrapped = want_pill
+        self._cb_wrapped = want_cb
+        self._ctrl_grid.removeWidget(self.active_only_cb)
+        self._ctrl_grid.removeWidget(self.status_pill)
+        if want_cb:
+            self._ctrl_grid.addWidget(self.active_only_cb, 1, 0, 1, 6, Qt.AlignmentFlag.AlignLeft)
+            self._ctrl_grid.addWidget(self.status_pill, 2, 0, 1, 6, Qt.AlignmentFlag.AlignLeft)
+        elif want_pill:
+            self._ctrl_grid.addWidget(self.active_only_cb, 0, 3)
+            self._ctrl_grid.addWidget(self.status_pill, 1, 0, 1, 6, Qt.AlignmentFlag.AlignLeft)
+        else:
+            self._ctrl_grid.addWidget(self.active_only_cb, 0, 3)
+            self._ctrl_grid.addWidget(self.status_pill, 0, 5, Qt.AlignmentFlag.AlignRight)
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        self._sync_pill_wrap(event.size().width())
+
+    def hideEvent(self, event: QHideEvent) -> None:
+        self._status_popover.hide()
+        super().hideEvent(event)
 
     def _build_empty_page(self) -> QWidget:
         page = QWidget()
@@ -710,8 +922,8 @@ class SignalFlowPanel(QWidget):
     def _build_table(self) -> QTableWidget:
         tbl = QTableWidget(0, 9)
         tbl.setHorizontalHeaderLabels([
-            "Node", "Governs", "Bus In (Pk / RMS)", "Slot A Trim (est.)", "To Inserts",
-            "Bus Fader", "Bus Out (Pk / RMS)", "Net \u0394", "Feeders / Notes",
+            "Node", "Governs", "Bus In (Pk / RMS)", "Slot A Trim", "To Inserts",
+            "Bus Fader", "Bus Out (Pk / RMS)", "Net \u0394 (dB)", "Feeders / Notes",
         ])
         tbl.setItemDelegate(_SelectedWhiteTextDelegate(tbl))
         tbl.verticalHeader().setVisible(False)
@@ -722,6 +934,7 @@ class SignalFlowPanel(QWidget):
         tbl.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         tbl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         tbl.itemSelectionChanged.connect(self._on_table_selection_changed)
+        tbl.cellClicked.connect(lambda _r, _c: self._on_table_selection_changed())
 
         hdr = tbl.horizontalHeader()
         hdr.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
@@ -793,7 +1006,7 @@ class SignalFlowPanel(QWidget):
         self._gain_mode = str(gain_mode or "")
         col3_hdr = self.table.horizontalHeaderItem(3)
         if col3_hdr is not None:
-            col3_hdr.setText("Slot 1 Trim" if self._daw_mode == "dawproject" else "Slot A Trim (est.)")
+            col3_hdr.setText("Slot 1 Trim" if self._daw_mode == "dawproject" else "Slot A Trim")
         self.active_only_cb.setToolTip(
             "Hide silent or -\u221e dB parked submix buses"
             if self._daw_mode == "dawproject"
@@ -883,8 +1096,9 @@ class SignalFlowPanel(QWidget):
         self._row_by_node.clear()
         self._esc_shortcut.setEnabled(False)
         self._hide_all_banners()
+        self._status_popover.hide()
+        self.status_pill.hide()
         self.path_bar.hide()
-        self.footer_label.hide()
         self.refresh_btn.setEnabled(assigned_count > 0)
         self.reset_all_btn.setEnabled(False)
         if assigned_count <= 0:
@@ -902,13 +1116,30 @@ class SignalFlowPanel(QWidget):
         self.stack.setCurrentIndex(_STACK_EMPTY)
 
     def show_busy(self, current: int, total: int, message: str) -> None:
-        was_busy = self.stack.currentIndex() == _STACK_BUSY
+        entering = self.stack.currentIndex() != _STACK_BUSY
+        fw = QApplication.focusWidget()
+        keep_focus = (
+            self.cancel_busy_btn,
+            self.view_toggle.table_btn,
+            self.view_toggle.graph_btn,
+            self.active_only_cb,
+        )
+        if fw is not None and self.isAncestorOf(fw) and fw not in keep_focus:
+            self.setFocus(Qt.FocusReason.OtherFocusReason)
         self._esc_shortcut.setEnabled(True)
-        self._hide_all_banners()
-        self.path_bar.hide()
-        self.footer_label.hide()
-        self.refresh_btn.setEnabled(False)
-        self.reset_all_btn.setEnabled(False)
+        if entering:
+            self._hide_all_banners()
+            self._status_popover.hide()
+            self.path_bar.hide()
+            self.refresh_btn.setEnabled(False)
+            self.reset_all_btn.setEnabled(False)
+            self._pill_html = ""
+            self.status_pill.setText("Calculating\u2026")
+            self.status_pill.setToolTip("")
+            self.status_pill.setEnabled(False)
+            self.status_pill.setStyleSheet(_pill_qss("#252525", "#444444", COLORS["metadata"]))
+            self.status_pill.show()
+            self._sync_pill_wrap(self.width())
         self.busy_label.setText(message)
         if total > 0:
             self.busy_bar.setRange(0, total)
@@ -916,8 +1147,6 @@ class SignalFlowPanel(QWidget):
         else:
             self.busy_bar.setRange(0, 0)
         self.stack.setCurrentIndex(_STACK_BUSY)
-        if not was_busy:
-            self.cancel_busy_btn.setFocus(Qt.FocusReason.OtherFocusReason)
 
     def show_error(self, title: str, detail: str) -> None:
         self._last_graph = None
@@ -926,8 +1155,9 @@ class SignalFlowPanel(QWidget):
         self._row_by_node.clear()
         self._esc_shortcut.setEnabled(False)
         self._hide_all_banners()
+        self._status_popover.hide()
+        self.status_pill.hide()
         self.path_bar.hide()
-        self.footer_label.hide()
         self.refresh_btn.setEnabled(True)
         self.reset_all_btn.setEnabled(False)
         self.error_title.setText(f"\u2715  {title}")
@@ -965,23 +1195,32 @@ class SignalFlowPanel(QWidget):
         pan_law = _safe_float(graph_dict.get("pan_law_db", -3.0), -3.0)
         conv = str(graph_dict.get("dbfs_convention", "standard"))
         rms_off = dbfs_offset({"dbfs_convention": conv})
-        if self._daw_mode == "dawproject":
-            trim_lbl = "Calibrated" if self._apply_trim_gain else "Unity 0.0 dB"
-            self.target_label.setText(
-                f"Trim: {trim_lbl} \u00b7 Ceiling: +{self._fader_ceiling_db:.1f} dB \u00b7 Pan: {pan_law:.1f} dB"
-            )
-        else:
-            self.target_label.setText(
-                f"Target: {target_pk:.1f} dBFS pk / {target_rms + rms_off:.1f} dBFS RMS \u00b7 "
-                f"Pan law: {pan_law:.1f} dB \u00b7 Initial linear estimates"
-            )
+        ignore_balance, all_faders_unity = _staging_balance_modes(graph_dict, self._gain_mode)
+
+        self._update_status_pill(
+            graph_dict,
+            target_pk=target_pk,
+            target_rms=target_rms,
+            pan_law=pan_law,
+            rms_off=rms_off,
+            conv=conv,
+            staging_enabled=staging_enabled,
+            ignore_balance=ignore_balance,
+            all_faders_unity=all_faders_unity,
+        )
         self._update_balance_strip(graph_dict, staging_enabled)
         self._update_graph_banners(graph_dict, staging_enabled)
-        self._populate_table(graph_dict, target_pk, rms_off, staging_enabled)
+        self._populate_table(
+            graph_dict,
+            target_pk,
+            rms_off,
+            staging_enabled,
+            ignore_balance=ignore_balance,
+            all_faders_unity=all_faders_unity,
+        )
 
-        nodes_map = graph_dict.get("nodes") or {}
-        if self._selected_node not in nodes_map:
-            self._selected_node = self._pick_default_selected_node(graph_dict)
+        if self._selected_node not in self._row_by_node:
+            self._selected_node = None
         self._sync_table_selection(self._selected_node)
         self.graph_view.set_graph(
             graph_dict,
@@ -991,65 +1230,159 @@ class SignalFlowPanel(QWidget):
             daw_mode=self._daw_mode,
         )
         self._update_path_bar(self._selected_node)
-        self._update_footer(graph_dict, conv, staging_enabled)
         self.stack.setCurrentIndex(_STACK_CONTENT)
         if focus_bus:
             self.focus_bus_editor(focus_bus)
 
-    def _pick_default_selected_node(self, graph_dict: dict[str, Any]) -> str | None:
-        nodes = graph_dict.get("nodes") or {}
-        for name in graph_dict.get("topological_order") or nodes.keys():
-            n = nodes.get(name)
-            if isinstance(n, dict) and n.get("staged"):
-                return str(name)
-        return next(iter(self._row_by_node.keys()), None)
+    def _pill_badge_spec(
+        self,
+        graph_dict: dict[str, Any],
+        *,
+        staging_enabled: bool,
+        ignore_balance: bool,
+        all_faders_unity: bool,
+    ) -> tuple[str, str, str, str, str]:
+        val = graph_dict.get("balance_validation") or {}
+        status = str(val.get("status", "verified"))
+        staged_cnt = _count_staged_buses(graph_dict, staging_enabled)
+        plural = "buses" if self._daw_mode == "dawproject" else "busses"
+        bus_word = "bus" if staged_cnt == 1 else plural
+        master_pk = _master_peak_db(graph_dict)
+        if master_pk is not None and abs(master_pk) < 0.05:
+            master_pk = 0.0
+        master_s = f" \u00b7 Master {master_pk:.1f} dBFS" if master_pk is not None else ""
+        overridden = val.get("overridden_busses") or {}
+        ov_cnt = len(overridden) if isinstance(overridden, dict) else 0
+        drift = _safe_float(val.get("max_balance_spread_db"))
+
+        if status == "error":
+            return f"\u2715 Non-finite audio{master_s}  \u24d8", _ERR_BG, _ERR_BORDER, "#ff8888", str(val.get("summary") or "Non-finite audio quarantined")
+        if status == "blocked":
+            slot_lbl = "Slot 1" if self._daw_mode == "dawproject" else "Slot A"
+            return f"\u2715 {slot_lbl} blocked{master_s}  \u24d8", _ERR_BG, _ERR_BORDER, "#ff8888", str(val.get("summary") or f"{slot_lbl} blocked")
+        if not staging_enabled:
+            return f"\u2139 Staging off{master_s}  \u24d8", _INFO_BG, _INFO_BORDER, "#78b7ff", "Bus staging disabled (read-only summed levels)"
+        if status == "override_drift":
+            ov_lbl = f"{ov_cnt} override" if ov_cnt == 1 else f"{ov_cnt} overrides"
+            return f"\u25b2 {ov_lbl} \u00b7 Drift {drift:+.1f} dB{master_s}  \u24d8", _AMBER_BG, _AMBER_BORDER, "#f0c46c", str(val.get("summary") or f"{ov_lbl} active")
+        if status in ("caveat", "unconverged"):
+            return f"\u25b2 Attention \u00b7 {staged_cnt} staged{master_s}  \u24d8", _AMBER_BG, _AMBER_BORDER, "#f0c46c", str(val.get("summary") or "Signal Flow attention")
+        if status == "converged_shifted":
+            return f"\u25cf Balance shifted \u00b7 {staged_cnt} staged{master_s}  \u24d8", _INFO_BG, _INFO_BORDER, "#78b7ff", str(val.get("summary") or f"Balance converged ({staged_cnt} {bus_word} staged)")
+        if ignore_balance:
+            if all_faders_unity:
+                return f"\u25cf Unity 0 dB \u00b7 {staged_cnt} staged{master_s}  \u24d8", _GREEN_BG, _GREEN_BORDER, "#9fe0b0", f"Unity-fader staging active ({staged_cnt} {bus_word} staged)"
+            return f"\u25cf Bus staging \u00b7 {staged_cnt} staged{master_s}  \u24d8", _INFO_BG, _INFO_BORDER, "#78b7ff", f"Bus staging active ({staged_cnt} {bus_word} staged \u2014 fader fallback)"
+        return f"\u25cf Balance verified \u00b7 {staged_cnt} staged{master_s}  \u24d8", _GREEN_BG, _GREEN_BORDER, "#9fe0b0", str(val.get("summary") or f"File-level balance verified ({staged_cnt} {bus_word} staged)")
+
+    def _pill_detail_copy(
+        self,
+        graph_dict: dict[str, Any],
+        headline: str,
+        *,
+        target_pk: float,
+        target_rms: float,
+        pan_law: float,
+        rms_off: float,
+        conv: str,
+    ) -> tuple[str, str]:
+        val = graph_dict.get("balance_validation") or {}
+        if self._daw_mode == "dawproject":
+            headline = headline.replace("busses", "buses").replace("Slot A", "Slot 1")
+            trim_lbl = "Calibrated" if self._apply_trim_gain else "Unity 0.0 dB"
+            spec_line = f"Trim: {trim_lbl} \u00b7 Ceiling: +{self._fader_ceiling_db:.1f} dB \u00b7 Pan law: {pan_law:.1f} dB"
+            write_line = "Atomic .dawproject ZIP export (template preserved)."
+        else:
+            spec_line = f"Targets: {target_pk:.1f} dBFS pk / {target_rms + rms_off:.1f} dBFS RMS \u00b7 Pan law: {pan_law:.1f} dB"
+            write_line = "Atomic post-close .ptx write with rollback."
+        unsim, plugin_count = _collect_unsimulated_inserts(graph_dict)
+        total_ins = int(val.get("unsimulated_insert_count") or plugin_count)
+        if total_ins > 0:
+            ins_preview = ", ".join(unsim[:4]) + (" \u2026" if len(unsim) > 4 else "")
+            ins_detail = f" ({ins_preview})" if ins_preview else ""
+            est_line = f"Initial linear estimates \u2014 {total_ins} active template insert{'s' if total_ins != 1 else ''} unsimulated{ins_detail}."
+        else:
+            est_line = "Initial linear estimates (unity non-trim inserts, initial faders)."
+        scale_txt = "AES17 RMS (+3.01 dB, peaks unshifted)" if conv == "aes17" else "Standard dBFS"
+        scale_line = f"Scale: {scale_txt} \u00b7 {write_line}"
+        hint_line = "Click or press Space on pill to pin \u00b7 Click any row to trace path."
+        plain = "\n".join([headline, spec_line, est_line, scale_line, hint_line])
+        rich = (
+            f"<div style='margin:0;'>"
+            f"<b>{html.escape(headline)}</b><br/>"
+            f"<span style='color:#cccccc;'>{html.escape(spec_line)}</span><br/>"
+            f"<span style='color:#cccccc;'>{html.escape(est_line)}</span><br/>"
+            f"<span style='color:#aaaaaa;'>{html.escape(scale_line)}</span><br/>"
+            f"<span style='color:#78b7ff;'>{html.escape(hint_line)}</span>"
+            f"</div>"
+        )
+        return plain, rich
+
+    def _update_status_pill(
+        self,
+        graph_dict: dict[str, Any],
+        *,
+        target_pk: float,
+        target_rms: float,
+        pan_law: float,
+        rms_off: float,
+        conv: str,
+        staging_enabled: bool,
+        ignore_balance: bool,
+        all_faders_unity: bool,
+    ) -> None:
+        pill_txt, bg, bdr, fg, headline = self._pill_badge_spec(
+            graph_dict, staging_enabled=staging_enabled, ignore_balance=ignore_balance, all_faders_unity=all_faders_unity,
+        )
+        plain, rich = self._pill_detail_copy(
+            graph_dict, headline, target_pk=target_pk, target_rms=target_rms, pan_law=pan_law, rms_off=rms_off, conv=conv,
+        )
+        self._pill_html = rich
+        self.status_pill.setEnabled(True)
+        self.status_pill.setText(pill_txt)
+        self.status_pill.setToolTip(plain)
+        self.status_pill.setAccessibleName(pill_txt)
+        self.status_pill.setAccessibleDescription(plain)
+        self.status_pill.setStyleSheet(_pill_qss(bg, bdr, fg))
+        self.status_pill.show()
+        self._sync_pill_wrap(self.width())
+        if self._status_popover.isVisible():
+            self._status_popover.show_below(self.status_pill, rich, align_left=self._pill_wrapped)
 
     def _update_balance_strip(self, graph_dict: dict[str, Any], staging_enabled: bool) -> None:
         assert self._balance_btn is not None
         val = graph_dict.get("balance_validation") or {}
         status = str(val.get("status", "verified"))
-        summary = str(val.get("summary") or "")
-        unsim, plugin_count = _collect_unsimulated_inserts(graph_dict)
-        total_ins = int(val.get("unsimulated_insert_count") or plugin_count)
-        if not staging_enabled and status != "blocked":
+        if status in ("verified", "converged_shifted") or (not staging_enabled and status not in ("blocked", "error")):
             self.balance_banner.hide()
             return
-        if not summary and not unsim:
+        summary = str(val.get("summary") or "")
+        if not summary:
             self.balance_banner.hide()
             return
         palette_map = {
-            "verified": (_GREEN_BG, COLORS["clean"], _GREEN_BORDER, "\u2713", "", ""),
-            "converged_shifted": (_INFO_BG, COLORS["information"], _INFO_BORDER, "\u2713", "", ""),
-            "override_drift": (_AMBER_BG, COLORS["attention"], _AMBER_BORDER, "\u26a0", "Reset Overrides", "reset"),
-            "caveat": (_AMBER_BG, COLORS["attention"], _AMBER_BORDER, "\u26a0", "", ""),
-            "unconverged": (_AMBER_BG, COLORS["attention"], _AMBER_BORDER, "\u26a0", "Edit in Session Config", "config"),
+            "override_drift": (_AMBER_BG, COLORS["attention"], _AMBER_BORDER, "\u25b2", "Reset Overrides", "reset"),
+            "caveat": (_AMBER_BG, COLORS["attention"], _AMBER_BORDER, "\u25b2", "", ""),
+            "unconverged": (_AMBER_BG, COLORS["attention"], _AMBER_BORDER, "\u25b2", "Edit in Session Config", "config"),
             "blocked": (_ERR_BG, COLORS["problems"], _ERR_BORDER, "\u2715", "Edit in Session Config", "config"),
+            "error": (_ERR_BG, COLORS["problems"], _ERR_BORDER, "\u2715", "", ""),
         }
-        bg, acc, bdr, glyph, act_lbl, act_kind = palette_map.get(status, palette_map["verified"])
+        bg, acc, bdr, glyph, act_lbl, act_kind = palette_map.get(status, palette_map["caveat"])
         self.balance_banner.setStyleSheet(
             f"QWidget#sfBanner {{ background-color: {bg}; border: 1px solid {bdr}; "
             f"border-left: 3px solid {acc}; border-radius: 2px; }}"
-        )
-        ins_cue = (
-            f" \u00b7 {total_ins} active insert{'s' if total_ins != 1 else ''} unsimulated \u24d8"
-            if total_ins > 0
-            else ""
         )
         summary_display = (
             summary.replace("busses", "buses").replace("Slot A", "Slot 1")
             if self._daw_mode == "dawproject"
             else summary
         )
-        self._balance_lbl.setText(f"{glyph}  {summary_display or 'Balance summary unavailable'}{ins_cue}")
+        self._balance_lbl.setText(f"{glyph}  {summary_display}")
         slot_lbl = "Slot 1" if self._daw_mode == "dawproject" else "Slot A"
-        tips: list[str] = [
-            f"Bus levels and {slot_lbl} trims are initial linear estimates (unity non-trim inserts, initial faders, post-fader sends excluded)."
-        ]
+        tips: list[str] = []
         blocked_map = val.get("blocked_busses") or {}
         if isinstance(blocked_map, dict) and blocked_map:
             tips.append(f"Blocked {slot_lbl} buses:\n" + "\n".join(f"{k}: {v}" for k, v in blocked_map.items()))
-        if unsim:
-            tips.append("Unsimulated active inserts (linear estimate):\n" + "\n".join(unsim))
         for cav in val.get("pre_fader_send_caveats") or ():
             tips.append(f"Pre-fader send: {cav.get('source')} -> {cav.get('destination')} ({_safe_float(cav.get('shift_db')):+.1f} dB)")
         self.balance_banner.setToolTip("\n\n".join(tips))
@@ -1087,7 +1420,14 @@ class SignalFlowPanel(QWidget):
             self.excluded_banner.hide()
 
     def _populate_table(
-        self, graph_dict: dict[str, Any], target_pk: float, rms_off: float, staging_enabled: bool,
+        self,
+        graph_dict: dict[str, Any],
+        target_pk: float,
+        rms_off: float,
+        staging_enabled: bool,
+        *,
+        ignore_balance: bool = False,
+        all_faders_unity: bool = False,
     ) -> None:
         self._populating = True
         self._spin_by_bus.clear()
@@ -1120,12 +1460,14 @@ class SignalFlowPanel(QWidget):
                     _tier_heading(
                         tier_id,
                         has_trims=has_trims,
+                        ignore_balance=ignore_balance,
+                        all_faders_unity=all_faders_unity,
                         daw_mode=self._daw_mode,
                         fader_ceiling_db=self._fader_ceiling_db,
                     )
                 )
                 for node in rows:
-                    self._append_bus_row(node, target_pk, rms_off, staging_enabled)
+                    self._append_bus_row(node, target_pk, rms_off, staging_enabled, ignore_balance=ignore_balance)
         finally:
             self._populating = False
 
@@ -1143,21 +1485,40 @@ class SignalFlowPanel(QWidget):
         item.setFont(font)
         self.table.setItem(r, 0, item)
 
-    def _format_net_delta_cell(self, node: dict[str, Any], *, blocked: bool, staged: bool, overridden: bool, meta_col: str) -> tuple[str, str, bool]:
+    def _format_net_delta_cell(
+        self,
+        node: dict[str, Any],
+        *,
+        blocked: bool,
+        staged: bool,
+        overridden: bool,
+        ignore_balance: bool,
+        meta_col: str,
+    ) -> tuple[str, str, bool]:
         if blocked:
             return "BLOCKED", COLORS["problems"], True
         net_val = _safe_float(node.get("net_gain_delta_db"))
-        base = _format_db(net_val, signed=True)
+        base = _format_num(net_val, signed=True)
         if node.get("is_terminal") and abs(net_val) >= 0.05:
-            return f"{base} (T)", FILE_COLOR_PEAK_CAPPED.name(), True
-        if overridden or (staged and not node.get("is_terminal") and abs(net_val) > 0.15):
-            return f"{base} \u26a0", COLORS["attention"], True
+            return f"{base} T", COLORS["information"], True
+        if overridden:
+            return f"{base} \u25b2", COLORS["attention"], True
+        if staged and not node.get("is_terminal") and abs(net_val) > 0.15:
+            if ignore_balance:
+                return base, "#bbbbbb", False
+            return f"{base} \u25b2", COLORS["attention"], True
         if staged:
             return f"{base} \u2713", COLORS["clean"], True
         return base, meta_col, False
 
     def _append_bus_row(
-        self, node: dict[str, Any], target_pk: float, rms_off: float, staging_enabled: bool,
+        self,
+        node: dict[str, Any],
+        target_pk: float,
+        rms_off: float,
+        staging_enabled: bool,
+        *,
+        ignore_balance: bool = False,
     ) -> None:
         r = self.table.rowCount()
         self.table.insertRow(r)
@@ -1167,30 +1528,15 @@ class SignalFlowPanel(QWidget):
         ttype = str(node.get("track_type", ""))
         cls = str(node.get("classification", "Silent"))
         staged, overridden, blocked = bool(node.get("staged")), bool(node.get("is_overridden")), bool(node.get("slot_a_blocked_error"))
-
-        def _mk(text: str, color: str | QColor, *, bold: bool = False) -> QTableWidgetItem:
-            it = QTableWidgetItem(text)
-            it.setForeground(QColor(color))
-            if bold:
-                f = it.font()
-                f.setBold(True)
-                it.setFont(f)
-            if blocked:
-                it.setBackground(QColor(_BLOCKED_ROW_BG))
-            elif ttype == "Master":
-                it.setBackground(QColor(_MASTER_BG))
-            return it
-
+        is_master = ttype == "Master"
         dim_row = cls == "Silent" and not staged and not blocked
-        name_col = COLORS["dim"] if dim_row else (COLORS["heading"] if (staged or ttype == "Master" or blocked) else COLORS["text"])
+        name_col = COLORS["dim"] if dim_row else (COLORS["heading"] if (staged or is_master or blocked) else COLORS["text"])
         meta_col = COLORS["dim"] if dim_row else COLORS["metadata"]
         gov = node.get("governing")
         if cls == "Error":
             gov_txt, gov_col, gov_bold = "Error", COLORS["problems"], True
         elif staged and gov in ("Peak", "RMS"):
-            gov_txt = str(gov)
-            gov_col = FILE_COLOR_PEAK_CAPPED.name() if gov == "Peak" else FILE_COLOR_RMS_TARGET.name()
-            gov_bold = True
+            gov_txt, gov_col, gov_bold = str(gov), (FILE_COLOR_PEAK_CAPPED.name() if gov == "Peak" else FILE_COLOR_RMS_TARGET.name()), True
         else:
             gov_txt, gov_col, gov_bold = "\u2014", COLORS["dim"], False
 
@@ -1199,37 +1545,35 @@ class SignalFlowPanel(QWidget):
         ins_pk, ins_rms = node.get("pre_fader_peak_db"), node.get("pre_fader_rms_db")
         out_pk, out_rms = node.get("post_fader_peak_db"), node.get("post_fader_rms_db")
         in_val = _safe_float(in_pk, -999.0)
-        in_clip = in_pk is not None and in_val >= -0.05
-        in_hot = in_pk is not None and in_val > target_pk + 0.05
+        in_clip, in_hot = (in_pk is not None and in_val >= -0.05), (in_pk is not None and in_val > target_pk + 0.05)
         in_col = COLORS["problems"] if in_clip else (COLORS["attention"] if in_hot else meta_col)
         ins_hot = ins_pk is not None and _safe_float(ins_pk, -999.0) > target_pk + 0.05
         out_hot = out_pk is not None and _safe_float(out_pk, -999.0) > target_pk + 0.05
 
-        self.table.setItem(r, 0, _mk(name, name_col, bold=(staged or ttype == "Master" or blocked)))
-        self.table.setItem(r, 1, _mk(gov_txt, gov_col, bold=gov_bold))
-        self.table.setItem(r, 2, _mk(_format_pk_rms_pair(in_pk, in_rms, rms_off), in_col, bold=(in_clip or in_hot)))
+        self.table.setItem(r, 0, _make_table_item(name, name_col, bold=(staged or is_master or blocked), blocked=blocked, is_master=is_master))
+        self.table.setItem(r, 1, _make_table_item(gov_txt, gov_col, bold=gov_bold, blocked=blocked, is_master=is_master))
+        self.table.setItem(r, 2, _make_table_item(_format_pk_rms_pair(in_pk, in_rms, rms_off), in_col, bold=(in_clip or in_hot), blocked=blocked, is_master=is_master))
 
         trim_txt, trim_col, trim_bold = _format_slot_a_cell(node, staging_enabled, daw_mode=self._daw_mode)
-        self.table.setItem(r, 3, _mk(trim_txt, trim_col, bold=trim_bold))
+        self.table.setItem(r, 3, _make_table_item(trim_txt, trim_col, bold=trim_bold, blocked=blocked, is_master=is_master))
 
         ins_col = COLORS["attention"] if ins_hot else (COLORS["clean"] if (staged and ins_pk is not None) else name_col)
-        self.table.setItem(r, 4, _mk(_format_pk_rms_pair(ins_pk, ins_rms, rms_off), ins_col, bold=(staged or ins_hot)))
+        self.table.setItem(r, 4, _make_table_item(_format_pk_rms_pair(ins_pk, ins_rms, rms_off), ins_col, bold=(staged or ins_hot), blocked=blocked, is_master=is_master))
 
         if staged and staging_enabled and not blocked:
-            self._set_fader_editor_cell(
-                r, name, _safe_float(node.get("recommended_fader_db")),
-                _safe_float(node.get("auto_fader_db")), overridden,
-            )
+            self._set_fader_editor_cell(r, name, _safe_float(node.get("recommended_fader_db")), _safe_float(node.get("auto_fader_db")), overridden)
         else:
-            self.table.setItem(r, 5, _mk(_format_non_staged_fader(node, staging_enabled), meta_col))
+            self.table.setItem(r, 5, _make_table_item(_format_non_staged_fader(node, staging_enabled), meta_col, blocked=blocked, is_master=is_master))
 
-        out_col = COLORS["attention"] if out_hot else (COLORS["clean"] if (ttype == "Master" and out_pk is not None) else name_col)
-        self.table.setItem(r, 6, _mk(_format_pk_rms_pair(out_pk, out_rms, rms_off), out_col, bold=(out_hot or ttype == "Master")))
+        out_col = COLORS["attention"] if out_hot else (COLORS["clean"] if (is_master and out_pk is not None) else name_col)
+        self.table.setItem(r, 6, _make_table_item(_format_pk_rms_pair(out_pk, out_rms, rms_off), out_col, bold=(out_hot or is_master), blocked=blocked, is_master=is_master))
 
-        net_txt, net_col, net_bold = self._format_net_delta_cell(node, blocked=blocked, staged=staged, overridden=overridden, meta_col=meta_col)
-        self.table.setItem(r, 7, _mk(net_txt, net_col, bold=net_bold))
+        net_txt, net_col, net_bold = self._format_net_delta_cell(
+            node, blocked=blocked, staged=staged, overridden=overridden, ignore_balance=ignore_balance, meta_col=meta_col,
+        )
+        self.table.setItem(r, 7, _make_table_item(net_txt, net_col, bold=net_bold, blocked=blocked, is_master=is_master))
         self.table.setItem(
-            r, 8, _mk(_node_notes(node, staging_enabled=staging_enabled, daw_mode=self._daw_mode), COLORS["problems"] if blocked else meta_col),
+            r, 8, _make_table_item(_node_notes(node, staging_enabled=staging_enabled, daw_mode=self._daw_mode), COLORS["problems"] if blocked else meta_col, blocked=blocked, is_master=is_master),
         )
 
     def _set_fader_editor_cell(
@@ -1262,7 +1606,7 @@ class SignalFlowPanel(QWidget):
             rst.setStyleSheet(
                 f"QPushButton {{ background-color: #3a3a3a; border: 1px solid {COLORS['border']}; border-radius: 2px; }}"
                 f"QPushButton:hover {{ background-color: #4a4a4a; }}"
-                f"QPushButton:focus {{ border: 2px solid {COLORS['information']}; }}"
+                f'QPushButton[keyboardFocus="true"]:focus {{ border: 2px solid {COLORS["information"]}; }}'
             )
             rst.clicked.connect(lambda _c=False, bn=bus_name: self.bus_override_reset.emit(bn))
             lay.addWidget(rst)
@@ -1296,45 +1640,19 @@ class SignalFlowPanel(QWidget):
             return
         if trace.total_delta_db is not None:
             sig_s = _format_db(trace.total_delta_db, signed=True)
-            val = self._last_graph.get("balance_validation") or {}
-            mark = "\u2713" if val.get("status") in ("verified", "converged_shifted", "caveat") else "\u26a0"
-            self.path_bar.setText(f"Path: {trace.equation_text}   \u03a3 = {sig_s} {mark}")
+            nodes = self._last_graph.get("nodes") or {}
+            path_drifted = any(
+                isinstance(nodes.get(n), dict)
+                and (
+                    nodes[n].get("is_overridden")
+                    or nodes[n].get("slot_a_blocked_error")
+                    or nodes[n].get("non_finite_error")
+                    or _safe_float(nodes[n].get("trim_clamped_excess_db")) > 0.15
+                )
+                for n in trace.path_nodes
+            )
+            mark = "\u26a0" if path_drifted else "\u2713"
+            self.path_bar.setText(f"Traced path ({node_name}): {trace.equation_text}   \u03a3 = {sig_s} {mark}")
         else:
-            self.path_bar.setText(f"Path: {trace.equation_text}")
+            self.path_bar.setText(f"Traced path ({node_name}): {trace.equation_text}")
         self.path_bar.show()
-
-    def _update_footer(self, graph_dict: dict[str, Any], conv: str, staging_enabled: bool = True) -> None:
-        rec = (graph_dict.get("recommended_bus_faders") or {}) if staging_enabled else {}
-        trims = (graph_dict.get("recommended_slot_a_trims") or {}) if staging_enabled else {}
-        staged_names = list(dict.fromkeys([*trims.keys(), *rec.keys()]))
-        parts: list[str] = []
-        for k in staged_names:
-            t_v, f_v = trims.get(k), rec.get(k)
-            if t_v is not None and f_v is not None:
-                parts.append(f"{k} (Trim {_format_db(t_v, signed=True)}, Fader {_format_db(f_v, signed=True)})")
-            elif t_v is not None:
-                parts.append(f"{k} (Trim {_format_db(t_v, signed=True)})")
-            elif f_v is not None:
-                parts.append(f"{k} ({_format_db(f_v, signed=True)})")
-        staged_txt = ", ".join(parts) if parts else "none"
-        nodes = graph_dict.get("nodes") or {}
-        master = next((n for n in nodes.values() if isinstance(n, dict) and n.get("track_type") == "Master"), None)
-        master_pk = None
-        if master is not None:
-            master_pk = master.get("post_fader_peak_db")
-            if master_pk is None:
-                master_pk = master.get("pre_fader_peak_db")
-        master_txt = f" \u00b7 Master Peak: {_format_db(master_pk)}" if master_pk is not None else ""
-        scale_txt = "AES17 RMS (+3.01 dB, peaks unshifted)" if conv == "aes17" else "Standard dBFS"
-        if self._daw_mode == "dawproject":
-            mode_tag = "Calibrated" if self._apply_trim_gain else "Unity 0.0 dB"
-            self.footer_label.setText(
-                f"Auto-staged on Create ({mode_tag}): {staged_txt}{master_txt} \u00b7 "
-                f"Initial linear estimates \u00b7 {scale_txt} \u00b7 Atomic .dawproject ZIP export (template preserved)"
-            )
-        else:
-            self.footer_label.setText(
-                f"Staged on Create: {staged_txt}{master_txt} \u00b7 Initial linear estimates \u00b7 "
-                f"Scale: {scale_txt} \u00b7 Atomic post-close .ptx pass with rollback"
-            )
-        self.footer_label.show()

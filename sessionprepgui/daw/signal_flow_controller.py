@@ -628,30 +628,13 @@ class SignalFlowController(QObject):
         *,
         staging_enabled: bool = True,
     ) -> None:
+        del graph_dict
         if self._right_tabs.count() < 2:
             return
-        if not staging_enabled:
-            self._right_tabs.setTabText(1, "Signal Flow")
-            set_tab_marker(self._right_tabs, 1, False, "")
-            return
-        rec = (graph_dict or {}).get("recommended_bus_faders") or {}
-        trims = (graph_dict or {}).get("recommended_slot_a_trims") or {}
-        count = len(set(rec) | set(trims))
-        plural = "buses" if self.active_daw_mode() == "dawproject" else "busses"
-        opts = self._active_options()
-        all_unity = all(abs(float(v)) < 0.05 for v in rec.values())
-        unity_tag = (
-            " \u00b7 0 dB faders"
-            if (
-                all_unity
-                and (not opts.get("preserve_balance", True) or opts.get("gain_mode") in ("clip_gain_unity", "trim_unity"))
-            )
-            else ""
+        self._right_tabs.setTabText(1, "Signal Flow")
+        set_tab_marker(
+            self._right_tabs,
+            1,
+            bool(staging_enabled and overrides),
+            "Manual bus fader overrides active",
         )
-        if count == 1:
-            self._right_tabs.setTabText(1, f"Signal Flow (1 bus staged{unity_tag})")
-        elif count > 1:
-            self._right_tabs.setTabText(1, f"Signal Flow ({count} {plural} staged{unity_tag})")
-        else:
-            self._right_tabs.setTabText(1, "Signal Flow")
-        set_tab_marker(self._right_tabs, 1, bool(overrides), "Manual bus fader overrides active")

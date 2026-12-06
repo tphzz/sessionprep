@@ -281,13 +281,19 @@ def test_signal_flow_panel_states_and_table_formatting(qapp):
 
         panel.show_graph(_sample_signal_flow_graph(), staging_enabled=True)
         assert not panel.reset_all_btn.isEnabled()
-        assert panel.balance_banner.isVisible() and panel.cycle_banner.isVisible() and panel.excluded_banner.isVisible()
-        assert "active inserts unsimulated" in panel._balance_lbl.text()
-        assert "cBAS (SSL 4K E)" in panel.balance_banner.toolTip()
-        assert "TrackControl" not in panel.balance_banner.toolTip()
-        assert "Master Peak: 0.0 dB" in panel.footer_label.text()
-        assert "cBAS (Trim +4.5 dB, Fader -4.5 dB)" in panel.footer_label.text()
-        assert panel.path_bar.isVisible() and "Path:" in panel.path_bar.text()
+        # Healthy state hides the green banner and puts details in the compact right status pill + tooltip
+        assert not panel.balance_banner.isVisible()
+        assert panel.cycle_banner.isVisible() and panel.excluded_banner.isVisible()
+        assert panel.status_pill.isVisible()
+        assert "Balance verified" in panel.status_pill.text()
+        assert "2 staged" in panel.status_pill.text()
+        assert "Master 0.0 dBFS" in panel.status_pill.text()
+        assert "active template inserts unsimulated" in panel.status_pill.toolTip()
+        assert "cBAS (SSL 4K E)" in panel.status_pill.toolTip()
+        assert "TrackControl" not in panel.status_pill.toolTip()
+        assert "Atomic post-close .ptx write with rollback" in panel.status_pill.toolTip()
+        # Path bar stays hidden until a row or graph node is clicked
+        assert not panel.path_bar.isVisible()
 
         assert not (panel.table.item(0, 0).flags() & Qt.ItemFlag.ItemIsSelectable)
         row_by_name = {
@@ -297,9 +303,14 @@ def test_signal_flow_panel_states_and_table_formatting(qapp):
         }
         assert panel.table.item(row_by_name["cKIK"], 5).text() == "-3.5 dB (fixed)"
         assert "+4.5 dB (TC)" in panel.table.item(row_by_name["cBAS"], 3).text()
-        assert panel.table.item(row_by_name["cBAS"], 7).text() == "0.0 dB \u2713"
+        assert panel.table.item(row_by_name["cBAS"], 7).text() == "0.0 \u2713"
         assert "Slot A TrackControl: +4.5 dB" in panel.table.item(row_by_name["cBAS"], 8).text()
         assert "RYT-PA" not in row_by_name
+        # Clicking a row opens contextual Path bar; clicking x dismisses & clears selection
+        panel.table.selectRow(row_by_name["cBAS"])
+        assert panel.path_bar.isVisible() and "Traced path (cBAS):" in panel.path_bar.text()
+        panel.path_bar.dismiss_btn.click()
+        assert not panel.path_bar.isVisible() and panel._selected_node is None
 
         opt = QStyleOptionViewItem()
         opt.state |= QStyle.StateFlag.State_Selected
@@ -390,8 +401,8 @@ def test_signal_flow_panel_overrides_blocked_slot_a_and_staging_disabled(qapp):
 
         panel.show_graph(graph, staging_enabled=False)
         assert panel.disabled_banner.isVisible() and not panel.reset_all_btn.isEnabled()
-        assert "Staged on Create: none" in panel.footer_label.text()
-        assert "SLOT A TRIM" not in panel.table.item(0, 0).text()
+        assert "Staging off" in panel.status_pill.text()
+        assert "Slot A Trim" not in panel.table.item(0, 0).text()
         row_by_name_off = {
             panel.table.item(r, 0).text(): r
             for r in range(panel.table.rowCount())
@@ -490,7 +501,7 @@ def test_daw_controller_signal_flow_tab_chrome_footer_rollback_and_mode_switch(q
             {"KIK": -2.0},
         )
         assert bar.is_marked(1) is True
-        assert "2 busses staged" in ctrl.page.right_tabs.tabText(1)
+        assert ctrl.page.right_tabs.tabText(1) == "Signal Flow"
 
         sf_sample = {
             "leaf_fader_shift_db": -3.5,

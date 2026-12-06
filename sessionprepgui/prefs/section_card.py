@@ -45,7 +45,7 @@ _CARD_STYLE = f"""
     QPushButton#sectionCollapseToggle:hover {{
         background-color: #343434;
     }}
-    QPushButton#sectionCollapseToggle:focus {{
+    QPushButton#sectionCollapseToggle[keyboardFocus="true"]:focus {{
         border: 2px solid {COLORS["information"]};
     }}
 """

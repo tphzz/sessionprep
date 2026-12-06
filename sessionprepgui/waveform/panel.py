@@ -448,7 +448,7 @@ class WaveformPanel(QWidget):
             QToolButton { color: #ddd; background: transparent; border: 2px solid transparent;
                           padding: 0 6px; }
             QToolButton:hover { background: #3a3a3a; }
-            QToolButton:focus { border-color: #4499ff; }
+            QToolButton[keyboardFocus="true"]:focus { border-color: #4499ff; }
             QToolButton#waveformPreviewDisclosure:focus { border-color: transparent; }
             QToolButton#waveformPreviewDisclosure[keyboardFocus="true"]:focus {
                 border-color: #4499ff;

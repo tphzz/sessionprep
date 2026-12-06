@@ -67,7 +67,7 @@ class _DockedPlaceholderStrip(QFrame):
                 background-color: #444444;
                 border-color: #6a6a6a;
             }}
-            QPushButton#reattachWaveformButton:focus {{
+            QPushButton#reattachWaveformButton[keyboardFocus="true"]:focus {{
                 border: 2px solid {COLORS['information']};
             }}
             """

@@ -75,7 +75,7 @@ _ZOOM_BTN_QSS = (
     f"QPushButton {{ background-color: {COLORS['bg_alt']}; color: {COLORS['text']}; "
     f"border: 1px solid {COLORS['border']}; border-radius: 2px; padding: 1px 6px; min-height: 22px; }}"
     f"QPushButton:hover {{ background-color: #3a3a3a; }}"
-    f"QPushButton:focus {{ border: 2px solid {COLORS['information']}; }}"
+    f'QPushButton[keyboardFocus="true"]:focus {{ border: 2px solid {COLORS["information"]}; }}'
 )
 
 

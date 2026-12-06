@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+from collections import OrderedDict
 from collections.abc import Callable
 import subprocess
 import sys
@@ -41,9 +42,11 @@ from .dialogs import add_output_tracks_dialog
 from .page import TopologyPage
 
 if TYPE_CHECKING:
+    from ..analysis.worker import DecodedAudioCacheEntry
     from ..detail.playback import PlaybackController
 
 log = logging.getLogger(__name__)
+_MULTI_FILE_CACHE_MAX_BYTES = 512 * 1024 * 1024  # 512 MiB bounded float32 LRU cache
 
 
 class TopologyController(QObject):
@@ -76,7 +79,7 @@ class TopologyController(QObject):
         self._sel_side: str | None = None
         self._selected_side: str | None = None
         self._syncing_scroll = False
-        self._wf_expanded = False
+        self._wf_expanded = True
         self._sel_timer = QTimer(self.page)
         self._sel_timer.setSingleShot(True)
         self._sel_timer.setInterval(150)
@@ -93,6 +96,9 @@ class TopologyController(QObject):
         self.resolve_worker: Any = None
         self.multi_worker: Any = None
         self.cached_audio: tuple[str, Any, Any, int] | None = None
+        self._multi_file_cache: OrderedDict[str, DecodedAudioCacheEntry] = OrderedDict()
+        self._multi_file_cache_bytes: int = 0
+        self._multi_cache_epoch: int = 0
         self.cached_labels: list[str] | None = None
         self.cached_lane_sides: list[int | None] | None = None
         self.pending_labels: list[str] | None = None
@@ -188,6 +194,9 @@ class TopologyController(QObject):
         self.begin_waveform_request("none")
         self.cancel_preview_workers()
         self.cached_audio = None
+        self._multi_cache_epoch += 1
+        self._multi_file_cache.clear()
+        self._multi_file_cache_bytes = 0
         self.stop_preview(return_to_start=False)
         self.pending_sources = []
         self.page.wf_panel.waveform.set_audio(None, 44100)
@@ -203,6 +212,9 @@ class TopologyController(QObject):
     def dispose(self) -> None:
         """Stop all Phase 1 background threads cleanly before window close."""
         self.cancel_preview_workers()
+        self._multi_cache_epoch += 1
+        self._multi_file_cache.clear()
+        self._multi_file_cache_bytes = 0
         if isinstance(self.apply_worker, QThread) and isValid(self.apply_worker) and self.apply_worker.isRunning():
             cancel_apply = getattr(self.apply_worker, "cancel", None)
             if callable(cancel_apply):
@@ -1154,17 +1166,19 @@ class TopologyController(QObject):
         pan_law_db = parse_monitor_pan_law_db(
             self._state.config.get("app", {}).get("monitor_pan_law_db", DEFAULT_MONITOR_PAN_LAW)
         )
+        cache_epoch = self._multi_cache_epoch
         worker = TopoMultiAudioWorker(
             items,
             side,
             self._state.source_dir or "",
             parent=self,
             pan_law_db=pan_law_db,
+            file_cache=dict(self._multi_file_cache),
         )
         self.multi_worker = worker
         self.page.wf_panel.play_btn.setEnabled(self._wf_preview_ready)
         worker.completed.connect(
-            lambda display, playback, sr, labels, rid=request_id, w=worker: self.on_multi_done(
+            lambda display, playback, sr, labels, rid=request_id, w=worker, ep=cache_epoch: self.on_multi_done(
                 display,
                 playback,
                 sr,
@@ -1172,11 +1186,39 @@ class TopologyController(QObject):
                 rid,
                 lane_sides=list(w.lane_sides),
                 applied_gain_db=w.applied_gain_db,
+                newly_decoded=dict(w.newly_decoded),
+                cache_hits=list(w.cache_hits),
+                cache_epoch=ep,
             )
         )
         worker.error.connect(lambda msg, rid=request_id: self._on_multi_error(msg, rid))
         worker.finished.connect(worker.deleteLater)
         worker.start()
+
+    def _update_multi_file_cache(
+        self,
+        newly_decoded: dict[str, DecodedAudioCacheEntry] | None,
+        *,
+        cache_hits: list[str] | None = None,
+        cache_epoch: int | None = None,
+    ) -> None:
+        if cache_epoch is not None and cache_epoch != self._multi_cache_epoch:
+            return
+        for key in cache_hits or ():
+            if key in self._multi_file_cache:
+                self._multi_file_cache.move_to_end(key)
+        for key, entry in (newly_decoded or {}).items():
+            nbytes = int(entry.data.nbytes)
+            if nbytes > _MULTI_FILE_CACHE_MAX_BYTES:
+                continue
+            prev = self._multi_file_cache.pop(key, None)
+            if prev is not None:
+                self._multi_file_cache_bytes -= int(prev.data.nbytes)
+            self._multi_file_cache[key] = entry
+            self._multi_file_cache_bytes += nbytes
+        while self._multi_file_cache_bytes > _MULTI_FILE_CACHE_MAX_BYTES and self._multi_file_cache:
+            _old_key, old_entry = self._multi_file_cache.popitem(last=False)
+            self._multi_file_cache_bytes -= int(old_entry.data.nbytes)
 
     def on_multi_done(
         self,
@@ -1188,7 +1230,11 @@ class TopologyController(QObject):
         *,
         lane_sides: list[int | None] | None = None,
         applied_gain_db: float | None = None,
+        newly_decoded: dict[str, DecodedAudioCacheEntry] | None = None,
+        cache_hits: list[str] | None = None,
+        cache_epoch: int | None = None,
     ) -> None:
+        self._update_multi_file_cache(newly_decoded, cache_hits=cache_hits, cache_epoch=cache_epoch)
         if not self.is_current_waveform_request(request_id):
             log.debug("Discarding stale phase 1 multi-load for request #%s", request_id)
             return
@@ -1361,6 +1407,9 @@ class TopologyController(QObject):
 
     @Slot()
     def play_preview(self) -> None:
+        if self._sel_timer.isActive():
+            self._sel_timer.stop()
+            self._do_selection_changed()
         if not self.cached_audio:
             if self._has_pending_audio_load():
                 self.pending_play = True

@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import lru_cache
 import math
+import os
 
 import numpy as np
 
@@ -52,30 +54,62 @@ def format_monitor_pan_law_choice(value: object) -> str:
     return str(int(round(parse_monitor_pan_law_db(value))))
 
 
+_PARALLEL_SUM_MIN_SAMPLES: int = 262_144
+_SUBNORMAL_FLUSH_CHUNK: int = 262_144
+
+
 def _normalize_monitor_tracks(
     track_arrays: Sequence[np.ndarray],
 ) -> tuple[list[np.ndarray], int, int]:
-    """Validate and normalize monitoring inputs to finite 2-D float64 arrays."""
+    """Validate and normalize monitoring inputs to 2-D floating arrays."""
     if not track_arrays:
         raise ValueError("At least one track array is required for monitoring sum.")
     normalized: list[np.ndarray] = []
     max_samples = 0
     max_ch = 0
     for arr in track_arrays:
-        a = np.asarray(arr, dtype=np.float64)
+        raw = np.asarray(arr)
+        a = raw if raw.dtype in (np.float32, np.float64) else np.asarray(raw, dtype=np.float64)
         if a.ndim == 1:
             a = a[:, np.newaxis]
         elif a.ndim != 2 or a.shape[1] < 1:
             raise ValueError(f"Track audio must be 1-D or 2-D with >= 1 channel, got shape {a.shape}.")
-        if a.shape[0] > 0:
-            low = float(np.min(a))
-            high = float(np.max(a))
-            if not (math.isfinite(low) and math.isfinite(high)):
-                raise ValueError("Preview contains non-finite samples.")
         normalized.append(a)
         max_samples = max(max_samples, a.shape[0])
         max_ch = max(max_ch, a.shape[1])
     return normalized, max_samples, max_ch
+
+
+def _assert_inputs_finite(normalized: Sequence[np.ndarray]) -> None:
+    """Distinguish non-finite input samples from summation overflow on the rare non-finite path."""
+    for a in normalized:
+        if a.shape[0] == 0:
+            continue
+        low = float(np.min(a))
+        high = float(np.max(a))
+        if not (math.isfinite(low) and math.isfinite(high)):
+            raise ValueError("Preview contains non-finite samples.")
+
+
+def _accumulate_monitor_slice(
+    normalized: Sequence[np.ndarray],
+    out: np.ndarray,
+    out_ch: int,
+    pan_gain: float,
+    start: int,
+    end: int,
+) -> None:
+    """Accumulate all tracks into disjoint output slice ``out[start:end]``."""
+    target = out[start:end]
+    with np.errstate(over="ignore", invalid="ignore"):
+        for a in normalized:
+            if a.shape[0] <= start:
+                continue
+            seg = a[start:min(end, a.shape[0])]
+            if out_ch == 1:
+                target[:seg.shape[0], 0] += seg[:, 0]
+            else:
+                _fold_track_to_stereo(seg, pan_gain, target)
 
 
 def _fold_track_to_stereo(arr: np.ndarray, pan_gain: float, out: np.ndarray) -> None:
@@ -88,36 +122,37 @@ def _fold_track_to_stereo(arr: np.ndarray, pan_gain: float, out: np.ndarray) -> 
         out[:n, 0] += mono
         out[:n, 1] += mono
     elif ch == 2:
-        out[:n, 0] += arr[:, 0]
-        out[:n, 1] += arr[:, 1]
-    elif ch == 3:
-        # LCR: Left, Right, centered Center
-        center = arr[:, 2] if pan_gain == 1.0 else arr[:, 2] * pan_gain
-        out[:n, 0] += arr[:, 0] + center
-        out[:n, 1] += arr[:, 1] + center
-    elif ch == 5:
-        # 5.0 (SMPTE L, R, C, Ls, Rs): ITU-R BS.775 -3 dB Center and Surround
-        center = arr[:, 2] * _ITU_FOLD_GAIN
-        out[:n, 0] += arr[:, 0] + center + arr[:, 3] * _ITU_FOLD_GAIN
-        out[:n, 1] += arr[:, 1] + center + arr[:, 4] * _ITU_FOLD_GAIN
-    elif ch == 6:
-        # 5.1 (SMPTE L, R, C, LFE, Ls, Rs): BS.775-style symmetric fold (centered C & LFE)
-        center_lfe = (arr[:, 2] + arr[:, 3]) * _ITU_FOLD_GAIN
-        out[:n, 0] += arr[:, 0] + center_lfe + arr[:, 4] * _ITU_FOLD_GAIN
-        out[:n, 1] += arr[:, 1] + center_lfe + arr[:, 5] * _ITU_FOLD_GAIN
-    elif ch == 8:
-        # 7.1 (SMPTE L, R, C, LFE, BL, BR, SL, SR): symmetric centered C/LFE + -3 dB surrounds
-        center_lfe = (arr[:, 2] + arr[:, 3]) * _ITU_FOLD_GAIN
-        out[:n, 0] += arr[:, 0] + center_lfe + (arr[:, 4] + arr[:, 6]) * _ITU_FOLD_GAIN
-        out[:n, 1] += arr[:, 1] + center_lfe + (arr[:, 5] + arr[:, 7]) * _ITU_FOLD_GAIN
+        out[:n] += arr
     else:
-        pair_count = (ch // 2) * 2
-        out[:n, 0] += np.sum(arr[:, 0:pair_count:2], axis=1)
-        out[:n, 1] += np.sum(arr[:, 1:pair_count:2], axis=1)
-        if ch % 2 == 1:
-            tail = arr[:, -1] if pan_gain == 1.0 else arr[:, -1] * pan_gain
-            out[:n, 0] += tail
-            out[:n, 1] += tail
+        arr64 = np.asarray(arr, dtype=np.float64)
+        if ch == 3:
+            # LCR: Left, Right, centered Center
+            center = arr64[:, 2] if pan_gain == 1.0 else arr64[:, 2] * pan_gain
+            out[:n, 0] += arr64[:, 0] + center
+            out[:n, 1] += arr64[:, 1] + center
+        elif ch == 5:
+            # 5.0 (SMPTE L, R, C, Ls, Rs): ITU-R BS.775 -3 dB Center and Surround
+            center = arr64[:, 2] * _ITU_FOLD_GAIN
+            out[:n, 0] += arr64[:, 0] + center + arr64[:, 3] * _ITU_FOLD_GAIN
+            out[:n, 1] += arr64[:, 1] + center + arr64[:, 4] * _ITU_FOLD_GAIN
+        elif ch == 6:
+            # 5.1 (SMPTE L, R, C, LFE, Ls, Rs): BS.775-style symmetric fold (centered C & LFE)
+            center_lfe = (arr64[:, 2] + arr64[:, 3]) * _ITU_FOLD_GAIN
+            out[:n, 0] += arr64[:, 0] + center_lfe + arr64[:, 4] * _ITU_FOLD_GAIN
+            out[:n, 1] += arr64[:, 1] + center_lfe + arr64[:, 5] * _ITU_FOLD_GAIN
+        elif ch == 8:
+            # 7.1 (SMPTE L, R, C, LFE, BL, BR, SL, SR): symmetric centered C/LFE + -3 dB surrounds
+            center_lfe = (arr64[:, 2] + arr64[:, 3]) * _ITU_FOLD_GAIN
+            out[:n, 0] += arr64[:, 0] + center_lfe + (arr64[:, 4] + arr64[:, 6]) * _ITU_FOLD_GAIN
+            out[:n, 1] += arr64[:, 1] + center_lfe + (arr64[:, 5] + arr64[:, 7]) * _ITU_FOLD_GAIN
+        else:
+            pair_count = (ch // 2) * 2
+            out[:n, 0] += np.sum(arr64[:, 0:pair_count:2], axis=1, dtype=np.float64)
+            out[:n, 1] += np.sum(arr64[:, 1:pair_count:2], axis=1, dtype=np.float64)
+            if ch % 2 == 1:
+                tail = arr64[:, -1] if pan_gain == 1.0 else arr64[:, -1] * pan_gain
+                out[:n, 0] += tail
+                out[:n, 1] += tail
 
 
 def _apply_uniform_leveling(
@@ -144,7 +179,9 @@ def _apply_uniform_leveling(
         half_gain = 10.0 ** (applied_gain_db / 40.0)
         out *= half_gain
         out *= half_gain
-    out[np.abs(out) < _DEVICE_MIN_NORMAL] = 0.0
+    for s in range(0, out.shape[0], _SUBNORMAL_FLUSH_CHUNK):
+        chunk = out[s : s + _SUBNORMAL_FLUSH_CHUNK]
+        chunk[np.abs(chunk) < _DEVICE_MIN_NORMAL] = 0.0
     return applied_gain_db
 
 
@@ -182,21 +219,22 @@ def sum_tracks_for_monitoring(
     out = np.zeros((max_samples, out_ch), dtype=np.float64)
     pan_gain = 10.0 ** (pan_law_db / 20.0)
 
-    with np.errstate(over="ignore", invalid="ignore"):
-        for a in normalized:
-            if out_ch == 1:
-                if a.shape[0] > 0:
-                    out[:a.shape[0], 0] += a[:, 0]
-            else:
-                _fold_track_to_stereo(a, pan_gain, out)
-
     if max_samples == 0:
         audio = out[:, 0] if out_ch == 1 else out
         return MonitorSumResult(audio=audio, raw_peak=0.0, applied_gain_db=0.0, pan_law_db=pan_law_db)
 
+    n_workers = min(4, os.cpu_count() or 1)
+    if max_samples >= _PARALLEL_SUM_MIN_SAMPLES and len(normalized) >= 2 and n_workers > 1:
+        slices = [(i * max_samples // n_workers, (i + 1) * max_samples // n_workers) for i in range(n_workers)]
+        with ThreadPoolExecutor(max_workers=n_workers) as pool:
+            list(pool.map(lambda sl: _accumulate_monitor_slice(normalized, out, out_ch, pan_gain, sl[0], sl[1]), slices))
+    else:
+        _accumulate_monitor_slice(normalized, out, out_ch, pan_gain, 0, max_samples)
+
     low = float(np.min(out))
     high = float(np.max(out))
     if not (math.isfinite(low) and math.isfinite(high)):
+        _assert_inputs_finite(normalized)
         raise ValueError("Monitoring sum overflowed to non-finite samples.")
     raw_peak = max(-low, high)
     applied_gain_db = _apply_uniform_leveling(

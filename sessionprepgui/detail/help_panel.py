@@ -133,7 +133,7 @@ class FileReportPane(QWidget):
             }}
             QToolButton#detectorHelpClose {{ background:transparent; border:1px solid transparent; padding:0; }}
             QToolButton#detectorHelpClose:hover {{ background:{COLORS["accent"]}; }}
-            QToolButton#detectorHelpClose:focus {{ border-color:{COLORS["information"]}; }}
+            QToolButton#detectorHelpClose[keyboardFocus="true"]:focus {{ border-color:{COLORS["information"]}; }}
         """)
         panel_layout = QVBoxLayout(panel)
         panel_layout.setContentsMargins(0, 0, 0, 0)

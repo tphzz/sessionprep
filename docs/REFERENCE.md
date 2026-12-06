@@ -451,7 +451,7 @@ SessionPrep supports two session-level fader balance modes via the Phase 1 toolb
 
 #### Collapsible & detached preview
 
-Waveform preview is a local disclosure drawer in Track Layout (collapsed by default to maximize tree height), File detail, and Phase 3 DAW Transfer. Reopening restores waveform, cursor, zoom, and proportional splitter height.
+Waveform preview is a local disclosure drawer in Track Layout (expanded by default for immediate multi-track auditioning), File detail, and Phase 3 DAW Transfer. Reopening restores waveform, cursor, zoom, and proportional splitter height.
 
 When many channels are active in Waveform mode, each lane keeps a `40 px` minimum height with per-lane labels, a pinned bottom time axis, and vertical scrolling (static per-lane dB ticks auto-hide below `48 px` lane height while hover dBFS readouts stay active). Detaching pops the live panel into a floating window that follows the active phase tab without reloading playback, zoom, scroll, or overlays.
 

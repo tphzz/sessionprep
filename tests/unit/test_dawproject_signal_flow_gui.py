@@ -319,10 +319,10 @@ def test_dawproject_signal_flow_table_graph_and_unity_path_equation(tmp_path):
         panel.set_daw_context("dawproject", fader_ceiling_db=6.0, apply_trim_gain=True)
         panel.show_graph(g_cal, staging_enabled=True)
         assert panel.table.horizontalHeaderItem(3).text() == "Slot 1 Trim"
-        assert "Trim: Calibrated" in panel.target_label.text()
-        assert "(Exp.)" not in panel.target_label.text()
-        assert "Ceiling: +6.0 dB" in panel.target_label.text()
-        assert "Atomic .dawproject ZIP export" in panel.footer_label.text()
+        assert "Trim: Calibrated" in panel.status_pill.toolTip()
+        assert "(Exp.)" not in panel.status_pill.toolTip()
+        assert "Ceiling: +6.0 dB" in panel.status_pill.toolTip()
+        assert "Atomic .dawproject ZIP export" in panel.status_pill.toolTip()
         assert panel._spin_by_bus and all(s.maximum() == pytest.approx(6.0) for s in panel._spin_by_bus.values())
         for card in panel.graph_view._card_items.values():
             labels = [lbl for lbl, _val, _col in card._lines]
@@ -336,7 +336,7 @@ def test_dawproject_signal_flow_table_graph_and_unity_path_equation(tmp_path):
         panel._update_path_bar("cVOX")
         assert "Trim" in panel.path_bar.text()
         assert " CG " not in panel.path_bar.text()
-        assert "Unity 0.0 dB" in panel.target_label.text()
+        assert "Unity 0.0 dB" in panel.status_pill.toolTip()
     finally:
         dispose_window(panel)
 
@@ -376,7 +376,9 @@ def test_dawproject_signal_flow_controller_async_worker(tmp_path):
         sf_ctrl._worker.wait(5000)
         app.processEvents()
         assert done and "nodes" in done[-1]
-        assert "buses staged" in tabs.tabText(1) or "1 bus staged" in tabs.tabText(1)
+        assert tabs.tabText(1) == "Signal Flow"
+        assert "staged" in panel.status_pill.text()
+        assert "buses" in panel.status_pill.toolTip() or "1 bus" in panel.status_pill.toolTip()
     finally:
         sf_ctrl.dispose()
         dispose_window(tabs)

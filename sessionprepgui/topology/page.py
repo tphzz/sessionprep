@@ -45,8 +45,8 @@ class TopologyPage(QWidget):
         self.v_splitter.addWidget(h_splitter)
         self.v_splitter.addWidget(self.wf_panel)
         self.v_splitter.setCollapsible(1, False)
-        self.v_splitter.setSizes([700, 300])
-        self.wf_panel.set_expanded(False)
+        self.v_splitter.setSizes([680, 260])
+        self.wf_panel.set_expanded(True)
         self.main_layout.addWidget(self.v_splitter, 1)
 
     def _build_toolbar(self, recursive_scan: bool) -> QToolBar:

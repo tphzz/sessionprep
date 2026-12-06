@@ -134,7 +134,7 @@ class DawSetupPage(QWidget):
         self.strip_toggle_btn.setStyleSheet(
             "QToolButton { padding: 0 8px; border: 2px solid transparent; border-radius: 3px; }"
             "QToolButton:checked { background-color: #1b4146; color: #5ae6e6; border: 1px solid #389499; }"
-            f"QToolButton:focus, QToolButton:checked:focus {{ border: 2px solid {COLORS['information']}; }}"
+            f'QToolButton[keyboardFocus="true"]:focus, QToolButton:checked[keyboardFocus="true"]:focus {{ border: 2px solid {COLORS["information"]}; }}'
         )
         panel.add_header_tool_button(self.strip_toggle_btn)
 
@@ -382,7 +382,7 @@ class DawSetupPage(QWidget):
         self.open_pt_settings_btn = FormActionButton("Open Pro Tools Settings\u2026")
         self.open_pt_settings_btn.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.open_pt_settings_btn.setStyleSheet(
-            f"QPushButton:focus {{ border: 2px solid {COLORS['information']}; }}"
+            f'QPushButton[keyboardFocus="true"]:focus {{ border: 2px solid {COLORS["information"]}; }}'
         )
         lay.addWidget(self.open_pt_settings_btn)
         w_lay.addWidget(banner)
@@ -407,7 +407,7 @@ class DawSetupPage(QWidget):
         self.open_log_btn = FormActionButton("Open Log Viewer")
         self.open_log_btn.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.open_log_btn.setStyleSheet(
-            f"QPushButton:focus {{ border: 2px solid {COLORS['information']}; }}"
+            f'QPushButton[keyboardFocus="true"]:focus {{ border: 2px solid {COLORS["information"]}; }}'
         )
         r_lay.addWidget(self.open_log_btn)
         banner.hide()
@@ -460,7 +460,7 @@ class DawSetupPage(QWidget):
             f"QPushButton {{ border: 2px solid transparent; background: transparent; "
             f"color: {COLORS['information']}; font-weight: bold; padding: 0px 2px; border-radius: 2px; }}"
             f"QPushButton:hover {{ text-decoration: underline; }}"
-            f"QPushButton:focus {{ border: 2px solid {COLORS['information']}; }}"
+            f'QPushButton[keyboardFocus="true"]:focus {{ border: 2px solid {COLORS["information"]}; }}'
             f"QPushButton:disabled {{ color: {COLORS['dim']}; }}"
         )
         s_lay.addWidget(self.edit_config_btn)

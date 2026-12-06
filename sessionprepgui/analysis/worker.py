@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import dataclass, replace
 import logging
+import os
 import threading
 
 import numpy as np
@@ -535,6 +536,20 @@ class TopoAudioResolveWorker(QThread):
             self.error.emit(str(exc))
 
 
+@dataclass(frozen=True)
+class DecodedAudioCacheEntry:
+    """Stat-validated immutable float32 decoded audio cache entry."""
+
+    sig: tuple[int, int]
+    data: np.ndarray
+    samplerate: int
+
+
+def normalize_audio_cache_key(path: str) -> str:
+    """Return a canonical cross-tree cache key for an audio file path."""
+    return os.path.normcase(os.path.abspath(path))
+
+
 class TopoMultiAudioWorker(QThread):
     """Load multiple tracks and produce stacked display + downmixed playback.
 
@@ -554,6 +569,7 @@ class TopoMultiAudioWorker(QThread):
         parent=None,
         *,
         pan_law_db: float = -3.0,
+        file_cache: dict[str, DecodedAudioCacheEntry] | None = None,
     ):
         """
         Parameters
@@ -567,22 +583,26 @@ class TopoMultiAudioWorker(QThread):
             Root directory for source audio files.
         pan_law_db : float
             Mono-to-stereo centering pan law in dB (e.g. ``-3.0``, ``0.0``, ``-6.0``).
+        file_cache : dict | None
+            Optional read-only snapshot mapping normalized path -> ``DecodedAudioCacheEntry``.
         """
         super().__init__(parent)
         self._items = items
         self._side = side
         self._source_dir = source_dir
         self._pan_law_db = float(pan_law_db)
+        self._file_cache = dict(file_cache) if file_cache else {}
         self._cancelled = False
         self.lane_sides: list[int | None] = []
         self.applied_gain_db: float = 0.0
+        self.newly_decoded: dict[str, DecodedAudioCacheEntry] = {}
+        self.cache_hits: list[str] = []
 
     def cancel(self):
         self._cancelled = True
 
-    def _load_required_files(self) -> dict[str, tuple] | None:
+    def _load_required_files(self) -> dict[str, tuple[np.ndarray, int]] | None:
         from concurrent.futures import ThreadPoolExecutor, as_completed
-        import os
         import soundfile as sf
 
         required_files: set[str] = set()
@@ -593,28 +613,41 @@ class TopoMultiAudioWorker(QThread):
                 for src in item[0].sources:
                     required_files.add(os.path.join(self._source_dir, src.input_filename))
 
-        audio_cache: dict[str, tuple] = {}
-        max_workers = min(8, os.cpu_count() or 1)
-        log.debug(
-            "[Trace] TopoMultiAudioWorker loading %d unique files with %d workers",
-            len(required_files),
-            max_workers,
-        )
-        with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            fut_to_path = {pool.submit(sf.read, path, dtype="float64"): path for path in required_files}
-            for fut in as_completed(fut_to_path):
-                if self._cancelled:
-                    pool.shutdown(wait=False, cancel_futures=True)
-                    return None
-                path = fut_to_path[fut]
-                data, file_sr = fut.result()
-                log.debug(
-                    "[Trace] TopoMultiAudioWorker loaded '%s'. Shape: %s, %.1f MB",
-                    os.path.basename(path),
-                    data.shape,
-                    data.nbytes / (1024 * 1024),
-                )
-                audio_cache[path] = (data, file_sr)
+        audio_cache: dict[str, tuple[np.ndarray, int]] = {}
+        to_read: list[tuple[str, str, tuple[int, int] | None]] = []
+        for path in required_files:
+            key = normalize_audio_cache_key(path)
+            sig: tuple[int, int] | None = None
+            try:
+                st = os.stat(path)
+                sig = (st.st_mtime_ns, st.st_size)
+            except OSError:
+                sig = None
+            cached = self._file_cache.get(key)
+            if sig is not None and cached is not None and cached.sig == sig:
+                audio_cache[path] = (cached.data, cached.samplerate)
+                self.cache_hits.append(key)
+            else:
+                to_read.append((path, key, sig))
+        self._file_cache.clear()
+
+        if to_read:
+            max_workers = min(8, os.cpu_count() or 1, len(to_read))
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                fut_to_info = {
+                    pool.submit(sf.read, path, dtype="float32"): (path, key, sig)
+                    for path, key, sig in to_read
+                }
+                for fut in as_completed(fut_to_info):
+                    if self._cancelled:
+                        pool.shutdown(wait=False, cancel_futures=True)
+                        return None
+                    path, key, sig = fut_to_info[fut]
+                    data, file_sr = fut.result()
+                    data.setflags(write=False)
+                    audio_cache[path] = (data, file_sr)
+                    if sig is not None:
+                        self.newly_decoded[key] = DecodedAudioCacheEntry(sig=sig, data=data, samplerate=file_sr)
         return None if self._cancelled else audio_cache
 
     @staticmethod
@@ -698,13 +731,10 @@ class TopoMultiAudioWorker(QThread):
         max_samples = max(a.shape[0] for a in track_arrays)
         for a in track_arrays:
             if a.shape[0] < max_samples:
-                pad = np.zeros((max_samples - a.shape[0], a.shape[1]), dtype=np.float64)
+                pad = np.zeros((max_samples - a.shape[0], a.shape[1]), dtype=a.dtype)
                 a = np.vstack([a, pad])
-            if a.shape[1] == 1 and a.flags.c_contiguous:
-                display_audio.append(a[:, 0])
-            else:
-                for c in range(a.shape[1]):
-                    display_audio.append(np.ascontiguousarray(a[:, c]))
+            for c in range(a.shape[1]):
+                display_audio.append(a[:, c])
 
         summed = sum_tracks_for_monitoring(track_arrays, pan_law_db=pan_law_db)
         labels = [lbl for lst in track_labels_list for lbl in lst]
