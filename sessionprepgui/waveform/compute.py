@@ -117,7 +117,7 @@ class WaveformLoadWorker(QThread):
     failed = Signal(str)
     settled = Signal()
 
-    def __init__(self, audio_data: np.ndarray, samplerate: int,
+    def __init__(self, audio_data: np.ndarray | list[np.ndarray] | None, samplerate: int,
                  rms_window_samples: int, *,
                  spec_n_fft: int = _SPEC_N_FFT,
                  spec_window: str = "hann",

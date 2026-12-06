@@ -123,6 +123,7 @@ class TrackTableController(QObject):
     """Owns Phase 2 track table & Phase 3 setup table population, cell widgets, and batch edits."""
 
     track_selected = Signal(object)                    # TrackContext
+    tracks_selection_changed = Signal(list)            # list[TrackContext]
     file_report_refresh_requested = Signal(object)     # TrackContext | None
     waveform_issues_refresh_requested = Signal()
     track_repairs_requested = Signal(object)           # TrackContext
@@ -193,6 +194,30 @@ class TrackTableController(QObject):
         track = next((t for t in session.tracks if t.filename == fname_item.text()), None)
         if track:
             self.track_selected.emit(track)
+
+    @Slot()
+    def on_selection_changed(self) -> None:
+        session = self._state.session
+        if not session:
+            return
+        sel_model = self._track_table.selectionModel()
+        if sel_model is None:
+            return
+        track_map = {t.filename: t for t in session.tracks}
+        selected: list[Any] = []
+        seen: set[str] = set()
+        for idx in sorted(sel_model.selectedRows(), key=lambda i: i.row()):
+            item = self._track_table.item(idx.row(), TrackCol.FILE)
+            if item is None:
+                continue
+            fname = item.text()
+            if fname in seen:
+                continue
+            trk = track_map.get(fname)
+            if trk is not None:
+                seen.add(fname)
+                selected.append(trk)
+        self.tracks_selection_changed.emit(selected)
 
     def find_table_row(self, filename: str) -> int:
         for row in range(self._track_table.rowCount()):

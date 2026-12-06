@@ -29,6 +29,7 @@ from ..tracks.table_widgets import TrackCol, _PHASE_ANALYSIS, _PHASE_SETUP, _PHA
 from ..waveform.compute import WaveformLoadWorker
 from ..waveform.detach import WaveformDetachController
 from ..waveform.peakcache import peak_source_key
+from .multi_waveform import Phase2MultiWaveformCoordinator
 from .report import visualizable_issues
 
 if TYPE_CHECKING:
@@ -111,6 +112,17 @@ class TrackDetailController(QObject):
         self._corrected_overlay_track: Any = None
         self._corrected_overlay_labels: set[str] = set()
         self._phase_active: bool = False
+        self._selected_tracks: list[Any] = []
+        self._pending_single_load_track: Any = None
+        self.multi_wf = Phase2MultiWaveformCoordinator(
+            state,
+            shell,
+            wf_panel,
+            playback,
+            on_stop_single=self.stop,
+            parent=self,
+        )
+        self.multi_wf.peak_prioritize_requested.connect(self.peak_prioritize_requested.emit)
         parent_splitter = wf_panel.parentWidget() if isinstance(wf_panel, QWidget) else None
         self.detach_ctrl: WaveformDetachController | None = (
             WaveformDetachController(
@@ -123,8 +135,7 @@ class TrackDetailController(QObject):
             if isinstance(parent_splitter, QSplitter)
             else None
         )
-        if self.detach_ctrl is not None and self._detail_tabs is not None:
-            self._detail_tabs.currentChanged.connect(lambda _idx: self._sync_detach_visibility())
+        if self.detach_ctrl is not None:
             self._sync_detach_visibility()
         if self._summary_view is not None and hasattr(self._summary_view, "balanceToggleRequested"):
             self._summary_view.balanceToggleRequested.connect(self.balance_toggle_requested.emit)
@@ -132,24 +143,24 @@ class TrackDetailController(QObject):
             self._file_report.balanceToggleRequested.connect(self.balance_toggle_requested.emit)
 
     def set_phase_active(self, active: bool) -> None:
-        """Follow Phase 2 + File sub-tab visibility for any detached waveform window."""
+        """Follow Phase 2 visibility across all 4 detail tabs for any detached waveform window."""
         self._phase_active = bool(active)
         self._sync_detach_visibility()
 
     def _sync_detach_visibility(self) -> None:
         if self.detach_ctrl is not None:
-            on_file_tab = self._detail_tabs is None or self._detail_tabs.currentIndex() == _TAB_FILE
-            self.detach_ctrl.set_owner_active(self._phase_active and on_file_tab)
+            self.detach_ctrl.set_owner_active(self._phase_active)
 
     def _toggle_phase2_playback(self) -> None:
         preview = self._repair_preview
         if self._playback.is_playing or (preview is not None and preview.pending_play is not None):
             self.stop()
-        elif self._state.current_track is not None:
+        elif self.multi_wf.can_play or self._state.current_track is not None:
             self.play()
 
     def dispose(self) -> None:
         """Stop all detail waveform/audio load threads cleanly."""
+        self.multi_wf.dispose()
         if self.detach_ctrl is not None:
             self.detach_ctrl.dispose()
         for attr in ("wf_worker", "audio_load_worker"):
@@ -174,6 +185,8 @@ class TrackDetailController(QObject):
     def clear_workspace(self) -> None:
         self.stop()
         self._cancel_load_workers()
+        self._selected_tracks = []
+        self.multi_wf.clear(clear_cache=True)
         self.pending_detector_visualization = None
         self.waveform_context_generation = None
         self.waveform_unavailable_generation = None
@@ -275,6 +288,8 @@ class TrackDetailController(QObject):
                     self._track_table.clearSelection()
                     self._track_table.setCurrentCell(row, TrackCol.FILE)
                     self._track_table.selectRow(row)
+                self._selected_tracks = [track]
+                self.multi_wf.clear(clear_cache=False)
                 self._track_table.scrollToItem(item)
                 self.show_track_detail(track)
                 self._file_review.back_to_findings()
@@ -299,7 +314,14 @@ class TrackDetailController(QObject):
         self.refresh_file_report(track)
         self._detail_tabs.setTabEnabled(_TAB_FILE, True)
         self._detail_tabs.setCurrentIndex(_TAB_FILE)
-        QTimer.singleShot(0, lambda: self.load_waveform(track))
+        self._pending_single_load_track = track
+        QTimer.singleShot(0, lambda t=track: self._run_deferred_waveform_load(t))
+
+    def _run_deferred_waveform_load(self, track: Any) -> None:
+        if self._pending_single_load_track is not track:
+            return
+        self._pending_single_load_track = None
+        self.load_waveform(track)
 
     # ── Waveform loading ─────────────────────────────────────────────────
 
@@ -337,8 +359,7 @@ class TrackDetailController(QObject):
 
         self.refresh_waveform_issues()
         self.apply_pending_detector_visualization()
-        if self._detail_tabs.currentIndex() == _TAB_FILE:
-            self._wf_panel.set_content_available(True)
+        self._wf_panel.set_content_available(True)
         self._wf_panel.play_btn.setEnabled(False)
         self.update_time_label(0)
 
@@ -349,16 +370,68 @@ class TrackDetailController(QObject):
         self._wf_panel.waveform.set_loading(False)
         self._wf_panel.waveform.set_audio(None, 44100)
         self.update_overlay_menu([])
-        if self._detail_tabs.currentIndex() == _TAB_FILE:
-            self._wf_panel.set_content_available(False)
+        self._wf_panel.set_content_available(False)
         self._wf_panel.play_btn.setEnabled(False)
         self.update_time_label(0)
+
+    @Slot(list)
+    def on_tracks_selection_changed(self, tracks: list[Any]) -> None:
+        """Switch Phase 2 full-width waveform between single-track detail and multi-track stack."""
+        valid = [
+            t for t in tracks
+            if t is not None and getattr(t, "status", None) == "OK" and os.path.isfile(t.filepath)
+        ]
+        if len(valid) >= 2:
+            self._selected_tracks = list(valid)
+            self._pending_single_load_track = None
+            self._cancel_load_workers()
+            if self._repair_preview is not None:
+                self._repair_preview.clear_material()
+                self._repair_preview.track = None
+                self._repair_preview.displayed = False
+            self.multi_wf.load_tracks(valid)
+            return
+        self._selected_tracks = list(valid)
+        was_multi = self.multi_wf.active
+        self.multi_wf.clear(clear_cache=False)
+        if len(valid) == 1 and was_multi:
+            target = valid[0]
+            if target is not self._state.current_track:
+                self._state.current_track = target
+                self.refresh_file_report(target)
+                self._detail_tabs.setTabEnabled(_TAB_FILE, True)
+            if self._pending_single_load_track is not target:
+                self._pending_single_load_track = None
+                self.load_waveform(target)
+
+    def _focus_single_track_for_inspection(self) -> None:
+        """Exit multi-track mode and select only ``current_track`` before single-track inspection."""
+        track = self._state.current_track
+        if not self.multi_wf.active or track is None:
+            return
+        self._selected_tracks = [track]
+        self.multi_wf.clear(clear_cache=False)
+        row = self._on_find_table_row(track.filename) if self._on_find_table_row else -1
+        if row >= 0:
+            with QSignalBlocker(self._track_table):
+                self._track_table.clearSelection()
+                self._track_table.setCurrentCell(row, TrackCol.FILE)
+                self._track_table.selectRow(row)
+        self.load_waveform(track)
+
+    def on_monitor_pan_law_changed(self) -> None:
+        """Rebuild Phase 2 multi-track calibrated sum when monitor pan law changes."""
+        self.multi_wf.on_monitor_pan_law_changed()
 
     def load_waveform(self, track: Any) -> None:
         """Start background waveform loading for *track*."""
         t0 = time.perf_counter()
         if self._state.current_track is not track or track is None:
             return
+        if len(self._selected_tracks) >= 2:
+            self.multi_wf.load_tracks(self._selected_tracks)
+            return
+        self.multi_wf.clear(clear_cache=False)
         if self._repair_preview is not None and hasattr(track, "repair_recipe"):
             self._repair_preview.select(track)
             return
@@ -434,6 +507,9 @@ class TrackDetailController(QObject):
 
     @Slot(str)
     def on_display_mode_changed(self, mode: str) -> None:
+        if self.multi_wf.active:
+            self.multi_wf.on_display_mode_changed(mode)
+            return
         if self._repair_preview is not None and self._repair_preview.track is not None:
             self._repair_preview.request()
             return
@@ -482,6 +558,8 @@ class TrackDetailController(QObject):
 
     def on_peak_file_done(self, source_key: str, peak_data: Any) -> None:
         """Push newly built peak data into the Phase 2 waveform if matching."""
+        if self.multi_wf.active:
+            return
         cur_track = self._state.current_track
         if not cur_track or peak_source_key(cur_track.filepath) != source_key:
             return
@@ -496,6 +574,8 @@ class TrackDetailController(QObject):
             wf.set_preview_mode(cur_track.channels, cur_track.total_samples, cur_track.samplerate, peak_data)
 
     def refresh_repair_preview(self, track: Any) -> None:
+        if self.multi_wf.active:
+            return
         if track is self._state.current_track and track is not None and self._repair_preview is not None:
             sample = self._playback.current_sample() if self._playback.is_playing else None
             self.stop()
@@ -601,6 +681,7 @@ class TrackDetailController(QObject):
         """Expand the waveform panel and move the cursor to *sample_index*."""
         if not self.visualization_context_is_current() or sample_index < 0:
             return
+        self._focus_single_track_for_inspection()
         self._wf_panel.set_expanded(True)
         wf = self._wf_panel.waveform
         wf.center_on_sample(sample_index)
@@ -634,6 +715,7 @@ class TrackDetailController(QObject):
     def visualize_detector(self, key: str) -> None:
         if not self.visualization_context_is_current():
             return
+        self._focus_single_track_for_inspection()
         if not self._file_report.visualization_labels(key):
             return
         issues = self.detector_visualization_issues(key)
@@ -689,6 +771,7 @@ class TrackDetailController(QObject):
         track = self._state.current_track
         if not self.visualization_context_is_current() or track is None or not track.repair_recipe.active:
             return
+        self._focus_single_track_for_inspection()
         self._wf_panel._choose_source(corrected)
         issues = self.detector_visualization_issues(key)
         if issues:
@@ -764,6 +847,10 @@ class TrackDetailController(QObject):
 
     @Slot(QAction)
     def on_spec_fft_changed(self, action: QAction) -> None:
+        if self.multi_wf.active:
+            self._wf_panel.waveform._spec_renderer.set_n_fft(int(action.data()))
+            self.multi_wf.recompute_spectrogram()
+            return
         if self._repair_preview and self._repair_preview.track:
             self._wf_panel.waveform._spec_renderer.set_n_fft(int(action.data()))
             self._repair_preview.request()
@@ -772,6 +859,10 @@ class TrackDetailController(QObject):
 
     @Slot(QAction)
     def on_spec_window_changed(self, action: QAction) -> None:
+        if self.multi_wf.active:
+            self._wf_panel.waveform._spec_renderer.set_window(action.data())
+            self.multi_wf.recompute_spectrogram()
+            return
         if self._repair_preview and self._repair_preview.track:
             self._wf_panel.waveform._spec_renderer.set_window(action.data())
             self._repair_preview.request()
@@ -811,7 +902,9 @@ class TrackDetailController(QObject):
                 return
             self._playback.stop()
             self._wf_panel.stop_btn.setEnabled(False)
-            if self._state.current_track is not None:
+            if self.multi_wf.active:
+                self._wf_panel.play_btn.setEnabled(self.multi_wf.can_play)
+            elif self._state.current_track is not None and (not preview or preview.audition is not None):
                 self._wf_panel.play_btn.setEnabled(True)
             if self._topology_ctrl is not None:
                 self._topology_ctrl.stop_preview(return_to_start=False)
@@ -820,11 +913,19 @@ class TrackDetailController(QObject):
         if self._shell.current_phase() == _PHASE_TOPOLOGY:
             if self._topology_ctrl is not None:
                 self._topology_ctrl.toggle_playback()
-        elif self._shell.current_phase() == _PHASE_ANALYSIS and self._state.current_track is not None:
+        elif self._shell.current_phase() == _PHASE_ANALYSIS and (
+            self.multi_wf.can_play or self._state.current_track is not None
+        ):
             self.play()
 
     @Slot()
     def play(self) -> None:
+        if self.multi_wf.active:
+            if not self.multi_wf.can_play:
+                return
+            self.stop()
+            self.multi_wf.play()
+            return
         track = self._state.current_track
         if track is None:
             return
@@ -852,7 +953,9 @@ class TrackDetailController(QObject):
         start_sample = self._playback.play_start_sample
         self._playback.stop()
         self._wf_panel.stop_btn.setEnabled(False)
-        if self._state.current_track is not None and (not preview or preview.audition is not None):
+        if self.multi_wf.active:
+            self._wf_panel.play_btn.setEnabled(self.multi_wf.can_play)
+        elif self._state.current_track is not None and (not preview or preview.audition is not None):
             self._wf_panel.play_btn.setEnabled(True)
         if was_playing:
             self._wf_panel.waveform.set_cursor(start_sample)
@@ -879,7 +982,9 @@ class TrackDetailController(QObject):
             self._topology_ctrl.stop_preview()
             return
         self._wf_panel.stop_btn.setEnabled(False)
-        if self._state.current_track is not None:
+        if self.multi_wf.active:
+            self._wf_panel.play_btn.setEnabled(self.multi_wf.can_play)
+        elif self._state.current_track is not None:
             self._wf_panel.play_btn.setEnabled(True)
         self._wf_panel.waveform.set_cursor(0)
         self.update_time_label(0)
@@ -901,6 +1006,9 @@ class TrackDetailController(QObject):
         self.update_time_label(sample_index)
 
     def update_time_label(self, sample_pos: int = 0) -> None:
+        if self.multi_wf.active:
+            self.multi_wf.update_time_label(sample_pos)
+            return
         track = self._state.current_track
         if track is None or track.samplerate <= 0:
             self._wf_panel.time_label.setText("00:00 / 00:00")

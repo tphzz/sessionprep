@@ -617,6 +617,9 @@ class SessionPrepWindow(QMainWindow):
         p2.prepare_action.triggered.connect(self._analysis_ctrl.prepare)
         p2.track_table.cellClicked.connect(self._table_ctrl.on_row_clicked)
         p2.track_table.currentCellChanged.connect(self._table_ctrl.on_current_cell_changed)
+        sel_model = p2.track_table.selectionModel()
+        if sel_model is not None:
+            sel_model.selectionChanged.connect(self._table_ctrl.on_selection_changed)
         p2.summary_view.reviewRequested.connect(self._detail_ctrl.review_summary_file)
         p2.file_report.reviewRequested.connect(self._detail_ctrl.review_summary_file)
         p2.file_report.repairRequested.connect(
@@ -649,6 +652,7 @@ class SessionPrepWindow(QMainWindow):
 
     def _wire_table_and_group_signals(self) -> None:
         self._table_ctrl.track_selected.connect(self._detail_ctrl.show_track_detail)
+        self._table_ctrl.tracks_selection_changed.connect(self._detail_ctrl.on_tracks_selection_changed)
         self._table_ctrl.file_report_refresh_requested.connect(self._detail_ctrl.refresh_file_report)
         self._table_ctrl.waveform_issues_refresh_requested.connect(self._detail_ctrl.refresh_waveform_issues)
         self._table_ctrl.track_repairs_requested.connect(
@@ -951,6 +955,8 @@ class SessionPrepWindow(QMainWindow):
         self._daw_ctrl.page.wf_panel.waveform.set_invert_scroll(invert_scroll)
         if self._state.config.get("app", {}).get("monitor_pan_law_db") != old_pan_law:
             self._topology_ctrl.on_monitor_pan_law_changed()
+            self._detail_ctrl.on_monitor_pan_law_changed()
+            self._daw_ctrl.strip_ctrl.on_monitor_pan_law_changed()
 
         self._groups_ctrl.populate_group_preset_combo()
         self._config_ctrl.populate_config_preset_combo()

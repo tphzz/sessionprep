@@ -23,6 +23,7 @@ from .spectrogram import SpecRenderCtx, SpectrogramRenderer
 class _KeptRegionPaintSpec:
     x0: int
     draw_w: int
+    y0: int
     draw_h: int
     lo: int
     hi: int
@@ -70,6 +71,9 @@ class WaveformWidget(QWidget):
         self._governing_peak_db: float | None = None
         # Optional Phase 3 Strip Silence live preview overlay (pure read-only paint)
         self._strip_overlay: tuple[Any, float, float, float, str, tuple[int, ...]] | None = None
+        self._lane_strip_overlays: tuple[
+            tuple[int, int, Any, float, float, float, str, tuple[int, ...]], ...
+        ] = ()
         # Loading / display state
         self._loading: bool = False
         self._display_mode: str = "waveform"
@@ -92,6 +96,7 @@ class WaveformWidget(QWidget):
         self._invert_v: bool = False
         self._vscroll_px: int = 0
         self._channel_labels: tuple[str, ...] = ()
+        self._channel_color_indices: tuple[int, ...] = ()
         self._last_vscroll_state: tuple[int, int, int] = (0, 0, 0)
         # Scroll throttle
         self._scroll_pending: bool = False
@@ -132,10 +137,12 @@ class WaveformWidget(QWidget):
         self._vscale = 1.0
         self._vscroll_px = 0
         self._channel_labels = ()
+        self._channel_color_indices = ()
         self._issues = []
         self._governing_peak_sample = -1
         self._governing_peak_db = None
         self._strip_overlay = None
+        self._lane_strip_overlays = ()
         self._rms_window_samples = 0
         self._wf_renderer.set_track_data(
             self._channels,
@@ -196,6 +203,7 @@ class WaveformWidget(QWidget):
             self._total_samples = 0
             self._vscroll_px = 0
             self._channel_labels = ()
+            self._channel_color_indices = ()
             self._wf_renderer.reset()
         self._sync_vertical_scroll()
         self._invalidate_bg()
@@ -207,6 +215,7 @@ class WaveformWidget(QWidget):
         self._num_channels = self._total_samples = 0
         self._vscroll_px = 0
         self._channel_labels = ()
+        self._channel_color_indices = ()
         self._governing_peak_sample = -1
         self._governing_peak_db = None
         self._wf_renderer.reset()
@@ -236,6 +245,7 @@ class WaveformWidget(QWidget):
         self._vscale = 1.0
         self._vscroll_px = 0
         self._channel_labels = ()
+        self._channel_color_indices = ()
         self._rms_window_samples = 0
 
         self._wf_renderer.set_track_data(
@@ -417,6 +427,13 @@ class WaveformWidget(QWidget):
             self._channel_labels = new_labels
             self._invalidate_bg()
 
+    def set_channel_color_indices(self, indices: list[int] | tuple[int, ...] | None) -> None:
+        """Set optional per-lane hue indices so stereo pairs of a track share one hue."""
+        new_idx = tuple(int(i) for i in indices) if indices else ()
+        if new_idx != self._channel_color_indices:
+            self._channel_color_indices = new_idx
+            self._invalidate_bg()
+
     def _make_wf_ctx(self, x0: int, draw_w: int, draw_h: int) -> WaveformRenderCtx:
         lane_h, _ = self._lane_layout(draw_h)
         return WaveformRenderCtx(
@@ -430,6 +447,7 @@ class WaveformWidget(QWidget):
             wf_antialias=self._wf_antialias, wf_line_width=self._wf_line_width,
             vscroll_px=self._vscroll_px, lane_height=lane_h,
             channel_labels=self._channel_labels,
+            channel_color_indices=self._channel_color_indices,
         )
 
     def _make_spec_ctx(self, x0: int, draw_w: int, draw_h: int) -> SpecRenderCtx:
@@ -543,6 +561,7 @@ class WaveformWidget(QWidget):
         clip_base_name: str = "",
     ) -> None:
         """Set or update live Strip Silence overlay without rebuilding the waveform pixmap (<1 ms)."""
+        self._lane_strip_overlays = ()
         if result is None:
             self._strip_overlay = None
         else:
@@ -558,33 +577,103 @@ class WaveformWidget(QWidget):
             )
         self.update()
 
+    def set_multi_strip_silence_overlays(
+        self,
+        entries: list[tuple[int, int, Any, float, float, float, str]],
+    ) -> None:
+        """Set independent per-track Strip Silence overlays across stacked channel bands."""
+        self._strip_overlay = None
+        built: list[tuple[int, int, Any, float, float, float, str, tuple[int, ...]]] = []
+        for ch_start, ch_end, result, thr_db, start_pad_ms, end_pad_ms, base_name in entries:
+            if result is None or ch_end <= ch_start:
+                continue
+            regions = getattr(result, "regions", ())
+            starts = tuple(r.start_sample for r in regions)
+            built.append((
+                int(ch_start),
+                int(ch_end),
+                result,
+                float(thr_db),
+                float(start_pad_ms),
+                float(end_pad_ms),
+                str(base_name or ""),
+                starts,
+            ))
+        self._lane_strip_overlays = tuple(built)
+        self.update()
+
     def clear_strip_silence_overlay(self) -> None:
-        if self._strip_overlay is not None:
+        if self._strip_overlay is not None or self._lane_strip_overlays:
             self._strip_overlay = None
+            self._lane_strip_overlays = ()
             self.update()
 
     def _paint_strip_silence_overlay(
         self, painter: QPainter, x0: int, draw_w: int, draw_h: float
     ) -> None:
-        if self._strip_overlay is None or self._total_samples <= 0 or draw_w <= 0 or draw_h <= 0:
+        if self._total_samples <= 0 or draw_w <= 0 or draw_h <= 0:
             return
-        result, thr_db, start_pad_ms, end_pad_ms, base_name, starts = self._strip_overlay
+        if self._lane_strip_overlays:
+            self._paint_multi_lane_strip_overlays(painter, x0, draw_w, draw_h)
+            return
+        if self._strip_overlay is None:
+            return
+        self._paint_strip_band(
+            painter, x0, draw_w, 0, int(draw_h), draw_h,
+            self._strip_overlay,
+            ch_range=(0, self._num_channels),
+        )
+
+    def _paint_multi_lane_strip_overlays(
+        self, painter: QPainter, x0: int, draw_w: int, draw_h: float
+    ) -> None:
+        if self._display_mode == "spectrogram":
+            return
+        lane_h, _ = self._lane_layout(draw_h)
+        if lane_h <= 0.0:
+            return
+        for ch_s, ch_e, result, thr_db, s_pad, e_pad, base_name, starts in self._lane_strip_overlays:
+            band_top = ch_s * lane_h - self._vscroll_px
+            band_bot = ch_e * lane_h - self._vscroll_px
+            if band_bot <= 0 or band_top >= draw_h:
+                continue
+            y0 = max(0, int(round(band_top)))
+            y1 = min(int(draw_h), int(round(band_bot)))
+            if y1 <= y0:
+                continue
+            self._paint_strip_band(
+                painter, x0, draw_w, y0, y1 - y0, draw_h,
+                (result, thr_db, s_pad, e_pad, base_name, starts),
+                ch_range=(ch_s, ch_e),
+            )
+
+    def _paint_strip_band(
+        self,
+        painter: QPainter,
+        x0: int,
+        draw_w: int,
+        y0: int,
+        band_h: int,
+        total_draw_h: float,
+        overlay: tuple[Any, float, float, float, str, tuple[int, ...]],
+        *,
+        ch_range: tuple[int, int],
+    ) -> None:
+        result, thr_db, start_pad_ms, end_pad_ms, base_name, starts = overlay
         regions = getattr(result, "regions", ())
         sr = max(1, int(self._samplerate))
         start_pad_smp = int(round(start_pad_ms * sr / 1000.0))
         end_pad_smp = int(round(end_pad_ms * sr / 1000.0))
-        dh = int(draw_h)
 
         painter.save()
-        painter.setClipRect(x0, 0, draw_w, dh)
+        painter.setClipRect(x0, y0, draw_w, band_h)
         lo, hi = self._visible_strip_slice(regions, starts)
-        self._paint_stripped_gaps(painter, x0, draw_w, dh, regions, lo, hi, sr)
-        self._paint_kept_regions(
-            painter,
-            regions,
-            _KeptRegionPaintSpec(x0, draw_w, dh, lo, hi, start_pad_smp, end_pad_smp, base_name),
+        spec = _KeptRegionPaintSpec(x0, draw_w, y0, band_h, lo, hi, start_pad_smp, end_pad_smp, base_name)
+        self._paint_stripped_gaps(painter, regions, spec, sr)
+        self._paint_kept_regions(painter, regions, spec)
+        self._paint_strip_threshold_lines(
+            painter, x0, draw_w, total_draw_h, thr_db, ch_range=ch_range, badge_y=y0 + 4,
         )
-        self._paint_strip_threshold_lines(painter, x0, draw_w, draw_h, thr_db)
         painter.restore()
 
     def _visible_strip_slice(self, regions: Any, starts: tuple[int, ...]) -> tuple[int, int]:
@@ -600,8 +689,9 @@ class WaveformWidget(QWidget):
         return lo, hi
 
     def _paint_stripped_gaps(
-        self, painter: QPainter, x0: int, draw_w: int, dh: int, regions: Any, lo: int, hi: int, sr: int
+        self, painter: QPainter, regions: Any, spec: _KeptRegionPaintSpec, sr: int,
     ) -> None:
+        x0, draw_w, y0, dh, lo, hi = spec.x0, spec.draw_w, spec.y0, spec.draw_h, spec.lo, spec.hi
         gaps: list[tuple[int, int]] = []
         cursor = regions[lo - 1].end_sample if lo > 0 else 0
         for idx in range(lo, hi):
@@ -623,17 +713,17 @@ class WaveformWidget(QWidget):
             gw = gx1 - gx0
             if gw <= 0:
                 continue
-            painter.fillRect(int(gx0), 0, int(gw), dh, veil)
-            if gw >= 76:
+            painter.fillRect(int(gx0), y0, int(gw), dh, veil)
+            if gw >= 76 and dh >= 28:
                 dur_s = (ge - gs) / float(sr)
-                label_y = 28 if (gx0 + 84 > badge_left) else 13
+                label_y = y0 + (28 if (gx0 + 84 > badge_left and dh >= 44) else 13)
                 painter.setPen(QColor(150, 160, 175, 170))
                 painter.drawText(int(gx0 + 5), label_y, f"STRIPPED {dur_s:.1f}s")
 
     def _paint_kept_regions(
         self, painter: QPainter, regions: Any, spec: _KeptRegionPaintSpec,
     ) -> None:
-        x0, draw_w, dh = spec.x0, spec.draw_w, spec.draw_h
+        x0, draw_w, y0, dh = spec.x0, spec.draw_w, spec.y0, spec.draw_h
         lo, hi = spec.lo, spec.hi
         start_pad_smp, end_pad_smp, base_name = spec.start_pad_smp, spec.end_pad_smp, spec.base_name
         keep_fill = QColor(68, 204, 204, 26)
@@ -651,27 +741,35 @@ class WaveformWidget(QWidget):
             rw = rx1 - rx0
             if rw <= 0:
                 continue
-            painter.fillRect(int(rx0), 0, int(rw), dh, keep_fill)
+            painter.fillRect(int(rx0), y0, int(rw), dh, keep_fill)
             if start_pad_smp > 0 and reg.start_sample > 0:
                 px1 = min(rx1, x0 + self._sample_to_x(min(reg.start_sample + start_pad_smp, reg.end_sample), draw_w))
                 if px1 > rx0:
-                    painter.fillRect(int(rx0), 0, int(px1 - rx0), dh, start_fill)
+                    painter.fillRect(int(rx0), y0, int(px1 - rx0), dh, start_fill)
             if end_pad_smp > 0 and reg.end_sample < self._total_samples:
                 px0 = max(rx0, x0 + self._sample_to_x(max(reg.end_sample - end_pad_smp, reg.start_sample), draw_w))
                 if rx1 > px0:
-                    painter.fillRect(int(px0), 0, int(rx1 - px0), dh, end_fill)
+                    painter.fillRect(int(px0), y0, int(rx1 - px0), dh, end_fill)
             painter.setPen(keep_border)
-            painter.drawRect(int(rx0), 0, max(1, int(rw) - 1), dh - 1)
-            if rw >= 42 and base_name:
+            painter.drawRect(int(rx0), y0, max(1, int(rw) - 1), dh - 1)
+            if rw >= 42 and dh >= 28 and base_name:
                 lbl = f"{base_name}-{idx + 1:02d}"
                 elided = fm.elidedText(lbl, Qt.TextElideMode.ElideMiddle, max(0, int(rw) - 8))
                 text_w = fm.horizontalAdvance(elided)
-                label_y = 28 if (rx0 + 4 + text_w > badge_left) else 12
+                label_y = y0 + (28 if (rx0 + 4 + text_w > badge_left and dh >= 44) else 12)
                 painter.setPen(label_pen)
                 painter.drawText(int(rx0 + 4), label_y, elided)
 
     def _paint_strip_threshold_lines(
-        self, painter: QPainter, x0: int, draw_w: int, draw_h: float, thr_db: float
+        self,
+        painter: QPainter,
+        x0: int,
+        draw_w: int,
+        draw_h: float,
+        thr_db: float,
+        *,
+        ch_range: tuple[int, int] | None = None,
+        badge_y: int = 4,
     ) -> None:
         if self._display_mode == "spectrogram" or self._num_channels <= 0 or draw_h <= 0:
             return
@@ -679,7 +777,8 @@ class WaveformWidget(QWidget):
         lane_h, _ = self._lane_layout(draw_h)
         pen = QPen(QColor(230, 162, 60, 175), 1, Qt.PenStyle.DashLine)
         painter.setPen(pen)
-        for ch in range(self._num_channels):
+        c_start, c_end = ch_range if ch_range is not None else (0, self._num_channels)
+        for ch in range(max(0, c_start), min(self._num_channels, c_end)):
             y_off = ch * lane_h - self._vscroll_px
             if y_off + lane_h <= 0 or y_off >= draw_h:
                 continue
@@ -696,9 +795,9 @@ class WaveformWidget(QWidget):
         fm = painter.fontMetrics()
         tw = fm.horizontalAdvance(lbl) + 8
         rx = x0 + draw_w - tw - 6
-        painter.fillRect(int(rx), 4, int(tw), 14, QColor(30, 24, 14, 210))
+        painter.fillRect(int(rx), badge_y, int(tw), 14, QColor(30, 24, 14, 210))
         painter.setPen(QColor(240, 192, 96, 235))
-        painter.drawText(int(rx + 4), 14, lbl)
+        painter.drawText(int(rx + 4), badge_y + 10, lbl)
 
     def _paint_governing_peak(self, painter: QPainter, x0: int, draw_w: int, draw_h: float) -> None:
         if self._total_samples <= 0 or self._governing_peak_sample < 0:

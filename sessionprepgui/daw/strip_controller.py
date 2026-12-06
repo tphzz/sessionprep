@@ -19,6 +19,7 @@ from shiboken6 import isValid
 import soundfile as sf
 
 from sessionpreplib.audio import format_duration
+from sessionpreplib.monitor import DEFAULT_MONITOR_PAN_LAW, parse_monitor_pan_law_db
 from sessionpreplib.daw_processors.dawproject_signal_flow import (
     GAIN_MODE_TRIM_AND_FADER,
     resolve_dawproject_track_staging,
@@ -44,6 +45,7 @@ from sessionpreplib.strip_silence import (
     compute_peak_envelope_for_file,
     compute_strip_regions_from_envelope,
     default_group_strip_silence,
+    merge_kept_regions,
     resolve_track_strip_decision,
 )
 
@@ -51,8 +53,16 @@ from ..theme import COLORS
 from ..tracks.table_widgets import _PHASE_SETUP, _SortableItem
 from ..waveform.compute import WaveformLoadWorker
 from ..waveform.detach import WaveformDetachController
-from ..waveform.peakcache import peak_source_key
+from ..waveform.panel import WaveformPanel
+from ..waveform.peakcache import compose_multi_peaks, peak_source_key
 from .gap_mode_selector import GAP_MODE_PLAY, GAP_MODE_SKIP, GAP_MODE_STOP
+from .strip_multi import (
+    Phase3MultiAudioWorker,
+    Phase3MultiBundle,
+    build_multi_monitor_mix,
+    build_solo_lane_audio,
+    synthetic_merged_result,
+)
 
 if TYPE_CHECKING:
     from ..detail.playback import PlaybackController
@@ -255,18 +265,26 @@ class StripSilencePreviewController(QObject):
         self._audio_cache_bytes: int = 0
         self._entry_summary: dict[str, tuple[bool, int | None]] = {}
         self._active_entry_id: str | None = None
+        self._selected_ids: list[str] = []
         self._loaded_source_key: tuple[str, int] | None = None
         self._loading_source_key: tuple[str, int] | None = None
         self._cached_audio: tuple[str, np.ndarray, int] | None = None
+        self._multi_bundle: Phase3MultiBundle | None = None
+        self._multi_loaded_key: tuple[tuple[str, int], ...] | None = None
+        self._multi_strip_results: dict[str, StripSilenceResult | None] = {}
+        self._multi_mix_raw: np.ndarray | None = None
+        self._multi_mix_masked: np.ndarray | None = None
         self._current_result: StripSilenceResult | None = None
         self._audio_request_id: int = 0
         self._env_generation: int = 0
         self._playing: bool = False
+        self._restarting_stream: bool = False
         self._active_clip_end: int | None = None
         self._auto_expanded_this_session: bool = False
         self._user_manually_collapsed: bool = False
         self._programmatic_wf_toggle: bool = False
         self._audio_worker: _Phase3AudioWorker | None = None
+        self._multi_worker: Phase3MultiAudioWorker | None = None
         self._wf_worker: WaveformLoadWorker | None = None
         self._env_worker: _StripEnvelopeWorker | None = None
         self.detach_ctrl = WaveformDetachController(
@@ -316,9 +334,11 @@ class StripSilencePreviewController(QObject):
         self._audio_cache_bytes = 0
         self._entry_summary.clear()
         self._active_entry_id = None
+        self._selected_ids = []
         self._loaded_source_key = None
         self._loading_source_key = None
         self._cached_audio = None
+        self._clear_multi_state()
         self._current_result = None
         self._active_clip_end = None
         self._auto_expanded_this_session = False
@@ -342,10 +362,28 @@ class StripSilencePreviewController(QObject):
         self._loaded_source_key = None
         self._loading_source_key = None
         self._cached_audio = None
+        self._clear_multi_state()
         self._active_clip_end = None
         self.refresh_setup_table_cells()
-        if self._page.wf_panel.is_expanded() and self._active_entry_id:
-            self._load_active_entry_audio(force=True)
+        if self._page.wf_panel.is_expanded():
+            if len(self._selected_ids) >= 2:
+                self._load_multi_entries_audio(force=True)
+            elif self._active_entry_id:
+                self._load_active_entry_audio(force=True)
+
+    def _clear_multi_state(self) -> None:
+        self._multi_bundle = None
+        self._multi_loaded_key = None
+        self._multi_strip_results.clear()
+        self._multi_mix_raw = None
+        self._multi_mix_masked = None
+
+    def on_monitor_pan_law_changed(self) -> None:
+        """Invalidate cached Phase 3 multi-track monitor mixes when pan law changes."""
+        self._multi_mix_raw = None
+        self._multi_mix_masked = None
+        if self._playing and self._multi_bundle is not None:
+            self._restart_playback_at(self._page.wf_panel.waveform._cursor_sample)
 
     def set_phase_active(self, active: bool) -> None:
         """Show/hide a detached Phase 3 waveform window to follow the active phase tab."""
@@ -362,7 +400,7 @@ class StripSilencePreviewController(QObject):
         self._env_generation += 1
         seen: set[int] = set()
         workers: list[QThread] = []
-        for attr in ("_audio_worker", "_wf_worker", "_env_worker"):
+        for attr in ("_audio_worker", "_multi_worker", "_wf_worker", "_env_worker"):
             w = getattr(self, attr, None)
             setattr(self, attr, None)
             if isinstance(w, QThread) and isValid(w) and id(w) not in seen:
@@ -655,7 +693,10 @@ class StripSilencePreviewController(QObject):
         for entry in self._state.session.transfer_manifest:
             if self._resolve_audio_path(entry) == filepath:
                 self._update_row_cell_for_entry(entry.entry_id)
-        if self._active_entry_id:
+        if self._multi_bundle is not None:
+            if any(s.filepath == filepath for s in self._multi_bundle.slots):
+                self._recompute_active_overlay()
+        elif self._active_entry_id:
             active = self._find_entry(self._active_entry_id)
             if active is not None and self._resolve_audio_path(active) == filepath:
                 self._recompute_active_overlay()
@@ -699,16 +740,48 @@ class StripSilencePreviewController(QObject):
     @Slot()
     def _on_table_selection_changed(self) -> None:
         rows = self._selected_entry_ids()
-        self._active_entry_id = rows[0] if rows else None
+        self._selected_ids = list(rows)
+        if not rows:
+            self._active_entry_id = None
+            self.stop_preview(return_to_start=False)
+            self._cancel_active_audio_workers()
+            self._audio_request_id += 1
+            self._loaded_source_key = None
+            self._cached_audio = None
+            self._clear_multi_state()
+            self._page.wf_panel.waveform.set_audio(None, 44100)
+            self._page.wf_panel.play_btn.setEnabled(False)
+            self._update_time_label(0)
+            self._sync_active_entry_ui()
+            return
+        cur_eid = self._current_row_entry_id()
+        if cur_eid and cur_eid in rows:
+            self._active_entry_id = cur_eid
+        else:
+            self._active_entry_id = rows[0]
+        if len(rows) < 2 and self._multi_bundle is not None:
+            self._clear_multi_state()
         self._sync_active_entry_ui()
-        if self._page.wf_panel.is_expanded() and self._active_entry_id:
-            self._load_active_entry_audio(force=False)
+        if self._page.wf_panel.is_expanded():
+            if len(rows) >= 2:
+                self._load_multi_entries_audio(force=False)
+            elif self._active_entry_id:
+                self._load_active_entry_audio(force=False)
+
+    def _current_row_entry_id(self) -> str | None:
+        table = self._page.setup_table
+        row = table.currentRow()
+        if row < 0:
+            return None
+        it0 = table.item(row, 0)
+        eid = it0.data(Qt.ItemDataRole.UserRole) if it0 else None
+        return eid if isinstance(eid, str) else None
 
     def _selected_entry_ids(self) -> list[str]:
         table = self._page.setup_table
         ids: list[str] = []
         seen: set[str] = set()
-        for idx in table.selectionModel().selectedRows():
+        for idx in sorted(table.selectionModel().selectedRows(), key=lambda i: i.row()):
             it0 = table.item(idx.row(), 0)
             eid = it0.data(Qt.ItemDataRole.UserRole) if it0 else None
             if eid and eid not in seen:
@@ -769,7 +842,10 @@ class StripSilencePreviewController(QObject):
             target_row = self._first_strip_enabled_row()
             self._page.setup_table.selectRow(target_row if target_row is not None else 0)
         self._sync_active_entry_ui()
-        self._load_active_entry_audio(force=False)
+        if len(self._selected_ids) >= 2:
+            self._load_multi_entries_audio(force=False)
+        else:
+            self._load_active_entry_audio(force=False)
 
     @Slot(bool)
     def _on_strip_toggle(self, checked: bool) -> None:
@@ -805,6 +881,8 @@ class StripSilencePreviewController(QObject):
         self._recompute_active_overlay()
 
     def _recompute_active_overlay(self) -> tuple[ResolvedTrackStrip | None, StripSilenceResult | None]:
+        if self._multi_bundle is not None and len(self._selected_ids) >= 2:
+            return self._recompute_multi_overlay()
         entry = self._find_entry(self._active_entry_id)
         if entry is None or not self.is_strip_silence_supported() or not self._page.strip_toggle_btn.isChecked():
             self._current_result = None
@@ -849,9 +927,108 @@ class StripSilencePreviewController(QObject):
             self._set_badge(f"{n} {lbl} \u00b7 {pct:.1f}% stripped")
         return decision, result
 
-    def _set_badge(self, text: str) -> None:
+    def _recompute_multi_overlay(self) -> tuple[ResolvedTrackStrip | None, StripSilenceResult | None]:
+        bundle = self._multi_bundle
+        assert bundle is not None
+        supported = self.is_strip_silence_supported() and self._page.strip_toggle_btn.isChecked()
+        self._multi_strip_results.clear()
+        self._multi_mix_masked = None
+        lane_overlays: list[tuple[int, int, Any, float, float, float, str]] = []
+        region_lists: list[tuple[StripRegion, ...]] = []
+        total_clips = 0
+        any_stripped = False
+        active_dec: ResolvedTrackStrip | None = None
+        active_res: StripSilenceResult | None = None
+        for slot in bundle.slots:
+            ent = self._find_entry(slot.entry_id)
+            if ent is None:
+                continue
+            dec = self.resolve_entry(ent) if supported else None
+            res = self._compute_result(ent, dec) if (dec is not None and dec.enabled) else None
+            if slot.entry_id == self._active_entry_id:
+                active_dec, active_res = dec, res
+            if dec is not None and dec.enabled and res is not None:
+                any_stripped = True
+                self._multi_strip_results[slot.entry_id] = res
+                total_clips += len(res.regions)
+                region_lists.append(res.regions)
+                eff_thr = dec.params.threshold_db - self._entry_clip_gain_db(ent, dec.params)
+                lane_overlays.append((
+                    slot.ch_start, slot.ch_end, res, eff_thr,
+                    dec.params.start_pad_ms, dec.params.end_pad_ms, ent.daw_track_name,
+                ))
+            else:
+                self._multi_strip_results[slot.entry_id] = None
+                slot_samples = int(slot.audio.shape[0])
+                if slot_samples > 0:
+                    region_lists.append((StripRegion(0, slot_samples),))
+        self._apply_multi_overlay_ui(bundle, lane_overlays, region_lists, total_clips, any_stripped, active_dec, active_res)
+        return active_dec, active_res
+
+    def _apply_multi_overlay_ui(
+        self,
+        bundle: Phase3MultiBundle,
+        lane_overlays: list[tuple[int, int, Any, float, float, float, str]],
+        region_lists: list[tuple[StripRegion, ...]],
+        total_clips: int,
+        any_stripped: bool,
+        active_dec: ResolvedTrackStrip | None,
+        active_res: StripSilenceResult | None,
+    ) -> None:
+        wf = self._page.wf_panel.waveform
+        if lane_overlays:
+            wf.set_multi_strip_silence_overlays(lane_overlays)
+        else:
+            wf.clear_strip_silence_overlay()
+        merged = merge_kept_regions(region_lists) if any_stripped else ()
+        self._current_result = synthetic_merged_result(merged, bundle.total_samples) if any_stripped else None
+        active_entry = self._find_entry(self._active_entry_id)
+        if active_entry is not None and active_dec is not None and active_res is not None:
+            self._page.strip_bar.set_all_silent_warning(
+                active_entry.daw_track_name, active_dec.params.threshold_db, active_res.all_below_threshold,
+            )
+        else:
+            self._page.strip_bar.set_all_silent_warning("", -60.0, False)
+        n_tracks = len(bundle.slots)
+        n_ch = len(bundle.display_channels)
+        if any_stripped:
+            lbl = "subclip" if total_clips == 1 else "subclips"
+            self._set_badge(f"{n_tracks} tracks ({n_ch} ch) \u00b7 {total_clips} {lbl} \u00b7 Summed monitor", multi=True)
+        else:
+            self._set_badge(f"{n_tracks} tracks ({n_ch} ch) \u00b7 Summed monitor", multi=True)
+        self._sync_multi_stream_if_playing(merged)
+
+    def _sync_multi_stream_if_playing(self, merged: tuple[StripRegion, ...]) -> None:
+        """Keep active Phase 3 multi-track playback synced when Strip Silence masking changes."""
+        if not self._playing or self._multi_bundle is None or self._restarting_stream:
+            return
+        cur = self._page.wf_panel.waveform._cursor_sample
+        gap_mode = self._effective_gap_mode()
+        self._restarting_stream = True
+        try:
+            if gap_mode == GAP_MODE_STOP and merged:
+                clip_end = active_clip_end_sample(cur, merged)
+                if clip_end is None:
+                    self._stop_at_sample(cur)
+                    return
+                self._active_clip_end = clip_end
+                self._restart_playback_at(cur)
+            elif gap_mode == GAP_MODE_SKIP and merged:
+                self._active_clip_end = None
+                jump = next_kept_playback_sample(cur, merged)
+                if jump == -1:
+                    self._stop_at_sample(cur)
+                    return
+                self._restart_playback_at(jump if jump is not None else cur)
+            else:
+                self._active_clip_end = None
+                self._restart_playback_at(cur)
+        finally:
+            self._restarting_stream = False
+
+    def _set_badge(self, text: str, *, multi: bool = False) -> None:
         badge = self._page.strip_badge_label
-        wanted = bool(text) and self.is_strip_silence_supported() and self._page.strip_toggle_btn.isChecked()
+        wanted = bool(text) and (multi or (self.is_strip_silence_supported() and self._page.strip_toggle_btn.isChecked()))
         badge.setText(text)
         badge.setProperty("wantedVisible", wanted)
         badge.setVisible(wanted and self._page.wf_panel.is_expanded())
@@ -1047,12 +1224,105 @@ class StripSilencePreviewController(QObject):
         self._loading_source_key = None
         if self._audio_worker is not None and isValid(self._audio_worker) and self._audio_worker.isRunning():
             self._audio_worker.requestInterruption()
+        if self._multi_worker is not None and isValid(self._multi_worker) and self._multi_worker.isRunning():
+            self._multi_worker.cancel()
         if self._wf_worker is not None and isValid(self._wf_worker) and self._wf_worker.isRunning():
             cancel_fn = getattr(self._wf_worker, "cancel", None)
             if callable(cancel_fn):
                 cancel_fn()
             else:
                 self._wf_worker.requestInterruption()
+
+    def _load_multi_entries_audio(self, *, force: bool) -> None:
+        specs: list[tuple[str, str, int, str, bool]] = []
+        key_parts: list[tuple[str, int]] = []
+        for eid in self._selected_ids:
+            ent = self._find_entry(eid)
+            if ent is None:
+                continue
+            path = self._resolve_audio_path(ent)
+            if not path or not os.path.isfile(path):
+                continue
+            env, mt = self._get_envelope(path)
+            specs.append((eid, path, mt, ent.output_filename, env is None))
+            key_parts.append((path, mt))
+        if len(specs) < 2:
+            self._clear_multi_state()
+            if self._active_entry_id:
+                self._load_active_entry_audio(force=force)
+            return
+        multi_key = tuple(key_parts)
+        if not force and multi_key == self._multi_loaded_key and self._multi_bundle is not None:
+            self._recompute_active_overlay()
+            return
+        self.stop_preview(return_to_start=False)
+        self._cancel_active_audio_workers()
+        self._audio_request_id += 1
+        rid = self._audio_request_id
+        self._loaded_source_key = None
+        self._cached_audio = None
+        self._clear_multi_state()
+        self._setup_multi_peak_preview(specs)
+        self._page.wf_panel.play_btn.setEnabled(False)
+        cached_snap = {k: (v[0], v[1]) for k, v in self._audio_cache.items()}
+        worker = Phase3MultiAudioWorker(rid, specs, cached_snap, parent=self)
+        self._multi_worker = worker
+        worker.loaded.connect(self._on_multi_audio_loaded)
+        worker.failed.connect(self._on_audio_failed)
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+
+    def _setup_multi_peak_preview(self, specs: list[tuple[str, str, int, str, bool]]) -> None:
+        wf = self._page.wf_panel.waveform
+        sources: list[tuple[Any, list[int] | None]] = []
+        labels: list[str] = []
+        color_indices: list[int] = []
+        for trk_idx, (_eid, path, _mt, disp_name, _ne) in enumerate(specs):
+            pk = peak_source_key(path)
+            peaks = self._state.peak_cache.get(pk) if pk else None
+            if peaks is None:
+                wf.set_loading(True)
+                return
+            sources.append((peaks, None))
+            labels.extend(WaveformPanel.format_track_channel_labels(disp_name, peaks.channels))
+            color_indices.extend([trk_idx] * peaks.channels)
+        composed = compose_multi_peaks(sources)
+        if composed is not None and wf._display_mode != "spectrogram":
+            wf.set_preview_mode(composed.channels, composed.total_samples, composed.samplerate, composed)
+            self._page.wf_panel.update_play_mode_channels(
+                composed.channels, labels=labels, color_indices=color_indices,
+            )
+        else:
+            wf.set_loading(True)
+
+    @Slot(int, object, object)
+    def _on_multi_audio_loaded(self, request_id: int, bundle: Any, envelopes: Any) -> None:
+        if request_id != self._audio_request_id or not isinstance(bundle, Phase3MultiBundle):
+            return
+        self._multi_worker = None
+        if isinstance(envelopes, dict):
+            for (fp, mt), env in envelopes.items():
+                if isinstance(env, StripPeakEnvelope):
+                    self._put_envelope(fp, int(mt), env)
+            if envelopes and self._state.session is not None:
+                for slot in bundle.slots:
+                    self._update_row_cell_for_entry(slot.entry_id)
+                self.strip_summary_changed.emit()
+        self._multi_bundle = bundle
+        self._multi_loaded_key = tuple((s.filepath, s.mtime_ns) for s in bundle.slots)
+        self._multi_mix_raw = None
+        self._multi_mix_masked = None
+        wf = self._page.wf_panel.waveform
+        if wf._display_mode == "spectrogram":
+            self._start_multi_spectrogram_worker(bundle, request_id, preserve_view=False)
+            return
+        wf.set_precomputed(bundle.wf_result, preserve_view=False)
+        self._page.wf_panel.update_play_mode_channels(
+            len(bundle.display_channels), labels=bundle.labels, color_indices=bundle.lane_color_indices,
+        )
+        self._page.wf_panel.play_btn.setEnabled(True)
+        self._update_time_label(0)
+        self._recompute_active_overlay()
 
     def _load_active_entry_audio(self, *, force: bool) -> None:
         entry = self._find_entry(self._active_entry_id)
@@ -1151,10 +1421,12 @@ class StripSilencePreviewController(QObject):
         if request_id != self._audio_request_id:
             return
         self._audio_worker = None
+        self._multi_worker = None
         self._wf_worker = None
         self._loaded_source_key = None
         self._loading_source_key = None
         self._cached_audio = None
+        self._clear_multi_state()
         self._active_clip_end = None
         self._page.wf_panel.waveform.set_loading(False)
         self._shell.show_status(f"Phase 3 preview error: {message}")
@@ -1181,21 +1453,108 @@ class StripSilencePreviewController(QObject):
 
     @Slot(str)
     def _on_display_mode_changed(self, mode: str) -> None:
-        if mode == "spectrogram" and self._cached_audio is not None and self._loaded_source_key is not None:
-            if getattr(self._page.wf_panel.waveform._spec_renderer, "_spec_data", None) is None:
-                fp, audio, sr = self._cached_audio
-                self._audio_request_id += 1
-                self._start_spectrogram_worker(
-                    fp, self._loaded_source_key[1], audio, sr, self._audio_request_id, preserve_view=True,
-                )
+        if mode != "spectrogram":
+            return
+        if self._page.wf_panel.waveform._spec_renderer._spec_db is not None:
+            return
+        if self._multi_bundle is not None:
+            self._audio_request_id += 1
+            self._start_multi_spectrogram_worker(self._multi_bundle, self._audio_request_id, preserve_view=True)
+        elif self._cached_audio is not None and self._loaded_source_key is not None:
+            fp, audio, sr = self._cached_audio
+            self._audio_request_id += 1
+            self._start_spectrogram_worker(
+                fp, self._loaded_source_key[1], audio, sr, self._audio_request_id, preserve_view=True,
+            )
+
+    def _start_multi_spectrogram_worker(
+        self, bundle: Phase3MultiBundle, request_id: int, *, preserve_view: bool = True,
+    ) -> None:
+        if self._wf_worker is not None and isValid(self._wf_worker) and self._wf_worker.isRunning():
+            cancel_fn = getattr(self._wf_worker, "cancel", None)
+            if callable(cancel_fn):
+                cancel_fn()
+            else:
+                self._wf_worker.requestInterruption()
+        wf = self._page.wf_panel.waveform
+        worker = WaveformLoadWorker(
+            bundle.display_channels, bundle.samplerate, 0,
+            spec_n_fft=wf.spec_n_fft, spec_window=wf.spec_window, compute_spectrogram=True, parent=self,
+        )
+        self._wf_worker = worker
+        worker.completed.connect(lambda res, r=request_id, pv=preserve_view: self._on_multi_spec_loaded(res, r, pv))
+        worker.failed.connect(lambda msg, r=request_id: self._on_audio_failed(r, msg))
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+
+    def _on_multi_spec_loaded(self, result: dict[str, Any], request_id: int, preserve_view: bool = True) -> None:
+        if request_id != self._audio_request_id or self._multi_bundle is None:
+            return
+        self._wf_worker = None
+        wf = self._page.wf_panel.waveform
+        wf.set_precomputed(result, preserve_view=preserve_view)
+        self._page.wf_panel.update_play_mode_channels(
+            len(result["channels"]),
+            labels=self._multi_bundle.labels,
+            color_indices=self._multi_bundle.lane_color_indices,
+        )
+        self._page.wf_panel.play_btn.setEnabled(True)
+        self._update_time_label(wf._cursor_sample if preserve_view else 0)
+        self._recompute_active_overlay()
 
     # ── Playback & 3-way stripped-gap handling ───────────────────────────
+
+    def _has_playable_audio(self) -> bool:
+        return self._cached_audio is not None or self._multi_bundle is not None
+
+    def _resolve_playback_stream(
+        self, gap_mode: str,
+    ) -> tuple[np.ndarray, int, str, int | None] | None:
+        mode, channel = self._page.wf_panel.play_mode
+        if self._multi_bundle is not None:
+            bundle = self._multi_bundle
+            apply_mute = (
+                gap_mode != GAP_MODE_PLAY
+                and self.is_strip_silence_supported()
+                and self._page.strip_toggle_btn.isChecked()
+            )
+            if (
+                mode in ("channel_as_is", "channel_mono")
+                and channel is not None
+                and 0 <= channel < len(bundle.display_channels)
+            ):
+                solo_audio, solo_mode = build_solo_lane_audio(
+                    bundle, channel, mode, self._multi_strip_results, apply_strip_mute=apply_mute,
+                )
+                return solo_audio, bundle.samplerate, solo_mode, None
+            pan_law = parse_monitor_pan_law_db(
+                self._state.config.get("app", {}).get("monitor_pan_law_db", DEFAULT_MONITOR_PAN_LAW)
+            )
+            try:
+                if apply_mute:
+                    if self._multi_mix_masked is None:
+                        self._multi_mix_masked = build_multi_monitor_mix(
+                            bundle, self._multi_strip_results, apply_strip_mute=True, pan_law_db=pan_law,
+                        ).audio
+                    return self._multi_mix_masked, bundle.samplerate, mode, channel
+                if self._multi_mix_raw is None:
+                    self._multi_mix_raw = build_multi_monitor_mix(
+                        bundle, self._multi_strip_results, apply_strip_mute=False, pan_law_db=pan_law,
+                    ).audio
+                return self._multi_mix_raw, bundle.samplerate, mode, channel
+            except ValueError as exc:
+                self._shell.show_status(f"Multi-track preview error: {exc}")
+                return None
+        if self._cached_audio is None:
+            return None
+        _, audio, sr = self._cached_audio
+        return audio, sr, mode, channel
 
     @Slot()
     def toggle_play(self) -> None:
         if self._playing:
             self.stop_preview()
-        elif self._cached_audio is not None:
+        elif self._has_playable_audio():
             self.play_preview()
 
     def _effective_gap_mode(self) -> str:
@@ -1214,10 +1573,12 @@ class StripSilencePreviewController(QObject):
         self._update_time_label(sample)
 
     def _restart_playback_at(self, sample: int) -> bool:
-        if self._playback is None or self._cached_audio is None:
+        if self._playback is None or not self._has_playable_audio():
             return False
-        _, audio, sr = self._cached_audio
-        mode, channel = self._page.wf_panel.play_mode
+        stream = self._resolve_playback_stream(self._effective_gap_mode())
+        if stream is None:
+            return False
+        audio, sr, mode, channel = stream
         self._playback.play(audio, sr, sample, mode=mode, channel=channel)
         if not self._playback.is_playing:
             self._playing = False
@@ -1231,9 +1592,8 @@ class StripSilencePreviewController(QObject):
 
     @Slot()
     def play_preview(self) -> None:
-        if self._playback is None or self._cached_audio is None:
+        if self._playback is None or not self._has_playable_audio():
             return
-        _, audio, sr = self._cached_audio
         cursor = self._page.wf_panel.waveform._cursor_sample
         gap_mode = self._effective_gap_mode()
         regions = self._current_result.regions if self._current_result is not None else ()
@@ -1241,7 +1601,10 @@ class StripSilencePreviewController(QObject):
         if start != cursor:
             self._page.wf_panel.waveform.set_cursor(start)
             self._update_time_label(start)
-        mode, channel = self._page.wf_panel.play_mode
+        stream = self._resolve_playback_stream(gap_mode)
+        if stream is None:
+            return
+        audio, sr, mode, channel = stream
         self._playing = True
         self._active_clip_end = clip_end
         self._playback.play(audio, sr, start, mode=mode, channel=channel)
@@ -1261,7 +1624,7 @@ class StripSilencePreviewController(QObject):
         if self._playback is not None and was_playing:
             self._playback.stop()
         self._page.wf_panel.stop_btn.setEnabled(False)
-        self._page.wf_panel.play_btn.setEnabled(self._cached_audio is not None)
+        self._page.wf_panel.play_btn.setEnabled(self._has_playable_audio())
         if was_playing and return_to_start:
             self._page.wf_panel.waveform.set_cursor(start_sample)
             self._update_time_label(start_sample)
@@ -1270,15 +1633,21 @@ class StripSilencePreviewController(QObject):
     def _on_gap_mode_changed(self, new_mode: str) -> None:
         if new_mode != GAP_MODE_STOP:
             self._active_clip_end = None
-        if not self._playing or self._effective_gap_mode() == GAP_MODE_PLAY:
+        if not self._playing:
+            return
+        cur = self._page.wf_panel.waveform._cursor_sample
+        if self._effective_gap_mode() == GAP_MODE_PLAY:
+            if self._multi_bundle is not None:
+                self._restart_playback_at(cur)
             return
         assert self._current_result is not None
         regions = self._current_result.regions
-        cur = self._page.wf_panel.waveform._cursor_sample
         if new_mode == GAP_MODE_STOP:
             clip_end = active_clip_end_sample(cur, regions)
             if clip_end is not None:
                 self._active_clip_end = clip_end
+                if self._multi_bundle is not None:
+                    self._restart_playback_at(cur)
             else:
                 self._stop_at_sample(cur)
         elif new_mode == GAP_MODE_SKIP:
@@ -1287,10 +1656,12 @@ class StripSilencePreviewController(QObject):
                 self._stop_at_sample(cur)
             elif jump is not None:
                 self._restart_playback_at(jump)
+            elif self._multi_bundle is not None:
+                self._restart_playback_at(cur)
 
     @Slot(int)
     def _on_wf_seek(self, sample: int) -> None:
-        if not (self._playing and self._cached_audio is not None and self._playback is not None):
+        if not (self._playing and self._has_playable_audio() and self._playback is not None):
             self._update_time_label(sample)
             return
         gap_mode = self._effective_gap_mode()
@@ -1346,11 +1717,16 @@ class StripSilencePreviewController(QObject):
         self._playing = False
         self._active_clip_end = None
         self._page.wf_panel.stop_btn.setEnabled(False)
-        self._page.wf_panel.play_btn.setEnabled(self._cached_audio is not None)
+        self._page.wf_panel.play_btn.setEnabled(self._has_playable_audio())
         self._page.wf_panel.waveform.set_cursor(0)
         self._update_time_label(0)
 
     def _update_time_label(self, sample: int) -> None:
+        if self._multi_bundle is not None:
+            sr = self._multi_bundle.samplerate
+            total = self._multi_bundle.total_samples
+            self._page.wf_panel.time_label.setText(f"{format_duration(sample, sr)} / {format_duration(total, sr)}")
+            return
         if self._cached_audio is None:
             self._page.wf_panel.time_label.setText("00:00 / 00:00")
             return

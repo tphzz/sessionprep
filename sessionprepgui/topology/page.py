@@ -153,6 +153,8 @@ class TopologyPage(QWidget):
         h_splitter.setSizes([400, 400])
         return h_splitter
 
-    @staticmethod
-    def _build_waveform_panel() -> WaveformPanel:
-        return WaveformPanel(analysis_mode=False)
+    def _build_waveform_panel(self) -> WaveformPanel:
+        panel = WaveformPanel(analysis_mode=False)
+        self.multi_badge_label = WaveformPanel.make_multi_track_badge(panel)
+        panel.set_header_status_badge(self.multi_badge_label)
+        return panel

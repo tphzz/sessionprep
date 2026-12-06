@@ -594,6 +594,7 @@ class TopoMultiAudioWorker(QThread):
         self._file_cache = dict(file_cache) if file_cache else {}
         self._cancelled = False
         self.lane_sides: list[int | None] = []
+        self.lane_color_indices: list[int] = []
         self.applied_gain_db: float = 0.0
         self.newly_decoded: dict[str, DecodedAudioCacheEntry] = {}
         self.cache_hits: list[str] = []
@@ -688,7 +689,7 @@ class TopoMultiAudioWorker(QThread):
         from sessionpreplib.topology import resolve_entry_audio
 
         track_arrays, track_ch_counts, track_labels_list, lane_sides = [], [], [], []
-        sr = 44100
+        sr: int | None = None
         for item in self._items:
             if self._cancelled:
                 return None
@@ -696,7 +697,11 @@ class TopoMultiAudioWorker(QThread):
             channels_to_keep = item[2] if len(item) > 2 else None
             if self._side == "input":
                 data, file_sr = audio_cache[item[0]]
-                sr = file_sr
+                if sr is not None and int(file_sr) != sr:
+                    raise ValueError(
+                        f"Cannot stack tracks with mixed sample rates ({sr} Hz vs {int(file_sr)} Hz)."
+                    )
+                sr = int(file_sr)
             else:
                 entry = item[0]
                 track_audio = {}
@@ -705,15 +710,19 @@ class TopoMultiAudioWorker(QThread):
                         return None
                     path = os.path.join(self._source_dir, src.input_filename)
                     data_s, file_sr = audio_cache[path]
+                    if sr is not None and int(file_sr) != sr:
+                        raise ValueError(
+                            f"Cannot stack tracks with mixed sample rates ({sr} Hz vs {int(file_sr)} Hz)."
+                        )
+                    sr = int(file_sr)
                     track_audio[src.input_filename] = (data_s, file_sr)
-                    sr = file_sr
                 data = resolve_entry_audio(entry, track_audio)
             sliced, ch_labels, ch_sides = self._slice_and_label_channels(data, name, channels_to_keep)
             track_arrays.append(sliced)
             track_ch_counts.append(sliced.shape[1])
             track_labels_list.append(ch_labels)
             lane_sides.extend(ch_sides)
-        return track_arrays, track_ch_counts, track_labels_list, lane_sides, sr
+        return track_arrays, track_ch_counts, track_labels_list, lane_sides, (sr or 44100)
 
     @staticmethod
     def _assemble_display_and_playback(
@@ -764,6 +773,9 @@ class TopoMultiAudioWorker(QThread):
             if self._cancelled:
                 return
             self.lane_sides = lane_sides
+            self.lane_color_indices = [
+                trk_idx for trk_idx, ch_n in enumerate(track_ch_counts) for _ in range(ch_n)
+            ]
             self.applied_gain_db = applied_gain_db
             log.debug(
                 "[Trace] TopoMultiAudioWorker finished %d items (Total: %.2f ms, Process/Stack: %.2f ms, Trim: %+.2f dB)",

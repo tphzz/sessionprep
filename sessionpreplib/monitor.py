@@ -253,6 +253,42 @@ def sum_tracks_for_monitoring(
     )
 
 
+def mask_audio_to_regions(
+    audio: np.ndarray,
+    regions: Sequence[tuple[int, int, int, int]],
+) -> np.ndarray:
+    """Return a float32 copy of *audio* muted outside kept ``(start, end, fade_in, fade_out)`` regions.
+
+    Applies half-Hann cosine ramps at interior kept-region edges so muting individual
+    stripped tracks inside a calibrated multi-track monitoring sum avoids boundary clicks.
+    """
+    raw = np.asarray(audio, dtype=np.float32)
+    out = np.zeros_like(raw, dtype=np.float32)
+    n_samples = int(raw.shape[0]) if raw.ndim >= 1 else 0
+    if n_samples == 0 or not regions:
+        return out
+    is_2d = raw.ndim == 2
+    for start, end, fade_in, fade_out in regions:
+        s = max(0, min(n_samples, int(start)))
+        e = max(s, min(n_samples, int(end)))
+        seg_len = e - s
+        if seg_len <= 0:
+            continue
+        seg = raw[s:e].copy()
+        fi = min(max(0, int(fade_in)), seg_len // 2) if s > 0 else 0
+        fo = min(max(0, int(fade_out)), seg_len - fi) if e < n_samples else 0
+        if fi > 0:
+            angles = np.linspace(0.0, np.pi, fi + 2, dtype=np.float32)[1:-1]
+            ramp = 0.5 - 0.5 * np.cos(angles)
+            seg[:fi] *= ramp[:, np.newaxis] if is_2d else ramp
+        if fo > 0:
+            angles = np.linspace(0.0, np.pi, fo + 2, dtype=np.float32)[1:-1]
+            ramp = 0.5 + 0.5 * np.cos(angles)
+            seg[seg_len - fo :] *= ramp[:, np.newaxis] if is_2d else ramp
+        out[s:e] = seg
+    return out
+
+
 class MonitorPad:
     """Common peak-based attenuation for both sources before device conversion."""
 

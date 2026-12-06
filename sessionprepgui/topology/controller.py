@@ -733,7 +733,10 @@ class TopologyController(QObject):
         self.wf_request_kind = kind
         self.wf_peak_path = peak_source_key(peak_path)
         self.wf_request_description = description
+        self._wf_file_count = int(file_count)
+        self.pending_color_indices: list[int] | None = None
         self._wf_preview_ready = False
+        self._set_multi_badge("")
         self._wf_composed_peaks = None
         self._wf_pending_output_entry = None
         self._wf_pending_output_keys = frozenset()
@@ -792,7 +795,7 @@ class TopologyController(QObject):
         composed_multi = self._compose_multi_peaks(pending_multi[0], pending_multi[1])
         if composed_multi is None:
             return
-        composed, preview_labels = composed_multi
+        composed, preview_labels, preview_colors = composed_multi
         self._wf_composed_peaks = composed
         if getattr(wf, "_loading", False):
             if wf._display_mode != "spectrogram":
@@ -800,7 +803,13 @@ class TopologyController(QObject):
                     composed.channels, composed.total_samples, composed.samplerate, composed
                 )
                 if self._wf_preview_ready:
-                    self.page.wf_panel.update_play_mode_channels(composed.channels, labels=preview_labels)
+                    self.page.wf_panel.update_play_mode_channels(
+                        composed.channels, labels=preview_labels, color_indices=preview_colors,
+                    )
+                    if len(pending_multi[1]) >= 2:
+                        self._set_multi_badge(
+                            f"{len(pending_multi[1])} tracks ({len(preview_labels)} ch) \u00b7 Summed monitor"
+                        )
                     self.update_time_label(0)
                     if not self._playback.is_playing and not self.pending_play:
                         self.page.wf_panel.play_btn.setEnabled(self._can_start_preview_play())
@@ -1069,12 +1078,13 @@ class TopologyController(QObject):
         self,
         side: str,
         items: list[tuple[Any, str, list[int] | None]],
-    ) -> tuple[Any, list[str]] | None:
-        """Compose instant stacked ``PeakData`` + lane labels from cached source peaks."""
+    ) -> tuple[Any, list[str], list[int]] | None:
+        """Compose instant stacked ``PeakData`` + lane labels & hue indices from cached peaks."""
         tmap = self.track_map() if side == "output" else {}
         sources: list[tuple[Any, list[int] | None]] = []
         labels: list[str] = []
-        for target, name, ch_keep in items:
+        color_indices: list[int] = []
+        for trk_idx, (target, name, ch_keep) in enumerate(items):
             if side == "input":
                 key = peak_source_key(target)
                 peaks = self._state.peak_cache.get(key) if key else None
@@ -1083,9 +1093,11 @@ class TopologyController(QObject):
             if peaks is None:
                 return None
             sources.append((peaks, ch_keep))
-            labels.extend(WaveformPanel.format_track_channel_labels(name, peaks.channels, ch_keep))
+            ch_labels = WaveformPanel.format_track_channel_labels(name, peaks.channels, ch_keep)
+            labels.extend(ch_labels)
+            color_indices.extend([trk_idx] * len(ch_labels))
         composed = compose_multi_peaks(sources)
-        return (composed, labels) if composed is not None else None
+        return (composed, labels, color_indices) if composed is not None else None
 
     def _collect_missing_multi_peak_keys(
         self,
@@ -1126,7 +1138,7 @@ class TopologyController(QObject):
         spec_mode = wf._display_mode == "spectrogram"
         composed_multi = self._compose_multi_peaks(side, items)
         if composed_multi is not None:
-            composed, preview_labels = composed_multi
+            composed, preview_labels, preview_colors = composed_multi
             self._wf_composed_peaks = composed
             if spec_mode:
                 wf.set_loading(True)
@@ -1135,7 +1147,13 @@ class TopologyController(QObject):
                     composed.channels, composed.total_samples, composed.samplerate, composed
                 )
                 if self._wf_preview_ready:
-                    self.page.wf_panel.update_play_mode_channels(composed.channels, labels=preview_labels)
+                    self.page.wf_panel.update_play_mode_channels(
+                        composed.channels, labels=preview_labels, color_indices=preview_colors,
+                    )
+                    if len(items) >= 2:
+                        self._set_multi_badge(
+                            f"{len(items)} tracks ({len(preview_labels)} ch) \u00b7 Summed monitor"
+                        )
                     self.update_time_label(0)
             return
         wf.set_loading(True)
@@ -1177,8 +1195,18 @@ class TopologyController(QObject):
         )
         self.multi_worker = worker
         self.page.wf_panel.play_btn.setEnabled(self._wf_preview_ready)
-        worker.completed.connect(
-            lambda display, playback, sr, labels, rid=request_id, w=worker, ep=cache_epoch: self.on_multi_done(
+        def _handle_multi_done(
+            display: Any,
+            playback: Any,
+            sr: int,
+            labels: list[str],
+            rid: int = request_id,
+            w: Any = worker,
+            ep: int = cache_epoch,
+        ) -> None:
+            if self.is_current_waveform_request(rid):
+                self.pending_color_indices = list(w.lane_color_indices)
+            self.on_multi_done(
                 display,
                 playback,
                 sr,
@@ -1190,7 +1218,8 @@ class TopologyController(QObject):
                 cache_hits=list(w.cache_hits),
                 cache_epoch=ep,
             )
-        )
+
+        worker.completed.connect(_handle_multi_done)
         worker.error.connect(lambda msg, rid=request_id: self._on_multi_error(msg, rid))
         worker.finished.connect(worker.deleteLater)
         worker.start()
@@ -1242,6 +1271,11 @@ class TopologyController(QObject):
         self.cached_audio = ("__multi__", display_audio, playback_audio, samplerate)
         self.cached_labels = labels
         self.cached_lane_sides = lane_sides
+        n_tracks = getattr(self, "_wf_file_count", 0)
+        if n_tracks >= 2:
+            self._set_multi_badge(f"{n_tracks} tracks ({len(labels)} ch) \u00b7 Summed monitor")
+        else:
+            self._set_multi_badge("")
         if applied_gain_db is not None and abs(applied_gain_db) >= 0.05:
             pan_law = parse_monitor_pan_law_db(
                 self._state.config.get("app", {}).get("monitor_pan_law_db", DEFAULT_MONITOR_PAN_LAW)
@@ -1252,6 +1286,15 @@ class TopologyController(QObject):
             )
         self._on_cached_audio_ready()
         self.show_waveform(display_audio, samplerate, labels=labels, request_id=request_id)
+
+    def _set_multi_badge(self, text: str) -> None:
+        badge = getattr(self.page, "multi_badge_label", None)
+        if badge is None:
+            return
+        wanted = bool(text)
+        badge.setText(text)
+        badge.setProperty("wantedVisible", wanted)
+        badge.setVisible(wanted and self.page.wf_panel.is_expanded())
 
     def _on_multi_error(self, message: str, request_id: int) -> None:
         if not self.is_current_waveform_request(request_id):
@@ -1357,7 +1400,11 @@ class TopologyController(QObject):
             wf.set_peak_data(self._state.peak_cache[key])
         elif key:
             self.peak_prioritize_requested.emit(key)
-        self.page.wf_panel.update_play_mode_channels(len(result["channels"]), labels=self.pending_labels)
+        self.page.wf_panel.update_play_mode_channels(
+            len(result["channels"]),
+            labels=self.pending_labels,
+            color_indices=getattr(self, "pending_color_indices", None),
+        )
         self.page.wf_panel.play_btn.setEnabled(not self._playback.is_playing and not self.pending_play)
         self.update_time_label(wf._cursor_sample if (preserve_view or self._playback.is_playing) else 0)
 
