@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QLineF, QRect, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
 
 from ..theme import COLORS
@@ -19,6 +19,19 @@ _SEVERITY_BORDER = {
     "attention": QColor(255, 170, 0, 120),
     "information": QColor(68, 153, 255, 100),
     "info": QColor(68, 153, 255, 100),
+}
+_SPEC_KEYLINE = QColor(0, 0, 0, 220)
+_SPEC_SEVERITY_FILL = {
+    "problem": QColor(255, 68, 68, 28),
+    "attention": QColor(255, 196, 48, 26),
+    "information": QColor(72, 184, 255, 26),
+    "info": QColor(72, 184, 255, 26),
+}
+_SPEC_SEVERITY_STROKE = {
+    "problem": QColor(255, 82, 82, 245),
+    "attention": QColor(255, 210, 64, 245),
+    "information": QColor(86, 200, 255, 245),
+    "info": QColor(86, 200, 255, 245),
 }
 
 
@@ -53,6 +66,65 @@ def issue_y_bounds(
     return 0, h_int
 
 
+def _draw_waveform_issue(
+    painter: QPainter,
+    rx: int,
+    ry: int,
+    rw: int,
+    rh: int,
+    sev_val: str,
+) -> None:
+    fill = _SEVERITY_OVERLAY.get(sev_val, QColor(255, 255, 255, 30))
+    border = _SEVERITY_BORDER.get(sev_val, QColor(255, 255, 255, 60))
+    painter.fillRect(rx, ry, rw, rh, fill)
+    painter.setPen(QPen(border, 1))
+    painter.drawRect(rx, ry, rw, rh)
+
+
+def _draw_spectrogram_issue(
+    painter: QPainter,
+    box: QRect,
+    plot_rect: QRect,
+    sev_val: str,
+) -> None:
+    """Paint a high-contrast cased (dark-keyline + bright semantic stroke) region over a spectrogram."""
+    x0, draw_w, h_int = plot_rect.x(), plot_rect.width(), max(1, plot_rect.height())
+    rx, ry, rw, rh = box.x(), box.y(), box.width(), box.height()
+    if draw_w <= 0 or rx + rw <= x0 or rx >= x0 + draw_w:
+        return
+    fill = _SPEC_SEVERITY_FILL.get(sev_val, QColor(255, 255, 255, 20))
+    stroke = _SPEC_SEVERITY_STROKE.get(sev_val, QColor(245, 245, 245, 240))
+    top_f = 1.5 if ry <= 0 else (ry + 0.5)
+    bot_f = (h_int - 1.5) if (ry + rh) >= h_int else (ry + rh - 0.5)
+    if bot_f <= top_f:
+        mid = max(1.5, min(h_int - 1.5, ry + rh / 2.0))
+        top_f, bot_f = mid - 0.5, mid + 0.5
+
+    if rw <= 4:
+        cx = max(x0 + 2.0, min(x0 + draw_w - 2.0, rx + rw / 2.0))
+        v_top = 0.0 if ry <= 0 else float(ry)
+        v_bot = float(h_int) if (ry + rh) >= h_int else float(ry + rh)
+        line = QLineF(cx, v_top, cx, max(v_top + 1.0, v_bot))
+        painter.setPen(QPen(_SPEC_KEYLINE, 4.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.FlatCap))
+        painter.drawLine(line)
+        painter.setPen(QPen(stroke, 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.FlatCap))
+        painter.drawLine(line)
+        return
+
+    right_edge = x0 + draw_w
+    left_f = (x0 + 1.5) if rx == x0 else max(x0 - 4.0, rx + 0.5)
+    right_f = (right_edge - 1.5) if (rx + rw) == right_edge else min(right_edge + 4.0, rx + rw - 0.5)
+    rect_f = QRectF(left_f, top_f, max(1.0, right_f - left_f), bot_f - top_f)
+    painter.fillRect(rect_f, fill)
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    key_pen = QPen(_SPEC_KEYLINE, 3.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.SquareCap, Qt.PenJoinStyle.MiterJoin)
+    stroke_pen = QPen(stroke, 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.SquareCap, Qt.PenJoinStyle.MiterJoin)
+    painter.setPen(key_pen)
+    painter.drawRect(rect_f)
+    painter.setPen(stroke_pen)
+    painter.drawRect(rect_f)
+
+
 def draw_issue_overlays(
     painter: QPainter,
     x0: int,
@@ -83,37 +155,45 @@ def draw_issue_overlays(
     def _sample_to_x(sample: int) -> int:
         return x0 + int((sample - view_start) / view_len * draw_w)
 
-    for issue in issues:
-        if issue.label not in enabled_overlays:
-            continue
-        sev_val = issue.severity.value if hasattr(issue.severity, "value") else str(issue.severity)
-        fill = _SEVERITY_OVERLAY.get(sev_val, QColor(255, 255, 255, 30))
-        border = _SEVERITY_BORDER.get(sev_val, QColor(255, 255, 255, 60))
+    is_spec = display_mode == "spectrogram"
+    plot_rect = QRect(x0, 0, max(0, draw_w), max(0, int(draw_h)))
+    if is_spec:
+        painter.save()
+        painter.setClipRect(plot_rect, Qt.ClipOperation.IntersectClip)
+    try:
+        for issue in issues:
+            if issue.label not in enabled_overlays:
+                continue
+            sev_val = issue.severity.value if hasattr(issue.severity, "value") else str(issue.severity)
 
-        ix1 = _sample_to_x(issue.sample_start)
-        ix2 = (_sample_to_x(issue.sample_end + 1)
-               if issue.sample_end is not None else ix1)
-        rx = ix1
-        rw = max(ix2 - ix1, 2)
+            ix1 = _sample_to_x(issue.sample_start)
+            ix2 = (_sample_to_x(issue.sample_end + 1)
+                   if issue.sample_end is not None else ix1)
+            rx = ix1
+            rw = max(ix2 - ix1, 2)
 
-        ry, bottom = issue_y_bounds(
-            issue,
-            draw_h,
-            display_mode,
-            num_channels,
-            mel_view_min,
-            mel_view_max,
-            linear_frequency,
-            vscroll_px=vscroll_px,
-            lane_height=lane_height,
-        )
-        rh = bottom - ry
-        if rh <= 0:
-            continue
+            ry, bottom = issue_y_bounds(
+                issue,
+                draw_h,
+                display_mode,
+                num_channels,
+                mel_view_min,
+                mel_view_max,
+                linear_frequency,
+                vscroll_px=vscroll_px,
+                lane_height=lane_height,
+            )
+            rh = bottom - ry
+            if rh <= 0:
+                continue
 
-        painter.fillRect(rx, ry, rw, rh, fill)
-        painter.setPen(QPen(border, 1))
-        painter.drawRect(rx, ry, rw, rh)
+            if is_spec:
+                _draw_spectrogram_issue(painter, QRect(rx, ry, rw, rh), plot_rect, sev_val)
+            else:
+                _draw_waveform_issue(painter, rx, ry, rw, rh, sev_val)
+    finally:
+        if is_spec:
+            painter.restore()
 
 
 _NICE_TIME_INTERVALS = (

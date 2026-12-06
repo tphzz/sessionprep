@@ -10,11 +10,14 @@ import struct
 from .codec import (
     decode_ticks_relative,
     find_subchunks,
+    find_zchunk_offset,
     format_ptsl_uuid,
     format_rfc_uuid,
     format_timecode,
+    parse_chunk_tree,
     parse_control_curve,
     read_lp_str,
+    walk_sequential_zchunks,
 )
 from .models import (
     AUDIO_PULL_CODE_MAP,
@@ -190,6 +193,51 @@ def parse_session_ui_state(chunk_map: dict[int, PtxChunk], info: PtxSessionInfo)
     c202e = chunk_map.get(0x202E)
     if c202e and len(c202e.body) >= 6:
         info.write_enables = tuple(c202e.body[: min(16, len(c202e.body))])
+    _parse_window_view_state(chunk_map, info)
+
+
+def _parse_window_view_state(chunk_map: dict[int, PtxChunk], info: PtxSessionInfo) -> None:
+    """Decode frontmost session window (Edit/Mix) and Edit vertical scroll from ``0x2587`` / ``0x2016``."""
+    c2587 = chunk_map.get(0x2587)
+    if c2587 is not None:
+        top51 = parse_chunk_tree(c2587.raw, start=9)
+        c51 = next((n for n in top51 if n.tag == 0x2551), None)
+        if c51 is not None and c51.children:
+            first_off = c51.children[0].offset
+            c51_end = c51.offset + 7 + c51.size
+            if first_off >= c51.offset + 13 and c51_end <= len(c2587.raw):
+                wcount = struct.unpack_from("<I", c2587.raw, first_off - 4)[0]
+                if 0 < wcount <= 32:
+                    try:
+                        windows, _ = walk_sequential_zchunks(c2587.raw, first_off, wcount, limit=c51_end)
+                    except Exception:
+                        windows = []
+                    if windows:
+                        first_tag = struct.unpack_from("<H", windows[0], 7)[0]
+                        if first_tag == 0x258B:
+                            info.active_window = "Edit"
+                        elif first_tag == 0x2552 and len(windows[0]) >= 11 and struct.unpack_from("<H", windows[0], 9)[0] == 2:
+                            info.active_window = "Mix"
+                    for w in windows:
+                        if struct.unpack_from("<H", w, 7)[0] == 0x258B:
+                            p8a = find_zchunk_offset(w, 0x258A, 9)
+                            if p8a >= 0 and p8a + 7 <= len(w):
+                                end8a = min(len(w), p8a + 7 + struct.unpack_from("<I", w, p8a + 3)[0])
+                                p81 = find_zchunk_offset(w, 0x2581, p8a + 9, end8a)
+                                if p81 >= 0 and p81 + 17 <= end8a:
+                                    info.edit_scroll_y = struct.unpack_from("<I", w, p81 + 13)[0]
+                            break
+    c2016 = chunk_map.get(0x2016)
+    if c2016 is not None:
+        raw16 = c2016.raw
+        if not info.active_window and len(raw16) > 135:
+            info.active_window = "Edit" if raw16[135] == 1 else ("Mix" if raw16[135] == 0 else "")
+        if info.edit_scroll_y is None:
+            p11 = find_zchunk_offset(raw16, 0x2011, 9)
+            if p11 >= 0 and p11 + 7 <= len(raw16):
+                end11 = p11 + 7 + struct.unpack_from("<I", raw16, p11 + 3)[0]
+                if end11 + 8 <= len(raw16):
+                    info.edit_scroll_y = struct.unpack_from("<I", raw16, end11 + 4)[0]
 
 
 def parse_key_signatures_2433(raw: bytes) -> list[PtxKeySignature]:

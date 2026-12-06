@@ -1104,6 +1104,16 @@ class PtxSessionEditor:
         self._builder.deselect_all_tracks()
         return self
 
+    def set_window_view(
+        self,
+        *,
+        active_window: str | None = None,
+        edit_scroll_y: int | None = None,
+    ) -> Self:
+        """Set initial foreground window (``'Edit'`` / ``'Mix'``) and/or Edit vertical scroll (pixels)."""
+        self._builder.set_window_view(active_window=active_window, edit_scroll_y=edit_scroll_y)
+        return self
+
     def to_bytes(self) -> bytes:
         """Execute queued edits, validate structure, and return encrypted ``.ptx`` bytes."""
         patched, _summary = self._builder.build()

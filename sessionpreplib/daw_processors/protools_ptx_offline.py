@@ -264,6 +264,8 @@ def _build_write_request(
             group_requests=group_reqs,
             volume_serial_u32=vol_serial,
             volume_label=vol_label,
+            active_window="Edit",
+            edit_scroll_y=0,
         ),
         strip_warnings,
     )

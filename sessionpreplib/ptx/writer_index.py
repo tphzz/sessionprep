@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import struct
 
-from .codec import find_zchunk_offset, iter_top_chunks, parse_chunk_tree
+from .codec import find_zchunk_offset, iter_top_chunks, parse_chunk_tree, walk_sequential_zchunks
 from .models import PtxChunk, PtxCorruptFileError
 from .writer_primitives import (
     PtxIndex0002,
@@ -299,49 +299,136 @@ def _find_entry_delta(
     return None
 
 
+@dataclass(frozen=True)
+class _Shift2587:
+    chunk_start: int
+    chunk_end: int
+    list_start: int
+    list_end: int
+    intervals: tuple[tuple[int, int, int], ...]
+    inner_delta: int
+
+    def adjust(self, off: int) -> int:
+        if not (self.chunk_start <= off < self.chunk_end):
+            return 0
+        if off < self.list_start:
+            return 0
+        for lo, hi, delta in self.intervals:
+            if lo <= off < hi:
+                return delta
+        if off >= self.list_end:
+            return self.inner_delta
+        return 0
+
+
+def _locate_2551_window_list(ch: PtxChunk) -> tuple[int, int, list[tuple[int, int, bytes]]] | None:
+    """Return ``(list_start_rel, list_end_rel, [(tag, rel_off, raw), ...])`` for ``0x2587 -> 0x2551``."""
+    top51 = parse_chunk_tree(ch.raw, start=9)
+    c51 = next((n for n in top51 if n.tag == 0x2551), None)
+    if c51 is None or not c51.children:
+        return None
+    first_off = c51.children[0].offset
+    c51_end = c51.offset + 7 + c51.size
+    if first_off < c51.offset + 13 or c51_end > len(ch.raw):
+        return None
+    wcount = struct.unpack_from("<I", ch.raw, first_off - 4)[0]
+    if wcount <= 0 or wcount > 32:
+        return None
+    try:
+        raws, end_w = walk_sequential_zchunks(ch.raw, first_off, wcount, limit=c51_end)
+    except Exception:
+        return None
+    items: list[tuple[int, int, bytes]] = []
+    pos = first_off
+    for raw in raws:
+        items.append((struct.unpack_from("<H", raw, 7)[0], pos, raw))
+        pos += len(raw)
+    return first_off, end_w, items
+
+
+def _build_2587_window_intervals(
+    base_off: int,
+    old_items: list[tuple[int, int, bytes]],
+    new_items: list[tuple[int, int, bytes]],
+) -> list[tuple[int, int, int]]:
+    used_new: set[int] = set()
+    intervals: list[tuple[int, int, int]] = []
+    for old_tag, old_rel, old_raw in old_items:
+        if old_tag == 0x258B:
+            match_i = next((i for i, (t, _, _) in enumerate(new_items) if t == 0x258B and i not in used_new), None)
+            if match_i is None:
+                continue
+            used_new.add(match_i)
+            _, new_rel, new_raw = new_items[match_i]
+            delta_b = new_rel - old_rel
+            old_p8a = find_zchunk_offset(old_raw, 0x258A, 9)
+            new_p8a = find_zchunk_offset(new_raw, 0x258A, 9)
+            if old_p8a >= 0 and new_p8a >= 0 and old_p8a + 7 <= len(old_raw) and new_p8a + 7 <= len(new_raw):
+                old_a_end = old_p8a + 7 + struct.unpack_from("<I", old_raw, old_p8a + 3)[0]
+                new_a_end = new_p8a + 7 + struct.unpack_from("<I", new_raw, new_p8a + 3)[0]
+                delta_a = new_a_end - old_a_end
+                intervals.append((base_off + old_rel, base_off + old_rel + old_a_end, delta_b))
+                intervals.append((base_off + old_rel + old_a_end, base_off + old_rel + len(old_raw), delta_b + delta_a))
+            else:
+                intervals.append((base_off + old_rel, base_off + old_rel + len(old_raw), delta_b))
+            continue
+        match_i = next(
+            (i for i, (t, _, r) in enumerate(new_items) if t == old_tag and r == old_raw and i not in used_new),
+            None,
+        )
+        if match_i is None:
+            match_i = next((i for i, (t, _, _) in enumerate(new_items) if t == old_tag and i not in used_new), None)
+        if match_i is not None:
+            used_new.add(match_i)
+            _, new_rel, _ = new_items[match_i]
+            intervals.append((base_off + old_rel, base_off + old_rel + len(old_raw), new_rel - old_rel))
+    return intervals
+
+
 def _compute_2587_internal_shift(
     old_chunks: list[PtxChunk],
     new_chunks: list[PtxChunk],
-) -> tuple[int, int] | None:
-    """Return ``(old_258a_end_abs, inner_delta)`` when the last ``0x2587`` resized its ``0x258A`` track list."""
+) -> _Shift2587 | None:
+    """Return internal shift metadata when ``0x2587`` reordered windows in ``0x2551`` or resized ``0x258A``."""
     old_ch = next((c for c in reversed(old_chunks) if c.tag == 0x2587), None)
     new_ch = next((c for c in reversed(new_chunks) if c.tag == 0x2587), None)
     if old_ch is None or new_ch is None:
         return None
+    old_list = _locate_2551_window_list(old_ch)
+    new_list = _locate_2551_window_list(new_ch)
+    if old_list is None or new_list is None:
+        return None
+    old_start, old_end, old_items = old_list
+    _, _, new_items = new_list
+    intervals = _build_2587_window_intervals(old_ch.offset, old_items, new_items)
     inner_delta = len(new_ch.raw) - len(old_ch.raw)
-    if inner_delta == 0:
+    if inner_delta == 0 and all(d == 0 for _, _, d in intervals):
         return None
-    p2551 = find_zchunk_offset(old_ch.raw, 0x2551, 9)
-    if p2551 < 0:
-        return None
-    p2551_end = p2551 + 7 + struct.unpack_from("<I", old_ch.raw, p2551 + 3)[0]
-    p258b = find_zchunk_offset(old_ch.raw, 0x258B, p2551 + 9, p2551_end)
-    if p258b < 0:
-        return None
-    p258b_end = p258b + 7 + struct.unpack_from("<I", old_ch.raw, p258b + 3)[0]
-    p258a = find_zchunk_offset(old_ch.raw, 0x258A, p258b + 9, p258b_end)
-    if p258a < 0:
-        return None
-    old_258a_end_rel = p258a + 7 + struct.unpack_from("<I", old_ch.raw, p258a + 3)[0]
-    return old_ch.offset + old_258a_end_rel, inner_delta
+    return _Shift2587(
+        chunk_start=old_ch.offset,
+        chunk_end=old_ch.offset + len(old_ch.raw),
+        list_start=old_ch.offset + old_start,
+        list_end=old_ch.offset + old_end,
+        intervals=tuple(intervals),
+        inner_delta=inner_delta,
+    )
 
 
 def _shift_static_entry(
     entry: PtxIndexEntry,
     old_by_key: dict[tuple[int, int], PtxChunk],
     new_by_key: dict[tuple[int, int], PtxChunk],
-    shift_2587: tuple[int, int] | None = None,
+    shift_2587: _Shift2587 | None = None,
 ) -> PtxIndexEntry:
     delta = _find_entry_delta(entry, old_by_key, new_by_key)
     if delta is None:
         return entry
-    is_2587 = bool(entry.path and entry.path[0].tag == 0x2587 and shift_2587 is not None)
-    if delta == 0 and not is_2587:
+    s87 = shift_2587 if (entry.path and entry.path[0].tag == 0x2587) else None
+    if delta == 0 and s87 is None:
         return entry
-    thresh_258a, inner_delta = shift_2587 if (is_2587 and shift_2587 is not None) else (0, 0)
 
     def _adj(off: int) -> int:
-        return off + delta + (inner_delta if (is_2587 and off >= thresh_258a) else 0)
+        return off + delta + (s87.adjust(off) if s87 is not None else 0)
 
     new_path = [
         PtxIndexPathStep(s.tag, (-1 if s.offset == -1 else _adj(s.offset)), s.meta)

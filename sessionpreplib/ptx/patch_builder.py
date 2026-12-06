@@ -80,6 +80,7 @@ from .patch_session import (
     patch_add_marker_on_buffer,
     patch_delete_marker_on_buffer,
     patch_session_settings_on_buffer,
+    patch_window_view_on_buffer,
 )
 from .patch_timing import (
     patch_key_signatures_on_buffer,
@@ -679,6 +680,25 @@ class PtxPatchBuilder:
     def deselect_all_tracks(self) -> Self:
         def _step(ptx_buf: PtxBuffer, summary: PatchSummary) -> None:
             summary["deselected_tracks"] = int(summary.get("deselected_tracks", 0)) + patch_deselect_all_tracks_on_buffer(ptx_buf)
+
+        self._steps.append(_step)
+        return self
+
+    def set_window_view(
+        self,
+        *,
+        active_window: str | None = None,
+        edit_scroll_y: int | None = None,
+    ) -> Self:
+        """Set initial foreground window (``'Edit'`` / ``'Mix'``) and/or Edit vertical scroll (pixels)."""
+        if active_window is None and edit_scroll_y is None:
+            return self
+
+        def _step(ptx_buf: PtxBuffer, summary: PatchSummary) -> None:
+            res = patch_window_view_on_buffer(
+                ptx_buf, active_window=active_window, edit_scroll_y=edit_scroll_y,
+            )
+            summary["session_settings"].update(res)
 
         self._steps.append(_step)
         return self

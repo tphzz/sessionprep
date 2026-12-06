@@ -358,6 +358,8 @@ class PtxSessionInfo:
     record_mode: str = "Normal"
     write_enables: tuple[int, ...] | None = None
     conductor_enabled: bool | None = None
+    active_window: str = ""
+    edit_scroll_y: int | None = None
 
 
 @dataclass

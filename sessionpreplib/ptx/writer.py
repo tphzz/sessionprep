@@ -493,6 +493,7 @@ def _apply_post_patches_on_buffer(
         request.clip_gains_db or request.slot_a_trims_db or request.track_volumes_db
         or request.track_states or request.markers or request.fades or request.group_requests
         or request.deselect_all_tracks
+        or request.active_window is not None or request.edit_scroll_y is not None
     )
     if not has_work:
         summary = empty_patch_summary()
@@ -527,6 +528,8 @@ def _apply_post_patches_on_buffer(
     _queue_group_requests(builder, request.group_requests)
     if request.deselect_all_tracks:
         builder.deselect_all_tracks()
+    if request.active_window is not None or request.edit_scroll_y is not None:
+        builder.set_window_view(active_window=request.active_window, edit_scroll_y=request.edit_scroll_y)
     out_buf, summary = builder.build_buffer(validate=False)
     summary["session_settings"].update(session_settings_summary)
     return out_buf, summary

@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import logging
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import soundfile as sf
@@ -912,8 +912,10 @@ def apply_post_close_ptx_patches(
     group_actions: list[FolderGroupAction] | None = None,
     fades: Sequence[OfflineFadeRequest] | None = None,
     deselect_all_tracks: bool = True,
+    active_window: Literal["Edit", "Mix"] | None = "Edit",
+    edit_scroll_y: int | None = 0,
 ) -> tuple[bytes, PatchSummary]:
-    """Apply No Input, Clip Gain, Slot A Trim, Track/Bus Faders, Fades, Folder Groups/VCAs, and clean deselection."""
+    """Apply No Input, Clip Gain, Slot A Trim, Track/Bus Faders, Fades, Folder Groups/VCAs, clean deselection, and Edit top view."""
     with PtxPatchBuilder.from_file(session_path) as builder:
         if clear_input_tracks:
             builder.clear_track_inputs(clear_input_tracks)
@@ -934,6 +936,8 @@ def apply_post_close_ptx_patches(
             _queue_group_actions(builder, group_actions)
         if deselect_all_tracks:
             builder.deselect_all_tracks()
+        if active_window is not None or edit_scroll_y is not None:
+            builder.set_window_view(active_window=active_window, edit_scroll_y=edit_scroll_y)
         return builder.commit()
 
 
