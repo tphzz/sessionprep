@@ -27,35 +27,35 @@ Static preflight and gain staging only — no compression, limiting, saturation,
 <table>
   <tr>
     <td width="33%" align="center">
-      <a href="https://github.com/user-attachments/assets/173c8c58-76dc-4373-bf55-8841afa1d1a7">
-        <img width="1920" height="1080" alt="Phase 1 — Track Layout" src="https://github.com/user-attachments/assets/173c8c58-76dc-4373-bf55-8841afa1d1a7" />
+      <a href="https://github.com/user-attachments/assets/521ca4a6-fefe-4844-9a56-75d68c4bc31f">
+        <img width="1920" height="1080" alt="Phase 1 — Track Layout" src="https://github.com/user-attachments/assets/521ca4a6-fefe-4844-9a56-75d68c4bc31f" />
       </a><br><sub>Phase 1 — Track Layout</sub>
     </td>
     <td width="33%" align="center">
-      <a href="https://github.com/user-attachments/assets/2ab93e57-187f-43e5-bea4-5426f6983f94">
-        <img width="1920" height="1080" alt="Phase 2 — Analysis and Preparation" src="https://github.com/user-attachments/assets/2ab93e57-187f-43e5-bea4-5426f6983f94" />
+      <a href="https://github.com/user-attachments/assets/f53f5f32-b887-44a1-8f57-6132a92c11cc">
+        <img width="1920" height="1080" alt="Phase 2 — Analysis and Preparation" src="https://github.com/user-attachments/assets/f53f5f32-b887-44a1-8f57-6132a92c11cc" />
       </a><br><sub>Phase 2 — Analysis &amp; Preparation</sub>
     </td>
     <td width="33%" align="center">
-      <a href="https://github.com/user-attachments/assets/36e3f6b3-8a22-4f7a-9a62-6d6c10218e26">
-        <img width="1920" height="1080" alt="Phase 2 — Spectrogram and Track Repairs" src="https://github.com/user-attachments/assets/36e3f6b3-8a22-4f7a-9a62-6d6c10218e26" />
+      <a href="https://github.com/user-attachments/assets/46ed8d01-ae20-48a7-b946-7924ab9f48f1">
+        <img width="1920" height="1080" alt="Phase 2 — Spectrogram and Track Repairs" src="https://github.com/user-attachments/assets/46ed8d01-ae20-48a7-b946-7924ab9f48f1" />
       </a><br><sub>Phase 2 — Spectrogram &amp; Repairs</sub>
     </td>
   </tr>
   <tr>
     <td width="33%" align="center">
-      <a href="https://github.com/user-attachments/assets/b83e00fa-baf9-4c0a-8ee4-f0d084c6f67d">
-        <img width="1920" height="1080" alt="Phase 3 — DAW Template Assignment" src="https://github.com/user-attachments/assets/b83e00fa-baf9-4c0a-8ee4-f0d084c6f67d" />
+      <a href="https://github.com/user-attachments/assets/2945adfe-97b4-4a3d-86c1-f4cce8787121">
+        <img width="1920" height="1080" alt="Phase 3 — DAW Template Assignment" src="https://github.com/user-attachments/assets/2945adfe-97b4-4a3d-86c1-f4cce8787121" />
       </a><br><sub>Phase 3 — DAW Template Assignment</sub>
     </td>
     <td width="33%" align="center">
-      <a href="https://github.com/user-attachments/assets/9b9602bd-aad3-467c-a561-43dcf4671ff6">
-        <img width="1920" height="1080" alt="Phase 3 — Signal Flow Table" src="https://github.com/user-attachments/assets/9b9602bd-aad3-467c-a561-43dcf4671ff6" />
+      <a href="https://github.com/user-attachments/assets/897120a1-05e4-4d89-977f-b44e2e4a88ac">
+        <img width="1920" height="1080" alt="Phase 3 — Signal Flow Table" src="https://github.com/user-attachments/assets/897120a1-05e4-4d89-977f-b44e2e4a88ac" />
       </a><br><sub>Phase 3 — Signal Flow Table</sub>
     </td>
     <td width="33%" align="center">
-      <a href="https://github.com/user-attachments/assets/4e72a121-6f52-4c52-b869-a320f3e0d009">
-        <img width="1920" height="1080" alt="Phase 3 — Signal Flow Graph" src="https://github.com/user-attachments/assets/4e72a121-6f52-4c52-b869-a320f3e0d009" />
+      <a href="https://github.com/user-attachments/assets/5340b698-e9a4-49c7-84be-849ca87da908">
+        <img width="1920" height="1080" alt="Phase 3 — Signal Flow Graph" src="https://github.com/user-attachments/assets/5340b698-e9a4-49c7-84be-849ca87da908" />
       </a><br><sub>Phase 3 — Signal Flow Graph</sub>
     </td>
   </tr>
@@ -67,8 +67,8 @@ Static preflight and gain staging only — no compression, limiting, saturation,
 <table>
   <tr>
     <td width="33%" align="center">
-      <a href="https://github.com/user-attachments/assets/bf869946-53ed-4318-982e-12dcf1439414">
-        <img width="1920" height="1080" alt="Phase 2 — Session Config" src="https://github.com/user-attachments/assets/bf869946-53ed-4318-982e-12dcf1439414" />
+      <a href="https://github.com/user-attachments/assets/e36adb91-e714-4d44-b085-1d2d96c65e74">
+        <img width="1920" height="1080" alt="Phase 2 — Session Config" src="https://github.com/user-attachments/assets/e36adb91-e714-4d44-b085-1d2d96c65e74" />
       </a><br><sub>Phase 2 — Session Config</sub>
     </td>
     <td width="33%" align="center">
@@ -102,6 +102,7 @@ Static preflight and gain staging only — no compression, limiting, saturation,
 </table>
 
 </details>
+
 
 ---
 
