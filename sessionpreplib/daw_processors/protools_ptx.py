@@ -25,8 +25,8 @@ from ..ptx import (
     build_annotated_signal_flow,
     probe_supported_trim_plugins,
 )
-from ..ptx.models import PTX_MAGIC
-from ..ptx.patch_builder import PatchSummary, empty_patch_summary
+from ptxlib.models import PTX_MAGIC
+from ptxlib.patch_builder import PatchSummary, empty_patch_summary
 from ..signal_flow import (
     GAIN_MODE_CLIP_AND_FADER,
     GAIN_MODE_CLIP_UNITY,

@@ -9,8 +9,8 @@ import sys
 
 import pytest
 
-from sessionpreplib.ptx import aax_catalog
-from sessionpreplib.ptx.aax_catalog import AaxPluginCatalog, _list_cache_files
+from ptxlib import aax_catalog
+from ptxlib.aax_catalog import AaxPluginCatalog, _list_cache_files
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -36,6 +36,7 @@ import sessionpreplib
 assert not any(m == "scipy" or m.startswith("scipy.") for m in sys.modules)
 assert "sessionpreplib.daw_processors" not in sys.modules
 assert "sessionpreplib.ptx" not in sys.modules
+assert "ptxlib" not in sys.modules
 
 import sessionpreplib.audio
 import sessionpreplib.config

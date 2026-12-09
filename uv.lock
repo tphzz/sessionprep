@@ -420,6 +420,12 @@ wheels = [
 ]
 
 [[package]]
+name = "ptxlib"
+version = "0.1.0"
+source = { url = "https://github.com/tphzz/ptxlib/archive/8e3f617bf219a185af587d122fa523ddd8b3b4b3.zip" }
+sdist = { hash = "sha256:bddeb94143a8f1154af3a47f633a9dde304226d3b2f2eb6fda32b0140e10e683" }
+
+[[package]]
 name = "py-ptsl"
 version = "600.2.0"
 source = { registry = "https://pypi.org/simple" }
@@ -659,6 +665,7 @@ source = { editable = "." }
 dependencies = [
     { name = "numpy" },
     { name = "packaging" },
+    { name = "ptxlib" },
     { name = "scipy" },
     { name = "soundfile" },
 ]
@@ -693,6 +700,7 @@ requires-dist = [
     { name = "dawproject", marker = "extra == 'gui'", url = "https://github.com/roex-audio/dawproject-py/archive/70e65aeb7b260cfec3871ca89ca8d80022c44496.zip" },
     { name = "numpy", specifier = ">=1.26" },
     { name = "packaging", specifier = ">=24" },
+    { name = "ptxlib", url = "https://github.com/tphzz/ptxlib/archive/8e3f617bf219a185af587d122fa523ddd8b3b4b3.zip" },
     { name = "py-ptsl", marker = "platform_machine != 'ARM64' and extra == 'gui'", specifier = ">=600.2.0" },
     { name = "pyside6", marker = "extra == 'gui'", specifier = ">=6.10.2" },
     { name = "rich", marker = "extra == 'cli'", specifier = ">=13.0" },

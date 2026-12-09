@@ -24,7 +24,7 @@ from sessionpreplib.strip_silence import (
     StripSilenceResult,
 )
 from sessionprepgui.settings import normalize_group_entries
-from tests.unit.test_ptx_writer import _build_clean_template_ptxt
+from tests.unit._ptx_fixtures import _build_clean_template_ptxt
 
 
 def _write_burst_wav(

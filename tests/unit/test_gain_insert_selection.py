@@ -135,9 +135,9 @@ def test_protools_plan_and_preview_respect_trim_plugin_and_uncached_warning(tmp_
 
 def test_protools_offline_transfer_synthesizes_chosen_trim_plugin_on_donorless_template(tmp_path: Path):
     import struct
-    from sessionpreplib.ptx.codec import decrypt_ptx, encrypt_ptx, find_zchunk_offset, resize_zchunk_ancestors, shift_index_0002
-    from sessionpreplib.ptx.writer_primitives import build_zchunk
-    from tests.unit.test_ptx_writer import _build_clean_template_ptxt
+    from ptxlib.codec import decrypt_ptx, encrypt_ptx, find_zchunk_offset, resize_zchunk_ancestors, shift_index_0002
+    from ptxlib.writer_primitives import build_zchunk
+    from tests.unit._ptx_fixtures import _build_clean_template_ptxt
 
     # Take the clean donorless template and give KIK (track 0) a real empty 0x2627 Slot A (0x2625)
     dec, xd = decrypt_ptx(_build_clean_template_ptxt())
@@ -314,7 +314,7 @@ def test_protools_signal_flow_reflects_selected_trim_plugin_gain_ceiling(tmp_pat
 
 def test_protools_uncached_protility_skips_empty_slot_a_without_substituting_trackcontrol():
     from sessionpreplib.ptx import PtxSession, patch_slot_a_trim_gains
-    from tests.unit.test_ptx_plugin_trim import (
+    from tests.unit._ptx_fixtures import (
         _build_1038_trackcontrol,
         _build_plugin_trim_ptx,
         _slot_2616,
@@ -348,9 +348,9 @@ def test_protools_uncached_protility_skips_empty_slot_a_without_substituting_tra
 
 
 def test_ensure_plugin_registered_1018_cold_start_and_dedup():
-    from sessionpreplib.ptx.codec import decrypt_ptx, validate_index_0002
-    from sessionpreplib.ptx.writer_plugins import ensure_plugin_registered_1018, synthetic_trim_info_and_1017
-    from tests.unit.test_ptx_writer import _build_clean_template_ptxt
+    from ptxlib.codec import decrypt_ptx, validate_index_0002
+    from ptxlib.writer_plugins import ensure_plugin_registered_1018, synthetic_trim_info_and_1017
+    from tests.unit._ptx_fixtures import _build_clean_template_ptxt
 
     raw = _build_clean_template_ptxt()
     sess = PtxSession.from_bytes(raw)
@@ -368,7 +368,7 @@ def test_ensure_plugin_registered_1018_cold_start_and_dedup():
     validate_index_0002(bytes(buf))
 
     # Re-parsing the buffer finds the newly registered plugin at index 0 and deduplicates via session.plugins
-    from sessionpreplib.ptx.codec import encrypt_ptx
+    from ptxlib.codec import encrypt_ptx
     sess2 = PtxSession.from_bytes(encrypt_ptx(bytes(buf), 0x33))
     assert len(sess2.plugins) == 1 and sess2.plugins[0].type_4cc == "TR11"
     idx2 = ensure_plugin_registered_1018(buf, sess2, info, entry, {})

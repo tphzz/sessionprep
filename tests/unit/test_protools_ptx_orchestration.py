@@ -13,9 +13,9 @@ import soundfile as sf
 from sessionpreplib.daw_processors import protools, protools_ptx
 from sessionpreplib.models import ProcessorResult, SessionContext, TrackContext, TransferEntry
 from sessionpreplib.ptx import PtxSession, build_annotated_signal_flow, patch_track_volumes
-from sessionpreplib.ptx.codec import encrypt_ptx
-from sessionpreplib.ptx.models import PTX_MAGIC
-from tests.unit.test_ptx_core import (
+from ptxlib.codec import encrypt_ptx
+from ptxlib.models import PTX_MAGIC
+from tests.unit._ptx_fixtures import (
     _build_synthetic_ptx,
     _clip_2629,
     _io_1021,
@@ -191,9 +191,9 @@ def test_folder_groups_and_vca_planning_links_vca_and_avoids_cross_folder_collis
     assert len(kept_groups) == 2 and all(g.is_edit_active is True and g.is_mix_active is True for g in kept_groups)
     # Build diverged Edit (edit_act=True, mix_act=False) vs Mix (edit_act=False, mix_act=True) entries and override only is_edit_active=False
     from sessionpreplib.ptx import decrypt_ptx, encrypt_ptx
-    from sessionpreplib.ptx.lowlevel import splice_top_chunk
-    from sessionpreplib.ptx.parser import split_202b
-    from sessionpreplib.ptx.patcher import _build_202b
+    from ptxlib.lowlevel import splice_top_chunk
+    from ptxlib.parser import split_202b
+    from ptxlib.patcher import _build_202b
     dec_a, delta_a = decrypt_ptx(act_raw)
     c202b_a = PtxSession(dec_a, xor_delta=delta_a).chunk_map[0x202B]
     e_list, m_list, trl = split_202b(c202b_a.raw)
@@ -383,7 +383,7 @@ def test_ptsl_delete_tracks_helper(monkeypatch):
 
 
 def _build_cleanup_test_session():
-    from sessionpreplib.ptx.models import PtxGroup, PtxSend, PtxSignalPathRef, PtxTrack
+    from ptxlib.models import PtxGroup, PtxSend, PtxSignalPathRef, PtxTrack
 
     def _trk(
         idx: int, name: str, ttype: str, *, parent: str = "",
@@ -586,7 +586,7 @@ def test_protools_transfer_runs_empty_folder_cleanup_and_guards_session_switch(t
 
 
 def test_apply_post_close_ptx_patches_writes_slot_a_trims_and_records_results(tmp_path):
-    from tests.unit.test_ptx_plugin_trim import _build_plugin_trim_ptx
+    from tests.unit._ptx_fixtures import _build_plugin_trim_ptx
 
     raw = _build_plugin_trim_ptx()
     ptx = PtxSession.from_bytes(raw)
@@ -612,7 +612,7 @@ def test_apply_post_close_ptx_patches_writes_slot_a_trims_and_records_results(tm
 
 
 def test_protools_transfer_records_set_slot_a_trim_result(tmp_path, monkeypatch):
-    from tests.unit.test_ptx_plugin_trim import _build_plugin_trim_ptx
+    from tests.unit._ptx_fixtures import _build_plugin_trim_ptx
 
     raw = _build_plugin_trim_ptx()
     ptx_ref = PtxSession.from_bytes(raw)
@@ -684,7 +684,7 @@ def test_gain_mode_none_preserves_rough_mix_balance_in_preview_and_post_close(tm
 
 
 def test_orphan_aux_cleanup_subpath_hw_input_cycle_vca_cascade_and_emptied_folders():
-    from sessionpreplib.ptx.models import PtxGroup, PtxSignalPath, PtxSignalPathRef, PtxTrack
+    from ptxlib.models import PtxGroup, PtxSignalPath, PtxSignalPathRef, PtxTrack
 
     def _trk(idx, name, ttype, parent="", in_bus="", in_kind="bus", out_bus=""):
         return PtxTrack(

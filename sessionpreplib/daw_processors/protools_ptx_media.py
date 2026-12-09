@@ -24,7 +24,7 @@ import numpy as np
 import soundfile as sf
 
 from ..models import TrackContext
-from ..ptx.models import VALID_PROTOOLS_SAMPLE_RATES
+from ptxlib.models import VALID_PROTOOLS_SAMPLE_RATES
 
 log = logging.getLogger(__name__)
 

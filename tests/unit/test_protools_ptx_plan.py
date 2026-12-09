@@ -14,9 +14,9 @@ from sessionpreplib.daw_processors.protools_ptx_plan import build_protools_creat
 from sessionpreplib.daw_processors.protools_ptx_preview import read_template_folders_from_ptxt
 from sessionpreplib.models import ProcessorResult, SessionContext, TrackContext, TransferEntry
 from sessionpreplib.ptx import decrypt_ptx, encrypt_ptx
-from sessionpreplib.ptx.lowlevel import build_zchunk
+from ptxlib.lowlevel import build_zchunk
 from tests.unit.test_protools_ptx_orchestration import _build_nested_folder_ptx
-from tests.unit.test_ptx_core import _build_synthetic_ptx
+from tests.unit._ptx_fixtures import _build_synthetic_ptx
 
 
 def _write_wav(path: Path, sr: int = 48000, channels: int = 1) -> Path:

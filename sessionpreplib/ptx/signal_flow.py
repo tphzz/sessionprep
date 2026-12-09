@@ -20,15 +20,15 @@ from ..signal_flow import (
     pan_gains,
 )
 from ..signal_flow.trim_codecs import select_preferred_trim_donor
-from .aax_catalog import AaxTrimAvailability
-from .models import PtxTrack, SlotATrimInfo
-from .parser import PtxSession
-from .plugin_trim_reader import (
+from ptxlib.aax_catalog import AaxTrimAvailability
+from ptxlib.models import PtxTrack, SlotATrimInfo
+from ptxlib.parser import PtxSession
+from ptxlib.plugin_trim_reader import (
     avid_trim_db_to_step,
     avid_trim_step_to_db,
     build_synthetic_slot_a_trim_info,
 )
-from .queries import vcas_for_track
+from ptxlib.queries import vcas_for_track
 
 __all__ = [
     "LeafAudioInput",

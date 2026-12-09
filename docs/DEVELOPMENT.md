@@ -428,17 +428,10 @@ sessionpreplib/
         analysis.py              # Balance validation, pre-fader send caveats, path tracing & semantic-tier DAG layout
         solver.py                # DAW-agnostic DAG reconstruction, float64 summing & recursive multi-stage bus staging
     ptx/
-        __init__.py              # High-level .ptx/.ptxt reader, session editor/builder, writer & signal-flow exports
-        models.py                # Typed session, track, clip, automation, and patch models
-        parser.py / parser_mixer.py / parser_timeline.py  # Session reader (mixer, automation, timeline, clips, MIDI)
-        timeline.py / arrangement.py / queries.py / units.py  # Timeline conversions, resolved events & session queries
-        session.py / editor.py / builder.py               # High-level session open/edit/build facades
-        patch_builder.py / patcher.py / patch_*.py        # Transactional session, track, clip, routing & insert updates
-        writer.py / writer_*.py                           # Offline .ptx session serialization & media/track builders
-        plugin_controls.py / plugin_trim.py / plugin_trim_reader.py / stock_plugins.py / aax_catalog.py / tfx_presets.py
-                                                          # Stock/AAX insert metadata, local AAX cache lookup & trim helpers
+        __init__.py              # Compatibility facade re-exporting ptxlib plus SessionPrep Signal Flow adapters
         signal_flow.py / signal_flow_analysis.py          # Pro Tools adapter over sessionpreplib.signal_flow
-        diagnostics.py / wav_probe.py                     # Media relink preflight, session diffing & integrity checks
+                                                          # (core .ptx/.ptxt codec, parser, editor, patcher, writer,
+                                                          #  AAX/TFX/trim helpers & routing graph exports live in ptxlib)
 
 sessionprepgui/                  # GUI package (PySide6)
     __init__.py                  # Exports main()
@@ -1229,7 +1222,9 @@ reading templates and writing complete Pro Tools sessions directly on disk.
   Signal Flow preview), `protools_ptx_plan.py` (declarative creation plan),
   `protools_ptx_media.py` (BWF/UMID WAV staging, streaming copy/SRC, rollback),
   `protools_ptx_offline.py` (offline creation runner), `protools_ptx.py`
-  (routing, cleanup, gain/group/VCA helpers), and `sessionpreplib/ptx/`.
+  (routing, cleanup, gain/group/VCA helpers), `ptxlib` (standalone `.ptx`
+  reader/patcher/writer library), and `sessionpreplib/ptx/` (compatibility
+  facade & Signal Flow adapter).
 - Lifecycle:
   - `check_connectivity()`: Validates local template path and destination
     readiness offline.
@@ -2358,7 +2353,7 @@ waveform renders without waiting.
 Non-destructive Strip Silence is shared across Pro Tools and DAWproject, layered cleanly across library DSP, DAW writers, and a dedicated Phase 3 preview controller (zero Strip Silence UI in Phase 2):
 
 - Pure DSP (`sessionpreplib/strip_silence.py`): Computes a compact 1 ms channel-linked `StripPeakEnvelope` in bounded streaming chunks (`compute_peak_envelope`, `compute_peak_envelope_for_file`) and vectorized subclip intervals (`compute_strip_regions_from_envelope`), plus `resolve_track_strip_decision` and `default_group_strip_silence`.
-- Pro Tools & DAWproject export (`sessionpreplib/ptx/writer.py`, `daw_processors/protools_ptx*.py`, `daw_processors/dawproject.py`): Pro Tools offline export emits the unplaced parent whole-file clip alongside sorted non-overlapping child subclips, uniform Clip Gain, and boundary micro-fades; DAWproject export emits cross-DAW 2-level nested `<Clips><Clip>` subclips with boundary micro-fades referencing one embedded WAV per track.
+- Pro Tools & DAWproject export (`ptxlib.writer`, `daw_processors/protools_ptx*.py`, `daw_processors/dawproject.py`): Pro Tools offline export emits the unplaced parent whole-file clip alongside sorted non-overlapping child subclips, uniform Clip Gain, and boundary micro-fades; DAWproject export emits cross-DAW 2-level nested `<Clips><Clip>` subclips with boundary micro-fades referencing one embedded WAV per track.
 - Phase 3 Preview & Preferences GUI (`sessionprepgui/daw/strip_bar.py`, `strip_controller.py`, `gap_mode_selector.py`, `waveform/widget.py`, `waveform/panel.py`): `StripSilencePreviewController` manages a bounded LRU envelope cache (`OrderedDict`, max 64, keyed by `(filepath, st_mtime_ns)`), generation-guarded background workers (`_StripEnvelopeWorker`, `_Phase3AudioWorker`, `WaveformLoadWorker`), live `WaveformWidget` overlays (`set_strip_silence_overlay`), 3-way stripped-gap playback (`Play | Stop | Skip` via `next_kept_playback_sample`), and dotted `session_overrides` defaults without mutating global Preferences.
 
 ### 18.8 Pro Tools Utils (PTSL Companion Window) & Report Actions
@@ -2439,6 +2434,7 @@ change:
    true external boundaries (Pro Tools Utils PTSL IPC, audio devices, Qt modals,
    filesystem fault injection) rather than lightweight internal models.
 5. Layering & acyclicity: `sessionpreplib` has zero GUI/CLI imports and an
-   acyclic internal import graph; `sessionpreplib.ptx` enforces strict internal
-   layering; `SessionPrepWindow` composes controllers without mixins; and
+   acyclic internal import graph; `sessionpreplib.ptx` stays a thin facade and
+   Signal Flow adapter over `ptxlib` (whose own internal layering is enforced
+   in `ptxlib`); `SessionPrepWindow` composes controllers without mixins; and
    `QThread` subclasses never shadow `QThread.finished`.
