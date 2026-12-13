@@ -38,7 +38,7 @@ from sessionpreplib.topology import build_default_topology
 
 from ..controls import FormDoubleSpinBox, set_action_busy
 from ..detail.report_style import wrap_report_html
-from ..helpers import esc, track_analysis_label
+from ..helpers import esc
 from ..shell import MainWindowShell
 from ..state import WorkspaceState
 from ..theme import COLORS
@@ -51,7 +51,6 @@ from ..tracks.table_widgets import (
     _TAB_SESSION,
     _TAB_SUMMARY,
     _SortableItem,
-    _make_analysis_cell,
 )
 from .worker import AnalyzeWorker, Phase1AnalyzeWorker, PrepareWorker, RepairPlanWorker
 
@@ -532,10 +531,8 @@ class AnalysisPrepareController(QObject):
         ch_item = _SortableItem(str(track.channels), track.channels)
         ch_item.setForeground(QColor(COLORS["metadata"]))
         self._phase2.track_table.setItem(row, TrackCol.CHANNELS, ch_item)
-        _plain, html, _color, sort_key = track_analysis_label(track)
-        lbl, item = _make_analysis_cell(html, sort_key)
-        self._phase2.track_table.setItem(row, TrackCol.ANALYSIS, item)
-        self._phase2.track_table.setCellWidget(row, TrackCol.ANALYSIS, lbl)
+        dets = self._state.session.detectors if self._state.session else None
+        self._table_ctrl.set_analysis_cell(row, track, dets)
 
     @Slot(object, str, object)
     def _on_track_planned(self, worker: Any, filename: str, track: Any) -> None:
@@ -559,6 +556,8 @@ class AnalysisPrepareController(QObject):
             self._state.topo_topology = prev.topology
         if self._get_project_name is not None:
             session.project_name = self._get_project_name()
+        if prev and prev.detection_triage:
+            session.detection_triage = dict(prev.detection_triage)
         if prev and prev.output_tracks:
             session.output_tracks = prev.output_tracks
             session.prepare_state = "stale"
@@ -647,6 +646,7 @@ class AnalysisPrepareController(QObject):
 
         self._phase2.right_stack.setCurrentIndex(_PAGE_TABS)
         self._phase2.detail_tabs.setCurrentIndex(_TAB_SUMMARY)
+        self._phase2.summary_triage_header.setVisible(False)
         self._phase2.summary_view.setHtml(
             wrap_report_html(
                 f'<div style="color:{COLORS["problems"]}; font-weight:bold;">Analysis Error</div>'

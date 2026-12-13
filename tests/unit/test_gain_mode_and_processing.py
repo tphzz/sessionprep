@@ -433,7 +433,7 @@ def test_phase3_repaired_traceability_no_use_processed_and_strip_silence_source(
 
 
 def test_session_io_v9_to_v10_migration_off_mode_roundtrip_and_cli_flag(tmp_path) -> None:
-    assert CURRENT_VERSION == 10
+    assert CURRENT_VERSION >= 10
     v9_unity = {
         "version": 9,
         "source_dir": str(tmp_path),
@@ -453,7 +453,7 @@ def test_session_io_v9_to_v10_migration_off_mode_roundtrip_and_cli_flag(tmp_path
         "source_dir": str(tmp_path),
         "gain_staging_mode": GAIN_STAGING_OFF,
     })
-    assert v10_payload["version"] == 10
+    assert v10_payload["version"] == CURRENT_VERSION
     assert v10_payload["gain_staging_mode"] == GAIN_STAGING_OFF
     assert v10_payload["preserve_incoming_balance"] is False
     assert "use_processed" not in v10_payload

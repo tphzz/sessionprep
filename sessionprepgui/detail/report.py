@@ -14,10 +14,27 @@ from sessionpreplib.chunks import chunk_sizes, STANDARD_CHUNKS, detect_origin
 from sessionpreplib.detector import TrackDetector
 from sessionpreplib.models import GAIN_STAGING_OFF, GAIN_STAGING_PRESERVE_MIX
 from sessionpreplib.repair_verification import CheckOutcome, audition_results, detector_check, original_report_track, separate_rumble_finding
+from sessionpreplib.triage import (
+    TRIAGE_FILTER_ALL,
+    TRIAGE_FILTER_DAW_WORK,
+    collect_summary_triage_items,
+    compute_track_triage_summary,
+    resolve_effective_triage,
+    summarize_triage_items,
+)
 from .repair_options import track_repair_options
 from ..theme import COLORS, FILE_COLOR_PEAK_CAPPED, FILE_COLOR_RMS_TARGET
 from ..helpers import esc
 from .report_style import REPORT_SECTION_HEADING, REPORT_SECTION_SIZE, REPORT_TITLE_SIZE
+from .report_triage import (
+    empty_filter_message_html,
+    encode_triage_target,
+    filter_summary_items,
+    render_daw_work_punch_cards_html,
+    track_triage_badge_html,
+    triage_note_box_html,
+    triage_pill_html,
+)
 from .verification import (
     compact_measurements, comparison_readings, measurement_note, measurement_table, verification_status,
 )
@@ -126,31 +143,161 @@ def _render_gain_staging_summary_line(session) -> str:
     return f'<p style="color:{COLORS["metadata"]}; margin-top:0; margin-bottom:6px;">{bal_html}</p>'
 
 
-def render_summary_html(summary, *, show_faders=True, show_clean=True, session=None):
-    """Render compact findings while keeping file and finding counts distinct."""
-    categories = ("problems", "attention", "information", "clean")
-    counts = {key: sum(max(len(g.get("items") or []), int(bool(g.get("standalone"))))
-                       for g in summary.get(key) or []) for key in categories}
-    clean, total = int(summary.get("clean_count", 0)), int(summary.get("total_ok", 0))
-    parts = [f'<p style="font-size:{REPORT_TITLE_SIZE}; font-weight:600;'
-             f' margin-top:0; margin-bottom:8px;">Session health</p>',
-             f'<p style="margin-top:0; margin-bottom:8px;"><b>{clean} of {total} files clean</b></p>']
-    overview = summary.get("overview") or {}
-    if overview.get("most_common_sr") is not None:
-        parts.append(f'<p style="color:{COLORS["metadata"]}; margin-top:0;">'
-                     f'Session format: {esc(overview["most_common_sr"])} Hz / '
-                     f'{esc(overview.get("most_common_bd", "?"))}</p>')
-    if session is not None:
-        parts.append(_render_gain_staging_summary_line(session))
-    parts.append(f'<p style="color:{COLORS["metadata"]}; margin-top:0; margin-bottom:8px;">'
-                 f'Attention {counts["attention"]} &middot; Information {counts["information"]}</p>')
-    tracks = {t.filename: t for t in session.tracks} if session else {}
-    for key, label in (("verification_pending", "Checking repaired audio"), ("verification_failed", "Unable to verify")):
-        if names := summary.get(key):
-            parts.append(f'<p style="color:{COLORS["attention"]};">{label} · {esc(", ".join(names))}</p>')
+def _render_summary_triage_rows(
+    items, category: str, *, color: str, label: str, compact: bool, narrow: bool, tracks: dict,
+) -> list[str]:
+    if narrow:
+        out = ['<table width="100%" cellpadding="0" cellspacing="0" style="margin-top:8px; border-collapse:collapse;">']
+        for it in items:
+            pill = triage_pill_html(it.track_filename, it.finding_id, it.effective)
+            review = _link("report-review", it.track_filename, "Review file") if it.track_filename else ""
+            note_body = esc(it.effective.comment).replace("\n", "<br>")
+            note = (
+                f'<div style="margin-top:4px; color:{COLORS["text"]};">'
+                f'<span style="color:{COLORS["metadata"]}; font-weight:600;">Note:</span> {note_body}</div>'
+                if it.effective.comment
+                else ""
+            )
+            head = (
+                f'<table width="100%" cellpadding="0" cellspacing="0"><tr>'
+                f'<td><b>{esc(it.title)}</b></td><td align="right">{pill}</td></tr></table>'
+            )
+            who = f'<b>{esc(it.track_filename)}</b> &middot; ' if it.track_filename else ""
+            body = (
+                f'{head}<div style="margin-top:3px; color:{COLORS["metadata"]};">{who}{esc(it.detail)}</div>'
+                f'<div style="margin-top:2px;">{esc(_guidance(it.hint))}</div>{note}'
+                + (f'<div style="margin-top:4px;">{review}</div>' if review else "")
+            )
+            out.append("<tr>" + _finding_cell(body, None) + "</tr>")
+        out.append("</table>")
+        return out
+
+    widths = ("24%", "34%", "26%", "16%") if compact else ("18%", "22%", "29%", "19%", "12%")
+    labels = (
+        ("Finding", "Affected file / Next step", "Triage", "Action")
+        if compact
+        else ("Finding", "Affected file", "Next step / Note", "Triage", "Action")
+    )
+    out = [_table_header(labels, widths)]
+    for it in items:
+        detail = it.detail
+        track = tracks.get(it.track_filename) if it.track_filename else None
+        if track is not None and it.detector_id == "clipping" and not it.auto_cleared:
+            res = detector_check(track, "clipping", pending=bool(track._cache.get("repair_verification_pending"))).remaining_result
+            if res is not None and isinstance(res.data.get("runs"), int):
+                runs = res.data["runs"]
+                detail = f'{runs} clipped {"range" if runs == 1 else "ranges"}'
+        finding = f'<b>{esc(it.title)}</b><br><span style="color:{color};">{label}</span>'
+        file_text = (f'<b>{esc(it.track_filename)}</b><br>' if it.track_filename else "")
+        file_text += f'<span style="color:{COLORS["metadata"]};">{esc(detail)}</span>'
+        note_body = esc(it.effective.comment).replace("\n", "<br>")
+        note_html = (
+            f'<br><span style="color:{COLORS["metadata"]}; font-weight:600;">Note:</span> '
+            f'<span style="color:{COLORS["text"]};">{note_body}</span>'
+            if it.effective.comment
+            else ""
+        )
+        next_html = esc(_guidance(it.hint)) + note_html
+        pill = triage_pill_html(it.track_filename, it.finding_id, it.effective)
+        action = _link("report-review", it.track_filename, "Review file", f"Review {it.track_filename}") if it.track_filename else ""
+        values = (
+            (finding, f"{file_text}<br>{next_html}", pill, action)
+            if compact
+            else (finding, file_text, next_html, pill, action)
+        )
+        out.append("<tr>" + "".join(
+            _finding_cell(value, width, index=i, columns=len(widths))
+            for i, (value, width) in enumerate(zip(values, widths))
+        ) + "</tr>")
+    out.append("</table>")
+    return out
+
+
+def _render_summary_clean_section(summary, findings_anchor: str) -> tuple[list[str], str]:
+    groups = summary.get("clean") or []
+    count = sum(max(len(g.get("items") or []), int(bool(g.get("standalone")))) for g in groups)
+    if not count:
+        return [], findings_anchor
+    color, label = _severity_meta("clean")
+    widths = ("22.13%", "22.72%", "42.62%", "12.53%")
+    out = [
+        f'<p style="font-size:{REPORT_SECTION_SIZE}; color:{color};'
+        f' font-weight:bold; margin-bottom:6px;">{findings_anchor}'
+        f'{label} &middot; {count} {"finding" if count == 1 else "findings"}</p>',
+        _table_header(("Finding", "Affected file", "Next step", "Action"), widths),
+    ]
+    for group in groups:
+        items = group.get("items") or []
+        refs = group.get("item_refs") or []
+        if not items and not group.get("standalone"):
+            continue
+        for index in range(max(1, len(items))):
+            ref = refs[index] if index < len(refs) else None
+            filename = ref.get("filename") if ref else None
+            detail = ref.get("detail", "") if ref else (items[index] if items else "\u2014")
+            finding = f'<b>{esc(group.get("title", ""))}</b><br><span style="color:{color};">{label}</span>'
+            file_text = (f'<b>{esc(filename)}</b><br>' if filename else "")
+            file_text += f'<span style="color:{COLORS["metadata"]};">{esc(detail)}</span>'
+            action = _link("report-review", filename, "Review file", f"Review {filename}") if filename else ""
+            values = (finding, file_text, esc(_guidance(group.get("hint"))), action)
+            out.append("<tr>" + "".join(
+                _finding_cell(value, width, index=i, columns=len(widths))
+                for i, (value, width) in enumerate(zip(values, widths))
+            ) + "</tr>")
+    out.append("</table>")
+    return out, ""
+
+
+def _render_summary_with_triage(
+    parts: list[str],
+    summary,
+    session,
+    all_items: list[Any],
+    *,
+    show_clean: bool,
+    triage_filter: str,
+    compact: bool,
+    narrow: bool,
+) -> str:
+    stats = summarize_triage_items(all_items)
+    tracks = {t.filename: t for t in session.tracks}
+    if triage_filter == TRIAGE_FILTER_DAW_WORK:
+        parts.append(render_daw_work_punch_cards_html(all_items, narrow=narrow))
+        return "\n".join(parts)
+
+    visible = filter_summary_items(all_items, triage_filter)
+    findings_anchor = '<a name="report-findings"></a>'
+    for category, severity in (("problems", "problem"), ("attention", "attention"), ("information", "information")):
+        cat_items = [it for it in visible if it.category == category]
+        if not cat_items:
+            continue
+        color, label = _severity_meta(severity)
+        heading_label = "Problems" if category == "problems" else label
+        parts.append(
+            f'<p style="font-size:{REPORT_SECTION_SIZE}; color:{color};'
+            f' font-weight:bold; margin-bottom:6px;">{findings_anchor}'
+            f'{heading_label} &middot; {len(cat_items)} '
+            f'{"finding" if len(cat_items) == 1 else "findings"}</p>'
+        )
+        findings_anchor = ""
+        parts.extend(_render_summary_triage_rows(
+            cat_items, category, color=color, label=label, compact=compact, narrow=narrow, tracks=tracks,
+        ))
+    if triage_filter == TRIAGE_FILTER_ALL and show_clean:
+        clean_parts, findings_anchor = _render_summary_clean_section(summary, findings_anchor)
+        parts.extend(clean_parts)
+    if findings_anchor:
+        parts.append(empty_filter_message_html(triage_filter, stats.total_trackable, stats.daw_work_count))
+    return "\n".join(parts)
+
+
+def _render_legacy_summary_categories(
+    parts: list[str], summary, counts: dict[str, int], *, show_clean: bool,
+) -> str:
+    tracks: dict[str, Any] = {}
     widths = ("22.13%", "22.72%", "42.62%", "12.53%")
     findings_anchor = '<a name="report-findings"></a>'
-    for category in categories:
+    for category in ("problems", "attention", "information", "clean"):
         if category == "clean" and not show_clean:
             continue
         groups = summary.get(category) or []
@@ -174,7 +321,7 @@ def render_summary_html(summary, *, show_faders=True, show_clean=True, session=N
                 ref = refs[index] if index < len(refs) else None
                 filename = ref.get("filename") if ref else None
                 detail = ref.get("detail", "") if ref else (items[index] if items else "\u2014")
-                track = tracks.get(filename)
+                track = tracks.get(filename) if filename else None
                 result = (detector_check(track, "clipping", pending=bool(track._cache.get("repair_verification_pending"))).remaining_result
                           if track and group.get("detector_id") == "clipping" else None)
                 if result is not None and group.get("detector_id") == "clipping":
@@ -194,6 +341,48 @@ def render_summary_html(summary, *, show_faders=True, show_clean=True, session=N
         parts.append(f'<p style="color:{COLORS["metadata"]};">'
                      f'{findings_anchor}No findings to show.</p>')
     return "\n".join(parts)
+
+
+def render_summary_html(
+    summary, *, show_faders=True, show_clean=True, session=None,
+    triage_filter: str = TRIAGE_FILTER_ALL, compact: bool = False, narrow: bool = False,
+):
+    """Render compact findings while keeping file and finding counts distinct."""
+    categories = ("problems", "attention", "information", "clean")
+    all_items = collect_summary_triage_items(summary, session) if session is not None else []
+    if session is not None:
+        counts = {
+            "problems": sum(1 for it in all_items if it.category == "problems"),
+            "attention": sum(1 for it in all_items if it.category == "attention"),
+            "information": sum(1 for it in all_items if it.category == "information"),
+            "clean": sum(max(len(g.get("items") or []), int(bool(g.get("standalone"))))
+                         for g in summary.get("clean") or []),
+        }
+    else:
+        counts = {key: sum(max(len(g.get("items") or []), int(bool(g.get("standalone"))))
+                           for g in summary.get(key) or []) for key in categories}
+    clean, total = int(summary.get("clean_count", 0)), int(summary.get("total_ok", 0))
+    parts = [f'<p style="font-size:{REPORT_TITLE_SIZE}; font-weight:600;'
+             f' margin-top:0; margin-bottom:8px;">Session health</p>',
+             f'<p style="margin-top:0; margin-bottom:8px;"><b>{clean} of {total} files clean</b></p>']
+    overview = summary.get("overview") or {}
+    if overview.get("most_common_sr") is not None:
+        parts.append(f'<p style="color:{COLORS["metadata"]}; margin-top:0;">'
+                     f'Session format: {esc(overview["most_common_sr"])} Hz / '
+                     f'{esc(overview.get("most_common_bd", "?"))}</p>')
+    if session is not None:
+        parts.append(_render_gain_staging_summary_line(session))
+    parts.append(f'<p style="color:{COLORS["metadata"]}; margin-top:0; margin-bottom:8px;">'
+                 f'Attention {counts["attention"]} &middot; Information {counts["information"]}</p>')
+    for key, label in (("verification_pending", "Checking repaired audio"), ("verification_failed", "Unable to verify")):
+        if names := summary.get(key):
+            parts.append(f'<p style="color:{COLORS["attention"]};">{label} · {esc(", ".join(names))}</p>')
+    if session is not None:
+        return _render_summary_with_triage(
+            parts, summary, session, all_items, show_clean=show_clean,
+            triage_filter=triage_filter, compact=compact, narrow=narrow,
+        )
+    return _render_legacy_summary_categories(parts, summary, counts, show_clean=show_clean)
 
 
 _log = logging.getLogger(__name__)
@@ -262,7 +451,7 @@ def visualizable_issues(result, track):
     return valid
 
 
-def _finding_actions(row, compact):
+def _finding_actions(row, compact, *, left_align: bool = False):
     links = []
     if row.get("retry"):
         links.append((48, _link("report-retry", row["id"], "Retry")))
@@ -274,12 +463,13 @@ def _finding_actions(row, compact):
     if row["help"]:
         links.append((48, _link("report-help", row["id"], "<nobr>Help</nobr>",
                                 f'Help for {row["title"]}')))
+    align = "left" if left_align else "center"
     if compact:
-        cells = [f'<tr><td height="32" width="{width}" align="center" valign="middle">'
+        cells = [f'<tr><td height="32" width="{width}" align="{align}" valign="middle">'
                  f'{link}</td></tr>' for width, link in links]
         body = '<tr><td height="8"></td></tr>'.join(cells)
     else:
-        cells = [f'<td height="32" width="{width}" align="center" valign="middle">'
+        cells = [f'<td height="32" width="{width}" align="{align}" valign="middle">'
                  f'{link}</td>' for width, link in links]
         body = "<tr>" + '<td width="8"></td>'.join(cells) + "</tr>"
     return '<table cellpadding="0" cellspacing="0">' + body + "</table>" if links else ""
@@ -344,15 +534,49 @@ def _render_narrow_findings(rows, expanded, active_help, action_size):
         # One inner table with explicit rows: Qt adds stray empty blocks around
         # paragraphs/divs that hold tables, and ignores table/cell heights this
         # deep, so 6 px padding centres a line in the 32 px title/action bands.
-        lines = [f'<tr><td><a name="finding-{token}"></a>'
-                 f'<span style="color:{color};">{label}</span></td></tr>',
-                 f'<tr><td style="padding:6px 0;">{title}</td></tr>']
+        eff = row.get("triage")
+        track_fn = row.get("track_filename")
+        if eff is not None and row.get("severity") != "clean":
+            top_pill = triage_pill_html(track_fn, key, eff)
+            top_band = (
+                f'<tr><td><a name="finding-{token}"></a>'
+                f'<table width="100%" cellpadding="0" cellspacing="0"><tr>'
+                f'<td valign="middle"><span style="color:{color};">{label}</span></td>'
+                f'<td align="right" valign="middle">{top_pill}</td>'
+                f'</tr></table></td></tr>'
+            )
+        else:
+            top_band = f'<tr><td><a name="finding-{token}"></a><span style="color:{color};">{label}</span></td></tr>'
+        lines = [top_band, f'<tr><td style="padding:6px 0;">{title}</td></tr>']
         if details:
             lines.append(f'<tr><td style="padding-left:24px; color:{COLORS["metadata"]};">'
                          + "<br>".join(details) + '</td></tr>')
-        actions = _finding_actions(row, bool(row.get("comparison")))
+        if eff is not None and eff.comment:
+            note_box = triage_note_box_html(track_fn, key, eff.comment, show_edit=False)
+            lines.append(f'<tr><td style="padding:4px 0 2px 24px;">{note_box}</td></tr>')
+        stacked_actions = bool(row.get("comparison"))
+        actions = _finding_actions(row, stacked_actions, left_align=stacked_actions)
+        note_row = ""
+        if eff is not None and row.get("severity") != "clean":
+            note_label = "Edit note" if eff.comment else "+ Note"
+            note_href = f"report-triage-note:{encode_triage_target(track_fn, key)}"
+            note_link = (
+                f'<a href="{esc(note_href)}" title="{note_label}" '
+                f'style="color:{COLORS["information"]}; text-decoration:none;"><nobr>{note_label}</nobr></a>'
+            )
+            if actions and not stacked_actions:
+                actions = (
+                    f'<table cellpadding="0" cellspacing="0"><tr><td>{actions}</td>'
+                    f'<td style="padding-left:10px;" valign="middle">{note_link}</td></tr></table>'
+                )
+            elif actions:
+                note_row = f'<tr><td style="padding:2px 0 4px 0;">{note_link}</td></tr>'
+            else:
+                actions = note_link
         if actions:
             lines.append(f'<tr><td style="padding:6px 0;">{actions}</td></tr>')
+        if note_row:
+            lines.append(note_row)
         body = ('<table width="100%" cellpadding="0" cellspacing="0">'
                 + "".join(lines) + '</table>')
         active = key == active_help and color != COLORS["problems"]
@@ -367,6 +591,43 @@ def _render_narrow_findings(rows, expanded, active_help, action_size):
     return parts
 
 
+def _render_finding_extra_rows(
+    row: dict,
+    *,
+    col_count: int,
+    compact: bool,
+    compared: bool,
+    is_expanded: bool,
+    action_size: Any,
+) -> list[str]:
+    out: list[str] = []
+    eff = row.get("triage")
+    if eff is not None and eff.comment:
+        note_rule = "" if compared else f' border-bottom:1px solid {COLORS["accent"]};'
+        note_indent = 16 if compact else 136
+        note_box = triage_note_box_html(row.get("track_filename"), row["id"], eff.comment, show_edit=True)
+        out.append(
+            f'<tr><td colspan="{col_count}" style="padding:2px 12px 6px {note_indent}px;{note_rule}">'
+            f"{note_box}</td></tr>"
+        )
+    if compared:
+        rule = f'border-bottom:1px solid {COLORS["border"]};'
+        lead = "" if compact else f'<td style="{rule}"></td>'
+        span = col_count if compact else col_count - 1
+        out.append(
+            f'<tr>{lead}<td colspan="{span}" style="padding:8px 12px 12px 30px; {rule}">'
+            + _expanded_finding(row, False, action_size, compact=compact)
+            + "</td></tr>"
+        )
+    elif is_expanded:
+        out.append(
+            f'<tr><td colspan="{col_count}" style="padding:4px 12px 4px 136px;">'
+            + _expanded_finding(row, False, action_size)
+            + "</td></tr>"
+        )
+    return out
+
+
 def _render_finding_row_parts(
     row: dict,
     *,
@@ -375,6 +636,7 @@ def _render_finding_row_parts(
     expanded,
     active_help,
     action_size,
+    has_triage_col: bool = False,
 ) -> list[str]:
     key = row["id"]
     token = quote(key, safe="")
@@ -396,16 +658,31 @@ def _render_finding_row_parts(
             f'<span style="color:{COLORS["text"]};">{esc(row["hint"])}</span></p>'
         )
     severity = _finding_line(f'<span style="color:{color};">{label}</span>', 32)
+    eff = row.get("triage")
+    triage_html = (
+        triage_pill_html(row.get("track_filename"), key, eff, show_add_note=True)
+        if eff is not None and row.get("severity") != "clean"
+        else ""
+    )
     actions = _finding_actions(row, compact)
+    if compact and triage_html:
+        actions = (
+            f'<table cellpadding="0" cellspacing="0"><tr><td>{triage_html}</td></tr>'
+            + (f'<tr><td style="padding-top:6px;">{actions}</td></tr>' if actions else "")
+            + "</table>"
+        )
     location = _location_html(row["location"])
     count_in_cell = not compact and row["location"].endswith((" location", " locations"))
     location = f"<nobr>{location}</nobr>" if count_in_cell else _finding_line(location, 32)
-    values = (
-        (severity, finding, actions)
-        if compact
-        else (severity, finding, location, _finding_line(esc(row["hint"]), 32), actions)
-    )
+    values: tuple[str, ...]
+    if compact:
+        values = (severity, finding, actions)
+    elif has_triage_col:
+        values = (severity, finding, location, _finding_line(esc(row["hint"]), 32), _finding_line(triage_html, 32), actions)
+    else:
+        values = (severity, finding, location, _finding_line(esc(row["hint"]), 32), actions)
     compared = bool(row.get("comparison") and key in expanded)
+    has_note_row = bool(eff is not None and eff.comment)
     out = [
         "<tr>"
         + "".join(
@@ -415,29 +692,60 @@ def _render_finding_row_parts(
                 active=key == active_help and color != COLORS["problems"],
                 index=i,
                 columns=len(widths),
-                expanded=compared,
+                expanded=compared or has_note_row,
                 valign="middle" if count_in_cell and i == 2 else "top",
             )
             for i, (value, width) in enumerate(zip(values, widths))
         )
         + "</tr>"
     ]
-    if compared:
-        rule = f'border-bottom:1px solid {COLORS["border"]};'
-        lead = "" if compact else f'<td style="{rule}"></td>'
-        span = len(widths) if compact else len(widths) - 1
-        out.append(
-            f'<tr>{lead}<td colspan="{span}" style="padding:8px 12px 12px 30px; {rule}">'
-            + _expanded_finding(row, False, action_size, compact=compact)
-            + "</td></tr>"
-        )
-    elif key in expanded:
-        out.append(
-            f'<tr><td colspan="{len(widths)}" style="padding:4px 12px 4px 136px;">'
-            + _expanded_finding(row, False, action_size)
-            + "</td></tr>"
-        )
+    out.extend(_render_finding_extra_rows(
+        row,
+        col_count=len(widths),
+        compact=compact,
+        compared=compared,
+        is_expanded=key in expanded,
+        action_size=action_size,
+    ))
     return out
+
+
+def _render_findings_heading(data: dict, *, narrow: bool, action_size: Any) -> str:
+    badge = track_triage_badge_html(data.get("triage_summary"))
+    heading = (
+        f'<p style="{REPORT_SECTION_HEADING} color:{COLORS["heading"]};">'
+        f'<a name="report-findings"></a>Detector findings</p>'
+    )
+    if narrow:
+        rows = [f'<tr><td valign="middle">{heading}</td></tr>']
+        if badge:
+            rows.append(f'<tr><td style="padding-top:4px; padding-bottom:8px;">{badge}</td></tr>')
+        if data.get("can_review_repairs"):
+            action = _repair_action("report-repairs", "track", "Track repairs…", action_size)
+            rows.append(f'<tr><td align="left" style="padding-top:2px;">{action}</td></tr>')
+        return (
+            '<div><table width="100%" cellspacing="0" cellpadding="0" style="margin-top:16px;">'
+            + "".join(rows)
+            + "</table>"
+        )
+    if badge:
+        heading_cell = (
+            f'<table cellpadding="0" cellspacing="0"><tr>'
+            f'<td valign="middle">{heading}</td>'
+            f'<td valign="middle" style="padding-left:10px;">{badge}</td>'
+            f'</tr></table>'
+        )
+    else:
+        heading_cell = heading
+    heading_row = f'<td valign="middle">{heading_cell}</td>'
+    if data.get("can_review_repairs"):
+        action = _repair_action("report-repairs", "track", "Track repairs…", action_size)
+        heading_row += f'<td align="right">{action}</td>'
+    return (
+        '<div><table width="100%" cellspacing="0" cellpadding="0" style="margin-top:16px;"><tr>'
+        + heading_row
+        + "</tr></table>"
+    )
 
 
 def render_prepared_track_report(data, *, expanded=(), compact=False, narrow=False,
@@ -452,23 +760,7 @@ def render_prepared_track_report(data, *, expanded=(), compact=False, narrow=Fal
         header = data.get("header_compact", data["header"])
     else:
         header = data["header"]
-    heading = (
-        f'<p style="{REPORT_SECTION_HEADING} color:{COLORS["heading"]};">'
-        '<a name="report-findings"></a>Detector findings</p>'
-    )
-    heading_row = f'<td valign="middle">{heading}</td>'
-    if data.get("can_review_repairs"):
-        if narrow:
-            heading_row += "</tr><tr>"
-        side = "left" if narrow else "right"
-        action = _repair_action("report-repairs", "track", "Track repairs…", action_size)
-        heading_row += f'<td align="{side}">{action}</td>'
-    parts = [
-        header,
-        '<div><table width="100%" cellspacing="0" cellpadding="0" style="margin-top:16px;"><tr>'
-        + heading_row
-        + "</tr></table>",
-    ]
+    parts = [header, _render_findings_heading(data, narrow=narrow, action_size=action_size)]
     if failure := data.get("source_failure"):
         parts.append(
             f'<p style="color:{COLORS["attention"]};">Unable to verify · {esc(failure)} &nbsp; '
@@ -484,18 +776,18 @@ def render_prepared_track_report(data, *, expanded=(), compact=False, narrow=Fal
         parts.append("</div>")
         return "\n".join(parts)
     paired = any("comparison" in row for row in rows)
+    has_triage_col = any(row.get("triage") is not None and row.get("severity") != "clean" for row in rows)
     status = "Status" if paired else "Severity"
     width = "146" if paired else "100"
-    widths = (
-        (width, None, "100" if paired else "80")
-        if compact
-        else (("17.5%", "23.5%", "14%", "20%", "25%") if paired else (width, None, "96", "216", "136"))
-    )
-    labels = (
-        (status, "Finding, location and next step", "Actions")
-        if compact
-        else (status, "Finding", "Location", "Next step", "Actions")
-    )
+    if compact:
+        widths = (width, None, "148" if has_triage_col else ("100" if paired else "80"))
+        labels = (status, "Finding, location and next step", "Triage & Actions" if has_triage_col else "Actions")
+    elif has_triage_col:
+        widths = (("14%", "20%", "10%", "20%", "18%", "18%") if paired else ("100", None, "88", "200", "178", "144"))
+        labels = (status, "Finding", "Location", "Next step", "Triage", "Actions")
+    else:
+        widths = (("17.5%", "23.5%", "14%", "20%", "25%") if paired else (width, None, "96", "216", "136"))
+        labels = (status, "Finding", "Location", "Next step", "Actions")
     parts.append(_table_header(labels, widths, table_width="99.9%" if paired and not compact else "100%"))
     for row in rows:
         parts.extend(
@@ -506,6 +798,7 @@ def render_prepared_track_report(data, *, expanded=(), compact=False, narrow=Fal
                 expanded=expanded,
                 active_help=active_help,
                 action_size=action_size,
+                has_triage_col=has_triage_col,
             )
         )
     parts.append("</table></div>")
@@ -910,6 +1203,15 @@ def prepare_track_report(track, session=None, *, show_clean: bool = True,
                 _FindingEntry(row_id, det_id, result, local_check), det_map.get(det_id), finding_ctx
             )
             if row is not None:
+                triage_map = session.detection_triage if session is not None else None
+                row["track_filename"] = track.filename
+                if row["severity"] != "clean":
+                    row["triage"] = resolve_effective_triage(
+                        triage_map,
+                        track.filename,
+                        row["id"],
+                        auto_cleared=row.get("outcome") == CheckOutcome.RESOLVED,
+                    )
                 rows.append(row)
         rows.sort(
             key=lambda r: (
@@ -921,6 +1223,16 @@ def prepare_track_report(track, session=None, *, show_clean: bool = True,
     wide = [p if isinstance(p, str) else p[0] for p in parts]
     compact = [p if isinstance(p, str) else p[1] for p in parts]
     narrow = [p if isinstance(p, str) else p[2] for p in parts]
+    triage_summary = (
+        compute_track_triage_summary(
+            track,
+            session.detectors if session else None,
+            session.detection_triage if session else None,
+            config=session.config if session else None,
+        )
+        if track.status == "OK" and session is not None
+        else None
+    )
     data = {
         "header": "\n".join(wide),
         "header_compact": "\n".join(compact),
@@ -928,6 +1240,7 @@ def prepare_track_report(track, session=None, *, show_clean: bool = True,
         "rows": rows,
         "can_review_repairs": bool(repairs and repairs.available),
         "source_failure": track._cache.get("repair_error"),
+        "triage_summary": triage_summary,
     }
     select_report_source(data, False)
     return data

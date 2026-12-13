@@ -271,11 +271,13 @@ def test_selected_metadata_keeps_focus_and_restores_rich_status(qapp):
     table.itemDelegate().initStyleOption(option, table.model().index(0, 0))
     assert option.palette.color(QPalette.Text) == QColor("#ffffff")
     assert option.state & QStyle.State_HasFocus
-    assert label.text() == "1A"
-    assert label.palette().color(QPalette.WindowText) == QColor("#ffffff")
+    assert label.text() == html
+    assert label.selected_capsule is True
+    assert "#1e1e1e" in label.styleSheet()
     table.clearSelection()
     qapp.processEvents()
     assert label.text() == html
+    assert label.selected_capsule is False
     assert item.foreground().color() == QColor("#aaaaaa")
     table.close()
 
@@ -340,7 +342,9 @@ def test_selected_status_tracks_identity_through_sort_and_reselection(qapp):
     assert table.cellWidget(2, 1).text() == html
     assert table.cellWidget(2, 1).property("selectedRow") is False
     assert "background-color" in table.cellWidget(2, 1).styleSheet()
-    assert table.cellWidget(1, 1).text() == "1A"
+    assert table.cellWidget(1, 1).text() == html
+    assert table.cellWidget(1, 1).selected_capsule is True
+    assert "#1e1e1e" in table.cellWidget(1, 1).styleSheet()
     table.close()
 
 

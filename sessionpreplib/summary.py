@@ -151,7 +151,7 @@ def _collect_format_consistency(
 
     bucket = acc.routed_bucket("format_consistency", actual_sev)
     if bucket is not None:
-        acc.add_group(bucket, title, "request corrected exports", items)
+        acc.add_group(bucket, title, "request corrected exports", items, detector_id="format_consistency")
     if total_ok and common_fmt and not items:
         acc.add_group(acc.clean, f"No inconsistent session formats ({common_fmt})", None, [], standalone=True)
     return mismatch_names
@@ -186,7 +186,7 @@ def _collect_length_consistency(
 
     bucket = acc.routed_bucket("length_consistency", actual_sev)
     if bucket is not None:
-        acc.add_group(bucket, title, "request aligned exports", items)
+        acc.add_group(bucket, title, "request aligned exports", items, detector_id="length_consistency")
     if total_ok and most_common_len is not None and not items:
         fmt = f"{int(most_common_len)} samples" + (f" / {most_common_len_fmt}" if most_common_len_fmt else "")
         acc.add_group(acc.clean, f"No inconsistent file lengths ({fmt})", None, [], standalone=True)
@@ -443,7 +443,9 @@ def build_diagnostic_summary(
 
     _route_detector_groups(ok_tracks, session, acc, lists, detectors, issue_names, remaining=remaining)
     grouping_items = [str(w) for w in session.warnings if str(w).startswith(GROUP_OVERLAP_PREFIX)]
-    acc.add_group(acc.attention, "Grouping overlaps", "review group patterns", grouping_items)
+    acc.add_group(
+        acc.attention, "Grouping overlaps", "review group patterns", grouping_items, detector_id="grouping_overlaps"
+    )
     _add_clean_groups(total_ok, lists, acc)
 
     clean_count = sum(1 for t in ok_tracks if t.filename not in issue_names)

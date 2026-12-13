@@ -20,6 +20,7 @@ from sessionpreplib.repair_verification import (
     original_report_track,
     separate_rumble_finding,
 )
+from sessionpreplib.triage import TRIAGE_FILTER_ALL, VALID_TRIAGE_FILTERS
 
 from ..analysis.worker import AudioLoadWorker
 from ..helpers import fmt_time
@@ -68,6 +69,7 @@ class TrackDetailController(QObject):
     peak_prioritize_requested = Signal(str)       # source_key
     balance_toggle_requested = Signal(bool)       # True=Preserve Mix, False=Unity
     gain_staging_mode_requested = Signal(str)     # "preserve_mix" | "unity" | "off"
+    summary_rendered = Signal()
 
     def __init__(
         self,
@@ -115,6 +117,7 @@ class TrackDetailController(QObject):
         self._phase_active: bool = False
         self._selected_tracks: list[Any] = []
         self._pending_single_load_track: Any = None
+        self._summary_triage_filter: str = TRIAGE_FILTER_ALL
         self.multi_wf = Phase2MultiWaveformCoordinator(
             state,
             shell,
@@ -193,6 +196,7 @@ class TrackDetailController(QObject):
         self.stop()
         self._cancel_load_workers()
         self._selected_tracks = []
+        self._summary_triage_filter = TRIAGE_FILTER_ALL
         self.multi_wf.clear(clear_cache=True)
         self.pending_detector_visualization = None
         self.waveform_context_generation = None
@@ -217,12 +221,22 @@ class TrackDetailController(QObject):
 
     # ── Report & summary rendering ───────────────────────────────────────
 
+    def set_summary_triage_filter(self, filter_key: str) -> None:
+        if filter_key not in VALID_TRIAGE_FILTERS:
+            return
+        self._summary_triage_filter = filter_key
+        self.render_summary()
+
     def render_summary(self) -> None:
         if not self._state.summary or not self._state.session:
             return
         self._summary_view.present_summary(
-            self._state.summary, self._state.session, show_clean=self.show_clean
+            self._state.summary,
+            self._state.session,
+            show_clean=self.show_clean,
+            triage_filter=self._summary_triage_filter,
         )
+        self.summary_rendered.emit()
 
     def refresh_verified_summary(self) -> None:
         if self._state.session is not None:

@@ -9,16 +9,20 @@ from PySide6.QtCore import QEvent, QPoint, Qt, QUrl, Signal
 from PySide6.QtGui import QTextCharFormat, QTextCursor, QTextDocument, QTextFormat
 from PySide6.QtWidgets import QApplication
 
+from sessionpreplib.triage import TRIAGE_FILTER_ALL, collect_summary_triage_items
+
 from ..controls import FormActionButton
 from ..theme import COLORS, REPORT_INSET
 from ..tracks.table_widgets import _HelpBrowser
 from .report import prepare_track_report, render_prepared_track_report, render_summary_html, select_report_source
 from .report_style import REPORT_CONTENT_SCALE, configure_report_browser, wrap_report_html
+from .report_triage import decode_triage_target
 
 # File report layouts by viewport width: wide, compact below 850 px, narrow
 # (stacked findings) below 460 px. Narrow is left again only at 476 px, so a
 # scroll bar appearing or disappearing after the switch cannot flip it back.
 COMPACT_BELOW = 850
+SUMMARY_COMPACT_BELOW = 760
 NARROW_BELOW = 460
 NARROW_EXIT_AT = 476
 
@@ -102,6 +106,9 @@ class ReportBrowser(_HelpBrowser):
     peakJumpRequested = Signal(int)
     balanceToggleRequested = Signal(bool)
     gainStagingModeRequested = Signal(str)
+    triageMenuRequested = Signal(str, str, QPoint)
+    triageNoteRequested = Signal(str, str, QPoint)
+    copyPunchListRequested = Signal()
     reportChanged = Signal()
 
     def __init__(self, help_map, parent=None):
@@ -111,6 +118,10 @@ class ReportBrowser(_HelpBrowser):
         self._mode = None
         self._track_key = None
         self._prepared = None
+        self._summary_data = None
+        self._summary_show_clean = True
+        self._summary_triage_filter = TRIAGE_FILTER_ALL
+        self._last_click_global: QPoint | None = None
         self._states = {}
         self._review_files = set()
         self._anchor_positions = {}
@@ -161,6 +172,7 @@ class ReportBrowser(_HelpBrowser):
         self._states.clear()
         self._mode = None
         self._prepared = None
+        self._summary_data = None
         self._active_help = None
         self._review_files.clear()
         self._anchor_positions.clear()
@@ -218,13 +230,16 @@ class ReportBrowser(_HelpBrowser):
         self._render_track()
         self.restore_reading_anchor(anchor)
 
-    def present_summary(self, summary, session, *, show_clean=True):
+    def present_summary(self, summary, session, *, show_clean=True, triage_filter: str = TRIAGE_FILTER_ALL):
         same_session = session is self.report_session
         self._generation += 1
         self._use_session(session)
         self._mode = "summary"
         self.report_track = None
         self._prepared = None
+        self._summary_data = summary
+        self._summary_show_clean = show_clean
+        self._summary_triage_filter = triage_filter
         self._active_help = None
         self.reportChanged.emit()
         current_files = {track.filename for track in session.tracks}
@@ -236,10 +251,25 @@ class ReportBrowser(_HelpBrowser):
             for ref in group.get("item_refs") or []
             if ref.get("filename") in current_files
         }
+        for it in collect_summary_triage_items(summary, session):
+            if it.track_filename in current_files:
+                self._review_files.add(it.track_filename)
         scroll = self.verticalScrollBar().value() if same_session else 0
-        self._set_document(render_summary_html(
-            summary, show_faders=False, show_clean=show_clean, session=session))
+        self._layout = self._wanted_layout()
+        self._render_summary()
         self.verticalScrollBar().setValue(scroll)
+
+    def _render_summary(self):
+        if self._mode == "summary" and self._summary_data is not None and self.report_session is not None:
+            self._set_document(render_summary_html(
+                self._summary_data,
+                show_faders=False,
+                show_clean=self._summary_show_clean,
+                session=self.report_session,
+                triage_filter=self._summary_triage_filter,
+                compact=self._layout == "compact",
+                narrow=self._layout == "narrow",
+            ))
 
     def _set_document(self, html):
         self._anchor_positions.clear()
@@ -413,7 +443,8 @@ class ReportBrowser(_HelpBrowser):
         if viewport < narrow_below or (file_report and self.width() < self._header_width(
                 self._prepared.get("header_compact", self._prepared["header"]))):
             return "narrow"
-        if viewport < COMPACT_BELOW or (
+        compact_limit = SUMMARY_COMPACT_BELOW if self._mode == "summary" else COMPACT_BELOW
+        if viewport < compact_limit or (
                 file_report and self.width() < self._header_width(self._prepared["header"])):
             return "compact"
         return "wide"
@@ -422,7 +453,12 @@ class ReportBrowser(_HelpBrowser):
         layout = self._wanted_layout()
         if layout != self._layout:
             self._layout = layout
-            self._render_track()
+            if self._mode == "summary":
+                scroll = self.verticalScrollBar().value()
+                self._render_summary()
+                self.verticalScrollBar().setValue(scroll)
+            else:
+                self._render_track()
 
     def refresh_font(self, screen=None):
         anchor = self.capture_reading_anchor()
@@ -458,6 +494,18 @@ class ReportBrowser(_HelpBrowser):
         self._position_repair_buttons()
         self.restore_reading_anchor(anchor)
 
+    def mousePressEvent(self, event):
+        self._last_click_global = event.globalPosition().toPoint()
+        super().mousePressEvent(event)
+
+    def _link_anchor_global(self, href: str, *, from_keyboard: bool) -> QPoint:
+        if not from_keyboard and self._last_click_global is not None:
+            return self._last_click_global
+        cursor = self._anchor_cursor(href=href)
+        if cursor is not None:
+            return self.viewport().mapToGlobal(self.cursorRect(cursor).bottomLeft())
+        return self.viewport().mapToGlobal(self.viewport().rect().center())
+
     def keyPressEvent(self, event):
         if event.key() == Qt.Key_Space and self._focused_repair and not event.modifiers():
             self.activate_report_link(QUrl(self._focused_repair), from_keyboard=True)
@@ -472,7 +520,8 @@ class ReportBrowser(_HelpBrowser):
                 href = cursor.charFormat().anchorHref()
             if QUrl(href).scheme() in {"report-review", "report-details", "report-help", "report-visualize",
                                        "report-repair", "report-repairs", "report-original", "report-corrected",
-                                       "report-retry", "peak", "balance", "gain_staging"}:
+                                       "report-retry", "report-triage", "report-triage-note",
+                                       "report-copy-punchlist", "peak", "balance", "gain_staging"}:
                 self.activate_report_link(QUrl(href), from_keyboard=True)
                 event.accept()
                 return
@@ -488,7 +537,8 @@ class ReportBrowser(_HelpBrowser):
 
     def activate_report_link(self, url, *, from_keyboard: bool = False):
         scheme = url.scheme()
-        key = unquote(url.path(QUrl.ComponentFormattingOption.FullyEncoded))
+        raw_path = url.path(QUrl.ComponentFormattingOption.FullyEncoded)
+        key = unquote(raw_path)
         if scheme == "gain_staging":
             if key in ("preserve_mix", "unity", "off"):
                 self.gainStagingModeRequested.emit(key)
@@ -500,6 +550,23 @@ class ReportBrowser(_HelpBrowser):
                 mode = "preserve_mix" if key == "preserve" else "unity"
                 self.gainStagingModeRequested.emit(mode)
                 self.balanceToggleRequested.emit(key == "preserve")
+            return
+        if scheme == "report-triage":
+            track_key, finding_id = decode_triage_target(raw_path)
+            if finding_id:
+                encoded_url = url.toString(QUrl.ComponentFormattingOption.FullyEncoded)
+                pos = self._link_anchor_global(encoded_url, from_keyboard=from_keyboard)
+                self.triageMenuRequested.emit(track_key, finding_id, pos)
+            return
+        if scheme == "report-triage-note":
+            track_key, finding_id = decode_triage_target(raw_path)
+            if finding_id:
+                encoded_url = url.toString(QUrl.ComponentFormattingOption.FullyEncoded)
+                pos = self._link_anchor_global(encoded_url, from_keyboard=from_keyboard)
+                self.triageNoteRequested.emit(track_key, finding_id, pos)
+            return
+        if scheme == "report-copy-punchlist":
+            self.copyPunchListRequested.emit()
             return
         if scheme == "report-review":
             if self._mode == "summary" and key in self._review_files:

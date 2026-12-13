@@ -59,13 +59,51 @@ _MIME_TRACKS = "application/x-sessionprep-tracks"
 
 # ── Helper functions ─────────────────────────────────────────────────────────
 
-def _make_analysis_cell(html: str, sort_key: int) -> tuple[QLabel, _SortableItem]:
-    """Create a QLabel + hidden sort item for the Analysis column."""
-    lbl = QLabel(html)
-    lbl.setStyleSheet(
-        "QLabel { background: transparent; font-size: 8pt;"
-        " font-family: Consolas, monospace; padding: 0 4px; }")
-    lbl.setTextFormat(Qt.TextFormat.RichText)
+_ANALYSIS_STYLE_NORMAL = (
+    "QLabel { background: transparent; font-size: 8pt;"
+    " font-family: Consolas, monospace; padding: 1px 4px; }"
+)
+_ANALYSIS_CAPSULE_MARKER = "\n/* analysis-selected-capsule */"
+_ANALYSIS_STYLE_SELECTED = (
+    "QLabel { background-color: #1e1e1e; border: 1px solid #6ca8e6;"
+    " border-radius: 3px; color: #dddddd; font-size: 8pt; font-family: Consolas, monospace;"
+    " padding: 0px 5px; margin: 2px 3px; }"
+)
+
+
+class AnalysisCellLabel(QLabel):
+    """QLabel for the Analysis column with a high-contrast capsule when its row is selected."""
+
+    def __init__(self, html: str, parent=None) -> None:
+        super().__init__(html, parent)
+        self._selected = False
+        self.setTextFormat(Qt.TextFormat.RichText)
+        self.setProperty("preserveSemanticHtmlOnSelect", True)
+        self.setStyleSheet(_ANALYSIS_STYLE_NORMAL)
+
+    @property
+    def selected_capsule(self) -> bool:
+        return self._selected
+
+    def set_selected(self, selected: bool, *, force: bool = False) -> None:
+        flag = bool(selected)
+        if not force and flag == self._selected:
+            return
+        self._selected = flag
+        base = self.styleSheet().split(_ANALYSIS_CAPSULE_MARKER, 1)[0]
+        if flag:
+            self.setStyleSheet(base + _ANALYSIS_CAPSULE_MARKER + _ANALYSIS_STYLE_SELECTED)
+        else:
+            self.setStyleSheet(base)
+
+
+def _make_analysis_cell(
+    html: str, sort_key: int, tooltip: str = "",
+) -> tuple[AnalysisCellLabel, _SortableItem]:
+    """Create an AnalysisCellLabel + hidden sort item for the Analysis column."""
+    lbl = AnalysisCellLabel(html)
+    if tooltip:
+        lbl.setToolTip(tooltip)
     item = _SortableItem("", sort_key)
     return lbl, item
 

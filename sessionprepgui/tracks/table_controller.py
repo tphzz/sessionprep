@@ -25,7 +25,7 @@ from sessionpreplib.utils import protools_sort_key
 
 from ..change_marker import change_marker_icon
 from ..detail.repair_options import REPAIR_NAMES, REPAIR_SHORT_LABELS, track_repair_options
-from ..helpers import track_analysis_label
+from ..helpers import track_analysis_label, track_analysis_tooltip
 from ..shell import MainWindowShell
 from ..state import WorkspaceState
 from ..theme import (
@@ -39,7 +39,7 @@ from ..theme import (
 from ..widgets import BatchComboBox, BatchToolButton, TableCellDoubleSpinBox
 from . import group_utils
 from .table_layout import TRACK_TABLE_RIGHT_MIN_WIDTH, apply_track_table_layout
-from .table_widgets import TrackCol, _PAGE_TABS, _SortableItem, _make_analysis_cell
+from .table_widgets import AnalysisCellLabel, TrackCol, _PAGE_TABS, _SortableItem, _make_analysis_cell
 
 if TYPE_CHECKING:
     from PySide6.QtWidgets import QSplitter, QStackedWidget, QTabWidget
@@ -228,7 +228,40 @@ class TrackTableController(QObject):
             if trk is not None:
                 seen.add(fname)
                 selected.append(trk)
+        self.sync_analysis_selection_capsules()
         self.tracks_selection_changed.emit(selected)
+
+    def sync_analysis_selection_capsules(self) -> None:
+        """Apply the high-contrast dark capsule to Analysis cells on selected rows."""
+        sel_model = self._track_table.selectionModel()
+        selected_rows = {idx.row() for idx in sel_model.selectedRows()} if sel_model is not None else set()
+        for row in range(self._track_table.rowCount()):
+            w = self._track_table.cellWidget(row, TrackCol.ANALYSIS)
+            if isinstance(w, AnalysisCellLabel):
+                w.set_selected(row in selected_rows)
+
+    def set_analysis_cell(self, row: int, track: Any, detectors: Any = None) -> None:
+        session = self._state.session
+        triage_map = session.detection_triage if session is not None else None
+        config = session.config if session is not None else None
+        prev_item = self._track_table.item(row, TrackCol.ANALYSIS)
+        prev_bg = prev_item.background() if prev_item is not None else None
+        _plain, html, _color, sort_key = track_analysis_label(
+            track, detectors, triage_map, config=config
+        )
+        tooltip = track_analysis_tooltip(track, detectors, triage_map, config=config)
+        lbl, item = _make_analysis_cell(html, sort_key, tooltip)
+        if prev_bg is not None and prev_bg.style() != Qt.BrushStyle.NoBrush:
+            item.setBackground(prev_bg)
+            c = prev_bg.color()
+            lbl.setProperty("_base_ss", lbl.styleSheet())
+            trimmed = lbl.styleSheet().rstrip().rstrip("}").rstrip()
+            lbl.setStyleSheet(f"{trimmed} background-color: rgb({c.red()}, {c.green()}, {c.blue()}); }}")
+        self._track_table.setItem(row, TrackCol.ANALYSIS, item)
+        self._track_table.setCellWidget(row, TrackCol.ANALYSIS, lbl)
+        sel_model = self._track_table.selectionModel()
+        if sel_model is not None:
+            lbl.set_selected(any(idx.row() == row for idx in sel_model.selectedRows()), force=True)
 
     def find_table_row(self, filename: str) -> int:
         for row in range(self._track_table.rowCount()):
@@ -272,6 +305,7 @@ class TrackTableController(QObject):
             if track is not None:
                 self.populate_track_row(row, track, dets)
         self._track_table.setSortingEnabled(True)
+        self.sync_analysis_selection_capsules()
         self.auto_fit_track_table()
 
     def populate_track_row(self, row: int, track: Any, detectors: Any) -> None:
@@ -279,10 +313,7 @@ class TrackTableController(QObject):
         ch_item.setForeground(QColor(COLORS["metadata"]))
         self._track_table.setItem(row, TrackCol.CHANNELS, ch_item)
 
-        _plain, html, _color, sort_key = track_analysis_label(track, detectors)
-        lbl, item = _make_analysis_cell(html, sort_key)
-        self._track_table.setItem(row, TrackCol.ANALYSIS, item)
-        self._track_table.setCellWidget(row, TrackCol.ANALYSIS, lbl)
+        self.set_analysis_cell(row, track, detectors)
 
         pr = track.processor_results.get("bimodal_normalize") if track.processor_results else None
         if track.status != "OK":
@@ -1107,10 +1138,7 @@ class TrackTableController(QObject):
         if not track or row < 0:
             return
 
-        _plain, html, _color, sort_key = track_analysis_label(track, session.detectors)
-        lbl, item = _make_analysis_cell(html, sort_key)
-        self._track_table.setItem(row, TrackCol.ANALYSIS, item)
-        self._track_table.setCellWidget(row, TrackCol.ANALYSIS, lbl)
+        self.set_analysis_cell(row, track, session.detectors)
 
         gs_off = self._gain_staging_is_off()
         pr = track.processor_results.get("bimodal_normalize")
@@ -1166,11 +1194,9 @@ class TrackTableController(QObject):
             track = track_map.get(fname_item.text()) if fname_item else None
             if not track:
                 continue
-            _plain, html, _color, sort_key = track_analysis_label(track, dets)
-            lbl, item = _make_analysis_cell(html, sort_key)
-            self._track_table.setItem(row, TrackCol.ANALYSIS, item)
-            self._track_table.setCellWidget(row, TrackCol.ANALYSIS, lbl)
+            self.set_analysis_cell(row, track, dets)
         self._track_table.setSortingEnabled(True)
+        self.sync_analysis_selection_capsules()
 
     @Slot()
     def refresh_processing_column(self) -> None:

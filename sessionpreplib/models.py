@@ -20,6 +20,39 @@ VALID_GAIN_STAGING_MODES: frozenset[str] = frozenset({
     GAIN_STAGING_OFF,
 })
 
+TRIAGE_OPEN = "open"
+TRIAGE_FIXED = "fixed"
+TRIAGE_ACCEPTED = "accepted"
+TRIAGE_DAW_WORK = "daw_work"
+TRIAGE_FALSE_DETECTION = "false_detection"
+TRIAGE_STATUS_ORDER: tuple[str, ...] = (
+    TRIAGE_OPEN,
+    TRIAGE_FIXED,
+    TRIAGE_ACCEPTED,
+    TRIAGE_DAW_WORK,
+    TRIAGE_FALSE_DETECTION,
+)
+VALID_TRIAGE_STATUSES: frozenset[str] = frozenset(TRIAGE_STATUS_ORDER)
+
+TriageKey = tuple[str | None, str]
+
+
+@dataclass(frozen=True, slots=True)
+class DetectionTriageEntry:
+    """Persisted user triage decision and optional note for one finding."""
+
+    status: str = TRIAGE_OPEN
+    comment: str = ""
+    override_auto: bool = False
+
+    def __post_init__(self) -> None:
+        if self.status not in VALID_TRIAGE_STATUSES:
+            raise ValueError(f"Invalid triage status: {self.status!r}")
+
+    def is_default(self) -> bool:
+        """Return True when the entry carries no user decision or comment."""
+        return self.status == TRIAGE_OPEN and not self.comment and not self.override_auto
+
 
 class ConfigError(Exception):
     """Raised when configuration validation fails."""
@@ -370,6 +403,7 @@ class SessionContext:
     execution_receipts: ExecutionReceipts = field(default_factory=ExecutionReceipts)
     preserve_incoming_balance: bool = True
     gain_staging_mode: str = GAIN_STAGING_PRESERVE_MIX
+    detection_triage: dict[TriageKey, DetectionTriageEntry] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if self.gain_staging_mode not in VALID_GAIN_STAGING_MODES:

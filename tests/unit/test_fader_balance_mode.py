@@ -213,7 +213,7 @@ def test_peak_capped_rms_html_and_summary_render_symmetric_balance_links() -> No
 
 
 def test_session_io_v8_to_v9_migration_and_unity_roundtrip() -> None:
-    assert CURRENT_VERSION == 10
+    assert CURRENT_VERSION >= 10
     v8_raw = {
         "version": 8,
         "source_dir": "/tmp/session",
@@ -230,7 +230,7 @@ def test_session_io_v8_to_v9_migration_and_unity_roundtrip() -> None:
         "source_dir": "/tmp/session",
         "preserve_incoming_balance": False,
     })
-    assert payload["version"] == 10
+    assert payload["version"] == CURRENT_VERSION
     assert payload["preserve_incoming_balance"] is False
     assert payload["gain_staging_mode"] == "unity"
     assert "use_processed" not in payload

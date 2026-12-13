@@ -1,0 +1,702 @@
+"""Unit tests for per-detection triage model, persistence, table badges, and UI."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+import json
+import os
+from typing import Any
+
+import pytest
+from PySide6.QtCore import QEvent, QPoint, Qt
+from PySide6.QtGui import QKeyEvent
+from PySide6.QtWidgets import QApplication
+
+from sessionprepgui.detail.report import (
+    prepare_track_report,
+    render_prepared_track_report,
+    render_summary_html,
+)
+from sessionprepgui.detail.report_triage import decode_triage_target, encode_triage_target
+from sessionprepgui.detail.triage_widgets import (
+    DetectionNotePopover,
+    SummaryTriageHeader,
+    TriageController,
+    build_triage_status_menu,
+    triage_pill_text,
+)
+from sessionprepgui.helpers import track_analysis_label, track_analysis_tooltip
+from sessionprepgui.session.io import (
+    CURRENT_VERSION,
+    _migrate,
+    load_session,
+    save_session,
+)
+from sessionprepgui.tracks.table_widgets import AnalysisCellLabel
+from sessionpreplib.detectors import default_detectors
+from sessionpreplib.models import (
+    TRIAGE_ACCEPTED,
+    TRIAGE_DAW_WORK,
+    TRIAGE_FALSE_DETECTION,
+    TRIAGE_FIXED,
+    TRIAGE_OPEN,
+    CorrectedAnalysis,
+    DetectionTriageEntry,
+    DetectorResult,
+    IssueLocation,
+    SessionContext,
+    Severity,
+    TrackContext,
+)
+from sessionpreplib.repairs import RepairRecipe
+from sessionpreplib.summary import build_diagnostic_summary
+from sessionpreplib.triage import (
+    TRIAGE_COMMENT_MAX_LENGTH,
+    TRIAGE_FILTER_ALL,
+    TRIAGE_FILTER_DAW_WORK,
+    TRIAGE_FILTER_HANDLED,
+    TRIAGE_FILTER_OPEN,
+    collect_active_triage_keys,
+    collect_summary_triage_items,
+    compute_session_triage_summary,
+    compute_track_triage_summary,
+    format_daw_work_punch_list,
+    prune_stale_triage_entries,
+    resolve_effective_triage,
+    set_detection_triage,
+)
+
+
+@pytest.fixture(scope="module")
+def qapp() -> QApplication:
+    app = QApplication.instance()
+    if isinstance(app, QApplication):
+        return app
+    return QApplication([])
+
+
+def _configured_detectors() -> list[Any]:
+    dets = default_detectors()
+    for det in dets:
+        det.configure({})
+    return dets
+
+
+def _make_track(
+    filename: str,
+    *,
+    status: str = "OK",
+    detector_results: dict[str, DetectorResult] | None = None,
+    repair_recipe: RepairRecipe | None = None,
+    corrected_analysis: CorrectedAnalysis | None = None,
+) -> TrackContext:
+    return TrackContext(
+        filename=filename,
+        filepath=f"/audio/{filename}",
+        audio_data=None,
+        samplerate=48000,
+        channels=2,
+        total_samples=48000,
+        bitdepth="24-bit",
+        subtype="PCM_24",
+        duration_sec=1.0,
+        status=status,
+        detector_results=detector_results or {},
+        repair_recipe=repair_recipe or RepairRecipe(),
+        corrected_analysis=corrected_analysis,
+    )
+
+
+def _make_triage_session() -> tuple[SessionContext, dict[str, Any]]:
+    clip_res = DetectorResult(
+        "clipping",
+        Severity.PROBLEM,
+        "3 clipped ranges",
+        {"runs": 3, "is_clipped": True},
+        issues=[IssueLocation(100, 110, 0, Severity.PROBLEM, "clipping", "Clipping")],
+    )
+    dc_res = DetectorResult(
+        "dc_offset",
+        Severity.ATTENTION,
+        "DC offset -28.0 dBFS",
+        {"dc_db": -28.0, "is_dc_offset": True},
+    )
+    dc_clean = DetectorResult("dc_offset", Severity.CLEAN, "Clean", {"dc_db": -90.0, "is_dc_offset": False})
+    sub_res = DetectorResult(
+        "subsonic",
+        Severity.INFO,
+        "Subsonic energy -14 dB",
+        {"subsonic_ratio_db": -14.0, "subsonic_warn": True},
+        issues=[IssueLocation(200, 800, 0, Severity.INFO, "subsonic", "Subsonic", 0, 30)],
+    )
+    t1 = _make_track(
+        "LeadVocal.wav",
+        detector_results={"clipping": clip_res, "dc_offset": dc_res, "subsonic": sub_res},
+        repair_recipe=RepairRecipe(dc_remove=True),
+        corrected_analysis=CorrectedAnalysis("verified", {"dc_offset": dc_clean, "clipping": clip_res}),
+    )
+    t2 = _make_track(
+        "Bass.wav",
+        detector_results={
+            "dc_offset": DetectorResult("dc_offset", Severity.ATTENTION, "DC offset", {"dc_db": -32.0}),
+        },
+    )
+    t3 = _make_track("CleanPad.wav", detector_results={"clipping": DetectorResult("clipping", Severity.CLEAN, "Clean", {})})
+    dets = _configured_detectors()
+    session = SessionContext(tracks=[t1, t2, t3], config={}, detectors=dets)
+    summary = build_diagnostic_summary(session, dets)
+    return session, summary
+
+
+def test_resolve_effective_triage_auto_fixed_and_explicit_open_override() -> None:
+    eff_default = resolve_effective_triage(None, "Lead.wav", "dc_offset", auto_cleared=False)
+    assert eff_default.status == TRIAGE_OPEN
+    assert not eff_default.is_auto_fixed
+    assert eff_default.comment == ""
+
+    eff_auto = resolve_effective_triage(None, "Lead.wav", "dc_offset", auto_cleared=True)
+    assert eff_auto.status == TRIAGE_FIXED
+    assert eff_auto.is_auto_fixed
+
+    # Explicit Open override beats auto_cleared.
+    triage_map: dict[tuple[str | None, str], DetectionTriageEntry] = {}
+    set_detection_triage(
+        triage_map, "Lead.wav", "dc_offset", status=TRIAGE_OPEN, comment="Still audible", auto_cleared=True
+    )
+    entry = triage_map[("Lead.wav", "dc_offset")]
+    assert entry.override_auto is True
+    eff_override = resolve_effective_triage(triage_map, "Lead.wav", "dc_offset", auto_cleared=True)
+    assert eff_override.status == TRIAGE_OPEN
+    assert not eff_override.is_auto_fixed
+    assert eff_override.comment == "Still audible"
+
+    # Comment added while preserving auto-Fixed reverts to Open if repair is removed, keeping comment.
+    set_detection_triage(
+        triage_map,
+        "Lead.wav",
+        "dc_offset",
+        status=TRIAGE_FIXED,
+        comment="Verified null test",
+        auto_cleared=True,
+        preserve_auto=True,
+    )
+    preserved = triage_map[("Lead.wav", "dc_offset")]
+    assert preserved.status == TRIAGE_OPEN and preserved.override_auto is False
+    assert resolve_effective_triage(triage_map, "Lead.wav", "dc_offset", auto_cleared=True).is_auto_fixed is True
+    reverted = resolve_effective_triage(triage_map, "Lead.wav", "dc_offset", auto_cleared=False)
+    assert reverted.status == TRIAGE_OPEN
+    assert reverted.comment == "Verified null test"
+
+    # Explicit manual Fixed survives even when auto_cleared is False.
+    set_detection_triage(
+        triage_map, "Lead.wav", "dc_offset", status=TRIAGE_FIXED, comment="Fixed in RX", auto_cleared=False
+    )
+    manual = resolve_effective_triage(triage_map, "Lead.wav", "dc_offset", auto_cleared=False)
+    assert manual.status == TRIAGE_FIXED and not manual.is_auto_fixed
+
+
+def test_set_detection_triage_prunes_default_and_clamps_comment() -> None:
+    triage_map: dict[tuple[str | None, str], DetectionTriageEntry] = {}
+    long_note = "  " + ("x" * (TRIAGE_COMMENT_MAX_LENGTH + 40)) + "  "
+    set_detection_triage(triage_map, "Kick.wav", "clipping", status=TRIAGE_DAW_WORK, comment=long_note)
+    assert len(triage_map[("Kick.wav", "clipping")].comment) == TRIAGE_COMMENT_MAX_LENGTH
+
+    # Resetting back to Open + empty note removes default entry.
+    set_detection_triage(triage_map, "Kick.wav", "clipping", status=TRIAGE_OPEN, comment="   ")
+    assert ("Kick.wav", "clipping") not in triage_map
+
+    with pytest.raises(ValueError, match="Invalid triage status"):
+        set_detection_triage(triage_map, "Kick.wav", "clipping", status="invalid_status")
+
+
+def test_track_triage_summary_counts_trackable_and_info_separately() -> None:
+    session, _summary = _make_triage_session()
+    t1 = session.tracks[0]
+    # Initially: dc_offset is auto-Fixed (1/2 handled), clipping is Open (Problem), subsonic is Info (excluded).
+    s0 = compute_track_triage_summary(t1, session.detectors, session.detection_triage, config=session.config)
+    assert s0.total_trackable == 2
+    assert s0.handled_trackable == 1
+    assert s0.open_trackable == 1
+    assert s0.open_problems == 1
+    assert s0.open_attention == 0
+    assert s0.fixed_count == 1
+    assert s0.total_information == 1
+
+    # Mark clipping as DAW Work -> 2/2 handled, 0 open, 1 DAW Work.
+    set_detection_triage(session.detection_triage, t1.filename, "clipping", status=TRIAGE_DAW_WORK, comment="RX De-clip")
+    s1 = compute_track_triage_summary(t1, session.detectors, session.detection_triage, config=session.config)
+    assert s1.is_complete is True
+    assert s1.handled_trackable == 2
+    assert s1.daw_work_count == 1
+    assert s1.open_problems == 0
+
+
+def test_summary_triage_items_ordering_filtering_and_daw_punch_list() -> None:
+    session, summary = _make_triage_session()
+    summary["problems"].append({
+        "detector_id": "format_consistency",
+        "title": "Sample Rate Mismatch",
+        "hint": "Resample before transfer",
+        "items": ["Mixed 44.1 kHz and 48 kHz"],
+        "item_refs": [],
+        "standalone": True,
+    })
+    set_detection_triage(session.detection_triage, "LeadVocal.wav", "clipping", status=TRIAGE_DAW_WORK, comment="De-clip chorus")
+    set_detection_triage(session.detection_triage, "Bass.wav", "dc_offset", status=TRIAGE_ACCEPTED, comment="Analog synth")
+
+    items = collect_summary_triage_items(summary, session)
+    trackable_items = [it for it in items if it.severity in ("problem", "attention")]
+    statuses = [it.effective.status for it in trackable_items]
+    assert statuses[0] == TRIAGE_OPEN
+    assert trackable_items[0].track_filename is None and trackable_items[0].finding_id == "format_consistency"
+    assert statuses[1] == TRIAGE_DAW_WORK
+    assert all(s in (TRIAGE_FIXED, TRIAGE_ACCEPTED) for s in statuses[2:])
+
+    s_sum = compute_session_triage_summary(summary, session)
+    assert s_sum.total_trackable == 4
+    assert s_sum.open_count == 1
+    assert s_sum.daw_work_count == 1
+    assert s_sum.fixed_count == 1
+    assert s_sum.accepted_count == 1
+    assert s_sum.handled_trackable == 3
+    assert s_sum.pct_handled == 75
+    assert s_sum.info_count == 1
+
+    punch = format_daw_work_punch_list(items)
+    assert "DAW Work Punch List" in punch
+    assert "LeadVocal.wav" in punch
+    assert "De-clip chorus" in punch
+    assert "Bass.wav" not in punch
+
+
+def test_prune_stale_triage_entries_drops_missing_findings_and_tracks() -> None:
+    session, summary = _make_triage_session()
+    set_detection_triage(session.detection_triage, "LeadVocal.wav", "clipping", status=TRIAGE_DAW_WORK, comment="Keep me")
+    set_detection_triage(session.detection_triage, "Deleted.wav", "clipping", status=TRIAGE_FIXED, comment="Stale track")
+    set_detection_triage(session.detection_triage, "Bass.wav", "clipping", status=TRIAGE_ACCEPTED, comment="Stale finding")
+    set_detection_triage(session.detection_triage, None, "format_consistency", status=TRIAGE_ACCEPTED, comment="Stale session")
+
+    active = collect_active_triage_keys(session, summary)
+    pruned = prune_stale_triage_entries(session.detection_triage, active)
+    assert list(pruned.keys()) == [("LeadVocal.wav", "clipping")]
+
+
+def test_session_io_v10_migration_and_v11_triage_roundtrip(tmp_path: Any) -> None:
+    assert CURRENT_VERSION == 11
+    v10 = {
+        "version": 10,
+        "source_dir": str(tmp_path),
+        "session_config": {},
+        "session_groups": [],
+        "tracks": [],
+    }
+    migrated = _migrate(v10)
+    assert migrated["version"] == 11
+    assert migrated["detection_triage"] == []
+
+    session, _ = _make_triage_session()
+    triage_map: dict[tuple[str | None, str], DetectionTriageEntry] = {}
+    set_detection_triage(triage_map, "LeadVocal.wav", "clipping", status=TRIAGE_DAW_WORK, comment="De-clip in PT")
+    set_detection_triage(triage_map, "LeadVocal.wav", "dc_offset", status=TRIAGE_OPEN, comment="Double-check", auto_cleared=True)
+    set_detection_triage(triage_map, None, "format_consistency", status=TRIAGE_ACCEPTED, comment="Intentional")
+    triage_map[("CleanPad.wav", "clipping")] = DetectionTriageEntry(TRIAGE_OPEN, "", False)
+
+    out_path = os.path.join(tmp_path, "test.spsession")
+    save_session(
+        out_path,
+        {
+            "source_dir": str(tmp_path),
+            "session_config": {},
+            "session_groups": [],
+            "tracks": session.tracks,
+            "detection_triage": triage_map,
+        },
+    )
+    loaded = load_session(out_path)
+    restored = loaded["detection_triage"]
+    assert ("CleanPad.wav", "clipping") not in restored
+    assert restored[("LeadVocal.wav", "clipping")] == DetectionTriageEntry(TRIAGE_DAW_WORK, "De-clip in PT", False)
+    assert restored[("LeadVocal.wav", "dc_offset")] == DetectionTriageEntry(TRIAGE_OPEN, "Double-check", True)
+    assert restored[(None, "format_consistency")] == DetectionTriageEntry(TRIAGE_ACCEPTED, "Intentional", False)
+
+    bad_path = os.path.join(tmp_path, "bad.spsession")
+    with open(out_path, encoding="utf-8") as fh:
+        raw = json.load(fh)
+    raw["detection_triage"] = [{"track": "LeadVocal.wav", "finding_id": "clipping", "status": "bogus"}]
+    with open(bad_path, "w", encoding="utf-8") as fh:
+        json.dump(raw, fh)
+    with pytest.raises(ValueError, match="detection_triage"):
+        load_session(bad_path)
+
+
+def test_track_analysis_label_reflects_remaining_open_partial_complete_and_sort_order(qapp: QApplication) -> None:
+    err_track = _make_track("0_Err.wav", status="Error: corrupt")
+    p_untouched = _make_track(
+        "1_P_untouched.wav",
+        detector_results={"clipping": DetectorResult("clipping", Severity.PROBLEM, "Clip", {})},
+    )
+    p_partial = _make_track(
+        "2_P_partial.wav",
+        detector_results={
+            "clipping": DetectorResult("clipping", Severity.PROBLEM, "Clip", {}),
+            "dc_offset": DetectorResult("dc_offset", Severity.ATTENTION, "DC", {}),
+        },
+    )
+    a_untouched = _make_track(
+        "3_A_untouched.wav",
+        detector_results={"dc_offset": DetectorResult("dc_offset", Severity.ATTENTION, "DC", {})},
+    )
+    complete_daw = _make_track(
+        "4_Complete_DAW.wav",
+        detector_results={"clipping": DetectorResult("clipping", Severity.PROBLEM, "Clip", {})},
+    )
+    complete_clean = _make_track(
+        "5_Complete.wav",
+        detector_results={"dc_offset": DetectorResult("dc_offset", Severity.ATTENTION, "DC", {})},
+    )
+    info_only = _make_track(
+        "6_Info.wav",
+        detector_results={"subsonic": DetectorResult("subsonic", Severity.INFO, "Subsonic", {})},
+    )
+    ok_track = _make_track("7_OK.wav")
+
+    triage_map: dict[tuple[str | None, str], DetectionTriageEntry] = {}
+    set_detection_triage(triage_map, p_partial.filename, "dc_offset", status=TRIAGE_FIXED)
+    set_detection_triage(triage_map, complete_daw.filename, "clipping", status=TRIAGE_DAW_WORK, comment="Fix in PT")
+    set_detection_triage(triage_map, complete_clean.filename, "dc_offset", status=TRIAGE_ACCEPTED)
+
+    tracks = [err_track, p_untouched, p_partial, a_untouched, complete_daw, complete_clean, info_only, ok_track]
+    results = [track_analysis_label(t, None, triage_map) for t in tracks]
+    sort_keys = [r[3] for r in results]
+    assert sort_keys == sorted(sort_keys)
+
+    assert "1P" in results[2][0] and "1/2" in results[2][0]
+    assert "\u2713 1/1" in results[4][0] and "1 DAW" in results[4][0]
+    assert "\u2713 1/1" in results[5][0] and "DAW" not in results[5][0]
+    assert results[6][0] == "1I"
+    assert results[7][0] == "OK"
+
+    tip = track_analysis_tooltip(complete_daw, None, triage_map)
+    assert "Triage: 1/1 handled" in tip and "1 DAW Work" in tip
+
+    lbl = AnalysisCellLabel(results[4][1])
+    assert "background: transparent;" in lbl.styleSheet()
+    lbl.set_selected(True)
+    assert "#1e1e1e" in lbl.styleSheet() and "#6ca8e6" in lbl.styleSheet()
+    lbl.set_selected(False)
+    assert "#1e1e1e" not in lbl.styleSheet()
+
+
+def test_file_report_renders_triage_pills_notes_and_responsive_layouts() -> None:
+    session, _ = _make_triage_session()
+    t1 = session.tracks[0]
+    set_detection_triage(session.detection_triage, t1.filename, "clipping", status=TRIAGE_DAW_WORK, comment="De-clip in RX")
+    data = prepare_track_report(t1, session, show_clean=False)
+
+    wide_html = render_prepared_track_report(data, compact=False, narrow=False)
+    assert "Triage" in wide_html
+    assert "2 of 2 triaged" in wide_html
+    assert "DAW Work" in wide_html
+    assert "Fixed (auto)" in wide_html
+    assert "De-clip in RX" in wide_html
+    assert "report-triage:" in wide_html
+    assert "report-triage-note:" in wide_html
+
+    compact_html = render_prepared_track_report(data, compact=True, narrow=False)
+    assert "Triage &amp; Actions" in compact_html or "Triage & Actions" in compact_html
+    assert "De-clip in RX" in compact_html
+
+    narrow_html = render_prepared_track_report(data, narrow=True)
+    assert "DAW Work" in narrow_html
+    assert "Edit note" in narrow_html
+    assert "+ Note" in narrow_html
+
+    assert decode_triage_target(encode_triage_target("Sub/Mix #1.wav", "subsonic-local")) == (
+        "Sub/Mix #1.wav",
+        "subsonic-local",
+    )
+    assert decode_triage_target(encode_triage_target(None, "format_consistency")) == ("", "format_consistency")
+
+
+def test_summary_report_renders_filtered_views_daw_punch_cards_and_empty_states() -> None:
+    session, summary = _make_triage_session()
+    set_detection_triage(session.detection_triage, "LeadVocal.wav", "clipping", status=TRIAGE_DAW_WORK, comment="Fix chorus clip")
+
+    html_all = render_summary_html(summary, session=session, triage_filter=TRIAGE_FILTER_ALL)
+    assert "LeadVocal.wav" in html_all and "Bass.wav" in html_all
+    assert "DAW Work" in html_all and "Fixed (auto)" in html_all
+
+    html_open = render_summary_html(summary, session=session, triage_filter=TRIAGE_FILTER_OPEN)
+    assert "Bass.wav" in html_open
+    assert "Fix chorus clip" not in html_open
+
+    html_daw = render_summary_html(summary, session=session, triage_filter=TRIAGE_FILTER_DAW_WORK)
+    assert "Copy punch list" in html_daw
+    assert "report-copy-punchlist:daw_work" in html_daw
+    assert "Fix chorus clip" in html_daw
+
+    html_handled = render_summary_html(summary, session=session, triage_filter=TRIAGE_FILTER_HANDLED)
+    assert "LeadVocal.wav" in html_handled
+
+    set_detection_triage(session.detection_triage, "LeadVocal.wav", "clipping", status=TRIAGE_FIXED)
+    set_detection_triage(session.detection_triage, "Bass.wav", "dc_offset", status=TRIAGE_ACCEPTED)
+    assert "No findings flagged for DAW Work." in render_summary_html(
+        summary, session=session, triage_filter=TRIAGE_FILTER_DAW_WORK
+    )
+    assert "All 3 Problem &amp; Attention findings triaged." in render_summary_html(
+        summary, session=session, triage_filter=TRIAGE_FILTER_OPEN
+    )
+
+
+def test_summary_triage_header_progress_filters_and_narrow_wrap(qapp: QApplication) -> None:
+    session, summary = _make_triage_session()
+    set_detection_triage(session.detection_triage, "LeadVocal.wav", "clipping", status=TRIAGE_DAW_WORK)
+    s_sum = compute_session_triage_summary(summary, session)
+
+    header = SummaryTriageHeader()
+    header.resize(900, 80)
+    header.show()
+    header.update_summary(s_sum)
+    qapp.processEvents()
+
+    assert header.isVisible()
+    assert "2 of 3 handled (67%)" in header.progress_label.text()
+    assert header.filter_buttons[TRIAGE_FILTER_ALL].text() == "All (3)"
+    assert header.filter_buttons[TRIAGE_FILTER_OPEN].text() == "Open (1)"
+    assert header.filter_buttons[TRIAGE_FILTER_DAW_WORK].text() == "DAW Work (1)"
+    assert header.filter_buttons[TRIAGE_FILTER_HANDLED].text() == "Handled (2)"
+    assert header.counts_label.isVisible()
+
+    emitted: list[str] = []
+    header.filterChanged.connect(emitted.append)
+    header.filter_buttons[TRIAGE_FILTER_DAW_WORK].click()
+    assert emitted == [TRIAGE_FILTER_DAW_WORK]
+    assert header.active_filter == TRIAGE_FILTER_DAW_WORK
+
+    header.resize(500, 120)
+    qapp.processEvents()
+    assert header._wrapped is True
+    assert not header.counts_label.isVisible()
+
+    header.update_summary(replace(s_sum, total_trackable=0))
+    assert not header.isVisible()
+    header.close()
+
+
+def test_detection_note_popover_status_selection_shortcuts_clear_and_wrap(qapp: QApplication) -> None:
+    pop = DetectionNotePopover(
+        title="DC Offset",
+        track_label="LeadVocal.wav",
+        current_status=TRIAGE_FIXED,
+        is_auto_fixed=True,
+        current_comment="Verified",
+    )
+    pop.show_anchored(QPoint(400, 300), max_width=476)
+    qapp.processEvents()
+    assert pop.clear_btn.isVisible()
+    assert pop._pills_wrapped is False
+
+    saved: list[tuple[str, str, bool]] = []
+    pop.saved.connect(lambda st, note, keep: saved.append((st, note, keep)))
+
+    pop.note_edit.setPlainText("Verified with null test")
+    ctrl_enter = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Return, Qt.KeyboardModifier.ControlModifier)
+    QApplication.sendEvent(pop.note_edit, ctrl_enter)
+    assert saved == [(TRIAGE_FIXED, "Verified with null test", True)]
+
+    pop2 = DetectionNotePopover(
+        title="Clipping",
+        track_label="LeadVocal.wav",
+        current_status=TRIAGE_OPEN,
+        is_auto_fixed=False,
+        current_comment="Old note",
+    )
+    pop2.show_anchored(QPoint(200, 200), max_width=360)
+    qapp.processEvents()
+    assert pop2._pills_wrapped is True
+    pop2.status_buttons[TRIAGE_FALSE_DETECTION].click()
+    pop2.clear_btn.click()
+    assert pop2.note_edit.toPlainText() == ""
+    assert not pop2.clear_btn.isVisible()
+
+    cancelled: list[bool] = []
+    pop2.cancelled.connect(lambda: cancelled.append(True))
+    esc_ev = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier)
+    QApplication.sendEvent(pop2.note_edit, esc_ev)
+    assert cancelled == [True]
+
+
+def test_triage_status_menu_and_controller_mutations(qapp: QApplication) -> None:
+    session, summary = _make_triage_session()
+    header = SummaryTriageHeader()
+    picked: list[str] = []
+    note_opened: list[bool] = []
+    menu = build_triage_status_menu(
+        header,
+        current_status=TRIAGE_FIXED,
+        is_auto_fixed=True,
+        has_note=False,
+        on_select_status=picked.append,
+        on_edit_note=lambda: note_opened.append(True),
+    )
+    texts = [a.text() for a in menu.actions() if not a.isSeparator()]
+    assert any("Fixed (auto)" in t for t in texts)
+    assert any("Add / edit note" in t for t in texts)
+    assert triage_pill_text(TRIAGE_FIXED, is_auto_fixed=True) == "\u2713 Fixed (auto)"
+
+    from sessionprepgui.state import WorkspaceState
+
+    state = WorkspaceState(config={})
+    state.session = session
+    state.summary = summary
+    state.current_track = session.tracks[0]
+
+    status_msgs: list[str] = []
+    refreshed_analysis: list[bool] = []
+    refreshed_files: list[str] = []
+    rendered_summaries: list[str] = []
+
+    class _FakeShell:
+        def show_status(self, msg: str) -> None:
+            status_msgs.append(msg)
+
+        def dialog_parent(self) -> Any:
+            return header
+
+    class _FakeTable:
+        def refresh_analysis_column(self) -> None:
+            refreshed_analysis.append(True)
+
+    class _FakeDetail:
+        def __init__(self) -> None:
+            self.active_filter = TRIAGE_FILTER_ALL
+
+        def set_summary_triage_filter(self, flt: str) -> None:
+            self.active_filter = flt
+            rendered_summaries.append(flt)
+
+        def render_summary(self) -> None:
+            rendered_summaries.append(self.active_filter)
+
+        def refresh_file_report(self, track: Any) -> None:
+            refreshed_files.append(track.filename)
+
+    detail = _FakeDetail()
+    ctrl = TriageController(
+        state=state,
+        shell=_FakeShell(),  # type: ignore[arg-type]
+        summary_header=header,
+        table_ctrl=_FakeTable(),  # type: ignore[arg-type]
+        detail_ctrl=detail,  # type: ignore[arg-type]
+    )
+    ctrl.apply_triage("LeadVocal.wav", "clipping", status=TRIAGE_DAW_WORK, comment="Fix in PT")
+    assert refreshed_analysis == [True]
+    assert refreshed_files == ["LeadVocal.wav"]
+    assert rendered_summaries == [TRIAGE_FILTER_ALL]
+    assert "DAW work" in status_msgs[-1]
+
+    ctrl.copy_daw_work_punch_list()
+    clip_text = QApplication.clipboard().text()
+    assert "LeadVocal.wav" in clip_text and "Fix in PT" in clip_text
+    assert "Copied 1 DAW Work item" in status_msgs[-1]
+    header.close()
+
+
+def test_report_browser_emits_triage_and_punchlist_signals(qapp: QApplication) -> None:
+    from PySide6.QtCore import QUrl
+
+    from sessionprepgui.detail.browser import ReportBrowser
+
+    session, summary = _make_triage_session()
+    set_detection_triage(session.detection_triage, "LeadVocal.wav", "clipping", status=TRIAGE_DAW_WORK, comment="Fix")
+
+    browser = ReportBrowser({})
+    browser.resize(960, 600)
+    browser.show()
+    browser.present_track(session.tracks[0], session, show_clean=False)
+    qapp.processEvents()
+
+    menus: list[tuple[str, str]] = []
+    notes: list[tuple[str, str]] = []
+    copies: list[bool] = []
+    browser.triageMenuRequested.connect(lambda trk, fid, _pt: menus.append((trk, fid)))
+    browser.triageNoteRequested.connect(lambda trk, fid, _pt: notes.append((trk, fid)))
+    browser.copyPunchListRequested.connect(lambda: copies.append(True))
+
+    browser.activate_report_link(QUrl("report-triage:LeadVocal.wav/clipping"))
+    browser.activate_report_link(QUrl("report-triage-note:LeadVocal.wav/clipping"))
+    browser.present_summary(summary, session=session, triage_filter=TRIAGE_FILTER_DAW_WORK)
+    qapp.processEvents()
+    browser.activate_report_link(QUrl("report-copy-punchlist:daw_work"))
+
+    assert menus == [("LeadVocal.wav", "clipping")]
+    assert notes == [("LeadVocal.wav", "clipping")]
+    assert copies == [True]
+    browser.close()
+
+
+def test_triage_edge_cases_url_encoding_group_color_and_resize(qapp: QApplication) -> None:
+    from PySide6.QtCore import QUrl
+    from PySide6.QtGui import QColor
+    from PySide6.QtWidgets import QTableWidgetItem
+
+    from sessionprepgui.detail.browser import ReportBrowser
+    from sessionprepgui.helpers import esc
+    from sessionprepgui.tracks.table_widgets import _make_analysis_cell
+    from sessionprepgui.widgets import BatchEditTableWidget
+    from sessionpreplib.triage import deserialize_triage_map
+
+    # B2: Subfolder '/' and literal '%20' filenames survive QUrl activation without double-unquoting.
+    browser = ReportBrowser({})
+    got: list[tuple[str, str]] = []
+    browser.triageMenuRequested.connect(lambda trk, fid, _pt: got.append((trk, fid)))
+    for fn, fid in (("Drums/Kick 100% #1.wav", "subsonic-local"), ("Track%201.wav", "clipping")):
+        target = encode_triage_target(fn, fid)
+        browser.activate_report_link(QUrl(f"report-triage:{target}"))
+    assert got == [("Drums/Kick 100% #1.wav", "subsonic-local"), ("Track%201.wav", "clipping")]
+    browser.close()
+
+    # B6: HTML attribute escaping covers quotes.
+    assert "&quot;" in esc('Lead "Dry".wav') and "&#x27;" in esc("Bob's.wav")
+
+    # W11: Empty-string track is rejected by deserialize_triage_map.
+    with pytest.raises(ValueError, match="track"):
+        deserialize_triage_map([{"track": "", "finding": "clipping", "status": TRIAGE_FIXED}])
+
+    # W3: Group row tint preserves AnalysisCellLabel selected capsule.
+    tbl = BatchEditTableWidget()
+    tbl.setColumnCount(2)
+    tbl.setRowCount(1)
+    tbl.setItem(0, 0, QTableWidgetItem("Lead.wav"))
+    lbl, item = _make_analysis_cell('<span style="color:#44cc44">✓ 1/1</span>', 1)
+    tbl.setItem(0, 1, item)
+    tbl.setCellWidget(0, 1, lbl)
+    tbl.selectRow(0)
+    tbl.apply_row_color(0, QColor("#2a3540"))
+    assert lbl.selected_capsule is True and "#1e1e1e" in lbl.styleSheet()
+    tbl.close()
+
+    # W2: Narrow -> wide resize resets column stretch on SummaryTriageHeader.
+    hdr = SummaryTriageHeader()
+    hdr.resize(900, 90)
+    hdr.show()
+    hdr.resize(480, 120)
+    qapp.processEvents()
+    hdr.resize(900, 90)
+    qapp.processEvents()
+    assert hdr._filter_grid.columnStretch(3) == 0 and hdr._filter_grid.columnStretch(5) == 1
+    hdr.close()
+
+    # W5: Ctrl+Enter saves popover even when focus is on a status pill button.
+    pop = DetectionNotePopover(
+        title="Clipping", track_label="Lead.wav", current_status=TRIAGE_OPEN, is_auto_fixed=False, current_comment=""
+    )
+    saved: list[str] = []
+    pop.saved.connect(lambda st, _note, _keep: saved.append(st))
+    pop.show_anchored(QPoint(300, 300))
+    pop.status_buttons[TRIAGE_ACCEPTED].click()
+    ev = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Return, Qt.KeyboardModifier.ControlModifier)
+    QApplication.sendEvent(pop, ev)
+    assert saved == [TRIAGE_ACCEPTED]
+
+

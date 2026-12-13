@@ -37,6 +37,7 @@ from .daw import DawTransferController
 from .detail import PlaybackController, TrackDetailController
 from .detail.repair_preview import RepairPreview
 from .detail.report_style import wrap_report_html
+from .detail.triage_widgets import TriageController
 from .log import dbg
 from .prefs import PreferencesDialog
 from .progress import ProgressCoordinator
@@ -233,6 +234,11 @@ class SessionPrepWindow(QMainWindow):
     def repair_preview(self) -> RepairPreview:
         """File-tab repair audition preview coordinator."""
         return self._repair_preview
+
+    @property
+    def triage_controller(self) -> TriageController:
+        """Phase 2 detection triage controller."""
+        return self._triage_ctrl
 
     # ── Startup geometry ─────────────────────────────────────────────────
 
@@ -554,6 +560,14 @@ class SessionPrepWindow(QMainWindow):
             on_get_dawproject_topology=lambda: self._daw_ctrl.signal_flow_ctrl.current_topology,
             parent=self,
         )
+        self._triage_ctrl = TriageController(
+            self._state,
+            self,
+            summary_header=self._phase2_page.summary_triage_header,
+            table_ctrl=self._table_ctrl,
+            detail_ctrl=self._detail_ctrl,
+            parent=self,
+        )
         self._analysis_ctrl = AnalysisPrepareController(
             self._state,
             self,
@@ -621,7 +635,14 @@ class SessionPrepWindow(QMainWindow):
         if sel_model is not None:
             sel_model.selectionChanged.connect(self._table_ctrl.on_selection_changed)
         p2.summary_view.reviewRequested.connect(self._detail_ctrl.review_summary_file)
+        p2.summary_view.triageMenuRequested.connect(self._triage_ctrl.open_status_menu)
+        p2.summary_view.triageNoteRequested.connect(self._triage_ctrl.open_note_popover)
+        p2.summary_view.copyPunchListRequested.connect(self._triage_ctrl.copy_daw_work_punch_list)
         p2.file_report.reviewRequested.connect(self._detail_ctrl.review_summary_file)
+        p2.file_report.triageMenuRequested.connect(self._triage_ctrl.open_status_menu)
+        p2.file_report.triageNoteRequested.connect(self._triage_ctrl.open_note_popover)
+        self._detail_ctrl.summary_rendered.connect(self._triage_ctrl.refresh_summary_header)
+        self._persistence_ctrl.workspace_clearing.connect(self._triage_ctrl.reset_for_workspace)
         p2.file_report.repairRequested.connect(
             lambda key: self._detail_ctrl.open_track_repairs(self._state.current_track, key)
         )

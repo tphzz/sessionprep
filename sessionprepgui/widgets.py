@@ -221,6 +221,11 @@ class BatchEditTableWidget(QTableWidget):
             if widget is None:
                 continue
             widget.setProperty("selectedRow", selected)
+            if widget.property("preserveSemanticHtmlOnSelect"):
+                set_selected = getattr(widget, "set_selected", None)
+                if callable(set_selected):
+                    set_selected(selected, force=True)
+                continue
             base = widget.styleSheet().split(marker, 1)[0]
             spin_selector = ("QAbstractSpinBox:enabled"
                              if widget.property("tableNumericEditor")
@@ -270,7 +275,8 @@ class BatchEditTableWidget(QTableWidget):
                 # Snapshot the widget's original stylesheet on first visit
                 base_ss = w.property("_base_ss")
                 if base_ss is None:
-                    base_ss = (w.styleSheet() or "").split("\n/* selected-row foreground */", 1)[0]
+                    raw_ss = (w.styleSheet() or "").split("\n/* selected-row foreground */", 1)[0]
+                    base_ss = raw_ss.split("\n/* analysis-selected-capsule */", 1)[0]
                     w.setProperty("_base_ss", base_ss)
 
                 if rgb_str:

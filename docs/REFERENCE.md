@@ -491,16 +491,33 @@ When many channels are active in Waveform mode, each lane keeps a `40 px` minimu
 - **Visualize:** Offered when a finding has waveform locations; selects only that detector's overlays, expands the preview, and fits the whole file without altering RMS curves, markers, or open Help. Manual choices in `Detector Overlays` still allow combining multiple detectors.
 - **Help panel:** Opens the full explanation in a right-side scrolling pane with a sticky title and `X` close button (`Esc` or `X` restores report width and focus). Changing files/sessions or removing the active finding closes Help automatically. Presentation-only — never alters audio or analysis.
 
-### 7.1 Analysis Column
+### 7.1 Analysis Column & Detection Triage
 
-Shows per-track color-coded severity counts (non-zero levels only), sortable with Problems first, then Attention, then Clean (higher total counts first within a tier):
+Shows remaining-open color-coded severity counts alongside per-track triage progress (only **Problem** and **Attention** findings count toward completion; **Information** findings remain optional):
 
 | Display | Meaning |
 |---|---|
-| `2P 1A 5I` | 2 Problems (red), 1 Attention (orange), 5 Information (blue) |
-| `1A` | 1 Attention only |
+| `1P 1A` | 1 open Problem (red), 1 open Attention (amber), none triaged yet |
+| `1P 2/3` | 1 Problem still open; 2 of 3 trackable findings already triaged |
+| `✓ 2/2` | All trackable findings triaged (green), none flagged for DAW Work |
+| `✓ 2/2 1 DAW` | All trackable findings triaged, with 1 item flagged for follow-up in the DAW |
+| `1I` | Optional Information finding(s) only |
 | `OK` | All detectors clean (green) |
 | `Error` | File could not be read (red) |
+
+Sorting the `Analysis` column orders unresolved work first: `Error` → Open Problems (untouched, then partial) → Open Attention (untouched, then partial) → Complete with DAW Work → Complete → Info-only → `OK`.
+
+Click any finding's triage pill in **File** or **Summary** to assign one of five statuses, or click `+ Note` / `Edit` to open the note popover (`Ctrl+Enter` to save, `Esc` to cancel):
+
+| Status | Meaning |
+|---|---|
+| `Open` | Default unreviewed finding |
+| `✓ Fixed` / `✓ Fixed (auto)` | Resolved (`Fixed (auto)` is assigned automatically when a SessionPrep repair verifies clean, and reverts to `Open` if the repair is later disabled unless manually overridden) |
+| `✓ Accepted` | Reviewed and intentionally left as-is |
+| `● DAW Work` | Needs follow-up inside the DAW (e.g., manual de-clipping, editing, or EQ); collected into the **Summary → DAW Work** punch list with one-click **Copy punch list** |
+| `× False Detection` | Reviewed and dismissed as a false positive |
+
+Triage statuses and notes are preserved across `Reanalyze`, pruned cleanly on save when findings no longer exist, and persisted in `.spsession` files.
 
 Edit `Gain` directly or via up/down buttons in `0.1 dB` steps (disabled values such as `Skip` remain muted; mouse wheel scrolls the table without changing values).
 
