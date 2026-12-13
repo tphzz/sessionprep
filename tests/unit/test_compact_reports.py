@@ -234,7 +234,9 @@ def test_summary_review_selects_identity_after_sort_and_refreshes_selected_widge
     assert called == [current]
     assert table.currentItem().text() == current.filename
     assert table.cellWidget(0, 1).text().startswith("<span")
-    assert table.cellWidget(1, 1).text() == "1A"
+    assert table.cellWidget(0, 1).selected_capsule is False
+    assert table.cellWidget(1, 1).text().startswith("<span")
+    assert table.cellWidget(1, 1).selected_capsule is True
     state.session = SessionContext([other], {})
     ctrl.review_summary_file(current.filename)
     assert called == [current]
