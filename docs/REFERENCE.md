@@ -507,15 +507,16 @@ Shows remaining-open color-coded severity counts alongside per-track triage prog
 
 Sorting the `Analysis` column orders unresolved work first: `Error` → Open Problems (untouched, then partial) → Open Attention (untouched, then partial) → Complete with DAW Work → Complete → Info-only → `OK`.
 
-Click any finding's triage pill in **File** or **Summary** to assign one of five statuses, or click `+ Note` / `Edit` to open the note popover (`Ctrl+Enter` to save, `Esc` to cancel):
+Each finding in **File** and **Summary** includes an inline strip of four single-click status toggle buttons plus a **Note** button (hover any button for its tooltip; click an active status again to toggle back to `Open`; click the **Note** button or `Edit` to open the note popover, `Ctrl+Enter` to save, `Esc` to cancel):
 
-| Status | Meaning |
+| Button / Status | Meaning |
 |---|---|
-| `Open` | Default unreviewed finding |
-| `✓ Fixed` / `✓ Fixed (auto)` | Resolved (`Fixed (auto)` is assigned automatically when a SessionPrep repair verifies clean, and reverts to `Open` if the repair is later disabled unless manually overridden) |
-| `✓ Accepted` | Reviewed and intentionally left as-is |
-| `● DAW Work` | Needs follow-up inside the DAW (e.g., manual de-clipping, editing, or EQ); collected into the **Summary → DAW Work** punch list with one-click **Copy punch list** |
-| `× False Detection` | Reviewed and dismissed as a false positive |
+| *(all muted)* `Open` | Default unreviewed finding |
+| Checkmark · `Fixed` / `Fixed (auto)` | Resolved (`Fixed (auto)` displays a green corner dot when a SessionPrep repair verifies clean, and reverts to `Open` if the repair is later disabled unless manually overridden) |
+| Thumbs-up · `Accepted` | Reviewed and intentionally left as-is |
+| Sliders · `DAW Work` | Needs follow-up inside the DAW (e.g., manual de-clipping, editing, or EQ); collected into the **Summary → DAW Work** punch list with one-click **Copy punch list** |
+| Cross `×` · `False Detection` | Reviewed and dismissed as a false positive |
+| Note icon | Add or edit an optional note (highlighted blue when a note is present) |
 
 Triage statuses and notes are preserved across `Reanalyze`, pruned cleanly on save when findings no longer exist, and persisted in `.spsession` files.
 

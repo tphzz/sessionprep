@@ -28,12 +28,11 @@ from ..helpers import esc
 from .report_style import REPORT_SECTION_HEADING, REPORT_SECTION_SIZE, REPORT_TITLE_SIZE
 from .report_triage import (
     empty_filter_message_html,
-    encode_triage_target,
     filter_summary_items,
     render_daw_work_punch_cards_html,
     track_triage_badge_html,
+    triage_buttons_html,
     triage_note_box_html,
-    triage_pill_html,
 )
 from .verification import (
     compact_measurements, comparison_readings, measurement_note, measurement_table, verification_status,
@@ -149,7 +148,7 @@ def _render_summary_triage_rows(
     if narrow:
         out = ['<table width="100%" cellpadding="0" cellspacing="0" style="margin-top:8px; border-collapse:collapse;">']
         for it in items:
-            pill = triage_pill_html(it.track_filename, it.finding_id, it.effective)
+            buttons = triage_buttons_html(it.track_filename, it.finding_id, it.effective, size=22)
             review = _link("report-review", it.track_filename, "Review file") if it.track_filename else ""
             note_body = esc(it.effective.comment).replace("\n", "<br>")
             note = (
@@ -160,7 +159,7 @@ def _render_summary_triage_rows(
             )
             head = (
                 f'<table width="100%" cellpadding="0" cellspacing="0"><tr>'
-                f'<td><b>{esc(it.title)}</b></td><td align="right">{pill}</td></tr></table>'
+                f'<td><b>{esc(it.title)}</b></td><td align="right">{buttons}</td></tr></table>'
             )
             who = f'<b>{esc(it.track_filename)}</b> &middot; ' if it.track_filename else ""
             body = (
@@ -172,7 +171,7 @@ def _render_summary_triage_rows(
         out.append("</table>")
         return out
 
-    widths = ("24%", "34%", "26%", "16%") if compact else ("18%", "22%", "29%", "19%", "12%")
+    widths = ("24%", "38%", "22%", "16%") if compact else ("17%", "21%", "34%", "16%", "12%")
     labels = (
         ("Finding", "Affected file / Next step", "Triage", "Action")
         if compact
@@ -198,12 +197,12 @@ def _render_summary_triage_rows(
             else ""
         )
         next_html = esc(_guidance(it.hint)) + note_html
-        pill = triage_pill_html(it.track_filename, it.finding_id, it.effective)
+        buttons = triage_buttons_html(it.track_filename, it.finding_id, it.effective, size=22 if compact else 24)
         action = _link("report-review", it.track_filename, "Review file", f"Review {it.track_filename}") if it.track_filename else ""
         values = (
-            (finding, f"{file_text}<br>{next_html}", pill, action)
+            (finding, f"{file_text}<br>{next_html}", buttons, action)
             if compact
-            else (finding, file_text, next_html, pill, action)
+            else (finding, file_text, next_html, buttons, action)
         )
         out.append("<tr>" + "".join(
             _finding_cell(value, width, index=i, columns=len(widths))
@@ -537,12 +536,12 @@ def _render_narrow_findings(rows, expanded, active_help, action_size):
         eff = row.get("triage")
         track_fn = row.get("track_filename")
         if eff is not None and row.get("severity") != "clean":
-            top_pill = triage_pill_html(track_fn, key, eff)
+            top_buttons = triage_buttons_html(track_fn, key, eff, size=22)
             top_band = (
                 f'<tr><td><a name="finding-{token}"></a>'
                 f'<table width="100%" cellpadding="0" cellspacing="0"><tr>'
                 f'<td valign="middle"><span style="color:{color};">{label}</span></td>'
-                f'<td align="right" valign="middle">{top_pill}</td>'
+                f'<td align="right" valign="middle">{top_buttons}</td>'
                 f'</tr></table></td></tr>'
             )
         else:
@@ -556,27 +555,8 @@ def _render_narrow_findings(rows, expanded, active_help, action_size):
             lines.append(f'<tr><td style="padding:4px 0 2px 24px;">{note_box}</td></tr>')
         stacked_actions = bool(row.get("comparison"))
         actions = _finding_actions(row, stacked_actions, left_align=stacked_actions)
-        note_row = ""
-        if eff is not None and row.get("severity") != "clean":
-            note_label = "Edit note" if eff.comment else "+ Note"
-            note_href = f"report-triage-note:{encode_triage_target(track_fn, key)}"
-            note_link = (
-                f'<a href="{esc(note_href)}" title="{note_label}" '
-                f'style="color:{COLORS["information"]}; text-decoration:none;"><nobr>{note_label}</nobr></a>'
-            )
-            if actions and not stacked_actions:
-                actions = (
-                    f'<table cellpadding="0" cellspacing="0"><tr><td>{actions}</td>'
-                    f'<td style="padding-left:10px;" valign="middle">{note_link}</td></tr></table>'
-                )
-            elif actions:
-                note_row = f'<tr><td style="padding:2px 0 4px 0;">{note_link}</td></tr>'
-            else:
-                actions = note_link
         if actions:
             lines.append(f'<tr><td style="padding:6px 0;">{actions}</td></tr>')
-        if note_row:
-            lines.append(note_row)
         body = ('<table width="100%" cellpadding="0" cellspacing="0">'
                 + "".join(lines) + '</table>')
         active = key == active_help and color != COLORS["problems"]
@@ -660,7 +640,7 @@ def _render_finding_row_parts(
     severity = _finding_line(f'<span style="color:{color};">{label}</span>', 32)
     eff = row.get("triage")
     triage_html = (
-        triage_pill_html(row.get("track_filename"), key, eff, show_add_note=True)
+        triage_buttons_html(row.get("track_filename"), key, eff, size=22 if compact else 24)
         if eff is not None and row.get("severity") != "clean"
         else ""
     )
@@ -783,7 +763,7 @@ def render_prepared_track_report(data, *, expanded=(), compact=False, narrow=Fal
         widths = (width, None, "148" if has_triage_col else ("100" if paired else "80"))
         labels = (status, "Finding, location and next step", "Triage & Actions" if has_triage_col else "Actions")
     elif has_triage_col:
-        widths = (("14%", "20%", "10%", "20%", "18%", "18%") if paired else ("100", None, "88", "200", "178", "144"))
+        widths = (("14%", "20%", "10%", "23%", "15%", "18%") if paired else ("100", None, "88", "228", "152", "144"))
         labels = (status, "Finding", "Location", "Next step", "Triage", "Actions")
     else:
         widths = (("17.5%", "23.5%", "14%", "20%", "25%") if paired else (width, None, "96", "216", "136"))

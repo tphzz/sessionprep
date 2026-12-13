@@ -1,8 +1,7 @@
-"""Native Qt detection-triage header, note popover, menu, and controller."""
+"""Native Qt detection-triage header, note popover, and controller."""
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -15,7 +14,6 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLayout,
-    QMenu,
     QPlainTextEdit,
     QPushButton,
     QSizePolicy,
@@ -37,6 +35,7 @@ from sessionpreplib.triage import (
     TRIAGE_OPEN,
     TRIAGE_STATUS_ORDER,
     VALID_TRIAGE_FILTERS,
+    VALID_TRIAGE_STATUSES,
     SessionTriageSummary,
     collect_summary_triage_items,
     collect_track_findings,
@@ -45,6 +44,8 @@ from sessionpreplib.triage import (
     resolve_effective_triage,
     set_detection_triage,
 )
+
+from ..icons import icon as load_icon
 
 if TYPE_CHECKING:
     from ..shell import MainWindowShell
@@ -60,33 +61,24 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True, slots=True)
 class TriageVisualStyle:
-    """Color and glyph tokens for one triage status pill."""
+    """Color and label tokens for one triage status pill."""
 
-    glyph: str
     label: str
-    menu_desc: str
     bg: str
     border: str
     fg: str
 
 
 TRIAGE_STYLES: dict[str, TriageVisualStyle] = {
-    TRIAGE_OPEN: TriageVisualStyle("", "Open", "Unreviewed", "#2d2d2d", "#555555", "#cccccc"),
-    TRIAGE_FIXED: TriageVisualStyle("\u2713", "Fixed", "Resolved", "#1d3322", "#44cc44", "#5ce05c"),
-    TRIAGE_ACCEPTED: TriageVisualStyle("\u2713", "Accepted", "Intentional", "#1b3133", "#44cccc", "#68dddd"),
-    TRIAGE_DAW_WORK: TriageVisualStyle("\u25cf", "DAW Work", "In DAW", "#362914", "#ffaa00", "#ffc044"),
-    TRIAGE_FALSE_DETECTION: TriageVisualStyle("\u00d7", "False Detection", "Not an issue", "#282c32", "#7a8a9c", "#c8d2dc"),
+    TRIAGE_OPEN: TriageVisualStyle("Open", "#2d2d2d", "#555555", "#cccccc"),
+    TRIAGE_FIXED: TriageVisualStyle("Fixed", "#1d3322", "#44cc44", "#5ce05c"),
+    TRIAGE_ACCEPTED: TriageVisualStyle("Accepted", "#1b3133", "#44cccc", "#68dddd"),
+    TRIAGE_DAW_WORK: TriageVisualStyle("DAW Work", "#362914", "#ffaa00", "#ffc044"),
+    TRIAGE_FALSE_DETECTION: TriageVisualStyle("False Detection", "#2b3038", "#7a8a9c", "#d2dce6"),
 }
 
 _HEADER_WRAP_BELOW = 640
 _POPOVER_WRAP_BELOW = 440
-
-
-def triage_pill_text(status: str, *, is_auto_fixed: bool = False) -> str:
-    """Return canonical status text with its distinct shape prefix."""
-    st = TRIAGE_STYLES.get(status, TRIAGE_STYLES[TRIAGE_OPEN])
-    label = "Fixed (auto)" if (status == TRIAGE_FIXED and is_auto_fixed) else st.label
-    return f"{st.glyph} {label}" if st.glyph else label
 
 
 # ---------------------------------------------------------------------------
@@ -354,7 +346,6 @@ class DetectionNotePopover(QFrame):
         super().__init__(parent, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         self._selected_status = current_status
-        self._initial_status = current_status
         self._is_auto_fixed = is_auto_fixed
         self._status_changed_by_user = False
         self._pills_wrapped = False
@@ -406,8 +397,11 @@ class DetectionNotePopover(QFrame):
         self._status_grid.setVerticalSpacing(4)
         self.status_buttons: dict[str, QPushButton] = {}
         for status_key in TRIAGE_STATUS_ORDER:
-            btn = QPushButton(triage_pill_text(status_key), self)
+            st = TRIAGE_STYLES[status_key]
+            btn = QPushButton(st.label, self)
             btn.setCheckable(True)
+            btn.setFixedHeight(24)
+            btn.setIconSize(QSize(12, 12))
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.clicked.connect(lambda _c=False, k=status_key: self._pick_status(k))
             self.status_buttons[status_key] = btn
@@ -467,15 +461,31 @@ class DetectionNotePopover(QFrame):
         self._refresh_status_styles()
 
     def _refresh_status_styles(self) -> None:
+        glyph_slugs = {
+            TRIAGE_FIXED: "fixed",
+            TRIAGE_ACCEPTED: "accepted",
+            TRIAGE_DAW_WORK: "daw",
+            TRIAGE_FALSE_DETECTION: "false",
+        }
         for key, btn in self.status_buttons.items():
             st = TRIAGE_STYLES[key]
             active = key == self._selected_status
             btn.setChecked(active)
-            border = "#4499ff" if active else st.border
-            bw = "2px" if active else "1px"
+            slug = glyph_slugs.get(key)
+            if slug is not None:
+                btn.setIcon(load_icon(f"triage-glyph-{slug}-{'active' if active else 'muted'}"))
+            if active:
+                bg, border, fg, weight = st.bg, st.border, st.fg, "600"
+                hover_rule = f"QPushButton:hover {{ border-color: {fg}; color: {fg}; }}"
+                focus_rule = f"QPushButton:focus {{ border-color: {fg}; color: {fg}; }}"
+            else:
+                bg, border, fg, weight = "#262626", "#444444", "#aaaaaa", "400"
+                hover_rule = "QPushButton:hover { border-color: #666666; color: #dddddd; }"
+                focus_rule = "QPushButton:focus { border-color: #888888; color: #e0e0e0; }"
             btn.setStyleSheet(
-                f"QPushButton {{ background-color: {st.bg}; color: {st.fg};"
-                f" border: {bw} solid {border}; border-radius: 3px; padding: 3px 7px; font-weight: 600; }}"
+                f"QPushButton {{ background-color: {bg}; color: {fg};"
+                f" border: 1px solid {border}; border-radius: 3px; padding: 2px 8px; font-weight: {weight}; }}"
+                f"{hover_rule}{focus_rule}"
             )
 
     def _apply_status_layout(self, *, wrapped: bool) -> None:
@@ -544,7 +554,7 @@ class DetectionNotePopover(QFrame):
         x = max(avail.left() + 8, min(anchor_global.x() - w // 2, avail.right() - w - 8))
         y = anchor_global.y() + 4
         if y + h > avail.bottom() - 8:
-            y = max(avail.top() + 8, anchor_global.y() - h - 28)
+            y = max(avail.top() + 8, anchor_global.y() - h - 34)
         self.move(x, y)
         self.show()
         self.note_edit.setFocus()
@@ -554,41 +564,12 @@ class DetectionNotePopover(QFrame):
 
 
 # ---------------------------------------------------------------------------
-# Native Fusion Triage Status Menu
-# ---------------------------------------------------------------------------
-
-
-def build_triage_status_menu(
-    parent: QWidget,
-    *,
-    current_status: str,
-    is_auto_fixed: bool,
-    has_note: bool,
-    on_select_status: Callable[[str], None],
-    on_edit_note: Callable[[], None],
-) -> QMenu:
-    """Build the native Fusion dark QMenu for per-detection triage status selection."""
-    menu = QMenu(parent)
-    for status_key in TRIAGE_STATUS_ORDER:
-        st = TRIAGE_STYLES[status_key]
-        label = triage_pill_text(status_key, is_auto_fixed=(status_key == TRIAGE_FIXED and is_auto_fixed))
-        action = menu.addAction(f"{label}  —  {st.menu_desc}")
-        action.setCheckable(True)
-        action.setChecked(status_key == current_status)
-        action.triggered.connect(lambda _c=False, k=status_key: on_select_status(k))
-    menu.addSeparator()
-    note_action = menu.addAction("Edit note\u2026" if has_note else "Add / edit note\u2026")
-    note_action.triggered.connect(lambda _c=False: on_edit_note())
-    return menu
-
-
-# ---------------------------------------------------------------------------
 # Composed TriageController
 # ---------------------------------------------------------------------------
 
 
 class TriageController(QObject):
-    """Owns Phase 2 detection-triage menus, popovers, filter state, and UI synchronization."""
+    """Owns Phase 2 detection-triage toggles, note popovers, filter state, and UI synchronization."""
 
     triage_changed = Signal()
 
@@ -667,32 +648,23 @@ class TriageController(QObject):
         eff = resolve_effective_triage(triage_map, track_filename, finding_id, auto_cleared=auto_cleared)
         return title, auto_cleared, eff.status, eff.is_auto_fixed, eff.comment
 
-    @Slot(str, str, QPoint)
-    def open_status_menu(self, track_key: str, finding_id: str, global_pos: QPoint) -> None:
+    @Slot(str, str, str)
+    def toggle_triage(self, track_key: str, finding_id: str, chosen_status: str) -> None:
+        """Single-click toggle: apply *chosen_status*, or reset to Open if already active."""
         session = self._state.session
-        if session is None:
+        if session is None or not finding_id or chosen_status not in VALID_TRIAGE_STATUSES:
             return
         track_filename = track_key or None
-        _title, auto_cleared, status, is_auto_fixed, comment = self._finding_context(track_filename, finding_id)
-        parent_w = self._shell.dialog_parent()
-        menu = build_triage_status_menu(
-            parent_w,
-            current_status=status,
-            is_auto_fixed=is_auto_fixed,
-            has_note=bool(comment),
-            on_select_status=lambda chosen: self.apply_triage(
-                track_filename,
-                finding_id,
-                status=chosen,
-                auto_cleared=auto_cleared,
-                preserve_auto=(chosen == TRIAGE_FIXED and is_auto_fixed),
-            ),
-            on_edit_note=lambda: self.open_note_popover(track_key, finding_id, global_pos),
+        _title, auto_cleared, current_status, _is_auto_fixed, _comment = self._finding_context(
+            track_filename, finding_id
         )
-        try:
-            menu.exec(global_pos)
-        finally:
-            menu.deleteLater()
+        next_status = TRIAGE_OPEN if chosen_status == current_status else chosen_status
+        self.apply_triage(
+            track_filename,
+            finding_id,
+            status=next_status,
+            auto_cleared=auto_cleared,
+        )
 
     @Slot(str, str, QPoint)
     def open_note_popover(self, track_key: str, finding_id: str, global_pos: QPoint) -> None:
@@ -742,7 +714,9 @@ class TriageController(QObject):
     ) -> None:
         """Persist a triage edit in memory and synchronize table, File, Summary, and status bar."""
         session = self._state.session
-        if session is None:
+        if session is None or not finding_id:
+            return
+        if status is not None and status not in VALID_TRIAGE_STATUSES:
             return
         set_detection_triage(
             session.detection_triage,

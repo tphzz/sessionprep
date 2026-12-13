@@ -635,11 +635,11 @@ class SessionPrepWindow(QMainWindow):
         if sel_model is not None:
             sel_model.selectionChanged.connect(self._table_ctrl.on_selection_changed)
         p2.summary_view.reviewRequested.connect(self._detail_ctrl.review_summary_file)
-        p2.summary_view.triageMenuRequested.connect(self._triage_ctrl.open_status_menu)
+        p2.summary_view.triageToggleRequested.connect(self._triage_ctrl.toggle_triage)
         p2.summary_view.triageNoteRequested.connect(self._triage_ctrl.open_note_popover)
         p2.summary_view.copyPunchListRequested.connect(self._triage_ctrl.copy_daw_work_punch_list)
         p2.file_report.reviewRequested.connect(self._detail_ctrl.review_summary_file)
-        p2.file_report.triageMenuRequested.connect(self._triage_ctrl.open_status_menu)
+        p2.file_report.triageToggleRequested.connect(self._triage_ctrl.toggle_triage)
         p2.file_report.triageNoteRequested.connect(self._triage_ctrl.open_note_popover)
         self._detail_ctrl.summary_rendered.connect(self._triage_ctrl.refresh_summary_header)
         self._persistence_ctrl.workspace_clearing.connect(self._triage_ctrl.reset_for_workspace)

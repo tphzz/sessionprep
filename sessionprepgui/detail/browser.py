@@ -5,18 +5,23 @@ from dataclasses import dataclass
 from math import ceil
 from urllib.parse import quote, unquote
 
-from PySide6.QtCore import QEvent, QPoint, Qt, QUrl, Signal
+from PySide6.QtCore import QEvent, QPoint, QRect, Qt, QUrl, Signal
 from PySide6.QtGui import QTextCharFormat, QTextCursor, QTextDocument, QTextFormat
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QToolTip
 
-from sessionpreplib.triage import TRIAGE_FILTER_ALL, collect_summary_triage_items
+from sessionpreplib.triage import (
+    TRIAGE_FILTER_ALL,
+    VALID_TRIAGE_STATUSES,
+    collect_summary_triage_items,
+)
 
 from ..controls import FormActionButton
+from ..helpers import esc
 from ..theme import COLORS, REPORT_INSET
 from ..tracks.table_widgets import _HelpBrowser
 from .report import prepare_track_report, render_prepared_track_report, render_summary_html, select_report_source
 from .report_style import REPORT_CONTENT_SCALE, configure_report_browser, wrap_report_html
-from .report_triage import decode_triage_target
+from .report_triage import decode_triage_set_target, decode_triage_target
 
 # File report layouts by viewport width: wide, compact below 850 px, narrow
 # (stacked findings) below 460 px. Narrow is left again only at 476 px, so a
@@ -106,7 +111,7 @@ class ReportBrowser(_HelpBrowser):
     peakJumpRequested = Signal(int)
     balanceToggleRequested = Signal(bool)
     gainStagingModeRequested = Signal(str)
-    triageMenuRequested = Signal(str, str, QPoint)
+    triageToggleRequested = Signal(str, str, str)
     triageNoteRequested = Signal(str, str, QPoint)
     copyPunchListRequested = Signal()
     reportChanged = Signal()
@@ -122,6 +127,8 @@ class ReportBrowser(_HelpBrowser):
         self._summary_show_clean = True
         self._summary_triage_filter = TRIAGE_FILTER_ALL
         self._last_click_global: QPoint | None = None
+        self._pressed_triage_href: str | None = None
+        self._hovered_triage_href: str = ""
         self._states = {}
         self._review_files = set()
         self._anchor_positions = {}
@@ -174,6 +181,8 @@ class ReportBrowser(_HelpBrowser):
         self._prepared = None
         self._summary_data = None
         self._active_help = None
+        self._pressed_triage_href = None
+        self._hovered_triage_href = ""
         self._review_files.clear()
         self._anchor_positions.clear()
         self._named_positions.clear()
@@ -212,10 +221,13 @@ class ReportBrowser(_HelpBrowser):
         self.reportChanged.emit()
         self._layout = self._wanted_layout()
         self._render_track()
-        if self.hasFocus() and focused.startswith(("report-repair:", "report-repairs:")):
-            url = QUrl(focused)
-            if not self.focus_report_link(url.scheme(), url.path()):
-                self.focus_report_link("report-repairs", "track")
+        if self.hasFocus():
+            if focused.startswith(("report-repair:", "report-repairs:")):
+                url = QUrl(focused)
+                if not self.focus_report_link(url.scheme(), url.path()):
+                    self.focus_report_link("report-repairs", "track")
+            elif self._is_inline_triage_href(focused):
+                self._focus_exact_href(focused)
         if anchor is not None:
             self.restore_reading_anchor(anchor)
         else:
@@ -232,6 +244,7 @@ class ReportBrowser(_HelpBrowser):
 
     def present_summary(self, summary, session, *, show_clean=True, triage_filter: str = TRIAGE_FILTER_ALL):
         same_session = session is self.report_session
+        focused = self.textCursor().charFormat().anchorHref() if same_session and self.hasFocus() else ""
         self._generation += 1
         self._use_session(session)
         self._mode = "summary"
@@ -257,6 +270,8 @@ class ReportBrowser(_HelpBrowser):
         scroll = self.verticalScrollBar().value() if same_session else 0
         self._layout = self._wanted_layout()
         self._render_summary()
+        if self.hasFocus() and self._is_inline_triage_href(focused):
+            self._focus_exact_href(focused)
         self.verticalScrollBar().setValue(scroll)
 
     def _render_summary(self):
@@ -273,6 +288,10 @@ class ReportBrowser(_HelpBrowser):
 
     def _set_document(self, html):
         self._anchor_positions.clear()
+        self._pressed_triage_href = None
+        if self._hovered_triage_href:
+            self._hovered_triage_href = ""
+            QToolTip.hideText()
         super().setHtml(wrap_report_html(html))
         _apply_report_inset(self.document())
         self.document().documentLayout().documentSize()
@@ -494,16 +513,137 @@ class ReportBrowser(_HelpBrowser):
         self._position_repair_buttons()
         self.restore_reading_anchor(anchor)
 
+    def _focus_exact_href(self, href: str) -> bool:
+        scroll = self.verticalScrollBar().value()
+        cursor = self._anchor_cursor(href=href, select=True)
+        if cursor is not None:
+            self.setTextCursor(cursor)
+        self.verticalScrollBar().setValue(scroll)
+        return cursor is not None
+
+    @staticmethod
+    def _is_inline_triage_href(href: str) -> bool:
+        return href.startswith(("report-triage-set:", "report-triage-note:"))
+
+    def _handle_triage_press(self, event) -> bool:
+        if event.button() == Qt.MouseButton.LeftButton:
+            href = self.anchorAt(event.position().toPoint())
+            if self._is_inline_triage_href(href):
+                if self._hovered_triage_href:
+                    self._hovered_triage_href = ""
+                QToolTip.hideText()
+                if self._is_inline_triage_href(self.textCursor().charFormat().anchorHref()):
+                    scroll = self.verticalScrollBar().value()
+                    self.setTextCursor(QTextCursor(self.document()))
+                    self.verticalScrollBar().setValue(scroll)
+                # Intercept pointer clicks/double-clicks on inline triage buttons so
+                # QTextBrowser never selects the icon or paints a stale focus box.
+                self._pressed_triage_href = href
+                event.accept()
+                return True
+        self._pressed_triage_href = None
+        return False
+
     def mousePressEvent(self, event):
         self._last_click_global = event.globalPosition().toPoint()
+        if self._handle_triage_press(event):
+            return
         super().mousePressEvent(event)
 
+    def mouseDoubleClickEvent(self, event):
+        self._last_click_global = event.globalPosition().toPoint()
+        if self._handle_triage_press(event):
+            return
+        super().mouseDoubleClickEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self._pressed_triage_href is not None:
+            pressed = self._pressed_triage_href
+            self._pressed_triage_href = None
+            released = self.anchorAt(event.position().toPoint())
+            if released == pressed:
+                self.activate_report_link(QUrl(pressed), from_keyboard=False)
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def _show_triage_tooltip(self, anchor: str, viewport_pos: QPoint, global_pos: QPoint) -> bool:
+        tip = self._anchor_tooltip(anchor, viewport_pos)
+        if not tip:
+            return False
+        safe_tip = (
+            f'<span style="white-space:pre-wrap;">{esc(tip)}</span>'
+            if "<" in tip
+            else tip
+        )
+        rect = self._anchor_viewport_rect(anchor, viewport_pos)
+        self._hovered_triage_href = anchor
+        QToolTip.showText(global_pos, safe_tip, self.viewport(), rect)
+        return True
+
+    def mouseMoveEvent(self, event):
+        if self._hovered_triage_href:
+            pos = event.position().toPoint()
+            anchor = self.anchorAt(pos)
+            if anchor != self._hovered_triage_href:
+                if self._is_inline_triage_href(anchor) and QToolTip.isVisible():
+                    self._show_triage_tooltip(anchor, pos, event.globalPosition().toPoint())
+                else:
+                    self._hovered_triage_href = ""
+                    QToolTip.hideText()
+        super().mouseMoveEvent(event)
+
+    def viewportEvent(self, event):
+        ev_type = event.type()
+        if ev_type == QEvent.Type.Leave and self._hovered_triage_href:
+            self._hovered_triage_href = ""
+            QToolTip.hideText()
+        elif ev_type == QEvent.Type.ToolTip:
+            pos = event.pos()
+            anchor = self.anchorAt(pos)
+            if self._is_inline_triage_href(anchor):
+                if self._show_triage_tooltip(anchor, pos, event.globalPos()):
+                    return True
+            if self._hovered_triage_href:
+                self._hovered_triage_href = ""
+                QToolTip.hideText()
+        return super().viewportEvent(event)
+
+    def _anchor_viewport_rect(self, href: str, fallback_pos: QPoint) -> QRect:
+        ac = self._anchor_cursor(href=href)
+        if ac is not None:
+            start = QTextCursor(ac)
+            start.setPosition(ac.selectionStart())
+            end = QTextCursor(ac)
+            end.setPosition(ac.selectionEnd())
+            rect = self.cursorRect(start).united(self.cursorRect(end))
+            if rect.width() < 20:
+                rect.setWidth(24)
+            if rect.height() < 20:
+                rect.setHeight(24)
+            return rect
+        return QRect(fallback_pos.x() - 12, fallback_pos.y() - 12, 24, 24)
+
+    def _anchor_tooltip(self, href: str, viewport_pos: QPoint) -> str:
+        tip = self.cursorForPosition(viewport_pos).charFormat().toolTip()
+        if tip:
+            return tip
+        ac = self._anchor_cursor(href=href)
+        if ac is not None:
+            probe = QTextCursor(ac)
+            probe.setPosition(min(ac.selectionStart() + 1, max(0, self.document().characterCount() - 1)))
+            return probe.charFormat().toolTip()
+        return ""
+
     def _link_anchor_global(self, href: str, *, from_keyboard: bool) -> QPoint:
-        if not from_keyboard and self._last_click_global is not None:
-            return self._last_click_global
         cursor = self._anchor_cursor(href=href)
         if cursor is not None:
-            return self.viewport().mapToGlobal(self.cursorRect(cursor).bottomLeft())
+            start = QTextCursor(cursor)
+            start.setPosition(cursor.selectionStart())
+            rect = self.cursorRect(start)
+            return self.viewport().mapToGlobal(QPoint(rect.left(), rect.bottom() + 6))
+        if not from_keyboard and self._last_click_global is not None:
+            return self._last_click_global
         return self.viewport().mapToGlobal(self.viewport().rect().center())
 
     def keyPressEvent(self, event):
@@ -520,7 +660,7 @@ class ReportBrowser(_HelpBrowser):
                 href = cursor.charFormat().anchorHref()
             if QUrl(href).scheme() in {"report-review", "report-details", "report-help", "report-visualize",
                                        "report-repair", "report-repairs", "report-original", "report-corrected",
-                                       "report-retry", "report-triage", "report-triage-note",
+                                       "report-retry", "report-triage-set", "report-triage-note",
                                        "report-copy-punchlist", "peak", "balance", "gain_staging"}:
                 self.activate_report_link(QUrl(href), from_keyboard=True)
                 event.accept()
@@ -551,12 +691,10 @@ class ReportBrowser(_HelpBrowser):
                 self.gainStagingModeRequested.emit(mode)
                 self.balanceToggleRequested.emit(key == "preserve")
             return
-        if scheme == "report-triage":
-            track_key, finding_id = decode_triage_target(raw_path)
-            if finding_id:
-                encoded_url = url.toString(QUrl.ComponentFormattingOption.FullyEncoded)
-                pos = self._link_anchor_global(encoded_url, from_keyboard=from_keyboard)
-                self.triageMenuRequested.emit(track_key, finding_id, pos)
+        if scheme == "report-triage-set":
+            track_key, finding_id, status = decode_triage_set_target(raw_path)
+            if finding_id and status in VALID_TRIAGE_STATUSES:
+                self.triageToggleRequested.emit(track_key, finding_id, status)
             return
         if scheme == "report-triage-note":
             track_key, finding_id = decode_triage_target(raw_path)

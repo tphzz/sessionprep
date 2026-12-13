@@ -1,16 +1,18 @@
-"""HTML rendering helpers for detection triage inside File and Summary reports."""
+"""HTML rendering helpers for inline 1-click detection triage in File and Summary reports."""
 
 from __future__ import annotations
 
 from urllib.parse import quote, unquote
 
 from sessionpreplib.triage import (
+    TRIAGE_ACCEPTED,
     TRIAGE_DAW_WORK,
+    TRIAGE_FALSE_DETECTION,
     TRIAGE_FILTER_ALL,
     TRIAGE_FILTER_DAW_WORK,
     TRIAGE_FILTER_HANDLED,
     TRIAGE_FILTER_OPEN,
-    TRIAGE_OPEN,
+    TRIAGE_FIXED,
     EffectiveTriage,
     SummaryTriageItem,
     TrackTriageSummary,
@@ -18,9 +20,16 @@ from sessionpreplib.triage import (
 )
 
 from ..helpers import esc
+from ..icons import icon_path
 from ..theme import COLORS
 from .report_style import REPORT_SECTION_SIZE
-from .triage_widgets import TRIAGE_STYLES, triage_pill_text
+
+_INLINE_STATUS_BUTTONS: tuple[tuple[str, str, str, str], ...] = (
+    (TRIAGE_FIXED, "fixed", "Fixed", "Issue resolved"),
+    (TRIAGE_ACCEPTED, "accepted", "Accepted", "Intentional, keep as-is"),
+    (TRIAGE_DAW_WORK, "daw", "DAW Work", "Handle in DAW punch list"),
+    (TRIAGE_FALSE_DETECTION, "false", "False Detection", "Not an issue"),
+)
 
 
 def encode_triage_target(track_filename: str | None, finding_id: str) -> str:
@@ -34,34 +43,93 @@ def decode_triage_target(encoded: str) -> tuple[str, str]:
     return unquote(track_part), unquote(finding_part)
 
 
-def triage_pill_html(
+def encode_triage_set_target(track_filename: str | None, finding_id: str, status: str) -> str:
+    """Encode *(track_filename | None, finding_id, status)* for 1-click toggle URLs."""
+    return (
+        f"{quote(track_filename or '', safe='')}/"
+        f"{quote(finding_id, safe='')}/"
+        f"{quote(status, safe='')}"
+    )
+
+
+def decode_triage_set_target(encoded: str) -> tuple[str, str, str]:
+    """Decode an encoded 1-click toggle target into ``(track_key, finding_id, status)``."""
+    parts = encoded.split("/", 2)
+    if len(parts) != 3:
+        return "", "", ""
+    return unquote(parts[0]), unquote(parts[1]), unquote(parts[2])
+
+
+def triage_button_tooltip(status_key: str, effective: EffectiveTriage) -> str:
+    """Build a concise descriptive tooltip for an inline triage status button."""
+    meta = next(((lbl, desc) for k, _slug, lbl, desc in _INLINE_STATUS_BUTTONS if k == status_key), None)
+    if meta is None:
+        return ""
+    label, desc = meta
+    if status_key == TRIAGE_FIXED and effective.status == TRIAGE_FIXED and effective.is_auto_fixed:
+        return "Fixed (auto): Cleared by SessionPrep repair. Click to reopen manually."
+    if effective.status == status_key:
+        return f"{label} (active): {desc}. Click again to reset to Open."
+    return f"{label}: {desc}. Click to set."
+
+
+def triage_note_tooltip(effective: EffectiveTriage) -> str:
+    """Build a concise descriptive tooltip for the inline Note button."""
+    if not effective.comment:
+        return "Add note: open note and status editor"
+    first_line = effective.comment.splitlines()[0]
+    snippet = first_line if len(first_line) <= 72 else first_line[:71] + "\u2026"
+    return f'Edit note: "{snippet}"'
+
+
+def _triage_icon_uri(icon_name: str) -> str:
+    return icon_path(icon_name).as_uri()
+
+
+def triage_buttons_html(
     track_filename: str | None,
     finding_id: str,
     effective: EffectiveTriage,
     *,
-    show_add_note: bool = False,
+    size: int = 24,
 ) -> str:
-    """Render an interactive bordered HTML triage status pill (and optional ``+ Note`` link)."""
-    st = TRIAGE_STYLES.get(effective.status, TRIAGE_STYLES[TRIAGE_OPEN])
-    label = triage_pill_text(effective.status, is_auto_fixed=effective.is_auto_fixed)
-    target = encode_triage_target(track_filename, finding_id)
-    pill_href = f"report-triage:{target}"
-    pill_title = f"Change triage status ({label})"
-    pill = (
-        f'<table cellpadding="0" cellspacing="0" style="border-collapse:collapse;"><tr>'
-        f'<td style="background-color:{st.bg}; border:1px solid {st.border}; padding:2px 6px;">'
-        f'<a href="{esc(pill_href)}" title="{esc(pill_title)}" '
-        f'style="color:{st.fg}; text-decoration:none; font-weight:600;">'
-        f"<nobr>{esc(label)} &#x25be;</nobr></a></td>"
-    )
-    if show_add_note and not effective.comment:
-        note_href = f"report-triage-note:{target}"
-        pill += (
-            f'<td style="padding-left:8px;">'
-            f'<a href="{esc(note_href)}" title="Add triage note" '
-            f'style="color:{COLORS["dim"]}; text-decoration:none;"><nobr>+ Note</nobr></a></td>'
+    """Render the inline 4-status + Note single-click SVG button strip."""
+    cells: list[str] = []
+    for idx, (status_key, slug, label, _desc) in enumerate(_INLINE_STATUS_BUTTONS):
+        is_active = effective.status == status_key
+        if status_key == TRIAGE_FIXED and is_active and effective.is_auto_fixed:
+            icon_name = "triage-fixed-auto"
+            alt = "Fixed (auto)"
+        elif is_active:
+            icon_name = f"triage-{slug}-on"
+            alt = f"{label} (active)"
+        else:
+            icon_name = f"triage-{slug}-off"
+            alt = label
+        href = f"report-triage-set:{encode_triage_set_target(track_filename, finding_id, status_key)}"
+        tip = triage_button_tooltip(status_key, effective)
+        pad = ' style="padding-left:3px;"' if idx > 0 else ""
+        cells.append(
+            f'<td{pad} valign="middle"><a href="{esc(href)}" title="{esc(tip)}" style="text-decoration:none;">'
+            f'<img src="{esc(_triage_icon_uri(icon_name))}" width="{size}" height="{size}" alt="{esc(alt)}">'
+            "</a></td>"
         )
-    return pill + "</tr></table>"
+
+    note_icon = "triage-note-on" if effective.comment else "triage-note-off"
+    note_alt = "Edit note" if effective.comment else "Add note"
+    note_href = f"report-triage-note:{encode_triage_target(track_filename, finding_id)}"
+    note_tip = triage_note_tooltip(effective)
+    cells.append(
+        f'<td style="padding-left:9px;" valign="middle">'
+        f'<a href="{esc(note_href)}" title="{esc(note_tip)}" style="text-decoration:none;">'
+        f'<img src="{esc(_triage_icon_uri(note_icon))}" width="{size}" height="{size}" alt="{esc(note_alt)}">'
+        "</a></td>"
+    )
+    return (
+        '<table cellpadding="0" cellspacing="0" style="border-collapse:collapse;"><tr>'
+        + "".join(cells)
+        + "</tr></table>"
+    )
 
 
 def triage_note_box_html(
@@ -83,7 +151,7 @@ def triage_note_box_html(
         )
     body = esc(comment).replace("\n", "<br>")
     return (
-        f'<table cellpadding="0" cellspacing="0" style="border-collapse:collapse;"><tr>'
+        '<table cellpadding="0" cellspacing="0" style="border-collapse:collapse;"><tr>'
         f'<td style="background-color:{COLORS["bg_alt"]}; border:1px solid {COLORS["accent"]}; '
         f'padding:3px 8px; color:{COLORS["text"]};">'
         f'<span style="color:{COLORS["metadata"]}; font-weight:600;">Note:</span> '
@@ -109,65 +177,55 @@ def track_triage_badge_html(summary: TrackTriageSummary | None) -> str:
         sub.append(f"{summary.false_detection_count} False Detection")
     if sub:
         parts.append(f'<span style="color:{COLORS["metadata"]};">&middot; {" &middot; ".join(sub)}</span>')
-    return (
-        f'<span style="background-color:#242a32; padding:2px 6px;">'
-        f'{" ".join(parts)}</span>'
-    )
+    return f'<span style="background-color:#242a32; padding:2px 6px;">{" ".join(parts)}</span>'
 
 
 def render_daw_work_punch_cards_html(items: list[SummaryTriageItem], *, narrow: bool = False) -> str:
     """Render focused DAW Work punch-list cards with a ``Copy punch list`` link."""
     daw_items = [it for it in items if it.effective.status == TRIAGE_DAW_WORK]
     if not daw_items:
-        return (
-            f'<p style="color:{COLORS["metadata"]}; margin-top:10px;">'
-            '<a name="report-findings"></a>No findings flagged for DAW Work.</p>'
-        )
-    tracks_set = {it.track_filename for it in daw_items if it.track_filename}
-    track_count = len(tracks_set)
-    hdr_left = (
-        f'<span style="font-size:{REPORT_SECTION_SIZE}; color:#ffc044; font-weight:bold;">'
-        f'<a name="report-findings"></a>DAW Work &middot; {len(daw_items)} '
-        f'{"item" if len(daw_items) == 1 else "items"}'
-        + (f' across {track_count} {"track" if track_count == 1 else "tracks"}' if track_count else "")
-        + "</span>"
-    )
+        return empty_filter_message_html(TRIAGE_FILTER_DAW_WORK, len(items), 0)
+    unique_tracks = len({it.track_filename or "Session" for it in daw_items})
+    item_word = "item" if len(daw_items) == 1 else "items"
+    track_word = "track" if unique_tracks == 1 else "tracks"
     copy_link = (
         f'<a href="report-copy-punchlist:daw_work" title="Copy DAW Work punch list to clipboard" '
         f'style="color:{COLORS["information"]}; text-decoration:none;">Copy punch list</a>'
     )
-    if narrow:
-        header = f'<p style="margin-top:8px; margin-bottom:4px;">{hdr_left}<br>{copy_link}</p>'
-    else:
-        header = (
-            f'<table width="100%" cellpadding="0" cellspacing="0" style="margin-top:8px; margin-bottom:6px;">'
-            f'<tr><td valign="middle">{hdr_left}</td><td align="right" valign="middle">{copy_link}</td></tr></table>'
-        )
+    header = (
+        '<table width="100%" cellpadding="0" cellspacing="0" style="margin-top:8px; margin-bottom:6px;"><tr>'
+        f'<td valign="middle"><span style="font-size:{REPORT_SECTION_SIZE}; color:#ffc044; font-weight:bold;">'
+        f'<a name="report-findings"></a>DAW Work &middot; {len(daw_items)} {item_word} '
+        f"across {unique_tracks} {track_word}</span></td>"
+        f'<td align="right" valign="middle">{copy_link}</td></tr></table>'
+    )
     cards = [header]
     for it in daw_items:
         sev_color = COLORS["problems"] if it.severity == "problem" else COLORS["attention"]
         sev_label = "Problem" if it.severity == "problem" else "Attention"
-        target_label = esc(it.track_filename) if it.track_filename else "Session"
-        pill = triage_pill_html(it.track_filename, it.finding_id, it.effective)
-        review_link = (
-            f'<a href="report-review:{quote(it.track_filename, safe="")}" '
-            f'style="color:{COLORS["information"]}; text-decoration:none;"><nobr>Review file</nobr></a>'
-            if it.track_filename
-            else ""
-        )
+        target_label = esc(it.track_filename or "Session")
+        buttons = triage_buttons_html(it.track_filename, it.finding_id, it.effective, size=22)
+        review_link = ""
+        if it.track_filename:
+            review_href = f"report-review:{quote(it.track_filename, safe='')}"
+            review_link = (
+                f'<a href="{esc(review_href)}" style="color:{COLORS["information"]}; '
+                'text-decoration:none;"><nobr>Review file</nobr></a>'
+            )
         title_html = (
-            f'<b style="color:{COLORS["heading"]};">{target_label}</b>'
-            f' &middot; <b>{esc(it.title)}</b> '
+            f'<b>{target_label}</b> &middot; <b>{esc(it.title)}</b> '
             f'<span style="color:{sev_color};">({sev_label})</span>'
         )
         if narrow:
-            top_row = f'<tr><td>{title_html}</td></tr><tr><td style="padding-top:4px;">{pill}</td></tr>'
-            if review_link:
-                top_row += f'<tr><td style="padding-top:4px;">{review_link}</td></tr>'
+            top_row = (
+                f'<tr><td colspan="2">{title_html}</td></tr>'
+                f'<tr><td style="padding-top:4px;">{buttons}</td>'
+                f'<td align="right" style="padding-top:4px;">{review_link}</td></tr>'
+            )
         else:
             right_cell = (
-                f'<table cellpadding="0" cellspacing="0"><tr><td>{pill}</td>'
-                + (f'<td style="padding-left:10px;">{review_link}</td>' if review_link else "")
+                f'<table cellpadding="0" cellspacing="0"><tr><td valign="middle">{buttons}</td>'
+                + (f'<td style="padding-left:10px;" valign="middle">{review_link}</td>' if review_link else "")
                 + "</tr></table>"
             )
             top_row = f'<tr><td valign="middle">{title_html}</td><td align="right" valign="middle">{right_cell}</td></tr>'
@@ -179,11 +237,11 @@ def render_daw_work_punch_cards_html(items: list[SummaryTriageItem], *, narrow: 
         note_html = triage_note_box_html(it.track_filename, it.finding_id, it.effective.comment, show_edit=True)
         note_row = f'<tr><td colspan="2" style="padding-top:6px;">{note_html}</td></tr>' if note_html else ""
         cards.append(
-            f'<table width="100%" cellpadding="0" cellspacing="0" '
-            f'style="margin-top:6px; border-collapse:collapse;"><tr>'
-            f'<td style="background-color:#242424; border:1px solid #4a3b1e; padding:8px 12px;">'
+            '<table width="100%" cellpadding="0" cellspacing="0" '
+            'style="margin-top:6px; border-collapse:collapse;"><tr>'
+            '<td style="background-color:#242424; border:1px solid #4a3b1e; padding:8px 12px;">'
             f'<table width="100%" cellpadding="0" cellspacing="0">{top_row}{meta_row}{note_row}</table>'
-            f"</td></tr></table>"
+            "</td></tr></table>"
         )
     return "\n".join(cards)
 
@@ -202,9 +260,9 @@ def empty_filter_message_html(
             else ""
         )
         return (
-            f'<table width="100%" cellpadding="0" cellspacing="0" style="margin-top:10px;"><tr>'
-            f'<td style="background-color:#1d2b20; border:1px solid #35663b; padding:10px 12px;">'
-            f'<a name="report-findings"></a>'
+            '<table width="100%" cellpadding="0" cellspacing="0" style="margin-top:10px;"><tr>'
+            '<td style="background-color:#1d2b20; border:1px solid #35663b; padding:10px 12px;">'
+            '<a name="report-findings"></a>'
             f'<b style="color:#5ce05c;">&#x2713; All {total_trackable} Problem &amp; Attention findings triaged.</b>'
             f"{daw_hint}</td></tr></table>"
         )

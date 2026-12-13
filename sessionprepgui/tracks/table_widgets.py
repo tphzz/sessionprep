@@ -130,6 +130,7 @@ class _HelpBrowser(QTextBrowser):
     def __init__(self, help_map: dict[str, str], parent=None):
         super().__init__(parent)
         self._help_map = help_map
+        self._showing_detector_tooltip = False
         self.setOpenLinks(False)
         self.setMouseTracking(True)
 
@@ -138,15 +139,17 @@ class _HelpBrowser(QTextBrowser):
         if anchor.startswith("detector:"):
             det_id = anchor[len("detector:"):]
             html = self._help_map.get(det_id)
+            from PySide6.QtWidgets import QToolTip
             if html:
-                from PySide6.QtWidgets import QToolTip
                 QToolTip.showText(event.globalPosition().toPoint(), html, self)
-            else:
-                from PySide6.QtWidgets import QToolTip
+                self._showing_detector_tooltip = True
+            elif self._showing_detector_tooltip:
                 QToolTip.hideText()
-        else:
+                self._showing_detector_tooltip = False
+        elif self._showing_detector_tooltip:
             from PySide6.QtWidgets import QToolTip
             QToolTip.hideText()
+            self._showing_detector_tooltip = False
         super().mouseMoveEvent(event)
 
 

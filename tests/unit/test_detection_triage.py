@@ -17,13 +17,18 @@ from sessionprepgui.detail.report import (
     render_prepared_track_report,
     render_summary_html,
 )
-from sessionprepgui.detail.report_triage import decode_triage_target, encode_triage_target
+from sessionprepgui.detail.report_triage import (
+    decode_triage_set_target,
+    decode_triage_target,
+    encode_triage_set_target,
+    encode_triage_target,
+    triage_button_tooltip,
+    triage_note_tooltip,
+)
 from sessionprepgui.detail.triage_widgets import (
     DetectionNotePopover,
     SummaryTriageHeader,
     TriageController,
-    build_triage_status_menu,
-    triage_pill_text,
 )
 from sessionprepgui.helpers import track_analysis_label, track_analysis_tooltip
 from sessionprepgui.session.io import (
@@ -387,7 +392,7 @@ def test_track_analysis_label_reflects_remaining_open_partial_complete_and_sort_
     assert "#1e1e1e" not in lbl.styleSheet()
 
 
-def test_file_report_renders_triage_pills_notes_and_responsive_layouts() -> None:
+def test_file_report_renders_inline_triage_buttons_notes_and_responsive_layouts() -> None:
     session, _ = _make_triage_session()
     t1 = session.tracks[0]
     set_detection_triage(session.detection_triage, t1.filename, "clipping", status=TRIAGE_DAW_WORK, comment="De-clip in RX")
@@ -396,26 +401,33 @@ def test_file_report_renders_triage_pills_notes_and_responsive_layouts() -> None
     wide_html = render_prepared_track_report(data, compact=False, narrow=False)
     assert "Triage" in wide_html
     assert "2 of 2 triaged" in wide_html
-    assert "DAW Work" in wide_html
-    assert "Fixed (auto)" in wide_html
+    assert "ui-triage-daw-on.svg" in wide_html
+    assert "ui-triage-fixed-auto.svg" in wide_html
+    assert "ui-triage-note-on.svg" in wide_html
     assert "De-clip in RX" in wide_html
-    assert "report-triage:" in wide_html
+    assert "report-triage-set:" in wide_html
     assert "report-triage-note:" in wide_html
 
     compact_html = render_prepared_track_report(data, compact=True, narrow=False)
     assert "Triage &amp; Actions" in compact_html or "Triage & Actions" in compact_html
+    assert "ui-triage-daw-on.svg" in compact_html
     assert "De-clip in RX" in compact_html
 
     narrow_html = render_prepared_track_report(data, narrow=True)
-    assert "DAW Work" in narrow_html
-    assert "Edit note" in narrow_html
-    assert "+ Note" in narrow_html
+    assert "ui-triage-daw-on.svg" in narrow_html
+    assert 'width="22" height="22"' in narrow_html
+    assert ">+ Note<" not in narrow_html and ">Edit note<" not in narrow_html
 
     assert decode_triage_target(encode_triage_target("Sub/Mix #1.wav", "subsonic-local")) == (
         "Sub/Mix #1.wav",
         "subsonic-local",
     )
     assert decode_triage_target(encode_triage_target(None, "format_consistency")) == ("", "format_consistency")
+    assert decode_triage_set_target(encode_triage_set_target("Sub/Mix #1.wav", "subsonic-local", TRIAGE_DAW_WORK)) == (
+        "Sub/Mix #1.wav",
+        "subsonic-local",
+        TRIAGE_DAW_WORK,
+    )
 
 
 def test_summary_report_renders_filtered_views_daw_punch_cards_and_empty_states() -> None:
@@ -424,7 +436,7 @@ def test_summary_report_renders_filtered_views_daw_punch_cards_and_empty_states(
 
     html_all = render_summary_html(summary, session=session, triage_filter=TRIAGE_FILTER_ALL)
     assert "LeadVocal.wav" in html_all and "Bass.wav" in html_all
-    assert "DAW Work" in html_all and "Fixed (auto)" in html_all
+    assert "ui-triage-daw-on.svg" in html_all and "ui-triage-fixed-auto.svg" in html_all
 
     html_open = render_summary_html(summary, session=session, triage_filter=TRIAGE_FILTER_OPEN)
     assert "Bass.wav" in html_open
@@ -495,6 +507,12 @@ def test_detection_note_popover_status_selection_shortcuts_clear_and_wrap(qapp: 
     qapp.processEvents()
     assert pop.clear_btn.isVisible()
     assert pop._pills_wrapped is False
+    # Only the active status pill uses its semantic tint (and keeps it on hover); unselected pills stay neutral muted.
+    fixed_css = pop.status_buttons[TRIAGE_FIXED].styleSheet()
+    assert "#1d3322" in fixed_css and "#666666" not in fixed_css
+    assert "#262626" in pop.status_buttons[TRIAGE_DAW_WORK].styleSheet()
+    assert "#666666" in pop.status_buttons[TRIAGE_DAW_WORK].styleSheet()
+    assert "#262626" in pop.status_buttons[TRIAGE_ACCEPTED].styleSheet()
 
     saved: list[tuple[str, str, bool]] = []
     pop.saved.connect(lambda st, note, keep: saved.append((st, note, keep)))
@@ -526,23 +544,13 @@ def test_detection_note_popover_status_selection_shortcuts_clear_and_wrap(qapp: 
     assert cancelled == [True]
 
 
-def test_triage_status_menu_and_controller_mutations(qapp: QApplication) -> None:
+def test_inline_triage_toggle_tooltips_and_controller_mutations(qapp: QApplication) -> None:
     session, summary = _make_triage_session()
     header = SummaryTriageHeader()
-    picked: list[str] = []
-    note_opened: list[bool] = []
-    menu = build_triage_status_menu(
-        header,
-        current_status=TRIAGE_FIXED,
-        is_auto_fixed=True,
-        has_note=False,
-        on_select_status=picked.append,
-        on_edit_note=lambda: note_opened.append(True),
-    )
-    texts = [a.text() for a in menu.actions() if not a.isSeparator()]
-    assert any("Fixed (auto)" in t for t in texts)
-    assert any("Add / edit note" in t for t in texts)
-    assert triage_pill_text(TRIAGE_FIXED, is_auto_fixed=True) == "\u2713 Fixed (auto)"
+    eff_auto = resolve_effective_triage(session.detection_triage, "LeadVocal.wav", "dc_offset", auto_cleared=True)
+    assert "Fixed (auto)" in triage_button_tooltip(TRIAGE_FIXED, eff_auto)
+    assert "Click to set" in triage_button_tooltip(TRIAGE_DAW_WORK, eff_auto)
+    assert "Add note" in triage_note_tooltip(eff_auto)
 
     from sessionprepgui.state import WorkspaceState
 
@@ -589,12 +597,22 @@ def test_triage_status_menu_and_controller_mutations(qapp: QApplication) -> None
         table_ctrl=_FakeTable(),  # type: ignore[arg-type]
         detail_ctrl=detail,  # type: ignore[arg-type]
     )
-    ctrl.apply_triage("LeadVocal.wav", "clipping", status=TRIAGE_DAW_WORK, comment="Fix in PT")
+    # Single-click toggle sets DAW Work; clicking DAW Work a second time resets to Open.
+    ctrl.toggle_triage("LeadVocal.wav", "clipping", TRIAGE_DAW_WORK)
+    assert session.detection_triage[("LeadVocal.wav", "clipping")].status == TRIAGE_DAW_WORK
     assert refreshed_analysis == [True]
     assert refreshed_files == ["LeadVocal.wav"]
     assert rendered_summaries == [TRIAGE_FILTER_ALL]
-    assert "DAW work" in status_msgs[-1]
+    ctrl.toggle_triage("LeadVocal.wav", "clipping", TRIAGE_DAW_WORK)
+    assert ("LeadVocal.wav", "clipping") not in session.detection_triage
 
+    # Clicking already-active Fixed (auto) explicitly reopens it with override_auto=True.
+    ctrl.toggle_triage("LeadVocal.wav", "dc_offset", TRIAGE_FIXED)
+    reopened = session.detection_triage[("LeadVocal.wav", "dc_offset")]
+    assert reopened.status == TRIAGE_OPEN and reopened.override_auto is True
+
+    # Setting DAW Work + note and copying punch list works end to end.
+    ctrl.apply_triage("LeadVocal.wav", "clipping", status=TRIAGE_DAW_WORK, comment="Fix in PT")
     ctrl.copy_daw_work_punch_list()
     clip_text = QApplication.clipboard().text()
     assert "LeadVocal.wav" in clip_text and "Fix in PT" in clip_text
@@ -616,20 +634,20 @@ def test_report_browser_emits_triage_and_punchlist_signals(qapp: QApplication) -
     browser.present_track(session.tracks[0], session, show_clean=False)
     qapp.processEvents()
 
-    menus: list[tuple[str, str]] = []
+    toggles: list[tuple[str, str, str]] = []
     notes: list[tuple[str, str]] = []
     copies: list[bool] = []
-    browser.triageMenuRequested.connect(lambda trk, fid, _pt: menus.append((trk, fid)))
+    browser.triageToggleRequested.connect(lambda trk, fid, st: toggles.append((trk, fid, st)))
     browser.triageNoteRequested.connect(lambda trk, fid, _pt: notes.append((trk, fid)))
     browser.copyPunchListRequested.connect(lambda: copies.append(True))
 
-    browser.activate_report_link(QUrl("report-triage:LeadVocal.wav/clipping"))
+    browser.activate_report_link(QUrl("report-triage-set:LeadVocal.wav/clipping/daw_work"))
     browser.activate_report_link(QUrl("report-triage-note:LeadVocal.wav/clipping"))
     browser.present_summary(summary, session=session, triage_filter=TRIAGE_FILTER_DAW_WORK)
     qapp.processEvents()
     browser.activate_report_link(QUrl("report-copy-punchlist:daw_work"))
 
-    assert menus == [("LeadVocal.wav", "clipping")]
+    assert toggles == [("LeadVocal.wav", "clipping", "daw_work")]
     assert notes == [("LeadVocal.wav", "clipping")]
     assert copies == [True]
     browser.close()
@@ -646,14 +664,20 @@ def test_triage_edge_cases_url_encoding_group_color_and_resize(qapp: QApplicatio
     from sessionprepgui.widgets import BatchEditTableWidget
     from sessionpreplib.triage import deserialize_triage_map
 
-    # B2: Subfolder '/' and literal '%20' filenames survive QUrl activation without double-unquoting.
+    # Subfolder '/' and literal '%20' filenames survive QUrl activation without double-unquoting.
     browser = ReportBrowser({})
-    got: list[tuple[str, str]] = []
-    browser.triageMenuRequested.connect(lambda trk, fid, _pt: got.append((trk, fid)))
-    for fn, fid in (("Drums/Kick 100% #1.wav", "subsonic-local"), ("Track%201.wav", "clipping")):
-        target = encode_triage_target(fn, fid)
-        browser.activate_report_link(QUrl(f"report-triage:{target}"))
-    assert got == [("Drums/Kick 100% #1.wav", "subsonic-local"), ("Track%201.wav", "clipping")]
+    got: list[tuple[str, str, str]] = []
+    browser.triageToggleRequested.connect(lambda trk, fid, st: got.append((trk, fid, st)))
+    for fn, fid, st in (
+        ("Drums/Kick 100% #1.wav", "subsonic-local", TRIAGE_DAW_WORK),
+        ("Track%201.wav", "clipping", TRIAGE_ACCEPTED),
+    ):
+        target = encode_triage_set_target(fn, fid, st)
+        browser.activate_report_link(QUrl(f"report-triage-set:{target}"))
+    assert got == [
+        ("Drums/Kick 100% #1.wav", "subsonic-local", TRIAGE_DAW_WORK),
+        ("Track%201.wav", "clipping", TRIAGE_ACCEPTED),
+    ]
     browser.close()
 
     # B6: HTML attribute escaping covers quotes.
@@ -702,5 +726,214 @@ def test_triage_edge_cases_url_encoding_group_color_and_resize(qapp: QApplicatio
     ev = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Return, Qt.KeyboardModifier.ControlModifier)
     QApplication.sendEvent(pop, ev)
     assert saved == [TRIAGE_ACCEPTED]
+
+
+def _anchor_center_point(browser: Any, href: str) -> QPoint:
+    cur = browser._anchor_cursor(href=href)
+    assert cur is not None, f"Anchor not found: {href}"
+    rect = browser._anchor_viewport_rect(href, QPoint(0, 0))
+    return rect.center()
+
+
+def test_inline_triage_pointer_double_click_drag_cancel_and_keyboard_focus(qapp: QApplication) -> None:
+    from PySide6.QtCore import QPointF
+    from PySide6.QtGui import QMouseEvent
+
+    from sessionprepgui.detail.browser import ReportBrowser
+
+    session, _summary = _make_triage_session()
+    browser = ReportBrowser({})
+    browser.resize(960, 600)
+    browser.show()
+    browser.present_track(session.tracks[0], session, show_clean=False)
+    qapp.processEvents()
+
+    toggles: list[tuple[str, str, str]] = []
+    browser.triageToggleRequested.connect(lambda trk, fid, st: toggles.append((trk, fid, st)))
+
+    fixed_href = f"report-triage-set:{encode_triage_set_target('LeadVocal.wav', 'clipping', TRIAGE_FIXED)}"
+    pt = _anchor_center_point(browser, fixed_href)
+    lpt = QPointF(pt)
+
+    def _mouse(ev_type: QEvent.Type, local: QPointF) -> None:
+        ev = QMouseEvent(
+            ev_type,
+            local,
+            QPointF(browser.viewport().mapToGlobal(local.toPoint())),
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.LeftButton if ev_type != QEvent.Type.MouseButtonRelease else Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        QApplication.sendEvent(browser.viewport(), ev)
+
+    # Single click emits once and leaves no Qt text/icon selection.
+    _mouse(QEvent.Type.MouseButtonPress, lpt)
+    _mouse(QEvent.Type.MouseButtonRelease, lpt)
+    assert toggles == [("LeadVocal.wav", "clipping", TRIAGE_FIXED)]
+    assert not browser.textCursor().hasSelection()
+
+    # Rapid double-click toggles cleanly on the second click without selecting the icon.
+    _mouse(QEvent.Type.MouseButtonDblClick, lpt)
+    _mouse(QEvent.Type.MouseButtonRelease, lpt)
+    assert len(toggles) == 2
+    assert not browser.textCursor().hasSelection()
+
+    # Dragging off before release cancels without emitting.
+    _mouse(QEvent.Type.MouseButtonPress, lpt)
+    _mouse(QEvent.Type.MouseButtonRelease, QPointF(5.0, 5.0))
+    assert len(toggles) == 2
+
+    # Keyboard focus + Enter activates and survives present_track re-render.
+    browser.setFocus()
+    assert browser._focus_exact_href(fixed_href) is True
+    enter_ev = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Return, Qt.KeyboardModifier.NoModifier)
+    QApplication.sendEvent(browser, enter_ev)
+    assert len(toggles) == 3
+    browser.present_track(session.tracks[0], session, show_clean=False)
+    assert browser.textCursor().charFormat().anchorHref() == fixed_href
+    browser.close()
+
+
+def test_inline_triage_tooltip_shows_switches_hides_and_escapes_html(qapp: QApplication) -> None:
+    from PySide6.QtCore import QEventLoop, QPointF, QTimer
+    from PySide6.QtGui import QHelpEvent, QMouseEvent
+    from PySide6.QtWidgets import QToolTip
+
+    from sessionprepgui.detail.browser import ReportBrowser
+
+    session, _summary = _make_triage_session()
+    set_detection_triage(
+        session.detection_triage,
+        "LeadVocal.wav",
+        "clipping",
+        status=TRIAGE_DAW_WORK,
+        comment="HPF <30Hz> & <b>de-clip</b>",
+    )
+    browser = ReportBrowser({})
+    browser.resize(960, 600)
+    browser.show()
+    browser.present_track(session.tracks[0], session, show_clean=False)
+    qapp.processEvents()
+
+    fixed_href = f"report-triage-set:{encode_triage_set_target('LeadVocal.wav', 'clipping', TRIAGE_FIXED)}"
+    acc_href = f"report-triage-set:{encode_triage_set_target('LeadVocal.wav', 'clipping', TRIAGE_ACCEPTED)}"
+    note_href = f"report-triage-note:{encode_triage_target('LeadVocal.wav', 'clipping')}"
+
+    def _help(pt: QPoint) -> None:
+        ev = QHelpEvent(QEvent.Type.ToolTip, pt, browser.viewport().mapToGlobal(pt))
+        QApplication.sendEvent(browser.viewport(), ev)
+
+    def _move(pt: QPoint) -> None:
+        ev = QMouseEvent(
+            QEvent.Type.MouseMove,
+            QPointF(pt),
+            QPointF(browser.viewport().mapToGlobal(pt)),
+            Qt.MouseButton.NoButton,
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        QApplication.sendEvent(browser.viewport(), ev)
+
+    p_fixed = _anchor_center_point(browser, fixed_href)
+    p_acc = _anchor_center_point(browser, acc_href)
+    p_note = _anchor_center_point(browser, note_href)
+    assert browser.anchorAt(p_fixed) == fixed_href
+    assert browser.anchorAt(p_acc) == acc_href
+    assert browser.anchorAt(p_note) == note_href
+
+    _help(p_fixed)
+    assert QToolTip.isVisible() and "Fixed:" in QToolTip.text()
+
+    # Moving to an adjacent button switches immediately without showing stale Fixed text.
+    _move(p_acc)
+    qapp.processEvents()
+    assert QToolTip.isVisible() and "Accepted:" in QToolTip.text()
+
+    # Moving onto empty viewport space dismisses the tooltip (after Qt's 300ms hideTip timer).
+    _move(QPoint(5, 5))
+    loop = QEventLoop()
+    QTimer.singleShot(350, loop.quit)
+    loop.exec()
+    assert not QToolTip.isVisible()
+    _help(QPoint(5, 5))
+    qapp.processEvents()
+    assert not QToolTip.isVisible()
+
+    # Note tooltip with '<...>' is HTML-escaped rather than interpreted as markup.
+    _help(p_note)
+    assert QToolTip.isVisible()
+    assert "&lt;30Hz&gt;" in QToolTip.text() and "&lt;b&gt;de-clip&lt;/b&gt;" in QToolTip.text()
+    QToolTip.hideText()
+    browser.close()
+
+
+def test_toggle_triage_preserves_notes_and_ignores_invalid_inputs(qapp: QApplication) -> None:
+    from PySide6.QtCore import QUrl
+
+    from sessionprepgui.detail.browser import ReportBrowser
+    from sessionprepgui.state import WorkspaceState
+
+    session, summary = _make_triage_session()
+    header = SummaryTriageHeader()
+    state = WorkspaceState(config={})
+    state.session = session
+    state.summary = summary
+    state.current_track = session.tracks[0]
+
+    class _NoopShell:
+        def show_status(self, _msg: str) -> None:
+            pass
+
+        def dialog_parent(self) -> Any:
+            return header
+
+    class _NoopTable:
+        def refresh_analysis_column(self) -> None:
+            pass
+
+    class _NoopDetail:
+        def set_summary_triage_filter(self, _flt: str) -> None:
+            pass
+
+        def render_summary(self) -> None:
+            pass
+
+        def refresh_file_report(self, _track: Any) -> None:
+            pass
+
+    ctrl = TriageController(
+        state=state,
+        shell=_NoopShell(),  # type: ignore[arg-type]
+        summary_header=header,
+        table_ctrl=_NoopTable(),  # type: ignore[arg-type]
+        detail_ctrl=_NoopDetail(),  # type: ignore[arg-type]
+    )
+
+    # Note preserved across Open -> Fixed -> Open toggles.
+    ctrl.apply_triage("LeadVocal.wav", "clipping", status=TRIAGE_OPEN, comment="Keep watching")
+    ctrl.toggle_triage("LeadVocal.wav", "clipping", TRIAGE_FIXED)
+    assert session.detection_triage[("LeadVocal.wav", "clipping")].status == TRIAGE_FIXED
+    assert session.detection_triage[("LeadVocal.wav", "clipping")].comment == "Keep watching"
+    ctrl.toggle_triage("LeadVocal.wav", "clipping", TRIAGE_FIXED)
+    assert session.detection_triage[("LeadVocal.wav", "clipping")].status == TRIAGE_OPEN
+    assert session.detection_triage[("LeadVocal.wav", "clipping")].comment == "Keep watching"
+
+    # Note preserved when reopening or switching an auto-fixed finding.
+    ctrl.apply_triage("LeadVocal.wav", "dc_offset", status=TRIAGE_FIXED, comment="Auto note", auto_cleared=True, preserve_auto=True)
+    ctrl.toggle_triage("LeadVocal.wav", "dc_offset", TRIAGE_FIXED)
+    entry = session.detection_triage[("LeadVocal.wav", "dc_offset")]
+    assert entry.status == TRIAGE_OPEN and entry.override_auto is True and entry.comment == "Auto note"
+
+    # Invalid statuses and empty finding IDs are safe no-ops in both browser and controller.
+    browser = ReportBrowser({})
+    emitted: list[tuple[str, str, str]] = []
+    browser.triageToggleRequested.connect(lambda trk, fid, st: emitted.append((trk, fid, st)))
+    browser.activate_report_link(QUrl("report-triage-set:LeadVocal.wav/clipping/bogus"))
+    assert emitted == []
+    ctrl.toggle_triage("LeadVocal.wav", "clipping", "bogus")
+    ctrl.toggle_triage("LeadVocal.wav", "", TRIAGE_FIXED)
+    assert ("LeadVocal.wav", "") not in session.detection_triage
+    browser.close()
+    header.close()
 
 
