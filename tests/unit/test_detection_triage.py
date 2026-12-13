@@ -663,7 +663,7 @@ def test_triage_edge_cases_url_encoding_group_color_and_resize(qapp: QApplicatio
     with pytest.raises(ValueError, match="track"):
         deserialize_triage_map([{"track": "", "finding": "clipping", "status": TRIAGE_FIXED}])
 
-    # W3: Group row tint preserves AnalysisCellLabel selected capsule.
+    # W3: Group row tint preserves AnalysisCellLabel selected capsule and invariant sizeHint.
     tbl = BatchEditTableWidget()
     tbl.setColumnCount(2)
     tbl.setRowCount(1)
@@ -671,7 +671,11 @@ def test_triage_edge_cases_url_encoding_group_color_and_resize(qapp: QApplicatio
     lbl, item = _make_analysis_cell('<span style="color:#44cc44">✓ 1/1</span>', 1)
     tbl.setItem(0, 1, item)
     tbl.setCellWidget(0, 1, lbl)
+    lbl.ensurePolished()
+    unselected_w = lbl.sizeHint().width()
     tbl.selectRow(0)
+    lbl.ensurePolished()
+    assert lbl.sizeHint().width() == unselected_w
     tbl.apply_row_color(0, QColor("#2a3540"))
     assert lbl.selected_capsule is True and "#1e1e1e" in lbl.styleSheet()
     tbl.close()

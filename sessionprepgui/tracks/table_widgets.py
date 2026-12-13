@@ -60,14 +60,15 @@ _MIME_TRACKS = "application/x-sessionprep-tracks"
 # ── Helper functions ─────────────────────────────────────────────────────────
 
 _ANALYSIS_STYLE_NORMAL = (
-    "QLabel { background: transparent; font-size: 8pt;"
-    " font-family: Consolas, monospace; padding: 1px 4px; }"
+    "QLabel { background: transparent; border: 1px solid transparent;"
+    " border-radius: 3px; font-size: 8pt; font-family: Consolas, monospace;"
+    " padding: 0px 4px; margin: 2px 2px; }"
 )
 _ANALYSIS_CAPSULE_MARKER = "\n/* analysis-selected-capsule */"
 _ANALYSIS_STYLE_SELECTED = (
     "QLabel { background-color: #1e1e1e; border: 1px solid #6ca8e6;"
     " border-radius: 3px; color: #dddddd; font-size: 8pt; font-family: Consolas, monospace;"
-    " padding: 0px 5px; margin: 2px 3px; }"
+    " padding: 0px 4px; margin: 2px 2px; }"
 )
 
 

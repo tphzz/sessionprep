@@ -1171,6 +1171,7 @@ class TrackTableController(QObject):
                 sort_item.setText(label)
                 sort_item._sort_key = label.lower()
 
+        self.ensure_analysis_column_fits()
         group_utils.apply_row_group_color(self._track_table, self._state, row, track.group)
         self.populate_setup_table()
 
@@ -1197,6 +1198,23 @@ class TrackTableController(QObject):
             self.set_analysis_cell(row, track, dets)
         self._track_table.setSortingEnabled(True)
         self.sync_analysis_selection_capsules()
+        self.ensure_analysis_column_fits()
+
+    def ensure_analysis_column_fits(self) -> None:
+        """Grow the Analysis column if any updated badge exceeds its current width."""
+        from .table_layout import TRACK_TABLE_EDITOR_HPAD
+
+        header = self._track_table.horizontalHeader()
+        needed = header.sectionSize(TrackCol.ANALYSIS)
+        for row in range(self._track_table.rowCount()):
+            w = self._track_table.cellWidget(row, TrackCol.ANALYSIS)
+            if w is not None:
+                w.ensurePolished()
+                needed = max(needed, w.sizeHint().width() + TRACK_TABLE_EDITOR_HPAD)
+        if needed > header.sectionSize(TrackCol.ANALYSIS):
+            header.resizeSection(TrackCol.ANALYSIS, needed)
+            if hasattr(self._track_table, "fit_file_column"):
+                self._track_table.fit_file_column()
 
     @Slot()
     def refresh_processing_column(self) -> None:
