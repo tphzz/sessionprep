@@ -763,7 +763,7 @@ def render_prepared_track_report(data, *, expanded=(), compact=False, narrow=Fal
         widths = (width, None, "148" if has_triage_col else ("100" if paired else "80"))
         labels = (status, "Finding, location and next step", "Triage & Actions" if has_triage_col else "Actions")
     elif has_triage_col:
-        widths = (("14%", "20%", "10%", "23%", "15%", "18%") if paired else ("100", None, "88", "228", "152", "144"))
+        widths = (("13%", "19%", "14%", "20%", "17%", "17%") if paired else ("100", None, "88", "228", "152", "144"))
         labels = (status, "Finding", "Location", "Next step", "Triage", "Actions")
     else:
         widths = (("17.5%", "23.5%", "14%", "20%", "25%") if paired else (width, None, "96", "216", "136"))
