@@ -12,9 +12,10 @@ import soundfile as sf
 
 from sessionpreplib.daw_processors import protools, protools_ptx
 from sessionpreplib.models import ProcessorResult, SessionContext, TrackContext, TransferEntry
-from sessionpreplib.ptx import PtxSession, build_annotated_signal_flow, patch_track_volumes
-from ptxlib.codec import encrypt_ptx
-from ptxlib.models import PTX_MAGIC
+from ptxlib._core.models import PTX_MAGIC
+from ptxlib.lowlevel import encrypt_ptx
+from ptxlib.patches import patch_track_volumes
+from sessionpreplib.ptx import PtxSession, build_annotated_signal_flow
 from tests.unit._ptx_fixtures import (
     _build_synthetic_ptx,
     _clip_2629,
@@ -183,17 +184,15 @@ def test_folder_groups_and_vca_planning_links_vca_and_avoids_cross_folder_collis
     assert graph.nodes["Kick"].vca_offset_db == pytest.approx(-3.0, abs=0.1)
 
     # Modifying an already-active group via _queue_group_actions also deselects it
-    from sessionpreplib.ptx import patch_add_group, patch_modify_group
+    from ptxlib.patches import patch_add_group, patch_modify_group
     act_raw, _ = patch_add_group(_build_synthetic_ptx(), "KIK", ["Snare"], is_edit_active=True, is_mix_active=True)
     # Low-level patch_modify_group preserves active flags by default and preserves diverged Edit/Mix states on partial override
     kept_raw, _ = patch_modify_group(act_raw, "KIK", add_tracks=["Kick"])
     kept_groups = [g for g in PtxSession.from_bytes(kept_raw).groups if g.name == "KIK"]
     assert len(kept_groups) == 2 and all(g.is_edit_active is True and g.is_mix_active is True for g in kept_groups)
     # Build diverged Edit (edit_act=True, mix_act=False) vs Mix (edit_act=False, mix_act=True) entries and override only is_edit_active=False
-    from sessionpreplib.ptx import decrypt_ptx, encrypt_ptx
-    from ptxlib.lowlevel import splice_top_chunk
-    from ptxlib.parser import split_202b
-    from ptxlib.patcher import _build_202b
+    from ptxlib._patching.groups import _build_202b, split_202b
+    from ptxlib.lowlevel import decrypt_ptx, encrypt_ptx, splice_top_chunk
     dec_a, delta_a = decrypt_ptx(act_raw)
     c202b_a = PtxSession(dec_a, xor_delta=delta_a).chunk_map[0x202B]
     e_list, m_list, trl = split_202b(c202b_a.raw)
@@ -383,7 +382,7 @@ def test_ptsl_delete_tracks_helper(monkeypatch):
 
 
 def _build_cleanup_test_session():
-    from ptxlib.models import PtxGroup, PtxSend, PtxSignalPathRef, PtxTrack
+    from ptxlib import PtxGroup, PtxSend, PtxSignalPathRef, PtxTrack
 
     def _trk(
         idx: int, name: str, ttype: str, *, parent: str = "",
@@ -684,7 +683,7 @@ def test_gain_mode_none_preserves_rough_mix_balance_in_preview_and_post_close(tm
 
 
 def test_orphan_aux_cleanup_subpath_hw_input_cycle_vca_cascade_and_emptied_folders():
-    from ptxlib.models import PtxGroup, PtxSignalPath, PtxSignalPathRef, PtxTrack
+    from ptxlib import PtxGroup, PtxSignalPath, PtxSignalPathRef, PtxTrack
 
     def _trk(idx, name, ttype, parent="", in_bus="", in_kind="bus", out_bus=""):
         return PtxTrack(

@@ -8,15 +8,15 @@ import struct
 import numpy as np
 import pytest
 
+from ptxlib._core.models import PTX_MAGIC
+from ptxlib.lowlevel import encrypt_ptx
+from ptxlib.patches import patch_add_group
 from sessionpreplib.ptx import (
     LeafAudioInput,
     PtxSession,
     build_annotated_signal_flow,
     pan_gains,
-    patch_add_group,
 )
-from ptxlib.codec import encrypt_ptx
-from ptxlib.models import PTX_MAGIC
 from tests.unit._ptx_fixtures import (
     _chunk_1029,
     _chunk_260a,
@@ -355,7 +355,7 @@ def test_signal_flow_detects_routing_cycle_without_hanging():
 
 def _make_trim_session_fixture():
     from types import SimpleNamespace
-    from ptxlib.models import PtxSend, PtxSignalPathRef, PtxTrack, SlotATrimInfo
+    from ptxlib import PtxSend, PtxSignalPathRef, PtxTrack, SlotATrimInfo
 
     def _tc_trim(gain_db: float = 0.0, *, active: bool = False, bypassed: bool = False, clean: bool = True) -> SlotATrimInfo:
         return SlotATrimInfo("trackcontrol", "TrackControl", "DMGA/TrCt/RTST", "com.dmgaudio.TrackControl.aax", gain_db, -200.0, 18.0, active, bypassed, clean)
@@ -496,7 +496,7 @@ def test_slot_a_trim_inactive_isolation_and_staging_off_template_trim():
 
 
 def test_slot_a_trim_hard_error_on_occupied_non_trim_and_post_terminal_exemption():
-    from ptxlib.models import PtxInsert
+    from ptxlib import PtxInsert
 
     _tc_trim, _trk, _wrap, _PtxSend, _PtxRef = _make_trim_session_fixture()
     sr = 48000
@@ -536,7 +536,7 @@ def test_slot_a_trim_hard_error_on_occupied_non_trim_and_post_terminal_exemption
 
 
 def test_slot_a_trim_single_branch_fallback_and_effective_downstream_unity():
-    from ptxlib.models import PtxInsert
+    from ptxlib import PtxInsert
 
     _tc_trim, _trk, _wrap, _PtxSend, _PtxRef = _make_trim_session_fixture()
     sr = 48000
@@ -582,7 +582,7 @@ def test_slot_a_trim_single_branch_fallback_and_effective_downstream_unity():
 
 
 def test_slot_a_trim_quiet_bus_skips_auto_insert_and_inactive_inserts_exempt():
-    from ptxlib.models import PtxInsert
+    from ptxlib import PtxInsert
 
     _tc_trim, _trk, _wrap, _PtxSend, _PtxRef = _make_trim_session_fixture()
     sr = 48000
@@ -616,7 +616,7 @@ def test_slot_a_trim_quiet_bus_skips_auto_insert_and_inactive_inserts_exempt():
 
 
 def test_signal_flow_avid_trim_quantization_carry_and_nonzero_template_trim():
-    from ptxlib.models import SlotATrimInfo
+    from ptxlib import SlotATrimInfo
 
     _tc_trim, _trk, _wrap, _PtxSend, _PtxRef = _make_trim_session_fixture()
     sr = 48000
@@ -709,7 +709,7 @@ def test_signal_flow_iterative_leaf_convergence_and_floor_limit():
 
 def test_signal_flow_validation_states_blocked_override_caveat_layout_and_path():
     from sessionpreplib.ptx import compute_signal_flow_graph_layout, trace_signal_flow_path
-    from ptxlib.models import PtxInsert
+    from ptxlib import PtxInsert
 
     _tc_trim, _trk, _wrap, PtxSend, PtxSignalPathRef = _make_trim_session_fixture()
     sr = 48000
@@ -778,8 +778,9 @@ def test_signal_flow_validation_states_blocked_override_caveat_layout_and_path()
 
 
 def test_signal_flow_baked_gain_avid_trim_precision_and_parallel_parked_aux():
-    from sessionpreplib.ptx import patch_slot_a_trim_gains, trace_signal_flow_path
-    from ptxlib.plugin_trim import avid_trim_db_to_step, avid_trim_step_to_db
+    from ptxlib._core.plugin_trim_reader import avid_trim_db_to_step, avid_trim_step_to_db
+    from ptxlib.patches import patch_slot_a_trim_gains
+    from sessionpreplib.ptx import trace_signal_flow_path
     from tests.unit._ptx_fixtures import _build_plugin_trim_ptx
 
     _tc_trim, _trk, _wrap, _PtxSend, _PtxRef = _make_trim_session_fixture()
@@ -844,7 +845,7 @@ def test_signal_flow_baked_gain_avid_trim_precision_and_parallel_parked_aux():
 
 
 def test_signal_flow_convergence_excludes_parked_muted_and_guards_vca_floor():
-    from ptxlib.models import PtxGroup
+    from ptxlib import PtxGroup
 
     _tc_trim, _trk, _wrap, _PtxSend, _PtxRef = _make_trim_session_fixture()
     sr = 48000
@@ -908,7 +909,7 @@ def test_signal_flow_convergence_excludes_parked_muted_and_guards_vca_floor():
 
 def test_signal_flow_floor_clamp_terminal_attenuate_override_masking_and_equation():
     from sessionpreplib.ptx import trace_signal_flow_path
-    from ptxlib.models import SlotATrimInfo
+    from ptxlib import SlotATrimInfo
 
     _tc_trim, _trk, _wrap, _PtxSend, _PtxRef = _make_trim_session_fixture()
     sr = 48000

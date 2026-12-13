@@ -14,28 +14,31 @@ import numpy as np
 import soundfile as sf
 
 
-from ptxlib import decrypt_ptx, encrypt_ptx, validate_index_0002
-from ptxlib.codec import find_subchunks, find_zchunk_offset, iter_top_chunks, parse_chunk_tree
+from ptxlib._core.models import PTX_MAGIC, UUID_PREFIX
+from ptxlib._core.plugin_trim_reader import avid_trim_db_to_step
+from ptxlib._writing.index import apply_inserted_top_chunk_index_0002
 from ptxlib.lowlevel import (
     PtxIndex0002,
     PtxIndexEntry,
     PtxIndexOccurrence,
     PtxIndexPathStep,
     apply_rebuilt_index_0002,
-    build_zchunk,
-    encode_lp_str,
-    parse_index_0002,
-    serialize_folder_tree_210c,
-    serialize_index_0002,
-)
-from ptxlib.models import PTX_MAGIC, UUID_PREFIX
-from ptxlib.plugin_trim import avid_trim_db_to_step
-from ptxlib.writer_blueprints import (
     build_audio_ui_entry_2589,
     build_track_uuid_entry_210b,
+    build_zchunk,
+    decrypt_ptx,
+    encode_lp_str,
+    encrypt_ptx,
+    find_subchunks,
+    find_zchunk_offset,
+    iter_top_chunks,
+    parse_chunk_tree,
+    parse_index_0002,
+    serialize_directory_tree_103a,
+    serialize_folder_tree_210c,
+    serialize_index_0002,
+    validate_index_0002,
 )
-from ptxlib.writer_chunks import serialize_directory_tree_103a
-from ptxlib.writer_index import apply_inserted_top_chunk_index_0002
 
 
 # --- Core synthetic builders ---

@@ -25,7 +25,6 @@ from ..ptx import (
     build_annotated_signal_flow,
     probe_supported_trim_plugins,
 )
-from ptxlib.models import PTX_MAGIC
 from ptxlib.patch_builder import PatchSummary, empty_patch_summary
 from ..signal_flow import (
     GAIN_MODE_CLIP_AND_FADER,
@@ -52,6 +51,7 @@ from ..strip_silence import (
 from . import ptsl_helpers as ptslh
 
 log = logging.getLogger(__name__)
+_PTX_MAGIC = b"\x030010111100101011"
 
 VALID_GAIN_MODES = (
     GAIN_MODE_CLIP_AND_FADER,
@@ -948,7 +948,7 @@ def is_valid_ptx_file(path: str | Path) -> bool:
         if not target.is_file() or target.stat().st_size < 0x20:
             return False
         with target.open("rb") as handle:
-            return handle.read(len(PTX_MAGIC)) == PTX_MAGIC
+            return handle.read(len(_PTX_MAGIC)) == _PTX_MAGIC
     except OSError:
         return False
 
@@ -960,7 +960,7 @@ def is_patchable_ptx_candidate(path: str | Path) -> bool:
         if not target.is_file() or target.stat().st_size < 0x20:
             return False
         with target.open("rb") as handle:
-            return handle.read(len(PTX_MAGIC)) == PTX_MAGIC
+            return handle.read(len(_PTX_MAGIC)) == _PTX_MAGIC
     except PermissionError:
         return True
     except OSError:

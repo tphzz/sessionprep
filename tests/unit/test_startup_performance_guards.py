@@ -9,8 +9,9 @@ import sys
 
 import pytest
 
-from ptxlib import aax_catalog
-from ptxlib.aax_catalog import AaxPluginCatalog, _list_cache_files
+from ptxlib import AaxPluginCatalog
+from ptxlib._core import aax_catalog
+from ptxlib._core.aax_catalog import _list_cache_files
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 

@@ -13,8 +13,7 @@ from sessionpreplib.daw_processors.protools import ProToolsDawProcessor
 from sessionpreplib.daw_processors.protools_ptx_plan import build_protools_creation_plan
 from sessionpreplib.daw_processors.protools_ptx_preview import read_template_folders_from_ptxt
 from sessionpreplib.models import ProcessorResult, SessionContext, TrackContext, TransferEntry
-from sessionpreplib.ptx import decrypt_ptx, encrypt_ptx
-from ptxlib.lowlevel import build_zchunk
+from ptxlib.lowlevel import build_zchunk, decrypt_ptx, encrypt_ptx
 from tests.unit.test_protools_ptx_orchestration import _build_nested_folder_ptx
 from tests.unit._ptx_fixtures import _build_synthetic_ptx
 

@@ -23,10 +23,9 @@ from ptxlib import (
     PtxSession,
     PtxSessionBuilder,
     PtxTrack,
-    patch_track_states,
-    patch_window_view,
     write_offline_ptx_session,
 )
+from ptxlib.patches import patch_track_states, patch_window_view
 
 
 from sessionpreplib import ptx as sp_ptx

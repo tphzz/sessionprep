@@ -6,8 +6,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+from ptxlib.lowlevel import AudioFileWriteSpec
 from ..ptx import (
-    AudioFileWriteSpec,
     OfflineAudioTrackRequest,
     OfflineClipSpec,
     OfflineFadeRequest,

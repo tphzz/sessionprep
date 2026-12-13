@@ -26,7 +26,8 @@ from sessionpreplib.models import (
     TrackContext,
     TransferEntry,
 )
-from sessionpreplib.ptx import PtxSession, patch_track_volumes
+from ptxlib.patches import patch_track_volumes
+from sessionpreplib.ptx import PtxSession
 from sessionpreplib.reports import save_json
 from sessionprepgui.change_marker import MarkerTabBar
 from sessionprepgui.daw.controller import DawTransferController

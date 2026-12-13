@@ -10,6 +10,7 @@ from typing import Any
 
 from ..models import SessionContext, TrackContext
 from ..signal_flow import resolve_effective_gain_mode, signal_flow_attenuate_only
+from ptxlib.lowlevel import closest_pt_color_index
 from ..ptx import (
     AaxTrimAvailability,
     PtxSession,
@@ -18,7 +19,6 @@ from ..ptx import (
     PtxTrack,
     SignalFlowGraph,
     build_annotated_signal_flow,
-    closest_pt_color_index,
 )
 from ..strip_silence import (
     STRIP_SCOPE_GROUP_OPT_IN,

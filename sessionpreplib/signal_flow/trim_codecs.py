@@ -1,8 +1,8 @@
-"""Backward-compatible re-exports of shared Trim plugin payload codecs from :mod:`ptxlib.trim_codecs`."""
+"""Backward-compatible re-exports of shared Trim plugin payload codecs from :mod:`ptxlib._core.trim_codecs`."""
 
 from __future__ import annotations
 
-from ptxlib.trim_codecs import (
+from ptxlib._core.trim_codecs import (
     MAX_PLUGIN_PAYLOAD_BYTES,
     PROTILITY_CLEAN_DEFAULTS,
     PROTILITY_MAX_DB,

@@ -9,7 +9,7 @@ requires-python = ">=3.13,<3.14"
 dependencies = [
     "numpy>=1.26",
     "packaging>=24",
-    "ptxlib @ https://github.com/tphzz/ptxlib/archive/8403c55ca31f02afedbdf5fb8cf30bcd90839f61.zip",
+    "ptxlib @ https://github.com/tphzz/ptxlib/archive/47bd120b5d824304e4011012a58574b86f94a3b5.zip",
     # 0.14 adds Windows ARM64 wheels with bundled libsndfile.
     "soundfile>=0.14.0",
     "scipy>=1.12",

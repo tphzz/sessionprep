@@ -13,9 +13,9 @@ from typing import Any
 from ..daw_processor import DawProcessor
 from ..models import DawCommand, DawCommandResult, ParamSpec, ProToolsDawState, SessionContext, TrackContext
 from ..log import dbg
-from ..ptx import OfflineFadeRequest, PtxSession, atomic_write_bytes
-from ptxlib.models import PatchSummary
-from ptxlib.patch_builder import empty_patch_summary
+from ptxlib.lowlevel import atomic_write_bytes
+from ptxlib.patch_builder import PatchSummary, empty_patch_summary
+from ..ptx import OfflineFadeRequest, PtxSession
 from ..strip_silence import (
     STRIP_SCOPE_GROUP_OPT_IN,
     StripPeakEnvelope,
