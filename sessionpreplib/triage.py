@@ -18,6 +18,7 @@ from .models import (
     TriageKey,
 )
 from .repair_verification import CheckOutcome, detector_check, original_report_track, separate_rumble_finding
+from .utils import protools_sort_key
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -45,14 +46,6 @@ TRIAGE_FILTER_ORDER: tuple[str, ...] = (
 VALID_TRIAGE_FILTERS: frozenset[str] = frozenset(TRIAGE_FILTER_ORDER)
 
 TRIAGE_COMMENT_MAX_LENGTH = 2000
-
-_SUMMARY_TIER_RANK: dict[str, int] = {
-    TRIAGE_OPEN: 0,
-    TRIAGE_DAW_WORK: 1,
-    TRIAGE_FIXED: 2,
-    TRIAGE_ACCEPTED: 3,
-    TRIAGE_FALSE_DETECTION: 4,
-}
 
 
 # ---------------------------------------------------------------------------
@@ -162,11 +155,6 @@ def normalize_triage_comment(comment: str | None) -> str:
     if len(cleaned) > TRIAGE_COMMENT_MAX_LENGTH:
         return cleaned[:TRIAGE_COMMENT_MAX_LENGTH].rstrip()
     return cleaned
-
-
-def triage_sort_tier(status: str) -> int:
-    """Return deterministic Summary sort tier: Open -> DAW Work -> Handled."""
-    return _SUMMARY_TIER_RANK.get(status, 9)
 
 
 def matches_triage_filter(status: str, filter_key: str) -> bool:
@@ -498,13 +486,13 @@ def collect_summary_triage_items(
     summary: Mapping[str, Any],
     session: Any,
 ) -> list[SummaryTriageItem]:
-    """Return all Summary findings with resolved triage states, sorted Open -> DAW Work -> Handled."""
+    """Return all Summary findings with resolved triage states in stable Finding + File order."""
     items = _summary_group_items(summary, session)
     items.sort(key=lambda it: (
         {"problems": 0, "attention": 1, "information": 2}.get(it.category, 3),
-        triage_sort_tier(it.effective.status),
         it.title.lower(),
-        (it.track_filename or "").lower(),
+        protools_sort_key(it.track_filename or ""),
+        it.finding_id,
     ))
     return items
 

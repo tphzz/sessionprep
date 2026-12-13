@@ -246,16 +246,31 @@ def test_summary_triage_items_ordering_filtering_and_daw_punch_list() -> None:
         "item_refs": [],
         "standalone": True,
     })
+    before_order = [
+        (it.category, it.track_filename, it.finding_id)
+        for it in collect_summary_triage_items(summary, session)
+    ]
     set_detection_triage(session.detection_triage, "LeadVocal.wav", "clipping", status=TRIAGE_DAW_WORK, comment="De-clip chorus")
     set_detection_triage(session.detection_triage, "Bass.wav", "dc_offset", status=TRIAGE_ACCEPTED, comment="Analog synth")
 
     items = collect_summary_triage_items(summary, session)
+    after_order = [(it.category, it.track_filename, it.finding_id) for it in items]
+    # Toggling triage status must keep Summary row order completely stable (no jumping on click).
+    assert after_order == before_order
     trackable_items = [it for it in items if it.severity in ("problem", "attention")]
-    statuses = [it.effective.status for it in trackable_items]
-    assert statuses[0] == TRIAGE_OPEN
-    assert trackable_items[0].track_filename is None and trackable_items[0].finding_id == "format_consistency"
-    assert statuses[1] == TRIAGE_DAW_WORK
-    assert all(s in (TRIAGE_FIXED, TRIAGE_ACCEPTED) for s in statuses[2:])
+    assert [it.category for it in trackable_items] == ["problems", "problems", "attention", "attention"]
+    assert [(it.track_filename, it.finding_id) for it in trackable_items] == [
+        ("LeadVocal.wav", "clipping"),
+        (None, "format_consistency"),
+        ("Bass.wav", "dc_offset"),
+        ("LeadVocal.wav", "dc_offset"),
+    ]
+    assert [it.effective.status for it in trackable_items] == [
+        TRIAGE_DAW_WORK,
+        TRIAGE_OPEN,
+        TRIAGE_ACCEPTED,
+        TRIAGE_FIXED,
+    ]
 
     s_sum = compute_session_triage_summary(summary, session)
     assert s_sum.total_trackable == 4

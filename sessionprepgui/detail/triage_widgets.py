@@ -184,13 +184,8 @@ class SummaryTriageHeader(QFrame):
         self._filter_grid.setVerticalSpacing(4)
         self._show_lbl = QLabel("Show:", self)
         self._show_lbl.setStyleSheet("QLabel { color: #a0a0a0; font-weight: 600; background: transparent; border: none; }")
-        self._hint_lbl = QLabel("Sorted: Open \u2192 DAW Work \u2192 Handled", self)
-        self._hint_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        self._hint_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        self._hint_lbl.setStyleSheet("QLabel { color: #a0a0a0; font-size: 8.5pt; background: transparent; border: none; }")
         self.progress_label.setMinimumWidth(0)
         self.counts_label.setMinimumWidth(0)
-        self._hint_lbl.setMinimumWidth(0)
         self.setMinimumWidth(0)
 
         self.filter_buttons: dict[str, QPushButton] = {}
@@ -220,7 +215,6 @@ class SummaryTriageHeader(QFrame):
             return
         self._active_filter = filter_key
         self._update_button_styles()
-        self._hint_lbl.setVisible(not self._wrapped and filter_key != TRIAGE_FILTER_DAW_WORK)
 
     def _select_filter(self, filter_key: str) -> None:
         if filter_key == self._active_filter:
@@ -228,7 +222,6 @@ class SummaryTriageHeader(QFrame):
             return
         self._active_filter = filter_key
         self._update_button_styles()
-        self._hint_lbl.setVisible(not self._wrapped and filter_key != TRIAGE_FILTER_DAW_WORK)
         self.filterChanged.emit(filter_key)
 
     def _update_button_styles(self) -> None:
@@ -268,9 +261,7 @@ class SummaryTriageHeader(QFrame):
             self._filter_grid.addWidget(self._show_lbl, 0, 0)
             for idx, btn in enumerate(btns, start=1):
                 self._filter_grid.addWidget(btn, 0, idx)
-            self._filter_grid.addWidget(self._hint_lbl, 0, 5, Qt.AlignmentFlag.AlignRight)
             self._filter_grid.setColumnStretch(5, 1)
-            self._hint_lbl.setVisible(self._active_filter != TRIAGE_FILTER_DAW_WORK)
         else:
             self._filter_grid.addWidget(self._show_lbl, 0, 0)
             self._filter_grid.addWidget(btns[0], 0, 1)
@@ -278,7 +269,6 @@ class SummaryTriageHeader(QFrame):
             self._filter_grid.addWidget(btns[2], 1, 1)
             self._filter_grid.addWidget(btns[3], 1, 2)
             self._filter_grid.setColumnStretch(3, 1)
-            self._hint_lbl.setVisible(False)
 
     def minimumSizeHint(self) -> QSize:
         hint = super().minimumSizeHint()
