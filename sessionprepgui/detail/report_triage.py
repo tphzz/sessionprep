@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
+from pathlib import Path
 from urllib.parse import quote, unquote
 
 from sessionpreplib.triage import (
@@ -82,8 +84,59 @@ def triage_note_tooltip(effective: EffectiveTriage) -> str:
     return f'Edit note: "{snippet}"'
 
 
+_TRIAGE_BUTTON_ICON_NAMES: tuple[str, ...] = (
+    "triage-fixed-off",
+    "triage-fixed-on",
+    "triage-fixed-auto",
+    "triage-accepted-off",
+    "triage-accepted-on",
+    "triage-daw-off",
+    "triage-daw-on",
+    "triage-false-off",
+    "triage-false-on",
+    "triage-note-off",
+    "triage-note-on",
+)
+
+
+@lru_cache(maxsize=32)
 def _triage_icon_uri(icon_name: str) -> str:
     return icon_path(icon_name).as_uri()
+
+
+@lru_cache(maxsize=1)
+def _triage_uri_to_path_map() -> dict[str, Path]:
+    return {icon_path(name).as_uri(): icon_path(name) for name in _TRIAGE_BUTTON_ICON_NAMES}
+
+
+def resolve_triage_icon_path(uri: str) -> Path | None:
+    """Return the local SVG path for a triage button URI, or None if not a triage button."""
+    return _triage_uri_to_path_map().get(uri)
+
+
+def triage_button_specs(effective: EffectiveTriage) -> tuple[tuple[str, str, str, str], ...]:
+    """Return ``(status_key, icon_uri, alt, tooltip)`` for the 4 inline status toggle buttons."""
+    specs: list[tuple[str, str, str, str]] = []
+    for status_key, slug, label, _desc in _INLINE_STATUS_BUTTONS:
+        is_active = effective.status == status_key
+        if status_key == TRIAGE_FIXED and is_active and effective.is_auto_fixed:
+            icon_name = "triage-fixed-auto"
+            alt = "Fixed (auto)"
+        elif is_active:
+            icon_name = f"triage-{slug}-on"
+            alt = f"{label} (active)"
+        else:
+            icon_name = f"triage-{slug}-off"
+            alt = label
+        specs.append((status_key, _triage_icon_uri(icon_name), alt, triage_button_tooltip(status_key, effective)))
+    return tuple(specs)
+
+
+def triage_note_spec(effective: EffectiveTriage) -> tuple[str, str, str]:
+    """Return ``(icon_uri, alt, tooltip)`` for the inline Note button."""
+    note_icon = "triage-note-on" if effective.comment else "triage-note-off"
+    note_alt = "Edit note" if effective.comment else "Add note"
+    return _triage_icon_uri(note_icon), note_alt, triage_note_tooltip(effective)
 
 
 def triage_buttons_html(
@@ -95,34 +148,21 @@ def triage_buttons_html(
 ) -> str:
     """Render the inline 4-status + Note single-click SVG button strip."""
     cells: list[str] = []
-    for idx, (status_key, slug, label, _desc) in enumerate(_INLINE_STATUS_BUTTONS):
-        is_active = effective.status == status_key
-        if status_key == TRIAGE_FIXED and is_active and effective.is_auto_fixed:
-            icon_name = "triage-fixed-auto"
-            alt = "Fixed (auto)"
-        elif is_active:
-            icon_name = f"triage-{slug}-on"
-            alt = f"{label} (active)"
-        else:
-            icon_name = f"triage-{slug}-off"
-            alt = label
+    for idx, (status_key, icon_uri, alt, tip) in enumerate(triage_button_specs(effective)):
         href = f"report-triage-set:{encode_triage_set_target(track_filename, finding_id, status_key)}"
-        tip = triage_button_tooltip(status_key, effective)
         pad = ' style="padding-left:3px;"' if idx > 0 else ""
         cells.append(
             f'<td{pad} valign="middle"><a href="{esc(href)}" title="{esc(tip)}" style="text-decoration:none;">'
-            f'<img src="{esc(_triage_icon_uri(icon_name))}" width="{size}" height="{size}" alt="{esc(alt)}">'
+            f'<img src="{esc(icon_uri)}" width="{size}" height="{size}" alt="{esc(alt)}">'
             "</a></td>"
         )
 
-    note_icon = "triage-note-on" if effective.comment else "triage-note-off"
-    note_alt = "Edit note" if effective.comment else "Add note"
+    note_uri, note_alt, note_tip = triage_note_spec(effective)
     note_href = f"report-triage-note:{encode_triage_target(track_filename, finding_id)}"
-    note_tip = triage_note_tooltip(effective)
     cells.append(
         f'<td style="padding-left:9px;" valign="middle">'
         f'<a href="{esc(note_href)}" title="{esc(note_tip)}" style="text-decoration:none;">'
-        f'<img src="{esc(_triage_icon_uri(note_icon))}" width="{size}" height="{size}" alt="{esc(note_alt)}">'
+        f'<img src="{esc(note_uri)}" width="{size}" height="{size}" alt="{esc(note_alt)}">'
         "</a></td>"
     )
     return (

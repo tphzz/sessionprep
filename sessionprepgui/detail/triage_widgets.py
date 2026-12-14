@@ -717,11 +717,22 @@ class TriageController(QObject):
             auto_cleared=auto_cleared,
             preserve_auto=preserve_auto,
         )
-        if track_filename is not None and hasattr(self._table_ctrl, "update_track_row"):
+        if track_filename is not None and hasattr(self._table_ctrl, "update_track_analysis_cell"):
+            self._table_ctrl.update_track_analysis_cell(track_filename)
+        elif track_filename is not None and hasattr(self._table_ctrl, "update_track_row"):
             self._table_ctrl.update_track_row(track_filename)
         else:
             self._table_ctrl.refresh_analysis_column()
-        self._detail_ctrl.render_summary()
+        patched_summary = False
+        if comment is None and hasattr(self._detail_ctrl, "patch_summary_triage_in_place"):
+            eff = resolve_effective_triage(
+                session.detection_triage, track_filename, finding_id, auto_cleared=auto_cleared
+            )
+            patched_summary = bool(
+                self._detail_ctrl.patch_summary_triage_in_place(track_filename, finding_id, eff)
+            )
+        if not patched_summary:
+            self._detail_ctrl.render_summary()
         if self._state.current_track is not None and (
             track_filename is None or self._state.current_track.filename == track_filename
         ):

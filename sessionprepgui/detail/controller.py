@@ -20,7 +20,7 @@ from sessionpreplib.repair_verification import (
     original_report_track,
     separate_rumble_finding,
 )
-from sessionpreplib.triage import TRIAGE_FILTER_ALL, VALID_TRIAGE_FILTERS
+from sessionpreplib.triage import TRIAGE_FILTER_ALL, VALID_TRIAGE_FILTERS, EffectiveTriage
 
 from ..analysis.worker import AudioLoadWorker
 from ..helpers import fmt_time
@@ -237,6 +237,26 @@ class TrackDetailController(QObject):
             triage_filter=self._summary_triage_filter,
         )
         self.summary_rendered.emit()
+
+    def patch_summary_triage_in_place(
+        self,
+        track_filename: str | None,
+        finding_id: str,
+        effective: EffectiveTriage,
+    ) -> bool:
+        """Fast-path update for 1-click Summary triage toggles without rebuilding full HTML."""
+        if (
+            not self._state.summary
+            or not self._state.session
+            or self._summary_view.report_session is not self._state.session
+            or self._summary_view._summary_data is not self._state.summary
+            or self._summary_view._summary_triage_filter != self._summary_triage_filter
+        ):
+            return False
+        if not self._summary_view.patch_triage_row_in_place(track_filename, finding_id, effective):
+            return False
+        self.summary_rendered.emit()
+        return True
 
     def refresh_verified_summary(self) -> None:
         if self._state.session is not None:

@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QMenu,
     QToolButton,
+    QWidget,
 )
 
 from sessionpreplib.audio import NOISE_FLOOR_PEAK_DB
@@ -1174,6 +1175,61 @@ class TrackTableController(QObject):
         self.ensure_analysis_column_fits()
         group_utils.apply_row_group_color(self._track_table, self._state, row, track.group)
         self.populate_setup_table()
+
+    def update_track_analysis_cell(self, filename: str) -> None:
+        """Update only the Analysis column badge for *filename* in place without rebuilding widgets."""
+        session = self._state.session
+        if not session:
+            return
+        track = next((t for t in session.tracks if t.filename == filename), None)
+        row = self.find_table_row(filename) if track else -1
+        if not track or row < 0:
+            return
+        header = self._track_table.horizontalHeader()
+        existing = self._track_table.cellWidget(row, TrackCol.ANALYSIS)
+        existing_item = self._track_table.item(row, TrackCol.ANALYSIS)
+        w: QWidget | None
+        if isinstance(existing, AnalysisCellLabel) and isinstance(existing_item, _SortableItem):
+            triage_map = session.detection_triage
+            _plain, html, _color, sort_key = track_analysis_label(
+                track, session.detectors, triage_map, config=session.config
+            )
+            tooltip = track_analysis_tooltip(track, session.detectors, triage_map, config=session.config)
+            existing.setText(html)
+            existing.setToolTip(tooltip)
+            existing_item._sort_key = sort_key
+            if (
+                self._track_table.isSortingEnabled()
+                and header.sortIndicatorSection() == TrackCol.ANALYSIS
+            ):
+                self._track_table.sortItems(TrackCol.ANALYSIS, header.sortIndicatorOrder())
+                self.sync_analysis_selection_capsules()
+            w = existing
+        else:
+            pause_sort = (
+                self._track_table.isSortingEnabled()
+                and header.sortIndicatorSection() == TrackCol.ANALYSIS
+            )
+            if pause_sort:
+                self._track_table.setSortingEnabled(False)
+            try:
+                self.set_analysis_cell(row, track, session.detectors)
+                group_utils.apply_row_group_color(self._track_table, self._state, row, track.group)
+                w = self._track_table.cellWidget(row, TrackCol.ANALYSIS)
+            finally:
+                if pause_sort:
+                    self._track_table.setSortingEnabled(True)
+                    self.sync_analysis_selection_capsules()
+
+        if w is not None:
+            from .table_layout import TRACK_TABLE_EDITOR_HPAD
+
+            w.ensurePolished()
+            needed = w.sizeHint().width() + TRACK_TABLE_EDITOR_HPAD
+            if needed > header.sectionSize(TrackCol.ANALYSIS):
+                header.resizeSection(TrackCol.ANALYSIS, needed)
+                if hasattr(self._track_table, "fit_file_column"):
+                    self._track_table.fit_file_column()
 
     @Slot(object)
     def refresh_file_tab(self, track: Any) -> None:

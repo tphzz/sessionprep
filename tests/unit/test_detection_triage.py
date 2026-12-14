@@ -952,3 +952,174 @@ def test_toggle_triage_preserves_notes_and_ignores_invalid_inputs(qapp: QApplica
     header.close()
 
 
+def test_summary_in_place_triage_patch_cached_svgs_and_fast_controller_path(qapp: QApplication) -> None:
+    from PySide6.QtCore import QUrl
+    from PySide6.QtGui import QImage, QTextCursor, QTextDocument, QTextFormat
+
+    from sessionprepgui.detail.browser import ReportBrowser
+    from sessionprepgui.detail.report_triage import _triage_icon_uri
+    from sessionprepgui.icons import icon_path
+    from sessionprepgui.state import WorkspaceState
+
+    session, summary = _make_triage_session()
+    browser = ReportBrowser({})
+    browser.resize(960, 600)
+    browser.show()
+    browser.present_summary(summary, session=session, triage_filter=TRIAGE_FILTER_ALL)
+    qapp.processEvents()
+
+    # Cached high-DPI QImage returned from memory; non-triage SVGs pass through to Qt super().
+    uri = _triage_icon_uri("triage-accepted-on")
+    img1 = browser.loadResource(int(QTextDocument.ResourceType.ImageResource), QUrl(uri))
+    img2 = browser.loadResource(int(QTextDocument.ResourceType.ImageResource), QUrl(uri))
+    assert isinstance(img1, QImage) and img1 is img2 and not img1.isNull()
+    other_uri = icon_path("chevron-right").as_uri()
+    other_res = browser.loadResource(int(QTextDocument.ResourceType.ImageResource), QUrl(other_uri))
+    assert not isinstance(other_res, QImage)
+
+    # In-place Summary All patch swaps icon URI, alt text, and tooltip while preserving anchorHref.
+    set_detection_triage(session.detection_triage, "LeadVocal.wav", "clipping", status=TRIAGE_ACCEPTED)
+    eff_acc = resolve_effective_triage(session.detection_triage, "LeadVocal.wav", "clipping")
+    assert browser.patch_triage_row_in_place("LeadVocal.wav", "clipping", eff_acc) is True
+    acc_href = f"report-triage-set:{encode_triage_set_target('LeadVocal.wav', 'clipping', TRIAGE_ACCEPTED)}"
+    start, _end = browser._anchor_positions[acc_href]
+    cur = QTextCursor(browser.document())
+    cur.setPosition(start + 1)
+    assert cur.charFormat().anchorHref() == acc_href
+    assert cur.charFormat().toImageFormat().name().endswith("ui-triage-accepted-on.svg")
+    assert cur.charFormat().property(QTextFormat.Property.ImageAltText) == "Accepted (active)"
+    assert "Accepted (active)" in cur.charFormat().toolTip()
+
+    # Reopening Fixed (auto) updates Fixed icon + alt text in place.
+    set_detection_triage(
+        session.detection_triage, "LeadVocal.wav", "dc_offset", status=TRIAGE_OPEN, auto_cleared=True
+    )
+    eff_reopen = resolve_effective_triage(
+        session.detection_triage, "LeadVocal.wav", "dc_offset", auto_cleared=True
+    )
+    assert browser.patch_triage_row_in_place("LeadVocal.wav", "dc_offset", eff_reopen) is True
+    fix_href = f"report-triage-set:{encode_triage_set_target('LeadVocal.wav', 'dc_offset', TRIAGE_FIXED)}"
+    f_start, _f_end = browser._anchor_positions[fix_href]
+    cur.setPosition(f_start + 1)
+    assert cur.charFormat().toImageFormat().name().endswith("ui-triage-fixed-off.svg")
+    assert cur.charFormat().property(QTextFormat.Property.ImageAltText) == "Fixed"
+
+    # Handled filter: handled->handled patches in place; handled->Open refuses and falls back.
+    browser.present_summary(summary, session=session, triage_filter=TRIAGE_FILTER_HANDLED)
+    set_detection_triage(session.detection_triage, "LeadVocal.wav", "clipping", status=TRIAGE_FIXED)
+    eff_fix = resolve_effective_triage(session.detection_triage, "LeadVocal.wav", "clipping")
+    assert browser.patch_triage_row_in_place("LeadVocal.wav", "clipping", eff_fix) is True
+    set_detection_triage(session.detection_triage, "LeadVocal.wav", "clipping", status=TRIAGE_OPEN)
+    eff_open = resolve_effective_triage(session.detection_triage, "LeadVocal.wav", "clipping")
+    assert browser.patch_triage_row_in_place("LeadVocal.wav", "clipping", eff_open) is False
+
+    # Open & DAW Work filter refuse in-place patch when rows must be added/removed/recounted.
+    browser.present_summary(summary, session=session, triage_filter=TRIAGE_FILTER_OPEN)
+    assert browser.patch_triage_row_in_place("LeadVocal.wav", "clipping", eff_acc) is False
+    browser.present_summary(summary, session=session, triage_filter=TRIAGE_FILTER_DAW_WORK)
+    assert browser.patch_triage_row_in_place("LeadVocal.wav", "clipping", eff_acc) is False
+    browser.close()
+
+    header = SummaryTriageHeader()
+    state = WorkspaceState(config={})
+    state.session = session
+    state.summary = summary
+    state.current_track = None
+    calls: list[str] = []
+
+    class _FastShell:
+        def show_status(self, _msg: str) -> None:
+            pass
+
+        def dialog_parent(self) -> Any:
+            return header
+
+    class _FastTable:
+        def update_track_analysis_cell(self, fn: str) -> None:
+            calls.append(f"cell:{fn}")
+
+        def update_track_row(self, fn: str) -> None:
+            calls.append(f"row:{fn}")
+
+        def refresh_analysis_column(self) -> None:
+            calls.append("col")
+
+    class _FastDetail:
+        def patch_summary_triage_in_place(self, fn: str | None, fid: str, _eff: Any) -> bool:
+            calls.append(f"patch:{fn}:{fid}")
+            return True
+
+        def render_summary(self) -> None:
+            calls.append("render_summary")
+
+        def refresh_file_report(self, _track: Any) -> None:
+            calls.append("refresh_file")
+
+        def set_summary_triage_filter(self, _flt: str) -> None:
+            pass
+
+    ctrl = TriageController(
+        state=state,
+        shell=_FastShell(),  # type: ignore[arg-type]
+        summary_header=header,
+        table_ctrl=_FastTable(),  # type: ignore[arg-type]
+        detail_ctrl=_FastDetail(),  # type: ignore[arg-type]
+    )
+    ctrl.toggle_triage("LeadVocal.wav", "clipping", TRIAGE_DAW_WORK)
+    assert calls == ["cell:LeadVocal.wav", "patch:LeadVocal.wav:clipping"]
+    calls.clear()
+    ctrl.apply_triage("LeadVocal.wav", "clipping", status=TRIAGE_DAW_WORK, comment="Fix in PT")
+    assert calls == ["cell:LeadVocal.wav", "render_summary"]
+    header.close()
+
+
+def test_update_track_analysis_cell_in_place_sort_and_capsule_preservation(qapp: QApplication) -> None:
+    from sessionprepgui.mainwindow import SessionPrepWindow
+    from sessionprepgui.tracks.table_widgets import TrackCol
+
+    session, _summary = _make_triage_session()
+    session.tracks[0].group = "Vocals"
+    session.groups["Vocals"] = {"color": "Blue"}
+
+    win = SessionPrepWindow()
+    try:
+        win.resize(1200, 700)
+        win.show()
+        win.state.session = session
+        tbl_ctrl = win.track_table_controller
+        tbl_ctrl.rebuild_track_table_rows(session.tracks)
+        tbl_ctrl.populate_table(session)
+        tbl = tbl_ctrl._track_table
+        row0 = tbl_ctrl.find_table_row("LeadVocal.wav")
+        tbl.selectRow(row0)
+        qapp.processEvents()
+
+        orig_lbl = tbl.cellWidget(row0, TrackCol.ANALYSIS)
+        assert isinstance(orig_lbl, AnalysisCellLabel) and orig_lbl.selected_capsule is True
+
+        # In-place update preserves the exact widget instance, capsule, and group tint.
+        set_detection_triage(session.detection_triage, "LeadVocal.wav", "clipping", status=TRIAGE_ACCEPTED)
+        tbl_ctrl.update_track_analysis_cell("LeadVocal.wav")
+        assert tbl.cellWidget(tbl_ctrl.find_table_row("LeadVocal.wav"), TrackCol.ANALYSIS) is orig_lbl
+        assert orig_lbl.selected_capsule is True and "2/2" in orig_lbl.text()
+
+        # Sorted by Analysis column: in-place update re-sorts and preserves capsule on selected row.
+        tbl.sortItems(TrackCol.ANALYSIS, Qt.SortOrder.AscendingOrder)
+        set_detection_triage(session.detection_triage, "LeadVocal.wav", "clipping", status=TRIAGE_OPEN)
+        tbl_ctrl.update_track_analysis_cell("LeadVocal.wav")
+        moved_row = tbl_ctrl.find_table_row("LeadVocal.wav")
+        moved_lbl = tbl.cellWidget(moved_row, TrackCol.ANALYSIS)
+        assert isinstance(moved_lbl, AnalysisCellLabel) and moved_lbl.selected_capsule is True
+
+        # Fallback path when cellWidget is absent still re-sorts, restores capsule, and fits column.
+        tbl.removeCellWidget(moved_row, TrackCol.ANALYSIS)
+        set_detection_triage(session.detection_triage, "LeadVocal.wav", "clipping", status=TRIAGE_DAW_WORK)
+        tbl_ctrl.update_track_analysis_cell("LeadVocal.wav")
+        rebuilt_row = tbl_ctrl.find_table_row("LeadVocal.wav")
+        rebuilt_lbl = tbl.cellWidget(rebuilt_row, TrackCol.ANALYSIS)
+        assert isinstance(rebuilt_lbl, AnalysisCellLabel) and rebuilt_lbl.selected_capsule is True
+        assert "DAW" in rebuilt_lbl.text()
+    finally:
+        win.close()
+
+

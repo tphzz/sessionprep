@@ -2,17 +2,22 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 from math import ceil
 from urllib.parse import quote, unquote
 
-from PySide6.QtCore import QEvent, QPoint, QRect, Qt, QUrl, Signal
-from PySide6.QtGui import QTextCharFormat, QTextCursor, QTextDocument, QTextFormat
+from PySide6.QtCore import QEvent, QPoint, QRect, QRectF, Qt, QUrl, Signal
+from PySide6.QtGui import QImage, QPainter, QTextCharFormat, QTextCursor, QTextDocument, QTextFormat, QTextImageFormat
+from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import QApplication, QToolTip
 
 from sessionpreplib.triage import (
     TRIAGE_FILTER_ALL,
+    TRIAGE_FILTER_DAW_WORK,
     VALID_TRIAGE_STATUSES,
+    EffectiveTriage,
     collect_summary_triage_items,
+    matches_triage_filter,
 )
 
 from ..controls import FormActionButton
@@ -21,7 +26,40 @@ from ..theme import COLORS, REPORT_INSET
 from ..tracks.table_widgets import _HelpBrowser
 from .report import prepare_track_report, render_prepared_track_report, render_summary_html, select_report_source
 from .report_style import REPORT_CONTENT_SCALE, configure_report_browser, wrap_report_html
-from .report_triage import decode_triage_set_target, decode_triage_target
+from .report_triage import (
+    decode_triage_set_target,
+    decode_triage_target,
+    encode_triage_set_target,
+    encode_triage_target,
+    resolve_triage_icon_path,
+    triage_button_specs,
+    triage_note_spec,
+)
+
+@lru_cache(maxsize=64)
+def _render_cached_triage_qimage(uri: str, dpr_key: int) -> QImage | None:
+    svg_path = resolve_triage_icon_path(uri)
+    if svg_path is None:
+        return None
+    scale = dpr_key / 100.0
+    px = max(24, round(24 * scale))
+    renderer = QSvgRenderer(str(svg_path))
+    if not renderer.isValid():
+        return None
+    img = QImage(px, px, QImage.Format.Format_ARGB32_Premultiplied)
+    img.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(img)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    renderer.render(painter, QRectF(0.0, 0.0, float(px), float(px)))
+    painter.end()
+    img.setDevicePixelRatio(scale)
+    return img
+
+
+def _cached_triage_qimage(uri: str, dpr: float) -> QImage | None:
+    if resolve_triage_icon_path(uri) is None:
+        return None
+    return _render_cached_triage_qimage(uri, max(100, round(dpr * 100)))
 
 # File report layouts by viewport width: wide, compact below 850 px, narrow
 # (stacked findings) below 460 px. Narrow is left again only at 476 px, so a
@@ -286,6 +324,72 @@ class ReportBrowser(_HelpBrowser):
                 narrow=self._layout == "narrow",
             ))
 
+    def loadResource(self, resource_type, name):
+        if resource_type == int(QTextDocument.ResourceType.ImageResource):
+            uri = name.toString() if isinstance(name, QUrl) else str(name)
+            img = _cached_triage_qimage(uri, max(1.0, float(self.devicePixelRatioF())))
+            if img is not None:
+                return img
+        return super().loadResource(resource_type, name)
+
+    def patch_triage_row_in_place(
+        self,
+        track_filename: str | None,
+        finding_id: str,
+        effective: EffectiveTriage,
+    ) -> bool:
+        """Swap the 4+1 triage button icons/tooltips on one Summary row without full setHtml()."""
+        if (
+            self._mode != "summary"
+            or self._summary_triage_filter == TRIAGE_FILTER_DAW_WORK
+            or not matches_triage_filter(effective.status, self._summary_triage_filter)
+        ):
+            return False
+        updates: list[tuple[str, int, int, str, str, str]] = []
+        for status_key, icon_uri, alt, tip in triage_button_specs(effective):
+            href = f"report-triage-set:{encode_triage_set_target(track_filename, finding_id, status_key)}"
+            span = self._anchor_positions.get(href)
+            if span is None or span[1] - span[0] != 1:
+                return False
+            updates.append((href, span[0], span[1], icon_uri, alt, tip))
+        note_href = f"report-triage-note:{encode_triage_target(track_filename, finding_id)}"
+        note_span = self._anchor_positions.get(note_href)
+        if note_span is None or note_span[1] - note_span[0] != 1:
+            return False
+        note_uri, note_alt, note_tip = triage_note_spec(effective)
+        updates.append((note_href, note_span[0], note_span[1], note_uri, note_alt, note_tip))
+
+        doc = self.document()
+        char_count = doc.characterCount()
+        formats: list[tuple[int, int, QTextImageFormat]] = []
+        probe = QTextCursor(doc)
+        for _href, start, end, icon_uri, alt, tip in updates:
+            if end >= char_count:
+                return False
+            probe.setPosition(start)
+            probe.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
+            fmt = probe.charFormat().toImageFormat()
+            if not fmt.isImageFormat():
+                return False
+            fmt.setName(icon_uri)
+            fmt.setProperty(QTextFormat.Property.ImageAltText, alt)
+            fmt.setToolTip(tip)
+            formats.append((start, end, fmt))
+
+        cursor = QTextCursor(doc)
+        cursor.beginEditBlock()
+        try:
+            for start, end, fmt in formats:
+                cursor.setPosition(start)
+                cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
+                cursor.setCharFormat(fmt)
+        finally:
+            cursor.endEditBlock()
+        if self._hovered_triage_href in {u[0] for u in updates}:
+            self._hovered_triage_href = ""
+            QToolTip.hideText()
+        return True
+
     def _set_document(self, html):
         self._anchor_positions.clear()
         self._pressed_triage_href = None
@@ -416,11 +520,14 @@ class ReportBrowser(_HelpBrowser):
     def restore_reading_anchor(self, anchor):
         if anchor is None or anchor.generation != self._generation or self._prepared is None:
             return
+        bar = self.verticalScrollBar()
+        if anchor.scroll == 0:
+            bar.setValue(0)
+            return
         cursor = self._reading_cursor(anchor.detector_id) if anchor.detector_id is not None else None
         if cursor is None:
             cursor = QTextCursor(self.document())
             cursor.setPosition(min(anchor.position, self.document().characterCount() - 1))
-        bar = self.verticalScrollBar()
         bar.setValue(anchor.scroll)
         bar.setValue(bar.value() + self.cursorRect(cursor).top() - anchor.top)
 
