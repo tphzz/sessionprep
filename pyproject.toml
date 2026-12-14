@@ -30,7 +30,7 @@ include-package-data = true
 include = ["sessionpreplib*", "sessionprepgui*"]
 
 [tool.setuptools.package-data]
-sessionpreplib = ["py.typed"]
+sessionpreplib = ["py.typed", "res/**/*"]
 sessionprepgui = ["res/*"]
 
 [tool.pytest.ini_options]
