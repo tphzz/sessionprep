@@ -1,0 +1,425 @@
+"""Focused unit & GUI tests for unified DAW save / destination path behavior."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+import zipfile
+
+import numpy as np
+import pytest
+import soundfile as sf
+
+pytest.importorskip("PySide6")
+from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
+
+from sessionpreplib.daw_processors.dawproject import DawProjectDawProcessor
+from sessionpreplib.daw_processors.protools import ProToolsDawProcessor
+from sessionpreplib.daw_processors.reaper import ReaperDawProcessor
+from sessionpreplib.models import SessionContext, TrackContext, TransferEntry
+from sessionprepgui.daw.controller import DawTransferController
+from sessionprepgui.settings import build_defaults
+from sessionprepgui.state import WorkspaceState
+from tests.unit.qt_helpers import dispose_window
+from tests.unit.test_protools_ptx_integration import _build_clean_template_ptxt
+from tests.unit.test_protools_ptx_orchestration import _build_nested_folder_ptx
+
+
+@pytest.fixture(scope="module")
+def qapp():
+    return QApplication.instance() or QApplication([])
+
+
+class _FakeShell:
+    def __init__(self, *, batch_mode: bool = False) -> None:
+        self.batch_mode = batch_mode
+        self.statuses: list[str] = []
+
+    def register_phase_progress_layout(self, _phase: int, _layout: Any) -> None:
+        pass
+
+    def is_batch_mode(self) -> bool:
+        return self.batch_mode
+
+    def is_closing_after_daw(self) -> bool:
+        return False
+
+    def resume_close_after_daw(self) -> None:
+        pass
+
+    def dialog_parent(self) -> Any:
+        return None
+
+    def progress_start(self, _msg: str) -> None:
+        pass
+
+    def progress_message(self, _msg: str) -> None:
+        pass
+
+    def progress_value(self, _cur: int, _tot: int) -> None:
+        pass
+
+    def progress_finish(self, _msg: str) -> None:
+        pass
+
+    def progress_fail(self, _msg: str) -> None:
+        pass
+
+    def show_status(self, msg: str) -> None:
+        self.statuses.append(msg)
+
+
+def _make_valid_dawproject_template(path: Path) -> Path:
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr(
+            "project.xml",
+            '<?xml version="1.0" encoding="UTF-8"?><Project version="1.0"><Structure>'
+            '<Track id="t_m" name="Master" contentType="audio" loaded="true">'
+            '<Channel id="c_m" role="master" audioChannels="2"/></Track>'
+            '<Track id="f_drm" name="Drums" contentType="tracks" loaded="true"/>'
+            "</Structure></Project>",
+        )
+    return path
+
+
+def _make_controller(
+    tmp_path: Path,
+    *,
+    default_project_dir: str = "",
+    protools_dir: str = "",
+    reaper_dir: str = "",
+    dawproject_dir: str = "",
+    batch_mode: bool = False,
+) -> tuple[DawTransferController, WorkspaceState, _FakeShell]:
+    ptxt = tmp_path / "MixTpl.ptxt"
+    if not ptxt.exists():
+        ptxt.write_bytes(_build_nested_folder_ptx(folder_has_input=True))
+    dp_tpl = _make_valid_dawproject_template(tmp_path / "MixTpl.dawproject")
+
+    cfg = build_defaults()
+    cfg["app"]["default_project_dir"] = default_project_dir
+    preset = cfg["config_presets"]["Default"]
+    preset["daw_processors"]["protools"].update({
+        "protools_transfer_backend": "offline_ptx",
+        "protools_project_dir": protools_dir,
+        "protools_templates": [{"group": "bnz", "name": "MixTpl", "ptxt_path": str(ptxt)}],
+    })
+    preset["daw_processors"]["dawproject"].update({
+        "dawproject_project_dir": dawproject_dir,
+        "dawproject_templates": [{"name": "DP", "template_path": str(dp_tpl)}],
+    })
+    preset["daw_processors"]["reaper"].update({
+        "reaper_project_dir": reaper_dir,
+        "reaper_enable_blank_project": True,
+    })
+
+    src_dir = tmp_path / "source_stems"
+    src_dir.mkdir(exist_ok=True)
+    shell = _FakeShell(batch_mode=batch_mode)
+    state = WorkspaceState(None, config=cfg)
+    state.source_dir = str(src_dir)
+    ctrl = DawTransferController(
+        state,
+        shell,
+        on_capture_session_state=lambda: {},
+        on_enqueue_batch_item=lambda _i: False,
+        on_is_prepare_running=lambda: False,
+    )
+    return ctrl, state, shell
+
+
+def _cleanup(ctrl: DawTransferController) -> None:
+    ctrl.dispose()
+    dispose_window(ctrl.page)
+    QApplication.processEvents()
+
+
+def test_configured_project_dir_saves_directly_without_dialog_for_all_daws(
+    qapp, tmp_path: Path, monkeypatch
+):
+    pt_dir = tmp_path / "pt_projects"
+    rp_dir = tmp_path / "rp_projects"
+    dp_dir = tmp_path / "dp_projects"
+    for d in (pt_dir, rp_dir, dp_dir):
+        d.mkdir()
+
+    ctrl, state, _shell = _make_controller(
+        tmp_path, protools_dir=str(pt_dir), reaper_dir=str(rp_dir), dawproject_dir=str(dp_dir),
+    )
+    try:
+        monkeypatch.setattr(
+            QFileDialog, "getExistingDirectory",
+            lambda *a, **k: (_ for _ in ()).throw(AssertionError("No folder dialog expected")),
+        )
+        monkeypatch.setattr(
+            QFileDialog, "getSaveFileName",
+            lambda *a, **k: (_ for _ in ()).throw(AssertionError("No file dialog expected")),
+        )
+        snap = SessionContext(tracks=[], config={"_source_dir": state.source_dir}, project_name="Song One")
+
+        pt = next(p for p in state.daw_processors if isinstance(p, ProToolsDawProcessor))
+        rp = next(p for p in state.daw_processors if isinstance(p, ReaperDawProcessor))
+        dp = next(p for p in state.daw_processors if isinstance(p, DawProjectDawProcessor))
+
+        assert ctrl.resolve_output_path(pt, snap, batch_mode=False) == str(pt_dir / "Song One" / "Song One.ptx")
+        assert ctrl.resolve_output_path(rp, snap, batch_mode=False) == str(rp_dir / "Song One" / "Song One.rpp")
+        assert ctrl.resolve_output_path(dp, snap, batch_mode=False) == str(dp_dir / "Song One.dawproject")
+        assert dp.default_output_path(snap) == str(dp_dir / "Song One.dawproject")
+    finally:
+        _cleanup(ctrl)
+
+
+def test_configured_project_dir_guards_against_silent_overwrites(
+    qapp, tmp_path: Path, monkeypatch
+):
+    pt_dir, rp_dir, dp_dir = tmp_path / "pt", tmp_path / "rp", tmp_path / "dp"
+    (pt_dir / "Song One").mkdir(parents=True)
+    (rp_dir / "Song One").mkdir(parents=True)
+    (rp_dir / "Song One" / "Song One.rpp").write_text("<REAPER_PROJECT\n>", encoding="utf-8")
+    dp_dir.mkdir(parents=True)
+    (dp_dir / "Song One.dawproject").write_bytes(b"existing")
+
+    ctrl, state, _shell = _make_controller(
+        tmp_path, protools_dir=str(pt_dir), reaper_dir=str(rp_dir), dawproject_dir=str(dp_dir),
+    )
+    try:
+        warnings: list[str] = []
+        questions: list[str] = []
+        monkeypatch.setattr(QMessageBox, "warning", lambda _p, title, _msg: warnings.append(title))
+
+        snap = SessionContext(tracks=[], config={}, project_name="Song One")
+        pt = next(p for p in state.daw_processors if isinstance(p, ProToolsDawProcessor))
+        rp = next(p for p in state.daw_processors if isinstance(p, ReaperDawProcessor))
+        dp = next(p for p in state.daw_processors if isinstance(p, DawProjectDawProcessor))
+
+        assert ctrl.resolve_output_path(pt, snap, batch_mode=False) is None
+        assert warnings == ["Project Already Exists"]
+
+        monkeypatch.setattr(
+            QMessageBox, "question",
+            lambda _p, title, *_a: (questions.append(title) or QMessageBox.StandardButton.No),
+        )
+        assert ctrl.resolve_output_path(rp, snap, batch_mode=False) is None
+        assert ctrl.resolve_output_path(dp, snap, batch_mode=False) is None
+        assert questions == ["Overwrite Existing Project?", "Overwrite Existing File?"]
+
+        monkeypatch.setattr(QMessageBox, "question", lambda *_a: QMessageBox.StandardButton.Yes)
+        assert ctrl.resolve_output_path(rp, snap, batch_mode=False) == str(rp_dir / "Song One" / "Song One.rpp")
+        assert ctrl.resolve_output_path(dp, snap, batch_mode=False) == str(dp_dir / "Song One.dawproject")
+    finally:
+        _cleanup(ctrl)
+
+
+def test_empty_project_dir_prompts_with_matching_dialog_and_global_start_dir(
+    qapp, tmp_path: Path, monkeypatch
+):
+    global_default = tmp_path / "global_mixes"
+    chosen_parent = tmp_path / "client_drive"
+    global_default.mkdir()
+    chosen_parent.mkdir()
+
+    ctrl, state, _shell = _make_controller(
+        tmp_path, default_project_dir=str(global_default),
+        protools_dir="", reaper_dir="", dawproject_dir="",
+    )
+    try:
+        folder_calls: list[tuple[str, str]] = []
+        file_calls: list[tuple[str, str, str]] = []
+
+        def fake_folder(_parent, title, start_dir):
+            folder_calls.append((title, start_dir))
+            return str(chosen_parent)
+
+        def fake_save(_parent, title, initial_path, filt):
+            file_calls.append((title, initial_path, filt))
+            return str(chosen_parent / "CustomName.dawproject"), filt
+
+        monkeypatch.setattr(QFileDialog, "getExistingDirectory", fake_folder)
+        monkeypatch.setattr(QFileDialog, "getSaveFileName", fake_save)
+
+        snap = SessionContext(tracks=[], config={"_source_dir": state.source_dir}, project_name="Client Mix")
+        pt = next(p for p in state.daw_processors if isinstance(p, ProToolsDawProcessor))
+        rp = next(p for p in state.daw_processors if isinstance(p, ReaperDawProcessor))
+        dp = next(p for p in state.daw_processors if isinstance(p, DawProjectDawProcessor))
+
+        assert pt.check_connectivity()[0] is True
+        assert ctrl._validate_transfer_target(pt, "Client Mix") is True
+        assert ctrl._validate_transfer_target(rp, "Client Mix") is True
+        assert ctrl._validate_transfer_target(dp, "Client Mix") is True
+
+        assert ctrl.resolve_output_path(pt, snap, batch_mode=False) == str(
+            chosen_parent / "Client Mix" / "Client Mix.ptx"
+        )
+        assert ctrl.resolve_output_path(rp, snap, batch_mode=False) == str(
+            chosen_parent / "Client Mix" / "Client Mix.rpp"
+        )
+        assert ctrl.resolve_output_path(dp, snap, batch_mode=False) == str(
+            chosen_parent / "CustomName.dawproject"
+        )
+
+        assert len(folder_calls) == 2
+        assert all(start == str(global_default) for _t, start in folder_calls)
+        assert "Pro Tools" in folder_calls[0][0] and "Client Mix" in folder_calls[0][0]
+        assert "REAPER" in folder_calls[1][0] and "Client Mix" in folder_calls[1][0]
+        assert file_calls == [(
+            "Save DAWproject",
+            str(global_default / "Client Mix.dawproject"),
+            "DAWproject (*.dawproject);;All Files (*)",
+        )]
+
+        # Cancellation returns None cleanly across all 3 DAWs
+        monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *_a: "")
+        monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_a: ("", ""))
+        assert ctrl.resolve_output_path(pt, snap, batch_mode=False) is None
+        assert ctrl.resolve_output_path(rp, snap, batch_mode=False) is None
+        assert ctrl.resolve_output_path(dp, snap, batch_mode=False) is None
+    finally:
+        _cleanup(ctrl)
+
+
+def test_empty_project_dir_falls_back_to_source_dir_and_nonexistent_dir_still_errors(
+    qapp, tmp_path: Path, monkeypatch
+):
+    missing = tmp_path / "does_not_exist"
+    ctrl, state, _shell = _make_controller(
+        tmp_path, default_project_dir="", protools_dir="", reaper_dir=str(missing), dawproject_dir="",
+    )
+    try:
+        seen_starts: list[str] = []
+        monkeypatch.setattr(
+            QFileDialog, "getExistingDirectory",
+            lambda _p, _t, start: (seen_starts.append(start) or ""),
+        )
+        snap = SessionContext(tracks=[], config={}, project_name="FallbackMix")
+        pt = next(p for p in state.daw_processors if isinstance(p, ProToolsDawProcessor))
+        ctrl.resolve_output_path(pt, snap, batch_mode=False)
+        assert seen_starts == [state.source_dir]
+
+        criticals: list[str] = []
+        monkeypatch.setattr(QMessageBox, "critical", lambda _p, title, _m: criticals.append(title))
+        rp = next(p for p in state.daw_processors if isinstance(p, ReaperDawProcessor))
+        assert ctrl._validate_transfer_target(rp, "FallbackMix") is False
+        assert criticals == ["Project Directory Not Found"]
+    finally:
+        _cleanup(ctrl)
+
+
+def test_protools_offline_transfer_uses_explicit_output_path_when_project_dir_empty(tmp_path: Path):
+    ptxt = tmp_path / "MixTpl.ptxt"
+    ptxt.write_bytes(_build_clean_template_ptxt())
+    chosen_parent = tmp_path / "free_placement_parent"
+    chosen_parent.mkdir()
+
+    wav = tmp_path / "Kick.wav"
+    sf.write(wav, np.zeros((4800, 1), dtype=np.float32), 48000, subtype="PCM_24")
+
+    proc = ProToolsDawProcessor(
+        instance_index=0, instance_group="", instance_name="MixTpl", instance_ptxt_path=str(ptxt),
+    )
+    proc.configure({
+        "protools_transfer_backend": "offline_ptx",
+        "protools_project_dir": "",
+        "protools_stage_bus_faders": False,
+    })
+    assert proc.check_connectivity()[0] is True
+
+    tc = TrackContext("Kick.wav", str(wav), None, 48000, 1, 4800, "24", "PCM_24", 0.1)
+    session = SessionContext(
+        tracks=[tc],
+        output_tracks=[tc],
+        config={},
+        project_name="FreePlaceMix",
+        transfer_manifest=[TransferEntry("Kick.wav", "Kick.wav", "Kick")],
+    )
+    proc.fetch(session, ignore_cache=True)
+    kik_folder = next(f for f in session.daw_state[proc.id]["folders"] if f["name"] == "KIK")
+    session.daw_state[proc.id]["assignments"] = {"Kick.wav": kik_folder["id"]}
+
+    # Passing either the .ptx target path (Batch/GUI format) or parent dir works cleanly
+    ptx_target = chosen_parent / "FreePlaceMix" / "FreePlaceMix.ptx"
+    assert proc._resolve_target_project_dir("Song/Song.ptx") == str(Path.cwd())
+    results = proc.transfer(session, str(ptx_target))
+    assert results and all(r.success for r in results), [r.error for r in results if not r.success]
+    assert ptx_target.is_file()
+    assert (chosen_parent / "FreePlaceMix" / "Audio Files").is_dir()
+
+
+def test_batch_mode_validation_and_create_tooltip_destination_preview(
+    qapp, tmp_path: Path, monkeypatch
+):
+    rp_dir = tmp_path / "reaper_root"
+    rp_dir.mkdir()
+    ctrl, state, shell = _make_controller(
+        tmp_path, protools_dir="", reaper_dir=str(rp_dir), dawproject_dir="", batch_mode=True,
+    )
+    try:
+        criticals: list[str] = []
+        monkeypatch.setattr(QMessageBox, "critical", lambda _p, title, _m: criticals.append(title))
+        pt = next(p for p in state.daw_processors if isinstance(p, ProToolsDawProcessor))
+        rp = next(p for p in state.daw_processors if isinstance(p, ReaperDawProcessor))
+        dp = next(p for p in state.daw_processors if isinstance(p, DawProjectDawProcessor))
+
+        # Batch mode requires configured Pro Tools project_dir, while REAPER & DAWproject resolve non-interactively
+        assert ctrl._validate_transfer_target(pt, "SongA") is False
+        assert criticals == ["Project Directory Not Set"]
+        assert ctrl._validate_transfer_target(rp, "SongA") is True
+        assert ctrl._validate_transfer_target(dp, "SongA") is True
+
+        snap = SessionContext(
+            tracks=[],
+            config={"_source_dir": state.source_dir, "_output_folder": "sp_02_prepared"},
+            project_name="SongA",
+        )
+        assert ctrl.resolve_output_path(rp, snap, batch_mode=True) == str(rp_dir / "SongA" / "SongA.rpp")
+        assert ctrl.resolve_output_path(dp, snap, batch_mode=True) == str(
+            Path(state.source_dir) / "sp_02_prepared" / "SongA.dawproject"
+        )
+
+        # Interactive tooltip updates cleanly for configured vs empty project_dir and project name edits
+        shell.batch_mode = False
+        ctrl.page.project_name_edit.setText("AlbumTrack01")
+        state.active_daw_processor = rp
+        ctrl.update_lifecycle_buttons()
+        assert str(rp_dir / "AlbumTrack01" / "AlbumTrack01.rpp") in ctrl.page.transfer_action.toolTip()
+
+        state.active_daw_processor = pt
+        ctrl.update_lifecycle_buttons()
+        tip = ctrl.page.transfer_action.toolTip()
+        assert "Prompts for parent folder" in tip and "AlbumTrack01" in tip
+    finally:
+        _cleanup(ctrl)
+
+
+def test_dawproject_transfer_refuses_to_overwrite_its_own_template(tmp_path: Path):
+    tpl = _make_valid_dawproject_template(tmp_path / "MyTemplate.dawproject")
+    proc = DawProjectDawProcessor(instance_index=0, template_name="MyTemplate", template_path=str(tpl))
+    proc.configure({"dawproject_project_dir": str(tmp_path)})
+    session = SessionContext(
+        tracks=[],
+        config={},
+        project_name="MyTemplate",
+        daw_state={proc.id: {"folders": [{"id": "f_drm", "name": "Drums"}], "assignments": {"k": "f_drm"}}},
+    )
+    results = proc.transfer(session, str(tpl))
+    assert len(results) == 1 and not results[0].success
+    assert "preserve the DAWproject template" in (results[0].error or "")
+    assert proc.output_path_in_dir(str(tmp_path), SessionContext(tracks=[], config={}, project_name="   ")) == str(
+        tmp_path / "dawproject.dawproject"
+    )
+
+
+def test_protools_batch_output_path_avoids_existing_parent_collision(qapp, tmp_path: Path):
+    pt_dir = tmp_path / "pt_batch_root"
+    pt_dir.mkdir()
+    ctrl, state, _shell = _make_controller(tmp_path, protools_dir=str(pt_dir), batch_mode=True)
+    try:
+        pt = next(p for p in state.daw_processors if isinstance(p, ProToolsDawProcessor))
+        snap = SessionContext(tracks=[], config={}, project_name="BatchSong")
+        out_path = ctrl.resolve_output_path(pt, snap, batch_mode=True)
+        expected = pt_dir / "BatchSong" / "BatchSong.ptx"
+        assert out_path == str(expected)
+        # BatchManager._process_next checks os.path.lexists(item.output_path); must be False before transfer
+        assert not expected.exists()
+        assert Path(out_path).parent == pt_dir / "BatchSong"
+    finally:
+        _cleanup(ctrl)

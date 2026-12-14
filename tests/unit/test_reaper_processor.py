@@ -360,3 +360,75 @@ def test_reaper_strip_silence_skip_empty_keep_whole_and_missing_vst3_donor_safet
     assert not any(r.command.command_type == "set_slot_a_trim" for r in res3)
     fdb, _ = track_volpan(kik_trk)
     assert fdb <= 0.0  # fader_only attenuation only; never a positive compensating boost without trim
+
+
+def test_reaper_empty_isbus0_entry_bus_folders_are_fetched_promoted_and_pruned(tmp_path: Path) -> None:
+    empty_folder_tpl = """<REAPER_PROJECT 0.1 "7.15" 0
+  SAMPLERATE 48000 0 0
+  <TRACK {E-KIK}
+    NAME "KIK"
+    VOLPAN 1 0 -1 -1 1
+    ISBUS 0 0
+    TRACKID {E-KIK}
+    MAINSEND 0 0
+  >
+  <TRACK {V-KIK}
+    NAME "KIK-VCA"
+    VOLPAN 1 0 -1 -1 1
+    ISBUS 0 0
+    GROUP_FLAGS 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 8
+    TRACKID {V-KIK}
+    MAINSEND 1 0
+  >
+  <TRACK {E-VOX}
+    NAME "VOX"
+    VOLPAN 1 0 -1 -1 1
+    ISBUS 0 0
+    TRACKID {E-VOX}
+    MAINSEND 0 0
+  >
+  <TRACK {B-CKIK}
+    NAME "cKIK"
+    VOLPAN 1 0 -1 -1 1
+    ISBUS 0 0
+    AUXRECV 0 0 1 0 0 0 0 0 0 -1:U 0 -1 ''
+    TRACKID {B-CKIK}
+    MAINSEND 1 0
+  >
+  <TRACK {B-CVOX}
+    NAME "cVOX"
+    VOLPAN 1 0 -1 -1 1
+    ISBUS 0 0
+    AUXRECV 2 0 1 0 0 0 0 0 0 -1:U 0 -1 ''
+    TRACKID {B-CVOX}
+    MAINSEND 1 0
+  >
+>
+"""
+    tpl = tmp_path / "empty_folders.rpp"
+    tpl.write_text(empty_folder_tpl, encoding="utf-8")
+    session = _make_session(tmp_path, with_silence=False)
+    proc = ReaperDawProcessor(instance_id="reaper_0", template_name="EmptyFolders", template_path=str(tpl))
+
+    audit = proc.audit_template(session)
+    assert audit.is_valid is True and audit.folder_count == 2
+
+    proc.fetch(session)
+    folders = session.daw_state[proc.id]["folders"]
+    assert [f["name"] for f in folders] == ["KIK", "VOX"]
+
+    kik_fid = next(f["id"] for f in folders if f["name"] == "KIK")
+    session.daw_state[proc.id]["assignments"] = {"Kick_In.wav": kik_fid}
+    out_rpp = tmp_path / "out" / "EmptyFoldersOut.rpp"
+    res = proc.transfer(session, str(out_rpp))
+    assert any(r.command.command_type == "save_project" and r.success for r in res)
+
+    out_tracks = parse_rpp(out_rpp.read_text(encoding="utf-8")).find_chunks("TRACK")
+    out_names = [track_name(t) for t in out_tracks]
+    assert "KIK" in out_names and "Kick_In" in out_names and "cKIK" in out_names
+    assert "VOX" not in out_names and "cVOX" not in out_names
+    tree = extract_folder_tree(out_tracks)
+    kik_node = next(nd for nd in tree if track_name(nd.chunk) == "KIK")
+    assert [track_name(c.chunk) for c in kik_node.children] == ["Kick_In"]
+    ckik = out_tracks[out_names.index("cKIK")]
+    assert int(ckik.find_lines("AUXRECV")[0].tokens[1]) == out_names.index("KIK")

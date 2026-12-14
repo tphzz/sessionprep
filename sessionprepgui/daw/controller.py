@@ -878,6 +878,7 @@ class DawTransferController(QObject):
             and self._dawproject_ready is not False
         )
         p.transfer_action.setText("Enqueue >>" if self._shell.is_batch_mode() else "Create")
+        self._update_create_action_tooltip()
         p.reset_manifest_action.setEnabled(
             bool(self._state.session and self._state.session.transfer_manifest)
         )
@@ -1083,6 +1084,74 @@ class DawTransferController(QObject):
             edit.blockSignals(False)
         if self._state.session:
             self._state.session.project_name = sanitized
+        self._update_create_action_tooltip()
+
+    def _prompt_start_dir(self) -> str:
+        app_default = str(
+            self._state.config.get("app", {}).get("default_project_dir", "") or ""
+        ).strip()
+        if app_default and os.path.isdir(app_default):
+            return app_default
+        source_dir = (self._state.source_dir or "").strip()
+        if source_dir and os.path.isdir(source_dir):
+            return source_dir
+        return ""
+
+    @staticmethod
+    def _resolve_in_dir(processor: Any, parent_dir: str, snapshot: SessionContext) -> str:
+        if hasattr(processor, "output_path_in_dir"):
+            return str(processor.output_path_in_dir(parent_dir, snapshot))
+        default_path = str(processor.default_output_path(snapshot) or "")
+        if default_path and parent_dir:
+            return os.path.join(parent_dir, os.path.basename(default_path))
+        return default_path or parent_dir
+
+    @staticmethod
+    def _processor_output_kind(processor: Any) -> str:
+        kind = getattr(processor, "output_kind", None)
+        if kind in ("folder", "file"):
+            return str(kind)
+        return "file" if getattr(processor, "output_file_filter", "") else "folder"
+
+    def _update_create_action_tooltip(self) -> None:
+        proc = self._state.active_daw_processor
+        if proc is None:
+            self.page.transfer_action.setToolTip("")
+            return
+        project_name = self.page.project_name_edit.text().strip() or "<ProjectName>"
+        configured_dir = (getattr(proc, "project_dir", "") or "").strip()
+        preview_session = (
+            replace(self._state.session, project_name=project_name)
+            if self._state.session is not None
+            else SessionContext(tracks=[], config={}, project_name=project_name)
+        )
+        batch_mode = self._shell.is_batch_mode()
+        if configured_dir:
+            dest = (
+                str(proc.preview_destination_path(configured_dir, preview_session))
+                if hasattr(proc, "preview_destination_path")
+                else self._resolve_in_dir(proc, configured_dir, preview_session)
+            )
+            verb = "Enqueue project into batch queue" if batch_mode else "Create project directly in configured folder"
+            self.page.transfer_action.setToolTip(f"{verb}\nDestination: {dest}")
+            return
+        if batch_mode:
+            if str(getattr(proc, "id", "")).startswith("protools"):
+                self.page.transfer_action.setToolTip(
+                    "Batch mode requires a configured Pro Tools Project directory in Preferences."
+                )
+            else:
+                self.page.transfer_action.setToolTip(
+                    "Enqueue project into batch queue (uses session output folder when Project directory is empty)."
+                )
+            return
+        kind = self._processor_output_kind(proc)
+        noun = "parent folder" if kind == "folder" else "file location"
+        start = self._prompt_start_dir()
+        hint = f"\nStarts in: {start}" if start else ""
+        self.page.transfer_action.setToolTip(
+            f"Prompts for {noun} to save '{project_name}' (Project directory is empty){hint}"
+        )
 
     # ── Transfer & validation ────────────────────────────────────────────
 
@@ -1095,14 +1164,17 @@ class DawTransferController(QObject):
             return False
         if not hasattr(processor, "project_dir"):
             return True
-        project_dir = processor.project_dir.strip()
+        project_dir = (processor.project_dir or "").strip()
         if not project_dir:
-            QMessageBox.critical(
-                parent,
-                "Project Directory Not Set",
-                f"A 'Project directory' must be configured in {processor.name} preferences before creating a project.",
-            )
-            return False
+            if self._shell.is_batch_mode() and str(getattr(processor, "id", "")).startswith("protools"):
+                QMessageBox.critical(
+                    parent,
+                    "Project Directory Not Set",
+                    f"A 'Project directory' must be configured in {processor.name} preferences "
+                    "before enqueueing a Pro Tools project in Batch Mode.",
+                )
+                return False
+            return True
         if not os.path.isdir(project_dir):
             QMessageBox.critical(
                 parent,
@@ -1111,7 +1183,9 @@ class DawTransferController(QObject):
                 "Please create it or specify a different directory in Preferences.",
             )
             return False
-        if processor.id.startswith("protools") and os.path.exists(os.path.join(project_dir, project_name)):
+        if str(getattr(processor, "id", "")).startswith("protools") and os.path.exists(
+            os.path.join(project_dir, project_name)
+        ):
             QMessageBox.warning(
                 parent,
                 "Project Already Exists",
@@ -1184,20 +1258,103 @@ class DawTransferController(QObject):
         )
         return config
 
+    def _confirm_destination_collision(
+        self, processor: Any, parent_dir: str, target_path: str, project_name: str
+    ) -> bool:
+        """Guard against silently overwriting an existing project folder or file."""
+        parent = self._shell.dialog_parent()
+        if str(getattr(processor, "id", "")).startswith("protools"):
+            if project_name and os.path.exists(os.path.join(parent_dir, project_name)):
+                QMessageBox.warning(
+                    parent,
+                    "Project Already Exists",
+                    f"A folder named '{project_name}' already exists in:\n\n{parent_dir}\n\n"
+                    "Please choose a different project name or parent folder.",
+                )
+                return False
+            return True
+
+        if self._processor_output_kind(processor) == "folder":
+            project_folder = os.path.dirname(target_path)
+            if project_folder and os.path.isfile(project_folder):
+                QMessageBox.warning(
+                    parent,
+                    "Project Already Exists",
+                    f"A file already exists at the project folder path:\n\n{project_folder}\n\n"
+                    "Please choose a different project name or parent folder.",
+                )
+                return False
+            folder_non_empty = False
+            if project_folder and os.path.isdir(project_folder):
+                try:
+                    with os.scandir(project_folder) as entries:
+                        folder_non_empty = next(entries, None) is not None
+                except OSError:
+                    folder_non_empty = True
+            if (target_path and os.path.exists(target_path)) or folder_non_empty:
+                answer = QMessageBox.question(
+                    parent,
+                    "Overwrite Existing Project?",
+                    f"A project already exists at:\n\n{target_path}\n\nOverwrite the existing project files?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                )
+                return answer == QMessageBox.StandardButton.Yes
+            return True
+
+        if target_path and os.path.exists(target_path):
+            answer = QMessageBox.question(
+                parent,
+                "Overwrite Existing File?",
+                f"A file already exists at:\n\n{target_path}\n\nOverwrite it?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            return answer == QMessageBox.StandardButton.Yes
+        return True
+
+    def _prompt_for_output_path(
+        self, processor: Any, snapshot: SessionContext, project_name: str
+    ) -> str | None:
+        parent = self._shell.dialog_parent()
+        start_dir = self._prompt_start_dir()
+        file_filter = str(getattr(processor, "output_file_filter", "") or "")
+        if self._processor_output_kind(processor) == "file" and file_filter:
+            initial_path = self._resolve_in_dir(processor, start_dir, snapshot)
+            path, _ = QFileDialog.getSaveFileName(
+                parent,
+                processor.output_dialog_title or "Save Output",
+                initial_path,
+                file_filter,
+            )
+            return path if path else None
+
+        base_title = processor.output_dialog_title or "Select Parent Folder"
+        title = f"{base_title} \u2014 '{project_name}'" if project_name else base_title
+        chosen_dir = QFileDialog.getExistingDirectory(parent, title, start_dir)
+        if not chosen_dir:
+            return None
+        target_path = self._resolve_in_dir(processor, chosen_dir, snapshot)
+        if not self._confirm_destination_collision(processor, chosen_dir, target_path, project_name):
+            return None
+        return target_path
+
     def resolve_output_path(
         self, processor: Any, snapshot: SessionContext, *, batch_mode: bool
     ) -> str | None:
-        """Compute a processor's output path, prompting interactively unless in batch mode."""
-        default_path: str | None = processor.default_output_path(snapshot)
-        if not default_path or batch_mode or not processor.output_file_filter:
-            return default_path
-        path, _ = QFileDialog.getSaveFileName(
-            self._shell.dialog_parent(),
-            processor.output_dialog_title or "Save Output",
-            default_path,
-            processor.output_file_filter,
-        )
-        return path if path else None
+        """Compute a processor's output path, saving directly when Project directory is set."""
+        if batch_mode:
+            return processor.default_output_path(snapshot)
+
+        configured_dir = (getattr(processor, "project_dir", "") or "").strip()
+        project_name = (snapshot.project_name or "").strip()
+        if configured_dir:
+            target_path = self._resolve_in_dir(processor, configured_dir, snapshot)
+            if not self._confirm_destination_collision(processor, configured_dir, target_path, project_name):
+                return None
+            return target_path
+
+        return self._prompt_for_output_path(processor, snapshot, project_name)
 
     def _do_transfer(self, processor: Any, source: SessionContext, snapshot: SessionContext) -> None:
         if self._state.session is not source:

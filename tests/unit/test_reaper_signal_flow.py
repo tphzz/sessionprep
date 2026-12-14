@@ -357,3 +357,49 @@ def test_reaper_mainsend0_skips_parked_inf_send_and_ignores_offline_slot1_trim()
     # Parked -inf send to ParComp must be skipped in favor of active -3.0 dB send to DrumBus
     assert by_name["KIK"].output_bus == by_name["DrumBus"].input_bus
     assert by_name["KIK"].vca_offset_db == pytest.approx(-3.0, abs=0.05)
+
+
+def test_reaper_mainsend0_prefers_live_main_bus_over_parked_parallel_aux_and_parses_r7_vca_flags() -> None:
+    rpp_text = """<REAPER_PROJECT 0.1 "7.15" 0
+  SAMPLERATE 48000 0 0
+  <TRACK {F-KIK}
+    NAME "KIK"
+    VOLPAN 1 0 -1 -1 1
+    ISBUS 0 0
+    GROUP_FLAGS 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 8
+    TRACKID {F-KIK}
+    MAINSEND 0 0
+  >
+  <TRACK {B-PAR}
+    NAME "RYT-PA"
+    VOLPAN 0 0 -1 -1 1
+    ISBUS 0 0
+    AUXRECV 0 0 1 0 0 0 0 0 0 -1:U 0 -1 ''
+    TRACKID {B-PAR}
+    MAINSEND 0 0
+  >
+  <TRACK {B-ALLDRM}
+    NAME "ALLDRM"
+    VOLPAN 1 0 -1 -1 1
+    ISBUS 0 0
+    AUXRECV 0 0 1 0 0 0 0 0 0 -1:U 0 -1 ''
+    TRACKID {B-ALLDRM}
+    MAINSEND 1 0
+  >
+  <TRACK {VCA-DRM}
+    NAME "DRM-VCA"
+    VOLPAN 0.50118723362727 0 -1 -1 1
+    ISBUS 0 0
+    GROUP_FLAGS 0 0 0 0 8 0 8 0 0 0 0 0 0 0 0 0 0 0 0 0 8 0
+    TRACKID {VCA-DRM}
+    MAINSEND 1 0
+  >
+>
+"""
+    mmap = rpp_to_mixer_session(parse_rpp(rpp_text))
+    by_name = {t.name: t for t in mmap.mixer.tracks}
+    # Even though RYT-PA appears earlier at unity send, its track fader is parked at -inf -> ALLDRM wins!
+    assert by_name["KIK"].output_bus == by_name["ALLDRM"].input_bus
+    # REAPER 7 22-field GROUP_FLAGS (tokens 21 & 22) must link DRM-VCA and propagate its -6.0 dB offset
+    assert mmap.vca_notes_by_name.get("KIK") == "DRM-VCA"
+    assert by_name["KIK"].vca_offset_db == pytest.approx(-6.0, abs=0.05)

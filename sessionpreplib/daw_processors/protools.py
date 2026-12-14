@@ -163,6 +163,8 @@ class ProToolsDawProcessor(DawProcessor):
 
     id = "protools"
     name = "Pro Tools"
+    output_kind: str = "folder"
+    output_dialog_title: str = "Select Parent Folder for Pro Tools Session"
 
     def __init__(
         self,
@@ -175,6 +177,7 @@ class ProToolsDawProcessor(DawProcessor):
         self._instance_index = instance_index
         self._instance_group = instance_group
         self._instance_ptxt_path = instance_ptxt_path.strip()
+        self._project_dir: str = ""
         self._instance_name = (
             instance_name.strip()
             or (os.path.splitext(os.path.basename(self._instance_ptxt_path))[0] if self._instance_ptxt_path else "")
@@ -246,7 +249,7 @@ class ProToolsDawProcessor(DawProcessor):
         if saved is None:
             config[f"{self.id}_enabled"] = config.get("protools_enabled", True)
         super().configure(config)
-        self._project_dir: str = config.get("protools_project_dir", "")
+        self._project_dir = str(config.get("protools_project_dir", "") or "")
         self._temp_dir: str = config.get("protools_temp_dir", "")
         self._company_name: str = config.get("protools_company_name", "github.com")
         self._application_name: str = config.get(
@@ -279,9 +282,9 @@ class ProToolsDawProcessor(DawProcessor):
             if template_file is None or not is_valid_ptx_file(template_file):
                 self._connected = False
                 return False, f"Pro Tools template file not found or invalid: {template_file or self._instance_name}"
-            if not self._project_dir or not os.path.isdir(self._project_dir):
+            if self._project_dir.strip() and not os.path.isdir(self._project_dir.strip()):
                 self._connected = False
-                return False, "Pro Tools 'Project directory' is not configured or does not exist."
+                return False, f"Pro Tools 'Project directory' does not exist: {self._project_dir.strip()}"
             self._connected = True
             return True, f"Offline .ptx ready ({template_file.name})"
         if self._transfer_backend != "ptsl_hybrid":
@@ -694,11 +697,49 @@ class ProToolsDawProcessor(DawProcessor):
             valid_work.append((folder_id, staging, os.path.splitext(entry.daw_track_name)[0], track))
         return folder_map, valid_work
 
-    def _create_transfer_session(self, engine, session: SessionContext, progress_cb, record) -> str:
-        if not self._project_dir:
+    def output_path_in_dir(self, parent_dir: str, session: SessionContext) -> str:
+        """Return ``<parent_dir>/<ProjectName>/<ProjectName>.ptx`` inside *parent_dir*."""
+        base = parent_dir.strip()
+        name = (session.project_name or "").strip()
+        if base and name:
+            return os.path.join(base, name, f"{name}.ptx")
+        return base
+
+    def default_output_path(self, session: SessionContext) -> str:
+        """Return ``<project_dir>/<ProjectName>/<ProjectName>.ptx`` when configured, else ``""``."""
+        base = (self._project_dir or "").strip()
+        return self.output_path_in_dir(base, session) if base else ""
+
+    def preview_destination_path(self, parent_dir: str, session: SessionContext) -> str:
+        """Return ``<parent_dir>/<ProjectName>/<ProjectName>.ptx`` for tooltip previews."""
+        base = parent_dir.strip()
+        name = (session.project_name or "").strip() or "<ProjectName>"
+        return os.path.join(base, name, f"{name}.ptx") if base else f"{name}.ptx"
+
+    def _resolve_target_project_dir(self, output_path: str) -> str:
+        raw = (output_path or "").strip()
+        if raw:
+            if raw.lower().endswith(".ptx") and not os.path.isdir(raw):
+                return os.path.dirname(os.path.dirname(os.path.abspath(raw)))
+            return raw
+        return (self._project_dir or "").strip()
+
+    def _create_transfer_session(
+        self,
+        engine,
+        session: SessionContext,
+        progress_cb,
+        record,
+        *,
+        target_project_dir: str | None = None,
+    ) -> str:
+        project_dir = (
+            target_project_dir if target_project_dir is not None else self._project_dir
+        ).strip()
+        if not project_dir:
             raise RuntimeError("Pro Tools 'Project directory' is not configured.")
-        if not os.path.isdir(self._project_dir):
-            raise RuntimeError(f"Pro Tools 'Project directory' does not exist: {self._project_dir}")
+        if not os.path.isdir(project_dir):
+            raise RuntimeError(f"Pro Tools 'Project directory' does not exist: {project_dir}")
         if not session.project_name:
             raise RuntimeError("Project name is empty.")
         if ptslh.is_session_open(engine):
@@ -709,11 +750,11 @@ class ProToolsDawProcessor(DawProcessor):
         if progress_cb:
             progress_cb(10, 100, f"Creating session '{session.project_name}'...")
         ptslh.create_session_from_template(
-            engine, session.project_name, self._project_dir,
+            engine, session.project_name, project_dir,
             self._instance_group, self._instance_name,
             sample_rate=rate_enum, bit_depth=depth_enum, timeout=self._template_create_timeout,
         )
-        created_path = os.path.join(self._project_dir, session.project_name, f"{session.project_name}.ptx")
+        created_path = os.path.join(project_dir, session.project_name, f"{session.project_name}.ptx")
         record("create_session", session.project_name)
         if not ptslh.wait_for_host_ready(engine, timeout=self._template_create_timeout, sleep_time=self._command_delay):
             raise RuntimeError(
@@ -1151,6 +1192,7 @@ class ProToolsDawProcessor(DawProcessor):
         progress_cb,
         close_when_done: bool,
         record,
+        target_project_dir: str | None = None,
     ) -> None:
         engine = None
         batch_job_id: str | None = None
@@ -1166,7 +1208,9 @@ class ProToolsDawProcessor(DawProcessor):
             if not ptslh.wait_for_host_ready(engine, timeout=25.0, sleep_time=self._command_delay):
                 raise RuntimeError("Pro Tools is busy or not ready. Please bring its window to the front to wake it.")
 
-            created_session_path = self._create_transfer_session(engine, session, progress_cb, record)
+            created_session_path = self._create_transfer_session(
+                engine, session, progress_cb, record, target_project_dir=target_project_dir,
+            )
             group_palette_idx = self._build_group_palette(engine, session)
             batch_job_id = ptslh.create_batch_job(engine, "SessionPrep Create", f"Importing {len(valid_work)} tracks")
             if progress_cb:
@@ -1243,6 +1287,7 @@ class ProToolsDawProcessor(DawProcessor):
         valid_work: list[tuple[str, ProToolsTrackStaging, str, TrackContext]],
         progress_cb,
         record,
+        target_project_dir: str | None = None,
     ) -> None:
         del folder_map, valid_work
         template_file, _mtime = self._template_file_and_mtime()
@@ -1252,7 +1297,10 @@ class ProToolsDawProcessor(DawProcessor):
                 error=f"Pro Tools template file not found or invalid: {template_file or self._instance_name}",
             )
             return
-        if not self._project_dir or not os.path.isdir(self._project_dir):
+        project_dir = (
+            target_project_dir if target_project_dir is not None else self._project_dir
+        ).strip()
+        if not project_dir or not os.path.isdir(project_dir):
             record(
                 "create_session", session.project_name,
                 error="Pro Tools 'Project directory' is not configured or does not exist.",
@@ -1293,7 +1341,7 @@ class ProToolsDawProcessor(DawProcessor):
                     error="No valid audio tracks remained to create after offline Pro Tools planning.",
                 )
                 return
-            output = execute_offline_ptx_creation(plan, self._project_dir, progress_cb=progress_cb)
+            output = execute_offline_ptx_creation(plan, project_dir, progress_cb=progress_cb)
             for warn in output.strip_warnings:
                 log.warning(warn)
             self._record_offline_write_results(session, output, record)
@@ -1338,10 +1386,15 @@ class ProToolsDawProcessor(DawProcessor):
         if not valid_work:
             return results
 
+        target_project_dir = self._resolve_target_project_dir(output_path)
         if self._transfer_backend == "offline_ptx":
-            self._execute_transfer_offline_ptx(session, folder_map, valid_work, progress_cb, record)
+            self._execute_transfer_offline_ptx(
+                session, folder_map, valid_work, progress_cb, record, target_project_dir,
+            )
         else:
-            self._execute_transfer_ptsl_hybrid(session, folder_map, valid_work, progress_cb, close_when_done, record)
+            self._execute_transfer_ptsl_hybrid(
+                session, folder_map, valid_work, progress_cb, close_when_done, record, target_project_dir,
+            )
 
         if progress_cb and all(result.success for result in results):
             progress_cb(100, 100, "Project creation complete")

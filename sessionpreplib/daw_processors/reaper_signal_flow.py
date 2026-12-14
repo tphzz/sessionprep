@@ -50,6 +50,7 @@ from .reaper_rpp import (
     RppChunk,
     RppTrackNode,
     extract_folder_tree,
+    parse_auxrecv_audio_line,
     project_pan_law_db,
     project_samplerate,
     reaper_amp_to_db,
@@ -401,6 +402,24 @@ def _track_is_muted(track: RppChunk) -> bool:
     return line.tokens[1] != "0"
 
 
+def _parse_group_flag_masks(tokens: list[str]) -> tuple[int, int]:
+    """Extract VCA ``(lead_mask, follow_mask)`` from REAPER 7 fields (21/22) or legacy (1/2)."""
+    l_pos, f_pos = (21, 22) if len(tokens) >= 23 else (1, 2)
+    lead = 0
+    follow = 0
+    if l_pos < len(tokens):
+        try:
+            lead = max(0, int(tokens[l_pos]))
+        except ValueError:
+            lead = 0
+    if f_pos < len(tokens):
+        try:
+            follow = max(0, int(tokens[f_pos]))
+        except ValueError:
+            follow = 0
+    return lead, follow
+
+
 def _parse_vca_info(tracks: list[RppChunk]) -> tuple[dict[int, str], dict[int, float]]:
     """Parse VCA lead/follow labels and cumulative VCA fader dB offsets from ``GROUP_FLAGS``."""
     lead_by_bit: dict[int, list[tuple[str, float, bool]]] = {}
@@ -409,11 +428,7 @@ def _parse_vca_info(tracks: list[RppChunk]) -> tuple[dict[int, str], dict[int, f
         line = trk.find_line("GROUP_FLAGS")
         if line is None or len(line.tokens) < 3:
             continue
-        try:
-            vol_lead = int(line.tokens[1])
-            vol_follow = int(line.tokens[2])
-        except ValueError:
-            continue
+        vol_lead, vol_follow = _parse_group_flag_masks(line.tokens)
         if vol_lead > 0:
             fader_db, _pan = track_volpan(trk)
             muted = _track_is_muted(trk)
@@ -463,39 +478,6 @@ def _collect_parent_uids(nodes: list[RppTrackNode], parent_uid: str | None, out:
         _collect_parent_uids(node.children, node.uid, out)
 
 
-def _parse_rpp_channel_field(token: str) -> int | None:
-    head = token.split(":", 1)[0].strip()
-    try:
-        return int(head)
-    except ValueError:
-        return None
-
-
-def _parse_auxrecv_audio_line(line: Any, track_count: int) -> tuple[int, int, float, bool] | None:
-    """Parse a main-bus (ch 1/2) audio ``AUXRECV`` line; return ``None`` for MIDI/sidechain."""
-    toks = line.tokens
-    if len(toks) < 6:
-        return None
-    try:
-        src_idx = int(toks[1])
-        mode = int(toks[2])
-        vol = float(toks[3])
-        muted = int(toks[5]) != 0
-    except ValueError:
-        return None
-    if src_idx < 0 or src_idx >= track_count or not math.isfinite(vol):
-        return None
-    if len(toks) > 8:
-        src_ch = _parse_rpp_channel_field(toks[8])
-        if src_ch is not None and src_ch < 0:
-            return None
-    if len(toks) > 9:
-        dst_ch = _parse_rpp_channel_field(toks[9])
-        if dst_ch is not None and (dst_ch < 0 or (dst_ch & 0x3FF) != 0):
-            return None
-    return (src_idx, mode, vol, muted)
-
-
 def _collect_auxrecvs(
     tracks: list[RppChunk],
     bus_id_by_idx: dict[int, str],
@@ -507,7 +489,7 @@ def _collect_auxrecvs(
     for dst_idx, trk in enumerate(tracks):
         dst_bus = bus_id_by_idx[dst_idx]
         for line in trk.find_lines("AUXRECV"):
-            parsed = _parse_auxrecv_audio_line(line, track_count)
+            parsed = parse_auxrecv_audio_line(line, track_count)
             if parsed is None:
                 continue
             src_idx, mode, vol, muted = parsed
@@ -623,27 +605,35 @@ def _resolve_mainsend_output(
     p_idx: int | None,
     bus_id_by_idx: dict[int, str],
     sends: list[MixerSend],
+    live_bus_ids: set[str],
 ) -> tuple[str | None, float]:
-    """Return ``(output_bus, extra_post_fader_db)`` for *nd* (promoting MAINSEND 0 post-fader send)."""
+    """Return ``(output_bus, extra_post_fader_db)`` for *nd* (promoting MAINSEND 0 post-fader send).
+
+    When a REAPER bus has ``MAINSEND 0`` and sends at unity to both parked ``-inf dB`` parallel
+    auxes (e.g. ``RYT-PA``) and a live main submix bus (e.g. ``ALLDRM``), prefer an active,
+    unmuted, non-parked destination bus so parked parallel sends never hijack the main output.
+    """
     if track_mainsend(nd.chunk):
         return (bus_id_by_idx[p_idx] if p_idx is not None else REAPER_MASTER_BUS_ID), 0.0
+    post_active = [
+        (si, s)
+        for si, s in enumerate(sends)
+        if not s.is_muted
+        and not s.is_pre_fader
+        and (s.volume_db is None or s.volume_db > -140.0)
+    ]
+    if not post_active:
+        return None, 0.0
     primary_idx = next(
-        (si for si, s in enumerate(sends) if not s.is_muted and not s.is_pre_fader and abs(s.volume_db or 0.0) < 0.1),
+        (si for si, s in post_active if abs(s.volume_db or 0.0) < 0.1 and s.destination_bus in live_bus_ids),
         None,
     )
     if primary_idx is None:
-        primary_idx = next(
-            (
-                si
-                for si, s in enumerate(sends)
-                if not s.is_muted
-                and not s.is_pre_fader
-                and (s.volume_db is None or s.volume_db > -140.0)
-            ),
-            None,
-        )
+        primary_idx = next((si for si, s in post_active if s.destination_bus in live_bus_ids), None)
     if primary_idx is None:
-        return None, 0.0
+        primary_idx = next((si for si, s in post_active if abs(s.volume_db or 0.0) < 0.1), None)
+    if primary_idx is None:
+        primary_idx = post_active[0][0]
     promoted = sends.pop(primary_idx)
     send_db = float(promoted.volume_db) if promoted.volume_db is not None and math.isfinite(promoted.volume_db) else 0.0
     return promoted.destination_bus, send_db
@@ -674,6 +664,13 @@ def rpp_to_mixer_session(
     bus_by_name: dict[str, str] = {}
     vca_by_name: dict[str, str] = {}
 
+    live_bus_ids = {
+        bus_id_by_idx[i]
+        for i, nd in enumerate(flat_nodes)
+        if not _track_is_muted(nd.chunk)
+        and track_volpan(nd.chunk)[0] > -140.0
+        and (track_mainsend(nd.chunk) or bool(sends_by_src.get(i)))
+    }
     for idx, nd in enumerate(flat_nodes):
         nm = name_by_idx[idx]
         p_uid = parent_uid_by_uid.get(nd.uid)
@@ -682,7 +679,7 @@ def rpp_to_mixer_session(
         has_items = nd.chunk.find_chunk("ITEM") is not None
         ttype = "RoutingFolder" if is_folder else ("Aux" if (idx in receiving_indices and not has_items) else "Audio")
         sends = list(sends_by_src.get(idx, []))
-        out_bus, extra_send_db = _resolve_mainsend_output(nd, p_idx, bus_id_by_idx, sends)
+        out_bus, extra_send_db = _resolve_mainsend_output(nd, p_idx, bus_id_by_idx, sends, live_bus_ids)
         vca_off = round(vca_offset_by_idx.get(idx, 0.0) + extra_send_db, 2)
         meta = _ReaperTrackMeta(
             idx=idx,

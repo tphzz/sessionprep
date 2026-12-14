@@ -34,6 +34,7 @@ from .reaper_rpp import (
     RppChunk,
     RppLine,
     RppTrackNode,
+    collect_reaper_assignable_folders,
     db_to_reaper_amp,
     extract_folder_tree,
     flatten_folder_tree,
@@ -343,15 +344,19 @@ def _subtree_has_active_content(node: RppTrackNode, protected_uids: set[str]) ->
 def _prune_empty_rpp_folders(
     roots: list[RppTrackNode],
     protected_uids: set[str],
+    *,
+    empty_entry_uids: set[str] | None = None,
 ) -> tuple[list[RppTrackNode], list[str], set[str]]:
-    """Prune template folders whose subtrees hold no assigned leaves, items, or active buses."""
+    """Prune template folders (including empty entry-point bus folders) with no active content."""
     removed_names: list[str] = []
     removed_uids: set[str] = set()
+    entry_uids = empty_entry_uids or set()
 
     def _walk(nodes: list[RppTrackNode]) -> list[RppTrackNode]:
         kept: list[RppTrackNode] = []
         for nd in nodes:
-            if nd.was_folder and not _subtree_has_active_content(nd, protected_uids):
+            is_prunable_folder = nd.was_folder or (nd.uid in entry_uids)
+            if is_prunable_folder and not _subtree_has_active_content(nd, protected_uids):
                 removed_names.append(track_name(nd.chunk) or nd.uid)
                 _collect_subtree_uids(nd, removed_uids)
                 continue
@@ -427,25 +432,6 @@ def _find_folder_node(nodes: list[RppTrackNode], target_uid: str) -> RppTrackNod
     return None
 
 
-def _collect_template_folders(
-    nodes: list[RppTrackNode],
-    parent_id: str | None,
-    counter: list[int],
-    out: list[dict[str, Any]],
-) -> None:
-    for nd in nodes:
-        if nd.was_folder or nd.children:
-            out.append({
-                "id": nd.uid,
-                "name": track_name(nd.chunk) or "(unnamed)",
-                "folder_type": "routing",
-                "index": counter[0],
-                "parent_id": parent_id,
-            })
-            counter[0] += 1
-            _collect_template_folders(nd.children, nd.uid, counter, out)
-
-
 def _blank_project_folders(session: SessionContext) -> list[dict[str, Any]]:
     """Synthesize virtual top-level folder descriptors from active SessionPrep groups."""
     names: list[str] = []
@@ -482,8 +468,9 @@ class ReaperDawProcessor(DawProcessor):
     id: str = "reaper"
     name: str = "REAPER"
     fader_ceiling_db: float = 12.0
-    output_file_filter: str = "REAPER Project (*.rpp)"
-    output_dialog_title: str = "Save REAPER Project"
+    output_kind: str = "folder"
+    output_file_filter: str = ""
+    output_dialog_title: str = "Select Parent Folder for REAPER Project"
 
     def __init__(
         self,
@@ -634,9 +621,9 @@ class ReaperDawProcessor(DawProcessor):
         else:
             text = Path(self._template_path).read_text(encoding="utf-8", errors="replace")
             root = parse_rpp(text)
-            tree = extract_folder_tree(root.find_chunks("TRACK"))
-            folders = []
-            _collect_template_folders(tree, None, [0], folders)
+            tracks = root.find_chunks("TRACK")
+            tree = extract_folder_tree(tracks)
+            folders, _entry_uids = collect_reaper_assignable_folders(tracks, tree)
 
         prev = session.daw_state.get(self.id, {})
         valid_ids = {f["id"] for f in folders}
@@ -661,6 +648,21 @@ class ReaperDawProcessor(DawProcessor):
         session.daw_state[self.id] = dict(new_state)
         return session
 
+    def _safe_project_stem(self, session: SessionContext) -> str:
+        raw = (
+            session.project_name
+            if getattr(session, "project_name", "")
+            else (self._template_name or "reaper_session")
+        )
+        return "".join(c if c.isalnum() or c in " _-" else "_" for c in raw).strip() or "reaper_session"
+
+    def output_path_in_dir(self, parent_dir: str, session: SessionContext) -> str:
+        """Compute ``<parent_dir>/<ProjectName>/<ProjectName>.rpp``."""
+        base = parent_dir.strip()
+        safe_name = self._safe_project_stem(session)
+        filename = f"{safe_name}.rpp"
+        return os.path.join(base, safe_name, filename) if base else filename
+
     def default_output_path(self, session: SessionContext) -> str:
         """Compute default ``<OutputDir>/<ProjectName>/<ProjectName>.rpp`` path."""
         base_dir = self._project_dir.strip()
@@ -668,14 +670,7 @@ class ReaperDawProcessor(DawProcessor):
             source_dir = session.config.get("_source_dir", "")
             output_folder = session.config.get("_output_folder", "sp_02_prepared")
             base_dir = os.path.join(source_dir, output_folder) if source_dir else ""
-        safe_name = (
-            session.project_name
-            if getattr(session, "project_name", "")
-            else (self._template_name or "reaper_session")
-        )
-        safe_name = "".join(c if c.isalnum() or c in " _-" else "_" for c in safe_name).strip() or "reaper_session"
-        filename = f"{safe_name}.rpp"
-        return os.path.join(base_dir, safe_name, filename) if base_dir else filename
+        return self.output_path_in_dir(base_dir, session)
 
     # ── Stage Options & Helpers ────────────────────────────────────────
 
@@ -898,9 +893,12 @@ class ReaperDawProcessor(DawProcessor):
             tree: list[RppTrackNode] = []
             old_uid_by_idx: dict[int, str] = {}
             donors: dict[str, Any] = {}
+            empty_entry_uids: set[str] = set()
         else:
             root = parse_rpp(Path(self._template_path).read_text(encoding="utf-8", errors="replace"))
-            tree = extract_folder_tree(root.find_chunks("TRACK"))
+            tracks = root.find_chunks("TRACK")
+            tree = extract_folder_tree(tracks)
+            _tpl_folders, empty_entry_uids = collect_reaper_assignable_folders(tracks, tree)
             old_uid_by_idx = {idx: nd.uid for idx, nd in enumerate(flatten_folder_tree(tree))}
             donors = collect_reaper_vst3_donors(root)
 
@@ -917,7 +915,9 @@ class ReaperDawProcessor(DawProcessor):
         removed_folders: list[str] = []
         removed_buses: list[str] = []
         if not self._is_blank_project and opts.remove_empty_folders:
-            tree, removed_folders, removed_uids = _prune_empty_rpp_folders(tree, protected_uids)
+            tree, removed_folders, removed_uids = _prune_empty_rpp_folders(
+                tree, protected_uids, empty_entry_uids=empty_entry_uids,
+            )
             tree, removed_buses = _prune_orphaned_rpp_buses(tree, old_uid_by_idx, removed_uids)
 
         flat_nodes = flatten_folder_tree(tree)

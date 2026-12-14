@@ -912,16 +912,17 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
     "protools_project_dir": ParamHelp(
         summary="Default destination folder where newly created Pro Tools session folders are saved.",
         what_it_controls=(
-            "Sets the base directory for new Pro Tools sessions created in Phase 3. Each transfer "
-            "creates a session subfolder with its .ptx file and Audio Files/ directory inside this path. "
-            "Leave empty to browse/choose a location when creating."
+            "Sets the base directory for new Pro Tools sessions created in Phase 3. When set, "
+            "clicking Create writes directly into <Project directory>/<ProjectName>/<ProjectName>.ptx "
+            "plus Audio Files/ without a folder prompt. Leave empty to choose a parent folder on "
+            "each Create (starting from Global › Default project directory or the current session folder)."
         ),
         when_to_adjust=(
-            "Set to your studio's main Mix Sessions drive/folder for one-click Phase 3 creation.",
-            "Leave empty if every client project lives on a different external drive.",
+            "Set to your studio's main Mix Sessions drive/folder for one-click Phase 3 creation and Batch Mode.",
+            "Leave empty if every client project lives on a different drive or folder.",
         ),
         interactions=(
-            "Required before Phase 3 Create Session is ready in Offline .ptx Writer mode (unless chosen per session).",
+            "Required when enqueueing Pro Tools sessions in Batch Mode.",
         ),
         impact_scope="phase3",
     ),
@@ -1361,11 +1362,15 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
     "dawproject_project_dir": ParamHelp(
         summary="Default destination folder where newly exported .dawproject files are saved.",
         what_it_controls=(
-            "Sets the base directory for generated DAWproject exports in Phase 3. Leave empty to be "
-            "prompted for a save folder on each export."
+            "Sets the base directory for generated DAWproject exports in Phase 3. When set, "
+            "clicking Create writes directly to <Project directory>/<ProjectName>.dawproject "
+            "without a save dialog (confirming before overwriting an existing file). Leave empty "
+            "to choose a save location on each Create (starting from Global › Default project "
+            "directory or the current session folder)."
         ),
         when_to_adjust=(
             "Set to your DAW projects folder for fast one-click exports.",
+            "Leave empty if each client project is saved into a different folder.",
         ),
         interactions=(
             "Each template's individual .dawproject template path and fader ceiling are set in Mix Templates below.",
@@ -1642,7 +1647,18 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
     ),
     "reaper_project_dir": ParamHelp(
         summary="Default parent directory for newly created REAPER project folders.",
-        what_it_controls="Each created REAPER project saves <ProjectName>.rpp alongside self-contained staged audio in <ProjectDir>/Media/.",
+        what_it_controls=(
+            "Sets the parent directory for REAPER projects created in Phase 3. When set, clicking "
+            "Create writes directly into <Project directory>/<ProjectName>/<ProjectName>.rpp plus "
+            "Media/ without a folder prompt (confirming before overwriting an existing project). "
+            "Leave empty to choose a parent folder on each Create (starting from Global › Default "
+            "project directory or the current session folder); SessionPrep creates the <ProjectName>/ "
+            "subfolder and Media/ automatically."
+        ),
+        when_to_adjust=(
+            "Set to your main REAPER projects folder for one-click Phase 3 creation.",
+            "Leave empty if each client project lives in a different folder.",
+        ),
         impact_scope="phase3",
     ),
     "reaper_enable_blank_project": ParamHelp(

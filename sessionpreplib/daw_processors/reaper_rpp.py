@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import math
+from typing import Any
 import uuid
 
 MIN_REAPER_DB: float = -150.0
@@ -429,3 +430,129 @@ def replace_project_tracks(root: RppChunk, new_tracks: list[RppChunk]) -> None:
         kept.append(child)
     insert_at = first_track_idx if first_track_idx is not None else len(kept)
     root.children = [*kept[:insert_at], *new_tracks, *kept[insert_at:]]
+
+
+def _parse_rpp_channel_field(token: str) -> int | None:
+    head = token.split(":", 1)[0].strip()
+    try:
+        return int(head)
+    except ValueError:
+        return None
+
+
+def parse_auxrecv_audio_line(line: RppLine, track_count: int) -> tuple[int, int, float, bool] | None:
+    """Parse a main-bus (ch 1/2) audio ``AUXRECV`` line; return ``None`` for MIDI/sidechain."""
+    toks = line.tokens
+    if len(toks) < 6:
+        return None
+    try:
+        src_idx = int(toks[1])
+        mode = int(toks[2])
+        vol = float(toks[3])
+        muted = int(toks[5]) != 0
+    except ValueError:
+        return None
+    if src_idx < 0 or src_idx >= track_count or not math.isfinite(vol):
+        return None
+    if len(toks) > 8:
+        src_ch = _parse_rpp_channel_field(toks[8])
+        if src_ch is not None and src_ch < 0:
+            return None
+    if len(toks) > 9:
+        dst_ch = _parse_rpp_channel_field(toks[9])
+        if dst_ch is not None and (dst_ch < 0 or (dst_ch & 0x3FF) != 0):
+            return None
+    return (src_idx, mode, vol, muted)
+
+
+def _is_vca_lead_track(track: RppChunk) -> bool:
+    line = track.find_line("GROUP_FLAGS")
+    if line is None:
+        return False
+    toks = line.tokens
+    lead_pos = 21 if len(toks) >= 22 else 1
+    if lead_pos < len(toks):
+        try:
+            return int(toks[lead_pos]) != 0
+        except ValueError:
+            return False
+    return False
+
+
+def _index_tree_preorder(nodes: list[RppTrackNode], counter: list[int], out: dict[str, int]) -> None:
+    for nd in nodes:
+        out[nd.uid] = counter[0]
+        counter[0] += 1
+        _index_tree_preorder(nd.children, counter, out)
+
+
+def collect_reaper_assignable_folders(
+    tracks: list[RppChunk],
+    tree: list[RppTrackNode],
+) -> tuple[list[dict[str, Any]], set[str]]:
+    """Collect assignable REAPER template folders (``ISBUS 1 1`` folders + empty entry-point bus tracks).
+
+    REAPER resets ``ISBUS`` to ``0 0`` on any folder track that has zero children when a template
+    is saved empty.  Entry-point bus tracks (no ``<ITEM>``, no incoming audio ``AUXRECV``, and at
+    least one outgoing main-bus audio ``AUXRECV``) are therefore recognized as assignable folders
+    that become ``ISBUS 1 1`` folders once tracks are placed inside them.
+    """
+    n_tracks = len(tracks)
+    incoming: set[int] = set()
+    outgoing: set[int] = set()
+    for dst_i, trk in enumerate(tracks):
+        for ln in trk.find_lines("AUXRECV"):
+            parsed = parse_auxrecv_audio_line(ln, n_tracks)
+            if parsed is not None:
+                incoming.add(dst_i)
+                outgoing.add(parsed[0])
+
+    idx_by_uid: dict[str, int] = {}
+    _index_tree_preorder(tree, [0], idx_by_uid)
+
+    folders: list[dict[str, Any]] = []
+    empty_entry_uids: set[str] = set()
+    counter = [0]
+
+    def _walk(nodes: list[RppTrackNode], parent_id: str | None) -> None:
+        for nd in nodes:
+            idx = idx_by_uid.get(nd.uid, -1)
+            is_isbus_folder = nd.was_folder or bool(nd.children)
+            is_empty_entry = (
+                not is_isbus_folder
+                and nd.chunk.find_chunk("ITEM") is None
+                and idx not in incoming
+                and idx in outgoing
+            )
+            if is_isbus_folder or is_empty_entry:
+                if is_empty_entry:
+                    empty_entry_uids.add(nd.uid)
+                folders.append({
+                    "id": nd.uid,
+                    "name": track_name(nd.chunk) or "(unnamed)",
+                    "folder_type": "routing",
+                    "index": counter[0],
+                    "parent_id": parent_id,
+                })
+                counter[0] += 1
+                _walk(nd.children, nd.uid)
+
+    _walk(tree, None)
+
+    if not folders:
+        # Fallback for minimal flat templates without ISBUS folders or downstream AUXRECV buses.
+        for nd in tree:
+            idx = idx_by_uid.get(nd.uid, -1)
+            nm = track_name(nd.chunk).strip()
+            if nm and nd.chunk.find_chunk("ITEM") is None and idx not in incoming and not _is_vca_lead_track(nd.chunk):
+                empty_entry_uids.add(nd.uid)
+                folders.append({
+                    "id": nd.uid,
+                    "name": nm,
+                    "folder_type": "routing",
+                    "index": counter[0],
+                    "parent_id": None,
+                })
+                counter[0] += 1
+
+    return folders, empty_entry_uids

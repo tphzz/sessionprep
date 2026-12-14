@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 
 from .reaper_rpp import (
+    collect_reaper_assignable_folders,
     extract_folder_tree,
     parse_rpp,
     project_pan_law_db,
@@ -36,15 +37,6 @@ class ReaperTemplateAudit:
     @property
     def has_warnings(self) -> bool:
         return bool(self.warnings)
-
-
-def _count_folders(nodes: list) -> int:
-    total = 0
-    for node in nodes:
-        if node.was_folder or node.children:
-            total += 1
-        total += _count_folders(node.children)
-    return total
 
 
 def _collect_audit_warnings(
@@ -130,6 +122,7 @@ def audit_reaper_template(
         apply_trim_gain=apply_trim_gain,
         donors=donors,
     )
+    folders, _entry_uids = collect_reaper_assignable_folders(tracks, tree)
     return ReaperTemplateAudit(
         template_path=raw_path,
         is_valid=True,
@@ -137,6 +130,6 @@ def audit_reaper_template(
         template_samplerate=tpl_sr,
         template_pan_law_db=tpl_pan_law,
         track_count=len(tracks),
-        folder_count=_count_folders(tree),
+        folder_count=len(folders),
         vst3_donors=tuple(sorted(donors.keys())),
     )

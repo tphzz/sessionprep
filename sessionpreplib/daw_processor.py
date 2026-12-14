@@ -176,6 +176,7 @@ class DawProcessor(ABC):
     id: str = ""
     name: str = ""
     fader_ceiling_db: float = 12.0
+    output_kind: str = "folder"
     output_file_filter: str = ""
     output_dialog_title: str = ""
 
@@ -259,13 +260,28 @@ class DawProcessor(ABC):
         """
 
     def default_output_path(self, session: SessionContext) -> str:
-        """Compute the default destination file path for file-based DAW exports.
+        """Compute the default destination path for this processor (pure, Qt-free).
 
-        Returns ``""`` when the processor does not write a standalone output file
-        (e.g. gRPC-based processors like Pro Tools). File-based processors
-        (e.g. DAWproject) override this to return a pure, Qt-free default path.
+        When ``project_dir`` is configured, processors resolve the destination
+        directly inside it.  When empty, file/folder-based processors may fall
+        back to a session-derived path (used in unattended batch mode) or
+        return ``""``.
         """
         return ""
+
+    def output_path_in_dir(self, parent_dir: str, session: SessionContext) -> str:
+        """Compute the ``transfer()`` output path inside an explicit *parent_dir*."""
+        base = parent_dir.strip()
+        if self.output_kind == "file":
+            default_path = self.default_output_path(session)
+            if default_path and base:
+                return os.path.join(base, os.path.basename(default_path))
+            return default_path or base
+        return base
+
+    def preview_destination_path(self, parent_dir: str, session: SessionContext) -> str:
+        """Return a human-readable destination path preview inside *parent_dir*."""
+        return self.output_path_in_dir(parent_dir, session)
 
     @abstractmethod
     def transfer(

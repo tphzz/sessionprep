@@ -909,6 +909,7 @@ class DawProjectDawProcessor(DawProcessor):
     id = "dawproject"
     name = "DAWproject"
     fader_ceiling_db: float = 6.0
+    output_kind: str = "file"
     output_file_filter: str = "DAWproject (*.dawproject);;All Files (*)"
     output_dialog_title: str = "Save DAWproject"
 
@@ -935,6 +936,7 @@ class DawProjectDawProcessor(DawProcessor):
         self._instance_index = instance_index
         self._template_name = template_name
         self._template_path = template_path
+        self._project_dir: str = ""
         self._strip_scope: str = STRIP_SCOPE_GROUP_OPT_IN
         self._strip_params: StripSilenceParams = StripSilenceParams()
         if instance_index is not None:
@@ -1129,22 +1131,28 @@ class DawProjectDawProcessor(DawProcessor):
                 is_cubase_app=is_cubase_app,
             )
 
-    def default_output_path(self, session: SessionContext) -> str:
-        """Compute the default ``.dawproject`` output path (pure, Qt-free)."""
-        source_dir = session.config.get("_source_dir", "")
-        output_folder = session.config.get("_output_folder", "sp_02_prepared")
-        output_dir = os.path.join(source_dir, output_folder) if source_dir else ""
-
+    def _safe_project_stem(self, session: SessionContext) -> str:
         safe_name = (
             session.project_name
             if getattr(session, "project_name", "")
             else (self._template_name or self.name or "dawproject")
         )
-        safe_name = "".join(
-            c if c.isalnum() or c in " _-" else "_" for c in safe_name
-        )
-        filename = f"{safe_name}.dawproject"
-        return os.path.join(output_dir, filename) if output_dir else filename
+        return "".join(c if c.isalnum() or c in " _-" else "_" for c in safe_name).strip() or "dawproject"
+
+    def output_path_in_dir(self, parent_dir: str, session: SessionContext) -> str:
+        """Compute ``<parent_dir>/<ProjectName>.dawproject``."""
+        base = parent_dir.strip()
+        filename = f"{self._safe_project_stem(session)}.dawproject"
+        return os.path.join(base, filename) if base else filename
+
+    def default_output_path(self, session: SessionContext) -> str:
+        """Compute the default ``.dawproject`` output path (pure, Qt-free)."""
+        base_dir = self._project_dir.strip()
+        if not base_dir:
+            source_dir = session.config.get("_source_dir", "")
+            output_folder = session.config.get("_output_folder", "sp_02_prepared")
+            base_dir = os.path.join(source_dir, output_folder) if source_dir else ""
+        return self.output_path_in_dir(base_dir, session)
 
     @_with_model_registry
     def transfer(
@@ -1163,6 +1171,18 @@ class DawProjectDawProcessor(DawProcessor):
                 command=DawCommand("transfer", "", {}),
                 success=False,
                 error="dawproject package not installed",
+            )]
+
+        if (
+            self._template_path
+            and output_path
+            and os.path.normcase(os.path.realpath(output_path))
+            == os.path.normcase(os.path.realpath(self._template_path))
+        ):
+            return [DawCommandResult(
+                command=DawCommand("save_project", output_path, {}),
+                success=False,
+                error="Choose a different output path to preserve the DAWproject template.",
             )]
 
         try:
