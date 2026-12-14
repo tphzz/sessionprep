@@ -922,7 +922,7 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
             "Leave empty if every client project lives on a different drive or folder.",
         ),
         interactions=(
-            "Required when enqueueing Pro Tools sessions in Batch Mode.",
+            "Applies identically to normal Create and Batch Mode (Enqueue >> prompts once when empty so Run Batch stays unattended).",
         ),
         impact_scope="phase3",
     ),
@@ -1374,6 +1374,7 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         ),
         interactions=(
             "Each template's individual .dawproject template path and fader ceiling are set in Mix Templates below.",
+            "Applies identically to normal Create and Batch Mode (Enqueue >> prompts once when empty so Run Batch stays unattended).",
         ),
         impact_scope="phase3",
     ),
@@ -1658,6 +1659,9 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         when_to_adjust=(
             "Set to your main REAPER projects folder for one-click Phase 3 creation.",
             "Leave empty if each client project lives in a different folder.",
+        ),
+        interactions=(
+            "Applies identically to normal Create and Batch Mode (Enqueue >> prompts once when empty so Run Batch stays unattended).",
         ),
         impact_scope="phase3",
     ),

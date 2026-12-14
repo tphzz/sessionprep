@@ -1135,20 +1135,15 @@ class DawTransferController(QObject):
             verb = "Enqueue project into batch queue" if batch_mode else "Create project directly in configured folder"
             self.page.transfer_action.setToolTip(f"{verb}\nDestination: {dest}")
             return
-        if batch_mode:
-            if str(getattr(proc, "id", "")).startswith("protools"):
-                self.page.transfer_action.setToolTip(
-                    "Batch mode requires a configured Pro Tools Project directory in Preferences."
-                )
-            else:
-                self.page.transfer_action.setToolTip(
-                    "Enqueue project into batch queue (uses session output folder when Project directory is empty)."
-                )
-            return
         kind = self._processor_output_kind(proc)
         noun = "parent folder" if kind == "folder" else "file location"
         start = self._prompt_start_dir()
         hint = f"\nStarts in: {start}" if start else ""
+        if batch_mode:
+            self.page.transfer_action.setToolTip(
+                f"Prompts once for {noun} when enqueueing '{project_name}' (Project directory is empty){hint}"
+            )
+            return
         self.page.transfer_action.setToolTip(
             f"Prompts for {noun} to save '{project_name}' (Project directory is empty){hint}"
         )
@@ -1166,14 +1161,6 @@ class DawTransferController(QObject):
             return True
         project_dir = (processor.project_dir or "").strip()
         if not project_dir:
-            if self._shell.is_batch_mode() and str(getattr(processor, "id", "")).startswith("protools"):
-                QMessageBox.critical(
-                    parent,
-                    "Project Directory Not Set",
-                    f"A 'Project directory' must be configured in {processor.name} preferences "
-                    "before enqueueing a Pro Tools project in Batch Mode.",
-                )
-                return False
             return True
         if not os.path.isdir(project_dir):
             QMessageBox.critical(
@@ -1183,7 +1170,7 @@ class DawTransferController(QObject):
                 "Please create it or specify a different directory in Preferences.",
             )
             return False
-        if str(getattr(processor, "id", "")).startswith("protools") and os.path.exists(
+        if str(getattr(processor, "id", "")).startswith("protools") and os.path.lexists(
             os.path.join(project_dir, project_name)
         ):
             QMessageBox.warning(
@@ -1258,13 +1245,56 @@ class DawTransferController(QObject):
         )
         return config
 
+    @staticmethod
+    def _confirm_folder_collision(parent: Any, target_path: str, *, allow_overwrite: bool) -> bool:
+        project_folder = os.path.dirname(target_path)
+        if project_folder and os.path.isfile(project_folder):
+            QMessageBox.warning(
+                parent,
+                "Project Already Exists",
+                f"A file already exists at the project folder path:\n\n{project_folder}\n\n"
+                "Please choose a different project name or parent folder.",
+            )
+            return False
+        folder_non_empty = False
+        if project_folder and os.path.isdir(project_folder):
+            try:
+                with os.scandir(project_folder) as entries:
+                    folder_non_empty = next(entries, None) is not None
+            except OSError:
+                folder_non_empty = True
+        if (target_path and os.path.lexists(target_path)) or folder_non_empty:
+            if not allow_overwrite:
+                QMessageBox.warning(
+                    parent,
+                    "Project Already Exists",
+                    f"A project already exists at:\n\n{target_path}\n\n"
+                    "Batch Mode does not overwrite existing projects. Please choose a different project name or parent folder.",
+                )
+                return False
+            answer = QMessageBox.question(
+                parent,
+                "Overwrite Existing Project?",
+                f"A project already exists at:\n\n{target_path}\n\nOverwrite the existing project files?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            return answer == QMessageBox.StandardButton.Yes
+        return True
+
     def _confirm_destination_collision(
-        self, processor: Any, parent_dir: str, target_path: str, project_name: str
+        self,
+        processor: Any,
+        parent_dir: str,
+        target_path: str,
+        project_name: str,
+        *,
+        allow_overwrite: bool = True,
     ) -> bool:
         """Guard against silently overwriting an existing project folder or file."""
         parent = self._shell.dialog_parent()
         if str(getattr(processor, "id", "")).startswith("protools"):
-            if project_name and os.path.exists(os.path.join(parent_dir, project_name)):
+            if project_name and os.path.lexists(os.path.join(parent_dir, project_name)):
                 QMessageBox.warning(
                     parent,
                     "Project Already Exists",
@@ -1275,34 +1305,17 @@ class DawTransferController(QObject):
             return True
 
         if self._processor_output_kind(processor) == "folder":
-            project_folder = os.path.dirname(target_path)
-            if project_folder and os.path.isfile(project_folder):
+            return self._confirm_folder_collision(parent, target_path, allow_overwrite=allow_overwrite)
+
+        if target_path and os.path.lexists(target_path):
+            if not allow_overwrite:
                 QMessageBox.warning(
                     parent,
                     "Project Already Exists",
-                    f"A file already exists at the project folder path:\n\n{project_folder}\n\n"
-                    "Please choose a different project name or parent folder.",
+                    f"A file already exists at:\n\n{target_path}\n\n"
+                    "Batch Mode does not overwrite existing files. Please choose a different project name.",
                 )
                 return False
-            folder_non_empty = False
-            if project_folder and os.path.isdir(project_folder):
-                try:
-                    with os.scandir(project_folder) as entries:
-                        folder_non_empty = next(entries, None) is not None
-                except OSError:
-                    folder_non_empty = True
-            if (target_path and os.path.exists(target_path)) or folder_non_empty:
-                answer = QMessageBox.question(
-                    parent,
-                    "Overwrite Existing Project?",
-                    f"A project already exists at:\n\n{target_path}\n\nOverwrite the existing project files?",
-                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                    QMessageBox.StandardButton.No,
-                )
-                return answer == QMessageBox.StandardButton.Yes
-            return True
-
-        if target_path and os.path.exists(target_path):
             answer = QMessageBox.question(
                 parent,
                 "Overwrite Existing File?",
@@ -1314,7 +1327,12 @@ class DawTransferController(QObject):
         return True
 
     def _prompt_for_output_path(
-        self, processor: Any, snapshot: SessionContext, project_name: str
+        self,
+        processor: Any,
+        snapshot: SessionContext,
+        project_name: str,
+        *,
+        allow_overwrite: bool = True,
     ) -> str | None:
         parent = self._shell.dialog_parent()
         start_dir = self._prompt_start_dir()
@@ -1327,7 +1345,17 @@ class DawTransferController(QObject):
                 initial_path,
                 file_filter,
             )
-            return path if path else None
+            if not path:
+                return None
+            if not allow_overwrite and os.path.lexists(path):
+                QMessageBox.warning(
+                    parent,
+                    "Project Already Exists",
+                    f"A file already exists at:\n\n{path}\n\n"
+                    "Batch Mode does not overwrite existing files. Please choose a different location or name.",
+                )
+                return None
+            return path
 
         base_title = processor.output_dialog_title or "Select Parent Folder"
         title = f"{base_title} \u2014 '{project_name}'" if project_name else base_title
@@ -1335,26 +1363,35 @@ class DawTransferController(QObject):
         if not chosen_dir:
             return None
         target_path = self._resolve_in_dir(processor, chosen_dir, snapshot)
-        if not self._confirm_destination_collision(processor, chosen_dir, target_path, project_name):
+        if not self._confirm_destination_collision(
+            processor, chosen_dir, target_path, project_name, allow_overwrite=allow_overwrite,
+        ):
             return None
         return target_path
 
     def resolve_output_path(
         self, processor: Any, snapshot: SessionContext, *, batch_mode: bool
     ) -> str | None:
-        """Compute a processor's output path, saving directly when Project directory is set."""
-        if batch_mode:
-            return processor.default_output_path(snapshot)
+        """Compute a processor's output path for interactive Create or Batch enqueue.
 
+        When ``project_dir`` is configured, saves directly without a file/folder dialog.
+        When empty, prompts once (even on Batch enqueue) so all DAWs behave identically
+        while keeping batch execution itself 100% unattended.
+        """
+        allow_overwrite = not batch_mode
         configured_dir = (getattr(processor, "project_dir", "") or "").strip()
         project_name = (snapshot.project_name or "").strip()
         if configured_dir:
             target_path = self._resolve_in_dir(processor, configured_dir, snapshot)
-            if not self._confirm_destination_collision(processor, configured_dir, target_path, project_name):
+            if not self._confirm_destination_collision(
+                processor, configured_dir, target_path, project_name, allow_overwrite=allow_overwrite,
+            ):
                 return None
             return target_path
 
-        return self._prompt_for_output_path(processor, snapshot, project_name)
+        return self._prompt_for_output_path(
+            processor, snapshot, project_name, allow_overwrite=allow_overwrite,
+        )
 
     def _do_transfer(self, processor: Any, source: SessionContext, snapshot: SessionContext) -> None:
         if self._state.session is not source:

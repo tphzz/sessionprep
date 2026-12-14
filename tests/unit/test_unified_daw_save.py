@@ -344,48 +344,57 @@ def test_protools_offline_transfer_uses_explicit_output_path_when_project_dir_em
     assert (chosen_parent / "FreePlaceMix" / "Audio Files").is_dir()
 
 
-def test_batch_mode_validation_and_create_tooltip_destination_preview(
+def test_batch_mode_matches_interactive_prompts_for_all_daws_and_blocks_overwrites(
     qapp, tmp_path: Path, monkeypatch
 ):
     rp_dir = tmp_path / "reaper_root"
+    chosen = tmp_path / "batch_chosen"
     rp_dir.mkdir()
+    chosen.mkdir()
     ctrl, state, shell = _make_controller(
         tmp_path, protools_dir="", reaper_dir=str(rp_dir), dawproject_dir="", batch_mode=True,
     )
     try:
-        criticals: list[str] = []
-        monkeypatch.setattr(QMessageBox, "critical", lambda _p, title, _m: criticals.append(title))
         pt = next(p for p in state.daw_processors if isinstance(p, ProToolsDawProcessor))
         rp = next(p for p in state.daw_processors if isinstance(p, ReaperDawProcessor))
         dp = next(p for p in state.daw_processors if isinstance(p, DawProjectDawProcessor))
 
-        # Batch mode requires configured Pro Tools project_dir, while REAPER & DAWproject resolve non-interactively
-        assert ctrl._validate_transfer_target(pt, "SongA") is False
-        assert criticals == ["Project Directory Not Set"]
+        # All 3 DAWs allow empty project_dir in Batch Mode and prompt once on Enqueue
+        assert ctrl._validate_transfer_target(pt, "SongA") is True
         assert ctrl._validate_transfer_target(rp, "SongA") is True
         assert ctrl._validate_transfer_target(dp, "SongA") is True
 
+        monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *_a: str(chosen))
+        monkeypatch.setattr(
+            QFileDialog, "getSaveFileName", lambda *_a: (str(chosen / "SongA.dawproject"), ""),
+        )
         snap = SessionContext(
-            tracks=[],
-            config={"_source_dir": state.source_dir, "_output_folder": "sp_02_prepared"},
-            project_name="SongA",
+            tracks=[], config={"_source_dir": state.source_dir}, project_name="SongA",
         )
+        assert ctrl.resolve_output_path(pt, snap, batch_mode=True) == str(chosen / "SongA" / "SongA.ptx")
         assert ctrl.resolve_output_path(rp, snap, batch_mode=True) == str(rp_dir / "SongA" / "SongA.rpp")
-        assert ctrl.resolve_output_path(dp, snap, batch_mode=True) == str(
-            Path(state.source_dir) / "sp_02_prepared" / "SongA.dawproject"
-        )
+        assert ctrl.resolve_output_path(dp, snap, batch_mode=True) == str(chosen / "SongA.dawproject")
 
-        # Interactive tooltip updates cleanly for configured vs empty project_dir and project name edits
-        shell.batch_mode = False
+        # Batch Mode refuses overwriting existing REAPER or DAWproject outputs at Enqueue time
+        warnings: list[str] = []
+        monkeypatch.setattr(QMessageBox, "warning", lambda _p, title, _m: warnings.append(title))
+        (rp_dir / "SongA").mkdir()
+        (rp_dir / "SongA" / "SongA.rpp").write_text("<REAPER_PROJECT\n>", encoding="utf-8")
+        (chosen / "SongA.dawproject").write_bytes(b"existing")
+        assert ctrl.resolve_output_path(rp, snap, batch_mode=True) is None
+        assert ctrl.resolve_output_path(dp, snap, batch_mode=True) is None
+        assert warnings == ["Project Already Exists", "Project Already Exists"]
+
+        # Tooltip updates cleanly in both Batch Mode and normal mode
         ctrl.page.project_name_edit.setText("AlbumTrack01")
+        state.active_daw_processor = pt
+        ctrl.update_lifecycle_buttons()
+        assert "Prompts once for parent folder when enqueueing" in ctrl.page.transfer_action.toolTip()
+
+        shell.batch_mode = False
         state.active_daw_processor = rp
         ctrl.update_lifecycle_buttons()
         assert str(rp_dir / "AlbumTrack01" / "AlbumTrack01.rpp") in ctrl.page.transfer_action.toolTip()
-
-        state.active_daw_processor = pt
-        ctrl.update_lifecycle_buttons()
-        tip = ctrl.page.transfer_action.toolTip()
-        assert "Prompts for parent folder" in tip and "AlbumTrack01" in tip
     finally:
         _cleanup(ctrl)
 
@@ -408,18 +417,44 @@ def test_dawproject_transfer_refuses_to_overwrite_its_own_template(tmp_path: Pat
     )
 
 
-def test_protools_batch_output_path_avoids_existing_parent_collision(qapp, tmp_path: Path):
+def test_protools_batch_output_path_and_open_project_folder_with_empty_project_dir(
+    qapp, tmp_path: Path, monkeypatch
+):
+    from PySide6.QtGui import QDesktopServices
+    from PySide6.QtWidgets import QMainWindow
+
+    from sessionprepgui.batch.controller import BatchQueueController
+    from sessionprepgui.batch.panel import BatchItem
+
     pt_dir = tmp_path / "pt_batch_root"
     pt_dir.mkdir()
-    ctrl, state, _shell = _make_controller(tmp_path, protools_dir=str(pt_dir), batch_mode=True)
+    ctrl, state, shell = _make_controller(tmp_path, protools_dir=str(pt_dir), batch_mode=True)
+    win = QMainWindow()
+    batch_ctrl = BatchQueueController(state, shell, win, on_restore_session=lambda _s: False)
     try:
         pt = next(p for p in state.daw_processors if isinstance(p, ProToolsDawProcessor))
         snap = SessionContext(tracks=[], config={}, project_name="BatchSong")
         out_path = ctrl.resolve_output_path(pt, snap, batch_mode=True)
         expected = pt_dir / "BatchSong" / "BatchSong.ptx"
         assert out_path == str(expected)
-        # BatchManager._process_next checks os.path.lexists(item.output_path); must be False before transfer
         assert not expected.exists()
         assert Path(out_path).parent == pt_dir / "BatchSong"
+
+        # Open Project Folder works for free-placed items even when processor project_dir is empty
+        pt.configure({"protools_transfer_backend": "offline_ptx", "protools_project_dir": ""})
+        free_parent = tmp_path / "free_batch_dest"
+        free_parent.mkdir()
+        opened: list[str] = []
+        monkeypatch.setattr(QDesktopServices, "openUrl", lambda url: (opened.append(url.toLocalFile()) or True))
+        item = BatchItem(
+            id="b1", project_name="FreeSong", daw_processor_id=pt.id, daw_processor_name=pt.name,
+            output_path=str(free_parent / "FreeSong" / "FreeSong.ptx"), session_state={},
+        )
+        batch_ctrl.open_project_folder(item)
+        assert Path(opened[-1]) == free_parent
+        (free_parent / "FreeSong").mkdir()
+        batch_ctrl.open_project_folder(item)
+        assert Path(opened[-1]) == free_parent / "FreeSong"
     finally:
+        dispose_window(win)
         _cleanup(ctrl)
