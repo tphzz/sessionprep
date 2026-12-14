@@ -383,6 +383,8 @@ class TrackTableController(QObject):
     ) -> tuple[str, float, float]:
         from sessionpreplib.daw_processors.dawproject import DawProjectDawProcessor
         from sessionpreplib.daw_processors.protools import ProToolsDawProcessor
+        from sessionpreplib.daw_processors.reaper import ReaperDawProcessor
+        from sessionpreplib.daw_processors.reaper_signal_flow import normalize_reaper_gain_mode
         from sessionpreplib.signal_flow import resolve_effective_gain_mode
 
         active_dp = self._state.active_daw_processor
@@ -397,6 +399,21 @@ class TrackTableController(QObject):
                 and bool(flat.get("protools_stage_bus_faders", True))
             )
             return mode, (self._read_leaf_shift_db(dp_state) if can_shift else 0.0), 12.0
+        if isinstance(active_dp, ReaperDawProcessor):
+            flat = self._state.flat_config()
+            raw_mode = normalize_reaper_gain_mode(flat.get("reaper_gain_mode"))
+            mode = resolve_effective_gain_mode(raw_mode, gain_staging_mode=gs_mode)
+            ceiling = float(active_dp.fader_ceiling_db)
+            stage_buses = gs_mode != GAIN_STAGING_OFF and bool(flat.get("reaper_stage_bus_faders", True))
+            can_shift = stage_buses and (
+                mode == "clip_gain_and_fader"
+                or (
+                    bool(flat.get("reaper_apply_trim_gain", True))
+                    and bool(flat.get("reaper_insert_track_trim", False))
+                    and mode == "trim_and_fader"
+                )
+            )
+            return mode, (self._read_leaf_shift_db(dp_state) if can_shift else 0.0), ceiling
         if isinstance(active_dp, DawProjectDawProcessor):
             flat = self._state.flat_config()
             raw_mode = str(flat.get("dawproject_gain_mode", "trim_and_fader"))
@@ -618,9 +635,9 @@ class TrackTableController(QObject):
         )
         fg_item.setForeground(QColor(fg_color))
         if shifted_row:
-            from sessionpreplib.daw_processors.dawproject import DawProjectDawProcessor
+            from ..daw.capabilities import capabilities_for_processor
 
-            bus_word = "buses" if isinstance(self._state.active_daw_processor, DawProjectDawProcessor) else "busses"
+            bus_word = capabilities_for_processor(self._state.active_daw_processor).bus_plural
             fg_item.setToolTip(
                 f"Includes {leaf_shift_db:+.1f} dB global leaf headroom shift so downstream {bus_word} converge."
             )
@@ -630,21 +647,56 @@ class TrackTableController(QObject):
     def _fmt_signed_db(val: float) -> str:
         return "0.0 dB" if abs(val) < 0.05 else f"{val:+.1f} dB"
 
+    def _format_plan_display(
+        self, staging: Any, gain_mode: str, *, clip_modes: tuple[str, ...],
+    ) -> tuple[str, float, str, float]:
+        pre_gain = staging.clip_gain_db if gain_mode in clip_modes else staging.trim_gain_db
+        if abs(staging.baked_gain_db) >= 0.05 and abs(pre_gain) < 0.05:
+            pre_text = "0.0 dB (baked)"
+        else:
+            pre_text = self._fmt_signed_db(pre_gain)
+        return pre_text, pre_gain, self._fmt_signed_db(staging.fader_db), staging.fader_db
+
+    def _fallback_gain_display(
+        self, clip_gain: float, fader_gain: float, gain_mode: str, *, apply_trim: bool,
+    ) -> tuple[str, float, str, float]:
+        if gain_mode in ("none", "fader_only"):
+            return "0.0 dB", 0.0, "0.0 dB", 0.0
+        if gain_mode in ("trim_and_fader", "trim_unity") and not apply_trim:
+            return "0.0 dB", 0.0, "0.0 dB", 0.0
+        if gain_mode in ("trim_unity", "clip_gain_unity"):
+            fader_gain = 0.0
+        return self._fmt_signed_db(clip_gain), clip_gain, self._fmt_signed_db(fader_gain), fader_gain
+
     def _setup_gain_display(self, track: Any, pr: Any, pt_gain_mode: str) -> tuple[str, float, str, float]:
         from sessionpreplib.daw_processors.dawproject import DawProjectDawProcessor
         from sessionpreplib.daw_processors.dawproject_signal_flow import resolve_dawproject_track_staging
         from sessionpreplib.daw_processors.protools import ProToolsDawProcessor
-        from sessionpreplib.daw_processors.protools_ptx import (
-            GAIN_MODE_CLIP_UNITY,
-            GAIN_MODE_FADER_ONLY,
-            GAIN_MODE_NONE,
-            resolve_protools_track_staging,
-        )
+        from sessionpreplib.daw_processors.protools_ptx import resolve_protools_track_staging
+        from sessionpreplib.daw_processors.reaper import ReaperDawProcessor
+        from sessionpreplib.daw_processors.reaper_signal_flow import resolve_reaper_track_staging
 
         dp = self._state.active_daw_processor
         session = self._state.session
         clip_gain = pr.gain_db if pr else 0.0
         fader_gain = pr.data.get("fader_offset", 0.0) if pr else 0.0
+        if isinstance(dp, ReaperDawProcessor) and track is not None and session is not None:
+            flat = self._state.flat_config()
+            apply_trim = bool(flat.get("reaper_apply_trim_gain", True)) and bool(
+                flat.get("reaper_insert_track_trim", False)
+            )
+            try:
+                rp_staging = resolve_reaper_track_staging(
+                    session, track, gain_mode=pt_gain_mode,
+                    apply_trim_gain=apply_trim, fader_ceiling_db=float(dp.fader_ceiling_db),
+                )
+            except ValueError:
+                rp_staging = None
+            if rp_staging is not None:
+                return self._format_plan_display(
+                    rp_staging, pt_gain_mode, clip_modes=("clip_gain_and_fader", "clip_gain_unity"),
+                )
+            return self._fallback_gain_display(clip_gain, fader_gain, pt_gain_mode, apply_trim=apply_trim)
         if isinstance(dp, DawProjectDawProcessor) and track is not None and session is not None:
             flat = self._state.flat_config()
             topo = self._on_get_dawproject_topology() if self._on_get_dawproject_topology is not None else None
@@ -664,40 +716,20 @@ class TrackTableController(QObject):
             except ValueError:
                 dp_staging = None
             if dp_staging is not None:
-                pre_gain = (
-                    dp_staging.clip_gain_db
-                    if pt_gain_mode in ("clip_gain_and_fader", "clip_gain_unity")
-                    else dp_staging.trim_gain_db
+                return self._format_plan_display(
+                    dp_staging, pt_gain_mode, clip_modes=("clip_gain_and_fader", "clip_gain_unity"),
                 )
-                if abs(dp_staging.baked_gain_db) >= 0.05 and abs(pre_gain) < 0.05:
-                    pre_text = "0.0 dB (baked)"
-                else:
-                    pre_text = self._fmt_signed_db(pre_gain)
-                return pre_text, pre_gain, self._fmt_signed_db(dp_staging.fader_db), dp_staging.fader_db
-            if pt_gain_mode in (GAIN_MODE_NONE, GAIN_MODE_FADER_ONLY):
-                return "0.0 dB", 0.0, "0.0 dB", 0.0
-            if pt_gain_mode in ("trim_and_fader", "trim_unity") and not apply_trim:
-                return "0.0 dB", 0.0, "0.0 dB", 0.0
-            if pt_gain_mode in ("trim_unity", GAIN_MODE_CLIP_UNITY):
-                fader_gain = 0.0
-            return self._fmt_signed_db(clip_gain), clip_gain, self._fmt_signed_db(fader_gain), fader_gain
+            return self._fallback_gain_display(clip_gain, fader_gain, pt_gain_mode, apply_trim=apply_trim)
         if isinstance(dp, ProToolsDawProcessor) and track is not None and session is not None:
             try:
                 staging = resolve_protools_track_staging(session, track, gain_mode=pt_gain_mode)
             except ValueError:
                 staging = None
             if staging is not None:
-                if abs(staging.baked_gain_db) >= 0.05 and abs(staging.clip_gain_db) < 0.05:
-                    clip_text = "0.0 dB (baked)"
-                else:
-                    clip_text = self._fmt_signed_db(staging.clip_gain_db)
-                return clip_text, staging.clip_gain_db, self._fmt_signed_db(staging.fader_db), staging.fader_db
-            if pt_gain_mode == GAIN_MODE_NONE:
-                clip_gain, fader_gain = 0.0, 0.0
-            elif pt_gain_mode == GAIN_MODE_CLIP_UNITY:
-                fader_gain = 0.0
-            elif pt_gain_mode == GAIN_MODE_FADER_ONLY:
-                clip_gain, fader_gain = 0.0, 0.0
+                return self._format_plan_display(
+                    staging, "clip_gain_and_fader", clip_modes=("clip_gain_and_fader",),
+                )
+            return self._fallback_gain_display(clip_gain, fader_gain, pt_gain_mode, apply_trim=False)
         return self._fmt_signed_db(clip_gain), clip_gain, self._fmt_signed_db(fader_gain), fader_gain
 
     # ── Mode & gain overrides ────────────────────────────────────────────

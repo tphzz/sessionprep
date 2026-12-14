@@ -601,6 +601,10 @@ def build_structured_defaults() -> dict[str, Any]:
         elif dp.id == "protools":
             structured["daw_processors"].setdefault(dp.id, {})
             structured["daw_processors"][dp.id].setdefault("protools_templates", [])
+        # REAPER: include templates list default
+        elif dp.id == "reaper":
+            structured["daw_processors"].setdefault(dp.id, {})
+            structured["daw_processors"][dp.id].setdefault("reaper_templates", [])
 
     return structured
 
@@ -794,8 +798,9 @@ def _validate_daw_templates(dp_id: str, section: dict[str, Any]) -> list[ConfigF
         if not isinstance(template, dict) or any(not isinstance(template.get(f, ""), str) for f in fields):
             errors.append(ConfigFieldError(f"{path}[{index}]", template, "Invalid template row."))
             continue
-        if dp_id == "dawproject":
-            ceiling = template.get("fader_ceiling_db", 6.0)
+        if dp_id in ("dawproject", "reaper"):
+            default_ceil = 12.0 if dp_id == "reaper" else 6.0
+            ceiling = template.get("fader_ceiling_db", default_ceil)
             try:
                 valid = not isinstance(ceiling, bool) and math.isfinite(float(ceiling))
             except (TypeError, ValueError, OverflowError):
@@ -843,7 +848,7 @@ def validate_structured_config(
         dp = dp_map.get(dp_id)
         if dp is None or not isinstance(section, dict):
             continue
-        if dp_id in ("protools", "dawproject"):
+        if dp_id in ("protools", "dawproject", "reaper"):
             errors.extend(_validate_daw_templates(dp_id, section))
         errors.extend(_prefix_errors(f"daw_processors.{dp_id}", validate_param_values(dp.config_params(), section)))
     return errors

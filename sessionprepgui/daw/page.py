@@ -34,6 +34,7 @@ from ..tracks.table_widgets import (
 )
 from ..waveform import WaveformPanel
 from .gap_mode_selector import StrippedGapsModeSelector
+from .capabilities import capabilities_for_mode
 from .signal_flow_panel import SignalFlowPanel
 from .strip_bar import StripSilenceSubBar
 
@@ -479,19 +480,20 @@ class DawSetupPage(QWidget):
         self._routing_tab_layout.addWidget(self.folder_tree, 1)
         return tab
 
-    def set_daw_mode(self, mode: str) -> None:
+    def set_daw_mode(self, mode: str, *, is_blank_project: bool = False) -> None:
         """Toggle right-pane tabs, summary bar, setup Column 4 header, and enriched folder tree."""
-        enriched = mode in ("protools", "dawproject")
-        self.right_tabs.setTabEnabled(1, enriched)
+        caps = capabilities_for_mode(mode)
+        enriched = caps.enriched_tree
+        self.right_tabs.setTabEnabled(1, caps.supports_signal_flow)
         self.right_tabs.tabBar().setVisible(enriched)
         self.ptx_summary_bar.setVisible(enriched)
-        if mode != "dawproject":
+        if mode not in ("dawproject", "reaper"):
             self.no_donor_banner.hide()
         if mode != "protools":
             self.rollback_banner.hide()
-        if mode not in ("protools", "dawproject"):
+        if not enriched:
             self.offline_not_ready_banner.hide()
-        strip_supported = mode in ("protools", "dawproject")
+        strip_supported = caps.supports_strip_silence
         self.setup_table.setColumnHidden(7, not strip_supported)
         self.wf_panel.set_header_control_wanted(self.strip_toggle_btn, strip_supported)
         self.wf_panel.set_transport_control_visible(self.gap_mode_selector, strip_supported)
@@ -508,10 +510,9 @@ class DawSetupPage(QWidget):
         )
         self._routing_tab_layout.setContentsMargins(0, 6 if enriched else 0, 0, 0)
 
-        col4_label = "Slot 1 Trim" if mode == "dawproject" else "Clip Gain"
         hdr_item = self.setup_table.horizontalHeaderItem(4)
         if hdr_item is not None:
-            hdr_item.setText(col4_label)
+            hdr_item.setText(caps.default_gain_col_label)
 
         if not enriched:
             self.right_tabs.setCurrentIndex(0)
@@ -521,11 +522,10 @@ class DawSetupPage(QWidget):
             self.folder_tree.header().setStretchLastSection(True)
             return
         self.folder_tree.setColumnCount(4)
-        if mode == "dawproject":
-            labels = ["Folder / Track", "Bus Channel", "Slot 1 Trim (VST3)", "Output Routing"]
+        labels = caps.folder_tree_headers(is_blank_project=is_blank_project)
+        if mode in ("dawproject", "reaper"):
             widths = (210, 110, 270, 220)
         else:
-            labels = ["Folder / Track", "Input Bus", "Planned Group & VCA", "Output Routing"]
             widths = (220, 115, 195, 210)
         self.folder_tree.setHeaderLabels(labels)
         hdr = self.folder_tree.header()

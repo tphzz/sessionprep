@@ -111,7 +111,7 @@ def _fmt_pair(pk: Any, rms: Any, rms_off: float) -> str:
 
 def _role_badge(role: str, node: dict[str, Any], *, daw_mode: str = "protools") -> tuple[str, str]:
     if role == "blocked":
-        return ("SLOT 1 BLOCKED" if daw_mode == "dawproject" else "SLOT A BLOCKED"), COLORS["problems"]
+        return ("SLOT 1 BLOCKED" if daw_mode in ("dawproject", "reaper") else "SLOT A BLOCKED"), COLORS["problems"]
     if node.get("is_overridden"):
         diff = _safe_float(node.get("recommended_fader_db")) - _safe_float(node.get("auto_fader_db"))
         return f"{_fmt_num(diff, signed=True)} \u26a0", _OVERRIDE_BORDER
@@ -141,13 +141,13 @@ def _card_metric_lines(
     daw_mode: str = "protools",
 ) -> list[tuple[str, str, str]]:
     """Return ``(label, value, color_hex)`` lines for one DAG node card."""
-    is_dp = daw_mode == "dawproject"
+    is_slot1 = daw_mode in ("dawproject", "reaper")
     if role == "blocked":
         in_txt = _fmt_pair(node.get("pre_insert_peak_db"), node.get("pre_insert_rms_db"), rms_off)
         return [
             ("In", in_txt, COLORS["text"]),
-            ("S1" if is_dp else "Slot A", "Occupied / Blocked", COLORS["problems"]),
-            ("Action", "Move plugin to Slot 2" if is_dp else "Move plugin to Slot B", COLORS["attention"]),
+            ("S1" if is_slot1 else "Slot A", "Occupied / Blocked", COLORS["problems"]),
+            ("Action", "Move plugin to Slot 2" if is_slot1 else "Move plugin to Slot B", COLORS["attention"]),
         ]
     if role == "leaf":
         baked = _safe_float(node.get("baked_gain_db"))
@@ -157,8 +157,10 @@ def _card_metric_lines(
         net = _fmt_num(node.get("net_gain_delta_db", 0.0), signed=True)
         if abs(baked) >= 0.05 and abs(cg) < 0.05 and abs(ltrim) < 0.05:
             lbl, src_v = "Bk / Fdr", _fmt_num(baked, signed=True)
-        elif is_dp or abs(ltrim) >= 0.05:
+        elif abs(ltrim) >= 0.05 or (daw_mode == "dawproject" and abs(cg) < 0.05):
             lbl, src_v = "S1 / Fdr", _fmt_num(ltrim, signed=True)
+        elif daw_mode == "reaper":
+            lbl, src_v = "IG / Fdr", _fmt_num(cg, signed=True)
         else:
             lbl, src_v = "CG / Fdr", _fmt_num(cg, signed=True)
         return [
@@ -198,7 +200,7 @@ def _card_metric_lines(
     )
     return [
         ("In", _fmt_pair(in_pk, in_rms, rms_off), COLORS["metadata"]),
-        ("S1" if is_dp else "Slot A", trim_txt, trim_col),
+        ("S1" if is_slot1 else "Slot A", trim_txt, trim_col),
         ("Ins", _fmt_pair(ins_pk, ins_rms, rms_off), COLORS["attention"] if ins_hot else COLORS["clean"]),
         ("Fdr", fdr_txt, fdr_col),
         ("Out", f"{_fmt_num(out_pk)}/{_fmt_num(out_rms, rms_off)} \u0394{_fmt_num(net_val, signed=True)}", net_col),
@@ -252,7 +254,7 @@ class _NodeCardItem(QGraphicsRectItem):
             return
         lines = [f"{self.node_name} ({n.get('track_type', '')})"]
         if n.get("slot_a_trim_plugin"):
-            slot_lbl = "Slot 1" if self._daw_mode == "dawproject" else "Slot A"
+            slot_lbl = "Slot 1" if self._daw_mode in ("dawproject", "reaper") else "Slot A"
             lines.append(f"{slot_lbl}: {n['slot_a_trim_plugin']} ({_fmt_num(n.get('recommended_trim_db', 0.0), signed=True)} dB)")
         if n.get("active_inserts"):
             lines.append("Inserts: " + ", ".join(str(x) for x in n["active_inserts"]))
@@ -645,7 +647,11 @@ class SignalFlowGraphView(QWidget):
         hdr_font.setPointSizeF(7.5)
         hdr_font.setBold(True)
         for _col, title, cx, _cw in layout.columns:
-            col_title = title.replace("SUBGROUP AUXES", "SUBMIX BUSES").replace("STEM AUXES", "STEM BUSES") if daw_mode == "dawproject" else title
+            col_title = title
+            if daw_mode in ("dawproject", "reaper"):
+                col_title = col_title.replace("SUBGROUP AUXES", "SUBMIX BUSES").replace("STEM AUXES", "STEM BUSES")
+            if daw_mode == "reaper":
+                col_title = col_title.replace("ROUTING FOLDERS", "FOLDER TRACKS")
             lbl = QGraphicsSimpleTextItem(col_title)
             lbl.setFont(hdr_font)
             lbl.setBrush(QBrush(QColor(COLORS["metadata"])))

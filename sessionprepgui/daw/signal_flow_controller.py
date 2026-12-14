@@ -26,6 +26,8 @@ from sessionpreplib.daw_processors.protools_ptx_preview import (
     inspect_protools_template_topology,
     preview_protools_signal_flow,
 )
+from sessionpreplib.daw_processors.reaper import ReaperDawProcessor
+from sessionpreplib.daw_processors.reaper_signal_flow import normalize_reaper_gain_mode
 from sessionpreplib.models import SessionContext, TrackContext
 from sessionpreplib.signal_flow import GAIN_MODE_TRIM_AND_FADER
 
@@ -114,6 +116,7 @@ class SignalFlowWorker(QThread):
         processor_id: str,
         daw_kind: str = "protools",
         silent_refresh: bool = False,
+        track_order: dict[str, list[str]] | None = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
@@ -127,11 +130,36 @@ class SignalFlowWorker(QThread):
         self._folders = deepcopy(folders)
         self._options = dict(options)
         self._bus_overrides = dict(bus_overrides)
+        self._track_order = deepcopy(track_order) if track_order else {}
 
     def _run_preview(self) -> Any:
         cb = lambda cur, tot, nm: self.progress.emit(  # noqa: E731
             cur, tot, f"Summing signal flow — evaluating {tot} nodes ({cur} / {tot}) · {nm}…"
         )
+        if self.daw_kind == "reaper":
+            is_blank = bool(self._options.get("is_blank_project", False))
+            proc = ReaperDawProcessor(
+                instance_id=self.processor_id,
+                template_path="" if is_blank else str(self._template_path),
+                fader_ceiling_db=float(self._options.get("fader_ceiling_db", 12.0)),
+                is_blank_project=is_blank,
+            )
+            reaper_state: dict[str, Any] = {
+                "folders": self._folders,
+                "assignments": self._assignments,
+                "bus_fader_overrides": self._bus_overrides,
+            }
+            if self._track_order:
+                reaper_state["track_order"] = self._track_order
+            self._session.daw_state[self.processor_id] = reaper_state
+            graph = proc.preview_signal_flow(
+                self._session,
+                progress_cb=cb,
+                cancel_cb=self.isInterruptionRequested,
+            )
+            if graph is None:
+                raise RuntimeError("No assigned tracks to simulate in REAPER Signal Flow.")
+            return graph
         if self.daw_kind == "dawproject":
             return preview_dawproject_signal_flow(
                 self._template_path,
@@ -195,6 +223,7 @@ class SignalFlowController(QObject):
         *,
         get_pt_options: Callable[[], dict[str, Any]],
         get_dp_options: Callable[[], dict[str, Any]] | None = None,
+        get_rp_options: Callable[[], dict[str, Any]] | None = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
@@ -203,6 +232,7 @@ class SignalFlowController(QObject):
         self._right_tabs = right_tabs
         self._get_pt_options = get_pt_options
         self._get_dp_options = get_dp_options
+        self._get_rp_options = get_rp_options
 
         self._worker: SignalFlowWorker | None = None
         self._topology_cache: dict[tuple[str, float, str], TemplateTopologySummary | DawProjectTopologySummary] = {}
@@ -265,9 +295,15 @@ class SignalFlowController(QObject):
         dp = self._state.active_daw_processor
         return dp if isinstance(dp, DawProjectDawProcessor) else None
 
-    def active_signal_flow_processor(self) -> ProToolsDawProcessor | DawProjectDawProcessor | None:
+    def active_reaper_processor(self) -> ReaperDawProcessor | None:
         dp = self._state.active_daw_processor
-        return dp if isinstance(dp, (ProToolsDawProcessor, DawProjectDawProcessor)) else None
+        return dp if isinstance(dp, ReaperDawProcessor) else None
+
+    def active_signal_flow_processor(
+        self,
+    ) -> ProToolsDawProcessor | DawProjectDawProcessor | ReaperDawProcessor | None:
+        dp = self._state.active_daw_processor
+        return dp if isinstance(dp, (ProToolsDawProcessor, DawProjectDawProcessor, ReaperDawProcessor)) else None
 
     def active_daw_mode(self) -> str:
         dp = self._state.active_daw_processor
@@ -275,10 +311,28 @@ class SignalFlowController(QObject):
             return "protools"
         if isinstance(dp, DawProjectDawProcessor):
             return "dawproject"
+        if isinstance(dp, ReaperDawProcessor):
+            return "reaper"
         return "basic"
 
     def _active_options(self) -> dict[str, Any]:
-        if self.active_daw_mode() == "dawproject":
+        mode = self.active_daw_mode()
+        if mode == "reaper":
+            if self._get_rp_options is not None:
+                return self._get_rp_options()
+            rp = self.active_reaper_processor()
+            return {
+                "gain_mode": normalize_reaper_gain_mode(None),
+                "insert_track_trim": False,
+                "trim_plugin": "jsfx_volume",
+                "apply_trim_gain": True,
+                "stage_bus_faders": True,
+                "pan_law_db": 0.0,
+                "remove_empty_folders": True,
+                "fader_ceiling_db": float(rp.fader_ceiling_db) if rp else 12.0,
+                "is_blank_project": bool(rp.is_blank_project) if rp else False,
+            }
+        if mode == "dawproject":
             if self._get_dp_options is not None:
                 return self._get_dp_options()
             dp = self.active_dawproject_processor()
@@ -297,14 +351,15 @@ class SignalFlowController(QObject):
     def _sync_panel_daw_context(self) -> dict[str, Any]:
         mode = self.active_daw_mode()
         opts = self._active_options()
-        ceil = float(opts.get("fader_ceiling_db", 6.0)) if mode == "dawproject" else 12.0
+        ceil = float(opts.get("fader_ceiling_db", 6.0 if mode == "dawproject" else 12.0))
         topo = self._current_topology
         has_cal = bool(isinstance(topo, DawProjectTopologySummary) and topo.has_calibrated_donor)
-        eff_apply = (
-            bool(opts.get("apply_trim_gain", True)) and has_cal
-            if mode == "dawproject"
-            else False
-        )
+        if mode == "reaper":
+            eff_apply = bool(opts.get("apply_trim_gain", True))
+        elif mode == "dawproject":
+            eff_apply = bool(opts.get("apply_trim_gain", True)) and has_cal
+        else:
+            eff_apply = False
         self._panel.set_daw_context(
             mode,
             fader_ceiling_db=ceil,
@@ -320,6 +375,11 @@ class SignalFlowController(QObject):
         if isinstance(dp, DawProjectDawProcessor):
             raw = (dp.template_path or "").strip()
             return Path(raw) if raw else None
+        if isinstance(dp, ReaperDawProcessor):
+            if dp.is_blank_project:
+                return None
+            raw = (dp.template_path or "").strip()
+            return Path(raw) if raw else None
         return None
 
     def _current_template_name(self) -> str:
@@ -332,7 +392,7 @@ class SignalFlowController(QObject):
 
     def refresh_template_topology(self) -> TemplateTopologySummary | DawProjectTopologySummary | None:
         dp = self.active_signal_flow_processor()
-        if dp is None:
+        if dp is None or isinstance(dp, ReaperDawProcessor):
             self._current_topology = None
             return None
         tpl_path = self._active_template_path()
@@ -477,13 +537,17 @@ class SignalFlowController(QObject):
             self._panel.show_empty(assigned_count=0, folder_count=0)
             return
         tpl_path = self._active_template_path()
-        if tpl_path is None or not tpl_path.is_file():
-            detail = (
-                f"Could not locate .dawproject template '{tpl_path or dp.name}'. Check the template path in DAWproject preferences."
-                if isinstance(dp, DawProjectDawProcessor)
-                else f"Could not locate '{tpl_path or dp.name}'. Routing & Folders remains usable via PTSL cache, "
-                "and Create will still inspect the saved .ptx during transfer."
-            )
+        is_reaper_blank = isinstance(dp, ReaperDawProcessor) and dp.is_blank_project
+        if not is_reaper_blank and (tpl_path is None or not tpl_path.is_file()):
+            if isinstance(dp, ReaperDawProcessor):
+                detail = f"Could not locate .rpp template '{tpl_path or dp.name}'. Check the template path in REAPER preferences."
+            elif isinstance(dp, DawProjectDawProcessor):
+                detail = f"Could not locate .dawproject template '{tpl_path or dp.name}'. Check the template path in DAWproject preferences."
+            else:
+                detail = (
+                    f"Could not locate '{tpl_path or dp.name}'. Routing & Folders remains usable via PTSL cache, "
+                    "and Create will still inspect the saved .ptx during transfer."
+                )
             self._panel.show_error("Offline Signal Flow preview unavailable — template file not found", detail)
             return
         self._override_timer.stop()
@@ -492,10 +556,10 @@ class SignalFlowController(QObject):
         dp_state = self._dp_state()
         snapshot = _snapshot_session_for_preview(session, self._state.flat_config())
         worker = SignalFlowWorker(
-            tpl_path, snapshot, dp_state.get("assignments") or {}, dp_state.get("folders") or [],
+            tpl_path if tpl_path is not None else Path(), snapshot, dp_state.get("assignments") or {}, dp_state.get("folders") or [],
             opts, dp_state.get("bus_fader_overrides") or {},
             session_ref=session, processor_id=dp.id, daw_kind=self.active_daw_mode(),
-            silent_refresh=silent, parent=self,
+            silent_refresh=silent, track_order=dp_state.get("track_order") or None, parent=self,
         )
         worker.progress.connect(self._on_worker_progress)
         worker.completed.connect(self._on_worker_completed)

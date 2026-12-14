@@ -41,6 +41,7 @@ from ..controls import FormActionButton
 from ..icons import icon, icon_path
 from ..prefs.param_form import ConfigResetButton
 from ..theme import COLORS, FILE_COLOR_RMS_TARGET, FILE_COLOR_PEAK_CAPPED
+from .capabilities import capabilities_for_mode
 from .signal_flow_graph_view import SignalFlowGraphView
 
 _STACK_EMPTY = 0
@@ -72,7 +73,12 @@ _FLAT_LINK_QSS = (
     f'QPushButton[keyboardFocus="true"]:focus {{ border: 2px solid {COLORS["information"]}; }}'
     f"QPushButton:disabled {{ color: {COLORS['dim']}; }}"
 )
-_TRIM_SHORT_TAG = {"TrackControl": "TC", "Protility": "Pr", "Trim": "Tr"}
+_TRIM_SHORT_TAG = {
+    "TrackControl": "TC",
+    "Protility": "Pr",
+    "Trim": "Tr",
+    "JS: Volume Adjustment": "JSFX",
+}
 _PILL_WRAP_WIDTH = 640
 _PILL_UNWRAP_WIDTH = 664
 _CB_WRAP_WIDTH = 440
@@ -403,19 +409,20 @@ def _tier_heading(
     fader_ceiling_db: float = 12.0,
 ) -> str:
     if tier == 1:
-        return "TIER 1 \u00b7 ROUTING FOLDERS"
+        return "TIER 1 \u00b7 FOLDER TRACKS (ISBUS)" if daw_mode == "reaper" else "TIER 1 \u00b7 ROUTING FOLDERS"
     if tier == 3:
         return "TIER 3 \u00b7 MIX BUS & MASTER"
-    if daw_mode == "dawproject":
+    if daw_mode in ("dawproject", "reaper"):
+        bus_title = "SUBMIX & STEM BUSES" if daw_mode == "reaper" else "SUBMIX BUSES"
         if not has_trims:
-            return "TIER 2 \u00b7 SUBMIX BUSES"
+            return f"TIER 2 \u00b7 {bus_title}"
         if ignore_balance:
             return (
-                "TIER 2 \u00b7 SUBMIX BUSES \u00b7 Slot 1 Trim \u00b7 0 dB Faders"
+                f"TIER 2 \u00b7 {bus_title} \u00b7 Slot 1 Trim \u00b7 0 dB Faders"
                 if all_faders_unity
-                else "TIER 2 \u00b7 SUBMIX BUSES \u00b7 Slot 1 Trim \u00b7 Fader Staging"
+                else f"TIER 2 \u00b7 {bus_title} \u00b7 Slot 1 Trim \u00b7 Fader Staging"
             )
-        return f"TIER 2 \u00b7 SUBMIX BUSES \u00b7 Slot 1 Trim + Inverse Fader (\u2264 +{fader_ceiling_db:.1f} dB)"
+        return f"TIER 2 \u00b7 {bus_title} \u00b7 Slot 1 Trim + Inverse Fader (\u2264 +{fader_ceiling_db:.1f} dB)"
     if not has_trims:
         return "TIER 2 \u00b7 SUBGROUP & STEM AUXES"
     if ignore_balance:
@@ -549,7 +556,8 @@ def _format_slot_a_cell(
     node: dict[str, Any], staging_enabled: bool, *, daw_mode: str = "protools",
 ) -> tuple[str, str, bool]:
     if node.get("slot_a_blocked_error"):
-        return ("SLOT 1 BLOCKED" if daw_mode == "dawproject" else "SLOT A BLOCKED"), COLORS["problems"], True
+        slot_lbl = capabilities_for_mode(daw_mode).slot_label.upper()
+        return f"{slot_lbl} BLOCKED", COLORS["problems"], True
     if node.get("is_post_terminal"):
         return "\u2014 (exempt)", COLORS["metadata"], False
     if not staging_enabled:
@@ -582,7 +590,7 @@ def _node_notes(node: dict[str, Any], *, staging_enabled: bool = True, daw_mode:
     elif staging_enabled:
         strat = str(node.get("staging_strategy") or "")
         if node.get("staged") and trim_plug and strat in ("trim_and_fader", "trim_only"):
-            slot_lbl = "Slot 1" if daw_mode == "dawproject" else "Slot A"
+            slot_lbl = capabilities_for_mode(daw_mode).slot_label
             tag = " (auto-insert)" if node.get("slot_a_trim_auto_insert") else ""
             parts.append(f"{slot_lbl} {trim_plug}{tag}: {_format_db(_safe_float(node.get('recommended_trim_db')), signed=True)}")
         elif node.get("staged") and not node.get("is_overridden") and abs(_safe_float(node.get("recommended_fader_db"))) >= 0.05:
@@ -1000,18 +1008,21 @@ class SignalFlowPanel(QWidget):
         gain_mode: str = "",
     ) -> None:
         """Configure DAW-specific terminology, Slot 1 vs. Slot A headers, and fader ceiling."""
-        self._daw_mode = "dawproject" if daw_mode == "dawproject" else "protools"
+        self._daw_mode = daw_mode if daw_mode in ("dawproject", "reaper") else "protools"
+        caps = capabilities_for_mode(self._daw_mode)
         self._fader_ceiling_db = float(fader_ceiling_db) if math.isfinite(float(fader_ceiling_db)) else 12.0
         self._apply_trim_gain = bool(apply_trim_gain)
         self._gain_mode = str(gain_mode or "")
         col3_hdr = self.table.horizontalHeaderItem(3)
         if col3_hdr is not None:
-            col3_hdr.setText("Slot 1 Trim" if self._daw_mode == "dawproject" else "Slot A Trim")
+            col3_hdr.setText(f"{caps.slot_label} Trim")
         self.active_only_cb.setToolTip(
             "Hide silent or -\u221e dB parked submix buses"
-            if self._daw_mode == "dawproject"
+            if self._daw_mode in ("dawproject", "reaper")
             else "Hide silent or -\u221e dB parked parallel aux tracks"
         )
+        if self.stack.currentIndex() == _STACK_EMPTY:
+            self.empty_title.setText(f"Assign at least one track to a {caps.display_name} folder")
 
     def _open_bus_override_dialog(self, bus_name: str) -> None:
         if self._last_graph is None or not self._staging_enabled:
@@ -1102,7 +1113,7 @@ class SignalFlowPanel(QWidget):
         self.refresh_btn.setEnabled(assigned_count > 0)
         self.reset_all_btn.setEnabled(False)
         if assigned_count <= 0:
-            daw_label = "DAWproject" if self._daw_mode == "dawproject" else "Pro Tools"
+            daw_label = capabilities_for_mode(self._daw_mode).display_name
             self.empty_title.setText(f"Assign at least one track to a {daw_label} template folder")
             self.empty_detail.setText(
                 "Drag tracks into Routing Folders or click Auto-Assign to enable offline Signal Flow preview."
@@ -1245,7 +1256,8 @@ class SignalFlowPanel(QWidget):
         val = graph_dict.get("balance_validation") or {}
         status = str(val.get("status", "verified"))
         staged_cnt = _count_staged_buses(graph_dict, staging_enabled)
-        plural = "buses" if self._daw_mode == "dawproject" else "busses"
+        caps = capabilities_for_mode(self._daw_mode)
+        plural = caps.bus_plural
         bus_word = "bus" if staged_cnt == 1 else plural
         master_pk = _master_peak_db(graph_dict)
         if master_pk is not None and abs(master_pk) < 0.05:
@@ -1258,7 +1270,7 @@ class SignalFlowPanel(QWidget):
         if status == "error":
             return f"\u2715 Non-finite audio{master_s}  \u24d8", _ERR_BG, _ERR_BORDER, "#ff8888", str(val.get("summary") or "Non-finite audio quarantined")
         if status == "blocked":
-            slot_lbl = "Slot 1" if self._daw_mode == "dawproject" else "Slot A"
+            slot_lbl = caps.slot_label
             return f"\u2715 {slot_lbl} blocked{master_s}  \u24d8", _ERR_BG, _ERR_BORDER, "#ff8888", str(val.get("summary") or f"{slot_lbl} blocked")
         if not staging_enabled:
             return f"\u2139 Staging off{master_s}  \u24d8", _INFO_BG, _INFO_BORDER, "#78b7ff", "Bus staging disabled (read-only summed levels)"
@@ -1287,14 +1299,22 @@ class SignalFlowPanel(QWidget):
         conv: str,
     ) -> tuple[str, str]:
         val = graph_dict.get("balance_validation") or {}
+        caps = capabilities_for_mode(self._daw_mode)
         if self._daw_mode == "dawproject":
             headline = headline.replace("busses", "buses").replace("Slot A", "Slot 1")
             trim_lbl = "Calibrated" if self._apply_trim_gain else "Unity 0.0 dB"
             spec_line = f"Trim: {trim_lbl} \u00b7 Ceiling: +{self._fader_ceiling_db:.1f} dB \u00b7 Pan law: {pan_law:.1f} dB"
-            write_line = "Atomic .dawproject ZIP export (template preserved)."
+            write_line = caps.write_safety_note
+        elif self._daw_mode == "reaper":
+            headline = headline.replace("busses", "buses").replace("Slot A", "Slot 1")
+            spec_line = (
+                f"Targets: {target_pk:.1f} pk / {target_rms + rms_off:.1f} RMS \u00b7 "
+                f"Ceiling: +{self._fader_ceiling_db:.1f} dB \u00b7 Pan: {pan_law:.1f} dB"
+            )
+            write_line = caps.write_safety_note
         else:
             spec_line = f"Targets: {target_pk:.1f} dBFS pk / {target_rms + rms_off:.1f} dBFS RMS \u00b7 Pan law: {pan_law:.1f} dB"
-            write_line = "Atomic post-close .ptx write with rollback."
+            write_line = caps.write_safety_note
         unsim, plugin_count = _collect_unsimulated_inserts(graph_dict)
         total_ins = int(val.get("unsimulated_insert_count") or plugin_count)
         if total_ins > 0:
@@ -1374,11 +1394,11 @@ class SignalFlowPanel(QWidget):
         )
         summary_display = (
             summary.replace("busses", "buses").replace("Slot A", "Slot 1")
-            if self._daw_mode == "dawproject"
+            if self._daw_mode in ("dawproject", "reaper")
             else summary
         )
         self._balance_lbl.setText(f"{glyph}  {summary_display}")
-        slot_lbl = "Slot 1" if self._daw_mode == "dawproject" else "Slot A"
+        slot_lbl = capabilities_for_mode(self._daw_mode).slot_label
         tips: list[str] = []
         blocked_map = val.get("blocked_busses") or {}
         if isinstance(blocked_map, dict) and blocked_map:
@@ -1626,14 +1646,19 @@ class SignalFlowPanel(QWidget):
         if self._last_graph is None or not node_name:
             self.path_bar.hide()
             return
-        use_trim_lbl = self._daw_mode == "dawproject" and self._gain_mode not in (
+        if self._daw_mode == "reaper" and self._gain_mode in ("clip_gain_and_fader", "clip_gain_unity", ""):
+            leaf_pre_lbl = "IG"
+        elif self._daw_mode in ("dawproject", "reaper") and self._gain_mode not in (
             "clip_gain_and_fader",
             "clip_gain_unity",
-        )
+        ):
+            leaf_pre_lbl = "Trim"
+        else:
+            leaf_pre_lbl = "CG"
         trace = trace_signal_flow_path(
             self._last_graph,
             node_name,
-            leaf_pre_label="Trim" if use_trim_lbl else "CG",
+            leaf_pre_label=leaf_pre_lbl,
         )
         if not trace.equation_text:
             self.path_bar.hide()

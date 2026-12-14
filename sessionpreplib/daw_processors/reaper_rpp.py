@@ -1,0 +1,431 @@
+"""Pure-Python lossless REAPER (``.rpp``) AST parser, serializer, and ISBUS folder tree."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import math
+import uuid
+
+MIN_REAPER_DB: float = -150.0
+MAX_REAPER_DB: float = 200.0
+REAPER_ZERO_AMP_FLOOR: float = 10.0 ** (MIN_REAPER_DB / 20.0)
+
+
+@dataclass
+class RppLine:
+    """Single non-chunk line inside an RPP chunk, preserved verbatim unless edited."""
+
+    raw: str
+
+    @property
+    def tokens(self) -> list[str]:
+        return tokenize_rpp_line(self.raw)
+
+    @property
+    def keyword(self) -> str:
+        toks = self.tokens
+        return toks[0] if toks else ""
+
+
+@dataclass
+class RppChunk:
+    """Nested ``<TAG ...> ... >`` RPP chunk preserving child order verbatim."""
+
+    tag: str
+    args: list[str] = field(default_factory=list)
+    children: list[RppLine | RppChunk] = field(default_factory=list)
+    raw_header: str | None = None
+
+    def find_line(self, keyword: str) -> RppLine | None:
+        for child in self.children:
+            if isinstance(child, RppLine) and child.keyword == keyword:
+                return child
+        return None
+
+    def find_lines(self, keyword: str) -> list[RppLine]:
+        return [c for c in self.children if isinstance(c, RppLine) and c.keyword == keyword]
+
+    def find_chunk(self, tag: str) -> RppChunk | None:
+        for child in self.children:
+            if isinstance(child, RppChunk) and child.tag == tag:
+                return child
+        return None
+
+    def find_chunks(self, tag: str) -> list[RppChunk]:
+        return [c for c in self.children if isinstance(c, RppChunk) and c.tag == tag]
+
+    def set_line(self, keyword: str, tokens: list[str]) -> RppLine:
+        """Update the first matching line in-place or append a new formatted line."""
+        formatted = format_rpp_tokens([keyword, *tokens])
+        existing = self.find_line(keyword)
+        if existing is not None:
+            existing.raw = formatted
+            return existing
+        line = RppLine(formatted)
+        self.children.append(line)
+        return line
+
+
+@dataclass
+class RppTrackNode:
+    """Hierarchical node for a ``<TRACK>`` inside REAPER's positional ISBUS tree."""
+
+    uid: str
+    chunk: RppChunk
+    children: list[RppTrackNode] = field(default_factory=list)
+    was_folder: bool = False
+
+
+def new_reaper_guid() -> str:
+    """Return an uppercase braced REAPER GUID string ``{XXXXXXXX-...}``."""
+    return "{" + str(uuid.uuid4()).upper() + "}"
+
+
+def quote_rpp_token(value: str) -> str:
+    """Quote a token following REAPER's ``"`` / ``'`` / `` ` `` rules."""
+    if not value:
+        return '""'
+    needs_quote = any(ch in value for ch in (" ", "\t", '"', "'", "`")) or value.startswith(("<", ">"))
+    if not needs_quote:
+        return value
+    if '"' not in value:
+        return f'"{value}"'
+    if "'" not in value:
+        return f"'{value}'"
+    if "`" not in value:
+        return f"`{value}`"
+    escaped = value.replace("`", "'")
+    return f"`{escaped}`"
+
+
+def format_rpp_tokens(tokens: list[str]) -> str:
+    """Format a token list as a single REAPER RPP line."""
+    return " ".join(quote_rpp_token(tok) for tok in tokens)
+
+
+def tokenize_rpp_line(line: str) -> list[str]:
+    """Tokenize a single RPP line respecting REAPER's three quote delimiters."""
+    s = line.strip()
+    tokens: list[str] = []
+    i = 0
+    n = len(s)
+    while i < n:
+        while i < n and s[i] in (" ", "\t"):
+            i += 1
+        if i >= n:
+            break
+        if s[i] in ('"', "'", "`"):
+            quote = s[i]
+            i += 1
+            start = i
+            while i < n and s[i] != quote:
+                i += 1
+            tokens.append(s[start:i])
+            if i < n:
+                i += 1
+        else:
+            start = i
+            while i < n and s[i] not in (" ", "\t"):
+                i += 1
+            tokens.append(s[start:i])
+    return tokens
+
+
+def db_to_reaper_amp(db: float) -> float:
+    """Convert dB gain to REAPER linear amplitude (``<= -150 dB`` maps to ``0.0``)."""
+    if isinstance(db, bool):
+        return 0.0
+    val = float(db)
+    if not math.isfinite(val) or val <= MIN_REAPER_DB:
+        return 0.0
+    return float(10.0 ** (min(MAX_REAPER_DB, val) / 20.0))
+
+
+def reaper_amp_to_db(amp: float) -> float:
+    """Convert REAPER linear amplitude to dB (``<= 0`` clamps to ``MIN_REAPER_DB``)."""
+    if isinstance(amp, bool):
+        return MIN_REAPER_DB
+    val = float(amp)
+    if not math.isfinite(val) or val <= REAPER_ZERO_AMP_FLOOR:
+        return MIN_REAPER_DB
+    return float(20.0 * math.log10(val))
+
+
+def hex_color_to_peakcol(hex_rgb: str) -> int | None:
+    """Convert ``#rrggbb`` into REAPER ``PEAKCOL`` (``0x01BBGGRR``)."""
+    raw = (hex_rgb or "").strip().lstrip("#")
+    if len(raw) != 6:
+        return None
+    try:
+        r = int(raw[0:2], 16)
+        g = int(raw[2:4], 16)
+        b = int(raw[4:6], 16)
+    except ValueError:
+        return None
+    return 0x01000000 | (b << 16) | (g << 8) | r
+
+
+def parse_rpp(text: str) -> RppChunk:
+    """Parse a full ``.rpp`` text document into a root ``<REAPER_PROJECT>`` chunk."""
+    clean = text.lstrip("\ufeff")
+    stack: list[RppChunk] = []
+    root: RppChunk | None = None
+    for line_no, raw_line in enumerate(clean.splitlines(), 1):
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("<"):
+            toks = tokenize_rpp_line(stripped[1:])
+            if not toks:
+                raise ValueError(f"Line {line_no}: empty RPP chunk header '<'.")
+            chunk = RppChunk(tag=toks[0], args=toks[1:], raw_header=stripped)
+            if stack:
+                stack[-1].children.append(chunk)
+            else:
+                if root is not None:
+                    raise ValueError(f"Line {line_no}: unexpected second root chunk '<{chunk.tag}>'.")
+                root = chunk
+            stack.append(chunk)
+        elif stripped == ">":
+            if not stack:
+                raise ValueError(f"Line {line_no}: unexpected closing '>'.")
+            stack.pop()
+        else:
+            if not stack:
+                raise ValueError(f"Line {line_no}: content outside root chunk.")
+            stack[-1].children.append(RppLine(stripped))
+    if stack:
+        raise ValueError(f"Unclosed RPP chunk '<{stack[-1].tag}>' at end of file.")
+    if root is None or root.tag != "REAPER_PROJECT":
+        raise ValueError("Missing <REAPER_PROJECT> root chunk.")
+    return root
+
+
+def _emit_chunk(chunk: RppChunk, depth: int, out: list[str]) -> None:
+    indent = "  " * depth
+    if chunk.raw_header is not None:
+        out.append(f"{indent}{chunk.raw_header}")
+    elif chunk.args:
+        out.append(f"{indent}<{format_rpp_tokens([chunk.tag, *chunk.args])}")
+    else:
+        out.append(f"{indent}<{chunk.tag}")
+    child_indent = "  " * (depth + 1)
+    for child in chunk.children:
+        if isinstance(child, RppChunk):
+            _emit_chunk(child, depth + 1, out)
+        else:
+            out.append(f"{child_indent}{child.raw}")
+    out.append(f"{indent}>")
+
+
+def serialize_rpp(root: RppChunk) -> str:
+    """Serialize an ``RppChunk`` tree back into REAPER ``.rpp`` text."""
+    lines: list[str] = []
+    _emit_chunk(root, 0, lines)
+    return "\n".join(lines) + "\n"
+
+
+def track_name(track: RppChunk) -> str:
+    """Return a ``<TRACK>`` chunk's display name (or empty string)."""
+    line = track.find_line("NAME")
+    if line is None:
+        return ""
+    toks = line.tokens
+    return toks[1] if len(toks) > 1 else ""
+
+
+def track_guid(track: RppChunk, fallback_idx: int = 0) -> str:
+    """Return a ``<TRACK>`` chunk's ``TRACKID`` GUID or a deterministic fallback."""
+    line = track.find_line("TRACKID")
+    if line is not None and len(line.tokens) > 1 and line.tokens[1]:
+        return line.tokens[1]
+    return f"__track_{fallback_idx}"
+
+
+def track_isbus(track: RppChunk) -> tuple[int, int]:
+    """Return ``(mode, delta)`` parsed from a ``<TRACK>`` chunk's ``ISBUS`` line."""
+    line = track.find_line("ISBUS")
+    if line is None:
+        return (0, 0)
+    toks = line.tokens
+    try:
+        mode = int(toks[1]) if len(toks) > 1 else 0
+        delta = int(toks[2]) if len(toks) > 2 else 0
+    except ValueError as exc:
+        raise ValueError(f"Malformed ISBUS line on track '{track_name(track)}': {line.raw}") from exc
+    return (mode, delta)
+
+
+def track_volpan(track: RppChunk) -> tuple[float, float]:
+    """Return ``(fader_db, pan)`` from a ``<TRACK>`` chunk's ``VOLPAN`` line."""
+    line = track.find_line("VOLPAN")
+    if line is None:
+        return (0.0, 0.0)
+    toks = line.tokens
+    try:
+        amp = float(toks[1]) if len(toks) > 1 else 1.0
+        pan = float(toks[2]) if len(toks) > 2 else 0.0
+    except ValueError:
+        return (0.0, 0.0)
+    safe_pan = max(-1.0, min(1.0, pan)) if math.isfinite(pan) else 0.0
+    return (reaper_amp_to_db(amp), safe_pan)
+
+
+def set_track_fader_db(track: RppChunk, fader_db: float) -> None:
+    """Set a ``<TRACK>`` chunk's ``VOLPAN`` volume field while preserving remaining fields."""
+    amp_str = f"{db_to_reaper_amp(fader_db):.14f}"
+    line = track.find_line("VOLPAN")
+    if line is None:
+        track.set_line("VOLPAN", [amp_str, "0", "-1", "-1", "1"])
+        return
+    toks = line.tokens
+    rest = toks[2:] if len(toks) > 2 else ["0", "-1", "-1", "1"]
+    line.raw = format_rpp_tokens(["VOLPAN", amp_str, *rest])
+
+
+def track_mainsend(track: RppChunk) -> bool:
+    """Return True when ``MAINSEND`` sends to the parent folder / Master."""
+    line = track.find_line("MAINSEND")
+    if line is None or len(line.tokens) < 2:
+        return True
+    return line.tokens[1] != "0"
+
+
+def project_samplerate(root: RppChunk) -> int:
+    """Return integer ``SAMPLERATE`` from ``<REAPER_PROJECT>`` (default 48000)."""
+    line = root.find_line("SAMPLERATE")
+    if line is None or len(line.tokens) < 2:
+        return 48000
+    try:
+        raw = float(line.tokens[1])
+    except ValueError:
+        return 48000
+    if not math.isfinite(raw) or raw <= 0.0:
+        return 48000
+    return int(raw)
+
+
+def project_pan_law_db(root: RppChunk) -> float | None:
+    """Return project ``PANLAW`` in dB from ``<REAPER_PROJECT>``, or ``None`` if absent."""
+    line = root.find_line("PANLAW")
+    if line is None or len(line.tokens) < 2:
+        return None
+    try:
+        amp = float(line.tokens[1])
+    except ValueError:
+        return None
+    if not math.isfinite(amp) or amp <= 0.0:
+        return None
+    return round(reaper_amp_to_db(amp), 2)
+
+
+def extract_folder_tree(tracks: list[RppChunk]) -> list[RppTrackNode]:
+    """Convert flat ``<TRACK>`` chunks into a validated ISBUS folder hierarchy."""
+    roots: list[RppTrackNode] = []
+    stack: list[RppTrackNode] = []
+    seen_uids: set[str] = set()
+    for idx, trk in enumerate(tracks):
+        uid = track_guid(trk, idx)
+        while uid in seen_uids:
+            uid = f"{uid}_{idx}"
+        seen_uids.add(uid)
+        mode, delta = track_isbus(trk)
+        node = RppTrackNode(uid=uid, chunk=trk, was_folder=(mode == 1 and delta > 0))
+        if stack:
+            stack[-1].children.append(node)
+        else:
+            roots.append(node)
+        if mode == 1 and delta > 0:
+            if delta != 1:
+                raise ValueError(f"Unsupported ISBUS open delta {delta} on track '{track_name(trk)}'.")
+            stack.append(node)
+        elif mode == 2:
+            close_count = -delta if delta < 0 else 1
+            if close_count > len(stack):
+                raise ValueError(
+                    f"Unbalanced ISBUS close ({delta}) on track '{track_name(trk)}' at folder depth {len(stack)}."
+                )
+            for _ in range(close_count):
+                stack.pop()
+        elif mode != 0:
+            raise ValueError(f"Invalid ISBUS mode {mode} on track '{track_name(trk)}'.")
+    if stack:
+        raise ValueError(f"Unclosed ISBUS folder '{track_name(stack[-1].chunk)}' at end of project.")
+    return roots
+
+
+def _flatten_nodes(
+    nodes: list[RppTrackNode],
+    trailing_closes: int,
+    out: list[tuple[RppTrackNode, int, int]],
+) -> None:
+    for idx, node in enumerate(nodes):
+        is_last = idx == len(nodes) - 1
+        closes_here = trailing_closes if is_last else 0
+        if node.children:
+            out.append((node, 1, 1))
+            _flatten_nodes(node.children, closes_here + 1, out)
+        elif closes_here > 0:
+            out.append((node, 2, -closes_here))
+        else:
+            out.append((node, 0, 0))
+
+
+def flatten_folder_tree(roots: list[RppTrackNode]) -> list[RppTrackNode]:
+    """Flatten an ``RppTrackNode`` tree back to ``<TRACK>`` order with balanced ``ISBUS``."""
+    entries: list[tuple[RppTrackNode, int, int]] = []
+    _flatten_nodes(roots, 0, entries)
+    depth = 0
+    flat: list[RppTrackNode] = []
+    for node, mode, delta in entries:
+        if mode == 1:
+            depth += delta
+        elif mode == 2:
+            depth += delta
+        if depth < 0:
+            raise ValueError(f"Internal ISBUS depth underflow on track '{track_name(node.chunk)}'.")
+        node.chunk.set_line("ISBUS", [str(mode), str(delta)])
+        flat.append(node)
+    if depth != 0:
+        raise ValueError(f"Internal ISBUS depth mismatch at EOF ({depth}).")
+    return flat
+
+
+def remap_auxrecv_indices(
+    old_uid_by_index: dict[int, str],
+    flat_nodes: list[RppTrackNode],
+) -> None:
+    """Remap all ``AUXRECV <src_idx>`` lines after track insertions, reordering, or pruning."""
+    new_index_by_uid = {node.uid: idx for idx, node in enumerate(flat_nodes)}
+    for node in flat_nodes:
+        updated_children: list[RppLine | RppChunk] = []
+        for child in node.chunk.children:
+            if isinstance(child, RppLine) and child.keyword == "AUXRECV":
+                toks = child.tokens
+                if len(toks) >= 2:
+                    try:
+                        old_src = int(toks[1])
+                    except ValueError:
+                        updated_children.append(child)
+                        continue
+                    src_uid = old_uid_by_index.get(old_src)
+                    if src_uid is None or src_uid not in new_index_by_uid:
+                        continue
+                    new_src = new_index_by_uid[src_uid]
+                    child.raw = format_rpp_tokens(["AUXRECV", str(new_src), *toks[2:]])
+            updated_children.append(child)
+        node.chunk.children = updated_children
+
+
+def replace_project_tracks(root: RppChunk, new_tracks: list[RppChunk]) -> None:
+    """Replace all ``<TRACK>`` children in ``<REAPER_PROJECT>`` preserving surrounding chunks."""
+    first_track_idx: int | None = None
+    kept: list[RppLine | RppChunk] = []
+    for child in root.children:
+        if isinstance(child, RppChunk) and child.tag == "TRACK":
+            if first_track_idx is None:
+                first_track_idx = len(kept)
+            continue
+        kept.append(child)
+    insert_at = first_track_idx if first_track_idx is not None else len(kept)
+    root.children = [*kept[:insert_at], *new_tracks, *kept[insert_at:]]

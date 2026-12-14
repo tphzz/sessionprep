@@ -332,6 +332,110 @@ def build_protools_signal_chain_preview(
     return preview
 
 
+def compute_reaper_signal_chain(
+    *,
+    gain_mode: str,
+    insert_track_trim: bool,
+    trim_plugin: str,
+    apply_trim_gain: bool,
+    stage_bus_faders: bool,
+    pan_law_db: float,
+    preserve_balance: bool = True,
+    gain_staging_mode: str | None = None,
+) -> list[tuple[str, bool]]:
+    """Return ``[(stage_label, is_active), ...]`` for REAPER gain staging."""
+    gs_mode = gain_staging_mode or (GAIN_STAGING_PRESERVE_MIX if preserve_balance else GAIN_STAGING_UNITY)
+    gs_off = gs_mode == GAIN_STAGING_OFF
+    eff_preserve = gs_mode == GAIN_STAGING_PRESERVE_MIX
+    raw_mode = (gain_mode or "clip_gain_and_fader").strip().lower()
+    mode = resolve_effective_gain_mode(raw_mode, gain_staging_mode=gs_mode)
+    trim_key = (trim_plugin or "jsfx_volume").strip().lower()
+    trim_labels = {
+        "jsfx_volume": "JSFX",
+        "auto": "Auto",
+        "trackcontrol": "TrackControl",
+        "protility": "Protility",
+    }
+    trim_name = trim_labels.get(trim_key, trim_plugin or "JSFX")
+
+    is_item_mode = mode in ("clip_gain_and_fader", "clip_gain_unity")
+    if mode == "clip_gain_and_fader":
+        fader_stage = ("Track Fader (\u2212g)", True)
+    elif mode == "trim_and_fader" and insert_track_trim and apply_trim_gain:
+        fader_stage = ("Track Fader (\u2212g)", True)
+    else:
+        fader_stage = ("Track Fader (0 dB)", False)
+
+    eff_bus = stage_bus_faders and not gs_off
+    if not eff_bus:
+        bus_stage = "Folder / Submix Bus (0 dB)" if gs_off else "Folder / Submix Bus (template)"
+    elif not eff_preserve or mode in ("trim_unity", "clip_gain_unity"):
+        bus_stage = (
+            f"Folder / Submix Bus ({trim_name} Trim, 0 dB faders)"
+            if apply_trim_gain
+            else f"Folder / Submix Bus ({pan_law_db:+.1f} dB, fader fallback)"
+        )
+    else:
+        bus_stage = f"Folder / Submix Bus ({trim_name} Trim, staged)"
+
+    stages: list[tuple[str, bool]] = [("Source WAV", True)]
+    if is_item_mode:
+        stages.append(("Item Gain (+g)", True))
+    if insert_track_trim:
+        if apply_trim_gain and mode in ("trim_and_fader", "trim_unity"):
+            stages.append((f"Slot 1 {trim_name} (+g)", True))
+        else:
+            stages.append((f"Slot 1 {trim_name} (0 dB)", True))
+    stages.extend([
+        ("Track FX", True),
+        fader_stage,
+        (bus_stage, eff_bus),
+    ])
+    return stages
+
+
+def build_reaper_signal_chain_preview(
+    widgets: list[tuple[str, QWidget]],
+) -> SignalChainPreviewWidget:
+    """Create and live-wire the REAPER Gain Staging Signal Chain Preview strip."""
+    by_key = dict(widgets)
+    preview = SignalChainPreviewWidget("Live REAPER Signal Chain")
+    mode_w = by_key.get("reaper_gain_mode")
+    insert_w = by_key.get("reaper_insert_track_trim")
+    trim_w = by_key.get("reaper_trim_plugin")
+    apply_w = by_key.get("reaper_apply_trim_gain")
+    bus_w = by_key.get("reaper_stage_bus_faders")
+    pan_w = by_key.get("reaper_pan_law_db")
+
+    def refresh() -> None:
+        if not shiboken6.isValid(preview):
+            return
+        mode = str(mode_w.currentData() or "clip_gain_and_fader") if isinstance(mode_w, QComboBox) and shiboken6.isValid(mode_w) else "clip_gain_and_fader"
+        ins = insert_w.isChecked() if isinstance(insert_w, QCheckBox) and shiboken6.isValid(insert_w) else False
+        trim = str(trim_w.currentData() or "jsfx_volume") if isinstance(trim_w, QComboBox) and shiboken6.isValid(trim_w) else "jsfx_volume"
+        app = apply_w.isChecked() if isinstance(apply_w, QCheckBox) and shiboken6.isValid(apply_w) else True
+        bus = bus_w.isChecked() if isinstance(bus_w, QCheckBox) and shiboken6.isValid(bus_w) else True
+        pan = float(pan_w.value()) if isinstance(pan_w, QDoubleSpinBox) and shiboken6.isValid(pan_w) else 0.0
+        gs_mode = preview.gain_staging_mode_active()
+        preview.set_stages(
+            compute_reaper_signal_chain(
+                gain_mode=mode,
+                insert_track_trim=ins,
+                trim_plugin=trim,
+                apply_trim_gain=app,
+                stage_bus_faders=bus,
+                pan_law_db=pan,
+                gain_staging_mode=gs_mode,
+            )
+        )
+        preview.set_balance_override_notice(gs_mode != GAIN_STAGING_PRESERVE_MIX, mode=gs_mode)
+
+    preview._refresh_cb = refresh
+    _connect_preview_signals([mode_w, insert_w, trim_w, apply_w, bus_w, pan_w], refresh)
+    refresh()
+    return preview
+
+
 def build_dawproject_signal_chain_preview(
     widgets: list[tuple[str, QWidget]],
 ) -> SignalChainPreviewWidget:

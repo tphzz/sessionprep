@@ -18,7 +18,7 @@ Detailed reference for every detector, analysis metric, corrective repair, GUI c
 6. [GUI Waveform Controls](#6-gui-waveform-controls)
 7. [GUI Track Table Controls](#7-gui-track-table-controls)
 8. [Pro Tools Utils Window](#8-pro-tools-utils-window)
-9. [DAW Transfer (Pro Tools & DAWproject)](#9-daw-transfer-pro-tools--dawproject)
+9. [DAW Transfer (Pro Tools, REAPER & DAWproject)](#9-daw-transfer-pro-tools-reaper--dawproject)
 10. [Preferences, Sessions, Workspace Folders & Logging](#10-preferences-sessions-workspace-folders--logging)
 
 ---
@@ -410,8 +410,9 @@ SessionPrep supports three session-level gain staging modes via the Phase 1 tool
 | **Post-insert fader (`Unity` / `Off`)** | `0.0 dB` (unity fader start) |
 
 - **Grouping, headroom & anchors:** Linked tracks always share the lowest individual gain among active members in `Preserve Mix` and `Unity`. In `Preserve Mix`, headroom rebalancing (`fader_headroom_db`, default `8.0 dB`) can shift all eligible faders down together; a named anchor then shifts them together so the first matching active track reads `0.0 dB` (taking priority over the headroom target, which can push another track above the DAW ceiling if a large upward shift is needed). In `Unity` and `Off`, headroom shifting and named anchors are bypassed and every track fader stays at `0.0 dB`. Display convention toggles (`standard` vs. `aes17`) shift readouts and targets together without changing applied audio gain.
-- **Non-destructive DAW preset resolution:** Switching a session to **Gain Staging: Unity** or **Off** does not alter your saved Pro Tools or DAWproject preferences; Phase 3 automatically resolves presets (`Unity`: `clip_gain_and_fader` → `clip_gain_unity`, `trim_and_fader` → `trim_unity`, `fader_only` → `none` with `0.0 dB` bus faders; `Off`: all modes → `none` with `0.0 dB` track & bus staging).
-- **Pro Tools:** Phase 3 writes a new `.ptx` session with static Clip Gain, Track/Bus Faders, and Slot A Trim settings directly on disk (see [§9](#9-daw-transfer-pro-tools--dawproject)).
+- **Non-destructive DAW preset resolution:** Switching a session to **Gain Staging: Unity** or **Off** does not alter your saved Pro Tools, REAPER, or DAWproject preferences; Phase 3 automatically resolves presets (`Unity`: `clip_gain_and_fader` → `clip_gain_unity`, `trim_and_fader` → `trim_unity`, `fader_only` → `none` with `0.0 dB` bus faders; `Off`: all modes → `none` with `0.0 dB` track & bus staging).
+- **Pro Tools:** Phase 3 writes a new `.ptx` session with static Clip Gain, Track/Bus Faders, and Slot A Trim settings directly on disk (see [§9](#9-daw-transfer-pro-tools-reaper--dawproject)).
+- **REAPER:** Phase 3 writes a new `.rpp` project (from a mix template or built-in Blank Project mode) with native Item Gain (`VOLPAN`), inverse track faders, Slot 1 JSFX `utility/volume` (or optional template VST3) bus trims, and `<ProjectDir>/Media/` WAV staging.
 - **DAWproject:** Phase 3 writes Slot 1 VST3 Trim (or optional Clip Gain lanes) and fader volumes directly into the `.dawproject` archive.
 - **CLI & JSON reports:** CLI execute mode writes `sessionprep.txt` and `sessionprep.json` (schema `3.0`, including `session.config.gain_staging_mode`). For delivery automation, consume only tracks where `processing.status == "written"` (planned and failed tracks have `null` applied values; `--gain-staging-off` writes `0.0 dB` gain and `0.0 dB` fader offsets).
 
@@ -579,13 +580,13 @@ Available under `Tools → Pro Tools Utils…`, this optional companion window c
 
 ---
 
-## 9. DAW Transfer (Pro Tools & DAWproject)
+## 9. DAW Transfer (Pro Tools, REAPER & DAWproject)
 
-Phase 3 creates a fresh Pro Tools `.ptx` session or self-contained `.dawproject` archive directly from a configured mix template, leaving both templates and original audio files untouched.
+Phase 3 creates a fresh Pro Tools `.ptx` session, REAPER `.rpp` project (from a mix template or built-in Blank REAPER Project mode), or self-contained `.dawproject` archive directly offline, leaving templates and original audio files untouched.
 
 ### 9.1 Common Phase 3 Controls
 
-- **Setup table** (`Track Name`, `✓`, `File`, `Ch`, `Clip Gain` / `Slot 1 Trim`, `Fader Gain`, `Group`, `Strip`): Double-click any Track Name to rename it for the DAW without renaming the file on disk. Right-click tracks for `Duplicate for DAW` (creates extra manifest entries sharing one audio file with `-[1]`, `-[2]`, … suffixes).
+- **Setup table** (`Track Name`, `✓`, `File`, `Ch`, `Clip Gain` / `Item Gain` / `Slot 1 Trim`, `Fader Gain`, `Group`, `Strip`): Double-click any Track Name to rename it for the DAW without renaming the file on disk. Right-click tracks for `Duplicate for DAW` (creates extra manifest entries sharing one audio file with `-[1]`, `-[2]`, … suffixes).
 - **Routing & Folders:** Click `Fetch` to read the template's folder tree offline, drag tracks into folders, or click `Auto-Assign` (from group DAW targets) and `Unassign All`.
 - **Automatic repaired-WAV routing:** Phase 3 automatically transfers unity-gain repaired WAVs from `sp_02_prepared/` for tracks with active Phase 2 corrective repairs (marking them with `[R]` and a repair tooltip in the Setup table, `(repaired WAV)` in `Routing & Folders`, and `Repaired WAVs: X/Y auto-routed` in the summary bar, and failing loudly if repairs are stale or un-Prepared) while transferring untouched tracks directly from their original WAVs — always applying Peak-Capped RMS gain staging non-destructively (or `0.0 dB` when Phase 1 `Gain Staging` is `Off`). Strip Silence preview automatically reads the repaired WAV when ready.
 - **Batch Processing Mode** (`File → Batch Processing Mode`): Queue multiple prepared sessions in the Batch Queue dock (with `.spbatch` save/load) and run all transfers sequentially.
@@ -630,14 +631,14 @@ On Windows/macOS with a local Pro Tools AAX plugin cache, missing third-party pl
 | `protools_group_type` | `Mix/Edit` | `Mix/Edit`, `Mix`, `Edit` | Group type created for populated folders |
 | `protools_link_template_vcas` | `true` | bool | Links each folder group to its matching template VCA master |
 
-### 9.3 Signal-Flow Bus Gain Staging & Phase 3 Inspector (Pro Tools & DAWproject)
+### 9.3 Signal-Flow Bus Gain Staging & Phase 3 Inspector (Pro Tools, REAPER & DAWproject)
 
 #### Offline summing
 
 | Parameter | Default | Range | Description |
 |---|---|---|---|
-| `protools_stage_bus_faders` / `dawproject_stage_bus_faders` | `true` | bool | Enable offline multi-stage bus staging |
-| `protools_pan_law_db` / `dawproject_pan_law_db` | `-3.0 dB` | `-6.0` to `0.0` | Mono-to-stereo pan law used during offline summing |
+| `protools_stage_bus_faders` / `reaper_stage_bus_faders` / `dawproject_stage_bus_faders` | `true` | bool | Enable offline multi-stage bus staging |
+| `protools_pan_law_db` / `dawproject_pan_law_db` (`reaper_pan_law_db`) | `-3.0 dB` (`0.0 dB` REAPER) | `-6.0` to `0.0` | Mono-to-stereo pan law used during offline summing (REAPER reads template `PANLAW` automatically when present) |
 
 Reconstructs the template's audio routing DAG, sums time-aligned, gain-adjusted audio in topological order (**mono and stereo** tracks/busses; `>2ch` tracks use channels 1–2 only), and computes summed Peak dBFS, active RMS dBFS, and the governing Peak-Capped RMS constraint (`Governs`: `Peak` or `RMS` on staged busses; `—` on unstaged summing folders and `Master`).
 
@@ -659,9 +660,9 @@ Bus levels and trims are **initial linear estimates** computed assuming unity pa
 
 Phase 3's **Signal Flow** tab provides a **Table** and an auto-routed **Graph** view with path-equation tracing, a balance-verification banner (path spread, global leaf-fader convergence shifts, pre-fader send caveats, unsimulated active insert counts), and manual per-bus fader overrides (`Reset Overrides` or per-row reset). The annotated graph is also exported under `daw_signal_flow` in JSON reports.
 
-### 9.4 Non-Destructive Strip Silence (Pro Tools & DAWproject)
+### 9.4 Non-Destructive Strip Silence (Pro Tools, REAPER & DAWproject)
 
-Shared across Pro Tools (`protools_strip_*`) and DAWproject (`dawproject_strip_*`):
+Shared across Pro Tools (`protools_strip_*`), REAPER (`reaper_strip_*`), and DAWproject (`dawproject_strip_*`):
 
 | Parameter | Default | Range / Choices | Role |
 |---|---|---|---|
@@ -676,7 +677,7 @@ Shared across Pro Tools (`protools_strip_*`) and DAWproject (`dawproject_strip_*
 
 - **Group opt-in:** Under `group_opt_in`, only groups checked in `Preferences › Global › Groups › Strip Silence` (built-in `Kick`, `Snare`, `Toms`, `VOX`, `BGs`, `FX`; newly added groups default on) are stripped while sustained/ambient groups stay whole.
 - **Phase 3 live preview & overrides:** The setup table `Strip` column displays status (`Auto (On) · N`, `Auto (Off)`, `Force On · N`, `Force Off`, `Custom (...) · N`, or `⚠ All below thr`) with per-track overrides (`Follow Group`, `Force On`, `Force Off`, `Custom Parameters`). Entering Phase 3 expands the Waveform preview once per session when any track has Strip Silence active, providing live parameter sliders, real-time overlays, a 3-way `Stripped gaps` transport toggle (`Play`, `Stop`, or `Skip`, default `Skip`), `Apply to <Group> Group` (skipping `Force Off` tracks), session-local `Save as Session Default`, and an amber all-silent recovery banner (`Lower Threshold (-6 dB)` / `Force Off`).
-- **Non-destructive output:** Pro Tools exports emit the full whole-file parent clip alongside channel-linked child subclips with uniform Clip Gain and micro-fades; DAWproject exports emit cross-DAW 2-level nested `<Clips><Clip>` subclips referencing one embedded WAV per track. Clip edges can always be dragged back out in the DAW.
+- **Non-destructive output:** Pro Tools exports emit the full whole-file parent clip alongside channel-linked child subclips with uniform Clip Gain and micro-fades; REAPER exports emit non-destructive `<ITEM>` subclips with `POSITION`, `LENGTH`, `SOFFS`, uniform Item Gain (`VOLPAN`), and `FADEIN`/`FADEOUT` referencing a single staged WAV in `Media/`; DAWproject exports emit cross-DAW 2-level nested `<Clips><Clip>` subclips referencing one embedded WAV per track. Clip edges can always be dragged back out in the DAW.
 
 ### 9.5 DAWproject Mix Templates
 
@@ -702,6 +703,36 @@ Configured via `dawproject_templates` (name, `.dawproject` template path, and `f
 
 - **Offline audit:** Writes atomically from an existing `.dawproject` template without modifying it, normalizes `<Channel>`, `<Send>`, and built-in device child sequences into DAWproject 1.0 schema order, and excludes Cubase's empty top-level `Input/Output` folder from assignable folders. Audits archive/XML integrity, Master channels, sample-rate mismatches, external asset references, VST3 Trim donors, Cubase/Nuendo Clip Gain caveats, and `>2ch` tracks — surfacing `● Template ready`, non-blocking `▲ Template audit (N)`, or blocking `▲ Template not ready`.
 - **Track naming & pruning:** Preserves dotted track names (stripping only known audio extensions), deduplicates against pre-existing template tracks, sets `metadata.xml` `<Title>` from the project name when absent, prunes empty template folders (and optionally unused busses) while keeping pre-populated folders and standalone submix/master channels, and logs every action.
+
+### 9.6 REAPER Offline `.rpp` Projects (Mix Templates & Blank Project Mode)
+
+Configured via `reaper_templates` (name, `.rpp` template path, and `fader_ceiling_db`, default `+12.0 dB`) plus the built-in **Blank REAPER Project** target (`reaper_enable_blank_project`, default `true`), which requires no template and automatically creates top-level `ISBUS` folder tracks from active SessionPrep groups (applying group `PEAKCOL` colors and omitting empty groups).
+
+#### Gain modes & Slot 1 JSFX / VST3 trim (`reaper_gain_mode`, `reaper_trim_plugin`)
+
+REAPER host limits: Item Gain `-144.0` to `+24.0 dB`, Track/Bus Fader `-144.0` to per-template `fader_ceiling_db` (default `+12.0 dB`).
+
+| Mode | Track Pre-Insert Gain | Track Fader | Notes |
+|---|---|---|---|
+| `clip_gain_and_fader` *(default)* | Native Item Gain (`<ITEM>` `VOLPAN`, `+g`) | Inverse (`-g`) | Zero third-party plugins required; preserves incoming balance |
+| `clip_gain_unity` | Native Item Gain (`+g`) | `0.0 dB` (unity) | Calibrates track inserts with unity track faders |
+| `trim_and_fader` / `trim_unity` | Slot 1 Trim (`+g`, JSFX or template VST3) | Inverse (`-g`) / `0.0 dB` | Enable `reaper_insert_track_trim` for Slot 1 Trim workflows |
+| `fader_only` / `none` | `0.0 dB` / untouched | Baked-WAV offset / untouched | Disables pre-insert gain staging |
+
+| Parameter | Default | Choices | Description |
+|---|---|---|---|
+| `reaper_enable_blank_project` | `true` | bool | Expose built-in `Blank REAPER Project` target with auto-created SessionPrep group folders |
+| `reaper_insert_track_trim` | `false` | bool | Insert Slot 1 Trim on newly created audio tracks (unchecked by default for native Item Gain) |
+| `reaper_trim_plugin` | `jsfx_volume` | `jsfx_volume`, `auto`, `trackcontrol`, `protility` | Slot 1 Trim plugin for buses (and optional tracks). Built-in JSFX `utility/volume` (`-150.0` to `+24.0 dB`, ceiling set to `150.0 dB`, exact `2^(s/6)` pre-compensation) works in every REAPER install; `auto` prefers clean template VST3 TrackControl/Protility donors and falls back to JSFX |
+| `reaper_apply_trim_gain` | `true` | bool | Write calibrated gain into Slot 1 Trim (uncheck for unity `0.0 dB` trims) |
+| `reaper_remove_empty_folders` | `true` | bool | Prune unassigned template folder subtrees and orphaned receive-only buses while preserving balanced `ISBUS` nesting and remapped `AUXRECV` indices |
+| `reaper_apply_track_colors` | `true` | bool | Write SessionPrep group colors onto created tracks and Blank Project folders via `PEAKCOL` (`0x01BBGGRR`) |
+
+#### Media staging, lossless `.rpp` editing & template audit
+
+- **Portable `<ProjectDir>/Media/` staging:** Copies resolved source and unity-gain repaired WAVs into `<ProjectDir>/Media/` (verifying file size and writing atomically without overwriting existing files in batch non-overwrite mode) and references them via relative `FILE "Media/<filename>.wav"` paths with `RECORD_PATH "Media" ""`.
+- **Lossless template preservation:** Parses and serializes `.rpp` templates without altering unknown chunks, plugin states, tempo/markers, or automation envelopes; balances `ISBUS` folder trees; remaps `AUXRECV` track indices; filters MIDI-only and sidechain (ch 3/4+) receives; propagates VCA `GROUP_FLAGS` lead fader offsets into Signal Flow; and never patches offline, bypassed, or non-clean Slot 1 plugins in-place.
+- **Offline audit:** Checks `.rpp` syntax and balanced `ISBUS` hierarchy, sample-rate mismatches against assigned tracks, template `PANLAW` vs. `reaper_pan_law_db`, and missing explicit VST3 donors — surfacing `● Template ready`, `● Blank project ready`, non-blocking `▲ Template audit (N)`, or blocking `▲ Template not ready`.
 
 ---
 

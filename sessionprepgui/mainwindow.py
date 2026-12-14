@@ -927,9 +927,12 @@ class SessionPrepWindow(QMainWindow):
     def _open_daw_session_config(self, daw_name: str) -> None:
         """Jump from Phase 3's summary/recovery bar to Phase 2 › Config › <DAW> (or Preferences)."""
         if self._state.session is None:
+            daw_key = (daw_name or "").strip().lower()
             section = (
-                "daw_processors.dawproject"
-                if (daw_name or "").strip().lower() == "dawproject"
+                "daw_processors.reaper"
+                if daw_key == "reaper"
+                else "daw_processors.dawproject"
+                if daw_key == "dawproject"
                 else "daw_processors.protools"
             )
             self._on_preferences(initial_preset_section=section)

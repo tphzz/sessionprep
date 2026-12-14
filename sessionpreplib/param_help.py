@@ -181,6 +181,26 @@ PARAM_GROUP_REGISTRY: dict[str, str] = {
     "dawproject_strip_micro_fade_ms": "Strip Silence (Subclip Placement)",
     "dawproject_strip_detection_ref": "Strip Silence (Subclip Placement)",
     "dawproject_strip_all_silent_policy": "Strip Silence (Subclip Placement)",
+    # REAPER
+    "reaper_enabled": "General & Mix Templates",
+    "reaper_project_dir": "General & Mix Templates",
+    "reaper_enable_blank_project": "General & Mix Templates",
+    "reaper_gain_mode": "Gain Staging & Slot 1 Trim (JSFX / VST3)",
+    "reaper_insert_track_trim": "Gain Staging & Slot 1 Trim (JSFX / VST3)",
+    "reaper_trim_plugin": "Gain Staging & Slot 1 Trim (JSFX / VST3)",
+    "reaper_apply_trim_gain": "Gain Staging & Slot 1 Trim (JSFX / VST3)",
+    "reaper_stage_bus_faders": "Folder, Bus & VCA Cleanup",
+    "reaper_pan_law_db": "Folder, Bus & VCA Cleanup",
+    "reaper_remove_empty_folders": "Folder, Bus & VCA Cleanup",
+    "reaper_apply_track_colors": "Folder, Bus & VCA Cleanup",
+    "reaper_strip_scope": "Strip Silence (Subclip Placement)",
+    "reaper_strip_threshold_db": "Strip Silence (Subclip Placement)",
+    "reaper_strip_min_duration_ms": "Strip Silence (Subclip Placement)",
+    "reaper_strip_start_pad_ms": "Strip Silence (Subclip Placement)",
+    "reaper_strip_end_pad_ms": "Strip Silence (Subclip Placement)",
+    "reaper_strip_micro_fade_ms": "Strip Silence (Subclip Placement)",
+    "reaper_strip_detection_ref": "Strip Silence (Subclip Placement)",
+    "reaper_strip_all_silent_policy": "Strip Silence (Subclip Placement)",
 }
 
 # Explicit display ordering for pages whose ParamSpec list order differs from card order.
@@ -209,11 +229,13 @@ PREFERRED_GROUP_ORDER: tuple[str, ...] = (
     "Transfer & Templates",
     "Gain Staging & Bus Calibration",
     "Routing, Groups & Cleanup",
-    # DAWproject (precedes shared Strip Silence card)
+    # DAWproject & REAPER (precedes shared Strip Silence card)
     "General & Mix Templates",
     "Gain Staging & Slot 1 VST3 Trim",
+    "Gain Staging & Slot 1 Trim (JSFX / VST3)",
     "Bus Staging & Cleanup",
-    # Shared DAW Strip Silence (4th card on both Pro Tools and DAWproject)
+    "Folder, Bus & VCA Cleanup",
+    # Shared DAW Strip Silence (4th card across Pro Tools, DAWproject, and REAPER)
     "Strip Silence (Subclip Placement)",
     # Pro Tools (collapsed drawer last)
     "PTSL Connection Settings",
@@ -1610,6 +1632,139 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         interactions=(
             "When 'Skip empty track' triggers, unreferenced audio is not embedded unless another track uses the same file.",
         ),
+        impact_scope="phase3",
+    ),
+    # ── REAPER ──────────────────────────────────────────────────────────
+    "reaper_enabled": ParamHelp(
+        summary="Enable or hide REAPER (.rpp) targets in Phase 3 DAW Transfer.",
+        what_it_controls="Controls whether configured REAPER mix templates and Blank REAPER Project appear in the Phase 3 DAW target dropdown.",
+        impact_scope="phase3",
+    ),
+    "reaper_project_dir": ParamHelp(
+        summary="Default parent directory for newly created REAPER project folders.",
+        what_it_controls="Each created REAPER project saves <ProjectName>.rpp alongside self-contained staged audio in <ProjectDir>/Media/.",
+        impact_scope="phase3",
+    ),
+    "reaper_enable_blank_project": ParamHelp(
+        summary="Expose the built-in zero-template 'Blank REAPER Project' target.",
+        what_it_controls="When checked, you can export directly to a fresh .rpp project with top-level ISBUS Folder Tracks auto-created from active SessionPrep groups.",
+        impact_scope="phase3",
+    ),
+    "reaper_gain_mode": ParamHelp(
+        summary="Controls how Peak-Capped RMS gain staging is written to REAPER audio tracks.",
+        what_it_controls="Defaults to native Item Gain (VOLPAN) + Inverse Track Fader so tracks hit inserts calibrated with zero third-party plugins while preserving rough-mix balance.",
+        option_effects={
+            "clip_gain_and_fader": "Apply calibrated Peak-Capped RMS gain via native Item Gain (<ITEM> VOLPAN) and write the inverse offset to the Track Fader so incoming mix balance stays intact (recommended default).",
+            "clip_gain_unity": "Apply calibrated Peak-Capped RMS gain via native Item Gain while leaving Track Faders at 0.0 dB unity.",
+            "trim_and_fader": "Insert a Slot 1 Trim plugin (JSFX or template VST3) carrying calibrated gain and write the inverse offset to the Track Fader.",
+            "trim_unity": "Insert a Slot 1 Trim plugin carrying calibrated gain while leaving Track Faders at 0.0 dB unity.",
+            "fader_only": "Leave pre-insert gain at 0.0 dB and apply Track Fader offsets only on legacy gain-baked files.",
+            "none": "Disable track gain staging completely (0.0 dB Item Gain and Track Faders).",
+        },
+        impact_scope="phase3",
+    ),
+    "reaper_insert_track_trim": ParamHelp(
+        summary="Optionally insert a Slot 1 Trim plugin on newly created REAPER audio tracks.",
+        what_it_controls="Unchecked by default when using native Item Gain; enable when using Slot 1 JSFX or VST3 Trim workflows on individual audio tracks.",
+        impact_scope="phase3",
+    ),
+    "reaper_trim_plugin": ParamHelp(
+        summary="Selects the Slot 1 Trim plugin inserted on staged REAPER buses and optional audio tracks.",
+        what_it_controls="Defaults to REAPER's built-in JSFX utility/volume (zero third-party plugins). Also supports Auto (template VST3 / JSFX) or template TrackControl/Protility VST3 donors.",
+        option_effects={
+            "jsfx_volume": "Use REAPER's built-in JSFX utility/volume (exact dB pre-compensation, 150 dB ceiling, zero third-party plugins required).",
+            "auto": "Prefer a clean TrackControl or Protility VST3 donor already present in the .rpp template, falling back to built-in JSFX utility/volume.",
+            "trackcontrol": "Clone and calibrate a clean DMG Audio TrackControl VST3 donor from the .rpp template.",
+            "protility": "Clone and calibrate a clean Process.Audio Protility VST3 donor from the .rpp template.",
+        },
+        impact_scope="phase3",
+    ),
+    "reaper_apply_trim_gain": ParamHelp(
+        summary="Write calibrated Peak-Capped RMS trim gain into inserted Slot 1 Trim plugins.",
+        what_it_controls="When unchecked, inserted Slot 1 Trim plugins remain at unity 0.0 dB instead of carrying calibrated trim gain.",
+        impact_scope="phase3",
+    ),
+    "reaper_stage_bus_faders": ParamHelp(
+        summary="Stage active REAPER folder and submix buses via Signal Flow.",
+        what_it_controls="Computes bus sums across ISBUS folder routing and AUXRECV sends, applying Slot 1 Trim and inverse bus faders within the template fader ceiling.",
+        impact_scope="phase3",
+    ),
+    "reaper_pan_law_db": ParamHelp(
+        summary="Fallback stereo pan law for REAPER Signal Flow calculations.",
+        what_it_controls="Used when the .rpp template does not set PANLAW (REAPER's default project pan law is 0.0 dB).",
+        impact_scope="phase3",
+    ),
+    "reaper_remove_empty_folders": ParamHelp(
+        summary="Prune empty template folders and orphaned submix buses on export.",
+        what_it_controls="Removes unassigned template folder tracks and dead receive buses while preserving balanced ISBUS nesting and remapping surviving AUXRECV send indices.",
+        impact_scope="phase3",
+    ),
+    "reaper_apply_track_colors": ParamHelp(
+        summary="Apply SessionPrep group colors to newly created REAPER tracks via PEAKCOL.",
+        what_it_controls="Writes BGR PEAKCOL values onto created audio tracks and Blank Project auto-folders.",
+        impact_scope="phase3",
+    ),
+    "reaper_strip_scope": ParamHelp(
+        summary="Choose which REAPER tracks receive non-destructive Strip Silence subclips.",
+        what_it_controls="Splits quiet regions into non-destructive <ITEM> subclips referencing Media/*.wav via SOFFS and FADEIN/FADEOUT.",
+        option_effects={
+            "off": "Disable automatic Strip Silence for all tracks unless manually forced on per track in Phase 3.",
+            "group_opt_in": "Automatically strip only tracks belonging to groups checked for Strip Silence in Global › Groups (recommended default).",
+            "all_tracks": "Enable Strip Silence on every assigned track unless forced off per track in Phase 3.",
+        },
+        impact_scope="phase3",
+    ),
+    "reaper_strip_threshold_db": ParamHelp(
+        summary="Silence threshold (dBFS) below which REAPER Strip Silence removes gaps.",
+        what_it_controls="Audio blocks continuously below this threshold for at least Min Strip Duration are omitted between <ITEM> subclips.",
+        effect_low="Lower values keep quieter breaths, tails, and room tone intact.",
+        effect_high="Higher values strip louder background bleed more aggressively.",
+        impact_scope="phase3",
+    ),
+    "reaper_strip_min_duration_ms": ParamHelp(
+        summary="Minimum silence gap duration (ms) before splitting into REAPER subclips.",
+        what_it_controls="Shorter pauses are kept intact so natural phrasing and breath pauses are not chopped.",
+        effect_low="Lower values split shorter pauses into more subclips.",
+        effect_high="Higher values remove only long inactive sections.",
+        impact_scope="phase3",
+    ),
+    "reaper_strip_start_pad_ms": ParamHelp(
+        summary="Pre-roll padding (ms) preserved before each REAPER subclip.",
+        what_it_controls="Protects sharp drum transients and vocal consonants at subclip start boundaries.",
+        effect_low="Tighter clip starts right at threshold crossing.",
+        effect_high="More pre-roll margin ahead of each entry.",
+        impact_scope="phase3",
+    ),
+    "reaper_strip_end_pad_ms": ParamHelp(
+        summary="Tail padding (ms) preserved after each REAPER subclip.",
+        what_it_controls="Preserves natural decay and room tails before the boundary fade-out.",
+        effect_low="Tighter clip endings immediately after audio drops below threshold.",
+        effect_high="Longer release tail preserved before fade-out.",
+        impact_scope="phase3",
+    ),
+    "reaper_strip_micro_fade_ms": ParamHelp(
+        summary="Non-destructive FADEIN/FADEOUT length (ms) at stripped REAPER item boundaries.",
+        what_it_controls="Prevents clicks at subclip cuts while remaining fully editable inside REAPER.",
+        effect_low="Shorter, sharper fade transitions at edit boundaries.",
+        effect_high="Smoother, longer boundary fades.",
+        impact_scope="phase3",
+    ),
+    "reaper_strip_detection_ref": ParamHelp(
+        summary="Select whether REAPER Strip Silence measures raw source audio or post-gain audio.",
+        what_it_controls="Raw mode measures the source WAV directly (pre-Item Gain); post-gain mode offsets by planned Item Gain / Slot 1 Trim.",
+        option_effects={
+            "raw": "Evaluate peaks on the source audio transferred to REAPER (original or auto-routed unity-gain repaired WAV).",
+            "post_gain": "Offset peak detection by the track's planned Item Gain or Slot 1 Trim before comparing against Strip Threshold.",
+        },
+        impact_scope="phase3",
+    ),
+    "reaper_strip_all_silent_policy": ParamHelp(
+        summary="Safety rule when an opted-in REAPER track stays entirely below Strip Threshold.",
+        what_it_controls="Choose whether to keep the whole item untouched with a warning or create an empty track with no items.",
+        option_effects={
+            "keep_whole_warn": "Keep the full original item untouched on the track and log a warning (recommended safe default).",
+            "skip_empty": "Create an empty REAPER track with zero items and omit copying the silent WAV into Media/.",
+        },
         impact_scope="phase3",
     ),
 }

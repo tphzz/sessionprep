@@ -47,7 +47,11 @@ from .protools_prefs import (
     install_protools_trim_plugin_wiring,
     install_strip_silence_wiring,
 )
-from .signal_chain_preview import build_dawproject_signal_chain_preview
+from .reaper_prefs import ReaperTemplatesWidget, install_reaper_trim_wiring
+from .signal_chain_preview import (
+    build_dawproject_signal_chain_preview,
+    build_reaper_signal_chain_preview,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -696,6 +700,24 @@ def _register_daw_pages(
             install_protools_mode_wiring(pg, pt_widgets, pt_widget)
             install_protools_strip_silence_wiring(pg, pt_widgets)
             install_protools_trim_plugin_wiring(pg, pt_widgets)
+        elif dp.id == "reaper":
+            rp_widget = ReaperTemplatesWidget()
+            rp_widget.set_templates(dp_sections.get(dp.id, {}).get("reaper_templates", []))
+            daw_custom_widgets["reaper"] = rp_widget
+            cards = getattr(pg, "_section_cards", {})
+            general_card = cards.get("General & Mix Templates")
+            if general_card is not None:
+                general_card.add_extra_widget(rp_widget)
+            else:
+                pg.layout().insertWidget(pg.layout().count() - 1, rp_widget)
+            rp_widgets = widgets_dict.get(section_key, [])
+            install_reaper_trim_wiring(rp_widgets)
+            install_strip_silence_wiring(pg, rp_widgets, prefix="reaper_strip_")
+            rp_preview = build_reaper_signal_chain_preview(rp_widgets)
+            gain_card = cards.get("Gain Staging & Slot 1 Trim (JSFX / VST3)")
+            if gain_card is not None:
+                gain_card.add_extra_widget(rp_preview)
+            pg._signal_chain_preview = rp_preview
         register_page(child, pg, section_key)
     return daw_custom_widgets
 
@@ -825,6 +847,8 @@ def read_config_widgets(
             section["dawproject_templates"] = daw_custom_widgets["dawproject"].get_templates()
         elif dp.id == "protools" and "protools" in daw_custom_widgets:
             section["protools_templates"] = daw_custom_widgets["protools"].get_templates()
+        elif dp.id == "reaper" and "reaper" in daw_custom_widgets:
+            section["reaper_templates"] = daw_custom_widgets["reaper"].get_templates()
 
         daw_procs[dp.id] = section
     cfg["daw_processors"] = daw_procs

@@ -23,6 +23,15 @@ from sessionpreplib.daw_processors.dawproject_signal_flow import (
     CLIP_GAIN_DAWPROJECT_MODES,
     resolve_dawproject_track_staging,
 )
+from sessionpreplib.daw_processors.reaper_signal_flow import (
+    ITEM_GAIN_REAPER_MODES,
+    normalize_reaper_gain_mode,
+    resolve_reaper_track_staging,
+)
+from sessionpreplib.daw_processors.reaper_trim import (
+    REAPER_TRIM_PLUGIN_LABELS,
+    normalize_reaper_trim_plugin,
+)
 from sessionpreplib.models import (
     GAIN_STAGING_OFF,
     GAIN_STAGING_PRESERVE_MIX,
@@ -90,6 +99,7 @@ class DawTransferController(QObject):
             self.page.right_tabs,
             get_pt_options=self._protools_ptx_options,
             get_dp_options=self._dawproject_options,
+            get_rp_options=self._reaper_options,
             parent=self,
         )
         self.strip_ctrl = StripSilencePreviewController(
@@ -152,6 +162,7 @@ class DawTransferController(QObject):
         self.page.project_name_edit.clear()
         self._refresh_offline_ptx_readiness()
         self._refresh_dawproject_readiness()
+        self._refresh_reaper_readiness()
         self.page.set_dawproject_donor_warning("")
 
     def has_running_workers(self) -> bool:
@@ -258,8 +269,11 @@ class DawTransferController(QObject):
         self.page.set_gain_staging_warning("")
 
     def _emit_edit_daw_config(self) -> None:
-        if self.signal_flow_ctrl.active_daw_mode() == "dawproject":
+        mode = self.signal_flow_ctrl.active_daw_mode()
+        if mode == "dawproject":
             self.edit_daw_config_requested.emit("DAWproject")
+        elif mode == "reaper":
+            self.edit_daw_config_requested.emit("REAPER")
         else:
             self.edit_daw_config_requested.emit("Pro Tools")
             self.edit_protools_config_requested.emit()
@@ -304,6 +318,28 @@ class DawTransferController(QObject):
             "fader_ceiling_db": float(dp.fader_ceiling_db) if dp is not None else 6.0,
         }
 
+    def _reaper_options(self) -> dict[str, Any]:
+        flat = self._state.flat_config()
+        rp = self.signal_flow_ctrl.active_reaper_processor()
+        gs_mode = self._state.gain_staging_mode
+        preserve = gs_mode == GAIN_STAGING_PRESERVE_MIX
+        preset_mode = normalize_reaper_gain_mode(flat.get("reaper_gain_mode"))
+        return {
+            "preset_gain_mode": preset_mode,
+            "gain_mode": resolve_effective_gain_mode(preset_mode, gain_staging_mode=gs_mode),
+            "gain_staging_mode": gs_mode,
+            "preserve_balance": preserve,
+            "insert_track_trim": bool(flat.get("reaper_insert_track_trim", False)),
+            "trim_plugin": normalize_reaper_trim_plugin(flat.get("reaper_trim_plugin")),
+            "apply_trim_gain": bool(flat.get("reaper_apply_trim_gain", True)),
+            "stage_bus_faders": (gs_mode != GAIN_STAGING_OFF) and bool(flat.get("reaper_stage_bus_faders", True)),
+            "pan_law_db": float(flat.get("reaper_pan_law_db", 0.0)),
+            "remove_empty_folders": bool(flat.get("reaper_remove_empty_folders", True)),
+            "apply_track_colors": bool(flat.get("reaper_apply_track_colors", True)),
+            "fader_ceiling_db": float(rp.fader_ceiling_db) if rp is not None else 12.0,
+            "is_blank_project": bool(rp.is_blank_project) if rp is not None else False,
+        }
+
     def _dawproject_can_shift(self, opts: dict[str, Any]) -> bool:
         if not opts["stage_bus_faders"]:
             return False
@@ -323,6 +359,12 @@ class DawTransferController(QObject):
         mode = self.signal_flow_ctrl.active_daw_mode()
         if mode == "dawproject":
             can_shift = self._dawproject_can_shift(self._dawproject_options())
+        elif mode == "reaper":
+            opts = self._reaper_options()
+            can_shift = opts["stage_bus_faders"] and (
+                opts["gain_mode"] == "clip_gain_and_fader"
+                or (opts["apply_trim_gain"] and opts["insert_track_trim"] and opts["gain_mode"] == "trim_and_fader")
+            )
         elif mode == "protools":
             opts = self._protools_ptx_options()
             can_shift = opts["gain_mode"] == "clip_gain_and_fader" and opts["stage_bus_faders"]
@@ -337,12 +379,15 @@ class DawTransferController(QObject):
 
     def _update_leaf_balance_footer(self, graph_dict: dict[str, Any] | None) -> None:
         mode = self.signal_flow_ctrl.active_daw_mode()
-        if mode not in ("protools", "dawproject") or not isinstance(graph_dict, dict):
+        if mode not in ("protools", "dawproject", "reaper") or not isinstance(graph_dict, dict):
             self.page.set_leaf_balance_summary("")
             return
         is_dp = mode == "dawproject"
-        opts = self._dawproject_options() if is_dp else self._protools_ptx_options()
-        is_dp_clip = is_dp and opts["gain_mode"] in CLIP_GAIN_DAWPROJECT_MODES
+        is_rp = mode == "reaper"
+        opts = self._reaper_options() if is_rp else (self._dawproject_options() if is_dp else self._protools_ptx_options())
+        is_dp_clip = (is_dp and opts["gain_mode"] in CLIP_GAIN_DAWPROJECT_MODES) or (
+            is_rp and opts["gain_mode"] in ITEM_GAIN_REAPER_MODES
+        )
         nodes = graph_dict.get("nodes") or {}
         leaf_sums: list[float] = []
         for n in nodes.values():
@@ -451,10 +496,44 @@ class DawTransferController(QObject):
         self.page.ptx_summary_label.setToolTip(summary)
         self._sync_fader_only_warning(opts)
 
+    def _sync_reaper_summary(self) -> None:
+        if self.signal_flow_ctrl.active_daw_mode() != "reaper":
+            return
+        opts = self._reaper_options()
+        is_item = opts["gain_mode"] in ITEM_GAIN_REAPER_MODES
+        self.page.set_setup_gain_column_label("Item Gain" if is_item else "Slot 1 Trim")
+        trim_lbl = REAPER_TRIM_PLUGIN_LABELS.get(opts["trim_plugin"], "JSFX utility/volume")
+        is_unity = (not opts.get("preserve_balance", True)) or opts["gain_mode"] in ("trim_unity", "clip_gain_unity")
+        if not opts["stage_bus_faders"]:
+            bus_s = "Off"
+        elif is_unity and opts["apply_trim_gain"]:
+            bus_s = "On (0 dB faders)"
+        else:
+            bus_s = f"On (+{opts['fader_ceiling_db']:.1f} dB)"
+        strip_s = self.strip_ctrl.format_summary_fragment()
+        rep_s = self._repaired_wav_summary_fragment()
+        extras = "".join(f"  \u00b7  {frag}" for frag in (rep_s, strip_s) if frag)
+        mode_s = self._format_gain_mode_summary(opts)
+        if opts["is_blank_project"]:
+            summary = (
+                f"REAPER (Blank): Auto-folders from SessionPrep groups  \u00b7  Mode: {mode_s}  \u00b7  "
+                f"Bus Trim: {trim_lbl}  \u00b7  Media: <ProjectDir>/Media/{extras}"
+            )
+        else:
+            summary = (
+                f"REAPER (.rpp): Mode: {mode_s}  \u00b7  Bus Trim: {trim_lbl}  \u00b7  "
+                f"Media: <ProjectDir>/Media/  \u00b7  Bus staging: {bus_s}{extras}"
+            )
+        self.page.ptx_summary_label.setText(summary)
+        self.page.ptx_summary_label.setToolTip(summary)
+        self._sync_fader_only_warning(opts)
+
     def _refresh_active_daw_summary_text(self) -> None:
         mode = self.signal_flow_ctrl.active_daw_mode()
         if mode == "dawproject":
             self._sync_dawproject_summary()
+        elif mode == "reaper":
+            self._sync_reaper_summary()
         elif mode == "protools":
             self._refresh_protools_summary_text()
 
@@ -463,6 +542,11 @@ class DawTransferController(QObject):
         if self._state.session is not None:
             if self.signal_flow_ctrl.current_topology is None:
                 self.sync_protools_ui_mode()
+                if (
+                    self.signal_flow_ctrl.active_daw_mode() == "reaper"
+                    and self._state.session.transfer_manifest
+                ):
+                    self.populate_folder_tree()
             elif self._state.session.transfer_manifest:
                 self.populate_folder_tree()
                 self._refresh_active_daw_summary_text()
@@ -470,9 +554,10 @@ class DawTransferController(QObject):
 
     def sync_protools_ui_mode(self) -> None:
         mode = self.signal_flow_ctrl.active_daw_mode()
-        self.page.set_daw_mode(mode)
+        rp = self.signal_flow_ctrl.active_reaper_processor()
+        self.page.set_daw_mode(mode, is_blank_project=bool(rp.is_blank_project) if rp is not None else False)
         self.page.edit_config_btn.setEnabled(self._state.session is not None)
-        if mode != "dawproject":
+        if mode not in ("dawproject", "reaper"):
             self._dawproject_ready = None
             self._last_dawproject_audit_warnings = ()
         if mode == "basic":
@@ -490,6 +575,15 @@ class DawTransferController(QObject):
                 self._dawproject_ready = None
                 self._last_dawproject_audit_warnings = ()
             self._sync_dawproject_summary()
+            return
+        if mode == "reaper":
+            if self._state.session is not None or self._shell.current_phase() == _PHASE_SETUP:
+                self._refresh_reaper_readiness()
+                self.update_lifecycle_buttons()
+            else:
+                self._dawproject_ready = None
+                self._last_dawproject_audit_warnings = ()
+            self._sync_reaper_summary()
             return
         self._refresh_protools_summary_text()
 
@@ -526,7 +620,7 @@ class DawTransferController(QObject):
         proc = self._state.active_daw_processor
         if not _is_offline_ptx_processor(proc):
             self._offline_ptx_ready = None
-            if not _is_dawproject_processor(proc):
+            if not _is_dawproject_processor(proc) and not _is_reaper_processor(proc):
                 self.page.set_offline_not_ready_notice("")
             return
         ok, message = proc.check_connectivity()
@@ -544,8 +638,11 @@ class DawTransferController(QObject):
             self.page.set_offline_not_ready_notice(f"Offline .ptx not ready \u2014 {message}")
 
     def _refresh_dawproject_readiness(self) -> None:
-        """Refresh compact toolbar readiness badge & audit/recovery banner for DAWproject."""
+        """Refresh compact toolbar readiness badge & audit/recovery banner for DAWproject / REAPER."""
         proc = self._state.active_daw_processor
+        if _is_reaper_processor(proc):
+            self._refresh_reaper_readiness()
+            return
         if not _is_dawproject_processor(proc) or not hasattr(proc, "audit_template"):
             self._dawproject_ready = None
             self._last_dawproject_audit_warnings = ()
@@ -594,6 +691,55 @@ class DawTransferController(QObject):
             self.page.daw_check_label.setStyleSheet(f"color: {COLORS['clean']};")
             self.page.daw_check_label.setToolTip(audit.template_path)
             self._sync_dawproject_summary()
+
+    def _refresh_reaper_readiness(self) -> None:
+        """Refresh compact toolbar readiness badge & audit/recovery banner for REAPER."""
+        proc = self._state.active_daw_processor
+        if not _is_reaper_processor(proc) or not hasattr(proc, "audit_template"):
+            return
+        try:
+            audit = proc.audit_template(self._state.session, config=self._state.flat_config())
+        except Exception as exc:
+            self._dawproject_ready = False
+            self._last_dawproject_audit_warnings = ()
+            msg = str(exc) or "Invalid REAPER template."
+            self.page.daw_check_label.setText("\u25b2 Template not ready")
+            self.page.daw_check_label.setStyleSheet("color: #e6a23c;")
+            self.page.daw_check_label.setToolTip(msg)
+            self.page.set_offline_not_ready_notice(
+                f"REAPER template not ready \u2014 {msg}", button_text="Open REAPER Settings\u2026",
+            )
+            self.page.set_dawproject_donor_warning("")
+            return
+        if not audit.is_valid:
+            self._dawproject_ready = False
+            self._last_dawproject_audit_warnings = ()
+            err = audit.errors[0] if audit.errors else "Invalid REAPER template."
+            self.page.daw_check_label.setText("\u25b2 Template not ready")
+            self.page.daw_check_label.setStyleSheet("color: #e6a23c;")
+            self.page.daw_check_label.setToolTip(err)
+            self.page.set_offline_not_ready_notice(
+                f"REAPER template not ready \u2014 {err}", button_text="Open REAPER Settings\u2026",
+            )
+            self.page.set_dawproject_donor_warning("")
+            return
+        self._dawproject_ready = True
+        self._last_dawproject_audit_warnings = audit.warnings
+        self.page.set_offline_not_ready_notice("")
+        if audit.warnings:
+            n_warn = len(audit.warnings)
+            word = "warning" if n_warn == 1 else "warnings"
+            self.page.daw_check_label.setText(f"\u25b2 Template audit ({n_warn})")
+            self.page.daw_check_label.setStyleSheet("color: #e6a23c;")
+            self.page.daw_check_label.setToolTip("\n".join(audit.warnings))
+            body = audit.warnings[0] if n_warn == 1 else "\n     \u00b7 ".join(audit.warnings)
+            self.page.set_dawproject_donor_warning(f"Template audit ({n_warn} {word}): {body}")
+        else:
+            lbl = "\u25cf Blank project ready" if audit.is_blank_project else "\u25cf Template ready"
+            self.page.daw_check_label.setText(lbl)
+            self.page.daw_check_label.setStyleSheet(f"color: {COLORS['clean']};")
+            self.page.daw_check_label.setToolTip(audit.template_path or "Blank REAPER Project (no template)")
+            self.page.set_dawproject_donor_warning("")
 
     # ── DAW processor configuration & template bindings ──────────────────
 
@@ -766,6 +912,8 @@ class DawTransferController(QObject):
             label = "Checking offline template\u2026"
         elif _is_dawproject_processor(processor):
             label = "Checking DAWproject template\u2026"
+        elif _is_reaper_processor(processor):
+            label = "Checking REAPER project\u2026"
         else:
             label = "Connecting\u2026"
         self.page.daw_check_label.setText(label)
@@ -796,6 +944,8 @@ class DawTransferController(QObject):
                 self._refresh_offline_ptx_readiness()
             elif _is_dawproject_processor(worker._processor):
                 self._refresh_dawproject_readiness()
+            elif _is_reaper_processor(worker._processor):
+                self._refresh_reaper_readiness()
             else:
                 self.page.daw_check_label.setText(message)
                 self.page.daw_check_label.setStyleSheet(f"color: {COLORS['clean']};")
@@ -811,6 +961,9 @@ class DawTransferController(QObject):
             elif _is_dawproject_processor(worker._processor):
                 self._refresh_dawproject_readiness()
                 self._shell.show_status(f"DAWproject template not ready: {message}")
+            elif _is_reaper_processor(worker._processor):
+                self._refresh_reaper_readiness()
+                self._shell.show_status(f"REAPER template not ready: {message}")
             else:
                 self.page.daw_check_label.setText("Connection failed")
                 self.page.daw_check_label.setStyleSheet(f"color: {COLORS['problems']};")
@@ -1216,14 +1369,44 @@ class DawTransferController(QObject):
         item.setText(3, f"{prefix}{chain}{prune_note}" if (chain or prune_note) else "\u2014")
         item.setForeground(3, QColor(COLORS["metadata"] if has_subtree_tracks else COLORS["dim"]))
 
+    def _decorate_reaper_folder_columns(
+        self, item: QTreeWidgetItem, folder: dict[str, Any], member_count: int, *, has_subtree_tracks: bool,
+    ) -> None:
+        opts = self._reaper_options()
+        is_blank = opts["is_blank_project"]
+        item.setText(1, "ISBUS Folder" if is_blank else "Folder Bus")
+        item.setForeground(1, QColor(COLORS["text"] if has_subtree_tracks else COLORS["metadata"]))
+        if not has_subtree_tracks:
+            item.setText(2, "\u2014")
+            item.setForeground(2, QColor(COLORS["dim"]))
+            route_txt = (
+                "No assigned tracks (omitted from blank .rpp)"
+                if is_blank
+                else ("Empty folder (pruned)" if opts["remove_empty_folders"] else "Empty folder")
+            )
+            item.setText(3, route_txt)
+            item.setForeground(3, QColor(COLORS["dim"]))
+            return
+        trim_txt = "Bus: JSFX utility/volume" if (is_blank and member_count > 1 and opts["stage_bus_faders"]) else "Unity folder"
+        trim_col = COLORS["clean"] if (is_blank and member_count > 1 and opts["stage_bus_faders"]) else COLORS["metadata"]
+        item.setText(2, trim_txt)
+        item.setForeground(2, QColor(trim_col))
+        route_txt = "Parent Send \u2192 Master \u00b7 Group Color" if is_blank else "ISBUS Folder \u2192 Template Routing"
+        item.setText(3, route_txt)
+        item.setForeground(3, QColor(COLORS["metadata"]))
+
     def _decorate_folder_columns(
         self, item: QTreeWidgetItem, folder: dict[str, Any], member_count: int, *, has_subtree_tracks: bool | None = None,
     ) -> None:
         if self.page.folder_tree.columnCount() < 4:
             return
         populated = (member_count > 0) if has_subtree_tracks is None else has_subtree_tracks
-        if self.signal_flow_ctrl.active_daw_mode() == "dawproject":
+        mode = self.signal_flow_ctrl.active_daw_mode()
+        if mode == "dawproject":
             self._decorate_dawproject_folder_columns(item, folder, member_count, has_subtree_tracks=populated)
+            return
+        if mode == "reaper":
+            self._decorate_reaper_folder_columns(item, folder, member_count, has_subtree_tracks=populated)
             return
         topo = self.signal_flow_ctrl.current_topology
         meta = topo.lookup(str(folder.get("id", "")), str(folder.get("name", ""))) if topo else None
@@ -1299,6 +1482,29 @@ class DawTransferController(QObject):
             ) if meta is not None else None
             track_item.setText(3, f"Route \u2192 Ch: {rbus}" if rbus else "\u2014")
             track_item.setForeground(3, QColor(COLORS["text"] if rbus else COLORS["metadata"]))
+            return
+        if self.signal_flow_ctrl.active_daw_mode() == "reaper":
+            opts = self._reaper_options()
+            session = self._state.session
+            gain_txt = "\u2014"
+            if track is not None and session is not None:
+                try:
+                    plan = resolve_reaper_track_staging(
+                        session, track,
+                        gain_mode=opts["gain_mode"],
+                        apply_trim_gain=opts["insert_track_trim"] and opts["apply_trim_gain"],
+                        fader_ceiling_db=float(opts["fader_ceiling_db"]),
+                    )
+                    if opts["gain_mode"] in ITEM_GAIN_REAPER_MODES:
+                        gain_txt = f"Item Gain ({plan.clip_gain_db:+.1f} dB)"
+                    elif opts["insert_track_trim"]:
+                        gain_txt = f"Slot 1 Trim ({plan.trim_gain_db:+.1f} dB)"
+                except ValueError:
+                    gain_txt = "Item Gain"
+            track_item.setText(2, gain_txt)
+            track_item.setForeground(2, QColor(COLORS["metadata"]))
+            track_item.setText(3, f"Parent Send \u2192 {folder.get('name', '')}")
+            track_item.setForeground(3, QColor(COLORS["text"]))
             return
         opts = self._protools_ptx_options()
         grp_lbl = f"member of {folder['name']}" if opts["auto_group_folders"] else "\u2014"
@@ -1695,6 +1901,10 @@ def _is_offline_ptx_processor(processor: Any) -> bool:
 
 def _is_dawproject_processor(processor: Any) -> bool:
     return processor is not None and str(getattr(processor, "id", "")).startswith("dawproject")
+
+
+def _is_reaper_processor(processor: Any) -> bool:
+    return processor is not None and str(getattr(processor, "id", "")).startswith("reaper")
 
 
 def _folder_icon(color_hex: str) -> QIcon:
