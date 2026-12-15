@@ -263,7 +263,6 @@ def _collect_logic_warnings(
     tpl_sr: int,
     target_sr: int,
     has_existing_audio: bool,
-    gain_mode: str,
     track_sample_rates: tuple[int, ...],
     track_channel_counts: tuple[int, ...],
     active_alt: str = "000",
@@ -288,11 +287,6 @@ def _collect_logic_warnings(
                 f"Mixed/non-standard track sample rates: Logic Pro project will run at {target_sr} Hz; "
                 f"outlier tracks ({rates_str}) will be polyphase-resampled to {target_sr} Hz."
             )
-    if gain_mode in ("clip_gain_and_fader", "clip_gain_unity"):
-        warnings.append(
-            "Native Region Gain rounds to integer 1 dB steps (-30..+30 dB); "
-            "inverse faders cancel exactly (0.00 dB mix balance)."
-        )
     if any(int(ch) > 2 for ch in track_channel_counts):
         warnings.append(
             "One or more assigned tracks exceed stereo (>2 channels); Logic Pro audio "
@@ -386,7 +380,6 @@ def _build_audit_from_inspection(
     insp: _BundleInspection,
     *,
     is_blank_project: bool,
-    gain_mode: str,
     track_sample_rates: tuple[int, ...],
     track_channel_counts: tuple[int, ...],
 ) -> LogicTemplateAudit:
@@ -397,7 +390,6 @@ def _build_audit_from_inspection(
         tpl_sr=insp.tpl_sr,
         target_sr=target_sr,
         has_existing_audio=insp.has_existing_audio,
-        gain_mode=gain_mode,
         track_sample_rates=track_sample_rates,
         track_channel_counts=track_channel_counts,
         active_alt=insp.active_alt,
@@ -439,7 +431,7 @@ def audit_logic_template(
             )
         insp = _validate_logic_bundle_data(seed, is_blank=True)
         return _build_audit_from_inspection(
-            str(seed), insp, is_blank_project=True, gain_mode=gain_mode,
+            str(seed), insp, is_blank_project=True,
             track_sample_rates=track_sample_rates, track_channel_counts=track_channel_counts,
         )
 
@@ -456,6 +448,6 @@ def audit_logic_template(
         )
     insp = _validate_logic_bundle_data(path, is_blank=False)
     return _build_audit_from_inspection(
-        raw_path, insp, is_blank_project=False, gain_mode=gain_mode,
+        raw_path, insp, is_blank_project=False,
         track_sample_rates=track_sample_rates, track_channel_counts=track_channel_counts,
     )

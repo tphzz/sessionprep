@@ -112,8 +112,7 @@ def test_logic_audit_blank_seed_and_invalid_templates(tmp_path: Path) -> None:
     assert blank.format_word in SUPPORTED_LOGIC_FORMATS
     assert blank.effective_target_samplerate == 44100
     assert blank.detected_pan_law is not None and blank.detected_pan_law.label == "-3 dB compensated"
-    assert not any("resampled" in w for w in blank.warnings)
-    assert any("integer 1 dB" in w for w in blank.warnings)
+    assert blank.warnings == ()
 
     # Mixed rates (44.1 + 96 kHz) select highest rate (96 kHz) and warn only about outlier 44.1 kHz
     mixed = audit_logic_template("", is_blank_project=True, track_sample_rates=(44100, 96000))
