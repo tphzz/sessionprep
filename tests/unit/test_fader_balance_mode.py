@@ -816,25 +816,31 @@ def test_signal_flow_tab_chrome_truthful_fader_fallback(qapp) -> None:
     try:
         win.state.preserve_incoming_balance = False
         panel = win.daw_controller.page.signal_flow_panel
+        panel.set_daw_context("protools")
         # When bus faders are all 0.0 dB, status pill truthfully reports Unity 0 dB
-        panel.show_graph(
-            {
-                "recommended_bus_faders": {"Drums": 0.0},
-                "recommended_slot_a_trims": {"Drums": -4.0},
-                "balance_validation": {"status": "verified", "summary": "Unity-fader staging active (1 busses staged)"},
-                "nodes": {
-                    "Drums": {
-                        "track_name": "Drums", "track_type": "Aux", "classification": "Transient",
-                        "staged": True, "recommended_fader_db": 0.0, "auto_fader_db": 0.0,
-                        "slot_a_trim_plugin": "TrackControl", "recommended_trim_db": -4.0,
-                        "staging_strategy": "trim_only", "net_gain_delta_db": -4.0,
-                    },
+        unity_graph = {
+            "recommended_bus_faders": {"Drums": 0.0},
+            "recommended_slot_a_trims": {"Drums": -4.0},
+            "balance_validation": {"status": "verified", "summary": "Unity-fader staging active (1 busses staged)"},
+            "nodes": {
+                "Drums": {
+                    "track_name": "Drums", "track_type": "Aux", "classification": "Transient",
+                    "staged": True, "recommended_fader_db": 0.0, "auto_fader_db": 0.0,
+                    "slot_a_trim_plugin": "TrackControl", "recommended_trim_db": -4.0,
+                    "staging_strategy": "trim_only", "net_gain_delta_db": -4.0,
                 },
             },
-            staging_enabled=True,
-        )
+        }
+        panel.show_graph(unity_graph, staging_enabled=True)
         assert "Unity 0 dB" in panel.status_pill.text()
         assert "Slot A Trim \u00b7 0 dB Faders" in panel.table.item(0, 0).text()
+
+        # Non-Pro Tools Slot-1 DAWs (e.g. default Blank REAPER on clean CI) report Slot 1 Trim
+        panel.set_daw_context("reaper")
+        panel.show_graph(unity_graph, staging_enabled=True)
+        assert "Unity 0 dB" in panel.status_pill.text()
+        assert "Slot 1 Trim \u00b7 0 dB Faders" in panel.table.item(0, 0).text()
+        panel.set_daw_context("protools")
 
         # When a bus falls back to non-zero fader attenuation, do NOT falsely claim Unity 0 dB
         panel.show_graph(
