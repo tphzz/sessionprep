@@ -487,7 +487,7 @@ class DawSetupPage(QWidget):
         self.right_tabs.setTabEnabled(1, caps.supports_signal_flow)
         self.right_tabs.tabBar().setVisible(enriched)
         self.ptx_summary_bar.setVisible(enriched)
-        if mode not in ("dawproject", "reaper"):
+        if mode not in ("dawproject", "reaper", "logic"):
             self.no_donor_banner.hide()
         if mode != "protools":
             self.rollback_banner.hide()
@@ -523,7 +523,7 @@ class DawSetupPage(QWidget):
             return
         self.folder_tree.setColumnCount(4)
         labels = caps.folder_tree_headers(is_blank_project=is_blank_project)
-        if mode in ("dawproject", "reaper"):
+        if mode in ("dawproject", "reaper", "logic"):
             widths = (210, 110, 270, 220)
         else:
             widths = (220, 115, 195, 210)

@@ -280,6 +280,19 @@ class ReaperDawState(TypedDict, total=False):
     output_path: str
 
 
+class LogicDawState(TypedDict, total=False):
+    """Persisted per-instance state for Logic Pro templates / Blank Project in ``SessionContext.daw_state``."""
+
+    folders: list[dict[str, Any]]
+    assignments: dict[str, str]
+    track_order: dict[str, list[str]]
+    bus_fader_overrides: dict[str, float]
+    strip_overrides: dict[str, dict[str, Any]]
+    signal_flow: dict[str, Any] | None
+    template_path: str
+    output_path: str
+
+
 @dataclass
 class ProcessorResult:
     processor_id: str

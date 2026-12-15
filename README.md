@@ -8,7 +8,7 @@ Static preflight and gain staging only — no compression, limiting, saturation,
 
 - **Download:** Standalone installers & bundles on [GitHub Releases](https://github.com/tphzz/sessionprep/releases) for Windows, macOS, and Linux (no Python required)
 - **Input audio:** `.wav`, `.aif`, `.aiff` (mono, stereo, and multichannel; optional recursive subfolder scan)
-- **Output:** **Pro Tools (`.ptx`)** created directly offline from `.ptxt` templates without Pro Tools open · **REAPER (`.rpp`)** from `.rpp` mix templates or built-in Blank Project mode with zero third-party plugins · **DAWproject (`.dawproject`)** for Fender Studio Pro, Cubase, Bitwig Studio, and other compatible hosts · optional prepared WAVs and fader reports for any DAW
+- **Output:** **Pro Tools (`.ptx`)** created directly offline from `.ptxt` templates without Pro Tools open · **Logic Pro (`.logicx`)** from Logic Pro 12.3.1+ / 13+ mix templates or built-in Blank Project mode with native Region Gain and built-in Apple `Utility → Gain` · **REAPER (`.rpp`)** from `.rpp` mix templates or built-in Blank Project mode with zero third-party plugins · **DAWproject (`.dawproject`)** for Fender Studio Pro, Cubase, Bitwig Studio, and other compatible hosts · optional prepared WAVs and fader reports for any DAW
 
 ---
 
@@ -121,8 +121,9 @@ Sort out messy client exports before analysis runs. Compare incoming and planned
 ### Phase 3 — Offline DAW Transfer
 - **Native Pro Tools `.ptx` creation (offline):** Reads your `.ptxt` template directly on disk and writes a brand-new `.ptx` session with BWF/UMID-linked `Audio Files/` and non-destructive clip gain and faders — Pro Tools does not need to be open, and it runs on macOS, Windows, and Linux. Automates folder output routing, `No Input` clearing, Mix/Edit group creation, template VCA linking, and unused-branch cleanup.
 - **Native REAPER `.rpp` creation (offline):** Works with your own `.rpp` mix templates **or** zero-setup **Blank REAPER Project** mode (auto-creating folder tracks from active SessionPrep groups). Applies native **Item Gain** (`VOLPAN`) + inverse track faders by default (zero third-party plugins), stages folder/submix buses via built-in **JSFX `utility/volume`** (or optional template VST3 TrackControl/Protility donors), copies resolved audio into `<ProjectDir>/Media/`, preserves `ISBUS` folder trees and `AUXRECV` routing, applies group `PEAKCOL` colors, and prunes empty folders and orphaned buses.
+- **Native Logic Pro `.logicx` creation (offline):** Works cross-platform (macOS, Windows, Linux) with your own Logic Pro 12.3.1+ / 13+ `.logicx` mix templates **or** zero-setup **Blank Logic Pro Project** mode (auto-creating Summing Track Stacks from active SessionPrep groups). Applies native **Region Gain** (integer 1 dB steps) + exact inverse track faders (`0.00 dB` mix balance drift, zero plugins on audio tracks) by default, stages Summing Stacks and Aux buses via built-in Apple **`Utility → Gain`** (Mono & Stereo), stages and polyphase-resamples WAVs inside `<Project>.logicx/Media/Audio Files/`, reuses clean placeholder audio tracks in populated stacks, hides & powers off unused template stacks, and applies calibrated Logic Pro track colors.
 - **DAWproject export:** Audits your `.dawproject` template offline, embeds audio, writes Slot 1 VST3 trims (or optional clip-gain lanes) and faders, and prunes empty folders for Fender Studio Pro, Cubase, Bitwig Studio, and other compatible hosts.
-- **Non-destructive Strip Silence:** Opt-in per group (for spot mics, vocals, and intermittent tracks) with a live waveform preview, sliders, and gap-skipping playback. Pro Tools, REAPER, and DAWproject exports keep the full audio file intact with micro-faded subclips so clip edges can always be dragged back out.
+- **Non-destructive Strip Silence:** Opt-in per group (for spot mics, vocals, and intermittent tracks) with a live waveform preview, sliders, and gap-skipping playback. Pro Tools, Logic Pro, REAPER, and DAWproject exports keep the full audio file intact with micro-faded subclips so clip edges can always be dragged back out.
 - **Signal Flow inspector & Batch Queue:** Inspect every staged bus as a table or auto-routed graph, override any bus fader, or queue multiple sessions (`.spbatch`) for unattended export.
 
 ---
@@ -140,14 +141,14 @@ By default it aims for `-18 dBFS` unweighted RMS (anchored to P95 of gated activ
 
 By default (**Gain Staging: Preserve Mix**), each track's pre-insert gain is paired with an inverse post-insert fader offset (plus a shared headroom shift if needed) to keep the incoming file-level balance intact — preserving the rough mix's static balance on post-fader exports. If the multitracks were exported raw/pre-fader without a rough balance worth keeping, switch the session to **Gain Staging: Unity** in Phase 1 (or from Phase 2's Summary/File reports, or via `--unity-faders` in the CLI): SessionPrep still applies full Peak-Capped RMS pre-insert gain and linked multi-mic group gains, while leaving track and bus faders cleanly at `0.0 dB` unity. To bypass Peak-Capped RMS gain staging completely while keeping Phase 2 diagnostics, corrective repairs (`DC removal`, `Subsonic filter`, `Ultrasonic filter`), Strip Silence, and DAW session creation available, choose **Gain Staging: Off** (CLI: `--gain-staging-off`). Any track can still be overridden in Phase 2's **Gain Mode** column to Auto, Peak, RMS, or Skip.
 
-### Multi-stage bus staging (Pro Tools, REAPER & DAWproject)
+### Multi-stage bus staging (Pro Tools, Logic Pro, REAPER & DAWproject)
 Because track faders put the original balance back into your mixer, summing tracks into subgroups, stems, and a mix bus reintroduces level spread. SessionPrep sums your time-aligned audio offline through your template's real bus tree and applies the same Peak-Capped RMS rule at each insert-bearing bus:
 
 ![Multi-Stage Peak-Capped RMS Gain Staging](docs/diagrams/multi-stage-gain-staging.png)
 
 *Summing folders without inserts stay at unity; each insert-bearing bus gets a first-slot trim to level its summed inputs into inserts. In `Preserve Mix` mode, intermediate busses pair that trim with an inverse bus fader so unequal routing depths stay balanced while the Mix Bus gets an attenuate-only trim; in `Unity` mode, every staged bus still receives its first-slot trim while keeping all bus faders at `0.0 dB`; in `Off` mode, all track and bus gain staging stays at `0.0 dB`.*
 
-- **Supported trim plugins & slot safety:** Uses stock Avid Trim (Pro Tools), built-in JSFX `utility/volume` (REAPER), DMG Audio TrackControl (AAX / VST3), or Process.Audio Protility (AAX / VST3). Existing first-slot trims are adjusted in place and SessionPrep never overwrites another plugin already sitting in Slot A / Slot 1.
+- **Supported trim plugins & slot safety:** Uses stock Avid Trim (Pro Tools), built-in Apple `Utility → Gain` (Logic Pro), built-in JSFX `utility/volume` (REAPER), DMG Audio TrackControl (AAX / VST3), or Process.Audio Protility (AAX / VST3). Existing first-slot trims are adjusted in place and SessionPrep never overwrites another plugin already sitting in Slot A / Slot 1.
 - **Why offline instead of a plugin:** Track plugins cannot read your template's routing tree or write native DAW clip gain and bus faders, and summed bus levels depend on how waveforms combine across the entire song.
 - **Starting-line caveat:** Bus trims are initial linear estimates computed before mix-time EQs, compressors, sends, and fader rides — once you start mixing, levels will naturally move, so level-match when comparing against the client's rough mix.
 
@@ -168,7 +169,7 @@ To run from source or build locally, see [docs/DEVELOPMENT.md](docs/DEVELOPMENT.
 ### First session in 3 steps
 1. Open a multitrack folder (`File → Open Folder…`, `Ctrl+O` / `⌘O`).
 2. Review **Phase 1** Track Layout and **Phase 2** findings, optional repairs, groups, and gain decisions.
-3. In **Phase 3**, select your Pro Tools, REAPER (mix template or Blank REAPER Project), or DAWproject target, assign tracks to folders (or click Auto-Assign), review Signal Flow and optional Strip Silence, and click **Create**.
+3. In **Phase 3**, select your Pro Tools, Logic Pro (mix template or Blank Logic Pro Project), REAPER (mix template or Blank REAPER Project), or DAWproject target, assign tracks to folders/stacks (or click Auto-Assign), review Signal Flow and optional Strip Silence, and click **Create**.
 
 ---
 

@@ -40,26 +40,36 @@ from .models import (
 )
 
 
-def pan_gains(pan: float | None, pan_law_db: float = -3.0) -> tuple[float, float]:
+def pan_gains(
+    pan: float | None,
+    pan_law_db: float = -3.0,
+    *,
+    compensated: bool = False,
+) -> tuple[float, float]:
     """Compute ``(left_gain, right_gain)`` for a pan value in ``-100..+100``.
 
     Uses a 0 dB balance law at ``pan_law_db >= 0.0`` and a continuous raised-trigonometric
     law for negative pan depths (exact center gain ``10**(pan_law_db/20)`` at ``pan=0``,
     constant power at ``-3.01 dB``, constant voltage at ``-6.02 dB``, zero opposite bleed
-    at ``-100`` / ``+100``).
+    at ``-100`` / ``+100``). When ``compensated=True`` (e.g., Logic Pro ``-3 dB compensated``),
+    both channels are boosted by ``10**(-pan_law_db/20)`` so center sits at ``0.0 dB`` and
+    hard L/R boost by ``+abs(pan_law_db)``.
     """
     p = 0.0 if pan is None else max(-100.0, min(100.0, float(pan)))
     u = (p + 100.0) / 200.0
-    if u <= 0.0:
-        return 1.0, 0.0
-    if u >= 1.0:
-        return 0.0, 1.0
     depth = float(pan_law_db)
+    if not math.isfinite(depth):
+        depth = 0.0
+    scale = (10.0 ** (-depth / 20.0)) if (compensated and depth < 0.0) else 1.0
+    if u <= 0.0:
+        return scale, 0.0
+    if u >= 1.0:
+        return 0.0, scale
     if depth >= 0.0:
         return min(1.0, 2.0 * (1.0 - u)), min(1.0, 2.0 * u)
     exponent = -depth / (10.0 * math.log10(2.0))
     angle = 0.5 * math.pi * u
-    return math.cos(angle) ** exponent, math.sin(angle) ** exponent
+    return (math.cos(angle) ** exponent) * scale, (math.sin(angle) ** exponent) * scale
 
 
 def _clamp_finite(db: float, lo: float, hi: float) -> float:
@@ -131,13 +141,20 @@ def normalize_track_buffer(samples: np.ndarray, is_mono: bool) -> np.ndarray | N
     return arr[:, :2].copy()
 
 
-def pan_stereo(stereo: np.ndarray, pan_left: float | None, pan_right: float | None, pan_law_db: float) -> np.ndarray:
+def pan_stereo(
+    stereo: np.ndarray,
+    pan_left: float | None,
+    pan_right: float | None,
+    pan_law_db: float,
+    *,
+    compensated: bool = False,
+) -> np.ndarray:
     pl = -100.0 if pan_left is None else float(pan_left)
     pr = 100.0 if pan_right is None else float(pan_right)
     if pl == -100.0 and pr == 100.0:
         return stereo
-    ll, lr = pan_gains(pl, pan_law_db)
-    rl, rr = pan_gains(pr, pan_law_db)
+    ll, lr = pan_gains(pl, pan_law_db, compensated=compensated)
+    rl, rr = pan_gains(pr, pan_law_db, compensated=compensated)
     out = np.empty_like(stereo)
     out[:, 0] = stereo[:, 0] * ll + stereo[:, 1] * rl
     out[:, 1] = stereo[:, 0] * lr + stereo[:, 1] * rr
@@ -149,6 +166,8 @@ def adapt_for_target(
     src_trk: MixerTrack,
     dst_trk: MixerTrack,
     pan_law_db: float,
+    *,
+    compensated: bool = False,
 ) -> np.ndarray:
     """Apply output panning and channel adaptation from *src_trk* into *dst_trk*."""
     src_mono = buf.ndim == 1
@@ -156,12 +175,12 @@ def adapt_for_target(
     if src_mono and dst_mono:
         return buf
     if src_mono and not dst_mono:
-        g_l, g_r = pan_gains(src_trk.pan_left, pan_law_db)
+        g_l, g_r = pan_gains(src_trk.pan_left, pan_law_db, compensated=compensated)
         out = np.empty((buf.shape[0], 2), dtype=np.float64)
         out[:, 0] = buf * g_l
         out[:, 1] = buf * g_r
         return out
-    panned = pan_stereo(buf, src_trk.pan_left, src_trk.pan_right, pan_law_db)
+    panned = pan_stereo(buf, src_trk.pan_left, src_trk.pan_right, pan_law_db, compensated=compensated)
     if dst_mono:
         return 0.5 * (panned[:, 0] + panned[:, 1])
     return panned

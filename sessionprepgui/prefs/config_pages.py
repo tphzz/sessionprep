@@ -47,9 +47,11 @@ from .protools_prefs import (
     install_protools_trim_plugin_wiring,
     install_strip_silence_wiring,
 )
+from .logic_prefs import LogicTemplatesWidget, build_logic_trim_info_row, install_logic_trim_wiring
 from .reaper_prefs import ReaperTemplatesWidget, install_reaper_trim_wiring
 from .signal_chain_preview import (
     build_dawproject_signal_chain_preview,
+    build_logic_signal_chain_preview,
     build_reaper_signal_chain_preview,
 )
 
@@ -718,8 +720,38 @@ def _register_daw_pages(
             if gain_card is not None:
                 gain_card.add_extra_widget(rp_preview)
             pg._signal_chain_preview = rp_preview
+        elif dp.id == "logic":
+            daw_custom_widgets["logic"] = _attach_logic_prefs_widgets(
+                pg, dp_sections.get(dp.id, {}), widgets_dict.get(section_key, [])
+            )
         register_page(child, pg, section_key)
     return daw_custom_widgets
+
+
+def _attach_logic_prefs_widgets(
+    pg: QWidget,
+    section_cfg: dict[str, Any],
+    lp_widgets: list[tuple[str, QWidget]],
+) -> LogicTemplatesWidget:
+    lp_widget = LogicTemplatesWidget()
+    lp_widget.set_templates(section_cfg.get("logic_templates", []))
+    cards = getattr(pg, "_section_cards", {})
+    general_card = cards.get("General & Mix Templates")
+    if general_card is not None:
+        general_card.add_extra_widget(lp_widget)
+    else:
+        pg_layout = pg.layout()
+        if isinstance(pg_layout, QVBoxLayout):
+            pg_layout.insertWidget(pg_layout.count() - 1, lp_widget)
+    install_logic_trim_wiring(lp_widgets)
+    install_strip_silence_wiring(pg, lp_widgets, prefix="logic_strip_")
+    lp_preview = build_logic_signal_chain_preview(lp_widgets)
+    gain_card = cards.get("Gain Staging & Slot 1 Trim (Apple Utility \u2192 Gain)")
+    if gain_card is not None:
+        gain_card.add_extra_widget(build_logic_trim_info_row())
+        gain_card.add_extra_widget(lp_preview)
+    pg._signal_chain_preview = lp_preview  # type: ignore[attr-defined]
+    return lp_widget
 
 
 def build_config_pages(
@@ -849,6 +881,8 @@ def read_config_widgets(
             section["protools_templates"] = daw_custom_widgets["protools"].get_templates()
         elif dp.id == "reaper" and "reaper" in daw_custom_widgets:
             section["reaper_templates"] = daw_custom_widgets["reaper"].get_templates()
+        elif dp.id == "logic" and "logic" in daw_custom_widgets:
+            section["logic_templates"] = daw_custom_widgets["logic"].get_templates()
 
         daw_procs[dp.id] = section
     cfg["daw_processors"] = daw_procs

@@ -758,8 +758,10 @@ def _validate_daw_state(states: dict) -> None:
     """Check the folder data consumed by the bundled adapters and their tree."""
     for processor_id, state in states.items():
         base, _, index = processor_id.partition("_")
-        if base not in ("dawproject", "protools", "reaper") or (
-            index and not index.isdecimal() and not (base == "reaper" and index == "blank")
+        if base not in ("dawproject", "protools", "reaper", "logic") or (
+            index
+            and not index.isdecimal()
+            and not (base in ("reaper", "logic") and index == "blank")
         ):
             continue
         if not isinstance(state, dict):

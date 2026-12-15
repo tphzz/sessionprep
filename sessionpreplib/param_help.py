@@ -201,6 +201,25 @@ PARAM_GROUP_REGISTRY: dict[str, str] = {
     "reaper_strip_micro_fade_ms": "Strip Silence (Subclip Placement)",
     "reaper_strip_detection_ref": "Strip Silence (Subclip Placement)",
     "reaper_strip_all_silent_policy": "Strip Silence (Subclip Placement)",
+    # Logic Pro
+    "logic_enabled": "General & Mix Templates",
+    "logic_project_dir": "General & Mix Templates",
+    "logic_enable_blank_project": "General & Mix Templates",
+    "logic_gain_mode": "Gain Staging & Slot 1 Trim (Apple Utility \u2192 Gain)",
+    "logic_insert_track_trim": "Gain Staging & Slot 1 Trim (Apple Utility \u2192 Gain)",
+    "logic_apply_trim_gain": "Gain Staging & Slot 1 Trim (Apple Utility \u2192 Gain)",
+    "logic_stage_bus_faders": "Stacks, Buses & Cleanup",
+    "logic_pan_law_db": "Stacks, Buses & Cleanup",
+    "logic_hide_unused_stacks": "Stacks, Buses & Cleanup",
+    "logic_apply_track_colors": "Stacks, Buses & Cleanup",
+    "logic_strip_scope": "Strip Silence (Non-Destructive Subclips)",
+    "logic_strip_threshold_db": "Strip Silence (Non-Destructive Subclips)",
+    "logic_strip_min_duration_ms": "Strip Silence (Non-Destructive Subclips)",
+    "logic_strip_start_pad_ms": "Strip Silence (Non-Destructive Subclips)",
+    "logic_strip_end_pad_ms": "Strip Silence (Non-Destructive Subclips)",
+    "logic_strip_micro_fade_ms": "Strip Silence (Non-Destructive Subclips)",
+    "logic_strip_detection_ref": "Strip Silence (Non-Destructive Subclips)",
+    "logic_strip_all_silent_policy": "Strip Silence (Non-Destructive Subclips)",
 }
 
 # Explicit display ordering for pages whose ParamSpec list order differs from card order.
@@ -1784,6 +1803,138 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         option_effects={
             "keep_whole_warn": "Keep the full original item untouched on the track and log a warning (recommended safe default).",
             "skip_empty": "Create an empty REAPER track with zero items and omit copying the silent WAV into Media/.",
+        },
+        impact_scope="phase3",
+    ),
+    # ── Logic Pro ───────────────────────────────────────────────────────
+    "logic_enabled": ParamHelp(
+        summary="Enable or hide Logic Pro (.logicx) targets in Phase 3 DAW Transfer.",
+        what_it_controls="Controls whether configured Logic Pro mix templates and Blank Logic Pro Project appear in the Phase 3 DAW target dropdown.",
+        impact_scope="phase3",
+    ),
+    "logic_project_dir": ParamHelp(
+        summary="Default parent directory for newly created Logic Pro (.logicx) packages.",
+        what_it_controls=(
+            "Sets the parent directory for Logic Pro projects created in Phase 3. When set, clicking "
+            "Create writes <ProjectDir>/<ProjectName>.logicx directly (with Media/Audio Files/ inside "
+            "the package). Leave empty to prompt for a parent folder on every Create."
+        ),
+        impact_scope="phase3",
+    ),
+    "logic_enable_blank_project": ParamHelp(
+        summary="Expose the built-in zero-template 'Blank Logic Pro Project' target.",
+        what_it_controls="When checked, you can export directly to a fresh .logicx package built from SessionPrep's bundled blank seed with Summing Track Stacks auto-created from active SessionPrep groups.",
+        impact_scope="phase3",
+    ),
+    "logic_gain_mode": ParamHelp(
+        summary="Controls how Peak-Capped RMS gain staging is written to Logic Pro audio tracks.",
+        what_it_controls="Defaults to native Region Gain (integer 1 dB steps, -30..+30 dB) + exact Inverse Track Fader (0.00 dB mix balance drift, zero plugins on audio tracks).",
+        option_effects={
+            "clip_gain_and_fader": "Apply native integer 1 dB Region Gain and exact inverse Track Fader (-int_gain) for 0.00 dB mix balance drift with zero track plugins.",
+            "clip_gain_unity": "Apply native integer 1 dB Region Gain and keep Track Faders at 0.0 dB unity.",
+            "trim_and_fader": "Insert Apple Utility -> Gain in Slot 1 (continuous float -96..+24 dB) with inverse Track Fader.",
+            "trim_unity": "Insert Apple Utility -> Gain in Slot 1 and keep Track Faders at 0.0 dB unity.",
+            "fader_only": "Leave Region Gain at 0 dB and apply gain solely on the Track Fader.",
+            "none": "Leave Region Gain and Track Faders untouched at 0.0 dB.",
+        },
+        impact_scope="phase3",
+    ),
+    "logic_insert_track_trim": ParamHelp(
+        summary="Insert Apple's built-in Utility -> Gain in Slot 1 of created Logic Pro audio tracks.",
+        what_it_controls="Unchecked by default for plugin-free Region Gain audio tracks; enable when using Slot 1 Utility -> Gain track trim workflows.",
+        impact_scope="phase3",
+    ),
+    "logic_apply_trim_gain": ParamHelp(
+        summary="Write calibrated Peak-Capped RMS gain into Slot 1 Utility -> Gain inserts.",
+        what_it_controls="When checked, Summing Stack / Aux bus Utility -> Gain inserts (and audio track trims when enabled) receive computed Signal Flow gain. Uncheck to insert Utility -> Gain at unity 0.0 dB.",
+        impact_scope="phase3",
+    ),
+    "logic_stage_bus_faders": ParamHelp(
+        summary="Calibrate active Logic Pro Summing Track Stacks and Aux buses via Signal Flow.",
+        what_it_controls="Computes and applies Slot 1 Apple Utility -> Gain trims and compensating bus faders (respecting Logic's +6.0 dB fader ceiling).",
+        impact_scope="phase3",
+    ),
+    "logic_pan_law_db": ParamHelp(
+        summary="Fallback mono-to-stereo pan law (dB) when a Logic Pro project's declared Pan Law cannot be read.",
+        what_it_controls=(
+            "SessionPrep automatically reads and honors each .logicx project's declared Pan Law from ProjectData "
+            "(including compensated modes such as Logic's default -3 dB compensated). This value is used only as "
+            "a fallback if the template's binary Pan Law cannot be decoded."
+        ),
+        effect_low="Stronger fallback center attenuation assumed for mono tracks feeding stereo buses (-6.0 dB).",
+        effect_high="No fallback center attenuation assumed (0.0 dB pan law).",
+        impact_scope="phase3",
+    ),
+    "logic_hide_unused_stacks": ParamHelp(
+        summary="Hide and power off unused template Track Stacks in the exported .logicx project.",
+        what_it_controls="Sets Hide and Track Power Off on unassigned template Summing/Folder Stacks and extra unused placeholders while keeping all template routing intact.",
+        impact_scope="phase3",
+    ),
+    "logic_apply_track_colors": ParamHelp(
+        summary="Map SessionPrep group colors to Logic Pro's 96-swatch track palette.",
+        what_it_controls="Applies calibrated Logic Pro track and region colors from SessionPrep groups onto created audio tracks and Blank Project Summing Stacks.",
+        impact_scope="phase3",
+    ),
+    "logic_strip_scope": ParamHelp(
+        summary="Choose which Logic Pro tracks receive non-destructive Strip Silence audio subclips.",
+        what_it_controls="Splits quiet stretches into non-destructive Logic Pro audio regions with draggable handles and boundary micro-fades.",
+        option_effects={
+            "off": "Place full unstripped audio regions on all Logic Pro tracks.",
+            "group_opt_in": "Strip silence on opted-in SessionPrep groups (with per-track overrides in Phase 3).",
+            "all_tracks": "Strip silence on every transferred track unless individually forced off.",
+        },
+        impact_scope="phase3",
+    ),
+    "logic_strip_threshold_db": ParamHelp(
+        summary="Silence threshold (dBFS) below which Logic Pro Strip Silence removes gaps.",
+        what_it_controls="Audio continuously below this threshold for at least Min Strip Duration is split out between kept audio regions.",
+        effect_low="Lower values keep quieter breaths, tails, and room tone intact.",
+        effect_high="Higher values strip louder bleed and background noise.",
+        impact_scope="phase3",
+    ),
+    "logic_strip_min_duration_ms": ParamHelp(
+        summary="Minimum silence gap duration (ms) before splitting into Logic Pro subclips.",
+        what_it_controls="Shorter pauses remain untouched so natural phrasing and breath pauses are preserved.",
+        effect_low="Lower values split shorter pauses into more subclips.",
+        effect_high="Higher values only strip longer silent gaps.",
+        impact_scope="phase3",
+    ),
+    "logic_strip_start_pad_ms": ParamHelp(
+        summary="Pre-roll padding (ms) preserved before each Logic Pro subclip.",
+        what_it_controls="Protects drum transients and vocal consonants at region start boundaries.",
+        effect_low="Tighter region starts right at threshold crossing.",
+        effect_high="More pre-roll margin before each detected hit or phrase.",
+        impact_scope="phase3",
+    ),
+    "logic_strip_end_pad_ms": ParamHelp(
+        summary="Tail padding (ms) preserved after each Logic Pro subclip.",
+        what_it_controls="Preserves natural decay and room tails before the region fade-out.",
+        effect_low="Tighter region endings immediately after audio drops below threshold.",
+        effect_high="Longer decay tail preserved after each event.",
+        impact_scope="phase3",
+    ),
+    "logic_strip_micro_fade_ms": ParamHelp(
+        summary="Non-destructive Fade In / Fade Out duration (ms) on stripped Logic Pro regions.",
+        what_it_controls="Writes editable Logic Pro region fades at subclip cuts to prevent clicks.",
+        effect_low="Shorter, sharper fade transitions at edit boundaries.",
+        effect_high="Smoother, longer boundary fades.",
+        impact_scope="phase3",
+    ),
+    "logic_strip_detection_ref": ParamHelp(
+        summary="Select whether Logic Pro Strip Silence measures raw source audio or post-gain audio.",
+        what_it_controls="Raw mode evaluates the source WAV directly (pre-Region Gain); post-gain mode offsets by planned Region Gain / Slot 1 Utility -> Gain.",
+        option_effects={
+            "raw": "Evaluate peaks on the source audio transferred to Logic Pro (original or auto-routed unity-gain repaired WAV).",
+            "post_gain": "Offset peak detection by the track's planned Region Gain or Slot 1 Trim before comparing against Strip Threshold.",
+        },
+        impact_scope="phase3",
+    ),
+    "logic_strip_all_silent_policy": ParamHelp(
+        summary="Safety rule when an opted-in Logic Pro track stays entirely below Strip Threshold.",
+        what_it_controls="Choose whether to keep the whole audio region untouched with a warning or create an empty track with no regions.",
+        option_effects={
+            "keep_whole_warn": "Keep the full original audio region untouched on the track and log a warning (recommended safe default).",
+            "skip_empty": "Create an empty Logic Pro audio track with zero regions and omit copying the silent WAV into Media/Audio Files/.",
         },
         impact_scope="phase3",
     ),

@@ -382,6 +382,8 @@ class TrackTableController(QObject):
         self, dp_state: dict[str, Any],
     ) -> tuple[str, float, float]:
         from sessionpreplib.daw_processors.dawproject import DawProjectDawProcessor
+        from sessionpreplib.daw_processors.logic import LogicDawProcessor
+        from sessionpreplib.daw_processors.logic_signal_flow import normalize_logic_gain_mode
         from sessionpreplib.daw_processors.protools import ProToolsDawProcessor
         from sessionpreplib.daw_processors.reaper import ReaperDawProcessor
         from sessionpreplib.daw_processors.reaper_signal_flow import normalize_reaper_gain_mode
@@ -399,6 +401,21 @@ class TrackTableController(QObject):
                 and bool(flat.get("protools_stage_bus_faders", True))
             )
             return mode, (self._read_leaf_shift_db(dp_state) if can_shift else 0.0), 12.0
+        if isinstance(active_dp, LogicDawProcessor):
+            flat = self._state.flat_config()
+            raw_mode = normalize_logic_gain_mode(flat.get("logic_gain_mode"))
+            mode = resolve_effective_gain_mode(raw_mode, gain_staging_mode=gs_mode)
+            ceiling = float(active_dp.fader_ceiling_db)
+            stage_buses = gs_mode != GAIN_STAGING_OFF and bool(flat.get("logic_stage_bus_faders", True))
+            can_shift = stage_buses and (
+                mode == "clip_gain_and_fader"
+                or (
+                    bool(flat.get("logic_apply_trim_gain", True))
+                    and bool(flat.get("logic_insert_track_trim", False))
+                    and mode == "trim_and_fader"
+                )
+            )
+            return mode, (self._read_leaf_shift_db(dp_state) if can_shift else 0.0), ceiling
         if isinstance(active_dp, ReaperDawProcessor):
             flat = self._state.flat_config()
             raw_mode = normalize_reaper_gain_mode(flat.get("reaper_gain_mode"))
@@ -668,9 +685,35 @@ class TrackTableController(QObject):
             fader_gain = 0.0
         return self._fmt_signed_db(clip_gain), clip_gain, self._fmt_signed_db(fader_gain), fader_gain
 
+    def _setup_logic_gain_display(
+        self, dp: Any, session: Any, track: Any, clip_gain: float, fader_gain: float, pt_gain_mode: str,
+    ) -> tuple[str, float, str, float]:
+        from sessionpreplib.daw_processors.logic_signal_flow import resolve_logic_track_staging
+
+        flat = self._state.flat_config()
+        apply_trim = bool(flat.get("logic_apply_trim_gain", True)) and bool(
+            flat.get("logic_insert_track_trim", False)
+        )
+        try:
+            lp_staging = resolve_logic_track_staging(
+                session, track, gain_mode=pt_gain_mode,
+                apply_trim_gain=apply_trim, fader_ceiling_db=float(dp.fader_ceiling_db),
+            )
+        except ValueError:
+            lp_staging = None
+        if lp_staging is not None:
+            c_txt, c_val, f_txt, f_val = self._format_plan_display(
+                lp_staging, pt_gain_mode, clip_modes=("clip_gain_and_fader", "clip_gain_unity"),
+            )
+            if pt_gain_mode in ("clip_gain_and_fader", "clip_gain_unity") and abs(lp_staging.baked_gain_db) < 1e-9:
+                c_txt = f"{int(round(c_val)):+d} dB" if abs(c_val) >= 0.5 else "0 dB"
+            return c_txt, c_val, f_txt, f_val
+        return self._fallback_gain_display(clip_gain, fader_gain, pt_gain_mode, apply_trim=apply_trim)
+
     def _setup_gain_display(self, track: Any, pr: Any, pt_gain_mode: str) -> tuple[str, float, str, float]:
         from sessionpreplib.daw_processors.dawproject import DawProjectDawProcessor
         from sessionpreplib.daw_processors.dawproject_signal_flow import resolve_dawproject_track_staging
+        from sessionpreplib.daw_processors.logic import LogicDawProcessor
         from sessionpreplib.daw_processors.protools import ProToolsDawProcessor
         from sessionpreplib.daw_processors.protools_ptx import resolve_protools_track_staging
         from sessionpreplib.daw_processors.reaper import ReaperDawProcessor
@@ -680,6 +723,8 @@ class TrackTableController(QObject):
         session = self._state.session
         clip_gain = pr.gain_db if pr else 0.0
         fader_gain = pr.data.get("fader_offset", 0.0) if pr else 0.0
+        if isinstance(dp, LogicDawProcessor) and track is not None and session is not None:
+            return self._setup_logic_gain_display(dp, session, track, clip_gain, fader_gain, pt_gain_mode)
         if isinstance(dp, ReaperDawProcessor) and track is not None and session is not None:
             flat = self._state.flat_config()
             apply_trim = bool(flat.get("reaper_apply_trim_gain", True)) and bool(

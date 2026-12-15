@@ -111,7 +111,7 @@ def _fmt_pair(pk: Any, rms: Any, rms_off: float) -> str:
 
 def _role_badge(role: str, node: dict[str, Any], *, daw_mode: str = "protools") -> tuple[str, str]:
     if role == "blocked":
-        return ("SLOT 1 BLOCKED" if daw_mode in ("dawproject", "reaper") else "SLOT A BLOCKED"), COLORS["problems"]
+        return ("SLOT 1 BLOCKED" if daw_mode in ("dawproject", "reaper", "logic") else "SLOT A BLOCKED"), COLORS["problems"]
     if node.get("is_overridden"):
         diff = _safe_float(node.get("recommended_fader_db")) - _safe_float(node.get("auto_fader_db"))
         return f"{_fmt_num(diff, signed=True)} \u26a0", _OVERRIDE_BORDER
@@ -141,7 +141,7 @@ def _card_metric_lines(
     daw_mode: str = "protools",
 ) -> list[tuple[str, str, str]]:
     """Return ``(label, value, color_hex)`` lines for one DAG node card."""
-    is_slot1 = daw_mode in ("dawproject", "reaper")
+    is_slot1 = daw_mode in ("dawproject", "reaper", "logic")
     if role == "blocked":
         in_txt = _fmt_pair(node.get("pre_insert_peak_db"), node.get("pre_insert_rms_db"), rms_off)
         return [
@@ -161,6 +161,8 @@ def _card_metric_lines(
             lbl, src_v = "S1 / Fdr", _fmt_num(ltrim, signed=True)
         elif daw_mode == "reaper":
             lbl, src_v = "IG / Fdr", _fmt_num(cg, signed=True)
+        elif daw_mode == "logic":
+            lbl, src_v = "RG / Fdr", f"{int(round(cg)):+d}"
         else:
             lbl, src_v = "CG / Fdr", _fmt_num(cg, signed=True)
         return [
@@ -254,7 +256,7 @@ class _NodeCardItem(QGraphicsRectItem):
             return
         lines = [f"{self.node_name} ({n.get('track_type', '')})"]
         if n.get("slot_a_trim_plugin"):
-            slot_lbl = "Slot 1" if self._daw_mode in ("dawproject", "reaper") else "Slot A"
+            slot_lbl = "Slot 1" if self._daw_mode in ("dawproject", "reaper", "logic") else "Slot A"
             lines.append(f"{slot_lbl}: {n['slot_a_trim_plugin']} ({_fmt_num(n.get('recommended_trim_db', 0.0), signed=True)} dB)")
         if n.get("active_inserts"):
             lines.append("Inserts: " + ", ".join(str(x) for x in n["active_inserts"]))
@@ -652,6 +654,13 @@ class SignalFlowGraphView(QWidget):
                 col_title = col_title.replace("SUBGROUP AUXES", "SUBMIX BUSES").replace("STEM AUXES", "STEM BUSES")
             if daw_mode == "reaper":
                 col_title = col_title.replace("ROUTING FOLDERS", "FOLDER TRACKS")
+            elif daw_mode == "logic":
+                col_title = (
+                    col_title.replace("ROUTING FOLDERS", "SUMMING STACKS")
+                    .replace("SUBGROUP AUXES", "AUX BUSES")
+                    .replace("STEM AUXES", "STEM BUSES")
+                    .replace("MASTER", "STEREO OUT")
+                )
             lbl = QGraphicsSimpleTextItem(col_title)
             lbl.setFont(hdr_font)
             lbl.setBrush(QBrush(QColor(COLORS["metadata"])))

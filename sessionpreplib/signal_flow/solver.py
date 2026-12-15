@@ -86,6 +86,7 @@ class _SolverContext:
     allow_missing_donor: bool = False
     synthetic_only: bool = False
     allow_leaf_convergence: bool = False
+    pan_law_compensated: bool = False
     limits: HostGainLimits = PROTOOLS_GAIN_LIMITS
 
 
@@ -671,7 +672,9 @@ def _apply_bus_trim_and_post_fader(
         or (trk.pan_right is not None and trk.pan_right != 100)
     )
     if has_non_identity_stereo_pan:
-        panned_post = pan_stereo(post_buf, trk.pan_left, trk.pan_right, ctx.pan_law_db)
+        panned_post = pan_stereo(
+            post_buf, trk.pan_left, trk.pan_right, ctx.pan_law_db, compensated=ctx.pan_law_compensated
+        )
         post_pk, post_rms, _, _, _ = measure_buffer(
             panned_post, ctx.session_sr, ctx.silence_det, ctx.cfg, ctx.target_peak_db, ctx.target_rms_db,
         )
@@ -731,7 +734,9 @@ def _propagate_outgoing(
             raw_src = src_buf * gain
         if not has_audible_energy(raw_src):
             continue
-        contrib = adapt_for_target(raw_src, src_trk, ctx.audio_tracks[edge.target], ctx.pan_law_db)
+        contrib = adapt_for_target(
+            raw_src, src_trk, ctx.audio_tracks[edge.target], ctx.pan_law_db, compensated=ctx.pan_law_compensated
+        )
         if not has_audible_energy(contrib):
             continue
         if source_name not in nodes[edge.target].upstream_tracks:
@@ -896,6 +901,7 @@ def build_signal_flow(
     *,
     host_limits: HostGainLimits = PROTOOLS_GAIN_LIMITS,
     pan_law_db: float | None = None,
+    pan_law_compensated: bool = False,
     stage_bus_faders: bool = True,
     attenuate_only: bool = False,
     include_sends: bool = False,
@@ -948,7 +954,7 @@ def build_signal_flow(
         has_template_trims=has_trims, donor_trim_by_format=_resolve_donor_trims(mixer, audio_tracks, has_trims),
         silence_det=silence_det, cfg=cfg, leaf_loader=leaf_loader, progress_cb=progress_cb, cancel_cb=cancel_cb,
         strict_slot_a=strict_slot_a, allow_missing_donor=allow_missing_donor, synthetic_only=synthetic_only,
-        allow_leaf_convergence=allow_leaf_convergence, limits=host_limits,
+        allow_leaf_convergence=allow_leaf_convergence, pan_law_compensated=pan_law_compensated, limits=host_limits,
     )
     nodes, leaf_shift_db, passes = _solve_with_convergence(ctx)
     blocked = {name: n.slot_a_blocked_error for name, n in nodes.items() if n.slot_a_blocked_error}

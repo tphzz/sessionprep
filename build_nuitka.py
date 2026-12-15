@@ -112,6 +112,8 @@ def run_nuitka(target_key, clean=False, *, debug=False, build_version=None, low_
         cmd.append(f"--include-module={module}")
     for package in target.get("nuitka_include_packages", []):
         cmd.append(f"--include-package={package}")
+    for pkg_data in target.get("nuitka_include_package_data", []):
+        cmd.append(f"--include-package-data={pkg_data}")
 
     cmd.extend(_platform_nuitka_args(target_key))
 

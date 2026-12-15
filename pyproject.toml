@@ -7,6 +7,7 @@ license = "LGPL-3.0-or-later"
 requires-python = ">=3.13,<3.14"
 
 dependencies = [
+    "logicxkit>=0.18.0",
     "numpy>=1.26",
     "packaging>=24",
     "ptxlib @ https://github.com/tphzz/ptxlib/archive/47bd120b5d824304e4011012a58574b86f94a3b5.zip",

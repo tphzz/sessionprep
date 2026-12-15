@@ -26,6 +26,8 @@ from sessionpreplib.daw_processors.protools_ptx_preview import (
     inspect_protools_template_topology,
     preview_protools_signal_flow,
 )
+from sessionpreplib.daw_processors.logic import LogicDawProcessor
+from sessionpreplib.daw_processors.logic_signal_flow import normalize_logic_gain_mode
 from sessionpreplib.daw_processors.reaper import ReaperDawProcessor
 from sessionpreplib.daw_processors.reaper_signal_flow import normalize_reaper_gain_mode
 from sessionpreplib.models import SessionContext, TrackContext
@@ -132,10 +134,37 @@ class SignalFlowWorker(QThread):
         self._bus_overrides = dict(bus_overrides)
         self._track_order = deepcopy(track_order) if track_order else {}
 
+    def _run_logic_preview(self, cb: Callable[[int, int, str], None]) -> Any:
+        is_blank = bool(self._options.get("is_blank_project", False))
+        proc = LogicDawProcessor(
+            template_path="" if is_blank else str(self._template_path),
+            fader_ceiling_db=float(self._options.get("fader_ceiling_db", 6.0)),
+            is_blank_project=is_blank,
+        )
+        proc.id = self.processor_id
+        logic_state: dict[str, Any] = {
+            "folders": self._folders,
+            "assignments": self._assignments,
+            "bus_fader_overrides": self._bus_overrides,
+        }
+        if self._track_order:
+            logic_state["track_order"] = self._track_order
+        self._session.daw_state[self.processor_id] = logic_state
+        graph = proc.preview_signal_flow(
+            self._session,
+            progress_cb=cb,
+            cancel_cb=self.isInterruptionRequested,
+        )
+        if graph is None:
+            raise RuntimeError("No assigned tracks to simulate in Logic Pro Signal Flow.")
+        return graph
+
     def _run_preview(self) -> Any:
         cb = lambda cur, tot, nm: self.progress.emit(  # noqa: E731
             cur, tot, f"Summing signal flow — evaluating {tot} nodes ({cur} / {tot}) · {nm}…"
         )
+        if self.daw_kind == "logic":
+            return self._run_logic_preview(cb)
         if self.daw_kind == "reaper":
             is_blank = bool(self._options.get("is_blank_project", False))
             proc = ReaperDawProcessor(
@@ -224,6 +253,7 @@ class SignalFlowController(QObject):
         get_pt_options: Callable[[], dict[str, Any]],
         get_dp_options: Callable[[], dict[str, Any]] | None = None,
         get_rp_options: Callable[[], dict[str, Any]] | None = None,
+        get_lp_options: Callable[[], dict[str, Any]] | None = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
@@ -233,6 +263,7 @@ class SignalFlowController(QObject):
         self._get_pt_options = get_pt_options
         self._get_dp_options = get_dp_options
         self._get_rp_options = get_rp_options
+        self._get_lp_options = get_lp_options
 
         self._worker: SignalFlowWorker | None = None
         self._topology_cache: dict[tuple[str, float, str], TemplateTopologySummary | DawProjectTopologySummary] = {}
@@ -299,11 +330,19 @@ class SignalFlowController(QObject):
         dp = self._state.active_daw_processor
         return dp if isinstance(dp, ReaperDawProcessor) else None
 
+    def active_logic_processor(self) -> LogicDawProcessor | None:
+        dp = self._state.active_daw_processor
+        return dp if isinstance(dp, LogicDawProcessor) else None
+
     def active_signal_flow_processor(
         self,
-    ) -> ProToolsDawProcessor | DawProjectDawProcessor | ReaperDawProcessor | None:
+    ) -> ProToolsDawProcessor | DawProjectDawProcessor | ReaperDawProcessor | LogicDawProcessor | None:
         dp = self._state.active_daw_processor
-        return dp if isinstance(dp, (ProToolsDawProcessor, DawProjectDawProcessor, ReaperDawProcessor)) else None
+        return (
+            dp
+            if isinstance(dp, (ProToolsDawProcessor, DawProjectDawProcessor, ReaperDawProcessor, LogicDawProcessor))
+            else None
+        )
 
     def active_daw_mode(self) -> str:
         dp = self._state.active_daw_processor
@@ -313,10 +352,26 @@ class SignalFlowController(QObject):
             return "dawproject"
         if isinstance(dp, ReaperDawProcessor):
             return "reaper"
+        if isinstance(dp, LogicDawProcessor):
+            return "logic"
         return "basic"
 
     def _active_options(self) -> dict[str, Any]:
         mode = self.active_daw_mode()
+        if mode == "logic":
+            if self._get_lp_options is not None:
+                return self._get_lp_options()
+            lp = self.active_logic_processor()
+            return {
+                "gain_mode": normalize_logic_gain_mode(None),
+                "insert_track_trim": False,
+                "apply_trim_gain": True,
+                "stage_bus_faders": True,
+                "pan_law_db": -3.0,
+                "hide_unused_stacks": True,
+                "fader_ceiling_db": float(lp.fader_ceiling_db) if lp else 6.0,
+                "is_blank_project": bool(lp.is_blank_project) if lp else False,
+            }
         if mode == "reaper":
             if self._get_rp_options is not None:
                 return self._get_rp_options()
@@ -351,10 +406,10 @@ class SignalFlowController(QObject):
     def _sync_panel_daw_context(self) -> dict[str, Any]:
         mode = self.active_daw_mode()
         opts = self._active_options()
-        ceil = float(opts.get("fader_ceiling_db", 6.0 if mode == "dawproject" else 12.0))
+        ceil = float(opts.get("fader_ceiling_db", 6.0 if mode in ("dawproject", "logic") else 12.0))
         topo = self._current_topology
         has_cal = bool(isinstance(topo, DawProjectTopologySummary) and topo.has_calibrated_donor)
-        if mode == "reaper":
+        if mode in ("reaper", "logic"):
             eff_apply = bool(opts.get("apply_trim_gain", True))
         elif mode == "dawproject":
             eff_apply = bool(opts.get("apply_trim_gain", True)) and has_cal
@@ -375,7 +430,7 @@ class SignalFlowController(QObject):
         if isinstance(dp, DawProjectDawProcessor):
             raw = (dp.template_path or "").strip()
             return Path(raw) if raw else None
-        if isinstance(dp, ReaperDawProcessor):
+        if isinstance(dp, (ReaperDawProcessor, LogicDawProcessor)):
             if dp.is_blank_project:
                 return None
             raw = (dp.template_path or "").strip()
@@ -392,7 +447,7 @@ class SignalFlowController(QObject):
 
     def refresh_template_topology(self) -> TemplateTopologySummary | DawProjectTopologySummary | None:
         dp = self.active_signal_flow_processor()
-        if dp is None or isinstance(dp, ReaperDawProcessor):
+        if dp is None or isinstance(dp, (ReaperDawProcessor, LogicDawProcessor)):
             self._current_topology = None
             return None
         tpl_path = self._active_template_path()
@@ -537,9 +592,16 @@ class SignalFlowController(QObject):
             self._panel.show_empty(assigned_count=0, folder_count=0)
             return
         tpl_path = self._active_template_path()
-        is_reaper_blank = isinstance(dp, ReaperDawProcessor) and dp.is_blank_project
-        if not is_reaper_blank and (tpl_path is None or not tpl_path.is_file()):
-            if isinstance(dp, ReaperDawProcessor):
+        is_blank = isinstance(dp, (ReaperDawProcessor, LogicDawProcessor)) and dp.is_blank_project
+        tpl_exists = (
+            (tpl_path is not None and tpl_path.is_dir())
+            if isinstance(dp, LogicDawProcessor)
+            else (tpl_path is not None and tpl_path.is_file())
+        )
+        if not is_blank and not tpl_exists:
+            if isinstance(dp, LogicDawProcessor):
+                detail = f"Could not locate .logicx template '{tpl_path or dp.name}'. Check the template path in Logic Pro preferences."
+            elif isinstance(dp, ReaperDawProcessor):
                 detail = f"Could not locate .rpp template '{tpl_path or dp.name}'. Check the template path in REAPER preferences."
             elif isinstance(dp, DawProjectDawProcessor):
                 detail = f"Could not locate .dawproject template '{tpl_path or dp.name}'. Check the template path in DAWproject preferences."

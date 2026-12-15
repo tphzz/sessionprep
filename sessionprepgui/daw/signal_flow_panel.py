@@ -409,20 +409,29 @@ def _tier_heading(
     fader_ceiling_db: float = 12.0,
 ) -> str:
     if tier == 1:
-        return "TIER 1 \u00b7 FOLDER TRACKS (ISBUS)" if daw_mode == "reaper" else "TIER 1 \u00b7 ROUTING FOLDERS"
+        if daw_mode == "reaper":
+            return "TIER 1 \u00b7 FOLDER TRACKS (ISBUS)"
+        if daw_mode == "logic":
+            return "TIER 1 \u00b7 SUMMING STACKS"
+        return "TIER 1 \u00b7 ROUTING FOLDERS"
     if tier == 3:
-        return "TIER 3 \u00b7 MIX BUS & MASTER"
-    if daw_mode in ("dawproject", "reaper"):
-        bus_title = "SUBMIX & STEM BUSES" if daw_mode == "reaper" else "SUBMIX BUSES"
+        return "TIER 3 \u00b7 MIX BUS & STEREO OUT" if daw_mode == "logic" else "TIER 3 \u00b7 MIX BUS & MASTER"
+    if daw_mode in ("dawproject", "reaper", "logic"):
+        if daw_mode == "logic":
+            bus_title = "AUX & STEM BUSES"
+            trim_lbl = "Slot 1 Utility \u2192 Gain"
+        else:
+            bus_title = "SUBMIX & STEM BUSES" if daw_mode == "reaper" else "SUBMIX BUSES"
+            trim_lbl = "Slot 1 Trim"
         if not has_trims:
             return f"TIER 2 \u00b7 {bus_title}"
         if ignore_balance:
             return (
-                f"TIER 2 \u00b7 {bus_title} \u00b7 Slot 1 Trim \u00b7 0 dB Faders"
+                f"TIER 2 \u00b7 {bus_title} \u00b7 {trim_lbl} \u00b7 0 dB Faders"
                 if all_faders_unity
-                else f"TIER 2 \u00b7 {bus_title} \u00b7 Slot 1 Trim \u00b7 Fader Staging"
+                else f"TIER 2 \u00b7 {bus_title} \u00b7 {trim_lbl} \u00b7 Fader Staging"
             )
-        return f"TIER 2 \u00b7 {bus_title} \u00b7 Slot 1 Trim + Inverse Fader (\u2264 +{fader_ceiling_db:.1f} dB)"
+        return f"TIER 2 \u00b7 {bus_title} \u00b7 {trim_lbl} + Inverse Fader (\u2264 +{fader_ceiling_db:.1f} dB)"
     if not has_trims:
         return "TIER 2 \u00b7 SUBGROUP & STEM AUXES"
     if ignore_balance:
@@ -1008,7 +1017,7 @@ class SignalFlowPanel(QWidget):
         gain_mode: str = "",
     ) -> None:
         """Configure DAW-specific terminology, Slot 1 vs. Slot A headers, and fader ceiling."""
-        self._daw_mode = daw_mode if daw_mode in ("dawproject", "reaper") else "protools"
+        self._daw_mode = daw_mode if daw_mode in ("dawproject", "reaper", "logic") else "protools"
         caps = capabilities_for_mode(self._daw_mode)
         self._fader_ceiling_db = float(fader_ceiling_db) if math.isfinite(float(fader_ceiling_db)) else 12.0
         self._apply_trim_gain = bool(apply_trim_gain)
@@ -1018,7 +1027,7 @@ class SignalFlowPanel(QWidget):
             col3_hdr.setText(f"{caps.slot_label} Trim")
         self.active_only_cb.setToolTip(
             "Hide silent or -\u221e dB parked submix buses"
-            if self._daw_mode in ("dawproject", "reaper")
+            if self._daw_mode in ("dawproject", "reaper", "logic")
             else "Hide silent or -\u221e dB parked parallel aux tracks"
         )
         if self.stack.currentIndex() == _STACK_EMPTY:
@@ -1305,7 +1314,7 @@ class SignalFlowPanel(QWidget):
             trim_lbl = "Calibrated" if self._apply_trim_gain else "Unity 0.0 dB"
             spec_line = f"Trim: {trim_lbl} \u00b7 Ceiling: +{self._fader_ceiling_db:.1f} dB \u00b7 Pan law: {pan_law:.1f} dB"
             write_line = caps.write_safety_note
-        elif self._daw_mode == "reaper":
+        elif self._daw_mode in ("reaper", "logic"):
             headline = headline.replace("busses", "buses").replace("Slot A", "Slot 1")
             spec_line = (
                 f"Targets: {target_pk:.1f} pk / {target_rms + rms_off:.1f} RMS \u00b7 "
@@ -1394,7 +1403,7 @@ class SignalFlowPanel(QWidget):
         )
         summary_display = (
             summary.replace("busses", "buses").replace("Slot A", "Slot 1")
-            if self._daw_mode in ("dawproject", "reaper")
+            if self._daw_mode in ("dawproject", "reaper", "logic")
             else summary
         )
         self._balance_lbl.setText(f"{glyph}  {summary_display}")
@@ -1648,7 +1657,9 @@ class SignalFlowPanel(QWidget):
             return
         if self._daw_mode == "reaper" and self._gain_mode in ("clip_gain_and_fader", "clip_gain_unity", ""):
             leaf_pre_lbl = "IG"
-        elif self._daw_mode in ("dawproject", "reaper") and self._gain_mode not in (
+        elif self._daw_mode == "logic" and self._gain_mode in ("clip_gain_and_fader", "clip_gain_unity", ""):
+            leaf_pre_lbl = "RG"
+        elif self._daw_mode in ("dawproject", "reaper", "logic") and self._gain_mode not in (
             "clip_gain_and_fader",
             "clip_gain_unity",
         ):

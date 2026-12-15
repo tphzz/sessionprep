@@ -18,7 +18,7 @@ Detailed reference for every detector, analysis metric, corrective repair, GUI c
 6. [GUI Waveform Controls](#6-gui-waveform-controls)
 7. [GUI Track Table Controls](#7-gui-track-table-controls)
 8. [Pro Tools Utils Window](#8-pro-tools-utils-window)
-9. [DAW Transfer (Pro Tools, REAPER & DAWproject)](#9-daw-transfer-pro-tools-reaper--dawproject)
+9. [DAW Transfer (Pro Tools, Logic Pro, REAPER & DAWproject)](#9-daw-transfer-pro-tools-logic-pro-reaper--dawproject)
 10. [Preferences, Sessions, Workspace Folders & Logging](#10-preferences-sessions-workspace-folders--logging)
 
 ---
@@ -580,9 +580,9 @@ Available under `Tools → Pro Tools Utils…`, this optional companion window c
 
 ---
 
-## 9. DAW Transfer (Pro Tools, REAPER & DAWproject)
+## 9. DAW Transfer (Pro Tools, Logic Pro, REAPER & DAWproject)
 
-Phase 3 creates a fresh Pro Tools `.ptx` session, REAPER `.rpp` project (from a mix template or built-in Blank REAPER Project mode), or self-contained `.dawproject` archive directly offline, leaving templates and original audio files untouched.
+Phase 3 creates a fresh Pro Tools `.ptx` session, Logic Pro `.logicx` package (from a mix template or built-in Blank Logic Pro Project mode), REAPER `.rpp` project (from a mix template or built-in Blank REAPER Project mode), or self-contained `.dawproject` archive directly offline, leaving templates and original audio files untouched.
 
 ### 9.1 Common Phase 3 Controls
 
@@ -736,6 +736,38 @@ REAPER host limits: Item Gain `-144.0` to `+24.0 dB`, Track/Bus Fader `-144.0` t
 - **Portable `<ProjectDir>/Media/` staging:** Copies resolved source and unity-gain repaired WAVs into `<ProjectDir>/Media/` (verifying file size and writing atomically without overwriting existing files in batch non-overwrite mode) and references them via relative `FILE "Media/<filename>.wav"` paths with `RECORD_PATH "Media" ""`.
 - **Lossless template preservation:** Parses and serializes `.rpp` templates without altering unknown chunks, plugin states, tempo/markers, or automation envelopes; balances `ISBUS` folder trees; remaps `AUXRECV` track indices; filters MIDI-only and sidechain (ch 3/4+) receives; propagates VCA `GROUP_FLAGS` lead fader offsets into Signal Flow; and never patches offline, bypassed, or non-clean Slot 1 plugins in-place.
 - **Offline audit:** Checks `.rpp` syntax and balanced `ISBUS` hierarchy, sample-rate mismatches against assigned tracks, template `PANLAW` vs. `reaper_pan_law_db`, and missing explicit VST3 donors — surfacing `● Template ready`, `● Blank project ready`, non-blocking `▲ Template audit (N)`, or blocking `▲ Template not ready`.
+
+### 9.7 Logic Pro Offline `.logicx` Projects (Mix Templates & Blank Project Mode)
+
+Configured via `logic_templates` (name, `.logicx` template bundle path, and `fader_ceiling_db`, default `+6.0 dB`) plus the built-in **Blank Logic Pro Project** target (`logic_enable_blank_project`, default `true`), which requires no user template and automatically creates Summing Track Stacks from active SessionPrep groups using SessionPrep's bundled blank `.logicx` seed. Saves directly as `<project_dir>/<ProjectName>.logicx` with audio staged inside `<ProjectName>.logicx/Media/Audio Files/`.
+
+#### Gain modes & built-in Apple `Utility → Gain` (`logic_gain_mode`)
+
+Logic Pro host limits: Native Region Gain `-30` to `+30 dB` (integer 1 dB steps), Track/Bus Fader `-96.0` to per-template `fader_ceiling_db` (default `+6.0 dB`), built-in Apple `Utility → Gain` `-96.0` to `+24.0 dB` (continuous float, Mono & Stereo).
+
+| Mode | Track Pre-Insert Gain | Track Fader | Notes |
+|---|---|---|---|
+| `clip_gain_and_fader` *(default)* | Native Region Gain (rounded integer dB) | Exact inverse (`-int_gain`) | Zero plugins on audio tracks; `0.00 dB` mix balance drift |
+| `clip_gain_unity` | Native Region Gain (rounded integer dB) | `0.0 dB` (unity) | Calibrates track inserts with unity track faders |
+| `trim_and_fader` / `trim_unity` | Slot 1 Apple `Utility → Gain` (`+g`, float) | Inverse (`-g`) / `0.0 dB` | Enable `logic_insert_track_trim` for continuous float track calibration |
+| `fader_only` / `none` | `0 dB` / untouched | Baked-WAV offset / untouched | Disables pre-insert gain staging |
+
+| Parameter | Default | Choices | Description |
+|---|---|---|---|
+| `logic_enable_blank_project` | `true` | bool | Expose built-in `Blank Logic Pro Project` target with auto-created Summing Track Stacks from SessionPrep groups |
+| `logic_insert_track_trim` | `false` | bool | Insert Slot 1 Apple `Utility → Gain` on newly created audio tracks (unchecked by default for plugin-free Region Gain) |
+| `logic_apply_trim_gain` | `true` | bool | Write calibrated gain into Slot 1 `Utility → Gain` on Summing Stacks / Auxes (and audio tracks when enabled) |
+| `logic_stage_bus_faders` | `true` | bool | Compute and apply Signal Flow staging to active Summing Stacks and Aux buses (respecting `+6.0 dB` ceiling) |
+| `logic_pan_law_db` | `-3.0` | `-6.0` to `0.0` | Fallback Signal Flow mono-to-stereo pan law when a template's binary Pan Law cannot be decoded (otherwise SessionPrep automatically honors the project's declared Pan Law, including compensated modes) |
+| `logic_hide_unused_stacks` | `true` | bool | Hide and power off unassigned template Track Stacks and extra empty placeholders while preserving template routing |
+| `logic_apply_track_colors` | `true` | bool | Map SessionPrep group colors to Logic Pro's calibrated 96-swatch track and region palette |
+
+#### Media staging, placeholder reuse, Strip Silence & template audit
+
+- **Automatic sample-rate matching, `Media/Audio Files/` staging & polyphase SRC:** When creating from Blank Project Mode or a Mix Template with zero pre-existing audio regions, SessionPrep automatically sets the exported `.logicx` project's sample rate (`44.1 / 48 / 88.2 / 96 / 176.4 / 192 kHz`, highest rate wins ties) to match the session's dominant track sample rate so single-rate sessions copy WAVs bit-identically with zero resampling. Mixed-rate outlier tracks and templates containing pre-existing audio regions are polyphase-resampled into `<ProjectName>.logicx/Media/Audio Files/`. Writes atomically via same-filesystem staging and preserves existing projects in Batch Mode.
+- **Placeholder reuse & unused stack cleanup:** In populated template Summing Stacks, clean empty placeholder audio tracks (zero regions, automation, inserts, and sends) are automatically reused for Track #1; additional tracks are appended as stack members (`member=True`). Unused template Track Stacks and their placeholders are hidden and powered off when `logic_hide_unused_stacks` is enabled.
+- **Non-destructive Strip Silence (`logic_strip_*`):** Slices quiet gaps into non-destructive Logic Pro audio regions with draggable handles, boundary Fade In / Fade Out (`ms`), and uniform Region Gain.
+- **Offline audit:** Validates `.logicx` bundle structure, Logic Pro format compatibility (`12.3.1+` / `13.0+`), binary `ProjectData` integrity, active alternative, declared project Pan Law, mixed/locked sample-rate resampling notices, and integer 1 dB Region Gain notice — surfacing `● Template ready`, `● Blank project ready`, non-blocking `▲ Template audit (N)`, or blocking `▲ Template not ready`.
 
 ---
 

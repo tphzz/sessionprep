@@ -27,6 +27,7 @@ from sessionpreplib.daw_processors.protools_ptx import (
     GAIN_MODE_CLIP_AND_FADER,
     resolve_protools_track_staging,
 )
+from sessionpreplib.daw_processors.logic_signal_flow import resolve_logic_track_staging
 from sessionpreplib.daw_processors.reaper_signal_flow import resolve_reaper_track_staging
 from sessionpreplib.strip_silence import (
     STRIP_OVERRIDE_CUSTOM,
@@ -434,14 +435,25 @@ class StripSilencePreviewController(QObject):
         dp = self._state.active_daw_processor
         return dp is not None and str(getattr(dp, "id", "")).startswith("reaper")
 
+    def is_logic_active(self) -> bool:
+        dp = self._state.active_daw_processor
+        return dp is not None and str(getattr(dp, "id", "")).startswith("logic")
+
     def is_strip_silence_supported(self) -> bool:
-        return self.is_protools_active() or self.is_dawproject_active() or self.is_reaper_active()
+        return (
+            self.is_protools_active()
+            or self.is_dawproject_active()
+            or self.is_reaper_active()
+            or self.is_logic_active()
+        )
 
     def _active_strip_key_prefix(self) -> str:
         if self.is_dawproject_active():
             return "dawproject_strip_"
         if self.is_reaper_active():
             return "reaper_strip_"
+        if self.is_logic_active():
+            return "logic_strip_"
         return "protools_strip_"
 
     def _strip_scope(self) -> str:
@@ -551,6 +563,22 @@ class StripSilencePreviewController(QObject):
                     leaf_trim_max_db=fmt_bounds[1] if fmt_bounds is not None else None,
                 )
                 return float(dp_staging.trim_gain_db + dp_staging.clip_gain_db)
+            except Exception:
+                return 0.0
+        if self.is_logic_active():
+            dp = self._state.active_daw_processor
+            gain_mode = str(flat.get("logic_gain_mode", GAIN_MODE_CLIP_AND_FADER))
+            insert_trim = bool(flat.get("logic_insert_track_trim", False))
+            apply_trim = bool(flat.get("logic_apply_trim_gain", True))
+            ceiling = float(getattr(dp, "fader_ceiling_db", 6.0)) if dp is not None else 6.0
+            try:
+                lp_staging = resolve_logic_track_staging(
+                    session, trk,
+                    gain_mode=gain_mode,
+                    apply_trim_gain=insert_trim and apply_trim,
+                    fader_ceiling_db=ceiling,
+                )
+                return float(lp_staging.trim_gain_db + lp_staging.clip_gain_db)
             except Exception:
                 return 0.0
         if self.is_reaper_active():
@@ -1140,6 +1168,8 @@ class StripSilencePreviewController(QObject):
             section, key_prefix, label = "daw_processors.dawproject.", "dawproject_strip_", "DAWproject"
         elif self.is_reaper_active():
             section, key_prefix, label = "daw_processors.reaper.", "reaper_strip_", "REAPER"
+        elif self.is_logic_active():
+            section, key_prefix, label = "daw_processors.logic.", "logic_strip_", "Logic Pro"
         else:
             section, key_prefix, label = "daw_processors.protools.", "protools_strip_", "Pro Tools"
         ov[f"{section}{key_prefix}threshold_db"] = params.threshold_db

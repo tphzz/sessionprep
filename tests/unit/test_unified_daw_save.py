@@ -14,6 +14,7 @@ pytest.importorskip("PySide6")
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
 from sessionpreplib.daw_processors.dawproject import DawProjectDawProcessor
+from sessionpreplib.daw_processors.logic import LogicDawProcessor
 from sessionpreplib.daw_processors.protools import ProToolsDawProcessor
 from sessionpreplib.daw_processors.reaper import ReaperDawProcessor
 from sessionpreplib.models import SessionContext, TrackContext, TransferEntry
@@ -89,6 +90,7 @@ def _make_controller(
     protools_dir: str = "",
     reaper_dir: str = "",
     dawproject_dir: str = "",
+    logic_dir: str = "",
     batch_mode: bool = False,
 ) -> tuple[DawTransferController, WorkspaceState, _FakeShell]:
     ptxt = tmp_path / "MixTpl.ptxt"
@@ -111,6 +113,10 @@ def _make_controller(
     preset["daw_processors"]["reaper"].update({
         "reaper_project_dir": reaper_dir,
         "reaper_enable_blank_project": True,
+    })
+    preset["daw_processors"]["logic"].update({
+        "logic_project_dir": logic_dir,
+        "logic_enable_blank_project": True,
     })
 
     src_dir = tmp_path / "source_stems"
@@ -457,4 +463,43 @@ def test_protools_batch_output_path_and_open_project_folder_with_empty_project_d
         assert Path(opened[-1]) == free_parent / "FreeSong"
     finally:
         dispose_window(win)
+        _cleanup(ctrl)
+
+
+def test_logic_unified_save_and_batch_destination_symmetry(
+    qapp, tmp_path: Path, monkeypatch
+):
+    lp_dir = tmp_path / "logic_projects"
+    chosen = tmp_path / "chosen_logic_parent"
+    lp_dir.mkdir()
+    chosen.mkdir()
+    ctrl, state, _shell = _make_controller(tmp_path, logic_dir=str(lp_dir), batch_mode=False)
+    try:
+        lp = next(p for p in state.daw_processors if isinstance(p, LogicDawProcessor))
+        snap = SessionContext(tracks=[], config={"_source_dir": state.source_dir}, project_name="Song One")
+
+        # Configured logic_project_dir places <ProjectName>.logicx directly without extra wrapper folder
+        assert ctrl.resolve_output_path(lp, snap, batch_mode=False) == str(lp_dir / "Song One.logicx")
+        assert lp.default_output_path(snap) == str(lp_dir / "Song One.logicx")
+
+        # Existing .logicx bundle triggers overwrite confirmation in interactive mode and blocks in batch mode
+        (lp_dir / "Song One.logicx").mkdir()
+        questions: list[str] = []
+        warnings: list[str] = []
+        monkeypatch.setattr(
+            QMessageBox, "question",
+            lambda _p, title, *_a: (questions.append(title) or QMessageBox.StandardButton.No),
+        )
+        monkeypatch.setattr(QMessageBox, "warning", lambda _p, title, _m: warnings.append(title))
+        assert ctrl.resolve_output_path(lp, snap, batch_mode=False) is None
+        assert questions == ["Overwrite Existing Project?"]
+        assert ctrl.resolve_output_path(lp, snap, batch_mode=True) is None
+        assert warnings == ["Project Already Exists"]
+
+        # Empty logic_project_dir prompts for parent folder and resolves <chosen>/<ProjectName>.logicx
+        lp.configure({"logic_project_dir": ""})
+        monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *_a: str(chosen))
+        assert ctrl.resolve_output_path(lp, snap, batch_mode=False) == str(chosen / "Song One.logicx")
+        assert ctrl.resolve_output_path(lp, snap, batch_mode=True) == str(chosen / "Song One.logicx")
+    finally:
         _cleanup(ctrl)

@@ -557,18 +557,19 @@ def _format_node_equation_step(name: str, node: Any, *, leaf_pre_label: str = "C
             return f"{name} ({_fmt_signed(baked)} baked {_fmt_signed(fdr, explicit_zero=True)} Fdr = {_fmt_signed(tot)})"
         if abs(ltrim) >= 0.05 and abs(cg) < 0.05 and abs(baked) < 0.05:
             return f"{name} ({_fmt_signed(ltrim)} Trim {_fmt_signed(fdr, explicit_zero=True)} Fdr = {_fmt_signed(tot)})"
+        cg_lbl = leaf_pre_label if leaf_pre_label in ("CG", "IG", "RG") else "CG"
         if abs(ltrim) >= 0.05:
             parts: list[str] = []
             if abs(baked) >= 0.05:
                 parts.append(f"{_fmt_signed(baked)} baked")
             if abs(cg) >= 0.05:
-                parts.append(f"{_fmt_signed(cg)} CG")
+                parts.append(f"{_fmt_signed(cg)} {cg_lbl}")
             parts.append(f"{_fmt_signed(ltrim)} Trim")
             parts.append(f"{_fmt_signed(fdr, explicit_zero=True)} Fdr")
             return f"{name} ({' '.join(parts)} = {_fmt_signed(tot)})"
         if leaf_pre_label != "CG" and abs(cg) < 0.05:
             return f"{name} ({_fmt_signed(ltrim)} {leaf_pre_label} {_fmt_signed(fdr, explicit_zero=True)} Fdr = {_fmt_signed(tot)})"
-        return f"{name} ({_fmt_signed(cg)} CG {_fmt_signed(fdr, explicit_zero=True)} Fdr = {_fmt_signed(tot)})"
+        return f"{name} ({_fmt_signed(cg)} {cg_lbl} {_fmt_signed(fdr, explicit_zero=True)} Fdr = {_fmt_signed(tot)})"
     if ttype == "Master":
         return name
     strat = str(_get(node, "staging_strategy", "none"))

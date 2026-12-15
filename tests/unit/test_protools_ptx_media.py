@@ -227,12 +227,14 @@ def test_offline_fetch_fallback_and_unknown_backend_rejection(tmp_path: Path, mo
 def test_streaming_resample_parity_and_cleanup_error_isolation(tmp_path: Path, monkeypatch):
     from scipy.signal import resample_poly
 
+    from sessionpreplib.daw_processors import audio_src as src_mod
     from sessionpreplib.daw_processors import protools_ptx_media as media_mod
-    from sessionpreplib.daw_processors.protools_ptx_media import (
+    from sessionpreplib.daw_processors.audio_src import (
+        _src_prototype_filter,
         _stream_convert_same_rate,
         _stream_resample_wav,
-        cleanup_staged_session_dir,
     )
+    from sessionpreplib.daw_processors.protools_ptx_media import cleanup_staged_session_dir
 
     # Multi-block overlap-save streaming SRC matches one-shot resample_poly closely in steady-state
     sr_in, sr_out = 44100, 48000
@@ -244,10 +246,12 @@ def test_streaming_resample_parity_and_cleanup_error_isolation(tmp_path: Path, m
     sf.write(src, sig, sr_in, subtype="FLOAT")
 
     # Force small block size so overlap-save iterates across multiple polyphase-aligned chunks
-    monkeypatch.setattr(media_mod, "_SRC_BLOCK_FRAMES", 1500)
-    monkeypatch.setattr(media_mod, "_SRC_OVERLAP_FRAMES", 512)
-    ch_out, frames_out = _stream_resample_wav(src, dst_stream, TargetAudioSpec(sr_out, 32), sr_in, 2)
-    ref = resample_poly(sig, 160, 147, axis=0)
+    monkeypatch.setattr(src_mod, "_SRC_BLOCK_FRAMES", 1500)
+    monkeypatch.setattr(src_mod, "_SRC_OVERLAP_FRAMES", 512)
+    ch_out, frames_out = _stream_resample_wav(
+        src, dst_stream, target_sr=sr_out, bit_depth=32, wav_subtype="FLOAT", src_sr=sr_in, channels=2
+    )
+    ref = resample_poly(sig, 160, 147, axis=0, window=_src_prototype_filter(160, 147))
     got, got_sr = sf.read(dst_stream, dtype="float64", always_2d=True)
     assert got_sr == sr_out and ch_out == 2 and frames_out == got.shape[0]
     assert frames_out == ref.shape[0]
@@ -256,7 +260,9 @@ def test_streaming_resample_parity_and_cleanup_error_isolation(tmp_path: Path, m
 
     # Same-rate streaming conversion preserves audio and rejects non-finite samples
     dst_same = tmp_path / "Stereo44k_pcm24.wav"
-    c_same, f_same = _stream_convert_same_rate(src, dst_same, TargetAudioSpec(sr_in, 24), 2)
+    c_same, f_same = _stream_convert_same_rate(
+        src, dst_same, sample_rate=sr_in, bit_depth=24, wav_subtype="PCM_24", channels=2
+    )
     assert f_same == n_in and c_same == 2
     same_data, _ = sf.read(dst_same, dtype="float64", always_2d=True)
     assert np.max(np.abs(same_data - sig)) < 1e-5
@@ -265,19 +271,23 @@ def test_streaming_resample_parity_and_cleanup_error_isolation(tmp_path: Path, m
     tiny = tmp_path / "Tiny.wav"
     tiny_sig = np.array([[0.1], [0.2], [-0.1]], dtype=np.float64)
     sf.write(tiny, tiny_sig, 44100, subtype="FLOAT")
-    c_tiny, f_tiny = _stream_resample_wav(tiny, tmp_path / "Tiny48.wav", TargetAudioSpec(48000, 32), 44100, 1)
+    c_tiny, f_tiny = _stream_resample_wav(
+        tiny, tmp_path / "Tiny48.wav", target_sr=48000, bit_depth=32, wav_subtype="FLOAT", src_sr=44100, channels=1
+    )
     assert c_tiny == 1 and f_tiny == resample_poly(tiny_sig, 160, 147, axis=0).shape[0]
 
     # Downsampling 192k -> 44.1k (up=147, down=640) with _SRC_BLOCK_FRAMES < down!
-    monkeypatch.setattr(media_mod, "_SRC_BLOCK_FRAMES", 300)
-    monkeypatch.setattr(media_mod, "_SRC_OVERLAP_FRAMES", 640)
+    monkeypatch.setattr(src_mod, "_SRC_BLOCK_FRAMES", 300)
+    monkeypatch.setattr(src_mod, "_SRC_OVERLAP_FRAMES", 640)
     t_hi = np.arange(3000, dtype=np.float64) / 192000.0
     hi_sig = (1.3 * np.sin(2.0 * np.pi * 1000.0 * t_hi)).reshape(-1, 1)
     hi_src = tmp_path / "Hi192.wav"
     hi_dst = tmp_path / "Lo44.wav"
     sf.write(hi_src, hi_sig, 192000, subtype="FLOAT")
-    c_hi, f_hi = _stream_resample_wav(hi_src, hi_dst, TargetAudioSpec(44100, 24), 192000, 1)
-    ref_hi = resample_poly(hi_sig, 147, 640, axis=0)
+    c_hi, f_hi = _stream_resample_wav(
+        hi_src, hi_dst, target_sr=44100, bit_depth=24, wav_subtype="PCM_24", src_sr=192000, channels=1
+    )
+    ref_hi = resample_poly(hi_sig, 147, 640, axis=0, window=_src_prototype_filter(147, 640))
     got_hi, _ = sf.read(hi_dst, dtype="float64", always_2d=True)
     assert c_hi == 1 and f_hi == ref_hi.shape[0] and float(np.max(np.abs(got_hi))) <= 1.0 + 1e-6
 
@@ -285,7 +295,9 @@ def test_streaming_resample_parity_and_cleanup_error_isolation(tmp_path: Path, m
     nan_src = tmp_path / "NanStream.wav"
     sf.write(nan_src, np.array([[0.0], [float("nan")], [0.1]], dtype=np.float32), 44100, subtype="FLOAT")
     with pytest.raises(ValueError, match="Non-finite"):
-        _stream_resample_wav(nan_src, tmp_path / "NanOut.wav", TargetAudioSpec(48000, 24), 44100, 1)
+        _stream_resample_wav(
+            nan_src, tmp_path / "NanOut.wav", target_sr=48000, bit_depth=24, wav_subtype="PCM_24", src_sr=44100, channels=1
+        )
 
     # Tie-break without template_sample_rate strictly picks highest rate (96k over 48k), and space-before-dot reserved name
     t48 = TrackContext("a.wav", "a.wav", None, 48000, 1, 100, "24", "PCM_24", 0.01)

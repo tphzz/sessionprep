@@ -928,13 +928,14 @@ class SessionPrepWindow(QMainWindow):
         """Jump from Phase 3's summary/recovery bar to Phase 2 › Config › <DAW> (or Preferences)."""
         if self._state.session is None:
             daw_key = (daw_name or "").strip().lower()
-            section = (
-                "daw_processors.reaper"
-                if daw_key == "reaper"
-                else "daw_processors.dawproject"
-                if daw_key == "dawproject"
-                else "daw_processors.protools"
-            )
+            if daw_key == "reaper":
+                section = "daw_processors.reaper"
+            elif daw_key == "dawproject":
+                section = "daw_processors.dawproject"
+            elif daw_key in ("logic", "logic pro"):
+                section = "daw_processors.logic"
+            else:
+                section = "daw_processors.protools"
             self._on_preferences(initial_preset_section=section)
             return
         self._phase_tabs.setCurrentIndex(_PHASE_ANALYSIS)
