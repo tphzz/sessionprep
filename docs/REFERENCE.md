@@ -136,24 +136,28 @@ Flags files with a measurable whole-file DC bias, which eats headroom, biases dy
 
 ### 2.6 Stereo compatibility
 
-Checks stereo files for low/negative L/R Pearson correlation and excessive mono fold-down loss, catching phase cancellation on mono playback systems.
+Checks stereo files for low/negative L/R Pearson correlation and excessive mono fold-down loss, catching phase cancellation on mono playback systems — both broadband across the whole file and localized in time and IEC 61260-1 base-2 1/3-octave frequency bands on the Spectrogram.
 
 | Property | Value |
 |---|---|
 | **Detector ID / Phase** | `stereo_compat` · Phase 2 |
-| **Flagged severity** | **ATTENTION** (localized regions found) · **INFORMATION** (whole-file threshold exceeded only) |
+| **Flagged severity** | **ATTENTION** (localized time/frequency regions found) · **INFORMATION** (whole-file threshold exceeded only) |
 | **Clean display** | Per-track File detail when `show_clean_detectors = true` (no Summary clean line) |
 
 | Parameter | CLI Flag | Default | Range | Description |
 |---|---|---|---|---|
-| `corr_warn` | `--corr_warn` | `-0.3` | `-1.0` to `1.0` | Minimum L/R Pearson correlation before warning |
-| `mono_loss_warn_db` | `--mono_loss_warn_db` | `6.0 dB` | `≥ 0.0` | Maximum mono fold-down level loss before warning |
-| `corr_windowed` | *(config / GUI)* | `true` | bool | Enable localized windowed region overlays |
+| `corr_warn` | `--corr_warn` | `-0.3` | `-1.0` to `1.0` | Minimum L/R Pearson correlation before warning (whole-file and mid/high bands) |
+| `mono_loss_warn_db` | `--mono_loss_warn_db` | `6.0 dB` | `> 0.0` | Maximum mono fold-down level loss before warning (whole-file and mid/high bands) |
+| `corr_windowed` | *(config / GUI)* | `true` | bool | Enable localized time × 1/3-octave frequency overlays |
 | `corr_window_ms` | *(config / GUI)* | `250 ms` | `100–5000` | Analysis window length for localized regions |
 | `corr_max_regions` | *(config / GUI)* | `20` | `1–200` | Maximum merged stereo-issue regions per file |
+| `corr_low_end_enabled` | *(config / GUI)* | `true` | bool | Apply stricter correlation and mono-loss thresholds below `corr_low_end_hz` |
+| `corr_low_end_hz` | *(config / GUI)* | `150.0 Hz` | `40–500` | Crossover frequency below which low-end 1/3-octave bands use stricter thresholds |
+| `corr_low_end_warn` | *(config / GUI)* | `0.0` | `-1.0` to `1.0` | Minimum L/R correlation below `corr_low_end_hz` |
+| `corr_low_end_mono_loss_db` | *(config / GUI)* | `4.0 dB` | `> 0.0–20.0` | Maximum mono fold-down loss below `corr_low_end_hz` (`> 3.01 dB` avoids hard-pan false alarms) |
 
-- **Whole-file vs. windowed:** Whole-file readings use all frames with channel means removed and stay unchanged if localization is adjusted or disabled.
-- **Edge cases:** A silent/DC-only channel makes correlation unavailable. Hard-panned mono reads `3.01 dB` mono loss. Complete cancellation reports `∞ dB` (`mono_fully_cancelled: true`, `mono_loss_db: null` in JSON).
+- **Whole-file vs. spectral localization:** Whole-file readings use all frames with channel means removed and stay unchanged if localization is adjusted or disabled. When `corr_windowed = true`, a 1/3-octave STFT pass localizes cancelling frequency bands (`20 Hz` to `min(20 kHz, 0.45 × fs)`) with absolute (`-60 dBFS`), relative frame (`-24 dB`), relative track (`-36 dB`), and L/R balance (`20 dB`) false-positive guards, rendering tight 2D boxes on the Spectrogram (`Full` and `Low` views) and tailoring DAW advice for low-end crossovers vs. mid/high stereo widening.
+- **Edge cases:** A silent/DC-only channel makes correlation unavailable. Hard-panned mono reads `3.01 dB` mono loss. Complete cancellation reports `∞ dB` (`mono_fully_cancelled: true`, `mono_loss_db: null` in JSON). Short clips (`< N_fft`) or pure Nyquist signals fall back cleanly to broadband windowed regions.
 
 ---
 

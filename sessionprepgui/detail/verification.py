@@ -4,6 +4,7 @@ from __future__ import annotations
 import math
 
 from sessionpreplib.audio import dbfs_offset
+from sessionpreplib.detectors.stereo_spectral import format_optional_freq_range
 from sessionpreplib.models import Severity
 from sessionpreplib.repair_verification import CheckOutcome
 
@@ -116,6 +117,15 @@ def channel_names(channels, total):
     return ", ".join(str(i + 1) for i in channels)
 
 
+def _stereo_freq_range(result) -> str:
+    freq_text = format_optional_freq_range(result.data.get("spectral_freq_range_hz"))
+    if freq_text is not None:
+        return freq_text
+    if result.severity != Severity.CLEAN or result.issues:
+        return "Broadband"
+    return "None"
+
+
 def comparison_readings(check, track, config):
     """Build comparable readings, including clean numeric results hidden by detector summaries."""
     before, after = check.original, check.corrected
@@ -158,6 +168,12 @@ def comparison_readings(check, track, config):
     channels = [_channels(r, track, config) if r and r.applicable and not r.error else None for r in sources]
     rows.append(("Affected channels", *(reading(r, lambda v: channel_names(_channels(v, track, config), track.channels))
                                          for r in sources)))
+    if detector_id == "stereo_compat" and any(
+        r and r.applicable and not r.error
+        and format_optional_freq_range(r.data.get("spectral_freq_range_hz")) is not None
+        for r in sources
+    ):
+        rows.append(("Affected frequencies", *(reading(r, _stereo_freq_range) for r in sources)))
     rows.append(("Locations", *(reading(r, lambda v: str(len(v.issues))) for r in sources)))
     if detector_id == "dc_offset":
         rows.insert(1, ("Affected region", *(reading(r, lambda v: "Whole track" if v.issues else "None")

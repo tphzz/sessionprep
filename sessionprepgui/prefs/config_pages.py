@@ -627,6 +627,32 @@ def _register_processor_pages(tree, build_page, register_page, repair_params) ->
     register_page(repair_item, repairs, "processors.corrective")
 
 
+def install_stereo_compat_wiring(widgets: list[tuple[str, QWidget]]) -> Callable[[], None]:
+    """Gate Stereo Compatibility windowed and low-end controls on their enabling checkboxes."""
+    by_key = dict(widgets)
+    win_cb = by_key.get("corr_windowed")
+    low_cb = by_key.get("corr_low_end_enabled")
+    windowed_keys = ("corr_window_ms", "corr_max_regions", "corr_low_end_enabled")
+    low_end_keys = ("corr_low_end_hz", "corr_low_end_warn", "corr_low_end_mono_loss_db")
+
+    def apply_state() -> None:
+        win_on = not isinstance(win_cb, QCheckBox) or win_cb.isChecked()
+        low_on = win_on and (not isinstance(low_cb, QCheckBox) or low_cb.isChecked())
+        for key in windowed_keys:
+            if (widget := by_key.get(key)) is not None:
+                _set_param_row_enabled(widget, win_on)
+        for key in low_end_keys:
+            if (widget := by_key.get(key)) is not None:
+                _set_param_row_enabled(widget, low_on)
+
+    if isinstance(win_cb, QCheckBox):
+        win_cb.toggled.connect(lambda _checked: apply_state())
+    if isinstance(low_cb, QCheckBox):
+        low_cb.toggled.connect(lambda _checked: apply_state())
+    apply_state()
+    return apply_state
+
+
 def install_dawproject_trim_wiring(widgets: list[tuple[str, QWidget]]) -> Callable[[], None]:
     """Disable ``dawproject_trim_plugin`` only when both Slot 1 Trim checkboxes are unchecked."""
     by_key = dict(widgets)
@@ -798,7 +824,11 @@ def build_config_pages(
         if not params:
             continue
         child = QTreeWidgetItem(det_parent, [det.name])
-        register_page(child, build_page(f"detectors.{det.id}", params), f"detectors.{det.id}")
+        section_key = f"detectors.{det.id}"
+        pg = build_page(section_key, params)
+        if det.id == "stereo_compat":
+            install_stereo_compat_wiring(widgets_dict.get(section_key, []))
+        register_page(child, pg, section_key)
 
     _register_processor_pages(tree, build_page, register_page, REPAIR_PARAMS)
     return _register_daw_pages(tree, preset, widgets_dict, build_page, register_page)

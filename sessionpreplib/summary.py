@@ -9,6 +9,7 @@ import numpy as np
 
 from .audio import dbfs_offset
 from .detectors.stereo_compat import format_mono_loss
+from .detectors.stereo_spectral import format_optional_freq_range
 from .models import DetectorResult, SessionContext, Severity, TrackContext
 from .repair_verification import remaining_results
 from .utils import GROUP_OVERLAP_PREFIX
@@ -197,6 +198,9 @@ def _stereo_compat_detail(sc_r: DetectorResult, config: dict[str, Any], *, remai
     if not (sc_r.data.get("corr_warn") or sc_r.data.get("mono_warn") or sc_r.data.get("windowed_regions")):
         return None
     parts: list[str] = []
+    freq_text = format_optional_freq_range(sc_r.data.get("spectral_freq_range_hz"))
+    if freq_text is not None:
+        parts.append(freq_text)
     lr_corr = sc_r.data.get("lr_corr")
     if sc_r.data.get("corr_warn"):
         if lr_corr is None:

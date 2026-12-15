@@ -118,6 +118,10 @@ PARAM_GROUP_REGISTRY: dict[str, str] = {
     "corr_windowed": "Windowed Localization",
     "corr_window_ms": "Windowed Localization",
     "corr_max_regions": "Windowed Localization",
+    "corr_low_end_enabled": "Low-End Spectral Threshold",
+    "corr_low_end_hz": "Low-End Spectral Threshold",
+    "corr_low_end_warn": "Low-End Spectral Threshold",
+    "corr_low_end_mono_loss_db": "Low-End Spectral Threshold",
     "dual_mono_eps": "Thresholds & Sensitivity",
     "one_sided_silence_db": "Thresholds & Sensitivity",
     "subsonic_hz": "Thresholds & Sensitivity",
@@ -237,6 +241,7 @@ PREFERRED_GROUP_ORDER: tuple[str, ...] = (
     "Reporting",
     "Thresholds & Sensitivity",
     "Windowed Localization",
+    "Low-End Spectral Threshold",
     # Peak-Capped RMS
     "Activation",
     "Loudness Targets & Ceiling",
@@ -576,18 +581,19 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         impact_scope="phase2",
     ),
     "corr_windowed": ParamHelp(
-        summary="Localizes low-correlation sections in time instead of reporting only a whole-file average.",
+        summary="Localizes stereo phase cancellation in both time and 1/3-octave frequency bands.",
         what_it_controls=(
-            "When enabled, scans stereo correlation window-by-window so brief stereo-widener artifacts "
-            "or phasey reverb tails are highlighted directly on the waveform timeline. Whole-file metrics "
-            "are always computed regardless."
+            "When enabled, scans stereo correlation and mono fold-down loss across time windows "
+            "and 1/3-octave STFT bands so phase problems (such as out-of-phase sub-bass, "
+            "widener artifacts, or phasey reverb tails) are highlighted as exact time \u00d7 frequency "
+            "boxes on the Spectrogram. Whole-file metrics are always computed regardless."
         ),
         when_to_adjust=(
-            "Keep enabled to jump straight to momentary phase dips on the waveform.",
-            "Disable on huge orchestral sessions if you only care about whole-track polarity flips.",
+            "Keep enabled to localize low-end vs. mid/high phase cancellations directly on the Spectrogram.",
+            "Disable on huge sessions if you only care about whole-track broadband polarity flips.",
         ),
         interactions=(
-            "Controls whether Analysis window (ms) and Max reported regions are active for stereo compatibility.",
+            "Controls whether Analysis window (ms), Max reported regions, and Low-End Spectral Threshold settings apply.",
         ),
         impact_scope="phase2",
     ),
@@ -608,17 +614,89 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         impact_scope="phase2",
     ),
     "corr_max_regions": ParamHelp(
-        summary="Maximum number of low-correlation timeline regions reported per stereo track.",
+        summary="Maximum number of localized stereo-compatibility regions reported per stereo track.",
         what_it_controls=(
-            "Caps the number of windowed stereo-phase warning regions stored and overlaid on the waveform."
+            "Caps the number of windowed/spectral stereo-phase warning regions stored and overlaid "
+            "on the waveform and spectrogram."
         ),
-        effect_low="Cleaner overlay showing only the worst/earliest phase regions.",
+        effect_low="Cleaner overlay showing only the worst phase regions.",
         effect_high="Maps more phase-dip spots across long stereo stems.",
         when_to_adjust=(
             "Keep at 20 for quick review; raise if inspecting an entire live concert stereo stem.",
         ),
         interactions=(
             "Only applies when Windowed analysis (corr_windowed) is enabled.",
+        ),
+        impact_scope="phase2",
+    ),
+    "corr_low_end_enabled": ParamHelp(
+        summary="Applies stricter stereo-compatibility thresholds to low-frequency 1/3-octave bands.",
+        what_it_controls=(
+            "Enables a dedicated low-end threshold tier for 1/3-octave spectral bands centered "
+            "below the Low-end crossover frequency. Sub-bass and bass frequencies suffer far more "
+            "audibly from mono fold-down cancellation than upper-frequency stereo ambience."
+        ),
+        when_to_adjust=(
+            "Keep enabled to catch out-of-phase sub/bass before mixdown, club PA, or vinyl cutting.",
+            "Disable if you want identical correlation and mono-loss thresholds across all frequencies.",
+        ),
+        interactions=(
+            "Requires Windowed analysis (corr_windowed) to be enabled.",
+            "Enables Low-end crossover frequency (Hz), Low-end correlation threshold, and Low-end mono folddown loss (dB).",
+        ),
+        impact_scope="phase2",
+    ),
+    "corr_low_end_hz": ParamHelp(
+        summary="Crossover frequency (in Hz) below which stricter low-end stereo thresholds apply.",
+        what_it_controls=(
+            "Any 1/3-octave spectral band whose center frequency falls below this cutoff is evaluated "
+            "against the stricter low-end correlation and mono-loss thresholds; bands at or above it "
+            "use the standard broadband thresholds."
+        ),
+        effect_low="Tighter sub-only zone (e.g. 80\u2013100 Hz); allows wider upper-bass stereo movement.",
+        effect_high="Broader bass/low-mid zone (e.g. 200\u2013300 Hz); enforces mono solidity further up the spectrum.",
+        when_to_adjust=(
+            "Keep at 150 Hz as a practical mixing crossover for sub-bass and fundamental bass.",
+            "Lower to 80\u2013100 Hz for cinematic or electronic stems with intentional wide 120 Hz bass harmonics.",
+            "Raise to 200\u2013250 Hz for vinyl mastering or strict club mono-sub preparation.",
+        ),
+        interactions=(
+            "Only applies when both Windowed analysis and Stricter low-end threshold are enabled.",
+        ),
+        impact_scope="phase2",
+    ),
+    "corr_low_end_warn": ParamHelp(
+        summary="Minimum acceptable L/R phase correlation below the low-end crossover frequency.",
+        what_it_controls=(
+            "Sets the stricter correlation threshold used for low-end 1/3-octave bands. At 0.0, "
+            "any negative low-end correlation (out-of-phase bass energy) triggers a localized warning."
+        ),
+        effect_low="More permissive (e.g. \u22120.2); tolerates mild out-of-phase bass movement.",
+        effect_high="Stricter (e.g. +0.2 to +0.5); flags wide/uncorrelated low end even before full polarity inversion.",
+        when_to_adjust=(
+            "Keep at 0.0 to catch any net phase cancellation in the low end without flagging hard-panned or uncorrelated stereo.",
+            "Raise to +0.2 or +0.3 for mastering-grade mono-bass auditing.",
+        ),
+        interactions=(
+            "Evaluated alongside Low-end mono folddown loss (dB) on bands below Low-end crossover frequency (Hz).",
+        ),
+        impact_scope="phase2",
+    ),
+    "corr_low_end_mono_loss_db": ParamHelp(
+        summary="Maximum acceptable mono fold-down loss (in dB) below the low-end crossover frequency.",
+        what_it_controls=(
+            "Sets the stricter mono fold-down level drop threshold for low-end 1/3-octave bands. "
+            "The default 4.0 dB sits safely above the 3.01 dB loss of a clean hard-panned mono source "
+            "while catching meaningful low-end cancellation."
+        ),
+        effect_low="Stricter (e.g. 3.5 dB); catches smaller low-end cancellations (below 3.01 dB flags hard-panned bass).",
+        effect_high="More permissive (e.g. 6.0 dB); matches the mid/high mono-loss threshold.",
+        when_to_adjust=(
+            "Keep at 4.0 dB to catch genuine bass fold-down loss without false-triggering hard-panned instruments.",
+            "Lower toward 3.5 dB for strict club/broadcast bass checking.",
+        ),
+        interactions=(
+            "Evaluated alongside Low-end correlation threshold on bands below Low-end crossover frequency (Hz).",
         ),
         impact_scope="phase2",
     ),
