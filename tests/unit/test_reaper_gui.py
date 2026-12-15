@@ -139,6 +139,22 @@ def test_phase3_page_and_signal_flow_panel_reaper_mode() -> None:
     assert panel.table.horizontalHeaderItem(3).text() == "Slot 1 Trim"
     assert panel.empty_title.text() == "Assign at least one track to a REAPER folder"
 
+    plain_comp, _ = panel._pill_detail_copy(
+        {"pan_law_db": -3.0, "pan_law_compensated": True},
+        "Verified", target_pk=-6.0, target_rms=-18.0, pan_law=-3.0, rms_off=0.0, conv="standard",
+    )
+    assert "Pan: -3.0 dB (comp)" in plain_comp
+    plain_uncomp, _ = panel._pill_detail_copy(
+        {"pan_law_db": -3.0, "pan_law_compensated": False},
+        "Verified", target_pk=-6.0, target_rms=-18.0, pan_law=-3.0, rms_off=0.0, conv="standard",
+    )
+    assert "Pan: -3.0 dB" in plain_uncomp and "(comp)" not in plain_uncomp
+    plain_zero, _ = panel._pill_detail_copy(
+        {"pan_law_db": 0.0, "pan_law_compensated": True},
+        "Verified", target_pk=-6.0, target_rms=-18.0, pan_law=0.0, rms_off=0.0, conv="standard",
+    )
+    assert "Pan: 0.0 dB" in plain_zero and "(comp)" not in plain_zero
+
 
 def test_reaper_config_validation_and_table_gain_display() -> None:
     cfg = build_structured_defaults()

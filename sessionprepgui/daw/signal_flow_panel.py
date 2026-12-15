@@ -1316,9 +1316,10 @@ class SignalFlowPanel(QWidget):
             write_line = caps.write_safety_note
         elif self._daw_mode in ("reaper", "logic"):
             headline = headline.replace("busses", "buses").replace("Slot A", "Slot 1")
+            pan_suffix = " (comp)" if (graph_dict.get("pan_law_compensated") and pan_law < 0.0) else ""
             spec_line = (
                 f"Targets: {target_pk:.1f} pk / {target_rms + rms_off:.1f} RMS \u00b7 "
-                f"Ceiling: +{self._fader_ceiling_db:.1f} dB \u00b7 Pan: {pan_law:.1f} dB"
+                f"Ceiling: +{self._fader_ceiling_db:.1f} dB \u00b7 Pan: {pan_law:.1f} dB{pan_suffix}"
             )
             write_line = caps.write_safety_note
         else:

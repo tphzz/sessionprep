@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+import math
 from typing import Any
 
 from ..signal_flow import (
@@ -197,7 +198,12 @@ def build_annotated_signal_flow(
         aax_availability=aax_availability,
     )
     cfg = dict(config or {})
-    pan_law_db = float(cfg.get("protools_pan_law_db", -3.0))
+    declared_pan = ptx.info.pan_depth_db
+    pan_law_db = (
+        float(declared_pan)
+        if declared_pan is not None and math.isfinite(float(declared_pan))
+        else float(cfg.get("protools_pan_law_db", -3.0))
+    )
     return build_signal_flow(
         mixer,
         leaf_audio=leaf_audio,

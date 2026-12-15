@@ -672,8 +672,9 @@ def _apply_bus_trim_and_post_fader(
         or (trk.pan_right is not None and trk.pan_right != 100)
     )
     if has_non_identity_stereo_pan:
+        trk_pan_db, trk_pan_comp = _effective_track_pan_law(trk, ctx)
         panned_post = pan_stereo(
-            post_buf, trk.pan_left, trk.pan_right, ctx.pan_law_db, compensated=ctx.pan_law_compensated
+            post_buf, trk.pan_left, trk.pan_right, trk_pan_db, compensated=trk_pan_comp
         )
         post_pk, post_rms, _, _, _ = measure_buffer(
             panned_post, ctx.session_sr, ctx.silence_det, ctx.cfg, ctx.target_peak_db, ctx.target_rms_db,
@@ -714,6 +715,16 @@ def _evaluate_bus_node(
     return post_trim_buf, post_buf, out_carry
 
 
+def _effective_track_pan_law(trk: MixerTrack, ctx: _SolverContext) -> tuple[float, bool]:
+    law_db = (
+        float(trk.pan_law_db)
+        if trk.pan_law_db is not None and math.isfinite(float(trk.pan_law_db))
+        else ctx.pan_law_db
+    )
+    comp = ctx.pan_law_compensated if trk.pan_law_compensated is None else bool(trk.pan_law_compensated)
+    return law_db, comp
+
+
 def _propagate_outgoing(
     source_name: str,
     pre_buf: np.ndarray,
@@ -723,6 +734,7 @@ def _propagate_outgoing(
     ctx: _SolverContext,
 ) -> None:
     src_trk = ctx.audio_tracks[source_name]
+    trk_pan_db, trk_pan_comp = _effective_track_pan_law(src_trk, ctx)
     for edge in ctx.outgoing[source_name]:
         if edge.kind == "main":
             raw_src = post_buf
@@ -735,7 +747,7 @@ def _propagate_outgoing(
         if not has_audible_energy(raw_src):
             continue
         contrib = adapt_for_target(
-            raw_src, src_trk, ctx.audio_tracks[edge.target], ctx.pan_law_db, compensated=ctx.pan_law_compensated
+            raw_src, src_trk, ctx.audio_tracks[edge.target], trk_pan_db, compensated=trk_pan_comp
         )
         if not has_audible_energy(contrib):
             continue
@@ -965,4 +977,5 @@ def build_signal_flow(
     return SignalFlowGraph(
         session_sr, target_peak_db, target_rms_db, eff_pan_law, dbfs_conv,
         order, nodes, edges, cycles, {}, round(leaf_shift_db, 1), blocked, val_rep.to_dict(),
+        pan_law_compensated=pan_law_compensated,
     )

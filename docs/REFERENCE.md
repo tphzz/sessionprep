@@ -641,7 +641,7 @@ On Windows/macOS with a local Pro Tools AAX plugin cache, missing third-party pl
 | Parameter | Default | Range | Description |
 |---|---|---|---|
 | `protools_stage_bus_faders` / `reaper_stage_bus_faders` / `dawproject_stage_bus_faders` | `true` | bool | Enable offline multi-stage bus staging |
-| `protools_pan_law_db` / `dawproject_pan_law_db` (`reaper_pan_law_db`) | `-3.0 dB` (`0.0 dB` REAPER) | `-6.0` to `0.0` | Mono-to-stereo pan law used during offline summing (REAPER reads template `PANLAW` automatically when present) |
+| `protools_pan_law_db` / `dawproject_pan_law_db` (`reaper_pan_law_db`) | `-3.0 dB` (`0.0 dB` REAPER) | `-6.0` to `0.0` | Mono-to-stereo pan law used during offline summing (offline `.ptx`/`.ptxt`, REAPER `.rpp` incl. gain-compensated `PANLAW > 1.0` & per-track overrides, and Logic Pro `.logicx` honor the template's declared pan law automatically) |
 
 Reconstructs the template's audio routing DAG, sums time-aligned, gain-adjusted audio in topological order (**mono and stereo** tracks/busses; `>2ch` tracks use channels 1–2 only), and computes summed Peak dBFS, active RMS dBFS, and the governing Peak-Capped RMS constraint (`Governs`: `Peak` or `RMS` on staged busses; `—` on unstaged summing folders and `Master`).
 

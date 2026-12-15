@@ -146,7 +146,10 @@ def ptx_config_params() -> list[ParamSpec]:
         ParamSpec(
             key="protools_pan_law_db", type=float, default=-3.0, min=-6.0, max=0.0,
             label="Signal-Flow Pan Law (dB)",
-            description="Pro Tools pan depth used when summing mono/panned tracks through the signal-flow DAG.",
+            description=(
+                "Fallback Pro Tools pan depth used when summing mono/panned tracks through the signal-flow "
+                "DAG (offline .ptx/.ptxt templates honor the session's declared Pan Depth automatically)."
+            ),
         ),
         ParamSpec(
             key="protools_remove_unused_aux_tracks", type=bool, default=True,

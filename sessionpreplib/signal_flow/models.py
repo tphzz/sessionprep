@@ -115,6 +115,8 @@ class MixerTrack:
     inserts: tuple[MixerInsert, ...] = ()
     sends: tuple[MixerSend, ...] = ()
     slot_a_trim: TrimPluginInfo | None = None
+    pan_law_db: float | None = None
+    pan_law_compensated: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -238,6 +240,7 @@ class SignalFlowGraph:
     leaf_fader_shift_db: float = 0.0
     blocked_nodes: dict[str, str] = field(default_factory=dict)
     balance_validation: dict[str, Any] = field(default_factory=dict)
+    pan_law_compensated: bool = False
 
     def recommended_bus_faders(self) -> dict[str, float]:
         """Return ``{track_name: fader_db}`` for staged bus/folder nodes whose fader changed."""
@@ -267,6 +270,7 @@ class SignalFlowGraph:
             "target_peak_db": self.target_peak_db,
             "target_rms_db": self.target_rms_db,
             "pan_law_db": self.pan_law_db,
+            "pan_law_compensated": self.pan_law_compensated,
             "dbfs_convention": self.dbfs_convention,
             "topological_order": list(self.topological_order),
             "nodes": {name: asdict(node) for name, node in self.nodes.items()},

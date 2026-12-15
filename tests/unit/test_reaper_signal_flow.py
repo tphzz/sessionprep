@@ -403,3 +403,140 @@ def test_reaper_mainsend0_prefers_live_main_bus_over_parked_parallel_aux_and_par
     # REAPER 7 22-field GROUP_FLAGS (tokens 21 & 22) must link DRM-VCA and propagate its -6.0 dB offset
     assert mmap.vca_notes_by_name.get("KIK") == "DRM-VCA"
     assert by_name["KIK"].vca_offset_db == pytest.approx(-6.0, abs=0.05)
+
+
+def test_reaper_compensated_pan_law_and_per_track_volpan_override_in_signal_flow(tmp_path: Path) -> None:
+    """Verify REAPER PANLAW > 1.0 (gain compensation) and per-track VOLPAN token-3 overrides."""
+    sr = 48000
+    t = np.arange(sr // 4, dtype=np.float32) / sr
+    # -12.04 dBFS peak mono sine wave
+    sig = (0.25 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+    wav_c = tmp_path / "Center_Mono.wav"
+    wav_l = tmp_path / "HardLeft_Mono.wav"
+    wav_ov = tmp_path / "Override_Mono.wav"
+    for p in (wav_c, wav_l, wav_ov):
+        sf.write(str(p), sig, sr)
+
+    rpp_text = """<REAPER_PROJECT 0.1 "7.15" 0
+  SAMPLERATE 48000 0 0
+  PANLAW 1.4125375446
+  <TRACK {F-C}
+    NAME "Bus_Center"
+    VOLPAN 1 0 1 -1 1
+    ISBUS 1 1
+    TRACKID {F-C}
+    MAINSEND 1 0
+  >
+  <TRACK {T-C}
+    NAME "Center_Mono"
+    VOLPAN 1 0 -1 -1 1
+    ISBUS 2 -1
+    NCHAN 1
+    TRACKID {T-C}
+    MAINSEND 1 0
+    <ITEM
+      POSITION 0
+      LENGTH 1
+      VOLPAN 1 0 1 -1
+    >
+  >
+  <TRACK {F-L}
+    NAME "Bus_HardLeft"
+    VOLPAN 1 0 1 -1 1
+    ISBUS 1 1
+    TRACKID {F-L}
+    MAINSEND 1 0
+  >
+  <TRACK {T-L}
+    NAME "HardLeft_Mono"
+    VOLPAN 1 -1 -1 -1 1
+    ISBUS 2 -1
+    NCHAN 1
+    TRACKID {T-L}
+    MAINSEND 1 0
+    <ITEM
+      POSITION 0
+      LENGTH 1
+      VOLPAN 1 0 1 -1
+    >
+  >
+  <TRACK {F-OV}
+    NAME "Bus_Override"
+    VOLPAN 1 0 1 -1 1
+    ISBUS 1 1
+    TRACKID {F-OV}
+    MAINSEND 1 0
+  >
+  <TRACK {T-OV}
+    NAME "Override_Mono"
+    VOLPAN 1 0 0.7079457844 -1 1
+    ISBUS 2 -1
+    NCHAN 1
+    TRACKID {T-OV}
+    MAINSEND 1 0
+    <ITEM
+      POSITION 0
+      LENGTH 1
+      VOLPAN 1 0 1 -1
+    >
+  >
+>
+"""
+    rpp_file = tmp_path / "comp_pan.rpp"
+    rpp_file.write_text(rpp_text, encoding="utf-8")
+    audit = audit_reaper_template(str(rpp_file), configured_pan_law_db=0.0, track_sample_rates=(48000,))
+    assert audit.is_valid is True
+    assert audit.template_pan_law is not None
+    assert audit.template_pan_law.depth_db == pytest.approx(-3.0, abs=0.05)
+    assert audit.template_pan_law.compensated is True
+    assert any("compensated" in w for w in audit.warnings)
+
+    mmap = rpp_to_mixer_session(parse_rpp(rpp_text))
+    tcs = [
+        TrackContext(p.name, str(p), None, sr, 1, len(sig), "24-bit", "PCM_24", 0.25)
+        for p in (wav_c, wav_l, wav_ov)
+    ]
+    session = SessionContext(tracks=tcs, output_tracks=tcs, config={"target_peak": -6.0, "target_rms": -18.0})
+    entries = {
+        "center_mono": (str(wav_c), TrackStagingPlan(str(wav_c), clip_gain_db=0.0, fader_db=0.0)),
+        "hardleft_mono": (str(wav_l), TrackStagingPlan(str(wav_l), clip_gain_db=0.0, fader_db=0.0)),
+        "override_mono": (str(wav_ov), TrackStagingPlan(str(wav_ov), clip_gain_db=0.0, fader_db=0.0)),
+    }
+    gains = {k: (0.0, 0.0, 0.0, 0.0) for k in entries}
+    graph = run_reaper_signal_flow(mmap, session, entries, gains, ReaperStageOptions(stage_bus_faders=False))
+    assert graph.pan_law_db == pytest.approx(-3.0, abs=0.05)
+    assert graph.pan_law_compensated is True
+    assert graph.to_dict()["pan_law_compensated"] is True
+
+    # Project PANLAW 1.4125 (-3 dB compensated): center = 0.0 dB (-12.04 dBFS), hard L = +3.0 dB (-9.04 dBFS)
+    assert graph.nodes["Bus_Center"].pre_insert_peak_db == pytest.approx(-12.04, abs=0.08)
+    assert graph.nodes["Bus_HardLeft"].pre_insert_peak_db == pytest.approx(-9.04, abs=0.08)
+    # Per-track VOLPAN token-3 override 0.7079 (-3 dB uncompensated): center = -3.0 dB (-15.04 dBFS)
+    assert graph.nodes["Bus_Override"].pre_insert_peak_db == pytest.approx(-15.04, abs=0.08)
+
+
+def test_reaper_track_zero_db_override_disables_project_compensated_boost(tmp_path: Path) -> None:
+    """Hard-panned mono track overriding compensated project PANLAW to 0 dB stays at unity."""
+    sr = 48000
+    t = np.arange(sr // 4, dtype=np.float32) / sr
+    sig = (0.25 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+    wav = tmp_path / "ZeroOv.wav"
+    sf.write(str(wav), sig, sr)
+    rpp_text = (
+        '<REAPER_PROJECT 0.1 "7.15" 0\n  SAMPLERATE 48000 0 0\n  PANLAW 1.4125375446\n'
+        '  <TRACK {F}\n    NAME "Bus"\n    VOLPAN 1 0 1 -1 1\n    ISBUS 1 1\n    TRACKID {F}\n    MAINSEND 1 0\n  >\n'
+        '  <TRACK {T}\n    NAME "ZeroOv"\n    VOLPAN 1 -1 1 -1 1\n    ISBUS 2 -1\n    NCHAN 1\n'
+        '    TRACKID {T}\n    MAINSEND 1 0\n    <ITEM\n      POSITION 0\n      LENGTH 1\n      VOLPAN 1 0 1 -1\n    >\n'
+        "  >\n>\n"
+    )
+    mmap = rpp_to_mixer_session(parse_rpp(rpp_text))
+    tc = TrackContext(wav.name, str(wav), None, sr, 1, len(sig), "24-bit", "PCM_24", 0.25)
+    session = SessionContext(tracks=[tc], output_tracks=[tc], config={"target_peak": -6.0, "target_rms": -18.0})
+    graph = run_reaper_signal_flow(
+        mmap, session,
+        {"zeroov": (str(wav), TrackStagingPlan(str(wav), clip_gain_db=0.0, fader_db=0.0))},
+        {"zeroov": (0.0, 0.0, 0.0, 0.0)},
+        ReaperStageOptions(stage_bus_faders=False),
+    )
+    # Hard-left at 0.0 dB track override -> -12.04 dBFS (not -9.04 dBFS from project +3 dB boost)
+    assert graph.nodes["Bus"].pre_insert_peak_db == pytest.approx(-12.04, abs=0.08)

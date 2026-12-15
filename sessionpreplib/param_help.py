@@ -1012,18 +1012,19 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         impact_scope="phase3",
     ),
     "protools_pan_law_db": ParamHelp(
-        summary="Pan depth (in dB) used when summing mono and panned tracks through the Pro Tools bus graph.",
+        summary="Fallback pan depth (in dB) used when summing mono and panned tracks through the Pro Tools bus graph.",
         what_it_controls=(
-            "Matches your Pro Tools Session Setup pan depth (−2.5, −3.0, −4.5, or −6.0 dB) so SessionPrep's "
-            "signal-flow bus summing matches Pro Tools' actual mixer attenuation on center-panned mono tracks."
+            "Offline .ptx/.ptxt templates automatically read and honor the session's declared Pro Tools Pan Depth "
+            "(−2.5, −3.0, −4.5, or −6.0 dB). This fallback is used for PTSL transfers or legacy files whose pan depth "
+            "cannot be read."
         ),
         effect_low="Deeper center attenuation (e.g. −4.5 to −6.0 dB); mono tracks sum quieter into stereo busses.",
         effect_high="Shallower center attenuation (e.g. 0.0 to −2.5 dB); mono tracks sum hotter into stereo busses.",
         when_to_adjust=(
-            "Match this to Setup -> Session -> Pan Depth in your Pro Tools template (Pro Tools default is −3.0 dB; legacy templates often use −2.5 dB).",
+            "Only needed for PTSL transfers or legacy templates without a readable pan depth; match Setup -> Session -> Pan Depth in Pro Tools (default −3.0 dB; legacy templates often use −2.5 dB).",
         ),
         interactions=(
-            "Only used when Stage Folder & Subgroup Bus Faders is enabled.",
+            "Only used when Stage Folder & Subgroup Bus Faders is enabled and the template does not declare a pan depth.",
         ),
         impact_scope="phase3",
     ),
@@ -1730,7 +1731,11 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
     ),
     "reaper_pan_law_db": ParamHelp(
         summary="Fallback stereo pan law for REAPER Signal Flow calculations.",
-        what_it_controls="Used when the .rpp template does not set PANLAW (REAPER's default project pan law is 0.0 dB).",
+        what_it_controls=(
+            "Used only when the .rpp template omits PANLAW (REAPER's default is 0.0 dB). "
+            "Declared project PANLAW (including gain-compensated PANLAW > 1.0 boost pans) and "
+            "per-track VOLPAN pan-law overrides are read and honored automatically."
+        ),
         impact_scope="phase3",
     ),
     "reaper_remove_empty_folders": ParamHelp(

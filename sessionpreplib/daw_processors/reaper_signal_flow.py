@@ -47,15 +47,17 @@ from ..strip_silence import (
     resolve_track_strip_decision,
 )
 from .reaper_rpp import (
+    ReaperPanLaw,
     RppChunk,
     RppTrackNode,
     extract_folder_tree,
     parse_auxrecv_audio_line,
-    project_pan_law_db,
+    project_pan_law,
     project_samplerate,
     reaper_amp_to_db,
     track_mainsend,
     track_name,
+    track_pan_law,
     track_volpan,
 )
 from .reaper_trim import (
@@ -180,7 +182,8 @@ _REAPER_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
         label="Signal-Flow Pan Law (dB)",
         description=(
             "Fallback stereo pan law for REAPER Signal Flow calculations when the .rpp template "
-            "does not specify PANLAW. REAPER's default project pan law is 0.0 dB."
+            "does not specify PANLAW. Declared project PANLAW (including gain-compensated boost "
+            "pans) and per-track VOLPAN overrides are honored automatically."
         ),
     ),
     ParamSpec(
@@ -392,6 +395,7 @@ class ReaperMixerMap:
     bus_id_by_track_name: dict[str, str] = field(default_factory=dict)
     donors: dict[str, ReaperVst3Donor] = field(default_factory=dict)
     template_pan_law_db: float | None = None
+    template_pan_law: ReaperPanLaw | None = None
     vca_notes_by_name: dict[str, str] = field(default_factory=dict)
 
 
@@ -543,6 +547,7 @@ def _build_mixer_track(
     slot1 = inspect_reaper_slot1_trim(trk) if meta.apply_trim_gain else None
     if slot1 is not None and (not slot1.is_active or slot1.is_bypassed or not slot1.is_clean_donor):
         slot1 = None
+    trk_pan = track_pan_law(trk)
     return MixerTrack(
         name=meta.name,
         track_type=meta.track_type,
@@ -560,6 +565,8 @@ def _build_mixer_track(
         inserts=inserts,
         sends=tuple(sends),
         slot_a_trim=slot1,
+        pan_law_db=trk_pan.depth_db if trk_pan is not None else None,
+        pan_law_compensated=trk_pan.compensated if trk_pan is not None else None,
     )
 
 
@@ -700,13 +707,15 @@ def rpp_to_mixer_session(
         name="Master", track_type="Master", format="Stereo", index=len(mixer_tracks),
         input_bus=None, input_is_bus=False, output_bus=REAPER_MASTER_BUS_ID, volume_db=0.0,
     ))
+    proj_pan = project_pan_law(root)
     return ReaperMixerMap(
         mixer=MixerSession(sample_rate=project_samplerate(root), tracks=tuple(mixer_tracks), donor_trim_by_format=donor_map),
         track_chunk_by_name=chunk_by_name,
         track_uid_by_name=uid_by_name,
         bus_id_by_track_name=bus_by_name,
         donors=donors,
-        template_pan_law_db=project_pan_law_db(root),
+        template_pan_law_db=proj_pan.depth_db if proj_pan is not None else None,
+        template_pan_law=proj_pan,
         vca_notes_by_name=vca_by_name,
     )
 
@@ -744,7 +753,15 @@ def run_reaper_signal_flow(
     cancel_cb: Callable[[], bool] | None = None,
 ) -> SignalFlowGraph:
     """Run the shared signal-flow solver on a ``ReaperMixerMap``."""
-    eff_pan = mmap.template_pan_law_db if mmap.template_pan_law_db is not None else float(opts.pan_law_db)
+    if mmap.template_pan_law is not None:
+        eff_pan = mmap.template_pan_law.depth_db
+        eff_comp = mmap.template_pan_law.compensated
+    elif mmap.template_pan_law_db is not None:
+        eff_pan = mmap.template_pan_law_db
+        eff_comp = False
+    else:
+        eff_pan = float(opts.pan_law_db)
+        eff_comp = False
     donor_info = (mmap.mixer.donor_trim_by_format or {}).get("Stereo")
     limits = reaper_host_limits(
         opts.fader_ceiling_db,
@@ -765,6 +782,7 @@ def run_reaper_signal_flow(
         dict(session.config),
         host_limits=limits,
         pan_law_db=eff_pan,
+        pan_law_compensated=eff_comp,
         stage_bus_faders=eff_stage,
         attenuate_only=attenuate_only,
         strict_slot_a=False,

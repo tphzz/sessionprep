@@ -12,11 +12,13 @@ from sessionpreplib.daw_processors.reaper_rpp import (
     RppLine,
     RppTrackNode,
     db_to_reaper_amp,
+    decode_reaper_pan_law,
     extract_folder_tree,
     flatten_folder_tree,
     format_rpp_tokens,
     hex_color_to_peakcol,
     parse_rpp,
+    project_pan_law,
     project_pan_law_db,
     project_samplerate,
     reaper_amp_to_db,
@@ -26,6 +28,7 @@ from sessionpreplib.daw_processors.reaper_rpp import (
     tokenize_rpp_line,
     track_isbus,
     track_name,
+    track_pan_law,
     track_volpan,
 )
 
@@ -213,3 +216,56 @@ def test_reaper_db_amp_monotonic_floor_and_nonfinite_guards() -> None:
     assert project_pan_law_db(bad_root) is None
     fdb, pan = track_volpan(bad_root.find_chunks("TRACK")[0])
     assert fdb == pytest.approx(0.0) and pan == pytest.approx(0.0)
+
+
+def test_reaper_pan_law_decodes_uncompensated_compensated_and_track_overrides() -> None:
+    zero = decode_reaper_pan_law(1.0)
+    assert zero is not None and zero.depth_db == 0.0 and zero.compensated is False
+
+    uncomp3 = decode_reaper_pan_law(0.7079457844)
+    assert uncomp3 is not None and uncomp3.depth_db == pytest.approx(-3.0, abs=0.02)
+    assert uncomp3.compensated is False
+
+    comp3 = decode_reaper_pan_law(1.4125375446)
+    assert comp3 is not None and comp3.depth_db == pytest.approx(-3.0, abs=0.02)
+    assert comp3.compensated is True and "compensated" in comp3.label
+
+    comp6 = decode_reaper_pan_law(1.9952623150)
+    assert comp6 is not None and comp6.depth_db == pytest.approx(-6.0, abs=0.02)
+    assert comp6.compensated is True
+
+    assert decode_reaper_pan_law(-1.0) is None
+    assert decode_reaper_pan_law(0.0) is None
+    assert decode_reaper_pan_law(True) is None
+    assert decode_reaper_pan_law(float("nan")) is None
+    assert decode_reaper_pan_law(float("inf")) is None
+    assert decode_reaper_pan_law(float("-inf")) is None
+    assert decode_reaper_pan_law(1e-12) is None
+    assert decode_reaper_pan_law(1e200) is None
+    assert decode_reaper_pan_law(1e308) is None
+
+    rpp = parse_rpp(
+        '<REAPER_PROJECT 0.1 "7.15" 0\n'
+        "  PANLAW 1.4125375446\n"
+        "  <TRACK {A}\n    NAME Inherit\n    VOLPAN 1 0 -1 -1 1\n  >\n"
+        "  <TRACK {B}\n    NAME Zero\n    VOLPAN 1 0 1 -1 1\n  >\n"
+        "  <TRACK {C}\n    NAME Minus3\n    VOLPAN 1 0 0.7079457844 -1 1\n  >\n"
+        "  <TRACK {D}\n    NAME Comp6\n    VOLPAN 1 0 1.9952623150 -1 1\n  >\n"
+        "  <TRACK {E}\n    NAME Short\n    VOLPAN 1 0\n  >\n"
+        "  <TRACK {F}\n    NAME Bad\n    VOLPAN 1 0 bad -1 1\n  >\n"
+        ">\n"
+    )
+    proj = project_pan_law(rpp)
+    assert proj is not None and proj.depth_db == pytest.approx(-3.0, abs=0.02) and proj.compensated is True
+    assert project_pan_law_db(rpp) == pytest.approx(-3.0, abs=0.02)
+
+    tracks = rpp.find_chunks("TRACK")
+    assert track_pan_law(tracks[0]) is None
+    t_zero = track_pan_law(tracks[1])
+    assert t_zero is not None and t_zero.depth_db == 0.0 and t_zero.compensated is False
+    t_m3 = track_pan_law(tracks[2])
+    assert t_m3 is not None and t_m3.depth_db == pytest.approx(-3.0, abs=0.02) and t_m3.compensated is False
+    t_c6 = track_pan_law(tracks[3])
+    assert t_c6 is not None and t_c6.depth_db == pytest.approx(-6.0, abs=0.02) and t_c6.compensated is True
+    assert track_pan_law(tracks[4]) is None
+    assert track_pan_law(tracks[5]) is None

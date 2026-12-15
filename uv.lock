@@ -455,9 +455,9 @@ wheels = [
 
 [[package]]
 name = "ptxlib"
-version = "0.3.0"
-source = { url = "https://github.com/tphzz/ptxlib/archive/47bd120b5d824304e4011012a58574b86f94a3b5.zip" }
-sdist = { hash = "sha256:54fffb6d88acbab35ab102b86fbb43b52fcd6dbc99581b9a8495b389ff06e51c" }
+version = "0.3.1"
+source = { url = "https://github.com/tphzz/ptxlib/archive/8a3b08460ef22d2579cf567823e0b36a940ea052.zip" }
+sdist = { hash = "sha256:170d53c738493ff3e66fa33876dac02b68a80729c2539c4f6109003ec64c8e27" }
 
 [[package]]
 name = "pw-foundation"
@@ -761,7 +761,7 @@ requires-dist = [
     { name = "logicxkit", specifier = ">=0.18.0" },
     { name = "numpy", specifier = ">=1.26" },
     { name = "packaging", specifier = ">=24" },
-    { name = "ptxlib", url = "https://github.com/tphzz/ptxlib/archive/47bd120b5d824304e4011012a58574b86f94a3b5.zip" },
+    { name = "ptxlib", url = "https://github.com/tphzz/ptxlib/archive/8a3b08460ef22d2579cf567823e0b36a940ea052.zip" },
     { name = "py-ptsl", marker = "platform_machine != 'ARM64' and extra == 'gui'", specifier = ">=600.2.0" },
     { name = "pyside6", marker = "extra == 'gui'", specifier = ">=6.10.2" },
     { name = "rich", marker = "extra == 'cli'", specifier = ">=13.0" },

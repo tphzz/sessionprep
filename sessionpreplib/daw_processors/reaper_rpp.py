@@ -306,8 +306,43 @@ def project_samplerate(root: RppChunk) -> int:
     return int(raw)
 
 
-def project_pan_law_db(root: RppChunk) -> float | None:
-    """Return project ``PANLAW`` in dB from ``<REAPER_PROJECT>``, or ``None`` if absent."""
+MAX_REAPER_PAN_LAW_DB = 24.0
+
+
+@dataclass(frozen=True)
+class ReaperPanLaw:
+    """Decoded REAPER project or track pan law (depth in dB + gain compensation)."""
+
+    depth_db: float
+    compensated: bool = False
+    label: str = "0.0 dB"
+
+
+def decode_reaper_pan_law(amp: float) -> ReaperPanLaw | None:
+    """Decode a REAPER linear ``PANLAW`` amplitude into ``(depth_db, compensated)``.
+
+    REAPER stores ``1.0`` for ``0.0 dB``, ``0 < amp < 1.0`` for standard center attenuation
+    (e.g. ``0.7079...`` = ``-3.0 dB``), and ``amp > 1.0`` for Gain Compensation / boost pans
+    (e.g. ``1.4125...`` = ``-3.0 dB compensated``, ``2.0`` = ``-6.0 dB compensated``).
+    Non-positive, boolean, non-finite, or out-of-range (>24 dB) amplitudes (including ``-1`` on
+    tracks meaning *inherit project default*) return ``None``.
+    """
+    if isinstance(amp, bool) or not math.isfinite(amp) or amp <= 0.0:
+        return None
+    raw_db = 20.0 * math.log10(amp)
+    if not math.isfinite(raw_db) or abs(raw_db) > MAX_REAPER_PAN_LAW_DB:
+        return None
+    rounded = round(raw_db, 2)
+    if abs(rounded) < 0.05:
+        return ReaperPanLaw(0.0, False, "0.0 dB")
+    if rounded < 0.0:
+        return ReaperPanLaw(rounded, False, f"{rounded:.1f} dB")
+    depth = -rounded
+    return ReaperPanLaw(depth, True, f"{depth:.1f} dB compensated")
+
+
+def project_pan_law(root: RppChunk) -> ReaperPanLaw | None:
+    """Return decoded project ``PANLAW`` from ``<REAPER_PROJECT>``, or ``None`` if absent."""
     line = root.find_line("PANLAW")
     if line is None or len(line.tokens) < 2:
         return None
@@ -315,9 +350,25 @@ def project_pan_law_db(root: RppChunk) -> float | None:
         amp = float(line.tokens[1])
     except ValueError:
         return None
-    if not math.isfinite(amp) or amp <= 0.0:
+    return decode_reaper_pan_law(amp)
+
+
+def project_pan_law_db(root: RppChunk) -> float | None:
+    """Return project ``PANLAW`` depth in dB from ``<REAPER_PROJECT>``, or ``None`` if absent."""
+    law = project_pan_law(root)
+    return law.depth_db if law is not None else None
+
+
+def track_pan_law(track: RppChunk) -> ReaperPanLaw | None:
+    """Return per-track pan-law override from ``<TRACK>`` ``VOLPAN`` token 3, or ``None`` if inherited."""
+    line = track.find_line("VOLPAN")
+    if line is None or len(line.tokens) < 4:
         return None
-    return round(reaper_amp_to_db(amp), 2)
+    try:
+        amp = float(line.tokens[3])
+    except ValueError:
+        return None
+    return decode_reaper_pan_law(amp)
 
 
 def extract_folder_tree(tracks: list[RppChunk]) -> list[RppTrackNode]:

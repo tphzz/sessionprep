@@ -7,10 +7,11 @@ import os
 from pathlib import Path
 
 from .reaper_rpp import (
+    ReaperPanLaw,
     collect_reaper_assignable_folders,
     extract_folder_tree,
     parse_rpp,
-    project_pan_law_db,
+    project_pan_law,
     project_samplerate,
 )
 from .reaper_trim import (
@@ -30,6 +31,7 @@ class ReaperTemplateAudit:
     is_blank_project: bool = False
     template_samplerate: int | None = None
     template_pan_law_db: float | None = None
+    template_pan_law: ReaperPanLaw | None = None
     track_count: int = 0
     folder_count: int = 0
     vst3_donors: tuple[str, ...] = ()
@@ -42,7 +44,7 @@ class ReaperTemplateAudit:
 def _collect_audit_warnings(
     *,
     tpl_sr: int,
-    tpl_pan_law: float | None,
+    tpl_pan_law: ReaperPanLaw | None,
     configured_pan_law_db: float,
     track_sample_rates: tuple[int, ...],
     trim_plugin: str,
@@ -58,11 +60,13 @@ def _collect_audit_warnings(
             f"Sample-rate mismatch: template SAMPLERATE is {tpl_sr} Hz while assigned tracks use "
             f"{rates_str} (REAPER will resample on playback)."
         )
-    if tpl_pan_law is not None and abs(tpl_pan_law - float(configured_pan_law_db)) >= 0.05:
+    if tpl_pan_law is not None and (
+        abs(tpl_pan_law.depth_db - float(configured_pan_law_db)) >= 0.05 or tpl_pan_law.compensated
+    ):
         warnings.append(
-            f"Non-zero project pan law: template sets PANLAW {tpl_pan_law:.1f} dB while "
-            f"Signal-Flow Pan Law is {configured_pan_law_db:.1f} dB — Signal Flow estimates will "
-            f"use template {tpl_pan_law:.1f} dB."
+            f"Project pan law: template sets PANLAW {tpl_pan_law.label} while "
+            f"fallback Signal-Flow Pan Law is {configured_pan_law_db:.1f} dB — Signal Flow "
+            f"estimates will use template {tpl_pan_law.label}."
         )
     pref = normalize_reaper_trim_plugin(trim_plugin)
     if pref in ("trackcontrol", "protility") and (insert_track_trim or apply_trim_gain) and pref not in donors:
@@ -85,12 +89,14 @@ def audit_reaper_template(
 ) -> ReaperTemplateAudit:
     """Audit a REAPER ``.rpp`` template file against session track rates and settings."""
     if is_blank_project:
+        cfg_pan = round(float(configured_pan_law_db), 2)
         return ReaperTemplateAudit(
             template_path="",
             is_valid=True,
             is_blank_project=True,
             template_samplerate=track_sample_rates[0] if track_sample_rates else 48000,
-            template_pan_law_db=configured_pan_law_db,
+            template_pan_law_db=cfg_pan,
+            template_pan_law=ReaperPanLaw(cfg_pan, False, f"{cfg_pan:.1f} dB"),
         )
     raw_path = (template_path or "").strip()
     if not raw_path:
@@ -110,7 +116,7 @@ def audit_reaper_template(
         return ReaperTemplateAudit(raw_path, False, errors=(f"Invalid REAPER .rpp template: {exc}",))
 
     tpl_sr = project_samplerate(root)
-    tpl_pan_law = project_pan_law_db(root)
+    tpl_pan_law = project_pan_law(root)
     donors = collect_reaper_vst3_donors(root)
     warnings = _collect_audit_warnings(
         tpl_sr=tpl_sr,
@@ -128,7 +134,8 @@ def audit_reaper_template(
         is_valid=True,
         warnings=tuple(warnings),
         template_samplerate=tpl_sr,
-        template_pan_law_db=tpl_pan_law,
+        template_pan_law_db=tpl_pan_law.depth_db if tpl_pan_law is not None else None,
+        template_pan_law=tpl_pan_law,
         track_count=len(tracks),
         folder_count=len(folders),
         vst3_donors=tuple(sorted(donors.keys())),
