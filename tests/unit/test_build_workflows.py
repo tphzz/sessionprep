@@ -271,8 +271,10 @@ def test_logicxkit_package_data_excludes_swift_and_macos_signing_relocates_data(
 
     sign_script = (ROOT / "packaging" / "macos" / "appbundle-sign.sh").read_text(encoding="utf-8")
     assert "$macos_dir/sessionpreplib/res" in sign_script
+    assert '[ ! -e "$resources_dir/sessionpreplib/res" ]' in sign_script
     assert "../../Resources/sessionpreplib/res" in sign_script
     assert "$macos_dir/logicxkit/data" in sign_script
+    assert '[ ! -e "$resources_dir/logicxkit/data" ]' in sign_script
     assert "../../Resources/logicxkit/data" in sign_script
     assert 'file -b -- "$binary"' in sign_script
     assert "*Mach-O*" in sign_script

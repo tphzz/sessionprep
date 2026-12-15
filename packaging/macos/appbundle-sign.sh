@@ -165,24 +165,24 @@ reorganize_resources() {
         log_info "SciPy npz file already linked or not found."
     fi
 
-    # 4. Move sessionpreplib/res (includes bundled blank .logicx seed bundle)
-    if [ -d "$macos_dir/sessionpreplib/res" ] && [ ! -L "$macos_dir/sessionpreplib/res" ]; then
+    # 4. Move sessionpreplib/res when Nuitka has not already relocated dotted bundles (e.g. *.logicx) into Resources
+    if [ -d "$macos_dir/sessionpreplib/res" ] && [ ! -L "$macos_dir/sessionpreplib/res" ] && [ ! -e "$resources_dir/sessionpreplib/res" ]; then
         mkdir -p "$resources_dir/sessionpreplib"
         mv "$macos_dir/sessionpreplib/res" "$resources_dir/sessionpreplib/"
         ln -s "../../Resources/sessionpreplib/res" "$macos_dir/sessionpreplib/res"
         log_success "sessionpreplib/res directory successfully moved and linked."
     else
-        log_info "sessionpreplib/res directory already linked or not found."
+        log_info "sessionpreplib/res already relocated/linked or not found."
     fi
 
     # 5. Move logicxkit/data (AU donor .slot blobs and parameter .json tables)
-    if [ -d "$macos_dir/logicxkit/data" ] && [ ! -L "$macos_dir/logicxkit/data" ]; then
+    if [ -d "$macos_dir/logicxkit/data" ] && [ ! -L "$macos_dir/logicxkit/data" ] && [ ! -e "$resources_dir/logicxkit/data" ]; then
         mkdir -p "$resources_dir/logicxkit"
         mv "$macos_dir/logicxkit/data" "$resources_dir/logicxkit/"
         ln -s "../../Resources/logicxkit/data" "$macos_dir/logicxkit/data"
         log_success "logicxkit/data directory successfully moved and linked."
     else
-        log_info "logicxkit/data directory already linked or not found."
+        log_info "logicxkit/data already relocated/linked or not found."
     fi
 }
 
