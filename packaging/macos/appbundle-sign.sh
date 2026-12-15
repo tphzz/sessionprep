@@ -164,6 +164,26 @@ reorganize_resources() {
     else
         log_info "SciPy npz file already linked or not found."
     fi
+
+    # 4. Move sessionpreplib/res (includes bundled blank .logicx seed bundle)
+    if [ -d "$macos_dir/sessionpreplib/res" ] && [ ! -L "$macos_dir/sessionpreplib/res" ]; then
+        mkdir -p "$resources_dir/sessionpreplib"
+        mv "$macos_dir/sessionpreplib/res" "$resources_dir/sessionpreplib/"
+        ln -s "../../Resources/sessionpreplib/res" "$macos_dir/sessionpreplib/res"
+        log_success "sessionpreplib/res directory successfully moved and linked."
+    else
+        log_info "sessionpreplib/res directory already linked or not found."
+    fi
+
+    # 5. Move logicxkit/data (AU donor .slot blobs and parameter .json tables)
+    if [ -d "$macos_dir/logicxkit/data" ] && [ ! -L "$macos_dir/logicxkit/data" ]; then
+        mkdir -p "$resources_dir/logicxkit"
+        mv "$macos_dir/logicxkit/data" "$resources_dir/logicxkit/"
+        ln -s "../../Resources/logicxkit/data" "$macos_dir/logicxkit/data"
+        log_success "logicxkit/data directory successfully moved and linked."
+    else
+        log_info "logicxkit/data directory already linked or not found."
+    fi
 }
 
 # ==============================================================================
@@ -215,6 +235,9 @@ while IFS= read -r -d '' binary; do
     
     # We skip hidden files like .DS_Store or similar just in case
     if [[ "$binary_name" == .* ]]; then continue; fi
+    # Skip non-Mach-O data files that happen to have no extension
+    file_desc=$(file -b -- "$binary" || true)
+    if [[ "$file_desc" != *Mach-O* ]]; then continue; fi
 
     log_info "Signing extensionless binary: $binary_name"
     sign_code --force --verify --timestamp --options runtime --entitlements "$ENTITLEMENTS" --sign "$CERT_NAME" "$binary"

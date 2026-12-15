@@ -152,8 +152,9 @@ TARGETS = {
         "nuitka_include_modules": [BUILD_VERSION_MODULE],
         # Rich selects versioned terminal-width tables through importlib at runtime.
         "nuitka_include_packages": ["rich._unicode_data"],
-        # logicxkit loads stock Apple AU donor blobs and parameter tables from package data.
-        "nuitka_include_package_data": ["logicxkit"],
+        # logicxkit loads stock Apple AU donor blobs and parameter tables from package data;
+        # restrict patterns so unused macOS Swift helper scripts in logicxkit/native/ are excluded.
+        "nuitka_include_package_data": ["logicxkit:*.slot", "logicxkit:*.json"],
         "include_data": [
             (LIB_RES_DIR, os.path.join("sessionpreplib", "res")),
         ],
@@ -170,7 +171,7 @@ TARGETS = {
         ],
         "nuitka_plugins": ["pyside6"],
         "nuitka_include_modules": [BUILD_VERSION_MODULE],
-        "nuitka_include_package_data": ["logicxkit"],
+        "nuitka_include_package_data": ["logicxkit:*.slot", "logicxkit:*.json"],
         "include_data": [
             (ICON_DIR, os.path.join("sessionprepgui", "res")),
             (LIB_RES_DIR, os.path.join("sessionpreplib", "res")),
