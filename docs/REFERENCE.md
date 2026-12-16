@@ -467,8 +467,8 @@ When many channels are active in Waveform mode, each lane keeps a `40 px` minimu
 |---|---|
 | `Waveform / Spectrogram ▾` | Switch between Waveform and Spectrogram display modes |
 | `Full range ▾` | Select spectrogram frequency band (`Full range`, `0–100 Hz`, `20 kHz–Nyquist`; Phase 2) |
-| `Display ▾` | Waveform: Anti-Aliased Lines, Line Thickness; Spectrogram: FFT Size, Window, Color Theme, dB Floor, dB Ceiling |
-| `Detector Overlays ▾` | Toggle visibility of individual detector overlays (both modes) |
+| `Display ▾` | Waveform: Anti-Aliased Lines, Line Thickness; Spectrogram: Frequency Scale (**Logarithmic `20 Hz–20 kHz`** default or **Mel**, persisted across phases), FFT Size, Window, Color Theme, dB Floor, dB Ceiling |
+| `Detector Overlays ▾` | Toggle visibility of individual detector overlays (both modes; 2D spectrogram regions display high-contrast cased borders, centered inline loss badges, and detailed hover tooltips) |
 | `Peak / RMS Max` | Toggle peak (`P`) and max-RMS (`R`) markers (waveform mode, off by default) |
 | `RMS L/R` | Toggle per-channel RMS envelope (yellow, waveform mode) |
 | `RMS AVG` | Toggle combined RMS envelope (orange, waveform mode) |
@@ -483,7 +483,9 @@ When many channels are active in Waveform mode, each lane keeps a `40 px` minimu
 |---|---|
 | `▶ Play` | Start playback from cursor position |
 | `■ Stop` | Stop playback and return cursor to start position |
-| `As-is / Mono / Channel` | Stereo/multichannel audition, mono fold-down, or per-channel solo (`As-is` preserves L/R side; `Mono` centers the soloed lane) |
+| `All channels ▾` | Stereo/multichannel audition or per-channel solo (`Ch 0 (L)`, `Ch 1 (R)`, …) |
+| `◎ Mono` | Orthogonal live click-free mono fold-down (`(L+R)/2` stereo, equal-weight multichannel sum, or unity centering on a soloed channel; disabled on 1-ch tracks) |
+| `Mix Bands` | Expand/collapse the monitoring-only **8-band 48 dB/oct LR8 Mix-Band Solo/Mute strip** (`SUB <60`, `BASS 60–125`, `UPPER BASS 125–250`, `LOW MIDS 250–500`, `MIDS 500–2k`, `UPPER MIDS 2–4k`, `TREBLE 4–8k`, `UPPER TREBLE >8k`; Mute overrides Solo; dims unheard bands with a right-hand spectrogram band gutter; auto-resets to bit-exact neutral bypass on track switch; never alters exported audio) |
 | `Space` | Toggle play/stop in both the main window and a focused detached waveform window without stealing `Space` from buttons or text fields (in Phase 1, pressing `Space` while audio finishes loading from peak preview queues playback automatically) |
 
 **Phase 1 multi-track audition:** Selecting multiple tracks sums them live with mono tracks centered via `Preferences › Global › General › Waveform & Reports › Multi-track mono pan law` (`-3 dB (Equal Power)` default, `0 dB (Unity / Reaper)`, or `-6 dB (Linear)`), symmetric surround folding to stereo, and a uniform sample-peak trim targeting `-1.0 dBFS` (up to `+12 dB` boost on quiet sums, gated off below `-60 dBFS`).
@@ -492,7 +494,7 @@ When many channels are active in Waveform mode, each lane keeps a `40 px` minimu
 
 ## 7. GUI Track Table Controls
 
-- **Summary vs. File view:** `Summary` separates file health counts from finding counts and provides `Review file` links that track rows even after table sorting. In `File`, rows show severity, chevron, locations, and actions (`Visualize`, `Help`, `Review repair`).
+- **Summary vs. File view:** `Summary` separates file health counts from finding counts and provides `Review file` links that track rows even after table sorting. In `File`, findings appear as flat, single-view **Detector Finding Cards** with aligned severity/status badges, human-readable scope pills (timecodes, counts, or frequency ranges), inline 4+1 triage toggles, aligned actions (`Review repair`, `Visualize`, `Help`), and inline `Original → Corrected` comparison strips on repaired tracks.
 - **Visualize:** Offered when a finding has waveform locations; selects only that detector's overlays, expands the preview, and fits the whole file without altering RMS curves, markers, or open Help. Manual choices in `Detector Overlays` still allow combining multiple detectors.
 - **Help panel:** Opens the full explanation in a right-side scrolling pane with a sticky title and `X` close button (`Esc` or `X` restores report width and focus). Changing files/sessions or removing the active finding closes Help automatically. Presentation-only — never alters audio or analysis.
 

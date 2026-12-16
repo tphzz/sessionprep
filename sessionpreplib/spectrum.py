@@ -1,7 +1,7 @@
 """Windowed peak-amplitude spectra for the offline waveform preview."""
 from __future__ import annotations
 
-from concurrent.futures import CancelledError
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any
@@ -11,12 +11,43 @@ import numpy as np
 from .audio import validate_analysis_level
 
 
+_INTERIOR_CHUNK_FRAMES = 256
+_MAX_CHUNK_FFT_SAMPLES = 2_097_152
+_SCAN_CHUNK_ROWS = 4096
+_PARALLEL_BAND_MIN_SAMPLES = 131_072
+_POLY_CANDIDATE_DEGREE = 6
+_POLY_REL_THRESHOLD = 0.15
+_INNOVATION_CANDIDATE_THRESHOLD = 0.10
+_EXACT_INNOVATION_THRESHOLD = 0.03
+_BIAS_REF_TOLERANCE = 0.016
+_BIAS_FLAT_TOLERANCE = 0.0055
+
+
+def _interior_chunk_size(n_fft: int) -> int:
+    """Cap batched STFT / local-bias chunk frames to a bounded working set."""
+    return max(1, min(_INTERIOR_CHUNK_FRAMES, _MAX_CHUNK_FFT_SAMPLES // max(1, n_fft)))
+
+
+FREQ_SCALE_LOG = "log"
+FREQ_SCALE_MEL = "mel"
+VALID_FREQ_SCALES: tuple[str, ...] = (FREQ_SCALE_LOG, FREQ_SCALE_MEL)
+DEFAULT_FREQ_SCALE: str = FREQ_SCALE_LOG
+
+
 def hz_to_mel(frequency):
     return 2595.0 * np.log10(1.0 + frequency / 700.0)
 
 
 def mel_to_hz(mel):
     return 700.0 * (10.0 ** (mel / 2595.0) - 1.0)
+
+
+def hz_to_log(frequency):
+    return np.log2(np.maximum(np.asarray(frequency, dtype=np.float64), 1e-6))
+
+
+def log_to_hz(log_val):
+    return np.power(2.0, np.asarray(log_val, dtype=np.float64))
 
 
 def _edge_frequency(samples):
@@ -319,7 +350,458 @@ def _measure_edge_line(band, start, stop, quantum):
                      dc * scale, band, response, peak_limit, rms_limit)
 
 
-def _endpoint_model(band, start, stop, rate, quantum, previous):
+@lru_cache(maxsize=32)
+def _poly_candidate_basis(count: int) -> np.ndarray:
+    """Orthonormal degree-6 polynomial basis for slow-sinusoid pre-screening."""
+    u = np.linspace(-1.0, 1.0, count)
+    basis, _ = np.linalg.qr(np.vander(u, _POLY_CANDIDATE_DEGREE + 1))
+    basis.setflags(write=False)
+    return basis
+
+
+def _classify_exact_rows(matrix: np.ndarray) -> np.ndarray:
+    """Vectorized _edge_frequency + minimum-angle gate for exact full windows."""
+    n_rows, cols = matrix.shape
+    peak = np.max(np.abs(matrix), axis=1)
+    valid = peak > 1e-15
+    out = np.zeros(n_rows, dtype=bool)
+    if not np.any(valid):
+        return out
+    valid_idx = np.flatnonzero(valid)
+    ym = matrix[valid_idx] / peak[valid_idx, None]
+    crossings = np.count_nonzero(np.diff(np.signbit(ym), axis=1), axis=1)
+    lags = np.maximum(1, (cols - 1) // np.maximum(3, crossings + 2))
+    for lag in np.unique(lags):
+        mask = lags == lag
+        rows = valid_idx[mask]
+        yf = ym[mask]
+        mid = yf[:, lag:-lag]
+        curv = 2.0 * mid - yf[:, :-2 * lag] - yf[:, 2 * lag:]
+        denom = np.einsum("ij,ij->i", mid, mid)
+        coeff = np.where(
+            denom > 0.0,
+            np.einsum("ij,ij->i", curv, mid) / np.where(denom > 0.0, denom, 1.0),
+            0.0,
+        )
+        ok_c = (coeff > 1e-14) & (coeff <= 4.0)
+        innov = curv - coeff[:, None] * mid
+        ok_var = np.var(innov, axis=1) <= _EXACT_INNOVATION_THRESHOLD * np.mean(yf * yf, axis=1)
+        safe_c = np.clip(coeff, 0.0, 4.0)
+        angle = (2.0 * np.arcsin(0.5 * np.sqrt(safe_c)) / lag) * (cols - 1)
+        out[rows] = ok_c & ok_var & (angle >= 0.45 * np.pi)
+    return out
+
+
+def _classify_candidate_rows(matrix: np.ndarray, quantum: float) -> np.ndarray:
+    """Vectorized necessary-condition filter for strict-subset half-windows."""
+    n_rows, cols = matrix.shape
+    peak = np.max(np.abs(matrix), axis=1)
+    valid = peak > 1e-15
+    out = np.zeros(n_rows, dtype=bool)
+    if not np.any(valid):
+        return out
+    valid_idx = np.flatnonzero(valid)
+    yp = peak[valid_idx]
+    ym = matrix[valid_idx] / yp[:, None]
+    crossings = np.count_nonzero(np.diff(np.signbit(ym), axis=1), axis=1)
+    slow_sub = crossings <= 2
+    if np.any(slow_sub):
+        ys = ym[slow_sub]
+        q_basis = _poly_candidate_basis(cols)
+        diff = ys - (ys @ q_basis) @ q_basis.T
+        rms_r = np.sqrt(np.mean(diff * diff, axis=1))
+        rms_y = np.sqrt(np.mean(ys * ys, axis=1))
+        out[valid_idx[slow_sub]] = (
+            (rms_r <= _POLY_REL_THRESHOLD * rms_y)
+            | (rms_r <= 0.5 * (quantum / yp[slow_sub]))
+        )
+    fast_sub = ~slow_sub
+    if np.any(fast_sub):
+        fast_local = np.flatnonzero(fast_sub)
+        lags = np.maximum(1, (cols - 1) // np.maximum(3, crossings[fast_local] + 2))
+        for lag in np.unique(lags):
+            sel = fast_local[lags == lag]
+            rows = valid_idx[sel]
+            yf = ym[sel]
+            mid = yf[:, lag:-lag]
+            curv = 2.0 * mid - yf[:, :-2 * lag] - yf[:, 2 * lag:]
+            denom = np.einsum("ij,ij->i", mid, mid)
+            coeff = np.where(
+                denom > 0.0,
+                np.einsum("ij,ij->i", curv, mid) / np.where(denom > 0.0, denom, 1.0),
+                0.0,
+            )
+            innov = curv - coeff[:, None] * mid
+            out[rows] = (
+                (coeff > 1e-14)
+                & (coeff <= 4.0)
+                & (np.var(innov, axis=1) <= _INNOVATION_CANDIDATE_THRESHOLD * np.mean(yf * yf, axis=1))
+            )
+    return out
+
+
+def _classify_obs_windows(
+    band: _EndpointBand,
+    starts: np.ndarray,
+    span: int,
+    max_count: int | None,
+    classifier: Any,
+    cancelled: Any,
+) -> np.ndarray | None:
+    """Group *starts* by exact observation count and classify in bounded chunks."""
+    step, rad = band.step, band.radius
+    lo_d = (starts + rad + step - 1) // step
+    hi_d = np.maximum(lo_d, (starts + span - 1 - rad) // step + 1)
+    counts = hi_d - lo_d
+    if int(counts.min()) < 8:
+        return None
+    out = np.zeros(len(starts), dtype=bool)
+    for count_val in np.unique(counts):
+        count = int(count_val)
+        dec_stride = max(1, count // max_count) if max_count else 1
+        cols = (count + dec_stride - 1) // dec_stride
+        col_offsets = np.arange(cols, dtype=np.int64) * dec_stride
+        group = np.flatnonzero(counts == count)
+        for c0 in range(0, len(group), _SCAN_CHUNK_ROWS):
+            if cancelled is not None and cancelled():
+                raise CancelledError()
+            idx = group[c0:c0 + _SCAN_CHUNK_ROWS]
+            mat = band.samples[lo_d[idx, None] + col_offsets[None, :]]
+            out[idx] = classifier(mat)
+    return out
+
+
+def _vectorized_edge_candidates(
+    band: _EndpointBand, span: int, quantum: float, cancelled: Any
+) -> tuple[np.ndarray, int] | None:
+    """Pre-screen aligned strict-subset windows [k*g, k*g + h] contained in every [lo, lo + span]."""
+    if span < 4 * band.step:
+        return None
+    g = span // 4
+    h = span // 2
+    n_grid = (len(band.channel) - h) // g + 1
+    if n_grid <= 0:
+        return None
+    starts = np.arange(n_grid, dtype=np.int64) * g
+    mask = _classify_obs_windows(
+        band, starts, h, 192, lambda m: _classify_candidate_rows(m, quantum), cancelled
+    )
+    return None if mask is None else (mask, g)
+
+
+def _vectorized_full_grid_candidates(
+    band: _EndpointBand, span: int, g: int, cancelled: Any
+) -> tuple[np.ndarray, int] | None:
+    """Pre-screen exact aligned full windows [k*g, k*g + span] when lo aligns to g."""
+    n_grid = (len(band.channel) - span) // g + 1
+    if n_grid <= 0:
+        return None
+    starts = np.arange(n_grid, dtype=np.int64) * g
+    mask = _classify_obs_windows(band, starts, span, 192, _classify_exact_rows, cancelled)
+    return None if mask is None else (mask, g)
+
+
+def _screen_interior_span_n(
+    band: _EndpointBand,
+    starts: np.ndarray,
+    width: int,
+    local_biases: np.ndarray | None,
+    cancelled: Any,
+) -> tuple[np.ndarray | None, np.ndarray | None]:
+    """Pre-screen span=width edge lines and isolated-flatness in bounded chunks."""
+    if len(starts) == 0:
+        return None, None
+    step, rad = band.step, band.radius
+    lo_d = (starts + rad + step - 1) // step
+    hi_d = np.maximum(lo_d, (starts + width - 1 - rad) // step + 1)
+    counts = hi_d - lo_d
+    if int(counts.min()) < 6:
+        return None, None
+    edge_ok = np.zeros(len(starts), dtype=bool)
+    flat_ok: np.ndarray | None = (
+        np.zeros(len(starts), dtype=bool) if local_biases is not None else None
+    )
+    for count_val in np.unique(counts):
+        count = int(count_val)
+        dec_stride = max(1, count // 192)
+        cols = (count + dec_stride - 1) // dec_stride
+        col_offsets = np.arange(cols, dtype=np.int64) * dec_stride
+        if dec_stride != 1:
+            flat_ok = None
+        group = np.flatnonzero(counts == count)
+        for c0 in range(0, len(group), _SCAN_CHUNK_ROWS):
+            if cancelled is not None and cancelled():
+                raise CancelledError()
+            idx = group[c0:c0 + _SCAN_CHUNK_ROWS]
+            mat = band.samples[lo_d[idx, None] + col_offsets[None, :]]
+            if count >= 8:
+                edge_ok[idx] = _classify_exact_rows(mat)
+            if flat_ok is not None and local_biases is not None:
+                lb = local_biases[idx]
+                flat_ok[idx] = (
+                    np.max(np.abs(mat - lb[:, None]), axis=1) <= _BIAS_FLAT_TOLERANCE * np.abs(lb)
+                )
+    return edge_ok, flat_ok
+
+
+def _compute_interior_local_biases(
+    frames_view: np.ndarray, starts: np.ndarray, width: int, high: bool, cancelled: Any
+) -> np.ndarray:
+    """Batch-compute local DC/Nyquist bias for all interior full-width frames."""
+    weights = _bias_weights(width, high)
+    n_frames = len(starts)
+    biases = np.empty(n_frames, dtype=np.float64)
+    chunk_frames = _interior_chunk_size(4 * width)
+    for i0 in range(0, n_frames, chunk_frames):
+        if cancelled is not None and cancelled():
+            raise CancelledError()
+        i1 = min(n_frames, i0 + chunk_frames)
+        biases[i0:i1] = frames_view[i0:i1] @ weights
+    if high:
+        biases[(starts & 1) == 1] *= -1.0
+    return biases
+
+
+def _compute_bias_context_refs(
+    band: _EndpointBand, uniq_los: np.ndarray, span_2: int, cancelled: Any
+) -> np.ndarray:
+    """Compute exact _bias_level(context) for unique span=min(2*width, limit) starts."""
+    step, rad = band.step, band.radius
+    lo_d = (uniq_los + rad + step - 1) // step
+    hi_d = np.maximum(lo_d, (uniq_los + span_2 - 1 - rad) // step + 1)
+    counts = hi_d - lo_d
+    refs = np.zeros(len(uniq_los), dtype=np.float64)
+    for count_val in np.unique(counts):
+        count = int(count_val)
+        if count <= 0:
+            continue
+        weights = _bias_weights(count, False)
+        col_offsets = np.arange(count, dtype=np.int64)
+        group = np.flatnonzero(counts == count)
+        for c0 in range(0, len(group), _SCAN_CHUNK_ROWS):
+            if cancelled is not None and cancelled():
+                raise CancelledError()
+            idx = group[c0:c0 + _SCAN_CHUNK_ROWS]
+            mat = band.samples[lo_d[idx, None] + col_offsets[None, :]]
+            refs[idx] = mat @ weights
+    return refs
+
+
+def _compute_bias_active_mask(
+    band: _EndpointBand,
+    starts: np.ndarray,
+    local_biases: np.ndarray | None,
+    flat_mask: np.ndarray | None,
+    spec: _ScanCacheSpec,
+    limit: int,
+) -> np.ndarray | None:
+    """Vectorized exact first-iteration necessary gate for _stationary_bias."""
+    n_int = len(starts)
+    if local_biases is None or flat_mask is None or n_int == 0:
+        return None
+    nonzero = local_biases != 0.0
+    span_2 = min(2 * spec.width, limit)
+    if span_2 <= spec.width:
+        return nonzero & flat_mask
+    max_lo = max(0, len(band.channel) - span_2)
+    lo0 = np.clip(starts + (spec.width - span_2) // 2, 0, max_lo)
+    lo1 = np.clip(starts, 0, max_lo)
+    lo2 = np.clip(starts + spec.width - span_2, 0, max_lo)
+    uniq_los, inv = np.unique(np.concatenate((lo0, lo1, lo2)), return_inverse=True)
+    refs = _compute_bias_context_refs(band, uniq_los, span_2, spec.cancelled)
+    ref0 = refs[inv[:n_int]]
+    ref1 = refs[inv[n_int:2 * n_int]]
+    ref2 = refs[inv[2 * n_int:]]
+    agrees = (
+        (np.abs(local_biases - ref0) <= _BIAS_REF_TOLERANCE * np.abs(ref0))
+        | (np.abs(local_biases - ref1) <= _BIAS_REF_TOLERANCE * np.abs(ref1))
+        | (np.abs(local_biases - ref2) <= _BIAS_REF_TOLERANCE * np.abs(ref2))
+    )
+    return nonzero & (agrees | flat_mask)
+
+
+def _compute_edge_active_frames(
+    starts: np.ndarray,
+    n_ch: int,
+    width: int,
+    interior_span_n: np.ndarray | None,
+    exact_masks: dict[int, tuple[np.ndarray, int]],
+    subset_masks: dict[int, tuple[np.ndarray, int]],
+) -> np.ndarray:
+    """Return bool mask of interior frames that could possibly match any sinusoidal edge line."""
+    n_int = len(starts)
+    if n_int == 0:
+        return np.zeros(0, dtype=bool)
+    if interior_span_n is None:
+        return np.ones(n_int, dtype=bool)
+    active = interior_span_n.copy()
+    for span, (mask, g) in exact_masks.items():
+        max_lo = max(0, n_ch - span)
+        for lo_raw in (starts + (width - span) // 2, starts, starts + width - span):
+            lo = np.clip(lo_raw, 0, max_lo)
+            aligned = (lo % g) == 0
+            k = lo // g
+            in_bounds = aligned & (k < len(mask))
+            hit = np.ones(n_int, dtype=bool)
+            hit[in_bounds] = mask[k[in_bounds]]
+            active |= hit
+    for span, (mask, g) in subset_masks.items():
+        max_lo = max(0, n_ch - span)
+        for lo_raw in (starts + (width - span) // 2, starts, starts + width - span):
+            lo = np.clip(lo_raw, 0, max_lo)
+            k = (lo + g - 1) // g
+            in_bounds = k < len(mask)
+            hit = np.ones(n_int, dtype=bool)
+            hit[in_bounds] = mask[k[in_bounds]]
+            active |= hit
+    return active
+
+
+@dataclass(frozen=True, slots=True)
+class _EndpointScanCache:
+    """Pre-screened candidate masks and interior local biases for one _EndpointBand."""
+
+    width: int
+    exact_masks: dict[int, tuple[np.ndarray, int]]
+    subset_masks: dict[int, tuple[np.ndarray, int]]
+    interior_span_n: np.ndarray | None
+    edge_active: np.ndarray | None
+    bias_active: np.ndarray | None
+    active_frames: np.ndarray | None
+    measured: dict[tuple[int, int], _EdgeLine | None]
+
+    def may_have_any_edge_line(self, interior_idx: int) -> bool:
+        if self.edge_active is None or interior_idx < 0:
+            return True
+        return bool(self.edge_active[interior_idx])
+
+    def may_have_edge_line(self, span: int, lo: int, interior_idx: int) -> bool:
+        if span == self.width and interior_idx >= 0 and self.interior_span_n is not None:
+            return bool(self.interior_span_n[interior_idx])
+        exact = self.exact_masks.get(span)
+        if exact is not None:
+            mask, g = exact
+            if lo % g == 0:
+                k = lo // g
+                return True if k >= len(mask) else bool(mask[k])
+            return True
+        entry = self.subset_masks.get(span)
+        if entry is None:
+            return True
+        mask, g = entry
+        k = (lo + g - 1) // g
+        return True if k >= len(mask) else bool(mask[k])
+
+    def may_have_stationary_bias(self, interior_idx: int) -> bool:
+        if self.bias_active is None or interior_idx < 0:
+            return True
+        return bool(self.bias_active[interior_idx])
+
+    def measure_edge_line(self, band: _EndpointBand, lo: int, span: int, quantum: float) -> _EdgeLine | None:
+        key = (lo, span)
+        if key in self.measured:
+            return self.measured[key]
+        line = _measure_edge_line(band, lo, lo + span, quantum)
+        self.measured[key] = line
+        return line
+
+
+def _build_dyadic_span_masks(
+    band: _EndpointBand, spec: _ScanCacheSpec, limit: int
+) -> tuple[dict[int, tuple[np.ndarray, int]], dict[int, tuple[np.ndarray, int]], bool]:
+    """Pre-screen every dyadic span > spec.width visited by _endpoint_model."""
+    n_ch = len(band.channel)
+    exact_masks: dict[int, tuple[np.ndarray, int]] = {}
+    subset_masks: dict[int, tuple[np.ndarray, int]] = {}
+    has_unscreened = False
+    span = min(spec.width * 2, limit)
+    exact_g = max(1, spec.width // 2)
+    while span > spec.width:
+        if spec.cancelled is not None and spec.cancelled():
+            raise CancelledError()
+        if (span in (spec.width * 2, spec.width * 4) and spec.hop == exact_g) or span == n_ch:
+            entry = _vectorized_full_grid_candidates(band, span, exact_g, spec.cancelled)
+            if entry is not None:
+                exact_masks[span] = entry
+            else:
+                has_unscreened = True
+        else:
+            entry = _vectorized_edge_candidates(band, span, spec.quantum, spec.cancelled)
+            if entry is not None:
+                subset_masks[span] = entry
+            else:
+                has_unscreened = True
+        if span == limit:
+            break
+        span = min(span * 2, limit)
+    return exact_masks, subset_masks, has_unscreened
+
+
+def _build_endpoint_scan_cache(
+    band: _EndpointBand,
+    frames_view: np.ndarray | None,
+    starts: np.ndarray,
+    spec: _ScanCacheSpec,
+) -> _EndpointScanCache:
+    """Build all dyadic candidate masks and interior local biases for *band*."""
+    n_ch = len(band.channel)
+    limit = min(n_ch, max(spec.width * 4, int(spec.rate * 8)))
+    exact_masks, subset_masks, has_unscreened_span = _build_dyadic_span_masks(band, spec, limit)
+    local_biases = (
+        _compute_interior_local_biases(frames_view, starts, spec.width, band.high, spec.cancelled)
+        if frames_view is not None and len(starts) > 0
+        else None
+    )
+    interior_n, flat_mask = _screen_interior_span_n(
+        band, starts, spec.width, local_biases, spec.cancelled
+    )
+    if interior_n is None:
+        has_unscreened_span = True
+    bias_active = (
+        _compute_bias_active_mask(band, starts, local_biases, flat_mask, spec, limit)
+        if len(starts) > 0
+        else None
+    )
+    edge_active = (
+        _compute_edge_active_frames(starts, n_ch, spec.width, interior_n, exact_masks, subset_masks)
+        if len(starts) > 0 and not has_unscreened_span
+        else None
+    )
+    active_frames = (
+        (edge_active | bias_active) if (edge_active is not None and bias_active is not None) else None
+    )
+    return _EndpointScanCache(
+        width=spec.width,
+        exact_masks=exact_masks,
+        subset_masks=subset_masks,
+        interior_span_n=interior_n,
+        edge_active=edge_active,
+        bias_active=bias_active,
+        active_frames=active_frames,
+        measured={},
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _ScanCacheSpec:
+    width: int
+    hop: int
+    rate: float
+    quantum: float
+    cancelled: Any
+
+
+def _endpoint_model(
+    band,
+    start,
+    stop,
+    rate,
+    quantum,
+    previous,
+    *,
+    scan_cache: _EndpointScanCache | None = None,
+    interior_idx: int = -1,
+):
     frame = band.channel[start:stop]
     n = len(frame)
     if previous is not None and previous.start <= start and stop <= previous.end:
@@ -343,17 +825,30 @@ def _endpoint_model(band, start, stop, rate, quantum, previous):
     # Only positive/negative lobes overlapping at a real-spectrum endpoint
     # need a quadrature estimate. Resolved frequencies use the ordinary STFT.
     span = n
-    limit = min(len(band.channel), max(n * 4, rate * 8))
-    if np.mean(np.diff(x) ** 2) > np.mean(x ** 2) * (8 * np.pi / len(x)) ** 2 + .01:
+    limit = min(len(band.channel), max(n * 4, int(rate * 8)))
+    if (
+        (scan_cache is not None and not scan_cache.may_have_any_edge_line(interior_idx))
+        or np.mean(np.diff(x) ** 2) > np.mean(x ** 2) * (8 * np.pi / len(x)) ** 2 + .01
+    ):
+        if scan_cache is not None and not scan_cache.may_have_stationary_bias(interior_idx):
+            return None, None
         return _stationary_bias(band, start, stop, limit)
     while True:
         for lo in _context_starts(start, stop, span, len(band.channel)):
-            line = _measure_edge_line(band, lo, lo + span, quantum)
+            if scan_cache is not None and not scan_cache.may_have_edge_line(span, lo, interior_idx):
+                continue
+            line = (
+                scan_cache.measure_edge_line(band, lo, span, quantum)
+                if scan_cache is not None
+                else _measure_edge_line(band, lo, lo + span, quantum)
+            )
             if line is not None:
                 components = line.local_components(frame, start)
                 if components is not None:
                     return components, line
         if span == limit:
+            if scan_cache is not None and not scan_cache.may_have_stationary_bias(interior_idx):
+                return None, None
             return _stationary_bias(band, start, stop, limit)
         span = min(span * 2, limit)
 
@@ -402,7 +897,24 @@ def _window_amplitudes(channel: np.ndarray, spec: _WindowAmplitudeSpec):
     return amplitudes, edge_levels
 
 
-def _build_spectrogram_grid(frames, rate, width, hop, frequencies, max_columns):
+@dataclass(frozen=True, slots=True)
+class _SpecGrid:
+    centers: np.ndarray
+    ncols: int
+    column: np.ndarray
+    times: np.ndarray
+    n_fft: int
+    first: int
+    last: int
+    lower_count: int
+    cutoffs: list[np.ndarray]
+    cutoff_matrix: np.ndarray | None
+    edges: np.ndarray
+    empty_rows: np.ndarray
+    nearest_empty: np.ndarray
+
+
+def _build_spectrogram_grid(frames, rate, width, hop, frequencies, max_columns) -> _SpecGrid:
     centers = np.arange(0, frames, hop)
     if centers[-1] != frames - 1:
         centers = np.append(centers, frames - 1)
@@ -427,6 +939,7 @@ def _build_spectrogram_grid(frames, rate, width, hop, frequencies, max_columns):
         extra_bins[:lower_count], np.arange(first, last + 1), extra_bins[lower_count:]
     ))
     cutoffs = [np.exp(-2j * np.pi * pos * np.arange(width) / n_fft) for pos in extra_bins]
+    cutoff_matrix = np.column_stack(cutoffs) if cutoffs else None
     row_bins = frequencies * n_fft / rate
     midpoints = (row_bins[:-1] + row_bins[1:]) / 2
     edges = np.r_[0, np.searchsorted(sample_bins, midpoints), len(sample_bins)]
@@ -437,9 +950,9 @@ def _build_spectrogram_grid(frames, rate, width, hop, frequencies, max_columns):
         right - 1,
         right,
     )
-    return (
+    return _SpecGrid(
         centers, ncols, column, times, n_fft, first, last,
-        lower_count, cutoffs, edges, empty_rows, nearest_empty,
+        lower_count, cutoffs, cutoff_matrix, edges, empty_rows, nearest_empty,
     )
 
 
@@ -449,6 +962,21 @@ def _build_endpoint_bands(channels, rate, width, frequencies, cancelled):
         orientations.append(False)
     if frequencies[-1] > rate / 2 - 4 * rate / width:
         orientations.append(True)
+    if not orientations:
+        return orientations, [[] for _ in channels]
+    tasks = [(ch_idx, high) for ch_idx in range(len(channels)) for high in orientations]
+    if len(tasks) >= 2 and len(channels[0]) >= _PARALLEL_BAND_MIN_SAMPLES:
+        def _make(task: tuple[int, bool]) -> _EndpointBand:
+            if cancelled is not None and cancelled():
+                raise CancelledError()
+            return _EndpointBand(channels[task[0]], width, task[1])
+
+        with ThreadPoolExecutor(max_workers=min(4, len(tasks))) as pool:
+            built = list(pool.map(_make, tasks))
+        if cancelled is not None and cancelled():
+            raise CancelledError()
+        stride = len(orientations)
+        return orientations, [built[i * stride:(i + 1) * stride] for i in range(len(channels))]
     bands = []
     for ch in channels:
         channel_bands = []
@@ -460,69 +988,260 @@ def _build_endpoint_bands(channels, rate, width, frequencies, cancelled):
     return orientations, bands
 
 
-def _peak_spectrogram(channels, rate, width, hop, window, frequencies, max_columns, cancelled, source_steps):
+def _interior_center_bounds(centers: np.ndarray, width: int, frames: int) -> tuple[int, int]:
+    """Return half-open slice [lo, hi) of *centers* that fit wholly inside [0, frames)."""
+    half = width // 2
+    starts = centers - half
+    valid = (starts >= 0) & (starts + width <= frames)
+    if not np.any(valid):
+        return 0, 0
+    idx = np.flatnonzero(valid)
+    return int(idx[0]), int(idx[-1]) + 1
+
+
+@dataclass(frozen=True, slots=True)
+class _ChannelRunCtx:
+    channel: np.ndarray
+    rate: float
+    width: int
+    hop: int
+    taper: np.ndarray
+    taper_sum: float
+    quantum: float
+    bands: list[_EndpointBand]
+    grid: _SpecGrid
+    cancelled: Any
+
+
+def _accumulate_boundary_frame(
+    ctx: _ChannelRunCtx,
+    frame_idx: int,
+    previous: list[Any],
+    peak_levels_t: np.ndarray,
+) -> None:
+    if ctx.cancelled is not None and ctx.cancelled():
+        raise CancelledError()
+    grid = ctx.grid
+    center = int(grid.centers[frame_idx])
+    start = center - ctx.width // 2
+    lo, hi = max(start, 0), min(start + ctx.width, len(ctx.channel))
+    frame = ctx.channel[lo:hi]
+    if not np.any(frame):
+        return
+    weights = ctx.taper[lo - start:hi - start]
+    spec, boundaries = _window_amplitudes(
+        ctx.channel,
+        _WindowAmplitudeSpec(lo, hi, ctx.rate, weights, grid.n_fft, grid.cutoffs, ctx.quantum, ctx.bands, previous),
+    )
+    amplitude = spec[grid.first:grid.last + 1]
+    if grid.cutoffs:
+        amplitude = np.concatenate((boundaries[:grid.lower_count], amplitude, boundaries[grid.lower_count:]))
+    cells = np.maximum.reduceat(amplitude, grid.edges[:-1])
+    cells[grid.empty_rows] = amplitude[grid.nearest_empty]
+    cells /= float(weights.sum())
+    dest = peak_levels_t[grid.column[frame_idx]]
+    np.maximum(dest, cells, out=dest)
+
+
+def _apply_chunk_endpoints(
+    ctx: _ChannelRunCtx,
+    active_mat: np.ndarray,
+    active_starts: np.ndarray,
+    active_int_idx: np.ndarray,
+    scan_caches: list[_EndpointScanCache],
+    previous: list[Any],
+) -> tuple[np.ndarray, list[tuple[int, np.ndarray]]]:
+    """Run _endpoint_model dynamically for screened rows and live prev coverage."""
+    residual_mat: np.ndarray | None = None
+    row_lines: list[tuple[int, np.ndarray]] = []
+    n_rows = len(active_starts)
+    for bi, band in enumerate(ctx.bands):
+        sc = scan_caches[bi]
+        af = sc.active_frames
+        prev = previous[bi]
+        active_rows = None if af is None else np.flatnonzero(af[active_int_idx])
+        pos = 0
+        n_act = 0 if active_rows is None else len(active_rows)
+        r_idx = 0
+        while r_idx < n_rows:
+            st = int(active_starts[r_idx])
+            if active_rows is not None and (prev is None or st + ctx.width > prev.end):
+                while pos < n_act and int(active_rows[pos]) < r_idx:
+                    pos += 1
+                if pos >= n_act:
+                    break
+                r_idx = int(active_rows[pos])
+                pos += 1
+                st = int(active_starts[r_idx])
+            carrier, prev = _endpoint_model(
+                band, st, st + ctx.width, ctx.rate, ctx.quantum, prev,
+                scan_cache=sc, interior_idx=int(active_int_idx[r_idx]),
+            )
+            if carrier is not None:
+                if residual_mat is None:
+                    residual_mat = active_mat.copy()
+                residual_mat[r_idx] -= carrier.real
+                row_lines.append((r_idx, carrier))
+            r_idx += 1
+        previous[bi] = prev
+    return (active_mat if residual_mat is None else residual_mat), row_lines
+
+
+def _process_interior_chunk(
+    ctx: _ChannelRunCtx,
+    frames_mat: np.ndarray,
+    starts: np.ndarray,
+    cols: np.ndarray,
+    int_offset: int,
+    scan_caches: list[_EndpointScanCache],
+    previous: list[Any],
+    peak_levels_t: np.ndarray,
+) -> None:
+    from scipy import fft
+
+    nonzero = np.flatnonzero(np.any(frames_mat, axis=1))
+    if len(nonzero) == 0:
+        return
+    active_mat = frames_mat[nonzero]
+    active_starts = starts[nonzero]
+    active_cols = cols[nonzero]
+    if ctx.bands:
+        source_mat, row_lines = _apply_chunk_endpoints(
+            ctx, active_mat, active_starts, int_offset + nonzero, scan_caches, previous,
+        )
+    else:
+        source_mat, row_lines = active_mat, []
+    weighted = source_mat * ctx.taper
+    grid = ctx.grid
+    spec = np.abs(fft.rfft(weighted, n=grid.n_fft, axis=1, workers=-1))
+    spec[:, 1:-1] *= 2.0
+    edge_levels = (
+        2.0 * np.abs(weighted @ grid.cutoff_matrix) if grid.cutoff_matrix is not None else None
+    )
+    for r_idx, line in row_lines:
+        w_line = line * ctx.taper
+        carrier_spec = np.abs(fft.fft(w_line, n=grid.n_fft)[:spec.shape[1]])
+        np.maximum(spec[r_idx], carrier_spec, out=spec[r_idx])
+        if edge_levels is not None and grid.cutoff_matrix is not None:
+            np.maximum(edge_levels[r_idx], np.abs(w_line @ grid.cutoff_matrix), out=edge_levels[r_idx])
+    amplitude = spec[:, grid.first:grid.last + 1]
+    if edge_levels is not None:
+        amplitude = np.concatenate(
+            (edge_levels[:, :grid.lower_count], amplitude, edge_levels[:, grid.lower_count:]),
+            axis=1,
+        )
+    cells = np.maximum.reduceat(amplitude, grid.edges[:-1], axis=1)
+    cells[:, grid.empty_rows] = amplitude[:, grid.nearest_empty]
+    cells /= ctx.taper_sum
+    np.maximum.at(peak_levels_t, active_cols, cells)
+
+
+def _process_channel(ctx: _ChannelRunCtx, peak_levels_t: np.ndarray) -> None:
+    grid = ctx.grid
+    previous: list[Any] = [None] * len(ctx.bands)
+    int_lo, int_hi = _interior_center_bounds(grid.centers, ctx.width, len(ctx.channel))
+    for i in range(int_lo):
+        _accumulate_boundary_frame(ctx, i, previous, peak_levels_t)
+    if int_hi > int_lo:
+        half = ctx.width // 2
+        int_starts = grid.centers[int_lo:int_hi] - half
+        swv = np.lib.stride_tricks.sliding_window_view(ctx.channel, ctx.width)
+        first_st = int(int_starts[0])
+        last_st = int(int_starts[-1])
+        frames_view = swv[first_st:last_st + 1:ctx.hop]
+        scan_spec = _ScanCacheSpec(ctx.width, ctx.hop, ctx.rate, ctx.quantum, ctx.cancelled)
+        scan_caches = [
+            _build_endpoint_scan_cache(band, frames_view, int_starts, scan_spec)
+            for band in ctx.bands
+        ]
+        n_int = int_hi - int_lo
+        chunk_frames = _interior_chunk_size(grid.n_fft)
+        for i0 in range(0, n_int, chunk_frames):
+            if ctx.cancelled is not None and ctx.cancelled():
+                raise CancelledError()
+            i1 = min(n_int, i0 + chunk_frames)
+            _process_interior_chunk(
+                ctx,
+                frames_view[i0:i1],
+                int_starts[i0:i1],
+                grid.column[int_lo + i0:int_lo + i1],
+                i0,
+                scan_caches,
+                previous,
+                peak_levels_t,
+            )
+    for i in range(int_hi, len(grid.centers)):
+        _accumulate_boundary_frame(ctx, i, previous, peak_levels_t)
+
+
+@dataclass(frozen=True, slots=True)
+class _PeakSpec:
+    rate: float
+    width: int
+    hop: int
+    window: str
+    frequencies: np.ndarray
+    max_columns: int
+    cancelled: Any
+    source_steps: Any
+
+
+def _peak_spectrogram(channels: Any, spec: _PeakSpec):
     """Measure each window, holding channel, frequency-cell and time-column maxima."""
     frames = len(channels[0])
     if not frames:
-        return np.empty(0), frequencies, np.empty((len(frequencies), 0))
-    for channel in channels:
+        return np.empty(0), spec.frequencies, np.empty((len(spec.frequencies), 0))
+    ch_arrays = [np.ascontiguousarray(channel, dtype=np.float64) for channel in channels]
+    for channel in ch_arrays:
         validate_analysis_level(max(-float(channel.min()), float(channel.max())), frames)
 
-    (
-        centers, ncols, column, times, n_fft, first, last,
-        lower_count, cutoffs, edges, empty_rows, nearest_empty,
-    ) = _build_spectrogram_grid(frames, rate, width, hop, frequencies, max_columns)
+    grid = _build_spectrogram_grid(
+        frames, spec.rate, spec.width, spec.hop, spec.frequencies, spec.max_columns,
+    )
     from scipy import signal
 
-    levels = np.full((len(frequencies), ncols), -200.0, dtype=np.float32)
-    taper = signal.get_window(window, width)
-
-    quanta = [_pcm_step(channel) for channel in channels] if source_steps is None else source_steps
-    if len(quanta) != len(channels) or not all(np.isfinite(q) and q >= 0 for q in quanta):
+    taper = np.asarray(signal.get_window(spec.window, spec.width), dtype=np.float64)
+    taper_sum = float(taper.sum())
+    quanta = [_pcm_step(channel) for channel in ch_arrays] if spec.source_steps is None else spec.source_steps
+    if len(quanta) != len(ch_arrays) or not all(np.isfinite(q) and q >= 0 for q in quanta):
         raise ValueError("Expected one finite, nonnegative sample step per channel")
 
-    orientations, bands = _build_endpoint_bands(channels, rate, width, frequencies, cancelled)
-    previous = [[None] * len(orientations) for _ in channels]
-    for i, center in enumerate(centers):
-        if cancelled is not None and cancelled():
-            raise CancelledError()
-        start = center - width // 2
-        lo, hi = max(start, 0), min(start + width, frames)
-        weights = taper[lo - start:hi - start]
-        for ch, channel in enumerate(channels):
-            frame = np.asarray(channel[lo:hi], dtype=np.float64)
-            if not frame.any():
-                continue
-            spectrum, boundaries = _window_amplitudes(
-                channel,
-                _WindowAmplitudeSpec(lo, hi, rate, weights, n_fft, cutoffs, quanta[ch], bands[ch], previous[ch]),
-            )
-            amplitude = spectrum[first:last + 1]
-            if cutoffs:
-                amplitude = np.concatenate(
-                    (boundaries[:lower_count], amplitude, boundaries[lower_count:])
-                )
-            cells = np.maximum.reduceat(amplitude, edges[:-1])
-            cells[empty_rows] = amplitude[nearest_empty]
-            db = 20 * np.log10(np.maximum(cells / weights.sum(), 1e-10))
-            dest = levels[:, column[i]]
-            np.maximum(dest, db, out=dest)
-    return times, frequencies, levels
+    _, bands = _build_endpoint_bands(ch_arrays, spec.rate, spec.width, spec.frequencies, spec.cancelled)
+    peak_levels_t = np.zeros((grid.ncols, len(spec.frequencies)), dtype=np.float64)
+    for ch, channel in enumerate(ch_arrays):
+        ctx = _ChannelRunCtx(
+            channel, spec.rate, spec.width, spec.hop, taper, taper_sum,
+            quanta[ch], bands[ch], grid, spec.cancelled,
+        )
+        _process_channel(ctx, peak_levels_t)
+    np.maximum(peak_levels_t, 1e-10, out=peak_levels_t)
+    np.log10(peak_levels_t, out=peak_levels_t)
+    peak_levels_t *= 20.0
+    levels = peak_levels_t.T.astype(np.float32)
+    return grid.times, spec.frequencies, levels
 
 
 def full_spectrogram(channels, rate, *, width, window, frequency_max, rows,
-                     hop=None, cancelled=None, source_steps=None):
-    """Full overview on the mel axis, in the same peak dBFS as focused inspection."""
+                     hop=None, cancelled=None, source_steps=None,
+                     freq_scale: str = FREQ_SCALE_MEL):
+    """Full overview on the log or mel axis, in the same peak dBFS as focused inspection."""
     if rate <= 0 or width < 4 or rows < 2 or (hop is not None and hop < 1):
         raise ValueError("Invalid full spectrogram dimensions")
-    frequencies = mel_to_hz(np.linspace(hz_to_mel(20.), hz_to_mel(frequency_max), rows))
+    if freq_scale not in VALID_FREQ_SCALES:
+        raise ValueError(f"Unsupported frequency scale: {freq_scale!r}")
+    if freq_scale == FREQ_SCALE_LOG:
+        frequencies = log_to_hz(np.linspace(hz_to_log(20.), hz_to_log(frequency_max), rows))
+    else:
+        frequencies = mel_to_hz(np.linspace(hz_to_mel(20.), hz_to_mel(frequency_max), rows))
     frequencies[0], frequencies[-1] = 20., frequency_max
     # Include both edges and overlap the windows even at the coarsest request.
     # Hold their peaks in the original overview's time-column budget.
     requested_hop = width if hop is None else hop
     max_columns = 1 + (len(channels[0]) + requested_hop - 1) // requested_hop
-    return _peak_spectrogram(channels, rate, width, min(requested_hop, width // 2),
-                             window, frequencies, max_columns, cancelled, source_steps)
+    return _peak_spectrogram(
+        channels,
+        _PeakSpec(rate, width, min(requested_hop, width // 2), window, frequencies, max_columns, cancelled, source_steps),
+    )
 
 
 def inspection_spectrogram(audio: np.ndarray, sample_rate: int, band: str, *,
@@ -544,5 +1263,7 @@ def inspection_spectrogram(audio: np.ndarray, sample_rate: int, band: str, *,
     lower, upper = (0., min(100., sample_rate / 2)) if band == "low" else (20000., sample_rate / 2)
     freq = np.r_[lower, bins[(bins > lower) & (bins < upper)], upper]
     channels = [data] if data.ndim == 1 else data.T
-    return _peak_spectrogram(channels, sample_rate, width, width // 2,
-                             "hann", freq, max_columns, cancelled, source_steps)
+    return _peak_spectrogram(
+        channels,
+        _PeakSpec(sample_rate, width, width // 2, "hann", freq, max_columns, cancelled, source_steps),
+    )

@@ -8,6 +8,7 @@ from ..detector import TrackDetector, detector_badge_cell_html
 from ..models import DetectorResult, IssueLocation, Severity, TrackContext
 from ..audio import is_silent, windowed_stereo_correlation
 from ..paths import DEFAULT_STEREO_WINDOW_MS
+from ..mix_bands import overlapping_mix_bands
 from .stereo_spectral import (
     SpectralStereoOptions,
     SpectralStereoRegion,
@@ -211,6 +212,48 @@ def _reconcile_regions(
                 "is_low_end": False, "has_upper": False,
             })
     return combined
+
+
+def _format_loss_badge(loss_db: float) -> str | None:
+    if not isinstance(loss_db, (int, float)) or math.isnan(loss_db) or loss_db <= 0.05:
+        return None
+    if math.isinf(loss_db) or loss_db >= 99.5:
+        return "\u2212\u221e dB"
+    if loss_db >= 10.0:
+        return f"\u2212{loss_db:.0f} dB"
+    return f"\u2212{loss_db:.1f} dB"
+
+
+def _region_intensity(loss_db: float, min_corr: float | None) -> float:
+    if math.isinf(loss_db) or loss_db >= 24.0:
+        loss_norm = 1.0
+    elif math.isnan(loss_db) or loss_db <= 2.0:
+        loss_norm = 0.0
+    else:
+        loss_norm = min(1.0, (loss_db - 2.0) / 20.0)
+    corr_norm = min(1.0, max(0.0, -float(min_corr))) if (min_corr is not None and not math.isnan(min_corr)) else 0.0
+    return max(loss_norm, corr_norm)
+
+
+def _format_region_tooltip(reg: dict, samplerate: int) -> tuple[str, str]:
+    f_lo, f_hi = reg.get("freq_min_hz"), reg.get("freq_max_hz")
+    is_low_only = bool(reg.get("is_low_end") and not reg.get("has_upper"))
+    title = "Phase Cancellation \u00b7 Low End" if is_low_only else "Stereo Compatibility"
+    lines: list[str] = []
+    if f_lo is not None and f_hi is not None:
+        freq_str = format_freq_range(float(f_lo), float(f_hi))
+        bands = overlapping_mix_bands(float(f_lo), float(f_hi))
+        band_str = ", ".join(b.name for b in bands)
+        lines.append(f"Range: {freq_str} ({band_str})" if band_str else f"Range: {freq_str}")
+    t_start = reg["sample_start"] / samplerate
+    t_end = reg["sample_end"] / samplerate
+    lines.append(f"Time: {_fmt_time(t_start)}\u2013{_fmt_time(t_end)}")
+    metrics = [f"Min corr {_format_correlation(reg['min_corr']).removeprefix('corr ')}"]
+    loss = reg["max_mono_loss_db"]
+    if isinstance(loss, (int, float)) and not math.isnan(loss) and loss > 0.01:
+        metrics.insert(0, f"Mono loss {format_mono_loss(loss)}")
+    lines.append(" \u00b7 ".join(metrics))
+    return title, "\n".join(lines)
 
 
 def _format_region_description(reg: dict, samplerate: int) -> str:
@@ -511,6 +554,7 @@ class StereoCompatDetector(TrackDetector):
         detail_lines: list[str],
     ) -> None:
         for reg in regions:
+            tip_title, tip_detail = _format_region_tooltip(reg, samplerate)
             issues.append(IssueLocation(
                 sample_start=reg["sample_start"],
                 sample_end=reg["sample_end"],
@@ -520,6 +564,10 @@ class StereoCompatDetector(TrackDetector):
                 description=_format_region_description(reg, samplerate),
                 freq_min_hz=reg.get("freq_min_hz"),
                 freq_max_hz=reg.get("freq_max_hz"),
+                badge_text=_format_loss_badge(reg["max_mono_loss_db"]),
+                intensity=_region_intensity(reg["max_mono_loss_db"], reg.get("min_corr")),
+                tooltip_title=tip_title,
+                tooltip_detail=tip_detail,
             ))
         if not regions:
             return

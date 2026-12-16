@@ -78,7 +78,7 @@ def test_actions_offer_visualize_only_for_waveform_locations(pane, compact):
     assert rows["tail"]["visualize_labels"] == ("tail-region",)
     assert rows["format"]["visualize_labels"] == ()
     html = report.render_prepared_track_report(prepared, compact=compact)
-    assert "Actions" in html
+    assert "report-details:" not in html
     assert "report-visualize:tail" in html and "report-help:tail" in html
     assert "report-visualize:format" not in html
     assert "report-help:format" in html
@@ -104,6 +104,7 @@ def test_visualize_keyboard_dispatch_preserves_help_details_and_cached_content(q
     session, current = session_with_issues()
     pane.report.present_track(current, session)
     pane.report.activate_report_link(QUrl("report-help:tail"))
+    before_text = pane.report.toPlainText()
     requests = []
     pane.report.visualizeRequested.connect(requests.append)
     pane.report.focus_report_link("report-visualize", "tail")
@@ -112,7 +113,8 @@ def test_visualize_keyboard_dispatch_preserves_help_details_and_cached_content(q
     qapp.processEvents()
     assert requests == ["tail", "tail"]
     assert pane.active_detector_id == "tail"
-    assert "Full tail details" not in pane.report.toPlainText()
+    assert pane.report.toPlainText() == before_text
+    assert "Full subsonic details" not in pane.report.toPlainText()
     assert reads == ["missing.wav"]
     assert all(detector.render_calls == 1 and detector.help_calls == 1
                for detector in session.detectors)

@@ -320,6 +320,9 @@ class StripSilencePreviewController(QObject):
         p.wf_panel.cmap_group.triggered.connect(lambda a: p.wf_panel.waveform.set_colormap(a.data()))
         p.wf_panel.floor_group.triggered.connect(lambda a: p.wf_panel.waveform.set_spec_db_floor(float(a.data())))
         p.wf_panel.ceil_group.triggered.connect(lambda a: p.wf_panel.waveform.set_spec_db_ceil(float(a.data())))
+        p.wf_panel.spec_freq_scale_changed.connect(self._on_spec_freq_scale_changed)
+        p.wf_panel.mono_fold_changed.connect(self._on_mono_fold_changed)
+        p.wf_panel.mix_bands_changed.connect(self._on_mix_bands_changed)
         if self._playback is not None:
             self._playback.cursor_updated.connect(self._on_cursor_updated)
             self._playback.playback_finished.connect(self._on_playback_finished)
@@ -345,6 +348,7 @@ class StripSilencePreviewController(QObject):
         self._auto_expanded_this_session = False
         self._user_manually_collapsed = False
         self._set_wf_expanded_programmatic(False)
+        self._page.wf_panel.reset_mix_bands()
         self._page.wf_panel.waveform.clear_strip_silence_overlay()
         self._page.wf_panel.waveform.set_audio(None, 44100)
         self._page.wf_panel.play_btn.setEnabled(False)
@@ -802,10 +806,13 @@ class StripSilencePreviewController(QObject):
 
     @Slot()
     def _on_table_selection_changed(self) -> None:
+        prev_active = self._active_entry_id
+        prev_selected = list(self._selected_ids)
         rows = self._selected_entry_ids()
         self._selected_ids = list(rows)
         if not rows:
             self._active_entry_id = None
+            self._page.wf_panel.reset_mix_bands()
             self.stop_preview(return_to_start=False)
             self._cancel_active_audio_workers()
             self._audio_request_id += 1
@@ -822,6 +829,8 @@ class StripSilencePreviewController(QObject):
             self._active_entry_id = cur_eid
         else:
             self._active_entry_id = rows[0]
+        if self._active_entry_id != prev_active or rows != prev_selected:
+            self._page.wf_panel.reset_mix_bands()
         if len(rows) < 2 and self._multi_bundle is not None:
             self._clear_multi_state()
         self._sync_active_entry_ui()
@@ -1277,6 +1286,7 @@ class StripSilencePreviewController(QObject):
         wf = self._page.wf_panel.waveform
         worker = WaveformLoadWorker(
             audio, sr, 0, spec_n_fft=wf.spec_n_fft, spec_window=wf.spec_window,
+            spec_freq_scale=wf.spec_freq_scale,
             compute_spectrogram=True, parent=self,
         )
         self._wf_worker = worker
@@ -1546,7 +1556,9 @@ class StripSilencePreviewController(QObject):
         wf = self._page.wf_panel.waveform
         worker = WaveformLoadWorker(
             bundle.display_channels, bundle.samplerate, 0,
-            spec_n_fft=wf.spec_n_fft, spec_window=wf.spec_window, compute_spectrogram=True, parent=self,
+            spec_n_fft=wf.spec_n_fft, spec_window=wf.spec_window,
+            spec_freq_scale=wf.spec_freq_scale,
+            compute_spectrogram=True, parent=self,
         )
         self._wf_worker = worker
         worker.completed.connect(lambda res, r=request_id, pv=preserve_view: self._on_multi_spec_loaded(res, r, pv))
@@ -1569,6 +1581,25 @@ class StripSilencePreviewController(QObject):
         self._update_time_label(wf._cursor_sample if preserve_view else 0)
         self._recompute_active_overlay()
 
+    @Slot(str)
+    def _on_spec_freq_scale_changed(self, scale: str) -> None:
+        wf = self._page.wf_panel.waveform
+        wf.set_spec_freq_scale(scale, recompute=(wf._display_mode == "spectrogram"))
+
+    @Slot(bool)
+    def _on_mono_fold_changed(self, enabled: bool) -> None:
+        if self._playing and self._playback is not None:
+            setter = getattr(self._playback, "set_mono_fold", None)
+            if callable(setter):
+                setter(enabled)
+
+    @Slot(object)
+    def _on_mix_bands_changed(self, state: Any) -> None:
+        if self._playing and self._playback is not None:
+            setter = getattr(self._playback, "set_mix_bands", None)
+            if callable(setter):
+                setter(state)
+
     # ── Playback & 3-way stripped-gap handling ───────────────────────────
 
     def _has_playable_audio(self) -> bool:
@@ -1577,7 +1608,7 @@ class StripSilencePreviewController(QObject):
     def _resolve_playback_stream(
         self, gap_mode: str,
     ) -> tuple[np.ndarray, int, str, int | None] | None:
-        mode, channel = self._page.wf_panel.play_mode
+        mode, channel = self._page.wf_panel.play_route
         if self._multi_bundle is not None:
             bundle = self._multi_bundle
             apply_mute = (
@@ -1586,13 +1617,16 @@ class StripSilencePreviewController(QObject):
                 and self._page.strip_toggle_btn.isChecked()
             )
             if (
-                mode in ("channel_as_is", "channel_mono")
+                mode == "channel_as_is"
                 and channel is not None
                 and 0 <= channel < len(bundle.display_channels)
             ):
                 solo_audio, solo_mode = build_solo_lane_audio(
                     bundle, channel, mode, self._multi_strip_results, apply_strip_mute=apply_mute,
                 )
+                side = bundle.lane_sides[channel] if channel < len(bundle.lane_sides) else None
+                if solo_mode == "as_is" and side in (0, 1):
+                    return solo_audio, bundle.samplerate, "channel_as_is", side
                 return solo_audio, bundle.samplerate, solo_mode, None
             pan_law = parse_monitor_pan_law_db(
                 self._state.config.get("app", {}).get("monitor_pan_law_db", DEFAULT_MONITOR_PAN_LAW)
@@ -1646,7 +1680,16 @@ class StripSilencePreviewController(QObject):
         if stream is None:
             return False
         audio, sr, mode, channel = stream
-        self._playback.play(audio, sr, sample, mode=mode, channel=channel)
+        panel = self._page.wf_panel
+        self._playback.play(
+            audio,
+            sr,
+            sample,
+            mode=mode,
+            channel=channel,
+            mono_fold=panel.mono_fold,
+            mix_bands=panel.mix_band_state,
+        )
         if not self._playback.is_playing:
             self._playing = False
             self._active_clip_end = None
@@ -1672,9 +1715,18 @@ class StripSilencePreviewController(QObject):
         if stream is None:
             return
         audio, sr, mode, channel = stream
+        panel = self._page.wf_panel
         self._playing = True
         self._active_clip_end = clip_end
-        self._playback.play(audio, sr, start, mode=mode, channel=channel)
+        self._playback.play(
+            audio,
+            sr,
+            start,
+            mode=mode,
+            channel=channel,
+            mono_fold=panel.mono_fold,
+            mix_bands=panel.mix_band_state,
+        )
         if self._playback.is_playing:
             self._page.wf_panel.play_btn.setEnabled(False)
             self._page.wf_panel.stop_btn.setEnabled(True)

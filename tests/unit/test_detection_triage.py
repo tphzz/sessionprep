@@ -414,7 +414,7 @@ def test_file_report_renders_inline_triage_buttons_notes_and_responsive_layouts(
     data = prepare_track_report(t1, session, show_clean=False)
 
     wide_html = render_prepared_track_report(data, compact=False, narrow=False)
-    assert "Triage" in wide_html
+    assert "report-details:" not in wide_html
     assert "2 of 2 triaged" in wide_html
     assert "ui-triage-daw-on.svg" in wide_html
     assert "ui-triage-fixed-auto.svg" in wide_html
@@ -422,9 +422,10 @@ def test_file_report_renders_inline_triage_buttons_notes_and_responsive_layouts(
     assert "De-clip in RX" in wide_html
     assert "report-triage-set:" in wide_html
     assert "report-triage-note:" in wide_html
+    assert "report-triage-note-edit:" in wide_html
 
     compact_html = render_prepared_track_report(data, compact=True, narrow=False)
-    assert "Triage &amp; Actions" in compact_html or "Triage & Actions" in compact_html
+    assert "report-details:" not in compact_html
     assert "ui-triage-daw-on.svg" in compact_html
     assert "De-clip in RX" in compact_html
 

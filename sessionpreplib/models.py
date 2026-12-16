@@ -162,6 +162,10 @@ class IssueLocation:
     description: str
     freq_min_hz: float | None = None
     freq_max_hz: float | None = None
+    badge_text: str | None = None
+    intensity: float | None = None
+    tooltip_title: str | None = None
+    tooltip_detail: str | None = None
 
 
 @dataclass

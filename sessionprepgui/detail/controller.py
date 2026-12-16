@@ -201,6 +201,7 @@ class TrackDetailController(QObject):
         self.pending_detector_visualization = None
         self.waveform_context_generation = None
         self.waveform_unavailable_generation = None
+        self._wf_panel.reset_mix_bands()
         self._wf_panel.waveform.set_audio(None, 44100)
         self._summary_view.clear()
         self._file_report.clear()
@@ -347,6 +348,7 @@ class TrackDetailController(QObject):
             self._detail_tabs.setCurrentIndex(_TAB_FILE)
             return
         self.stop()
+        self._wf_panel.reset_mix_bands()
         self.pending_detector_visualization = None
         self.waveform_context_generation = None
         self.waveform_unavailable_generation = None
@@ -528,6 +530,7 @@ class TrackDetailController(QObject):
             ws,
             spec_n_fft=wf.spec_n_fft,
             spec_window=wf.spec_window,
+            spec_freq_scale=wf.spec_freq_scale,
             compute_spectrogram=(wf._display_mode == "spectrogram"),
             parent=self,
         )
@@ -558,7 +561,7 @@ class TrackDetailController(QObject):
         if mode == "spectrogram" and track is not None:
             if track.audio_data is not None and track.audio_data.size > 0:
                 if (
-                    getattr(self._wf_panel.waveform._spec_renderer, "_spec_data", None) is None
+                    self._wf_panel.waveform._spec_renderer._spec_db is None
                     and self.wf_worker is None
                 ):
                     self.start_wf_worker(track)
@@ -922,6 +925,60 @@ class TrackDetailController(QObject):
     def on_spec_ceil_changed(self, action: QAction) -> None:
         self._wf_panel.waveform.set_spec_db_ceil(float(action.data()))
 
+    def _apply_phase2_freq_scale(self, scale: str) -> None:
+        wf = self._wf_panel.waveform
+        wf.set_spec_freq_scale(scale, recompute=False)
+        if wf._display_mode != "spectrogram":
+            return
+        if self.multi_wf.active:
+            self.multi_wf.recompute_spectrogram()
+            return
+        if self._repair_preview and self._repair_preview.track:
+            self._repair_preview.request()
+            return
+        if wf._channels:
+            wf._recompute_spectrogram(preserve_existing=True)
+
+    @Slot(str)
+    def on_spec_freq_scale_changed(self, scale: str) -> None:
+        wf = self._wf_panel.waveform
+        if scale == wf.spec_freq_scale:
+            return
+        self._apply_phase2_freq_scale(scale)
+
+    def sync_spec_freq_scale(self, scale: str, source_panel: Any, all_panels: tuple[Any, ...]) -> None:
+        """Persist full-range spectrogram frequency scale and sync across all phase panels."""
+        from ..settings import save_config
+
+        app_cfg = self._state.config.setdefault("app", {})
+        if app_cfg.get("spectrogram_freq_scale") != scale:
+            app_cfg["spectrogram_freq_scale"] = scale
+            save_config(self._state.config)
+        for panel in all_panels:
+            if panel is source_panel:
+                continue
+            if panel is self._wf_panel:
+                changed = scale != panel.waveform.spec_freq_scale
+                panel.set_spec_freq_scale(scale, emit=False, recompute_if_loaded=False)
+                if changed:
+                    self._apply_phase2_freq_scale(scale)
+            else:
+                panel.set_spec_freq_scale(scale, emit=False, recompute_if_loaded=True)
+
+    @Slot(bool)
+    def on_mono_fold_changed(self, enabled: bool) -> None:
+        if self.is_phase_active() and self._playback is not None:
+            setter = getattr(self._playback, "set_mono_fold", None)
+            if callable(setter):
+                setter(enabled)
+
+    @Slot(object)
+    def on_mix_bands_changed(self, state: Any) -> None:
+        if self.is_phase_active() and self._playback is not None:
+            setter = getattr(self._playback, "set_mix_bands", None)
+            if callable(setter):
+                setter(state)
+
     # ── Playback coordination ────────────────────────────────────────────
 
     def is_phase_active(self) -> bool:
@@ -976,9 +1033,17 @@ class TrackDetailController(QObject):
             return
         self.stop()
         start = self._wf_panel.waveform._cursor_sample
-        mode, channel = self._wf_panel.play_mode
+        mode, channel = self._wf_panel.play_route
         if audition is None or preview is None:
-            self._playback.play(track.audio_data, track.samplerate, start, mode=mode, channel=channel)
+            self._playback.play(
+                track.audio_data,
+                track.samplerate,
+                start,
+                mode=mode,
+                channel=channel,
+                mono_fold=self._wf_panel.mono_fold,
+                mix_bands=self._wf_panel.mix_band_state,
+            )
         else:
             preview.play(start, mode, channel)
         if self._playback.is_playing or (preview and preview.pending_play is not None):

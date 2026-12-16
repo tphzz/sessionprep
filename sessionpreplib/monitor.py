@@ -10,6 +10,8 @@ import os
 
 import numpy as np
 
+from .mix_bands import NEUTRAL_MIX_BANDS, MixBandFilterbank, MixBandState
+
 
 _DEVICE_MIN_NORMAL = float(np.finfo(np.float32).tiny)
 
@@ -344,17 +346,38 @@ def _routes(channels, mode, channel):
             for side in range(min(2, channels))]
 
 
+@dataclass(frozen=True, slots=True)
+class _ChunkFade:
+    elapsed: int
+    head: int
+    remaining: int
+    tail: int
+    stopping: bool
+
+
 class MonitorPlayback:
     """One stream's audio state. Only render() advances the playhead.
 
-    The UI sets selected and stopping. The device thread reads them at block
-    boundaries. All audio scratch is allocated before the device opens.
+    The UI sets selected, mono_fold, mix_bands and stopping. The device thread
+    reads them at block boundaries. All audio scratch is allocated before the
+    device opens.
     """
 
     _CHUNK = 256
 
-    def __init__(self, original, rate, start=0, mode="as_is", channel=None, *,
-                 audition=None, corrected=False):
+    def __init__(
+        self,
+        original,
+        rate,
+        start=0,
+        mode="as_is",
+        channel=None,
+        *,
+        audition=None,
+        corrected=False,
+        mono_fold: bool = False,
+        mix_bands: MixBandState = NEUTRAL_MIX_BANDS,
+    ):
         source = audition.original if audition is not None else original
         self.original = source.reshape(len(source), -1)
         self.corrected = (audition.corrected.reshape(self.original.shape)
@@ -363,34 +386,79 @@ class MonitorPlayback:
         self.start = start if 0 <= start < len(source) else 0
         self.position = self.start
         self.selected = self._target = corrected
+        self.mono_fold = self._mono_target = bool(mono_fold)
+        self.mix_bands: MixBandState = mix_bands
         self.stopping = False
         self._stop_offset = 0
         self._routes = _routes(self.original.shape[1], mode, channel)
         self.channels = len(self._routes)
+        self._solo_side: int | None = (
+            channel % 2
+            if (mode == "channel_as_is" and channel is not None and 0 <= channel < self.original.shape[1])
+            else None
+        )
+        src_ch = self.original.shape[1]
+        if self._solo_side is None and self.channels == 2 and src_ch > 2:
+            self._mono_w0 = ((src_ch + 1) // 2) / float(src_ch)
+            self._mono_w1 = (src_ch // 2) / float(src_ch)
+        else:
+            self._mono_w0 = 0.5
+            self._mono_w1 = 0.5
         self.monitor_pad = audition.monitor_pad if audition is not None else MonitorPad(source)
         self._curve = monitor_fade(rate)
         self._release = self._curve[::-1]
         self._blend = np.empty_like(self._curve)
         self._next_blend = np.empty_like(self._curve)
         self._blend_offset = len(self._curve)
-        self._lane, self._other, self._addend = np.empty((3, self._CHUNK))
+        self._mono_blend = np.empty_like(self._curve)
+        self._mono_next = np.empty_like(self._curve)
+        self._mono_offset = len(self._curve)
+        self._lane, self._other, self._addend, self._mono_mid = np.empty((4, self._CHUNK))
+        self._stereo = np.empty((self._CHUNK, self.channels), dtype=np.float64)
         self._invalid = np.empty(self._CHUNK, dtype=bool)
+        self._mix_bank = MixBandFilterbank(rate, self.channels, mix_bands, max_chunk=self._CHUNK)
+        self._prime_mix_bank_if_needed()
+
+    def _prime_mix_bank_if_needed(self) -> None:
+        warmup = self._mix_bank.warmup_samples
+        if self.start <= 0 or warmup <= 0 or self.mix_bands.is_neutral:
+            return
+        pre_start = max(0, self.start - warmup)
+        saved_pos = self.position
+        self.position = pre_start
+        src = self.corrected if self._target else self.original
+        pos = pre_start
+        while pos < self.start:
+            count = min(self._CHUNK, self.start - pos)
+            buf = self._stereo[:count]
+            for side, (indices, divisor) in enumerate(self._routes):
+                self._route(src, indices, divisor, buf[:, side])
+            self._apply_mono_fold(buf, count, False, None, self._mono_target)
+            self._mix_bank.prime_history(buf, warmup=True)
+            pos += count
+            self.position = pos
+        self.position = saved_pos
+
+    def _select_step(self, target: bool, current: bool, buf: np.ndarray, nxt: np.ndarray, offset: int):
+        length = len(self._curve)
+        remaining = length - offset
+        nxt[:remaining] = buf[offset:]
+        nxt[remaining:] = current
+        if target:
+            np.add(nxt, self._curve, out=nxt)
+        else:
+            np.subtract(nxt, self._curve, out=nxt)
+        return nxt, buf, 0, target
 
     def _select(self, target):
-        # Superpose each target step on the remaining response. This is a
-        # convolution of 0/1 selections with a positive unity-sum kernel:
-        # arbitrarily fast reversals retain the preceding slope and timing.
-        length = len(self._curve)
-        remaining = length - self._blend_offset
-        self._next_blend[:remaining] = self._blend[self._blend_offset:]
-        self._next_blend[remaining:] = self._target
-        if target:
-            np.add(self._next_blend, self._curve, out=self._next_blend)
-        else:
-            np.subtract(self._next_blend, self._curve, out=self._next_blend)
-        self._blend, self._next_blend = self._next_blend, self._blend
-        self._blend_offset = 0
-        self._target = target
+        self._blend, self._next_blend, self._blend_offset, self._target = self._select_step(
+            target, self._target, self._blend, self._next_blend, self._blend_offset,
+        )
+
+    def _select_mono(self, target: bool) -> None:
+        self._mono_blend, self._mono_next, self._mono_offset, self._mono_target = self._select_step(
+            target, self._mono_target, self._mono_blend, self._mono_next, self._mono_offset,
+        )
 
     def _route(self, source, indices, divisor, lane):
         if not indices:
@@ -405,11 +473,87 @@ class MonitorPlayback:
         if divisor > 1:
             lane /= divisor
 
+    def _route_chunk(self, stereo: np.ndarray, count: int, blending: bool, weights, target: bool) -> None:
+        for side, (indices, divisor) in enumerate(self._routes):
+            lane = stereo[:, side]
+            if blending:
+                other = self._other[:count]
+                self._route(self.original, indices, divisor, lane)
+                self._route(self.corrected, indices, divisor, other)
+                np.subtract(other, lane, out=other)
+                np.multiply(other, weights, out=other)
+                np.add(lane, other, out=lane)
+            else:
+                self._route(self.corrected if target else self.original, indices, divisor, lane)
+
+    def _apply_mono_fold(self, stereo: np.ndarray, count: int, blending: bool, weights, target: bool) -> None:
+        if self.channels != 2 or (not blending and not target):
+            return
+        if self._solo_side is not None:
+            active = stereo[:, self._solo_side]
+            other = stereo[:, 1 - self._solo_side]
+            if blending:
+                np.multiply(active, weights, out=other)
+            else:
+                np.copyto(other, active)
+            return
+        left, right = stereo[:, 0], stereo[:, 1]
+        mid = self._mono_mid[:count]
+        if self._mono_w0 == 0.5:
+            np.add(left, right, out=mid)
+            mid *= 0.5
+        else:
+            np.multiply(left, self._mono_w0, out=mid)
+            delta = self._lane[:count]
+            np.multiply(right, self._mono_w1, out=delta)
+            mid += delta
+        if blending:
+            delta = self._lane[:count]
+            np.subtract(mid, left, out=delta)
+            delta *= weights
+            left += delta
+            np.subtract(mid, right, out=delta)
+            delta *= weights
+            right += delta
+        else:
+            np.copyto(left, mid)
+            np.copyto(right, mid)
+
+    def _finalize_chunk(
+        self, stereo: np.ndarray, out: np.ndarray, written: int, count: int, fade: _ChunkFade,
+    ) -> None:
+        invalid = self._invalid[:count]
+        magnitude = self._addend[:count]
+        for side in range(self.channels):
+            lane = stereo[:, side]
+            if fade.head:
+                lane[:fade.head] *= self._curve[fade.elapsed:fade.elapsed + fade.head]
+            if fade.tail:
+                lane[-fade.tail:] *= self._curve[fade.remaining:fade.remaining + fade.tail][::-1]
+            if fade.stopping:
+                lane *= self._release[self._stop_offset:self._stop_offset + count]
+            np.isfinite(lane, out=invalid)
+            np.logical_not(invalid, out=invalid)
+            np.copyto(lane, 0., where=invalid)
+            np.maximum(lane, -1., out=lane)
+            np.minimum(lane, 1., out=lane)
+            np.absolute(lane, out=magnitude)
+            np.less(magnitude, _DEVICE_MIN_NORMAL, out=invalid)
+            np.copyto(lane, 0., where=invalid)
+            out[written:written + count, side] = lane
+
     def render(self, out):
         """Fill the entire device buffer, returning True after the last frame."""
         target = self.selected
         if target != self._target:
             self._select(target)
+        mono_target = self.mono_fold
+        if self.channels == 2 and mono_target != self._mono_target:
+            self._select_mono(mono_target)
+        target_bands = self.mix_bands
+        if target_bands != self._mix_bank.state:
+            self._mix_bank.set_state(target_bands)
+
         stopping = self.stopping
         length = len(self._curve)
         available = min(len(out), len(self.original) - self.position)
@@ -421,47 +565,28 @@ class MonitorPlayback:
             blending = self._blend_offset < length
             if blending:
                 count = min(count, length - self._blend_offset)
-                weights = self._blend[self._blend_offset:self._blend_offset + count]
+            mono_blending = self.channels == 2 and self._mono_offset < length
+            if mono_blending:
+                count = min(count, length - self._mono_offset)
+            weights = self._blend[self._blend_offset:self._blend_offset + count] if blending else None
+            mono_weights = self._mono_blend[self._mono_offset:self._mono_offset + count] if mono_blending else None
             elapsed = self.position - self.start
             head = min(count, max(0, length - elapsed))
             remaining = len(self.original) - (self.position + count)
             tail = min(count, max(0, length - remaining))
-            lane = self._lane[:count]
-            for side, (indices, divisor) in enumerate(self._routes):
-                if blending:
-                    other = self._other[:count]
-                    self._route(self.original, indices, divisor, lane)
-                    self._route(self.corrected, indices, divisor, other)
-                    np.subtract(other, lane, out=other)
-                    np.multiply(other, weights, out=other)
-                    np.add(lane, other, out=lane)
-                else:
-                    self._route(self.corrected if target else self.original, indices, divisor, lane)
-                if head:
-                    lane[:head] *= self._curve[elapsed:elapsed + head]
-                if tail:
-                    lane[-tail:] *= self._curve[remaining:remaining + tail][::-1]
-                if stopping:
-                    lane *= self._release[self._stop_offset:self._stop_offset + count]
-                # Guard the device even if a source is inadvertently mutated
-                # after preflight. Never narrow a non-finite sample to float32.
-                invalid = self._invalid[:count]
-                np.isfinite(lane, out=invalid)
-                np.logical_not(invalid, out=invalid)
-                np.copyto(lane, 0., where=invalid)
-                np.maximum(lane, -1., out=lane)
-                np.minimum(lane, 1., out=lane)
-                # Values below the float32 normal range are silent at the DAC.
-                # Flush in float64, before the device conversion can denormalize.
-                magnitude = self._addend[:count]
-                np.absolute(lane, out=magnitude)
-                np.less(magnitude, _DEVICE_MIN_NORMAL, out=invalid)
-                np.copyto(lane, 0., where=invalid)
-                out[written:written + count, side] = lane
+            stereo = self._stereo[:count]
+            self._route_chunk(stereo, count, blending, weights, target)
+            self._apply_mono_fold(stereo, count, mono_blending, mono_weights, mono_target)
+            self._mix_bank.process_in_place(stereo)
+            self._finalize_chunk(
+                stereo, out, written, count, _ChunkFade(elapsed, head, remaining, tail, stopping),
+            )
             written += count
             self.position += count
             if blending:
                 self._blend_offset += count
+            if mono_blending:
+                self._mono_offset += count
             if stopping:
                 self._stop_offset += count
         out[written:] = 0.

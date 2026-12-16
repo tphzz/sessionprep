@@ -6,7 +6,11 @@ from PySide6.QtCore import QLineF, QRect, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
 
 from ..theme import COLORS
-from .compute import _hz_to_mel
+from .compute import FREQ_SCALE_LOG, _hz_to_log, _hz_to_mel
+
+_PILL_MIN_WIDTH_PX = 44.0
+_PILL_MIN_HEIGHT_PX = 13.0
+_PILL_BG = QColor(14, 16, 20, 224)
 
 _SEVERITY_OVERLAY = {
     "problem": QColor(255, 68, 68, 55),
@@ -44,6 +48,7 @@ def issue_y_bounds(
     axis_max,
     linear,
     *,
+    freq_scale: str = "mel",
     vscroll_px: int = 0,
     lane_height: float | None = None,
 ):
@@ -60,7 +65,10 @@ def issue_y_bounds(
         def edge(hz, fallback):
             if hz is None:
                 return fallback
-            axis_value = hz if linear else _hz_to_mel(hz)
+            if linear:
+                axis_value = hz
+            else:
+                axis_value = float(_hz_to_log(hz)) if freq_scale == FREQ_SCALE_LOG else float(_hz_to_mel(hz))
             return max(0, min(h_int, int(height * (axis_max - axis_value) / (axis_max - axis_min))))
         return edge(issue.freq_max_hz, 0), edge(issue.freq_min_hz, h_int)
     return 0, h_int
@@ -81,19 +89,62 @@ def _draw_waveform_issue(
     painter.drawRect(rx, ry, rw, rh)
 
 
+def _spec_colors_for_issue(sev_val: str, intensity: float | None) -> tuple[QColor, QColor]:
+    base_fill = _SPEC_SEVERITY_FILL.get(sev_val, QColor(255, 255, 255, 20))
+    base_stroke = _SPEC_SEVERITY_STROKE.get(sev_val, QColor(245, 245, 245, 240))
+    if intensity is None:
+        return base_fill, base_stroke
+    t = max(0.0, min(1.0, float(intensity)))
+    fill = QColor(base_fill)
+    stroke = QColor(base_stroke)
+    if sev_val == "attention":
+        # Smooth warmth ramp: amber (#ffd240) -> warm coral (#ff6e30) at high intensity.
+        g = int(round(210 - t * 100))
+        b = int(round(64 - t * 16))
+        stroke = QColor(255, g, b, 248)
+        fill = QColor(255, g, b, int(round(24 + t * 30)))
+    else:
+        fill.setAlpha(int(round(22 + t * 28)))
+    return fill, stroke
+
+
+def _draw_inline_pill(painter: QPainter, vis_rect: QRectF, badge_text: str, stroke: QColor) -> None:
+    if vis_rect.width() < _PILL_MIN_WIDTH_PX or vis_rect.height() < _PILL_MIN_HEIGHT_PX:
+        return
+    pt_size = 7 if vis_rect.height() >= 17.0 else 6
+    font = QFont("Consolas", pt_size, QFont.Weight.Bold)
+    painter.setFont(font)
+    fm = painter.fontMetrics()
+    tw = fm.horizontalAdvance(badge_text)
+    pw = min(vis_rect.width() - 4.0, float(tw + 8))
+    ph = min(vis_rect.height() - 2.0, float(max(11, fm.height() + 2)))
+    if pw < 20.0 or ph < 10.0:
+        return
+    px = vis_rect.center().x() - pw / 2.0
+    py = vis_rect.center().y() - ph / 2.0
+    pill_rect = QRectF(px, py, pw, ph)
+    painter.setBrush(_PILL_BG)
+    painter.setPen(QPen(stroke, 1.0))
+    painter.drawRoundedRect(pill_rect, 2.5, 2.5)
+    painter.setPen(stroke)
+    painter.drawText(pill_rect, Qt.AlignmentFlag.AlignCenter, badge_text)
+
+
 def _draw_spectrogram_issue(
     painter: QPainter,
     box: QRect,
     plot_rect: QRect,
     sev_val: str,
+    *,
+    badge_text: str | None = None,
+    intensity: float | None = None,
 ) -> None:
     """Paint a high-contrast cased (dark-keyline + bright semantic stroke) region over a spectrogram."""
     x0, draw_w, h_int = plot_rect.x(), plot_rect.width(), max(1, plot_rect.height())
     rx, ry, rw, rh = box.x(), box.y(), box.width(), box.height()
     if draw_w <= 0 or rx + rw <= x0 or rx >= x0 + draw_w:
         return
-    fill = _SPEC_SEVERITY_FILL.get(sev_val, QColor(255, 255, 255, 20))
-    stroke = _SPEC_SEVERITY_STROKE.get(sev_val, QColor(245, 245, 245, 240))
+    fill, stroke = _spec_colors_for_issue(sev_val, intensity)
     top_f = 1.5 if ry <= 0 else (ry + 0.5)
     bot_f = (h_int - 1.5) if (ry + rh) >= h_int else (ry + rh - 0.5)
     if bot_f <= top_f:
@@ -123,6 +174,9 @@ def _draw_spectrogram_issue(
     painter.drawRect(rect_f)
     painter.setPen(stroke_pen)
     painter.drawRect(rect_f)
+    if badge_text:
+        vis_rect = rect_f.intersected(QRectF(plot_rect))
+        _draw_inline_pill(painter, vis_rect, badge_text, stroke)
 
 
 def draw_issue_overlays(
@@ -141,6 +195,7 @@ def draw_issue_overlays(
     mel_view_max: float,
     linear_frequency: bool = False,
     *,
+    freq_scale: str = "mel",
     vscroll_px: int = 0,
     lane_height: float | None = None,
 ):  # pylint: disable=too-many-positional-arguments
@@ -180,6 +235,7 @@ def draw_issue_overlays(
                 mel_view_min,
                 mel_view_max,
                 linear_frequency,
+                freq_scale=freq_scale,
                 vscroll_px=vscroll_px,
                 lane_height=lane_height,
             )
@@ -188,7 +244,14 @@ def draw_issue_overlays(
                 continue
 
             if is_spec:
-                _draw_spectrogram_issue(painter, QRect(rx, ry, rw, rh), plot_rect, sev_val)
+                _draw_spectrogram_issue(
+                    painter,
+                    QRect(rx, ry, rw, rh),
+                    plot_rect,
+                    sev_val,
+                    badge_text=getattr(issue, "badge_text", None),
+                    intensity=getattr(issue, "intensity", None),
+                )
             else:
                 _draw_waveform_issue(painter, rx, ry, rw, rh, sev_val)
     finally:

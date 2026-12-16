@@ -6,8 +6,18 @@ from functools import lru_cache
 from math import ceil
 from urllib.parse import quote, unquote
 
-from PySide6.QtCore import QEvent, QPoint, QRect, QRectF, Qt, QUrl, Signal
-from PySide6.QtGui import QImage, QPainter, QTextCharFormat, QTextCursor, QTextDocument, QTextFormat, QTextImageFormat
+from PySide6.QtCore import QEvent, QPoint, QRect, QRectF, QSize, Qt, QUrl, Signal
+from PySide6.QtGui import (
+    QFont,
+    QFontMetrics,
+    QImage,
+    QPainter,
+    QTextCharFormat,
+    QTextCursor,
+    QTextDocument,
+    QTextFormat,
+    QTextImageFormat,
+)
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import QApplication, QToolTip
 
@@ -25,6 +35,7 @@ from ..helpers import esc
 from ..theme import COLORS, REPORT_INSET
 from ..tracks.table_widgets import _HelpBrowser
 from .report import prepare_track_report, render_prepared_track_report, render_summary_html, select_report_source
+from .report_cards import compute_card_columns, min_wide_title_scope_width
 from .report_style import REPORT_CONTENT_SCALE, configure_report_browser, wrap_report_html
 from .report_triage import (
     decode_triage_set_target,
@@ -61,10 +72,11 @@ def _cached_triage_qimage(uri: str, dpr: float) -> QImage | None:
         return None
     return _render_cached_triage_qimage(uri, max(100, round(dpr * 100)))
 
-# File report layouts by viewport width: wide, compact below 850 px, narrow
-# (stacked findings) below 460 px. Narrow is left again only at 476 px, so a
-# scroll bar appearing or disappearing after the switch cannot flip it back.
-COMPACT_BELOW = 850
+# File report layouts by viewport width: wide (>= 860 standard / >= 980 paired),
+# compact below wide, narrow (stacked cards) below 460 px (exits at 476 px so a
+# scrollbar appearing/disappearing cannot oscillate the layout).
+COMPACT_BELOW = 860
+PAIRED_COMPACT_BELOW = 980
 SUMMARY_COMPACT_BELOW = 760
 NARROW_BELOW = 460
 NARROW_EXIT_AT = 476
@@ -412,12 +424,19 @@ class ReportBrowser(_HelpBrowser):
         _apply_point_size(self.document(), self._finding_font_ranges,
                           self.font().pointSizeF() / REPORT_CONTENT_SCALE)
 
+    def _finding_font_metrics(self) -> QFontMetrics:
+        font = QFont(self.font())
+        if font.pointSizeF() > 0:
+            font.setPointSizeF(font.pointSizeF() / REPORT_CONTENT_SCALE)
+        return QFontMetrics(font)
+
     def _render_track(self):
         if self._mode == "file" and self._prepared is not None:
             self._set_document(render_prepared_track_report(
                 self._prepared, expanded=self._states[self._track_key],
                 compact=self._layout == "compact", narrow=self._layout == "narrow",
-                active_help=self._active_help, action_size=self._repair_action_size))
+                active_help=self._active_help, action_size=self._repair_action_size,
+                font_metrics=self._finding_font_metrics()))
 
     def _make_repair_button(self, href, label):
         button = FormActionButton(label, self.viewport())
@@ -433,7 +452,12 @@ class ReportBrowser(_HelpBrowser):
     def _repair_action_size(self, scheme, key, label):
         href = scheme + ":" + quote(key, safe="")
         button = self._repair_buttons.get(href) or self._make_repair_button(href, label)
-        return button.sizeHint().expandedTo(button.minimumSize())
+        size = button.sizeHint().expandedTo(button.minimumSize())
+        if self._layout == "narrow":
+            cap = max(108, self.viewport().width() - 48)
+            if size.width() > cap:
+                size = QSize(cap, size.height())
+        return size
 
     def _sync_repair_buttons(self):
         for href in list(self._repair_buttons):
@@ -454,6 +478,10 @@ class ReportBrowser(_HelpBrowser):
             rect = self.document().documentLayout().frameBoundingRect(table).toAlignedRect()
             rect.translate(-self.horizontalScrollBar().value(), -self.verticalScrollBar().value())
             size = button.sizeHint().expandedTo(button.minimumSize())
+            if self._layout == "narrow":
+                cap = max(108, self.viewport().width() - 48)
+                if size.width() > cap:
+                    size = QSize(cap, size.height())
             x = rect.left() if self._layout == "narrow" else rect.right() - size.width() + 1
             button.setGeometry(x, rect.center().y() - size.height() // 2, size.width(), size.height())
             button.setVisible(self.viewport().rect().intersects(button.geometry()))
@@ -501,6 +529,7 @@ class ReportBrowser(_HelpBrowser):
     def _reading_cursor(self, key):
         return (self._anchor_cursor(href="report-help:" + quote(key, safe=""))
                 or self._anchor_cursor(href="report-visualize:" + quote(key, safe=""))
+                or self._anchor_cursor(name="finding-" + quote(key, safe=""))
                 or self._row_cursor(key))
 
     def capture_reading_anchor(self):
@@ -562,14 +591,28 @@ class ReportBrowser(_HelpBrowser):
         return cache[key]
 
     def _wanted_layout(self):
-        """Pick the widest layout whose header fits without horizontal scrolling."""
+        """Pick the widest layout whose header and card rails fit without horizontal scroll."""
         viewport = self.viewport().width()
         file_report = self._mode == "file" and self._prepared is not None
         narrow_below = NARROW_EXIT_AT if self._layout == "narrow" else NARROW_BELOW
+        rows = self._prepared["rows"] if file_report else []
+        fm = self._finding_font_metrics()
+        if file_report and rows:
+            compact_cols = compute_card_columns(rows, compact=True, action_size=self._repair_action_size, font_metrics=fm)
+            narrow_below = max(narrow_below, compact_cols.triage_w + compact_cols.repair_w + compact_cols.vis_w + compact_cols.help_w + 56)
         if viewport < narrow_below or (file_report and self.width() < self._header_width(
                 self._prepared.get("header_compact", self._prepared["header"]))):
             return "narrow"
-        compact_limit = SUMMARY_COMPACT_BELOW if self._mode == "summary" else COMPACT_BELOW
+        if file_report:
+            paired = any("comparison" in r for r in rows)
+            compact_limit = PAIRED_COMPACT_BELOW if paired else COMPACT_BELOW
+            if rows:
+                wide_cols = compute_card_columns(rows, compact=False, action_size=self._repair_action_size, font_metrics=fm)
+                mid_w = min_wide_title_scope_width(rows, fm)
+                min_wide = wide_cols.badge_w + mid_w + wide_cols.triage_w + wide_cols.repair_w + wide_cols.vis_w + wide_cols.help_w + 68
+                compact_limit = max(compact_limit, min_wide)
+        else:
+            compact_limit = SUMMARY_COMPACT_BELOW
         if viewport < compact_limit or (
                 file_report and self.width() < self._header_width(self._prepared["header"])):
             return "compact"
@@ -768,7 +811,8 @@ class ReportBrowser(_HelpBrowser):
             if QUrl(href).scheme() in {"report-review", "report-details", "report-help", "report-visualize",
                                        "report-repair", "report-repairs", "report-original", "report-corrected",
                                        "report-retry", "report-triage-set", "report-triage-note",
-                                       "report-copy-punchlist", "peak", "balance", "gain_staging"}:
+                                       "report-triage-note-edit", "report-copy-punchlist", "peak", "balance",
+                                       "gain_staging"}:
                 self.activate_report_link(QUrl(href), from_keyboard=True)
                 event.accept()
                 return
@@ -803,7 +847,7 @@ class ReportBrowser(_HelpBrowser):
             if finding_id and status in VALID_TRIAGE_STATUSES:
                 self.triageToggleRequested.emit(track_key, finding_id, status)
             return
-        if scheme == "report-triage-note":
+        if scheme in {"report-triage-note", "report-triage-note-edit"}:
             track_key, finding_id = decode_triage_target(raw_path)
             if finding_id:
                 encoded_url = url.toString(QUrl.ComponentFormattingOption.FullyEncoded)
@@ -836,8 +880,7 @@ class ReportBrowser(_HelpBrowser):
         elif scheme == "report-repairs" and key == "track" and self._prepared.get("can_review_repairs"):
             self.repairRequested.emit("")
         elif scheme == "report-repair":
-            if key in self._states[self._track_key] and any(
-                    row["id"] == key and row.get("review_repair") for row in self._prepared["rows"]):
+            if any(row["id"] == key and row.get("review_repair") for row in self._prepared["rows"]):
                 self.repairRequested.emit(key)
         elif scheme == "peak":
             try:

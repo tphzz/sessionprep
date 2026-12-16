@@ -8,7 +8,6 @@ from dataclasses import dataclass, replace
 from numbers import Integral
 from typing import Any
 from urllib.parse import quote
-from ..icons import icon_path
 
 from sessionpreplib.chunks import chunk_sizes, STANDARD_CHUNKS, detect_origin
 from sessionpreplib.detector import TrackDetector
@@ -26,17 +25,19 @@ from .repair_options import track_repair_options
 from ..theme import COLORS, FILE_COLOR_PEAK_CAPPED, FILE_COLOR_RMS_TARGET
 from ..helpers import esc
 from .report_style import REPORT_SECTION_HEADING, REPORT_SECTION_SIZE, REPORT_TITLE_SIZE
+from .report_cards import (
+    build_card_metrics_line,
+    build_card_scope_pill,
+    render_finding_cards_html,
+)
 from .report_triage import (
     empty_filter_message_html,
     filter_summary_items,
     render_daw_work_punch_cards_html,
     track_triage_badge_html,
     triage_buttons_html,
-    triage_note_box_html,
 )
-from .verification import (
-    compact_measurements, comparison_readings, measurement_note, measurement_table, verification_status,
-)
+from .verification import comparison_readings
 
 
 # ---------------------------------------------------------------------------
@@ -88,19 +89,6 @@ def _signed(value):
     """Signed one-decimal value using a true minus sign (normalization section)."""
     text = f"{value:+.1f}"
     return "&minus;" + text[1:] if text.startswith("-") else text
-
-
-def _location_html(location):
-    """Keep the sample numbers together while allowing the channel label to wrap."""
-    for prefix in ("Samples ", "Sample "):
-        if location.startswith(prefix):
-            samples, separator, channel = location[len(prefix):].partition(" · ")
-            return f"{prefix}<nobr>{esc(samples)}</nobr>{esc(separator + channel)}"
-    return esc(location)
-
-
-def _image(name):
-    return f'<img src="{esc(icon_path(name).as_uri())}" width="16" height="16">'
 
 
 def _link(scheme, key, label, title=""):
@@ -411,12 +399,6 @@ def _accepts(render_html, name):
     return any(p.name == name or p.kind is p.VAR_KEYWORD for p in parameters)
 
 
-def _finding_line(body, height):
-    # Qt supports table height, but not CSS min-height on report cells.
-    return (f'<table height="{height}" cellpadding="0" cellspacing="0"><tr>'
-            f'<td valign="middle">{body}</td></tr></table>')
-
-
 def _finding_cell(body, width, *, header=False, active=False, index=0, columns=1, expanded=False, valign="top"):
     size = f' width="{width}"' if width is not None else ""
     background = COLORS["surface"] if header or active else COLORS["bg"]
@@ -450,30 +432,6 @@ def visualizable_issues(result, track):
     return valid
 
 
-def _finding_actions(row, compact, *, left_align: bool = False):
-    links = []
-    if row.get("retry"):
-        links.append((48, _link("report-retry", row["id"], "Retry")))
-    if source := row.get("location_source"):
-        links.append((144, _link(f"report-{source}", row["id"], f"Show {source} locations")))
-    elif row.get("visualize_labels"):
-        links.append((80, _link("report-visualize", row["id"], "<nobr>Visualize</nobr>",
-                                "Show only this detector's locations and fit the whole file")))
-    if row["help"]:
-        links.append((48, _link("report-help", row["id"], "<nobr>Help</nobr>",
-                                f'Help for {row["title"]}')))
-    align = "left" if left_align else "center"
-    if compact:
-        cells = [f'<tr><td height="32" width="{width}" align="{align}" valign="middle">'
-                 f'{link}</td></tr>' for width, link in links]
-        body = '<tr><td height="8"></td></tr>'.join(cells)
-    else:
-        cells = [f'<td height="32" width="{width}" align="{align}" valign="middle">'
-                 f'{link}</td>' for width, link in links]
-        body = "<tr>" + '<td width="8"></td>'.join(cells) + "</tr>"
-    return '<table cellpadding="0" cellspacing="0">' + body + "</table>" if links else ""
-
-
 def _repair_action(scheme, key, label, action_size):
     # A native form action occupies this cell in the interactive browser.
     # The link also provides the static report and keyboard reading order.
@@ -482,212 +440,6 @@ def _repair_action(scheme, key, label, action_size):
     link = _link(scheme, key, f"<nobr>{label}</nobr>")
     return (f'<table{dimensions} cellspacing="0" cellpadding="0"><tr>'
             f'<td{dimensions} align="center" valign="middle">{link}</td></tr></table>')
-
-
-def _expanded_finding(row, narrow, action_size, *, compact=False):
-    comparison = row.get("comparison")
-    action = (_repair_action("report-repair", row["id"], "Review repair", action_size)
-              if row.get("review_repair") else "")
-    if comparison:
-        if narrow:
-            result = compact_measurements(row.get("compact_readings", comparison), stacked=True)
-        else:
-            result = measurement_table(comparison, action=action if action and not compact else None)
-        result += measurement_note(row.get("comparison_note"), stacked=narrow)
-        result += measurement_note(row.get("repair_attribution"), stacked=narrow)
-        if narrow or compact:
-            result += action
-        return result
-    result = "<b>Result</b> " + esc(row["summary"])
-    if action:
-        if narrow:
-            result += action
-        else:
-            result = (f'<table width="100%" cellspacing="0" cellpadding="0"><tr><td valign="middle">{result}</td>'
-                      f'<td align="right">{action}</td></tr></table>')
-    parts = [result, measurement_note(row.get("repair_attribution"), stacked=narrow)]
-    if row["locations"]:
-        parts.append("<div>" + "; ".join(_location_html(item) for item in row["locations"].split("; ")) + "</div>")
-    parts.append('<table cellpadding="3" cellspacing="0">' + row["fragment"] + "</table>")
-    return "".join(parts)
-
-
-def _render_narrow_findings(rows, expanded, active_help, action_size):
-    """One stacked column: severity, title band, location and next step, actions."""
-    parts = ['<table width="100%" cellpadding="0" cellspacing="0"'
-             ' style="margin-top:8px; border-collapse:collapse;">']
-    for row in rows:
-        key = row["id"]
-        token = quote(key, safe="")
-        color, label = _row_status(row)
-        arrow = _image("chevron-down" if key in expanded else "chevron-right")
-        title = _link("report-details", key, f'{arrow}&nbsp;&nbsp; <b>{esc(row["title"])}</b>',
-                      "Toggle detector details")
-        # The count leads the metadata lines, so the title band holds the title
-        # only; an absent location is left out rather than shown as a dash.
-        details = [f'<nobr>{esc(row["count"])}</nobr>'] if row["count"] else []
-        if row["location"] and row["location"] != "—":
-            details.append(_location_html(row["location"]))
-        if row["hint"]:
-            details.append(f'<span style="color:{COLORS["text"]};">{esc(row["hint"])}</span>')
-        # One inner table with explicit rows: Qt adds stray empty blocks around
-        # paragraphs/divs that hold tables, and ignores table/cell heights this
-        # deep, so 6 px padding centres a line in the 32 px title/action bands.
-        eff = row.get("triage")
-        track_fn = row.get("track_filename")
-        if eff is not None and row.get("severity") != "clean":
-            top_buttons = triage_buttons_html(track_fn, key, eff, size=22)
-            top_band = (
-                f'<tr><td><a name="finding-{token}"></a>'
-                f'<table width="100%" cellpadding="0" cellspacing="0"><tr>'
-                f'<td valign="middle"><span style="color:{color};">{label}</span></td>'
-                f'<td align="right" valign="middle">{top_buttons}</td>'
-                f'</tr></table></td></tr>'
-            )
-        else:
-            top_band = f'<tr><td><a name="finding-{token}"></a><span style="color:{color};">{label}</span></td></tr>'
-        lines = [top_band, f'<tr><td style="padding:6px 0;">{title}</td></tr>']
-        if details:
-            lines.append(f'<tr><td style="padding-left:24px; color:{COLORS["metadata"]};">'
-                         + "<br>".join(details) + '</td></tr>')
-        if eff is not None and eff.comment:
-            note_box = triage_note_box_html(track_fn, key, eff.comment, show_edit=False)
-            lines.append(f'<tr><td style="padding:4px 0 2px 24px;">{note_box}</td></tr>')
-        stacked_actions = bool(row.get("comparison"))
-        actions = _finding_actions(row, stacked_actions, left_align=stacked_actions)
-        if actions:
-            lines.append(f'<tr><td style="padding:6px 0;">{actions}</td></tr>')
-        body = ('<table width="100%" cellpadding="0" cellspacing="0">'
-                + "".join(lines) + '</table>')
-        active = key == active_help and color != COLORS["problems"]
-        compared = bool(row.get("comparison") and key in expanded)
-        parts.append("<tr>" + _finding_cell(body, None, active=active, expanded=compared) + "</tr>")
-        if key in expanded:
-            padding = "4px 4px 4px 8px" if row.get("comparison") else "4px 12px 4px 36px"
-            rule = f' border-bottom:1px solid {COLORS["border"]};' if compared else ""
-            parts.append(f'<tr><td style="padding:{padding};{rule}">'
-                         + _expanded_finding(row, True, action_size) + '</td></tr>')
-    parts.append("</table>")
-    return parts
-
-
-def _render_finding_extra_rows(
-    row: dict,
-    *,
-    col_count: int,
-    compact: bool,
-    compared: bool,
-    is_expanded: bool,
-    action_size: Any,
-) -> list[str]:
-    out: list[str] = []
-    eff = row.get("triage")
-    if eff is not None and eff.comment:
-        note_rule = "" if compared else f' border-bottom:1px solid {COLORS["accent"]};'
-        note_indent = 16 if compact else 136
-        note_box = triage_note_box_html(row.get("track_filename"), row["id"], eff.comment, show_edit=True)
-        out.append(
-            f'<tr><td colspan="{col_count}" style="padding:2px 12px 6px {note_indent}px;{note_rule}">'
-            f"{note_box}</td></tr>"
-        )
-    if compared:
-        rule = f'border-bottom:1px solid {COLORS["border"]};'
-        lead = "" if compact else f'<td style="{rule}"></td>'
-        span = col_count if compact else col_count - 1
-        out.append(
-            f'<tr>{lead}<td colspan="{span}" style="padding:8px 12px 12px 30px; {rule}">'
-            + _expanded_finding(row, False, action_size, compact=compact)
-            + "</td></tr>"
-        )
-    elif is_expanded:
-        out.append(
-            f'<tr><td colspan="{col_count}" style="padding:4px 12px 4px 136px;">'
-            + _expanded_finding(row, False, action_size)
-            + "</td></tr>"
-        )
-    return out
-
-
-def _render_finding_row_parts(
-    row: dict,
-    *,
-    widths: tuple,
-    compact: bool,
-    expanded,
-    active_help,
-    action_size,
-    has_triage_col: bool = False,
-) -> list[str]:
-    key = row["id"]
-    token = quote(key, safe="")
-    color, label = _row_status(row)
-    arrow = _image("chevron-down" if key in expanded else "chevron-right")
-    title = _link(
-        "report-details",
-        key,
-        f'{arrow}&nbsp;&nbsp; <b>{esc(row["title"])}</b>',
-        "Toggle detector details",
-    )
-    if row["count"]:
-        title += f' &middot; <span style="color:{COLORS["metadata"]};">{esc(row["count"])}</span>'
-    finding = f'<a name="finding-{token}"></a>' + _finding_line(title, 32)
-    if compact:
-        finding += (
-            f'<p style="margin:4px 0 0 24px; color:{COLORS["metadata"]};">'
-            f'{_location_html(row["location"])}<br>'
-            f'<span style="color:{COLORS["text"]};">{esc(row["hint"])}</span></p>'
-        )
-    severity = _finding_line(f'<span style="color:{color};">{label}</span>', 32)
-    eff = row.get("triage")
-    triage_html = (
-        triage_buttons_html(row.get("track_filename"), key, eff, size=22 if compact else 24)
-        if eff is not None and row.get("severity") != "clean"
-        else ""
-    )
-    actions = _finding_actions(row, compact)
-    if compact and triage_html:
-        actions = (
-            f'<table cellpadding="0" cellspacing="0"><tr><td>{triage_html}</td></tr>'
-            + (f'<tr><td style="padding-top:6px;">{actions}</td></tr>' if actions else "")
-            + "</table>"
-        )
-    location = _location_html(row["location"])
-    count_in_cell = not compact and row["location"].endswith((" location", " locations"))
-    location = f"<nobr>{location}</nobr>" if count_in_cell else _finding_line(location, 32)
-    values: tuple[str, ...]
-    if compact:
-        values = (severity, finding, actions)
-    elif has_triage_col:
-        values = (severity, finding, location, _finding_line(esc(row["hint"]), 32), _finding_line(triage_html, 32), actions)
-    else:
-        values = (severity, finding, location, _finding_line(esc(row["hint"]), 32), actions)
-    compared = bool(row.get("comparison") and key in expanded)
-    has_note_row = bool(eff is not None and eff.comment)
-    out = [
-        "<tr>"
-        + "".join(
-            _finding_cell(
-                value,
-                width,
-                active=key == active_help and color != COLORS["problems"],
-                index=i,
-                columns=len(widths),
-                expanded=compared or has_note_row,
-                valign="middle" if count_in_cell and i == 2 else "top",
-            )
-            for i, (value, width) in enumerate(zip(values, widths))
-        )
-        + "</tr>"
-    ]
-    out.extend(_render_finding_extra_rows(
-        row,
-        col_count=len(widths),
-        compact=compact,
-        compared=compared,
-        is_expanded=key in expanded,
-        action_size=action_size,
-    ))
-    return out
 
 
 def _render_findings_heading(data: dict, *, narrow: bool, action_size: Any) -> str:
@@ -728,12 +480,23 @@ def _render_findings_heading(data: dict, *, narrow: bool, action_size: Any) -> s
     )
 
 
-def render_prepared_track_report(data, *, expanded=(), compact=False, narrow=False,
-                                 active_help=None, action_size=None):
-    """Render cached data with severity-leading rows; Help lives in its own pane.
+def render_prepared_track_report(
+    data,
+    *,
+    expanded=(),
+    compact=False,
+    narrow=False,
+    active_help=None,
+    action_size=None,
+    font_metrics=None,
+):
+    """Render cached track data as flat single-view Detector Finding Cards.
 
-    ``narrow`` (below the compact layout) stacks each finding in one column.
+    ``expanded`` is retained as a no-op parameter for API compatibility now
+    that cards surface metrics, paired readings, and actions directly without
+    expand/collapse disclosure.
     """
+    del expanded
     if narrow:
         header = data.get("header_narrow", data.get("header_compact", data["header"]))
     elif compact:
@@ -751,37 +514,17 @@ def render_prepared_track_report(data, *, expanded=(), compact=False, narrow=Fal
     if not rows:
         parts.append(f'<p style="color:{COLORS["metadata"]};">No findings to show.</p></div>')
         return "\n".join(parts)
-    if narrow:
-        parts.extend(_render_narrow_findings(rows, expanded, active_help, action_size))
-        parts.append("</div>")
-        return "\n".join(parts)
-    paired = any("comparison" in row for row in rows)
-    has_triage_col = any(row.get("triage") is not None and row.get("severity") != "clean" for row in rows)
-    status = "Status" if paired else "Severity"
-    width = "146" if paired else "100"
-    if compact:
-        widths = (width, None, "148" if has_triage_col else ("100" if paired else "80"))
-        labels = (status, "Finding, location and next step", "Triage & Actions" if has_triage_col else "Actions")
-    elif has_triage_col:
-        widths = (("13%", "19%", "14%", "20%", "17%", "17%") if paired else ("100", None, "88", "228", "152", "144"))
-        labels = (status, "Finding", "Location", "Next step", "Triage", "Actions")
-    else:
-        widths = (("17.5%", "23.5%", "14%", "20%", "25%") if paired else (width, None, "96", "216", "136"))
-        labels = (status, "Finding", "Location", "Next step", "Actions")
-    parts.append(_table_header(labels, widths, table_width="99.9%" if paired and not compact else "100%"))
-    for row in rows:
-        parts.extend(
-            _render_finding_row_parts(
-                row,
-                widths=widths,
-                compact=compact,
-                expanded=expanded,
-                active_help=active_help,
-                action_size=action_size,
-                has_triage_col=has_triage_col,
-            )
+    parts.extend(
+        render_finding_cards_html(
+            rows,
+            compact=compact,
+            narrow=narrow,
+            active_help=active_help,
+            action_size=action_size,
+            font_metrics=font_metrics,
         )
-    parts.append("</table></div>")
+    )
+    parts.append("</div>")
     return "\n".join(parts)
 
 
@@ -801,18 +544,6 @@ def _track_findings(track, config):
     if local:
         evidence = local.corrected if local.corrected and local.corrected.issues else local.original
         yield "subsonic-local", "subsonic", evidence, local
-
-
-def _row_status(row):
-    outcome = row.get("outcome")
-    special = verification_status(outcome)
-    if special:
-        label, color = special
-        return color, label
-    color, label = _severity_meta(row["severity"])
-    if outcome == CheckOutcome.NEW:
-        label += " · New after repair"
-    return color, label
 
 
 def select_report_source(data, corrected):
@@ -988,20 +719,13 @@ def _attach_check_details(row: dict, check, det_id: str, track, config: dict) ->
     readings, note, counts, partial = comparison_readings(check, track, config)
     row["comparison"] = [entry for entry in readings if not counts or entry[0] != "Locations"]
     row["comparison_note"] = note
-    if det_id == "subsonic" and check.original and check.corrected:
-        _, left, right = readings[0]
-        compact = []
-        for r, value in ((check.original, left), (check.corrected, right)):
-            if r.applicable and not r.error and "per_channel" in r.data:
-                names = [int(i) for i, data in r.data["per_channel"].items() if data.get("warn")]
-                if len(names) == 1 and track.channels == 2:
-                    value += " · " + ("Left", "Right")[names[0]]
-                else:
-                    value += f" · {len(names)} channels"
-            compact.append(value)
-        row["compact_readings"] = [(readings[0][0], *compact)]
     if counts:
         row["location"], row["count"] = counts, ""
+        row["scope_pill"] = build_card_scope_pill(
+            det_id, check.corrected or check.original, track, paired_counts=counts, outcome=check.outcome
+        )
+    elif check.outcome == CheckOutcome.RESOLVED and det_id == "dc_offset":
+        row["scope_pill"] = "Whole track \u2192 Cleared"
     if check.outcome == CheckOutcome.RESOLVED:
         row["hint"] = ""
     elif partial:
@@ -1086,6 +810,21 @@ class _FindingRowContext:
     show_clean: bool
 
 
+_BUILTIN_CARD_DETECTORS: frozenset[str] = frozenset({
+    "clipping",
+    "dc_offset",
+    "subsonic",
+    "ultrasonic",
+    "stereo_compat",
+    "dual_mono",
+    "one_sided_silence",
+    "silence",
+    "tail_exceedance",
+    "format_consistency",
+    "length_consistency",
+})
+
+
 def _prepare_finding_row(
     finding: _FindingEntry,
     detector: Any,
@@ -1142,6 +881,10 @@ def _prepare_finding_row(
         fragment=fragment,
         severity=severity,
     )
+    row["scope_pill"] = build_card_scope_pill(det_id, result, track)
+    row["metrics_line"] = build_card_metrics_line(det_id, result, track, config, row["summary"])
+    if detector is not None and det_id not in _BUILTIN_CARD_DETECTORS and fragment:
+        row["custom_fragment"] = fragment
     if check:
         _attach_check_details(row, check, det_id, track, config)
     elif is_local:

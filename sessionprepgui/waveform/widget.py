@@ -12,6 +12,7 @@ from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import QToolTip, QWidget
 
+from sessionpreplib.mix_bands import NEUTRAL_MIX_BANDS, MixBandState
 from ..theme import COLORS
 from .compute import WaveformLoadWorker, _mel_to_hz  # noqa: F401 (re-export)
 from .overlay import draw_issue_overlays, draw_time_scale, issue_y_bounds
@@ -37,6 +38,7 @@ class WaveformWidget(QWidget):
 
     position_clicked = Signal(int)  # sample index
     vertical_scroll_changed = Signal(int, int, int)  # (value_px, page_step_px, max_scroll_px)
+    spec_range_changed = Signal()
 
     _MARGIN_LEFT = 38
     _MARGIN_RIGHT = 38
@@ -79,6 +81,8 @@ class WaveformWidget(QWidget):
         self._display_mode: str = "waveform"
         self._wf_antialias: bool = False
         self._wf_line_width: int = 1
+        self._mix_band_state: MixBandState = NEUTRAL_MIX_BANDS
+        self._mix_band_gutter_visible: bool = False
         # Mouse crosshair
         self._mouse_x: int = -1
         self._mouse_y: int = -1
@@ -151,6 +155,7 @@ class WaveformWidget(QWidget):
         self._spec_renderer.reset(samplerate)
         self._sync_vertical_scroll()
         self._invalidate_bg()
+        self.spec_range_changed.emit()
 
     def _peak_data_matches_current_waveform(self, peak_data) -> bool:
         """Return True when *peak_data* is usable for the current waveform."""
@@ -267,6 +272,7 @@ class WaveformWidget(QWidget):
         self._loading = False
         self._sync_vertical_scroll()
         self._invalidate_bg()
+        self.spec_range_changed.emit()
         log.debug("[Trace] WaveformWidget.set_preview_mode finished in %.2f ms", (time.perf_counter() - t0) * 1000)
         return True
 
@@ -308,10 +314,13 @@ class WaveformWidget(QWidget):
             self._spec_renderer.set_inspection(result, preserve_view)
         else:
             self._spec_renderer.reset(result["samplerate"])
-            self._spec_renderer.set_spec_data(result.get("spec_db"))
+            self._spec_renderer.set_spec_data(
+                result.get("spec_db"), freq_scale=result.get("spec_freq_scale")
+            )
         self._loading = False
         self._sync_vertical_scroll()
         self._invalidate_bg()
+        self.spec_range_changed.emit()
         log.debug("[Trace] WaveformWidget.set_precomputed finished in %.2f ms", (time.perf_counter() - t0) * 1000)
 
     def set_issues(self, issues: list):
@@ -356,10 +365,18 @@ class WaveformWidget(QWidget):
 
     # ── Coordinate helpers ─────────────────────────────────────────────────
 
+    def _mix_band_gutter_width(self, raw_w: int) -> int:
+        if self._display_mode != "spectrogram":
+            return 0
+        return self._spec_renderer.gutter_width(raw_w, show_gutter=self._mix_band_gutter_visible)
+
     def _draw_area(self) -> tuple[int, int]:
-        """Return (x0, draw_w) for the waveform drawing area."""
+        """Return (x0, draw_w) for the waveform/spectrogram plot area (excluding flush-right gutter)."""
         margin = self._spec_renderer.axis_margin() if self._display_mode == "spectrogram" else 0
         left = max(margin, self._MARGIN_LEFT)
+        gutter_w = self._mix_band_gutter_width(max(1, self.width() - left))
+        if gutter_w > 0:
+            return left, max(1, self.width() - left - gutter_w)
         right = max(margin, self._MARGIN_RIGHT)
         return left, max(1, self.width() - left - right)
 
@@ -451,10 +468,14 @@ class WaveformWidget(QWidget):
         )
 
     def _make_spec_ctx(self, x0: int, draw_w: int, draw_h: int) -> SpecRenderCtx:
+        margin = self._spec_renderer.axis_margin() if self._display_mode == "spectrogram" else 0
+        left = max(margin, self._MARGIN_LEFT)
+        gutter_w = self._mix_band_gutter_width(max(1, self.width() - left))
         return SpecRenderCtx(
             x0=x0, draw_w=draw_w, draw_h=draw_h,
             view_start=self._view_start, view_end=self._view_end,
             total_samples=self._total_samples, samplerate=self._samplerate,
+            gutter_width=gutter_w,
         )
 
     # ── paintEvent ─────────────────────────────────────────────────────────
@@ -494,7 +515,14 @@ class WaveformWidget(QWidget):
         lane_h, _ = self._lane_layout(draw_h)
 
         if self._display_mode == "spectrogram":
-            self._spec_renderer.paint(bg_painter, self._make_spec_ctx(x0, draw_w, draw_h))
+            spec_ctx = self._make_spec_ctx(x0, draw_w, draw_h)
+            self._spec_renderer.paint(bg_painter, spec_ctx)
+            self._spec_renderer.paint_mix_band_overlays(
+                bg_painter,
+                spec_ctx,
+                self._mix_band_state,
+                show_gutter=self._mix_band_gutter_visible,
+            )
         else:
             self._wf_renderer.paint(bg_painter, self._make_wf_ctx(x0, draw_w, draw_h))
 
@@ -505,6 +533,7 @@ class WaveformWidget(QWidget):
             self._display_mode, self._num_channels,
             self._spec_renderer.mel_view_min, self._spec_renderer.mel_view_max,
             self._spec_renderer.band != "full",
+            freq_scale=self._spec_renderer.freq_scale,
             vscroll_px=self._vscroll_px,
             lane_height=lane_h if self._display_mode == "waveform" else None,
         )
@@ -998,12 +1027,18 @@ class WaveformWidget(QWidget):
                 self._spec_renderer.mel_view_min,
                 self._spec_renderer.mel_view_max,
                 self._spec_renderer.band != "full",
+                freq_scale=self._spec_renderer.freq_scale,
                 vscroll_px=self._vscroll_px,
                 lane_height=lane_h if self._display_mode == "waveform" else None,
             )
             if not top <= my < bottom or not x0 <= mx < x0 + draw_w:
                 continue
-            tips.append(issue.description)
+            tip_title = getattr(issue, "tooltip_title", None)
+            tip_detail = getattr(issue, "tooltip_detail", None)
+            if tip_title and tip_detail:
+                tips.append(f"{tip_title}\n{tip_detail}")
+            else:
+                tips.append(issue.description)
         if tips:
             QToolTip.showText(event.globalPosition().toPoint(), "\n".join(tips), self)
         else:
@@ -1307,6 +1342,32 @@ class WaveformWidget(QWidget):
         self._spec_renderer.set_db_ceil(val)
         self._invalidate_bg()
 
+    def set_spec_freq_scale(self, scale: str, *, recompute: bool = True) -> bool:
+        changed = self._spec_renderer.set_freq_scale(scale, self._samplerate)
+        if changed:
+            if recompute and self._channels and self._spec_renderer.band == "full":
+                self._recompute_spectrogram(preserve_existing=True)
+            else:
+                self._invalidate_bg()
+        return changed
+
+    @property
+    def spec_freq_scale(self) -> str:
+        return self._spec_renderer.freq_scale
+
+    def set_mix_band_overlay(
+        self,
+        state: MixBandState,
+        *,
+        gutter_visible: bool | None = None,
+    ) -> None:
+        new_gutter = self._mix_band_gutter_visible if gutter_visible is None else bool(gutter_visible)
+        if state == self._mix_band_state and new_gutter == self._mix_band_gutter_visible:
+            return
+        self._mix_band_state = state
+        self._mix_band_gutter_visible = new_gutter
+        self._invalidate_bg()
+
     @property
     def spec_n_fft(self) -> int:
         return self._spec_renderer.spec_n_fft
@@ -1315,11 +1376,12 @@ class WaveformWidget(QWidget):
     def spec_window(self) -> str:
         return self._spec_renderer.spec_window
 
-    def _recompute_spectrogram(self):
+    def _recompute_spectrogram(self, *, preserve_existing: bool = False):
         if not self._channels:
             return
         self._spec_renderer.recompute(
             self._channels, self._samplerate,
             on_done=self._invalidate_bg, parent=self,
+            preserve_existing=preserve_existing,
         )
         self._invalidate_bg()

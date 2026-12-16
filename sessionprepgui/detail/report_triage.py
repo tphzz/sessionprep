@@ -178,18 +178,35 @@ def triage_note_box_html(
     comment: str,
     *,
     show_edit: bool = True,
+    full_width: bool = False,
 ) -> str:
     """Render a neutral inline note box with optional blue ``Edit`` link."""
     if not comment:
         return ""
     target = encode_triage_target(track_filename, finding_id)
+    body = esc(comment).replace("\n", "<br>")
+    if full_width:
+        edit_cell = (
+            f'<td align="right" valign="middle" style="padding-left:10px; white-space:nowrap;">'
+            f'<a href="{esc(f"report-triage-note-edit:{target}")}" title="Edit triage note" '
+            f'style="color:{COLORS["information"]}; text-decoration:none;"><nobr>Edit</nobr></a></td>'
+            if show_edit
+            else ""
+        )
+        return (
+            '<table width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;"><tr>'
+            f'<td style="background-color:#1c1c1c; border:1px solid {COLORS["accent"]}; '
+            f'padding:4px 8px; color:{COLORS["text"]};">'
+            '<table width="100%" cellpadding="0" cellspacing="0"><tr>'
+            f'<td valign="middle"><span style="color:{COLORS["metadata"]}; font-weight:600;">Note:</span> {body}</td>'
+            f"{edit_cell}</tr></table></td></tr></table>"
+        )
     edit_html = ""
     if show_edit:
         edit_html = (
-            f' &nbsp;<a href="{esc(f"report-triage-note:{target}")}" title="Edit triage note" '
+            f' &nbsp;<a href="{esc(f"report-triage-note-edit:{target}")}" title="Edit triage note" '
             f'style="color:{COLORS["information"]}; text-decoration:none;">Edit</a>'
         )
-    body = esc(comment).replace("\n", "<br>")
     return (
         '<table cellpadding="0" cellspacing="0" style="border-collapse:collapse;"><tr>'
         f'<td style="background-color:{COLORS["bg_alt"]}; border:1px solid {COLORS["accent"]}; '

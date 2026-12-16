@@ -258,7 +258,8 @@ def test_phase3_live_preview_slider_all_silent_and_space_guards(qapp, tmp_path):
     try:
         # Auto-expands by default in Phase 3 when >= 1 track has Strip Silence = On
         assert page.wf_panel.is_expanded()
-        assert not page.setup_table.isColumnHidden(7) and page.wf_panel._play_mode_combo.count() >= 2
+        assert not page.setup_table.isColumnHidden(7) and page.wf_panel._play_mode_combo.count() >= 1
+        assert page.wf_panel.mono_toggle.accessibleName() == "Mono fold-down"
         assert page.gap_mode_selector.mode() == GAP_MODE_SKIP and not page.gap_mode_selector.isHidden()
 
         _spin_until(qapp, lambda: "· 2" in (page.setup_table.item(0, 7).text() if page.setup_table.item(0, 7) else "") and "All below thr" in (page.setup_table.item(3, 7).text() if page.setup_table.item(3, 7) else ""))

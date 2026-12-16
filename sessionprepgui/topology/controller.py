@@ -160,6 +160,9 @@ class TopologyController(QObject):
         p.wf_panel.cmap_group.triggered.connect(self._on_spec_cmap_changed)
         p.wf_panel.floor_group.triggered.connect(self._on_spec_floor_changed)
         p.wf_panel.ceil_group.triggered.connect(self._on_spec_ceil_changed)
+        p.wf_panel.spec_freq_scale_changed.connect(self._on_spec_freq_scale_changed)
+        p.wf_panel.mono_fold_changed.connect(self._on_mono_fold_changed)
+        p.wf_panel.mix_bands_changed.connect(self._on_mix_bands_changed)
 
     # ── Lifecycle & workspace clearing ───────────────────────────────────
 
@@ -732,6 +735,7 @@ class TopologyController(QObject):
     ) -> int:
         """Start a new Phase 1 waveform request and return its generation id."""
         self.wf_request_id += 1
+        self.page.wf_panel.reset_mix_bands()
         self.wf_request_kind = kind
         self.wf_peak_path = peak_source_key(peak_path)
         self.wf_request_description = description
@@ -1345,6 +1349,7 @@ class TopologyController(QObject):
             0,
             spec_n_fft=wf.spec_n_fft,
             spec_window=wf.spec_window,
+            spec_freq_scale=wf.spec_freq_scale,
             compute_spectrogram=need_spec,
             parent=self,
         )
@@ -1443,6 +1448,25 @@ class TopologyController(QObject):
     def _on_spec_ceil_changed(self, action: QAction) -> None:
         self.page.wf_panel.waveform.set_spec_db_ceil(float(action.data()))
 
+    @Slot(str)
+    def _on_spec_freq_scale_changed(self, scale: str) -> None:
+        wf = self.page.wf_panel.waveform
+        wf.set_spec_freq_scale(scale, recompute=(wf._display_mode == "spectrogram"))
+
+    @Slot(bool)
+    def _on_mono_fold_changed(self, enabled: bool) -> None:
+        if self._shell.current_phase() == 0 and self._playback is not None:
+            setter = getattr(self._playback, "set_mono_fold", None)
+            if callable(setter):
+                setter(enabled)
+
+    @Slot(object)
+    def _on_mix_bands_changed(self, state: Any) -> None:
+        if self._shell.current_phase() == 0 and self._playback is not None:
+            setter = getattr(self._playback, "set_mix_bands", None)
+            if callable(setter):
+                setter(state)
+
     def on_monitor_pan_law_changed(self) -> None:
         """Refresh active or in-flight multi-track preview audio when pan law changes."""
         has_active_multi = (
@@ -1470,10 +1494,12 @@ class TopologyController(QObject):
         _, display_audio, playback_audio, samplerate = self.cached_audio
         self.stop_preview()
         start = self.page.wf_panel.waveform._cursor_sample
-        mode, channel = self.page.wf_panel.play_mode
+        mode, channel = self.page.wf_panel.play_route
+        mono_fold = self.page.wf_panel.mono_fold
+        mix_bands = self.page.wf_panel.mix_band_state
         if (
             isinstance(display_audio, list)
-            and mode in ("channel_as_is", "channel_mono")
+            and mode == "channel_as_is"
             and channel is not None
             and 0 <= channel < len(display_audio)
         ):
@@ -1483,14 +1509,32 @@ class TopologyController(QObject):
                 if self.cached_lane_sides is not None and channel < len(self.cached_lane_sides)
                 else None
             )
-            if mode == "channel_as_is" and side in (0, 1):
+            if side in (0, 1):
                 stereo = np.zeros((lane.shape[0], 2), dtype=np.float64)
                 stereo[:, side] = lane
-                self._playback.play(stereo, samplerate, start, mode="as_is", channel=None)
+                self._playback.play(
+                    stereo,
+                    samplerate,
+                    start,
+                    mode="channel_as_is",
+                    channel=side,
+                    mono_fold=mono_fold,
+                    mix_bands=mix_bands,
+                )
             else:
-                self._playback.play(lane, samplerate, start, mode="mono", channel=None)
+                self._playback.play(
+                    lane, samplerate, start, mode="mono", channel=None, mix_bands=mix_bands
+                )
         else:
-            self._playback.play(playback_audio, samplerate, start, mode=mode, channel=channel)
+            self._playback.play(
+                playback_audio,
+                samplerate,
+                start,
+                mode=mode,
+                channel=channel,
+                mono_fold=mono_fold,
+                mix_bands=mix_bands,
+            )
         if self._playback.is_playing:
             self.page.wf_panel.play_btn.setEnabled(False)
             self.page.wf_panel.stop_btn.setEnabled(True)

@@ -151,6 +151,7 @@ class Phase2MultiWaveformCoordinator(QObject):
         self._composed_peaks = None
         self._preview_ready = False
 
+        self._wf_panel.reset_mix_bands()
         self._wf_panel.set_multi_track_mode(True)
         self._wf_panel.set_content_available(True)
         self._wf_panel.waveform.set_issues([])
@@ -287,6 +288,7 @@ class Phase2MultiWaveformCoordinator(QObject):
             0,
             spec_n_fft=wf.spec_n_fft,
             spec_window=wf.spec_window,
+            spec_freq_scale=wf.spec_freq_scale,
             compute_spectrogram=need_spec,
             parent=self,
         )
@@ -354,23 +356,43 @@ class Phase2MultiWaveformCoordinator(QObject):
         if not self.can_play or self._cached_playback is None:
             return
         start = self._wf_panel.waveform._cursor_sample
-        mode, channel = self._wf_panel.play_mode
+        mode, channel = self._wf_panel.play_route
+        mono_fold = self._wf_panel.mono_fold
+        mix_bands = self._wf_panel.mix_band_state
         if (
             self._cached_display is not None
-            and mode in ("channel_as_is", "channel_mono")
+            and mode == "channel_as_is"
             and channel is not None
             and 0 <= channel < len(self._cached_display)
         ):
             lane = np.asarray(self._cached_display[channel], dtype=np.float64)
             side = self._cached_lane_sides[channel] if channel < len(self._cached_lane_sides) else None
-            if mode == "channel_as_is" and side in (0, 1):
+            if side in (0, 1):
                 stereo = np.zeros((lane.shape[0], 2), dtype=np.float64)
                 stereo[:, side] = lane
-                self._playback.play(stereo, self._cached_sr, start, mode="as_is", channel=None)
+                self._playback.play(
+                    stereo,
+                    self._cached_sr,
+                    start,
+                    mode="channel_as_is",
+                    channel=side,
+                    mono_fold=mono_fold,
+                    mix_bands=mix_bands,
+                )
             else:
-                self._playback.play(lane, self._cached_sr, start, mode="mono", channel=None)
+                self._playback.play(
+                    lane, self._cached_sr, start, mode="mono", channel=None, mix_bands=mix_bands
+                )
         else:
-            self._playback.play(self._cached_playback, self._cached_sr, start, mode=mode, channel=channel)
+            self._playback.play(
+                self._cached_playback,
+                self._cached_sr,
+                start,
+                mode=mode,
+                channel=channel,
+                mono_fold=mono_fold,
+                mix_bands=mix_bands,
+            )
         if self._playback.is_playing:
             self._wf_panel.play_btn.setEnabled(False)
             self._wf_panel.stop_btn.setEnabled(True)

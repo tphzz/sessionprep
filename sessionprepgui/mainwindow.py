@@ -460,6 +460,13 @@ class SessionPrepWindow(QMainWindow):
         invert_scroll = self._state.config.get("app", {}).get("invert_scroll", "default")
         self._topology_ctrl.page.wf_panel.waveform.set_invert_scroll(invert_scroll)
         self._daw_ctrl.page.wf_panel.waveform.set_invert_scroll(invert_scroll)
+        freq_scale = self._state.config.get("app", {}).get("spectrogram_freq_scale", "log")
+        for panel in (
+            self._topology_ctrl.page.wf_panel,
+            self._phase2_page.wf_panel,
+            self._daw_ctrl.page.wf_panel,
+        ):
+            panel.set_spec_freq_scale(freq_scale, emit=False)
 
         self.setCentralWidget(self._phase_tabs)
         self.show_status("Open a directory containing .wav / .aif files to begin.")
@@ -665,6 +672,20 @@ class SessionPrepWindow(QMainWindow):
         wf.cmap_group.triggered.connect(self._detail_ctrl.on_spec_cmap_changed)
         wf.floor_group.triggered.connect(self._detail_ctrl.on_spec_floor_changed)
         wf.ceil_group.triggered.connect(self._detail_ctrl.on_spec_ceil_changed)
+        wf.spec_freq_scale_changed.connect(self._detail_ctrl.on_spec_freq_scale_changed)
+        wf.mono_fold_changed.connect(self._detail_ctrl.on_mono_fold_changed)
+        wf.mix_bands_changed.connect(self._detail_ctrl.on_mix_bands_changed)
+        all_panels = (
+            self._topology_ctrl.page.wf_panel,
+            self._phase2_page.wf_panel,
+            self._daw_ctrl.page.wf_panel,
+        )
+        for panel in all_panels:
+            panel.spec_freq_scale_changed.connect(
+                lambda scale, src=panel, panels=all_panels: self._detail_ctrl.sync_spec_freq_scale(
+                    scale, src, panels
+                )
+            )
 
     def _wire_controller_signals(self) -> None:
         self._wire_table_and_group_signals()

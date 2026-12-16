@@ -1,6 +1,7 @@
 """Own the selected File preview and discard obsolete background results."""
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
@@ -19,6 +20,22 @@ if TYPE_CHECKING:
 
 
 class RepairPreview(QObject):
+    _CACHE_MAX_ENTRIES = 8
+    _BASE_WAVEFORM_KEYS = (
+        "channels",
+        "samplerate",
+        "total_samples",
+        "peak_sample",
+        "peak_channel",
+        "peak_db",
+        "peak_amplitude",
+        "rms_window_samples",
+        "rms_max_sample",
+        "rms_max_db",
+        "rms_max_amplitude",
+        "rms_cumsums",
+    )
+
     revalidate_repair_requested = Signal(object)  # TrackContext
     invalid_source_detected = Signal(object)      # TrackContext
 
@@ -50,7 +67,8 @@ class RepairPreview(QObject):
         self.pending = False
         self.preserve_view = False
         self.displayed = False
-        self.cache: dict[bool, tuple[Any, Any]] = {}
+        self.cache: OrderedDict[tuple[Any, ...], Any] = OrderedDict()
+        self._base_cache: dict[bool, dict[str, Any]] = {}
         self.panel.audition_source_changed.connect(self._source_changed)
         self.panel.inspection_band_changed.connect(self.request)
         self.panel.preview_retry.connect(self.retry)
@@ -65,6 +83,7 @@ class RepairPreview(QObject):
             if changed:
                 self.displayed = False
                 self.panel.set_corrected(False)
+                self.panel.reset_mix_bands()
         self.panel.set_audition_available(
             self.recipe.active, "Enable a repair to audition the corrected source."
         )
@@ -88,6 +107,7 @@ class RepairPreview(QObject):
         self.signature = None
         self.pending_play = None
         self.cache.clear()
+        self._base_cache.clear()
 
     @Slot(bool)
     def _source_changed(self, corrected: bool) -> None:
@@ -157,8 +177,21 @@ class RepairPreview(QObject):
         spectrogram = waveform._display_mode == "spectrogram"
         band = self.panel.inspection_band if spectrogram else "full"
         win = get_window_samples(self.track, self._state.flat_config().get("window", 400))
-        key = (self.panel.corrected, spectrogram, band, waveform.spec_n_fft, waveform.spec_window, win)
-        cached = self.cache.get(self.panel.corrected)
+        key = (
+            self.panel.corrected,
+            spectrogram,
+            band,
+            waveform.spec_n_fft,
+            waveform.spec_window,
+            waveform.spec_freq_scale,
+            win,
+        )
+        cached = self.cache.get(key)
+        if cached is not None:
+            self.cache.move_to_end(key)
+        base = self._base_cache.get(self.panel.corrected)
+        if base is not None and base.get("rms_window_samples") != min(win, base["total_samples"]):
+            base = None
         worker_cls: Any = WaveformLoadWorker
         worker: Any = worker_cls(
             None,
@@ -166,12 +199,14 @@ class RepairPreview(QObject):
             win,
             spec_n_fft=waveform.spec_n_fft,
             spec_window=waveform.spec_window,
+            spec_freq_scale=waveform.spec_freq_scale,
             compute_spectrogram=spectrogram,
             preview_track=self.track,
             audition=self.audition,
             corrected=self.panel.corrected,
             band=band,
-            cached=cached[1] if cached and cached[0] == key else None,
+            cached=cached,
+            base_waveform=base,
             source_signature=self.signature,
             parent=self,
         )
@@ -215,6 +250,8 @@ class RepairPreview(QObject):
                 channel=channel,
                 audition=self.audition,
                 corrected=worker.corrected,
+                mono_fold=self.panel.mono_fold,
+                mix_bands=self.panel.mix_band_state,
             )
         detail_ctrl = self._get_detail_ctrl()
         playing = self._playback.is_playing and detail_ctrl.is_phase_active()
@@ -229,11 +266,16 @@ class RepairPreview(QObject):
         worker: Any = self.sender()
         if not self._current(worker):
             return
-        cached = self.cache.get(worker.corrected)
-        if cached and cached[1] is result and not self.panel.waveform.is_loading:
+        cached = self.cache.get(worker.key)
+        if cached is result and not self.panel.waveform.is_loading:
             # Play and seek validate the file even when this plot is already visible.
             return
-        self.cache[worker.corrected] = (worker.key, result)
+        if all(k in result for k in self._BASE_WAVEFORM_KEYS):
+            self._base_cache[worker.corrected] = {k: result[k] for k in self._BASE_WAVEFORM_KEYS}
+        self.cache[worker.key] = result
+        self.cache.move_to_end(worker.key)
+        while len(self.cache) > self._CACHE_MAX_ENTRIES:
+            self.cache.popitem(last=False)
         self._get_detail_ctrl().on_waveform_loaded(result, self.track, preserve_view=self.preserve_view)
         self.displayed = True
 
@@ -246,6 +288,7 @@ class RepairPreview(QObject):
         self.audition = None
         self.pending_play = None
         self.cache.clear()
+        self._base_cache.clear()
         if detail_ctrl.is_phase_active():
             self._playback.stop()
         self.panel.waveform.set_unavailable()

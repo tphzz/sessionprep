@@ -40,6 +40,7 @@ from sessionpreplib.monitor import (
     DEFAULT_MONITOR_PAN_LAW,
     format_monitor_pan_law_choice,
 )
+from sessionpreplib.spectrum import DEFAULT_FREQ_SCALE, VALID_FREQ_SCALES
 from sessionpreplib.strip_silence import default_group_strip_silence
 from .theme import PT_DEFAULT_COLORS
 
@@ -67,6 +68,7 @@ _APP_DEFAULTS: dict[str, Any] = {
     "phase2_output_folder": "sp_02_prepared",
     "peak_cache_folder": "sp_peaks",
     "spectrogram_colormap": "magma",
+    "spectrogram_freq_scale": DEFAULT_FREQ_SCALE,
     "default_project_dir": "",
     "invert_scroll": "default",
     "monitor_pan_law_db": DEFAULT_MONITOR_PAN_LAW,
@@ -482,6 +484,8 @@ def _merge_structured(
         app_defaults["monitor_pan_law_db"] = format_monitor_pan_law_choice(
             app_defaults.get("monitor_pan_law_db", DEFAULT_MONITOR_PAN_LAW)
         )
+        if app_defaults.get("spectrogram_freq_scale") not in VALID_FREQ_SCALES:
+            app_defaults["spectrogram_freq_scale"] = DEFAULT_FREQ_SCALE
 
     # -- colors: replace wholesale --
     if "colors" in overrides and isinstance(overrides["colors"], list):
