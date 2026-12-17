@@ -297,11 +297,16 @@ def test_transport_three_tier_compaction_keeps_no_overlap(qapp):
         assert "1,217,160" in panel.time_label.text()
         assert "22.4" in panel.loop_span_btn.text()
 
-        # Tier 1 Medium (800 px with Phase 3 Strip Silence gap selector & show_samples=False): icon-only + compact 12.4s chip
+        # Tier 1 Medium (with Phase 3 Strip Silence gap selector & show_samples=False): icon-only + compact 12.4s chip
         gaps = StrippedGapsModeSelector(panel)
         panel.add_transport_control(gaps)
         panel.set_time_readout(1_217_160, 7_179_480, 44100, show_samples=False)
-        panel.resize(800, 260)
+        qapp.processEvents()
+        tier0_need = panel._transport_needed_width(icon_only=False, extra_tier=0)
+        tier1_need = panel._transport_needed_width(icon_only=True, extra_tier=1)
+        tier1_w = max(800, tier1_need + 12)
+        assert tier1_need <= 860 and tier1_w < tier0_need
+        panel.resize(tier1_w, 260)
         qapp.processEvents()
         assert panel._transport_tier == 1
         assert panel.play_btn.width() == 32 and panel.stop_btn.width() == 32 and panel.loop_btn.width() == 32

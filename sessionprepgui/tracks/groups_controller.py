@@ -228,6 +228,9 @@ class GroupsController(QObject):
         )
         match_combo.currentTextChanged.connect(lambda *_: self.sync_session_groups())
         table.setCellWidget(row, 4, match_combo)
+        needed_match_w = max(108, match_combo.sizeHint().width() + 26)
+        if table.columnWidth(4) < needed_match_w:
+            table.horizontalHeader().resizeSection(4, needed_match_w)
 
         table.setItem(row, 5, QTableWidgetItem(match_pattern))
         self._validate_pattern(row)

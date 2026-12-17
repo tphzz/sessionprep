@@ -35,7 +35,7 @@ from ..helpers import esc
 from ..theme import COLORS, REPORT_INSET
 from ..tracks.table_widgets import _HelpBrowser
 from .report import prepare_track_report, render_prepared_track_report, render_summary_html, select_report_source
-from .report_cards import compute_card_columns, min_wide_title_scope_width
+from .report_cards import compute_card_columns, min_compact_header_width, min_wide_title_scope_width
 from .report_normalization import resolve_disclosure_icon_svg
 from .report_style import REPORT_CONTENT_SCALE, configure_report_browser, wrap_report_html
 from .report_triage import (
@@ -686,7 +686,11 @@ class ReportBrowser(_HelpBrowser):
         fm = self._finding_font_metrics()
         if file_report and rows:
             compact_cols = compute_card_columns(rows, compact=True, action_size=self._repair_action_size, font_metrics=fm)
-            narrow_below = max(narrow_below, compact_cols.triage_w + compact_cols.repair_w + compact_cols.vis_w + compact_cols.help_w + 56)
+            narrow_below = max(
+                narrow_below,
+                compact_cols.triage_w + compact_cols.repair_w + compact_cols.vis_w + compact_cols.help_w + 56,
+                min_compact_header_width(rows, compact_cols.badge_w, fm),
+            )
         if file_report:
             wide_hdr, compact_hdr, _ = self._active_headers()
         else:

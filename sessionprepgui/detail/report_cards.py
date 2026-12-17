@@ -246,8 +246,15 @@ def _status_presentation(row: dict[str, Any]) -> tuple[str, str, str]:
     return base_label, style_key, _STRIPE_COLORS.get(key, COLORS["information"])
 
 
-def _badge_pill_html(label: str, style_key: str) -> str:
+def _badge_pill_html(label: str, style_key: str, *, allow_wrap: bool = False) -> str:
     fg, bg, border = _BADGE_STYLES.get(style_key, _BADGE_STYLES["information"])
+    if allow_wrap:
+        return (
+            '<table cellpadding="0" cellspacing="0" style="border-collapse:collapse;"><tr>'
+            f'<td style="background-color:{bg}; border:1px solid {border}; '
+            f'padding:1px 6px; color:{fg}; font-weight:600;">'
+            f"{esc(label)}</td></tr></table>"
+        )
     return (
         '<table cellpadding="0" cellspacing="0" style="border-collapse:collapse;"><tr>'
         f'<td style="background-color:{bg}; border:1px solid {border}; '
@@ -461,6 +468,25 @@ def min_wide_title_scope_width(rows: list[dict[str, Any]], font_metrics: Any = N
     return needed
 
 
+def min_compact_header_width(
+    rows: list[dict[str, Any]],
+    badge_w: int,
+    font_metrics: Any = None,
+) -> int:
+    """Return the minimum viewport width so compact card headers fit without horizontal scroll."""
+    needed = 0
+    for row in rows:
+        title = str(row.get("title") or "")
+        scope = _row_scope_text(row)
+        title_w = _measure_px(font_metrics, title) + 12
+        if scope and len(title) + len(scope) <= 36:
+            row_w = title_w + _measure_px(font_metrics, scope) + 30
+        else:
+            row_w = title_w
+        needed = max(needed, badge_w + row_w + 56)
+    return needed
+
+
 def _title_with_scope_html(row: dict[str, Any], *, compact: bool = False) -> str:
     title_html = f'<nobr><b>{esc(row["title"])}</b></nobr>'
     scope = _row_scope_text(row)
@@ -582,7 +608,7 @@ def _render_narrow_card(row: dict[str, Any], *, active_help: Any, action_size: A
     key = row["id"]
     badge_label, style_key, _stripe = _status_presentation(row)
     parts = [
-        f"<div>{_badge_pill_html(badge_label, style_key)}</div>",
+        f"<div>{_badge_pill_html(badge_label, style_key, allow_wrap=True)}</div>",
         f'<div style="margin-top:4px;"><b>{esc(row["title"])}</b></div>',
     ]
     if scope := _row_scope_text(row):

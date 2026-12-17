@@ -132,7 +132,7 @@ class GroupsTableWidget(QWidget):
         gh.setSectionResizeMode(4, QHeaderView.ResizeMode.Interactive)
         gh.resizeSection(4, 130)
         gh.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
-        gh.resizeSection(5, 108)
+        gh.resizeSection(5, max(108, self._table.fontMetrics().horizontalAdvance("contains") + 68))
         gh.setSectionResizeMode(6, QHeaderView.ResizeMode.Interactive)
         gh.resizeSection(6, 190)
         self._table.cellChanged.connect(self._on_cell_changed)
@@ -255,6 +255,9 @@ class GroupsTableWidget(QWidget):
         match_combo.currentTextChanged.connect(
             lambda *_: self.groups_changed.emit())
         self._table.setCellWidget(row, 5, match_combo)
+        needed_match_w = max(108, match_combo.sizeHint().width() + 26)
+        if self._table.columnWidth(5) < needed_match_w:
+            self._table.horizontalHeader().resizeSection(5, needed_match_w)
 
         self._table.setItem(row, 6, QTableWidgetItem(match_pattern))
         self._validate_pattern_cell(row)

@@ -78,7 +78,8 @@ class GroupsTabWidget(QWidget):
         gh.setSectionResizeMode(3, QHeaderView.ResizeMode.Interactive)
         gh.resizeSection(3, 140)
         gh.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
-        gh.resizeSection(4, 108)
+        match_w = max(108, table.fontMetrics().horizontalAdvance("contains") + 68)
+        gh.resizeSection(4, match_w)
         gh.setSectionResizeMode(5, QHeaderView.ResizeMode.Interactive)
         gh.resizeSection(5, 200)
         return table

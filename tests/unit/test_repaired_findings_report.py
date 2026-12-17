@@ -139,3 +139,28 @@ def test_spectrogram_hover_and_paint_share_the_visible_frequency_band(pair):
     assert issue_y_bounds(issue, 100, "spectrogram", 2, 40, 100, True) == (100, 100)
     assert issue_y_bounds(issue, 100, "waveform", 2, 0, 100, True) == (0, 50)
     assert issue_y_bounds(replace(issue, channel=1), 100, "waveform", 2, 0, 100, True) == (50, 100)
+
+
+def test_narrow_card_active_help_stays_inline_with_source_link_and_never_overflows(pair, qapp, form_font):
+    track, session = pair
+    view = ReportBrowser({})
+    try:
+        view.resize(400, 550)
+        view.show()
+        view.present_track(track, session, show_clean=False)
+        view.set_report_source(True)
+        view.set_active_help("subsonic")
+        qapp.processEvents()
+        assert view._layout == "narrow"
+        vis_span = view._anchor_positions["report-original:subsonic"]
+        help_span = view._anchor_positions["report-help:subsonic"]
+        vis_y = view.document().documentLayout().blockBoundingRect(view.document().findBlock(vis_span[0])).y()
+        help_y = view.document().documentLayout().blockBoundingRect(view.document().findBlock(help_span[0])).y()
+        assert abs(vis_y - help_y) <= 4
+        assert view.horizontalScrollBar().maximum() == 0
+
+        view.resize(210, 550)
+        qapp.processEvents()
+        assert view.horizontalScrollBar().maximum() == 0
+    finally:
+        view.close()
