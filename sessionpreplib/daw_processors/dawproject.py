@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+import io
 import logging
 import math
 import os
@@ -36,6 +37,12 @@ from ..strip_silence import (
     compute_strip_regions_for_file,
     compute_strip_regions_from_envelope,
 )
+from .dawproject_blank import (
+    BLANK_DAWPROJECT_DISPLAY_NAME,
+    BLANK_DAWPROJECT_INSTANCE_ID,
+    build_blank_dawproject_bytes,
+    build_blank_dawproject_folders,
+)
 from .dawproject_signal_flow import (
     DawprojectTemplateAudit,
     audit_dawproject_template,
@@ -63,6 +70,19 @@ from .dawproject_vst3 import (
 
 
 log = logging.getLogger(__name__)
+
+
+def _sanitize_dp_ceiling(value: Any, *, default: float = 6.0) -> float:
+    """Coerce *value* to a finite DAWproject fader ceiling within ``0.0..48.0 dB``."""
+    if isinstance(value, bool):
+        return default
+    try:
+        fval = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if not math.isfinite(fval):
+        return default
+    return max(0.0, min(48.0, fval))
 _model_registry_lock = RLock()
 
 
@@ -914,7 +934,13 @@ class DawProjectDawProcessor(DawProcessor):
     output_dialog_title: str = "Save DAWproject"
 
     @property
+    def is_blank_project(self) -> bool:
+        return self._is_blank_project
+
+    @property
     def template_identity(self) -> tuple[str, ...]:
+        if self._is_blank_project:
+            return ("dawproject", "__blank__")
         return ("dawproject", self._template_name, self._template_path)
 
     @property
@@ -932,17 +958,24 @@ class DawProjectDawProcessor(DawProcessor):
         template_name: str = "",
         template_path: str = "",
         template_fader_ceiling_db: float = 6.0,
+        is_blank_project: bool = False,
     ):
         self._instance_index = instance_index
-        self._template_name = template_name
-        self._template_path = template_path
+        self._is_blank_project = bool(is_blank_project)
+        self._template_name = BLANK_DAWPROJECT_DISPLAY_NAME if self._is_blank_project else template_name
+        self._template_path = "" if self._is_blank_project else template_path
         self._project_dir: str = ""
         self._strip_scope: str = STRIP_SCOPE_GROUP_OPT_IN
         self._strip_params: StripSilenceParams = StripSilenceParams()
-        if instance_index is not None:
+        safe_ceiling = _sanitize_dp_ceiling(template_fader_ceiling_db)
+        if self._is_blank_project:
+            self.id = BLANK_DAWPROJECT_INSTANCE_ID
+            self.name = f"DAWproject \u2013 {BLANK_DAWPROJECT_DISPLAY_NAME}"
+            self.fader_ceiling_db = safe_ceiling
+        elif instance_index is not None:
             self.id = f"dawproject_{instance_index}"
             self.name = f"DAWproject \u2013 {template_name}"
-            self.fader_ceiling_db = template_fader_ceiling_db
+            self.fader_ceiling_db = safe_ceiling
 
     # ── Factory ────────────────────────────────────────────────────────
 
@@ -950,32 +983,26 @@ class DawProjectDawProcessor(DawProcessor):
     def create_instances(
         cls, flat_config: dict[str, Any],
     ) -> list[DawProjectDawProcessor]:
-        """Create one processor instance per configured template.
-
-        Reads ``dawproject_templates`` from *flat_config*.  Each entry
-        is a dict with keys ``name``, ``template_path``, and optionally
-        ``fader_ceiling_db``.  Returns an empty list when no templates
-        are configured (the base "DAWproject" entry in the dropdown is
-        suppressed in that case).
-        """
+        """Create one processor instance per configured template plus optional Blank DAWproject."""
         templates = flat_config.get("dawproject_templates", [])
-        if not isinstance(templates, list):
-            return []
         instances: list[DawProjectDawProcessor] = []
-        for idx, tpl in enumerate(templates):
-            if not isinstance(tpl, dict):
-                continue
-            name = tpl.get("name", "").strip()
-            path = tpl.get("template_path", "").strip()
-            ceiling = float(tpl.get("fader_ceiling_db", 6.0))
-            if not name or not path:
-                continue
-            instances.append(cls(
-                instance_index=idx,
-                template_name=name,
-                template_path=path,
-                template_fader_ceiling_db=ceiling,
-            ))
+        if isinstance(templates, list):
+            for idx, tpl in enumerate(templates):
+                if not isinstance(tpl, dict):
+                    continue
+                name = str(tpl.get("name", "") or "").strip()
+                path = str(tpl.get("template_path", "") or "").strip()
+                ceiling = _sanitize_dp_ceiling(tpl.get("fader_ceiling_db", 6.0))
+                if not name or not path:
+                    continue
+                instances.append(cls(
+                    instance_index=idx,
+                    template_name=name,
+                    template_path=path,
+                    template_fader_ceiling_db=ceiling,
+                ))
+        if flat_config.get("dawproject_enable_blank_project", True):
+            instances.append(cls(is_blank_project=True, template_fader_ceiling_db=6.0))
         return instances
 
     # ── Config ─────────────────────────────────────────────────────────
@@ -995,6 +1022,11 @@ class DawProjectDawProcessor(DawProcessor):
     # ── Lifecycle ──────────────────────────────────────────────────────
 
     def check_connectivity(self) -> tuple[bool, str]:
+        if self._is_blank_project:
+            pdir = self._project_dir.strip()
+            if pdir and os.path.exists(pdir) and not os.path.isdir(pdir):
+                return False, f"DAWproject 'Project directory' is not a folder: {pdir}"
+            return True, "Blank DAWproject ready"
         audit = audit_dawproject_template(self._template_path, insert_track_trim=False, apply_trim_gain=False)
         if not audit.is_valid:
             return False, audit.errors[0] if audit.errors else "Invalid DAWproject template."
@@ -1035,6 +1067,7 @@ class DawProjectDawProcessor(DawProcessor):
             apply_trim_gain=bool(cfg.get("dawproject_apply_trim_gain", True)),
             track_sample_rates=tuple(rates),
             track_channel_counts=tuple(channels),
+            is_blank_project=self._is_blank_project,
         )
 
     @_with_model_registry
@@ -1044,25 +1077,28 @@ class DawProjectDawProcessor(DawProcessor):
         *,
         ignore_cache: bool = False,
     ) -> SessionContext:
-        try:
-            import dawproject as _dp  # noqa: F401
-        except ImportError as exc:
-            raise RuntimeError(
-                "dawproject package not installed. "
-                "Install SessionPrep with its gui extra."
-            ) from exc
+        if self._is_blank_project:
+            folders = build_blank_dawproject_folders(session)
+        else:
+            try:
+                import dawproject as _dp  # noqa: F401
+            except ImportError as exc:
+                raise RuntimeError(
+                    "dawproject package not installed. "
+                    "Install SessionPrep with its gui extra."
+                ) from exc
 
-        with zipfile.ZipFile(self._template_path) as template:
-            root, project = _load_template_project(template)
+            with zipfile.ZipFile(self._template_path) as template:
+                root, project = _load_template_project(template)
 
-        folders: list[dict[str, Any]] = []
-        self._walk_structure(
-            project.structure,
-            folders,
-            parent_id=None,
-            counter=[0],
-            is_cubase_app=is_cubase_template_app(root),
-        )
+            folders = []
+            self._walk_structure(
+                project.structure,
+                folders,
+                parent_id=None,
+                counter=[0],
+                is_cubase_app=is_cubase_template_app(root),
+            )
 
         # Preserve existing assignments, track order, and bus overrides where IDs still match
         dp_state = session.daw_state.get(self.id, {})
@@ -1174,7 +1210,8 @@ class DawProjectDawProcessor(DawProcessor):
             )]
 
         if (
-            self._template_path
+            not self._is_blank_project
+            and self._template_path
             and output_path
             and os.path.normcase(os.path.realpath(output_path))
             == os.path.normcase(os.path.realpath(self._template_path))
@@ -1186,7 +1223,16 @@ class DawProjectDawProcessor(DawProcessor):
             )]
 
         try:
-            template = zipfile.ZipFile(self._template_path)
+            if self._is_blank_project:
+                dp_state = session.daw_state.get(self.id, {})
+                raw_blank = build_blank_dawproject_bytes(
+                    session,
+                    list(dp_state.get("folders") or ()),
+                    project_name=session.project_name,
+                )
+                template = zipfile.ZipFile(io.BytesIO(raw_blank))
+            else:
+                template = zipfile.ZipFile(self._template_path)
         except (OSError, zipfile.BadZipFile) as exc:
             return [DawCommandResult(DawCommand("load_template", "", {}), False, str(exc))]
         with template:
@@ -1371,7 +1417,7 @@ class DawProjectDawProcessor(DawProcessor):
     ) -> None:
         try:
             path = Path(output_path)
-            if path.resolve() == Path(template.filename).resolve():
+            if template.filename is not None and path.resolve() == Path(template.filename).resolve():
                 raise ValueError("Choose a different output path to preserve the DAWproject template.")
             path.parent.mkdir(parents=True, exist_ok=True)
             telemetry = _DawprojectPatchTelemetry()

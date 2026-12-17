@@ -44,11 +44,15 @@ def qapp():
 
 @pytest.fixture
 def app_config(monkeypatch, tmp_path):
+    from sessionpreplib.daw_processors import protools as _pt_mod
+
+    monkeypatch.setattr(_pt_mod, "PROTOOLS_PTSL_UI_ENABLED", True)
     monkeypatch.setattr(settings, "get_app_dir", lambda: str(tmp_path / "settings"))
     config = settings.build_defaults()
     preset = config["config_presets"]["Default"]
     preset["daw_processors"]["protools"].update(
         protools_transfer_backend="ptsl_hybrid",
+        protools_enable_blank_project=False,
         protools_project_dir=str(tmp_path / "protools-default"),
         protools_temp_dir=str(tmp_path / "protools-temp-default"),
         protools_port=31416,
@@ -683,7 +687,7 @@ def test_removing_last_pro_tools_template_pins_the_empty_list(
 
     def edit(dialog):
         templates = dialog._cfg_daw_custom_widgets["protools"]
-        templates._table.item(0, 1).setText("Updated Template")
+        templates._table.item(0, 0).setText("Updated Template")
 
     _save_preferences(project, monkeypatch, edit)
 

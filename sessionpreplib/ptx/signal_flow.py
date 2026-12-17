@@ -19,6 +19,7 @@ from ..signal_flow import (
     TrimPluginInfo,
     build_signal_flow,
     pan_gains,
+    protools_host_limits,
 )
 from ..signal_flow.trim_codecs import select_preferred_trim_donor
 from ptxlib import (
@@ -187,6 +188,7 @@ def build_annotated_signal_flow(
     preferred_trim_plugin: str = "auto",
     allow_donorless_synthesis: bool = False,
     aax_availability: AaxTrimAvailability | None = None,
+    fader_ceiling_db: float = 12.0,
     progress_cb: Callable[[int, int, str], None] | None = None,
     cancel_cb: Callable[[], bool] | None = None,
 ) -> SignalFlowGraph:
@@ -208,7 +210,7 @@ def build_annotated_signal_flow(
         mixer,
         leaf_audio=leaf_audio,
         config=cfg,
-        host_limits=PROTOOLS_GAIN_LIMITS,
+        host_limits=protools_host_limits(fader_ceiling_db),
         pan_law_db=pan_law_db,
         stage_bus_faders=stage_bus_faders,
         attenuate_only=attenuate_only,

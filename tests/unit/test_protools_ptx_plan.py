@@ -167,6 +167,7 @@ def test_explicit_ptxt_path_cross_platform_offline_connectivity_and_fetch(tmp_pa
         "Pro Tools \u2013 bnz / LegacyTpl",
         "Pro Tools \u2013 Mix",
         "Pro Tools \u2013 Mix",
+        "Pro Tools \u2013 Blank Pro Tools Project",
     ]
     proc_a, proc_b = instances[1], instances[2]
     assert proc_a.template_identity != proc_b.template_identity

@@ -66,6 +66,7 @@ from ..state import WorkspaceState
 from ..theme import COLORS, PT_DEFAULT_COLORS
 from ..tracks.group_utils import group_color_map, normalize_session_groups, tint_group_color
 from ..tracks.table_widgets import _PHASE_SETUP, _SETUP_RIGHT_PLACEHOLDER, _SETUP_RIGHT_TREE
+from .capabilities import coerce_gui_daw_config
 from .page import DawSetupPage
 from .signal_flow_controller import SignalFlowController
 from .strip_controller import StripSilencePreviewController
@@ -209,7 +210,7 @@ class DawTransferController(QObject):
 
     def _on_strip_session_defaults_saved(self) -> None:
         """Immediately apply session-local Strip Silence defaults to active DAW processors."""
-        flat = self._state.flat_config()
+        flat = coerce_gui_daw_config(self._state.flat_config())
         for dp in self._state.daw_processors:
             dp.configure(flat)
         if self._state.active_daw_processor is not None:
@@ -233,8 +234,12 @@ class DawTransferController(QObject):
     @Slot()
     def on_prepare_completed(self) -> None:
         """Refresh Phase 3 routing tree, summary bar, and Strip Silence cache after Prepare."""
+        self._refresh_auto_blank_folders()
+        if getattr(self._state.active_daw_processor, "is_blank_project", False):
+            self.signal_flow_ctrl.sync_from_session()
         self.populate_folder_tree()
         self._refresh_active_daw_summary_text()
+        self.update_lifecycle_buttons()
         self.signal_flow_ctrl.mark_stale()
         self.strip_ctrl.invalidate_audio_cache()
 
@@ -312,6 +317,7 @@ class DawTransferController(QObject):
     def _protools_ptx_options(self) -> dict[str, Any]:
         flat = self._state.flat_config()
         gs_mode = self._state.gain_staging_mode
+        pt = self.signal_flow_ctrl.active_protools_processor()
         preserve = gs_mode == GAIN_STAGING_PRESERVE_MIX
         preset_mode = str(flat.get("protools_gain_mode", "clip_gain_and_fader"))
         return {
@@ -326,6 +332,8 @@ class DawTransferController(QObject):
             "group_type": str(flat.get("protools_group_type", "Mix/Edit")),
             "stage_bus_faders": (gs_mode != GAIN_STAGING_OFF) and bool(flat.get("protools_stage_bus_faders", True)),
             "pan_law_db": float(flat.get("protools_pan_law_db", -3.0)),
+            "fader_ceiling_db": float(pt.fader_ceiling_db) if pt is not None else 12.0,
+            "is_blank_project": bool(pt.is_blank_project) if pt is not None else False,
             "remove_unused_aux_tracks": bool(flat.get("protools_remove_unused_aux_tracks", True)),
         }
 
@@ -347,6 +355,7 @@ class DawTransferController(QObject):
             "pan_law_db": float(flat.get("dawproject_pan_law_db", -3.0)),
             "remove_unused_buses": bool(flat.get("dawproject_remove_unused_buses", True)),
             "fader_ceiling_db": float(dp.fader_ceiling_db) if dp is not None else 6.0,
+            "is_blank_project": bool(dp.is_blank_project) if dp is not None else False,
         }
 
     def _reaper_options(self) -> dict[str, Any]:
@@ -591,7 +600,14 @@ class DawTransferController(QObject):
             trim_s = f"{donor} ({mode_tag} \u00b7 VST2 excluded)"
         else:
             trim_s = "No VST3 donor (VST2 excluded)"
-            no_donor_msg = "No VST3 Trim donor in template (VST2 excluded) \u2014 Slot 1 insert skipped"
+            if opts.get("is_blank_project"):
+                no_donor_msg = (
+                    ""
+                    if not is_trim_mode
+                    else "Blank DAWproject has no template VST3 donor \u2014 Slot 1 insert skipped"
+                )
+            else:
+                no_donor_msg = "No VST3 Trim donor in template (VST2 excluded) \u2014 Slot 1 insert skipped"
         if not self._last_dawproject_audit_warnings:
             self.page.set_dawproject_donor_warning(no_donor_msg)
         is_unity_bus = (not opts.get("preserve_balance", True)) or opts["gain_mode"] in ("trim_unity", "clip_gain_unity")
@@ -608,11 +624,18 @@ class DawTransferController(QObject):
         strip_s = self.strip_ctrl.format_summary_fragment()
         rep_s = self._repaired_wav_summary_fragment()
         extras = "".join(f"  \u00b7  {frag}" for frag in (rep_s, strip_s) if frag)
+        prefix = "DAWproject (Blank)" if opts.get("is_blank_project") else "DAWproject"
         mode_s = self._format_gain_mode_summary(opts)
-        summary = (
-            f"DAWproject: Mode: {mode_s}  \u00b7  VST3 Trim: {trim_s}  \u00b7  "
-            f"Bus staging: {bus_s}  \u00b7  Prune orphan buses: {prune_s}{extras}"
-        )
+        if opts.get("is_blank_project"):
+            summary = (
+                f"{prefix}: Mode: {mode_s}  \u00b7  VST3 Trim: {trim_s}  \u00b7  "
+                f"Bus staging: {bus_s}  \u00b7  Auto-submix folders \u2192 Master{extras}"
+            )
+        else:
+            summary = (
+                f"{prefix}: Mode: {mode_s}  \u00b7  VST3 Trim: {trim_s}  \u00b7  "
+                f"Bus staging: {bus_s}  \u00b7  Prune orphan buses: {prune_s}{extras}"
+            )
         self.page.ptx_summary_label.setText(summary)
         self.page.ptx_summary_label.setToolTip(summary)
         self._sync_fader_only_warning(opts)
@@ -758,19 +781,46 @@ class DawTransferController(QObject):
         elif mode == "protools":
             self._refresh_protools_summary_text()
 
+    def _refresh_auto_blank_folders(self) -> None:
+        """Sync auto-generated blank-project folders from live session groups once manifest exists."""
+        session = self._state.session
+        proc = self._state.active_daw_processor
+        if session is None or proc is None or not getattr(proc, "is_blank_project", False):
+            return
+        if not (
+            _is_offline_ptx_processor(proc)
+            or _is_dawproject_processor(proc)
+            or _is_logic_processor(proc)
+            or _is_studiopro_processor(proc)
+            or _is_cubase_processor(proc)
+        ):
+            return
+        if not session.transfer_manifest:
+            return
+        gui_cfg = session.config.get("gui")
+        gui_dict = dict(gui_cfg) if isinstance(gui_cfg, dict) else {}
+        gui_dict["groups"] = normalize_session_groups(self._state.config, self._state.session_groups)
+        gui_dict["colors"] = deepcopy(self._state.config.get("colors", PT_DEFAULT_COLORS))
+        session.config["gui"] = gui_dict
+        proc.fetch(session)
+
     def on_phase_entered(self) -> None:
         """Evaluate Phase 3 default UI state (such as Strip Silence waveform auto-expand)."""
         if self._state.session is not None:
+            self._refresh_auto_blank_folders()
             if self.signal_flow_ctrl.current_topology is None:
                 self.sync_protools_ui_mode()
                 if (
                     self.signal_flow_ctrl.active_daw_mode() in ("reaper", "logic", "studiopro", "cubase")
-                    and self._state.session.transfer_manifest
-                ):
+                    or bool(getattr(self._state.active_daw_processor, "is_blank_project", False))
+                ) and self._state.session.transfer_manifest:
                     self.populate_folder_tree()
             elif self._state.session.transfer_manifest:
+                if getattr(self._state.active_daw_processor, "is_blank_project", False):
+                    self.signal_flow_ctrl.sync_from_session()
                 self.populate_folder_tree()
                 self._refresh_active_daw_summary_text()
+            self.update_lifecycle_buttons()
         self.strip_ctrl.maybe_auto_expand_for_strip_silence()
 
     def _sync_offline_template_mode(
@@ -788,11 +838,13 @@ class DawTransferController(QObject):
 
     def sync_protools_ui_mode(self) -> None:
         mode = self.signal_flow_ctrl.active_daw_mode()
+        pt = self.signal_flow_ctrl.active_protools_processor()
+        dp = self.signal_flow_ctrl.active_dawproject_processor()
         rp = self.signal_flow_ctrl.active_reaper_processor()
         lp = self.signal_flow_ctrl.active_logic_processor()
         sp = self.signal_flow_ctrl.active_studiopro_processor()
         cb = self.signal_flow_ctrl.active_cubase_processor()
-        is_blank = any(bool(p.is_blank_project) for p in (rp, lp, sp, cb) if p is not None)
+        is_blank = any(bool(p.is_blank_project) for p in (pt, dp, rp, lp, sp, cb) if p is not None)
         self.page.set_daw_mode(mode, is_blank_project=is_blank)
         self.page.edit_config_btn.setEnabled(self._state.session is not None)
         if mode not in ("dawproject", "reaper", "logic", "studiopro", "cubase"):
@@ -805,10 +857,9 @@ class DawTransferController(QObject):
             self.strip_ctrl.on_daw_mode_deactivated()
             return
         if self._state.session is not None:
-            for blank_p in (lp, sp, cb):
-                if blank_p is not None and blank_p.is_blank_project:
-                    if not (self._state.session.daw_state.get(blank_p.id) or {}).get("folders"):
-                        blank_p.fetch(self._state.session)
+            self._refresh_auto_blank_folders()
+            if is_blank and (self._state.session.daw_state.get(getattr(self._state.active_daw_processor, "id", "")) or {}).get("folders"):
+                self.page.right_stack.setCurrentIndex(_SETUP_RIGHT_TREE)
         self.signal_flow_ctrl.sync_from_session()
         dispatch: dict[str, tuple[Callable[[], None], Callable[[], None]]] = {
             "dawproject": (self._refresh_dawproject_readiness, self._sync_dawproject_summary),
@@ -821,6 +872,7 @@ class DawTransferController(QObject):
             self._sync_offline_template_mode(*dispatch[mode])
             return
         self._refresh_protools_summary_text()
+        self.update_lifecycle_buttons()
 
     def _refresh_protools_summary_text(self) -> None:
         if self.signal_flow_ctrl.active_daw_mode() != "protools":
@@ -830,22 +882,33 @@ class DawTransferController(QObject):
         grp_s = f"On ({opts['group_type']})" if opts["auto_group_folders"] else "Off"
         vca_s = " + VCAs" if (opts["auto_group_folders"] and opts["link_template_vcas"]) else ""
         is_unity_bus = (not opts.get("preserve_balance", True)) or opts["gain_mode"] == "clip_gain_unity"
+        ceil_s = f"+{opts['fader_ceiling_db']:.1f} dB"
         bus_s = (
             "On (0 dB faders)"
             if (opts["stage_bus_faders"] and is_unity_bus)
-            else f"On ({opts['pan_law_db']:.1f} dB pan law)" if opts["stage_bus_faders"]
+            else f"On ({ceil_s} \u00b7 {opts['pan_law_db']:.1f} dB pan law)" if opts["stage_bus_faders"]
             else "Off"
         )
+        is_blank = bool(opts.get("is_blank_project", False))
         is_offline = _is_offline_ptx_processor(self._state.active_daw_processor)
-        prefix = "Pro Tools (Offline .ptx)" if is_offline else "Pro Tools (Live PTSL + .ptx)"
+        if is_blank:
+            prefix = "Pro Tools (Offline Blank)"
+        else:
+            prefix = "Pro Tools (Offline .ptx)" if is_offline else "Pro Tools (Live PTSL + .ptx)"
         strip_s = self.strip_ctrl.format_summary_fragment()
         rep_s = self._repaired_wav_summary_fragment()
         extras = "".join(f"  \u00b7  {frag}" for frag in (rep_s, strip_s) if frag)
         mode_s = self._format_gain_mode_summary(opts)
-        summary = (
-            f"{prefix}: Gain: {mode_s}  \u00b7  Auto-route: {route_s}  \u00b7  "
-            f"Groups: {grp_s}{vca_s}  \u00b7  Bus staging: {bus_s}{extras}"
-        )
+        if is_blank:
+            summary = (
+                f"{prefix}: Gain: {mode_s}  \u00b7  Bus staging: {bus_s}  \u00b7  "
+                f"Blank project \u2014 auto-folders from SessionPrep groups{extras}"
+            )
+        else:
+            summary = (
+                f"{prefix}: Gain: {mode_s}  \u00b7  Auto-route: {route_s}  \u00b7  "
+                f"Groups: {grp_s}{vca_s}  \u00b7  Bus staging: {bus_s}{extras}"
+            )
         self.page.ptx_summary_label.setText(summary)
         self.page.ptx_summary_label.setToolTip(summary)
         self._sync_fader_only_warning(opts)
@@ -866,8 +929,9 @@ class DawTransferController(QObject):
             return
         ok, message = proc.check_connectivity()
         self._offline_ptx_ready = bool(ok)
+        is_blank = bool(getattr(proc, "is_blank_project", False))
         if ok:
-            self.page.daw_check_label.setText("\u25cf Offline .ptx ready")
+            self.page.daw_check_label.setText("\u25cf Blank project ready" if is_blank else "\u25cf Offline .ptx ready")
             self.page.daw_check_label.setStyleSheet(f"color: {COLORS['clean']};")
             ptxt = proc.resolve_template_ptxt_path() if hasattr(proc, "resolve_template_ptxt_path") else None
             self.page.daw_check_label.setToolTip(str(ptxt) if ptxt else message)
@@ -931,15 +995,22 @@ class DawTransferController(QObject):
         if audit.warnings:
             n_warn = len(audit.warnings)
             word = "warning" if n_warn == 1 else "warnings"
-            self.page.daw_check_label.setText(f"\u25b2 Template audit ({n_warn})")
-            self.page.daw_check_label.setStyleSheet("color: #e6a23c;")
+            if audit.is_blank_project:
+                self.page.daw_check_label.setText("\u25cf Blank project ready")
+                self.page.daw_check_label.setStyleSheet(f"color: {COLORS['clean']};")
+                body = audit.warnings[0] if n_warn == 1 else "\n     \u00b7 ".join(audit.warnings)
+                self.page.set_dawproject_donor_warning(body)
+            else:
+                self.page.daw_check_label.setText(f"\u25b2 Template audit ({n_warn})")
+                self.page.daw_check_label.setStyleSheet("color: #e6a23c;")
+                body = audit.warnings[0] if n_warn == 1 else "\n     \u00b7 ".join(audit.warnings)
+                self.page.set_dawproject_donor_warning(f"Template audit ({n_warn} {word}): {body}")
             self.page.daw_check_label.setToolTip("\n".join(audit.warnings))
-            body = audit.warnings[0] if n_warn == 1 else "\n     \u00b7 ".join(audit.warnings)
-            self.page.set_dawproject_donor_warning(f"Template audit ({n_warn} {word}): {body}")
         else:
-            self.page.daw_check_label.setText("\u25cf Template ready")
+            lbl = "\u25cf Blank project ready" if audit.is_blank_project else "\u25cf Template ready"
+            self.page.daw_check_label.setText(lbl)
             self.page.daw_check_label.setStyleSheet(f"color: {COLORS['clean']};")
-            self.page.daw_check_label.setToolTip(audit.template_path)
+            self.page.daw_check_label.setToolTip(audit.template_path or "Blank DAWproject")
             self._sync_dawproject_summary()
 
     def _refresh_reaper_readiness(self) -> None:
@@ -1142,7 +1213,9 @@ class DawTransferController(QObject):
 
     def configure_daw_processors(self) -> None:
         """Rebuild DAW processor list from the current flat config."""
-        processors = create_runtime_daw_processors(self._state.flat_config(), include_disabled=True)
+        processors = create_runtime_daw_processors(
+            coerce_gui_daw_config(self._state.flat_config()), include_disabled=True,
+        )
         previous = self._state.daw_template_bindings
         self._state.daw_template_bindings = {dp.id: dp.template_identity for dp in processors}
         self._state.daw_processors = [dp for dp in processors if dp.enabled]
@@ -1189,7 +1262,7 @@ class DawTransferController(QObject):
         previous = {
             dp.id: dp.template_identity
             for dp in create_runtime_daw_processors(
-                flatten_structured_config(saved_config), include_disabled=True
+                coerce_gui_daw_config(flatten_structured_config(saved_config)), include_disabled=True,
             )
         }
         return self.rebind_daw_state(daw_state, previous), self.matching_daw_id(active_id, previous)
@@ -1256,7 +1329,9 @@ class DawTransferController(QObject):
 
         has_processor = self._state.active_daw_processor is not None
         is_auto_blank = (
-            _is_logic_processor(self._state.active_daw_processor)
+            _is_offline_ptx_processor(self._state.active_daw_processor)
+            or _is_dawproject_processor(self._state.active_daw_processor)
+            or _is_logic_processor(self._state.active_daw_processor)
             or _is_studiopro_processor(self._state.active_daw_processor)
             or _is_cubase_processor(self._state.active_daw_processor)
         ) and bool(getattr(self._state.active_daw_processor, "is_blank_project", False))
@@ -1900,7 +1975,9 @@ class DawTransferController(QObject):
         if not session or not processor:
             return
         dp_state = session.daw_state.get(processor.id, {})
-        children_map = _build_folder_children_map(dp_state.get("folders", []))
+        folders = dp_state.get("folders", [])
+        self.page.right_stack.setCurrentIndex(_SETUP_RIGHT_TREE if folders else _SETUP_RIGHT_PLACEHOLDER)
+        children_map = _build_folder_children_map(folders)
         folder_tracks = _build_folder_tracks_map(
             dp_state.get("assignments", {}), dp_state.get("track_order", {})
         )
@@ -1958,8 +2035,13 @@ class DawTransferController(QObject):
         donor = getattr(topo, "donor_plugin_name", None) if topo is not None else None
         has_cal = bool(getattr(topo, "has_calibrated_donor", False))
         is_routing = folder.get("folder_type") == "routing"
-        bus_name = getattr(meta, "bus_channel_name", None) if meta is not None else None
-        ch_txt = f"Ch: {bus_name}" if bus_name else ("None (Basic)" if not is_routing else "\u2014")
+        bus_name = (
+            (getattr(meta, "bus_channel_name", None) if meta is not None else None)
+            or (str(folder.get("bus_name") or folder.get("name") or "") if folder.get("is_blank_auto") else None)
+        )
+        ch_txt = f"Submix: {bus_name}" if (folder.get("is_blank_auto") and bus_name) else (
+            f"Ch: {bus_name}" if bus_name else ("None (Basic)" if not is_routing else "\u2014")
+        )
         item.setText(1, ch_txt)
         item.setForeground(1, QColor(COLORS["text"] if bus_name else COLORS["metadata"]))
 
@@ -1969,16 +2051,28 @@ class DawTransferController(QObject):
             trim_txt = "Insert off (Clip Gain)" if (is_clip_mode and member_count > 0) else "Insert off"
             trim_col = COLORS["dim"]
         elif topo is None or member_count == 0:
-            trim_txt, trim_col = "\u2014", COLORS["dim"]
+            trim_txt = (
+                "Skipped (Clip Gain)"
+                if (folder.get("is_blank_auto") and not donor and is_clip_mode)
+                else ("Fader fallback" if (folder.get("is_blank_auto") and not donor) else "\u2014")
+            )
+            trim_col = COLORS["dim"]
         elif donor:
             tag = "calibrated" if (opts["apply_trim_gain"] and has_cal and is_trim_mode) else "0.0 dB"
             trim_txt, trim_col = f"Children: {donor} (VST3, {tag})", COLORS["clean"]
         else:
-            trim_txt, trim_col = "No VST3 donor", COLORS["attention"]
+            if folder.get("is_blank_auto") and is_clip_mode:
+                trim_txt, trim_col = "Skipped (Clip Gain)", COLORS["dim"]
+            else:
+                trim_txt = "Fader fallback (No donor)" if folder.get("is_blank_auto") else "No VST3 donor"
+                trim_col = COLORS["attention"]
         item.setText(2, trim_txt)
         item.setForeground(2, QColor(trim_col))
 
-        chain = getattr(meta, "output_chain", "") if meta is not None else ""
+        chain = (
+            (getattr(meta, "output_chain", "") if meta is not None else "")
+            or (str(folder.get("output_bus_name") or "Master") if folder.get("is_blank_auto") else "")
+        )
         prefix = "Walks up \u2192 " if (not is_routing and chain) else ("\u2192 " if chain else "")
         prune_note = ""
         if not has_subtree_tracks:
@@ -2171,7 +2265,10 @@ class DawTransferController(QObject):
         meta = topo.lookup(str(folder.get("id", "")), str(folder.get("name", ""))) if topo else None
         opts = self._protools_ptx_options()
         is_routing = folder.get("folder_type") == "routing"
-        in_bus_val = getattr(meta, "input_bus", None) if meta is not None else None
+        in_bus_val = (
+            (getattr(meta, "input_bus", None) if meta is not None else None)
+            or (str(folder.get("input_bus_name") or folder.get("name") or "") if folder.get("is_blank_auto") else None)
+        )
         in_bus = f"Bus: {in_bus_val}" if in_bus_val else ("None (Basic)" if not is_routing else "\u2014")
         item.setText(1, in_bus)
         item.setForeground(1, QColor(COLORS["text"] if in_bus_val else COLORS["metadata"]))
@@ -2181,8 +2278,12 @@ class DawTransferController(QObject):
         if not opts["auto_group_folders"]:
             grp_txt, grp_col = "Auto-grouping off", COLORS["dim"]
         elif member_count > 0:
-            grp_txt = f"Group: {folder['name']} \u2192 {vca}" if vca else f"Group: {folder['name']} (no VCA)"
-            grp_col = COLORS["clean"] if vca else COLORS["metadata"]
+            if vca:
+                grp_txt, grp_col = f"Group: {folder['name']} \u2192 {vca}", COLORS["clean"]
+            elif folder.get("is_blank_auto"):
+                grp_txt, grp_col = f"Group: {folder['name']} ({opts['group_type']})", COLORS["metadata"]
+            else:
+                grp_txt, grp_col = f"Group: {folder['name']} (no VCA)", COLORS["metadata"]
         elif vca:
             grp_txt, grp_col = f"VCA: {vca} (0 tracks)", COLORS["dim"]
         else:
@@ -2190,7 +2291,10 @@ class DawTransferController(QObject):
         item.setText(2, grp_txt)
         item.setForeground(2, QColor(grp_col))
 
-        route_txt = getattr(meta, "output_chain", "") if meta is not None else ""
+        route_txt = (
+            (getattr(meta, "output_chain", "") if meta is not None else "")
+            or (f"\u2192 {folder.get('output_bus_name') or 'Out 1-2'}" if folder.get("is_blank_auto") else "")
+        )
         item.setText(3, route_txt)
         item.setForeground(3, QColor(COLORS["metadata"] if populated else COLORS["dim"]))
 
@@ -2334,7 +2438,9 @@ class DawTransferController(QObject):
             rbus = (
                 getattr(meta, "resolved_routing_channel_name", None)
                 or getattr(meta, "bus_channel_name", None)
-            ) if meta is not None else None
+            ) if meta is not None else (
+                str(folder.get("bus_name") or folder.get("name") or "") if folder.get("is_blank_auto") else None
+            )
             track_item.setText(3, f"Route \u2192 Ch: {rbus}" if rbus else "\u2014")
             track_item.setForeground(3, QColor(COLORS["text"] if rbus else COLORS["metadata"]))
             return
@@ -2368,7 +2474,10 @@ class DawTransferController(QObject):
         grp_lbl = f"member of {folder['name']}" if opts["auto_group_folders"] else "\u2014"
         track_item.setText(2, grp_lbl)
         track_item.setForeground(2, QColor(COLORS["metadata"] if opts["auto_group_folders"] else COLORS["dim"]))
-        rbus = getattr(meta, "resolved_routing_bus", None) if meta is not None else None
+        rbus = (
+            (getattr(meta, "resolved_routing_bus", None) if meta is not None else None)
+            or (str(folder.get("input_bus_name") or folder.get("name") or "") if folder.get("is_blank_auto") else None)
+        )
         if opts["auto_route"] and rbus:
             track_item.setText(3, f"Auto-route \u2192 Bus: {rbus}")
             track_item.setForeground(3, QColor(COLORS["text"]))
@@ -2753,7 +2862,10 @@ def _is_offline_ptx_processor(processor: Any) -> bool:
     return (
         processor is not None
         and str(getattr(processor, "id", "")).startswith("protools")
-        and getattr(processor, "transfer_backend", "offline_ptx") == "offline_ptx"
+        and (
+            bool(getattr(processor, "is_blank_project", False))
+            or getattr(processor, "transfer_backend", "offline_ptx") == "offline_ptx"
+        )
     )
 
 

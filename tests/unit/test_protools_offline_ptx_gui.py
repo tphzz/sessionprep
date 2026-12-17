@@ -11,9 +11,19 @@ import pytest
 
 pytest.importorskip("PySide6")
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QApplication, QComboBox, QFileDialog, QMessageBox, QStackedWidget, QTreeWidget
+from PySide6.QtWidgets import (
+    QApplication,
+    QComboBox,
+    QDoubleSpinBox,
+    QFileDialog,
+    QLineEdit,
+    QMessageBox,
+    QStackedWidget,
+    QTreeWidget,
+)
 
 from sessionpreplib.config import classify_structured_config_change, validate_structured_config
+from sessionpreplib.daw_processors import protools as _pt_mod
 from sessionpreplib.daw_processors.protools import (
     ProToolsDawProcessor,
     default_protools_templates_dir,
@@ -125,7 +135,8 @@ def test_transfer_backend_config_impact_and_ptxt_path_validation():
     assert any("protools_templates[0]" in e.key for e in validate_structured_config(p_b))
 
 
-def test_protools_prefs_transfer_mode_disables_all_7_ptsl_params_and_dirty_tracking(qapp):
+def test_protools_prefs_transfer_mode_disables_all_7_ptsl_params_and_dirty_tracking(qapp, monkeypatch):
+    monkeypatch.setattr(_pt_mod, "PROTOOLS_PTSL_UI_ENABLED", True)
     cfg = build_defaults()
     preset = cfg["config_presets"]["Default"]
     tree, stack = QTreeWidget(), QStackedWidget()
@@ -169,40 +180,42 @@ def test_protools_prefs_transfer_mode_disables_all_7_ptsl_params_and_dirty_track
         _dispose(tree, stack, dlg)
 
 
-def test_protools_templates_widget_3_columns_browse_clear_deselect_and_remove(qapp, monkeypatch):
+def test_protools_templates_widget_4_columns_browse_and_remove(qapp, monkeypatch):
+    monkeypatch.setattr(platform, "system", lambda: "Windows")
     w = ProToolsTemplatesWidget()
     try:
-        monkeypatch.setattr(platform, "system", lambda: "Windows")
         w.set_templates([
             {"group": "bnz", "name": "MixA", "ptxt_path": "D:/Templates/MixA.ptxt"},
-            {"group": "Mixing", "name": "MixB"},
+            {"group": "Mixing", "name": "MixB", "fader_ceiling_db": 6.0},
         ])
-        assert w._table.columnCount() == 3 and "Auto" in w._table.item(1, 2).text()
+        assert w._table.columnCount() == 4
+        assert [w._table.horizontalHeaderItem(c).text() for c in range(4)] == [
+            "Name", "Template Path", "Fader Ceiling (dB)", "Template Group",
+        ]
+        assert not w._table.horizontalHeader().highlightSections()
         assert w.get_templates() == [
-            {"group": "bnz", "name": "MixA", "ptxt_path": "D:/Templates/MixA.ptxt"},
-            {"group": "Mixing", "name": "MixB"},
+            {"name": "MixA", "fader_ceiling_db": 12.0, "ptxt_path": "D:/Templates/MixA.ptxt", "group": "bnz"},
+            {"name": "MixB", "fader_ceiling_db": 6.0, "group": "Mixing"},
         ]
 
-        # Selection enables Browse/Clear; Clear Path reverts row 0; clearing selection disables buttons!
-        w._table.selectRow(0)
-        assert w._browse_btn.isEnabled() and w._clear_btn.isEnabled() and w._remove_btn.isEnabled()
-        w._on_clear_path()
-        assert w.get_templates()[0] == {"group": "bnz", "name": "MixA"} and not w._clear_btn.isEnabled()
-        w._table.selectionModel().clearSelection()
-        assert not w._browse_btn.isEnabled() and not w._remove_btn.isEnabled()
+        # Clearing inline QLineEdit reverts row 0 to group+name resolution while keeping fader ceiling
+        row0_edit = w._table.cellWidget(0, 1).findChild(QLineEdit)
+        assert row0_edit is not None
+        row0_edit.setText("")
+        assert w.get_templates()[0] == {"name": "MixA", "fader_ceiling_db": 12.0, "group": "bnz"}
 
-        # Add + Browse auto-fills empty Template Name from .ptxt stem, then Remove deletes row
+        # Add + Browse auto-fills empty Name from .ptxt stem, then Remove deletes row
         w._on_add()
-        w._table.selectRow(2)
+        row2_edit = w._table.cellWidget(2, 1).findChild(QLineEdit)
+        assert row2_edit is not None
         monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *a, **k: ("/studio/NewMix.ptxt", ""))
-        w._on_browse_ptxt()
-        assert w.get_templates()[2] == {"group": "", "name": "NewMix", "ptxt_path": "/studio/NewMix.ptxt"}
+        w._browse_for_edit(row2_edit)
+        assert w.get_templates()[2] == {
+            "name": "NewMix", "fader_ceiling_db": 12.0, "ptxt_path": "/studio/NewMix.ptxt", "group": "",
+        }
+        w._table.setCurrentCell(2, 0)
         w._on_remove()
         assert len(w.get_templates()) == 2
-
-        monkeypatch.setattr(platform, "system", lambda: "Linux")
-        w.set_templates([{"group": "Linux", "name": "MixL"}])
-        assert "Linux" in w._table.item(0, 2).text() and w.get_templates() == [{"group": "Linux", "name": "MixL"}]
     finally:
         _dispose(w)
 
@@ -267,8 +280,13 @@ def test_phase3_offline_ptx_ready_not_ready_stale_race_fetch_and_switch(qapp, tm
         assert ctrl.page.daw_check_label.text() == "\u25b2 Offline .ptx not ready"
         assert ctrl.page.offline_not_ready_banner.isVisibleTo(ctrl.page) and not ctrl.page.transfer_action.isEnabled()
 
-        # Switch Offline Not-Ready -> DAWproject -> Offline Not-Ready hides & restores banner cleanly
-        ctrl.page.daw_combo.setCurrentIndex(1)
+        # Switch Offline Not-Ready -> ready DAWproject -> Offline Not-Ready hides & restores banner cleanly
+        dp_idx = next(
+            i for i in range(ctrl.page.daw_combo.count())
+            if ctrl.page.daw_combo.itemText(i).startswith("DAWproject")
+            and "Blank" not in ctrl.page.daw_combo.itemText(i)
+        )
+        ctrl.page.daw_combo.setCurrentIndex(dp_idx)
         assert not ctrl.page.offline_not_ready_banner.isVisibleTo(ctrl.page)
         ctrl.page.daw_combo.setCurrentIndex(0)
         assert ctrl.page.offline_not_ready_banner.isVisibleTo(ctrl.page)
@@ -336,8 +354,9 @@ def test_protools_templates_browse_starts_at_os_default_location(
             {"group": "bnz", "name": "Explicit", "ptxt_path": "~/custom/Mix.ptxt"},
         ])
         for row in range(5):
-            w._table.selectRow(row)
-            w._on_browse_ptxt()
+            pe = w._table.cellWidget(row, 1).findChild(QLineEdit)
+            assert pe is not None
+            w._browse_for_edit(pe)
         assert seen_starts == [
             str(templates_dir),
             str(group_dir.resolve()),
@@ -367,17 +386,18 @@ def test_protools_templates_browse_fallback_when_default_missing_and_linux_empty
         # Windows/macOS: walks up missing Session Templates -> Pro Tools -> Documents -> ""
         monkeypatch.setattr(platform, "system", lambda: "Windows")
         w.set_templates([{"group": "bnz", "name": "MixA"}])
-        w._table.selectRow(0)
-        w._on_browse_ptxt()
+        pe0 = w._table.cellWidget(0, 1).findChild(QLineEdit)
+        assert pe0 is not None
+        w._browse_for_edit(pe0)
         assert seen_starts[-1] == ""
 
         docs_dir.mkdir(parents=True)
-        w._on_browse_ptxt()
+        w._browse_for_edit(pe0)
         assert seen_starts[-1] == str(docs_dir)
 
         pt_dir = docs_dir / "Pro Tools"
         pt_dir.mkdir()
-        w._on_browse_ptxt()
+        w._browse_for_edit(pe0)
         assert seen_starts[-1] == str(pt_dir)
 
         # Non-Windows/macOS (Linux/FreeBSD): no default even if the folder exists on disk,
@@ -385,64 +405,56 @@ def test_protools_templates_browse_fallback_when_default_missing_and_linux_empty
         (pt_dir / "Session Templates").mkdir(parents=True)
         for os_name in ("Linux", "FreeBSD"):
             monkeypatch.setattr(platform, "system", lambda o=os_name: o)
-            w._on_browse_ptxt()
+            w._browse_for_edit(pe0)
             assert seen_starts[-1] == ""
 
         w.set_templates([{"group": "Linux", "name": "MixL", "ptxt_path": "/opt/tpl/MixL.ptxt"}])
-        w._table.selectRow(0)
-        w._on_browse_ptxt()
+        pe_linux = w._table.cellWidget(0, 1).findChild(QLineEdit)
+        assert pe_linux is not None
+        w._browse_for_edit(pe_linux)
         assert seen_starts[-1] == str(Path("/opt/tpl/MixL.ptxt"))
     finally:
         _dispose(w)
 
 
-def test_protools_templates_group_column_disabled_when_explicit_path_set(qapp, monkeypatch):
+def test_protools_templates_group_column_stays_editable_with_explicit_path(qapp, monkeypatch):
+    monkeypatch.setattr(platform, "system", lambda: "Windows")
     w = ProToolsTemplatesWidget()
     try:
-        monkeypatch.setattr(platform, "system", lambda: "Windows")
         w.set_templates([
-            {"group": "bnz", "name": "MixA", "ptxt_path": "D:/Templates/MixA.ptxt"},
+            {"group": "bnz", "name": "MixA", "ptxt_path": "D:/Templates/MixA.ptxt", "fader_ceiling_db": 9.0},
             {"group": "Mixing", "name": "MixB"},
         ])
-        # Row 0 has an explicit path -> Template Group cell is non-editable (still selectable)
-        g0 = w._table.item(0, 0)
-        g1 = w._table.item(1, 0)
-        assert not (g0.flags() & Qt.ItemFlag.ItemIsEditable)
-        assert bool(g0.flags() & Qt.ItemFlag.ItemIsSelectable)
-        assert bool(g0.flags() & Qt.ItemFlag.ItemIsEnabled)
-        assert g0.text() == "bnz" and g0.toolTip()
+        # Col 3 (Template Group) MUST remain inline-editable both with and without an explicit .ptxt path
+        g0 = w._table.item(0, 3)
+        g1 = w._table.item(1, 3)
+        assert bool(g0.flags() & Qt.ItemFlag.ItemIsEditable)
         assert bool(g1.flags() & Qt.ItemFlag.ItemIsEditable)
-        assert g1.toolTip() == ""
+        assert g0.text() == "bnz" and g1.text() == "Mixing"
 
-        # Clearing path re-enables Template Group editing and preserves group value
-        w._table.selectRow(0)
-        w._on_clear_path()
-        assert bool(w._table.item(0, 0).flags() & Qt.ItemFlag.ItemIsEditable)
-        assert w._table.item(0, 0).text() == "bnz" and w._table.item(0, 0).toolTip() == ""
+        # Editing Template Group inline while .ptxt path is set updates get_templates() cleanly
+        g0.setText("RockMix")
+        assert w.get_templates()[0] == {
+            "name": "MixA", "fader_ceiling_db": 9.0, "ptxt_path": "D:/Templates/MixA.ptxt", "group": "RockMix",
+        }
 
-        # Adding an empty row and picking a file via Browse disables Template Group
-        # and displays a muted em-dash without leaking it to get_templates().
+        # Adjusting Fader Ceiling spinbox updates get_templates() cleanly
+        spin = w._table.cellWidget(0, 2).findChild(QDoubleSpinBox)
+        assert isinstance(spin, QDoubleSpinBox)
+        spin.setValue(6.0)
+        assert w.get_templates()[0]["fader_ceiling_db"] == 6.0
+
+        # Adding an empty row and picking a file via Browse keeps Template Group editable
         w._on_add()
-        w._table.selectRow(2)
-        assert bool(w._table.item(2, 0).flags() & Qt.ItemFlag.ItemIsEditable)
+        pe2 = w._table.cellWidget(2, 1).findChild(QLineEdit)
+        assert pe2 is not None
         monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *a, **k: ("/studio/NewMix.ptxt", ""))
-        w._on_browse_ptxt()
-        g2 = w._table.item(2, 0)
-        assert not (g2.flags() & Qt.ItemFlag.ItemIsEditable)
-        assert g2.text() == "\u2014"
-        assert w.get_templates()[2] == {"group": "", "name": "NewMix", "ptxt_path": "/studio/NewMix.ptxt"}
-
-        # Clearing path on row 2 restores empty editable cell (not em-dash)
-        w._on_clear_path()
-        assert bool(w._table.item(2, 0).flags() & Qt.ItemFlag.ItemIsEditable)
-        assert w._table.item(2, 0).text() == ""
-
-        # Manually typing a path into col 2 also disables col 0; clearing col 2 re-enables it
-        w._table.item(1, 2).setText("D:/Templates/MixB.ptxt")
-        assert not (w._table.item(1, 0).flags() & Qt.ItemFlag.ItemIsEditable)
-        assert w.get_templates()[1] == {"group": "Mixing", "name": "MixB", "ptxt_path": "D:/Templates/MixB.ptxt"}
-        w._table.item(1, 2).setText("")
-        assert bool(w._table.item(1, 0).flags() & Qt.ItemFlag.ItemIsEditable)
-        assert w.get_templates()[1] == {"group": "Mixing", "name": "MixB"}
+        w._browse_for_edit(pe2)
+        g2 = w._table.item(2, 3)
+        assert bool(g2.flags() & Qt.ItemFlag.ItemIsEditable)
+        g2.setText("Vocals")
+        assert w.get_templates()[2] == {
+            "name": "NewMix", "fader_ceiling_db": 12.0, "ptxt_path": "/studio/NewMix.ptxt", "group": "Vocals",
+        }
     finally:
         _dispose(w)

@@ -191,17 +191,17 @@ def test_logic_open_settings_without_session_platform_browse_and_trim_autocheck(
         win.deleteLater()
         qapp.processEvents()
 
-    # 2. LogicTemplatesWidget._browse_bundle uses getOpenFileName on darwin and getExistingDirectory on win32
+    # 2. LogicTemplatesWidget browse uses getOpenFileName on darwin and getExistingDirectory on win32
     w = LogicTemplatesWidget()
     pe = QLineEdit()
     calls: list[str] = []
     monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *_a: (calls.append("open") or "/Users/a/Mix.logicx", ""))
     monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *_a: (calls.append("dir") or str(tmp_path / "Mix.logicx")))
     monkeypatch.setattr(sys, "platform", "darwin")
-    w._browse_bundle(pe)
+    w._browse_for_edit(pe)
     assert calls[-1] == "open" and pe.text() == "/Users/a/Mix.logicx"
     monkeypatch.setattr(sys, "platform", "win32")
-    w._browse_bundle(pe)
+    w._browse_for_edit(pe)
     assert calls[-1] == "dir" and pe.text().endswith("Mix.logicx")
 
     # 3. install_logic_trim_wiring auto-checks logic_insert_track_trim on trim_and_fader / trim_unity

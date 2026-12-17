@@ -140,9 +140,10 @@ PARAM_GROUP_REGISTRY: dict[str, str] = {
     "max_gain_db": "Loudness Targets & Ceiling",
     "force_peak": "Track Overrides",
     # Pro Tools
-    "protools_enabled": "Transfer & Templates",
-    "protools_transfer_backend": "Transfer & Templates",
-    "protools_project_dir": "Transfer & Templates",
+    "protools_enabled": "General & Mix Templates",
+    "protools_transfer_backend": "General & Mix Templates",
+    "protools_project_dir": "General & Mix Templates",
+    "protools_enable_blank_project": "General & Mix Templates",
     "protools_gain_mode": "Gain Staging & Bus Calibration",
     "protools_trim_plugin": "Gain Staging & Bus Calibration",
     "protools_stage_bus_faders": "Gain Staging & Bus Calibration",
@@ -170,6 +171,7 @@ PARAM_GROUP_REGISTRY: dict[str, str] = {
     # DAWproject
     "dawproject_enabled": "General & Mix Templates",
     "dawproject_project_dir": "General & Mix Templates",
+    "dawproject_enable_blank_project": "General & Mix Templates",
     "dawproject_gain_mode": "Gain Staging & Slot 1 VST3 Trim",
     "dawproject_insert_track_trim": "Gain Staging & Slot 1 VST3 Trim",
     "dawproject_trim_plugin": "Gain Staging & Slot 1 VST3 Trim",
@@ -287,12 +289,12 @@ PREFERRED_GROUP_ORDER: tuple[str, ...] = (
     # Corrective processing
     "Automatic Repair Selection",
     "Subsonic Filter Cutoff",
+    # Shared top card across all DAW processors
+    "General & Mix Templates",
     # Pro Tools
-    "Transfer & Templates",
     "Gain Staging & Bus Calibration",
     "Routing, Groups & Cleanup",
-    # DAWproject & REAPER (precedes shared Strip Silence card)
-    "General & Mix Templates",
+    # DAWproject, REAPER, Logic Pro, Fender Studio Pro, Cubase / Nuendo
     "Gain Staging & Slot 1 VST3 Trim",
     "Gain Staging & Slot 1 Trim (JSFX / VST3)",
     "Gain Staging & Slot 1 Trim (Apple Utility \u2192 Gain)",
@@ -1068,6 +1070,22 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         ),
         impact_scope="phase3",
     ),
+    "protools_enable_blank_project": ParamHelp(
+        summary="Expose the built-in zero-template 'Blank Pro Tools Project' target.",
+        what_it_controls=(
+            "When checked, you can synthesize a fresh Pro Tools .ptx session from scratch without "
+            "configuring a .ptxt template. Routing Folders and stereo buses routed to Out 1-2 are "
+            "auto-created from active SessionPrep groups."
+        ),
+        when_to_adjust=(
+            "Keep enabled to start new Pro Tools sessions immediately without preparing a mix template.",
+            "Uncheck to hide 'Blank Pro Tools Project' from the Phase 3 DAW target dropdown when you only use studio templates.",
+        ),
+        interactions=(
+            "Blank Pro Tools Project uses the default +12.0 dB fader ceiling and creates Mix/Edit groups and Clip Gain + Inverse Fader staging automatically.",
+        ),
+        impact_scope="phase3",
+    ),
     "protools_gain_mode": ParamHelp(
         summary="Controls how Phase 2 normalization gain and inverse mix-balance faders are written into Pro Tools.",
         what_it_controls=(
@@ -1518,6 +1536,22 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         interactions=(
             "Each template's individual .dawproject template path and fader ceiling are set in Mix Templates below.",
             "Applies identically to normal Create and Batch Mode (Enqueue >> prompts once when empty so Run Batch stays unattended).",
+        ),
+        impact_scope="phase3",
+    ),
+    "dawproject_enable_blank_project": ParamHelp(
+        summary="Expose the built-in zero-template 'Blank DAWproject' target.",
+        what_it_controls=(
+            "When checked, you can synthesize a fresh .dawproject archive from scratch without "
+            "configuring a template file. Submix Folder tracks routed to Master are auto-created "
+            "from active SessionPrep groups."
+        ),
+        when_to_adjust=(
+            "Keep enabled to export clean .dawproject sessions immediately without preparing a mix template.",
+            "Uncheck to hide 'Blank DAWproject' from the Phase 3 DAW target dropdown when you only use saved templates.",
+        ),
+        interactions=(
+            "Blank DAWproject uses the default +6.0 dB fader ceiling. In 'Auto (Template)' Slot 1 Trim mode with no template VST3 donor, leaf tracks stay at 0.0 dB to protect mix balance; choose TrackControl/Protility or Clip Gain + Inverse Fader to gain-stage leaf tracks.",
         ),
         impact_scope="phase3",
     ),

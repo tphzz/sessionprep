@@ -63,8 +63,32 @@ def test_preferences_pages_render_grouped_section_cards_without_dev_metadata(qap
         dispose_window(dlg)
 
 
-def test_protools_ptsl_drawer_auto_collapses_in_offline_and_expands_in_hybrid(qapp):
+def test_protools_ptsl_drawer_auto_collapses_in_offline_and_expands_in_hybrid(qapp, monkeypatch):
+    from sessionpreplib.daw_processors import protools as _pt_mod
+
+    # Default (PROTOOLS_PTSL_UI_ENABLED=False): Transfer Mode and PTSL Connection Settings are hidden
     cfg = build_defaults()
+    dlg_default = PreferencesDialog(cfg, initial_preset_section="daw_processors.protools")
+    try:
+        pt_scroll_d = dlg_default._preset_stack.widget(
+            dlg_default._preset_page_index[id(dlg_default._preset_items["daw_processors.protools"])]
+        )
+        pt_page_d = pt_scroll_d.widget()
+        assert list(pt_page_d._section_cards.keys()) == [
+            "General & Mix Templates",
+            "Gain Staging & Bus Calibration",
+            "Routing, Groups & Cleanup",
+            "Strip Silence (Subclip Placement)",
+        ]
+        assert pt_page_d._ptsl_section_card is None
+        pt_fields_d = dict(dlg_default._cfg_widgets["daw_processors.protools"])
+        assert "protools_transfer_backend" not in pt_fields_d
+        assert all(k not in pt_fields_d for k in PTSL_ONLY_PARAM_KEYS)
+    finally:
+        dispose_window(dlg_default)
+
+    # When PROTOOLS_PTSL_UI_ENABLED is re-enabled, Transfer Mode and collapsible PTSL drawer work cleanly
+    monkeypatch.setattr(_pt_mod, "PROTOOLS_PTSL_UI_ENABLED", True)
     dlg = PreferencesDialog(cfg, initial_preset_section="daw_processors.protools")
     try:
         pt_scroll = dlg._preset_stack.widget(
@@ -72,7 +96,7 @@ def test_protools_ptsl_drawer_auto_collapses_in_offline_and_expands_in_hybrid(qa
         )
         pt_page = pt_scroll.widget()
         assert list(pt_page._section_cards.keys()) == [
-            "Transfer & Templates",
+            "General & Mix Templates",
             "Gain Staging & Bus Calibration",
             "Routing, Groups & Cleanup",
             "Strip Silence (Subclip Placement)",
@@ -109,7 +133,10 @@ def test_protools_ptsl_drawer_auto_collapses_in_offline_and_expands_in_hybrid(qa
         dispose_window(dlg)
 
 
-def test_live_settings_filter_hides_non_matching_rows_cards_and_tree_items_and_clears(qapp):
+def test_live_settings_filter_hides_non_matching_rows_cards_and_tree_items_and_clears(qapp, monkeypatch):
+    from sessionpreplib.daw_processors import protools as _pt_mod
+
+    monkeypatch.setattr(_pt_mod, "PROTOOLS_PTSL_UI_ENABLED", True)
     cfg = build_defaults()
     dlg = PreferencesDialog(cfg, initial_preset_section="daw_processors.protools")
     try:
@@ -179,7 +206,8 @@ def test_help_buttons_sit_consistently_beside_labels_and_protools_templates_subt
             dlg._preset_page_index[id(dlg._preset_items["daw_processors.protools"])]
         )
         pt_page = pt_scroll.widget()
-        pt_page._ptsl_section_card.set_expanded(True)
+        if pt_page._ptsl_section_card is not None:
+            pt_page._ptsl_section_card.set_expanded(True)
 
         for name, widgets in pages_to_check:
             if name == "general":

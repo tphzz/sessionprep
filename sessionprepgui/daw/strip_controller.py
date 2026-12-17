@@ -698,8 +698,11 @@ class StripSilencePreviewController(QObject):
                 session, trk, flat, prefix="cubase", default_ceiling=6.0, resolver=resolve_cubase_track_staging
             )
         gain_mode = str(flat.get("protools_gain_mode", GAIN_MODE_CLIP_AND_FADER))
+        pt_ceiling = float(getattr(self._state.active_daw_processor, "fader_ceiling_db", 12.0))
         try:
-            pt_staging = resolve_protools_track_staging(session, trk, gain_mode=gain_mode)
+            pt_staging = resolve_protools_track_staging(
+                session, trk, gain_mode=gain_mode, fader_ceiling_db=pt_ceiling,
+            )
             return float(pt_staging.clip_gain_db)
         except Exception:
             if gain_mode in ("none", "fader_only"):

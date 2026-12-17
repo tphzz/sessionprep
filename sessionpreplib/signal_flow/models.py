@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field
+import math
 from typing import Any
 
 import numpy as np
@@ -44,6 +45,31 @@ class HostGainLimits:
 
 
 PROTOOLS_GAIN_LIMITS = HostGainLimits()
+
+
+def protools_host_limits(fader_ceiling_db: float = 12.0) -> HostGainLimits:
+    """Return Pro Tools :class:`HostGainLimits` clamped to *fader_ceiling_db* (0.0..+12.0 dB)."""
+    if isinstance(fader_ceiling_db, bool):
+        ceil = 12.0
+    else:
+        try:
+            raw = float(fader_ceiling_db)
+            ceil = raw if math.isfinite(raw) else 12.0
+        except (TypeError, ValueError, OverflowError):
+            ceil = 12.0
+    clamped = max(0.0, min(PROTOOLS_GAIN_LIMITS.fader_max_db, ceil))
+    return HostGainLimits(
+        fader_min_db=PROTOOLS_GAIN_LIMITS.fader_min_db,
+        fader_max_db=clamped,
+        clip_gain_min_db=PROTOOLS_GAIN_LIMITS.clip_gain_min_db,
+        clip_gain_max_db=PROTOOLS_GAIN_LIMITS.clip_gain_max_db,
+        leaf_trim_min_db=PROTOOLS_GAIN_LIMITS.leaf_trim_min_db,
+        leaf_trim_max_db=PROTOOLS_GAIN_LIMITS.leaf_trim_max_db,
+        leaf_shift_floor_db=PROTOOLS_GAIN_LIMITS.leaf_shift_floor_db,
+        parallel_inf_db=PROTOOLS_GAIN_LIMITS.parallel_inf_db,
+    )
+
+
 DAWPROJECT_GAIN_LIMITS = HostGainLimits(
     fader_min_db=-144.0,
     fader_max_db=6.0,

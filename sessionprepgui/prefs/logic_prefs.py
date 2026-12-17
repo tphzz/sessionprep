@@ -3,177 +3,56 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-import math
-import sys
-from typing import Any
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtWidgets import (
-    QCheckBox,
-    QComboBox,
-    QDoubleSpinBox,
-    QFileDialog,
-    QHBoxLayout,
-    QHeaderView,
-    QLabel,
-    QLineEdit,
-    QPushButton,
-    QTableWidget,
-    QTableWidgetItem,
-    QVBoxLayout,
-    QWidget,
-)
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QCheckBox, QComboBox, QHBoxLayout, QLabel, QWidget
+
+from sessionpreplib.models import ParamHelp, ParamSpec
 
 from .protools_prefs import _set_param_row_enabled
+from .templates_table import DawTemplatesTableWidget, TemplateTableSpec
+
+_LOGIC_TEMPLATES_SPEC = ParamSpec(
+    key="logic_templates",
+    type=list,
+    default=[],
+    label="Mix Templates",
+    group="General & Mix Templates",
+    help=ParamHelp(
+        summary="Named Logic Pro mix templates (.logicx) selectable in Phase 3, with per-template Fader Ceiling (dB).",
+        what_it_controls=(
+            "Configures the Logic Pro .logicx mix templates offered in Phase 3 DAW Transfer. "
+            "Fader Ceiling (dB) caps leaf and bus fader staging (0.0 to +6.0 dB, default +6.0 dB)."
+        ),
+        when_to_adjust=(
+            "Add one row for each Logic Pro mix template package (.logicx) you use.",
+            "Lower Fader Ceiling (dB) below +6.0 dB if you prefer extra manual fader headroom.",
+        ),
+        interactions=(
+            "Enable Blank Project Choice above adds a zero-template 'Blank Logic Pro Project' target (+6.0 dB default ceiling).",
+        ),
+        impact_scope="phase3",
+    ),
+)
 
 
-class LogicTemplatesWidget(QWidget):
-    """Editable table of Logic Pro ``.logicx`` mix templates (Name, .logicx Template Path, Fader Ceiling)."""
-
-    templates_changed = Signal()
+class LogicTemplatesWidget(DawTemplatesTableWidget):
+    """Unified Logic Pro ``.logicx`` Mix Templates table (Name, Template Path, Fader Ceiling)."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self._init_ui()
-
-    def _init_ui(self) -> None:
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(6)
-        layout.addWidget(QLabel("<b>Mix Templates</b>"))
-
-        self._table = QTableWidget()
-        self._table.setProperty("formCellEditors", True)
-        self._table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-        self._table.setColumnCount(3)
-        self._table.setHorizontalHeaderLabels(["Name", ".logicx Template Path", "Fader Ceiling (dB)"])
-        gh = self._table.horizontalHeader()
-        gh.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-        gh.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
-        gh.resizeSection(0, 180)
-        gh.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        gh.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
-        gh.resizeSection(2, 120)
-        self._table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
-        self._table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
-        self._table.cellChanged.connect(lambda _r, _c: self.templates_changed.emit())
-        layout.addWidget(self._table, 1)
-
-        btn_row = QHBoxLayout()
-        btn_row.setContentsMargins(0, 0, 0, 0)
-        btn_row.setSpacing(6)
-        add_btn = QPushButton("Add")
-        add_btn.clicked.connect(self._on_add)
-        btn_row.addWidget(add_btn)
-        remove_btn = QPushButton("Remove")
-        remove_btn.clicked.connect(self._on_remove)
-        btn_row.addWidget(remove_btn)
-        btn_row.addStretch()
-        layout.addLayout(btn_row)
-
-    def set_templates(self, templates: list[dict[str, Any]]) -> None:
-        self._table.blockSignals(True)
-        self._table.setRowCount(0)
-        self._table.setRowCount(len(templates))
-        for row, tpl in enumerate(templates):
-            raw_ceil = tpl.get("fader_ceiling_db", 6.0)
-            try:
-                ceil_val = 6.0 if isinstance(raw_ceil, bool) else float(raw_ceil)
-                if not math.isfinite(ceil_val):
-                    ceil_val = 6.0
-            except (TypeError, ValueError):
-                ceil_val = 6.0
-            self._populate_row(
-                row,
-                str(tpl.get("name", "")),
-                str(tpl.get("template_path") or tpl.get("path") or ""),
-                ceil_val,
-            )
-        self._table.blockSignals(False)
-
-    def get_templates(self) -> list[dict[str, Any]]:
-        result: list[dict[str, Any]] = []
-        for row in range(self._table.rowCount()):
-            name_item = self._table.item(row, 0)
-            name = name_item.text().strip() if name_item else ""
-            path = self._get_row_path(row)
-            ceiling = self._get_row_ceiling(row)
-            if name or path:
-                result.append({
-                    "name": name,
-                    "template_path": path,
-                    "fader_ceiling_db": ceiling,
-                })
-        return result
-
-    def _populate_row(self, row: int, name: str, path: str, fader_ceiling_db: float = 6.0) -> None:
-        self._table.setItem(row, 0, QTableWidgetItem(name))
-        path_container = QWidget()
-        h = QHBoxLayout(path_container)
-        h.setContentsMargins(2, 2, 2, 2)
-        h.setSpacing(4)
-        path_edit = QLineEdit(path)
-        path_edit.setPlaceholderText("Path to .logicx package")
-        path_edit.textChanged.connect(lambda _t: self.templates_changed.emit())
-        browse_btn = QPushButton("Browse\u2026")
-        browse_btn.setFixedWidth(72)
-        browse_btn.clicked.connect(lambda _checked=False, pe=path_edit: self._browse_bundle(pe))
-        h.addWidget(path_edit, 1)
-        h.addWidget(browse_btn)
-        self._table.setCellWidget(row, 1, path_container)
-
-        ceil_spin = QDoubleSpinBox()
-        ceil_spin.setRange(0.0, 6.0)
-        ceil_spin.setSingleStep(1.0)
-        ceil_spin.setDecimals(1)
-        ceil_spin.setPrefix("+")
-        ceil_spin.setSuffix(" dB")
-        ceil_spin.setValue(max(0.0, min(6.0, float(fader_ceiling_db))))
-        ceil_spin.valueChanged.connect(lambda _v: self.templates_changed.emit())
-        self._table.setCellWidget(row, 2, ceil_spin)
-
-    def _get_row_path(self, row: int) -> str:
-        container = self._table.cellWidget(row, 1)
-        if container is None:
-            return ""
-        edit = container.findChild(QLineEdit)
-        return edit.text().strip() if edit else ""
-
-    def _get_row_ceiling(self, row: int) -> float:
-        spin = self._table.cellWidget(row, 2)
-        return round(float(spin.value()), 1) if isinstance(spin, QDoubleSpinBox) else 6.0
-
-    def _browse_bundle(self, path_edit: QLineEdit) -> None:
-        if sys.platform == "darwin":
-            chosen, _flt = QFileDialog.getOpenFileName(
-                self,
-                "Select Logic Pro Template (.logicx)",
-                path_edit.text(),
-                "Logic Pro Projects (*.logicx)",
-            )
-        else:
-            chosen = QFileDialog.getExistingDirectory(
-                self,
-                "Select Logic Pro Template (.logicx)",
-                path_edit.text(),
-            )
-        if chosen:
-            path_edit.setText(chosen)
-
-    def _on_add(self) -> None:
-        self._table.blockSignals(True)
-        row = self._table.rowCount()
-        self._table.insertRow(row)
-        self._populate_row(row, "", "", 6.0)
-        self._table.blockSignals(False)
-        self._table.setCurrentCell(row, 0)
-        self.templates_changed.emit()
-
-    def _on_remove(self) -> None:
-        row = self._table.currentRow()
-        if row >= 0:
-            self._table.removeRow(row)
-            self.templates_changed.emit()
+        super().__init__(
+            TemplateTableSpec(
+                help_spec=_LOGIC_TEMPLATES_SPEC,
+                path_placeholder="Path to .logicx package",
+                file_dialog_title="Select Logic Pro Template (.logicx)",
+                file_dialog_filter="Logic Pro Projects (*.logicx)",
+                pick_directory_non_macos=True,
+                fader_min_db=0.0,
+                fader_max_db=6.0,
+                fader_default_db=6.0,
+            ),
+            parent=parent,
+        )
 
 
 def build_logic_trim_info_row() -> QWidget:

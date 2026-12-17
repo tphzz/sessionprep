@@ -155,6 +155,7 @@ def _strip_known_audio_ext(name: str) -> str:
 class _TrackPlanOptions:
     auto_route: bool
     gain_mode: str
+    fader_ceiling_db: float = 12.0
     strip_scope: str = STRIP_SCOPE_GROUP_OPT_IN
     strip_params: StripSilenceParams | None = None
     strip_overrides: Mapping[str, Any] | None = None
@@ -173,6 +174,7 @@ class _SignalFlowPlanOptions:
     allow_missing_donor: bool
     progress_cb: Callable[[int, int, str], None] | None
     cancel_cb: Callable[[], bool] | None
+    fader_ceiling_db: float = 12.0
 
 
 @dataclass(slots=True)
@@ -266,7 +268,9 @@ def _plan_audio_tracks(
             excluded[track.filename] = f"Unsupported channel count {track.channels}"
             continue
         try:
-            staging = resolve_protools_track_staging(session, track, gain_mode=options.gain_mode)
+            staging = resolve_protools_track_staging(
+                session, track, gain_mode=options.gain_mode, fader_ceiling_db=options.fader_ceiling_db,
+            )
         except (ValueError, OSError) as exc:
             excluded[track.filename] = str(exc)
             continue
@@ -292,12 +296,15 @@ def _collect_fader_targets(
             faders[pt.track_name] = round(pt.staging.fader_db, 1)
     if graph is None:
         return faders, {}
-    if abs(graph.leaf_fader_shift_db) >= 0.05:
-        nodes_lc = {k.lower(): v for k, v in graph.nodes.items()}
-        for pt in planned:
-            node = nodes_lc.get(pt.track_name.lower())
-            if node is not None:
-                faders[pt.track_name] = round(node.recommended_fader_db, 1)
+    nodes_lc = {k.lower(): v for k, v in graph.nodes.items()}
+    for pt in planned:
+        node = nodes_lc.get(pt.track_name.lower())
+        if node is None:
+            continue
+        rec = round(node.recommended_fader_db, 1)
+        cur = round(pt.staging.fader_db, 1)
+        if abs(graph.leaf_fader_shift_db) >= 0.05 or abs(rec - cur) >= 0.05:
+            faders[pt.track_name] = rec
     for bus_name, bus_db in graph.recommended_bus_faders().items():
         faders.setdefault(bus_name, bus_db)
     return faders, graph.recommended_slot_a_trims()
@@ -326,6 +333,7 @@ def _compute_plan_signal_flow(
         preferred_trim_plugin=opts.preferred_trim_plugin,
         allow_donorless_synthesis=opts.allow_donorless_synthesis,
         aax_availability=opts.aax_availability,
+        fader_ceiling_db=opts.fader_ceiling_db,
         progress_cb=opts.progress_cb,
         cancel_cb=opts.cancel_cb,
     )
@@ -409,6 +417,7 @@ def build_protools_creation_plan(
     group_type: str = "Mix/Edit",
     stage_bus_faders: bool = True,
     pan_law_db: float = -3.0,
+    fader_ceiling_db: float = 12.0,
     remove_unused_aux_tracks: bool = True,
     bus_fader_overrides: Mapping[str, float] | None = None,
     aax_availability: AaxTrimAvailability | None = None,
@@ -431,7 +440,7 @@ def build_protools_creation_plan(
         trim_warn = None
     bundle = _plan_audio_tracks(
         ptx, session, assignments, folders, track_order,
-        _TrackPlanOptions(auto_route, gain_mode, strip_scope, strip_params, strip_overrides),
+        _TrackPlanOptions(auto_route, gain_mode, fader_ceiling_db, strip_scope, strip_params, strip_overrides),
     )
     warnings = list(bundle.warnings) + ([trim_warn] if trim_warn else [])
     audio_spec = resolve_target_audio_spec(
@@ -448,6 +457,7 @@ def build_protools_creation_plan(
         allow_donorless_synthesis=allow_synth, aax_availability=avail,
         strict_slot_a=True, allow_missing_donor=(trim_warn is not None),
         progress_cb=progress_cb, cancel_cb=cancel_cb,
+        fader_ceiling_db=fader_ceiling_db,
     )
     graph = _compute_plan_signal_flow(ptx, session, bundle, sf_opts) if (compute_signal_flow and bundle.leaf_entries) else None
     faders, trims = _collect_fader_targets(bundle.planned, graph)

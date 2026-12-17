@@ -116,6 +116,7 @@ class ParamSpec:
     widget_hint: str | None = None   # rendering hint for the GUI widget factory (never read by the library)
     group: str | None = None         # optional semantic section card title in GUI
     help: ParamHelp | None = None    # optional structured behavioral documentation
+    gui_hidden: bool = False         # True → omitted from GUI forms while preserved in config/presets
 
 
 class Severity(Enum):

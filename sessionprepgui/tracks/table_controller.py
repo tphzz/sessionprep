@@ -441,7 +441,7 @@ class TrackTableController(QObject):
                 and mode == "clip_gain_and_fader"
                 and bool(flat.get("protools_stage_bus_faders", True))
             )
-            return mode, (self._read_leaf_shift_db(dp_state) if can_shift else 0.0), 12.0
+            return mode, (self._read_leaf_shift_db(dp_state) if can_shift else 0.0), float(active_dp.fader_ceiling_db)
         if isinstance(active_dp, LogicDawProcessor):
             return self._resolve_clip_trim_daw_context(
                 dp_state, "logic", normalize_logic_gain_mode(flat.get("logic_gain_mode")), float(active_dp.fader_ceiling_db)
@@ -855,7 +855,9 @@ class TrackTableController(QObject):
             return self._fallback_gain_display(clip_gain, fader_gain, pt_gain_mode, apply_trim=apply_trim)
         if isinstance(dp, ProToolsDawProcessor) and track is not None and session is not None:
             try:
-                staging = resolve_protools_track_staging(session, track, gain_mode=pt_gain_mode)
+                staging = resolve_protools_track_staging(
+                    session, track, gain_mode=pt_gain_mode, fader_ceiling_db=float(dp.fader_ceiling_db),
+                )
             except ValueError:
                 staging = None
             if staging is not None:

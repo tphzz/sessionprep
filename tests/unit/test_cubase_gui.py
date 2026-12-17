@@ -61,7 +61,8 @@ def test_cubase_prefs_page_templates_widget_cards_info_row_trim_wiring_and_signa
 
     # Verify default +6.0 dB spinbox ceiling and 0..+12 dB range on newly added row
     cb_tpl_widget._on_add()
-    spin = cb_tpl_widget._table.cellWidget(1, 2)
+    spin_cell = cb_tpl_widget._table.cellWidget(1, 2)
+    spin = spin_cell if isinstance(spin_cell, QDoubleSpinBox) else spin_cell.findChild(QDoubleSpinBox)
     assert isinstance(spin, QDoubleSpinBox)
     assert spin.minimum() == 0.0 and spin.maximum() == 12.0 and spin.value() == pytest.approx(6.0)
     cb_tpl_widget._table.removeRow(1)

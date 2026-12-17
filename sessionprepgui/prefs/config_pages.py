@@ -14,12 +14,9 @@ from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
-    QDoubleSpinBox,
-    QFileDialog,
     QHBoxLayout,
     QHeaderView,
     QLabel,
-    QLineEdit,
     QPushButton,
     QTableWidget,
     QTableWidgetItem,
@@ -28,13 +25,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from sessionpreplib.models import ParamHelp, ParamSpec
 from sessionpreplib.strip_silence import default_group_strip_silence
 
-from ..controls import FormBrowseButton, FormDoubleSpinBox
 from ..widgets import ColorPickerButton
 
 from .param_form import (
     SETTINGS_PAGE_MARGIN,
+    HiddenParamStore,
     _build_param_page,
     _read_widget,
     _set_widget_value,
@@ -51,6 +49,7 @@ from .cubase_prefs import CubaseTemplatesWidget, build_cubase_trim_info_row, ins
 from .logic_prefs import LogicTemplatesWidget, build_logic_trim_info_row, install_logic_trim_wiring
 from .reaper_prefs import ReaperTemplatesWidget, install_reaper_trim_wiring
 from .studiopro_prefs import StudioProTemplatesWidget, install_studiopro_trim_wiring
+from .templates_table import DawTemplatesTableWidget, TemplateTableSpec
 from .signal_chain_preview import (
     build_cubase_signal_chain_preview,
     build_dawproject_signal_chain_preview,
@@ -453,136 +452,46 @@ class GroupsTableWidget(QWidget):
 # DawProjectTemplatesWidget
 # ---------------------------------------------------------------------------
 
-class DawProjectTemplatesWidget(QWidget):
-    """Editable table of DAWProject mix templates."""
+_DAWPROJECT_TEMPLATES_SPEC = ParamSpec(
+    key="dawproject_templates",
+    type=list,
+    default=[],
+    label="Mix Templates",
+    group="General & Mix Templates",
+    help=ParamHelp(
+        summary="Named DAWproject mix templates (.dawproject) selectable in Phase 3, with per-template Fader Ceiling (dB).",
+        what_it_controls=(
+            "Configures the .dawproject mix templates offered in Phase 3 DAW Transfer. "
+            "Fader Ceiling (dB) caps leaf and bus fader staging (0.0 to +48.0 dB, default +6.0 dB)."
+        ),
+        when_to_adjust=(
+            "Add one row for each DAWproject mix template you export into.",
+            "Set Fader Ceiling (dB) to match your target DAW's mixer fader ceiling (default +6.0 dB for Cubase/Bitwig).",
+        ),
+        interactions=(
+            "Enable Blank Project Choice above adds a zero-template 'Blank DAWproject' target (+6.0 dB default ceiling).",
+        ),
+        impact_scope="phase3",
+    ),
+)
 
-    templates_changed = Signal()
 
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self._init_ui()
+class DawProjectTemplatesWidget(DawTemplatesTableWidget):
+    """Unified DAWproject ``.dawproject`` Mix Templates table (Name, Template Path, Fader Ceiling)."""
 
-    def _init_ui(self):
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(6)
-
-        layout.addWidget(QLabel("<b>Mix Templates</b>"))
-
-        self._table = QTableWidget()
-        self._table.setProperty("formCellEditors", True)
-        self._table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-        self._table.setColumnCount(3)
-        self._table.setHorizontalHeaderLabels(
-            ["Name", "Template Path", "Fader Ceiling (dB)"])
-        gh = self._table.horizontalHeader()
-        gh.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-        gh.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
-        gh.resizeSection(0, 180)
-        gh.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        gh.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
-        gh.resizeSection(2, 120)
-        self._table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
-        self._table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
-        self._table.cellChanged.connect(lambda r, c: self.templates_changed.emit())
-        layout.addWidget(self._table, 1)
-
-        btn_row = QHBoxLayout()
-        btn_row.setContentsMargins(0, 0, 0, 0)
-        btn_row.setSpacing(6)
-        add_btn = QPushButton("Add")
-        add_btn.clicked.connect(self._on_add)
-        btn_row.addWidget(add_btn)
-        remove_btn = QPushButton("Remove")
-        remove_btn.clicked.connect(self._on_remove)
-        btn_row.addWidget(remove_btn)
-        btn_row.addStretch()
-        layout.addLayout(btn_row)
-
-    def set_templates(self, templates: list[dict]):
-        self._table.blockSignals(True)
-        self._table.setRowCount(0)
-        self._table.setRowCount(len(templates))
-        for row, tpl in enumerate(templates):
-            self._set_row(
-                row, tpl.get("name", ""),
-                tpl.get("template_path", ""),
-                float(tpl.get("fader_ceiling_db", 6.0)))
-        self._table.blockSignals(False)
-
-    def get_templates(self) -> list[dict]:
-        templates: list[dict] = []
-        for row in range(self._table.rowCount()):
-            name_item = self._table.item(row, 0)
-            name = name_item.text().strip() if name_item else ""
-            path = ""
-            path_container = self._table.cellWidget(row, 1)
-            if path_container:
-                le = path_container.findChild(QLineEdit)
-                if le:
-                    path = le.text().strip()
-            ceiling_cell = self._table.cellWidget(row, 2)
-            ceiling_widget = ceiling_cell.findChild(QDoubleSpinBox) if ceiling_cell else None
-            ceiling = ceiling_widget.value() if ceiling_widget else 24.0
-            if name or path:
-                templates.append({
-                    "name": name,
-                    "template_path": path,
-                    "fader_ceiling_db": ceiling,
-                })
-        return templates
-
-    def _set_row(self, row: int, name: str, template_path: str,
-                 fader_ceiling_db: float = 6.0):
-        self._table.setItem(row, 0, QTableWidgetItem(name))
-
-        path_container = QWidget()
-        path_layout = QHBoxLayout(path_container)
-        path_layout.setContentsMargins(2, 0, 2, 0)
-        path_layout.setSpacing(4)
-        path_edit = QLineEdit(template_path)
-        path_edit.setPlaceholderText("Path to .dawproject file")
-        path_edit.textChanged.connect(lambda *_: self.templates_changed.emit())
-        path_layout.addWidget(path_edit, 1)
-        browse_btn = FormBrowseButton()
-        browse_btn.clicked.connect(
-            lambda _checked=False, le=path_edit: self._browse_template(le))
-        path_layout.addWidget(browse_btn)
-        self._table.setCellWidget(row, 1, path_container)
-
-        ceiling_spin = FormDoubleSpinBox()
-        ceiling_spin.setRange(0.0, 48.0)
-        ceiling_spin.setDecimals(1)
-        ceiling_spin.setSuffix(" dB")
-        ceiling_spin.setValue(fader_ceiling_db)
-        ceiling_spin.valueChanged.connect(lambda *_: self.templates_changed.emit())
-        ceiling_cell = QWidget()
-        ceiling_layout = QHBoxLayout(ceiling_cell)
-        ceiling_layout.setContentsMargins(0, 0, 0, 0)
-        ceiling_layout.addWidget(ceiling_spin, 1, Qt.AlignmentFlag.AlignVCenter)
-        self._table.setCellWidget(row, 2, ceiling_cell)
-
-    def _browse_template(self, line_edit: QLineEdit):
-        path, _ = QFileDialog.getOpenFileName(
-            self, "Select DAWProject Template",
-            line_edit.text(),
-            "DAWProject Files (*.dawproject);;All Files (*)")
-        if path:
-            line_edit.setText(path)
-            self.templates_changed.emit()
-
-    def _on_add(self):
-        row = self._table.rowCount()
-        self._table.setRowCount(row + 1)
-        self._set_row(row, "", "", 6.0)
-        self.templates_changed.emit()
-
-    def _on_remove(self):
-        row = self._table.currentRow()
-        if row < 0:
-            return
-        self._table.removeRow(row)
-        self.templates_changed.emit()
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(
+            TemplateTableSpec(
+                help_spec=_DAWPROJECT_TEMPLATES_SPEC,
+                path_placeholder="Path to .dawproject file",
+                file_dialog_title="Select DAWProject Template",
+                file_dialog_filter="DAWProject Files (*.dawproject);;All Files (*)",
+                fader_min_db=0.0,
+                fader_max_db=48.0,
+                fader_default_db=6.0,
+            ),
+            parent=parent,
+        )
 
 
 # ProToolsTemplatesWidget is implemented in .protools_prefs and re-exported above.
@@ -716,6 +625,7 @@ def _register_daw_pages(
                 general_card.add_extra_widget(tpl_widget)
             else:
                 pg.layout().insertWidget(pg.layout().count() - 1, tpl_widget)
+            pg._extra_help_widgets = [tpl_widget]
             dp_widgets = widgets_dict.get(section_key, [])
             install_dawproject_trim_wiring(dp_widgets)
             install_strip_silence_wiring(pg, dp_widgets, prefix="dawproject_strip_")
@@ -767,6 +677,7 @@ def _attach_reaper_prefs_widgets(
         pg_layout = pg.layout()
         if isinstance(pg_layout, QVBoxLayout):
             pg_layout.insertWidget(pg_layout.count() - 1, rp_widget)
+    pg._extra_help_widgets = [rp_widget]  # type: ignore[attr-defined]
     install_reaper_trim_wiring(rp_widgets)
     install_strip_silence_wiring(pg, rp_widgets, prefix="reaper_strip_")
     rp_preview = build_reaper_signal_chain_preview(rp_widgets)
@@ -792,6 +703,7 @@ def _attach_logic_prefs_widgets(
         pg_layout = pg.layout()
         if isinstance(pg_layout, QVBoxLayout):
             pg_layout.insertWidget(pg_layout.count() - 1, lp_widget)
+    pg._extra_help_widgets = [lp_widget]  # type: ignore[attr-defined]
     install_logic_trim_wiring(lp_widgets)
     install_strip_silence_wiring(pg, lp_widgets, prefix="logic_strip_")
     lp_preview = build_logic_signal_chain_preview(lp_widgets)
@@ -818,6 +730,7 @@ def _attach_studiopro_prefs_widgets(
         pg_layout = pg.layout()
         if isinstance(pg_layout, QVBoxLayout):
             pg_layout.insertWidget(pg_layout.count() - 1, sp_widget)
+    pg._extra_help_widgets = [sp_widget]  # type: ignore[attr-defined]
     install_studiopro_trim_wiring(sp_widgets)
     install_strip_silence_wiring(pg, sp_widgets, prefix="studiopro_strip_")
     sp_preview = build_studiopro_signal_chain_preview(sp_widgets)
@@ -843,6 +756,7 @@ def _attach_cubase_prefs_widgets(
         pg_layout = pg.layout()
         if isinstance(pg_layout, QVBoxLayout):
             pg_layout.insertWidget(pg_layout.count() - 1, cb_widget)
+    pg._extra_help_widgets = [cb_widget]  # type: ignore[attr-defined]
     install_cubase_trim_wiring(cb_widgets)
     install_strip_silence_wiring(pg, cb_widgets, prefix="cubase_strip_")
     cb_preview = build_cubase_signal_chain_preview(cb_widgets)
@@ -908,6 +822,14 @@ def build_config_pages(
     return _register_daw_pages(tree, preset, widgets_dict, build_page, register_page)
 
 
+def _section_hidden_store(widgets: list[tuple[str, QWidget]]) -> HiddenParamStore | None:
+    for _key, widget in widgets:
+        store = getattr(widget, "_section_hidden_store", None)
+        if isinstance(store, HiddenParamStore):
+            return store
+    return None
+
+
 def load_config_widgets(
     widgets_dict: dict,
     preset: dict[str, Any],
@@ -920,6 +842,9 @@ def load_config_widgets(
         values = _config_section_values(preset, section)
         reference = (None if reference_preset is None
                      else _config_section_values(reference_preset, section))
+        hidden_store = _section_hidden_store(widgets)
+        if hidden_store is not None:
+            hidden_store.load(values)
         for key, widget in widgets:
             if reference is not None:
                 widget._set_param_reference(
@@ -942,31 +867,26 @@ def read_config_widgets(
     if daw_custom_widgets is None:
         daw_custom_widgets = {}
 
+    def _read_section(fields: list[tuple[str, QWidget]]) -> dict[str, Any]:
+        hidden_store = _section_hidden_store(fields)
+        out: dict[str, Any] = hidden_store.dump() if hidden_store is not None else {}
+        for key, widget in fields:
+            out[key] = _read_widget(widget)
+        return out
+
     cfg: dict[str, Any] = {}
-
-    analysis: dict[str, Any] = {}
-    for key, widget in widgets_dict.get("analysis", []):
-        analysis[key] = _read_widget(widget)
-    cfg["analysis"] = analysis
-
-    presentation: dict[str, Any] = {}
-    for key, widget in widgets_dict.get("_presentation", []):
-        presentation[key] = _read_widget(widget)
-    cfg["presentation"] = presentation
+    cfg["analysis"] = _read_section(widgets_dict.get("analysis", []))
+    cfg["presentation"] = _read_section(widgets_dict.get("_presentation", []))
 
     detectors: dict[str, dict] = {}
     for det in default_detectors():
         wkey = f"detectors.{det.id}"
-        if wkey not in widgets_dict:
-            continue
-        section: dict[str, Any] = {}
-        for key, widget in widgets_dict[wkey]:
-            section[key] = _read_widget(widget)
-        detectors[det.id] = section
+        if wkey in widgets_dict:
+            detectors[det.id] = _read_section(widgets_dict[wkey])
     cfg["detectors"] = detectors
 
     cfg["processors"] = {
-        section.removeprefix("processors."): {key: _read_widget(w) for key, w in fields}
+        section.removeprefix("processors."): _read_section(fields)
         for section, fields in widgets_dict.items() if section.startswith("processors.")
     }
 
@@ -975,22 +895,10 @@ def read_config_widgets(
         wkey = f"daw_processors.{dp.id}"
         if wkey not in widgets_dict:
             continue
-        section = {}
-        for key, widget in widgets_dict[wkey]:
-            section[key] = _read_widget(widget)
+        section = _read_section(widgets_dict[wkey])
 
-        if dp.id == "dawproject" and "dawproject" in daw_custom_widgets:
-            section["dawproject_templates"] = daw_custom_widgets["dawproject"].get_templates()
-        elif dp.id == "protools" and "protools" in daw_custom_widgets:
-            section["protools_templates"] = daw_custom_widgets["protools"].get_templates()
-        elif dp.id == "reaper" and "reaper" in daw_custom_widgets:
-            section["reaper_templates"] = daw_custom_widgets["reaper"].get_templates()
-        elif dp.id == "logic" and "logic" in daw_custom_widgets:
-            section["logic_templates"] = daw_custom_widgets["logic"].get_templates()
-        elif dp.id == "studiopro" and "studiopro" in daw_custom_widgets:
-            section["studiopro_templates"] = daw_custom_widgets["studiopro"].get_templates()
-        elif dp.id == "cubase" and "cubase" in daw_custom_widgets:
-            section["cubase_templates"] = daw_custom_widgets["cubase"].get_templates()
+        if dp.id in daw_custom_widgets:
+            section[f"{dp.id}_templates"] = daw_custom_widgets[dp.id].get_templates()
 
         daw_procs[dp.id] = section
     cfg["daw_processors"] = daw_procs

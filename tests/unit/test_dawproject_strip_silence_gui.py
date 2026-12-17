@@ -401,7 +401,10 @@ def test_dawproject_readiness_refreshes_on_reopen_reset_manifest_and_remove_dupl
         ctrl.dispose()
 
 
-def test_switching_from_unready_dawproject_to_ready_protools_reenables_create(qapp, tmp_path):
+def test_switching_from_unready_dawproject_to_ready_protools_reenables_create(qapp, tmp_path, monkeypatch):
+    from sessionpreplib.daw_processors import protools as _pt_mod
+
+    monkeypatch.setattr(_pt_mod, "PROTOOLS_PTSL_UI_ENABLED", True)
     state, _shell, ctrl = _build_dawproject_controller(tmp_path, tmp_path / "missing.dawproject")
     try:
         assert ctrl._dawproject_ready is False

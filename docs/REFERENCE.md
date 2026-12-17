@@ -595,7 +595,7 @@ Available under `Tools → Pro Tools Utils…`, this optional companion window c
 
 ## 9. DAW Transfer (Pro Tools, Cubase / Nuendo, Logic Pro, REAPER, Fender Studio Pro & DAWproject)
 
-Phase 3 creates a fresh Pro Tools `.ptx` session, Cubase / Nuendo `.cpr` project (from a mix template or built-in Blank Cubase / Nuendo Project mode), Logic Pro `.logicx` package (from a mix template or built-in Blank Logic Pro Project mode), REAPER `.rpp` project (from a mix template or built-in Blank REAPER Project mode), Fender Studio Pro `.song` project (from a mix template or built-in Blank Fender Studio Pro Project mode), or self-contained `.dawproject` archive directly offline, leaving templates and original audio files untouched.
+Phase 3 creates a fresh Pro Tools `.ptx` session (from a mix template or built-in Blank Pro Tools Project mode), Cubase / Nuendo `.cpr` project (from a mix template or built-in Blank Cubase / Nuendo Project mode), Logic Pro `.logicx` package (from a mix template or built-in Blank Logic Pro Project mode), REAPER `.rpp` project (from a mix template or built-in Blank REAPER Project mode), Fender Studio Pro `.song` project (from a mix template or built-in Blank Fender Studio Pro Project mode), or self-contained `.dawproject` archive (from a mix template or built-in Blank DAWproject mode) directly offline, leaving templates and original audio files untouched.
 
 ### 9.1 Common Phase 3 Controls
 
@@ -607,17 +607,17 @@ Phase 3 creates a fresh Pro Tools `.ptx` session, Cubase / Nuendo `.cpr` project
 - **Automatic repaired-WAV routing:** Phase 3 automatically transfers unity-gain repaired WAVs from `sp_02_prepared/` for tracks with active Phase 2 corrective repairs (marking them with `[R]` and a repair tooltip in the Setup table, `(repaired WAV)` in `Routing & Folders`, and `Repaired WAVs: X/Y auto-routed` in the summary bar, and failing loudly if repairs are stale or un-Prepared) while transferring untouched tracks directly from their original WAVs — always applying Peak-Capped RMS gain staging non-destructively (or `0.0 dB` when Phase 1 `Gain Staging` is `Off`). Strip Silence preview automatically reads the repaired WAV when ready.
 - **Batch Processing Mode** (`File → Batch Processing Mode`): Queue multiple prepared sessions in the Batch Queue dock (with `.spbatch` save/load) and run all transfers sequentially.
 
-### 9.2 Pro Tools Offline `.ptx` Transfer
+### 9.2 Pro Tools Offline `.ptx` Transfer (Mix Templates & Blank Project Mode)
 
-#### Template resolution & offline creation
+#### Template resolution, Blank Pro Tools Project & offline creation
 
-Each Pro Tools Templates entry accepts a `Template Group` and `Template Name` (auto-resolving `~/Documents/Pro Tools/Session Templates/<group>/<name>.ptxt` on Windows/macOS) plus an optional explicit `.ptxt` path (works on Windows, macOS, and Linux). `Fetch`, `Signal Flow` preview, and `Create` work directly on disk — Pro Tools does not need to be open.
+Each **Mix Templates** entry configures a `Name`, `.ptxt` `Template Path`, per-template `Fader Ceiling (dB)` (`0.0` to `+12.0 dB`, default `+12.0 dB`), and an inline-editable `Template Group` (auto-resolving `~/Documents/Pro Tools/Session Templates/<group>/<name>.ptxt` on Windows/macOS when no explicit path is given; explicit `.ptxt` paths work on Windows, macOS, and Linux). The built-in **Blank Pro Tools Project** target (`protools_enable_blank_project`, `"Enable Blank Project Choice"`, default `true`) requires no template and automatically creates top-level Routing Folders from active SessionPrep groups (plus an `"Ungrouped"` fallback when mixed ungrouped tracks exist, or `"Tracks"` when no groups are assigned). `Fetch` (for templates), `Signal Flow` preview, and `Create` work directly on disk — Pro Tools does not need to be open.
 
 Creating a session stages BWF/UMID-linked WAVs into `<project_dir>/<session_name>/Audio Files/` (converting sample rate or bit depth when needed) and writes a complete `.ptx` preserving pre-existing template tracks, clips, playlists, and native Edit window views (`waveform` for Audio, `notes`/`clips` for MIDI/Instrument, `volume` for Aux/Folder/VCA/Master).
 
 #### Two-level gain staging (`protools_gain_mode`)
 
-Pro Tools host limits: Clip Gain `-144.0` to `+36.0 dB`, Fader `-144.0` to `+12.0 dB`.
+Pro Tools host limits: Clip Gain `-144.0` to `+36.0 dB`, Fader `-144.0` to per-template `fader_ceiling_db` (`0.0` to `+12.0 dB`, default `+12.0 dB`; when an inverse track fader would exceed the ceiling in `clip_gain_and_fader`, Clip Gain pulls back symmetrically so incoming mix balance is preserved).
 
 | Mode | Pre-Insert Clip Gain | Track Fader Offset | Notes |
 |---|---|---|---|
@@ -695,9 +695,9 @@ Shared across Pro Tools (`protools_strip_*`), Cubase / Nuendo (`cubase_strip_*`)
 - **Phase 3 live preview & overrides:** The setup table `Strip` column displays status (`Auto (On) · N`, `Auto (Off)`, `Force On · N`, `Force Off`, `Custom (...) · N`, or `⚠ All below thr`) with per-track overrides (`Follow Group`, `Force On`, `Force Off`, `Custom Parameters`). Entering Phase 3 expands the Waveform preview once per session when any track has Strip Silence active, providing live parameter sliders, real-time overlays, a 3-way `Stripped gaps` transport toggle (`Play`, `Stop`, or `Skip`, default `Skip`), `Apply to <Group> Group` (skipping `Force Off` tracks), session-local `Save as Session Default`, and an amber all-silent recovery banner (`Lower Threshold (-6 dB)` / `Force Off`).
 - **Non-destructive output:** Pro Tools exports emit the full whole-file parent clip alongside channel-linked child subclips with uniform Clip Gain and micro-fades; Cubase / Nuendo exports emit non-destructive audio event subclips with uniform Event Volume Clip Gain and linear Fade In / Fade Out referencing a single deduplicated WAV in `Audio/`; Logic Pro exports emit non-destructive subclip regions with Region Gain and boundary fades; REAPER exports emit non-destructive `<ITEM>` subclips with `POSITION`, `LENGTH`, `SOFFS`, uniform Item Gain (`VOLPAN`), and `FADEIN`/`FADEOUT` referencing a single staged WAV in `Media/`; Fender Studio Pro exports emit non-destructive `AudioEvent` subclips with `volumeCurve` Clip Gain and Fade In / Fade Out referencing a single deduplicated `<AudioClip>` in `Media/`; DAWproject exports emit cross-DAW 2-level nested `<Clips><Clip>` subclips referencing one embedded WAV per track. Clip edges can always be dragged back out in the DAW.
 
-### 9.5 DAWproject Mix Templates
+### 9.5 DAWproject (Mix Templates & Blank Project Mode)
 
-Configured via `dawproject_templates` (name, `.dawproject` template path, and `fader_ceiling_db`, default `+6.0 dB`).
+Configured via `dawproject_templates` (`Name`, `.dawproject` `Template Path`, and `Fader Ceiling (dB)`, default `+6.0 dB`) plus the built-in **Blank DAWproject** target (`dawproject_enable_blank_project`, `"Enable Blank Project Choice"`, default `true`), which requires no template and synthesizes a DAWproject 1.0 archive with top-level Submix Folder tracks routed to `Master` from active SessionPrep groups (plus an `"Ungrouped"` fallback when mixed ungrouped tracks exist, or `"Tracks"` when no groups are assigned). When using **Blank DAWproject** with `Auto (Template)` in a Slot 1 VST3 Trim mode, select an explicit VST3 Trim plugin (`DMG Audio TrackControl` or `Process.Audio Protility`) for calibrated donorless `.vstpreset` synthesis or switch to `Clip Gain + Inverse Fader`.
 
 #### Gain modes & VST3 Slot 1 trim (`dawproject_gain_mode`, `dawproject_trim_plugin`)
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+from sessionpreplib.daw_processors import protools as _protools_mod
 from sessionpreplib.signal_flow import (
     GAIN_MODE_CLIP_AND_FADER,
     GAIN_MODE_CLIP_UNITY,
@@ -74,8 +75,12 @@ class DawUiCapabilities:
                 return ["Folder / Track", "Folder / Bus", "Pre-Gain (Channel Strip)", "Routing & Color"]
             return ["Folder / Track", "Folder / Bus", "Pre-Gain (Channel Strip)", "Routing & Bus"]
         if self.mode == "dawproject":
+            if is_blank_project:
+                return ["Folder / Track", "Submix Bus", "Slot 1 Trim (VST3)", "Output & Color"]
             return ["Folder / Track", "Bus Channel", "Slot 1 Trim (VST3)", "Output Routing"]
         if self.mode == "protools":
+            if is_blank_project:
+                return ["Folder / Track", "Input Bus", "Planned Group", "Output & Color"]
             return ["Folder / Track", "Input Bus", "Planned Group & VCA", "Output Routing"]
         return ["Folder / Track"]
 
@@ -93,6 +98,7 @@ _CAPABILITIES_BY_MODE: dict[str, DawUiCapabilities] = {
         strip_prefix="protools_strip_",
         config_section_prefix="daw_processors.protools.",
         write_safety_note="Atomic post-close .ptx write with rollback.",
+        supports_blank_project=True,
     ),
     "dawproject": DawUiCapabilities(
         mode="dawproject",
@@ -106,6 +112,7 @@ _CAPABILITIES_BY_MODE: dict[str, DawUiCapabilities] = {
         strip_prefix="dawproject_strip_",
         config_section_prefix="daw_processors.dawproject.",
         write_safety_note="Atomic .dawproject ZIP export (template preserved).",
+        supports_blank_project=True,
     ),
     "reaper": DawUiCapabilities(
         mode="reaper",
@@ -207,3 +214,10 @@ def capabilities_for_mode(mode: str | None) -> DawUiCapabilities:
 def capabilities_for_processor(processor: Any) -> DawUiCapabilities:
     """Return ``DawUiCapabilities`` for a DAW processor instance."""
     return capabilities_for_mode(daw_mode_for_processor(processor))
+
+
+def coerce_gui_daw_config(flat: dict[str, Any]) -> dict[str, Any]:
+    """Coerce hidden Pro Tools PTSL backend to ``offline_ptx`` for GUI runtime without mutating *flat*."""
+    if not _protools_mod.PROTOOLS_PTSL_UI_ENABLED and flat.get("protools_transfer_backend") != "offline_ptx":
+        return {**flat, "protools_transfer_backend": "offline_ptx"}
+    return flat

@@ -9,6 +9,8 @@ from PySide6.QtCore import QObject, Signal, Slot
 from sessionpreplib.models import SessionContext
 from sessionpreplib.daw_processor import DawProcessor
 from sessionpreplib.daw_processors import create_runtime_daw_processors
+
+from ..daw.capabilities import coerce_gui_daw_config
 from sessionprepgui.analysis.worker import DawCheckWorker, DawTransferWorker
 from sessionprepgui.session.io import restore_layout_sources
 
@@ -284,7 +286,7 @@ class BatchManager(QObject):
         return session
 
     def _get_daw_processor(self, dp_id: str, flat_config: dict[str, Any]) -> DawProcessor | None:
-        processors = create_runtime_daw_processors(flat_config)
+        processors = create_runtime_daw_processors(coerce_gui_daw_config(flat_config))
         for dp in processors:
             if dp.id == dp_id:
                 return dp

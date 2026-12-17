@@ -106,7 +106,7 @@ _REAPER_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
         key="reaper_enable_blank_project",
         type=bool,
         default=True,
-        label="Enable Blank REAPER Project",
+        label="Enable Blank Project Choice",
         description=(
             "Expose a built-in 'Blank REAPER Project' target that requires no .rpp template "
             "and automatically creates top-level REAPER Folder Tracks from active SessionPrep groups."

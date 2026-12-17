@@ -48,6 +48,7 @@ from .models import (
     SignalFlowNode,
     TrackStagingPlan,
     TrimPluginInfo,
+    protools_host_limits,
 )
 from .solver import build_signal_flow
 from .trim_codecs import (
@@ -128,6 +129,7 @@ __all__ = [
     "norm_zero",
     "pan_gains",
     "patch_protility_vc2_xml",
+    "protools_host_limits",
     "patch_trackcontrol_dgct_zip",
     "planned_normalization_gains",
     "protility_db_to_norm",

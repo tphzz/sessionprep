@@ -1,25 +1,18 @@
-"""Pro Tools Preferences widgets: 3-column templates table and Transfer Mode PTSL wiring."""
+"""Pro Tools Preferences widgets: unified Mix Templates table and Transfer Mode / Trim wiring."""
 
 from __future__ import annotations
 
 from collections.abc import Callable
-import os
 import platform
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QColor, QStandardItemModel
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QStandardItemModel
 from PySide6.QtWidgets import (
     QComboBox,
-    QFileDialog,
-    QFrame,
     QHBoxLayout,
-    QHeaderView,
     QLabel,
-    QPushButton,
-    QTableWidget,
-    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
@@ -30,36 +23,36 @@ from sessionpreplib.models import ParamHelp, ParamSpec
 from ptxlib import AaxTrimAvailability, probe_supported_trim_plugins
 
 from ..theme import COLORS
-from .param_form import _PARAM_ROW_STYLE, _RowHelpButton, _build_tooltip
 from .section_card import CollapsibleSectionCard, SettingsSectionCard
 from .signal_chain_preview import build_protools_signal_chain_preview
+from .templates_table import DawTemplatesTableWidget, TemplateTableSpec
 
 _PROTOOLS_TEMPLATES_SPEC = ParamSpec(
     key="protools_templates",
     type=list,
     default=[],
-    label="Pro Tools Templates",
-    group="Transfer & Templates",
+    label="Mix Templates",
+    group="General & Mix Templates",
     help=ParamHelp(
         summary=(
-            "Named Pro Tools mix templates (.ptxt) selectable in Phase 3. "
-            "Group + Name resolves from ~/Documents/Pro Tools/Session Templates on Windows/macOS."
+            "Named Pro Tools mix templates (.ptxt) selectable in Phase 3, with per-template "
+            "Fader Ceiling (dB) and optional Template Group."
         ),
         what_it_controls=(
-            "Configures the list of Pro Tools mix templates offered in Phase 3 DAW Transfer. "
-            "On Windows and macOS, Group + Name resolves automatically from "
-            "~/Documents/Pro Tools/Session Templates/<group>/<name>.ptxt unless an explicit "
-            ".ptxt file path is set. On Linux, an explicit .ptxt path is required."
+            "Configures the Pro Tools mix templates offered in Phase 3 DAW Transfer. "
+            "Set an explicit .ptxt path, or leave Template Path empty on Windows/macOS to "
+            "auto-resolve ~/Documents/Pro Tools/Session Templates/<Template Group>/<Name>.ptxt. "
+            "Fader Ceiling (dB) caps leaf and bus fader staging (0.0 to +12.0 dB, default +12.0 dB)."
         ),
         when_to_adjust=(
-            "Add one entry for each Pro Tools mix template you routinely start sessions from.",
-            "Select a row and click Browse .ptxt\u2026 to point to a template stored outside the "
-            "standard Pro Tools folder, or click Clear Path to return to automatic resolution.",
+            "Add one row for each Pro Tools mix template you routinely start sessions from.",
+            "Lower Fader Ceiling (dB) below +12.0 dB if you prefer extra manual fader headroom above 0 dB.",
+            "Set Template Group (Col 4) for automatic ~/Documents/Pro Tools/Session Templates resolution or PTSL.",
         ),
         interactions=(
             "Templates containing a supported gain plugin on Slot A can also act as donors "
             "during Offline .ptx creation.",
-            "Leaving explicit paths empty keeps Config Presets portable across Windows and macOS.",
+            "Enable Blank Project Choice above adds a zero-template 'Blank Pro Tools Project' target (+12.0 dB default ceiling).",
         ),
         impact_scope="phase3",
     ),
@@ -89,313 +82,82 @@ STRIP_SILENCE_DEPENDENT_KEYS: frozenset[str] = frozenset(
     f"protools_strip_{suffix}" for suffix in STRIP_SILENCE_DEPENDENT_SUFFIXES
 )
 
-_PATH_ROLE = int(Qt.ItemDataRole.UserRole) + 1
-_GROUP_ROLE = int(Qt.ItemDataRole.UserRole) + 2
-_EDITABLE_FLAGS = (
-    Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsEditable
-)
-_DISABLED_GROUP_FLAGS = Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
-_DISABLED_GROUP_PLACEHOLDER = "\u2014"
-_DISABLED_GROUP_TOOLTIP = (
-    "Template Group is not used when an explicit .ptxt file path is set. "
-    "Click Clear Path to edit."
+_PROTOOLS_GROUP_TOOLTIP = (
+    "Optional Pro Tools template folder name inside ~/Documents/Pro Tools/Session Templates "
+    "(used for automatic .ptxt resolution on Windows/macOS and PTSL)."
 )
 
 
-def _auto_ptxt_placeholder(group: str, name: str) -> str:
+def _protools_path_placeholder() -> str:
     if platform.system() not in ("Windows", "Darwin"):
-        return "(Required on Linux \u2014 click Browse .ptxt\u2026)"
-    g = group.strip() or "<group>"
-    n = name.strip() or "<name>"
-    return f"(Auto \u2014 ~/Documents/Pro Tools/Session Templates/{g}/{n}.ptxt)"
+        return "Path to .ptxt template file (required on Linux)"
+    return "Optional .ptxt path (auto-resolved from Template Group on Win/macOS)"
 
 
-class ProToolsTemplatesWidget(QWidget):
-    """Editable 3-column table of Pro Tools mix templates with optional ``.ptxt`` path."""
-
-    templates_changed = Signal()
-
-    def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self._init_ui()
-
-    def _init_ui(self) -> None:
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 4, 0, 4)
-        layout.setSpacing(6)
-
-        top_divider = QFrame()
-        top_divider.setFrameShape(QFrame.Shape.HLine)
-        top_divider.setStyleSheet(f"color: {COLORS['accent']};")
-        layout.addWidget(top_divider)
-
-        header_row = QFrame(self)
-        header_row.setObjectName("paramRowContainer")
-        header_row.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
-        header_row.setProperty("selectedRow", False)
-        header_row.setStyleSheet(_PARAM_ROW_STYLE)
-        hdr_lay = QHBoxLayout(header_row)
-        hdr_lay.setContentsMargins(6, 4, 6, 4)
-        hdr_lay.setSpacing(6)
-        title_lbl = QLabel("<b>Pro Tools Templates</b>", header_row)
-        title_lbl.setStyleSheet("background: transparent;")
-        help_btn = _RowHelpButton(_PROTOOLS_TEMPLATES_SPEC, header_row)
-        tip = _build_tooltip(_PROTOOLS_TEMPLATES_SPEC)
-        header_row.setToolTip(tip)
-        title_lbl.setToolTip(tip)
-        hdr_lay.addWidget(title_lbl, 0)
-        hdr_lay.addWidget(help_btn, 0)
-        hdr_lay.addStretch(1)
-        layout.addWidget(header_row)
-
-        self._param_spec = _PROTOOLS_TEMPLATES_SPEC
-        self._param_row_container = header_row
-        self._param_row_widgets = (title_lbl,)
-        self._param_help_button = help_btn
-
-        btn_row = QHBoxLayout()
-        btn_row.setContentsMargins(0, 0, 0, 0)
-        btn_row.setSpacing(6)
-        self._add_btn = QPushButton("+ Add Template")
-        self._browse_btn = QPushButton("Browse .ptxt\u2026")
-        self._clear_btn = QPushButton("Clear Path")
-        self._remove_btn = QPushButton("Remove")
-        for btn in (self._add_btn, self._browse_btn, self._clear_btn, self._remove_btn):
-            btn_row.addWidget(btn)
-        btn_row.addStretch(1)
-        self._add_btn.clicked.connect(self._on_add)
-        self._browse_btn.clicked.connect(self._on_browse_ptxt)
-        self._clear_btn.clicked.connect(self._on_clear_path)
-        self._remove_btn.clicked.connect(self._on_remove)
-        layout.addLayout(btn_row)
-
-        self._table = self._build_table()
-        layout.addWidget(self._table, 1)
-        self._sync_selection_buttons()
-
-    def _build_table(self) -> QTableWidget:
-        table = QTableWidget()
-        table.setColumnCount(3)
-        table.setHorizontalHeaderLabels(
-            ["Template Group", "Template Name", "Optional .ptxt File Path"]
-        )
-        gh = table.horizontalHeader()
-        gh.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-        gh.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
-        gh.resizeSection(0, 120)
-        gh.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
-        gh.resizeSection(1, 175)
-        gh.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
-        table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
-        table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
-        table.setAlternatingRowColors(True)
-        table.setMinimumHeight(88)
-        table.setMaximumHeight(160)
-        table.itemSelectionChanged.connect(self._sync_selection_buttons)
-        table.cellChanged.connect(self._on_cell_changed)
-        return table
-
-    def _selected_row(self) -> int:
-        sel = self._table.selectionModel()
-        if sel is None:
-            return -1
-        rows = sel.selectedRows()
-        return rows[0].row() if rows else -1
-
-    def _sync_selection_buttons(self) -> None:
-        row = self._selected_row()
-        has_sel = row >= 0
-        self._browse_btn.setEnabled(has_sel)
-        self._remove_btn.setEnabled(has_sel)
-        has_path = bool(self._raw_ptxt_path(row)) if has_sel else False
-        self._clear_btn.setEnabled(has_path)
-
-    def _raw_ptxt_path(self, row: int) -> str:
-        item = self._table.item(row, 2)
-        if item is None:
-            return ""
-        raw = item.data(_PATH_ROLE)
-        return str(raw).strip() if raw else ""
-
-    def _raw_group(self, row: int) -> str:
-        item = self._table.item(row, 0)
-        if item is None:
-            return ""
-        raw = item.data(_GROUP_ROLE)
-        if raw is not None:
-            return str(raw).strip()
-        return item.text().strip()
-
-    def _apply_group_item(self, row: int, group: str, has_explicit_path: bool) -> None:
-        cleaned = group.strip()
-        item = self._table.item(row, 0)
-        if item is None:
-            item = QTableWidgetItem()
-            self._table.setItem(row, 0, item)
-        item.setData(_GROUP_ROLE, cleaned)
-        if has_explicit_path:
-            item.setText(cleaned or _DISABLED_GROUP_PLACEHOLDER)
-            item.setFlags(_DISABLED_GROUP_FLAGS)
-            item.setForeground(QColor(COLORS["metadata"]))
-            item.setToolTip(_DISABLED_GROUP_TOOLTIP)
-        else:
-            item.setText(cleaned)
-            item.setFlags(_EDITABLE_FLAGS)
-            item.setData(Qt.ItemDataRole.ForegroundRole, None)
-            item.setToolTip("")
-
-    def _apply_path_item(self, row: int, group: str, name: str, raw_path: str) -> None:
-        cleaned = raw_path.strip()
-        item = self._table.item(row, 2)
-        if item is None:
-            item = QTableWidgetItem()
-            self._table.setItem(row, 2, item)
-        item.setData(_PATH_ROLE, cleaned)
-        if cleaned:
-            item.setText(cleaned)
-            item.setData(Qt.ItemDataRole.ForegroundRole, None)
-        else:
-            item.setText(_auto_ptxt_placeholder(group, name))
-            item.setForeground(QColor(COLORS["metadata"]))
-        self._apply_group_item(row, group, bool(cleaned))
-
-    def set_templates(self, templates: list[dict[str, Any]]) -> None:
-        self._table.blockSignals(True)
-        self._table.setRowCount(0)
-        self._table.setRowCount(len(templates))
-        for row, tpl in enumerate(templates):
-            group = str(tpl.get("group", "") or "").strip()
-            name = str(tpl.get("name", "") or "").strip()
-            ptxt_path = str(tpl.get("ptxt_path") or tpl.get("path") or "").strip()
-            self._table.setItem(row, 1, QTableWidgetItem(name))
-            self._apply_path_item(row, group, name, ptxt_path)
-        self._table.blockSignals(False)
-        self._sync_selection_buttons()
-
-    def get_templates(self) -> list[dict[str, Any]]:
-        templates: list[dict[str, Any]] = []
-        for row in range(self._table.rowCount()):
-            n_item = self._table.item(row, 1)
-            group = self._raw_group(row)
-            name = n_item.text().strip() if n_item else ""
-            ptxt_path = self._raw_ptxt_path(row)
-            if name or group or ptxt_path:
-                entry: dict[str, Any] = {"group": group, "name": name}
-                if ptxt_path:
-                    entry["ptxt_path"] = ptxt_path
-                templates.append(entry)
-        return templates
-
-    def _on_cell_changed(self, row: int, col: int) -> None:
-        self._table.blockSignals(True)
-        n_item = self._table.item(row, 1)
-        name = n_item.text().strip() if n_item else ""
-        if col == 2:
-            group = self._raw_group(row)
-            p_item = self._table.item(row, 2)
-            entered = p_item.text().strip() if p_item else ""
-            placeholder = _auto_ptxt_placeholder(group, name)
-            raw = "" if (not entered or entered == placeholder or entered.startswith("(Auto \u2014 ") or entered.startswith("(Required on Linux")) else entered
-            self._apply_path_item(row, group, name, raw)
-        elif col == 0 and not self._raw_ptxt_path(row):
-            g_item = self._table.item(row, 0)
-            group = g_item.text().strip() if g_item else ""
-            self._apply_path_item(row, group, name, "")
-        elif not self._raw_ptxt_path(row):
-            self._apply_path_item(row, self._raw_group(row), name, "")
-        self._table.blockSignals(False)
-        self._sync_selection_buttons()
-        self.templates_changed.emit()
-
-    def _on_add(self) -> None:
-        row = self._table.rowCount()
-        self._table.blockSignals(True)
-        self._table.setRowCount(row + 1)
-        self._table.setItem(row, 1, QTableWidgetItem(""))
-        self._apply_path_item(row, "", "", "")
-        self._table.blockSignals(False)
-        self._table.setCurrentCell(row, 0)
-        first_item = self._table.item(row, 0)
-        if first_item is not None:
-            self._table.editItem(first_item)
-        self._sync_selection_buttons()
-        self.templates_changed.emit()
-
-    def _browse_start_dir(self, row: int) -> str:
-        raw = self._raw_ptxt_path(row)
-        if raw:
-            try:
-                return str(Path(raw).expanduser())
-            except (OSError, RuntimeError, ValueError):
-                return raw
+def _protools_browse_start_dir(current_path: str, group: str) -> str:
+    if current_path:
         try:
-            default_dir = default_protools_templates_dir()
-        except (OSError, RuntimeError):
-            return ""
+            return str(Path(current_path).expanduser())
+        except (OSError, RuntimeError, ValueError):
+            return current_path
+    try:
+        default_dir = default_protools_templates_dir()
+    except (OSError, RuntimeError):
+        return ""
+    if default_dir is None:
+        return ""
+    if group:
+        try:
+            base_resolved = default_dir.resolve()
+            group_resolved = (default_dir / group).resolve()
+            if group_resolved.is_relative_to(base_resolved) and group_resolved.is_dir():
+                return str(group_resolved)
+        except (OSError, ValueError):
+            pass
+    for candidate in (default_dir, default_dir.parent, default_dir.parent.parent):
+        try:
+            if candidate.is_dir():
+                return str(candidate)
+        except (OSError, ValueError):
+            continue
+    return ""
+
+
+def _protools_infer_template_group(chosen_path: str) -> str:
+    try:
+        default_dir = default_protools_templates_dir()
         if default_dir is None:
             return ""
-        group = self._raw_group(row)
-        if group:
-            try:
-                base_resolved = default_dir.resolve()
-                group_resolved = (default_dir / group).resolve()
-                if group_resolved.is_relative_to(base_resolved) and group_resolved.is_dir():
-                    return str(group_resolved)
-            except (OSError, ValueError):
-                pass
-        for candidate in (default_dir, default_dir.parent, default_dir.parent.parent):
-            try:
-                if candidate.is_dir():
-                    return str(candidate)
-            except (OSError, ValueError):
-                continue
+        rel = Path(chosen_path).expanduser().resolve().relative_to(default_dir.resolve())
+        if len(rel.parts) >= 2:
+            return rel.parts[0]
+    except (OSError, RuntimeError, ValueError):
         return ""
+    return ""
 
-    def _on_browse_ptxt(self) -> None:
-        row = self._selected_row()
-        if row < 0:
-            return
-        start = self._browse_start_dir(row)
-        path, _ = QFileDialog.getOpenFileName(
-            self,
-            "Select Pro Tools Template (.ptxt)",
-            start,
-            "Pro Tools Templates (*.ptxt *.ptx);;All Files (*)",
+
+class ProToolsTemplatesWidget(DawTemplatesTableWidget):
+    """Unified 4-column Pro Tools Mix Templates table (Name, Template Path, Fader Ceiling, Template Group)."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(
+            TemplateTableSpec(
+                help_spec=_PROTOOLS_TEMPLATES_SPEC,
+                path_placeholder=_protools_path_placeholder(),
+                file_dialog_title="Select Pro Tools Template (.ptxt)",
+                file_dialog_filter="Pro Tools Templates (*.ptxt *.ptx);;All Files (*)",
+                fader_min_db=0.0,
+                fader_max_db=12.0,
+                fader_default_db=12.0,
+                path_key="ptxt_path",
+                omit_empty_path_key=True,
+                include_template_group=True,
+                group_tooltip=_PROTOOLS_GROUP_TOOLTIP,
+                start_dir_resolver=_protools_browse_start_dir,
+                auto_group_resolver=_protools_infer_template_group,
+            ),
+            parent=parent,
         )
-        if not path:
-            return
-        self._table.blockSignals(True)
-        n_item = self._table.item(row, 1)
-        group = self._raw_group(row)
-        name = n_item.text().strip() if n_item else ""
-        if not name:
-            name = os.path.splitext(os.path.basename(path))[0]
-            self._table.setItem(row, 1, QTableWidgetItem(name))
-        self._apply_path_item(row, group, name, path)
-        self._table.blockSignals(False)
-        self._sync_selection_buttons()
-        self.templates_changed.emit()
-
-    def _on_clear_path(self) -> None:
-        row = self._selected_row()
-        if row < 0 or not self._raw_ptxt_path(row):
-            return
-        self._table.blockSignals(True)
-        n_item = self._table.item(row, 1)
-        group = self._raw_group(row)
-        name = n_item.text().strip() if n_item else ""
-        self._apply_path_item(row, group, name, "")
-        self._table.blockSignals(False)
-        self._sync_selection_buttons()
-        self.templates_changed.emit()
-
-    def _on_remove(self) -> None:
-        row = self._selected_row()
-        if row < 0:
-            return
-        self._table.removeRow(row)
-        self._sync_selection_buttons()
-        self.templates_changed.emit()
 
 
 def _set_param_row_enabled(widget: QWidget, enabled: bool) -> None:
@@ -409,13 +171,13 @@ def install_protools_mode_wiring(
     widgets: list[tuple[str, QWidget]],
     templates_widget: ProToolsTemplatesWidget,
 ) -> None:
-    """Mount templates table, live Signal Chain Preview, and collapsible PTSL Transfer Mode wiring."""
+    """Mount templates table, live Signal Chain Preview, and optional PTSL Transfer Mode wiring."""
     by_key = dict(widgets)
     cards: dict[str, SettingsSectionCard] = getattr(page, "_section_cards", {})
 
-    transfer_card = cards.get("Transfer & Templates")
-    if transfer_card is not None:
-        transfer_card.add_extra_widget(templates_widget)
+    general_card = cards.get("General & Mix Templates") or cards.get("Transfer & Templates")
+    if general_card is not None:
+        general_card.add_extra_widget(templates_widget)
     else:
         layout = page.layout()
         if isinstance(layout, QVBoxLayout):

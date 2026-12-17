@@ -119,7 +119,7 @@ _STUDIOPRO_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
         key="studiopro_enable_blank_project",
         type=bool,
         default=True,
-        label="Enable Blank Fender Studio Pro Project",
+        label="Enable Blank Project Choice",
         description=(
             "Expose a built-in zero-template 'Blank Fender Studio Pro Project' target that synthesizes "
             "a complete .song archive from scratch with Bus Folders auto-created from active SessionPrep groups."

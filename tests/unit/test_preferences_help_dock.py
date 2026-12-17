@@ -131,7 +131,10 @@ def test_preferences_help_dock_open_options_numeric_focus_follow_and_esc(qapp):
         dispose_window(dlg)
 
 
-def test_disabled_control_keeps_row_help_button_enabled_and_global_help_works(qapp):
+def test_disabled_control_keeps_row_help_button_enabled_and_global_help_works(qapp, monkeypatch):
+    from sessionpreplib.daw_processors import protools as protools_mod
+
+    monkeypatch.setattr(protools_mod, "PROTOOLS_PTSL_UI_ENABLED", True)
     cfg = build_defaults()
     dlg = PreferencesDialog(cfg, initial_preset_section="daw_processors.protools")
     try:

@@ -34,6 +34,7 @@ from ..signal_flow import (
     resolve_effective_gain_mode,
     resolve_track_staging,
     signal_flow_attenuate_only,
+    protools_host_limits,
 )
 from ..strip_silence import (
     STRIP_ALL_SILENT_KEEP_WHOLE,
@@ -312,18 +313,35 @@ def resolve_protools_track_staging(
     session: SessionContext,
     track: TrackContext,
     gain_mode: str = GAIN_MODE_CLIP_AND_FADER,
+    *,
+    fader_ceiling_db: float = 12.0,
 ) -> ProToolsTrackStaging:
     """Resolve transfer media plus pre-insert Clip Gain and post-insert Track Fader offsets.
 
     Delegates core staging resolution to :func:`sessionpreplib.signal_flow.resolve_track_staging`
-    while clamping *gain_mode* to Pro Tools' supported modes.
+    while clamping *gain_mode* to Pro Tools' supported modes and pulling back Clip Gain when an
+    inverse fader would exceed *fader_ceiling_db* (``0..+12 dB``) so rough-mix balance is preserved.
     """
     mode = gain_mode if gain_mode in VALID_GAIN_MODES else GAIN_MODE_CLIP_AND_FADER
-    plan = resolve_track_staging(session, track, mode)
+    limits = protools_host_limits(fader_ceiling_db)
+    plan = resolve_track_staging(session, track, mode, limits=limits)
+    clip_db, fader_db = plan.clip_gain_db, plan.fader_db
+    if mode == GAIN_MODE_CLIP_AND_FADER and abs(plan.baked_gain_db) < 1e-9 and abs(plan.prepared_fader_db) < 1e-9 and abs(clip_db) > 1e-9:
+        target_net = clip_db + fader_db
+        if fader_db > limits.fader_max_db:
+            clip_db = max(limits.clip_gain_min_db, min(limits.clip_gain_max_db, target_net - limits.fader_max_db))
+            fader_db = max(limits.fader_min_db, min(limits.fader_max_db, target_net - clip_db))
+        elif fader_db < limits.fader_min_db:
+            clip_db = max(limits.clip_gain_min_db, min(limits.clip_gain_max_db, target_net - limits.fader_min_db))
+            fader_db = max(limits.fader_min_db, min(limits.fader_max_db, target_net - clip_db))
+        clip_db = round(clip_db, 4) + 0.0
+        fader_db = round(fader_db, 4) + 0.0
+    elif fader_db > limits.fader_max_db or fader_db < limits.fader_min_db:
+        fader_db = round(max(limits.fader_min_db, min(limits.fader_max_db, fader_db)), 4) + 0.0
     return ProToolsTrackStaging(
         filepath=plan.filepath,
-        clip_gain_db=plan.clip_gain_db,
-        fader_db=plan.fader_db,
+        clip_gain_db=clip_db,
+        fader_db=fader_db,
         baked_gain_db=plan.baked_gain_db,
         legacy_ptsl_fader_db=plan.prepared_fader_db,
     )
@@ -1011,13 +1029,15 @@ def _merge_graph_volumes(
     created_names: list[str],
     track_volumes_db: dict[str, float],
 ) -> dict[str, float]:
-    if abs(graph.leaf_fader_shift_db) >= 0.05:
-        nodes_lc = {k.lower(): v for k, v in graph.nodes.items()}
-        for created_name in created_names:
-            leaf_node = nodes_lc.get(created_name.lower())
-            if leaf_node is None:
-                continue
-            track_volumes_db[created_name] = round(leaf_node.recommended_fader_db, 1)
+    nodes_lc = {k.lower(): v for k, v in graph.nodes.items()}
+    for created_name in created_names:
+        leaf_node = nodes_lc.get(created_name.lower())
+        if leaf_node is None:
+            continue
+        rec = round(leaf_node.recommended_fader_db, 1)
+        cur = round(track_volumes_db.get(created_name, 0.0), 1)
+        if abs(graph.leaf_fader_shift_db) >= 0.05 or abs(rec - cur) >= 0.05:
+            track_volumes_db[created_name] = rec
     for bus_name, bus_db in graph.recommended_bus_faders().items():
         if bus_name not in track_volumes_db:
             track_volumes_db[bus_name] = bus_db
@@ -1072,6 +1092,7 @@ def run_post_close_ptx_enhancement(
     group_type: str = "Mix/Edit",
     stage_bus_faders: bool = True,
     pan_law_db: float = -3.0,
+    fader_ceiling_db: float = 12.0,
     bus_fader_overrides: Mapping[str, float] | None = None,
     aax_availability: AaxTrimAvailability | None = None,
     fades: Sequence[OfflineFadeRequest] | None = None,
@@ -1113,6 +1134,7 @@ def run_post_close_ptx_enhancement(
             leaf_loader=lambda name: _load_leaf_audio_input(*leaf_entries[name.lower()]) if name.lower() in leaf_entries else None,
             leaf_gains=leaf_gains, bus_fader_overrides=bus_fader_overrides,
             preferred_trim_plugin=resolved_trim, allow_donorless_synthesis=allow_synth, aax_availability=avail,
+            fader_ceiling_db=fader_ceiling_db,
         )
         slot_a_trims_db = _merge_graph_volumes(graph, created_names, track_volumes_db)
 

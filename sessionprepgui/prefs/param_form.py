@@ -6,11 +6,12 @@ Uses shared desktop controls with any object satisfying the ParamSpec protocol.
 from __future__ import annotations
 
 import enum
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
 from decimal import Decimal
 from functools import partial
 from html import escape
 from typing import Any, Protocol, runtime_checkable
-from collections.abc import Callable
 
 from PySide6.QtCore import QEvent, QLocale, QPoint, QRect, QSize, Qt, Signal
 from PySide6.QtGui import QIcon, QPainter, QPixmap
@@ -880,6 +881,21 @@ def _build_param_row(
     return row_container, w
 
 
+@dataclass
+class HiddenParamStore:
+    """Preserves ``gui_hidden`` parameter values across Preferences load/save cycles."""
+
+    specs: tuple[Any, ...]
+    values: dict[str, Any] = field(default_factory=dict)
+
+    def load(self, section_values: Mapping[str, Any]) -> None:
+        for spec in self.specs:
+            self.values[spec.key] = section_values.get(spec.key, spec.default)
+
+    def dump(self) -> dict[str, Any]:
+        return {spec.key: self.values.get(spec.key, spec.default) for spec in self.specs}
+
+
 def _build_param_page(
     params: list[Any],
     values: dict[str, Any],
@@ -889,6 +905,8 @@ def _build_param_page(
 ) -> tuple[QWidget, list[tuple[str, QWidget]]]:
     """Build a grouped section-card form page for a list of ParamSpecs.
 
+    Parameters with ``gui_hidden=True`` are omitted from the rendered UI and
+    tracked in a :class:`HiddenParamStore` so saved preset values survive round-trip.
     Returns ``(page_widget, [(key, widget), ...])``
     """
     page = QWidget()
@@ -897,11 +915,16 @@ def _build_param_page(
         SETTINGS_PAGE_MARGIN, SETTINGS_PAGE_MARGIN, SETTINGS_PAGE_MARGIN, SETTINGS_PAGE_MARGIN
     )
     outer.setSpacing(10)
+    visible_params = [p for p in params if not getattr(p, "gui_hidden", False)]
+    hidden_params = [p for p in params if getattr(p, "gui_hidden", False)]
+    hidden_store = HiddenParamStore(tuple(hidden_params))
+    hidden_store.load(values)
+
     widgets: list[tuple[str, QWidget]] = []
     section_cards: dict[str, SettingsSectionCard] = {}
     collapsible = collapsible_groups or ()
 
-    for group_title, group_specs in group_param_specs(params):
+    for group_title, group_specs in group_param_specs(visible_params):
         card: SettingsSectionCard
         if group_title in collapsible:
             card = CollapsibleSectionCard(group_title, expanded=True, parent=page)
@@ -911,12 +934,15 @@ def _build_param_page(
             val = values.get(spec.key, spec.default)
             reset_to_preset = partial(on_reset, spec.key) if on_reset is not None else None
             row_container, editor = _build_param_row(spec, val, reset_to_preset=reset_to_preset)
+            if hidden_params:
+                _set_widget_meta(editor, "_section_hidden_store", hidden_store)
             card.add_row(row_container)
             widgets.append((spec.key, editor))
         outer.addWidget(card)
         section_cards[group_title] = card
 
     page._section_cards = section_cards  # type: ignore[attr-defined]
+    page._hidden_param_store = hidden_store  # type: ignore[attr-defined]
     outer.addStretch()
     return page, widgets
 

@@ -99,7 +99,7 @@ _LOGIC_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
         key="logic_enable_blank_project",
         type=bool,
         default=True,
-        label="Enable Blank Logic Pro Project",
+        label="Enable Blank Project Choice",
         description=(
             "Expose a built-in 'Blank Logic Pro Project' target using SessionPrep's bundled "
             "blank .logicx seed that automatically creates Summing Track Stacks from active SessionPrep groups."
