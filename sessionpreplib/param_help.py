@@ -224,6 +224,44 @@ PARAM_GROUP_REGISTRY: dict[str, str] = {
     "logic_strip_micro_fade_ms": "Strip Silence (Non-Destructive Subclips)",
     "logic_strip_detection_ref": "Strip Silence (Non-Destructive Subclips)",
     "logic_strip_all_silent_policy": "Strip Silence (Non-Destructive Subclips)",
+    # Fender Studio Pro
+    "studiopro_enabled": "General & Mix Templates",
+    "studiopro_project_dir": "General & Mix Templates",
+    "studiopro_enable_blank_project": "General & Mix Templates",
+    "studiopro_gain_mode": "Gain Staging & Pre-Insert Trim (InputFX / Mixtool)",
+    "studiopro_insert_track_trim": "Gain Staging & Pre-Insert Trim (InputFX / Mixtool)",
+    "studiopro_trim_plugin": "Gain Staging & Pre-Insert Trim (InputFX / Mixtool)",
+    "studiopro_apply_trim_gain": "Gain Staging & Pre-Insert Trim (InputFX / Mixtool)",
+    "studiopro_stage_bus_faders": "Folders, Buses & Cleanup",
+    "studiopro_auto_route_folders": "Folders, Buses & Cleanup",
+    "studiopro_remove_empty_folders": "Folders, Buses & Cleanup",
+    "studiopro_apply_track_colors": "Folders, Buses & Cleanup",
+    "studiopro_strip_scope": "Strip Silence (Non-Destructive Subclips)",
+    "studiopro_strip_threshold_db": "Strip Silence (Non-Destructive Subclips)",
+    "studiopro_strip_min_duration_ms": "Strip Silence (Non-Destructive Subclips)",
+    "studiopro_strip_start_pad_ms": "Strip Silence (Non-Destructive Subclips)",
+    "studiopro_strip_end_pad_ms": "Strip Silence (Non-Destructive Subclips)",
+    "studiopro_strip_micro_fade_ms": "Strip Silence (Non-Destructive Subclips)",
+    "studiopro_strip_detection_ref": "Strip Silence (Non-Destructive Subclips)",
+    "studiopro_strip_all_silent_policy": "Strip Silence (Non-Destructive Subclips)",
+    # Cubase / Nuendo
+    "cubase_enabled": "General & Mix Templates",
+    "cubase_project_dir": "General & Mix Templates",
+    "cubase_enable_blank_project": "General & Mix Templates",
+    "cubase_gain_mode": "Gain Staging & Pre-Gain (Channel Strip)",
+    "cubase_insert_track_trim": "Gain Staging & Pre-Gain (Channel Strip)",
+    "cubase_apply_trim_gain": "Gain Staging & Pre-Gain (Channel Strip)",
+    "cubase_stage_bus_faders": "Routing & Colors",
+    "cubase_auto_route_folders": "Routing & Colors",
+    "cubase_apply_track_colors": "Routing & Colors",
+    "cubase_strip_scope": "Strip Silence (Subclip Placement)",
+    "cubase_strip_threshold_db": "Strip Silence (Subclip Placement)",
+    "cubase_strip_min_duration_ms": "Strip Silence (Subclip Placement)",
+    "cubase_strip_start_pad_ms": "Strip Silence (Subclip Placement)",
+    "cubase_strip_end_pad_ms": "Strip Silence (Subclip Placement)",
+    "cubase_strip_micro_fade_ms": "Strip Silence (Subclip Placement)",
+    "cubase_strip_detection_ref": "Strip Silence (Subclip Placement)",
+    "cubase_strip_all_silent_policy": "Strip Silence (Subclip Placement)",
 }
 
 # Explicit display ordering for pages whose ParamSpec list order differs from card order.
@@ -257,10 +295,17 @@ PREFERRED_GROUP_ORDER: tuple[str, ...] = (
     "General & Mix Templates",
     "Gain Staging & Slot 1 VST3 Trim",
     "Gain Staging & Slot 1 Trim (JSFX / VST3)",
+    "Gain Staging & Slot 1 Trim (Apple Utility \u2192 Gain)",
+    "Gain Staging & Pre-Insert Trim (InputFX / Mixtool)",
+    "Gain Staging & Pre-Gain (Channel Strip)",
     "Bus Staging & Cleanup",
     "Folder, Bus & VCA Cleanup",
-    # Shared DAW Strip Silence (4th card across Pro Tools, DAWproject, and REAPER)
+    "Stacks, Buses & Cleanup",
+    "Folders, Buses & Cleanup",
+    "Routing & Colors",
+    # Shared DAW Strip Silence (4th card across Pro Tools, DAWproject, REAPER, Logic Pro, Fender Studio Pro, and Cubase / Nuendo)
     "Strip Silence (Subclip Placement)",
+    "Strip Silence (Non-Destructive Subclips)",
     # Pro Tools (collapsed drawer last)
     "PTSL Connection Settings",
 )
@@ -2018,6 +2063,264 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         option_effects={
             "keep_whole_warn": "Keep the full original audio region untouched on the track and log a warning (recommended safe default).",
             "skip_empty": "Create an empty Logic Pro audio track with zero regions and omit copying the silent WAV into Media/Audio Files/.",
+        },
+        impact_scope="phase3",
+    ),
+    # ── Fender Studio Pro ───────────────────────────────────────────────
+    "studiopro_enabled": ParamHelp(
+        summary="Enable or hide Fender Studio Pro (.song) targets in Phase 3 DAW Transfer.",
+        what_it_controls="Controls whether configured Fender Studio Pro mix templates and Blank Fender Studio Pro Project appear in the Phase 3 DAW target dropdown.",
+        impact_scope="phase3",
+    ),
+    "studiopro_project_dir": ParamHelp(
+        summary="Default parent directory for newly created Fender Studio Pro song folders.",
+        what_it_controls=(
+            "Sets the parent directory for Fender Studio Pro songs created in Phase 3. When set, clicking "
+            "Create writes directly into <ProjectDir>/<ProjectName>/<ProjectName>.song plus Media/ "
+            "without a folder prompt (confirming before overwriting an existing project). Leave empty "
+            "to choose a parent folder on each Create."
+        ),
+        impact_scope="phase3",
+    ),
+    "studiopro_enable_blank_project": ParamHelp(
+        summary="Expose the built-in zero-template 'Blank Fender Studio Pro Project' target.",
+        what_it_controls="When checked, you can synthesize a fresh Fender Studio Pro 8 .song archive from scratch with Bus Folders auto-created from active SessionPrep groups.",
+        impact_scope="phase3",
+    ),
+    "studiopro_gain_mode": ParamHelp(
+        summary="Controls how Peak-Capped RMS gain staging is written to Fender Studio Pro audio tracks.",
+        what_it_controls="Defaults to native Clip Gain (AudioEvent volumeCurve) + Inverse Track Fader for exact mix balance preservation with zero plugins on audio tracks.",
+        option_effects={
+            "clip_gain_and_fader": "Apply calibrated Peak-Capped RMS gain via native AudioEvent Clip Gain (volumeCurve) and write the inverse offset to the Track Fader (recommended default).",
+            "clip_gain_unity": "Apply calibrated Peak-Capped RMS gain via native AudioEvent Clip Gain while leaving Track Faders at 0.0 dB unity.",
+            "trim_and_fader": "Apply calibrated gain via Pre-Insert Trim (Channel Input Trim or Slot 1 Mixtool) and write the inverse offset to the Track Fader.",
+            "trim_unity": "Apply calibrated gain via Pre-Insert Trim while leaving Track Faders at 0.0 dB unity.",
+            "fader_only": "Leave Clip Gain and Pre-Insert Trim at 0.0 dB and apply Track Fader offsets only.",
+            "none": "Leave Clip Gain, Pre-Insert Trim, and Track Faders untouched at 0.0 dB.",
+        },
+        impact_scope="phase3",
+    ),
+    "studiopro_insert_track_trim": ParamHelp(
+        summary="Apply Pre-Insert Trim (InputFX or Slot 1 Mixtool) on newly created Studio Pro audio tracks.",
+        what_it_controls="Unchecked by default for plugin-free Clip Gain audio tracks; enable when using Pre-Insert Trim workflows on individual audio tracks.",
+        impact_scope="phase3",
+    ),
+    "studiopro_trim_plugin": ParamHelp(
+        summary="Selects the built-in pre-insert trim mechanism used on Studio Pro buses and optional audio tracks.",
+        what_it_controls="Choose between Studio Pro's native pre-insert Channel Input Trim (InputFX/@gain, -24..+24 dB, zero insert slots consumed) and stock PreSonus Mixtool in Slot 1 (-24..+24 dB).",
+        option_effects={
+            "input_fx": "Use Studio Pro's native Console Channel Input Trim (InputFX/@gain, -24..+24 dB) pre-insert before FX01 without consuming an insert slot or colliding with Slot 1 plugins (recommended default).",
+            "mixtool": "Insert or update stock PreSonus Mixtool (-24..+24 dB) in Slot 1 (FX01), matching Slot 1 Trim workflows in other DAWs.",
+        },
+        impact_scope="phase3",
+    ),
+    "studiopro_apply_trim_gain": ParamHelp(
+        summary="Write calibrated Peak-Capped RMS trim gain into Studio Pro pre-insert trim stages.",
+        what_it_controls="When checked, Bus Folder / Group / FX bus trims (and audio track trims when enabled) receive computed Signal Flow gain. Uncheck to keep trim at unity 0.0 dB.",
+        impact_scope="phase3",
+    ),
+    "studiopro_stage_bus_faders": ParamHelp(
+        summary="Calibrate active Fender Studio Pro Bus Folders and Group buses via Signal Flow.",
+        what_it_controls="Sums assigned tracks through the template's main bus hierarchy and VCA chains using Studio Pro's fixed -3.0 dB pan law and applies pre-insert trim + inverse bus faders (up to +10.0 dB). FX sends are excluded from linear main summing.",
+        impact_scope="phase3",
+    ),
+    "studiopro_auto_route_folders": ParamHelp(
+        summary="Automatically route added audio tracks to their assigned Bus Folder (or enclosing Bus Folder).",
+        what_it_controls="When checked, tracks placed in a Bus Folder (or plain subfolder inside a Bus Folder) route directly to that bus instead of Main.",
+        impact_scope="phase3",
+    ),
+    "studiopro_remove_empty_folders": ParamHelp(
+        summary="Prune empty template folders, unused linked buses, and orphaned VCAs on export.",
+        what_it_controls="Removes unassigned template Folder Tracks, their unused linked Bus Channels, and orphaned VCA masters while keeping active routing intact.",
+        impact_scope="phase3",
+    ),
+    "studiopro_apply_track_colors": ParamHelp(
+        summary="Apply SessionPrep group colors to newly created Studio Pro tracks and Blank Project Bus Folders.",
+        what_it_controls="Converts SessionPrep RGB group colors to Studio Pro AABBGGRR track and console channel colors.",
+        impact_scope="phase3",
+    ),
+    "studiopro_strip_scope": ParamHelp(
+        summary="Choose which Fender Studio Pro tracks receive non-destructive Strip Silence AudioEvent subclips.",
+        what_it_controls="Splits quiet stretches into non-destructive AudioEvent subclips referencing deduplicated Media/*.wav clips with volumeCurve fades.",
+        option_effects={
+            "off": "Place full unstripped AudioEvents on all Studio Pro tracks.",
+            "group_opt_in": "Strip silence on opted-in SessionPrep groups (with per-track overrides in Phase 3).",
+            "all_tracks": "Strip silence on every transferred track unless individually forced off.",
+        },
+        impact_scope="phase3",
+    ),
+    "studiopro_strip_threshold_db": ParamHelp(
+        summary="Silence threshold (dBFS) below which Studio Pro Strip Silence removes gaps.",
+        what_it_controls="Audio continuously below this threshold for at least Min Strip Duration is omitted between kept AudioEvent subclips.",
+        effect_low="Lower values keep quieter breaths, tails, and room tone intact.",
+        effect_high="Higher values strip louder bleed and background noise.",
+        impact_scope="phase3",
+    ),
+    "studiopro_strip_min_duration_ms": ParamHelp(
+        summary="Minimum silence gap duration (ms) before splitting into Studio Pro subclips.",
+        what_it_controls="Shorter pauses remain untouched so natural phrasing and breath pauses are preserved.",
+        effect_low="Lower values split shorter pauses into more subclips.",
+        effect_high="Higher values only strip longer silent gaps.",
+        impact_scope="phase3",
+    ),
+    "studiopro_strip_start_pad_ms": ParamHelp(
+        summary="Pre-roll padding (ms) preserved before each Studio Pro subclip.",
+        what_it_controls="Protects drum transients and vocal consonants at AudioEvent start boundaries.",
+        effect_low="Tighter clip starts right at threshold crossing.",
+        effect_high="More pre-roll margin before each detected hit or phrase.",
+        impact_scope="phase3",
+    ),
+    "studiopro_strip_end_pad_ms": ParamHelp(
+        summary="Tail padding (ms) preserved after each Studio Pro subclip.",
+        what_it_controls="Preserves natural decay and room tails before the volumeCurve fade-out.",
+        effect_low="Tighter clip endings immediately after audio drops below threshold.",
+        effect_high="Longer decay tail preserved after each event.",
+        impact_scope="phase3",
+    ),
+    "studiopro_strip_micro_fade_ms": ParamHelp(
+        summary="Non-destructive Fade In / Fade Out duration (ms) on stripped Studio Pro AudioEvents.",
+        what_it_controls="Writes editable volumeCurve fadeIn.length / fadeOut.length attributes at internal subclip cuts to prevent clicks.",
+        effect_low="Shorter, sharper fade transitions at edit boundaries.",
+        effect_high="Smoother, longer boundary fades.",
+        impact_scope="phase3",
+    ),
+    "studiopro_strip_detection_ref": ParamHelp(
+        summary="Select whether Studio Pro Strip Silence measures raw source audio or post-gain audio.",
+        what_it_controls="Raw mode evaluates the source WAV directly (pre-Clip Gain); post-gain mode offsets by planned Clip Gain or Pre-Insert Trim.",
+        option_effects={
+            "raw": "Evaluate peaks on the source audio transferred to Studio Pro (original or auto-routed unity-gain repaired WAV).",
+            "post_gain": "Offset peak detection by the track's planned Clip Gain or Pre-Insert Trim before comparing against Strip Threshold.",
+        },
+        impact_scope="phase3",
+    ),
+    "studiopro_strip_all_silent_policy": ParamHelp(
+        summary="Safety rule when an opted-in Studio Pro track stays entirely below Strip Threshold.",
+        what_it_controls="Choose whether to keep the whole AudioEvent untouched with a warning or create an empty track with no events.",
+        option_effects={
+            "keep_whole_warn": "Keep the full original AudioEvent untouched on the track and log a warning (recommended safe default).",
+            "skip_empty": "Create an empty Studio Pro audio track with zero AudioEvents and omit copying the silent WAV into Media/.",
+        },
+        impact_scope="phase3",
+    ),
+    # ── Cubase / Nuendo ─────────────────────────────────────────────────
+    "cubase_enabled": ParamHelp(
+        summary="Enable or hide Cubase / Nuendo (.cpr) targets in Phase 3 DAW Transfer.",
+        what_it_controls="Controls whether configured Cubase / Nuendo mix templates and Blank Cubase / Nuendo Project appear in the Phase 3 DAW target dropdown.",
+        impact_scope="phase3",
+    ),
+    "cubase_project_dir": ParamHelp(
+        summary="Default parent directory for newly created Cubase / Nuendo project folders.",
+        what_it_controls=(
+            "Sets the parent directory for Cubase / Nuendo projects created in Phase 3. When set, clicking "
+            "Create writes directly into <ProjectDir>/<ProjectName>/<ProjectName>.cpr plus Audio/ "
+            "without a folder prompt (confirming before overwriting an existing project). Leave empty "
+            "to choose a parent folder on each Create."
+        ),
+        impact_scope="phase3",
+    ),
+    "cubase_enable_blank_project": ParamHelp(
+        summary="Expose the built-in zero-template 'Blank Cubase / Nuendo Project' target.",
+        what_it_controls="When checked, you can synthesize a fresh Cubase / Nuendo 12+ .cpr project from scratch with linked Folder + Group Channel pairs auto-created from active SessionPrep groups.",
+        impact_scope="phase3",
+    ),
+    "cubase_gain_mode": ParamHelp(
+        summary="Controls how Peak-Capped RMS gain staging is written to Cubase / Nuendo audio tracks.",
+        what_it_controls="Defaults to native Event Volume Clip Gain + Inverse Track Fader for exact mix balance preservation with zero plugins on audio tracks.",
+        option_effects={
+            "clip_gain_and_fader": "Apply calibrated Peak-Capped RMS gain via native Event Volume Clip Gain and write the inverse offset to the Track Fader (recommended default).",
+            "clip_gain_unity": "Apply calibrated Peak-Capped RMS gain via native Event Volume Clip Gain while leaving Track Faders at 0.0 dB unity.",
+            "trim_and_fader": "Apply calibrated gain via built-in Channel Strip Pre-Gain (±48.0 dB, pre-Slot 1) and write the inverse offset to the Track Fader.",
+            "trim_unity": "Apply calibrated gain via built-in Channel Strip Pre-Gain while leaving Track Faders at 0.0 dB unity.",
+            "fader_only": "Leave Clip Gain and Pre-Gain at 0.0 dB and apply Track Fader offsets only.",
+            "none": "Leave Clip Gain, Pre-Gain, and Track Faders untouched at 0.0 dB.",
+        },
+        impact_scope="phase3",
+    ),
+    "cubase_insert_track_trim": ParamHelp(
+        summary="Enable built-in Channel Strip Pre-Gain on newly created Cubase / Nuendo audio tracks.",
+        what_it_controls="Carries calibrated track gain in Pre-Gain gain modes (Pre-Gain + Inverse Fader / Pre-Gain Only, ±48.0 dB pre-Slot 1, zero insert slots). In Clip Gain modes, Event Volume Clip Gain carries track gain and Pre-Gain stays at 0.0 dB.",
+        impact_scope="phase3",
+    ),
+    "cubase_apply_trim_gain": ParamHelp(
+        summary="Write calibrated Peak-Capped RMS trim gain into Channel Strip Pre-Gain stages.",
+        what_it_controls="When checked, active Group Channels (and audio tracks when Pre-Gain is enabled) receive computed Signal Flow Pre-Gain. Uncheck to leave Pre-Gain at unity 0.0 dB.",
+        impact_scope="phase3",
+    ),
+    "cubase_stage_bus_faders": ParamHelp(
+        summary="Calibrate active Cubase / Nuendo Group Channels via Signal Flow.",
+        what_it_controls="Sums assigned tracks through the template's Group Channel hierarchy and VCA chains using the template's native Pan Law and applies Channel Strip Pre-Gain + inverse bus faders (within the template's fader ceiling). FX sends and parallel Direct Routing destinations are excluded from linear main summing.",
+        impact_scope="phase3",
+    ),
+    "cubase_auto_route_folders": ParamHelp(
+        summary="Automatically route added audio tracks to their folder's linked Group Channel.",
+        what_it_controls="When checked, tracks placed in a linked Folder + Group pair (or nested plain subfolder inside one) route directly to that Group Channel instead of Stereo Out.",
+        impact_scope="phase3",
+    ),
+    "cubase_apply_track_colors": ParamHelp(
+        summary="Apply SessionPrep group colors to newly created Cubase / Nuendo tracks and Blank Project folders.",
+        what_it_controls="Maps SessionPrep group RGB colors to the nearest UColorSet palette slot in Mix Template mode, or writes exact SessionPrep RGB entries into UColorSet in Blank Project mode.",
+        impact_scope="phase3",
+    ),
+    "cubase_strip_scope": ParamHelp(
+        summary="Choose which Cubase / Nuendo tracks receive non-destructive Strip Silence audio event subclips.",
+        what_it_controls="Splits quiet stretches into non-destructive audio event subclips referencing deduplicated Audio/*.wav pool clips with linear Fade In / Fade Out.",
+        option_effects={
+            "off": "Place full unstripped audio events on all Cubase / Nuendo tracks.",
+            "group_opt_in": "Strip silence on opted-in SessionPrep groups (with per-track overrides in Phase 3).",
+            "all_tracks": "Strip silence on every transferred track unless individually forced off.",
+        },
+        impact_scope="phase3",
+    ),
+    "cubase_strip_threshold_db": ParamHelp(
+        summary="Silence threshold (dBFS) below which Cubase / Nuendo Strip Silence removes gaps.",
+        what_it_controls="Audio continuously below this threshold for at least Min Strip Duration is omitted between kept audio event subclips.",
+        effect_low="Lower values keep quieter breaths, tails, and room tone intact.",
+        effect_high="Higher values strip louder bleed and background noise.",
+        impact_scope="phase3",
+    ),
+    "cubase_strip_min_duration_ms": ParamHelp(
+        summary="Minimum silence gap duration (ms) before splitting into Cubase / Nuendo subclips.",
+        what_it_controls="Shorter pauses remain untouched so natural phrasing and breath pauses are preserved.",
+        effect_low="Lower values split shorter pauses into more subclips.",
+        effect_high="Higher values only strip longer silent gaps.",
+        impact_scope="phase3",
+    ),
+    "cubase_strip_start_pad_ms": ParamHelp(
+        summary="Pre-roll padding (ms) preserved before each Cubase / Nuendo subclip.",
+        what_it_controls="Protects drum transients and vocal consonants at audio event start boundaries.",
+        effect_low="Tighter clip starts right at threshold crossing.",
+        effect_high="More pre-roll margin before each detected hit or phrase.",
+        impact_scope="phase3",
+    ),
+    "cubase_strip_end_pad_ms": ParamHelp(
+        summary="Tail padding (ms) preserved after each Cubase / Nuendo subclip.",
+        what_it_controls="Preserves natural decay and room tails before the linear fade-out.",
+        effect_low="Tighter clip endings immediately after audio drops below threshold.",
+        effect_high="Longer decay tail preserved after each event.",
+        impact_scope="phase3",
+    ),
+    "cubase_strip_micro_fade_ms": ParamHelp(
+        summary="Non-destructive linear Fade In / Fade Out duration (ms) on stripped Cubase / Nuendo events.",
+        what_it_controls="Writes editable linear fade-in and fade-out durations at internal subclip cuts to prevent clicks.",
+        effect_low="Shorter, sharper fade transitions at edit boundaries.",
+        effect_high="Smoother, longer boundary fades.",
+        impact_scope="phase3",
+    ),
+    "cubase_strip_detection_ref": ParamHelp(
+        summary="Select whether Cubase / Nuendo Strip Silence measures raw source audio or post-gain audio.",
+        what_it_controls="Raw mode evaluates the source WAV directly (pre-Clip Gain); post-gain mode offsets by planned Clip Gain or Pre-Gain.",
+        option_effects={
+            "raw": "Evaluate peaks on the source audio transferred to Cubase / Nuendo (original or auto-routed unity-gain repaired WAV).",
+            "post_gain": "Offset peak detection by the track's planned Clip Gain or Pre-Gain before comparing against Strip Threshold.",
+        },
+        impact_scope="phase3",
+    ),
+    "cubase_strip_all_silent_policy": ParamHelp(
+        summary="Safety rule when an opted-in Cubase / Nuendo track stays entirely below Strip Threshold.",
+        what_it_controls="Choose whether to keep the whole audio event untouched with a warning or create an empty track with no events.",
+        option_effects={
+            "keep_whole_warn": "Keep the full original audio event untouched on the track and log a warning (recommended safe default).",
+            "skip_empty": "Create an empty Cubase / Nuendo audio track with zero audio events and omit copying the silent WAV into Audio/.",
         },
         impact_scope="phase3",
     ),

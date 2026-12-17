@@ -7,6 +7,8 @@ from .protools import ProToolsDawProcessor
 from .dawproject import DawProjectDawProcessor
 from .reaper import ReaperDawProcessor
 from .logic import LogicDawProcessor
+from .studiopro import StudioProDawProcessor
+from .cubase import CubaseDawProcessor
 
 
 def default_daw_processors() -> list[DawProcessor]:
@@ -16,6 +18,8 @@ def default_daw_processors() -> list[DawProcessor]:
         DawProjectDawProcessor(),
         ReaperDawProcessor(),
         LogicDawProcessor(),
+        StudioProDawProcessor(),
+        CubaseDawProcessor(),
     ]
 
 
@@ -52,5 +56,15 @@ def create_runtime_daw_processors(
         lp_inst.configure(flat_config)
         if include_disabled or lp_inst.enabled:
             processors.append(lp_inst)
+
+    for sp_inst in StudioProDawProcessor.create_instances(flat_config):
+        sp_inst.configure(flat_config)
+        if include_disabled or sp_inst.enabled:
+            processors.append(sp_inst)
+
+    for cb_inst in CubaseDawProcessor.create_instances(flat_config):
+        cb_inst.configure(flat_config)
+        if include_disabled or cb_inst.enabled:
+            processors.append(cb_inst)
 
     return processors

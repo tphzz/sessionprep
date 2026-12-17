@@ -78,6 +78,9 @@ _TRIM_SHORT_TAG = {
     "Protility": "Pr",
     "Trim": "Tr",
     "JS: Volume Adjustment": "JSFX",
+    "Channel Input Trim": "InFX",
+    "Mixtool": "Mxt",
+    "Channel Pre-Gain": "Pre",
 }
 _PILL_WRAP_WIDTH = 640
 _PILL_UNWRAP_WIDTH = 664
@@ -413,13 +416,27 @@ def _tier_heading(
             return "TIER 1 \u00b7 FOLDER TRACKS (ISBUS)"
         if daw_mode == "logic":
             return "TIER 1 \u00b7 SUMMING STACKS"
+        if daw_mode == "studiopro":
+            return "TIER 1 \u00b7 BUS FOLDERS"
+        if daw_mode == "cubase":
+            return "TIER 1 \u00b7 FOLDER GROUP BUSES"
         return "TIER 1 \u00b7 ROUTING FOLDERS"
     if tier == 3:
-        return "TIER 3 \u00b7 MIX BUS & STEREO OUT" if daw_mode == "logic" else "TIER 3 \u00b7 MIX BUS & MASTER"
-    if daw_mode in ("dawproject", "reaper", "logic"):
+        if daw_mode in ("logic", "cubase"):
+            return "TIER 3 \u00b7 MIX BUS & STEREO OUT"
+        if daw_mode == "studiopro":
+            return "TIER 3 \u00b7 MIX BUS & MAIN"
+        return "TIER 3 \u00b7 MIX BUS & MASTER"
+    if daw_mode in ("dawproject", "reaper", "logic", "studiopro", "cubase"):
         if daw_mode == "logic":
             bus_title = "AUX & STEM BUSES"
             trim_lbl = "Slot 1 Utility \u2192 Gain"
+        elif daw_mode == "studiopro":
+            bus_title = "GROUP & FX BUSES"
+            trim_lbl = "Pre-Insert Trim"
+        elif daw_mode == "cubase":
+            bus_title = "GROUP & STEM BUSES"
+            trim_lbl = "Channel Strip Pre-Gain"
         else:
             bus_title = "SUBMIX & STEM BUSES" if daw_mode == "reaper" else "SUBMIX BUSES"
             trim_lbl = "Slot 1 Trim"
@@ -599,9 +616,18 @@ def _node_notes(node: dict[str, Any], *, staging_enabled: bool = True, daw_mode:
     elif staging_enabled:
         strat = str(node.get("staging_strategy") or "")
         if node.get("staged") and trim_plug and strat in ("trim_and_fader", "trim_only"):
-            slot_lbl = capabilities_for_mode(daw_mode).slot_label
             tag = " (auto-insert)" if node.get("slot_a_trim_auto_insert") else ""
-            parts.append(f"{slot_lbl} {trim_plug}{tag}: {_format_db(_safe_float(node.get('recommended_trim_db')), signed=True)}")
+            if daw_mode == "cubase" and trim_plug == "Channel Pre-Gain":
+                parts.append(f"Pre-Gain{tag}: {_format_db(_safe_float(node.get('recommended_trim_db')), signed=True)}")
+            else:
+                slot_lbl = (
+                    "InputFX"
+                    if (daw_mode == "studiopro" and trim_plug == "Channel Input Trim")
+                    else capabilities_for_mode(daw_mode).slot_label
+                )
+                parts.append(
+                    f"{slot_lbl} {trim_plug}{tag}: {_format_db(_safe_float(node.get('recommended_trim_db')), signed=True)}"
+                )
         elif node.get("staged") and not node.get("is_overridden") and abs(_safe_float(node.get("recommended_fader_db"))) >= 0.05:
             parts.append("auto-staged")
     return " \u00b7 ".join(parts)
@@ -647,6 +673,7 @@ class SignalFlowPanel(QWidget):
         self._fader_ceiling_db = 12.0
         self._apply_trim_gain = True
         self._gain_mode = ""
+        self._trim_plugin = ""
         self._selected_node: str | None = None
         self._pill_wrapped = False
         self._cb_wrapped = False
@@ -1008,6 +1035,11 @@ class SignalFlowPanel(QWidget):
         finally:
             self._populating = False
 
+    def _effective_slot_label(self) -> str:
+        if self._daw_mode == "studiopro":
+            return "Slot 1" if self._trim_plugin == "mixtool" else "InputFX"
+        return capabilities_for_mode(self._daw_mode).slot_label
+
     def set_daw_context(
         self,
         daw_mode: str,
@@ -1015,19 +1047,21 @@ class SignalFlowPanel(QWidget):
         fader_ceiling_db: float = 12.0,
         apply_trim_gain: bool = True,
         gain_mode: str = "",
+        trim_plugin: str = "",
     ) -> None:
-        """Configure DAW-specific terminology, Slot 1 vs. Slot A headers, and fader ceiling."""
-        self._daw_mode = daw_mode if daw_mode in ("dawproject", "reaper", "logic") else "protools"
+        """Configure DAW-specific terminology, Slot 1 vs. Slot A / InputFX / Pre-Gain headers, and fader ceiling."""
+        self._daw_mode = daw_mode if daw_mode in ("dawproject", "reaper", "logic", "studiopro", "cubase") else "protools"
         caps = capabilities_for_mode(self._daw_mode)
         self._fader_ceiling_db = float(fader_ceiling_db) if math.isfinite(float(fader_ceiling_db)) else 12.0
         self._apply_trim_gain = bool(apply_trim_gain)
         self._gain_mode = str(gain_mode or "")
+        self._trim_plugin = str(trim_plugin or "").strip().lower()
         col3_hdr = self.table.horizontalHeaderItem(3)
         if col3_hdr is not None:
-            col3_hdr.setText(f"{caps.slot_label} Trim")
+            col3_hdr.setText("Pre-Gain" if self._daw_mode == "cubase" else f"{self._effective_slot_label()} Trim")
         self.active_only_cb.setToolTip(
             "Hide silent or -\u221e dB parked submix buses"
-            if self._daw_mode in ("dawproject", "reaper", "logic")
+            if self._daw_mode in ("dawproject", "reaper", "logic", "studiopro", "cubase")
             else "Hide silent or -\u221e dB parked parallel aux tracks"
         )
         if self.stack.currentIndex() == _STACK_EMPTY:
@@ -1271,7 +1305,8 @@ class SignalFlowPanel(QWidget):
         master_pk = _master_peak_db(graph_dict)
         if master_pk is not None and abs(master_pk) < 0.05:
             master_pk = 0.0
-        master_s = f" \u00b7 Master {master_pk:.1f} dBFS" if master_pk is not None else ""
+        master_name = "Stereo Out" if self._daw_mode == "cubase" else "Master"
+        master_s = f" \u00b7 {master_name} {master_pk:.1f} dBFS" if master_pk is not None else ""
         overridden = val.get("overridden_busses") or {}
         ov_cnt = len(overridden) if isinstance(overridden, dict) else 0
         drift = _safe_float(val.get("max_balance_spread_db"))
@@ -1314,8 +1349,9 @@ class SignalFlowPanel(QWidget):
             trim_lbl = "Calibrated" if self._apply_trim_gain else "Unity 0.0 dB"
             spec_line = f"Trim: {trim_lbl} \u00b7 Ceiling: +{self._fader_ceiling_db:.1f} dB \u00b7 Pan law: {pan_law:.1f} dB"
             write_line = caps.write_safety_note
-        elif self._daw_mode in ("reaper", "logic"):
-            headline = headline.replace("busses", "buses").replace("Slot A", "Slot 1")
+        elif self._daw_mode in ("reaper", "logic", "studiopro", "cubase"):
+            slot_repl = "Pre-Gain" if self._daw_mode == "cubase" else "Slot 1"
+            headline = headline.replace("busses", "buses").replace("Slot A", slot_repl)
             pan_suffix = " (comp)" if (graph_dict.get("pan_law_compensated") and pan_law < 0.0) else ""
             spec_line = (
                 f"Targets: {target_pk:.1f} pk / {target_rms + rms_off:.1f} RMS \u00b7 "
@@ -1402,13 +1438,13 @@ class SignalFlowPanel(QWidget):
             f"QWidget#sfBanner {{ background-color: {bg}; border: 1px solid {bdr}; "
             f"border-left: 3px solid {acc}; border-radius: 2px; }}"
         )
+        slot_lbl = self._effective_slot_label()
         summary_display = (
-            summary.replace("busses", "buses").replace("Slot A", "Slot 1")
-            if self._daw_mode in ("dawproject", "reaper", "logic")
+            summary.replace("busses", "buses").replace("Slot A", slot_lbl)
+            if self._daw_mode in ("dawproject", "reaper", "logic", "studiopro", "cubase")
             else summary
         )
         self._balance_lbl.setText(f"{glyph}  {summary_display}")
-        slot_lbl = capabilities_for_mode(self._daw_mode).slot_label
         tips: list[str] = []
         blocked_map = val.get("blocked_busses") or {}
         if isinstance(blocked_map, dict) and blocked_map:
@@ -1660,7 +1696,13 @@ class SignalFlowPanel(QWidget):
             leaf_pre_lbl = "IG"
         elif self._daw_mode == "logic" and self._gain_mode in ("clip_gain_and_fader", "clip_gain_unity", ""):
             leaf_pre_lbl = "RG"
-        elif self._daw_mode in ("dawproject", "reaper", "logic") and self._gain_mode not in (
+        elif self._daw_mode == "cubase" and self._gain_mode not in (
+            "clip_gain_and_fader",
+            "clip_gain_unity",
+            "",
+        ):
+            leaf_pre_lbl = "Pre-Gain"
+        elif self._daw_mode in ("dawproject", "reaper", "logic", "studiopro") and self._gain_mode not in (
             "clip_gain_and_fader",
             "clip_gain_unity",
         ):

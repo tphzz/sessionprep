@@ -258,28 +258,20 @@ class WaveformRenderer:
         """Compute (mins, maxs) arrays for one channel over samples [vs:ve]."""
         view_data = ch_data[vs:ve]
         n = len(view_data)
-        if n == 0:
-            return np.zeros(width, dtype=np.float64), np.zeros(width, dtype=np.float64)
+        if n == 0 or width <= 0:
+            return np.zeros(max(0, width), dtype=np.float64), np.zeros(max(0, width), dtype=np.float64)
         if n >= width:
             starts = np.arange(width, dtype=np.int64) * n // width
             maxs = np.maximum.reduceat(view_data, starts).astype(np.float64)
             mins = np.minimum.reduceat(view_data, starts).astype(np.float64)
+        elif n == 1:
+            val = np.full(width, float(view_data[0]), dtype=np.float64)
+            return val, val.copy()
         else:
-            mins = np.zeros(width, dtype=np.float64)
-            maxs = np.zeros(width, dtype=np.float64)
-            starts = np.arange(width) * n // width
-            ends = np.minimum((np.arange(width) + 1) * n // width, n)
-            valid = ends > starts
-            if valid.any():
-                single = valid & ((ends - starts) == 1)
-                if single.any():
-                    mins[single] = view_data[starts[single]]
-                    maxs[single] = view_data[starts[single]]
-                multi = valid & ((ends - starts) > 1)
-                for i in np.nonzero(multi)[0]:
-                    chunk = view_data[starts[i]:ends[i]]
-                    mins[i] = chunk.min()
-                    maxs[i] = chunk.max()
+            # Sample-level zoom (< 1 sample/pixel): interpolate continuously instead of zero-padding.
+            px_pos = (np.arange(width, dtype=np.float64) + 0.5) * n / width - 0.5
+            interp = np.interp(px_pos, np.arange(n, dtype=np.float64), view_data.astype(np.float64, copy=False))
+            return interp, interp.copy()
         return mins, maxs
 
     def _try_build_peaks_from_cache(self, ctx: WaveformRenderCtx) -> bool:
@@ -376,6 +368,100 @@ class WaveformRenderer:
         self._peaks_cache = [self._peaks_for_view(ch_data, vs, ve, width) for ch_data in channels]
         self._cached_view = cache_key
 
+    @staticmethod
+    def _draw_zoomed_sample_channel(
+        painter: QPainter,
+        ctx: WaveformRenderCtx,
+        ch_data: np.ndarray,
+        y_off: float,
+        lane_h: float,
+        color: QColor,
+    ) -> None:
+        """Draw a continuous sample-exact curve (and discrete dots) when zoomed < 1 sample/px."""
+        vs, ve = ctx.view_start, ctx.view_end
+        view_len = ve - vs
+        if view_len <= 0 or len(ch_data) == 0:
+            return
+        mid_y = y_off + lane_h / 2.0
+        scale = (lane_h / 2.0) * WAVEFORM_AMPLITUDE_FILL * ctx.vscale
+        s_lo = max(0, vs - 1)
+        s_hi = min(len(ch_data), ve + 1)
+        samples = ch_data[s_lo:s_hi].astype(np.float64, copy=False)
+        if samples.size == 0:
+            return
+        indices = np.arange(s_lo, s_hi, dtype=np.float64)
+        xs = ctx.x0 + ((indices - vs) + 0.5) / view_len * ctx.draw_w
+        ys = mid_y - samples * scale
+        pts = [QPointF(float(xs[i]), float(ys[i])) for i in range(len(xs))]
+
+        fill_pts = [QPointF(float(xs[0]), mid_y), *pts, QPointF(float(xs[-1]), mid_y)]
+        grad = QLinearGradient(0, y_off, 0, y_off + lane_h)
+        color_edge, color_mid = QColor(color), QColor(color)
+        color_edge.setAlpha(35)
+        color_mid.setAlpha(120)
+        grad.setColorAt(0.0, color_edge)
+        grad.setColorAt(0.5, color_mid)
+        grad.setColorAt(1.0, color_edge)
+
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(grad)
+        painter.drawPolygon(QPolygonF(fill_pts))
+
+        outline = QColor(color).lighter(122)
+        outline.setAlpha(255)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(outline, max(1.5, float(ctx.wf_line_width))))
+        painter.drawPolyline(QPolygonF(pts))
+
+        if ctx.draw_w / view_len >= 6.0:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(outline)
+            for idx_pos, pt in zip(range(s_lo, s_hi), pts):
+                if vs <= idx_pos < ve:
+                    painter.drawEllipse(pt, 2.0, 2.0)
+
+    @staticmethod
+    def _draw_envelope_channel(
+        painter: QPainter,
+        ctx: WaveformRenderCtx,
+        peaks: tuple[np.ndarray, np.ndarray],
+        y_off: float,
+        lane_h: float,
+        color: QColor,
+        spp: float,
+    ) -> None:
+        mid_y = y_off + lane_h / 2.0
+        scale = (lane_h / 2.0) * WAVEFORM_AMPLITUDE_FILL * ctx.vscale
+        mins, maxs = peaks
+        n_pts = len(mins)
+        xs = np.arange(n_pts, dtype=np.float64) + ctx.x0
+        ys_top = mid_y - maxs * scale
+        ys_bot = mid_y - mins * scale
+        env_x = np.concatenate([xs, xs[::-1]])
+        env_y = np.concatenate([ys_top, ys_bot[::-1]])
+        env_poly = QPolygonF([QPointF(env_x[i], env_y[i]) for i in range(len(env_x))])
+
+        grad = QLinearGradient(0, y_off, 0, y_off + lane_h)
+        color_edge, color_mid = QColor(color), QColor(color)
+        color_edge.setAlpha(30)
+        color_mid.setAlpha(140)
+        grad.setColorAt(0.0, color_edge)
+        grad.setColorAt(0.5, color_mid)
+        grad.setColorAt(1.0, color_edge)
+
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(COLORS["bg"]))
+        painter.drawPolygon(env_poly)
+        painter.setBrush(grad)
+        painter.drawPolygon(env_poly)
+
+        outline = QColor(color)
+        outline.setAlpha(max(100, min(200, int(200 - spp * 0.1))))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(outline, ctx.wf_line_width))
+        painter.drawPolyline(QPolygonF([QPointF(xs[i], ys_top[i]) for i in range(n_pts)]))
+        painter.drawPolyline(QPolygonF([QPointF(xs[i], ys_bot[i]) for i in range(n_pts)]))
+
     def _draw_waveform_channels(
         self,
         painter: QPainter,
@@ -387,13 +473,12 @@ class WaveformRenderer:
     ):
         """Draw filled waveform envelopes and centre lines for visible channels."""
         widget_w = ctx.x0 + ctx.draw_w + ctx.margin_right
-        spp = (ctx.view_end - ctx.view_start) / max(ctx.draw_w, 1)
+        view_len = ctx.view_end - ctx.view_start
+        spp = view_len / max(ctx.draw_w, 1)
 
         for ch in range(first_ch, last_ch):
             y_off = ch * lane_h - ctx.vscroll_px
             mid_y = y_off + lane_h / 2.0
-            scale = (lane_h / 2.0) * WAVEFORM_AMPLITUDE_FILL * ctx.vscale
-
             clip_top = max(0, int(y_off))
             clip_bot = min(ctx.draw_h, int(y_off + lane_h))
             if clip_bot <= clip_top:
@@ -402,42 +487,18 @@ class WaveformRenderer:
 
             color_idx = ctx.channel_color_indices[ch] if ch < len(ctx.channel_color_indices) else ch
             color = QColor(_CHANNEL_COLORS[color_idx % len(_CHANNEL_COLORS)])
-            if ch >= len(self._peaks_cache):
+            raw_ch = ctx.channels[ch] if ch < len(ctx.channels) else None
+            if view_len < ctx.draw_w and raw_ch is not None and len(raw_ch) > 0:
+                self._draw_zoomed_sample_channel(painter, ctx, raw_ch, y_off, lane_h, color)
+            elif ch < len(self._peaks_cache):
+                self._draw_envelope_channel(painter, ctx, self._peaks_cache[ch], y_off, lane_h, color, spp)
+            else:
                 log.warning(
                     "Skipping waveform channel %d because peak cache has only %d channel(s)",
                     ch, len(self._peaks_cache),
                 )
                 painter.setClipping(False)
                 continue
-            mins, maxs = self._peaks_cache[ch]
-            n_pts = len(mins)
-            xs = np.arange(n_pts, dtype=np.float64) + ctx.x0
-            ys_top = mid_y - maxs * scale
-            ys_bot = mid_y - mins * scale
-            env_x = np.concatenate([xs, xs[::-1]])
-            env_y = np.concatenate([ys_top, ys_bot[::-1]])
-            env_poly = QPolygonF([QPointF(env_x[i], env_y[i]) for i in range(len(env_x))])
-
-            grad = QLinearGradient(0, y_off, 0, y_off + lane_h)
-            color_edge, color_mid = QColor(color), QColor(color)
-            color_edge.setAlpha(30)
-            color_mid.setAlpha(140)
-            grad.setColorAt(0.0, color_edge)
-            grad.setColorAt(0.5, color_mid)
-            grad.setColorAt(1.0, color_edge)
-
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor(COLORS["bg"]))
-            painter.drawPolygon(env_poly)
-            painter.setBrush(grad)
-            painter.drawPolygon(env_poly)
-
-            outline = QColor(color)
-            outline.setAlpha(max(100, min(200, int(200 - spp * 0.1))))
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.setPen(QPen(outline, ctx.wf_line_width))
-            painter.drawPolyline(QPolygonF([QPointF(xs[i], ys_top[i]) for i in range(n_pts)]))
-            painter.drawPolyline(QPolygonF([QPointF(xs[i], ys_bot[i]) for i in range(n_pts)]))
 
             painter.setPen(QPen(QColor(160, 100, 220, 160), 2, Qt.PenStyle.DotLine))
             painter.drawLine(ctx.x0, int(mid_y), ctx.x0 + ctx.draw_w, int(mid_y))
@@ -524,27 +585,31 @@ class WaveformRenderer:
         bg_color = QColor(20, 20, 20, 208)
         fg_color = QColor(204, 204, 204, 230)
 
-        for ch in range(first_ch, last_ch):
-            raw = self._resolve_lane_label(ctx, nch, ch)
-            if not raw:
-                continue
-            y_off = ch * lane_h - ctx.vscroll_px
-            clip_top = max(0, int(y_off))
-            clip_bot = min(ctx.draw_h, int(y_off + lane_h))
-            if clip_bot - clip_top < pill_h + 2:
-                continue
-            text = fm.elidedText(raw, Qt.TextElideMode.ElideRight, max_text_w)
-            tw = fm.horizontalAdvance(text)
-            pill_y = max(clip_top + 2, int(y_off) + 2)
-            if pill_y + pill_h > clip_bot:
-                continue
-            painter.setClipRect(ctx.x0, clip_top, ctx.draw_w, clip_bot - clip_top)
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(bg_color)
-            painter.drawRoundedRect(QRectF(ctx.x0 + 4, pill_y, tw + 8, pill_h), 2.0, 2.0)
-            painter.setPen(fg_color)
-            painter.drawText(ctx.x0 + 8, pill_y + fm.ascent() + 1, text)
-            painter.setClipping(False)
+        painter.save()
+        try:
+            for ch in range(first_ch, last_ch):
+                raw = self._resolve_lane_label(ctx, nch, ch)
+                if not raw:
+                    continue
+                y_off = ch * lane_h - ctx.vscroll_px
+                clip_top = max(0, int(y_off))
+                clip_bot = min(ctx.draw_h, int(y_off + lane_h))
+                if clip_bot - clip_top < pill_h + 2:
+                    continue
+                text = fm.elidedText(raw, Qt.TextElideMode.ElideRight, max_text_w)
+                tw = fm.horizontalAdvance(text)
+                pill_y = max(clip_top + 2, int(y_off) + 2)
+                if pill_y + pill_h > clip_bot:
+                    continue
+                painter.setClipRect(ctx.x0, clip_top, ctx.draw_w, clip_bot - clip_top)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(bg_color)
+                painter.drawRoundedRect(QRectF(ctx.x0 + 4, pill_y, tw + 8, pill_h), 2.0, 2.0)
+                painter.setPen(fg_color)
+                painter.drawText(ctx.x0 + 8, pill_y + fm.ascent() + 1, text)
+                painter.setClipping(False)
+        finally:
+            painter.restore()
 
     @staticmethod
     def _collect_visible_db_ticks(

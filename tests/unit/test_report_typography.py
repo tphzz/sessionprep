@@ -209,7 +209,7 @@ def test_summary_and_file_share_finding_font_and_header_height(form_font, qapp, 
             for view, labels in (
                 (summary_view, ("Problems · 1 finding", "Information · 1 finding",
                                 "0 of 1 files clean")),
-                (file_view, ("Detector findings", "48000 Hz")),
+                (file_view, ("Detector findings", "48,000 Hz")),
             ):
                 for label in labels:
                     fmt = _report_cursor(view, label).charFormat()

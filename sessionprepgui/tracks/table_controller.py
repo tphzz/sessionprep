@@ -378,21 +378,62 @@ class TrackTableController(QObject):
 
     # ── Phase 3 setup table population ───────────────────────────────────
 
+    def _resolve_clip_trim_daw_context(
+        self,
+        dp_state: dict[str, Any],
+        prefix: str,
+        raw_mode: str,
+        ceiling: float,
+    ) -> tuple[str, float, float]:
+        from sessionpreplib.signal_flow import resolve_effective_gain_mode
+
+        flat = self._state.flat_config()
+        gs_mode = self._state.gain_staging_mode
+        mode = resolve_effective_gain_mode(raw_mode, gain_staging_mode=gs_mode)
+        stage_buses = gs_mode != GAIN_STAGING_OFF and bool(flat.get(f"{prefix}_stage_bus_faders", True))
+        raw_ins = bool(flat.get(f"{prefix}_insert_track_trim", False))
+        eff_ins = raw_ins or (prefix in ("studiopro", "cubase") and mode in ("trim_and_fader", "trim_unity"))
+        can_shift = stage_buses and (
+            mode == "clip_gain_and_fader"
+            or (
+                bool(flat.get(f"{prefix}_apply_trim_gain", True))
+                and eff_ins
+                and mode == "trim_and_fader"
+            )
+        )
+        return mode, (self._read_leaf_shift_db(dp_state) if can_shift else 0.0), ceiling
+
     def _resolve_setup_staging_context(
         self, dp_state: dict[str, Any],
     ) -> tuple[str, float, float]:
+        from sessionpreplib.daw_processors.cubase import CubaseDawProcessor
+        from sessionpreplib.daw_processors.cubase_signal_flow import normalize_cubase_gain_mode
         from sessionpreplib.daw_processors.dawproject import DawProjectDawProcessor
         from sessionpreplib.daw_processors.logic import LogicDawProcessor
         from sessionpreplib.daw_processors.logic_signal_flow import normalize_logic_gain_mode
         from sessionpreplib.daw_processors.protools import ProToolsDawProcessor
         from sessionpreplib.daw_processors.reaper import ReaperDawProcessor
         from sessionpreplib.daw_processors.reaper_signal_flow import normalize_reaper_gain_mode
+        from sessionpreplib.daw_processors.studiopro import StudioProDawProcessor
+        from sessionpreplib.daw_processors.studiopro_signal_flow import normalize_studiopro_gain_mode
         from sessionpreplib.signal_flow import resolve_effective_gain_mode
 
         active_dp = self._state.active_daw_processor
         gs_mode = self._state.gain_staging_mode
+        if not isinstance(
+            active_dp,
+            (
+                ProToolsDawProcessor,
+                LogicDawProcessor,
+                ReaperDawProcessor,
+                StudioProDawProcessor,
+                CubaseDawProcessor,
+                DawProjectDawProcessor,
+            ),
+        ):
+            return resolve_effective_gain_mode("clip_gain_and_fader", gain_staging_mode=gs_mode), 0.0, 12.0
+        flat = self._state.flat_config()
         if isinstance(active_dp, ProToolsDawProcessor):
-            flat = self._state.flat_config()
             raw_mode = str(flat.get("protools_gain_mode", "clip_gain_and_fader"))
             mode = resolve_effective_gain_mode(raw_mode, gain_staging_mode=gs_mode)
             can_shift = (
@@ -402,54 +443,43 @@ class TrackTableController(QObject):
             )
             return mode, (self._read_leaf_shift_db(dp_state) if can_shift else 0.0), 12.0
         if isinstance(active_dp, LogicDawProcessor):
-            flat = self._state.flat_config()
-            raw_mode = normalize_logic_gain_mode(flat.get("logic_gain_mode"))
-            mode = resolve_effective_gain_mode(raw_mode, gain_staging_mode=gs_mode)
-            ceiling = float(active_dp.fader_ceiling_db)
-            stage_buses = gs_mode != GAIN_STAGING_OFF and bool(flat.get("logic_stage_bus_faders", True))
-            can_shift = stage_buses and (
-                mode == "clip_gain_and_fader"
-                or (
-                    bool(flat.get("logic_apply_trim_gain", True))
-                    and bool(flat.get("logic_insert_track_trim", False))
-                    and mode == "trim_and_fader"
-                )
+            return self._resolve_clip_trim_daw_context(
+                dp_state, "logic", normalize_logic_gain_mode(flat.get("logic_gain_mode")), float(active_dp.fader_ceiling_db)
             )
-            return mode, (self._read_leaf_shift_db(dp_state) if can_shift else 0.0), ceiling
         if isinstance(active_dp, ReaperDawProcessor):
-            flat = self._state.flat_config()
-            raw_mode = normalize_reaper_gain_mode(flat.get("reaper_gain_mode"))
-            mode = resolve_effective_gain_mode(raw_mode, gain_staging_mode=gs_mode)
-            ceiling = float(active_dp.fader_ceiling_db)
-            stage_buses = gs_mode != GAIN_STAGING_OFF and bool(flat.get("reaper_stage_bus_faders", True))
-            can_shift = stage_buses and (
-                mode == "clip_gain_and_fader"
-                or (
-                    bool(flat.get("reaper_apply_trim_gain", True))
-                    and bool(flat.get("reaper_insert_track_trim", False))
-                    and mode == "trim_and_fader"
-                )
+            return self._resolve_clip_trim_daw_context(
+                dp_state, "reaper", normalize_reaper_gain_mode(flat.get("reaper_gain_mode")), float(active_dp.fader_ceiling_db)
             )
-            return mode, (self._read_leaf_shift_db(dp_state) if can_shift else 0.0), ceiling
-        if isinstance(active_dp, DawProjectDawProcessor):
-            flat = self._state.flat_config()
-            raw_mode = str(flat.get("dawproject_gain_mode", "trim_and_fader"))
-            mode = resolve_effective_gain_mode(raw_mode, gain_staging_mode=gs_mode)
-            ceiling = float(active_dp.fader_ceiling_db)
-            topo = self._on_get_dawproject_topology() if self._on_get_dawproject_topology is not None else None
-            has_cal = bool(getattr(topo, "has_calibrated_donor", False))
-            stage_buses = gs_mode != GAIN_STAGING_OFF and bool(flat.get("dawproject_stage_bus_faders", True))
-            can_shift = stage_buses and (
-                mode == "clip_gain_and_fader"
-                or (
-                    bool(flat.get("dawproject_apply_trim_gain", True))
-                    and bool(flat.get("dawproject_insert_track_trim", True))
-                    and has_cal
-                    and mode == "trim_and_fader"
-                )
+        if isinstance(active_dp, StudioProDawProcessor):
+            return self._resolve_clip_trim_daw_context(
+                dp_state,
+                "studiopro",
+                normalize_studiopro_gain_mode(flat.get("studiopro_gain_mode")),
+                float(active_dp.fader_ceiling_db),
             )
-            return mode, (self._read_leaf_shift_db(dp_state) if can_shift else 0.0), ceiling
-        return resolve_effective_gain_mode("clip_gain_and_fader", gain_staging_mode=gs_mode), 0.0, 12.0
+        if isinstance(active_dp, CubaseDawProcessor):
+            return self._resolve_clip_trim_daw_context(
+                dp_state,
+                "cubase",
+                normalize_cubase_gain_mode(flat.get("cubase_gain_mode")),
+                float(active_dp.fader_ceiling_db),
+            )
+        raw_mode = str(flat.get("dawproject_gain_mode", "trim_and_fader"))
+        mode = resolve_effective_gain_mode(raw_mode, gain_staging_mode=gs_mode)
+        ceiling = float(active_dp.fader_ceiling_db)
+        topo = self._on_get_dawproject_topology() if self._on_get_dawproject_topology is not None else None
+        has_cal = bool(getattr(topo, "has_calibrated_donor", False))
+        stage_buses = gs_mode != GAIN_STAGING_OFF and bool(flat.get("dawproject_stage_bus_faders", True))
+        can_shift = stage_buses and (
+            mode == "clip_gain_and_fader"
+            or (
+                bool(flat.get("dawproject_apply_trim_gain", True))
+                and bool(flat.get("dawproject_insert_track_trim", True))
+                and has_cal
+                and mode == "trim_and_fader"
+            )
+        )
+        return mode, (self._read_leaf_shift_db(dp_state) if can_shift else 0.0), ceiling
 
     @Slot()
     def populate_setup_table(self) -> None:
@@ -710,7 +740,60 @@ class TrackTableController(QObject):
             return c_txt, c_val, f_txt, f_val
         return self._fallback_gain_display(clip_gain, fader_gain, pt_gain_mode, apply_trim=apply_trim)
 
+    def _setup_studiopro_gain_display(
+        self, dp: Any, session: Any, track: Any, clip_gain: float, fader_gain: float, pt_gain_mode: str,
+    ) -> tuple[str, float, str, float]:
+        from sessionpreplib.daw_processors.studiopro_signal_flow import (
+            effective_studiopro_insert_track_trim,
+            resolve_studiopro_track_staging,
+        )
+
+        flat = self._state.flat_config()
+        eff_ins = effective_studiopro_insert_track_trim(
+            pt_gain_mode, bool(flat.get("studiopro_insert_track_trim", False))
+        )
+        apply_trim = bool(flat.get("studiopro_apply_trim_gain", True)) and eff_ins
+        try:
+            sp_staging = resolve_studiopro_track_staging(
+                session, track, gain_mode=pt_gain_mode,
+                apply_trim_gain=apply_trim, fader_ceiling_db=float(dp.fader_ceiling_db),
+            )
+        except ValueError:
+            sp_staging = None
+        if sp_staging is not None:
+            return self._format_plan_display(
+                sp_staging, pt_gain_mode, clip_modes=("clip_gain_and_fader", "clip_gain_unity"),
+            )
+        return self._fallback_gain_display(clip_gain, fader_gain, pt_gain_mode, apply_trim=apply_trim)
+
+    def _setup_cubase_gain_display(
+        self, dp: Any, session: Any, track: Any, clip_gain: float, fader_gain: float, pt_gain_mode: str,
+    ) -> tuple[str, float, str, float]:
+        from sessionpreplib.daw_processors.cubase_signal_flow import (
+            effective_cubase_insert_track_trim,
+            resolve_cubase_track_staging,
+        )
+
+        flat = self._state.flat_config()
+        eff_ins = effective_cubase_insert_track_trim(
+            pt_gain_mode, bool(flat.get("cubase_insert_track_trim", False))
+        )
+        apply_trim = bool(flat.get("cubase_apply_trim_gain", True)) and eff_ins
+        try:
+            cb_staging = resolve_cubase_track_staging(
+                session, track, gain_mode=pt_gain_mode,
+                apply_trim_gain=apply_trim, fader_ceiling_db=float(dp.fader_ceiling_db),
+            )
+        except ValueError:
+            cb_staging = None
+        if cb_staging is not None:
+            return self._format_plan_display(
+                cb_staging, pt_gain_mode, clip_modes=("clip_gain_and_fader", "clip_gain_unity"),
+            )
+        return self._fallback_gain_display(clip_gain, fader_gain, pt_gain_mode, apply_trim=apply_trim)
+
     def _setup_gain_display(self, track: Any, pr: Any, pt_gain_mode: str) -> tuple[str, float, str, float]:
+        from sessionpreplib.daw_processors.cubase import CubaseDawProcessor
         from sessionpreplib.daw_processors.dawproject import DawProjectDawProcessor
         from sessionpreplib.daw_processors.dawproject_signal_flow import resolve_dawproject_track_staging
         from sessionpreplib.daw_processors.logic import LogicDawProcessor
@@ -718,11 +801,16 @@ class TrackTableController(QObject):
         from sessionpreplib.daw_processors.protools_ptx import resolve_protools_track_staging
         from sessionpreplib.daw_processors.reaper import ReaperDawProcessor
         from sessionpreplib.daw_processors.reaper_signal_flow import resolve_reaper_track_staging
+        from sessionpreplib.daw_processors.studiopro import StudioProDawProcessor
 
         dp = self._state.active_daw_processor
         session = self._state.session
         clip_gain = pr.gain_db if pr else 0.0
         fader_gain = pr.data.get("fader_offset", 0.0) if pr else 0.0
+        if isinstance(dp, CubaseDawProcessor) and track is not None and session is not None:
+            return self._setup_cubase_gain_display(dp, session, track, clip_gain, fader_gain, pt_gain_mode)
+        if isinstance(dp, StudioProDawProcessor) and track is not None and session is not None:
+            return self._setup_studiopro_gain_display(dp, session, track, clip_gain, fader_gain, pt_gain_mode)
         if isinstance(dp, LogicDawProcessor) and track is not None and session is not None:
             return self._setup_logic_gain_display(dp, session, track, clip_gain, fader_gain, pt_gain_mode)
         if isinstance(dp, ReaperDawProcessor) and track is not None and session is not None:

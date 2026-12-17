@@ -19,6 +19,12 @@ from shiboken6 import isValid
 from sessionpreplib.config import flatten_structured_config
 from sessionpreplib.daw_processor import is_repaired_transfer_track
 from sessionpreplib.daw_processors import create_runtime_daw_processors
+from sessionpreplib.daw_processors.cubase_signal_flow import (
+    CLIP_GAIN_CUBASE_MODES,
+    effective_cubase_insert_track_trim,
+    normalize_cubase_gain_mode,
+    resolve_cubase_track_staging,
+)
 from sessionpreplib.daw_processors.dawproject_signal_flow import (
     CLIP_GAIN_DAWPROJECT_MODES,
     resolve_dawproject_track_staging,
@@ -36,6 +42,14 @@ from sessionpreplib.daw_processors.reaper_signal_flow import (
 from sessionpreplib.daw_processors.reaper_trim import (
     REAPER_TRIM_PLUGIN_LABELS,
     normalize_reaper_trim_plugin,
+)
+from sessionpreplib.daw_processors.studiopro_signal_flow import (
+    CLIP_GAIN_STUDIOPRO_MODES,
+    TRIM_PLUGIN_INPUT_FX,
+    effective_studiopro_insert_track_trim,
+    normalize_studiopro_gain_mode,
+    normalize_studiopro_trim_plugin,
+    resolve_studiopro_track_staging,
 )
 from sessionpreplib.models import (
     GAIN_STAGING_OFF,
@@ -106,6 +120,8 @@ class DawTransferController(QObject):
             get_dp_options=self._dawproject_options,
             get_rp_options=self._reaper_options,
             get_lp_options=self._logic_options,
+            get_sp_options=self._studiopro_options,
+            get_cb_options=self._cubase_options,
             parent=self,
         )
         self.strip_ctrl = StripSilencePreviewController(
@@ -170,6 +186,8 @@ class DawTransferController(QObject):
         self._refresh_dawproject_readiness()
         self._refresh_reaper_readiness()
         self._refresh_logic_readiness()
+        self._refresh_studiopro_readiness()
+        self._refresh_cubase_readiness()
         self.page.set_dawproject_donor_warning("")
 
     def has_running_workers(self) -> bool:
@@ -283,6 +301,10 @@ class DawTransferController(QObject):
             self.edit_daw_config_requested.emit("REAPER")
         elif mode == "logic":
             self.edit_daw_config_requested.emit("Logic Pro")
+        elif mode == "studiopro":
+            self.edit_daw_config_requested.emit("Fender Studio Pro")
+        elif mode == "cubase":
+            self.edit_daw_config_requested.emit("Cubase / Nuendo")
         else:
             self.edit_daw_config_requested.emit("Pro Tools")
             self.edit_protools_config_requested.emit()
@@ -370,6 +392,79 @@ class DawTransferController(QObject):
             "is_blank_project": bool(lp.is_blank_project) if lp is not None else False,
         }
 
+    def _studiopro_options(self) -> dict[str, Any]:
+        flat = self._state.flat_config()
+        sp = self.signal_flow_ctrl.active_studiopro_processor()
+        gs_mode = self._state.gain_staging_mode
+        preserve = gs_mode == GAIN_STAGING_PRESERVE_MIX
+        preset_mode = normalize_studiopro_gain_mode(flat.get("studiopro_gain_mode"))
+        eff_mode = resolve_effective_gain_mode(preset_mode, gain_staging_mode=gs_mode)
+        return {
+            "preset_gain_mode": preset_mode,
+            "gain_mode": eff_mode,
+            "gain_staging_mode": gs_mode,
+            "preserve_balance": preserve,
+            "insert_track_trim": effective_studiopro_insert_track_trim(
+                eff_mode, bool(flat.get("studiopro_insert_track_trim", False))
+            ),
+            "trim_plugin": normalize_studiopro_trim_plugin(flat.get("studiopro_trim_plugin")),
+            "apply_trim_gain": bool(flat.get("studiopro_apply_trim_gain", True)),
+            "stage_bus_faders": (gs_mode != GAIN_STAGING_OFF) and bool(flat.get("studiopro_stage_bus_faders", True)),
+            "auto_route_folders": bool(flat.get("studiopro_auto_route_folders", True)),
+            "remove_empty_folders": bool(flat.get("studiopro_remove_empty_folders", True)),
+            "apply_track_colors": bool(flat.get("studiopro_apply_track_colors", True)),
+            "fader_ceiling_db": float(sp.fader_ceiling_db) if sp is not None else 10.0,
+            "is_blank_project": bool(sp.is_blank_project) if sp is not None else False,
+        }
+
+    def _cubase_options(self) -> dict[str, Any]:
+        flat = self._state.flat_config()
+        cb = self.signal_flow_ctrl.active_cubase_processor()
+        gs_mode = self._state.gain_staging_mode
+        preserve = gs_mode == GAIN_STAGING_PRESERVE_MIX
+        preset_mode = normalize_cubase_gain_mode(flat.get("cubase_gain_mode"))
+        eff_mode = resolve_effective_gain_mode(preset_mode, gain_staging_mode=gs_mode)
+        return {
+            "preset_gain_mode": preset_mode,
+            "gain_mode": eff_mode,
+            "gain_staging_mode": gs_mode,
+            "preserve_balance": preserve,
+            "insert_track_trim": effective_cubase_insert_track_trim(
+                eff_mode, bool(flat.get("cubase_insert_track_trim", False))
+            ),
+            "apply_trim_gain": bool(flat.get("cubase_apply_trim_gain", True)),
+            "stage_bus_faders": (gs_mode != GAIN_STAGING_OFF) and bool(flat.get("cubase_stage_bus_faders", True)),
+            "auto_route_folders": bool(flat.get("cubase_auto_route_folders", True)),
+            "apply_track_colors": bool(flat.get("cubase_apply_track_colors", True)),
+            "fader_ceiling_db": float(cb.fader_ceiling_db) if cb is not None else 6.0,
+            "is_blank_project": bool(cb.is_blank_project) if cb is not None else False,
+        }
+
+    def _active_mode_options(self, mode: str) -> dict[str, Any]:
+        if mode == "cubase":
+            return self._cubase_options()
+        if mode == "studiopro":
+            return self._studiopro_options()
+        if mode == "logic":
+            return self._logic_options()
+        if mode == "reaper":
+            return self._reaper_options()
+        if mode == "dawproject":
+            return self._dawproject_options()
+        return self._protools_ptx_options()
+
+    def _mode_can_shift(self, mode: str, opts: dict[str, Any]) -> bool:
+        if mode == "dawproject":
+            return self._dawproject_can_shift(opts)
+        if mode in ("reaper", "logic", "studiopro", "cubase"):
+            return bool(opts["stage_bus_faders"]) and (
+                opts["gain_mode"] == "clip_gain_and_fader"
+                or (opts["apply_trim_gain"] and opts["insert_track_trim"] and opts["gain_mode"] == "trim_and_fader")
+            )
+        if mode == "protools":
+            return opts["gain_mode"] == "clip_gain_and_fader" and bool(opts["stage_bus_faders"])
+        return False
+
     def _dawproject_can_shift(self, opts: dict[str, Any]) -> bool:
         if not opts["stage_bus_faders"]:
             return False
@@ -387,25 +482,11 @@ class DawTransferController(QObject):
     @Slot(object)
     def _on_signal_flow_updated(self, graph_dict: dict[str, Any] | None) -> None:
         mode = self.signal_flow_ctrl.active_daw_mode()
-        if mode == "dawproject":
-            can_shift = self._dawproject_can_shift(self._dawproject_options())
-        elif mode == "reaper":
-            opts = self._reaper_options()
-            can_shift = opts["stage_bus_faders"] and (
-                opts["gain_mode"] == "clip_gain_and_fader"
-                or (opts["apply_trim_gain"] and opts["insert_track_trim"] and opts["gain_mode"] == "trim_and_fader")
-            )
-        elif mode == "logic":
-            opts = self._logic_options()
-            can_shift = opts["stage_bus_faders"] and (
-                opts["gain_mode"] == "clip_gain_and_fader"
-                or (opts["apply_trim_gain"] and opts["insert_track_trim"] and opts["gain_mode"] == "trim_and_fader")
-            )
-        elif mode == "protools":
-            opts = self._protools_ptx_options()
-            can_shift = opts["gain_mode"] == "clip_gain_and_fader" and opts["stage_bus_faders"]
-        else:
-            can_shift = False
+        can_shift = (
+            self._mode_can_shift(mode, self._active_mode_options(mode))
+            if mode in ("protools", "dawproject", "reaper", "logic", "studiopro", "cubase")
+            else False
+        )
         raw_shift = (graph_dict or {}).get("leaf_fader_shift_db", 0.0) if (can_shift and isinstance(graph_dict, dict)) else 0.0
         shift = float(raw_shift) if isinstance(raw_shift, (int, float)) and not isinstance(raw_shift, bool) else 0.0
         if abs(shift - self._last_leaf_shift_db) >= 0.05:
@@ -415,21 +496,17 @@ class DawTransferController(QObject):
 
     def _update_leaf_balance_footer(self, graph_dict: dict[str, Any] | None) -> None:
         mode = self.signal_flow_ctrl.active_daw_mode()
-        if mode not in ("protools", "dawproject", "reaper", "logic") or not isinstance(graph_dict, dict):
+        if mode not in ("protools", "dawproject", "reaper", "logic", "studiopro", "cubase") or not isinstance(graph_dict, dict):
             self.page.set_leaf_balance_summary("")
             return
-        is_dp = mode == "dawproject"
-        is_rp = mode == "reaper"
-        is_lp = mode == "logic"
-        opts = (
-            self._logic_options()
-            if is_lp
-            else (self._reaper_options() if is_rp else (self._dawproject_options() if is_dp else self._protools_ptx_options()))
-        )
-        is_dp_clip = (
-            (is_dp and opts["gain_mode"] in CLIP_GAIN_DAWPROJECT_MODES)
-            or (is_rp and opts["gain_mode"] in ITEM_GAIN_REAPER_MODES)
-            or (is_lp and opts["gain_mode"] in REGION_GAIN_LOGIC_MODES)
+        opts = self._active_mode_options(mode)
+        uses_clip = (
+            mode == "protools"
+            or (mode == "dawproject" and opts["gain_mode"] in CLIP_GAIN_DAWPROJECT_MODES)
+            or (mode == "reaper" and opts["gain_mode"] in ITEM_GAIN_REAPER_MODES)
+            or (mode == "logic" and opts["gain_mode"] in REGION_GAIN_LOGIC_MODES)
+            or (mode == "studiopro" and opts["gain_mode"] in CLIP_GAIN_STUDIOPRO_MODES)
+            or (mode == "cubase" and opts["gain_mode"] in CLIP_GAIN_CUBASE_MODES)
         )
         nodes = graph_dict.get("nodes") or {}
         leaf_sums: list[float] = []
@@ -439,7 +516,7 @@ class DawTransferController(QObject):
             if n.get("post_fader_peak_db") is None or n.get("is_muted") or n.get("is_inactive") or n.get("is_parallel_parked"):
                 continue
             bk = float(n.get("baked_gain_db") or 0.0)
-            pre = float(n.get("clip_gain_db") or 0.0) if (not is_dp or is_dp_clip) else float(n.get("leaf_trim_db") or 0.0)
+            pre = float(n.get("clip_gain_db") or 0.0) if uses_clip else float(n.get("leaf_trim_db") or 0.0)
             fd = float(n.get("recommended_fader_db") or 0.0)
             leaf_sums.append(round(bk + pre + fd, 1))
         if not leaf_sums:
@@ -447,14 +524,15 @@ class DawTransferController(QObject):
             return
         spread = round(max(leaf_sums) - min(leaf_sums), 1)
         const_sum = sorted(leaf_sums)[len(leaf_sums) // 2]
-        can_shift = (
-            self._dawproject_can_shift(opts)
-            if is_dp
-            else (opts["gain_mode"] == "clip_gain_and_fader" and opts["stage_bus_faders"])
-        )
+        can_shift = self._mode_can_shift(mode, opts)
         shift = float(graph_dict.get("leaf_fader_shift_db") or 0.0) if can_shift else 0.0
         sum_txt = "0.0 dB" if abs(const_sum) < 0.05 else f"{const_sum:+.1f} dB"
-        pre_lbl = "slot 1 trim" if (is_dp and not is_dp_clip) else "clip gain"
+        if mode == "cubase" and not uses_clip:
+            pre_lbl = "pre-gain"
+        elif mode == "studiopro" and not uses_clip:
+            pre_lbl = "pre-insert trim"
+        else:
+            pre_lbl = "slot 1 trim" if not uses_clip else "clip gain"
         if opts.get("gain_staging_mode") == GAIN_STAGING_OFF:
             self.page.set_leaf_balance_summary(
                 f"Gain Staging: Off \u2014 {len(leaf_sums)} active tracks (0.0 dB pre-insert & faders)",
@@ -602,6 +680,69 @@ class DawTransferController(QObject):
         self.page.ptx_summary_label.setToolTip(summary)
         self._sync_fader_only_warning(opts)
 
+    def _sync_studiopro_summary(self) -> None:
+        if self.signal_flow_ctrl.active_daw_mode() != "studiopro":
+            return
+        opts = self._studiopro_options()
+        is_clip = opts["gain_mode"] in CLIP_GAIN_STUDIOPRO_MODES
+        self.page.set_setup_gain_column_label("Clip Gain" if is_clip else "Pre-Insert Trim")
+        is_unity = (not opts.get("preserve_balance", True)) or opts["gain_mode"] in ("trim_unity", "clip_gain_unity")
+        if not opts["stage_bus_faders"]:
+            bus_s = "Off"
+        elif is_unity and opts["apply_trim_gain"]:
+            bus_s = "On (0 dB faders)"
+        else:
+            bus_s = f"On (+{opts['fader_ceiling_db']:.1f} dB)"
+        trim_s = "InputFX Trim" if opts["trim_plugin"] == TRIM_PLUGIN_INPUT_FX else "Slot 1 Mixtool"
+        strip_s = self.strip_ctrl.format_summary_fragment()
+        rep_s = self._repaired_wav_summary_fragment()
+        extras = "".join(f"  \u00b7  {frag}" for frag in (rep_s, strip_s) if frag)
+        mode_s = self._format_gain_mode_summary(opts)
+        if opts["is_blank_project"]:
+            summary = (
+                f"Fender Studio Pro (Blank): Zero-donor  \u00b7  Mode: {mode_s}  \u00b7  "
+                f"Bus Trim: {trim_s}  \u00b7  Media: Media/{extras}"
+            )
+        else:
+            summary = (
+                f"Fender Studio Pro (.song): Mode: {mode_s}  \u00b7  Bus Trim: {trim_s}  \u00b7  "
+                f"Media: Media/  \u00b7  Bus: {bus_s}{extras}"
+            )
+        self.page.ptx_summary_label.setText(summary)
+        self.page.ptx_summary_label.setToolTip(summary)
+        self._sync_fader_only_warning(opts)
+
+    def _sync_cubase_summary(self) -> None:
+        if self.signal_flow_ctrl.active_daw_mode() != "cubase":
+            return
+        opts = self._cubase_options()
+        is_clip = opts["gain_mode"] in CLIP_GAIN_CUBASE_MODES
+        self.page.set_setup_gain_column_label("Clip Gain" if is_clip else "Pre-Gain")
+        is_unity = (not opts.get("preserve_balance", True)) or opts["gain_mode"] in ("trim_unity", "clip_gain_unity")
+        if not opts["stage_bus_faders"]:
+            bus_s = "Off"
+        elif is_unity and opts["apply_trim_gain"]:
+            bus_s = "On (0 dB faders)"
+        else:
+            bus_s = f"On (+{opts['fader_ceiling_db']:.1f} dB)"
+        strip_s = self.strip_ctrl.format_summary_fragment()
+        rep_s = self._repaired_wav_summary_fragment()
+        extras = "".join(f"  \u00b7  {frag}" for frag in (rep_s, strip_s) if frag)
+        mode_s = self._format_gain_mode_summary(opts)
+        if opts["is_blank_project"]:
+            summary = (
+                f"Cubase / Nuendo (Blank): Zero-donor  \u00b7  Mode: {mode_s}  \u00b7  "
+                f"Bus Trim: Pre-Gain  \u00b7  Media: Audio/{extras}"
+            )
+        else:
+            summary = (
+                f"Cubase / Nuendo (.cpr): Mode: {mode_s}  \u00b7  Bus Trim: Pre-Gain  \u00b7  "
+                f"Media: Audio/  \u00b7  Bus: {bus_s}{extras}"
+            )
+        self.page.ptx_summary_label.setText(summary)
+        self.page.ptx_summary_label.setToolTip(summary)
+        self._sync_fader_only_warning(opts)
+
     def _refresh_active_daw_summary_text(self) -> None:
         mode = self.signal_flow_ctrl.active_daw_mode()
         if mode == "dawproject":
@@ -610,6 +751,10 @@ class DawTransferController(QObject):
             self._sync_reaper_summary()
         elif mode == "logic":
             self._sync_logic_summary()
+        elif mode == "studiopro":
+            self._sync_studiopro_summary()
+        elif mode == "cubase":
+            self._sync_cubase_summary()
         elif mode == "protools":
             self._refresh_protools_summary_text()
 
@@ -619,7 +764,7 @@ class DawTransferController(QObject):
             if self.signal_flow_ctrl.current_topology is None:
                 self.sync_protools_ui_mode()
                 if (
-                    self.signal_flow_ctrl.active_daw_mode() in ("reaper", "logic")
+                    self.signal_flow_ctrl.active_daw_mode() in ("reaper", "logic", "studiopro", "cubase")
                     and self._state.session.transfer_manifest
                 ):
                     self.populate_folder_tree()
@@ -628,16 +773,29 @@ class DawTransferController(QObject):
                 self._refresh_active_daw_summary_text()
         self.strip_ctrl.maybe_auto_expand_for_strip_silence()
 
+    def _sync_offline_template_mode(
+        self,
+        refresh_readiness: Callable[[], None],
+        sync_summary: Callable[[], None],
+    ) -> None:
+        if self._state.session is not None or self._shell.current_phase() == _PHASE_SETUP:
+            refresh_readiness()
+            self.update_lifecycle_buttons()
+        else:
+            self._dawproject_ready = None
+            self._last_dawproject_audit_warnings = ()
+        sync_summary()
+
     def sync_protools_ui_mode(self) -> None:
         mode = self.signal_flow_ctrl.active_daw_mode()
         rp = self.signal_flow_ctrl.active_reaper_processor()
         lp = self.signal_flow_ctrl.active_logic_processor()
-        is_blank = (bool(rp.is_blank_project) if rp is not None else False) or (
-            bool(lp.is_blank_project) if lp is not None else False
-        )
+        sp = self.signal_flow_ctrl.active_studiopro_processor()
+        cb = self.signal_flow_ctrl.active_cubase_processor()
+        is_blank = any(bool(p.is_blank_project) for p in (rp, lp, sp, cb) if p is not None)
         self.page.set_daw_mode(mode, is_blank_project=is_blank)
         self.page.edit_config_btn.setEnabled(self._state.session is not None)
-        if mode not in ("dawproject", "reaper", "logic"):
+        if mode not in ("dawproject", "reaper", "logic", "studiopro", "cubase"):
             self._dawproject_ready = None
             self._last_dawproject_audit_warnings = ()
         if mode == "basic":
@@ -646,36 +804,21 @@ class DawTransferController(QObject):
             self.page.set_gain_staging_warning("")
             self.strip_ctrl.on_daw_mode_deactivated()
             return
-        if mode == "logic" and lp is not None and lp.is_blank_project and self._state.session is not None:
-            if not (self._state.session.daw_state.get(lp.id) or {}).get("folders"):
-                lp.fetch(self._state.session)
+        if self._state.session is not None:
+            for blank_p in (lp, sp, cb):
+                if blank_p is not None and blank_p.is_blank_project:
+                    if not (self._state.session.daw_state.get(blank_p.id) or {}).get("folders"):
+                        blank_p.fetch(self._state.session)
         self.signal_flow_ctrl.sync_from_session()
-        if mode == "dawproject":
-            if self._state.session is not None or self._shell.current_phase() == _PHASE_SETUP:
-                self._refresh_dawproject_readiness()
-                self.update_lifecycle_buttons()
-            else:
-                self._dawproject_ready = None
-                self._last_dawproject_audit_warnings = ()
-            self._sync_dawproject_summary()
-            return
-        if mode == "reaper":
-            if self._state.session is not None or self._shell.current_phase() == _PHASE_SETUP:
-                self._refresh_reaper_readiness()
-                self.update_lifecycle_buttons()
-            else:
-                self._dawproject_ready = None
-                self._last_dawproject_audit_warnings = ()
-            self._sync_reaper_summary()
-            return
-        if mode == "logic":
-            if self._state.session is not None or self._shell.current_phase() == _PHASE_SETUP:
-                self._refresh_logic_readiness()
-                self.update_lifecycle_buttons()
-            else:
-                self._dawproject_ready = None
-                self._last_dawproject_audit_warnings = ()
-            self._sync_logic_summary()
+        dispatch: dict[str, tuple[Callable[[], None], Callable[[], None]]] = {
+            "dawproject": (self._refresh_dawproject_readiness, self._sync_dawproject_summary),
+            "reaper": (self._refresh_reaper_readiness, self._sync_reaper_summary),
+            "logic": (self._refresh_logic_readiness, self._sync_logic_summary),
+            "studiopro": (self._refresh_studiopro_readiness, self._sync_studiopro_summary),
+            "cubase": (self._refresh_cubase_readiness, self._sync_cubase_summary),
+        }
+        if mode in dispatch:
+            self._sync_offline_template_mode(*dispatch[mode])
             return
         self._refresh_protools_summary_text()
 
@@ -712,7 +855,13 @@ class DawTransferController(QObject):
         proc = self._state.active_daw_processor
         if not _is_offline_ptx_processor(proc):
             self._offline_ptx_ready = None
-            if not _is_dawproject_processor(proc) and not _is_reaper_processor(proc) and not _is_logic_processor(proc):
+            if (
+                not _is_dawproject_processor(proc)
+                and not _is_reaper_processor(proc)
+                and not _is_logic_processor(proc)
+                and not _is_studiopro_processor(proc)
+                and not _is_cubase_processor(proc)
+            ):
                 self.page.set_offline_not_ready_notice("")
             return
         ok, message = proc.check_connectivity()
@@ -737,6 +886,12 @@ class DawTransferController(QObject):
             return
         if _is_logic_processor(proc):
             self._refresh_logic_readiness()
+            return
+        if _is_studiopro_processor(proc):
+            self._refresh_studiopro_readiness()
+            return
+        if _is_cubase_processor(proc):
+            self._refresh_cubase_readiness()
             return
         if not _is_dawproject_processor(proc) or not hasattr(proc, "audit_template"):
             self._dawproject_ready = None
@@ -885,6 +1040,104 @@ class DawTransferController(QObject):
             self.page.daw_check_label.setToolTip(audit.template_path or "Blank Logic Pro Project (bundled seed)")
             self.page.set_dawproject_donor_warning("")
 
+    def _refresh_studiopro_readiness(self) -> None:
+        """Refresh compact toolbar readiness badge & audit/recovery banner for Fender Studio Pro."""
+        proc = self._state.active_daw_processor
+        if not _is_studiopro_processor(proc) or not hasattr(proc, "audit_template"):
+            return
+        try:
+            audit = proc.audit_template(self._state.session, config=self._state.flat_config())
+        except Exception as exc:
+            self._dawproject_ready = False
+            self._last_dawproject_audit_warnings = ()
+            msg = str(exc) or "Invalid Fender Studio Pro template."
+            self.page.daw_check_label.setText("\u25b2 Template not ready")
+            self.page.daw_check_label.setStyleSheet("color: #e6a23c;")
+            self.page.daw_check_label.setToolTip(msg)
+            self.page.set_offline_not_ready_notice(
+                f"Fender Studio Pro template not ready \u2014 {msg}", button_text="Open Studio Pro Settings\u2026",
+            )
+            self.page.set_dawproject_donor_warning("")
+            return
+        if not audit.is_valid:
+            self._dawproject_ready = False
+            self._last_dawproject_audit_warnings = ()
+            err = audit.errors[0] if audit.errors else "Invalid Fender Studio Pro template."
+            self.page.daw_check_label.setText("\u25b2 Template not ready")
+            self.page.daw_check_label.setStyleSheet("color: #e6a23c;")
+            self.page.daw_check_label.setToolTip(err)
+            self.page.set_offline_not_ready_notice(
+                f"Fender Studio Pro template not ready \u2014 {err}", button_text="Open Studio Pro Settings\u2026",
+            )
+            self.page.set_dawproject_donor_warning("")
+            return
+        self._dawproject_ready = True
+        self._last_dawproject_audit_warnings = audit.warnings
+        self.page.set_offline_not_ready_notice("")
+        if audit.warnings:
+            n_warn = len(audit.warnings)
+            word = "warning" if n_warn == 1 else "warnings"
+            self.page.daw_check_label.setText(f"\u25b2 Template audit ({n_warn})")
+            self.page.daw_check_label.setStyleSheet("color: #e6a23c;")
+            self.page.daw_check_label.setToolTip("\n".join(audit.warnings))
+            body = audit.warnings[0] if n_warn == 1 else "\n     \u00b7 ".join(audit.warnings)
+            self.page.set_dawproject_donor_warning(f"Template audit ({n_warn} {word}): {body}")
+        else:
+            lbl = "\u25cf Blank project ready" if audit.is_blank_project else "\u25cf Template ready"
+            self.page.daw_check_label.setText(lbl)
+            self.page.daw_check_label.setStyleSheet(f"color: {COLORS['clean']};")
+            self.page.daw_check_label.setToolTip(audit.template_path or "Blank Fender Studio Pro Project (zero-donor)")
+            self.page.set_dawproject_donor_warning("")
+
+    def _refresh_cubase_readiness(self) -> None:
+        """Refresh compact toolbar readiness badge & audit/recovery banner for Cubase / Nuendo."""
+        proc = self._state.active_daw_processor
+        if not _is_cubase_processor(proc) or not hasattr(proc, "audit_template"):
+            return
+        try:
+            audit = proc.audit_template(self._state.session, config=self._state.flat_config())
+        except Exception as exc:
+            self._dawproject_ready = False
+            self._last_dawproject_audit_warnings = ()
+            msg = str(exc) or "Invalid Cubase / Nuendo template."
+            self.page.daw_check_label.setText("\u25b2 Template not ready")
+            self.page.daw_check_label.setStyleSheet("color: #e6a23c;")
+            self.page.daw_check_label.setToolTip(msg)
+            self.page.set_offline_not_ready_notice(
+                f"Cubase / Nuendo template not ready \u2014 {msg}", button_text="Open Cubase / Nuendo Settings\u2026",
+            )
+            self.page.set_dawproject_donor_warning("")
+            return
+        if not audit.is_valid:
+            self._dawproject_ready = False
+            self._last_dawproject_audit_warnings = ()
+            err = audit.errors[0] if audit.errors else "Invalid Cubase / Nuendo template."
+            self.page.daw_check_label.setText("\u25b2 Template not ready")
+            self.page.daw_check_label.setStyleSheet("color: #e6a23c;")
+            self.page.daw_check_label.setToolTip(err)
+            self.page.set_offline_not_ready_notice(
+                f"Cubase / Nuendo template not ready \u2014 {err}", button_text="Open Cubase / Nuendo Settings\u2026",
+            )
+            self.page.set_dawproject_donor_warning("")
+            return
+        self._dawproject_ready = True
+        self._last_dawproject_audit_warnings = audit.warnings
+        self.page.set_offline_not_ready_notice("")
+        if audit.warnings:
+            n_warn = len(audit.warnings)
+            word = "warning" if n_warn == 1 else "warnings"
+            self.page.daw_check_label.setText(f"\u25b2 Template audit ({n_warn})")
+            self.page.daw_check_label.setStyleSheet("color: #e6a23c;")
+            self.page.daw_check_label.setToolTip("\n".join(audit.warnings))
+            body = audit.warnings[0] if n_warn == 1 else "\n     \u00b7 ".join(audit.warnings)
+            self.page.set_dawproject_donor_warning(f"Template audit ({n_warn} {word}): {body}")
+        else:
+            lbl = "\u25cf Blank project ready" if audit.is_blank_project else "\u25cf Template ready"
+            self.page.daw_check_label.setText(lbl)
+            self.page.daw_check_label.setStyleSheet(f"color: {COLORS['clean']};")
+            self.page.daw_check_label.setToolTip(audit.template_path or "Blank Cubase / Nuendo Project (zero-donor)")
+            self.page.set_dawproject_donor_warning("")
+
     # ── DAW processor configuration & template bindings ──────────────────
 
     def configure_daw_processors(self) -> None:
@@ -1002,11 +1255,13 @@ class DawTransferController(QObject):
             return
 
         has_processor = self._state.active_daw_processor is not None
-        is_logic_blank = _is_logic_processor(self._state.active_daw_processor) and bool(
-            getattr(self._state.active_daw_processor, "is_blank_project", False)
-        )
-        p.fetch_action.setEnabled(has_processor and not is_logic_blank)
-        p.fetch_menu_button.setEnabled(has_processor and not is_logic_blank)
+        is_auto_blank = (
+            _is_logic_processor(self._state.active_daw_processor)
+            or _is_studiopro_processor(self._state.active_daw_processor)
+            or _is_cubase_processor(self._state.active_daw_processor)
+        ) and bool(getattr(self._state.active_daw_processor, "is_blank_project", False))
+        p.fetch_action.setEnabled(has_processor and not is_auto_blank)
+        p.fetch_menu_button.setEnabled(has_processor and not is_auto_blank)
         dp_id = self._state.active_daw_processor.id if has_processor else None
         dp_state = (
             self._state.session.daw_state.get(dp_id, {})
@@ -1064,6 +1319,10 @@ class DawTransferController(QObject):
             label = "Checking REAPER project\u2026"
         elif _is_logic_processor(processor):
             label = "Checking Logic Pro project\u2026"
+        elif _is_studiopro_processor(processor):
+            label = "Checking Fender Studio Pro song\u2026"
+        elif _is_cubase_processor(processor):
+            label = "Checking Cubase / Nuendo project\u2026"
         else:
             label = "Connecting\u2026"
         self.page.daw_check_label.setText(label)
@@ -1098,6 +1357,10 @@ class DawTransferController(QObject):
                 self._refresh_reaper_readiness()
             elif _is_logic_processor(worker._processor):
                 self._refresh_logic_readiness()
+            elif _is_studiopro_processor(worker._processor):
+                self._refresh_studiopro_readiness()
+            elif _is_cubase_processor(worker._processor):
+                self._refresh_cubase_readiness()
             else:
                 self.page.daw_check_label.setText(message)
                 self.page.daw_check_label.setStyleSheet(f"color: {COLORS['clean']};")
@@ -1119,6 +1382,12 @@ class DawTransferController(QObject):
             elif _is_logic_processor(worker._processor):
                 self._refresh_logic_readiness()
                 self._shell.show_status(f"Logic Pro template not ready: {message}")
+            elif _is_studiopro_processor(worker._processor):
+                self._refresh_studiopro_readiness()
+                self._shell.show_status(f"Fender Studio Pro template not ready: {message}")
+            elif _is_cubase_processor(worker._processor):
+                self._refresh_cubase_readiness()
+                self._shell.show_status(f"Cubase / Nuendo template not ready: {message}")
             else:
                 self.page.daw_check_label.setText("Connection failed")
                 self.page.daw_check_label.setStyleSheet(f"color: {COLORS['problems']};")
@@ -1775,6 +2044,107 @@ class DawTransferController(QObject):
         item.setText(3, route_txt)
         item.setForeground(3, QColor(COLORS["metadata"]))
 
+    def _decorate_studiopro_folder_columns(
+        self, item: QTreeWidgetItem, folder: dict[str, Any], member_count: int, *, has_subtree_tracks: bool,
+    ) -> None:
+        opts = self._studiopro_options()
+        is_blank = opts["is_blank_project"]
+        ftype = str(folder.get("folder_type", "routing"))
+        kind_lbl = "Bus Folder" if ftype == "routing" else ("Group Bus" if ftype == "aux" else "Folder")
+        item.setText(1, kind_lbl if has_subtree_tracks else f"{kind_lbl} (empty)")
+        item.setForeground(1, QColor(COLORS["text"] if has_subtree_tracks else COLORS["metadata"]))
+        if not has_subtree_tracks:
+            item.setText(2, "\u2014")
+            item.setForeground(2, QColor(COLORS["dim"]))
+            route_txt = (
+                "No assigned tracks (omitted from blank .song)"
+                if is_blank
+                else ("Empty folder (pruned on export)" if opts["remove_empty_folders"] else "Empty folder")
+            )
+            item.setText(3, route_txt)
+            item.setForeground(3, QColor(COLORS["dim"]))
+            return
+        trim_lbl = "InputFX Trim" if opts["trim_plugin"] == TRIM_PLUGIN_INPUT_FX else "Slot 1 Mixtool"
+        bus_name = str(folder.get("bus_name") or "").strip()
+        trim_txt = (
+            f"Bus: {trim_lbl}"
+            if ((is_blank or bus_name) and opts["stage_bus_faders"])
+            else ("Bus Folder" if bus_name else "Plain Folder")
+        )
+        trim_col = COLORS["clean"] if ((is_blank or bus_name) and opts["stage_bus_faders"]) else COLORS["metadata"]
+        item.setText(2, trim_txt)
+        item.setForeground(2, QColor(trim_col))
+        route_txt = (
+            "Output \u2192 Main \u00b7 Group Color"
+            if is_blank
+            else (f"Bus: {bus_name} \u2192 Template Routing" if bus_name else "Folder \u2192 Main")
+        )
+        item.setText(3, route_txt)
+        item.setForeground(3, QColor(COLORS["metadata"]))
+
+    def _decorate_cubase_folder_columns(
+        self, item: QTreeWidgetItem, folder: dict[str, Any], member_count: int, *, has_subtree_tracks: bool,
+    ) -> None:
+        del member_count
+        opts = self._cubase_options()
+        is_blank = opts["is_blank_project"]
+        ftype = str(folder.get("folder_type", "routing"))
+        bus_name = str(folder.get("bus_name") or "").strip()
+        out_name = str(folder.get("output_bus_name") or "").strip()
+        if ftype == "routing":
+            kind_lbl = "Folder + Group (tGgF)"
+            empty_kind = "Folder + Group (empty)"
+        elif ftype == "aux":
+            kind_lbl = "Group Bus"
+            empty_kind = "Group Bus (empty)"
+        else:
+            kind_lbl = "Folder"
+            empty_kind = "Folder (empty)"
+        item.setText(1, kind_lbl if has_subtree_tracks else empty_kind)
+        item.setForeground(1, QColor(COLORS["text"] if has_subtree_tracks else COLORS["metadata"]))
+        if not has_subtree_tracks:
+            item.setText(2, "\u2014")
+            item.setForeground(2, QColor(COLORS["dim"]))
+            if is_blank:
+                route_txt = "No assigned tracks (omitted from blank .cpr)"
+            elif out_name:
+                route_txt = f"\u2192 {out_name} (template kept)"
+            else:
+                route_txt = "Template folder (kept untouched)"
+            item.setText(3, route_txt)
+            item.setForeground(3, QColor(COLORS["dim"]))
+            return
+        if is_blank:
+            trim_txt = "Bus: Pre-Gain" if opts["stage_bus_faders"] else "Folder + Group"
+            trim_col = COLORS["clean"] if opts["stage_bus_faders"] else COLORS["metadata"]
+            route_txt = "Output \u2192 Stereo Out \u00b7 UColorSet RGB"
+        else:
+            if bus_name and opts["stage_bus_faders"]:
+                trim_txt = (
+                    f"Bus: {bus_name} (Pre-Gain)"
+                    if bus_name != str(folder.get("name") or "")
+                    else "Folder Bus (Pre-Gain)"
+                )
+                trim_col = COLORS["clean"]
+            elif bus_name:
+                trim_txt, trim_col = f"Bus: {bus_name}", COLORS["metadata"]
+            else:
+                trim_txt, trim_col = "Plain Folder", COLORS["metadata"]
+            if bus_name and out_name:
+                route_txt = (
+                    f"{bus_name} \u2192 {out_name}"
+                    if bus_name != str(folder.get("name") or "")
+                    else f"\u2192 {out_name}"
+                )
+            elif bus_name:
+                route_txt = f"Group: {bus_name} \u2192 Stereo Out"
+            else:
+                route_txt = "Folder \u2192 Stereo Out"
+        item.setText(2, trim_txt)
+        item.setForeground(2, QColor(trim_col))
+        item.setText(3, route_txt)
+        item.setForeground(3, QColor(COLORS["metadata"]))
+
     def _decorate_folder_columns(
         self, item: QTreeWidgetItem, folder: dict[str, Any], member_count: int, *, has_subtree_tracks: bool | None = None,
     ) -> None:
@@ -1790,6 +2160,12 @@ class DawTransferController(QObject):
             return
         if mode == "logic":
             self._decorate_logic_folder_columns(item, folder, member_count, has_subtree_tracks=populated)
+            return
+        if mode == "studiopro":
+            self._decorate_studiopro_folder_columns(item, folder, member_count, has_subtree_tracks=populated)
+            return
+        if mode == "cubase":
+            self._decorate_cubase_folder_columns(item, folder, member_count, has_subtree_tracks=populated)
             return
         topo = self.signal_flow_ctrl.current_topology
         meta = topo.lookup(str(folder.get("id", "")), str(folder.get("name", ""))) if topo else None
@@ -1866,6 +2242,71 @@ class DawTransferController(QObject):
         track_item.setText(3, f"Stack Member \u2192 {folder.get('name', '')}")
         track_item.setForeground(3, QColor(COLORS["text"]))
 
+    def _decorate_studiopro_track_columns(
+        self, track_item: QTreeWidgetItem, folder: dict[str, Any], track: Any,
+    ) -> None:
+        opts = self._studiopro_options()
+        session = self._state.session
+        gain_txt = "\u2014"
+        if track is not None and session is not None:
+            try:
+                plan = resolve_studiopro_track_staging(
+                    session, track,
+                    gain_mode=opts["gain_mode"],
+                    apply_trim_gain=opts["insert_track_trim"] and opts["apply_trim_gain"],
+                    fader_ceiling_db=float(opts["fader_ceiling_db"]),
+                )
+                if opts["gain_mode"] in CLIP_GAIN_STUDIOPRO_MODES:
+                    gain_txt = f"Clip Gain ({plan.clip_gain_db:+.1f} dB)"
+                elif opts["insert_track_trim"]:
+                    tlbl = "InputFX" if opts["trim_plugin"] == TRIM_PLUGIN_INPUT_FX else "Mixtool"
+                    gain_txt = f"{tlbl} ({plan.trim_gain_db:+.1f} dB)"
+            except ValueError:
+                gain_txt = "Clip Gain"
+        track_item.setText(2, gain_txt)
+        track_item.setForeground(2, QColor(COLORS["metadata"]))
+        bus_name = str(folder.get("bus_name") or "").strip()
+        if opts["auto_route_folders"] and bus_name:
+            route_txt = f"Auto-route \u2192 Bus: {bus_name}"
+        elif not opts["auto_route_folders"]:
+            route_txt = "Route \u2192 Main (auto-route off)"
+        else:
+            route_txt = "Route \u2192 Main"
+        track_item.setText(3, route_txt)
+        track_item.setForeground(3, QColor(COLORS["text"]))
+
+    def _decorate_cubase_track_columns(
+        self, track_item: QTreeWidgetItem, folder: dict[str, Any], track: Any,
+    ) -> None:
+        opts = self._cubase_options()
+        session = self._state.session
+        gain_txt = "\u2014"
+        if track is not None and session is not None:
+            try:
+                plan = resolve_cubase_track_staging(
+                    session, track,
+                    gain_mode=opts["gain_mode"],
+                    apply_trim_gain=opts["insert_track_trim"] and opts["apply_trim_gain"],
+                    fader_ceiling_db=float(opts["fader_ceiling_db"]),
+                )
+                if opts["gain_mode"] in CLIP_GAIN_CUBASE_MODES:
+                    gain_txt = f"Clip Gain ({plan.clip_gain_db:+.1f} dB)"
+                elif opts["insert_track_trim"]:
+                    gain_txt = f"Pre-Gain ({plan.trim_gain_db:+.1f} dB)"
+            except ValueError:
+                gain_txt = "Clip Gain"
+        track_item.setText(2, gain_txt)
+        track_item.setForeground(2, QColor(COLORS["metadata"]))
+        bus_name = str(folder.get("bus_name") or "").strip()
+        if opts["auto_route_folders"] and bus_name:
+            route_txt = f"Auto-route \u2192 Group: {bus_name}"
+        elif not opts["auto_route_folders"]:
+            route_txt = "Route \u2192 Stereo Out (auto-route off)"
+        else:
+            route_txt = "Route \u2192 Stereo Out"
+        track_item.setText(3, route_txt)
+        track_item.setForeground(3, QColor(COLORS["text"]))
+
     def _decorate_track_columns(
         self, track_item: QTreeWidgetItem, folder: dict[str, Any], *, track: Any = None,
     ) -> None:
@@ -1873,6 +2314,12 @@ class DawTransferController(QObject):
         meta = topo.lookup(str(folder.get("id", "")), str(folder.get("name", ""))) if topo else None
         track_item.setText(1, "\u2014")
         track_item.setForeground(1, QColor(COLORS["metadata"]))
+        if self.signal_flow_ctrl.active_daw_mode() == "studiopro":
+            self._decorate_studiopro_track_columns(track_item, folder, track)
+            return
+        if self.signal_flow_ctrl.active_daw_mode() == "cubase":
+            self._decorate_cubase_track_columns(track_item, folder, track)
+            return
         if self.signal_flow_ctrl.active_daw_mode() == "dawproject":
             opts = self._dawproject_options()
             donor = getattr(topo, "donor_plugin_name", None) if topo is not None else None
@@ -2320,6 +2767,14 @@ def _is_reaper_processor(processor: Any) -> bool:
 
 def _is_logic_processor(processor: Any) -> bool:
     return processor is not None and str(getattr(processor, "id", "")).startswith("logic")
+
+
+def _is_studiopro_processor(processor: Any) -> bool:
+    return processor is not None and str(getattr(processor, "id", "")).startswith("studiopro")
+
+
+def _is_cubase_processor(processor: Any) -> bool:
+    return processor is not None and str(getattr(processor, "id", "")).startswith("cubase")
 
 
 def _folder_icon(color_hex: str) -> QIcon:

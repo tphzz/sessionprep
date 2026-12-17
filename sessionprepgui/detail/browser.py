@@ -36,6 +36,7 @@ from ..theme import COLORS, REPORT_INSET
 from ..tracks.table_widgets import _HelpBrowser
 from .report import prepare_track_report, render_prepared_track_report, render_summary_html, select_report_source
 from .report_cards import compute_card_columns, min_wide_title_scope_width
+from .report_normalization import resolve_disclosure_icon_svg
 from .report_style import REPORT_CONTENT_SCALE, configure_report_browser, wrap_report_html
 from .report_triage import (
     decode_triage_set_target,
@@ -71,6 +72,32 @@ def _cached_triage_qimage(uri: str, dpr: float) -> QImage | None:
     if resolve_triage_icon_path(uri) is None:
         return None
     return _render_cached_triage_qimage(uri, max(100, round(dpr * 100)))
+
+
+@lru_cache(maxsize=16)
+def _render_cached_disclosure_qimage(uri: str, dpr_key: int) -> QImage | None:
+    svg_bytes = resolve_disclosure_icon_svg(uri)
+    if svg_bytes is None:
+        return None
+    scale = dpr_key / 100.0
+    px = max(12, round(12 * scale))
+    renderer = QSvgRenderer(svg_bytes)
+    if not renderer.isValid():
+        return None
+    img = QImage(px, px, QImage.Format.Format_ARGB32_Premultiplied)
+    img.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(img)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    renderer.render(painter, QRectF(0.0, 0.0, float(px), float(px)))
+    painter.end()
+    img.setDevicePixelRatio(scale)
+    return img
+
+
+def _cached_disclosure_qimage(uri: str, dpr: float) -> QImage | None:
+    if resolve_disclosure_icon_svg(uri) is None:
+        return None
+    return _render_cached_disclosure_qimage(uri, max(100, round(dpr * 100)))
 
 # File report layouts by viewport width: wide (>= 860 standard / >= 980 paired),
 # compact below wide, narrow (stacked cards) below 460 px (exits at 476 px so a
@@ -177,6 +204,7 @@ class ReportBrowser(_HelpBrowser):
         self._summary_show_clean = True
         self._summary_triage_filter = TRIAGE_FILTER_ALL
         self._last_click_global: QPoint | None = None
+        self._last_link_from_keyboard: bool = False
         self._pressed_triage_href: str | None = None
         self._hovered_triage_href: str = ""
         self._states = {}
@@ -188,6 +216,8 @@ class ReportBrowser(_HelpBrowser):
         self._generation = 0
         self._layout = "wide"  # "wide", "compact" or "narrow"
         self._active_help = None
+        self._normalization_expanded = False
+        self._normalization_warn_collapsed: set[str] = set()
         self._repair_buttons = {}
         self.repairs_button = self._make_repair_button("report-repairs:track", "Track repairs…")
         self._focused_repair = ""
@@ -204,6 +234,10 @@ class ReportBrowser(_HelpBrowser):
     def track_filename(self):
         return self._track_key if self._mode == "file" else None
 
+    @property
+    def last_link_from_keyboard(self) -> bool:
+        return self._last_link_from_keyboard
+
     def visualization_labels(self, key):
         if self._mode == "file" and self._prepared:
             return next((r.get("visualize_labels", ()) for r in self._prepared["rows"]
@@ -219,7 +253,33 @@ class ReportBrowser(_HelpBrowser):
     def _use_session(self, session):
         if session is not self.report_session:
             self._states.clear()
+            self._normalization_expanded = False
+            self._normalization_warn_collapsed.clear()
         self.report_session = session
+
+    def is_normalization_expanded(self) -> bool:
+        """Return whether the active File track's normalization card is currently expanded."""
+        if self._mode != "file" or not self._prepared:
+            return False
+        if not self._prepared.get("normalization_collapsible"):
+            return False
+        if self._normalization_expanded:
+            return True
+        if self._prepared.get("normalization_has_warning"):
+            return self._track_key not in self._normalization_warn_collapsed
+        return False
+
+    def _active_headers(self) -> tuple[str, str, str]:
+        assert self._prepared is not None
+        if self.is_normalization_expanded():
+            wide = self._prepared["header"]
+            compact = self._prepared.get("header_compact", wide)
+            narrow = self._prepared.get("header_narrow", compact)
+            return wide, compact, narrow
+        wide = self._prepared.get("header_collapsed", self._prepared["header"])
+        compact = self._prepared.get("header_collapsed_compact", self._prepared.get("header_compact", wide))
+        narrow = self._prepared.get("header_collapsed_narrow", self._prepared.get("header_narrow", compact))
+        return wide, compact, narrow
 
     def clear(self):
         self._generation += 1
@@ -227,10 +287,13 @@ class ReportBrowser(_HelpBrowser):
         self.report_track = None
         self._track_key = None
         self._states.clear()
+        self._normalization_expanded = False
+        self._normalization_warn_collapsed.clear()
         self._mode = None
         self._prepared = None
         self._summary_data = None
         self._active_help = None
+        self._last_link_from_keyboard = False
         self._pressed_triage_href = None
         self._hovered_triage_href = ""
         self._review_files.clear()
@@ -268,6 +331,8 @@ class ReportBrowser(_HelpBrowser):
         select_report_source(self._prepared, corrected)
         expanded = self._states.setdefault(self._track_key, set())
         expanded.intersection_update(r["id"] for r in self._prepared["rows"])
+        if not self._prepared.get("normalization_has_warning"):
+            self._normalization_warn_collapsed.discard(self._track_key)
         self.reportChanged.emit()
         self._layout = self._wanted_layout()
         self._render_track()
@@ -276,7 +341,7 @@ class ReportBrowser(_HelpBrowser):
                 url = QUrl(focused)
                 if not self.focus_report_link(url.scheme(), url.path()):
                     self.focus_report_link("report-repairs", "track")
-            elif self._is_inline_triage_href(focused):
+            elif self._is_inline_triage_href(focused) or focused.startswith("report-normalization:"):
                 self._focus_exact_href(focused)
         if anchor is not None:
             self.restore_reading_anchor(anchor)
@@ -339,7 +404,8 @@ class ReportBrowser(_HelpBrowser):
     def loadResource(self, resource_type, name):
         if resource_type == int(QTextDocument.ResourceType.ImageResource):
             uri = name.toString() if isinstance(name, QUrl) else str(name)
-            img = _cached_triage_qimage(uri, max(1.0, float(self.devicePixelRatioF())))
+            dpr = max(1.0, float(self.devicePixelRatioF()))
+            img = _cached_triage_qimage(uri, dpr) or _cached_disclosure_qimage(uri, dpr)
             if img is not None:
                 return img
         return super().loadResource(resource_type, name)
@@ -436,7 +502,8 @@ class ReportBrowser(_HelpBrowser):
                 self._prepared, expanded=self._states[self._track_key],
                 compact=self._layout == "compact", narrow=self._layout == "narrow",
                 active_help=self._active_help, action_size=self._repair_action_size,
-                font_metrics=self._finding_font_metrics()))
+                font_metrics=self._finding_font_metrics(),
+                normalization_expanded=self.is_normalization_expanded()))
 
     def _make_repair_button(self, href, label):
         button = FormActionButton(label, self.viewport())
@@ -526,11 +593,22 @@ class ReportBrowser(_HelpBrowser):
     def _row_cursor(self, key):
         return self._anchor_cursor(href="report-details:" + quote(key, safe=""))
 
+    def _reading_cursors(self, key):
+        q = quote(key, safe="")
+        return [
+            c for c in (
+                self._anchor_cursor(href="report-help:" + q),
+                self._anchor_cursor(href="report-repair:" + q),
+                self._anchor_cursor(href="report-visualize:" + q),
+                self._anchor_cursor(name="finding-" + q),
+                self._row_cursor(key),
+            )
+            if c is not None
+        ]
+
     def _reading_cursor(self, key):
-        return (self._anchor_cursor(href="report-help:" + quote(key, safe=""))
-                or self._anchor_cursor(href="report-visualize:" + quote(key, safe=""))
-                or self._anchor_cursor(name="finding-" + quote(key, safe=""))
-                or self._row_cursor(key))
+        cursors = self._reading_cursors(key)
+        return cursors[0] if cursors else None
 
     def capture_reading_anchor(self):
         """Pin visible content, rather than pixels that change during reflow."""
@@ -538,10 +616,13 @@ class ReportBrowser(_HelpBrowser):
             return None
         cursor = self.cursorForPosition(QPoint(1, 1))
         detector_id = None
+        view_h = self.viewport().height()
         for row in self._prepared["rows"]:
-            candidate = self._reading_cursor(row["id"])
-            if candidate is not None and 0 <= self.cursorRect(candidate).top() < self.viewport().height():
-                detector_id, cursor = row["id"], candidate
+            for candidate in self._reading_cursors(row["id"]):
+                if 0 <= self.cursorRect(candidate).top() < view_h:
+                    detector_id, cursor = row["id"], candidate
+                    break
+            if detector_id is not None:
                 break
         return _ReadingAnchor(self._generation, detector_id, cursor.position(),
                               self.cursorRect(cursor).top(), self.verticalScrollBar().value())
@@ -550,10 +631,16 @@ class ReportBrowser(_HelpBrowser):
         if anchor is None or anchor.generation != self._generation or self._prepared is None:
             return
         bar = self.verticalScrollBar()
+        cursor = self._reading_cursor(anchor.detector_id) if anchor.detector_id is not None else None
         if anchor.scroll == 0:
             bar.setValue(0)
+            if cursor is None:
+                return
+            top = self.cursorRect(cursor).top()
+            if 0 <= top < self.viewport().height():
+                return
+            bar.setValue(top - anchor.top)
             return
-        cursor = self._reading_cursor(anchor.detector_id) if anchor.detector_id is not None else None
         if cursor is None:
             cursor = QTextCursor(self.document())
             cursor.setPosition(min(anchor.position, self.document().characterCount() - 1))
@@ -600,8 +687,11 @@ class ReportBrowser(_HelpBrowser):
         if file_report and rows:
             compact_cols = compute_card_columns(rows, compact=True, action_size=self._repair_action_size, font_metrics=fm)
             narrow_below = max(narrow_below, compact_cols.triage_w + compact_cols.repair_w + compact_cols.vis_w + compact_cols.help_w + 56)
-        if viewport < narrow_below or (file_report and self.width() < self._header_width(
-                self._prepared.get("header_compact", self._prepared["header"]))):
+        if file_report:
+            wide_hdr, compact_hdr, _ = self._active_headers()
+        else:
+            wide_hdr = compact_hdr = ""
+        if viewport < narrow_below or (file_report and self.width() < self._header_width(compact_hdr)):
             return "narrow"
         if file_report:
             paired = any("comparison" in r for r in rows)
@@ -613,8 +703,7 @@ class ReportBrowser(_HelpBrowser):
                 compact_limit = max(compact_limit, min_wide)
         else:
             compact_limit = SUMMARY_COMPACT_BELOW
-        if viewport < compact_limit or (
-                file_report and self.width() < self._header_width(self._prepared["header"])):
+        if viewport < compact_limit or (file_report and self.width() < self._header_width(wide_hdr)):
             return "compact"
         return "wide"
 
@@ -675,19 +764,25 @@ class ReportBrowser(_HelpBrowser):
     def _is_inline_triage_href(href: str) -> bool:
         return href.startswith(("report-triage-set:", "report-triage-note:"))
 
+    @classmethod
+    def _is_pointer_toggle_href(cls, href: str) -> bool:
+        return cls._is_inline_triage_href(href) or href.startswith(
+            ("report-normalization:", "report-visualize:")
+        )
+
     def _handle_triage_press(self, event) -> bool:
         if event.button() == Qt.MouseButton.LeftButton:
             href = self.anchorAt(event.position().toPoint())
-            if self._is_inline_triage_href(href):
+            if self._is_pointer_toggle_href(href):
                 if self._hovered_triage_href:
                     self._hovered_triage_href = ""
                 QToolTip.hideText()
-                if self._is_inline_triage_href(self.textCursor().charFormat().anchorHref()):
+                if self._is_pointer_toggle_href(self.textCursor().charFormat().anchorHref()):
                     scroll = self.verticalScrollBar().value()
                     self.setTextCursor(QTextCursor(self.document()))
                     self.verticalScrollBar().setValue(scroll)
-                # Intercept pointer clicks/double-clicks on inline triage buttons so
-                # QTextBrowser never selects the icon or paints a stale focus box.
+                # Intercept pointer clicks/double-clicks on inline triage & disclosure controls so
+                # QTextBrowser never selects the icon/text or paints a stale focus box.
                 self._pressed_triage_href = href
                 event.accept()
                 return True
@@ -796,37 +891,50 @@ class ReportBrowser(_HelpBrowser):
             return self._last_click_global
         return self.viewport().mapToGlobal(self.viewport().rect().center())
 
+    def _focused_toggle_href(self) -> str:
+        cursor = self.textCursor()
+        href = cursor.charFormat().anchorHref()
+        if not href:
+            cursor.movePosition(
+                QTextCursor.MoveOperation.NextCharacter, QTextCursor.MoveMode.KeepAnchor
+            )
+            href = cursor.charFormat().anchorHref()
+        return href
+
     def keyPressEvent(self, event):
-        if event.key() == Qt.Key_Space and self._focused_repair and not event.modifiers():
-            self.activate_report_link(QUrl(self._focused_repair), from_keyboard=True)
-            event.accept()
-            return
+        if event.key() == Qt.Key_Space and not event.modifiers():
+            if self._focused_repair:
+                self.activate_report_link(QUrl(self._focused_repair), from_keyboard=True)
+                event.accept()
+                return
+            href = self._focused_toggle_href()
+            if href.startswith("report-normalization:"):
+                self.activate_report_link(QUrl(href), from_keyboard=True)
+                event.accept()
+                return
         # setHtml resets Qt's anchor focus; retain repeated keyboard activation.
         if event.key() in (Qt.Key_Return, Qt.Key_Enter):
-            cursor = self.textCursor()
-            href = cursor.charFormat().anchorHref()
-            if not href:
-                cursor.movePosition(QTextCursor.NextCharacter, QTextCursor.KeepAnchor)
-                href = cursor.charFormat().anchorHref()
+            href = self._focused_toggle_href()
             if QUrl(href).scheme() in {"report-review", "report-details", "report-help", "report-visualize",
                                        "report-repair", "report-repairs", "report-original", "report-corrected",
                                        "report-retry", "report-triage-set", "report-triage-note",
-                                       "report-triage-note-edit", "report-copy-punchlist", "peak", "balance",
-                                       "gain_staging"}:
+                                       "report-triage-note-edit", "report-copy-punchlist", "report-normalization",
+                                       "peak", "balance", "gain_staging"}:
                 self.activate_report_link(QUrl(href), from_keyboard=True)
                 event.accept()
                 return
         super().keyPressEvent(event)
 
     def event(self, event):
-        # Give the focused native report action Space ahead of playback.
-        if (event.type() == QEvent.ShortcutOverride and event.key() == Qt.Key_Space
-                and not event.modifiers() and self._focused_repair):
-            event.accept()
-            return True
+        # Give focused native repair actions and normalization toggle Space ahead of playback.
+        if event.type() == QEvent.ShortcutOverride and event.key() == Qt.Key_Space and not event.modifiers():
+            if self._focused_repair or self._focused_toggle_href().startswith("report-normalization:"):
+                event.accept()
+                return True
         return super().event(event)
 
     def activate_report_link(self, url, *, from_keyboard: bool = False):
+        self._last_link_from_keyboard = bool(from_keyboard)
         scheme = url.scheme()
         raw_path = url.path(QUrl.ComponentFormattingOption.FullyEncoded)
         key = unquote(raw_path)
@@ -889,9 +997,47 @@ class ReportBrowser(_HelpBrowser):
                 return
             if sample >= 0:
                 self.peakJumpRequested.emit(sample)
+        elif scheme == "report-normalization" and key in {"toggle", "toggle-action"}:
+            if self._prepared.get("normalization_collapsible"):
+                self._toggle_normalization_disclosure(
+                    from_keyboard=from_keyboard,
+                    focused_href=f"report-normalization:{key}",
+                )
         elif scheme == "report-details" and any(r["id"] == key for r in self._prepared["rows"]):
             anchor = self.capture_reading_anchor()
             self._states[self._track_key].symmetric_difference_update({key})
             self._render_track()
             self.restore_reading_anchor(anchor)
             self.focus_report_link(scheme, key, select=from_keyboard)
+
+    def _toggle_normalization_disclosure(
+        self,
+        *,
+        from_keyboard: bool,
+        focused_href: str = "report-normalization:toggle",
+    ) -> None:
+        bar = self.verticalScrollBar()
+        scroll = bar.value()
+        old_cursor = self._anchor_cursor(name="report-processors") or self._anchor_cursor(href=focused_href)
+        old_top = self.cursorRect(old_cursor).top() if old_cursor is not None else None
+        has_warning = bool(self._prepared and self._prepared.get("normalization_has_warning"))
+        if has_warning and not self._normalization_expanded:
+            if self._track_key in self._normalization_warn_collapsed:
+                self._normalization_warn_collapsed.discard(self._track_key)
+            elif self._track_key is not None:
+                self._normalization_warn_collapsed.add(self._track_key)
+        else:
+            self._normalization_expanded = not self._normalization_expanded
+            if has_warning and not self._normalization_expanded and self._track_key is not None:
+                self._normalization_warn_collapsed.add(self._track_key)
+        self._layout = self._wanted_layout()
+        self._render_track()
+        if scroll == 0:
+            bar.setValue(0)
+        elif old_top is not None:
+            new_cursor = self._anchor_cursor(name="report-processors") or self._anchor_cursor(href=focused_href)
+            bar.setValue(scroll)
+            if new_cursor is not None:
+                bar.setValue(bar.value() + self.cursorRect(new_cursor).top() - old_top)
+        if from_keyboard:
+            self._focus_exact_href(focused_href)

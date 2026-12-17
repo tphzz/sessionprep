@@ -1,9 +1,13 @@
 """Windowed peak-amplitude spectra for the offline waveform preview."""
 from __future__ import annotations
 
+from collections.abc import Callable
 from concurrent.futures import CancelledError, ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import lru_cache
+import os
+import threading
+import time
 from typing import Any
 
 import numpy as np
@@ -1011,6 +1015,8 @@ class _ChannelRunCtx:
     bands: list[_EndpointBand]
     grid: _SpecGrid
     cancelled: Any
+    fft_workers: int = -1
+    chunk_divisor: int = 1
 
 
 def _accumulate_boundary_frame(
@@ -1113,7 +1119,7 @@ def _process_interior_chunk(
         source_mat, row_lines = active_mat, []
     weighted = source_mat * ctx.taper
     grid = ctx.grid
-    spec = np.abs(fft.rfft(weighted, n=grid.n_fft, axis=1, workers=-1))
+    spec = np.abs(fft.rfft(weighted, n=grid.n_fft, axis=1, workers=ctx.fft_workers))
     spec[:, 1:-1] *= 2.0
     edge_levels = (
         2.0 * np.abs(weighted @ grid.cutoff_matrix) if grid.cutoff_matrix is not None else None
@@ -1136,7 +1142,83 @@ def _process_interior_chunk(
     np.maximum.at(peak_levels_t, active_cols, cells)
 
 
-def _process_channel(ctx: _ChannelRunCtx, peak_levels_t: np.ndarray) -> None:
+class _StreamingProgressTracker:
+    """Thread-safe, serialized, strictly monotonic multi-channel spectrogram emitter."""
+
+    _MIN_INTERVAL_SEC = 0.12
+
+    def __init__(
+        self,
+        ch_buffers: list[np.ndarray],
+        grid: _SpecGrid,
+        frequencies: np.ndarray,
+        on_progress: Callable[[float, np.ndarray, np.ndarray, np.ndarray], None],
+    ) -> None:
+        self._ch_buffers = ch_buffers
+        self._times = grid.times
+        self._frequencies = frequencies
+        self._ncols = grid.ncols
+        self._on_progress = on_progress
+        self._completed = [0] * len(ch_buffers)
+        self._emitted_col = 0
+        self._last_emit = 0.0
+        self._lock = threading.Lock()
+        self._emitting = False
+        self._pending: tuple[float, np.ndarray] | None = None
+        self._partial_db = np.full((len(frequencies), grid.ncols), np.nan, dtype=np.float32)
+
+    def advance(self, ch: int, finalized_col: int, *, force: bool = False) -> None:
+        if self._ncols <= 0:
+            return
+        clamped = max(0, min(int(finalized_col), self._ncols))
+        with self._lock:
+            if clamped > self._completed[ch]:
+                self._completed[ch] = clamped
+            min_done = min(self._completed)
+            if min_done <= self._emitted_col:
+                return
+            now = time.perf_counter()
+            if not force and min_done < self._ncols and (now - self._last_emit) < self._MIN_INTERVAL_SEC:
+                return
+            sl = slice(self._emitted_col, min_done)
+            merged = self._ch_buffers[0][sl].copy()
+            for buf in self._ch_buffers[1:]:
+                np.maximum(merged, buf[sl], out=merged)
+            np.maximum(merged, 1e-10, out=merged)
+            np.log10(merged, out=merged)
+            merged *= 20.0
+            self._partial_db[:, sl] = merged.T.astype(np.float32)
+            self._emitted_col = min_done
+            self._last_emit = now
+            self._pending = (min_done / self._ncols, self._partial_db.copy())
+            if self._emitting:
+                return
+            self._emitting = True
+        self._drain_pending()
+
+    def _drain_pending(self) -> None:
+        try:
+            while True:
+                with self._lock:
+                    item = self._pending
+                    if item is None:
+                        self._emitting = False
+                        return
+                    self._pending = None
+                self._on_progress(item[0], item[1], self._times, self._frequencies)
+        except BaseException:
+            with self._lock:
+                self._emitting = False
+            raise
+
+
+def _process_channel(
+    ctx: _ChannelRunCtx,
+    peak_levels_t: np.ndarray,
+    *,
+    ch_index: int = 0,
+    tracker: _StreamingProgressTracker | None = None,
+) -> None:
     grid = ctx.grid
     previous: list[Any] = [None] * len(ctx.bands)
     int_lo, int_hi = _interior_center_bounds(grid.centers, ctx.width, len(ctx.channel))
@@ -1155,7 +1237,7 @@ def _process_channel(ctx: _ChannelRunCtx, peak_levels_t: np.ndarray) -> None:
             for band in ctx.bands
         ]
         n_int = int_hi - int_lo
-        chunk_frames = _interior_chunk_size(grid.n_fft)
+        chunk_frames = max(1, _interior_chunk_size(grid.n_fft) // max(1, ctx.chunk_divisor))
         for i0 in range(0, n_int, chunk_frames):
             if ctx.cancelled is not None and ctx.cancelled():
                 raise CancelledError()
@@ -1170,8 +1252,18 @@ def _process_channel(ctx: _ChannelRunCtx, peak_levels_t: np.ndarray) -> None:
                 previous,
                 peak_levels_t,
             )
+            if tracker is not None:
+                if ctx.cancelled is not None and ctx.cancelled():
+                    raise CancelledError()
+                next_idx = int_lo + i1
+                safe_col = int(grid.column[next_idx]) if next_idx < len(grid.column) else grid.ncols
+                tracker.advance(ch_index, safe_col)
     for i in range(int_hi, len(grid.centers)):
         _accumulate_boundary_frame(ctx, i, previous, peak_levels_t)
+    if tracker is not None:
+        if ctx.cancelled is not None and ctx.cancelled():
+            raise CancelledError()
+        tracker.advance(ch_index, grid.ncols, force=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1184,6 +1276,65 @@ class _PeakSpec:
     max_columns: int
     cancelled: Any
     source_steps: Any
+    on_progress: Callable[[float, np.ndarray, np.ndarray, np.ndarray], None] | None = None
+
+
+def _run_channels_to_levels(
+    ch_arrays: list[np.ndarray],
+    spec: _PeakSpec,
+    taper: np.ndarray,
+    taper_sum: float,
+    quanta: list[float],
+    bands: list[Any],
+    grid: _SpecGrid,
+) -> np.ndarray:
+    n_ch = len(ch_arrays)
+    ch_workers = min(n_ch, 4) if n_ch > 1 else 1
+    fft_workers = -1 if ch_workers <= 1 else max(1, (os.cpu_count() or 1) // ch_workers)
+    ctxs = [
+        _ChannelRunCtx(
+            channel, spec.rate, spec.width, spec.hop, taper, taper_sum,
+            quanta[ch], bands[ch], grid, spec.cancelled,
+            fft_workers=fft_workers, chunk_divisor=ch_workers,
+        )
+        for ch, channel in enumerate(ch_arrays)
+    ]
+    shape = (grid.ncols, len(spec.frequencies))
+    if spec.on_progress is None:
+        peak_levels_t = np.zeros(shape, dtype=np.float64)
+        if n_ch == 1:
+            _process_channel(ctxs[0], peak_levels_t, ch_index=0, tracker=None)
+            return peak_levels_t
+        merge_lock = threading.Lock()
+
+        def _run_and_merge(ch: int) -> None:
+            local_buf = np.zeros(shape, dtype=np.float64)
+            _process_channel(ctxs[ch], local_buf, ch_index=ch, tracker=None)
+            with merge_lock:
+                np.maximum(peak_levels_t, local_buf, out=peak_levels_t)
+
+        with ThreadPoolExecutor(max_workers=ch_workers) as pool:
+            for fut in [pool.submit(_run_and_merge, ch) for ch in range(n_ch)]:
+                fut.result()
+        return peak_levels_t
+
+    ch_buffers = [np.zeros(shape, dtype=np.float64) for _ in range(n_ch)]
+    tracker = _StreamingProgressTracker(ch_buffers, grid, spec.frequencies, spec.on_progress)
+    if n_ch > 1:
+        with ThreadPoolExecutor(max_workers=ch_workers) as pool:
+            futs = [
+                pool.submit(_process_channel, ctxs[ch], ch_buffers[ch], ch_index=ch, tracker=tracker)
+                for ch in range(n_ch)
+            ]
+            for fut in futs:
+                fut.result()
+    else:
+        _process_channel(ctxs[0], ch_buffers[0], ch_index=0, tracker=tracker)
+
+    peak_levels_t = ch_buffers[0]
+    for buf in ch_buffers[1:]:
+        np.maximum(peak_levels_t, buf, out=peak_levels_t)
+    return peak_levels_t
 
 
 def _peak_spectrogram(channels: Any, spec: _PeakSpec):
@@ -1207,13 +1358,7 @@ def _peak_spectrogram(channels: Any, spec: _PeakSpec):
         raise ValueError("Expected one finite, nonnegative sample step per channel")
 
     _, bands = _build_endpoint_bands(ch_arrays, spec.rate, spec.width, spec.frequencies, spec.cancelled)
-    peak_levels_t = np.zeros((grid.ncols, len(spec.frequencies)), dtype=np.float64)
-    for ch, channel in enumerate(ch_arrays):
-        ctx = _ChannelRunCtx(
-            channel, spec.rate, spec.width, spec.hop, taper, taper_sum,
-            quanta[ch], bands[ch], grid, spec.cancelled,
-        )
-        _process_channel(ctx, peak_levels_t)
+    peak_levels_t = _run_channels_to_levels(ch_arrays, spec, taper, taper_sum, quanta, bands, grid)
     np.maximum(peak_levels_t, 1e-10, out=peak_levels_t)
     np.log10(peak_levels_t, out=peak_levels_t)
     peak_levels_t *= 20.0
@@ -1223,7 +1368,7 @@ def _peak_spectrogram(channels: Any, spec: _PeakSpec):
 
 def full_spectrogram(channels, rate, *, width, window, frequency_max, rows,
                      hop=None, cancelled=None, source_steps=None,
-                     freq_scale: str = FREQ_SCALE_MEL):
+                     freq_scale: str = FREQ_SCALE_MEL, on_progress=None):
     """Full overview on the log or mel axis, in the same peak dBFS as focused inspection."""
     if rate <= 0 or width < 4 or rows < 2 or (hop is not None and hop < 1):
         raise ValueError("Invalid full spectrogram dimensions")
@@ -1240,12 +1385,16 @@ def full_spectrogram(channels, rate, *, width, window, frequency_max, rows,
     max_columns = 1 + (len(channels[0]) + requested_hop - 1) // requested_hop
     return _peak_spectrogram(
         channels,
-        _PeakSpec(rate, width, min(requested_hop, width // 2), window, frequencies, max_columns, cancelled, source_steps),
+        _PeakSpec(
+            rate, width, min(requested_hop, width // 2), window, frequencies,
+            max_columns, cancelled, source_steps, on_progress=on_progress,
+        ),
     )
 
 
 def inspection_spectrogram(audio: np.ndarray, sample_rate: int, band: str, *,
-                           max_columns: int = 512, cancelled=None, source_steps=None):
+                           max_columns: int = 512, cancelled=None, source_steps=None,
+                           on_progress=None):
     """Time, native frequency labels and maximum per-channel sine-peak dBFS.
 
     Low windows span one second (1 Hz bins). High windows span 20 ms
@@ -1265,5 +1414,8 @@ def inspection_spectrogram(audio: np.ndarray, sample_rate: int, band: str, *,
     channels = [data] if data.ndim == 1 else data.T
     return _peak_spectrogram(
         channels,
-        _PeakSpec(sample_rate, width, width // 2, "hann", freq, max_columns, cancelled, source_steps),
+        _PeakSpec(
+            sample_rate, width, width // 2, "hann", freq, max_columns,
+            cancelled, source_steps, on_progress=on_progress,
+        ),
     )

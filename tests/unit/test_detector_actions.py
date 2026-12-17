@@ -416,3 +416,36 @@ def test_terminal_unavailable_preview_does_not_queue_forever_and_reload_recovers
     assert host._pending_detector_visualization is None
     assert checked_labels(host) == {"subsonic-region"}
     assert host.fit_calls == 1
+
+
+def test_pointer_visualize_click_does_not_select_link_while_keyboard_keeps_focus(qapp, host):
+    from PySide6.QtCore import QEvent, QPointF
+    from PySide6.QtGui import QMouseEvent
+
+    report = host._file_report
+    report.resize(900, 420)
+    report.show()
+    qapp.processEvents()
+    ac = report._anchor_cursor(href="report-visualize:subsonic")
+    assert ac is not None
+    pt = QPointF(report.cursorRect(ac).center())
+    press = QMouseEvent(
+        QEvent.Type.MouseButtonPress, pt, pt, Qt.MouseButton.LeftButton,
+        Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+    )
+    rel = QMouseEvent(
+        QEvent.Type.MouseButtonRelease, pt, pt, Qt.MouseButton.LeftButton,
+        Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+    )
+    report.mousePressEvent(press)
+    report.mouseReleaseEvent(rel)
+    qapp.processEvents()
+    assert checked_labels(host) == {"subsonic-region"}
+    assert not report.textCursor().hasSelection()
+
+    # Keyboard activation still preserves selected focus on the Visualize link
+    report.activate_report_link(QUrl("report-visualize:tail"), from_keyboard=True)
+    qapp.processEvents()
+    assert checked_labels(host) == {"tail-region"}
+    assert report.textCursor().hasSelection()
+    assert report.textCursor().selectedText() == "Visualize"

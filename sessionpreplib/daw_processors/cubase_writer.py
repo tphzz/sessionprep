@@ -1,0 +1,466 @@
+"""Offline ``cprlib`` media staging, event building, Pre-Gain/fader patching, and atomic output helpers."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+import logging
+import math
+import os
+from pathlib import Path
+import shutil
+import stat
+from typing import Any
+
+from cprlib import (
+    CprColorEntry,
+    CprSession,
+    OfflineAudioEventSpec,
+    patch_channel_pre_gain,
+    patch_channel_volume,
+    set_window_view,
+    verify_cpr_container,
+)
+import soundfile as sf
+
+from ..strip_silence import StripSilenceResult
+from .audio_src import convert_and_write_wav, verify_float_wav_finite
+from .cubase_audit import CUBASE_DEFAULT_FADER_CEILING_DB, CUBASE_FADER_MAX_DB, CUBASE_FADER_MIN_DB
+from .cubase_signal_flow import (
+    CUBASE_CLIP_GAIN_MAX_DB,
+    CUBASE_CLIP_GAIN_MIN_DB,
+    CUBASE_PRE_GAIN_MAX_DB,
+    CUBASE_PRE_GAIN_MIN_DB,
+)
+
+log = logging.getLogger(__name__)
+
+_SAFE_WAV_CHARS = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 _-.")
+_STANDARD_WAV_SUBTYPES: frozenset[str] = frozenset({"PCM_16", "PCM_24", "PCM_32", "FLOAT", "DOUBLE"})
+_SUBTYPE_TO_FMT: dict[str, tuple[int, bool]] = {
+    "PCM_16": (16, False),
+    "PCM_24": (24, False),
+    "PCM_32": (32, False),
+    "FLOAT": (32, True),
+    "DOUBLE": (64, True),
+}
+
+DEFAULT_CUBASE_PALETTE: tuple[tuple[str, int], ...] = (
+    ("Color 1", 0xFFE53636),
+    ("Color 2", 0xFFE57836),
+    ("Color 3", 0xFFE5BA36),
+    ("Color 4", 0xFFCCE536),
+    ("Color 5", 0xFF8BE536),
+    ("Color 6", 0xFF4AE536),
+    ("Color 7", 0xFF36E565),
+    ("Color 8", 0xFF36E5A7),
+    ("Color 9", 0xFF36E5E5),
+    ("Color 10", 0xFF36A7E5),
+    ("Color 11", 0xFF3665E5),
+    ("Color 12", 0xFF4A36E5),
+    ("Color 13", 0xFF8B36E5),
+    ("Color 14", 0xFFCC36E5),
+    ("Color 15", 0xFFE536BA),
+    ("Color 16", 0xFFE53678),
+)
+
+
+@dataclass(frozen=True)
+class StagedCubaseWav:
+    """Metadata for a WAV file staged into ``<Project>/Audio/``."""
+
+    rel_path: str
+    staged_path: Path
+    final_path: Path
+    channels: int
+    frames: int
+    sample_rate: int
+    src_sample_rate: int
+    bit_depth: int
+    is_float: bool
+    converted: bool
+    clipped_peak: float = 0.0
+
+
+def _is_standard_cubase_wav(path: Path, info: sf._SoundFileInfo) -> bool:
+    if str(info.format).upper() != "WAV":
+        return False
+    if str(info.subtype).upper() not in _STANDARD_WAV_SUBTYPES:
+        return False
+    try:
+        with path.open("rb") as fh:
+            hdr = fh.read(12)
+        return len(hdr) == 12 and hdr[:4] == b"RIFF" and hdr[8:12] == b"WAVE"
+    except OSError:
+        return False
+
+
+def _resolve_converted_wav_format(
+    src_subtype: str,
+    target_bit_depth: int | None,
+    target_is_float: bool,
+) -> tuple[int, str, bool]:
+    if target_is_float or src_subtype in ("FLOAT", "DOUBLE"):
+        if target_bit_depth == 64 and src_subtype == "DOUBLE":
+            return 64, "DOUBLE", True
+        return 32, "FLOAT", True
+    if target_bit_depth == 16:
+        return 16, "PCM_16", False
+    if target_bit_depth == 32:
+        return 32, "FLOAT", True
+    return 24, "PCM_24", False
+
+
+def _unique_audio_wav_name(src_path: Path, used_names_lc: set[str]) -> str:
+    clean_stem = "".join(c if c in _SAFE_WAV_CHARS else "_" for c in src_path.stem).strip(" .") or "Audio"
+    clean_stem = clean_stem[:110].strip(" .") or "Audio"
+    cand = f"{clean_stem}.wav"
+    suffix = 2
+    while cand.lower() in used_names_lc:
+        cand = f"{clean_stem}_{suffix}.wav"
+        suffix += 1
+    used_names_lc.add(cand.lower())
+    return cand
+
+
+def stage_cubase_wav(
+    src_path: Path,
+    staged_audio_dir: Path,
+    final_audio_dir: Path,
+    *,
+    target_sr: int,
+    target_bit_depth: int | None = None,
+    target_is_float: bool = False,
+    used_names_lc: set[str],
+    staged_by_src: dict[str, StagedCubaseWav],
+) -> StagedCubaseWav:
+    """Copy or polyphase-resample *src_path* into ``Audio/`` (deduplicating N:1 references)."""
+    if not src_path.is_file():
+        raise FileNotFoundError(f"Source audio file not found: {src_path}")
+    src_key = os.path.normcase(os.path.realpath(str(src_path)))
+    cached = staged_by_src.get(src_key)
+    if cached is not None:
+        return cached
+    info = sf.info(src_path)
+    if info.frames <= 0:
+        raise ValueError(f"Audio file is empty (0 frames): {src_path.name}")
+    if info.channels < 1 or info.channels > 2:
+        raise ValueError(
+            f"Cubase / Nuendo audio track expects mono or stereo WAV, got {info.channels} ch: {src_path.name}"
+        )
+    src_sr, src_sub = int(info.samplerate), str(info.subtype).upper()
+    cand = _unique_audio_wav_name(src_path, used_names_lc)
+    staged_audio_dir.mkdir(parents=True, exist_ok=True)
+    staged_dst, final_dst, rel_path = staged_audio_dir / cand, final_audio_dir / cand, f"Audio/{cand}"
+
+    if src_sr == int(target_sr) and _is_standard_cubase_wav(src_path, info):
+        if src_sub in ("FLOAT", "DOUBLE"):
+            verify_float_wav_finite(src_path)
+        shutil.copy2(src_path, staged_dst)
+        bd, is_flt = _SUBTYPE_TO_FMT.get(src_sub, (24, False))
+        res = StagedCubaseWav(
+            rel_path=rel_path, staged_path=staged_dst, final_path=final_dst,
+            channels=int(info.channels), frames=int(info.frames), sample_rate=src_sr,
+            src_sample_rate=src_sr, bit_depth=bd, is_float=is_flt, converted=False,
+        )
+    else:
+        out_bd, out_sub, out_flt = _resolve_converted_wav_format(src_sub, target_bit_depth, target_is_float)
+        clip_peaks: list[float] = []
+        ch, frames = convert_and_write_wav(
+            src_path, staged_dst, target_sr=int(target_sr), bit_depth=out_bd, wav_subtype=out_sub, clip_peaks=clip_peaks
+        )
+        res = StagedCubaseWav(
+            rel_path=rel_path, staged_path=staged_dst, final_path=final_dst,
+            channels=ch, frames=frames, sample_rate=int(target_sr), src_sample_rate=src_sr,
+            bit_depth=out_bd, is_float=out_flt, converted=True, clipped_peak=max(clip_peaks, default=0.0),
+        )
+    staged_by_src[src_key] = res
+    return res
+
+
+def clamp_cubase_clip_gain_db(gain_db: float) -> float:
+    """Clamp Event Volume Clip Gain into Cubase's ``[-96.0, +24.0]`` range."""
+    if not math.isfinite(gain_db) or abs(gain_db) < 0.05:
+        return 0.0
+    return round(max(CUBASE_CLIP_GAIN_MIN_DB, min(CUBASE_CLIP_GAIN_MAX_DB, float(gain_db))), 4) + 0.0
+
+
+def clamp_cubase_pre_gain_db(trim_db: float) -> float:
+    """Clamp Channel Strip Pre-Gain into ``[-48.0, +48.0]`` dB."""
+    val = float(trim_db) if math.isfinite(trim_db) else 0.0
+    return round(max(CUBASE_PRE_GAIN_MIN_DB, min(CUBASE_PRE_GAIN_MAX_DB, val)), 4) + 0.0
+
+
+def clamp_cubase_fader_db(fader_db: float, *, ceiling_db: float = CUBASE_DEFAULT_FADER_CEILING_DB) -> float:
+    """Clamp fader dB into Cubase's valid ``[-144.0, ceiling_db]`` range (up to ``+12.0 dB``)."""
+    hi = max(0.0, min(CUBASE_FADER_MAX_DB, float(ceiling_db)))
+    val = float(fader_db) if math.isfinite(fader_db) else CUBASE_FADER_MIN_DB
+    return round(max(CUBASE_FADER_MIN_DB, min(hi, val)), 4) + 0.0
+
+
+def _normalize_strip_spans_seconds(
+    strip_res: StripSilenceResult,
+    staged: StagedCubaseWav,
+) -> list[tuple[float, float, float, float]]:
+    """Convert sample-domain Strip Silence regions into merged ``(start_s, end_s, fi_s, fo_s)`` spans."""
+    src_sr = float(staged.src_sample_rate) if staged.src_sample_rate > 0 else float(staged.sample_rate)
+    total_dur = staged.frames / float(staged.sample_rate)
+    if total_dur <= 0.0:
+        return []
+    raw: list[tuple[float, float, float, float]] = []
+    for reg in strip_res.regions:
+        s_sec = max(0.0, min(total_dur, reg.start_sample / src_sr))
+        e_sec = max(s_sec, min(total_dur, reg.end_sample / src_sr))
+        if e_sec - s_sec < 1e-4:
+            continue
+        fi_s = max(0.0, reg.fade_in_samples / src_sr) if reg.fade_in_samples > 0 else 0.0
+        fo_s = max(0.0, reg.fade_out_samples / src_sr) if reg.fade_out_samples > 0 else 0.0
+        raw.append((s_sec, e_sec, fi_s, fo_s))
+    merged: list[tuple[float, float, float, float]] = []
+    for s_sec, e_sec, fi_s, fo_s in sorted(raw):
+        if merged and s_sec <= merged[-1][1] + 1e-5:
+            p_s, p_e, p_fi, p_fo = merged[-1]
+            if e_sec > p_e:
+                merged[-1] = (p_s, e_sec, p_fi, fo_s)
+            elif e_sec == p_e:
+                merged[-1] = (p_s, p_e, p_fi, max(p_fo, fo_s))
+        else:
+            merged.append((s_sec, e_sec, fi_s, fo_s))
+    return merged
+
+
+def build_cubase_event_specs(
+    track_name: str,
+    staged: StagedCubaseWav,
+    *,
+    clip_gain_db: float = 0.0,
+    strip_res: StripSilenceResult | None = None,
+) -> tuple[OfflineAudioEventSpec, ...]:
+    """Build one whole-file or multi-subclip ``OfflineAudioEventSpec`` tuple for a Cubase audio track."""
+    wav_dir_str = str(staged.final_path.parent.resolve(strict=False))
+    total_dur = staged.frames / float(staged.sample_rate)
+    eff_gain = clamp_cubase_clip_gain_db(clip_gain_db)
+
+    if strip_res is not None:
+        if not strip_res.regions:
+            return ()
+        whole = bool(strip_res.kept_whole_fallback) or (
+            len(strip_res.regions) == 1
+            and strip_res.regions[0].start_sample == 0
+            and strip_res.regions[0].end_sample >= strip_res.total_samples
+            and strip_res.regions[0].fade_in_samples == 0
+            and strip_res.regions[0].fade_out_samples == 0
+        )
+        if not whole:
+            spans = _normalize_strip_spans_seconds(strip_res, staged)
+            if spans:
+                multi = len(spans) > 1
+                specs: list[OfflineAudioEventSpec] = []
+                for idx, (s_sec, e_sec, fi_s, fo_s) in enumerate(spans, 1):
+                    dur = max(1e-4, e_sec - s_sec)
+                    half = dur * 0.5
+                    ev_name = f"{track_name}-{idx:02d}" if multi else track_name
+                    specs.append(OfflineAudioEventSpec(
+                        wav_path=staged.staged_path,
+                        clip_name=staged.staged_path.stem,
+                        event_name=ev_name,
+                        start_sec=round(s_sec, 6),
+                        length_sec=round(dur, 6),
+                        offset_sec=round(s_sec, 6),
+                        gain_db=eff_gain,
+                        fade_in_ms=round(min(fi_s, half) * 1000.0, 4) if fi_s > 1e-6 else None,
+                        fade_out_ms=round(min(fo_s, half) * 1000.0, 4) if fo_s > 1e-6 else None,
+                        frames=staged.frames,
+                        sample_rate=float(staged.sample_rate),
+                        bit_depth=staged.bit_depth,
+                        channels=staged.channels,
+                        wav_dir=wav_dir_str,
+                    ))
+                return tuple(specs)
+
+    return (
+        OfflineAudioEventSpec(
+            wav_path=staged.staged_path,
+            clip_name=staged.staged_path.stem,
+            event_name=track_name,
+            start_sec=0.0,
+            length_sec=round(total_dur, 6),
+            offset_sec=0.0,
+            gain_db=eff_gain,
+            frames=staged.frames,
+            sample_rate=float(staged.sample_rate),
+            bit_depth=staged.bit_depth,
+            channels=staged.channels,
+            wav_dir=wav_dir_str,
+        ),
+    )
+
+
+def rgb_hex_to_argb_u32(rgb_hex: str) -> int | None:
+    """Convert ``#RRGGBB`` (or ``#AARRGGBB``) into a Cubase ``0xFFRRGGBB`` u32 color integer."""
+    s = (rgb_hex or "").strip().lstrip("#")
+    if len(s) == 8:
+        s = s[2:]
+    if len(s) != 6 or not all(c in "0123456789abcdefABCDEF" for c in s):
+        return None
+    return 0xFF000000 | int(s, 16)
+
+
+def _rgb_tuple(rgb_hex: str) -> tuple[int, int, int] | None:
+    u32 = rgb_hex_to_argb_u32(rgb_hex)
+    if u32 is None:
+        return None
+    return (u32 >> 16) & 0xFF, (u32 >> 8) & 0xFF, u32 & 0xFF
+
+
+def nearest_cubase_color_index(rgb_hex: str | None, palette: Sequence[CprColorEntry]) -> int | None:
+    """Return the nearest ``UColorSet`` palette slot index for *rgb_hex* (Euclidean RGB distance)."""
+    if not rgb_hex or not palette:
+        return None
+    target = _rgb_tuple(rgb_hex)
+    if target is None:
+        return None
+    tr, tg, tb = target
+    best_idx: int | None = None
+    best_dist = 10**9
+    for entry in palette:
+        rgb = _rgb_tuple(entry.rgb_hex)
+        if rgb is None:
+            continue
+        dr, dg, db = tr - rgb[0], tg - rgb[1], tb - rgb[2]
+        dist = dr * dr + dg * dg + db * db
+        if dist < best_dist:
+            best_dist = dist
+            best_idx = entry.index
+    return best_idx
+
+
+def apply_cubase_bus_and_leaf_staging(
+    cpr_bytes: bytes,
+    *,
+    channel_index_by_name: Mapping[str, int],
+    raw_name_by_index: Mapping[int, str],
+    recommended_trims: Mapping[str, float],
+    recommended_faders: Mapping[str, float],
+    leaf_fader_updates: Mapping[int, float],
+    apply_trim_gain: bool = True,
+    fader_ceiling_db: float = CUBASE_DEFAULT_FADER_CEILING_DB,
+    current_channels: Mapping[int, tuple[float | None, float | None]] | None = None,
+) -> tuple[bytes, list[tuple[str, float, bool, str]], list[tuple[str, float]]]:
+    """Apply Signal Flow bus Pre-Gain, bus faders, and leaf convergence faders in-place."""
+    data = cpr_bytes
+    trim_log: list[tuple[str, float, bool, str]] = []
+    fader_log: list[tuple[str, float]] = []
+    failed_buses: set[str] = set()
+    cur_map = current_channels or {}
+
+    for bname, raw_trim in recommended_trims.items():
+        ch_idx = channel_index_by_name.get(bname)
+        raw_name = raw_name_by_index.get(ch_idx) if ch_idx is not None else None
+        if ch_idx is None or not raw_name:
+            continue
+        trim_db = clamp_cubase_pre_gain_db(raw_trim) if apply_trim_gain else 0.0
+        cur_pre = cur_map.get(ch_idx, (None, None))[0]
+        cur_pre_val = 0.0 if cur_pre is None else float(cur_pre)
+        if ch_idx in cur_map and math.isfinite(cur_pre_val) and abs(trim_db - cur_pre_val) < 0.05:
+            trim_log.append((bname, trim_db, True, "Channel Pre-Gain"))
+            continue
+        try:
+            data = patch_channel_pre_gain(data, raw_name, trim_db, channel_index=ch_idx)
+            trim_log.append((bname, trim_db, True, "Channel Pre-Gain"))
+        except Exception as exc:
+            log.warning("Could not patch Pre-Gain on Cubase bus '%s' (idx %d): %s", bname, ch_idx, exc)
+            failed_buses.add(bname)
+            trim_log.append((bname, trim_db, False, "Channel Pre-Gain"))
+
+    for bname, raw_fader in recommended_faders.items():
+        if bname in failed_buses:
+            continue
+        ch_idx = channel_index_by_name.get(bname)
+        raw_name = raw_name_by_index.get(ch_idx) if ch_idx is not None else None
+        if ch_idx is None or not raw_name:
+            continue
+        fdb = clamp_cubase_fader_db(raw_fader, ceiling_db=fader_ceiling_db)
+        cur_vol = cur_map.get(ch_idx, (None, None))[1]
+        if cur_vol is None or not math.isfinite(cur_vol) or abs(fdb - float(cur_vol)) >= 0.05:
+            data = patch_channel_volume(data, raw_name, fdb, channel_index=ch_idx)
+        fader_log.append((bname, fdb))
+
+    for ch_idx, raw_fader in leaf_fader_updates.items():
+        raw_name = raw_name_by_index.get(ch_idx)
+        if not raw_name:
+            continue
+        fdb = clamp_cubase_fader_db(raw_fader, ceiling_db=fader_ceiling_db)
+        cur_vol = cur_map.get(ch_idx, (None, None))[1]
+        if cur_vol is None or not math.isfinite(cur_vol) or abs(fdb - float(cur_vol)) >= 0.05:
+            data = patch_channel_volume(data, raw_name, fdb, channel_index=ch_idx)
+
+    return data, trim_log, fader_log
+
+
+def finalize_cubase_cpr_bytes(cpr_bytes: bytes) -> bytes:
+    """Apply best-effort Project Window scroll reset and validate container + full session parse."""
+    out = cpr_bytes
+    try:
+        out = set_window_view(out, view="project", vertical_scroll=0, zoom_left=0.0, deselect_tracks=True)
+    except Exception as exc:
+        log.debug("Skipping Cubase window-view reset (template lacks WindowLayouts): %s", exc)
+    check = verify_cpr_container(out, allow_legacy=False)
+    if not check.ok:
+        preview = "; ".join(check.errors[:3]) or "container verification failed"
+        raise RuntimeError(f"Generated Cubase / Nuendo .cpr failed validation: {preview}")
+    CprSession.from_bytes(out, allow_legacy=False)
+    return out
+
+
+def _on_rmtree_error(func: Any, path: str, _exc: BaseException) -> None:
+    try:
+        os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+        func(path)
+    except OSError:
+        pass
+
+
+def cleanup_dir_safe(path: Path) -> None:
+    """Best-effort cleanup of a file, symlink, or directory tree (tolerating Windows read-only flags)."""
+    if path.is_symlink() or path.is_file():
+        try:
+            os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+        except OSError:
+            pass
+        path.unlink(missing_ok=True)
+    elif path.exists():
+        shutil.rmtree(path, onexc=_on_rmtree_error)
+
+
+def commit_cubase_project_atomic(
+    staged_project_dir: Path,
+    dest_project_dir: Path,
+    *,
+    replace_existing: bool = True,
+) -> None:
+    """Atomically publish *staged_project_dir* to *dest_project_dir* with rollback on failure."""
+    dest_res = dest_project_dir.resolve(strict=False)
+    if dest_res == dest_res.parent:
+        raise ValueError(f"Refusing to publish Cubase / Nuendo project to filesystem root: {dest_project_dir}")
+    if dest_project_dir.is_file() or (dest_project_dir.is_symlink() and not dest_project_dir.is_dir()):
+        raise FileExistsError(f"Output Cubase / Nuendo project folder path is an existing file: {dest_project_dir}")
+    dest_project_dir.parent.mkdir(parents=True, exist_ok=True)
+    if dest_project_dir.exists() or dest_project_dir.is_symlink():
+        if not replace_existing:
+            raise FileExistsError(f"Output Cubase / Nuendo project folder already exists: {dest_project_dir}")
+        backup = dest_project_dir.parent / f".{dest_project_dir.name}.sp_old_{os.getpid()}"
+        cleanup_dir_safe(backup)
+        os.replace(dest_project_dir, backup)
+        try:
+            os.replace(staged_project_dir, dest_project_dir)
+        except Exception:
+            if not dest_project_dir.exists() and backup.exists():
+                try:
+                    os.replace(backup, dest_project_dir)
+                except OSError:
+                    pass
+            raise
+        cleanup_dir_safe(backup)
+    else:
+        os.replace(staged_project_dir, dest_project_dir)

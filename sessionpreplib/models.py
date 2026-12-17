@@ -21,13 +21,11 @@ VALID_GAIN_STAGING_MODES: frozenset[str] = frozenset({
 })
 
 TRIAGE_OPEN = "open"
-TRIAGE_FIXED = "fixed"
 TRIAGE_ACCEPTED = "accepted"
 TRIAGE_DAW_WORK = "daw_work"
 TRIAGE_FALSE_DETECTION = "false_detection"
 TRIAGE_STATUS_ORDER: tuple[str, ...] = (
     TRIAGE_OPEN,
-    TRIAGE_FIXED,
     TRIAGE_ACCEPTED,
     TRIAGE_DAW_WORK,
     TRIAGE_FALSE_DETECTION,
@@ -286,6 +284,32 @@ class ReaperDawState(TypedDict, total=False):
 
 class LogicDawState(TypedDict, total=False):
     """Persisted per-instance state for Logic Pro templates / Blank Project in ``SessionContext.daw_state``."""
+
+    folders: list[dict[str, Any]]
+    assignments: dict[str, str]
+    track_order: dict[str, list[str]]
+    bus_fader_overrides: dict[str, float]
+    strip_overrides: dict[str, dict[str, Any]]
+    signal_flow: dict[str, Any] | None
+    template_path: str
+    output_path: str
+
+
+class StudioProDawState(TypedDict, total=False):
+    """Persisted per-instance state for Fender Studio Pro templates / Blank Project in ``SessionContext.daw_state``."""
+
+    folders: list[dict[str, Any]]
+    assignments: dict[str, str]
+    track_order: dict[str, list[str]]
+    bus_fader_overrides: dict[str, float]
+    strip_overrides: dict[str, dict[str, Any]]
+    signal_flow: dict[str, Any] | None
+    template_path: str
+    output_path: str
+
+
+class CubaseDawState(TypedDict, total=False):
+    """Persisted per-instance state for Cubase / Nuendo templates / Blank Project in ``SessionContext.daw_state``."""
 
     folders: list[dict[str, Any]]
     assignments: dict[str, str]

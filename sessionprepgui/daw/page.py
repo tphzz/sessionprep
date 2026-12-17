@@ -141,9 +141,10 @@ class DawSetupPage(QWidget):
         self.strip_badge_label = QLabel("", panel)
         self.strip_badge_label.setObjectName("stripSummaryBadge")
         self.strip_badge_label.setProperty("wantedVisible", False)
+        self.strip_badge_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         self.strip_badge_label.setStyleSheet(
             "QLabel#stripSummaryBadge { background-color: #252e36; color: #a6e0e6; "
-            "border: 1px solid #3d5a66; border-radius: 9px; padding: 1px 8px; margin-right: 6px; font-size: 8.5pt; }"
+            "border: 1px solid #3d5a66; border-radius: 10px; padding: 2px 9px; margin-right: 6px; font-size: 8.5pt; }"
         )
         panel.set_header_status_badge(self.strip_badge_label)
 
@@ -487,7 +488,7 @@ class DawSetupPage(QWidget):
         self.right_tabs.setTabEnabled(1, caps.supports_signal_flow)
         self.right_tabs.tabBar().setVisible(enriched)
         self.ptx_summary_bar.setVisible(enriched)
-        if mode not in ("dawproject", "reaper", "logic"):
+        if mode not in ("dawproject", "reaper", "logic", "studiopro", "cubase"):
             self.no_donor_banner.hide()
         if mode != "protools":
             self.rollback_banner.hide()
@@ -523,7 +524,9 @@ class DawSetupPage(QWidget):
             return
         self.folder_tree.setColumnCount(4)
         labels = caps.folder_tree_headers(is_blank_project=is_blank_project)
-        if mode in ("dawproject", "reaper", "logic"):
+        if mode == "cubase":
+            widths = (185, 165, 185, 260)
+        elif mode in ("dawproject", "reaper", "logic", "studiopro"):
             widths = (210, 110, 270, 220)
         else:
             widths = (220, 115, 195, 210)

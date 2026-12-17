@@ -13,10 +13,12 @@ import soundfile as sf
 pytest.importorskip("PySide6")
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
+from sessionpreplib.daw_processors.cubase import CubaseDawProcessor
 from sessionpreplib.daw_processors.dawproject import DawProjectDawProcessor
 from sessionpreplib.daw_processors.logic import LogicDawProcessor
 from sessionpreplib.daw_processors.protools import ProToolsDawProcessor
 from sessionpreplib.daw_processors.reaper import ReaperDawProcessor
+from sessionpreplib.daw_processors.studiopro import StudioProDawProcessor
 from sessionpreplib.models import SessionContext, TrackContext, TransferEntry
 from sessionprepgui.daw.controller import DawTransferController
 from sessionprepgui.settings import build_defaults
@@ -91,6 +93,8 @@ def _make_controller(
     reaper_dir: str = "",
     dawproject_dir: str = "",
     logic_dir: str = "",
+    studiopro_dir: str = "",
+    cubase_dir: str = "",
     batch_mode: bool = False,
 ) -> tuple[DawTransferController, WorkspaceState, _FakeShell]:
     ptxt = tmp_path / "MixTpl.ptxt"
@@ -117,6 +121,14 @@ def _make_controller(
     preset["daw_processors"]["logic"].update({
         "logic_project_dir": logic_dir,
         "logic_enable_blank_project": True,
+    })
+    preset["daw_processors"]["studiopro"].update({
+        "studiopro_project_dir": studiopro_dir,
+        "studiopro_enable_blank_project": True,
+    })
+    preset["daw_processors"]["cubase"].update({
+        "cubase_project_dir": cubase_dir,
+        "cubase_enable_blank_project": True,
     })
 
     src_dir = tmp_path / "source_stems"
@@ -501,5 +513,79 @@ def test_logic_unified_save_and_batch_destination_symmetry(
         monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *_a: str(chosen))
         assert ctrl.resolve_output_path(lp, snap, batch_mode=False) == str(chosen / "Song One.logicx")
         assert ctrl.resolve_output_path(lp, snap, batch_mode=True) == str(chosen / "Song One.logicx")
+    finally:
+        _cleanup(ctrl)
+
+
+def test_studiopro_unified_save_and_batch_destination_symmetry(
+    qapp, tmp_path: Path, monkeypatch
+):
+    sp_dir = tmp_path / "studiopro_songs"
+    chosen = tmp_path / "chosen_sp_parent"
+    sp_dir.mkdir()
+    chosen.mkdir()
+    ctrl, state, _shell = _make_controller(tmp_path, studiopro_dir=str(sp_dir), batch_mode=False)
+    try:
+        sp = next(p for p in state.daw_processors if isinstance(p, StudioProDawProcessor))
+        snap = SessionContext(tracks=[], config={"_source_dir": state.source_dir}, project_name="Song One")
+
+        assert ctrl.resolve_output_path(sp, snap, batch_mode=False) == str(sp_dir / "Song One" / "Song One.song")
+        assert sp.default_output_path(snap) == str(sp_dir / "Song One" / "Song One.song")
+
+        (sp_dir / "Song One").mkdir(parents=True)
+        (sp_dir / "Song One" / "Song One.song").write_bytes(b"existing")
+        questions: list[str] = []
+        warnings: list[str] = []
+        monkeypatch.setattr(
+            QMessageBox, "question",
+            lambda _p, title, *_a: (questions.append(title) or QMessageBox.StandardButton.No),
+        )
+        monkeypatch.setattr(QMessageBox, "warning", lambda _p, title, _m: warnings.append(title))
+        assert ctrl.resolve_output_path(sp, snap, batch_mode=False) is None
+        assert questions == ["Overwrite Existing Project?"]
+        assert ctrl.resolve_output_path(sp, snap, batch_mode=True) is None
+        assert warnings == ["Project Already Exists"]
+
+        sp.configure({"studiopro_project_dir": ""})
+        monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *_a: str(chosen))
+        assert ctrl.resolve_output_path(sp, snap, batch_mode=False) == str(chosen / "Song One" / "Song One.song")
+        assert ctrl.resolve_output_path(sp, snap, batch_mode=True) == str(chosen / "Song One" / "Song One.song")
+    finally:
+        _cleanup(ctrl)
+
+
+def test_cubase_unified_save_and_batch_destination_symmetry(
+    qapp, tmp_path: Path, monkeypatch
+):
+    cb_dir = tmp_path / "cubase_projects"
+    chosen = tmp_path / "chosen_cb_parent"
+    cb_dir.mkdir()
+    chosen.mkdir()
+    ctrl, state, _shell = _make_controller(tmp_path, cubase_dir=str(cb_dir), batch_mode=False)
+    try:
+        cb = next(p for p in state.daw_processors if isinstance(p, CubaseDawProcessor))
+        snap = SessionContext(tracks=[], config={"_source_dir": state.source_dir}, project_name="Song One")
+
+        assert ctrl.resolve_output_path(cb, snap, batch_mode=False) == str(cb_dir / "Song One" / "Song One.cpr")
+        assert cb.default_output_path(snap) == str(cb_dir / "Song One" / "Song One.cpr")
+
+        (cb_dir / "Song One").mkdir(parents=True)
+        (cb_dir / "Song One" / "Song One.cpr").write_bytes(b"existing")
+        questions: list[str] = []
+        warnings: list[str] = []
+        monkeypatch.setattr(
+            QMessageBox, "question",
+            lambda _p, title, *_a: (questions.append(title) or QMessageBox.StandardButton.No),
+        )
+        monkeypatch.setattr(QMessageBox, "warning", lambda _p, title, _m: warnings.append(title))
+        assert ctrl.resolve_output_path(cb, snap, batch_mode=False) is None
+        assert questions == ["Overwrite Existing Project?"]
+        assert ctrl.resolve_output_path(cb, snap, batch_mode=True) is None
+        assert warnings == ["Project Already Exists"]
+
+        cb.configure({"cubase_project_dir": ""})
+        monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *_a: str(chosen))
+        assert ctrl.resolve_output_path(cb, snap, batch_mode=False) == str(chosen / "Song One" / "Song One.cpr")
+        assert ctrl.resolve_output_path(cb, snap, batch_mode=True) == str(chosen / "Song One" / "Song One.cpr")
     finally:
         _cleanup(ctrl)

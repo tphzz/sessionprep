@@ -31,7 +31,6 @@ from sessionpreplib.triage import (
     TRIAGE_FILTER_DAW_WORK,
     TRIAGE_FILTER_HANDLED,
     TRIAGE_FILTER_OPEN,
-    TRIAGE_FIXED,
     TRIAGE_OPEN,
     TRIAGE_STATUS_ORDER,
     VALID_TRIAGE_FILTERS,
@@ -71,8 +70,7 @@ class TriageVisualStyle:
 
 TRIAGE_STYLES: dict[str, TriageVisualStyle] = {
     TRIAGE_OPEN: TriageVisualStyle("Open", "#2d2d2d", "#555555", "#cccccc"),
-    TRIAGE_FIXED: TriageVisualStyle("Fixed", "#1d3322", "#44cc44", "#5ce05c"),
-    TRIAGE_ACCEPTED: TriageVisualStyle("Accepted", "#1b3133", "#44cccc", "#68dddd"),
+    TRIAGE_ACCEPTED: TriageVisualStyle("Accepted", "#1d3322", "#44cc44", "#5ce05c"),
     TRIAGE_DAW_WORK: TriageVisualStyle("DAW Work", "#362914", "#ffaa00", "#ffc044"),
     TRIAGE_FALSE_DETECTION: TriageVisualStyle("False Detection", "#2b3038", "#7a8a9c", "#d2dce6"),
 }
@@ -97,8 +95,7 @@ class TriageProgressBar(QWidget):
 
     def set_summary(self, summary: SessionTriageSummary) -> None:
         self._segments = [
-            (summary.fixed_count, "#44cc44"),
-            (summary.accepted_count, "#44cccc"),
+            (summary.accepted_count, "#44cc44"),
             (summary.daw_work_count, "#ffaa00"),
             (summary.false_detection_count, "#7a8a9c"),
             (summary.open_count, "#333333"),
@@ -201,6 +198,8 @@ class SummaryTriageHeader(QFrame):
             btn.clicked.connect(lambda _checked=False, k=key: self._select_filter(k))
             self.filter_buttons[key] = btn
 
+        self._order_hint_lbl = QLabel("Stable order \u00b7 Finding \u00b7 File", self)
+        self._order_hint_lbl.setStyleSheet("QLabel { color: #8c8c8c; font-size: 8.5pt; background: transparent; border: none; }")
         root.addLayout(self._filter_grid)
         self._layout_filter_controls(wrapped=False)
         self._update_button_styles()
@@ -249,7 +248,7 @@ class SummaryTriageHeader(QFrame):
         self._wrapped = wrapped
         while self._filter_grid.count():
             self._filter_grid.takeAt(0)
-        for col in range(6):
+        for col in range(7):
             self._filter_grid.setColumnStretch(col, 0)
         btns = [
             self.filter_buttons[TRIAGE_FILTER_ALL],
@@ -262,6 +261,8 @@ class SummaryTriageHeader(QFrame):
             for idx, btn in enumerate(btns, start=1):
                 self._filter_grid.addWidget(btn, 0, idx)
             self._filter_grid.setColumnStretch(5, 1)
+            self._filter_grid.addWidget(self._order_hint_lbl, 0, 6, Qt.AlignmentFlag.AlignRight)
+            self._order_hint_lbl.setVisible(True)
         else:
             self._filter_grid.addWidget(self._show_lbl, 0, 0)
             self._filter_grid.addWidget(btns[0], 0, 1)
@@ -269,6 +270,7 @@ class SummaryTriageHeader(QFrame):
             self._filter_grid.addWidget(btns[2], 1, 1)
             self._filter_grid.addWidget(btns[3], 1, 2)
             self._filter_grid.setColumnStretch(3, 1)
+            self._order_hint_lbl.setVisible(False)
 
     def minimumSizeHint(self) -> QSize:
         hint = super().minimumSizeHint()
@@ -299,8 +301,7 @@ class SummaryTriageHeader(QFrame):
         )
         self.counts_label.setText(
             f'<span style="color:#cccccc; font-weight:600;">{summary.open_count} Open</span>'
-            f' &nbsp; <span style="color:#5ce05c; font-weight:600;">{summary.fixed_count} Fixed</span>'
-            f' &nbsp; <span style="color:#68dddd; font-weight:600;">{summary.accepted_count} Accepted</span>'
+            f' &nbsp; <span style="color:#5ce05c; font-weight:600;">{summary.accepted_count} Accepted</span>'
             f' &nbsp; <span style="color:#ffc044; font-weight:600;">{summary.daw_work_count} DAW Work</span>'
             f' &nbsp; <span style="color:#c8d2dc; font-weight:600;">{summary.false_detection_count} False Detection</span>'
         )
@@ -329,14 +330,14 @@ class DetectionNotePopover(QFrame):
         title: str,
         track_label: str,
         current_status: str,
-        is_auto_fixed: bool,
+        is_auto_accepted: bool,
         current_comment: str,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         self._selected_status = current_status
-        self._is_auto_fixed = is_auto_fixed
+        self._is_auto_accepted = is_auto_accepted
         self._status_changed_by_user = False
         self._pills_wrapped = False
         self.setObjectName("detectionNotePopover")
@@ -348,7 +349,7 @@ class DetectionNotePopover(QFrame):
         root = QVBoxLayout(self)
         root.setContentsMargins(14, 10, 14, 10)
         root.setSpacing(8)
-        root.addLayout(self._build_header(title, track_label, is_auto_fixed))
+        root.addLayout(self._build_header(title, track_label, is_auto_accepted))
         root.addLayout(self._build_status_grid())
         self.note_edit = self._build_note_editor(current_comment)
         root.addWidget(self.note_edit)
@@ -357,14 +358,14 @@ class DetectionNotePopover(QFrame):
         self._apply_status_layout(wrapped=False)
         self._refresh_status_styles()
 
-    def _build_header(self, title: str, track_label: str, is_auto_fixed: bool) -> QHBoxLayout:
+    def _build_header(self, title: str, track_label: str, is_auto_accepted: bool) -> QHBoxLayout:
         hdr = QHBoxLayout()
         hdr.setSpacing(8)
         hdr_title = QLabel(f"Triage \u00b7 {title} ({track_label})", self)
         hdr_title.setStyleSheet("QLabel { color: #ffffff; font-weight: 600; background: transparent; border: none; }")
         hdr.addWidget(hdr_title)
-        if is_auto_fixed:
-            auto_lbl = QLabel("Current: Fixed (auto)", self)
+        if is_auto_accepted:
+            auto_lbl = QLabel("Current: Accepted (auto \u00b7 repair)", self)
             auto_lbl.setStyleSheet("QLabel { color: #5ce05c; font-size: 8.5pt; background: transparent; border: none; }")
             hdr.addWidget(auto_lbl)
         hdr.addStretch(1)
@@ -452,7 +453,6 @@ class DetectionNotePopover(QFrame):
 
     def _refresh_status_styles(self) -> None:
         glyph_slugs = {
-            TRIAGE_FIXED: "fixed",
             TRIAGE_ACCEPTED: "accepted",
             TRIAGE_DAW_WORK: "daw",
             TRIAGE_FALSE_DETECTION: "false",
@@ -487,9 +487,9 @@ class DetectionNotePopover(QFrame):
             for col, btn in enumerate(ordered):
                 self._status_grid.addWidget(btn, 0, col)
         else:
-            for col, btn in enumerate(ordered[:3]):
+            for col, btn in enumerate(ordered[:2]):
                 self._status_grid.addWidget(btn, 0, col)
-            for col, btn in enumerate(ordered[3:]):
+            for col, btn in enumerate(ordered[2:]):
                 self._status_grid.addWidget(btn, 1, col)
 
     def _clear_note(self) -> None:
@@ -499,7 +499,7 @@ class DetectionNotePopover(QFrame):
 
     def _save(self) -> None:
         text = self.note_edit.toPlainText()[:TRIAGE_COMMENT_MAX_LENGTH]
-        preserve_auto = self._is_auto_fixed and not self._status_changed_by_user
+        preserve_auto = self._is_auto_accepted and not self._status_changed_by_user
         self.saved.emit(self._selected_status, text, preserve_auto)
         self.close()
 
@@ -614,7 +614,7 @@ class TriageController(QObject):
     def _finding_context(
         self, track_filename: str | None, finding_id: str,
     ) -> tuple[str, bool, str, bool, str]:
-        """Return ``(title, auto_cleared, current_status, is_auto_fixed, comment)``."""
+        """Return ``(title, auto_cleared, current_status, is_auto_accepted, comment)``."""
         session = self._state.session
         triage_map = session.detection_triage if session is not None else {}
         title = finding_id
@@ -636,7 +636,7 @@ class TriageController(QObject):
                     auto_cleared = it.auto_cleared
                     break
         eff = resolve_effective_triage(triage_map, track_filename, finding_id, auto_cleared=auto_cleared)
-        return title, auto_cleared, eff.status, eff.is_auto_fixed, eff.comment
+        return title, auto_cleared, eff.status, eff.is_auto_accepted, eff.comment
 
     @Slot(str, str, str)
     def toggle_triage(self, track_key: str, finding_id: str, chosen_status: str) -> None:
@@ -645,7 +645,7 @@ class TriageController(QObject):
         if session is None or not finding_id or chosen_status not in VALID_TRIAGE_STATUSES:
             return
         track_filename = track_key or None
-        _title, auto_cleared, current_status, _is_auto_fixed, _comment = self._finding_context(
+        _title, auto_cleared, current_status, _is_auto_accepted, _comment = self._finding_context(
             track_filename, finding_id
         )
         next_status = TRIAGE_OPEN if chosen_status == current_status else chosen_status
@@ -665,12 +665,12 @@ class TriageController(QObject):
             self._active_popover.close()
         self._active_popover = None
         track_filename = track_key or None
-        title, auto_cleared, status, is_auto_fixed, comment = self._finding_context(track_filename, finding_id)
+        title, auto_cleared, status, is_auto_accepted, comment = self._finding_context(track_filename, finding_id)
         pop = DetectionNotePopover(
             title=title,
             track_label=track_filename or "Session",
             current_status=status,
-            is_auto_fixed=is_auto_fixed,
+            is_auto_accepted=is_auto_accepted,
             current_comment=comment,
             parent=self._shell.dialog_parent(),
         )

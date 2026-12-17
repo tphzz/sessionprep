@@ -14,7 +14,6 @@ from sessionpreplib.triage import (
     TRIAGE_FILTER_DAW_WORK,
     TRIAGE_FILTER_HANDLED,
     TRIAGE_FILTER_OPEN,
-    TRIAGE_FIXED,
     EffectiveTriage,
     SummaryTriageItem,
     TrackTriageSummary,
@@ -27,8 +26,7 @@ from ..theme import COLORS
 from .report_style import REPORT_SECTION_SIZE
 
 _INLINE_STATUS_BUTTONS: tuple[tuple[str, str, str, str], ...] = (
-    (TRIAGE_FIXED, "fixed", "Fixed", "Issue resolved"),
-    (TRIAGE_ACCEPTED, "accepted", "Accepted", "Intentional, keep as-is"),
+    (TRIAGE_ACCEPTED, "accepted", "Accepted", "Reviewed & done"),
     (TRIAGE_DAW_WORK, "daw", "DAW Work", "Handle in DAW punch list"),
     (TRIAGE_FALSE_DETECTION, "false", "False Detection", "Not an issue"),
 )
@@ -68,8 +66,8 @@ def triage_button_tooltip(status_key: str, effective: EffectiveTriage) -> str:
     if meta is None:
         return ""
     label, desc = meta
-    if status_key == TRIAGE_FIXED and effective.status == TRIAGE_FIXED and effective.is_auto_fixed:
-        return "Fixed (auto): Cleared by SessionPrep repair. Click to reopen manually."
+    if status_key == TRIAGE_ACCEPTED and effective.status == TRIAGE_ACCEPTED and effective.is_auto_accepted:
+        return "Accepted (auto): Cleared by SessionPrep repair. Click to reopen manually."
     if effective.status == status_key:
         return f"{label} (active): {desc}. Click again to reset to Open."
     return f"{label}: {desc}. Click to set."
@@ -85,11 +83,9 @@ def triage_note_tooltip(effective: EffectiveTriage) -> str:
 
 
 _TRIAGE_BUTTON_ICON_NAMES: tuple[str, ...] = (
-    "triage-fixed-off",
-    "triage-fixed-on",
-    "triage-fixed-auto",
     "triage-accepted-off",
     "triage-accepted-on",
+    "triage-accepted-auto",
     "triage-daw-off",
     "triage-daw-on",
     "triage-false-off",
@@ -115,13 +111,13 @@ def resolve_triage_icon_path(uri: str) -> Path | None:
 
 
 def triage_button_specs(effective: EffectiveTriage) -> tuple[tuple[str, str, str, str], ...]:
-    """Return ``(status_key, icon_uri, alt, tooltip)`` for the 4 inline status toggle buttons."""
+    """Return ``(status_key, icon_uri, alt, tooltip)`` for the 3 inline status toggle buttons."""
     specs: list[tuple[str, str, str, str]] = []
     for status_key, slug, label, _desc in _INLINE_STATUS_BUTTONS:
         is_active = effective.status == status_key
-        if status_key == TRIAGE_FIXED and is_active and effective.is_auto_fixed:
-            icon_name = "triage-fixed-auto"
-            alt = "Fixed (auto)"
+        if status_key == TRIAGE_ACCEPTED and is_active and effective.is_auto_accepted:
+            icon_name = "triage-accepted-auto"
+            alt = "Accepted (auto)"
         elif is_active:
             icon_name = f"triage-{slug}-on"
             alt = f"{label} (active)"
@@ -224,8 +220,6 @@ def track_triage_badge_html(summary: TrackTriageSummary | None) -> str:
     sub: list[str] = []
     if summary.open_trackable:
         sub.append(f"{summary.open_trackable} Open")
-    if summary.fixed_count:
-        sub.append(f"{summary.fixed_count} Fixed")
     if summary.accepted_count:
         sub.append(f"{summary.accepted_count} Accepted")
     if summary.daw_work_count:

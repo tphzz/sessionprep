@@ -609,6 +609,14 @@ def build_structured_defaults() -> dict[str, Any]:
         elif dp.id == "logic":
             structured["daw_processors"].setdefault(dp.id, {})
             structured["daw_processors"][dp.id].setdefault("logic_templates", [])
+        # Fender Studio Pro: include templates list default
+        elif dp.id == "studiopro":
+            structured["daw_processors"].setdefault(dp.id, {})
+            structured["daw_processors"][dp.id].setdefault("studiopro_templates", [])
+        # Cubase / Nuendo: include templates list default
+        elif dp.id == "cubase":
+            structured["daw_processors"].setdefault(dp.id, {})
+            structured["daw_processors"][dp.id].setdefault("cubase_templates", [])
 
     return structured
 
@@ -802,8 +810,8 @@ def _validate_daw_templates(dp_id: str, section: dict[str, Any]) -> list[ConfigF
         if not isinstance(template, dict) or any(not isinstance(template.get(f, ""), str) for f in fields):
             errors.append(ConfigFieldError(f"{path}[{index}]", template, "Invalid template row."))
             continue
-        if dp_id in ("dawproject", "reaper", "logic"):
-            default_ceil = 12.0 if dp_id == "reaper" else 6.0
+        if dp_id in ("dawproject", "reaper", "logic", "studiopro", "cubase"):
+            default_ceil = 12.0 if dp_id == "reaper" else (10.0 if dp_id == "studiopro" else 6.0)
             ceiling = template.get("fader_ceiling_db", default_ceil)
             try:
                 valid = not isinstance(ceiling, bool) and math.isfinite(float(ceiling))
@@ -852,7 +860,7 @@ def validate_structured_config(
         dp = dp_map.get(dp_id)
         if dp is None or not isinstance(section, dict):
             continue
-        if dp_id in ("protools", "dawproject", "reaper", "logic"):
+        if dp_id in ("protools", "dawproject", "reaper", "logic", "studiopro", "cubase"):
             errors.extend(_validate_daw_templates(dp_id, section))
         errors.extend(_prefix_errors(f"daw_processors.{dp_id}", validate_param_values(dp.config_params(), section)))
     return errors

@@ -307,7 +307,7 @@ def compute_card_columns(
     labels = [_status_presentation(r)[0] for r in rows] or ["Information"]
     min_badge = max(_measure_px(font_metrics, "Information") + 20, 84)
     badge_w = max(min_badge, max(_measure_px(font_metrics, lbl) + 22 for lbl in labels))
-    triage_w = 138
+    triage_w = 110
     first_repair_id = next((r["id"] for r in rows if r.get("review_repair")), None)
     repair_size = action_size("report-repair", first_repair_id, "Review repair") if (action_size and first_repair_id) else None
     if compact and first_repair_id is None:
@@ -417,13 +417,12 @@ def _card_body_rows(row: dict[str, Any], *, narrow: bool) -> list[str]:
     outcome = row.get("outcome")
     attribution = row.get("repair_attribution") or ""
     hint = row.get("hint") or ""
-    if outcome == CheckOutcome.RESOLVED and attribution:
-        auto_hint = (
-            " \u00b7 Auto-marked Fixed (click \u2713 to reopen manually)"
-            if (row.get("triage") is not None and row["triage"].is_auto_fixed)
-            else ""
-        )
-        out.append(f'<div style="margin-top:4px; color:#5cd66c;">{esc(attribution)}{esc(auto_hint)}</div>')
+    eff = row.get("triage")
+    is_auto = eff is not None and eff.is_auto_accepted
+    if outcome == CheckOutcome.RESOLVED and (attribution or is_auto):
+        auto_note = "Auto-marked Accepted (click \u2713 to reopen manually)" if is_auto else ""
+        parts = [p for p in (attribution, auto_note) if p]
+        out.append(f'<div style="margin-top:4px; color:#5cd66c;">{esc(" \u00b7 ".join(parts))}</div>')
     else:
         if hint and hint != "\u2014":
             out.append(
@@ -432,7 +431,6 @@ def _card_body_rows(row: dict[str, Any], *, narrow: bool) -> list[str]:
             )
         if attribution:
             out.append(f'<div style="margin-top:3px; color:{COLORS["metadata"]};">{esc(attribution)}</div>')
-    eff = row.get("triage")
     if eff is not None and eff.comment:
         note_box = triage_note_box_html(
             row.get("track_filename"), row["id"], eff.comment, show_edit=not narrow, full_width=True

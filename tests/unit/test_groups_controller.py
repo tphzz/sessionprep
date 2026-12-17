@@ -131,3 +131,37 @@ def test_groups_controller_match_combo_validates_shifted_row_after_delete(_font_
         table.deleteLater()
         shell.parent_widget.deleteLater()
         _font_app.processEvents()
+
+
+def test_groups_tab_match_column_fits_contains_without_clipping(_font_app):
+    from PySide6.QtWidgets import QStyle, QStyleOptionComboBox
+    from sessionprepgui.theme import apply_dark_theme
+
+    state = WorkspaceState(config=build_defaults())
+    state.session_groups = [
+        {"name": "Kick", "color": "Red", "gain_linked": True, "daw_target": "KIK",
+         "match_method": "contains", "match_pattern": "kick"},
+    ]
+    shell = _StubShell()
+    table = _DraggableTrackTable()
+    table.setColumnCount(8)
+    ctrl = GroupsController(state, shell, track_table=table)
+    try:
+        apply_dark_theme(ctrl.page)
+        ctrl.populate_groups_tab()
+        ctrl.page.resize(1000, 300)
+        ctrl.page.show()
+        _font_app.processEvents()
+        match_combo = ctrl.page.table.cellWidget(0, 4)
+        opt = QStyleOptionComboBox()
+        match_combo.initStyleOption(opt)
+        edit_rect = match_combo.style().subControlRect(
+            QStyle.ComplexControl.CC_ComboBox, opt, QStyle.SubControl.SC_ComboBoxEditField, match_combo
+        )
+        assert edit_rect.width() >= match_combo.fontMetrics().horizontalAdvance("contains")
+    finally:
+        ctrl.page.close()
+        ctrl.page.deleteLater()
+        table.deleteLater()
+        shell.parent_widget.deleteLater()
+        _font_app.processEvents()

@@ -104,6 +104,7 @@ class DetachedWaveformWindow(QWidget):
     def __init__(self, title: str, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._allow_close = False
+        self._panel: WaveformPanel | None = None
         self.setObjectName("detachedWaveformWindow")
         self.setWindowTitle(title)
         self.setWindowFlag(Qt.WindowType.Window, True)
@@ -118,11 +119,14 @@ class DetachedWaveformWindow(QWidget):
 
     def set_panel(self, panel: WaveformPanel) -> None:
         """Host *panel* inside this floating window without recreating or reloading it."""
+        self._panel = panel
         self._layout.addWidget(panel)
         panel.show()
 
     def take_panel(self, panel: WaveformPanel) -> None:
         """Detach *panel* cleanly from this window's layout before docking it back."""
+        if self._panel is panel:
+            self._panel = None
         self._layout.removeWidget(panel)
 
     def close_for_teardown(self) -> None:
@@ -132,16 +136,27 @@ class DetachedWaveformWindow(QWidget):
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
         if (
-            event.key() == Qt.Key.Key_Space
-            and event.modifiers() == Qt.KeyboardModifier.NoModifier
+            event.modifiers() == Qt.KeyboardModifier.NoModifier
             and not event.isAutoRepeat()
         ):
             focused = QApplication.focusWidget()
-            if not isinstance(
+            if event.key() == Qt.Key.Key_Space and not isinstance(
                 focused,
                 (QLineEdit, QTextEdit, QPlainTextEdit, QAbstractSpinBox, QComboBox, QAbstractButton),
             ):
                 self.play_toggle_requested.emit()
+                event.accept()
+                return
+            if (
+                event.key() == Qt.Key.Key_L
+                and self._panel is not None
+                and isValid(self._panel)
+                and not isinstance(
+                    focused,
+                    (QLineEdit, QTextEdit, QPlainTextEdit, QAbstractSpinBox, QComboBox),
+                )
+            ):
+                self._panel.toggle_loop()
                 event.accept()
                 return
         super().keyPressEvent(event)

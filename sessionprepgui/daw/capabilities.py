@@ -17,7 +17,7 @@ from sessionpreplib.signal_flow import (
 class DawUiCapabilities:
     """UI presentation and capability descriptors for one DAW processor family."""
 
-    mode: str  # "protools" | "dawproject" | "reaper" | "logic" | "basic"
+    mode: str  # "protools" | "dawproject" | "reaper" | "logic" | "studiopro" | "cubase" | "basic"
     display_name: str
     enriched_tree: bool
     supports_signal_flow: bool
@@ -41,6 +41,14 @@ class DawUiCapabilities:
             if m in (GAIN_MODE_TRIM_AND_FADER, GAIN_MODE_TRIM_UNITY):
                 return "Slot 1 Trim"
             return "Region Gain"
+        if self.mode == "studiopro":
+            if m in (GAIN_MODE_TRIM_AND_FADER, GAIN_MODE_TRIM_UNITY):
+                return "Pre-Insert Trim"
+            return "Clip Gain"
+        if self.mode == "cubase":
+            if m in (GAIN_MODE_TRIM_AND_FADER, GAIN_MODE_TRIM_UNITY):
+                return "Pre-Gain"
+            return "Clip Gain"
         if self.mode == "dawproject":
             if m in (GAIN_MODE_CLIP_AND_FADER, GAIN_MODE_CLIP_UNITY):
                 return "Clip Gain"
@@ -57,6 +65,14 @@ class DawUiCapabilities:
             if is_blank_project:
                 return ["Stack / Track", "Stack / Bus", "Slot 1 Trim (Utility \u2192 Gain)", "Routing & Color"]
             return ["Stack / Track", "Stack / Bus", "Slot 1 Trim (Utility \u2192 Gain)", "Routing & Bus"]
+        if self.mode == "studiopro":
+            if is_blank_project:
+                return ["Folder / Track", "Bus Folder", "Pre-Insert Trim", "Routing & Color"]
+            return ["Folder / Track", "Folder / Bus", "Pre-Insert Trim (InputFX / Mixtool)", "Routing & Bus"]
+        if self.mode == "cubase":
+            if is_blank_project:
+                return ["Folder / Track", "Folder / Bus", "Pre-Gain (Channel Strip)", "Routing & Color"]
+            return ["Folder / Track", "Folder / Bus", "Pre-Gain (Channel Strip)", "Routing & Bus"]
         if self.mode == "dawproject":
             return ["Folder / Track", "Bus Channel", "Slot 1 Trim (VST3)", "Output Routing"]
         if self.mode == "protools":
@@ -119,6 +135,34 @@ _CAPABILITIES_BY_MODE: dict[str, DawUiCapabilities] = {
         write_safety_note="Atomic .logicx write + Media/Audio Files/ staging.",
         supports_blank_project=True,
     ),
+    "studiopro": DawUiCapabilities(
+        mode="studiopro",
+        display_name="Fender Studio Pro",
+        enriched_tree=True,
+        supports_signal_flow=True,
+        supports_strip_silence=True,
+        slot_label="Slot 1",
+        bus_plural="buses",
+        default_gain_col_label="Clip Gain",
+        strip_prefix="studiopro_strip_",
+        config_section_prefix="daw_processors.studiopro.",
+        write_safety_note="Atomic .song write + Media/ WAV staging.",
+        supports_blank_project=True,
+    ),
+    "cubase": DawUiCapabilities(
+        mode="cubase",
+        display_name="Cubase / Nuendo",
+        enriched_tree=True,
+        supports_signal_flow=True,
+        supports_strip_silence=True,
+        slot_label="Pre-Gain",
+        bus_plural="buses",
+        default_gain_col_label="Clip Gain",
+        strip_prefix="cubase_strip_",
+        config_section_prefix="daw_processors.cubase.",
+        write_safety_note="Atomic .cpr write + Audio/ WAV staging.",
+        supports_blank_project=True,
+    ),
     "basic": DawUiCapabilities(
         mode="basic",
         display_name="DAW",
@@ -148,6 +192,10 @@ def daw_mode_for_processor(processor: Any) -> str:
         return "reaper"
     if pid.startswith("logic"):
         return "logic"
+    if pid.startswith("studiopro"):
+        return "studiopro"
+    if pid.startswith("cubase"):
+        return "cubase"
     return "basic"
 
 

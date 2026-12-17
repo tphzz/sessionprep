@@ -535,6 +535,205 @@ def build_logic_signal_chain_preview(
     return preview
 
 
+def compute_studiopro_signal_chain(
+    *,
+    gain_mode: str,
+    insert_track_trim: bool,
+    trim_plugin: str,
+    apply_trim_gain: bool,
+    stage_bus_faders: bool,
+    preserve_balance: bool = True,
+    gain_staging_mode: str | None = None,
+) -> list[tuple[str, bool]]:
+    """Return ``[(stage_label, is_active), ...]`` for Fender Studio Pro gain staging."""
+    gs_mode = gain_staging_mode or (GAIN_STAGING_PRESERVE_MIX if preserve_balance else GAIN_STAGING_UNITY)
+    gs_off = gs_mode == GAIN_STAGING_OFF
+    eff_preserve = gs_mode == GAIN_STAGING_PRESERVE_MIX
+    raw_mode = (gain_mode or "clip_gain_and_fader").strip().lower()
+    mode = resolve_effective_gain_mode(raw_mode, gain_staging_mode=gs_mode)
+    eff_insert_trim = bool(insert_track_trim) or mode in ("trim_and_fader", "trim_unity")
+
+    is_clip_mode = mode in ("clip_gain_and_fader", "clip_gain_unity")
+    trim_lbl = "Slot 1 Mixtool" if (trim_plugin or "").strip().lower() == "mixtool" else "InputFX Trim"
+    if mode == "clip_gain_and_fader":
+        fader_stage = ("Track Fader (\u2212g)", True)
+    elif mode == "trim_and_fader" and eff_insert_trim and apply_trim_gain:
+        fader_stage = ("Track Fader (\u2212g)", True)
+    elif mode == "fader_only":
+        fader_stage = ("Track Fader (+g)", True)
+    else:
+        fader_stage = ("Track Fader (0 dB)", False)
+
+    eff_bus = stage_bus_faders and not gs_off
+    if not eff_bus:
+        bus_stage = "Bus Folder / Group Bus (0 dB)" if gs_off else "Bus Folder / Group Bus (template)"
+    elif not eff_preserve or mode in ("trim_unity", "clip_gain_unity"):
+        bus_stage = (
+            f"Bus Folder / Group Bus (-3.0 dB, {trim_lbl}, 0 dB faders)"
+            if apply_trim_gain
+            else "Bus Folder / Group Bus (-3.0 dB, fader fallback)"
+        )
+    else:
+        bus_stage = (
+            f"Bus Folder / Group Bus (-3.0 dB, {trim_lbl}, staged)"
+            if apply_trim_gain
+            else "Bus Folder / Group Bus (-3.0 dB, faders only)"
+        )
+
+    stages: list[tuple[str, bool]] = [("Source WAV", True)]
+    if is_clip_mode:
+        stages.append(("Clip Gain (+g)", True))
+    if eff_insert_trim:
+        if apply_trim_gain and mode in ("trim_and_fader", "trim_unity"):
+            stages.append((f"{trim_lbl} (+g)", True))
+        else:
+            stages.append((f"{trim_lbl} (0 dB)", True))
+    stages.extend([
+        ("Inserts", True),
+        fader_stage,
+        (bus_stage, eff_bus),
+    ])
+    return stages
+
+
+def build_studiopro_signal_chain_preview(
+    widgets: list[tuple[str, QWidget]],
+) -> SignalChainPreviewWidget:
+    """Create and live-wire the Fender Studio Pro Gain Staging Signal Chain Preview strip."""
+    by_key = dict(widgets)
+    preview = SignalChainPreviewWidget("Live Fender Studio Pro Signal Chain")
+    mode_w = by_key.get("studiopro_gain_mode")
+    insert_w = by_key.get("studiopro_insert_track_trim")
+    trim_w = by_key.get("studiopro_trim_plugin")
+    apply_w = by_key.get("studiopro_apply_trim_gain")
+    bus_w = by_key.get("studiopro_stage_bus_faders")
+
+    def refresh() -> None:
+        if not shiboken6.isValid(preview):
+            return
+        mode = str(mode_w.currentData() or "clip_gain_and_fader") if isinstance(mode_w, QComboBox) and shiboken6.isValid(mode_w) else "clip_gain_and_fader"
+        ins = insert_w.isChecked() if isinstance(insert_w, QCheckBox) and shiboken6.isValid(insert_w) else False
+        trim_p = str(trim_w.currentData() or "input_fx") if isinstance(trim_w, QComboBox) and shiboken6.isValid(trim_w) else "input_fx"
+        app = apply_w.isChecked() if isinstance(apply_w, QCheckBox) and shiboken6.isValid(apply_w) else True
+        bus = bus_w.isChecked() if isinstance(bus_w, QCheckBox) and shiboken6.isValid(bus_w) else True
+        gs_mode = preview.gain_staging_mode_active()
+        preview.set_stages(
+            compute_studiopro_signal_chain(
+                gain_mode=mode,
+                insert_track_trim=ins,
+                trim_plugin=trim_p,
+                apply_trim_gain=app,
+                stage_bus_faders=bus,
+                gain_staging_mode=gs_mode,
+            )
+        )
+        preview.set_balance_override_notice(gs_mode != GAIN_STAGING_PRESERVE_MIX, mode=gs_mode)
+
+    preview._refresh_cb = refresh
+    _connect_preview_signals([mode_w, insert_w, trim_w, apply_w, bus_w], refresh)
+    refresh()
+    return preview
+
+
+def compute_cubase_signal_chain(
+    *,
+    gain_mode: str,
+    insert_track_trim: bool,
+    apply_trim_gain: bool,
+    stage_bus_faders: bool,
+    preserve_balance: bool = True,
+    gain_staging_mode: str | None = None,
+) -> list[tuple[str, bool]]:
+    """Return ``[(stage_label, is_active), ...]`` for Cubase / Nuendo gain staging."""
+    gs_mode = gain_staging_mode or (GAIN_STAGING_PRESERVE_MIX if preserve_balance else GAIN_STAGING_UNITY)
+    gs_off = gs_mode == GAIN_STAGING_OFF
+    eff_preserve = gs_mode == GAIN_STAGING_PRESERVE_MIX
+    raw_mode = (gain_mode or "clip_gain_and_fader").strip().lower()
+    mode = resolve_effective_gain_mode(raw_mode, gain_staging_mode=gs_mode)
+    eff_insert_trim = bool(insert_track_trim) or mode in ("trim_and_fader", "trim_unity")
+
+    is_clip_mode = mode in ("clip_gain_and_fader", "clip_gain_unity")
+    if mode == "clip_gain_and_fader":
+        fader_stage = ("Track Fader (\u2212g)", True)
+    elif mode == "trim_and_fader" and eff_insert_trim and apply_trim_gain:
+        fader_stage = ("Track Fader (\u2212g)", True)
+    elif mode == "fader_only":
+        fader_stage = ("Track Fader (+g)", True)
+    else:
+        fader_stage = ("Track Fader (0 dB)", False)
+
+    eff_bus = stage_bus_faders and not gs_off
+    if not eff_bus:
+        bus_stage = "Group Bus (0 dB)" if gs_off else "Group Bus (template)"
+    elif not eff_preserve or mode in ("trim_unity", "clip_gain_unity"):
+        bus_stage = (
+            "Group Bus (native Pan Law, Pre-Gain, 0 dB faders)"
+            if apply_trim_gain
+            else "Group Bus (native Pan Law, fader fallback)"
+        )
+    else:
+        bus_stage = (
+            "Group Bus (native Pan Law, Pre-Gain, staged)"
+            if apply_trim_gain
+            else "Group Bus (native Pan Law, faders only)"
+        )
+
+    stages: list[tuple[str, bool]] = [("Source WAV", True)]
+    if is_clip_mode:
+        stages.append(("Clip Gain (+g)", True))
+    if eff_insert_trim:
+        if apply_trim_gain and mode in ("trim_and_fader", "trim_unity"):
+            stages.append(("Pre-Gain (+g)", True))
+        else:
+            stages.append(("Pre-Gain (0 dB)", True))
+    stages.extend([
+        ("Inserts", True),
+        fader_stage,
+        (bus_stage, eff_bus),
+    ])
+    return stages
+
+
+def build_cubase_signal_chain_preview(
+    widgets: list[tuple[str, QWidget]],
+) -> SignalChainPreviewWidget:
+    """Create and live-wire the Cubase / Nuendo Gain Staging Signal Chain Preview strip."""
+    by_key = dict(widgets)
+    preview = SignalChainPreviewWidget("Live Cubase / Nuendo Signal Chain")
+    mode_w = by_key.get("cubase_gain_mode")
+    insert_w = by_key.get("cubase_insert_track_trim")
+    apply_w = by_key.get("cubase_apply_trim_gain")
+    bus_w = by_key.get("cubase_stage_bus_faders")
+
+    def refresh() -> None:
+        if not shiboken6.isValid(preview):
+            return
+        mode = (
+            str(mode_w.currentData() or "clip_gain_and_fader")
+            if isinstance(mode_w, QComboBox) and shiboken6.isValid(mode_w)
+            else "clip_gain_and_fader"
+        )
+        ins = insert_w.isChecked() if isinstance(insert_w, QCheckBox) and shiboken6.isValid(insert_w) else False
+        app = apply_w.isChecked() if isinstance(apply_w, QCheckBox) and shiboken6.isValid(apply_w) else True
+        bus = bus_w.isChecked() if isinstance(bus_w, QCheckBox) and shiboken6.isValid(bus_w) else True
+        gs_mode = preview.gain_staging_mode_active()
+        preview.set_stages(
+            compute_cubase_signal_chain(
+                gain_mode=mode,
+                insert_track_trim=ins,
+                apply_trim_gain=app,
+                stage_bus_faders=bus,
+                gain_staging_mode=gs_mode,
+            )
+        )
+        preview.set_balance_override_notice(gs_mode != GAIN_STAGING_PRESERVE_MIX, mode=gs_mode)
+
+    preview._refresh_cb = refresh
+    _connect_preview_signals([mode_w, insert_w, apply_w, bus_w], refresh)
+    refresh()
+    return preview
+
+
 def build_dawproject_signal_chain_preview(
     widgets: list[tuple[str, QWidget]],
 ) -> SignalChainPreviewWidget:

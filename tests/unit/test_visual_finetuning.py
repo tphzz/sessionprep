@@ -231,26 +231,33 @@ def test_file_title_and_sections_use_shared_roles(monkeypatch):
     data = prepare_track_report(track, session)
     html = render_prepared_track_report(data)
     assert "font-size:x-large; font-weight:600;" in html  # title role
+    assert "Peak-Capped RMS" in html
+    assert 'href="report-normalization:toggle"' in html
     headings = re.findall(rf'<p style="{re.escape(REPORT_SECTION_HEADING)}[^"]*">(?:<a name="[^"]+"></a>)?([^<]+)</p>', html)
-    assert headings == ["Peak-Capped RMS", "Detector findings"]
+    assert headings == ["Detector findings"]
     assert "margin-left:8px" not in data["header"]
 
 
 def test_report_browser_keeps_heading_roles_and_finding_body_size(qapp, monkeypatch):
+    from PySide6.QtCore import QUrl
     from sessionprepgui.detail.browser import ReportBrowser
 
     monkeypatch.setattr(report, "chunk_sizes", lambda path: [])
     _processor, track, session = _normalized_session()
     browser = ReportBrowser({})
     browser.present_track(track, session)
+
     def size(text):
         return browser.document().find(text).charFormat().font().pointSizeF()
+
     body = browser.font().pointSizeF()
     assert size("Lead Vocal.wav") == pytest.approx(body * 1.5)
     assert size("Peak-Capped RMS") == pytest.approx(body)
     assert size("Detector findings") == pytest.approx(body)
-    # Normalization content uses the finding body role, like the findings table.
+    # Collapsed by default: table hidden until expanded; findings use finding body role.
+    assert browser.document().find("Governs").isNull()
     assert not browser.document().find("Problem").isNull()
+    browser.activate_report_link(QUrl("report-normalization:toggle"))
     assert size("Governs") == pytest.approx(size("Problem"))
     assert size("Governs") < body
 
@@ -309,9 +316,11 @@ def test_compact_normalization_uses_percentage_columns_and_note_under_measure(mo
     monkeypatch.setattr(report, "chunk_sizes", lambda path: [])
     _processor, track, session = _normalized_session("Auto (Peak)", "Peak (ceiling) → -6.0 dBFS", governing="Peak")
     data = prepare_track_report(track, session)
-    assert 'width="100%"' in data["header_compact"] and 'width="100%"' not in data["header"]
-    assert data["header_compact"] in render_prepared_track_report(data, compact=True)
-    assert data["header"] in render_prepared_track_report(data, compact=False)
+    assert 'width="30%"' in data["header_compact"] and 'width="160"' in data["header"]
+    assert data["header_compact"] in render_prepared_track_report(data, compact=True, normalization_expanded=True)
+    assert data["header"] in render_prepared_track_report(data, compact=False, normalization_expanded=True)
+    assert data["header_collapsed_compact"] in render_prepared_track_report(data, compact=True, normalization_expanded=False)
+    assert data["header_collapsed"] in render_prepared_track_report(data, compact=False, normalization_expanded=False)
 
 
 def test_modified_icon_copies_stay_valid_after_collection(qapp):

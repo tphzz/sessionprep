@@ -17,8 +17,11 @@ from PySide6.QtWidgets import QMenu
 from shiboken6 import isValid
 import soundfile as sf
 
-from sessionpreplib.audio import format_duration
 from sessionpreplib.monitor import DEFAULT_MONITOR_PAN_LAW, parse_monitor_pan_law_db
+from sessionpreplib.daw_processors.cubase_signal_flow import (
+    effective_cubase_insert_track_trim,
+    resolve_cubase_track_staging,
+)
 from sessionpreplib.daw_processors.dawproject_signal_flow import (
     GAIN_MODE_TRIM_AND_FADER,
     resolve_dawproject_track_staging,
@@ -29,6 +32,10 @@ from sessionpreplib.daw_processors.protools_ptx import (
 )
 from sessionpreplib.daw_processors.logic_signal_flow import resolve_logic_track_staging
 from sessionpreplib.daw_processors.reaper_signal_flow import resolve_reaper_track_staging
+from sessionpreplib.daw_processors.studiopro_signal_flow import (
+    effective_studiopro_insert_track_trim,
+    resolve_studiopro_track_staging,
+)
 from sessionpreplib.strip_silence import (
     STRIP_OVERRIDE_CUSTOM,
     STRIP_OVERRIDE_FOLLOW,
@@ -115,6 +122,69 @@ def resolve_playback_start(
         start = sample
     clip_end = active_clip_end_sample(start, regions) if gap_mode == GAP_MODE_STOP else None
     return start, clip_end
+
+
+def first_kept_sample_in_loop(
+    regions: tuple[StripRegion, ...], loop_bounds: tuple[int, int]
+) -> int | None:
+    """Return the earliest kept sample overlapping ``[loop_start, loop_end)``, or ``None``."""
+    ls, le = loop_bounds
+    for reg in regions:
+        if reg.end_sample <= ls:
+            continue
+        if reg.start_sample >= le:
+            return None
+        return max(ls, reg.start_sample)
+    return None
+
+
+def next_kept_sample_in_loop(
+    sample: int, regions: tuple[StripRegion, ...], loop_bounds: tuple[int, int]
+) -> int | None:
+    """Return skip destination inside ``[loop_start, loop_end)``, ``-1`` if none, or ``None`` if kept."""
+    ls, le = loop_bounds
+    first = first_kept_sample_in_loop(regions, loop_bounds)
+    if first is None:
+        return -1
+    if sample >= le:
+        return first
+    jump = next_kept_playback_sample(sample, regions)
+    if jump is None:
+        return None
+    if jump == -1 or jump >= le:
+        return first
+    return jump
+
+
+def resolve_looped_playback_start(
+    sample: int,
+    regions: tuple[StripRegion, ...],
+    gap_mode: str,
+    loop_bounds: tuple[int, int] | None,
+) -> tuple[int | None, int | None]:
+    """Resolve ``(start_or_None, clip_end_or_None)`` combining Strip Silence gap mode and loop bounds."""
+    if loop_bounds is None:
+        return resolve_playback_start(sample, regions, gap_mode)
+    ls, le = loop_bounds
+    candidate = ls if sample >= le else sample
+    if gap_mode == GAP_MODE_PLAY or not regions:
+        return candidate, None
+    if gap_mode == GAP_MODE_SKIP:
+        jump = next_kept_sample_in_loop(candidate, regions, loop_bounds)
+        if jump == -1:
+            return None, None
+        return (candidate if jump is None else jump), None
+    # GAP_MODE_STOP: honor pre-roll/in-loop clip end when <= loop_end; never jump backward outside loop.
+    jump = next_kept_playback_sample(candidate, regions)
+    if jump == -1 or (jump is not None and jump >= le):
+        first = first_kept_sample_in_loop(regions, loop_bounds)
+        if first is None:
+            return None, None
+        start = first
+    else:
+        start = candidate if jump is None else jump
+    clip_end = active_clip_end_sample(start, regions)
+    return start, (clip_end if (clip_end is not None and clip_end <= le) else None)
 
 
 def _safe_mtime_ns(path: str) -> int:
@@ -323,6 +393,8 @@ class StripSilencePreviewController(QObject):
         p.wf_panel.spec_freq_scale_changed.connect(self._on_spec_freq_scale_changed)
         p.wf_panel.mono_fold_changed.connect(self._on_mono_fold_changed)
         p.wf_panel.mix_bands_changed.connect(self._on_mix_bands_changed)
+        p.wf_panel.loop_changed.connect(self._on_loop_changed)
+        p.wf_panel.loop_region_committed.connect(self._on_loop_region_committed)
         if self._playback is not None:
             self._playback.cursor_updated.connect(self._on_cursor_updated)
             self._playback.playback_finished.connect(self._on_playback_finished)
@@ -349,6 +421,7 @@ class StripSilencePreviewController(QObject):
         self._user_manually_collapsed = False
         self._set_wf_expanded_programmatic(False)
         self._page.wf_panel.reset_mix_bands()
+        self._page.wf_panel.clear_loop(emit=False)
         self._page.wf_panel.waveform.clear_strip_silence_overlay()
         self._page.wf_panel.waveform.set_audio(None, 44100)
         self._page.wf_panel.play_btn.setEnabled(False)
@@ -443,12 +516,22 @@ class StripSilencePreviewController(QObject):
         dp = self._state.active_daw_processor
         return dp is not None and str(getattr(dp, "id", "")).startswith("logic")
 
+    def is_studiopro_active(self) -> bool:
+        dp = self._state.active_daw_processor
+        return dp is not None and str(getattr(dp, "id", "")).startswith("studiopro")
+
+    def is_cubase_active(self) -> bool:
+        dp = self._state.active_daw_processor
+        return dp is not None and str(getattr(dp, "id", "")).startswith("cubase")
+
     def is_strip_silence_supported(self) -> bool:
         return (
             self.is_protools_active()
             or self.is_dawproject_active()
             or self.is_reaper_active()
             or self.is_logic_active()
+            or self.is_studiopro_active()
+            or self.is_cubase_active()
         )
 
     def _active_strip_key_prefix(self) -> str:
@@ -458,6 +541,10 @@ class StripSilencePreviewController(QObject):
             return "reaper_strip_"
         if self.is_logic_active():
             return "logic_strip_"
+        if self.is_studiopro_active():
+            return "studiopro_strip_"
+        if self.is_cubase_active():
+            return "cubase_strip_"
         return "protools_strip_"
 
     def _strip_scope(self) -> str:
@@ -532,6 +619,34 @@ class StripSilencePreviewController(QObject):
                     return str(trk.filepath)
         return None
 
+    def _resolve_clip_trim_gain_db(
+        self,
+        session: Any,
+        trk: Any,
+        flat: dict[str, Any],
+        *,
+        prefix: str,
+        default_ceiling: float,
+        resolver: Any,
+    ) -> float:
+        dp = self._state.active_daw_processor
+        gain_mode = str(flat.get(f"{prefix}_gain_mode", GAIN_MODE_CLIP_AND_FADER))
+        insert_trim = bool(flat.get(f"{prefix}_insert_track_trim", False))
+        if prefix == "studiopro":
+            insert_trim = effective_studiopro_insert_track_trim(gain_mode, insert_trim)
+        elif prefix == "cubase":
+            insert_trim = effective_cubase_insert_track_trim(gain_mode, insert_trim)
+        apply_trim = bool(flat.get(f"{prefix}_apply_trim_gain", True))
+        ceiling = float(getattr(dp, "fader_ceiling_db", default_ceiling)) if dp is not None else default_ceiling
+        try:
+            staging = resolver(
+                session, trk, gain_mode=gain_mode,
+                apply_trim_gain=insert_trim and apply_trim, fader_ceiling_db=ceiling,
+            )
+            return float(staging.trim_gain_db + staging.clip_gain_db)
+        except Exception:
+            return 0.0
+
     def _entry_clip_gain_db(self, entry: Any, params: StripSilenceParams) -> float:
         if params.detection_ref != STRIP_REF_POST_GAIN or self._state.session is None:
             return 0.0
@@ -558,10 +673,7 @@ class StripSilencePreviewController(QObject):
             eff_apply = apply_trim and insert_trim and (fmt_bounds is not None)
             try:
                 dp_staging = resolve_dawproject_track_staging(
-                    session,
-                    trk,
-                    gain_mode=gain_mode,
-                    apply_trim_gain=eff_apply,
+                    session, trk, gain_mode=gain_mode, apply_trim_gain=eff_apply,
                     fader_ceiling_db=ceiling,
                     leaf_trim_min_db=fmt_bounds[0] if fmt_bounds is not None else None,
                     leaf_trim_max_db=fmt_bounds[1] if fmt_bounds is not None else None,
@@ -570,37 +682,21 @@ class StripSilencePreviewController(QObject):
             except Exception:
                 return 0.0
         if self.is_logic_active():
-            dp = self._state.active_daw_processor
-            gain_mode = str(flat.get("logic_gain_mode", GAIN_MODE_CLIP_AND_FADER))
-            insert_trim = bool(flat.get("logic_insert_track_trim", False))
-            apply_trim = bool(flat.get("logic_apply_trim_gain", True))
-            ceiling = float(getattr(dp, "fader_ceiling_db", 6.0)) if dp is not None else 6.0
-            try:
-                lp_staging = resolve_logic_track_staging(
-                    session, trk,
-                    gain_mode=gain_mode,
-                    apply_trim_gain=insert_trim and apply_trim,
-                    fader_ceiling_db=ceiling,
-                )
-                return float(lp_staging.trim_gain_db + lp_staging.clip_gain_db)
-            except Exception:
-                return 0.0
+            return self._resolve_clip_trim_gain_db(
+                session, trk, flat, prefix="logic", default_ceiling=6.0, resolver=resolve_logic_track_staging
+            )
         if self.is_reaper_active():
-            dp = self._state.active_daw_processor
-            gain_mode = str(flat.get("reaper_gain_mode", GAIN_MODE_CLIP_AND_FADER))
-            insert_trim = bool(flat.get("reaper_insert_track_trim", False))
-            apply_trim = bool(flat.get("reaper_apply_trim_gain", True))
-            ceiling = float(getattr(dp, "fader_ceiling_db", 12.0)) if dp is not None else 12.0
-            try:
-                rp_staging = resolve_reaper_track_staging(
-                    session, trk,
-                    gain_mode=gain_mode,
-                    apply_trim_gain=insert_trim and apply_trim,
-                    fader_ceiling_db=ceiling,
-                )
-                return float(rp_staging.trim_gain_db + rp_staging.clip_gain_db)
-            except Exception:
-                return 0.0
+            return self._resolve_clip_trim_gain_db(
+                session, trk, flat, prefix="reaper", default_ceiling=12.0, resolver=resolve_reaper_track_staging
+            )
+        if self.is_studiopro_active():
+            return self._resolve_clip_trim_gain_db(
+                session, trk, flat, prefix="studiopro", default_ceiling=10.0, resolver=resolve_studiopro_track_staging
+            )
+        if self.is_cubase_active():
+            return self._resolve_clip_trim_gain_db(
+                session, trk, flat, prefix="cubase", default_ceiling=6.0, resolver=resolve_cubase_track_staging
+            )
         gain_mode = str(flat.get("protools_gain_mode", GAIN_MODE_CLIP_AND_FADER))
         try:
             pt_staging = resolve_protools_track_staging(session, trk, gain_mode=gain_mode)
@@ -1179,6 +1275,10 @@ class StripSilencePreviewController(QObject):
             section, key_prefix, label = "daw_processors.reaper.", "reaper_strip_", "REAPER"
         elif self.is_logic_active():
             section, key_prefix, label = "daw_processors.logic.", "logic_strip_", "Logic Pro"
+        elif self.is_studiopro_active():
+            section, key_prefix, label = "daw_processors.studiopro.", "studiopro_strip_", "Fender Studio Pro"
+        elif self.is_cubase_active():
+            section, key_prefix, label = "daw_processors.cubase.", "cubase_strip_", "Cubase / Nuendo"
         else:
             section, key_prefix, label = "daw_processors.protools.", "protools_strip_", "Pro Tools"
         ov[f"{section}{key_prefix}threshold_db"] = params.threshold_db
@@ -1600,6 +1700,20 @@ class StripSilencePreviewController(QObject):
             if callable(setter):
                 setter(state)
 
+    @Slot(object)
+    def _on_loop_changed(self, _state: Any) -> None:
+        if self._playing and self._playback is not None:
+            self._active_clip_end = None
+            setter = getattr(self._playback, "set_loop_range", None)
+            if callable(setter):
+                setter(self._page.wf_panel.effective_loop_samples())
+
+    @Slot(int)
+    def _on_loop_region_committed(self, loop_start: int) -> None:
+        self._update_time_label(loop_start)
+        if self._playing:
+            self._on_wf_seek(loop_start)
+
     # ── Playback & 3-way stripped-gap handling ───────────────────────────
 
     def _has_playable_audio(self) -> bool:
@@ -1689,6 +1803,7 @@ class StripSilencePreviewController(QObject):
             channel=channel,
             mono_fold=panel.mono_fold,
             mix_bands=panel.mix_band_state,
+            loop_range=panel.effective_loop_samples(),
         )
         if not self._playback.is_playing:
             self._playing = False
@@ -1704,18 +1819,22 @@ class StripSilencePreviewController(QObject):
     def play_preview(self) -> None:
         if self._playback is None or not self._has_playable_audio():
             return
-        cursor = self._page.wf_panel.waveform._cursor_sample
+        panel = self._page.wf_panel
+        cursor = panel.waveform._cursor_sample
         gap_mode = self._effective_gap_mode()
         regions = self._current_result.regions if self._current_result is not None else ()
-        start, clip_end = resolve_playback_start(cursor, regions, gap_mode)
+        loop_bounds = panel.effective_loop_samples()
+        start, clip_end = resolve_looped_playback_start(cursor, regions, gap_mode, loop_bounds)
+        if start is None:
+            self._shell.show_status("No kept audio inside loop region")
+            return
         if start != cursor:
-            self._page.wf_panel.waveform.set_cursor(start)
+            panel.waveform.set_cursor(start)
             self._update_time_label(start)
         stream = self._resolve_playback_stream(gap_mode)
         if stream is None:
             return
         audio, sr, mode, channel = stream
-        panel = self._page.wf_panel
         self._playing = True
         self._active_clip_end = clip_end
         self._playback.play(
@@ -1726,6 +1845,7 @@ class StripSilencePreviewController(QObject):
             channel=channel,
             mono_fold=panel.mono_fold,
             mix_bands=panel.mix_band_state,
+            loop_range=loop_bounds,
         )
         if self._playback.is_playing:
             self._page.wf_panel.play_btn.setEnabled(False)
@@ -1761,22 +1881,36 @@ class StripSilencePreviewController(QObject):
             return
         assert self._current_result is not None
         regions = self._current_result.regions
+        loop_bounds = self._page.wf_panel.effective_loop_samples()
         if new_mode == GAP_MODE_STOP:
             clip_end = active_clip_end_sample(cur, regions)
             if clip_end is not None:
-                self._active_clip_end = clip_end
+                if loop_bounds is not None and cur < loop_bounds[1] and clip_end > loop_bounds[1]:
+                    self._active_clip_end = None
+                else:
+                    self._active_clip_end = clip_end
                 if self._multi_bundle is not None:
                     self._restart_playback_at(cur)
             else:
                 self._stop_at_sample(cur)
         elif new_mode == GAP_MODE_SKIP:
-            jump = next_kept_playback_sample(cur, regions)
-            if jump == -1:
-                self._stop_at_sample(cur)
-            elif jump is not None:
-                self._restart_playback_at(jump)
-            elif self._multi_bundle is not None:
-                self._restart_playback_at(cur)
+            if loop_bounds is not None and cur < loop_bounds[1]:
+                jump = next_kept_sample_in_loop(cur, regions, loop_bounds)
+                if jump == -1:
+                    self._shell.show_status("No kept audio inside loop region")
+                    self._stop_at_sample(cur)
+                elif jump is not None:
+                    self._restart_playback_at(jump)
+                elif self._multi_bundle is not None:
+                    self._restart_playback_at(cur)
+            else:
+                jump = next_kept_playback_sample(cur, regions)
+                if jump == -1:
+                    self._stop_at_sample(cur)
+                elif jump is not None:
+                    self._restart_playback_at(jump)
+                elif self._multi_bundle is not None:
+                    self._restart_playback_at(cur)
 
     @Slot(int)
     def _on_wf_seek(self, sample: int) -> None:
@@ -1785,19 +1919,32 @@ class StripSilencePreviewController(QObject):
             return
         gap_mode = self._effective_gap_mode()
         regions = self._current_result.regions if self._current_result is not None else ()
+        loop_bounds = self._page.wf_panel.effective_loop_samples()
         if gap_mode == GAP_MODE_STOP and regions:
             clip_end = active_clip_end_sample(sample, regions)
             if clip_end is None:
                 self._stop_at_sample(sample)
                 return
-            self._active_clip_end = clip_end
+            if loop_bounds is not None and sample < loop_bounds[1] and clip_end > loop_bounds[1]:
+                self._active_clip_end = None
+            else:
+                self._active_clip_end = clip_end
         elif gap_mode == GAP_MODE_SKIP and regions:
-            jump = next_kept_playback_sample(sample, regions)
-            if jump == -1:
-                self._stop_at_sample(sample)
-                return
-            if jump is not None:
-                sample = jump
+            if loop_bounds is not None and sample < loop_bounds[1]:
+                jump = next_kept_sample_in_loop(sample, regions, loop_bounds)
+                if jump == -1:
+                    self._shell.show_status("No kept audio inside loop region")
+                    self._stop_at_sample(sample)
+                    return
+                if jump is not None:
+                    sample = jump
+            else:
+                jump = next_kept_playback_sample(sample, regions)
+                if jump == -1:
+                    self._stop_at_sample(sample)
+                    return
+                if jump is not None:
+                    sample = jump
         self._restart_playback_at(sample)
 
     @Slot(int)
@@ -1805,27 +1952,40 @@ class StripSilencePreviewController(QObject):
         if not self._playing or self._shell.current_phase() != _PHASE_SETUP:
             return
         gap_mode = self._effective_gap_mode()
+        loop_bounds = self._page.wf_panel.effective_loop_samples()
         if gap_mode == GAP_MODE_STOP and self._current_result is not None:
             regions = self._current_result.regions
             end_boundary = self._active_clip_end
             if end_boundary is None:
-                end_boundary = active_clip_end_sample(sample, regions)
-                self._active_clip_end = end_boundary
-            if end_boundary is None:
-                self._stop_at_sample(sample)
-                return
-            if sample >= end_boundary:
+                clip_end = active_clip_end_sample(sample, regions)
+                if clip_end is None:
+                    self._stop_at_sample(sample)
+                    return
+                if loop_bounds is None or sample >= loop_bounds[1] or clip_end <= loop_bounds[1]:
+                    end_boundary = clip_end
+                    self._active_clip_end = end_boundary
+            if end_boundary is not None and sample >= end_boundary:
                 self._stop_at_sample(end_boundary)
                 return
         elif gap_mode == GAP_MODE_SKIP and self._current_result is not None:
             regions = self._current_result.regions
-            jump = next_kept_playback_sample(sample, regions)
-            if jump == -1:
-                self._stop_at_sample(regions[-1].end_sample)
-                return
-            if jump is not None:
-                self._restart_playback_at(jump)
-                return
+            if loop_bounds is not None and sample < loop_bounds[1]:
+                jump = next_kept_sample_in_loop(sample, regions, loop_bounds)
+                if jump == -1:
+                    self._shell.show_status("No kept audio inside loop region")
+                    self._stop_at_sample(sample)
+                    return
+                if jump is not None:
+                    self._restart_playback_at(jump)
+                    return
+            else:
+                jump = next_kept_playback_sample(sample, regions)
+                if jump == -1:
+                    self._stop_at_sample(regions[-1].end_sample)
+                    return
+                if jump is not None:
+                    self._restart_playback_at(jump)
+                    return
         self._page.wf_panel.waveform.set_cursor(sample)
         self._update_time_label(sample)
 
@@ -1844,14 +2004,14 @@ class StripSilencePreviewController(QObject):
         if self._multi_bundle is not None:
             sr = self._multi_bundle.samplerate
             total = self._multi_bundle.total_samples
-            self._page.wf_panel.time_label.setText(f"{format_duration(sample, sr)} / {format_duration(total, sr)}")
+            self._page.wf_panel.set_time_readout(sample, total, sr, show_samples=False)
             return
         if self._cached_audio is None:
-            self._page.wf_panel.time_label.setText("00:00 / 00:00")
+            self._page.wf_panel.set_time_readout(0, 0, 0, show_samples=False)
             return
         _, audio, sr = self._cached_audio
         total = int(audio.shape[0])
-        self._page.wf_panel.time_label.setText(f"{format_duration(sample, sr)} / {format_duration(total, sr)}")
+        self._page.wf_panel.set_time_readout(sample, total, sr, show_samples=False)
 
 
 def _format_strip_cell(

@@ -70,6 +70,7 @@ class TrimPluginInfo:
     is_clean_donor: bool = False
     precision_decimals: int = 1
     quantize_db: Callable[[float], float] | None = None
+    pre_slot_a: bool = False
 
 
 @dataclass(frozen=True)
@@ -109,6 +110,7 @@ class MixerTrack:
     volume_db: float | None = 0.0
     pan_left: float | None = None
     pan_right: float | None = None
+    stereo_balance: float | None = None
     is_muted: bool = False
     is_inactive: bool = False
     vca_offset_db: float = 0.0

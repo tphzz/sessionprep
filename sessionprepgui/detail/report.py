@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import logging
+import math
 from dataclasses import dataclass, replace
 from numbers import Integral
 from typing import Any
@@ -30,6 +31,7 @@ from .report_cards import (
     build_card_scope_pill,
     render_finding_cards_html,
 )
+from .report_normalization import build_processor_header_bundle
 from .report_triage import (
     empty_filter_message_html,
     filter_summary_items,
@@ -83,12 +85,6 @@ def _location_text(result):
         return "\u2014", ""
     return (valid[0] if len(valid) == 1 else f"{len(valid)} locations",
             "; ".join(valid))
-
-
-def _signed(value):
-    """Signed one-decimal value using a true minus sign (normalization section)."""
-    text = f"{value:+.1f}"
-    return "&minus;" + text[1:] if text.startswith("-") else text
 
 
 def _link(scheme, key, label, title=""):
@@ -489,20 +485,41 @@ def render_prepared_track_report(
     active_help=None,
     action_size=None,
     font_metrics=None,
+    normalization_expanded: bool | None = None,
 ):
-    """Render cached track data as flat single-view Detector Finding Cards.
+    """Render cached track data with collapsible normalization card and flat Finding Cards.
 
     ``expanded`` is retained as a no-op parameter for API compatibility now
-    that cards surface metrics, paired readings, and actions directly without
-    expand/collapse disclosure.
+    that finding cards surface metrics, paired readings, and actions directly.
+    When ``normalization_expanded`` is ``None``, tracks with active headroom
+    warnings auto-expand while healthy tracks default to the compact collapsed card.
     """
     del expanded
-    if narrow:
-        header = data.get("header_narrow", data.get("header_compact", data["header"]))
-    elif compact:
-        header = data.get("header_compact", data["header"])
+    norm_open = (
+        bool(data.get("normalization_has_warning"))
+        if normalization_expanded is None
+        else bool(normalization_expanded)
+    )
+    if norm_open:
+        if narrow:
+            header = data.get("header_narrow", data.get("header_compact", data["header"]))
+        elif compact:
+            header = data.get("header_compact", data["header"])
+        else:
+            header = data["header"]
     else:
-        header = data["header"]
+        if narrow:
+            header = data.get(
+                "header_collapsed_narrow",
+                data.get("header_narrow", data.get("header_compact", data["header"])),
+            )
+        elif compact:
+            header = data.get(
+                "header_collapsed_compact",
+                data.get("header_compact", data["header"]),
+            )
+        else:
+            header = data.get("header_collapsed", data["header"])
     parts = [header, _render_findings_heading(data, narrow=narrow, action_size=action_size)]
     if failure := data.get("source_failure"):
         parts.append(
@@ -645,11 +662,31 @@ def _fmt_chunk_size(n: int) -> str:
     return f"{n / (1024 * 1024):.1f} MB"
 
 
-def _append_track_metadata_parts(parts: list, track) -> None:
-    fmt = f"{track.samplerate} Hz / {track.bitdepth} / {track.channels}ch"
-    dur = f"{track.duration_sec:.2f}s ({track.total_samples} samples)"
-    parts.append(f'<div style="color:{COLORS["metadata"]}; margin-top:6px;">{fmt}</div>')
-    parts.append(f'<div style="color:{COLORS["metadata"]};">{dur}</div>')
+def _format_track_duration(seconds: float) -> str:
+    val = float(seconds)
+    if not math.isfinite(val):
+        return "00:00.0"
+    tenths = max(0, int(round(val * 10.0)))
+    total_sec, frac = divmod(tenths, 10)
+    hours, rem = divmod(total_sec, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours > 0:
+        return f"{hours:d}:{minutes:02d}:{secs:02d}.{frac:d}"
+    return f"{minutes:02d}:{secs:02d}.{frac:d}"
+
+
+def _append_track_metadata_parts(parts: list, track, *, include_samples: bool = False) -> None:
+    fmt = f"{track.samplerate:,} Hz / {esc(track.bitdepth)} / {track.channels}ch"
+    dur = _format_track_duration(track.duration_sec)
+    sample_suffix = (
+        f" ({track.total_samples:,} samples)"
+        if include_samples and track.total_samples > 0
+        else ""
+    )
+    parts.append(
+        f'<div style="color:{COLORS["metadata"]}; margin-top:4px;">'
+        f"{fmt} &nbsp;&middot;&nbsp; {dur}{sample_suffix}</div>"
+    )
 
     try:
         notable = [(name, size) for name, size in chunk_sizes(track.filepath) if name not in STANDARD_CHUNKS]
@@ -664,49 +701,6 @@ def _append_track_metadata_parts(parts: list, track) -> None:
         meta_parts.append(f"Origin: {esc(origin)}")
     if meta_parts:
         parts.append(f'<div style="color:{COLORS["metadata"]}; margin-top:4px;">{" / ".join(meta_parts)}</div>')
-
-
-def _append_processor_parts(parts: list, track, proc_map: dict, *, verbose: bool) -> None:
-    for proc_id, pr in (track.processor_results or {}).items():
-        proc_inst = proc_map.get(proc_id)
-        if proc_inst:
-            render = proc_inst.render_html
-            extra_kw = {"show_balance_toggle": True} if _accepts(render, "show_balance_toggle") else {}
-            html_fragment = render(pr, track, verbose=verbose, **extra_kw)
-            if not html_fragment:
-                continue
-            compact_fragment = _layout_variant(render, (pr, track), verbose, html_fragment, compact=True, **extra_kw)
-            narrow_fragment = _layout_variant(
-                render, (pr, track), verbose, compact_fragment, compact=True, narrow=True, **extra_kw
-            )
-        else:
-            html_fragment = compact_fragment = narrow_fragment = (
-                f'<div>{esc(pr.classification or "")} &middot; {esc(pr.method)} &middot; {pr.gain_db:+.1f} dB</div>'
-            )
-        heading = proc_map[proc_id].name if proc_id in proc_map else proc_id
-        if proc_id == "bimodal_normalize" and pr.data.get("mode") in ("Peak", "RMS", "Skip"):
-            heading = "Normalization"
-        parts.append(
-            f'<p style="{REPORT_SECTION_HEADING} color:{COLORS["heading"]};">'
-            '<a name="report-processors"></a>'
-            f'{esc(heading)}</p>'
-        )
-        parts.append((html_fragment, compact_fragment, narrow_fragment))
-        if track.group:
-            original = pr.data.get("gain_db_individual", pr.data.get("original_gain_db", pr.gain_db))
-            delta = pr.gain_db - original
-            limiter = ""
-            if pr.data.get("group_limited") and pr.data.get("group_governing_track"):
-                gov_c = str(pr.data.get("group_governing_constraint") or "").lower()
-                gov_suffix = f", {gov_c}" if gov_c else ""
-                limiter = f' &nbsp;&middot;&nbsp; limited by <b>{esc(str(pr.data["group_governing_track"]))}</b>{esc(gov_suffix)}'
-            parts.append(
-                f'<div style="color:{COLORS["metadata"]}; margin-top:8px;">'
-                f'Group: <b>{esc(track.group)}</b>'
-                f' &nbsp;&middot;&nbsp; Group level: <b>{_signed(pr.gain_db)} dB</b>'
-                f' (individual: {_signed(original)} dB,'
-                f' &Delta; {_signed(delta)} dB){limiter}</div>'
-            )
 
 
 def _attach_check_details(row: dict, check, det_id: str, track, config: dict) -> None:
@@ -896,56 +890,53 @@ def _prepare_finding_row(
     return row
 
 
+def _collect_track_finding_rows(track, session, repairs, *, show_clean: bool) -> list[dict]:
+    det_map = {d.id: d for d in (session.detectors if session else [])}
+    severity_order = {"problem": 0, "attention": 1, "information": 2, "info": 2, "clean": 3}
+    pending = bool(track._cache.get("repair_verification_pending"))
+    config = session.config if session else {}
+    triage_map = session.detection_triage if session is not None else None
+    finding_ctx = _FindingRowContext(track, original_report_track(track, session), repairs, config, pending, show_clean)
+    rows: list[dict] = []
+    for row_id, det_id, result, local_check in _track_findings(track, config):
+        row = _prepare_finding_row(_FindingEntry(row_id, det_id, result, local_check), det_map.get(det_id), finding_ctx)
+        if row is not None:
+            row["track_filename"] = track.filename
+            if row["severity"] != "clean":
+                row["triage"] = resolve_effective_triage(
+                    triage_map, track.filename, row["id"], auto_cleared=row.get("outcome") == CheckOutcome.RESOLVED,
+                )
+            rows.append(row)
+    rows.sort(key=lambda r: (r.get("outcome") == CheckOutcome.RESOLVED, severity_order.get(r["severity"], 99), r["title"].lower()))
+    return rows
+
+
 def prepare_track_report(track, session=None, *, show_clean: bool = True,
                          verbose: bool = False) -> dict:
     """Prepare cached per-track report data."""
-    parts: list = []
     rows: list[dict] = []
     repairs = track_repair_options(track, session) if track.status == "OK" else None
-    parts.append(
+    base_parts: list[str] = [
         f'<div style="color:{COLORS["heading"]}; font-size:{REPORT_TITLE_SIZE}; font-weight:600;">'
         f"{esc(track.filename)}</div>"
-    )
+    ]
+    norm_bundle = None
     if track.status != "OK":
-        parts.append(
+        base_parts.append(
             f'<div style="color:{COLORS["problems"]}; margin-top:8px;">Status: {esc(track.status)}</div>'
         )
     else:
-        _append_track_metadata_parts(parts, track)
         proc_map = {p.id: p for p in (session.processors if session else [])}
-        det_map = {d.id: d for d in (session.detectors if session else [])}
-        _append_processor_parts(parts, track, proc_map, verbose=verbose)
-
-        severity_order = {"problem": 0, "attention": 1, "information": 2, "info": 2, "clean": 3}
-        pending = bool(track._cache.get("repair_verification_pending"))
-        config = session.config if session else {}
-        original_track = original_report_track(track, session)
-        finding_ctx = _FindingRowContext(track, original_track, repairs, config, pending, show_clean)
-        for row_id, det_id, result, local_check in _track_findings(track, config):
-            row = _prepare_finding_row(
-                _FindingEntry(row_id, det_id, result, local_check), det_map.get(det_id), finding_ctx
-            )
-            if row is not None:
-                triage_map = session.detection_triage if session is not None else None
-                row["track_filename"] = track.filename
-                if row["severity"] != "clean":
-                    row["triage"] = resolve_effective_triage(
-                        triage_map,
-                        track.filename,
-                        row["id"],
-                        auto_cleared=row.get("outcome") == CheckOutcome.RESOLVED,
-                    )
-                rows.append(row)
-        rows.sort(
-            key=lambda r: (
-                r.get("outcome") == CheckOutcome.RESOLVED,
-                severity_order.get(r["severity"], 99),
-                r["title"].lower(),
-            )
+        norm_bundle = build_processor_header_bundle(
+            track, proc_map, verbose=verbose, layout_variant=_layout_variant, accepts=_accepts,
         )
-    wide = [p if isinstance(p, str) else p[0] for p in parts]
-    compact = [p if isinstance(p, str) else p[1] for p in parts]
-    narrow = [p if isinstance(p, str) else p[2] for p in parts]
+        _append_track_metadata_parts(base_parts, track, include_samples=not norm_bundle.owns_sample_count)
+        rows = _collect_track_finding_rows(track, session, repairs, show_clean=show_clean)
+    base_html = "\n".join(base_parts)
+
+    def _join(card_html: str) -> str:
+        return f"{base_html}\n{card_html}" if card_html else base_html
+
     triage_summary = (
         compute_track_triage_summary(
             track,
@@ -957,9 +948,14 @@ def prepare_track_report(track, session=None, *, show_clean: bool = True,
         else None
     )
     data = {
-        "header": "\n".join(wide),
-        "header_compact": "\n".join(compact),
-        "header_narrow": "\n".join(narrow),
+        "header": _join(norm_bundle.expanded_wide) if norm_bundle else base_html,
+        "header_compact": _join(norm_bundle.expanded_compact) if norm_bundle else base_html,
+        "header_narrow": _join(norm_bundle.expanded_narrow) if norm_bundle else base_html,
+        "header_collapsed": _join(norm_bundle.collapsed_wide) if norm_bundle else base_html,
+        "header_collapsed_compact": _join(norm_bundle.collapsed_compact) if norm_bundle else base_html,
+        "header_collapsed_narrow": _join(norm_bundle.collapsed_narrow) if norm_bundle else base_html,
+        "normalization_has_warning": bool(norm_bundle and norm_bundle.has_warning),
+        "normalization_collapsible": bool(norm_bundle and norm_bundle.collapsible),
         "rows": rows,
         "can_review_repairs": bool(repairs and repairs.available),
         "source_failure": track._cache.get("repair_error"),

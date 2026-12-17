@@ -154,7 +154,7 @@ def test_wide_cards_align_title_and_action_rails_vertically(qapp, monkeypatch) -
         triage_xs = [
             _start_x(
                 browser._anchor_cursor(
-                    href=f"report-triage-set:{encode_triage_set_target(track.filename, det_id, 'fixed')}",
+                    href=f"report-triage-set:{encode_triage_set_target(track.filename, det_id, 'accepted')}",
                     select=True,
                 )
             )

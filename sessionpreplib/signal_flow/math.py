@@ -141,6 +141,20 @@ def normalize_track_buffer(samples: np.ndarray, is_mono: bool) -> np.ndarray | N
     return arr[:, :2].copy()
 
 
+def balance_stereo(stereo: np.ndarray, balance: float | None) -> np.ndarray:
+    """Apply stereo balance pan (-100..+100: 0 dB center unity, linear attenuation of opposite side)."""
+    if balance is None or not math.isfinite(float(balance)):
+        return stereo
+    b = max(-100.0, min(100.0, float(balance)))
+    if abs(b) < 1e-6:
+        return stereo
+    g_l, g_r = pan_gains(b, 0.0, compensated=False)
+    out = np.empty_like(stereo)
+    out[:, 0] = stereo[:, 0] * g_l
+    out[:, 1] = stereo[:, 1] * g_r
+    return out
+
+
 def pan_stereo(
     stereo: np.ndarray,
     pan_left: float | None,
@@ -180,7 +194,10 @@ def adapt_for_target(
         out[:, 0] = buf * g_l
         out[:, 1] = buf * g_r
         return out
-    panned = pan_stereo(buf, src_trk.pan_left, src_trk.pan_right, pan_law_db, compensated=compensated)
+    if src_trk.stereo_balance is not None and math.isfinite(src_trk.stereo_balance) and abs(src_trk.stereo_balance) >= 1e-6:
+        panned = balance_stereo(buf, src_trk.stereo_balance)
+    else:
+        panned = pan_stereo(buf, src_trk.pan_left, src_trk.pan_right, pan_law_db, compensated=compensated)
     if dst_mono:
         return 0.5 * (panned[:, 0] + panned[:, 1])
     return panned

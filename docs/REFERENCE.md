@@ -18,7 +18,7 @@ Detailed reference for every detector, analysis metric, corrective repair, GUI c
 6. [GUI Waveform Controls](#6-gui-waveform-controls)
 7. [GUI Track Table Controls](#7-gui-track-table-controls)
 8. [Pro Tools Utils Window](#8-pro-tools-utils-window)
-9. [DAW Transfer (Pro Tools, Logic Pro, REAPER & DAWproject)](#9-daw-transfer-pro-tools-logic-pro-reaper--dawproject)
+9. [DAW Transfer (Pro Tools, Cubase / Nuendo, Logic Pro, REAPER, Fender Studio Pro & DAWproject)](#9-daw-transfer-pro-tools-cubase--nuendo-logic-pro-reaper-fender-studio-pro--dawproject)
 10. [Preferences, Sessions, Workspace Folders & Logging](#10-preferences-sessions-workspace-folders--logging)
 
 ---
@@ -428,7 +428,11 @@ SessionPrep supports three session-level gain staging modes via the Phase 1 tool
 
 | Action | Effect |
 |---|---|
-| `Click` | Set playback cursor position |
+| `Click` | Set playback cursor position (without clearing an active or bypassed loop region) |
+| `Drag` (`>= 4 px`) | Define a DAW Cycle/Locator loop region (`>= 50 ms`), enable `Loop`, and snap/seek the playhead to `loop_start` |
+| `Drag left / right edge` | Resize the loop start or end locator (`±5 px` hit zone, horizontal resize cursor) |
+| `Drag top locator bar` | Slide the loop region across time while preserving its exact duration (`10 px` top grip bar) |
+| `Double-click overlay` | Quick-loop any highlighted 1D/2D detector finding with `±250 ms` context padding, enable `Loop`, and snap playhead to `loop_start` |
 | `Hover` | Crosshair guide with dBFS readout (waveform) or frequency readout (spectrogram) |
 | `Wheel` (unmodified) | Scroll vertically through channel lanes when multi-channel overflow is active |
 | `Ctrl + wheel` | Horizontal zoom (centered on pointer) |
@@ -442,8 +446,10 @@ SessionPrep supports three session-level gain staging modes via the Phase 1 tool
 |---|---|
 | `R` | Zoom in (centered on mouse guide, or cursor if not hovering) |
 | `T` | Zoom out (centered on mouse guide, or cursor if not hovering) |
+| `L` | Toggle loop playback on/off (preserves dimmed locator bounds when off; if no region exists yet, loops the visible zoomed viewport or full track; suppressed in text/numeric/combo inputs) |
+| `Esc` | Clear the current loop region when the waveform plot has keyboard focus |
 
-> Click the waveform first to give it keyboard focus before using `R` / `T` zoom shortcuts.
+> Click the waveform first to give it keyboard focus before using `R`, `T`, or `Esc` shortcuts. `Space` and `L` work across the waveform panel and focused detached waveform window without stealing input from text or numeric fields.
 
 ### 6.3 Preview Header and View Settings
 
@@ -451,9 +457,9 @@ SessionPrep supports three session-level gain staging modes via the Phase 1 tool
 
 `Original` and `Corrected` switch between the routed source and its repaired audio before normalization and output gain (filled segment = active source; `Left`/`Right` switch at the current sample, `Space` activates focus). Every switch applies a `10 ms` crossfade, and starting, stopping, and seeking use short fades. A common monitor pad keeps device samples within full scale across both sources (Phase 1 direct playback also attenuates over-range samples).
 
-#### Spectrogram scales & precision
+#### Spectrogram scales, streaming & precision
 
-`Full range`, `Low (0–100 Hz)`, and `High (20 kHz–Nyquist)` share a sine-peak dBFS color scale calibrated across both band edges (including pull-up/pull-down sample rates). Near DC and Nyquist, adjacent frames confirm stationary tones spanning less than one window cycle when reliable. Each screen cell preserves its strongest measured event across zoom/resize, and the RMS peak marker and curve share exact sample positions (using available samples on clips shorter than one RMS window).
+`Full range`, `Low (0–100 Hz)`, and `High (20 kHz–Nyquist)` share a sine-peak dBFS color scale calibrated across both band edges (including pull-up/pull-down sample rates). Near DC and Nyquist, adjacent frames confirm stationary tones spanning less than one window cycle when reliable. Each screen cell preserves its strongest measured event across zoom/resize, and the RMS peak marker and curve share exact sample positions (using available samples on clips shorter than one RMS window). Full-range and inspection spectrograms render across channels in parallel with left-to-right progressive streaming and session-scoped cross-track caching so revisiting tracks renders immediately.
 
 #### Collapsible & detached preview
 
@@ -468,7 +474,7 @@ When many channels are active in Waveform mode, each lane keeps a `40 px` minimu
 | `Waveform / Spectrogram ▾` | Switch between Waveform and Spectrogram display modes |
 | `Full range ▾` | Select spectrogram frequency band (`Full range`, `0–100 Hz`, `20 kHz–Nyquist`; Phase 2) |
 | `Display ▾` | Waveform: Anti-Aliased Lines, Line Thickness; Spectrogram: Frequency Scale (**Logarithmic `20 Hz–20 kHz`** default or **Mel**, persisted across phases), FFT Size, Window, Color Theme, dB Floor, dB Ceiling |
-| `Detector Overlays ▾` | Toggle visibility of individual detector overlays (both modes; 2D spectrogram regions display high-contrast cased borders, centered inline loss badges, and detailed hover tooltips) |
+| `Detector Overlays ▾` | Toggle visibility of individual detector overlays (both modes; 2D spectrogram regions display high-contrast cased borders, centered interior pills on wide boxes, severity-prioritized non-overlapping floating loss pills above narrow boxes, and detailed hover tooltips) |
 | `Peak / RMS Max` | Toggle peak (`P`) and max-RMS (`R`) markers (waveform mode, off by default) |
 | `RMS L/R` | Toggle per-channel RMS envelope (yellow, waveform mode) |
 | `RMS AVG` | Toggle combined RMS envelope (orange, waveform mode) |
@@ -481,11 +487,13 @@ When many channels are active in Waveform mode, each lane keeps a `40 px` minimu
 
 | Control | Effect |
 |---|---|
-| `▶ Play` | Start playback from cursor position |
+| `▶ Play` | Start playback from cursor position (when `Loop` is on and cursor is at or past `loop_end`, playback starts cleanly from `loop_start`; when cursor is before `loop_start`, playback pre-rolls linearly into the loop and then wraps) |
 | `■ Stop` | Stop playback and return cursor to start position |
+| `⇄ Loop` | Enable or bypass click-free DAW Cycle/Locator loop playback (`L`). Uses `10 ms` C2 Blackman crossfades upstream of Mix Bands for exact-period zero-drift wrapping and smooth live handle edits. Turning `Loop` off dims and preserves the locator bounds; clicking `Loop` with no region loops the visible zoomed viewport or full track. Loop bounds persist in seconds across track switches within the same session (non-destructively clamping effective end on slightly shorter tracks and auto-clearing on session reset or incompatible short tracks). In Phase 3 Strip Silence, `Skip` wraps to the first kept region inside the loop while `Stop` stops at the active clip boundary without jumping outside the loop |
+| `⇄ MM:SS.d–MM:SS.d (X.Xs) ×` | Loop span readout chip (compacts to `X.Xs ×` at medium widths). Click the span to zoom horizontally to the loop region with `10%` context padding; click `×` to clear the loop |
 | `All channels ▾` | Stereo/multichannel audition or per-channel solo (`Ch 0 (L)`, `Ch 1 (R)`, …) |
 | `◎ Mono` | Orthogonal live click-free mono fold-down (`(L+R)/2` stereo, equal-weight multichannel sum, or unity centering on a soloed channel; disabled on 1-ch tracks) |
-| `Mix Bands` | Expand/collapse the monitoring-only **8-band 48 dB/oct LR8 Mix-Band Solo/Mute strip** (`SUB <60`, `BASS 60–125`, `UPPER BASS 125–250`, `LOW MIDS 250–500`, `MIDS 500–2k`, `UPPER MIDS 2–4k`, `TREBLE 4–8k`, `UPPER TREBLE >8k`; Mute overrides Solo; dims unheard bands with a right-hand spectrogram band gutter; auto-resets to bit-exact neutral bypass on track switch; never alters exported audio) |
+| `Mix Bands` | Toggle monitoring-only **8-band 48 dB/oct LR8 Mix-Band Solo/Mute** (`SUB <60`, `BASS 60–125`, `UPPER BASS 125–250`, `LOW MIDS 250–500`, `MIDS 500–2k`, `UPPER MIDS 2–4k`, `TREBLE 4–8k`, `UPPER TREBLE >8k`; Mute overrides Solo; dims unheard bands; auto-resets to bit-exact neutral bypass on track switch; never alters exported audio). In unzoomed full-range Logarithmic Spectrogram with sufficient height and width, band controls render directly inside an interactive right-hand Mix-Band Gutter (`S`/`M` buttons, Hz hover tooltips, and `Reset bands` below); Waveform, Mel, zoomed, linear inspection, and compact views automatically switch to the horizontal bottom Mix-Band strip with zero duplication |
 | `Space` | Toggle play/stop in both the main window and a focused detached waveform window without stealing `Space` from buttons or text fields (in Phase 1, pressing `Space` while audio finishes loading from peak preview queues playback automatically) |
 
 **Phase 1 multi-track audition:** Selecting multiple tracks sums them live with mono tracks centered via `Preferences › Global › General › Waveform & Reports › Multi-track mono pan law` (`-3 dB (Equal Power)` default, `0 dB (Unity / Reaper)`, or `-6 dB (Linear)`), symmetric surround folding to stereo, and a uniform sample-peak trim targeting `-1.0 dBFS` (up to `+12 dB` boost on quiet sums, gated off below `-60 dBFS`).
@@ -494,7 +502,7 @@ When many channels are active in Waveform mode, each lane keeps a `40 px` minimu
 
 ## 7. GUI Track Table Controls
 
-- **Summary vs. File view:** `Summary` separates file health counts from finding counts and provides `Review file` links that track rows even after table sorting. In `File`, findings appear as flat, single-view **Detector Finding Cards** with aligned severity/status badges, human-readable scope pills (timecodes, counts, or frequency ranges), inline 4+1 triage toggles, aligned actions (`Review repair`, `Visualize`, `Help`), and inline `Original → Corrected` comparison strips on repaired tracks.
+- **Summary vs. File view:** `Summary` separates file health counts from finding counts and provides `Review file` links that track rows even after table sorting. In `File`, track metadata condenses onto a single line (`sample rate / bit depth / channels · MM:SS.d`, with optional `Chunks`/`Origin` metadata below), followed by a compact, default-collapsed **Peak-Capped RMS** disclosure card (`mode · gain · post-peak · post-RMS`, plus compact `Group` delta on grouped tracks) so **Detector findings** sit immediately above the fold. Clicking the card header or `Details` / `Hide` (or pressing `Enter` / `Space` when focused) toggles the full 5-column breakdown, clickable governing-peak timestamp with exact sample count, and Gain Staging mode switch links; the open/closed preference persists across track switches within the session and resets on new sessions. Tracks with active **Red** (`> 0.0 dBFS/dBTP`) or **Amber** (`> -1.0 dBFS/dBTP`) headroom warnings auto-expand automatically without changing your session toggle preference, and keep their colored left stripe and inline warning callout visible even if manually collapsed. `Gain Staging: Off` remains collapsible for Peak jump and mode-switch links, while pure inactive states (`Noise Floor Hold`, `Skip`, `Silent`, `Error`) render as non-collapsible single-line cards with exact sample counts retained on the metadata line. Below the normalization card, findings appear as flat, single-view **Detector Finding Cards** with aligned severity/status badges, human-readable scope pills (timecodes, counts, or frequency ranges), inline 3+1 triage toggles, aligned actions (`Review repair`, `Visualize`, `Help`), and inline `Original → Corrected` comparison strips on repaired tracks.
 - **Visualize:** Offered when a finding has waveform locations; selects only that detector's overlays, expands the preview, and fits the whole file without altering RMS curves, markers, or open Help. Manual choices in `Detector Overlays` still allow combining multiple detectors.
 - **Help panel:** Opens the full explanation in a right-side scrolling pane with a sticky title and `X` close button (`Esc` or `X` restores report width and focus). Changing files/sessions or removing the active finding closes Help automatically. Presentation-only — never alters audio or analysis.
 
@@ -514,18 +522,17 @@ Shows remaining-open color-coded severity counts alongside per-track triage prog
 
 Sorting the `Analysis` column orders unresolved work first: `Error` → Open Problems (untouched, then partial) → Open Attention (untouched, then partial) → Complete with DAW Work → Complete → Info-only → `OK`.
 
-Each finding in **File** and **Summary** includes an inline strip of four single-click status toggle buttons plus a **Note** button (hover any button for its tooltip; click an active status again to toggle back to `Open`; click the **Note** button or `Edit` to open the note popover, `Ctrl+Enter` to save, `Esc` to cancel):
+Each finding in **File** and **Summary** includes an inline strip of three single-click status toggle buttons plus a **Note** button (hover any button for its tooltip; click an active status again to toggle back to `Open`; click the **Note** button or `Edit` to open the note popover, `Ctrl+Enter` to save, `Esc` to cancel):
 
 | Button / Status | Meaning |
 |---|---|
 | *(all muted)* `Open` | Default unreviewed finding |
-| Checkmark · `Fixed` / `Fixed (auto)` | Resolved (`Fixed (auto)` displays a green corner dot when a SessionPrep repair verifies clean, and reverts to `Open` if the repair is later disabled unless manually overridden) |
-| Thumbs-up · `Accepted` | Reviewed and intentionally left as-is |
+| Checkmark · `Accepted` / `Accepted (auto)` | Reviewed and accepted or resolved (`Accepted (auto)` displays a green corner dot when a SessionPrep repair verifies clean, and reverts to `Open` if the repair is later disabled unless manually overridden) |
 | Sliders · `DAW Work` | Needs follow-up inside the DAW (e.g., manual de-clipping, editing, or EQ); collected into the **Summary → DAW Work** punch list with one-click **Copy punch list** |
 | Cross `×` · `False Detection` | Reviewed and dismissed as a false positive |
 | Note icon | Add or edit an optional note (highlighted blue when a note is present) |
 
-Triage statuses and notes are preserved across `Reanalyze`, pruned cleanly on save when findings no longer exist, and persisted in `.spsession` files.
+Triage statuses and notes are preserved across `Reanalyze`, pruned cleanly on save when findings no longer exist, and persisted in `.spsession` files (legacy saved `"fixed"` entries migrate automatically to `"accepted"` on load).
 
 Edit `Gain` directly or via up/down buttons in `0.1 dB` steps (disabled values such as `Skip` remain muted; mouse wheel scrolls the table without changing values).
 
@@ -586,17 +593,17 @@ Available under `Tools → Pro Tools Utils…`, this optional companion window c
 
 ---
 
-## 9. DAW Transfer (Pro Tools, Logic Pro, REAPER & DAWproject)
+## 9. DAW Transfer (Pro Tools, Cubase / Nuendo, Logic Pro, REAPER, Fender Studio Pro & DAWproject)
 
-Phase 3 creates a fresh Pro Tools `.ptx` session, Logic Pro `.logicx` package (from a mix template or built-in Blank Logic Pro Project mode), REAPER `.rpp` project (from a mix template or built-in Blank REAPER Project mode), or self-contained `.dawproject` archive directly offline, leaving templates and original audio files untouched.
+Phase 3 creates a fresh Pro Tools `.ptx` session, Cubase / Nuendo `.cpr` project (from a mix template or built-in Blank Cubase / Nuendo Project mode), Logic Pro `.logicx` package (from a mix template or built-in Blank Logic Pro Project mode), REAPER `.rpp` project (from a mix template or built-in Blank REAPER Project mode), Fender Studio Pro `.song` project (from a mix template or built-in Blank Fender Studio Pro Project mode), or self-contained `.dawproject` archive directly offline, leaving templates and original audio files untouched.
 
 ### 9.1 Common Phase 3 Controls
 
-- **Setup table** (`Track Name`, `✓`, `File`, `Ch`, `Clip Gain` / `Item Gain` / `Slot 1 Trim`, `Fader Gain`, `Group`, `Strip`): Double-click any Track Name to rename it for the DAW without renaming the file on disk. Right-click tracks for `Duplicate for DAW` (creates extra manifest entries sharing one audio file with `-[1]`, `-[2]`, … suffixes).
+- **Setup table** (`Track Name`, `✓`, `File`, `Ch`, `Clip Gain` / `Item Gain` / `Region Gain` / `Pre-Gain` / `Slot 1 Trim`, `Fader Gain`, `Group`, `Strip`): Double-click any Track Name to rename it for the DAW without renaming the file on disk. Right-click tracks for `Duplicate for DAW` (creates extra manifest entries sharing one audio file with `-[1]`, `-[2]`, … suffixes).
 - **Routing & Folders:** Click `Fetch` to read the template's folder tree offline, drag tracks into folders, or click `Auto-Assign` (from group DAW targets) and `Unassign All`.
 - **Unified destination & save behavior:** Every DAW target shares the same `Project directory` rule in both normal mode (`Create`) and Batch Mode (`Enqueue >>`; hovering the button previews the resolved destination):
-  - **Configured `Project directory`:** Writes directly with no file/folder dialog — `<project_dir>/<ProjectName>/<ProjectName>.ptx` (+ `Audio Files/`) for Pro Tools, `<project_dir>/<ProjectName>/<ProjectName>.rpp` (+ `Media/`) for REAPER, and `<project_dir>/<ProjectName>.dawproject` for DAWproject (in normal mode, refuses existing Pro Tools folders and confirms before overwriting existing REAPER/DAWproject outputs; in Batch Mode, never overwrites existing targets).
-  - **Empty `Project directory` (free placement):** Opens a picker starting at `Preferences › Global › Default project directory` (falling back to the current session folder): a parent-folder chooser for folder-based DAWs (Pro Tools & REAPER, automatically creating `<ChosenFolder>/<ProjectName>/`) and a native Save dialog for single-file DAWproject exports. In Batch Mode, this prompt runs once on `Enqueue >>` to lock in the destination so `Run Batch` executes unattended with zero dialogs.
+  - **Configured `Project directory`:** Writes directly with no file/folder dialog — `<project_dir>/<ProjectName>/<ProjectName>.ptx` (+ `Audio Files/`) for Pro Tools, `<project_dir>/<ProjectName>/<ProjectName>.cpr` (+ `Audio/`) for Cubase / Nuendo, `<project_dir>/<ProjectName>/<ProjectName>.logicx` for Logic Pro, `<project_dir>/<ProjectName>/<ProjectName>.rpp` (+ `Media/`) for REAPER, `<project_dir>/<ProjectName>/<ProjectName>.song` (+ `Media/`) for Fender Studio Pro, and `<project_dir>/<ProjectName>.dawproject` for DAWproject (in normal mode, refuses existing Pro Tools folders and confirms before overwriting existing Cubase / Nuendo, Logic Pro, REAPER, Fender Studio Pro, or DAWproject outputs; in Batch Mode, never overwrites existing targets).
+  - **Empty `Project directory` (free placement):** Opens a picker starting at `Preferences › Global › Default project directory` (falling back to the current session folder): a parent-folder chooser for folder-based DAWs (Pro Tools, Cubase / Nuendo, Logic Pro, REAPER & Fender Studio Pro, automatically creating `<ChosenFolder>/<ProjectName>/`) and a native Save dialog for single-file DAWproject exports. In Batch Mode, this prompt runs once on `Enqueue >>` to lock in the destination so `Run Batch` executes unattended with zero dialogs.
 - **Automatic repaired-WAV routing:** Phase 3 automatically transfers unity-gain repaired WAVs from `sp_02_prepared/` for tracks with active Phase 2 corrective repairs (marking them with `[R]` and a repair tooltip in the Setup table, `(repaired WAV)` in `Routing & Folders`, and `Repaired WAVs: X/Y auto-routed` in the summary bar, and failing loudly if repairs are stale or un-Prepared) while transferring untouched tracks directly from their original WAVs — always applying Peak-Capped RMS gain staging non-destructively (or `0.0 dB` when Phase 1 `Gain Staging` is `Off`). Strip Silence preview automatically reads the repaired WAV when ready.
 - **Batch Processing Mode** (`File → Batch Processing Mode`): Queue multiple prepared sessions in the Batch Queue dock (with `.spbatch` save/load) and run all transfers sequentially.
 
@@ -640,14 +647,14 @@ On Windows/macOS with a local Pro Tools AAX plugin cache, missing third-party pl
 | `protools_group_type` | `Mix/Edit` | `Mix/Edit`, `Mix`, `Edit` | Group type created for populated folders |
 | `protools_link_template_vcas` | `true` | bool | Links each folder group to its matching template VCA master |
 
-### 9.3 Signal-Flow Bus Gain Staging & Phase 3 Inspector (Pro Tools, REAPER & DAWproject)
+### 9.3 Signal-Flow Bus Gain Staging & Phase 3 Inspector (Pro Tools, Cubase / Nuendo, Logic Pro, REAPER, Fender Studio Pro & DAWproject)
 
 #### Offline summing
 
 | Parameter | Default | Range | Description |
 |---|---|---|---|
-| `protools_stage_bus_faders` / `reaper_stage_bus_faders` / `dawproject_stage_bus_faders` | `true` | bool | Enable offline multi-stage bus staging |
-| `protools_pan_law_db` / `dawproject_pan_law_db` (`reaper_pan_law_db`) | `-3.0 dB` (`0.0 dB` REAPER) | `-6.0` to `0.0` | Mono-to-stereo pan law used during offline summing (offline `.ptx`/`.ptxt`, REAPER `.rpp` incl. gain-compensated `PANLAW > 1.0` & per-track overrides, and Logic Pro `.logicx` honor the template's declared pan law automatically) |
+| `protools_stage_bus_faders` / `cubase_stage_bus_faders` / `logic_stage_bus_faders` / `reaper_stage_bus_faders` / `studiopro_stage_bus_faders` / `dawproject_stage_bus_faders` | `true` | bool | Enable offline multi-stage bus staging |
+| `protools_pan_law_db` / `logic_pan_law_db` / `dawproject_pan_law_db` (`reaper_pan_law_db`) | `-3.0 dB` (`0.0 dB` REAPER) | `-6.0` to `0.0` | Mono-to-stereo pan law used during offline summing (offline `.ptx`/`.ptxt`, Cubase / Nuendo `.cpr` declared Pan Law `-6 / -3 / 0 dB`, REAPER `.rpp` incl. gain-compensated `PANLAW > 1.0` & per-track overrides, Logic Pro `.logicx`, and Fender Studio Pro `.song`'s fixed `-3.0 dB` law are honored automatically) |
 
 Reconstructs the template's audio routing DAG, sums time-aligned, gain-adjusted audio in topological order (**mono and stereo** tracks/busses; `>2ch` tracks use channels 1–2 only), and computes summed Peak dBFS, active RMS dBFS, and the governing Peak-Capped RMS constraint (`Governs`: `Peak` or `RMS` on staged busses; `—` on unstaged summing folders and `Master`).
 
@@ -669,9 +676,9 @@ Bus levels and trims are **initial linear estimates** computed assuming unity pa
 
 Phase 3's **Signal Flow** tab provides a **Table** and an auto-routed **Graph** view with path-equation tracing, a balance-verification banner (path spread, global leaf-fader convergence shifts, pre-fader send caveats, unsimulated active insert counts), and manual per-bus fader overrides (`Reset Overrides` or per-row reset). The annotated graph is also exported under `daw_signal_flow` in JSON reports.
 
-### 9.4 Non-Destructive Strip Silence (Pro Tools, REAPER & DAWproject)
+### 9.4 Non-Destructive Strip Silence (Pro Tools, Cubase / Nuendo, Logic Pro, REAPER, Fender Studio Pro & DAWproject)
 
-Shared across Pro Tools (`protools_strip_*`), REAPER (`reaper_strip_*`), and DAWproject (`dawproject_strip_*`):
+Shared across Pro Tools (`protools_strip_*`), Cubase / Nuendo (`cubase_strip_*`), Logic Pro (`logic_strip_*`), REAPER (`reaper_strip_*`), Fender Studio Pro (`studiopro_strip_*`), and DAWproject (`dawproject_strip_*`):
 
 | Parameter | Default | Range / Choices | Role |
 |---|---|---|---|
@@ -686,7 +693,7 @@ Shared across Pro Tools (`protools_strip_*`), REAPER (`reaper_strip_*`), and DAW
 
 - **Group opt-in:** Under `group_opt_in`, only groups checked in `Preferences › Global › Groups › Strip Silence` (built-in `Kick`, `Snare`, `Toms`, `VOX`, `BGs`, `FX`; newly added groups default on) are stripped while sustained/ambient groups stay whole.
 - **Phase 3 live preview & overrides:** The setup table `Strip` column displays status (`Auto (On) · N`, `Auto (Off)`, `Force On · N`, `Force Off`, `Custom (...) · N`, or `⚠ All below thr`) with per-track overrides (`Follow Group`, `Force On`, `Force Off`, `Custom Parameters`). Entering Phase 3 expands the Waveform preview once per session when any track has Strip Silence active, providing live parameter sliders, real-time overlays, a 3-way `Stripped gaps` transport toggle (`Play`, `Stop`, or `Skip`, default `Skip`), `Apply to <Group> Group` (skipping `Force Off` tracks), session-local `Save as Session Default`, and an amber all-silent recovery banner (`Lower Threshold (-6 dB)` / `Force Off`).
-- **Non-destructive output:** Pro Tools exports emit the full whole-file parent clip alongside channel-linked child subclips with uniform Clip Gain and micro-fades; REAPER exports emit non-destructive `<ITEM>` subclips with `POSITION`, `LENGTH`, `SOFFS`, uniform Item Gain (`VOLPAN`), and `FADEIN`/`FADEOUT` referencing a single staged WAV in `Media/`; DAWproject exports emit cross-DAW 2-level nested `<Clips><Clip>` subclips referencing one embedded WAV per track. Clip edges can always be dragged back out in the DAW.
+- **Non-destructive output:** Pro Tools exports emit the full whole-file parent clip alongside channel-linked child subclips with uniform Clip Gain and micro-fades; Cubase / Nuendo exports emit non-destructive audio event subclips with uniform Event Volume Clip Gain and linear Fade In / Fade Out referencing a single deduplicated WAV in `Audio/`; Logic Pro exports emit non-destructive subclip regions with Region Gain and boundary fades; REAPER exports emit non-destructive `<ITEM>` subclips with `POSITION`, `LENGTH`, `SOFFS`, uniform Item Gain (`VOLPAN`), and `FADEIN`/`FADEOUT` referencing a single staged WAV in `Media/`; Fender Studio Pro exports emit non-destructive `AudioEvent` subclips with `volumeCurve` Clip Gain and Fade In / Fade Out referencing a single deduplicated `<AudioClip>` in `Media/`; DAWproject exports emit cross-DAW 2-level nested `<Clips><Clip>` subclips referencing one embedded WAV per track. Clip edges can always be dragged back out in the DAW.
 
 ### 9.5 DAWproject Mix Templates
 
@@ -774,6 +781,71 @@ Logic Pro host limits: Native Region Gain `-30` to `+30 dB` (integer 1 dB steps)
 - **Placeholder reuse & unused stack cleanup:** In populated template Summing Stacks, clean empty placeholder audio tracks (zero regions, automation, inserts, and sends) are automatically reused for Track #1; additional tracks are appended as stack members (`member=True`). Unused template Track Stacks and their placeholders are hidden and powered off when `logic_hide_unused_stacks` is enabled.
 - **Non-destructive Strip Silence (`logic_strip_*`):** Slices quiet gaps into non-destructive Logic Pro audio regions with draggable handles, boundary Fade In / Fade Out (`ms`), and uniform Region Gain.
 - **Offline audit:** Validates `.logicx` bundle structure, Logic Pro format compatibility (`12.3.1+` / `13.0+`), binary `ProjectData` integrity, active alternative, declared project Pan Law, and mixed/locked sample-rate resampling notices — surfacing `● Template ready`, `● Blank project ready`, non-blocking `▲ Template audit (N)`, or blocking `▲ Template not ready`.
+
+### 9.8 Fender Studio Pro Offline `.song` Projects (Mix Templates & Blank Project Mode)
+
+Configured via `studiopro_templates` (name, `.song` template path, and `fader_ceiling_db`, default `+10.0 dB`) plus the built-in zero-donor **Blank Fender Studio Pro Project** target (`studiopro_enable_blank_project`, default `true`), which synthesizes a complete Fender Studio Pro 8 `.song` archive from scratch with Bus Folders auto-created from active SessionPrep groups. Saves to `<project_dir>/<ProjectName>/<ProjectName>.song` with staged WAVs in `<ProjectName>/Media/`.
+
+#### Gain modes & built-in pre-insert trim (`studiopro_gain_mode`, `studiopro_trim_plugin`)
+
+Fender Studio Pro host limits: Native Clip Gain (`AudioEvent` `volumeCurve`) `-96.0` to `+24.0 dB` (continuous float), Track/Bus Fader `-144.0` to per-template `fader_ceiling_db` (up to `+10.0 dB`), built-in Channel Input Trim (`InputFX`) and stock PreSonus `Mixtool` `-24.0` to `+24.0 dB`, fixed `-3.0 dB` stereo pan law.
+
+| Mode | Track Pre-Insert Gain | Track Fader | Notes |
+|---|---|---|---|
+| `clip_gain_and_fader` *(default)* | Native Clip Gain (`volumeCurve`, float) | Exact inverse (`-g`) | Zero plugins on audio tracks; exact mix balance preservation |
+| `clip_gain_unity` | Native Clip Gain (`volumeCurve`, float) | `0.0 dB` (unity) | Calibrates track inserts with unity track faders |
+| `trim_and_fader` / `trim_unity` | Channel Input Trim (`InputFX`) or Slot 1 `Mixtool` (`+g`) | Inverse (`-g`) / `0.0 dB` | Enable `studiopro_insert_track_trim` for Pre-Insert Trim track workflows |
+| `fader_only` / `none` | `0.0 dB` / untouched | Baked-WAV offset / untouched | Disables pre-insert gain staging |
+
+| Parameter | Default | Choices | Description |
+|---|---|---|---|
+| `studiopro_enable_blank_project` | `true` | bool | Expose built-in zero-donor `Blank Fender Studio Pro Project` target with auto-created Bus Folders from SessionPrep groups |
+| `studiopro_insert_track_trim` | `false` | bool | Apply Pre-Insert Trim (`InputFX` or Slot 1 `Mixtool`) on newly created audio tracks (unchecked by default for native Clip Gain) |
+| `studiopro_trim_plugin` | `input_fx` | `input_fx`, `mixtool` | Built-in pre-insert trim mechanism for staged buses (and optional audio tracks): native Console Channel Input Trim (`InputFX/@gain`, zero insert slots consumed and never blocked by Slot 1 plugins) or stock PreSonus `Mixtool` in Slot 1 (`FX01`) |
+| `studiopro_apply_trim_gain` | `true` | bool | Write calibrated Signal Flow trim gain into bus (and optional track) pre-insert trim |
+| `studiopro_stage_bus_faders` | `true` | bool | Compute and apply Signal Flow gain staging across Bus Folders, Group buses, and VCA chains in the main summing tree (fixed `-3.0 dB` pan law, up to `+10.0 dB` fader ceiling; FX sends are excluded from linear main summing) |
+| `studiopro_auto_route_folders` | `true` | bool | Route added audio tracks to their assigned Bus Folder (or nearest enclosing Bus Folder for nested plain subfolders) |
+| `studiopro_remove_empty_folders` | `true` | bool | Prune unassigned template Folder Tracks, their unused linked Bus Channels, and orphaned VCA masters on export |
+| `studiopro_apply_track_colors` | `true` | bool | Write SessionPrep group RGB colors (converted to Studio Pro `AABBGGRR`) onto created tracks and Blank Project Bus Folders |
+
+#### Media staging, Strip Silence, view reset & template audit
+
+- **Automatic sample-rate / bit-depth matching, `Media/` staging & polyphase SRC:** In Blank Project Mode or on clean Mix Templates containing zero pre-existing audio events, SessionPrep automatically sets the song's sample rate (`44.1 / 48 / 88.2 / 96 / 176.4 / 192 kHz`) and bit depth (`16 / 24 / 32 / 64`) to match incoming stems so standard PCM/float WAVs copy bit-identically into `<ProjectName>/Media/` with zero resampling. Mixed-rate outliers and populated templates preserve the template sample rate and polyphase-resample mismatched tracks via SessionPrep's shared Kaiser resampler. Audio tracks are written with `No Input`, unstretched `tempoFollow="0"`, `timeFormat="0"` clip lengths, and final `documentPath` anchoring.
+- **Non-destructive Strip Silence (`studiopro_strip_*`):** Slices quiet stretches into non-destructive `AudioEvent` subclips sharing one deduplicated `<AudioClip>` in `Song/mediapool.xml`, complete with `volumeCurve` clip gain and boundary Fade In / Fade Out (`ms`).
+- **Clean Arrange view & atomic commit:** Resets `Workspace/perspective.xml`, `Song/editor.xml`, and `Devices/transportdevice.xml` so exported songs open in Arrange view at Track #1 / Bar 1 with Console closed. Stages everything into a sibling temp directory, verifies ZIP archive integrity, and publishes atomically (preserving existing projects in Batch Mode).
+- **Offline audit:** Validates `.song` ZIP integrity, `Main` output channel, assignable folders/buses, sample-rate mismatches, `>2 ch` tracks, and Slot 1 insert conflicts when `Mixtool` mode is selected — surfacing `● Template ready`, `● Blank project ready`, non-blocking `▲ Template audit (N)`, or blocking `▲ Template not ready`.
+
+### 9.9 Cubase / Nuendo Offline `.cpr` Projects (Mix Templates & Blank Project Mode)
+
+Configured via `cubase_templates` (name, Cubase / Nuendo 12+ `.cpr` template path, and `fader_ceiling_db`, default `+6.0 dB`, range `0.0` to `+12.0 dB`) plus the built-in zero-donor **Blank Cubase / Nuendo Project** target (`cubase_enable_blank_project`, default `true`), which synthesizes a complete 64-bit `.cpr` project from scratch with linked Folder + Group Channel pairs auto-created from active SessionPrep groups. Saves to `<project_dir>/<ProjectName>/<ProjectName>.cpr` with staged WAVs in `<ProjectName>/Audio/`.
+
+#### Gain modes & built-in Channel Strip Pre-Gain (`cubase_gain_mode`)
+
+Cubase / Nuendo host limits: Native Event Volume Clip Gain `-96.0` to `+24.0 dB` (continuous float), Track/Bus Fader `-144.0` to per-template `fader_ceiling_db` (up to `+12.0 dB`, `+6.0 dB` default), built-in Channel Strip Pre-Gain `-48.0` to `+48.0 dB` (pre-Slot 1, zero insert slots consumed), and automatic project Pan Law (`-6.0` / `-3.0` Equal Power / `0.0 dB`).
+
+| Mode | Track Pre-Insert Gain | Track Fader | Notes |
+|---|---|---|---|
+| `clip_gain_and_fader` *(default)* | Native Event Volume Clip Gain (`+g`, float) | Exact inverse (`-g`) | Zero plugins on audio tracks; exact mix balance preservation |
+| `clip_gain_unity` | Native Event Volume Clip Gain (`+g`, float) | `0.0 dB` (unity) | Calibrates track inserts with unity track faders |
+| `trim_and_fader` / `trim_unity` | Built-in Channel Strip Pre-Gain (`+g`, pre-Slot 1) | Inverse (`-g`) / `0.0 dB` | Uses native Pre-Gain (`±48.0 dB`) without occupying Insert Slot 1 |
+| `fader_only` / `none` | `0.0 dB` / untouched | Baked-WAV offset / untouched | Disables pre-insert gain staging |
+
+| Parameter | Default | Choices | Description |
+|---|---|---|---|
+| `cubase_enable_blank_project` | `true` | bool | Expose built-in zero-donor `Blank Cubase / Nuendo Project` target with auto-created linked Folder + Group Channel pairs from SessionPrep groups |
+| `cubase_insert_track_trim` | `false` | bool | Enable built-in Channel Strip Pre-Gain (`±48.0 dB`, pre-Slot 1) on newly created audio tracks (carries track gain in Pre-Gain gain modes; Event Volume Clip Gain carries track gain in Clip Gain modes) |
+| `cubase_apply_trim_gain` | `true` | bool | Write calibrated Signal Flow gain into Channel Strip Pre-Gain on active Group Channels (and audio tracks when enabled); uncheck to leave Pre-Gain at `0.0 dB` |
+| `cubase_stage_bus_faders` | `true` | bool | Compute and apply Signal Flow gain staging across active Group Channels and VCA / MixConsole Link Group chains using the project's declared Pan Law and Channel Strip Pre-Gain + inverse bus faders (FX sends and parallel Direct Routing destinations are excluded from linear main summing) |
+| `cubase_auto_route_folders` | `true` | bool | Automatically route added audio tracks to their assigned folder's linked Group Channel (or nearest enclosing linked Group Channel for nested plain subfolders) |
+| `cubase_apply_track_colors` | `true` | bool | Map SessionPrep group RGB colors to the nearest `UColorSet` palette slot in Mix Template mode, or write exact RGB `UColorSet` entries in Blank Project mode |
+
+#### Media staging, routing, Strip Silence, view reset & template audit
+
+- **Automatic sample-rate / bit-depth matching, `Audio/` staging & polyphase SRC:** In Blank Project Mode or on clean integer WAVE Mix Templates containing zero pre-existing audio events, SessionPrep automatically sets the project sample rate (`44.1 / 48 / 88.2 / 96 / 176.4 / 192 / 352.8 / 384 kHz`) and integer bit depth (`16 / 24 / 32`) to match incoming stems so standard WAVs copy bit-identically into `<ProjectName>/Audio/` with zero resampling. Existing `32-bit float` / `64-bit float` templates are preserved untouched. Mixed-rate outliers and templates containing existing audio preserve the template sample rate, copy existing template `Audio/` files, and polyphase-resample mismatched tracks via SessionPrep's shared Kaiser resampler (keeping floating-point sources in 32-bit `FLOAT` so `> 0 dBFS` overs never clip).
+- **Linked Folder + Group routing & Signal Flow:** Resolves Cubase linked Folder + Group Channel pairs (including differently named linked groups, sole direct-child Group Channels, and nested plain subfolders inheriting their enclosing linked Group Channel), standalone Group Channels, and flat templates (`Top Level (No Folder)`). Signal Flow honors VCA / MixConsole Link Group chains, primary-output Direct Routing fallbacks, and the project's declared Pan Law; because Channel Strip Pre-Gain sits ahead of Insert Slot 1, existing Slot 1 VST3 plugins on buses never block bus staging. Unassigned template folders, Group Channels, and VCAs are preserved untouched.
+- **Non-destructive Strip Silence (`cubase_strip_*`):** Splits quiet gaps into non-destructive audio event subclips sharing one deduplicated WAV pool clip in `Audio/`, with uniform Event Volume Clip Gain and editable linear Fade In / Fade Out (`ms`).
+- **Clean Project Window view & atomic commit:** Resets Project Window scroll and zoom to Track #1 / Bar 1 (best-effort on templates containing `WindowLayouts`) with tracks deselected, validates container framing and full session parseability, and publishes `<ProjectName>/` atomically with rollback safety and Batch Mode non-overwrite protection.
+- **Offline audit:** Rejects legacy pre-Cubase 12 32-bit RIFF `.cpr` files, corrupt containers, and templates without an output bus; surfaces non-blocking warnings for sample-rate mismatches, `>2 ch` tracks/buses, active Direct Routing Summing Mode, folder naming issues (`/` or duplicate paths), and flat templates without folders/groups.
 
 ---
 

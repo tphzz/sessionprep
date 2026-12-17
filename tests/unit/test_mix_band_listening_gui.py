@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import numpy as np
 import pytest
 
 pytest.importorskip("PySide6")
+from PySide6.QtCore import Qt
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from sessionpreplib.mix_bands import NEUTRAL_MIX_BANDS, MixBandState
@@ -13,6 +16,7 @@ from sessionprepgui.detail.browser import ReportBrowser
 from sessionprepgui.detail.repair_preview import RepairPreview
 from sessionprepgui.settings import _merge_structured, build_defaults
 from sessionprepgui.state import WorkspaceState
+from sessionprepgui.waveform.detach import DetachedWaveformWindow
 from sessionprepgui.waveform.mix_band_strip import MixBandStrip
 from sessionprepgui.waveform.panel import WaveformPanel
 
@@ -23,6 +27,9 @@ def qapp() -> QApplication:
 
 
 def test_mix_band_strip_responsive_breakpoints_and_solo_mute_signals(qapp: QApplication) -> None:
+    from PySide6.QtCore import QSize
+    from PySide6.QtGui import QResizeEvent
+
     strip = MixBandStrip()
     try:
         emitted: list[MixBandState] = []
@@ -30,7 +37,9 @@ def test_mix_band_strip_responsive_breakpoints_and_solo_mute_signals(qapp: QAppl
         strip.show()
 
         for width, expected_mode in ((1280, "wide"), (960, "short"), (680, "compact"), (420, "two_row")):
+            strip.setFixedWidth(width)
             strip.resize(width, 90)
+            QApplication.sendEvent(strip, QResizeEvent(QSize(width, 90), strip.size()))
             qapp.processEvents()
             assert strip.layout_mode == expected_mode
             assert strip.reset_btn.isVisible()
@@ -55,7 +64,7 @@ def test_mix_band_strip_responsive_breakpoints_and_solo_mute_signals(qapp: QAppl
 def test_waveform_panel_orthogonal_mono_mix_bands_and_log_scale_controls(qapp: QApplication) -> None:
     panel = WaveformPanel(analysis_mode=True)
     try:
-        panel.resize(1100, 320)
+        panel.resize(1100, 360)
         panel.show()
         qapp.processEvents()
 
@@ -102,20 +111,45 @@ def test_waveform_panel_orthogonal_mono_mix_bands_and_log_scale_controls(qapp: Q
         assert panel.play_route == ("channel_as_is", 0)
         assert panel.play_mode == ("channel_mono", 0)
 
-        # Mix Bands toggle expands strip and shows active status pill / collapsed compact badge
+        # In unzoomed Log Spectrogram (>= 480x200 plot) with loaded spectrogram: Mix Bands activates 124 px right gutter
+        panel.waveform._spec_renderer.set_spec_data(
+            np.full((128, 16), -40.0, dtype=np.float32), freq_scale="log"
+        )
+        panel.waveform._sync_gutter_eligibility()
         assert not panel.mix_band_strip.isVisible()
         panel.mix_bands_toggle.click()
         qapp.processEvents()
-        assert panel.mix_band_strip.isVisible()
+        assert panel.waveform.is_interactive_gutter_active() is True
+        assert not panel.mix_band_strip.isVisible()
+        assert panel.gutter_reset_btn.isVisible()
+        assert not panel.gutter_reset_btn.isEnabled()
 
-        panel.mix_band_strip.cells[0].solo_btn.click()
-        panel.mix_band_strip.cells[1].solo_btn.click()
+        # Interactive right gutter signals toggle Solo cleanly and enable Reset bands
+        panel.waveform.mix_band_solo_toggled.emit(0)
+        panel.waveform.mix_band_solo_toggled.emit(1)
         qapp.processEvents()
         assert panel.mix_band_status_pill.isVisible()
         assert "Solo: SUB, BASS \u00b7 Mono" in panel.mix_band_status_pill.text()
+        assert panel.gutter_reset_btn.isEnabled()
+
+        # Mel scale, linear low band, and Waveform mode cleanly fall back to bottom MixBandStrip (zero duplication)
+        panel.set_spec_freq_scale("mel")
+        qapp.processEvents()
+        assert panel.waveform.is_interactive_gutter_active() is False
+        assert panel.mix_band_strip.isVisible()
+        assert not panel.gutter_reset_btn.isVisible()
+
+        panel.set_spec_freq_scale("log")
+        qapp.processEvents()
+        assert panel.waveform.is_interactive_gutter_active() is True
+        assert not panel.mix_band_strip.isVisible()
+
+        panel.wf_action.trigger()
+        qapp.processEvents()
+        assert panel.mix_band_strip.isVisible()
         assert panel.mix_band_strip.sizeHint().height() <= 44
 
-        # Collapsing strip keeps compact badge visible on Mix Bands toggle button
+        # Collapsing keeps compact badge visible on Mix Bands toggle button
         panel.mix_bands_toggle.click()
         qapp.processEvents()
         assert not panel.mix_band_strip.isVisible()
@@ -186,3 +220,79 @@ def test_mix_bands_auto_reset_on_track_switch_and_freq_scale_settings_default(qa
         qapp.processEvents()
         panel.close()
         browser.close()
+
+
+def test_clicking_mono_and_mix_band_buttons_keeps_spacebar_controlling_playback(qapp: QApplication) -> None:
+    """Mouse-clicking Mono / Mix Bands / strip controls never steals focus or Spacebar playback."""
+    win = DetachedWaveformWindow("SessionPrep — Waveform Preview")
+    panel = WaveformPanel(analysis_mode=True)
+    win.set_panel(panel)
+    panel.mono_toggle.setEnabled(True)
+    panel.play_btn.setEnabled(True)
+    panel.stop_btn.setEnabled(True)
+    play_hits: list[int] = []
+    win.play_toggle_requested.connect(lambda: play_hits.append(1))
+    try:
+        win.resize(1000, 320)
+        win.show()
+        win.activateWindow()
+        for _ in range(4):
+            qapp.processEvents()
+
+        for btn in (
+            panel.mono_toggle,
+            panel.mix_bands_toggle,
+            panel.play_btn,
+            panel.stop_btn,
+            panel.gutter_reset_btn,
+            panel.mix_band_strip.cells[0].solo_btn,
+            panel.mix_band_strip.cells[0].mute_btn,
+            panel.mix_band_strip.reset_btn,
+        ):
+            assert btn.focusPolicy() == Qt.FocusPolicy.TabFocus
+
+        panel.waveform.setFocus()
+        qapp.processEvents()
+
+        # Clicking Mono toggles Mono without taking focus; Spacebar still toggles playback
+        QTest.mouseClick(panel.mono_toggle, Qt.MouseButton.LeftButton)
+        qapp.processEvents()
+        assert panel.mono_toggle.isChecked() is True
+        assert not panel.mono_toggle.hasFocus()
+
+        QTest.keyClick(win.windowHandle(), Qt.Key.Key_Space)
+        qapp.processEvents()
+        assert play_hits == [1]
+        assert panel.mono_toggle.isChecked() is True
+
+        # Clicking Mix Bands and band Solo button likewise leaves Spacebar on playback
+        QTest.mouseClick(panel.mix_bands_toggle, Qt.MouseButton.LeftButton)
+        qapp.processEvents()
+        assert panel.mix_band_strip.isVisible()
+        assert not panel.mix_bands_toggle.hasFocus()
+
+        QTest.mouseClick(panel.mix_band_strip.cells[0].solo_btn, Qt.MouseButton.LeftButton)
+        qapp.processEvents()
+        assert panel.mix_band_state == MixBandState(solo_mask=1)
+        assert not panel.mix_band_strip.cells[0].solo_btn.hasFocus()
+
+        QTest.keyClick(win.windowHandle(), Qt.Key.Key_Space)
+        qapp.processEvents()
+        assert play_hits == [1, 1]
+        assert panel.mix_band_state == MixBandState(solo_mask=1)
+
+        # Even if a user previously Tabbed onto Mono, a subsequent mouse click releases its focus
+        panel.mono_toggle.setFocus(Qt.FocusReason.TabFocusReason)
+        qapp.processEvents()
+        QTest.mouseClick(panel.mono_toggle, Qt.MouseButton.LeftButton)
+        qapp.processEvents()
+        assert panel.mono_toggle.isChecked() is False
+        assert not panel.mono_toggle.hasFocus()
+
+        QTest.keyClick(win.windowHandle(), Qt.Key.Key_Space)
+        qapp.processEvents()
+        assert play_hits == [1, 1, 1]
+        assert panel.mono_toggle.isChecked() is False
+    finally:
+        win.close_for_teardown()
+        qapp.processEvents()

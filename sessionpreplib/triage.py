@@ -10,7 +10,6 @@ from .models import (
     TRIAGE_ACCEPTED,
     TRIAGE_DAW_WORK,
     TRIAGE_FALSE_DETECTION,
-    TRIAGE_FIXED,
     TRIAGE_OPEN,
     TRIAGE_STATUS_ORDER as TRIAGE_STATUS_ORDER,
     VALID_TRIAGE_STATUSES,
@@ -26,11 +25,12 @@ from .utils import protools_sort_key
 
 TRIAGE_STATUS_LABELS: dict[str, str] = {
     TRIAGE_OPEN: "Open",
-    TRIAGE_FIXED: "Fixed",
     TRIAGE_ACCEPTED: "Accepted",
     TRIAGE_DAW_WORK: "DAW Work",
     TRIAGE_FALSE_DETECTION: "False Detection",
 }
+
+_LEGACY_TRIAGE_FIXED = "fixed"
 
 TRIAGE_FILTER_ALL = "all"
 TRIAGE_FILTER_OPEN = "open"
@@ -55,10 +55,10 @@ TRIAGE_COMMENT_MAX_LENGTH = 2000
 
 @dataclass(frozen=True, slots=True)
 class EffectiveTriage:
-    """Resolved triage state combining persisted user edits and auto-fixed repairs."""
+    """Resolved triage state combining persisted user edits and auto-accepted repairs."""
 
     status: str
-    is_auto_fixed: bool
+    is_auto_accepted: bool
     comment: str
 
     @property
@@ -67,8 +67,8 @@ class EffectiveTriage:
 
     @property
     def display_label(self) -> str:
-        if self.status == TRIAGE_FIXED and self.is_auto_fixed:
-            return "Fixed (auto)"
+        if self.status == TRIAGE_ACCEPTED and self.is_auto_accepted:
+            return "Accepted (auto)"
         return TRIAGE_STATUS_LABELS.get(self.status, "Open")
 
 
@@ -96,7 +96,6 @@ class TrackTriageSummary:
     open_information: int
     total_information: int
     daw_work_count: int
-    fixed_count: int
     accepted_count: int
     false_detection_count: int
     findings: tuple[TrackTriageFinding, ...] = ()
@@ -117,7 +116,6 @@ class SessionTriageSummary:
     total_trackable: int
     handled_trackable: int
     open_count: int
-    fixed_count: int
     accepted_count: int
     daw_work_count: int
     false_detection_count: int
@@ -179,12 +177,12 @@ def resolve_effective_triage(
     entry = triage_map.get((track_filename, finding_id)) if triage_map else None
     if entry is None:
         if auto_cleared:
-            return EffectiveTriage(TRIAGE_FIXED, True, "")
+            return EffectiveTriage(TRIAGE_ACCEPTED, True, "")
         return EffectiveTriage(TRIAGE_OPEN, False, "")
     if entry.status != TRIAGE_OPEN:
         return EffectiveTriage(entry.status, False, entry.comment)
     if auto_cleared and not entry.override_auto:
-        return EffectiveTriage(TRIAGE_FIXED, True, entry.comment)
+        return EffectiveTriage(TRIAGE_ACCEPTED, True, entry.comment)
     return EffectiveTriage(TRIAGE_OPEN, False, entry.comment)
 
 
@@ -208,7 +206,7 @@ def set_detection_triage(
     else:
         if status not in VALID_TRIAGE_STATUSES:
             raise ValueError(f"Invalid triage status: {status!r}")
-        if auto_cleared and status == TRIAGE_FIXED and preserve_auto:
+        if auto_cleared and status == TRIAGE_ACCEPTED and preserve_auto:
             new_status = TRIAGE_OPEN
             new_override = False
         elif auto_cleared and status == TRIAGE_OPEN:
@@ -359,7 +357,6 @@ def compute_track_triage_summary(
     open_i = 0
     total_i = 0
     daw_c = 0
-    fixed_c = 0
     acc_c = 0
     false_c = 0
 
@@ -380,8 +377,6 @@ def compute_track_triage_summary(
             handled_trackable += 1
             if st == TRIAGE_DAW_WORK:
                 daw_c += 1
-            elif st == TRIAGE_FIXED:
-                fixed_c += 1
             elif st == TRIAGE_ACCEPTED:
                 acc_c += 1
             elif st == TRIAGE_FALSE_DETECTION:
@@ -395,7 +390,6 @@ def compute_track_triage_summary(
         open_information=open_i,
         total_information=total_i,
         daw_work_count=daw_c,
-        fixed_count=fixed_c,
         accepted_count=acc_c,
         false_detection_count=false_c,
         findings=tuple(findings),
@@ -502,7 +496,6 @@ def summarize_triage_items(items: Sequence[SummaryTriageItem]) -> SessionTriageS
     total = 0
     handled = 0
     open_c = 0
-    fixed_c = 0
     acc_c = 0
     daw_c = 0
     false_c = 0
@@ -517,9 +510,7 @@ def summarize_triage_items(items: Sequence[SummaryTriageItem]) -> SessionTriageS
             open_c += 1
         else:
             handled += 1
-            if st == TRIAGE_FIXED:
-                fixed_c += 1
-            elif st == TRIAGE_ACCEPTED:
+            if st == TRIAGE_ACCEPTED:
                 acc_c += 1
             elif st == TRIAGE_DAW_WORK:
                 daw_c += 1
@@ -530,7 +521,6 @@ def summarize_triage_items(items: Sequence[SummaryTriageItem]) -> SessionTriageS
         total_trackable=total,
         handled_trackable=handled,
         open_count=open_c,
-        fixed_count=fixed_c,
         accepted_count=acc_c,
         daw_work_count=daw_c,
         false_detection_count=false_c,
@@ -651,6 +641,8 @@ def deserialize_triage_map(raw: Any) -> dict[TriageKey, DetectionTriageEntry]:
         if not isinstance(finding, str) or not finding:
             raise ValueError("Invalid detection_triage 'finding': expected non-empty string.")
         status = item.get("status", TRIAGE_OPEN)
+        if status == _LEGACY_TRIAGE_FIXED:
+            status = TRIAGE_ACCEPTED
         if not isinstance(status, str) or status not in VALID_TRIAGE_STATUSES:
             raise ValueError(f"Invalid detection_triage 'status': {status!r}.")
         comment_raw = item.get("comment", "")

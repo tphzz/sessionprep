@@ -78,7 +78,7 @@ class GroupsTabWidget(QWidget):
         gh.setSectionResizeMode(3, QHeaderView.ResizeMode.Interactive)
         gh.resizeSection(3, 140)
         gh.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
-        gh.resizeSection(4, 90)
+        gh.resizeSection(4, 108)
         gh.setSectionResizeMode(5, QHeaderView.ResizeMode.Interactive)
         gh.resizeSection(5, 200)
         return table

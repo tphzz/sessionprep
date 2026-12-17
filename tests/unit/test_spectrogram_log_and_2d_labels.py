@@ -90,56 +90,102 @@ def test_log_scale_zoom_and_overlay_hit_test_parity(qapp: QApplication) -> None:
     assert (bot_log - top_log) > (bot_mel - top_mel) * 2
 
 
-def test_inline_2d_overlay_pill_respects_size_threshold(qapp: QApplication) -> None:
-    def _render_box(sample_end: int, f_lo: float, f_hi: float, badge: str | None) -> QImage:
+def test_inline_and_floating_2d_overlay_pills_collision_and_top_edge_flip(qapp: QApplication) -> None:
+    def _render_issues(issues: list[IssueLocation]) -> QImage:
         img = QImage(300, 200, QImage.Format.Format_RGBA8888)
         img.fill(QColor(250, 220, 140, 255))  # bright magma backdrop
-        issue = IssueLocation(
-            1000, sample_end, None, Severity.ATTENTION, "stereo_compat", "Phase",
-            f_lo, f_hi, badge_text=badge, intensity=0.9,
-        )
         p = QPainter(img)
         draw_issue_overlays(
-            p, 0, 300, 200.0, 0, 10000, 10000, [issue], {"stereo_compat"},
+            p, 0, 300, 200.0, 0, 10000, 10000, issues, {"stereo_compat"},
             "spectrogram", 2, float(hz_to_log(20.0)), float(hz_to_log(20000.0)),
             False, freq_scale=FREQ_SCALE_LOG,
         )
         p.end()
         return img
 
-    # Large box (w ~ 90 px, h ~ 40 px): pill adds dark backdrop pixels at box center
-    with_pill = _render_box(4000, 60.0, 250.0, "\u221226 dB")
-    without_pill = _render_box(4000, 60.0, 250.0, None)
-    assert with_pill != without_pill
+    # Large box (w ~ 90 px, h ~ 40 px): interior pill renders inside box center
+    large_with = _render_issues([
+        IssueLocation(1000, 4000, None, Severity.ATTENTION, "stereo_compat", "Phase", 60.0, 250.0, badge_text="\u221226 dB", intensity=0.9)
+    ])
+    large_without = _render_issues([
+        IssueLocation(1000, 4000, None, Severity.ATTENTION, "stereo_compat", "Phase", 60.0, 250.0, badge_text=None, intensity=0.9)
+    ])
+    assert large_with != large_without
 
-    # Tiny box (w ~ 18 px < 46 px): pill is omitted so rendered pixels match badge=None
-    tiny_with = _render_box(1600, 60.0, 125.0, "\u221226 dB")
-    tiny_without = _render_box(1600, 60.0, 125.0, None)
-    assert tiny_with == tiny_without
+    # Narrow box (w ~ 18 px < 44 px): renders floating pill ABOVE box (not inside)
+    narrow_with = _render_issues([
+        IssueLocation(3000, 3600, None, Severity.ATTENTION, "stereo_compat", "Phase", 60.0, 125.0, badge_text="\u221231 dB", intensity=1.0)
+    ])
+    narrow_without = _render_issues([
+        IssueLocation(3000, 3600, None, Severity.ATTENTION, "stereo_compat", "Phase", 60.0, 125.0, badge_text=None, intensity=1.0)
+    ])
+    assert narrow_with != narrow_without
+    top_y, _bot_y = issue_y_bounds(
+        IssueLocation(3000, 3600, None, Severity.ATTENTION, "stereo_compat", "Phase", 60.0, 125.0),
+        200.0, "spectrogram", 2, float(hz_to_log(20.0)), float(hz_to_log(20000.0)), False, freq_scale=FREQ_SCALE_LOG,
+    )
+    # Pixels ~10 px above narrow box top include dark pill background pixels (not bright magma backdrop)
+    above_dark = [
+        narrow_with.pixelColor(px, py).lightness()
+        for px in range(92, 108)
+        for py in range(max(2, top_y - 14), max(3, top_y - 4))
+    ]
+    assert min(above_dark) < 60
+
+    # Top-edge narrow box (16-20 kHz, top_y near 0): floating pill flips BELOW box bottom
+    top_issue = IssueLocation(
+        4000, 4500, None, Severity.ATTENTION, "stereo_compat", "High", 16000.0, 20000.0, badge_text="\u221218 dB", intensity=0.8
+    )
+    top_with = _render_issues([top_issue])
+    top_without = _render_issues([
+        IssueLocation(4000, 4500, None, Severity.ATTENTION, "stereo_compat", "High", 16000.0, 20000.0, badge_text=None, intensity=0.8)
+    ])
+    assert top_with != top_without
+    _, top_box_bot = issue_y_bounds(
+        top_issue, 200.0, "spectrogram", 2, float(hz_to_log(20.0)), float(hz_to_log(20000.0)), False, freq_scale=FREQ_SCALE_LOG,
+    )
+    below_dark = [
+        top_with.pixelColor(px, py).lightness()
+        for px in range(118, 136)
+        for py in range(min(190, top_box_bot + 3), min(199, top_box_bot + 16))
+    ]
+    assert min(below_dark) < 60
 
 
 def test_mix_band_veil_and_gutter_render_in_full_and_linear_low_modes(qapp: QApplication) -> None:
+    from sessionprepgui.waveform.spectrogram import MIX_BAND_GUTTER_WIDTH
+
     rend = SpectrogramRenderer()
     rend.reset(48000)
     spec = np.full((256, 64), -40.0, dtype=np.float32)
     rend.set_spec_data(spec, freq_scale=FREQ_SCALE_LOG)
-    ctx = SpecRenderCtx(x0=40, draw_w=400, draw_h=200, view_start=0, view_end=48000, total_samples=48000, samplerate=48000)
+    ctx_off = SpecRenderCtx(x0=40, draw_w=400, draw_h=220, view_start=0, view_end=48000, total_samples=48000, samplerate=48000, gutter_width=0)
+    ctx_on = SpecRenderCtx(x0=40, draw_w=400, draw_h=220, view_start=0, view_end=48000, total_samples=48000, samplerate=48000, gutter_width=MIX_BAND_GUTTER_WIDTH)
 
-    img_neutral = QImage(480, 220, QImage.Format.Format_RGBA8888)
+    img_neutral = QImage(580, 240, QImage.Format.Format_RGBA8888)
     img_neutral.fill(QColor(20, 20, 20, 255))
     p = QPainter(img_neutral)
-    rend.paint(p, ctx)
-    rend.paint_mix_band_overlays(p, ctx, MixBandState(), show_gutter=False)
+    rend.paint(p, ctx_off)
+    rend.paint_mix_band_overlays(p, ctx_off, MixBandState(), show_gutter=False)
     p.end()
 
-    img_active = QImage(480, 220, QImage.Format.Format_RGBA8888)
+    img_active = QImage(580, 240, QImage.Format.Format_RGBA8888)
     img_active.fill(QColor(20, 20, 20, 255))
     p = QPainter(img_active)
-    rend.paint(p, ctx)
-    rend.paint_mix_band_overlays(p, ctx, MixBandState(solo_mask=0b00000011), show_gutter=True)
+    rend.paint(p, ctx_on)
+    rend.paint_mix_band_overlays(p, ctx_on, MixBandState(solo_mask=0b00000011, mute_mask=0b00000001), show_gutter=True)
     p.end()
     assert img_active != img_neutral
     assert rend._gutter_active is True
+
+    # Hit-test every interactive gutter row's Solo & Mute button rects
+    rows = rend.gutter_rows(ctx_on.x0 + ctx_on.draw_w, ctx_on.gutter_width, ctx_on.draw_h)
+    assert len(rows) == 8
+    for row in rows:
+        sc = row.solo_rect.center()
+        mc = row.mute_rect.center()
+        assert rend.hit_test_gutter(sc.x(), sc.y(), ctx_on) == (row.band_index, "solo")
+        assert rend.hit_test_gutter(mc.x(), mc.y(), ctx_on) == (row.band_index, "mute")
 
     # Linear 0-100 Hz mode hides right gutter but still dims unheard >60 Hz BASS region when Solo SUB
     rend.set_inspection({
@@ -149,16 +195,17 @@ def test_mix_band_veil_and_gutter_render_in_full_and_linear_low_modes(qapp: QApp
         "spec_times": np.linspace(0.0, 1.0, 32),
         "spec_db": np.full((101, 32), -20.0, dtype=np.float32),
     })
-    img_low = QImage(480, 220, QImage.Format.Format_RGBA8888)
+    assert rend.is_interactive_gutter_eligible(600, 240, 48000, show_gutter=True) is False
+    img_low = QImage(480, 240, QImage.Format.Format_RGBA8888)
     img_low.fill(QColor(20, 20, 20, 255))
     p = QPainter(img_low)
-    rend.paint(p, ctx)
-    rend.paint_mix_band_overlays(p, ctx, MixBandState(solo_mask=1 << 0), show_gutter=True)
+    rend.paint(p, ctx_off)
+    rend.paint_mix_band_overlays(p, ctx_off, MixBandState(solo_mask=1 << 0), show_gutter=True)
     p.end()
     assert rend._gutter_active is False
     # Top pixel (90 Hz, unheard BASS) is darker than bottom pixel (30 Hz, audible SUB)
     top_luma = img_low.pixelColor(200, 20).lightness()
-    bot_luma = img_low.pixelColor(200, 160).lightness()
+    bot_luma = img_low.pixelColor(200, 180).lightness()
     assert top_luma < bot_luma
     assert QRect(0, 0, 1, 1).isValid()
 
@@ -171,6 +218,7 @@ def test_waveform_widget_reserves_dedicated_width_for_mix_band_gutter(qapp: QApp
     try:
         w.resize(1000, 300)
         w.set_display_mode("spectrogram")
+        w._spec_renderer.set_spec_data(np.full((128, 16), -40.0, dtype=np.float32), freq_scale=FREQ_SCALE_LOG)
         w.set_mix_band_overlay(MixBandState(), gutter_visible=False)
         x0_off, draw_w_off = w._draw_area()
         w.set_mix_band_overlay(MixBandState(), gutter_visible=True)

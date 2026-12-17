@@ -675,6 +675,8 @@ class SessionPrepWindow(QMainWindow):
         wf.spec_freq_scale_changed.connect(self._detail_ctrl.on_spec_freq_scale_changed)
         wf.mono_fold_changed.connect(self._detail_ctrl.on_mono_fold_changed)
         wf.mix_bands_changed.connect(self._detail_ctrl.on_mix_bands_changed)
+        wf.loop_changed.connect(self._detail_ctrl.on_loop_changed)
+        wf.loop_region_committed.connect(self._detail_ctrl.on_loop_region_committed)
         all_panels = (
             self._topology_ctrl.page.wf_panel,
             self._phase2_page.wf_panel,
@@ -955,6 +957,10 @@ class SessionPrepWindow(QMainWindow):
                 section = "daw_processors.dawproject"
             elif daw_key in ("logic", "logic pro"):
                 section = "daw_processors.logic"
+            elif daw_key in ("studiopro", "studio pro", "fender studio pro"):
+                section = "daw_processors.studiopro"
+            elif daw_key in ("cubase", "nuendo", "cubase / nuendo"):
+                section = "daw_processors.cubase"
             else:
                 section = "daw_processors.protools"
             self._on_preferences(initial_preset_section=section)

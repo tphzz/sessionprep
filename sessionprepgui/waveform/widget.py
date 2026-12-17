@@ -12,9 +12,18 @@ from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import QToolTip, QWidget
 
-from sessionpreplib.mix_bands import NEUTRAL_MIX_BANDS, MixBandState
+from sessionpreplib.mix_bands import MIX_BANDS, NEUTRAL_MIX_BANDS, MixBandState
+from sessionpreplib.monitor import min_loop_samples, monitor_fade
 from ..theme import COLORS
 from .compute import WaveformLoadWorker, _mel_to_hz  # noqa: F401 (re-export)
+from .loop_overlay import (
+    DRAG_THRESHOLD_PX,
+    OVERLAY_QUICK_LOOP_PAD_SEC,
+    LoopCanvasCtx,
+    hit_test_loop_region,
+    paint_loop_region,
+)
+from .loop_state import NEUTRAL_LOOP_STATE, WaveformLoopState
 from .overlay import draw_issue_overlays, draw_time_scale, issue_y_bounds
 from .renderer import WAVEFORM_AMPLITUDE_FILL, WaveformRenderCtx, WaveformRenderer
 from .spectrogram import SpecRenderCtx, SpectrogramRenderer
@@ -39,6 +48,13 @@ class WaveformWidget(QWidget):
     position_clicked = Signal(int)  # sample index
     vertical_scroll_changed = Signal(int, int, int)  # (value_px, page_step_px, max_scroll_px)
     spec_range_changed = Signal()
+    mix_band_solo_toggled = Signal(int)
+    mix_band_mute_toggled = Signal(int)
+    gutter_eligibility_changed = Signal(bool)
+    spec_progress_changed = Signal(object)  # float | None
+    loop_state_changed = Signal(object)  # WaveformLoopState
+    loop_toggle_requested = Signal()
+    loop_region_committed = Signal(int)  # loop_start sample after create / overlay quick-loop
 
     _MARGIN_LEFT = 38
     _MARGIN_RIGHT = 38
@@ -83,9 +99,22 @@ class WaveformWidget(QWidget):
         self._wf_line_width: int = 1
         self._mix_band_state: MixBandState = NEUTRAL_MIX_BANDS
         self._mix_band_gutter_visible: bool = False
+        self._hovered_gutter_hit: tuple[int, str] | None = None
+        self._last_gutter_eligible: bool = False
         # Mouse crosshair
         self._mouse_x: int = -1
         self._mouse_y: int = -1
+        # DAW Cycle/Locator loop region state & drag tracking
+        self._loop_state: WaveformLoopState = NEUTRAL_LOOP_STATE
+        self._loop_hovered_part: str | None = None
+        self._loop_drag_mode: str | None = None
+        self._loop_drag_origin_x: float = 0.0
+        self._loop_drag_origin_y: float = 0.0
+        self._loop_drag_anchor_sample: int = 0
+        self._loop_drag_fixed_sample: int = 0
+        self._loop_drag_init_bounds: tuple[int, int] | None = None
+        self._loop_drag_prev_state: WaveformLoopState = NEUTRAL_LOOP_STATE
+        self._loop_drag_samples: tuple[int, int] | None = None
         # Offscreen rendering cache
         self._bg_pixmap = None
         # Fast resize debounce
@@ -153,7 +182,10 @@ class WaveformWidget(QWidget):
             peak_dirty=bool(self._channels),
         )
         self._spec_renderer.reset(samplerate)
+        self.spec_progress_changed.emit(None)
         self._sync_vertical_scroll()
+        self._sync_gutter_eligibility()
+        self._reproject_loop_for_track()
         self._invalidate_bg()
         self.spec_range_changed.emit()
 
@@ -203,6 +235,7 @@ class WaveformWidget(QWidget):
         """Show or hide a 'Loading waveform…' placeholder."""
         self._loading = loading
         if loading and not preserve_view:
+            self._cancel_loop_drag(restore=False)
             self._channels = []
             self._num_channels = 0
             self._total_samples = 0
@@ -215,6 +248,7 @@ class WaveformWidget(QWidget):
 
     def set_unavailable(self):
         """Remove stale samples and peaks, retaining the viewport for a retry."""
+        self._cancel_loop_drag(restore=False)
         self._loading = False
         self._channels = []
         self._num_channels = self._total_samples = 0
@@ -225,7 +259,9 @@ class WaveformWidget(QWidget):
         self._governing_peak_db = None
         self._wf_renderer.reset()
         self._spec_renderer.set_spec_data(None)
+        self.spec_progress_changed.emit(None)
         self._sync_vertical_scroll()
+        self._sync_gutter_eligibility()
         self._invalidate_bg()
 
     def set_preview_mode(self, channels_count: int, total_samples: int,
@@ -266,11 +302,15 @@ class WaveformWidget(QWidget):
             rms_max_amplitude=0.0,
         )
         self._spec_renderer.reset(samplerate)
+        self.spec_progress_changed.emit(None)
         if not self.set_peak_data(peak_data):
             self.set_loading(True)
+            self._sync_gutter_eligibility()
             return False
         self._loading = False
         self._sync_vertical_scroll()
+        self._sync_gutter_eligibility()
+        self._reproject_loop_for_track()
         self._invalidate_bg()
         self.spec_range_changed.emit()
         log.debug("[Trace] WaveformWidget.set_preview_mode finished in %.2f ms", (time.perf_counter() - t0) * 1000)
@@ -318,10 +358,68 @@ class WaveformWidget(QWidget):
                 result.get("spec_db"), freq_scale=result.get("spec_freq_scale")
             )
         self._loading = False
+        self.spec_progress_changed.emit(None)
         self._sync_vertical_scroll()
+        self._sync_gutter_eligibility()
+        if not preserve_view or (
+            self._loop_state.has_region
+            and self._loop_state.to_sample_range(self._total_samples, self._samplerate) is None
+        ):
+            self._reproject_loop_for_track()
         self._invalidate_bg()
         self.spec_range_changed.emit()
         log.debug("[Trace] WaveformWidget.set_precomputed finished in %.2f ms", (time.perf_counter() - t0) * 1000)
+
+    def set_cached_spectrogram(self, cached: dict[str, Any], *, preserve_view: bool = False) -> None:
+        """Hydrate a cached cross-track spectrogram immediately while raw audio loads."""
+        sr = int(cached.get("samplerate") or self._samplerate or 44100)
+        total = int(cached.get("total_samples") or self._total_samples or 0)
+        if total > 0:
+            self._samplerate = sr
+            self._total_samples = total
+            if not preserve_view:
+                self._cursor_sample = 0
+                self._cursor_y_value = None
+                self._view_start = 0
+                self._view_end = total
+        self._spec_renderer.set_inspection(cached, preserve_view)
+        self.spec_progress_changed.emit(None)
+        self._sync_gutter_eligibility()
+        if not preserve_view:
+            self._reproject_loop_for_track()
+        self._invalidate_bg()
+        self.spec_range_changed.emit()
+
+    def set_streaming_spectrogram(
+        self,
+        partial_db: np.ndarray,
+        meta: dict[str, Any],
+        fraction: float,
+        *,
+        preserve_view: bool = False,
+    ) -> None:
+        """Apply a monotonic left-to-right progressive spectrogram frame during compute."""
+        sr = int(meta.get("samplerate") or self._samplerate or 44100)
+        total = int(meta.get("total_samples") or self._total_samples or 0)
+        if total > 0:
+            self._samplerate = sr
+            self._total_samples = total
+            if not preserve_view:
+                self._cursor_sample = 0
+                self._cursor_y_value = None
+                self._view_start = 0
+                self._view_end = total
+        self._spec_renderer.set_streaming_data(partial_db, meta, fraction, preserve_view=preserve_view)
+        self._sync_gutter_eligibility()
+        if not preserve_view:
+            self._reproject_loop_for_track()
+        self._invalidate_bg()
+
+    def spectrogram_plot_horizontal_margins(self) -> tuple[int, int]:
+        """Return (left_margin_px, right_margin_px) aligning chrome to the active spectrogram plot."""
+        w = max(1, self.width())
+        x0, draw_w = self._draw_area()
+        return max(0, x0), max(0, w - (x0 + draw_w))
 
     def set_issues(self, issues: list):
         """Set the list of IssueLocation objects to overlay on the waveform."""
@@ -352,29 +450,122 @@ class WaveformWidget(QWidget):
         self.update()
 
     def set_cursor(self, sample_index: int):
-        """Update the playback cursor position, auto-paging if needed."""
+        """Update the playback cursor position, auto-paging forward or on loop wrap."""
         self._cursor_sample = max(0, min(sample_index, self._total_samples))
-        if self._cursor_sample >= self._view_end and self._view_end < self._total_samples:
-            view_len = self._view_end - self._view_start
-            self._view_start = self._cursor_sample
-            self._view_end = min(self._cursor_sample + view_len, self._total_samples)
-            self._wf_renderer.invalidate()
-            self._invalidate_bg()
-        else:
-            self.update()
+        view_len = self._view_end - self._view_start
+        if view_len < self._total_samples and self._total_samples > 0:
+            if self._cursor_sample >= self._view_end and self._view_end < self._total_samples:
+                self._view_start = self._cursor_sample
+                self._view_end = min(self._cursor_sample + view_len, self._total_samples)
+                self._wf_renderer.invalidate()
+                self._invalidate_bg()
+                return
+            if self._cursor_sample < self._view_start:
+                self._view_start = self._cursor_sample
+                self._view_end = min(self._cursor_sample + view_len, self._total_samples)
+                self._wf_renderer.invalidate()
+                self._invalidate_bg()
+                return
+        self.update()
+
+    # ── Loop region state API ──────────────────────────────────────────────
+
+    @property
+    def loop_state(self) -> WaveformLoopState:
+        return self._loop_state
+
+    def set_loop_state(self, state: WaveformLoopState, *, emit: bool = False) -> None:
+        """Apply an updated ``WaveformLoopState`` over the cached plot without rebuilding pixmaps."""
+        self._cancel_loop_drag(restore=False)
+        if state == self._loop_state:
+            return
+        self._loop_state = state
+        self.update()
+        if emit:
+            self.loop_state_changed.emit(self._loop_state)
+
+    def clear_loop(self, *, emit: bool = True) -> None:
+        """Clear any active or bypassed loop region."""
+        self.set_loop_state(NEUTRAL_LOOP_STATE, emit=emit)
+
+    def zoom_to_loop(self) -> None:
+        """Fit horizontal zoom around the current loop region with 10% context margin."""
+        bounds = self._loop_state.to_sample_range(self._total_samples, self._samplerate)
+        if bounds is None or self._total_samples <= 0:
+            return
+        ls, le = bounds
+        span = max(100, le - ls)
+        pad = max(0, int(round(span * 0.10)))
+        self._view_start = max(0, ls - pad)
+        self._view_end = min(self._total_samples, le + pad)
+        if self._view_end - self._view_start < 100:
+            self._view_end = min(self._total_samples, self._view_start + 100)
+        self._wf_renderer.invalidate()
+        self._invalidate_bg()
+
+    def _reproject_loop_for_track(self) -> None:
+        self._cancel_loop_drag(restore=False)
+        if not self._loop_state.has_region or self._total_samples <= 0 or self._samplerate <= 0:
+            return
+        updated = self._loop_state.reproject_for_track(self._total_samples, self._samplerate)
+        if updated != self._loop_state:
+            self._loop_state = updated
+            self.loop_state_changed.emit(self._loop_state)
+
+    def _min_loop_samples_here(self) -> int:
+        if self._samplerate <= 0:
+            return 64
+        return max(min_loop_samples(self._samplerate), 2 * len(monitor_fade(self._samplerate)))
+
+    def _make_loop_ctx(self, x0: int, draw_w: int, draw_h: int) -> LoopCanvasCtx:
+        return LoopCanvasCtx(
+            x0=x0,
+            draw_w=draw_w,
+            draw_h=draw_h,
+            view_start=self._view_start,
+            view_end=self._view_end,
+            total_samples=self._total_samples,
+            samplerate=self._samplerate,
+            display_mode=self._display_mode,
+            loop_state=self._loop_state,
+            hovered_part=self._loop_hovered_part,
+            active_drag_mode=self._loop_drag_mode,
+            drag_samples=self._loop_drag_samples,
+        )
 
     # ── Coordinate helpers ─────────────────────────────────────────────────
 
-    def _mix_band_gutter_width(self, raw_w: int) -> int:
+    def is_interactive_gutter_active(self) -> bool:
+        """True when the 124 px flush-right interactive Mix-Band Gutter is currently active."""
+        if self._display_mode != "spectrogram":
+            return False
+        plot_h = max(0, self.height() - self._MARGIN_BOTTOM)
+        return self._spec_renderer.is_interactive_gutter_eligible(
+            self.width(), plot_h, self._samplerate, show_gutter=self._mix_band_gutter_visible
+        )
+
+    def _sync_gutter_eligibility(self) -> None:
+        eligible = self.is_interactive_gutter_active()
+        if eligible != self._last_gutter_eligible:
+            self._last_gutter_eligible = eligible
+            if not eligible and self._hovered_gutter_hit is not None:
+                self._hovered_gutter_hit = None
+                self.unsetCursor()
+            self.gutter_eligibility_changed.emit(eligible)
+
+    def _mix_band_gutter_width(self, _raw_w: int = 0) -> int:
         if self._display_mode != "spectrogram":
             return 0
-        return self._spec_renderer.gutter_width(raw_w, show_gutter=self._mix_band_gutter_visible)
+        plot_h = max(0, self.height() - self._MARGIN_BOTTOM)
+        return self._spec_renderer.gutter_width(
+            self.width(), plot_h, self._samplerate, show_gutter=self._mix_band_gutter_visible
+        )
 
     def _draw_area(self) -> tuple[int, int]:
         """Return (x0, draw_w) for the waveform/spectrogram plot area (excluding flush-right gutter)."""
         margin = self._spec_renderer.axis_margin() if self._display_mode == "spectrogram" else 0
         left = max(margin, self._MARGIN_LEFT)
-        gutter_w = self._mix_band_gutter_width(max(1, self.width() - left))
+        gutter_w = self._mix_band_gutter_width()
         if gutter_w > 0:
             return left, max(1, self.width() - left - gutter_w)
         right = max(margin, self._MARGIN_RIGHT)
@@ -468,15 +659,16 @@ class WaveformWidget(QWidget):
         )
 
     def _make_spec_ctx(self, x0: int, draw_w: int, draw_h: int) -> SpecRenderCtx:
-        margin = self._spec_renderer.axis_margin() if self._display_mode == "spectrogram" else 0
-        left = max(margin, self._MARGIN_LEFT)
-        gutter_w = self._mix_band_gutter_width(max(1, self.width() - left))
+        gutter_w = self._mix_band_gutter_width()
         return SpecRenderCtx(
             x0=x0, draw_w=draw_w, draw_h=draw_h,
             view_start=self._view_start, view_end=self._view_end,
             total_samples=self._total_samples, samplerate=self._samplerate,
             gutter_width=gutter_w,
         )
+
+    def _can_paint_spec_preview(self) -> bool:
+        return self._display_mode == "spectrogram" and self._spec_renderer.has_data and self._total_samples > 0
 
     # ── paintEvent ─────────────────────────────────────────────────────────
 
@@ -497,13 +689,14 @@ class WaveformWidget(QWidget):
         bg_painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         bg_painter.fillRect(0, 0, w, h, QColor(COLORS["bg"]))
 
-        if self._loading:
+        can_spec = self._can_paint_spec_preview()
+        if self._loading and not can_spec:
             bg_painter.setPen(QPen(QColor(COLORS["dim"])))
             bg_painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "Loading waveform\u2026")
             bg_painter.end()
             return
 
-        if not self._channels or self._total_samples == 0:
+        if (not self._channels or self._total_samples == 0) and not can_spec:
             bg_painter.setPen(QPen(QColor(COLORS["dim"])))
             bg_painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "No waveform")
             bg_painter.end()
@@ -522,10 +715,23 @@ class WaveformWidget(QWidget):
                 spec_ctx,
                 self._mix_band_state,
                 show_gutter=self._mix_band_gutter_visible,
+                hovered_hit=self._hovered_gutter_hit,
             )
         else:
             self._wf_renderer.paint(bg_painter, self._make_wf_ctx(x0, draw_w, draw_h))
 
+        stream_frac = (
+            self._spec_renderer.streaming_fraction
+            if self._display_mode == "spectrogram"
+            else None
+        )
+        overlay_clipped = False
+        if stream_frac is not None and 0.0 <= stream_frac < 1.0 and self._total_samples > 0:
+            done_sample = int(round(stream_frac * self._total_samples))
+            sweep_w = max(0, min(draw_w, self._sample_to_x(done_sample, draw_w)))
+            bg_painter.save()
+            bg_painter.setClipRect(x0, 0, sweep_w, draw_h)
+            overlay_clipped = True
         draw_issue_overlays(
             bg_painter, x0, draw_w, draw_h,
             self._view_start, self._view_end, self._total_samples,
@@ -537,6 +743,8 @@ class WaveformWidget(QWidget):
             vscroll_px=self._vscroll_px,
             lane_height=lane_h if self._display_mode == "waveform" else None,
         )
+        if overlay_clipped:
+            bg_painter.restore()
         draw_time_scale(bg_painter, x0, draw_w, draw_h,
                         self._view_start, self._view_end, self._samplerate)
         bg_painter.end()
@@ -547,7 +755,7 @@ class WaveformWidget(QWidget):
         h = max(1, self.height())
         sz = self.size()
 
-        if self._loading or not self._channels or self._total_samples == 0:
+        if (self._loading or not self._channels or self._total_samples == 0) and not self._can_paint_spec_preview():
             painter = QPainter(self)
             painter.fillRect(self.rect(), QColor(COLORS["bg"]))
             painter.setPen(QPen(QColor(COLORS["dim"])))
@@ -574,9 +782,11 @@ class WaveformWidget(QWidget):
         x0, draw_w = self._draw_area()
         draw_h = h - self._MARGIN_BOTTOM
         self._paint_strip_silence_overlay(painter, x0, draw_w, draw_h)
+        paint_loop_region(painter, self._make_loop_ctx(x0, draw_w, max(0, int(draw_h))))
         self._paint_governing_peak(painter, x0, draw_w, draw_h)
         self._paint_playback_cursor(painter, x0, draw_w, draw_h)
-        if self._mouse_y >= 0:
+        dragging_loop = self._loop_drag_mode in ("creating", "resize_start", "resize_end", "move")
+        if self._mouse_y >= 0 and not dragging_loop:
             self._paint_mouse_crosshair(painter, w, x0, draw_w, draw_h)
         painter.end()
 
@@ -896,10 +1106,14 @@ class WaveformWidget(QWidget):
         self, painter: QPainter, w: int, x0: int, draw_w: int, draw_h: float
     ) -> None:
         mx, my = self._mouse_x, self._mouse_y
-        if my >= draw_h:
+        if my >= draw_h or (self._hovered_gutter_hit is not None):
+            return
+        gutter_w = self._mix_band_gutter_width()
+        line_right = (x0 + draw_w) if gutter_w > 0 else w
+        if gutter_w > 0 and mx >= x0 + draw_w:
             return
         painter.setPen(QPen(QColor(200, 200, 200, 60), 1, Qt.PenStyle.DashLine))
-        painter.drawLine(0, my, w, my)
+        painter.drawLine(0, my, line_right, my)
         if mx >= 0:
             painter.drawLine(mx, 0, mx, int(draw_h))
             sample = self._x_to_sample(mx - x0, draw_w)
@@ -929,6 +1143,7 @@ class WaveformWidget(QWidget):
             self._is_resizing = True
             self._stale_pixmap = self._bg_pixmap
         self._sync_vertical_scroll()
+        self._sync_gutter_eligibility()
         self._resize_timer.start()
         # Invalidate deferred to _flush_resize for fast-draft dragging
         super().resizeEvent(event)
@@ -939,62 +1154,342 @@ class WaveformWidget(QWidget):
         self._stale_pixmap = None
         self._wf_renderer.invalidate()
         self._spec_renderer.invalidate()
+        self._sync_gutter_eligibility()
         self._invalidate_bg()
+
+    def _hit_test_mix_band_gutter(self, mx: float, my: float) -> tuple[int, str] | None:
+        if self._display_mode != "spectrogram" or not self._mix_band_gutter_visible:
+            return None
+        x0, draw_w = self._draw_area()
+        draw_h = max(0, self.height() - self._MARGIN_BOTTOM)
+        ctx = self._make_spec_ctx(x0, draw_w, draw_h)
+        return self._spec_renderer.hit_test_gutter(mx, my, ctx)
+
+    @staticmethod
+    def _gutter_tooltip(hit: tuple[int, str]) -> str:
+        band = MIX_BANDS[hit[0]]
+        if hit[1] == "solo":
+            return (
+                f"Solo {band.name} ({band.range_label} Hz) \u2014 monitoring only "
+                "(48 dB/oct LR8 crossover; never alters exported audio)"
+            )
+        if hit[1] == "mute":
+            return (
+                f"Mute {band.name} ({band.range_label} Hz) \u2014 Mute overrides Solo "
+                "(monitoring only; never alters exported audio)"
+            )
+        return f"{band.name} ({band.range_label} Hz) \u00b7 Solo / Mute (monitoring only)"
+
+    def _update_cursor_y_at(self, my: float, draw_h: int) -> None:
+        if self._display_mode == "spectrogram":
+            mel_min = self._spec_renderer.mel_view_min
+            mel_max = self._spec_renderer.mel_view_max
+            mel_range = mel_max - mel_min
+            if draw_h > 0 and mel_range > 0:
+                frac = max(0.0, min(1.0 - my / draw_h, 1.0))
+                self._cursor_y_value = mel_min + frac * mel_range
+            else:
+                self._cursor_y_value = None
+            return
+        nch = self._num_channels
+        if nch > 0 and draw_h > 0 and 0 <= my < draw_h:
+            lane_h, _ = self._lane_layout(draw_h)
+            ch = int((my + self._vscroll_px) / lane_h) if lane_h > 0 else 0
+            ch = max(0, min(ch, nch - 1))
+            mid_y = ch * lane_h - self._vscroll_px + lane_h / 2.0
+            scale = (lane_h / 2.0) * WAVEFORM_AMPLITUDE_FILL * self._vscale
+            if scale > 0:
+                self._cursor_y_value = (mid_y - my) / scale
+                self._cursor_y_channel = ch
+                return
+        self._cursor_y_value = None
+
+    def _x_to_clamped_boundary(self, mx: float, x0: int, draw_w: int) -> int:
+        view_len = self._view_end - self._view_start
+        if draw_w <= 0 or view_len <= 0:
+            return 0
+        frac = max(0.0, min((mx - x0) / float(draw_w), 1.0))
+        return max(0, min(self._view_start + int(round(frac * view_len)), self._total_samples))
+
+    def _cancel_loop_drag(self, *, restore: bool) -> None:
+        had_drag = self._loop_drag_mode is not None
+        prev_state = self._loop_drag_prev_state
+        self._loop_drag_mode = None
+        self._loop_drag_samples = None
+        self._loop_drag_init_bounds = None
+        if restore and had_drag:
+            changed = self._loop_state != prev_state
+            self._loop_state = prev_state
+            if changed:
+                self.loop_state_changed.emit(self._loop_state)
+        if had_drag:
+            self._sync_hover_cursor()
+            self.update()
+
+    def _sync_hover_cursor(self) -> None:
+        if self._loop_drag_mode in ("resize_start", "resize_end"):
+            self.setCursor(Qt.CursorShape.SizeHorCursor)
+        elif self._loop_drag_mode == "move":
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+        elif self._hovered_gutter_hit is not None and self._hovered_gutter_hit[1] in ("solo", "mute"):
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+        elif self._loop_hovered_part in ("resize_start", "resize_end"):
+            self.setCursor(Qt.CursorShape.SizeHorCursor)
+        elif self._loop_hovered_part == "move":
+            self.setCursor(Qt.CursorShape.OpenHandCursor)
+        else:
+            self.unsetCursor()
+
+    def _matching_issues_at(self, mx: float, my: float) -> list[Any]:
+        x0, draw_w = self._draw_area()
+        draw_h = self.height() - self._MARGIN_BOTTOM
+        if self._total_samples <= 0 or draw_w <= 0 or draw_h <= 0:
+            return []
+        if not (x0 <= mx < x0 + draw_w and 0 <= my < draw_h):
+            return []
+        sample = self._x_to_sample(mx - x0, draw_w)
+        view_len = self._view_end - self._view_start
+        tolerance = int(view_len / max(draw_w, 1) * 5)
+        lane_h, _ = self._lane_layout(draw_h)
+        matches: list[Any] = []
+        for issue in self._issues:
+            if issue.label not in self._enabled_overlays:
+                continue
+            s_start = issue.sample_start
+            s_end = issue.sample_end if issue.sample_end is not None else s_start
+            if sample < s_start - tolerance or sample > s_end + tolerance:
+                continue
+            top, bottom = issue_y_bounds(
+                issue,
+                draw_h,
+                self._display_mode,
+                self._num_channels,
+                self._spec_renderer.mel_view_min,
+                self._spec_renderer.mel_view_max,
+                self._spec_renderer.band != "full",
+                freq_scale=self._spec_renderer.freq_scale,
+                vscroll_px=self._vscroll_px,
+                lane_height=lane_h if self._display_mode == "waveform" else None,
+            )
+            if top <= my < bottom:
+                matches.append(issue)
+        return matches
+
+    def _begin_existing_loop_drag(self, hit: str, mx: float, x0: int, draw_w: int) -> None:
+        bounds = self._loop_state.to_sample_range(self._total_samples, self._samplerate)
+        if bounds is None:
+            return
+        ls, le = bounds
+        self._loop_drag_prev_state = self._loop_state
+        self._loop_drag_mode = hit
+        self._loop_drag_origin_x = mx
+        self._loop_drag_anchor_sample = self._x_to_clamped_boundary(mx, x0, draw_w)
+        self._loop_drag_init_bounds = (ls, le)
+        self._loop_drag_samples = (ls, le)
+        self._loop_drag_fixed_sample = le if hit == "resize_start" else ls
+        self._sync_hover_cursor()
+        self.update()
+
+    def _update_active_loop_drag(self, mx: float, x0: int, draw_w: int) -> None:
+        cur = self._x_to_clamped_boundary(mx, x0, draw_w)
+        min_smp = self._min_loop_samples_here()
+        if self._loop_drag_mode == "pending_create":
+            if abs(mx - self._loop_drag_origin_x) < DRAG_THRESHOLD_PX:
+                return
+            self._loop_drag_mode = "creating"
+            self._loop_drag_prev_state = self._loop_state
+            self._loop_drag_samples = (min(self._loop_drag_anchor_sample, cur), max(self._loop_drag_anchor_sample, cur))
+            self.update()
+            return
+        if self._loop_drag_mode == "creating":
+            self._loop_drag_samples = (min(self._loop_drag_anchor_sample, cur), max(self._loop_drag_anchor_sample, cur))
+            self.update()
+            return
+        if self._loop_drag_mode in ("resize_start", "resize_end"):
+            fixed = self._loop_drag_fixed_sample
+            if cur >= fixed:
+                if fixed + min_smp <= self._total_samples:
+                    ns, ne = fixed, min(self._total_samples, max(cur, fixed + min_smp))
+                else:
+                    ne = self._total_samples
+                    ns = max(0, ne - min_smp)
+            else:
+                if fixed - min_smp >= 0:
+                    ns, ne = max(0, min(cur, fixed - min_smp)), fixed
+                else:
+                    ns = 0
+                    ne = min(self._total_samples, min_smp)
+            if ne - ns < min_smp:
+                return
+            self._loop_drag_samples = (ns, ne)
+            updated = WaveformLoopState.from_samples(ns, ne, self._samplerate, enabled=self._loop_state.enabled)
+            if updated.has_region and updated != self._loop_state:
+                self._loop_state = updated
+                self.loop_state_changed.emit(self._loop_state)
+            self.update()
+            return
+        if self._loop_drag_mode == "move" and self._loop_drag_init_bounds is not None:
+            init_s, init_e = self._loop_drag_init_bounds
+            span = init_e - init_s
+            delta = cur - self._loop_drag_anchor_sample
+            ns = max(0, min(init_s + delta, self._total_samples - span))
+            ne = ns + span
+            self._loop_drag_samples = (ns, ne)
+            updated = WaveformLoopState.from_samples(ns, ne, self._samplerate, enabled=self._loop_state.enabled)
+            if updated.has_region and updated != self._loop_state:
+                self._loop_state = updated
+                self.loop_state_changed.emit(self._loop_state)
+            self.update()
 
     def mousePressEvent(self, event):
         self.setFocus()
-        if self._total_samples > 0 and event.button() == Qt.LeftButton:
-            x0, draw_w = self._draw_area()
-            h = self.height()
-            draw_h = h - self._MARGIN_BOTTOM
-            my = event.position().y()
-            sample = self._x_to_sample(event.position().x() - x0, draw_w)
-            self._cursor_sample = sample
-            if self._display_mode == "spectrogram":
-                mel_min = self._spec_renderer.mel_view_min
-                mel_max = self._spec_renderer.mel_view_max
-                mel_range = mel_max - mel_min
-                if draw_h > 0 and mel_range > 0:
-                    frac = max(0.0, min(1.0 - my / draw_h, 1.0))
-                    self._cursor_y_value = mel_min + frac * mel_range
-                else:
-                    self._cursor_y_value = None
+        if event.button() != Qt.LeftButton:
+            return
+        mx, my = event.position().x(), event.position().y()
+        hit = self._hit_test_mix_band_gutter(mx, my)
+        if hit is not None:
+            band_idx, part = hit
+            if part == "solo":
+                self.mix_band_solo_toggled.emit(band_idx)
+            elif part == "mute":
+                self.mix_band_mute_toggled.emit(band_idx)
+            return
+        if self._total_samples <= 0:
+            return
+        x0, draw_w = self._draw_area()
+        if self._mix_band_gutter_width() > 0 and mx >= x0 + draw_w:
+            return
+        draw_h = max(0, self.height() - self._MARGIN_BOTTOM)
+        loop_hit = hit_test_loop_region(mx, my, self._make_loop_ctx(x0, draw_w, draw_h))
+        if loop_hit is not None:
+            self._begin_existing_loop_drag(loop_hit, mx, x0, draw_w)
+            return
+        self._update_cursor_y_at(my, draw_h)
+        self._loop_drag_mode = "pending_create"
+        self._loop_drag_origin_x = mx
+        self._loop_drag_origin_y = my
+        self._loop_drag_anchor_sample = self._x_to_clamped_boundary(mx, x0, draw_w)
+        self._loop_drag_prev_state = self._loop_state
+        self._loop_drag_samples = None
+
+    def mouseReleaseEvent(self, event):
+        if event.button() != Qt.LeftButton or self._loop_drag_mode is None:
+            super().mouseReleaseEvent(event)
+            return
+        mode = self._loop_drag_mode
+        samples = self._loop_drag_samples
+        origin_x, origin_y = self._loop_drag_origin_x, self._loop_drag_origin_y
+        self._loop_drag_mode = None
+        self._loop_drag_samples = None
+        self._loop_drag_init_bounds = None
+        if mode == "pending_create":
+            if self._total_samples > 0:
+                x0, draw_w = self._draw_area()
+                draw_h = max(0, self.height() - self._MARGIN_BOTTOM)
+                sample = self._x_to_sample(origin_x - x0, draw_w)
+                self._cursor_sample = sample
+                self._update_cursor_y_at(origin_y, draw_h)
+                self.update()
+                self.position_clicked.emit(sample)
+            self._sync_hover_cursor()
+            return
+        if mode == "creating" and samples is not None:
+            ns, ne = samples
+            created = WaveformLoopState.from_samples(ns, ne, self._samplerate, enabled=True)
+            if created.has_region:
+                self._loop_state = created
+                self._cursor_sample = ns
+                self.update()
+                self.loop_state_changed.emit(self._loop_state)
+                self.loop_region_committed.emit(ns)
             else:
-                nch = self._num_channels
-                if nch > 0 and draw_h > 0 and 0 <= my < draw_h:
-                    lane_h, _ = self._lane_layout(draw_h)
-                    ch = int((my + self._vscroll_px) / lane_h) if lane_h > 0 else 0
-                    ch = max(0, min(ch, nch - 1))
-                    mid_y = ch * lane_h - self._vscroll_px + lane_h / 2.0
-                    scale = (lane_h / 2.0) * WAVEFORM_AMPLITUDE_FILL * self._vscale
-                    if scale > 0:
-                        self._cursor_y_value = (mid_y - my) / scale
-                        self._cursor_y_channel = ch
-                    else:
-                        self._cursor_y_value = None
-                else:
-                    self._cursor_y_value = None
-            # The playhead and its readout are painted over the cached plot.
-            self.update()
-            self.position_clicked.emit(sample)
+                self._loop_state = self._loop_drag_prev_state
+                self.update()
+            self._sync_hover_cursor()
+            return
+        self._sync_hover_cursor()
+        self.update()
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() != Qt.LeftButton or self._total_samples <= 0 or self._samplerate <= 0:
+            super().mouseDoubleClickEvent(event)
+            return
+        mx, my = event.position().x(), event.position().y()
+        x0, draw_w = self._draw_area()
+        if self._hit_test_mix_band_gutter(mx, my) is not None or (
+            self._mix_band_gutter_width() > 0 and mx >= x0 + draw_w
+        ):
+            return
+        matches = self._matching_issues_at(mx, my)
+        if not matches:
+            super().mouseDoubleClickEvent(event)
+            return
+        issue = min(
+            matches,
+            key=lambda it: (
+                (it.sample_end if it.sample_end is not None else it.sample_start) - it.sample_start,
+                it.sample_start,
+            ),
+        )
+        pad = int(round(OVERLAY_QUICK_LOOP_PAD_SEC * self._samplerate))
+        s_start = max(0, int(issue.sample_start) - pad)
+        raw_end = int(issue.sample_end if issue.sample_end is not None else issue.sample_start)
+        s_end = min(self._total_samples, raw_end + pad)
+        min_smp = self._min_loop_samples_here()
+        if s_end - s_start < min_smp:
+            mid = (s_start + s_end) // 2
+            s_start = max(0, mid - min_smp // 2)
+            s_end = min(self._total_samples, s_start + min_smp)
+            s_start = max(0, s_end - min_smp)
+        created = WaveformLoopState.from_samples(s_start, s_end, self._samplerate, enabled=True)
+        if not created.has_region:
+            return
+        self._cancel_loop_drag(restore=False)
+        self._loop_state = created
+        self._cursor_sample = s_start
+        self.update()
+        self.loop_state_changed.emit(self._loop_state)
+        self.loop_region_committed.emit(s_start)
 
     def mouseMoveEvent(self, event):
-        """Show tooltip when hovering over an issue region or marker."""
-        self._mouse_x = int(event.position().x())
-        self._mouse_y = int(event.position().y())
+        """Handle active loop drags, cursor hints, and gutter/issue/marker tooltips."""
+        mx = event.position().x()
+        my = event.position().y()
+        self._mouse_x = int(mx)
+        self._mouse_y = int(my)
+        if self._loop_drag_mode is not None:
+            if not (event.buttons() & Qt.MouseButton.LeftButton):
+                self._cancel_loop_drag(restore=True)
+            else:
+                x0, draw_w = self._draw_area()
+                QToolTip.hideText()
+                self._update_active_loop_drag(mx, x0, draw_w)
+                return
+        hit = self._hit_test_mix_band_gutter(mx, my)
+        if hit != self._hovered_gutter_hit:
+            self._hovered_gutter_hit = hit
+            self._sync_hover_cursor()
+            self._invalidate_bg()
+        if hit is not None:
+            QToolTip.showText(event.globalPosition().toPoint(), self._gutter_tooltip(hit), self)
+            return
+        x0, draw_w = self._draw_area()
+        draw_h = max(0, self.height() - self._MARGIN_BOTTOM)
+        loop_part = hit_test_loop_region(mx, my, self._make_loop_ctx(x0, draw_w, draw_h))
+        if loop_part != self._loop_hovered_part:
+            self._loop_hovered_part = loop_part
+            self._sync_hover_cursor()
         self.update()
         if self._total_samples <= 0:
             QToolTip.hideText()
             return
-        x0, draw_w = self._draw_area()
-        h = self.height()
-        draw_h = h - self._MARGIN_BOTTOM
-        mx = event.position().x()
-        my = event.position().y()
-        nch = self._num_channels
-        sample = self._x_to_sample(mx - x0, draw_w)
-        view_len = self._view_end - self._view_start
-        tolerance = int(view_len / max(draw_w, 1) * 5)
+        tips = self._collect_hover_tips(mx, my, x0, draw_w)
+        if tips:
+            QToolTip.showText(event.globalPosition().toPoint(), "\n".join(tips), self)
+        else:
+            QToolTip.hideText()
+
+    def _collect_hover_tips(self, mx: float, my: float, x0: int, draw_w: int) -> list[str]:
         tips: list[str] = []
         _MARKER_PX_TOL = 6
         if self._governing_peak_sample >= 0:
@@ -1011,44 +1506,38 @@ class WaveformWidget(QWidget):
                 rms_px = x0 + self._sample_to_x(self._wf_renderer.rms_max_sample, draw_w)
                 if abs(mx - rms_px) <= _MARKER_PX_TOL:
                     tips.append(f"Max RMS: {self._wf_renderer.rms_max_db:.1f} dBFS")
-        lane_h, _ = self._lane_layout(draw_h)
-        for issue in self._issues:
-            if issue.label not in self._enabled_overlays:
-                continue
-            s_start = issue.sample_start
-            s_end = issue.sample_end if issue.sample_end is not None else s_start
-            if sample < s_start - tolerance or sample > s_end + tolerance:
-                continue
-            top, bottom = issue_y_bounds(
-                issue,
-                draw_h,
-                self._display_mode,
-                nch,
-                self._spec_renderer.mel_view_min,
-                self._spec_renderer.mel_view_max,
-                self._spec_renderer.band != "full",
-                freq_scale=self._spec_renderer.freq_scale,
-                vscroll_px=self._vscroll_px,
-                lane_height=lane_h if self._display_mode == "waveform" else None,
-            )
-            if not top <= my < bottom or not x0 <= mx < x0 + draw_w:
-                continue
+        for issue in self._matching_issues_at(mx, my):
             tip_title = getattr(issue, "tooltip_title", None)
             tip_detail = getattr(issue, "tooltip_detail", None)
             if tip_title and tip_detail:
                 tips.append(f"{tip_title}\n{tip_detail}")
             else:
                 tips.append(issue.description)
-        if tips:
-            QToolTip.showText(event.globalPosition().toPoint(), "\n".join(tips), self)
-        else:
-            QToolTip.hideText()
+        return tips
 
     def leaveEvent(self, event):
         self._mouse_x = -1
         self._mouse_y = -1
-        self.update()
+        if self._loop_hovered_part is not None:
+            self._loop_hovered_part = None
+            self._sync_hover_cursor()
+        if self._hovered_gutter_hit is not None:
+            self._hovered_gutter_hit = None
+            self._sync_hover_cursor()
+            self._invalidate_bg()
+        else:
+            self.update()
         super().leaveEvent(event)
+
+    def focusOutEvent(self, event):
+        if self._loop_drag_mode is not None:
+            self._cancel_loop_drag(restore=True)
+        super().focusOutEvent(event)
+
+    def hideEvent(self, event):
+        if self._loop_drag_mode is not None:
+            self._cancel_loop_drag(restore=True)
+        super().hideEvent(event)
 
     def wheelEvent(self, event):
         if self._total_samples <= 0:
@@ -1100,6 +1589,7 @@ class WaveformWidget(QWidget):
                 frac = max(0.0, min(1.0 - event.position().y() / draw_h, 1.0))
                 anchor_mel = self._spec_renderer.mel_view_min + frac * mel_range
             self._spec_renderer.freq_zoom(2 / 3 if delta > 0 else 3 / 2, anchor_mel, self._samplerate)
+            self._sync_gutter_eligibility()
         else:
             self._vscale = min(self._vscale * 1.25, 20.0) if delta > 0 else max(self._vscale / 1.25, 0.1)
         self._invalidate_bg()
@@ -1139,6 +1629,7 @@ class WaveformWidget(QWidget):
         if self._invert_v:
             scroll = -scroll
         self._spec_renderer.scroll_freq(scroll, self._samplerate)
+        self._sync_gutter_eligibility()
         self._invalidate_bg()
 
     def _wheel_horizontal_scroll(self, delta: int) -> None:
@@ -1168,10 +1659,23 @@ class WaveformWidget(QWidget):
 
     def keyPressEvent(self, event):
         key = event.key()
+        mods = event.modifiers()
         if key == Qt.Key_R:
             self._zoom_at_guide(zoom_in=True)
         elif key == Qt.Key_T:
             self._zoom_at_guide(zoom_in=False)
+        elif key == Qt.Key_L and mods == Qt.KeyboardModifier.NoModifier and not event.isAutoRepeat():
+            self.loop_toggle_requested.emit()
+            event.accept()
+        elif key == Qt.Key_Escape and mods == Qt.KeyboardModifier.NoModifier:
+            if self._loop_drag_mode is not None:
+                self._cancel_loop_drag(restore=True)
+                event.accept()
+            elif self._loop_state.has_region:
+                self.clear_loop(emit=True)
+                event.accept()
+            else:
+                event.ignore()
         else:
             super().keyPressEvent(event)
 
@@ -1213,6 +1717,7 @@ class WaveformWidget(QWidget):
         self._view_end = self._total_samples
         self._vscale = self._fit_vscale
         self._spec_renderer.reset_freq_view(self._samplerate)
+        self._sync_gutter_eligibility()
         self._wf_renderer.invalidate()
         self._invalidate_bg()
 
@@ -1261,6 +1766,7 @@ class WaveformWidget(QWidget):
         if self._display_mode == "spectrogram":
             self._spec_renderer.freq_zoom(
                 2 / 3, self._cursor_y_value, self._samplerate)
+            self._sync_gutter_eligibility()
         else:
             self._vscale = min(self._vscale * 1.5, 20.0)
         self._invalidate_bg()
@@ -1270,6 +1776,7 @@ class WaveformWidget(QWidget):
         if self._display_mode == "spectrogram":
             self._spec_renderer.freq_zoom(
                 3 / 2, self._cursor_y_value, self._samplerate)
+            self._sync_gutter_eligibility()
         else:
             self._vscale = max(self._vscale / 1.5, 0.1)
         self._invalidate_bg()
@@ -1304,6 +1811,7 @@ class WaveformWidget(QWidget):
         self._display_mode = mode
         self._spec_renderer.invalidate()
         self._sync_vertical_scroll()
+        self._sync_gutter_eligibility()
         self._invalidate_bg()
 
     def set_invert_scroll(self, mode: str):
@@ -1345,6 +1853,7 @@ class WaveformWidget(QWidget):
     def set_spec_freq_scale(self, scale: str, *, recompute: bool = True) -> bool:
         changed = self._spec_renderer.set_freq_scale(scale, self._samplerate)
         if changed:
+            self._sync_gutter_eligibility()
             if recompute and self._channels and self._spec_renderer.band == "full":
                 self._recompute_spectrogram(preserve_existing=True)
             else:
@@ -1366,6 +1875,7 @@ class WaveformWidget(QWidget):
             return
         self._mix_band_state = state
         self._mix_band_gutter_visible = new_gutter
+        self._sync_gutter_eligibility()
         self._invalidate_bg()
 
     @property
@@ -1379,9 +1889,22 @@ class WaveformWidget(QWidget):
     def _recompute_spectrogram(self, *, preserve_existing: bool = False):
         if not self._channels:
             return
+        def _on_progress(frac: float | None) -> None:
+            self._sync_gutter_eligibility()
+            self.spec_progress_changed.emit(frac)
+            self._invalidate_bg()
+
+        def _on_done() -> None:
+            self._sync_gutter_eligibility()
+            self._invalidate_bg()
+
+        self.spec_progress_changed.emit(0.0)
         self._spec_renderer.recompute(
             self._channels, self._samplerate,
-            on_done=self._invalidate_bg, parent=self,
+            on_done=_on_done,
+            on_progress=_on_progress,
+            parent=self,
             preserve_existing=preserve_existing,
         )
+        self._sync_gutter_eligibility()
         self._invalidate_bg()

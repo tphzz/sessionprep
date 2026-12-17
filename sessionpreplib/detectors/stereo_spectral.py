@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import math
+import os
 
 import numpy as np
 
@@ -289,6 +291,45 @@ def _prepare_windowed_block(
     return l_blk, r_blk
 
 
+@dataclass(frozen=True, slots=True)
+class _BandFrameWorkspace:
+    left: np.ndarray
+    right: np.ndarray
+    raw_starts: list[int]
+    n_fft: int
+    window: np.ndarray
+    inv_scale: float
+    w2: float
+    first_bin: int
+    last_bin: int
+    reduce_offsets: np.ndarray
+    frame_total_ms: np.ndarray
+    e_l: np.ndarray
+    e_r: np.ndarray
+    c_lr: np.ndarray
+    e_sum: np.ndarray
+
+
+def _process_band_block(ws: _BandFrameWorkspace, blk_start: int, blk_end: int) -> None:
+    from scipy import fft
+
+    blk_starts = ws.raw_starts[blk_start:blk_end]
+    l_blk, r_blk = _prepare_windowed_block(
+        ws.left, ws.right, blk_starts, ws.n_fft, ws.window, ws.inv_scale
+    )
+    sl = slice(blk_start, blk_end)
+    ws.frame_total_ms[sl] = (
+        np.einsum("ij,ij->i", l_blk, l_blk) + np.einsum("ij,ij->i", r_blk, r_blk)
+    ) / (2.0 * ws.w2)
+    fl = fft.rfft(l_blk, axis=1)[:, ws.first_bin:ws.last_bin]
+    fr = fft.rfft(r_blk, axis=1)[:, ws.first_bin:ws.last_bin]
+    s_re, s_im = fl.real + fr.real, fl.imag + fr.imag
+    ws.e_l[sl] = np.add.reduceat(fl.real * fl.real + fl.imag * fl.imag, ws.reduce_offsets, axis=1)
+    ws.e_r[sl] = np.add.reduceat(fr.real * fr.real + fr.imag * fr.imag, ws.reduce_offsets, axis=1)
+    ws.c_lr[sl] = np.add.reduceat(fl.real * fr.real + fl.imag * fr.imag, ws.reduce_offsets, axis=1)
+    ws.e_sum[sl] = np.add.reduceat(s_re * s_re + s_im * s_im, ws.reduce_offsets, axis=1)
+
+
 def _compute_band_frames(
     left: np.ndarray,
     right: np.ndarray,
@@ -298,8 +339,6 @@ def _compute_band_frames(
     scale_factor: float = 1.0,
 ) -> _BandFrameMetrics:
     """Compute periodic-Hann-windowed per-frame, per-band stereo power and cross-spectra."""
-    from scipy import fft
-
     raw_starts, owned_starts, owned_ends, centers = _frame_layout(left.size, n_fft)
     n_frames, n_bands = len(raw_starts), len(bands)
     first_bin, last_bin = bands[0].bin_start, bands[-1].bin_end
@@ -308,33 +347,30 @@ def _compute_band_frames(
     parseval_scale = 1.0 / (n_fft * w2)
     inv_scale = 1.0 / scale_factor if scale_factor != 1.0 else 1.0
 
-    frame_total_ms = np.empty(n_frames, dtype=np.float64)
-    e_l = np.empty((n_frames, n_bands), dtype=np.float64)
-    e_r = np.empty((n_frames, n_bands), dtype=np.float64)
-    c_lr = np.empty((n_frames, n_bands), dtype=np.float64)
-    e_sum = np.empty((n_frames, n_bands), dtype=np.float64)
-
-    for blk_start in range(0, n_frames, _BLOCK_FRAMES):
-        blk_starts = raw_starts[blk_start:blk_start + _BLOCK_FRAMES]
-        l_blk, r_blk = _prepare_windowed_block(left, right, blk_starts, n_fft, window, inv_scale)
-        sl = slice(blk_start, blk_start + len(blk_starts))
-        frame_total_ms[sl] = (
-            np.einsum("ij,ij->i", l_blk, l_blk) + np.einsum("ij,ij->i", r_blk, r_blk)
-        ) / (2.0 * w2)
-
-        fl = fft.rfft(l_blk, axis=1)[:, first_bin:last_bin]
-        fr = fft.rfft(r_blk, axis=1)[:, first_bin:last_bin]
-        s_re, s_im = fl.real + fr.real, fl.imag + fr.imag
-        e_l[sl] = np.add.reduceat(fl.real * fl.real + fl.imag * fl.imag, reduce_offsets, axis=1)
-        e_r[sl] = np.add.reduceat(fr.real * fr.real + fr.imag * fr.imag, reduce_offsets, axis=1)
-        c_lr[sl] = np.add.reduceat(fl.real * fr.real + fl.imag * fr.imag, reduce_offsets, axis=1)
-        e_sum[sl] = np.add.reduceat(s_re * s_re + s_im * s_im, reduce_offsets, axis=1)
+    ws = _BandFrameWorkspace(
+        left=left, right=right, raw_starts=raw_starts, n_fft=n_fft,
+        window=window, inv_scale=inv_scale, w2=w2,
+        first_bin=first_bin, last_bin=last_bin, reduce_offsets=reduce_offsets,
+        frame_total_ms=np.empty(n_frames, dtype=np.float64),
+        e_l=np.empty((n_frames, n_bands), dtype=np.float64),
+        e_r=np.empty((n_frames, n_bands), dtype=np.float64),
+        c_lr=np.empty((n_frames, n_bands), dtype=np.float64),
+        e_sum=np.empty((n_frames, n_bands), dtype=np.float64),
+    )
+    ranges = [(s, min(n_frames, s + _BLOCK_FRAMES)) for s in range(0, n_frames, _BLOCK_FRAMES)]
+    workers = min(4, os.cpu_count() or 1, len(ranges))
+    if workers > 1 and len(ranges) >= 4:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            list(pool.map(lambda r: _process_band_block(ws, r[0], r[1]), ranges))
+    else:
+        for blk_start, blk_end in ranges:
+            _process_band_block(ws, blk_start, blk_end)
 
     return _BandFrameMetrics(
         starts=owned_starts, ends=owned_ends, centers=centers,
         frame_counts=np.ones(n_frames, dtype=np.float64),
-        frame_total_ms=frame_total_ms,
-        e_l=e_l, e_r=e_r, c_lr=c_lr, e_sum=e_sum,
+        frame_total_ms=ws.frame_total_ms,
+        e_l=ws.e_l, e_r=ws.e_r, c_lr=ws.c_lr, e_sum=ws.e_sum,
         parseval_scale=parseval_scale, pooled=False, scale_factor=scale_factor,
     )
 

@@ -108,7 +108,8 @@ def test_prepared_report_carries_a_narrow_header():
     data = prepare_track_report(track, session)
     assert "Detected &rarr; Target &middot; Gain" in data["header_narrow"]
     assert "Detected &rarr; Target" not in data["header_compact"]
-    assert data["header_narrow"] in render_prepared_track_report(data, narrow=True)
+    assert data["header_narrow"] in render_prepared_track_report(data, narrow=True, normalization_expanded=True)
+    assert data["header_collapsed_narrow"] in render_prepared_track_report(data, narrow=True, normalization_expanded=False)
 
 
 def test_processors_without_narrow_fall_back_to_their_compact_fragment():
@@ -177,9 +178,12 @@ def _set_viewport(qapp, browser, width):
 
 
 def test_browser_switches_to_narrow_with_hysteresis(qapp, monkeypatch):
+    from PySide6.QtCore import QUrl
+
     browser = _browser(qapp)
     # Isolate the viewport thresholds from font-dependent header measurement.
     monkeypatch.setattr(browser, "_header_width", lambda header: 0)
+    browser.activate_report_link(QUrl("report-normalization:toggle"))
     _set_viewport(qapp, browser, NARROW_BELOW)
     assert browser._layout == "compact"
     _set_viewport(qapp, browser, NARROW_BELOW - 1)
@@ -193,7 +197,10 @@ def test_browser_switches_to_narrow_with_hysteresis(qapp, monkeypatch):
 
 
 def test_browser_goes_narrow_when_the_compact_header_cannot_fit(qapp, monkeypatch):
+    from PySide6.QtCore import QUrl
+
     browser = _browser(qapp)
+    browser.activate_report_link(QUrl("report-normalization:toggle"))
     compact = browser._prepared["header_compact"]
     monkeypatch.setattr(browser, "_header_width",
                         lambda header: 10_000 if header == compact else 0)

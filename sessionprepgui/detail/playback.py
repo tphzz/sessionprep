@@ -90,6 +90,7 @@ class PlaybackController(QObject):
         corrected: bool = False,
         mono_fold: bool = False,
         mix_bands: MixBandState = NEUTRAL_MIX_BANDS,
+        loop_range: tuple[int, int] | None = None,
     ):
         """Play all channels, a mono fold, or a solo channel at the selected cursor."""
         self.stop()
@@ -107,6 +108,7 @@ class PlaybackController(QObject):
                 corrected=corrected,
                 mono_fold=mono_fold,
                 mix_bands=mix_bands,
+                loop_range=loop_range,
             )
         except ValueError as exc:
             self.error.emit(str(exc))
@@ -120,6 +122,8 @@ class PlaybackController(QObject):
             self._pending = monitor
 
     def _open(self, monitor):
+        monitor.prepare_start()
+        self._play_start_sample = monitor.start
         self._generation += 1
         generation = self._generation
         self._monitor = monitor
@@ -161,6 +165,11 @@ class PlaybackController(QObject):
             if not state.is_neutral:
                 prepare_mix_band_coeffs(monitor.sample_rate)
             monitor.mix_bands = state
+
+    def set_loop_range(self, loop_range: tuple[int, int] | None) -> None:
+        monitor = self._pending or self._monitor
+        if monitor is not None and not monitor.stopping:
+            monitor.loop_range = loop_range
 
     def stop(self):
         """Request a release on the next callback, draining its samples before close."""

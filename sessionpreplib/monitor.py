@@ -24,6 +24,67 @@ _MIN_MONITOR_PAN_LAW_DB: float = -60.0
 _MIN_MONITOR_TARGET_PEAK_DB: float = -120.0
 _MAX_MONITOR_BOOST_DB: float = 60.0
 _ITU_FOLD_GAIN: float = 10.0 ** (-3.0 / 20.0)
+MIN_LOOP_SECONDS: float = 0.050
+
+
+def min_loop_samples(sample_rate: float) -> int:
+    """Return the minimum valid loop region length in samples (>= 50 ms, >= 64 samples)."""
+    if not math.isfinite(sample_rate) or sample_rate <= 0:
+        raise ValueError("Sample rate must be positive and finite.")
+    return max(64, math.ceil(MIN_LOOP_SECONDS * sample_rate))
+
+
+def _parse_loop_bound(value: object) -> int | None:
+    """Convert one integer or finite float sample bound without raising."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, np.integer)):
+        return int(value)
+    if isinstance(value, (float, np.floating)):
+        fv = float(value)
+        return int(fv) if math.isfinite(fv) else None
+    return None
+
+
+def _same_raw_loop_range(a: object, b: object) -> bool:
+    """Allocation-free, non-raising equality fast-path for raw UI ``loop_range`` values."""
+    if a is b:
+        return True
+    if not (isinstance(a, tuple) and isinstance(b, tuple) and len(a) == 2 and len(b) == 2):
+        return False
+    a0, a1 = a
+    b0, b1 = b
+    return (
+        type(a0) is int
+        and type(a1) is int
+        and type(b0) is int
+        and type(b1) is int
+        and a0 == b0
+        and a1 == b1
+    )
+
+
+def _normalize_loop_range(
+    loop_range: object,
+    total_samples: int,
+    min_samples: int,
+) -> tuple[int, int] | None:
+    """Defensively validate and clamp a sample loop range ``(start, end)`` without raising."""
+    if loop_range is None or total_samples < min_samples:
+        return None
+    if not isinstance(loop_range, (tuple, list)) or len(loop_range) != 2:
+        return None
+    start = _parse_loop_bound(loop_range[0])
+    end = _parse_loop_bound(loop_range[1])
+    if start is None or end is None:
+        return None
+    if start > end:
+        start, end = end, start
+    start = max(0, min(start, total_samples))
+    end = max(0, min(end, total_samples))
+    if end - start < min_samples:
+        return None
+    return (start, end)
 
 
 @dataclass(frozen=True)
@@ -346,21 +407,32 @@ def _routes(channels, mode, channel):
             for side in range(min(2, channels))]
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class _ChunkFade:
-    elapsed: int
-    head: int
-    remaining: int
-    tail: int
-    stopping: bool
+    elapsed: int = 0
+    head: int = 0
+    remaining: int = 0
+    tail: int = 0
+    stopping: bool = False
+
+
+@dataclass(slots=True)
+class _RenderFlags:
+    target: bool = False
+    mono_target: bool = False
+    stopping: bool = False
+    blending: bool = False
+    mono_blending: bool = False
+    weights: np.ndarray | None = None
+    mono_weights: np.ndarray | None = None
 
 
 class MonitorPlayback:
     """One stream's audio state. Only render() advances the playhead.
 
-    The UI sets selected, mono_fold, mix_bands and stopping. The device thread
-    reads them at block boundaries. All audio scratch is allocated before the
-    device opens.
+    The UI sets selected, mono_fold, mix_bands, loop_range and stopping. The
+    device thread reads them at block boundaries. All audio scratch is
+    allocated before the device opens.
     """
 
     _CHUNK = 256
@@ -377,19 +449,27 @@ class MonitorPlayback:
         corrected=False,
         mono_fold: bool = False,
         mix_bands: MixBandState = NEUTRAL_MIX_BANDS,
+        loop_range: tuple[int, int] | None = None,
     ):
         source = audition.original if audition is not None else original
-        self.original = source.reshape(len(source), -1)
-        self.corrected = (audition.corrected.reshape(self.original.shape)
-                          if audition is not None else self.original)
+        n_frames = len(source)
+        if n_frames == 0:
+            n_ch = source.shape[1] if (getattr(source, "ndim", 1) == 2 and source.shape[1] > 0) else 1
+            self.original = np.zeros((0, n_ch), dtype=np.float64)
+            self.corrected = self.original
+        else:
+            self.original = source.reshape(n_frames, -1)
+            self.corrected = (audition.corrected.reshape(self.original.shape)
+                              if audition is not None else self.original)
         self.sample_rate = rate
-        self.start = start if 0 <= start < len(source) else 0
+        self.start = start if 0 <= start < n_frames else 0
         self.position = self.start
         self.selected = self._target = corrected
         self.mono_fold = self._mono_target = bool(mono_fold)
         self.mix_bands: MixBandState = mix_bands
         self.stopping = False
         self._stop_offset = 0
+        self._rendered_samples = 0
         self._routes = _routes(self.original.shape[1], mode, channel)
         self.channels = len(self._routes)
         self._solo_side: int | None = (
@@ -404,9 +484,33 @@ class MonitorPlayback:
         else:
             self._mono_w0 = 0.5
             self._mono_w1 = 0.5
-        self.monitor_pad = audition.monitor_pad if audition is not None else MonitorPad(source)
+        self.monitor_pad = audition.monitor_pad if audition is not None else MonitorPad(self.original)
         self._curve = monitor_fade(rate)
         self._release = self._curve[::-1]
+        self._init_loop_state(rate, loop_range)
+        self._init_scratch_buffers(rate, mix_bands)
+        self._prime_mix_bank_if_needed()
+
+    def _init_loop_state(self, rate: float, loop_range: tuple[int, int] | None) -> None:
+        self._min_loop_samples = max(2 * len(self._curve), min_loop_samples(rate))
+        self.loop_range: tuple[int, int] | None = loop_range
+        self._last_loop_range: object = loop_range
+        self._loop_update_pending = False
+        self._active_loop: tuple[int, int] | None = _normalize_loop_range(
+            loop_range, len(self.original), self._min_loop_samples
+        )
+        self._loop_engaged: bool = bool(
+            self._active_loop is not None and self.position < self._active_loop[1]
+        )
+        self._xfade_src_pos = -1
+        self._xfade_offset = 0
+        self._xfade_len = 0
+        self._pre_fade_active = False
+        self._pre_fade_start = 0
+        self._pre_fade_end = 0
+        self._pre_fade_in_pos = -1
+
+    def _init_scratch_buffers(self, rate: float, mix_bands: MixBandState) -> None:
         self._blend = np.empty_like(self._curve)
         self._next_blend = np.empty_like(self._curve)
         self._blend_offset = len(self._curve)
@@ -415,29 +519,101 @@ class MonitorPlayback:
         self._mono_offset = len(self._curve)
         self._lane, self._other, self._addend, self._mono_mid = np.empty((4, self._CHUNK))
         self._stereo = np.empty((self._CHUNK, self.channels), dtype=np.float64)
+        self._xfade_stereo = np.empty((self._CHUNK, self.channels), dtype=np.float64)
+        self._xfade_inv = np.empty(self._CHUNK, dtype=np.float64)
         self._invalid = np.empty(self._CHUNK, dtype=bool)
+        self._render_flags = _RenderFlags()
+        self._chunk_fade = _ChunkFade()
         self._mix_bank = MixBandFilterbank(rate, self.channels, mix_bands, max_chunk=self._CHUNK)
-        self._prime_mix_bank_if_needed()
+
+    def prepare_start(self) -> None:
+        """Apply any pre-start loop_range updates off the audio thread before opening the stream."""
+        if self._rendered_samples == 0:
+            self._sync_loop_state()
+
+    def _is_transition_busy(self) -> bool:
+        if self._xfade_offset < self._xfade_len or self._pre_fade_active:
+            return True
+        if not self._loop_engaged:
+            rem = len(self.original) - self.position
+            if 0 < rem < len(self._curve):
+                return True
+        return False
+
+    def _sync_loop_state(self) -> None:
+        """Apply live UI loop_range updates cleanly, deferring during any active 10 ms fade."""
+        raw = self.loop_range
+        if _same_raw_loop_range(raw, self._last_loop_range) and not self._loop_update_pending:
+            return
+        if self._rendered_samples > 0 and self._is_transition_busy():
+            self._loop_update_pending = True
+            return
+        self._last_loop_range = raw
+        self._loop_update_pending = False
+        new_loop = _normalize_loop_range(raw, len(self.original), self._min_loop_samples)
+        if new_loop == self._active_loop:
+            return
+        if new_loop is None:
+            self._active_loop = None
+            self._loop_engaged = False
+            return
+        new_start, new_end = new_loop
+        if self._rendered_samples == 0:
+            self._active_loop = new_loop
+            if self.position >= new_end:
+                self.start = new_start
+                self.position = new_start
+                if not self.mix_bands.is_neutral:
+                    self._mix_bank.reset_states()
+                    self._prime_mix_bank_if_needed()
+            self._loop_engaged = True
+            return
+        fade_len = len(self._curve)
+        wrap_start = (new_end - fade_len) if (new_end + fade_len > len(self.original)) else new_end
+        if self.position < wrap_start:
+            self._active_loop = new_loop
+            self._loop_engaged = True
+            return
+        if 0 < len(self.original) - self.position < fade_len:
+            self._loop_update_pending = True
+            return
+        self._active_loop = new_loop
+        # Clean seamless transition: fade from 0 if we just finished EOF fade-out, else crossfade from position.
+        self._xfade_src_pos = -1 if self.position >= len(self.original) else self.position
+        self._xfade_offset = 0
+        self._xfade_len = fade_len
+        self.position = new_start
+        self._loop_engaged = True
+
+    def _maybe_latch_pre_fade(self) -> None:
+        """Latch EOF-adjacent pre-fade state on entry so live edits never disturb an in-flight fade."""
+        if self._pre_fade_active or not self._loop_engaged or self._active_loop is None:
+            return
+        loop_start, loop_end = self._active_loop
+        fade_len = len(self._curve)
+        if loop_end + fade_len <= len(self.original):
+            return
+        if loop_end - fade_len <= self.position < loop_end:
+            self._pre_fade_active = True
+            self._pre_fade_start = loop_start
+            self._pre_fade_end = loop_end
+            self._pre_fade_in_pos = (loop_start - fade_len) if loop_start >= fade_len else -1
 
     def _prime_mix_bank_if_needed(self) -> None:
         warmup = self._mix_bank.warmup_samples
         if self.start <= 0 or warmup <= 0 or self.mix_bands.is_neutral:
             return
         pre_start = max(0, self.start - warmup)
-        saved_pos = self.position
-        self.position = pre_start
         src = self.corrected if self._target else self.original
         pos = pre_start
         while pos < self.start:
             count = min(self._CHUNK, self.start - pos)
             buf = self._stereo[:count]
             for side, (indices, divisor) in enumerate(self._routes):
-                self._route(src, indices, divisor, buf[:, side])
+                self._route_at(src, pos, indices, divisor, buf[:, side])
             self._apply_mono_fold(buf, count, False, None, self._mono_target)
             self._mix_bank.prime_history(buf, warmup=True)
             pos += count
-            self.position = pos
-        self.position = saved_pos
 
     def _select_step(self, target: bool, current: bool, buf: np.ndarray, nxt: np.ndarray, offset: int):
         length = len(self._curve)
@@ -460,31 +636,38 @@ class MonitorPlayback:
             target, self._mono_target, self._mono_blend, self._mono_next, self._mono_offset,
         )
 
-    def _route(self, source, indices, divisor, lane):
-        if not indices:
+    def _route_at(self, source, pos: int, indices, divisor: int, lane: np.ndarray) -> None:
+        count = len(lane)
+        if not indices or pos < 0 or pos >= len(source):
             lane.fill(0.)
             return
-        stop = self.position + len(lane)
-        self.monitor_pad.apply(source[self.position:stop, indices[0]], out=lane)
+        avail = min(count, len(source) - pos)
+        stop = pos + avail
+        target_lane = lane[:avail]
+        self.monitor_pad.apply(source[pos:stop, indices[0]], out=target_lane)
         for index in indices[1:]:
-            addend = self._addend[:len(lane)]
-            self.monitor_pad.apply(source[self.position:stop, index], out=addend)
-            np.add(lane, addend, out=lane)
+            addend = self._addend[:avail]
+            self.monitor_pad.apply(source[pos:stop, index], out=addend)
+            np.add(target_lane, addend, out=target_lane)
         if divisor > 1:
-            lane /= divisor
+            target_lane /= divisor
+        if avail < count:
+            lane[avail:].fill(0.)
 
-    def _route_chunk(self, stereo: np.ndarray, count: int, blending: bool, weights, target: bool) -> None:
+    def _route_chunk_at(
+        self, pos: int, stereo: np.ndarray, count: int, flags: _RenderFlags,
+    ) -> None:
         for side, (indices, divisor) in enumerate(self._routes):
             lane = stereo[:, side]
-            if blending:
+            if flags.blending and flags.weights is not None:
                 other = self._other[:count]
-                self._route(self.original, indices, divisor, lane)
-                self._route(self.corrected, indices, divisor, other)
+                self._route_at(self.original, pos, indices, divisor, lane)
+                self._route_at(self.corrected, pos, indices, divisor, other)
                 np.subtract(other, lane, out=other)
-                np.multiply(other, weights, out=other)
+                np.multiply(other, flags.weights, out=other)
                 np.add(lane, other, out=lane)
             else:
-                self._route(self.corrected if target else self.original, indices, divisor, lane)
+                self._route_at(self.corrected if flags.target else self.original, pos, indices, divisor, lane)
 
     def _apply_mono_fold(self, stereo: np.ndarray, count: int, blending: bool, weights, target: bool) -> None:
         if self.channels != 2 or (not blending and not target):
@@ -519,6 +702,117 @@ class MonitorPlayback:
             np.copyto(left, mid)
             np.copyto(right, mid)
 
+    def _blend_streams(
+        self,
+        primary: np.ndarray,
+        secondary: np.ndarray | None,
+        primary_w: np.ndarray,
+        secondary_w: np.ndarray | None,
+    ) -> None:
+        for side in range(self.channels):
+            lane = primary[:, side]
+            np.multiply(lane, primary_w, out=lane)
+            if secondary is not None and secondary_w is not None:
+                sec = secondary[:, side]
+                np.multiply(sec, secondary_w, out=sec)
+                np.add(lane, sec, out=lane)
+
+    def _apply_loop_crossfades(
+        self, stereo: np.ndarray, count: int, flags: _RenderFlags,
+    ) -> None:
+        """Apply exact-period C2 Blackman crossfades before the LR8 filterbank."""
+        if self._xfade_offset < self._xfade_len:
+            w = self._curve[self._xfade_offset:self._xfade_offset + count]
+            if self._xfade_src_pos >= 0:
+                sec = self._xfade_stereo[:count]
+                self._route_chunk_at(self._xfade_src_pos, sec, count, flags)
+                self._apply_mono_fold(sec, count, flags.mono_blending, flags.mono_weights, flags.mono_target)
+                inv = self._xfade_inv[:count]
+                np.subtract(1.0, w, out=inv)
+                self._blend_streams(stereo, sec, w, inv)
+                self._xfade_src_pos += count
+            else:
+                self._blend_streams(stereo, None, w, None)
+            self._xfade_offset += count
+            return
+
+        if not self._pre_fade_active:
+            return
+        fade_len = len(self._curve)
+        offset = self.position - (self._pre_fade_end - fade_len)
+        w = self._curve[offset:offset + count]
+        inv = self._xfade_inv[:count]
+        np.subtract(1.0, w, out=inv)
+        if self._pre_fade_in_pos >= 0:
+            sec = self._xfade_stereo[:count]
+            self._route_chunk_at(self._pre_fade_in_pos + offset, sec, count, flags)
+            self._apply_mono_fold(sec, count, flags.mono_blending, flags.mono_weights, flags.mono_target)
+            self._blend_streams(stereo, sec, inv, w)
+        else:
+            self._blend_streams(stereo, None, inv, None)
+
+    def _chunk_limit(self, max_count: int) -> int:
+        """Clamp chunk size so crossfades and loop boundaries never straddle a chunk."""
+        fade_len = len(self._curve)
+        count = max_count
+        if self._xfade_offset < self._xfade_len:
+            count = min(count, self._xfade_len - self._xfade_offset)
+        if self._pre_fade_active:
+            return min(count, self._pre_fade_end - self.position)
+        if self._loop_engaged and self._active_loop is not None:
+            _, loop_end = self._active_loop
+            count = min(count, loop_end - self.position)
+            if loop_end + fade_len > len(self.original):
+                pre_fade_start = loop_end - fade_len
+                if self.position < pre_fade_start:
+                    count = min(count, pre_fade_start - self.position)
+        return count
+
+    def _advance_loop_wrap(self) -> None:
+        """Wrap playhead at loop_end back to loop_start with exact period L = E - S."""
+        fade_len = len(self._curve)
+        if self._pre_fade_active:
+            if self.position < self._pre_fade_end:
+                return
+            self._pre_fade_active = False
+            if self._pre_fade_in_pos >= 0:
+                self.position = self._pre_fade_start
+                return
+            # Full-track fade-out just reached exact 0.0: if loop was cleared mid-fade, exit cleanly at 0.0.
+            if self._loop_update_pending and _normalize_loop_range(
+                self.loop_range, len(self.original), self._min_loop_samples
+            ) is None:
+                self._active_loop = None
+                self._loop_engaged = False
+                self._last_loop_range = self.loop_range
+                self._loop_update_pending = False
+                self.position = len(self.original)
+                return
+            self.position = self._pre_fade_start
+            self._xfade_src_pos = -1
+            self._xfade_offset = 0
+            self._xfade_len = fade_len
+            return
+
+        if not self._loop_engaged or self._active_loop is None:
+            return
+        loop_start, loop_end = self._active_loop
+        if self.position < loop_end:
+            return
+        self.position = loop_start
+        self._xfade_src_pos = loop_end
+        self._xfade_offset = 0
+        self._xfade_len = fade_len
+
+    def _available_frames(self, out_len: int, written: int, stopping: bool) -> int:
+        if self._loop_engaged:
+            avail = out_len
+        else:
+            avail = min(out_len, written + max(0, len(self.original) - self.position))
+        if stopping:
+            avail = min(avail, written + max(0, len(self._curve) - self._stop_offset))
+        return avail
+
     def _finalize_chunk(
         self, stereo: np.ndarray, out: np.ndarray, written: int, count: int, fade: _ChunkFade,
     ) -> None:
@@ -544,6 +838,9 @@ class MonitorPlayback:
 
     def render(self, out):
         """Fill the entire device buffer, returning True after the last frame."""
+        if len(self.original) == 0:
+            out.fill(0.)
+            return True
         target = self.selected
         if target != self._target:
             self._select(target)
@@ -553,41 +850,61 @@ class MonitorPlayback:
         target_bands = self.mix_bands
         if target_bands != self._mix_bank.state:
             self._mix_bank.set_state(target_bands)
+        self._sync_loop_state()
 
         stopping = self.stopping
         length = len(self._curve)
-        available = min(len(out), len(self.original) - self.position)
-        if stopping:
-            available = min(available, length - self._stop_offset)
+        flags = self._render_flags
+        flags.target = target
+        flags.mono_target = mono_target
+        flags.stopping = stopping
+        fade = self._chunk_fade
+        fade.stopping = stopping
         written = 0
+        available = self._available_frames(len(out), 0, stopping)
         while written < available:
-            count = min(self._CHUNK, available - written)
-            blending = self._blend_offset < length
-            if blending:
+            self._maybe_latch_pre_fade()
+            count = self._chunk_limit(min(self._CHUNK, available - written))
+            flags.blending = self._blend_offset < length
+            if flags.blending:
                 count = min(count, length - self._blend_offset)
-            mono_blending = self.channels == 2 and self._mono_offset < length
-            if mono_blending:
+            flags.mono_blending = self.channels == 2 and self._mono_offset < length
+            if flags.mono_blending:
                 count = min(count, length - self._mono_offset)
-            weights = self._blend[self._blend_offset:self._blend_offset + count] if blending else None
-            mono_weights = self._mono_blend[self._mono_offset:self._mono_offset + count] if mono_blending else None
-            elapsed = self.position - self.start
-            head = min(count, max(0, length - elapsed))
-            remaining = len(self.original) - (self.position + count)
-            tail = min(count, max(0, length - remaining))
-            stereo = self._stereo[:count]
-            self._route_chunk(stereo, count, blending, weights, target)
-            self._apply_mono_fold(stereo, count, mono_blending, mono_weights, mono_target)
-            self._mix_bank.process_in_place(stereo)
-            self._finalize_chunk(
-                stereo, out, written, count, _ChunkFade(elapsed, head, remaining, tail, stopping),
+            if count <= 0:
+                break
+            flags.weights = self._blend[self._blend_offset:self._blend_offset + count] if flags.blending else None
+            flags.mono_weights = (
+                self._mono_blend[self._mono_offset:self._mono_offset + count] if flags.mono_blending else None
             )
+            remaining = len(self.original) - (self.position + count)
+            fade.elapsed = self._rendered_samples
+            fade.head = min(count, max(0, length - self._rendered_samples))
+            fade.remaining = remaining
+            fade.tail = 0 if (self._loop_engaged or self._pre_fade_active) else min(count, max(0, length - remaining))
+            stereo = self._stereo[:count]
+            self._route_chunk_at(self.position, stereo, count, flags)
+            self._apply_mono_fold(stereo, count, flags.mono_blending, flags.mono_weights, mono_target)
+            self._apply_loop_crossfades(stereo, count, flags)
+            self._mix_bank.process_in_place(stereo)
+            self._finalize_chunk(stereo, out, written, count, fade)
             written += count
             self.position += count
-            if blending:
+            self._rendered_samples += count
+            if flags.blending:
                 self._blend_offset += count
-            if mono_blending:
+            if flags.mono_blending:
                 self._mono_offset += count
             if stopping:
                 self._stop_offset += count
+            prev_engaged = self._loop_engaged
+            self._advance_loop_wrap()
+            if self._loop_update_pending:
+                self._sync_loop_state()
+                available = self._available_frames(len(out), written, stopping)
+            elif self._loop_engaged != prev_engaged:
+                available = self._available_frames(len(out), written, stopping)
         out[written:] = 0.
-        return self.position == len(self.original) or (stopping and self._stop_offset == length)
+        return (not self._loop_engaged and self.position >= len(self.original)) or (
+            stopping and self._stop_offset == length
+        )

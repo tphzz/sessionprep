@@ -6,6 +6,7 @@ import os
 import re
 import sys
 from bisect import bisect_right
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from hashlib import file_digest, sha256
 from typing import Any
@@ -797,6 +798,38 @@ def _band_stop(length: int, samplerate: int, cutoff_hz: float) -> int:
     return bisect_right(range(length // 2 + 1), cutoff_hz, key=lambda k: k * samplerate / length)
 
 
+def _zoom_dft_low_bins(ac: np.ndarray, n: int, last: int) -> np.ndarray:
+    """Evaluate low-frequency DFT bins [1..last] in cache-friendly parallel blocks."""
+    from scipy.signal import ZoomFFT
+
+    width = 32768
+    transform = ZoomFFT(width, [1 / n, (last + 1) / n], m=last, fs=1)
+    radians = -2j * np.pi * np.arange(1, last + 1) / n
+    starts = list(range(0, n, width))
+
+    def _accumulate(sub_starts: list[int]) -> np.ndarray:
+        acc = np.zeros(last, dtype=np.complex128)
+        for start in sub_starts:
+            block = ac[start:start + width]
+            if block.size < width:
+                block = np.pad(block, (0, width - block.size))
+            acc += transform(block) * np.exp(start * radians)
+        return acc
+
+    workers = min(8, os.cpu_count() or 1, len(starts))
+    if workers > 1 and len(starts) >= 4:
+        groups = [starts[i::workers] for i in range(workers)]
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            partials = list(pool.map(_accumulate, groups))
+        bins = np.zeros(last, dtype=np.complex128)
+        for part in partials:
+            bins += part
+    else:
+        bins = _accumulate(starts)
+    bins /= n
+    return bins
+
+
 def _whole_subsonic_ratio(ac: np.ndarray, samplerate: int, cutoff_hz: float, silence_rms: float) -> float:
     """Power in whole-record DFT bins through the cutoff, relative to all AC power."""
     n = len(ac)
@@ -814,19 +847,8 @@ def _whole_subsonic_ratio(ac: np.ndarray, samplerate: int, cutoff_hz: float, sil
     else:
         # An exact-length FFT of a multi-minute, prime-length stem can need
         # several times the source's memory. Evaluate only the low-frequency
-        # DFT bins in bounded blocks on the same whole-file frequency grid.
-        from scipy.signal import ZoomFFT
-
-        width = 65536
-        transform = ZoomFFT(width, [1 / n, (last + 1) / n], m=last, fs=1)
-        radians = -2j * np.pi * np.arange(1, last + 1) / n
-        bins = np.zeros(last, dtype=np.complex128)
-        for start in range(0, n, width):
-            block = ac[start:start + width]
-            if block.size < width:
-                block = np.pad(block, (0, width - block.size))
-            bins += transform(block) * np.exp(start * radians)
-        bins /= n
+        # DFT bins in bounded parallel blocks on the same whole-file frequency grid.
+        bins = _zoom_dft_low_bins(ac, n, last)
     # The real signal's negative-frequency bins have the same energy. The
     # all-bin shortcut above already handles Nyquist and the excluded DC.
     band = 2 * np.vdot(bins, bins).real
@@ -991,6 +1013,137 @@ def _stereo_readings(left: np.ndarray, right: np.ndarray):
     return corr, loss, np.maximum(log_l, log_r)
 
 
+def _twosum_shifted_fold(
+    l_blk: np.ndarray, r_blk: np.ndarray, ref: float, f0: float = 0.0
+) -> np.ndarray:
+    """Compute (L + R) - ref + low - f0 with TwoSum rounding-residual recovery."""
+    high = np.add(l_blk, r_blk, dtype=np.float64)
+    virtual_r = high - l_blk
+    low = (l_blk - (high - virtual_r)) + (r_blk - virtual_r)
+    high -= ref
+    high += low
+    if f0 != 0.0:
+        high -= f0
+    return high
+
+
+def _accum_abs_peak(current: float, arr: np.ndarray) -> float:
+    """Propagate max(|arr|) while preserving NaN and +Inf (matching np.maximum)."""
+    return float(np.maximum(current, np.maximum(arr.max(), -arr.min())))
+
+
+def _log_scaled_energy(power: float, scale: float) -> float:
+    """Return log(power * scale**2) preserving NaN and mapping zero power to -inf."""
+    if math.isnan(power) or math.isnan(scale):
+        return math.nan
+    return (math.log(power) + 2.0 * math.log(scale)) if power > 0.0 else -math.inf
+
+
+def _whole_stereo_scales_and_means(
+    left: np.ndarray,
+    right: np.ndarray,
+    refs: tuple[float, float, float, float],
+    chunk: int = 65536,
+) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
+    """Compute exact streaming peak scales and scaled means for whole-file stereo."""
+    ref_l, ref_r, ref_f, f0 = refs
+    n = left.size
+    max_f = max_l = max_r = 0.0
+    raw_f = raw_l = raw_r = 0.0
+    for start in range(0, n, chunk):
+        sl = slice(start, start + chunk)
+        l_blk = np.asarray(left[sl], dtype=np.float64)
+        r_blk = np.asarray(right[sl], dtype=np.float64)
+        f_blk = _twosum_shifted_fold(l_blk, r_blk, ref_f, f0)
+        max_f = _accum_abs_peak(max_f, f_blk)
+        ls, rs = l_blk - ref_l, r_blk - ref_r
+        max_l = _accum_abs_peak(max_l, ls)
+        max_r = _accum_abs_peak(max_r, rs)
+        raw_f += float(np.sum(f_blk))
+        raw_l += float(np.sum(ls))
+        raw_r += float(np.sum(rs))
+
+    sf_v = math.nan if not math.isfinite(max_f) else (max_f if max_f > 0.0 else 1.0)
+    sl_v = math.nan if not math.isfinite(max_l) else (max_l if max_l > 0.0 else 1.0)
+    sr_v = math.nan if not math.isfinite(max_r) else (max_r if max_r > 0.0 else 1.0)
+    need_f = math.isfinite(sf_v) and (sf_v > 1e100 or not math.isfinite(raw_f))
+    need_l = math.isfinite(sl_v) and (sl_v > 1e100 or not math.isfinite(raw_l))
+    need_r = math.isfinite(sr_v) and (sr_v > 1e100 or not math.isfinite(raw_r))
+    if not (need_f or need_l or need_r):
+        mean_f = math.nan if math.isnan(sf_v) else (raw_f / sf_v) / n
+        mean_l = math.nan if math.isnan(sl_v) else (raw_l / sl_v) / n
+        mean_r = math.nan if math.isnan(sr_v) else (raw_r / sr_v) / n
+        return (sf_v, sl_v, sr_v), (mean_f, mean_l, mean_r)
+    sum_f = sum_l = sum_r = 0.0
+    for start in range(0, n, chunk):
+        sl = slice(start, start + chunk)
+        l_blk = np.asarray(left[sl], dtype=np.float64)
+        r_blk = np.asarray(right[sl], dtype=np.float64)
+        if need_f:
+            sum_f += float(np.sum(_twosum_shifted_fold(l_blk, r_blk, ref_f, f0) / sf_v))
+        if need_l:
+            sum_l += float(np.sum((l_blk - ref_l) / sl_v))
+        if need_r:
+            sum_r += float(np.sum((r_blk - ref_r) / sr_v))
+    mean_f = (sum_f / n) if need_f else (math.nan if math.isnan(sf_v) else (raw_f / sf_v) / n)
+    mean_l = (sum_l / n) if need_l else (math.nan if math.isnan(sl_v) else (raw_l / sl_v) / n)
+    mean_r = (sum_r / n) if need_r else (math.nan if math.isnan(sr_v) else (raw_r / sr_v) / n)
+    return (sf_v, sl_v, sr_v), (mean_f, mean_l, mean_r)
+
+
+def _whole_stereo_reading(left: np.ndarray, right: np.ndarray) -> tuple[float, float, float]:
+    """Streaming TwoSum whole-track stereo correlation and mono loss (bounded memory)."""
+    chunk = 65536
+    ref_l = float(np.float64(left[0]))
+    ref_r = float(np.float64(right[0]))
+    with np.errstate(over="ignore", invalid="ignore"):
+        ref_f = float(np.float64(ref_l) + np.float64(ref_r))
+        f0 = float(_twosum_shifted_fold(np.asarray(left[:1], dtype=np.float64),
+                                        np.asarray(right[:1], dtype=np.float64), ref_f)[0])
+        refs = (ref_l, ref_r, ref_f, f0)
+        (sf_v, sl_v, sr_v), (mean_f, mean_l, mean_r) = _whole_stereo_scales_and_means(
+            left, right, refs, chunk
+        )
+        if math.isnan(sf_v) and math.isnan(sl_v) and math.isnan(sr_v):
+            return math.nan, math.nan, math.nan
+        pf = math.nan if math.isnan(sf_v) else 0.0
+        pl = math.nan if math.isnan(sl_v) else 0.0
+        pr = math.nan if math.isnan(sr_v) else 0.0
+        dot_lr = math.nan if (math.isnan(sl_v) or math.isnan(sr_v)) else 0.0
+        for start in range(0, left.size, chunk):
+            sl = slice(start, start + chunk)
+            l_blk = np.asarray(left[sl], dtype=np.float64)
+            r_blk = np.asarray(right[sl], dtype=np.float64)
+            if not math.isnan(sf_v):
+                f_ac = _twosum_shifted_fold(l_blk, r_blk, ref_f, f0) / sf_v - mean_f
+                pf += float(np.dot(f_ac, f_ac))
+            l_ac = ((l_blk - ref_l) / sl_v - mean_l) if not math.isnan(sl_v) else None
+            r_ac = ((r_blk - ref_r) / sr_v - mean_r) if not math.isnan(sr_v) else None
+            if l_ac is not None:
+                pl += float(np.dot(l_ac, l_ac))
+            if r_ac is not None:
+                pr += float(np.dot(r_ac, r_ac))
+            if l_ac is not None and r_ac is not None:
+                dot_lr += float(np.dot(l_ac, r_ac))
+
+    with np.errstate(divide="ignore", invalid="ignore"):
+        log_fold = _log_scaled_energy(pf, sf_v)
+        log_l = _log_scaled_energy(pl, sl_v)
+        log_r = _log_scaled_energy(pr, sr_v)
+        denom = math.sqrt(pl) * math.sqrt(pr) if (pl >= 0.0 and pr >= 0.0) else math.nan
+        corr = float(np.clip(dot_lr / denom, -1.0, 1.0)) if (math.isfinite(denom) and denom > 0.0) else math.nan
+        log_stereo = float(np.logaddexp(log_l, log_r))
+        if math.isnan(log_stereo) or math.isnan(log_fold):
+            loss = math.nan
+        elif math.isinf(log_stereo) and log_stereo < 0.0:
+            loss = 0.0
+        elif math.isinf(log_fold) and log_fold < 0.0:
+            loss = math.inf
+        else:
+            loss = max(0.0, (10.0 / math.log(10.0)) * (log_stereo + math.log(2.0) - log_fold))
+    return corr, loss, float(np.maximum(log_l, log_r))
+
+
 def windowed_stereo_correlation(
     left: np.ndarray,
     right: np.ndarray,
@@ -1010,9 +1163,17 @@ def windowed_stereo_correlation(
             or left.size != right.size or samplerate <= 0):
         return math.nan, 0.0, []
 
-    whole = _stereo_readings(left[None, :], right[None, :])
+    if left.size > 131072:
+        whole_corr, whole_loss, whole_log_e = _whole_stereo_reading(left, right)
+        whole = (
+            np.array([whole_corr], dtype=np.float64),
+            np.array([whole_loss], dtype=np.float64),
+            np.array([whole_log_e], dtype=np.float64),
+        )
+    else:
+        whole = _stereo_readings(left[None, :], right[None, :])
+        whole_corr, whole_loss = float(whole[0][0]), float(whole[1][0])
     results: list[tuple[int, int, float, float]] = []
-    whole_corr, whole_loss = float(whole[0][0]), float(whole[1][0])
     if not include_windows:
         return whole_corr, whole_loss, results
 
@@ -1021,7 +1182,7 @@ def windowed_stereo_correlation(
     while start < left.size:
         # Group equal-length windows. The final partial window uses only its real frames.
         size = min(width, left.size - start)
-        count = min(max(1, 65536 // size), (left.size - start) // size)
+        count = min(max(1, 131072 // size), (left.size - start) // size)
         end = start + count * size
         if size == left.size:
             readings = whole

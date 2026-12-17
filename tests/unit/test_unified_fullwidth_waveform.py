@@ -489,3 +489,47 @@ def test_phase3_multi_mid_playback_toggle_empty_selection_and_nonfinite_guard(qa
         page.deleteLater()
         host.deleteLater()
         qapp.processEvents()
+
+
+def test_waveform_header_status_chips_keep_vertical_breathing_room(qapp: QApplication) -> None:
+    """Header status chips stay vertically centered with clear top/bottom clearance inside the 32 px bar."""
+    panel = WaveformPanel(analysis_mode=True)
+    badge = WaveformPanel.make_multi_track_badge(panel)
+    panel.set_header_status_badge(badge)
+    daw_page = DawSetupPage()
+    try:
+        panel.resize(1100, 120)
+        panel.show()
+        panel.spec_action.trigger()
+        panel.set_spectrogram_progress(0.5)
+        badge.setText("12 tracks (21 ch) \u00b7 Summed monitor")
+        badge.setProperty("wantedVisible", True)
+        badge.show()
+
+        daw_page.resize(1100, 300)
+        daw_page.show()
+        daw_page.wf_panel.set_expanded(True)
+        daw_page.strip_badge_label.setText("2 tracks (3 ch) \u00b7 Summed monitor")
+        daw_page.strip_badge_label.setProperty("wantedVisible", True)
+        daw_page.strip_badge_label.show()
+        for _ in range(3):
+            qapp.processEvents()
+
+        header_h = panel.preview_header.height()
+        for chip in (badge, panel.spec_progress_label, panel.freq_scale_pill):
+            geo = chip.geometry()
+            assert geo.height() < header_h - 6
+            assert geo.top() >= 3
+            assert geo.bottom() <= header_h - 3
+
+        daw_header_h = daw_page.wf_panel.preview_header.height()
+        strip_geo = daw_page.strip_badge_label.geometry()
+        assert strip_geo.height() < daw_header_h - 6
+        assert strip_geo.top() >= 3
+        assert strip_geo.bottom() <= daw_header_h - 3
+    finally:
+        daw_page.close()
+        daw_page.deleteLater()
+        panel.close()
+        panel.deleteLater()
+        qapp.processEvents()

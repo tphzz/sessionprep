@@ -47,12 +47,16 @@ from .protools_prefs import (
     install_protools_trim_plugin_wiring,
     install_strip_silence_wiring,
 )
+from .cubase_prefs import CubaseTemplatesWidget, build_cubase_trim_info_row, install_cubase_trim_wiring
 from .logic_prefs import LogicTemplatesWidget, build_logic_trim_info_row, install_logic_trim_wiring
 from .reaper_prefs import ReaperTemplatesWidget, install_reaper_trim_wiring
+from .studiopro_prefs import StudioProTemplatesWidget, install_studiopro_trim_wiring
 from .signal_chain_preview import (
+    build_cubase_signal_chain_preview,
     build_dawproject_signal_chain_preview,
     build_logic_signal_chain_preview,
     build_reaper_signal_chain_preview,
+    build_studiopro_signal_chain_preview,
 )
 
 
@@ -129,7 +133,7 @@ class GroupsTableWidget(QWidget):
         gh.setSectionResizeMode(4, QHeaderView.ResizeMode.Interactive)
         gh.resizeSection(4, 130)
         gh.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
-        gh.resizeSection(5, 104)
+        gh.resizeSection(5, 108)
         gh.setSectionResizeMode(6, QHeaderView.ResizeMode.Interactive)
         gh.resizeSection(6, 190)
         self._table.cellChanged.connect(self._on_cell_changed)
@@ -729,29 +733,48 @@ def _register_daw_pages(
             install_protools_strip_silence_wiring(pg, pt_widgets)
             install_protools_trim_plugin_wiring(pg, pt_widgets)
         elif dp.id == "reaper":
-            rp_widget = ReaperTemplatesWidget()
-            rp_widget.set_templates(dp_sections.get(dp.id, {}).get("reaper_templates", []))
-            daw_custom_widgets["reaper"] = rp_widget
-            cards = getattr(pg, "_section_cards", {})
-            general_card = cards.get("General & Mix Templates")
-            if general_card is not None:
-                general_card.add_extra_widget(rp_widget)
-            else:
-                pg.layout().insertWidget(pg.layout().count() - 1, rp_widget)
-            rp_widgets = widgets_dict.get(section_key, [])
-            install_reaper_trim_wiring(rp_widgets)
-            install_strip_silence_wiring(pg, rp_widgets, prefix="reaper_strip_")
-            rp_preview = build_reaper_signal_chain_preview(rp_widgets)
-            gain_card = cards.get("Gain Staging & Slot 1 Trim (JSFX / VST3)")
-            if gain_card is not None:
-                gain_card.add_extra_widget(rp_preview)
-            pg._signal_chain_preview = rp_preview
+            daw_custom_widgets["reaper"] = _attach_reaper_prefs_widgets(
+                pg, dp_sections.get(dp.id, {}), widgets_dict.get(section_key, [])
+            )
         elif dp.id == "logic":
             daw_custom_widgets["logic"] = _attach_logic_prefs_widgets(
                 pg, dp_sections.get(dp.id, {}), widgets_dict.get(section_key, [])
             )
+        elif dp.id == "studiopro":
+            daw_custom_widgets["studiopro"] = _attach_studiopro_prefs_widgets(
+                pg, dp_sections.get(dp.id, {}), widgets_dict.get(section_key, [])
+            )
+        elif dp.id == "cubase":
+            daw_custom_widgets["cubase"] = _attach_cubase_prefs_widgets(
+                pg, dp_sections.get(dp.id, {}), widgets_dict.get(section_key, [])
+            )
         register_page(child, pg, section_key)
     return daw_custom_widgets
+
+
+def _attach_reaper_prefs_widgets(
+    pg: QWidget,
+    section_cfg: dict[str, Any],
+    rp_widgets: list[tuple[str, QWidget]],
+) -> ReaperTemplatesWidget:
+    rp_widget = ReaperTemplatesWidget()
+    rp_widget.set_templates(section_cfg.get("reaper_templates", []))
+    cards = getattr(pg, "_section_cards", {})
+    general_card = cards.get("General & Mix Templates")
+    if general_card is not None:
+        general_card.add_extra_widget(rp_widget)
+    else:
+        pg_layout = pg.layout()
+        if isinstance(pg_layout, QVBoxLayout):
+            pg_layout.insertWidget(pg_layout.count() - 1, rp_widget)
+    install_reaper_trim_wiring(rp_widgets)
+    install_strip_silence_wiring(pg, rp_widgets, prefix="reaper_strip_")
+    rp_preview = build_reaper_signal_chain_preview(rp_widgets)
+    gain_card = cards.get("Gain Staging & Slot 1 Trim (JSFX / VST3)")
+    if gain_card is not None:
+        gain_card.add_extra_widget(rp_preview)
+    pg._signal_chain_preview = rp_preview  # type: ignore[attr-defined]
+    return rp_widget
 
 
 def _attach_logic_prefs_widgets(
@@ -778,6 +801,57 @@ def _attach_logic_prefs_widgets(
         gain_card.add_extra_widget(lp_preview)
     pg._signal_chain_preview = lp_preview  # type: ignore[attr-defined]
     return lp_widget
+
+
+def _attach_studiopro_prefs_widgets(
+    pg: QWidget,
+    section_cfg: dict[str, Any],
+    sp_widgets: list[tuple[str, QWidget]],
+) -> StudioProTemplatesWidget:
+    sp_widget = StudioProTemplatesWidget()
+    sp_widget.set_templates(section_cfg.get("studiopro_templates", []))
+    cards = getattr(pg, "_section_cards", {})
+    general_card = cards.get("General & Mix Templates")
+    if general_card is not None:
+        general_card.add_extra_widget(sp_widget)
+    else:
+        pg_layout = pg.layout()
+        if isinstance(pg_layout, QVBoxLayout):
+            pg_layout.insertWidget(pg_layout.count() - 1, sp_widget)
+    install_studiopro_trim_wiring(sp_widgets)
+    install_strip_silence_wiring(pg, sp_widgets, prefix="studiopro_strip_")
+    sp_preview = build_studiopro_signal_chain_preview(sp_widgets)
+    gain_card = cards.get("Gain Staging & Pre-Insert Trim (InputFX / Mixtool)")
+    if gain_card is not None:
+        gain_card.add_extra_widget(sp_preview)
+    pg._signal_chain_preview = sp_preview  # type: ignore[attr-defined]
+    return sp_widget
+
+
+def _attach_cubase_prefs_widgets(
+    pg: QWidget,
+    section_cfg: dict[str, Any],
+    cb_widgets: list[tuple[str, QWidget]],
+) -> CubaseTemplatesWidget:
+    cb_widget = CubaseTemplatesWidget()
+    cb_widget.set_templates(section_cfg.get("cubase_templates", []))
+    cards = getattr(pg, "_section_cards", {})
+    general_card = cards.get("General & Mix Templates")
+    if general_card is not None:
+        general_card.add_extra_widget(cb_widget)
+    else:
+        pg_layout = pg.layout()
+        if isinstance(pg_layout, QVBoxLayout):
+            pg_layout.insertWidget(pg_layout.count() - 1, cb_widget)
+    install_cubase_trim_wiring(cb_widgets)
+    install_strip_silence_wiring(pg, cb_widgets, prefix="cubase_strip_")
+    cb_preview = build_cubase_signal_chain_preview(cb_widgets)
+    gain_card = cards.get("Gain Staging & Pre-Gain (Channel Strip)")
+    if gain_card is not None:
+        gain_card.add_extra_widget(build_cubase_trim_info_row())
+        gain_card.add_extra_widget(cb_preview)
+    pg._signal_chain_preview = cb_preview  # type: ignore[attr-defined]
+    return cb_widget
 
 
 def build_config_pages(
@@ -913,6 +987,10 @@ def read_config_widgets(
             section["reaper_templates"] = daw_custom_widgets["reaper"].get_templates()
         elif dp.id == "logic" and "logic" in daw_custom_widgets:
             section["logic_templates"] = daw_custom_widgets["logic"].get_templates()
+        elif dp.id == "studiopro" and "studiopro" in daw_custom_widgets:
+            section["studiopro_templates"] = daw_custom_widgets["studiopro"].get_templates()
+        elif dp.id == "cubase" and "cubase" in daw_custom_widgets:
+            section["cubase_templates"] = daw_custom_widgets["cubase"].get_templates()
 
         daw_procs[dp.id] = section
     cfg["daw_processors"] = daw_procs

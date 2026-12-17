@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtCore import QEvent, QObject, QSize, Qt, Signal
 from PySide6.QtWidgets import (
+    QAbstractButton,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -139,7 +140,7 @@ class _MixBandCell(QFrame):
         self.solo_btn.setObjectName("mixBandSoloBtn")
         self.solo_btn.setCheckable(True)
         self.solo_btn.setFixedSize(18, 18)
-        self.solo_btn.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.solo_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self.solo_btn.setAccessibleName(f"Solo {spec.name}")
         self.solo_btn.setToolTip(
             f"Solo {spec.name} ({spec.range_label} Hz) — monitoring only "
@@ -152,7 +153,7 @@ class _MixBandCell(QFrame):
         self.mute_btn.setObjectName("mixBandMuteBtn")
         self.mute_btn.setCheckable(True)
         self.mute_btn.setFixedSize(18, 18)
-        self.mute_btn.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.mute_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self.mute_btn.setAccessibleName(f"Mute {spec.name}")
         self.mute_btn.setToolTip(
             f"Mute {spec.name} ({spec.range_label} Hz) — Mute overrides Solo "
@@ -227,6 +228,8 @@ class MixBandStrip(QWidget):
         self.cells: list[_MixBandCell] = []
         for spec in MIX_BANDS:
             cell = _MixBandCell(spec, self._grid_host)
+            cell.solo_btn.installEventFilter(self)
+            cell.mute_btn.installEventFilter(self)
             cell.solo_toggled.connect(self._on_solo_clicked)
             cell.mute_toggled.connect(self._on_mute_clicked)
             self.cells.append(cell)
@@ -235,7 +238,8 @@ class MixBandStrip(QWidget):
         self.reset_btn.setObjectName("mixBandResetBtn")
         self.reset_btn.setText("Reset")
         self.reset_btn.setEnabled(False)
-        self.reset_btn.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.reset_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.reset_btn.installEventFilter(self)
         self.reset_btn.setAccessibleName("Reset mix-band filters")
         self.reset_btn.setToolTip("Reset all mix-band Solo/Mute filters (bit-exact neutral bypass)")
         self.reset_btn.clicked.connect(self.reset)
@@ -243,6 +247,15 @@ class MixBandStrip(QWidget):
 
         self._apply_layout_mode("wide")
         self._sync_ui()
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if (
+            event.type() == QEvent.Type.MouseButtonPress
+            and isinstance(watched, QAbstractButton)
+            and watched.hasFocus()
+        ):
+            watched.clearFocus()
+        return super().eventFilter(watched, event)
 
     @property
     def state(self) -> MixBandState:
@@ -263,6 +276,14 @@ class MixBandStrip(QWidget):
     def reset(self) -> None:
         if self._state.has_override:
             self.set_state(NEUTRAL_MIX_BANDS, emit=True)
+
+    def toggle_solo(self, index: int) -> None:
+        """Toggle Solo on band *index* (used by both strip cells and right gutter)."""
+        self._on_solo_clicked(index)
+
+    def toggle_mute(self, index: int) -> None:
+        """Toggle Mute on band *index* (used by both strip cells and right gutter)."""
+        self._on_mute_clicked(index)
 
     def _on_solo_clicked(self, index: int) -> None:
         self.set_state(self._state.toggle_solo(index), emit=True)

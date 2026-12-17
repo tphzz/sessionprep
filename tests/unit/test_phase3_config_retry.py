@@ -388,6 +388,8 @@ def test_pending_fetch_failure_reports_the_processor_that_started_it(
         _field(dialog._cfg_widgets, "protools_enabled").setChecked(False)
         dict(dialog._cfg_widgets["daw_processors.reaper"])["reaper_enabled"].setChecked(False)
         dict(dialog._cfg_widgets["daw_processors.logic"])["logic_enabled"].setChecked(False)
+        dict(dialog._cfg_widgets["daw_processors.studiopro"])["studiopro_enabled"].setChecked(False)
+        dict(dialog._cfg_widgets["daw_processors.cubase"])["cubase_enabled"].setChecked(False)
 
     _save_preferences(window, monkeypatch, _disable_all_daws)
     assert window.state.active_daw_processor is None

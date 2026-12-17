@@ -23,7 +23,6 @@ from sessionpreplib.repair_verification import (
 from sessionpreplib.triage import TRIAGE_FILTER_ALL, VALID_TRIAGE_FILTERS, EffectiveTriage
 
 from ..analysis.worker import AudioLoadWorker
-from ..helpers import fmt_time
 from ..shell import MainWindowShell
 from ..state import WorkspaceState
 from ..tracks.table_widgets import TrackCol, _PHASE_ANALYSIS, _PHASE_SETUP, _PHASE_TOPOLOGY, _TAB_FILE
@@ -202,6 +201,7 @@ class TrackDetailController(QObject):
         self.waveform_context_generation = None
         self.waveform_unavailable_generation = None
         self._wf_panel.reset_mix_bands()
+        self._wf_panel.clear_loop(emit=False)
         self._wf_panel.waveform.set_audio(None, 44100)
         self._summary_view.clear()
         self._file_report.clear()
@@ -782,7 +782,9 @@ class TrackDetailController(QObject):
         self._wf_panel.set_expanded(True)
         self.apply_pending_detector_visualization()
         self._file_report.restore_reading_anchor(anchor)
-        self._file_report.focus_report_link("report-visualize", key)
+        self._file_report.focus_report_link(
+            "report-visualize", key, select=self._file_report.last_link_from_keyboard
+        )
 
     def apply_pending_detector_visualization(self) -> None:
         pending = self.pending_detector_visualization
@@ -979,6 +981,22 @@ class TrackDetailController(QObject):
             if callable(setter):
                 setter(state)
 
+    @Slot(object)
+    def on_loop_changed(self, _state: Any) -> None:
+        if self.is_phase_active() and self._playback is not None:
+            setter = getattr(self._playback, "set_loop_range", None)
+            if callable(setter):
+                setter(self._wf_panel.effective_loop_samples())
+
+    @Slot(int)
+    def on_loop_region_committed(self, loop_start: int) -> None:
+        if not self.is_phase_active():
+            return
+        self.update_time_label(loop_start)
+        preview = self._repair_preview
+        if self._playback.is_playing or (preview and preview.pending_play is not None):
+            self.on_waveform_seek(loop_start)
+
     # ── Playback coordination ────────────────────────────────────────────
 
     def is_phase_active(self) -> bool:
@@ -1017,12 +1035,12 @@ class TrackDetailController(QObject):
             self.play()
 
     @Slot()
-    def play(self) -> None:
+    def play(self, *, preserve_cursor: bool = False) -> None:
         if self.multi_wf.active:
             if not self.multi_wf.can_play:
                 return
             self.stop()
-            self.multi_wf.play()
+            self.multi_wf.play(preserve_cursor=preserve_cursor)
             return
         track = self._state.current_track
         if track is None:
@@ -1032,8 +1050,13 @@ class TrackDetailController(QObject):
         if (preview and audition is None) or (audition is None and track.audio_data is None):
             return
         self.stop()
-        start = self._wf_panel.waveform._cursor_sample
+        cursor = self._wf_panel.waveform._cursor_sample
+        start = cursor if preserve_cursor else self._wf_panel.resolve_play_start(cursor)
+        if start != cursor:
+            self._wf_panel.waveform.set_cursor(start)
+            self.update_time_label(start)
         mode, channel = self._wf_panel.play_route
+        loop_range = self._wf_panel.effective_loop_samples()
         if audition is None or preview is None:
             self._playback.play(
                 track.audio_data,
@@ -1043,6 +1066,7 @@ class TrackDetailController(QObject):
                 channel=channel,
                 mono_fold=self._wf_panel.mono_fold,
                 mix_bands=self._wf_panel.mix_band_state,
+                loop_range=loop_range,
             )
         else:
             preview.play(start, mode, channel)
@@ -1108,7 +1132,7 @@ class TrackDetailController(QObject):
         elif self._playback.is_playing:
             self._playback.stop()
             self._wf_panel.waveform.set_cursor(sample_index)
-            self.play()
+            self.play(preserve_cursor=True)
         self.update_time_label(sample_index)
 
     def update_time_label(self, sample_pos: int = 0) -> None:
@@ -1117,9 +1141,6 @@ class TrackDetailController(QObject):
             return
         track = self._state.current_track
         if track is None or track.samplerate <= 0:
-            self._wf_panel.time_label.setText("00:00 / 00:00")
+            self._wf_panel.set_time_readout(0, 0, 0, show_samples=True)
             return
-        sr = track.samplerate
-        self._wf_panel.time_label.setText(
-            f"{fmt_time(sample_pos / sr)} / {fmt_time(track.total_samples / sr)}  \u2022  {sample_pos:,}"
-        )
+        self._wf_panel.set_time_readout(sample_pos, track.total_samples, track.samplerate, show_samples=True)

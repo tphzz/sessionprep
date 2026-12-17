@@ -16,7 +16,6 @@ from shiboken6 import isValid
 from sessionpreplib.monitor import DEFAULT_MONITOR_PAN_LAW, parse_monitor_pan_law_db
 
 from ..analysis.worker import DecodedAudioCacheEntry, TopoMultiAudioWorker
-from ..helpers import fmt_time
 from ..waveform.compute import WaveformLoadWorker
 from ..waveform.peakcache import compose_multi_peaks, peak_source_key
 from ..waveform.panel import WaveformPanel
@@ -352,13 +351,18 @@ class Phase2MultiWaveformCoordinator(QObject):
     def can_play(self) -> bool:
         return self.active and self._cached_playback is not None
 
-    def play(self) -> None:
+    def play(self, *, preserve_cursor: bool = False) -> None:
         if not self.can_play or self._cached_playback is None:
             return
-        start = self._wf_panel.waveform._cursor_sample
+        cursor = self._wf_panel.waveform._cursor_sample
+        start = cursor if preserve_cursor else self._wf_panel.resolve_play_start(cursor)
+        if start != cursor:
+            self._wf_panel.waveform.set_cursor(start)
+            self.update_time_label(start)
         mode, channel = self._wf_panel.play_route
         mono_fold = self._wf_panel.mono_fold
         mix_bands = self._wf_panel.mix_band_state
+        loop_range = self._wf_panel.effective_loop_samples()
         if (
             self._cached_display is not None
             and mode == "channel_as_is"
@@ -378,10 +382,17 @@ class Phase2MultiWaveformCoordinator(QObject):
                     channel=side,
                     mono_fold=mono_fold,
                     mix_bands=mix_bands,
+                    loop_range=loop_range,
                 )
             else:
                 self._playback.play(
-                    lane, self._cached_sr, start, mode="mono", channel=None, mix_bands=mix_bands
+                    lane,
+                    self._cached_sr,
+                    start,
+                    mode="mono",
+                    channel=None,
+                    mix_bands=mix_bands,
+                    loop_range=loop_range,
                 )
         else:
             self._playback.play(
@@ -392,6 +403,7 @@ class Phase2MultiWaveformCoordinator(QObject):
                 channel=channel,
                 mono_fold=mono_fold,
                 mix_bands=mix_bands,
+                loop_range=loop_range,
             )
         if self._playback.is_playing:
             self._wf_panel.play_btn.setEnabled(False)
@@ -402,11 +414,9 @@ class Phase2MultiWaveformCoordinator(QObject):
         total = wf._total_samples
         sr = self._cached_sr if self._cached_display is not None else wf._samplerate
         if total <= 0 or sr <= 0:
-            self._wf_panel.time_label.setText("00:00 / 00:00")
+            self._wf_panel.set_time_readout(0, 0, 0, show_samples=True)
             return
-        self._wf_panel.time_label.setText(
-            f"{fmt_time(sample_pos / sr)} / {fmt_time(total / sr)}  \u2022  {sample_pos:,}"
-        )
+        self._wf_panel.set_time_readout(sample_pos, total, sr, show_samples=True)
 
     def _set_badge(self, text: str) -> None:
         if self._wf_panel is None:
