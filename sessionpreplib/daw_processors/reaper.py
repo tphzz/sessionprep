@@ -11,7 +11,7 @@ from pathlib import Path
 import shutil
 from typing import Any
 
-from ..daw_processor import DawProcessor
+from ..daw_processor import DawProcessor, StageProgress
 from ..file_io import atomic_writer
 from ..models import DawCommand, DawCommandResult, ParamSpec, ReaperDawState, SessionContext, TrackContext
 from ..signal_flow import (
@@ -304,13 +304,18 @@ def _allocate_media_rel_path(
 def _stage_media_files(
     rpp_dir: Path,
     staged_files: list[tuple[str, str]],
+    *,
+    progress: StageProgress | None = None,
 ) -> None:
     """Copy resolved audio files into ``<rpp_dir>/Media/`` with size verification."""
     if not staged_files:
         return
     media_dir = rpp_dir / "Media"
     media_dir.mkdir(parents=True, exist_ok=True)
-    for src_path, rel_path in staged_files:
+    total = len(staged_files)
+    for idx, (src_path, rel_path) in enumerate(staged_files):
+        if progress is not None:
+            progress.step(0.72, 0.95, idx, total, f"Staging media ({idx + 1}/{total}): {Path(rel_path).name}\u2026")
         dest = rpp_dir / Path(rel_path)
         if os.path.normcase(os.path.realpath(src_path)) == os.path.normcase(os.path.realpath(str(dest))):
             continue
@@ -886,7 +891,10 @@ class ReaperDawProcessor(DawProcessor):
         compute_strips: bool,
         progress_cb: Callable[[int, int, str], None] | None = None,
         cancel_cb: Callable[[], bool] | None = None,
+        stage_progress: StageProgress | None = None,
     ) -> tuple[RppChunk, list[_ReaperLeafRecord], list[tuple[str, str]], SignalFlowGraph | None, list[str], list[str], dict[str, float]]:
+        if stage_progress is not None:
+            stage_progress.emit(0.03, "Preparing blank REAPER project\u2026" if self._is_blank_project else "Loading REAPER template\u2026")
         if self._is_blank_project:
             rates = [int(t.samplerate) for t in session.output_tracks if t.samplerate and t.samplerate > 0]
             root = _build_blank_rpp_root(rates[0] if rates else 48000, opts.pan_law_db)
@@ -905,12 +913,16 @@ class ReaperDawProcessor(DawProcessor):
         used_names_lc = {"master"} | {
             track_name(t).strip().lower() for t in root.find_chunks("TRACK") if track_name(t).strip()
         }
+        if stage_progress is not None:
+            stage_progress.emit(0.10, "Analyzing track layout and Strip Silence\u2026")
         records, staged_media = self._resolve_leaf_records(
             session, opts, donors, results, compute_strips=compute_strips, used_names_lc=used_names_lc,
         )
         if not records:
             return root, records, staged_media, None, [], [], {}
 
+        if stage_progress is not None:
+            stage_progress.emit(0.24, f"Building {len(records)} REAPER tracks and routing\u2026")
         leaf_by_uid, protected_uids = self._insert_leaf_nodes(session, tree, records, opts, donors)
         removed_folders: list[str] = []
         removed_buses: list[str] = []
@@ -926,10 +938,13 @@ class ReaperDawProcessor(DawProcessor):
         replace_project_tracks(root, [nd.chunk for nd in flat_nodes])
         root.set_line("RECORD_PATH", ["Media", ""])
 
+        sf_cb = stage_progress.sub_callback(0.30, 0.65, prefix="Computing Signal Flow: ") if stage_progress is not None else progress_cb
         graph, final_faders = self._apply_signal_flow(
             root, session, leaf_by_uid, opts, donors, results,
-            progress_cb=progress_cb, cancel_cb=cancel_cb,
+            progress_cb=sf_cb, cancel_cb=cancel_cb,
         )
+        if stage_progress is not None:
+            stage_progress.emit(0.68, "Applied bus trims and faders\u2026")
         return root, records, staged_media, graph, removed_folders, removed_buses, final_faders
 
     def _apply_signal_flow(
@@ -1034,21 +1049,22 @@ class ReaperDawProcessor(DawProcessor):
                 )]
         opts = self._stage_options_from_session(session)
         results: list[DawCommandResult] = []
-        if progress_cb:
-            progress_cb(0, 1, "Building REAPER project\u2026")
+        progress = StageProgress(progress_cb)
+        progress.emit(0.01, "Building REAPER project\u2026")
         try:
             replace_existing = not session.config.get("_batch_transfer", False)
             if not replace_existing and path.exists():
                 raise FileExistsError(f"Output file already exists: {path}")
             root, records, staged_media, graph, removed_folders, removed_buses, final_faders = self._assemble_project_ast(
-                session, opts, results, compute_strips=True,
+                session, opts, results, compute_strips=True, stage_progress=progress,
             )
             if not records:
                 session.daw_command_log.extend(results)
                 return results
             rpp_text = serialize_rpp(root)
             path.parent.mkdir(parents=True, exist_ok=True)
-            _stage_media_files(path.parent, staged_media)
+            _stage_media_files(path.parent, staged_media, progress=progress)
+            progress.emit(0.96, f"Saving {path.name}\u2026")
             with atomic_writer(path, binary=False, replace_existing=replace_existing) as stream:
                 stream.write(rpp_text)
             if graph is not None:
@@ -1056,8 +1072,7 @@ class ReaperDawProcessor(DawProcessor):
             self._append_transfer_results(
                 results, records, final_faders, removed_folders, removed_buses, output_path,
             )
-            if progress_cb:
-                progress_cb(1, 1, f"Saved {path.name}")
+            progress.emit(1.0, f"Saved {path.name}")
         except Exception as exc:
             for r in results:
                 if r.success:

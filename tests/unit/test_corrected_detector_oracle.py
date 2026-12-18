@@ -104,7 +104,7 @@ def test_partial_subsonic_repair_keeps_only_the_affected_channel_and_band(tmp_pa
     assert not track.corrected_analysis.results["ultrasonic"].applicable
 
 
-def test_repair_can_introduce_a_clipping_run_before_output_trim(tmp_path):
+def test_repair_overshoot_in_float_is_reported_as_unclipped_headroom_info(tmp_path):
     rate = 48000
     time = np.arange(6 * rate) / rate
     audio = np.where(time < 3.0, 0.8, -0.8)
@@ -113,35 +113,60 @@ def test_repair_can_introduce_a_clipping_run_before_output_trim(tmp_path):
     before = track.detector_results["clipping"]
     after = track.corrected_analysis.results["clipping"]
     assert before.severity == Severity.CLEAN and before.issues == []
-    assert after.severity == Severity.PROBLEM and after.data["runs"] == 1
-    assert _locations(after) == [(144000, 145795, None, None, None)]
+    assert after.severity == Severity.INFO
+    assert after.data["is_clipped"] is False
+    assert after.data["runs"] == 0
+    assert after.data["float_over_0dbfs"] is True
+    assert after.data["float_over_runs"] == 1
+    assert _locations(after) == [(144000, 145794, None, None, None)]
     before_peak = 20 * np.log10(float(np.max(np.abs(audio))))
-    after_peak = 20 * np.log10(float(np.max(np.abs(render_corrected(audio, rate, track.repair_recipe)))))
+    rendered = render_corrected(audio, rate, track.repair_recipe)
+    assert abs(float(rendered[145794])) > 1.0001 and abs(float(rendered[145795])) <= 1.0001
+    after_peak = 20 * np.log10(float(np.max(np.abs(rendered))))
     assert before_peak == pytest.approx(20 * np.log10(0.8))
     assert after_peak == pytest.approx(20 * np.log10(1.5997906), abs=0.00001)
+    assert after.data["float_over_peak_db"] == pytest.approx(after_peak, abs=0.02)
     gain = track.processor_results["bimodal_normalize"]
     assert gain.gain_db == -18.0
     assert gain.data["detected_peak_db"] == pytest.approx(after_peak)
 
 
 def test_corrected_eight_bit_source_is_metered_before_reencoding(tmp_path):
-    path = tmp_path / "rail.wav"
-    samples = np.tile([-1 / 128, 0.0], 48000)
-    samples[48000:48003] = 127 / 128
-    sf.write(path, samples, 48000, subtype="PCM_U8")
-    track = load_track(str(path))
-    track.repair_overrides["dc_remove"] = True
+    # Unclipped PCM_U8 source (126/128 < 127/128 rail) shifted above 127/128 by DC removal
+    # must stay unclipped when metered in DOUBLE before re-encoding.
+    clean_path = tmp_path / "near_rail.wav"
+    clean_samples = np.tile([-3 / 128, -1 / 128], 48000)
+    clean_samples[48000:48003] = 126 / 128
+    sf.write(clean_path, clean_samples, 48000, subtype="PCM_U8")
+    clean_track = load_track(str(clean_path))
+    clean_track.repair_overrides["dc_remove"] = True
     pipeline = Pipeline(default_detectors(), default_processors(), {}, max_workers=1)
-    session = SessionContext([track], {})
+    session = SessionContext([clean_track], {})
     pipeline.analyze_phase1(session)
     pipeline.analyze_phase2(session)
     pipeline.plan(session)
-    corrected = render_corrected(samples, 48000, track.repair_recipe)
+    corrected = render_corrected(clean_samples, 48000, clean_track.repair_recipe)
     assert np.all(corrected[48000:48003] > 127 / 128)
-    assert np.max(np.abs(corrected)) < .9999
-    assert track.detector_results["clipping"].data["runs"] == 1
-    assert track.corrected_analysis.results["clipping"].data["runs"] == 0
-    assert track.subtype == "PCM_U8"
+    assert np.max(np.abs(corrected)) < 0.9999
+    assert clean_track.detector_results["clipping"].data["runs"] == 0
+    assert clean_track.corrected_analysis.results["clipping"].data["runs"] == 0
+    assert clean_track.subtype == "PCM_U8"
+
+    # Already-clipped PCM_U8 source (at 127/128 rail) cannot be un-clipped by linear DC removal.
+    clipped_path = tmp_path / "clipped_rail.wav"
+    clipped_samples = np.tile([-1 / 128, 0.0], 48000)
+    clipped_samples[48000:48003] = 127 / 128
+    sf.write(clipped_path, clipped_samples, 48000, subtype="PCM_U8")
+    clipped_track = load_track(str(clipped_path))
+    clipped_track.repair_overrides["dc_remove"] = True
+    session2 = SessionContext([clipped_track], {})
+    pipeline.analyze_phase1(session2)
+    pipeline.analyze_phase2(session2)
+    pipeline.plan(session2)
+    assert clipped_track.detector_results["clipping"].severity == Severity.PROBLEM
+    assert clipped_track.detector_results["clipping"].data["runs"] == 1
+    assert clipped_track.corrected_analysis.results["clipping"].severity == Severity.PROBLEM
+    assert clipped_track.corrected_analysis.results["clipping"].data["runs"] == 1
 
 
 def test_right_only_output_does_not_inherit_discarded_left_clipping(tmp_path):
@@ -170,7 +195,11 @@ def test_right_only_output_does_not_inherit_discarded_left_clipping(tmp_path):
         assert meter.analyze(rendered).issues == []
 
     for results in (source.detector_results, source.corrected_analysis.results):
-        assert _locations(results["clipping"]) == [(6001, 6008, 0, None, None)]
+        clip_r = results["clipping"]
+        assert clip_r.severity == Severity.PROBLEM
+        assert clip_r.data["is_clipped"] is True
+        assert clip_r.data["runs"] == 1
+        assert _locations(clip_r) == [(6001, 6008, 0, None, None)]
     if "clipping" in output.detector_results:
         assert output.detector_results["clipping"].severity == Severity.CLEAN
         assert output.detector_results["clipping"].issues == []

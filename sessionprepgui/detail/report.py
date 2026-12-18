@@ -167,7 +167,7 @@ def _render_summary_triage_rows(
         track = tracks.get(it.track_filename) if it.track_filename else None
         if track is not None and it.detector_id == "clipping" and not it.auto_cleared:
             res = detector_check(track, "clipping", pending=bool(track._cache.get("repair_verification_pending"))).remaining_result
-            if res is not None and isinstance(res.data.get("runs"), int):
+            if res is not None and isinstance(res.data.get("runs"), int) and res.data["runs"] > 0:
                 runs = res.data["runs"]
                 detail = f'{runs} clipped {"range" if runs == 1 else "ranges"}'
         finding = f'<b>{esc(it.title)}</b><br><span style="color:{color};">{label}</span>'
@@ -309,7 +309,7 @@ def _render_legacy_summary_categories(
                           if track and group.get("detector_id") == "clipping" else None)
                 if result is not None and group.get("detector_id") == "clipping":
                     runs = result.data.get("runs")
-                    if isinstance(runs, int):
+                    if isinstance(runs, int) and runs > 0:
                         detail = f'{runs} clipped {"range" if runs == 1 else "ranges"}'
                 finding = f'<b>{esc(group.get("title", ""))}</b><br><span style="color:{color};">{label}</span>'
                 file_text = (f'<b>{esc(filename)}</b><br>' if filename else "")

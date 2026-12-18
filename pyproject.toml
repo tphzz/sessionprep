@@ -7,12 +7,12 @@ license = "LGPL-3.0-or-later"
 requires-python = ">=3.13,<3.14"
 
 dependencies = [
-    "cprlib @ https://github.com/tphzz/cprlib/releases/download/v0.2.1/cprlib-0.2.1-py3-none-any.whl",
+    "cprlib @ https://github.com/tphzz/cprlib/releases/download/v0.3.0/cprlib-0.3.0-py3-none-any.whl",
     "logicxkit>=0.18.0",
     "numpy>=1.26",
     "packaging>=24",
     "ptxlib @ https://github.com/tphzz/ptxlib/archive/8a3b08460ef22d2579cf567823e0b36a940ea052.zip",
-    "songlib @ https://github.com/tphzz/songlib/releases/download/v0.2.0/songlib-0.2.0-py3-none-any.whl",
+    "songlib @ https://github.com/tphzz/songlib/releases/download/v0.2.1/songlib-0.2.1-py3-none-any.whl",
     # 0.14 adds Windows ARM64 wheels with bundled libsndfile.
     "soundfile>=0.14.0",
     "scipy>=1.12",

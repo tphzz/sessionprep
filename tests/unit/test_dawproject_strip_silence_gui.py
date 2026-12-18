@@ -24,7 +24,7 @@ from sessionpreplib.strip_silence import (
     STRIP_SCOPE_OFF,
     StripSilenceParams,
 )
-from sessionprepgui.daw.controller import DawTransferController
+from sessionprepgui.daw.controller import SessionAssemblyController
 from sessionprepgui.prefs.config_pages import GroupsTableWidget
 from sessionprepgui.prefs.dialog import PreferencesDialog
 from sessionprepgui.prefs.section_card import SettingsSectionCard
@@ -211,7 +211,7 @@ def _build_dawproject_controller(
         config=state.flat_config(),
     )
     shell = _DummyShell()
-    ctrl = DawTransferController(
+    ctrl = SessionAssemblyController(
         state, shell, on_capture_session_state=lambda: {}, on_enqueue_batch_item=lambda _i: False, on_is_prepare_running=lambda: False,
     )
     state.session.daw_state["dawproject_0"] = {

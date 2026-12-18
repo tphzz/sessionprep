@@ -241,7 +241,12 @@ def _collect_track_basic_findings(
     if not acc.is_skipped("clipping"):
         clip_r = t.detector_results.get("clipping")
         if clip_r and clip_r.data.get("is_clipped"):
-            acc.add_item(lists["clipping"], t.filename, f"clipping detected ({int(clip_r.data.get('runs', 0))} clipped ranges)")
+            runs = int(clip_r.data.get("runs", 0))
+            noun = "clipped range" if runs == 1 else "clipped ranges"
+            acc.add_item(lists["clipping"], t.filename, f"clipping detected ({runs} {noun})")
+            issue_names.add(t.filename)
+        elif clip_r and clip_r.data.get("float_over_0dbfs"):
+            acc.add_item(lists["float_over"], t.filename, clip_r.summary)
             issue_names.add(t.filename)
     if not acc.is_skipped("dc_offset"):
         dc_r = t.detector_results.get("dc_offset")
@@ -315,6 +320,7 @@ def _route_detector_groups(
     sub_hz = float(session.config.get("subsonic_hz", 30.0))
     det_groups: list[tuple[str, str, str | None, list[str]]] = [
         ("clipping", "Digital clipping", "request reprint / check limiting", lists["clipping"]),
+        ("clipping", "Float peaks above 0 dBFS", None, lists["float_over"]),
         ("dc_offset", "DC offset", "consider DC removal", lists["dc_offset"]),
         ("stereo_compat", "Stereo compatibility", None, lists["stereo_compat"]),
         ("dual_mono", "Dual-mono (identical L/R)", None, lists["dual_mono"]),
@@ -342,13 +348,17 @@ def _route_detector_groups(
         if not items:
             continue
         severity_items: dict[Severity, list[str]] = {}
+        severity_hints: dict[Severity, str | None] = {}
         for ref in acc.refs_for(items):
             res = tracks_by_name[ref["filename"]].detector_results[det_id]
             sev = acc.det_map[det_id].effective_severity(res) if det_id in acc.det_map else res.severity
             if sev is not None and sev != Severity.CLEAN:
                 acc.add_item(severity_items.setdefault(sev, []), ref["filename"], ref["detail"])
+                if sev not in severity_hints:
+                    severity_hints[sev] = res.hint
         for sev, listed in severity_items.items():
-            acc.add_group(acc.buckets[sev.value], title, hint, listed, detector_id=det_id)
+            eff_hint = hint if hint is not None else severity_hints.get(sev)
+            acc.add_group(acc.buckets[sev.value], title, eff_hint, listed, detector_id=det_id)
 
 
 def _add_clean_groups(total_ok: int, lists: dict[str, list[str]], acc: _SummaryAccumulator) -> None:
@@ -437,7 +447,7 @@ def build_diagnostic_summary(
 
     lists: dict[str, list[str]] = {
         k: [] for k in (
-            "clipping", "dc_offset", "stereo_compat", "dual_mono",
+            "clipping", "float_over", "dc_offset", "stereo_compat", "dual_mono",
             "silence", "one_sided_silence", "subsonic", "ultrasonic", "tail_exceedance",
         )
     }

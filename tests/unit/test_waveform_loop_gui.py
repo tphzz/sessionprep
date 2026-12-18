@@ -477,7 +477,7 @@ def test_panel_l_suppression_in_inputs_zoomed_viewport_loop_and_2d_overlay_quick
 
 
 def test_phase1_and_phase3_controller_live_loop_callbacks(qapp):
-    from sessionprepgui.daw.page import DawSetupPage
+    from sessionprepgui.daw.page import SessionAssemblyPage
     from sessionprepgui.daw.strip_controller import StripSilencePreviewController
     from sessionprepgui.state import WorkspaceState
     from sessionprepgui.topology.controller import TopologyController
@@ -522,7 +522,7 @@ def test_phase1_and_phase3_controller_live_loop_callbacks(qapp):
 
     pb = _FakePlayback()
     topo = TopologyController(WorkspaceState(), _FakeShell(0), pb)  # type: ignore[arg-type]
-    daw_page = DawSetupPage()
+    daw_page = SessionAssemblyPage()
     strip = StripSilencePreviewController(
         WorkspaceState(), _FakeShell(2), daw_page, pb  # type: ignore[arg-type]
     )

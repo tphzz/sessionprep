@@ -62,7 +62,7 @@ from ..waveform.peakcache import get_source_mtime, load_peaks, peak_source_key, 
 from .analysis_controller import repair_settings_can_apply
 
 if TYPE_CHECKING:
-    from ..daw.controller import DawTransferController
+    from ..daw.controller import SessionAssemblyController
     from ..detail.controller import TrackDetailController
     from ..topology.controller import TopologyController
     from ..tracks.groups_controller import GroupsController
@@ -106,7 +106,7 @@ class SessionPersistenceController(QObject):
         *,
         phase2_page: Phase2Page,
         topology_ctrl: TopologyController,
-        daw_ctrl: DawTransferController,
+        daw_ctrl: SessionAssemblyController,
         detail_ctrl: TrackDetailController,
         table_ctrl: TrackTableController,
         groups_ctrl: GroupsController,

@@ -23,7 +23,7 @@ from sessionpreplib.strip_silence import (
     STRIP_SCOPE_OFF,
     StripRegion,
 )
-from sessionprepgui.daw.controller import DawTransferController
+from sessionprepgui.daw.controller import SessionAssemblyController
 from sessionprepgui.daw.gap_mode_selector import (
     GAP_MODE_PLAY,
     GAP_MODE_SKIP,
@@ -146,7 +146,7 @@ def _build_phase3_fixture(tmp_path: Path):
     ]
     state.session = SessionContext(config={}, tracks=list(tracks), output_tracks=list(tracks), transfer_manifest=manifest, daw_state={})
     shell = _DummyShell()
-    daw_ctrl = DawTransferController(
+    daw_ctrl = SessionAssemblyController(
         state, shell, on_capture_session_state=lambda: {}, on_enqueue_batch_item=lambda _i: False, on_is_prepare_running=lambda: False,
     )
     tbl_ctrl = TrackTableController(state, shell, track_table=daw_ctrl.page.setup_table, setup_table=daw_ctrl.page.setup_table)  # type: ignore[arg-type]
@@ -462,7 +462,7 @@ def test_phase3_auto_expand_selects_first_stripped_track_and_respects_manual_col
             return self.phase
 
     shell = _PhaseShell()
-    daw_ctrl = DawTransferController(
+    daw_ctrl = SessionAssemblyController(
         state, shell, on_capture_session_state=lambda: {}, on_enqueue_batch_item=lambda _i: False, on_is_prepare_running=lambda: False,
     )
     tbl_ctrl = TrackTableController(state, shell, track_table=daw_ctrl.page.setup_table, setup_table=daw_ctrl.page.setup_table)  # type: ignore[arg-type]
@@ -528,7 +528,7 @@ def test_phase3_stays_collapsed_when_all_tracks_strip_off(qapp, tmp_path: Path):
         daw_state={},
     )
     shell = _DummyShell()
-    daw_ctrl = DawTransferController(
+    daw_ctrl = SessionAssemblyController(
         state, shell, on_capture_session_state=lambda: {}, on_enqueue_batch_item=lambda _i: False, on_is_prepare_running=lambda: False,
     )
     tbl_ctrl = TrackTableController(state, shell, track_table=daw_ctrl.page.setup_table, setup_table=daw_ctrl.page.setup_table)  # type: ignore[arg-type]
@@ -798,7 +798,7 @@ def test_phase3_daw_switch_dawproject_to_protools_preserves_auto_select_and_over
     ]
     state.session = SessionContext(config={}, tracks=list(tracks), output_tracks=list(tracks), transfer_manifest=manifest, daw_state={})
     shell = _DummyShell()
-    daw_ctrl = DawTransferController(
+    daw_ctrl = SessionAssemblyController(
         state, shell, on_capture_session_state=lambda: {}, on_enqueue_batch_item=lambda _i: False, on_is_prepare_running=lambda: False,
     )
     tbl_ctrl = TrackTableController(state, shell, track_table=daw_ctrl.page.setup_table, setup_table=daw_ctrl.page.setup_table)  # type: ignore[arg-type]

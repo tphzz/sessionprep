@@ -206,6 +206,7 @@ class SignalFlowWorker(QThread):
             ("apply_trim_gain", "cubase_apply_trim_gain"),
             ("stage_bus_faders", "cubase_stage_bus_faders"),
             ("auto_route_folders", "cubase_auto_route_folders"),
+            ("remove_empty_folders", "cubase_remove_empty_folders"),
             ("apply_track_colors", "cubase_apply_track_colors"),
         )
         for opt_key, cfg_key in opt_map:
@@ -476,6 +477,7 @@ class SignalFlowController(QObject):
             "apply_trim_gain": True,
             "stage_bus_faders": True,
             "auto_route_folders": True,
+            "remove_empty_folders": True,
             "fader_ceiling_db": float(cb.fader_ceiling_db) if cb else 6.0,
             "is_blank_project": bool(cb.is_blank_project) if cb else False,
         }
@@ -774,7 +776,7 @@ class SignalFlowController(QObject):
             else:
                 detail = (
                     f"Could not locate '{tpl_path or dp.name}'. Routing & Folders remains usable via PTSL cache, "
-                    "and Create will still inspect the saved .ptx during transfer."
+                    "and Create will still inspect the saved .ptx during session assembly."
                 )
             self._panel.show_error("Offline Signal Flow preview unavailable — template file not found", detail)
             return

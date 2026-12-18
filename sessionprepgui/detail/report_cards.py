@@ -124,11 +124,12 @@ def build_card_scope_pill(
         return "Whole track \u00b7 L=R" if result.data.get("dual_mono") else ""
     if det_id == "silence":
         return "Whole track" if result.data.get("is_silent") else ""
-    if det_id == "clipping" and isinstance(result.data.get("runs"), int) and result.data["runs"] > 0:
-        runs = int(result.data["runs"])
-        if runs == 1 and len(result.issues or ()) == 1:
-            return _single_issue_scope(result.issues[0], track)
-        return f"{runs} {'range' if runs == 1 else 'ranges'}"
+    if det_id == "clipping":
+        runs = int(result.data.get("runs") or result.data.get("float_over_runs") or 0)
+        if runs > 0:
+            if runs == 1 and len(result.issues or ()) == 1:
+                return _single_issue_scope(result.issues[0], track)
+            return f"{runs} {'range' if runs == 1 else 'ranges'}"
     issues = list(result.issues or ())
     if det_id == "stereo_compat":
         n = len(issues)
@@ -179,6 +180,25 @@ def _dc_metrics_line(data: dict[str, Any], track: Any, config: dict[str, Any], s
     return " \u00b7 ".join(parts)
 
 
+def _clipping_metrics_line(data: dict[str, Any], summary_text: str) -> str:
+    if isinstance(data.get("runs"), int) and data["runs"] > 0:
+        runs = int(data["runs"])
+        parts = [f"{runs} clipped {'range' if runs == 1 else 'ranges'} detected"]
+        if isinstance(data.get("peak_dbfs"), (int, float)):
+            parts.append(f"Peak {_fmt_db(data['peak_dbfs'], ' dBFS', 1)}")
+        return " \u00b7 ".join(parts)
+    if data.get("float_over_0dbfs"):
+        over_runs = int(data.get("float_over_runs") or 0)
+        peak_db = data.get("float_over_peak_db")
+        parts = []
+        if isinstance(peak_db, (int, float)):
+            parts.append(f"Unclipped float peaks up to {float(peak_db):+.1f} dBFS")
+        if over_runs > 0:
+            parts.append(f"{over_runs} {'range' if over_runs == 1 else 'ranges'}")
+        return " \u00b7 ".join(parts) if parts else summary_text
+    return summary_text
+
+
 def build_card_metrics_line(
     det_id: str,
     result: Any,
@@ -190,12 +210,8 @@ def build_card_metrics_line(
     if result is None or result.error or not result.applicable:
         return summary_text
     data = result.data or {}
-    if det_id == "clipping" and isinstance(data.get("runs"), int) and data["runs"] > 0:
-        runs = int(data["runs"])
-        parts = [f"{runs} clipped {'range' if runs == 1 else 'ranges'} detected"]
-        if isinstance(data.get("peak_dbfs"), (int, float)):
-            parts.append(f"Peak {_fmt_db(data['peak_dbfs'], ' dBFS', 1)}")
-        return " \u00b7 ".join(parts)
+    if det_id == "clipping":
+        return _clipping_metrics_line(data, summary_text)
     if det_id == "stereo_compat":
         return _stereo_metrics_line(data, summary_text)
     if det_id == "dc_offset" and data.get("dc_warn"):

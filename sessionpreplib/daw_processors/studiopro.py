@@ -16,7 +16,7 @@ import soundfile as sf
 import songlib
 from songlib.lowlevel import atomic_write_bytes, verify_song_archive
 
-from ..daw_processor import DawProcessor
+from ..daw_processor import DawProcessor, StageProgress
 from ..models import DawCommand, DawCommandResult, ParamSpec, SessionContext, StudioProDawState, TrackContext
 from ..signal_flow import (
     MixerSession,
@@ -875,6 +875,7 @@ class StudioProDawProcessor(DawProcessor):
         *,
         project_bd: int,
         final_song_path: Path,
+        progress: StageProgress | None = None,
     ) -> tuple[bytes, list[_PlacedStudioProTrack]]:
         title = self._safe_project_stem(session)
         b = songlib.SongSessionBuilder(
@@ -895,11 +896,16 @@ class StudioProDawProcessor(DawProcessor):
 
         placed: list[_PlacedStudioProTrack] = []
         max_end_sec = 0.0
+        total_rec = max(1, len(records))
+        staged_idx = 0
         for _fid, gname, orig_grp, grecs in grouped:
             gcolor = self._resolve_group_color(orig_grp, session) if opts.apply_track_colors else None
             b.add_bus_folder(gname, color=gcolor, expanded=True, output_name="Main")
             for rec in grecs:
+                if progress is not None:
+                    progress.step(0.15, 0.55, staged_idx, total_rec, f"Staging audio ({staged_idx + 1}/{total_rec}): {rec.track_name}\u2026")
                 clips, clip_end = self._stage_leaf_clips(rec, media)
+                staged_idx += 1
                 max_end_sec = max(max_end_sec, clip_end)
                 fmt = "Stereo" if (rec.out_tc.channels and rec.out_tc.channels >= 2) else "Mono"
                 in_gain, inserts = self._leaf_trim_kwargs(rec, opts)
@@ -916,6 +922,8 @@ class StudioProDawProcessor(DawProcessor):
                 )
                 placed.append(_PlacedStudioProTrack(rec=rec, clips_created=len(clips), clip_end_seconds=clip_end))
 
+        if progress is not None:
+            progress.emit(0.60, f"Assembling Fender Studio Pro song ({len(placed)} tracks)\u2026")
         base_spec = b.to_spec()
         final_spec = replace(
             base_spec,
@@ -975,15 +983,12 @@ class StudioProDawProcessor(DawProcessor):
         project_bd: int,
         final_song_path: Path,
         results: list[DawCommandResult],
+        progress: StageProgress | None = None,
     ) -> tuple[bytes, list[_PlacedStudioProTrack], int, int]:
         tpl_sr, tpl_bd = int(tpl_song.info.sample_rate or 48000), int(tpl_song.info.bit_depth or 24)
         existing_uids_lc = {c.uid.lower() for c in tpl_song.channels if c.uid}
         main_out = next(
-            (
-                (c.label or c.name).strip()
-                for c in tpl_song.channels
-                if c.kind == "AudioOutputChannel" and (c.label or c.name or "").strip()
-            ),
+            ((c.label or c.name).strip() for c in tpl_song.channels if c.kind == "AudioOutputChannel" and (c.label or c.name or "").strip()),
             "Main",
         )
         sentinel_by_tid, orig_by_tid = self._duplicate_folder_sentinels(tpl_song)
@@ -1006,7 +1011,10 @@ class StudioProDawProcessor(DawProcessor):
         placed: list[_PlacedStudioProTrack] = []
         expanded_ids: set[str] = set()
         max_end_sec = 0.0
-        for rec in records:
+        total_rec = max(1, len(records))
+        for idx, rec in enumerate(records):
+            if progress is not None:
+                progress.step(0.15, 0.55, idx, total_rec, f"Staging audio ({idx + 1}/{total_rec}): {rec.track_name}\u2026")
             clips, clip_end = self._stage_leaf_clips(rec, media)
             max_end_sec = max(max_end_sec, clip_end)
             fmt = "Stereo" if (rec.out_tc.channels and rec.out_tc.channels >= 2) else "Mono"
@@ -1026,6 +1034,8 @@ class StudioProDawProcessor(DawProcessor):
             placed.append(_PlacedStudioProTrack(rec=rec, clips_created=len(clips), clip_end_seconds=clip_end))
             if is_folder:
                 self._expand_folder_chain(rec.folder_id, folder_by_id, sentinel_by_tid, expanded_ids, editor)
+        if progress is not None:
+            progress.emit(0.60, f"Assembling Fender Studio Pro song ({len(placed)} tracks)\u2026")
         patch_res = editor.to_result(verify=False)
         return self._finalize_patched_template_bytes(
             patch_res.output_bytes, placed,
@@ -1045,6 +1055,7 @@ class StudioProDawProcessor(DawProcessor):
         results: list[DawCommandResult],
         *,
         project_sr: int,
+        progress: StageProgress | None = None,
     ) -> tuple[bytes, SignalFlowGraph, dict[str, float]]:
         song = songlib.SongSession.from_bytes(song_bytes)
         mmap = studiopro_to_mixer_session(
@@ -1065,7 +1076,8 @@ class StudioProDawProcessor(DawProcessor):
                 item.rec.plan.baked_gain_db, item.rec.plan.trim_gain_db,
             )
 
-        graph = run_studiopro_signal_flow(mmap, session, leaf_entries, leaf_gains, opts)
+        sf_cb = progress.sub_callback(0.68, 0.88, prefix="Computing Signal Flow: ") if progress is not None else None
+        graph = run_studiopro_signal_flow(mmap, session, leaf_entries, leaf_gains, opts, progress_cb=sf_cb)
         leaf_fader_updates: dict[str, float] = {}
         final_faders: dict[str, float] = {}
         for item in placed:
@@ -1080,6 +1092,8 @@ class StudioProDawProcessor(DawProcessor):
             else:
                 final_faders[rec.entry_id] = rec.plan.fader_db
 
+        if progress is not None:
+            progress.emit(0.90, "Applying bus trims and faders\u2026")
         updated, trim_log, fader_log = apply_studiopro_bus_and_leaf_staging(
             song_bytes,
             song,
@@ -1140,8 +1154,8 @@ class StudioProDawProcessor(DawProcessor):
             return [DawCommandResult(DawCommand("save_project", str(dest_song), {}), False, err_msg)]
         opts = self._stage_options_from_session(session)
         results: list[DawCommandResult] = []
-        if progress_cb:
-            progress_cb(0, 1, "Building Fender Studio Pro song\u2026")
+        progress = StageProgress(progress_cb)
+        progress.emit(0.01, "Building Fender Studio Pro song\u2026")
         dest_dir = dest_song.parent
         dest_dir.parent.mkdir(parents=True, exist_ok=True)
         tmp_root = Path(tempfile.mkdtemp(prefix=f".{dest_dir.name}.sp_stage_", dir=str(dest_dir.parent)))
@@ -1150,7 +1164,8 @@ class StudioProDawProcessor(DawProcessor):
             if not replace_existing and (dest_dir.exists() or dest_dir.is_symlink()):
                 raise FileExistsError(f"Output Fender Studio Pro project already exists: {dest_dir}")
             graph, placed, final_faders, pruned_counts, clip_warnings = self._execute_staged_transfer(
-                session, opts, dest_song, tmp_root, results, replace_existing=replace_existing
+                session, opts, dest_song, tmp_root, results,
+                replace_existing=replace_existing, progress=progress,
             )
             if not placed:
                 session.daw_command_log.extend(results)
@@ -1160,8 +1175,7 @@ class StudioProDawProcessor(DawProcessor):
             self._append_transfer_results(
                 results, placed, final_faders, pruned_counts, clip_warnings, str(dest_song)
             )
-            if progress_cb:
-                progress_cb(1, 1, f"Saved {dest_song.name}")
+            progress.emit(1.0, f"Saved {dest_song.name}")
         except Exception as exc:
             for r in results:
                 if r.success:
@@ -1182,7 +1196,10 @@ class StudioProDawProcessor(DawProcessor):
         results: list[DawCommandResult],
         *,
         replace_existing: bool,
+        progress: StageProgress | None = None,
     ) -> tuple[SignalFlowGraph | None, list[_PlacedStudioProTrack], dict[str, float], tuple[int, int], list[tuple[str, float]]]:
+        if progress is not None:
+            progress.emit(0.03, "Preparing blank Fender Studio Pro song\u2026" if self._is_blank_project else "Loading Fender Studio Pro template\u2026")
         tpl_song = None if self._is_blank_project else songlib.SongSession.open(self._template_path)
         used_names: set[str] = {"main", "master"}
         if tpl_song is not None:
@@ -1194,6 +1211,8 @@ class StudioProDawProcessor(DawProcessor):
                 for f in session.daw_state.get(self.id, {}).get("folders", [])
                 if isinstance(f, Mapping) and str(f.get("name", "")).strip()
             }
+        if progress is not None:
+            progress.emit(0.08, "Analyzing track layout and Strip Silence\u2026")
         records = self._resolve_leaf_records(session, opts, results, compute_strips=True, used_names_lc=used_names)
         if not records:
             return None, [], {}, (0, 0), []
@@ -1208,28 +1227,25 @@ class StudioProDawProcessor(DawProcessor):
         staged_dir = tmp_root / dest_song.parent.name
         staged_dir.mkdir(parents=True, exist_ok=True)
         media = _StudioProMediaContext(
-            staged_media_dir=staged_dir / "Media",
-            final_media_dir=dest_song.parent / "Media",
-            project_sr=project_sr,
-            project_bd=project_bd,
-            used_names_lc=set(),
-            staged_by_src={},
-            clip_warnings=[],
+            staged_media_dir=staged_dir / "Media", final_media_dir=dest_song.parent / "Media",
+            project_sr=project_sr, project_bd=project_bd, used_names_lc=set(), staged_by_src={}, clip_warnings=[],
         )
         pruned_folders, pruned_vcas = 0, 0
         if tpl_song is None:
             song_bytes, placed = self._build_blank_song_bytes(
-                session, records, opts, media, project_bd=project_bd, final_song_path=dest_song
+                session, records, opts, media, project_bd=project_bd, final_song_path=dest_song, progress=progress,
             )
         else:
             song_bytes, placed, pruned_folders, pruned_vcas = self._patch_template_song_bytes(
                 tpl_song, session, records, opts, media, project_bd=project_bd,
-                final_song_path=dest_song, results=results,
+                final_song_path=dest_song, results=results, progress=progress,
             )
 
         song_bytes, graph, final_faders = self._apply_bus_staging_and_convergence(
-            song_bytes, session, placed, opts, results, project_sr=project_sr
+            song_bytes, session, placed, opts, results, project_sr=project_sr, progress=progress,
         )
+        if progress is not None:
+            progress.emit(0.95, f"Validating and saving {dest_song.name}\u2026")
         final_bytes = finalize_studiopro_song_bytes(song_bytes)
         atomic_write_bytes(staged_dir / dest_song.name, final_bytes)
         commit_studiopro_project_atomic(staged_dir, dest_song.parent, replace_existing=replace_existing)

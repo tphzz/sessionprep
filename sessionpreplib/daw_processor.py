@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from .audio import INACTIVE_NORMALIZATION_CLASSIFICATIONS
 from dataclasses import dataclass
 import math
@@ -21,6 +22,52 @@ class TransferAudio:
 
     filepath: str
     fader_db: float
+
+
+class StageProgress:
+    """Weighted, strictly monotonic progress mapper over ``progress_cb(current, total, message)``."""
+
+    def __init__(
+        self,
+        cb: Callable[[int, int, str], None] | None,
+        *,
+        scale: int = 1000,
+    ) -> None:
+        self._cb = cb
+        self._scale = max(100, int(scale))
+        self._last = 0
+
+    def emit(self, fraction: float, message: str) -> None:
+        """Emit a monotonically non-decreasing progress update for *fraction* in ``[0.0, 1.0]``."""
+        if self._cb is None or not math.isfinite(fraction):
+            return
+        clamped = max(0.0, min(1.0, float(fraction)))
+        val = max(self._last, int(round(clamped * self._scale)))
+        self._last = min(val, self._scale)
+        self._cb(self._last, self._scale, message)
+
+    def step(self, start: float, end: float, index: int, total: int, message: str) -> None:
+        """Emit progress for step *index* of *total* mapped linearly into ``[start, end]``."""
+        ratio = (0.0 if index <= 0 else 1.0) if total <= 0 else max(0.0, min(1.0, index / total))
+        self.emit(start + (end - start) * ratio, message)
+
+    def sub_callback(
+        self, start: float, end: float, *, prefix: str = "",
+    ) -> Callable[[int, int, str], None] | None:
+        """Return a child ``progress_cb`` mapped into ``[start, end]`` (or ``None`` if disabled)."""
+        if self._cb is None:
+            return None
+
+        def _forward(cur: int, total: int, msg: str) -> None:
+            ratio = (0.0 if cur <= 0 else 1.0) if total <= 0 else max(0.0, min(1.0, cur / total))
+            text = (
+                f"{prefix}{msg}"
+                if (prefix and msg and not msg.startswith(prefix))
+                else (msg or prefix.rstrip())
+            )
+            self.emit(start + (end - start) * ratio, text)
+
+        return _forward
 
 
 _REPAIR_PROCESSOR_IDS: frozenset[str] = frozenset({"dc_remove", "low_cut", "ultrasonic"})

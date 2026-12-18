@@ -4,7 +4,7 @@ Every mixing engineer prepares sessions differently. Some jump straight into raw
 
 SessionPrep automates **one specific, opinionated approach**, and it will not fit every mixer or every project. It is built for engineers who like starting a mix with tracks and insert-bearing busses arriving in a consistent operating range — especially when feeding analog hardware inserts or level-sensitive analog emulations — with a per-session choice to either preserve an incoming post-fader rough-mix balance or start unmixed raw multitracks cleanly with unity faders. Instead of dialing in trims and faders across dozens of tracks and busses by hand, SessionPrep handles that starting pass offline.
 
-For exact settings, thresholds, supported plugins, and DAW transfer options, see [REFERENCE.md](REFERENCE.md). For an overview of the desktop app, see [README.md](../README.md).
+For exact settings, thresholds, supported plugins, and Session Assembly options, see [REFERENCE.md](REFERENCE.md). For an overview of the desktop app, see [README.md](../README.md).
 
 ---
 
@@ -131,7 +131,7 @@ Summed levels depend on how waveforms actually combine and cancel across the who
 - **Never overwrites your chain:** Existing first-slot trims are adjusted in place; SessionPrep never overwrites another plugin already sitting in the first insert slot.
 - **Linear starting estimate only:** Offline summing assumes template inserts pass audio at unity and excludes sends and FX returns *(see [Sends, parallel busses, and sidechains](#sends-parallel-busses-and-sidechains) below)*.
 
-*(For supported trim plugins, DAW fader ceilings, unity-fader modes, and Pro Tools fallback behavior, see [REFERENCE.md §9](REFERENCE.md#9-daw-transfer-pro-tools--dawproject).)*
+*(For supported trim plugins, DAW fader ceilings, unity-fader modes, and Pro Tools fallback behavior, see [REFERENCE.md §9](REFERENCE.md#9-session-assembly-pro-tools-cubase--nuendo-logic-pro-reaper-fender-studio-pro--dawproject).)*
 
 ---
 

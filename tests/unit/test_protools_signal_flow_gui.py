@@ -30,8 +30,8 @@ from ptxlib.patches import patch_track_volumes
 from sessionpreplib.ptx import PtxSession
 from sessionpreplib.reports import save_json
 from sessionprepgui.change_marker import MarkerTabBar
-from sessionprepgui.daw.controller import DawTransferController
-from sessionprepgui.daw.page import DawSetupPage
+from sessionprepgui.daw.controller import SessionAssemblyController
+from sessionprepgui.daw.page import SessionAssemblyPage
 from sessionprepgui.daw.signal_flow_panel import BusFaderSpinBox, SignalFlowPanel
 from sessionprepgui.session.io import _validate_daw_state
 from sessionprepgui.settings import build_defaults
@@ -65,7 +65,7 @@ def _make_shell(qapp):
     )
 
 
-def _pump_until_idle(qapp, ctrl: DawTransferController, timeout_s: float = 10.0) -> None:
+def _pump_until_idle(qapp, ctrl: SessionAssemblyController, timeout_s: float = 10.0) -> None:
     deadline = time.monotonic() + timeout_s
     while (ctrl.signal_flow_ctrl.is_running() or ctrl.signal_flow_ctrl._override_timer.isActive()) and time.monotonic() < deadline:
         qapp.processEvents()
@@ -441,7 +441,7 @@ def _make_protools_daw_controller(qapp, tmp_path, monkeypatch):
         tracks=[tc], output_tracks=[tc], config={"_use_processed": False}, project_name="Song",
         transfer_manifest=[TransferEntry("Kick.wav", "Kick.wav", "Kick")],
     )
-    ctrl = DawTransferController(
+    ctrl = SessionAssemblyController(
         state, _make_shell(qapp),
         on_capture_session_state=lambda: {},
         on_enqueue_batch_item=lambda _i: True,
@@ -569,7 +569,7 @@ def test_setup_table_clip_gain_baked_display_and_gain_modes(qapp, tmp_path):
         transfer_manifest=[TransferEntry("Kick.wav", "Kick.wav", "Kick")],
     )
 
-    page = DawSetupPage()
+    page = SessionAssemblyPage()
     tbl_ctrl = TrackTableController(state, _make_shell(qapp), track_table=page.setup_table, setup_table=page.setup_table)
 
     # Raw WAV + clip_gain_and_fader -> +6.0 dB Clip Gain, -6.0 dB Fader
@@ -651,7 +651,7 @@ def test_signal_flow_controller_async_compute_cancel_overrides_and_stale(qapp, t
         ],
     )
 
-    ctrl = DawTransferController(
+    ctrl = SessionAssemblyController(
         state, _make_shell(qapp),
         on_capture_session_state=lambda: {},
         on_enqueue_batch_item=lambda _i: True,

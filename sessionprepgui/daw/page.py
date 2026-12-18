@@ -1,4 +1,4 @@
-"""Phase 3 (DAW Transfer) page widget layout."""
+"""Phase 3 (Session Assembly) page widget layout."""
 
 from __future__ import annotations
 
@@ -86,8 +86,8 @@ class _SpaceSafeToolButton(QToolButton):
         return super().event(event)
 
 
-class DawSetupPage(QWidget):
-    """Pure UI container for Phase 3 (DAW Transfer)."""
+class SessionAssemblyPage(QWidget):
+    """Pure UI container for Phase 3 (Session Assembly)."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)

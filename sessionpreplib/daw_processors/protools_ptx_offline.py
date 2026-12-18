@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ptxlib.lowlevel import AudioFileWriteSpec
+from ..daw_processor import StageProgress
 from ..ptx import (
     OfflineAudioTrackRequest,
     OfflineClipSpec,
@@ -278,16 +279,18 @@ def execute_offline_ptx_creation(
     progress_cb: Callable[[int, int, str], None] | None = None,
 ) -> OfflineProToolsSessionOutput:
     """Stage audio media and write a complete ``.ptx`` session offline with atomic rollback on error."""
-    if progress_cb:
-        progress_cb(35, 100, f"Staging {len(plan.source_audio_paths)} audio files...")
+    progress = StageProgress(progress_cb)
+    progress.emit(0.02, f"Staging {len(plan.source_audio_paths)} audio files\u2026")
     staged = stage_session_audio_files(
         project_dir, plan.session_name, plan.source_audio_paths, plan.audio_spec,
+        progress_cb=progress.sub_callback(0.05, 0.60),
     )
     try:
-        if progress_cb:
-            progress_cb(70, 100, f"Writing {staged.ptx_path.name}...")
+        progress.emit(0.64, "Preparing tracks and Strip Silence clips\u2026")
         req, strip_warnings = _build_write_request(plan, staged)
+        progress.emit(0.80, f"Writing {staged.ptx_path.name}\u2026")
         write_result = write_offline_ptx_session(req)
+        progress.emit(1.0, f"Saved {staged.ptx_path.name}")
     except BaseException:
         cleanup_staged_session_dir(staged.session_dir)
         raise

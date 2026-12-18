@@ -97,7 +97,7 @@ def _single_worker_lifetime():
             super().run()
             preflight.pause()
 
-    class HeldTransferWorker(batch.DawTransferWorker):
+    class HeldTransferWorker(batch.SessionAssemblyWorker):
         def run(self):
             super().run()
             transfer.pause()
@@ -105,7 +105,7 @@ def _single_worker_lifetime():
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(protools, "PROTOOLS_PTSL_UI_ENABLED", True)
         patch.setattr(batch, "DawCheckWorker", HeldCheckWorker)
-        patch.setattr(batch, "DawTransferWorker", HeldTransferWorker)
+        patch.setattr(batch, "SessionAssemblyWorker", HeldTransferWorker)
         patch.setattr(
             protools, "check_ptsl_connectivity", lambda *_args, **_kwargs: (True, "Connected"),
         )

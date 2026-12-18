@@ -12,7 +12,7 @@ from sessionprepgui.daw.capabilities import (
     capabilities_for_processor,
     daw_mode_for_processor,
 )
-from sessionprepgui.daw.page import DawSetupPage
+from sessionprepgui.daw.page import SessionAssemblyPage
 from sessionprepgui.daw.signal_flow_panel import SignalFlowPanel
 from sessionprepgui.prefs.config_pages import build_config_pages, read_config_widgets
 from sessionprepgui.prefs.reaper_prefs import ReaperTemplatesWidget
@@ -122,7 +122,7 @@ def test_reaper_preferences_page_and_templates_widget_roundtrip() -> None:
 
 def test_phase3_page_and_signal_flow_panel_reaper_mode() -> None:
     _app = QApplication.instance() or QApplication([])
-    page = DawSetupPage()
+    page = SessionAssemblyPage()
     page.set_daw_mode("reaper", is_blank_project=False)
     assert page.setup_table.horizontalHeaderItem(4).text() == "Item Gain"
     assert page.setup_table.isColumnHidden(7) is False

@@ -77,9 +77,28 @@ def test_cubase_prefs_page_templates_widget_cards_info_row_trim_wiring_and_signa
     assert list(cards.keys()) == [
         "General & Mix Templates",
         "Gain Staging & Pre-Gain (Channel Strip)",
-        "Routing & Colors",
+        "Folders, Buses & Cleanup",
         "Strip Silence (Subclip Placement)",
     ]
+
+    # Verify Folders, Buses & Cleanup row ordering and cubase_remove_empty_folders default + ParamHelp
+    from sessionpreplib.param_help import resolve_param_group, resolve_param_help
+
+    spec_by_key = {s.key: s for s in CubaseDawProcessor.config_params()}
+    cb_keys = [k for k, _w in widgets_dict["daw_processors.cubase"]]
+    cleanup_keys = [k for k in cb_keys if resolve_param_group(spec_by_key[k]) == "Folders, Buses & Cleanup"]
+    assert cleanup_keys == [
+        "cubase_stage_bus_faders",
+        "cubase_auto_route_folders",
+        "cubase_remove_empty_folders",
+        "cubase_apply_track_colors",
+    ]
+    prune_cb = dict(widgets_dict["daw_processors.cubase"])["cubase_remove_empty_folders"]
+    assert isinstance(prune_cb, QCheckBox) and prune_cb.isChecked() is True
+    phelp = resolve_param_help(spec_by_key["cubase_remove_empty_folders"])
+    assert phelp is not None and phelp.impact_scope == "phase3"
+    assert "FX return folders" in phelp.what_it_controls
+    assert len(phelp.when_to_adjust) == 2 and len(phelp.interactions) == 1
 
     # Verify read-only Channel Strip Pre-Gain info row
     info_row = build_cubase_trim_info_row()
@@ -335,10 +354,33 @@ def test_cubase_strip_controller_signal_flow_worker_and_auto_route_off_decoratio
         # 1. _cubase_options & _decorate_cubase_track_columns honor cubase_auto_route_folders=False
         cb_opts = win.daw_controller._cubase_options()
         assert cb_opts["auto_route_folders"] is False and cb_opts["apply_track_colors"] is False
+        assert cb_opts["remove_empty_folders"] is True
         t_item = QTreeWidgetItem(["Kick", "", "", ""])
         folder_dict = sess.daw_state[BLANK_CUBASE_INSTANCE_ID]["folders"][0]
         win.daw_controller._decorate_cubase_track_columns(t_item, folder_dict, tc)
         assert t_item.text(3) == "Route \u2192 Stereo Out (auto-route off)"
+
+        # Verify empty template folder decoration flips between pruned-on-export and template-kept,
+        # while standalone Group Buses (aux) and virtual top_level avoid misleading "Empty folder" labels
+        tpl_proc = CubaseDawProcessor(instance_id="cubase_0", template_name="Demo", template_path=str(tmp_path / "t.cpr"))
+        win._state.active_daw_processor = tpl_proc
+        empty_f_item = QTreeWidgetItem(["SNR", "", "", ""])
+        empty_f_dict = {"id": "folder:SNR", "name": "SNR", "folder_type": "routing", "output_bus_name": "cSNR"}
+        win.daw_controller._decorate_cubase_folder_columns(empty_f_item, empty_f_dict, 0, has_subtree_tracks=False)
+        assert empty_f_item.text(3) == "Empty folder (pruned on export)"
+        aux_item = QTreeWidgetItem(["MIX", "", "", ""])
+        aux_dict = {"id": "group:MIX", "name": "MIX", "folder_type": "aux", "output_bus_name": "Stereo Out"}
+        win.daw_controller._decorate_cubase_folder_columns(aux_item, aux_dict, 0, has_subtree_tracks=False)
+        assert aux_item.text(3) == "\u2192 Stereo Out (pruned if unreferenced)"
+        top_item = QTreeWidgetItem(["Top Level (No Folder)", "", "", ""])
+        win.daw_controller._decorate_cubase_folder_columns(
+            top_item, {"id": "top_level", "name": "Top Level (No Folder)", "folder_type": "basic"}, 0, has_subtree_tracks=False
+        )
+        assert top_item.text(3) == "Top-level tracks (no folder)"
+        win._state.session_overrides["daw_processors.cubase.cubase_remove_empty_folders"] = False
+        win.daw_controller._decorate_cubase_folder_columns(empty_f_item, empty_f_dict, 0, has_subtree_tracks=False)
+        assert empty_f_item.text(3) == "\u2192 cSNR (template kept)"
+        win._state.active_daw_processor = proc
 
         # 2. StripSilencePreviewController Cubase paths (incl. session-default save)
         strip_ctrl = win.daw_controller.strip_ctrl

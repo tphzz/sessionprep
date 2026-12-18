@@ -12,7 +12,7 @@ from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox, QPushButto
 
 from qt_helpers import dispose_window
 from sessionprepgui import settings
-from sessionprepgui.analysis.worker import DawCheckWorker, DawFetchWorker, DawTransferWorker
+from sessionprepgui.analysis.worker import DawCheckWorker, DawFetchWorker, SessionAssemblyWorker
 from sessionprepgui.mainwindow import SessionPrepWindow
 from sessionprepgui.prefs.dialog import PreferencesDialog
 from sessionprepgui.session.io import save_session
@@ -106,7 +106,7 @@ def create_transport(monkeypatch):
     monkeypatch.setattr(protools, "check_ptsl_connectivity", check_connection)
     monkeypatch.setattr(protools.ProToolsDawProcessor, "transfer", transfer)
     monkeypatch.setattr(DawCheckWorker, "start", DawCheckWorker.run)
-    monkeypatch.setattr(DawTransferWorker, "start", DawTransferWorker.run)
+    monkeypatch.setattr(SessionAssemblyWorker, "start", SessionAssemblyWorker.run)
     return checked_ports, transfers
 
 

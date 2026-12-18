@@ -1,4 +1,4 @@
-"""Phase 3 (DAW Transfer) controller: processors, fetch, transfer, folder tree."""
+"""Phase 3 (Session Assembly) controller: processors, fetch, assembly, folder tree."""
 
 from __future__ import annotations
 
@@ -59,7 +59,7 @@ from sessionpreplib.models import (
 )
 from sessionpreplib.signal_flow import resolve_effective_gain_mode
 
-from ..analysis.worker import DawCheckWorker, DawFetchWorker, DawTransferWorker
+from ..analysis.worker import DawCheckWorker, DawFetchWorker, SessionAssemblyWorker
 from ..controls import set_action_busy
 from ..shell import MainWindowShell
 from ..state import WorkspaceState
@@ -67,15 +67,15 @@ from ..theme import COLORS, PT_DEFAULT_COLORS
 from ..tracks.group_utils import group_color_map, normalize_session_groups, tint_group_color
 from ..tracks.table_widgets import _PHASE_SETUP, _SETUP_RIGHT_PLACEHOLDER, _SETUP_RIGHT_TREE
 from .capabilities import coerce_gui_daw_config
-from .page import DawSetupPage
+from .page import SessionAssemblyPage
 from .signal_flow_controller import SignalFlowController
 from .strip_controller import StripSilencePreviewController
 
 log = logging.getLogger(__name__)
 
 
-class DawTransferController(QObject):
-    """Owns Phase 3 (DAW Transfer) page, workers, folder tree, and assignments."""
+class SessionAssemblyController(QObject):
+    """Owns Phase 3 (Session Assembly) page, workers, folder tree, and assignments."""
 
     transfer_finished = Signal(bool, str)
     setup_table_refresh_requested = Signal()
@@ -106,13 +106,13 @@ class DawTransferController(QObject):
         self.check_worker: DawCheckWorker | None = None
         self.pending_after_check: Callable[[], None] | None = None
         self.fetch_worker: DawFetchWorker | None = None
-        self.transfer_worker: DawTransferWorker | None = None
+        self.transfer_worker: SessionAssemblyWorker | None = None
         self.setup_table_populating: bool = False
         self._offline_ptx_ready: bool | None = None
         self._dawproject_ready: bool | None = None
         self._last_dawproject_audit_warnings: tuple[str, ...] = ()
 
-        self.page = DawSetupPage()
+        self.page = SessionAssemblyPage()
         self.signal_flow_ctrl = SignalFlowController(
             self._state,
             self.page.signal_flow_panel,
@@ -192,7 +192,7 @@ class DawTransferController(QObject):
         self.page.set_dawproject_donor_warning("")
 
     def has_running_workers(self) -> bool:
-        for kind in (DawCheckWorker, DawFetchWorker, DawTransferWorker):
+        for kind in (DawCheckWorker, DawFetchWorker, SessionAssemblyWorker):
             if any(isValid(w) and w.isRunning() for w in self.findChildren(kind)):
                 return True
         return False
@@ -444,6 +444,7 @@ class DawTransferController(QObject):
             "apply_trim_gain": bool(flat.get("cubase_apply_trim_gain", True)),
             "stage_bus_faders": (gs_mode != GAIN_STAGING_OFF) and bool(flat.get("cubase_stage_bus_faders", True)),
             "auto_route_folders": bool(flat.get("cubase_auto_route_folders", True)),
+            "remove_empty_folders": bool(flat.get("cubase_remove_empty_folders", True)),
             "apply_track_colors": bool(flat.get("cubase_apply_track_colors", True)),
             "fader_ceiling_db": float(cb.fader_ceiling_db) if cb is not None else 6.0,
             "is_blank_project": bool(cb.is_blank_project) if cb is not None else False,
@@ -1690,7 +1691,7 @@ class DawTransferController(QObject):
             or self._on_is_prepare_running()
         ):
             return
-        log.info("DAW transfer: %s (%d tracks)", processor.name, len(source.transfer_manifest))
+        log.info("Session assembly: %s (%d tracks)", processor.name, len(source.transfer_manifest))
         self.signal_flow_ctrl.cancel_preview(wait=False)
         self.page.clear_rollback_notice()
         project_name = self.page.project_name_edit.text().strip()
@@ -1899,8 +1900,8 @@ class DawTransferController(QObject):
             self.update_lifecycle_buttons()
             return
 
-        self._shell.progress_start(f"Transferring to {processor.name}\u2026")
-        worker = DawTransferWorker(
+        self._shell.progress_start(f"Assembling session for {processor.name}\u2026")
+        worker = SessionAssemblyWorker(
             processor, snapshot, output_path, parent=self, close_session=False
         )
         worker._origin_session = source  # type: ignore[attr-defined]
@@ -1933,10 +1934,10 @@ class DawTransferController(QObject):
         self._sync_transfer_signal_flow_and_rollback(worker, results)
         self.update_lifecycle_buttons()
         if ok:
-            log.info("DAW transfer complete")
+            log.info("Session assembly complete")
             self._shell.progress_finish(message)
         else:
-            log.error("DAW transfer failed: %s", message)
+            log.error("Session assembly failed: %s", message)
             self._shell.progress_fail(message)
         self._shell.show_status(message)
         self.transfer_finished.emit(ok, message)
@@ -1962,7 +1963,7 @@ class DawTransferController(QObject):
             ]
             if rollback_errs:
                 self.page.show_rollback_notice(
-                    f"Transfer partially completed — .ptx post-close patch rolled back safely: {rollback_errs[0]}"
+                    f"Session assembly partially completed — .ptx post-close patch rolled back safely: {rollback_errs[0]}"
                 )
 
     # ── Folder tree & assignments ────────────────────────────────────────
@@ -2201,6 +2202,13 @@ class DawTransferController(QObject):
             item.setForeground(2, QColor(COLORS["dim"]))
             if is_blank:
                 route_txt = "No assigned tracks (omitted from blank .cpr)"
+            elif folder.get("id") == "top_level":
+                route_txt = "Top-level tracks (no folder)"
+            elif opts["remove_empty_folders"]:
+                if ftype == "aux":
+                    route_txt = f"\u2192 {out_name} (pruned if unreferenced)" if out_name else "Group bus (pruned if unreferenced)"
+                else:
+                    route_txt = "Empty folder (pruned on export)"
             elif out_name:
                 route_txt = f"\u2192 {out_name} (template kept)"
             else:

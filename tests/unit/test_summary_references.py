@@ -11,9 +11,9 @@ def test_summary_preserves_strings_and_adds_unambiguous_track_references():
     session = SessionContext([track], {})
     summary = build_diagnostic_summary(session)
     group = next(g for g in summary["problems"] if g["title"] == "Digital clipping")
-    assert group["items"] == [filename + ": clipping detected (1 clipped ranges)"]
+    assert group["items"] == [filename + ": clipping detected (1 clipped range)"]
     assert group["item_refs"] == [{"filename": filename,
-                                  "detail": "clipping detected (1 clipped ranges)"}]
+                                  "detail": "clipping detected (1 clipped range)"}]
     assert group["detector_id"] == "clipping"
     assert summary["clean_count"] == 0
     assert summary["total_ok"] == 1

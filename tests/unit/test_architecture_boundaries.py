@@ -28,7 +28,11 @@ _RETIRED_DOMAIN_TOKENS = (
     "FILE_COLOR_TRANSIENT",
     "FILE_COLOR_SUSTAINED",
     "AudioClassifierDetector",
+    "DawTransferController",
+    "DawTransferWorker",
+    "DawSetupPage",
 )
+_RETIRED_DOMAIN_PHRASES_CI = ("daw transfer",)
 _RETIRED_MEASURED_KEYS = (
     "_measured_window_ms",
     "_measured_stereo_mode",
@@ -401,9 +405,13 @@ def test_no_retired_domain_names():
     for path in _production_files():
         rel = path.relative_to(REPO_ROOT).as_posix()
         text = path.read_text(encoding="utf-8")
+        text_lower = text.lower()
         for token in _RETIRED_DOMAIN_TOKENS:
             if token in text:
                 violations.append(f"{rel} references retired symbol {token!r}")
+        for phrase in _RETIRED_DOMAIN_PHRASES_CI:
+            if phrase in text_lower:
+                violations.append(f"{rel} references retired phrase {phrase!r}")
         if rel not in _LEGACY_MEASURED_KEY_ALLOWLIST:
             for key in _RETIRED_MEASURED_KEYS:
                 if key in text:

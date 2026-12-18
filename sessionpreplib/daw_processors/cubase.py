@@ -23,11 +23,12 @@ from cprlib import (
     OfflineGroupChannelRequest,
     build_offline_cpr_bytes,
     patch_session_settings,
+    prune_empty_folders,
 )
 from cprlib.lowlevel import atomic_write_bytes
 import soundfile as sf
 
-from ..daw_processor import DawProcessor
+from ..daw_processor import DawProcessor, StageProgress
 from ..models import CubaseDawState, DawCommand, DawCommandResult, ParamSpec, SessionContext, TrackContext
 from ..signal_flow import (
     MixerSession,
@@ -457,6 +458,7 @@ class CubaseDawProcessor(DawProcessor):
             apply_trim_gain=bool(cfg.get("cubase_apply_trim_gain", True)),
             stage_bus_faders=bool(cfg.get("cubase_stage_bus_faders", True)),
             auto_route_folders=bool(cfg.get("cubase_auto_route_folders", True)),
+            remove_empty_folders=bool(cfg.get("cubase_remove_empty_folders", True)),
             apply_track_colors=bool(cfg.get("cubase_apply_track_colors", True)),
             fader_ceiling_db=float(self.fader_ceiling_db),
             bus_fader_overrides=dict(overrides) if isinstance(overrides, dict) else None,
@@ -784,7 +786,7 @@ class CubaseDawProcessor(DawProcessor):
         placed: list[_PlacedCubaseTrack],
         existing_bus_uids: set[int],
         existing_id_strings: set[str],
-    ) -> list[_PlacedCubaseTrack]:
+    ) -> tuple[list[_PlacedCubaseTrack], CprSession]:
         sess = CprSession.from_bytes(cpr_bytes, allow_legacy=False)
         new_audio = [
             ch for ch in sess.channels
@@ -802,7 +804,7 @@ class CubaseDawProcessor(DawProcessor):
             cands = by_name.get(item.rec.track_name.strip().lower())
             idx = cands.popleft() if cands else None
             out.append(replace(item, channel_index=idx))
-        return out
+        return out, sess
 
     @staticmethod
     def _copy_existing_template_audio(
@@ -859,7 +861,8 @@ class CubaseDawProcessor(DawProcessor):
         media: _CubaseMediaContext,
         *,
         final_cpr_path: Path,
-    ) -> tuple[bytes, list[_PlacedCubaseTrack]]:
+        progress: StageProgress | None = None,
+    ) -> tuple[bytes, list[_PlacedCubaseTrack], CprSession]:
         grouped: list[tuple[str, str, str, list[_CubaseLeafRecord]]] = []
         g_index: dict[str, int] = {}
         used_bus_lc: set[str] = set(_RESERVED_BLANK_NAMES_CF)
@@ -878,6 +881,8 @@ class CubaseDawProcessor(DawProcessor):
         group_reqs: list[OfflineGroupChannelRequest] = []
         track_reqs: list[OfflineAudioTrackRequest] = []
         placed: list[_PlacedCubaseTrack] = []
+        total_rec = max(1, len(records))
+        staged_idx = 0
         for fid, gname, _orig_grp, grecs in grouped:
             cidx = color_by_fid.get(fid)
             folder_reqs.append(OfflineFolderRequest(name=gname, color_index=cidx, expanded=True))
@@ -886,7 +891,10 @@ class CubaseDawProcessor(DawProcessor):
                 output_bus="Stereo Out", color_index=cidx,
             ))
             for rec in grecs:
+                if progress is not None:
+                    progress.step(0.15, 0.52, staged_idx, total_rec, f"Staging audio ({staged_idx + 1}/{total_rec}): {rec.track_name}\u2026")
                 events, ch_cnt = self._stage_leaf_events(rec, media)
+                staged_idx += 1
                 track_reqs.append(OfflineAudioTrackRequest(
                     name=rec.track_name,
                     channels=ch_cnt,
@@ -899,6 +907,8 @@ class CubaseDawProcessor(DawProcessor):
                 ))
                 placed.append(_PlacedCubaseTrack(rec=rec, clips_created=len(events)))
 
+        if progress is not None:
+            progress.emit(0.55, f"Building blank Cubase / Nuendo project ({len(track_reqs)} tracks)\u2026")
         req = OfflineCprWriteRequest(
             sample_rate=float(media.project_sr),
             bit_depth=media.project_bd,
@@ -917,7 +927,10 @@ class CubaseDawProcessor(DawProcessor):
             deselect_tracks=True,
         )
         cpr_bytes, _res = build_offline_cpr_bytes(req)
-        return cpr_bytes, self._bind_placed_channel_indices(cpr_bytes, placed, set(), set())
+        if progress is not None:
+            progress.emit(0.65, "Indexing mixer channels\u2026")
+        bound, sess = self._bind_placed_channel_indices(cpr_bytes, placed, set(), set())
+        return cpr_bytes, bound, sess
 
     @staticmethod
     def _maybe_patch_template_settings(
@@ -966,6 +979,35 @@ class CubaseDawProcessor(DawProcessor):
             ))
         return base_bytes
 
+    @staticmethod
+    def _prune_template_orphans(
+        cpr_bytes: bytes,
+        results: list[DawCommandResult],
+        *,
+        progress: StageProgress | None = None,
+    ) -> bytes:
+        """Prune empty template folders, orphaned downstream Group buses, and unused VCAs."""
+        if progress is not None:
+            progress.emit(0.61, "Pruning empty folders, unused buses, and VCAs\u2026")
+        prune_res = prune_empty_folders(
+            cpr_bytes,
+            prune_unused_buses=True,
+            prune_unused_vcas=True,
+            preserve_fx_folders=True,
+        )
+        if prune_res.total_removed > 0:
+            results.append(DawCommandResult(
+                DawCommand("prune_empty_folders", "template", {
+                    "folders_pruned": len(prune_res.folders_removed),
+                    "buses_pruned": len(prune_res.buses_removed),
+                    "vcas_pruned": len(prune_res.vcas_removed),
+                    "link_groups_pruned": len(prune_res.link_groups_removed),
+                    "total_pruned": prune_res.total_removed,
+                }),
+                True,
+            ))
+        return prune_res.output_bytes
+
     def _patch_template_cpr_bytes(
         self,
         tpl_sess: CprSession,
@@ -975,7 +1017,8 @@ class CubaseDawProcessor(DawProcessor):
         *,
         final_cpr_path: Path,
         results: list[DawCommandResult],
-    ) -> tuple[bytes, list[_PlacedCubaseTrack]]:
+        progress: StageProgress | None = None,
+    ) -> tuple[bytes, list[_PlacedCubaseTrack], CprSession]:
         existing_bus_uids = {ch.bus_uid for ch in tpl_sess.channels if ch.bus_uid is not None}
         existing_id_strings = {ch.id_string for ch in tpl_sess.channels if ch.id_string}
         base_bytes = self._maybe_patch_template_settings(
@@ -984,7 +1027,10 @@ class CubaseDawProcessor(DawProcessor):
         self._copy_existing_template_audio(tpl_sess, self._template_path, media)
         track_reqs: list[OfflineAudioTrackRequest] = []
         placed: list[_PlacedCubaseTrack] = []
-        for rec in records:
+        total_rec = max(1, len(records))
+        for idx, rec in enumerate(records):
+            if progress is not None:
+                progress.step(0.15, 0.52, idx, total_rec, f"Staging audio ({idx + 1}/{total_rec}): {rec.track_name}\u2026")
             events, ch_cnt = self._stage_leaf_events(rec, media)
             is_folder = rec.folder_id.startswith("folder:")
             folder_sel = str(rec.folder_dict.get("folder_selector") or "").strip() if is_folder else None
@@ -1014,6 +1060,8 @@ class CubaseDawProcessor(DawProcessor):
             ))
             placed.append(_PlacedCubaseTrack(rec=rec, clips_created=len(events)))
 
+        if progress is not None:
+            progress.emit(0.55, f"Injecting {len(track_reqs)} tracks into Cubase / Nuendo project\u2026")
         req = OfflineCprWriteRequest(
             template_bytes=base_bytes,
             project_name=final_cpr_path.name,
@@ -1025,9 +1073,12 @@ class CubaseDawProcessor(DawProcessor):
             deselect_tracks=True,
         )
         cpr_bytes, _res = build_offline_cpr_bytes(req)
-        return cpr_bytes, self._bind_placed_channel_indices(
-            cpr_bytes, placed, existing_bus_uids, existing_id_strings
-        )
+        if opts.remove_empty_folders:
+            cpr_bytes = self._prune_template_orphans(cpr_bytes, results, progress=progress)
+        if progress is not None:
+            progress.emit(0.65, "Indexing mixer channels\u2026")
+        bound, sess = self._bind_placed_channel_indices(cpr_bytes, placed, existing_bus_uids, existing_id_strings)
+        return cpr_bytes, bound, sess
 
     def _apply_bus_staging_and_convergence(
         self,
@@ -1038,8 +1089,10 @@ class CubaseDawProcessor(DawProcessor):
         results: list[DawCommandResult],
         *,
         project_sr: int,
+        pre_parsed_sess: CprSession | None = None,
+        progress: StageProgress | None = None,
     ) -> tuple[bytes, SignalFlowGraph, dict[str, float]]:
-        sess = CprSession.from_bytes(cpr_bytes, allow_legacy=False)
+        sess = pre_parsed_sess if pre_parsed_sess is not None else CprSession.from_bytes(cpr_bytes, allow_legacy=False)
         mmap = cubase_to_mixer_session(sess, sample_rate=project_sr, apply_trim_gain=opts.apply_trim_gain)
         leaf_entries: dict[str, tuple[str, TrackStagingPlan]] = {}
         leaf_gains: dict[str, tuple[float, float, float, float]] = {}
@@ -1060,7 +1113,8 @@ class CubaseDawProcessor(DawProcessor):
                 item.rec.plan.baked_gain_db, item.rec.plan.trim_gain_db,
             )
 
-        graph = run_cubase_signal_flow(mmap, session, leaf_entries, leaf_gains, opts)
+        sf_cb = progress.sub_callback(0.68, 0.88, prefix="Computing Signal Flow: ") if progress is not None else None
+        graph = run_cubase_signal_flow(mmap, session, leaf_entries, leaf_gains, opts, progress_cb=sf_cb)
         leaf_fader_updates: dict[int, float] = {}
         final_faders: dict[str, float] = {}
         for item in placed:
@@ -1075,6 +1129,8 @@ class CubaseDawProcessor(DawProcessor):
             else:
                 final_faders[rec.entry_id] = rec.plan.fader_db
 
+        if progress is not None:
+            progress.emit(0.89, "Applying bus Pre-Gain and fader staging\u2026")
         current_channels = {ch.index: (ch.pre_gain_db, ch.volume_db) for ch in sess.channels}
         updated, trim_log, fader_log = apply_cubase_bus_and_leaf_staging(
             cpr_bytes,
@@ -1137,8 +1193,8 @@ class CubaseDawProcessor(DawProcessor):
             return [DawCommandResult(DawCommand("save_project", str(dest_cpr), {}), False, err_msg)]
         opts = self._stage_options_from_session(session)
         results: list[DawCommandResult] = []
-        if progress_cb:
-            progress_cb(0, 1, "Building Cubase / Nuendo project\u2026")
+        progress = StageProgress(progress_cb)
+        progress.emit(0.01, "Building Cubase / Nuendo project\u2026")
         dest_dir = dest_cpr.parent
         tmp_root: Path | None = None
         try:
@@ -1148,7 +1204,8 @@ class CubaseDawProcessor(DawProcessor):
             if not replace_existing and (dest_dir.exists() or dest_dir.is_symlink()):
                 raise FileExistsError(f"Output Cubase / Nuendo project already exists: {dest_dir}")
             graph, placed, final_faders, clip_warnings = self._execute_staged_transfer(
-                session, opts, dest_cpr, tmp_root, results, replace_existing=replace_existing
+                session, opts, dest_cpr, tmp_root, results,
+                replace_existing=replace_existing, progress=progress,
             )
             if not placed:
                 session.daw_command_log.extend(results)
@@ -1156,8 +1213,7 @@ class CubaseDawProcessor(DawProcessor):
             if graph is not None:
                 session.daw_state.setdefault(self.id, {})["signal_flow"] = graph.to_dict()
             self._append_transfer_results(results, placed, final_faders, clip_warnings, str(dest_cpr))
-            if progress_cb:
-                progress_cb(1, 1, f"Saved {dest_cpr.name}")
+            progress.emit(1.0, f"Saved {dest_cpr.name}")
         except Exception as exc:
             for r in results:
                 if r.success:
@@ -1179,7 +1235,10 @@ class CubaseDawProcessor(DawProcessor):
         results: list[DawCommandResult],
         *,
         replace_existing: bool,
+        progress: StageProgress | None = None,
     ) -> tuple[SignalFlowGraph | None, list[_PlacedCubaseTrack], dict[str, float], list[tuple[str, float]]]:
+        if progress is not None:
+            progress.emit(0.03, "Preparing blank Cubase / Nuendo project\u2026" if self._is_blank_project else "Loading Cubase / Nuendo template\u2026")
         tpl_sess = None if self._is_blank_project else CprSession.open(self._template_path, allow_legacy=False)
         used_names: set[str] = {"stereo out", "main", "master"}
         if tpl_sess is not None:
@@ -1192,6 +1251,8 @@ class CubaseDawProcessor(DawProcessor):
                     raw_nm = str(f["name"]).strip()
                     used_names.add(raw_nm.lower())
                     used_names.add(_safe_blank_group_name(raw_nm, sanitized_used).lower())
+        if progress is not None:
+            progress.emit(0.08, "Analyzing track layout and Strip Silence\u2026")
         records = self._resolve_leaf_records(session, opts, results, compute_strips=True, used_names_lc=used_names)
         if not records:
             return None, [], {}, []
@@ -1208,38 +1269,34 @@ class CubaseDawProcessor(DawProcessor):
 
         project_sr = resolve_target_cubase_samplerate(rates, template_sr=tpl_sr, has_existing_audio=has_audio)
         project_bd, project_flt = resolve_target_cubase_bit_depth(
-            formats,
-            template_bit_depth=tpl_bd,
-            template_is_float=tpl_flt,
-            has_existing_audio=has_audio,
-            is_blank_project=tpl_sess is None,
+            formats, template_bit_depth=tpl_bd, template_is_float=tpl_flt,
+            has_existing_audio=has_audio, is_blank_project=tpl_sess is None,
         )
-
         staged_dir = tmp_root / dest_cpr.parent.name
         staged_dir.mkdir(parents=True, exist_ok=True)
         media = _CubaseMediaContext(
-            staged_audio_dir=staged_dir / "Audio",
-            final_audio_dir=dest_cpr.parent / "Audio",
-            project_sr=project_sr,
-            project_bd=project_bd,
-            project_is_float=project_flt,
-            used_names_lc=set(),
-            staged_by_src={},
-            clip_warnings=[],
+            staged_audio_dir=staged_dir / "Audio", final_audio_dir=dest_cpr.parent / "Audio",
+            project_sr=project_sr, project_bd=project_bd, project_is_float=project_flt,
+            used_names_lc=set(), staged_by_src={}, clip_warnings=[],
         )
         if tpl_sess is None:
-            cpr_bytes, placed = self._build_blank_cpr_bytes(
-                session, records, opts, media, final_cpr_path=dest_cpr
+            cpr_bytes, placed, built_sess = self._build_blank_cpr_bytes(
+                session, records, opts, media, final_cpr_path=dest_cpr, progress=progress,
             )
         else:
-            cpr_bytes, placed = self._patch_template_cpr_bytes(
-                tpl_sess, records, opts, media, final_cpr_path=dest_cpr, results=results
+            cpr_bytes, placed, built_sess = self._patch_template_cpr_bytes(
+                tpl_sess, records, opts, media, final_cpr_path=dest_cpr, results=results, progress=progress,
             )
 
         cpr_bytes, graph, final_faders = self._apply_bus_staging_and_convergence(
-            cpr_bytes, session, placed, opts, results, project_sr=project_sr
+            cpr_bytes, session, placed, opts, results,
+            project_sr=project_sr, pre_parsed_sess=built_sess, progress=progress,
         )
+        if progress is not None:
+            progress.emit(0.94, "Validating Cubase / Nuendo project\u2026")
         final_bytes = finalize_cubase_cpr_bytes(cpr_bytes)
+        if progress is not None:
+            progress.emit(0.98, f"Saving {dest_cpr.name}\u2026")
         atomic_write_bytes(staged_dir / dest_cpr.name, final_bytes)
         commit_cubase_project_atomic(staged_dir, dest_cpr.parent, replace_existing=replace_existing)
         return graph, placed, final_faders, media.clip_warnings

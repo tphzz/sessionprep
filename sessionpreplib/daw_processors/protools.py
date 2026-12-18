@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from ..daw_processor import DawProcessor
+from ..daw_processor import DawProcessor, StageProgress
 from ..models import DawCommand, DawCommandResult, ParamSpec, ProToolsDawState, SessionContext, TrackContext
 from ..log import dbg
 from ptxlib.lowlevel import atomic_write_bytes
@@ -1417,8 +1417,8 @@ class ProToolsDawProcessor(DawProcessor):
                 template_file = self._resolve_offline_template_file(stack, session, pt_state, record)
                 if template_file is None:
                     return
-                if progress_cb:
-                    progress_cb(5, 100, "Planning offline Pro Tools session...")
+                progress = StageProgress(progress_cb)
+                progress.emit(0.02, "Planning offline Pro Tools session\u2026")
                 plan = build_protools_creation_plan(
                     template_file, session,
                     pt_state.get("assignments") or {},
@@ -1438,6 +1438,7 @@ class ProToolsDawProcessor(DawProcessor):
                     strip_scope=self._strip_scope,
                     strip_params=self._strip_params,
                     strip_overrides=strip_overrides if isinstance(strip_overrides, dict) else None,
+                    progress_cb=progress.sub_callback(0.05, 0.35, prefix="Computing Signal Flow: "),
                 )
                 for fname, reason in plan.excluded_tracks.items():
                     record("plan_track", fname, error=reason)
@@ -1449,7 +1450,9 @@ class ProToolsDawProcessor(DawProcessor):
                         error="No valid audio tracks remained to create after offline Pro Tools planning.",
                     )
                     return
-                output = execute_offline_ptx_creation(plan, project_dir, progress_cb=progress_cb)
+                output = execute_offline_ptx_creation(
+                    plan, project_dir, progress_cb=progress.sub_callback(0.35, 0.98),
+                )
                 for warn in output.strip_warnings:
                     log.warning(warn)
                 self._record_offline_write_results(session, output, record)

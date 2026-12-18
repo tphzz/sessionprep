@@ -257,7 +257,7 @@ class RepairVerification:
         implementations = [(d.id, type(d).__module__, type(d).__qualname__, d.depends_on)
                            for d in self.detectors]
         # Bump the evidence version when detector or normalization semantics change.
-        self.settings_key = _digest([8, implementations, settings])
+        self.settings_key = _digest([9, implementations, settings])
         # Source layout evidence survives Apply. Bind it only to settings that
         # affect these measurements, independently of presentation, repairs and normalization.
         layout = [d for d in detectors if d.phase == LifecyclePhase.PHASE1 and d.id in self.required_ids]
@@ -372,6 +372,47 @@ class RepairVerification:
                 track.detector_results[detector.id] = result
                 refreshed.add(detector.id)
 
+    @staticmethod
+    def _reconcile_repaired_clipping(orig: DetectorResult | None, corr: DetectorResult | None) -> DetectorResult | None:
+        """Preserve permanent source hard-clipping across linear corrective filters."""
+        if (
+            orig is None or corr is None or orig.error or corr.error
+            or not orig.applicable or not corr.applicable
+            or not orig.data.get("is_clipped")
+        ):
+            return corr
+        orig_runs = int(orig.data.get("runs") or 0)
+        corr_runs = int(corr.data.get("runs") or 0)
+        if corr.data.get("is_clipped") and corr_runs >= orig_runs:
+            return corr
+        merged_data = dict(orig.data)
+        if corr.data.get("float_over_0dbfs"):
+            merged_data["float_over_0dbfs"] = True
+            merged_data["float_over_runs"] = int(corr.data.get("float_over_runs") or 0)
+            if "float_over_ranges" in corr.data:
+                merged_data["float_over_ranges"] = list(corr.data["float_over_ranges"])
+            else:
+                merged_data.pop("float_over_ranges", None)
+            if "float_over_peak_db" in corr.data:
+                merged_data["float_over_peak_db"] = corr.data["float_over_peak_db"]
+            else:
+                merged_data.pop("float_over_peak_db", None)
+        else:
+            merged_data["float_over_0dbfs"] = False
+            merged_data["float_over_runs"] = 0
+            merged_data.pop("float_over_ranges", None)
+            merged_data.pop("float_over_peak_db", None)
+        return DetectorResult(
+            detector_id=orig.detector_id,
+            severity=Severity.PROBLEM,
+            summary=orig.summary,
+            data=merged_data,
+            detail_lines=list(orig.detail_lines),
+            hint=orig.hint,
+            issues=list(orig.issues),
+            applicable=True,
+        )
+
     def corrected(self, track, gain_track, recipe):
         # complete_original fingerprints the precise input to this render.
         key = _digest([track.detector_analysis_key, asdict(recipe)])
@@ -379,5 +420,11 @@ class RepairVerification:
         fresh = previous is not None and previous.key == key
         gain_track.detector_results = {**previous.support_results, **previous.results} if fresh else {}
         self._run(gain_track, set(gain_track.detector_results))
+        if "clipping" in gain_track.detector_results and "clipping" in track.detector_results:
+            reconciled = self._reconcile_repaired_clipping(
+                track.detector_results.get("clipping"), gain_track.detector_results.get("clipping"),
+            )
+            if reconciled is not None:
+                gain_track.detector_results["clipping"] = reconciled
         return CorrectedAnalysis(key, {k: v for k, v in gain_track.detector_results.items() if k in self.ids},
                                  {d.id: gain_track.detector_results[d.id] for d in self.support})

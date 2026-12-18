@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import io
 import logging
 import math
@@ -15,7 +15,7 @@ from functools import wraps
 import zipfile
 from typing import Any
 
-from ..daw_processor import DawProcessor
+from ..daw_processor import DawProcessor, StageProgress
 from ..file_io import atomic_writer
 from ..models import DawCommand, DawCommandResult, DawprojectDawState, ParamSpec, SessionContext, TrackContext
 from ..signal_flow import (
@@ -607,6 +607,7 @@ def _apply_signal_flow_and_trims(
     extra_blobs: dict[str, bytes],
     *,
     telemetry: _DawprojectPatchTelemetry | None = None,
+    progress: StageProgress | None = None,
 ) -> SignalFlowGraph | None:
     """Insert Slot 1 VST3 trims on leaves/busses, run signal-flow DAG, and patch staged channel volumes."""
     if not leaf_xml_records:
@@ -654,6 +655,7 @@ def _apply_signal_flow_and_trims(
         )
     )
     attenuate_only = signal_flow_attenuate_only(eff_mode, gain_staging_mode=gs_mode)
+    sf_cb = progress.sub_callback(0.36, 0.64, prefix="Computing Signal Flow: ") if progress is not None else None
     graph = build_signal_flow(
         mmap.mixer, None, dict(session.config),
         host_limits=limits, pan_law_db=opts.pan_law_db,
@@ -661,7 +663,10 @@ def _apply_signal_flow_and_trims(
         strict_slot_a=False, allow_leaf_convergence=allow_conv,
         leaf_loader=lambda nm: _load_transfer_leaf_audio(*leaf_entries[nm.lower()]) if nm.lower() in leaf_entries else None,
         leaf_gains=leaf_gains, bus_fader_overrides=opts.bus_fader_overrides,
+        progress_cb=sf_cb,
     )
+    if progress is not None:
+        progress.emit(0.65, "Applying bus trims and faders\u2026")
     failed_bus_cids = (
         _patch_graph_bus_trims(root, graph, mmap, _read_member, patch_state, trim_plugin=pref)
         if opts.apply_trim_gain
@@ -681,6 +686,7 @@ def _write_dawproject_archive(
     embedded_files: list[tuple[str, str]],
     *,
     metadata_bytes: bytes | None = None,
+    progress: StageProgress | None = None,
 ) -> None:
     from lxml import etree
 
@@ -703,7 +709,10 @@ def _write_dawproject_archive(
             _copy_zip_member(source, archive, member)
         for blob_path, blob_bytes in extra_blobs.items():
             archive.writestr(blob_path, blob_bytes, compress_type=zipfile.ZIP_DEFLATED)
-        for src_filepath, arcname in embedded_files:
+        total_emb = max(1, len(embedded_files))
+        for idx, (src_filepath, arcname) in enumerate(embedded_files):
+            if progress is not None:
+                progress.step(0.68, 0.98, idx, total_emb, f"Embedding audio ({idx + 1}/{total_emb}): {Path(src_filepath).name}\u2026")
             archive.write(src_filepath, arcname=arcname, compress_type=zipfile.ZIP_STORED)
 
 
@@ -718,6 +727,7 @@ class _TemplateSaveSpec:
     stage_options: _DawprojectStageOptions | None = None
     used_members: set[str] | None = None
     telemetry: _DawprojectPatchTelemetry | None = None
+    progress: StageProgress | None = None
 
 
 def _save_template(
@@ -769,13 +779,14 @@ def _save_template(
         if spec.session is not None and leaf_xml_records:
             graph = _apply_signal_flow_and_trims(
                 source, root, spec.session, leaf_xml_records, opts, members_seen, extra_blobs,
-                telemetry=spec.telemetry,
+                telemetry=spec.telemetry, progress=spec.progress,
             )
         normalize_dawproject_channel_order_xml(root)
         project_name = str(getattr(spec.session, "project_name", "") or "") if spec.session is not None else ""
         meta_bytes = _build_metadata_xml(source, project_name)
         _write_dawproject_archive(
-            stream, source, root, extra_blobs, spec.embedded_files, metadata_bytes=meta_bytes,
+            stream, source, root, extra_blobs, spec.embedded_files,
+            metadata_bytes=meta_bytes, progress=spec.progress,
         )
     return removed_folders, removed_buses, graph
 
@@ -1412,26 +1423,24 @@ class DawProjectDawProcessor(DawProcessor):
         }
 
     def _save_dawproject_output(
-        self, session, output_path, template, root, project, additions, embedded_files, results,
-        *, used_members: set[str] | None = None,
+        self,
+        session: SessionContext,
+        template: zipfile.ZipFile,
+        root: Any,
+        save_spec: _TemplateSaveSpec,
+        results: list[DawCommandResult],
     ) -> None:
+        output_path = str(save_spec.output_path)
         try:
-            path = Path(output_path)
+            path = save_spec.output_path
             if template.filename is not None and path.resolve() == Path(template.filename).resolve():
                 raise ValueError("Choose a different output path to preserve the DAWproject template.")
             path.parent.mkdir(parents=True, exist_ok=True)
-            telemetry = _DawprojectPatchTelemetry()
-            removed_folders, removed_buses, graph = _save_template(
-                template, root,
-                _TemplateSaveSpec(
-                    output_path=path, project=project, additions=additions, embedded_files=embedded_files,
-                    replace_existing=not session.config.get("_batch_transfer", False),
-                    session=session,
-                    stage_options=_DawprojectStageOptions.from_mapping(self._stage_options_from_session(session)),
-                    used_members=used_members,
-                    telemetry=telemetry,
-                ),
-            )
+            telemetry = save_spec.telemetry or _DawprojectPatchTelemetry()
+            eff_spec = save_spec if save_spec.telemetry is not None else replace(save_spec, telemetry=telemetry)
+            removed_folders, removed_buses, graph = _save_template(template, root, eff_spec)
+            if save_spec.progress is not None:
+                save_spec.progress.emit(1.0, f"Saved {path.name}")
             if graph is not None:
                 session.daw_state.setdefault(self.id, {})["signal_flow"] = graph.to_dict()
             for tname, info in telemetry.leaf_trims:
@@ -1620,14 +1629,15 @@ class DawProjectDawProcessor(DawProcessor):
         embedded_files: list[tuple[str, str]] = []
 
         work = self._ordered_assignments(dp_state.get("assignments", {}), dp_state.get("track_order", {}))
-        total = len(work)
-        if progress_cb:
-            progress_cb(0, total, "Building DAWproject\u2026")
+        total = max(1, len(work))
+        progress = StageProgress(progress_cb)
+        progress.emit(0.02, "Preparing DAWproject tracks\u2026")
 
         results: list[DawCommandResult] = []
         prepared_work = self._prepare_transfer_work(
             session, work, folder_track_map, folder_dict_map, opts, leaf_trim_bounds, results,
         )
+        progress.emit(0.08, "Computing Strip Silence envelopes\u2026")
         envelopes = self._precompute_strip_envelopes(session, prepared_work)
         additions = []
         for step, (eid, _fid, folder_track, folder_dict, entry, out_tc, plan) in enumerate(prepared_work):
@@ -1656,14 +1666,22 @@ class DawProjectDawProcessor(DawProcessor):
             self._record_track_transfer_results(
                 results, eid, track_name, str(folder_dict.get("name", "")), plan, strip_res,
             )
-            if progress_cb:
-                progress_cb(step + 1, total, f"Added {track_name} ({step + 1}/{total})")
+            progress.step(0.12, 0.35, step + 1, total, f"Added {track_name} ({step + 1}/{total})")
 
         if not (results and not any(result.success for result in results)):
-            self._save_dawproject_output(
-                session, output_path, template, root, project, additions, embedded_files, results,
+            save_spec = _TemplateSaveSpec(
+                output_path=Path(output_path),
+                project=project,
+                additions=additions,
+                embedded_files=embedded_files,
+                replace_existing=not session.config.get("_batch_transfer", False),
+                session=session,
+                stage_options=_DawprojectStageOptions.from_mapping(opts),
                 used_members=used_members,
+                telemetry=_DawprojectPatchTelemetry(),
+                progress=progress,
             )
+            self._save_dawproject_output(session, template, root, save_spec, results)
         session.daw_command_log.extend(results)
         return results
 

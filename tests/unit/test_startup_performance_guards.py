@@ -200,7 +200,7 @@ def test_phase3_defers_template_parse_at_startup_and_syncs_readiness_on_session_
     _font_app, tmp_path: Path, monkeypatch
 ):
     from sessionpreplib.models import SessionContext
-    from sessionprepgui.daw.controller import DawTransferController
+    from sessionprepgui.daw.controller import SessionAssemblyController
     from sessionprepgui.settings import build_defaults
     from sessionprepgui.state import WorkspaceState
 
@@ -233,7 +233,7 @@ def test_phase3_defers_template_parse_at_startup_and_syncs_readiness_on_session_
     ]
     state = WorkspaceState(config=cfg)
     shell = _StubShell()
-    ctrl = DawTransferController(
+    ctrl = SessionAssemblyController(
         state,
         shell,  # type: ignore[arg-type]
         on_capture_session_state=dict,

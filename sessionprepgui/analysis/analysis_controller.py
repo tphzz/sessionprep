@@ -972,7 +972,7 @@ class AnalysisPrepareController(QObject):
             if prepared > 0:
                 msg = f"Prepare complete: {prepared} repaired WAV(s) written"
             else:
-                msg = "Prepare complete: ready for DAW Transfer (no repaired WAVs needed)"
+                msg = "Prepare complete: ready for Session Assembly (no repaired WAVs needed)"
             log.info("Prepare complete: %d repaired file(s)", prepared)
             self._shell.progress_finish(msg)
             self._shell.show_status(msg)

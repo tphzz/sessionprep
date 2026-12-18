@@ -55,7 +55,7 @@ def test_disk_snapshot_of_running_batch_recovers_without_overwriting_existing_ex
     dock = window.batch_controller.dock
     for name, status in [("Done", "Success"), ("Interrupted", "Pending"), ("Next", "Pending")]:
         dock.add_item(BatchItem.from_dict(record(tmp_path, name, status)))
-    dock.update_item("id-Interrupted", "Running", "Transferring...")
+    dock.update_item("id-Interrupted", "Running", "Assembling...")
     window.batch_controller.save_queue()
     assert json.loads(path.read_text())[1]["status"] == "Running"
 
@@ -63,7 +63,7 @@ def test_disk_snapshot_of_running_batch_recovers_without_overwriting_existing_ex
     restored.batch_controller.load_queue()
     queued = restored.batch_controller.dock.get_pending_items()
     assert [j.project_name for j in queued] == ["Interrupted", "Next"]
-    assert queued[0].status == "Failed" and "interrupt" in queued[0].result_text.lower()
+    assert queued[0].status == "Failed" and "session assembly was interrupted" in queued[0].result_text.lower()
     manager = restored.batch_controller.manager
     config = manager._rehydrate_session(queued[0].session_state).config
     assert config["protools_temp_dir"] == str(tmp_path / "Interrupted")

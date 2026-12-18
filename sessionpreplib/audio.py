@@ -7,7 +7,7 @@ import re
 import sys
 from bisect import bisect_right
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from hashlib import file_digest, sha256
 from typing import Any
 
@@ -753,6 +753,553 @@ def get_stereo_rms(
 # Stateless DSP functions
 # ---------------------------------------------------------------------------
 
+_INTEGER_SUBTYPE_RAILS: dict[str, tuple[float, float, float]] = {
+    "PCM_U8": (127.0 / 128.0, -1.0, 1.0 / 128.0),
+    "PCM_S8": (127.0 / 128.0, -1.0, 1.0 / 128.0),
+    "PCM_16": (32767.0 / 32768.0, -1.0, 1.0 / 32768.0),
+    "PCM_24": (8388607.0 / 8388608.0, -1.0, 1.0 / 8388608.0),
+    "PCM_32": (2147483647.0 / 2147483648.0, -1.0, 1.0 / 2147483648.0),
+}
+_FLOAT_CAPABLE_SUBTYPES: frozenset[str] = frozenset({"FLOAT", "DOUBLE", "", "VORBIS", "OPUS", "MPEG_LAYER_III"})
+_CLIP_NEAR_FULL_SCALE: float = 0.9999
+_FLOAT_OVER_THRESHOLD: float = 1.0001
+_CLIP_EXACT_ZERO_TOL: float = 1.0e-10
+_FLOAT_FLAT_TOL: float = 4.5e-7
+_PCM32_FLAT_TOL: float = 4.0e-7
+_CLIP_SCAN_CHUNK: int = 1_048_576
+
+
+@dataclass(frozen=True)
+class ClippingAnalysis:
+    """Structured clipping and unclipped floating-point headroom evidence."""
+
+    clip_runs: int
+    clip_ranges: list[tuple[int, int, int | None]]
+    clip_channels: list[int]
+    float_over_runs: int = 0
+    float_over_ranges: list[tuple[int, int, int | None, float]] = field(default_factory=list)
+    float_over_channels: list[int] = field(default_factory=list)
+    float_over_peak_linear: float = 0.0
+
+
+def _contiguous_runs(idx: np.ndarray, min_len: int) -> list[tuple[int, int]]:
+    """Return inclusive ``(start, end)`` runs of length ``>= min_len`` from sorted indices."""
+    if idx.size < min_len:
+        return []
+    splits = np.flatnonzero(np.diff(idx) > 1)
+    starts = idx[np.r_[0, splits + 1]]
+    ends = idx[np.r_[splits, idx.size - 1]]
+    qualifying = np.flatnonzero(ends - starts + 1 >= min_len)
+    return [(int(starts[i]), int(ends[i])) for i in qualifying]
+
+
+def _chunked_nonfinite_runs(x: np.ndarray) -> list[tuple[int, int]]:
+    """Find contiguous non-finite sample runs in bounded memory."""
+    runs: list[tuple[int, int]] = []
+    for start in range(0, x.size, _CLIP_SCAN_CHUNK):
+        blk = x[start : start + _CLIP_SCAN_CHUNK]
+        bad = np.flatnonzero(~np.isfinite(blk))
+        if not bad.size:
+            continue
+        for s, e in _contiguous_runs(bad, 1):
+            gs, ge = start + s, start + e
+            if runs and gs == runs[-1][1] + 1:
+                runs[-1] = (runs[-1][0], ge)
+            else:
+                runs.append((gs, ge))
+    return runs
+
+
+def _chunked_threshold_runs(
+    x: np.ndarray, sign: float, limit: float, min_len: int, *, strict: bool = False,
+) -> list[tuple[int, int]]:
+    """Find contiguous finite ``sign * x >= limit`` (or ``>``) runs in bounded memory."""
+    runs: list[tuple[int, int]] = []
+    for start in range(0, x.size, _CLIP_SCAN_CHUNK):
+        blk = x[start : start + _CLIP_SCAN_CHUNK]
+        if sign > 0.0:
+            cond = (blk > limit) if strict else (blk >= limit)
+        else:
+            cond = (blk < -limit) if strict else (blk <= -limit)
+        idx = np.flatnonzero(np.isfinite(blk) & cond)
+        if not idx.size:
+            continue
+        for s, e in _contiguous_runs(idx, 1):
+            gs, ge = start + s, start + e
+            if runs and gs == runs[-1][1] + 1:
+                runs[-1] = (runs[-1][0], ge)
+            else:
+                runs.append((gs, ge))
+    return [r for r in runs if r[1] - r[0] + 1 >= min_len] if min_len > 1 else runs
+
+
+def _flat_tolerances(subtype: str | None) -> tuple[float, float, float]:
+    """Return ``(step_tol, span_tol, lsb)`` calibrated to subtype quantization and dither floors."""
+    if subtype == "PCM_16":
+        lsb = 1.0 / 32768.0
+        return 2.05 * lsb, 2.05 * lsb, lsb
+    if subtype == "PCM_24":
+        lsb = 1.0 / 8388608.0
+        return 2.05 * lsb, 2.05 * lsb, lsb
+    if subtype == "PCM_32":
+        return _PCM32_FLAT_TOL, _PCM32_FLAT_TOL, 1.0 / 2147483648.0
+    return _FLOAT_FLAT_TOL, _FLOAT_FLAT_TOL, 1.0 / 16777216.0  # float32 ULP in [0.5, 1.0)
+
+
+def _shoulder_slice(
+    x: np.ndarray, sign: float, edge: int, direction: int, w: int, floor: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Collect up to *w* contiguous finite shoulder samples staying above *floor*."""
+    n = x.size
+    if direction < 0:
+        lo = max(0, edge - w)
+        seg = x[lo:edge] * sign
+        if not seg.size:
+            return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
+        bad = np.flatnonzero(~np.isfinite(seg) | (seg < floor))
+        if bad.size:
+            cut = int(bad[-1]) + 1
+            seg = seg[cut:]
+            lo += cut
+        return np.arange(lo, edge, dtype=np.float64), seg
+    hi = min(n, edge + 1 + w)
+    seg = x[edge + 1 : hi] * sign
+    if not seg.size:
+        return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
+    bad = np.flatnonzero(~np.isfinite(seg) | (seg < floor))
+    if bad.size:
+        seg = seg[: int(bad[0])]
+    return np.arange(edge + 1, edge + 1 + seg.size, dtype=np.float64), seg
+
+
+def _exceeded_in_same_crest(
+    x: np.ndarray, sign: float, s: int, e: int, peak: float, tol: float, scale: float,
+) -> bool:
+    """Return True if nearby samples in the same crest top exceed *peak* beyond *tol*."""
+    w = max(8, e - s + 1)
+    floor = peak - 0.01 * scale
+    ceiling = peak + tol
+    if s > 0:
+        _, yl = _shoulder_slice(x, sign, s, -1, w, floor)
+        if yl.size and bool(np.any(yl > ceiling)):
+            return True
+    if e < x.size - 1:
+        _, yr = _shoulder_slice(x, sign, e, 1, w, floor)
+        if yr.size and bool(np.any(yr > ceiling)):
+            return True
+    return False
+
+
+def _fit_crest_poly(
+    tn: np.ndarray, dy_out: np.ndarray, two_sided: bool,
+) -> tuple[float, float, float, float] | None:
+    """Fit ``c3*tn^3 + c2*tn^2 + c1*tn + c0`` (two-sided) or ``c2*tn^2 + c0`` (one-sided)."""
+    t2 = tn * tn
+    s0 = float(tn.size)
+    s2 = float(np.sum(t2))
+    s4 = float(np.sum(t2 * t2))
+    b0 = float(np.sum(dy_out))
+    b2 = float(np.sum(dy_out * t2))
+    if two_sided:
+        t3 = t2 * tn
+        s1 = float(np.sum(tn))
+        s3 = float(np.sum(t3))
+        s5 = float(np.sum(t3 * t2))
+        s6 = float(np.sum(t3 * t3))
+        b1 = float(np.sum(dy_out * tn))
+        b3 = float(np.sum(dy_out * t3))
+        mat = np.array(
+            [[s6, s5, s4, s3], [s5, s4, s3, s2], [s4, s3, s2, s1], [s3, s2, s1, s0]],
+            dtype=np.float64,
+        )
+        try:
+            sol = np.linalg.solve(mat, np.array([b3, b2, b1, b0], dtype=np.float64))
+        except np.linalg.LinAlgError:
+            return None
+        c3, c2, c1, c0 = float(sol[0]), float(sol[1]), float(sol[2]), float(sol[3])
+        if not (math.isfinite(c3) and math.isfinite(c2) and math.isfinite(c1) and math.isfinite(c0)):
+            return None
+        return c3, c2, c1, c0
+    det = s4 * s0 - s2 * s2
+    if abs(det) <= 1e-24:
+        return None
+    return 0.0, (s0 * b2 - s2 * b0) / det, 0.0, (s4 * b0 - s2 * b2) / det
+
+
+def _cubic_vertex_dy(
+    c3: float, c2: float, c1: float, c0: float, two_sided: bool,
+) -> float | None:
+    """Return local maximum value of the fitted crest polynomial near ``tn = 0``, or ``None``."""
+    if not two_sided:
+        return c0 if c2 < -1e-18 else None
+    if c2 >= -1e-18:
+        return None
+    if abs(c3) <= 1e-15:
+        tv = -c1 / (2.0 * c2)
+        return (c2 * tv * tv + c1 * tv + c0) if abs(tv) <= 1.25 else None
+    disc = c2 * c2 - 3.0 * c3 * c1
+    if disc < 0.0:
+        return None
+    tv = (-c2 - math.sqrt(disc)) / (3.0 * c3)
+    if abs(tv) > 1.25 or (6.0 * c3 * tv + 2.0 * c2) >= -1e-18:
+        return None
+    return ((c3 * tv + c2) * tv + c1) * tv + c0
+
+
+def _parabola_explains_crest(
+    x: np.ndarray, sign: float, s: int, e: int, span: float, lsb: float, peak: float,
+) -> bool:
+    """Fit outer shoulders to a smooth crest polynomial and test whether ``[s, e]`` is unclipped."""
+    length = e - s + 1
+    has_l, has_r = s > 0, e < x.size - 1
+    scale = max(1.0, peak)
+    floor = peak - 0.05 * scale
+    if (has_l and float(x[s - 1]) * sign < floor) or (has_r and float(x[e + 1]) * sign < floor):
+        return False
+    w = min(64, max(24, length))
+    idx_l, yl = _shoulder_slice(x, sign, s, -1, w, floor) if has_l else (np.empty(0), np.empty(0))
+    idx_r, yr = _shoulder_slice(x, sign, e, 1, w, floor) if has_r else (np.empty(0), np.empty(0))
+    n_l, n_r = yl.size, yr.size
+    two_sided = has_l and has_r
+    if (two_sided and (n_l < 3 or n_r < 3)) or (not two_sided and max(n_l, n_r) < 5):
+        return False
+    center = 0.5 * (s + e) if two_sided else (float(s) if not has_l else float(e))
+    t_out = np.concatenate((idx_l - center, idx_r - center))
+    yl_n, yr_n = (yl - peak) / scale, (yr - peak) / scale
+    dy_out = np.concatenate((yl_n, yr_n))
+    span_n = span / scale
+    if np.all(dy_out < -3.5 * lsb) and float(np.ptp(dy_out)) <= 0.5 * lsb:
+        return False
+    t_norm = max(1.0, float(np.max(np.abs(t_out))))
+    tn = t_out / t_norm
+    sol = _fit_crest_poly(tn, dy_out, two_sided)
+    if sol is None:
+        return False
+    c3, c2, c1, c0 = sol
+    pred_vertex_dy = _cubic_vertex_dy(c3, c2, c1, c0, two_sided)
+    if pred_vertex_dy is None:
+        return False
+    pred_out = ((c3 * tn + c2) * tn + c1) * tn + c0
+    res_out = dy_out - pred_out
+    sigma_out = float(np.sqrt(np.mean(res_out * res_out)))
+    d3_parts = [np.diff(arr, n=3) for arr in (yl_n, yr_n) if arr.size >= 4]
+    if d3_parts:
+        d3 = np.concatenate(d3_parts)
+        noise_est = float(np.sqrt(np.mean(d3 * d3))) / math.sqrt(20.0)
+        # Reject broadband HF mixes (> -66 dBFS) and implausible outer-to-inner variance collapse.
+        max_ratio = (16.0 if span_n <= 0.25 * lsb else 45.0) if length == 3 else (12.0 if length == 4 else 6.0)
+        if noise_est > 5.0e-4 or noise_est > max_ratio * max(span_n, lsb):
+            return False
+        if sigma_out > max(2.0 * lsb, 2.5 * noise_est + 0.5 * lsb):
+            return False
+        eff_sigma = min(sigma_out, max(noise_est, lsb))
+    else:
+        eff_sigma = sigma_out
+    if pred_vertex_dy > max(1.5 * lsb, 2.5 * eff_sigma + 0.75 * span_n + 0.5 * lsb):
+        return False
+    t_in = (np.arange(s, e + 1, dtype=np.float64) - center) / t_norm
+    pred_in = ((c3 * t_in + c2) * t_in + c1) * t_in + c0
+    in_err = float(np.max(np.abs((x[s : e + 1] * sign - peak) / scale - pred_in)))
+    return in_err <= max(1.5 * lsb, 3.5 * eff_sigma + span_n + 0.5 * lsb)
+
+
+def _is_smooth_crest(
+    x: np.ndarray, sign: float, s: int, e: int, span: float, lsb: float, step_tol: float,
+) -> bool:
+    """Reject monotonic drifts, shoulder stairsteps, and smooth parabolic waveform crests."""
+    n = x.size
+    seg = x[s : e + 1] * sign
+    # L >= 6 strictly monotonic drift rejection: probability <= 1/360 on noise, 0 on 3-level TPDF.
+    if seg.size >= 6:
+        diffs = np.diff(seg)
+        if bool(np.all(diffs > 0.0) or np.all(diffs < 0.0)):
+            return True
+    peak = float(np.max(seg))
+    scale = max(1.0, peak)
+    has_l, has_r = s > 0, e < n - 1
+    if not has_l and not has_r:
+        return False
+    vl = float(x[s - 1]) * sign if has_l else -math.inf
+    vr = float(x[e + 1]) * sign if has_r else -math.inf
+    if (has_l and not math.isfinite(vl)) or (has_r and not math.isfinite(vr)):
+        return False
+    # Zero-allocation steep-cliff fast path avoids polynomial fitting on blatant hard clips.
+    if has_l and has_r and min(peak - vl, peak - vr) > max(0.004 * scale, 12.0 * step_tol * scale):
+        return False
+    if _exceeded_in_same_crest(x, sign, s, e, peak, max(2.0 * step_tol, 2.5 * lsb) * scale, scale):
+        return True
+    if has_l and vl > peak + 0.25 * lsb * scale and (not has_r or vr < peak - 0.25 * lsb * scale):
+        return True
+    if has_r and vr > peak + 0.25 * lsb * scale and (not has_l or vl < peak - 0.25 * lsb * scale):
+        return True
+    return _parabola_explains_crest(x, sign, s, e, span, lsb, peak)
+
+
+def _collect_peak_cap_runs(
+    x: np.ndarray, sign: float, s: int, e: int, min_len: int, tol: float, lsb: float, step_tol: float,
+) -> list[tuple[int, int]]:
+    """Extract contiguous flat peak-cap sub-runs within *tol* of the local segment maximum."""
+    seg = x[s : e + 1] * sign
+    p_max = float(np.max(seg))
+    out: list[tuple[int, int]] = []
+    for zs, ze in _contiguous_runs(np.flatnonzero(seg >= p_max - tol), min_len):
+        rs, re = s + zs, s + ze
+        rseg = seg[zs : ze + 1]
+        rspan = float(np.max(rseg) - np.min(rseg))
+        if not _is_smooth_crest(x, sign, rs, re, rspan, lsb, step_tol):
+            out.append((rs, re))
+    return out
+
+
+def _collect_tight_plateaus(
+    x: np.ndarray, sign: float, s: int, e: int, min_len: int, lsb: float, step_tol: float,
+) -> list[tuple[int, int]]:
+    """Extract exact zero-slope plateaus inside ``[s, e]`` without per-sample Python loops."""
+    seg = x[s : e + 1] * sign
+    scale = max(1.0, float(np.max(seg)))
+    tol = _CLIP_EXACT_ZERO_TOL * scale
+    diffs = np.diff(seg)
+    sub_starts = np.flatnonzero(np.abs(diffs) <= tol)
+    out: list[tuple[int, int]] = []
+    for zs, ze in _contiguous_runs(sub_starts, min_len - 1):
+        rs, re = s + zs, s + ze + 1
+        rseg = seg[zs : ze + 2]
+        rspan = float(np.max(rseg) - np.min(rseg))
+        if rspan <= tol:
+            if not _is_smooth_crest(x, sign, rs, re, rspan, lsb, step_tol):
+                out.append((rs, re))
+        elif not (bool(np.all(diffs[zs : ze + 1] >= 0.0)) or bool(np.all(diffs[zs : ze + 1] <= 0.0))):
+            out.extend(_collect_peak_cap_runs(x, sign, rs, re, min_len, tol, lsb, step_tol))
+    return out
+
+
+def _extract_sub_plateaus(
+    x: np.ndarray, sign: float, s: int, e: int, min_len: int, span_tol: float, lsb: float, step_tol: float,
+) -> list[tuple[int, int]]:
+    """Extract stationary flat sub-runs when a wide candidate drifts beyond ``span_tol``."""
+    seg = x[s : e + 1] * sign
+    diffs = np.diff(seg)
+    if bool(np.all(diffs >= 0.0)) or bool(np.all(diffs <= 0.0)):
+        return _collect_tight_plateaus(x, sign, s, e, min_len, lsb, step_tol)
+    scale = max(1.0, float(np.max(seg)))
+    tol = max(lsb * 1.05, _CLIP_EXACT_ZERO_TOL) * scale
+    span_cap = tol * 2.0
+    sub_starts = np.flatnonzero(np.abs(diffs) <= tol)
+    out: list[tuple[int, int]] = []
+    for zs, ze in _contiguous_runs(sub_starts, min_len - 1):
+        rs, re = s + zs, s + ze + 1
+        rseg = seg[zs : ze + 2]
+        rspan = float(np.max(rseg) - np.min(rseg))
+        if rspan <= span_cap:
+            if not _is_smooth_crest(x, sign, rs, re, rspan, lsb, step_tol):
+                out.append((rs, re))
+        else:
+            tight = _collect_tight_plateaus(x, sign, rs, re, min_len, lsb, step_tol)
+            if tight:
+                out.extend(tight)
+            else:
+                out.extend(_collect_peak_cap_runs(x, sign, rs, re, min_len, span_tol * scale, lsb, step_tol))
+    if not out:
+        out.extend(_collect_peak_cap_runs(x, sign, s, e, min_len, span_tol * scale, lsb, step_tol))
+    return out
+
+
+def _chunked_flat_candidates(x: np.ndarray, sign: float, step_tol: float) -> list[tuple[int, int]]:
+    """Scan *x* in bounded chunks for contiguous near-full-scale flat-step candidate runs."""
+    n = x.size
+    cand_runs: list[tuple[int, int]] = []
+    for start in range(0, n, _CLIP_SCAN_CHUNK):
+        blk = x[start : min(n, start + _CLIP_SCAN_CHUNK + 1)]
+        cond = (blk >= _CLIP_NEAR_FULL_SCALE) if sign > 0.0 else (blk <= -_CLIP_NEAR_FULL_SCALE)
+        idx = np.flatnonzero(np.isfinite(blk) & cond)
+        if idx.size < 2:
+            continue
+        adj = np.diff(idx) == 1
+        if not np.any(adj):
+            continue
+        li, ri = idx[:-1][adj], idx[1:][adj]
+        a, b = blk[li] * sign, blk[ri] * sign
+        fs = li[np.abs(b - a) <= step_tol * np.maximum(1.0, np.maximum(a, b))]
+        if not fs.size:
+            continue
+        for ss, se in _contiguous_runs(fs, 1):
+            gs, ge = start + ss, start + se + 1
+            if cand_runs and gs <= cand_runs[-1][1]:
+                cand_runs[-1] = (cand_runs[-1][0], max(cand_runs[-1][1], ge))
+            else:
+                cand_runs.append((gs, ge))
+    return cand_runs
+
+
+def _flat_polarity_runs(
+    x: np.ndarray, sign: float, min_len: int, subtype: str | None,
+) -> list[tuple[int, int]]:
+    """Extract same-polarity flat-topped runs (``>= min_len`` samples) in bounded memory."""
+    if x.size < min_len:
+        return []
+    step_tol, span_tol, lsb = _flat_tolerances(subtype)
+    out: list[tuple[int, int]] = []
+    for s, e in _chunked_flat_candidates(x, sign, step_tol):
+        if e - s + 1 < min_len:
+            continue
+        seg = x[s : e + 1] * sign
+        p_max = float(np.max(seg))
+        span = p_max - float(np.min(seg))
+        if span <= span_tol * max(1.0, p_max):
+            if not _is_smooth_crest(x, sign, s, e, span, lsb, step_tol):
+                out.append((s, e))
+        else:
+            out.extend(_extract_sub_plateaus(x, sign, s, e, min_len, span_tol, lsb, step_tol))
+    return out
+
+
+def _merge_sorted_runs(runs: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Merge overlapping inclusive ``(start, end)`` intervals."""
+    if len(runs) <= 1:
+        return runs
+    runs.sort()
+    merged = [runs[0]]
+    for s, e in runs[1:]:
+        ps, pe = merged[-1]
+        if s <= pe:
+            merged[-1] = (ps, max(pe, e))
+        else:
+            merged.append((s, e))
+    return merged
+
+
+def _float_single_sample_pins(x: np.ndarray, sign: float) -> list[tuple[int, int]]:
+    """Find isolated full-scale touches on float audio, excluding smooth > 0 dBFS crossings."""
+    runs: list[tuple[int, int]] = []
+    for s, e in _chunked_threshold_runs(x, sign, _CLIP_NEAR_FULL_SCALE, 1):
+        peak = float(np.max(x[s : e + 1])) if sign > 0.0 else float(-np.min(x[s : e + 1]))
+        if peak <= _FLOAT_OVER_THRESHOLD:
+            runs.append((s, e))
+    return runs
+
+
+def _channel_clip_runs(
+    x: np.ndarray, threshold_count: int, subtype: str | None,
+) -> list[tuple[int, int]]:
+    """Return sorted inclusive clip runs for one channel in bounded memory."""
+    if x.size == 0:
+        return []
+    runs = _chunked_nonfinite_runs(x)
+    if subtype in {"PCM_U8", "PCM_S8"}:
+        pos_rail, neg_rail, lsb = _INTEGER_SUBTYPE_RAILS[subtype]
+        runs.extend(_chunked_threshold_runs(x, 1.0, pos_rail - 0.5 * lsb, threshold_count))
+        runs.extend(_chunked_threshold_runs(x, -1.0, -neg_rail - 0.5 * lsb, threshold_count))
+        runs.sort()
+        return runs
+
+    flat_min = max(2, threshold_count)
+    runs.extend(_flat_polarity_runs(x, 1.0, flat_min, subtype))
+    runs.extend(_flat_polarity_runs(x, -1.0, flat_min, subtype))
+    if threshold_count <= 1:
+        rails = _INTEGER_SUBTYPE_RAILS.get(subtype or "")
+        if rails is not None:
+            pos_rail, neg_rail, lsb = rails
+            runs.extend(_chunked_threshold_runs(x, 1.0, pos_rail - 0.5 * lsb, 1))
+            runs.extend(_chunked_threshold_runs(x, -1.0, -neg_rail - 0.5 * lsb, 1))
+        else:
+            runs.extend(_float_single_sample_pins(x, 1.0))
+            runs.extend(_float_single_sample_pins(x, -1.0))
+        return _merge_sorted_runs(runs)
+    runs.sort()
+    return runs
+
+
+def _channel_polarity_overs(
+    x: np.ndarray, sign: float, clip_runs: list[tuple[int, int]],
+) -> tuple[list[tuple[int, int, float]], float]:
+    """Find same-polarity finite ``|x| > 1.0001`` excursions not overlapping a clip run."""
+    raw = _chunked_threshold_runs(x, sign, _FLOAT_OVER_THRESHOLD, 1, strict=True)
+    if not raw:
+        return [], 0.0
+    kept: list[tuple[int, int, float]] = []
+    max_pk = 0.0
+    ci = 0
+    n_clip = len(clip_runs)
+    for s, e in raw:
+        while ci < n_clip and clip_runs[ci][1] < s:
+            ci += 1
+        if ci < n_clip and clip_runs[ci][0] <= e:
+            continue
+        pk = float(np.max(x[s : e + 1])) if sign > 0.0 else float(-np.min(x[s : e + 1]))
+        kept.append((s, e, pk))
+        if pk > max_pk:
+            max_pk = pk
+    return kept, max_pk
+
+
+def _channel_unclipped_float_overs(
+    x: np.ndarray, clip_runs: list[tuple[int, int]],
+) -> tuple[list[tuple[int, int, float]], float]:
+    """Find finite ``|x| > 1.0001`` excursions per polarity in bounded memory."""
+    if x.size == 0:
+        return [], 0.0
+    pos_clips = [(s, e) for s, e in clip_runs if float(x[s]) >= 0.0]
+    neg_clips = [(s, e) for s, e in clip_runs if float(x[s]) < 0.0]
+    pos_overs, pos_pk = _channel_polarity_overs(x, 1.0, pos_clips)
+    neg_overs, neg_pk = _channel_polarity_overs(x, -1.0, neg_clips)
+    if not pos_overs and not neg_overs:
+        return [], 0.0
+    combined = pos_overs + neg_overs
+    combined.sort()
+    return combined, max(pos_pk, neg_pk)
+
+
+def analyze_clipping_and_overs(
+    data: np.ndarray,
+    threshold_count: int,
+    max_ranges: int = 10,
+    *,
+    subtype: str | None = None,
+) -> ClippingAnalysis:
+    """Detect flat-topped digital rail clipping separately from unclipped float > 0 dBFS peaks."""
+    min_len = max(1, int(threshold_count))
+    cap = max(0, int(max_ranges))
+    channels = data.T if data.ndim == 2 else (data,)
+    float_capable = subtype is None or subtype in _FLOAT_CAPABLE_SUBTYPES
+
+    clip_total = 0
+    clip_channels: list[int] = []
+    clip_ranges: list[tuple[int, int, int | None]] = []
+    over_total = 0
+    over_channels: list[int] = []
+    over_ranges: list[tuple[int, int, int | None, float]] = []
+    over_peak = 0.0
+
+    for ch, raw_samples in enumerate(channels):
+        x = np.asarray(raw_samples, dtype=np.float64)
+        label = ch if len(channels) > 1 else None
+        ch_clips = _channel_clip_runs(x, min_len, subtype)
+        if ch_clips:
+            clip_total += len(ch_clips)
+            clip_channels.append(ch)
+            for s, e in ch_clips[: max(0, cap - len(clip_ranges))]:
+                clip_ranges.append((s, e, label))
+        if float_capable:
+            ch_overs, ch_pk = _channel_unclipped_float_overs(x, ch_clips)
+            if ch_overs:
+                over_total += len(ch_overs)
+                over_channels.append(ch)
+                if ch_pk > over_peak:
+                    over_peak = ch_pk
+                for s, e, pk in ch_overs[: max(0, cap - len(over_ranges))]:
+                    over_ranges.append((s, e, label, pk))
+
+    return ClippingAnalysis(
+        clip_runs=clip_total,
+        clip_ranges=clip_ranges,
+        clip_channels=clip_channels,
+        float_over_runs=over_total,
+        float_over_ranges=over_ranges,
+        float_over_channels=over_channels,
+        float_over_peak_linear=over_peak,
+    )
+
+
 def detect_clipping_ranges(
     data: np.ndarray,
     threshold_count: int,
@@ -770,27 +1317,8 @@ def detect_clipping_ranges(
 
 def clipping_evidence(data: np.ndarray, threshold_count: int, max_ranges: int, *, subtype: str | None = None):
     """Measure all channels but materialize only the requested number of overlay locations."""
-    channels = data.T if data.ndim == 2 else (data,)
-    total = 0
-    affected: list[int] = []
-    ranges: list[tuple[int, int, int | None]] = []
-    # The largest 8-bit PCM code decodes below the usual near-full-scale threshold.
-    positive_limit = 127 / 128 if subtype in {"PCM_U8", "PCM_S8"} else 0.9999
-    for ch, samples in enumerate(channels):
-        idx = np.flatnonzero((samples >= positive_limit) | (samples <= -0.9999))
-        if not idx.size:
-            continue
-        splits = np.flatnonzero(np.diff(idx) > 1)
-        starts = idx[np.r_[0, splits + 1]]
-        ends = idx[np.r_[splits, idx.size - 1]]
-        qualifying = np.flatnonzero(ends - starts + 1 >= threshold_count)
-        if qualifying.size:
-            total += int(qualifying.size)
-            affected.append(ch)
-            label = ch if len(channels) > 1 else None
-            for i in qualifying[:max(0, int(max_ranges) - len(ranges))]:
-                ranges.append((int(starts[i]), int(ends[i]), label))
-    return total, ranges, affected
+    res = analyze_clipping_and_overs(data, threshold_count, max_ranges, subtype=subtype)
+    return res.clip_runs, res.clip_ranges, res.clip_channels
 
 
 def _band_stop(length: int, samplerate: int, cutoff_hz: float) -> int:

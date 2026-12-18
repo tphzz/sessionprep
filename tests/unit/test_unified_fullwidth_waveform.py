@@ -21,7 +21,7 @@ from sessionpreplib.strip_silence import (
     merge_kept_regions,
 )
 from sessionprepgui.daw.gap_mode_selector import GAP_MODE_PLAY, GAP_MODE_SKIP, GAP_MODE_STOP
-from sessionprepgui.daw.page import DawSetupPage
+from sessionprepgui.daw.page import SessionAssemblyPage
 from sessionprepgui.daw.strip_controller import StripSilencePreviewController
 from sessionprepgui.daw.strip_multi import assemble_multi_bundle, build_multi_monitor_mix
 from sessionprepgui.detail.controller import TrackDetailController
@@ -251,7 +251,7 @@ def test_phase3_multi_track_strip_silence_staggered_overlays_and_shared_gap_sum(
     )
     host = QWidget()
     shell: Any = _DummyShell(host, phase=_PHASE_SETUP)
-    page = DawSetupPage()
+    page = SessionAssemblyPage()
     page.setup_table.setRowCount(2)
     from PySide6.QtWidgets import QTableWidgetItem
 
@@ -442,7 +442,7 @@ def test_phase3_multi_mid_playback_toggle_empty_selection_and_nonfinite_guard(qa
     )
     host = QWidget()
     shell: Any = _DummyShell(host, phase=_PHASE_SETUP)
-    page = DawSetupPage()
+    page = SessionAssemblyPage()
     page.setup_table.setRowCount(2)
     for r, ent in enumerate((ea, eb)):
         it = QTableWidgetItem(ent.daw_track_name)
@@ -496,7 +496,7 @@ def test_waveform_header_status_chips_keep_vertical_breathing_room(qapp: QApplic
     panel = WaveformPanel(analysis_mode=True)
     badge = WaveformPanel.make_multi_track_badge(panel)
     panel.set_header_status_badge(badge)
-    daw_page = DawSetupPage()
+    daw_page = SessionAssemblyPage()
     try:
         panel.resize(1100, 120)
         panel.show()

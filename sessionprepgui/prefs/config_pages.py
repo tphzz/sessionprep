@@ -464,7 +464,7 @@ _DAWPROJECT_TEMPLATES_SPEC = ParamSpec(
     help=ParamHelp(
         summary="Named DAWproject mix templates (.dawproject) selectable in Phase 3, with per-template Fader Ceiling (dB).",
         what_it_controls=(
-            "Configures the .dawproject mix templates offered in Phase 3 DAW Transfer. "
+            "Configures the .dawproject mix templates offered in Phase 3 Session Assembly. "
             "Fader Ceiling (dB) caps leaf and bus fader staging (0.0 to +48.0 dB, default +6.0 dB)."
         ),
         when_to_adjust=(

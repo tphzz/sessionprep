@@ -76,7 +76,7 @@ if TYPE_CHECKING:
     from ..detail.playback import PlaybackController
     from ..shell import MainWindowShell
     from ..state import WorkspaceState
-    from .page import DawSetupPage
+    from .page import SessionAssemblyPage
 
 log = logging.getLogger(__name__)
 
@@ -318,7 +318,7 @@ class StripSilencePreviewController(QObject):
         self,
         state: WorkspaceState,
         shell: MainWindowShell,
-        page: DawSetupPage,
+        page: SessionAssemblyPage,
         playback: PlaybackController | None = None,
         *,
         get_dawproject_topology: Callable[[], Any] | None = None,
@@ -361,7 +361,7 @@ class StripSilencePreviewController(QObject):
         self.detach_ctrl = WaveformDetachController(
             self._page.wf_panel,
             self._page.v_splitter,
-            phase_title="DAW Transfer",
+            phase_title="Session Assembly",
             on_toggle_playback=self.toggle_play,
             parent=self,
         )

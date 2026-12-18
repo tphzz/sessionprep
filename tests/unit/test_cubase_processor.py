@@ -7,6 +7,7 @@ from pathlib import Path
 
 from cprlib import (
     CprSession,
+    CprSessionBuilder,
     OfflineAudioEventSpec,
     OfflineAudioTrackRequest,
     OfflineCprWriteRequest,
@@ -347,8 +348,8 @@ def test_cubase_template_patching_nested_tggf_routing_pre_gain_src_and_float_pre
     bass_ch = next(c for c in exported.channels if c.name == "BassDI")
     assert oh_ch.output_bus_name == "DRM_BUS"
     assert bass_ch.output_bus_name == "BASS_BUS"
-    # Template's unused folder was preserved untouched (MVP non-pruning contract)
-    assert any(f.name == "UnusedFolder" for f in exported.folders)
+    # Template's unused folder was pruned on export (cubase_remove_empty_folders defaults to True)
+    assert not any(f.name == "UnusedFolder" for f in exported.folders)
     # MixBus received in-place Pre-Gain staging without removing its existing Slot 1 Compressor
     mix_ch = next(c for c in exported.channels if c.name == "MIX BUS")
     assert mix_ch.pre_gain_db is not None and mix_ch.pre_gain_db < 0.0
@@ -656,3 +657,150 @@ def test_cubase_template_without_window_layouts_flat_template_and_audit_edge_cas
     blocked_res = proc.transfer(sess, str(blocker_file / "Sub" / "FlatOut.cpr"))
     assert blocked_res and not any(r.success for r in blocked_res)
     assert any(r.command.command_type == "save_project" and not r.success for r in blocked_res)
+
+
+def test_cubase_template_orphan_pruning_enabled_and_disabled(tmp_path: Path) -> None:
+    """cubase_remove_empty_folders prunes empty folders, cascading buses, and unused VCAs while preserving FX."""
+    b = CprSessionBuilder(sample_rate=48000.0, bit_depth=24, bpm=120.0)
+    b.add_link_group("Group 1", "KIK-VCA")
+    b.add_link_group("Group 2", "WRM-VCA")
+
+    f_kik = b.add_folder("KIK")
+    b.add_group_channel("KIK", folder=f_kik, link_to_folder=True, output_bus="MIX", vca_group="Group 1")
+    b.add_vca_fader("KIK-VCA", folder=f_kik, controls_group="Group 1")
+
+    f_pad = b.add_folder("PAD")
+    b.add_group_channel("PAD", folder=f_pad, link_to_folder=True, output_bus="cWRM", vca_group="Group 2")
+    b.add_vca_fader("PAD-VCA", folder=f_pad, controls_group="Group 2")
+    b.add_group_channel("cWRM", output_bus="MIX")
+    b.add_group_channel("MIX", output_bus="Stereo Out")
+
+    f_fx = b.add_folder("FXRV")
+    b.add_group_channel("FXRV", folder=f_fx, link_to_folder=True, output_bus="MIX")
+    b.add_fx_channel("RV-PLT", folder=f_fx, output_bus="Stereo Out")
+
+    tpl_path = tmp_path / "MixTemplate.cpr"
+    tpl_path.write_bytes(b.build_bytes())
+
+    wav = tmp_path / "Kick.wav"
+    _write_wav(wav, 0.25 * np.sin(2 * np.pi * 80 * np.arange(48000) / 48000))
+    tc = _make_tc(wav, gain_db=-4.0, group="Kick")
+
+    def _run(prune_enabled: bool, out_name: str) -> tuple[CprSession, list]:
+        cfg = default_config()
+        cfg["cubase_remove_empty_folders"] = prune_enabled
+        sess = SessionContext(tracks=[tc], output_tracks=[tc], config=cfg, project_name=out_name)
+        sess.transfer_manifest = [TransferEntry("e1", "Kick.wav", "Kick", "Kick")]
+        proc = CubaseDawProcessor(instance_id="cubase_0", template_name="Mix", template_path=str(tpl_path))
+        proc.configure(cfg)
+        proc.fetch(sess)
+        kik_fid = next(f["id"] for f in sess.daw_state["cubase_0"]["folders"] if f["name"] == "KIK")
+        sess.daw_state["cubase_0"]["assignments"] = {"e1": kik_fid}
+        dest = tmp_path / "out" / out_name / f"{out_name}.cpr"
+        res = proc.transfer(sess, str(dest))
+        assert any(r.command.command_type == "save_project" and r.success for r in res)
+        assert verify_cpr_container(dest.read_bytes(), allow_legacy=False).ok
+        return CprSession.open(dest), res
+
+    # Default enabled: PAD folder, PAD/cWRM buses, PAD-VCA, and Group 2 link group are pruned; KIK/MIX/FXRV survive
+    pruned_cpr, pruned_res = _run(True, "PrunedMix")
+    pruned_names = {t.name for t in pruned_cpr.tracks}
+    assert {"Stereo Out", "KIK", "KIK-VCA", "Kick", "MIX", "FXRV", "RV-PLT"} <= pruned_names
+    assert not ({"PAD", "PAD-VCA", "cWRM"} & pruned_names)
+    assert {lg.group_id for lg in pruned_cpr.link_groups} == {"Group 1"}
+    prune_cmds = [r for r in pruned_res if r.command.command_type == "prune_empty_folders"]
+    assert len(prune_cmds) == 1 and prune_cmds[0].success
+    assert prune_cmds[0].command.params["folders_pruned"] == 1
+    assert prune_cmds[0].command.params["buses_pruned"] == 2
+    assert prune_cmds[0].command.params["vcas_pruned"] == 1
+    assert prune_cmds[0].command.params["link_groups_pruned"] == 1
+    assert pruned_cpr.channel("Kick").output_bus_name == "KIK"
+
+    # Disabled: empty PAD folder, cWRM bus, PAD-VCA, and Group 2 remain intact
+    kept_cpr, kept_res = _run(False, "KeptMix")
+    kept_names = {t.name for t in kept_cpr.tracks}
+    assert {"PAD", "PAD-VCA", "cWRM", "KIK", "KIK-VCA", "Kick", "MIX", "FXRV", "RV-PLT"} <= kept_names
+    assert {lg.group_id for lg in kept_cpr.link_groups} == {"Group 1", "Group 2"}
+    assert not any(r.command.command_type == "prune_empty_folders" for r in kept_res)
+
+
+def test_cubase_orphan_pruning_edge_cases_autoroute_off_ref_audio_overrides_and_blank(tmp_path: Path) -> None:
+    """Verify auto_route_folders=False, pre-existing template audio, stale bus overrides, and blank mode."""
+    tpl_dir = tmp_path / "Tpl"
+    tpl_audio = tpl_dir / "Audio"
+    tpl_audio.mkdir(parents=True)
+    ref_wav = tpl_audio / "ref_click.wav"
+    _write_wav(ref_wav, np.zeros(48000, dtype=np.float32), sr=48000)
+
+    b = CprSessionBuilder(sample_rate=48000.0, bit_depth=24, bpm=120.0)
+    b.add_link_group("Group 1", "KIK-VCA")
+    b.add_link_group("Group 2", "PAD-VCA")
+    f_kik = b.add_folder("KIK")
+    b.add_group_channel("KIK", folder=f_kik, link_to_folder=True, output_bus="MIX", vca_group="Group 1")
+    b.add_vca_fader("KIK-VCA", folder=f_kik, controls_group="Group 1")
+    f_ref = b.add_folder("REF")
+    b.add_group_channel("REF", folder=f_ref, link_to_folder=True, output_bus="MIX")
+    b.add_audio_track("RefClick", folder=f_ref, output_bus="REF").add_event(ref_wav, start_sec=0.0)
+    f_pad = b.add_folder("PAD")
+    b.add_group_channel("PAD", folder=f_pad, link_to_folder=True, output_bus="cWRM", vca_group="Group 2")
+    b.add_vca_fader("PAD-VCA", folder=f_pad, controls_group="Group 2")
+    b.add_group_channel("cWRM", output_bus="MIX")
+    b.add_group_channel("MIX", output_bus="Stereo Out")
+    tpl_path = tpl_dir / "EdgeTpl.cpr"
+    tpl_path.write_bytes(b.build_bytes())
+
+    kick_wav = tmp_path / "Kick.wav"
+    _write_wav(kick_wav, 0.8 * np.sin(2 * np.pi * 80 * np.arange(48000) / 48000))
+    tc = _make_tc(kick_wav, gain_db=-3.0, group="Kick")
+
+    # 1. auto_route_folders=False + pre-existing REF audio preserves KIK (tGgF) & REF while pruning PAD/cWRM
+    cfg = default_config()
+    cfg["cubase_remove_empty_folders"] = True
+    cfg["cubase_auto_route_folders"] = False
+    sess = SessionContext(tracks=[tc], output_tracks=[tc], config=cfg, project_name="EdgePrune")
+    sess.transfer_manifest = [TransferEntry("e1", "Kick.wav", "Kick", "Kick")]
+    proc = CubaseDawProcessor(instance_id="cubase_0", template_name="Edge", template_path=str(tpl_path))
+    proc.configure(cfg)
+    proc.fetch(sess)
+    kik_fid = next(f["id"] for f in sess.daw_state["cubase_0"]["folders"] if f["name"] == "KIK")
+    sess.daw_state["cubase_0"]["assignments"] = {"e1": kik_fid}
+    dest = tmp_path / "out" / "EdgePrune" / "EdgePrune.cpr"
+    res = proc.transfer(sess, str(dest))
+    assert any(r.command.command_type == "save_project" and r.success for r in res)
+
+    exported = CprSession.open(dest)
+    names = {t.name for t in exported.tracks}
+    assert {"Stereo Out", "KIK", "KIK-VCA", "Kick", "REF", "RefClick", "MIX"} <= names
+    assert not ({"PAD", "PAD-VCA", "cWRM"} & names)
+    assert exported.channel("Kick").output_bus_name == "Stereo Out"
+
+    # 2. Stale bus_fader_overrides on pruned buses (PAD, cWRM) ignored cleanly while active MIX override applies
+    cfg_ov = default_config()
+    cfg_ov["cubase_remove_empty_folders"] = True
+    sess_ov = SessionContext(tracks=[tc], output_tracks=[tc], config=cfg_ov, project_name="EdgeOverrides")
+    sess_ov.transfer_manifest = [TransferEntry("e1", "Kick.wav", "Kick", "Kick")]
+    proc.configure(cfg_ov)
+    proc.fetch(sess_ov)
+    sess_ov.daw_state["cubase_0"]["assignments"] = {"e1": kik_fid}
+    sess_ov.daw_state["cubase_0"]["bus_fader_overrides"] = {"PAD": -5.0, "cWRM": -4.0, "MIX": -2.5}
+    dest_ov = tmp_path / "out" / "EdgeOverrides" / "EdgeOverrides.cpr"
+    res_ov = proc.transfer(sess_ov, str(dest_ov))
+    assert any(r.command.command_type == "save_project" and r.success for r in res_ov)
+    exp_ov = CprSession.open(dest_ov)
+    assert not ({"PAD", "PAD-VCA", "cWRM"} & {t.name for t in exp_ov.tracks})
+    assert exp_ov.channel("MIX").volume_db == pytest.approx(-2.5, abs=0.1)
+
+    # 3. Blank Project mode never runs template orphan pruning
+    cfg_blank = default_config()
+    cfg_blank["cubase_remove_empty_folders"] = True
+    sess_b = SessionContext(tracks=[tc], output_tracks=[tc], config=cfg_blank, project_name="BlankNoPrune")
+    sess_b.transfer_manifest = [TransferEntry("e1", "Kick.wav", "Kick", "Kick")]
+    bproc = CubaseDawProcessor(instance_id=BLANK_CUBASE_INSTANCE_ID, is_blank_project=True)
+    bproc.configure(cfg_blank)
+    bproc.fetch(sess_b)
+    b_fid = sess_b.daw_state[BLANK_CUBASE_INSTANCE_ID]["folders"][0]["id"]
+    sess_b.daw_state[BLANK_CUBASE_INSTANCE_ID]["assignments"] = {"e1": b_fid}
+    dest_b = tmp_path / "out" / "BlankNoPrune" / "BlankNoPrune.cpr"
+    res_b = bproc.transfer(sess_b, str(dest_b))
+    assert any(r.command.command_type == "save_project" and r.success for r in res_b)
+    assert not any(r.command.command_type == "prune_empty_folders" for r in res_b)

@@ -60,10 +60,10 @@ def _track(filename):
 
 @pytest.fixture
 def window(qapp, monkeypatch):
-    from sessionprepgui.daw import DawTransferController
+    from sessionprepgui.daw import SessionAssemblyController
     monkeypatch.setattr(mainwindow, "load_config", settings.build_defaults)
     monkeypatch.setattr(mainwindow, "save_config", lambda *args: None)
-    monkeypatch.setattr(DawTransferController, "configure_daw_processors",
+    monkeypatch.setattr(SessionAssemblyController, "configure_daw_processors",
                         lambda self: setattr(self._state, "daw_processors", []))
     monkeypatch.setattr(report, "chunk_sizes", lambda path: [])
     owner = mainwindow.SessionPrepWindow()

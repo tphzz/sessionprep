@@ -21,10 +21,10 @@ from sessionpreplib.repairs import RepairRecipe
 @pytest.fixture
 def window(app, monkeypatch):
     from sessionprepgui import mainwindow, settings
-    from sessionprepgui.daw import DawTransferController
+    from sessionprepgui.daw import SessionAssemblyController
     monkeypatch.setattr(mainwindow, "load_config", settings.build_defaults)
     monkeypatch.setattr(mainwindow, "save_config", lambda *args: None)
-    monkeypatch.setattr(DawTransferController, "configure_daw_processors",
+    monkeypatch.setattr(SessionAssemblyController, "configure_daw_processors",
                         lambda self: setattr(self._state, "daw_processors", []))
     owner = mainwindow.SessionPrepWindow()
     owner._phase_tabs.setTabEnabled(1, True)

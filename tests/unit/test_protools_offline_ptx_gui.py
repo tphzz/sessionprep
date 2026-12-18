@@ -29,7 +29,7 @@ from sessionpreplib.daw_processors.protools import (
     default_protools_templates_dir,
 )
 from sessionpreplib.models import SessionContext, TrackContext, TransferEntry
-from sessionprepgui.daw.controller import DawTransferController
+from sessionprepgui.daw.controller import SessionAssemblyController
 from sessionprepgui.prefs.config_pages import (
     build_config_pages,
     load_config_widgets,
@@ -227,7 +227,7 @@ def test_phase3_offline_ptx_ready_not_ready_stale_race_fetch_and_switch(qapp, tm
     proj_dir.mkdir()
     shell = _FakeShell()
     state = WorkspaceState(None, config=_make_config(str(ptxt), str(proj_dir), "offline_ptx", add_dawproject=True))
-    ctrl = DawTransferController(
+    ctrl = SessionAssemblyController(
         state, shell,
         on_capture_session_state=lambda: {},
         on_enqueue_batch_item=lambda _i: False,

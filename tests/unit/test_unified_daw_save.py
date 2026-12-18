@@ -20,7 +20,7 @@ from sessionpreplib.daw_processors.protools import ProToolsDawProcessor
 from sessionpreplib.daw_processors.reaper import ReaperDawProcessor
 from sessionpreplib.daw_processors.studiopro import StudioProDawProcessor
 from sessionpreplib.models import SessionContext, TrackContext, TransferEntry
-from sessionprepgui.daw.controller import DawTransferController
+from sessionprepgui.daw.controller import SessionAssemblyController
 from sessionprepgui.settings import build_defaults
 from sessionprepgui.state import WorkspaceState
 from tests.unit.qt_helpers import dispose_window
@@ -96,7 +96,7 @@ def _make_controller(
     studiopro_dir: str = "",
     cubase_dir: str = "",
     batch_mode: bool = False,
-) -> tuple[DawTransferController, WorkspaceState, _FakeShell]:
+) -> tuple[SessionAssemblyController, WorkspaceState, _FakeShell]:
     ptxt = tmp_path / "MixTpl.ptxt"
     if not ptxt.exists():
         ptxt.write_bytes(_build_nested_folder_ptx(folder_has_input=True))
@@ -136,7 +136,7 @@ def _make_controller(
     shell = _FakeShell(batch_mode=batch_mode)
     state = WorkspaceState(None, config=cfg)
     state.source_dir = str(src_dir)
-    ctrl = DawTransferController(
+    ctrl = SessionAssemblyController(
         state,
         shell,
         on_capture_session_state=lambda: {},
@@ -146,7 +146,7 @@ def _make_controller(
     return ctrl, state, shell
 
 
-def _cleanup(ctrl: DawTransferController) -> None:
+def _cleanup(ctrl: SessionAssemblyController) -> None:
     ctrl.dispose()
     dispose_window(ctrl.page)
     QApplication.processEvents()

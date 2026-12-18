@@ -294,7 +294,7 @@ def test_repair_preview_shares_rms_cumsums_and_evicts_lru_entries(tmp_path, monk
     from qt_helpers import dispose_window
 
     from sessionprepgui import mainwindow, settings
-    from sessionprepgui.daw import DawTransferController
+    from sessionprepgui.daw import SessionAssemblyController
     from sessionprepgui.waveform import compute as compute_mod
     from sessionpreplib.models import SessionContext, TrackContext
 
@@ -302,7 +302,7 @@ def test_repair_preview_shares_rms_cumsums_and_evicts_lru_entries(tmp_path, monk
     monkeypatch.setattr(mainwindow, "load_config", settings.build_defaults)
     monkeypatch.setattr(mainwindow, "save_config", lambda *args: None)
     monkeypatch.setattr(
-        DawTransferController,
+        SessionAssemblyController,
         "configure_daw_processors",
         lambda self: setattr(self._state, "daw_processors", []),
     )

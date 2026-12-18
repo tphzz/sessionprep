@@ -454,11 +454,11 @@ sessionprepgui/                  # GUI package (PySide6)
         worker.py                # QThread workers (Phase1/2 analysis, repair plan, Prepare, Topology Apply, DAW workers)
     batch/
         controller.py            # BatchQueueController — owns BatchManager, BatchQueueDock, .spbatch I/O & close deferral
-        manager.py               # BatchManager — queued DAW transfer execution and session rehydration
+        manager.py               # BatchManager — queued Session Assembly execution and session rehydration
         panel.py                 # BatchQueueDock & BatchItem — batch queue dock UI and data model
     daw/
-        page.py                  # DawSetupPage — Phase 3 DAW Transfer widgets (Routing & Folders, Signal Flow, Strip Silence)
-        controller.py            # DawTransferController — DAW selection, fetch, transfer, folder tree, assignments
+        page.py                  # SessionAssemblyPage — Phase 3 Session Assembly widgets (Routing & Folders, Signal Flow, Strip Silence)
+        controller.py            # SessionAssemblyController — DAW selection, fetch, assembly, folder tree, assignments
         signal_flow_panel.py     # SignalFlowPanel & BusFaderSpinBox — [Table | Graph] toggle, balance banner & overrides
         signal_flow_graph_view.py # SignalFlowGraphView — auto-routed QGraphicsView DAG renderer with path tracing
         signal_flow_controller.py # SignalFlowController & SignalFlowWorker — async offline preview & debounced overrides
@@ -915,10 +915,10 @@ cycles.
 
 - ID: `clipping` | Depends on: `["silence"]`
 - Config: `clip_consecutive`, `clip_report_max_ranges`
-- Data: `{"is_clipped": bool, "runs": int, "ranges": list[tuple[int, int, int|None]]}` — each range is `(start, end, channel)`
-- Issues: Per-channel `IssueLocation` for each clipping range
-- Severity: `PROBLEM` if clipped, `CLEAN` otherwise
-- Hint: `"request reprint / check limiting"`
+- Data: `{"is_clipped": bool, "runs": int, "ranges": list[tuple[int, int, int|None]], "float_over_0dbfs": bool, "float_over_runs": int, "float_over_ranges": list[tuple[int, int, int|None]], "float_over_peak_db": float, "affected_channels": list[int]}` — each range is `(start, end, channel)`
+- Issues: Per-channel `IssueLocation` for each flat-topped clipping range (or unclipped float `> 0 dBFS` excursion when `is_clipped` is `False`)
+- Severity: `PROBLEM` if flat-topped digital clipping is detected, `INFO` if only unclipped float peaks above `0 dBFS` are detected, `CLEAN` otherwise
+- Hint: `"request reprint / check limiting"` (for `PROBLEM`), or `"Unclipped float headroom — recovered losslessly by negative Clip Gain / Peak-Capped RMS"` (for `INFO`)
 
 #### 6.3.3 DCOffsetDetector (`dc_offset.py`)
 
@@ -1312,14 +1312,14 @@ class Pipeline:
 ### 9.4 Prepare Phase
 
 `prepare()` generates processed audio files into a dedicated output folder,
-enabling the GUI to offer processed files for DAW transfer without overwriting
+enabling the GUI to offer processed files for Session Assembly without overwriting
 originals.
 
 Behaviour:
 
 1. Remove stale *audio* files from `output_dir` recursively (via
    `os.walk`), preserving non-audio artefacts (e.g. `.dawproject` files
-   written by DAW transfer). Empty subdirectories are pruned afterwards.
+   written by Session Assembly). Empty subdirectories are pruned afterwards.
 2. For each OK track, determine applicable processors: all enabled processors
    whose ID is not in `track.processor_skip`.
 3. Filter to processors with a valid (non-error) `ProcessorResult`.
@@ -1868,9 +1868,9 @@ separator.
 | `analysis/config_controller.py` | `SessionConfigController` — Phase 2 Config tab, preset switching, session overrides, dirty markers, and `ConfigChangeImpact` routing |
 | `analysis/analysis_controller.py` | `AnalysisPrepareController` — Phase 1/2 analysis workers, repair-plan coalescing, Prepare execution, and output-gain recovery dialog |
 | `analysis/persistence_controller.py` | `SessionPersistenceController` — folder opening, `.spsession` save/load/restore, workspace reset, and background peak-cache builds |
-| `analysis/worker.py` | Background workers for analysis, per-track and batch repair planning, Prepare, DAW connectivity, folder discovery and transfer. |
-| `daw/page.py`             | `DawSetupPage` — Phase 3 DAW Transfer toolbar, setup table, Routing & Folders, Signal Flow, and Strip Silence controls |
-| `daw/controller.py`       | `DawTransferController` — DAW processor selection, readiness/fetch/transfer, folder tree, drag-and-drop track assignment, Track Name inline editing, duplication with `-[N]` naming |
+| `analysis/worker.py` | Background workers for analysis, per-track and batch repair planning, Prepare, DAW connectivity, folder discovery, and session assembly. |
+| `daw/page.py`             | `SessionAssemblyPage` — Phase 3 Session Assembly toolbar, setup table, Routing & Folders, Signal Flow, and Strip Silence controls |
+| `daw/controller.py`       | `SessionAssemblyController` — DAW processor selection, readiness/fetch/assembly, folder tree, drag-and-drop track assignment, Track Name inline editing, duplication with `-[N]` naming |
 | `daw/signal_flow_*.py`    | `SignalFlowPanel`, `SignalFlowGraphView`, and `SignalFlowController` — async offline bus preview, `[Table | Graph]` view, balance banner, and manual bus overrides |
 | `daw/strip_*.py` / `daw/gap_mode_selector.py` | `StripSilenceSubBar`, `StripSilencePreviewController`, and 3-way `Play | Stop | Skip` stripped-gap playback selector |
 | `daw_tools/protools/`     | Pro Tools Utils standalone companion window (live PTSL worker, Color Picker, Track Heights presets) |
@@ -1928,7 +1928,7 @@ shell (Protocol) <-- controllers (topology, daw, detail, tracks, analysis,  |
 ```
 
 No circular imports. `settings`, `theme`, `helpers`, `widgets`, `state`, and `shell` are decoupled foundations. `prefs/` reads `ParamSpec` metadata from detectors and processors.
-`SessionPrepWindow` composes `WorkspaceState`, `ProgressCoordinator`, `Phase2Page`, and the focused `QObject` controllers (`TopologyController`, `DawTransferController`, `TrackDetailController`, `TrackTableController`, `GroupsController`, `SessionConfigController`, `AnalysisPrepareController`, `SessionPersistenceController`, `BatchQueueController`) with zero mixin inheritance and centralized Qt signal wiring.
+`SessionPrepWindow` composes `WorkspaceState`, `ProgressCoordinator`, `Phase2Page`, and the focused `QObject` controllers (`TopologyController`, `SessionAssemblyController`, `TrackDetailController`, `TrackTableController`, `GroupsController`, `SessionConfigController`, `AnalysisPrepareController`, `SessionPersistenceController`, `BatchQueueController`) with zero mixin inheritance and centralized Qt signal wiring.
 
 ### 18.4 Key Design Decisions
 
@@ -2114,8 +2114,8 @@ No circular imports. `settings`, `theme`, `helpers`, `widgets`, `state`, and `sh
     saved/restored in `.spsession` files.
   - `AnalyzeWorker` and `load_session()` both accept a `recursive`
     parameter so Phase 2 analysis also discovers files in subfolders.
-- DAW integration — the Phase 3 (DAW Transfer) tab provides a toolbar with
-  Fetch, Auto-Assign, Unassign All, Use Processed, and Create actions plus a
+- DAW integration — the Phase 3 (Session Assembly) tab provides a toolbar with
+  Fetch, Auto-Assign, Unassign All, and Create actions plus a
   combo box selecting the active DAW template target. The left side shows a
   setup table with columns: Track Name (inline-editable), `✓` (assigned),
   File, Ch, Clip Gain (or Slot 1 Trim), Fader Gain, Group, and Strip. The right
@@ -2124,7 +2124,7 @@ No circular imports. `settings`, `theme`, `helpers`, `widgets`, `state`, and `sh
   Signal Flow tab (`Table` and `Graph` DAG inspector with manual per-bus
   fader overrides). The "Duplicate for DAW" context menu action creates
   additional manifest entries sharing the same output file with `-[N]`
-  suffixed track names. Transfer runs asynchronously via `DawTransferWorker`,
+  suffixed track names. Session assembly runs asynchronously via `SessionAssemblyWorker`,
   with a progress panel that auto-hides after completion.
 - Waveform worker cancellation & multi-track preview — `WaveformLoadWorker`
   and `SpectrogramRecomputeWorker` carry a `threading.Event` cancellation flag
@@ -2148,7 +2148,7 @@ No circular imports. `settings`, `theme`, `helpers`, `widgets`, `state`, and `sh
   fails (for example, a missing template file or destination error), the GUI
   surfaces an inline recovery banner / dialog with the actionable error while
   keeping toolbar controls available for retry.
-- Config refresh before transfer/prepare — `DawTransferController._do_transfer`
+- Config refresh before assembly/prepare — `SessionAssemblyController._do_transfer`
   and `AnalysisPrepareController.prepare` refresh `session.config` from
   `self._state.flat_config()` before starting the worker, ensuring that
   processor or DAW setting changes made in the session Config tab after

@@ -81,10 +81,11 @@ def verification_status(outcome):
     }.get(outcome)
 
 
-def _level(value, unit, places=1):
+def _level(value, unit, places=1, *, signed=False):
     if not isinstance(value, (int, float)) or isinstance(value, bool) or math.isnan(value):
         return "—"
-    return f"{value:.{places}f}".replace("inf", "∞").replace("-", "−") + unit
+    prefix = "+" if signed and value > 0 else ""
+    return prefix + f"{value:.{places}f}".replace("inf", "∞").replace("-", "−") + unit
 
 
 def subsonic_note(config):
@@ -140,7 +141,7 @@ def comparison_readings(check, track, config):
                           ("Mono loss", "mono_loss_db", " dB", 1)],
         "ultrasonic": [("Energy above 24.1 kHz", "band_dbfs", " dBFS RMS", 1),
                        ("Relative to program energy", "ratio_db", " dB", 1)],
-        "clipping": [("Clipped ranges", "runs", "", 0)],
+        "clipping": [("Clipped ranges", "runs", "", 0), ("Float > 0 dBFS peak", "float_over_peak_db", " dBFS", 1)],
         "one_sided_silence": [("Left RMS", "l_rms_db", " dBFS", 1), ("Right RMS", "r_rms_db", " dBFS", 1)],
     }.get(detector_id, [])
     sources = (before, after)
@@ -160,7 +161,7 @@ def comparison_readings(check, track, config):
                 value = r.data.get(_key)
                 if _key in {"l_rms_db", "r_rms_db"} and isinstance(value, (int, float)):
                     value += offset
-                return _level(value, _unit, _places)
+                return _level(value, _unit, _places, signed=(_key == "float_over_peak_db"))
             rows.append((name, *(reading(r, format_value) for r in sources)))
     if not rows:
         rows.append(("Result", *(reading(r, lambda v: v.summary) for r in sources)))

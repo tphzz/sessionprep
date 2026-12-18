@@ -39,7 +39,7 @@ _PROTOOLS_TEMPLATES_SPEC = ParamSpec(
             "Fader Ceiling (dB) and optional Template Group."
         ),
         what_it_controls=(
-            "Configures the Pro Tools mix templates offered in Phase 3 DAW Transfer. "
+            "Configures the Pro Tools mix templates offered in Phase 3 Session Assembly. "
             "Set an explicit .ptxt path, or leave Template Path empty on Windows/macOS to "
             "auto-resolve ~/Documents/Pro Tools/Session Templates/<Template Group>/<Name>.ptxt. "
             "Fader Ceiling (dB) caps leaf and bus fader staging (0.0 to +12.0 dB, default +12.0 dB)."

@@ -33,7 +33,7 @@ from .analysis import (
     SessionPersistenceController,
 )
 from .batch import BatchQueueController
-from .daw import DawTransferController
+from .daw import SessionAssemblyController
 from .detail import PlaybackController, TrackDetailController
 from .detail.repair_preview import RepairPreview
 from .detail.report_style import wrap_report_html
@@ -196,8 +196,8 @@ class SessionPrepWindow(QMainWindow):
         return self._topology_ctrl
 
     @property
-    def daw_controller(self) -> DawTransferController:
-        """Phase 3 (DAW Transfer) controller."""
+    def daw_controller(self) -> SessionAssemblyController:
+        """Phase 3 (Session Assembly) controller."""
         return self._daw_ctrl
 
     @property
@@ -450,7 +450,7 @@ class SessionPrepWindow(QMainWindow):
         self._phase_tabs.addTab(self._topology_ctrl.page, "Phase 1: Track Layout")
         self._phase_tabs.addTab(self._phase2_page, "Phase 2: Analysis && Preparation")
         self._phase_tabs.setTabEnabled(_PHASE_ANALYSIS, False)
-        self._phase_tabs.addTab(self._daw_ctrl.page, "Phase 3: DAW Transfer")
+        self._phase_tabs.addTab(self._daw_ctrl.page, "Phase 3: Session Assembly")
         self._phase_tabs.setTabEnabled(_PHASE_SETUP, False)
         self._active_phase: int = self._phase_tabs.currentIndex()
         self._phase_tabs.currentChanged.connect(self._on_phase_tab_changed)
@@ -541,7 +541,7 @@ class SessionPrepWindow(QMainWindow):
             on_restore_session=lambda data: self._persistence_ctrl.restore_session_state(data),
             parent=self,
         )
-        self._daw_ctrl = DawTransferController(
+        self._daw_ctrl = SessionAssemblyController(
             self._state,
             self,
             on_capture_session_state=lambda: self._persistence_ctrl.capture_session_state(),

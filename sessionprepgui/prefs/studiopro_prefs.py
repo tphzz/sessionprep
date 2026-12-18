@@ -21,7 +21,7 @@ _STUDIOPRO_TEMPLATES_SPEC = ParamSpec(
     help=ParamHelp(
         summary="Named Fender Studio Pro / Studio One mix templates (.song) selectable in Phase 3.",
         what_it_controls=(
-            "Configures the .song mix templates offered in Phase 3 DAW Transfer. "
+            "Configures the .song mix templates offered in Phase 3 Session Assembly. "
             "Fader Ceiling (dB) caps leaf and bus fader staging (0.0 to +10.0 dB, default +10.0 dB)."
         ),
         when_to_adjust=(

@@ -1,4 +1,4 @@
-"""Declarative per-DAW UI capabilities for Phase 3 DAW Transfer views and controllers."""
+"""Declarative per-DAW UI capabilities for Phase 3 Session Assembly views and controllers."""
 
 from __future__ import annotations
 

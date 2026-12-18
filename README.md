@@ -85,8 +85,8 @@ Static preflight and gain staging only — no compression, limiting, saturation,
   <tr>
     <td width="33%" align="center">
       <a href="https://github.com/user-attachments/assets/744d0003-3538-4630-83b1-db0bd18c744b">
-        <img width="1920" height="1080" alt="Preferences — DAW Transfer" src="https://github.com/user-attachments/assets/744d0003-3538-4630-83b1-db0bd18c744b" />
-      </a><br><sub>Preferences — DAW Transfer</sub>
+        <img width="1920" height="1080" alt="Preferences — DAW Processors" src="https://github.com/user-attachments/assets/744d0003-3538-4630-83b1-db0bd18c744b" />
+      </a><br><sub>Preferences — DAW Processors</sub>
     </td>
     <td width="33%" align="center">
       <a href="https://github.com/user-attachments/assets/fbef5178-84c3-4461-826a-1f06979bd892">
@@ -118,7 +118,7 @@ Sort out messy client exports before analysis runs. Compare incoming and planned
 - **Optional Track Repairs:** Engage whole-track DC removal, subsonic high-pass, or ultrasonic filtering, audition Original against Corrected audio before gain is applied, and verify that findings clear.
 - **Auto-Group & Gain Staging:** Color-code tracks by instrument, link multi-mic groups so every mic shares the same gain, review or override per-track Peak-Capped RMS decisions, and optionally export prepared WAVs.
 
-### Phase 3 — Offline DAW Transfer
+### Phase 3 — Session Assembly
 - **Native Pro Tools `.ptx` creation (offline):** Reads your `.ptxt` template directly on disk and writes a brand-new `.ptx` session with BWF/UMID-linked `Audio Files/` and non-destructive clip gain and faders — Pro Tools does not need to be open, and it runs on macOS, Windows, and Linux. Automates folder output routing, `No Input` clearing, Mix/Edit group creation, template VCA linking, and unused-branch cleanup.
 - **Native REAPER `.rpp` creation (offline):** Works with your own `.rpp` mix templates **or** zero-setup **Blank REAPER Project** mode (auto-creating folder tracks from active SessionPrep groups). Applies native **Item Gain** (`VOLPAN`) + inverse track faders by default (zero third-party plugins), stages folder/submix buses via built-in **JSFX `utility/volume`** (or optional template VST3 TrackControl/Protility donors), copies resolved audio into `<ProjectDir>/Media/`, preserves `ISBUS` folder trees and `AUXRECV` routing, applies group `PEAKCOL` colors, and prunes empty folders and orphaned buses.
 - **Native Cubase / Nuendo `.cpr` creation (offline):** Works cross-platform (macOS, Windows, Linux) with your own Cubase / Nuendo 12+ `.cpr` mix templates **or** zero-donor **Blank Cubase / Nuendo Project** mode (synthesized from scratch with linked Folder + Group Channel pairs auto-created from active SessionPrep groups). Applies native **Event Volume Clip Gain** + inverse track faders (up to `+12.0 dB` ceiling, `+6.0 dB` default) by default with zero track plugins, stages Group Channels (and optional audio tracks) via Cubase's built-in **Channel Strip Pre-Gain** (`±48.0 dB`, pre-Slot 1, zero insert slots consumed and never blocked by Slot 1 VST3 inserts), honors the project's declared Pan Law (`-6 / -3 / 0 dB`) and VCA / MixConsole Link Group chains, matches sample rate and bit depth automatically on clean integer templates and Blank Project mode (preserving floating-point templates untouched and falling back to polyphase SRC for mixed rates or templates with pre-existing audio), stages WAVs into `<ProjectDir>/Audio/`, auto-routes folders to linked Group Channels, applies `UColorSet` group colors, and resets Project Window scroll to Track #1 / Bar 1.
@@ -155,7 +155,7 @@ Because track faders put the original balance back into your mixer, summing trac
 - **Why offline instead of a plugin:** Track plugins cannot read your template's routing tree or write native DAW clip gain and bus faders, and summed bus levels depend on how waveforms combine across the entire song.
 - **Starting-line caveat:** Bus trims are initial linear estimates computed before mix-time EQs, compressors, sends, and fader rides — once you start mixing, levels will naturally move, so level-match when comparing against the client's rough mix.
 
-For the full engineering rationale and trade-offs, see [docs/TECHNICAL.md](docs/TECHNICAL.md). For every detector, parameter, and transfer option, see [docs/REFERENCE.md](docs/REFERENCE.md).
+For the full engineering rationale and trade-offs, see [docs/TECHNICAL.md](docs/TECHNICAL.md). For every detector, parameter, and Session Assembly option, see [docs/REFERENCE.md](docs/REFERENCE.md).
 
 ---
 
@@ -189,7 +189,7 @@ To run from source or build locally, see [docs/DEVELOPMENT.md](docs/DEVELOPMENT.
 |---|---|
 | [README.md](README.md) | Overview, desktop GUI workflow, installation, quick start |
 | [docs/TECHNICAL.md](docs/TECHNICAL.md) | Audio engineering background, Peak-Capped RMS & multi-stage gain-staging concepts |
-| [docs/REFERENCE.md](docs/REFERENCE.md) | Detectors, metrics, GUI controls, Pro Tools Utils, DAW transfer, preferences & logging |
+| [docs/REFERENCE.md](docs/REFERENCE.md) | Detectors, metrics, GUI controls, Pro Tools Utils, Session Assembly, preferences & logging |
 | [docs/CLI.md](docs/CLI.md) | Command-line usage, flags, examples, and Python automation (`sessionpreplib`) |
 | [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) | Development setup, testing, local Nuitka builds, library & GUI architecture |
 

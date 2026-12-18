@@ -139,11 +139,12 @@ def test_topology_apply_progress_uses_global_panel(qapp):
         dispose_window(window)
 
 
-def test_daw_transfer_progress_uses_global_panel_not_status_bar(qapp):
+def test_session_assembly_progress_uses_global_panel_not_status_bar(qapp):
     window = _window(qapp)
     try:
         _select_phase(window, _PHASE_SETUP)
-        window.progress_start("Transferring...")
+        assert window._phase_tabs.tabText(_PHASE_SETUP) == "Phase 3: Session Assembly"
+        window.progress_start("Assembling...")
         window._status_bar.showMessage("Idle")
 
         window.daw_controller._on_transfer_progress("Creating Pro Tools session")

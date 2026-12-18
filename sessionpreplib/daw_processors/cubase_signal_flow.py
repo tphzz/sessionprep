@@ -171,6 +171,17 @@ _CUBASE_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
         ),
     ),
     ParamSpec(
+        key="cubase_remove_empty_folders",
+        type=bool,
+        default=True,
+        label="Remove Empty Folders, Unused Buses & VCAs",
+        description=(
+            "Prune unassigned template Folder Tracks, their linked Group Channels, cascading "
+            "downstream Group buses left with zero surviving feeders, and unused VCA faders on "
+            "export while preserving FX return folders and active routing."
+        ),
+    ),
+    ParamSpec(
         key="cubase_apply_track_colors",
         type=bool,
         default=True,
@@ -395,6 +406,7 @@ class CubaseStageOptions:
     apply_trim_gain: bool = True
     stage_bus_faders: bool = True
     auto_route_folders: bool = True
+    remove_empty_folders: bool = True
     apply_track_colors: bool = True
     fader_ceiling_db: float = CUBASE_DEFAULT_FADER_CEILING_DB
     bus_fader_overrides: dict[str, float] | None = None

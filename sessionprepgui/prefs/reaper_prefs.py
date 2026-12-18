@@ -20,7 +20,7 @@ _REAPER_TEMPLATES_SPEC = ParamSpec(
     help=ParamHelp(
         summary="Named REAPER mix templates (.rpp) selectable in Phase 3, with per-template Fader Ceiling (dB).",
         what_it_controls=(
-            "Configures the REAPER .rpp mix templates offered in Phase 3 DAW Transfer. "
+            "Configures the REAPER .rpp mix templates offered in Phase 3 Session Assembly. "
             "Fader Ceiling (dB) caps leaf and bus fader staging (0.0 to +24.0 dB, default +12.0 dB)."
         ),
         when_to_adjust=(

@@ -125,7 +125,7 @@ class DawFetchWorker(QThread):
             self.result.emit(False, str(e), None)
 
 
-class DawTransferWorker(QThread):
+class SessionAssemblyWorker(QThread):
     """Runs DawProcessor.transfer() off the main thread with progress."""
 
     progress = Signal(str)              # status text
@@ -148,16 +148,16 @@ class DawTransferWorker(QThread):
             results = self._processor.transfer(
                 self._session, self._output_path, progress_cb=self._on_progress, close_when_done=self._close_session)
         except Exception as exc:
-            self.result.emit(False, f"Transfer failed. {str(exc) or type(exc).__name__}", None)
+            self.result.emit(False, f"Session assembly failed. {str(exc) or type(exc).__name__}", None)
             return
 
         if not results:
-            self.result.emit(False, "No transfer operations ran. Check the track assignments.", results)
+            self.result.emit(False, "No assembly operations ran. Check the track assignments.", results)
             return
 
         failures = [result for result in results if not result.success]
         if not failures:
-            self.result.emit(True, f"Transfer complete ({len(results)} operations)", results)
+            self.result.emit(True, f"Session assembly complete ({len(results)} operations)", results)
             return
 
         for failure in failures:
@@ -171,8 +171,8 @@ class DawTransferWorker(QThread):
             message = f"{message} ({target})"
         completed = len(results) - len(failures)
         summary = (
-            f"Transfer incomplete ({completed}/{len(results)} operations)."
-            if completed else "Transfer failed."
+            f"Session assembly incomplete ({completed}/{len(results)} operations)."
+            if completed else "Session assembly failed."
         )
         message = f"{summary} {message}"
         if len(failures) > 1:

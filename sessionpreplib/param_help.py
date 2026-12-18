@@ -253,9 +253,10 @@ PARAM_GROUP_REGISTRY: dict[str, str] = {
     "cubase_gain_mode": "Gain Staging & Pre-Gain (Channel Strip)",
     "cubase_insert_track_trim": "Gain Staging & Pre-Gain (Channel Strip)",
     "cubase_apply_trim_gain": "Gain Staging & Pre-Gain (Channel Strip)",
-    "cubase_stage_bus_faders": "Routing & Colors",
-    "cubase_auto_route_folders": "Routing & Colors",
-    "cubase_apply_track_colors": "Routing & Colors",
+    "cubase_stage_bus_faders": "Folders, Buses & Cleanup",
+    "cubase_auto_route_folders": "Folders, Buses & Cleanup",
+    "cubase_remove_empty_folders": "Folders, Buses & Cleanup",
+    "cubase_apply_track_colors": "Folders, Buses & Cleanup",
     "cubase_strip_scope": "Strip Silence (Subclip Placement)",
     "cubase_strip_threshold_db": "Strip Silence (Subclip Placement)",
     "cubase_strip_min_duration_ms": "Strip Silence (Subclip Placement)",
@@ -304,7 +305,6 @@ PREFERRED_GROUP_ORDER: tuple[str, ...] = (
     "Folder, Bus & VCA Cleanup",
     "Stacks, Buses & Cleanup",
     "Folders, Buses & Cleanup",
-    "Routing & Colors",
     # Shared DAW Strip Silence (4th card across Pro Tools, DAWproject, REAPER, Logic Pro, Fender Studio Pro, and Cubase / Nuendo)
     "Strip Silence (Subclip Placement)",
     "Strip Silence (Non-Destructive Subclips)",
@@ -543,16 +543,17 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
 
     # ── Detector parameters (18 non-report_as) ──────────────────────────
     "clip_consecutive": ParamHelp(
-        summary="Minimum number of consecutive near-full-scale samples required to flag digital clipping.",
+        summary="Minimum number of consecutive flat-topped full-scale samples required to flag digital clipping.",
         what_it_controls=(
-            "Defines how many back-to-back samples at or near 0 dBFS constitute a true flat-topped "
-            "clipping run rather than a benign single-sample digital peak."
+            "Defines how many back-to-back flat-topped samples of the same polarity at or above 0 dBFS "
+            "constitute true digital clipping. Smooth, unclipped 32-bit/64-bit floating-point peaks above "
+            "0 dBFS are reported separately as informational headroom notes rather than clipping."
         ),
-        effect_low="More sensitive (1–2 samples); flags isolated 0 dBFS peaks and brickwall-limited transients.",
-        effect_high="Stricter (4–8 samples); flags only clear flat-topped hard clipping.",
+        effect_low="More sensitive (1–2 samples); flags isolated digital rail touches and brief hard-limited flats.",
+        effect_high="Stricter (4–8 samples); flags only extended flat-topped hard clipping.",
         when_to_adjust=(
-            "Keep at 3 samples (industry standard) to separate true clipping from normalized 0 dBFS peaks.",
-            "Lower to 1–2 if you want to catch any single sample touching 0 dBFS.",
+            "Keep at 3 samples (industry standard) to separate true flat-topped clipping from normalized 0 dBFS peaks.",
+            "Lower to 1–2 if you want to catch any single sample touching the digital rail.",
             "Raise to 5+ on intentionally hard-limited print stems where brief flats are expected.",
         ),
         interactions=(
@@ -1019,7 +1020,7 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
 
     # ── DAW Processors -> Pro Tools ─────────────────────────────────────
     "protools_enabled": ParamHelp(
-        summary="Makes Pro Tools available as a target DAW in Phase 3 DAW Transfer.",
+        summary="Makes Pro Tools available as a target DAW in Phase 3 Session Assembly.",
         what_it_controls=(
             "Enables or hides Pro Tools templates in the Phase 3 target DAW selector. "
             "Disabling keeps your saved Pro Tools settings intact without cluttering Phase 3."
@@ -1028,7 +1029,7 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
             "Disable if you transfer exclusively to DAWproject-compatible DAWs (Cubase, Studio One, Bitwig, etc.).",
         ),
         interactions=(
-            "Affects Phase 3 DAW Transfer availability only; never requires re-analyzing audio.",
+            "Affects Phase 3 Session Assembly availability only; never requires re-analyzing audio.",
         ),
         impact_scope="phase3",
     ),
@@ -1358,7 +1359,7 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         summary="Selects which tracks receive automatic non-destructive Strip Silence subclip placement.",
         what_it_controls=(
             "Controls whether SessionPrep splits silent gaps into non-destructive Pro Tools subclips "
-            "during Phase 3 DAW Transfer. The original full WAV file remains intact in the Clip List so "
+            "during Phase 3 Session Assembly. The original full WAV file remains intact in the Clip List so "
             "clip handles can always be extended later in Pro Tools."
         ),
         option_effects={
@@ -1507,7 +1508,7 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
 
     # ── DAW Processors -> DAWproject ────────────────────────────────────
     "dawproject_enabled": ParamHelp(
-        summary="Makes DAWproject export available as a target DAW in Phase 3 DAW Transfer.",
+        summary="Makes DAWproject export available as a target DAW in Phase 3 Session Assembly.",
         what_it_controls=(
             "Enables or hides DAWproject mix templates in Phase 3. DAWproject files open in "
             "Studio One, Cubase, Nuendo, Bitwig Studio, and other DAWproject-compatible hosts."
@@ -1516,7 +1517,7 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
             "Disable if you work exclusively in Pro Tools.",
         ),
         interactions=(
-            "Affects Phase 3 DAW Transfer availability only; never requires re-analyzing audio.",
+            "Affects Phase 3 Session Assembly availability only; never requires re-analyzing audio.",
         ),
         impact_scope="phase3",
     ),
@@ -1819,7 +1820,7 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
     ),
     # ── REAPER ──────────────────────────────────────────────────────────
     "reaper_enabled": ParamHelp(
-        summary="Enable or hide REAPER (.rpp) targets in Phase 3 DAW Transfer.",
+        summary="Enable or hide REAPER (.rpp) targets in Phase 3 Session Assembly.",
         what_it_controls="Controls whether configured REAPER mix templates and Blank REAPER Project appear in the Phase 3 DAW target dropdown.",
         impact_scope="phase3",
     ),
@@ -1970,7 +1971,7 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
     ),
     # ── Logic Pro ───────────────────────────────────────────────────────
     "logic_enabled": ParamHelp(
-        summary="Enable or hide Logic Pro (.logicx) targets in Phase 3 DAW Transfer.",
+        summary="Enable or hide Logic Pro (.logicx) targets in Phase 3 Session Assembly.",
         what_it_controls="Controls whether configured Logic Pro mix templates and Blank Logic Pro Project appear in the Phase 3 DAW target dropdown.",
         impact_scope="phase3",
     ),
@@ -2102,7 +2103,7 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
     ),
     # ── Fender Studio Pro ───────────────────────────────────────────────
     "studiopro_enabled": ParamHelp(
-        summary="Enable or hide Fender Studio Pro (.song) targets in Phase 3 DAW Transfer.",
+        summary="Enable or hide Fender Studio Pro (.song) targets in Phase 3 Session Assembly.",
         what_it_controls="Controls whether configured Fender Studio Pro mix templates and Blank Fender Studio Pro Project appear in the Phase 3 DAW target dropdown.",
         impact_scope="phase3",
     ),
@@ -2238,7 +2239,7 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
     ),
     # ── Cubase / Nuendo ─────────────────────────────────────────────────
     "cubase_enabled": ParamHelp(
-        summary="Enable or hide Cubase / Nuendo (.cpr) targets in Phase 3 DAW Transfer.",
+        summary="Enable or hide Cubase / Nuendo (.cpr) targets in Phase 3 Session Assembly.",
         what_it_controls="Controls whether configured Cubase / Nuendo mix templates and Blank Cubase / Nuendo Project appear in the Phase 3 DAW target dropdown.",
         impact_scope="phase3",
     ),
@@ -2288,6 +2289,21 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
     "cubase_auto_route_folders": ParamHelp(
         summary="Automatically route added audio tracks to their folder's linked Group Channel.",
         what_it_controls="When checked, tracks placed in a linked Folder + Group pair (or nested plain subfolder inside one) route directly to that Group Channel instead of Stereo Out.",
+        impact_scope="phase3",
+    ),
+    "cubase_remove_empty_folders": ParamHelp(
+        summary="Prune empty template folders, orphaned downstream Group buses, and unused VCAs on export.",
+        what_it_controls=(
+            "Removes unassigned template Folder Tracks, their linked Group Channels, cascading "
+            "downstream Group buses left with zero surviving feeders, and unused VCA faders while "
+            "keeping FX return folders and any bus targeted by active outputs, sends, or Direct "
+            "Routing intact."
+        ),
+        when_to_adjust=(
+            "Keep checked for a clean MixConsole containing only active stems, buses, and VCAs.",
+            "Uncheck to retain spare template folders, buses, and VCAs for manual additions later.",
+        ),
+        interactions=("Applies in Mix Template mode only; Blank Project mode creates only active groups.",),
         impact_scope="phase3",
     ),
     "cubase_apply_track_colors": ParamHelp(

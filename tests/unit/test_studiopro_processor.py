@@ -641,3 +641,65 @@ def test_studiopro_prune_preserves_fx_automation_folders_and_cleans_pruned_vca_l
     assert out_buf.has_entry("Envelopes/RV-CLS/Volume.envelopex")
     assert not out_buf.has_entry("Envelopes/BRS-VCA/Volume.envelopex")
     assert "__sp_keep_folder__" not in out_buf.read_text("Song/song.xml")
+
+
+def test_studiopro_spaced_project_and_media_paths_unencoded_and_relink_clean(tmp_path: Path) -> None:
+    tpl = _build_rich_template(tmp_path / "My Mix Template.song")
+    src_dir = tmp_path / "My Mix Stems Source"
+    src_dir.mkdir()
+    wav1 = src_dir / "Bass drum_01.wav"
+    wav2 = src_dir / "Lead Vox copy _01.wav"
+    _write_wav(wav1, 0.25 * np.sin(2 * np.pi * 80 * np.arange(48000) / 48000))
+    _write_wav(wav2, 0.25 * np.sin(2 * np.pi * 220 * np.arange(48000) / 48000))
+    tc1, tc2 = _make_tc(wav1, gain_db=0.0, group="Drums"), _make_tc(wav2, gain_db=0.0, group="VOX")
+
+    # 1) Template mode into a project folder whose name contains spaces
+    cfg = default_config()
+    sess = SessionContext(tracks=[tc1, tc2], output_tracks=[tc1, tc2], config=cfg, project_name="My Mix Stems")
+    sess.transfer_manifest = [
+        TransferEntry("e1", wav1.name, "Bass drum_01", "Drums"),
+        TransferEntry("e2", wav2.name, "Lead Vox copy _01", "VOX"),
+    ]
+    proc = StudioProDawProcessor(instance_id="studiopro_0", template_name="My Mix Template", template_path=str(tpl))
+    proc.configure(cfg)
+    proc.fetch(sess)
+    drums_fid = next(f["id"] for f in sess.daw_state["studiopro_0"]["folders"] if f["name"] == "Drums")
+    sess.daw_state["studiopro_0"]["assignments"] = {"e1": drums_fid, "e2": drums_fid}
+
+    out_parent = tmp_path / "Output Studio Pro"
+    res = proc.transfer(sess, str(out_parent))
+    assert any(r.command.command_type == "save_project" and r.success for r in res)
+
+    tpl_song = out_parent / "My Mix Stems" / "My Mix Stems.song"
+    raw_mp = songlib.lowlevel.SongBuffer.from_bytes(tpl_song.read_bytes()).read_text("Song/mediapool.xml")
+    assert "%20" not in raw_mp
+    assert "My Mix Stems/Media/Bass drum_01.wav" in raw_mp
+    assert "My Mix Stems/Media/Lead Vox copy _01.wav" in raw_mp
+    assert "My Mix Stems/My Mix Stems.song" in raw_mp
+    rep = songlib.relink_check(songlib.SongSession.open(tpl_song))
+    assert rep.total_clips == 2 and rep.resolved_count == 2 and rep.missing_count == 0 and rep.external_count == 0
+
+    # 2) Blank project mode into a project folder with spaces
+    blank_sess = SessionContext(
+        tracks=[tc1, tc2], output_tracks=[tc1, tc2], config=default_config(), project_name="My Mix Blank"
+    )
+    blank_sess.transfer_manifest = [
+        TransferEntry("e1", wav1.name, "Bass drum_01", "Drums"),
+        TransferEntry("e2", wav2.name, "Lead Vox copy _01", "VOX"),
+    ]
+    blank_proc = StudioProDawProcessor(instance_id=BLANK_STUDIOPRO_INSTANCE_ID, is_blank_project=True)
+    blank_proc.configure(blank_sess.config)
+    blank_proc.fetch(blank_sess)
+    blank_fid = blank_sess.daw_state[BLANK_STUDIOPRO_INSTANCE_ID]["folders"][0]["id"]
+    blank_sess.daw_state[BLANK_STUDIOPRO_INSTANCE_ID]["assignments"] = {"e1": blank_fid, "e2": blank_fid}
+
+    res_blank = blank_proc.transfer(blank_sess, str(out_parent))
+    assert any(r.command.command_type == "save_project" and r.success for r in res_blank)
+    blank_song = out_parent / "My Mix Blank" / "My Mix Blank.song"
+    blank_mp = songlib.lowlevel.SongBuffer.from_bytes(blank_song.read_bytes()).read_text("Song/mediapool.xml")
+    assert "%20" not in blank_mp
+    assert "My Mix Blank/Media/Bass drum_01.wav" in blank_mp
+    assert "My Mix Blank/Media/Lead Vox copy _01.wav" in blank_mp
+    assert "My Mix Blank/My Mix Blank.song" in blank_mp
+    blank_rep = songlib.relink_check(songlib.SongSession.open(blank_song))
+    assert blank_rep.total_clips == 2 and blank_rep.resolved_count == 2 and blank_rep.missing_count == 0 and blank_rep.external_count == 0

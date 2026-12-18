@@ -25,7 +25,7 @@ _CUBASE_TEMPLATES_SPEC = ParamSpec(
     help=ParamHelp(
         summary="Named Cubase / Nuendo 12+ mix templates (.cpr) selectable in Phase 3.",
         what_it_controls=(
-            "Configures the Cubase / Nuendo .cpr mix templates offered in Phase 3 DAW Transfer. "
+            "Configures the Cubase / Nuendo .cpr mix templates offered in Phase 3 Session Assembly. "
             "Fader Ceiling (dB) caps leaf and bus fader staging (0.0 to +12.0 dB, default +6.0 dB)."
         ),
         when_to_adjust=(

@@ -12,7 +12,7 @@ import shutil
 import tempfile
 from typing import Any
 
-from ..daw_processor import DawProcessor
+from ..daw_processor import DawProcessor, StageProgress
 from ..models import DawCommand, DawCommandResult, LogicDawState, ParamSpec, SessionContext, TrackContext
 from ..signal_flow import (
     GAIN_MODE_TRIM_AND_FADER,
@@ -664,6 +664,8 @@ class LogicDawProcessor(DawProcessor):
         session: SessionContext,
         opts: LogicStageOptions,
         media: _LogicMediaContext,
+        *,
+        progress: StageProgress | None = None,
     ) -> tuple[bytes, list[_PlacedLogicTrack], int]:
         from logicxkit.logic.services.arrange.addtrack import add_track
         from logicxkit.logic.services.arrange.stack_summing import create_summing_stack
@@ -691,10 +693,13 @@ class LogicDawProcessor(DawProcessor):
         last_oid = starter_oid if starter_oid is not None else int(read_tracks(data)[0]["object_id"])
         added_count = 0
         placed_idx = 0
+        total_rec = max(1, len(records))
 
         for _fid, gname, grecs in grouped:
             oids: list[int] = []
             for rec in grecs:
+                if progress is not None:
+                    progress.step(0.16, 0.62, placed_idx, total_rec, f"Staging track ({placed_idx + 1}/{total_rec}): {rec.track_name}\u2026")
                 stereo = bool(rec.out_tc.channels and rec.out_tc.channels >= 2)
                 if placed_idx == 0 and starter_oid is not None:
                     data, owner = reuse_audio_track(data, starter_oid, name=rec.track_name, stereo=stereo, colour=rec.colour)
@@ -714,6 +719,8 @@ class LogicDawProcessor(DawProcessor):
             if oids:
                 group_oids.append((gname, oids))
 
+        if progress is not None and group_oids:
+            progress.emit(0.64, "Creating Summing Stacks\u2026")
         for gname, oids in group_oids:
             gcolour = self._resolve_group_colour(gname, session) if opts.apply_track_colors else None
             data, _made = create_summing_stack(data, name=gname, members=oids, colour=gcolour)
@@ -726,6 +733,8 @@ class LogicDawProcessor(DawProcessor):
         records: list[_LogicLeafRecord],
         opts: LogicStageOptions,
         media: _LogicMediaContext,
+        *,
+        progress: StageProgress | None = None,
     ) -> tuple[bytes, list[_PlacedLogicTrack], list[str], int]:
         from logicxkit.logic.services.arrange.addtrack import add_track
         from logicxkit.logic.services.arrange.stacks import read_tracks
@@ -736,23 +745,25 @@ class LogicDawProcessor(DawProcessor):
         for rec in records:
             by_folder.setdefault(rec.folder_id, []).append(rec)
 
-        # Resolve invariant Bus labels for pure-Aux targets BEFORE mutating owners via add_track().
         initial_in_lbls = input_labels(data)
-        aux_bus_label_by_fid: dict[str, str | None] = {}
-        for fid in by_folder:
-            if fid.startswith("aux:"):
-                aux_bus_label_by_fid[fid] = initial_in_lbls.get(int(fid.split(":", 1)[1]))
-
+        aux_bus_label_by_fid: dict[str, str | None] = {
+            fid: initial_in_lbls.get(int(fid.split(":", 1)[1])) for fid in by_folder if fid.startswith("aux:")
+        }
         placed: list[_PlacedLogicTrack] = []
         extra_unused_oids: list[int] = []
         populated_stack_oids: set[int] = set()
         added_count = 0
+        total_rec = max(1, len(records))
+        done_counter = [0]
 
         for fid, folder_recs in by_folder.items():
             if fid.startswith("stack:"):
                 st_oid = int(fid.split(":", 1)[1])
                 populated_stack_oids.add(st_oid)
-                data, sub_placed, extra_ph, delta = self._populate_stack(data, st_oid, folder_recs, opts, media)
+                data, sub_placed, extra_ph, delta = self._populate_stack(
+                    data, st_oid, folder_recs, opts, media,
+                    progress=progress, done_counter=done_counter, total_rec=total_rec,
+                )
                 placed.extend(sub_placed)
                 extra_unused_oids.extend(extra_ph)
                 added_count += delta
@@ -760,6 +771,8 @@ class LogicDawProcessor(DawProcessor):
                 bus_lbl = aux_bus_label_by_fid.get(fid)
                 last_oid = int(read_tracks(data)[-1]["object_id"])
                 for rec in folder_recs:
+                    if progress is not None:
+                        progress.step(0.16, 0.64, done_counter[0], total_rec, f"Staging track ({done_counter[0] + 1}/{total_rec}): {rec.track_name}\u2026")
                     stereo = bool(rec.out_tc.channels and rec.out_tc.channels >= 2)
                     data, made = add_track(
                         data, name=rec.track_name, after=last_oid, kind="audio",
@@ -773,6 +786,7 @@ class LogicDawProcessor(DawProcessor):
                         if bus_ow is not None:
                             data = set_output(data, owner, bus_ow)
                     data, regs = self._apply_leaf_audio_and_gain(data, rec, oid, owner, opts, media)
+                    done_counter[0] += 1
                     placed.append(_PlacedLogicTrack(rec=rec, object_id=oid, owner=owner, regions_created=regs))
 
         hidden_names: list[str] = []
@@ -822,6 +836,10 @@ class LogicDawProcessor(DawProcessor):
         folder_recs: list[_LogicLeafRecord],
         opts: LogicStageOptions,
         media: _LogicMediaContext,
+        *,
+        progress: StageProgress | None = None,
+        done_counter: list[int] | None = None,
+        total_rec: int = 1,
     ) -> tuple[bytes, list[_PlacedLogicTrack], list[int], int]:
         from logicxkit.logic.services.arrange.addtrack import add_track
         from logicxkit.logic.services.arrange.stacks import read_stacks, read_tracks
@@ -842,6 +860,8 @@ class LogicDawProcessor(DawProcessor):
         placed: list[_PlacedLogicTrack] = []
         added_count = 0
         for idx, rec in enumerate(folder_recs):
+            if progress is not None and done_counter is not None:
+                progress.step(0.16, 0.64, done_counter[0], total_rec, f"Staging track ({done_counter[0] + 1}/{total_rec}): {rec.track_name}\u2026")
             stereo = bool(rec.out_tc.channels and rec.out_tc.channels >= 2)
             if idx == 0 and reused_oid is not None:
                 data, owner = reuse_audio_track(data, reused_oid, name=rec.track_name, stereo=stereo, colour=rec.colour)
@@ -855,6 +875,8 @@ class LogicDawProcessor(DawProcessor):
                 anchor_oid = oid
                 added_count += 1
             data, regs = self._apply_leaf_audio_and_gain(data, rec, oid, owner, opts, media)
+            if done_counter is not None:
+                done_counter[0] += 1
             placed.append(_PlacedLogicTrack(rec=rec, object_id=oid, owner=owner, regions_created=regs))
         return data, placed, extra_placeholders, added_count
 
@@ -901,6 +923,7 @@ class LogicDawProcessor(DawProcessor):
         results: list[DawCommandResult],
         *,
         project_sr: int,
+        progress: StageProgress | None = None,
     ) -> tuple[bytes, SignalFlowGraph, dict[str, float]]:
         from logicxkit.logic.services.mixer.binding import bound_channels
 
@@ -918,7 +941,10 @@ class LogicDawProcessor(DawProcessor):
                 item.rec.plan.clip_gain_db, item.rec.plan.fader_db,
                 item.rec.plan.baked_gain_db, item.rec.plan.trim_gain_db,
             )
-        graph = run_logic_signal_flow(mmap, session, leaf_entries, leaf_gains, opts)
+        sf_cb = progress.sub_callback(0.66, 0.88, prefix="Computing Signal Flow: ") if progress is not None else None
+        graph = run_logic_signal_flow(mmap, session, leaf_entries, leaf_gains, opts, progress_cb=sf_cb)
+        if progress is not None:
+            progress.emit(0.90, "Applying bus trims and faders\u2026")
         auto_slot1 = _automated_slot1_objects(data)
         data, _failed, trim_log, fader_log = apply_bus_signal_flow_to_data(
             data, mmap.owner_by_track_name, mmap.object_id_by_track_name,
@@ -964,8 +990,8 @@ class LogicDawProcessor(DawProcessor):
                 )]
         opts = self._stage_options_from_session(session)
         results: list[DawCommandResult] = []
-        if progress_cb:
-            progress_cb(0, 1, "Building Logic Pro project\u2026")
+        progress = StageProgress(progress_cb)
+        progress.emit(0.01, "Building Logic Pro project\u2026")
         dest.parent.mkdir(parents=True, exist_ok=True)
         tmp_root = Path(tempfile.mkdtemp(prefix=f".{dest.name}.sp_stage_", dir=str(dest.parent)))
         try:
@@ -973,7 +999,8 @@ class LogicDawProcessor(DawProcessor):
             if not replace_existing and (dest.exists() or dest.is_symlink()):
                 raise FileExistsError(f"Output Logic Pro project already exists: {dest}")
             graph, placed, final_faders, hidden_names, clip_warnings = self._execute_staged_transfer(
-                session, opts, dest, tmp_root, results, replace_existing=replace_existing
+                session, opts, dest, tmp_root, results,
+                replace_existing=replace_existing, progress=progress,
             )
             if not placed:
                 session.daw_command_log.extend(results)
@@ -981,8 +1008,7 @@ class LogicDawProcessor(DawProcessor):
             if graph is not None:
                 session.daw_state.setdefault(self.id, {})["signal_flow"] = graph.to_dict()
             self._append_transfer_results(results, placed, final_faders, hidden_names, clip_warnings, output_path)
-            if progress_cb:
-                progress_cb(1, 1, f"Saved {dest.name}")
+            progress.emit(1.0, f"Saved {dest.name}")
         except Exception as exc:
             for r in results:
                 if r.success:
@@ -994,21 +1020,11 @@ class LogicDawProcessor(DawProcessor):
         session.daw_command_log.extend(results)
         return results
 
-    def _execute_staged_transfer(
-        self,
-        session: SessionContext,
-        opts: LogicStageOptions,
-        dest: Path,
-        tmp_root: Path,
-        results: list[DawCommandResult],
-        *,
-        replace_existing: bool,
-    ) -> tuple[SignalFlowGraph | None, list[_PlacedLogicTrack], dict[str, float], list[str], list[tuple[str, float]]]:
-        from logicxkit.logic._edit import bump_track_count
-        from logicxkit.logic.services.arrange.stacks import read_tracks
-        from logicxkit.logic.services.regions.audio_regions import read_audio_regions
-        from logicxkit.logic.services.stream.validate import validate_project, writing_formats
-
+    def _prepare_staged_bundle(
+        self, dest: Path, tmp_root: Path, progress: StageProgress | None,
+    ) -> tuple[Path, Path, Path, Path, bytes, int]:
+        if progress is not None:
+            progress.emit(0.03, "Preparing blank Logic Pro project\u2026" if self._is_blank_project else "Copying Logic Pro template\u2026")
         src_bundle = resolve_blank_logic_seed() if self._is_blank_project else Path(self._template_path)
         if src_bundle is None or not src_bundle.is_dir():
             raise FileNotFoundError(f"Logic Pro source bundle not found: {src_bundle}")
@@ -1018,11 +1034,31 @@ class LogicDawProcessor(DawProcessor):
         staging_wavs.mkdir(parents=True, exist_ok=True)
         media_dir = staged_bundle / "Media" / "Audio Files"
         media_dir.mkdir(parents=True, exist_ok=True)
-
         alt, _alts = resolve_active_alternative(staged_bundle)
         data_file = staged_bundle / "Alternatives" / alt / "ProjectData"
         data = data_file.read_bytes()
         tpl_sr = logic_project_samplerate(staged_bundle, data=data, alternative=alt)
+        return staged_bundle, staging_wavs, media_dir, data_file, data, tpl_sr
+
+    def _execute_staged_transfer(
+        self,
+        session: SessionContext,
+        opts: LogicStageOptions,
+        dest: Path,
+        tmp_root: Path,
+        results: list[DawCommandResult],
+        *,
+        replace_existing: bool,
+        progress: StageProgress | None = None,
+    ) -> tuple[SignalFlowGraph | None, list[_PlacedLogicTrack], dict[str, float], list[str], list[tuple[str, float]]]:
+        from logicxkit.logic._edit import bump_track_count
+        from logicxkit.logic.services.arrange.stacks import read_tracks
+        from logicxkit.logic.services.regions.audio_regions import read_audio_regions
+        from logicxkit.logic.services.stream.validate import validate_project, writing_formats
+
+        staged_bundle, staging_wavs, media_dir, data_file, data, tpl_sr = self._prepare_staged_bundle(
+            dest, tmp_root, progress,
+        )
         has_existing_audio = bool(read_audio_regions(data))
         used_names = {"stereo out", "output 1-2", "master"} | {
             str(t.get("name") or "").strip().lower() for t in read_tracks(data) if t.get("name")
@@ -1033,6 +1069,8 @@ class LogicDawProcessor(DawProcessor):
                 for f in session.daw_state.get(self.id, {}).get("folders", [])
                 if isinstance(f, Mapping) and str(f.get("name", "")).strip()
             }
+        if progress is not None:
+            progress.emit(0.10, "Analyzing track layout and Strip Silence\u2026")
         records = self._resolve_leaf_records(session, opts, results, compute_strips=True, used_names_lc=used_names)
         if not records:
             return None, [], {}, [], []
@@ -1041,11 +1079,8 @@ class LogicDawProcessor(DawProcessor):
             self._record_sample_rates(records), template_sr=tpl_sr, has_existing_audio=has_existing_audio
         )
         media = _LogicMediaContext(
-            staging_wavs=staging_wavs,
-            media_dir=media_dir,
-            project_sr=project_sr,
-            used_nfd_lc=seed_used_media_names(data, media_dir),
-            clip_warnings=[],
+            staging_wavs=staging_wavs, media_dir=media_dir, project_sr=project_sr,
+            used_nfd_lc=seed_used_media_names(data, media_dir), clip_warnings=[],
         )
         with writing_formats(SUPPORTED_LOGIC_FORMATS):
             if project_sr != tpl_sr:
@@ -1054,13 +1089,15 @@ class LogicDawProcessor(DawProcessor):
                     DawCommand("set_project_samplerate", dest.name, {"from_sr": tpl_sr, "to_sr": project_sr}), True
                 ))
             if self._is_blank_project:
-                data, placed, added = self._place_blank_tracks(data, records, session, opts, media)
+                data, placed, added = self._place_blank_tracks(data, records, session, opts, media, progress=progress)
                 hidden_names: list[str] = []
             else:
-                data, placed, hidden_names, added = self._place_template_tracks(data, records, opts, media)
+                data, placed, hidden_names, added = self._place_template_tracks(data, records, opts, media, progress=progress)
             data, graph, final_faders = self._apply_bus_staging_and_convergence(
-                data, session, placed, opts, results, project_sr=project_sr
+                data, session, placed, opts, results, project_sr=project_sr, progress=progress,
             )
+            if progress is not None:
+                progress.emit(0.95, f"Validating and saving {dest.name}\u2026")
             problems = validate_project(data)
             if problems:
                 raise RuntimeError(f"Generated Logic Pro ProjectData failed validation: {'; '.join(problems[:3])}")

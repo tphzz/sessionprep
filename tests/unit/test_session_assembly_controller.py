@@ -1,4 +1,4 @@
-"""Isolated unit tests for DawTransferController (Phase 3 DAW Transfer)."""
+"""Isolated unit tests for SessionAssemblyController (Phase 3 Session Assembly)."""
 
 from __future__ import annotations
 
@@ -7,7 +7,16 @@ from types import SimpleNamespace
 from PySide6.QtWidgets import QMessageBox, QWidget
 
 from sessionpreplib.models import SessionContext, TransferEntry
-from sessionprepgui.daw.controller import DawTransferController
+from sessionpreplib.param_help import PARAM_HELP_REGISTRY
+from sessionprepgui.analysis.analysis_controller import AnalysisPrepareController
+from sessionprepgui.analysis.worker import SessionAssemblyWorker
+from sessionprepgui.daw.controller import SessionAssemblyController
+from sessionprepgui.prefs.config_pages import _DAWPROJECT_TEMPLATES_SPEC
+from sessionprepgui.prefs.cubase_prefs import _CUBASE_TEMPLATES_SPEC
+from sessionprepgui.prefs.logic_prefs import _LOGIC_TEMPLATES_SPEC
+from sessionprepgui.prefs.protools_prefs import _PROTOOLS_TEMPLATES_SPEC
+from sessionprepgui.prefs.reaper_prefs import _REAPER_TEMPLATES_SPEC
+from sessionprepgui.prefs.studiopro_prefs import _STUDIOPRO_TEMPLATES_SPEC
 from sessionprepgui.settings import build_defaults
 from sessionprepgui.state import WorkspaceState
 
@@ -74,7 +83,7 @@ class _StubShell:
 
 def _make_controller(state: WorkspaceState, shell: _StubShell):
     calls = {"setup_table": 0, "cleared": 0, "enqueued": []}
-    ctrl = DawTransferController(
+    ctrl = SessionAssemblyController(
         state,
         shell,
         on_capture_session_state=lambda: {"captured": True},
@@ -178,3 +187,122 @@ def test_daw_controller_auto_assign_maps_groups_to_folders(_font_app):
         ctrl.page.deleteLater()
         shell.parent_widget.deleteLater()
         _font_app.processEvents()
+
+
+def test_phase3_uses_session_assembly_terminology_in_ui_and_help(_font_app):
+    state = WorkspaceState(config=build_defaults())
+    shell = _StubShell()
+    ctrl, _ = _make_controller(state, shell)
+    try:
+        ctrl.strip_ctrl.detach_ctrl.detach()
+        assert ctrl.strip_ctrl.detach_ctrl.window is not None
+        assert "Session Assembly" in ctrl.strip_ctrl.detach_ctrl.window.windowTitle()
+        ctrl.strip_ctrl.detach_ctrl.reattach()
+        template_specs = (
+            _PROTOOLS_TEMPLATES_SPEC,
+            _DAWPROJECT_TEMPLATES_SPEC,
+            _REAPER_TEMPLATES_SPEC,
+            _LOGIC_TEMPLATES_SPEC,
+            _STUDIOPRO_TEMPLATES_SPEC,
+            _CUBASE_TEMPLATES_SPEC,
+        )
+        for spec in template_specs:
+            assert spec.help is not None
+            assert "Phase 3 Session Assembly" in spec.help.what_it_controls
+            assert "daw transfer" not in spec.help.what_it_controls.lower()
+        for key in (
+            "protools_enabled",
+            "dawproject_enabled",
+            "reaper_enabled",
+            "logic_enabled",
+            "studiopro_enabled",
+            "cubase_enabled",
+        ):
+            assert "Phase 3 Session Assembly" in PARAM_HELP_REGISTRY[key].summary
+        assert any("Phase 3 Session Assembly" in line for line in PARAM_HELP_REGISTRY["protools_enabled"].interactions)
+        assert any("Phase 3 Session Assembly" in line for line in PARAM_HELP_REGISTRY["dawproject_enabled"].interactions)
+        assert "Phase 3 Session Assembly" in PARAM_HELP_REGISTRY["protools_strip_scope"].what_it_controls
+        for key, help_info in PARAM_HELP_REGISTRY.items():
+            blob = " ".join(
+                (
+                    help_info.summary,
+                    help_info.what_it_controls,
+                    *help_info.when_to_adjust,
+                    *help_info.interactions,
+                    *(help_info.option_effects or {}).values(),
+                )
+            )
+            assert "daw transfer" not in blob.lower(), f"Retired phrase found in PARAM_HELP_REGISTRY[{key!r}]"
+    finally:
+        ctrl.dispose()
+        ctrl.page.deleteLater()
+        shell.parent_widget.deleteLater()
+        _font_app.processEvents()
+
+
+def test_prepare_without_repaired_wavs_reports_ready_for_session_assembly(_font_app):
+    state = WorkspaceState(config=build_defaults())
+    shell = _StubShell()
+    switched: list[int] = []
+    shell.switch_to_phase = switched.append  # type: ignore[method-assign]
+    ctrl = AnalysisPrepareController(
+        state,
+        shell,
+        phase2_page=SimpleNamespace(),
+        topology_ctrl=SimpleNamespace(),
+        detail_ctrl=SimpleNamespace(),
+        table_ctrl=SimpleNamespace(),
+        groups_ctrl=SimpleNamespace(),
+        config_ctrl=SimpleNamespace(),
+    )
+    try:
+        session = SessionContext(
+            tracks=[],
+            config={"_prepared_files": [], "_prepare_errors": []},
+            transfer_manifest=[TransferEntry("kick.wav", "kick.wav", "kick")],
+        )
+        ctrl._report_prepare_outcome(session, outdated=False)
+        expected = "Prepare complete: ready for Session Assembly (no repaired WAVs needed)"
+        assert shell.status_messages[-1] == expected
+        assert ("finish", expected) in shell.progress_events
+        assert switched == [2]
+    finally:
+        shell.parent_widget.deleteLater()
+        _font_app.processEvents()
+
+
+def test_session_assembly_worker_reports_assembly_status_messages(_font_app):
+    class _StubProcessor:
+        def __init__(self, results, exc: Exception | None = None) -> None:
+            self._results = results
+            self._exc = exc
+
+        def transfer(self, session, output_path, *, progress_cb, close_when_done):
+            if self._exc is not None:
+                raise self._exc
+            return self._results
+
+    outcomes: list[tuple[bool, str]] = []
+    ok_res = [SimpleNamespace(success=True)]
+    partial_res = [
+        SimpleNamespace(success=True),
+        SimpleNamespace(
+            success=False,
+            command=SimpleNamespace(command_type="import_audio", target="Kick.wav"),
+            error="missing file",
+        ),
+    ]
+    for proc in (
+        _StubProcessor(ok_res),
+        _StubProcessor([]),
+        _StubProcessor(partial_res),
+        _StubProcessor(None, RuntimeError("disk full")),
+    ):
+        worker = SessionAssemblyWorker(proc, SessionContext(tracks=[], config={}), "")
+        worker.result.connect(lambda ok, msg, _r: outcomes.append((ok, msg)))
+        worker.run()
+
+    assert outcomes[0] == (True, "Session assembly complete (1 operations)")
+    assert outcomes[1] == (False, "No assembly operations ran. Check the track assignments.")
+    assert outcomes[2] == (False, "Session assembly incomplete (1/2 operations). missing file (Kick.wav)")
+    assert outcomes[3] == (False, "Session assembly failed. disk full")

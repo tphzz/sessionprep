@@ -375,8 +375,8 @@ def test_embedded_audio_io_failure_rolls_back_atomically(archive_session, tmp_pa
     target.write_bytes(prior)
     wav_path = Path(session.tracks[0].filepath)
 
-    def remove_audio_before_save(current, total, _msg):
-        if current == total and wav_path.exists():
+    def remove_audio_before_save(_current, _total, msg):
+        if msg.startswith("Embedding audio") and wav_path.exists():
             wav_path.unlink()
 
     results = adapter.transfer(session, str(target), progress_cb=remove_audio_before_save)

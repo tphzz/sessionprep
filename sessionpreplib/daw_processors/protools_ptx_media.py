@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import ctypes
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 import logging
@@ -406,6 +406,8 @@ def stage_session_audio_files(
     session_name: str,
     source_paths: Sequence[str | Path],
     spec: TargetAudioSpec,
+    *,
+    progress_cb: Callable[[int, int, str], None] | None = None,
 ) -> StagedSessionDir:
     """Create ``<project_dir>/<session_name>/Audio Files/`` and stage deduplicated WAV assets.
 
@@ -417,22 +419,32 @@ def stage_session_audio_files(
     if not parent.is_dir():
         raise FileNotFoundError(f"Pro Tools project directory does not exist: {parent}")
 
+    unique_sources: list[tuple[Path, str]] = []
+    seen_norm: set[str] = set()
+    for raw_src in source_paths:
+        src = Path(raw_src)
+        norm_key = os.path.normcase(os.path.realpath(str(src)))
+        if norm_key not in seen_norm:
+            seen_norm.add(norm_key)
+            unique_sources.append((src, norm_key))
+
     session_dir = parent / clean_name
     session_dir.mkdir(parents=False, exist_ok=False)
     audio_dir = session_dir / "Audio Files"
     staged: list[StagedAudioFile] = []
     by_source_norm: dict[str, StagedAudioFile] = {}
     used_lower: set[str] = set()
+    total = max(1, len(unique_sources))
     try:
         audio_dir.mkdir(parents=False, exist_ok=False)
-        for raw_src in source_paths:
-            src = Path(raw_src)
-            norm_key = os.path.normcase(os.path.realpath(str(src)))
-            if norm_key in by_source_norm:
-                continue
+        for idx, (src, norm_key) in enumerate(unique_sources):
+            if progress_cb is not None:
+                progress_cb(idx, total, f"Staging audio ({idx + 1}/{total}): {src.name}\u2026")
             item = _stage_single_audio_file(src, audio_dir, spec, used_lower)
             staged.append(item)
             by_source_norm[norm_key] = item
+        if progress_cb is not None:
+            progress_cb(total, total, f"Staged {len(staged)} audio files")
     except BaseException:
         cleanup_staged_session_dir(session_dir)
         raise

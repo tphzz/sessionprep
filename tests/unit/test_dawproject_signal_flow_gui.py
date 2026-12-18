@@ -25,8 +25,8 @@ from sessionpreplib.daw_processors.dawproject_vst3 import (
     build_vstpreset,
 )
 from sessionpreplib.models import ProcessorResult, SessionContext, TrackContext, TransferEntry
-from sessionprepgui.daw.controller import DawTransferController
-from sessionprepgui.daw.page import DawSetupPage
+from sessionprepgui.daw.controller import SessionAssemblyController
+from sessionprepgui.daw.page import SessionAssemblyPage
 from sessionprepgui.daw.signal_flow_controller import SignalFlowController
 from sessionprepgui.daw.signal_flow_panel import SignalFlowPanel
 from sessionprepgui.prefs.dialog import PreferencesDialog
@@ -170,7 +170,7 @@ def _build_daw_fixture(tmp_path: Path, *, apply_trim_gain: bool = False):
     state = WorkspaceState(config=cfg)
     state.session = session
     shell = _DummyShell()
-    ctrl = DawTransferController(
+    ctrl = SessionAssemblyController(
         state, shell,  # type: ignore[arg-type]
         on_capture_session_state=lambda: {},
         on_enqueue_batch_item=lambda _item: False,
@@ -186,7 +186,7 @@ def _build_daw_fixture(tmp_path: Path, *, apply_trim_gain: bool = False):
     return state, session, ctrl, table_ctrl, dummy_track_table
 
 
-def _select_combo(ctrl: DawTransferController, substr: str) -> None:
+def _select_combo(ctrl: SessionAssemblyController, substr: str) -> None:
     idx = next(i for i in range(ctrl.page.daw_combo.count()) if substr in ctrl.page.daw_combo.itemText(i))
     ctrl.page.daw_combo.setCurrentIndex(idx)
 
@@ -351,7 +351,7 @@ def test_dawproject_signal_flow_controller_async_worker(tmp_path):
 
     tabs = QTabWidget()
     panel = SignalFlowPanel()
-    tabs.addTab(DawSetupPage(), "Routing")
+    tabs.addTab(SessionAssemblyPage(), "Routing")
     tabs.addTab(panel, "Signal Flow")
     state = WorkspaceState(config=build_defaults())
     dp = DawProjectDawProcessor(template_path=str(tpl), template_fader_ceiling_db=6.0)
