@@ -142,7 +142,8 @@ def test_studiopro_phase3_blank_mode_and_template_readiness(qapp: Any, tmp_path:
         qapp.processEvents()
 
         assert not win.daw_controller.page.fetch_action.isEnabled()
-        assert "Fender Studio Pro (Blank)" in win.daw_controller.page.ptx_summary_label.text()
+        assert "Blank \u00b7 Clip + Fader \u00b7 InputFX" in win.daw_controller.page.ptx_summary_label.text()
+        assert "Fender Studio Pro (Blank)" in win.daw_controller.page.ptx_summary_label.toolTip()
         assert win.daw_controller.page.setup_table.horizontalHeaderItem(4).text() == "Clip Gain"
 
         c_txt, c_val, _f_txt, f_val = win.track_table_controller._setup_gain_display(

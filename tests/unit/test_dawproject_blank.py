@@ -193,6 +193,8 @@ def test_dawproject_blank_project_signal_flow_preview_and_phase3_ui_banner(tmp_p
         saved_manifest = list(sess.transfer_manifest)
         sess.transfer_manifest = []
         win._state.session = sess
+        win._state.session_overrides["daw_processors.dawproject.dawproject_gain_mode"] = "trim_and_fader"
+        win._state.session_overrides["daw_processors.dawproject.dawproject_trim_plugin"] = "auto"
         win._state.active_daw_processor = proc
         win._state.session_groups = list(sess.config["gui"]["groups"])
 
@@ -207,9 +209,11 @@ def test_dawproject_blank_project_signal_flow_preview_and_phase3_ui_banner(tmp_p
 
         assert not win.daw_controller.page.fetch_action.isEnabled()
         assert win.daw_controller.page.daw_check_label.text() == "\u25cf Blank project ready"
-        assert "DAWproject (Blank)" in win.daw_controller.page.ptx_summary_label.text()
+        assert "Blank \u00b7 Trim + Fader" in win.daw_controller.page.ptx_summary_label.text()
+        assert "DAWproject (Blank)" in win.daw_controller.page.ptx_summary_label.toolTip()
         assert win.daw_controller.page.no_donor_banner.isVisibleTo(win.daw_controller.page)
-        assert "0.0 dB" in win.daw_controller.page.no_donor_label.text()
+        assert "Blank project: No VST3 Trim donor" in win.daw_controller.page.no_donor_label.text()
+        assert "0.0 dB" in win.daw_controller.page.no_donor_banner.details_label.text()
         assert [f["name"] for f in sess.daw_state[proc.id]["folders"]] == ["Kick", "Bass", "Ungrouped"]
     finally:
         dispose_window(win)

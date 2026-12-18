@@ -236,7 +236,8 @@ def test_phase3_offline_ptx_ready_not_ready_stale_race_fetch_and_switch(qapp, tm
     try:
         assert ctrl.page.daw_check_label.text() == "\u25cf Offline .ptx ready"
         assert not ctrl.page.offline_not_ready_banner.isVisibleTo(ctrl.page)
-        assert "Pro Tools (Offline .ptx): Gain:" in ctrl.page.ptx_summary_label.text()
+        assert "Clip + Fader \u00b7 Bus +12.0 dB" in ctrl.page.ptx_summary_label.text()
+        assert "Pro Tools (Offline .ptx)" in ctrl.page.ptx_summary_label.toolTip()
 
         t1 = TrackContext("Kick.wav", str(tmp_path / "Kick.wav"), None, 48000, 1, 4800, "24", "PCM_24", 0.1)
         state.session = SessionContext(

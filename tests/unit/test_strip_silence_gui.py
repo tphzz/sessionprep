@@ -265,7 +265,8 @@ def test_phase3_live_preview_slider_all_silent_and_space_guards(qapp, tmp_path):
         _spin_until(qapp, lambda: "· 2" in (page.setup_table.item(0, 7).text() if page.setup_table.item(0, 7) else "") and "All below thr" in (page.setup_table.item(3, 7).text() if page.setup_table.item(3, 7) else ""))
         assert "Auto (On)" in page.setup_table.item(0, 7).text()
         assert page.setup_table.item(2, 7).text() == "Auto (Off)"
-        assert "Strip Silence:" in page.ptx_summary_label.text()
+        assert "Strip " in page.ptx_summary_label.text()
+        assert "Strip Silence" in page.ptx_summary_label.toolTip()
 
         _spin_until(qapp, lambda: page.wf_panel.play_btn.isEnabled() and page.wf_panel.waveform._strip_overlay is not None)
         assert "2 subclips" in page.strip_badge_label.text()

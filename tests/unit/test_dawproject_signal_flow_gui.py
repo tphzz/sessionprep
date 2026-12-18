@@ -233,7 +233,8 @@ def test_dawproject_routing_tree_nested_basic_folder_and_unity_table(tmp_path):
         assert ctrl.page.setup_table.horizontalHeaderItem(4).text() == "Slot 1 Trim"
         assert ctrl.page.setup_table.item(0, 4).text() == "0.0 dB"
         assert ctrl.page.setup_table.item(0, 5).text() == "0.0 dB"
-        assert "VST3 Trim: TrackControl (unity 0.0 dB" in ctrl.page.ptx_summary_label.text()
+        assert "TrackControl (0 dB)" in ctrl.page.ptx_summary_label.text()
+        assert "TrackControl (unity 0.0 dB" in ctrl.page.ptx_summary_label.toolTip()
         assert ctrl.page.no_donor_banner.isHidden()
 
         vox_item = ctrl.page.folder_tree.topLevelItem(0)
@@ -402,7 +403,8 @@ def test_dawproject_graduated_default_per_track_tree_db_and_clip_gain_gui_mode(t
         table_ctrl.populate_setup_table()
 
         assert "(Exp.)" not in ctrl.page.ptx_summary_label.text()
-        assert "TrackControl (calibrated" in ctrl.page.ptx_summary_label.text()
+        assert "Trim + Fader \u00b7 TrackControl \u00b7" in ctrl.page.ptx_summary_label.text()
+        assert "TrackControl (calibrated" in ctrl.page.ptx_summary_label.toolTip()
         vox_item = ctrl.page.folder_tree.topLevelItem(0)
         assert vox_item.text(2) == "Children: TrackControl (VST3, calibrated)"
         assert vox_item.child(0).text(2) == "TrackControl (VST3, +8.0 dB)"
@@ -418,7 +420,7 @@ def test_dawproject_graduated_default_per_track_tree_db_and_clip_gain_gui_mode(t
         assert ctrl.page.setup_table.horizontalHeaderItem(4).text() == "Clip Gain"
         assert ctrl.page.setup_table.item(0, 4).text() == "+8.0 dB"
         assert ctrl.page.setup_table.item(0, 5).text() == "-8.0 dB"
-        assert "VST3 Trim: Off" in ctrl.page.ptx_summary_label.text()
+        assert "Trim Off" in ctrl.page.ptx_summary_label.text()
         assert ctrl.page.folder_tree.topLevelItem(0).text(2) == "Insert off (Clip Gain)"
         assert ctrl.page.folder_tree.topLevelItem(0).child(0).text(2) == "\u2014"
 
@@ -427,8 +429,9 @@ def test_dawproject_graduated_default_per_track_tree_db_and_clip_gain_gui_mode(t
         dp_cfg["dawproject_insert_track_trim"] = True
         ctrl.sync_protools_ui_mode()
         ctrl.populate_folder_tree()
-        assert "unity 0.0 dB" in ctrl.page.ptx_summary_label.text()
-        assert "calibrated" not in ctrl.page.ptx_summary_label.text()
+        assert "TrackControl (0 dB)" in ctrl.page.ptx_summary_label.text()
+        assert "unity 0.0 dB" in ctrl.page.ptx_summary_label.toolTip()
+        assert "calibrated" not in ctrl.page.ptx_summary_label.toolTip()
         assert ctrl.page.folder_tree.topLevelItem(0).text(2) == "Children: TrackControl (VST3, 0.0 dB)"
     finally:
         ctrl.dispose()

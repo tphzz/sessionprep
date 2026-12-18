@@ -66,6 +66,13 @@ from ..state import WorkspaceState
 from ..theme import COLORS, PT_DEFAULT_COLORS
 from ..tracks.group_utils import group_color_map, normalize_session_groups, tint_group_color
 from ..tracks.table_widgets import _PHASE_SETUP, _SETUP_RIGHT_PLACEHOLDER, _SETUP_RIGHT_TREE
+from .banners import (
+    CompactSummarySpec,
+    build_compact_daw_summary,
+    format_compact_bus_token,
+    format_compact_gain_mode,
+    format_full_gain_mode_label,
+)
 from .capabilities import coerce_gui_daw_config
 from .page import SessionAssemblyPage
 from .signal_flow_controller import SignalFlowController
@@ -255,35 +262,40 @@ class SessionAssemblyController(QObject):
         )
         self._update_leaf_balance_footer(dp_state.get("signal_flow"))
 
-    def _format_gain_mode_summary(self, opts: dict[str, Any]) -> str:
-        eff = str(opts["gain_mode"])
-        preset = str(opts.get("preset_gain_mode", eff))
-        gs_mode = str(opts.get("gain_staging_mode", GAIN_STAGING_PRESERVE_MIX))
-        if gs_mode == GAIN_STAGING_OFF:
-            return "Off (0.0 dB)"
-        if gs_mode != GAIN_STAGING_PRESERVE_MIX:
-            if preset != eff:
-                return f"{eff} (Gain Staging: Unity)"
-            if preset in ("clip_gain_unity", "trim_unity", "none"):
-                return f"{eff} (Preset)"
-        return eff
-
-    def _repaired_wav_summary_fragment(self) -> str:
+    def _repaired_wav_counts(self) -> tuple[int, int, bool]:
         session = self._state.session
         if session is None or not session.transfer_manifest:
-            return ""
+            return 0, 0, False
         out_map = {t.filename: t for t in session.output_tracks}
-        repaired = 0
-        for entry in session.transfer_manifest:
-            tc = out_map.get(entry.output_filename)
-            if tc is not None and is_repaired_transfer_track(session, tc):
-                repaired += 1
+        repaired = sum(
+            1
+            for entry in session.transfer_manifest
+            if (tc := out_map.get(entry.output_filename)) is not None and is_repaired_transfer_track(session, tc)
+        )
+        return repaired, len(session.transfer_manifest), session.prepare_state != "ready"
+
+    def _repaired_wav_summary_fragment(self) -> str:
+        repaired, total, stale = self._repaired_wav_counts()
         if repaired <= 0:
             return ""
-        total = len(session.transfer_manifest)
-        if session.prepare_state != "ready":
-            return f"Repaired WAVs: {repaired}/{total} (re-Prepare needed)"
-        return f"Repaired WAVs: {repaired}/{total} auto-routed"
+        return f"Repaired WAVs: {repaired}/{total} (re-Prepare needed)" if stale else f"Repaired WAVs: {repaired}/{total} auto-routed"
+
+    def _shared_summary_extras(self) -> tuple[list[str], list[tuple[str, str]]]:
+        tokens: list[str] = []
+        details: list[tuple[str, str]] = []
+        repaired, total, stale = self._repaired_wav_counts()
+        if repaired > 0:
+            tokens.append(f"Repaired {repaired}/{total} (re-Prepare)" if stale else f"Repaired {repaired}/{total}")
+            details.append((
+                "Repaired WAVs",
+                f"{repaired}/{total} tracks (re-Prepare needed)" if stale else f"{repaired}/{total} tracks auto-routed",
+            ))
+        strip_compact = self.strip_ctrl.format_compact_summary_fragment()
+        strip_full = self.strip_ctrl.format_summary_fragment()
+        if strip_compact:
+            tokens.append(strip_compact)
+            details.append(("Strip Silence", strip_full.removeprefix("Strip Silence: ").strip()))
+        return tokens, details
 
     def _sync_fader_only_warning(self, opts: dict[str, Any]) -> None:
         if (
@@ -292,8 +304,11 @@ class SessionAssemblyController(QObject):
             and opts.get("preset_gain_mode") == "fader_only"
         ):
             self.page.set_gain_staging_warning(
-                "Fader-only preset with Gain Staging: Unity has no pre-insert "
-                "gain stage \u2014 choose Clip Gain / Slot 1 Trim in Session Config."
+                "Fader-only preset has no pre-insert stage in Unity mode",
+                tooltip=(
+                    "Fader-only preset with Gain Staging: Unity has no pre-insert "
+                    "gain stage \u2014 choose Clip Gain / Slot 1 Trim in Session Config."
+                ),
             )
             return
         self.page.set_gain_staging_warning("")
@@ -576,195 +591,196 @@ class SessionAssemblyController(QObject):
                 shifted=False,
             )
 
+    @staticmethod
+    def _resolve_dawproject_trim_summary(
+        opts: dict[str, Any],
+        topo: Any,
+        *,
+        is_trim_mode: bool,
+        is_blank: bool,
+        gs_off: bool,
+    ) -> tuple[str | None, str, str]:
+        donor = getattr(topo, "donor_plugin_name", None) if topo is not None else None
+        has_cal = bool(getattr(topo, "has_calibrated_donor", False))
+        if not opts["insert_track_trim"]:
+            return (None if gs_off else "Trim Off"), "Off", ""
+        if topo is None:
+            return (None if gs_off else "Template unavailable"), "Template unavailable", ""
+        if donor:
+            mode_tag = (
+                "calibrated" if (opts["apply_trim_gain"] and has_cal and is_trim_mode)
+                else "unity 0.0 dB \u00b7 uncalibrated" if (opts["apply_trim_gain"] and is_trim_mode)
+                else "unity 0.0 dB"
+            )
+            trim_tok = None if gs_off else (str(donor) if mode_tag == "calibrated" else f"{donor} (0 dB)")
+            return trim_tok, f"{donor} ({mode_tag} \u00b7 VST2 excluded)", ""
+        detail = "None (Blank DAWproject)" if (is_blank and not is_trim_mode) else "No VST3 donor (VST2 excluded)"
+        tok = None if (gs_off or (is_blank and not is_trim_mode)) else "No VST3 Trim"
+        warn = (
+            ("Blank DAWproject has no template VST3 donor \u2014 Slot 1 insert skipped" if is_trim_mode else "")
+            if is_blank
+            else "No VST3 Trim donor in template (VST2 excluded) \u2014 Slot 1 insert skipped"
+        )
+        return tok, detail, warn
+
     def _sync_dawproject_summary(self) -> None:
         if self.signal_flow_ctrl.active_daw_mode() != "dawproject":
             return
         opts = self._dawproject_options()
         is_clip_mode = opts["gain_mode"] in CLIP_GAIN_DAWPROJECT_MODES
         is_trim_mode = opts["gain_mode"] in ("trim_and_fader", "trim_unity")
+        is_blank = bool(opts.get("is_blank_project"))
+        gs_off = opts.get("gain_staging_mode") == GAIN_STAGING_OFF
         self.page.set_setup_gain_column_label("Clip Gain" if is_clip_mode else "Slot 1 Trim")
         topo = self.signal_flow_ctrl.current_topology
-        donor = getattr(topo, "donor_plugin_name", None) if topo is not None else None
         has_cal = bool(getattr(topo, "has_calibrated_donor", False))
-        no_donor_msg = ""
-        if not opts["insert_track_trim"]:
-            trim_s = "Off"
-        elif topo is None:
-            trim_s = "Template unavailable"
-        elif donor:
-            if opts["apply_trim_gain"] and has_cal and is_trim_mode:
-                mode_tag = "calibrated"
-            elif opts["apply_trim_gain"] and is_trim_mode:
-                mode_tag = "unity 0.0 dB · uncalibrated"
-            else:
-                mode_tag = "unity 0.0 dB"
-            trim_s = f"{donor} ({mode_tag} \u00b7 VST2 excluded)"
-        else:
-            trim_s = "No VST3 donor (VST2 excluded)"
-            if opts.get("is_blank_project"):
-                no_donor_msg = (
-                    ""
-                    if not is_trim_mode
-                    else "Blank DAWproject has no template VST3 donor \u2014 Slot 1 insert skipped"
-                )
-            else:
-                no_donor_msg = "No VST3 Trim donor in template (VST2 excluded) \u2014 Slot 1 insert skipped"
+        trim_tok, trim_detail, no_donor_msg = self._resolve_dawproject_trim_summary(
+            opts, topo, is_trim_mode=is_trim_mode, is_blank=is_blank, gs_off=gs_off,
+        )
         if not self._last_dawproject_audit_warnings:
-            self.page.set_dawproject_donor_warning(no_donor_msg)
-        is_unity_bus = (not opts.get("preserve_balance", True)) or opts["gain_mode"] in ("trim_unity", "clip_gain_unity")
-        can_trim_bus = bool(opts["apply_trim_gain"] and has_cal)
-        if not opts["stage_bus_faders"]:
-            bus_s = "Off"
-        elif is_unity_bus and can_trim_bus:
-            bus_s = "On (0 dB faders)"
-        elif is_unity_bus:
-            bus_s = f"On (fader fallback, +{opts['fader_ceiling_db']:.1f} dB)"
-        else:
-            bus_s = f"On (+{opts['fader_ceiling_db']:.1f} dB)"
-        prune_s = "On" if opts["remove_unused_buses"] else "Off"
-        strip_s = self.strip_ctrl.format_summary_fragment()
-        rep_s = self._repaired_wav_summary_fragment()
-        extras = "".join(f"  \u00b7  {frag}" for frag in (rep_s, strip_s) if frag)
-        prefix = "DAWproject (Blank)" if opts.get("is_blank_project") else "DAWproject"
-        mode_s = self._format_gain_mode_summary(opts)
-        if opts.get("is_blank_project"):
-            summary = (
-                f"{prefix}: Mode: {mode_s}  \u00b7  VST3 Trim: {trim_s}  \u00b7  "
-                f"Bus staging: {bus_s}  \u00b7  Auto-submix folders \u2192 Master{extras}"
-            )
-        else:
-            summary = (
-                f"{prefix}: Mode: {mode_s}  \u00b7  VST3 Trim: {trim_s}  \u00b7  "
-                f"Bus staging: {bus_s}  \u00b7  Prune orphan buses: {prune_s}{extras}"
-            )
-        self.page.ptx_summary_label.setText(summary)
-        self.page.ptx_summary_label.setToolTip(summary)
+            self.page.set_dawproject_donor_warning(no_donor_msg, is_blank_project=is_blank)
+        bus_tok, bus_detail = format_compact_bus_token(opts, can_trim_bus=bool(opts["apply_trim_gain"] and has_cal))
+        prune_tok = "Prune" if (not is_blank and opts["remove_unused_buses"]) else ""
+        prune_detail = (
+            "Auto-submix folders \u2192 Master" if is_blank
+            else ("Prune unused buses" if opts["remove_unused_buses"] else "Keep unused buses")
+        )
+        extra_toks, extra_details = self._shared_summary_extras()
+        summary, tip = build_compact_daw_summary(CompactSummarySpec(
+            target_title="DAWproject (Blank)" if is_blank else "DAWproject (.dawproject)",
+            is_blank_project=is_blank,
+            mode_token=format_compact_gain_mode("dawproject", opts),
+            mode_detail=format_full_gain_mode_label("dawproject", opts),
+            tokens=tuple(t for t in (trim_tok, bus_tok, prune_tok, *extra_toks) if t),
+            detail_rows=(
+                ("VST3 Trim", trim_detail),
+                ("Bus Staging", bus_detail),
+                ("Orphan Buses" if not is_blank else "Folders", prune_detail),
+                *extra_details,
+            ),
+        ))
+        self.page.set_summary_text(summary, tip)
         self._sync_fader_only_warning(opts)
 
     def _sync_reaper_summary(self) -> None:
         if self.signal_flow_ctrl.active_daw_mode() != "reaper":
             return
         opts = self._reaper_options()
-        is_item = opts["gain_mode"] in ITEM_GAIN_REAPER_MODES
-        self.page.set_setup_gain_column_label("Item Gain" if is_item else "Slot 1 Trim")
-        trim_lbl = REAPER_TRIM_PLUGIN_LABELS.get(opts["trim_plugin"], "JSFX utility/volume")
-        is_unity = (not opts.get("preserve_balance", True)) or opts["gain_mode"] in ("trim_unity", "clip_gain_unity")
-        if not opts["stage_bus_faders"]:
-            bus_s = "Off"
-        elif is_unity and opts["apply_trim_gain"]:
-            bus_s = "On (0 dB faders)"
-        else:
-            bus_s = f"On (+{opts['fader_ceiling_db']:.1f} dB)"
-        strip_s = self.strip_ctrl.format_summary_fragment()
-        rep_s = self._repaired_wav_summary_fragment()
-        extras = "".join(f"  \u00b7  {frag}" for frag in (rep_s, strip_s) if frag)
-        mode_s = self._format_gain_mode_summary(opts)
-        if opts["is_blank_project"]:
-            summary = (
-                f"REAPER (Blank): Auto-folders from SessionPrep groups  \u00b7  Mode: {mode_s}  \u00b7  "
-                f"Bus Trim: {trim_lbl}  \u00b7  Media: <ProjectDir>/Media/{extras}"
-            )
-        else:
-            summary = (
-                f"REAPER (.rpp): Mode: {mode_s}  \u00b7  Bus Trim: {trim_lbl}  \u00b7  "
-                f"Media: <ProjectDir>/Media/  \u00b7  Bus staging: {bus_s}{extras}"
-            )
-        self.page.ptx_summary_label.setText(summary)
-        self.page.ptx_summary_label.setToolTip(summary)
+        is_blank = bool(opts["is_blank_project"])
+        gs_off = opts.get("gain_staging_mode") == GAIN_STAGING_OFF
+        self.page.set_setup_gain_column_label("Item Gain" if opts["gain_mode"] in ITEM_GAIN_REAPER_MODES else "Slot 1 Trim")
+        trim_key = str(opts["trim_plugin"])
+        trim_lbl = REAPER_TRIM_PLUGIN_LABELS.get(trim_key, "JSFX utility/volume")
+        reaper_trim_short = {
+            "jsfx_volume": "JSFX Trim",
+            "auto": "Auto Trim",
+            "trackcontrol": "TrackControl",
+            "protility": "Protility",
+        }
+        trim_short = reaper_trim_short.get(trim_key, trim_lbl)
+        bus_tok, bus_detail = format_compact_bus_token(opts, can_trim_bus=bool(opts["apply_trim_gain"]))
+        prune_tok = "Prune" if (not is_blank and opts["remove_empty_folders"]) else ""
+        extra_toks, extra_details = self._shared_summary_extras()
+        summary, tip = build_compact_daw_summary(CompactSummarySpec(
+            target_title="REAPER (Blank)" if is_blank else "REAPER (.rpp)",
+            is_blank_project=is_blank,
+            mode_token=format_compact_gain_mode("reaper", opts),
+            mode_detail=format_full_gain_mode_label("reaper", opts),
+            tokens=tuple(t for t in (None if gs_off else trim_short, bus_tok, prune_tok, *extra_toks) if t),
+            detail_rows=(
+                ("Bus Trim", trim_lbl),
+                ("Bus Staging", bus_detail),
+                ("Folders", "Auto-folders from SessionPrep groups" if is_blank else ("Prune empty folders & unused buses" if opts["remove_empty_folders"] else "Keep unused folders")),
+                ("Media", "<ProjectDir>/Media/"),
+                *extra_details,
+            ),
+        ))
+        self.page.set_summary_text(summary, tip)
         self._sync_fader_only_warning(opts)
 
     def _sync_logic_summary(self) -> None:
         if self.signal_flow_ctrl.active_daw_mode() != "logic":
             return
         opts = self._logic_options()
-        is_region = opts["gain_mode"] in REGION_GAIN_LOGIC_MODES
-        self.page.set_setup_gain_column_label("Region Gain" if is_region else "Slot 1 Trim")
-        is_unity = (not opts.get("preserve_balance", True)) or opts["gain_mode"] in ("trim_unity", "clip_gain_unity")
-        if not opts["stage_bus_faders"]:
-            bus_s = "Off"
-        elif is_unity and opts["apply_trim_gain"]:
-            bus_s = "On (0 dB faders)"
-        else:
-            bus_s = f"On (+{opts['fader_ceiling_db']:.1f} dB)"
-        strip_s = self.strip_ctrl.format_summary_fragment()
-        rep_s = self._repaired_wav_summary_fragment()
-        extras = "".join(f"  \u00b7  {frag}" for frag in (rep_s, strip_s) if frag)
-        mode_s = self._format_gain_mode_summary(opts)
-        if opts["is_blank_project"]:
-            summary = (
-                f"Logic Pro (Blank): Auto-stacks  \u00b7  Mode: {mode_s}  \u00b7  "
-                f"Bus Trim: Utility \u2192 Gain  \u00b7  Media: <Project>.logicx/Media/Audio Files/{extras}"
-            )
-        else:
-            summary = (
-                f"Logic Pro (.logicx): Mode: {mode_s}  \u00b7  Bus Trim: Utility \u2192 Gain  \u00b7  "
-                f"Media: <Project>.logicx/Media/Audio Files/  \u00b7  Bus: {bus_s}{extras}"
-            )
-        self.page.ptx_summary_label.setText(summary)
-        self.page.ptx_summary_label.setToolTip(summary)
+        is_blank = bool(opts["is_blank_project"])
+        gs_off = opts.get("gain_staging_mode") == GAIN_STAGING_OFF
+        self.page.set_setup_gain_column_label("Region Gain" if opts["gain_mode"] in REGION_GAIN_LOGIC_MODES else "Slot 1 Trim")
+        bus_tok, bus_detail = format_compact_bus_token(opts, can_trim_bus=bool(opts["apply_trim_gain"]))
+        hide_tok = "Hide unused" if (not is_blank and opts["hide_unused_stacks"]) else ""
+        extra_toks, extra_details = self._shared_summary_extras()
+        summary, tip = build_compact_daw_summary(CompactSummarySpec(
+            target_title="Logic Pro (Blank)" if is_blank else "Logic Pro (.logicx)",
+            is_blank_project=is_blank,
+            mode_token=format_compact_gain_mode("logic", opts),
+            mode_detail=format_full_gain_mode_label("logic", opts),
+            tokens=tuple(t for t in (None if gs_off else "Utility Gain", bus_tok, hide_tok, *extra_toks) if t),
+            detail_rows=(
+                ("Bus Trim", "Utility \u2192 Gain"),
+                ("Bus Staging", bus_detail),
+                ("Track Stacks", "Auto-stacks from SessionPrep groups" if is_blank else ("Hide unused Track Stacks" if opts["hide_unused_stacks"] else "Keep all Track Stacks")),
+                ("Media", "<Project>.logicx/Media/Audio Files/"),
+                *extra_details,
+            ),
+        ))
+        self.page.set_summary_text(summary, tip)
         self._sync_fader_only_warning(opts)
 
     def _sync_studiopro_summary(self) -> None:
         if self.signal_flow_ctrl.active_daw_mode() != "studiopro":
             return
         opts = self._studiopro_options()
-        is_clip = opts["gain_mode"] in CLIP_GAIN_STUDIOPRO_MODES
-        self.page.set_setup_gain_column_label("Clip Gain" if is_clip else "Pre-Insert Trim")
-        is_unity = (not opts.get("preserve_balance", True)) or opts["gain_mode"] in ("trim_unity", "clip_gain_unity")
-        if not opts["stage_bus_faders"]:
-            bus_s = "Off"
-        elif is_unity and opts["apply_trim_gain"]:
-            bus_s = "On (0 dB faders)"
-        else:
-            bus_s = f"On (+{opts['fader_ceiling_db']:.1f} dB)"
-        trim_s = "InputFX Trim" if opts["trim_plugin"] == TRIM_PLUGIN_INPUT_FX else "Slot 1 Mixtool"
-        strip_s = self.strip_ctrl.format_summary_fragment()
-        rep_s = self._repaired_wav_summary_fragment()
-        extras = "".join(f"  \u00b7  {frag}" for frag in (rep_s, strip_s) if frag)
-        mode_s = self._format_gain_mode_summary(opts)
-        if opts["is_blank_project"]:
-            summary = (
-                f"Fender Studio Pro (Blank): Zero-donor  \u00b7  Mode: {mode_s}  \u00b7  "
-                f"Bus Trim: {trim_s}  \u00b7  Media: Media/{extras}"
-            )
-        else:
-            summary = (
-                f"Fender Studio Pro (.song): Mode: {mode_s}  \u00b7  Bus Trim: {trim_s}  \u00b7  "
-                f"Media: Media/  \u00b7  Bus: {bus_s}{extras}"
-            )
-        self.page.ptx_summary_label.setText(summary)
-        self.page.ptx_summary_label.setToolTip(summary)
+        is_blank = bool(opts["is_blank_project"])
+        gs_off = opts.get("gain_staging_mode") == GAIN_STAGING_OFF
+        self.page.set_setup_gain_column_label("Clip Gain" if opts["gain_mode"] in CLIP_GAIN_STUDIOPRO_MODES else "Pre-Insert Trim")
+        bus_tok, bus_detail = format_compact_bus_token(opts, can_trim_bus=bool(opts["apply_trim_gain"]))
+        is_ifx = opts["trim_plugin"] == TRIM_PLUGIN_INPUT_FX
+        trim_short, trim_detail = ("InputFX", "InputFX Trim") if is_ifx else ("Mixtool", "Slot 1 Mixtool")
+        prune_tok = "Prune" if (not is_blank and opts["remove_empty_folders"]) else ""
+        extra_toks, extra_details = self._shared_summary_extras()
+        summary, tip = build_compact_daw_summary(CompactSummarySpec(
+            target_title="Fender Studio Pro (Blank)" if is_blank else "Fender Studio Pro (.song)",
+            is_blank_project=is_blank,
+            mode_token=format_compact_gain_mode("studiopro", opts),
+            mode_detail=format_full_gain_mode_label("studiopro", opts),
+            tokens=tuple(t for t in (None if gs_off else trim_short, bus_tok, prune_tok, *extra_toks) if t),
+            detail_rows=(
+                ("Bus Trim", trim_detail),
+                ("Bus Staging", bus_detail),
+                ("Folders", "Zero-donor auto-folders" if is_blank else ("Prune empty folders & unused buses" if opts["remove_empty_folders"] else "Keep unused folders")),
+                ("Media", "Media/"),
+                *extra_details,
+            ),
+        ))
+        self.page.set_summary_text(summary, tip)
         self._sync_fader_only_warning(opts)
 
     def _sync_cubase_summary(self) -> None:
         if self.signal_flow_ctrl.active_daw_mode() != "cubase":
             return
         opts = self._cubase_options()
-        is_clip = opts["gain_mode"] in CLIP_GAIN_CUBASE_MODES
-        self.page.set_setup_gain_column_label("Clip Gain" if is_clip else "Pre-Gain")
-        is_unity = (not opts.get("preserve_balance", True)) or opts["gain_mode"] in ("trim_unity", "clip_gain_unity")
-        if not opts["stage_bus_faders"]:
-            bus_s = "Off"
-        elif is_unity and opts["apply_trim_gain"]:
-            bus_s = "On (0 dB faders)"
-        else:
-            bus_s = f"On (+{opts['fader_ceiling_db']:.1f} dB)"
-        strip_s = self.strip_ctrl.format_summary_fragment()
-        rep_s = self._repaired_wav_summary_fragment()
-        extras = "".join(f"  \u00b7  {frag}" for frag in (rep_s, strip_s) if frag)
-        mode_s = self._format_gain_mode_summary(opts)
-        if opts["is_blank_project"]:
-            summary = (
-                f"Cubase / Nuendo (Blank): Zero-donor  \u00b7  Mode: {mode_s}  \u00b7  "
-                f"Bus Trim: Pre-Gain  \u00b7  Media: Audio/{extras}"
-            )
-        else:
-            summary = (
-                f"Cubase / Nuendo (.cpr): Mode: {mode_s}  \u00b7  Bus Trim: Pre-Gain  \u00b7  "
-                f"Media: Audio/  \u00b7  Bus: {bus_s}{extras}"
-            )
-        self.page.ptx_summary_label.setText(summary)
-        self.page.ptx_summary_label.setToolTip(summary)
+        is_blank = bool(opts["is_blank_project"])
+        gs_off = opts.get("gain_staging_mode") == GAIN_STAGING_OFF
+        self.page.set_setup_gain_column_label("Clip Gain" if opts["gain_mode"] in CLIP_GAIN_CUBASE_MODES else "Pre-Gain")
+        bus_tok, bus_detail = format_compact_bus_token(opts, can_trim_bus=bool(opts["apply_trim_gain"]))
+        prune_tok = "Prune" if (not is_blank and opts["remove_empty_folders"]) else ""
+        extra_toks, extra_details = self._shared_summary_extras()
+        mode_tok = format_compact_gain_mode("cubase", opts)
+        bus_trim_tok = None if (gs_off or mode_tok.startswith("Pre-Gain")) else "Pre-Gain"
+        summary, tip = build_compact_daw_summary(CompactSummarySpec(
+            target_title="Cubase / Nuendo (Blank)" if is_blank else "Cubase / Nuendo (.cpr)",
+            is_blank_project=is_blank,
+            mode_token=mode_tok,
+            mode_detail=format_full_gain_mode_label("cubase", opts),
+            tokens=tuple(t for t in (bus_trim_tok, bus_tok, prune_tok, *extra_toks) if t),
+            detail_rows=(
+                ("Bus Trim", "Channel Strip Pre-Gain"),
+                ("Bus Staging", bus_detail),
+                ("Folders", "Zero-donor auto-folders" if is_blank else ("Prune empty folders, unused buses & VCAs" if opts["remove_empty_folders"] else "Keep unused folders")),
+                ("Media", "Audio/"),
+                *extra_details,
+            ),
+        ))
+        self.page.set_summary_text(summary, tip)
         self._sync_fader_only_warning(opts)
 
     def _refresh_active_daw_summary_text(self) -> None:
@@ -879,39 +895,41 @@ class SessionAssemblyController(QObject):
         if self.signal_flow_ctrl.active_daw_mode() != "protools":
             return
         opts = self._protools_ptx_options()
-        route_s = "On" if opts["auto_route"] else "Off"
-        grp_s = f"On ({opts['group_type']})" if opts["auto_group_folders"] else "Off"
-        vca_s = " + VCAs" if (opts["auto_group_folders"] and opts["link_template_vcas"]) else ""
-        is_unity_bus = (not opts.get("preserve_balance", True)) or opts["gain_mode"] == "clip_gain_unity"
-        ceil_s = f"+{opts['fader_ceiling_db']:.1f} dB"
-        bus_s = (
-            "On (0 dB faders)"
-            if (opts["stage_bus_faders"] and is_unity_bus)
-            else f"On ({ceil_s} \u00b7 {opts['pan_law_db']:.1f} dB pan law)" if opts["stage_bus_faders"]
-            else "Off"
-        )
         is_blank = bool(opts.get("is_blank_project", False))
         is_offline = _is_offline_ptx_processor(self._state.active_daw_processor)
+        target_title = (
+            "Pro Tools (Offline Blank)" if is_blank
+            else ("Pro Tools (Offline .ptx)" if is_offline else "Pro Tools (Live PTSL + .ptx)")
+        )
+        bus_tok, bus_detail = format_compact_bus_token(opts, can_trim_bus=True)
+        if opts["stage_bus_faders"] and opts.get("gain_staging_mode") != GAIN_STAGING_OFF:
+            bus_detail = f"{bus_detail} \u00b7 {opts['pan_law_db']:.1f} dB pan law"
+        route_tok = "Auto-route" if (not is_blank and opts["auto_route"]) else ""
+        grp_tok = (
+            ("Groups + VCAs" if opts["link_template_vcas"] else "Groups")
+            if (not is_blank and opts["auto_group_folders"]) else ""
+        )
+        grp_detail = (
+            f"On ({opts['group_type']}{' + VCAs' if opts['link_template_vcas'] else ''})"
+            if opts["auto_group_folders"] else "Off"
+        )
+        extra_toks, extra_details = self._shared_summary_extras()
+        detail_rows: list[tuple[str, str]] = [("Bus Staging", bus_detail)]
         if is_blank:
-            prefix = "Pro Tools (Offline Blank)"
+            detail_rows.append(("Folders", "Auto-folders from SessionPrep groups"))
         else:
-            prefix = "Pro Tools (Offline .ptx)" if is_offline else "Pro Tools (Live PTSL + .ptx)"
-        strip_s = self.strip_ctrl.format_summary_fragment()
-        rep_s = self._repaired_wav_summary_fragment()
-        extras = "".join(f"  \u00b7  {frag}" for frag in (rep_s, strip_s) if frag)
-        mode_s = self._format_gain_mode_summary(opts)
-        if is_blank:
-            summary = (
-                f"{prefix}: Gain: {mode_s}  \u00b7  Bus staging: {bus_s}  \u00b7  "
-                f"Blank project \u2014 auto-folders from SessionPrep groups{extras}"
-            )
-        else:
-            summary = (
-                f"{prefix}: Gain: {mode_s}  \u00b7  Auto-route: {route_s}  \u00b7  "
-                f"Groups: {grp_s}{vca_s}  \u00b7  Bus staging: {bus_s}{extras}"
-            )
-        self.page.ptx_summary_label.setText(summary)
-        self.page.ptx_summary_label.setToolTip(summary)
+            detail_rows.append(("Auto-route", "On" if opts["auto_route"] else "Off"))
+            detail_rows.append(("Groups", grp_detail))
+        detail_rows.extend(extra_details)
+        summary, tip = build_compact_daw_summary(CompactSummarySpec(
+            target_title=target_title,
+            is_blank_project=is_blank,
+            mode_token=format_compact_gain_mode("protools", opts),
+            mode_detail=format_full_gain_mode_label("protools", opts),
+            tokens=tuple(t for t in (bus_tok, route_tok, grp_tok, *extra_toks) if t),
+            detail_rows=tuple(detail_rows),
+        ))
+        self.page.set_summary_text(summary, tip)
         self._sync_fader_only_warning(opts)
 
     def _refresh_offline_ptx_readiness(self) -> None:
@@ -995,23 +1013,20 @@ class SessionAssemblyController(QObject):
         self.page.set_offline_not_ready_notice("")
         if audit.warnings:
             n_warn = len(audit.warnings)
-            word = "warning" if n_warn == 1 else "warnings"
             if audit.is_blank_project:
                 self.page.daw_check_label.setText("\u25cf Blank project ready")
                 self.page.daw_check_label.setStyleSheet(f"color: {COLORS['clean']};")
-                body = audit.warnings[0] if n_warn == 1 else "\n     \u00b7 ".join(audit.warnings)
-                self.page.set_dawproject_donor_warning(body)
             else:
                 self.page.daw_check_label.setText(f"\u25b2 Template audit ({n_warn})")
                 self.page.daw_check_label.setStyleSheet("color: #e6a23c;")
-                body = audit.warnings[0] if n_warn == 1 else "\n     \u00b7 ".join(audit.warnings)
-                self.page.set_dawproject_donor_warning(f"Template audit ({n_warn} {word}): {body}")
+            self.page.set_audit_warnings(audit.warnings, is_blank_project=audit.is_blank_project)
             self.page.daw_check_label.setToolTip("\n".join(audit.warnings))
         else:
             lbl = "\u25cf Blank project ready" if audit.is_blank_project else "\u25cf Template ready"
             self.page.daw_check_label.setText(lbl)
             self.page.daw_check_label.setStyleSheet(f"color: {COLORS['clean']};")
             self.page.daw_check_label.setToolTip(audit.template_path or "Blank DAWproject")
+            self.page.set_audit_warnings(())
             self._sync_dawproject_summary()
 
     def _refresh_reaper_readiness(self) -> None:
@@ -1050,18 +1065,16 @@ class SessionAssemblyController(QObject):
         self.page.set_offline_not_ready_notice("")
         if audit.warnings:
             n_warn = len(audit.warnings)
-            word = "warning" if n_warn == 1 else "warnings"
             self.page.daw_check_label.setText(f"\u25b2 Template audit ({n_warn})")
             self.page.daw_check_label.setStyleSheet("color: #e6a23c;")
             self.page.daw_check_label.setToolTip("\n".join(audit.warnings))
-            body = audit.warnings[0] if n_warn == 1 else "\n     \u00b7 ".join(audit.warnings)
-            self.page.set_dawproject_donor_warning(f"Template audit ({n_warn} {word}): {body}")
+            self.page.set_audit_warnings(audit.warnings, is_blank_project=audit.is_blank_project)
         else:
             lbl = "\u25cf Blank project ready" if audit.is_blank_project else "\u25cf Template ready"
             self.page.daw_check_label.setText(lbl)
             self.page.daw_check_label.setStyleSheet(f"color: {COLORS['clean']};")
             self.page.daw_check_label.setToolTip(audit.template_path or "Blank REAPER Project (no template)")
-            self.page.set_dawproject_donor_warning("")
+            self.page.set_audit_warnings(())
 
     def _refresh_logic_readiness(self) -> None:
         """Refresh compact toolbar readiness badge & audit/recovery banner for Logic Pro."""
@@ -1099,18 +1112,16 @@ class SessionAssemblyController(QObject):
         self.page.set_offline_not_ready_notice("")
         if audit.warnings:
             n_warn = len(audit.warnings)
-            word = "warning" if n_warn == 1 else "warnings"
             self.page.daw_check_label.setText(f"\u25b2 Template audit ({n_warn})")
             self.page.daw_check_label.setStyleSheet("color: #e6a23c;")
             self.page.daw_check_label.setToolTip("\n".join(audit.warnings))
-            body = audit.warnings[0] if n_warn == 1 else "\n     \u00b7 ".join(audit.warnings)
-            self.page.set_dawproject_donor_warning(f"Template audit ({n_warn} {word}): {body}")
+            self.page.set_audit_warnings(audit.warnings, is_blank_project=audit.is_blank_project)
         else:
             lbl = "\u25cf Blank project ready" if audit.is_blank_project else "\u25cf Template ready"
             self.page.daw_check_label.setText(lbl)
             self.page.daw_check_label.setStyleSheet(f"color: {COLORS['clean']};")
             self.page.daw_check_label.setToolTip(audit.template_path or "Blank Logic Pro Project (bundled seed)")
-            self.page.set_dawproject_donor_warning("")
+            self.page.set_audit_warnings(())
 
     def _refresh_studiopro_readiness(self) -> None:
         """Refresh compact toolbar readiness badge & audit/recovery banner for Fender Studio Pro."""
@@ -1148,18 +1159,16 @@ class SessionAssemblyController(QObject):
         self.page.set_offline_not_ready_notice("")
         if audit.warnings:
             n_warn = len(audit.warnings)
-            word = "warning" if n_warn == 1 else "warnings"
             self.page.daw_check_label.setText(f"\u25b2 Template audit ({n_warn})")
             self.page.daw_check_label.setStyleSheet("color: #e6a23c;")
             self.page.daw_check_label.setToolTip("\n".join(audit.warnings))
-            body = audit.warnings[0] if n_warn == 1 else "\n     \u00b7 ".join(audit.warnings)
-            self.page.set_dawproject_donor_warning(f"Template audit ({n_warn} {word}): {body}")
+            self.page.set_audit_warnings(audit.warnings, is_blank_project=audit.is_blank_project)
         else:
             lbl = "\u25cf Blank project ready" if audit.is_blank_project else "\u25cf Template ready"
             self.page.daw_check_label.setText(lbl)
             self.page.daw_check_label.setStyleSheet(f"color: {COLORS['clean']};")
             self.page.daw_check_label.setToolTip(audit.template_path or "Blank Fender Studio Pro Project (zero-donor)")
-            self.page.set_dawproject_donor_warning("")
+            self.page.set_audit_warnings(())
 
     def _refresh_cubase_readiness(self) -> None:
         """Refresh compact toolbar readiness badge & audit/recovery banner for Cubase / Nuendo."""
@@ -1197,18 +1206,16 @@ class SessionAssemblyController(QObject):
         self.page.set_offline_not_ready_notice("")
         if audit.warnings:
             n_warn = len(audit.warnings)
-            word = "warning" if n_warn == 1 else "warnings"
             self.page.daw_check_label.setText(f"\u25b2 Template audit ({n_warn})")
             self.page.daw_check_label.setStyleSheet("color: #e6a23c;")
             self.page.daw_check_label.setToolTip("\n".join(audit.warnings))
-            body = audit.warnings[0] if n_warn == 1 else "\n     \u00b7 ".join(audit.warnings)
-            self.page.set_dawproject_donor_warning(f"Template audit ({n_warn} {word}): {body}")
+            self.page.set_audit_warnings(audit.warnings, is_blank_project=audit.is_blank_project)
         else:
             lbl = "\u25cf Blank project ready" if audit.is_blank_project else "\u25cf Template ready"
             self.page.daw_check_label.setText(lbl)
             self.page.daw_check_label.setStyleSheet(f"color: {COLORS['clean']};")
             self.page.daw_check_label.setToolTip(audit.template_path or "Blank Cubase / Nuendo Project (zero-donor)")
-            self.page.set_dawproject_donor_warning("")
+            self.page.set_audit_warnings(())
 
     # ── DAW processor configuration & template bindings ──────────────────
 

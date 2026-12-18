@@ -275,8 +275,8 @@ def test_protools_blank_phase3_lifecycle_refreshes_folders_strip_overrides_and_s
         assert win.daw_controller.page.reset_manifest_action.isEnabled()
         assert win.daw_controller.page.right_stack.currentIndex() == 1
         assert win.daw_controller.page.daw_check_label.text() == "\u25cf Blank project ready"
-        assert "Pro Tools (Offline Blank)" in win.daw_controller.page.ptx_summary_label.text()
-        assert "+12.0 dB" in win.daw_controller.page.ptx_summary_label.text()
+        assert "Blank \u00b7 Clip + Fader \u00b7 Bus +12.0 dB" in win.daw_controller.page.ptx_summary_label.text()
+        assert "Pro Tools (Offline Blank)" in win.daw_controller.page.ptx_summary_label.toolTip()
         assert [f["name"] for f in sess.daw_state[proc.id]["folders"]] == ["Kick", "Bass", "Ungrouped"]
 
         # Adding a Phase 2 group refreshes folders on re-entry while preserving strip_overrides

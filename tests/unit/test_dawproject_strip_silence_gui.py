@@ -276,7 +276,8 @@ def test_dawproject_phase3_strip_silence_column_auto_expand_and_save_session_def
         assert not ctrl.page.setup_table.isColumnHidden(7)
         assert ctrl.page.wf_panel.is_expanded()
         _spin_until(qapp, lambda: "Auto (On) · 2" in (ctrl.page.setup_table.item(0, 7).text() if ctrl.page.setup_table.item(0, 7) else ""))
-        assert "Strip Silence: 1/2 tracks (2 subclips)" in ctrl.page.ptx_summary_label.text()
+        assert "Strip 1/2" in ctrl.page.ptx_summary_label.text()
+        assert "1/2 tracks (2 subclips)" in ctrl.page.ptx_summary_label.toolTip()
 
         ctrl.page.strip_bar.threshold_ctrl.set_value(-48.0)
         ctrl.strip_ctrl._on_save_session_default()
@@ -343,7 +344,8 @@ def test_dawproject_phase3_template_readiness_ready_audit_warnings_and_not_ready
     try:
         assert ctrl_w.page.daw_check_label.text() == "\u25b2 Template audit (1)"
         assert ctrl_w.page.no_donor_banner.isVisibleTo(ctrl_w.page)
-        assert "44100 Hz" in ctrl_w.page.no_donor_label.text()
+        assert "44.1" in ctrl_w.page.no_donor_label.text()
+        assert "44100 Hz" in ctrl_w.page.no_donor_banner.details_label.text()
         assert "Protility" not in ctrl_w.page.no_donor_label.text()
     finally:
         ctrl_w.dispose()
@@ -356,7 +358,8 @@ def test_dawproject_phase3_template_readiness_ready_audit_warnings_and_not_ready
         assert ctrl_cg.page.daw_check_label.text() == "\u25b2 Template audit (2)"
         assert not ctrl_cg.page.offline_not_ready_banner.isVisibleTo(ctrl_cg.page)
         assert ctrl_cg.page.no_donor_banner.isVisibleTo(ctrl_cg.page)
-        assert "44100 Hz" in ctrl_cg.page.no_donor_label.text() and "Cubase" in ctrl_cg.page.no_donor_label.text()
+        assert "44.1" in ctrl_cg.page.no_donor_label.text() and "Cubase" in ctrl_cg.page.no_donor_label.text()
+        assert "44100 Hz" in ctrl_cg.page.no_donor_banner.details_label.text()
         assert ctrl_cg.page.transfer_action.isEnabled()
     finally:
         ctrl_cg.dispose()

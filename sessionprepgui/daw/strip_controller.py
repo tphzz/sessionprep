@@ -868,14 +868,14 @@ class StripSilencePreviewController(QObject):
                 self._recompute_active_overlay()
         self.strip_summary_changed.emit()
 
-    def format_summary_fragment(self) -> str:
-        """Return compact summary snippet appended to Phase 3 DAW summary bar (O(N) cached)."""
+    def _strip_summary_counts(self) -> tuple[bool, str, int, int, int, bool]:
+        """Return ``(supported, scope, active_n, total_n, total_clips, pending)`` (O(N) cached)."""
         if not self.is_strip_silence_supported():
-            return ""
+            return False, STRIP_SCOPE_OFF, 0, 0, 0, False
         scope = self._strip_scope()
         session = self._state.session
         if session is None or not session.transfer_manifest:
-            return "Strip Silence: Off" if scope == STRIP_SCOPE_OFF else "Strip Silence: On"
+            return True, scope, 0, 0, 0, False
         active_n = 0
         total_clips = 0
         pending = False
@@ -893,13 +893,34 @@ class StripSilencePreviewController(QObject):
                     pending = True
                 else:
                     total_clips += clip_count
+        return True, scope, active_n, len(session.transfer_manifest), total_clips, pending
+
+    def format_summary_fragment(self) -> str:
+        """Return full Strip Silence summary fragment for hover tooltips (O(N) cached)."""
+        supported, scope, active_n, total_n, total_clips, pending = self._strip_summary_counts()
+        if not supported:
+            return ""
+        if total_n == 0:
+            return "Strip Silence: Off" if scope == STRIP_SCOPE_OFF else "Strip Silence: On"
         if scope == STRIP_SCOPE_OFF and active_n == 0:
             return "Strip Silence: Off"
-        total_n = len(session.transfer_manifest)
         if pending and total_clips == 0:
             return f"Strip Silence: {active_n}/{total_n} tracks (scanning\u2026)"
         clip_word = "subclip" if total_clips == 1 else "subclips"
         return f"Strip Silence: {active_n}/{total_n} tracks ({total_clips} {clip_word})"
+
+    def format_compact_summary_fragment(self) -> str:
+        """Return concise single-line Strip Silence token (e.g. ``Strip 7/12`` or ``Strip Off``)."""
+        supported, scope, active_n, total_n, total_clips, pending = self._strip_summary_counts()
+        if not supported:
+            return ""
+        if total_n == 0:
+            return "Strip Off" if scope == STRIP_SCOPE_OFF else "Strip On"
+        if scope == STRIP_SCOPE_OFF and active_n == 0:
+            return "Strip Off"
+        if pending and total_clips == 0:
+            return f"Strip {active_n}/{total_n}\u2026"
+        return f"Strip {active_n}/{total_n}"
 
     # ── Selection, expansion & live slider handlers ──────────────────────
 

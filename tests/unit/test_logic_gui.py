@@ -140,8 +140,9 @@ def test_logic_phase3_blank_mode_and_template_readiness(qapp: Any, tmp_path: Pat
 
         # Blank Logic Pro Project disables Fetch and auto-populates virtual group folders
         assert not win.daw_controller.page.fetch_action.isEnabled()
-        assert "Logic Pro (Blank)" in win.daw_controller.page.ptx_summary_label.text()
-        assert "Media: <Project>.logicx/Media/Audio Files/" in win.daw_controller.page.ptx_summary_label.text()
+        assert "Blank \u00b7 Region + Fader \u00b7 Utility Gain" in win.daw_controller.page.ptx_summary_label.text()
+        assert "Logic Pro (Blank)" in win.daw_controller.page.ptx_summary_label.toolTip()
+        assert "&lt;Project&gt;.logicx/Media/Audio Files/" in win.daw_controller.page.ptx_summary_label.toolTip()
         assert win.daw_controller.page.setup_table.horizontalHeaderItem(4).text() == "Region Gain"
 
         # Integer Region Gain formatting in Setup Table

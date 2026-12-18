@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 from PySide6.QtCore import QEvent, QSize, Qt, QTimer
 from PySide6.QtGui import QAction, QKeyEvent
 from PySide6.QtWidgets import (
@@ -12,7 +14,6 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMenu,
-    QPushButton,
     QSizePolicy,
     QStackedWidget,
     QTableWidget,
@@ -25,7 +26,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..change_marker import install_tab_marker, use_marker_tab_bar
-from ..controls import FormActionButton, bind_primary_action, content_splitter
+from ..controls import ElidingBannerLabel, FormActionButton, bind_primary_action, content_splitter
 from ..theme import COLORS, CONTENT_INSET
 from ..tracks.table_widgets import (
     _SETUP_RIGHT_PLACEHOLDER,
@@ -33,6 +34,7 @@ from ..tracks.table_widgets import (
     _SetupDragTable,
 )
 from ..waveform import WaveformPanel
+from .banners import CollapsibleAuditBanner, SpaceSafeLinkButton
 from .gap_mode_selector import StrippedGapsModeSelector
 from .capabilities import capabilities_for_mode
 from .signal_flow_panel import SignalFlowPanel
@@ -409,19 +411,20 @@ class SessionAssemblyPage(QWidget):
         return banner
 
     @staticmethod
-    def _build_amber_notice_banner(object_name: str) -> tuple[QWidget, QLabel]:
+    def _build_amber_notice_banner(object_name: str) -> tuple[QWidget, ElidingBannerLabel]:
         banner = QWidget()
         banner.setObjectName(object_name)
+        banner.setFixedHeight(28)
         banner.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         banner.setStyleSheet(
-            f"QWidget#{object_name} {{ background-color: #2a251b; border: 1px solid #5c4a26; "
+            f"QWidget#{object_name} {{ background-color: rgba(230, 162, 60, 26); "
+            f"border: 1px solid rgba(230, 162, 60, 115); "
             f"border-left: 3px solid {COLORS['attention']}; border-radius: 2px; }}"
         )
         lay = QHBoxLayout(banner)
-        lay.setContentsMargins(8, 4, 8, 4)
+        lay.setContentsMargins(8, 0, 8, 0)
         lay.setSpacing(6)
-        label = QLabel("")
-        label.setWordWrap(True)
+        label = ElidingBannerLabel("", banner)
         label.setStyleSheet(f"border: none; background: transparent; color: {COLORS['attention']};")
         lay.addWidget(label, 1)
         banner.hide()
@@ -435,34 +438,25 @@ class SessionAssemblyPage(QWidget):
 
         self.ptx_summary_bar = QWidget()
         self.ptx_summary_bar.setObjectName("ptxSummaryBar")
+        self.ptx_summary_bar.setFixedHeight(28)
         self.ptx_summary_bar.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.ptx_summary_bar.setStyleSheet(
             f"QWidget#ptxSummaryBar {{ background-color: {COLORS['surface']}; "
             f"border: 1px solid {COLORS['accent']}; border-radius: 2px; }}"
         )
         s_lay = QHBoxLayout(self.ptx_summary_bar)
-        s_lay.setContentsMargins(8, 4, 8, 4)
+        s_lay.setContentsMargins(8, 0, 8, 0)
         s_lay.setSpacing(8)
-        self.ptx_summary_label = QLabel("")
+        self.ptx_summary_label = ElidingBannerLabel("", self.ptx_summary_bar)
         self.ptx_summary_label.setStyleSheet(f"border: none; background: transparent; color: {COLORS['metadata']};")
-        self.ptx_summary_label.setWordWrap(True)
         s_lay.addWidget(self.ptx_summary_label, 1)
-        self.edit_config_btn = QPushButton("Edit in Session Config")
-        self.edit_config_btn.setFlat(True)
-        self.edit_config_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.edit_config_btn.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self.edit_config_btn.setStyleSheet(
-            f"QPushButton {{ border: 2px solid transparent; background: transparent; "
-            f"color: {COLORS['information']}; font-weight: bold; padding: 0px 2px; border-radius: 2px; }}"
-            f"QPushButton:hover {{ text-decoration: underline; }}"
-            f'QPushButton[keyboardFocus="true"]:focus {{ border: 2px solid {COLORS["information"]}; }}'
-            f"QPushButton:disabled {{ color: {COLORS['dim']}; }}"
-        )
-        s_lay.addWidget(self.edit_config_btn)
+        self.edit_config_btn = SpaceSafeLinkButton("Edit in Session Config", parent=self.ptx_summary_bar)
+        s_lay.addWidget(self.edit_config_btn, 0)
         self.ptx_summary_bar.hide()
         self._routing_tab_layout.addWidget(self.ptx_summary_bar)
 
-        self.no_donor_banner, self.no_donor_label = self._build_amber_notice_banner("dawNoDonorBanner")
+        self.no_donor_banner = CollapsibleAuditBanner("dawNoDonorBanner", tab)
+        self.no_donor_label = self.no_donor_banner.summary_label
         self._routing_tab_layout.addWidget(self.no_donor_banner)
 
         self.gain_staging_warning_banner, self.gain_staging_warning_label = self._build_amber_notice_banner(
@@ -488,6 +482,7 @@ class SessionAssemblyPage(QWidget):
         self.right_tabs.setTabEnabled(1, caps.supports_signal_flow)
         self.right_tabs.tabBar().setVisible(enriched)
         self.ptx_summary_bar.setVisible(enriched)
+        self.no_donor_banner.collapse()
         if mode not in ("dawproject", "reaper", "logic", "studiopro", "cubase"):
             self.no_donor_banner.hide()
         if mode != "protools":
@@ -547,22 +542,33 @@ class SessionAssemblyPage(QWidget):
         """Backward-compatible wrapper for toggling Pro Tools enriched mode."""
         self.set_daw_mode("protools" if enabled else "basic")
 
-    def set_dawproject_donor_warning(self, message: str) -> None:
-        """Show or hide the amber DAWproject no-VST3-donor inline notice."""
-        if message:
-            self.no_donor_label.setText(f"\u26a0  {message}")
-            self.no_donor_banner.show()
-        else:
-            self.no_donor_label.setText("")
-            self.no_donor_banner.hide()
+    def set_summary_text(self, text: str, tooltip: str | None = None) -> None:
+        """Update the single-line Phase 3 configuration strip and its structured hover tooltip."""
+        self.ptx_summary_label.setText(text)
+        tip = tooltip if tooltip is not None else text
+        self.ptx_summary_label.setToolTip(tip)
+        self.ptx_summary_bar.setToolTip(tip)
 
-    def set_gain_staging_warning(self, message: str) -> None:
-        """Show or hide the amber right-pane gain-staging notice (e.g. fader_only + unprocessed + Unity)."""
+    def set_audit_warnings(self, warnings: Sequence[str], *, is_blank_project: bool = False) -> None:
+        """Show or hide the collapsible amber template/blank audit banner."""
+        self.no_donor_banner.set_audit_warnings(warnings, is_blank_project=is_blank_project)
+
+    def set_dawproject_donor_warning(self, message: str, *, is_blank_project: bool = False) -> None:
+        """Show or hide the amber DAWproject donor / audit inline notice."""
+        self.no_donor_banner.set_plain_warning(message, is_blank_project=is_blank_project)
+
+    def set_gain_staging_warning(self, message: str, *, tooltip: str | None = None) -> None:
+        """Show or hide the single-line amber gain-staging notice (e.g. fader_only + Unity)."""
         if message:
             self.gain_staging_warning_label.setText(f"\u26a0  {message}")
+            tip = tooltip if tooltip is not None else message
+            self.gain_staging_warning_label.setToolTip(tip)
+            self.gain_staging_warning_banner.setToolTip(tip)
             self.gain_staging_warning_banner.show()
         else:
             self.gain_staging_warning_label.setText("")
+            self.gain_staging_warning_label.setToolTip("")
+            self.gain_staging_warning_banner.setToolTip("")
             self.gain_staging_warning_banner.hide()
 
     def show_rollback_notice(self, detail: str) -> None:
