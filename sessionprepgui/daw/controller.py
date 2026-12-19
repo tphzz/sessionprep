@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import dataclass, replace
 import logging
 import os
 from pathlib import Path
@@ -62,6 +62,7 @@ from sessionpreplib.signal_flow import (
     TRACK_GAIN_METHOD_CLIP,
     TRACK_GAIN_METHOD_TRIM,
     normalize_track_gain_method,
+    planned_normalization_gains,
     resolve_effective_gain_mode,
 )
 
@@ -83,8 +84,26 @@ from .capabilities import coerce_gui_daw_config
 from .page import SessionAssemblyPage
 from .signal_flow_controller import SignalFlowController
 from .strip_controller import StripSilencePreviewController
+from .template_audit_controller import TemplateAuditController, set_stylesheet_if_changed
 
 log = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class _FolderTreeRenderContext:
+    """Pre-resolved options and lookup maps hoisted once per Phase 3 folder-tree render."""
+
+    mode: str
+    opts: dict[str, Any]
+    topo: Any
+    children_map: dict[str | None, list[dict[str, Any]]]
+    folder_tracks: dict[str, list[str]]
+    track_map: dict[str, Any]
+    entry_map: dict[str, TransferEntry]
+    gcm: dict[str, str]
+    routing_icon: QIcon
+    basic_icon: QIcon
+    column_count: int
 
 
 class SessionAssemblyController(QObject):
@@ -122,10 +141,19 @@ class SessionAssemblyController(QObject):
         self.transfer_worker: SessionAssemblyWorker | None = None
         self.setup_table_populating: bool = False
         self._offline_ptx_ready: bool | None = None
-        self._dawproject_ready: bool | None = None
-        self._last_dawproject_audit_warnings: tuple[str, ...] = ()
+        self._last_folder_tree_sig: tuple[Any, ...] | None = None
+        self._last_folder_tree_session: SessionContext | None = None
+        self._last_folder_tree_topo: Any = None
 
         self.page = SessionAssemblyPage()
+        self.audit_ctrl = TemplateAuditController(
+            self._state,
+            self._shell,
+            self.page,
+            on_sync_dawproject_summary=self._sync_dawproject_summary,
+            parent=self,
+        )
+        self.audit_ctrl.readiness_changed.connect(self.update_lifecycle_buttons)
         self.signal_flow_ctrl = SignalFlowController(
             self._state,
             self.page.signal_flow_panel,
@@ -182,8 +210,31 @@ class SessionAssemblyController(QObject):
     def set_setup_table_populating(self, value: bool) -> None:
         self.setup_table_populating = value
 
+    @property
+    def _dawproject_ready(self) -> bool | None:
+        return self.audit_ctrl.ready
+
+    @_dawproject_ready.setter
+    def _dawproject_ready(self, value: bool | None) -> None:
+        self.audit_ctrl.ready = value
+
+    @property
+    def _last_dawproject_audit_warnings(self) -> tuple[str, ...]:
+        return self.audit_ctrl.last_warnings
+
+    @_last_dawproject_audit_warnings.setter
+    def _last_dawproject_audit_warnings(self, value: tuple[str, ...]) -> None:
+        self.audit_ctrl.last_warnings = value
+
+    def prewarm_active_template(self) -> None:
+        """Silently warm the active DAW template audit cache in the background."""
+        self.audit_ctrl.prewarm_active_template(self.signal_flow_ctrl.active_daw_mode())
+
     def clear_workspace(self) -> None:
         set_action_busy(self.page.transfer_action, False)
+        self._last_folder_tree_sig = None
+        self._last_folder_tree_session = None
+        self._last_folder_tree_topo = None
         self.page.setup_table.setRowCount(0)
         self.page.folder_tree.clear()
         self.page.clear_rollback_notice()
@@ -196,14 +247,12 @@ class SessionAssemblyController(QObject):
         self.page.right_stack.setCurrentIndex(_SETUP_RIGHT_PLACEHOLDER)
         self.page.project_name_edit.clear()
         self._refresh_offline_ptx_readiness()
-        self._refresh_dawproject_readiness()
-        self._refresh_reaper_readiness()
-        self._refresh_logic_readiness()
-        self._refresh_studiopro_readiness()
-        self._refresh_cubase_readiness()
+        self.audit_ctrl.reset()
         self.page.set_dawproject_donor_warning("")
 
     def has_running_workers(self) -> bool:
+        if self.audit_ctrl.has_running_workers():
+            return True
         for kind in (DawCheckWorker, DawFetchWorker, SessionAssemblyWorker):
             if any(isValid(w) and w.isRunning() for w in self.findChildren(kind)):
                 return True
@@ -211,6 +260,7 @@ class SessionAssemblyController(QObject):
 
     def dispose(self) -> None:
         self.pending_after_check = None
+        self.audit_ctrl.dispose()
         self.signal_flow_ctrl.dispose()
         self.strip_ctrl.dispose()
         for attr in ("check_worker", "fetch_worker", "transfer_worker"):
@@ -825,6 +875,10 @@ class SessionAssemblyController(QObject):
             elif self._state.session.transfer_manifest:
                 if getattr(self._state.active_daw_processor, "is_blank_project", False):
                     self.signal_flow_ctrl.sync_from_session()
+                if self.audit_ctrl.is_prewarming or self.audit_ctrl.ready is None:
+                    mode = self.signal_flow_ctrl.active_daw_mode()
+                    if mode in ("dawproject", "reaper", "logic", "studiopro", "cubase"):
+                        self.audit_ctrl.refresh(mode)
                 self.populate_folder_tree()
                 self._refresh_active_daw_summary_text()
             self.update_lifecycle_buttons()
@@ -832,15 +886,14 @@ class SessionAssemblyController(QObject):
 
     def _sync_offline_template_mode(
         self,
-        refresh_readiness: Callable[[], None],
+        mode: str,
         sync_summary: Callable[[], None],
     ) -> None:
         if self._state.session is not None or self._shell.current_phase() == _PHASE_SETUP:
-            refresh_readiness()
+            self.audit_ctrl.refresh(mode, silent_prewarm=(self._shell.current_phase() != _PHASE_SETUP))
             self.update_lifecycle_buttons()
         else:
-            self._dawproject_ready = None
-            self._last_dawproject_audit_warnings = ()
+            self.audit_ctrl.reset()
         sync_summary()
 
     def sync_protools_ui_mode(self) -> None:
@@ -855,8 +908,7 @@ class SessionAssemblyController(QObject):
         self.page.set_daw_mode(mode, is_blank_project=is_blank)
         self.page.edit_config_btn.setEnabled(self._state.session is not None)
         if mode not in ("dawproject", "reaper", "logic", "studiopro", "cubase"):
-            self._dawproject_ready = None
-            self._last_dawproject_audit_warnings = ()
+            self.audit_ctrl.reset()
         if mode == "basic":
             self._last_leaf_shift_db = 0.0
             self.page.set_leaf_balance_summary("")
@@ -867,15 +919,15 @@ class SessionAssemblyController(QObject):
             if is_blank and (self._state.session.daw_state.get(getattr(self._state.active_daw_processor, "id", "")) or {}).get("folders"):
                 self.page.right_stack.setCurrentIndex(_SETUP_RIGHT_TREE)
         self.signal_flow_ctrl.sync_from_session()
-        dispatch: dict[str, tuple[Callable[[], None], Callable[[], None]]] = {
-            "dawproject": (self._refresh_dawproject_readiness, self._sync_dawproject_summary),
-            "reaper": (self._refresh_reaper_readiness, self._sync_reaper_summary),
-            "logic": (self._refresh_logic_readiness, self._sync_logic_summary),
-            "studiopro": (self._refresh_studiopro_readiness, self._sync_studiopro_summary),
-            "cubase": (self._refresh_cubase_readiness, self._sync_cubase_summary),
+        summary_dispatch: dict[str, Callable[[], None]] = {
+            "dawproject": self._sync_dawproject_summary,
+            "reaper": self._sync_reaper_summary,
+            "logic": self._sync_logic_summary,
+            "studiopro": self._sync_studiopro_summary,
+            "cubase": self._sync_cubase_summary,
         }
-        if mode in dispatch:
-            self._sync_offline_template_mode(*dispatch[mode])
+        if mode in summary_dispatch:
+            self._sync_offline_template_mode(mode, summary_dispatch[mode])
             return
         self._refresh_protools_summary_text()
         self.update_lifecycle_buttons()
@@ -939,271 +991,43 @@ class SessionAssemblyController(QObject):
         is_blank = bool(getattr(proc, "is_blank_project", False))
         if ok:
             self.page.daw_check_label.setText("\u25cf Blank project ready" if is_blank else "\u25cf Offline .ptx ready")
-            self.page.daw_check_label.setStyleSheet(f"color: {COLORS['clean']};")
+            set_stylesheet_if_changed(self.page.daw_check_label, f"color: {COLORS['clean']};")
             ptxt = proc.resolve_template_ptxt_path() if hasattr(proc, "resolve_template_ptxt_path") else None
             self.page.daw_check_label.setToolTip(str(ptxt) if ptxt else message)
             self.page.set_offline_not_ready_notice("")
         else:
             self.page.daw_check_label.setText("\u25b2 Offline .ptx not ready")
-            self.page.daw_check_label.setStyleSheet("color: #e6a23c;")
+            set_stylesheet_if_changed(self.page.daw_check_label, "color: #e6a23c;")
             self.page.daw_check_label.setToolTip(message)
             self.page.set_offline_not_ready_notice(f"Offline .ptx not ready \u2014 {message}")
 
     def _refresh_dawproject_readiness(self) -> None:
-        """Refresh compact toolbar readiness badge & audit/recovery banner for DAWproject / REAPER."""
-        proc = self._state.active_daw_processor
-        if _is_reaper_processor(proc):
-            self._refresh_reaper_readiness()
-            return
-        if _is_logic_processor(proc):
-            self._refresh_logic_readiness()
-            return
-        if _is_studiopro_processor(proc):
-            self._refresh_studiopro_readiness()
-            return
-        if _is_cubase_processor(proc):
-            self._refresh_cubase_readiness()
-            return
-        if not _is_dawproject_processor(proc) or not hasattr(proc, "audit_template"):
-            self._dawproject_ready = None
-            self._last_dawproject_audit_warnings = ()
-            return
-        try:
-            audit = proc.audit_template(self._state.session, config=self._state.flat_config())
-        except Exception as exc:
-            self._dawproject_ready = False
-            self._last_dawproject_audit_warnings = ()
-            msg = str(exc) or "Invalid DAWproject template."
-            self.page.daw_check_label.setText("\u25b2 Template not ready")
-            self.page.daw_check_label.setStyleSheet("color: #e6a23c;")
-            self.page.daw_check_label.setToolTip(msg)
-            self.page.set_offline_not_ready_notice(
-                f"DAWproject template not ready \u2014 {msg}",
-                button_text="Open DAWproject Settings\u2026",
-            )
-            self.page.set_dawproject_donor_warning("")
-            return
-        if not audit.is_valid:
-            self._dawproject_ready = False
-            self._last_dawproject_audit_warnings = ()
-            err = audit.errors[0] if audit.errors else "Invalid DAWproject template."
-            self.page.daw_check_label.setText("\u25b2 Template not ready")
-            self.page.daw_check_label.setStyleSheet("color: #e6a23c;")
-            self.page.daw_check_label.setToolTip(err)
-            self.page.set_offline_not_ready_notice(
-                f"DAWproject template not ready \u2014 {err}",
-                button_text="Open DAWproject Settings\u2026",
-            )
-            self.page.set_dawproject_donor_warning("")
-            return
-        self._dawproject_ready = True
-        self._last_dawproject_audit_warnings = audit.warnings
-        self.page.set_offline_not_ready_notice("")
-        if audit.warnings:
-            n_warn = len(audit.warnings)
-            if audit.is_blank_project:
-                self.page.daw_check_label.setText("\u25cf Blank project ready")
-                self.page.daw_check_label.setStyleSheet(f"color: {COLORS['clean']};")
-            else:
-                self.page.daw_check_label.setText(f"\u25b2 Template audit ({n_warn})")
-                self.page.daw_check_label.setStyleSheet("color: #e6a23c;")
-            self.page.set_audit_warnings(audit.warnings, is_blank_project=audit.is_blank_project)
-            self.page.daw_check_label.setToolTip("\n".join(audit.warnings))
+        """Refresh compact toolbar readiness badge & audit/recovery banner for offline-audited DAWs."""
+        mode = self.signal_flow_ctrl.active_daw_mode()
+        if mode in ("dawproject", "reaper", "logic", "studiopro", "cubase"):
+            self.audit_ctrl.refresh(mode)
         else:
-            lbl = "\u25cf Blank project ready" if audit.is_blank_project else "\u25cf Template ready"
-            self.page.daw_check_label.setText(lbl)
-            self.page.daw_check_label.setStyleSheet(f"color: {COLORS['clean']};")
-            self.page.daw_check_label.setToolTip(audit.template_path or "Blank DAWproject")
-            self.page.set_audit_warnings(())
-            self._sync_dawproject_summary()
+            self.audit_ctrl.reset()
 
     def _refresh_reaper_readiness(self) -> None:
         """Refresh compact toolbar readiness badge & audit/recovery banner for REAPER."""
-        proc = self._state.active_daw_processor
-        if not _is_reaper_processor(proc) or not hasattr(proc, "audit_template"):
-            return
-        try:
-            audit = proc.audit_template(self._state.session, config=self._state.flat_config())
-        except Exception as exc:
-            self._dawproject_ready = False
-            self._last_dawproject_audit_warnings = ()
-            msg = str(exc) or "Invalid REAPER template."
-            self.page.daw_check_label.setText("\u25b2 Template not ready")
-            self.page.daw_check_label.setStyleSheet("color: #e6a23c;")
-            self.page.daw_check_label.setToolTip(msg)
-            self.page.set_offline_not_ready_notice(
-                f"REAPER template not ready \u2014 {msg}", button_text="Open REAPER Settings\u2026",
-            )
-            self.page.set_dawproject_donor_warning("")
-            return
-        if not audit.is_valid:
-            self._dawproject_ready = False
-            self._last_dawproject_audit_warnings = ()
-            err = audit.errors[0] if audit.errors else "Invalid REAPER template."
-            self.page.daw_check_label.setText("\u25b2 Template not ready")
-            self.page.daw_check_label.setStyleSheet("color: #e6a23c;")
-            self.page.daw_check_label.setToolTip(err)
-            self.page.set_offline_not_ready_notice(
-                f"REAPER template not ready \u2014 {err}", button_text="Open REAPER Settings\u2026",
-            )
-            self.page.set_dawproject_donor_warning("")
-            return
-        self._dawproject_ready = True
-        self._last_dawproject_audit_warnings = audit.warnings
-        self.page.set_offline_not_ready_notice("")
-        if audit.warnings:
-            n_warn = len(audit.warnings)
-            self.page.daw_check_label.setText(f"\u25b2 Template audit ({n_warn})")
-            self.page.daw_check_label.setStyleSheet("color: #e6a23c;")
-            self.page.daw_check_label.setToolTip("\n".join(audit.warnings))
-            self.page.set_audit_warnings(audit.warnings, is_blank_project=audit.is_blank_project)
-        else:
-            lbl = "\u25cf Blank project ready" if audit.is_blank_project else "\u25cf Template ready"
-            self.page.daw_check_label.setText(lbl)
-            self.page.daw_check_label.setStyleSheet(f"color: {COLORS['clean']};")
-            self.page.daw_check_label.setToolTip(audit.template_path or "Blank REAPER Project (no template)")
-            self.page.set_audit_warnings(())
+        if _is_reaper_processor(self._state.active_daw_processor):
+            self.audit_ctrl.refresh("reaper")
 
     def _refresh_logic_readiness(self) -> None:
         """Refresh compact toolbar readiness badge & audit/recovery banner for Logic Pro."""
-        proc = self._state.active_daw_processor
-        if not _is_logic_processor(proc) or not hasattr(proc, "audit_template"):
-            return
-        try:
-            audit = proc.audit_template(self._state.session, config=self._state.flat_config())
-        except Exception as exc:
-            self._dawproject_ready = False
-            self._last_dawproject_audit_warnings = ()
-            msg = str(exc) or "Invalid Logic Pro template."
-            self.page.daw_check_label.setText("\u25b2 Template not ready")
-            self.page.daw_check_label.setStyleSheet("color: #e6a23c;")
-            self.page.daw_check_label.setToolTip(msg)
-            self.page.set_offline_not_ready_notice(
-                f"Logic Pro template not ready \u2014 {msg}", button_text="Open Logic Pro Settings\u2026",
-            )
-            self.page.set_dawproject_donor_warning("")
-            return
-        if not audit.is_valid:
-            self._dawproject_ready = False
-            self._last_dawproject_audit_warnings = ()
-            err = audit.errors[0] if audit.errors else "Invalid Logic Pro template."
-            self.page.daw_check_label.setText("\u25b2 Template not ready")
-            self.page.daw_check_label.setStyleSheet("color: #e6a23c;")
-            self.page.daw_check_label.setToolTip(err)
-            self.page.set_offline_not_ready_notice(
-                f"Logic Pro template not ready \u2014 {err}", button_text="Open Logic Pro Settings\u2026",
-            )
-            self.page.set_dawproject_donor_warning("")
-            return
-        self._dawproject_ready = True
-        self._last_dawproject_audit_warnings = audit.warnings
-        self.page.set_offline_not_ready_notice("")
-        if audit.warnings:
-            n_warn = len(audit.warnings)
-            self.page.daw_check_label.setText(f"\u25b2 Template audit ({n_warn})")
-            self.page.daw_check_label.setStyleSheet("color: #e6a23c;")
-            self.page.daw_check_label.setToolTip("\n".join(audit.warnings))
-            self.page.set_audit_warnings(audit.warnings, is_blank_project=audit.is_blank_project)
-        else:
-            lbl = "\u25cf Blank project ready" if audit.is_blank_project else "\u25cf Template ready"
-            self.page.daw_check_label.setText(lbl)
-            self.page.daw_check_label.setStyleSheet(f"color: {COLORS['clean']};")
-            self.page.daw_check_label.setToolTip(audit.template_path or "Blank Logic Pro Project (bundled seed)")
-            self.page.set_audit_warnings(())
+        if _is_logic_processor(self._state.active_daw_processor):
+            self.audit_ctrl.refresh("logic")
 
     def _refresh_studiopro_readiness(self) -> None:
         """Refresh compact toolbar readiness badge & audit/recovery banner for Fender Studio Pro."""
-        proc = self._state.active_daw_processor
-        if not _is_studiopro_processor(proc) or not hasattr(proc, "audit_template"):
-            return
-        try:
-            audit = proc.audit_template(self._state.session, config=self._state.flat_config())
-        except Exception as exc:
-            self._dawproject_ready = False
-            self._last_dawproject_audit_warnings = ()
-            msg = str(exc) or "Invalid Fender Studio Pro template."
-            self.page.daw_check_label.setText("\u25b2 Template not ready")
-            self.page.daw_check_label.setStyleSheet("color: #e6a23c;")
-            self.page.daw_check_label.setToolTip(msg)
-            self.page.set_offline_not_ready_notice(
-                f"Fender Studio Pro template not ready \u2014 {msg}", button_text="Open Studio Pro Settings\u2026",
-            )
-            self.page.set_dawproject_donor_warning("")
-            return
-        if not audit.is_valid:
-            self._dawproject_ready = False
-            self._last_dawproject_audit_warnings = ()
-            err = audit.errors[0] if audit.errors else "Invalid Fender Studio Pro template."
-            self.page.daw_check_label.setText("\u25b2 Template not ready")
-            self.page.daw_check_label.setStyleSheet("color: #e6a23c;")
-            self.page.daw_check_label.setToolTip(err)
-            self.page.set_offline_not_ready_notice(
-                f"Fender Studio Pro template not ready \u2014 {err}", button_text="Open Studio Pro Settings\u2026",
-            )
-            self.page.set_dawproject_donor_warning("")
-            return
-        self._dawproject_ready = True
-        self._last_dawproject_audit_warnings = audit.warnings
-        self.page.set_offline_not_ready_notice("")
-        if audit.warnings:
-            n_warn = len(audit.warnings)
-            self.page.daw_check_label.setText(f"\u25b2 Template audit ({n_warn})")
-            self.page.daw_check_label.setStyleSheet("color: #e6a23c;")
-            self.page.daw_check_label.setToolTip("\n".join(audit.warnings))
-            self.page.set_audit_warnings(audit.warnings, is_blank_project=audit.is_blank_project)
-        else:
-            lbl = "\u25cf Blank project ready" if audit.is_blank_project else "\u25cf Template ready"
-            self.page.daw_check_label.setText(lbl)
-            self.page.daw_check_label.setStyleSheet(f"color: {COLORS['clean']};")
-            self.page.daw_check_label.setToolTip(audit.template_path or "Blank Fender Studio Pro Project (zero-donor)")
-            self.page.set_audit_warnings(())
+        if _is_studiopro_processor(self._state.active_daw_processor):
+            self.audit_ctrl.refresh("studiopro")
 
     def _refresh_cubase_readiness(self) -> None:
         """Refresh compact toolbar readiness badge & audit/recovery banner for Cubase / Nuendo."""
-        proc = self._state.active_daw_processor
-        if not _is_cubase_processor(proc) or not hasattr(proc, "audit_template"):
-            return
-        try:
-            audit = proc.audit_template(self._state.session, config=self._state.flat_config())
-        except Exception as exc:
-            self._dawproject_ready = False
-            self._last_dawproject_audit_warnings = ()
-            msg = str(exc) or "Invalid Cubase / Nuendo template."
-            self.page.daw_check_label.setText("\u25b2 Template not ready")
-            self.page.daw_check_label.setStyleSheet("color: #e6a23c;")
-            self.page.daw_check_label.setToolTip(msg)
-            self.page.set_offline_not_ready_notice(
-                f"Cubase / Nuendo template not ready \u2014 {msg}", button_text="Open Cubase / Nuendo Settings\u2026",
-            )
-            self.page.set_dawproject_donor_warning("")
-            return
-        if not audit.is_valid:
-            self._dawproject_ready = False
-            self._last_dawproject_audit_warnings = ()
-            err = audit.errors[0] if audit.errors else "Invalid Cubase / Nuendo template."
-            self.page.daw_check_label.setText("\u25b2 Template not ready")
-            self.page.daw_check_label.setStyleSheet("color: #e6a23c;")
-            self.page.daw_check_label.setToolTip(err)
-            self.page.set_offline_not_ready_notice(
-                f"Cubase / Nuendo template not ready \u2014 {err}", button_text="Open Cubase / Nuendo Settings\u2026",
-            )
-            self.page.set_dawproject_donor_warning("")
-            return
-        self._dawproject_ready = True
-        self._last_dawproject_audit_warnings = audit.warnings
-        self.page.set_offline_not_ready_notice("")
-        if audit.warnings:
-            n_warn = len(audit.warnings)
-            self.page.daw_check_label.setText(f"\u25b2 Template audit ({n_warn})")
-            self.page.daw_check_label.setStyleSheet("color: #e6a23c;")
-            self.page.daw_check_label.setToolTip("\n".join(audit.warnings))
-            self.page.set_audit_warnings(audit.warnings, is_blank_project=audit.is_blank_project)
-        else:
-            lbl = "\u25cf Blank project ready" if audit.is_blank_project else "\u25cf Template ready"
-            self.page.daw_check_label.setText(lbl)
-            self.page.daw_check_label.setStyleSheet(f"color: {COLORS['clean']};")
-            self.page.daw_check_label.setToolTip(audit.template_path or "Blank Cubase / Nuendo Project (zero-donor)")
-            self.page.set_audit_warnings(())
+        if _is_cubase_processor(self._state.active_daw_processor):
+            self.audit_ctrl.refresh("cubase")
 
     # ── DAW processor configuration & template bindings ──────────────────
 
@@ -1397,7 +1221,7 @@ class SessionAssemblyController(QObject):
         else:
             label = "Connecting\u2026"
         self.page.daw_check_label.setText(label)
-        self.page.daw_check_label.setStyleSheet(f"color: {COLORS['dim']};")
+        set_stylesheet_if_changed(self.page.daw_check_label, f"color: {COLORS['dim']};")
         worker = DawCheckWorker(processor, parent=self)
         self.check_worker = worker
         worker.result.connect(self._on_daw_check_result)
@@ -1434,7 +1258,7 @@ class SessionAssemblyController(QObject):
                 self._refresh_cubase_readiness()
             else:
                 self.page.daw_check_label.setText(message)
-                self.page.daw_check_label.setStyleSheet(f"color: {COLORS['clean']};")
+                set_stylesheet_if_changed(self.page.daw_check_label, f"color: {COLORS['clean']};")
             cb = self.pending_after_check
             self.pending_after_check = None
             if cb:
@@ -1461,7 +1285,7 @@ class SessionAssemblyController(QObject):
                 self._shell.show_status(f"Cubase / Nuendo template not ready: {message}")
             else:
                 self.page.daw_check_label.setText("Connection failed")
-                self.page.daw_check_label.setStyleSheet(f"color: {COLORS['problems']};")
+                set_stylesheet_if_changed(self.page.daw_check_label, f"color: {COLORS['problems']};")
                 QMessageBox.warning(
                     self._shell.dialog_parent(),
                     "Connection Failed",
@@ -1981,71 +1805,178 @@ class SessionAssemblyController(QObject):
 
     # ── Folder tree & assignments ────────────────────────────────────────
 
-    def populate_folder_tree(self) -> None:
+    @staticmethod
+    def _manifest_entry_signature(
+        session: SessionContext,
+        entry: TransferEntry,
+        track_map: dict[str, Any],
+    ) -> tuple[Any, ...]:
+        tc = track_map.get(entry.output_filename)
+        if tc is None:
+            return (entry.entry_id, entry.output_filename, entry.daw_track_name, None)
+        planned = (
+            planned_normalization_gains(session, tc)
+            if hasattr(session, "effective_gain_staging_mode")
+            else (None, None)
+        )
+        return (
+            entry.entry_id,
+            entry.output_filename,
+            entry.daw_track_name,
+            tc.group,
+            planned,
+            tc.processed_filepath,
+            tuple(tc.applied_processors or ()),
+            tc.prepared_fader_db,
+            is_repaired_transfer_track(session, tc),
+        )
+
+    @staticmethod
+    def _folder_tree_signature(
+        session: SessionContext,
+        processor_id: str,
+        ctx: _FolderTreeRenderContext,
+        folders: list[dict[str, Any]],
+        dp_state: dict[str, Any],
+    ) -> tuple[Any, ...]:
+        folders_sig = tuple(
+            (
+                str(f.get("id", "")),
+                str(f.get("name", "")),
+                str(f.get("folder_type", "")),
+                f.get("parent_id"),
+                str(f.get("bus_name", "")),
+                str(f.get("input_bus_name", "")),
+                str(f.get("output_bus_name", "")),
+                bool(f.get("is_blank_auto", False)),
+            )
+            for f in folders
+        )
+        assigns = dp_state.get("assignments") or {}
+        order = dp_state.get("track_order") or {}
+        manifest_sig = tuple(
+            SessionAssemblyController._manifest_entry_signature(session, e, ctx.track_map)
+            for e in session.transfer_manifest
+        )
+        gs_mode = (
+            session.effective_gain_staging_mode()
+            if hasattr(session, "effective_gain_staging_mode")
+            else None
+        )
+        return (
+            processor_id,
+            ctx.mode,
+            ctx.column_count,
+            session.prepare_state,
+            session.config.get("_use_processed"),
+            gs_mode,
+            tuple(sorted(ctx.opts.items())),
+            folders_sig,
+            tuple(sorted((str(k), str(v)) for k, v in assigns.items())),
+            tuple(sorted((str(k), tuple(v)) for k, v in order.items())),
+            manifest_sig,
+            tuple(sorted(ctx.gcm.items())),
+        )
+
+    def populate_folder_tree(self, *, force: bool = False) -> None:
         """Build the folder tree from the active DAW processor's daw_state."""
         tree = self.page.folder_tree
-        tree.clear()
         session, processor = self._state.session, self._state.active_daw_processor
         if not session or not processor:
+            self._last_folder_tree_sig = None
+            self._last_folder_tree_session = None
+            self._last_folder_tree_topo = None
+            tree.clear()
             return
         dp_state = session.daw_state.get(processor.id, {})
         folders = dp_state.get("folders", [])
-        self.page.right_stack.setCurrentIndex(_SETUP_RIGHT_TREE if folders else _SETUP_RIGHT_PLACEHOLDER)
-        children_map = _build_folder_children_map(folders)
-        folder_tracks = _build_folder_tracks_map(
-            dp_state.get("assignments", {}), dp_state.get("track_order", {})
+        column_count = tree.columnCount()
+        mode = self.signal_flow_ctrl.active_daw_mode()
+        opts = self._active_mode_options(mode) if (column_count >= 4 and mode != "basic") else {}
+        ctx = _FolderTreeRenderContext(
+            mode=mode,
+            opts=opts,
+            topo=self.signal_flow_ctrl.current_topology,
+            children_map=_build_folder_children_map(folders),
+            folder_tracks=_build_folder_tracks_map(
+                dp_state.get("assignments", {}), dp_state.get("track_order", {})
+            ),
+            track_map={t.filename: t for t in session.output_tracks},
+            entry_map={e.entry_id: e for e in session.transfer_manifest},
+            gcm=group_color_map(self._state),
+            routing_icon=_folder_icon(COLORS["information"]),
+            basic_icon=_folder_icon(COLORS["dim"]),
+            column_count=column_count,
         )
-        gcm = group_color_map(self._state)
-        track_map = {t.filename: t for t in session.output_tracks}
-        entry_map = {e.entry_id: e for e in session.transfer_manifest}
-        routing_icon = _folder_icon(COLORS["information"])
-        basic_icon = _folder_icon(COLORS["dim"])
+        sig = self._folder_tree_signature(session, processor.id, ctx, folders, dp_state)
+        target_stack = _SETUP_RIGHT_TREE if folders else _SETUP_RIGHT_PLACEHOLDER
+        if (
+            not force
+            and self._last_folder_tree_session is session
+            and self._last_folder_tree_topo is ctx.topo
+            and sig == self._last_folder_tree_sig
+            and self.page.right_stack.currentIndex() == target_stack
+            and (bool(folders) == (tree.topLevelItemCount() > 0))
+        ):
+            return
+        self._last_folder_tree_session = session
+        self._last_folder_tree_topo = ctx.topo
+        self._last_folder_tree_sig = sig
+        self.page.right_stack.setCurrentIndex(target_stack)
 
-        for folder in children_map.get(None, []):
-            self._add_folder_node(
-                tree, folder, children_map, folder_tracks, track_map, entry_map,
-                gcm, routing_icon, basic_icon,
-            )
-        tree.expandAll()
+        tree.setUpdatesEnabled(False)
+        try:
+            tree.clear()
+            for folder in ctx.children_map.get(None, []):
+                self._add_folder_node(tree, folder, ctx)
+            tree.expandAll()
+        finally:
+            tree.setUpdatesEnabled(True)
 
     def _add_folder_node(
         self,
         parent_widget: Any,
         folder: dict[str, Any],
-        children_map: dict[str | None, list[dict[str, Any]]],
-        folder_tracks: dict[str, list[str]],
-        track_map: dict[str, Any],
-        entry_map: dict[str, TransferEntry],
-        gcm: dict[str, str],
-        routing_icon: QIcon,
-        basic_icon: QIcon,
+        ctx: _FolderTreeRenderContext,
     ) -> None:
         item = QTreeWidgetItem(parent_widget)
         item.setText(0, folder["name"])
         item.setData(0, Qt.ItemDataRole.UserRole, folder["id"])
         item.setData(0, Qt.ItemDataRole.UserRole + 1, "folder")
-        item.setIcon(0, routing_icon if folder.get("folder_type") == "routing" else basic_icon)
+        item.setIcon(0, ctx.routing_icon if folder.get("folder_type") == "routing" else ctx.basic_icon)
         item.setFlags(
             (item.flags() | Qt.ItemFlag.ItemIsDropEnabled) & ~Qt.ItemFlag.ItemIsDragEnabled
         )
-        folder_member_fnames = folder_tracks.get(folder["id"], [])
-        has_subtree = _has_subtree_tracks(folder["id"], children_map, folder_tracks)
-        self._decorate_folder_columns(item, folder, len(folder_member_fnames), has_subtree_tracks=has_subtree)
+        folder_member_fnames = ctx.folder_tracks.get(folder["id"], [])
+        has_subtree = _has_subtree_tracks(folder["id"], ctx.children_map, ctx.folder_tracks)
+        self._decorate_folder_columns(
+            item,
+            folder,
+            len(folder_member_fnames),
+            has_subtree_tracks=has_subtree,
+            opts=ctx.opts,
+            mode=ctx.mode,
+            topo=ctx.topo,
+        )
         for fname in folder_member_fnames:
-            self._add_folder_track_node(item, folder, fname, track_map, entry_map, gcm)
-        for child in children_map.get(folder["id"], []):
-            self._add_folder_node(
-                item, child, children_map, folder_tracks, track_map, entry_map,
-                gcm, routing_icon, basic_icon,
-            )
+            self._add_folder_track_node(item, folder, fname, ctx)
+        for child in ctx.children_map.get(folder["id"], []):
+            self._add_folder_node(item, child, ctx)
         item.setExpanded(True)
 
     def _decorate_dawproject_folder_columns(
-        self, item: QTreeWidgetItem, folder: dict[str, Any], member_count: int, *, has_subtree_tracks: bool,
+        self,
+        item: QTreeWidgetItem,
+        folder: dict[str, Any],
+        member_count: int,
+        *,
+        has_subtree_tracks: bool,
+        opts: dict[str, Any] | None = None,
+        topo: Any = None,
     ) -> None:
-        topo = self.signal_flow_ctrl.current_topology
+        topo = self.signal_flow_ctrl.current_topology if topo is None else topo
         meta = topo.lookup(str(folder.get("id", "")), str(folder.get("name", ""))) if topo else None
-        opts = self._dawproject_options()
+        opts = self._dawproject_options() if opts is None else opts
         donor = getattr(topo, "donor_plugin_name", None) if topo is not None else None
         has_cal = bool(getattr(topo, "has_calibrated_donor", False))
         is_routing = folder.get("folder_type") == "routing"
@@ -2095,9 +2026,15 @@ class SessionAssemblyController(QObject):
         item.setForeground(3, QColor(COLORS["metadata"] if has_subtree_tracks else COLORS["dim"]))
 
     def _decorate_reaper_folder_columns(
-        self, item: QTreeWidgetItem, folder: dict[str, Any], member_count: int, *, has_subtree_tracks: bool,
+        self,
+        item: QTreeWidgetItem,
+        folder: dict[str, Any],
+        member_count: int,
+        *,
+        has_subtree_tracks: bool,
+        opts: dict[str, Any] | None = None,
     ) -> None:
-        opts = self._reaper_options()
+        opts = self._reaper_options() if opts is None else opts
         is_blank = opts["is_blank_project"]
         item.setText(1, "ISBUS Folder" if is_blank else "Folder Bus")
         item.setForeground(1, QColor(COLORS["text"] if has_subtree_tracks else COLORS["metadata"]))
@@ -2121,9 +2058,15 @@ class SessionAssemblyController(QObject):
         item.setForeground(3, QColor(COLORS["metadata"]))
 
     def _decorate_logic_folder_columns(
-        self, item: QTreeWidgetItem, folder: dict[str, Any], member_count: int, *, has_subtree_tracks: bool,
+        self,
+        item: QTreeWidgetItem,
+        folder: dict[str, Any],
+        member_count: int,
+        *,
+        has_subtree_tracks: bool,
+        opts: dict[str, Any] | None = None,
     ) -> None:
-        opts = self._logic_options()
+        opts = self._logic_options() if opts is None else opts
         is_blank = opts["is_blank_project"]
         ftype = str(folder.get("folder_type", "RoutingFolder"))
         kind_lbl = "Summing Stack" if ftype == "RoutingFolder" else ("Aux Bus" if ftype == "Aux" else "Folder Stack")
@@ -2153,9 +2096,15 @@ class SessionAssemblyController(QObject):
         item.setForeground(3, QColor(COLORS["metadata"]))
 
     def _decorate_studiopro_folder_columns(
-        self, item: QTreeWidgetItem, folder: dict[str, Any], member_count: int, *, has_subtree_tracks: bool,
+        self,
+        item: QTreeWidgetItem,
+        folder: dict[str, Any],
+        member_count: int,
+        *,
+        has_subtree_tracks: bool,
+        opts: dict[str, Any] | None = None,
     ) -> None:
-        opts = self._studiopro_options()
+        opts = self._studiopro_options() if opts is None else opts
         is_blank = opts["is_blank_project"]
         ftype = str(folder.get("folder_type", "routing"))
         kind_lbl = "Bus Folder" if ftype == "routing" else ("Group Bus" if ftype == "aux" else "Folder")
@@ -2191,10 +2140,16 @@ class SessionAssemblyController(QObject):
         item.setForeground(3, QColor(COLORS["metadata"]))
 
     def _decorate_cubase_folder_columns(
-        self, item: QTreeWidgetItem, folder: dict[str, Any], member_count: int, *, has_subtree_tracks: bool,
+        self,
+        item: QTreeWidgetItem,
+        folder: dict[str, Any],
+        member_count: int,
+        *,
+        has_subtree_tracks: bool,
+        opts: dict[str, Any] | None = None,
     ) -> None:
         del member_count
-        opts = self._cubase_options()
+        opts = self._cubase_options() if opts is None else opts
         is_blank = opts["is_blank_project"]
         ftype = str(folder.get("folder_type", "routing"))
         bus_name = str(folder.get("bus_name") or "").strip()
@@ -2261,30 +2216,48 @@ class SessionAssemblyController(QObject):
         item.setForeground(3, QColor(COLORS["metadata"]))
 
     def _decorate_folder_columns(
-        self, item: QTreeWidgetItem, folder: dict[str, Any], member_count: int, *, has_subtree_tracks: bool | None = None,
+        self,
+        item: QTreeWidgetItem,
+        folder: dict[str, Any],
+        member_count: int,
+        *,
+        has_subtree_tracks: bool | None = None,
+        opts: dict[str, Any] | None = None,
+        mode: str | None = None,
+        topo: Any = None,
     ) -> None:
         if self.page.folder_tree.columnCount() < 4:
             return
         populated = (member_count > 0) if has_subtree_tracks is None else has_subtree_tracks
-        mode = self.signal_flow_ctrl.active_daw_mode()
+        mode = self.signal_flow_ctrl.active_daw_mode() if mode is None else mode
         if mode == "dawproject":
-            self._decorate_dawproject_folder_columns(item, folder, member_count, has_subtree_tracks=populated)
+            self._decorate_dawproject_folder_columns(
+                item, folder, member_count, has_subtree_tracks=populated, opts=opts, topo=topo
+            )
             return
         if mode == "reaper":
-            self._decorate_reaper_folder_columns(item, folder, member_count, has_subtree_tracks=populated)
+            self._decorate_reaper_folder_columns(
+                item, folder, member_count, has_subtree_tracks=populated, opts=opts
+            )
             return
         if mode == "logic":
-            self._decorate_logic_folder_columns(item, folder, member_count, has_subtree_tracks=populated)
+            self._decorate_logic_folder_columns(
+                item, folder, member_count, has_subtree_tracks=populated, opts=opts
+            )
             return
         if mode == "studiopro":
-            self._decorate_studiopro_folder_columns(item, folder, member_count, has_subtree_tracks=populated)
+            self._decorate_studiopro_folder_columns(
+                item, folder, member_count, has_subtree_tracks=populated, opts=opts
+            )
             return
         if mode == "cubase":
-            self._decorate_cubase_folder_columns(item, folder, member_count, has_subtree_tracks=populated)
+            self._decorate_cubase_folder_columns(
+                item, folder, member_count, has_subtree_tracks=populated, opts=opts
+            )
             return
-        topo = self.signal_flow_ctrl.current_topology
+        topo = self.signal_flow_ctrl.current_topology if topo is None else topo
         meta = topo.lookup(str(folder.get("id", "")), str(folder.get("name", ""))) if topo else None
-        opts = self._protools_ptx_options()
+        opts = self._protools_ptx_options() if not opts else opts
         is_routing = folder.get("folder_type") == "routing"
         in_bus_val = (
             (getattr(meta, "input_bus", None) if meta is not None else None)
@@ -2343,9 +2316,14 @@ class SessionAssemblyController(QObject):
             return "calibrated"
 
     def _decorate_logic_track_columns(
-        self, track_item: QTreeWidgetItem, folder: dict[str, Any], track: Any,
+        self,
+        track_item: QTreeWidgetItem,
+        folder: dict[str, Any],
+        track: Any,
+        *,
+        opts: dict[str, Any] | None = None,
     ) -> None:
-        opts = self._logic_options()
+        opts = self._logic_options() if opts is None else opts
         session = self._state.session
         gain_txt = "\u2014"
         if track is not None and session is not None:
@@ -2368,9 +2346,14 @@ class SessionAssemblyController(QObject):
         track_item.setForeground(3, QColor(COLORS["text"]))
 
     def _decorate_studiopro_track_columns(
-        self, track_item: QTreeWidgetItem, folder: dict[str, Any], track: Any,
+        self,
+        track_item: QTreeWidgetItem,
+        folder: dict[str, Any],
+        track: Any,
+        *,
+        opts: dict[str, Any] | None = None,
     ) -> None:
-        opts = self._studiopro_options()
+        opts = self._studiopro_options() if opts is None else opts
         session = self._state.session
         gain_txt = "\u2014"
         if track is not None and session is not None:
@@ -2401,9 +2384,14 @@ class SessionAssemblyController(QObject):
         track_item.setForeground(3, QColor(COLORS["text"]))
 
     def _decorate_cubase_track_columns(
-        self, track_item: QTreeWidgetItem, folder: dict[str, Any], track: Any,
+        self,
+        track_item: QTreeWidgetItem,
+        folder: dict[str, Any],
+        track: Any,
+        *,
+        opts: dict[str, Any] | None = None,
     ) -> None:
-        opts = self._cubase_options()
+        opts = self._cubase_options() if opts is None else opts
         session = self._state.session
         gain_txt = "\u2014"
         if track is not None and session is not None:
@@ -2432,66 +2420,96 @@ class SessionAssemblyController(QObject):
         track_item.setText(3, route_txt)
         track_item.setForeground(3, QColor(COLORS["text"]))
 
-    def _decorate_track_columns(
-        self, track_item: QTreeWidgetItem, folder: dict[str, Any], *, track: Any = None,
+    def _decorate_dawproject_track_columns(
+        self,
+        track_item: QTreeWidgetItem,
+        folder: dict[str, Any],
+        track: Any,
+        *,
+        opts: dict[str, Any] | None = None,
+        topo: Any = None,
+        meta: Any = None,
     ) -> None:
-        topo = self.signal_flow_ctrl.current_topology
+        opts = self._dawproject_options() if opts is None else opts
+        donor = getattr(topo, "donor_plugin_name", None) if topo is not None else None
+        has_cal = bool(getattr(topo, "has_calibrated_donor", False))
+        if opts["insert_track_trim"] and donor:
+            tag = self._dawproject_track_trim_tag(track, topo, opts, has_cal=has_cal)
+            track_item.setText(2, f"{donor} (VST3, {tag})")
+            track_item.setForeground(2, QColor(COLORS["metadata"]))
+        else:
+            track_item.setText(2, "\u2014")
+            track_item.setForeground(2, QColor(COLORS["dim"]))
+        rbus = (
+            getattr(meta, "resolved_routing_channel_name", None)
+            or getattr(meta, "bus_channel_name", None)
+        ) if meta is not None else (
+            str(folder.get("bus_name") or folder.get("name") or "") if folder.get("is_blank_auto") else None
+        )
+        track_item.setText(3, f"Route \u2192 Ch: {rbus}" if rbus else "\u2014")
+        track_item.setForeground(3, QColor(COLORS["text"] if rbus else COLORS["metadata"]))
+
+    def _decorate_reaper_track_columns(
+        self,
+        track_item: QTreeWidgetItem,
+        folder: dict[str, Any],
+        track: Any,
+        *,
+        opts: dict[str, Any] | None = None,
+    ) -> None:
+        opts = self._reaper_options() if opts is None else opts
+        session = self._state.session
+        gain_txt = "\u2014"
+        if track is not None and session is not None:
+            try:
+                plan = resolve_reaper_track_staging(
+                    session, track,
+                    gain_mode=opts["gain_mode"],
+                    apply_trim_gain=opts["insert_track_trim"] and opts["apply_trim_gain"],
+                    fader_ceiling_db=float(opts["fader_ceiling_db"]),
+                )
+                if opts["gain_mode"] in ITEM_GAIN_REAPER_MODES:
+                    gain_txt = f"Item Gain ({plan.clip_gain_db:+.1f} dB)"
+                elif opts["insert_track_trim"]:
+                    gain_txt = f"Slot 1 Trim ({plan.trim_gain_db:+.1f} dB)"
+            except ValueError:
+                gain_txt = "Item Gain"
+        track_item.setText(2, gain_txt)
+        track_item.setForeground(2, QColor(COLORS["metadata"]))
+        track_item.setText(3, f"Parent Send \u2192 {folder.get('name', '')}")
+        track_item.setForeground(3, QColor(COLORS["text"]))
+
+    def _decorate_track_columns(
+        self,
+        track_item: QTreeWidgetItem,
+        folder: dict[str, Any],
+        *,
+        track: Any = None,
+        opts: dict[str, Any] | None = None,
+        mode: str | None = None,
+        topo: Any = None,
+    ) -> None:
+        topo = self.signal_flow_ctrl.current_topology if topo is None else topo
         meta = topo.lookup(str(folder.get("id", "")), str(folder.get("name", ""))) if topo else None
+        mode = self.signal_flow_ctrl.active_daw_mode() if mode is None else mode
         track_item.setText(1, "\u2014")
         track_item.setForeground(1, QColor(COLORS["metadata"]))
-        if self.signal_flow_ctrl.active_daw_mode() == "studiopro":
-            self._decorate_studiopro_track_columns(track_item, folder, track)
+        if mode == "studiopro":
+            self._decorate_studiopro_track_columns(track_item, folder, track, opts=opts)
             return
-        if self.signal_flow_ctrl.active_daw_mode() == "cubase":
-            self._decorate_cubase_track_columns(track_item, folder, track)
+        if mode == "cubase":
+            self._decorate_cubase_track_columns(track_item, folder, track, opts=opts)
             return
-        if self.signal_flow_ctrl.active_daw_mode() == "dawproject":
-            opts = self._dawproject_options()
-            donor = getattr(topo, "donor_plugin_name", None) if topo is not None else None
-            has_cal = bool(getattr(topo, "has_calibrated_donor", False))
-            if opts["insert_track_trim"] and donor:
-                tag = self._dawproject_track_trim_tag(track, topo, opts, has_cal=has_cal)
-                track_item.setText(2, f"{donor} (VST3, {tag})")
-                track_item.setForeground(2, QColor(COLORS["metadata"]))
-            else:
-                track_item.setText(2, "\u2014")
-                track_item.setForeground(2, QColor(COLORS["dim"]))
-            rbus = (
-                getattr(meta, "resolved_routing_channel_name", None)
-                or getattr(meta, "bus_channel_name", None)
-            ) if meta is not None else (
-                str(folder.get("bus_name") or folder.get("name") or "") if folder.get("is_blank_auto") else None
-            )
-            track_item.setText(3, f"Route \u2192 Ch: {rbus}" if rbus else "\u2014")
-            track_item.setForeground(3, QColor(COLORS["text"] if rbus else COLORS["metadata"]))
+        if mode == "dawproject":
+            self._decorate_dawproject_track_columns(track_item, folder, track, opts=opts, topo=topo, meta=meta)
             return
-        if self.signal_flow_ctrl.active_daw_mode() == "logic":
-            self._decorate_logic_track_columns(track_item, folder, track)
+        if mode == "logic":
+            self._decorate_logic_track_columns(track_item, folder, track, opts=opts)
             return
-        if self.signal_flow_ctrl.active_daw_mode() == "reaper":
-            opts = self._reaper_options()
-            session = self._state.session
-            gain_txt = "\u2014"
-            if track is not None and session is not None:
-                try:
-                    plan = resolve_reaper_track_staging(
-                        session, track,
-                        gain_mode=opts["gain_mode"],
-                        apply_trim_gain=opts["insert_track_trim"] and opts["apply_trim_gain"],
-                        fader_ceiling_db=float(opts["fader_ceiling_db"]),
-                    )
-                    if opts["gain_mode"] in ITEM_GAIN_REAPER_MODES:
-                        gain_txt = f"Item Gain ({plan.clip_gain_db:+.1f} dB)"
-                    elif opts["insert_track_trim"]:
-                        gain_txt = f"Slot 1 Trim ({plan.trim_gain_db:+.1f} dB)"
-                except ValueError:
-                    gain_txt = "Item Gain"
-            track_item.setText(2, gain_txt)
-            track_item.setForeground(2, QColor(COLORS["metadata"]))
-            track_item.setText(3, f"Parent Send \u2192 {folder.get('name', '')}")
-            track_item.setForeground(3, QColor(COLORS["text"]))
+        if mode == "reaper":
+            self._decorate_reaper_track_columns(track_item, folder, track, opts=opts)
             return
-        opts = self._protools_ptx_options()
+        opts = self._protools_ptx_options() if not opts else opts
         grp_lbl = f"member of {folder['name']}" if opts["auto_group_folders"] else "\u2014"
         track_item.setText(2, grp_lbl)
         track_item.setForeground(2, QColor(COLORS["metadata"] if opts["auto_group_folders"] else COLORS["dim"]))
@@ -2514,14 +2532,12 @@ class SessionAssemblyController(QObject):
         parent_item: QTreeWidgetItem,
         folder: dict[str, Any],
         fname: str,
-        track_map: dict[str, Any],
-        entry_map: dict[str, TransferEntry],
-        gcm: dict[str, str],
+        ctx: _FolderTreeRenderContext,
     ) -> None:
         track_item = QTreeWidgetItem(parent_item)
-        te = entry_map.get(fname)
+        te = ctx.entry_map.get(fname)
         out_fn = te.output_filename if te else fname
-        tc = track_map.get(out_fn)
+        tc = ctx.track_map.get(out_fn)
         repaired_tag = (
             "  (repaired WAV)"
             if (tc is not None and self._state.session is not None and is_repaired_transfer_track(self._state.session, tc))
@@ -2542,12 +2558,14 @@ class SessionAssemblyController(QObject):
         track_item.setFlags(
             (track_item.flags() | Qt.ItemFlag.ItemIsDragEnabled) & ~Qt.ItemFlag.ItemIsDropEnabled
         )
-        if self.page.folder_tree.columnCount() >= 4:
-            self._decorate_track_columns(track_item, folder, track=tc)
+        if ctx.column_count >= 4:
+            self._decorate_track_columns(
+                track_item, folder, track=tc, opts=ctx.opts, mode=ctx.mode, topo=ctx.topo
+            )
         if tc and tc.group:
-            tint = tint_group_color(self._state, tc.group, gcm)
+            tint = tint_group_color(self._state, tc.group, ctx.gcm)
             if tint:
-                for col in range(self.page.folder_tree.columnCount()):
+                for col in range(ctx.column_count):
                     track_item.setBackground(col, tint)
 
     def _assign_tracks_to_folder_impl(

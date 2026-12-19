@@ -18,6 +18,11 @@ from .reaper_trim import (
     collect_reaper_vst3_donors,
     normalize_reaper_trim_plugin,
 )
+from .template_audit_cache import (
+    file_stat_signature,
+    get_cached_template_snapshot,
+    store_cached_template_snapshot,
+)
 
 
 @dataclass(frozen=True)
@@ -50,7 +55,7 @@ def _collect_audit_warnings(
     trim_plugin: str,
     insert_track_trim: bool,
     apply_trim_gain: bool,
-    donors: dict,
+    donor_keys: frozenset[str],
 ) -> list[str]:
     warnings: list[str] = []
     mismatched_rates = sorted({int(r) for r in track_sample_rates if r > 0 and int(r) != tpl_sr})
@@ -69,12 +74,46 @@ def _collect_audit_warnings(
             f"estimates will use template {tpl_pan_law.label}."
         )
     pref = normalize_reaper_trim_plugin(trim_plugin)
-    if pref in ("trackcontrol", "protility") and (insert_track_trim or apply_trim_gain) and pref not in donors:
+    if pref in ("trackcontrol", "protility") and (insert_track_trim or apply_trim_gain) and pref not in donor_keys:
         warnings.append(
             f"Template has no calibrated {pref} VST3 donor; bus/track Slot 1 Trim will not "
             "insert VST3 until a donor track exists or JSFX utility/volume is selected."
         )
     return warnings
+
+
+@dataclass(frozen=True)
+class _ReaperTemplateSnapshot:
+    """Immutable file-level metadata extracted from a parsed ``.rpp`` template."""
+
+    tpl_sr: int
+    tpl_pan_law: ReaperPanLaw | None
+    track_count: int
+    folder_count: int
+    donor_keys: frozenset[str]
+
+
+def _load_reaper_template_snapshot(path: Path) -> _ReaperTemplateSnapshot:
+    sig = file_stat_signature(path)
+    if sig is not None:
+        cached = get_cached_template_snapshot("reaper", sig)
+        if isinstance(cached, _ReaperTemplateSnapshot):
+            return cached
+    root = parse_rpp(path.read_text(encoding="utf-8", errors="replace"))
+    tracks = root.find_chunks("TRACK")
+    tree = extract_folder_tree(tracks)
+    donors = collect_reaper_vst3_donors(root)
+    folders, _entry_uids = collect_reaper_assignable_folders(tracks, tree)
+    snap = _ReaperTemplateSnapshot(
+        tpl_sr=project_samplerate(root),
+        tpl_pan_law=project_pan_law(root),
+        track_count=len(tracks),
+        folder_count=len(folders),
+        donor_keys=frozenset(donors.keys()),
+    )
+    if sig is not None:
+        store_cached_template_snapshot("reaper", sig, snap)
+    return snap
 
 
 def audit_reaper_template(
@@ -109,34 +148,28 @@ def audit_reaper_template(
             raw_path, False, errors=(f"Expected a .rpp REAPER project file, got: {os.path.basename(raw_path)}",),
         )
     try:
-        root = parse_rpp(path.read_text(encoding="utf-8", errors="replace"))
-        tracks = root.find_chunks("TRACK")
-        tree = extract_folder_tree(tracks)
+        snap = _load_reaper_template_snapshot(path)
     except (OSError, ValueError) as exc:
         return ReaperTemplateAudit(raw_path, False, errors=(f"Invalid REAPER .rpp template: {exc}",))
 
-    tpl_sr = project_samplerate(root)
-    tpl_pan_law = project_pan_law(root)
-    donors = collect_reaper_vst3_donors(root)
     warnings = _collect_audit_warnings(
-        tpl_sr=tpl_sr,
-        tpl_pan_law=tpl_pan_law,
+        tpl_sr=snap.tpl_sr,
+        tpl_pan_law=snap.tpl_pan_law,
         configured_pan_law_db=configured_pan_law_db,
         track_sample_rates=track_sample_rates,
         trim_plugin=trim_plugin,
         insert_track_trim=insert_track_trim,
         apply_trim_gain=apply_trim_gain,
-        donors=donors,
+        donor_keys=snap.donor_keys,
     )
-    folders, _entry_uids = collect_reaper_assignable_folders(tracks, tree)
     return ReaperTemplateAudit(
         template_path=raw_path,
         is_valid=True,
         warnings=tuple(warnings),
-        template_samplerate=tpl_sr,
-        template_pan_law_db=tpl_pan_law.depth_db if tpl_pan_law is not None else None,
-        template_pan_law=tpl_pan_law,
-        track_count=len(tracks),
-        folder_count=len(folders),
-        vst3_donors=tuple(sorted(donors.keys())),
+        template_samplerate=snap.tpl_sr,
+        template_pan_law_db=snap.tpl_pan_law.depth_db if snap.tpl_pan_law is not None else None,
+        template_pan_law=snap.tpl_pan_law,
+        track_count=snap.track_count,
+        folder_count=snap.folder_count,
+        vst3_donors=tuple(sorted(snap.donor_keys)),
     )

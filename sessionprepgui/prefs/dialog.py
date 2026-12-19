@@ -34,8 +34,14 @@ from PySide6.QtWidgets import (
 from sessionpreplib.models import GAIN_STAGING_PRESERVE_MIX, VALID_GAIN_STAGING_MODES
 
 from ..settings import _build_default_config_preset
-from .config_pages import TemplateEditorWidget, build_config_pages, load_config_widgets, read_config_widgets
+from .config_pages import (
+    TemplateEditorWidget,
+    load_config_widgets,
+    merge_config_widgets,
+    read_section_values,
+)
 from .help_controller import SettingsHelpController
+from .lazy_pages import LazyConfigPageBook, LazyStackedWidget
 from .page_colors import ColorsPage
 from .page_general import GeneralPage
 from .page_groups import GroupsPage
@@ -66,9 +72,11 @@ class PreferencesDialog(QDialog):
         self._saved = False
         self._original_global_state: dict[str, Any] = {}
         self._original_config_state: dict[str, Any] = {}
+        self._calibrated_preset_sections: set[tuple[str, str]] = set()
         self._global_items: dict[str, QTreeWidgetItem] = {}
         self._preset_items: dict[str, QTreeWidgetItem] = {}
         self._loading_cfg_widgets = False
+        self._dirty_signals_ready = False
 
         # Config presets working copy {name: structured_dict}
         self._config_presets_data: dict[str, dict[str, Any]] = copy.deepcopy(
@@ -77,9 +85,9 @@ class PreferencesDialog(QDialog):
             self._config_presets_data["Default"] = _build_default_config_preset()
         self._preset_origins = {name: name for name in self._config_presets_data}
 
-        # Pipeline widget registry (built by build_config_pages)
-        self._cfg_widgets: dict = {}
-        self._cfg_daw_custom_widgets: dict[str, TemplateEditorWidget] = {}
+        # Pipeline widget registry (populated lazily by LazyConfigPageBook)
+        self._cfg_widgets: Any = {}
+        self._cfg_daw_custom_widgets: Any = {}
         self._preset_signal_chain_previews: list[Any] = []
 
         # Pages
@@ -116,9 +124,9 @@ class PreferencesDialog(QDialog):
         item = self._preset_items.get(section_key)
         if item is None:
             return False
-        self._tabs.setCurrentIndex(self._preset_tab_index)
         self._preset_tree.setCurrentItem(item)
         self._on_tree_selection(item, self._preset_stack, self._preset_page_index)
+        self._tabs.setCurrentIndex(self._preset_tab_index)
         return True
 
     @property
@@ -167,10 +175,11 @@ class PreferencesDialog(QDialog):
         self._tabs.setDocumentMode(True)
         root.addWidget(self._tabs, 1)
 
-        self._global_tab_index = self._tabs.addTab(
-            self._build_global_tab(), "Global")
+        self._tabs.addTab(self._build_global_tab(), "Global")
+        self._global_tab_index = 0
         self._preset_tab_index = self._tabs.addTab(
             self._build_preset_tab(), "Config Presets")
+        self._tabs.currentChanged.connect(self._on_main_tab_changed)
         install_tab_marker(self._tabs, self._global_tab_index)
         install_tab_marker(self._tabs, self._preset_tab_index)
 
@@ -316,7 +325,7 @@ class PreferencesDialog(QDialog):
         self._preset_tree = self._make_nav_tree(180, 250)
         splitter.addWidget(inset_pane(
             self._preset_tree, (0, WINDOW_MARGIN, WINDOW_MARGIN, WINDOW_MARGIN)))
-        self._preset_stack = QStackedWidget()
+        self._preset_stack = LazyStackedWidget()
         splitter.addWidget(inset_pane(self._preset_stack, (0, 0, 0, WINDOW_MARGIN)))
         splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
@@ -329,15 +338,18 @@ class PreferencesDialog(QDialog):
         body.addWidget(self._preset_help_ctrl.dock, 0)
         layout.addLayout(body, 1)
 
-        self._preset_page_index: dict[int, int] = {}
-        self._preset_item_keys: dict[int, str] = {}
-        self._cfg_daw_custom_widgets = build_config_pages(
+        self._preset_book = LazyConfigPageBook(
             self._preset_tree,
-            self._active_preset(),
-            self._cfg_widgets,
-            self._register_preset_page,
+            self._preset_stack,
+            preset_provider=self._active_preset,
+            on_section_built=self._on_preset_section_built,
         )
-        self._connect_default_gain_staging_preview_sync()
+        self._preset_page_index = self._preset_book.page_index
+        self._preset_items = self._preset_book.items_by_key
+        self._preset_item_keys = self._preset_book.item_keys
+        self._cfg_widgets = self._preset_book.widgets
+        self._cfg_daw_custom_widgets = self._preset_book.daw_custom_widgets
+        self._preset_help_ctrl.set_before_filter_hook(self._preset_book.materialize_all)
         self._preset_tree.expandAll()
         first = self._preset_tree.topLevelItem(0)
         if first:
@@ -345,6 +357,16 @@ class PreferencesDialog(QDialog):
             self._preset_help_ctrl.set_active_page(self._preset_item_keys.get(id(first), "analysis"))
         self._preset_tree.currentItemChanged.connect(self._on_preset_tree_changed)
         return tab
+
+    def _on_main_tab_changed(self, index: int) -> None:
+        if index != self._preset_tab_index:
+            return
+        cur = self._preset_tree.currentItem()
+        if cur is not None:
+            self._preset_book.materialize_item(cur)
+            key = self._preset_item_keys.get(id(cur))
+            if key:
+                self._preset_help_ctrl.set_active_page(key)
 
     def _on_preset_tree_changed(
         self, cur: QTreeWidgetItem | None, _prev: QTreeWidgetItem | None
@@ -364,34 +386,48 @@ class PreferencesDialog(QDialog):
         idx = stack.addWidget(scroll)
         index[id(item)] = idx
 
-    def _register_preset_page(self, item: QTreeWidgetItem, page: QWidget,
-                              dirty_key: str | None = None) -> None:
-        self._register_page(
-            item, page, self._preset_stack, self._preset_page_index)
+    def _on_preset_section_built(
+        self,
+        section_key: str,
+        item: QTreeWidgetItem,
+        page: QWidget,
+        section_widgets: list[tuple[str, QWidget]],
+        custom_widget: TemplateEditorWidget | None,
+    ) -> None:
         preview = getattr(page, "_signal_chain_preview", None)
         if preview is not None and hasattr(preview, "set_gain_staging_mode_provider"):
             if hasattr(preview, "set_caption_context"):
                 preview.set_caption_context("preset")
             preview.set_gain_staging_mode_provider(self._current_preset_default_gain_staging_mode)
             self._preset_signal_chain_previews.append(preview)
-        if dirty_key:
-            self._preset_items[dirty_key] = item
-            self._preset_item_keys[id(item)] = dirty_key
-            self._preset_help_ctrl.register_page(
-                dirty_key,
-                page,
-                item.text(0),
-                self._cfg_widgets.get(dirty_key, []),
-                tree_item=item,
+            if hasattr(preview, "refresh"):
+                preview.refresh()
+        if section_key == "analysis":
+            combo = dict(section_widgets).get("default_gain_staging_mode")
+            if isinstance(combo, QComboBox):
+                combo.currentIndexChanged.connect(lambda _i: self._refresh_preset_signal_chain_previews())
+        self._preset_help_ctrl.register_page(
+            section_key,
+            page,
+            item.text(0),
+            section_widgets,
+            tree_item=item,
+        )
+        if self._dirty_signals_ready:
+            self._connect_section_dirty_signals(section_widgets, custom_widget)
+        if self._original_config_state:
+            self._calibrate_section_baseline(
+                self._cfg_panel.current_name, section_key, section_widgets, custom_widget
             )
 
     def _current_preset_default_gain_staging_mode(self) -> str:
-        analysis_widgets = dict(self._cfg_widgets.get("analysis", []))
-        combo = analysis_widgets.get("default_gain_staging_mode")
-        if isinstance(combo, QComboBox):
-            val = combo.currentData()
-            if val in VALID_GAIN_STAGING_MODES:
-                return str(val)
+        if self._cfg_widgets.is_built("analysis"):
+            analysis_widgets = dict(self._cfg_widgets["analysis"])
+            combo = analysis_widgets.get("default_gain_staging_mode")
+            if isinstance(combo, QComboBox):
+                val = combo.currentData()
+                if val in VALID_GAIN_STAGING_MODES:
+                    return str(val)
         raw = self._active_preset().get("analysis", {}).get(
             "default_gain_staging_mode", GAIN_STAGING_PRESERVE_MIX,
         )
@@ -402,13 +438,6 @@ class PreferencesDialog(QDialog):
             if hasattr(preview, "refresh"):
                 preview.refresh()
 
-    def _connect_default_gain_staging_preview_sync(self) -> None:
-        analysis_widgets = dict(self._cfg_widgets.get("analysis", []))
-        combo = analysis_widgets.get("default_gain_staging_mode")
-        if isinstance(combo, QComboBox):
-            combo.currentIndexChanged.connect(lambda _i: self._refresh_preset_signal_chain_previews())
-        self._refresh_preset_signal_chain_previews()
-
     def _on_tree_selection(self, current: QTreeWidgetItem | None,
                            stack: QStackedWidget,
                            index: dict[int, int]) -> None:
@@ -418,23 +447,32 @@ class PreferencesDialog(QDialog):
         if idx is not None:
             stack.setCurrentIndex(idx)
 
-    # ДД Dirty indicators ДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДДД
+    # ── Dirty indicators ──────────────────────────────────────────────
 
     def _connect_dirty_signals(self) -> None:
         self._general_page.preferencesChanged.connect(
             self._update_dirty_indicators)
         self._colors_page.colorsChanged.connect(self._update_dirty_indicators)
         self._groups_page.groupsChanged.connect(self._update_dirty_indicators)
-        self._connect_config_dirty_signals()
+        self._dirty_signals_ready = True
+        for section, widgets in self._cfg_widgets.built_items():
+            dp_id = section.removeprefix("daw_processors.") if section.startswith("daw_processors.") else None
+            custom = (
+                dict(self._cfg_daw_custom_widgets.built_items()).get(dp_id)
+                if dp_id is not None
+                else None
+            )
+            self._connect_section_dirty_signals(widgets, custom)
 
-    def _connect_config_dirty_signals(self) -> None:
-        for widgets in self._cfg_widgets.values():
-            for _key, widget in widgets:
-                self._connect_widget_dirty_signal(widget)
-
-        for widget in self._cfg_daw_custom_widgets.values():
-            if hasattr(widget, "templates_changed"):
-                widget.templates_changed.connect(self._update_dirty_indicators)
+    def _connect_section_dirty_signals(
+        self,
+        widgets: list[tuple[str, QWidget]],
+        custom_widget: TemplateEditorWidget | None = None,
+    ) -> None:
+        for _key, widget in widgets:
+            self._connect_widget_dirty_signal(widget)
+        if custom_widget is not None and hasattr(custom_widget, "templates_changed"):
+            custom_widget.templates_changed.connect(self._update_dirty_indicators)
 
     def _connect_widget_dirty_signal(self, widget: QWidget) -> None:
         if hasattr(widget, "path_changed"):
@@ -459,20 +497,69 @@ class PreferencesDialog(QDialog):
             "groups": copy.deepcopy(self._groups_page.current_values()),
         }
 
+    @staticmethod
+    def _get_preset_section(preset: dict[str, Any], section_key: str) -> Any:
+        if section_key == "analysis":
+            return preset.get("analysis")
+        if section_key == "_presentation":
+            return preset.get("presentation")
+        for prefix, bucket in (
+            ("detectors.", "detectors"),
+            ("processors.", "processors"),
+            ("daw_processors.", "daw_processors"),
+        ):
+            if section_key.startswith(prefix):
+                return preset.get(bucket, {}).get(section_key.removeprefix(prefix))
+        return None
+
+    @staticmethod
+    def _set_preset_section(preset: dict[str, Any], section_key: str, value: dict[str, Any]) -> None:
+        if section_key == "analysis":
+            preset["analysis"] = value
+        elif section_key == "_presentation":
+            preset["presentation"] = value
+        elif section_key.startswith("detectors."):
+            preset.setdefault("detectors", {})[section_key.removeprefix("detectors.")] = value
+        elif section_key.startswith("processors."):
+            preset.setdefault("processors", {})[section_key.removeprefix("processors.")] = value
+        elif section_key.startswith("daw_processors."):
+            preset.setdefault("daw_processors", {})[section_key.removeprefix("daw_processors.")] = value
+
+    def _calibrate_section_baseline(
+        self,
+        preset_name: str,
+        section_key: str,
+        section_widgets: list[tuple[str, QWidget]],
+        custom_widget: TemplateEditorWidget | None,
+    ) -> None:
+        """Align unedited original baseline with widget-normalized readback on first lazy load."""
+        if not section_widgets and custom_widget is None:
+            return
+        orig_name = self._preset_origins.get(preset_name)
+        if not orig_name or (orig_name, section_key) in self._calibrated_preset_sections:
+            return
+        orig_preset = self._original_config_state.get("presets", {}).get(orig_name)
+        cur_preset = self._config_presets_data.get(preset_name)
+        if orig_preset is None or cur_preset is None:
+            return
+        self._calibrated_preset_sections.add((orig_name, section_key))
+        if self._get_preset_section(cur_preset, section_key) != self._get_preset_section(orig_preset, section_key):
+            return
+        dp_id = section_key.removeprefix("daw_processors.") if section_key.startswith("daw_processors.") else None
+        normalized = read_section_values(section_widgets, custom_widget=custom_widget, processor_id=dp_id)
+        self._set_preset_section(cur_preset, section_key, copy.deepcopy(normalized))
+        self._set_preset_section(orig_preset, section_key, copy.deepcopy(normalized))
+
     def _current_config_state(self) -> dict[str, Any]:
         presets = copy.deepcopy(self._config_presets_data)
         current_name = self._cfg_panel.current_name
         if current_name:
             current_preset = presets.setdefault(current_name, {})
-            current_preset.update(self._read_current_config_widgets())
+            merge_config_widgets(current_preset, self._cfg_widgets, self._cfg_daw_custom_widgets)
         return {
             "active": current_name,
             "presets": presets,
         }
-
-    def _read_current_config_widgets(self) -> dict[str, Any]:
-        return read_config_widgets(
-            self._cfg_widgets, self._cfg_daw_custom_widgets)
 
     def _set_tree_icon(self, item: QTreeWidgetItem | None,
                        dirty: bool) -> None:
@@ -517,7 +604,7 @@ class PreferencesDialog(QDialog):
 
         current_preset = copy.deepcopy(
             self._config_presets_data.get(current_name, {}))
-        current_preset.update(self._read_current_config_widgets())
+        merge_config_widgets(current_preset, self._cfg_widgets, self._cfg_daw_custom_widgets)
 
         dirty_keys: set[str] = set()
         if current_preset.get("analysis") != original_preset.get("analysis"):
@@ -568,8 +655,7 @@ class PreferencesDialog(QDialog):
         if not name:
             return
         preset = self._config_presets_data.setdefault(name, {})
-        preset.update(read_config_widgets(
-            self._cfg_widgets, self._cfg_daw_custom_widgets))
+        merge_config_widgets(preset, self._cfg_widgets, self._cfg_daw_custom_widgets)
 
     def _load_cfg_preset_widgets(self, name: str) -> None:
         preset = self._config_presets_data.get(name, {})
@@ -579,6 +665,17 @@ class PreferencesDialog(QDialog):
                 self._cfg_widgets, preset, self._cfg_daw_custom_widgets)
         finally:
             self._loading_cfg_widgets = False
+        if self._original_config_state:
+            built_customs = dict(self._cfg_daw_custom_widgets.built_items())
+            for section_key, widgets in self._cfg_widgets.built_items():
+                dp_id = (
+                    section_key.removeprefix("daw_processors.")
+                    if section_key.startswith("daw_processors.")
+                    else None
+                )
+                self._calibrate_section_baseline(
+                    name, section_key, widgets, built_customs.get(dp_id) if dp_id else None
+                )
         self._refresh_preset_signal_chain_previews()
         self._preset_help_ctrl.refresh_active()
 

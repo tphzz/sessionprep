@@ -18,6 +18,12 @@ from cprlib import (
     verify_cpr_container,
 )
 
+from .template_audit_cache import (
+    file_stat_signature,
+    get_cached_template_snapshot,
+    store_cached_template_snapshot,
+)
+
 CUBASE_DEFAULT_PAN_LAW_DB = -3.0
 CUBASE_DEFAULT_FADER_CEILING_DB = 6.0
 CUBASE_FADER_MAX_DB = 12.0
@@ -203,34 +209,27 @@ def _collect_folder_naming_warnings(sess: CprSession) -> list[str]:
     return warnings
 
 
-def _collect_template_warnings(
-    sess: CprSession,
-    *,
-    tpl_sr: int,
-    target_sr: int,
-    has_existing_audio: bool,
-    track_sample_rates: tuple[int, ...],
-    track_channel_counts: tuple[int, ...],
-) -> list[str]:
+@dataclass(frozen=True)
+class _CubaseTemplateSnapshot:
+    """Immutable file-level metadata extracted from a validated ``.cpr`` template."""
+
+    app_version: str
+    tpl_sr: int
+    tpl_bd: int
+    tpl_flt: bool
+    has_existing_audio: bool
+    pan_law_db: float
+    pan_law_label: str
+    track_count: int
+    folder_count: int
+    group_count: int
+    fx_count: int
+    vca_count: int
+    static_warnings: tuple[str, ...]
+
+
+def _collect_static_template_warnings(sess: CprSession) -> tuple[str, ...]:
     warnings: list[str] = []
-    mismatched = sorted({int(r) for r in track_sample_rates if r > 0 and int(r) != target_sr})
-    if mismatched:
-        rates_str = ", ".join(f"{r} Hz" for r in mismatched)
-        if has_existing_audio:
-            warnings.append(
-                f"Sample-rate mismatch: template contains existing audio at {tpl_sr} Hz while "
-                f"assigned tracks use {rates_str} (staged WAVs in Audio/ will be resampled to {tpl_sr} Hz)."
-            )
-        else:
-            warnings.append(
-                f"Mixed/non-standard track sample rates: Cubase project will run at {target_sr} Hz; "
-                f"outlier tracks ({rates_str}) will be polyphase-resampled to {target_sr} Hz."
-            )
-    if any(int(ch) > 2 for ch in track_channel_counts):
-        warnings.append(
-            "One or more assigned tracks exceed stereo (>2 channels); offline Cubase / Nuendo "
-            "audio tracks support mono (1 ch) or stereo (2 ch) WAVs."
-        )
     summing_buses = [
         ch.name
         for ch in sess.channels
@@ -260,6 +259,36 @@ def _collect_template_warnings(
             "those buses with stereo summing."
         )
     warnings.extend(_collect_folder_naming_warnings(sess))
+    return tuple(warnings)
+
+
+def _collect_session_warnings(
+    snap: _CubaseTemplateSnapshot,
+    *,
+    target_sr: int,
+    track_sample_rates: tuple[int, ...],
+    track_channel_counts: tuple[int, ...],
+) -> list[str]:
+    warnings: list[str] = []
+    mismatched = sorted({int(r) for r in track_sample_rates if r > 0 and int(r) != target_sr})
+    if mismatched:
+        rates_str = ", ".join(f"{r} Hz" for r in mismatched)
+        if snap.has_existing_audio:
+            warnings.append(
+                f"Sample-rate mismatch: template contains existing audio at {snap.tpl_sr} Hz while "
+                f"assigned tracks use {rates_str} (staged WAVs in Audio/ will be resampled to {snap.tpl_sr} Hz)."
+            )
+        else:
+            warnings.append(
+                f"Mixed/non-standard track sample rates: Cubase project will run at {target_sr} Hz; "
+                f"outlier tracks ({rates_str}) will be polyphase-resampled to {target_sr} Hz."
+            )
+    if any(int(ch) > 2 for ch in track_channel_counts):
+        warnings.append(
+            "One or more assigned tracks exceed stereo (>2 channels); offline Cubase / Nuendo "
+            "audio tracks support mono (1 ch) or stereo (2 ch) WAVs."
+        )
+    warnings.extend(snap.static_warnings)
     return warnings
 
 
@@ -341,6 +370,44 @@ def _validate_template_cpr(path: Path) -> tuple[CprSession | None, list[str]]:
     return sess, errors
 
 
+def _load_cubase_template_snapshot(path: Path) -> tuple[_CubaseTemplateSnapshot | None, list[str]]:
+    sig = file_stat_signature(path)
+    if sig is not None:
+        cached = get_cached_template_snapshot("cubase", sig)
+        if isinstance(cached, _CubaseTemplateSnapshot):
+            return cached, []
+
+    sess, errors = _validate_template_cpr(path)
+    if sess is None or errors:
+        return None, errors
+
+    raw_sr = sess.settings.sample_rate or sess.info.sample_rate or 48000
+    tpl_sr = int(round(float(raw_sr))) if float(raw_sr) > 0 else 48000
+    tpl_flt = is_cubase_float_sample_format(sess.settings.sample_format)
+    tpl_bd = int(sess.settings.bit_depth) if (sess.settings.bit_depth and sess.settings.bit_depth > 0) else (32 if tpl_flt else 24)
+    pan_law_db = parse_cubase_pan_law_db(sess.settings.pan_law_code, sess.settings.pan_law_label)
+    pan_law_lbl = sess.settings.pan_law_label or f"{pan_law_db:g} dB"
+    app_ver = sess.header.app_version_info.display if sess.header.app_version_info else (sess.header.app_version or "")
+    snap = _CubaseTemplateSnapshot(
+        app_version=app_ver,
+        tpl_sr=tpl_sr,
+        tpl_bd=tpl_bd,
+        tpl_flt=tpl_flt,
+        has_existing_audio=cpr_has_existing_audio(sess),
+        pan_law_db=pan_law_db,
+        pan_law_label=pan_law_lbl,
+        track_count=len(sess.tracks),
+        folder_count=_count_non_system_folders(sess.folders),
+        group_count=sum(1 for c in sess.channels if c.channel_type == "group"),
+        fx_count=sum(1 for c in sess.channels if c.channel_type == "fx"),
+        vca_count=sum(1 for c in sess.channels if c.channel_type == "vca"),
+        static_warnings=_collect_static_template_warnings(sess),
+    )
+    if sig is not None:
+        store_cached_template_snapshot("cubase", sig, snap)
+    return snap, []
+
+
 def audit_cubase_template(
     template_path: str,
     *,
@@ -366,54 +433,44 @@ def audit_cubase_template(
             errors=(f"Expected a .cpr Cubase / Nuendo file, got: {os.path.basename(raw_path)}",),
         )
 
-    sess, errors = _validate_template_cpr(path)
-    if sess is None or errors:
+    snap, errors = _load_cubase_template_snapshot(path)
+    if snap is None or errors:
         return CubaseTemplateAudit(raw_path, False, errors=tuple(errors))
 
-    raw_sr = sess.settings.sample_rate or sess.info.sample_rate or 48000
-    tpl_sr = int(round(float(raw_sr))) if float(raw_sr) > 0 else 48000
-    tpl_flt = is_cubase_float_sample_format(sess.settings.sample_format)
-    tpl_bd = int(sess.settings.bit_depth) if (sess.settings.bit_depth and sess.settings.bit_depth > 0) else (32 if tpl_flt else 24)
-    has_audio = cpr_has_existing_audio(sess)
     target_sr = resolve_target_cubase_samplerate(
-        track_sample_rates, template_sr=tpl_sr, has_existing_audio=has_audio
+        track_sample_rates, template_sr=snap.tpl_sr, has_existing_audio=snap.has_existing_audio
     )
     target_bd, target_flt = resolve_target_cubase_bit_depth(
         track_formats,
-        template_bit_depth=tpl_bd,
-        template_is_float=tpl_flt,
-        has_existing_audio=has_audio,
+        template_bit_depth=snap.tpl_bd,
+        template_is_float=snap.tpl_flt,
+        has_existing_audio=snap.has_existing_audio,
         is_blank_project=False,
     )
-    warnings = _collect_template_warnings(
-        sess,
-        tpl_sr=tpl_sr,
+    warnings = _collect_session_warnings(
+        snap,
         target_sr=target_sr,
-        has_existing_audio=has_audio,
         track_sample_rates=track_sample_rates,
         track_channel_counts=track_channel_counts,
     )
-    pan_law_db = parse_cubase_pan_law_db(sess.settings.pan_law_code, sess.settings.pan_law_label)
-    pan_law_lbl = sess.settings.pan_law_label or f"{pan_law_db:g} dB"
-    app_ver = sess.header.app_version_info.display if sess.header.app_version_info else (sess.header.app_version or "")
     return CubaseTemplateAudit(
         template_path=raw_path,
         is_valid=True,
         warnings=tuple(warnings),
         is_blank_project=False,
-        app_version=app_ver,
-        template_samplerate=tpl_sr,
-        template_bit_depth=tpl_bd,
-        template_is_float=tpl_flt,
+        app_version=snap.app_version,
+        template_samplerate=snap.tpl_sr,
+        template_bit_depth=snap.tpl_bd,
+        template_is_float=snap.tpl_flt,
         effective_target_samplerate=target_sr,
         effective_target_bit_depth=target_bd,
         effective_target_is_float=target_flt,
-        has_existing_audio=has_audio,
-        pan_law_db=pan_law_db,
-        pan_law_label=pan_law_lbl,
-        track_count=len(sess.tracks),
-        folder_count=_count_non_system_folders(sess.folders),
-        group_count=sum(1 for c in sess.channels if c.channel_type == "group"),
-        fx_count=sum(1 for c in sess.channels if c.channel_type == "fx"),
-        vca_count=sum(1 for c in sess.channels if c.channel_type == "vca"),
+        has_existing_audio=snap.has_existing_audio,
+        pan_law_db=snap.pan_law_db,
+        pan_law_label=snap.pan_law_label,
+        track_count=snap.track_count,
+        folder_count=snap.folder_count,
+        group_count=snap.group_count,
+        fx_count=snap.fx_count,
+        vca_count=snap.vca_count,
     )

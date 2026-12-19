@@ -405,6 +405,9 @@ def test_logic_audit_rejects_zero_audio_template_and_targets_active_alternative(
     assert "Kick" in {t["name"] for t in read_tracks(d1)}
 
     # Template with zero bound Audio strips must fail audit
+    from sessionpreplib.daw_processors.template_audit_cache import clear_template_audit_cache
+
+    clear_template_audit_cache()
     monkeypatch.setattr(lx_binding, "bound_channels", lambda _d: {})
     aud_no_audio = audit_logic_template(str(tpl))
     assert not aud_no_audio.is_valid

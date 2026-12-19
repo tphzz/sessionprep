@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+import os
 import platform
 from pathlib import Path
 from typing import Any
@@ -21,11 +22,94 @@ from sessionpreplib.daw_processors.protools import default_protools_templates_di
 from sessionpreplib.daw_processors.protools_ptx import PROTOOLS_TRIM_PLUGIN_LABELS
 from sessionpreplib.models import ParamHelp, ParamSpec
 from ptxlib import AaxTrimAvailability, probe_supported_trim_plugins
+from ptxlib.lowlevel import default_aax_cache_dirs, default_aax_plugin_dirs
 
 from ..theme import COLORS
 from .section_card import CollapsibleSectionCard, SettingsSectionCard
 from .signal_chain_preview import build_protools_signal_chain_preview
 from .templates_table import DawTemplatesTableWidget, TemplateTableSpec
+
+_DEFAULT_PROBE_TRIM_PLUGINS = probe_supported_trim_plugins
+_AAX_PROBE_CACHE: tuple[tuple[Any, ...], AaxTrimAvailability] | None = None
+
+
+def clear_aax_probe_cache() -> None:
+    """Clear the cached Pro Tools AAX trim-plugin probe result."""
+    global _AAX_PROBE_CACHE
+    _AAX_PROBE_CACHE = None
+
+
+def _cache_dir_signature(directory: Path) -> tuple[Any, ...]:
+    norm = os.path.normcase(str(directory))
+    try:
+        st = os.stat(directory)
+        entry_count = 0
+        cache_files: list[tuple[str, int, int]] = []
+        with os.scandir(directory) as it:
+            for entry in it:
+                entry_count += 1
+                name_lc = entry.name.lower()
+                if name_lc.endswith(".plugincache.txt"):
+                    try:
+                        est = entry.stat(follow_symlinks=True)
+                        cache_files.append((name_lc, int(est.st_mtime_ns), int(est.st_size)))
+                    except OSError:
+                        cache_files.append((name_lc, 0, -1))
+        cache_files.sort()
+        return (norm, True, int(st.st_mtime_ns), entry_count, tuple(cache_files))
+    except OSError:
+        return (norm, False, 0, 0, ())
+
+
+def _plugin_dir_signature(directory: Path) -> tuple[Any, ...]:
+    norm = os.path.normcase(str(directory))
+    try:
+        root_st = os.stat(directory)
+    except OSError:
+        return (norm, False, 0, ())
+    folders: list[tuple[str, int, int, tuple[str, ...]]] = []
+    stack: list[tuple[str, Path]] = [("", directory)]
+    while stack:
+        rel, cur = stack.pop()
+        try:
+            cst = root_st if not rel else os.stat(cur)
+            entry_count = 0
+            bundles: list[str] = []
+            subdirs: list[tuple[str, Path]] = []
+            with os.scandir(cur) as it:
+                for entry in it:
+                    entry_count += 1
+                    name_lc = entry.name.lower()
+                    if name_lc.endswith(".aaxplugin"):
+                        bundles.append(name_lc)
+                    elif entry.is_dir(follow_symlinks=False):
+                        sub_rel = f"{rel}/{name_lc}" if rel else name_lc
+                        subdirs.append((sub_rel, Path(entry.path)))
+            bundles.sort()
+            folders.append((rel, int(cst.st_mtime_ns), entry_count, tuple(bundles)))
+            stack.extend(subdirs)
+        except OSError:
+            folders.append((rel, 0, -1, ()))
+    folders.sort()
+    return (norm, True, int(root_st.st_mtime_ns), tuple(folders))
+
+
+def _aax_dirs_stat_signature() -> tuple[Any, ...]:
+    cache_sigs = tuple(_cache_dir_signature(d) for d in default_aax_cache_dirs())
+    plugin_sigs = tuple(_plugin_dir_signature(d) for d in default_aax_plugin_dirs())
+    return (cache_sigs, plugin_sigs)
+
+
+def _probe_supported_trim_plugins_cached() -> AaxTrimAvailability:
+    global _AAX_PROBE_CACHE
+    if probe_supported_trim_plugins is not _DEFAULT_PROBE_TRIM_PLUGINS:
+        return probe_supported_trim_plugins()
+    sig = _aax_dirs_stat_signature()
+    if _AAX_PROBE_CACHE is not None and _AAX_PROBE_CACHE[0] == sig:
+        return _AAX_PROBE_CACHE[1]
+    avail = probe_supported_trim_plugins()
+    _AAX_PROBE_CACHE = (sig, avail)
+    return avail
 
 _PROTOOLS_TEMPLATES_SPEC = ParamSpec(
     key="protools_templates",
@@ -380,7 +464,7 @@ def install_protools_trim_plugin_wiring(
     combo = dict(widgets).get("protools_trim_plugin")
     if not isinstance(combo, QComboBox):
         return lambda: None
-    avail = availability if availability is not None else probe_supported_trim_plugins()
+    avail = availability if availability is not None else _probe_supported_trim_plugins_cached()
     base_labels = {
         str(combo.itemData(i) or "auto").strip().lower(): (
             PROTOOLS_TRIM_PLUGIN_LABELS.get(str(combo.itemData(i) or "auto").strip().lower())

@@ -1065,14 +1065,23 @@ class _AuditCheckOptions:
     track_channel_counts: tuple[int, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class _DawProjectAuditSnapshot:
+    tpl_sr: int | None
+    folder_count: int
+    has_master_channel: bool
+    external_ref_count: int
+    is_cubase_app: bool
+    donor_plugin_name: str | None
+    has_calibrated_donor: bool
+
+
 def _collect_audit_warnings(
-    root: Any,
-    mmap: DawProjectMixerMap,
-    topo: DawProjectTopologySummary,
+    snap: _DawProjectAuditSnapshot,
     opts: _AuditCheckOptions,
-) -> tuple[int, tuple[str, ...]]:
+) -> tuple[str, ...]:
     warnings: list[str] = []
-    if mmap.master_channel_id is None:
+    if not snap.has_master_channel:
         warnings.append(
             "Template has no main Master output channel; tracks outside routing folders may remain unrouted."
         )
@@ -1083,23 +1092,22 @@ def _collect_audit_warnings(
             warnings.append(
                 f"Sample-rate mismatch: template audio is {opts.tpl_sr} Hz while assigned tracks use {rates_txt}."
             )
-    ext_count = sum(1 for item in root.iterfind(".//*[@path]") if item.get("external") in ("true", "1"))
-    if ext_count > 0:
+    if snap.external_ref_count > 0:
         warnings.append(
-            f"Template references {ext_count} external file(s); relative paths will be rebased on export."
+            f"Template references {snap.external_ref_count} external file(s); relative paths will be rebased on export."
         )
-    if opts.gain_mode in CLIP_GAIN_DAWPROJECT_MODES and is_cubase_template_app(root):
+    if opts.gain_mode in CLIP_GAIN_DAWPROJECT_MODES and snap.is_cubase_app:
         warnings.append(
             "Cubase/Nuendo template with Clip Gain mode: Cubase ignores DAWproject clip-gain lanes on import "
             "(use Slot 1 VST3 Trim (cross-DAW) for cross-DAW gain staging)."
         )
     trim_mode_active = opts.gain_mode in (GAIN_MODE_TRIM_AND_FADER, GAIN_MODE_TRIM_UNITY)
     if opts.insert_track_trim or (opts.apply_trim_gain and trim_mode_active):
-        if opts.pref == "auto" and opts.insert_track_trim and topo.donor_plugin_name is None:
+        if opts.pref == "auto" and opts.insert_track_trim and snap.donor_plugin_name is None:
             warnings.append(
                 "No VST3 Trim donor in template (VST2 excluded) \u2014 select TrackControl/Protility to synthesize or add a template donor."
             )
-        elif opts.apply_trim_gain and trim_mode_active and not topo.has_calibrated_donor:
+        elif opts.apply_trim_gain and trim_mode_active and not snap.has_calibrated_donor:
             warnings.append(
                 "Template has no calibrated VST3 Trim donor; leaf tracks will stay at unity (0.0 dB) to protect balance."
             )
@@ -1109,7 +1117,58 @@ def _collect_audit_warnings(
             f"{multi_n} assigned track(s) exceed 2 channels (>2ch); exact audioChannels will be embedded "
             "while signal-flow summing approximates as Stereo."
         )
-    return ext_count, tuple(warnings)
+    return tuple(warnings)
+
+
+def _load_dawproject_audit_snapshot(
+    path: Path,
+    pref: str,
+) -> tuple[_DawProjectAuditSnapshot | None, str | None]:
+    from .template_audit_cache import (
+        file_stat_signature,
+        get_cached_template_snapshot,
+        store_cached_template_snapshot,
+    )
+
+    sig = file_stat_signature(path)
+    cache_key = (sig, pref) if sig is not None else None
+    if cache_key is not None:
+        cached = get_cached_template_snapshot("dawproject", cache_key)
+        if isinstance(cached, _DawProjectAuditSnapshot):
+            return cached, None
+    try:
+        with zipfile.ZipFile(path, "r") as zf:
+            names_lc = {m.replace("\\", "/").lower(): m for m in zf.namelist()}
+            try:
+                proj_bytes = read_dawproject_project_xml(zf)
+            except KeyError:
+                return None, "Template ZIP missing project.xml."
+            root = ET.fromstring(proj_bytes)
+
+            def _read_member(rel: str) -> bytes | None:
+                actual = names_lc.get(rel.replace("\\", "/").lower())
+                return zf.read(actual) if actual else None
+
+            mmap = dawproject_xml_to_mixer_session(
+                root, _read_member, apply_trim_gain=True, preferred_trim_plugin=pref,
+            )
+            topo = _inspect_topology_from_root(root, mmap, path, preferred_trim_plugin=pref)
+    except (OSError, zipfile.BadZipFile, ET.ParseError, zlib.error, RuntimeError, NotImplementedError, ValueError) as exc:
+        return None, f"Invalid DAWproject template: {exc}"
+
+    ext_count = sum(1 for item in root.iterfind(".//*[@path]") if item.get("external") in ("true", "1"))
+    snap = _DawProjectAuditSnapshot(
+        tpl_sr=_detect_optional_template_sample_rate(root),
+        folder_count=len(topo.by_id),
+        has_master_channel=mmap.master_channel_id is not None,
+        external_ref_count=ext_count,
+        is_cubase_app=is_cubase_template_app(root),
+        donor_plugin_name=topo.donor_plugin_name,
+        has_calibrated_donor=topo.has_calibrated_donor,
+    )
+    if cache_key is not None:
+        store_cached_template_snapshot("dawproject", cache_key, snap)
+    return snap, None
 
 
 def _audit_blank_dawproject(
@@ -1182,37 +1241,18 @@ def audit_dawproject_template(
     path = Path(path_str)
     if not path.is_file():
         return DawprojectTemplateAudit(path_str, is_valid=False, errors=(f"Template not found: {path_str}",))
-    try:
-        with zipfile.ZipFile(path, "r") as zf:
-            names_lc = {m.replace("\\", "/").lower(): m for m in zf.namelist()}
-            try:
-                proj_bytes = read_dawproject_project_xml(zf)
-            except KeyError:
-                return DawprojectTemplateAudit(path_str, is_valid=False, errors=("Template ZIP missing project.xml.",))
-            root = ET.fromstring(proj_bytes)
+    snap, err = _load_dawproject_audit_snapshot(path, pref)
+    if snap is None:
+        return DawprojectTemplateAudit(path_str, is_valid=False, errors=(err or "Invalid DAWproject template.",))
 
-            def _read_member(rel: str) -> bytes | None:
-                actual = names_lc.get(rel.replace("\\", "/").lower())
-                return zf.read(actual) if actual else None
-
-            mmap = dawproject_xml_to_mixer_session(
-                root, _read_member, apply_trim_gain=True, preferred_trim_plugin=pref,
-            )
-            topo = _inspect_topology_from_root(root, mmap, path, preferred_trim_plugin=pref)
-    except (OSError, zipfile.BadZipFile, ET.ParseError, zlib.error, RuntimeError, NotImplementedError, ValueError) as exc:
-        return DawprojectTemplateAudit(path_str, is_valid=False, errors=(f"Invalid DAWproject template: {exc}",))
-
-    tpl_sr = _detect_optional_template_sample_rate(root)
-    ext_count, warnings = _collect_audit_warnings(
-        root,
-        mmap,
-        topo,
+    warnings = _collect_audit_warnings(
+        snap,
         _AuditCheckOptions(
             pref=pref,
             gain_mode=mode,
             insert_track_trim=eff_insert_trim,
             apply_trim_gain=apply_trim_gain,
-            tpl_sr=tpl_sr,
+            tpl_sr=snap.tpl_sr,
             track_sample_rates=track_sample_rates,
             track_channel_counts=track_channel_counts,
         ),
@@ -1220,12 +1260,12 @@ def audit_dawproject_template(
     return DawprojectTemplateAudit(
         template_path=path_str,
         is_valid=True,
-        sample_rate=tpl_sr,
-        folder_count=len(topo.by_id),
-        has_master_channel=mmap.master_channel_id is not None,
-        external_ref_count=ext_count,
-        donor_plugin_name=topo.donor_plugin_name,
-        has_calibrated_donor=topo.has_calibrated_donor,
+        sample_rate=snap.tpl_sr,
+        folder_count=snap.folder_count,
+        has_master_channel=snap.has_master_channel,
+        external_ref_count=snap.external_ref_count,
+        donor_plugin_name=snap.donor_plugin_name,
+        has_calibrated_donor=snap.has_calibrated_donor,
         warnings=warnings,
     )
 

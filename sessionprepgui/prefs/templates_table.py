@@ -29,7 +29,7 @@ from PySide6.QtWidgets import (
 from sessionpreplib.models import ParamSpec
 
 from ..controls import FormBrowseButton, FormDoubleSpinBox
-from .param_form import _PARAM_ROW_STYLE, _RowHelpButton, _build_tooltip
+from .param_form import _RowHelpButton, _build_tooltip
 
 _EDITABLE_FLAGS = (
     Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsEditable
@@ -99,12 +99,11 @@ class DawTemplatesTableWidget(QWidget):
         header_row.setObjectName("paramRowContainer")
         header_row.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         header_row.setProperty("selectedRow", False)
-        header_row.setStyleSheet(_PARAM_ROW_STYLE)
         hdr_lay = QHBoxLayout(header_row)
         hdr_lay.setContentsMargins(6, 4, 6, 4)
         hdr_lay.setSpacing(6)
         title_lbl = QLabel("<b>Mix Templates</b>", header_row)
-        title_lbl.setStyleSheet("background: transparent;")
+        title_lbl.setObjectName("paramRowName")
         help_btn = _RowHelpButton(self._spec.help_spec, header_row)
         tip = _build_tooltip(self._spec.help_spec)
         header_row.setToolTip(tip)

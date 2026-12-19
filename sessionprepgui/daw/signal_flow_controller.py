@@ -43,7 +43,7 @@ from sessionpreplib.signal_flow import GAIN_MODE_TRIM_AND_FADER
 
 from ..change_marker import set_tab_marker
 from ..state import WorkspaceState
-from .signal_flow_panel import SignalFlowPanel
+from .signal_flow_panel import SignalFlowPanel, _STACK_CONTENT
 
 log = logging.getLogger(__name__)
 
@@ -355,6 +355,8 @@ class SignalFlowController(QObject):
         self._stale_ids: set[str] = set()
         self._cancelled_ids: set[str] = set()
         self._pending_focus_bus: str | None = None
+        self._last_shown_graph_key: tuple[Any, ...] | None = None
+        self._last_shown_graph_ref: dict[str, Any] | None = None
 
         self._override_timer = QTimer(self)
         self._override_timer.setSingleShot(True)
@@ -385,6 +387,25 @@ class SignalFlowController(QObject):
                 worker.requestInterruption()
                 worker.wait()
 
+    def _clear_shown_graph_cache(self) -> None:
+        self._last_shown_graph_key = None
+        self._last_shown_graph_ref = None
+
+    def _shown_graph_key(self, dp_id: str, opts: dict[str, Any], staging_on: bool) -> tuple[Any, ...]:
+        has_cal = bool(
+            isinstance(self._current_topology, DawProjectTopologySummary)
+            and self._current_topology.has_calibrated_donor
+        )
+        return (
+            dp_id,
+            staging_on,
+            opts.get("fader_ceiling_db"),
+            opts.get("apply_trim_gain"),
+            opts.get("gain_mode"),
+            opts.get("trim_plugin"),
+            has_cal,
+        )
+
     def clear_workspace(self) -> None:
         self._override_timer.stop()
         self.cancel_preview(wait=False, restore_ui=False)
@@ -392,6 +413,7 @@ class SignalFlowController(QObject):
         self._cancelled_ids.clear()
         self._pending_focus_bus = None
         self._current_topology = None
+        self._clear_shown_graph_cache()
         self._update_tab_chrome(None, {})
         self._panel.show_empty(assigned_count=0, folder_count=0)
         self.signal_flow_updated.emit(None)
@@ -400,6 +422,7 @@ class SignalFlowController(QObject):
         self._override_timer.stop()
         self._pending_focus_bus = None
         self._current_topology = None
+        self._clear_shown_graph_cache()
         self.cancel_preview(wait=False, restore_ui=False)
 
     def active_protools_processor(self) -> ProToolsDawProcessor | None:
@@ -663,6 +686,7 @@ class SignalFlowController(QObject):
         if assigned == 0:
             dp_state.pop("signal_flow", None)
             self._stale_ids.discard(dp.id)
+            self._clear_shown_graph_cache()
             self._panel.show_empty(assigned_count=0, folder_count=0)
             self._update_tab_chrome(None, {})
             self.signal_flow_updated.emit(None)
@@ -681,12 +705,14 @@ class SignalFlowController(QObject):
                     staging_enabled=staging_on,
                 )
         else:
+            self._clear_shown_graph_cache()
             self._panel.show_empty(assigned_count=assigned, folder_count=folders, template_name=self._current_template_name())
             self._update_tab_chrome(None, {}, staging_enabled=bool(self._active_options().get("stage_bus_faders", True)))
 
     def sync_from_session(self) -> None:
         dp = self.active_signal_flow_processor()
         if dp is None:
+            self._clear_shown_graph_cache()
             self._update_tab_chrome(None, {})
             return
         if self._state.session is not None:
@@ -699,9 +725,18 @@ class SignalFlowController(QObject):
         opts = self._sync_panel_daw_context()
         staging_on = bool(opts.get("stage_bus_faders", True))
         if isinstance(graph_dict, dict):
-            self._panel.show_graph(graph_dict, staging_enabled=staging_on)
+            shown_key = self._shown_graph_key(dp.id, opts, staging_on)
+            if (
+                self._panel.stack.currentIndex() != _STACK_CONTENT
+                or self._last_shown_graph_ref is not graph_dict
+                or shown_key != self._last_shown_graph_key
+            ):
+                self._panel.show_graph(graph_dict, staging_enabled=staging_on)
+                self._last_shown_graph_ref = graph_dict
+                self._last_shown_graph_key = shown_key
             self._panel.set_stale(dp.id in self._stale_ids)
         else:
+            self._clear_shown_graph_cache()
             assigned, folders = self._assignment_counts()
             self._panel.show_empty(assigned_count=assigned, folder_count=folders, template_name=self._current_template_name())
         self._update_tab_chrome(
@@ -723,7 +758,14 @@ class SignalFlowController(QObject):
         staging_on = bool(opts.get("stage_bus_faders", True))
         if isinstance(graph_dict, dict):
             self._panel.show_graph(graph_dict, staging_enabled=staging_on)
+            if dp is not None:
+                self._last_shown_graph_ref = graph_dict
+                self._last_shown_graph_key = self._shown_graph_key(dp.id, opts, staging_on)
+            else:
+                self._clear_shown_graph_cache()
             self._panel.set_stale(False)
+        else:
+            self._clear_shown_graph_cache()
         self._update_tab_chrome(graph_dict, overrides if staging_on else {}, staging_enabled=staging_on)
         self.signal_flow_updated.emit(graph_dict if isinstance(graph_dict, dict) else None)
 
@@ -754,6 +796,7 @@ class SignalFlowController(QObject):
         opts = self._sync_panel_daw_context()
         assigned, _ = self._assignment_counts()
         if assigned == 0:
+            self._clear_shown_graph_cache()
             self._panel.show_empty(assigned_count=0, folder_count=0)
             return
         tpl_path = self._active_template_path()
@@ -779,6 +822,7 @@ class SignalFlowController(QObject):
                     f"Could not locate '{tpl_path or dp.name}'. Routing & Folders remains usable via PTSL cache, "
                     "and Create will still inspect the saved .ptx during session assembly."
                 )
+            self._clear_shown_graph_cache()
             self._panel.show_error("Offline Signal Flow preview unavailable — template file not found", detail)
             return
         self._override_timer.stop()
@@ -799,6 +843,7 @@ class SignalFlowController(QObject):
         worker.finished.connect(worker.deleteLater)
         self._worker = worker
         if not silent:
+            self._clear_shown_graph_cache()
             self._panel.show_busy(0, 0, "Summing template signal flow…")
         worker.start()
 
@@ -837,6 +882,7 @@ class SignalFlowController(QObject):
         worker = self._matches_active_worker(self.sender())
         if worker is None or worker.silent_refresh:
             return
+        self._clear_shown_graph_cache()
         self._panel.show_busy(current, total, message)
 
     @Slot(object)
@@ -855,6 +901,8 @@ class SignalFlowController(QObject):
         focus_bus = self._pending_focus_bus
         self._pending_focus_bus = None
         self._panel.show_graph(graph_dict, staging_enabled=staging_on, focus_bus=focus_bus)
+        self._last_shown_graph_ref = graph_dict
+        self._last_shown_graph_key = self._shown_graph_key(worker.processor_id, opts, staging_on)
         self._panel.set_stale(False)
         self._update_tab_chrome(graph_dict, pruned if staging_on else {}, staging_enabled=staging_on)
         self.signal_flow_updated.emit(graph_dict)
@@ -865,6 +913,7 @@ class SignalFlowController(QObject):
             return
         self._worker = None
         self._pending_focus_bus = None
+        self._clear_shown_graph_cache()
         self._panel.show_error(title, detail)
 
     @Slot()

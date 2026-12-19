@@ -330,6 +330,103 @@ STYLESHEET = """
         text-align: center; color: #dddddd; height: 20px;
     }
     QProgressBar::chunk { background-color: #2a6db5; border-radius: 3px; }
+""" + f"""
+    QFrame#settingsSectionCard {{
+        background-color: #242424;
+        border: 1px solid #383838;
+        border-radius: 4px;
+    }}
+    QFrame#settingsSectionHeader {{
+        background-color: #292929;
+        border: none;
+        border-bottom: 1px solid #383838;
+        border-top-left-radius: 3px;
+        border-top-right-radius: 3px;
+    }}
+    QFrame#settingsSectionHeader[collapsed="true"] {{
+        border-bottom: none;
+        border-bottom-left-radius: 3px;
+        border-bottom-right-radius: 3px;
+    }}
+    QLabel#settingsSectionTitle {{
+        color: {COLORS["heading"]};
+        background: transparent;
+    }}
+    QPushButton#sectionCollapseToggle {{
+        background: transparent;
+        border: 2px solid transparent;
+        border-radius: 2px;
+        color: {COLORS["heading"]};
+        text-align: left;
+        padding: 2px 4px;
+        font-weight: 600;
+    }}
+    QPushButton#sectionCollapseToggle:hover {{
+        background-color: #343434;
+    }}
+    QPushButton#sectionCollapseToggle[keyboardFocus="true"]:focus {{
+        border: 2px solid {COLORS["information"]};
+    }}
+    QFrame#paramRowContainer {{
+        background-color: transparent;
+        border: none;
+        border-left: 3px solid transparent;
+        border-radius: 3px;
+    }}
+    QFrame#paramRowContainer:hover {{
+        background-color: #2a2a2a;
+    }}
+    QFrame#paramRowContainer[selectedRow="true"] {{
+        background-color: #262e39;
+        border-left: 3px solid {COLORS["information"]};
+    }}
+    QLabel#paramRowName {{
+        background: transparent;
+    }}
+    QLabel#paramRowSubtext {{
+        color: {COLORS["metadata"]};
+        font-size: 8.5pt;
+        background: transparent;
+    }}
+    QPushButton#paramHelpButton {{
+        background-color: #2f2f2f;
+        color: {COLORS["metadata"]};
+        border: 1px solid #484848;
+        border-radius: 11px;
+        padding: 0;
+        font-size: 8.5pt;
+        font-weight: 600;
+    }}
+    QPushButton#paramHelpButton:hover {{
+        background-color: #3f3f3f;
+        color: {COLORS["heading"]};
+        border-color: {COLORS["information"]};
+    }}
+    QPushButton#paramHelpButton[keyboardFocus="true"]:focus {{
+        border: 2px solid {COLORS["information"]};
+    }}
+    QPushButton#settingsHelpToggle {{
+        background-color: #2f2f2f;
+        color: {COLORS["metadata"]};
+        border: 1px solid #484848;
+        border-radius: 13px;
+        padding: 0;
+        font-size: 9.5pt;
+        font-weight: 600;
+    }}
+    QPushButton#settingsHelpToggle:hover {{
+        background-color: #3f3f3f;
+        color: {COLORS["heading"]};
+        border-color: {COLORS["information"]};
+    }}
+    QPushButton#settingsHelpToggle:checked {{
+        background-color: #223447;
+        color: {COLORS["heading"]};
+        border: 1px solid {COLORS["information"]};
+    }}
+    QPushButton#settingsHelpToggle[keyboardFocus="true"]:focus {{
+        border: 2px solid {COLORS["information"]};
+    }}
 """
 
 STYLESHEET = (STYLESHEET

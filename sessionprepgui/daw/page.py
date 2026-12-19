@@ -93,6 +93,7 @@ class SessionAssemblyPage(QWidget):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        self._active_daw_mode_key: tuple[str, bool] | None = None
         self.main_layout = QVBoxLayout(self)
         self.main_layout.setContentsMargins(0, 0, 0, 0)
         self.main_layout.setSpacing(0)
@@ -452,6 +453,10 @@ class SessionAssemblyPage(QWidget):
 
     def set_daw_mode(self, mode: str, *, is_blank_project: bool = False) -> None:
         """Toggle right-pane tabs, summary bar, setup Column 4 header, and enriched folder tree."""
+        mode_key = (mode, bool(is_blank_project))
+        if mode_key == self._active_daw_mode_key:
+            return
+        self._active_daw_mode_key = mode_key
         caps = capabilities_for_mode(mode)
         enriched = caps.enriched_tree
         self.right_tabs.setTabEnabled(1, caps.supports_signal_flow)
@@ -476,9 +481,9 @@ class SessionAssemblyPage(QWidget):
         else:
             self.strip_bar.setVisible(self.strip_toggle_btn.isChecked())
         pane_border = f"1px solid {COLORS['border']}" if enriched else "none"
-        self.right_tabs.setStyleSheet(
-            f"QTabWidget::pane {{ border: none; border-top: {pane_border}; margin: 0; padding: 0; }}"
-        )
+        pane_css = f"QTabWidget::pane {{ border: none; border-top: {pane_border}; margin: 0; padding: 0; }}"
+        if self.right_tabs.styleSheet() != pane_css:
+            self.right_tabs.setStyleSheet(pane_css)
         self._routing_tab_layout.setContentsMargins(0, 6 if enriched else 0, 0, 0)
 
         hdr_item = self.setup_table.horizontalHeaderItem(4)
@@ -510,7 +515,7 @@ class SessionAssemblyPage(QWidget):
     def set_setup_gain_column_label(self, label: str) -> None:
         """Update Setup Table column 4 header text (e.g., ``Slot 1 Trim`` vs. ``Clip Gain``)."""
         hdr_item = self.setup_table.horizontalHeaderItem(4)
-        if hdr_item is not None:
+        if hdr_item is not None and hdr_item.text() != label:
             hdr_item.setText(label)
 
     def set_protools_mode(self, enabled: bool) -> None:

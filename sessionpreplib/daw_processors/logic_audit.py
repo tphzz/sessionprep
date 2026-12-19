@@ -413,6 +413,29 @@ def _build_audit_from_inspection(
     )
 
 
+def _validate_logic_bundle_data_cached(
+    bundle_path: Path,
+    *,
+    is_blank: bool,
+) -> _BundleInspection:
+    from .template_audit_cache import (
+        get_cached_template_snapshot,
+        logic_bundle_stat_signature,
+        store_cached_template_snapshot,
+    )
+
+    sig = logic_bundle_stat_signature(bundle_path)
+    cache_key = (is_blank, sig) if sig is not None else None
+    if cache_key is not None:
+        cached = get_cached_template_snapshot("logic", cache_key)
+        if isinstance(cached, _BundleInspection):
+            return cached
+    insp = _validate_logic_bundle_data(bundle_path, is_blank=is_blank)
+    if cache_key is not None and not insp.errors:
+        store_cached_template_snapshot("logic", cache_key, insp)
+    return insp
+
+
 def audit_logic_template(
     template_path: str,
     *,
@@ -429,7 +452,7 @@ def audit_logic_template(
                 "", False, is_blank_project=True,
                 errors=("Bundled blank Logic Pro seed (.logicx) was not found in sessionpreplib/res/.",),
             )
-        insp = _validate_logic_bundle_data(seed, is_blank=True)
+        insp = _validate_logic_bundle_data_cached(seed, is_blank=True)
         return _build_audit_from_inspection(
             str(seed), insp, is_blank_project=True,
             track_sample_rates=track_sample_rates, track_channel_counts=track_channel_counts,
@@ -446,7 +469,7 @@ def audit_logic_template(
             raw_path, False,
             errors=(f"Expected a .logicx Logic Pro project package directory, got: {os.path.basename(raw_path)}",),
         )
-    insp = _validate_logic_bundle_data(path, is_blank=False)
+    insp = _validate_logic_bundle_data_cached(path, is_blank=False)
     return _build_audit_from_inspection(
         raw_path, insp, is_blank_project=False,
         track_sample_rates=track_sample_rates, track_channel_counts=track_channel_counts,

@@ -704,7 +704,9 @@ def test_config_preview_auto_refreshes_and_repair_worker_preserves_unity_mode(qa
 
     win = SessionPrepWindow()
     try:
-        assert win.config_controller._signal_chain_previews
+        for daw_label in ("Pro Tools", "DAWproject", "REAPER", "Logic Pro", "Fender Studio Pro", "Cubase / Nuendo"):
+            assert win.config_controller.select_daw_processor_page(daw_label)
+        assert len(win.config_controller._signal_chain_previews) == 6
         win.state.preserve_incoming_balance = False
         qapp.processEvents()
         for prev in win.config_controller._signal_chain_previews:

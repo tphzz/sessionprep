@@ -478,23 +478,6 @@ def value_is_empty(val: Any) -> bool:
     return val == "(empty)"
 
 
-_PARAM_ROW_STYLE = f"""
-    QFrame#paramRowContainer {{
-        background-color: transparent;
-        border: none;
-        border-left: 3px solid transparent;
-        border-radius: 3px;
-    }}
-    QFrame#paramRowContainer:hover {{
-        background-color: #2a2a2a;
-    }}
-    QFrame#paramRowContainer[selectedRow="true"] {{
-        background-color: #262e39;
-        border-left: 3px solid {COLORS["information"]};
-    }}
-"""
-
-
 class _RowHelpButton(QPushButton):
     """Compact round inline ``?`` button (TabFocus only so clicks never leave a blue ring)."""
 
@@ -507,13 +490,6 @@ class _RowHelpButton(QPushButton):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setToolTip(f"Show help for {name} (F1)")
         self.setAccessibleName(f"Help for {name}")
-        self.setStyleSheet(
-            f"QPushButton#paramHelpButton {{ background-color: #2f2f2f; color: {COLORS['metadata']}; "
-            "border: 1px solid #484848; border-radius: 11px; padding: 0; font-size: 8.5pt; font-weight: 600; } "
-            f"QPushButton#paramHelpButton:hover {{ background-color: #3f3f3f; color: {COLORS['heading']}; "
-            f"border-color: {COLORS['information']}; }} "
-            f'QPushButton#paramHelpButton[keyboardFocus="true"]:focus {{ border: 2px solid {COLORS["information"]}; }}'
-        )
 
     def event(self, event) -> bool:
         if event.type() == QEvent.Type.ShortcutOverride and event.key() == Qt.Key.Key_Space:
@@ -771,9 +747,9 @@ class PathPicker(QWidget):
         if not self._embedded_in_row:
             assert name_lbl is not None
             sub = QLabel()
+            sub.setObjectName("paramRowSubtext")
             sub.setTextFormat(Qt.TextFormat.PlainText)
             sub.setWordWrap(True)
-            sub.setStyleSheet(f"color: {COLORS['metadata']}; font-size: 8.5pt;")
             outer.addWidget(sub)
             self._set_param_reference = partial(
                 _set_param_reference, spec, self._line_edit, name_lbl, sub, reset_btn, target=self)
@@ -829,7 +805,6 @@ def _build_param_row(
     row_container.setObjectName("paramRowContainer")
     row_container.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
     row_container.setProperty("selectedRow", False)
-    row_container.setStyleSheet(_PARAM_ROW_STYLE)
     param_box = QVBoxLayout(row_container)
     param_box.setContentsMargins(6, 4, 6, 4)
     param_box.setSpacing(2)
@@ -838,7 +813,7 @@ def _build_param_row(
     row.setContentsMargins(0, 0, 0, 0)
     row.setSpacing(6)
     name_label = QLabel(f"<b>{escape(str(spec.label))}</b>", row_container)
-    name_label.setStyleSheet("background: transparent;")
+    name_label.setObjectName("paramRowName")
     help_btn = _RowHelpButton(spec, row_container)
     row.addWidget(name_label, 0)
     row.addWidget(help_btn, 0)
@@ -863,9 +838,9 @@ def _build_param_row(
     param_box.addLayout(row)
 
     sub_label = QLabel(row_container)
+    sub_label.setObjectName("paramRowSubtext")
     sub_label.setTextFormat(Qt.TextFormat.PlainText)
     sub_label.setWordWrap(True)
-    sub_label.setStyleSheet(f"color: {COLORS['metadata']}; font-size: 8.5pt; background: transparent;")
     param_box.addWidget(sub_label)
 
     _set_widget_meta(w, "_param_row_widgets", (name_label, sub_label, reset_btn))

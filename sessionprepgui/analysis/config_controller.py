@@ -17,7 +17,6 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QSizePolicy,
     QSpinBox,
-    QStackedWidget,
     QTreeWidget,
     QVBoxLayout,
     QWidget,
@@ -37,12 +36,12 @@ from ..controls import (
     content_splitter,
     fit_navigation_pane,
     inset_pane,
-    settings_scroll_area,
 )
-from ..prefs.config_pages import _config_section_values
+from ..prefs.config_pages import _config_section_values, load_section_widgets
 from ..prefs.help_controller import SettingsHelpController
+from ..prefs.lazy_pages import LazyConfigPageBook, LazyStackedWidget
 from ..prefs.param_form import ConfigResetButton, _read_widget, _set_widget_value
-from ..prefs.param_widgets import build_config_pages, load_config_widgets
+from ..prefs.param_widgets import load_config_widgets
 from ..settings import build_defaults, save_config
 from ..shell import MainWindowShell
 from ..state import WorkspaceState
@@ -177,16 +176,18 @@ class SessionConfigController(QObject):
         self._detail_tabs = detail_tabs
         self._on_is_repair_pending_or_running = on_is_repair_pending_or_running
 
-        self.session_widgets: dict[str, list[tuple[str, QWidget]]] = {}
+        self.session_widgets: Any = {}
         self.session_page_index: dict[int, int] = {}
         self.session_item_keys: dict[int, str] = {}
         self.session_dirty_items: dict[str, Any] = {}
-        self.session_daw_custom_widgets: dict[str, Any] = {}
+        self.session_daw_custom_widgets: Any = {}
         self._signal_chain_previews: list[Any] = []
         self._loading_widgets = False
         self._state.gain_staging_mode_changed.connect(self._on_state_gain_staging_changed)
 
         self.page = self._build_tab()
+        if self._detail_tabs is not None:
+            self._detail_tabs.currentChanged.connect(self._on_detail_tab_changed)
 
     # ── UI construction ──────────────────────────────────────────────────
 
@@ -221,6 +222,7 @@ class SessionConfigController(QObject):
         if first:
             self.session_tree.setCurrentItem(first)
             self.help_controller.set_active_page(self.session_item_keys.get(id(first), "analysis"))
+        self.session_tree.currentItemChanged.connect(self._on_tree_selection)
         return page
 
     def _build_header(self) -> _ResponsiveSessionConfigHeader:
@@ -285,12 +287,11 @@ class SessionConfigController(QObject):
         self.session_tree.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         self.session_tree.header().setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
         self.session_tree.setColumnWidth(1, MARKER_COLUMN_WIDTH)
-        self.session_tree.currentItemChanged.connect(self._on_tree_selection)
         splitter.addWidget(
             inset_pane(self.session_tree, (0, DETAIL_TAB_INSET, DETAIL_TAB_INSET, DETAIL_TAB_INSET))
         )
 
-        self.session_stack = QStackedWidget()
+        self.session_stack = LazyStackedWidget()
         splitter.addWidget(inset_pane(self.session_stack, (0, 0, 0, DETAIL_TAB_INSET)))
         splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
@@ -298,41 +299,74 @@ class SessionConfigController(QObject):
         return splitter
 
     def _build_session_pages(self) -> None:
-        def _register_page(tree_item: Any, page: QWidget, dirty_key: str | None = None) -> None:
-            idx = self.session_stack.addWidget(settings_scroll_area(page))
-            self.session_page_index[id(tree_item)] = idx
-            preview = getattr(page, "_signal_chain_preview", None)
-            if preview is not None and hasattr(preview, "set_gain_staging_mode_provider"):
-                if hasattr(preview, "set_caption_context"):
-                    preview.set_caption_context("session")
-                preview.set_gain_staging_mode_provider(lambda: self._state.gain_staging_mode)
-                preview.gain_staging_switch_requested.connect(self.gain_staging_mode_requested.emit)
-                preview.balance_switch_requested.connect(lambda: self.balance_toggle_requested.emit(True))
-                self._signal_chain_previews.append(preview)
-            elif preview is not None and hasattr(preview, "set_preserve_balance_provider"):
-                preview.set_preserve_balance_provider(lambda: self._state.preserve_incoming_balance)
-                preview.balance_switch_requested.connect(lambda: self.balance_toggle_requested.emit(True))
-                self._signal_chain_previews.append(preview)
-            if dirty_key:
-                self.session_dirty_items[dirty_key] = tree_item
-                self.session_item_keys[id(tree_item)] = dirty_key
-                self.help_controller.register_page(
-                    dirty_key,
-                    page,
-                    tree_item.text(0),
-                    self.session_widgets.get(dirty_key, []),
-                    tree_item=tree_item,
-                )
-
-        self.session_daw_custom_widgets = build_config_pages(
+        self._session_book = LazyConfigPageBook(
             self.session_tree,
-            self._state.active_preset(),
-            self.session_widgets,
-            _register_page,
+            self.session_stack,
+            preset_provider=self._state.effective_session_config,
+            on_section_built=self._on_session_section_built,
             on_reset=self.on_session_config_field_reset,
             session_local=True,
         )
-        self._connect_dirty_signals()
+        self.session_page_index = self._session_book.page_index
+        self.session_dirty_items = self._session_book.items_by_key
+        self.session_item_keys = self._session_book.item_keys
+        self.session_widgets = self._session_book.widgets
+        self.session_daw_custom_widgets = self._session_book.daw_custom_widgets
+        self.help_controller.set_before_filter_hook(self._session_book.materialize_all)
+
+    def _on_detail_tab_changed(self, index: int) -> None:
+        if index != _TAB_SESSION:
+            return
+        cur = self.session_tree.currentItem()
+        if cur is not None:
+            self._session_book.materialize_item(cur)
+            key = self.session_item_keys.get(id(cur))
+            if key:
+                self.help_controller.set_active_page(key)
+
+    def _on_session_section_built(
+        self,
+        section_key: str,
+        tree_item: Any,
+        page: QWidget,
+        section_widgets: list[tuple[str, QWidget]],
+        custom_widget: Any,
+    ) -> None:
+        self._loading_widgets = True
+        try:
+            load_section_widgets(
+                section_key,
+                section_widgets,
+                self._state.effective_session_config(),
+                custom_widget,
+                reference_preset=self._state.active_preset(),
+            )
+        finally:
+            self._loading_widgets = False
+        preview = getattr(page, "_signal_chain_preview", None)
+        if preview is not None and hasattr(preview, "set_gain_staging_mode_provider"):
+            if hasattr(preview, "set_caption_context"):
+                preview.set_caption_context("session")
+            preview.set_gain_staging_mode_provider(lambda: self._state.gain_staging_mode)
+            preview.gain_staging_switch_requested.connect(self.gain_staging_mode_requested.emit)
+            preview.balance_switch_requested.connect(lambda: self.balance_toggle_requested.emit(True))
+            self._signal_chain_previews.append(preview)
+            if hasattr(preview, "refresh"):
+                preview.refresh()
+        elif preview is not None and hasattr(preview, "set_preserve_balance_provider"):
+            preview.set_preserve_balance_provider(lambda: self._state.preserve_incoming_balance)
+            preview.balance_switch_requested.connect(lambda: self.balance_toggle_requested.emit(True))
+            self._signal_chain_previews.append(preview)
+            if hasattr(preview, "refresh"):
+                preview.refresh()
+        self.help_controller.register_page(
+            section_key,
+            page,
+            tree_item.text(0),
+            section_widgets,
+            tree_item=tree_item,
+        )
+        self._connect_section_dirty_signals(section_key, section_widgets, custom_widget)
 
     def _on_tree_selection(self, current: Any, _previous: Any) -> None:
         if current is None:
@@ -433,15 +467,20 @@ class SessionConfigController(QObject):
             self._loading_widgets = False
         self.apply_session_config_edit(old_config)
 
-    def _connect_dirty_signals(self) -> None:
-        for section, widgets in self.session_widgets.items():
-            prefix = "presentation" if section == "_presentation" else section
-            for key, widget in widgets:
-                self._connect_widget_dirty_signal(f"{prefix}.{key}", widget)
-        for processor_id, widget in self.session_daw_custom_widgets.items():
+    def _connect_section_dirty_signals(
+        self,
+        section: str,
+        widgets: list[tuple[str, QWidget]],
+        custom_widget: Any = None,
+    ) -> None:
+        prefix = "presentation" if section == "_presentation" else section
+        for key, widget in widgets:
+            self._connect_widget_dirty_signal(f"{prefix}.{key}", widget)
+        if custom_widget is not None and section.startswith("daw_processors."):
+            processor_id = section.removeprefix("daw_processors.")
             path = f"daw_processors.{processor_id}.{processor_id}_templates"
-            widget.templates_changed.connect(
-                lambda p=path, w=widget: self.on_session_config_value_changed(p, w.get_templates())
+            custom_widget.templates_changed.connect(
+                lambda p=path, w=custom_widget: self.on_session_config_value_changed(p, w.get_templates())
             )
 
     def _connect_widget_dirty_signal(self, path: str, widget: Any) -> None:

@@ -965,9 +965,9 @@ class SessionPrepWindow(QMainWindow):
                 section = "daw_processors.protools"
             self._on_preferences(initial_preset_section=section)
             return
+        self._config_ctrl.select_daw_processor_page(daw_name or "Pro Tools")
         self._phase_tabs.setCurrentIndex(_PHASE_ANALYSIS)
         self._phase2_page.detail_tabs.setCurrentIndex(_TAB_SESSION)
-        self._config_ctrl.select_daw_processor_page(daw_name or "Pro Tools")
 
     @Slot()
     def _open_protools_session_config(self) -> None:

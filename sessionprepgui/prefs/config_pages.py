@@ -594,6 +594,51 @@ def install_dawproject_trim_wiring(widgets: list[tuple[str, QWidget]]) -> Callab
     return apply_state
 
 
+def attach_daw_prefs_widgets(
+    processor_id: str,
+    pg: QWidget,
+    section_cfg: dict[str, Any],
+    dp_widgets: list[tuple[str, QWidget]],
+) -> TemplateEditorWidget | None:
+    """Attach templates table, trim/strip wiring, and signal-chain preview for one DAW section."""
+    if processor_id == "dawproject":
+        tpl_widget = DawProjectTemplatesWidget()
+        tpl_widget.set_templates(section_cfg.get("dawproject_templates", []))
+        cards = getattr(pg, "_section_cards", {})
+        general_card = cards.get("General & Mix Templates")
+        if general_card is not None:
+            general_card.add_extra_widget(tpl_widget)
+        else:
+            pg_layout = pg.layout()
+            if isinstance(pg_layout, QVBoxLayout):
+                pg_layout.insertWidget(pg_layout.count() - 1, tpl_widget)
+        pg._extra_help_widgets = [tpl_widget]  # type: ignore[attr-defined]
+        install_dawproject_trim_wiring(dp_widgets)
+        install_strip_silence_wiring(pg, dp_widgets, prefix="dawproject_strip_")
+        dp_preview = build_dawproject_signal_chain_preview(dp_widgets)
+        gain_card = cards.get("Gain Staging & Slot 1 VST3 Trim")
+        if gain_card is not None:
+            gain_card.add_extra_widget(dp_preview)
+        pg._signal_chain_preview = dp_preview  # type: ignore[attr-defined]
+        return tpl_widget
+    if processor_id == "protools":
+        pt_widget = ProToolsTemplatesWidget()
+        pt_widget.set_templates(section_cfg.get("protools_templates", []))
+        install_protools_mode_wiring(pg, dp_widgets, pt_widget)
+        install_protools_strip_silence_wiring(pg, dp_widgets)
+        install_protools_trim_plugin_wiring(pg, dp_widgets)
+        return pt_widget
+    if processor_id == "reaper":
+        return _attach_reaper_prefs_widgets(pg, section_cfg, dp_widgets)
+    if processor_id == "logic":
+        return _attach_logic_prefs_widgets(pg, section_cfg, dp_widgets)
+    if processor_id == "studiopro":
+        return _attach_studiopro_prefs_widgets(pg, section_cfg, dp_widgets)
+    if processor_id == "cubase":
+        return _attach_cubase_prefs_widgets(pg, section_cfg, dp_widgets)
+    return None
+
+
 def _register_daw_pages(
     tree,
     preset: dict[str, Any],
@@ -619,49 +664,11 @@ def _register_daw_pages(
         child = QTreeWidgetItem(daw_parent, [dp.name])
         section_key = f"daw_processors.{dp.id}"
         pg = build_page(section_key, params)
-        if dp.id == "dawproject":
-            tpl_widget = DawProjectTemplatesWidget()
-            tpl_widget.set_templates(dp_sections.get(dp.id, {}).get("dawproject_templates", []))
-            daw_custom_widgets["dawproject"] = tpl_widget
-            cards = getattr(pg, "_section_cards", {})
-            general_card = cards.get("General & Mix Templates")
-            if general_card is not None:
-                general_card.add_extra_widget(tpl_widget)
-            else:
-                pg.layout().insertWidget(pg.layout().count() - 1, tpl_widget)
-            pg._extra_help_widgets = [tpl_widget]
-            dp_widgets = widgets_dict.get(section_key, [])
-            install_dawproject_trim_wiring(dp_widgets)
-            install_strip_silence_wiring(pg, dp_widgets, prefix="dawproject_strip_")
-            dp_preview = build_dawproject_signal_chain_preview(dp_widgets)
-            gain_card = cards.get("Gain Staging & Slot 1 VST3 Trim")
-            if gain_card is not None:
-                gain_card.add_extra_widget(dp_preview)
-            pg._signal_chain_preview = dp_preview
-        elif dp.id == "protools":
-            pt_widget = ProToolsTemplatesWidget()
-            pt_widget.set_templates(dp_sections.get(dp.id, {}).get("protools_templates", []))
-            daw_custom_widgets["protools"] = pt_widget
-            pt_widgets = widgets_dict.get(section_key, [])
-            install_protools_mode_wiring(pg, pt_widgets, pt_widget)
-            install_protools_strip_silence_wiring(pg, pt_widgets)
-            install_protools_trim_plugin_wiring(pg, pt_widgets)
-        elif dp.id == "reaper":
-            daw_custom_widgets["reaper"] = _attach_reaper_prefs_widgets(
-                pg, dp_sections.get(dp.id, {}), widgets_dict.get(section_key, [])
-            )
-        elif dp.id == "logic":
-            daw_custom_widgets["logic"] = _attach_logic_prefs_widgets(
-                pg, dp_sections.get(dp.id, {}), widgets_dict.get(section_key, [])
-            )
-        elif dp.id == "studiopro":
-            daw_custom_widgets["studiopro"] = _attach_studiopro_prefs_widgets(
-                pg, dp_sections.get(dp.id, {}), widgets_dict.get(section_key, [])
-            )
-        elif dp.id == "cubase":
-            daw_custom_widgets["cubase"] = _attach_cubase_prefs_widgets(
-                pg, dp_sections.get(dp.id, {}), widgets_dict.get(section_key, [])
-            )
+        custom = attach_daw_prefs_widgets(
+            dp.id, pg, dp_sections.get(dp.id, {}), widgets_dict.get(section_key, [])
+        )
+        if custom is not None:
+            daw_custom_widgets[dp.id] = custom
         register_page(child, pg, section_key)
     return daw_custom_widgets
 
@@ -845,6 +852,31 @@ def _section_hidden_store(widgets: list[tuple[str, QWidget]]) -> HiddenParamStor
     return None
 
 
+def load_section_widgets(
+    section: str,
+    widgets: list[tuple[str, QWidget]],
+    preset: dict[str, Any],
+    custom_widget: TemplateEditorWidget | None = None,
+    *,
+    reference_preset: dict[str, Any] | None = None,
+) -> None:
+    """Load values and optional preset references for a single config section."""
+    values = _config_section_values(preset, section)
+    reference = None if reference_preset is None else _config_section_values(reference_preset, section)
+    hidden_store = _section_hidden_store(widgets)
+    if hidden_store is not None:
+        hidden_store.load(values)
+    for key, widget in widgets:
+        if reference is not None:
+            widget._set_param_reference(  # type: ignore[attr-defined]
+                preset_value=reference.get(key, widget._param_spec.default)  # type: ignore[attr-defined]
+            )
+        _set_widget_value(widget, values.get(key, widget._param_spec.default))  # type: ignore[attr-defined]
+    if custom_widget is not None and section.startswith("daw_processors."):
+        processor_id = section.removeprefix("daw_processors.")
+        custom_widget.set_templates(values.get(f"{processor_id}_templates", []))
+
+
 def load_config_widgets(
     widgets_dict: dict,
     preset: dict[str, Any],
@@ -853,22 +885,64 @@ def load_config_widgets(
     reference_preset: dict[str, Any] | None = None,
 ) -> None:
     """Load editor values and optionally refresh their selected-preset reference."""
-    for section, widgets in widgets_dict.items():
-        values = _config_section_values(preset, section)
-        reference = (None if reference_preset is None
-                     else _config_section_values(reference_preset, section))
-        hidden_store = _section_hidden_store(widgets)
-        if hidden_store is not None:
-            hidden_store.load(values)
-        for key, widget in widgets:
-            if reference is not None:
-                widget._set_param_reference(
-                    preset_value=reference.get(key, widget._param_spec.default))
-            _set_widget_value(widget, values.get(key, widget._param_spec.default))
+    built_w = getattr(widgets_dict, "built_items", None)
+    widget_items = built_w() if callable(built_w) else widgets_dict.items()
+    for section, widgets in widget_items:
+        load_section_widgets(section, widgets, preset, reference_preset=reference_preset)
 
-    for processor_id, widget in (daw_custom_widgets or {}).items():
-        values = _config_section_values(preset, f"daw_processors.{processor_id}")
-        widget.set_templates(values.get(f"{processor_id}_templates", []))
+    if daw_custom_widgets:
+        built_c = getattr(daw_custom_widgets, "built_items", None)
+        custom_items = built_c() if callable(built_c) else daw_custom_widgets.items()
+        for processor_id, widget in custom_items:
+            values = _config_section_values(preset, f"daw_processors.{processor_id}")
+            widget.set_templates(values.get(f"{processor_id}_templates", []))
+
+
+def read_section_values(
+    fields: list[tuple[str, QWidget]],
+    *,
+    custom_widget: TemplateEditorWidget | None = None,
+    processor_id: str | None = None,
+) -> dict[str, Any]:
+    """Read widget values (plus hidden params and optional template table) for one section."""
+    hidden_store = _section_hidden_store(fields)
+    out: dict[str, Any] = hidden_store.dump() if hidden_store is not None else {}
+    for key, widget in fields:
+        out[key] = _read_widget(widget)
+    if custom_widget is not None and processor_id:
+        out[f"{processor_id}_templates"] = custom_widget.get_templates()
+    return out
+
+
+def merge_config_widgets(
+    target_preset: dict[str, Any],
+    widgets_dict: dict,
+    daw_custom_widgets: dict[str, TemplateEditorWidget] | None = None,
+) -> None:
+    """Merge only built section widgets into *target_preset*, preserving unbuilt sections verbatim."""
+    built_w = getattr(widgets_dict, "built_items", None)
+    widget_items = list(built_w() if callable(built_w) else widgets_dict.items())
+    built_c = getattr(daw_custom_widgets, "built_items", None) if daw_custom_widgets is not None else None
+    custom_map: dict[str, TemplateEditorWidget] = (
+        dict(built_c()) if callable(built_c) else dict(daw_custom_widgets or {})
+    )
+
+    for section, fields in widget_items:
+        if section == "analysis":
+            target_preset["analysis"] = read_section_values(fields)
+        elif section == "_presentation":
+            target_preset["presentation"] = read_section_values(fields)
+        elif section.startswith("detectors."):
+            det_id = section.removeprefix("detectors.")
+            target_preset.setdefault("detectors", {})[det_id] = read_section_values(fields)
+        elif section.startswith("processors."):
+            proc_id = section.removeprefix("processors.")
+            target_preset.setdefault("processors", {})[proc_id] = read_section_values(fields)
+        elif section.startswith("daw_processors."):
+            dp_id = section.removeprefix("daw_processors.")
+            target_preset.setdefault("daw_processors", {})[dp_id] = read_section_values(
+                fields, custom_widget=custom_map.get(dp_id), processor_id=dp_id
+            )
 
 
 def read_config_widgets(
@@ -882,26 +956,19 @@ def read_config_widgets(
     if daw_custom_widgets is None:
         daw_custom_widgets = {}
 
-    def _read_section(fields: list[tuple[str, QWidget]]) -> dict[str, Any]:
-        hidden_store = _section_hidden_store(fields)
-        out: dict[str, Any] = hidden_store.dump() if hidden_store is not None else {}
-        for key, widget in fields:
-            out[key] = _read_widget(widget)
-        return out
-
     cfg: dict[str, Any] = {}
-    cfg["analysis"] = _read_section(widgets_dict.get("analysis", []))
-    cfg["presentation"] = _read_section(widgets_dict.get("_presentation", []))
+    cfg["analysis"] = read_section_values(widgets_dict.get("analysis", []))
+    cfg["presentation"] = read_section_values(widgets_dict.get("_presentation", []))
 
     detectors: dict[str, dict] = {}
     for det in default_detectors():
         wkey = f"detectors.{det.id}"
         if wkey in widgets_dict:
-            detectors[det.id] = _read_section(widgets_dict[wkey])
+            detectors[det.id] = read_section_values(widgets_dict[wkey])
     cfg["detectors"] = detectors
 
     cfg["processors"] = {
-        section.removeprefix("processors."): _read_section(fields)
+        section.removeprefix("processors."): read_section_values(fields)
         for section, fields in widgets_dict.items() if section.startswith("processors.")
     }
 
@@ -910,12 +977,11 @@ def read_config_widgets(
         wkey = f"daw_processors.{dp.id}"
         if wkey not in widgets_dict:
             continue
-        section = _read_section(widgets_dict[wkey])
-
-        if dp.id in daw_custom_widgets:
-            section[f"{dp.id}_templates"] = daw_custom_widgets[dp.id].get_templates()
-
-        daw_procs[dp.id] = section
+        daw_procs[dp.id] = read_section_values(
+            widgets_dict[wkey],
+            custom_widget=daw_custom_widgets.get(dp.id),
+            processor_id=dp.id,
+        )
     cfg["daw_processors"] = daw_procs
 
     return cfg

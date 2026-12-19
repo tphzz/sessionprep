@@ -10,6 +10,13 @@ from pathlib import Path
 
 import songlib
 from songlib.constants import MIXTOOL_CLASS_ID, VALID_SONG_BIT_DEPTHS, VALID_SONG_SAMPLE_RATES
+from songlib.lowlevel import read_file_bounded
+
+from .template_audit_cache import (
+    file_stat_signature,
+    get_cached_template_snapshot,
+    store_cached_template_snapshot,
+)
 
 STUDIOPRO_DEFAULT_PAN_LAW_DB = -3.0
 STUDIOPRO_FADER_MAX_DB = 10.0
@@ -112,12 +119,26 @@ def _is_clean_slot1_mixtool(ch: songlib.SongChannel) -> bool:
     return True
 
 
+@dataclass(frozen=True)
+class _StudioProTemplateSnapshot:
+    """Immutable file-level metadata extracted from a validated ``.song`` template."""
+
+    generator: str
+    tpl_sr: int
+    tpl_bd: int
+    has_existing_audio: bool
+    pan_law_db: float
+    track_count: int
+    folder_count: int
+    bus_count: int
+    vca_count: int
+    blocked_slot1_buses: tuple[str, ...]
+
+
 def _collect_template_warnings(
-    song: songlib.SongSession,
+    snap: _StudioProTemplateSnapshot,
     *,
-    tpl_sr: int,
     target_sr: int,
-    has_existing_audio: bool,
     trim_plugin: str,
     stage_bus_faders: bool,
     track_sample_rates: tuple[int, ...],
@@ -127,10 +148,10 @@ def _collect_template_warnings(
     mismatched = sorted({int(r) for r in track_sample_rates if r > 0 and int(r) != target_sr})
     if mismatched:
         rates_str = ", ".join(f"{r} Hz" for r in mismatched)
-        if has_existing_audio:
+        if snap.has_existing_audio:
             warnings.append(
-                f"Sample-rate mismatch: template contains pre-existing audio at {tpl_sr} Hz while "
-                f"assigned tracks use {rates_str} (staged WAVs in Media/ will be resampled to {tpl_sr} Hz)."
+                f"Sample-rate mismatch: template contains pre-existing audio at {snap.tpl_sr} Hz while "
+                f"assigned tracks use {rates_str} (staged WAVs in Media/ will be resampled to {snap.tpl_sr} Hz)."
             )
         else:
             warnings.append(
@@ -142,21 +163,13 @@ def _collect_template_warnings(
             "One or more assigned tracks exceed stereo (>2 channels); Fender Studio Pro audio "
             "tracks created offline support mono (1 ch) or stereo (2 ch) WAVs."
         )
-    if stage_bus_faders and trim_plugin == "mixtool":
-        blocked = [
-            ch.label or ch.name
-            for ch in song.channels
-            if ch.kind in _AUDIO_BUS_KINDS
-            and any(not ins.post_fader and ins.slot_index == 0 for ins in ch.inserts)
-            and not _is_clean_slot1_mixtool(ch)
-        ]
-        if blocked:
-            sample = ", ".join(blocked[:4])
-            more = f" (+{len(blocked) - 4} more)" if len(blocked) > 4 else ""
-            warnings.append(
-                f"Slot 1 is occupied by a non-Mixtool insert on bus(es): {sample}{more}. "
-                "Switch Pre-Insert Trim to 'Channel Input Trim (Built-in InputFX)' or free Slot 1."
-            )
+    if stage_bus_faders and trim_plugin == "mixtool" and snap.blocked_slot1_buses:
+        sample = ", ".join(snap.blocked_slot1_buses[:4])
+        more = f" (+{len(snap.blocked_slot1_buses) - 4} more)" if len(snap.blocked_slot1_buses) > 4 else ""
+        warnings.append(
+            f"Slot 1 is occupied by a non-Mixtool insert on bus(es): {sample}{more}. "
+            "Switch Pre-Insert Trim to 'Channel Input Trim (Built-in InputFX)' or free Slot 1."
+        )
     return warnings
 
 
@@ -200,12 +213,18 @@ def _audit_blank_project(
 
 
 def _validate_template_song(path: Path) -> tuple[songlib.SongSession | None, list[str]]:
-    check = songlib.check_song_archive(path)
+    # Read from disk once through songlib's local-path and max-size guards before
+    # running archive CRC/member validation and XML parsing on the in-memory bytes.
+    try:
+        raw = read_file_bounded(path, label="Fender Studio Pro .song template")
+    except (OSError, songlib.SongValidationError, songlib.SongCorruptFileError) as exc:
+        return None, [f"Could not read Fender Studio Pro .song template: {exc}"]
+    check = songlib.check_song_archive(raw)
     if not check.is_valid:
         errs = list(check.errors) if check.errors else [f"Invalid .song archive: {path.name}"]
         return None, errs
     try:
-        song = songlib.SongSession.open(path)
+        song = songlib.SongSession.from_bytes(raw, source_path=str(path))
     except Exception as exc:
         return None, [f"Could not parse Fender Studio Pro .song template: {exc}"]
     errors: list[str] = []
@@ -217,6 +236,46 @@ def _validate_template_song(path: Path) -> tuple[songlib.SongSession | None, lis
     if not folders and not buses:
         errors.append("Template has no Folder Tracks or Group Bus channels to assign tracks into.")
     return song, errors
+
+
+def _load_studiopro_template_snapshot(
+    path: Path,
+) -> tuple[_StudioProTemplateSnapshot | None, list[str]]:
+    sig = file_stat_signature(path)
+    if sig is not None:
+        cached = get_cached_template_snapshot("studiopro", sig)
+        if isinstance(cached, _StudioProTemplateSnapshot):
+            return cached, []
+
+    song, errors = _validate_template_song(path)
+    if song is None or errors:
+        return None, errors
+
+    tpl_sr = int(song.info.sample_rate) if (song.info.sample_rate and song.info.sample_rate > 0) else 48000
+    tpl_bd = int(song.info.bit_depth) if (song.info.bit_depth and song.info.bit_depth > 0) else 24
+    pan_law = float(song.info.pan_law_db) if song.info.pan_law_db is not None else STUDIOPRO_DEFAULT_PAN_LAW_DB
+    blocked_buses = tuple(
+        ch.label or ch.name
+        for ch in song.channels
+        if ch.kind in _AUDIO_BUS_KINDS
+        and any(not ins.post_fader and ins.slot_index == 0 for ins in ch.inserts)
+        and not _is_clean_slot1_mixtool(ch)
+    )
+    snap = _StudioProTemplateSnapshot(
+        generator=song.info.generator or "",
+        tpl_sr=tpl_sr,
+        tpl_bd=tpl_bd,
+        has_existing_audio=song_has_existing_audio(song),
+        pan_law_db=pan_law,
+        track_count=len(song.tracks),
+        folder_count=sum(1 for t in song.tracks if t.tag == "FolderTrack"),
+        bus_count=sum(1 for c in song.channels if c.kind in _AUDIO_BUS_KINDS),
+        vca_count=sum(1 for c in song.channels if c.kind in _VCA_KINDS),
+        blocked_slot1_buses=blocked_buses,
+    )
+    if sig is not None:
+        store_cached_template_snapshot("studiopro", sig, snap)
+    return snap, []
 
 
 @dataclass(frozen=True)
@@ -259,47 +318,38 @@ def audit_studiopro_template(
             errors=(f"Expected a .song Fender Studio Pro file, got: {os.path.basename(raw_path)}",),
         )
 
-    song, errors = _validate_template_song(path)
-    if song is None or errors:
+    snap, errors = _load_studiopro_template_snapshot(path)
+    if snap is None or errors:
         return StudioProTemplateAudit(raw_path, False, errors=tuple(errors))
 
-    tpl_sr = int(song.info.sample_rate) if (song.info.sample_rate and song.info.sample_rate > 0) else 48000
-    tpl_bd = int(song.info.bit_depth) if (song.info.bit_depth and song.info.bit_depth > 0) else 24
-    has_audio = song_has_existing_audio(song)
     target_sr = resolve_target_studiopro_samplerate(
-        track_sample_rates, template_sr=tpl_sr, has_existing_audio=has_audio
+        track_sample_rates, template_sr=snap.tpl_sr, has_existing_audio=snap.has_existing_audio
     )
     target_bd = resolve_target_studiopro_bit_depth(
-        track_bit_depths, template_bit_depth=tpl_bd, has_existing_audio=has_audio
+        track_bit_depths, template_bit_depth=snap.tpl_bd, has_existing_audio=snap.has_existing_audio
     )
     warnings = _collect_template_warnings(
-        song,
-        tpl_sr=tpl_sr,
+        snap,
         target_sr=target_sr,
-        has_existing_audio=has_audio,
         trim_plugin=(trim_plugin or "input_fx").strip().lower(),
         stage_bus_faders=stage_bus_faders,
         track_sample_rates=track_sample_rates,
         track_channel_counts=track_channel_counts,
     )
-    pan_law = float(song.info.pan_law_db) if song.info.pan_law_db is not None else STUDIOPRO_DEFAULT_PAN_LAW_DB
-    folder_count = sum(1 for t in song.tracks if t.tag == "FolderTrack")
-    bus_count = sum(1 for c in song.channels if c.kind in _AUDIO_BUS_KINDS)
-    vca_count = sum(1 for c in song.channels if c.kind in _VCA_KINDS)
     return StudioProTemplateAudit(
         template_path=raw_path,
         is_valid=True,
         warnings=tuple(warnings),
         is_blank_project=False,
-        generator=song.info.generator or "",
-        template_samplerate=tpl_sr,
-        template_bit_depth=tpl_bd,
+        generator=snap.generator,
+        template_samplerate=snap.tpl_sr,
+        template_bit_depth=snap.tpl_bd,
         effective_target_samplerate=target_sr,
         effective_target_bit_depth=target_bd,
-        has_existing_audio=has_audio,
-        pan_law_db=pan_law,
-        track_count=len(song.tracks),
-        folder_count=folder_count,
-        bus_count=bus_count,
-        vca_count=vca_count,
+        has_existing_audio=snap.has_existing_audio,
+        pan_law_db=snap.pan_law_db,
+        track_count=snap.track_count,
+        folder_count=snap.folder_count,
+        bus_count=snap.bus_count,
+        vca_count=snap.vca_count,
     )
