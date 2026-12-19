@@ -326,7 +326,7 @@ class ProToolsDawProcessor(DawProcessor):
             "protools_template_create_timeout", 60.0
         )
         self._auto_route_folders: bool = bool(config.get("protools_auto_route_folders", True))
-        self._gain_mode: str = str(config.get("protools_gain_mode", GAIN_MODE_CLIP_AND_FADER))
+        self._gain_mode: str = GAIN_MODE_CLIP_AND_FADER
         self._trim_plugin: str = str(config.get("protools_trim_plugin", "auto") or "auto").strip().lower()
         self._auto_group_folders: bool = bool(config.get("protools_auto_group_folders", True))
         self._link_template_vcas: bool = bool(config.get("protools_link_template_vcas", True))

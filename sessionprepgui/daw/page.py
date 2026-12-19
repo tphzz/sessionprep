@@ -410,26 +410,6 @@ class SessionAssemblyPage(QWidget):
         banner.hide()
         return banner
 
-    @staticmethod
-    def _build_amber_notice_banner(object_name: str) -> tuple[QWidget, ElidingBannerLabel]:
-        banner = QWidget()
-        banner.setObjectName(object_name)
-        banner.setFixedHeight(28)
-        banner.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        banner.setStyleSheet(
-            f"QWidget#{object_name} {{ background-color: rgba(230, 162, 60, 26); "
-            f"border: 1px solid rgba(230, 162, 60, 115); "
-            f"border-left: 3px solid {COLORS['attention']}; border-radius: 2px; }}"
-        )
-        lay = QHBoxLayout(banner)
-        lay.setContentsMargins(8, 0, 8, 0)
-        lay.setSpacing(6)
-        label = ElidingBannerLabel("", banner)
-        label.setStyleSheet(f"border: none; background: transparent; color: {COLORS['attention']};")
-        lay.addWidget(label, 1)
-        banner.hide()
-        return banner, label
-
     def _build_routing_tab(self) -> QWidget:
         tab = QWidget()
         self._routing_tab_layout = QVBoxLayout(tab)
@@ -458,11 +438,6 @@ class SessionAssemblyPage(QWidget):
         self.no_donor_banner = CollapsibleAuditBanner("dawNoDonorBanner", tab)
         self.no_donor_label = self.no_donor_banner.summary_label
         self._routing_tab_layout.addWidget(self.no_donor_banner)
-
-        self.gain_staging_warning_banner, self.gain_staging_warning_label = self._build_amber_notice_banner(
-            "dawGainStagingWarningBanner"
-        )
-        self._routing_tab_layout.addWidget(self.gain_staging_warning_banner)
 
         self.folder_tree = _FolderDropTree()
         self.folder_tree.setHeaderLabels(["Folder / Track"])
@@ -556,20 +531,6 @@ class SessionAssemblyPage(QWidget):
     def set_dawproject_donor_warning(self, message: str, *, is_blank_project: bool = False) -> None:
         """Show or hide the amber DAWproject donor / audit inline notice."""
         self.no_donor_banner.set_plain_warning(message, is_blank_project=is_blank_project)
-
-    def set_gain_staging_warning(self, message: str, *, tooltip: str | None = None) -> None:
-        """Show or hide the single-line amber gain-staging notice (e.g. fader_only + Unity)."""
-        if message:
-            self.gain_staging_warning_label.setText(f"\u26a0  {message}")
-            tip = tooltip if tooltip is not None else message
-            self.gain_staging_warning_label.setToolTip(tip)
-            self.gain_staging_warning_banner.setToolTip(tip)
-            self.gain_staging_warning_banner.show()
-        else:
-            self.gain_staging_warning_label.setText("")
-            self.gain_staging_warning_label.setToolTip("")
-            self.gain_staging_warning_banner.setToolTip("")
-            self.gain_staging_warning_banner.hide()
 
     def show_rollback_notice(self, detail: str) -> None:
         self.rollback_label.setText(f"\u2715  {detail}")

@@ -67,24 +67,10 @@ PARAM_CHOICE_LABELS: dict[str, dict[Any, str]] = {
         "standard": "Standard (0 dBFS = FS)",
         "aes17": "AES17 (+3.01 dB RMS)",
     },
-    "protools_gain_mode": {
-        "clip_gain_and_fader": "Clip Gain + Inverse Fader",
-        "clip_gain_unity": "Clip Gain (Unity Faders)",
-        "fader_only": "Fader Only",
-        "none": "None",
-    },
     "protools_group_type": {
         "Mix/Edit": "Mix/Edit",
         "Mix": "Mix",
         "Edit": "Edit",
-    },
-    "dawproject_gain_mode": {
-        "trim_and_fader": "Slot 1 Trim + Inverse Fader",
-        "trim_unity": "Slot 1 Trim (Unity Faders)",
-        "clip_gain_and_fader": "Clip Gain + Inverse Fader (Bitwig / spec)",
-        "clip_gain_unity": "Clip Gain (Unity Faders, Bitwig / spec)",
-        "fader_only": "Fader Only",
-        "none": "None",
     },
 }
 
@@ -101,7 +87,8 @@ PARAM_GROUP_REGISTRY: dict[str, str] = {
     "rms_percentile": "Loudness & RMS Windowing",
     "gate_relative_db": "Loudness & RMS Windowing",
     "dbfs_convention": "Metering & Display",
-    "fader_headroom_db": "DAW Mix Headroom",
+    "default_gain_staging_mode": "Default Gain Staging & Headroom",
+    "fader_headroom_db": "Default Gain Staging & Headroom",
     # Presentation
     "show_clean_detectors": "Diagnostic Visibility",
     # Repairs
@@ -144,7 +131,6 @@ PARAM_GROUP_REGISTRY: dict[str, str] = {
     "protools_transfer_backend": "General & Mix Templates",
     "protools_project_dir": "General & Mix Templates",
     "protools_enable_blank_project": "General & Mix Templates",
-    "protools_gain_mode": "Gain Staging & Bus Calibration",
     "protools_trim_plugin": "Gain Staging & Bus Calibration",
     "protools_stage_bus_faders": "Gain Staging & Bus Calibration",
     "protools_pan_law_db": "Gain Staging & Bus Calibration",
@@ -172,8 +158,7 @@ PARAM_GROUP_REGISTRY: dict[str, str] = {
     "dawproject_enabled": "General & Mix Templates",
     "dawproject_project_dir": "General & Mix Templates",
     "dawproject_enable_blank_project": "General & Mix Templates",
-    "dawproject_gain_mode": "Gain Staging & Slot 1 VST3 Trim",
-    "dawproject_insert_track_trim": "Gain Staging & Slot 1 VST3 Trim",
+    "dawproject_track_gain_method": "Gain Staging & Slot 1 VST3 Trim",
     "dawproject_trim_plugin": "Gain Staging & Slot 1 VST3 Trim",
     "dawproject_apply_trim_gain": "Gain Staging & Slot 1 VST3 Trim",
     "dawproject_stage_bus_faders": "Bus Staging & Cleanup",
@@ -191,8 +176,7 @@ PARAM_GROUP_REGISTRY: dict[str, str] = {
     "reaper_enabled": "General & Mix Templates",
     "reaper_project_dir": "General & Mix Templates",
     "reaper_enable_blank_project": "General & Mix Templates",
-    "reaper_gain_mode": "Gain Staging & Slot 1 Trim (JSFX / VST3)",
-    "reaper_insert_track_trim": "Gain Staging & Slot 1 Trim (JSFX / VST3)",
+    "reaper_track_gain_method": "Gain Staging & Slot 1 Trim (JSFX / VST3)",
     "reaper_trim_plugin": "Gain Staging & Slot 1 Trim (JSFX / VST3)",
     "reaper_apply_trim_gain": "Gain Staging & Slot 1 Trim (JSFX / VST3)",
     "reaper_stage_bus_faders": "Folder, Bus & VCA Cleanup",
@@ -211,8 +195,7 @@ PARAM_GROUP_REGISTRY: dict[str, str] = {
     "logic_enabled": "General & Mix Templates",
     "logic_project_dir": "General & Mix Templates",
     "logic_enable_blank_project": "General & Mix Templates",
-    "logic_gain_mode": "Gain Staging & Slot 1 Trim (Apple Utility \u2192 Gain)",
-    "logic_insert_track_trim": "Gain Staging & Slot 1 Trim (Apple Utility \u2192 Gain)",
+    "logic_track_gain_method": "Gain Staging & Slot 1 Trim (Apple Utility \u2192 Gain)",
     "logic_apply_trim_gain": "Gain Staging & Slot 1 Trim (Apple Utility \u2192 Gain)",
     "logic_stage_bus_faders": "Stacks, Buses & Cleanup",
     "logic_pan_law_db": "Stacks, Buses & Cleanup",
@@ -230,8 +213,7 @@ PARAM_GROUP_REGISTRY: dict[str, str] = {
     "studiopro_enabled": "General & Mix Templates",
     "studiopro_project_dir": "General & Mix Templates",
     "studiopro_enable_blank_project": "General & Mix Templates",
-    "studiopro_gain_mode": "Gain Staging & Pre-Insert Trim (InputFX / Mixtool)",
-    "studiopro_insert_track_trim": "Gain Staging & Pre-Insert Trim (InputFX / Mixtool)",
+    "studiopro_track_gain_method": "Gain Staging & Pre-Insert Trim (InputFX / Mixtool)",
     "studiopro_trim_plugin": "Gain Staging & Pre-Insert Trim (InputFX / Mixtool)",
     "studiopro_apply_trim_gain": "Gain Staging & Pre-Insert Trim (InputFX / Mixtool)",
     "studiopro_stage_bus_faders": "Folders, Buses & Cleanup",
@@ -250,8 +232,7 @@ PARAM_GROUP_REGISTRY: dict[str, str] = {
     "cubase_enabled": "General & Mix Templates",
     "cubase_project_dir": "General & Mix Templates",
     "cubase_enable_blank_project": "General & Mix Templates",
-    "cubase_gain_mode": "Gain Staging & Pre-Gain (Channel Strip)",
-    "cubase_insert_track_trim": "Gain Staging & Pre-Gain (Channel Strip)",
+    "cubase_track_gain_method": "Gain Staging & Pre-Gain (Channel Strip)",
     "cubase_apply_trim_gain": "Gain Staging & Pre-Gain (Channel Strip)",
     "cubase_stage_bus_faders": "Folders, Buses & Cleanup",
     "cubase_auto_route_folders": "Folders, Buses & Cleanup",
@@ -276,6 +257,7 @@ PREFERRED_GROUP_ORDER: tuple[str, ...] = (
     # Analysis
     "Loudness & RMS Windowing",
     "Metering & Display",
+    "Default Gain Staging & Headroom",
     "DAW Mix Headroom",
     # Presentation / Detectors
     "Diagnostic Visibility",
@@ -434,6 +416,38 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         ),
         impact_scope="display",
     ),
+    "default_gain_staging_mode": ParamHelp(
+        summary="Sets the initial session gain staging policy when opening a new folder with this preset.",
+        what_it_controls=(
+            "Chooses whether new unsaved sessions start in Preserve Mix (inverse faders), "
+            "Unity (0.0 dB faders), or Off (0.0 dB pre-insert & faders). Can be changed per "
+            "project in Phase 1 or the Phase 2 Session Config header without editing the preset."
+        ),
+        option_effects={
+            "preserve_mix": (
+                "Applies +g pre-insert gain (native Clip/Item/Region Gain or Trim) and writes "
+                "\u2212g inverse faders to preserve the client's rough-mix balance."
+            ),
+            "unity": (
+                "Applies +g pre-insert gain and leaves track & bus faders at 0.0 dB unity "
+                "\u2014 ideal for raw or unmixed multitracks."
+            ),
+            "off": (
+                "Bypasses Peak-Capped RMS gain staging session-wide (0.0 dB pre-insert & faders, "
+                "zero track plugins). Corrective Processing repairs remain available."
+            ),
+        },
+        when_to_adjust=(
+            "Keep Preserve Mix for client mixes whose rough-mix balance you want intact.",
+            "Switch to Unity for raw multitracks where you prefer every fader starting at 0.0 dB.",
+        ),
+        interactions=(
+            "Initializes new unsaved folders in the GUI (and programmatic configs without CLI override flags). Saved .spsession files always restore their own saved mode.",
+            "Switching Config Preset or clicking Revert to Preset in an open session preserves that session's active Gain Staging choice.",
+            "Live-drives Preferences \u203a DAW Processors Signal Chain Previews immediately.",
+        ),
+        impact_scope="display",
+    ),
     "fader_headroom_db": ParamHelp(
         summary="Reserves fader travel below your DAW's fader ceiling by shifting all inverse faders together.",
         what_it_controls=(
@@ -449,7 +463,7 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
             "Set to 0.0 dB if you want exact 1:1 inverse fader offsets with no global bank shift.",
         ),
         interactions=(
-            "Applies to inverse fader offsets in Clip Gain + Inverse Fader / Slot 1 Trim + Inverse Fader modes.",
+            "Applies to inverse fader offsets whenever Session Gain Staging is set to Preserve Mix.",
             "Relative balance between tracks is always preserved because every track receives the same shift.",
         ),
         impact_scope="phase2",
@@ -1083,31 +1097,7 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
             "Uncheck to hide 'Blank Pro Tools Project' from the Phase 3 DAW target dropdown when you only use studio templates.",
         ),
         interactions=(
-            "Blank Pro Tools Project uses the default +12.0 dB fader ceiling and creates Mix/Edit groups and Clip Gain + Inverse Fader staging automatically.",
-        ),
-        impact_scope="phase3",
-    ),
-    "protools_gain_mode": ParamHelp(
-        summary="Controls how Phase 2 normalization gain and inverse mix-balance faders are written into Pro Tools.",
-        what_it_controls=(
-            "Determines where SessionPrep places the positive/negative normalization gain (g) and whether "
-            "an equal-and-opposite fader offset (−g) is written to keep the client's original rough-mix "
-            "balance intact at playback."
-        ),
-        option_effects={
-            "clip_gain_and_fader": "Writes +g to Clip Gain (pre-insert sweet spot) and −g to Track Fader (preserves rough-mix balance). Recommended default.",
-            "clip_gain_unity": "Writes +g to Clip Gain and leaves all Track Faders at 0.0 dB unity — starts from an equal-loudness static canvas.",
-            "fader_only": "Leaves Clip Gain at 0.0 dB; writes inverse balance faders (−g) only when audio has baked normalization gain, or 0.0 dB on unity-gain sources.",
-            "none": "Writes 0.0 dB Clip Gain and 0.0 dB Faders — transfers audio with no Phase 2 gain staging or inverse balance offsets.",
-        },
-        when_to_adjust=(
-            "Keep Clip Gain + Inverse Fader when you want optimal insert levels AND the client's rough mix intact.",
-            "Choose Clip Gain (Unity Faders) if you prefer every track starting at 0 dB with balanced nominal loudness.",
-            "Phase 2 Prepare writes unity-gain repaired WAVs automatically routed into Phase 3, so Clip Gain and inverse faders stay non-destructive across both raw and repaired tracks.",
-        ),
-        interactions=(
-            "Watch the live Signal Chain Preview below to see exact Clip Gain, Track Fader, and Bus Slot A staging.",
-            "Inverse faders respect Analysis -> Fader headroom (dB).",
+            "Blank Pro Tools Project uses the default +12.0 dB fader ceiling and creates Mix/Edit groups with native Clip Gain staging automatically.",
         ),
         impact_scope="phase3",
     ),
@@ -1552,59 +1542,40 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
             "Uncheck to hide 'Blank DAWproject' from the Phase 3 DAW target dropdown when you only use saved templates.",
         ),
         interactions=(
-            "Blank DAWproject uses the default +6.0 dB fader ceiling. In 'Auto (Template)' Slot 1 Trim mode with no template VST3 donor, leaf tracks stay at 0.0 dB to protect mix balance; choose TrackControl/Protility or Clip Gain + Inverse Fader to gain-stage leaf tracks.",
+            "Blank DAWproject uses the default +6.0 dB fader ceiling. In 'Auto (Template)' Slot 1 VST3 Trim method with no template VST3 donor, leaf tracks stay at 0.0 dB to protect mix balance; choose TrackControl/Protility or native Clip Gain to gain-stage leaf tracks.",
         ),
         impact_scope="phase3",
     ),
-    "dawproject_gain_mode": ParamHelp(
-        summary="Controls how Phase 2 normalization gain and inverse faders are written into DAWproject.",
+    "dawproject_track_gain_method": ParamHelp(
+        summary="Chooses how pre-insert track gain is written in DAWproject when Session Gain Staging is active.",
         what_it_controls=(
-            "Determines how track gain staging is split between pre-insert Slot 1 VST3 Trim "
-            "(or DAWproject Clip Gain) and DAWproject channel faders."
+            "Selects the DAWproject track-level pre-insert gain mechanism used when Session Gain "
+            "Staging is Preserve Mix or Unity. Fader policy (Preserve Mix vs. Unity vs. Off) is "
+            "controlled solely by the Session Gain Staging selector in Phase 1 and the Phase 2 "
+            "Session Config header."
         ),
         option_effects={
-            "trim_and_fader": "Stages +g pre-insert via Slot 1 VST3 Trim and writes −g inverse channel faders to preserve rough-mix balance. Recommended cross-DAW default (verified in Cubase 16 & Bitwig 6).",
-            "trim_unity": "Stages +g pre-insert via Slot 1 VST3 Trim and keeps all channel faders at 0.0 dB unity.",
-            "clip_gain_and_fader": "Writes DAWproject Clip Gain (+g) with −g inverse channel faders. Verified in Bitwig Studio 6; Cubase 16 ignores DAWproject clip-gain lanes on import.",
-            "clip_gain_unity": "Writes DAWproject Clip Gain (+g) with 0.0 dB unity faders. Verified in Bitwig Studio 6; Cubase 16 ignores DAWproject clip-gain lanes on import.",
-            "fader_only": "Leaves Slot 1 Trim and Clip Gain at 0.0 dB; writes inverse channel faders (−g) only when audio has baked normalization gain, or 0.0 dB on unity-gain sources.",
-            "none": "Transfers tracks at unity (0.0 dB) with no Phase 2 gain staging or inverse balance faders.",
+            "trim": "Inserts a verified Slot 1 VST3 Trim plugin (TrackControl / Protility) carrying +g pre-insert on audio tracks. Recommended cross-DAW default (verified in Cubase 16 & Bitwig 6).",
+            "clip_gain": "Writes DAWproject Clip Gain (+g) directly on audio clips with zero track plugins. Verified in Bitwig Studio 6; Cubase 16 ignores DAWproject clip-gain lanes on import.",
         },
         when_to_adjust=(
-            "Keep Slot 1 Trim + Inverse Fader for cross-DAW pre-insert gain staging with rough-mix balance intact (works in both Cubase 16 and Bitwig 6).",
-            "Choose Clip Gain + Inverse Fader (or Unity) only for hosts like Bitwig Studio 6 that import DAWproject clip-gain lanes.",
-            "Phase 2 Prepare writes unity-gain repaired WAVs automatically routed into Phase 3, so Slot 1 Trim / Clip Gain and inverse faders stay non-destructive across both raw and repaired tracks.",
+            "Keep Slot 1 VST3 Trim (cross-DAW) for projects opened in Cubase / Nuendo or mixed DAW workflows.",
+            "Choose Clip Gain (Bitwig / spec) for hosts like Bitwig Studio 6 that import DAWproject clip-gain lanes and leave track insert racks clean.",
         ),
         interactions=(
+            "When Session Gain Staging is Off, neither Clip Gain nor Slot 1 VST3 track trims are written.",
             "Watch the live Signal Chain Preview below for the exact Clip Gain, Slot 1 Trim, Track Fader, and Bus flow.",
-            "Pre-insert VST3 gain patching uses 'Apply Gain to Inserted VST3 Trim' (enabled by default); when unchecked on unprocessed sources in trim modes, both Slot 1 Trim and Track Fader stay at 0.0 dB.",
-        ),
-        impact_scope="phase3",
-    ),
-    "dawproject_insert_track_trim": ParamHelp(
-        summary="Inserts a verified Slot 1 VST3 trim plugin onto every imported audio track.",
-        what_it_controls=(
-            "Places a supported VST3 trim plugin (DMG TrackControl or Process.Audio Protility) into "
-            "Slot 1 of each created audio track—cloning from your .dawproject template or synthesizing "
-            "a calibrated preset when an explicit plugin is selected."
-        ),
-        when_to_adjust=(
-            "Keep enabled so every track starts with a calibrated Slot 1 trim insert ready to tweak.",
-            "Disable if you prefer clean insert racks with no auto-inserted VST3 plugins (or when using Clip Gain modes).",
-        ),
-        interactions=(
-            "Gain Insert Plugin (Slot 1) stays active whenever either this OR 'Apply Gain to Inserted VST3 Trim' is checked.",
-            "In Clip Gain, Fader Only, or None modes, enabled Slot 1 inserts stay safely at unity (0.0 dB).",
         ),
         impact_scope="phase3",
     ),
     "dawproject_trim_plugin": ParamHelp(
         summary="Selects which supported VST3 trim plugin to insert into Slot 1 (template donor or auto-synthesized).",
         what_it_controls=(
-            "Chooses the preferred VST3 trim plugin for Slot 1 on audio tracks and calibrated submix "
-            "busses. Auto uses the template's donor only (never injecting an uninstalled plugin); "
-            "explicit TrackControl or Protility clones from the template when present or automatically "
-            "synthesizes a calibrated VST3 .vstpreset on zero-donor templates."
+            "Chooses the preferred VST3 trim plugin for Slot 1 on audio tracks (when Track Gain Method "
+            "is Slot 1 VST3 Trim) and calibrated submix busses. Auto uses the template's donor only "
+            "(never injecting an uninstalled plugin); explicit TrackControl or Protility clones from "
+            "the template when present or automatically synthesizes a calibrated VST3 .vstpreset on "
+            "zero-donor templates."
         ),
         option_effects={
             "auto": "Automatically picks the most-used supported trim donor already present in the .dawproject template (donor-only; skips cleanly if none exists).",
@@ -1616,7 +1587,7 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
             "Choose TrackControl or Protility explicitly to enable zero-donor synthesis on templates that do not contain a trim plugin yet.",
         ),
         interactions=(
-            "Automatically disabled only when BOTH 'Insert VST3 Trim on Audio Tracks (Slot 1)' and 'Apply Gain to Inserted VST3 Trim' are unchecked.",
+            "Active whenever Track Gain Method is Slot 1 VST3 Trim or Stage Folder & Submix Bus Faders is enabled.",
         ),
         impact_scope="phase3",
     ),
@@ -1624,15 +1595,16 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         summary="Patches the computed dB gain directly into inserted VST3 .vstpreset state.",
         what_it_controls=(
             "When enabled (default), SessionPrep writes the exact calibrated gain value directly into "
-            "TrackControl or Protility VST3 .vstpreset binary state for tracks and staged busses "
-            "(verified in Cubase 16 & Bitwig 6). Uncheck to insert plugins safely at unity (0.0 dB)."
+            "TrackControl or Protility VST3 .vstpreset binary state for tracks (in Slot 1 VST3 Trim "
+            "mode) and staged busses (verified in Cubase 16 & Bitwig 6). Uncheck to insert plugins "
+            "safely at unity (0.0 dB)."
         ),
         when_to_adjust=(
             "Keep enabled for full automatic pre-insert VST3 gain staging on tracks and busses.",
             "Uncheck if you want Slot 1 TrackControl/Protility plugins inserted at unity (0.0 dB) for manual dialing.",
         ),
         interactions=(
-            "Also enables Gain Insert Plugin (Slot 1) even when track-level insertion is unchecked, for calibrated bus Slot 1 auto-insertion.",
+            "Active whenever Track Gain Method is Slot 1 VST3 Trim or Stage Folder & Submix Bus Faders is enabled.",
         ),
         impact_scope="phase3",
     ),
@@ -1848,26 +1820,24 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         what_it_controls="When checked, you can export directly to a fresh .rpp project with top-level ISBUS Folder Tracks auto-created from active SessionPrep groups.",
         impact_scope="phase3",
     ),
-    "reaper_gain_mode": ParamHelp(
-        summary="Controls how Peak-Capped RMS gain staging is written to REAPER audio tracks.",
-        what_it_controls="Defaults to native Item Gain (VOLPAN) + Inverse Track Fader so tracks hit inserts calibrated with zero third-party plugins while preserving rough-mix balance.",
+    "reaper_track_gain_method": ParamHelp(
+        summary="Chooses how pre-insert track gain is written to REAPER audio tracks when Session Gain Staging is active.",
+        what_it_controls=(
+            "Selects REAPER's track-level pre-insert gain mechanism when Session Gain Staging is "
+            "Preserve Mix or Unity. Fader policy (Preserve Mix vs. Unity vs. Off) is controlled "
+            "by the Session Gain Staging selector in Phase 1 and Phase 2 Session Config."
+        ),
         option_effects={
-            "clip_gain_and_fader": "Apply calibrated Peak-Capped RMS gain via native Item Gain (<ITEM> VOLPAN) and write the inverse offset to the Track Fader so incoming mix balance stays intact (recommended default).",
-            "clip_gain_unity": "Apply calibrated Peak-Capped RMS gain via native Item Gain while leaving Track Faders at 0.0 dB unity.",
-            "trim_and_fader": "Insert a Slot 1 Trim plugin (JSFX or template VST3) carrying calibrated gain and write the inverse offset to the Track Fader.",
-            "trim_unity": "Insert a Slot 1 Trim plugin carrying calibrated gain while leaving Track Faders at 0.0 dB unity.",
-            "fader_only": "Leave pre-insert gain at 0.0 dB and apply Track Fader offsets only on legacy gain-baked files.",
-            "none": "Disable track gain staging completely (0.0 dB Item Gain and Track Faders).",
+            "clip_gain": "Apply calibrated Peak-Capped RMS gain via native Item Gain (<ITEM> VOLPAN) with zero track plugins (recommended default).",
+            "trim": "Insert a Slot 1 Trim plugin (JSFX or template VST3) carrying calibrated pre-insert gain on audio tracks.",
         },
-        impact_scope="phase3",
-    ),
-    "reaper_insert_track_trim": ParamHelp(
-        summary="Optionally insert a Slot 1 Trim plugin on newly created REAPER audio tracks.",
-        what_it_controls="Unchecked by default when using native Item Gain; enable when using Slot 1 JSFX or VST3 Trim workflows on individual audio tracks.",
+        interactions=(
+            "When Session Gain Staging is Off, neither Item Gain nor Slot 1 track trims are written.",
+        ),
         impact_scope="phase3",
     ),
     "reaper_trim_plugin": ParamHelp(
-        summary="Selects the Slot 1 Trim plugin inserted on staged REAPER buses and optional audio tracks.",
+        summary="Selects the Slot 1 Trim plugin inserted on staged REAPER buses (and audio tracks when Track Gain Method is Slot 1 Trim).",
         what_it_controls="Defaults to REAPER's built-in JSFX utility/volume (zero third-party plugins). Also supports Auto (template VST3 / JSFX) or template TrackControl/Protility VST3 donors.",
         option_effects={
             "jsfx_volume": "Use REAPER's built-in JSFX utility/volume (exact dB pre-compensation, 150 dB ceiling, zero third-party plugins required).",
@@ -1875,11 +1845,17 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
             "trackcontrol": "Clone and calibrate a clean DMG Audio TrackControl VST3 donor from the .rpp template.",
             "protility": "Clone and calibrate a clean Process.Audio Protility VST3 donor from the .rpp template.",
         },
+        interactions=(
+            "Active whenever Track Gain Method is Slot 1 Trim or Stage Folder & Submix Bus Faders is enabled.",
+        ),
         impact_scope="phase3",
     ),
     "reaper_apply_trim_gain": ParamHelp(
         summary="Write calibrated Peak-Capped RMS trim gain into inserted Slot 1 Trim plugins.",
         what_it_controls="When unchecked, inserted Slot 1 Trim plugins remain at unity 0.0 dB instead of carrying calibrated trim gain.",
+        interactions=(
+            "Active whenever Track Gain Method is Slot 1 Trim or Stage Folder & Submix Bus Faders is enabled.",
+        ),
         impact_scope="phase3",
     ),
     "reaper_stage_bus_faders": ParamHelp(
@@ -1989,27 +1965,28 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         what_it_controls="When checked, you can export directly to a fresh .logicx package built from SessionPrep's bundled blank seed with Summing Track Stacks auto-created from active SessionPrep groups.",
         impact_scope="phase3",
     ),
-    "logic_gain_mode": ParamHelp(
-        summary="Controls how Peak-Capped RMS gain staging is written to Logic Pro audio tracks.",
-        what_it_controls="Defaults to native Region Gain (integer 1 dB steps, -30..+30 dB) + exact Inverse Track Fader (0.00 dB mix balance drift, zero plugins on audio tracks).",
+    "logic_track_gain_method": ParamHelp(
+        summary="Chooses how pre-insert track gain is written to Logic Pro audio tracks when Session Gain Staging is active.",
+        what_it_controls=(
+            "Selects Logic Pro's track-level pre-insert gain mechanism when Session Gain Staging is "
+            "Preserve Mix or Unity. Fader policy (Preserve Mix vs. Unity vs. Off) is controlled by "
+            "the Session Gain Staging selector in Phase 1 and Phase 2 Session Config."
+        ),
         option_effects={
-            "clip_gain_and_fader": "Apply native integer 1 dB Region Gain and exact inverse Track Fader (-int_gain) for 0.00 dB mix balance drift with zero track plugins.",
-            "clip_gain_unity": "Apply native integer 1 dB Region Gain and keep Track Faders at 0.0 dB unity.",
-            "trim_and_fader": "Insert Apple Utility -> Gain in Slot 1 (continuous float -96..+24 dB) with inverse Track Fader.",
-            "trim_unity": "Insert Apple Utility -> Gain in Slot 1 and keep Track Faders at 0.0 dB unity.",
-            "fader_only": "Leave Region Gain at 0 dB and apply gain solely on the Track Fader.",
-            "none": "Leave Region Gain and Track Faders untouched at 0.0 dB.",
+            "clip_gain": "Apply native integer 1 dB Region Gain (-30..+30 dB) with zero plugins on audio tracks (recommended default).",
+            "trim": "Insert built-in Apple Utility \u2192 Gain in Slot 1 (continuous float -96..+24 dB) on audio tracks.",
         },
-        impact_scope="phase3",
-    ),
-    "logic_insert_track_trim": ParamHelp(
-        summary="Insert Apple's built-in Utility -> Gain in Slot 1 of created Logic Pro audio tracks.",
-        what_it_controls="Unchecked by default for plugin-free Region Gain audio tracks; enable when using Slot 1 Utility -> Gain track trim workflows.",
+        interactions=(
+            "When Session Gain Staging is Off, neither Region Gain nor Slot 1 Utility \u2192 Gain track trims are written.",
+        ),
         impact_scope="phase3",
     ),
     "logic_apply_trim_gain": ParamHelp(
-        summary="Write calibrated Peak-Capped RMS gain into Slot 1 Utility -> Gain inserts.",
-        what_it_controls="When checked, Summing Stack / Aux bus Utility -> Gain inserts (and audio track trims when enabled) receive computed Signal Flow gain. Uncheck to insert Utility -> Gain at unity 0.0 dB.",
+        summary="Write calibrated Peak-Capped RMS gain into Slot 1 Utility \u2192 Gain inserts.",
+        what_it_controls="When checked, Summing Stack / Aux bus Utility \u2192 Gain inserts (and audio tracks when Track Gain Method is Slot 1 Utility \u2192 Gain) receive computed Signal Flow gain. Uncheck to insert Utility \u2192 Gain at unity 0.0 dB.",
+        interactions=(
+            "Active whenever Track Gain Method is Slot 1 Utility \u2192 Gain or Stage Summing Stack & Aux Bus Faders is enabled.",
+        ),
         impact_scope="phase3",
     ),
     "logic_stage_bus_faders": ParamHelp(
@@ -2122,36 +2099,40 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         what_it_controls="When checked, you can synthesize a fresh Fender Studio Pro 8 .song archive from scratch with Bus Folders auto-created from active SessionPrep groups.",
         impact_scope="phase3",
     ),
-    "studiopro_gain_mode": ParamHelp(
-        summary="Controls how Peak-Capped RMS gain staging is written to Fender Studio Pro audio tracks.",
-        what_it_controls="Defaults to native Clip Gain (AudioEvent volumeCurve) + Inverse Track Fader for exact mix balance preservation with zero plugins on audio tracks.",
+    "studiopro_track_gain_method": ParamHelp(
+        summary="Chooses how pre-insert track gain is written to Fender Studio Pro audio tracks when Session Gain Staging is active.",
+        what_it_controls=(
+            "Selects Fender Studio Pro's track-level pre-insert gain mechanism when Session Gain "
+            "Staging is Preserve Mix or Unity. Fader policy (Preserve Mix vs. Unity vs. Off) is "
+            "controlled by the Session Gain Staging selector in Phase 1 and Phase 2 Session Config."
+        ),
         option_effects={
-            "clip_gain_and_fader": "Apply calibrated Peak-Capped RMS gain via native AudioEvent Clip Gain (volumeCurve) and write the inverse offset to the Track Fader (recommended default).",
-            "clip_gain_unity": "Apply calibrated Peak-Capped RMS gain via native AudioEvent Clip Gain while leaving Track Faders at 0.0 dB unity.",
-            "trim_and_fader": "Apply calibrated gain via Pre-Insert Trim (Channel Input Trim or Slot 1 Mixtool) and write the inverse offset to the Track Fader.",
-            "trim_unity": "Apply calibrated gain via Pre-Insert Trim while leaving Track Faders at 0.0 dB unity.",
-            "fader_only": "Leave Clip Gain and Pre-Insert Trim at 0.0 dB and apply Track Fader offsets only.",
-            "none": "Leave Clip Gain, Pre-Insert Trim, and Track Faders untouched at 0.0 dB.",
+            "clip_gain": "Apply calibrated Peak-Capped RMS gain via native AudioEvent Clip Gain (volumeCurve) with zero plugins on audio tracks (recommended default).",
+            "trim": "Apply calibrated pre-insert gain via Channel Input Trim (InputFX) or Slot 1 Mixtool on audio tracks.",
         },
-        impact_scope="phase3",
-    ),
-    "studiopro_insert_track_trim": ParamHelp(
-        summary="Apply Pre-Insert Trim (InputFX or Slot 1 Mixtool) on newly created Studio Pro audio tracks.",
-        what_it_controls="Unchecked by default for plugin-free Clip Gain audio tracks; enable when using Pre-Insert Trim workflows on individual audio tracks.",
+        interactions=(
+            "When Session Gain Staging is Off, neither Clip Gain nor Pre-Insert Trim is written on audio tracks.",
+        ),
         impact_scope="phase3",
     ),
     "studiopro_trim_plugin": ParamHelp(
-        summary="Selects the built-in pre-insert trim mechanism used on Studio Pro buses and optional audio tracks.",
+        summary="Selects the built-in pre-insert trim mechanism used on Studio Pro buses (and audio tracks when Track Gain Method is Pre-Insert Trim).",
         what_it_controls="Choose between Studio Pro's native pre-insert Channel Input Trim (InputFX/@gain, -24..+24 dB, zero insert slots consumed) and stock PreSonus Mixtool in Slot 1 (-24..+24 dB).",
         option_effects={
             "input_fx": "Use Studio Pro's native Console Channel Input Trim (InputFX/@gain, -24..+24 dB) pre-insert before FX01 without consuming an insert slot or colliding with Slot 1 plugins (recommended default).",
             "mixtool": "Insert or update stock PreSonus Mixtool (-24..+24 dB) in Slot 1 (FX01), matching Slot 1 Trim workflows in other DAWs.",
         },
+        interactions=(
+            "Active whenever Track Gain Method is Pre-Insert Trim or Stage Bus Folder & Group Bus Faders is enabled.",
+        ),
         impact_scope="phase3",
     ),
     "studiopro_apply_trim_gain": ParamHelp(
         summary="Write calibrated Peak-Capped RMS trim gain into Studio Pro pre-insert trim stages.",
-        what_it_controls="When checked, Bus Folder / Group / FX bus trims (and audio track trims when enabled) receive computed Signal Flow gain. Uncheck to keep trim at unity 0.0 dB.",
+        what_it_controls="When checked, Bus Folder / Group / FX bus trims (and audio tracks when Track Gain Method is Pre-Insert Trim) receive computed Signal Flow gain. Uncheck to keep trim at unity 0.0 dB.",
+        interactions=(
+            "Active whenever Track Gain Method is Pre-Insert Trim or Stage Bus Folder & Group Bus Faders is enabled.",
+        ),
         impact_scope="phase3",
     ),
     "studiopro_stage_bus_faders": ParamHelp(
@@ -2258,27 +2239,28 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         what_it_controls="When checked, you can synthesize a fresh Cubase / Nuendo 12+ .cpr project from scratch with linked Folder + Group Channel pairs auto-created from active SessionPrep groups.",
         impact_scope="phase3",
     ),
-    "cubase_gain_mode": ParamHelp(
-        summary="Controls how Peak-Capped RMS gain staging is written to Cubase / Nuendo audio tracks.",
-        what_it_controls="Defaults to native Event Volume Clip Gain + Inverse Track Fader for exact mix balance preservation with zero plugins on audio tracks.",
+    "cubase_track_gain_method": ParamHelp(
+        summary="Chooses how pre-insert track gain is written to Cubase / Nuendo audio tracks when Session Gain Staging is active.",
+        what_it_controls=(
+            "Selects Cubase / Nuendo's track-level pre-insert gain mechanism when Session Gain Staging "
+            "is Preserve Mix or Unity. Fader policy (Preserve Mix vs. Unity vs. Off) is controlled by "
+            "the Session Gain Staging selector in Phase 1 and Phase 2 Session Config."
+        ),
         option_effects={
-            "clip_gain_and_fader": "Apply calibrated Peak-Capped RMS gain via native Event Volume Clip Gain and write the inverse offset to the Track Fader (recommended default).",
-            "clip_gain_unity": "Apply calibrated Peak-Capped RMS gain via native Event Volume Clip Gain while leaving Track Faders at 0.0 dB unity.",
-            "trim_and_fader": "Apply calibrated gain via built-in Channel Strip Pre-Gain (±48.0 dB, pre-Slot 1) and write the inverse offset to the Track Fader.",
-            "trim_unity": "Apply calibrated gain via built-in Channel Strip Pre-Gain while leaving Track Faders at 0.0 dB unity.",
-            "fader_only": "Leave Clip Gain and Pre-Gain at 0.0 dB and apply Track Fader offsets only.",
-            "none": "Leave Clip Gain, Pre-Gain, and Track Faders untouched at 0.0 dB.",
+            "clip_gain": "Apply calibrated Peak-Capped RMS gain via native Event Volume Clip Gain with zero insert slots consumed (recommended default).",
+            "trim": "Apply calibrated pre-insert gain via built-in Channel Strip Pre-Gain (\u00b148.0 dB, pre-Slot 1, zero insert slots).",
         },
-        impact_scope="phase3",
-    ),
-    "cubase_insert_track_trim": ParamHelp(
-        summary="Enable built-in Channel Strip Pre-Gain on newly created Cubase / Nuendo audio tracks.",
-        what_it_controls="Carries calibrated track gain in Pre-Gain gain modes (Pre-Gain + Inverse Fader / Pre-Gain Only, ±48.0 dB pre-Slot 1, zero insert slots). In Clip Gain modes, Event Volume Clip Gain carries track gain and Pre-Gain stays at 0.0 dB.",
+        interactions=(
+            "When Session Gain Staging is Off, neither Clip Gain nor Channel Strip Pre-Gain is written on audio tracks.",
+        ),
         impact_scope="phase3",
     ),
     "cubase_apply_trim_gain": ParamHelp(
         summary="Write calibrated Peak-Capped RMS trim gain into Channel Strip Pre-Gain stages.",
-        what_it_controls="When checked, active Group Channels (and audio tracks when Pre-Gain is enabled) receive computed Signal Flow Pre-Gain. Uncheck to leave Pre-Gain at unity 0.0 dB.",
+        what_it_controls="When checked, active Group Channels (and audio tracks when Track Gain Method is Channel Strip Pre-Gain) receive computed Signal Flow Pre-Gain. Uncheck to leave Pre-Gain at unity 0.0 dB.",
+        interactions=(
+            "Active whenever Track Gain Method is Channel Strip Pre-Gain or Stage Group Bus Faders is enabled.",
+        ),
         impact_scope="phase3",
     ),
     "cubase_stage_bus_faders": ParamHelp(

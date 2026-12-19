@@ -9,6 +9,14 @@ from typing import Any
 
 import numpy as np
 
+TRACK_GAIN_METHOD_CLIP = "clip_gain"
+TRACK_GAIN_METHOD_TRIM = "trim"
+
+VALID_TRACK_GAIN_METHODS = (
+    TRACK_GAIN_METHOD_CLIP,
+    TRACK_GAIN_METHOD_TRIM,
+)
+
 GAIN_MODE_CLIP_AND_FADER = "clip_gain_and_fader"
 GAIN_MODE_CLIP_UNITY = "clip_gain_unity"
 GAIN_MODE_TRIM_AND_FADER = "trim_and_fader"

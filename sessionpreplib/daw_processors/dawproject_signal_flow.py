@@ -28,10 +28,11 @@ from ..signal_flow import (
     DAWPROJECT_GAIN_LIMITS,
     GAIN_MODE_CLIP_AND_FADER,
     GAIN_MODE_CLIP_UNITY,
-    GAIN_MODE_FADER_ONLY,
     GAIN_MODE_NONE,
     GAIN_MODE_TRIM_AND_FADER,
     GAIN_MODE_TRIM_UNITY,
+    TRACK_GAIN_METHOD_CLIP,
+    TRACK_GAIN_METHOD_TRIM,
     HostGainLimits,
     LeafAudioInput,
     MixerInsert,
@@ -41,6 +42,7 @@ from ..signal_flow import (
     SignalFlowGraph,
     TrackStagingPlan,
     build_signal_flow,
+    normalize_track_gain_method,
     resolve_effective_gain_mode,
     resolve_track_staging,
     signal_flow_attenuate_only,
@@ -72,7 +74,6 @@ VALID_DAWPROJECT_GAIN_MODES = (
     GAIN_MODE_TRIM_UNITY,
     GAIN_MODE_CLIP_AND_FADER,
     GAIN_MODE_CLIP_UNITY,
-    GAIN_MODE_FADER_ONLY,
     GAIN_MODE_NONE,
 )
 
@@ -164,21 +165,19 @@ def dawproject_config_params() -> list[ParamSpec]:
             ),
         ),
         ParamSpec(
-            key="dawproject_gain_mode", type=str, default=GAIN_MODE_TRIM_AND_FADER,
-            choices=list(VALID_DAWPROJECT_GAIN_MODES),
-            label="Gain Staging Mode",
+            key="dawproject_track_gain_method",
+            type=str,
+            default=TRACK_GAIN_METHOD_TRIM,
+            choices=[TRACK_GAIN_METHOD_TRIM, TRACK_GAIN_METHOD_CLIP],
+            choice_labels={
+                TRACK_GAIN_METHOD_TRIM: "Slot 1 VST3 Trim (cross-DAW)",
+                TRACK_GAIN_METHOD_CLIP: "Clip Gain (Bitwig / spec)",
+            },
+            label="Track Gain Method",
             description=(
-                "How normalization gain is staged in DAWproject: Slot 1 VST3 Trim + inverse Fader "
-                "(default), Slot 1 Trim with unity faders, Clip Gain + inverse Fader, Clip Gain with "
-                "unity faders, Fader only, or None."
-            ),
-        ),
-        ParamSpec(
-            key="dawproject_insert_track_trim", type=bool, default=True,
-            label="Insert VST3 Trim on Audio Tracks (Slot 1)",
-            description=(
-                "Insert a verified VST3 Trim plugin (TrackControl / Protility) into "
-                "Slot 1 of newly created audio tracks."
+                "How pre-insert track gain is applied in DAWproject when Session Gain Staging is "
+                "Preserve Mix or Unity: Slot 1 VST3 Trim (cross-DAW, default) or native Clip Gain "
+                "(Bitwig / spec, zero plugins on audio tracks)."
             ),
         ),
         ParamSpec(
@@ -529,11 +528,15 @@ def resolve_dawproject_track_staging(
     inverted without the matching pre-insert gain. On prepared (gain-baked) audio,
     Track Fader carries ``prepared_fader_db`` in balance-preserving modes.
     """
-    mode = gain_mode if gain_mode in VALID_DAWPROJECT_GAIN_MODES else GAIN_MODE_TRIM_AND_FADER
+    mode = resolve_effective_gain_mode(
+        gain_mode,
+        gain_staging_mode=session.effective_gain_staging_mode(),
+        default_method=TRACK_GAIN_METHOD_TRIM,
+    )
     limits = dawproject_host_limits(
         fader_ceiling_db, leaf_trim_min_db=leaf_trim_min_db, leaf_trim_max_db=leaf_trim_max_db,
     )
-    plan = resolve_track_staging(session, track, mode, limits=limits)
+    plan = resolve_track_staging(session, track, mode, limits=limits, default_method=TRACK_GAIN_METHOD_TRIM)
     if not apply_trim_gain and abs(plan.baked_gain_db) < 1e-9 and abs(plan.trim_gain_db) > 1e-9:
         return TrackStagingPlan(
             filepath=plan.filepath,
@@ -1088,7 +1091,7 @@ def _collect_audit_warnings(
     if opts.gain_mode in CLIP_GAIN_DAWPROJECT_MODES and is_cubase_template_app(root):
         warnings.append(
             "Cubase/Nuendo template with Clip Gain mode: Cubase ignores DAWproject clip-gain lanes on import "
-            "(use Slot 1 VST3 Trim + Inverse Fader for cross-DAW gain staging)."
+            "(use Slot 1 VST3 Trim (cross-DAW) for cross-DAW gain staging)."
         )
     trim_mode_active = opts.gain_mode in (GAIN_MODE_TRIM_AND_FADER, GAIN_MODE_TRIM_UNITY)
     if opts.insert_track_trim or (opts.apply_trim_gain and trim_mode_active):
@@ -1124,7 +1127,7 @@ def _audit_blank_dawproject(
     if trim_mode_active and pref == "auto" and (insert_track_trim or apply_trim_gain):
         warnings.append(
             "Blank DAWproject has no template VST3 donor \u2014 Auto (Template) leaves leaf tracks at 0.0 dB "
-            "to preserve balance; select TrackControl/Protility or Clip Gain + Inverse Fader."
+            "to preserve balance; select TrackControl/Protility or Clip Gain (Bitwig / spec)."
         )
     multi_n = sum(1 for ch in track_channel_counts if ch > 2)
     if multi_n > 0:
@@ -1159,12 +1162,17 @@ def audit_dawproject_template(
 ) -> DawprojectTemplateAudit:
     """Inspect a ``.dawproject`` template (or blank project) offline and return structured readiness results."""
     pref = normalize_dawproject_trim_plugin(trim_plugin)
-    mode = gain_mode if gain_mode in VALID_DAWPROJECT_GAIN_MODES else GAIN_MODE_TRIM_AND_FADER
+    if gain_mode in VALID_DAWPROJECT_GAIN_MODES:
+        mode = gain_mode
+    else:
+        method = normalize_track_gain_method(gain_mode, default=TRACK_GAIN_METHOD_TRIM)
+        mode = GAIN_MODE_CLIP_AND_FADER if method == TRACK_GAIN_METHOD_CLIP else GAIN_MODE_TRIM_AND_FADER
+    eff_insert_trim = bool(insert_track_trim) and mode in (GAIN_MODE_TRIM_AND_FADER, GAIN_MODE_TRIM_UNITY)
     if is_blank_project:
         return _audit_blank_dawproject(
             pref=pref,
             mode=mode,
-            insert_track_trim=insert_track_trim,
+            insert_track_trim=eff_insert_trim,
             apply_trim_gain=apply_trim_gain,
             track_channel_counts=track_channel_counts,
         )
@@ -1202,7 +1210,7 @@ def audit_dawproject_template(
         _AuditCheckOptions(
             pref=pref,
             gain_mode=mode,
-            insert_track_trim=insert_track_trim,
+            insert_track_trim=eff_insert_trim,
             apply_trim_gain=apply_trim_gain,
             tpl_sr=tpl_sr,
             track_sample_rates=track_sample_rates,
@@ -1612,12 +1620,15 @@ def preview_dawproject_signal_flow(
         apply_trim_gain=apply_trim_gain,
         preferred_trim_plugin=pref,
     )
-    cal_bounds = calibrated_vst3_donor_bounds(mmap.donors, preferred_plugin_id=pref) if (apply_trim_gain and insert_track_trim) else {}
+    gs_mode = session.effective_gain_staging_mode()
+    eff_mode = resolve_effective_gain_mode(
+        gain_mode, gain_staging_mode=gs_mode, default_method=TRACK_GAIN_METHOD_TRIM,
+    )
+    eff_insert_trim = bool(insert_track_trim) and eff_mode in (GAIN_MODE_TRIM_AND_FADER, GAIN_MODE_TRIM_UNITY)
+    cal_bounds = calibrated_vst3_donor_bounds(mmap.donors, preferred_plugin_id=pref) if (apply_trim_gain and eff_insert_trim) else {}
     st_bounds = cal_bounds.get("Stereo") or next(iter(cal_bounds.values()), None)
     lt_min, lt_max = st_bounds if st_bounds is not None else (None, None)
 
-    gs_mode = session.effective_gain_staging_mode()
-    eff_mode = resolve_effective_gain_mode(gain_mode, gain_staging_mode=gs_mode)
     eff_stage_buses = bool(stage_bus_faders and session.gain_staging_enabled)
     excluded: dict[str, str] = {}
     mixer, leaf_entries, leaf_gains = _inject_virtual_preview_leaves(
@@ -1634,7 +1645,7 @@ def preview_dawproject_signal_flow(
     allow_convergence = eff_stage_buses and (
         eff_mode == GAIN_MODE_CLIP_AND_FADER
         or (
-            apply_trim_gain and insert_track_trim and eff_mode == GAIN_MODE_TRIM_AND_FADER
+            apply_trim_gain and eff_insert_trim and eff_mode == GAIN_MODE_TRIM_AND_FADER
             and has_calibrated_vst3_trim_donor(mmap.donors, preferred_plugin_id=pref)
         )
     )

@@ -30,7 +30,7 @@ from sessionpreplib.daw_processors.protools_ptx_preview import (
     preview_protools_signal_flow,
     read_template_folders_from_ptxt,
 )
-from sessionpreplib.models import ProcessorResult, SessionContext, TrackContext, TransferEntry
+from sessionpreplib.models import GAIN_STAGING_UNITY, ProcessorResult, SessionContext, TrackContext, TransferEntry
 from sessionpreplib.ptx import AaxTrimAvailability, PtxSession
 from tests.unit.test_dawproject_signal_flow import (
     CUBASE_MIX_TEMPLATE_XML,
@@ -300,6 +300,7 @@ def test_protools_signal_flow_reflects_selected_trim_plugin_gain_ceiling(tmp_pat
     sess = SessionContext(
         tracks=[tc], output_tracks=[tc], config={"target_peak": -6.0, "target_rms": -18.0, "max_gain_db": 30.0},
         transfer_manifest=[TransferEntry("Quiet.wav", "Quiet.wav", "Quiet")],
+        gain_staging_mode=GAIN_STAGING_UNITY,
     )
     avail_all = AaxTrimAvailability(
         cache_available=True,

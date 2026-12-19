@@ -318,7 +318,9 @@ def _compute_plan_signal_flow(
 ) -> SignalFlowGraph:
     sf_cfg = {**session.config, "protools_pan_law_db": opts.pan_law_db}
     gs_mode = session.effective_gain_staging_mode()
-    eff_mode = resolve_effective_gain_mode(opts.gain_mode, gain_staging_mode=gs_mode)
+    eff_mode = resolve_effective_gain_mode(
+        "clip_gain", gain_staging_mode=gs_mode,
+    )
     eff_stage_buses = bool(opts.stage_bus_faders and session.gain_staging_enabled)
     graph = build_annotated_signal_flow(
         ptx, None, sf_cfg,

@@ -160,6 +160,24 @@ class ProToolsTemplatesWidget(DawTemplatesTableWidget):
         )
 
 
+def build_protools_track_gain_info_row() -> QWidget:
+    """Read-only info row identifying Pro Tools's native pre-insert Clip Gain stage."""
+    row = QWidget()
+    row.setObjectName("protoolsTrackGainInfoRow")
+    h = QHBoxLayout(row)
+    h.setContentsMargins(6, 4, 6, 4)
+    h.setSpacing(8)
+    lbl = QLabel("Track Gain Stage")
+    lbl.setStyleSheet("font-weight: 600;")
+    val = QLabel("Native Clip Gain (pre-insert \u00b7 zero insert slots)")
+    val.setStyleSheet("color: #b8b8b8;")
+    val.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+    h.addWidget(lbl)
+    h.addStretch(1)
+    h.addWidget(val)
+    return row
+
+
 def _set_param_row_enabled(widget: QWidget, enabled: bool) -> None:
     widget.setEnabled(enabled)
     for companion in getattr(widget, "_param_row_widgets", ()):
@@ -187,6 +205,7 @@ def install_protools_mode_wiring(
     gain_card = cards.get("Gain Staging & Bus Calibration")
     preview = build_protools_signal_chain_preview(widgets)
     if gain_card is not None:
+        gain_card.add_extra_widget(build_protools_track_gain_info_row(), index=0)
         gain_card.add_extra_widget(preview)
     page._signal_chain_preview = preview  # type: ignore[attr-defined]
 

@@ -570,25 +570,26 @@ def install_stereo_compat_wiring(widgets: list[tuple[str, QWidget]]) -> Callable
 
 
 def install_dawproject_trim_wiring(widgets: list[tuple[str, QWidget]]) -> Callable[[], None]:
-    """Disable ``dawproject_trim_plugin`` only when both Slot 1 Trim checkboxes are unchecked."""
+    """Enable DAWproject trim controls whenever Track Gain Method is Slot 1 VST3 Trim or bus staging is active."""
     by_key = dict(widgets)
+    method_combo = by_key.get("dawproject_track_gain_method")
     trim_combo = by_key.get("dawproject_trim_plugin")
-    insert_cb = by_key.get("dawproject_insert_track_trim")
     apply_cb = by_key.get("dawproject_apply_trim_gain")
-    if trim_combo is None:
-        return lambda: None
+    bus_cb = by_key.get("dawproject_stage_bus_faders")
 
     def apply_state() -> None:
-        enabled = bool(
-            (isinstance(insert_cb, QCheckBox) and insert_cb.isChecked())
-            or (isinstance(apply_cb, QCheckBox) and apply_cb.isChecked())
-        )
-        _set_param_row_enabled(trim_combo, enabled)
+        method = str(method_combo.currentData() or "trim") if isinstance(method_combo, QComboBox) else "trim"
+        bus_on = isinstance(bus_cb, QCheckBox) and bus_cb.isChecked()
+        uses_trim = (method == "trim") or bus_on
+        if isinstance(trim_combo, QComboBox):
+            _set_param_row_enabled(trim_combo, uses_trim)
+        if isinstance(apply_cb, QCheckBox):
+            _set_param_row_enabled(apply_cb, uses_trim)
 
-    if isinstance(insert_cb, QCheckBox):
-        insert_cb.toggled.connect(lambda _checked: apply_state())
-    if isinstance(apply_cb, QCheckBox):
-        apply_cb.toggled.connect(lambda _checked: apply_state())
+    if isinstance(method_combo, QComboBox):
+        method_combo.currentIndexChanged.connect(lambda _idx: apply_state())
+    if isinstance(bus_cb, QCheckBox):
+        bus_cb.toggled.connect(lambda _checked: apply_state())
     apply_state()
     return apply_state
 
@@ -778,6 +779,7 @@ def build_config_pages(
     register_page: Callable[[QTreeWidgetItem, QWidget, str | None], None],
     *,
     on_reset: Callable[[str, QWidget], None] | None = None,
+    session_local: bool = False,
 ) -> dict[str, TemplateEditorWidget]:
     """Build the common config tree pages (Analysis, Detectors, Processors, DAW Processors)."""
     from sessionpreplib.config import ANALYSIS_PARAMS, PRESENTATION_PARAMS, REPAIR_PARAMS
@@ -795,11 +797,21 @@ def build_config_pages(
             reset_cb = _reset
 
         collapsible = frozenset({"PTSL Connection Settings"}) if section == "daw_processors.protools" else None
+        hidden_keys = (
+            frozenset({"default_gain_staging_mode"}) if (session_local and section == "analysis") else None
+        )
+        title_overrides = (
+            {"Default Gain Staging & Headroom": "DAW Mix Headroom"}
+            if (session_local and section == "analysis")
+            else None
+        )
         page, widgets_dict[section] = _build_param_page(
             params,
             _config_section_values(preset, section),
             on_reset=reset_cb,
             collapsible_groups=collapsible,
+            hidden_keys=hidden_keys,
+            group_title_overrides=title_overrides,
         )
         return page
 

@@ -26,8 +26,8 @@ from sessionpreplib.daw_processors.dawproject_vst3 import (
     synthesize_protility_vstpreset,
     synthesize_trackcontrol_vstpreset,
 )
-from sessionpreplib.models import ProcessorResult, SessionContext, TransferEntry
-from sessionpreplib.signal_flow import GAIN_MODE_CLIP_AND_FADER, GAIN_MODE_CLIP_UNITY
+from sessionpreplib.models import GAIN_STAGING_UNITY, ProcessorResult, SessionContext, TransferEntry
+from sessionpreplib.signal_flow import GAIN_MODE_CLIP_AND_FADER, TRACK_GAIN_METHOD_CLIP
 
 from dawproject_xsd_helper import assert_valid_dawproject_xml
 
@@ -212,8 +212,7 @@ def test_dawproject_clip_gain_modes_emit_xsd_valid_points_and_cubase_audit_warni
         tracks=[tc],
         config={
             "_use_processed": False,
-            "dawproject_gain_mode": GAIN_MODE_CLIP_AND_FADER,
-            "dawproject_insert_track_trim": False,
+            "dawproject_track_gain_method": TRACK_GAIN_METHOD_CLIP,
             "dawproject_apply_trim_gain": False,
             "dawproject_strip_scope": "all_tracks",
             "dawproject_strip_threshold_db": -60.0,
@@ -259,8 +258,8 @@ def test_dawproject_clip_gain_modes_emit_xsd_valid_points_and_cubase_audit_warni
             assert target is not None and target.get("expression") == "gain"
             assert pt is not None and float(pt.get("value")) == pytest.approx(10.0 ** (6.0 / 20.0), rel=1e-4)
 
-    # clip_gain_unity keeps fader at 0.0 dB (1.0 linear) while writing Clip Gain
-    session.config["dawproject_gain_mode"] = GAIN_MODE_CLIP_UNITY
+    # Session Gain Staging: Unity keeps fader at 0.0 dB (1.0 linear) while writing Clip Gain
+    session.set_gain_staging_mode(GAIN_STAGING_UNITY)
     out_u = tmp_path / "ClipGainUnity.dawproject"
     assert all(r.success for r in dp.transfer(session, str(out_u)))
     with ZipFile(out_u) as zf:

@@ -31,6 +31,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from sessionpreplib.models import GAIN_STAGING_PRESERVE_MIX, VALID_GAIN_STAGING_MODES
+
 from ..settings import _build_default_config_preset
 from .config_pages import TemplateEditorWidget, build_config_pages, load_config_widgets, read_config_widgets
 from .help_controller import SettingsHelpController
@@ -78,6 +80,7 @@ class PreferencesDialog(QDialog):
         # Pipeline widget registry (built by build_config_pages)
         self._cfg_widgets: dict = {}
         self._cfg_daw_custom_widgets: dict[str, TemplateEditorWidget] = {}
+        self._preset_signal_chain_previews: list[Any] = []
 
         # Pages
         self._general_page = GeneralPage()
@@ -334,6 +337,7 @@ class PreferencesDialog(QDialog):
             self._cfg_widgets,
             self._register_preset_page,
         )
+        self._connect_default_gain_staging_preview_sync()
         self._preset_tree.expandAll()
         first = self._preset_tree.topLevelItem(0)
         if first:
@@ -364,6 +368,12 @@ class PreferencesDialog(QDialog):
                               dirty_key: str | None = None) -> None:
         self._register_page(
             item, page, self._preset_stack, self._preset_page_index)
+        preview = getattr(page, "_signal_chain_preview", None)
+        if preview is not None and hasattr(preview, "set_gain_staging_mode_provider"):
+            if hasattr(preview, "set_caption_context"):
+                preview.set_caption_context("preset")
+            preview.set_gain_staging_mode_provider(self._current_preset_default_gain_staging_mode)
+            self._preset_signal_chain_previews.append(preview)
         if dirty_key:
             self._preset_items[dirty_key] = item
             self._preset_item_keys[id(item)] = dirty_key
@@ -374,6 +384,30 @@ class PreferencesDialog(QDialog):
                 self._cfg_widgets.get(dirty_key, []),
                 tree_item=item,
             )
+
+    def _current_preset_default_gain_staging_mode(self) -> str:
+        analysis_widgets = dict(self._cfg_widgets.get("analysis", []))
+        combo = analysis_widgets.get("default_gain_staging_mode")
+        if isinstance(combo, QComboBox):
+            val = combo.currentData()
+            if val in VALID_GAIN_STAGING_MODES:
+                return str(val)
+        raw = self._active_preset().get("analysis", {}).get(
+            "default_gain_staging_mode", GAIN_STAGING_PRESERVE_MIX,
+        )
+        return str(raw) if raw in VALID_GAIN_STAGING_MODES else GAIN_STAGING_PRESERVE_MIX
+
+    def _refresh_preset_signal_chain_previews(self) -> None:
+        for preview in self._preset_signal_chain_previews:
+            if hasattr(preview, "refresh"):
+                preview.refresh()
+
+    def _connect_default_gain_staging_preview_sync(self) -> None:
+        analysis_widgets = dict(self._cfg_widgets.get("analysis", []))
+        combo = analysis_widgets.get("default_gain_staging_mode")
+        if isinstance(combo, QComboBox):
+            combo.currentIndexChanged.connect(lambda _i: self._refresh_preset_signal_chain_previews())
+        self._refresh_preset_signal_chain_previews()
 
     def _on_tree_selection(self, current: QTreeWidgetItem | None,
                            stack: QStackedWidget,
@@ -545,6 +579,7 @@ class PreferencesDialog(QDialog):
                 self._cfg_widgets, preset, self._cfg_daw_custom_widgets)
         finally:
             self._loading_cfg_widgets = False
+        self._refresh_preset_signal_chain_previews()
         self._preset_help_ctrl.refresh_active()
 
     # ── Config preset signal handlers ────────────────────────────────

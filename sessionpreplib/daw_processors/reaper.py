@@ -15,6 +15,8 @@ from ..daw_processor import DawProcessor, StageProgress
 from ..file_io import atomic_writer
 from ..models import DawCommand, DawCommandResult, ParamSpec, ReaperDawState, SessionContext, TrackContext
 from ..signal_flow import (
+    GAIN_MODE_TRIM_AND_FADER,
+    GAIN_MODE_TRIM_UNITY,
     SignalFlowGraph,
     TrackStagingPlan,
     resolve_effective_gain_mode,
@@ -603,11 +605,18 @@ class ReaperDawProcessor(DawProcessor):
                     tc = out_map.get(entry.output_filename)
                     if tc is not None and tc.samplerate and tc.samplerate > 0:
                         rates.append(int(tc.samplerate))
+        raw_method = cfg.get("reaper_track_gain_method")
+        if raw_method is None:
+            raw_method = cfg.get("reaper_gain_mode")
+        eff_mode = resolve_effective_gain_mode(
+            normalize_reaper_gain_mode(raw_method),
+            gain_staging_mode=session.effective_gain_staging_mode() if session is not None else None,
+        )
         return audit_reaper_template(
             self._template_path,
             is_blank_project=self._is_blank_project,
             trim_plugin=normalize_reaper_trim_plugin(cfg.get("reaper_trim_plugin")),
-            insert_track_trim=bool(cfg.get("reaper_insert_track_trim", False)),
+            insert_track_trim=eff_mode in (GAIN_MODE_TRIM_AND_FADER, GAIN_MODE_TRIM_UNITY),
             apply_trim_gain=bool(cfg.get("reaper_apply_trim_gain", True)),
             configured_pan_law_db=float(cfg.get("reaper_pan_law_db", 0.0)),
             track_sample_rates=tuple(rates),
@@ -683,11 +692,14 @@ class ReaperDawProcessor(DawProcessor):
         cfg = session.config or {}
         r_state = session.daw_state.get(self.id, {})
         overrides = r_state.get("bus_fader_overrides")
-        raw_mode = normalize_reaper_gain_mode(cfg.get("reaper_gain_mode"))
+        raw_method = cfg.get("reaper_track_gain_method")
+        if raw_method is None:
+            raw_method = cfg.get("reaper_gain_mode")
+        raw_mode = normalize_reaper_gain_mode(raw_method)
         eff_mode = resolve_effective_gain_mode(raw_mode, gain_staging_mode=session.effective_gain_staging_mode())
         return ReaperStageOptions(
             gain_mode=eff_mode,
-            insert_track_trim=bool(cfg.get("reaper_insert_track_trim", False)),
+            insert_track_trim=eff_mode in (GAIN_MODE_TRIM_AND_FADER, GAIN_MODE_TRIM_UNITY),
             trim_plugin=normalize_reaper_trim_plugin(cfg.get("reaper_trim_plugin")),
             apply_trim_gain=bool(cfg.get("reaper_apply_trim_gain", True)),
             stage_bus_faders=bool(cfg.get("reaper_stage_bus_faders", True)),

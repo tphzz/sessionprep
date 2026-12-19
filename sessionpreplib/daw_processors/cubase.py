@@ -31,6 +31,8 @@ import soundfile as sf
 from ..daw_processor import DawProcessor, StageProgress
 from ..models import CubaseDawState, DawCommand, DawCommandResult, ParamSpec, SessionContext, TrackContext
 from ..signal_flow import (
+    GAIN_MODE_TRIM_AND_FADER,
+    GAIN_MODE_TRIM_UNITY,
     MixerSession,
     MixerTrack,
     SignalFlowGraph,
@@ -66,7 +68,6 @@ from .cubase_signal_flow import (
     cubase_pre_gain_trim_info,
     cubase_strip_silence_config_params,
     cubase_to_mixer_session,
-    effective_cubase_insert_track_trim,
     normalize_cubase_gain_mode,
     resolve_cubase_track_staging,
     resolve_cubase_track_strip,
@@ -447,11 +448,12 @@ class CubaseDawProcessor(DawProcessor):
         cfg = session.config or {}
         s_state = session.daw_state.get(self.id, {})
         overrides = s_state.get("bus_fader_overrides")
-        raw_mode = normalize_cubase_gain_mode(cfg.get("cubase_gain_mode"))
+        raw_method = cfg.get("cubase_track_gain_method")
+        if raw_method is None:
+            raw_method = cfg.get("cubase_gain_mode")
+        raw_mode = normalize_cubase_gain_mode(raw_method)
         eff_mode = resolve_effective_gain_mode(raw_mode, gain_staging_mode=session.effective_gain_staging_mode())
-        eff_insert_trim = effective_cubase_insert_track_trim(
-            eff_mode, bool(cfg.get("cubase_insert_track_trim", False))
-        )
+        eff_insert_trim = eff_mode in (GAIN_MODE_TRIM_AND_FADER, GAIN_MODE_TRIM_UNITY)
         return CubaseStageOptions(
             gain_mode=eff_mode,
             insert_track_trim=eff_insert_trim,

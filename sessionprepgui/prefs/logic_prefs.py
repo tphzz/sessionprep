@@ -72,29 +72,21 @@ def build_logic_trim_info_row() -> QWidget:
 
 
 def install_logic_trim_wiring(widgets: list[tuple[str, QWidget]]) -> Callable[[], None]:
-    """Enable ``logic_apply_trim_gain`` whenever bus staging or track Slot 1 Trim is active."""
+    """Enable ``logic_apply_trim_gain`` whenever bus staging or Slot 1 Utility -> Gain track method is active."""
     by_key = dict(widgets)
-    mode_combo = by_key.get("logic_gain_mode")
-    insert_cb = by_key.get("logic_insert_track_trim")
+    method_combo = by_key.get("logic_track_gain_method")
     apply_cb = by_key.get("logic_apply_trim_gain")
     bus_cb = by_key.get("logic_stage_bus_faders")
 
-    def _sync(*, from_mode: bool = False) -> None:
-        mode = str(mode_combo.currentData() or "") if isinstance(mode_combo, QComboBox) else ""
-        if from_mode and mode in ("trim_and_fader", "trim_unity") and isinstance(insert_cb, QCheckBox):
-            if not insert_cb.isChecked():
-                insert_cb.setChecked(True)
+    def _sync() -> None:
         if not isinstance(apply_cb, QCheckBox):
             return
-        ins_on = isinstance(insert_cb, QCheckBox) and insert_cb.isChecked()
+        method = str(method_combo.currentData() or "clip_gain") if isinstance(method_combo, QComboBox) else "clip_gain"
         bus_on = isinstance(bus_cb, QCheckBox) and bus_cb.isChecked()
-        uses_trim = bus_on or ins_on or mode in ("trim_and_fader", "trim_unity")
-        _set_param_row_enabled(apply_cb, uses_trim)
+        _set_param_row_enabled(apply_cb, (method == "trim") or bus_on)
 
-    if isinstance(mode_combo, QComboBox):
-        mode_combo.currentIndexChanged.connect(lambda _i: _sync(from_mode=True))
-    if isinstance(insert_cb, QCheckBox):
-        insert_cb.toggled.connect(lambda _c: _sync())
+    if isinstance(method_combo, QComboBox):
+        method_combo.currentIndexChanged.connect(lambda _i: _sync())
     if isinstance(bus_cb, QCheckBox):
         bus_cb.toggled.connect(lambda _c: _sync())
     _sync()

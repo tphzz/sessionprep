@@ -111,7 +111,8 @@ def test_logic_track_staging_preserves_rebalance_anchor_and_ceiling_balance(tmp_
     p_no_trim = resolve_logic_track_staging(sess_raw, tc_raw_hot, gain_mode="trim_and_fader", apply_trim_gain=False)
     assert p_no_trim.trim_gain_db == 0.0 and p_no_trim.fader_db == 0.0
     assert normalize_logic_gain_mode("region_gain_and_fader") == "clip_gain_and_fader"
-    assert normalize_logic_gain_mode("region_gain_unity") == "clip_gain_unity"
+    assert normalize_logic_gain_mode("region_gain_unity") == "clip_gain_and_fader"
+    assert normalize_logic_gain_mode("trim") == "trim_and_fader"
 
 
 def test_logic_slot1_gain_detector_rejects_bypassed_and_dirty_balance() -> None:

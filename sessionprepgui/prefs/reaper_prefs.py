@@ -54,22 +54,25 @@ class ReaperTemplatesWidget(DawTemplatesTableWidget):
 
 
 def install_reaper_trim_wiring(widgets: list[tuple[str, QWidget]]) -> Callable[[], None]:
-    """Disable ``reaper_trim_plugin`` only when both Slot 1 Trim checkboxes are unchecked."""
+    """Enable REAPER trim controls whenever Track Gain Method is Slot 1 Trim or bus staging is enabled."""
     by_key = dict(widgets)
+    method_combo = by_key.get("reaper_track_gain_method")
     trim_combo = by_key.get("reaper_trim_plugin")
-    insert_cb = by_key.get("reaper_insert_track_trim")
     apply_cb = by_key.get("reaper_apply_trim_gain")
+    bus_cb = by_key.get("reaper_stage_bus_faders")
 
     def _sync() -> None:
-        if not isinstance(trim_combo, QComboBox):
-            return
-        ins_on = isinstance(insert_cb, QCheckBox) and insert_cb.isChecked()
-        app_on = isinstance(apply_cb, QCheckBox) and apply_cb.isChecked()
-        _set_param_row_enabled(trim_combo, ins_on or app_on)
+        method = str(method_combo.currentData() or "clip_gain") if isinstance(method_combo, QComboBox) else "clip_gain"
+        bus_on = isinstance(bus_cb, QCheckBox) and bus_cb.isChecked()
+        uses_trim = (method == "trim") or bus_on
+        if isinstance(trim_combo, QComboBox):
+            _set_param_row_enabled(trim_combo, uses_trim)
+        if isinstance(apply_cb, QCheckBox):
+            _set_param_row_enabled(apply_cb, uses_trim)
 
-    if isinstance(insert_cb, QCheckBox):
-        insert_cb.toggled.connect(lambda _c: _sync())
-    if isinstance(apply_cb, QCheckBox):
-        apply_cb.toggled.connect(lambda _c: _sync())
+    if isinstance(method_combo, QComboBox):
+        method_combo.currentIndexChanged.connect(lambda _i: _sync())
+    if isinstance(bus_cb, QCheckBox):
+        bus_cb.toggled.connect(lambda _c: _sync())
     _sync()
     return _sync

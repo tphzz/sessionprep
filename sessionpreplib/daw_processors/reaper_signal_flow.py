@@ -16,10 +16,11 @@ from ..models import ParamSpec, SessionContext, TrackContext
 from ..signal_flow import (
     GAIN_MODE_CLIP_AND_FADER,
     GAIN_MODE_CLIP_UNITY,
-    GAIN_MODE_FADER_ONLY,
     GAIN_MODE_NONE,
     GAIN_MODE_TRIM_AND_FADER,
     GAIN_MODE_TRIM_UNITY,
+    TRACK_GAIN_METHOD_CLIP,
+    TRACK_GAIN_METHOD_TRIM,
     HostGainLimits,
     LeafAudioInput,
     MixerInsert,
@@ -29,6 +30,7 @@ from ..signal_flow import (
     SignalFlowGraph,
     TrackStagingPlan,
     build_signal_flow,
+    normalize_track_gain_method,
     resolve_effective_gain_mode,
     resolve_track_staging,
     signal_flow_attenuate_only,
@@ -79,7 +81,6 @@ VALID_REAPER_GAIN_MODES = (
     GAIN_MODE_CLIP_UNITY,
     GAIN_MODE_TRIM_AND_FADER,
     GAIN_MODE_TRIM_UNITY,
-    GAIN_MODE_FADER_ONLY,
     GAIN_MODE_NONE,
 )
 
@@ -92,13 +93,9 @@ REAPER_MASTER_BUS_ID = "__reaper_master__"
 
 
 def normalize_reaper_gain_mode(value: str | None) -> str:
-    """Normalize REAPER gain-staging mode (accepting ``item_gain_*`` aliases)."""
-    raw = (value or GAIN_MODE_CLIP_AND_FADER).strip().lower()
-    if raw == "item_gain_and_fader":
-        return GAIN_MODE_CLIP_AND_FADER
-    if raw in ("item_gain_only", "item_gain_unity"):
-        return GAIN_MODE_CLIP_UNITY
-    return raw if raw in VALID_REAPER_GAIN_MODES else GAIN_MODE_CLIP_AND_FADER
+    """Normalize REAPER track gain method or legacy gain-mode string (accepting ``item_gain_*`` aliases)."""
+    method = normalize_track_gain_method(value, default=TRACK_GAIN_METHOD_CLIP)
+    return GAIN_MODE_TRIM_AND_FADER if method == TRACK_GAIN_METHOD_TRIM else GAIN_MODE_CLIP_AND_FADER
 
 
 _REAPER_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
@@ -113,33 +110,20 @@ _REAPER_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
         ),
     ),
     ParamSpec(
-        key="reaper_gain_mode",
+        key="reaper_track_gain_method",
         type=str,
-        default=GAIN_MODE_CLIP_AND_FADER,
-        label="Gain Staging Mode",
+        default=TRACK_GAIN_METHOD_CLIP,
+        label="Track Gain Method",
         description=(
-            "How Peak-Capped RMS gain staging is applied to REAPER audio tracks. "
-            "Default uses native Item Gain (VOLPAN) + Inverse Track Fader (zero third-party plugins)."
+            "How pre-insert track gain is applied to REAPER audio tracks when Session Gain Staging "
+            "is Preserve Mix or Unity: native Item Gain (VOLPAN, zero plugins on audio tracks, default) "
+            "or Slot 1 Trim (JSFX / VST3)."
         ),
-        choices=list(VALID_REAPER_GAIN_MODES),
+        choices=[TRACK_GAIN_METHOD_CLIP, TRACK_GAIN_METHOD_TRIM],
         choice_labels={
-            GAIN_MODE_CLIP_AND_FADER: "Item Gain + Inverse Fader",
-            GAIN_MODE_CLIP_UNITY: "Item Gain Only (Unity Fader)",
-            GAIN_MODE_TRIM_AND_FADER: "Slot 1 Trim + Inverse Fader",
-            GAIN_MODE_TRIM_UNITY: "Slot 1 Trim Only (Unity Fader)",
-            GAIN_MODE_FADER_ONLY: "Fader Only",
-            GAIN_MODE_NONE: "None (0 dB)",
+            TRACK_GAIN_METHOD_CLIP: "Item Gain (Native)",
+            TRACK_GAIN_METHOD_TRIM: "Slot 1 Trim (JSFX / VST3)",
         },
-    ),
-    ParamSpec(
-        key="reaper_insert_track_trim",
-        type=bool,
-        default=False,
-        label="Insert Trim on Audio Tracks (Slot 1)",
-        description=(
-            "Insert a Slot 1 Trim plugin on newly created REAPER audio tracks. "
-            "Leave unchecked for native Item Gain mode; enable for Slot 1 Trim workflows."
-        ),
     ),
     ParamSpec(
         key="reaper_trim_plugin",

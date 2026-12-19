@@ -409,10 +409,9 @@ def test_dawproject_graduated_default_per_track_tree_db_and_clip_gain_gui_mode(t
         assert vox_item.text(2) == "Children: TrackControl (VST3, calibrated)"
         assert vox_item.child(0).text(2) == "TrackControl (VST3, +8.0 dB)"
 
-        # Switch to Clip Gain + Inverse Fader with insert_track_trim=False
+        # Switch to Clip Gain track gain method (leaves audio tracks clean without Slot 1 Trim)
         dp_cfg = state.config["config_presets"]["Default"]["daw_processors"]["dawproject"]
-        dp_cfg["dawproject_gain_mode"] = "clip_gain_and_fader"
-        dp_cfg["dawproject_insert_track_trim"] = False
+        dp_cfg["dawproject_track_gain_method"] = "clip_gain"
         ctrl.sync_protools_ui_mode()
         ctrl.populate_folder_tree()
         table_ctrl.populate_setup_table()
@@ -424,15 +423,14 @@ def test_dawproject_graduated_default_per_track_tree_db_and_clip_gain_gui_mode(t
         assert ctrl.page.folder_tree.topLevelItem(0).text(2) == "Insert off (Clip Gain)"
         assert ctrl.page.folder_tree.topLevelItem(0).child(0).text(2) == "\u2014"
 
-        # Fader-only mode with insert_track_trim=True reports unity 0.0 dB (never "calibrated")
-        dp_cfg["dawproject_gain_mode"] = "fader_only"
-        dp_cfg["dawproject_insert_track_trim"] = True
+        # Session Gain Staging: Off suppresses audio track Slot 1 Trim and leaves calibrated tracks untouched
+        dp_cfg["dawproject_track_gain_method"] = "trim"
+        state.gain_staging_mode = "off"
+        session.set_gain_staging_mode("off")
         ctrl.sync_protools_ui_mode()
         ctrl.populate_folder_tree()
-        assert "TrackControl (0 dB)" in ctrl.page.ptx_summary_label.text()
-        assert "unity 0.0 dB" in ctrl.page.ptx_summary_label.toolTip()
-        assert "calibrated" not in ctrl.page.ptx_summary_label.toolTip()
-        assert ctrl.page.folder_tree.topLevelItem(0).text(2) == "Children: TrackControl (VST3, 0.0 dB)"
+        assert "Gain: Off" in ctrl.page.ptx_summary_label.text()
+        assert "Trim Off" not in ctrl.page.ptx_summary_label.text()
     finally:
         ctrl.dispose()
         dispose_window(dummy_tbl)

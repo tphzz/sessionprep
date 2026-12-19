@@ -201,8 +201,7 @@ class SignalFlowWorker(QThread):
             is_blank_project=is_blank,
         )
         opt_map = (
-            ("gain_mode", "cubase_gain_mode"),
-            ("insert_track_trim", "cubase_insert_track_trim"),
+            ("track_gain_method", "cubase_track_gain_method"),
             ("apply_trim_gain", "cubase_apply_trim_gain"),
             ("stage_bus_faders", "cubase_stage_bus_faders"),
             ("auto_route_folders", "cubase_auto_route_folders"),
@@ -212,6 +211,8 @@ class SignalFlowWorker(QThread):
         for opt_key, cfg_key in opt_map:
             if opt_key in self._options:
                 self._session.config[cfg_key] = self._options[opt_key]
+        if "track_gain_method" not in self._options and "gain_mode" in self._options:
+            self._session.config["cubase_track_gain_method"] = self._options["gain_mode"]
         cb_state: dict[str, Any] = {
             "folders": self._folders,
             "assignments": self._assignments,

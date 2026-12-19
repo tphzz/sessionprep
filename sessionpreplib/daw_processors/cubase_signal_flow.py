@@ -17,10 +17,11 @@ from ..models import ParamSpec, SessionContext, TrackContext
 from ..signal_flow import (
     GAIN_MODE_CLIP_AND_FADER,
     GAIN_MODE_CLIP_UNITY,
-    GAIN_MODE_FADER_ONLY,
     GAIN_MODE_NONE,
     GAIN_MODE_TRIM_AND_FADER,
     GAIN_MODE_TRIM_UNITY,
+    TRACK_GAIN_METHOD_CLIP,
+    TRACK_GAIN_METHOD_TRIM,
     HostGainLimits,
     LeafAudioInput,
     MixerInsert,
@@ -31,6 +32,7 @@ from ..signal_flow import (
     TrackStagingPlan,
     TrimPluginInfo,
     build_signal_flow,
+    normalize_track_gain_method,
     resolve_effective_gain_mode,
     resolve_track_staging,
     signal_flow_attenuate_only,
@@ -69,7 +71,6 @@ VALID_CUBASE_GAIN_MODES: tuple[str, ...] = (
     GAIN_MODE_CLIP_UNITY,
     GAIN_MODE_TRIM_AND_FADER,
     GAIN_MODE_TRIM_UNITY,
-    GAIN_MODE_FADER_ONLY,
     GAIN_MODE_NONE,
 )
 
@@ -80,19 +81,9 @@ CLIP_GAIN_CUBASE_MODES: frozenset[str] = frozenset({
 
 
 def normalize_cubase_gain_mode(value: str | None) -> str:
-    """Normalize Cubase / Nuendo gain-staging mode."""
-    raw = (value or GAIN_MODE_CLIP_AND_FADER).strip().lower()
-    if raw == "event_gain_and_fader":
-        return GAIN_MODE_CLIP_AND_FADER
-    if raw in ("event_gain_only", "event_gain_unity"):
-        return GAIN_MODE_CLIP_UNITY
-    return raw if raw in VALID_CUBASE_GAIN_MODES else GAIN_MODE_CLIP_AND_FADER
-
-
-def effective_cubase_insert_track_trim(gain_mode: str | None, insert_track_trim: bool) -> bool:
-    """Return whether Cubase audio tracks should receive Channel Strip Pre-Gain for *gain_mode*."""
-    mode = normalize_cubase_gain_mode(gain_mode)
-    return bool(insert_track_trim) or mode in (GAIN_MODE_TRIM_AND_FADER, GAIN_MODE_TRIM_UNITY)
+    """Normalize Cubase / Nuendo track gain method or legacy gain-mode string."""
+    method = normalize_track_gain_method(value, default=TRACK_GAIN_METHOD_CLIP)
+    return GAIN_MODE_TRIM_AND_FADER if method == TRACK_GAIN_METHOD_TRIM else GAIN_MODE_CLIP_AND_FADER
 
 
 _CUBASE_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
@@ -108,36 +99,20 @@ _CUBASE_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
         ),
     ),
     ParamSpec(
-        key="cubase_gain_mode",
+        key="cubase_track_gain_method",
         type=str,
-        default=GAIN_MODE_CLIP_AND_FADER,
-        label="Gain Staging Mode",
+        default=TRACK_GAIN_METHOD_CLIP,
+        label="Track Gain Method",
         description=(
-            "How Peak-Capped RMS gain staging is applied to Cubase / Nuendo audio tracks. "
-            "Default uses native Event Volume Clip Gain + Inverse Track Fader "
-            "(zero plugins on audio tracks, exact mix balance preservation)."
+            "How pre-insert track gain is applied to Cubase / Nuendo audio tracks when Session "
+            "Gain Staging is Preserve Mix or Unity: native Event Volume Clip Gain (zero insert "
+            "slots, default) or built-in Channel Strip Pre-Gain (\u00b148.0 dB, pre-Slot 1)."
         ),
-        choices=list(VALID_CUBASE_GAIN_MODES),
+        choices=[TRACK_GAIN_METHOD_CLIP, TRACK_GAIN_METHOD_TRIM],
         choice_labels={
-            GAIN_MODE_CLIP_AND_FADER: "Clip Gain + Inverse Fader",
-            GAIN_MODE_CLIP_UNITY: "Clip Gain Only (Unity Fader)",
-            GAIN_MODE_TRIM_AND_FADER: "Pre-Gain + Inverse Fader",
-            GAIN_MODE_TRIM_UNITY: "Pre-Gain Only (Unity Fader)",
-            GAIN_MODE_FADER_ONLY: "Fader Only",
-            GAIN_MODE_NONE: "None (0 dB)",
+            TRACK_GAIN_METHOD_CLIP: "Clip Gain (Native)",
+            TRACK_GAIN_METHOD_TRIM: "Channel Strip Pre-Gain",
         },
-    ),
-    ParamSpec(
-        key="cubase_insert_track_trim",
-        type=bool,
-        default=False,
-        label="Apply Pre-Gain on Audio Tracks",
-        description=(
-            "Enable built-in Channel Strip Pre-Gain (±48.0 dB, pre-Slot 1, zero insert slots) "
-            "on newly created audio tracks. Carries calibrated track gain in Pre-Gain gain modes "
-            "(Pre-Gain + Inverse Fader / Pre-Gain Only); in Clip Gain modes, Event Volume Clip Gain "
-            "carries track gain and Pre-Gain stays at 0.0 dB."
-        ),
     ),
     ParamSpec(
         key="cubase_apply_trim_gain",
@@ -969,11 +944,7 @@ def run_cubase_signal_flow(
     eff_stage = bool(opts.stage_bus_faders and session.gain_staging_enabled)
     allow_conv = eff_stage and (
         eff_mode == GAIN_MODE_CLIP_AND_FADER
-        or (
-            eff_mode == GAIN_MODE_TRIM_AND_FADER
-            and effective_cubase_insert_track_trim(eff_mode, opts.insert_track_trim)
-            and opts.apply_trim_gain
-        )
+        or (eff_mode == GAIN_MODE_TRIM_AND_FADER and opts.insert_track_trim and opts.apply_trim_gain)
     )
     attenuate_only = signal_flow_attenuate_only(eff_mode, gain_staging_mode=gs_mode)
     return build_signal_flow(

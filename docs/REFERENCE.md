@@ -402,7 +402,10 @@ For automatic low-cut selection, the local meter subtracts each frame mean befor
 
 ## 5. Session Gain Staging Modes & Fader Restoration (Stage D)
 
-SessionPrep supports three session-level gain staging modes via the Phase 1 toolbar switch **Gain Staging: `Preserve Mix` | `Unity` | `Off`** (also switchable from Phase 2's Summary and File reports without reanalyzing audio, or via `--unity-faders` / `--gain-staging-off` in the CLI):
+SessionPrep separates gain staging into two clean axes:
+
+1. **Session Gain Staging Policy (`Preserve Mix` | `Unity` | `Off`):** Owned by the active session via the Phase 1 toolbar switch **Gain Staging: `Preserve Mix` | `Unity` | `Off`** and mirrored live in the **Phase 2 › Session Config** header (also switchable from Phase 2 Summary/File reports without reanalyzing audio, or via `--unity-faders` / `--gain-staging-off` in the CLI). New unsaved GUI folders initialize from `default_gain_staging_mode` (`Default Gain Staging`) in `Preferences › Config Presets › Analysis`; switching presets or clicking `Revert to Preset` inside an already-open session preserves the project's active policy. Standalone CLI runs default to `Preserve Mix` unless `--unity-faders` or `--gain-staging-off` is passed.
+2. **Per-DAW Track Gain Method (`<daw>_track_gain_method`):** Selects *how* each DAW applies pre-insert `+g` track gain when Session Gain Staging is `Preserve Mix` or `Unity` (Pro Tools always uses native Clip Gain; DAWproject, REAPER, Logic Pro, Fender Studio Pro, and Cubase / Nuendo each expose a 2-choice `Track Gain Method` dropdown). Audio-track trim/Pre-Gain insertion is derived automatically from `Track Gain Method` and suppressed in native Clip/Item/Region Gain and `Gain Staging: Off` modes.
 
 - **Preserve Mix *(default)*:** Calculates inverse fader offsets matching the gain applied in Stage C, keeping incoming file-level balance intact (matching the rough mix whenever multitracks were exported post-fader).
 - **Unity:** Keeps full Peak-Capped RMS pre-insert gain (Stage C) and linked multi-mic group gains intact, skips headroom rebalancing and named fader anchors, and leaves all track and bus faders at `0.0 dB` unity — ideal for raw pre-fader or unmixed multitracks where auditioning in Phase 1 reveals no rough balance worth preserving.
@@ -416,7 +419,7 @@ SessionPrep supports three session-level gain staging modes via the Phase 1 tool
 | **Post-insert fader (`Unity` / `Off`)** | `0.0 dB` (unity fader start) |
 
 - **Grouping, headroom & anchors:** Linked tracks always share the lowest individual gain among active members in `Preserve Mix` and `Unity`. In `Preserve Mix`, headroom rebalancing (`fader_headroom_db`, default `8.0 dB`) can shift all eligible faders down together; a named anchor then shifts them together so the first matching active track reads `0.0 dB` (taking priority over the headroom target, which can push another track above the DAW ceiling if a large upward shift is needed). In `Unity` and `Off`, headroom shifting and named anchors are bypassed and every track fader stays at `0.0 dB`. Display convention toggles (`standard` vs. `aes17`) shift readouts and targets together without changing applied audio gain.
-- **Non-destructive DAW preset resolution:** Switching a session to **Gain Staging: Unity** or **Off** does not alter your saved Pro Tools, REAPER, or DAWproject preferences; Phase 3 automatically resolves presets (`Unity`: `clip_gain_and_fader` → `clip_gain_unity`, `trim_and_fader` → `trim_unity`, `fader_only` → `none` with `0.0 dB` bus faders; `Off`: all modes → `none` with `0.0 dB` track & bus staging).
+- **Session-led DAW resolution:** Session Gain Staging (`Preserve Mix` | `Unity` | `Off`) always governs fader offsets and bypass behavior across all 6 DAWs without altering saved presets: in `Preserve Mix`, pre-insert `+g` (via each DAW's selected `Track Gain Method`) pairs with inverse `-g` faders; in `Unity`, pre-insert `+g` pairs with `0.0 dB` track & bus faders; in `Off`, all pre-insert track gain, track/bus trim insertion, and bus staging resolve cleanly to `0.0 dB`. Legacy presets containing `<daw>_gain_mode` or `<daw>_insert_track_trim` migrate automatically on load.
 - **Pro Tools:** Phase 3 writes a new `.ptx` session with static Clip Gain, Track/Bus Faders, and Slot A Trim settings directly on disk (see [§9](#9-session-assembly-pro-tools-cubase--nuendo-logic-pro-reaper-fender-studio-pro--dawproject)).
 - **REAPER:** Phase 3 writes a new `.rpp` project (from a mix template or built-in Blank Project mode) with native Item Gain (`VOLPAN`), inverse track faders, Slot 1 JSFX `utility/volume` (or optional template VST3) bus trims, and `<ProjectDir>/Media/` WAV staging.
 - **DAWproject:** Phase 3 writes Slot 1 VST3 Trim (or optional Clip Gain lanes) and fader volumes directly into the `.dawproject` archive.
@@ -617,16 +620,17 @@ Each **Mix Templates** entry configures a `Name`, `.ptxt` `Template Path`, per-t
 
 Creating a session stages BWF/UMID-linked WAVs into `<project_dir>/<session_name>/Audio Files/` (converting sample rate or bit depth when needed) and writes a complete `.ptx` preserving pre-existing template tracks, clips, playlists, and native Edit window views (`waveform` for Audio, `notes`/`clips` for MIDI/Instrument, `volume` for Aux/Folder/VCA/Master).
 
-#### Two-level gain staging (`protools_gain_mode`)
+#### Two-level gain staging (Native Clip Gain + Session Gain Staging Policy)
 
-Pro Tools host limits: Clip Gain `-144.0` to `+36.0 dB`, Fader `-144.0` to per-template `fader_ceiling_db` (`0.0` to `+12.0 dB`, default `+12.0 dB`; when an inverse track fader would exceed the ceiling in `clip_gain_and_fader`, Clip Gain pulls back symmetrically so incoming mix balance is preserved).
+Pro Tools always applies pre-insert track gain using native **Clip Gain** (`-144.0` to `+36.0 dB`, zero insert slots consumed on audio tracks), paired with Track Faders (`-144.0` to per-template `fader_ceiling_db`, `0.0` to `+12.0 dB`, default `+12.0 dB`) governed directly by the active Session Gain Staging policy:
 
-| Mode | Pre-Insert Clip Gain | Track Fader Offset | Notes |
+| Session Gain Staging | Pre-Insert Clip Gain | Track Fader Offset | Notes |
 |---|---|---|---|
-| `clip_gain_and_fader` *(default)* | `+gain_db` (non-destructive on both raw and unity-gain repaired WAVs) | Inverse `fader_offset` | Preserves incoming file-level balance without baking gain into WAVs |
-| `clip_gain_unity` | `+gain_db` | `0.0 dB` (unity) | Calibrates inserts; ignores incoming fader balance |
-| `fader_only` | `0.0 dB` | `0.0 dB` on unity-gain sources (inverse fader only on legacy gain-baked files) | Leaves unity-gain files untouched |
-| `none` | Untouched | Untouched | Disables gain staging |
+| `Preserve Mix` *(default)* | `+gain_db` (non-destructive on raw & unity-gain repaired WAVs) | Inverse `fader_offset` | Preserves incoming file-level balance; symmetrically pulls back Clip Gain if an inverse fader would exceed `fader_ceiling_db` |
+| `Unity` | `+gain_db` | `0.0 dB` (unity) | Calibrates track inserts & buses; ignores incoming fader balance |
+| `Off` | `0.0 dB` | `0.0 dB` | Bypasses track & bus gain staging cleanly |
+
+Legacy gain-baked WAVs keep Clip Gain at `0.0 dB` (avoiding double-gain) and carry their baked inverse fader offset under `Preserve Mix`.
 
 #### Gain insert plugin (`protools_trim_plugin`, default `auto`)
 
@@ -663,8 +667,8 @@ Reconstructs the template's audio routing DAG, sums time-aligned, gain-adjusted 
 #### Recursive staging rules
 
 - **Pure summing folders** (zero inserts): Stay at `0.0 dB` unity.
-- **Intermediate staged busses:** Automatic Slot A (Pro Tools) / Slot 1 (DAWproject) trim insertion targets intermediate insert-bearing **Aux busses** and the **terminal Mix Bus** (intermediate Routing Folders are trimmed when they already carry a supported Slot A / Slot 1 trim plugin or act as the terminal bus). In balance-preserving modes, each staged intermediate bus receives a pre-insert trim (`+g`, activating an inactive trim plugin automatically while respecting bypassed inserts) paired with an inverse post-insert fader (`-g` relative to the template fader), aligning unequal bus depths within quantization tolerance (`±0.15 dB` verified by the balance validator, with rounding residuals propagated downstream and up to 4 iterative leaf-fader convergence passes). Under **Faders: Unity** or unity-fader presets (`clip_gain_unity` / `trim_unity`), every staged bus still receives its full Slot A / Slot 1 trim into inserts while keeping its bus fader at `0.0 dB` unity.
-- **Terminal Mix Bus & Master:** In balance-preserving modes, the terminal Mix Bus applies an attenuate-only headroom trim (capped at its active template trim, `0.0 dB` on unity templates) while keeping its template fader untouched (`0.0 dB` on unity templates). Under **Faders: Unity** or unity-fader presets, sparse Mix Bus sums can also be boosted via Slot A / Slot 1 trim while keeping the Mix Bus fader at unity. Post-terminal serial Mix Busses and `Master` stay untouched.
+- **Intermediate staged busses:** Automatic Slot A (Pro Tools) / Slot 1 (DAWproject) trim insertion targets intermediate insert-bearing **Aux busses** and the **terminal Mix Bus** (intermediate Routing Folders are trimmed when they already carry a supported Slot A / Slot 1 trim plugin or act as the terminal bus). Under **Gain Staging: Preserve Mix**, each staged intermediate bus receives a pre-insert trim (`+g`, activating an inactive trim plugin automatically while respecting bypassed inserts) paired with an inverse post-insert fader (`-g` relative to the template fader), aligning unequal bus depths within quantization tolerance (`±0.15 dB` verified by the balance validator, with rounding residuals propagated downstream and up to 4 iterative leaf-fader convergence passes). Under **Gain Staging: Unity**, every staged bus still receives its full Slot A / Slot 1 trim into inserts while keeping its bus fader at `0.0 dB` unity. Under **Gain Staging: Off**, bus staging is bypassed (`0.0 dB`).
+- **Terminal Mix Bus & Master:** Under **Gain Staging: Preserve Mix**, the terminal Mix Bus applies an attenuate-only headroom trim (capped at its active template trim, `0.0 dB` on unity templates) while keeping its template fader untouched (`0.0 dB` on unity templates). Under **Gain Staging: Unity**, sparse Mix Bus sums can also be boosted via Slot A / Slot 1 trim while keeping the Mix Bus fader at unity. Post-terminal serial Mix Busses and `Master` stay untouched.
 
 #### Occupied-slot safety & fallbacks
 
@@ -699,20 +703,20 @@ Shared across Pro Tools (`protools_strip_*`), Cubase / Nuendo (`cubase_strip_*`)
 
 ### 9.5 DAWproject (Mix Templates & Blank Project Mode)
 
-Configured via `dawproject_templates` (`Name`, `.dawproject` `Template Path`, and `Fader Ceiling (dB)`, default `+6.0 dB`) plus the built-in **Blank DAWproject** target (`dawproject_enable_blank_project`, `"Enable Blank Project Choice"`, default `true`), which requires no template and synthesizes a DAWproject 1.0 archive with top-level Submix Folder tracks routed to `Master` from active SessionPrep groups (plus an `"Ungrouped"` fallback when mixed ungrouped tracks exist, or `"Tracks"` when no groups are assigned). When using **Blank DAWproject** with `Auto (Template)` in a Slot 1 VST3 Trim mode, select an explicit VST3 Trim plugin (`DMG Audio TrackControl` or `Process.Audio Protility`) for calibrated donorless `.vstpreset` synthesis or switch to `Clip Gain + Inverse Fader`.
+Configured via `dawproject_templates` (`Name`, `.dawproject` `Template Path`, and `Fader Ceiling (dB)`, default `+6.0 dB`) plus the built-in **Blank DAWproject** target (`dawproject_enable_blank_project`, `"Enable Blank Project Choice"`, default `true`), which requires no template and synthesizes a DAWproject 1.0 archive with top-level Submix Folder tracks routed to `Master` from active SessionPrep groups (plus an `"Ungrouped"` fallback when mixed ungrouped tracks exist, or `"Tracks"` when no groups are assigned). When using **Blank DAWproject** with `Auto (Template)` in `Slot 1 VST3 Trim (cross-DAW)` mode, select an explicit VST3 Trim plugin (`DMG Audio TrackControl` or `Process.Audio Protility`) for calibrated donorless `.vstpreset` synthesis or switch `Track Gain Method` to `Clip Gain (Bitwig / spec)`.
 
-#### Gain modes & VST3 Slot 1 trim (`dawproject_gain_mode`, `dawproject_trim_plugin`)
+#### Track Gain Method & VST3 Slot 1 trim (`dawproject_track_gain_method`, `dawproject_trim_plugin`)
 
-| Mode | Track Pre-Insert Gain | Track Fader | Ceiling / Notes |
+Session Gain Staging (`Preserve Mix` / `Unity` / `Off`) controls fader offsets and bypass; `dawproject_track_gain_method` selects how pre-insert `+g` track gain is applied:
+
+| Method | Track Pre-Insert Gain | Track Fader (`Preserve Mix` / `Unity` / `Off`) | Ceiling / Notes |
 |---|---|---|---|
-| `trim_and_fader` *(default)* | Slot 1 VST3 Trim (`+g`) | Inverse (`-g`) | Leaf Slot 1 Trim capped at `-200.0` to `+18.0 dB` (inverse fader adjusted symmetrically when clamped) |
-| `trim_unity` | Slot 1 VST3 Trim (`+g`) | `0.0 dB` (unity) | Calibrates inserts; ignores incoming fader balance |
-| `clip_gain_and_fader` / `clip_gain_unity` | DAWproject clip-gain lane (`+g`) | Inverse (`-g`) / `0.0 dB` | Capped at `-144.0` to `+24.0 dB`; for hosts like Bitwig Studio (emits an audit notice on Cubase/Nuendo templates) |
-| `fader_only` / `none` | `0.0 dB` / untouched | Baked-WAV offset / untouched | Disables pre-insert trim |
+| `trim` *(default)* | Slot 1 VST3 Trim (`+g`, auto-inserted on audio tracks) | Inverse (`-g`) / `0.0 dB` / `0.0 dB` | Capped to VST3 trim ceiling (e.g., `+18.0 dB` TrackControl, `+24.0 dB` Protility); zero audio-track plugins in `Off` |
+| `clip_gain` | DAWproject clip-gain lane (`+g`, zero audio-track plugins) | Inverse (`-g`) / `0.0 dB` / `0.0 dB` | Capped at `-144.0` to `+24.0 dB`; for hosts like Bitwig Studio (emits an audit notice on Cubase/Nuendo templates) |
 
 | Parameter | Default | Choices | Description |
 |---|---|---|---|
-| `dawproject_insert_track_trim` | `true` | bool | Insert Slot 1 VST3 trim on leaf audio tracks when gain mode uses trims |
+| `dawproject_track_gain_method` | `trim` | `trim`, `clip_gain` | Per-DAW pre-insert track gain mechanism (`Slot 1 VST3 Trim (cross-DAW)` vs. `Clip Gain (Bitwig / spec)`) |
 | `dawproject_trim_plugin` | `auto` | `auto`, `trackcontrol`, `protility` | VST3 trim plugin (DMG Audio TrackControl `-200.0` to `+18.0 dB`, Process.Audio Protility `-60.0` to `+24.0 dB`; VST2 excluded). `auto` uses only the template's existing donor; explicit choices clone or generate a clean `.vstpreset` |
 | `dawproject_apply_trim_gain` | `true` | bool | Write calibrated `.vstpreset` gain values (uncheck for unity `0.0 dB` trims) |
 | `dawproject_remove_unused_buses` | `true` | bool | Prune unused template busses alongside empty folder tracks |
@@ -726,22 +730,20 @@ Configured via `dawproject_templates` (`Name`, `.dawproject` `Template Path`, an
 
 Configured via `reaper_templates` (name, `.rpp` template path, and `fader_ceiling_db`, default `+12.0 dB`) plus the built-in **Blank REAPER Project** target (`reaper_enable_blank_project`, default `true`), which requires no template and automatically creates top-level `ISBUS` folder tracks from active SessionPrep groups (applying group `PEAKCOL` colors and omitting empty groups).
 
-#### Gain modes & Slot 1 JSFX / VST3 trim (`reaper_gain_mode`, `reaper_trim_plugin`)
+#### Track Gain Method & Slot 1 JSFX / VST3 trim (`reaper_track_gain_method`, `reaper_trim_plugin`)
 
-REAPER host limits: Item Gain `-144.0` to `+24.0 dB`, Track/Bus Fader `-144.0` to per-template `fader_ceiling_db` (default `+12.0 dB`).
+REAPER host limits: Item Gain `-144.0` to `+24.0 dB`, Track/Bus Fader `-144.0` to per-template `fader_ceiling_db` (default `+12.0 dB`). Session Gain Staging (`Preserve Mix` / `Unity` / `Off`) governs fader offsets and bypass:
 
-| Mode | Track Pre-Insert Gain | Track Fader | Notes |
+| Method | Track Pre-Insert Gain | Track Fader (`Preserve Mix` / `Unity` / `Off`) | Notes |
 |---|---|---|---|
-| `clip_gain_and_fader` *(default)* | Native Item Gain (`<ITEM>` `VOLPAN`, `+g`) | Inverse (`-g`) | Zero third-party plugins required; preserves incoming balance |
-| `clip_gain_unity` | Native Item Gain (`+g`) | `0.0 dB` (unity) | Calibrates track inserts with unity track faders |
-| `trim_and_fader` / `trim_unity` | Slot 1 Trim (`+g`, JSFX or template VST3) | Inverse (`-g`) / `0.0 dB` | Enable `reaper_insert_track_trim` for Slot 1 Trim workflows |
-| `fader_only` / `none` | `0.0 dB` / untouched | Baked-WAV offset / untouched | Disables pre-insert gain staging |
+| `clip_gain` *(default)* | Native Item Gain (`<ITEM>` `VOLPAN`, `+g`) | Inverse (`-g`) / `0.0 dB` / `0.0 dB` | Zero plugins on audio tracks |
+| `trim` | Slot 1 Trim (`+g`, JSFX or template VST3, auto-inserted) | Inverse (`-g`) / `0.0 dB` / `0.0 dB` | Zero audio-track plugins in `Off` |
 
 | Parameter | Default | Choices | Description |
 |---|---|---|---|
 | `reaper_enable_blank_project` | `true` | bool | Expose built-in `Blank REAPER Project` target with auto-created SessionPrep group folders |
-| `reaper_insert_track_trim` | `false` | bool | Insert Slot 1 Trim on newly created audio tracks (unchecked by default for native Item Gain) |
-| `reaper_trim_plugin` | `jsfx_volume` | `jsfx_volume`, `auto`, `trackcontrol`, `protility` | Slot 1 Trim plugin for buses (and optional tracks). Built-in JSFX `utility/volume` (`-150.0` to `+24.0 dB`, ceiling set to `150.0 dB`, exact `2^(s/6)` pre-compensation) works in every REAPER install; `auto` prefers clean template VST3 TrackControl/Protility donors and falls back to JSFX |
+| `reaper_track_gain_method` | `clip_gain` | `clip_gain`, `trim` | Per-DAW pre-insert track gain mechanism (`Item Gain (Native)` vs. `Slot 1 Trim (JSFX / VST3)`) |
+| `reaper_trim_plugin` | `jsfx_volume` | `jsfx_volume`, `auto`, `trackcontrol`, `protility` | Slot 1 Trim plugin for buses (and audio tracks when `reaper_track_gain_method = "trim"`). Built-in JSFX `utility/volume` (`-150.0` to `+24.0 dB`, ceiling set to `150.0 dB`, exact `2^(s/6)` pre-compensation) works in every REAPER install; `auto` prefers clean template VST3 TrackControl/Protility donors and falls back to JSFX |
 | `reaper_apply_trim_gain` | `true` | bool | Write calibrated gain into Slot 1 Trim (uncheck for unity `0.0 dB` trims) |
 | `reaper_remove_empty_folders` | `true` | bool | Prune unassigned template folder subtrees and orphaned receive-only buses while preserving balanced `ISBUS` nesting and remapped `AUXRECV` indices |
 | `reaper_apply_track_colors` | `true` | bool | Write SessionPrep group colors onto created tracks and Blank Project folders via `PEAKCOL` (`0x01BBGGRR`) |
@@ -756,22 +758,20 @@ REAPER host limits: Item Gain `-144.0` to `+24.0 dB`, Track/Bus Fader `-144.0` t
 
 Configured via `logic_templates` (name, `.logicx` template bundle path, and `fader_ceiling_db`, default `+6.0 dB`) plus the built-in **Blank Logic Pro Project** target (`logic_enable_blank_project`, default `true`), which requires no user template and automatically creates Summing Track Stacks from active SessionPrep groups using SessionPrep's bundled blank `.logicx` seed. Saves directly as `<project_dir>/<ProjectName>.logicx` with audio staged inside `<ProjectName>.logicx/Media/Audio Files/`.
 
-#### Gain modes & built-in Apple `Utility → Gain` (`logic_gain_mode`)
+#### Track Gain Method & built-in Apple `Utility → Gain` (`logic_track_gain_method`)
 
-Logic Pro host limits: Native Region Gain `-30` to `+30 dB` (integer 1 dB steps), Track/Bus Fader `-96.0` to per-template `fader_ceiling_db` (default `+6.0 dB`), built-in Apple `Utility → Gain` `-96.0` to `+24.0 dB` (continuous float, Mono & Stereo).
+Logic Pro host limits: Native Region Gain `-30` to `+30 dB` (integer 1 dB steps), Track/Bus Fader `-96.0` to per-template `fader_ceiling_db` (default `+6.0 dB`), built-in Apple `Utility → Gain` `-96.0` to `+24.0 dB` (continuous float, Mono & Stereo). Session Gain Staging (`Preserve Mix` / `Unity` / `Off`) governs fader offsets and bypass:
 
-| Mode | Track Pre-Insert Gain | Track Fader | Notes |
+| Method | Track Pre-Insert Gain | Track Fader (`Preserve Mix` / `Unity` / `Off`) | Notes |
 |---|---|---|---|
-| `clip_gain_and_fader` *(default)* | Native Region Gain (rounded integer dB) | Exact inverse (`-int_gain`) | Zero plugins on audio tracks; `0.00 dB` mix balance drift |
-| `clip_gain_unity` | Native Region Gain (rounded integer dB) | `0.0 dB` (unity) | Calibrates track inserts with unity track faders |
-| `trim_and_fader` / `trim_unity` | Slot 1 Apple `Utility → Gain` (`+g`, float) | Inverse (`-g`) / `0.0 dB` | Enable `logic_insert_track_trim` for continuous float track calibration |
-| `fader_only` / `none` | `0 dB` / untouched | Baked-WAV offset / untouched | Disables pre-insert gain staging |
+| `clip_gain` *(default)* | Native Region Gain (rounded integer dB) | Exact inverse (`-int_gain`) / `0.0 dB` / `0.0 dB` | Zero plugins on audio tracks; `0.00 dB` mix balance drift |
+| `trim` | Slot 1 Apple `Utility → Gain` (`+g`, float, auto-inserted) | Inverse (`-g`) / `0.0 dB` / `0.0 dB` | Continuous float track calibration; zero audio-track plugins in `Off` |
 
 | Parameter | Default | Choices | Description |
 |---|---|---|---|
 | `logic_enable_blank_project` | `true` | bool | Expose built-in `Blank Logic Pro Project` target with auto-created Summing Track Stacks from SessionPrep groups |
-| `logic_insert_track_trim` | `false` | bool | Insert Slot 1 Apple `Utility → Gain` on newly created audio tracks (unchecked by default for plugin-free Region Gain) |
-| `logic_apply_trim_gain` | `true` | bool | Write calibrated gain into Slot 1 `Utility → Gain` on Summing Stacks / Auxes (and audio tracks when enabled) |
+| `logic_track_gain_method` | `clip_gain` | `clip_gain`, `trim` | Per-DAW pre-insert track gain mechanism (`Region Gain (1 dB Native)` vs. `Slot 1 Utility → Gain`) |
+| `logic_apply_trim_gain` | `true` | bool | Write calibrated gain into Slot 1 `Utility → Gain` on Summing Stacks / Auxes (and audio tracks when `logic_track_gain_method = "trim"`) |
 | `logic_stage_bus_faders` | `true` | bool | Compute and apply Signal Flow staging to active Summing Stacks and Aux buses (respecting `+6.0 dB` ceiling) |
 | `logic_pan_law_db` | `-3.0` | `-6.0` to `0.0` | Fallback Signal Flow mono-to-stereo pan law when a template's binary Pan Law cannot be decoded (otherwise SessionPrep automatically honors the project's declared Pan Law, including compensated modes) |
 | `logic_hide_unused_stacks` | `true` | bool | Hide and power off unassigned template Track Stacks and extra empty placeholders while preserving template routing |
@@ -788,22 +788,20 @@ Logic Pro host limits: Native Region Gain `-30` to `+30 dB` (integer 1 dB steps)
 
 Configured via `studiopro_templates` (name, `.song` template path, and `fader_ceiling_db`, default `+10.0 dB`) plus the built-in zero-donor **Blank Fender Studio Pro Project** target (`studiopro_enable_blank_project`, default `true`), which synthesizes a complete Fender Studio Pro 8 `.song` archive from scratch with Bus Folders auto-created from active SessionPrep groups. Saves to `<project_dir>/<ProjectName>/<ProjectName>.song` with staged WAVs in `<ProjectName>/Media/`.
 
-#### Gain modes & built-in pre-insert trim (`studiopro_gain_mode`, `studiopro_trim_plugin`)
+#### Track Gain Method & built-in pre-insert trim (`studiopro_track_gain_method`, `studiopro_trim_plugin`)
 
-Fender Studio Pro host limits: Native Clip Gain (`AudioEvent` `volumeCurve`) `-96.0` to `+24.0 dB` (continuous float), Track/Bus Fader `-144.0` to per-template `fader_ceiling_db` (up to `+10.0 dB`), built-in Channel Input Trim (`InputFX`) and stock PreSonus `Mixtool` `-24.0` to `+24.0 dB`, fixed `-3.0 dB` stereo pan law.
+Fender Studio Pro host limits: Native Clip Gain (`AudioEvent` `volumeCurve`) `-96.0` to `+24.0 dB` (continuous float), Track/Bus Fader `-144.0` to per-template `fader_ceiling_db` (up to `+10.0 dB`), built-in Channel Input Trim (`InputFX`) and stock PreSonus `Mixtool` `-24.0` to `+24.0 dB`, fixed `-3.0 dB` stereo pan law. Session Gain Staging (`Preserve Mix` / `Unity` / `Off`) governs fader offsets and bypass:
 
-| Mode | Track Pre-Insert Gain | Track Fader | Notes |
+| Method | Track Pre-Insert Gain | Track Fader (`Preserve Mix` / `Unity` / `Off`) | Notes |
 |---|---|---|---|
-| `clip_gain_and_fader` *(default)* | Native Clip Gain (`volumeCurve`, float) | Exact inverse (`-g`) | Zero plugins on audio tracks; exact mix balance preservation |
-| `clip_gain_unity` | Native Clip Gain (`volumeCurve`, float) | `0.0 dB` (unity) | Calibrates track inserts with unity track faders |
-| `trim_and_fader` / `trim_unity` | Channel Input Trim (`InputFX`) or Slot 1 `Mixtool` (`+g`) | Inverse (`-g`) / `0.0 dB` | Enable `studiopro_insert_track_trim` for Pre-Insert Trim track workflows |
-| `fader_only` / `none` | `0.0 dB` / untouched | Baked-WAV offset / untouched | Disables pre-insert gain staging |
+| `clip_gain` *(default)* | Native Clip Gain (`volumeCurve`, float) | Exact inverse (`-g`) / `0.0 dB` / `0.0 dB` | Zero plugins on audio tracks |
+| `trim` | Channel Input Trim (`InputFX`) or Slot 1 `Mixtool` (`+g`) | Inverse (`-g`) / `0.0 dB` / `0.0 dB` | Pre-insert trim auto-applied on audio tracks unless Session Gain Staging is `Off` |
 
 | Parameter | Default | Choices | Description |
 |---|---|---|---|
 | `studiopro_enable_blank_project` | `true` | bool | Expose built-in zero-donor `Blank Fender Studio Pro Project` target with auto-created Bus Folders from SessionPrep groups |
-| `studiopro_insert_track_trim` | `false` | bool | Apply Pre-Insert Trim (`InputFX` or Slot 1 `Mixtool`) on newly created audio tracks (unchecked by default for native Clip Gain) |
-| `studiopro_trim_plugin` | `input_fx` | `input_fx`, `mixtool` | Built-in pre-insert trim mechanism for staged buses (and optional audio tracks): native Console Channel Input Trim (`InputFX/@gain`, zero insert slots consumed and never blocked by Slot 1 plugins) or stock PreSonus `Mixtool` in Slot 1 (`FX01`) |
+| `studiopro_track_gain_method` | `clip_gain` | `clip_gain`, `trim` | Per-DAW pre-insert track gain mechanism (`Clip Gain (Native)` vs. `Pre-Insert Trim (InputFX / Mixtool)`) |
+| `studiopro_trim_plugin` | `input_fx` | `input_fx`, `mixtool` | Built-in pre-insert trim mechanism for staged buses (and audio tracks when `studiopro_track_gain_method = "trim"`): native Console Channel Input Trim (`InputFX/@gain`, zero insert slots consumed and never blocked by Slot 1 plugins) or stock PreSonus `Mixtool` in Slot 1 (`FX01`) |
 | `studiopro_apply_trim_gain` | `true` | bool | Write calibrated Signal Flow trim gain into bus (and optional track) pre-insert trim |
 | `studiopro_stage_bus_faders` | `true` | bool | Compute and apply Signal Flow gain staging across Bus Folders, Group buses, and VCA chains in the main summing tree (fixed `-3.0 dB` pan law, up to `+10.0 dB` fader ceiling; FX sends are excluded from linear main summing) |
 | `studiopro_auto_route_folders` | `true` | bool | Route added audio tracks to their assigned Bus Folder (or nearest enclosing Bus Folder for nested plain subfolders) |
@@ -821,22 +819,20 @@ Fender Studio Pro host limits: Native Clip Gain (`AudioEvent` `volumeCurve`) `-9
 
 Configured via `cubase_templates` (name, Cubase / Nuendo 12+ `.cpr` template path, and `fader_ceiling_db`, default `+6.0 dB`, range `0.0` to `+12.0 dB`) plus the built-in zero-donor **Blank Cubase / Nuendo Project** target (`cubase_enable_blank_project`, default `true`), which synthesizes a complete 64-bit `.cpr` project from scratch with linked Folder + Group Channel pairs auto-created from active SessionPrep groups. Saves to `<project_dir>/<ProjectName>/<ProjectName>.cpr` with staged WAVs in `<ProjectName>/Audio/`.
 
-#### Gain modes & built-in Channel Strip Pre-Gain (`cubase_gain_mode`)
+#### Track Gain Method & built-in Channel Strip Pre-Gain (`cubase_track_gain_method`)
 
-Cubase / Nuendo host limits: Native Event Volume Clip Gain `-96.0` to `+24.0 dB` (continuous float), Track/Bus Fader `-144.0` to per-template `fader_ceiling_db` (up to `+12.0 dB`, `+6.0 dB` default), built-in Channel Strip Pre-Gain `-48.0` to `+48.0 dB` (pre-Slot 1, zero insert slots consumed), and automatic project Pan Law (`-6.0` / `-3.0` Equal Power / `0.0 dB`).
+Cubase / Nuendo host limits: Native Event Volume Clip Gain `-96.0` to `+24.0 dB` (continuous float), Track/Bus Fader `-144.0` to per-template `fader_ceiling_db` (up to `+12.0 dB`, `+6.0 dB` default), built-in Channel Strip Pre-Gain `-48.0` to `+48.0 dB` (pre-Slot 1, zero insert slots consumed), and automatic project Pan Law (`-6.0` / `-3.0` Equal Power / `0.0 dB`). Session Gain Staging (`Preserve Mix` / `Unity` / `Off`) governs fader offsets and bypass:
 
-| Mode | Track Pre-Insert Gain | Track Fader | Notes |
+| Method | Track Pre-Insert Gain | Track Fader (`Preserve Mix` / `Unity` / `Off`) | Notes |
 |---|---|---|---|
-| `clip_gain_and_fader` *(default)* | Native Event Volume Clip Gain (`+g`, float) | Exact inverse (`-g`) | Zero plugins on audio tracks; exact mix balance preservation |
-| `clip_gain_unity` | Native Event Volume Clip Gain (`+g`, float) | `0.0 dB` (unity) | Calibrates track inserts with unity track faders |
-| `trim_and_fader` / `trim_unity` | Built-in Channel Strip Pre-Gain (`+g`, pre-Slot 1) | Inverse (`-g`) / `0.0 dB` | Uses native Pre-Gain (`±48.0 dB`) without occupying Insert Slot 1 |
-| `fader_only` / `none` | `0.0 dB` / untouched | Baked-WAV offset / untouched | Disables pre-insert gain staging |
+| `clip_gain` *(default)* | Native Event Volume Clip Gain (`+g`, float) | Exact inverse (`-g`) / `0.0 dB` / `0.0 dB` | Zero plugins on audio tracks |
+| `trim` | Built-in Channel Strip Pre-Gain (`+g`, pre-Slot 1) | Inverse (`-g`) / `0.0 dB` / `0.0 dB` | Uses native Pre-Gain (`±48.0 dB`) without occupying Insert Slot 1 |
 
 | Parameter | Default | Choices | Description |
 |---|---|---|---|
 | `cubase_enable_blank_project` | `true` | bool | Expose built-in zero-donor `Blank Cubase / Nuendo Project` target with auto-created linked Folder + Group Channel pairs from SessionPrep groups |
-| `cubase_insert_track_trim` | `false` | bool | Enable built-in Channel Strip Pre-Gain (`±48.0 dB`, pre-Slot 1) on newly created audio tracks (carries track gain in Pre-Gain gain modes; Event Volume Clip Gain carries track gain in Clip Gain modes) |
-| `cubase_apply_trim_gain` | `true` | bool | Write calibrated Signal Flow gain into Channel Strip Pre-Gain on active Group Channels (and audio tracks when enabled); uncheck to leave Pre-Gain at `0.0 dB` |
+| `cubase_track_gain_method` | `clip_gain` | `clip_gain`, `trim` | Per-DAW pre-insert track gain mechanism (`Clip Gain (Native)` vs. `Channel Strip Pre-Gain`) |
+| `cubase_apply_trim_gain` | `true` | bool | Write calibrated Signal Flow gain into Channel Strip Pre-Gain on active Group Channels (and audio tracks when `cubase_track_gain_method = "trim"`); uncheck to leave Pre-Gain at `0.0 dB` |
 | `cubase_stage_bus_faders` | `true` | bool | Compute and apply Signal Flow gain staging across active Group Channels and VCA / MixConsole Link Group chains using the project's declared Pan Law and Channel Strip Pre-Gain + inverse bus faders (FX sends and parallel Direct Routing destinations are excluded from linear main summing) |
 | `cubase_auto_route_folders` | `true` | bool | Automatically route added audio tracks to their assigned folder's linked Group Channel (or nearest enclosing linked Group Channel for nested plain subfolders) |
 | `cubase_remove_empty_folders` | `true` | bool | Prune unassigned template Folder Tracks, their linked Group Channels, cascading downstream Group buses left with zero surviving feeders, and unused VCA faders on export while preserving FX return folders and active routing |
@@ -856,7 +852,7 @@ Cubase / Nuendo host limits: Native Event Volume Clip Gain `-96.0` to `+24.0 dB`
 
 ### 10.1 Phase 1 Track Layout & Workspace Folders
 
-Before Phase 2 analysis runs, Phase 1 (**Track Layout**) lets you compare incoming source files and planned output tracks side by side: drop flagged silent exports, collapse dual-mono stereo bounces or one-sided silent files to mono, split stereo to mono, rejoin split L/R files, merge paired mono tracks into stereo, and reorder channels via drag-and-drop (with recursive subfolder scanning, instant peak preview, and calibrated multi-track audition). The toolbar also provides the session-level **Faders: `Preserve Mix` | `Unity`** switch so you can decide upfront — without editing your saved DAW presets — whether Phases 2 and 3 should preserve incoming file-level balance or start with unity `0.0 dB` faders.
+Before Phase 2 analysis runs, Phase 1 (**Track Layout**) lets you compare incoming source files and planned output tracks side by side: drop flagged silent exports, collapse dual-mono stereo bounces or one-sided silent files to mono, split stereo to mono, rejoin split L/R files, merge paired mono tracks into stereo, and reorder channels via drag-and-drop (with recursive subfolder scanning, instant peak preview, and calibrated multi-track audition). The toolbar also provides the session-level **Gain Staging: `Preserve Mix` | `Unity` | `Off`** switch (mirrored live in Phase 2 › Session Config) so you can decide per project — without editing your saved DAW presets — whether Phases 2 and 3 preserve incoming balance, start with unity `0.0 dB` faders, or bypass gain staging altogether. New unsaved folders initialize from `Default Gain Staging` in `Preferences › Config Presets › Analysis`.
 
 SessionPrep leaves original source files untouched and writes working outputs into dedicated subfolders inside the session directory:
 

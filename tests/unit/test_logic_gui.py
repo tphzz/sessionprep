@@ -57,17 +57,19 @@ def test_logic_prefs_page_templates_widget_trim_wiring_and_signal_chain(qapp: An
         {"name": "Rock Mix", "template_path": tpl_path, "fader_ceiling_db": 6.0}
     ]
 
-    # Verify trim wiring disables logic_apply_trim_gain when bus staging & track trim are both off
+    # Verify trim wiring disables logic_apply_trim_gain when bus staging is off and method is Region Gain
     by_key = dict(widgets_dict["daw_processors.logic"])
     apply_cb = by_key["logic_apply_trim_gain"]
     bus_cb = by_key["logic_stage_bus_faders"]
-    ins_cb = by_key["logic_insert_track_trim"]
-    mode_combo = by_key["logic_gain_mode"]
-    assert isinstance(apply_cb, QCheckBox) and isinstance(bus_cb, QCheckBox)
-    assert isinstance(ins_cb, QCheckBox) and isinstance(mode_combo, QComboBox)
+    mode_combo = by_key["logic_track_gain_method"]
+    assert "logic_insert_track_trim" not in by_key
+    assert isinstance(apply_cb, QCheckBox) and isinstance(bus_cb, QCheckBox) and isinstance(mode_combo, QComboBox)
     assert apply_cb.isEnabled()
     bus_cb.setChecked(False)
-    ins_cb.setChecked(False)
+    assert not apply_cb.isEnabled()
+    mode_combo.setCurrentIndex(mode_combo.findData("trim"))
+    assert apply_cb.isEnabled()
+    mode_combo.setCurrentIndex(mode_combo.findData("clip_gain"))
     assert not apply_cb.isEnabled()
     bus_cb.setChecked(True)
     assert apply_cb.isEnabled()
@@ -205,24 +207,25 @@ def test_logic_open_settings_without_session_platform_browse_and_trim_autocheck(
     w._browse_for_edit(pe)
     assert calls[-1] == "dir" and pe.text().endswith("Mix.logicx")
 
-    # 3. install_logic_trim_wiring auto-checks logic_insert_track_trim on trim_and_fader / trim_unity
+    # 3. install_logic_trim_wiring enables logic_apply_trim_gain when method is trim or bus staging is checked
     mode_cb = QComboBox()
-    mode_cb.addItem("Region Gain", "clip_gain_and_fader")
-    mode_cb.addItem("Slot 1 Trim", "trim_and_fader")
-    ins_cb = QCheckBox()
-    ins_cb.setChecked(False)
+    mode_cb.addItem("Region Gain (1 dB Native)", "clip_gain")
+    mode_cb.addItem("Slot 1 Utility \u2192 Gain", "trim")
     app_cb = QCheckBox()
     bus_cb = QCheckBox()
     bus_cb.setChecked(False)
     install_logic_trim_wiring([
-        ("logic_gain_mode", mode_cb),
-        ("logic_insert_track_trim", ins_cb),
+        ("logic_track_gain_method", mode_cb),
         ("logic_apply_trim_gain", app_cb),
         ("logic_stage_bus_faders", bus_cb),
     ])
-    assert not ins_cb.isChecked() and not app_cb.isEnabled()
+    assert not app_cb.isEnabled()
     mode_cb.setCurrentIndex(1)
-    assert ins_cb.isChecked() and app_cb.isEnabled()
+    assert app_cb.isEnabled()
+    mode_cb.setCurrentIndex(0)
+    assert not app_cb.isEnabled()
+    bus_cb.setChecked(True)
+    assert app_cb.isEnabled()
 
     # 4. SignalFlowPanel normalizes Logic terminology ("buses", "Slot 1", "RG" / "Trim")
     panel = SignalFlowPanel()

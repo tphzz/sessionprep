@@ -10,16 +10,19 @@ import zlib
 import numpy as np
 import pytest
 
-from sessionpreplib.models import ProcessorResult, SessionContext, TrackContext
+from sessionpreplib.models import (
+    GAIN_STAGING_OFF,
+    GAIN_STAGING_UNITY,
+    ProcessorResult,
+    SessionContext,
+    TrackContext,
+)
 from sessionpreplib.signal_flow import (
     DAWPROJECT_GAIN_LIMITS,
-    GAIN_MODE_CLIP_AND_FADER,
-    GAIN_MODE_CLIP_UNITY,
-    GAIN_MODE_FADER_ONLY,
-    GAIN_MODE_NONE,
     GAIN_MODE_TRIM_AND_FADER,
-    GAIN_MODE_TRIM_UNITY,
     PROTOOLS_GAIN_LIMITS,
+    TRACK_GAIN_METHOD_CLIP,
+    TRACK_GAIN_METHOD_TRIM,
     LeafAudioInput,
     MixerInsert,
     MixerSend,
@@ -306,25 +309,27 @@ def test_resolve_track_staging_all_modes_and_prepared_audio_guard(tmp_path):
         processor_results={"bimodal_normalize": res},
     )
     raw_session = SessionContext(tracks=[track], config={"_use_processed": False})
+    unity_session = SessionContext(tracks=[track], config={"_use_processed": False}, gain_staging_mode=GAIN_STAGING_UNITY)
+    off_session = SessionContext(tracks=[track], config={"_use_processed": False}, gain_staging_mode=GAIN_STAGING_OFF)
     prep_session = SessionContext(tracks=[track], config={"_use_processed": True}, prepare_state="ready")
 
-    # Raw audio: Trim + Fader puts +7.5 on trim_gain_db and -7.5 on fader_db, 0 on clip_gain_db
-    p_tf = resolve_track_staging(raw_session, track, GAIN_MODE_TRIM_AND_FADER)
+    # Raw audio: Preserve Mix + Trim puts +7.5 on trim_gain_db and -7.5 on fader_db, 0 on clip_gain_db
+    p_tf = resolve_track_staging(raw_session, track, TRACK_GAIN_METHOD_TRIM)
     assert (p_tf.clip_gain_db, p_tf.trim_gain_db, p_tf.fader_db, p_tf.baked_gain_db) == (0.0, 7.5, -7.5, 0.0)
 
-    # Raw audio: Trim Unity puts +7.5 on trim_gain_db and 0.0 on fader_db
-    p_tu = resolve_track_staging(raw_session, track, GAIN_MODE_TRIM_UNITY)
+    # Raw audio: Unity + Trim puts +7.5 on trim_gain_db and 0.0 on fader_db
+    p_tu = resolve_track_staging(unity_session, track, TRACK_GAIN_METHOD_TRIM)
     assert (p_tu.clip_gain_db, p_tu.trim_gain_db, p_tu.fader_db) == (0.0, 7.5, 0.0)
 
-    # Raw audio: Clip + Fader vs Clip Unity vs Fader Only vs None
-    p_cf = resolve_track_staging(raw_session, track, GAIN_MODE_CLIP_AND_FADER)
+    # Raw audio: Clip Gain across Preserve Mix, Unity, and Off (Session Policy leads)
+    p_cf = resolve_track_staging(raw_session, track, TRACK_GAIN_METHOD_CLIP)
     assert (p_cf.clip_gain_db, p_cf.trim_gain_db, p_cf.fader_db) == (7.5, 0.0, -7.5)
-    p_cu = resolve_track_staging(raw_session, track, GAIN_MODE_CLIP_UNITY)
+    p_cu = resolve_track_staging(unity_session, track, TRACK_GAIN_METHOD_CLIP)
     assert (p_cu.clip_gain_db, p_cu.trim_gain_db, p_cu.fader_db) == (7.5, 0.0, 0.0)
-    p_fo = resolve_track_staging(raw_session, track, GAIN_MODE_FADER_ONLY)
-    assert (p_fo.clip_gain_db, p_fo.trim_gain_db, p_fo.fader_db) == (0.0, 0.0, 0.0)
-    p_no = resolve_track_staging(raw_session, track, GAIN_MODE_NONE)
-    assert (p_no.clip_gain_db, p_no.trim_gain_db, p_no.fader_db) == (0.0, 0.0, 0.0)
+    p_off_clip = resolve_track_staging(off_session, track, TRACK_GAIN_METHOD_CLIP)
+    assert (p_off_clip.clip_gain_db, p_off_clip.trim_gain_db, p_off_clip.fader_db) == (0.0, 0.0, 0.0)
+    p_off_trim = resolve_track_staging(off_session, track, TRACK_GAIN_METHOD_TRIM)
+    assert (p_off_trim.clip_gain_db, p_off_trim.trim_gain_db, p_off_trim.fader_db) == (0.0, 0.0, 0.0)
 
     # Prepared (gain-baked) WAV: never double-applies Trim or Clip Gain!
     p_prep = resolve_track_staging(prep_session, track, GAIN_MODE_TRIM_AND_FADER)

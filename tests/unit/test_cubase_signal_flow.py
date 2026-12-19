@@ -38,7 +38,6 @@ from sessionpreplib.daw_processors.cubase_signal_flow import (
     collect_cubase_assignable_folders,
     cubase_pre_gain_trim_info,
     cubase_to_mixer_session,
-    effective_cubase_insert_track_trim,
     normalize_cubase_gain_mode,
     resolve_cubase_track_staging,
 )
@@ -134,9 +133,9 @@ def test_cubase_track_staging_preserves_balance_ceiling_and_normalizers(tmp_path
     assert p_no_trim.trim_gain_db == 0.0 and p_no_trim.fader_db == 0.0
 
     assert normalize_cubase_gain_mode("event_gain_and_fader") == "clip_gain_and_fader"
-    assert normalize_cubase_gain_mode("event_gain_unity") == "clip_gain_unity"
-    assert effective_cubase_insert_track_trim("trim_and_fader", False) is True
-    assert effective_cubase_insert_track_trim("clip_gain_and_fader", False) is False
+    assert normalize_cubase_gain_mode("event_gain_unity") == "clip_gain_and_fader"
+    assert normalize_cubase_gain_mode("trim") == "trim_and_fader"
+    assert normalize_cubase_gain_mode("clip_gain") == "clip_gain_and_fader"
 
     info = cubase_pre_gain_trim_info()
     assert info.pre_slot_a is True

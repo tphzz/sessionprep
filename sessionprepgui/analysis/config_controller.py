@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
-from PySide6.QtCore import QObject, Signal, Slot
+from PySide6.QtCore import QObject, QSize, Signal, Slot
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMessageBox,
+    QSizePolicy,
     QSpinBox,
     QStackedWidget,
     QTreeWidget,
@@ -31,7 +32,13 @@ from sessionpreplib.processors import default_processors
 from sessionpreplib.rendering import build_diagnostic_summary
 
 from ..change_marker import MARKER_COLUMN_WIDTH, set_item_marker, set_tab_marker
-from ..controls import content_splitter, fit_navigation_pane, inset_pane, settings_scroll_area
+from ..controls import (
+    GainStagingSelector,
+    content_splitter,
+    fit_navigation_pane,
+    inset_pane,
+    settings_scroll_area,
+)
 from ..prefs.config_pages import _config_section_values
 from ..prefs.help_controller import SettingsHelpController
 from ..prefs.param_form import ConfigResetButton, _read_widget, _set_widget_value
@@ -49,6 +56,91 @@ from .analysis_controller import repair_settings_can_apply
 
 if TYPE_CHECKING:
     from PySide6.QtWidgets import QTabWidget
+
+
+class _ResponsiveSessionConfigHeader(QWidget):
+    """Phase 2 Session Config header that wraps the Gain Staging control below 660 px."""
+
+    WRAP_BREAKPOINT_PX = 660
+
+    def __init__(
+        self,
+        preset_group: QWidget,
+        gs_group: QWidget,
+        reset_btn: QWidget,
+        tools_row: QHBoxLayout,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._preset_group = preset_group
+        self._gs_group = gs_group
+        self._reset_btn = reset_btn
+        self._wrapped: bool | None = None
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 4)
+        outer.setSpacing(4)
+
+        self._row1 = QHBoxLayout()
+        self._row1.setContentsMargins(0, 0, 0, 0)
+        self._row1.setSpacing(8)
+        self._row1.addWidget(self._preset_group, 0)
+        self._row1.addWidget(self._gs_group, 0)
+        self._row1.addStretch(1)
+        self._row1.addWidget(self._reset_btn, 0)
+        outer.addLayout(self._row1)
+
+        self._wrap_container = QWidget(self)
+        self._wrap_row = QHBoxLayout(self._wrap_container)
+        self._wrap_row.setContentsMargins(0, 0, 0, 0)
+        self._wrap_row.setSpacing(6)
+        self._wrap_row.addStretch(1)
+        self._wrap_container.hide()
+        outer.addWidget(self._wrap_container)
+
+        outer.addLayout(tools_row)
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
+
+    def minimumSizeHint(self) -> QSize:
+        base = super().minimumSizeHint()
+        row1_wrapped_w = (
+            self._preset_group.minimumSizeHint().width()
+            + self._reset_btn.minimumSizeHint().width()
+            + self._row1.spacing()
+        )
+        gs_w = self._gs_group.minimumSizeHint().width()
+        return QSize(max(row1_wrapped_w, gs_w), base.height())
+
+    @property
+    def is_wrapped(self) -> bool:
+        return bool(self._wrapped)
+
+    def apply_wrap_for_width(self, width: int) -> None:
+        want_wrap = 0 < width < self.WRAP_BREAKPOINT_PX
+        if want_wrap == self._wrapped:
+            return
+        self._wrapped = want_wrap
+        if want_wrap:
+            self._row1.removeWidget(self._gs_group)
+            self._gs_group.setParent(self._wrap_container)
+            self._wrap_row.insertWidget(0, self._gs_group, 0)
+            self._gs_group.show()
+            self._wrap_container.show()
+        else:
+            self._wrap_row.removeWidget(self._gs_group)
+            self._gs_group.setParent(self)
+            self._row1.insertWidget(1, self._gs_group, 0)
+            self._gs_group.show()
+            self._wrap_container.hide()
+        self.updateGeometry()
+
+    def showEvent(self, event: Any) -> None:
+        super().showEvent(event)
+        self.apply_wrap_for_width(self.width())
+
+    def resizeEvent(self, event: Any) -> None:
+        super().resizeEvent(event)
+        self.apply_wrap_for_width(self.width())
 
 
 class SessionConfigController(QObject):
@@ -92,9 +184,7 @@ class SessionConfigController(QObject):
         self.session_daw_custom_widgets: dict[str, Any] = {}
         self._signal_chain_previews: list[Any] = []
         self._loading_widgets = False
-        self._state.gain_staging_mode_changed.connect(
-            lambda _v: self.refresh_signal_chain_previews()
-        )
+        self._state.gain_staging_mode_changed.connect(self._on_state_gain_staging_changed)
 
         self.page = self._build_tab()
 
@@ -117,7 +207,7 @@ class SessionConfigController(QObject):
         layout.addWidget(desc)
         layout.addSpacing(DETAIL_TAB_INSET)
 
-        layout.addLayout(self._build_header())
+        layout.addWidget(self._build_header())
         body_row = QHBoxLayout()
         body_row.setContentsMargins(0, 0, 0, 0)
         body_row.setSpacing(0)
@@ -133,28 +223,36 @@ class SessionConfigController(QObject):
             self.help_controller.set_active_page(self.session_item_keys.get(id(first), "analysis"))
         return page
 
-    def _build_header(self) -> QVBoxLayout:
-        wrapper = QVBoxLayout()
-        wrapper.setContentsMargins(0, 0, 0, 4)
-        wrapper.setSpacing(4)
-
-        preset_row = QHBoxLayout()
-        preset_row.setContentsMargins(0, 0, 0, 0)
-        preset_row.setSpacing(8)
-        preset_row.addWidget(QLabel("Config Preset:"))
+    def _build_header(self) -> _ResponsiveSessionConfigHeader:
+        preset_group = QWidget()
+        preset_group.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        preset_lay = QHBoxLayout(preset_group)
+        preset_lay.setContentsMargins(0, 0, 0, 0)
+        preset_lay.setSpacing(6)
+        preset_lay.addWidget(QLabel("Config Preset:"))
         self.config_preset_combo = QComboBox()
         self.config_preset_combo.setMinimumWidth(110)
         self.populate_config_preset_combo()
         self.config_preset_combo.currentTextChanged.connect(self.on_config_preset_changed)
-        preset_row.addWidget(self.config_preset_combo)
-        preset_row.addStretch()
+        preset_lay.addWidget(self.config_preset_combo)
+
+        gs_group = QWidget()
+        gs_group.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        gs_lay = QHBoxLayout(gs_group)
+        gs_lay.setContentsMargins(0, 0, 0, 0)
+        gs_lay.setSpacing(6)
+        self.gain_staging_label = QLabel("Gain Staging:")
+        gs_lay.addWidget(self.gain_staging_label)
+        self.gain_staging_selector = GainStagingSelector()
+        self.gain_staging_selector.set_mode(self._state.gain_staging_mode)
+        self.gain_staging_selector.mode_changed.connect(self.gain_staging_mode_requested.emit)
+        gs_lay.addWidget(self.gain_staging_selector)
+
         reset_btn = ConfigResetButton("Revert to Preset")
         reset_btn.setToolTip(
             "Discard all session-specific changes and reload from the selected config preset."
         )
         reset_btn.clicked.connect(self.on_session_config_reset)
-        preset_row.addWidget(reset_btn)
-        wrapper.addLayout(preset_row)
 
         tools_row = QHBoxLayout()
         tools_row.setContentsMargins(0, 0, 0, 0)
@@ -164,8 +262,17 @@ class SessionConfigController(QObject):
         tools_row.addWidget(self.filter_edit, 1)
         self.help_toggle_btn = self.help_controller.build_help_toggle_button()
         tools_row.addWidget(self.help_toggle_btn, 0)
-        wrapper.addLayout(tools_row)
-        return wrapper
+
+        self.header_widget = _ResponsiveSessionConfigHeader(
+            preset_group, gs_group, reset_btn, tools_row,
+        )
+        return self.header_widget
+
+    @Slot(str)
+    def _on_state_gain_staging_changed(self, mode: str) -> None:
+        if hasattr(self, "gain_staging_selector"):
+            self.gain_staging_selector.set_mode(mode)
+        self.refresh_signal_chain_previews()
 
     def _build_tree_and_stack(self):
         splitter = content_splitter()
@@ -196,6 +303,8 @@ class SessionConfigController(QObject):
             self.session_page_index[id(tree_item)] = idx
             preview = getattr(page, "_signal_chain_preview", None)
             if preview is not None and hasattr(preview, "set_gain_staging_mode_provider"):
+                if hasattr(preview, "set_caption_context"):
+                    preview.set_caption_context("session")
                 preview.set_gain_staging_mode_provider(lambda: self._state.gain_staging_mode)
                 preview.gain_staging_switch_requested.connect(self.gain_staging_mode_requested.emit)
                 preview.balance_switch_requested.connect(lambda: self.balance_toggle_requested.emit(True))
@@ -221,6 +330,7 @@ class SessionConfigController(QObject):
             self.session_widgets,
             _register_page,
             on_reset=self.on_session_config_field_reset,
+            session_local=True,
         )
         self._connect_dirty_signals()
 
@@ -274,6 +384,8 @@ class SessionConfigController(QObject):
 
     def init_session_config(self) -> None:
         self.populate_config_preset_combo()
+        if hasattr(self, "gain_staging_selector"):
+            self.gain_staging_selector.set_mode(self._state.gain_staging_mode)
         self.load_session_widgets(self._state.effective_session_config())
         self.refresh_signal_chain_previews()
         if self._detail_tabs is not None:

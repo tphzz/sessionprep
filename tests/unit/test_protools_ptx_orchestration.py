@@ -11,7 +11,15 @@ import pytest
 import soundfile as sf
 
 from sessionpreplib.daw_processors import protools, protools_ptx
-from sessionpreplib.models import ProcessorResult, SessionContext, TrackContext, TransferEntry
+from sessionpreplib.models import (
+    GAIN_STAGING_OFF,
+    GAIN_STAGING_PRESERVE_MIX,
+    GAIN_STAGING_UNITY,
+    ProcessorResult,
+    SessionContext,
+    TrackContext,
+    TransferEntry,
+)
 from ptxlib._core.models import PTX_MAGIC
 from ptxlib.lowlevel import encrypt_ptx
 from ptxlib.patches import patch_track_volumes
@@ -113,18 +121,18 @@ def test_folder_output_routing_walks_through_basic_folder_and_handles_missing_bu
 
 
 @pytest.mark.parametrize(
-    ("mode", "use_processed", "exp_clip", "exp_fader"),
+    ("gs_mode", "use_processed", "exp_clip", "exp_fader"),
     [
-        ("clip_gain_and_fader", False, 8.0, -8.0),
-        ("clip_gain_unity", False, 8.0, 0.0),
-        ("fader_only", False, 0.0, 0.0),  # Never apply inverse fader on un-normalized WAV
-        ("none", False, 0.0, 0.0),
-        ("clip_gain_and_fader", True, 0.0, -5.5),
-        ("fader_only", True, 0.0, -5.5),
-        ("clip_gain_unity", True, 0.0, 0.0),
+        (GAIN_STAGING_PRESERVE_MIX, False, 8.0, -8.0),
+        (GAIN_STAGING_UNITY, False, 8.0, 0.0),
+        (GAIN_STAGING_OFF, False, 0.0, 0.0),
+        (GAIN_STAGING_PRESERVE_MIX, True, 0.0, -5.5),
+        (GAIN_STAGING_UNITY, True, 0.0, 0.0),
     ],
 )
-def test_resolve_protools_track_staging_prevents_double_gain_and_balance_inversion(tmp_path, mode, use_processed, exp_clip, exp_fader):
+def test_resolve_protools_track_staging_prevents_double_gain_and_balance_inversion(
+    tmp_path, gs_mode, use_processed, exp_clip, exp_fader,
+):
     raw_wav = tmp_path / "Kick.wav"
     prep_wav = tmp_path / "Kick_prep.wav"
     sf.write(raw_wav, np.zeros(480), 48000, subtype="PCM_24")
@@ -140,11 +148,23 @@ def test_resolve_protools_track_staging_prevents_double_gain_and_balance_inversi
         output_tracks=[track],
         config={"_use_processed": use_processed},
         prepare_state="ready",
+        gain_staging_mode=gs_mode,
     )
-    staging = protools_ptx.resolve_protools_track_staging(session, track, mode)
+    staging = protools_ptx.resolve_protools_track_staging(session, track)
     assert staging.clip_gain_db == pytest.approx(exp_clip)
     assert staging.fader_db == pytest.approx(exp_fader)
     assert staging.filepath == str(prep_wav if use_processed else raw_wav)
+
+    if gs_mode == GAIN_STAGING_OFF and not use_processed:
+        baked_off = SessionContext(
+            tracks=[track],
+            output_tracks=[track],
+            config={"_use_processed": True},
+            prepare_state="ready",
+            gain_staging_mode=GAIN_STAGING_OFF,
+        )
+        with pytest.raises(ValueError, match="baked gain"):
+            protools_ptx.resolve_protools_track_staging(baked_off, track)
 
 
 def test_folder_groups_and_vca_planning_links_vca_and_avoids_cross_folder_collision():

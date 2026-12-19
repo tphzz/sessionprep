@@ -177,7 +177,7 @@ def _build_dawproject_controller(
     dp_cfg = state.config["config_presets"]["Default"]["daw_processors"]["dawproject"]
     dp_cfg["dawproject_enabled"] = True
     dp_cfg["dawproject_templates"] = [{"name": "Test Mix", "template_path": str(template_path), "fader_ceiling_db": 6.0}]
-    dp_cfg["dawproject_gain_mode"] = gain_mode
+    dp_cfg["dawproject_track_gain_method"] = "clip_gain" if "clip_gain" in gain_mode else "trim"
     dp_cfg["dawproject_trim_plugin"] = trim_plugin
     dp_cfg["dawproject_apply_trim_gain"] = apply_trim_gain
     dp_cfg["dawproject_strip_scope"] = STRIP_SCOPE_GROUP_OPT_IN
@@ -299,8 +299,9 @@ def test_dawproject_phase3_strip_silence_post_gain_respects_apply_trim_flag(qapp
         state.session_overrides["daw_processors.dawproject.dawproject_apply_trim_gain"] = True
         assert ctrl.strip_ctrl._entry_clip_gain_db(entry, params) == pytest.approx(5.0)
 
-        # Disabling Slot 1 insert must fail closed to 0.0 dB in post-gain preview
-        state.session_overrides["daw_processors.dawproject.dawproject_insert_track_trim"] = False
+        # Turning Session Gain Staging Off fails closed to 0.0 dB in post-gain preview
+        state.gain_staging_mode = "off"
+        state.session.set_gain_staging_mode("off")
         assert ctrl.strip_ctrl._entry_clip_gain_db(entry, params) == pytest.approx(0.0)
     finally:
         ctrl.dispose()

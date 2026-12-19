@@ -21,7 +21,6 @@ from sessionpreplib.daw_processor import is_repaired_transfer_track
 from sessionpreplib.daw_processors import create_runtime_daw_processors
 from sessionpreplib.daw_processors.cubase_signal_flow import (
     CLIP_GAIN_CUBASE_MODES,
-    effective_cubase_insert_track_trim,
     normalize_cubase_gain_mode,
     resolve_cubase_track_staging,
 )
@@ -46,7 +45,6 @@ from sessionpreplib.daw_processors.reaper_trim import (
 from sessionpreplib.daw_processors.studiopro_signal_flow import (
     CLIP_GAIN_STUDIOPRO_MODES,
     TRIM_PLUGIN_INPUT_FX,
-    effective_studiopro_insert_track_trim,
     normalize_studiopro_gain_mode,
     normalize_studiopro_trim_plugin,
     resolve_studiopro_track_staging,
@@ -57,7 +55,14 @@ from sessionpreplib.models import (
     SessionContext,
     TransferEntry,
 )
-from sessionpreplib.signal_flow import resolve_effective_gain_mode
+from sessionpreplib.signal_flow import (
+    GAIN_MODE_TRIM_AND_FADER,
+    GAIN_MODE_TRIM_UNITY,
+    TRACK_GAIN_METHOD_CLIP,
+    TRACK_GAIN_METHOD_TRIM,
+    normalize_track_gain_method,
+    resolve_effective_gain_mode,
+)
 
 from ..analysis.worker import DawCheckWorker, DawFetchWorker, SessionAssemblyWorker
 from ..controls import set_action_busy
@@ -182,7 +187,6 @@ class SessionAssemblyController(QObject):
         self.page.folder_tree.clear()
         self.page.clear_rollback_notice()
         self.page.set_dawproject_donor_warning("")
-        self.page.set_gain_staging_warning("")
         self.page.set_leaf_balance_summary("")
         self._last_leaf_shift_db = 0.0
         self.page.edit_config_btn.setEnabled(False)
@@ -297,22 +301,6 @@ class SessionAssemblyController(QObject):
             details.append(("Strip Silence", strip_full.removeprefix("Strip Silence: ").strip()))
         return tokens, details
 
-    def _sync_fader_only_warning(self, opts: dict[str, Any]) -> None:
-        if (
-            opts.get("gain_staging_mode") != GAIN_STAGING_OFF
-            and not opts.get("preserve_balance", True)
-            and opts.get("preset_gain_mode") == "fader_only"
-        ):
-            self.page.set_gain_staging_warning(
-                "Fader-only preset has no pre-insert stage in Unity mode",
-                tooltip=(
-                    "Fader-only preset with Gain Staging: Unity has no pre-insert "
-                    "gain stage \u2014 choose Clip Gain / Slot 1 Trim in Session Config."
-                ),
-            )
-            return
-        self.page.set_gain_staging_warning("")
-
     def _emit_edit_daw_config(self) -> None:
         mode = self.signal_flow_ctrl.active_daw_mode()
         if mode == "dawproject":
@@ -329,16 +317,23 @@ class SessionAssemblyController(QObject):
             self.edit_daw_config_requested.emit("Pro Tools")
             self.edit_protools_config_requested.emit()
 
+    @staticmethod
+    def _read_track_gain_method(flat: dict[str, Any], prefix: str, *, default: str) -> str:
+        raw = flat.get(f"{prefix}_track_gain_method")
+        if raw is None:
+            raw = flat.get(f"{prefix}_gain_mode")
+        return normalize_track_gain_method(raw, default=default)
+
     def _protools_ptx_options(self) -> dict[str, Any]:
         flat = self._state.flat_config()
         gs_mode = self._state.gain_staging_mode
         pt = self.signal_flow_ctrl.active_protools_processor()
         preserve = gs_mode == GAIN_STAGING_PRESERVE_MIX
-        preset_mode = str(flat.get("protools_gain_mode", "clip_gain_and_fader"))
+        eff_mode = resolve_effective_gain_mode(TRACK_GAIN_METHOD_CLIP, gain_staging_mode=gs_mode)
         return {
             "auto_route": bool(flat.get("protools_auto_route_folders", True)),
-            "preset_gain_mode": preset_mode,
-            "gain_mode": resolve_effective_gain_mode(preset_mode, gain_staging_mode=gs_mode),
+            "track_gain_method": TRACK_GAIN_METHOD_CLIP,
+            "gain_mode": eff_mode,
             "gain_staging_mode": gs_mode,
             "preserve_balance": preserve,
             "trim_plugin": str(flat.get("protools_trim_plugin", "auto") or "auto"),
@@ -357,13 +352,16 @@ class SessionAssemblyController(QObject):
         dp = self.signal_flow_ctrl.active_dawproject_processor()
         gs_mode = self._state.gain_staging_mode
         preserve = gs_mode == GAIN_STAGING_PRESERVE_MIX
-        preset_mode = str(flat.get("dawproject_gain_mode", "trim_and_fader"))
+        method = self._read_track_gain_method(flat, "dawproject", default=TRACK_GAIN_METHOD_TRIM)
+        eff_mode = resolve_effective_gain_mode(
+            method, gain_staging_mode=gs_mode, default_method=TRACK_GAIN_METHOD_TRIM,
+        )
         return {
-            "preset_gain_mode": preset_mode,
-            "gain_mode": resolve_effective_gain_mode(preset_mode, gain_staging_mode=gs_mode),
+            "track_gain_method": method,
+            "gain_mode": eff_mode,
             "gain_staging_mode": gs_mode,
             "preserve_balance": preserve,
-            "insert_track_trim": bool(flat.get("dawproject_insert_track_trim", True)),
+            "insert_track_trim": eff_mode in (GAIN_MODE_TRIM_AND_FADER, GAIN_MODE_TRIM_UNITY),
             "trim_plugin": str(flat.get("dawproject_trim_plugin", "auto") or "auto"),
             "apply_trim_gain": bool(flat.get("dawproject_apply_trim_gain", True)),
             "stage_bus_faders": (gs_mode != GAIN_STAGING_OFF) and bool(flat.get("dawproject_stage_bus_faders", True)),
@@ -378,13 +376,16 @@ class SessionAssemblyController(QObject):
         rp = self.signal_flow_ctrl.active_reaper_processor()
         gs_mode = self._state.gain_staging_mode
         preserve = gs_mode == GAIN_STAGING_PRESERVE_MIX
-        preset_mode = normalize_reaper_gain_mode(flat.get("reaper_gain_mode"))
+        method = self._read_track_gain_method(flat, "reaper", default=TRACK_GAIN_METHOD_CLIP)
+        eff_mode = resolve_effective_gain_mode(
+            normalize_reaper_gain_mode(method), gain_staging_mode=gs_mode,
+        )
         return {
-            "preset_gain_mode": preset_mode,
-            "gain_mode": resolve_effective_gain_mode(preset_mode, gain_staging_mode=gs_mode),
+            "track_gain_method": method,
+            "gain_mode": eff_mode,
             "gain_staging_mode": gs_mode,
             "preserve_balance": preserve,
-            "insert_track_trim": bool(flat.get("reaper_insert_track_trim", False)),
+            "insert_track_trim": eff_mode in (GAIN_MODE_TRIM_AND_FADER, GAIN_MODE_TRIM_UNITY),
             "trim_plugin": normalize_reaper_trim_plugin(flat.get("reaper_trim_plugin")),
             "apply_trim_gain": bool(flat.get("reaper_apply_trim_gain", True)),
             "stage_bus_faders": (gs_mode != GAIN_STAGING_OFF) and bool(flat.get("reaper_stage_bus_faders", True)),
@@ -400,13 +401,16 @@ class SessionAssemblyController(QObject):
         lp = self.signal_flow_ctrl.active_logic_processor()
         gs_mode = self._state.gain_staging_mode
         preserve = gs_mode == GAIN_STAGING_PRESERVE_MIX
-        preset_mode = normalize_logic_gain_mode(flat.get("logic_gain_mode"))
+        method = self._read_track_gain_method(flat, "logic", default=TRACK_GAIN_METHOD_CLIP)
+        eff_mode = resolve_effective_gain_mode(
+            normalize_logic_gain_mode(method), gain_staging_mode=gs_mode,
+        )
         return {
-            "preset_gain_mode": preset_mode,
-            "gain_mode": resolve_effective_gain_mode(preset_mode, gain_staging_mode=gs_mode),
+            "track_gain_method": method,
+            "gain_mode": eff_mode,
             "gain_staging_mode": gs_mode,
             "preserve_balance": preserve,
-            "insert_track_trim": bool(flat.get("logic_insert_track_trim", False)),
+            "insert_track_trim": eff_mode in (GAIN_MODE_TRIM_AND_FADER, GAIN_MODE_TRIM_UNITY),
             "apply_trim_gain": bool(flat.get("logic_apply_trim_gain", True)),
             "stage_bus_faders": (gs_mode != GAIN_STAGING_OFF) and bool(flat.get("logic_stage_bus_faders", True)),
             "pan_law_db": float(flat.get("logic_pan_law_db", -3.0)),
@@ -421,16 +425,16 @@ class SessionAssemblyController(QObject):
         sp = self.signal_flow_ctrl.active_studiopro_processor()
         gs_mode = self._state.gain_staging_mode
         preserve = gs_mode == GAIN_STAGING_PRESERVE_MIX
-        preset_mode = normalize_studiopro_gain_mode(flat.get("studiopro_gain_mode"))
-        eff_mode = resolve_effective_gain_mode(preset_mode, gain_staging_mode=gs_mode)
+        method = self._read_track_gain_method(flat, "studiopro", default=TRACK_GAIN_METHOD_CLIP)
+        eff_mode = resolve_effective_gain_mode(
+            normalize_studiopro_gain_mode(method), gain_staging_mode=gs_mode,
+        )
         return {
-            "preset_gain_mode": preset_mode,
+            "track_gain_method": method,
             "gain_mode": eff_mode,
             "gain_staging_mode": gs_mode,
             "preserve_balance": preserve,
-            "insert_track_trim": effective_studiopro_insert_track_trim(
-                eff_mode, bool(flat.get("studiopro_insert_track_trim", False))
-            ),
+            "insert_track_trim": eff_mode in (GAIN_MODE_TRIM_AND_FADER, GAIN_MODE_TRIM_UNITY),
             "trim_plugin": normalize_studiopro_trim_plugin(flat.get("studiopro_trim_plugin")),
             "apply_trim_gain": bool(flat.get("studiopro_apply_trim_gain", True)),
             "stage_bus_faders": (gs_mode != GAIN_STAGING_OFF) and bool(flat.get("studiopro_stage_bus_faders", True)),
@@ -446,16 +450,16 @@ class SessionAssemblyController(QObject):
         cb = self.signal_flow_ctrl.active_cubase_processor()
         gs_mode = self._state.gain_staging_mode
         preserve = gs_mode == GAIN_STAGING_PRESERVE_MIX
-        preset_mode = normalize_cubase_gain_mode(flat.get("cubase_gain_mode"))
-        eff_mode = resolve_effective_gain_mode(preset_mode, gain_staging_mode=gs_mode)
+        method = self._read_track_gain_method(flat, "cubase", default=TRACK_GAIN_METHOD_CLIP)
+        eff_mode = resolve_effective_gain_mode(
+            normalize_cubase_gain_mode(method), gain_staging_mode=gs_mode,
+        )
         return {
-            "preset_gain_mode": preset_mode,
+            "track_gain_method": method,
             "gain_mode": eff_mode,
             "gain_staging_mode": gs_mode,
             "preserve_balance": preserve,
-            "insert_track_trim": effective_cubase_insert_track_trim(
-                eff_mode, bool(flat.get("cubase_insert_track_trim", False))
-            ),
+            "insert_track_trim": eff_mode in (GAIN_MODE_TRIM_AND_FADER, GAIN_MODE_TRIM_UNITY),
             "apply_trim_gain": bool(flat.get("cubase_apply_trim_gain", True)),
             "stage_bus_faders": (gs_mode != GAIN_STAGING_OFF) and bool(flat.get("cubase_stage_bus_faders", True)),
             "auto_route_folders": bool(flat.get("cubase_auto_route_folders", True)),
@@ -563,19 +567,9 @@ class SessionAssemblyController(QObject):
                 f"Gain Staging: Off \u2014 {len(leaf_sums)} active tracks (0.0 dB pre-insert & faders)",
                 shifted=False,
             )
-        elif not opts.get("preserve_balance", True) and opts["gain_mode"] == "none":
-            self.page.set_leaf_balance_summary(
-                f"Gain Staging: Unity \u2014 {len(leaf_sums)} active tracks (0.0 dB faders)",
-                shifted=False,
-            )
-        elif not opts.get("preserve_balance", True) and opts["gain_mode"] in ("clip_gain_unity", "trim_unity"):
+        elif not opts.get("preserve_balance", True):
             self.page.set_leaf_balance_summary(
                 f"Gain Staging: Unity \u2014 {len(leaf_sums)} active tracks (per-track {pre_lbl}, 0.0 dB faders)",
-                shifted=False,
-            )
-        elif opts["gain_mode"] in ("clip_gain_unity", "trim_unity"):
-            self.page.set_leaf_balance_summary(
-                f"Unity-fader mode: {len(leaf_sums)} active tracks (per-track {pre_lbl}, 0.0 dB faders)",
                 shifted=False,
             )
         elif spread > 0.2:
@@ -660,7 +654,6 @@ class SessionAssemblyController(QObject):
             ),
         ))
         self.page.set_summary_text(summary, tip)
-        self._sync_fader_only_warning(opts)
 
     def _sync_reaper_summary(self) -> None:
         if self.signal_flow_ctrl.active_daw_mode() != "reaper":
@@ -696,7 +689,6 @@ class SessionAssemblyController(QObject):
             ),
         ))
         self.page.set_summary_text(summary, tip)
-        self._sync_fader_only_warning(opts)
 
     def _sync_logic_summary(self) -> None:
         if self.signal_flow_ctrl.active_daw_mode() != "logic":
@@ -723,7 +715,6 @@ class SessionAssemblyController(QObject):
             ),
         ))
         self.page.set_summary_text(summary, tip)
-        self._sync_fader_only_warning(opts)
 
     def _sync_studiopro_summary(self) -> None:
         if self.signal_flow_ctrl.active_daw_mode() != "studiopro":
@@ -752,7 +743,6 @@ class SessionAssemblyController(QObject):
             ),
         ))
         self.page.set_summary_text(summary, tip)
-        self._sync_fader_only_warning(opts)
 
     def _sync_cubase_summary(self) -> None:
         if self.signal_flow_ctrl.active_daw_mode() != "cubase":
@@ -781,7 +771,6 @@ class SessionAssemblyController(QObject):
             ),
         ))
         self.page.set_summary_text(summary, tip)
-        self._sync_fader_only_warning(opts)
 
     def _refresh_active_daw_summary_text(self) -> None:
         mode = self.signal_flow_ctrl.active_daw_mode()
@@ -870,7 +859,6 @@ class SessionAssemblyController(QObject):
         if mode == "basic":
             self._last_leaf_shift_db = 0.0
             self.page.set_leaf_balance_summary("")
-            self.page.set_gain_staging_warning("")
             self.strip_ctrl.on_daw_mode_deactivated()
             return
         if self._state.session is not None:
@@ -930,7 +918,6 @@ class SessionAssemblyController(QObject):
             detail_rows=tuple(detail_rows),
         ))
         self.page.set_summary_text(summary, tip)
-        self._sync_fader_only_warning(opts)
 
     def _refresh_offline_ptx_readiness(self) -> None:
         """Refresh compact toolbar readiness badge & recovery banner for Offline .ptx mode."""

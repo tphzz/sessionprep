@@ -18,23 +18,18 @@ from shiboken6 import isValid
 import soundfile as sf
 
 from sessionpreplib.monitor import DEFAULT_MONITOR_PAN_LAW, parse_monitor_pan_law_db
-from sessionpreplib.daw_processors.cubase_signal_flow import (
-    effective_cubase_insert_track_trim,
-    resolve_cubase_track_staging,
-)
-from sessionpreplib.daw_processors.dawproject_signal_flow import (
-    GAIN_MODE_TRIM_AND_FADER,
-    resolve_dawproject_track_staging,
-)
-from sessionpreplib.daw_processors.protools_ptx import (
-    GAIN_MODE_CLIP_AND_FADER,
-    resolve_protools_track_staging,
-)
+from sessionpreplib.daw_processors.cubase_signal_flow import resolve_cubase_track_staging
+from sessionpreplib.daw_processors.dawproject_signal_flow import resolve_dawproject_track_staging
+from sessionpreplib.daw_processors.protools_ptx import resolve_protools_track_staging
 from sessionpreplib.daw_processors.logic_signal_flow import resolve_logic_track_staging
 from sessionpreplib.daw_processors.reaper_signal_flow import resolve_reaper_track_staging
-from sessionpreplib.daw_processors.studiopro_signal_flow import (
-    effective_studiopro_insert_track_trim,
-    resolve_studiopro_track_staging,
+from sessionpreplib.daw_processors.studiopro_signal_flow import resolve_studiopro_track_staging
+from sessionpreplib.signal_flow import (
+    GAIN_MODE_TRIM_AND_FADER,
+    GAIN_MODE_TRIM_UNITY,
+    TRACK_GAIN_METHOD_CLIP,
+    TRACK_GAIN_METHOD_TRIM,
+    resolve_effective_gain_mode,
 )
 from sessionpreplib.strip_silence import (
     STRIP_OVERRIDE_CUSTOM,
@@ -630,17 +625,18 @@ class StripSilencePreviewController(QObject):
         resolver: Any,
     ) -> float:
         dp = self._state.active_daw_processor
-        gain_mode = str(flat.get(f"{prefix}_gain_mode", GAIN_MODE_CLIP_AND_FADER))
-        insert_trim = bool(flat.get(f"{prefix}_insert_track_trim", False))
-        if prefix == "studiopro":
-            insert_trim = effective_studiopro_insert_track_trim(gain_mode, insert_trim)
-        elif prefix == "cubase":
-            insert_trim = effective_cubase_insert_track_trim(gain_mode, insert_trim)
+        raw_method = flat.get(f"{prefix}_track_gain_method")
+        if raw_method is None:
+            raw_method = flat.get(f"{prefix}_gain_mode")
+        eff_mode = resolve_effective_gain_mode(
+            raw_method, gain_staging_mode=session.effective_gain_staging_mode(),
+        )
+        insert_trim = eff_mode in (GAIN_MODE_TRIM_AND_FADER, GAIN_MODE_TRIM_UNITY)
         apply_trim = bool(flat.get(f"{prefix}_apply_trim_gain", True))
         ceiling = float(getattr(dp, "fader_ceiling_db", default_ceiling)) if dp is not None else default_ceiling
         try:
             staging = resolver(
-                session, trk, gain_mode=gain_mode,
+                session, trk, gain_mode=eff_mode,
                 apply_trim_gain=insert_trim and apply_trim, fader_ceiling_db=ceiling,
             )
             return float(staging.trim_gain_db + staging.clip_gain_db)
@@ -659,8 +655,15 @@ class StripSilencePreviewController(QObject):
         flat = self._state.flat_config()
         if self.is_dawproject_active():
             dp = self._state.active_daw_processor
-            gain_mode = str(flat.get("dawproject_gain_mode", GAIN_MODE_TRIM_AND_FADER))
-            insert_trim = bool(flat.get("dawproject_insert_track_trim", True))
+            raw_method = flat.get("dawproject_track_gain_method")
+            if raw_method is None:
+                raw_method = flat.get("dawproject_gain_mode")
+            eff_mode = resolve_effective_gain_mode(
+                raw_method,
+                gain_staging_mode=session.effective_gain_staging_mode(),
+                default_method=TRACK_GAIN_METHOD_TRIM,
+            )
+            insert_trim = eff_mode in (GAIN_MODE_TRIM_AND_FADER, GAIN_MODE_TRIM_UNITY)
             apply_trim = bool(flat.get("dawproject_apply_trim_gain", True))
             ceiling = float(getattr(dp, "fader_ceiling_db", 6.0)) if dp is not None else 6.0
             topo = self._get_dawproject_topology() if self._get_dawproject_topology is not None else None
@@ -673,7 +676,7 @@ class StripSilencePreviewController(QObject):
             eff_apply = apply_trim and insert_trim and (fmt_bounds is not None)
             try:
                 dp_staging = resolve_dawproject_track_staging(
-                    session, trk, gain_mode=gain_mode, apply_trim_gain=eff_apply,
+                    session, trk, gain_mode=eff_mode, apply_trim_gain=eff_apply,
                     fader_ceiling_db=ceiling,
                     leaf_trim_min_db=fmt_bounds[0] if fmt_bounds is not None else None,
                     leaf_trim_max_db=fmt_bounds[1] if fmt_bounds is not None else None,
@@ -697,15 +700,17 @@ class StripSilencePreviewController(QObject):
             return self._resolve_clip_trim_gain_db(
                 session, trk, flat, prefix="cubase", default_ceiling=6.0, resolver=resolve_cubase_track_staging
             )
-        gain_mode = str(flat.get("protools_gain_mode", GAIN_MODE_CLIP_AND_FADER))
+        eff_pt_mode = resolve_effective_gain_mode(
+            TRACK_GAIN_METHOD_CLIP, gain_staging_mode=session.effective_gain_staging_mode(),
+        )
         pt_ceiling = float(getattr(self._state.active_daw_processor, "fader_ceiling_db", 12.0))
         try:
             pt_staging = resolve_protools_track_staging(
-                session, trk, gain_mode=gain_mode, fader_ceiling_db=pt_ceiling,
+                session, trk, gain_mode=eff_pt_mode, fader_ceiling_db=pt_ceiling,
             )
             return float(pt_staging.clip_gain_db)
         except Exception:
-            if gain_mode in ("none", "fader_only"):
+            if eff_pt_mode == "none":
                 return 0.0
             pr = next(iter(trk.processor_results.values()), None) if trk.processor_results else None
             return float(pr.gain_db) if pr is not None else 0.0

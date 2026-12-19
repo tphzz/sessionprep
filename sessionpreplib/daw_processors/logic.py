@@ -261,10 +261,17 @@ class LogicDawProcessor(DawProcessor):
                             rates.append(int(tc.samplerate))
                         if tc.channels and tc.channels > 0:
                             chans.append(int(tc.channels))
+        raw_method = cfg.get("logic_track_gain_method")
+        if raw_method is None:
+            raw_method = cfg.get("logic_gain_mode")
+        eff_mode = resolve_effective_gain_mode(
+            normalize_logic_gain_mode(raw_method),
+            gain_staging_mode=session.effective_gain_staging_mode() if session is not None else None,
+        )
         return audit_logic_template(
             self._template_path,
             is_blank_project=self._is_blank_project,
-            gain_mode=normalize_logic_gain_mode(cfg.get("logic_gain_mode")),
+            gain_mode=eff_mode,
             track_sample_rates=tuple(rates),
             track_channel_counts=tuple(chans),
         )
@@ -344,11 +351,12 @@ class LogicDawProcessor(DawProcessor):
         cfg = session.config or {}
         l_state = session.daw_state.get(self.id, {})
         overrides = l_state.get("bus_fader_overrides")
-        raw_mode = normalize_logic_gain_mode(cfg.get("logic_gain_mode"))
+        raw_method = cfg.get("logic_track_gain_method")
+        if raw_method is None:
+            raw_method = cfg.get("logic_gain_mode")
+        raw_mode = normalize_logic_gain_mode(raw_method)
         eff_mode = resolve_effective_gain_mode(raw_mode, gain_staging_mode=session.effective_gain_staging_mode())
-        eff_insert_trim = bool(cfg.get("logic_insert_track_trim", False)) or (
-            eff_mode in (GAIN_MODE_TRIM_AND_FADER, GAIN_MODE_TRIM_UNITY)
-        )
+        eff_insert_trim = eff_mode in (GAIN_MODE_TRIM_AND_FADER, GAIN_MODE_TRIM_UNITY)
         return LogicStageOptions(
             gain_mode=eff_mode,
             insert_track_trim=eff_insert_trim,

@@ -902,12 +902,14 @@ def _build_param_page(
     *,
     on_reset: Callable[[str, QWidget], None] | None = None,
     collapsible_groups: frozenset[str] | set[str] | None = None,
+    hidden_keys: frozenset[str] | set[str] | None = None,
+    group_title_overrides: Mapping[str, str] | None = None,
 ) -> tuple[QWidget, list[tuple[str, QWidget]]]:
     """Build a grouped section-card form page for a list of ParamSpecs.
 
-    Parameters with ``gui_hidden=True`` are omitted from the rendered UI and
-    tracked in a :class:`HiddenParamStore` so saved preset values survive round-trip.
-    Returns ``(page_widget, [(key, widget), ...])``
+    Parameters with ``gui_hidden=True`` or listed in *hidden_keys* are omitted from the
+    rendered UI and tracked in a :class:`HiddenParamStore` so saved preset values survive
+    round-trip.  Returns ``(page_widget, [(key, widget), ...])``
     """
     page = QWidget()
     outer = QVBoxLayout(page)
@@ -915,21 +917,28 @@ def _build_param_page(
         SETTINGS_PAGE_MARGIN, SETTINGS_PAGE_MARGIN, SETTINGS_PAGE_MARGIN, SETTINGS_PAGE_MARGIN
     )
     outer.setSpacing(10)
-    visible_params = [p for p in params if not getattr(p, "gui_hidden", False)]
-    hidden_params = [p for p in params if getattr(p, "gui_hidden", False)]
+    extra_hidden = hidden_keys or frozenset()
+    visible_params = [
+        p for p in params if not getattr(p, "gui_hidden", False) and p.key not in extra_hidden
+    ]
+    hidden_params = [
+        p for p in params if getattr(p, "gui_hidden", False) or p.key in extra_hidden
+    ]
     hidden_store = HiddenParamStore(tuple(hidden_params))
     hidden_store.load(values)
 
     widgets: list[tuple[str, QWidget]] = []
     section_cards: dict[str, SettingsSectionCard] = {}
     collapsible = collapsible_groups or ()
+    title_overrides = group_title_overrides or {}
 
     for group_title, group_specs in group_param_specs(visible_params):
+        display_title = title_overrides.get(group_title, group_title)
         card: SettingsSectionCard
-        if group_title in collapsible:
-            card = CollapsibleSectionCard(group_title, expanded=True, parent=page)
+        if display_title in collapsible or group_title in collapsible:
+            card = CollapsibleSectionCard(display_title, expanded=True, parent=page)
         else:
-            card = SettingsSectionCard(group_title, parent=page)
+            card = SettingsSectionCard(display_title, parent=page)
         for spec in group_specs:
             val = values.get(spec.key, spec.default)
             reset_to_preset = partial(on_reset, spec.key) if on_reset is not None else None
@@ -939,7 +948,9 @@ def _build_param_page(
             card.add_row(row_container)
             widgets.append((spec.key, editor))
         outer.addWidget(card)
-        section_cards[group_title] = card
+        section_cards[display_title] = card
+        if display_title != group_title:
+            section_cards[group_title] = card
 
     page._section_cards = section_cards  # type: ignore[attr-defined]
     page._hidden_param_store = hidden_store  # type: ignore[attr-defined]

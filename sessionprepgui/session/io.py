@@ -25,6 +25,7 @@ from sessionpreplib.audio import file_revision, legacy_patterns_to_regex
 from sessionpreplib.config import (
     migrate_legacy_config,
     migrate_legacy_override,
+    migrate_legacy_overrides,
     resolve_session_config,
     validate_structured_config,
 )
@@ -867,6 +868,12 @@ def _validate_session_top_fields(raw: dict) -> None:
 def deserialize_session_state(raw: dict) -> dict:
     """Deserialize a JSON-safe dict back into a session state dict."""
     raw = _migrate(raw)
+    if isinstance(raw.get("session_config"), dict) or isinstance(raw.get("session_config_overrides"), dict):
+        raw = dict(raw)
+        if isinstance(raw.get("session_config"), dict):
+            raw["session_config"], _ = migrate_legacy_config(raw["session_config"])
+        if isinstance(raw.get("session_config_overrides"), dict):
+            raw["session_config_overrides"], _ = migrate_legacy_overrides(raw["session_config_overrides"])
     _validate_session_top_fields(raw)
 
     source_dir = raw.get("source_dir", "")

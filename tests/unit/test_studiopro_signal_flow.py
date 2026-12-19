@@ -98,7 +98,8 @@ def test_studiopro_track_staging_preserves_balance_rebalance_and_ceiling(tmp_pat
     p_no_trim = resolve_studiopro_track_staging(sess_raw, tc_raw, gain_mode="trim_and_fader", apply_trim_gain=False)
     assert p_no_trim.trim_gain_db == 0.0 and p_no_trim.fader_db == 0.0
     assert normalize_studiopro_gain_mode("event_gain_and_fader") == "clip_gain_and_fader"
-    assert normalize_studiopro_gain_mode("event_gain_unity") == "clip_gain_unity"
+    assert normalize_studiopro_gain_mode("event_gain_unity") == "clip_gain_and_fader"
+    assert normalize_studiopro_gain_mode("trim") == "trim_and_fader"
     assert normalize_studiopro_trim_plugin("mixtool") == TRIM_PLUGIN_MIXTOOL
     assert normalize_studiopro_trim_plugin("unknown") == TRIM_PLUGIN_INPUT_FX
 

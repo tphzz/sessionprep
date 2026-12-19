@@ -37,13 +37,15 @@ from sessionpreplib.daw_processors.dawproject_vst3 import (
     patch_vst3_trim_preset,
     select_vst3_trim_donor,
 )
-from sessionpreplib.models import ProcessorResult, SessionContext, TrackContext, TransferEntry
-from sessionpreplib.signal_flow import (
-    GAIN_MODE_FADER_ONLY,
-    GAIN_MODE_NONE,
-    GAIN_MODE_TRIM_AND_FADER,
-    GAIN_MODE_TRIM_UNITY,
+from sessionpreplib.models import (
+    GAIN_STAGING_OFF,
+    GAIN_STAGING_UNITY,
+    ProcessorResult,
+    SessionContext,
+    TrackContext,
+    TransferEntry,
 )
+from sessionpreplib.signal_flow import GAIN_MODE_TRIM_AND_FADER
 
 
 def _sine_stereo(db_peak: float, sr: int = 48000, dur_sec: float = 0.5, freq: float = 440.0) -> np.ndarray:
@@ -332,10 +334,16 @@ def test_resolve_dawproject_track_staging_and_config_params(tmp_path):
     p_prep = resolve_dawproject_track_staging(prep_sess, trk, gain_mode=GAIN_MODE_TRIM_AND_FADER, apply_trim_gain=False)
     assert (p_prep.trim_gain_db, p_prep.fader_db, p_prep.baked_gain_db) == (0.0, -10.0, 22.0)
 
-    # Trim unity, fader_only, none modes
-    assert resolve_dawproject_track_staging(raw_sess, trk, gain_mode=GAIN_MODE_TRIM_UNITY, apply_trim_gain=True).fader_db == 0.0
-    assert resolve_dawproject_track_staging(raw_sess, trk, gain_mode=GAIN_MODE_FADER_ONLY, apply_trim_gain=True).fader_db == 0.0
-    assert resolve_dawproject_track_staging(prep_sess, trk, gain_mode=GAIN_MODE_NONE, apply_trim_gain=True).fader_db == 0.0
+    # Session Gain Staging: Unity & Off always govern fader and bypass behavior
+    unity_sess = SessionContext([trk], {"_use_processed": False}, gain_staging_mode=GAIN_STAGING_UNITY)
+    off_raw_sess = SessionContext([trk], {"_use_processed": False}, gain_staging_mode=GAIN_STAGING_OFF)
+    off_baked_sess = SessionContext([trk], {"_use_processed": True}, prepare_state="ready", gain_staging_mode=GAIN_STAGING_OFF)
+    assert resolve_dawproject_track_staging(unity_sess, trk, gain_mode="trim", apply_trim_gain=True).fader_db == 0.0
+    assert resolve_dawproject_track_staging(unity_sess, trk, gain_mode="trim", apply_trim_gain=True).trim_gain_db == 18.0
+    assert resolve_dawproject_track_staging(off_raw_sess, trk, gain_mode="trim", apply_trim_gain=True).fader_db == 0.0
+    assert resolve_dawproject_track_staging(off_raw_sess, trk, gain_mode="trim", apply_trim_gain=True).trim_gain_db == 0.0
+    with pytest.raises(ValueError, match="baked gain"):
+        resolve_dawproject_track_staging(off_baked_sess, trk, gain_mode="trim", apply_trim_gain=True)
 
     # Config params exposed on DawProjectDawProcessor
     keys = [p.key for p in DawProjectDawProcessor.config_params()]

@@ -75,34 +75,21 @@ def build_cubase_trim_info_row() -> QWidget:
 
 
 def install_cubase_trim_wiring(widgets: list[tuple[str, QWidget]]) -> Callable[[], None]:
-    """Synchronize Cubase / Nuendo gain-mode, track Pre-Gain, and apply-trim controls."""
+    """Enable ``cubase_apply_trim_gain`` whenever Channel Strip Pre-Gain track method or bus staging is active."""
     by_key = dict(widgets)
-    mode_combo = by_key.get("cubase_gain_mode")
-    insert_cb = by_key.get("cubase_insert_track_trim")
+    method_combo = by_key.get("cubase_track_gain_method")
     apply_cb = by_key.get("cubase_apply_trim_gain")
     bus_cb = by_key.get("cubase_stage_bus_faders")
 
-    def _sync(*, from_mode: bool = False) -> None:
-        del from_mode
-        mode = str(mode_combo.currentData() or "") if isinstance(mode_combo, QComboBox) else ""
-        is_trim_mode = mode in ("trim_and_fader", "trim_unity")
-        if isinstance(insert_cb, QCheckBox):
-            if is_trim_mode:
-                if not insert_cb.isChecked():
-                    insert_cb.setChecked(True)
-                _set_param_row_enabled(insert_cb, False)
-            else:
-                _set_param_row_enabled(insert_cb, True)
-        ins_on = is_trim_mode or (isinstance(insert_cb, QCheckBox) and insert_cb.isChecked())
+    def _sync() -> None:
+        if not isinstance(apply_cb, QCheckBox):
+            return
+        method = str(method_combo.currentData() or "clip_gain") if isinstance(method_combo, QComboBox) else "clip_gain"
         bus_on = isinstance(bus_cb, QCheckBox) and bus_cb.isChecked()
-        uses_trim = bus_on or ins_on
-        if isinstance(apply_cb, QCheckBox):
-            _set_param_row_enabled(apply_cb, uses_trim)
+        _set_param_row_enabled(apply_cb, (method == "trim") or bus_on)
 
-    if isinstance(mode_combo, QComboBox):
-        mode_combo.currentIndexChanged.connect(lambda _i: _sync(from_mode=True))
-    if isinstance(insert_cb, QCheckBox):
-        insert_cb.toggled.connect(lambda _c: _sync())
+    if isinstance(method_combo, QComboBox):
+        method_combo.currentIndexChanged.connect(lambda _i: _sync())
     if isinstance(bus_cb, QCheckBox):
         bus_cb.toggled.connect(lambda _c: _sync())
     _sync()

@@ -170,8 +170,7 @@ def format_compact_gain_mode(daw_mode: str, opts: Mapping[str, Any]) -> str:
         "clip_gain_unity": f"{clip_lbl} (Unity)",
         "trim_and_fader": f"{trim_lbl} + Fader",
         "trim_unity": f"{trim_lbl} (Unity)",
-        "fader_only": "Fader only",
-        "none": "Unity (0 dB)",
+        "none": "Gain: Off",
     }
     return mapping.get(eff, eff.replace("_", " ").title())
 
@@ -192,13 +191,9 @@ def format_full_gain_mode_label(daw_mode: str, opts: Mapping[str, Any]) -> str:
         "clip_gain_unity": f"{clip_lbl} (Unity Faders)",
         "trim_and_fader": f"{trim_lbl} + Inverse Fader",
         "trim_unity": f"{trim_lbl} (Unity Faders)",
-        "fader_only": "Fader Only",
-        "none": "None (0.0 dB)",
+        "none": "Off (0.0 dB pre-insert & faders)",
     }
-    base = mapping.get(eff, eff)
-    if gs_mode != GAIN_STAGING_PRESERVE_MIX and str(opts.get("preset_gain_mode", eff)) != eff:
-        return f"{base} (Session: Unity)"
-    return base
+    return mapping.get(eff, eff)
 
 
 def format_compact_bus_token(

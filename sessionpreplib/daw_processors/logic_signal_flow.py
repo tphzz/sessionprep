@@ -17,10 +17,11 @@ from ..models import ParamSpec, SessionContext, TrackContext
 from ..signal_flow import (
     GAIN_MODE_CLIP_AND_FADER,
     GAIN_MODE_CLIP_UNITY,
-    GAIN_MODE_FADER_ONLY,
     GAIN_MODE_NONE,
     GAIN_MODE_TRIM_AND_FADER,
     GAIN_MODE_TRIM_UNITY,
+    TRACK_GAIN_METHOD_CLIP,
+    TRACK_GAIN_METHOD_TRIM,
     HostGainLimits,
     LeafAudioInput,
     MixerInsert,
@@ -31,6 +32,7 @@ from ..signal_flow import (
     TrackStagingPlan,
     TrimPluginInfo,
     build_signal_flow,
+    normalize_track_gain_method,
     resolve_effective_gain_mode,
     resolve_track_staging,
     signal_flow_attenuate_only,
@@ -72,7 +74,6 @@ VALID_LOGIC_GAIN_MODES = (
     GAIN_MODE_CLIP_UNITY,
     GAIN_MODE_TRIM_AND_FADER,
     GAIN_MODE_TRIM_UNITY,
-    GAIN_MODE_FADER_ONLY,
     GAIN_MODE_NONE,
 )
 
@@ -85,13 +86,9 @@ _NEUTRAL_GAIN_FLOATS_CACHE: tuple[float, ...] | None = None
 
 
 def normalize_logic_gain_mode(value: str | None) -> str:
-    """Normalize Logic Pro gain-staging mode (accepting ``region_gain_*`` aliases)."""
-    raw = (value or GAIN_MODE_CLIP_AND_FADER).strip().lower()
-    if raw == "region_gain_and_fader":
-        return GAIN_MODE_CLIP_AND_FADER
-    if raw in ("region_gain_only", "region_gain_unity"):
-        return GAIN_MODE_CLIP_UNITY
-    return raw if raw in VALID_LOGIC_GAIN_MODES else GAIN_MODE_CLIP_AND_FADER
+    """Normalize Logic Pro track gain method or legacy gain-mode string (accepting ``region_gain_*`` aliases)."""
+    method = normalize_track_gain_method(value, default=TRACK_GAIN_METHOD_CLIP)
+    return GAIN_MODE_TRIM_AND_FADER if method == TRACK_GAIN_METHOD_TRIM else GAIN_MODE_CLIP_AND_FADER
 
 
 _LOGIC_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
@@ -106,34 +103,20 @@ _LOGIC_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
         ),
     ),
     ParamSpec(
-        key="logic_gain_mode",
+        key="logic_track_gain_method",
         type=str,
-        default=GAIN_MODE_CLIP_AND_FADER,
-        label="Gain Staging Mode",
+        default=TRACK_GAIN_METHOD_CLIP,
+        label="Track Gain Method",
         description=(
-            "How Peak-Capped RMS gain staging is applied to Logic Pro audio tracks. "
-            "Default uses native Region Gain (integer 1 dB steps) + exact Inverse Track Fader "
-            "(0.00 dB mix balance drift, zero plugins on audio tracks)."
+            "How pre-insert track gain is applied to Logic Pro audio tracks when Session Gain Staging "
+            "is Preserve Mix or Unity: native Region Gain (1 dB integer steps, zero plugins on audio "
+            "tracks, default) or Slot 1 Apple Utility \u2192 Gain."
         ),
-        choices=list(VALID_LOGIC_GAIN_MODES),
+        choices=[TRACK_GAIN_METHOD_CLIP, TRACK_GAIN_METHOD_TRIM],
         choice_labels={
-            GAIN_MODE_CLIP_AND_FADER: "Region Gain (1 dB) + Inverse Fader",
-            GAIN_MODE_CLIP_UNITY: "Region Gain Only (Unity Fader)",
-            GAIN_MODE_TRIM_AND_FADER: "Slot 1 Utility -> Gain + Inverse Fader",
-            GAIN_MODE_TRIM_UNITY: "Slot 1 Utility -> Gain Only (Unity Fader)",
-            GAIN_MODE_FADER_ONLY: "Fader Only",
-            GAIN_MODE_NONE: "None (0 dB)",
+            TRACK_GAIN_METHOD_CLIP: "Region Gain (1 dB Native)",
+            TRACK_GAIN_METHOD_TRIM: "Slot 1 Utility \u2192 Gain",
         },
-    ),
-    ParamSpec(
-        key="logic_insert_track_trim",
-        type=bool,
-        default=False,
-        label="Insert Trim on Audio Tracks (Slot 1)",
-        description=(
-            "Insert Apple's built-in Utility -> Gain in Slot 1 on newly created Logic Pro audio tracks. "
-            "Leave unchecked for native Region Gain mode; enable for Slot 1 Trim workflows."
-        ),
     ),
     ParamSpec(
         key="logic_apply_trim_gain",

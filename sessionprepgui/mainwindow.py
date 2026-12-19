@@ -997,6 +997,7 @@ class SessionPrepWindow(QMainWindow):
             self._state.active_config_preset_name = self._state.existing_config_preset_name(name)
         else:
             self._state.active_config_preset_name = self._state.default_config_preset_name()
+            self._state.gain_staging_mode = self._state.default_gain_staging_mode()
 
         new_config = self._state.effective_session_config()
         impact = classify_structured_config_change(old_config, new_config)

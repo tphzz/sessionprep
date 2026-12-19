@@ -19,10 +19,11 @@ from ..models import ParamSpec, SessionContext, TrackContext
 from ..signal_flow import (
     GAIN_MODE_CLIP_AND_FADER,
     GAIN_MODE_CLIP_UNITY,
-    GAIN_MODE_FADER_ONLY,
     GAIN_MODE_NONE,
     GAIN_MODE_TRIM_AND_FADER,
     GAIN_MODE_TRIM_UNITY,
+    TRACK_GAIN_METHOD_CLIP,
+    TRACK_GAIN_METHOD_TRIM,
     HostGainLimits,
     LeafAudioInput,
     MixerInsert,
@@ -33,6 +34,7 @@ from ..signal_flow import (
     TrackStagingPlan,
     TrimPluginInfo,
     build_signal_flow,
+    normalize_track_gain_method,
     resolve_effective_gain_mode,
     resolve_track_staging,
     signal_flow_attenuate_only,
@@ -77,7 +79,6 @@ VALID_STUDIOPRO_GAIN_MODES: tuple[str, ...] = (
     GAIN_MODE_CLIP_UNITY,
     GAIN_MODE_TRIM_AND_FADER,
     GAIN_MODE_TRIM_UNITY,
-    GAIN_MODE_FADER_ONLY,
     GAIN_MODE_NONE,
 )
 
@@ -93,25 +94,15 @@ _AUDIO_LEAF_KINDS: frozenset[str] = frozenset({"AudioTrackChannel", "AudioSynthC
 
 
 def normalize_studiopro_gain_mode(value: str | None) -> str:
-    """Normalize Fender Studio Pro gain-staging mode."""
-    raw = (value or GAIN_MODE_CLIP_AND_FADER).strip().lower()
-    if raw == "event_gain_and_fader":
-        return GAIN_MODE_CLIP_AND_FADER
-    if raw in ("event_gain_only", "event_gain_unity"):
-        return GAIN_MODE_CLIP_UNITY
-    return raw if raw in VALID_STUDIOPRO_GAIN_MODES else GAIN_MODE_CLIP_AND_FADER
+    """Normalize Fender Studio Pro track gain method or legacy gain-mode string."""
+    method = normalize_track_gain_method(value, default=TRACK_GAIN_METHOD_CLIP)
+    return GAIN_MODE_TRIM_AND_FADER if method == TRACK_GAIN_METHOD_TRIM else GAIN_MODE_CLIP_AND_FADER
 
 
 def normalize_studiopro_trim_plugin(value: str | None) -> str:
     """Normalize Fender Studio Pro pre-insert trim mechanism (``input_fx`` | ``mixtool``)."""
     raw = (value or TRIM_PLUGIN_INPUT_FX).strip().lower()
     return raw if raw in VALID_STUDIOPRO_TRIM_PLUGINS else TRIM_PLUGIN_INPUT_FX
-
-
-def effective_studiopro_insert_track_trim(gain_mode: str | None, insert_track_trim: bool) -> bool:
-    """Return whether Studio Pro audio tracks should receive Pre-Insert Trim for *gain_mode*."""
-    mode = normalize_studiopro_gain_mode(gain_mode)
-    return bool(insert_track_trim) or mode in (GAIN_MODE_TRIM_AND_FADER, GAIN_MODE_TRIM_UNITY)
 
 
 _STUDIOPRO_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
@@ -126,34 +117,20 @@ _STUDIOPRO_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
         ),
     ),
     ParamSpec(
-        key="studiopro_gain_mode",
+        key="studiopro_track_gain_method",
         type=str,
-        default=GAIN_MODE_CLIP_AND_FADER,
-        label="Gain Staging Mode",
+        default=TRACK_GAIN_METHOD_CLIP,
+        label="Track Gain Method",
         description=(
-            "How Peak-Capped RMS gain staging is applied to Fender Studio Pro audio tracks. "
-            "Default uses native Clip Gain (AudioEvent volumeCurve) + Inverse Track Fader "
-            "(zero plugins on audio tracks, exact mix balance preservation)."
+            "How pre-insert track gain is applied to Fender Studio Pro audio tracks when Session "
+            "Gain Staging is Preserve Mix or Unity: native Clip Gain (AudioEvent volumeCurve, zero "
+            "plugins on audio tracks, default) or Pre-Insert Trim (InputFX / Mixtool)."
         ),
-        choices=list(VALID_STUDIOPRO_GAIN_MODES),
+        choices=[TRACK_GAIN_METHOD_CLIP, TRACK_GAIN_METHOD_TRIM],
         choice_labels={
-            GAIN_MODE_CLIP_AND_FADER: "Clip Gain + Inverse Fader",
-            GAIN_MODE_CLIP_UNITY: "Clip Gain Only (Unity Fader)",
-            GAIN_MODE_TRIM_AND_FADER: "Pre-Insert Trim + Inverse Fader",
-            GAIN_MODE_TRIM_UNITY: "Pre-Insert Trim Only (Unity Fader)",
-            GAIN_MODE_FADER_ONLY: "Fader Only",
-            GAIN_MODE_NONE: "None (0 dB)",
+            TRACK_GAIN_METHOD_CLIP: "Clip Gain (Native)",
+            TRACK_GAIN_METHOD_TRIM: "Pre-Insert Trim (InputFX / Mixtool)",
         },
-    ),
-    ParamSpec(
-        key="studiopro_insert_track_trim",
-        type=bool,
-        default=False,
-        label="Apply Pre-Insert Trim on Audio Tracks",
-        description=(
-            "Use Channel Input Trim or Slot 1 Mixtool on newly created audio tracks instead of "
-            "plugin-free Clip Gain. Enabled automatically when selecting a Pre-Insert Trim gain mode."
-        ),
     ),
     ParamSpec(
         key="studiopro_trim_plugin",
@@ -953,11 +930,7 @@ def run_studiopro_signal_flow(
     eff_stage = bool(opts.stage_bus_faders and session.gain_staging_enabled)
     allow_conv = eff_stage and (
         eff_mode == GAIN_MODE_CLIP_AND_FADER
-        or (
-            eff_mode == GAIN_MODE_TRIM_AND_FADER
-            and effective_studiopro_insert_track_trim(eff_mode, opts.insert_track_trim)
-            and opts.apply_trim_gain
-        )
+        or (eff_mode == GAIN_MODE_TRIM_AND_FADER and opts.insert_track_trim and opts.apply_trim_gain)
     )
     attenuate_only = signal_flow_attenuate_only(eff_mode, gain_staging_mode=gs_mode)
     return build_signal_flow(

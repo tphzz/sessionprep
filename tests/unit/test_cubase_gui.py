@@ -106,17 +106,19 @@ def test_cubase_prefs_page_templates_widget_cards_info_row_trim_wiring_and_signa
     assert "Channel Strip Pre-Gain" in info_texts
     assert any("Built-in Pre-Gain" in t and "48.0 dB" in t for t in info_texts)
 
-    # Verify trim wiring disables apply_trim_gain when bus staging & track Pre-Gain are both off
+    # Verify trim wiring disables apply_trim_gain when bus staging is off and method is Clip Gain
     by_key = dict(widgets_dict["daw_processors.cubase"])
     apply_cb = by_key["cubase_apply_trim_gain"]
     bus_cb = by_key["cubase_stage_bus_faders"]
-    ins_cb = by_key["cubase_insert_track_trim"]
-    mode_combo = by_key["cubase_gain_mode"]
-    assert isinstance(apply_cb, QCheckBox) and isinstance(bus_cb, QCheckBox)
-    assert isinstance(ins_cb, QCheckBox) and isinstance(mode_combo, QComboBox)
+    mode_combo = by_key["cubase_track_gain_method"]
+    assert "cubase_insert_track_trim" not in by_key
+    assert isinstance(apply_cb, QCheckBox) and isinstance(bus_cb, QCheckBox) and isinstance(mode_combo, QComboBox)
     assert apply_cb.isEnabled()
     bus_cb.setChecked(False)
-    ins_cb.setChecked(False)
+    assert not apply_cb.isEnabled()
+    mode_combo.setCurrentIndex(mode_combo.findData("trim"))
+    assert apply_cb.isEnabled()
+    mode_combo.setCurrentIndex(mode_combo.findData("clip_gain"))
     assert not apply_cb.isEnabled()
     bus_cb.setChecked(True)
     assert apply_cb.isEnabled()
@@ -240,24 +242,23 @@ def test_cubase_open_settings_trim_autocheck_signal_flow_panel_and_graph(
         qapp.processEvents()
 
     mode_cb = QComboBox()
-    mode_cb.addItem("Clip Gain", "clip_gain_and_fader")
-    mode_cb.addItem("Pre-Gain", "trim_and_fader")
-    ins_cb = QCheckBox()
-    ins_cb.setChecked(False)
+    mode_cb.addItem("Clip Gain (Native)", "clip_gain")
+    mode_cb.addItem("Channel Strip Pre-Gain", "trim")
     app_cb = QCheckBox()
     bus_cb = QCheckBox()
     bus_cb.setChecked(False)
     install_cubase_trim_wiring([
-        ("cubase_gain_mode", mode_cb),
-        ("cubase_insert_track_trim", ins_cb),
+        ("cubase_track_gain_method", mode_cb),
         ("cubase_apply_trim_gain", app_cb),
         ("cubase_stage_bus_faders", bus_cb),
     ])
-    assert not ins_cb.isChecked() and not app_cb.isEnabled()
+    assert not app_cb.isEnabled()
     mode_cb.setCurrentIndex(1)
-    assert ins_cb.isChecked() and not ins_cb.isEnabled() and app_cb.isEnabled()
+    assert app_cb.isEnabled()
     mode_cb.setCurrentIndex(0)
-    assert ins_cb.isEnabled()
+    assert not app_cb.isEnabled()
+    bus_cb.setChecked(True)
+    assert app_cb.isEnabled()
 
     trim_stages = compute_cubase_signal_chain(
         gain_mode="trim_and_fader",

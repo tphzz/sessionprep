@@ -56,18 +56,21 @@ def test_studiopro_prefs_page_templates_widget_trim_wiring_and_signal_chain(qapp
         {"name": "Rock Mix", "template_path": tpl_path, "fader_ceiling_db": 10.0}
     ]
 
-    # Verify trim wiring disables trim controls only when bus staging & track trim are both off
+    # Verify trim wiring disables trim controls when bus staging is off and method is Clip Gain
     by_key = dict(widgets_dict["daw_processors.studiopro"])
     apply_cb = by_key["studiopro_apply_trim_gain"]
     trim_cb = by_key["studiopro_trim_plugin"]
     bus_cb = by_key["studiopro_stage_bus_faders"]
-    ins_cb = by_key["studiopro_insert_track_trim"]
-    mode_combo = by_key["studiopro_gain_mode"]
+    mode_combo = by_key["studiopro_track_gain_method"]
+    assert "studiopro_insert_track_trim" not in by_key
     assert isinstance(apply_cb, QCheckBox) and isinstance(bus_cb, QCheckBox)
-    assert isinstance(ins_cb, QCheckBox) and isinstance(mode_combo, QComboBox) and isinstance(trim_cb, QComboBox)
+    assert isinstance(mode_combo, QComboBox) and isinstance(trim_cb, QComboBox)
     assert apply_cb.isEnabled() and trim_cb.isEnabled()
     bus_cb.setChecked(False)
-    ins_cb.setChecked(False)
+    assert not apply_cb.isEnabled() and not trim_cb.isEnabled()
+    mode_combo.setCurrentIndex(mode_combo.findData("trim"))
+    assert apply_cb.isEnabled() and trim_cb.isEnabled()
+    mode_combo.setCurrentIndex(mode_combo.findData("clip_gain"))
     assert not apply_cb.isEnabled() and not trim_cb.isEnabled()
     bus_cb.setChecked(True)
     assert apply_cb.isEnabled() and trim_cb.isEnabled()
@@ -188,27 +191,26 @@ def test_studiopro_open_settings_trim_autocheck_and_signal_flow_panel(
         qapp.processEvents()
 
     mode_cb = QComboBox()
-    mode_cb.addItem("Clip Gain", "clip_gain_and_fader")
-    mode_cb.addItem("Pre-Insert Trim", "trim_and_fader")
-    ins_cb = QCheckBox()
-    ins_cb.setChecked(False)
+    mode_cb.addItem("Clip Gain (Native)", "clip_gain")
+    mode_cb.addItem("Pre-Insert Trim (InputFX / Mixtool)", "trim")
     trim_cb = QComboBox()
     trim_cb.addItem("InputFX", "input_fx")
     app_cb = QCheckBox()
     bus_cb = QCheckBox()
     bus_cb.setChecked(False)
     install_studiopro_trim_wiring([
-        ("studiopro_gain_mode", mode_cb),
-        ("studiopro_insert_track_trim", ins_cb),
+        ("studiopro_track_gain_method", mode_cb),
         ("studiopro_trim_plugin", trim_cb),
         ("studiopro_apply_trim_gain", app_cb),
         ("studiopro_stage_bus_faders", bus_cb),
     ])
-    assert not ins_cb.isChecked() and not app_cb.isEnabled() and not trim_cb.isEnabled()
+    assert not app_cb.isEnabled() and not trim_cb.isEnabled()
     mode_cb.setCurrentIndex(1)
-    assert ins_cb.isChecked() and not ins_cb.isEnabled() and app_cb.isEnabled() and trim_cb.isEnabled()
+    assert app_cb.isEnabled() and trim_cb.isEnabled()
     mode_cb.setCurrentIndex(0)
-    assert ins_cb.isEnabled()
+    assert not app_cb.isEnabled() and not trim_cb.isEnabled()
+    bus_cb.setChecked(True)
+    assert app_cb.isEnabled() and trim_cb.isEnabled()
 
     # Trim mode keeps leaf trim active in preview even if raw insert_track_trim flag is False
     trim_stages = compute_studiopro_signal_chain(

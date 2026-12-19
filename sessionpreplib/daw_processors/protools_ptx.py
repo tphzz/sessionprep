@@ -29,8 +29,8 @@ from ptxlib.patch_builder import PatchSummary, empty_patch_summary
 from ..signal_flow import (
     GAIN_MODE_CLIP_AND_FADER,
     GAIN_MODE_CLIP_UNITY,
-    GAIN_MODE_FADER_ONLY,
     GAIN_MODE_NONE,
+    TRACK_GAIN_METHOD_CLIP,
     resolve_effective_gain_mode,
     resolve_track_staging,
     signal_flow_attenuate_only,
@@ -57,7 +57,6 @@ _PTX_MAGIC = b"\x030010111100101011"
 VALID_GAIN_MODES = (
     GAIN_MODE_CLIP_AND_FADER,
     GAIN_MODE_CLIP_UNITY,
-    GAIN_MODE_FADER_ONLY,
     GAIN_MODE_NONE,
 )
 
@@ -99,15 +98,6 @@ def ptx_config_params() -> list[ParamSpec]:
             key="protools_auto_route_folders", type=bool, default=True,
             label="Auto-route Tracks to Folder Bus",
             description="Route each inserted audio track's Main Output to its parent Routing Folder's input bus.",
-        ),
-        ParamSpec(
-            key="protools_gain_mode", type=str, default=GAIN_MODE_CLIP_AND_FADER,
-            choices=list(VALID_GAIN_MODES),
-            label="Gain Staging Mode",
-            description=(
-                "How Peak-Capped RMS normalization is applied in Pro Tools: Clip Gain pre-insert + inverse Fader "
-                "balance (default), Clip Gain with unity faders, Fader only, or None."
-            ),
         ),
         ParamSpec(
             key="protools_trim_plugin", type=str, default="auto",
@@ -322,7 +312,11 @@ def resolve_protools_track_staging(
     while clamping *gain_mode* to Pro Tools' supported modes and pulling back Clip Gain when an
     inverse fader would exceed *fader_ceiling_db* (``0..+12 dB``) so rough-mix balance is preserved.
     """
-    mode = gain_mode if gain_mode in VALID_GAIN_MODES else GAIN_MODE_CLIP_AND_FADER
+    mode = resolve_effective_gain_mode(
+        TRACK_GAIN_METHOD_CLIP,
+        gain_staging_mode=session.effective_gain_staging_mode(),
+        default_method=TRACK_GAIN_METHOD_CLIP,
+    )
     limits = protools_host_limits(fader_ceiling_db)
     plan = resolve_track_staging(session, track, mode, limits=limits)
     clip_db, fader_db = plan.clip_gain_db, plan.fader_db
@@ -1119,7 +1113,9 @@ def run_post_close_ptx_enhancement(
     dag_ptx = _apply_group_actions_in_memory(raw_bytes, group_actions) if group_actions else ptx
     sf_cfg = {**session.config, "protools_pan_law_db": pan_law_db}
     gs_mode = session.effective_gain_staging_mode()
-    eff_mode = resolve_effective_gain_mode(gain_mode, gain_staging_mode=gs_mode)
+    eff_mode = resolve_effective_gain_mode(
+        TRACK_GAIN_METHOD_CLIP, gain_staging_mode=gs_mode, default_method=TRACK_GAIN_METHOD_CLIP,
+    )
     eff_stage_buses = bool(stage_bus_faders and session.gain_staging_enabled)
     graph: SignalFlowGraph | None = None
     slot_a_trims_db: dict[str, float] = {}

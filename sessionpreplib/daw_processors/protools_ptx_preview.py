@@ -395,7 +395,9 @@ def preview_protools_signal_flow(
         trim_plugin, aax_availability=aax_availability,
     )
     gs_mode = session.effective_gain_staging_mode()
-    eff_mode = resolve_effective_gain_mode(gain_mode, gain_staging_mode=gs_mode)
+    eff_mode = resolve_effective_gain_mode(
+        "clip_gain", gain_staging_mode=gs_mode,
+    )
     eff_stage_buses = bool(stage_bus_faders and session.gain_staging_enabled)
     excluded: dict[str, str] = {}
     leaf_entries, leaf_gains = _inject_virtual_leaves(

@@ -33,7 +33,7 @@ def test_preferences_pages_render_grouped_section_cards_without_dev_metadata(qap
         assert list(analysis_page._section_cards.keys()) == [
             "Loudness & RMS Windowing",
             "Metering & Display",
-            "DAW Mix Headroom",
+            "Default Gain Staging & Headroom",
         ]
 
         # Compact rows hide inline help text in Preferences (summary lives in hover tooltip & Help Dock)
@@ -151,7 +151,7 @@ def test_live_settings_filter_hides_non_matching_rows_cards_and_tree_items_and_c
         # Filter for "31416" (or "port") -> matches protools_port, auto-expands PTSL card, hides unrelated cards & tree items!
         dlg._preset_filter_edit.setText("protools_port")
         assert not pt_fields["protools_port"]._param_row_container.isHidden()
-        assert pt_fields["protools_gain_mode"]._param_row_container.isHidden()
+        assert pt_fields["protools_trim_plugin"]._param_row_container.isHidden()
         assert not ptsl_card.isHidden()
         assert ptsl_card.is_expanded()
         assert pt_page._section_cards["Gain Staging & Bus Calibration"].isHidden()

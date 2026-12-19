@@ -21,6 +21,8 @@ from ..models import DawCommand, DawCommandResult, DawprojectDawState, ParamSpec
 from ..signal_flow import (
     GAIN_MODE_CLIP_AND_FADER,
     GAIN_MODE_TRIM_AND_FADER,
+    GAIN_MODE_TRIM_UNITY,
+    TRACK_GAIN_METHOD_TRIM,
     LeafAudioInput,
     SignalFlowGraph,
     TrackStagingPlan,
@@ -624,12 +626,16 @@ def _apply_signal_flow_and_trims(
     mmap = dawproject_xml_to_mixer_session(
         root, _read_member, apply_trim_gain=opts.apply_trim_gain, preferred_trim_plugin=pref,
     )
+    gs_mode = session.effective_gain_staging_mode()
+    eff_mode = resolve_effective_gain_mode(
+        opts.gain_mode, gain_staging_mode=gs_mode, default_method=TRACK_GAIN_METHOD_TRIM,
+    )
+    eff_insert_trim = bool(opts.insert_track_trim) and eff_mode in (GAIN_MODE_TRIM_AND_FADER, GAIN_MODE_TRIM_UNITY)
     plan_overrides = (
         _insert_leaf_vst3_trims(
-            root, leaf_xml_records, mmap.donors, patch_state,
-            apply_trim_gain=opts.apply_trim_gain, trim_plugin=pref,
+            root, leaf_xml_records, mmap.donors, patch_state, apply_trim_gain=opts.apply_trim_gain, trim_plugin=pref,
         )
-        if opts.insert_track_trim
+        if eff_insert_trim
         else {}
     )
     leaf_cids, leaf_entries, leaf_gains = _collect_leaf_signal_flow_inputs(leaf_xml_records, plan_overrides, mmap)
@@ -642,18 +648,14 @@ def _apply_signal_flow_and_trims(
         leaf_trim_min_db=cal_donor.trim_info.min_db if cal_donor else None,
         leaf_trim_max_db=cal_donor.trim_info.max_db if cal_donor else None,
     )
-    gs_mode = session.effective_gain_staging_mode()
-    eff_mode = resolve_effective_gain_mode(opts.gain_mode, gain_staging_mode=gs_mode)
     eff_stage_buses = bool(opts.stage_bus_faders and session.gain_staging_enabled)
-    allow_conv = eff_stage_buses and (
-        eff_mode == GAIN_MODE_CLIP_AND_FADER
-        or (
-            opts.apply_trim_gain
-            and opts.insert_track_trim
-            and has_calibrated_vst3_trim_donor(mmap.donors, preferred_plugin_id=pref)
-            and eff_mode == GAIN_MODE_TRIM_AND_FADER
-        )
+    has_trim_conv = (
+        opts.apply_trim_gain
+        and eff_insert_trim
+        and has_calibrated_vst3_trim_donor(mmap.donors, preferred_plugin_id=pref)
+        and eff_mode == GAIN_MODE_TRIM_AND_FADER
     )
+    allow_conv = eff_stage_buses and (eff_mode == GAIN_MODE_CLIP_AND_FADER or has_trim_conv)
     attenuate_only = signal_flow_attenuate_only(eff_mode, gain_staging_mode=gs_mode)
     sf_cb = progress.sub_callback(0.36, 0.64, prefix="Computing Signal Flow: ") if progress is not None else None
     graph = build_signal_flow(
@@ -669,12 +671,9 @@ def _apply_signal_flow_and_trims(
         progress.emit(0.65, "Applying bus trims and faders\u2026")
     failed_bus_cids = (
         _patch_graph_bus_trims(root, graph, mmap, _read_member, patch_state, trim_plugin=pref)
-        if opts.apply_trim_gain
-        else set()
+        if opts.apply_trim_gain else set()
     )
-    _patch_graph_channel_volumes(
-        root, graph, mmap, leaf_cids, next_id, skip_cids=failed_bus_cids, telemetry=telemetry,
-    )
+    _patch_graph_channel_volumes(root, graph, mmap, leaf_cids, next_id, skip_cids=failed_bus_cids, telemetry=telemetry)
     return graph
 
 
@@ -1065,16 +1064,20 @@ class DawProjectDawProcessor(DawProcessor):
                             rates.append(int(tc.samplerate))
                         if tc.channels and tc.channels > 0:
                             channels.append(int(tc.channels))
-        raw_gain_mode = str(cfg.get("dawproject_gain_mode", GAIN_MODE_TRIM_AND_FADER))
+        raw_method = cfg.get("dawproject_track_gain_method")
+        if raw_method is None:
+            raw_method = cfg.get("dawproject_gain_mode")
         eff_gain_mode = resolve_effective_gain_mode(
-            raw_gain_mode,
+            raw_method,
             gain_staging_mode=session.effective_gain_staging_mode() if session is not None else None,
+            default_method=TRACK_GAIN_METHOD_TRIM,
         )
+        eff_insert_trim = eff_gain_mode in (GAIN_MODE_TRIM_AND_FADER, GAIN_MODE_TRIM_UNITY)
         return audit_dawproject_template(
             self._template_path,
             trim_plugin=normalize_dawproject_trim_plugin(cfg.get("dawproject_trim_plugin")),
             gain_mode=eff_gain_mode,
-            insert_track_trim=bool(cfg.get("dawproject_insert_track_trim", True)),
+            insert_track_trim=eff_insert_trim,
             apply_trim_gain=bool(cfg.get("dawproject_apply_trim_gain", True)),
             track_sample_rates=tuple(rates),
             track_channel_counts=tuple(channels),
@@ -1406,13 +1409,17 @@ class DawProjectDawProcessor(DawProcessor):
         cfg = session.config or {}
         dp_state = session.daw_state.get(self.id, {})
         overrides = dp_state.get("bus_fader_overrides")
-        raw_mode = str(cfg.get("dawproject_gain_mode", GAIN_MODE_TRIM_AND_FADER))
+        raw_method = cfg.get("dawproject_track_gain_method")
+        if raw_method is None:
+            raw_method = cfg.get("dawproject_gain_mode")
         eff_mode = resolve_effective_gain_mode(
-            raw_mode, gain_staging_mode=session.effective_gain_staging_mode(),
+            raw_method,
+            gain_staging_mode=session.effective_gain_staging_mode(),
+            default_method=TRACK_GAIN_METHOD_TRIM,
         )
         return {
             "gain_mode": eff_mode,
-            "insert_track_trim": bool(cfg.get("dawproject_insert_track_trim", True)),
+            "insert_track_trim": eff_mode in (GAIN_MODE_TRIM_AND_FADER, GAIN_MODE_TRIM_UNITY),
             "trim_plugin": normalize_dawproject_trim_plugin(cfg.get("dawproject_trim_plugin")),
             "apply_trim_gain": bool(cfg.get("dawproject_apply_trim_gain", True)),
             "stage_bus_faders": bool(cfg.get("dawproject_stage_bus_faders", True)),

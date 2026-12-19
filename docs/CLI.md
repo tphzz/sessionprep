@@ -101,7 +101,7 @@ sessionprep /path/to/tracks -x --anchor "Kick"
 sessionprep /path/to/tracks -x --unity-faders
 ```
 
-Applies full Peak-Capped RMS gain staging and linked group gains while leaving all planned faders at `0.0 dB` unity (alias: `--ignore-balance`).
+Applies full Peak-Capped RMS gain staging and linked group gains while leaving all planned faders at `0.0 dB` unity (alias: `--ignore-balance`). Without `--unity-faders` or `--gain-staging-off`, standalone CLI runs default to `preserve_mix` (inverse faders).
 
 ### Diagnostics & repairs only (bypass gain staging)
 

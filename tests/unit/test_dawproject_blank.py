@@ -193,7 +193,7 @@ def test_dawproject_blank_project_signal_flow_preview_and_phase3_ui_banner(tmp_p
         saved_manifest = list(sess.transfer_manifest)
         sess.transfer_manifest = []
         win._state.session = sess
-        win._state.session_overrides["daw_processors.dawproject.dawproject_gain_mode"] = "trim_and_fader"
+        win._state.session_overrides["daw_processors.dawproject.dawproject_track_gain_method"] = "trim"
         win._state.session_overrides["daw_processors.dawproject.dawproject_trim_plugin"] = "auto"
         win._state.active_daw_processor = proc
         win._state.session_groups = list(sess.config["gui"]["groups"])

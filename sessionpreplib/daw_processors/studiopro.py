@@ -19,6 +19,8 @@ from songlib.lowlevel import atomic_write_bytes, verify_song_archive
 from ..daw_processor import DawProcessor, StageProgress
 from ..models import DawCommand, DawCommandResult, ParamSpec, SessionContext, StudioProDawState, TrackContext
 from ..signal_flow import (
+    GAIN_MODE_TRIM_AND_FADER,
+    GAIN_MODE_TRIM_UNITY,
     MixerSession,
     MixerTrack,
     SignalFlowGraph,
@@ -49,7 +51,6 @@ from .studiopro_signal_flow import (
     StudioProMixerMap,
     StudioProStageOptions,
     collect_studiopro_assignable_folders,
-    effective_studiopro_insert_track_trim,
     normalize_studiopro_gain_mode,
     normalize_studiopro_trim_plugin,
     resolve_studiopro_track_staging,
@@ -417,11 +418,12 @@ class StudioProDawProcessor(DawProcessor):
         cfg = session.config or {}
         s_state = session.daw_state.get(self.id, {})
         overrides = s_state.get("bus_fader_overrides")
-        raw_mode = normalize_studiopro_gain_mode(cfg.get("studiopro_gain_mode"))
+        raw_method = cfg.get("studiopro_track_gain_method")
+        if raw_method is None:
+            raw_method = cfg.get("studiopro_gain_mode")
+        raw_mode = normalize_studiopro_gain_mode(raw_method)
         eff_mode = resolve_effective_gain_mode(raw_mode, gain_staging_mode=session.effective_gain_staging_mode())
-        eff_insert_trim = effective_studiopro_insert_track_trim(
-            eff_mode, bool(cfg.get("studiopro_insert_track_trim", False))
-        )
+        eff_insert_trim = eff_mode in (GAIN_MODE_TRIM_AND_FADER, GAIN_MODE_TRIM_UNITY)
         return StudioProStageOptions(
             gain_mode=eff_mode,
             insert_track_trim=eff_insert_trim,
