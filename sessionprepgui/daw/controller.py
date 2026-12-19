@@ -7,6 +7,7 @@ from copy import deepcopy
 from dataclasses import replace
 import logging
 import os
+from pathlib import Path
 import re
 from typing import Any
 import uuid
@@ -1739,9 +1740,25 @@ class SessionAssemblyController(QObject):
         return config
 
     @staticmethod
-    def _confirm_folder_collision(parent: Any, target_path: str, *, allow_overwrite: bool) -> bool:
-        project_folder = os.path.dirname(target_path)
-        if project_folder and os.path.isfile(project_folder):
+    def _confirm_folder_collision(
+        parent: Any, target_path: str, *, parent_dir: str, allow_overwrite: bool
+    ) -> bool:
+        if not target_path:
+            return True
+        clean_parent = parent_dir.strip()
+        target_obj = Path(target_path)
+        norm_target = str(target_obj)
+        has_parent = bool(target_obj.anchor) or len(target_obj.parts) > 1
+        target_parent = str(target_obj.parent) if has_parent else ""
+        is_bundle_target = bool(
+            clean_parent and target_obj.parent.absolute() == Path(clean_parent).absolute()
+        )
+        project_folder = norm_target if is_bundle_target else target_parent
+        if (
+            project_folder
+            and os.path.isfile(project_folder)
+            and not (is_bundle_target and os.path.islink(project_folder))
+        ):
             QMessageBox.warning(
                 parent,
                 "Project Already Exists",
@@ -1750,13 +1767,13 @@ class SessionAssemblyController(QObject):
             )
             return False
         folder_non_empty = False
-        if project_folder and os.path.isdir(project_folder):
+        if not is_bundle_target and project_folder and os.path.isdir(project_folder):
             try:
                 with os.scandir(project_folder) as entries:
                     folder_non_empty = next(entries, None) is not None
             except OSError:
                 folder_non_empty = True
-        if (target_path and os.path.lexists(target_path)) or folder_non_empty:
+        if (norm_target and os.path.lexists(norm_target)) or folder_non_empty:
             if not allow_overwrite:
                 QMessageBox.warning(
                     parent,
@@ -1798,7 +1815,9 @@ class SessionAssemblyController(QObject):
             return True
 
         if self._processor_output_kind(processor) == "folder":
-            return self._confirm_folder_collision(parent, target_path, allow_overwrite=allow_overwrite)
+            return self._confirm_folder_collision(
+                parent, target_path, parent_dir=parent_dir, allow_overwrite=allow_overwrite
+            )
 
         if target_path and os.path.lexists(target_path):
             if not allow_overwrite:

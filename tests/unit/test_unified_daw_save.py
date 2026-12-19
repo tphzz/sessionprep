@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
+import sys
 from typing import Any
 import zipfile
 
@@ -513,6 +515,140 @@ def test_logic_unified_save_and_batch_destination_symmetry(
         monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *_a: str(chosen))
         assert ctrl.resolve_output_path(lp, snap, batch_mode=False) == str(chosen / "Song One.logicx")
         assert ctrl.resolve_output_path(lp, snap, batch_mode=True) == str(chosen / "Song One.logicx")
+    finally:
+        _cleanup(ctrl)
+
+
+def test_logic_sibling_project_in_non_empty_parent_does_not_trigger_false_overwrite(
+    qapp, tmp_path: Path, monkeypatch
+):
+    lp_dir = tmp_path / "logic_projects"
+    lp_dir.mkdir()
+    existing_bundle = lp_dir / "Song One.logicx"
+    (existing_bundle / "Alternatives").mkdir(parents=True)
+    # No trailing slash produces mixed '/' and '\' separators on Windows (exact reported shape)
+    mixed_dir = lp_dir.as_posix()
+    trailing_dir = lp_dir.as_posix() + "/"
+
+    ctrl, state, _shell = _make_controller(tmp_path, logic_dir=mixed_dir, batch_mode=False)
+    try:
+        lp = next(p for p in state.daw_processors if isinstance(p, LogicDawProcessor))
+        questions: list[str] = []
+        warnings: list[str] = []
+        monkeypatch.setattr(
+            QMessageBox, "question",
+            lambda _p, title, *_a: (questions.append(title) or QMessageBox.StandardButton.No),
+        )
+        monkeypatch.setattr(QMessageBox, "warning", lambda _p, title, _m: warnings.append(title))
+
+        snap_two = SessionContext(tracks=[], config={"_source_dir": state.source_dir}, project_name="Song Two")
+        for cfg_dir in (mixed_dir, trailing_dir):
+            lp.configure({"logic_project_dir": cfg_dir})
+            expected = os.path.join(cfg_dir, "Song Two.logicx")
+            assert ctrl.resolve_output_path(lp, snap_two, batch_mode=False) == expected
+            assert ctrl.resolve_output_path(lp, snap_two, batch_mode=True) == expected
+        assert questions == [] and warnings == []
+
+        # Prompting for a non-empty parent folder (empty logic_project_dir) also skips false overwrite
+        lp.configure({"logic_project_dir": ""})
+        monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *_a: str(lp_dir))
+        assert ctrl.resolve_output_path(lp, snap_two, batch_mode=False) == str(lp_dir / "Song Two.logicx")
+        assert ctrl.resolve_output_path(lp, snap_two, batch_mode=True) == str(lp_dir / "Song Two.logicx")
+        assert questions == [] and warnings == []
+
+        # Regular file colliding with <ProjectName>.logicx refuses cleanly in interactive and batch modes
+        lp.configure({"logic_project_dir": str(lp_dir)})
+        file_collision = lp_dir / "File Collision.logicx"
+        file_collision.write_bytes(b"not a bundle")
+        snap_file = SessionContext(tracks=[], config={}, project_name="File Collision")
+        assert ctrl.resolve_output_path(lp, snap_file, batch_mode=False) is None
+        assert ctrl.resolve_output_path(lp, snap_file, batch_mode=True) is None
+        assert warnings == ["Project Already Exists", "Project Already Exists"]
+        assert questions == []
+
+        # Symlink at <ProjectName>.logicx (even pointing to a file) goes through overwrite/batch guard
+        warnings.clear()
+        real_islink = os.path.islink
+        monkeypatch.setattr(
+            os.path, "islink", lambda p: Path(p) == file_collision or real_islink(p)
+        )
+        assert ctrl.resolve_output_path(lp, snap_file, batch_mode=False) is None
+        assert questions == ["Overwrite Existing Project?"]
+        assert ctrl.resolve_output_path(lp, snap_file, batch_mode=True) is None
+        assert warnings == ["Project Already Exists"]
+        monkeypatch.setattr(QMessageBox, "question", lambda *_a: QMessageBox.StandardButton.Yes)
+        assert ctrl.resolve_output_path(lp, snap_file, batch_mode=False) == str(file_collision)
+    finally:
+        _cleanup(ctrl)
+
+
+def test_folder_collision_handles_unc_share_roots_and_nested_folder_daws(
+    qapp, tmp_path: Path, monkeypatch
+):
+    # 1. Windows UNC share roots (no trailing slash, forward-slash, extended-length) must detect direct bundles
+    questions: list[str] = []
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        QMessageBox, "question",
+        lambda _p, title, *_a: (questions.append(title) or QMessageBox.StandardButton.No),
+    )
+    monkeypatch.setattr(QMessageBox, "warning", lambda _p, title, _m: warnings.append(title))
+
+    def _fail_scandir(_p):
+        raise AssertionError("scandir must not scan shared UNC parent root for a direct bundle target")
+
+    seen_lexists: list[str] = []
+
+    def _record_lexists(p: str) -> bool:
+        seen_lexists.append(p)
+        return False
+
+    monkeypatch.setattr(os.path, "isfile", lambda _p: False)
+    monkeypatch.setattr(os.path, "isdir", lambda _p: True)
+    monkeypatch.setattr(os.path, "lexists", _record_lexists)
+    monkeypatch.setattr(os, "scandir", _fail_scandir)
+    bundle_cases: list[tuple[str, str]] = [
+        ("//server/share", "//server/share/Song Two.logicx"),
+        ("  //server/share  ", "//server/share/Song Two.logicx"),
+        ("/real/link/../projects", "/real/link/../projects/Song Two.logicx"),
+    ]
+    if sys.platform == "win32":
+        bundle_cases.extend([
+            (r"\\server\share", r"\\server\share\Song Two.logicx"),
+            (r"\\?\UNC\server\share", r"\\?\UNC\server\share\Song Two.logicx"),
+        ])
+    for parent_candidate, target_candidate in bundle_cases:
+        assert SessionAssemblyController._confirm_folder_collision(
+            None, target_candidate, parent_dir=parent_candidate, allow_overwrite=True
+        ) is True
+        assert SessionAssemblyController._confirm_folder_collision(
+            None, target_candidate, parent_dir=parent_candidate, allow_overwrite=False
+        ) is True
+    assert questions == [] and warnings == []
+    # Path must preserve '<symlink>/..' rather than lexically collapsing it via os.path.normpath
+    assert any(".." in p and "link" in p for p in seen_lexists)
+
+    # 2. Nested-folder DAW (Cubase) still flags a non-empty <parent>/<ProjectName>/ without a .cpr file
+    monkeypatch.undo()
+    monkeypatch.setattr(
+        QMessageBox, "question",
+        lambda _p, title, *_a: (questions.append(title) or QMessageBox.StandardButton.No),
+    )
+    monkeypatch.setattr(QMessageBox, "warning", lambda _p, title, _m: warnings.append(title))
+    cb_dir = tmp_path / "cubase_projects"
+    (cb_dir / "Song One" / "Audio").mkdir(parents=True)
+    ctrl, state, _shell = _make_controller(tmp_path, cubase_dir=str(cb_dir), batch_mode=False)
+    try:
+        cb = next(p for p in state.daw_processors if isinstance(p, CubaseDawProcessor))
+        snap_one = SessionContext(tracks=[], config={}, project_name="Song One")
+        snap_two = SessionContext(tracks=[], config={}, project_name="Song Two")
+        assert ctrl.resolve_output_path(cb, snap_one, batch_mode=False) is None
+        assert questions == ["Overwrite Existing Project?"]
+        assert ctrl.resolve_output_path(cb, snap_one, batch_mode=True) is None
+        assert warnings == ["Project Already Exists"]
+        # Sibling project name in the same non-empty parent proceeds cleanly
+        assert ctrl.resolve_output_path(cb, snap_two, batch_mode=False) == str(cb_dir / "Song Two" / "Song Two.cpr")
+        assert ctrl.resolve_output_path(cb, snap_two, batch_mode=True) == str(cb_dir / "Song Two" / "Song Two.cpr")
     finally:
         _cleanup(ctrl)
 
