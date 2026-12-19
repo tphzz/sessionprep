@@ -1336,7 +1336,13 @@ def _has_external_submix_refs(
     for el in root.iter():
         if el in excluded:
             continue
+        is_vca_ch = (
+            _local_tag(getattr(el, "tag", "")) == "Channel"
+            and (el.get("role") or "").strip().lower() == "vca"
+        )
         for attr in ("destination", "reference", "track", "parameter"):
+            if attr == "destination" and is_vca_ch:
+                continue
             if el.get(attr) in all_removed_ids:
                 return True
     return False

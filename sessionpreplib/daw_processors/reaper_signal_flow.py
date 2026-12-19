@@ -49,6 +49,7 @@ from ..strip_silence import (
     resolve_track_strip_decision,
 )
 from .reaper_rpp import (
+    REAPER_MAX_TRACK_GROUPS,
     ReaperPanLaw,
     RppChunk,
     RppTrackNode,
@@ -56,6 +57,7 @@ from .reaper_rpp import (
     parse_auxrecv_audio_line,
     project_pan_law,
     project_samplerate,
+    read_track_vca_masks,
     reaper_amp_to_db,
     track_mainsend,
     track_name,
@@ -390,57 +392,48 @@ def _track_is_muted(track: RppChunk) -> bool:
     return line.tokens[1] != "0"
 
 
-def _parse_group_flag_masks(tokens: list[str]) -> tuple[int, int]:
-    """Extract VCA ``(lead_mask, follow_mask)`` from REAPER 7 fields (21/22) or legacy (1/2)."""
-    l_pos, f_pos = (21, 22) if len(tokens) >= 23 else (1, 2)
-    lead = 0
-    follow = 0
-    if l_pos < len(tokens):
-        try:
-            lead = max(0, int(tokens[l_pos]))
-        except ValueError:
-            lead = 0
-    if f_pos < len(tokens):
-        try:
-            follow = max(0, int(tokens[f_pos]))
-        except ValueError:
-            follow = 0
-    return lead, follow
-
-
 def _parse_vca_info(tracks: list[RppChunk]) -> tuple[dict[int, str], dict[int, float]]:
-    """Parse VCA lead/follow labels and cumulative VCA fader dB offsets from ``GROUP_FLAGS``."""
-    lead_by_bit: dict[int, list[tuple[str, float, bool]]] = {}
+    """Parse 64-group cascading VCA lead labels and cumulative dB offsets from ``GROUP_FLAGS*``."""
+    lead_by_bit: dict[int, list[tuple[int, str, float, bool]]] = {}
     follow_bits_by_idx: dict[int, int] = {}
     for idx, trk in enumerate(tracks):
-        line = trk.find_line("GROUP_FLAGS")
-        if line is None or len(line.tokens) < 3:
-            continue
-        vol_lead, vol_follow = _parse_group_flag_masks(line.tokens)
+        vol_lead, vol_follow = read_track_vca_masks(trk)
         if vol_lead > 0:
             fader_db, _pan = track_volpan(trk)
             muted = _track_is_muted(trk)
             lname = track_name(trk)
-            for bit in range(32):
+            for bit in range(REAPER_MAX_TRACK_GROUPS):
                 if vol_lead & (1 << bit):
-                    lead_by_bit.setdefault(bit, []).append((lname or f"VCA-{bit + 1}", fader_db, muted))
+                    lead_by_bit.setdefault(bit, []).append((idx, lname or f"VCA-{bit + 1}", fader_db, muted))
         if vol_follow > 0:
             follow_bits_by_idx[idx] = vol_follow
+
     notes: dict[int, str] = {}
     offsets: dict[int, float] = {}
-    for idx, mask in follow_bits_by_idx.items():
+    for idx, initial_mask in follow_bits_by_idx.items():
         matched_names: list[str] = []
         total_offset = 0.0
         any_muted = False
-        for bit in range(32):
-            if (mask & (1 << bit)) and bit in lead_by_bit:
-                for lname, fdb, muted in lead_by_bit[bit]:
+        visited: set[int] = {idx}
+        queue: list[int] = [initial_mask]
+        while queue:
+            mask = queue.pop(0)
+            for bit in range(REAPER_MAX_TRACK_GROUPS):
+                if not (mask & (1 << bit)):
+                    continue
+                for lead_idx, lname, fdb, muted in lead_by_bit.get(bit, ()):
+                    if lead_idx in visited:
+                        continue
+                    visited.add(lead_idx)
                     if lname not in matched_names:
                         matched_names.append(lname)
                     if muted or fdb <= -149.0:
                         any_muted = True
                     elif math.isfinite(fdb):
                         total_offset += fdb
+                    upstream = follow_bits_by_idx.get(lead_idx, 0)
+                    if upstream:
+                        queue.append(upstream)
         if matched_names:
             notes[idx] = ", ".join(matched_names)
             offsets[idx] = -150.0 if any_muted else round(total_offset, 2)
@@ -671,7 +664,8 @@ def rpp_to_mixer_session(
         ttype = "RoutingFolder" if is_folder else ("Aux" if (idx in receiving_indices and not has_items) else "Audio")
         sends = list(sends_by_src.get(idx, []))
         out_bus, extra_send_db = _resolve_mainsend_output(nd, p_idx, bus_id_by_idx, sends, live_bus_ids)
-        vca_off = round(vca_offset_by_idx.get(idx, 0.0) + extra_send_db, 2)
+        raw_vca_off = vca_offset_by_idx.get(idx, 0.0)
+        vca_off = -150.0 if raw_vca_off <= -149.0 else round(raw_vca_off + extra_send_db, 2)
         meta = _ReaperTrackMeta(
             idx=idx,
             name=nm,

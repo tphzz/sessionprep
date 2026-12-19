@@ -540,3 +540,119 @@ def test_reaper_track_zero_db_override_disables_project_compensated_boost(tmp_pa
     )
     # Hard-left at 0.0 dB track override -> -12.04 dBFS (not -9.04 dBFS from project +3 dB boost)
     assert graph.nodes["Bus"].pre_insert_peak_db == pytest.approx(-12.04, abs=0.08)
+
+
+def test_reaper_signal_flow_parses_trimmed_22_token_high_groups_cascade_mute_and_cycles() -> None:
+    """Verify 22-token trimmed GROUP_FLAGS, GROUP_FLAGS_HIGH (32..63), 3-tier cascade, mute clamp, and cycle safety."""
+    db_m1 = 10.0 ** (-1.0 / 20.0)
+    db_m2 = 10.0 ** (-2.0 / 20.0)
+    db_m3 = 10.0 ** (-3.0 / 20.0)
+    db_p3 = 10.0 ** (3.0 / 20.0)
+    rpp_text = f"""<REAPER_PROJECT 0.1 "7.15" 0
+  SAMPLERATE 48000 0 0
+  PANLAW 1.0
+  <TRACK {{V-MASTER}}
+    NAME "Master Control"
+    VOLPAN {db_m1} 0 -1 -1 1
+    ISBUS 0 0
+    GROUP_FLAGS 0 0 0 0 128 0 128 0 0 0 0 0 0 0 0 0 0 0 0 0 128
+    TRACKID {{V-MASTER}}
+    MAINSEND 1 0
+  >
+  <TRACK {{V-DRM}}
+    NAME "Drums Master"
+    VOLPAN {db_m2} 0 -1 -1 1
+    ISBUS 0 0
+    GROUP_FLAGS 0 0 0 0 8 128 8 128 0 0 0 0 0 0 0 0 0 0 0 0 8 128
+    TRACKID {{V-DRM}}
+    MAINSEND 1 0
+  >
+  <TRACK {{V-KIK}}
+    NAME "Kick Level"
+    VOLPAN {db_m3} 0 -1 -1 1
+    ISBUS 0 0
+    GROUP_FLAGS 0 0 0 0 0 8 0 8 0 0 0 0 0 0 0 0 0 0 0 0 0 8
+    GROUP_FLAGS_HIGH 0 0 0 0 8 0 8 0 0 0 0 0 0 0 0 0 0 0 0 0 8 0
+    TRACKID {{V-KIK}}
+    MAINSEND 1 0
+  >
+  <TRACK {{T-KIK}}
+    NAME "Kick_In"
+    VOLPAN 1 0 -1 -1 1
+    ISBUS 0 0
+    GROUP_FLAGS_HIGH 0 0 0 0 0 8 0 8 0 0 0 0 0 0 0 0 0 0 0 0 0 8
+    TRACKID {{T-KIK}}
+    MAINSEND 1 0
+  >
+  <TRACK {{V-MUTE}}
+    NAME "Muted Ancestor"
+    VOLPAN 1 0 -1 -1 1
+    MUTESOLO 1 0 0
+    ISBUS 0 0
+    GROUP_FLAGS 0 0 0 0 1 0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 1
+    TRACKID {{V-MUTE}}
+    MAINSEND 1 0
+  >
+  <TRACK {{V-CHILD}}
+    NAME "Child VCA"
+    VOLPAN 1 0 -1 -1 1
+    ISBUS 0 0
+    GROUP_FLAGS 0 0 0 0 2 1 2 1 0 0 0 0 0 0 0 0 0 0 0 0 2 1
+    TRACKID {{V-CHILD}}
+    MAINSEND 1 0
+  >
+  <TRACK {{T-MUTED}}
+    NAME "Muted_Leaf"
+    VOLPAN 1 0 -1 -1 1
+    ISBUS 0 0
+    GROUP_FLAGS 0 0 0 0 0 2 0 2 0 0 0 0 0 0 0 0 0 0 0 0 0 2
+    TRACKID {{T-MUTED}}
+    MAINSEND 0 0
+  >
+  <TRACK {{B-HOT}}
+    NAME "HotBus"
+    VOLPAN 1 0 -1 -1 1
+    ISBUS 0 0
+    AUXRECV 6 0 {db_p3} 0 0 0 0 0 0 -1:U 0 -1 ''
+    TRACKID {{B-HOT}}
+    MAINSEND 1 0
+  >
+  <TRACK {{V-CYC-A}}
+    NAME "Cycle A"
+    VOLPAN {db_m1} 0 -1 -1 1
+    ISBUS 0 0
+    GROUP_FLAGS 0 0 0 0 16 32 0 0 0 0 0 0 0 0 0 0 0 0 0 0 16 32
+    TRACKID {{V-CYC-A}}
+    MAINSEND 1 0
+  >
+  <TRACK {{V-CYC-B}}
+    NAME "Cycle B"
+    VOLPAN {db_m2} 0 -1 -1 1
+    ISBUS 0 0
+    GROUP_FLAGS 0 0 0 0 32 16 0 0 0 0 0 0 0 0 0 0 0 0 0 0 32 16
+    TRACKID {{V-CYC-B}}
+    MAINSEND 1 0
+  >
+  <TRACK {{T-CYC}}
+    NAME "Cycle_Leaf"
+    VOLPAN 1 0 -1 -1 1
+    ISBUS 0 0
+    GROUP_FLAGS 0 0 0 0 0 16 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 16
+    TRACKID {{T-CYC}}
+    MAINSEND 1 0
+  >
+>
+"""
+    mmap = rpp_to_mixer_session(parse_rpp(rpp_text))
+    by_name = {t.name: t for t in mmap.mixer.tracks}
+
+    # 3-tier cascade (group 35 in GROUP_FLAGS_HIGH -> group 3 -> trimmed 22-token group 7) = -6.0 dB
+    assert by_name["Kick_In"].vca_offset_db == pytest.approx(-6.0, abs=0.05)
+    assert mmap.vca_notes_by_name["Kick_In"] == "Kick Level, Drums Master, Master Control"
+
+    # Muted ancestor VCA stays clamped at -150.0 dB even with a +3.0 dB main send to HotBus
+    assert by_name["Muted_Leaf"].vca_offset_db == pytest.approx(-150.0, abs=0.05)
+    assert "Muted Ancestor" in mmap.vca_notes_by_name["Muted_Leaf"]
+
+    # Mutual VCA cycle terminates safely and sums each cycle member once (-1.0 + -2.0 = -3.0 dB)
+    assert by_name["Cycle_Leaf"].vca_offset_db == pytest.approx(-3.0, abs=0.05)

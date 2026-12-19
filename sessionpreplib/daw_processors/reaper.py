@@ -33,21 +33,38 @@ from ..strip_silence import (
 from .dawproject_signal_flow import strip_known_audio_ext as _strip_known_audio_ext
 from .reaper_audit import ReaperTemplateAudit, audit_reaper_template
 from .reaper_rpp import (
+    REAPER_GF_MUTE_FOLLOW,
+    REAPER_GF_MUTE_LEAD,
+    REAPER_GF_SOLO_FOLLOW,
+    REAPER_GF_SOLO_LEAD,
+    REAPER_GF_VCA_FOLLOW,
+    REAPER_GF_VCA_LEAD,
+    REAPER_MAX_TRACK_GROUPS,
     RppChunk,
     RppLine,
     RppTrackNode,
+    collect_raw_auxrecv_uid_sets,
     collect_reaper_assignable_folders,
     db_to_reaper_amp,
     extract_folder_tree,
     flatten_folder_tree,
+    follow_fields_for_lead_fields,
     format_rpp_tokens,
     hex_color_to_peakcol,
+    is_pure_vca_control_track,
     new_reaper_guid,
     parse_rpp,
+    read_project_group_names,
+    read_track_all_group_bits,
+    read_track_lead_fields_for_group,
+    read_track_vca_masks,
     remap_auxrecv_indices,
+    remove_project_group_name,
     replace_project_tracks,
     serialize_rpp,
+    set_project_group_name,
     set_track_fader_db,
+    set_track_group_field_bits,
     track_name,
 )
 from .reaper_signal_flow import (
@@ -338,14 +355,29 @@ def _collect_subtree_uids(node: RppTrackNode, out: set[str]) -> None:
         _collect_subtree_uids(child, out)
 
 
-def _subtree_has_active_content(node: RppTrackNode, protected_uids: set[str]) -> bool:
+def _subtree_has_active_content(
+    node: RppTrackNode,
+    protected_uids: set[str],
+    *,
+    subtree_uids: set[str] | None = None,
+    vca_followers_by_lead: dict[str, set[str]] | None = None,
+) -> bool:
     if node.uid in protected_uids:
         return True
     if node.chunk.find_chunk("ITEM") is not None:
         return True
     if not node.was_folder and not node.children and bool(node.chunk.find_lines("AUXRECV")):
         return True
-    return any(_subtree_has_active_content(child, protected_uids) for child in node.children)
+    if vca_followers_by_lead and subtree_uids is not None:
+        if vca_followers_by_lead.get(node.uid, set()) - subtree_uids:
+            return True
+    return any(
+        _subtree_has_active_content(
+            child, protected_uids,
+            subtree_uids=subtree_uids, vca_followers_by_lead=vca_followers_by_lead,
+        )
+        for child in node.children
+    )
 
 
 def _prune_empty_rpp_folders(
@@ -353,6 +385,7 @@ def _prune_empty_rpp_folders(
     protected_uids: set[str],
     *,
     empty_entry_uids: set[str] | None = None,
+    vca_followers_by_lead: dict[str, set[str]] | None = None,
 ) -> tuple[list[RppTrackNode], list[str], set[str]]:
     """Prune template folders (including empty entry-point bus folders) with no active content."""
     removed_names: list[str] = []
@@ -363,10 +396,16 @@ def _prune_empty_rpp_folders(
         kept: list[RppTrackNode] = []
         for nd in nodes:
             is_prunable_folder = nd.was_folder or (nd.uid in entry_uids)
-            if is_prunable_folder and not _subtree_has_active_content(nd, protected_uids):
-                removed_names.append(track_name(nd.chunk) or nd.uid)
-                _collect_subtree_uids(nd, removed_uids)
-                continue
+            if is_prunable_folder:
+                sub_uids: set[str] = set()
+                _collect_subtree_uids(nd, sub_uids)
+                if not _subtree_has_active_content(
+                    nd, protected_uids,
+                    subtree_uids=sub_uids, vca_followers_by_lead=vca_followers_by_lead,
+                ):
+                    removed_names.append(track_name(nd.chunk) or nd.uid)
+                    removed_uids.update(sub_uids)
+                    continue
             if nd.children:
                 nd.children = _walk(nd.children)
             kept.append(nd)
@@ -398,11 +437,11 @@ def _prune_orphaned_rpp_buses(
     roots: list[RppTrackNode],
     old_uid_by_index: dict[int, str],
     removed_uids: set[str],
-) -> tuple[list[RppTrackNode], list[str]]:
+) -> tuple[list[RppTrackNode], list[str], set[str]]:
     """Iteratively prune template receive-only buses whose upstream feeders were all pruned."""
     removed_names: list[str] = []
     if not removed_uids:
-        return roots, removed_names
+        return roots, removed_names, set(removed_uids)
     pruned = set(removed_uids)
     changed = True
     while changed:
@@ -426,7 +465,501 @@ def _prune_orphaned_rpp_buses(
             return kept
 
         roots = _walk(roots)
-    return roots, removed_names
+    return roots, removed_names, pruned
+
+
+@dataclass(frozen=True)
+class _FolderVcaBinding:
+    """Structural pairing between an assignable REAPER folder and its template VCA track."""
+
+    vca_uid: str
+    existing_group: int | None = None
+    controls_folder_directly: bool = False
+
+
+@dataclass
+class _ReaperAssemblyResult:
+    """Internal bundle returned by ``ReaperDawProcessor._assemble_project_ast``."""
+
+    root: RppChunk
+    records: list[_ReaperLeafRecord]
+    staged_media: list[tuple[str, str]]
+    graph: SignalFlowGraph | None
+    removed_folders: list[str]
+    removed_buses: list[str]
+    removed_vcas: list[str]
+    final_faders: dict[str, float]
+
+
+def _collect_all_nodes_preorder(nodes: list[RppTrackNode], out: list[RppTrackNode]) -> None:
+    for nd in nodes:
+        out.append(nd)
+        if nd.children:
+            _collect_all_nodes_preorder(nd.children, out)
+
+
+def _first_group_bit(mask: int) -> int | None:
+    if mask <= 0:
+        return None
+    return (mask & -mask).bit_length() - 1
+
+
+@dataclass(frozen=True)
+class _TemplateVcaIndex:
+    """Precomputed structural VCA index over a parsed REAPER template tree."""
+
+    pure_vca_uids: set[str]
+    lead_by_uid: dict[str, int]
+    follow_by_uid: dict[str, int]
+    vca_leads_by_group: dict[int, list[str]]
+    followers_by_group: dict[int, set[str]]
+
+
+@dataclass(frozen=True)
+class _TemplatePruneContext:
+    """Immutable template structure passed into VCA linking and orphan pruning."""
+
+    old_uid_by_idx: dict[int, str]
+    empty_entry_uids: set[str]
+    incoming_uids: set[str]
+    outgoing_uids: set[str]
+    vca_bindings: dict[str, _FolderVcaBinding]
+
+
+def _build_template_vca_index(
+    all_nodes: list[RppTrackNode],
+    incoming_uids: set[str],
+    outgoing_uids: set[str],
+) -> _TemplateVcaIndex:
+    pure_vca_uids = {
+        nd.uid for nd in all_nodes
+        if is_pure_vca_control_track(nd, incoming_uids=incoming_uids, outgoing_uids=outgoing_uids)
+    }
+    lead_by_uid: dict[str, int] = {}
+    follow_by_uid: dict[str, int] = {}
+    vca_leads_by_group: dict[int, list[str]] = {}
+    followers_by_group: dict[int, set[str]] = {}
+    for nd in all_nodes:
+        l_mask, f_mask = read_track_vca_masks(nd.chunk)
+        lead_by_uid[nd.uid] = l_mask
+        follow_by_uid[nd.uid] = f_mask
+        for g in range(REAPER_MAX_TRACK_GROUPS):
+            bit = 1 << g
+            if nd.uid in pure_vca_uids and (l_mask & bit):
+                vca_leads_by_group.setdefault(g, []).append(nd.uid)
+            if f_mask & bit:
+                followers_by_group.setdefault(g, set()).add(nd.uid)
+    return _TemplateVcaIndex(
+        pure_vca_uids=pure_vca_uids,
+        lead_by_uid=lead_by_uid,
+        follow_by_uid=follow_by_uid,
+        vca_leads_by_group=vca_leads_by_group,
+        followers_by_group=followers_by_group,
+    )
+
+
+def _bind_direct_folder_vcas(
+    assignable: list[RppTrackNode],
+    vca_idx: _TemplateVcaIndex,
+    bindings: dict[str, _FolderVcaBinding],
+) -> set[str]:
+    """Bind folders directly following a VCA lead (shared allowed so double-gain guard never drops)."""
+    direct_vcas: set[str] = set()
+    for folder in assignable:
+        folder_follow = vca_idx.follow_by_uid.get(folder.uid, 0)
+        for g in range(REAPER_MAX_TRACK_GROUPS):
+            if not (folder_follow & (1 << g)):
+                continue
+            leads = vca_idx.vca_leads_by_group.get(g, ())
+            if leads:
+                vuid = leads[0]
+                bindings[folder.uid] = _FolderVcaBinding(vca_uid=vuid, existing_group=g, controls_folder_directly=True)
+                direct_vcas.add(vuid)
+                break
+    return direct_vcas
+
+
+def _bind_adjacent_entry_vcas(
+    tree: list[RppTrackNode],
+    empty_entry_uids: set[str],
+    vca_idx: _TemplateVcaIndex,
+    bindings: dict[str, _FolderVcaBinding],
+    blocked: set[str],
+) -> set[str]:
+    """Pair empty ISBUS 0 0 entry folders with their immediately-following unbound/empty sibling VCA."""
+    adjacent_vcas: set[str] = set()
+
+    def _walk(nodes: list[RppTrackNode]) -> None:
+        for i, nd in enumerate(nodes):
+            if nd.uid in empty_entry_uids and nd.uid not in bindings and i + 1 < len(nodes):
+                nxt = nodes[i + 1]
+                if nxt.uid in vca_idx.pure_vca_uids and nxt.uid not in blocked:
+                    l_mask = vca_idx.lead_by_uid.get(nxt.uid, 0)
+                    f_mask = vca_idx.follow_by_uid.get(nxt.uid, 0)
+                    if l_mask == 0 and f_mask != 0:
+                        bindings[nd.uid] = _FolderVcaBinding(vca_uid=nxt.uid, existing_group=None)
+                        blocked.add(nxt.uid)
+                        adjacent_vcas.add(nxt.uid)
+                    elif l_mask != 0 and (l_mask & (l_mask - 1)) == 0:
+                        g = _first_group_bit(l_mask)
+                        if g is not None and not (vca_idx.followers_by_group.get(g, set()) - {nxt.uid}):
+                            bindings[nd.uid] = _FolderVcaBinding(vca_uid=nxt.uid, existing_group=g)
+                            blocked.add(nxt.uid)
+                            adjacent_vcas.add(nxt.uid)
+            if nd.children:
+                _walk(nd.children)
+
+    _walk(tree)
+    return adjacent_vcas
+
+
+def _bind_child_and_nested_vcas(
+    assignable: list[RppTrackNode],
+    empty_entry_uids: set[str],
+    vca_idx: _TemplateVcaIndex,
+    bindings: dict[str, _FolderVcaBinding],
+    blocked: set[str],
+    adjacent_vcas: set[str],
+) -> None:
+    vca_lead_uids = {uid for uid in vca_idx.pure_vca_uids if vca_idx.lead_by_uid.get(uid, 0) != 0}
+    definite_vca_uids = vca_lead_uids | adjacent_vcas
+    container_uids = {
+        f.uid for f in assignable
+        if any(c.was_folder or bool(c.children) or c.uid in empty_entry_uids for c in f.children)
+    }
+    # Priority 1 (child-level): existing dedicated folder-scoped VCA link on a child track.
+    for folder in assignable:
+        if folder.uid in bindings or not folder.children or folder.uid in container_uids:
+            continue
+        folder_scope = {folder.uid} | {c.uid for c in folder.children}
+        hit: _FolderVcaBinding | None = None
+        for child in folder.children:
+            if child.uid in definite_vca_uids:
+                continue
+            c_follow = vca_idx.follow_by_uid.get(child.uid, 0)
+            for g in range(REAPER_MAX_TRACK_GROUPS):
+                if not (c_follow & (1 << g)):
+                    continue
+                g_followers = vca_idx.followers_by_group.get(g, set())
+                if (g_followers & definite_vca_uids) or not (g_followers <= folder_scope):
+                    continue
+                for vuid in vca_idx.vca_leads_by_group.get(g, ()):
+                    if vuid not in blocked:
+                        hit = _FolderVcaBinding(vca_uid=vuid, existing_group=g, controls_folder_directly=False)
+                        break
+                if hit is not None:
+                    break
+            if hit is not None:
+                break
+        if hit is not None:
+            bindings[folder.uid] = hit
+            blocked.add(hit.vca_uid)
+
+    # Priority 2: sole unclaimed pure VCA control track nested directly inside an ISBUS folder.
+    for folder in assignable:
+        if folder.uid in bindings or not folder.children:
+            continue
+        child_uids = {c.uid for c in folder.children}
+        cands = [
+            c for c in folder.children
+            if c.uid in vca_idx.pure_vca_uids and c.uid not in blocked and not any(
+                (vca_idx.followers_by_group.get(g, set()) - child_uids - {folder.uid})
+                for g in range(REAPER_MAX_TRACK_GROUPS)
+                if vca_idx.lead_by_uid.get(c.uid, 0) & (1 << g)
+            )
+        ]
+        if len(cands) == 1:
+            vca = cands[0]
+            l_mask = vca_idx.lead_by_uid.get(vca.uid, 0)
+            existing_g = _first_group_bit(l_mask) if l_mask and (l_mask & (l_mask - 1)) == 0 else None
+            bindings[folder.uid] = _FolderVcaBinding(vca_uid=vca.uid, existing_group=existing_g)
+            blocked.add(vca.uid)
+
+
+def _discover_template_folder_vcas(
+    tree: list[RppTrackNode],
+    empty_entry_uids: set[str],
+    incoming_uids: set[str],
+    outgoing_uids: set[str],
+) -> dict[str, _FolderVcaBinding]:
+    """Pair assignable REAPER folders with template leaf VCA tracks structurally (zero name matching)."""
+    all_nodes: list[RppTrackNode] = []
+    _collect_all_nodes_preorder(tree, all_nodes)
+    vca_idx = _build_template_vca_index(all_nodes, incoming_uids, outgoing_uids)
+    if not vca_idx.pure_vca_uids:
+        return {}
+    assignable = [nd for nd in all_nodes if nd.was_folder or bool(nd.children) or nd.uid in empty_entry_uids]
+    bindings: dict[str, _FolderVcaBinding] = {}
+    blocked = _bind_direct_folder_vcas(assignable, vca_idx, bindings)
+    adjacent_vcas = _bind_adjacent_entry_vcas(tree, empty_entry_uids, vca_idx, bindings, blocked)
+    _bind_child_and_nested_vcas(assignable, empty_entry_uids, vca_idx, bindings, blocked, adjacent_vcas)
+    return bindings
+
+
+def _allocate_reaper_group_slot(used_slots: set[int]) -> int | None:
+    for g in range(REAPER_MAX_TRACK_GROUPS):
+        if g not in used_slots:
+            used_slots.add(g)
+            return g
+    return None
+
+
+def _collect_used_group_slots(root: RppChunk, all_nodes: list[RppTrackNode]) -> set[int]:
+    used_slots: set[int] = set(read_project_group_names(root))
+    all_bits = 0
+    for nd in all_nodes:
+        all_bits |= read_track_all_group_bits(nd.chunk)
+    for g in range(REAPER_MAX_TRACK_GROUPS):
+        if all_bits & (1 << g):
+            used_slots.add(g)
+    return used_slots
+
+
+def _apply_single_folder_vca_link(
+    root: RppChunk,
+    vca_node: RppTrackNode,
+    binding: _FolderVcaBinding,
+    members: list[tuple[RppChunk, _ReaperLeafRecord]],
+    used_slots: set[int],
+    results: list[DawCommandResult],
+) -> None:
+    vca_name = track_name(vca_node.chunk) or vca_node.uid
+    folder_name = members[0][1].folder_name
+    if binding.controls_folder_directly:
+        results.append(DawCommandResult(
+            DawCommand("link_vca", vca_name, {
+                "folder": folder_name, "group": binding.existing_group, "mode": "existing_folder_link",
+            }),
+            True,
+        ))
+        return
+    lead_defaults = (REAPER_GF_MUTE_LEAD, REAPER_GF_SOLO_LEAD, REAPER_GF_VCA_LEAD)
+    follow_defaults = (REAPER_GF_MUTE_FOLLOW, REAPER_GF_SOLO_FOLLOW, REAPER_GF_VCA_FOLLOW)
+    group_idx = binding.existing_group
+    if group_idx is not None:
+        existing_leads = read_track_lead_fields_for_group(vca_node.chunk, group_idx)
+        if existing_leads == (1,):
+            lead_fields: tuple[int, ...] = (REAPER_GF_VCA_LEAD,)
+            follow_fields: tuple[int, ...] = (REAPER_GF_VCA_FOLLOW,)
+        else:
+            lead_fields = existing_leads or lead_defaults
+            follow_fields = follow_fields_for_lead_fields(lead_fields) or (REAPER_GF_VCA_FOLLOW,)
+    else:
+        group_idx = _allocate_reaper_group_slot(used_slots)
+        if group_idx is None:
+            results.append(DawCommandResult(
+                DawCommand("link_vca", vca_name, {"folder": folder_name}),
+                False,
+                f"All {REAPER_MAX_TRACK_GROUPS} REAPER track group slots are occupied; could not link VCA '{vca_name}'.",
+            ))
+            return
+        set_project_group_name(root, group_idx, vca_name)
+        lead_fields, follow_fields = lead_defaults, follow_defaults
+    set_track_group_field_bits(vca_node.chunk, group_idx, lead_fields)
+    for leaf_chunk, _rec in members:
+        set_track_group_field_bits(leaf_chunk, group_idx, follow_fields)
+    results.append(DawCommandResult(
+        DawCommand("link_vca", vca_name, {
+            "folder": folder_name, "group": group_idx, "members": [rec.track_name for _c, rec in members],
+        }),
+        True,
+    ))
+
+
+def _link_active_folder_vcas(
+    root: RppChunk,
+    tree: list[RppTrackNode],
+    bindings: dict[str, _FolderVcaBinding],
+    leaf_by_uid: dict[str, tuple[RppChunk, _ReaperLeafRecord]],
+    results: list[DawCommandResult],
+) -> set[str]:
+    """Link paired template leaf VCAs onto newly placed leaf audio tracks inside active folders."""
+    if not bindings or not leaf_by_uid:
+        return set()
+    all_nodes: list[RppTrackNode] = []
+    _collect_all_nodes_preorder(tree, all_nodes)
+    node_by_uid = {nd.uid: nd for nd in all_nodes}
+    leaves_by_folder: dict[str, list[tuple[RppChunk, _ReaperLeafRecord]]] = {}
+    for chunk, rec in leaf_by_uid.values():
+        leaves_by_folder.setdefault(rec.folder_id, []).append((chunk, rec))
+    used_slots = _collect_used_group_slots(root, all_nodes)
+    linked_vca_uids: set[str] = set()
+    for folder_uid, members in leaves_by_folder.items():
+        binding = bindings.get(folder_uid)
+        vca_node = node_by_uid.get(binding.vca_uid) if binding is not None else None
+        if binding is None or vca_node is None:
+            continue
+        linked_vca_uids.add(vca_node.uid)
+        _apply_single_folder_vca_link(root, vca_node, binding, members, used_slots, results)
+    return linked_vca_uids
+
+
+def _collect_vca_followers_by_lead(
+    tree: list[RppTrackNode],
+    incoming_uids: set[str],
+    outgoing_uids: set[str],
+) -> tuple[dict[str, set[str]], dict[str, int]]:
+    all_nodes: list[RppTrackNode] = []
+    _collect_all_nodes_preorder(tree, all_nodes)
+    followers_by_group: dict[int, set[str]] = {}
+    lead_mask_by_uid: dict[str, int] = {}
+    for nd in all_nodes:
+        l_mask, f_mask = read_track_vca_masks(nd.chunk)
+        for g in range(REAPER_MAX_TRACK_GROUPS):
+            if f_mask & (1 << g):
+                followers_by_group.setdefault(g, set()).add(nd.uid)
+        if l_mask != 0 and is_pure_vca_control_track(nd, incoming_uids=incoming_uids, outgoing_uids=outgoing_uids):
+            lead_mask_by_uid[nd.uid] = l_mask
+    followers_by_lead: dict[str, set[str]] = {}
+    for uid, l_mask in lead_mask_by_uid.items():
+        members: set[str] = set()
+        for g in range(REAPER_MAX_TRACK_GROUPS):
+            if l_mask & (1 << g):
+                members.update(followers_by_group.get(g, set()))
+        members.discard(uid)
+        if members:
+            followers_by_lead[uid] = members
+    return followers_by_lead, lead_mask_by_uid
+
+
+def _cleanup_orphaned_group_names(root: RppChunk, tree: list[RppTrackNode], candidate_groups: set[int]) -> None:
+    if not candidate_groups:
+        return
+    surviving: list[RppTrackNode] = []
+    _collect_all_nodes_preorder(tree, surviving)
+    used_bits = 0
+    for nd in surviving:
+        used_bits |= read_track_all_group_bits(nd.chunk)
+    for g in candidate_groups:
+        if not (used_bits & (1 << g)):
+            remove_project_group_name(root, g)
+
+
+def _remove_nodes_by_uid(nodes: list[RppTrackNode], remove_uids: set[str]) -> list[RppTrackNode]:
+    kept: list[RppTrackNode] = []
+    for nd in nodes:
+        if nd.uid in remove_uids:
+            continue
+        if nd.children:
+            nd.children = _remove_nodes_by_uid(nd.children, remove_uids)
+        kept.append(nd)
+    return kept
+
+
+def _map_parent_uids(nodes: list[RppTrackNode], parent_uid: str | None, out: dict[str, str | None]) -> None:
+    for nd in nodes:
+        out[nd.uid] = parent_uid
+        if nd.children:
+            _map_parent_uids(nd.children, nd.uid, out)
+
+
+def _prune_orphaned_rpp_vcas(
+    tree: list[RppTrackNode],
+    *,
+    incoming_uids: set[str],
+    outgoing_uids: set[str],
+    linked_vca_uids: set[str],
+    active_folder_uids: set[str],
+    paired_vca_uids: set[str],
+) -> tuple[list[RppTrackNode], list[str], set[str]]:
+    """Iteratively prune dead leaf VCAs and cascading super-VCAs structurally (zero name matching)."""
+    removed_names: list[str] = []
+    removed_uids: set[str] = set()
+    changed = True
+    while changed:
+        changed = False
+        all_nodes: list[RppTrackNode] = []
+        _collect_all_nodes_preorder(tree, all_nodes)
+        parent_by_uid: dict[str, str | None] = {}
+        _map_parent_uids(tree, None, parent_by_uid)
+        followers_by_group: dict[int, set[str]] = {}
+        masks_by_uid: dict[str, tuple[int, int]] = {}
+        active_leaf_vca_mask = 0
+        for nd in all_nodes:
+            l_mask, f_mask = read_track_vca_masks(nd.chunk)
+            masks_by_uid[nd.uid] = (l_mask, f_mask)
+            if nd.uid in linked_vca_uids:
+                active_leaf_vca_mask |= l_mask
+            for g in range(REAPER_MAX_TRACK_GROUPS):
+                if f_mask & (1 << g):
+                    followers_by_group.setdefault(g, set()).add(nd.uid)
+
+        drop_uids: set[str] = set()
+        for nd in all_nodes:
+            if nd.uid in linked_vca_uids:
+                continue
+            if not is_pure_vca_control_track(nd, incoming_uids=incoming_uids, outgoing_uids=outgoing_uids):
+                continue
+            l_mask, f_mask = masks_by_uid[nd.uid]
+            in_active_folder = parent_by_uid.get(nd.uid) in active_folder_uids
+            dead_unbound_leaf = (
+                (l_mask == 0)
+                and (f_mask != 0)
+                and not (f_mask & active_leaf_vca_mask)
+                and (not in_active_folder or nd.uid in paired_vca_uids)
+            )
+            dead_super_vca = l_mask != 0 and all(
+                not (followers_by_group.get(g, set()) - {nd.uid})
+                for g in range(REAPER_MAX_TRACK_GROUPS)
+                if l_mask & (1 << g)
+            )
+            if dead_unbound_leaf or dead_super_vca:
+                drop_uids.add(nd.uid)
+                removed_names.append(track_name(nd.chunk) or nd.uid)
+        if drop_uids:
+            tree = _remove_nodes_by_uid(tree, drop_uids)
+            removed_uids.update(drop_uids)
+            changed = True
+    return tree, removed_names, removed_uids
+
+
+def _prune_template_orphans(
+    root: RppChunk,
+    tree: list[RppTrackNode],
+    ctx: _TemplatePruneContext,
+    protected_uids: set[str],
+    linked_vca_uids: set[str],
+) -> tuple[list[RppTrackNode], list[str], list[str], list[str]]:
+    _, initial_lead_masks = _collect_vca_followers_by_lead(tree, ctx.incoming_uids, ctx.outgoing_uids)
+    paired_vca_uids = {b.vca_uid for b in ctx.vca_bindings.values()}
+    removed_folders, removed_buses, removed_vcas = list[str](), list[str](), list[str]()
+    all_pruned_uids: set[str] = set()
+    changed = True
+    while changed:
+        changed = False
+        vca_followers, _ = _collect_vca_followers_by_lead(tree, ctx.incoming_uids, ctx.outgoing_uids)
+        tree, rf, rf_uids = _prune_empty_rpp_folders(
+            tree, protected_uids | linked_vca_uids,
+            empty_entry_uids=ctx.empty_entry_uids, vca_followers_by_lead=vca_followers,
+        )
+        if rf or rf_uids:
+            removed_folders.extend(rf)
+            all_pruned_uids |= rf_uids
+            changed = True
+        tree, rb, rb_uids = _prune_orphaned_rpp_buses(tree, ctx.old_uid_by_idx, all_pruned_uids)
+        if rb:
+            removed_buses.extend(rb)
+            all_pruned_uids |= rb_uids
+            changed = True
+        tree, rv, rv_uids = _prune_orphaned_rpp_vcas(
+            tree,
+            incoming_uids=ctx.incoming_uids, outgoing_uids=ctx.outgoing_uids,
+            linked_vca_uids=linked_vca_uids, active_folder_uids=protected_uids,
+            paired_vca_uids=paired_vca_uids,
+        )
+        if rv or rv_uids:
+            removed_vcas.extend(rv)
+            all_pruned_uids |= rv_uids
+            changed = True
+    pruned_lead_groups = {
+        g
+        for uid, l_mask in initial_lead_masks.items()
+        if uid in all_pruned_uids
+        for g in range(REAPER_MAX_TRACK_GROUPS)
+        if l_mask & (1 << g)
+    }
+    _cleanup_orphaned_group_names(root, tree, pruned_lead_groups)
+    return tree, removed_folders, removed_buses, removed_vcas
 
 
 def _find_folder_node(nodes: list[RppTrackNode], target_uid: str) -> RppTrackNode | None:
@@ -894,6 +1427,23 @@ class ReaperDawProcessor(DawProcessor):
                     tree.append(child_node)
         return leaf_chunks, protected_uids
 
+    def _load_assembly_base(
+        self, session: SessionContext, opts: ReaperStageOptions
+    ) -> tuple[RppChunk, list[RppTrackNode], dict[str, Any], _TemplatePruneContext | None]:
+        if self._is_blank_project:
+            rates = [int(t.samplerate) for t in session.output_tracks if t.samplerate and t.samplerate > 0]
+            return _build_blank_rpp_root(rates[0] if rates else 48000, opts.pan_law_db), [], {}, None
+        root = parse_rpp(Path(self._template_path).read_text(encoding="utf-8", errors="replace"))
+        tracks = root.find_chunks("TRACK")
+        tree = extract_folder_tree(tracks)
+        _tpl_folders, empty_entry_uids = collect_reaper_assignable_folders(tracks, tree)
+        orig_flat = flatten_folder_tree(tree)
+        old_uid_by_idx = {idx: nd.uid for idx, nd in enumerate(orig_flat)}
+        in_uids, out_uids = collect_raw_auxrecv_uid_sets(orig_flat, old_uid_by_idx)
+        bindings = _discover_template_folder_vcas(tree, empty_entry_uids, in_uids, out_uids)
+        ctx = _TemplatePruneContext(old_uid_by_idx, empty_entry_uids, in_uids, out_uids, bindings)
+        return root, tree, collect_reaper_vst3_donors(root), ctx
+
     def _assemble_project_ast(
         self,
         session: SessionContext,
@@ -904,24 +1454,10 @@ class ReaperDawProcessor(DawProcessor):
         progress_cb: Callable[[int, int, str], None] | None = None,
         cancel_cb: Callable[[], bool] | None = None,
         stage_progress: StageProgress | None = None,
-    ) -> tuple[RppChunk, list[_ReaperLeafRecord], list[tuple[str, str]], SignalFlowGraph | None, list[str], list[str], dict[str, float]]:
+    ) -> _ReaperAssemblyResult:
         if stage_progress is not None:
             stage_progress.emit(0.03, "Preparing blank REAPER project\u2026" if self._is_blank_project else "Loading REAPER template\u2026")
-        if self._is_blank_project:
-            rates = [int(t.samplerate) for t in session.output_tracks if t.samplerate and t.samplerate > 0]
-            root = _build_blank_rpp_root(rates[0] if rates else 48000, opts.pan_law_db)
-            tree: list[RppTrackNode] = []
-            old_uid_by_idx: dict[int, str] = {}
-            donors: dict[str, Any] = {}
-            empty_entry_uids: set[str] = set()
-        else:
-            root = parse_rpp(Path(self._template_path).read_text(encoding="utf-8", errors="replace"))
-            tracks = root.find_chunks("TRACK")
-            tree = extract_folder_tree(tracks)
-            _tpl_folders, empty_entry_uids = collect_reaper_assignable_folders(tracks, tree)
-            old_uid_by_idx = {idx: nd.uid for idx, nd in enumerate(flatten_folder_tree(tree))}
-            donors = collect_reaper_vst3_donors(root)
-
+        root, tree, donors, prune_ctx = self._load_assembly_base(session, opts)
         used_names_lc = {"master"} | {
             track_name(t).strip().lower() for t in root.find_chunks("TRACK") if track_name(t).strip()
         }
@@ -931,22 +1467,22 @@ class ReaperDawProcessor(DawProcessor):
             session, opts, donors, results, compute_strips=compute_strips, used_names_lc=used_names_lc,
         )
         if not records:
-            return root, records, staged_media, None, [], [], {}
+            return _ReaperAssemblyResult(root, records, staged_media, None, [], [], [], {})
 
         if stage_progress is not None:
             stage_progress.emit(0.24, f"Building {len(records)} REAPER tracks and routing\u2026")
         leaf_by_uid, protected_uids = self._insert_leaf_nodes(session, tree, records, opts, donors)
-        removed_folders: list[str] = []
-        removed_buses: list[str] = []
-        if not self._is_blank_project and opts.remove_empty_folders:
-            tree, removed_folders, removed_uids = _prune_empty_rpp_folders(
-                tree, protected_uids, empty_entry_uids=empty_entry_uids,
-            )
-            tree, removed_buses = _prune_orphaned_rpp_buses(tree, old_uid_by_idx, removed_uids)
+        removed_folders, removed_buses, removed_vcas = list[str](), list[str](), list[str]()
+        if prune_ctx is not None:
+            linked_vca_uids = _link_active_folder_vcas(root, tree, prune_ctx.vca_bindings, leaf_by_uid, results)
+            if opts.remove_empty_folders:
+                tree, removed_folders, removed_buses, removed_vcas = _prune_template_orphans(
+                    root, tree, prune_ctx, protected_uids, linked_vca_uids,
+                )
 
         flat_nodes = flatten_folder_tree(tree)
-        if old_uid_by_idx:
-            remap_auxrecv_indices(old_uid_by_idx, flat_nodes)
+        if prune_ctx is not None and prune_ctx.old_uid_by_idx:
+            remap_auxrecv_indices(prune_ctx.old_uid_by_idx, flat_nodes)
         replace_project_tracks(root, [nd.chunk for nd in flat_nodes])
         root.set_line("RECORD_PATH", ["Media", ""])
 
@@ -957,7 +1493,9 @@ class ReaperDawProcessor(DawProcessor):
         )
         if stage_progress is not None:
             stage_progress.emit(0.68, "Applied bus trims and faders\u2026")
-        return root, records, staged_media, graph, removed_folders, removed_buses, final_faders
+        return _ReaperAssemblyResult(
+            root, records, staged_media, graph, removed_folders, removed_buses, removed_vcas, final_faders,
+        )
 
     def _apply_signal_flow(
         self,
@@ -1037,11 +1575,11 @@ class ReaperDawProcessor(DawProcessor):
             return None
         opts = self._stage_options_from_session(session)
         scratch_results: list[DawCommandResult] = []
-        _root, _recs, _media, graph, _rf, _rb, _ff = self._assemble_project_ast(
+        asm = self._assemble_project_ast(
             session, opts, scratch_results, compute_strips=False,
             progress_cb=progress_cb, cancel_cb=cancel_cb,
         )
-        return graph
+        return asm.graph
 
     def transfer(
         self,
@@ -1067,23 +1605,21 @@ class ReaperDawProcessor(DawProcessor):
             replace_existing = not session.config.get("_batch_transfer", False)
             if not replace_existing and path.exists():
                 raise FileExistsError(f"Output file already exists: {path}")
-            root, records, staged_media, graph, removed_folders, removed_buses, final_faders = self._assemble_project_ast(
+            asm = self._assemble_project_ast(
                 session, opts, results, compute_strips=True, stage_progress=progress,
             )
-            if not records:
+            if not asm.records:
                 session.daw_command_log.extend(results)
                 return results
-            rpp_text = serialize_rpp(root)
+            rpp_text = serialize_rpp(asm.root)
             path.parent.mkdir(parents=True, exist_ok=True)
-            _stage_media_files(path.parent, staged_media, progress=progress)
+            _stage_media_files(path.parent, asm.staged_media, progress=progress)
             progress.emit(0.96, f"Saving {path.name}\u2026")
             with atomic_writer(path, binary=False, replace_existing=replace_existing) as stream:
                 stream.write(rpp_text)
-            if graph is not None:
-                session.daw_state.setdefault(self.id, {})["signal_flow"] = graph.to_dict()
-            self._append_transfer_results(
-                results, records, final_faders, removed_folders, removed_buses, output_path,
-            )
+            if asm.graph is not None:
+                session.daw_state.setdefault(self.id, {})["signal_flow"] = asm.graph.to_dict()
+            self._append_transfer_results(results, asm, output_path)
             progress.emit(1.0, f"Saved {path.name}")
         except Exception as exc:
             for r in results:
@@ -1097,14 +1633,11 @@ class ReaperDawProcessor(DawProcessor):
     @staticmethod
     def _append_transfer_results(
         results: list[DawCommandResult],
-        records: list[_ReaperLeafRecord],
-        final_faders: dict[str, float],
-        removed_folders: list[str],
-        removed_buses: list[str],
+        asm: _ReaperAssemblyResult,
         output_path: str,
     ) -> None:
-        for rec in records:
-            fader_out = final_faders.get(rec.entry_id, rec.plan.fader_db)
+        for rec in asm.records:
+            fader_out = asm.final_faders.get(rec.entry_id, rec.plan.fader_db)
             results.append(DawCommandResult(
                 DawCommand("add_track", rec.entry_id, {"folder": rec.folder_name, "fader_db": fader_out}),
                 True,
@@ -1123,10 +1656,12 @@ class ReaperDawProcessor(DawProcessor):
                     }),
                     True,
                 ))
-        for fn in removed_folders:
+        for fn in asm.removed_folders:
             results.append(DawCommandResult(DawCommand("remove_empty_folder", fn, {}), True))
-        for bn in removed_buses:
+        for bn in asm.removed_buses:
             results.append(DawCommandResult(DawCommand("remove_unused_bus", bn, {}), True))
+        for vn in asm.removed_vcas:
+            results.append(DawCommandResult(DawCommand("remove_unused_vca", vn, {}), True))
         results.append(DawCommandResult(DawCommand("save_project", output_path, {}), True))
 
     def sync(self, session: SessionContext) -> list[DawCommandResult]:

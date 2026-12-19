@@ -627,10 +627,13 @@ def _collect_unused_vcas(
     surviving content folders are always protected.
     """
     vca_members: dict[str, set[str]] = {}
+    controlled_by_vca: set[str] = set()
     for grp in ptx.groups:
         if grp.name == "<ALL>" or not grp.vca_track_name:
             continue
-        vca_members.setdefault(grp.vca_track_name.lower(), set()).update(m.lower() for m in grp.member_names)
+        m_lows = {m.lower() for m in grp.member_names}
+        vca_members.setdefault(grp.vca_track_name.lower(), set()).update(m_lows)
+        controlled_by_vca.update(m_lows)
 
     protected: set[str] = set()
     for trk in ptx.tracks:
@@ -665,7 +668,8 @@ def _collect_unused_vcas(
             sole_in_cand_folder = parent_low in cand_folder_lows and len(vcas_by_parent.get(parent_low, ())) == 1
             matched_cand_folder = any(_vca_matches_folder(low, cf) for cf in cand_folder_lows)
             cascaded_super_vca = bool(members)
-            if sole_in_cand_folder or matched_cand_folder or cascaded_super_vca:
+            dead_cascade_leaf = (not members) and (low in controlled_by_vca)
+            if sole_in_cand_folder or matched_cand_folder or cascaded_super_vca or dead_cascade_leaf:
                 removed_vcas.append(trk)
                 removed_vca_lower.add(low)
                 removed_lower.add(low)

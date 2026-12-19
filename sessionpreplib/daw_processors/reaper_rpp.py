@@ -11,6 +11,26 @@ MIN_REAPER_DB: float = -150.0
 MAX_REAPER_DB: float = 200.0
 REAPER_ZERO_AMP_FLOOR: float = 10.0 ** (MIN_REAPER_DB / 20.0)
 
+REAPER_MAX_TRACK_GROUPS: int = 64
+REAPER_GF_MUTE_LEAD: int = 5
+REAPER_GF_MUTE_FOLLOW: int = 6
+REAPER_GF_SOLO_LEAD: int = 7
+REAPER_GF_SOLO_FOLLOW: int = 8
+REAPER_GF_VCA_LEAD: int = 21
+REAPER_GF_VCA_FOLLOW: int = 22
+_REAPER_GF_FIELD_COUNT: int = 22
+_REAPER_GF_LEAD_TO_FOLLOW: dict[int, int] = {
+    1: 2,
+    3: 4,
+    5: 6,
+    7: 8,
+    9: 10,
+    11: 12,
+    13: 14,
+    18: 19,
+    21: 22,
+}
+
 
 @dataclass
 class RppLine:
@@ -516,18 +536,227 @@ def parse_auxrecv_audio_line(line: RppLine, track_count: int) -> tuple[int, int,
     return (src_idx, mode, vol, muted)
 
 
-def _is_vca_lead_track(track: RppChunk) -> bool:
-    line = track.find_line("GROUP_FLAGS")
+def _parse_group_flag_int(tokens: list[str], pos: int) -> int:
+    if pos < 0 or pos >= len(tokens):
+        return 0
+    try:
+        val = int(tokens[pos])
+    except ValueError:
+        return 0
+    return (val & 0xFFFFFFFF) if (-0x80000000 <= val <= 0xFFFFFFFF and val != 0) else 0
+
+
+def _is_legacy_short_vca_line(tokens: list[str]) -> bool:
+    return len(tokens) == 9 and all(t == "0" for t in tokens[3:])
+
+
+def _read_group_line_vca_masks(
+    line: RppLine | None,
+    *,
+    allow_legacy_short: bool = False,
+) -> tuple[int, int]:
     if line is None:
-        return False
+        return 0, 0
     toks = line.tokens
-    lead_pos = 21 if len(toks) >= 22 else 1
-    if lead_pos < len(toks):
-        try:
-            return int(toks[lead_pos]) != 0
-        except ValueError:
-            return False
+    if len(toks) >= 22:
+        return _parse_group_flag_int(toks, REAPER_GF_VCA_LEAD), _parse_group_flag_int(toks, REAPER_GF_VCA_FOLLOW)
+    if allow_legacy_short and _is_legacy_short_vca_line(toks):
+        return _parse_group_flag_int(toks, 1), _parse_group_flag_int(toks, 2)
+    return 0, 0
+
+
+def read_track_vca_masks(track: RppChunk) -> tuple[int, int]:
+    """Return 64-bit ``(vca_lead_mask, vca_follow_mask)`` across ``GROUP_FLAGS`` & ``GROUP_FLAGS_HIGH``."""
+    lead_lo, follow_lo = _read_group_line_vca_masks(track.find_line("GROUP_FLAGS"), allow_legacy_short=True)
+    lead_hi, follow_hi = _read_group_line_vca_masks(track.find_line("GROUP_FLAGS_HIGH"), allow_legacy_short=False)
+    return lead_lo | (lead_hi << 32), follow_lo | (follow_hi << 32)
+
+
+def read_track_all_group_bits(track: RppChunk) -> int:
+    """Return 64-bit bitmask of all group slots referenced by any field in ``GROUP_FLAGS*``."""
+    mask = 0
+    for keyword, shift in (("GROUP_FLAGS", 0), ("GROUP_FLAGS_HIGH", 32)):
+        line = track.find_line(keyword)
+        if line is None:
+            continue
+        toks = line.tokens
+        for pos in range(1, len(toks)):
+            mask |= _parse_group_flag_int(toks, pos) << shift
+    return mask
+
+
+def read_track_lead_fields_for_group(track: RppChunk, group_idx: int) -> tuple[int, ...]:
+    """Return 1-based lead field indices set for *group_idx* (``0..63``) on *track*."""
+    if not (0 <= group_idx < REAPER_MAX_TRACK_GROUPS):
+        return ()
+    keyword = "GROUP_FLAGS" if group_idx < 32 else "GROUP_FLAGS_HIGH"
+    bit = 1 << (group_idx % 32)
+    line = track.find_line(keyword)
+    if line is None:
+        return ()
+    toks = line.tokens
+    if len(toks) < 22:
+        if group_idx < 32 and _is_legacy_short_vca_line(toks) and (_parse_group_flag_int(toks, 1) & bit):
+            return (1,)
+        return ()
+    return tuple(
+        lead_pos for lead_pos in _REAPER_GF_LEAD_TO_FOLLOW if (_parse_group_flag_int(toks, lead_pos) & bit)
+    )
+
+
+def follow_fields_for_lead_fields(lead_fields: tuple[int, ...]) -> tuple[int, ...]:
+    """Map 1-based lead field positions to their matching follow field positions."""
+    return tuple(_REAPER_GF_LEAD_TO_FOLLOW[pos] for pos in lead_fields if pos in _REAPER_GF_LEAD_TO_FOLLOW)
+
+
+def _set_track_header_line(track: RppChunk, keyword: str, tokens: list[str]) -> RppLine:
+    formatted = format_rpp_tokens([keyword, *tokens])
+    existing = track.find_line(keyword)
+    if existing is not None:
+        existing.raw = formatted
+        return existing
+    line = RppLine(formatted)
+    for idx, child in enumerate(track.children):
+        if isinstance(child, RppChunk):
+            track.children.insert(idx, line)
+            return line
+    track.children.append(line)
+    return line
+
+
+def set_track_group_field_bits(
+    track: RppChunk,
+    group_idx: int,
+    field_indices: tuple[int, ...],
+) -> None:
+    """Set bit *group_idx* (``0..63``) on 1-based *field_indices* in ``GROUP_FLAGS`` / ``GROUP_FLAGS_HIGH``."""
+    if not (0 <= group_idx < REAPER_MAX_TRACK_GROUPS):
+        raise ValueError(f"REAPER group index out of range 0..63: {group_idx}")
+    if not field_indices:
+        return
+    keyword = "GROUP_FLAGS" if group_idx < 32 else "GROUP_FLAGS_HIGH"
+    bit = 1 << (group_idx % 32)
+    existing = track.find_line(keyword)
+    toks = existing.tokens if existing is not None else []
+    needed = max(_REAPER_GF_FIELD_COUNT, max(field_indices), max(0, len(toks) - 1))
+    fields = [_parse_group_flag_int(toks, pos) for pos in range(1, needed + 1)]
+    for fidx in field_indices:
+        if fidx >= 1:
+            fields[fidx - 1] |= bit
+    while len(fields) > 1 and fields[-1] == 0:
+        fields.pop()
+    _set_track_header_line(track, keyword, [str(v) for v in fields])
+
+
+def read_project_group_names(root: RppChunk) -> dict[int, str]:
+    """Return ``{group_idx: name}`` from ``GROUP_NAME`` lines in ``<REAPER_PROJECT>``."""
+    out: dict[int, str] = {}
+    for ln in root.find_lines("GROUP_NAME"):
+        toks = ln.tokens
+        if len(toks) >= 2:
+            try:
+                gidx = int(toks[1])
+            except ValueError:
+                continue
+            if 0 <= gidx < REAPER_MAX_TRACK_GROUPS:
+                out[gidx] = toks[2] if len(toks) >= 3 else ""
+    return out
+
+
+def set_project_group_name(root: RppChunk, group_idx: int, name: str) -> None:
+    """Update or insert ``GROUP_NAME <group_idx> <name>`` in ``<REAPER_PROJECT>``."""
+    if not (0 <= group_idx < REAPER_MAX_TRACK_GROUPS):
+        raise ValueError(f"REAPER group index out of range 0..63: {group_idx}")
+    formatted = format_rpp_tokens(["GROUP_NAME", str(group_idx), name])
+    last_group_pos: int | None = None
+    fallback_pos: int | None = None
+    for idx, child in enumerate(root.children):
+        if isinstance(child, RppLine):
+            toks = child.tokens
+            if toks and toks[0] == "GROUP_NAME":
+                if len(toks) >= 2 and toks[1] == str(group_idx):
+                    child.raw = formatted
+                    return
+                last_group_pos = idx
+            elif toks and toks[0] in ("PLAYRATE", "TEMPO"):
+                fallback_pos = idx
+        elif isinstance(child, RppChunk) and child.tag == "TRACK" and fallback_pos is None:
+            fallback_pos = idx - 1
+    insert_at = (last_group_pos + 1) if last_group_pos is not None else ((fallback_pos + 1) if fallback_pos is not None else 0)
+    root.children.insert(max(0, insert_at), RppLine(formatted))
+
+
+def remove_project_group_name(root: RppChunk, group_idx: int) -> bool:
+    """Remove ``GROUP_NAME <group_idx>`` lines from ``<REAPER_PROJECT>``; return True if removed."""
+    removed = False
+    kept: list[RppLine | RppChunk] = []
+    target = str(group_idx)
+    for child in root.children:
+        if isinstance(child, RppLine):
+            toks = child.tokens
+            if len(toks) >= 2 and toks[0] == "GROUP_NAME" and toks[1] == target:
+                removed = True
+                continue
+        kept.append(child)
+    if removed:
+        root.children = kept
+    return removed
+
+
+def collect_raw_auxrecv_uid_sets(
+    flat_nodes: list[RppTrackNode],
+    uid_by_index: dict[int, str] | None = None,
+) -> tuple[set[str], set[str]]:
+    """Return ``(incoming_uids, outgoing_uids)`` across ALL ``AUXRECV`` lines (audio, sidechain, MIDI)."""
+    idx_map = uid_by_index if uid_by_index is not None else {i: nd.uid for i, nd in enumerate(flat_nodes)}
+    incoming: set[str] = set()
+    outgoing: set[str] = set()
+    for nd in flat_nodes:
+        for ln in nd.chunk.find_lines("AUXRECV"):
+            toks = ln.tokens
+            if len(toks) < 2:
+                continue
+            try:
+                src_idx = int(toks[1])
+            except ValueError:
+                continue
+            src_uid = idx_map.get(src_idx)
+            if src_uid is not None:
+                incoming.add(nd.uid)
+                outgoing.add(src_uid)
+    return incoming, outgoing
+
+
+def _track_has_fx_plugins(track: RppChunk) -> bool:
+    for tag in ("FXCHAIN", "FXCHAIN_REC"):
+        fx = track.find_chunk(tag)
+        if fx is not None and any(isinstance(child, RppChunk) for child in fx.children):
+            return True
     return False
+
+
+def is_pure_vca_control_track(
+    node: RppTrackNode,
+    *,
+    incoming_uids: set[str],
+    outgoing_uids: set[str],
+) -> bool:
+    """Return True if *node* is structurally a pure VCA control track (zero name matching)."""
+    if node.was_folder or node.children:
+        return False
+    if node.chunk.find_chunk("ITEM") is not None or _track_has_fx_plugins(node.chunk):
+        return False
+    if node.chunk.find_line("HWOUT") is not None:
+        return False
+    if node.uid in incoming_uids or node.uid in outgoing_uids:
+        return False
+    lead_mask, follow_mask = read_track_vca_masks(node.chunk)
+    return (lead_mask != 0) or (follow_mask != 0)
+
+
+def _is_vca_lead_track(track: RppChunk) -> bool:
+    lead_mask, _follow_mask = read_track_vca_masks(track)
+    return lead_mask != 0
 
 
 def _index_tree_preorder(nodes: list[RppTrackNode], counter: list[int], out: dict[str, int]) -> None:

@@ -784,3 +784,38 @@ def test_run_post_close_ptx_enhancement_applies_converged_leaf_fader_shift(tmp_p
     assert meta["volumes"][audio_trk.name]["target_db"] == pytest.approx(-3.5, abs=0.1)
     re_ptx = PtxSession.from_file(ptx_path)
     assert re_ptx.track_by_name(audio_trk.name).volume_db == pytest.approx(-3.5, abs=0.1)
+
+
+def test_protools_prunes_dead_cascade_leaf_vcas_structurally_regardless_of_name():
+    from ptxlib import PtxGroup, PtxTrack
+
+    def _trk(idx, name, ttype, parent=""):
+        return PtxTrack(
+            index=idx, name=name, uuid_hex=f"{idx:032x}", uuid_braced=f"{{{idx:032x}}}",
+            track_type=ttype, format="Stereo", is_folder=(ttype in ("RoutingFolder", "BasicFolder")),
+            parent_folder_name=parent,
+        )
+
+    tracks = [
+        _trk(0, "KIK", "RoutingFolder"),
+        _trk(1, "Kick_In", "Audio", parent="KIK"),
+        _trk(2, "VCAs", "BasicFolder"),
+        _trk(3, "Kick Control", "Vca", parent="VCAs"),
+        _trk(4, "Snare Control", "Vca", parent="VCAs"),   # Unlinked dead cascade leaf (no -VCA suffix)
+        _trk(5, "Snare Master", "Vca", parent="VCAs"),    # Super-VCA whose sole follower dies
+        _trk(6, "All Master", "Vca", parent="VCAs"),      # Super-VCA still governing Kick Control
+        _trk(7, "User Spare", "Vca"),                     # Standalone unlinked VCA outside cascade
+    ]
+    groups = [
+        PtxGroup(0, "G_KIK", "User", "Mix/Edit", 1, "a", vca_track_name="Kick Control", member_names=["Kick_In"]),
+        PtxGroup(1, "G_SNR_M", "User", "Mix/Edit", 2, "b", vca_track_name="Snare Master", member_names=["Snare Control"]),
+        PtxGroup(2, "G_ALL", "User", "Mix/Edit", 3, "c", vca_track_name="All Master", member_names=["Kick Control", "Snare Master"]),
+    ]
+    ptx = SimpleNamespace(tracks=tracks, groups=groups, signal_paths=[])
+
+    plan = protools_ptx.plan_empty_folders_and_vcas(ptx, remove_unused_aux_tracks=False)
+    pruned_vcas = {v.name for v in plan.unused_vcas}
+    assert pruned_vcas == {"Snare Control", "Snare Master"}
+    assert "Kick Control" not in pruned_vcas
+    assert "All Master" not in pruned_vcas
+    assert "User Spare" not in pruned_vcas
