@@ -228,6 +228,7 @@ class _VirtualLeafOptions:
     auto_group_folders: bool
     link_template_vcas: bool
     group_type: str
+    fader_ceiling_db: float = 12.0
 
 
 def _inject_virtual_leaves(
@@ -257,7 +258,9 @@ def _inject_virtual_leaves(
         if opts.auto_route and not target_bus:
             continue
         try:
-            staging = resolve_protools_track_staging(session, track, gain_mode=opts.gain_mode)
+            staging = resolve_protools_track_staging(
+                session, track, gain_mode=opts.gain_mode, fader_ceiling_db=opts.fader_ceiling_db,
+            )
         except (ValueError, OSError) as exc:
             excluded[track.filename] = str(exc)
             continue
@@ -343,8 +346,29 @@ def prune_preview_empty_branches(ptx: PtxSession, *, remove_unused_aux_tracks: b
 _prune_preview_empty_branches = prune_preview_empty_branches
 
 
+def _load_preview_ptx(
+    ptxt_path: str | Path | None,
+    session: SessionContext,
+    folders: list[dict[str, Any]],
+    *,
+    is_blank_project: bool,
+    pan_law_db: float,
+) -> PtxSession:
+    if is_blank_project:
+        from .protools_blank import build_blank_protools_ptx_bytes
+
+        return PtxSession.from_bytes(
+            build_blank_protools_ptx_bytes(session, folders, pan_law_db=pan_law_db),
+        )
+    if ptxt_path is None:
+        raise ValueError("Pro Tools template path is required when is_blank_project is False.")
+    ptx = PtxSession.from_file(ptxt_path)
+    log_ptx_audit_caveats(ptx.audit(), str(ptxt_path))
+    return ptx
+
+
 def preview_protools_signal_flow(
-    ptxt_path: str | Path,
+    ptxt_path: str | Path | None,
     session: SessionContext,
     assignments: Mapping[str, str],
     folders: list[dict[str, Any]],
@@ -357,27 +381,31 @@ def preview_protools_signal_flow(
     group_type: str = "Mix/Edit",
     stage_bus_faders: bool = True,
     pan_law_db: float = -3.0,
+    fader_ceiling_db: float = 12.0,
+    is_blank_project: bool = False,
     remove_unused_aux_tracks: bool = True,
     bus_fader_overrides: Mapping[str, float] | None = None,
     aax_availability: AaxTrimAvailability | None = None,
     progress_cb: Callable[[int, int, str], None] | None = None,
     cancel_cb: Callable[[], bool] | None = None,
 ) -> SignalFlowGraph:
-    """Compute an offline annotated Pro Tools signal-flow preview directly from a ``.ptxt`` template."""
-    ptx = PtxSession.from_file(ptxt_path)
-    log_ptx_audit_caveats(ptx.audit(), str(ptxt_path))
+    """Compute an offline annotated Pro Tools signal-flow preview from a ``.ptxt`` or blank session."""
+    ptx = _load_preview_ptx(ptxt_path, session, folders, is_blank_project=is_blank_project, pan_law_db=pan_law_db)
     resolved_trim, allow_synth, avail, _trim_warn = resolve_protools_trim_availability(
         trim_plugin, aax_availability=aax_availability,
     )
     gs_mode = session.effective_gain_staging_mode()
-    eff_mode = resolve_effective_gain_mode(gain_mode, gain_staging_mode=gs_mode)
+    eff_mode = resolve_effective_gain_mode(
+        "clip_gain", gain_staging_mode=gs_mode,
+    )
     eff_stage_buses = bool(stage_bus_faders and session.gain_staging_enabled)
     excluded: dict[str, str] = {}
     leaf_entries, leaf_gains = _inject_virtual_leaves(
         ptx, session, assignments, folders,
         _VirtualLeafOptions(
             auto_route=auto_route, gain_mode=eff_mode,
-            auto_group_folders=auto_group_folders, link_template_vcas=link_template_vcas, group_type=group_type,
+            auto_group_folders=auto_group_folders, link_template_vcas=link_template_vcas,
+            group_type=group_type, fader_ceiling_db=fader_ceiling_db,
         ),
         excluded,
     )
@@ -398,6 +426,7 @@ def preview_protools_signal_flow(
         preferred_trim_plugin=resolved_trim,
         allow_donorless_synthesis=allow_synth,
         aax_availability=avail,
+        fader_ceiling_db=fader_ceiling_db,
         progress_cb=progress_cb,
         cancel_cb=cancel_cb,
     )

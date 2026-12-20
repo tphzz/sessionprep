@@ -60,10 +60,10 @@ def _track(filename):
 
 @pytest.fixture
 def window(qapp, monkeypatch):
-    from sessionprepgui.daw import DawTransferController
+    from sessionprepgui.daw import SessionAssemblyController
     monkeypatch.setattr(mainwindow, "load_config", settings.build_defaults)
     monkeypatch.setattr(mainwindow, "save_config", lambda *args: None)
-    monkeypatch.setattr(DawTransferController, "configure_daw_processors",
+    monkeypatch.setattr(SessionAssemblyController, "configure_daw_processors",
                         lambda self: setattr(self._state, "daw_processors", []))
     monkeypatch.setattr(report, "chunk_sizes", lambda path: [])
     owner = mainwindow.SessionPrepWindow()
@@ -127,20 +127,25 @@ def test_summary_and_file_reports_inset_text_on_every_side(qapp, window):
     assert _root_margins(owner.phase2_page.file_report) == (REPORT_INSET,) * 4
     file_origin = _first_text_origin(owner.phase2_page.file_report, file_page)
 
-    # The report widgets are flush with the tab page; only their text is inset.
-    assert owner.phase2_page.summary_view is summary_page
+    # The report widgets are flush with the tab page (Summary sits directly
+    # beneath the sticky triage header when trackable findings exist).
+    header = owner.phase2_page.summary_triage_header
+    header_offset = header.height() if not header.isHidden() else 0
+    assert owner.phase2_page.summary_tab is summary_page
+    assert owner.phase2_page.summary_view.mapTo(summary_page, QPoint(0, 0)) == QPoint(0, header_offset)
     assert owner.phase2_page.file_report.mapTo(file_page, QPoint(0, 0)) == QPoint(0, 0)
-    for browser, page in ((owner.phase2_page.summary_view, summary_page),
-                          (owner.phase2_page.file_report, file_page)):
-        frame = browser.frameWidth()
-        assert browser.viewport().mapTo(page, QPoint(0, 0)) == QPoint(frame, frame)
     frame = owner.phase2_page.summary_view.frameWidth()
-    assert summary_origin == (frame + REPORT_INSET,) * 2
+    assert owner.phase2_page.summary_view.viewport().mapTo(summary_page, QPoint(0, 0)) == QPoint(
+        frame, header_offset + frame
+    )
+    assert owner.phase2_page.file_report.viewport().mapTo(file_page, QPoint(0, 0)) == QPoint(frame, frame)
+    assert summary_origin == (frame + REPORT_INSET, header_offset + frame + REPORT_INSET)
     assert file_origin == (frame + REPORT_INSET,) * 2
 
 
 def test_report_message_path_keeps_the_same_inset(qapp, window):
     owner, _tracks = window
+    owner.phase2_page.summary_triage_header.setVisible(False)
     owner.phase2_page.summary_view.setHtml(owner._wrap_html(
         '<div style="font-weight:bold;">Analysis Error</div><div>Message</div>'))
     page = _show_tab(qapp, owner, _TAB_SUMMARY)

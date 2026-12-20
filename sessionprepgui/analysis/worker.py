@@ -125,7 +125,7 @@ class DawFetchWorker(QThread):
             self.result.emit(False, str(e), None)
 
 
-class DawTransferWorker(QThread):
+class SessionAssemblyWorker(QThread):
     """Runs DawProcessor.transfer() off the main thread with progress."""
 
     progress = Signal(str)              # status text
@@ -148,16 +148,16 @@ class DawTransferWorker(QThread):
             results = self._processor.transfer(
                 self._session, self._output_path, progress_cb=self._on_progress, close_when_done=self._close_session)
         except Exception as exc:
-            self.result.emit(False, f"Transfer failed. {str(exc) or type(exc).__name__}", None)
+            self.result.emit(False, f"Session assembly failed. {str(exc) or type(exc).__name__}", None)
             return
 
         if not results:
-            self.result.emit(False, "No transfer operations ran. Check the track assignments.", results)
+            self.result.emit(False, "No assembly operations ran. Check the track assignments.", results)
             return
 
         failures = [result for result in results if not result.success]
         if not failures:
-            self.result.emit(True, f"Transfer complete ({len(results)} operations)", results)
+            self.result.emit(True, f"Session assembly complete ({len(results)} operations)", results)
             return
 
         for failure in failures:
@@ -171,8 +171,8 @@ class DawTransferWorker(QThread):
             message = f"{message} ({target})"
         completed = len(results) - len(failures)
         summary = (
-            f"Transfer incomplete ({completed}/{len(results)} operations)."
-            if completed else "Transfer failed."
+            f"Session assembly incomplete ({completed}/{len(results)} operations)."
+            if completed else "Session assembly failed."
         )
         message = f"{summary} {message}"
         if len(failures) > 1:
@@ -227,18 +227,22 @@ class Phase1AnalyzeWorker(QThread):
                 self.progress_value.emit(loaded, len(missing))
 
     def _subscribe_phase1_events(self, event_bus, track_map) -> None:
+        def on_detector_start(detector_id, filename, **_kw):
+            self.progress.emit(f"Checking {filename} \u2014 {detector_id}")
+
         def on_detector_complete(detector_id, filename, **_kw):
             with self._step_lock:
                 self._step += 1
                 step = self._step
-            self.progress.emit(f"Checking {filename} \u2014 {detector_id}")
             self.progress_value.emit(step, self._total)
+
+        def on_session_detector_start(detector_id, **_kw):
+            self.progress.emit(f"Session check \u2014 {detector_id}")
 
         def on_session_detector_complete(detector_id, **_kw):
             with self._step_lock:
                 self._step += 1
                 step = self._step
-            self.progress.emit(f"Session check \u2014 {detector_id}")
             self.progress_value.emit(step, self._total)
 
         def on_track_analyze_complete(filename, **_kw):
@@ -246,7 +250,9 @@ class Phase1AnalyzeWorker(QThread):
             if track:
                 self.track_analyzed.emit(filename, track)
 
+        event_bus.subscribe("detector.start", on_detector_start)
         event_bus.subscribe("detector.complete", on_detector_complete)
+        event_bus.subscribe("session_detector.start", on_session_detector_start)
         event_bus.subscribe("session_detector.complete", on_session_detector_complete)
         event_bus.subscribe("track.analyze_complete", on_track_analyze_complete)
 
@@ -335,18 +341,22 @@ class AnalyzeWorker(QThread):
         self._event_bus.cancel()
 
     def _subscribe_phase2_events(self, event_bus, track_map) -> None:
+        def on_detector_start(detector_id, filename, **_kw):
+            self.progress.emit(self, f"Analyzing {filename} \u2014 {detector_id}")
+
         def on_detector_complete(detector_id, filename, **_kw):
             with self._step_lock:
                 self._step += 1
                 step = self._step
-            self.progress.emit(self, f"Analyzing {filename} \u2014 {detector_id}")
             self.progress_value.emit(self, step, self._total)
+
+        def on_session_detector_start(detector_id, **_kw):
+            self.progress.emit(self, f"Session detector \u2014 {detector_id}")
 
         def on_session_detector_complete(detector_id, **_kw):
             with self._step_lock:
                 self._step += 1
                 step = self._step
-            self.progress.emit(self, f"Session detector \u2014 {detector_id}")
             self.progress_value.emit(self, step, self._total)
 
         def on_track_analyze_complete(filename, **_kw):
@@ -382,7 +392,9 @@ class AnalyzeWorker(QThread):
                 step = self._step
             self.progress_value.emit(self, step, self._total)
 
+        event_bus.subscribe("detector.start", on_detector_start)
         event_bus.subscribe("detector.complete", on_detector_complete)
+        event_bus.subscribe("session_detector.start", on_session_detector_start)
         event_bus.subscribe("session_detector.complete", on_session_detector_complete)
         event_bus.subscribe("track.analyze_complete", on_track_analyze_complete)
         event_bus.subscribe("track.repair_complete", on_track_repair_complete)

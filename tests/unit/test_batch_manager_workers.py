@@ -97,14 +97,15 @@ def _single_worker_lifetime():
             super().run()
             preflight.pause()
 
-    class HeldTransferWorker(batch.DawTransferWorker):
+    class HeldTransferWorker(batch.SessionAssemblyWorker):
         def run(self):
             super().run()
             transfer.pause()
 
     with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(protools, "PROTOOLS_PTSL_UI_ENABLED", True)
         patch.setattr(batch, "DawCheckWorker", HeldCheckWorker)
-        patch.setattr(batch, "DawTransferWorker", HeldTransferWorker)
+        patch.setattr(batch, "SessionAssemblyWorker", HeldTransferWorker)
         patch.setattr(
             protools, "check_ptsl_connectivity", lambda *_args, **_kwargs: (True, "Connected"),
         )
@@ -183,6 +184,7 @@ def _batch_continues_after_failures():
         return [DawCommandResult(DawCommand("import", "Mix Bus"), True)]
 
     with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(protools, "PROTOOLS_PTSL_UI_ENABLED", True)
         patch.setattr(protools, "check_ptsl_connectivity", check_connection)
         patch.setattr(protools.ProToolsDawProcessor, "transfer", transfer)
         manager = batch.BatchManager(window)
@@ -271,6 +273,7 @@ def _quit_after_current_batch_item():
         return [DawCommandResult(DawCommand("import", "Kick"), True)]
 
     with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(protools, "PROTOOLS_PTSL_UI_ENABLED", True)
         patch.setattr(settings, "get_app_dir", lambda: str(Path.cwd() / "settings"))
         patch.setattr(QMessageBox, "warning", confirm_quit)
         patch.setattr(protools, "check_ptsl_connectivity", check_connection)

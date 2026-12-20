@@ -8,6 +8,7 @@ from dataclasses import replace
 from pathlib import Path
 import logging
 import threading
+from typing import Any
 
 import numpy as np
 
@@ -17,8 +18,14 @@ from sessionpreplib.audio import SourceChangedError, max_momentary_rms, squared_
 from sessionpreplib.audition import RepairAudition, inspection_spectrogram
 from sessionpreplib.repair_plan import source_for_render
 from sessionpreplib.spectrum import (
+    DEFAULT_FREQ_SCALE,
+    FREQ_SCALE_LOG,  # noqa: F401 (re-export)
+    FREQ_SCALE_MEL,  # noqa: F401 (re-export)
+    VALID_FREQ_SCALES,
     full_spectrogram,
+    hz_to_log as _hz_to_log,  # noqa: F401 (re-export)
     hz_to_mel as _hz_to_mel,  # noqa: F401 (re-export)
+    log_to_hz as _log_to_hz,  # noqa: F401 (re-export)
     mel_to_hz as _mel_to_hz,  # noqa: F401 (re-export)
 )
 from .peakcache import peak_source_key
@@ -86,9 +93,11 @@ def compute_mel_spectrogram(channels: list[np.ndarray], sr: int, *,
                             hop: int | None = None,
                             window: str = "hann",
                             compare_channels: bool = False,
+                            freq_scale: str = DEFAULT_FREQ_SCALE,
                             cancelled=None,
+                            on_progress=None,
                             ) -> np.ndarray | None:
-    """Return the full-band preview's calibrated peak dBFS on its mel axis."""
+    """Return the full-band preview's calibrated peak dBFS on its log or mel axis."""
     if not channels or not len(channels[0]):
         return None
     if not compare_channels and len(channels) > 1:
@@ -97,8 +106,10 @@ def compute_mel_spectrogram(channels: list[np.ndarray], sr: int, *,
             mono += channel
         channels = [mono / len(channels)]
     f_max = sr / 2 if compare_channels else min(_SPEC_F_MAX, sr / 2)
+    scale = freq_scale if freq_scale in VALID_FREQ_SCALES else DEFAULT_FREQ_SCALE
     return full_spectrogram(channels, sr, width=n_fft, window=window, frequency_max=f_max,
-                            rows=_SPEC_N_MELS, hop=hop, cancelled=cancelled)[2]
+                            rows=_SPEC_N_MELS, hop=hop, freq_scale=scale,
+                            cancelled=cancelled, on_progress=on_progress)[2]
 
 
 # ---------------------------------------------------------------------------
@@ -113,6 +124,7 @@ class WaveformLoadWorker(QThread):
     """
 
     completed = Signal(object)  # emits a dict with all computed results
+    spectrogram_progress = Signal(float, object, object)  # (fraction, partial_db, meta)
     source_ready = Signal()
     failed = Signal(str)
     settled = Signal()
@@ -121,8 +133,11 @@ class WaveformLoadWorker(QThread):
                  rms_window_samples: int, *,
                  spec_n_fft: int = _SPEC_N_FFT,
                  spec_window: str = "hann",
+                 spec_freq_scale: str = DEFAULT_FREQ_SCALE,
                  compute_spectrogram: bool = True,
                  preview_track=None, audition=None, corrected=False, band="full", cached=None,
+                 base_waveform: dict[str, Any] | None = None,
+                 cached_spec: dict[str, Any] | None = None,
                  source_signature=None,
                  parent=None):
         super().__init__(parent)
@@ -131,6 +146,7 @@ class WaveformLoadWorker(QThread):
         self._rms_win = rms_window_samples
         self._spec_n_fft = spec_n_fft
         self._spec_window = spec_window
+        self._spec_freq_scale = spec_freq_scale if spec_freq_scale in VALID_FREQ_SCALES else DEFAULT_FREQ_SCALE
         self._compute_spectrogram = compute_spectrogram
         self.track = preview_track
         self.recipe = getattr(preview_track, "repair_recipe", None)
@@ -138,6 +154,8 @@ class WaveformLoadWorker(QThread):
         self.corrected = corrected
         self.band = band
         self._cached = cached
+        self._base_waveform = base_waveform
+        self._cached_spec = cached_spec
         self.source_signature = source_signature
         self.invalid_source = False
         self._cancelled = threading.Event()
@@ -217,8 +235,38 @@ class WaveformLoadWorker(QThread):
         peak_db = 20.0 * np.log10(peak_lin) if peak_lin > 0 else float("-inf")
         return peak_sample, peak_channel, peak_db, peak_amplitude
 
+    def _emit_spec_progress(
+        self,
+        total_samples: int,
+        sr: int,
+        fraction: float,
+        partial_db: np.ndarray,
+        times: np.ndarray,
+        frequencies: np.ndarray,
+    ) -> None:
+        if self._cancelled.is_set():
+            return
+        self.spectrogram_progress.emit(
+            float(fraction),
+            partial_db,
+            {
+                "spec_times": times,
+                "spec_freq": frequencies,
+                "spec_freq_scale": self._spec_freq_scale,
+                "inspection_band": self.band,
+                "samplerate": sr,
+                "total_samples": total_samples,
+                "native_range": self.track is not None or self.band != "full",
+            },
+        )
+
     def _compute_spectrogram_data(self, channels: list[np.ndarray], data, sr: int):
         source_steps = self.audition.source_steps if self.audition is not None else None
+        total = len(channels[0]) if channels else 0
+
+        def _on_progress(frac: float, partial_db: np.ndarray, times: np.ndarray, freqs: np.ndarray) -> None:
+            self._emit_spec_progress(total, sr, frac, partial_db, times, freqs)
+
         if self.band == "full" and self.track is not None:
             return full_spectrogram(
                 channels,
@@ -227,8 +275,10 @@ class WaveformLoadWorker(QThread):
                 window=self._spec_window,
                 frequency_max=sr / 2,
                 rows=_SPEC_N_MELS,
+                freq_scale=self._spec_freq_scale,
                 cancelled=self._cancelled.is_set,
                 source_steps=source_steps,
+                on_progress=_on_progress,
             )
         if self.band == "full":
             spec_db = compute_mel_spectrogram(
@@ -236,29 +286,33 @@ class WaveformLoadWorker(QThread):
                 sr,
                 n_fft=self._spec_n_fft,
                 window=self._spec_window,
+                freq_scale=self._spec_freq_scale,
                 cancelled=self._cancelled.is_set,
+                on_progress=_on_progress,
             )
             return None, None, spec_db
         return inspection_spectrogram(
-            data, sr, self.band, cancelled=self._cancelled.is_set, source_steps=source_steps
+            data,
+            sr,
+            self.band,
+            cancelled=self._cancelled.is_set,
+            source_steps=source_steps,
+            on_progress=_on_progress,
         )
 
-    def _compute(self):
+    def _compute_base_waveform(self, data, sr: int) -> dict[str, Any] | None:
         import time
 
-        t_start = time.perf_counter()
-        data = self._audio_data
-        sr = self._samplerate
         channels = self._split_channels(data)
         if not channels or self._cancelled.is_set():
-            return
+            return None
         total = len(channels[0])
 
         t0 = time.perf_counter()
         peak_sample, peak_channel, peak_db, peak_amplitude = self._find_global_peak(channels, total)
         log.debug("[Trace] WaveformLoadWorker Peak finding: %.2f ms", (time.perf_counter() - t0) * 1000)
         if self._cancelled.is_set():
-            return
+            return None
 
         t0 = time.perf_counter()
         win = min(self._rms_win, total)
@@ -266,23 +320,13 @@ class WaveformLoadWorker(QThread):
         if win > 0:
             for channel in channels:
                 if self._cancelled.is_set():
-                    return
+                    return None
                 rms_cumsums.append(squared_sample_prefix(channel))
         rms_max_sample, rms_max_db, rms_max_amplitude = max_momentary_rms(rms_cumsums, win)
         log.debug("[Trace] WaveformLoadWorker RMS: %.2f ms", (time.perf_counter() - t0) * 1000)
         if self._cancelled.is_set():
-            return
-
-        spec_times = spec_freq = spec_db = None
-        if self._compute_spectrogram:
-            t0 = time.perf_counter()
-            spec_times, spec_freq, spec_db = self._compute_spectrogram_data(channels, data, sr)
-            log.debug("[Trace] WaveformLoadWorker STFT: %.2f ms", (time.perf_counter() - t0) * 1000)
-            if self._cancelled.is_set():
-                return
-
-        log.debug("[Trace] WaveformLoadWorker TOTAL: %.2f ms", (time.perf_counter() - t_start) * 1000)
-        self.completed.emit({
+            return None
+        return {
             "channels": channels,
             "samplerate": sr,
             "total_samples": total,
@@ -295,9 +339,38 @@ class WaveformLoadWorker(QThread):
             "rms_max_db": rms_max_db,
             "rms_max_amplitude": rms_max_amplitude,
             "rms_cumsums": rms_cumsums,
+        }
+
+    def _compute(self):
+        import time
+
+        t_start = time.perf_counter()
+        data = self._audio_data
+        sr = self._samplerate
+        base = self._base_waveform if self._base_waveform is not None else self._compute_base_waveform(data, sr)
+        if base is None or self._cancelled.is_set():
+            return
+
+        spec_times = spec_freq = spec_db = None
+        if self._compute_spectrogram:
+            if self._cached_spec is not None:
+                spec_db = self._cached_spec.get("spec_db")
+                spec_freq = self._cached_spec.get("spec_freq")
+                spec_times = self._cached_spec.get("spec_times")
+            else:
+                t0 = time.perf_counter()
+                spec_times, spec_freq, spec_db = self._compute_spectrogram_data(base["channels"], data, sr)
+                log.debug("[Trace] WaveformLoadWorker STFT: %.2f ms", (time.perf_counter() - t0) * 1000)
+                if self._cancelled.is_set():
+                    return
+
+        log.debug("[Trace] WaveformLoadWorker TOTAL: %.2f ms", (time.perf_counter() - t_start) * 1000)
+        self.completed.emit({
+            **base,
             "spec_db": spec_db,
             "spec_freq": spec_freq,
             "spec_times": spec_times,
+            "spec_freq_scale": self._spec_freq_scale,
             "inspection_band": self.band,
             "audition": self.audition,
             "corrected": self.corrected,
@@ -305,18 +378,21 @@ class WaveformLoadWorker(QThread):
 
 
 class SpectrogramRecomputeWorker(QThread):
-    """Lightweight background thread to recompute the mel spectrogram."""
+    """Lightweight background thread to recompute the full-range spectrogram."""
 
     completed = Signal(object)  # emits np.ndarray | None
+    spectrogram_progress = Signal(float, object)  # (fraction, partial_db)
 
     def __init__(self, channels: list[np.ndarray], sr: int, *,
                  n_fft: int = _SPEC_N_FFT, window: str = "hann",
+                 freq_scale: str = DEFAULT_FREQ_SCALE,
                  parent=None):
         super().__init__(parent)
         self._channels = channels
         self._sr = sr
         self._n_fft = n_fft
         self._window = window
+        self._freq_scale = freq_scale if freq_scale in VALID_FREQ_SCALES else DEFAULT_FREQ_SCALE
         self._cancelled = threading.Event()
 
     def cancel(self):
@@ -324,10 +400,24 @@ class SpectrogramRecomputeWorker(QThread):
         self._cancelled.set()
 
     def run(self):
-        result = compute_mel_spectrogram(
-            self._channels, self._sr,
-            n_fft=self._n_fft, window=self._window,
-        )
+        def _on_progress(frac: float, partial_db: np.ndarray, _times: np.ndarray, _freqs: np.ndarray) -> None:
+            if not self._cancelled.is_set():
+                self.spectrogram_progress.emit(float(frac), partial_db)
+
+        try:
+            result = compute_mel_spectrogram(
+                self._channels, self._sr,
+                n_fft=self._n_fft, window=self._window,
+                freq_scale=self._freq_scale,
+                cancelled=self._cancelled.is_set,
+                on_progress=_on_progress,
+            )
+        except CancelledError:
+            return
+        except Exception:  # pylint: disable=broad-except
+            if not self._cancelled.is_set():
+                self.completed.emit(None)
+            return
         if self._cancelled.is_set():
             return
         self.completed.emit(result)

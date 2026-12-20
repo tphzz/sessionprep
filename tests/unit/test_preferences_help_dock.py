@@ -10,7 +10,7 @@ import pytest
 pytest.importorskip("PySide6")
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QComboBox, QDoubleSpinBox, QPushButton, QSpinBox
+from PySide6.QtWidgets import QComboBox, QDoubleSpinBox, QPushButton, QSpinBox
 
 from sessionprepgui.prefs.dialog import PreferencesDialog
 from sessionprepgui.prefs.help_controller import NARROW_POPOVER_BREAKPOINT
@@ -19,8 +19,8 @@ from tests.unit.qt_helpers import dispose_window
 
 
 @pytest.fixture(scope="module")
-def qapp():
-    return QApplication.instance() or QApplication([])
+def qapp(_font_app):
+    return _font_app
 
 
 def _settle(qapp) -> None:
@@ -52,37 +52,37 @@ def test_preferences_help_dock_open_options_numeric_focus_follow_and_esc(qapp):
 
         # Clicking a row selects it; pressing F1 opens Help directly for the selected row!
         pt_fields = dict(dlg._cfg_widgets["daw_processors.protools"])
-        gain_combo = pt_fields["protools_gain_mode"]
+        trim_combo = pt_fields["protools_trim_plugin"]
         pan_spin = pt_fields["protools_pan_law_db"]
-        assert isinstance(gain_combo, QComboBox) and isinstance(pan_spin, QDoubleSpinBox)
+        assert isinstance(trim_combo, QComboBox) and isinstance(pan_spin, QDoubleSpinBox)
 
         # Clicking (?) does NOT leave keyboard focus stuck on (?) (TabFocus only)
-        help_btn = gain_combo._param_help_button
+        help_btn = trim_combo._param_help_button
         assert isinstance(help_btn, QPushButton)
         assert help_btn.focusPolicy() == Qt.FocusPolicy.TabFocus
         help_btn.click()
         _settle(qapp)
 
-        assert gain_combo._param_row_container.property("selectedRow") is True
-        assert ctrl.dock.active_key == "protools_gain_mode"
+        assert trim_combo._param_row_container.property("selectedRow") is True
+        assert ctrl.dock.active_key == "protools_trim_plugin"
         html = ctrl.dock.panel.browser.toHtml()
         text = ctrl.dock.panel.browser.toPlainText()
         assert "Applies in Phase 3" in text
-        assert "Clip Gain + Inverse Fader" in text
+        assert "Auto (Template / Avid Trim)" in text
         assert "(Active)" in text
-        assert "protools_gain_mode" in text
+        assert "protools_trim_plugin" in text
 
         # Changing combo choice live-updates the (Active) highlight in Help Dock
-        gain_combo.setCurrentIndex(gain_combo.findData("fader_only"))
+        trim_combo.setCurrentIndex(trim_combo.findData("trackcontrol"))
         _settle(qapp)
-        assert "Fader Only" in ctrl.dock.panel.browser.toPlainText()
-        assert "protools_gain_mode" in html
+        assert "TrackControl" in ctrl.dock.panel.browser.toPlainText()
+        assert "protools_trim_plugin" in html
 
         # Clicking another row (row-based selection) moves selection and switches Help Dock live!
         QTest.mouseClick(pan_spin._param_row_container, Qt.MouseButton.LeftButton)
         _settle(qapp)
         assert pan_spin._param_row_container.property("selectedRow") is True
-        assert gain_combo._param_row_container.property("selectedRow") is False
+        assert trim_combo._param_row_container.property("selectedRow") is False
         assert ctrl.dock.active_key == "protools_pan_law_db"
         pan_text = ctrl.dock.panel.browser.toPlainText()
         assert "Lower" in pan_text and "Higher" in pan_text
@@ -131,7 +131,10 @@ def test_preferences_help_dock_open_options_numeric_focus_follow_and_esc(qapp):
         dispose_window(dlg)
 
 
-def test_disabled_control_keeps_row_help_button_enabled_and_global_help_works(qapp):
+def test_disabled_control_keeps_row_help_button_enabled_and_global_help_works(qapp, monkeypatch):
+    from sessionpreplib.daw_processors import protools as protools_mod
+
+    monkeypatch.setattr(protools_mod, "PROTOOLS_PTSL_UI_ENABLED", True)
     cfg = build_defaults()
     dlg = PreferencesDialog(cfg, initial_preset_section="daw_processors.protools")
     try:

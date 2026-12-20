@@ -11,11 +11,20 @@ import pytest
 import soundfile as sf
 
 from sessionpreplib.daw_processors import protools, protools_ptx
-from sessionpreplib.models import ProcessorResult, SessionContext, TrackContext, TransferEntry
-from sessionpreplib.ptx import PtxSession, build_annotated_signal_flow, patch_track_volumes
-from sessionpreplib.ptx.codec import encrypt_ptx
-from sessionpreplib.ptx.models import PTX_MAGIC
-from tests.unit.test_ptx_core import (
+from sessionpreplib.models import (
+    GAIN_STAGING_OFF,
+    GAIN_STAGING_PRESERVE_MIX,
+    GAIN_STAGING_UNITY,
+    ProcessorResult,
+    SessionContext,
+    TrackContext,
+    TransferEntry,
+)
+from ptxlib._core.models import PTX_MAGIC
+from ptxlib.lowlevel import encrypt_ptx
+from ptxlib.patches import patch_track_volumes
+from sessionpreplib.ptx import PtxSession, build_annotated_signal_flow
+from tests.unit._ptx_fixtures import (
     _build_synthetic_ptx,
     _clip_2629,
     _io_1021,
@@ -112,18 +121,18 @@ def test_folder_output_routing_walks_through_basic_folder_and_handles_missing_bu
 
 
 @pytest.mark.parametrize(
-    ("mode", "use_processed", "exp_clip", "exp_fader"),
+    ("gs_mode", "use_processed", "exp_clip", "exp_fader"),
     [
-        ("clip_gain_and_fader", False, 8.0, -8.0),
-        ("clip_gain_unity", False, 8.0, 0.0),
-        ("fader_only", False, 0.0, 0.0),  # Never apply inverse fader on un-normalized WAV
-        ("none", False, 0.0, 0.0),
-        ("clip_gain_and_fader", True, 0.0, -5.5),
-        ("fader_only", True, 0.0, -5.5),
-        ("clip_gain_unity", True, 0.0, 0.0),
+        (GAIN_STAGING_PRESERVE_MIX, False, 8.0, -8.0),
+        (GAIN_STAGING_UNITY, False, 8.0, 0.0),
+        (GAIN_STAGING_OFF, False, 0.0, 0.0),
+        (GAIN_STAGING_PRESERVE_MIX, True, 0.0, -5.5),
+        (GAIN_STAGING_UNITY, True, 0.0, 0.0),
     ],
 )
-def test_resolve_protools_track_staging_prevents_double_gain_and_balance_inversion(tmp_path, mode, use_processed, exp_clip, exp_fader):
+def test_resolve_protools_track_staging_prevents_double_gain_and_balance_inversion(
+    tmp_path, gs_mode, use_processed, exp_clip, exp_fader,
+):
     raw_wav = tmp_path / "Kick.wav"
     prep_wav = tmp_path / "Kick_prep.wav"
     sf.write(raw_wav, np.zeros(480), 48000, subtype="PCM_24")
@@ -139,11 +148,23 @@ def test_resolve_protools_track_staging_prevents_double_gain_and_balance_inversi
         output_tracks=[track],
         config={"_use_processed": use_processed},
         prepare_state="ready",
+        gain_staging_mode=gs_mode,
     )
-    staging = protools_ptx.resolve_protools_track_staging(session, track, mode)
+    staging = protools_ptx.resolve_protools_track_staging(session, track)
     assert staging.clip_gain_db == pytest.approx(exp_clip)
     assert staging.fader_db == pytest.approx(exp_fader)
     assert staging.filepath == str(prep_wav if use_processed else raw_wav)
+
+    if gs_mode == GAIN_STAGING_OFF and not use_processed:
+        baked_off = SessionContext(
+            tracks=[track],
+            output_tracks=[track],
+            config={"_use_processed": True},
+            prepare_state="ready",
+            gain_staging_mode=GAIN_STAGING_OFF,
+        )
+        with pytest.raises(ValueError, match="baked gain"):
+            protools_ptx.resolve_protools_track_staging(baked_off, track)
 
 
 def test_folder_groups_and_vca_planning_links_vca_and_avoids_cross_folder_collision():
@@ -183,17 +204,15 @@ def test_folder_groups_and_vca_planning_links_vca_and_avoids_cross_folder_collis
     assert graph.nodes["Kick"].vca_offset_db == pytest.approx(-3.0, abs=0.1)
 
     # Modifying an already-active group via _queue_group_actions also deselects it
-    from sessionpreplib.ptx import patch_add_group, patch_modify_group
+    from ptxlib.patches import patch_add_group, patch_modify_group
     act_raw, _ = patch_add_group(_build_synthetic_ptx(), "KIK", ["Snare"], is_edit_active=True, is_mix_active=True)
     # Low-level patch_modify_group preserves active flags by default and preserves diverged Edit/Mix states on partial override
     kept_raw, _ = patch_modify_group(act_raw, "KIK", add_tracks=["Kick"])
     kept_groups = [g for g in PtxSession.from_bytes(kept_raw).groups if g.name == "KIK"]
     assert len(kept_groups) == 2 and all(g.is_edit_active is True and g.is_mix_active is True for g in kept_groups)
     # Build diverged Edit (edit_act=True, mix_act=False) vs Mix (edit_act=False, mix_act=True) entries and override only is_edit_active=False
-    from sessionpreplib.ptx import decrypt_ptx, encrypt_ptx
-    from sessionpreplib.ptx.lowlevel import splice_top_chunk
-    from sessionpreplib.ptx.parser import split_202b
-    from sessionpreplib.ptx.patcher import _build_202b
+    from ptxlib._patching.groups import _build_202b, split_202b
+    from ptxlib.lowlevel import decrypt_ptx, encrypt_ptx, splice_top_chunk
     dec_a, delta_a = decrypt_ptx(act_raw)
     c202b_a = PtxSession(dec_a, xor_delta=delta_a).chunk_map[0x202B]
     e_list, m_list, trl = split_202b(c202b_a.raw)
@@ -383,7 +402,7 @@ def test_ptsl_delete_tracks_helper(monkeypatch):
 
 
 def _build_cleanup_test_session():
-    from sessionpreplib.ptx.models import PtxGroup, PtxSend, PtxSignalPathRef, PtxTrack
+    from ptxlib import PtxGroup, PtxSend, PtxSignalPathRef, PtxTrack
 
     def _trk(
         idx: int, name: str, ttype: str, *, parent: str = "",
@@ -586,7 +605,7 @@ def test_protools_transfer_runs_empty_folder_cleanup_and_guards_session_switch(t
 
 
 def test_apply_post_close_ptx_patches_writes_slot_a_trims_and_records_results(tmp_path):
-    from tests.unit.test_ptx_plugin_trim import _build_plugin_trim_ptx
+    from tests.unit._ptx_fixtures import _build_plugin_trim_ptx
 
     raw = _build_plugin_trim_ptx()
     ptx = PtxSession.from_bytes(raw)
@@ -612,7 +631,7 @@ def test_apply_post_close_ptx_patches_writes_slot_a_trims_and_records_results(tm
 
 
 def test_protools_transfer_records_set_slot_a_trim_result(tmp_path, monkeypatch):
-    from tests.unit.test_ptx_plugin_trim import _build_plugin_trim_ptx
+    from tests.unit._ptx_fixtures import _build_plugin_trim_ptx
 
     raw = _build_plugin_trim_ptx()
     ptx_ref = PtxSession.from_bytes(raw)
@@ -684,7 +703,7 @@ def test_gain_mode_none_preserves_rough_mix_balance_in_preview_and_post_close(tm
 
 
 def test_orphan_aux_cleanup_subpath_hw_input_cycle_vca_cascade_and_emptied_folders():
-    from sessionpreplib.ptx.models import PtxGroup, PtxSignalPath, PtxSignalPathRef, PtxTrack
+    from ptxlib import PtxGroup, PtxSignalPath, PtxSignalPathRef, PtxTrack
 
     def _trk(idx, name, ttype, parent="", in_bus="", in_kind="bus", out_bus=""):
         return PtxTrack(
@@ -765,3 +784,38 @@ def test_run_post_close_ptx_enhancement_applies_converged_leaf_fader_shift(tmp_p
     assert meta["volumes"][audio_trk.name]["target_db"] == pytest.approx(-3.5, abs=0.1)
     re_ptx = PtxSession.from_file(ptx_path)
     assert re_ptx.track_by_name(audio_trk.name).volume_db == pytest.approx(-3.5, abs=0.1)
+
+
+def test_protools_prunes_dead_cascade_leaf_vcas_structurally_regardless_of_name():
+    from ptxlib import PtxGroup, PtxTrack
+
+    def _trk(idx, name, ttype, parent=""):
+        return PtxTrack(
+            index=idx, name=name, uuid_hex=f"{idx:032x}", uuid_braced=f"{{{idx:032x}}}",
+            track_type=ttype, format="Stereo", is_folder=(ttype in ("RoutingFolder", "BasicFolder")),
+            parent_folder_name=parent,
+        )
+
+    tracks = [
+        _trk(0, "KIK", "RoutingFolder"),
+        _trk(1, "Kick_In", "Audio", parent="KIK"),
+        _trk(2, "VCAs", "BasicFolder"),
+        _trk(3, "Kick Control", "Vca", parent="VCAs"),
+        _trk(4, "Snare Control", "Vca", parent="VCAs"),   # Unlinked dead cascade leaf (no -VCA suffix)
+        _trk(5, "Snare Master", "Vca", parent="VCAs"),    # Super-VCA whose sole follower dies
+        _trk(6, "All Master", "Vca", parent="VCAs"),      # Super-VCA still governing Kick Control
+        _trk(7, "User Spare", "Vca"),                     # Standalone unlinked VCA outside cascade
+    ]
+    groups = [
+        PtxGroup(0, "G_KIK", "User", "Mix/Edit", 1, "a", vca_track_name="Kick Control", member_names=["Kick_In"]),
+        PtxGroup(1, "G_SNR_M", "User", "Mix/Edit", 2, "b", vca_track_name="Snare Master", member_names=["Snare Control"]),
+        PtxGroup(2, "G_ALL", "User", "Mix/Edit", 3, "c", vca_track_name="All Master", member_names=["Kick Control", "Snare Master"]),
+    ]
+    ptx = SimpleNamespace(tracks=tracks, groups=groups, signal_paths=[])
+
+    plan = protools_ptx.plan_empty_folders_and_vcas(ptx, remove_unused_aux_tracks=False)
+    pruned_vcas = {v.name for v in plan.unused_vcas}
+    assert pruned_vcas == {"Snare Control", "Snare Master"}
+    assert "Kick Control" not in pruned_vcas
+    assert "All Master" not in pruned_vcas
+    assert "User Spare" not in pruned_vcas

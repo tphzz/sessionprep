@@ -15,7 +15,8 @@ def test_severity_precedes_disclosure_and_help_is_not_inline(compact, severity, 
            "location": "2 locations", "locations": "Samples 1–2; Samples 3–4",
            "count": "", "hint": "Review the source.", "help": "<p>Explanation only in Help</p>"}
     html = render_prepared_track_report({"header": "File", "rows": [row]}, compact=compact)
-    assert html.index(">" + label + "<") < html.index("report-details:test")
+    assert html.index(">" + label + "<") < html.index("<b>A finding</b>")
+    assert "report-details:" not in html
     assert html.count(">" + label + "<") == 1
     assert "2 locations" in html and "Review the source." in html
     assert "report-help:test" in html

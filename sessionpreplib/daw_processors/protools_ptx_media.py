@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import ctypes
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 import logging
-import math
 import os
 from pathlib import Path
 import re
@@ -20,34 +19,21 @@ import sys
 import tempfile
 import time
 
-import numpy as np
 import soundfile as sf
 
 from ..models import TrackContext
-from ..ptx.models import VALID_PROTOOLS_SAMPLE_RATES
+from .audio_src import (
+    BIT_DEPTH_TO_SUBTYPE as _BIT_DEPTH_TO_SUBTYPE,
+    SUBTYPE_TO_BIT_DEPTH as _SUBTYPE_TO_BIT_DEPTH,
+    convert_and_write_wav,
+    verify_float_wav_finite as _verify_float_wav_finite,
+)
+from ptxlib.constants import VALID_PROTOOLS_SAMPLE_RATES
 
 log = logging.getLogger(__name__)
 
 _VALID_PROTOOLS_RATES = VALID_PROTOOLS_SAMPLE_RATES
 _MAX_SAFE_NAME_LEN = 120
-_STREAM_BLOCK_FRAMES = 65536
-_SRC_STREAM_THRESHOLD = 4_000_000
-_SRC_BLOCK_FRAMES = 524288
-_SRC_OVERLAP_FRAMES = 4096
-
-_BIT_DEPTH_TO_SUBTYPE: dict[int, str] = {
-    16: "PCM_16",
-    24: "PCM_24",
-    32: "FLOAT",
-}
-
-_SUBTYPE_TO_BIT_DEPTH: dict[str, int] = {
-    "PCM_16": 16,
-    "PCM_24": 24,
-    "PCM_32": 32,
-    "FLOAT": 32,
-    "DOUBLE": 32,
-}
 
 _SAFE_NAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
 
@@ -191,118 +177,14 @@ def _needs_conversion(info: sf._SoundFileInfo, spec: TargetAudioSpec) -> bool:
     return spec.bit_depth == 32 and sub != "FLOAT"
 
 
-def _verify_float_wav_finite(src: Path) -> None:
-    with sf.SoundFile(src, "r") as handle:
-        while True:
-            block = handle.read(65536, dtype="float64", always_2d=False)
-            if block.size == 0:
-                break
-            if not np.all(np.isfinite(block)):
-                raise ValueError(f"Non-finite audio samples in {src.name}")
-
-
-def _stream_convert_same_rate(src: Path, dst: Path, spec: TargetAudioSpec, channels: int) -> tuple[int, int]:
-    total_frames = 0
-    clipped_peak = 0.0
-    with (
-        sf.SoundFile(src, "r") as reader,
-        sf.SoundFile(dst, "w", samplerate=spec.sample_rate, channels=channels, format="WAV", subtype=spec.wav_subtype) as writer,
-    ):
-        while True:
-            block = reader.read(_STREAM_BLOCK_FRAMES, dtype="float64", always_2d=True)
-            if block.size == 0:
-                break
-            if not np.all(np.isfinite(block)):
-                raise ValueError(f"Non-finite audio samples in {src.name}")
-            if spec.bit_depth in (16, 24):
-                peak = float(np.max(np.abs(block)))
-                if peak > 1.0:
-                    clipped_peak = max(clipped_peak, peak)
-                    block = np.clip(block, -1.0, 1.0)
-            writer.write(block[:, 0] if channels == 1 else block)
-            total_frames += int(block.shape[0])
-    if clipped_peak > 1.0:
-        log.warning("Converted audio %s exceeded 0 dBFS (peak=%.4f); clipped to full scale.", src.name, clipped_peak)
-    return channels, total_frames
-
-
-def _stream_resample_wav(src: Path, dst: Path, spec: TargetAudioSpec, src_sr: int, channels: int) -> tuple[int, int]:
-    """Single-pass seek-free polyphase-aligned overlap-save resampler."""
-    from scipy.signal import resample_poly
-
-    divisor = math.gcd(spec.sample_rate, src_sr)
-    up, down = spec.sample_rate // divisor, src_sr // divisor
-    step = max(down, (_SRC_BLOCK_FRAMES // down) * down)
-    overlap = ((_SRC_OVERLAP_FRAMES + down - 1) // down) * down
-    total_out = 0
-    clipped_peak = 0.0
-    with (
-        sf.SoundFile(src, "r") as reader,
-        sf.SoundFile(dst, "w", samplerate=spec.sample_rate, channels=channels, format="WAV", subtype=spec.wav_subtype) as writer,
-    ):
-        buf = np.empty((0, channels), dtype=np.float64)
-        buf_start = 0
-        pos = 0
-        eof = False
-        while True:
-            need = pos + step + overlap - (buf_start + int(buf.shape[0]))
-            if need > 0 and not eof:
-                raw = np.asarray(reader.read(need, dtype="float64", always_2d=True), dtype=np.float64)
-                if raw.shape[0] < need:
-                    eof = True
-                if raw.size:
-                    if not np.all(np.isfinite(raw)):
-                        raise ValueError(f"Non-finite audio samples in {src.name}")
-                    buf = raw if buf.shape[0] == 0 else np.concatenate((buf, raw), axis=0)
-            avail_end = buf_start + int(buf.shape[0])
-            if pos >= avail_end:
-                break
-            core_end = min(avail_end, pos + step)
-            win_end = min(avail_end, core_end + overlap)
-            resamp = resample_poly(buf[: win_end - buf_start], up, down, axis=0)
-            out_s = ((pos - buf_start) // down) * up
-            out_e = ((core_end - buf_start) * up + down - 1) // down
-            chunk = resamp[out_s:out_e]
-            if spec.bit_depth in (16, 24) and chunk.size:
-                peak = float(np.max(np.abs(chunk)))
-                if peak > 1.0:
-                    clipped_peak = max(clipped_peak, peak)
-                    chunk = np.clip(chunk, -1.0, 1.0)
-            writer.write(chunk[:, 0] if channels == 1 else chunk)
-            total_out += int(chunk.shape[0])
-            pos = core_end
-            drop = max(0, pos - overlap - buf_start)
-            if drop > 0:
-                buf = buf[drop:]
-                buf_start += drop
-    if clipped_peak > 1.0:
-        log.warning("Resampled audio %s exceeded 0 dBFS (peak=%.4f); clipped to full scale.", src.name, clipped_peak)
-    return channels, total_out
-
-
 def _convert_and_write_wav(src: Path, dst: Path, spec: TargetAudioSpec) -> tuple[int, int]:
-    info = sf.info(src)
-    src_sr, channels = int(info.samplerate), int(info.channels)
-    if src_sr == spec.sample_rate:
-        return _stream_convert_same_rate(src, dst, spec, channels)
-    if int(info.frames) > _SRC_STREAM_THRESHOLD:
-        return _stream_resample_wav(src, dst, spec, src_sr, channels)
-    samples, _sr = sf.read(src, dtype="float64", always_2d=True)
-    arr = np.asarray(samples, dtype=np.float64)
-    if not np.all(np.isfinite(arr)):
-        raise ValueError(f"Non-finite audio samples in {src.name}")
-    from scipy.signal import resample_poly
-
-    divisor = math.gcd(spec.sample_rate, src_sr)
-    arr = resample_poly(arr, spec.sample_rate // divisor, src_sr // divisor, axis=0)
-    if spec.bit_depth in (16, 24):
-        peak = float(np.max(np.abs(arr))) if arr.size else 0.0
-        if peak > 1.0:
-            log.warning("Resampled audio %s exceeded 0 dBFS (peak=%.4f); clipping to full scale.", src.name, peak)
-            arr = np.clip(arr, -1.0, 1.0)
-    out_data = arr[:, 0] if arr.shape[1] == 1 else arr
-    sf.write(dst, out_data, spec.sample_rate, format="WAV", subtype=spec.wav_subtype)
-    return int(arr.shape[1]), int(arr.shape[0])
+    return convert_and_write_wav(
+        src,
+        dst,
+        target_sr=spec.sample_rate,
+        bit_depth=spec.bit_depth,
+        wav_subtype=spec.wav_subtype,
+    )
 
 
 _BWF_UMID_PREFIX = bytes.fromhex("060a2b340101010501010f1013000000")
@@ -524,6 +406,8 @@ def stage_session_audio_files(
     session_name: str,
     source_paths: Sequence[str | Path],
     spec: TargetAudioSpec,
+    *,
+    progress_cb: Callable[[int, int, str], None] | None = None,
 ) -> StagedSessionDir:
     """Create ``<project_dir>/<session_name>/Audio Files/`` and stage deduplicated WAV assets.
 
@@ -535,22 +419,32 @@ def stage_session_audio_files(
     if not parent.is_dir():
         raise FileNotFoundError(f"Pro Tools project directory does not exist: {parent}")
 
+    unique_sources: list[tuple[Path, str]] = []
+    seen_norm: set[str] = set()
+    for raw_src in source_paths:
+        src = Path(raw_src)
+        norm_key = os.path.normcase(os.path.realpath(str(src)))
+        if norm_key not in seen_norm:
+            seen_norm.add(norm_key)
+            unique_sources.append((src, norm_key))
+
     session_dir = parent / clean_name
     session_dir.mkdir(parents=False, exist_ok=False)
     audio_dir = session_dir / "Audio Files"
     staged: list[StagedAudioFile] = []
     by_source_norm: dict[str, StagedAudioFile] = {}
     used_lower: set[str] = set()
+    total = max(1, len(unique_sources))
     try:
         audio_dir.mkdir(parents=False, exist_ok=False)
-        for raw_src in source_paths:
-            src = Path(raw_src)
-            norm_key = os.path.normcase(os.path.realpath(str(src)))
-            if norm_key in by_source_norm:
-                continue
+        for idx, (src, norm_key) in enumerate(unique_sources):
+            if progress_cb is not None:
+                progress_cb(idx, total, f"Staging audio ({idx + 1}/{total}): {src.name}\u2026")
             item = _stage_single_audio_file(src, audio_dir, spec, used_lower)
             staged.append(item)
             by_source_norm[norm_key] = item
+        if progress_cb is not None:
+            progress_cb(total, total, f"Staged {len(staged)} audio files")
     except BaseException:
         cleanup_staged_session_dir(session_dir)
         raise

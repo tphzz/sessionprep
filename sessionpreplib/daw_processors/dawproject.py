@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+import io
 import logging
 import math
 import os
@@ -14,12 +15,14 @@ from functools import wraps
 import zipfile
 from typing import Any
 
-from ..daw_processor import DawProcessor
+from ..daw_processor import DawProcessor, StageProgress
 from ..file_io import atomic_writer
 from ..models import DawCommand, DawCommandResult, DawprojectDawState, ParamSpec, SessionContext, TrackContext
 from ..signal_flow import (
     GAIN_MODE_CLIP_AND_FADER,
     GAIN_MODE_TRIM_AND_FADER,
+    GAIN_MODE_TRIM_UNITY,
+    TRACK_GAIN_METHOD_TRIM,
     LeafAudioInput,
     SignalFlowGraph,
     TrackStagingPlan,
@@ -35,6 +38,12 @@ from ..strip_silence import (
     compute_peak_envelopes_parallel,
     compute_strip_regions_for_file,
     compute_strip_regions_from_envelope,
+)
+from .dawproject_blank import (
+    BLANK_DAWPROJECT_DISPLAY_NAME,
+    BLANK_DAWPROJECT_INSTANCE_ID,
+    build_blank_dawproject_bytes,
+    build_blank_dawproject_folders,
 )
 from .dawproject_signal_flow import (
     DawprojectTemplateAudit,
@@ -63,6 +72,19 @@ from .dawproject_vst3 import (
 
 
 log = logging.getLogger(__name__)
+
+
+def _sanitize_dp_ceiling(value: Any, *, default: float = 6.0) -> float:
+    """Coerce *value* to a finite DAWproject fader ceiling within ``0.0..48.0 dB``."""
+    if isinstance(value, bool):
+        return default
+    try:
+        fval = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if not math.isfinite(fval):
+        return default
+    return max(0.0, min(48.0, fval))
 _model_registry_lock = RLock()
 
 
@@ -229,7 +251,15 @@ def _has_external_routing_ref(
         excluded.update(dep.iter())
     for attr in ("destination", "reference"):
         for node in root.xpath(f"//*[@{attr}]"):
-            if node not in excluded and node.get(attr) in all_removed_ids:
+            if node in excluded:
+                continue
+            if (
+                attr == "destination"
+                and node.tag == "Channel"
+                and (node.get("role") or "").strip().lower() == "vca"
+            ):
+                continue
+            if node.get(attr) in all_removed_ids:
                 return True
     return False
 
@@ -257,12 +287,29 @@ def _is_vca_xml_element(elem: Any) -> bool:
     return ch is not None and (ch.get("role") or "").strip().lower() == "vca"
 
 
-def _is_prunable_vca_only_folder(elem: Any, child_tracks: list[Any], other_folder_names: set[str]) -> bool:
+def _is_prunable_vca_only_folder(
+    elem: Any,
+    child_tracks: list[Any],
+    other_folder_names: set[str],
+    *,
+    surviving_ids: set[str] | None = None,
+    protected_organizers: set[Any] | None = None,
+) -> bool:
     """Return True when a folder holding only VCA tracks is an empty folder (not a VCA-organizer folder)."""
     if not child_tracks:
         return True
-    if elem.find("Channel") is None and len(child_tracks) > 1:
+    if protected_organizers and elem in protected_organizers:
         return False
+    if elem.find("Channel") is None:
+        if len(child_tracks) > 1:
+            return False
+        if surviving_ids:
+            subtree_ids = {nid for nid in elem.xpath(".//@id") if nid}
+            for vca in child_tracks:
+                ch = vca.find("Channel")
+                dest = (ch.get("destination") or "").strip() if ch is not None else ""
+                if dest and dest in surviving_ids and dest not in subtree_ids:
+                    return False
     folder_low = (elem.get("name") or "").strip().lower()
     for vca in child_tracks:
         vlow = (vca.get("name") or "").strip().lower()
@@ -272,7 +319,11 @@ def _is_prunable_vca_only_folder(elem: Any, child_tracks: list[Any], other_folde
     return True
 
 
-def _prune_empty_dawproject_folders(root: Any) -> tuple[list[str], set[str]]:
+def _prune_empty_dawproject_folders(
+    root: Any,
+    *,
+    protected_organizers: set[Any] | None = None,
+) -> tuple[list[str], set[str]]:
     """Remove empty folder ``<Track>`` subtrees (bottom-up) and their dangling XML references.
 
     Preserves folders with non-VCA child tracks, dedicated VCA-organizer folders,
@@ -288,6 +339,7 @@ def _prune_empty_dawproject_folders(root: Any) -> tuple[list[str], set[str]]:
     while changed:
         changed = False
         all_folders = [el for el in structure.iter("Track") if el.getparent() is not None and _is_folder_xml_element(el)]
+        surviving_ids = {nid for nid in structure.xpath(".//@id") if nid}
         for elem in reversed(all_folders):
             if elem.getparent() is None:
                 continue
@@ -299,7 +351,10 @@ def _prune_empty_dawproject_folders(root: Any) -> tuple[list[str], set[str]]:
                 for f in all_folders
                 if f is not elem and f.getparent() is not None
             }
-            if not _is_prunable_vca_only_folder(elem, child_tracks, other_names):
+            if not _is_prunable_vca_only_folder(
+                elem, child_tracks, other_names,
+                surviving_ids=surviving_ids, protected_organizers=protected_organizers,
+            ):
                 continue
             subtree_ids = {nid for nid in elem.xpath(".//@id") if nid}
             dep_nodes = _collect_dependent_timeline_nodes(root, subtree_ids)
@@ -319,9 +374,98 @@ def _prune_empty_dawproject_folders(root: Any) -> tuple[list[str], set[str]]:
             name = elem.get("name") or elem.get("id") or "(unnamed)"
             elem.getparent().remove(elem)
             _remove_dependent_nodes(dep_nodes)
+            surviving_ids -= subtree_ids
             removed_names.append(name)
             changed = True
     return removed_names, removed_dests
+
+
+def _prune_orphaned_vca_tracks_xml(root: Any, removed_channel_ids: set[str]) -> list[str]:
+    """Prune orphaned ``Channel/@role='vca'`` tracks & standalone VCA channels, clearing stale IDREFs."""
+    structure = root.find("Structure")
+    if structure is None or not removed_channel_ids:
+        return []
+    dead_ids = set(removed_channel_ids)
+    removed_names: list[str] = []
+    changed = True
+    while changed:
+        changed = False
+        candidates: list[tuple[Any, Any]] = [
+            (trk, trk.find("Channel"))
+            for trk in structure.iter("Track")
+            if trk.getparent() is not None and _is_vca_xml_element(trk)
+        ] + [
+            (ch, ch)
+            for ch in structure.findall("Channel")
+            if ch.getparent() is not None and (ch.get("role") or "").strip().lower() == "vca"
+        ]
+        for elem, ch in candidates:
+            if elem.getparent() is None or ch is None:
+                continue
+            dest = (ch.get("destination") or "").strip()
+            if not dest or dest not in dead_ids:
+                continue
+            subtree_ids = {nid for nid in elem.xpath(".//@id") if nid}
+            dep_nodes = _collect_dependent_timeline_nodes(root, subtree_ids)
+            all_removed = set(subtree_ids)
+            for dep in dep_nodes:
+                all_removed.update(nid for nid in dep.xpath(".//@id") if nid)
+            if _has_external_routing_ref(root, elem, dep_nodes, all_removed):
+                if "destination" in ch.attrib:
+                    del ch.attrib["destination"]
+                continue
+            name = elem.get("name") or elem.get("id") or "(unnamed)"
+            elem.getparent().remove(elem)
+            _remove_dependent_nodes(dep_nodes)
+            dead_ids.update(all_removed)
+            removed_names.append(name)
+            changed = True
+    # Strip any remaining stale @destination on surviving role='vca' channels (e.g. folder-level VCA channels).
+    for ch in structure.iter("Channel"):
+        if (ch.get("role") or "").strip().lower() == "vca":
+            dest = (ch.get("destination") or "").strip()
+            if dest and dest in dead_ids:
+                del ch.attrib["destination"]
+    return removed_names
+
+
+def _prune_dawproject_orphans(root: Any, *, remove_unused_buses: bool) -> tuple[list[str], list[str]]:
+    """Iteratively prune empty folders, orphaned submix channels, and dead VCA tracks to a fixed point."""
+    structure = root.find("Structure")
+    if structure is None:
+        return [], []
+    removed_folders: list[str] = []
+    removed_buses: list[str] = []
+    protected_organizers: set[Any] = set()
+    all_removed_ids: set[str] = set()
+    first_pass = True
+    changed = True
+    while changed:
+        changed = False
+        ids_before = {nid for nid in root.xpath("//@id") if nid}
+        rf, r_dests = _prune_empty_dawproject_folders(root, protected_organizers=protected_organizers)
+        if first_pass:
+            protected_organizers = {
+                el for el in structure.iter("Track")
+                if el.getparent() is not None and _is_folder_xml_element(el)
+                and el.findall("Track") and all(_is_vca_xml_element(c) for c in el.findall("Track"))
+            }
+            first_pass = False
+        if rf:
+            removed_folders.extend(rf)
+            changed = True
+        if remove_unused_buses and r_dests:
+            rb = prune_orphaned_submix_channels_xml(root, r_dests)
+            if rb:
+                removed_buses.extend(rb)
+                changed = True
+        ids_after = {nid for nid in root.xpath("//@id") if nid}
+        all_removed_ids |= (ids_before - ids_after)
+        rv = _prune_orphaned_vca_tracks_xml(root, all_removed_ids)
+        if rv:
+            all_removed_ids |= (ids_after - {nid for nid in root.xpath("//@id") if nid})
+            changed = True
+    return removed_folders, removed_buses
 
 
 def _make_lxml_element(tag: str, attrib: dict[str, str] | None = None) -> Any:
@@ -587,6 +731,7 @@ def _apply_signal_flow_and_trims(
     extra_blobs: dict[str, bytes],
     *,
     telemetry: _DawprojectPatchTelemetry | None = None,
+    progress: StageProgress | None = None,
 ) -> SignalFlowGraph | None:
     """Insert Slot 1 VST3 trims on leaves/busses, run signal-flow DAG, and patch staged channel volumes."""
     if not leaf_xml_records:
@@ -603,12 +748,16 @@ def _apply_signal_flow_and_trims(
     mmap = dawproject_xml_to_mixer_session(
         root, _read_member, apply_trim_gain=opts.apply_trim_gain, preferred_trim_plugin=pref,
     )
+    gs_mode = session.effective_gain_staging_mode()
+    eff_mode = resolve_effective_gain_mode(
+        opts.gain_mode, gain_staging_mode=gs_mode, default_method=TRACK_GAIN_METHOD_TRIM,
+    )
+    eff_insert_trim = bool(opts.insert_track_trim) and eff_mode in (GAIN_MODE_TRIM_AND_FADER, GAIN_MODE_TRIM_UNITY)
     plan_overrides = (
         _insert_leaf_vst3_trims(
-            root, leaf_xml_records, mmap.donors, patch_state,
-            apply_trim_gain=opts.apply_trim_gain, trim_plugin=pref,
+            root, leaf_xml_records, mmap.donors, patch_state, apply_trim_gain=opts.apply_trim_gain, trim_plugin=pref,
         )
-        if opts.insert_track_trim
+        if eff_insert_trim
         else {}
     )
     leaf_cids, leaf_entries, leaf_gains = _collect_leaf_signal_flow_inputs(leaf_xml_records, plan_overrides, mmap)
@@ -621,19 +770,16 @@ def _apply_signal_flow_and_trims(
         leaf_trim_min_db=cal_donor.trim_info.min_db if cal_donor else None,
         leaf_trim_max_db=cal_donor.trim_info.max_db if cal_donor else None,
     )
-    gs_mode = session.effective_gain_staging_mode()
-    eff_mode = resolve_effective_gain_mode(opts.gain_mode, gain_staging_mode=gs_mode)
     eff_stage_buses = bool(opts.stage_bus_faders and session.gain_staging_enabled)
-    allow_conv = eff_stage_buses and (
-        eff_mode == GAIN_MODE_CLIP_AND_FADER
-        or (
-            opts.apply_trim_gain
-            and opts.insert_track_trim
-            and has_calibrated_vst3_trim_donor(mmap.donors, preferred_plugin_id=pref)
-            and eff_mode == GAIN_MODE_TRIM_AND_FADER
-        )
+    has_trim_conv = (
+        opts.apply_trim_gain
+        and eff_insert_trim
+        and has_calibrated_vst3_trim_donor(mmap.donors, preferred_plugin_id=pref)
+        and eff_mode == GAIN_MODE_TRIM_AND_FADER
     )
+    allow_conv = eff_stage_buses and (eff_mode == GAIN_MODE_CLIP_AND_FADER or has_trim_conv)
     attenuate_only = signal_flow_attenuate_only(eff_mode, gain_staging_mode=gs_mode)
+    sf_cb = progress.sub_callback(0.36, 0.64, prefix="Computing Signal Flow: ") if progress is not None else None
     graph = build_signal_flow(
         mmap.mixer, None, dict(session.config),
         host_limits=limits, pan_law_db=opts.pan_law_db,
@@ -641,15 +787,15 @@ def _apply_signal_flow_and_trims(
         strict_slot_a=False, allow_leaf_convergence=allow_conv,
         leaf_loader=lambda nm: _load_transfer_leaf_audio(*leaf_entries[nm.lower()]) if nm.lower() in leaf_entries else None,
         leaf_gains=leaf_gains, bus_fader_overrides=opts.bus_fader_overrides,
+        progress_cb=sf_cb,
     )
+    if progress is not None:
+        progress.emit(0.65, "Applying bus trims and faders\u2026")
     failed_bus_cids = (
         _patch_graph_bus_trims(root, graph, mmap, _read_member, patch_state, trim_plugin=pref)
-        if opts.apply_trim_gain
-        else set()
+        if opts.apply_trim_gain else set()
     )
-    _patch_graph_channel_volumes(
-        root, graph, mmap, leaf_cids, next_id, skip_cids=failed_bus_cids, telemetry=telemetry,
-    )
+    _patch_graph_channel_volumes(root, graph, mmap, leaf_cids, next_id, skip_cids=failed_bus_cids, telemetry=telemetry)
     return graph
 
 
@@ -661,6 +807,7 @@ def _write_dawproject_archive(
     embedded_files: list[tuple[str, str]],
     *,
     metadata_bytes: bytes | None = None,
+    progress: StageProgress | None = None,
 ) -> None:
     from lxml import etree
 
@@ -683,7 +830,10 @@ def _write_dawproject_archive(
             _copy_zip_member(source, archive, member)
         for blob_path, blob_bytes in extra_blobs.items():
             archive.writestr(blob_path, blob_bytes, compress_type=zipfile.ZIP_DEFLATED)
-        for src_filepath, arcname in embedded_files:
+        total_emb = max(1, len(embedded_files))
+        for idx, (src_filepath, arcname) in enumerate(embedded_files):
+            if progress is not None:
+                progress.step(0.68, 0.98, idx, total_emb, f"Embedding audio ({idx + 1}/{total_emb}): {Path(src_filepath).name}\u2026")
             archive.write(src_filepath, arcname=arcname, compress_type=zipfile.ZIP_STORED)
 
 
@@ -698,6 +848,7 @@ class _TemplateSaveSpec:
     stage_options: _DawprojectStageOptions | None = None
     used_members: set[str] | None = None
     telemetry: _DawprojectPatchTelemetry | None = None
+    progress: StageProgress | None = None
 
 
 def _save_template(
@@ -743,19 +894,21 @@ def _save_template(
             fmt = "Stereo" if (out_tc.channels and out_tc.channels >= 2) else "Mono"
             leaf_xml_records.append((track.name or "", trk_el, out_tc, plan, fmt))
 
-        removed_folders, removed_dests = _prune_empty_dawproject_folders(root)
-        removed_buses = prune_orphaned_submix_channels_xml(root, removed_dests) if opts.remove_unused_buses else []
+        removed_folders, removed_buses = _prune_dawproject_orphans(
+            root, remove_unused_buses=opts.remove_unused_buses,
+        )
         graph: SignalFlowGraph | None = None
         if spec.session is not None and leaf_xml_records:
             graph = _apply_signal_flow_and_trims(
                 source, root, spec.session, leaf_xml_records, opts, members_seen, extra_blobs,
-                telemetry=spec.telemetry,
+                telemetry=spec.telemetry, progress=spec.progress,
             )
         normalize_dawproject_channel_order_xml(root)
         project_name = str(getattr(spec.session, "project_name", "") or "") if spec.session is not None else ""
         meta_bytes = _build_metadata_xml(source, project_name)
         _write_dawproject_archive(
-            stream, source, root, extra_blobs, spec.embedded_files, metadata_bytes=meta_bytes,
+            stream, source, root, extra_blobs, spec.embedded_files,
+            metadata_bytes=meta_bytes, progress=spec.progress,
         )
     return removed_folders, removed_buses, graph
 
@@ -909,11 +1062,18 @@ class DawProjectDawProcessor(DawProcessor):
     id = "dawproject"
     name = "DAWproject"
     fader_ceiling_db: float = 6.0
+    output_kind: str = "file"
     output_file_filter: str = "DAWproject (*.dawproject);;All Files (*)"
     output_dialog_title: str = "Save DAWproject"
 
     @property
+    def is_blank_project(self) -> bool:
+        return self._is_blank_project
+
+    @property
     def template_identity(self) -> tuple[str, ...]:
+        if self._is_blank_project:
+            return ("dawproject", "__blank__")
         return ("dawproject", self._template_name, self._template_path)
 
     @property
@@ -931,16 +1091,24 @@ class DawProjectDawProcessor(DawProcessor):
         template_name: str = "",
         template_path: str = "",
         template_fader_ceiling_db: float = 6.0,
+        is_blank_project: bool = False,
     ):
         self._instance_index = instance_index
-        self._template_name = template_name
-        self._template_path = template_path
+        self._is_blank_project = bool(is_blank_project)
+        self._template_name = BLANK_DAWPROJECT_DISPLAY_NAME if self._is_blank_project else template_name
+        self._template_path = "" if self._is_blank_project else template_path
+        self._project_dir: str = ""
         self._strip_scope: str = STRIP_SCOPE_GROUP_OPT_IN
         self._strip_params: StripSilenceParams = StripSilenceParams()
-        if instance_index is not None:
+        safe_ceiling = _sanitize_dp_ceiling(template_fader_ceiling_db)
+        if self._is_blank_project:
+            self.id = BLANK_DAWPROJECT_INSTANCE_ID
+            self.name = f"DAWproject \u2013 {BLANK_DAWPROJECT_DISPLAY_NAME}"
+            self.fader_ceiling_db = safe_ceiling
+        elif instance_index is not None:
             self.id = f"dawproject_{instance_index}"
             self.name = f"DAWproject \u2013 {template_name}"
-            self.fader_ceiling_db = template_fader_ceiling_db
+            self.fader_ceiling_db = safe_ceiling
 
     # ── Factory ────────────────────────────────────────────────────────
 
@@ -948,32 +1116,26 @@ class DawProjectDawProcessor(DawProcessor):
     def create_instances(
         cls, flat_config: dict[str, Any],
     ) -> list[DawProjectDawProcessor]:
-        """Create one processor instance per configured template.
-
-        Reads ``dawproject_templates`` from *flat_config*.  Each entry
-        is a dict with keys ``name``, ``template_path``, and optionally
-        ``fader_ceiling_db``.  Returns an empty list when no templates
-        are configured (the base "DAWproject" entry in the dropdown is
-        suppressed in that case).
-        """
+        """Create one processor instance per configured template plus optional Blank DAWproject."""
         templates = flat_config.get("dawproject_templates", [])
-        if not isinstance(templates, list):
-            return []
         instances: list[DawProjectDawProcessor] = []
-        for idx, tpl in enumerate(templates):
-            if not isinstance(tpl, dict):
-                continue
-            name = tpl.get("name", "").strip()
-            path = tpl.get("template_path", "").strip()
-            ceiling = float(tpl.get("fader_ceiling_db", 6.0))
-            if not name or not path:
-                continue
-            instances.append(cls(
-                instance_index=idx,
-                template_name=name,
-                template_path=path,
-                template_fader_ceiling_db=ceiling,
-            ))
+        if isinstance(templates, list):
+            for idx, tpl in enumerate(templates):
+                if not isinstance(tpl, dict):
+                    continue
+                name = str(tpl.get("name", "") or "").strip()
+                path = str(tpl.get("template_path", "") or "").strip()
+                ceiling = _sanitize_dp_ceiling(tpl.get("fader_ceiling_db", 6.0))
+                if not name or not path:
+                    continue
+                instances.append(cls(
+                    instance_index=idx,
+                    template_name=name,
+                    template_path=path,
+                    template_fader_ceiling_db=ceiling,
+                ))
+        if flat_config.get("dawproject_enable_blank_project", True):
+            instances.append(cls(is_blank_project=True, template_fader_ceiling_db=6.0))
         return instances
 
     # ── Config ─────────────────────────────────────────────────────────
@@ -993,6 +1155,11 @@ class DawProjectDawProcessor(DawProcessor):
     # ── Lifecycle ──────────────────────────────────────────────────────
 
     def check_connectivity(self) -> tuple[bool, str]:
+        if self._is_blank_project:
+            pdir = self._project_dir.strip()
+            if pdir and os.path.exists(pdir) and not os.path.isdir(pdir):
+                return False, f"DAWproject 'Project directory' is not a folder: {pdir}"
+            return True, "Blank DAWproject ready"
         audit = audit_dawproject_template(self._template_path, insert_track_trim=False, apply_trim_gain=False)
         if not audit.is_valid:
             return False, audit.errors[0] if audit.errors else "Invalid DAWproject template."
@@ -1020,19 +1187,24 @@ class DawProjectDawProcessor(DawProcessor):
                             rates.append(int(tc.samplerate))
                         if tc.channels and tc.channels > 0:
                             channels.append(int(tc.channels))
-        raw_gain_mode = str(cfg.get("dawproject_gain_mode", GAIN_MODE_TRIM_AND_FADER))
+        raw_method = cfg.get("dawproject_track_gain_method")
+        if raw_method is None:
+            raw_method = cfg.get("dawproject_gain_mode")
         eff_gain_mode = resolve_effective_gain_mode(
-            raw_gain_mode,
+            raw_method,
             gain_staging_mode=session.effective_gain_staging_mode() if session is not None else None,
+            default_method=TRACK_GAIN_METHOD_TRIM,
         )
+        eff_insert_trim = eff_gain_mode in (GAIN_MODE_TRIM_AND_FADER, GAIN_MODE_TRIM_UNITY)
         return audit_dawproject_template(
             self._template_path,
             trim_plugin=normalize_dawproject_trim_plugin(cfg.get("dawproject_trim_plugin")),
             gain_mode=eff_gain_mode,
-            insert_track_trim=bool(cfg.get("dawproject_insert_track_trim", True)),
+            insert_track_trim=eff_insert_trim,
             apply_trim_gain=bool(cfg.get("dawproject_apply_trim_gain", True)),
             track_sample_rates=tuple(rates),
             track_channel_counts=tuple(channels),
+            is_blank_project=self._is_blank_project,
         )
 
     @_with_model_registry
@@ -1042,25 +1214,28 @@ class DawProjectDawProcessor(DawProcessor):
         *,
         ignore_cache: bool = False,
     ) -> SessionContext:
-        try:
-            import dawproject as _dp  # noqa: F401
-        except ImportError as exc:
-            raise RuntimeError(
-                "dawproject package not installed. "
-                "Install SessionPrep with its gui extra."
-            ) from exc
+        if self._is_blank_project:
+            folders = build_blank_dawproject_folders(session)
+        else:
+            try:
+                import dawproject as _dp  # noqa: F401
+            except ImportError as exc:
+                raise RuntimeError(
+                    "dawproject package not installed. "
+                    "Install SessionPrep with its gui extra."
+                ) from exc
 
-        with zipfile.ZipFile(self._template_path) as template:
-            root, project = _load_template_project(template)
+            with zipfile.ZipFile(self._template_path) as template:
+                root, project = _load_template_project(template)
 
-        folders: list[dict[str, Any]] = []
-        self._walk_structure(
-            project.structure,
-            folders,
-            parent_id=None,
-            counter=[0],
-            is_cubase_app=is_cubase_template_app(root),
-        )
+            folders = []
+            self._walk_structure(
+                project.structure,
+                folders,
+                parent_id=None,
+                counter=[0],
+                is_cubase_app=is_cubase_template_app(root),
+            )
 
         # Preserve existing assignments, track order, and bus overrides where IDs still match
         dp_state = session.daw_state.get(self.id, {})
@@ -1129,22 +1304,28 @@ class DawProjectDawProcessor(DawProcessor):
                 is_cubase_app=is_cubase_app,
             )
 
-    def default_output_path(self, session: SessionContext) -> str:
-        """Compute the default ``.dawproject`` output path (pure, Qt-free)."""
-        source_dir = session.config.get("_source_dir", "")
-        output_folder = session.config.get("_output_folder", "sp_02_prepared")
-        output_dir = os.path.join(source_dir, output_folder) if source_dir else ""
-
+    def _safe_project_stem(self, session: SessionContext) -> str:
         safe_name = (
             session.project_name
             if getattr(session, "project_name", "")
             else (self._template_name or self.name or "dawproject")
         )
-        safe_name = "".join(
-            c if c.isalnum() or c in " _-" else "_" for c in safe_name
-        )
-        filename = f"{safe_name}.dawproject"
-        return os.path.join(output_dir, filename) if output_dir else filename
+        return "".join(c if c.isalnum() or c in " _-" else "_" for c in safe_name).strip() or "dawproject"
+
+    def output_path_in_dir(self, parent_dir: str, session: SessionContext) -> str:
+        """Compute ``<parent_dir>/<ProjectName>.dawproject``."""
+        base = parent_dir.strip()
+        filename = f"{self._safe_project_stem(session)}.dawproject"
+        return os.path.join(base, filename) if base else filename
+
+    def default_output_path(self, session: SessionContext) -> str:
+        """Compute the default ``.dawproject`` output path (pure, Qt-free)."""
+        base_dir = self._project_dir.strip()
+        if not base_dir:
+            source_dir = session.config.get("_source_dir", "")
+            output_folder = session.config.get("_output_folder", "sp_02_prepared")
+            base_dir = os.path.join(source_dir, output_folder) if source_dir else ""
+        return self.output_path_in_dir(base_dir, session)
 
     @_with_model_registry
     def transfer(
@@ -1165,8 +1346,30 @@ class DawProjectDawProcessor(DawProcessor):
                 error="dawproject package not installed",
             )]
 
+        if (
+            not self._is_blank_project
+            and self._template_path
+            and output_path
+            and os.path.normcase(os.path.realpath(output_path))
+            == os.path.normcase(os.path.realpath(self._template_path))
+        ):
+            return [DawCommandResult(
+                command=DawCommand("save_project", output_path, {}),
+                success=False,
+                error="Choose a different output path to preserve the DAWproject template.",
+            )]
+
         try:
-            template = zipfile.ZipFile(self._template_path)
+            if self._is_blank_project:
+                dp_state = session.daw_state.get(self.id, {})
+                raw_blank = build_blank_dawproject_bytes(
+                    session,
+                    list(dp_state.get("folders") or ()),
+                    project_name=session.project_name,
+                )
+                template = zipfile.ZipFile(io.BytesIO(raw_blank))
+            else:
+                template = zipfile.ZipFile(self._template_path)
         except (OSError, zipfile.BadZipFile) as exc:
             return [DawCommandResult(DawCommand("load_template", "", {}), False, str(exc))]
         with template:
@@ -1329,13 +1532,17 @@ class DawProjectDawProcessor(DawProcessor):
         cfg = session.config or {}
         dp_state = session.daw_state.get(self.id, {})
         overrides = dp_state.get("bus_fader_overrides")
-        raw_mode = str(cfg.get("dawproject_gain_mode", GAIN_MODE_TRIM_AND_FADER))
+        raw_method = cfg.get("dawproject_track_gain_method")
+        if raw_method is None:
+            raw_method = cfg.get("dawproject_gain_mode")
         eff_mode = resolve_effective_gain_mode(
-            raw_mode, gain_staging_mode=session.effective_gain_staging_mode(),
+            raw_method,
+            gain_staging_mode=session.effective_gain_staging_mode(),
+            default_method=TRACK_GAIN_METHOD_TRIM,
         )
         return {
             "gain_mode": eff_mode,
-            "insert_track_trim": bool(cfg.get("dawproject_insert_track_trim", True)),
+            "insert_track_trim": eff_mode in (GAIN_MODE_TRIM_AND_FADER, GAIN_MODE_TRIM_UNITY),
             "trim_plugin": normalize_dawproject_trim_plugin(cfg.get("dawproject_trim_plugin")),
             "apply_trim_gain": bool(cfg.get("dawproject_apply_trim_gain", True)),
             "stage_bus_faders": bool(cfg.get("dawproject_stage_bus_faders", True)),
@@ -1346,26 +1553,24 @@ class DawProjectDawProcessor(DawProcessor):
         }
 
     def _save_dawproject_output(
-        self, session, output_path, template, root, project, additions, embedded_files, results,
-        *, used_members: set[str] | None = None,
+        self,
+        session: SessionContext,
+        template: zipfile.ZipFile,
+        root: Any,
+        save_spec: _TemplateSaveSpec,
+        results: list[DawCommandResult],
     ) -> None:
+        output_path = str(save_spec.output_path)
         try:
-            path = Path(output_path)
-            if path.resolve() == Path(template.filename).resolve():
+            path = save_spec.output_path
+            if template.filename is not None and path.resolve() == Path(template.filename).resolve():
                 raise ValueError("Choose a different output path to preserve the DAWproject template.")
             path.parent.mkdir(parents=True, exist_ok=True)
-            telemetry = _DawprojectPatchTelemetry()
-            removed_folders, removed_buses, graph = _save_template(
-                template, root,
-                _TemplateSaveSpec(
-                    output_path=path, project=project, additions=additions, embedded_files=embedded_files,
-                    replace_existing=not session.config.get("_batch_transfer", False),
-                    session=session,
-                    stage_options=_DawprojectStageOptions.from_mapping(self._stage_options_from_session(session)),
-                    used_members=used_members,
-                    telemetry=telemetry,
-                ),
-            )
+            telemetry = save_spec.telemetry or _DawprojectPatchTelemetry()
+            eff_spec = save_spec if save_spec.telemetry is not None else replace(save_spec, telemetry=telemetry)
+            removed_folders, removed_buses, graph = _save_template(template, root, eff_spec)
+            if save_spec.progress is not None:
+                save_spec.progress.emit(1.0, f"Saved {path.name}")
             if graph is not None:
                 session.daw_state.setdefault(self.id, {})["signal_flow"] = graph.to_dict()
             for tname, info in telemetry.leaf_trims:
@@ -1554,14 +1759,15 @@ class DawProjectDawProcessor(DawProcessor):
         embedded_files: list[tuple[str, str]] = []
 
         work = self._ordered_assignments(dp_state.get("assignments", {}), dp_state.get("track_order", {}))
-        total = len(work)
-        if progress_cb:
-            progress_cb(0, total, "Building DAWproject\u2026")
+        total = max(1, len(work))
+        progress = StageProgress(progress_cb)
+        progress.emit(0.02, "Preparing DAWproject tracks\u2026")
 
         results: list[DawCommandResult] = []
         prepared_work = self._prepare_transfer_work(
             session, work, folder_track_map, folder_dict_map, opts, leaf_trim_bounds, results,
         )
+        progress.emit(0.08, "Computing Strip Silence envelopes\u2026")
         envelopes = self._precompute_strip_envelopes(session, prepared_work)
         additions = []
         for step, (eid, _fid, folder_track, folder_dict, entry, out_tc, plan) in enumerate(prepared_work):
@@ -1590,14 +1796,22 @@ class DawProjectDawProcessor(DawProcessor):
             self._record_track_transfer_results(
                 results, eid, track_name, str(folder_dict.get("name", "")), plan, strip_res,
             )
-            if progress_cb:
-                progress_cb(step + 1, total, f"Added {track_name} ({step + 1}/{total})")
+            progress.step(0.12, 0.35, step + 1, total, f"Added {track_name} ({step + 1}/{total})")
 
         if not (results and not any(result.success for result in results)):
-            self._save_dawproject_output(
-                session, output_path, template, root, project, additions, embedded_files, results,
+            save_spec = _TemplateSaveSpec(
+                output_path=Path(output_path),
+                project=project,
+                additions=additions,
+                embedded_files=embedded_files,
+                replace_existing=not session.config.get("_batch_transfer", False),
+                session=session,
+                stage_options=_DawprojectStageOptions.from_mapping(opts),
                 used_members=used_members,
+                telemetry=_DawprojectPatchTelemetry(),
+                progress=progress,
             )
+            self._save_dawproject_output(session, template, root, save_spec, results)
         session.daw_command_log.extend(results)
         return results
 

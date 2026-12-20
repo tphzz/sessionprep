@@ -4,9 +4,18 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field
+import math
 from typing import Any
 
 import numpy as np
+
+TRACK_GAIN_METHOD_CLIP = "clip_gain"
+TRACK_GAIN_METHOD_TRIM = "trim"
+
+VALID_TRACK_GAIN_METHODS = (
+    TRACK_GAIN_METHOD_CLIP,
+    TRACK_GAIN_METHOD_TRIM,
+)
 
 GAIN_MODE_CLIP_AND_FADER = "clip_gain_and_fader"
 GAIN_MODE_CLIP_UNITY = "clip_gain_unity"
@@ -44,6 +53,31 @@ class HostGainLimits:
 
 
 PROTOOLS_GAIN_LIMITS = HostGainLimits()
+
+
+def protools_host_limits(fader_ceiling_db: float = 12.0) -> HostGainLimits:
+    """Return Pro Tools :class:`HostGainLimits` clamped to *fader_ceiling_db* (0.0..+12.0 dB)."""
+    if isinstance(fader_ceiling_db, bool):
+        ceil = 12.0
+    else:
+        try:
+            raw = float(fader_ceiling_db)
+            ceil = raw if math.isfinite(raw) else 12.0
+        except (TypeError, ValueError, OverflowError):
+            ceil = 12.0
+    clamped = max(0.0, min(PROTOOLS_GAIN_LIMITS.fader_max_db, ceil))
+    return HostGainLimits(
+        fader_min_db=PROTOOLS_GAIN_LIMITS.fader_min_db,
+        fader_max_db=clamped,
+        clip_gain_min_db=PROTOOLS_GAIN_LIMITS.clip_gain_min_db,
+        clip_gain_max_db=PROTOOLS_GAIN_LIMITS.clip_gain_max_db,
+        leaf_trim_min_db=PROTOOLS_GAIN_LIMITS.leaf_trim_min_db,
+        leaf_trim_max_db=PROTOOLS_GAIN_LIMITS.leaf_trim_max_db,
+        leaf_shift_floor_db=PROTOOLS_GAIN_LIMITS.leaf_shift_floor_db,
+        parallel_inf_db=PROTOOLS_GAIN_LIMITS.parallel_inf_db,
+    )
+
+
 DAWPROJECT_GAIN_LIMITS = HostGainLimits(
     fader_min_db=-144.0,
     fader_max_db=6.0,
@@ -70,6 +104,7 @@ class TrimPluginInfo:
     is_clean_donor: bool = False
     precision_decimals: int = 1
     quantize_db: Callable[[float], float] | None = None
+    pre_slot_a: bool = False
 
 
 @dataclass(frozen=True)
@@ -109,12 +144,15 @@ class MixerTrack:
     volume_db: float | None = 0.0
     pan_left: float | None = None
     pan_right: float | None = None
+    stereo_balance: float | None = None
     is_muted: bool = False
     is_inactive: bool = False
     vca_offset_db: float = 0.0
     inserts: tuple[MixerInsert, ...] = ()
     sends: tuple[MixerSend, ...] = ()
     slot_a_trim: TrimPluginInfo | None = None
+    pan_law_db: float | None = None
+    pan_law_compensated: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -238,6 +276,7 @@ class SignalFlowGraph:
     leaf_fader_shift_db: float = 0.0
     blocked_nodes: dict[str, str] = field(default_factory=dict)
     balance_validation: dict[str, Any] = field(default_factory=dict)
+    pan_law_compensated: bool = False
 
     def recommended_bus_faders(self) -> dict[str, float]:
         """Return ``{track_name: fader_db}`` for staged bus/folder nodes whose fader changed."""
@@ -267,6 +306,7 @@ class SignalFlowGraph:
             "target_peak_db": self.target_peak_db,
             "target_rms_db": self.target_rms_db,
             "pan_law_db": self.pan_law_db,
+            "pan_law_compensated": self.pan_law_compensated,
             "dbfs_convention": self.dbfs_convention,
             "topological_order": list(self.topological_order),
             "nodes": {name: asdict(node) for name, node in self.nodes.items()},

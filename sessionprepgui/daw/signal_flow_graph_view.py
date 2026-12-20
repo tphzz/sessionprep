@@ -111,7 +111,9 @@ def _fmt_pair(pk: Any, rms: Any, rms_off: float) -> str:
 
 def _role_badge(role: str, node: dict[str, Any], *, daw_mode: str = "protools") -> tuple[str, str]:
     if role == "blocked":
-        return ("SLOT 1 BLOCKED" if daw_mode == "dawproject" else "SLOT A BLOCKED"), COLORS["problems"]
+        if daw_mode == "cubase":
+            return "PRE-GAIN BLOCKED", COLORS["problems"]
+        return ("SLOT 1 BLOCKED" if daw_mode in ("dawproject", "reaper", "logic", "studiopro") else "SLOT A BLOCKED"), COLORS["problems"]
     if node.get("is_overridden"):
         diff = _safe_float(node.get("recommended_fader_db")) - _safe_float(node.get("auto_fader_db"))
         return f"{_fmt_num(diff, signed=True)} \u26a0", _OVERRIDE_BORDER
@@ -120,7 +122,7 @@ def _role_badge(role: str, node: dict[str, Any], *, daw_mode: str = "protools") 
     if role == "exempt":
         return "POST-TERM", COLORS["metadata"]
     if role == "master":
-        return "MASTER", COLORS["metadata"]
+        return ("STEREO OUT" if daw_mode == "cubase" else "MASTER"), COLORS["metadata"]
     if node.get("classification") == "Error":
         return "ERR", COLORS["problems"]
     gov = node.get("governing")
@@ -141,13 +143,13 @@ def _card_metric_lines(
     daw_mode: str = "protools",
 ) -> list[tuple[str, str, str]]:
     """Return ``(label, value, color_hex)`` lines for one DAG node card."""
-    is_dp = daw_mode == "dawproject"
+    is_slot1 = daw_mode in ("dawproject", "reaper", "logic", "studiopro")
     if role == "blocked":
         in_txt = _fmt_pair(node.get("pre_insert_peak_db"), node.get("pre_insert_rms_db"), rms_off)
         return [
             ("In", in_txt, COLORS["text"]),
-            ("S1" if is_dp else "Slot A", "Occupied / Blocked", COLORS["problems"]),
-            ("Action", "Move plugin to Slot 2" if is_dp else "Move plugin to Slot B", COLORS["attention"]),
+            ("S1" if is_slot1 else "Slot A", "Occupied / Blocked", COLORS["problems"]),
+            ("Action", "Move plugin to Slot 2" if is_slot1 else "Move plugin to Slot B", COLORS["attention"]),
         ]
     if role == "leaf":
         baked = _safe_float(node.get("baked_gain_db"))
@@ -157,8 +159,13 @@ def _card_metric_lines(
         net = _fmt_num(node.get("net_gain_delta_db", 0.0), signed=True)
         if abs(baked) >= 0.05 and abs(cg) < 0.05 and abs(ltrim) < 0.05:
             lbl, src_v = "Bk / Fdr", _fmt_num(baked, signed=True)
-        elif is_dp or abs(ltrim) >= 0.05:
-            lbl, src_v = "S1 / Fdr", _fmt_num(ltrim, signed=True)
+        elif abs(ltrim) >= 0.05 or (daw_mode == "dawproject" and abs(cg) < 0.05):
+            lbl = "Pre / Fdr" if daw_mode == "cubase" else "S1 / Fdr"
+            src_v = _fmt_num(ltrim, signed=True)
+        elif daw_mode == "reaper":
+            lbl, src_v = "IG / Fdr", _fmt_num(cg, signed=True)
+        elif daw_mode == "logic":
+            lbl, src_v = "RG / Fdr", f"{int(round(cg)):+d}"
         else:
             lbl, src_v = "CG / Fdr", _fmt_num(cg, signed=True)
         return [
@@ -196,9 +203,10 @@ def _card_metric_lines(
         FILE_COLOR_PEAK_CAPPED.name() if role == "terminal"
         else (_OVERRIDE_BORDER if (node.get("is_overridden") or abs(net_val) > 0.15) else COLORS["clean"])
     )
+    trim_row_lbl = "Pre" if daw_mode == "cubase" else ("S1" if is_slot1 else "Slot A")
     return [
         ("In", _fmt_pair(in_pk, in_rms, rms_off), COLORS["metadata"]),
-        ("S1" if is_dp else "Slot A", trim_txt, trim_col),
+        (trim_row_lbl, trim_txt, trim_col),
         ("Ins", _fmt_pair(ins_pk, ins_rms, rms_off), COLORS["attention"] if ins_hot else COLORS["clean"]),
         ("Fdr", fdr_txt, fdr_col),
         ("Out", f"{_fmt_num(out_pk)}/{_fmt_num(out_rms, rms_off)} \u0394{_fmt_num(net_val, signed=True)}", net_col),
@@ -252,7 +260,11 @@ class _NodeCardItem(QGraphicsRectItem):
             return
         lines = [f"{self.node_name} ({n.get('track_type', '')})"]
         if n.get("slot_a_trim_plugin"):
-            slot_lbl = "Slot 1" if self._daw_mode == "dawproject" else "Slot A"
+            slot_lbl = (
+                "Pre-Gain"
+                if self._daw_mode == "cubase"
+                else ("Slot 1" if self._daw_mode in ("dawproject", "reaper", "logic", "studiopro") else "Slot A")
+            )
             lines.append(f"{slot_lbl}: {n['slot_a_trim_plugin']} ({_fmt_num(n.get('recommended_trim_db', 0.0), signed=True)} dB)")
         if n.get("active_inserts"):
             lines.append("Inserts: " + ", ".join(str(x) for x in n["active_inserts"]))
@@ -645,7 +657,32 @@ class SignalFlowGraphView(QWidget):
         hdr_font.setPointSizeF(7.5)
         hdr_font.setBold(True)
         for _col, title, cx, _cw in layout.columns:
-            col_title = title.replace("SUBGROUP AUXES", "SUBMIX BUSES").replace("STEM AUXES", "STEM BUSES") if daw_mode == "dawproject" else title
+            col_title = title
+            if daw_mode in ("dawproject", "reaper"):
+                col_title = col_title.replace("SUBGROUP AUXES", "SUBMIX BUSES").replace("STEM AUXES", "STEM BUSES")
+            if daw_mode == "reaper":
+                col_title = col_title.replace("ROUTING FOLDERS", "FOLDER TRACKS")
+            elif daw_mode == "logic":
+                col_title = (
+                    col_title.replace("ROUTING FOLDERS", "SUMMING STACKS")
+                    .replace("SUBGROUP AUXES", "AUX BUSES")
+                    .replace("STEM AUXES", "STEM BUSES")
+                    .replace("MASTER", "STEREO OUT")
+                )
+            elif daw_mode == "studiopro":
+                col_title = (
+                    col_title.replace("ROUTING FOLDERS", "BUS FOLDERS")
+                    .replace("SUBGROUP AUXES", "GROUP / FX BUSES")
+                    .replace("STEM AUXES", "STEM BUSES")
+                    .replace("MASTER", "MAIN")
+                )
+            elif daw_mode == "cubase":
+                col_title = (
+                    col_title.replace("ROUTING FOLDERS", "FOLDER BUSES")
+                    .replace("SUBGROUP AUXES", "GROUP BUSES")
+                    .replace("STEM AUXES", "STEM BUSES")
+                    .replace("MASTER", "STEREO OUT")
+                )
             lbl = QGraphicsSimpleTextItem(col_title)
             lbl.setFont(hdr_font)
             lbl.setBrush(QBrush(QColor(COLORS["metadata"])))

@@ -532,10 +532,10 @@ def test_phase1_multi_track_solo_preserves_stereo_sides_and_pan_law_wiring(_font
     class _RecordingPlayback(_StubPlayback):
         def __init__(self) -> None:
             super().__init__()
-            self.calls: list[tuple[np.ndarray, int, int, str, int | None]] = []
+            self.calls: list[tuple[np.ndarray, int, int, str, int | None, bool]] = []
 
-        def play(self, audio, sr, start=0, mode="as_is", channel=None, **_kw) -> None:
-            self.calls.append((audio, sr, start, mode, channel))
+        def play(self, audio, sr, start=0, mode="as_is", channel=None, *, mono_fold: bool = False, **_kw) -> None:
+            self.calls.append((audio, sr, start, mode, channel, bool(mono_fold)))
             self.is_playing = True
 
     # 1. Verify settings._merge_structured preserves string/float pan law and falls back on invalid
@@ -588,26 +588,33 @@ def test_phase1_multi_track_solo_preserves_stereo_sides_and_pan_law_wiring(_font
             ctrl.page.wf_panel._play_mode_combo.setCurrentIndex(idx)
             ctrl.play_preview()
 
-        # Stereo Left lane (ch 0) As-is -> Left speaker only ([L, 0])
+        # Stereo Left lane (ch 0) -> Left speaker only ([L, 0])
+        ctrl.page.wf_panel.mono_toggle.setChecked(False)
         _select_mode(("channel_as_is", 0))
-        audio_l, _, _, mode_l, _ = pb.calls[-1]
-        assert mode_l == "as_is" and audio_l.shape == (n, 2)
+        audio_l, _, _, mode_l, ch_l, mono_l = pb.calls[-1]
+        assert mode_l == "channel_as_is" and ch_l == 0 and not mono_l and audio_l.shape == (n, 2)
         assert float(np.max(np.abs(audio_l[:, 1]))) == 0.0
 
-        # Stereo Right lane (ch 1) As-is -> Right speaker only ([0, R])
+        # Stereo Right lane (ch 1) -> Right speaker only ([0, R])
         _select_mode(("channel_as_is", 1))
-        audio_r, _, _, mode_r, _ = pb.calls[-1]
-        assert mode_r == "as_is" and audio_r.shape == (n, 2)
+        audio_r, _, _, mode_r, ch_r, mono_r = pb.calls[-1]
+        assert mode_r == "channel_as_is" and ch_r == 1 and not mono_r and audio_r.shape == (n, 2)
         assert float(np.max(np.abs(audio_r[:, 0]))) == 0.0 and float(np.max(np.abs(audio_r[:, 1]))) > 0.1
         out_buf = np.zeros((n, 2), dtype=np.float32)
-        MonitorPlayback(audio_r, sr, 0, mode="as_is").render(out_buf)
+        MonitorPlayback(audio_r, sr, 0, mode=mode_r, channel=ch_r, mono_fold=False).render(out_buf)
         assert float(np.max(np.abs(out_buf[:, 0]))) == 0.0 and float(np.max(np.abs(out_buf[:, 1]))) > 0.1
 
-        # Stereo Right lane (ch 1) Mono -> centered mono
-        _select_mode(("channel_mono", 1))
-        assert pb.calls[-1][3] == "mono"
+        # Stereo Right lane (ch 1) + orthogonal Mono toggle -> centered unity mono
+        ctrl.page.wf_panel.mono_toggle.setChecked(True)
+        _select_mode(("channel_as_is", 1))
+        audio_rm, _, _, mode_rm, ch_rm, mono_rm = pb.calls[-1]
+        assert mode_rm == "channel_as_is" and ch_rm == 1 and mono_rm is True
+        out_mono = np.zeros((n, 2), dtype=np.float32)
+        MonitorPlayback(audio_rm, sr, 0, mode=mode_rm, channel=ch_rm, mono_fold=True).render(out_mono)
+        assert np.allclose(out_mono[:, 0], out_mono[:, 1], atol=1e-6) and float(np.max(np.abs(out_mono[:, 0]))) > 0.1
+        ctrl.page.wf_panel.mono_toggle.setChecked(False)
 
-        # Mono lane (ch 2) As-is -> centered mono; verify status trim telemetry & multichannel sides
+        # Mono lane (ch 2) -> centered mono; verify status trim telemetry & multichannel sides
         _select_mode(("channel_as_is", 2))
         assert pb.calls[-1][3] == "mono"
         assert any("+5.0 dB monitor trim" in msg for msg in shell.status_messages)

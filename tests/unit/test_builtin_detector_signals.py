@@ -315,8 +315,15 @@ def test_whole_file_loss_includes_low_side_energy_independently_of_local_windows
     assert result.data["lr_corr"] == pytest.approx((1 - side_ratio) / (1 + side_ratio))
     assert result.data["mono_loss_db"] == pytest.approx(6.05)
     assert result.data["mono_warn"]
-    if not windowed or window_ms == 100:
+    if not windowed:
         assert result.severity == Severity.INFO
+    else:
+        assert result.severity == Severity.ATTENTION
+        assert any(
+            i.freq_min_hz is not None and i.freq_max_hz is not None
+            and i.freq_min_hz <= 25.0 <= i.freq_max_hz
+            for i in result.issues
+        )
 
 
 @pytest.mark.parametrize("active", [0, 1])

@@ -30,6 +30,9 @@ def _write_tone(path):
 
 @pytest.fixture
 def project(qapp, tmp_path, monkeypatch):
+    from sessionpreplib.daw_processors import protools as _pt_mod
+
+    monkeypatch.setattr(_pt_mod, "PROTOOLS_PTSL_UI_ENABLED", True)
     monkeypatch.setattr(settings, "get_app_dir", lambda: str(tmp_path / "settings"))
     config = settings.build_defaults()
     default = config["config_presets"]["Default"]

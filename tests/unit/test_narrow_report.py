@@ -1,5 +1,4 @@
 """The narrow File report: stacked findings, narrow normalization, Help stacking."""
-import re
 from urllib.parse import quote
 
 import pytest
@@ -12,7 +11,6 @@ from sessionprepgui.detail import report
 from sessionprepgui.detail.browser import NARROW_BELOW, NARROW_EXIT_AT, ReportBrowser
 from sessionprepgui.detail.help_panel import FileReportPane, stack_two_column_rows
 from sessionprepgui.detail.report import prepare_track_report, render_prepared_track_report
-from sessionprepgui.theme import COLORS
 from sessionpreplib.models import DetectorResult, ProcessorResult, SessionContext, Severity, TrackContext
 from sessionpreplib.processors.peak_capped_rms import PeakCappedRmsProcessor
 
@@ -110,7 +108,8 @@ def test_prepared_report_carries_a_narrow_header():
     data = prepare_track_report(track, session)
     assert "Detected &rarr; Target &middot; Gain" in data["header_narrow"]
     assert "Detected &rarr; Target" not in data["header_compact"]
-    assert data["header_narrow"] in render_prepared_track_report(data, narrow=True)
+    assert data["header_narrow"] in render_prepared_track_report(data, narrow=True, normalization_expanded=True)
+    assert data["header_collapsed_narrow"] in render_prepared_track_report(data, narrow=True, normalization_expanded=False)
 
 
 def test_processors_without_narrow_fall_back_to_their_compact_fragment():
@@ -139,31 +138,25 @@ def test_narrow_findings_stack_in_one_column():
     html = render_prepared_track_report(data, narrow=True)
     findings = html[html.index("report-findings"):]
     assert "Finding, location and next step" not in findings  # no column header band
+    assert "report-details:" not in findings
     start = findings.index("finding-tail")
-    outer = findings.rindex("<td", 0, findings.rindex("<table", 0, start))
-    row = findings[outer:]
-    # Severity, title band, location + next step, then inline actions, in order.
+    row = findings[start:]
+    # Severity pill, title, next step, then inline Help action, in order.
     order = [row.index(t) for t in ("Attention", "Tail Regions Exceeded Anchor",
                                     "Check for section-based riding", "report-help:tail")]
     assert order == sorted(order)
-    assert "padding:4px 12px 4px 12px" in row[:row.index(">")]  # 12 px row inset
-    # 6 px padding centres the title and the actions in their 32 px bands.
-    assert re.search(r'<td style="padding:6px 0;">[^<]*<a href="report-details:tail"', row)
-    assert re.search(r'<td style="padding:6px 0;"><table.*?report-help:tail', row, re.S)
-    assert '<td style="padding-left:24px;' in row
-    # No paragraphs/divs between the rows: Qt would add stray empty blocks.
-    body = row[:row.index("</table></td></tr>")]
-    assert "<p" not in body and "<div" not in body
 
 
 def test_narrow_details_indent_and_active_help_surface():
     track, session = _session()
     data = prepare_track_report(track, session)
-    html = render_prepared_track_report(data, narrow=True, expanded={"tail"}, active_help="tail")
-    assert '<td style="padding:4px 12px 4px 36px;"><b>Result</b>' in html
+    html = render_prepared_track_report(data, narrow=True, active_help="tail")
+    assert "report-details:" not in html
     start = html.index("finding-tail")
-    cell = html[html.rindex("<td", 0, html.rindex("<table", 0, start)):start]
-    assert f'background-color:{COLORS["surface"]}' in cell[:cell.index(">")]
+    card_cell = html[html.rindex("<td", 0, start):start]
+    assert "background-color:#282e37" in card_cell
+    assert "border:1px solid #4499ff" in card_cell
+    assert "background-color:#1f3552" in html[start:]
 
 
 # ── Browser layout switching ─────────────────────────────────────────────
@@ -185,9 +178,12 @@ def _set_viewport(qapp, browser, width):
 
 
 def test_browser_switches_to_narrow_with_hysteresis(qapp, monkeypatch):
+    from PySide6.QtCore import QUrl
+
     browser = _browser(qapp)
     # Isolate the viewport thresholds from font-dependent header measurement.
     monkeypatch.setattr(browser, "_header_width", lambda header: 0)
+    browser.activate_report_link(QUrl("report-normalization:toggle"))
     _set_viewport(qapp, browser, NARROW_BELOW)
     assert browser._layout == "compact"
     _set_viewport(qapp, browser, NARROW_BELOW - 1)
@@ -201,7 +197,10 @@ def test_browser_switches_to_narrow_with_hysteresis(qapp, monkeypatch):
 
 
 def test_browser_goes_narrow_when_the_compact_header_cannot_fit(qapp, monkeypatch):
+    from PySide6.QtCore import QUrl
+
     browser = _browser(qapp)
+    browser.activate_report_link(QUrl("report-normalization:toggle"))
     compact = browser._prepared["header_compact"]
     monkeypatch.setattr(browser, "_header_width",
                         lambda header: 10_000 if header == compact else 0)
@@ -272,11 +271,9 @@ def test_narrow_count_leads_the_metadata_instead_of_wrapping_the_title():
     data = prepare_track_report(track, session)
     html = render_prepared_track_report(data, narrow=True)
     row = html[html.index("finding-tail"):]
-    title = row.index("report-details:tail")
-    band_end = row.index("</td></tr>", title)  # the 32 px title band
-    assert "5 ranges" not in row[:band_end]
-    details = row[row.index('<td style="padding-left:24px;'):]
-    assert details.index("<nobr>5 ranges</nobr><br>") < details.index("Check for section-based riding")
+    title_end = row.index("</div>", row.index("Tail Regions Exceeded Anchor"))
+    assert "5 ranges" not in row[:title_end]
+    assert row.index("5 ranges") < row.index("Check for section-based riding")
 
 
 def test_narrow_rows_leave_out_an_absent_location():

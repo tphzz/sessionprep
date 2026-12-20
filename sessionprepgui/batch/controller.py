@@ -209,6 +209,16 @@ class BatchQueueController(QObject):
     @Slot(object)
     def open_project_folder(self, item: BatchItem) -> None:
         parent = self._shell.dialog_parent()
+        if item.output_path:
+            out_dir = os.path.dirname(item.output_path)
+            if out_dir and os.path.isdir(out_dir):
+                QDesktopServices.openUrl(QUrl.fromLocalFile(out_dir))
+                return
+            grandparent = os.path.dirname(out_dir) if out_dir else ""
+            if grandparent and os.path.isdir(grandparent):
+                QDesktopServices.openUrl(QUrl.fromLocalFile(grandparent))
+                return
+
         daw_processor = next(
             (dp for dp in self._state.daw_processors if dp.id == item.daw_processor_id),
             None,
@@ -228,10 +238,6 @@ class BatchQueueController(QObject):
                 "Open Project Folder",
                 f"No project directory configured for {daw_processor.name}.",
             )
-            return
-
-        if item.output_path and os.path.exists(os.path.dirname(item.output_path)):
-            QDesktopServices.openUrl(QUrl.fromLocalFile(os.path.dirname(item.output_path)))
             return
 
         target_path = (

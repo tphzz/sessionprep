@@ -52,8 +52,7 @@ def test_custom_fragments_remain_available_and_suppression_is_respected(monkeypa
     assert len(data["rows"]) == 1
     fragment = "<tr><td><b>Rich result d00</b></td></tr>"
     assert data["rows"][0]["fragment"] == fragment
-    assert fragment not in report.render_prepared_track_report(data)
-    assert fragment in report.render_prepared_track_report(data, expanded={"d00"})
+    assert fragment in report.render_prepared_track_report(data)
     session.detectors[0].render_html = lambda *args: ""
     assert report.prepare_track_report(current, session)["rows"] == []
     session.detectors[0].effective_severity = lambda result: None
@@ -66,13 +65,11 @@ def test_interaction_reuses_metadata_and_custom_renderer(qapp, monkeypatch):
     session, current = session_with_findings()
     browser = ReportBrowser({})
     browser.present_track(current, session)
-    for url in ("report-details:d00", "report-help:d00", "report-close-help:d00"):
+    for url in ("report-help:d00", "report-close-help:d00"):
         browser.activate_report_link(QUrl(url))
     assert len(calls) == 1
     assert session.detectors[0].calls == 1
     assert "Rich result d00" in browser.toPlainText()
-    browser.activate_report_link(QUrl("report-details:d00"))
-    assert "Rich result d00" not in browser.toPlainText()
 
 
 def test_help_requests_do_not_insert_content_into_the_report(qapp):
@@ -142,12 +139,12 @@ def test_state_is_local_to_session_file_and_help_does_not_expand(qapp):
     browser = ReportBrowser({})
     pane = FileReportPane(browser)
     browser.present_track(current, session)
+    assert "Rich result" in browser.toPlainText()
     browser.activate_report_link(QUrl("report-help:d00"))
     assert "Explanation" in pane.help_browser.toPlainText()
-    assert "Rich result" not in browser.toPlainText()
+    assert pane.active_detector_id == "d00"
     pane.close_help()
     assert pane.active_detector_id is None
-    browser.activate_report_link(QUrl("report-details:d00"))
     other = track("Other.wav")
     session.tracks.append(other)
     browser.present_track(other, session)
@@ -156,7 +153,7 @@ def test_state_is_local_to_session_file_and_help_does_not_expand(qapp):
     assert "Rich result" in browser.toPlainText()
     new_session = SessionContext([current], {}, detectors=session.detectors)
     browser.present_track(current, new_session)
-    assert "Rich result" not in browser.toPlainText()
+    assert pane.active_detector_id is None
     pane.close()
 
 
@@ -234,7 +231,9 @@ def test_summary_review_selects_identity_after_sort_and_refreshes_selected_widge
     assert called == [current]
     assert table.currentItem().text() == current.filename
     assert table.cellWidget(0, 1).text().startswith("<span")
-    assert table.cellWidget(1, 1).text() == "1A"
+    assert table.cellWidget(0, 1).selected_capsule is False
+    assert table.cellWidget(1, 1).text().startswith("<span")
+    assert table.cellWidget(1, 1).selected_capsule is True
     state.session = SessionContext([other], {})
     ctrl.review_summary_file(current.filename)
     assert called == [current]
@@ -258,11 +257,7 @@ def test_repeated_keyboard_activation_preserves_report_link_focus(qapp):
     browser.repairRequested.connect(entries.append)
     QTest.keyClick(browser, Qt.Key_Return)
     assert entries == [""]
-    QTest.keyClick(browser, Qt.Key_Tab)
-    QTest.keyClick(browser, Qt.Key_Return)
     assert "Rich result d00" in browser.toPlainText()
-    QTest.keyClick(browser, Qt.Key_Return)
-    assert "Rich result d00" not in browser.toPlainText()
     browser.setTextCursor(browser._anchor_cursor(href="report-help:d00"))
     QTest.keyClick(browser, Qt.Key_Return)
     assert "Explanation" in pane.help_browser.toPlainText()

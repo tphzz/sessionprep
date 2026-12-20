@@ -15,41 +15,6 @@ from PySide6.QtWidgets import (
 
 from ..theme import COLORS
 
-_CARD_STYLE = f"""
-    QFrame#settingsSectionCard {{
-        background-color: #242424;
-        border: 1px solid #383838;
-        border-radius: 4px;
-    }}
-    QFrame#settingsSectionHeader {{
-        background-color: #292929;
-        border: none;
-        border-bottom: 1px solid #383838;
-        border-top-left-radius: 3px;
-        border-top-right-radius: 3px;
-    }}
-    QFrame#settingsSectionHeader[collapsed="true"] {{
-        border-bottom: none;
-        border-bottom-left-radius: 3px;
-        border-bottom-right-radius: 3px;
-    }}
-    QPushButton#sectionCollapseToggle {{
-        background: transparent;
-        border: 2px solid transparent;
-        border-radius: 2px;
-        color: {COLORS["heading"]};
-        text-align: left;
-        padding: 2px 4px;
-        font-weight: 600;
-    }}
-    QPushButton#sectionCollapseToggle:hover {{
-        background-color: #343434;
-    }}
-    QPushButton#sectionCollapseToggle[keyboardFocus="true"]:focus {{
-        border: 2px solid {COLORS["information"]};
-    }}
-"""
-
 _BADGE_STYLES: dict[str, str] = {
     "muted": (
         f"color: {COLORS['metadata']}; background-color: #323232; "
@@ -75,7 +40,6 @@ class SettingsSectionCard(QFrame):
         self._row_widgets: list[QWidget] = []
         self._extra_widgets: list[QWidget] = []
         self.setObjectName("settingsSectionCard")
-        self.setStyleSheet(_CARD_STYLE)
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -99,10 +63,10 @@ class SettingsSectionCard(QFrame):
         h_lay.setSpacing(8)
 
         self._title_label = QLabel(title, header)
+        self._title_label.setObjectName("settingsSectionTitle")
         font = QFont(self._title_label.font())
         font.setWeight(QFont.Weight.DemiBold)
         self._title_label.setFont(font)
-        self._title_label.setStyleSheet(f"color: {COLORS['heading']}; background: transparent;")
         h_lay.addWidget(self._title_label, 1)
 
         self._badge_label = QLabel("", header)
@@ -128,7 +92,9 @@ class SettingsSectionCard(QFrame):
         self._badge_label.setText(cleaned)
         self._badge_label.setVisible(bool(cleaned))
         if cleaned:
-            self._badge_label.setStyleSheet(_BADGE_STYLES.get(tone, _BADGE_STYLES["muted"]))
+            badge_css = _BADGE_STYLES.get(tone, _BADGE_STYLES["muted"])
+            if self._badge_label.styleSheet() != badge_css:
+                self._badge_label.setStyleSheet(badge_css)
 
     def add_row(self, row_widget: QWidget) -> None:
         """Append a parameter row widget to the card body."""

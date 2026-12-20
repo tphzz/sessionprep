@@ -13,9 +13,12 @@ from typing import Any
 from PySide6.QtCore import QObject, QThread, QTimer, Signal, Slot
 from shiboken6 import isValid
 
+from sessionpreplib.daw_processors.cubase import CubaseDawProcessor
+from sessionpreplib.daw_processors.cubase_signal_flow import normalize_cubase_gain_mode
 from sessionpreplib.daw_processors.dawproject import DawProjectDawProcessor
 from sessionpreplib.daw_processors.dawproject_signal_flow import (
     DawProjectTopologySummary,
+    inspect_blank_dawproject_topology,
     inspect_dawproject_template_topology,
     preview_dawproject_signal_flow,
 )
@@ -26,12 +29,21 @@ from sessionpreplib.daw_processors.protools_ptx_preview import (
     inspect_protools_template_topology,
     preview_protools_signal_flow,
 )
+from sessionpreplib.daw_processors.logic import LogicDawProcessor
+from sessionpreplib.daw_processors.logic_signal_flow import normalize_logic_gain_mode
+from sessionpreplib.daw_processors.reaper import ReaperDawProcessor
+from sessionpreplib.daw_processors.reaper_signal_flow import normalize_reaper_gain_mode
+from sessionpreplib.daw_processors.studiopro import StudioProDawProcessor
+from sessionpreplib.daw_processors.studiopro_signal_flow import (
+    TRIM_PLUGIN_INPUT_FX,
+    normalize_studiopro_gain_mode,
+)
 from sessionpreplib.models import SessionContext, TrackContext
 from sessionpreplib.signal_flow import GAIN_MODE_TRIM_AND_FADER
 
 from ..change_marker import set_tab_marker
 from ..state import WorkspaceState
-from .signal_flow_panel import SignalFlowPanel
+from .signal_flow_panel import SignalFlowPanel, _STACK_CONTENT
 
 log = logging.getLogger(__name__)
 
@@ -114,6 +126,7 @@ class SignalFlowWorker(QThread):
         processor_id: str,
         daw_kind: str = "protools",
         silent_refresh: bool = False,
+        track_order: dict[str, list[str]] | None = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
@@ -127,14 +140,134 @@ class SignalFlowWorker(QThread):
         self._folders = deepcopy(folders)
         self._options = dict(options)
         self._bus_overrides = dict(bus_overrides)
+        self._track_order = deepcopy(track_order) if track_order else {}
+
+    def _run_logic_preview(self, cb: Callable[[int, int, str], None]) -> Any:
+        is_blank = bool(self._options.get("is_blank_project", False))
+        proc = LogicDawProcessor(
+            template_path="" if is_blank else str(self._template_path),
+            fader_ceiling_db=float(self._options.get("fader_ceiling_db", 6.0)),
+            is_blank_project=is_blank,
+        )
+        proc.id = self.processor_id
+        logic_state: dict[str, Any] = {
+            "folders": self._folders,
+            "assignments": self._assignments,
+            "bus_fader_overrides": self._bus_overrides,
+        }
+        if self._track_order:
+            logic_state["track_order"] = self._track_order
+        self._session.daw_state[self.processor_id] = logic_state
+        graph = proc.preview_signal_flow(
+            self._session,
+            progress_cb=cb,
+            cancel_cb=self.isInterruptionRequested,
+        )
+        if graph is None:
+            raise RuntimeError("No assigned tracks to simulate in Logic Pro Signal Flow.")
+        return graph
+
+    def _run_studiopro_preview(self, cb: Callable[[int, int, str], None]) -> Any:
+        is_blank = bool(self._options.get("is_blank_project", False))
+        proc = StudioProDawProcessor(
+            instance_id=self.processor_id,
+            template_path="" if is_blank else str(self._template_path),
+            fader_ceiling_db=float(self._options.get("fader_ceiling_db", 10.0)),
+            is_blank_project=is_blank,
+        )
+        sp_state: dict[str, Any] = {
+            "folders": self._folders,
+            "assignments": self._assignments,
+            "bus_fader_overrides": self._bus_overrides,
+        }
+        if self._track_order:
+            sp_state["track_order"] = self._track_order
+        self._session.daw_state[self.processor_id] = sp_state
+        graph = proc.preview_signal_flow(
+            self._session,
+            progress_cb=cb,
+            cancel_cb=self.isInterruptionRequested,
+        )
+        if graph is None:
+            raise RuntimeError("No assigned tracks to simulate in Fender Studio Pro Signal Flow.")
+        return graph
+
+    def _run_cubase_preview(self, cb: Callable[[int, int, str], None]) -> Any:
+        is_blank = bool(self._options.get("is_blank_project", False))
+        proc = CubaseDawProcessor(
+            instance_id=self.processor_id,
+            template_path="" if is_blank else str(self._template_path),
+            fader_ceiling_db=float(self._options.get("fader_ceiling_db", 6.0)),
+            is_blank_project=is_blank,
+        )
+        opt_map = (
+            ("track_gain_method", "cubase_track_gain_method"),
+            ("apply_trim_gain", "cubase_apply_trim_gain"),
+            ("stage_bus_faders", "cubase_stage_bus_faders"),
+            ("auto_route_folders", "cubase_auto_route_folders"),
+            ("remove_empty_folders", "cubase_remove_empty_folders"),
+            ("apply_track_colors", "cubase_apply_track_colors"),
+        )
+        for opt_key, cfg_key in opt_map:
+            if opt_key in self._options:
+                self._session.config[cfg_key] = self._options[opt_key]
+        if "track_gain_method" not in self._options and "gain_mode" in self._options:
+            self._session.config["cubase_track_gain_method"] = self._options["gain_mode"]
+        cb_state: dict[str, Any] = {
+            "folders": self._folders,
+            "assignments": self._assignments,
+            "bus_fader_overrides": self._bus_overrides,
+        }
+        if self._track_order:
+            cb_state["track_order"] = self._track_order
+        self._session.daw_state[self.processor_id] = cb_state
+        graph = proc.preview_signal_flow(
+            self._session,
+            progress_cb=cb,
+            cancel_cb=self.isInterruptionRequested,
+        )
+        if graph is None:
+            raise RuntimeError("No assigned tracks to simulate in Cubase / Nuendo Signal Flow.")
+        return graph
 
     def _run_preview(self) -> Any:
         cb = lambda cur, tot, nm: self.progress.emit(  # noqa: E731
             cur, tot, f"Summing signal flow — evaluating {tot} nodes ({cur} / {tot}) · {nm}…"
         )
+        if self.daw_kind == "cubase":
+            return self._run_cubase_preview(cb)
+        if self.daw_kind == "studiopro":
+            return self._run_studiopro_preview(cb)
+        if self.daw_kind == "logic":
+            return self._run_logic_preview(cb)
+        if self.daw_kind == "reaper":
+            is_blank = bool(self._options.get("is_blank_project", False))
+            proc = ReaperDawProcessor(
+                instance_id=self.processor_id,
+                template_path="" if is_blank else str(self._template_path),
+                fader_ceiling_db=float(self._options.get("fader_ceiling_db", 12.0)),
+                is_blank_project=is_blank,
+            )
+            reaper_state: dict[str, Any] = {
+                "folders": self._folders,
+                "assignments": self._assignments,
+                "bus_fader_overrides": self._bus_overrides,
+            }
+            if self._track_order:
+                reaper_state["track_order"] = self._track_order
+            self._session.daw_state[self.processor_id] = reaper_state
+            graph = proc.preview_signal_flow(
+                self._session,
+                progress_cb=cb,
+                cancel_cb=self.isInterruptionRequested,
+            )
+            if graph is None:
+                raise RuntimeError("No assigned tracks to simulate in REAPER Signal Flow.")
+            return graph
         if self.daw_kind == "dawproject":
+            is_blank = bool(self._options.get("is_blank_project", False))
             return preview_dawproject_signal_flow(
-                self._template_path,
+                None if is_blank else self._template_path,
                 self._session,
                 self._assignments,
                 self._folders,
@@ -145,12 +278,14 @@ class SignalFlowWorker(QThread):
                 stage_bus_faders=bool(self._options.get("stage_bus_faders", True)),
                 pan_law_db=float(self._options.get("pan_law_db", -3.0)),
                 fader_ceiling_db=float(self._options.get("fader_ceiling_db", 6.0)),
+                is_blank_project=is_blank,
                 bus_fader_overrides=self._bus_overrides or None,
                 progress_cb=cb,
                 cancel_cb=self.isInterruptionRequested,
             )
+        is_blank_pt = bool(self._options.get("is_blank_project", False))
         return preview_protools_signal_flow(
-            self._template_path,
+            None if is_blank_pt else self._template_path,
             self._session,
             self._assignments,
             self._folders,
@@ -162,6 +297,8 @@ class SignalFlowWorker(QThread):
             group_type=str(self._options.get("group_type", "Mix/Edit")),
             stage_bus_faders=bool(self._options.get("stage_bus_faders", True)),
             pan_law_db=float(self._options.get("pan_law_db", -3.0)),
+            fader_ceiling_db=float(self._options.get("fader_ceiling_db", 12.0)),
+            is_blank_project=is_blank_pt,
             remove_unused_aux_tracks=bool(self._options.get("remove_unused_aux_tracks", True)),
             bus_fader_overrides=self._bus_overrides or None,
             progress_cb=cb,
@@ -195,6 +332,10 @@ class SignalFlowController(QObject):
         *,
         get_pt_options: Callable[[], dict[str, Any]],
         get_dp_options: Callable[[], dict[str, Any]] | None = None,
+        get_rp_options: Callable[[], dict[str, Any]] | None = None,
+        get_lp_options: Callable[[], dict[str, Any]] | None = None,
+        get_sp_options: Callable[[], dict[str, Any]] | None = None,
+        get_cb_options: Callable[[], dict[str, Any]] | None = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
@@ -203,6 +344,10 @@ class SignalFlowController(QObject):
         self._right_tabs = right_tabs
         self._get_pt_options = get_pt_options
         self._get_dp_options = get_dp_options
+        self._get_rp_options = get_rp_options
+        self._get_lp_options = get_lp_options
+        self._get_sp_options = get_sp_options
+        self._get_cb_options = get_cb_options
 
         self._worker: SignalFlowWorker | None = None
         self._topology_cache: dict[tuple[str, float, str], TemplateTopologySummary | DawProjectTopologySummary] = {}
@@ -210,6 +355,8 @@ class SignalFlowController(QObject):
         self._stale_ids: set[str] = set()
         self._cancelled_ids: set[str] = set()
         self._pending_focus_bus: str | None = None
+        self._last_shown_graph_key: tuple[Any, ...] | None = None
+        self._last_shown_graph_ref: dict[str, Any] | None = None
 
         self._override_timer = QTimer(self)
         self._override_timer.setSingleShot(True)
@@ -240,6 +387,25 @@ class SignalFlowController(QObject):
                 worker.requestInterruption()
                 worker.wait()
 
+    def _clear_shown_graph_cache(self) -> None:
+        self._last_shown_graph_key = None
+        self._last_shown_graph_ref = None
+
+    def _shown_graph_key(self, dp_id: str, opts: dict[str, Any], staging_on: bool) -> tuple[Any, ...]:
+        has_cal = bool(
+            isinstance(self._current_topology, DawProjectTopologySummary)
+            and self._current_topology.has_calibrated_donor
+        )
+        return (
+            dp_id,
+            staging_on,
+            opts.get("fader_ceiling_db"),
+            opts.get("apply_trim_gain"),
+            opts.get("gain_mode"),
+            opts.get("trim_plugin"),
+            has_cal,
+        )
+
     def clear_workspace(self) -> None:
         self._override_timer.stop()
         self.cancel_preview(wait=False, restore_ui=False)
@@ -247,6 +413,7 @@ class SignalFlowController(QObject):
         self._cancelled_ids.clear()
         self._pending_focus_bus = None
         self._current_topology = None
+        self._clear_shown_graph_cache()
         self._update_tab_chrome(None, {})
         self._panel.show_empty(assigned_count=0, folder_count=0)
         self.signal_flow_updated.emit(None)
@@ -255,6 +422,7 @@ class SignalFlowController(QObject):
         self._override_timer.stop()
         self._pending_focus_bus = None
         self._current_topology = None
+        self._clear_shown_graph_cache()
         self.cancel_preview(wait=False, restore_ui=False)
 
     def active_protools_processor(self) -> ProToolsDawProcessor | None:
@@ -265,9 +433,49 @@ class SignalFlowController(QObject):
         dp = self._state.active_daw_processor
         return dp if isinstance(dp, DawProjectDawProcessor) else None
 
-    def active_signal_flow_processor(self) -> ProToolsDawProcessor | DawProjectDawProcessor | None:
+    def active_reaper_processor(self) -> ReaperDawProcessor | None:
         dp = self._state.active_daw_processor
-        return dp if isinstance(dp, (ProToolsDawProcessor, DawProjectDawProcessor)) else None
+        return dp if isinstance(dp, ReaperDawProcessor) else None
+
+    def active_logic_processor(self) -> LogicDawProcessor | None:
+        dp = self._state.active_daw_processor
+        return dp if isinstance(dp, LogicDawProcessor) else None
+
+    def active_studiopro_processor(self) -> StudioProDawProcessor | None:
+        dp = self._state.active_daw_processor
+        return dp if isinstance(dp, StudioProDawProcessor) else None
+
+    def active_cubase_processor(self) -> CubaseDawProcessor | None:
+        dp = self._state.active_daw_processor
+        return dp if isinstance(dp, CubaseDawProcessor) else None
+
+    def active_signal_flow_processor(
+        self,
+    ) -> (
+        ProToolsDawProcessor
+        | DawProjectDawProcessor
+        | ReaperDawProcessor
+        | LogicDawProcessor
+        | StudioProDawProcessor
+        | CubaseDawProcessor
+        | None
+    ):
+        dp = self._state.active_daw_processor
+        return (
+            dp
+            if isinstance(
+                dp,
+                (
+                    ProToolsDawProcessor,
+                    DawProjectDawProcessor,
+                    ReaperDawProcessor,
+                    LogicDawProcessor,
+                    StudioProDawProcessor,
+                    CubaseDawProcessor,
+                ),
+            )
+            else None
+        )
 
     def active_daw_mode(self) -> str:
         dp = self._state.active_daw_processor
@@ -275,10 +483,78 @@ class SignalFlowController(QObject):
             return "protools"
         if isinstance(dp, DawProjectDawProcessor):
             return "dawproject"
+        if isinstance(dp, ReaperDawProcessor):
+            return "reaper"
+        if isinstance(dp, LogicDawProcessor):
+            return "logic"
+        if isinstance(dp, StudioProDawProcessor):
+            return "studiopro"
+        if isinstance(dp, CubaseDawProcessor):
+            return "cubase"
         return "basic"
 
+    def _default_cubase_options(self) -> dict[str, Any]:
+        cb = self.active_cubase_processor()
+        return {
+            "gain_mode": normalize_cubase_gain_mode(None),
+            "insert_track_trim": False,
+            "apply_trim_gain": True,
+            "stage_bus_faders": True,
+            "auto_route_folders": True,
+            "remove_empty_folders": True,
+            "fader_ceiling_db": float(cb.fader_ceiling_db) if cb else 6.0,
+            "is_blank_project": bool(cb.is_blank_project) if cb else False,
+        }
+
     def _active_options(self) -> dict[str, Any]:
-        if self.active_daw_mode() == "dawproject":
+        mode = self.active_daw_mode()
+        if mode == "cubase":
+            return self._get_cb_options() if self._get_cb_options is not None else self._default_cubase_options()
+        if mode == "studiopro":
+            if self._get_sp_options is not None:
+                return self._get_sp_options()
+            sp = self.active_studiopro_processor()
+            return {
+                "gain_mode": normalize_studiopro_gain_mode(None),
+                "insert_track_trim": False,
+                "trim_plugin": TRIM_PLUGIN_INPUT_FX,
+                "apply_trim_gain": True,
+                "stage_bus_faders": True,
+                "auto_route_folders": True,
+                "remove_empty_folders": True,
+                "fader_ceiling_db": float(sp.fader_ceiling_db) if sp else 10.0,
+                "is_blank_project": bool(sp.is_blank_project) if sp else False,
+            }
+        if mode == "logic":
+            if self._get_lp_options is not None:
+                return self._get_lp_options()
+            lp = self.active_logic_processor()
+            return {
+                "gain_mode": normalize_logic_gain_mode(None),
+                "insert_track_trim": False,
+                "apply_trim_gain": True,
+                "stage_bus_faders": True,
+                "pan_law_db": -3.0,
+                "hide_unused_stacks": True,
+                "fader_ceiling_db": float(lp.fader_ceiling_db) if lp else 6.0,
+                "is_blank_project": bool(lp.is_blank_project) if lp else False,
+            }
+        if mode == "reaper":
+            if self._get_rp_options is not None:
+                return self._get_rp_options()
+            rp = self.active_reaper_processor()
+            return {
+                "gain_mode": normalize_reaper_gain_mode(None),
+                "insert_track_trim": False,
+                "trim_plugin": "jsfx_volume",
+                "apply_trim_gain": True,
+                "stage_bus_faders": True,
+                "pan_law_db": 0.0,
+                "remove_empty_folders": True,
+                "fader_ceiling_db": float(rp.fader_ceiling_db) if rp else 12.0,
+                "is_blank_project": bool(rp.is_blank_project) if rp else False,
+            }
+        if mode == "dawproject":
             if self._get_dp_options is not None:
                 return self._get_dp_options()
             dp = self.active_dawproject_processor()
@@ -291,33 +567,44 @@ class SignalFlowController(QObject):
                 "pan_law_db": -3.0,
                 "remove_unused_buses": True,
                 "fader_ceiling_db": float(dp.fader_ceiling_db) if dp else 6.0,
+                "is_blank_project": bool(dp.is_blank_project) if dp else False,
             }
         return self._get_pt_options()
 
     def _sync_panel_daw_context(self) -> dict[str, Any]:
         mode = self.active_daw_mode()
         opts = self._active_options()
-        ceil = float(opts.get("fader_ceiling_db", 6.0)) if mode == "dawproject" else 12.0
+        default_ceil = 6.0 if mode in ("dawproject", "logic", "cubase") else (10.0 if mode == "studiopro" else 12.0)
+        ceil = float(opts.get("fader_ceiling_db", default_ceil))
         topo = self._current_topology
         has_cal = bool(isinstance(topo, DawProjectTopologySummary) and topo.has_calibrated_donor)
-        eff_apply = (
-            bool(opts.get("apply_trim_gain", True)) and has_cal
-            if mode == "dawproject"
-            else False
-        )
+        if mode in ("reaper", "logic", "studiopro", "cubase"):
+            eff_apply = bool(opts.get("apply_trim_gain", True))
+        elif mode == "dawproject":
+            eff_apply = bool(opts.get("apply_trim_gain", True)) and has_cal
+        else:
+            eff_apply = False
         self._panel.set_daw_context(
             mode,
             fader_ceiling_db=ceil,
             apply_trim_gain=eff_apply,
             gain_mode=str(opts.get("gain_mode", "")),
+            trim_plugin=str(opts.get("trim_plugin", "")),
         )
         return opts
 
     def _active_template_path(self) -> Path | None:
         dp = self.active_signal_flow_processor()
         if isinstance(dp, ProToolsDawProcessor):
-            return dp.resolve_template_ptxt_path()
+            return None if dp.is_blank_project else dp.resolve_template_ptxt_path()
         if isinstance(dp, DawProjectDawProcessor):
+            if dp.is_blank_project:
+                return None
+            raw = (dp.template_path or "").strip()
+            return Path(raw) if raw else None
+        if isinstance(dp, (ReaperDawProcessor, LogicDawProcessor, StudioProDawProcessor, CubaseDawProcessor)):
+            if dp.is_blank_project:
+                return None
             raw = (dp.template_path or "").strip()
             return Path(raw) if raw else None
         return None
@@ -332,8 +619,24 @@ class SignalFlowController(QObject):
 
     def refresh_template_topology(self) -> TemplateTopologySummary | DawProjectTopologySummary | None:
         dp = self.active_signal_flow_processor()
-        if dp is None:
+        if dp is None or isinstance(
+            dp, (ReaperDawProcessor, LogicDawProcessor, StudioProDawProcessor, CubaseDawProcessor)
+        ):
             self._current_topology = None
+            return None
+        if isinstance(dp, DawProjectDawProcessor) and dp.is_blank_project:
+            session = self._state.session
+            if session is None:
+                self._current_topology = None
+                return None
+            dp_trim = str(self._state.flat_config().get("dawproject_trim_plugin", "auto") or "auto")
+            folders = list((session.daw_state.get(dp.id) or {}).get("folders") or ())
+            self._current_topology = inspect_blank_dawproject_topology(session, folders, trim_plugin=dp_trim)
+            self.topology_updated.emit(self._current_topology)
+            return self._current_topology
+        if isinstance(dp, ProToolsDawProcessor) and dp.is_blank_project:
+            self._current_topology = None
+            self.topology_updated.emit(None)
             return None
         tpl_path = self._active_template_path()
         if tpl_path is None or not tpl_path.is_file():
@@ -383,6 +686,7 @@ class SignalFlowController(QObject):
         if assigned == 0:
             dp_state.pop("signal_flow", None)
             self._stale_ids.discard(dp.id)
+            self._clear_shown_graph_cache()
             self._panel.show_empty(assigned_count=0, folder_count=0)
             self._update_tab_chrome(None, {})
             self.signal_flow_updated.emit(None)
@@ -401,12 +705,14 @@ class SignalFlowController(QObject):
                     staging_enabled=staging_on,
                 )
         else:
+            self._clear_shown_graph_cache()
             self._panel.show_empty(assigned_count=assigned, folder_count=folders, template_name=self._current_template_name())
             self._update_tab_chrome(None, {}, staging_enabled=bool(self._active_options().get("stage_bus_faders", True)))
 
     def sync_from_session(self) -> None:
         dp = self.active_signal_flow_processor()
         if dp is None:
+            self._clear_shown_graph_cache()
             self._update_tab_chrome(None, {})
             return
         if self._state.session is not None:
@@ -419,9 +725,18 @@ class SignalFlowController(QObject):
         opts = self._sync_panel_daw_context()
         staging_on = bool(opts.get("stage_bus_faders", True))
         if isinstance(graph_dict, dict):
-            self._panel.show_graph(graph_dict, staging_enabled=staging_on)
+            shown_key = self._shown_graph_key(dp.id, opts, staging_on)
+            if (
+                self._panel.stack.currentIndex() != _STACK_CONTENT
+                or self._last_shown_graph_ref is not graph_dict
+                or shown_key != self._last_shown_graph_key
+            ):
+                self._panel.show_graph(graph_dict, staging_enabled=staging_on)
+                self._last_shown_graph_ref = graph_dict
+                self._last_shown_graph_key = shown_key
             self._panel.set_stale(dp.id in self._stale_ids)
         else:
+            self._clear_shown_graph_cache()
             assigned, folders = self._assignment_counts()
             self._panel.show_empty(assigned_count=assigned, folder_count=folders, template_name=self._current_template_name())
         self._update_tab_chrome(
@@ -443,7 +758,14 @@ class SignalFlowController(QObject):
         staging_on = bool(opts.get("stage_bus_faders", True))
         if isinstance(graph_dict, dict):
             self._panel.show_graph(graph_dict, staging_enabled=staging_on)
+            if dp is not None:
+                self._last_shown_graph_ref = graph_dict
+                self._last_shown_graph_key = self._shown_graph_key(dp.id, opts, staging_on)
+            else:
+                self._clear_shown_graph_cache()
             self._panel.set_stale(False)
+        else:
+            self._clear_shown_graph_cache()
         self._update_tab_chrome(graph_dict, overrides if staging_on else {}, staging_enabled=staging_on)
         self.signal_flow_updated.emit(graph_dict if isinstance(graph_dict, dict) else None)
 
@@ -474,16 +796,33 @@ class SignalFlowController(QObject):
         opts = self._sync_panel_daw_context()
         assigned, _ = self._assignment_counts()
         if assigned == 0:
+            self._clear_shown_graph_cache()
             self._panel.show_empty(assigned_count=0, folder_count=0)
             return
         tpl_path = self._active_template_path()
-        if tpl_path is None or not tpl_path.is_file():
-            detail = (
-                f"Could not locate .dawproject template '{tpl_path or dp.name}'. Check the template path in DAWproject preferences."
-                if isinstance(dp, DawProjectDawProcessor)
-                else f"Could not locate '{tpl_path or dp.name}'. Routing & Folders remains usable via PTSL cache, "
-                "and Create will still inspect the saved .ptx during transfer."
-            )
+        is_blank = bool(getattr(dp, "is_blank_project", False))
+        tpl_exists = (
+            (tpl_path is not None and tpl_path.is_dir())
+            if isinstance(dp, LogicDawProcessor)
+            else (tpl_path is not None and tpl_path.is_file())
+        )
+        if not is_blank and not tpl_exists:
+            if isinstance(dp, CubaseDawProcessor):
+                detail = f"Could not locate .cpr template '{tpl_path or dp.name}'. Check the template path in Cubase / Nuendo preferences."
+            elif isinstance(dp, StudioProDawProcessor):
+                detail = f"Could not locate .song template '{tpl_path or dp.name}'. Check the template path in Fender Studio Pro preferences."
+            elif isinstance(dp, LogicDawProcessor):
+                detail = f"Could not locate .logicx template '{tpl_path or dp.name}'. Check the template path in Logic Pro preferences."
+            elif isinstance(dp, ReaperDawProcessor):
+                detail = f"Could not locate .rpp template '{tpl_path or dp.name}'. Check the template path in REAPER preferences."
+            elif isinstance(dp, DawProjectDawProcessor):
+                detail = f"Could not locate .dawproject template '{tpl_path or dp.name}'. Check the template path in DAWproject preferences."
+            else:
+                detail = (
+                    f"Could not locate '{tpl_path or dp.name}'. Routing & Folders remains usable via PTSL cache, "
+                    "and Create will still inspect the saved .ptx during session assembly."
+                )
+            self._clear_shown_graph_cache()
             self._panel.show_error("Offline Signal Flow preview unavailable — template file not found", detail)
             return
         self._override_timer.stop()
@@ -492,10 +831,10 @@ class SignalFlowController(QObject):
         dp_state = self._dp_state()
         snapshot = _snapshot_session_for_preview(session, self._state.flat_config())
         worker = SignalFlowWorker(
-            tpl_path, snapshot, dp_state.get("assignments") or {}, dp_state.get("folders") or [],
+            tpl_path if tpl_path is not None else Path(), snapshot, dp_state.get("assignments") or {}, dp_state.get("folders") or [],
             opts, dp_state.get("bus_fader_overrides") or {},
             session_ref=session, processor_id=dp.id, daw_kind=self.active_daw_mode(),
-            silent_refresh=silent, parent=self,
+            silent_refresh=silent, track_order=dp_state.get("track_order") or None, parent=self,
         )
         worker.progress.connect(self._on_worker_progress)
         worker.completed.connect(self._on_worker_completed)
@@ -504,6 +843,7 @@ class SignalFlowController(QObject):
         worker.finished.connect(worker.deleteLater)
         self._worker = worker
         if not silent:
+            self._clear_shown_graph_cache()
             self._panel.show_busy(0, 0, "Summing template signal flow…")
         worker.start()
 
@@ -542,6 +882,7 @@ class SignalFlowController(QObject):
         worker = self._matches_active_worker(self.sender())
         if worker is None or worker.silent_refresh:
             return
+        self._clear_shown_graph_cache()
         self._panel.show_busy(current, total, message)
 
     @Slot(object)
@@ -560,6 +901,8 @@ class SignalFlowController(QObject):
         focus_bus = self._pending_focus_bus
         self._pending_focus_bus = None
         self._panel.show_graph(graph_dict, staging_enabled=staging_on, focus_bus=focus_bus)
+        self._last_shown_graph_ref = graph_dict
+        self._last_shown_graph_key = self._shown_graph_key(worker.processor_id, opts, staging_on)
         self._panel.set_stale(False)
         self._update_tab_chrome(graph_dict, pruned if staging_on else {}, staging_enabled=staging_on)
         self.signal_flow_updated.emit(graph_dict)
@@ -570,6 +913,7 @@ class SignalFlowController(QObject):
             return
         self._worker = None
         self._pending_focus_bus = None
+        self._clear_shown_graph_cache()
         self._panel.show_error(title, detail)
 
     @Slot()

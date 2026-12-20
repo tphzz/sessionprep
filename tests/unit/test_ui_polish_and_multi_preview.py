@@ -264,20 +264,26 @@ def test_report_browser_mouse_click_does_not_select_finding_text_while_keyboard_
         summary="Track length differs from session length",
         data={"length_diff_sec": 2.5},
     )
-    browser.present_track(track, SessionContext(tracks=[track], config={}))
-    hrefs = [href for href in browser._anchor_positions if href.startswith("report-details:")]
-    assert hrefs, "Expected clickable finding detail link"
+    from sessionpreplib.detectors.length_consistency import LengthConsistencyDetector
+
+    det = LengthConsistencyDetector()
+    det.configure({})
+    browser.present_track(track, SessionContext(tracks=[track], config={}, detectors=[det]))
+    hrefs = [href for href in browser._anchor_positions if href.startswith("report-help:")]
+    assert hrefs, "Expected clickable finding Help link"
     href = hrefs[0]
-    key = href.split(":", 1)[1]
     url = QUrl(href)
+    seen: list[str] = []
+    browser.helpRequested.connect(seen.append)
 
     browser.activate_report_link(url)
-    assert key in browser._states[browser._track_key]
+    assert seen == ["length_consistency"]
     assert not browser.textCursor().hasSelection()
 
-    browser.activate_report_link(url, from_keyboard=True)
-    assert key not in browser._states[browser._track_key]
+    assert browser.focus_report_link("report-help", "length_consistency", select=True)
     assert browser.textCursor().hasSelection()
+    browser.activate_report_link(url, from_keyboard=True)
+    assert seen == ["length_consistency", "length_consistency"]
 
 
 def test_signal_flow_busy_does_not_preselect_cancel_and_keyboard_focus_tracks_input_mode() -> None:

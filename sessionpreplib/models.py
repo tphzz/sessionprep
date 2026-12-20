@@ -20,6 +20,37 @@ VALID_GAIN_STAGING_MODES: frozenset[str] = frozenset({
     GAIN_STAGING_OFF,
 })
 
+TRIAGE_OPEN = "open"
+TRIAGE_ACCEPTED = "accepted"
+TRIAGE_DAW_WORK = "daw_work"
+TRIAGE_FALSE_DETECTION = "false_detection"
+TRIAGE_STATUS_ORDER: tuple[str, ...] = (
+    TRIAGE_OPEN,
+    TRIAGE_ACCEPTED,
+    TRIAGE_DAW_WORK,
+    TRIAGE_FALSE_DETECTION,
+)
+VALID_TRIAGE_STATUSES: frozenset[str] = frozenset(TRIAGE_STATUS_ORDER)
+
+TriageKey = tuple[str | None, str]
+
+
+@dataclass(frozen=True, slots=True)
+class DetectionTriageEntry:
+    """Persisted user triage decision and optional note for one finding."""
+
+    status: str = TRIAGE_OPEN
+    comment: str = ""
+    override_auto: bool = False
+
+    def __post_init__(self) -> None:
+        if self.status not in VALID_TRIAGE_STATUSES:
+            raise ValueError(f"Invalid triage status: {self.status!r}")
+
+    def is_default(self) -> bool:
+        """Return True when the entry carries no user decision or comment."""
+        return self.status == TRIAGE_OPEN and not self.comment and not self.override_auto
+
 
 class ConfigError(Exception):
     """Raised when configuration validation fails."""
@@ -85,6 +116,7 @@ class ParamSpec:
     widget_hint: str | None = None   # rendering hint for the GUI widget factory (never read by the library)
     group: str | None = None         # optional semantic section card title in GUI
     help: ParamHelp | None = None    # optional structured behavioral documentation
+    gui_hidden: bool = False         # True → omitted from GUI forms while preserved in config/presets
 
 
 class Severity(Enum):
@@ -129,6 +161,10 @@ class IssueLocation:
     description: str
     freq_min_hz: float | None = None
     freq_max_hz: float | None = None
+    badge_text: str | None = None
+    intensity: float | None = None
+    tooltip_title: str | None = None
+    tooltip_detail: str | None = None
 
 
 @dataclass
@@ -223,6 +259,58 @@ class ProToolsDawState(TypedDict, total=False):
 
 class DawprojectDawState(TypedDict, total=False):
     """Persisted per-instance state for DAWproject templates in ``SessionContext.daw_state``."""
+
+    folders: list[dict[str, Any]]
+    assignments: dict[str, str]
+    track_order: dict[str, list[str]]
+    bus_fader_overrides: dict[str, float]
+    strip_overrides: dict[str, dict[str, Any]]
+    signal_flow: dict[str, Any] | None
+    template_path: str
+    output_path: str
+
+
+class ReaperDawState(TypedDict, total=False):
+    """Persisted per-instance state for REAPER templates / Blank Project in ``SessionContext.daw_state``."""
+
+    folders: list[dict[str, Any]]
+    assignments: dict[str, str]
+    track_order: dict[str, list[str]]
+    bus_fader_overrides: dict[str, float]
+    strip_overrides: dict[str, dict[str, Any]]
+    signal_flow: dict[str, Any] | None
+    template_path: str
+    output_path: str
+
+
+class LogicDawState(TypedDict, total=False):
+    """Persisted per-instance state for Logic Pro templates / Blank Project in ``SessionContext.daw_state``."""
+
+    folders: list[dict[str, Any]]
+    assignments: dict[str, str]
+    track_order: dict[str, list[str]]
+    bus_fader_overrides: dict[str, float]
+    strip_overrides: dict[str, dict[str, Any]]
+    signal_flow: dict[str, Any] | None
+    template_path: str
+    output_path: str
+
+
+class StudioProDawState(TypedDict, total=False):
+    """Persisted per-instance state for Fender Studio Pro templates / Blank Project in ``SessionContext.daw_state``."""
+
+    folders: list[dict[str, Any]]
+    assignments: dict[str, str]
+    track_order: dict[str, list[str]]
+    bus_fader_overrides: dict[str, float]
+    strip_overrides: dict[str, dict[str, Any]]
+    signal_flow: dict[str, Any] | None
+    template_path: str
+    output_path: str
+
+
+class CubaseDawState(TypedDict, total=False):
+    """Persisted per-instance state for Cubase / Nuendo templates / Blank Project in ``SessionContext.daw_state``."""
 
     folders: list[dict[str, Any]]
     assignments: dict[str, str]
@@ -370,6 +458,7 @@ class SessionContext:
     execution_receipts: ExecutionReceipts = field(default_factory=ExecutionReceipts)
     preserve_incoming_balance: bool = True
     gain_staging_mode: str = GAIN_STAGING_PRESERVE_MIX
+    detection_triage: dict[TriageKey, DetectionTriageEntry] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if self.gain_staging_mode not in VALID_GAIN_STAGING_MODES:

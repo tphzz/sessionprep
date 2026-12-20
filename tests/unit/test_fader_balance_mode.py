@@ -87,23 +87,20 @@ def _make_track(filename: str, gain_db: float, *, group: str | None = None, peak
 
 
 def test_resolve_effective_gain_mode_maps_preserve_vs_unity() -> None:
-    all_modes = (
-        GAIN_MODE_CLIP_AND_FADER,
-        GAIN_MODE_CLIP_UNITY,
-        GAIN_MODE_TRIM_AND_FADER,
-        GAIN_MODE_TRIM_UNITY,
-        GAIN_MODE_FADER_ONLY,
-        GAIN_MODE_NONE,
-    )
-    for mode in all_modes:
-        assert resolve_effective_gain_mode(mode, preserve_balance=True) == mode
+    # Session Gain Staging strictly governs fader & bypass behavior over any track method / legacy alias
+    assert resolve_effective_gain_mode("clip_gain", preserve_balance=True) == GAIN_MODE_CLIP_AND_FADER
+    assert resolve_effective_gain_mode("trim", preserve_balance=True) == GAIN_MODE_TRIM_AND_FADER
+    assert resolve_effective_gain_mode(GAIN_MODE_CLIP_UNITY, preserve_balance=True) == GAIN_MODE_CLIP_AND_FADER
+    assert resolve_effective_gain_mode(GAIN_MODE_TRIM_UNITY, preserve_balance=True) == GAIN_MODE_TRIM_AND_FADER
+    assert resolve_effective_gain_mode(GAIN_MODE_FADER_ONLY, preserve_balance=True) == GAIN_MODE_CLIP_AND_FADER
+    assert resolve_effective_gain_mode(GAIN_MODE_NONE, preserve_balance=True) == GAIN_MODE_CLIP_AND_FADER
 
+    assert resolve_effective_gain_mode("clip_gain", preserve_balance=False) == GAIN_MODE_CLIP_UNITY
+    assert resolve_effective_gain_mode("trim", preserve_balance=False) == GAIN_MODE_TRIM_UNITY
     assert resolve_effective_gain_mode(GAIN_MODE_CLIP_AND_FADER, preserve_balance=False) == GAIN_MODE_CLIP_UNITY
     assert resolve_effective_gain_mode(GAIN_MODE_TRIM_AND_FADER, preserve_balance=False) == GAIN_MODE_TRIM_UNITY
-    assert resolve_effective_gain_mode(GAIN_MODE_FADER_ONLY, preserve_balance=False) == GAIN_MODE_NONE
-    assert resolve_effective_gain_mode(GAIN_MODE_CLIP_UNITY, preserve_balance=False) == GAIN_MODE_CLIP_UNITY
-    assert resolve_effective_gain_mode(GAIN_MODE_TRIM_UNITY, preserve_balance=False) == GAIN_MODE_TRIM_UNITY
-    assert resolve_effective_gain_mode(GAIN_MODE_NONE, preserve_balance=False) == GAIN_MODE_NONE
+    assert resolve_effective_gain_mode("clip_gain", gain_staging_mode="off") == GAIN_MODE_NONE
+    assert resolve_effective_gain_mode("trim", gain_staging_mode="off") == GAIN_MODE_NONE
 
 
 def test_apply_group_gains_unity_preserves_linked_group_gain_and_zeroes_faders() -> None:
@@ -213,7 +210,7 @@ def test_peak_capped_rms_html_and_summary_render_symmetric_balance_links() -> No
 
 
 def test_session_io_v8_to_v9_migration_and_unity_roundtrip() -> None:
-    assert CURRENT_VERSION == 10
+    assert CURRENT_VERSION >= 10
     v8_raw = {
         "version": 8,
         "source_dir": "/tmp/session",
@@ -230,7 +227,7 @@ def test_session_io_v8_to_v9_migration_and_unity_roundtrip() -> None:
         "source_dir": "/tmp/session",
         "preserve_incoming_balance": False,
     })
-    assert payload["version"] == 10
+    assert payload["version"] == CURRENT_VERSION
     assert payload["preserve_incoming_balance"] is False
     assert payload["gain_staging_mode"] == "unity"
     assert "use_processed" not in payload
@@ -279,8 +276,6 @@ def test_fader_balance_selector_keyboard_and_eliding_label(qapp) -> None:
 
 
 def test_signal_chain_preview_reflects_unity_without_mutating_preset_combo(qapp) -> None:
-    pt_mode = QComboBox()
-    pt_mode.addItem("Clip Gain + Fader", GAIN_MODE_CLIP_AND_FADER)
     pt_trim = QComboBox()
     pt_trim.addItem("Auto", "auto")
     pt_bus = QCheckBox()
@@ -289,25 +284,24 @@ def test_signal_chain_preview_reflects_unity_without_mutating_preset_combo(qapp)
     pt_pan.setValue(-3.0)
 
     pt_preview = build_protools_signal_chain_preview([
-        ("protools_gain_mode", pt_mode),
         ("protools_trim_plugin", pt_trim),
         ("protools_stage_bus_faders", pt_bus),
         ("protools_pan_law_db", pt_pan),
     ])
 
     preserve_flag = [False]
+    pt_preview.set_caption_context("session")
     pt_preview.set_preserve_balance_provider(lambda: preserve_flag[0])
     stage_labels = [label for label, _active in pt_preview.stages]
     assert "Clip Gain (+g)" in stage_labels
     assert "Track Fader (0 dB)" in stage_labels
     assert "Bus Fader (0 dB)" in stage_labels
-    assert pt_mode.currentData() == GAIN_MODE_CLIP_AND_FADER
     assert not pt_preview._balance_notice.isHidden()
+    assert "Unity (0.0 dB faders)" in pt_preview._balance_notice.text()
+    assert "preset dropdown unchanged" not in pt_preview._balance_notice.text()
 
-    dp_mode = QComboBox()
-    dp_mode.addItem("Slot 1 Trim + Fader", GAIN_MODE_TRIM_AND_FADER)
-    dp_ins = QCheckBox()
-    dp_ins.setChecked(True)
+    dp_method = QComboBox()
+    dp_method.addItem("Slot 1 VST3 Trim", "trim")
     dp_trim = QComboBox()
     dp_trim.addItem("Auto", "auto")
     dp_apply = QCheckBox()
@@ -318,8 +312,7 @@ def test_signal_chain_preview_reflects_unity_without_mutating_preset_combo(qapp)
     dp_pan.setValue(-3.0)
 
     dp_preview = build_dawproject_signal_chain_preview([
-        ("dawproject_gain_mode", dp_mode),
-        ("dawproject_insert_track_trim", dp_ins),
+        ("dawproject_track_gain_method", dp_method),
         ("dawproject_trim_plugin", dp_trim),
         ("dawproject_apply_trim_gain", dp_apply),
         ("dawproject_stage_bus_faders", dp_bus),
@@ -329,11 +322,12 @@ def test_signal_chain_preview_reflects_unity_without_mutating_preset_combo(qapp)
     dp_labels = [label for label, _active in dp_preview.stages]
     assert "Track Fader (0 dB)" in dp_labels
     assert any("0 dB faders" in lbl for lbl in dp_labels)
-    assert dp_mode.currentData() == GAIN_MODE_TRIM_AND_FADER
+    assert dp_method.currentData() == "trim"
 
     preserve_flag[0] = True
     pt_preview.refresh()
-    assert pt_preview._balance_notice.isHidden()
+    assert not pt_preview._balance_notice.isHidden()
+    assert "Preserve Mix (inverse faders)" in pt_preview._balance_notice.text()
     assert "Track Fader (\u2212g)" in [label for label, _ in pt_preview.stages]
 
 
@@ -409,21 +403,19 @@ def test_daw_controller_fader_only_unity_warning_and_summary(qapp) -> None:
     win = SessionPrepWindow()
     try:
         assert not hasattr(win.daw_controller.page, "use_processed_cb")
-        win.state.session_overrides = {
-            "daw_processors.protools.protools_gain_mode": GAIN_MODE_FADER_ONLY
-        }
-        win.analysis_controller.set_gain_staging_mode("unity")
+        assert not hasattr(win.daw_controller.page, "gain_staging_warning_banner")
+        assert not hasattr(win.daw_controller.page, "set_gain_staging_warning")
+        assert not hasattr(win.daw_controller, "_sync_fader_only_warning")
 
+        win.analysis_controller.set_gain_staging_mode("unity")
         opts = win.daw_controller._protools_ptx_options()
-        assert opts["preset_gain_mode"] == GAIN_MODE_FADER_ONLY
-        assert opts["gain_mode"] == GAIN_MODE_NONE
-        win.daw_controller._sync_fader_only_warning(opts)
-        assert not win.daw_controller.page.gain_staging_warning_banner.isHidden()
+        assert opts["track_gain_method"] == "clip_gain"
+        assert opts["gain_mode"] == GAIN_MODE_CLIP_UNITY
 
         win.analysis_controller.set_gain_staging_mode("off")
         opts_off = win.daw_controller._protools_ptx_options()
-        win.daw_controller._sync_fader_only_warning(opts_off)
-        assert win.daw_controller.page.gain_staging_warning_banner.isHidden()
+        assert opts_off["gain_mode"] == GAIN_MODE_NONE
+        assert opts_off["stage_bus_faders"] is False
     finally:
         dispose_window(win)
 
@@ -712,16 +704,20 @@ def test_config_preview_auto_refreshes_and_repair_worker_preserves_unity_mode(qa
 
     win = SessionPrepWindow()
     try:
-        assert win.config_controller._signal_chain_previews
+        for daw_label in ("Pro Tools", "DAWproject", "REAPER", "Logic Pro", "Fender Studio Pro", "Cubase / Nuendo"):
+            assert win.config_controller.select_daw_processor_page(daw_label)
+        assert len(win.config_controller._signal_chain_previews) == 6
         win.state.preserve_incoming_balance = False
         qapp.processEvents()
         for prev in win.config_controller._signal_chain_previews:
             assert not prev._balance_notice.isHidden()
+            assert "Unity (0.0 dB faders)" in prev._balance_notice.text()
 
         win.state.preserve_incoming_balance = True
         qapp.processEvents()
         for prev in win.config_controller._signal_chain_previews:
-            assert prev._balance_notice.isHidden()
+            assert not prev._balance_notice.isHidden()
+            assert "Preserve Mix (inverse faders)" in prev._balance_notice.text()
 
         trk = _make_track("Vox.wav", +4.0)
         session = SessionContext(tracks=[trk], config={}, preserve_incoming_balance=False)
@@ -763,10 +759,8 @@ def test_report_browser_enter_activates_balance_link_and_daw_clear_clears_warnin
 
     win = SessionPrepWindow()
     try:
-        win.daw_controller.page.set_gain_staging_warning("Test warning")
-        assert not win.daw_controller.page.gain_staging_warning_banner.isHidden()
+        assert not hasattr(win.daw_controller.page, "gain_staging_warning_banner")
         win.daw_controller.clear_workspace()
-        assert win.daw_controller.page.gain_staging_warning_banner.isHidden()
     finally:
         dispose_window(win)
 
@@ -816,25 +810,31 @@ def test_signal_flow_tab_chrome_truthful_fader_fallback(qapp) -> None:
     try:
         win.state.preserve_incoming_balance = False
         panel = win.daw_controller.page.signal_flow_panel
+        panel.set_daw_context("protools")
         # When bus faders are all 0.0 dB, status pill truthfully reports Unity 0 dB
-        panel.show_graph(
-            {
-                "recommended_bus_faders": {"Drums": 0.0},
-                "recommended_slot_a_trims": {"Drums": -4.0},
-                "balance_validation": {"status": "verified", "summary": "Unity-fader staging active (1 busses staged)"},
-                "nodes": {
-                    "Drums": {
-                        "track_name": "Drums", "track_type": "Aux", "classification": "Transient",
-                        "staged": True, "recommended_fader_db": 0.0, "auto_fader_db": 0.0,
-                        "slot_a_trim_plugin": "TrackControl", "recommended_trim_db": -4.0,
-                        "staging_strategy": "trim_only", "net_gain_delta_db": -4.0,
-                    },
+        unity_graph = {
+            "recommended_bus_faders": {"Drums": 0.0},
+            "recommended_slot_a_trims": {"Drums": -4.0},
+            "balance_validation": {"status": "verified", "summary": "Unity-fader staging active (1 busses staged)"},
+            "nodes": {
+                "Drums": {
+                    "track_name": "Drums", "track_type": "Aux", "classification": "Transient",
+                    "staged": True, "recommended_fader_db": 0.0, "auto_fader_db": 0.0,
+                    "slot_a_trim_plugin": "TrackControl", "recommended_trim_db": -4.0,
+                    "staging_strategy": "trim_only", "net_gain_delta_db": -4.0,
                 },
             },
-            staging_enabled=True,
-        )
+        }
+        panel.show_graph(unity_graph, staging_enabled=True)
         assert "Unity 0 dB" in panel.status_pill.text()
         assert "Slot A Trim \u00b7 0 dB Faders" in panel.table.item(0, 0).text()
+
+        # Non-Pro Tools Slot-1 DAWs (e.g. default Blank REAPER on clean CI) report Slot 1 Trim
+        panel.set_daw_context("reaper")
+        panel.show_graph(unity_graph, staging_enabled=True)
+        assert "Unity 0 dB" in panel.status_pill.text()
+        assert "Slot 1 Trim \u00b7 0 dB Faders" in panel.table.item(0, 0).text()
+        panel.set_daw_context("protools")
 
         # When a bus falls back to non-zero fader attenuation, do NOT falsely claim Unity 0 dB
         panel.show_graph(

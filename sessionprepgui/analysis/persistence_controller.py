@@ -34,6 +34,7 @@ from sessionpreplib.models import (
 from sessionpreplib.pipeline import Pipeline
 from sessionpreplib.processors import default_processors
 from sessionpreplib.rendering import build_diagnostic_summary
+from sessionpreplib.triage import collect_active_triage_keys, prune_stale_triage_entries
 
 from ..prefs.config_pages import _config_section_values
 from ..session.io import (
@@ -61,7 +62,7 @@ from ..waveform.peakcache import get_source_mtime, load_peaks, peak_source_key, 
 from .analysis_controller import repair_settings_can_apply
 
 if TYPE_CHECKING:
-    from ..daw.controller import DawTransferController
+    from ..daw.controller import SessionAssemblyController
     from ..detail.controller import TrackDetailController
     from ..topology.controller import TopologyController
     from ..tracks.groups_controller import GroupsController
@@ -105,7 +106,7 @@ class SessionPersistenceController(QObject):
         *,
         phase2_page: Phase2Page,
         topology_ctrl: TopologyController,
-        daw_ctrl: DawTransferController,
+        daw_ctrl: SessionAssemblyController,
         detail_ctrl: TrackDetailController,
         table_ctrl: TrackTableController,
         groups_ctrl: GroupsController,
@@ -295,6 +296,14 @@ class SessionPersistenceController(QObject):
         if session:
             session.project_name = self._daw_ctrl.page.project_name_edit.text().strip()
         active_dp = self._state.active_daw_processor
+        triage_to_save = (
+            prune_stale_triage_entries(
+                session.detection_triage,
+                collect_active_triage_keys(session, self._state.summary),
+            )
+            if session and session.detection_triage
+            else {}
+        )
         return {
             "source_dir": self._state.source_dir,
             "active_config_preset": self._state.active_config_preset_name,
@@ -318,6 +327,7 @@ class SessionPersistenceController(QObject):
             "preserve_incoming_balance": self._state.preserve_incoming_balance,
             "gain_staging_mode": self._state.gain_staging_mode,
             "project_name": session.project_name if session else "",
+            "detection_triage": triage_to_save,
         }
 
     @Slot()
@@ -465,6 +475,7 @@ class SessionPersistenceController(QObject):
             base_transfer_manifest=data.get("base_transfer_manifest", []),
             project_name=data.get("project_name", ""),
             gain_staging_mode=gs_mode,
+            detection_triage=dict(data.get("detection_triage") or {}),
         )
         return session, analysis_changed, repair_defaults_changed
 

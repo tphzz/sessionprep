@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
-from PySide6.QtCore import QObject, Signal, Slot
+from PySide6.QtCore import QObject, QSize, Signal, Slot
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -15,8 +15,8 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMessageBox,
+    QSizePolicy,
     QSpinBox,
-    QStackedWidget,
     QTreeWidget,
     QVBoxLayout,
     QWidget,
@@ -31,11 +31,17 @@ from sessionpreplib.processors import default_processors
 from sessionpreplib.rendering import build_diagnostic_summary
 
 from ..change_marker import MARKER_COLUMN_WIDTH, set_item_marker, set_tab_marker
-from ..controls import content_splitter, fit_navigation_pane, inset_pane, settings_scroll_area
-from ..prefs.config_pages import _config_section_values
+from ..controls import (
+    GainStagingSelector,
+    content_splitter,
+    fit_navigation_pane,
+    inset_pane,
+)
+from ..prefs.config_pages import _config_section_values, load_section_widgets
 from ..prefs.help_controller import SettingsHelpController
+from ..prefs.lazy_pages import LazyConfigPageBook, LazyStackedWidget
 from ..prefs.param_form import ConfigResetButton, _read_widget, _set_widget_value
-from ..prefs.param_widgets import build_config_pages, load_config_widgets
+from ..prefs.param_widgets import load_config_widgets
 from ..settings import build_defaults, save_config
 from ..shell import MainWindowShell
 from ..state import WorkspaceState
@@ -49,6 +55,91 @@ from .analysis_controller import repair_settings_can_apply
 
 if TYPE_CHECKING:
     from PySide6.QtWidgets import QTabWidget
+
+
+class _ResponsiveSessionConfigHeader(QWidget):
+    """Phase 2 Session Config header that wraps the Gain Staging control below 660 px."""
+
+    WRAP_BREAKPOINT_PX = 660
+
+    def __init__(
+        self,
+        preset_group: QWidget,
+        gs_group: QWidget,
+        reset_btn: QWidget,
+        tools_row: QHBoxLayout,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._preset_group = preset_group
+        self._gs_group = gs_group
+        self._reset_btn = reset_btn
+        self._wrapped: bool | None = None
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 4)
+        outer.setSpacing(4)
+
+        self._row1 = QHBoxLayout()
+        self._row1.setContentsMargins(0, 0, 0, 0)
+        self._row1.setSpacing(8)
+        self._row1.addWidget(self._preset_group, 0)
+        self._row1.addWidget(self._gs_group, 0)
+        self._row1.addStretch(1)
+        self._row1.addWidget(self._reset_btn, 0)
+        outer.addLayout(self._row1)
+
+        self._wrap_container = QWidget(self)
+        self._wrap_row = QHBoxLayout(self._wrap_container)
+        self._wrap_row.setContentsMargins(0, 0, 0, 0)
+        self._wrap_row.setSpacing(6)
+        self._wrap_row.addStretch(1)
+        self._wrap_container.hide()
+        outer.addWidget(self._wrap_container)
+
+        outer.addLayout(tools_row)
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
+
+    def minimumSizeHint(self) -> QSize:
+        base = super().minimumSizeHint()
+        row1_wrapped_w = (
+            self._preset_group.minimumSizeHint().width()
+            + self._reset_btn.minimumSizeHint().width()
+            + self._row1.spacing()
+        )
+        gs_w = self._gs_group.minimumSizeHint().width()
+        return QSize(max(row1_wrapped_w, gs_w), base.height())
+
+    @property
+    def is_wrapped(self) -> bool:
+        return bool(self._wrapped)
+
+    def apply_wrap_for_width(self, width: int) -> None:
+        want_wrap = 0 < width < self.WRAP_BREAKPOINT_PX
+        if want_wrap == self._wrapped:
+            return
+        self._wrapped = want_wrap
+        if want_wrap:
+            self._row1.removeWidget(self._gs_group)
+            self._gs_group.setParent(self._wrap_container)
+            self._wrap_row.insertWidget(0, self._gs_group, 0)
+            self._gs_group.show()
+            self._wrap_container.show()
+        else:
+            self._wrap_row.removeWidget(self._gs_group)
+            self._gs_group.setParent(self)
+            self._row1.insertWidget(1, self._gs_group, 0)
+            self._gs_group.show()
+            self._wrap_container.hide()
+        self.updateGeometry()
+
+    def showEvent(self, event: Any) -> None:
+        super().showEvent(event)
+        self.apply_wrap_for_width(self.width())
+
+    def resizeEvent(self, event: Any) -> None:
+        super().resizeEvent(event)
+        self.apply_wrap_for_width(self.width())
 
 
 class SessionConfigController(QObject):
@@ -85,18 +176,18 @@ class SessionConfigController(QObject):
         self._detail_tabs = detail_tabs
         self._on_is_repair_pending_or_running = on_is_repair_pending_or_running
 
-        self.session_widgets: dict[str, list[tuple[str, QWidget]]] = {}
+        self.session_widgets: Any = {}
         self.session_page_index: dict[int, int] = {}
         self.session_item_keys: dict[int, str] = {}
         self.session_dirty_items: dict[str, Any] = {}
-        self.session_daw_custom_widgets: dict[str, Any] = {}
+        self.session_daw_custom_widgets: Any = {}
         self._signal_chain_previews: list[Any] = []
         self._loading_widgets = False
-        self._state.gain_staging_mode_changed.connect(
-            lambda _v: self.refresh_signal_chain_previews()
-        )
+        self._state.gain_staging_mode_changed.connect(self._on_state_gain_staging_changed)
 
         self.page = self._build_tab()
+        if self._detail_tabs is not None:
+            self._detail_tabs.currentChanged.connect(self._on_detail_tab_changed)
 
     # ── UI construction ──────────────────────────────────────────────────
 
@@ -117,7 +208,7 @@ class SessionConfigController(QObject):
         layout.addWidget(desc)
         layout.addSpacing(DETAIL_TAB_INSET)
 
-        layout.addLayout(self._build_header())
+        layout.addWidget(self._build_header())
         body_row = QHBoxLayout()
         body_row.setContentsMargins(0, 0, 0, 0)
         body_row.setSpacing(0)
@@ -131,30 +222,39 @@ class SessionConfigController(QObject):
         if first:
             self.session_tree.setCurrentItem(first)
             self.help_controller.set_active_page(self.session_item_keys.get(id(first), "analysis"))
+        self.session_tree.currentItemChanged.connect(self._on_tree_selection)
         return page
 
-    def _build_header(self) -> QVBoxLayout:
-        wrapper = QVBoxLayout()
-        wrapper.setContentsMargins(0, 0, 0, 4)
-        wrapper.setSpacing(4)
-
-        preset_row = QHBoxLayout()
-        preset_row.setContentsMargins(0, 0, 0, 0)
-        preset_row.setSpacing(8)
-        preset_row.addWidget(QLabel("Config Preset:"))
+    def _build_header(self) -> _ResponsiveSessionConfigHeader:
+        preset_group = QWidget()
+        preset_group.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        preset_lay = QHBoxLayout(preset_group)
+        preset_lay.setContentsMargins(0, 0, 0, 0)
+        preset_lay.setSpacing(6)
+        preset_lay.addWidget(QLabel("Config Preset:"))
         self.config_preset_combo = QComboBox()
         self.config_preset_combo.setMinimumWidth(110)
         self.populate_config_preset_combo()
         self.config_preset_combo.currentTextChanged.connect(self.on_config_preset_changed)
-        preset_row.addWidget(self.config_preset_combo)
-        preset_row.addStretch()
+        preset_lay.addWidget(self.config_preset_combo)
+
+        gs_group = QWidget()
+        gs_group.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        gs_lay = QHBoxLayout(gs_group)
+        gs_lay.setContentsMargins(0, 0, 0, 0)
+        gs_lay.setSpacing(6)
+        self.gain_staging_label = QLabel("Gain Staging:")
+        gs_lay.addWidget(self.gain_staging_label)
+        self.gain_staging_selector = GainStagingSelector()
+        self.gain_staging_selector.set_mode(self._state.gain_staging_mode)
+        self.gain_staging_selector.mode_changed.connect(self.gain_staging_mode_requested.emit)
+        gs_lay.addWidget(self.gain_staging_selector)
+
         reset_btn = ConfigResetButton("Revert to Preset")
         reset_btn.setToolTip(
             "Discard all session-specific changes and reload from the selected config preset."
         )
         reset_btn.clicked.connect(self.on_session_config_reset)
-        preset_row.addWidget(reset_btn)
-        wrapper.addLayout(preset_row)
 
         tools_row = QHBoxLayout()
         tools_row.setContentsMargins(0, 0, 0, 0)
@@ -164,8 +264,17 @@ class SessionConfigController(QObject):
         tools_row.addWidget(self.filter_edit, 1)
         self.help_toggle_btn = self.help_controller.build_help_toggle_button()
         tools_row.addWidget(self.help_toggle_btn, 0)
-        wrapper.addLayout(tools_row)
-        return wrapper
+
+        self.header_widget = _ResponsiveSessionConfigHeader(
+            preset_group, gs_group, reset_btn, tools_row,
+        )
+        return self.header_widget
+
+    @Slot(str)
+    def _on_state_gain_staging_changed(self, mode: str) -> None:
+        if hasattr(self, "gain_staging_selector"):
+            self.gain_staging_selector.set_mode(mode)
+        self.refresh_signal_chain_previews()
 
     def _build_tree_and_stack(self):
         splitter = content_splitter()
@@ -178,12 +287,11 @@ class SessionConfigController(QObject):
         self.session_tree.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         self.session_tree.header().setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
         self.session_tree.setColumnWidth(1, MARKER_COLUMN_WIDTH)
-        self.session_tree.currentItemChanged.connect(self._on_tree_selection)
         splitter.addWidget(
             inset_pane(self.session_tree, (0, DETAIL_TAB_INSET, DETAIL_TAB_INSET, DETAIL_TAB_INSET))
         )
 
-        self.session_stack = QStackedWidget()
+        self.session_stack = LazyStackedWidget()
         splitter.addWidget(inset_pane(self.session_stack, (0, 0, 0, DETAIL_TAB_INSET)))
         splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
@@ -191,38 +299,74 @@ class SessionConfigController(QObject):
         return splitter
 
     def _build_session_pages(self) -> None:
-        def _register_page(tree_item: Any, page: QWidget, dirty_key: str | None = None) -> None:
-            idx = self.session_stack.addWidget(settings_scroll_area(page))
-            self.session_page_index[id(tree_item)] = idx
-            preview = getattr(page, "_signal_chain_preview", None)
-            if preview is not None and hasattr(preview, "set_gain_staging_mode_provider"):
-                preview.set_gain_staging_mode_provider(lambda: self._state.gain_staging_mode)
-                preview.gain_staging_switch_requested.connect(self.gain_staging_mode_requested.emit)
-                preview.balance_switch_requested.connect(lambda: self.balance_toggle_requested.emit(True))
-                self._signal_chain_previews.append(preview)
-            elif preview is not None and hasattr(preview, "set_preserve_balance_provider"):
-                preview.set_preserve_balance_provider(lambda: self._state.preserve_incoming_balance)
-                preview.balance_switch_requested.connect(lambda: self.balance_toggle_requested.emit(True))
-                self._signal_chain_previews.append(preview)
-            if dirty_key:
-                self.session_dirty_items[dirty_key] = tree_item
-                self.session_item_keys[id(tree_item)] = dirty_key
-                self.help_controller.register_page(
-                    dirty_key,
-                    page,
-                    tree_item.text(0),
-                    self.session_widgets.get(dirty_key, []),
-                    tree_item=tree_item,
-                )
-
-        self.session_daw_custom_widgets = build_config_pages(
+        self._session_book = LazyConfigPageBook(
             self.session_tree,
-            self._state.active_preset(),
-            self.session_widgets,
-            _register_page,
+            self.session_stack,
+            preset_provider=self._state.effective_session_config,
+            on_section_built=self._on_session_section_built,
             on_reset=self.on_session_config_field_reset,
+            session_local=True,
         )
-        self._connect_dirty_signals()
+        self.session_page_index = self._session_book.page_index
+        self.session_dirty_items = self._session_book.items_by_key
+        self.session_item_keys = self._session_book.item_keys
+        self.session_widgets = self._session_book.widgets
+        self.session_daw_custom_widgets = self._session_book.daw_custom_widgets
+        self.help_controller.set_before_filter_hook(self._session_book.materialize_all)
+
+    def _on_detail_tab_changed(self, index: int) -> None:
+        if index != _TAB_SESSION:
+            return
+        cur = self.session_tree.currentItem()
+        if cur is not None:
+            self._session_book.materialize_item(cur)
+            key = self.session_item_keys.get(id(cur))
+            if key:
+                self.help_controller.set_active_page(key)
+
+    def _on_session_section_built(
+        self,
+        section_key: str,
+        tree_item: Any,
+        page: QWidget,
+        section_widgets: list[tuple[str, QWidget]],
+        custom_widget: Any,
+    ) -> None:
+        self._loading_widgets = True
+        try:
+            load_section_widgets(
+                section_key,
+                section_widgets,
+                self._state.effective_session_config(),
+                custom_widget,
+                reference_preset=self._state.active_preset(),
+            )
+        finally:
+            self._loading_widgets = False
+        preview = getattr(page, "_signal_chain_preview", None)
+        if preview is not None and hasattr(preview, "set_gain_staging_mode_provider"):
+            if hasattr(preview, "set_caption_context"):
+                preview.set_caption_context("session")
+            preview.set_gain_staging_mode_provider(lambda: self._state.gain_staging_mode)
+            preview.gain_staging_switch_requested.connect(self.gain_staging_mode_requested.emit)
+            preview.balance_switch_requested.connect(lambda: self.balance_toggle_requested.emit(True))
+            self._signal_chain_previews.append(preview)
+            if hasattr(preview, "refresh"):
+                preview.refresh()
+        elif preview is not None and hasattr(preview, "set_preserve_balance_provider"):
+            preview.set_preserve_balance_provider(lambda: self._state.preserve_incoming_balance)
+            preview.balance_switch_requested.connect(lambda: self.balance_toggle_requested.emit(True))
+            self._signal_chain_previews.append(preview)
+            if hasattr(preview, "refresh"):
+                preview.refresh()
+        self.help_controller.register_page(
+            section_key,
+            page,
+            tree_item.text(0),
+            section_widgets,
+            tree_item=tree_item,
+        )
+        self._connect_section_dirty_signals(section_key, section_widgets, custom_widget)
 
     def _on_tree_selection(self, current: Any, _previous: Any) -> None:
         if current is None:
@@ -274,6 +418,8 @@ class SessionConfigController(QObject):
 
     def init_session_config(self) -> None:
         self.populate_config_preset_combo()
+        if hasattr(self, "gain_staging_selector"):
+            self.gain_staging_selector.set_mode(self._state.gain_staging_mode)
         self.load_session_widgets(self._state.effective_session_config())
         self.refresh_signal_chain_previews()
         if self._detail_tabs is not None:
@@ -321,15 +467,20 @@ class SessionConfigController(QObject):
             self._loading_widgets = False
         self.apply_session_config_edit(old_config)
 
-    def _connect_dirty_signals(self) -> None:
-        for section, widgets in self.session_widgets.items():
-            prefix = "presentation" if section == "_presentation" else section
-            for key, widget in widgets:
-                self._connect_widget_dirty_signal(f"{prefix}.{key}", widget)
-        for processor_id, widget in self.session_daw_custom_widgets.items():
+    def _connect_section_dirty_signals(
+        self,
+        section: str,
+        widgets: list[tuple[str, QWidget]],
+        custom_widget: Any = None,
+    ) -> None:
+        prefix = "presentation" if section == "_presentation" else section
+        for key, widget in widgets:
+            self._connect_widget_dirty_signal(f"{prefix}.{key}", widget)
+        if custom_widget is not None and section.startswith("daw_processors."):
+            processor_id = section.removeprefix("daw_processors.")
             path = f"daw_processors.{processor_id}.{processor_id}_templates"
-            widget.templates_changed.connect(
-                lambda p=path, w=widget: self.on_session_config_value_changed(p, w.get_templates())
+            custom_widget.templates_changed.connect(
+                lambda p=path, w=custom_widget: self.on_session_config_value_changed(p, w.get_templates())
             )
 
     def _connect_widget_dirty_signal(self, path: str, widget: Any) -> None:

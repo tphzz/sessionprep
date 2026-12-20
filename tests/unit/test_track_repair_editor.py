@@ -69,11 +69,7 @@ def test_repair_link_choices_reset_and_source_evidence(editor_pane, app):
     report = pane.report
     changes = []
     editor.choiceChanged.connect(lambda t, key, value: changes.append((t, key, value)))
-    assert "Track repairs…" in report.toPlainText() and "Review repair" not in report.toPlainText()
-    report.activate_report_link(QUrl("report-repair:subsonic"))
-    assert not editor.isVisible()
-    report.activate_report_link(QUrl("report-details:subsonic"))
-    assert "Review repair" in report.toPlainText()
+    assert "Track repairs…" in report.toPlainText() and "Review repair" in report.toPlainText()
     report.activate_report_link(QUrl("report-repair:clipping"))
     assert not editor.isVisible()
     report.activate_report_link(QUrl("report-repair:subsonic"))
@@ -394,9 +390,7 @@ def test_local_only_suggestion_can_be_reviewed_without_changing_the_detector(edi
     track.repair_measurements["low_band"] = track.repair_measurements["original"]["low_band"] = local
     track.repair_measurements["corrected"]["low_band"] = {"band_dbfs": -50.32, "ratio_db": -17, "regions": []}
     pane.report.present_track(track, session, show_clean=False)
-    assert "local energy" in pane.report.toPlainText() and "Review repair" not in pane.report.toPlainText()
-    pane.report.activate_report_link(QUrl("report-details:subsonic-local"))
-    assert "Review repair" in pane.report.toPlainText()
+    assert "local energy" in pane.report.toPlainText() and "Review repair" in pane.report.toPlainText()
     pane.report.activate_report_link(QUrl("report-repair:subsonic-local"))
     assert editor.isVisible()
     whole, local = evidence_tables(editor.rows["low_cut"].evidence)

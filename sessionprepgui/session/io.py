@@ -25,6 +25,7 @@ from sessionpreplib.audio import file_revision, legacy_patterns_to_regex
 from sessionpreplib.config import (
     migrate_legacy_config,
     migrate_legacy_override,
+    migrate_legacy_overrides,
     resolve_session_config,
     validate_structured_config,
 )
@@ -52,12 +53,13 @@ from sessionpreplib.topology import (
     TopologySource,
 )
 from sessionpreplib.repairs import RepairRecipe
+from sessionpreplib.triage import deserialize_triage_map, serialize_triage_map
 
 # ---------------------------------------------------------------------------
 # Version & migration table
 # ---------------------------------------------------------------------------
 
-CURRENT_VERSION: int = 10
+CURRENT_VERSION: int = 11
 
 
 def _migrate_v7_processor_result(pr: dict[str, Any], orig_override: str | None) -> None:
@@ -170,6 +172,11 @@ _MIGRATIONS: dict[int, Callable[[dict], dict]] = {
             GAIN_STAGING_PRESERVE_MIX if bool(d.get("preserve_incoming_balance", True)) else GAIN_STAGING_UNITY
         ),
         "version": 10,
+    },
+    10: lambda d: {
+        **d,
+        "detection_triage": [],
+        "version": 11,
     },
 }
 
@@ -742,6 +749,7 @@ def serialize_session_state(data: dict) -> dict:
         "gain_staging_mode": gs_mode,
         "project_name": data.get("project_name", ""),
         "active_daw_processor_id": data.get("active_daw_processor_id"),
+        "detection_triage": serialize_triage_map(data.get("detection_triage")),
     }
     if "use_processed" in data and data["use_processed"] is not None:
         payload["use_processed"] = bool(data["use_processed"])
@@ -751,7 +759,11 @@ def _validate_daw_state(states: dict) -> None:
     """Check the folder data consumed by the bundled adapters and their tree."""
     for processor_id, state in states.items():
         base, _, index = processor_id.partition("_")
-        if base not in ("dawproject", "protools") or (index and not index.isdecimal()):
+        if base not in ("dawproject", "protools", "reaper", "logic", "studiopro", "cubase") or (
+            index
+            and not index.isdecimal()
+            and not (base in ("reaper", "logic", "studiopro", "cubase") and index == "blank")
+        ):
             continue
         if not isinstance(state, dict):
             raise ValueError(f"Expected an object for DAW state '{processor_id}'.")
@@ -826,6 +838,7 @@ def _validate_session_top_fields(raw: dict) -> None:
         ("preserve_incoming_balance", bool), ("gain_staging_mode", str),
         ("session_groups", list), ("tracks", dict), ("output_tracks", dict), ("daw_state", dict),
         ("prepare_errors", list), ("output_gain_adjustments", dict), ("prepare_state", str),
+        ("detection_triage", list),
     ):
         if key in raw and not isinstance(raw[key], kind):
             raise ValueError(f"Invalid session field '{key}': expected {kind.__name__}.")
@@ -855,6 +868,12 @@ def _validate_session_top_fields(raw: dict) -> None:
 def deserialize_session_state(raw: dict) -> dict:
     """Deserialize a JSON-safe dict back into a session state dict."""
     raw = _migrate(raw)
+    if isinstance(raw.get("session_config"), dict) or isinstance(raw.get("session_config_overrides"), dict):
+        raw = dict(raw)
+        if isinstance(raw.get("session_config"), dict):
+            raw["session_config"], _ = migrate_legacy_config(raw["session_config"])
+        if isinstance(raw.get("session_config_overrides"), dict):
+            raw["session_config_overrides"], _ = migrate_legacy_overrides(raw["session_config_overrides"])
     _validate_session_top_fields(raw)
 
     source_dir = raw.get("source_dir", "")
@@ -911,6 +930,7 @@ def deserialize_session_state(raw: dict) -> dict:
         "gain_staging_mode": gs_mode,
         "project_name": raw.get("project_name", ""),
         "active_daw_processor_id": raw.get("active_daw_processor_id"),
+        "detection_triage": deserialize_triage_map(raw.get("detection_triage")),
         "migrated_from_v7": bool(raw.get("_migrated_from_v7", False)),
     }
     if "use_processed" in raw:

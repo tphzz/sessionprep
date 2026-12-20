@@ -180,12 +180,25 @@ def fit_navigation_pane(splitter: QSplitter) -> None:
 
 
 class ElidingStatusLabel(QLabel):
-    """Single-line toolbar status label that yields space cleanly and exposes full text via tooltip."""
+    """Single-line status label that yields space cleanly and elides right with ellipsis."""
 
-    def __init__(self, text: str = "", parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        text: str = "",
+        parent: QWidget | None = None,
+        *,
+        padding_px: int = 16,
+        auto_tooltip: bool = True,
+        keep_unlaid_out_text: bool = False,
+    ) -> None:
         super().__init__(parent)
         self._full_text = ""
+        self._padding_px = max(0, int(padding_px))
+        self._auto_tooltip = bool(auto_tooltip)
+        self._keep_unlaid_out_text = bool(keep_unlaid_out_text)
         self.setMinimumWidth(0)
+        self.setWordWrap(False)
+        self.setTextFormat(Qt.TextFormat.PlainText)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         self.setText(text)
 
@@ -200,29 +213,54 @@ class ElidingStatusLabel(QLabel):
 
     def setText(self, text: str) -> None:
         self._full_text = text or ""
-        self.setToolTip(self._full_text)
+        if self._auto_tooltip:
+            self.setToolTip(self._full_text)
         self._update_elided_text()
 
     def clear(self) -> None:
         self.setText("")
 
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._update_elided_text()
+
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         self._update_elided_text()
+
+    def changeEvent(self, event) -> None:
+        super().changeEvent(event)
+        if event.type() in (QEvent.Type.FontChange, QEvent.Type.StyleChange):
+            self._update_elided_text()
 
     def _update_elided_text(self) -> None:
         if not self._full_text:
             if self.text():
                 super().setText("")
             return
-        avail = max(0, self.contentsRect().width() - 16)
-        if avail <= 0:
-            if self.text():
-                super().setText("")
+        avail = max(0, self.contentsRect().width() - self._padding_px)
+        if avail <= 0 or (self._keep_unlaid_out_text and not self.isVisible()):
+            target = self._full_text if self._keep_unlaid_out_text else ""
+            if target != self.text():
+                super().setText(target)
             return
         elided = self.fontMetrics().elidedText(self._full_text, Qt.TextElideMode.ElideRight, avail)
         if elided != self.text():
             super().setText(elided)
+
+
+class ElidingBannerLabel(ElidingStatusLabel):
+    """Single-line right-eliding label for compact banners with an independent tooltip."""
+
+    def __init__(self, text: str = "", parent: QWidget | None = None) -> None:
+        super().__init__(
+            text,
+            parent,
+            padding_px=0,
+            auto_tooltip=False,
+            keep_unlaid_out_text=True,
+        )
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
 
 
 class _SegmentedFocusRing(QWidget):

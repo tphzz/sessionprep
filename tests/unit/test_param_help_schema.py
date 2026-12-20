@@ -96,10 +96,10 @@ def test_explicit_param_help_and_group_override_registry():
 
 def test_all_builtin_params_have_complete_structured_help_and_groups():
     specs = _collect_all_specs()
-    # 91 library specs + 8 GUI Global General specs = 99 total
-    assert len(_collect_library_specs()) == 91
-    if len(specs) > 91:
-        assert len(specs) == 99
+    # 166 library specs + 8 GUI Global General specs = 174 total
+    assert len(_collect_library_specs()) == 166
+    if len(specs) > 166:
+        assert len(specs) == 174
 
     seen_keys: set[str] = set()
     for spec in specs:
@@ -148,7 +148,7 @@ def test_group_param_specs_orders_protools_and_general_cleanly():
 
     pt_groups = [title for title, _ in group_param_specs(ProToolsDawProcessor.config_params())]
     assert pt_groups == [
-        "Transfer & Templates",
+        "General & Mix Templates",
         "Gain Staging & Bus Calibration",
         "Routing, Groups & Cleanup",
         "Strip Silence (Subclip Placement)",
@@ -158,8 +158,8 @@ def test_group_param_specs_orders_protools_and_general_cleanly():
         title: len(items) for title, items in group_param_specs(ProToolsDawProcessor.config_params())
     }
     assert pt_counts == {
-        "Transfer & Templates": 3,
-        "Gain Staging & Bus Calibration": 4,
+        "General & Mix Templates": 4,
+        "Gain Staging & Bus Calibration": 3,
         "Routing, Groups & Cleanup": 5,
         "Strip Silence (Subclip Placement)": 8,
         "PTSL Connection Settings": 7,

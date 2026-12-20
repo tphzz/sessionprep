@@ -210,7 +210,7 @@ def generate_report(
         f"Target RMS: {config.get('target_rms', -18.0)} dBFS (unweighted) | "
         f"Peak Ceiling: {config.get('target_peak', -6.0)} dBFS | "
         f"Max Boost: +{config.get('max_gain_db', 24.0)} dB",
-        f"Clipping Detection Threshold: {config.get('clip_consecutive', 3)} consecutive near-full-scale samples",
+        f"Clipping Detection Threshold: {config.get('clip_consecutive', 3)} consecutive flat-topped full-scale samples",
         "",
     ]
     if diagnostic_summary_text:
@@ -367,7 +367,7 @@ def build_warnings(
                    type('', (), {"data": {}})()).data.get("is_clipped")]
     if clipped:
         clip_consec = config.get("clip_consecutive", 3)
-        warnings.append(f"Digital Clipping detected in source ({clip_consec} or more consecutive near-full-scale samples):")
+        warnings.append(f"Digital Clipping detected in source ({clip_consec} or more consecutive flat-topped full-scale samples):")
         for t in clipped:
             warnings.append(f"  - {t.filename}")
 

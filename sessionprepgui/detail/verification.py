@@ -4,6 +4,7 @@ from __future__ import annotations
 import math
 
 from sessionpreplib.audio import dbfs_offset
+from sessionpreplib.detectors.stereo_spectral import format_optional_freq_range
 from sessionpreplib.models import Severity
 from sessionpreplib.repair_verification import CheckOutcome
 
@@ -80,10 +81,11 @@ def verification_status(outcome):
     }.get(outcome)
 
 
-def _level(value, unit, places=1):
+def _level(value, unit, places=1, *, signed=False):
     if not isinstance(value, (int, float)) or isinstance(value, bool) or math.isnan(value):
         return "—"
-    return f"{value:.{places}f}".replace("inf", "∞").replace("-", "−") + unit
+    prefix = "+" if signed and value > 0 else ""
+    return prefix + f"{value:.{places}f}".replace("inf", "∞").replace("-", "−") + unit
 
 
 def subsonic_note(config):
@@ -116,6 +118,15 @@ def channel_names(channels, total):
     return ", ".join(str(i + 1) for i in channels)
 
 
+def _stereo_freq_range(result) -> str:
+    freq_text = format_optional_freq_range(result.data.get("spectral_freq_range_hz"))
+    if freq_text is not None:
+        return freq_text
+    if result.severity != Severity.CLEAN or result.issues:
+        return "Broadband"
+    return "None"
+
+
 def comparison_readings(check, track, config):
     """Build comparable readings, including clean numeric results hidden by detector summaries."""
     before, after = check.original, check.corrected
@@ -130,7 +141,7 @@ def comparison_readings(check, track, config):
                           ("Mono loss", "mono_loss_db", " dB", 1)],
         "ultrasonic": [("Energy above 24.1 kHz", "band_dbfs", " dBFS RMS", 1),
                        ("Relative to program energy", "ratio_db", " dB", 1)],
-        "clipping": [("Clipped ranges", "runs", "", 0)],
+        "clipping": [("Clipped ranges", "runs", "", 0), ("Float > 0 dBFS peak", "float_over_peak_db", " dBFS", 1)],
         "one_sided_silence": [("Left RMS", "l_rms_db", " dBFS", 1), ("Right RMS", "r_rms_db", " dBFS", 1)],
     }.get(detector_id, [])
     sources = (before, after)
@@ -150,7 +161,7 @@ def comparison_readings(check, track, config):
                 value = r.data.get(_key)
                 if _key in {"l_rms_db", "r_rms_db"} and isinstance(value, (int, float)):
                     value += offset
-                return _level(value, _unit, _places)
+                return _level(value, _unit, _places, signed=(_key == "float_over_peak_db"))
             rows.append((name, *(reading(r, format_value) for r in sources)))
     if not rows:
         rows.append(("Result", *(reading(r, lambda v: v.summary) for r in sources)))
@@ -158,6 +169,12 @@ def comparison_readings(check, track, config):
     channels = [_channels(r, track, config) if r and r.applicable and not r.error else None for r in sources]
     rows.append(("Affected channels", *(reading(r, lambda v: channel_names(_channels(v, track, config), track.channels))
                                          for r in sources)))
+    if detector_id == "stereo_compat" and any(
+        r and r.applicable and not r.error
+        and format_optional_freq_range(r.data.get("spectral_freq_range_hz")) is not None
+        for r in sources
+    ):
+        rows.append(("Affected frequencies", *(reading(r, _stereo_freq_range) for r in sources)))
     rows.append(("Locations", *(reading(r, lambda v: str(len(v.issues))) for r in sources)))
     if detector_id == "dc_offset":
         rows.insert(1, ("Affected region", *(reading(r, lambda v: "Whole track" if v.issues else "None")

@@ -375,8 +375,8 @@ def test_embedded_audio_io_failure_rolls_back_atomically(archive_session, tmp_pa
     target.write_bytes(prior)
     wav_path = Path(session.tracks[0].filepath)
 
-    def remove_audio_before_save(current, total, _msg):
-        if current == total and wav_path.exists():
+    def remove_audio_before_save(_current, _total, msg):
+        if msg.startswith("Embedding audio") and wav_path.exists():
             wav_path.unlink()
 
     results = adapter.transfer(session, str(target), progress_cb=remove_audio_before_save)
@@ -571,3 +571,168 @@ def test_dawproject_export_hygiene_dotted_names_template_dedup_metadata_and_mult
         assert "Guide_2" in child_names
         quad_trk = next(t for t in root.findall(".//Track[@id='f_main']/Track") if t.get("name") == "QuadRoom")
         assert quad_trk.find("Channel").get("audioChannels") == "4"
+
+
+def test_dawproject_prunes_orphaned_vca_tracks_by_destination_and_collapses_empty_organizer(tmp_path):
+    tpl_xml = """<Project version="1.0">
+  <Application name="Fixture" version="1.0"/>
+  <Structure>
+    <Track id="f_kick" name="Kick" contentType="tracks" loaded="true">
+      <Channel id="ch_kick" role="submix" audioChannels="2" destination="ch_master"/>
+    </Track>
+    <Track id="f_pad" name="Pad" contentType="tracks" loaded="true">
+      <Channel id="ch_pad" role="submix" audioChannels="2" destination="ch_sub_wrm"/>
+    </Track>
+    <Track id="f_vca_dead_org" name="DeadVcaOrganizer" contentType="tracks" loaded="true">
+      <Track id="t_vca_pad" name="Pad Control" loaded="true">
+        <Channel id="ch_vca_pad" role="vca" destination="ch_pad"/>
+      </Track>
+      <Track id="t_vca_wrm" name="Warmth Control" loaded="true">
+        <Channel id="ch_vca_wrm" role="vca" destination="ch_vca_pad"/>
+      </Track>
+    </Track>
+    <Track id="t_vca_sub" name="Submix Control" loaded="true">
+      <Channel id="ch_vca_sub" role="vca" destination="ch_sub_wrm"/>
+    </Track>
+    <Track id="t_vca_pinned" name="Pinned Control" loaded="true">
+      <Channel id="ch_vca_pinned" role="vca" destination="ch_pad"/>
+    </Track>
+    <Track id="t_vca_kick" name="Kick Control" loaded="true">
+      <Channel id="ch_vca_kick" role="vca" destination="ch_kick"/>
+    </Track>
+    <Channel id="ch_sub_wrm" role="submix" audioChannels="2" name="cWRM" destination="ch_master"/>
+    <Channel id="ch_master" role="master" audioChannels="2" name="Stereo Out"/>
+  </Structure>
+  <Arrangement>
+    <Lanes timeUnit="seconds">
+      <Lanes track="f_kick">
+        <Clips><Clip time="0" duration="1" reference="lane_pinned_vca"/></Clips>
+      </Lanes>
+      <Lanes id="lane_pinned_vca" track="t_vca_pinned"/>
+      <Lanes track="t_vca_pad"/>
+      <Lanes track="t_vca_wrm"/>
+      <Lanes track="t_vca_sub"/>
+    </Lanes>
+  </Arrangement>
+</Project>"""
+    tpl = tmp_path / "VcaPrune.dawproject"
+    with ZipFile(tpl, "w") as archive:
+        archive.writestr("project.xml", tpl_xml)
+        archive.writestr("metadata.xml", "<MetaData/>")
+    wav = tmp_path / "Kick.wav"
+    sf.write(wav, np.full(480, 0.25), 48000, subtype="PCM_16")
+    track = load_track(str(wav))
+    adapter = DawProjectDawProcessor(template_path=str(tpl))
+    session = SessionContext(
+        [track], {"_use_processed": False}, output_tracks=[track],
+        prepare_state="ready", transfer_manifest=[TransferEntry("e1", track.filename, "Kick")],
+    )
+    adapter.fetch(session)
+    session.daw_state[adapter.id]["assignments"] = {"e1": "f_kick"}
+
+    out = tmp_path / "VcaPruned.dawproject"
+    results = adapter.transfer(session, str(out))
+    assert all(r.success for r in results), [r.error for r in results]
+
+    with ZipFile(out) as archive:
+        xml_bytes = archive.read("project.xml")
+        assert_valid_dawproject_xml(xml_bytes)
+        root = ET.fromstring(xml_bytes)
+        for gone_id in ("f_pad", "t_vca_pad", "t_vca_wrm", "t_vca_sub", "f_vca_dead_org"):
+            assert root.find(f".//Track[@id='{gone_id}']") is None
+        assert root.find(".//Channel[@id='ch_sub_wrm']") is None
+        assert root.find(".//Track[@id='t_vca_kick']") is not None
+        pinned = root.find(".//Track[@id='t_vca_pinned']")
+        assert pinned is not None
+        assert pinned.find("Channel").get("destination") is None
+        all_ids = {el.get("id") for el in root.iter() if el.get("id")}
+        for attr in ("track", "destination", "reference", "parameter"):
+            for el in root.iter():
+                ref = el.get(attr)
+                if ref is not None:
+                    assert ref in all_ids, f"Dangling {attr}={ref!r} on <{el.tag}>"
+
+
+def test_dawproject_vca_pruning_keeps_single_surviving_organizer_vca_and_cleans_standalone_and_cascade_idrefs(tmp_path):
+    tpl_xml = """<Project version="1.0">
+  <Application name="Fixture" version="1.0"/>
+  <Structure>
+    <Track id="f_kick" name="Kick" contentType="tracks" loaded="true">
+      <Channel id="ch_kick" role="submix" audioChannels="2" destination="ch_master"/>
+    </Track>
+    <Track id="f_pad" name="Pad" contentType="tracks" loaded="true">
+      <Channel id="ch_pad" role="submix" audioChannels="2" destination="ch_master"/>
+    </Track>
+    <Track id="f_vcas" name="VCAs" contentType="tracks" loaded="true">
+      <Track id="t_vca_pad" name="Pad Control" loaded="true">
+        <Channel id="ch_vca_pad" role="vca" destination="ch_pad"/>
+      </Track>
+      <Track id="t_vca_kick" name="Kick Control" loaded="true">
+        <Channel id="ch_vca_kick" role="vca" destination="ch_kick"/>
+      </Track>
+    </Track>
+    <Track id="f_outer_org" name="OuterOrg" contentType="tracks" loaded="true">
+      <Channel id="ch_outer_org" role="submix" audioChannels="2" destination="ch_sub_org"/>
+      <Track id="f_inner_org" name="InnerOrg" contentType="tracks" loaded="true">
+        <Track id="t_vca_inner_dead" name="Inner Dead Control" loaded="true">
+          <Channel id="ch_vca_inner_dead" role="vca" destination="ch_pad"/>
+        </Track>
+      </Track>
+    </Track>
+    <Track id="t_vca_outer" name="Outer Control" loaded="true">
+      <Channel id="ch_vca_outer" role="vca" destination="ch_sub_org"/>
+    </Track>
+    <Track id="f_vca_folder" name="VcaFolder" contentType="tracks" loaded="true">
+      <Channel id="ch_vca_folder" role="vca" destination="ch_pad"/>
+      <Track id="t_keep_audio" name="KeepAudio" contentType="audio" loaded="true">
+        <Channel id="ch_keep_audio" role="regular" audioChannels="2" destination="ch_master"/>
+      </Track>
+    </Track>
+    <Channel id="ch_vca_standalone" role="vca" name="Standalone Control" destination="ch_pad"/>
+    <Channel id="ch_sub_org" role="submix" audioChannels="2" name="cOrg" destination="ch_master"/>
+    <Channel id="ch_master" role="master" audioChannels="2" name="Stereo Out"/>
+  </Structure>
+  <Arrangement><Lanes timeUnit="seconds"/></Arrangement>
+</Project>"""
+    tpl = tmp_path / "VcaOrganizerAndCascade.dawproject"
+    with ZipFile(tpl, "w") as archive:
+        archive.writestr("project.xml", tpl_xml)
+        archive.writestr("metadata.xml", "<MetaData/>")
+    wav = tmp_path / "Kick.wav"
+    sf.write(wav, np.full(480, 0.25), 48000, subtype="PCM_16")
+    track = load_track(str(wav))
+    adapter = DawProjectDawProcessor(template_path=str(tpl))
+    session = SessionContext(
+        [track], {"_use_processed": False}, output_tracks=[track],
+        prepare_state="ready", transfer_manifest=[TransferEntry("e1", track.filename, "Kick")],
+    )
+    adapter.fetch(session)
+    session.daw_state[adapter.id]["assignments"] = {"e1": "f_kick"}
+
+    out = tmp_path / "VcaOrganizerAndCascadeOut.dawproject"
+    results = adapter.transfer(session, str(out))
+    assert all(r.success for r in results), [r.error for r in results]
+
+    with ZipFile(out) as archive:
+        xml_bytes = archive.read("project.xml")
+        assert_valid_dawproject_xml(xml_bytes)
+        root = ET.fromstring(xml_bytes)
+        # Mixed active/inactive organizer VCAs survives with its sole live non-'-VCA'-named child Kick Control
+        assert root.find(".//Track[@id='f_vcas']") is not None
+        assert root.find(".//Track[@id='t_vca_kick']") is not None
+        assert root.find(".//Track[@id='t_vca_pad']") is None
+        # Standalone VCA channel & post-collapse OuterOrg -> ch_sub_org -> t_vca_outer chain are all pruned
+        for gone_id in ("f_pad", "f_inner_org", "f_outer_org", "t_vca_inner_dead", "t_vca_outer"):
+            assert root.find(f".//Track[@id='{gone_id}']") is None
+        assert root.find(".//Channel[@id='ch_vca_standalone']") is None
+        assert root.find(".//Channel[@id='ch_sub_org']") is None
+        # Folder carrying role='vca' with live audio child survives with stale destination stripped
+        vca_folder = root.find(".//Track[@id='f_vca_folder']")
+        assert vca_folder is not None and vca_folder.find("Channel").get("destination") is None
+        # Zero dangling IDREFs across the entire project.xml
+        all_ids = {el.get("id") for el in root.iter() if el.get("id")}
+        for attr in ("track", "destination", "reference", "parameter"):
+            for el in root.iter():
+                ref = el.get(attr)
+                if ref is not None:
+                    assert ref in all_ids, f"Dangling {attr}={ref!r} on <{el.tag}>"

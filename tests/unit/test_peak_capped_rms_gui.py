@@ -98,6 +98,8 @@ def test_report_browser_peak_link_emits_peak_jump_requested(qapp):
         jumped: list[int] = []
         browser.peakJumpRequested.connect(jumped.append)
         browser.present_track(tr, sess)
+        assert 'href="peak:68160"' not in browser.toHtml()  # collapsed by default
+        browser.activate_report_link(QUrl("report-normalization:toggle"))
         assert 'href="peak:68160"' in browser.toHtml()
         browser.activate_report_link(QUrl("peak:68160"))
         assert jumped == [68160]

@@ -22,6 +22,7 @@ from ..controls import bind_primary_action, content_splitter, inset_pane
 from ..detail.browser import ReportBrowser
 from ..detail.file_review import FileReviewPane
 from ..detail.help_panel import FileReportPane
+from ..detail.triage_widgets import SummaryTriageHeader
 from ..waveform import WaveformPanel
 from ..window_geometry import screen_for_startup
 from .table_widgets import (
@@ -148,8 +149,15 @@ class Phase2Page(QWidget):
         self.detail_tabs.setDocumentMode(True)
         self.detail_tabs.currentChanged.connect(self._on_detail_tab_changed)
 
+        self.summary_tab = QWidget()
+        summary_layout = QVBoxLayout(self.summary_tab)
+        summary_layout.setContentsMargins(0, 0, 0, 0)
+        summary_layout.setSpacing(0)
+        self.summary_triage_header = SummaryTriageHeader(self.summary_tab)
         self.summary_view = self._make_report_browser()
-        self.detail_tabs.addTab(self.summary_view, "Summary")
+        summary_layout.addWidget(self.summary_triage_header)
+        summary_layout.addWidget(self.summary_view, 1)
+        self.detail_tabs.addTab(self.summary_tab, "Summary")
 
         self.detail_tabs.addTab(self._build_file_tab_widgets(), "File")
         self.detail_tabs.setTabEnabled(_TAB_FILE, False)

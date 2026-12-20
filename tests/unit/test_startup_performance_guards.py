@@ -9,8 +9,9 @@ import sys
 
 import pytest
 
-from sessionpreplib.ptx import aax_catalog
-from sessionpreplib.ptx.aax_catalog import AaxPluginCatalog, _list_cache_files
+from ptxlib import AaxPluginCatalog
+from ptxlib._core import aax_catalog
+from ptxlib._core.aax_catalog import _list_cache_files
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -36,6 +37,7 @@ import sessionpreplib
 assert not any(m == "scipy" or m.startswith("scipy.") for m in sys.modules)
 assert "sessionpreplib.daw_processors" not in sys.modules
 assert "sessionpreplib.ptx" not in sys.modules
+assert "ptxlib" not in sys.modules
 
 import sessionpreplib.audio
 import sessionpreplib.config
@@ -198,7 +200,7 @@ def test_phase3_defers_template_parse_at_startup_and_syncs_readiness_on_session_
     _font_app, tmp_path: Path, monkeypatch
 ):
     from sessionpreplib.models import SessionContext
-    from sessionprepgui.daw.controller import DawTransferController
+    from sessionprepgui.daw.controller import SessionAssemblyController
     from sessionprepgui.settings import build_defaults
     from sessionprepgui.state import WorkspaceState
 
@@ -231,7 +233,7 @@ def test_phase3_defers_template_parse_at_startup_and_syncs_readiness_on_session_
     ]
     state = WorkspaceState(config=cfg)
     shell = _StubShell()
-    ctrl = DawTransferController(
+    ctrl = SessionAssemblyController(
         state,
         shell,  # type: ignore[arg-type]
         on_capture_session_state=dict,

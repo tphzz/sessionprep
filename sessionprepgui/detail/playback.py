@@ -6,6 +6,7 @@ from typing import Any
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal, Slot
 
+from sessionpreplib.mix_bands import NEUTRAL_MIX_BANDS, MixBandState, prepare_mix_band_coeffs
 from sessionpreplib.monitor import MonitorPlayback
 
 
@@ -77,16 +78,38 @@ class PlaybackController(QObject):
     def play_start_sample(self) -> int:
         return self._play_start_sample
 
-    def play(self, audio_data, samplerate: int, start_sample: int = 0,
-             mode: str = "as_is", channel: int | None = None, *, audition=None,
-             corrected: bool = False):
+    def play(
+        self,
+        audio_data,
+        samplerate: int,
+        start_sample: int = 0,
+        mode: str = "as_is",
+        channel: int | None = None,
+        *,
+        audition=None,
+        corrected: bool = False,
+        mono_fold: bool = False,
+        mix_bands: MixBandState = NEUTRAL_MIX_BANDS,
+        loop_range: tuple[int, int] | None = None,
+    ):
         """Play all channels, a mono fold, or a solo channel at the selected cursor."""
         self.stop()
         if audio_data is None or not audio_data.size:
             return
+        prepare_mix_band_coeffs(samplerate)
         try:
-            monitor = MonitorPlayback(audio_data, samplerate, start_sample, mode, channel,
-                                      audition=audition, corrected=corrected)
+            monitor = MonitorPlayback(
+                audio_data,
+                samplerate,
+                start_sample,
+                mode,
+                channel,
+                audition=audition,
+                corrected=corrected,
+                mono_fold=mono_fold,
+                mix_bands=mix_bands,
+                loop_range=loop_range,
+            )
         except ValueError as exc:
             self.error.emit(str(exc))
             return
@@ -99,6 +122,8 @@ class PlaybackController(QObject):
             self._pending = monitor
 
     def _open(self, monitor):
+        monitor.prepare_start()
+        self._play_start_sample = monitor.start
         self._generation += 1
         generation = self._generation
         self._monitor = monitor
@@ -128,6 +153,23 @@ class PlaybackController(QObject):
         monitor = self._pending or self._monitor
         if monitor is not None and not monitor.stopping:
             monitor.selected = corrected
+
+    def set_mono_fold(self, enabled: bool) -> None:
+        monitor = self._pending or self._monitor
+        if monitor is not None and not monitor.stopping:
+            monitor.mono_fold = bool(enabled)
+
+    def set_mix_bands(self, state: MixBandState) -> None:
+        monitor = self._pending or self._monitor
+        if monitor is not None and not monitor.stopping:
+            if not state.is_neutral:
+                prepare_mix_band_coeffs(monitor.sample_rate)
+            monitor.mix_bands = state
+
+    def set_loop_range(self, loop_range: tuple[int, int] | None) -> None:
+        monitor = self._pending or self._monitor
+        if monitor is not None and not monitor.stopping:
+            monitor.loop_range = loop_range
 
     def stop(self):
         """Request a release on the next callback, draining its samples before close."""

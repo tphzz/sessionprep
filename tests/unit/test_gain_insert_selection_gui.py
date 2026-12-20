@@ -148,39 +148,41 @@ def test_dawproject_gain_insert_or_checkbox_coupling_and_config_impact(qapp, mon
     try:
         daw_widgets = build_config_pages(tree, preset, widgets_dict, lambda _i, w, _k: stack.addWidget(w))
         dp_fields = dict(widgets_dict["daw_processors.dawproject"])
-        insert_cb = dp_fields["dawproject_insert_track_trim"]
+        assert "dawproject_insert_track_trim" not in dp_fields
+        method_combo = dp_fields["dawproject_track_gain_method"]
+        bus_cb = dp_fields["dawproject_stage_bus_faders"]
         apply_cb = dp_fields["dawproject_apply_trim_gain"]
         trim_combo = dp_fields["dawproject_trim_plugin"]
-        assert isinstance(insert_cb, QCheckBox) and isinstance(apply_cb, QCheckBox)
-        assert isinstance(trim_combo, QComboBox)
+        assert isinstance(method_combo, QComboBox) and isinstance(bus_cb, QCheckBox)
+        assert isinstance(apply_cb, QCheckBox) and isinstance(trim_combo, QComboBox)
 
-        # Default (insert=True, apply=False) -> enabled
-        assert trim_combo.isEnabled()
+        # Default (method="trim", bus=True) -> enabled
+        assert trim_combo.isEnabled() and apply_cb.isEnabled()
         assert all(c.isEnabled() for c in trim_combo._param_row_widgets)
 
-        # Both unchecked -> disabled together (combo + label + subtext + Reset)
-        insert_cb.setChecked(False)
-        apply_cb.setChecked(False)
-        assert not trim_combo.isEnabled()
+        # Clip Gain + bus staging off -> trim controls disabled together
+        method_combo.setCurrentIndex(method_combo.findData("clip_gain"))
+        bus_cb.setChecked(False)
+        assert not trim_combo.isEnabled() and not apply_cb.isEnabled()
         assert all(not c.isEnabled() for c in trim_combo._param_row_widgets)
 
-        # Only Apply Gain checked -> re-enabled (used for calibrated bus Slot 1 auto-insertion)
-        apply_cb.setChecked(True)
-        assert trim_combo.isEnabled()
+        # Re-enabling bus staging re-enables trim controls (used for bus Slot 1 auto-insertion)
+        bus_cb.setChecked(True)
+        assert trim_combo.isEnabled() and apply_cb.isEnabled()
         assert all(c.isEnabled() for c in trim_combo._param_row_widgets)
 
-        # Both checked -> enabled; switching choice reads back cleanly
-        insert_cb.setChecked(True)
+        # Trim method active -> enabled; switching choice reads back cleanly
+        method_combo.setCurrentIndex(method_combo.findData("trim"))
         trim_combo.setCurrentIndex(trim_combo.findData("protility"))
         out = read_config_widgets(widgets_dict, daw_widgets)
         assert out["daw_processors"]["dawproject"]["dawproject_trim_plugin"] == "protility"
 
-        # Loading a preset with both off disables the row automatically
+        # Loading a preset with Clip Gain + bus staging off disables the trim controls automatically
         off_preset = deepcopy(preset)
-        off_preset["daw_processors"]["dawproject"]["dawproject_insert_track_trim"] = False
-        off_preset["daw_processors"]["dawproject"]["dawproject_apply_trim_gain"] = False
+        off_preset["daw_processors"]["dawproject"]["dawproject_track_gain_method"] = "clip_gain"
+        off_preset["daw_processors"]["dawproject"]["dawproject_stage_bus_faders"] = False
         load_config_widgets(widgets_dict, off_preset, daw_widgets)
-        assert not trim_combo.isEnabled()
+        assert not trim_combo.isEnabled() and not apply_cb.isEnabled()
     finally:
         _dispose(tree, stack)
 

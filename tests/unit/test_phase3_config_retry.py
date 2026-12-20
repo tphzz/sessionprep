@@ -12,7 +12,7 @@ from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox, QPushButto
 
 from qt_helpers import dispose_window
 from sessionprepgui import settings
-from sessionprepgui.analysis.worker import DawCheckWorker, DawFetchWorker, DawTransferWorker
+from sessionprepgui.analysis.worker import DawCheckWorker, DawFetchWorker, SessionAssemblyWorker
 from sessionprepgui.mainwindow import SessionPrepWindow
 from sessionprepgui.prefs.dialog import PreferencesDialog
 from sessionprepgui.session.io import save_session
@@ -52,6 +52,7 @@ def messages(monkeypatch):
 def phase3_project(qapp, messages, monkeypatch, tmp_path):
     app_dir = tmp_path / "settings"
     from sessionpreplib import paths
+    monkeypatch.setattr(protools, "PROTOOLS_PTSL_UI_ENABLED", True)
     monkeypatch.setattr(settings, "get_app_dir", lambda: str(app_dir))
     monkeypatch.setattr(config, "get_app_dir", lambda: str(app_dir))
     monkeypatch.setattr(paths, "get_app_dir", lambda: str(app_dir))
@@ -105,7 +106,7 @@ def create_transport(monkeypatch):
     monkeypatch.setattr(protools, "check_ptsl_connectivity", check_connection)
     monkeypatch.setattr(protools.ProToolsDawProcessor, "transfer", transfer)
     monkeypatch.setattr(DawCheckWorker, "start", DawCheckWorker.run)
-    monkeypatch.setattr(DawTransferWorker, "start", DawTransferWorker.run)
+    monkeypatch.setattr(SessionAssemblyWorker, "start", SessionAssemblyWorker.run)
     return checked_ports, transfers
 
 
@@ -227,8 +228,8 @@ def test_reordered_templates_keep_selection_and_assignments_until_replacement(
             if button.text() in ("Add", "+ Add Template")
         )
         add.click()
-        templates._table.item(1, 0).setText("SessionPrep")
-        templates._table.item(1, 1).setText("Alternative")
+        templates._table.item(1, 0).setText("Alternative")
+        templates._table.item(1, 3).setText("SessionPrep")
 
     _save_preferences(window, monkeypatch, add_alternative)
 
@@ -251,8 +252,8 @@ def test_reordered_templates_keep_selection_and_assignments_until_replacement(
 
     def reorder(dialog):
         table = dialog._cfg_daw_custom_widgets["protools"]._table
-        table.item(0, 1).setText("Alternative")
-        table.item(1, 1).setText("Template")
+        table.item(0, 0).setText("Alternative")
+        table.item(1, 0).setText("Template")
 
     _save_preferences(window, monkeypatch, reorder)
 
@@ -265,7 +266,7 @@ def test_reordered_templates_keep_selection_and_assignments_until_replacement(
 
     def replace(dialog):
         table = dialog._cfg_daw_custom_widgets["protools"]._table
-        table.item(1, 1).setText("Replacement")
+        table.item(1, 0).setText("Replacement")
 
     _save_preferences(window, monkeypatch, replace)
     window.daw_controller.page.daw_combo.setCurrentIndex(1)
@@ -384,10 +385,15 @@ def test_pending_fetch_failure_reports_the_processor_that_started_it(
 
     monkeypatch.setattr(protools.ProToolsDawProcessor, "fetch", fail)
     window.daw_controller.page.fetch_action.click()
-    _save_preferences(
-        window, monkeypatch,
-        lambda dialog: _field(dialog._cfg_widgets, "protools_enabled").setChecked(False),
-    )
+    def _disable_all_daws(dialog):
+        _field(dialog._cfg_widgets, "protools_enabled").setChecked(False)
+        dict(dialog._cfg_widgets["daw_processors.dawproject"])["dawproject_enabled"].setChecked(False)
+        dict(dialog._cfg_widgets["daw_processors.reaper"])["reaper_enabled"].setChecked(False)
+        dict(dialog._cfg_widgets["daw_processors.logic"])["logic_enabled"].setChecked(False)
+        dict(dialog._cfg_widgets["daw_processors.studiopro"])["studiopro_enabled"].setChecked(False)
+        dict(dialog._cfg_widgets["daw_processors.cubase"])["cubase_enabled"].setChecked(False)
+
+    _save_preferences(window, monkeypatch, _disable_all_daws)
     assert window.state.active_daw_processor is None
 
     pending.pop().run()
@@ -451,7 +457,7 @@ def test_pending_fetch_does_not_write_folders_to_a_replaced_target(
         _save_preferences(
             window, monkeypatch,
             lambda dialog: dialog._cfg_daw_custom_widgets["protools"]._table.item(
-                0, 1).setText("Replacement"),
+                0, 0).setText("Replacement"),
         )
     else:
         replacement = window.persistence_controller.capture_session_state()

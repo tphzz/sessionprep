@@ -17,6 +17,7 @@ from .analysis import validate_signal_flow_balance
 from .math import (
     accumulate_into,
     adapt_for_target,
+    balance_stereo,
     clamp_baked_gain,
     clamp_clip_gain,
     clamp_fader_db,
@@ -86,6 +87,7 @@ class _SolverContext:
     allow_missing_donor: bool = False
     synthetic_only: bool = False
     allow_leaf_convergence: bool = False
+    pan_law_compensated: bool = False
     limits: HostGainLimits = PROTOOLS_GAIN_LIMITS
 
 
@@ -174,6 +176,17 @@ def _has_empty_slot_a(trk: MixerTrack) -> bool:
     return not any(ins.slot_index == 0 for ins in trk.inserts)
 
 
+def _can_auto_insert_trim(
+    trk: MixerTrack,
+    donor_trim_by_format: Mapping[str, TrimPluginInfo] | None = None,
+) -> bool:
+    if donor_trim_by_format:
+        donor = donor_trim_by_format.get(trk.format)
+        if donor is not None and donor.pre_slot_a:
+            return True
+    return _has_empty_slot_a(trk)
+
+
 def _bfs_active_nodes(
     start: str,
     main_adj: Mapping[str, list[str]],
@@ -210,6 +223,7 @@ def _elect_terminal_nodes(
     limits: HostGainLimits = PROTOOLS_GAIN_LIMITS,
     *,
     has_trim_capability: bool = False,
+    donor_trim_by_format: Mapping[str, TrimPluginInfo] | None = None,
 ) -> set[str]:
     conv_nodes = {
         name for name, trk in audio_tracks.items()
@@ -228,7 +242,7 @@ def _elect_terminal_nodes(
     eligible = {
         name for name, trk in audio_tracks.items()
         if _is_active_stageable_bus(trk, limits) and main_in_deg[name] >= 1
-        and (name in trim_nodes or _has_empty_slot_a(trk))
+        and (name in trim_nodes or _can_auto_insert_trim(trk, donor_trim_by_format))
     }
     sinks = {
         name for name in eligible
@@ -246,6 +260,7 @@ def _analyze_trim_topology(
     limits: HostGainLimits = PROTOOLS_GAIN_LIMITS,
     *,
     has_synthetic_donors: bool = False,
+    donor_trim_by_format: Mapping[str, TrimPluginInfo] | None = None,
 ) -> tuple[set[str], set[str], set[str], bool, bool]:
     """Return ``(has_downstream_trim, terminal_nodes, post_terminal_nodes, has_trim_capability, synthetic_only)``."""
     main_in_deg: dict[str, int] = {name: 0 for name in audio_tracks}
@@ -261,8 +276,9 @@ def _analyze_trim_topology(
             main_in_deg[edge.target] += 1
 
     trim_nodes = {name for name, trk in audio_tracks.items() if _has_usable_slot_a_trim(trk, limits)}
-    synthetic_only = (not trim_nodes) and has_synthetic_donors
-    has_trim_capability = bool(trim_nodes) or has_synthetic_donors
+    has_donors = has_synthetic_donors or bool(donor_trim_by_format)
+    synthetic_only = (not trim_nodes) and has_donors
+    has_trim_capability = bool(trim_nodes) or has_donors
     raw_downstream = {
         name for name in audio_tracks
         if bool(_bfs_active_nodes(name, main_adj, audio_tracks, limits=limits) & (trim_nodes - {name}))
@@ -270,6 +286,7 @@ def _analyze_trim_topology(
     terminal_nodes = _elect_terminal_nodes(
         audio_tracks, main_adj, main_in_deg, trim_nodes, raw_downstream, limits,
         has_trim_capability=has_trim_capability,
+        donor_trim_by_format=donor_trim_by_format,
     )
     post_terminal_nodes = {
         nxt for term in terminal_nodes
@@ -283,7 +300,7 @@ def _analyze_trim_topology(
                 continue
             if trk.slot_a_trim is not None and trk.slot_a_trim.is_bypassed:
                 continue
-            if synthetic_only and not _has_empty_slot_a(trk):
+            if synthetic_only and not _can_auto_insert_trim(trk, donor_trim_by_format):
                 continue
             if name in terminal_nodes or (trk.track_type == "Aux" and _has_active_unbypassed_inserts(trk)):
                 effective_trim.add(name)
@@ -296,7 +313,7 @@ def _analyze_trim_topology(
 
 def _slot_a_blocked_message(trk: MixerTrack, slot_a_ins: MixerInsert) -> str:
     plug = slot_a_ins.plugin_name or slot_a_ins.plugin_identifier or "unknown plugin"
-    if slot_a_ins.plugin_name in ("TrackControl", "Trim", "Protility"):
+    if slot_a_ins.plugin_name in ("TrackControl", "Trim", "Protility", "Mixtool"):
         return (
             f"Cannot apply Slot A gain staging on bus {trk.name!r}: Insert Slot A plugin {plug!r} "
             f"could not be validated (unsupported channel format, multi-mono, or non-default "
@@ -313,7 +330,7 @@ def _bus_requires_slot_a_trim(trk: MixerTrack, ctx: _SolverContext) -> bool:
         return False
     if trk.slot_a_trim is not None and trk.slot_a_trim.is_bypassed:
         return False
-    if ctx.synthetic_only and not _has_empty_slot_a(trk):
+    if ctx.synthetic_only and not _can_auto_insert_trim(trk, ctx.donor_trim_by_format):
         return False
     return trk.name in ctx.terminal_nodes or (trk.track_type == "Aux" and _has_active_unbypassed_inserts(trk))
 
@@ -331,14 +348,15 @@ def _resolve_bus_slot_a_trim(
         return trk.slot_a_trim
     if not _bus_requires_slot_a_trim(trk, ctx) or abs(needed_trim_db) < 0.05:
         return None
-    slot_a_ins = next((ins for ins in trk.inserts if ins.slot_index == 0), None)
-    if slot_a_ins is not None:
-        msg = _slot_a_blocked_message(trk, slot_a_ins)
-        node.slot_a_blocked_error = msg
-        if ctx.strict_slot_a:
-            raise ValueError(msg)
-        return None
     donor_trim = ctx.donor_trim_by_format.get(trk.format)
+    if not (donor_trim is not None and donor_trim.pre_slot_a):
+        slot_a_ins = next((ins for ins in trk.inserts if ins.slot_index == 0), None)
+        if slot_a_ins is not None:
+            msg = _slot_a_blocked_message(trk, slot_a_ins)
+            node.slot_a_blocked_error = msg
+            if ctx.strict_slot_a:
+                raise ValueError(msg)
+            return None
     if donor_trim is None:
         msg = (
             f"Cannot auto-insert Slot A Trim on {trk.format} bus {trk.name!r}: "
@@ -666,12 +684,24 @@ def _apply_bus_trim_and_post_fader(
     post_buf = post_trim_buf * post_gain
     if not has_audible_energy(post_buf):
         return post_trim_buf, empty
+    has_stereo_balance = (
+        (not is_mono)
+        and trk.stereo_balance is not None
+        and math.isfinite(trk.stereo_balance)
+        and abs(trk.stereo_balance) >= 1e-6
+    )
     has_non_identity_stereo_pan = (not is_mono) and (
-        (trk.pan_left is not None and trk.pan_left != -100)
+        has_stereo_balance
+        or (trk.pan_left is not None and trk.pan_left != -100)
         or (trk.pan_right is not None and trk.pan_right != 100)
     )
     if has_non_identity_stereo_pan:
-        panned_post = pan_stereo(post_buf, trk.pan_left, trk.pan_right, ctx.pan_law_db)
+        trk_pan_db, trk_pan_comp = _effective_track_pan_law(trk, ctx)
+        panned_post = (
+            balance_stereo(post_buf, trk.stereo_balance)
+            if has_stereo_balance
+            else pan_stereo(post_buf, trk.pan_left, trk.pan_right, trk_pan_db, compensated=trk_pan_comp)
+        )
         post_pk, post_rms, _, _, _ = measure_buffer(
             panned_post, ctx.session_sr, ctx.silence_det, ctx.cfg, ctx.target_peak_db, ctx.target_rms_db,
         )
@@ -711,6 +741,16 @@ def _evaluate_bus_node(
     return post_trim_buf, post_buf, out_carry
 
 
+def _effective_track_pan_law(trk: MixerTrack, ctx: _SolverContext) -> tuple[float, bool]:
+    law_db = (
+        float(trk.pan_law_db)
+        if trk.pan_law_db is not None and math.isfinite(float(trk.pan_law_db))
+        else ctx.pan_law_db
+    )
+    comp = ctx.pan_law_compensated if trk.pan_law_compensated is None else bool(trk.pan_law_compensated)
+    return law_db, comp
+
+
 def _propagate_outgoing(
     source_name: str,
     pre_buf: np.ndarray,
@@ -720,6 +760,7 @@ def _propagate_outgoing(
     ctx: _SolverContext,
 ) -> None:
     src_trk = ctx.audio_tracks[source_name]
+    trk_pan_db, trk_pan_comp = _effective_track_pan_law(src_trk, ctx)
     for edge in ctx.outgoing[source_name]:
         if edge.kind == "main":
             raw_src = post_buf
@@ -731,7 +772,9 @@ def _propagate_outgoing(
             raw_src = src_buf * gain
         if not has_audible_energy(raw_src):
             continue
-        contrib = adapt_for_target(raw_src, src_trk, ctx.audio_tracks[edge.target], ctx.pan_law_db)
+        contrib = adapt_for_target(
+            raw_src, src_trk, ctx.audio_tracks[edge.target], trk_pan_db, compensated=trk_pan_comp
+        )
         if not has_audible_energy(contrib):
             continue
         if source_name not in nodes[edge.target].upstream_tracks:
@@ -896,6 +939,7 @@ def build_signal_flow(
     *,
     host_limits: HostGainLimits = PROTOOLS_GAIN_LIMITS,
     pan_law_db: float | None = None,
+    pan_law_compensated: bool = False,
     stage_bus_faders: bool = True,
     attenuate_only: bool = False,
     include_sends: bool = False,
@@ -936,7 +980,11 @@ def build_signal_flow(
         outgoing[edge.source].append(edge)
 
     downstream_trim, terminal, post_terminal, has_trims, synthetic_only = _analyze_trim_topology(
-        audio_tracks, edges, limits=host_limits, has_synthetic_donors=bool(mixer.donor_trim_by_format),
+        audio_tracks,
+        edges,
+        limits=host_limits,
+        has_synthetic_donors=bool(mixer.donor_trim_by_format),
+        donor_trim_by_format=mixer.donor_trim_by_format,
     )
     ctx = _SolverContext(
         order=order, audio_tracks=audio_tracks, outgoing=outgoing,
@@ -948,7 +996,7 @@ def build_signal_flow(
         has_template_trims=has_trims, donor_trim_by_format=_resolve_donor_trims(mixer, audio_tracks, has_trims),
         silence_det=silence_det, cfg=cfg, leaf_loader=leaf_loader, progress_cb=progress_cb, cancel_cb=cancel_cb,
         strict_slot_a=strict_slot_a, allow_missing_donor=allow_missing_donor, synthetic_only=synthetic_only,
-        allow_leaf_convergence=allow_leaf_convergence, limits=host_limits,
+        allow_leaf_convergence=allow_leaf_convergence, pan_law_compensated=pan_law_compensated, limits=host_limits,
     )
     nodes, leaf_shift_db, passes = _solve_with_convergence(ctx)
     blocked = {name: n.slot_a_blocked_error for name, n in nodes.items() if n.slot_a_blocked_error}
@@ -959,4 +1007,5 @@ def build_signal_flow(
     return SignalFlowGraph(
         session_sr, target_peak_db, target_rms_db, eff_pan_law, dbfs_conv,
         order, nodes, edges, cycles, {}, round(leaf_shift_db, 1), blocked, val_rep.to_dict(),
+        pan_law_compensated=pan_law_compensated,
     )

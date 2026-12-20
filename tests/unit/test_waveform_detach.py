@@ -7,7 +7,7 @@ from PySide6.QtCore import QRect, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QLineEdit, QSplitter, QWidget
 
-from sessionprepgui.daw.page import DawSetupPage
+from sessionprepgui.daw.page import SessionAssemblyPage
 from sessionprepgui.daw.strip_controller import StripSilencePreviewController
 from sessionprepgui.detail.controller import TrackDetailController
 from sessionprepgui.prefs.page_general import GeneralPage
@@ -187,7 +187,7 @@ def test_active_phase_following_across_all_three_phases_and_phase2_file_tab(_fon
         wf_panel=p2_page.wf_panel,
         playback=pb,
     )
-    daw_page = DawSetupPage()
+    daw_page = SessionAssemblyPage()
     strip = StripSilencePreviewController(state, shell, daw_page, playback=pb)
     try:
         # Phase 1: detach, switch away (hides), return (restores)

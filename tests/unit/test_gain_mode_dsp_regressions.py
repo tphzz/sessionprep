@@ -419,13 +419,15 @@ def test_phase2_repair_edit_after_prepare_updates_phase3_summary_tooltip_and_str
         win.daw_controller.sync_protools_ui_mode()
         win.track_table_controller.populate_setup_table()
         win.daw_controller.populate_folder_tree()
-        assert "auto-routed" in win.daw_controller.page.ptx_summary_label.text()
+        assert "Repaired 1/1" in win.daw_controller.page.ptx_summary_label.text()
+        assert "auto-routed" in win.daw_controller.page.ptx_summary_label.toolTip()
 
         # Simulate toggling a repair in Phase 2 -> mark_prepare_stale() must propagate to Phase 3!
         win.daw_controller.strip_ctrl._envelopes[("dummy", 1)] = None  # type: ignore[assignment]
         win.analysis_controller.mark_prepare_stale()
         win.track_table_controller.populate_setup_table()
-        assert "re-Prepare needed" in win.daw_controller.page.ptx_summary_label.text()
+        assert "Repaired 1/1 (re-Prepare)" in win.daw_controller.page.ptx_summary_label.text()
+        assert "re-Prepare needed" in win.daw_controller.page.ptx_summary_label.toolTip()
         assert not win.daw_controller.strip_ctrl._envelopes
         assert "Pending Prepare" in win.daw_controller.page.setup_table.item(0, 2).toolTip()
 

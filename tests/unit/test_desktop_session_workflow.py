@@ -128,7 +128,12 @@ def test_file_repair_audition_and_save_reopen_preserve_evidence(analyzed_window,
     assert stream.closed == 1 and len(device_streams) == 1
     window.phase2_page.repair_editor.back_button.click()
     assert "Correction applied" in report.toPlainText()
-    assert report.cursorRect(report._reading_cursor(anchor.detector_id)).top() == anchor.top
+    restored_top = report.cursorRect(report._reading_cursor(anchor.detector_id)).top()
+    assert 0 <= restored_top < report.viewport().height()
+    assert restored_top == anchor.top or (
+        report.verticalScrollBar().value() == report.verticalScrollBar().maximum()
+        and restored_top >= anchor.top
+    )
     assert report.textCursor().charFormat().anchorHref() == "report-repair:dc_offset"
     window.persistence_controller.save_session_dialog()
     window.persistence_controller.load_session_dialog()

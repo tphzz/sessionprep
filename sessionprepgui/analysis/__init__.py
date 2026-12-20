@@ -5,7 +5,7 @@ from .config_controller import SessionConfigController
 from .persistence_controller import SessionPersistenceController
 from .worker import (
     AudioLoadWorker, AnalyzeWorker, PrepareWorker,
-    DawCheckWorker, DawFetchWorker, DawTransferWorker,
+    DawCheckWorker, DawFetchWorker, SessionAssemblyWorker,
 )
 
 __all__ = [
@@ -14,5 +14,5 @@ __all__ = [
     "SessionPersistenceController",
     "repair_settings_can_apply",
     "AudioLoadWorker", "AnalyzeWorker", "PrepareWorker",
-    "DawCheckWorker", "DawFetchWorker", "DawTransferWorker",
+    "DawCheckWorker", "DawFetchWorker", "SessionAssemblyWorker",
 ]

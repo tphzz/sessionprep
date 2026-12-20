@@ -6,11 +6,12 @@ Uses shared desktop controls with any object satisfying the ParamSpec protocol.
 from __future__ import annotations
 
 import enum
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
 from decimal import Decimal
 from functools import partial
 from html import escape
 from typing import Any, Protocol, runtime_checkable
-from collections.abc import Callable
 
 from PySide6.QtCore import QEvent, QLocale, QPoint, QRect, QSize, Qt, Signal
 from PySide6.QtGui import QIcon, QPainter, QPixmap
@@ -477,23 +478,6 @@ def value_is_empty(val: Any) -> bool:
     return val == "(empty)"
 
 
-_PARAM_ROW_STYLE = f"""
-    QFrame#paramRowContainer {{
-        background-color: transparent;
-        border: none;
-        border-left: 3px solid transparent;
-        border-radius: 3px;
-    }}
-    QFrame#paramRowContainer:hover {{
-        background-color: #2a2a2a;
-    }}
-    QFrame#paramRowContainer[selectedRow="true"] {{
-        background-color: #262e39;
-        border-left: 3px solid {COLORS["information"]};
-    }}
-"""
-
-
 class _RowHelpButton(QPushButton):
     """Compact round inline ``?`` button (TabFocus only so clicks never leave a blue ring)."""
 
@@ -506,13 +490,6 @@ class _RowHelpButton(QPushButton):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setToolTip(f"Show help for {name} (F1)")
         self.setAccessibleName(f"Help for {name}")
-        self.setStyleSheet(
-            f"QPushButton#paramHelpButton {{ background-color: #2f2f2f; color: {COLORS['metadata']}; "
-            "border: 1px solid #484848; border-radius: 11px; padding: 0; font-size: 8.5pt; font-weight: 600; } "
-            f"QPushButton#paramHelpButton:hover {{ background-color: #3f3f3f; color: {COLORS['heading']}; "
-            f"border-color: {COLORS['information']}; }} "
-            f'QPushButton#paramHelpButton[keyboardFocus="true"]:focus {{ border: 2px solid {COLORS["information"]}; }}'
-        )
 
     def event(self, event) -> bool:
         if event.type() == QEvent.Type.ShortcutOverride and event.key() == Qt.Key.Key_Space:
@@ -770,9 +747,9 @@ class PathPicker(QWidget):
         if not self._embedded_in_row:
             assert name_lbl is not None
             sub = QLabel()
+            sub.setObjectName("paramRowSubtext")
             sub.setTextFormat(Qt.TextFormat.PlainText)
             sub.setWordWrap(True)
-            sub.setStyleSheet(f"color: {COLORS['metadata']}; font-size: 8.5pt;")
             outer.addWidget(sub)
             self._set_param_reference = partial(
                 _set_param_reference, spec, self._line_edit, name_lbl, sub, reset_btn, target=self)
@@ -828,7 +805,6 @@ def _build_param_row(
     row_container.setObjectName("paramRowContainer")
     row_container.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
     row_container.setProperty("selectedRow", False)
-    row_container.setStyleSheet(_PARAM_ROW_STYLE)
     param_box = QVBoxLayout(row_container)
     param_box.setContentsMargins(6, 4, 6, 4)
     param_box.setSpacing(2)
@@ -837,7 +813,7 @@ def _build_param_row(
     row.setContentsMargins(0, 0, 0, 0)
     row.setSpacing(6)
     name_label = QLabel(f"<b>{escape(str(spec.label))}</b>", row_container)
-    name_label.setStyleSheet("background: transparent;")
+    name_label.setObjectName("paramRowName")
     help_btn = _RowHelpButton(spec, row_container)
     row.addWidget(name_label, 0)
     row.addWidget(help_btn, 0)
@@ -862,9 +838,9 @@ def _build_param_row(
     param_box.addLayout(row)
 
     sub_label = QLabel(row_container)
+    sub_label.setObjectName("paramRowSubtext")
     sub_label.setTextFormat(Qt.TextFormat.PlainText)
     sub_label.setWordWrap(True)
-    sub_label.setStyleSheet(f"color: {COLORS['metadata']}; font-size: 8.5pt; background: transparent;")
     param_box.addWidget(sub_label)
 
     _set_widget_meta(w, "_param_row_widgets", (name_label, sub_label, reset_btn))
@@ -880,16 +856,35 @@ def _build_param_row(
     return row_container, w
 
 
+@dataclass
+class HiddenParamStore:
+    """Preserves ``gui_hidden`` parameter values across Preferences load/save cycles."""
+
+    specs: tuple[Any, ...]
+    values: dict[str, Any] = field(default_factory=dict)
+
+    def load(self, section_values: Mapping[str, Any]) -> None:
+        for spec in self.specs:
+            self.values[spec.key] = section_values.get(spec.key, spec.default)
+
+    def dump(self) -> dict[str, Any]:
+        return {spec.key: self.values.get(spec.key, spec.default) for spec in self.specs}
+
+
 def _build_param_page(
     params: list[Any],
     values: dict[str, Any],
     *,
     on_reset: Callable[[str, QWidget], None] | None = None,
     collapsible_groups: frozenset[str] | set[str] | None = None,
+    hidden_keys: frozenset[str] | set[str] | None = None,
+    group_title_overrides: Mapping[str, str] | None = None,
 ) -> tuple[QWidget, list[tuple[str, QWidget]]]:
     """Build a grouped section-card form page for a list of ParamSpecs.
 
-    Returns ``(page_widget, [(key, widget), ...])``
+    Parameters with ``gui_hidden=True`` or listed in *hidden_keys* are omitted from the
+    rendered UI and tracked in a :class:`HiddenParamStore` so saved preset values survive
+    round-trip.  Returns ``(page_widget, [(key, widget), ...])``
     """
     page = QWidget()
     outer = QVBoxLayout(page)
@@ -897,26 +892,43 @@ def _build_param_page(
         SETTINGS_PAGE_MARGIN, SETTINGS_PAGE_MARGIN, SETTINGS_PAGE_MARGIN, SETTINGS_PAGE_MARGIN
     )
     outer.setSpacing(10)
+    extra_hidden = hidden_keys or frozenset()
+    visible_params = [
+        p for p in params if not getattr(p, "gui_hidden", False) and p.key not in extra_hidden
+    ]
+    hidden_params = [
+        p for p in params if getattr(p, "gui_hidden", False) or p.key in extra_hidden
+    ]
+    hidden_store = HiddenParamStore(tuple(hidden_params))
+    hidden_store.load(values)
+
     widgets: list[tuple[str, QWidget]] = []
     section_cards: dict[str, SettingsSectionCard] = {}
     collapsible = collapsible_groups or ()
+    title_overrides = group_title_overrides or {}
 
-    for group_title, group_specs in group_param_specs(params):
+    for group_title, group_specs in group_param_specs(visible_params):
+        display_title = title_overrides.get(group_title, group_title)
         card: SettingsSectionCard
-        if group_title in collapsible:
-            card = CollapsibleSectionCard(group_title, expanded=True, parent=page)
+        if display_title in collapsible or group_title in collapsible:
+            card = CollapsibleSectionCard(display_title, expanded=True, parent=page)
         else:
-            card = SettingsSectionCard(group_title, parent=page)
+            card = SettingsSectionCard(display_title, parent=page)
         for spec in group_specs:
             val = values.get(spec.key, spec.default)
             reset_to_preset = partial(on_reset, spec.key) if on_reset is not None else None
             row_container, editor = _build_param_row(spec, val, reset_to_preset=reset_to_preset)
+            if hidden_params:
+                _set_widget_meta(editor, "_section_hidden_store", hidden_store)
             card.add_row(row_container)
             widgets.append((spec.key, editor))
         outer.addWidget(card)
-        section_cards[group_title] = card
+        section_cards[display_title] = card
+        if display_title != group_title:
+            section_cards[group_title] = card
 
     page._section_cards = section_cards  # type: ignore[attr-defined]
+    page._hidden_param_store = hidden_store  # type: ignore[attr-defined]
     outer.addStretch()
     return page, widgets
 

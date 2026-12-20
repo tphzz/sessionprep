@@ -78,7 +78,7 @@ def test_actions_offer_visualize_only_for_waveform_locations(pane, compact):
     assert rows["tail"]["visualize_labels"] == ("tail-region",)
     assert rows["format"]["visualize_labels"] == ()
     html = report.render_prepared_track_report(prepared, compact=compact)
-    assert "Actions" in html
+    assert "report-details:" not in html
     assert "report-visualize:tail" in html and "report-help:tail" in html
     assert "report-visualize:format" not in html
     assert "report-help:format" in html
@@ -104,6 +104,7 @@ def test_visualize_keyboard_dispatch_preserves_help_details_and_cached_content(q
     session, current = session_with_issues()
     pane.report.present_track(current, session)
     pane.report.activate_report_link(QUrl("report-help:tail"))
+    before_text = pane.report.toPlainText()
     requests = []
     pane.report.visualizeRequested.connect(requests.append)
     pane.report.focus_report_link("report-visualize", "tail")
@@ -112,7 +113,8 @@ def test_visualize_keyboard_dispatch_preserves_help_details_and_cached_content(q
     qapp.processEvents()
     assert requests == ["tail", "tail"]
     assert pane.active_detector_id == "tail"
-    assert "Full tail details" not in pane.report.toPlainText()
+    assert pane.report.toPlainText() == before_text
+    assert "Full subsonic details" not in pane.report.toPlainText()
     assert reads == ["missing.wav"]
     assert all(detector.render_calls == 1 and detector.help_calls == 1
                for detector in session.detectors)
@@ -414,3 +416,36 @@ def test_terminal_unavailable_preview_does_not_queue_forever_and_reload_recovers
     assert host._pending_detector_visualization is None
     assert checked_labels(host) == {"subsonic-region"}
     assert host.fit_calls == 1
+
+
+def test_pointer_visualize_click_does_not_select_link_while_keyboard_keeps_focus(qapp, host):
+    from PySide6.QtCore import QEvent, QPointF
+    from PySide6.QtGui import QMouseEvent
+
+    report = host._file_report
+    report.resize(900, 420)
+    report.show()
+    qapp.processEvents()
+    ac = report._anchor_cursor(href="report-visualize:subsonic")
+    assert ac is not None
+    pt = QPointF(report.cursorRect(ac).center())
+    press = QMouseEvent(
+        QEvent.Type.MouseButtonPress, pt, pt, Qt.MouseButton.LeftButton,
+        Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+    )
+    rel = QMouseEvent(
+        QEvent.Type.MouseButtonRelease, pt, pt, Qt.MouseButton.LeftButton,
+        Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+    )
+    report.mousePressEvent(press)
+    report.mouseReleaseEvent(rel)
+    qapp.processEvents()
+    assert checked_labels(host) == {"subsonic-region"}
+    assert not report.textCursor().hasSelection()
+
+    # Keyboard activation still preserves selected focus on the Visualize link
+    report.activate_report_link(QUrl("report-visualize:tail"), from_keyboard=True)
+    qapp.processEvents()
+    assert checked_labels(host) == {"tail-region"}
+    assert report.textCursor().hasSelection()
+    assert report.textCursor().selectedText() == "Visualize"

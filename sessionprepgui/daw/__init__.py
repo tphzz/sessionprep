@@ -1,6 +1,6 @@
-"""Phase 3 (DAW Transfer) subpackage."""
+"""Phase 3 (Session Assembly) subpackage."""
 
-from .controller import DawTransferController
-from .page import DawSetupPage
+from .controller import SessionAssemblyController
+from .page import SessionAssemblyPage
 
-__all__ = ["DawTransferController", "DawSetupPage"]
+__all__ = ["SessionAssemblyController", "SessionAssemblyPage"]

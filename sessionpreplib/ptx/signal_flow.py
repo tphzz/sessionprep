@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+import math
 from typing import Any
 
 from ..signal_flow import (
@@ -18,17 +19,21 @@ from ..signal_flow import (
     TrimPluginInfo,
     build_signal_flow,
     pan_gains,
+    protools_host_limits,
 )
 from ..signal_flow.trim_codecs import select_preferred_trim_donor
-from .aax_catalog import AaxTrimAvailability
-from .models import PtxTrack, SlotATrimInfo
-from .parser import PtxSession
-from .plugin_trim_reader import (
+from ptxlib import (
+    AaxTrimAvailability,
+    PtxSession,
+    PtxTrack,
+    SlotATrimInfo,
+    vcas_for_track,
+)
+from ptxlib._core.plugin_trim_reader import (
     avid_trim_db_to_step,
     avid_trim_step_to_db,
     build_synthetic_slot_a_trim_info,
 )
-from .queries import vcas_for_track
 
 __all__ = [
     "LeafAudioInput",
@@ -183,6 +188,7 @@ def build_annotated_signal_flow(
     preferred_trim_plugin: str = "auto",
     allow_donorless_synthesis: bool = False,
     aax_availability: AaxTrimAvailability | None = None,
+    fader_ceiling_db: float = 12.0,
     progress_cb: Callable[[int, int, str], None] | None = None,
     cancel_cb: Callable[[], bool] | None = None,
 ) -> SignalFlowGraph:
@@ -194,12 +200,17 @@ def build_annotated_signal_flow(
         aax_availability=aax_availability,
     )
     cfg = dict(config or {})
-    pan_law_db = float(cfg.get("protools_pan_law_db", -3.0))
+    declared_pan = ptx.info.pan_depth_db
+    pan_law_db = (
+        float(declared_pan)
+        if declared_pan is not None and math.isfinite(float(declared_pan))
+        else float(cfg.get("protools_pan_law_db", -3.0))
+    )
     return build_signal_flow(
         mixer,
         leaf_audio=leaf_audio,
         config=cfg,
-        host_limits=PROTOOLS_GAIN_LIMITS,
+        host_limits=protools_host_limits(fader_ceiling_db),
         pan_law_db=pan_law_db,
         stage_bus_faders=stage_bus_faders,
         attenuate_only=attenuate_only,

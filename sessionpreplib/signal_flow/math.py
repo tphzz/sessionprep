@@ -33,33 +33,44 @@ from .models import (
     GAIN_MODE_TRIM_UNITY,
     MIN_SIGNAL_LIN,
     PROTOOLS_GAIN_LIMITS,
-    VALID_GAIN_MODES,
+    TRACK_GAIN_METHOD_CLIP,
+    TRACK_GAIN_METHOD_TRIM,
     HostGainLimits,
     MixerTrack,
     TrackStagingPlan,
 )
 
 
-def pan_gains(pan: float | None, pan_law_db: float = -3.0) -> tuple[float, float]:
+def pan_gains(
+    pan: float | None,
+    pan_law_db: float = -3.0,
+    *,
+    compensated: bool = False,
+) -> tuple[float, float]:
     """Compute ``(left_gain, right_gain)`` for a pan value in ``-100..+100``.
 
     Uses a 0 dB balance law at ``pan_law_db >= 0.0`` and a continuous raised-trigonometric
     law for negative pan depths (exact center gain ``10**(pan_law_db/20)`` at ``pan=0``,
     constant power at ``-3.01 dB``, constant voltage at ``-6.02 dB``, zero opposite bleed
-    at ``-100`` / ``+100``).
+    at ``-100`` / ``+100``). When ``compensated=True`` (e.g., Logic Pro ``-3 dB compensated``),
+    both channels are boosted by ``10**(-pan_law_db/20)`` so center sits at ``0.0 dB`` and
+    hard L/R boost by ``+abs(pan_law_db)``.
     """
     p = 0.0 if pan is None else max(-100.0, min(100.0, float(pan)))
     u = (p + 100.0) / 200.0
-    if u <= 0.0:
-        return 1.0, 0.0
-    if u >= 1.0:
-        return 0.0, 1.0
     depth = float(pan_law_db)
+    if not math.isfinite(depth):
+        depth = 0.0
+    scale = (10.0 ** (-depth / 20.0)) if (compensated and depth < 0.0) else 1.0
+    if u <= 0.0:
+        return scale, 0.0
+    if u >= 1.0:
+        return 0.0, scale
     if depth >= 0.0:
         return min(1.0, 2.0 * (1.0 - u)), min(1.0, 2.0 * u)
     exponent = -depth / (10.0 * math.log10(2.0))
     angle = 0.5 * math.pi * u
-    return math.cos(angle) ** exponent, math.sin(angle) ** exponent
+    return (math.cos(angle) ** exponent) * scale, (math.sin(angle) ** exponent) * scale
 
 
 def _clamp_finite(db: float, lo: float, hi: float) -> float:
@@ -131,13 +142,34 @@ def normalize_track_buffer(samples: np.ndarray, is_mono: bool) -> np.ndarray | N
     return arr[:, :2].copy()
 
 
-def pan_stereo(stereo: np.ndarray, pan_left: float | None, pan_right: float | None, pan_law_db: float) -> np.ndarray:
+def balance_stereo(stereo: np.ndarray, balance: float | None) -> np.ndarray:
+    """Apply stereo balance pan (-100..+100: 0 dB center unity, linear attenuation of opposite side)."""
+    if balance is None or not math.isfinite(float(balance)):
+        return stereo
+    b = max(-100.0, min(100.0, float(balance)))
+    if abs(b) < 1e-6:
+        return stereo
+    g_l, g_r = pan_gains(b, 0.0, compensated=False)
+    out = np.empty_like(stereo)
+    out[:, 0] = stereo[:, 0] * g_l
+    out[:, 1] = stereo[:, 1] * g_r
+    return out
+
+
+def pan_stereo(
+    stereo: np.ndarray,
+    pan_left: float | None,
+    pan_right: float | None,
+    pan_law_db: float,
+    *,
+    compensated: bool = False,
+) -> np.ndarray:
     pl = -100.0 if pan_left is None else float(pan_left)
     pr = 100.0 if pan_right is None else float(pan_right)
     if pl == -100.0 and pr == 100.0:
         return stereo
-    ll, lr = pan_gains(pl, pan_law_db)
-    rl, rr = pan_gains(pr, pan_law_db)
+    ll, lr = pan_gains(pl, pan_law_db, compensated=compensated)
+    rl, rr = pan_gains(pr, pan_law_db, compensated=compensated)
     out = np.empty_like(stereo)
     out[:, 0] = stereo[:, 0] * ll + stereo[:, 1] * rl
     out[:, 1] = stereo[:, 0] * lr + stereo[:, 1] * rr
@@ -149,6 +181,8 @@ def adapt_for_target(
     src_trk: MixerTrack,
     dst_trk: MixerTrack,
     pan_law_db: float,
+    *,
+    compensated: bool = False,
 ) -> np.ndarray:
     """Apply output panning and channel adaptation from *src_trk* into *dst_trk*."""
     src_mono = buf.ndim == 1
@@ -156,12 +190,15 @@ def adapt_for_target(
     if src_mono and dst_mono:
         return buf
     if src_mono and not dst_mono:
-        g_l, g_r = pan_gains(src_trk.pan_left, pan_law_db)
+        g_l, g_r = pan_gains(src_trk.pan_left, pan_law_db, compensated=compensated)
         out = np.empty((buf.shape[0], 2), dtype=np.float64)
         out[:, 0] = buf * g_l
         out[:, 1] = buf * g_r
         return out
-    panned = pan_stereo(buf, src_trk.pan_left, src_trk.pan_right, pan_law_db)
+    if src_trk.stereo_balance is not None and math.isfinite(src_trk.stereo_balance) and abs(src_trk.stereo_balance) >= 1e-6:
+        panned = balance_stereo(buf, src_trk.stereo_balance)
+    else:
+        panned = pan_stereo(buf, src_trk.pan_left, src_trk.pan_right, pan_law_db, compensated=compensated)
     if dst_mono:
         return 0.5 * (panned[:, 0] + panned[:, 1])
     return panned
@@ -286,17 +323,56 @@ def compute_bus_target_fader(
     return round(max(limits.fader_min_db, min(upper, raw)), 1)
 
 
+_CLIP_METHOD_ALIASES: frozenset[str] = frozenset({
+    TRACK_GAIN_METHOD_CLIP,
+    GAIN_MODE_CLIP_AND_FADER,
+    GAIN_MODE_CLIP_UNITY,
+    "item_gain_and_fader",
+    "item_gain_only",
+    "item_gain_unity",
+    "region_gain_and_fader",
+    "region_gain_only",
+    "region_gain_unity",
+    "event_gain_and_fader",
+    "event_gain_only",
+    "event_gain_unity",
+})
+
+_TRIM_METHOD_ALIASES: frozenset[str] = frozenset({
+    TRACK_GAIN_METHOD_TRIM,
+    GAIN_MODE_TRIM_AND_FADER,
+    GAIN_MODE_TRIM_UNITY,
+})
+
+
+def normalize_track_gain_method(
+    value: Any,
+    *,
+    default: str = TRACK_GAIN_METHOD_CLIP,
+) -> str:
+    """Normalize a per-DAW track gain method (or legacy gain-mode slug) to ``clip_gain`` or ``trim``."""
+    raw = str(value or "").strip().lower()
+    if raw in _TRIM_METHOD_ALIASES:
+        return TRACK_GAIN_METHOD_TRIM
+    if raw in _CLIP_METHOD_ALIASES:
+        return TRACK_GAIN_METHOD_CLIP
+    return default
+
+
 def resolve_effective_gain_mode(
-    gain_mode: str,
+    gain_mode: str | None,
     *,
     preserve_balance: bool = True,
     gain_staging_mode: str | None = None,
+    default_method: str = TRACK_GAIN_METHOD_CLIP,
 ) -> str:
-    """Resolve effective DAW gain mode given session-level gain staging mode.
+    """Resolve effective DAW gain mode from per-DAW track gain method and session policy.
 
-    When ``gain_staging_mode == "off"``, returns ``GAIN_MODE_NONE`` (0.0 dB pre-insert
-    and faders). Otherwise maps balance-preserving modes to their unity-fader equivalents
-    when balance preservation is disabled, leaving user DAW presets intact.
+    Session gain staging (``preserve_mix`` | ``unity`` | ``off``) strictly governs fader
+    and bypass behavior:
+      - ``"off"`` -> ``GAIN_MODE_NONE`` (0.0 dB pre-insert and faders).
+      - ``"preserve_mix"`` -> ``clip_gain_and_fader`` or ``trim_and_fader``.
+      - ``"unity"`` -> ``clip_gain_unity`` or ``trim_unity``.
     """
     if gain_staging_mode == GAIN_STAGING_OFF:
         return GAIN_MODE_NONE
@@ -305,34 +381,24 @@ def resolve_effective_gain_mode(
         if gain_staging_mode is not None
         else preserve_balance
     )
-    if preserve:
-        return gain_mode
-    if gain_mode == GAIN_MODE_CLIP_AND_FADER:
-        return GAIN_MODE_CLIP_UNITY
-    if gain_mode == GAIN_MODE_TRIM_AND_FADER:
-        return GAIN_MODE_TRIM_UNITY
-    if gain_mode == GAIN_MODE_FADER_ONLY:
-        return GAIN_MODE_NONE
-    return gain_mode
+    method = normalize_track_gain_method(gain_mode, default=default_method)
+    if method == TRACK_GAIN_METHOD_TRIM:
+        return GAIN_MODE_TRIM_AND_FADER if preserve else GAIN_MODE_TRIM_UNITY
+    return GAIN_MODE_CLIP_AND_FADER if preserve else GAIN_MODE_CLIP_UNITY
 
 
 def signal_flow_attenuate_only(
-    eff_mode: str,
+    eff_mode: str = "",
     *,
     preserve_balance: bool = True,
     gain_staging_mode: str | None = None,
 ) -> bool:
     """Return whether Signal Flow bus staging should preserve rough-mix balance (attenuate-only)."""
-    if gain_staging_mode == GAIN_STAGING_OFF:
+    if gain_staging_mode is not None:
+        return gain_staging_mode == GAIN_STAGING_PRESERVE_MIX
+    if not preserve_balance:
         return False
-    preserve = (
-        gain_staging_mode == GAIN_STAGING_PRESERVE_MIX
-        if gain_staging_mode is not None
-        else preserve_balance
-    )
-    if not preserve:
-        return False
-    return eff_mode not in (GAIN_MODE_CLIP_UNITY, GAIN_MODE_TRIM_UNITY)
+    return eff_mode not in (GAIN_MODE_CLIP_UNITY, GAIN_MODE_TRIM_UNITY, GAIN_MODE_NONE)
 
 
 def planned_normalization_gains(session: SessionContext, track: TrackContext) -> tuple[float, float]:
@@ -366,6 +432,7 @@ def resolve_track_staging(
     gain_mode: str = GAIN_MODE_CLIP_AND_FADER,
     *,
     limits: HostGainLimits | None = None,
+    default_method: str = TRACK_GAIN_METHOD_CLIP,
 ) -> TrackStagingPlan:
     """Resolve transfer media plus pre-insert (Clip Gain or Trim) and Track Fader staging.
 
@@ -373,15 +440,18 @@ def resolve_track_staging(
       - Un-normalized audio (including unity-gain repaired WAVs):
         * ``clip_gain_and_fader`` / ``clip_gain_unity``: Clip Gain ``+gain_db`` (+ optional inverse fader).
         * ``trim_and_fader`` / ``trim_unity``: Leaf Trim ``+gain_db`` (+ optional inverse fader).
-        * ``fader_only`` / ``none``: ``0.0 dB`` pre-insert and ``0.0 dB`` fader.
+        * ``none`` (Session Gain Staging: Off): ``0.0 dB`` pre-insert and ``0.0 dB`` fader.
       - Legacy gain-baked WAV (``"bimodal_normalize"`` in ``applied_processors``):
         * Clip Gain and Leaf Trim stay ``0.0 dB``; Track Fader carries ``prepared_fader_db``
-          in ``clip_gain_and_fader``, ``trim_and_fader``, and ``fader_only`` modes.
+          in Preserve Mix mode and ``0.0 dB`` in Unity / Off modes.
     """
     gs_mode = session.effective_gain_staging_mode()
     preserve_session = gs_mode == GAIN_STAGING_PRESERVE_MIX
-    mode = gain_mode if gain_mode in VALID_GAIN_MODES else GAIN_MODE_CLIP_AND_FADER
-    mode = resolve_effective_gain_mode(mode, gain_staging_mode=gs_mode)
+    mode = resolve_effective_gain_mode(
+        gain_mode,
+        gain_staging_mode=gs_mode,
+        default_method=default_method,
+    )
     forward_gain, planned_fader = planned_normalization_gains(session, track)
     media = resolve_transfer_audio(session, track)
     proc_path = track.processed_filepath
@@ -404,13 +474,6 @@ def resolve_track_staging(
     eff_prepared_fader = (media.fader_db + 0.0) if (preserve_balance and is_gain_baked) else 0.0
     if mode == GAIN_MODE_NONE:
         return TrackStagingPlan(media.filepath, baked_gain_db=baked, prepared_fader_db=eff_prepared_fader)
-    if mode == GAIN_MODE_FADER_ONLY:
-        return TrackStagingPlan(
-            media.filepath,
-            fader_db=eff_prepared_fader if is_gain_baked else 0.0,
-            baked_gain_db=baked,
-            prepared_fader_db=eff_prepared_fader,
-        )
     pre_db = 0.0 if is_gain_baked else forward_gain
     eff_planned_fader = planned_fader
     if not is_gain_baked and limits is not None:

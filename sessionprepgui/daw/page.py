@@ -1,6 +1,8 @@
-"""Phase 3 (DAW Transfer) page widget layout."""
+"""Phase 3 (Session Assembly) page widget layout."""
 
 from __future__ import annotations
+
+from collections.abc import Sequence
 
 from PySide6.QtCore import QEvent, QSize, Qt, QTimer
 from PySide6.QtGui import QAction, QKeyEvent
@@ -12,7 +14,6 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMenu,
-    QPushButton,
     QSizePolicy,
     QStackedWidget,
     QTableWidget,
@@ -25,7 +26,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..change_marker import install_tab_marker, use_marker_tab_bar
-from ..controls import FormActionButton, bind_primary_action, content_splitter
+from ..controls import ElidingBannerLabel, FormActionButton, bind_primary_action, content_splitter
 from ..theme import COLORS, CONTENT_INSET
 from ..tracks.table_widgets import (
     _SETUP_RIGHT_PLACEHOLDER,
@@ -33,7 +34,9 @@ from ..tracks.table_widgets import (
     _SetupDragTable,
 )
 from ..waveform import WaveformPanel
+from .banners import CollapsibleAuditBanner, SpaceSafeLinkButton
 from .gap_mode_selector import StrippedGapsModeSelector
+from .capabilities import capabilities_for_mode
 from .signal_flow_panel import SignalFlowPanel
 from .strip_bar import StripSilenceSubBar
 
@@ -85,11 +88,12 @@ class _SpaceSafeToolButton(QToolButton):
         return super().event(event)
 
 
-class DawSetupPage(QWidget):
-    """Pure UI container for Phase 3 (DAW Transfer)."""
+class SessionAssemblyPage(QWidget):
+    """Pure UI container for Phase 3 (Session Assembly)."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        self._active_daw_mode_key: tuple[str, bool] | None = None
         self.main_layout = QVBoxLayout(self)
         self.main_layout.setContentsMargins(0, 0, 0, 0)
         self.main_layout.setSpacing(0)
@@ -140,9 +144,10 @@ class DawSetupPage(QWidget):
         self.strip_badge_label = QLabel("", panel)
         self.strip_badge_label.setObjectName("stripSummaryBadge")
         self.strip_badge_label.setProperty("wantedVisible", False)
+        self.strip_badge_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         self.strip_badge_label.setStyleSheet(
             "QLabel#stripSummaryBadge { background-color: #252e36; color: #a6e0e6; "
-            "border: 1px solid #3d5a66; border-radius: 9px; padding: 1px 8px; margin-right: 6px; font-size: 8.5pt; }"
+            "border: 1px solid #3d5a66; border-radius: 10px; padding: 2px 9px; margin-right: 6px; font-size: 8.5pt; }"
         )
         panel.set_header_status_badge(self.strip_badge_label)
 
@@ -406,25 +411,6 @@ class DawSetupPage(QWidget):
         banner.hide()
         return banner
 
-    @staticmethod
-    def _build_amber_notice_banner(object_name: str) -> tuple[QWidget, QLabel]:
-        banner = QWidget()
-        banner.setObjectName(object_name)
-        banner.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        banner.setStyleSheet(
-            f"QWidget#{object_name} {{ background-color: #2a251b; border: 1px solid #5c4a26; "
-            f"border-left: 3px solid {COLORS['attention']}; border-radius: 2px; }}"
-        )
-        lay = QHBoxLayout(banner)
-        lay.setContentsMargins(8, 4, 8, 4)
-        lay.setSpacing(6)
-        label = QLabel("")
-        label.setWordWrap(True)
-        label.setStyleSheet(f"border: none; background: transparent; color: {COLORS['attention']};")
-        lay.addWidget(label, 1)
-        banner.hide()
-        return banner, label
-
     def _build_routing_tab(self) -> QWidget:
         tab = QWidget()
         self._routing_tab_layout = QVBoxLayout(tab)
@@ -433,40 +419,26 @@ class DawSetupPage(QWidget):
 
         self.ptx_summary_bar = QWidget()
         self.ptx_summary_bar.setObjectName("ptxSummaryBar")
+        self.ptx_summary_bar.setFixedHeight(28)
         self.ptx_summary_bar.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.ptx_summary_bar.setStyleSheet(
             f"QWidget#ptxSummaryBar {{ background-color: {COLORS['surface']}; "
             f"border: 1px solid {COLORS['accent']}; border-radius: 2px; }}"
         )
         s_lay = QHBoxLayout(self.ptx_summary_bar)
-        s_lay.setContentsMargins(8, 4, 8, 4)
+        s_lay.setContentsMargins(8, 0, 8, 0)
         s_lay.setSpacing(8)
-        self.ptx_summary_label = QLabel("")
+        self.ptx_summary_label = ElidingBannerLabel("", self.ptx_summary_bar)
         self.ptx_summary_label.setStyleSheet(f"border: none; background: transparent; color: {COLORS['metadata']};")
-        self.ptx_summary_label.setWordWrap(True)
         s_lay.addWidget(self.ptx_summary_label, 1)
-        self.edit_config_btn = QPushButton("Edit in Session Config")
-        self.edit_config_btn.setFlat(True)
-        self.edit_config_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.edit_config_btn.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self.edit_config_btn.setStyleSheet(
-            f"QPushButton {{ border: 2px solid transparent; background: transparent; "
-            f"color: {COLORS['information']}; font-weight: bold; padding: 0px 2px; border-radius: 2px; }}"
-            f"QPushButton:hover {{ text-decoration: underline; }}"
-            f'QPushButton[keyboardFocus="true"]:focus {{ border: 2px solid {COLORS["information"]}; }}'
-            f"QPushButton:disabled {{ color: {COLORS['dim']}; }}"
-        )
-        s_lay.addWidget(self.edit_config_btn)
+        self.edit_config_btn = SpaceSafeLinkButton("Edit in Session Config", parent=self.ptx_summary_bar)
+        s_lay.addWidget(self.edit_config_btn, 0)
         self.ptx_summary_bar.hide()
         self._routing_tab_layout.addWidget(self.ptx_summary_bar)
 
-        self.no_donor_banner, self.no_donor_label = self._build_amber_notice_banner("dawNoDonorBanner")
+        self.no_donor_banner = CollapsibleAuditBanner("dawNoDonorBanner", tab)
+        self.no_donor_label = self.no_donor_banner.summary_label
         self._routing_tab_layout.addWidget(self.no_donor_banner)
-
-        self.gain_staging_warning_banner, self.gain_staging_warning_label = self._build_amber_notice_banner(
-            "dawGainStagingWarningBanner"
-        )
-        self._routing_tab_layout.addWidget(self.gain_staging_warning_banner)
 
         self.folder_tree = _FolderDropTree()
         self.folder_tree.setHeaderLabels(["Folder / Track"])
@@ -479,19 +451,25 @@ class DawSetupPage(QWidget):
         self._routing_tab_layout.addWidget(self.folder_tree, 1)
         return tab
 
-    def set_daw_mode(self, mode: str) -> None:
+    def set_daw_mode(self, mode: str, *, is_blank_project: bool = False) -> None:
         """Toggle right-pane tabs, summary bar, setup Column 4 header, and enriched folder tree."""
-        enriched = mode in ("protools", "dawproject")
-        self.right_tabs.setTabEnabled(1, enriched)
+        mode_key = (mode, bool(is_blank_project))
+        if mode_key == self._active_daw_mode_key:
+            return
+        self._active_daw_mode_key = mode_key
+        caps = capabilities_for_mode(mode)
+        enriched = caps.enriched_tree
+        self.right_tabs.setTabEnabled(1, caps.supports_signal_flow)
         self.right_tabs.tabBar().setVisible(enriched)
         self.ptx_summary_bar.setVisible(enriched)
-        if mode != "dawproject":
+        self.no_donor_banner.collapse()
+        if mode not in ("dawproject", "reaper", "logic", "studiopro", "cubase"):
             self.no_donor_banner.hide()
         if mode != "protools":
             self.rollback_banner.hide()
-        if mode not in ("protools", "dawproject"):
+        if not enriched:
             self.offline_not_ready_banner.hide()
-        strip_supported = mode in ("protools", "dawproject")
+        strip_supported = caps.supports_strip_silence
         self.setup_table.setColumnHidden(7, not strip_supported)
         self.wf_panel.set_header_control_wanted(self.strip_toggle_btn, strip_supported)
         self.wf_panel.set_transport_control_visible(self.gap_mode_selector, strip_supported)
@@ -503,15 +481,14 @@ class DawSetupPage(QWidget):
         else:
             self.strip_bar.setVisible(self.strip_toggle_btn.isChecked())
         pane_border = f"1px solid {COLORS['border']}" if enriched else "none"
-        self.right_tabs.setStyleSheet(
-            f"QTabWidget::pane {{ border: none; border-top: {pane_border}; margin: 0; padding: 0; }}"
-        )
+        pane_css = f"QTabWidget::pane {{ border: none; border-top: {pane_border}; margin: 0; padding: 0; }}"
+        if self.right_tabs.styleSheet() != pane_css:
+            self.right_tabs.setStyleSheet(pane_css)
         self._routing_tab_layout.setContentsMargins(0, 6 if enriched else 0, 0, 0)
 
-        col4_label = "Slot 1 Trim" if mode == "dawproject" else "Clip Gain"
         hdr_item = self.setup_table.horizontalHeaderItem(4)
         if hdr_item is not None:
-            hdr_item.setText(col4_label)
+            hdr_item.setText(caps.default_gain_col_label)
 
         if not enriched:
             self.right_tabs.setCurrentIndex(0)
@@ -521,11 +498,12 @@ class DawSetupPage(QWidget):
             self.folder_tree.header().setStretchLastSection(True)
             return
         self.folder_tree.setColumnCount(4)
-        if mode == "dawproject":
-            labels = ["Folder / Track", "Bus Channel", "Slot 1 Trim (VST3)", "Output Routing"]
+        labels = caps.folder_tree_headers(is_blank_project=is_blank_project)
+        if mode == "cubase":
+            widths = (185, 165, 185, 260)
+        elif mode in ("dawproject", "reaper", "logic", "studiopro"):
             widths = (210, 110, 270, 220)
         else:
-            labels = ["Folder / Track", "Input Bus", "Planned Group & VCA", "Output Routing"]
             widths = (220, 115, 195, 210)
         self.folder_tree.setHeaderLabels(labels)
         hdr = self.folder_tree.header()
@@ -537,30 +515,27 @@ class DawSetupPage(QWidget):
     def set_setup_gain_column_label(self, label: str) -> None:
         """Update Setup Table column 4 header text (e.g., ``Slot 1 Trim`` vs. ``Clip Gain``)."""
         hdr_item = self.setup_table.horizontalHeaderItem(4)
-        if hdr_item is not None:
+        if hdr_item is not None and hdr_item.text() != label:
             hdr_item.setText(label)
 
     def set_protools_mode(self, enabled: bool) -> None:
         """Backward-compatible wrapper for toggling Pro Tools enriched mode."""
         self.set_daw_mode("protools" if enabled else "basic")
 
-    def set_dawproject_donor_warning(self, message: str) -> None:
-        """Show or hide the amber DAWproject no-VST3-donor inline notice."""
-        if message:
-            self.no_donor_label.setText(f"\u26a0  {message}")
-            self.no_donor_banner.show()
-        else:
-            self.no_donor_label.setText("")
-            self.no_donor_banner.hide()
+    def set_summary_text(self, text: str, tooltip: str | None = None) -> None:
+        """Update the single-line Phase 3 configuration strip and its structured hover tooltip."""
+        self.ptx_summary_label.setText(text)
+        tip = tooltip if tooltip is not None else text
+        self.ptx_summary_label.setToolTip(tip)
+        self.ptx_summary_bar.setToolTip(tip)
 
-    def set_gain_staging_warning(self, message: str) -> None:
-        """Show or hide the amber right-pane gain-staging notice (e.g. fader_only + unprocessed + Unity)."""
-        if message:
-            self.gain_staging_warning_label.setText(f"\u26a0  {message}")
-            self.gain_staging_warning_banner.show()
-        else:
-            self.gain_staging_warning_label.setText("")
-            self.gain_staging_warning_banner.hide()
+    def set_audit_warnings(self, warnings: Sequence[str], *, is_blank_project: bool = False) -> None:
+        """Show or hide the collapsible amber template/blank audit banner."""
+        self.no_donor_banner.set_audit_warnings(warnings, is_blank_project=is_blank_project)
+
+    def set_dawproject_donor_warning(self, message: str, *, is_blank_project: bool = False) -> None:
+        """Show or hide the amber DAWproject donor / audit inline notice."""
+        self.no_donor_banner.set_plain_warning(message, is_blank_project=is_blank_project)
 
     def show_rollback_notice(self, detail: str) -> None:
         self.rollback_label.setText(f"\u2715  {detail}")

@@ -28,7 +28,11 @@ _RETIRED_DOMAIN_TOKENS = (
     "FILE_COLOR_TRANSIENT",
     "FILE_COLOR_SUSTAINED",
     "AudioClassifierDetector",
+    "DawTransferController",
+    "DawTransferWorker",
+    "DawSetupPage",
 )
+_RETIRED_DOMAIN_PHRASES_CI = ("daw transfer",)
 _RETIRED_MEASURED_KEYS = (
     "_measured_window_ms",
     "_measured_stereo_mode",
@@ -279,22 +283,12 @@ def test_qthread_workers_do_not_shadow_finished():
 
 
 def test_ptx_layer_boundaries():
-    """Enforce strict L0..L5 layering across all sessionpreplib.ptx modules (relative, absolute, and importlib)."""
+    """Enforce layering across sessionpreplib.ptx adapter modules (core PTX layers are verified in ptxlib)."""
     ptx_dir = REPO_ROOT / "sessionpreplib" / "ptx"
     layer_rank: dict[str, int] = {
-        "models": 0,
-        "wav_probe": 1, "codec": 1, "units": 1, "writer_primitives": 1, "stock_plugins": 1,
-        "plugin_trim_reader": 1, "aax_catalog": 1, "tfx_presets": 1, "plugin_controls": 1,
-        "timeline": 2, "arrangement": 2, "queries": 2, "signal_flow": 2, "signal_flow_analysis": 2,
-        "parser_mixer": 2,
-        "parser_timeline": 2, "parser": 2, "writer_timing": 2, "writer_skeleton": 2,
-        "writer_chunks": 2, "writer_blueprints": 2, "writer_index": 2, "writer_plugins": 2,
-        "writer_midi": 2, "writer_specs": 2, "writer_media_mutations": 2, "writer_track_mutations": 2,
-        "_document": 3, "lowlevel": 3, "plugin_trim": 3, "patcher": 3, "patch_tracks": 3,
-        "patch_clips": 3, "patch_clip_ops": 3, "patch_session": 3, "patch_routing": 3,
-        "patch_timing": 3, "patch_automation": 3, "patch_midi": 3, "patch_inserts": 3,
-        "patch_builder": 4, "writer": 4, "editor": 4, "builder": 4, "diagnostics": 4,
-        "session": 5, "__init__": 5,
+        "signal_flow": 2,
+        "signal_flow_analysis": 2,
+        "__init__": 5,
     }
     actual_mods = {
         ".".join(p.relative_to(ptx_dir).with_suffix("").parts)
@@ -411,9 +405,13 @@ def test_no_retired_domain_names():
     for path in _production_files():
         rel = path.relative_to(REPO_ROOT).as_posix()
         text = path.read_text(encoding="utf-8")
+        text_lower = text.lower()
         for token in _RETIRED_DOMAIN_TOKENS:
             if token in text:
                 violations.append(f"{rel} references retired symbol {token!r}")
+        for phrase in _RETIRED_DOMAIN_PHRASES_CI:
+            if phrase in text_lower:
+                violations.append(f"{rel} references retired phrase {phrase!r}")
         if rel not in _LEGACY_MEASURED_KEY_ALLOWLIST:
             for key in _RETIRED_MEASURED_KEYS:
                 if key in text:

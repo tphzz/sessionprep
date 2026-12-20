@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 import html
 import math
 import re
@@ -45,6 +46,18 @@ _PRESERVED_SOURCE_KEYS = (
     "next_peak_exclusion_ms",
     "source_true_peak_db",
 )
+
+
+@dataclass(frozen=True, slots=True)
+class NormalizationCardSections:
+    """Structured sections for rendering a collapsible normalization card."""
+
+    heading: str
+    summary_html: str
+    warning_level: str
+    warning_html: str
+    details_html: str
+    collapsible: bool
 
 
 def _safe_db(value: Any, default: float = float("-inf")) -> float:
@@ -517,10 +530,62 @@ class PeakCappedRmsProcessor(AudioProcessor):
             result, d, rms_off, mode, governing, type_color, metadata, compact=compact, narrow=narrow,
         )
         extras = _build_extras_html(
-            result, d, track, rms_off, metadata,
+            result, d, rms_off, metadata,
             verbose=verbose, show_balance_toggle=show_balance_toggle,
         )
         return summary_line + table_html + extras
+
+    def render_card_sections(
+        self,
+        result: ProcessorResult,
+        track: Any = None,
+        *,
+        verbose: bool = False,
+        compact: bool = False,
+        narrow: bool = False,
+        show_balance_toggle: bool = False,
+    ) -> NormalizationCardSections:
+        """Render structured summary, warning, and collapsible detail sections for the File card."""
+        d = result.data
+        cls_text = result.classification or "Unknown"
+        metadata, inactive_fg = "#aaaaaa", "#dddddd"
+        heading = "Normalization" if d.get("mode") in ("Peak", "RMS", "Skip") else self.name
+        if result.error or cls_text in ("Error", "Silent"):
+            warn_lvl = "red" if (result.error or cls_text == "Error") else "none"
+            summary = _render_inactive_summary(cls_text, d, result.error, metadata, inactive_fg)
+            return NormalizationCardSections(self.name, summary, warn_lvl, "", "", False)
+        if d.get("gain_staging_off"):
+            summary, details = _render_gain_staging_off_sections(
+                d, self._db_offset, metadata, track=track, show_balance_toggle=show_balance_toggle,
+            )
+            return NormalizationCardSections("Gain Staging: Off", summary, "none", "", details, bool(details))
+        if cls_text in INACTIVE_NORMALIZATION_CLASSIFICATIONS:
+            summary = _render_inactive_summary(cls_text, d, result.error, metadata, inactive_fg)
+            return NormalizationCardSections(heading, summary, "none", "", "", False)
+
+        rms_off = self._db_offset
+        mode = str(d.get("mode", "Auto"))
+        governing = str(d.get("governing", "Peak" if "Peak" in cls_text else "RMS"))
+        type_color = "#cc77ff" if governing == "Peak" else "#44cccc"
+        warn = str(d.get("peak_warning_level", "none"))
+        warn_lvl = warn if warn in ("red", "amber") else "none"
+        summary = _build_card_summary_html(result, d, rms_off, mode, governing, type_color, metadata)
+        warning_html = _build_warning_html(d)
+        table_html = _build_result_table_html(
+            result, d, rms_off, mode, governing, type_color, metadata, compact=compact, narrow=narrow,
+        )
+        detail_extras = _build_detail_extras_html(
+            result, d, rms_off, metadata,
+            track=track, verbose=verbose, show_balance_toggle=show_balance_toggle, include_samples=True,
+        )
+        return NormalizationCardSections(
+            heading=heading,
+            summary_html=summary,
+            warning_level=warn_lvl,
+            warning_html=warning_html,
+            details_html=table_html + detail_extras,
+            collapsible=True,
+        )
 
     def apply(self, track: TrackContext, result: ProcessorResult) -> np.ndarray:
         assert track.audio_data is not None
@@ -564,6 +629,46 @@ def _fmt_rel_db(val: float) -> str:
     return _html_minus(f"{val:+.1f}")
 
 
+def _render_gain_staging_off_sections(
+    d: dict[str, Any],
+    rms_off: float,
+    metadata: str,
+    *,
+    track: Any = None,
+    show_balance_toggle: bool,
+) -> tuple[str, str]:
+    det_pk = _safe_db(d.get("detected_peak_db"))
+    det_rms = _safe_db(d.get("detected_rms_db"))
+    summary = (
+        f'<b>0.0 dB</b>'
+        f' &nbsp;&middot;&nbsp; <span style="color:{metadata};">'
+        f'Detected: peak {_fmt_abs_db(det_pk, 0.0)} &middot; '
+        f'RMS {_fmt_abs_db(det_rms, rms_off)} dBFS</span>'
+    )
+    details: list[str] = []
+    pk_sample = d.get("governing_peak_sample")
+    total_samples = int(getattr(track, "total_samples", 0) or 0) if track is not None else 0
+    sample_suffix = f" &middot; {total_samples:,} samples" if total_samples > 0 else ""
+    if pk_sample is not None:
+        pk_time = _format_peak_timestamp(d.get("governing_peak_time_s"))
+        details.append(
+            f'<div style="margin-top:6px; color:{metadata};">'
+            f'Peak at <a href="peak:{int(pk_sample)}" style="color:#4499ff;">{pk_time}</a>'
+            f'{sample_suffix}</div>'
+        )
+    elif sample_suffix:
+        details.append(f'<div style="margin-top:6px; color:{metadata};">{total_samples:,} samples</div>')
+    if show_balance_toggle:
+        details.append(
+            f'<div style="margin-top:6px; color:{metadata};">'
+            f'Bypassed in Phase 1 (Track Layout) &middot; Switch: '
+            f'<a href="gain_staging:preserve_mix" style="color:#4499ff; text-decoration:none;">Preserve Mix</a>'
+            f' &middot; '
+            f'<a href="gain_staging:unity" style="color:#4499ff; text-decoration:none;">Unity</a></div>'
+        )
+    return summary, "".join(details)
+
+
 def _render_gain_staging_off_html(
     d: dict[str, Any],
     rms_off: float,
@@ -581,22 +686,36 @@ def _render_gain_staging_off_html(
         f'Detected: peak {_fmt_abs_db(det_pk, 0.0)} dBFS &middot; '
         f'RMS {_fmt_abs_db(det_rms, rms_off)} dBFS</span></div>'
     ]
-    pk_sample = d.get("governing_peak_sample")
-    if pk_sample is not None:
-        pk_time = _format_peak_timestamp(d.get("governing_peak_time_s"))
-        parts.append(
-            f'<div style="margin-top:6px; color:{metadata};">'
-            f'Peak at <a href="peak:{int(pk_sample)}" style="color:#4499ff;">{pk_time}</a></div>'
-        )
-    if show_balance_toggle:
-        parts.append(
-            f'<div style="margin-top:6px; color:{metadata};">'
-            f'Bypassed in Phase 1 (Track Layout) &middot; Switch: '
-            f'<a href="gain_staging:preserve_mix" style="color:#4499ff; text-decoration:none;">Preserve Mix</a>'
-            f' &middot; '
-            f'<a href="gain_staging:unity" style="color:#4499ff; text-decoration:none;">Unity</a></div>'
-        )
+    _, details = _render_gain_staging_off_sections(
+        d, rms_off, metadata, show_balance_toggle=show_balance_toggle,
+    )
+    if details:
+        parts.append(details)
     return "".join(parts)
+
+
+def _render_inactive_summary(
+    cls_text: str,
+    d: dict[str, Any],
+    error: str | None,
+    metadata: str,
+    title_fg: str,
+) -> str:
+    if error or cls_text == "Error":
+        err_html = html.escape(str(error or "Failed"))
+        return f'<span style="color:#ff4444; font-weight:bold;">Error</span> &middot; {err_html}'
+    if cls_text == "Noise Floor":
+        pk = _safe_db(d.get("detected_peak_db"))
+        floor_txt = _html_minus(f"{NOISE_FLOOR_PEAK_DB:.1f}")
+        return (
+            f'<span style="color:#ffaa00; font-weight:bold;">Noise Floor Hold</span>'
+            f' &nbsp;&middot;&nbsp; <span style="color:{metadata};">'
+            f'Peak {_fmt_abs_db(pk, 0.0)} dBFS (&le; {floor_txt} dBFS) &mdash; held at 0.0 dB</span>'
+        )
+    return (
+        f'<span style="color:{title_fg}; font-weight:bold;">{html.escape(cls_text)}</span>'
+        f' &nbsp;&middot;&nbsp; <span style="color:{metadata};">No normalization</span>'
+    )
 
 
 def _render_inactive_html(
@@ -606,34 +725,51 @@ def _render_inactive_html(
     metadata: str,
     muted: str,
 ) -> str:
-    if cls_text == "Noise Floor":
-        pk = _safe_db(d.get("detected_peak_db"))
-        floor_txt = _html_minus(f"{NOISE_FLOOR_PEAK_DB:.1f}")
-        return (
-            f'<div><span style="color:#ffaa00; font-weight:bold;">Noise Floor Hold</span>'
-            f' &nbsp;&middot;&nbsp; <span style="color:{metadata};">'
-            f'Peak {_fmt_abs_db(pk, 0.0)} dBFS (&le; {floor_txt} dBFS) &mdash; held at 0.0 dB</span></div>'
-        )
-    if cls_text == "Error":
-        err_html = html.escape(str(error or "Failed"))
-        return f'<div><span style="color:#ff4444; font-weight:bold;">Error</span> &middot; {err_html}</div>'
-    return (
-        f'<div><span style="color:{muted}; font-weight:bold;">{html.escape(cls_text)}</span>'
-        f' &nbsp;&middot;&nbsp; <span style="color:{metadata};">No normalization</span></div>'
-    )
+    return f"<div>{_render_inactive_summary(cls_text, d, error, metadata, muted)}</div>"
 
 
-def _summary_mode_label(mode: str, governing: str, d: dict[str, Any]) -> str:
+def _summary_mode_label(mode: str, governing: str, d: dict[str, Any], *, compact_group: bool = False) -> str:
     if d.get("group_limited"):
+        prefix = f"{mode} (Grp)" if mode in ("Peak", "RMS") else "Auto (Grp)"
+        if compact_group:
+            return prefix
         src = html.escape(str(d.get("group_governing_track", "group")))
         gc = html.escape(str(d.get("group_governing_constraint", governing)).lower())
-        prefix = f"{mode} (Grp)" if mode in ("Peak", "RMS") else "Auto (Grp)"
         return f"{prefix} &mdash; {src} ({gc})"
     if mode == "RMS":
         return "RMS (override)"
     if mode == "Peak":
         return "Peak (pattern)" if d.get("forced_by_pattern") else "Peak (override)"
     return f"Auto ({html.escape(governing)})"
+
+
+def _build_card_summary_html(
+    result: ProcessorResult,
+    d: dict[str, Any],
+    rms_off: float,
+    mode: str,
+    governing: str,
+    type_color: str,
+    metadata: str,
+) -> str:
+    header_label = _summary_mode_label(mode, governing, d, compact_group=True)
+    post_pk = _safe_db(d.get("post_peak_db"), _safe_db(d.get("detected_peak_db")) + result.gain_db)
+    post_rms = _safe_db(d.get("post_rms_db"), _safe_db(d.get("detected_rms_db")) + result.gain_db)
+    warn = str(d.get("peak_warning_level", "none"))
+    post_tp = _safe_db(d.get("post_true_peak_db"), float("nan"))
+    pk_plus = warn in ("red", "amber") and math.isfinite(post_pk) and post_pk > 0.0
+    tp_frag = (
+        f" ({_fmt_abs_db(post_tp, 0.0, plus_sign=True)} dBTP)"
+        if warn in ("red", "amber") and math.isfinite(post_tp)
+        else ""
+    )
+    return (
+        f'<span style="color:{type_color}; font-weight:bold;">{header_label}</span>'
+        f' &nbsp;&middot;&nbsp; <b>{_fmt_rel_db(result.gain_db)} dB</b>'
+        f' &nbsp;&middot;&nbsp; <span style="color:{metadata};">'
+        f'Peak {_fmt_abs_db(post_pk, 0.0, plus_sign=pk_plus)}{tp_frag} &middot; '
+        f'RMS {_fmt_abs_db(post_rms, rms_off)} dBFS</span>'
+    )
 
 
 def _fmt_peak_warn_cell(post_pk: float, post_tp: float | None, warn: str) -> str:
@@ -799,59 +935,67 @@ def _build_fader_balance_html(
     return ""
 
 
-def _build_extras_html(
-    result: ProcessorResult,
-    d: dict[str, Any],
-    track: Any,
-    rms_off: float,
-    metadata: str,
-    *,
-    verbose: bool,
-    show_balance_toggle: bool = False,
-) -> str:
-    parts: list[str] = []
+def _build_warning_html(d: dict[str, Any]) -> str:
     warn = str(d.get("peak_warning_level", "none"))
     post_pk = _safe_db(d.get("post_peak_db"))
-    post_tp_raw = d.get("post_true_peak_db")
-    post_tp = _safe_db(post_tp_raw, float("nan"))
+    post_tp = _safe_db(d.get("post_true_peak_db"), float("nan"))
     tp_frag = f" ({_fmt_abs_db(post_tp, 0.0, plus_sign=True)} dBTP)" if math.isfinite(post_tp) else ""
-
     if warn == "red":
         if math.isfinite(post_pk) and post_pk > 0.0:
-            parts.append(
-                f'<div style="margin-top:8px; color:#ff4444; font-weight:600;">'
+            return (
+                f'<div style="margin-top:6px; color:#ff4444; font-weight:600;">'
                 f'&#9888; Peak reaches {_fmt_abs_db(post_pk, 0.0, plus_sign=True)} dBFS{tp_frag} '
                 f'&mdash; over 0 dBFS into first insert; Prepare to fixed-point PCM would clip.</div>'
             )
-        else:
-            parts.append(
-                f'<div style="margin-top:8px; color:#ff4444; font-weight:600;">'
-                f'&#9888; True peak reaches {_fmt_abs_db(post_tp, 0.0, plus_sign=True)} dBTP '
-                f'(sample peak {_fmt_abs_db(post_pk, 0.0)} dBFS) '
-                f'&mdash; inter-sample over (&gt; 0 dBTP) into oversampled inserts or DAC reconstruction.</div>'
-            )
-    elif warn == "amber":
-        parts.append(
-            f'<div style="margin-top:8px; color:#ffaa00;">'
+        return (
+            f'<div style="margin-top:6px; color:#ff4444; font-weight:600;">'
+            f'&#9888; True peak reaches {_fmt_abs_db(post_tp, 0.0, plus_sign=True)} dBTP '
+            f'(sample peak {_fmt_abs_db(post_pk, 0.0)} dBFS) '
+            f'&mdash; inter-sample over (&gt; 0 dBTP) into oversampled inserts or DAC reconstruction.</div>'
+        )
+    if warn == "amber":
+        return (
+            f'<div style="margin-top:6px; color:#ffaa00;">'
             f'&#9888; Peak reaches {_fmt_abs_db(post_pk, 0.0)} dBFS{tp_frag} '
             f'(&gt; &minus;1.0 dBFS/dBTP headroom notice).</div>'
         )
-    elif d.get("true_peak_unverified"):
+    return ""
+
+
+def _build_detail_extras_html(
+    result: ProcessorResult,
+    d: dict[str, Any],
+    rms_off: float,
+    metadata: str,
+    *,
+    track: Any = None,
+    verbose: bool = False,
+    show_balance_toggle: bool = False,
+    include_samples: bool = False,
+) -> str:
+    parts: list[str] = []
+    warn = str(d.get("peak_warning_level", "none"))
+    if warn not in ("red", "amber") and d.get("true_peak_unverified"):
+        post_pk = _safe_db(d.get("post_peak_db"))
         parts.append(
-            f'<div style="margin-top:8px; color:{metadata};">'
+            f'<div style="margin-top:6px; color:{metadata};">'
             f'True peak check pending audio load (sample peak {_fmt_abs_db(post_pk, 0.0)} dBFS).</div>'
         )
-
     pk_sample = d.get("governing_peak_sample")
     pk_time = _format_peak_timestamp(d.get("governing_peak_time_s"))
     next_pk = _safe_db(d.get("next_peak_db"), float("nan"))
     next_str = f"{_fmt_abs_db(next_pk, 0.0)} dBFS" if math.isfinite(next_pk) else "&mdash;"
+    total_samples = int(getattr(track, "total_samples", 0) or 0) if (include_samples and track is not None) else 0
+    sample_frag = f" &middot; {total_samples:,} samples" if total_samples > 0 else ""
     if pk_sample is not None:
         parts.append(
             f'<div style="margin-top:6px; color:{metadata};">'
             f'Peak at <a href="peak:{int(pk_sample)}" style="color:#4499ff;">{pk_time}</a>'
-            f' &middot; next {next_str} (&plusmn;{int(d.get("next_peak_exclusion_ms", NEXT_PEAK_EXCLUSION_MS))} ms)</div>'
+            f' &middot; next {next_str} (&plusmn;{int(d.get("next_peak_exclusion_ms", NEXT_PEAK_EXCLUSION_MS))} ms)'
+            f'{sample_frag}</div>'
         )
+    elif sample_frag:
+        parts.append(f'<div style="margin-top:6px; color:{metadata};">{total_samples:,} samples</div>')
 
     fader_html = _build_fader_balance_html(result, d, metadata, show_balance_toggle=show_balance_toggle)
     if fader_html:
@@ -859,6 +1003,23 @@ def _build_extras_html(
     if verbose:
         parts.append(_render_verbose_metrics(d, rms_off, metadata))
     return "".join(parts)
+
+
+def _build_extras_html(
+    result: ProcessorResult,
+    d: dict[str, Any],
+    rms_off: float,
+    metadata: str,
+    *,
+    verbose: bool,
+    show_balance_toggle: bool = False,
+) -> str:
+    warn_html = _build_warning_html(d)
+    detail_html = _build_detail_extras_html(
+        result, d, rms_off, metadata,
+        verbose=verbose, show_balance_toggle=show_balance_toggle,
+    )
+    return warn_html + detail_html
 
 
 def _render_narrow_rows(
@@ -896,11 +1057,12 @@ def _render_comparison_table(
 ) -> str:
     surface, separator = "#2d2d2d", "#3a3a3a"
     text, metadata = "#dddddd", "#aaaaaa"
+    hpad = 6 if narrow else 12
     head = (
-        f'padding:4px 12px; background-color:{surface}; color:{text};'
+        f'padding:4px {hpad}px; background-color:{surface}; color:{text};'
         f' border-bottom:1px solid {separator};'
     )
-    cell = f'padding:4px 12px; border-bottom:1px solid {separator};'
+    cell = f'padding:4px {hpad}px; border-bottom:1px solid {separator};'
     rows = [("Peak", peak_values, peak_active, pk_note), (rms_metric, rms_values, rms_active, rms_note)]
 
     def value_cells(values: tuple[str, str, str], active: bool, width_attrs: tuple[str, ...]) -> str:

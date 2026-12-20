@@ -260,3 +260,23 @@ def test_self_hosted_builds_keep_caches_local():
                     # Saving the remote uv cache prunes downloaded wheels locally.
                     assert step["with"]["enable-cache"] is False, path.name
 
+
+def test_logicxkit_package_data_excludes_swift_and_macos_signing_relocates_data():
+    import build_conf
+
+    for key in ("cli", "gui"):
+        entries = build_conf.TARGETS[key]["nuitka_include_package_data"]
+        assert "logicxkit" not in entries
+        assert "logicxkit:*.slot" in entries and "logicxkit:*.json" in entries
+
+    sign_script = (ROOT / "packaging" / "macos" / "appbundle-sign.sh").read_text(encoding="utf-8")
+    assert "$macos_dir/sessionpreplib/res" in sign_script
+    assert '[ ! -e "$resources_dir/sessionpreplib/res" ]' in sign_script
+    assert "../../Resources/sessionpreplib/res" in sign_script
+    assert "$macos_dir/logicxkit/data" in sign_script
+    assert '[ ! -e "$resources_dir/logicxkit/data" ]' in sign_script
+    assert "../../Resources/logicxkit/data" in sign_script
+    assert 'file -b -- "$binary"' in sign_script
+    assert "*Mach-O*" in sign_script
+
+

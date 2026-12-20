@@ -9,7 +9,13 @@ from dataclasses import dataclass
 from typing import Any
 
 from .audio import legacy_patterns_to_regex, migrate_legacy_override as migrate_legacy_override
-from .models import ConfigError as ConfigError, ParamSpec
+from .models import (
+    GAIN_STAGING_OFF,
+    GAIN_STAGING_PRESERVE_MIX,
+    GAIN_STAGING_UNITY,
+    ConfigError as ConfigError,
+    ParamSpec,
+)
 from .paths import (
     DEFAULT_STEREO_WINDOW_MS as DEFAULT_STEREO_WINDOW_MS,
     get_app_dir as get_app_dir,
@@ -137,11 +143,134 @@ _RETIRED_FLAT_KEYS = frozenset({
     "decay_db_threshold",
     "sparse_density_threshold",
     "force_sustained",
+    "protools_gain_mode",
+    "dawproject_gain_mode",
+    "dawproject_insert_track_trim",
+    "reaper_gain_mode",
+    "reaper_insert_track_trim",
+    "logic_gain_mode",
+    "logic_insert_track_trim",
+    "studiopro_gain_mode",
+    "studiopro_insert_track_trim",
+    "cubase_gain_mode",
+    "cubase_insert_track_trim",
 })
+
+_DUAL_METHOD_DAWS: tuple[str, ...] = (
+    "dawproject",
+    "reaper",
+    "logic",
+    "studiopro",
+    "cubase",
+)
+
+_LEGACY_GAIN_MODE_TO_TRACK_METHOD: dict[str, str] = {
+    "trim_and_fader": "trim",
+    "trim_unity": "trim",
+    "clip_gain_and_fader": "clip_gain",
+    "clip_gain_unity": "clip_gain",
+    "item_gain_and_fader": "clip_gain",
+    "item_gain_only": "clip_gain",
+    "item_gain_unity": "clip_gain",
+    "region_gain_and_fader": "clip_gain",
+    "region_gain_only": "clip_gain",
+    "region_gain_unity": "clip_gain",
+    "event_gain_and_fader": "clip_gain",
+    "event_gain_only": "clip_gain",
+    "event_gain_unity": "clip_gain",
+}
+
+_VALID_TRACK_METHODS = frozenset({"clip_gain", "trim"})
+
+
+def _migrate_daw_gain_bucket(
+    bucket: dict[str, Any],
+    daw_id: str,
+    prefix: str,
+    notices: list[str],
+) -> None:
+    """Convert legacy ``<daw>_gain_mode`` / ``<daw>_insert_track_trim`` keys in one dict."""
+    legacy_mode_key = f"{daw_id}_gain_mode"
+    method_key = f"{daw_id}_track_gain_method"
+    if legacy_mode_key in bucket:
+        raw_mode = bucket.pop(legacy_mode_key)
+        mapped = _LEGACY_GAIN_MODE_TO_TRACK_METHOD.get(str(raw_mode or "").strip().lower())
+        if mapped and bucket.get(method_key) not in _VALID_TRACK_METHODS:
+            bucket[method_key] = mapped
+            notices.append(f"Migrated legacy '{prefix}{legacy_mode_key}' to '{method_key}' = {mapped!r}.")
+        else:
+            notices.append(f"Removed retired key '{prefix}{legacy_mode_key}'.")
+    legacy_trim_key = f"{daw_id}_insert_track_trim"
+    if legacy_trim_key in bucket:
+        bucket.pop(legacy_trim_key, None)
+        notices.append(f"Removed retired key '{prefix}{legacy_trim_key}'.")
+
+
+def _migrate_legacy_daw_gain_keys(cfg: dict[str, Any], notices: list[str]) -> None:
+    """Migrate retired per-DAW gain-mode and track-trim keys without mutating session policy."""
+    daw_procs = cfg.get("daw_processors")
+    if isinstance(daw_procs, dict):
+        pt_sec = daw_procs.get("protools")
+        if isinstance(pt_sec, dict) and "protools_gain_mode" in pt_sec:
+            pt_sec.pop("protools_gain_mode", None)
+            notices.append("Removed retired key 'daw_processors.protools.protools_gain_mode'.")
+        for daw_id in _DUAL_METHOD_DAWS:
+            sec = daw_procs.get(daw_id)
+            if isinstance(sec, dict):
+                _migrate_daw_gain_bucket(sec, daw_id, f"daw_processors.{daw_id}.", notices)
+
+    for daw_id in _DUAL_METHOD_DAWS:
+        _migrate_daw_gain_bucket(cfg, daw_id, "", notices)
+
+
+def migrate_legacy_overrides(raw_overrides: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    """Migrate retired dotted ``session_config_overrides`` keys without cross-DAW bleed."""
+    cleaned: dict[str, Any] = {}
+    notices: list[str] = []
+    pending_methods: dict[str, str] = {}
+    for path, val in raw_overrides.items():
+        if not isinstance(path, str):
+            continue
+        if path.startswith("detectors.audio_classifier") or path in (
+            "processors.bimodal_normalize.force_sustained",
+            "force_sustained",
+            "daw_processors.protools.protools_gain_mode",
+            "protools_gain_mode",
+        ):
+            notices.append(f"Removed retired override '{path}'.")
+            continue
+        if path in ("processors.bimodal_normalize.force_transient", "force_transient"):
+            pattern = legacy_patterns_to_regex(val)
+            if pattern and not cleaned.get("processors.bimodal_normalize.force_peak"):
+                cleaned["processors.bimodal_normalize.force_peak"] = pattern
+            notices.append(f"Migrated legacy override '{path}' to 'processors.bimodal_normalize.force_peak'.")
+            continue
+        handled = False
+        for daw_id in _DUAL_METHOD_DAWS:
+            if path in (f"daw_processors.{daw_id}.{daw_id}_insert_track_trim", f"{daw_id}_insert_track_trim"):
+                notices.append(f"Removed retired override '{path}'.")
+                handled = True
+                break
+            if path in (f"daw_processors.{daw_id}.{daw_id}_gain_mode", f"{daw_id}_gain_mode"):
+                mapped = _LEGACY_GAIN_MODE_TO_TRACK_METHOD.get(str(val or "").strip().lower())
+                target = f"daw_processors.{daw_id}.{daw_id}_track_gain_method"
+                if mapped:
+                    pending_methods.setdefault(target, mapped)
+                    notices.append(f"Migrated legacy override '{path}' to '{target}' = {mapped!r}.")
+                else:
+                    notices.append(f"Removed retired override '{path}'.")
+                handled = True
+                break
+        if not handled:
+            cleaned[path] = deepcopy(val)
+    for target, method in pending_methods.items():
+        if cleaned.get(target) not in _VALID_TRACK_METHODS:
+            cleaned[target] = method
+    return cleaned, notices
 
 
 def migrate_legacy_config(raw: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
-    """Migrate retired 3-metric classifier keys in flat or structured config dicts."""
+    """Migrate retired classifier and per-DAW gain-mode keys in flat or structured config dicts."""
     cfg = deepcopy(raw)
     notices: list[str] = []
 
@@ -173,6 +302,8 @@ def migrate_legacy_config(raw: dict[str, Any]) -> tuple[dict[str, Any], list[str
             elif not cfg.get("force_peak"):
                 cfg["force_peak"] = pattern
             notices.append(f"Migrated legacy 'force_transient' to 'force_peak' = {pattern!r}.")
+
+    _migrate_legacy_daw_gain_keys(cfg, notices)
 
     for key in sorted(_RETIRED_FLAT_KEYS):
         if key in cfg:
@@ -320,6 +451,27 @@ ANALYSIS_PARAMS: list[ParamSpec] = [
         ),
     ),
     # -- Global processing defaults ------------------------------------------
+    ParamSpec(
+        key="default_gain_staging_mode",
+        type=str,
+        default=GAIN_STAGING_PRESERVE_MIX,
+        choices=[
+            GAIN_STAGING_PRESERVE_MIX,
+            GAIN_STAGING_UNITY,
+            GAIN_STAGING_OFF,
+        ],
+        choice_labels={
+            GAIN_STAGING_PRESERVE_MIX: "Preserve Mix (Inverse Faders)",
+            GAIN_STAGING_UNITY: "Unity (0.0 dB Faders)",
+            GAIN_STAGING_OFF: "Off (0.0 dB Pre-Insert & Faders)",
+        },
+        presentation_only=True,
+        label="Default Gain Staging",
+        description=(
+            "Initial session gain staging policy applied when opening a new folder with this "
+            "preset. Can be changed per project in Phase 1 or Phase 2 Session Config."
+        ),
+    ),
     ParamSpec(
         key="fader_headroom_db",
         type=(int, float),
@@ -601,6 +753,22 @@ def build_structured_defaults() -> dict[str, Any]:
         elif dp.id == "protools":
             structured["daw_processors"].setdefault(dp.id, {})
             structured["daw_processors"][dp.id].setdefault("protools_templates", [])
+        # REAPER: include templates list default
+        elif dp.id == "reaper":
+            structured["daw_processors"].setdefault(dp.id, {})
+            structured["daw_processors"][dp.id].setdefault("reaper_templates", [])
+        # Logic Pro: include templates list default
+        elif dp.id == "logic":
+            structured["daw_processors"].setdefault(dp.id, {})
+            structured["daw_processors"][dp.id].setdefault("logic_templates", [])
+        # Fender Studio Pro: include templates list default
+        elif dp.id == "studiopro":
+            structured["daw_processors"].setdefault(dp.id, {})
+            structured["daw_processors"][dp.id].setdefault("studiopro_templates", [])
+        # Cubase / Nuendo: include templates list default
+        elif dp.id == "cubase":
+            structured["daw_processors"].setdefault(dp.id, {})
+            structured["daw_processors"][dp.id].setdefault("cubase_templates", [])
 
     return structured
 
@@ -794,8 +962,9 @@ def _validate_daw_templates(dp_id: str, section: dict[str, Any]) -> list[ConfigF
         if not isinstance(template, dict) or any(not isinstance(template.get(f, ""), str) for f in fields):
             errors.append(ConfigFieldError(f"{path}[{index}]", template, "Invalid template row."))
             continue
-        if dp_id == "dawproject":
-            ceiling = template.get("fader_ceiling_db", 6.0)
+        if dp_id in ("protools", "dawproject", "reaper", "logic", "studiopro", "cubase"):
+            default_ceil = 12.0 if dp_id in ("protools", "reaper") else (10.0 if dp_id == "studiopro" else 6.0)
+            ceiling = template.get("fader_ceiling_db", default_ceil)
             try:
                 valid = not isinstance(ceiling, bool) and math.isfinite(float(ceiling))
             except (TypeError, ValueError, OverflowError):
@@ -843,7 +1012,7 @@ def validate_structured_config(
         dp = dp_map.get(dp_id)
         if dp is None or not isinstance(section, dict):
             continue
-        if dp_id in ("protools", "dawproject"):
+        if dp_id in ("protools", "dawproject", "reaper", "logic", "studiopro", "cubase"):
             errors.extend(_validate_daw_templates(dp_id, section))
         errors.extend(_prefix_errors(f"daw_processors.{dp_id}", validate_param_values(dp.config_params(), section)))
     return errors

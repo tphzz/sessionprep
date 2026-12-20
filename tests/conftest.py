@@ -24,6 +24,16 @@ def pytest_configure(config):
 
 
 @pytest.fixture(autouse=True)
+def _reset_template_audit_cache():
+    """Keep tests isolated from cached DAW template audit snapshots."""
+    from sessionpreplib.daw_processors.template_audit_cache import clear_template_audit_cache
+
+    clear_template_audit_cache()
+    yield
+    clear_template_audit_cache()
+
+
+@pytest.fixture(autouse=True)
 def _flush_qt_deferred_deletes():
     """Flush pending Qt DeferredDelete events after each test when QApplication exists."""
     yield

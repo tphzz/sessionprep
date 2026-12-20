@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QMenu,
     QToolButton,
+    QWidget,
 )
 
 from sessionpreplib.audio import NOISE_FLOOR_PEAK_DB
@@ -25,7 +26,7 @@ from sessionpreplib.utils import protools_sort_key
 
 from ..change_marker import change_marker_icon
 from ..detail.repair_options import REPAIR_NAMES, REPAIR_SHORT_LABELS, track_repair_options
-from ..helpers import track_analysis_label
+from ..helpers import track_analysis_label, track_analysis_tooltip
 from ..shell import MainWindowShell
 from ..state import WorkspaceState
 from ..theme import (
@@ -39,7 +40,7 @@ from ..theme import (
 from ..widgets import BatchComboBox, BatchToolButton, TableCellDoubleSpinBox
 from . import group_utils
 from .table_layout import TRACK_TABLE_RIGHT_MIN_WIDTH, apply_track_table_layout
-from .table_widgets import TrackCol, _PAGE_TABS, _SortableItem, _make_analysis_cell
+from .table_widgets import AnalysisCellLabel, TrackCol, _PAGE_TABS, _SortableItem, _make_analysis_cell
 
 if TYPE_CHECKING:
     from PySide6.QtWidgets import QSplitter, QStackedWidget, QTabWidget
@@ -228,7 +229,40 @@ class TrackTableController(QObject):
             if trk is not None:
                 seen.add(fname)
                 selected.append(trk)
+        self.sync_analysis_selection_capsules()
         self.tracks_selection_changed.emit(selected)
+
+    def sync_analysis_selection_capsules(self) -> None:
+        """Apply the high-contrast dark capsule to Analysis cells on selected rows."""
+        sel_model = self._track_table.selectionModel()
+        selected_rows = {idx.row() for idx in sel_model.selectedRows()} if sel_model is not None else set()
+        for row in range(self._track_table.rowCount()):
+            w = self._track_table.cellWidget(row, TrackCol.ANALYSIS)
+            if isinstance(w, AnalysisCellLabel):
+                w.set_selected(row in selected_rows)
+
+    def set_analysis_cell(self, row: int, track: Any, detectors: Any = None) -> None:
+        session = self._state.session
+        triage_map = session.detection_triage if session is not None else None
+        config = session.config if session is not None else None
+        prev_item = self._track_table.item(row, TrackCol.ANALYSIS)
+        prev_bg = prev_item.background() if prev_item is not None else None
+        _plain, html, _color, sort_key = track_analysis_label(
+            track, detectors, triage_map, config=config
+        )
+        tooltip = track_analysis_tooltip(track, detectors, triage_map, config=config)
+        lbl, item = _make_analysis_cell(html, sort_key, tooltip)
+        if prev_bg is not None and prev_bg.style() != Qt.BrushStyle.NoBrush:
+            item.setBackground(prev_bg)
+            c = prev_bg.color()
+            lbl.setProperty("_base_ss", lbl.styleSheet())
+            trimmed = lbl.styleSheet().rstrip().rstrip("}").rstrip()
+            lbl.setStyleSheet(f"{trimmed} background-color: rgb({c.red()}, {c.green()}, {c.blue()}); }}")
+        self._track_table.setItem(row, TrackCol.ANALYSIS, item)
+        self._track_table.setCellWidget(row, TrackCol.ANALYSIS, lbl)
+        sel_model = self._track_table.selectionModel()
+        if sel_model is not None:
+            lbl.set_selected(any(idx.row() == row for idx in sel_model.selectedRows()), force=True)
 
     def find_table_row(self, filename: str) -> int:
         for row in range(self._track_table.rowCount()):
@@ -272,6 +306,7 @@ class TrackTableController(QObject):
             if track is not None:
                 self.populate_track_row(row, track, dets)
         self._track_table.setSortingEnabled(True)
+        self.sync_analysis_selection_capsules()
         self.auto_fit_track_table()
 
     def populate_track_row(self, row: int, track: Any, detectors: Any) -> None:
@@ -279,10 +314,7 @@ class TrackTableController(QObject):
         ch_item.setForeground(QColor(COLORS["metadata"]))
         self._track_table.setItem(row, TrackCol.CHANNELS, ch_item)
 
-        _plain, html, _color, sort_key = track_analysis_label(track, detectors)
-        lbl, item = _make_analysis_cell(html, sort_key)
-        self._track_table.setItem(row, TrackCol.ANALYSIS, item)
-        self._track_table.setCellWidget(row, TrackCol.ANALYSIS, lbl)
+        self.set_analysis_cell(row, track, detectors)
 
         pr = track.processor_results.get("bimodal_normalize") if track.processor_results else None
         if track.status != "OK":
@@ -346,44 +378,91 @@ class TrackTableController(QObject):
 
     # ── Phase 3 setup table population ───────────────────────────────────
 
+    def _resolve_clip_trim_daw_context(
+        self,
+        dp_state: dict[str, Any],
+        prefix: str,
+        raw_method: Any,
+        ceiling: float,
+    ) -> tuple[str, float, float]:
+        from sessionpreplib.signal_flow import resolve_effective_gain_mode
+
+        flat = self._state.flat_config()
+        gs_mode = self._state.gain_staging_mode
+        mode = resolve_effective_gain_mode(raw_method, gain_staging_mode=gs_mode)
+        stage_buses = gs_mode != GAIN_STAGING_OFF and bool(flat.get(f"{prefix}_stage_bus_faders", True))
+        can_shift = stage_buses and (
+            mode == "clip_gain_and_fader"
+            or (bool(flat.get(f"{prefix}_apply_trim_gain", True)) and mode == "trim_and_fader")
+        )
+        return mode, (self._read_leaf_shift_db(dp_state) if can_shift else 0.0), ceiling
+
     def _resolve_setup_staging_context(
         self, dp_state: dict[str, Any],
     ) -> tuple[str, float, float]:
+        from sessionpreplib.daw_processors.cubase import CubaseDawProcessor
         from sessionpreplib.daw_processors.dawproject import DawProjectDawProcessor
+        from sessionpreplib.daw_processors.logic import LogicDawProcessor
         from sessionpreplib.daw_processors.protools import ProToolsDawProcessor
-        from sessionpreplib.signal_flow import resolve_effective_gain_mode
+        from sessionpreplib.daw_processors.reaper import ReaperDawProcessor
+        from sessionpreplib.daw_processors.studiopro import StudioProDawProcessor
+        from sessionpreplib.signal_flow import (
+            TRACK_GAIN_METHOD_CLIP,
+            TRACK_GAIN_METHOD_TRIM,
+            resolve_effective_gain_mode,
+        )
 
         active_dp = self._state.active_daw_processor
         gs_mode = self._state.gain_staging_mode
+        if not isinstance(
+            active_dp,
+            (
+                ProToolsDawProcessor,
+                LogicDawProcessor,
+                ReaperDawProcessor,
+                StudioProDawProcessor,
+                CubaseDawProcessor,
+                DawProjectDawProcessor,
+            ),
+        ):
+            return resolve_effective_gain_mode(TRACK_GAIN_METHOD_CLIP, gain_staging_mode=gs_mode), 0.0, 12.0
+        flat = self._state.flat_config()
         if isinstance(active_dp, ProToolsDawProcessor):
-            flat = self._state.flat_config()
-            raw_mode = str(flat.get("protools_gain_mode", "clip_gain_and_fader"))
-            mode = resolve_effective_gain_mode(raw_mode, gain_staging_mode=gs_mode)
+            mode = resolve_effective_gain_mode(TRACK_GAIN_METHOD_CLIP, gain_staging_mode=gs_mode)
             can_shift = (
                 gs_mode != GAIN_STAGING_OFF
                 and mode == "clip_gain_and_fader"
                 and bool(flat.get("protools_stage_bus_faders", True))
             )
-            return mode, (self._read_leaf_shift_db(dp_state) if can_shift else 0.0), 12.0
-        if isinstance(active_dp, DawProjectDawProcessor):
-            flat = self._state.flat_config()
-            raw_mode = str(flat.get("dawproject_gain_mode", "trim_and_fader"))
-            mode = resolve_effective_gain_mode(raw_mode, gain_staging_mode=gs_mode)
-            ceiling = float(active_dp.fader_ceiling_db)
-            topo = self._on_get_dawproject_topology() if self._on_get_dawproject_topology is not None else None
-            has_cal = bool(getattr(topo, "has_calibrated_donor", False))
-            stage_buses = gs_mode != GAIN_STAGING_OFF and bool(flat.get("dawproject_stage_bus_faders", True))
-            can_shift = stage_buses and (
-                mode == "clip_gain_and_fader"
-                or (
-                    bool(flat.get("dawproject_apply_trim_gain", True))
-                    and bool(flat.get("dawproject_insert_track_trim", True))
-                    and has_cal
-                    and mode == "trim_and_fader"
+            return mode, (self._read_leaf_shift_db(dp_state) if can_shift else 0.0), float(active_dp.fader_ceiling_db)
+        for cls, prefix in (
+            (LogicDawProcessor, "logic"),
+            (ReaperDawProcessor, "reaper"),
+            (StudioProDawProcessor, "studiopro"),
+            (CubaseDawProcessor, "cubase"),
+        ):
+            if isinstance(active_dp, cls):
+                raw_method = flat.get(f"{prefix}_track_gain_method")
+                if raw_method is None:
+                    raw_method = flat.get(f"{prefix}_gain_mode")
+                return self._resolve_clip_trim_daw_context(
+                    dp_state, prefix, raw_method, float(active_dp.fader_ceiling_db)
                 )
-            )
-            return mode, (self._read_leaf_shift_db(dp_state) if can_shift else 0.0), ceiling
-        return resolve_effective_gain_mode("clip_gain_and_fader", gain_staging_mode=gs_mode), 0.0, 12.0
+        raw_method = flat.get("dawproject_track_gain_method")
+        if raw_method is None:
+            raw_method = flat.get("dawproject_gain_mode")
+        mode = resolve_effective_gain_mode(
+            raw_method, gain_staging_mode=gs_mode, default_method=TRACK_GAIN_METHOD_TRIM,
+        )
+        ceiling = float(active_dp.fader_ceiling_db)
+        topo = self._on_get_dawproject_topology() if self._on_get_dawproject_topology is not None else None
+        has_cal = bool(getattr(topo, "has_calibrated_donor", False))
+        stage_buses = gs_mode != GAIN_STAGING_OFF and bool(flat.get("dawproject_stage_bus_faders", True))
+        can_shift = stage_buses and (
+            mode == "clip_gain_and_fader"
+            or (bool(flat.get("dawproject_apply_trim_gain", True)) and has_cal and mode == "trim_and_fader")
+        )
+        return mode, (self._read_leaf_shift_db(dp_state) if can_shift else 0.0), ceiling
 
     @Slot()
     def populate_setup_table(self) -> None:
@@ -586,9 +665,9 @@ class TrackTableController(QObject):
         )
         fg_item.setForeground(QColor(fg_color))
         if shifted_row:
-            from sessionpreplib.daw_processors.dawproject import DawProjectDawProcessor
+            from ..daw.capabilities import capabilities_for_processor
 
-            bus_word = "buses" if isinstance(self._state.active_daw_processor, DawProjectDawProcessor) else "busses"
+            bus_word = capabilities_for_processor(self._state.active_daw_processor).bus_plural
             fg_item.setToolTip(
                 f"Includes {leaf_shift_db:+.1f} dB global leaf headroom shift so downstream {bus_word} converge."
             )
@@ -598,30 +677,136 @@ class TrackTableController(QObject):
     def _fmt_signed_db(val: float) -> str:
         return "0.0 dB" if abs(val) < 0.05 else f"{val:+.1f} dB"
 
+    def _format_plan_display(
+        self, staging: Any, gain_mode: str, *, clip_modes: tuple[str, ...],
+    ) -> tuple[str, float, str, float]:
+        pre_gain = staging.clip_gain_db if gain_mode in clip_modes else staging.trim_gain_db
+        if abs(staging.baked_gain_db) >= 0.05 and abs(pre_gain) < 0.05:
+            pre_text = "0.0 dB (baked)"
+        else:
+            pre_text = self._fmt_signed_db(pre_gain)
+        return pre_text, pre_gain, self._fmt_signed_db(staging.fader_db), staging.fader_db
+
+    def _fallback_gain_display(
+        self, clip_gain: float, fader_gain: float, gain_mode: str, *, apply_trim: bool,
+    ) -> tuple[str, float, str, float]:
+        if gain_mode in ("none", "fader_only"):
+            return "0.0 dB", 0.0, "0.0 dB", 0.0
+        if gain_mode in ("trim_and_fader", "trim_unity") and not apply_trim:
+            return "0.0 dB", 0.0, "0.0 dB", 0.0
+        if gain_mode in ("trim_unity", "clip_gain_unity"):
+            fader_gain = 0.0
+        return self._fmt_signed_db(clip_gain), clip_gain, self._fmt_signed_db(fader_gain), fader_gain
+
+    def _setup_logic_gain_display(
+        self, dp: Any, session: Any, track: Any, clip_gain: float, fader_gain: float, pt_gain_mode: str,
+    ) -> tuple[str, float, str, float]:
+        from sessionpreplib.daw_processors.logic_signal_flow import resolve_logic_track_staging
+
+        flat = self._state.flat_config()
+        is_trim = pt_gain_mode in ("trim_and_fader", "trim_unity")
+        apply_trim = bool(flat.get("logic_apply_trim_gain", True)) and is_trim
+        try:
+            lp_staging = resolve_logic_track_staging(
+                session, track, gain_mode=pt_gain_mode,
+                apply_trim_gain=apply_trim, fader_ceiling_db=float(dp.fader_ceiling_db),
+            )
+        except ValueError:
+            lp_staging = None
+        if lp_staging is not None:
+            c_txt, c_val, f_txt, f_val = self._format_plan_display(
+                lp_staging, pt_gain_mode, clip_modes=("clip_gain_and_fader", "clip_gain_unity"),
+            )
+            if pt_gain_mode in ("clip_gain_and_fader", "clip_gain_unity") and abs(lp_staging.baked_gain_db) < 1e-9:
+                c_txt = f"{int(round(c_val)):+d} dB" if abs(c_val) >= 0.5 else "0 dB"
+            return c_txt, c_val, f_txt, f_val
+        return self._fallback_gain_display(clip_gain, fader_gain, pt_gain_mode, apply_trim=apply_trim)
+
+    def _setup_studiopro_gain_display(
+        self, dp: Any, session: Any, track: Any, clip_gain: float, fader_gain: float, pt_gain_mode: str,
+    ) -> tuple[str, float, str, float]:
+        from sessionpreplib.daw_processors.studiopro_signal_flow import resolve_studiopro_track_staging
+
+        flat = self._state.flat_config()
+        is_trim = pt_gain_mode in ("trim_and_fader", "trim_unity")
+        apply_trim = bool(flat.get("studiopro_apply_trim_gain", True)) and is_trim
+        try:
+            sp_staging = resolve_studiopro_track_staging(
+                session, track, gain_mode=pt_gain_mode,
+                apply_trim_gain=apply_trim, fader_ceiling_db=float(dp.fader_ceiling_db),
+            )
+        except ValueError:
+            sp_staging = None
+        if sp_staging is not None:
+            return self._format_plan_display(
+                sp_staging, pt_gain_mode, clip_modes=("clip_gain_and_fader", "clip_gain_unity"),
+            )
+        return self._fallback_gain_display(clip_gain, fader_gain, pt_gain_mode, apply_trim=apply_trim)
+
+    def _setup_cubase_gain_display(
+        self, dp: Any, session: Any, track: Any, clip_gain: float, fader_gain: float, pt_gain_mode: str,
+    ) -> tuple[str, float, str, float]:
+        from sessionpreplib.daw_processors.cubase_signal_flow import resolve_cubase_track_staging
+
+        flat = self._state.flat_config()
+        is_trim = pt_gain_mode in ("trim_and_fader", "trim_unity")
+        apply_trim = bool(flat.get("cubase_apply_trim_gain", True)) and is_trim
+        try:
+            cb_staging = resolve_cubase_track_staging(
+                session, track, gain_mode=pt_gain_mode,
+                apply_trim_gain=apply_trim, fader_ceiling_db=float(dp.fader_ceiling_db),
+            )
+        except ValueError:
+            cb_staging = None
+        if cb_staging is not None:
+            return self._format_plan_display(
+                cb_staging, pt_gain_mode, clip_modes=("clip_gain_and_fader", "clip_gain_unity"),
+            )
+        return self._fallback_gain_display(clip_gain, fader_gain, pt_gain_mode, apply_trim=apply_trim)
+
     def _setup_gain_display(self, track: Any, pr: Any, pt_gain_mode: str) -> tuple[str, float, str, float]:
+        from sessionpreplib.daw_processors.cubase import CubaseDawProcessor
         from sessionpreplib.daw_processors.dawproject import DawProjectDawProcessor
         from sessionpreplib.daw_processors.dawproject_signal_flow import resolve_dawproject_track_staging
+        from sessionpreplib.daw_processors.logic import LogicDawProcessor
         from sessionpreplib.daw_processors.protools import ProToolsDawProcessor
-        from sessionpreplib.daw_processors.protools_ptx import (
-            GAIN_MODE_CLIP_UNITY,
-            GAIN_MODE_FADER_ONLY,
-            GAIN_MODE_NONE,
-            resolve_protools_track_staging,
-        )
+        from sessionpreplib.daw_processors.protools_ptx import resolve_protools_track_staging
+        from sessionpreplib.daw_processors.reaper import ReaperDawProcessor
+        from sessionpreplib.daw_processors.reaper_signal_flow import resolve_reaper_track_staging
+        from sessionpreplib.daw_processors.studiopro import StudioProDawProcessor
 
         dp = self._state.active_daw_processor
         session = self._state.session
         clip_gain = pr.gain_db if pr else 0.0
         fader_gain = pr.data.get("fader_offset", 0.0) if pr else 0.0
+        if isinstance(dp, CubaseDawProcessor) and track is not None and session is not None:
+            return self._setup_cubase_gain_display(dp, session, track, clip_gain, fader_gain, pt_gain_mode)
+        if isinstance(dp, StudioProDawProcessor) and track is not None and session is not None:
+            return self._setup_studiopro_gain_display(dp, session, track, clip_gain, fader_gain, pt_gain_mode)
+        if isinstance(dp, LogicDawProcessor) and track is not None and session is not None:
+            return self._setup_logic_gain_display(dp, session, track, clip_gain, fader_gain, pt_gain_mode)
+        if isinstance(dp, ReaperDawProcessor) and track is not None and session is not None:
+            flat = self._state.flat_config()
+            is_trim = pt_gain_mode in ("trim_and_fader", "trim_unity")
+            apply_trim = bool(flat.get("reaper_apply_trim_gain", True)) and is_trim
+            try:
+                rp_staging = resolve_reaper_track_staging(
+                    session, track, gain_mode=pt_gain_mode,
+                    apply_trim_gain=apply_trim, fader_ceiling_db=float(dp.fader_ceiling_db),
+                )
+            except ValueError:
+                rp_staging = None
+            if rp_staging is not None:
+                return self._format_plan_display(
+                    rp_staging, pt_gain_mode, clip_modes=("clip_gain_and_fader", "clip_gain_unity"),
+                )
+            return self._fallback_gain_display(clip_gain, fader_gain, pt_gain_mode, apply_trim=apply_trim)
         if isinstance(dp, DawProjectDawProcessor) and track is not None and session is not None:
             flat = self._state.flat_config()
             topo = self._on_get_dawproject_topology() if self._on_get_dawproject_topology is not None else None
             has_cal = bool(getattr(topo, "has_calibrated_donor", False))
-            apply_trim = (
-                bool(flat.get("dawproject_apply_trim_gain", True))
-                and bool(flat.get("dawproject_insert_track_trim", True))
-                and has_cal
-            )
+            is_trim = pt_gain_mode in ("trim_and_fader", "trim_unity")
+            apply_trim = bool(flat.get("dawproject_apply_trim_gain", True)) and is_trim and has_cal
             try:
                 dp_staging = resolve_dawproject_track_staging(
                     session, track, gain_mode=pt_gain_mode,
@@ -632,40 +817,22 @@ class TrackTableController(QObject):
             except ValueError:
                 dp_staging = None
             if dp_staging is not None:
-                pre_gain = (
-                    dp_staging.clip_gain_db
-                    if pt_gain_mode in ("clip_gain_and_fader", "clip_gain_unity")
-                    else dp_staging.trim_gain_db
+                return self._format_plan_display(
+                    dp_staging, pt_gain_mode, clip_modes=("clip_gain_and_fader", "clip_gain_unity"),
                 )
-                if abs(dp_staging.baked_gain_db) >= 0.05 and abs(pre_gain) < 0.05:
-                    pre_text = "0.0 dB (baked)"
-                else:
-                    pre_text = self._fmt_signed_db(pre_gain)
-                return pre_text, pre_gain, self._fmt_signed_db(dp_staging.fader_db), dp_staging.fader_db
-            if pt_gain_mode in (GAIN_MODE_NONE, GAIN_MODE_FADER_ONLY):
-                return "0.0 dB", 0.0, "0.0 dB", 0.0
-            if pt_gain_mode in ("trim_and_fader", "trim_unity") and not apply_trim:
-                return "0.0 dB", 0.0, "0.0 dB", 0.0
-            if pt_gain_mode in ("trim_unity", GAIN_MODE_CLIP_UNITY):
-                fader_gain = 0.0
-            return self._fmt_signed_db(clip_gain), clip_gain, self._fmt_signed_db(fader_gain), fader_gain
+            return self._fallback_gain_display(clip_gain, fader_gain, pt_gain_mode, apply_trim=apply_trim)
         if isinstance(dp, ProToolsDawProcessor) and track is not None and session is not None:
             try:
-                staging = resolve_protools_track_staging(session, track, gain_mode=pt_gain_mode)
+                staging = resolve_protools_track_staging(
+                    session, track, gain_mode=pt_gain_mode, fader_ceiling_db=float(dp.fader_ceiling_db),
+                )
             except ValueError:
                 staging = None
             if staging is not None:
-                if abs(staging.baked_gain_db) >= 0.05 and abs(staging.clip_gain_db) < 0.05:
-                    clip_text = "0.0 dB (baked)"
-                else:
-                    clip_text = self._fmt_signed_db(staging.clip_gain_db)
-                return clip_text, staging.clip_gain_db, self._fmt_signed_db(staging.fader_db), staging.fader_db
-            if pt_gain_mode == GAIN_MODE_NONE:
-                clip_gain, fader_gain = 0.0, 0.0
-            elif pt_gain_mode == GAIN_MODE_CLIP_UNITY:
-                fader_gain = 0.0
-            elif pt_gain_mode == GAIN_MODE_FADER_ONLY:
-                clip_gain, fader_gain = 0.0, 0.0
+                return self._format_plan_display(
+                    staging, "clip_gain_and_fader", clip_modes=("clip_gain_and_fader",),
+                )
+            return self._fallback_gain_display(clip_gain, fader_gain, pt_gain_mode, apply_trim=False)
         return self._fmt_signed_db(clip_gain), clip_gain, self._fmt_signed_db(fader_gain), fader_gain
 
     # ── Mode & gain overrides ────────────────────────────────────────────
@@ -1107,10 +1274,7 @@ class TrackTableController(QObject):
         if not track or row < 0:
             return
 
-        _plain, html, _color, sort_key = track_analysis_label(track, session.detectors)
-        lbl, item = _make_analysis_cell(html, sort_key)
-        self._track_table.setItem(row, TrackCol.ANALYSIS, item)
-        self._track_table.setCellWidget(row, TrackCol.ANALYSIS, lbl)
+        self.set_analysis_cell(row, track, session.detectors)
 
         gs_off = self._gain_staging_is_off()
         pr = track.processor_results.get("bimodal_normalize")
@@ -1143,8 +1307,64 @@ class TrackTableController(QObject):
                 sort_item.setText(label)
                 sort_item._sort_key = label.lower()
 
+        self.ensure_analysis_column_fits()
         group_utils.apply_row_group_color(self._track_table, self._state, row, track.group)
         self.populate_setup_table()
+
+    def update_track_analysis_cell(self, filename: str) -> None:
+        """Update only the Analysis column badge for *filename* in place without rebuilding widgets."""
+        session = self._state.session
+        if not session:
+            return
+        track = next((t for t in session.tracks if t.filename == filename), None)
+        row = self.find_table_row(filename) if track else -1
+        if not track or row < 0:
+            return
+        header = self._track_table.horizontalHeader()
+        existing = self._track_table.cellWidget(row, TrackCol.ANALYSIS)
+        existing_item = self._track_table.item(row, TrackCol.ANALYSIS)
+        w: QWidget | None
+        if isinstance(existing, AnalysisCellLabel) and isinstance(existing_item, _SortableItem):
+            triage_map = session.detection_triage
+            _plain, html, _color, sort_key = track_analysis_label(
+                track, session.detectors, triage_map, config=session.config
+            )
+            tooltip = track_analysis_tooltip(track, session.detectors, triage_map, config=session.config)
+            existing.setText(html)
+            existing.setToolTip(tooltip)
+            existing_item._sort_key = sort_key
+            if (
+                self._track_table.isSortingEnabled()
+                and header.sortIndicatorSection() == TrackCol.ANALYSIS
+            ):
+                self._track_table.sortItems(TrackCol.ANALYSIS, header.sortIndicatorOrder())
+                self.sync_analysis_selection_capsules()
+            w = existing
+        else:
+            pause_sort = (
+                self._track_table.isSortingEnabled()
+                and header.sortIndicatorSection() == TrackCol.ANALYSIS
+            )
+            if pause_sort:
+                self._track_table.setSortingEnabled(False)
+            try:
+                self.set_analysis_cell(row, track, session.detectors)
+                group_utils.apply_row_group_color(self._track_table, self._state, row, track.group)
+                w = self._track_table.cellWidget(row, TrackCol.ANALYSIS)
+            finally:
+                if pause_sort:
+                    self._track_table.setSortingEnabled(True)
+                    self.sync_analysis_selection_capsules()
+
+        if w is not None:
+            from .table_layout import TRACK_TABLE_EDITOR_HPAD
+
+            w.ensurePolished()
+            needed = w.sizeHint().width() + TRACK_TABLE_EDITOR_HPAD
+            if needed > header.sectionSize(TrackCol.ANALYSIS):
+                header.resizeSection(TrackCol.ANALYSIS, needed)
+                if hasattr(self._track_table, "fit_file_column"):
+                    self._track_table.fit_file_column()
 
     @Slot(object)
     def refresh_file_tab(self, track: Any) -> None:
@@ -1166,11 +1386,26 @@ class TrackTableController(QObject):
             track = track_map.get(fname_item.text()) if fname_item else None
             if not track:
                 continue
-            _plain, html, _color, sort_key = track_analysis_label(track, dets)
-            lbl, item = _make_analysis_cell(html, sort_key)
-            self._track_table.setItem(row, TrackCol.ANALYSIS, item)
-            self._track_table.setCellWidget(row, TrackCol.ANALYSIS, lbl)
+            self.set_analysis_cell(row, track, dets)
         self._track_table.setSortingEnabled(True)
+        self.sync_analysis_selection_capsules()
+        self.ensure_analysis_column_fits()
+
+    def ensure_analysis_column_fits(self) -> None:
+        """Grow the Analysis column if any updated badge exceeds its current width."""
+        from .table_layout import TRACK_TABLE_EDITOR_HPAD
+
+        header = self._track_table.horizontalHeader()
+        needed = header.sectionSize(TrackCol.ANALYSIS)
+        for row in range(self._track_table.rowCount()):
+            w = self._track_table.cellWidget(row, TrackCol.ANALYSIS)
+            if w is not None:
+                w.ensurePolished()
+                needed = max(needed, w.sizeHint().width() + TRACK_TABLE_EDITOR_HPAD)
+        if needed > header.sectionSize(TrackCol.ANALYSIS):
+            header.resizeSection(TrackCol.ANALYSIS, needed)
+            if hasattr(self._track_table, "fit_file_column"):
+                self._track_table.fit_file_column()
 
     @Slot()
     def refresh_processing_column(self) -> None:

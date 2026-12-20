@@ -221,10 +221,8 @@ def test_summary_and_file_rows_use_four_pixel_padding_and_32_px_lines(monkeypatc
     for compact in (False, True):
         file_html = render_prepared_track_report(data, compact=compact)
         assert 'height="40"' not in file_html
-        assert 'table height="32"' in file_html
-        assert not re.search(r"padding:8px \d+px 8px", file_html)
-    expanded = render_prepared_track_report(data, expanded={"clipping"})
-    assert "padding:4px 12px 4px 136px" in expanded
+        assert "background-color:#242424" in file_html
+        assert "report-details:" not in file_html
 
 
 def test_file_title_and_sections_use_shared_roles(monkeypatch):
@@ -233,25 +231,33 @@ def test_file_title_and_sections_use_shared_roles(monkeypatch):
     data = prepare_track_report(track, session)
     html = render_prepared_track_report(data)
     assert "font-size:x-large; font-weight:600;" in html  # title role
+    assert "Peak-Capped RMS" in html
+    assert 'href="report-normalization:toggle"' in html
     headings = re.findall(rf'<p style="{re.escape(REPORT_SECTION_HEADING)}[^"]*">(?:<a name="[^"]+"></a>)?([^<]+)</p>', html)
-    assert headings == ["Peak-Capped RMS", "Detector findings"]
+    assert headings == ["Detector findings"]
     assert "margin-left:8px" not in data["header"]
 
 
 def test_report_browser_keeps_heading_roles_and_finding_body_size(qapp, monkeypatch):
+    from PySide6.QtCore import QUrl
     from sessionprepgui.detail.browser import ReportBrowser
 
     monkeypatch.setattr(report, "chunk_sizes", lambda path: [])
     _processor, track, session = _normalized_session()
     browser = ReportBrowser({})
     browser.present_track(track, session)
-    size = lambda text: browser.document().find(text).charFormat().font().pointSizeF()
+
+    def size(text):
+        return browser.document().find(text).charFormat().font().pointSizeF()
+
     body = browser.font().pointSizeF()
     assert size("Lead Vocal.wav") == pytest.approx(body * 1.5)
     assert size("Peak-Capped RMS") == pytest.approx(body)
     assert size("Detector findings") == pytest.approx(body)
-    # Normalization content uses the finding body role, like the findings table.
+    # Collapsed by default: table hidden until expanded; findings use finding body role.
+    assert browser.document().find("Governs").isNull()
     assert not browser.document().find("Problem").isNull()
+    browser.activate_report_link(QUrl("report-normalization:toggle"))
     assert size("Governs") == pytest.approx(size("Problem"))
     assert size("Governs") < body
 
@@ -310,9 +316,11 @@ def test_compact_normalization_uses_percentage_columns_and_note_under_measure(mo
     monkeypatch.setattr(report, "chunk_sizes", lambda path: [])
     _processor, track, session = _normalized_session("Auto (Peak)", "Peak (ceiling) → -6.0 dBFS", governing="Peak")
     data = prepare_track_report(track, session)
-    assert 'width="100%"' in data["header_compact"] and 'width="100%"' not in data["header"]
-    assert data["header_compact"] in render_prepared_track_report(data, compact=True)
-    assert data["header"] in render_prepared_track_report(data, compact=False)
+    assert 'width="30%"' in data["header_compact"] and 'width="160"' in data["header"]
+    assert data["header_compact"] in render_prepared_track_report(data, compact=True, normalization_expanded=True)
+    assert data["header"] in render_prepared_track_report(data, compact=False, normalization_expanded=True)
+    assert data["header_collapsed_compact"] in render_prepared_track_report(data, compact=True, normalization_expanded=False)
+    assert data["header_collapsed"] in render_prepared_track_report(data, compact=False, normalization_expanded=False)
 
 
 def test_modified_icon_copies_stay_valid_after_collection(qapp):
@@ -377,7 +385,7 @@ def test_section_tables_carry_the_heading_gap(monkeypatch):
     _processor, track, session = _normalized_session()
     html = render_prepared_track_report(prepare_track_report(track, session))
     findings = html[html.index("Detector findings"):]
-    assert findings.index('margin-top:8px; border-collapse:collapse;') < findings.index("Severity")
+    assert findings.index('margin-top:8px; border-collapse:collapse;') < findings.index("Problem")
 
 
 def test_report_browser_gap_below_findings_heading(qapp, monkeypatch):
@@ -390,22 +398,24 @@ def test_report_browser_gap_below_findings_heading(qapp, monkeypatch):
     browser.show()
     browser.present_track(track, session)
     qapp.processEvents()
-    rect = lambda text: browser.cursorRect(browser.document().find(text))
-    heading_gap = rect("Severity").top() - rect("Detector findings").bottom()
-    summary_gap = rect("Measure").top() - rect("Auto (RMS)").bottom()
-    assert heading_gap == summary_gap >= 8 + 4  # 8 px table margin + 4 px cell padding
+    def rect(text):
+        return browser.cursorRect(browser.document().find(text))
+    heading_gap = rect("Problem").top() - rect("Detector findings").bottom()
+    assert heading_gap >= 8  # 8 px card margin + card top padding
     browser.close()
 
 
 def test_sample_ranges_stay_together_and_compact_details_align(monkeypatch):
     monkeypatch.setattr(report, "chunk_sizes", lambda path: [])
     _processor, track, session = _normalized_session()
+    track.detector_results["clipping"].data["runs"] = 1
     track.detector_results["clipping"].data["ranges"] = [(1000, 1004, 0)]
     data = prepare_track_report(track, session)
     for compact in (False, True):
-        html = render_prepared_track_report(data, compact=compact, expanded={"clipping"})
-        assert "Samples <nobr>1000–1004</nobr>" in html
-        assert "padding:4px 12px 4px 136px;" in html
+        html = render_prepared_track_report(data, compact=compact)
+        assert "Samples 1000" not in html
+        assert "1 range" in html
+        assert "1 clipped range detected" in html
 
 
 def test_normalization_cells_are_never_empty():

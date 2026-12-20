@@ -25,8 +25,8 @@ from sessionpreplib.daw_processors.dawproject_vst3 import (
     build_vstpreset,
 )
 from sessionpreplib.models import ProcessorResult, SessionContext, TrackContext, TransferEntry
-from sessionprepgui.daw.controller import DawTransferController
-from sessionprepgui.daw.page import DawSetupPage
+from sessionprepgui.daw.controller import SessionAssemblyController
+from sessionprepgui.daw.page import SessionAssemblyPage
 from sessionprepgui.daw.signal_flow_controller import SignalFlowController
 from sessionprepgui.daw.signal_flow_panel import SignalFlowPanel
 from sessionprepgui.prefs.dialog import PreferencesDialog
@@ -118,6 +118,9 @@ def _make_vox_session(tmp_path: Path, db_peak: float = -12.0, gain_db: float = 8
 
 
 class _DummyShell:
+    def current_phase(self) -> int:
+        return 2
+
     def register_phase_progress_layout(self, _phase: int, _layout) -> None:
         pass
 
@@ -170,7 +173,7 @@ def _build_daw_fixture(tmp_path: Path, *, apply_trim_gain: bool = False):
     state = WorkspaceState(config=cfg)
     state.session = session
     shell = _DummyShell()
-    ctrl = DawTransferController(
+    ctrl = SessionAssemblyController(
         state, shell,  # type: ignore[arg-type]
         on_capture_session_state=lambda: {},
         on_enqueue_batch_item=lambda _item: False,
@@ -186,7 +189,7 @@ def _build_daw_fixture(tmp_path: Path, *, apply_trim_gain: bool = False):
     return state, session, ctrl, table_ctrl, dummy_track_table
 
 
-def _select_combo(ctrl: DawTransferController, substr: str) -> None:
+def _select_combo(ctrl: SessionAssemblyController, substr: str) -> None:
     idx = next(i for i in range(ctrl.page.daw_combo.count()) if substr in ctrl.page.daw_combo.itemText(i))
     ctrl.page.daw_combo.setCurrentIndex(idx)
 
@@ -233,7 +236,8 @@ def test_dawproject_routing_tree_nested_basic_folder_and_unity_table(tmp_path):
         assert ctrl.page.setup_table.horizontalHeaderItem(4).text() == "Slot 1 Trim"
         assert ctrl.page.setup_table.item(0, 4).text() == "0.0 dB"
         assert ctrl.page.setup_table.item(0, 5).text() == "0.0 dB"
-        assert "VST3 Trim: TrackControl (unity 0.0 dB" in ctrl.page.ptx_summary_label.text()
+        assert "TrackControl (0 dB)" in ctrl.page.ptx_summary_label.text()
+        assert "TrackControl (unity 0.0 dB" in ctrl.page.ptx_summary_label.toolTip()
         assert ctrl.page.no_donor_banner.isHidden()
 
         vox_item = ctrl.page.folder_tree.topLevelItem(0)
@@ -351,7 +355,7 @@ def test_dawproject_signal_flow_controller_async_worker(tmp_path):
 
     tabs = QTabWidget()
     panel = SignalFlowPanel()
-    tabs.addTab(DawSetupPage(), "Routing")
+    tabs.addTab(SessionAssemblyPage(), "Routing")
     tabs.addTab(panel, "Signal Flow")
     state = WorkspaceState(config=build_defaults())
     dp = DawProjectDawProcessor(template_path=str(tpl), template_fader_ceiling_db=6.0)
@@ -402,15 +406,15 @@ def test_dawproject_graduated_default_per_track_tree_db_and_clip_gain_gui_mode(t
         table_ctrl.populate_setup_table()
 
         assert "(Exp.)" not in ctrl.page.ptx_summary_label.text()
-        assert "TrackControl (calibrated" in ctrl.page.ptx_summary_label.text()
+        assert "Trim + Fader \u00b7 TrackControl \u00b7" in ctrl.page.ptx_summary_label.text()
+        assert "TrackControl (calibrated" in ctrl.page.ptx_summary_label.toolTip()
         vox_item = ctrl.page.folder_tree.topLevelItem(0)
         assert vox_item.text(2) == "Children: TrackControl (VST3, calibrated)"
         assert vox_item.child(0).text(2) == "TrackControl (VST3, +8.0 dB)"
 
-        # Switch to Clip Gain + Inverse Fader with insert_track_trim=False
+        # Switch to Clip Gain track gain method (leaves audio tracks clean without Slot 1 Trim)
         dp_cfg = state.config["config_presets"]["Default"]["daw_processors"]["dawproject"]
-        dp_cfg["dawproject_gain_mode"] = "clip_gain_and_fader"
-        dp_cfg["dawproject_insert_track_trim"] = False
+        dp_cfg["dawproject_track_gain_method"] = "clip_gain"
         ctrl.sync_protools_ui_mode()
         ctrl.populate_folder_tree()
         table_ctrl.populate_setup_table()
@@ -418,18 +422,18 @@ def test_dawproject_graduated_default_per_track_tree_db_and_clip_gain_gui_mode(t
         assert ctrl.page.setup_table.horizontalHeaderItem(4).text() == "Clip Gain"
         assert ctrl.page.setup_table.item(0, 4).text() == "+8.0 dB"
         assert ctrl.page.setup_table.item(0, 5).text() == "-8.0 dB"
-        assert "VST3 Trim: Off" in ctrl.page.ptx_summary_label.text()
+        assert "Trim Off" in ctrl.page.ptx_summary_label.text()
         assert ctrl.page.folder_tree.topLevelItem(0).text(2) == "Insert off (Clip Gain)"
         assert ctrl.page.folder_tree.topLevelItem(0).child(0).text(2) == "\u2014"
 
-        # Fader-only mode with insert_track_trim=True reports unity 0.0 dB (never "calibrated")
-        dp_cfg["dawproject_gain_mode"] = "fader_only"
-        dp_cfg["dawproject_insert_track_trim"] = True
+        # Session Gain Staging: Off suppresses audio track Slot 1 Trim and leaves calibrated tracks untouched
+        dp_cfg["dawproject_track_gain_method"] = "trim"
+        state.gain_staging_mode = "off"
+        session.set_gain_staging_mode("off")
         ctrl.sync_protools_ui_mode()
         ctrl.populate_folder_tree()
-        assert "unity 0.0 dB" in ctrl.page.ptx_summary_label.text()
-        assert "calibrated" not in ctrl.page.ptx_summary_label.text()
-        assert ctrl.page.folder_tree.topLevelItem(0).text(2) == "Children: TrackControl (VST3, 0.0 dB)"
+        assert "Gain: Off" in ctrl.page.ptx_summary_label.text()
+        assert "Trim Off" not in ctrl.page.ptx_summary_label.text()
     finally:
         ctrl.dispose()
         dispose_window(dummy_tbl)

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+import io
 import logging
 import math
 import os
@@ -27,10 +28,11 @@ from ..signal_flow import (
     DAWPROJECT_GAIN_LIMITS,
     GAIN_MODE_CLIP_AND_FADER,
     GAIN_MODE_CLIP_UNITY,
-    GAIN_MODE_FADER_ONLY,
     GAIN_MODE_NONE,
     GAIN_MODE_TRIM_AND_FADER,
     GAIN_MODE_TRIM_UNITY,
+    TRACK_GAIN_METHOD_CLIP,
+    TRACK_GAIN_METHOD_TRIM,
     HostGainLimits,
     LeafAudioInput,
     MixerInsert,
@@ -40,6 +42,7 @@ from ..signal_flow import (
     SignalFlowGraph,
     TrackStagingPlan,
     build_signal_flow,
+    normalize_track_gain_method,
     resolve_effective_gain_mode,
     resolve_track_staging,
     signal_flow_attenuate_only,
@@ -71,7 +74,6 @@ VALID_DAWPROJECT_GAIN_MODES = (
     GAIN_MODE_TRIM_UNITY,
     GAIN_MODE_CLIP_AND_FADER,
     GAIN_MODE_CLIP_UNITY,
-    GAIN_MODE_FADER_ONLY,
     GAIN_MODE_NONE,
 )
 
@@ -152,34 +154,34 @@ def normalize_dawproject_trim_plugin(value: str | None) -> str:
 
 
 def dawproject_config_params() -> list[ParamSpec]:
-    """Return DAWproject gain-staging, VST3 Trim, and signal-flow bus parameters."""
+    """Return DAWproject blank-project, gain-staging, VST3 Trim, and signal-flow bus parameters."""
     return [
         ParamSpec(
-            key="dawproject_gain_mode",
-            type=str,
-            default=GAIN_MODE_TRIM_AND_FADER,
-            choices=list(VALID_DAWPROJECT_GAIN_MODES),
-            label="Gain Staging Mode",
+            key="dawproject_enable_blank_project", type=bool, default=True,
+            label="Enable Blank Project Choice",
             description=(
-                "How normalization gain is staged in DAWproject: Slot 1 VST3 Trim + inverse Fader "
-                "(default), Slot 1 Trim with unity faders, Clip Gain + inverse Fader, Clip Gain with "
-                "unity faders, Fader only, or None."
+                "Expose a built-in zero-template 'Blank DAWproject' target that synthesizes "
+                "a fresh .dawproject archive with Submix Folder tracks auto-created from active SessionPrep groups."
             ),
         ),
         ParamSpec(
-            key="dawproject_insert_track_trim",
-            type=bool,
-            default=True,
-            label="Insert VST3 Trim on Audio Tracks (Slot 1)",
+            key="dawproject_track_gain_method",
+            type=str,
+            default=TRACK_GAIN_METHOD_TRIM,
+            choices=[TRACK_GAIN_METHOD_TRIM, TRACK_GAIN_METHOD_CLIP],
+            choice_labels={
+                TRACK_GAIN_METHOD_TRIM: "Slot 1 VST3 Trim (cross-DAW)",
+                TRACK_GAIN_METHOD_CLIP: "Clip Gain (Bitwig / spec)",
+            },
+            label="Track Gain Method",
             description=(
-                "Insert a verified VST3 Trim plugin (TrackControl / Protility) into "
-                "Slot 1 of newly created audio tracks."
+                "How pre-insert track gain is applied in DAWproject when Session Gain Staging is "
+                "Preserve Mix or Unity: Slot 1 VST3 Trim (cross-DAW, default) or native Clip Gain "
+                "(Bitwig / spec, zero plugins on audio tracks)."
             ),
         ),
         ParamSpec(
-            key="dawproject_trim_plugin",
-            type=str,
-            default="auto",
+            key="dawproject_trim_plugin", type=str, default="auto",
             choices=list(VALID_DAWPROJECT_TRIM_PLUGINS),
             choice_labels=dict(DAWPROJECT_TRIM_PLUGIN_LABELS),
             label="Gain Insert Plugin (Slot 1)",
@@ -190,9 +192,7 @@ def dawproject_config_params() -> list[ParamSpec]:
             ),
         ),
         ParamSpec(
-            key="dawproject_apply_trim_gain",
-            type=bool,
-            default=True,
+            key="dawproject_apply_trim_gain", type=bool, default=True,
             label="Apply Gain to Inserted VST3 Trim",
             description=(
                 "Patch the calibrated VST3 .vstpreset gain value directly for TrackControl and "
@@ -200,9 +200,7 @@ def dawproject_config_params() -> list[ParamSpec]:
             ),
         ),
         ParamSpec(
-            key="dawproject_stage_bus_faders",
-            type=bool,
-            default=True,
+            key="dawproject_stage_bus_faders", type=bool, default=True,
             label="Stage Folder & Submix Bus Faders",
             description=(
                 "Reconstruct the template signal-flow DAG, sum adjusted audio tracks, and pre-set "
@@ -210,18 +208,12 @@ def dawproject_config_params() -> list[ParamSpec]:
             ),
         ),
         ParamSpec(
-            key="dawproject_pan_law_db",
-            type=float,
-            default=-3.0,
-            min=-6.0,
-            max=0.0,
+            key="dawproject_pan_law_db", type=float, default=-3.0, min=-6.0, max=0.0,
             label="Signal-Flow Pan Law (dB)",
             description="Pan depth used when summing mono/panned tracks through the signal-flow DAG.",
         ),
         ParamSpec(
-            key="dawproject_remove_unused_buses",
-            type=bool,
-            default=True,
+            key="dawproject_remove_unused_buses", type=bool, default=True,
             label="Remove Orphaned Submix Buses",
             description=(
                 "Remove template submix channels that have no surviving upstream tracks or sends "
@@ -467,6 +459,7 @@ class DawprojectTemplateAudit:
     has_calibrated_donor: bool = False
     warnings: tuple[str, ...] = ()
     errors: tuple[str, ...] = ()
+    is_blank_project: bool = False
 
 
 @dataclass
@@ -488,7 +481,14 @@ def dawproject_host_limits(
     leaf_trim_max_db: float | None = None,
 ) -> HostGainLimits:
     """Return :class:`HostGainLimits` calibrated to *fader_ceiling_db* (default ``+6.0 dB``)."""
-    ceil = float(fader_ceiling_db) if math.isfinite(float(fader_ceiling_db)) else 6.0
+    if isinstance(fader_ceiling_db, bool):
+        ceil = 6.0
+    else:
+        try:
+            raw_ceil = float(fader_ceiling_db)
+            ceil = raw_ceil if math.isfinite(raw_ceil) else 6.0
+        except (TypeError, ValueError, OverflowError):
+            ceil = 6.0
     lt_min = (
         float(leaf_trim_min_db)
         if (leaf_trim_min_db is not None and math.isfinite(float(leaf_trim_min_db)))
@@ -528,11 +528,15 @@ def resolve_dawproject_track_staging(
     inverted without the matching pre-insert gain. On prepared (gain-baked) audio,
     Track Fader carries ``prepared_fader_db`` in balance-preserving modes.
     """
-    mode = gain_mode if gain_mode in VALID_DAWPROJECT_GAIN_MODES else GAIN_MODE_TRIM_AND_FADER
+    mode = resolve_effective_gain_mode(
+        gain_mode,
+        gain_staging_mode=session.effective_gain_staging_mode(),
+        default_method=TRACK_GAIN_METHOD_TRIM,
+    )
     limits = dawproject_host_limits(
         fader_ceiling_db, leaf_trim_min_db=leaf_trim_min_db, leaf_trim_max_db=leaf_trim_max_db,
     )
-    plan = resolve_track_staging(session, track, mode, limits=limits)
+    plan = resolve_track_staging(session, track, mode, limits=limits, default_method=TRACK_GAIN_METHOD_TRIM)
     if not apply_trim_gain and abs(plan.baked_gain_db) < 1e-9 and abs(plan.trim_gain_db) > 1e-9:
         return TrackStagingPlan(
             filepath=plan.filepath,
@@ -542,6 +546,28 @@ def resolve_dawproject_track_staging(
             baked_gain_db=0.0,
             prepared_fader_db=plan.prepared_fader_db,
         )
+    if mode in (GAIN_MODE_CLIP_AND_FADER, GAIN_MODE_TRIM_AND_FADER) and abs(plan.baked_gain_db) < 1e-9 and abs(plan.prepared_fader_db) < 1e-9:
+        is_clip = mode == GAIN_MODE_CLIP_AND_FADER
+        pre_gain = plan.clip_gain_db if is_clip else plan.trim_gain_db
+        if abs(pre_gain) > 1e-9:
+            lo_pre = limits.clip_gain_min_db if is_clip else limits.leaf_trim_min_db
+            hi_pre = limits.clip_gain_max_db if is_clip else limits.leaf_trim_max_db
+            target_net = pre_gain + plan.fader_db
+            fader = plan.fader_db
+            if fader > limits.fader_max_db:
+                pre_gain = max(lo_pre, min(hi_pre, target_net - limits.fader_max_db))
+                fader = max(limits.fader_min_db, min(limits.fader_max_db, target_net - pre_gain))
+            elif fader < limits.fader_min_db:
+                pre_gain = max(lo_pre, min(hi_pre, target_net - limits.fader_min_db))
+                fader = max(limits.fader_min_db, min(limits.fader_max_db, target_net - pre_gain))
+            return TrackStagingPlan(
+                filepath=plan.filepath,
+                clip_gain_db=(round(pre_gain, 4) + 0.0) if is_clip else 0.0,
+                trim_gain_db=(round(pre_gain, 4) + 0.0) if not is_clip else 0.0,
+                fader_db=round(fader, 4) + 0.0,
+                baked_gain_db=plan.baked_gain_db,
+                prepared_fader_db=plan.prepared_fader_db,
+            )
     return plan
 
 
@@ -1039,14 +1065,23 @@ class _AuditCheckOptions:
     track_channel_counts: tuple[int, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class _DawProjectAuditSnapshot:
+    tpl_sr: int | None
+    folder_count: int
+    has_master_channel: bool
+    external_ref_count: int
+    is_cubase_app: bool
+    donor_plugin_name: str | None
+    has_calibrated_donor: bool
+
+
 def _collect_audit_warnings(
-    root: Any,
-    mmap: DawProjectMixerMap,
-    topo: DawProjectTopologySummary,
+    snap: _DawProjectAuditSnapshot,
     opts: _AuditCheckOptions,
-) -> tuple[int, tuple[str, ...]]:
+) -> tuple[str, ...]:
     warnings: list[str] = []
-    if mmap.master_channel_id is None:
+    if not snap.has_master_channel:
         warnings.append(
             "Template has no main Master output channel; tracks outside routing folders may remain unrouted."
         )
@@ -1057,23 +1092,22 @@ def _collect_audit_warnings(
             warnings.append(
                 f"Sample-rate mismatch: template audio is {opts.tpl_sr} Hz while assigned tracks use {rates_txt}."
             )
-    ext_count = sum(1 for item in root.iterfind(".//*[@path]") if item.get("external") in ("true", "1"))
-    if ext_count > 0:
+    if snap.external_ref_count > 0:
         warnings.append(
-            f"Template references {ext_count} external file(s); relative paths will be rebased on export."
+            f"Template references {snap.external_ref_count} external file(s); relative paths will be rebased on export."
         )
-    if opts.gain_mode in CLIP_GAIN_DAWPROJECT_MODES and is_cubase_template_app(root):
+    if opts.gain_mode in CLIP_GAIN_DAWPROJECT_MODES and snap.is_cubase_app:
         warnings.append(
             "Cubase/Nuendo template with Clip Gain mode: Cubase ignores DAWproject clip-gain lanes on import "
-            "(use Slot 1 VST3 Trim + Inverse Fader for cross-DAW gain staging)."
+            "(use Slot 1 VST3 Trim (cross-DAW) for cross-DAW gain staging)."
         )
     trim_mode_active = opts.gain_mode in (GAIN_MODE_TRIM_AND_FADER, GAIN_MODE_TRIM_UNITY)
     if opts.insert_track_trim or (opts.apply_trim_gain and trim_mode_active):
-        if opts.pref == "auto" and opts.insert_track_trim and topo.donor_plugin_name is None:
+        if opts.pref == "auto" and opts.insert_track_trim and snap.donor_plugin_name is None:
             warnings.append(
                 "No VST3 Trim donor in template (VST2 excluded) \u2014 select TrackControl/Protility to synthesize or add a template donor."
             )
-        elif opts.apply_trim_gain and trim_mode_active and not topo.has_calibrated_donor:
+        elif opts.apply_trim_gain and trim_mode_active and not snap.has_calibrated_donor:
             warnings.append(
                 "Template has no calibrated VST3 Trim donor; leaf tracks will stay at unity (0.0 dB) to protect balance."
             )
@@ -1083,35 +1117,32 @@ def _collect_audit_warnings(
             f"{multi_n} assigned track(s) exceed 2 channels (>2ch); exact audioChannels will be embedded "
             "while signal-flow summing approximates as Stereo."
         )
-    return ext_count, tuple(warnings)
+    return tuple(warnings)
 
 
-def audit_dawproject_template(
-    template_path: str | Path,
-    *,
-    trim_plugin: str = "auto",
-    gain_mode: str = GAIN_MODE_TRIM_AND_FADER,
-    insert_track_trim: bool = True,
-    apply_trim_gain: bool = True,
-    track_sample_rates: tuple[int, ...] = (),
-    track_channel_counts: tuple[int, ...] = (),
-) -> DawprojectTemplateAudit:
-    """Inspect a ``.dawproject`` template offline and return structured readiness errors & warnings."""
-    path_str = str(template_path or "").strip()
-    if not path_str:
-        return DawprojectTemplateAudit("", is_valid=False, errors=("No DAWproject template file configured.",))
-    path = Path(path_str)
-    if not path.is_file():
-        return DawprojectTemplateAudit(path_str, is_valid=False, errors=(f"Template not found: {path_str}",))
-    pref = normalize_dawproject_trim_plugin(trim_plugin)
-    mode = gain_mode if gain_mode in VALID_DAWPROJECT_GAIN_MODES else GAIN_MODE_TRIM_AND_FADER
+def _load_dawproject_audit_snapshot(
+    path: Path,
+    pref: str,
+) -> tuple[_DawProjectAuditSnapshot | None, str | None]:
+    from .template_audit_cache import (
+        file_stat_signature,
+        get_cached_template_snapshot,
+        store_cached_template_snapshot,
+    )
+
+    sig = file_stat_signature(path)
+    cache_key = (sig, pref) if sig is not None else None
+    if cache_key is not None:
+        cached = get_cached_template_snapshot("dawproject", cache_key)
+        if isinstance(cached, _DawProjectAuditSnapshot):
+            return cached, None
     try:
         with zipfile.ZipFile(path, "r") as zf:
             names_lc = {m.replace("\\", "/").lower(): m for m in zf.namelist()}
             try:
                 proj_bytes = read_dawproject_project_xml(zf)
             except KeyError:
-                return DawprojectTemplateAudit(path_str, is_valid=False, errors=("Template ZIP missing project.xml.",))
+                return None, "Template ZIP missing project.xml."
             root = ET.fromstring(proj_bytes)
 
             def _read_member(rel: str) -> bytes | None:
@@ -1123,19 +1154,105 @@ def audit_dawproject_template(
             )
             topo = _inspect_topology_from_root(root, mmap, path, preferred_trim_plugin=pref)
     except (OSError, zipfile.BadZipFile, ET.ParseError, zlib.error, RuntimeError, NotImplementedError, ValueError) as exc:
-        return DawprojectTemplateAudit(path_str, is_valid=False, errors=(f"Invalid DAWproject template: {exc}",))
+        return None, f"Invalid DAWproject template: {exc}"
 
-    tpl_sr = _detect_optional_template_sample_rate(root)
-    ext_count, warnings = _collect_audit_warnings(
-        root,
-        mmap,
-        topo,
+    ext_count = sum(1 for item in root.iterfind(".//*[@path]") if item.get("external") in ("true", "1"))
+    snap = _DawProjectAuditSnapshot(
+        tpl_sr=_detect_optional_template_sample_rate(root),
+        folder_count=len(topo.by_id),
+        has_master_channel=mmap.master_channel_id is not None,
+        external_ref_count=ext_count,
+        is_cubase_app=is_cubase_template_app(root),
+        donor_plugin_name=topo.donor_plugin_name,
+        has_calibrated_donor=topo.has_calibrated_donor,
+    )
+    if cache_key is not None:
+        store_cached_template_snapshot("dawproject", cache_key, snap)
+    return snap, None
+
+
+def _audit_blank_dawproject(
+    *,
+    pref: str,
+    mode: str,
+    insert_track_trim: bool,
+    apply_trim_gain: bool,
+    track_channel_counts: tuple[int, ...],
+) -> DawprojectTemplateAudit:
+    warnings: list[str] = []
+    has_cal = has_calibrated_vst3_trim_donor((), preferred_plugin_id=pref)
+    donor_name = DAWPROJECT_TRIM_PLUGIN_LABELS.get(pref) if (pref != "auto" and has_cal) else None
+    trim_mode_active = mode in (GAIN_MODE_TRIM_AND_FADER, GAIN_MODE_TRIM_UNITY)
+    if trim_mode_active and pref == "auto" and (insert_track_trim or apply_trim_gain):
+        warnings.append(
+            "Blank DAWproject has no template VST3 donor \u2014 Auto (Template) leaves leaf tracks at 0.0 dB "
+            "to preserve balance; select TrackControl/Protility or Clip Gain (Bitwig / spec)."
+        )
+    multi_n = sum(1 for ch in track_channel_counts if ch > 2)
+    if multi_n > 0:
+        warnings.append(
+            f"{multi_n} assigned track(s) exceed 2 channels (>2ch); exact audioChannels will be embedded "
+            "while signal-flow summing approximates as Stereo."
+        )
+    return DawprojectTemplateAudit(
+        template_path="",
+        is_valid=True,
+        sample_rate=None,
+        folder_count=0,
+        has_master_channel=True,
+        external_ref_count=0,
+        donor_plugin_name=donor_name,
+        has_calibrated_donor=has_cal,
+        warnings=tuple(warnings),
+        is_blank_project=True,
+    )
+
+
+def audit_dawproject_template(
+    template_path: str | Path,
+    *,
+    trim_plugin: str = "auto",
+    gain_mode: str = GAIN_MODE_TRIM_AND_FADER,
+    insert_track_trim: bool = True,
+    apply_trim_gain: bool = True,
+    track_sample_rates: tuple[int, ...] = (),
+    track_channel_counts: tuple[int, ...] = (),
+    is_blank_project: bool = False,
+) -> DawprojectTemplateAudit:
+    """Inspect a ``.dawproject`` template (or blank project) offline and return structured readiness results."""
+    pref = normalize_dawproject_trim_plugin(trim_plugin)
+    if gain_mode in VALID_DAWPROJECT_GAIN_MODES:
+        mode = gain_mode
+    else:
+        method = normalize_track_gain_method(gain_mode, default=TRACK_GAIN_METHOD_TRIM)
+        mode = GAIN_MODE_CLIP_AND_FADER if method == TRACK_GAIN_METHOD_CLIP else GAIN_MODE_TRIM_AND_FADER
+    eff_insert_trim = bool(insert_track_trim) and mode in (GAIN_MODE_TRIM_AND_FADER, GAIN_MODE_TRIM_UNITY)
+    if is_blank_project:
+        return _audit_blank_dawproject(
+            pref=pref,
+            mode=mode,
+            insert_track_trim=eff_insert_trim,
+            apply_trim_gain=apply_trim_gain,
+            track_channel_counts=track_channel_counts,
+        )
+    path_str = str(template_path or "").strip()
+    if not path_str:
+        return DawprojectTemplateAudit("", is_valid=False, errors=("No DAWproject template file configured.",))
+    path = Path(path_str)
+    if not path.is_file():
+        return DawprojectTemplateAudit(path_str, is_valid=False, errors=(f"Template not found: {path_str}",))
+    snap, err = _load_dawproject_audit_snapshot(path, pref)
+    if snap is None:
+        return DawprojectTemplateAudit(path_str, is_valid=False, errors=(err or "Invalid DAWproject template.",))
+
+    warnings = _collect_audit_warnings(
+        snap,
         _AuditCheckOptions(
             pref=pref,
             gain_mode=mode,
-            insert_track_trim=insert_track_trim,
+            insert_track_trim=eff_insert_trim,
             apply_trim_gain=apply_trim_gain,
-            tpl_sr=tpl_sr,
+            tpl_sr=snap.tpl_sr,
             track_sample_rates=track_sample_rates,
             track_channel_counts=track_channel_counts,
         ),
@@ -1143,12 +1260,12 @@ def audit_dawproject_template(
     return DawprojectTemplateAudit(
         template_path=path_str,
         is_valid=True,
-        sample_rate=tpl_sr,
-        folder_count=len(topo.by_id),
-        has_master_channel=mmap.master_channel_id is not None,
-        external_ref_count=ext_count,
-        donor_plugin_name=topo.donor_plugin_name,
-        has_calibrated_donor=topo.has_calibrated_donor,
+        sample_rate=snap.tpl_sr,
+        folder_count=snap.folder_count,
+        has_master_channel=snap.has_master_channel,
+        external_ref_count=snap.external_ref_count,
+        donor_plugin_name=snap.donor_plugin_name,
+        has_calibrated_donor=snap.has_calibrated_donor,
         warnings=warnings,
     )
 
@@ -1259,7 +1376,13 @@ def _has_external_submix_refs(
     for el in root.iter():
         if el in excluded:
             continue
+        is_vca_ch = (
+            _local_tag(getattr(el, "tag", "")) == "Channel"
+            and (el.get("role") or "").strip().lower() == "vca"
+        )
         for attr in ("destination", "reference", "track", "parameter"):
+            if attr == "destination" and is_vca_ch:
+                continue
             if el.get(attr) in all_removed_ids:
                 return True
     return False
@@ -1461,8 +1584,64 @@ def calibrated_vst3_donor_bounds(
     return bounds
 
 
+def inspect_blank_dawproject_topology(
+    session: SessionContext,
+    folders: list[dict[str, Any]],
+    *,
+    trim_plugin: str = "auto",
+) -> DawProjectTopologySummary:
+    """Build per-folder routing metadata for a synthesized Blank DAWproject without touching disk."""
+    from .dawproject_blank import build_blank_dawproject_bytes
+
+    pref = normalize_dawproject_trim_plugin(trim_plugin)
+    raw = build_blank_dawproject_bytes(session, folders)
+    with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
+        root = ET.fromstring(read_dawproject_project_xml(zf))
+        mmap = dawproject_xml_to_mixer_session(
+            root, lambda _rel: None, apply_trim_gain=True, preferred_trim_plugin=pref,
+        )
+    return _inspect_topology_from_root(root, mmap, Path("<blank>"), preferred_trim_plugin=pref)
+
+
+def _load_preview_dawproject(
+    template_path: str | Path | None,
+    session: SessionContext,
+    folders: list[dict[str, Any]],
+    *,
+    is_blank_project: bool,
+    apply_trim_gain: bool,
+    preferred_trim_plugin: str,
+) -> tuple[DawProjectMixerMap, DawProjectTopologySummary]:
+    if is_blank_project:
+        from .dawproject_blank import build_blank_dawproject_bytes
+
+        raw = build_blank_dawproject_bytes(session, folders)
+        with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
+            root = ET.fromstring(read_dawproject_project_xml(zf))
+            mmap = dawproject_xml_to_mixer_session(
+                root, lambda _rel: None, apply_trim_gain=apply_trim_gain, preferred_trim_plugin=preferred_trim_plugin,
+            )
+        return mmap, _inspect_topology_from_root(root, mmap, Path("<blank>"), preferred_trim_plugin=preferred_trim_plugin)
+
+    if template_path is None:
+        raise ValueError("DAWproject template path is required when is_blank_project is False.")
+    path = Path(template_path)
+    with zipfile.ZipFile(path, "r") as zf:
+        root = ET.fromstring(read_dawproject_project_xml(zf))
+        names_lc = {m.replace("\\", "/").lower(): m for m in zf.namelist()}
+
+        def _read_member(rel: str) -> bytes | None:
+            actual = names_lc.get(rel.replace("\\", "/").lower())
+            return zf.read(actual) if actual else None
+
+        mmap = dawproject_xml_to_mixer_session(
+            root, _read_member, apply_trim_gain=apply_trim_gain, preferred_trim_plugin=preferred_trim_plugin,
+        )
+    return mmap, _inspect_topology_from_root(root, mmap, path, preferred_trim_plugin=preferred_trim_plugin)
+
+
 def preview_dawproject_signal_flow(
-    template_path: str | Path,
+    template_path: str | Path | None,
     session: SessionContext,
     assignments: Mapping[str, str],
     folders: list[dict[str, Any]],
@@ -1474,31 +1653,28 @@ def preview_dawproject_signal_flow(
     stage_bus_faders: bool = True,
     pan_law_db: float = -3.0,
     fader_ceiling_db: float = 6.0,
+    is_blank_project: bool = False,
     bus_fader_overrides: Mapping[str, float] | None = None,
     progress_cb: Callable[[int, int, str], None] | None = None,
     cancel_cb: Callable[[], bool] | None = None,
 ) -> SignalFlowGraph:
-    """Compute an offline annotated DAWproject signal-flow preview directly from a ``.dawproject`` template."""
+    """Compute an offline annotated DAWproject signal-flow preview from a ``.dawproject`` or blank session."""
     pref = normalize_dawproject_trim_plugin(trim_plugin)
-    path = Path(template_path)
-    with zipfile.ZipFile(path, "r") as zf:
-        root = ET.fromstring(read_dawproject_project_xml(zf))
-        names_lc = {m.replace("\\", "/").lower(): m for m in zf.namelist()}
-
-        def _read_member(rel: str) -> bytes | None:
-            actual = names_lc.get(rel.replace("\\", "/").lower())
-            return zf.read(actual) if actual else None
-
-        mmap = dawproject_xml_to_mixer_session(
-            root, _read_member, apply_trim_gain=apply_trim_gain, preferred_trim_plugin=pref,
-        )
-    topo = _inspect_topology_from_root(root, mmap, path, preferred_trim_plugin=pref)
-    cal_bounds = calibrated_vst3_donor_bounds(mmap.donors, preferred_plugin_id=pref) if (apply_trim_gain and insert_track_trim) else {}
+    mmap, topo = _load_preview_dawproject(
+        template_path, session, folders,
+        is_blank_project=is_blank_project,
+        apply_trim_gain=apply_trim_gain,
+        preferred_trim_plugin=pref,
+    )
+    gs_mode = session.effective_gain_staging_mode()
+    eff_mode = resolve_effective_gain_mode(
+        gain_mode, gain_staging_mode=gs_mode, default_method=TRACK_GAIN_METHOD_TRIM,
+    )
+    eff_insert_trim = bool(insert_track_trim) and eff_mode in (GAIN_MODE_TRIM_AND_FADER, GAIN_MODE_TRIM_UNITY)
+    cal_bounds = calibrated_vst3_donor_bounds(mmap.donors, preferred_plugin_id=pref) if (apply_trim_gain and eff_insert_trim) else {}
     st_bounds = cal_bounds.get("Stereo") or next(iter(cal_bounds.values()), None)
     lt_min, lt_max = st_bounds if st_bounds is not None else (None, None)
 
-    gs_mode = session.effective_gain_staging_mode()
-    eff_mode = resolve_effective_gain_mode(gain_mode, gain_staging_mode=gs_mode)
     eff_stage_buses = bool(stage_bus_faders and session.gain_staging_enabled)
     excluded: dict[str, str] = {}
     mixer, leaf_entries, leaf_gains = _inject_virtual_preview_leaves(
@@ -1515,7 +1691,7 @@ def preview_dawproject_signal_flow(
     allow_convergence = eff_stage_buses and (
         eff_mode == GAIN_MODE_CLIP_AND_FADER
         or (
-            apply_trim_gain and insert_track_trim and eff_mode == GAIN_MODE_TRIM_AND_FADER
+            apply_trim_gain and eff_insert_trim and eff_mode == GAIN_MODE_TRIM_AND_FADER
             and has_calibrated_vst3_trim_donor(mmap.donors, preferred_plugin_id=pref)
         )
     )

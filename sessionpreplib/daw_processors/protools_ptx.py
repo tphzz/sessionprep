@@ -25,16 +25,16 @@ from ..ptx import (
     build_annotated_signal_flow,
     probe_supported_trim_plugins,
 )
-from ..ptx.models import PTX_MAGIC
-from ..ptx.patch_builder import PatchSummary, empty_patch_summary
+from ptxlib.patch_builder import PatchSummary, empty_patch_summary
 from ..signal_flow import (
     GAIN_MODE_CLIP_AND_FADER,
     GAIN_MODE_CLIP_UNITY,
-    GAIN_MODE_FADER_ONLY,
     GAIN_MODE_NONE,
+    TRACK_GAIN_METHOD_CLIP,
     resolve_effective_gain_mode,
     resolve_track_staging,
     signal_flow_attenuate_only,
+    protools_host_limits,
 )
 from ..strip_silence import (
     STRIP_ALL_SILENT_KEEP_WHOLE,
@@ -52,11 +52,11 @@ from ..strip_silence import (
 from . import ptsl_helpers as ptslh
 
 log = logging.getLogger(__name__)
+_PTX_MAGIC = b"\x030010111100101011"
 
 VALID_GAIN_MODES = (
     GAIN_MODE_CLIP_AND_FADER,
     GAIN_MODE_CLIP_UNITY,
-    GAIN_MODE_FADER_ONLY,
     GAIN_MODE_NONE,
 )
 
@@ -100,15 +100,6 @@ def ptx_config_params() -> list[ParamSpec]:
             description="Route each inserted audio track's Main Output to its parent Routing Folder's input bus.",
         ),
         ParamSpec(
-            key="protools_gain_mode", type=str, default=GAIN_MODE_CLIP_AND_FADER,
-            choices=list(VALID_GAIN_MODES),
-            label="Gain Staging Mode",
-            description=(
-                "How Peak-Capped RMS normalization is applied in Pro Tools: Clip Gain pre-insert + inverse Fader "
-                "balance (default), Clip Gain with unity faders, Fader only, or None."
-            ),
-        ),
-        ParamSpec(
             key="protools_trim_plugin", type=str, default="auto",
             choices=list(VALID_PROTOOLS_TRIM_PLUGINS),
             choice_labels=dict(PROTOOLS_TRIM_PLUGIN_LABELS),
@@ -146,7 +137,10 @@ def ptx_config_params() -> list[ParamSpec]:
         ParamSpec(
             key="protools_pan_law_db", type=float, default=-3.0, min=-6.0, max=0.0,
             label="Signal-Flow Pan Law (dB)",
-            description="Pro Tools pan depth used when summing mono/panned tracks through the signal-flow DAG.",
+            description=(
+                "Fallback Pro Tools pan depth used when summing mono/panned tracks through the signal-flow "
+                "DAG (offline .ptx/.ptxt templates honor the session's declared Pan Depth automatically)."
+            ),
         ),
         ParamSpec(
             key="protools_remove_unused_aux_tracks", type=bool, default=True,
@@ -309,18 +303,39 @@ def resolve_protools_track_staging(
     session: SessionContext,
     track: TrackContext,
     gain_mode: str = GAIN_MODE_CLIP_AND_FADER,
+    *,
+    fader_ceiling_db: float = 12.0,
 ) -> ProToolsTrackStaging:
     """Resolve transfer media plus pre-insert Clip Gain and post-insert Track Fader offsets.
 
     Delegates core staging resolution to :func:`sessionpreplib.signal_flow.resolve_track_staging`
-    while clamping *gain_mode* to Pro Tools' supported modes.
+    while clamping *gain_mode* to Pro Tools' supported modes and pulling back Clip Gain when an
+    inverse fader would exceed *fader_ceiling_db* (``0..+12 dB``) so rough-mix balance is preserved.
     """
-    mode = gain_mode if gain_mode in VALID_GAIN_MODES else GAIN_MODE_CLIP_AND_FADER
-    plan = resolve_track_staging(session, track, mode)
+    mode = resolve_effective_gain_mode(
+        TRACK_GAIN_METHOD_CLIP,
+        gain_staging_mode=session.effective_gain_staging_mode(),
+        default_method=TRACK_GAIN_METHOD_CLIP,
+    )
+    limits = protools_host_limits(fader_ceiling_db)
+    plan = resolve_track_staging(session, track, mode, limits=limits)
+    clip_db, fader_db = plan.clip_gain_db, plan.fader_db
+    if mode == GAIN_MODE_CLIP_AND_FADER and abs(plan.baked_gain_db) < 1e-9 and abs(plan.prepared_fader_db) < 1e-9 and abs(clip_db) > 1e-9:
+        target_net = clip_db + fader_db
+        if fader_db > limits.fader_max_db:
+            clip_db = max(limits.clip_gain_min_db, min(limits.clip_gain_max_db, target_net - limits.fader_max_db))
+            fader_db = max(limits.fader_min_db, min(limits.fader_max_db, target_net - clip_db))
+        elif fader_db < limits.fader_min_db:
+            clip_db = max(limits.clip_gain_min_db, min(limits.clip_gain_max_db, target_net - limits.fader_min_db))
+            fader_db = max(limits.fader_min_db, min(limits.fader_max_db, target_net - clip_db))
+        clip_db = round(clip_db, 4) + 0.0
+        fader_db = round(fader_db, 4) + 0.0
+    elif fader_db > limits.fader_max_db or fader_db < limits.fader_min_db:
+        fader_db = round(max(limits.fader_min_db, min(limits.fader_max_db, fader_db)), 4) + 0.0
     return ProToolsTrackStaging(
         filepath=plan.filepath,
-        clip_gain_db=plan.clip_gain_db,
-        fader_db=plan.fader_db,
+        clip_gain_db=clip_db,
+        fader_db=fader_db,
         baked_gain_db=plan.baked_gain_db,
         legacy_ptsl_fader_db=plan.prepared_fader_db,
     )
@@ -612,10 +627,13 @@ def _collect_unused_vcas(
     surviving content folders are always protected.
     """
     vca_members: dict[str, set[str]] = {}
+    controlled_by_vca: set[str] = set()
     for grp in ptx.groups:
         if grp.name == "<ALL>" or not grp.vca_track_name:
             continue
-        vca_members.setdefault(grp.vca_track_name.lower(), set()).update(m.lower() for m in grp.member_names)
+        m_lows = {m.lower() for m in grp.member_names}
+        vca_members.setdefault(grp.vca_track_name.lower(), set()).update(m_lows)
+        controlled_by_vca.update(m_lows)
 
     protected: set[str] = set()
     for trk in ptx.tracks:
@@ -650,7 +668,8 @@ def _collect_unused_vcas(
             sole_in_cand_folder = parent_low in cand_folder_lows and len(vcas_by_parent.get(parent_low, ())) == 1
             matched_cand_folder = any(_vca_matches_folder(low, cf) for cf in cand_folder_lows)
             cascaded_super_vca = bool(members)
-            if sole_in_cand_folder or matched_cand_folder or cascaded_super_vca:
+            dead_cascade_leaf = (not members) and (low in controlled_by_vca)
+            if sole_in_cand_folder or matched_cand_folder or cascaded_super_vca or dead_cascade_leaf:
                 removed_vcas.append(trk)
                 removed_vca_lower.add(low)
                 removed_lower.add(low)
@@ -948,7 +967,7 @@ def is_valid_ptx_file(path: str | Path) -> bool:
         if not target.is_file() or target.stat().st_size < 0x20:
             return False
         with target.open("rb") as handle:
-            return handle.read(len(PTX_MAGIC)) == PTX_MAGIC
+            return handle.read(len(_PTX_MAGIC)) == _PTX_MAGIC
     except OSError:
         return False
 
@@ -960,7 +979,7 @@ def is_patchable_ptx_candidate(path: str | Path) -> bool:
         if not target.is_file() or target.stat().st_size < 0x20:
             return False
         with target.open("rb") as handle:
-            return handle.read(len(PTX_MAGIC)) == PTX_MAGIC
+            return handle.read(len(_PTX_MAGIC)) == _PTX_MAGIC
     except PermissionError:
         return True
     except OSError:
@@ -1008,13 +1027,15 @@ def _merge_graph_volumes(
     created_names: list[str],
     track_volumes_db: dict[str, float],
 ) -> dict[str, float]:
-    if abs(graph.leaf_fader_shift_db) >= 0.05:
-        nodes_lc = {k.lower(): v for k, v in graph.nodes.items()}
-        for created_name in created_names:
-            leaf_node = nodes_lc.get(created_name.lower())
-            if leaf_node is None:
-                continue
-            track_volumes_db[created_name] = round(leaf_node.recommended_fader_db, 1)
+    nodes_lc = {k.lower(): v for k, v in graph.nodes.items()}
+    for created_name in created_names:
+        leaf_node = nodes_lc.get(created_name.lower())
+        if leaf_node is None:
+            continue
+        rec = round(leaf_node.recommended_fader_db, 1)
+        cur = round(track_volumes_db.get(created_name, 0.0), 1)
+        if abs(graph.leaf_fader_shift_db) >= 0.05 or abs(rec - cur) >= 0.05:
+            track_volumes_db[created_name] = rec
     for bus_name, bus_db in graph.recommended_bus_faders().items():
         if bus_name not in track_volumes_db:
             track_volumes_db[bus_name] = bus_db
@@ -1069,6 +1090,7 @@ def run_post_close_ptx_enhancement(
     group_type: str = "Mix/Edit",
     stage_bus_faders: bool = True,
     pan_law_db: float = -3.0,
+    fader_ceiling_db: float = 12.0,
     bus_fader_overrides: Mapping[str, float] | None = None,
     aax_availability: AaxTrimAvailability | None = None,
     fades: Sequence[OfflineFadeRequest] | None = None,
@@ -1095,7 +1117,9 @@ def run_post_close_ptx_enhancement(
     dag_ptx = _apply_group_actions_in_memory(raw_bytes, group_actions) if group_actions else ptx
     sf_cfg = {**session.config, "protools_pan_law_db": pan_law_db}
     gs_mode = session.effective_gain_staging_mode()
-    eff_mode = resolve_effective_gain_mode(gain_mode, gain_staging_mode=gs_mode)
+    eff_mode = resolve_effective_gain_mode(
+        TRACK_GAIN_METHOD_CLIP, gain_staging_mode=gs_mode, default_method=TRACK_GAIN_METHOD_CLIP,
+    )
     eff_stage_buses = bool(stage_bus_faders and session.gain_staging_enabled)
     graph: SignalFlowGraph | None = None
     slot_a_trims_db: dict[str, float] = {}
@@ -1110,6 +1134,7 @@ def run_post_close_ptx_enhancement(
             leaf_loader=lambda name: _load_leaf_audio_input(*leaf_entries[name.lower()]) if name.lower() in leaf_entries else None,
             leaf_gains=leaf_gains, bus_fader_overrides=bus_fader_overrides,
             preferred_trim_plugin=resolved_trim, allow_donorless_synthesis=allow_synth, aax_availability=avail,
+            fader_ceiling_db=fader_ceiling_db,
         )
         slot_a_trims_db = _merge_graph_volumes(graph, created_names, track_volumes_db)
 

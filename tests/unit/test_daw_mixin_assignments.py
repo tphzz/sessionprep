@@ -8,7 +8,7 @@ pytest.importorskip("PySide6")
 
 from PySide6.QtWidgets import QMessageBox, QWidget
 
-from sessionprepgui.daw import DawTransferController
+from sessionprepgui.daw import SessionAssemblyController
 from sessionprepgui.settings import build_defaults
 from sessionprepgui.state import WorkspaceState
 from sessionpreplib.models import SessionContext, TransferEntry
@@ -44,7 +44,7 @@ def _make_harness():
     state = WorkspaceState(config=build_defaults())
     shell = _Shell()
     counters = {"setup_table": 0}
-    ctrl = DawTransferController(
+    ctrl = SessionAssemblyController(
         state,
         shell,
         on_capture_session_state=lambda: {},

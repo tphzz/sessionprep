@@ -65,7 +65,7 @@ class BatchItem:
         result = data.get("result_text", "")
         if status == "Running":
             status = "Failed"
-            result = "Transfer was interrupted. Check the project destination before retrying."
+            result = "Session assembly was interrupted. Check the project destination before retrying."
         if status not in ("Pending", "Success", "Failed"):
             raise ValueError(f"Invalid batch status: {status}")
         return cls(
@@ -228,7 +228,7 @@ class _BatchTable(QTableWidget):
 
 
 class BatchQueueDock(QDockWidget):
-    """A dock widget that holds the queue of configured sessions for batch transfer."""
+    """A dock widget that holds the queue of configured sessions for batch session assembly."""
 
     # Signals
     load_requested = Signal(object)  # Emits BatchItem

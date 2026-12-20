@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -36,31 +37,6 @@ from .section_card import CollapsibleSectionCard, SettingsSectionCard
 
 NARROW_POPOVER_BREAKPOINT = 900
 
-_HEADER_HELP_STYLE = f"""
-    QPushButton#settingsHelpToggle {{
-        background-color: #2f2f2f;
-        color: {COLORS["metadata"]};
-        border: 1px solid #484848;
-        border-radius: 13px;
-        padding: 0;
-        font-size: 9.5pt;
-        font-weight: 600;
-    }}
-    QPushButton#settingsHelpToggle:hover {{
-        background-color: #3f3f3f;
-        color: {COLORS["heading"]};
-        border-color: {COLORS["information"]};
-    }}
-    QPushButton#settingsHelpToggle:checked {{
-        background-color: #223447;
-        color: {COLORS["heading"]};
-        border: 1px solid {COLORS["information"]};
-    }}
-    QPushButton#settingsHelpToggle[keyboardFocus="true"]:focus {{
-        border: 2px solid {COLORS["information"]};
-    }}
-"""
-
 
 class _HelpToggleButton(QPushButton):
     """Round checkable ``?`` header button (TabFocus only so clicks leave no focus ring)."""
@@ -75,7 +51,6 @@ class _HelpToggleButton(QPushButton):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setToolTip("Toggle setting help panel (F1)")
         self.setAccessibleName("Toggle setting help")
-        self.setStyleSheet(_HEADER_HELP_STYLE)
 
     def event(self, event) -> bool:
         if event.type() == QEvent.Type.ShortcutOverride and event.key() == Qt.Key.Key_Space:
@@ -170,6 +145,7 @@ class SettingsHelpController(QObject):
         self._filter_edit: QLineEdit | None = None
         self._current_query: str = ""
         self._pre_filter_expanded: dict[CollapsibleSectionCard, bool] = {}
+        self._on_before_filter: Callable[[], None] | None = None
 
         self._f1 = QShortcut(QKeySequence(Qt.Key.Key_F1), host_widget)
         self._f1.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
@@ -599,11 +575,17 @@ class SettingsHelpController(QObject):
 
     # ── Live Filter settings… ────────────────────────────────────────────
 
+    def set_before_filter_hook(self, callback: Callable[[], None] | None) -> None:
+        """Register a hook invoked before executing a non-empty live settings filter."""
+        self._on_before_filter = callback
+
     def apply_filter(self, query: str) -> int:
         """Filter parameter rows, section cards, and registered tree items by *query*."""
         was_active = bool(self._current_query)
         self._current_query = query.strip()
         active = bool(self._current_query)
+        if active and self._on_before_filter is not None:
+            self._on_before_filter()
         if active and not was_active:
             self._capture_collapsible_states()
 

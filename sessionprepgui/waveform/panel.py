@@ -5,12 +5,17 @@ from __future__ import annotations
 from PySide6.QtCore import QEvent, QMargins, QPointF, QSize, Qt, Signal
 from PySide6.QtGui import QAction, QActionGroup, QColor, QIcon, QPainter, QPalette, QPixmap, QStandardItemModel
 from PySide6.QtWidgets import (
+    QAbstractButton,
+    QAbstractSpinBox,
     QApplication,
     QBoxLayout,
     QComboBox,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMenu,
+    QPlainTextEdit,
+    QProgressBar,
     QPushButton,
     QScrollBar,
     QStyle,
@@ -18,16 +23,22 @@ from PySide6.QtWidgets import (
     QStylePainter,
     QSplitter,
     QSizePolicy,
+    QTextEdit,
     QToolButton,
     QVBoxLayout,
     QWidget,
     QWidgetAction,
 )
 
+from sessionpreplib.audio import format_duration
+from sessionpreplib.mix_bands import NEUTRAL_MIX_BANDS, MixBandState
 from ..controls import FormActionButton
+from ..helpers import fmt_time
 from ..icons import icon, icon_path
 from ..theme import COLORS, CONTENT_INSET
-from .compute import SPECTROGRAM_COLORMAPS
+from .compute import DEFAULT_FREQ_SCALE, FREQ_SCALE_LOG, SPECTROGRAM_COLORMAPS, VALID_FREQ_SCALES
+from .loop_state import NEUTRAL_LOOP_STATE, WaveformLoopState
+from .mix_band_strip import MixBandStrip
 from .widget import WaveformWidget
 from .source_selector import AuditionSourceSelector
 
@@ -114,7 +125,7 @@ class _ViewControlRow(QWidget):
         # "»" already says "more"; no extra menu arrow (approved design).
         self.more_button.setStyleSheet(
             "QToolButton#waveformMoreViewControls::menu-indicator { image: none; width: 0; }")
-        self.more_button.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.more_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self.more_menu = QMenu(self.more_button)
         self.more_menu.setToolTipsVisible(True)
         self.more_menu.aboutToShow.connect(self._fill_menu)
@@ -127,7 +138,11 @@ class _ViewControlRow(QWidget):
     def add_control(self, control: QWidget) -> None:
         layout = self.layout()
         if isinstance(layout, QBoxLayout):
-            layout.insertWidget(layout.indexOf(self.more_button), control)
+            idx = layout.indexOf(self.more_button)
+            if isinstance(control, QLabel):
+                layout.insertWidget(idx, control, 0, Qt.AlignmentFlag.AlignVCenter)
+            else:
+                layout.insertWidget(idx, control)
         self._controls.append(control)
         self._wanted[control] = True
 
@@ -301,6 +316,11 @@ class WaveformPanel(QWidget):
     display_mode_changed = Signal(str)
     audition_source_changed = Signal(bool)
     inspection_band_changed = Signal(str)
+    spec_freq_scale_changed = Signal(str)
+    mono_fold_changed = Signal(bool)
+    mix_bands_changed = Signal(object)
+    loop_changed = Signal(object)  # WaveformLoopState
+    loop_region_committed = Signal(int)  # loop_start sample after drag-create / overlay quick-loop
     preview_retry = Signal()
     detach_requested = Signal()
 
@@ -315,13 +335,25 @@ class WaveformPanel(QWidget):
         self._show_audition_source = False
         self.corrected = False
         self.inspection_band = "full"
+        self._inspection_samplerate: int | None = None
         self._expanded_splitter_sizes: list[int] | None = None
         self._button_labelled_widths: dict[QPushButton, int] = {}
+        self._updating_transport_compact: bool = False
+        self._time_readout_args: tuple[int, int, int, bool] | None = None
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
         self.waveform = WaveformWidget()
         self.waveform.position_clicked.connect(self.position_clicked)
+        self.waveform.spec_range_changed.connect(self._refresh_freq_scale_pill)
+        self.waveform.spec_range_changed.connect(self._sync_loop_controls)
+        self.waveform.mix_band_solo_toggled.connect(self._on_gutter_solo_toggled)
+        self.waveform.mix_band_mute_toggled.connect(self._on_gutter_mute_toggled)
+        self.waveform.gutter_eligibility_changed.connect(self._sync_mix_band_surface)
+        self.waveform.spec_progress_changed.connect(self.set_spectrogram_progress)
+        self.waveform.loop_state_changed.connect(self._on_waveform_loop_state_changed)
+        self.waveform.loop_toggle_requested.connect(self.toggle_loop)
+        self.waveform.loop_region_committed.connect(self.loop_region_committed)
         self.preview_header = self._build_preview_header()
         layout.addWidget(self.preview_header)
         self._body = QWidget()
@@ -333,6 +365,8 @@ class WaveformPanel(QWidget):
         if isinstance(header_layout, QBoxLayout):
             header_layout.insertWidget(1, self._view_toolbar, 1)
         self._set_header_tab_order()
+        self._spec_progress_row, self._spec_progress_bar = self._build_spec_progress_bar()
+        body_layout.addWidget(self._spec_progress_row)
         if analysis_mode:
             self.preview_notice = QWidget()
             notice = QHBoxLayout(self.preview_notice)
@@ -346,20 +380,104 @@ class WaveformPanel(QWidget):
             self.preview_notice.hide()
             body_layout.addWidget(self.preview_notice)
         body_layout.addWidget(self._build_plot_area(), 1)
-        if analysis_mode:
-            self.power_legend = QLabel()
-            self.power_legend.setContentsMargins(32, 0, CONTENT_INSET, 0)
-            self.power_legend.setStyleSheet(f"color: {COLORS['metadata']};")
-            body_layout.addWidget(self.power_legend)
-            for group in (self.cmap_group, self.floor_group, self.ceil_group):
-                group.triggered.connect(self._update_power_legend)
-            self._update_power_legend()
+        self.mix_band_strip = MixBandStrip()
+        self.mix_band_strip.hide()
+        self.mix_band_strip.state_changed.connect(self._on_mix_bands_changed)
+        self._legend_row = self._build_legend_footer(analysis_mode)
+        body_layout.addWidget(self._legend_row)
+        body_layout.addWidget(self.mix_band_strip)
         body_layout.addWidget(self._build_transport())
         self._header_badge: QWidget | None = None
         self._extra_transport_widgets: list[QWidget] = []
         self._body_layout = body_layout
         layout.addWidget(self._body, 1)
         self.disclosure_button.toggled.connect(self.set_expanded)
+
+    def _build_spec_progress_bar(self) -> tuple[QWidget, QProgressBar]:
+        row = QWidget(self)
+        row.setObjectName("spectrogramProgressRow")
+        row.setFixedHeight(3)
+        row.setStyleSheet("QWidget#spectrogramProgressRow { background-color: #181a1e; }")
+        row_layout = QHBoxLayout(row)
+        row_layout.setContentsMargins(0, 0, 0, 0)
+        row_layout.setSpacing(0)
+        bar = QProgressBar(row)
+        bar.setObjectName("spectrogramProgressBar")
+        bar.setRange(0, 1000)
+        bar.setValue(0)
+        bar.setTextVisible(False)
+        bar.setFixedHeight(3)
+        bar.setStyleSheet(
+            "QProgressBar#spectrogramProgressBar { background-color: #181a1e; border: none; }"
+            "QProgressBar#spectrogramProgressBar::chunk { background-color: #4499ff; }"
+        )
+        row_layout.addWidget(bar, 1)
+        bar.hide()
+        row.hide()
+        return row, bar
+
+    def _sync_spec_progress_margins(self) -> None:
+        if not hasattr(self, "_spec_progress_row"):
+            return
+        lay = self._spec_progress_row.layout()
+        if lay is not None:
+            left_m, right_m = self.waveform.spectrogram_plot_horizontal_margins()
+            lay.setContentsMargins(left_m, 0, right_m, 0)
+
+    def _build_legend_footer(self, analysis_mode: bool) -> QWidget:
+        row_widget = QWidget(self)
+        row_widget.setObjectName("waveformLegendFooter")
+        row = QHBoxLayout(row_widget)
+        row.setContentsMargins(32, 1, 6, 1)
+        row.setSpacing(6)
+        if analysis_mode:
+            self.power_legend = QLabel(row_widget)
+            self.power_legend.setStyleSheet(f"color: {COLORS['metadata']};")
+            row.addWidget(self.power_legend, 1)
+            for group in (self.cmap_group, self.floor_group, self.ceil_group):
+                group.triggered.connect(self._update_power_legend)
+        else:
+            row.addStretch(1)
+        self.gutter_reset_btn = QToolButton(row_widget)
+        self.gutter_reset_btn.setObjectName("mixBandGutterResetBtn")
+        self.gutter_reset_btn.setText("Reset bands")
+        self.gutter_reset_btn.setFixedHeight(20)
+        self.gutter_reset_btn.setEnabled(False)
+        self.gutter_reset_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.gutter_reset_btn.installEventFilter(self)
+        self.gutter_reset_btn.setAccessibleName("Reset mix-band filters")
+        self.gutter_reset_btn.setToolTip("Reset all mix-band Solo/Mute filters (bit-exact neutral bypass)")
+        self.gutter_reset_btn.setStyleSheet(
+            "QToolButton#mixBandGutterResetBtn { background-color: #2f333a; color: #dddddd;"
+            " border: 1px solid #4a4e56; border-radius: 3px; padding: 0 8px; font-size: 8pt; }"
+            "QToolButton#mixBandGutterResetBtn:hover:enabled { background-color: #3d424b; color: #ffffff; }"
+            "QToolButton#mixBandGutterResetBtn:disabled { background-color: #232529; color: #666a70;"
+            " border-color: #34373d; }"
+        )
+        self.gutter_reset_btn.clicked.connect(self.mix_band_strip.reset)
+        self.gutter_reset_btn.hide()
+        row.addWidget(self.gutter_reset_btn, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        if analysis_mode:
+            self._update_power_legend()
+        else:
+            row_widget.hide()
+        return row_widget
+
+    def set_spectrogram_progress(self, fraction: float | None) -> None:
+        """Show or hide the 3 px plot-aligned streaming progress bar and compact header pill."""
+        if fraction is None or not (0.0 <= float(fraction) < 1.0):
+            self._spec_progress_bar.hide()
+            self._spec_progress_row.hide()
+            self.spec_progress_label.hide()
+            return
+        clamped = max(0.0, min(1.0, float(fraction)))
+        self._sync_spec_progress_margins()
+        self._spec_progress_bar.setValue(int(round(clamped * 1000)))
+        self._spec_progress_row.setVisible(self._expanded)
+        self._spec_progress_bar.setVisible(self._expanded)
+        pct = max(0, min(99, int(round(clamped * 100))))
+        self.spec_progress_label.setText(f"Rendering\u2026 {pct}%")
+        self.spec_progress_label.setVisible(self._expanded and self.width() >= 560)
 
     def _build_plot_area(self) -> QWidget:
         """Build the horizontal plot row: WaveformWidget + auto-hiding vertical scrollbar."""
@@ -400,7 +518,8 @@ class WaveformPanel(QWidget):
 
     def add_header_tool_button(self, button: QToolButton) -> None:
         """Append a checkable tool button into the canonical header's overflow-aware control row."""
-        button.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        button.installEventFilter(self)
         self._view_toolbar.add_control(button)
         self._set_header_tab_order()
 
@@ -410,9 +529,10 @@ class WaveformPanel(QWidget):
         badge = QLabel("", parent)
         badge.setObjectName("multiTrackSummaryBadge")
         badge.setProperty("wantedVisible", False)
+        badge.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         badge.setStyleSheet(
             "QLabel#multiTrackSummaryBadge { background-color: #1b3550; color: #a6d4ff; "
-            "border: 1px solid #35608a; border-radius: 9px; padding: 1px 8px; "
+            "border: 1px solid #35608a; border-radius: 10px; padding: 2px 9px; "
             "margin-right: 6px; font-size: 8.5pt; }"
         )
         return badge
@@ -421,9 +541,10 @@ class WaveformPanel(QWidget):
         """Place a compact status pill directly before the 5 zoom buttons in the header."""
         header_row = self.preview_header.layout()
         if isinstance(header_row, QHBoxLayout):
+            widget.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
             first_zoom_idx = header_row.indexOf(self._zoom_buttons[0]) if self._zoom_buttons else -1
             insert_idx = first_zoom_idx if first_zoom_idx >= 0 else max(1, header_row.count())
-            header_row.insertWidget(insert_idx, widget, 0)
+            header_row.insertWidget(insert_idx, widget, 0, Qt.AlignmentFlag.AlignVCenter)
             self._header_badge = widget
             widget.setVisible(self._expanded and bool(widget.property("wantedVisible")))
 
@@ -441,7 +562,12 @@ class WaveformPanel(QWidget):
             else:
                 t_lay.addWidget(widget)
             self._extra_transport_widgets.append(widget)
+            widget.installEventFilter(self)
+            set_tier = getattr(widget, "set_prefix_tier", None)
+            if callable(set_tier):
+                set_tier(getattr(self, "_transport_tier", 0))
             self._transport.updateGeometry()
+            self.updateGeometry()
             self._update_transport_compact()
 
     def set_header_control_wanted(self, control: QWidget, wanted: bool) -> None:
@@ -451,6 +577,8 @@ class WaveformPanel(QWidget):
     def set_transport_control_visible(self, widget: QWidget, visible: bool) -> None:
         """Show or hide an extra transport control and recalculate compact Play/Stop width."""
         widget.setVisible(visible)
+        self._transport.updateGeometry()
+        self.updateGeometry()
         self._update_transport_compact()
 
     def _build_preview_header(self) -> QWidget:
@@ -488,6 +616,16 @@ class WaveformPanel(QWidget):
         # width; while it is hidden (collapsed) this stretch keeps the
         # disclosure left and the zoom group packed at the right.
         row.addStretch()
+        self.spec_progress_label = QLabel("", header)
+        self.spec_progress_label.setObjectName("spectrogramProgressPill")
+        self.spec_progress_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        self.spec_progress_label.setStyleSheet(
+            "QLabel#spectrogramProgressPill { background-color: #1b3550; color: #a6d4ff;"
+            " border: 1px solid #35608a; border-radius: 10px; padding: 2px 9px;"
+            " margin-right: 6px; font-size: 8.5pt; }"
+        )
+        self.spec_progress_label.hide()
+        row.addWidget(self.spec_progress_label, 0, Qt.AlignmentFlag.AlignVCenter)
         self._zoom_buttons: list[QToolButton] = []
         for name, tooltip, callback in (
             ("fit", "Fit waveform", self.waveform.zoom_fit),
@@ -502,7 +640,8 @@ class WaveformPanel(QWidget):
             button.setFixedSize(32, 32)
             button.setToolTip(tooltip)
             button.setAccessibleName(tooltip)
-            button.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+            button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+            button.installEventFilter(self)
             button.clicked.connect(callback)
             row.addWidget(button)
             self._zoom_buttons.append(button)
@@ -514,7 +653,8 @@ class WaveformPanel(QWidget):
         self.detach_btn.setFixedSize(32, 32)
         self.detach_btn.setToolTip("Detach waveform preview into a separate window")
         self.detach_btn.setAccessibleName("Detach waveform preview")
-        self.detach_btn.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.detach_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.detach_btn.installEventFilter(self)
         self.detach_btn.clicked.connect(self.detach_requested)
         self.detach_btn.setVisible(False)
         row.addWidget(self.detach_btn)
@@ -524,8 +664,11 @@ class WaveformPanel(QWidget):
         """Keyboard order follows the row: disclosure, view controls, », zoom, detach."""
         chain = [self.disclosure_button, *self._view_toolbar.controls,
                  self._view_toolbar.more_button, *self._zoom_buttons, self.detach_btn]
+        self._view_toolbar.more_button.installEventFilter(self)
         for control in self._view_toolbar.controls:
-            control.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+            if isinstance(control, QAbstractButton):
+                control.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+                control.installEventFilter(self)
         for first, second in zip(chain, chain[1:]):
             QWidget.setTabOrder(first, second)
 
@@ -599,18 +742,49 @@ class WaveformPanel(QWidget):
         description = f"dBFS  {floor:g} … {ceil:g} · both sources"
         self.power_legend.setAccessibleName(description)
         self.band_btn.setProperty("legendText", description)
-        self.power_legend.setVisible(self._analysis_mode and self.spec_action.isChecked() and self.width() > 400)
+        if hasattr(self, "mix_bands_toggle"):
+            self._sync_mix_band_surface()
+        else:
+            self._sync_legend_footer_visibility()
+
+    def _sync_legend_footer_visibility(self) -> None:
+        show_legend = bool(
+            hasattr(self, "power_legend")
+            and self._analysis_mode
+            and self.spec_action.isChecked()
+            and self.width() > 400
+        )
+        if hasattr(self, "power_legend"):
+            self.power_legend.setVisible(show_legend)
+        show_gutter_reset = bool(
+            hasattr(self, "gutter_reset_btn")
+            and hasattr(self, "mix_bands_toggle")
+            and self.mix_bands_toggle.isChecked()
+            and self.waveform.is_interactive_gutter_active()
+        )
+        if hasattr(self, "gutter_reset_btn"):
+            self.gutter_reset_btn.setVisible(show_gutter_reset)
+            self.gutter_reset_btn.setEnabled(self.mix_band_strip.state.has_override)
+        if hasattr(self, "_legend_row"):
+            self._legend_row.setVisible(show_legend or show_gutter_reset)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        if hasattr(self, "power_legend"):
-            self.power_legend.setVisible(self._analysis_mode and self.spec_action.isChecked() and self.width() > 400)
+        self._sync_mix_band_surface()
+        self._sync_spec_progress_margins()
 
     def set_inspection_rate(self, samplerate):
+        self._inspection_samplerate = int(samplerate) if samplerate else None
         high = self.band_actions["high"]
         high.setEnabled(samplerate > 40000)
         if self.inspection_band == "high" and not high.isEnabled():
             self._choose_band("full")
+        if hasattr(self, "freq_scale_pill"):
+            self._update_freq_scale_pill(
+                self.waveform.spec_freq_scale,
+                samplerate=samplerate,
+                native=self._analysis_mode,
+            )
 
     def _choose_band(self, band):
         self.inspection_band = band
@@ -618,7 +792,71 @@ class WaveformPanel(QWidget):
         self.band_btn.setText(self.band_actions[band].text())
         for menu in self._spec_transform_menus:
             menu.setEnabled(band == "full")
+        if hasattr(self, "freq_scale_pill"):
+            self._view_toolbar.set_wanted(self.freq_scale_pill, self.spec_action.isChecked() and band == "full")
+        self._sync_mix_band_surface()
         self.inspection_band_changed.emit(band)
+
+    def set_spec_freq_scale(
+        self, scale: str, *, emit: bool = False, recompute_if_loaded: bool = False
+    ) -> None:
+        """Select full-range spectrogram frequency scale ('log' | 'mel') in UI & renderer."""
+        if scale not in VALID_FREQ_SCALES:
+            return
+        for act in self.freq_scale_group.actions():
+            if act.data() == scale:
+                act.setChecked(True)
+                break
+        self._update_freq_scale_pill(scale)
+        recompute = bool(
+            recompute_if_loaded
+            and self.waveform._display_mode == "spectrogram"
+            and self.waveform._channels
+        )
+        self.waveform.set_spec_freq_scale(scale, recompute=recompute)
+        if emit:
+            self.spec_freq_scale_changed.emit(scale)
+
+    def _refresh_freq_scale_pill(self) -> None:
+        self._inspection_samplerate = None
+        if hasattr(self, "freq_scale_pill"):
+            self._update_freq_scale_pill(self.waveform.spec_freq_scale)
+
+    def _update_freq_scale_pill(
+        self,
+        scale: str,
+        *,
+        samplerate: int | None = None,
+        native: bool | None = None,
+    ) -> None:
+        sr = int(
+            samplerate
+            if samplerate is not None
+            else (self._inspection_samplerate or getattr(self.waveform, "_samplerate", 0) or 0)
+        )
+        is_native = bool(
+            native
+            if native is not None
+            else (
+                getattr(self.waveform._spec_renderer, "_native_range", False)
+                or (self._analysis_mode and self._inspection_samplerate is not None)
+            )
+        )
+        if sr > 50000 and is_native:
+            upper_lbl = f"{sr / 2000:g} kHz"
+        elif 0 < sr < 40000:
+            upper_lbl = f"{sr / 2000:g} kHz"
+        else:
+            upper_lbl = "20 kHz"
+        prefix = "Log" if scale == FREQ_SCALE_LOG else "Mel"
+        self.freq_scale_pill.setText(f"{prefix} \u00b7 20 Hz\u2013{upper_lbl}")
+
+    def _on_spec_freq_scale_triggered(self, action: QAction) -> None:
+        scale = str(action.data())
+        if scale not in VALID_FREQ_SCALES:
+            return
+        self._update_freq_scale_pill(scale)
+        self.spec_freq_scale_changed.emit(scale)
 
     def set_content_available(self, available: bool) -> None:
         """Update data availability without overriding the user's disclosure."""
@@ -628,6 +866,7 @@ class WaveformPanel(QWidget):
         if not available:
             self.play_btn.setEnabled(False)
             self.stop_btn.setEnabled(False)
+        self._sync_loop_controls()
 
     def set_expanded(self, expanded: bool) -> None:
         """Change visibility only; retain the waveform, workers and viewport."""
@@ -679,6 +918,8 @@ class WaveformPanel(QWidget):
             if available > 0 and previous > 0:
                 target_sizes = [round(size * available / previous) for size in target_sizes]
             splitter.setSizes(target_sizes)
+        if not expanded:
+            self.spec_progress_label.hide()
         self.updateGeometry()
 
     def _build_toolbar(self) -> _ViewControlRow:
@@ -764,6 +1005,13 @@ class WaveformPanel(QWidget):
         if self._analysis_mode:
             self._build_band_control(toolbar, dropdown_style)
 
+        scale_menu, self.freq_scale_group = self._add_choice_submenu(
+            spec_menu,
+            "Frequency Scale",
+            [("Logarithmic (20 Hz\u201320 kHz)", "log"), ("Mel", "mel")],
+            DEFAULT_FREQ_SCALE,
+        )
+        self.freq_scale_group.triggered.connect(self._on_spec_freq_scale_triggered)
         fft_menu, self.fft_group = self._add_choice_submenu(
             spec_menu, "FFT Size", [(str(sz), sz) for sz in (512, 1024, 2048, 4096, 8192)], 2048
         )
@@ -773,7 +1021,7 @@ class WaveformPanel(QWidget):
             [("Hann", "hann"), ("Hamming", "hamming"), ("Blackman-Harris", "blackmanharris")],
             "hann",
         )
-        self._spec_transform_menus = [fft_menu, win_menu]
+        self._spec_transform_menus = [scale_menu, fft_menu, win_menu]
         _, self.cmap_group = self._add_choice_submenu(
             spec_menu,
             "Color Theme",
@@ -800,6 +1048,16 @@ class WaveformPanel(QWidget):
         self.spec_settings_btn.setAccessibleName("Spectrogram display options")
         toolbar.add_control(self.spec_settings_btn)
         toolbar.set_wanted(self.spec_settings_btn, False)
+
+        self.freq_scale_pill = QLabel("Log \u00b7 20 Hz\u201320 kHz")
+        self.freq_scale_pill.setObjectName("spectrogramFreqScalePill")
+        self.freq_scale_pill.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        self.freq_scale_pill.setStyleSheet(
+            "QLabel#spectrogramFreqScalePill { color: #9ea4ad; background: #232528; "
+            "border: 1px solid #3c3f45; border-radius: 3px; padding: 2px 7px; font-size: 8pt; }"
+        )
+        toolbar.add_control(self.freq_scale_pill)
+        toolbar.set_wanted(self.freq_scale_pill, False)
 
     def _build_band_control(self, toolbar: _ViewControlRow, dropdown_style: str) -> None:
         self.band_btn = QToolButton()
@@ -906,6 +1164,54 @@ class WaveformPanel(QWidget):
     _COMBO_MIN_WIDTH = 120
     _ICON_ONLY_WIDTH = 32
     _COMPACT_HYSTERESIS = 8
+    _TRANSPORT_STYLE = (
+        "#wfTransport { background-color: #2d2d2d; border-top: 1px solid #555; }"
+        "QPushButton#waveformMonoToggle, QPushButton#waveformMixBandsToggle,"
+        " QPushButton#waveformLoopToggle {"
+        " padding: 0 8px; border: 1px solid #4a4e56; border-radius: 3px;"
+        " background-color: #35383e; color: #dddddd; }"
+        "QPushButton#waveformLoopToggle[iconOnly=\"true\"] { padding: 0; }"
+        "QPushButton#waveformMonoToggle:hover:enabled,"
+        " QPushButton#waveformMixBandsToggle:hover:enabled,"
+        " QPushButton#waveformLoopToggle:hover:enabled {"
+        " background-color: #41454d; border-color: #5f6570; color: #ffffff; }"
+        "QPushButton#waveformMonoToggle:checked,"
+        " QPushButton#waveformLoopToggle:checked {"
+        " background-color: #2a6db5; border-color: #5caeff; color: #ffffff; }"
+        "QPushButton#waveformMonoToggle:checked:hover:enabled,"
+        " QPushButton#waveformLoopToggle:checked:hover:enabled {"
+        " background-color: #357cc7; border-color: #7cc0ff; color: #ffffff; }"
+        "QPushButton#waveformMixBandsToggle:checked,"
+        " QPushButton#waveformMixBandsToggle[bandsActive=\"true\"] {"
+        " background-color: #233c5a; border-color: #4499ff; color: #cce6ff; }"
+        "QPushButton#waveformMixBandsToggle:checked:hover:enabled,"
+        " QPushButton#waveformMixBandsToggle[bandsActive=\"true\"]:hover:enabled {"
+        " background-color: #2c4c70; border-color: #66b0ff; color: #ffffff; }"
+        "QPushButton#waveformMonoToggle:disabled,"
+        " QPushButton#waveformLoopToggle:disabled {"
+        " background-color: #282a2e; border-color: #383b41; color: #6c7078; }"
+        "QWidget#waveformLoopSpanChip {"
+        " background-color: #1b3550; border: 1px solid #35608a; border-radius: 11px; }"
+        "QWidget#waveformLoopSpanChip[bypassed=\"true\"] {"
+        " background-color: #26282d; border-color: #444850; }"
+        "QToolButton#waveformLoopSpanBtn {"
+        " background: transparent; border: none; color: #a6d4ff;"
+        " font-family: Consolas, monospace; font-size: 8.5pt; padding: 1px 0 0 0; }"
+        "QToolButton#waveformLoopSpanBtn:hover { color: #ffffff; }"
+        "QToolButton#waveformLoopSpanBtn[bypassed=\"true\"] { color: #9aa0aa; }"
+        "QToolButton#waveformLoopClearBtn {"
+        " background: transparent; border: none; border-radius: 9px;"
+        " color: #7fb8ee; font-size: 10pt; font-weight: bold; padding: 0 0 1px 0; }"
+        "QToolButton#waveformLoopClearBtn:hover { background-color: #35608a; color: #ffffff; }"
+        "QToolButton#waveformLoopClearBtn[bypassed=\"true\"] { color: #9aa0aa; }"
+        "QToolButton#waveformLoopClearBtn[bypassed=\"true\"]:hover {"
+        " background-color: #3d424b; color: #ffffff; }"
+        "QLabel#mixBandStatusPill {"
+        " background-color: #1b3550; color: #a6d4ff; border: 1px solid #35608a;"
+        " border-radius: 11px; padding: 0 9px; font-size: 8.5pt; }"
+        "QLabel#mixBandStatusPill[mutedOnly=\"true\"] {"
+        " background-color: #421f1f; color: #ffb3b3; border: 1px solid #7d3636; }"
+    )
 
     def _build_transport(self) -> QWidget:
         transport = _TransportBar(self)
@@ -915,57 +1221,217 @@ class WaveformPanel(QWidget):
         self._transport_compact = False
         self._transport_tier = 0
         transport.setFixedHeight(32)
-        transport.setStyleSheet(
-            "#wfTransport { background-color: #2d2d2d;"
-            " border-top: 1px solid #555; }")
+        transport.setStyleSheet(self._TRANSPORT_STYLE)
         layout = QHBoxLayout(transport)
         layout.setContentsMargins(CONTENT_INSET, 2, CONTENT_INSET, 2)
         layout.setSpacing(4)
 
-        _BTN_H = 24
-
+        btn_h = 24
         self.play_btn = QPushButton("Play")
-        self.play_btn.setFixedHeight(_BTN_H)
-        self.play_btn.setIcon(icon('play'))
+        self.play_btn.setFixedHeight(btn_h)
+        self.play_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.play_btn.installEventFilter(self)
+        self.play_btn.setIcon(icon("play"))
         self.play_btn.setIconSize(QSize(16, 16))
-        self.play_btn.setAccessibleName('Play')
-        self.play_btn.setToolTip('Play')
+        self.play_btn.setAccessibleName("Play")
+        self.play_btn.setToolTip("Play")
         self.play_btn.setEnabled(False)
         self.play_btn.clicked.connect(self.play_clicked)
         layout.addWidget(self.play_btn)
 
         self.stop_btn = QPushButton("Stop")
-        self.stop_btn.setFixedHeight(_BTN_H)
-        self.stop_btn.setIcon(icon('stop'))
+        self.stop_btn.setFixedHeight(btn_h)
+        self.stop_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.stop_btn.installEventFilter(self)
+        self.stop_btn.setIcon(icon("stop"))
         self.stop_btn.setIconSize(QSize(16, 16))
-        self.stop_btn.setAccessibleName('Stop')
-        self.stop_btn.setToolTip('Stop')
+        self.stop_btn.setAccessibleName("Stop")
+        self.stop_btn.setToolTip("Stop")
         self.stop_btn.setEnabled(False)
         self.stop_btn.clicked.connect(self.stop_clicked)
         layout.addWidget(self.stop_btn)
 
-        # Play-mode combo (matches QComboBox style used in analysis toolbar)
+        self.loop_btn = QPushButton("Loop")
+        self.loop_btn.setObjectName("waveformLoopToggle")
+        self.loop_btn.setProperty("iconOnly", False)
+        self.loop_btn.setCheckable(True)
+        self.loop_btn.setFixedHeight(btn_h)
+        self.loop_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.loop_btn.installEventFilter(self)
+        self.loop_btn.setIcon(icon("loop"))
+        self.loop_btn.setIconSize(QSize(16, 16))
+        self.loop_btn.setAccessibleName("Loop playback")
+        self.loop_btn.setToolTip(
+            "Toggle loop playback (L) — drag on waveform to set region, or click to loop current view"
+        )
+        self.loop_btn.setEnabled(False)
+        self.loop_btn.clicked.connect(self._on_loop_btn_clicked)
+        layout.addWidget(self.loop_btn)
+
         self._play_mode_combo = QComboBox()
-        self._play_mode_combo.setFixedHeight(_BTN_H)
+        self._play_mode_combo.setFixedHeight(btn_h)
         self._play_mode_combo.setToolTip("Select playback channel routing")
         self._play_mode_combo.setMinimumWidth(self._COMBO_MIN_WIDTH)
-        self._play_mode_combo.addItem("As-is", ("as_is", None))
-        self._play_mode_combo.addItem("Mono", ("mono", None))
-        self._play_mode_combo.currentIndexChanged.connect(
-            self._on_play_mode_changed)
+        self._play_mode_combo.addItem("All channels", ("as_is", None))
+        self._play_mode_combo.currentIndexChanged.connect(self._on_play_mode_changed)
         layout.addWidget(self._play_mode_combo)
+
+        self._build_mix_band_transport_controls(layout, btn_h)
+        return transport
+
+    def _build_loop_span_chip(self) -> QWidget:
+        chip = QWidget(self)
+        chip.setObjectName("waveformLoopSpanChip")
+        chip.setProperty("bypassed", False)
+        chip.setFixedHeight(22)
+        chip.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+        row = QHBoxLayout(chip)
+        row.setContentsMargins(8, 0, 2, 0)
+        row.setSpacing(3)
+
+        self.loop_span_btn = QToolButton(chip)
+        self.loop_span_btn.setObjectName("waveformLoopSpanBtn")
+        self.loop_span_btn.setProperty("bypassed", False)
+        self.loop_span_btn.setFixedHeight(20)
+        self.loop_span_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.loop_span_btn.setIcon(icon("loop-chip-active"))
+        self.loop_span_btn.setIconSize(QSize(12, 12))
+        self.loop_span_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.loop_span_btn.installEventFilter(self)
+        self.loop_span_btn.setToolTip("Click to zoom waveform to loop region")
+        self.loop_span_btn.setAccessibleName("Zoom to loop region")
+        self.loop_span_btn.clicked.connect(self.waveform.zoom_to_loop)
+        row.addWidget(self.loop_span_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self.loop_clear_btn = QToolButton(chip)
+        self.loop_clear_btn.setObjectName("waveformLoopClearBtn")
+        self.loop_clear_btn.setProperty("bypassed", False)
+        self.loop_clear_btn.setText("\u00d7")
+        self.loop_clear_btn.setFixedSize(18, 18)
+        self.loop_clear_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.loop_clear_btn.installEventFilter(self)
+        self.loop_clear_btn.setToolTip("Clear loop region (Esc)")
+        self.loop_clear_btn.setAccessibleName("Clear loop region")
+        self.loop_clear_btn.clicked.connect(self.clear_loop)
+        row.addWidget(self.loop_clear_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        chip.hide()
+        return chip
+
+    def _build_mix_band_transport_controls(self, layout: QHBoxLayout, btn_h: int) -> None:
+        self.mono_toggle = QPushButton("\u25ce Mono")
+        self.mono_toggle.setObjectName("waveformMonoToggle")
+        self.mono_toggle.setCheckable(True)
+        self.mono_toggle.setFixedHeight(btn_h)
+        self.mono_toggle.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.mono_toggle.installEventFilter(self)
+        self.mono_toggle.setAccessibleName("Mono fold-down")
+        self.mono_toggle.setToolTip("Fold playback to mono ((L+R)/2) live without restarting playback")
+        self.mono_toggle.toggled.connect(self._on_mono_toggled)
+        layout.addWidget(self.mono_toggle)
 
         self.time_label = QLabel("00:00 / 00:00")
         self.time_label.setStyleSheet(
-            "color: #888888; font-family: Consolas, monospace;"
-            " font-size: 9pt; padding: 0 8px;")
+            "color: #888888; font-family: Consolas, monospace; font-size: 9pt; padding: 0 6px;"
+        )
         layout.addWidget(self.time_label)
+
+        self.loop_span_chip = self._build_loop_span_chip()
+        layout.addWidget(self.loop_span_chip, 0, Qt.AlignmentFlag.AlignVCenter)
         layout.addStretch()
 
-        return transport
+        self.mix_band_status_pill = QLabel("")
+        self.mix_band_status_pill.setObjectName("mixBandStatusPill")
+        self.mix_band_status_pill.setProperty("mutedOnly", False)
+        self.mix_band_status_pill.setFixedHeight(22)
+        self.mix_band_status_pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.mix_band_status_pill.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        self.mix_band_status_pill.hide()
+        layout.addWidget(self.mix_band_status_pill, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self.mix_bands_toggle = QPushButton("Mix Bands")
+        self.mix_bands_toggle.setObjectName("waveformMixBandsToggle")
+        self.mix_bands_toggle.setCheckable(True)
+        self.mix_bands_toggle.setFixedHeight(btn_h)
+        self.mix_bands_toggle.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.mix_bands_toggle.installEventFilter(self)
+        self.mix_bands_toggle.setProperty("bandsActive", False)
+        self.mix_bands_toggle.setAccessibleName("Mix Bands")
+        self.mix_bands_toggle.setToolTip(
+            "Show or hide the 8-band monitoring crossover strip "
+            "(48 dB/oct LR8, monitoring only; never alters exported audio)"
+        )
+        self.mix_bands_toggle.toggled.connect(self._on_mix_bands_toggled)
+        layout.addWidget(self.mix_bands_toggle)
+
+    def _uses_compact_time_readout(self, tier: int, show_samples: bool) -> bool:
+        if tier >= 2:
+            return True
+        if tier == 1:
+            return show_samples or any(
+                not w.isHidden() for w in getattr(self, "_extra_transport_widgets", ())
+            )
+        return False
+
+    def _format_time_readout_text(self, tier: int) -> str | None:
+        if self._time_readout_args is None:
+            return None
+        sample_pos, total_samples, sr, show_samples = self._time_readout_args
+        if total_samples <= 0 or sr <= 0:
+            return "00:00 / 00:00"
+        if self._uses_compact_time_readout(tier, show_samples):
+            cur_s = max(0, int(sample_pos // sr))
+            tot_s = max(0, int(total_samples // sr))
+            return f"{cur_s // 60:02d}:{cur_s % 60:02d} / {tot_s // 60:02d}:{tot_s % 60:02d}"
+        if show_samples:
+            return f"{fmt_time(sample_pos / sr)} / {fmt_time(total_samples / sr)}  \u2022  {sample_pos:,}"
+        return f"{format_duration(sample_pos, sr)} / {format_duration(total_samples, sr)}"
+
+    def set_time_readout(
+        self, sample_pos: int, total_samples: int, samplerate: int, *, show_samples: bool = False
+    ) -> None:
+        """Update transport timecode, compacting Phase 2 sample counters cleanly in Tiers 1–2."""
+        prev_shape = self._time_readout_args[1:] if self._time_readout_args is not None else None
+        new_shape = (int(total_samples), int(samplerate), bool(show_samples))
+        self._time_readout_args = (int(sample_pos), *new_shape)
+        text = self._format_time_readout_text(getattr(self, "_transport_tier", 0))
+        if text is not None and text != self.time_label.text():
+            self.time_label.setText(text)
+        if prev_shape != new_shape:
+            self._update_transport_compact()
+
+    def _time_width_for_tier(self, tier: int) -> int:
+        if self._time_readout_args is None:
+            return self.time_label.sizeHint().width()
+        _, total_samples, sr, show_samples = self._time_readout_args
+        if total_samples <= 0 or sr <= 0:
+            sample_text = "00:00 / 00:00"
+        elif self._uses_compact_time_readout(tier, show_samples):
+            tot_s = max(0, int(total_samples // sr))
+            tot_str = f"{tot_s // 60:02d}:{tot_s % 60:02d}"
+            sample_text = f"{tot_str} / {tot_str}"
+        elif show_samples:
+            tot_str = fmt_time(total_samples / sr)
+            sample_text = f"{tot_str} / {tot_str}  \u2022  {total_samples:,}"
+        else:
+            tot_str = format_duration(total_samples, sr)
+            sample_text = f"{tot_str} / {tot_str}"
+        fm = self.time_label.fontMetrics()
+        return fm.horizontalAdvance(sample_text) + 20
+
+    def _loop_chip_width_for_tier(self, tier: int) -> int:
+        state = self.waveform.loop_state
+        if not state.has_region or tier >= 2:
+            return 0
+        span = state.format_span(
+            self.waveform._total_samples, self.waveform._samplerate, compact=(tier == 1)
+        )
+        if not span:
+            return 0
+        fm = self.loop_span_btn.fontMetrics()
+        return fm.horizontalAdvance(span) + 62
 
     def _transport_min_width(self) -> int:
-        """Minimum width at the most compact tier (icon-only Play/Stop, Tier 2 extras)."""
+        """Minimum width at the most compact tier (icon-only Play/Stop/Loop, Tier 2 extras)."""
         layout = self._transport.layout() if hasattr(self, "_transport") else None
         if layout is None or not hasattr(self, "time_label"):
             return 0
@@ -975,20 +1441,21 @@ class WaveformPanel(QWidget):
             for w in getattr(self, "_extra_transport_widgets", ())
             if not w.isHidden()
         )
-        visible_widgets = 0
-        for i in range(layout.count()):
-            item = layout.itemAt(i)
-            widget = item.widget() if item is not None else None
-            if widget is not None and not widget.isHidden():
-                visible_widgets += 1
+        # Base Tier 2 visible widgets: Play, Stop, Loop, combo, Mono, time_label, Mix Bands (+ extras).
+        visible_widgets = 7 + sum(
+            1 for w in getattr(self, "_extra_transport_widgets", ()) if not w.isHidden()
+        )
+        time_w = self._time_width_for_tier(2)
         return (
             margins.left()
             + margins.right()
             + layout.spacing() * max(0, visible_widgets - 1)
-            + self._ICON_ONLY_WIDTH * 2
+            + self._ICON_ONLY_WIDTH * 3
             + self._COMBO_MIN_WIDTH
+            + 30  # compact Mono glyph ("◎")
+            + 62  # compact Mix Bands button ("Bands")
             + extra_w
-            + self.time_label.minimumSizeHint().width()
+            + time_w
         )
 
     def _transport_needed_width(self, *, icon_only: bool, extra_tier: int) -> int:
@@ -998,35 +1465,43 @@ class WaveformPanel(QWidget):
             return 0
         margins = layout.contentsMargins()
         buttons = (
-            self._ICON_ONLY_WIDTH * 2
+            self._ICON_ONLY_WIDTH * 3
             if icon_only
-            else sum(self._labelled_width(b) for b in (self.play_btn, self.stop_btn))
+            else sum(self._labelled_width(b) for b in (self.play_btn, self.stop_btn, self.loop_btn))
         )
         extra_w = 0
+        extra_count = 0
         for w in getattr(self, "_extra_transport_widgets", ()):
             if w.isHidden():
                 continue
+            extra_count += 1
             width_fn = getattr(w, "width_for_tier", None)
             extra_w += int(width_fn(extra_tier)) if callable(width_fn) else w.sizeHint().width()
-        visible_widgets = 0
-        for i in range(layout.count()):
-            item = layout.itemAt(i)
-            widget = item.widget() if item is not None else None
-            if widget is not None and not widget.isHidden():
-                visible_widgets += 1
         combo_w = max(self._COMBO_MIN_WIDTH, min(self._play_mode_combo.sizeHint().width(), 180))
+        pill_needed = self.mix_band_strip.state.has_override or self.mono_fold
+        pill_w = (
+            self.mix_band_status_pill.sizeHint().width()
+            if (extra_tier < 2 and pill_needed)
+            else 0
+        )
+        chip_w = self._loop_chip_width_for_tier(extra_tier)
+        visible_widgets = 7 + extra_count + (1 if pill_w > 0 else 0) + (1 if chip_w > 0 else 0)
         return (
             margins.left()
             + margins.right()
             + layout.spacing() * max(0, visible_widgets - 1)
             + buttons
             + combo_w
+            + self._tier_toggle_width(self.mono_toggle)
+            + self._tier_toggle_width(self.mix_bands_toggle)
+            + pill_w
+            + chip_w
             + extra_w
-            + self.time_label.sizeHint().width()
+            + self._time_width_for_tier(extra_tier)
         )
 
     def _transport_full_width(self) -> int:
-        """Width the transport needs with labelled Play/Stop buttons and full extra controls."""
+        """Width the transport needs with labelled Play/Stop/Loop buttons and full extra controls."""
         return self._transport_needed_width(icon_only=False, extra_tier=0)
 
     def _labelled_width(self, button: QPushButton) -> int:
@@ -1034,44 +1509,303 @@ class WaveformPanel(QWidget):
             self._button_labelled_widths[button] = button.sizeHint().width()
         return self._button_labelled_widths.get(button, button.sizeHint().width())
 
+    def _tier_toggle_width(self, button: QPushButton) -> int:
+        live = button.sizeHint().width()
+        if getattr(self, "_transport_tier", 0) < 2:
+            self._button_labelled_widths[button] = live
+            return live
+        return max(self._button_labelled_widths.get(button, live), live)
+
     def _update_transport_compact(self) -> None:
-        """Progressively compact Play/Stop and tiered extra controls with hysteresis."""
+        """Progressively compact Play/Stop/Loop and tiered extra controls with hysteresis."""
+        if self._updating_transport_compact:
+            return
         width = self._transport.width()
         if width <= 0:
             return
-        tier0_need = self._transport_needed_width(icon_only=False, extra_tier=0)
-        tier1_need = self._transport_needed_width(icon_only=True, extra_tier=1)
-        hyst = self._COMPACT_HYSTERESIS
-        cur = getattr(self, "_transport_tier", int(self._transport_compact))
-        if width >= tier0_need + (hyst if cur > 0 else 0):
-            target = 0
-        elif width >= tier1_need + (hyst if cur > 1 else 0):
-            target = 1
-        else:
-            target = 2
-        if target == cur:
+        self._updating_transport_compact = True
+        try:
+            tier0_need = self._transport_needed_width(icon_only=False, extra_tier=0)
+            tier1_need = self._transport_needed_width(icon_only=True, extra_tier=1)
+            hyst = self._COMPACT_HYSTERESIS
+            cur = getattr(self, "_transport_tier", int(self._transport_compact))
+            if width >= tier0_need + (hyst if cur > 0 else 0):
+                target = 0
+            elif width >= tier1_need + (hyst if cur > 1 else 0):
+                target = 1
+            else:
+                target = 2
+            if target == cur:
+                time_text = self._format_time_readout_text(cur)
+                if time_text is not None and time_text != self.time_label.text():
+                    self.time_label.setText(time_text)
+                return
+            self._transport_tier = target
+            compact = target > 0
+            if compact != self._transport_compact:
+                self._transport_compact = compact
+                for button, label in (
+                    (self.play_btn, "Play"),
+                    (self.stop_btn, "Stop"),
+                    (self.loop_btn, "Loop"),
+                ):
+                    if compact:
+                        button.setText("")
+                        button.setFixedWidth(self._ICON_ONLY_WIDTH)
+                    else:
+                        button.setMinimumWidth(0)
+                        button.setMaximumWidth(16777215)
+                        button.setText(label)
+                self._set_widget_prop(self.loop_btn, "iconOnly", compact)
+            for w in getattr(self, "_extra_transport_widgets", ()):
+                set_tier = getattr(w, "set_prefix_tier", None)
+                if callable(set_tier):
+                    set_tier(target)
+            time_text = self._format_time_readout_text(target)
+            if time_text is not None:
+                self.time_label.setText(time_text)
+            self._sync_mix_band_indicators()
+            self._sync_loop_controls()
+        finally:
+            self._updating_transport_compact = False
+
+    @staticmethod
+    def _set_widget_prop(widget: QWidget, name: str, value: object) -> None:
+        if widget.property(name) == value:
             return
-        self._transport_tier = target
-        compact = target > 0
-        if compact != self._transport_compact:
-            self._transport_compact = compact
-            for button, label in ((self.play_btn, "Play"), (self.stop_btn, "Stop")):
-                if compact:
-                    button.setText("")
-                    button.setFixedWidth(self._ICON_ONLY_WIDTH)
-                else:
-                    button.setMinimumWidth(0)
-                    button.setMaximumWidth(16777215)
-                    button.setText(label)
-        for w in getattr(self, "_extra_transport_widgets", ()):
-            set_tier = getattr(w, "set_prefix_tier", None)
-            if callable(set_tier):
-                set_tier(target)
+        widget.setProperty(name, value)
+        widget.style().unpolish(widget)
+        widget.style().polish(widget)
+
+    @property
+    def loop_state(self) -> WaveformLoopState:
+        return self.waveform.loop_state
+
+    def effective_loop_samples(self) -> tuple[int, int] | None:
+        """Return active sample loop ``(start, end)`` for the loaded waveform, or ``None``."""
+        return self.waveform.loop_state.effective_loop_samples(
+            self.waveform._total_samples, self.waveform._samplerate
+        )
+
+    def resolve_play_start(self, cursor: int, total_samples: int | None = None, samplerate: int | None = None) -> int:
+        """Resolve playback start sample honoring pre-roll (< loop_start) and jump (>= loop_end)."""
+        total = self.waveform._total_samples if total_samples is None else int(total_samples)
+        sr = self.waveform._samplerate if samplerate is None else int(samplerate)
+        return self.waveform.loop_state.resolve_play_start(cursor, total, sr)
+
+    def set_loop_state(self, state: WaveformLoopState, *, emit: bool = True) -> None:
+        self.waveform.set_loop_state(state, emit=False)
+        self._sync_loop_controls()
+        self._update_transport_compact()
+        if emit:
+            self.loop_changed.emit(self.waveform.loop_state)
+
+    def clear_loop(self, *, emit: bool = True) -> None:
+        """Clear any active or bypassed loop region."""
+        if not self.waveform.loop_state.has_region:
+            self._sync_loop_controls()
+            return
+        self.set_loop_state(NEUTRAL_LOOP_STATE, emit=emit)
+
+    def toggle_loop(self) -> None:
+        """Toggle Loop ON/OFF preserving bounds; creates viewport/track loop if none exists."""
+        total = self.waveform._total_samples
+        sr = self.waveform._samplerate
+        if total <= 0 or sr <= 0:
+            self._sync_loop_controls()
+            return
+        cur = self.waveform.loop_state
+        if cur.has_region:
+            self.set_loop_state(cur.with_enabled(not cur.enabled), emit=True)
+            return
+        vs = max(0, self.waveform._view_start)
+        ve = min(total, self.waveform._view_end if self.waveform._view_end > vs else total)
+        created = WaveformLoopState.from_samples(vs, ve, sr, enabled=True)
+        if not created.has_region:
+            created = WaveformLoopState.from_samples(0, total, sr, enabled=True)
+        if created.has_region:
+            self.set_loop_state(created, emit=True)
+        else:
+            self._sync_loop_controls()
+
+    def _on_loop_btn_clicked(self) -> None:
+        self.toggle_loop()
+
+    def _on_waveform_loop_state_changed(self, _state: object) -> None:
+        self._sync_loop_controls()
+        self._update_transport_compact()
+        self.loop_changed.emit(self.waveform.loop_state)
+
+    def _sync_loop_controls(self) -> None:
+        if not hasattr(self, "loop_btn"):
+            return
+        state = self.waveform.loop_state
+        total = self.waveform._total_samples
+        sr = self.waveform._samplerate
+        can_loop = total > 0 and sr > 0
+        self.loop_btn.setEnabled(can_loop)
+        full_span = state.format_span(total, sr, compact=False) if (state.has_region and can_loop) else ""
+        active = state.is_active and can_loop and bool(full_span)
+        self.loop_btn.blockSignals(True)
+        self.loop_btn.setChecked(active)
+        self.loop_btn.blockSignals(False)
+        self.loop_btn.setIcon(icon("loop-active" if active else "loop"))
+        if full_span:
+            status_lbl = "Loop ON" if active else "Loop OFF (preserved)"
+            self.loop_btn.setToolTip(f"{status_lbl} \u00b7 {full_span} \u00b7 L toggle \u00b7 Esc clear")
+        else:
+            self.loop_btn.setToolTip(
+                "Toggle loop playback (L) \u2014 drag on waveform to set region, or click to loop current view"
+            )
+
+        tier = getattr(self, "_transport_tier", 0)
+        show_chip = bool(full_span) and tier < 2
+        if show_chip:
+            bypassed = not active
+            chip_text = state.format_span(total, sr, compact=(tier == 1))
+            self.loop_span_btn.setText(chip_text)
+            self.loop_span_btn.setIcon(icon("loop-chip-muted" if bypassed else "loop-chip-active"))
+            self._set_widget_prop(self.loop_span_chip, "bypassed", bypassed)
+            self._set_widget_prop(self.loop_span_btn, "bypassed", bypassed)
+            self._set_widget_prop(self.loop_clear_btn, "bypassed", bypassed)
+            self.loop_span_btn.updateGeometry()
+            self.loop_span_chip.adjustSize()
+            self.loop_span_chip.updateGeometry()
+        self.loop_span_chip.setVisible(show_chip)
+
+    def _on_mono_toggled(self, checked: bool) -> None:
+        self._sync_mix_band_indicators()
+        self._update_transport_compact()
+        self.mono_fold_changed.emit(bool(checked and self.mono_toggle.isEnabled()))
+
+    def _on_gutter_solo_toggled(self, index: int) -> None:
+        self.mix_band_strip.toggle_solo(index)
+
+    def _on_gutter_mute_toggled(self, index: int) -> None:
+        self.mix_band_strip.toggle_mute(index)
+
+    def _sync_mix_band_surface(self, _eligible: bool | None = None) -> None:
+        """Show either the interactive 124 px right gutter OR the bottom MixBandStrip, never both."""
+        if not hasattr(self, "mix_bands_toggle"):
+            return
+        if getattr(self, "_syncing_mix_band_surface", False):
+            self._mix_band_surface_dirty = True
+            return
+        self._syncing_mix_band_surface = True
+        try:
+            for _ in range(3):
+                self._mix_band_surface_dirty = False
+                checked = bool(self.mix_bands_toggle.isChecked())
+                use_gutter = (
+                    checked and self.inspection_band == "full" and self.waveform.is_interactive_gutter_active()
+                )
+                self.mix_band_strip.setVisible(checked and not use_gutter)
+                self._sync_legend_footer_visibility()
+                self._sync_spec_progress_margins()
+                if not self._mix_band_surface_dirty:
+                    break
+        finally:
+            self._syncing_mix_band_surface = False
+
+    def _on_mix_bands_toggled(self, checked: bool) -> None:
+        self.waveform.set_mix_band_overlay(self.mix_band_strip.state, gutter_visible=bool(checked))
+        self._sync_mix_band_surface()
+        self._sync_mix_band_indicators()
+        self._update_transport_compact()
+
+    def _on_mix_bands_changed(self, state: MixBandState) -> None:
+        self.waveform.set_mix_band_overlay(state, gutter_visible=self.mix_bands_toggle.isChecked())
+        self._sync_mix_band_surface()
+        self._sync_mix_band_indicators()
+        self._update_transport_compact()
+        self.mix_bands_changed.emit(state)
+
+    def _sync_mix_band_indicators(self) -> None:
+        state = self.mix_band_strip.state
+        active = state.has_override
+        mono_active = self.mono_fold
+        tier = getattr(self, "_transport_tier", 0)
+        compact_badge = state.compact_badge()
+        self.mono_toggle.setText("\u25ce" if tier >= 2 else "\u25ce Mono")
+        show_badge_on_btn = active and (tier >= 2 or not self.mix_bands_toggle.isChecked())
+        base_label = "Bands" if tier >= 2 else "Mix Bands"
+        self.mix_bands_toggle.setText(
+            f"{base_label} ({compact_badge})" if (show_badge_on_btn and compact_badge) else base_label
+        )
+        if self.mix_bands_toggle.property("bandsActive") != active:
+            self.mix_bands_toggle.setProperty("bandsActive", active)
+            self.mix_bands_toggle.style().unpolish(self.mix_bands_toggle)
+            self.mix_bands_toggle.style().polish(self.mix_bands_toggle)
+
+        parts = [p for p in (state.summary_text() if active else "", "Mono" if mono_active else "") if p]
+        show_pill = bool(parts) and tier < 2
+        if show_pill:
+            self.mix_band_status_pill.setText(f"\u25cf {' \u00b7 '.join(parts)}")
+            muted_only = active and ((state.solo_mask == 0) or (state.audible_mask == 0))
+            if self.mix_band_status_pill.property("mutedOnly") != muted_only:
+                self.mix_band_status_pill.setProperty("mutedOnly", muted_only)
+                self.mix_band_status_pill.style().unpolish(self.mix_band_status_pill)
+                self.mix_band_status_pill.style().polish(self.mix_band_status_pill)
+        self.mix_band_status_pill.setVisible(show_pill)
+
+    @property
+    def mix_band_state(self) -> MixBandState:
+        return self.mix_band_strip.state
+
+    def reset_mix_bands(self) -> None:
+        """Reset Mix-Band Solo/Mute to neutral bypass (called automatically on track switch)."""
+        if self.mix_band_strip.state.has_override:
+            self.mix_band_strip.reset()
+        else:
+            self.waveform.set_mix_band_overlay(NEUTRAL_MIX_BANDS, gutter_visible=self.mix_bands_toggle.isChecked())
+            self._sync_mix_band_indicators()
+
+    @property
+    def mono_fold(self) -> bool:
+        """True when live Mono fold-down is active on a multi-channel track."""
+        return bool(self.mono_toggle.isEnabled() and self.mono_toggle.isChecked())
+
+    @property
+    def play_route(self) -> tuple[str, int | None]:
+        """Channel routing selection independent of live Mono fold-down."""
+        data = self._play_mode_combo.currentData()
+        if data is None:
+            return ("as_is", None)
+        return data
 
     def eventFilter(self, watched, event):
         if watched is getattr(self, "_transport", None) and event.type() == QEvent.Resize:
             self._update_transport_compact()
+        elif watched in getattr(self, "_extra_transport_widgets", ()) and event.type() in (
+            QEvent.Type.Show,
+            QEvent.Type.Hide,
+            QEvent.Type.ShowToParent,
+            QEvent.Type.HideToParent,
+        ):
+            self._update_transport_compact()
+        elif (
+            event.type() == QEvent.Type.MouseButtonPress
+            and isinstance(watched, QAbstractButton)
+            and watched is not getattr(self, "disclosure_button", None)
+            and watched.hasFocus()
+        ):
+            watched.clearFocus()
         return super().eventFilter(watched, event)
+
+    def keyPressEvent(self, event):
+        if (
+            event.key() == Qt.Key.Key_L
+            and event.modifiers() == Qt.KeyboardModifier.NoModifier
+            and not event.isAutoRepeat()
+            and not isinstance(
+                QApplication.focusWidget(),
+                (QLineEdit, QTextEdit, QPlainTextEdit, QAbstractSpinBox, QComboBox),
+            )
+        ):
+            self.toggle_loop()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     # ------------------------------------------------------------------
     # Play-mode helpers
@@ -1082,11 +1816,13 @@ class WaveformPanel(QWidget):
 
     @property
     def play_mode(self) -> tuple[str, int | None]:
-        """Return the current play mode as (mode_str, channel_or_None)."""
-        data = self._play_mode_combo.currentData()
-        if data is None:
-            return ("as_is", None)
-        return data
+        """Return effective playback mode combining channel route and live Mono state."""
+        mode, channel = self.play_route
+        if self.mono_fold:
+            if mode == "channel_as_is" and channel is not None:
+                return ("channel_mono", channel)
+            return ("mono", None)
+        return (mode, channel)
 
     # Microsoft WAV channel order labels for common layouts
     _CHANNEL_LABELS: dict[int, list[str]] = {
@@ -1139,13 +1875,13 @@ class WaveformPanel(QWidget):
             Custom per-channel labels (e.g. for multi-track stacked display).
             If *None*, uses standard Microsoft WAV channel labels.
         """
-        # Remember current selection
-        current = self.play_mode
+        # Remember current channel route selection
+        current = self.play_route
 
         self._play_mode_combo.blockSignals(True)
 
-        # Keep first two items (As-is, Mono), remove the rest
-        while self._play_mode_combo.count() > 2:
+        # Keep first item ("All channels"), remove per-channel entries
+        while self._play_mode_combo.count() > 1:
             self._play_mode_combo.removeItem(self._play_mode_combo.count() - 1)
 
         if n_channels > 1:
@@ -1163,12 +1899,9 @@ class WaveformPanel(QWidget):
                     name = f"Ch {ch} ({labels[ch]})"
                 else:
                     name = self._channel_name(n_channels, ch)
-                self._play_mode_combo.addItem(
-                    f"{name} / As-is", ("channel_as_is", ch))
-                self._play_mode_combo.addItem(
-                    f"{name} / Mono", ("channel_mono", ch))
+                self._play_mode_combo.addItem(name, ("channel_as_is", ch))
 
-        # Try to restore previous selection
+        # Try to restore previous channel route
         restored = False
         for i in range(self._play_mode_combo.count()):
             if self._play_mode_combo.itemData(i) == current:
@@ -1179,8 +1912,22 @@ class WaveformPanel(QWidget):
             self._play_mode_combo.setCurrentIndex(0)
 
         self._play_mode_combo.blockSignals(False)
+
+        is_mono_track = n_channels <= 1
+        self.mono_toggle.setEnabled(not is_mono_track)
+        self.mono_toggle.setToolTip(
+            "Track is already mono"
+            if is_mono_track
+            else "Fold playback to mono ((L+R)/2) live without restarting playback"
+        )
+        if is_mono_track and self.mono_toggle.isChecked():
+            self.mono_toggle.blockSignals(True)
+            self.mono_toggle.setChecked(False)
+            self.mono_toggle.blockSignals(False)
+
         self.waveform.set_channel_labels(labels)
         self.waveform.set_channel_color_indices(color_indices)
+        self._sync_mix_band_indicators()
         self._update_transport_compact()
 
     # ------------------------------------------------------------------
@@ -1207,6 +1954,11 @@ class WaveformPanel(QWidget):
             row.set_wanted(self.rms_avg_toggle, single_analysis and is_waveform)
         # Show spectrogram-only controls
         row.set_wanted(self.spec_settings_btn, not is_waveform)
+        if hasattr(self, "freq_scale_pill"):
+            row.set_wanted(self.freq_scale_pill, not is_waveform and self.inspection_band == "full")
+        if is_waveform:
+            self.set_spectrogram_progress(None)
+        self._sync_mix_band_surface()
         self.display_mode_changed.emit(mode)
 
     # ------------------------------------------------------------------
@@ -1235,6 +1987,10 @@ class WaveformPanel(QWidget):
             )
             self._view_toolbar.set_wanted(self.band_btn, single_analysis and not waveform_mode)
             self._update_power_legend()
+        if hasattr(self, "freq_scale_pill"):
+            self._view_toolbar.set_wanted(
+                self.freq_scale_pill, not waveform_mode and self.inspection_band == "full"
+            )
         for control in self._analysis_controls():
             # Waveform-only toggles stay hidden in spectrogram mode.
             wanted = single_analysis and (control is self.overlay_btn or waveform_mode)

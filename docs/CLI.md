@@ -2,7 +2,7 @@
 
 SessionPrep's core analysis, corrective repair, and gain-staging logic lives in `sessionpreplib`. Alongside the desktop GUI, it can be driven from the `sessionprep` command-line tool or batch-automated directly from Python scripts.
 
-The CLI covers Phase 2 workflows: batch diagnostics, optional whole-track corrective repairs, Peak-Capped RMS gain staging, gain-linked grouping, prepared WAV export, and text/JSON reports. Interactive Track Layout (Phase 1), DAW Transfer (Phase 3), and Pro Tools Utils live in the desktop GUI (see [README.md](../README.md) and [REFERENCE.md](REFERENCE.md)).
+The CLI covers Phase 2 workflows: batch diagnostics, optional whole-track corrective repairs, Peak-Capped RMS gain staging, gain-linked grouping, prepared WAV export, and text/JSON reports. Interactive Track Layout (Phase 1), Session Assembly (Phase 3), and Pro Tools Utils live in the desktop GUI (see [README.md](../README.md) and [REFERENCE.md](REFERENCE.md)).
 
 ---
 
@@ -101,7 +101,7 @@ sessionprep /path/to/tracks -x --anchor "Kick"
 sessionprep /path/to/tracks -x --unity-faders
 ```
 
-Applies full Peak-Capped RMS gain staging and linked group gains while leaving all planned faders at `0.0 dB` unity (alias: `--ignore-balance`).
+Applies full Peak-Capped RMS gain staging and linked group gains while leaving all planned faders at `0.0 dB` unity (alias: `--ignore-balance`). Without `--unity-faders` or `--gain-staging-off`, standalone CLI runs default to `preserve_mix` (inverse faders).
 
 ### Diagnostics & repairs only (bypass gain staging)
 
@@ -185,7 +185,7 @@ Deprecated compatibility flags `--force_transient` (mapped to `--force_peak`), `
 
 | Flag | Default | Description |
 |---|---|---|
-| `--clip_consecutive` | `3` | Minimum consecutive near-full-scale samples to flag clipping |
+| `--clip_consecutive` | `3` | Minimum consecutive flat-topped full-scale samples to flag clipping |
 | `--clip_report_max_ranges` | `10` | Maximum clipped sample ranges reported per file |
 | `--dc_offset_warn_db` | `-40.0` | DC offset warning threshold in dBFS |
 | `--corr_warn` | `-0.3` | Stereo L/R correlation warning threshold |

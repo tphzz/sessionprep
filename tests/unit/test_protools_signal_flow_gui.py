@@ -26,11 +26,12 @@ from sessionpreplib.models import (
     TrackContext,
     TransferEntry,
 )
-from sessionpreplib.ptx import PtxSession, patch_track_volumes
+from ptxlib.patches import patch_track_volumes
+from sessionpreplib.ptx import PtxSession
 from sessionpreplib.reports import save_json
 from sessionprepgui.change_marker import MarkerTabBar
-from sessionprepgui.daw.controller import DawTransferController
-from sessionprepgui.daw.page import DawSetupPage
+from sessionprepgui.daw.controller import SessionAssemblyController
+from sessionprepgui.daw.page import SessionAssemblyPage
 from sessionprepgui.daw.signal_flow_panel import BusFaderSpinBox, SignalFlowPanel
 from sessionprepgui.session.io import _validate_daw_state
 from sessionprepgui.settings import build_defaults
@@ -50,6 +51,7 @@ def qapp():
 
 def _make_shell(qapp):
     return SimpleNamespace(
+        current_phase=lambda: 2,
         register_phase_progress_layout=lambda *_a: None,
         is_batch_mode=lambda: False,
         is_closing_after_daw=lambda: False,
@@ -64,7 +66,7 @@ def _make_shell(qapp):
     )
 
 
-def _pump_until_idle(qapp, ctrl: DawTransferController, timeout_s: float = 10.0) -> None:
+def _pump_until_idle(qapp, ctrl: SessionAssemblyController, timeout_s: float = 10.0) -> None:
     deadline = time.monotonic() + timeout_s
     while (ctrl.signal_flow_ctrl.is_running() or ctrl.signal_flow_ctrl._override_timer.isActive()) and time.monotonic() < deadline:
         qapp.processEvents()
@@ -440,7 +442,7 @@ def _make_protools_daw_controller(qapp, tmp_path, monkeypatch):
         tracks=[tc], output_tracks=[tc], config={"_use_processed": False}, project_name="Song",
         transfer_manifest=[TransferEntry("Kick.wav", "Kick.wav", "Kick")],
     )
-    ctrl = DawTransferController(
+    ctrl = SessionAssemblyController(
         state, _make_shell(qapp),
         on_capture_session_state=lambda: {},
         on_enqueue_batch_item=lambda _i: True,
@@ -509,16 +511,16 @@ def test_daw_controller_signal_flow_tab_chrome_footer_rollback_and_mode_switch(q
                 "Kick": {"track_type": "Audio", "baked_gain_db": 0.0, "clip_gain_db": -8.0, "recommended_fader_db": 4.5, "post_fader_peak_db": -3.5},
             },
         }
-        pt_cfg["protools_gain_mode"] = "clip_gain_and_fader"
+        state.gain_staging_mode = "preserve_mix"
         pt_cfg["protools_stage_bus_faders"] = True
         ctrl._update_leaf_balance_footer(sf_sample)
         assert "headroom shift" in ctrl.page.setup_footer_label.text()
         pt_cfg["protools_stage_bus_faders"] = False
         ctrl._update_leaf_balance_footer(sf_sample)
         assert "headroom shift" not in ctrl.page.setup_footer_label.text()
-        pt_cfg["protools_gain_mode"] = "clip_gain_unity"
+        state.gain_staging_mode = "unity"
         ctrl._update_leaf_balance_footer(sf_sample)
-        assert "Unity-fader mode" in ctrl.page.setup_footer_label.text()
+        assert "Gain Staging: Unity" in ctrl.page.setup_footer_label.text()
 
         ctrl.signal_flow_ctrl._update_tab_chrome(
             {"recommended_bus_faders": {"KIK": -1.1}, "recommended_slot_a_trims": {"cKIK": 4.5}},
@@ -561,47 +563,50 @@ def test_setup_table_clip_gain_baked_display_and_gain_modes(qapp, tmp_path):
     state.config = build_defaults()
     pt_cfg = state.config["config_presets"]["Default"]["daw_processors"]["protools"]
     pt_cfg["protools_enabled"] = True
-    pt_cfg["protools_gain_mode"] = "clip_gain_and_fader"
     state.active_daw_processor = ProToolsDawProcessor()
     state.session = SessionContext(
         tracks=[tc], output_tracks=[tc], config={"_use_processed": False}, project_name="Song",
         transfer_manifest=[TransferEntry("Kick.wav", "Kick.wav", "Kick")],
     )
 
-    page = DawSetupPage()
+    page = SessionAssemblyPage()
     tbl_ctrl = TrackTableController(state, _make_shell(qapp), track_table=page.setup_table, setup_table=page.setup_table)
 
-    # Raw WAV + clip_gain_and_fader -> +6.0 dB Clip Gain, -6.0 dB Fader
+    # Raw WAV + Preserve Mix -> +6.0 dB Clip Gain, -6.0 dB Fader
     tbl_ctrl.populate_setup_table()
     assert page.setup_table.item(0, 2).text() == "Kick.wav"
     assert page.setup_table.item(0, 4).text() == "+6.0 dB"
     assert page.setup_table.item(0, 5).text() == "-6.0 dB"
 
-    # Stale prepared audio respects protools_gain_mode instead of crashing
+    # Stale prepared audio respects Session Gain Staging: Off instead of crashing
     state.session.config["_use_processed"] = True
     state.session.prepare_state = "stale"
-    pt_cfg["protools_gain_mode"] = "none"
+    state.gain_staging_mode = "off"
+    state.session.set_gain_staging_mode("off")
     tbl_ctrl.populate_setup_table()
     assert page.setup_table.item(0, 4).text() == "0.0 dB"
     assert page.setup_table.item(0, 5).text() == "0.0 dB"
 
     # Prepared WAV (_use_processed=True, prepare_state="ready") -> 0.0 dB (baked) Clip Gain, -6.0 dB Fader
-    pt_cfg["protools_gain_mode"] = "clip_gain_and_fader"
+    state.gain_staging_mode = "preserve_mix"
+    state.session.set_gain_staging_mode("preserve_mix")
     state.session.prepare_state = "ready"
     tbl_ctrl.populate_setup_table()
     assert page.setup_table.item(0, 2).text() == "Kick.wav"
     assert page.setup_table.item(0, 4).text() == "0.0 dB (baked)"
     assert page.setup_table.item(0, 5).text() == "-6.0 dB"
 
-    # clip_gain_unity with raw WAV -> +6.0 dB Clip Gain, 0.0 dB Fader (no leading '+' on zero)
+    # Unity mode with raw WAV -> +6.0 dB Clip Gain, 0.0 dB Fader (no leading '+' on zero)
     state.session.config["_use_processed"] = False
-    pt_cfg["protools_gain_mode"] = "clip_gain_unity"
+    state.gain_staging_mode = "unity"
+    state.session.set_gain_staging_mode("unity")
     tbl_ctrl.populate_setup_table()
     assert page.setup_table.item(0, 4).text() == "+6.0 dB"
     assert page.setup_table.item(0, 5).text() == "0.0 dB"
 
-    # Converged leaf_fader_shift_db updates assigned leaf Fader Gain cell + tooltip in clip_gain_and_fader mode
-    pt_cfg["protools_gain_mode"] = "clip_gain_and_fader"
+    # Converged leaf_fader_shift_db updates assigned leaf Fader Gain cell + tooltip in Preserve Mix mode
+    state.gain_staging_mode = "preserve_mix"
+    state.session.set_gain_staging_mode("preserve_mix")
     state.session.daw_state[state.active_daw_processor.id] = {
         "assignments": {"Kick.wav": "f1"},
         "signal_flow": {"leaf_fader_shift_db": -3.5},
@@ -650,7 +655,7 @@ def test_signal_flow_controller_async_compute_cancel_overrides_and_stale(qapp, t
         ],
     )
 
-    ctrl = DawTransferController(
+    ctrl = SessionAssemblyController(
         state, _make_shell(qapp),
         on_capture_session_state=lambda: {},
         on_enqueue_batch_item=lambda _i: True,

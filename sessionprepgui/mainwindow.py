@@ -33,10 +33,11 @@ from .analysis import (
     SessionPersistenceController,
 )
 from .batch import BatchQueueController
-from .daw import DawTransferController
+from .daw import SessionAssemblyController
 from .detail import PlaybackController, TrackDetailController
 from .detail.repair_preview import RepairPreview
 from .detail.report_style import wrap_report_html
+from .detail.triage_widgets import TriageController
 from .log import dbg
 from .prefs import PreferencesDialog
 from .progress import ProgressCoordinator
@@ -195,8 +196,8 @@ class SessionPrepWindow(QMainWindow):
         return self._topology_ctrl
 
     @property
-    def daw_controller(self) -> DawTransferController:
-        """Phase 3 (DAW Transfer) controller."""
+    def daw_controller(self) -> SessionAssemblyController:
+        """Phase 3 (Session Assembly) controller."""
         return self._daw_ctrl
 
     @property
@@ -233,6 +234,11 @@ class SessionPrepWindow(QMainWindow):
     def repair_preview(self) -> RepairPreview:
         """File-tab repair audition preview coordinator."""
         return self._repair_preview
+
+    @property
+    def triage_controller(self) -> TriageController:
+        """Phase 2 detection triage controller."""
+        return self._triage_ctrl
 
     # ── Startup geometry ─────────────────────────────────────────────────
 
@@ -444,7 +450,7 @@ class SessionPrepWindow(QMainWindow):
         self._phase_tabs.addTab(self._topology_ctrl.page, "Phase 1: Track Layout")
         self._phase_tabs.addTab(self._phase2_page, "Phase 2: Analysis && Preparation")
         self._phase_tabs.setTabEnabled(_PHASE_ANALYSIS, False)
-        self._phase_tabs.addTab(self._daw_ctrl.page, "Phase 3: DAW Transfer")
+        self._phase_tabs.addTab(self._daw_ctrl.page, "Phase 3: Session Assembly")
         self._phase_tabs.setTabEnabled(_PHASE_SETUP, False)
         self._active_phase: int = self._phase_tabs.currentIndex()
         self._phase_tabs.currentChanged.connect(self._on_phase_tab_changed)
@@ -454,6 +460,13 @@ class SessionPrepWindow(QMainWindow):
         invert_scroll = self._state.config.get("app", {}).get("invert_scroll", "default")
         self._topology_ctrl.page.wf_panel.waveform.set_invert_scroll(invert_scroll)
         self._daw_ctrl.page.wf_panel.waveform.set_invert_scroll(invert_scroll)
+        freq_scale = self._state.config.get("app", {}).get("spectrogram_freq_scale", "log")
+        for panel in (
+            self._topology_ctrl.page.wf_panel,
+            self._phase2_page.wf_panel,
+            self._daw_ctrl.page.wf_panel,
+        ):
+            panel.set_spec_freq_scale(freq_scale, emit=False)
 
         self.setCentralWidget(self._phase_tabs)
         self.show_status("Open a directory containing .wav / .aif files to begin.")
@@ -528,7 +541,7 @@ class SessionPrepWindow(QMainWindow):
             on_restore_session=lambda data: self._persistence_ctrl.restore_session_state(data),
             parent=self,
         )
-        self._daw_ctrl = DawTransferController(
+        self._daw_ctrl = SessionAssemblyController(
             self._state,
             self,
             on_capture_session_state=lambda: self._persistence_ctrl.capture_session_state(),
@@ -552,6 +565,14 @@ class SessionPrepWindow(QMainWindow):
             on_is_analysis_running=lambda: self._analysis_ctrl.is_analysis_running(),
             on_is_repair_running=lambda: self._analysis_ctrl.is_repair_running(),
             on_get_dawproject_topology=lambda: self._daw_ctrl.signal_flow_ctrl.current_topology,
+            parent=self,
+        )
+        self._triage_ctrl = TriageController(
+            self._state,
+            self,
+            summary_header=self._phase2_page.summary_triage_header,
+            table_ctrl=self._table_ctrl,
+            detail_ctrl=self._detail_ctrl,
             parent=self,
         )
         self._analysis_ctrl = AnalysisPrepareController(
@@ -621,7 +642,14 @@ class SessionPrepWindow(QMainWindow):
         if sel_model is not None:
             sel_model.selectionChanged.connect(self._table_ctrl.on_selection_changed)
         p2.summary_view.reviewRequested.connect(self._detail_ctrl.review_summary_file)
+        p2.summary_view.triageToggleRequested.connect(self._triage_ctrl.toggle_triage)
+        p2.summary_view.triageNoteRequested.connect(self._triage_ctrl.open_note_popover)
+        p2.summary_view.copyPunchListRequested.connect(self._triage_ctrl.copy_daw_work_punch_list)
         p2.file_report.reviewRequested.connect(self._detail_ctrl.review_summary_file)
+        p2.file_report.triageToggleRequested.connect(self._triage_ctrl.toggle_triage)
+        p2.file_report.triageNoteRequested.connect(self._triage_ctrl.open_note_popover)
+        self._detail_ctrl.summary_rendered.connect(self._triage_ctrl.refresh_summary_header)
+        self._persistence_ctrl.workspace_clearing.connect(self._triage_ctrl.reset_for_workspace)
         p2.file_report.repairRequested.connect(
             lambda key: self._detail_ctrl.open_track_repairs(self._state.current_track, key)
         )
@@ -644,6 +672,22 @@ class SessionPrepWindow(QMainWindow):
         wf.cmap_group.triggered.connect(self._detail_ctrl.on_spec_cmap_changed)
         wf.floor_group.triggered.connect(self._detail_ctrl.on_spec_floor_changed)
         wf.ceil_group.triggered.connect(self._detail_ctrl.on_spec_ceil_changed)
+        wf.spec_freq_scale_changed.connect(self._detail_ctrl.on_spec_freq_scale_changed)
+        wf.mono_fold_changed.connect(self._detail_ctrl.on_mono_fold_changed)
+        wf.mix_bands_changed.connect(self._detail_ctrl.on_mix_bands_changed)
+        wf.loop_changed.connect(self._detail_ctrl.on_loop_changed)
+        wf.loop_region_committed.connect(self._detail_ctrl.on_loop_region_committed)
+        all_panels = (
+            self._topology_ctrl.page.wf_panel,
+            self._phase2_page.wf_panel,
+            self._daw_ctrl.page.wf_panel,
+        )
+        for panel in all_panels:
+            panel.spec_freq_scale_changed.connect(
+                lambda scale, src=panel, panels=all_panels: self._detail_ctrl.sync_spec_freq_scale(
+                    scale, src, panels
+                )
+            )
 
     def _wire_controller_signals(self) -> None:
         self._wire_table_and_group_signals()
@@ -906,16 +950,24 @@ class SessionPrepWindow(QMainWindow):
     def _open_daw_session_config(self, daw_name: str) -> None:
         """Jump from Phase 3's summary/recovery bar to Phase 2 › Config › <DAW> (or Preferences)."""
         if self._state.session is None:
-            section = (
-                "daw_processors.dawproject"
-                if (daw_name or "").strip().lower() == "dawproject"
-                else "daw_processors.protools"
-            )
+            daw_key = (daw_name or "").strip().lower()
+            if daw_key == "reaper":
+                section = "daw_processors.reaper"
+            elif daw_key == "dawproject":
+                section = "daw_processors.dawproject"
+            elif daw_key in ("logic", "logic pro"):
+                section = "daw_processors.logic"
+            elif daw_key in ("studiopro", "studio pro", "fender studio pro"):
+                section = "daw_processors.studiopro"
+            elif daw_key in ("cubase", "nuendo", "cubase / nuendo"):
+                section = "daw_processors.cubase"
+            else:
+                section = "daw_processors.protools"
             self._on_preferences(initial_preset_section=section)
             return
+        self._config_ctrl.select_daw_processor_page(daw_name or "Pro Tools")
         self._phase_tabs.setCurrentIndex(_PHASE_ANALYSIS)
         self._phase2_page.detail_tabs.setCurrentIndex(_TAB_SESSION)
-        self._config_ctrl.select_daw_processor_page(daw_name or "Pro Tools")
 
     @Slot()
     def _open_protools_session_config(self) -> None:
@@ -945,6 +997,7 @@ class SessionPrepWindow(QMainWindow):
             self._state.active_config_preset_name = self._state.existing_config_preset_name(name)
         else:
             self._state.active_config_preset_name = self._state.default_config_preset_name()
+            self._state.gain_staging_mode = self._state.default_gain_staging_mode()
 
         new_config = self._state.effective_session_config()
         impact = classify_structured_config_change(old_config, new_config)

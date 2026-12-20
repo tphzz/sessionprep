@@ -428,17 +428,10 @@ sessionpreplib/
         analysis.py              # Balance validation, pre-fader send caveats, path tracing & semantic-tier DAG layout
         solver.py                # DAW-agnostic DAG reconstruction, float64 summing & recursive multi-stage bus staging
     ptx/
-        __init__.py              # High-level .ptx/.ptxt reader, session editor/builder, writer & signal-flow exports
-        models.py                # Typed session, track, clip, automation, and patch models
-        parser.py / parser_mixer.py / parser_timeline.py  # Session reader (mixer, automation, timeline, clips, MIDI)
-        timeline.py / arrangement.py / queries.py / units.py  # Timeline conversions, resolved events & session queries
-        session.py / editor.py / builder.py               # High-level session open/edit/build facades
-        patch_builder.py / patcher.py / patch_*.py        # Transactional session, track, clip, routing & insert updates
-        writer.py / writer_*.py                           # Offline .ptx session serialization & media/track builders
-        plugin_controls.py / plugin_trim.py / plugin_trim_reader.py / stock_plugins.py / aax_catalog.py / tfx_presets.py
-                                                          # Stock/AAX insert metadata, local AAX cache lookup & trim helpers
+        __init__.py              # Compatibility facade re-exporting ptxlib plus SessionPrep Signal Flow adapters
         signal_flow.py / signal_flow_analysis.py          # Pro Tools adapter over sessionpreplib.signal_flow
-        diagnostics.py / wav_probe.py                     # Media relink preflight, session diffing & integrity checks
+                                                          # (core .ptx/.ptxt codec, parser, editor, patcher, writer,
+                                                          #  AAX/TFX/trim helpers & routing graph exports live in ptxlib)
 
 sessionprepgui/                  # GUI package (PySide6)
     __init__.py                  # Exports main()
@@ -461,11 +454,11 @@ sessionprepgui/                  # GUI package (PySide6)
         worker.py                # QThread workers (Phase1/2 analysis, repair plan, Prepare, Topology Apply, DAW workers)
     batch/
         controller.py            # BatchQueueController — owns BatchManager, BatchQueueDock, .spbatch I/O & close deferral
-        manager.py               # BatchManager — queued DAW transfer execution and session rehydration
+        manager.py               # BatchManager — queued Session Assembly execution and session rehydration
         panel.py                 # BatchQueueDock & BatchItem — batch queue dock UI and data model
     daw/
-        page.py                  # DawSetupPage — Phase 3 DAW Transfer widgets (Routing & Folders, Signal Flow, Strip Silence)
-        controller.py            # DawTransferController — DAW selection, fetch, transfer, folder tree, assignments
+        page.py                  # SessionAssemblyPage — Phase 3 Session Assembly widgets (Routing & Folders, Signal Flow, Strip Silence)
+        controller.py            # SessionAssemblyController — DAW selection, fetch, assembly, folder tree, assignments
         signal_flow_panel.py     # SignalFlowPanel & BusFaderSpinBox — [Table | Graph] toggle, balance banner & overrides
         signal_flow_graph_view.py # SignalFlowGraphView — auto-routed QGraphicsView DAG renderer with path tracing
         signal_flow_controller.py # SignalFlowController & SignalFlowWorker — async offline preview & debounced overrides
@@ -922,10 +915,10 @@ cycles.
 
 - ID: `clipping` | Depends on: `["silence"]`
 - Config: `clip_consecutive`, `clip_report_max_ranges`
-- Data: `{"is_clipped": bool, "runs": int, "ranges": list[tuple[int, int, int|None]]}` — each range is `(start, end, channel)`
-- Issues: Per-channel `IssueLocation` for each clipping range
-- Severity: `PROBLEM` if clipped, `CLEAN` otherwise
-- Hint: `"request reprint / check limiting"`
+- Data: `{"is_clipped": bool, "runs": int, "ranges": list[tuple[int, int, int|None]], "float_over_0dbfs": bool, "float_over_runs": int, "float_over_ranges": list[tuple[int, int, int|None]], "float_over_peak_db": float, "affected_channels": list[int]}` — each range is `(start, end, channel)`
+- Issues: Per-channel `IssueLocation` for each flat-topped clipping range (or unclipped float `> 0 dBFS` excursion when `is_clipped` is `False`)
+- Severity: `PROBLEM` if flat-topped digital clipping is detected, `INFO` if only unclipped float peaks above `0 dBFS` are detected, `CLEAN` otherwise
+- Hint: `"request reprint / check limiting"` (for `PROBLEM`), or `"Unclipped float headroom — recovered losslessly by negative Clip Gain / Peak-Capped RMS"` (for `INFO`)
 
 #### 6.3.3 DCOffsetDetector (`dc_offset.py`)
 
@@ -1229,7 +1222,9 @@ reading templates and writing complete Pro Tools sessions directly on disk.
   Signal Flow preview), `protools_ptx_plan.py` (declarative creation plan),
   `protools_ptx_media.py` (BWF/UMID WAV staging, streaming copy/SRC, rollback),
   `protools_ptx_offline.py` (offline creation runner), `protools_ptx.py`
-  (routing, cleanup, gain/group/VCA helpers), and `sessionpreplib/ptx/`.
+  (routing, cleanup, gain/group/VCA helpers), `ptxlib` (standalone `.ptx`
+  reader/patcher/writer library), and `sessionpreplib/ptx/` (compatibility
+  facade & Signal Flow adapter).
 - Lifecycle:
   - `check_connectivity()`: Validates local template path and destination
     readiness offline.
@@ -1317,14 +1312,14 @@ class Pipeline:
 ### 9.4 Prepare Phase
 
 `prepare()` generates processed audio files into a dedicated output folder,
-enabling the GUI to offer processed files for DAW transfer without overwriting
+enabling the GUI to offer processed files for Session Assembly without overwriting
 originals.
 
 Behaviour:
 
 1. Remove stale *audio* files from `output_dir` recursively (via
    `os.walk`), preserving non-audio artefacts (e.g. `.dawproject` files
-   written by DAW transfer). Empty subdirectories are pruned afterwards.
+   written by Session Assembly). Empty subdirectories are pruned afterwards.
 2. For each OK track, determine applicable processors: all enabled processors
    whose ID is not in `track.processor_skip`.
 3. Filter to processors with a valid (non-error) `ProcessorResult`.
@@ -1873,9 +1868,9 @@ separator.
 | `analysis/config_controller.py` | `SessionConfigController` — Phase 2 Config tab, preset switching, session overrides, dirty markers, and `ConfigChangeImpact` routing |
 | `analysis/analysis_controller.py` | `AnalysisPrepareController` — Phase 1/2 analysis workers, repair-plan coalescing, Prepare execution, and output-gain recovery dialog |
 | `analysis/persistence_controller.py` | `SessionPersistenceController` — folder opening, `.spsession` save/load/restore, workspace reset, and background peak-cache builds |
-| `analysis/worker.py` | Background workers for analysis, per-track and batch repair planning, Prepare, DAW connectivity, folder discovery and transfer. |
-| `daw/page.py`             | `DawSetupPage` — Phase 3 DAW Transfer toolbar, setup table, Routing & Folders, Signal Flow, and Strip Silence controls |
-| `daw/controller.py`       | `DawTransferController` — DAW processor selection, readiness/fetch/transfer, folder tree, drag-and-drop track assignment, Track Name inline editing, duplication with `-[N]` naming |
+| `analysis/worker.py` | Background workers for analysis, per-track and batch repair planning, Prepare, DAW connectivity, folder discovery, and session assembly. |
+| `daw/page.py`             | `SessionAssemblyPage` — Phase 3 Session Assembly toolbar, setup table, Routing & Folders, Signal Flow, and Strip Silence controls |
+| `daw/controller.py`       | `SessionAssemblyController` — DAW processor selection, readiness/fetch/assembly, folder tree, drag-and-drop track assignment, Track Name inline editing, duplication with `-[N]` naming |
 | `daw/signal_flow_*.py`    | `SignalFlowPanel`, `SignalFlowGraphView`, and `SignalFlowController` — async offline bus preview, `[Table | Graph]` view, balance banner, and manual bus overrides |
 | `daw/strip_*.py` / `daw/gap_mode_selector.py` | `StripSilenceSubBar`, `StripSilencePreviewController`, and 3-way `Play | Stop | Skip` stripped-gap playback selector |
 | `daw_tools/protools/`     | Pro Tools Utils standalone companion window (live PTSL worker, Color Picker, Track Heights presets) |
@@ -1933,7 +1928,7 @@ shell (Protocol) <-- controllers (topology, daw, detail, tracks, analysis,  |
 ```
 
 No circular imports. `settings`, `theme`, `helpers`, `widgets`, `state`, and `shell` are decoupled foundations. `prefs/` reads `ParamSpec` metadata from detectors and processors.
-`SessionPrepWindow` composes `WorkspaceState`, `ProgressCoordinator`, `Phase2Page`, and the focused `QObject` controllers (`TopologyController`, `DawTransferController`, `TrackDetailController`, `TrackTableController`, `GroupsController`, `SessionConfigController`, `AnalysisPrepareController`, `SessionPersistenceController`, `BatchQueueController`) with zero mixin inheritance and centralized Qt signal wiring.
+`SessionPrepWindow` composes `WorkspaceState`, `ProgressCoordinator`, `Phase2Page`, and the focused `QObject` controllers (`TopologyController`, `SessionAssemblyController`, `TrackDetailController`, `TrackTableController`, `GroupsController`, `SessionConfigController`, `AnalysisPrepareController`, `SessionPersistenceController`, `BatchQueueController`) with zero mixin inheritance and centralized Qt signal wiring.
 
 ### 18.4 Key Design Decisions
 
@@ -2119,8 +2114,8 @@ No circular imports. `settings`, `theme`, `helpers`, `widgets`, `state`, and `sh
     saved/restored in `.spsession` files.
   - `AnalyzeWorker` and `load_session()` both accept a `recursive`
     parameter so Phase 2 analysis also discovers files in subfolders.
-- DAW integration — the Phase 3 (DAW Transfer) tab provides a toolbar with
-  Fetch, Auto-Assign, Unassign All, Use Processed, and Create actions plus a
+- DAW integration — the Phase 3 (Session Assembly) tab provides a toolbar with
+  Fetch, Auto-Assign, Unassign All, and Create actions plus a
   combo box selecting the active DAW template target. The left side shows a
   setup table with columns: Track Name (inline-editable), `✓` (assigned),
   File, Ch, Clip Gain (or Slot 1 Trim), Fader Gain, Group, and Strip. The right
@@ -2129,7 +2124,7 @@ No circular imports. `settings`, `theme`, `helpers`, `widgets`, `state`, and `sh
   Signal Flow tab (`Table` and `Graph` DAG inspector with manual per-bus
   fader overrides). The "Duplicate for DAW" context menu action creates
   additional manifest entries sharing the same output file with `-[N]`
-  suffixed track names. Transfer runs asynchronously via `DawTransferWorker`,
+  suffixed track names. Session assembly runs asynchronously via `SessionAssemblyWorker`,
   with a progress panel that auto-hides after completion.
 - Waveform worker cancellation & multi-track preview — `WaveformLoadWorker`
   and `SpectrogramRecomputeWorker` carry a `threading.Event` cancellation flag
@@ -2153,7 +2148,7 @@ No circular imports. `settings`, `theme`, `helpers`, `widgets`, `state`, and `sh
   fails (for example, a missing template file or destination error), the GUI
   surfaces an inline recovery banner / dialog with the actionable error while
   keeping toolbar controls available for retry.
-- Config refresh before transfer/prepare — `DawTransferController._do_transfer`
+- Config refresh before assembly/prepare — `SessionAssemblyController._do_transfer`
   and `AnalysisPrepareController.prepare` refresh `session.config` from
   `self._state.flat_config()` before starting the worker, ensuring that
   processor or DAW setting changes made in the session Config tab after
@@ -2358,7 +2353,7 @@ waveform renders without waiting.
 Non-destructive Strip Silence is shared across Pro Tools and DAWproject, layered cleanly across library DSP, DAW writers, and a dedicated Phase 3 preview controller (zero Strip Silence UI in Phase 2):
 
 - Pure DSP (`sessionpreplib/strip_silence.py`): Computes a compact 1 ms channel-linked `StripPeakEnvelope` in bounded streaming chunks (`compute_peak_envelope`, `compute_peak_envelope_for_file`) and vectorized subclip intervals (`compute_strip_regions_from_envelope`), plus `resolve_track_strip_decision` and `default_group_strip_silence`.
-- Pro Tools & DAWproject export (`sessionpreplib/ptx/writer.py`, `daw_processors/protools_ptx*.py`, `daw_processors/dawproject.py`): Pro Tools offline export emits the unplaced parent whole-file clip alongside sorted non-overlapping child subclips, uniform Clip Gain, and boundary micro-fades; DAWproject export emits cross-DAW 2-level nested `<Clips><Clip>` subclips with boundary micro-fades referencing one embedded WAV per track.
+- Pro Tools & DAWproject export (`ptxlib.writer`, `daw_processors/protools_ptx*.py`, `daw_processors/dawproject.py`): Pro Tools offline export emits the unplaced parent whole-file clip alongside sorted non-overlapping child subclips, uniform Clip Gain, and boundary micro-fades; DAWproject export emits cross-DAW 2-level nested `<Clips><Clip>` subclips with boundary micro-fades referencing one embedded WAV per track.
 - Phase 3 Preview & Preferences GUI (`sessionprepgui/daw/strip_bar.py`, `strip_controller.py`, `gap_mode_selector.py`, `waveform/widget.py`, `waveform/panel.py`): `StripSilencePreviewController` manages a bounded LRU envelope cache (`OrderedDict`, max 64, keyed by `(filepath, st_mtime_ns)`), generation-guarded background workers (`_StripEnvelopeWorker`, `_Phase3AudioWorker`, `WaveformLoadWorker`), live `WaveformWidget` overlays (`set_strip_silence_overlay`), 3-way stripped-gap playback (`Play | Stop | Skip` via `next_kept_playback_sample`), and dotted `session_overrides` defaults without mutating global Preferences.
 
 ### 18.8 Pro Tools Utils (PTSL Companion Window) & Report Actions
@@ -2439,6 +2434,7 @@ change:
    true external boundaries (Pro Tools Utils PTSL IPC, audio devices, Qt modals,
    filesystem fault injection) rather than lightweight internal models.
 5. Layering & acyclicity: `sessionpreplib` has zero GUI/CLI imports and an
-   acyclic internal import graph; `sessionpreplib.ptx` enforces strict internal
-   layering; `SessionPrepWindow` composes controllers without mixins; and
+   acyclic internal import graph; `sessionpreplib.ptx` stays a thin facade and
+   Signal Flow adapter over `ptxlib` (whose own internal layering is enforced
+   in `ptxlib`); `SessionPrepWindow` composes controllers without mixins; and
    `QThread` subclasses never shadow `QThread.finished`.

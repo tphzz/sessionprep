@@ -33,7 +33,7 @@ from sessionpreplib.gain_staging import apply_group_gains
 from sessionpreplib.models import SessionContext, TrackContext
 from sessionpreplib.pipeline import Pipeline
 from sessionpreplib.processors.peak_capped_rms import PeakCappedRmsProcessor
-from sessionpreplib.ptx.models import PtxSignalPathRef, PtxTrack, SlotATrimInfo
+from ptxlib import PtxSessionInfo, PtxSignalPathRef, PtxTrack, SlotATrimInfo
 from sessionpreplib.ptx.signal_flow import LeafAudioInput, build_annotated_signal_flow
 from sessionpreplib.repair_verification import RepairVerification
 from sessionpreplib.reports import save_json
@@ -783,7 +783,7 @@ def test_m13_musical_bus_staging_peak_capped_rms():
         _mk(5, "Master", "Master", out_bus="Out 1-2"),
     ]
     ptx = SimpleNamespace(
-        info=SimpleNamespace(sample_rate=sr), tracks=tracks, groups=[],
+        info=PtxSessionInfo(sample_rate=sr), tracks=tracks, groups=[],
         track_by_name=lambda n: next((x for x in tracks if x.name.lower() == n.lower()), None),
         group_by_name=lambda _n: None,
     )
@@ -1008,7 +1008,7 @@ def test_dsp_regression_html_overshoot_group_and_signal_flow_quarantine():
         _mk(4, "Master", "Master", out_bus="Out 1-2"),
     ]
     ptx = SimpleNamespace(
-        info=SimpleNamespace(sample_rate=sr), tracks=tracks, groups=[],
+        info=PtxSessionInfo(sample_rate=sr), tracks=tracks, groups=[],
         track_by_name=lambda n: next((x for x in tracks if x.name.lower() == n.lower()), None),
         group_by_name=lambda _n: None,
     )

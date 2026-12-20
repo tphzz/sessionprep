@@ -9,6 +9,7 @@ import numpy as np
 
 from .audio import dbfs_offset
 from .detectors.stereo_compat import format_mono_loss
+from .detectors.stereo_spectral import format_optional_freq_range
 from .models import DetectorResult, SessionContext, Severity, TrackContext
 from .repair_verification import remaining_results
 from .utils import GROUP_OVERLAP_PREFIX
@@ -151,7 +152,7 @@ def _collect_format_consistency(
 
     bucket = acc.routed_bucket("format_consistency", actual_sev)
     if bucket is not None:
-        acc.add_group(bucket, title, "request corrected exports", items)
+        acc.add_group(bucket, title, "request corrected exports", items, detector_id="format_consistency")
     if total_ok and common_fmt and not items:
         acc.add_group(acc.clean, f"No inconsistent session formats ({common_fmt})", None, [], standalone=True)
     return mismatch_names
@@ -186,7 +187,7 @@ def _collect_length_consistency(
 
     bucket = acc.routed_bucket("length_consistency", actual_sev)
     if bucket is not None:
-        acc.add_group(bucket, title, "request aligned exports", items)
+        acc.add_group(bucket, title, "request aligned exports", items, detector_id="length_consistency")
     if total_ok and most_common_len is not None and not items:
         fmt = f"{int(most_common_len)} samples" + (f" / {most_common_len_fmt}" if most_common_len_fmt else "")
         acc.add_group(acc.clean, f"No inconsistent file lengths ({fmt})", None, [], standalone=True)
@@ -197,6 +198,9 @@ def _stereo_compat_detail(sc_r: DetectorResult, config: dict[str, Any], *, remai
     if not (sc_r.data.get("corr_warn") or sc_r.data.get("mono_warn") or sc_r.data.get("windowed_regions")):
         return None
     parts: list[str] = []
+    freq_text = format_optional_freq_range(sc_r.data.get("spectral_freq_range_hz"))
+    if freq_text is not None:
+        parts.append(freq_text)
     lr_corr = sc_r.data.get("lr_corr")
     if sc_r.data.get("corr_warn"):
         if lr_corr is None:
@@ -237,7 +241,12 @@ def _collect_track_basic_findings(
     if not acc.is_skipped("clipping"):
         clip_r = t.detector_results.get("clipping")
         if clip_r and clip_r.data.get("is_clipped"):
-            acc.add_item(lists["clipping"], t.filename, f"clipping detected ({int(clip_r.data.get('runs', 0))} clipped ranges)")
+            runs = int(clip_r.data.get("runs", 0))
+            noun = "clipped range" if runs == 1 else "clipped ranges"
+            acc.add_item(lists["clipping"], t.filename, f"clipping detected ({runs} {noun})")
+            issue_names.add(t.filename)
+        elif clip_r and clip_r.data.get("float_over_0dbfs"):
+            acc.add_item(lists["float_over"], t.filename, clip_r.summary)
             issue_names.add(t.filename)
     if not acc.is_skipped("dc_offset"):
         dc_r = t.detector_results.get("dc_offset")
@@ -311,6 +320,7 @@ def _route_detector_groups(
     sub_hz = float(session.config.get("subsonic_hz", 30.0))
     det_groups: list[tuple[str, str, str | None, list[str]]] = [
         ("clipping", "Digital clipping", "request reprint / check limiting", lists["clipping"]),
+        ("clipping", "Float peaks above 0 dBFS", None, lists["float_over"]),
         ("dc_offset", "DC offset", "consider DC removal", lists["dc_offset"]),
         ("stereo_compat", "Stereo compatibility", None, lists["stereo_compat"]),
         ("dual_mono", "Dual-mono (identical L/R)", None, lists["dual_mono"]),
@@ -338,13 +348,17 @@ def _route_detector_groups(
         if not items:
             continue
         severity_items: dict[Severity, list[str]] = {}
+        severity_hints: dict[Severity, str | None] = {}
         for ref in acc.refs_for(items):
             res = tracks_by_name[ref["filename"]].detector_results[det_id]
             sev = acc.det_map[det_id].effective_severity(res) if det_id in acc.det_map else res.severity
             if sev is not None and sev != Severity.CLEAN:
                 acc.add_item(severity_items.setdefault(sev, []), ref["filename"], ref["detail"])
+                if sev not in severity_hints:
+                    severity_hints[sev] = res.hint
         for sev, listed in severity_items.items():
-            acc.add_group(acc.buckets[sev.value], title, hint, listed, detector_id=det_id)
+            eff_hint = hint if hint is not None else severity_hints.get(sev)
+            acc.add_group(acc.buckets[sev.value], title, eff_hint, listed, detector_id=det_id)
 
 
 def _add_clean_groups(total_ok: int, lists: dict[str, list[str]], acc: _SummaryAccumulator) -> None:
@@ -433,7 +447,7 @@ def build_diagnostic_summary(
 
     lists: dict[str, list[str]] = {
         k: [] for k in (
-            "clipping", "dc_offset", "stereo_compat", "dual_mono",
+            "clipping", "float_over", "dc_offset", "stereo_compat", "dual_mono",
             "silence", "one_sided_silence", "subsonic", "ultrasonic", "tail_exceedance",
         )
     }
@@ -443,7 +457,9 @@ def build_diagnostic_summary(
 
     _route_detector_groups(ok_tracks, session, acc, lists, detectors, issue_names, remaining=remaining)
     grouping_items = [str(w) for w in session.warnings if str(w).startswith(GROUP_OVERLAP_PREFIX)]
-    acc.add_group(acc.attention, "Grouping overlaps", "review group patterns", grouping_items)
+    acc.add_group(
+        acc.attention, "Grouping overlaps", "review group patterns", grouping_items, detector_id="grouping_overlaps"
+    )
     _add_clean_groups(total_ok, lists, acc)
 
     clean_count = sum(1 for t in ok_tracks if t.filename not in issue_names)

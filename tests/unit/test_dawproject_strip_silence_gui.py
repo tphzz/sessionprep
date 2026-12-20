@@ -24,7 +24,7 @@ from sessionpreplib.strip_silence import (
     STRIP_SCOPE_OFF,
     StripSilenceParams,
 )
-from sessionprepgui.daw.controller import DawTransferController
+from sessionprepgui.daw.controller import SessionAssemblyController
 from sessionprepgui.prefs.config_pages import GroupsTableWidget
 from sessionprepgui.prefs.dialog import PreferencesDialog
 from sessionprepgui.prefs.section_card import SettingsSectionCard
@@ -177,7 +177,7 @@ def _build_dawproject_controller(
     dp_cfg = state.config["config_presets"]["Default"]["daw_processors"]["dawproject"]
     dp_cfg["dawproject_enabled"] = True
     dp_cfg["dawproject_templates"] = [{"name": "Test Mix", "template_path": str(template_path), "fader_ceiling_db": 6.0}]
-    dp_cfg["dawproject_gain_mode"] = gain_mode
+    dp_cfg["dawproject_track_gain_method"] = "clip_gain" if "clip_gain" in gain_mode else "trim"
     dp_cfg["dawproject_trim_plugin"] = trim_plugin
     dp_cfg["dawproject_apply_trim_gain"] = apply_trim_gain
     dp_cfg["dawproject_strip_scope"] = STRIP_SCOPE_GROUP_OPT_IN
@@ -211,7 +211,7 @@ def _build_dawproject_controller(
         config=state.flat_config(),
     )
     shell = _DummyShell()
-    ctrl = DawTransferController(
+    ctrl = SessionAssemblyController(
         state, shell, on_capture_session_state=lambda: {}, on_enqueue_batch_item=lambda _i: False, on_is_prepare_running=lambda: False,
     )
     state.session.daw_state["dawproject_0"] = {
@@ -276,7 +276,8 @@ def test_dawproject_phase3_strip_silence_column_auto_expand_and_save_session_def
         assert not ctrl.page.setup_table.isColumnHidden(7)
         assert ctrl.page.wf_panel.is_expanded()
         _spin_until(qapp, lambda: "Auto (On) · 2" in (ctrl.page.setup_table.item(0, 7).text() if ctrl.page.setup_table.item(0, 7) else ""))
-        assert "Strip Silence: 1/2 tracks (2 subclips)" in ctrl.page.ptx_summary_label.text()
+        assert "Strip 1/2" in ctrl.page.ptx_summary_label.text()
+        assert "1/2 tracks (2 subclips)" in ctrl.page.ptx_summary_label.toolTip()
 
         ctrl.page.strip_bar.threshold_ctrl.set_value(-48.0)
         ctrl.strip_ctrl._on_save_session_default()
@@ -298,8 +299,9 @@ def test_dawproject_phase3_strip_silence_post_gain_respects_apply_trim_flag(qapp
         state.session_overrides["daw_processors.dawproject.dawproject_apply_trim_gain"] = True
         assert ctrl.strip_ctrl._entry_clip_gain_db(entry, params) == pytest.approx(5.0)
 
-        # Disabling Slot 1 insert must fail closed to 0.0 dB in post-gain preview
-        state.session_overrides["daw_processors.dawproject.dawproject_insert_track_trim"] = False
+        # Turning Session Gain Staging Off fails closed to 0.0 dB in post-gain preview
+        state.gain_staging_mode = "off"
+        state.session.set_gain_staging_mode("off")
         assert ctrl.strip_ctrl._entry_clip_gain_db(entry, params) == pytest.approx(0.0)
     finally:
         ctrl.dispose()
@@ -343,7 +345,8 @@ def test_dawproject_phase3_template_readiness_ready_audit_warnings_and_not_ready
     try:
         assert ctrl_w.page.daw_check_label.text() == "\u25b2 Template audit (1)"
         assert ctrl_w.page.no_donor_banner.isVisibleTo(ctrl_w.page)
-        assert "44100 Hz" in ctrl_w.page.no_donor_label.text()
+        assert "44.1" in ctrl_w.page.no_donor_label.text()
+        assert "44100 Hz" in ctrl_w.page.no_donor_banner.details_label.text()
         assert "Protility" not in ctrl_w.page.no_donor_label.text()
     finally:
         ctrl_w.dispose()
@@ -356,7 +359,8 @@ def test_dawproject_phase3_template_readiness_ready_audit_warnings_and_not_ready
         assert ctrl_cg.page.daw_check_label.text() == "\u25b2 Template audit (2)"
         assert not ctrl_cg.page.offline_not_ready_banner.isVisibleTo(ctrl_cg.page)
         assert ctrl_cg.page.no_donor_banner.isVisibleTo(ctrl_cg.page)
-        assert "44100 Hz" in ctrl_cg.page.no_donor_label.text() and "Cubase" in ctrl_cg.page.no_donor_label.text()
+        assert "44.1" in ctrl_cg.page.no_donor_label.text() and "Cubase" in ctrl_cg.page.no_donor_label.text()
+        assert "44100 Hz" in ctrl_cg.page.no_donor_banner.details_label.text()
         assert ctrl_cg.page.transfer_action.isEnabled()
     finally:
         ctrl_cg.dispose()
@@ -401,7 +405,10 @@ def test_dawproject_readiness_refreshes_on_reopen_reset_manifest_and_remove_dupl
         ctrl.dispose()
 
 
-def test_switching_from_unready_dawproject_to_ready_protools_reenables_create(qapp, tmp_path):
+def test_switching_from_unready_dawproject_to_ready_protools_reenables_create(qapp, tmp_path, monkeypatch):
+    from sessionpreplib.daw_processors import protools as _pt_mod
+
+    monkeypatch.setattr(_pt_mod, "PROTOOLS_PTSL_UI_ENABLED", True)
     state, _shell, ctrl = _build_dawproject_controller(tmp_path, tmp_path / "missing.dawproject")
     try:
         assert ctrl._dawproject_ready is False

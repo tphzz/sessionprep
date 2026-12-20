@@ -9,7 +9,9 @@ from PySide6.QtCore import QObject, Signal, Slot
 from sessionpreplib.models import SessionContext
 from sessionpreplib.daw_processor import DawProcessor
 from sessionpreplib.daw_processors import create_runtime_daw_processors
-from sessionprepgui.analysis.worker import DawCheckWorker, DawTransferWorker
+
+from ..daw.capabilities import coerce_gui_daw_config
+from sessionprepgui.analysis.worker import DawCheckWorker, SessionAssemblyWorker
 from sessionprepgui.session.io import restore_layout_sources
 
 from .panel import BatchItem
@@ -17,7 +19,7 @@ from .panel import BatchItem
 log = logging.getLogger(__name__)
 
 class BatchManager(QObject):
-    """Orchestrates DAW check and sequential transfer workers for batch processing."""
+    """Orchestrates DAW check and sequential session assembly workers for batch processing."""
 
     # Emitted when all jobs are complete (or single job finishes)
     finished = Signal()
@@ -37,7 +39,7 @@ class BatchManager(QObject):
         self._current_index: int = 0
         self._running: bool = False
 
-        self._worker: DawCheckWorker | DawTransferWorker | None = None
+        self._worker: DawCheckWorker | SessionAssemblyWorker | None = None
         self._worker_result: tuple[bool, str] | None = None
         self._current_dp: DawProcessor | None = None
         self._current_session: SessionContext | None = None
@@ -112,7 +114,7 @@ class BatchManager(QObject):
 
         self._finish_batch()
 
-    def _start_worker(self, worker: DawCheckWorker | DawTransferWorker, on_finished: Callable[[], None]):
+    def _start_worker(self, worker: DawCheckWorker | SessionAssemblyWorker, on_finished: Callable[[], None]):
         self._worker = worker
         worker.result.connect(self._record_worker_result)
         worker.finished.connect(on_finished)
@@ -139,11 +141,11 @@ class BatchManager(QObject):
             return
 
         item = self._queue[self._current_index]
-        item.result_text = "Transferring..."
+        item.result_text = "Assembling..."
         self.item_finished.emit(item.id, item.status, item.result_text)
-        self.batch_progress_message.emit(f"[{item.project_name}] Transferring...")
+        self.batch_progress_message.emit(f"[{item.project_name}] Assembling...")
 
-        worker = DawTransferWorker(
+        worker = SessionAssemblyWorker(
             self._current_dp, self._current_session, item.output_path, parent=self)
         worker.progress.connect(self._on_transfer_progress)
         worker.progress_value.connect(self._on_transfer_progress_value)
@@ -284,7 +286,7 @@ class BatchManager(QObject):
         return session
 
     def _get_daw_processor(self, dp_id: str, flat_config: dict[str, Any]) -> DawProcessor | None:
-        processors = create_runtime_daw_processors(flat_config)
+        processors = create_runtime_daw_processors(coerce_gui_daw_config(flat_config))
         for dp in processors:
             if dp.id == dp_id:
                 return dp

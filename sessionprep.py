@@ -501,6 +501,23 @@ def _print_header_and_groups(args, is_overwriting: bool, session=None) -> None:
     console.print("")
 
 
+def _resolve_cli_gain_staging_mode(args, config: dict) -> str:
+    """Resolve CLI session gain staging mode (explicit CLI flags override config default)."""
+    from sessionpreplib.models import (
+        GAIN_STAGING_OFF,
+        GAIN_STAGING_PRESERVE_MIX,
+        GAIN_STAGING_UNITY,
+        VALID_GAIN_STAGING_MODES,
+    )
+
+    if bool(getattr(args, "gain_staging_off", False)):
+        return GAIN_STAGING_OFF
+    if bool(getattr(args, "unity_faders", False)):
+        return GAIN_STAGING_UNITY
+    default_gs = config.get("default_gain_staging_mode", GAIN_STAGING_PRESERVE_MIX)
+    return default_gs if default_gs in VALID_GAIN_STAGING_MODES else GAIN_STAGING_PRESERVE_MIX
+
+
 def _load_and_analyze_cli_session(
     args, source_dir: str, output_dir: str, backup_dir: str | None, config: dict, pipeline: Pipeline, event_bus: EventBus,
 ):
@@ -522,19 +539,8 @@ def _load_and_analyze_cli_session(
         on_done = lambda **data: progress.advance(task_id)  # noqa: E731
         event_bus.subscribe("track.analyze_complete", on_done)
         try:
-            from sessionpreplib.models import (
-                GAIN_STAGING_OFF,
-                GAIN_STAGING_PRESERVE_MIX,
-                GAIN_STAGING_UNITY,
-            )
-
             session = load_session(source_dir, config, event_bus=event_bus)
-            if bool(getattr(args, "gain_staging_off", False)):
-                session.set_gain_staging_mode(GAIN_STAGING_OFF)
-            elif bool(getattr(args, "unity_faders", False)):
-                session.set_gain_staging_mode(GAIN_STAGING_UNITY)
-            else:
-                session.set_gain_staging_mode(GAIN_STAGING_PRESERVE_MIX)
+            session.set_gain_staging_mode(_resolve_cli_gain_staging_mode(args, config))
             if not session.tracks:
                 raise ValueError(f"No audio files found in {source_dir}")
             if args.execute:

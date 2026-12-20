@@ -54,12 +54,12 @@ class WorkspaceState(QObject):
         self._topo_source_tracks: list[TrackContext] = []
         self._topo_topology: Any = None
         self._recursive_scan: bool = False
-        self._preserve_incoming_balance: bool = True
-        self._gain_staging_mode: str = GAIN_STAGING_PRESERVE_MIX
         self._current_track: TrackContext | None = None
         self._selected_detector_overlays: set[str] = set()
         self._config: dict[str, Any] = config if config is not None else {}
         self._active_config_preset_name: str = self.default_config_preset_name()
+        self._gain_staging_mode: str = self.default_gain_staging_mode()
+        self._preserve_incoming_balance: bool = self._gain_staging_mode == GAIN_STAGING_PRESERVE_MIX
         self._active_session_preset: str = "Default"
         self._session_overrides: dict[str, Any] = {}
         self._session_groups: list[dict[str, Any]] = []
@@ -269,6 +269,13 @@ class WorkspaceState(QObject):
             self._config.get("app", {}).get("active_config_preset", "Default")
         )
 
+    def default_gain_staging_mode(self) -> str:
+        """Return the active config preset's default session gain staging policy."""
+        raw = self.active_preset().get("analysis", {}).get(
+            "default_gain_staging_mode", GAIN_STAGING_PRESERVE_MIX,
+        )
+        return raw if raw in VALID_GAIN_STAGING_MODES else GAIN_STAGING_PRESERVE_MIX
+
     def active_preset(self) -> dict[str, Any]:
         """Return the active config preset's structured dict."""
         return resolve_config_preset(self._config, self._active_config_preset_name)
@@ -298,7 +305,7 @@ class WorkspaceState(QObject):
         self.topo_source_tracks = []
         self.topo_topology = None
         if not keep_session_config:
-            self.gain_staging_mode = GAIN_STAGING_PRESERVE_MIX
             self._session_overrides.clear()
             self.active_config_preset_name = self.default_config_preset_name()
+            self.gain_staging_mode = self.default_gain_staging_mode()
         self.session_groups = []

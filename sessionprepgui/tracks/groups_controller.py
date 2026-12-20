@@ -8,7 +8,7 @@ import os
 import re
 from typing import TYPE_CHECKING, Any
 
-from PySide6.QtCore import QObject, QSize, Qt, Signal, Slot
+from PySide6.QtCore import QObject, QSignalBlocker, QSize, Qt, Signal, Slot
 from PySide6.QtGui import QBrush, QColor, QIcon
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -23,13 +23,14 @@ from PySide6.QtWidgets import (
 from sessionpreplib.gain_staging import apply_group_gains, sync_output_track_gain_state
 from sessionpreplib.strip_silence import default_group_strip_silence
 
+from ..prefs.groups_table_layout import apply_groups_table_layout
 from ..settings import build_defaults
 from ..shell import MainWindowShell
 from ..state import WorkspaceState
 from ..theme import COLORS, PT_DEFAULT_COLORS
 from ..widgets import BatchComboBox, ColorPickerButton, TableCellComboBox
 from . import group_utils
-from .groups_tab import GroupsTabWidget
+from .groups_tab import SESSION_GROUPS_COL_SPEC, GroupsTabWidget
 from .table_widgets import TrackCol, _SortableItem, _TAB_GROUPS
 
 if TYPE_CHECKING:
@@ -203,7 +204,7 @@ class GroupsController(QObject):
         colors = self._state.config.get("colors", PT_DEFAULT_COLORS)
         color_picker = ColorPickerButton(colors, table)
         color_picker.setCurrentColor(color)
-        color_picker.colorChanged.connect(lambda *_: self.sync_session_groups())
+        color_picker.colorChanged.connect(self._on_tab_color_changed)
         table.setCellWidget(row, 1, color_picker)
 
         chk = QCheckBox()
@@ -232,6 +233,13 @@ class GroupsController(QObject):
         table.setItem(row, 5, QTableWidgetItem(match_pattern))
         self._validate_pattern(row)
 
+    def _apply_groups_tab_layout(self) -> None:
+        apply_groups_table_layout(self.page.table, SESSION_GROUPS_COL_SPEC)
+
+    def _on_tab_color_changed(self, _name: str = "") -> None:
+        self._apply_groups_tab_layout()
+        self.sync_session_groups()
+
     def populate_groups_tab(self) -> None:
         self._state.session_groups = self.normalize_session_groups(self._state.session_groups)
         table = self.page.table
@@ -250,6 +258,7 @@ class GroupsController(QObject):
                 strip_silence=g.get("strip_silence"),
             )
         table.blockSignals(False)
+        self._apply_groups_tab_layout()
         self.refresh_dirty_indicators()
 
     def read_session_groups(self) -> list[dict[str, Any]]:
@@ -277,6 +286,7 @@ class GroupsController(QObject):
 
     def _on_cell_changed(self, row: int, col: int) -> None:
         if col == 3:
+            self._apply_groups_tab_layout()
             self.sync_session_groups()
             return
         if col == 5:
@@ -311,6 +321,7 @@ class GroupsController(QObject):
                     for member in members:
                         if member.group == old_name:
                             member.group = new_name or None
+        self._apply_groups_tab_layout()
         self.sync_session_groups()
 
     def _validate_pattern_for_combo(self, combo: QWidget) -> None:
@@ -328,17 +339,18 @@ class GroupsController(QObject):
             return
         method = match_combo.currentText() if match_combo else "contains"
         pattern = pattern_item.text().strip()
-        if method == "regex" and pattern:
-            try:
-                re.compile(pattern)
-                pattern_item.setForeground(QColor("#4ec94e"))
-                pattern_item.setToolTip("")
-            except re.error as exc:
-                pattern_item.setForeground(QColor("#e05050"))
-                pattern_item.setToolTip(f"Invalid regex: {exc}")
-        else:
-            pattern_item.setForeground(QColor("#cccccc"))
-            pattern_item.setToolTip("")
+        with QSignalBlocker(table):
+            if method == "regex" and pattern:
+                try:
+                    re.compile(pattern)
+                    pattern_item.setForeground(QColor("#4ec94e"))
+                    pattern_item.setToolTip(pattern)
+                except re.error as exc:
+                    pattern_item.setForeground(QColor("#e05050"))
+                    pattern_item.setToolTip(f"Invalid regex: {exc}")
+            else:
+                pattern_item.setForeground(QColor("#cccccc"))
+                pattern_item.setToolTip(pattern)
 
     def sync_session_groups(self) -> None:
         self._state.session_groups = self.read_session_groups()
@@ -350,14 +362,16 @@ class GroupsController(QObject):
     def add_group_row(self) -> None:
         table = self.page.table
         row = table.rowCount()
-        table.insertRow(row)
         color_names = self.color_names_from_config()
         default_color = color_names[0] if color_names else ""
         new_name = self._unique_group_name()
-        self._set_tab_row(
-            row, new_name, default_color, False,
-            strip_silence=default_group_strip_silence(new_name, is_new_group=True),
-        )
+        with QSignalBlocker(table):
+            table.insertRow(row)
+            self._set_tab_row(
+                row, new_name, default_color, False,
+                strip_silence=default_group_strip_silence(new_name, is_new_group=True),
+            )
+        self._apply_groups_tab_layout()
         table.scrollToBottom()
         item = table.item(row, 0)
         if item is not None:
@@ -369,6 +383,7 @@ class GroupsController(QObject):
         row = self.page.table.currentRow()
         if row >= 0:
             self.page.table.removeRow(row)
+            self._apply_groups_tab_layout()
             self.sync_session_groups()
 
     def _on_row_moved(self, _logical: int, _old_visual: int, _new_visual: int) -> None:
@@ -397,6 +412,7 @@ class GroupsController(QObject):
             )
         table.blockSignals(False)
         vh.blockSignals(False)
+        self._apply_groups_tab_layout()
         self._state.session_groups = ordered
         self.refresh_group_combos()
         self.refresh_dirty_indicators()
