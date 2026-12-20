@@ -6,9 +6,16 @@ Every mixing engineer prepares sessions differently. SessionPrep offers one stru
 
 Static preflight and gain staging only — no compression, limiting, saturation, or AI mixing.
 
-- **Download:** Standalone installers & bundles on [GitHub Releases](https://github.com/tphzz/sessionprep/releases) for Windows, macOS, and Linux (no Python required)
-- **Input audio:** `.wav`, `.aif`, `.aiff` (mono, stereo, and multichannel; optional recursive subfolder scan)
-- **Output:** **Pro Tools (`.ptx`)** created directly offline from `.ptxt` templates without Pro Tools open · **Cubase / Nuendo (`.cpr`)** from Cubase / Nuendo 12+ `.cpr` mix templates or built-in zero-donor Blank Project mode with native Event Volume Clip Gain and built-in Channel Strip Pre-Gain · **Fender Studio Pro (`.song`)** from Studio Pro 8 `.song` mix templates or built-in zero-donor Blank Project mode with native Clip Gain, built-in Channel Input Trim (`InputFX`), and stock PreSonus `Mixtool` · **Logic Pro (`.logicx`)** from Logic Pro 12.3.1+ / 13+ mix templates or built-in Blank Project mode with native Region Gain and built-in Apple `Utility → Gain` · **REAPER (`.rpp`)** from `.rpp` mix templates or built-in Blank Project mode with zero third-party plugins · **DAWproject (`.dawproject`)** for Bitwig Studio and other compatible hosts · optional prepared WAVs and fader reports for any DAW
+- **Download:** Standalone installers & bundles on [GitHub Releases](https://github.com/tphzz/sessionprep/releases) for Windows, macOS, and Linux *(no Python required)*
+- **Input audio:** `.wav`, `.aif`, `.aiff` — mono, stereo, and multichannel *(optional recursive subfolder scan)*
+- **Output:**
+  - **Pro Tools (`.ptx`):** Created directly offline from `.ptxt` templates without Pro Tools open
+  - **Cubase / Nuendo (`.cpr`):** Cubase / Nuendo 12+ `.cpr` mix templates or built-in zero-donor Blank Project mode — native Event Volume Clip Gain and built-in Channel Strip Pre-Gain
+  - **Fender Studio Pro (`.song`):** Studio Pro 8 `.song` mix templates or built-in zero-donor Blank Project mode — native Clip Gain, built-in Channel Input Trim (`InputFX`), and stock PreSonus `Mixtool`
+  - **Logic Pro (`.logicx`):** Logic Pro 12.3.1+ / 13+ mix templates or built-in Blank Project mode — native Region Gain and built-in Apple `Utility → Gain`
+  - **REAPER (`.rpp`):** `.rpp` mix templates or built-in Blank Project mode — zero third-party plugins
+  - **DAWproject (`.dawproject`):** Bitwig Studio and other compatible hosts
+  - **Any DAW:** Optional prepared WAVs and fader reports
 
 ---
 
