@@ -221,5 +221,32 @@ def test_lazy_maps_keys_view_and_stacked_current_widget_contract(qapp: QApplicat
         assert "cubase" in materialized
         assert "protools" in materialized
         assert len(materialized) == len(dlg._cfg_daw_custom_widgets)
+        assert set(dlg._cfg_widgets.built_keys()) >= {"analysis", "daw_processors.cubase", "daw_processors.protools"}
+        assert len(dlg._cfg_widgets.built_items()) == len(dlg._cfg_widgets.built_values())
+        assert len(dlg._cfg_daw_custom_widgets.built_items()) == len(materialized)
+        assert len(dlg._cfg_daw_custom_widgets.built_values()) == len(materialized)
     finally:
         _dispose(dlg, qapp)
+
+
+def test_no_zero_arg_super_inside_comprehensions_or_generators() -> None:
+    """Nuitka 4.0 on Python 3.13 fails optimizing zero-arg super() inside comprehension scopes."""
+    import ast
+
+    root = Path(__file__).resolve().parents[2]
+    offenders: list[str] = []
+    for pkg in ("sessionpreplib", "sessionprepgui"):
+        for py_file in (root / pkg).rglob("*.py"):
+            tree = ast.parse(py_file.read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if not isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                    continue
+                for child in ast.walk(node):
+                    if (
+                        isinstance(child, ast.Call)
+                        and isinstance(child.func, ast.Name)
+                        and child.func.id == "super"
+                        and not child.args
+                    ):
+                        offenders.append(f"{py_file.relative_to(root)}:{child.lineno}")
+    assert offenders == []

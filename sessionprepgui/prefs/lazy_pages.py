@@ -111,13 +111,13 @@ class LazySectionMap(dict[str, list[tuple[str, QWidget]]]):
         return super().__contains__(key)
 
     def built_keys(self) -> tuple[str, ...]:
-        return tuple(k for k in self._known_keys if super().__contains__(k))
+        return tuple(k for k in self._known_keys if dict.__contains__(self, k))
 
     def built_items(self) -> list[tuple[str, list[tuple[str, QWidget]]]]:
-        return [(k, super().__getitem__(k)) for k in self._known_keys if super().__contains__(k)]
+        return [(k, dict.__getitem__(self, k)) for k in self._known_keys if dict.__contains__(self, k)]
 
     def built_values(self) -> list[list[tuple[str, QWidget]]]:
-        return [super().__getitem__(k) for k in self._known_keys if super().__contains__(k)]
+        return [dict.__getitem__(self, k) for k in self._known_keys if dict.__contains__(self, k)]
 
     def __contains__(self, key: object) -> bool:
         return (key in self._known_set) or super().__contains__(key)
@@ -179,10 +179,10 @@ class LazyCustomWidgetMap(dict[str, TemplateEditorWidget]):
         super().__setitem__(processor_id, widget)
 
     def built_items(self) -> list[tuple[str, TemplateEditorWidget]]:
-        return [(pid, super().__getitem__(pid)) for pid in self._known_ids if super().__contains__(pid)]
+        return [(pid, dict.__getitem__(self, pid)) for pid in self._known_ids if dict.__contains__(self, pid)]
 
     def built_values(self) -> list[TemplateEditorWidget]:
-        return [super().__getitem__(pid) for pid in self._known_ids if super().__contains__(pid)]
+        return [dict.__getitem__(self, pid) for pid in self._known_ids if dict.__contains__(self, pid)]
 
     def __contains__(self, key: object) -> bool:
         return (key in self._known_set) or super().__contains__(key)
