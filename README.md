@@ -24,38 +24,39 @@ Static preflight and gain staging only — no compression, limiting, saturation,
 
 ## Screenshots
 
+
 <table>
   <tr>
     <td width="33%" align="center">
-      <a href="https://github.com/user-attachments/assets/521ca4a6-fefe-4844-9a56-75d68c4bc31f">
-        <img width="1920" height="1080" alt="Phase 1 — Track Layout" src="https://github.com/user-attachments/assets/521ca4a6-fefe-4844-9a56-75d68c4bc31f" />
+      <a href="https://github.com/user-attachments/assets/05d18fe5-822e-4047-9294-6cb5573f7c13">
+        <img width="1920" height="1080" alt="Phase 1 — Track Layout" src="https://github.com/user-attachments/assets/05d18fe5-822e-4047-9294-6cb5573f7c13" />
       </a><br><sub>Phase 1 — Track Layout</sub>
     </td>
     <td width="33%" align="center">
-      <a href="https://github.com/user-attachments/assets/f53f5f32-b887-44a1-8f57-6132a92c11cc">
-        <img width="1920" height="1080" alt="Phase 2 — Analysis and Preparation" src="https://github.com/user-attachments/assets/f53f5f32-b887-44a1-8f57-6132a92c11cc" />
+      <a href="https://github.com/user-attachments/assets/b72ed29a-afa7-40e7-9873-8e2430c19223">
+        <img width="1920" height="1080" alt="Phase 2 — Analysis and Preparation" src="https://github.com/user-attachments/assets/b72ed29a-afa7-40e7-9873-8e2430c19223" />
       </a><br><sub>Phase 2 — Analysis &amp; Preparation</sub>
     </td>
     <td width="33%" align="center">
-      <a href="https://github.com/user-attachments/assets/46ed8d01-ae20-48a7-b946-7924ab9f48f1">
-        <img width="1920" height="1080" alt="Phase 2 — Spectrogram and Track Repairs" src="https://github.com/user-attachments/assets/46ed8d01-ae20-48a7-b946-7924ab9f48f1" />
+      <a href="https://github.com/user-attachments/assets/40f4afe0-816f-49e6-9a50-919ae58cc91b">
+        <img width="1920" height="1080" alt="Phase 2 — Spectrogram and Track Repairs" src="https://github.com/user-attachments/assets/40f4afe0-816f-49e6-9a50-919ae58cc91b" />
       </a><br><sub>Phase 2 — Spectrogram &amp; Repairs</sub>
     </td>
   </tr>
   <tr>
     <td width="33%" align="center">
-      <a href="https://github.com/user-attachments/assets/2945adfe-97b4-4a3d-86c1-f4cce8787121">
-        <img width="1920" height="1080" alt="Phase 3 — DAW Template Assignment" src="https://github.com/user-attachments/assets/2945adfe-97b4-4a3d-86c1-f4cce8787121" />
+      <a href="https://github.com/user-attachments/assets/1a395952-9d40-46c9-b3e7-37fff6a3f938">
+        <img width="1920" height="1080" alt="Phase 3 — DAW Template Assignment" src="https://github.com/user-attachments/assets/1a395952-9d40-46c9-b3e7-37fff6a3f938" />
       </a><br><sub>Phase 3 — DAW Template Assignment</sub>
     </td>
     <td width="33%" align="center">
-      <a href="https://github.com/user-attachments/assets/897120a1-05e4-4d89-977f-b44e2e4a88ac">
-        <img width="1920" height="1080" alt="Phase 3 — Signal Flow Table" src="https://github.com/user-attachments/assets/897120a1-05e4-4d89-977f-b44e2e4a88ac" />
+      <a href="https://github.com/user-attachments/assets/c374a92d-f0ae-4c1d-8e1f-2474a2ca3bc1">
+        <img width="1920" height="1080" alt="Phase 3 — Signal Flow Table" src="https://github.com/user-attachments/assets/c374a92d-f0ae-4c1d-8e1f-2474a2ca3bc1" />
       </a><br><sub>Phase 3 — Signal Flow Table</sub>
     </td>
     <td width="33%" align="center">
-      <a href="https://github.com/user-attachments/assets/5340b698-e9a4-49c7-84be-849ca87da908">
-        <img width="1920" height="1080" alt="Phase 3 — Signal Flow Graph" src="https://github.com/user-attachments/assets/5340b698-e9a4-49c7-84be-849ca87da908" />
+      <a href="https://github.com/user-attachments/assets/6364e47e-0192-4590-931d-15f1c1f8b8c2">
+        <img width="1920" height="1080" alt="Phase 3 — Signal Flow Graph" src="https://github.com/user-attachments/assets/6364e47e-0192-4590-931d-15f1c1f8b8c2" />
       </a><br><sub>Phase 3 — Signal Flow Graph</sub>
     </td>
   </tr>
@@ -67,8 +68,8 @@ Static preflight and gain staging only — no compression, limiting, saturation,
 <table>
   <tr>
     <td width="33%" align="center">
-      <a href="https://github.com/user-attachments/assets/e36adb91-e714-4d44-b085-1d2d96c65e74">
-        <img width="1920" height="1080" alt="Phase 2 — Session Config" src="https://github.com/user-attachments/assets/e36adb91-e714-4d44-b085-1d2d96c65e74" />
+      <a href="https://github.com/user-attachments/assets/5fb45a2b-24c1-4854-a48a-fdbe3304b641">
+        <img width="1920" height="1080" alt="Phase 2 — Session Config" src="https://github.com/user-attachments/assets/5fb45a2b-24c1-4854-a48a-fdbe3304b641" />
       </a><br><sub>Phase 2 — Session Config</sub>
     </td>
     <td width="33%" align="center">
@@ -77,16 +78,16 @@ Static preflight and gain staging only — no compression, limiting, saturation,
       </a><br><sub>Preferences — Global &amp; Presets</sub>
     </td>
     <td width="33%" align="center">
-      <a href="https://github.com/user-attachments/assets/590c1135-597e-48b9-97bf-39b36ce3a9b5">
-        <img width="1920" height="1080" alt="Preferences — Detectors and Gain" src="https://github.com/user-attachments/assets/590c1135-597e-48b9-97bf-39b36ce3a9b5" />
+      <a href="https://github.com/user-attachments/assets/ac8042f2-bde1-4d70-9429-fcf7cd1d7288">
+        <img width="1920" height="1080" alt="Preferences — Detectors and Gain" src="https://github.com/user-attachments/assets/ac8042f2-bde1-4d70-9429-fcf7cd1d7288" />
       </a><br><sub>Preferences — Detectors &amp; Gain</sub>
     </td>
   </tr>
   <tr>
     <td width="33%" align="center">
-      <a href="https://github.com/user-attachments/assets/744d0003-3538-4630-83b1-db0bd18c744b">
-        <img width="1920" height="1080" alt="Preferences — DAW Processors" src="https://github.com/user-attachments/assets/744d0003-3538-4630-83b1-db0bd18c744b" />
-      </a><br><sub>Preferences — DAW Processors</sub>
+      <a href="https://github.com/user-attachments/assets/742d8b78-6197-41b9-a78b-a618f3eb1024">
+        <img width="1920" height="1080" alt="Preferences — DAW Transfer" src="https://github.com/user-attachments/assets/742d8b78-6197-41b9-a78b-a618f3eb1024" />
+      </a><br><sub>Preferences — DAW Transfer</sub>
     </td>
     <td width="33%" align="center">
       <a href="https://github.com/user-attachments/assets/fbef5178-84c3-4461-826a-1f06979bd892">
@@ -100,9 +101,7 @@ Static preflight and gain staging only — no compression, limiting, saturation,
     </td>
   </tr>
 </table>
-
 </details>
-
 
 ---
 
