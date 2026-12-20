@@ -6,7 +6,6 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QComboBox,
     QHBoxLayout,
-    QHeaderView,
     QLabel,
     QPushButton,
     QTableWidget,
@@ -15,7 +14,22 @@ from PySide6.QtWidgets import (
 )
 
 from ..controls import FormActionButton
+from ..prefs.groups_table_layout import (
+    GroupsTableColumnSpec,
+    ScrollGutterTableWidget,
+    apply_groups_table_layout,
+)
 from .table_widgets import DETAIL_TAB_INSET
+
+SESSION_GROUPS_COL_SPEC = GroupsTableColumnSpec(
+    name_col=0,
+    color_col=1,
+    checkbox_cols=(2,),
+    daw_target_col=3,
+    match_col=4,
+    pattern_col=5,
+    dirty_dot_pad=14,
+)
 
 
 class GroupsTabWidget(QWidget):
@@ -58,30 +72,24 @@ class GroupsTabWidget(QWidget):
         header.addWidget(self.revert_btn)
         return header
 
-    def _build_table(self) -> QTableWidget:
-        table = QTableWidget()
+    def _build_table(self) -> ScrollGutterTableWidget:
+        table = ScrollGutterTableWidget()
         table.setColumnCount(6)
         table.setHorizontalHeaderLabels(
-            ["Name", "Color", "Gain-Linked", "DAW Target", "Match", "Match Pattern"]
+            ["Name", "Color", "Gain-\nLinked", "DAW Target", "Match", "Match Pattern"]
         )
+        gl_hdr = table.horizontalHeaderItem(2)
+        if gl_hdr is not None:
+            gl_hdr.setToolTip(
+                "Gain-Linked: link Peak-Capped RMS normalization gain across all tracks in this group."
+            )
         table.verticalHeader().setSectionsMovable(True)
         table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
 
         gh = table.horizontalHeader()
         gh.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-        gh.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        gh.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
-        gh.resizeSection(1, 160)
-        gh.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
-        gh.resizeSection(2, 80)
-        gh.setSectionResizeMode(3, QHeaderView.ResizeMode.Interactive)
-        gh.resizeSection(3, 140)
-        gh.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
-        match_w = max(108, table.fontMetrics().horizontalAdvance("contains") + 68)
-        gh.resizeSection(4, match_w)
-        gh.setSectionResizeMode(5, QHeaderView.ResizeMode.Interactive)
-        gh.resizeSection(5, 200)
+        apply_groups_table_layout(table, SESSION_GROUPS_COL_SPEC)
         return table
 
     def _build_buttons(self) -> QHBoxLayout:

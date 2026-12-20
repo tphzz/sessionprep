@@ -9,13 +9,12 @@ import re
 from typing import Any, Protocol
 from collections.abc import Callable
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QSignalBlocker, Qt, Signal
 from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QHBoxLayout,
-    QHeaderView,
     QLabel,
     QPushButton,
     QTableWidget,
@@ -28,7 +27,13 @@ from PySide6.QtWidgets import (
 from sessionpreplib.models import ParamHelp, ParamSpec
 from sessionpreplib.strip_silence import default_group_strip_silence
 
-from ..widgets import ColorPickerButton
+from ..widgets import ColorPickerButton, TableCellComboBox
+
+from .groups_table_layout import (
+    GroupsTableColumnSpec,
+    ScrollGutterTableWidget,
+    apply_groups_table_layout,
+)
 
 from .param_form import (
     SETTINGS_PAGE_MARGIN,
@@ -78,6 +83,17 @@ class TemplateEditorWidget(Protocol):
 # GroupsTableWidget
 # ---------------------------------------------------------------------------
 
+_PREFS_GROUPS_COL_SPEC = GroupsTableColumnSpec(
+    name_col=0,
+    color_col=1,
+    checkbox_cols=(2, 3),
+    daw_target_col=4,
+    match_col=5,
+    pattern_col=6,
+    dirty_dot_pad=0,
+)
+
+
 class GroupsTableWidget(QWidget):
     """Reusable widget for editing a list of track groups.
 
@@ -104,11 +120,16 @@ class GroupsTableWidget(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(6)
 
-        self._table = QTableWidget()
+        self._table = ScrollGutterTableWidget()
         self._table.setColumnCount(7)
         self._table.setHorizontalHeaderLabels(
-            ["Name", "Color", "Gain-Linked", "Strip Silence", "DAW Target",
+            ["Name", "Color", "Gain-\nLinked", "Strip\nSilence", "DAW Target",
              "Match", "Match Pattern"])
+        gl_hdr = self._table.horizontalHeaderItem(2)
+        if gl_hdr is not None:
+            gl_hdr.setToolTip(
+                "Gain-Linked: link Peak-Capped RMS normalization gain across all tracks in this group."
+            )
         strip_hdr = self._table.horizontalHeaderItem(3)
         if strip_hdr is not None:
             strip_hdr.setToolTip(
@@ -122,19 +143,7 @@ class GroupsTableWidget(QWidget):
         self._table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
         gh = self._table.horizontalHeader()
         gh.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-        gh.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        gh.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
-        gh.resizeSection(1, 160)
-        gh.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
-        gh.resizeSection(2, 80)
-        gh.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
-        gh.resizeSection(3, 88)
-        gh.setSectionResizeMode(4, QHeaderView.ResizeMode.Interactive)
-        gh.resizeSection(4, 130)
-        gh.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
-        gh.resizeSection(5, max(108, self._table.fontMetrics().horizontalAdvance("contains") + 68))
-        gh.setSectionResizeMode(6, QHeaderView.ResizeMode.Interactive)
-        gh.resizeSection(6, 190)
+        apply_groups_table_layout(self._table, _PREFS_GROUPS_COL_SPEC)
         self._table.cellChanged.connect(self._on_cell_changed)
         layout.addWidget(self._table, 1)
 
@@ -174,6 +183,10 @@ class GroupsTableWidget(QWidget):
                 strip_silence=strip_on,
             )
         self._table.blockSignals(False)
+        self._apply_column_layout()
+
+    def _apply_column_layout(self) -> None:
+        apply_groups_table_layout(self._table, _PREFS_GROUPS_COL_SPEC)
 
     def get_groups(self) -> list[dict]:
         return self._read_groups()
@@ -238,14 +251,14 @@ class GroupsTableWidget(QWidget):
                       for cn in color_names]
         color_picker = ColorPickerButton(colors, self._table)
         color_picker.setCurrentColor(color)
-        color_picker.colorChanged.connect(lambda *_: self.groups_changed.emit())
+        color_picker.colorChanged.connect(self._on_color_changed)
         self._table.setCellWidget(row, 1, color_picker)
 
         self._table.setCellWidget(row, 2, self._make_centered_checkbox(gain_linked, f"Gain-Linked for {name}"))
         self._table.setCellWidget(row, 3, self._make_centered_checkbox(strip_silence, f"Strip Silence for {name}"))
         self._table.setItem(row, 4, QTableWidgetItem(daw_target))
 
-        match_combo = QComboBox()
+        match_combo = TableCellComboBox()
         match_combo.addItems(["contains", "regex"])
         mi = match_combo.findText(match_method)
         if mi >= 0:
@@ -255,12 +268,13 @@ class GroupsTableWidget(QWidget):
         match_combo.currentTextChanged.connect(
             lambda *_: self.groups_changed.emit())
         self._table.setCellWidget(row, 5, match_combo)
-        needed_match_w = max(108, match_combo.sizeHint().width() + 26)
-        if self._table.columnWidth(5) < needed_match_w:
-            self._table.horizontalHeader().resizeSection(5, needed_match_w)
 
         self._table.setItem(row, 6, QTableWidgetItem(match_pattern))
         self._validate_pattern_cell(row)
+
+    def _on_color_changed(self, _name: str = "") -> None:
+        self._apply_column_layout()
+        self.groups_changed.emit()
 
     def _validate_pattern_for_combo(self, combo: QWidget) -> None:
         for row in range(self._table.rowCount()):
@@ -328,8 +342,9 @@ class GroupsTableWidget(QWidget):
                     current = ""
             new_picker = ColorPickerButton(colors, self._table)
             new_picker.setCurrentColor(current)
-            new_picker.colorChanged.connect(lambda *_: self.groups_changed.emit())
+            new_picker.colorChanged.connect(self._on_color_changed)
             self._table.setCellWidget(row, 1, new_picker)
+        self._apply_column_layout()
 
     # ── Name dedup ────────────────────────────────────────────────────
 
@@ -367,6 +382,9 @@ class GroupsTableWidget(QWidget):
                 self._table.blockSignals(True)
                 item.setText(self._unique_name(name))
                 self._table.blockSignals(False)
+            self._apply_column_layout()
+        elif col == 4:
+            self._apply_column_layout()
         elif col == 6:
             self._validate_pattern_cell(row)
         self.groups_changed.emit()
@@ -378,30 +396,33 @@ class GroupsTableWidget(QWidget):
             return
         method = match_combo.currentText() if match_combo else "contains"
         pattern = pattern_item.text().strip()
-        if method == "regex" and pattern:
-            try:
-                re.compile(pattern)
-                pattern_item.setForeground(QColor("#4ec94e"))
-                pattern_item.setToolTip("")
-            except re.error as e:
-                pattern_item.setForeground(QColor("#e05050"))
-                pattern_item.setToolTip(f"Invalid regex: {e}")
-        else:
-            pattern_item.setForeground(QColor("#cccccc"))
-            pattern_item.setToolTip("")
+        with QSignalBlocker(self._table):
+            if method == "regex" and pattern:
+                try:
+                    re.compile(pattern)
+                    pattern_item.setForeground(QColor("#4ec94e"))
+                    pattern_item.setToolTip(pattern)
+                except re.error as e:
+                    pattern_item.setForeground(QColor("#e05050"))
+                    pattern_item.setToolTip(f"Invalid regex: {e}")
+            else:
+                pattern_item.setForeground(QColor("#cccccc"))
+                pattern_item.setToolTip(pattern)
 
     # ── Row operations ────────────────────────────────────────────────
 
     def _on_add(self):
         row = self._table.rowCount()
-        self._table.insertRow(row)
         color_names, _ = self._color_provider()
         default_color = color_names[0] if color_names else ""
         name = self._unique_name()
-        self._set_row(
-            row, name, default_color, False,
-            strip_silence=default_group_strip_silence(name, is_new_group=True),
-        )
+        with QSignalBlocker(self._table):
+            self._table.insertRow(row)
+            self._set_row(
+                row, name, default_color, False,
+                strip_silence=default_group_strip_silence(name, is_new_group=True),
+            )
+        self._apply_column_layout()
         self._table.scrollToBottom()
         self._table.editItem(self._table.item(row, 0))
         self.groups_changed.emit()
@@ -410,6 +431,7 @@ class GroupsTableWidget(QWidget):
         row = self._table.currentRow()
         if row >= 0:
             self._table.removeRow(row)
+            self._apply_column_layout()
             self.groups_changed.emit()
 
     def _on_row_moved(self, logical: int, old_visual: int, new_visual: int):
@@ -431,6 +453,7 @@ class GroupsTableWidget(QWidget):
             )
         self._table.blockSignals(False)
         vh.blockSignals(False)
+        self._apply_column_layout()
         self.groups_changed.emit()
 
     def _on_sort_az(self):
@@ -448,6 +471,7 @@ class GroupsTableWidget(QWidget):
                 strip_silence=bool(entry.get("strip_silence", False)),
             )
         self._table.blockSignals(False)
+        self._apply_column_layout()
         self.groups_changed.emit()
 
 
