@@ -251,8 +251,6 @@ class SessionAssemblyController(QObject):
         self.page.set_dawproject_donor_warning("")
 
     def has_running_workers(self) -> bool:
-        if self.audit_ctrl.has_running_workers():
-            return True
         for kind in (DawCheckWorker, DawFetchWorker, SessionAssemblyWorker):
             if any(isValid(w) and w.isRunning() for w in self.findChildren(kind)):
                 return True

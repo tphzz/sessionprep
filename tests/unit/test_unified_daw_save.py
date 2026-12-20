@@ -40,6 +40,9 @@ class _FakeShell:
         self.batch_mode = batch_mode
         self.statuses: list[str] = []
 
+    def current_phase(self) -> int:
+        return 2
+
     def register_phase_progress_layout(self, _phase: int, _layout: Any) -> None:
         pass
 

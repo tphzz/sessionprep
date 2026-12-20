@@ -457,3 +457,74 @@ def test_template_audit_silent_prewarm_for_blank_logic_and_studiopro_bounded_rea
         ctrl.dispose()
         page.deleteLater()
         qapp.processEvents()
+
+
+def test_mainwindow_close_stops_and_joins_running_template_audit_worker_cleanly(
+    qapp: QApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from PySide6.QtCore import QEvent, QThread
+
+    from sessionprepgui import mainwindow
+    from sessionpreplib.daw_processors.logic import LogicDawProcessor
+
+    clear_template_audit_cache()
+    started = threading.Event()
+    interrupted = threading.Event()
+    monkeypatch.setattr(mainwindow, "load_config", build_defaults)
+    monkeypatch.setattr(mainwindow, "save_config", lambda *_a, **_kw: None)
+
+    win = mainwindow.SessionPrepWindow()
+    try:
+        cfg = build_defaults()
+        win._state.session = SessionContext(tracks=[], output_tracks=[], config=cfg)
+        proc = LogicDawProcessor(is_blank_project=True)
+        proc.configure(win._state.flat_config())
+        orig_audit = proc.audit_template
+
+        def _slow_audit(*args: Any, **kwargs: Any) -> Any:
+            started.set()
+            worker_thread = QThread.currentThread()
+            fallback_deadline = time.perf_counter() + 5.0
+            while not worker_thread.isInterruptionRequested() and time.perf_counter() < fallback_deadline:
+                time.sleep(0.005)
+            if worker_thread.isInterruptionRequested():
+                interrupted.set()
+            return orig_audit(*args, **kwargs)
+
+        monkeypatch.setattr(proc, "audit_template", _slow_audit)
+        win._state.active_daw_processor = proc
+
+        # Cancelling via reset() before start_delay_ms stops _launch_timer so worker never starts.
+        win.daw_controller.sync_protools_ui_mode()
+        assert win.daw_controller.audit_ctrl._launch_timer.isActive() is True
+        win.daw_controller.audit_ctrl.reset()
+        assert win.daw_controller.audit_ctrl._launch_timer.isActive() is False
+        wait_until = time.perf_counter() + 0.05
+        while time.perf_counter() < wait_until:
+            qapp.processEvents()
+            time.sleep(0.005)
+        assert not started.is_set()
+
+        # Now let the deferred worker start, retire it mid-flight, and verify close() joins it cleanly.
+        win.daw_controller.sync_protools_ui_mode()
+        deadline = time.perf_counter() + 2.0
+        while not started.is_set() and time.perf_counter() < deadline:
+            qapp.processEvents()
+            time.sleep(0.005)
+        assert started.is_set()
+        assert win.daw_controller.audit_ctrl.has_running_workers() is True
+
+        win.daw_controller.audit_ctrl.reset()
+        assert win.daw_controller.audit_ctrl.has_running_workers() is True
+        assert win.daw_controller.has_running_workers() is False
+
+        assert win.close() is True
+        assert interrupted.is_set()
+        assert win.daw_controller.audit_ctrl.has_running_workers() is False
+        assert not any(w.isRunning() for w in win.daw_controller.audit_ctrl.findChildren(QThread))
+    finally:
+        win.daw_controller.dispose()
+        win.close()
+        win.deleteLater()
+        qapp.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        qapp.processEvents()

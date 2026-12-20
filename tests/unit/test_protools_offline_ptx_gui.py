@@ -62,6 +62,9 @@ class _FakeShell:
     def __init__(self) -> None:
         self.statuses: list[str] = []
 
+    def current_phase(self) -> int:
+        return 2
+
     def register_phase_progress_layout(self, _phase: int, _layout: Any) -> None:
         pass
 

@@ -168,6 +168,9 @@ class TemplateAuditController(QObject):
         self._in_flight_identity: Any = None
         self._in_flight_mode: str | None = None
         self._in_flight_prewarm: bool = False
+        self._launch_timer = QTimer(self)
+        self._launch_timer.setSingleShot(True)
+        self._launch_timer.timeout.connect(self._on_launch_timer_timeout)
 
     def _has_active_or_pending_worker(self) -> bool:
         if self._pending_worker is not None and isValid(self._pending_worker):
@@ -222,6 +225,7 @@ class TemplateAuditController(QObject):
         self.last_warnings = ()
 
     def _cancel_pending_worker(self) -> None:
+        self._launch_timer.stop()
         pending = self._pending_worker
         self._pending_worker = None
         if pending is not None and isValid(pending):
@@ -239,10 +243,17 @@ class TemplateAuditController(QObject):
         self._invalidate_in_flight()
         workers: list[TemplateAuditWorker] = list(self._retired_workers)
         self._retired_workers.clear()
-        for worker in workers:
-            if isValid(worker) and worker.isRunning():
-                worker.requestInterruption()
-                worker.wait()
+        seen: set[int] = set()
+        for worker in (*workers, *self.findChildren(TemplateAuditWorker)):
+            if id(worker) in seen:
+                continue
+            seen.add(id(worker))
+            if isValid(worker):
+                worker.disconnect(self)
+                if worker.isRunning():
+                    worker.requestInterruption()
+                    worker.wait()
+                worker.deleteLater()
 
     def refresh(
         self,
@@ -314,7 +325,7 @@ class TemplateAuditController(QObject):
         self._in_flight_mode = mode
         self._in_flight_prewarm = is_prewarm
         worker.audit_completed.connect(self._on_worker_completed)
-        worker.finished.connect(lambda w=worker: self._on_worker_finished(w))
+        worker.finished.connect(self._on_worker_finished)
         if self._start_delay_ms <= 0:
             self._worker = worker
             worker.start(QThread.Priority.LowPriority)
@@ -322,7 +333,15 @@ class TemplateAuditController(QObject):
             # Defer thread launch past the current Qt paint frame so pure-Python parsers
             # never contend for the GIL while the UI is switching tabs or restoring state.
             self._pending_worker = worker
-            QTimer.singleShot(self._start_delay_ms, lambda g=gen, w=worker: self._launch_deferred_worker(g, w))
+            self._launch_timer.start(self._start_delay_ms)
+
+    @Slot()
+    def _on_launch_timer_timeout(self) -> None:
+        worker = self._pending_worker
+        if worker is None or not isValid(worker):
+            self._pending_worker = None
+            return
+        self._launch_deferred_worker(worker.generation, worker)
 
     def _launch_deferred_worker(self, generation: int, worker: TemplateAuditWorker) -> None:
         if self._pending_worker is not worker:
@@ -340,16 +359,20 @@ class TemplateAuditController(QObject):
         self._worker = worker
         worker.start(QThread.Priority.LowPriority)
 
-    def _on_worker_finished(self, worker: TemplateAuditWorker) -> None:
-        if self._worker is worker:
+    @Slot()
+    def _on_worker_finished(self) -> None:
+        sender = self.sender()
+        if not isinstance(sender, TemplateAuditWorker):
+            return
+        if self._worker is sender:
             self._worker = None
             self._in_flight_identity = None
             self._in_flight_mode = None
             self._in_flight_prewarm = False
-        if worker in self._retired_workers:
-            self._retired_workers.remove(worker)
-        if isValid(worker):
-            worker.deleteLater()
+        if sender in self._retired_workers:
+            self._retired_workers.remove(sender)
+        if isValid(sender):
+            sender.deleteLater()
         self._notify_resume_close()
 
     @Slot(int, object, str, object, str)

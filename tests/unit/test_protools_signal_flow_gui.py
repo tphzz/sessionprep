@@ -51,6 +51,7 @@ def qapp():
 
 def _make_shell(qapp):
     return SimpleNamespace(
+        current_phase=lambda: 2,
         register_phase_progress_layout=lambda *_a: None,
         is_batch_mode=lambda: False,
         is_closing_after_daw=lambda: False,

@@ -118,6 +118,9 @@ def _make_vox_session(tmp_path: Path, db_peak: float = -12.0, gain_db: float = 8
 
 
 class _DummyShell:
+    def current_phase(self) -> int:
+        return 2
+
     def register_phase_progress_layout(self, _phase: int, _layout) -> None:
         pass
 
