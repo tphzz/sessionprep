@@ -21,11 +21,11 @@ Static preflight and gain staging only — no compression, limiting, saturation,
 
 ## Walkthrough
 
-<a href="https://youtu.be/H4J67CP8oGA">
-  <img width="520" alt="SessionPrep walkthrough video on YouTube" src="https://img.youtube.com/vi/H4J67CP8oGA/maxresdefault.jpg" />
+<a href="https://youtu.be/67VqNmbIifo">
+  <img width="520" alt="SessionPrep walkthrough video on YouTube" src="https://img.youtube.com/vi/67VqNmbIifo/maxresdefault.jpg" />
 </a>
 
-[Watch the SessionPrep walkthrough on YouTube](https://youtu.be/H4J67CP8oGA)
+[Watch the SessionPrep walkthrough on YouTube](https://youtu.be/67VqNmbIifo)
 
 ---
 
