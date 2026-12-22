@@ -17,17 +17,11 @@ Static preflight and gain staging only — no compression, limiting, saturation,
   - **DAWproject (`.dawproject`):** Bitwig Studio and other compatible hosts
   - **Any DAW:** Optional prepared WAVs and fader reports
 
----
+## Introduction Videos
 
-## Walkthrough
-
-<a href="https://youtu.be/67VqNmbIifo">
-  <img width="520" alt="SessionPrep walkthrough video on YouTube" src="https://img.youtube.com/vi/67VqNmbIifo/maxresdefault.jpg" />
-</a>
-
-[Watch the SessionPrep walkthrough on YouTube](https://youtu.be/67VqNmbIifo)
-
----
+| SessionPrep in 80 Seconds — Offline Mix Prep & Multi-Bus Gain Staging | Full Walkthrough (13 min) — Gain Stage Every Track & Bus |
+| :---: | :---: |
+| <a href="https://www.youtube.com/watch?v=eVMNJ1YdlS8"><img width="420" alt="SessionPrep in 80 Seconds video on YouTube" src="https://img.youtube.com/vi/eVMNJ1YdlS8/maxresdefault.jpg" /></a><br>[Watch SessionPrep in 80 Seconds on YouTube](https://www.youtube.com/watch?v=eVMNJ1YdlS8) | <a href="https://youtu.be/67VqNmbIifo"><img width="420" alt="SessionPrep walkthrough video on YouTube" src="https://img.youtube.com/vi/67VqNmbIifo/maxresdefault.jpg" /></a><br>[Watch the 13-Minute Walkthrough on YouTube](https://youtu.be/67VqNmbIifo) |
 
 ## Screenshots
 
@@ -110,8 +104,6 @@ Static preflight and gain staging only — no compression, limiting, saturation,
 </table>
 </details>
 
----
-
 ## The Three-Phase Workflow
 
 SessionPrep keeps you in control at every step while automating the repetitive prep work:
@@ -134,9 +126,7 @@ Sort out messy client exports before analysis runs. Compare incoming and planned
 - **Non-destructive Strip Silence:** Opt-in per group (for spot mics, vocals, and intermittent tracks) with a live waveform preview, sliders, and gap-skipping playback. Pro Tools, Cubase / Nuendo, Fender Studio Pro, Logic Pro, REAPER, and DAWproject exports keep the full audio file intact with micro-faded subclips so clip edges can always be dragged back out.
 - **Signal Flow inspector & Batch Queue:** Inspect every staged bus as a table or auto-routed graph, override any bus fader, or queue multiple sessions (`.spbatch`) for unattended export.
 
----
-
-## How Gain Staging Works
+## How the Gain Staging Works
 
 ### Track level: Peak-Capped RMS
 SessionPrep applies a single static volume change per track using one continuous rule:
@@ -163,8 +153,6 @@ Because track faders put the original balance back into your mixer, summing trac
 
 For the full engineering rationale and trade-offs, see [docs/TECHNICAL.md](docs/TECHNICAL.md). For every detector, parameter, and Session Assembly option, see [docs/REFERENCE.md](docs/REFERENCE.md).
 
----
-
 ## Installation & Quick Start
 
 ### Standalone download (no Python required)
@@ -180,14 +168,10 @@ To run from source or build locally, see [docs/DEVELOPMENT.md](docs/DEVELOPMENT.
 2. Review **Phase 1** Track Layout and **Phase 2** findings, optional repairs, groups, and gain decisions.
 3. In **Phase 3**, select your Pro Tools, Cubase / Nuendo (mix template or Blank Cubase / Nuendo Project), Fender Studio Pro (mix template or Blank Fender Studio Pro Project), Logic Pro (mix template or Blank Logic Pro Project), REAPER (mix template or Blank REAPER Project), or DAWproject target, assign tracks to folders/stacks (or click Auto-Assign), review Signal Flow and optional Strip Silence, and click **Create**.
 
----
-
 ## Extras & Automation
 
 - **Pro Tools Utils (`Tools → Pro Tools Utils…`):** Optional companion window that connects to a running Pro Tools session over PTSL for live Color Picker swatches (CIE L\*a\*b\* matched to Pro Tools) and named Track Height presets. See [docs/REFERENCE.md §8](docs/REFERENCE.md#8-pro-tools-utils-window).
 - **CLI & Python automation:** All core analysis, repair, and gain-staging logic lives in `sessionpreplib`, powering both the standalone `sessionprep` CLI (included in Windows and Linux releases) and custom Python batch scripts. See [docs/CLI.md](docs/CLI.md) and [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
-
----
 
 ## Documentation
 
@@ -198,8 +182,6 @@ To run from source or build locally, see [docs/DEVELOPMENT.md](docs/DEVELOPMENT.
 | [docs/REFERENCE.md](docs/REFERENCE.md) | Detectors, metrics, GUI controls, Pro Tools Utils, Session Assembly, preferences & logging |
 | [docs/CLI.md](docs/CLI.md) | Command-line usage, flags, examples, and Python automation (`sessionpreplib`) |
 | [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) | Development setup, testing, local Nuitka builds, library & GUI architecture |
-
----
 
 ## License
 
