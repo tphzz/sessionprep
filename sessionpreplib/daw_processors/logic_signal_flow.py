@@ -692,6 +692,7 @@ class _LogicParseContext:
     name_by_oid: Mapping[int, str]
     bus_label_to_id: Mapping[str, str]
     vca_by_oid: Mapping[int, tuple[float, bool]]
+    off_oids: frozenset[int]
     apply_trim_gain: bool
 
 
@@ -734,6 +735,7 @@ def _build_logic_mixer_track(
         pan_left=pan_left,
         pan_right=None,
         is_muted=muted or vca_muted,
+        is_inactive=(oid is not None and oid in ctx.off_oids),
         vca_offset_db=vca_off,
         inserts=_channel_inserts_for_owner(ctx.data, ow),
         sends=_build_sends_for_owner(ctx.sends_map.get(ow, []), ctx.bus_label_to_id),
@@ -867,18 +869,12 @@ def logic_to_mixer_session(
     )
     vca_by_oid, folder_vca_by_id = _compute_folder_vca_state(stacks, tracks, lvls)
     ctx = _LogicParseContext(
-        data=data,
-        chans=chans,
-        in_lbls=in_lbls,
-        out_lbls=output_labels(data),
-        lvls=lvls,
-        sends_map=read_sends(data),
-        auto_slot1=_automated_slot1_objects(data),
+        data=data, chans=chans, in_lbls=in_lbls, out_lbls=output_labels(data),
+        lvls=lvls, sends_map=read_sends(data), auto_slot1=_automated_slot1_objects(data),
         stack_by_oid={int(st.object_id): st for st in stacks},
-        oid_by_owner=oid_by_owner,
-        name_by_oid=name_by_oid,
-        bus_label_to_id=bus_label_to_id,
+        oid_by_owner=oid_by_owner, name_by_oid=name_by_oid, bus_label_to_id=bus_label_to_id,
         vca_by_oid=vca_by_oid,
+        off_oids=frozenset(int(t["object_id"]) for t in tracks if t.get("on") is False),
         apply_trim_gain=apply_trim_gain,
     )
     mixer_tracks: list[MixerTrack] = []

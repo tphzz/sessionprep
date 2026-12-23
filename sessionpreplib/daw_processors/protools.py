@@ -85,6 +85,20 @@ class _LiveImportBundle:
     import_failures: dict[str, str]
 
 
+@dataclass(frozen=True, slots=True)
+class _LiveProToolsOptions:
+    auto_route_folders: bool
+    trim_plugin: str
+    auto_group_folders: bool
+    link_template_vcas: bool
+    group_type: str
+    stage_bus_faders: bool
+    pan_law_db: float
+    remove_unused_aux_tracks: bool
+    strip_scope: str
+    strip_params: StripSilenceParams
+
+
 # Master UI flag hiding Transfer Mode and PTSL Connection Settings in Preferences / Phase 2 Config
 # while keeping Live PTSL + .ptx Hybrid backend code and saved preset keys intact.
 PROTOOLS_PTSL_UI_ENABLED: bool = False
@@ -339,6 +353,32 @@ class ProToolsDawProcessor(DawProcessor):
         raw_backend = config.get("protools_transfer_backend")
         self._transfer_backend: str = (str(raw_backend).strip().lower() if raw_backend else "offline_ptx")
         self._connection_settings = ProToolsConnectionSettings.from_config(config)
+
+    def _live_ptx_options(self, session: SessionContext) -> _LiveProToolsOptions:
+        """Resolve live ``session.config`` overrides with fallback to configured defaults."""
+        cfg = session.config or {}
+        base_strip = getattr(self, "_strip_params", StripSilenceParams())
+        merged_strip = {f"protools_strip_{k}": v for k, v in base_strip.to_dict().items()}
+        for key, val in cfg.items():
+            if isinstance(key, str) and key.startswith("protools_strip_"):
+                merged_strip[key] = val
+        return _LiveProToolsOptions(
+            auto_route_folders=bool(cfg.get("protools_auto_route_folders", getattr(self, "_auto_route_folders", True))),
+            trim_plugin=str(cfg.get("protools_trim_plugin", getattr(self, "_trim_plugin", "auto")) or "auto").strip().lower(),
+            auto_group_folders=bool(cfg.get("protools_auto_group_folders", getattr(self, "_auto_group_folders", True))),
+            link_template_vcas=bool(cfg.get("protools_link_template_vcas", getattr(self, "_link_template_vcas", True))),
+            group_type=str(cfg.get("protools_group_type", getattr(self, "_group_type", "Mix/Edit"))),
+            stage_bus_faders=bool(cfg.get("protools_stage_bus_faders", getattr(self, "_stage_bus_faders", True))),
+            pan_law_db=float(cfg.get("protools_pan_law_db", getattr(self, "_pan_law_db", -3.0))),
+            remove_unused_aux_tracks=bool(
+                cfg.get("protools_remove_unused_aux_tracks", getattr(self, "_remove_unused_aux_tracks", True))
+            ),
+            strip_scope=str(
+                cfg.get("protools_strip_scope", getattr(self, "_strip_scope", STRIP_SCOPE_GROUP_OPT_IN))
+                or STRIP_SCOPE_GROUP_OPT_IN
+            ),
+            strip_params=StripSilenceParams.from_mapping(merged_strip, prefix="protools_strip_"),
+        )
 
     def check_connectivity(self) -> tuple[bool, str]:
         if self._is_blank_project:
@@ -896,11 +936,12 @@ class ProToolsDawProcessor(DawProcessor):
         staging: ProToolsTrackStaging, *, src_sr: int, session_sr: int,
         envelopes: dict[str, StripPeakEnvelope] | None = None,
     ) -> StripSilenceResult | None:
+        opts = self._live_ptx_options(session)
         pt_state = session.daw_state.get(self.id, {})
         overrides = pt_state.get("strip_overrides")
         dec = resolve_protools_track_strip(
             session, entry_id or "", group_label,
-            scope=self._strip_scope, base_params=self._strip_params,
+            scope=opts.strip_scope, base_params=opts.strip_params,
             strip_overrides=overrides if isinstance(overrides, dict) else None,
         )
         if not dec.enabled:
@@ -976,6 +1017,7 @@ class ProToolsDawProcessor(DawProcessor):
         work_by_folder: dict[str, list[tuple[str, TrackContext, list[str], list[str], ProToolsTrackStaging]]],
         entry_by_file_name: dict[tuple[str, str], Any],
     ) -> dict[str, StripPeakEnvelope]:
+        opts = self._live_ptx_options(session)
         pt_state = session.daw_state.get(self.id, {})
         strip_overrides = pt_state.get("strip_overrides")
         strip_paths: list[str] = []
@@ -985,7 +1027,7 @@ class ProToolsDawProcessor(DawProcessor):
                 grp = (man_entry.group if man_entry else None) or track.group or ""
                 dec = resolve_protools_track_strip(
                     session, man_entry.entry_id if man_entry else "", grp,
-                    scope=self._strip_scope, base_params=self._strip_params,
+                    scope=opts.strip_scope, base_params=opts.strip_params,
                     strip_overrides=strip_overrides if isinstance(strip_overrides, dict) else None,
                 )
                 if dec.enabled and staging.filepath and os.path.isfile(staging.filepath):
@@ -1097,8 +1139,10 @@ class ProToolsDawProcessor(DawProcessor):
 
     def _apply_folder_output_routing(
         self, engine, created_session_path: str, created_tracks, progress_cb, record,
+        *, auto_route_folders: bool | None = None,
     ) -> None:
-        if not self._auto_route_folders or not created_tracks or not is_valid_ptx_file(created_session_path):
+        eff_auto_route = self._auto_route_folders if auto_route_folders is None else auto_route_folders
+        if not eff_auto_route or not created_tracks or not is_valid_ptx_file(created_session_path):
             return
         if not hasattr(engine, "track_list"):
             return
@@ -1123,8 +1167,10 @@ class ProToolsDawProcessor(DawProcessor):
 
     def _remove_empty_folders_and_vcas(
         self, engine, created_session_path: str, created_tracks, progress_cb, record,
+        *, remove_unused_aux_tracks: bool | None = None,
     ) -> None:
-        if not created_tracks or not is_valid_ptx_file(created_session_path):
+        eff_cleanup = self._remove_unused_aux_tracks if remove_unused_aux_tracks is None else remove_unused_aux_tracks
+        if not eff_cleanup or not created_tracks or not is_valid_ptx_file(created_session_path):
             return
         if not hasattr(engine, "track_list"):
             return
@@ -1137,7 +1183,7 @@ class ProToolsDawProcessor(DawProcessor):
             ptx = PtxSession.from_file(created_session_path)
             live_tracks = engine.track_list()
             del_folders, del_vcas, del_auxes, del_errors = execute_empty_folder_cleanup(
-                engine, ptx, live_tracks, remove_unused_aux_tracks=self._remove_unused_aux_tracks,
+                engine, ptx, live_tracks, remove_unused_aux_tracks=True,
             )
             for fname in del_folders:
                 record("remove_empty_folder", fname)
@@ -1180,17 +1226,18 @@ class ProToolsDawProcessor(DawProcessor):
         orig_bytes: bytes | None = None
         meta: PatchSummary = empty_patch_summary()
         graph = None
+        opts = self._live_ptx_options(session)
         overrides = session.daw_state.get(self.id, {}).get("bus_fader_overrides")
         try:
             orig_bytes, meta, graph = run_post_close_ptx_enhancement(
                 created_session_path, session, created_tracks,
                 gain_mode=self._gain_mode,
-                trim_plugin=self._trim_plugin,
-                auto_group_folders=self._auto_group_folders,
-                link_template_vcas=self._link_template_vcas,
-                group_type=self._group_type,
-                stage_bus_faders=self._stage_bus_faders,
-                pan_law_db=self._pan_law_db,
+                trim_plugin=opts.trim_plugin,
+                auto_group_folders=opts.auto_group_folders,
+                link_template_vcas=opts.link_template_vcas,
+                group_type=opts.group_type,
+                stage_bus_faders=opts.stage_bus_faders,
+                pan_law_db=opts.pan_law_db,
                 fader_ceiling_db=self.fader_ceiling_db,
                 bus_fader_overrides=overrides if isinstance(overrides, dict) else None,
                 fades=strip_fades,
@@ -1322,8 +1369,15 @@ class ProToolsDawProcessor(DawProcessor):
                     batch_job_id = None
                 except Exception as exc:
                     record("complete_batch", error=str(exc))
-            self._apply_folder_output_routing(engine, created_session_path, created_tracks, progress_cb, record)
-            self._remove_empty_folders_and_vcas(engine, created_session_path, created_tracks, progress_cb, record)
+            opts = self._live_ptx_options(session)
+            self._apply_folder_output_routing(
+                engine, created_session_path, created_tracks, progress_cb, record,
+                auto_route_folders=opts.auto_route_folders,
+            )
+            self._remove_empty_folders_and_vcas(
+                engine, created_session_path, created_tracks, progress_cb, record,
+                remove_unused_aux_tracks=opts.remove_unused_aux_tracks,
+            )
         except Exception as exc:
             record("transfer" if created_session_path else "create_session", session.project_name, error=str(exc))
         finally:
@@ -1372,6 +1426,8 @@ class ProToolsDawProcessor(DawProcessor):
         session: SessionContext,
         pt_state: dict[str, Any],
         record,
+        *,
+        pan_law_db: float | None = None,
     ) -> Path | None:
         if self._is_blank_project:
             tmp_dir = stack.enter_context(tempfile.TemporaryDirectory(prefix="sp_pt_blank_"))
@@ -1379,7 +1435,7 @@ class ProToolsDawProcessor(DawProcessor):
                 session,
                 Path(tmp_dir) / "blank_template.ptxt",
                 folders=list(pt_state.get("folders") or ()),
-                pan_law_db=self._pan_law_db,
+                pan_law_db=self._pan_law_db if pan_law_db is None else pan_law_db,
             )
         template_file, _mtime = self._template_file_and_mtime()
         if template_file is None or not is_valid_ptx_file(template_file):
@@ -1409,12 +1465,15 @@ class ProToolsDawProcessor(DawProcessor):
                 error="Pro Tools 'Project directory' is not configured or does not exist.",
             )
             return
+        opts = self._live_ptx_options(session)
         pt_state = session.daw_state.get(self.id, {})
         overrides = pt_state.get("bus_fader_overrides")
         strip_overrides = pt_state.get("strip_overrides")
         try:
             with ExitStack() as stack:
-                template_file = self._resolve_offline_template_file(stack, session, pt_state, record)
+                template_file = self._resolve_offline_template_file(
+                    stack, session, pt_state, record, pan_law_db=opts.pan_law_db,
+                )
                 if template_file is None:
                     return
                 progress = StageProgress(progress_cb)
@@ -1424,19 +1483,19 @@ class ProToolsDawProcessor(DawProcessor):
                     pt_state.get("assignments") or {},
                     list(pt_state.get("folders") or ()),
                     track_order=pt_state.get("track_order"),
-                    auto_route=self._auto_route_folders,
+                    auto_route=opts.auto_route_folders,
                     gain_mode=self._gain_mode,
-                    trim_plugin=self._trim_plugin,
-                    auto_group_folders=self._auto_group_folders,
-                    link_template_vcas=self._link_template_vcas,
-                    group_type=self._group_type,
-                    stage_bus_faders=self._stage_bus_faders,
-                    pan_law_db=self._pan_law_db,
+                    trim_plugin=opts.trim_plugin,
+                    auto_group_folders=opts.auto_group_folders,
+                    link_template_vcas=opts.link_template_vcas,
+                    group_type=opts.group_type,
+                    stage_bus_faders=opts.stage_bus_faders,
+                    pan_law_db=opts.pan_law_db,
                     fader_ceiling_db=self.fader_ceiling_db,
-                    remove_unused_aux_tracks=self._remove_unused_aux_tracks,
+                    remove_unused_aux_tracks=opts.remove_unused_aux_tracks,
                     bus_fader_overrides=overrides if isinstance(overrides, dict) else None,
-                    strip_scope=self._strip_scope,
-                    strip_params=self._strip_params,
+                    strip_scope=opts.strip_scope,
+                    strip_params=opts.strip_params,
                     strip_overrides=strip_overrides if isinstance(strip_overrides, dict) else None,
                     progress_cb=progress.sub_callback(0.05, 0.35, prefix="Computing Signal Flow: "),
                 )

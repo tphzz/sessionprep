@@ -189,16 +189,21 @@ def test_studiopro_signal_flow_stages_input_fx_even_with_slot1_compressor_and_de
     tpl_path = tmp_path / "BusCompTemplate.song"
     b = songlib.SongSessionBuilder(title="BusComp")
     b.add_bus("MixBus", kind="AudioGroupChannel", output_name="Main", inserts=(build_mixtool_insert_spec(0.0),))
-    b.add_bus_folder(
-        "Drums",
-        output_name="MixBus",
-        inserts=(songlib.SongInsertSpec(name="Compressor", class_id="{00000000-0000-0000-0000-000000000001}"),),
-    )
     b.add_bus(
         "DrumSub",
         kind="AudioGroupChannel",
         output_name="MixBus",
         inserts=(songlib.SongInsertSpec(name="Compressor", class_id="{00000000-0000-0000-0000-000000000002}"),),
+    )
+    b.add_bus_folder(
+        "Drums",
+        output_name="DrumSub",
+        inserts=(songlib.SongInsertSpec(name="Compressor", class_id="{00000000-0000-0000-0000-000000000001}"),),
+    )
+    b.add_bus_folder(
+        "Bass",
+        output_name="DrumSub",
+        inserts=(songlib.SongInsertSpec(name="Compressor", class_id="{00000000-0000-0000-0000-000000000003}"),),
     )
     b.save(tpl_path)
 
@@ -221,8 +226,9 @@ def test_studiopro_signal_flow_stages_input_fx_even_with_slot1_compressor_and_de
     proc.fetch(sess)
     folders = sess.daw_state["studiopro_0"]["folders"]
     drums_fid = next(f["id"] for f in folders if f["name"] == "Drums")
-    sub_fid = next(f["id"] for f in folders if f["name"] == "DrumSub")
-    sess.daw_state["studiopro_0"]["assignments"] = {"e1": drums_fid, "e2": drums_fid, "e3": sub_fid}
+    bass_fid = next(f["id"] for f in folders if f["name"] == "Bass")
+    assert not any(f["name"] == "DrumSub" for f in folders)
+    sess.daw_state["studiopro_0"]["assignments"] = {"e1": drums_fid, "e2": drums_fid, "e3": bass_fid}
 
     # With InputFX trim, existing Slot 1 Compressors NEVER block bus staging
     graph_fx = proc.preview_signal_flow(sess)

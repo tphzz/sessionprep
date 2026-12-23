@@ -15,6 +15,7 @@ import logging
 import math
 import os
 from pathlib import Path
+import re
 from typing import Any
 from xml.etree import ElementTree as ET
 import zipfile
@@ -359,6 +360,20 @@ def is_cubase_template_app(root: Any) -> bool:
         return False
     app_name = str(app_el.get("name") or "").strip().lower()
     return app_name.startswith("cubase") or app_name.startswith("nuendo")
+
+
+_FX_FOLDER_NAME_RE = re.compile(r"^(?:fx[\s_-]*|fx(?:rv|dly|mod)|reverb|delay|effects?)\b", re.IGNORECASE)
+
+
+def is_dawproject_fx_folder_name(name: str) -> bool:
+    """Return True for canonical FX folder names when Cubase flattens effect channels on export."""
+    clean = (name or "").strip()
+    if not clean:
+        return False
+    low = clean.lower()
+    if low in ("fx", "fxrv", "fxdly", "fxmod", "allfx"):
+        return True
+    return bool(_FX_FOLDER_NAME_RE.match(clean))
 
 
 def is_cubase_synthetic_io_folder(
@@ -1364,28 +1379,88 @@ def _collect_submix_dependents(
     return dep_nodes
 
 
+def _send_is_enabled(send_el: Any) -> bool:
+    en_el = send_el.find("Enable")
+    return _xml_bool(en_el.get("value"), True) if en_el is not None else True
+
+
+def _collect_xml_ids(elem: Any) -> set[str]:
+    return {eid for el in elem.iter() if (eid := (el.get("id") or "").strip())}
+
+
+def _is_vca_track_elem(elem: Any) -> bool:
+    if _is_folder_elem(elem):
+        return False
+    ch = elem.find("Channel")
+    return ch is not None and (ch.get("role") or "").strip().lower() == "vca"
+
+
 def _has_external_submix_refs(
     root: Any,
     ch_el: Any,
     dep_nodes: list[Any],
     all_removed_ids: set[str],
 ) -> bool:
+    if not all_removed_ids:
+        return False
     excluded = set(ch_el.iter())
     for dep in dep_nodes:
         excluded.update(dep.iter())
     for el in root.iter():
         if el in excluded:
             continue
-        is_vca_ch = (
-            _local_tag(getattr(el, "tag", "")) == "Channel"
-            and (el.get("role") or "").strip().lower() == "vca"
-        )
+        tag = _local_tag(getattr(el, "tag", ""))
+        is_vca_ch = tag == "Channel" and (el.get("role") or "").strip().lower() == "vca"
+        is_disabled_send = tag == "Send" and not _send_is_enabled(el)
         for attr in ("destination", "reference", "track", "parameter"):
-            if attr == "destination" and is_vca_ch:
+            if attr == "destination" and (is_vca_ch or is_disabled_send):
                 continue
             if el.get(attr) in all_removed_ids:
                 return True
     return False
+
+
+def _strip_dangling_disabled_sends(
+    root: Any,
+    dead_ids: set[str],
+    parent_map: dict[Any, Any],
+) -> None:
+    """Remove disabled ``<Send>`` elements referencing deleted IDs (plus any dependent automation)."""
+    if not dead_ids:
+        return
+    to_remove = [
+        el for el in root.iter()
+        if _local_tag(getattr(el, "tag", "")) == "Send"
+        and not _send_is_enabled(el)
+        and (el.get("destination") or "").strip() in dead_ids
+    ]
+    for snd in to_remove:
+        parent = parent_map.get(snd)
+        if parent is None:
+            continue
+        snd_ids = _collect_xml_ids(snd)
+        deps = _collect_submix_dependents(root, snd_ids, parent_map)
+        try:
+            parent.remove(snd)
+        except ValueError:
+            continue
+        _remove_xml_nodes_and_empty_scenes(deps, parent_map)
+
+
+def _collect_outgoing_destinations(elem: Any) -> set[str]:
+    dests: set[str] = set()
+    for ch in elem.iter("Channel"):
+        if (ch.get("role") or "").strip().lower() == "vca":
+            continue
+        dest = (ch.get("destination") or "").strip()
+        if dest:
+            dests.add(dest)
+    for snd in elem.iter("Send"):
+        if _send_is_enabled(snd):
+            sdest = (snd.get("destination") or "").strip()
+            if sdest:
+                dests.add(sdest)
+    return dests
 
 
 def _remove_xml_nodes_and_empty_scenes(nodes: list[Any], parent_map: dict[Any, Any]) -> None:
@@ -1410,11 +1485,27 @@ def _remove_xml_nodes_and_empty_scenes(nodes: list[Any], parent_map: dict[Any, A
                     pass
 
 
+def _iter_submix_candidates(structure: Any) -> list[tuple[Any, Any]]:
+    """Return ``(removable_elem, channel_elem)`` for standalone and track-wrapped submixes."""
+    out: list[tuple[Any, Any]] = [
+        (ch_el, ch_el)
+        for ch_el in list(structure.findall("Channel"))
+        if (ch_el.get("role") or "").strip().lower() == "submix"
+    ]
+    for trk_el in list(structure.iter("Track")):
+        if _is_folder_elem(trk_el) or trk_el.findall("Track"):
+            continue
+        ch_el = trk_el.find("Channel")
+        if ch_el is not None and (ch_el.get("role") or "").strip().lower() == "submix":
+            out.append((trk_el, ch_el))
+    return out
+
+
 def prune_orphaned_submix_channels_xml(
     root: Any,
     previously_fed_destinations: set[str],
 ) -> list[str]:
-    """Remove standalone ``<Structure><Channel role='submix'>`` buses orphaned by empty folder cleanup.
+    """Remove standalone and track-wrapped ``role='submix'`` buses orphaned by empty folder cleanup.
 
     Protects effect returns, master channels, channels referenced externally via
     ``@destination`` / ``@reference`` / ``@track`` / ``@parameter``, and channels never fed
@@ -1429,31 +1520,237 @@ def prune_orphaned_submix_channels_xml(
     while changed:
         changed = False
         parent_map = {child: parent for parent in root.iter() for child in parent}
-        for ch_el in list(structure.findall("Channel")):
+        for elem, ch_el in _iter_submix_candidates(structure):
+            parent = parent_map.get(elem)
             cid = (ch_el.get("id") or "").strip()
-            role = (ch_el.get("role") or "").strip().lower()
-            if not cid or role != "submix" or cid not in candidate_ids:
+            if parent is None or not cid or cid not in candidate_ids:
                 continue
-            subtree_ids = {el.get("id") for el in ch_el.iter() if el.get("id")}
+            subtree_ids = _collect_xml_ids(elem)
             dep_nodes = _collect_submix_dependents(root, subtree_ids, parent_map)
             all_removed_ids = set(subtree_ids)
             for dep in dep_nodes:
-                all_removed_ids.update(el.get("id") for el in dep.iter() if el.get("id"))
-            if _has_external_submix_refs(root, ch_el, dep_nodes, all_removed_ids):
+                all_removed_ids.update(_collect_xml_ids(dep))
+            if _has_external_submix_refs(root, elem, dep_nodes, all_removed_ids):
                 continue
-            dest = (ch_el.get("destination") or "").strip()
-            if dest:
-                candidate_ids.add(dest)
-            for snd in ch_el.findall(".//Send"):
-                sdest = (snd.get("destination") or "").strip()
-                if sdest:
-                    candidate_ids.add(sdest)
-            name = ch_el.get("name") or cid
-            structure.remove(ch_el)
+            candidate_ids.update(_collect_outgoing_destinations(elem))
+            name = (elem.get("name") if elem is not ch_el else None) or ch_el.get("name") or cid
+            parent.remove(elem)
             _remove_xml_nodes_and_empty_scenes(dep_nodes, parent_map)
+            _strip_dangling_disabled_sends(root, all_removed_ids, parent_map)
             removed_names.append(str(name))
             changed = True
     return removed_names
+
+
+@dataclass(frozen=True, slots=True)
+class _DawprojectFxPruneCtx:
+    is_cubase_app: bool
+    has_top_effects: bool
+    effect_dest_cids: frozenset[str]
+
+
+def _build_fx_prune_ctx(root: Any, structure: Any) -> _DawprojectFxPruneCtx:
+    has_top_fx = any((ch.get("role") or "").strip().lower() == "effect" for ch in structure.findall("Channel"))
+    fx_dests = frozenset(
+        dest for ch in structure.iter("Channel")
+        if (ch.get("role") or "").strip().lower() == "effect" and (dest := (ch.get("destination") or "").strip())
+    )
+    return _DawprojectFxPruneCtx(is_cubase_template_app(root), has_top_fx, fx_dests)
+
+
+def _is_protected_fx_folder(elem: Any, fx_ctx: _DawprojectFxPruneCtx) -> bool:
+    for ch in elem.iter("Channel"):
+        if (ch.get("role") or "").strip().lower() == "effect":
+            return True
+    own_ch = elem.find("Channel")
+    own_cid = (own_ch.get("id") or "").strip() if own_ch is not None else ""
+    if own_cid and own_cid in fx_ctx.effect_dest_cids:
+        return True
+    return (
+        fx_ctx.is_cubase_app
+        and fx_ctx.has_top_effects
+        and not elem.findall("Track")
+        and is_dawproject_fx_folder_name(str(elem.get("name") or ""))
+    )
+
+
+def _is_prunable_vca_only_folder_xml(
+    elem: Any,
+    child_tracks: list[Any],
+    other_folder_names: set[str],
+    *,
+    surviving_ids: set[str],
+    protected_organizers: set[Any],
+) -> bool:
+    if not child_tracks:
+        return True
+    if elem in protected_organizers:
+        return False
+    if elem.find("Channel") is None:
+        if len(child_tracks) > 1:
+            return False
+        subtree_ids = _collect_xml_ids(elem)
+        for vca in child_tracks:
+            ch = vca.find("Channel")
+            dest = (ch.get("destination") or "").strip() if ch is not None else ""
+            if dest and dest in surviving_ids and dest not in subtree_ids:
+                return False
+    folder_low = (elem.get("name") or "").strip().lower()
+    for vca in child_tracks:
+        vlow = (vca.get("name") or "").strip().lower()
+        for other in other_folder_names:
+            if other and other != folder_low and vlow in (f"{other}-vca", f"{other} vca", f"{other}_vca"):
+                return False
+    return True
+
+
+def _prune_empty_folders_xml(
+    root: Any,
+    fx_ctx: _DawprojectFxPruneCtx,
+    protected_organizers: set[Any],
+    populated_folder_ids: frozenset[str],
+) -> tuple[list[str], set[str]]:
+    structure = root.find("Structure")
+    if structure is None:
+        return [], set()
+    removed_names: list[str] = []
+    removed_dests: set[str] = set()
+    changed = True
+    while changed:
+        changed = False
+        parent_map = {child: parent for parent in root.iter() for child in parent}
+        all_folders = [el for el in structure.iter("Track") if el in parent_map and _is_folder_elem(el)]
+        surviving_ids = _collect_xml_ids(structure)
+        for elem in reversed(all_folders):
+            parent = parent_map.get(elem)
+            if parent is None:
+                continue
+            if (elem.get("id") or "").strip() in populated_folder_ids or _is_protected_fx_folder(elem, fx_ctx):
+                continue
+            child_tracks = elem.findall("Track")
+            if any(not _is_vca_track_elem(c) for c in child_tracks):
+                continue
+            other_names = {(f.get("name") or "").strip().lower() for f in all_folders if f is not elem and f in parent_map}
+            if not _is_prunable_vca_only_folder_xml(
+                elem, child_tracks, other_names, surviving_ids=surviving_ids, protected_organizers=protected_organizers,
+            ):
+                continue
+            subtree_ids = _collect_xml_ids(elem)
+            dep_nodes = _collect_submix_dependents(root, subtree_ids, parent_map)
+            all_removed = set(subtree_ids)
+            for dep in dep_nodes:
+                all_removed.update(_collect_xml_ids(dep))
+            if _has_external_submix_refs(root, elem, dep_nodes, all_removed):
+                continue
+            removed_dests.update(_collect_outgoing_destinations(elem))
+            parent.remove(elem)
+            del parent_map[elem]
+            _remove_xml_nodes_and_empty_scenes(dep_nodes, parent_map)
+            _strip_dangling_disabled_sends(root, all_removed, parent_map)
+            surviving_ids -= subtree_ids
+            removed_names.append(str(elem.get("name") or elem.get("id") or "(unnamed)"))
+            changed = True
+    return removed_names, removed_dests
+
+
+def _prune_orphaned_vcas_xml(root: Any, removed_channel_ids: set[str]) -> list[str]:
+    structure = root.find("Structure")
+    if structure is None or not removed_channel_ids:
+        return []
+    dead_ids = set(removed_channel_ids)
+    removed_names: list[str] = []
+    changed = True
+    while changed:
+        changed = False
+        parent_map = {child: parent for parent in root.iter() for child in parent}
+        candidates: list[tuple[Any, Any]] = [
+            (trk, trk.find("Channel"))
+            for trk in list(structure.iter("Track"))
+            if trk in parent_map and _is_vca_track_elem(trk)
+        ] + [
+            (ch, ch)
+            for ch in list(structure.findall("Channel"))
+            if ch in parent_map and (ch.get("role") or "").strip().lower() == "vca"
+        ]
+        for elem, ch in candidates:
+            parent = parent_map.get(elem)
+            if parent is None or ch is None:
+                continue
+            dest = (ch.get("destination") or "").strip()
+            if not dest or dest not in dead_ids:
+                continue
+            subtree_ids = _collect_xml_ids(elem)
+            dep_nodes = _collect_submix_dependents(root, subtree_ids, parent_map)
+            all_removed = set(subtree_ids)
+            for dep in dep_nodes:
+                all_removed.update(_collect_xml_ids(dep))
+            if _has_external_submix_refs(root, elem, dep_nodes, all_removed):
+                ch.attrib.pop("destination", None)
+                continue
+            parent.remove(elem)
+            del parent_map[elem]
+            _remove_xml_nodes_and_empty_scenes(dep_nodes, parent_map)
+            dead_ids.update(all_removed)
+            removed_names.append(str(elem.get("name") or elem.get("id") or "(unnamed)"))
+            changed = True
+    for ch in structure.iter("Channel"):
+        if (ch.get("role") or "").strip().lower() == "vca" and (ch.get("destination") or "").strip() in dead_ids:
+            ch.attrib.pop("destination", None)
+    return removed_names
+
+
+def prune_dawproject_orphans_xml(
+    root: Any,
+    *,
+    remove_unused_buses: bool = True,
+    populated_folder_ids: set[str] | None = None,
+) -> tuple[list[str], list[str], list[str]]:
+    """Iteratively prune empty folders, orphaned submix buses, and dead VCA tracks to a fixed point.
+
+    When *remove_unused_buses* is ``False``, no folders, buses, or VCAs are pruned.
+    Preserves template FX folders (including Cubase-flattened FX folders) and FX return buses.
+    Works identically on both ``xml.etree.ElementTree`` and ``lxml.etree`` element trees.
+    """
+    structure = root.find("Structure")
+    if structure is None or not remove_unused_buses:
+        return [], [], []
+    fx_ctx = _build_fx_prune_ctx(root, structure)
+    pop_fids = frozenset(populated_folder_ids or ())
+    removed_folders: list[str] = []
+    removed_buses: list[str] = []
+    removed_vcas: list[str] = []
+    protected_organizers: set[Any] = set()
+    all_removed_ids: set[str] = set()
+    all_removed_dests: set[str] = set()
+    first_pass = True
+    changed = True
+    while changed:
+        changed = False
+        ids_before = _collect_xml_ids(root)
+        rf, r_dests = _prune_empty_folders_xml(root, fx_ctx, protected_organizers, pop_fids)
+        if first_pass:
+            protected_organizers = {
+                el for el in structure.iter("Track")
+                if _is_folder_elem(el) and el.findall("Track") and all(_is_vca_track_elem(c) for c in el.findall("Track"))
+            }
+            first_pass = False
+        if rf:
+            removed_folders.extend(rf)
+            all_removed_dests.update(r_dests)
+            changed = True
+        if all_removed_dests:
+            rb = prune_orphaned_submix_channels_xml(root, all_removed_dests)
+            if rb:
+                removed_buses.extend(rb)
+                changed = True
+        ids_after = _collect_xml_ids(root)
+        all_removed_ids |= (ids_before - ids_after)
+        rv = _prune_orphaned_vcas_xml(root, all_removed_ids)
+        if rv:
+            removed_vcas.extend(rv)
+            all_removed_ids |= (ids_after - _collect_xml_ids(root))
+            changed = True
+    return removed_folders, removed_buses, removed_vcas
 
 
 def _load_preview_leaf(
@@ -1611,6 +1908,8 @@ def _load_preview_dawproject(
     is_blank_project: bool,
     apply_trim_gain: bool,
     preferred_trim_plugin: str,
+    remove_unused_buses: bool = True,
+    populated_folder_ids: set[str] | None = None,
 ) -> tuple[DawProjectMixerMap, DawProjectTopologySummary]:
     if is_blank_project:
         from .dawproject_blank import build_blank_dawproject_bytes
@@ -1628,6 +1927,10 @@ def _load_preview_dawproject(
     path = Path(template_path)
     with zipfile.ZipFile(path, "r") as zf:
         root = ET.fromstring(read_dawproject_project_xml(zf))
+        if remove_unused_buses and populated_folder_ids:
+            prune_dawproject_orphans_xml(
+                root, remove_unused_buses=True, populated_folder_ids=populated_folder_ids,
+            )
         names_lc = {m.replace("\\", "/").lower(): m for m in zf.namelist()}
 
         def _read_member(rel: str) -> bytes | None:
@@ -1654,17 +1957,21 @@ def preview_dawproject_signal_flow(
     pan_law_db: float = -3.0,
     fader_ceiling_db: float = 6.0,
     is_blank_project: bool = False,
+    remove_unused_buses: bool = True,
     bus_fader_overrides: Mapping[str, float] | None = None,
     progress_cb: Callable[[int, int, str], None] | None = None,
     cancel_cb: Callable[[], bool] | None = None,
 ) -> SignalFlowGraph:
     """Compute an offline annotated DAWproject signal-flow preview from a ``.dawproject`` or blank session."""
     pref = normalize_dawproject_trim_plugin(trim_plugin)
+    pop_fids = {str(fid) for fid in assignments.values() if fid}
     mmap, topo = _load_preview_dawproject(
         template_path, session, folders,
         is_blank_project=is_blank_project,
         apply_trim_gain=apply_trim_gain,
         preferred_trim_plugin=pref,
+        remove_unused_buses=remove_unused_buses,
+        populated_folder_ids=pop_fids,
     )
     gs_mode = session.effective_gain_staging_mode()
     eff_mode = resolve_effective_gain_mode(

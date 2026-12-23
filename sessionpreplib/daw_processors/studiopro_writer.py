@@ -57,6 +57,14 @@ _AUTO_PARAM_UID_RE = re.compile(r"param:///AudioMixer/(\{[0-9A-Fa-f-]+\})/")
 _AUTO_ENV_URL_RE = re.compile(r"url=[\"']media:///(Envelopes/[^\"']+)[\"']")
 _KEEP_FOLDER_SENTINEL_RE = re.compile(r"\s*<MediaTrack\b[^>]*name=[\"']__sp_keep_folder__[\"'][^>]*/>\r?\n?")
 _VCA_CHANNEL_KINDS: frozenset[str] = frozenset({"AudioVCAChannel", "VCAChannel"})
+_PROTECTED_AUTO_CHANNEL_KINDS: frozenset[str] = frozenset({
+    "AudioEffectChannel",
+    "FXChannel",
+    "AudioOutputChannel",
+    "AudioTrackChannel",
+    "SynthChannel",
+    "InstrumentChannel",
+})
 _CHANNEL_TAGS: tuple[str, ...] = (
     "AudioTrackChannel",
     "AudioGroupChannel",
@@ -343,9 +351,9 @@ def rename_channels_by_uid(song_bytes: bytes, uid_to_names: Mapping[str, tuple[s
 
 
 def _protected_automation_folder_ids(song: songlib.SongSession, song_xml: str) -> set[str]:
-    """Return ``FolderTrack`` IDs holding non-VCA ``AutomationTrack`` lanes (e.g. FX return folders)."""
-    non_vca_uids = {
-        c.uid.lower() for c in song.channels if c.uid and c.kind not in _VCA_CHANNEL_KINDS
+    """Return ``FolderTrack`` IDs holding ``AutomationTrack`` lanes targeting FX/output/audio channels."""
+    protected_ch_uids = {
+        c.uid.lower() for c in song.channels if c.uid and c.kind in _PROTECTED_AUTO_CHANNEL_KINDS
     }
     protected: set[str] = set()
     for s, e, ot in find_balanced_blocks(song_xml, "AutomationTrack"):
@@ -353,7 +361,7 @@ def _protected_automation_folder_ids(song: songlib.SongSession, song_xml: str) -
         if not pf:
             continue
         targets = {m.group(1).lower() for m in _AUTO_PARAM_UID_RE.finditer(song_xml[s:e])}
-        if targets & non_vca_uids:
+        if targets & protected_ch_uids:
             protected.add(pf)
     return protected
 
@@ -410,8 +418,8 @@ def _cleanup_post_prune_automation(song_bytes: bytes) -> bytes:
     return buf.to_bytes()
 
 
-def prune_empty_folders_and_vcas_exact(song_bytes: bytes) -> tuple[bytes, int, int]:
-    """Prune empty folders, unused folder buses (exact-UID safe on duplicate bus names), and unused VCAs."""
+def prune_empty_folders_buses_and_vcas_exact(song_bytes: bytes) -> tuple[bytes, int, int, int]:
+    """Prune empty folders, cascading orphan buses (exact-UID safe on duplicate names), and unused VCAs."""
     song = songlib.SongSession.from_bytes(song_bytes)
     bus_chs = [c for c in song.channels if c.kind in ("AudioGroupChannel", "BusChannel") and c.uid]
     counts: dict[str, int] = {}
@@ -435,12 +443,22 @@ def prune_empty_folders_and_vcas_exact(song_bytes: bytes) -> tuple[bytes, int, i
     work_bytes = rename_channels_by_uid(song_bytes, sentinels) if sentinels else song_bytes
     work_bytes = _inject_folder_keep_sentinels(work_bytes, protected_fids)
     ed = songlib.SongSessionEditor.from_bytes(work_bytes)
-    ed.prune_empty_folders(prune_unused_folder_buses=True)
-    ed.prune_unused_vcas()
+    ed.prune_orphans(prune_unused_buses=True, prune_unused_vcas=True)
     res = ed.to_result(verify=False)
     cleaned = _cleanup_post_prune_automation(res.output_bytes)
     restored = rename_channels_by_uid(cleaned, originals) if originals else cleaned
-    return restored, int(res.summary.get("folders_pruned", 0)), int(res.summary.get("vcas_pruned", 0))
+    return (
+        restored,
+        int(res.summary.get("folders_pruned", 0)),
+        int(res.summary.get("buses_pruned", 0)),
+        int(res.summary.get("vcas_pruned", 0)),
+    )
+
+
+def prune_empty_folders_and_vcas_exact(song_bytes: bytes) -> tuple[bytes, int, int]:
+    """Prune empty folders, cascading orphan buses, and unused VCAs (legacy 3-tuple wrapper)."""
+    restored, folders_pruned, _buses_pruned, vcas_pruned = prune_empty_folders_buses_and_vcas_exact(song_bytes)
+    return restored, folders_pruned, vcas_pruned
 
 
 def retarget_channel_destinations_by_uid(

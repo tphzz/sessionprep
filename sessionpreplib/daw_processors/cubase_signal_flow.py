@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 import logging
 import math
@@ -553,14 +553,19 @@ def _next_unique_fid(base_fid: str, used_fids: set[str]) -> str:
     return cand
 
 
-def collect_cubase_assignable_folders(sess: CprSession) -> list[dict[str, Any]]:
-    """Return Phase 3 assignable Folder Tracks (plain & linked Group) plus standalone Group Channels."""
+def collect_cubase_assignable_folders(
+    sess: CprSession,
+    *,
+    preserve_bus_ids: Collection[str] = (),
+) -> list[dict[str, Any]]:
+    """Return assignable Folder Tracks, falling back to standalone Group Channels when folderless or preserved."""
     ch_by_idx = {ch.index: ch for ch in sess.channels}
     ch_by_uid = {ch.bus_uid: ch for ch in sess.channels if ch.bus_uid is not None and ch.bus_uid > 0}
     trk_by_idx = {t.index: t for t in sess.tracks}
     folders: list[dict[str, Any]] = []
     bound_group_indices: set[int] = set()
     used_fids: set[str] = set()
+    preserved = frozenset(preserve_bus_ids)
 
     def _seed_explicit(nodes: Sequence[CprFolderNode]) -> None:
         for node in nodes:
@@ -596,17 +601,22 @@ def collect_cubase_assignable_folders(sess: CprSession) -> list[dict[str, Any]]:
     _seed_explicit(sess.folders)
     _walk(sess.folders, None, None)
 
-    for ch in sess.channels:
-        if ch.channel_type != "group" or ch.index in bound_group_indices:
-            continue
-        folders.append({
-            "id": _next_unique_fid(f"group:{ch.index}", used_fids),
-            "name": ch.name or f"Group {ch.index + 1}", "folder_type": "aux",
-            "index": len(folders), "parent_id": None, "folder_path": [], "folder_selector": "",
-            "bus_channel_index": ch.index, "bus_uid": ch.bus_uid,
-            "bus_name": ch.name or f"Group {ch.index + 1}", "has_direct_bus": True,
-            "output_bus_name": _resolve_bus_output_name(ch, ch_by_uid), "color": "",
-        })
+    include_all_buses = not folders
+    if include_all_buses or preserved:
+        for ch in sess.channels:
+            if ch.channel_type != "group" or ch.index in bound_group_indices:
+                continue
+            base_gid = f"group:{ch.index}"
+            if not include_all_buses and base_gid not in preserved:
+                continue
+            folders.append({
+                "id": _next_unique_fid(base_gid, used_fids),
+                "name": ch.name or f"Group {ch.index + 1}", "folder_type": "aux",
+                "index": len(folders), "parent_id": None, "folder_path": [], "folder_selector": "",
+                "bus_channel_index": ch.index, "bus_uid": ch.bus_uid,
+                "bus_name": ch.name or f"Group {ch.index + 1}", "has_direct_bus": True,
+                "output_bus_name": _resolve_bus_output_name(ch, ch_by_uid), "color": "",
+            })
     if not folders:
         folders.append(_top_level_folder_dict())
     return folders
@@ -803,6 +813,15 @@ def _map_cubase_folders_to_mixer(
             folder_id_to_name[fid] = name_by_index[ch_idx]
         if bname:
             folder_id_to_bus[fid] = bname
+    # Preserve lookup for legacy saved .spsession assignments targeting standalone group:* IDs.
+    for ch in sess.channels:
+        if ch.channel_type != "group":
+            continue
+        gid = f"group:{ch.index}"
+        if ch.index in name_by_index:
+            folder_id_to_name.setdefault(gid, name_by_index[ch.index])
+        if ch.name:
+            folder_id_to_bus.setdefault(gid, ch.name)
     return folder_id_to_name, folder_id_to_bus
 
 

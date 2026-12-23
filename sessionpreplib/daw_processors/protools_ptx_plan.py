@@ -360,8 +360,10 @@ def _plan_groups_and_cleanup(
         apply_virtual_folder_groups(
             ptx, created_names, link_template_vcas=link_template_vcas, group_type=group_type,
         )
-    cleanup_plan = plan_empty_folders_and_vcas(ptx, remove_unused_aux_tracks=remove_unused_aux_tracks)
-    prune_preview_empty_branches(ptx, remove_unused_aux_tracks=remove_unused_aux_tracks)
+    if not remove_unused_aux_tracks:
+        return group_actions, EmptyTrackCleanupPlan((), (), {}, ())
+    cleanup_plan = plan_empty_folders_and_vcas(ptx, remove_unused_aux_tracks=True)
+    prune_preview_empty_branches(ptx, remove_unused_aux_tracks=True, plan=cleanup_plan)
     return group_actions, cleanup_plan
 
 

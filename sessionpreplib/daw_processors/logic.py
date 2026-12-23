@@ -33,6 +33,8 @@ from ..strip_silence import (
     compute_strip_regions_from_envelope,
 )
 from .dawproject_signal_flow import strip_known_audio_ext as _strip_known_audio_ext
+from .daw_topology_extractors import extract_logic_snapshot_from_bytes
+from .template_topology import evaluate_template_topology
 from .logic_audit import (
     SUPPORTED_LOGIC_FORMATS,
     LogicTemplateAudit,
@@ -532,7 +534,7 @@ class LogicDawProcessor(DawProcessor):
                 rates.append(sr)
         return rates
 
-    def _load_template_preview_base(self, opts: LogicStageOptions) -> tuple[LogicMixerMap, int, bool]:
+    def _load_template_preview_base(self, opts: LogicStageOptions) -> tuple[LogicMixerMap, int, bool, bytes]:
         from logicxkit.logic.services.arrange.project_copy import find_project
         from logicxkit.logic.services.regions.audio_regions import read_audio_regions
 
@@ -541,22 +543,50 @@ class LogicDawProcessor(DawProcessor):
         tpl_sr = logic_project_samplerate(proj, data=data, alternative=active_alt)
         has_audio = bool(read_audio_regions(data))
         mmap = logic_to_mixer_session(data, sample_rate=tpl_sr, apply_trim_gain=opts.apply_trim_gain)
-        return mmap, tpl_sr, has_audio
+        return mmap, tpl_sr, has_audio, data
+
+    def _apply_preview_hidden_flags(
+        self,
+        tracks: list[MixerTrack],
+        mmap: LogicMixerMap,
+        tpl_data: bytes,
+        records: list[_LogicLeafRecord],
+    ) -> list[MixerTrack]:
+        snap = extract_logic_snapshot_from_bytes(tpl_data, self._template_path)
+        assignments = {rec.entry_id: rec.folder_id for rec in records}
+        topo = evaluate_template_topology(snap, assignments, cleanup_enabled=True, auto_route_enabled=True)
+        hidden_nids = {nid for nid, plan in topo.plans_by_id.items() if plan.fate == "hidden_powered_off"}
+        if not hidden_nids:
+            return tracks
+        out: list[MixerTrack] = []
+        for mt in tracks:
+            oid = mmap.object_id_by_track_name.get(mt.name)
+            ow = mmap.owner_by_track_name.get(mt.name)
+            is_hidden = (
+                (oid is not None and f"stack:{oid}" in hidden_nids)
+                or (ow is not None and f"aux:{ow}" in hidden_nids)
+            )
+            out.append(replace(mt, is_inactive=True) if is_hidden else mt)
+        return out
 
     def _build_preview_mixer_map(
         self,
         records: list[_LogicLeafRecord],
         opts: LogicStageOptions,
         *,
-        base_info: tuple[LogicMixerMap, int, bool] | None = None,
+        base_info: tuple[LogicMixerMap, int, bool, bytes] | None = None,
     ) -> LogicMixerMap:
         if self._is_blank_project:
             return self._build_blank_preview_map(records, opts)
-        mmap, tpl_sr, has_audio = base_info if base_info is not None else self._load_template_preview_base(opts)
+        mmap, tpl_sr, has_audio, tpl_data = (
+            base_info if base_info is not None else self._load_template_preview_base(opts)
+        )
         eff_sr = resolve_target_logic_samplerate(
             self._record_sample_rates(records), template_sr=tpl_sr, has_existing_audio=has_audio
         )
         tracks = list(mmap.mixer.tracks)
+        if opts.hide_unused_stacks:
+            tracks = self._apply_preview_hidden_flags(tracks, mmap, tpl_data, records)
         idx = len(tracks)
         for rec in records:
             target_name = mmap.folder_id_to_track_name.get(rec.folder_id)
@@ -639,7 +669,7 @@ class LogicDawProcessor(DawProcessor):
             return None
         opts = self._stage_options_from_session(session)
         used_names: set[str] = {"stereo out", "output 1-2", "master"}
-        base_info: tuple[LogicMixerMap, int, bool] | None = None
+        base_info: tuple[LogicMixerMap, int, bool, bytes] | None = None
         if self._is_blank_project:
             used_names |= {
                 str(f.get("name", "")).strip().lower()
@@ -805,7 +835,112 @@ class LogicDawProcessor(DawProcessor):
         return data, placed, hidden_names, added_count
 
     @staticmethod
+    def _seed_active_logic_objects(
+        data: bytes,
+        lmap: LogicMixerMap,
+        all_stacks: list[Any],
+        arrange_tracks: list[dict[str, Any]],
+        populated_stack_oids: set[int],
+        extra_unused_oids: set[int],
+    ) -> tuple[set[int], set[int], set[str]]:
+        """Seed active arrange object IDs, active mixer owners, and template-fed input buses."""
+        key_to_oid = {int(t["key"]): int(t["object_id"]) for t in arrange_tracks}
+        stack_oids = {int(s.object_id) for s in all_stacks}
+        member_oids_all = {
+            key_to_oid[int(mk)] for st in all_stacks for mk, _nm in st.members if int(mk) in key_to_oid
+        }
+        non_stack_oids = [int(t["object_id"]) for t in arrange_tracks if int(t["object_id"]) not in stack_oids]
+        clean_ph = set(find_clean_placeholder_oids(data, non_stack_oids)) | extra_unused_oids
+
+        active_oids: set[int] = set(populated_stack_oids)
+        for st in all_stacks:
+            m_oids = [key_to_oid[int(mk)] for mk, _nm in st.members if int(mk) in key_to_oid]
+            if any(oid not in stack_oids and oid not in clean_ph for oid in m_oids):
+                active_oids.add(int(st.object_id))
+        for oid in non_stack_oids:
+            if oid not in member_oids_all and oid not in clean_ph:
+                active_oids.add(oid)
+
+        main_fed = {mt.output_bus for mt in lmap.mixer.tracks if mt.output_bus and mt.output_bus != LOGIC_STEREO_OUT_BUS_ID}
+        active_send_fed = {
+            s.destination_bus for mt in lmap.mixer.tracks for s in mt.sends
+            if not s.is_muted and s.destination_bus != LOGIC_STEREO_OUT_BUS_ID and (s.volume_db or -144.0) > -90.0
+        }
+        template_fed = main_fed | {
+            s.destination_bus for mt in lmap.mixer.tracks for s in mt.sends if not s.is_muted
+        }
+        active_owners: set[int] = set()
+        for mt in lmap.mixer.tracks:
+            mt_oid = lmap.object_id_by_track_name.get(mt.name)
+            ow = lmap.owner_by_track_name.get(mt.name)
+            if mt_oid is not None and mt_oid in active_oids and ow is not None:
+                active_owners.add(ow)
+            if (
+                mt.track_type == "Aux"
+                and mt.input_bus
+                and mt.input_bus not in main_fed
+                and mt.input_bus not in active_send_fed
+                and mt.output_bus
+                and mt.output_bus != LOGIC_STEREO_OUT_BUS_ID
+                and ow is not None
+            ):
+                active_owners.add(ow)
+                if mt_oid is not None:
+                    active_oids.add(mt_oid)
+        return active_oids, active_owners, template_fed
+
+    @staticmethod
+    def _propagate_active_logic_routing(
+        lmap: LogicMixerMap,
+        all_stacks: list[Any],
+        active_oids: set[int],
+        active_owners: set[int],
+    ) -> None:
+        stack_by_oid = {int(s.object_id): s for s in all_stacks}
+        mt_by_owner = {
+            ow: mt for mt in lmap.mixer.tracks if (ow := lmap.owner_by_track_name.get(mt.name)) is not None
+        }
+        owner_by_bus = {
+            mt.input_bus: ow for mt in lmap.mixer.tracks
+            if mt.input_bus and (ow := lmap.owner_by_track_name.get(mt.name)) is not None
+        }
+        oid_by_owner = {
+            ow: oid for nm, ow in lmap.owner_by_track_name.items()
+            if (oid := lmap.object_id_by_track_name.get(nm)) is not None
+        }
+        owner_by_oid = {oid: ow for ow, oid in oid_by_owner.items()}
+        changed = True
+        while changed:
+            changed = False
+            for oid in list(active_oids):
+                ow = owner_by_oid.get(oid)
+                if ow is not None and ow not in active_owners:
+                    active_owners.add(ow)
+                    changed = True
+                cur = stack_by_oid.get(oid)
+                while cur is not None and cur.parent is not None:
+                    p_oid = int(cur.parent)
+                    if p_oid not in active_oids:
+                        active_oids.add(p_oid)
+                        changed = True
+                    cur = stack_by_oid.get(p_oid)
+            for ow in list(active_owners):
+                mt = mt_by_owner.get(ow)
+                if mt is None:
+                    continue
+                targets = [mt.output_bus] + [s.destination_bus for s in mt.sends if not s.is_muted]
+                for bus in targets:
+                    dst_ow = owner_by_bus.get(bus) if bus else None
+                    if dst_ow is not None and dst_ow not in active_owners:
+                        active_owners.add(dst_ow)
+                        changed = True
+                        dst_oid = oid_by_owner.get(dst_ow)
+                        if dst_oid is not None and dst_oid not in active_oids:
+                            active_oids.add(dst_oid)
+
+    @classmethod
     def _hide_unused_template_stacks(
+        cls,
         data: bytes,
         populated_stack_oids: set[int],
         extra_unused_oids: list[int],
@@ -813,26 +948,35 @@ class LogicDawProcessor(DawProcessor):
         from logicxkit.logic.services.arrange.stacks import read_stacks, read_tracks
 
         all_stacks = read_stacks(data)
-        key_to_oid = {int(t["key"]): int(t["object_id"]) for t in read_tracks(data)}
-        stack_by_oid = {int(s.object_id): s for s in all_stacks}
-        active_stack_oids: set[int] = set(populated_stack_oids)
-        for st_oid in list(populated_stack_oids):
-            cur = stack_by_oid.get(st_oid)
-            while cur is not None and cur.parent is not None:
-                p_oid = int(cur.parent)
-                active_stack_oids.add(p_oid)
-                cur = stack_by_oid.get(p_oid)
+        arrange_tracks = read_tracks(data)
+        arrange_oids = {int(t["object_id"]) for t in arrange_tracks}
+        key_to_oid = {int(t["key"]): int(t["object_id"]) for t in arrange_tracks}
+        stack_oids = {int(s.object_id) for s in all_stacks}
+        lmap = logic_to_mixer_session(data, apply_trim_gain=False)
+        active_oids, active_owners, template_fed = cls._seed_active_logic_objects(
+            data, lmap, all_stacks, arrange_tracks, populated_stack_oids, set(extra_unused_oids),
+        )
+        cls._propagate_active_logic_routing(lmap, all_stacks, active_oids, active_owners)
+
         hide_oids = list(extra_unused_oids)
         hidden_names: list[str] = []
         for st in all_stacks:
-            if int(st.object_id) in active_stack_oids:
+            if int(st.object_id) in active_oids:
                 continue
             hide_oids.append(int(st.object_id))
             hidden_names.append(st.name)
             for m_key, _m_name in st.members:
                 m_oid = key_to_oid.get(int(m_key))
-                if m_oid is not None and m_oid not in active_stack_oids:
+                if m_oid is not None and m_oid not in active_oids:
                     hide_oids.append(m_oid)
+        for mt in lmap.mixer.tracks:
+            if mt.track_type != "Aux" or not mt.input_bus or mt.input_bus not in template_fed:
+                continue
+            oid = lmap.object_id_by_track_name.get(mt.name)
+            ow = lmap.owner_by_track_name.get(mt.name)
+            if oid is not None and oid in arrange_oids and oid not in stack_oids and ow not in active_owners:
+                hide_oids.append(oid)
+                hidden_names.append(mt.name)
         if hide_oids:
             data = hide_and_power_off_tracks(data, list(dict.fromkeys(hide_oids)))
         return data, hidden_names

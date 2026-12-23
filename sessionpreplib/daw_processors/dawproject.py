@@ -57,7 +57,7 @@ from .dawproject_signal_flow import (
     normalize_dawproject_channel_order_xml,
     normalize_dawproject_trim_plugin,
     patch_dawproject_channel_volumes_xml,
-    prune_orphaned_submix_channels_xml,
+    prune_dawproject_orphans_xml,
     read_dawproject_project_xml,
     resolve_dawproject_track_staging,
     resolve_dawproject_track_strip,
@@ -218,254 +218,9 @@ def _is_folder_xml_element(elem: Any) -> bool:
     return any(tok.strip().lower() == "tracks" for tok in raw.split(","))
 
 
-def _collect_dependent_timeline_nodes(root: Any, subtree_ids: set[str]) -> list[Any]:
-    """Return Arrangement/Scene timeline nodes referencing any ID in *subtree_ids*."""
-    if not subtree_ids:
-        return []
-    nodes: list[Any] = []
-    seen: set[Any] = set()
-    for node in root.xpath("//*[@track]"):
-        if node.get("track") in subtree_ids and node not in seen:
-            nodes.append(node)
-            seen.add(node)
-    for target in root.xpath("//Target[@parameter]"):
-        if target.get("parameter") in subtree_ids:
-            owner = target.getparent()
-            if owner is not None and owner not in seen:
-                nodes.append(owner)
-                seen.add(owner)
-    return nodes
-
-
-def _has_external_routing_ref(
-    root: Any,
-    folder_elem: Any,
-    dep_nodes: list[Any],
-    all_removed_ids: set[str],
-) -> bool:
-    """Return True when any surviving element outside *folder_elem*/*dep_nodes* references *all_removed_ids*."""
-    if not all_removed_ids:
-        return False
-    excluded = set(folder_elem.iter())
-    for dep in dep_nodes:
-        excluded.update(dep.iter())
-    for attr in ("destination", "reference"):
-        for node in root.xpath(f"//*[@{attr}]"):
-            if node in excluded:
-                continue
-            if (
-                attr == "destination"
-                and node.tag == "Channel"
-                and (node.get("role") or "").strip().lower() == "vca"
-            ):
-                continue
-            if node.get(attr) in all_removed_ids:
-                return True
-    return False
-
-
-def _remove_dependent_nodes(dep_nodes: list[Any]) -> None:
-    """Remove dependent timeline nodes and prune any ``<Scene>`` left with zero children."""
-    scenes_to_check: list[Any] = []
-    for node in dep_nodes:
-        parent = node.getparent()
-        if parent is None:
-            continue
-        parent.remove(node)
-        if parent.tag == "Scene":
-            scenes_to_check.append(parent)
-    for scene in scenes_to_check:
-        if len(scene) == 0 and scene.getparent() is not None:
-            scene.getparent().remove(scene)
-
-
-def _is_vca_xml_element(elem: Any) -> bool:
-    """Return True when an XML ``<Track>`` element is a VCA-only track (``Channel/@role='vca'``)."""
-    if _is_folder_xml_element(elem):
-        return False
-    ch = elem.find("Channel")
-    return ch is not None and (ch.get("role") or "").strip().lower() == "vca"
-
-
-def _is_prunable_vca_only_folder(
-    elem: Any,
-    child_tracks: list[Any],
-    other_folder_names: set[str],
-    *,
-    surviving_ids: set[str] | None = None,
-    protected_organizers: set[Any] | None = None,
-) -> bool:
-    """Return True when a folder holding only VCA tracks is an empty folder (not a VCA-organizer folder)."""
-    if not child_tracks:
-        return True
-    if protected_organizers and elem in protected_organizers:
-        return False
-    if elem.find("Channel") is None:
-        if len(child_tracks) > 1:
-            return False
-        if surviving_ids:
-            subtree_ids = {nid for nid in elem.xpath(".//@id") if nid}
-            for vca in child_tracks:
-                ch = vca.find("Channel")
-                dest = (ch.get("destination") or "").strip() if ch is not None else ""
-                if dest and dest in surviving_ids and dest not in subtree_ids:
-                    return False
-    folder_low = (elem.get("name") or "").strip().lower()
-    for vca in child_tracks:
-        vlow = (vca.get("name") or "").strip().lower()
-        for other in other_folder_names:
-            if other and other != folder_low and vlow in (f"{other}-vca", f"{other} vca", f"{other}_vca"):
-                return False
-    return True
-
-
-def _prune_empty_dawproject_folders(
-    root: Any,
-    *,
-    protected_organizers: set[Any] | None = None,
-) -> tuple[list[str], set[str]]:
-    """Remove empty folder ``<Track>`` subtrees (bottom-up) and their dangling XML references.
-
-    Preserves folders with non-VCA child tracks, dedicated VCA-organizer folders,
-    and folders (or dependent lanes) referenced externally via ``@destination`` / ``@reference``.
-    Returns ``(removed_folder_names, removed_channel_destinations)``.
-    """
-    structure = root.find("Structure")
-    if structure is None:
-        return [], set()
-    removed_names: list[str] = []
-    removed_dests: set[str] = set()
-    changed = True
-    while changed:
-        changed = False
-        all_folders = [el for el in structure.iter("Track") if el.getparent() is not None and _is_folder_xml_element(el)]
-        surviving_ids = {nid for nid in structure.xpath(".//@id") if nid}
-        for elem in reversed(all_folders):
-            if elem.getparent() is None:
-                continue
-            child_tracks = elem.findall("Track")
-            if any(not _is_vca_xml_element(child) for child in child_tracks):
-                continue
-            other_names = {
-                (f.get("name") or "").strip().lower()
-                for f in all_folders
-                if f is not elem and f.getparent() is not None
-            }
-            if not _is_prunable_vca_only_folder(
-                elem, child_tracks, other_names,
-                surviving_ids=surviving_ids, protected_organizers=protected_organizers,
-            ):
-                continue
-            subtree_ids = {nid for nid in elem.xpath(".//@id") if nid}
-            dep_nodes = _collect_dependent_timeline_nodes(root, subtree_ids)
-            all_removed_ids = set(subtree_ids)
-            for dep in dep_nodes:
-                all_removed_ids.update(nid for nid in dep.xpath(".//@id") if nid)
-            if _has_external_routing_ref(root, elem, dep_nodes, all_removed_ids):
-                continue
-            for ch in elem.iter("Channel"):
-                dest = (ch.get("destination") or "").strip()
-                if dest:
-                    removed_dests.add(dest)
-            for snd in elem.iter("Send"):
-                sdest = (snd.get("destination") or "").strip()
-                if sdest:
-                    removed_dests.add(sdest)
-            name = elem.get("name") or elem.get("id") or "(unnamed)"
-            elem.getparent().remove(elem)
-            _remove_dependent_nodes(dep_nodes)
-            surviving_ids -= subtree_ids
-            removed_names.append(name)
-            changed = True
-    return removed_names, removed_dests
-
-
-def _prune_orphaned_vca_tracks_xml(root: Any, removed_channel_ids: set[str]) -> list[str]:
-    """Prune orphaned ``Channel/@role='vca'`` tracks & standalone VCA channels, clearing stale IDREFs."""
-    structure = root.find("Structure")
-    if structure is None or not removed_channel_ids:
-        return []
-    dead_ids = set(removed_channel_ids)
-    removed_names: list[str] = []
-    changed = True
-    while changed:
-        changed = False
-        candidates: list[tuple[Any, Any]] = [
-            (trk, trk.find("Channel"))
-            for trk in structure.iter("Track")
-            if trk.getparent() is not None and _is_vca_xml_element(trk)
-        ] + [
-            (ch, ch)
-            for ch in structure.findall("Channel")
-            if ch.getparent() is not None and (ch.get("role") or "").strip().lower() == "vca"
-        ]
-        for elem, ch in candidates:
-            if elem.getparent() is None or ch is None:
-                continue
-            dest = (ch.get("destination") or "").strip()
-            if not dest or dest not in dead_ids:
-                continue
-            subtree_ids = {nid for nid in elem.xpath(".//@id") if nid}
-            dep_nodes = _collect_dependent_timeline_nodes(root, subtree_ids)
-            all_removed = set(subtree_ids)
-            for dep in dep_nodes:
-                all_removed.update(nid for nid in dep.xpath(".//@id") if nid)
-            if _has_external_routing_ref(root, elem, dep_nodes, all_removed):
-                if "destination" in ch.attrib:
-                    del ch.attrib["destination"]
-                continue
-            name = elem.get("name") or elem.get("id") or "(unnamed)"
-            elem.getparent().remove(elem)
-            _remove_dependent_nodes(dep_nodes)
-            dead_ids.update(all_removed)
-            removed_names.append(name)
-            changed = True
-    # Strip any remaining stale @destination on surviving role='vca' channels (e.g. folder-level VCA channels).
-    for ch in structure.iter("Channel"):
-        if (ch.get("role") or "").strip().lower() == "vca":
-            dest = (ch.get("destination") or "").strip()
-            if dest and dest in dead_ids:
-                del ch.attrib["destination"]
-    return removed_names
-
-
-def _prune_dawproject_orphans(root: Any, *, remove_unused_buses: bool) -> tuple[list[str], list[str]]:
+def _prune_dawproject_orphans(root: Any, *, remove_unused_buses: bool) -> tuple[list[str], list[str], list[str]]:
     """Iteratively prune empty folders, orphaned submix channels, and dead VCA tracks to a fixed point."""
-    structure = root.find("Structure")
-    if structure is None:
-        return [], []
-    removed_folders: list[str] = []
-    removed_buses: list[str] = []
-    protected_organizers: set[Any] = set()
-    all_removed_ids: set[str] = set()
-    first_pass = True
-    changed = True
-    while changed:
-        changed = False
-        ids_before = {nid for nid in root.xpath("//@id") if nid}
-        rf, r_dests = _prune_empty_dawproject_folders(root, protected_organizers=protected_organizers)
-        if first_pass:
-            protected_organizers = {
-                el for el in structure.iter("Track")
-                if el.getparent() is not None and _is_folder_xml_element(el)
-                and el.findall("Track") and all(_is_vca_xml_element(c) for c in el.findall("Track"))
-            }
-            first_pass = False
-        if rf:
-            removed_folders.extend(rf)
-            changed = True
-        if remove_unused_buses and r_dests:
-            rb = prune_orphaned_submix_channels_xml(root, r_dests)
-            if rb:
-                removed_buses.extend(rb)
-                changed = True
-        ids_after = {nid for nid in root.xpath("//@id") if nid}
-        all_removed_ids |= (ids_before - ids_after)
-        rv = _prune_orphaned_vca_tracks_xml(root, all_removed_ids)
-        if rv:
-            all_removed_ids |= (ids_after - {nid for nid in root.xpath("//@id") if nid})
-            changed = True
-    return removed_folders, removed_buses
+    return prune_dawproject_orphans_xml(root, remove_unused_buses=remove_unused_buses)
 
 
 def _make_lxml_element(tag: str, attrib: dict[str, str] | None = None) -> Any:
@@ -855,7 +610,7 @@ def _save_template(
     source: zipfile.ZipFile,
     root: Any,
     spec: _TemplateSaveSpec,
-) -> tuple[list[str], list[str], SignalFlowGraph | None]:
+) -> tuple[list[str], list[str], list[str], SignalFlowGraph | None]:
     """Append new tracks, prune empty folders/buses, apply VST3 trims/signal flow, and write ZIP."""
     from lxml import etree
 
@@ -894,7 +649,7 @@ def _save_template(
             fmt = "Stereo" if (out_tc.channels and out_tc.channels >= 2) else "Mono"
             leaf_xml_records.append((track.name or "", trk_el, out_tc, plan, fmt))
 
-        removed_folders, removed_buses = _prune_dawproject_orphans(
+        removed_folders, removed_buses, removed_vcas = _prune_dawproject_orphans(
             root, remove_unused_buses=opts.remove_unused_buses,
         )
         graph: SignalFlowGraph | None = None
@@ -910,7 +665,7 @@ def _save_template(
             stream, source, root, extra_blobs, spec.embedded_files,
             metadata_bytes=meta_bytes, progress=spec.progress,
         )
-    return removed_folders, removed_buses, graph
+    return removed_folders, removed_buses, removed_vcas, graph
 
 
 def _allocate_archive_audio_path(
@@ -1568,7 +1323,7 @@ class DawProjectDawProcessor(DawProcessor):
             path.parent.mkdir(parents=True, exist_ok=True)
             telemetry = save_spec.telemetry or _DawprojectPatchTelemetry()
             eff_spec = save_spec if save_spec.telemetry is not None else replace(save_spec, telemetry=telemetry)
-            removed_folders, removed_buses, graph = _save_template(template, root, eff_spec)
+            removed_folders, removed_buses, removed_vcas, graph = _save_template(template, root, eff_spec)
             if save_spec.progress is not None:
                 save_spec.progress.emit(1.0, f"Saved {path.name}")
             if graph is not None:
@@ -1590,6 +1345,8 @@ class DawProjectDawProcessor(DawProcessor):
                 results.append(DawCommandResult(DawCommand("remove_empty_folder", fname, {}), True))
             for bname in removed_buses:
                 results.append(DawCommandResult(DawCommand("remove_unused_bus", bname, {}), True))
+            for vname in removed_vcas:
+                results.append(DawCommandResult(DawCommand("remove_unused_vca", vname, {}), True))
             results.append(DawCommandResult(DawCommand("save_project", output_path, {}), True))
             log.info("DAWproject saved to %s", output_path)
         except Exception as exc:

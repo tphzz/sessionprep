@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field
 import logging
 import math
@@ -532,11 +532,16 @@ def _compute_vca_chain_state(song: songlib.SongSession) -> dict[str, tuple[float
     return result
 
 
-def collect_studiopro_assignable_folders(song: songlib.SongSession) -> list[dict[str, Any]]:
-    """Return Phase 3 assignable Folder Tracks (plain & bus-linked) plus standalone Group Buses."""
+def collect_studiopro_assignable_folders(
+    song: songlib.SongSession,
+    *,
+    preserve_bus_ids: Collection[str] = (),
+) -> list[dict[str, Any]]:
+    """Return assignable Folder Tracks, falling back to standalone Group Buses when folderless or preserved."""
     ch_by_uid = {ch.uid.lower(): ch for ch in song.channels if ch.uid}
     folder_tracks = [t for t in song.tracks if t.tag == "FolderTrack"]
     folder_by_tid = {t.track_id.lower(): t for t in folder_tracks if t.track_id}
+    preserved = frozenset(preserve_bus_ids)
 
     def _nearest_bus(trk: songlib.SongTrack) -> songlib.SongChannel | None:
         cur: songlib.SongTrack | None = trk
@@ -578,24 +583,29 @@ def collect_studiopro_assignable_folders(song: songlib.SongSession) -> list[dict
             "color": trk.color or "",
         })
 
-    for ch in song.channels:
-        if ch.kind not in _BUS_CHANNEL_KINDS:
-            continue
-        if ch.uid and ch.uid.lower() in bound_bus_uids:
-            continue
-        bname = (ch.label or ch.name or f"Bus {ch.index + 1}").strip()
-        folders.append({
-            "id": f"bus:{ch.uid or ch.index}",
-            "name": bname,
-            "folder_type": "aux",
-            "index": len(folders),
-            "parent_id": None,
-            "track_id": "",
-            "bus_channel_uid": ch.uid or "",
-            "bus_name": bname,
-            "has_direct_bus": True,
-            "color": ch.color or "",
-        })
+    include_all_buses = not folders
+    if include_all_buses or preserved:
+        for ch in song.channels:
+            if ch.kind not in _BUS_CHANNEL_KINDS:
+                continue
+            if ch.uid and ch.uid.lower() in bound_bus_uids:
+                continue
+            bid = f"bus:{ch.uid or ch.index}"
+            if not include_all_buses and bid not in preserved:
+                continue
+            bname = (ch.label or ch.name or f"Bus {ch.index + 1}").strip()
+            folders.append({
+                "id": bid,
+                "name": bname,
+                "folder_type": "aux",
+                "index": len(folders),
+                "parent_id": None,
+                "track_id": "",
+                "bus_channel_uid": ch.uid or "",
+                "bus_name": bname,
+                "has_direct_bus": True,
+                "color": ch.color or "",
+            })
     return folders
 
 
@@ -816,6 +826,16 @@ def _map_assignable_folders_to_mixer(
             folder_id_to_name[fid] = uid_to_mixer_name[buid]
         if bname:
             folder_id_to_bus[fid] = bname
+    # Preserve lookup for legacy saved .spsession assignments targeting standalone bus:* IDs.
+    for ch in song.channels:
+        if ch.kind not in _BUS_CHANNEL_KINDS:
+            continue
+        bid = f"bus:{ch.uid or ch.index}"
+        if ch.uid and ch.uid.lower() in uid_to_mixer_name:
+            folder_id_to_name.setdefault(bid, uid_to_mixer_name[ch.uid.lower()])
+        bname = (ch.label or ch.name or "").strip()
+        if bname:
+            folder_id_to_bus.setdefault(bid, bname)
     return folder_id_to_name, folder_id_to_bus
 
 

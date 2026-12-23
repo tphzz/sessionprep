@@ -53,6 +53,7 @@ from .reaper_rpp import (
     hex_color_to_peakcol,
     is_pure_vca_control_track,
     new_reaper_guid,
+    parse_auxrecv_audio_line,
     parse_rpp,
     read_project_group_names,
     read_track_all_group_bits,
@@ -66,9 +67,11 @@ from .reaper_rpp import (
     set_track_fader_db,
     set_track_group_field_bits,
     track_name,
+    track_volpan,
 )
 from .reaper_signal_flow import (
     ReaperStageOptions,
+    _track_is_muted,
     normalize_reaper_gain_mode,
     reaper_config_params,
     reaper_strip_silence_config_params,
@@ -355,19 +358,44 @@ def _collect_subtree_uids(node: RppTrackNode, out: set[str]) -> None:
         _collect_subtree_uids(child, out)
 
 
+def _is_fx_return_rpp_node(node: RppTrackNode, n_tracks: int) -> bool:
+    """Return True for template FX return tracks (all audio receives parked <= 1e-6, active fader)."""
+    recvs = node.chunk.find_lines("AUXRECV")
+    if not recvs or node.chunk.find_chunk("ITEM") is not None:
+        return False
+    amps = [parsed[2] for ln in recvs if (parsed := parse_auxrecv_audio_line(ln, n_tracks)) is not None]
+    if not amps or not all(a <= 1e-6 for a in amps):
+        return False
+    vol_db, _pan = track_volpan(node.chunk)
+    return vol_db > -90.0 and not _track_is_muted(node.chunk)
+
+
 def _subtree_has_active_content(
     node: RppTrackNode,
     protected_uids: set[str],
     *,
     subtree_uids: set[str] | None = None,
     vca_followers_by_lead: dict[str, set[str]] | None = None,
+    old_uid_by_index: dict[int, str] | None = None,
+    pruned_uids: set[str] | None = None,
 ) -> bool:
     if node.uid in protected_uids:
         return True
     if node.chunk.find_chunk("ITEM") is not None:
         return True
-    if not node.was_folder and not node.children and bool(node.chunk.find_lines("AUXRECV")):
-        return True
+    if not node.was_folder and not node.children:
+        recvs = node.chunk.find_lines("AUXRECV")
+        if recvs:
+            n_tracks = len(old_uid_by_index) if old_uid_by_index is not None else 10_000
+            if _is_fx_return_rpp_node(node, n_tracks):
+                return True
+            if old_uid_by_index is not None:
+                dead = pruned_uids or set()
+                live_srcs = [u for u in _valid_auxrecv_source_uids(recvs, old_uid_by_index) if u not in dead]
+                if live_srcs:
+                    return True
+            elif any(parse_auxrecv_audio_line(ln, n_tracks) is not None for ln in recvs):
+                return True
     if vca_followers_by_lead and subtree_uids is not None:
         if vca_followers_by_lead.get(node.uid, set()) - subtree_uids:
             return True
@@ -375,6 +403,7 @@ def _subtree_has_active_content(
         _subtree_has_active_content(
             child, protected_uids,
             subtree_uids=subtree_uids, vca_followers_by_lead=vca_followers_by_lead,
+            old_uid_by_index=old_uid_by_index, pruned_uids=pruned_uids,
         )
         for child in node.children
     )
@@ -386,6 +415,8 @@ def _prune_empty_rpp_folders(
     *,
     empty_entry_uids: set[str] | None = None,
     vca_followers_by_lead: dict[str, set[str]] | None = None,
+    old_uid_by_index: dict[int, str] | None = None,
+    pruned_uids: set[str] | None = None,
 ) -> tuple[list[RppTrackNode], list[str], set[str]]:
     """Prune template folders (including empty entry-point bus folders) with no active content."""
     removed_names: list[str] = []
@@ -402,6 +433,7 @@ def _prune_empty_rpp_folders(
                 if not _subtree_has_active_content(
                     nd, protected_uids,
                     subtree_uids=sub_uids, vca_followers_by_lead=vca_followers_by_lead,
+                    old_uid_by_index=old_uid_by_index, pruned_uids=pruned_uids,
                 ):
                     removed_names.append(track_name(nd.chunk) or nd.uid)
                     removed_uids.update(sub_uids)
@@ -418,16 +450,14 @@ def _valid_auxrecv_source_uids(
     recvs: list[RppLine],
     old_uid_by_index: dict[int, str],
 ) -> list[str]:
+    """Return source track UIDs for main audio (ch 1/2) ``AUXRECV`` lines, filtering sidechain/MIDI."""
+    n_tracks = len(old_uid_by_index)
     uids: list[str] = []
     for ln in recvs:
-        toks = ln.tokens
-        if len(toks) < 2:
+        parsed = parse_auxrecv_audio_line(ln, n_tracks)
+        if parsed is None:
             continue
-        try:
-            src_idx = int(toks[1])
-        except ValueError:
-            continue
-        uid = old_uid_by_index.get(src_idx)
+        uid = old_uid_by_index.get(parsed[0])
         if uid is not None:
             uids.append(uid)
     return uids
@@ -438,10 +468,11 @@ def _prune_orphaned_rpp_buses(
     old_uid_by_index: dict[int, str],
     removed_uids: set[str],
 ) -> tuple[list[RppTrackNode], list[str], set[str]]:
-    """Iteratively prune template receive-only buses whose upstream feeders were all pruned."""
+    """Iteratively prune template receive-only buses whose upstream audio feeders were all pruned."""
     removed_names: list[str] = []
     if not removed_uids:
         return roots, removed_names, set(removed_uids)
+    n_tracks = len(old_uid_by_index)
     pruned = set(removed_uids)
     changed = True
     while changed:
@@ -454,7 +485,12 @@ def _prune_orphaned_rpp_buses(
                 if nd.children:
                     nd.children = _walk(nd.children)
                 recvs = nd.chunk.find_lines("AUXRECV")
-                if recvs and not nd.children and nd.chunk.find_chunk("ITEM") is None:
+                if (
+                    recvs
+                    and not nd.children
+                    and nd.chunk.find_chunk("ITEM") is None
+                    and not _is_fx_return_rpp_node(nd, n_tracks)
+                ):
                     valid_src_uids = _valid_auxrecv_source_uids(recvs, old_uid_by_index)
                     if valid_src_uids and all(uid in pruned for uid in valid_src_uids):
                         removed_names.append(track_name(nd.chunk) or nd.uid)
@@ -931,6 +967,7 @@ def _prune_template_orphans(
         tree, rf, rf_uids = _prune_empty_rpp_folders(
             tree, protected_uids | linked_vca_uids,
             empty_entry_uids=ctx.empty_entry_uids, vca_followers_by_lead=vca_followers,
+            old_uid_by_index=ctx.old_uid_by_idx, pruned_uids=all_pruned_uids,
         )
         if rf or rf_uids:
             removed_folders.extend(rf)

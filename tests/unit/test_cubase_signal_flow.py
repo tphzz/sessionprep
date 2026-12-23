@@ -193,11 +193,24 @@ def test_cubase_assignable_folders_tggf_inherited_subfolder_and_standalone_group
     assert by_name["PlainTop"]["folder_type"] == "basic"
     assert by_name["PlainTop"]["bus_name"] == ""
 
-    # Standalone Group Channels appear as folder_type="aux"; linked DRM_GRP is not duplicated
+    # When folders exist, primary assignable list excludes standalone Group Channels (shown in Downstream Buses section)
     assert "DRM_GRP" not in by_name
-    assert by_name["BASS_BUS"]["folder_type"] == "aux"
-    assert by_name["BASS_BUS"]["bus_name"] == "BASS_BUS"
-    assert by_name["MIX BUS"]["folder_type"] == "aux"
+    assert "BASS_BUS" not in by_name
+    assert "MIX BUS" not in by_name
+
+    # Bus-only template with zero folders falls back to exposing standalone Group Channels directly
+    bus_only_req = OfflineCprWriteRequest(
+        sample_rate=48000.0,
+        bit_depth=24,
+        group_channels=(
+            OfflineGroupChannelRequest(name="MIX BUS", channels=2, output_bus="Stereo Out"),
+            OfflineGroupChannelRequest(name="BASS_BUS", channels=2, output_bus="MIX BUS"),
+        ),
+    )
+    bus_only_bytes, _ = build_offline_cpr_bytes(bus_only_req)
+    bus_only_by_name = {f["name"]: f for f in collect_cubase_assignable_folders(CprSession.from_bytes(bus_only_bytes))}
+    assert bus_only_by_name["BASS_BUS"]["folder_type"] == "aux"
+    assert bus_only_by_name["MIX BUS"]["folder_type"] == "aux"
 
 
 def test_cubase_mixer_map_vca_cascade_sends_pre_gain_and_pan_law() -> None:
@@ -272,14 +285,18 @@ def test_cubase_signal_flow_pre_gain_never_blocked_by_slot1_vst3_and_respects_ce
         sample_rate=48000.0,
         bit_depth=24,
         pan_law_code=6,
-        folders=(OfflineFolderRequest(name="Drums"),),
+        folders=(OfflineFolderRequest(name="Drums"), OfflineFolderRequest(name="Bass")),
         group_channels=(
             OfflineGroupChannelRequest(name="MixBus", channels=2, output_bus="Stereo Out", inserts=(comp,)),
+            OfflineGroupChannelRequest(name="DrumSub", channels=2, output_bus="MixBus", inserts=(comp,)),
             OfflineGroupChannelRequest(
                 name="Drums", channels=2, folder="Drums", link_to_folder=True,
+                output_bus="DrumSub", inserts=(comp,),
+            ),
+            OfflineGroupChannelRequest(
+                name="Bass", channels=2, folder="Bass", link_to_folder=True,
                 output_bus="MixBus", inserts=(comp,),
             ),
-            OfflineGroupChannelRequest(name="DrumSub", channels=2, output_bus="MixBus", inserts=(comp,)),
         ),
     )
     cpr_bytes, _ = build_offline_cpr_bytes(req)
@@ -305,8 +322,9 @@ def test_cubase_signal_flow_pre_gain_never_blocked_by_slot1_vst3_and_respects_ce
     proc.fetch(sess)
     folders = sess.daw_state["cubase_0"]["folders"]
     drums_fid = next(f["id"] for f in folders if f["name"] == "Drums")
-    sub_fid = next(f["id"] for f in folders if f["name"] == "DrumSub")
-    sess.daw_state["cubase_0"]["assignments"] = {"e1": drums_fid, "e2": drums_fid, "e3": sub_fid}
+    bass_fid = next(f["id"] for f in folders if f["name"] == "Bass")
+    assert not any(f["name"] == "DrumSub" for f in folders)
+    sess.daw_state["cubase_0"]["assignments"] = {"e1": drums_fid, "e2": drums_fid, "e3": bass_fid}
 
     graph = proc.preview_signal_flow(sess)
     assert graph is not None

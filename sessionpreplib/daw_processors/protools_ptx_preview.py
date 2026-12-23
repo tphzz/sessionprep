@@ -26,13 +26,27 @@ from ..ptx import (
 )
 from .protools_ptx import (
     GAIN_MODE_CLIP_AND_FADER,
+    EmptyTrackCleanupPlan,
     ProToolsTrackStaging,
+    _build_bus_family_map,
     _find_folder_vca,
     log_ptx_audit_caveats,
     plan_empty_folders_and_vcas,
     plan_folder_groups_and_vcas,
     resolve_protools_track_staging,
     resolve_protools_trim_availability,
+)
+from .template_audit_cache import (
+    file_stat_signature,
+    get_cached_template_snapshot,
+    store_cached_template_snapshot,
+)
+from .template_topology import (
+    MASTER_NODE_ID,
+    DawTemplateNode,
+    DawTemplateSnapshot,
+    NodeKind,
+    build_blank_topology_snapshot,
 )
 
 
@@ -76,7 +90,7 @@ def resolve_ancestor_routing_bus(ptx: PtxSession, folder: PtxTrack) -> str | Non
 _resolve_ancestor_routing_bus = resolve_ancestor_routing_bus
 
 
-def _trace_output_chain(ptx: PtxSession, start: PtxTrack, max_hops: int = 4) -> str:
+def _trace_output_chain(ptx: PtxSession, start: PtxTrack) -> str:
     by_input: dict[str, PtxTrack] = {}
     for trk in ptx.tracks:
         if trk.track_type in ("RoutingFolder", "Aux") and trk.input_path:
@@ -84,16 +98,319 @@ def _trace_output_chain(ptx: PtxSession, start: PtxTrack, max_hops: int = 4) -> 
     chain: list[str] = []
     cur: PtxTrack | None = start
     seen: set[str] = {start.name.lower()}
-    for _ in range(max_hops):
-        if cur is None or cur.main_output is None:
+    while cur is not None and cur.main_output is not None and cur.main_output.name:
+        out_name = cur.main_output.name
+        nxt = by_input.get(out_name.lower())
+        if nxt is None:
+            if cur.main_output.kind != "bus" or out_name.lower() not in seen:
+                chain.append(out_name)
             break
-        nxt = by_input.get(cur.main_output.name.lower())
-        if nxt is None or nxt.name.lower() in seen:
+        if nxt.name.lower() in seen:
             break
         seen.add(nxt.name.lower())
         chain.append(nxt.name)
         cur = nxt
-    return ("→ " + " → ".join(chain)) if chain else ""
+    return ("\u2192 " + " \u2192 ".join(chain)) if chain else ""
+
+
+def _ptx_master_output_name(ptx: PtxSession) -> str:
+    for trk in ptx.tracks:
+        if trk.track_type == "Master" and trk.main_output and trk.main_output.name:
+            return trk.main_output.name
+    for trk in ptx.tracks:
+        if trk.main_output and trk.main_output.kind == "output" and trk.main_output.name:
+            return trk.main_output.name
+    return "Out 1-2"
+
+
+def _ptx_node_id(trk: PtxTrack) -> str:
+    if trk.uuid_braced:
+        return trk.uuid_braced
+    prefix = "vca" if trk.track_type == "Vca" else ("aux" if trk.track_type == "Aux" else "folder")
+    return f"{prefix}:{trk.index}:{trk.name}"
+
+
+def _ptx_classify_fx_and_content(
+    ptx: PtxSession,
+) -> tuple[set[str], set[str], set[str]]:
+    """Return ``(fx_folder_lows, fx_aux_lows, content_folder_lows)`` from pre-existing children."""
+    folder_types = ("RoutingFolder", "BasicFolder")
+    direct_aux_children: dict[str, list[str]] = {}
+    content_folders: set[str] = set()
+    parent_of = {t.name.lower(): t.parent_folder_name.lower() for t in ptx.tracks if t.parent_folder_name}
+    for trk in ptx.tracks:
+        p_low = trk.parent_folder_name.lower() if trk.parent_folder_name else ""
+        if not p_low:
+            continue
+        if trk.track_type == "Aux":
+            direct_aux_children.setdefault(p_low, []).append(trk.name.lower())
+        elif trk.track_type not in (*folder_types, "Vca"):
+            cur = p_low
+            while cur:
+                content_folders.add(cur)
+                cur = parent_of.get(cur, "")
+    fx_folders = {f for f, auxes in direct_aux_children.items() if auxes and f not in content_folders}
+    fx_auxes = {a for f in fx_folders for a in direct_aux_children[f]}
+    return fx_folders, fx_auxes, content_folders
+
+
+def _ptx_resolve_bus_target(
+    ref: PtxSignalPathRef | None,
+    input_to_nid: Mapping[str, str],
+    bus_family: Mapping[str, set[str]],
+    master_name_lc: str,
+) -> str | None:
+    if ref is None or not ref.name:
+        return None
+    low = ref.name.lower()
+    if low in input_to_nid:
+        return input_to_nid[low]
+    for fam_bus in bus_family.get(low, ()):
+        if fam_bus in input_to_nid:
+            return input_to_nid[fam_bus]
+    if low == master_name_lc or ref.kind != "bus":
+        return MASTER_NODE_ID
+    return None
+
+
+def _ptx_build_vca_nodes(
+    ptx: PtxSession,
+    id_by_name_lc: Mapping[str, str],
+    folder_vca_targets: Mapping[str, list[str]],
+    nodes_by_id: dict[str, DawTemplateNode],
+    nodes_by_name: dict[str, DawTemplateNode],
+) -> tuple[str, ...]:
+    group_members: dict[str, set[str]] = {}
+    controlled_vcas: set[str] = set()
+    for grp in ptx.groups:
+        if grp.name == "<ALL>" or not grp.vca_track_name:
+            continue
+        v_low = grp.vca_track_name.lower()
+        m_ids = {id_by_name_lc[m.lower()] for m in grp.member_names if m.lower() in id_by_name_lc}
+        group_members.setdefault(v_low, set()).update(m_ids)
+        controlled_vcas.update(m.lower() for m in grp.member_names)
+
+    ordered_vcas: list[str] = []
+    for trk in ptx.tracks:
+        if trk.track_type != "Vca":
+            continue
+        low = trk.name.lower()
+        nid = _ptx_node_id(trk)
+        parent_nid = id_by_name_lc.get(trk.parent_folder_name.lower()) if trk.parent_folder_name else None
+        controlled = set(group_members.get(low, ())) | set(folder_vca_targets.get(low, ()))
+        is_prunable = bool(controlled) or (low in controlled_vcas) or (parent_nid is not None)
+        node = DawTemplateNode(
+            node_id=nid,
+            name=trk.name,
+            node_kind="vca",
+            parent_id=parent_nid,
+            vca_controlled_ids=tuple(sorted(controlled)),
+            is_prunable=is_prunable,
+            role_label="VCA",
+        )
+        nodes_by_id[nid] = node
+        nodes_by_name.setdefault(low, node)
+        ordered_vcas.append(nid)
+    return tuple(ordered_vcas)
+
+
+@dataclass(frozen=True, slots=True)
+class _PtxGraphIndex:
+    bus_family: Mapping[str, set[str]]
+    id_by_name_lc: Mapping[str, str]
+    input_to_nid: Mapping[str, str]
+    master_name: str
+    master_name_lc: str
+    main_fed: frozenset[str]
+    send_fed: frozenset[str]
+    fx_folders: frozenset[str]
+    fx_auxes: frozenset[str]
+    content_folders: frozenset[str]
+
+
+def _ptx_build_graph_index(ptx: PtxSession) -> _PtxGraphIndex:
+    bus_family = _build_bus_family_map(ptx)
+    master_name = _ptx_master_output_name(ptx)
+    master_name_lc = master_name.lower()
+    fx_folders, fx_auxes, content_folders = _ptx_classify_fx_and_content(ptx)
+    id_by_name_lc: dict[str, str] = {}
+    input_to_nid: dict[str, str] = {}
+    for trk in ptx.tracks:
+        if trk.track_type in ("RoutingFolder", "BasicFolder", "Aux", "Vca"):
+            nid = _ptx_node_id(trk)
+            id_by_name_lc.setdefault(trk.name.lower(), nid)
+            if trk.track_type in ("RoutingFolder", "Aux") and trk.input_path and trk.input_path.name:
+                input_to_nid.setdefault(trk.input_path.name.lower(), nid)
+    main_fed: set[str] = set()
+    send_fed: set[str] = set()
+    for trk in ptx.tracks:
+        if trk.track_type == "Vca":
+            continue
+        out_nid = _ptx_resolve_bus_target(trk.main_output, input_to_nid, bus_family, master_name_lc)
+        if out_nid and out_nid != MASTER_NODE_ID:
+            main_fed.add(out_nid)
+        for s in trk.sends:
+            if not s.is_muted:
+                s_nid = _ptx_resolve_bus_target(s.destination, input_to_nid, bus_family, master_name_lc)
+                if s_nid and s_nid != MASTER_NODE_ID:
+                    send_fed.add(s_nid)
+    return _PtxGraphIndex(
+        bus_family=bus_family,
+        id_by_name_lc=id_by_name_lc,
+        input_to_nid=input_to_nid,
+        master_name=master_name,
+        master_name_lc=master_name_lc,
+        main_fed=frozenset(main_fed),
+        send_fed=frozenset(send_fed),
+        fx_folders=frozenset(fx_folders),
+        fx_auxes=frozenset(fx_auxes),
+        content_folders=frozenset(content_folders),
+    )
+
+
+def _ptx_split_sends(trk: PtxTrack, idx: _PtxGraphIndex) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    active: list[str] = []
+    parked: list[str] = []
+    for s in trk.sends:
+        tgt = _ptx_resolve_bus_target(s.destination, idx.input_to_nid, idx.bus_family, idx.master_name_lc)
+        if tgt is None or tgt == MASTER_NODE_ID:
+            continue
+        (parked if s.is_muted else active).append(tgt)
+    return tuple(active), tuple(parked)
+
+
+def _ptx_make_folder_node(
+    ptx: PtxSession,
+    trk: PtxTrack,
+    idx: _PtxGraphIndex,
+    folder_vca_targets: dict[str, list[str]],
+) -> DawTemplateNode:
+    nid = _ptx_node_id(trk)
+    low = trk.name.lower()
+    is_routing = trk.track_type == "RoutingFolder"
+    parent_nid = idx.id_by_name_lc.get(trk.parent_folder_name.lower()) if trk.parent_folder_name else None
+    out_nid = _ptx_resolve_bus_target(trk.main_output, idx.input_to_nid, idx.bus_family, idx.master_name_lc)
+    act_sends, parked_sends = _ptx_split_sends(trk, idx)
+    resolved_bus = resolve_ancestor_routing_bus(ptx, trk)
+    resolved_nid = idx.input_to_nid.get(resolved_bus.lower()) if resolved_bus else None
+    vca = _find_folder_vca(ptx, trk.name)
+    vca_name = vca.name if vca is not None else None
+    if vca_name:
+        folder_vca_targets.setdefault(vca_name.lower(), []).append(nid)
+    nkind: NodeKind = "fx_folder" if low in idx.fx_folders else ("routing_folder" if is_routing else "basic_folder")
+    in_bus = trk.input_path.name if (is_routing and trk.input_path) else None
+    role_lbl = "FX Folder" if nkind == "fx_folder" else (f"Bus: {in_bus}" if in_bus else "Basic Folder")
+    return DawTemplateNode(
+        node_id=nid,
+        name=trk.name,
+        node_kind=nkind,
+        parent_id=parent_nid,
+        input_bus=in_bus,
+        resolved_routing_target=resolved_nid,
+        resolved_routing_label=resolved_bus,
+        main_output_target=out_nid,
+        active_send_targets=act_sends,
+        parked_send_targets=parked_sends,
+        vca_track=vca_name,
+        has_preexisting_content=(low in idx.content_folders),
+        raw_folder_type="routing" if is_routing else "basic",
+        bus_name=in_bus or (resolved_bus or ""),
+        role_label=role_lbl,
+    )
+
+
+def _ptx_make_aux_node(trk: PtxTrack, idx: _PtxGraphIndex) -> DawTemplateNode | None:
+    if trk.input_path is None or trk.input_path.kind != "bus" or not trk.input_path.name:
+        return None
+    nid = _ptx_node_id(trk)
+    low = trk.name.lower()
+    parent_nid = idx.id_by_name_lc.get(trk.parent_folder_name.lower()) if trk.parent_folder_name else None
+    out_nid = _ptx_resolve_bus_target(trk.main_output, idx.input_to_nid, idx.bus_family, idx.master_name_lc)
+    act_sends, parked_sends = _ptx_split_sends(trk, idx)
+    is_fx = low in idx.fx_auxes
+    is_parallel = (
+        not is_fx
+        and nid not in idx.main_fed
+        and nid in idx.send_fed
+        and out_nid is not None
+        and (trk.volume_db is None or trk.volume_db <= -90.0 or trk.is_muted)
+    )
+    return DawTemplateNode(
+        node_id=nid,
+        name=trk.name,
+        node_kind="fx_bus" if is_fx else "bus",
+        parent_id=parent_nid,
+        input_bus=trk.input_path.name,
+        main_output_target=out_nid,
+        active_send_targets=act_sends,
+        parked_send_targets=parked_sends,
+        is_parallel_parked=is_parallel,
+        raw_folder_type="aux",
+        bus_name=trk.input_path.name,
+        role_label="FX Bus" if is_fx else ("Parallel Bus" if is_parallel else "Aux Bus"),
+    )
+
+
+def _build_protools_snapshot(ptx: PtxSession, ptxt_path: str) -> DawTemplateSnapshot:
+    idx = _ptx_build_graph_index(ptx)
+    nodes_by_id: dict[str, DawTemplateNode] = {}
+    nodes_by_name: dict[str, DawTemplateNode] = {}
+    ordered_folders: list[str] = []
+    ordered_buses: list[str] = []
+    folder_vca_targets: dict[str, list[str]] = {}
+
+    for trk in ptx.tracks:
+        if trk.track_type in ("RoutingFolder", "BasicFolder"):
+            node = _ptx_make_folder_node(ptx, trk, idx, folder_vca_targets)
+            nodes_by_id[node.node_id] = node
+            nodes_by_name[node.name.lower()] = node
+            ordered_folders.append(node.node_id)
+        elif trk.track_type == "Aux":
+            aux_node = _ptx_make_aux_node(trk, idx)
+            if aux_node is not None:
+                nodes_by_id[aux_node.node_id] = aux_node
+                nodes_by_name.setdefault(aux_node.name.lower(), aux_node)
+                ordered_buses.append(aux_node.node_id)
+
+    ordered_vcas = _ptx_build_vca_nodes(ptx, idx.id_by_name_lc, folder_vca_targets, nodes_by_id, nodes_by_name)
+    return DawTemplateSnapshot(
+        daw_mode="protools",
+        template_path=ptxt_path,
+        master_name=_ptx_master_output_name(ptx),
+        nodes_by_id=nodes_by_id,
+        nodes_by_name=nodes_by_name,
+        ordered_folder_ids=tuple(ordered_folders),
+        ordered_bus_ids=tuple(ordered_buses),
+        ordered_vca_ids=ordered_vcas,
+        supports_deletion=True,
+        audit=ptx.audit(),
+    )
+
+
+def extract_protools_template_snapshot(
+    ptxt_path: str | Path,
+    *,
+    ptx: PtxSession | None = None,
+) -> DawTemplateSnapshot:
+    """Parse (or reuse cached) ``DawTemplateSnapshot`` for a Pro Tools ``.ptxt`` / ``.ptx`` template."""
+    path = Path(ptxt_path)
+    if ptx is None:
+        sig = file_stat_signature(path)
+        if sig is not None:
+            cached = get_cached_template_snapshot("protools_topo", sig)
+            if isinstance(cached, DawTemplateSnapshot):
+                return cached
+        loaded = PtxSession.from_file(path)
+        snap = _build_protools_snapshot(loaded, str(path))
+        if sig is not None:
+            store_cached_template_snapshot("protools_topo", sig, snap)
+        return snap
+    return _build_protools_snapshot(ptx, str(path))
+
+
+def extract_blank_protools_snapshot(folders: list[dict[str, Any]]) -> DawTemplateSnapshot:
+    """Build a :class:`DawTemplateSnapshot` for Blank Pro Tools Project mode."""
+    return build_blank_topology_snapshot("protools", "Out 1-2", folders, supports_deletion=True)
 
 
 def inspect_protools_template_topology(ptxt_path: str | Path) -> TemplateTopologySummary:
@@ -332,9 +649,17 @@ def load_preview_leaf(
 _load_preview_leaf = load_preview_leaf
 
 
-def prune_preview_empty_branches(ptx: PtxSession, *, remove_unused_aux_tracks: bool) -> None:
+def prune_preview_empty_branches(
+    ptx: PtxSession,
+    *,
+    remove_unused_aux_tracks: bool,
+    plan: EmptyTrackCleanupPlan | None = None,
+) -> None:
     """Mirror Create's empty-folder/VCA/orphaned-Aux cleanup on the in-memory preview session."""
-    plan = plan_empty_folders_and_vcas(ptx, remove_unused_aux_tracks=remove_unused_aux_tracks)
+    if plan is None:
+        if not remove_unused_aux_tracks:
+            return
+        plan = plan_empty_folders_and_vcas(ptx, remove_unused_aux_tracks=True)
     removed = {
         t.name.lower()
         for t in (*plan.empty_folders, *plan.unused_vcas, *plan.orphaned_auxes)

@@ -87,6 +87,8 @@ from .cubase_writer import (
     rgb_hex_to_argb_u32,
     stage_cubase_wav,
 )
+from .daw_topology_extractors import _cpr_walk_folder_specs, extract_cubase_snapshot_from_session
+from .template_topology import evaluate_template_topology
 
 log = logging.getLogger(__name__)
 
@@ -392,13 +394,14 @@ class CubaseDawProcessor(DawProcessor):
         ignore_cache: bool = False,
     ) -> SessionContext:
         del ignore_cache
+        prev = session.daw_state.get(self.id, {})
+        prev_assigned = frozenset((prev.get("assignments") or {}).values())
         if self._is_blank_project:
             folders = _blank_project_folders(session)
         else:
             sess = CprSession.open(self._template_path, allow_legacy=False)
-            folders = collect_cubase_assignable_folders(sess)
+            folders = collect_cubase_assignable_folders(sess, preserve_bus_ids=prev_assigned)
 
-        prev = session.daw_state.get(self.id, {})
         valid_ids = {f["id"] for f in folders}
         assignments = {eid: fid for eid, fid in (prev.get("assignments") or {}).items() if fid in valid_ids}
         old_order = prev.get("track_order") or {}
@@ -679,6 +682,31 @@ class CubaseDawProcessor(DawProcessor):
             pan_law_db=CUBASE_DEFAULT_PAN_LAW_DB,
         )
 
+    def _prune_preview_tracks(
+        self,
+        tracks: list[MixerTrack],
+        sess: CprSession,
+        mmap: CubaseMixerMap,
+        records: list[_CubaseLeafRecord],
+        opts: CubaseStageOptions,
+    ) -> list[MixerTrack]:
+        snap = extract_cubase_snapshot_from_session(sess, self._template_path)
+        assignments = {rec.entry_id: rec.folder_id for rec in records}
+        topo = evaluate_template_topology(
+            snap, assignments, cleanup_enabled=True, auto_route_enabled=opts.auto_route_folders,
+        )
+        dropped_nids = {nid for nid, plan in topo.plans_by_id.items() if plan.fate in ("pruned_empty", "pruned_orphan")}
+        if not dropped_nids:
+            return tracks
+        _specs, ch_idx_to_fid = _cpr_walk_folder_specs(sess)
+        kept: list[MixerTrack] = []
+        for mt in tracks:
+            ch_idx = mmap.channel_index_by_name.get(mt.name)
+            nid = ch_idx_to_fid.get(ch_idx, f"group:{ch_idx}") if ch_idx is not None else None
+            if nid not in dropped_nids:
+                kept.append(mt)
+        return kept
+
     def _build_template_preview_map(
         self,
         sess: CprSession,
@@ -693,6 +721,8 @@ class CubaseDawProcessor(DawProcessor):
         )
         mmap = cubase_to_mixer_session(sess, sample_rate=eff_sr, apply_trim_gain=opts.apply_trim_gain)
         tracks = list(mmap.mixer.tracks)
+        if opts.remove_empty_folders:
+            tracks = self._prune_preview_tracks(tracks, sess, mmap, records, opts)
         idx = len(tracks)
         for rec in records:
             target_name = mmap.folder_id_to_track_name.get(rec.folder_id) if opts.auto_route_folders else None

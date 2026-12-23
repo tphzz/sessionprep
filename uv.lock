@@ -777,7 +777,7 @@ requires-dist = [
     { name = "pyside6", marker = "extra == 'gui'", specifier = ">=6.10.2" },
     { name = "rich", marker = "extra == 'cli'", specifier = ">=13.0" },
     { name = "scipy", specifier = ">=1.12" },
-    { name = "songlib", url = "https://github.com/tphzz/songlib/releases/download/v0.2.1/songlib-0.2.1-py3-none-any.whl" },
+    { name = "songlib", url = "https://github.com/tphzz/songlib/releases/download/v0.3.0/songlib-0.3.0-py3-none-any.whl" },
     { name = "sounddevice", marker = "extra == 'gui'", specifier = ">=0.5.5" },
     { name = "soundfile", specifier = ">=0.14.0" },
 ]
@@ -811,10 +811,10 @@ wheels = [
 
 [[package]]
 name = "songlib"
-version = "0.2.1"
-source = { url = "https://github.com/tphzz/songlib/releases/download/v0.2.1/songlib-0.2.1-py3-none-any.whl" }
+version = "0.3.0"
+source = { url = "https://github.com/tphzz/songlib/releases/download/v0.3.0/songlib-0.3.0-py3-none-any.whl" }
 wheels = [
-    { url = "https://github.com/tphzz/songlib/releases/download/v0.2.1/songlib-0.2.1-py3-none-any.whl", hash = "sha256:3152e2a4201348b55f4561e1791692023cd819cdd8978221562b7603476974f4" },
+    { url = "https://github.com/tphzz/songlib/releases/download/v0.3.0/songlib-0.3.0-py3-none-any.whl", hash = "sha256:7ce2095bce878864ebfba8952cec437ae687043d77c8b230dc501728e0514b9c" },
 ]
 
 [[package]]

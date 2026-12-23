@@ -209,8 +209,13 @@ def test_studiopro_template_patching_nested_routing_pruning_mixtool_inplace_and_
     proc.fetch(sess)
     folders = sess.daw_state["studiopro_0"]["folders"]
     oh_fid = next(f["id"] for f in folders if f["name"] == "Overheads")
-    bass_fid = next(f["id"] for f in folders if f["name"] == "Bass")
+    # Standalone Group buses stay out of fresh folder-template fetch unless preserved from saved assignments
+    assert not any(f["name"] == "Bass" for f in folders)
+    bass_ch_tpl = songlib.SongSession.open(tpl).find_channel("Bass")
+    bass_fid = f"bus:{bass_ch_tpl.uid or bass_ch_tpl.index}"
     sess.daw_state["studiopro_0"]["assignments"] = {"e1": oh_fid, "e2": bass_fid}
+    proc.fetch(sess)
+    assert any(f["id"] == bass_fid for f in sess.daw_state["studiopro_0"]["folders"])
 
     dest_song = tmp_path / "out" / "PatchedMix" / "PatchedMix.song"
     results = proc.transfer(sess, str(dest_song))

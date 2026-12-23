@@ -329,8 +329,13 @@ def test_cubase_template_patching_nested_tggf_routing_pre_gain_src_and_float_pre
     proc.fetch(sess)
     folders = sess.daw_state["cubase_0"]["folders"]
     oh_fid = next(f["id"] for f in folders if f["name"] == "Overheads")
-    bass_fid = next(f["id"] for f in folders if f["name"] == "BASS_BUS")
+    # Standalone Group buses stay out of fresh folder-template fetch unless preserved from saved assignments
+    assert not any(f["name"] == "BASS_BUS" for f in folders)
+    bass_ch_tpl = next(c for c in CprSession.open(tpl).channels if c.name == "BASS_BUS")
+    bass_fid = f"group:{bass_ch_tpl.index}"
     sess.daw_state["cubase_0"]["assignments"] = {"e1": oh_fid, "e2": bass_fid}
+    proc.fetch(sess)
+    assert any(f["id"] == bass_fid for f in sess.daw_state["cubase_0"]["folders"])
 
     dest_cpr = tmp_path / "out" / "PatchedMix" / "PatchedMix.cpr"
     results = proc.transfer(sess, str(dest_cpr))
