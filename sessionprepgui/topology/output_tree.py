@@ -31,7 +31,7 @@ from PySide6.QtWidgets import (
 from sessionpreplib.topology import ChannelRoute, TopologySource
 
 from ..controls import FormSpinBox
-from ..theme import COLORS, CONTENT_INSET, FILE_COLOR_OK
+from ..theme import COLORS, CONTENT_INSET, DROP_TARGET_BG, FILE_COLOR_OK
 from .dialogs import output_name_dialog
 from .input_tree import MIME_CHANNEL, COL_NAME, COL_CH, COL_SR, COL_BIT, COL_DUR
 from .operations import (
@@ -59,7 +59,7 @@ if TYPE_CHECKING:
 _DIM = QColor(COLORS["metadata"])
 _EMPTY = "\u2014"  # em-dash for unwired slots
 _HIGHLIGHT_BG = QColor(120, 70, 180, 100)  # violet usage highlight
-_DROP_TARGET_BG = QColor(120, 80, 180, 100)  # brighter violet for drop target
+_DROP_TARGET_BG = DROP_TARGET_BG  # brighter violet for drop target
 _TRANSPARENT = QBrush(Qt.BrushStyle.NoBrush)
 
 # Internal MIME type for channel reorder within the output tree

@@ -62,6 +62,9 @@ FILE_COLOR_SILENT = QColor("#888888")
 FILE_COLOR_PEAK_CAPPED = QColor("#cc77ff")
 FILE_COLOR_RMS_TARGET = QColor("#44cccc")
 
+# Translucent violet full-row drop-target highlight shared by Phase 1 & Phase 3 trees
+DROP_TARGET_BG = QColor(120, 80, 180, 100)
+
 # ---------------------------------------------------------------------------
 # Default color palette (69 colors, ARGB format)
 # ---------------------------------------------------------------------------

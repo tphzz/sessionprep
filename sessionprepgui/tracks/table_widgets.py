@@ -6,16 +6,20 @@ from enum import IntEnum
 import json
 import os
 
-from PySide6.QtCore import QEvent, Qt, Signal, QUrl, QMimeData, QPoint
-from PySide6.QtGui import QColor, QDrag, QPainter, QPen, QPixmap
+import shiboken6
+from PySide6.QtCore import QEvent, QMimeData, QModelIndex, QPoint, QUrl, Qt, Signal
+from PySide6.QtGui import QBrush, QColor, QDrag, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QLabel,
+    QStyle,
+    QStyledItemDelegate,
     QTableWidgetItem,
     QTextBrowser,
     QTreeWidget,
+    QTreeWidgetItem,
 )
 
-from ..theme import COLORS, CONTENT_INSET
+from ..theme import CONTENT_INSET, DROP_TARGET_BG
 from ..widgets import BatchEditTableWidget
 
 # ── Constants ────────────────────────────────────────────────────────────────
@@ -219,6 +223,13 @@ class _DraggableTrackTable(BatchEditTableWidget):
         return Qt.CopyAction
 
 
+def _make_clean_drag_pixmap() -> QPixmap:
+    """Return a 1x1 transparent pixmap so Qt shows its clean drag cursor without a floating box."""
+    pix = QPixmap(1, 1)
+    pix.fill(Qt.GlobalColor.transparent)
+    return pix
+
+
 class _SetupDragTable(BatchEditTableWidget):
     """BatchEditTableWidget that produces custom MIME for internal drag."""
 
@@ -247,42 +258,29 @@ class _SetupDragTable(BatchEditTableWidget):
     def supportedDragActions(self):
         return Qt.CopyAction
 
-    def startDrag(self, supportedActions):
+    def startDrag(self, supportedActions: Qt.DropAction) -> None:
         items = self.selectedItems()
+        if not any(it.column() == 0 and it.text() for it in items):
+            return
         mime = self.mimeData(items)
-        if mime is None:
+        if mime is None or not mime.hasFormat(_MIME_TRACKS):
             return
         drag = QDrag(self)
         drag.setMimeData(mime)
-        # Build a compact, semi-transparent label listing dragged track names
-        filenames = sorted({
-            it.text() for it in items if it.column() == 0 and it.text()})
-        if not filenames:
-            return
-        label = "\n".join(filenames[:8])
-        if len(filenames) > 8:
-            label += f"\n… +{len(filenames) - 8} more"
-        fm = self.fontMetrics()
-        lines = label.split("\n")
-        line_h = fm.height() + 2
-        w = max(fm.horizontalAdvance(ln) for ln in lines) + 12
-        h = line_h * len(lines) + 6
-        pix = QPixmap(w, h)
-        pix.fill(Qt.GlobalColor.transparent)
-        painter = QPainter(pix)
-        painter.setOpacity(0.75)
-        painter.fillRect(pix.rect(), QColor(COLORS["accent"]))
-        painter.setOpacity(1.0)
-        painter.setPen(QColor(COLORS["text"]))
-        painter.setFont(self.font())
-        y = 3 + fm.ascent()
-        for ln in lines:
-            painter.drawText(6, y, ln)
-            y += line_h
-        painter.end()
-        drag.setPixmap(pix)
+        drag.setPixmap(_make_clean_drag_pixmap())
         drag.setHotSpot(QPoint(0, 0))
-        drag.exec(Qt.CopyAction)
+        drag.exec(Qt.DropAction.CopyAction)
+
+
+class _FolderDropHighlightDelegate(QStyledItemDelegate):
+    """Paint the violet drop-target highlight on hovered folder rows without mutating item data."""
+
+    def initStyleOption(self, option, index) -> None:
+        super().initStyleOption(option, index)
+        tree = self.parent()
+        if isinstance(tree, _FolderDropTree) and tree._is_drop_target_index(index):
+            option.state &= ~QStyle.StateFlag.State_Selected
+            option.backgroundBrush = QBrush(DROP_TARGET_BG)
 
 
 class _FolderDropTree(QTreeWidget):
@@ -303,7 +301,14 @@ class _FolderDropTree(QTreeWidget):
         self.setDragDropMode(QTreeWidget.DragDrop)
         self.setDefaultDropAction(Qt.MoveAction)
         self.setDropIndicatorShown(False)
+        self._drop_target_item: QTreeWidgetItem | None = None
         self._insert_line_y: int | None = None
+        self.setItemDelegate(_FolderDropHighlightDelegate(self))
+
+    def clear(self) -> None:
+        self._drop_target_item = None
+        self._insert_line_y = None
+        super().clear()
 
     # -- MIME production (for internal drag of track items) -----------------
 
@@ -321,20 +326,38 @@ class _FolderDropTree(QTreeWidget):
         mime.setData(_MIME_TRACKS, json.dumps(filenames).encode())
         return mime
 
+    def startDrag(self, supportedActions: Qt.DropAction) -> None:
+        items = self.selectedItems()
+        if not items:
+            return
+        mime = self.mimeData(items)
+        if mime is None:
+            return
+        drag = QDrag(self)
+        drag.setMimeData(mime)
+        drag.setPixmap(_make_clean_drag_pixmap())
+        drag.setHotSpot(QPoint(0, 0))
+        drag.exec(Qt.DropAction.MoveAction)
+
     def supportedDropActions(self):
         return Qt.CopyAction | Qt.MoveAction
 
     # -- Drop handling -----------------------------------------------------
 
-    def _is_valid_mime(self, mimeData) -> bool:
-        """Check that the MIME payload is our JSON, not Qt internal data."""
-        if not mimeData.hasFormat(_MIME_TRACKS):
+    def _is_valid_mime(self, mimeData: QMimeData | None) -> bool:
+        """Check that the MIME payload is a non-empty JSON list of track IDs."""
+        if mimeData is None or not mimeData.hasFormat(_MIME_TRACKS):
             return False
         try:
-            bytes(mimeData.data(_MIME_TRACKS)).decode("utf-8")
-            return True
+            raw = bytes(mimeData.data(_MIME_TRACKS).data()).decode("utf-8")
+            payload = json.loads(raw)
         except (UnicodeDecodeError, ValueError):
             return False
+        return (
+            isinstance(payload, list)
+            and bool(payload)
+            and all(isinstance(x, str) and bool(x) for x in payload)
+        )
 
     def _resolve_drop(self, pos):
         """Return (folder_id, insert_index) for a drop at *pos*.
@@ -362,6 +385,7 @@ class _FolderDropTree(QTreeWidget):
         return None, -1
 
     def dragEnterEvent(self, event):
+        self._clear_drop_feedback()
         if self._is_valid_mime(event.mimeData()):
             event.acceptProposedAction()
         else:
@@ -369,27 +393,32 @@ class _FolderDropTree(QTreeWidget):
 
     def dragMoveEvent(self, event):
         if not self._is_valid_mime(event.mimeData()):
+            self._clear_drop_feedback()
             event.ignore()
             return
         pos = event.position().toPoint()
-        folder_id, idx = self._resolve_drop(pos)
+        folder_id, _idx = self._resolve_drop(pos)
         if folder_id is not None:
             item = self.itemAt(pos)
-            if item and item.data(0, Qt.ItemDataRole.UserRole + 1) == "track":
+            kind = item.data(0, Qt.ItemDataRole.UserRole + 1) if item is not None else None
+            if kind == "folder" and item is not None:
+                self._set_drop_target(item)
+            elif kind == "track" and item is not None:
+                self._clear_drop_target()
                 self._update_insert_line(item, pos.y())
             else:
-                self._clear_insert_line()
+                self._clear_drop_feedback()
             event.acceptProposedAction()
         else:
-            self._clear_insert_line()
+            self._clear_drop_feedback()
             event.ignore()
 
     def dragLeaveEvent(self, event):
-        self._clear_insert_line()
+        self._clear_drop_feedback()
         super().dragLeaveEvent(event)
 
     def dropEvent(self, event):
-        self._clear_insert_line()
+        self._clear_drop_feedback()
         if not self._is_valid_mime(event.mimeData()):
             event.ignore()
             return
@@ -403,7 +432,43 @@ class _FolderDropTree(QTreeWidget):
         self.tracks_dropped.emit(filenames, folder_id, idx)
         event.acceptProposedAction()
 
-    # -- Insert-position indicator ------------------------------------------
+    # -- Drop-target highlight & insert-position indicator ------------------
+
+    def _is_drop_target_index(self, index: QModelIndex) -> bool:
+        """Return True if *index* belongs to the currently hovered folder row."""
+        target = self._drop_target_item
+        if target is None:
+            return False
+        if not shiboken6.isValid(target):
+            self._drop_target_item = None
+            return False
+        return self.itemFromIndex(index) is target
+
+    def _set_drop_target(self, item: QTreeWidgetItem) -> None:
+        """Highlight *item* as the current folder drop target and clear any insert line."""
+        changed = False
+        if self._insert_line_y is not None:
+            self._insert_line_y = None
+            changed = True
+        if self._drop_target_item is not item:
+            self._drop_target_item = item
+            changed = True
+        if changed:
+            self.viewport().update()
+
+    def _clear_drop_target(self) -> None:
+        """Remove the folder drop-target highlight."""
+        if self._drop_target_item is not None:
+            self._drop_target_item = None
+            self.viewport().update()
+
+    def _clear_drop_feedback(self) -> None:
+        """Clear both folder highlight and child-track insert indicator."""
+        changed = self._drop_target_item is not None or self._insert_line_y is not None
+        self._drop_target_item = None
+        self._insert_line_y = None
+        if changed:
+            self.viewport().update()
 
     def _update_insert_line(self, item, pos_y: int) -> None:
         """Compute y-coordinate for the insert-position indicator."""
@@ -412,7 +477,7 @@ class _FolderDropTree(QTreeWidget):
             return
         rect = self.visualItemRect(item)
         mid = rect.top() + rect.height() // 2
-        y = rect.top() if pos_y < mid else rect.bottom()
+        y = rect.top() if pos_y <= mid else rect.bottom()
         if y != self._insert_line_y:
             self._insert_line_y = y
             self.viewport().update()
