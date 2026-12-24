@@ -31,6 +31,7 @@ from ..signal_flow import (
     SignalFlowGraph,
     TrackStagingPlan,
     TrimPluginInfo,
+    TrimPolicyConfig,
     build_signal_flow,
     normalize_track_gain_method,
     resolve_effective_gain_mode,
@@ -769,6 +770,21 @@ def _build_cubase_master_track(sess: CprSession, idx: int) -> tuple[MixerTrack, 
     return trk, master_ch
 
 
+def cubase_trim_policy(*, apply_trim_gain: bool = True) -> TrimPolicyConfig | None:
+    """Build the shared :class:`TrimPolicyConfig` for Cubase / Nuendo native Channel Pre-Gain."""
+    if not apply_trim_gain:
+        return None
+    donor = cubase_pre_gain_trim_info(0.0)
+    return TrimPolicyConfig(
+        preferred_plugin_id=donor.plugin_id,
+        preferred_plugin_label=donor.plugin_name,
+        slot_label="Pre-Gain",
+        next_slot_label="Slot 1",
+        pre_slot_a=True,
+        donor_by_format={"Mono": donor, "Stereo": donor},
+    )
+
+
 def cubase_to_mixer_session(
     sess: CprSession,
     *,
@@ -818,11 +834,17 @@ def cubase_to_mixer_session(
     folder_id_to_name, folder_id_to_bus = _map_cubase_folders_to_mixer(sess, name_by_idx)
     donor = cubase_pre_gain_trim_info(0.0)
     donor_map = {"Mono": donor, "Stereo": donor} if apply_trim_gain else None
+    policy = cubase_trim_policy(apply_trim_gain=apply_trim_gain)
     raw_sr = sample_rate or sess.settings.sample_rate or sess.info.sample_rate or 48000
     eff_sr = int(round(float(raw_sr))) if float(raw_sr) > 0 else 48000
     pan_law = parse_cubase_pan_law_db(sess.settings.pan_law_code, sess.settings.pan_law_label)
     return CubaseMixerMap(
-        mixer=MixerSession(sample_rate=eff_sr, tracks=tuple(mixer_tracks), donor_trim_by_format=donor_map),
+        mixer=MixerSession(
+            sample_rate=eff_sr,
+            tracks=tuple(mixer_tracks),
+            donor_trim_by_format=donor_map,
+            trim_policy=policy,
+        ),
         channel_index_by_name=idx_by_name,
         channel_name_by_index=name_by_idx,
         raw_channel_name_by_index=raw_by_idx,
@@ -860,6 +882,7 @@ def run_cubase_signal_flow(
     leaf_gains: Mapping[str, tuple[float, float, float, float]],
     opts: CubaseStageOptions,
     *,
+    strict_slot_a: bool = False,
     progress_cb: Callable[[int, int, str], None] | None = None,
     cancel_cb: Callable[[], bool] | None = None,
 ) -> SignalFlowGraph:
@@ -882,7 +905,7 @@ def run_cubase_signal_flow(
         pan_law_compensated=False,
         stage_bus_faders=eff_stage,
         attenuate_only=attenuate_only,
-        strict_slot_a=False,
+        strict_slot_a=strict_slot_a,
         allow_leaf_convergence=allow_conv,
         leaf_loader=lambda nm: (
             load_cubase_leaf_audio(*leaf_entries[nm.lower()]) if nm.lower() in leaf_entries else None

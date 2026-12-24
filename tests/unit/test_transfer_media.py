@@ -60,6 +60,8 @@ def export_project(media, tmp_path):
 def test_dawproject_references_selected_file_and_only_compensates_rendered_gain(media, export_project, processed):
     output, session, export = export_project
     session.config["_use_processed"] = processed
+    # Disable live Slot 1 Trim gain so only gain rendered into the prepared file is compensated on the fader
+    session.config["dawproject_apply_trim_gain"] = False
     results = export()
     assert all(result.success for result in results)
     expected = Path(media.processed_filepath if processed else media.filepath)

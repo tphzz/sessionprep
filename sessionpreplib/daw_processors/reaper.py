@@ -1488,6 +1488,7 @@ class ReaperDawProcessor(DawProcessor):
         results: list[DawCommandResult],
         *,
         compute_strips: bool,
+        strict_slot_a: bool = False,
         progress_cb: Callable[[int, int, str], None] | None = None,
         cancel_cb: Callable[[], bool] | None = None,
         stage_progress: StageProgress | None = None,
@@ -1525,8 +1526,8 @@ class ReaperDawProcessor(DawProcessor):
 
         sf_cb = stage_progress.sub_callback(0.30, 0.65, prefix="Computing Signal Flow: ") if stage_progress is not None else progress_cb
         graph, final_faders = self._apply_signal_flow(
-            root, session, leaf_by_uid, opts, donors, results,
-            progress_cb=sf_cb, cancel_cb=cancel_cb,
+            root, session, leaf_by_uid, opts, results,
+            strict_slot_a=strict_slot_a, progress_cb=sf_cb, cancel_cb=cancel_cb,
         )
         if stage_progress is not None:
             stage_progress.emit(0.68, "Applied bus trims and faders\u2026")
@@ -1540,9 +1541,9 @@ class ReaperDawProcessor(DawProcessor):
         session: SessionContext,
         leaf_by_uid: dict[str, tuple[RppChunk, _ReaperLeafRecord]],
         opts: ReaperStageOptions,
-        donors: dict[str, Any],
         results: list[DawCommandResult],
         *,
+        strict_slot_a: bool = False,
         progress_cb: Callable[[int, int, str], None] | None = None,
         cancel_cb: Callable[[], bool] | None = None,
     ) -> tuple[SignalFlowGraph | None, dict[str, float]]:
@@ -1561,7 +1562,8 @@ class ReaperDawProcessor(DawProcessor):
                 rec.plan.clip_gain_db, rec.plan.fader_db, rec.plan.baked_gain_db, rec.plan.trim_gain_db,
             )
         graph = run_reaper_signal_flow(
-            mmap, session, leaf_entries, leaf_gains, opts, progress_cb=progress_cb, cancel_cb=cancel_cb,
+            mmap, session, leaf_entries, leaf_gains, opts,
+            strict_slot_a=strict_slot_a, progress_cb=progress_cb, cancel_cb=cancel_cb,
         )
         failed_bus_names: set[str] = set()
         if opts.apply_trim_gain:
@@ -1569,7 +1571,14 @@ class ReaperDawProcessor(DawProcessor):
                 chunk = mmap.track_chunk_by_name.get(bname)
                 if chunk is None:
                     continue
-                info = apply_reaper_slot1_trim(chunk, trim_db, preferred_plugin=opts.trim_plugin, donors=donors)
+                node = graph.nodes.get(bname)
+                info = apply_reaper_slot1_trim(
+                    chunk,
+                    trim_db,
+                    preferred_plugin=opts.trim_plugin,
+                    donors=mmap.donors,
+                    replace_existing=bool(node is not None and node.slot_a_trim_replace),
+                )
                 applied = bool(info.get("gain_applied"))
                 if not applied:
                     failed_bus_names.add(bname)
@@ -1643,7 +1652,7 @@ class ReaperDawProcessor(DawProcessor):
             if not replace_existing and path.exists():
                 raise FileExistsError(f"Output file already exists: {path}")
             asm = self._assemble_project_ast(
-                session, opts, results, compute_strips=True, stage_progress=progress,
+                session, opts, results, compute_strips=True, strict_slot_a=True, stage_progress=progress,
             )
             if not asm.records:
                 session.daw_command_log.extend(results)

@@ -41,7 +41,9 @@ from ..signal_flow import (
     MixerSession,
     MixerTrack,
     SignalFlowGraph,
+    Slot1Inspection,
     TrackStagingPlan,
+    TrimPolicyConfig,
     build_signal_flow,
     normalize_track_gain_method,
     resolve_effective_gain_mode,
@@ -137,7 +139,7 @@ _XSD_CHILD_ORDER_BY_PARENT: dict[str, dict[str, int]] = {
 
 VALID_DAWPROJECT_TRIM_PLUGINS = ("auto", "trackcontrol", "protility")
 DAWPROJECT_TRIM_PLUGIN_LABELS: dict[str, str] = {
-    "auto": "Auto (Template)",
+    "auto": "Auto (Template / TrackControl)",
     "trackcontrol": "DMG Audio TrackControl",
     "protility": "Process.Audio Protility",
 }
@@ -646,6 +648,71 @@ def _identify_master_channel_id(
     return candidates[0] if candidates else None
 
 
+def _is_active_builtin_equalizer(dev_el: Any) -> bool:
+    """Return True when a built-in DAWproject ``<Equalizer>`` actively alters audio (non-flat)."""
+    if not _xml_bool(dev_el.get("loaded"), True):
+        return False
+    en_el = dev_el.find("Enabled")
+    if en_el is not None and not _xml_bool(en_el.get("value"), True):
+        return False
+    for gain_tag in ("InputGain", "OutputGain"):
+        gel = dev_el.find(gain_tag)
+        if gel is not None:
+            try:
+                if abs(float(gel.get("value") or 0.0)) >= 0.05:
+                    return True
+            except ValueError:
+                pass
+    for band in dev_el.findall("Band"):
+        b_en = band.find("Enabled")
+        if b_en is not None and not _xml_bool(b_en.get("value"), True):
+            continue
+        b_type = (band.get("type") or "").strip().lower()
+        if b_type in ("highpass", "lowpass", "bandpass", "notch"):
+            return True
+        g_el = band.find("Gain")
+        if g_el is not None:
+            try:
+                if abs(float(g_el.get("value") or 0.0)) >= 0.05:
+                    return True
+            except ValueError:
+                pass
+    return False
+
+
+def _inspect_dawproject_slot1_device(
+    dev_el: Any | None,
+    donor: Vst3TrimDonor | None,
+) -> Slot1Inspection:
+    if dev_el is None:
+        return Slot1Inspection(status="empty")
+    tag = _local_tag(dev_el.tag)
+    dev_name = str(dev_el.get("deviceName") or dev_el.get("name") or tag)
+    dev_id = str(dev_el.get("deviceID") or "")
+    if donor is not None:
+        if donor.is_calibrated and donor.has_valid_state:
+            return Slot1Inspection(
+                status="supported_trim",
+                plugin_id=donor.plugin_id,
+                plugin_name=donor.plugin_name,
+                trim_info=donor.trim_info,
+            )
+        return Slot1Inspection(
+            status="unpatchable_trim",
+            plugin_id=donor.plugin_id,
+            plugin_name=donor.plugin_name,
+            detail_reason="missing, external, or uncalibrated .vstpreset state",
+        )
+    if tag == "Vst2Plugin":
+        return Slot1Inspection(
+            status="occupied_other",
+            plugin_id=dev_id,
+            plugin_name=dev_name,
+            detail_reason="legacy VST2 plugin; only VST3 Trim plugins are supported",
+        )
+    return Slot1Inspection(status="occupied_other", plugin_id=dev_id, plugin_name=dev_name)
+
+
 def _parse_channel_devices(
     ch_el: Any,
     read_member: Callable[[str], bytes | None],
@@ -653,34 +720,52 @@ def _parse_channel_devices(
     track_format: str,
     cid: str,
     idx: int,
-) -> tuple[tuple[MixerInsert, ...], Vst3TrimDonor | None]:
+) -> tuple[tuple[MixerInsert, ...], Vst3TrimDonor | None, Slot1Inspection]:
     devices_el = ch_el.find("Devices")
     if devices_el is None:
-        return (), None
+        return (), None, Slot1Inspection(status="empty")
     inserts: list[MixerInsert] = []
     donor: Vst3TrimDonor | None = None
+    first_plugin_el: Any | None = None
     device_elems = [el for el in devices_el if isinstance(getattr(el, "tag", None), str)]
-    for slot_i, dev_el in enumerate(device_elems):
-        dev_name = str(dev_el.get("deviceName") or dev_el.get("name") or _local_tag(dev_el.tag))
+    plug_slot_i = 0
+    for dev_el in device_elems:
+        tag = _local_tag(dev_el.tag)
+        if tag == "Equalizer":
+            if _is_active_builtin_equalizer(dev_el):
+                inserts.append(
+                    MixerInsert(
+                        slot_index=max(1, plug_slot_i + 1),
+                        plugin_name=str(dev_el.get("deviceName") or dev_el.get("name") or "EQ"),
+                        is_active=True,
+                        is_bypassed=False,
+                        plugin_identifier=str(dev_el.get("deviceID") or ""),
+                    )
+                )
+            continue
+        dev_name = str(dev_el.get("deviceName") or dev_el.get("name") or tag)
         dev_id = str(dev_el.get("deviceID") or "")
         loaded = _xml_bool(dev_el.get("loaded"), True)
         en_el = dev_el.find("Enabled")
         enabled = _xml_bool(en_el.get("value"), True) if en_el is not None else True
-        if slot_i == 0:
+        if plug_slot_i == 0:
+            first_plugin_el = dev_el
             donor = inspect_vst3_slot1_trim(
                 dev_el, read_member, track_format=track_format, source_channel_id=cid, source_index=idx,
             )
-        slot_bypassed = (not enabled) or (slot_i == 0 and donor is not None and donor.trim_info.is_bypassed)
+        slot_bypassed = (not enabled) or (plug_slot_i == 0 and donor is not None and donor.trim_info.is_bypassed)
         inserts.append(
             MixerInsert(
-                slot_index=slot_i,
+                slot_index=plug_slot_i,
                 plugin_name=dev_name,
                 is_active=loaded,
                 is_bypassed=slot_bypassed,
                 plugin_identifier=dev_id,
             )
         )
-    return tuple(inserts), donor
+        plug_slot_i += 1
+    insp = _inspect_dawproject_slot1_device(first_plugin_el, donor)
+    return tuple(inserts), donor, insp
 
 
 def _parse_channel_sends(ch_el: Any) -> tuple[MixerSend, ...]:
@@ -796,7 +881,7 @@ def _build_mixer_track_from_xml(
         in_bus = cid if ttype in ("RoutingFolder", "Aux") else None
         out_bus = dest or master_cid
     mute_el = ch_el.find("Mute")
-    inserts, donor = _parse_channel_devices(ch_el, reader, track_format=fmt, cid=cid, idx=idx)
+    inserts, donor, slot1_insp = _parse_channel_devices(ch_el, reader, track_format=fmt, cid=cid, idx=idx)
     track = MixerTrack(
         name=node_name,
         track_type=ttype,
@@ -815,6 +900,7 @@ def _build_mixer_track_from_xml(
         inserts=inserts,
         sends=_parse_channel_sends(ch_el),
         slot_a_trim=donor.trim_info if (donor is not None and apply_trim_gain and donor.is_calibrated) else None,
+        slot_a_inspection=slot1_insp if apply_trim_gain else None,
     )
     return track, donor
 
@@ -854,7 +940,7 @@ def dawproject_xml_to_mixer_session(
         node_by_ch_id[cid] = track.name
 
     donor_by_fmt: dict[str, Any] | None = None
-    if apply_trim_gain and (donors or pref != "auto"):
+    if apply_trim_gain:
         donor_by_fmt = {}
         for fmt in ("Mono", "Stereo"):
             chosen = resolve_vst3_trim_donor(
@@ -862,13 +948,25 @@ def dawproject_xml_to_mixer_session(
             )
             if chosen is not None:
                 donor_by_fmt[fmt] = chosen.trim_info
-        if not donor_by_fmt and pref == "auto":
-            donor_by_fmt = None
+    trim_policy = (
+        TrimPolicyConfig(
+            preferred_plugin_id=pref,
+            preferred_plugin_label=DAWPROJECT_TRIM_PLUGIN_LABELS.get(pref, pref),
+            slot_label="Slot 1",
+            next_slot_label="Slot 2",
+            pre_slot_a=False,
+            donor_by_format=donor_by_fmt or {},
+            auto_choice_label=DAWPROJECT_TRIM_PLUGIN_LABELS["auto"],
+        )
+        if apply_trim_gain
+        else None
+    )
 
     mixer = MixerSession(
         sample_rate=sample_rate,
         tracks=tuple(tracks),
-        donor_trim_by_format=donor_by_fmt,
+        donor_trim_by_format=donor_by_fmt or None,
+        trim_policy=trim_policy,
     )
     return DawProjectMixerMap(
         mixer=mixer,
@@ -1135,15 +1233,11 @@ def _audit_blank_dawproject(
     apply_trim_gain: bool,
     track_channel_counts: tuple[int, ...],
 ) -> DawprojectTemplateAudit:
+    del mode, insert_track_trim, apply_trim_gain
     warnings: list[str] = []
-    has_cal = has_calibrated_vst3_trim_donor((), preferred_plugin_id=pref)
-    donor_name = DAWPROJECT_TRIM_PLUGIN_LABELS.get(pref) if (pref != "auto" and has_cal) else None
-    trim_mode_active = mode in (GAIN_MODE_TRIM_AND_FADER, GAIN_MODE_TRIM_UNITY)
-    if trim_mode_active and pref == "auto" and (insert_track_trim or apply_trim_gain):
-        warnings.append(
-            "Blank DAWproject has no template VST3 donor \u2014 Auto (Template) leaves leaf tracks at 0.0 dB "
-            "to preserve balance; select TrackControl/Protility or Clip Gain (Bitwig / spec)."
-        )
+    chosen = resolve_vst3_trim_donor((), "Stereo", require_calibrated=True, preferred_plugin_id=pref)
+    has_cal = chosen is not None
+    donor_name = chosen.plugin_name if chosen is not None else None
     multi_n = sum(1 for ch in track_channel_counts if ch > 2)
     if multi_n > 0:
         warnings.append(
@@ -1797,6 +1891,7 @@ def _inject_virtual_preview_leaves(
         sample_rate=mmap.mixer.sample_rate,
         tracks=mmap.mixer.tracks + tuple(extra_tracks),
         donor_trim_by_format=mmap.mixer.donor_trim_by_format,
+        trim_policy=mmap.mixer.trim_policy,
     )
     return combined, leaf_entries, leaf_gains
 

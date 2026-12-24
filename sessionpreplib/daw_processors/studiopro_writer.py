@@ -21,6 +21,8 @@ from songlib.lowlevel import (
     build_mixtool_fxpreset_bytes,
     extract_xml_attr,
     find_balanced_blocks,
+    format_s1_float32,
+    gain_from_db,
     replace_spans,
     set_xml_attr,
     verify_song_archive,
@@ -578,6 +580,24 @@ def _mark_slot1_presets_dirty(buf: SongBuffer, channel_uids_lc: set[str]) -> Non
         buf.write_text("Devices/audiomixer.xml", replace_spans(xml_text, edits))
 
 
+_PARAM_DATA_TAG_RE = re.compile(r"<Attributes\b[^>]*\bx:id=[\"']ParameterData[\"'][^>]*>")
+
+
+def _patch_mixtool_fxpreset_gain_only(existing_bytes: bytes, trim_db: float) -> bytes:
+    """Update only ``gain`` inside an existing Mixtool ``.fxpreset``, preserving Phase/DC/MS switches."""
+    clamped = clamp_studiopro_trim_db(trim_db)
+    try:
+        text = existing_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        return build_mixtool_fxpreset_bytes(gain_db=clamped)
+    m = _PARAM_DATA_TAG_RE.search(text)
+    if m is None:
+        return build_mixtool_fxpreset_bytes(gain_db=clamped)
+    gain_s = format_s1_float32(gain_from_db(clamped))
+    new_tag = set_xml_attr(m.group(0), "gain", gain_s)
+    return (text[: m.start()] + new_tag + text[m.end() :]).encode("utf-8")
+
+
 def _update_existing_mixtool_presets(
     song_bytes: bytes,
     preset_updates: Mapping[str, float],
@@ -589,7 +609,8 @@ def _update_existing_mixtool_presets(
     buf = SongBuffer.from_bytes(song_bytes)
     for preset_path, trim_db in preset_updates.items():
         if buf.has_entry(preset_path):
-            buf.write_bytes(preset_path, build_mixtool_fxpreset_bytes(gain_db=clamp_studiopro_trim_db(trim_db)))
+            existing = buf.read_bytes(preset_path)
+            buf.write_bytes(preset_path, _patch_mixtool_fxpreset_gain_only(existing, trim_db))
     _mark_slot1_presets_dirty(buf, dirty_channel_uids_lc)
     return buf.to_bytes()
 
@@ -629,7 +650,6 @@ def _stage_one_bus_trim(
     ppath = slot1.preset_path or ""
     can_update = (
         info is not None
-        and info.is_clean_donor
         and bool(ppath)
         and state.src_buf.has_entry(ppath)
         and ppath.lower() not in state.claimed_presets_lc
@@ -638,6 +658,13 @@ def _stage_one_bus_trim(
         state.claimed_presets_lc.add(ppath.lower())
         state.preset_updates[ppath] = trim_db
         state.dirty_mixtool_uids.add(uid.lower())
+        slot_name = slot1.slot_name or "FX01"
+        if slot1.bypassed:
+            state.editor.channel_by_uid(uid).set_insert_bypass(slot_name, False)
+            state.any_editor_ops = True
+        if slot1.disabled:
+            state.editor.channel_by_uid(uid).set_insert_disabled(slot_name, False)
+            state.any_editor_ops = True
         state.trim_log.append((bname, trim_db, True, "Mixtool"))
     else:
         state.failed_bus_names.add(bname)

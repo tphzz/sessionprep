@@ -16,7 +16,6 @@ from .reaper_rpp import (
 )
 from .reaper_trim import (
     collect_reaper_vst3_donors,
-    normalize_reaper_trim_plugin,
 )
 from .template_audit_cache import (
     file_stat_signature,
@@ -65,13 +64,7 @@ def _collect_audit_warnings(
             f"Sample-rate mismatch: template SAMPLERATE is {tpl_sr} Hz while assigned tracks use "
             f"{rates_str} (REAPER will resample on playback)."
         )
-    del tpl_pan_law, configured_pan_law_db
-    pref = normalize_reaper_trim_plugin(trim_plugin)
-    if pref in ("trackcontrol", "protility") and (insert_track_trim or apply_trim_gain) and pref not in donor_keys:
-        warnings.append(
-            f"Template has no calibrated {pref} VST3 donor; bus/track Slot 1 Trim will not "
-            "insert VST3 until a donor track exists or JSFX utility/volume is selected."
-        )
+    del tpl_pan_law, configured_pan_law_db, trim_plugin, insert_track_trim, apply_trim_gain, donor_keys
     return warnings
 
 

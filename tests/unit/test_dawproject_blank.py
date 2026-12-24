@@ -130,8 +130,8 @@ def test_dawproject_blank_project_exports_xsd_valid_archive_with_auto_submix_fol
         assert 'name="Bass"' not in text
 
 
-def test_dawproject_blank_project_auto_trim_fails_closed_to_zero_db_while_clip_gain_stages(tmp_path: Path):
-    # Default Auto (Template) has no donor in Blank DAWproject -> leaf tracks fail closed to 0.0 dB / 0.0 dB!
+def test_dawproject_blank_project_auto_trim_synthesizes_trackcontrol_and_clip_gain_stages(tmp_path: Path):
+    # Auto (Template / TrackControl) synthesizes calibrated TrackControl on Blank DAWproject (+4.2 dB / -4.2 dB)!
     sess_auto = _make_session(tmp_path, gain_mode="trim_and_fader")
     proc_auto = DawProjectDawProcessor(is_blank_project=True)
     proc_auto.configure(sess_auto.config)
@@ -143,9 +143,11 @@ def test_dawproject_blank_project_auto_trim_fails_closed_to_zero_db_while_clip_g
     res_auto = proc_auto.transfer(sess_auto, str(out_auto))
     assert res_auto and all(r.success for r in res_auto)
     add_res = next(r for r in res_auto if r.command.command_type == "add_track")
-    assert add_res.command.params["fader_db"] == pytest.approx(0.0)
+    assert add_res.command.params["fader_db"] == pytest.approx(-4.2)
     with zipfile.ZipFile(out_auto, "r") as zf:
-        assert_valid_dawproject_xml(zf.read("project.xml"))
+        proj_bytes = zf.read("project.xml")
+        assert_valid_dawproject_xml(proj_bytes)
+        assert b"TrackControl" in proj_bytes
 
     # Switching to Clip Gain + Inverse Fader stages +4.2 dB clip gain and -4.2 dB inverse fader cleanly!
     sess_clip = _make_session(tmp_path, gain_mode="clip_gain_and_fader")
@@ -183,7 +185,7 @@ def test_dawproject_blank_project_signal_flow_preview_and_phase3_ui_banner(tmp_p
     )
     assert "Kick_In" in graph.nodes
     assert "Kick" in graph.nodes
-    assert graph.nodes["Kick_In"].recommended_fader_db == pytest.approx(0.0)
+    assert graph.nodes["Kick_In"].recommended_fader_db == pytest.approx(-4.2)
 
     app = QApplication.instance() or QApplication([])
     win = SessionPrepWindow()
@@ -211,18 +213,16 @@ def test_dawproject_blank_project_signal_flow_preview_and_phase3_ui_banner(tmp_p
         assert win.daw_controller.page.daw_check_label.text() == "\u25cf Blank project ready"
         assert "Blank \u00b7 Trim + Fader" in win.daw_controller.page.ptx_summary_label.text()
         assert "DAWproject (Blank)" in win.daw_controller.page.ptx_summary_label.toolTip()
-        assert win.daw_controller.page.no_donor_banner.isVisibleTo(win.daw_controller.page)
-        assert "Blank project: No VST3 Trim donor" in win.daw_controller.page.no_donor_label.text()
-        assert "0.0 dB" in win.daw_controller.page.no_donor_banner.details_label.text()
+        assert not win.daw_controller.page.no_donor_banner.isVisibleTo(win.daw_controller.page)
         assert [f["name"] for f in sess.daw_state[proc.id]["folders"]] == ["Kick", "Bass", "Ungrouped"]
     finally:
         dispose_window(win)
 
 
 def test_dawproject_blank_audit_warnings_connectivity_sanitization_and_ceiling_pullback(tmp_path: Path):
-    # Audit warns about 0.0 dB only in trim modes with Auto (Template), NOT in Clip Gain or TrackControl!
+    # Auto (Template / TrackControl), Clip Gain, and explicit TrackControl all produce zero missing-donor warnings
     a_auto = audit_dawproject_template("", is_blank_project=True, gain_mode="trim_and_fader", trim_plugin="auto")
-    assert any("0.0 dB" in w for w in a_auto.warnings)
+    assert a_auto.warnings == () and a_auto.has_calibrated_donor and a_auto.donor_plugin_name == "TrackControl"
     a_clip = audit_dawproject_template(
         "", is_blank_project=True, gain_mode="clip_gain_and_fader", insert_track_trim=True, trim_plugin="auto",
     )

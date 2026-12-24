@@ -545,7 +545,7 @@ def resolve_vst3_trim_donor(
     preferred_plugin_id: str = "auto",
     allow_synthesize: bool = True,
 ) -> Vst3TrimDonor | None:
-    """Select a template VST3 donor, falling back to verified synthesis only for explicit plugin choices."""
+    """Select a template VST3 donor, falling back to verified synthesis (TrackControl for ``auto``)."""
     chosen = select_vst3_trim_donor(
         donors,
         track_format,
@@ -555,9 +555,8 @@ def resolve_vst3_trim_donor(
     if chosen is not None or not allow_synthesize:
         return chosen
     pref = (preferred_plugin_id or "auto").strip().lower()
-    if pref == "auto":
-        return None
-    return synthesize_vst3_trim_donor(pref, track_format)
+    synth_pid = "trackcontrol" if pref == "auto" else pref
+    return synthesize_vst3_trim_donor(synth_pid, track_format)
 
 
 def has_calibrated_vst3_trim_donor(
@@ -715,6 +714,53 @@ def insert_vst3_trim_slot1_xml(
     }
 
 
+def _first_non_eq_device(devices_el: Any) -> Any | None:
+    """Return the first non-``<Equalizer>`` element inside ``<Devices>``, or ``None``."""
+    return next(
+        (
+            el for el in devices_el
+            if isinstance(getattr(el, "tag", None), str) and _local_tag(el.tag) != "Equalizer"
+        ),
+        None,
+    )
+
+
+def replace_vst3_trim_slot1_xml(
+    channel_elem: Any,
+    donor: Vst3TrimDonor,
+    *,
+    make_element: Callable[..., Any],
+    next_xml_id: Callable[[], str],
+    used_members: set[str],
+    state_counter: list[int],
+    extra_archive_blobs: dict[str, bytes],
+    apply_gain_db: float,
+) -> dict[str, Any]:
+    """Replace an existing Slot 1 ``<Vst3Plugin>`` Trim on *channel_elem* with *donor*."""
+    devices_el = channel_elem.find("Devices")
+    if devices_el is not None:
+        first_non_eq = _first_non_eq_device(devices_el)
+        if first_non_eq is not None and _local_tag(first_non_eq.tag) == "Vst3Plugin":
+            dev_name = str(first_non_eq.get("deviceName") or first_non_eq.get("name") or "")
+            spec = match_vst3_trim_spec(
+                dev_name,
+                str(first_non_eq.get("deviceVendor") or ""),
+                device_id=str(first_non_eq.get("deviceID") or ""),
+            )
+            if spec is not None:
+                devices_el.remove(first_non_eq)
+    return insert_vst3_trim_slot1_xml(
+        channel_elem,
+        donor,
+        make_element=make_element,
+        next_xml_id=next_xml_id,
+        used_members=used_members,
+        state_counter=state_counter,
+        extra_archive_blobs=extra_archive_blobs,
+        apply_gain_db=apply_gain_db,
+    )
+
+
 def patch_vst3_trim_slot1_xml(
     channel_elem: Any,
     target_db: float,
@@ -734,11 +780,8 @@ def patch_vst3_trim_slot1_xml(
     devices_el = channel_elem.find("Devices")
     if devices_el is None:
         return False
-    device_elems = [el for el in devices_el if isinstance(getattr(el, "tag", None), str)]
-    if not device_elems:
-        return False
-    plugin_el = device_elems[0]
-    if _local_tag(plugin_el.tag) != "Vst3Plugin":
+    plugin_el = _first_non_eq_device(devices_el)
+    if plugin_el is None or _local_tag(plugin_el.tag) != "Vst3Plugin":
         return False
     dev_name = str(plugin_el.get("deviceName") or plugin_el.get("name") or "")
     spec = match_vst3_trim_spec(

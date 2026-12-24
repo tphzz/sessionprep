@@ -21,6 +21,7 @@ from ..signal_flow import (
     MixerTrack,
     SignalFlowGraph,
     TrackStagingPlan,
+    TrimPolicyConfig,
     resolve_effective_gain_mode,
 )
 from ..strip_silence import (
@@ -639,6 +640,18 @@ class LogicDawProcessor(DawProcessor):
         ))
         donor = logic_donor_trim_info()
         dmap = {"Mono": donor, "Stereo": donor} if opts.apply_trim_gain else None
+        trim_policy = (
+            TrimPolicyConfig(
+                preferred_plugin_id=donor.plugin_id,
+                preferred_plugin_label=LOGIC_GAIN_PLUGIN_NAME,
+                slot_label="Slot 1",
+                next_slot_label="Slot 2",
+                pre_slot_a=False,
+                donor_by_format=dmap or {},
+            )
+            if opts.apply_trim_gain
+            else None
+        )
         seed = resolve_blank_logic_seed()
         tpl_sr, pan_law = 48000, None
         if seed is not None:
@@ -652,7 +665,12 @@ class LogicDawProcessor(DawProcessor):
             cls._record_sample_rates(records), template_sr=tpl_sr, has_existing_audio=False
         )
         return LogicMixerMap(
-            mixer=MixerSession(sample_rate=eff_sr, tracks=tuple(tracks), donor_trim_by_format=dmap),
+            mixer=MixerSession(
+                sample_rate=eff_sr,
+                tracks=tuple(tracks),
+                donor_trim_by_format=dmap,
+                trim_policy=trim_policy,
+            ),
             pan_law=pan_law,
         )
 
@@ -1094,7 +1112,9 @@ class LogicDawProcessor(DawProcessor):
                 item.rec.plan.baked_gain_db, item.rec.plan.trim_gain_db,
             )
         sf_cb = progress.sub_callback(0.66, 0.88, prefix="Computing Signal Flow: ") if progress is not None else None
-        graph = run_logic_signal_flow(mmap, session, leaf_entries, leaf_gains, opts, progress_cb=sf_cb)
+        graph = run_logic_signal_flow(
+            mmap, session, leaf_entries, leaf_gains, opts, strict_slot_a=True, progress_cb=sf_cb,
+        )
         if progress is not None:
             progress.emit(0.90, "Applying bus trims and faders\u2026")
         auto_slot1 = _automated_slot1_objects(data)

@@ -72,8 +72,9 @@ def test_resolve_protools_trim_availability_cross_validates_aax_cache():
     )
     assert resolve_protools_trim_availability("auto", aax_availability=avail_only_trim)[:2] == ("auto", True)
     assert resolve_protools_trim_availability("trim", aax_availability=avail_only_trim)[:2] == ("trim", True)
+    # Q3: AAX cache mismatch emits advisory warning only; donor-free synthesis remains enabled
     pid, allow, _, warn = resolve_protools_trim_availability("trackcontrol", aax_availability=avail_only_trim)
-    assert pid == "trackcontrol" and allow is False and warn is not None and "TrackControl" in warn
+    assert pid == "trackcontrol" and allow is True and warn is not None and "TrackControl" in warn
 
     avail_no_cache = AaxTrimAvailability(
         cache_available=False,
@@ -112,7 +113,7 @@ def test_protools_plan_and_preview_respect_trim_plugin_and_uncached_warning(tmp_
     assert plan_ok.allow_donorless_trim_synthesis is True
     assert not any("AAX plugin cache" in w for w in plan_ok.warnings)
 
-    # Uncached plugin emits warning and disables donor-free synthesis without crashing plan/preview
+    # Uncached plugin emits advisory warning while keeping donor-free synthesis enabled (Q3)
     avail_none = AaxTrimAvailability(
         cache_available=True,
         available_plugins=frozenset({"trim"}),
@@ -123,7 +124,7 @@ def test_protools_plan_and_preview_respect_trim_plugin_and_uncached_warning(tmp_
         trim_plugin="trackcontrol", aax_availability=avail_none,
     )
     assert plan_warn.trim_plugin == "trackcontrol"
-    assert plan_warn.allow_donorless_trim_synthesis is False
+    assert plan_warn.allow_donorless_trim_synthesis is True
     assert any("TrackControl" in w and "AAX plugin cache" in w for w in plan_warn.warnings)
 
     prev_graph = preview_protools_signal_flow(
@@ -258,13 +259,13 @@ def test_dawproject_trim_plugin_uses_template_donor_and_synthesizes_explicit_cho
     assert prev is not None and pr_preset[:4] == b"VST3"
 
 
-def test_protools_donorless_occupied_mix_bus_slot_a_falls_back_to_fader_without_crashing():
+def test_protools_donorless_occupied_mix_bus_slot_a_blocks_strict_and_reports_in_preview():
     from sessionpreplib.ptx import LeafAudioInput, build_annotated_signal_flow
     from sessionpreplib.signal_flow.models import MixerInsert, MixerSession, MixerTrack, TrimPluginInfo
     from sessionpreplib.signal_flow.solver import build_signal_flow
 
-    # Donorless template where terminal MIX bus has a non-trim SSL Bus Comp in Slot A:
-    # synthetic-only mode must NOT crash under strict_slot_a=True and must fall back to fader staging.
+    # Donorless template where terminal MIX bus has an unrelated SSLComp in Slot A:
+    # Rule 1: strict_slot_a=True refuses export; strict_slot_a=False marks blocked without fader_only fallback.
     sr = 48000
     t = np.arange(sr // 5, dtype=np.float64) / sr
     sig = 0.8 * np.sin(2.0 * np.pi * 440.0 * t)
@@ -281,11 +282,13 @@ def test_protools_donorless_occupied_mix_bus_slot_a_falls_back_to_fader_without_
         "K1": LeafAudioInput(stereo, sr, 0.0, 0.0),
         "K2": LeafAudioInput(stereo, sr, 0.0, 0.0),
     }
-    graph = build_signal_flow(mixer, leaves, stage_bus_faders=True, attenuate_only=True, strict_slot_a=True)
-    assert graph.nodes["MIX"].slot_a_blocked_error is None
-    assert graph.nodes["MIX"].staged is True
-    assert graph.nodes["MIX"].staging_strategy == "fader_only"
-    assert graph.nodes["MIX"].recommended_fader_db < 0.0
+    with pytest.raises(ValueError, match="unrelated plugin 'SSLComp'"):
+        build_signal_flow(mixer, leaves, stage_bus_faders=True, attenuate_only=True, strict_slot_a=True)
+    graph = build_signal_flow(mixer, leaves, stage_bus_faders=True, attenuate_only=True, strict_slot_a=False)
+    assert graph.nodes["MIX"].slot_a_blocked_error is not None
+    assert "SSLComp" in graph.nodes["MIX"].slot_a_blocked_error
+    assert graph.nodes["MIX"].staged is False
+    assert graph.nodes["MIX"].staging_strategy == "none"
     assert build_annotated_signal_flow is not None
 
 

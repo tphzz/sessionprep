@@ -68,6 +68,7 @@ from .cubase_signal_flow import (
     cubase_pre_gain_trim_info,
     cubase_strip_silence_config_params,
     cubase_to_mixer_session,
+    cubase_trim_policy,
     normalize_cubase_gain_mode,
     resolve_cubase_track_staging,
     resolve_cubase_track_strip,
@@ -677,8 +678,14 @@ class CubaseDawProcessor(DawProcessor):
         rates, _fmts = self._record_audio_formats(records)
         eff_sr = resolve_target_cubase_samplerate(rates, template_sr=48000, has_existing_audio=False)
         dmap = {"Mono": donor, "Stereo": donor} if opts.apply_trim_gain else None
+        policy = cubase_trim_policy(apply_trim_gain=opts.apply_trim_gain)
         return CubaseMixerMap(
-            mixer=MixerSession(sample_rate=eff_sr, tracks=tuple(tracks), donor_trim_by_format=dmap),
+            mixer=MixerSession(
+                sample_rate=eff_sr,
+                tracks=tuple(tracks),
+                donor_trim_by_format=dmap,
+                trim_policy=policy,
+            ),
             pan_law_db=CUBASE_DEFAULT_PAN_LAW_DB,
         )
 
@@ -1146,7 +1153,9 @@ class CubaseDawProcessor(DawProcessor):
             )
 
         sf_cb = progress.sub_callback(0.68, 0.88, prefix="Computing Signal Flow: ") if progress is not None else None
-        graph = run_cubase_signal_flow(mmap, session, leaf_entries, leaf_gains, opts, progress_cb=sf_cb)
+        graph = run_cubase_signal_flow(
+            mmap, session, leaf_entries, leaf_gains, opts, strict_slot_a=True, progress_cb=sf_cb,
+        )
         leaf_fader_updates: dict[int, float] = {}
         final_faders: dict[str, float] = {}
         for item in placed:

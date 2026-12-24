@@ -276,18 +276,17 @@ def test_dawproject_calibrated_donorless_fallback_missing_tpl_and_daw_switch_hyg
         assert ctrl.page.setup_table.item(0, 4).text() == "+8.0 dB"
         assert ctrl.page.setup_table.item(0, 5).text() == "-8.0 dB"
 
-        # Simulate Pro Tools rollback banner & leaf shift, then switch to VST2-only DAWproject template
+        # Simulate Pro Tools rollback banner & leaf shift, then switch to VST2-only DAWproject template:
+        # Auto (Template / TrackControl) synthesizes calibrated TrackControl cleanly (no amber no-donor banner!)
         ctrl.page.show_rollback_notice("PTX rollback error")
         ctrl._last_leaf_shift_db = -3.0
         _select_combo(ctrl, "Legacy VST2")
         table_ctrl.populate_setup_table()
         assert ctrl.page.rollback_banner.isHidden()
         assert ctrl._last_leaf_shift_db == 0.0
-        assert not ctrl.page.no_donor_banner.isHidden()
-        assert "No VST3 Trim donor" in ctrl.page.no_donor_label.text()
-        # Fail-closed parity: Setup Table displays unity 0.0 dB instead of misleading +8/-8 dB
-        assert ctrl.page.setup_table.item(0, 4).text() == "0.0 dB"
-        assert ctrl.page.setup_table.item(0, 5).text() == "0.0 dB"
+        assert ctrl.page.no_donor_banner.isHidden()
+        assert ctrl.page.setup_table.item(0, 4).text() == "+8.0 dB"
+        assert ctrl.page.setup_table.item(0, 5).text() == "-8.0 dB"
 
         # Missing template file shows "Template unavailable", hides no-donor banner, and fails closed to 0.0 dB
         _select_combo(ctrl, "Missing Tpl")
@@ -296,9 +295,8 @@ def test_dawproject_calibrated_donorless_fallback_missing_tpl_and_daw_switch_hyg
         assert "Template unavailable" in ctrl.page.ptx_summary_label.text()
         assert ctrl.page.setup_table.item(0, 4).text() == "0.0 dB"
 
-        # Workspace clear resets amber no-donor banner cleanly
+        # Workspace clear keeps amber no-donor banner hidden cleanly
         _select_combo(ctrl, "Legacy VST2")
-        assert not ctrl.page.no_donor_banner.isHidden()
         ctrl.clear_workspace()
         assert ctrl.page.no_donor_banner.isHidden()
     finally:

@@ -22,7 +22,50 @@ from ..signal_flow.trim_codecs import (
     patch_trackcontrol_dgct_zip,
     read_protility_vc2_state,
 )
+from .dawproject_vst3 import (
+    extract_vstpreset_chunk,
+    parse_vstpreset,
+    synthesize_protility_vstpreset,
+    synthesize_trackcontrol_vstpreset,
+)
 from .reaper_rpp import RppChunk, RppLine, new_reaper_guid
+
+_REAPER_VST3_MAGIC = 0xFEED5EEE
+_REAPER_VST3_STEREO_PINS = (2, 1, 0, 2, 0, 2, 1, 0, 2, 0)
+_REAPER_VST3_TRAILER = b"\x00" * 14
+
+
+@dataclass(frozen=True)
+class _ReaperVst3SynthSpec:
+    plugin_id: str
+    display_name: str
+    dll_name: str
+    uid_hash: int
+    class_id: str
+    min_db: float
+    max_db: float
+
+
+_REAPER_VST3_SYNTH_SPECS: dict[str, _ReaperVst3SynthSpec] = {
+    "trackcontrol": _ReaperVst3SynthSpec(
+        plugin_id="trackcontrol",
+        display_name="VST3: TrackControl (DMGAudio)",
+        dll_name="TrackControl.vst3",
+        uid_hash=1809842180,
+        class_id="56534544475443547261636B436F6E74",
+        min_db=TRACKCONTROL_MIN_DB,
+        max_db=TRACKCONTROL_MAX_DB,
+    ),
+    "protility": _ReaperVst3SynthSpec(
+        plugin_id="protility",
+        display_name="VST3: Protility (Process.audio)",
+        dll_name="Protility.vst3",
+        uid_hash=1508553160,
+        class_id="ABCDEF019182FAEB5072417550725479",
+        min_db=PROTILITY_MIN_DB,
+        max_db=PROTILITY_MAX_DB,
+    ),
+}
 
 JSFX_VOLUME_EFFECT = "utility/volume"
 JSFX_VOLUME_DISPLAY = "JS: Volume Adjustment"
@@ -159,18 +202,21 @@ def _is_zero_or_default_slider(tokens: list[str], index: int) -> bool:
     return math.isfinite(val) and abs(val) < 0.05
 
 
+def _jsfx_volume_pan_is_clean(chunk: RppChunk) -> bool:
+    for child in chunk.children:
+        if isinstance(child, RppLine) and child.tokens:
+            return _is_zero_or_default_slider(child.tokens, 1) and _is_zero_or_default_slider(child.tokens, 2)
+    return True
+
+
 def read_jsfx_volume_gain_db(chunk: RppChunk) -> float | None:
-    """Parse Slider 1 gain (dB) from ``utility/volume`` or clean ``utility/volume_pan``."""
+    """Parse Slider 1 gain (dB) from ``utility/volume`` or ``utility/volume_pan``."""
     kind = _jsfx_volume_kind(chunk)
     if kind is None:
         return None
     for child in chunk.children:
         if isinstance(child, RppLine) and child.tokens:
             toks = child.tokens
-            if kind == "volume_pan":
-                # Slider 2 is Pan and Slider 3 is Pan Law (both alter L/R balance or center level).
-                if not (_is_zero_or_default_slider(toks, 1) and _is_zero_or_default_slider(toks, 2)):
-                    return None
             if toks[0] == "-":
                 return round(6.0 / _JSFX_VOL_DB_TO_SLIDER, 2) if kind == "volume" else 0.0
             try:
@@ -185,7 +231,7 @@ def read_jsfx_volume_gain_db(chunk: RppChunk) -> float | None:
 
 
 def patch_jsfx_volume_chunk(chunk: RppChunk, gain_db: float) -> bool:
-    """Patch Slider 1 gain (dB) on ``utility/volume`` or clean ``utility/volume_pan``."""
+    """Patch Slider 1 gain (dB) on ``utility/volume`` or ``utility/volume_pan`` (preserving Pan)."""
     kind = _jsfx_volume_kind(chunk)
     if kind is None:
         return False
@@ -333,8 +379,43 @@ def _decode_comp_trim_state(
     return None
 
 
-def _unpack_reaper_vst3_block(raw: bytes) -> tuple[str, bytes, bytes]:
-    """Unpack REAPER VST3 state block framing into ``(layout, comp_bytes, tail_bytes)``."""
+@dataclass(frozen=True)
+class _ReaperVst3V7Envelope:
+    prefix: bytes
+    outer_len: int
+    version: int
+    flags: int
+    orig_comp_len: int
+    rest: bytes
+
+
+def _try_unpack_reaper_v7_block(raw: bytes) -> tuple[_ReaperVst3V7Envelope, bytes] | None:
+    if len(raw) < 68 or struct.unpack_from("<I", raw, 4)[0] != _REAPER_VST3_MAGIC:
+        return None
+    max_pos = min(len(raw) - 20, 128)
+    for pos in range(48, max_pos + 1, 4):
+        outer_len, ver, flags, comp_len, comp_flag = struct.unpack_from("<IIIII", raw, pos)
+        if ver == 1 and comp_flag == 1 and comp_len > 0 and outer_len >= 16 + comp_len and pos + 4 + outer_len <= len(raw):
+            comp_start = pos + 20
+            comp_end = comp_start + comp_len
+            if comp_end <= len(raw):
+                env = _ReaperVst3V7Envelope(
+                    prefix=raw[:pos],
+                    outer_len=outer_len,
+                    version=ver,
+                    flags=flags,
+                    orig_comp_len=comp_len,
+                    rest=raw[comp_end:],
+                )
+                return env, raw[comp_start:comp_end]
+    return None
+
+
+def _unpack_reaper_vst3_block(raw: bytes) -> tuple[str, bytes, bytes | _ReaperVst3V7Envelope]:
+    """Unpack REAPER VST3 state block framing into ``(layout, comp_bytes, tail_or_env)``."""
+    v7 = _try_unpack_reaper_v7_block(raw)
+    if v7 is not None:
+        return ("reaper_v7", v7[1], v7[0])
     if len(raw) >= 4:
         s0 = struct.unpack_from("<I", raw, 0)[0]
         if 4 + s0 == len(raw):
@@ -350,20 +431,26 @@ def _unpack_reaper_vst3_block(raw: bytes) -> tuple[str, bytes, bytes]:
     return ("raw", raw, b"")
 
 
-def _repack_reaper_vst3_block(layout: str, new_comp: bytes, tail: bytes) -> bytes:
+def _repack_reaper_vst3_block(layout: str, new_comp: bytes, tail: bytes | _ReaperVst3V7Envelope) -> bytes:
+    if layout == "reaper_v7" and isinstance(tail, _ReaperVst3V7Envelope):
+        delta = len(new_comp) - tail.orig_comp_len
+        new_outer = tail.outer_len + delta
+        hdr = struct.pack("<IIIII", new_outer, tail.version, tail.flags, len(new_comp), 1)
+        return tail.prefix + hdr + new_comp + tail.rest
+    tail_bytes = tail if isinstance(tail, bytes) else b""
     if layout == "len_comp":
         return struct.pack("<I", len(new_comp)) + new_comp
     if layout == "len_comp_len_ctrl":
-        return struct.pack("<I", len(new_comp)) + new_comp + tail
+        return struct.pack("<I", len(new_comp)) + new_comp + tail_bytes
     if layout == "len_len_comp_ctrl":
-        return struct.pack("<II", len(new_comp), len(tail)) + new_comp + tail
+        return struct.pack("<II", len(new_comp), len(tail_bytes)) + new_comp + tail_bytes
     return new_comp
 
 
 def _locate_vst3_state_block(
     plugin_id: str,
     chunk: RppChunk,
-) -> tuple[list[list[str]], int, str, bytes, bytes, tuple[float, bool, bool]] | None:
+) -> tuple[list[list[str]], int, str, bytes, bytes | _ReaperVst3V7Envelope, tuple[float, bool, bool]] | None:
     blocks = _split_vst_b64_blocks(chunk)
     for idx, blk in enumerate(blocks):
         try:
@@ -491,7 +578,6 @@ def inspect_reaper_slot1_trim(track: RppChunk) -> TrimPluginInfo | None:
     if js_kind is not None:
         gain = read_jsfx_volume_gain_db(first.plugin_chunk)
         if gain is not None:
-            is_eff_bypassed = first.is_bypassed or first.is_offline
             if js_kind == "volume_pan":
                 return TrimPluginInfo(
                     plugin_id="jsfx_volume_pan",
@@ -500,13 +586,13 @@ def inspect_reaper_slot1_trim(track: RppChunk) -> TrimPluginInfo | None:
                     min_db=JSFX_VOLUME_PAN_MIN_DB,
                     max_db=JSFX_VOLUME_PAN_MAX_DB,
                     is_active=not first.is_offline,
-                    is_bypassed=is_eff_bypassed,
-                    is_clean_donor=True,
+                    is_bypassed=first.is_bypassed,
+                    is_clean_donor=_jsfx_volume_pan_is_clean(first.plugin_chunk),
                     precision_decimals=2,
                     quantize_db=lambda db: round(float(db), 2),
                 )
             return jsfx_volume_trim_info(
-                gain, is_active=not first.is_offline, is_bypassed=is_eff_bypassed,
+                gain, is_active=not first.is_offline, is_bypassed=first.is_bypassed,
             )
     vst_id = _identify_vst3_trim_plugin(first.plugin_chunk)
     if vst_id is not None:
@@ -525,11 +611,74 @@ def inspect_reaper_slot1_trim(track: RppChunk) -> TrimPluginInfo | None:
                 min_db=min_db,
                 max_db=max_db,
                 is_active=not first.is_offline,
-                is_bypassed=first.is_bypassed or first.is_offline or state_bypassed,
+                is_bypassed=first.is_bypassed or state_bypassed,
                 is_clean_donor=is_clean,
                 precision_decimals=2,
             )
     return None
+
+
+def identify_reaper_slot1_trim_plugin(track: RppChunk) -> tuple[str, str] | None:
+    """Return ``(plugin_id, display_name)`` if Slot 1 is a known Trim plugin (even if state is corrupt)."""
+    entries = parse_fxchain_entries(track.find_chunk("FXCHAIN"))
+    if not entries:
+        return None
+    first = entries[0]
+    js_kind = _jsfx_volume_kind(first.plugin_chunk)
+    if js_kind == "volume":
+        return ("jsfx_volume", first.plugin_name)
+    if js_kind == "volume_pan":
+        return ("jsfx_volume_pan", first.plugin_name)
+    vst_id = _identify_vst3_trim_plugin(first.plugin_chunk)
+    if vst_id is not None:
+        return (vst_id, first.plugin_name)
+    return None
+
+
+def synthesize_reaper_vst3_donor(plugin_id: str, gain_db: float = 0.0) -> ReaperVst3Donor | None:
+    """Synthesize a donor-free REAPER 7 ``<VST>`` Trim chunk for ``trackcontrol`` or ``protility``."""
+    spec = _REAPER_VST3_SYNTH_SPECS.get((plugin_id or "").strip().lower())
+    if spec is None:
+        return None
+    raw_preset = (
+        synthesize_trackcontrol_vstpreset(gain_db)
+        if spec.plugin_id == "trackcontrol"
+        else synthesize_protility_vstpreset(gain_db)
+    )
+    comp = extract_vstpreset_chunk(parse_vstpreset(raw_preset), b"Comp")
+    if comp is None:
+        return None
+    prefix = struct.pack("<II10I", spec.uid_hash, _REAPER_VST3_MAGIC, *_REAPER_VST3_STEREO_PINS)
+    outer_len = 16 + len(comp)
+    hdr = struct.pack("<IIIII", outer_len, 1, 0, len(comp), 1)
+    encoded = base64.b64encode(prefix + hdr + comp + _REAPER_VST3_TRAILER).decode("ascii")
+    raw_lines = tuple(encoded[i : i + 128] for i in range(0, len(encoded), 128))
+    header_args = (
+        spec.display_name,
+        spec.dll_name,
+        "0",
+        "",
+        f"{spec.uid_hash}{{{spec.class_id}}}",
+        "",
+    )
+    info = TrimPluginInfo(
+        plugin_id=spec.plugin_id,
+        plugin_name=spec.display_name,
+        gain_db=round(float(gain_db), 2),
+        min_db=spec.min_db,
+        max_db=spec.max_db,
+        is_active=True,
+        is_bypassed=False,
+        is_clean_donor=True,
+        precision_decimals=2,
+    )
+    return ReaperVst3Donor(
+        plugin_id=spec.plugin_id,
+        plugin_name=spec.display_name,
+        vst_header_args=header_args,
+        raw_lines=raw_lines,
+        trim_info=info,
+    )
 
 
 def collect_reaper_vst3_donors(root: RppChunk) -> dict[str, ReaperVst3Donor]:
@@ -537,8 +686,6 @@ def collect_reaper_vst3_donors(root: RppChunk) -> dict[str, ReaperVst3Donor]:
     donors: dict[str, ReaperVst3Donor] = {}
     for trk in root.find_chunks("TRACK"):
         for entry in parse_fxchain_entries(trk.find_chunk("FXCHAIN")):
-            if entry.is_offline:
-                continue
             vst_id = _identify_vst3_trim_plugin(entry.plugin_chunk)
             if vst_id is None or vst_id in donors:
                 continue
@@ -579,12 +726,12 @@ def resolve_reaper_trim_donor(
     donors: dict[str, ReaperVst3Donor],
     preferred: str,
 ) -> tuple[str, ReaperVst3Donor | None, TrimPluginInfo | None]:
-    """Resolve effective Slot 1 Trim plugin (``jsfx_volume`` or template VST3 donor)."""
+    """Resolve effective Slot 1 Trim plugin (``jsfx_volume``, template VST3 donor, or synthesized VST3)."""
     pref = normalize_reaper_trim_plugin(preferred)
     if pref == "jsfx_volume":
         return ("jsfx_volume", None, jsfx_volume_trim_info())
     if pref in ("trackcontrol", "protility"):
-        donor = donors.get(pref)
+        donor = donors.get(pref) or synthesize_reaper_vst3_donor(pref)
         return (pref, donor, donor.trim_info if donor is not None else None)
     for pid in ("trackcontrol", "protility"):
         if pid in donors:
@@ -615,34 +762,20 @@ def _fx_insert_position(fxchain: RppChunk) -> int:
     return len(fxchain.children)
 
 
-def apply_reaper_slot1_trim(
-    track: RppChunk,
-    gain_db: float,
-    *,
-    preferred_plugin: str = "jsfx_volume",
-    donors: dict[str, ReaperVst3Donor] | None = None,
-) -> dict[str, Any]:
-    """Patch existing Slot 1 Trim or insert a calibrated Slot 1 JSFX/VST3 Trim on *track*."""
-    if isinstance(gain_db, bool) or not math.isfinite(float(gain_db)):
-        return {"plugin": preferred_plugin, "target_db": 0.0, "gain_applied": False, "auto_inserted": False}
-    target_db = float(gain_db)
-    fxchain = _ensure_fxchain(track)
-    entries = parse_fxchain_entries(fxchain)
-    if entries:
-        first = entries[0]
-        if not first.is_offline and not first.is_bypassed:
-            if _jsfx_volume_kind(first.plugin_chunk) is not None and patch_jsfx_volume_chunk(first.plugin_chunk, target_db):
-                return {"plugin": first.plugin_name, "target_db": round(target_db, 2), "gain_applied": True, "auto_inserted": False}
-            vst_id = _identify_vst3_trim_plugin(first.plugin_chunk)
-            if vst_id is not None:
-                located = _locate_vst3_state_block(vst_id, first.plugin_chunk)
-                if located is not None:
-                    _gain, is_clean, state_bypassed = located[5]
-                    if is_clean and not state_bypassed and _patch_vst3_trim_chunk(vst_id, first.plugin_chunk, target_db):
-                        return {"plugin": first.plugin_name, "target_db": round(target_db, 2), "gain_applied": True, "auto_inserted": False}
+def _clear_entry_bypass_offline(fxchain: RppChunk, entry: ReaperFxEntry) -> None:
+    if entry.start_idx < len(fxchain.children):
+        first_node = fxchain.children[entry.start_idx]
+        if isinstance(first_node, RppLine) and first_node.keyword == "BYPASS":
+            first_node.raw = "BYPASS 0 0 0"
+            return
+    fxchain.children.insert(entry.start_idx, RppLine("BYPASS 0 0 0"))
 
-    plugin_id, donor, _info = resolve_reaper_trim_donor(donors or {}, preferred_plugin)
-    pos = _fx_insert_position(fxchain)
+
+def _build_configured_reaper_trim_nodes(
+    plugin_id: str,
+    donor: ReaperVst3Donor | None,
+    target_db: float,
+) -> tuple[list[RppLine | RppChunk] | None, str]:
     if donor is not None and plugin_id in ("trackcontrol", "protility"):
         vst_chunk = RppChunk(
             tag="VST",
@@ -650,22 +783,60 @@ def apply_reaper_slot1_trim(
             children=[RppLine(line) for line in donor.raw_lines],
         )
         if _patch_vst3_trim_chunk(plugin_id, vst_chunk, target_db):
-            nodes: list[RppLine | RppChunk] = [
+            return [
                 RppLine("BYPASS 0 0 0"),
                 vst_chunk,
                 RppLine("FLOATPOS 0 0 0 0"),
                 RppLine(f"FXID {new_reaper_guid()}"),
                 RppLine("WAK 0 0"),
-            ]
-            fxchain.children[pos:pos] = nodes
-            return {"plugin": donor.plugin_name, "target_db": round(target_db, 2), "gain_applied": True, "auto_inserted": True}
-
+            ], donor.plugin_name
+        return None, plugin_id
     if plugin_id in ("trackcontrol", "protility"):
-        return {"plugin": plugin_id, "target_db": round(target_db, 2), "gain_applied": False, "auto_inserted": False}
+        return None, plugin_id
+    return build_jsfx_volume_nodes(target_db), JSFX_VOLUME_DISPLAY
 
-    js_nodes = build_jsfx_volume_nodes(target_db)
-    fxchain.children[pos:pos] = js_nodes
-    return {"plugin": JSFX_VOLUME_DISPLAY, "target_db": round(target_db, 2), "gain_applied": True, "auto_inserted": True}
+
+def apply_reaper_slot1_trim(
+    track: RppChunk,
+    gain_db: float,
+    *,
+    preferred_plugin: str = "jsfx_volume",
+    donors: dict[str, ReaperVst3Donor] | None = None,
+    replace_existing: bool = False,
+) -> dict[str, Any]:
+    """Patch, replace, or insert a calibrated active Slot 1 JSFX/VST3 Trim on *track*."""
+    if isinstance(gain_db, bool) or not math.isfinite(float(gain_db)):
+        return {"plugin": preferred_plugin, "target_db": 0.0, "gain_applied": False, "auto_inserted": False}
+    target_db = float(gain_db)
+    fxchain = _ensure_fxchain(track)
+    entries = parse_fxchain_entries(fxchain)
+    if entries and not replace_existing:
+        first = entries[0]
+        if _jsfx_volume_kind(first.plugin_chunk) is not None and patch_jsfx_volume_chunk(first.plugin_chunk, target_db):
+            _clear_entry_bypass_offline(fxchain, first)
+            return {"plugin": first.plugin_name, "target_db": round(target_db, 2), "gain_applied": True, "auto_inserted": False}
+        vst_id = _identify_vst3_trim_plugin(first.plugin_chunk)
+        if vst_id is not None and _patch_vst3_trim_chunk(vst_id, first.plugin_chunk, target_db):
+            _clear_entry_bypass_offline(fxchain, first)
+            return {"plugin": first.plugin_name, "target_db": round(target_db, 2), "gain_applied": True, "auto_inserted": False}
+
+    plugin_id, donor, _info = resolve_reaper_trim_donor(donors or {}, preferred_plugin)
+    nodes, plug_name = _build_configured_reaper_trim_nodes(plugin_id, donor, target_db)
+    if nodes is None:
+        return {"plugin": plug_name, "target_db": round(target_db, 2), "gain_applied": False, "auto_inserted": False}
+    if entries and replace_existing:
+        first = entries[0]
+        fxchain.children[first.start_idx : first.end_idx] = nodes
+        return {
+            "plugin": plug_name,
+            "target_db": round(target_db, 2),
+            "gain_applied": True,
+            "auto_inserted": False,
+            "replaced": first.plugin_name,
+        }
+    pos = _fx_insert_position(fxchain)
+    fxchain.children[pos:pos] = nodes
+    return {"plugin": plug_name, "target_db": round(target_db, 2), "gain_applied": True, "auto_inserted": True}
 
 
 def format_rpp_fx_summary(track: RppChunk) -> list[str]:

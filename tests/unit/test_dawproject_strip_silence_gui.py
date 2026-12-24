@@ -304,12 +304,12 @@ def test_dawproject_phase3_strip_silence_post_gain_respects_apply_trim_flag(qapp
     finally:
         ctrl.dispose()
 
-    # Donorless template must still fail closed to 0.0 dB in trim mode
+    # Donorless template with Auto (Template / TrackControl) synthesizes TrackControl -> +5.0 dB in post-gain preview
     tpl_no_donor = _write_template_dawproject(tmp_path / "no_donor.dawproject", sample_rate=48000, with_donor=False)
     state_nd, _shell_nd, ctrl_nd = _build_dawproject_controller(tmp_path, tpl_no_donor, apply_trim_gain=True)
     try:
         entry_nd = state_nd.session.transfer_manifest[0]
-        assert ctrl_nd.strip_ctrl._entry_clip_gain_db(entry_nd, StripSilenceParams(detection_ref=STRIP_REF_POST_GAIN)) == pytest.approx(0.0)
+        assert ctrl_nd.strip_ctrl._entry_clip_gain_db(entry_nd, StripSilenceParams(detection_ref=STRIP_REF_POST_GAIN)) == pytest.approx(5.0)
     finally:
         ctrl_nd.dispose()
 

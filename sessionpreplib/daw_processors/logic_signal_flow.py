@@ -29,8 +29,10 @@ from ..signal_flow import (
     MixerSession,
     MixerTrack,
     SignalFlowGraph,
+    Slot1Inspection,
     TrackStagingPlan,
     TrimPluginInfo,
+    TrimPolicyConfig,
     build_signal_flow,
     normalize_track_gain_method,
     resolve_effective_gain_mode,
@@ -472,7 +474,10 @@ def _channel_inserts_for_owner(data: bytes, owner: int) -> tuple[MixerInsert, ..
     for rec in channel_slots(data, owner):
         pos = slot_position(data, rec)
         ident = plugin_identity(rec.raw[HEADER:])
-        pname = str(ident[-1]) if isinstance(ident, tuple) and ident else (str(ident) if ident else f"Slot {pos}")
+        if ident == ("native", _LOGIC_GAIN_TYPE_ID):
+            pname = LOGIC_GAIN_PLUGIN_NAME
+        else:
+            pname = str(ident[-1]) if isinstance(ident, tuple) and ident else (str(ident) if ident else f"Slot {pos}")
         inserts.append(
             MixerInsert(
                 slot_index=max(0, pos - 1),
@@ -605,6 +610,42 @@ class _LogicParseContext:
     apply_trim_gain: bool
 
 
+def _inspect_logic_slot1(
+    ctx: _LogicParseContext,
+    owner: int,
+    oid: int | None,
+    inserts: tuple[MixerInsert, ...],
+) -> tuple[TrimPluginInfo | None, Slot1Inspection | None]:
+    if not ctx.apply_trim_gain:
+        return None, None
+    slot1 = inspect_logic_slot1_gain(
+        ctx.data, owner, automated_slot1_objects=ctx.auto_slot1, object_id=oid,
+    )
+    automated = oid is not None and oid in ctx.auto_slot1
+    if slot1 is not None:
+        if automated:
+            return None, Slot1Inspection(
+                status="unpatchable_trim",
+                plugin_id=slot1.plugin_id,
+                plugin_name=slot1.plugin_name,
+                detail_reason="Slot 1 automation lane is present and would override static Gain",
+            )
+        return slot1, Slot1Inspection(
+            status="supported_trim",
+            plugin_id=slot1.plugin_id,
+            plugin_name=slot1.plugin_name,
+            trim_info=slot1,
+        )
+    slot0 = next((ins for ins in inserts if ins.slot_index == 0), None)
+    if slot0 is None:
+        return None, Slot1Inspection(status="empty")
+    return None, Slot1Inspection(
+        status="occupied_other",
+        plugin_id=slot0.plugin_identifier,
+        plugin_name=slot0.plugin_name or slot0.plugin_identifier or "unknown plugin",
+    )
+
+
 def _build_logic_mixer_track(
     ctx: _LogicParseContext,
     ow: int,
@@ -625,13 +666,8 @@ def _build_logic_mixer_track(
     fmt = "Stereo" if (is_stack or is_aux or ch.stereo_input) else "Mono"
     vol_db, pan_left, muted = _parse_logic_levels(ctx.lvls.get(ow), fmt=fmt)
     vca_off, vca_muted = ctx.vca_by_oid.get(oid, (0.0, False)) if oid is not None else (0.0, False)
-    slot1 = (
-        inspect_logic_slot1_gain(ctx.data, ow, automated_slot1_objects=ctx.auto_slot1, object_id=oid)
-        if ctx.apply_trim_gain
-        else None
-    )
-    if slot1 is not None and (not slot1.is_active or slot1.is_bypassed or not slot1.is_clean_donor):
-        slot1 = None
+    inserts = _channel_inserts_for_owner(ctx.data, ow)
+    slot1, slot1_insp = _inspect_logic_slot1(ctx, ow, oid, inserts)
     trk = MixerTrack(
         name=mname,
         track_type=ttype,
@@ -646,9 +682,10 @@ def _build_logic_mixer_track(
         is_muted=muted or vca_muted,
         is_inactive=(oid is not None and oid in ctx.off_oids),
         vca_offset_db=vca_off,
-        inserts=_channel_inserts_for_owner(ctx.data, ow),
+        inserts=inserts,
         sends=_build_sends_for_owner(ctx.sends_map.get(ow, []), ctx.bus_label_to_id),
         slot_a_trim=slot1,
+        slot_a_inspection=slot1_insp,
     )
     folder_id = f"stack:{st.object_id}" if st is not None else (f"aux:{ow}" if is_aux else None)
     return trk, mname, oid, in_bus, folder_id
@@ -707,13 +744,8 @@ def _build_stereo_out_track(ctx: _LogicParseContext, idx: int) -> tuple[MixerTra
         )
     vol_db, _pan, muted = _parse_logic_levels(ctx.lvls.get(out_owner), fmt="Stereo")
     oid = ctx.oid_by_owner.get(out_owner)
-    slot1 = (
-        inspect_logic_slot1_gain(ctx.data, out_owner, automated_slot1_objects=ctx.auto_slot1, object_id=oid)
-        if ctx.apply_trim_gain
-        else None
-    )
-    if slot1 is not None and (not slot1.is_active or slot1.is_bypassed or not slot1.is_clean_donor):
-        slot1 = None
+    inserts = _channel_inserts_for_owner(ctx.data, out_owner)
+    slot1, slot1_insp = _inspect_logic_slot1(ctx, out_owner, oid, inserts)
     return (
         MixerTrack(
             name="Stereo Out",
@@ -725,8 +757,9 @@ def _build_stereo_out_track(ctx: _LogicParseContext, idx: int) -> tuple[MixerTra
             output_bus=LOGIC_STEREO_OUT_BUS_ID,
             volume_db=vol_db,
             is_muted=muted,
-            inserts=_channel_inserts_for_owner(ctx.data, out_owner),
+            inserts=inserts,
             slot_a_trim=slot1,
+            slot_a_inspection=slot1_insp,
         ),
         out_owner,
     )
@@ -753,14 +786,31 @@ def _map_nested_folder_stacks(
             cur = stack_by_oid.get(int(cur.parent)) if cur.parent is not None else None
 
 
-def logic_to_mixer_session(
+def _build_logic_trim_policy(
+    apply_trim_gain: bool,
+) -> tuple[dict[str, TrimPluginInfo] | None, TrimPolicyConfig | None]:
+    """Build the donor map and unified ``TrimPolicyConfig`` for a Logic Pro session."""
+    if not apply_trim_gain:
+        return None, None
+    donor_info = logic_donor_trim_info()
+    donor_map = {"Mono": donor_info, "Stereo": donor_info}
+    policy = TrimPolicyConfig(
+        preferred_plugin_id=donor_info.plugin_id,
+        preferred_plugin_label=LOGIC_GAIN_PLUGIN_NAME,
+        slot_label="Slot 1",
+        next_slot_label="Slot 2",
+        pre_slot_a=False,
+        donor_by_format=donor_map,
+    )
+    return donor_map, policy
+
+
+def _build_logic_parse_context(
     data: bytes,
-    *,
-    sample_rate: int = 48000,
-    apply_trim_gain: bool = True,
-    track_count: int | None = None,
-) -> LogicMixerMap:
-    """Convert a Logic Pro ``ProjectData`` binary image into a DAW-agnostic ``MixerSession``."""
+    apply_trim_gain: bool,
+    track_count: int | None,
+) -> tuple[_LogicParseContext, list[dict[str, Any]], list[Any], dict[int, int], dict[str, tuple[float, bool]]]:
+    """Read Logic mixer/arrange tables into a ``_LogicParseContext`` bundle."""
     from logicxkit.logic.services.arrange.environment import channel_objects
     from logicxkit.logic.services.arrange.stacks import read_stacks, read_tracks
     from logicxkit.logic.services.mixer.binding import bound_channels, channels, input_labels, output_labels
@@ -786,6 +836,18 @@ def logic_to_mixer_session(
         off_oids=frozenset(int(t["object_id"]) for t in tracks if t.get("on") is False),
         apply_trim_gain=apply_trim_gain,
     )
+    return ctx, tracks, stacks, bmap, folder_vca_by_id
+
+
+def logic_to_mixer_session(
+    data: bytes,
+    *,
+    sample_rate: int = 48000,
+    apply_trim_gain: bool = True,
+    track_count: int | None = None,
+) -> LogicMixerMap:
+    """Convert a Logic Pro ``ProjectData`` binary image into a DAW-agnostic ``MixerSession``."""
+    ctx, tracks, stacks, bmap, folder_vca_by_id = _build_logic_parse_context(data, apply_trim_gain, track_count)
     mixer_tracks: list[MixerTrack] = []
     owner_by_name: dict[str, int] = {}
     oid_by_name: dict[str, int] = {}
@@ -794,7 +856,7 @@ def logic_to_mixer_session(
     folder_id_to_name: dict[str, str] = {}
     used_lc: set[str] = {"stereo out", "master"}
 
-    for idx, ow in enumerate(_ordered_mixer_owners(chans, tracks, bmap)):
+    for idx, ow in enumerate(_ordered_mixer_owners(ctx.chans, tracks, bmap)):
         trk, mname, oid, in_bus, folder_id = _build_logic_mixer_track(ctx, ow, idx, used_lc)
         mixer_tracks.append(trk)
         owner_by_name[mname] = ow
@@ -812,13 +874,17 @@ def logic_to_mixer_session(
     if out_owner is not None:
         owner_by_name["Stereo Out"] = out_owner
         owner_to_name[out_owner] = "Stereo Out"
-        if out_owner in oid_by_owner:
-            oid_by_name["Stereo Out"] = oid_by_owner[out_owner]
+        if out_owner in ctx.oid_by_owner:
+            oid_by_name["Stereo Out"] = ctx.oid_by_owner[out_owner]
 
-    donor_info = logic_donor_trim_info()
-    donor_map = {"Mono": donor_info, "Stereo": donor_info} if apply_trim_gain else None
+    donor_map, trim_policy = _build_logic_trim_policy(apply_trim_gain)
     return LogicMixerMap(
-        mixer=MixerSession(sample_rate=sample_rate, tracks=tuple(mixer_tracks), donor_trim_by_format=donor_map),
+        mixer=MixerSession(
+            sample_rate=sample_rate,
+            tracks=tuple(mixer_tracks),
+            donor_trim_by_format=donor_map,
+            trim_policy=trim_policy,
+        ),
         owner_by_track_name=owner_by_name,
         object_id_by_track_name=oid_by_name,
         bus_id_by_track_name=bus_id_by_name,
@@ -881,6 +947,7 @@ def run_logic_signal_flow(
     leaf_gains: Mapping[str, tuple[float, float, float, float]],
     opts: LogicStageOptions,
     *,
+    strict_slot_a: bool = False,
     progress_cb: Callable[[int, int, str], None] | None = None,
     cancel_cb: Callable[[], bool] | None = None,
 ) -> SignalFlowGraph:
@@ -909,7 +976,7 @@ def run_logic_signal_flow(
         pan_law_compensated=eff_pan_comp,
         stage_bus_faders=eff_stage,
         attenuate_only=attenuate_only,
-        strict_slot_a=False,
+        strict_slot_a=strict_slot_a,
         allow_leaf_convergence=allow_conv,
         leaf_loader=lambda nm: (
             load_logic_leaf_audio(*leaf_entries[nm.lower()]) if nm.lower() in leaf_entries else None

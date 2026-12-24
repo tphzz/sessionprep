@@ -16,7 +16,9 @@ from ..signal_flow import (
     SignalFlowEdge,
     SignalFlowGraph,
     SignalFlowNode,
+    Slot1Inspection,
     TrimPluginInfo,
+    TrimPolicyConfig,
     build_signal_flow,
     pan_gains,
     protools_host_limits,
@@ -78,27 +80,69 @@ def _adapt_slot_a_trim(trim: SlotATrimInfo | None) -> TrimPluginInfo | None:
     )
 
 
+_PROTOOLS_TRIM_LABELS: dict[str, str] = {
+    "auto": "Auto (Template / Avid Trim)",
+    "trim": "Avid Trim",
+    "trackcontrol": "DMG Audio TrackControl",
+    "protility": "Process.Audio Protility",
+}
+
+
+def _infer_ptx_trim_plugin_id(plugin_name: str, fourcc: str) -> str:
+    fcc = (fourcc or "").lower()
+    nm = (plugin_name or "").strip().lower()
+    if fcc.startswith("dmga/trct/") or nm == "trackcontrol":
+        return "trackcontrol"
+    if fcc.startswith("digi/trim/") or nm == "trim":
+        return "trim"
+    if fcc.startswith("prau/prty/") or nm == "protility":
+        return "protility"
+    return ""
+
+
+def _inspect_ptx_slot_a(trk: PtxTrack, adapted_trim: TrimPluginInfo | None) -> Slot1Inspection:
+    if adapted_trim is not None:
+        return Slot1Inspection(
+            status="supported_trim",
+            plugin_id=adapted_trim.plugin_id,
+            plugin_name=adapted_trim.plugin_name,
+            trim_info=adapted_trim,
+        )
+    slot0 = next((ins for ins in trk.inserts if ins.slot_index == 0), None)
+    if slot0 is None:
+        return Slot1Inspection(status="empty")
+    inferred = _infer_ptx_trim_plugin_id(slot0.plugin_name, slot0.fourcc)
+    if inferred:
+        return Slot1Inspection(
+            status="unpatchable_trim",
+            plugin_id=inferred,
+            plugin_name=slot0.plugin_name or slot0.fourcc or inferred,
+            detail_reason="unsupported channel format, multi-mono, or non-default switch state (+12 dB/Mute/Phase)",
+        )
+    return Slot1Inspection(
+        status="occupied_other",
+        plugin_id=slot0.fourcc,
+        plugin_name=slot0.plugin_name or slot0.fourcc or "unknown plugin",
+    )
+
+
 def _resolve_ptx_donor_trims_by_format(
     tracks: list[MixerTrack],
     *,
     preferred_trim_plugin: str,
     allow_donorless_synthesis: bool,
-    aax_availability: AaxTrimAvailability | None,
-) -> dict[str, TrimPluginInfo] | None:
+) -> dict[str, TrimPluginInfo]:
     pref = (preferred_trim_plugin or "auto").strip().lower()
-    if pref == "auto" and not allow_donorless_synthesis:
-        return None
+    active_tracks = [t for t in tracks if not t.is_inactive]
     by_fmt: dict[str, TrimPluginInfo] = {}
     for fmt in ("Mono", "Stereo"):
-        donor = select_preferred_trim_donor(tracks, fmt, preferred_plugin_id=pref)
+        donor = select_preferred_trim_donor(active_tracks, fmt, preferred_plugin_id=pref)
         if donor is not None and donor.slot_a_trim is not None:
             by_fmt[fmt] = donor.slot_a_trim
             continue
         if not allow_donorless_synthesis:
             continue
         synth_pid = "trim" if pref == "auto" else pref
-        if aax_availability is not None and not aax_availability.is_available(synth_pid):
-            continue
         info = build_synthetic_slot_a_trim_info(synth_pid, fmt)
         adapted = _adapt_slot_a_trim(info)
         if adapted is not None:
@@ -114,6 +158,8 @@ def ptx_to_mixer_session(
     aax_availability: AaxTrimAvailability | None = None,
 ) -> MixerSession:
     """Adapt a parsed Pro Tools :class:`PtxSession` into a DAW-agnostic :class:`MixerSession`."""
+    del aax_availability
+    pref = (preferred_trim_plugin or "auto").strip().lower()
     tracks: list[MixerTrack] = []
     for trk in ptx.tracks:
         inserts = tuple(
@@ -137,6 +183,7 @@ def ptx_to_mixer_session(
             for snd in trk.sends
             if snd.destination and snd.destination.name
         )
+        adapted_trim = _adapt_slot_a_trim(trk.slot_a_trim)
         tracks.append(
             MixerTrack(
                 name=trk.name,
@@ -155,19 +202,29 @@ def ptx_to_mixer_session(
                 vca_offset_db=_resolve_vca_offset_db(ptx, trk),
                 inserts=inserts,
                 sends=sends,
-                slot_a_trim=_adapt_slot_a_trim(trk.slot_a_trim),
+                slot_a_trim=adapted_trim,
+                slot_a_inspection=_inspect_ptx_slot_a(trk, adapted_trim),
             )
         )
     donor_by_fmt = _resolve_ptx_donor_trims_by_format(
         tracks,
-        preferred_trim_plugin=preferred_trim_plugin,
+        preferred_trim_plugin=pref,
         allow_donorless_synthesis=allow_donorless_synthesis,
-        aax_availability=aax_availability,
+    )
+    trim_policy = TrimPolicyConfig(
+        preferred_plugin_id=pref,
+        preferred_plugin_label=_PROTOOLS_TRIM_LABELS.get(pref, pref),
+        slot_label="Slot A",
+        next_slot_label="Slot B",
+        pre_slot_a=False,
+        donor_by_format=donor_by_fmt,
+        auto_choice_label=_PROTOOLS_TRIM_LABELS["auto"],
     )
     return MixerSession(
         sample_rate=ptx.info.sample_rate or 0,
         tracks=tuple(tracks),
-        donor_trim_by_format=donor_by_fmt,
+        donor_trim_by_format=donor_by_fmt or None,
+        trim_policy=trim_policy,
     )
 
 

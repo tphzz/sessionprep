@@ -68,7 +68,11 @@ def resolve_protools_trim_availability(
     *,
     aax_availability: AaxTrimAvailability | None = None,
 ) -> tuple[str, bool, AaxTrimAvailability | None, str | None]:
-    """Validate *trim_plugin* against local AAX cache; return ``(pid, allow_synthesis, avail, warning)``."""
+    """Normalize *trim_plugin* and optionally report an advisory AAX cache note.
+
+    Always returns ``allow_synthesis=True`` so configured plugins are instantiated
+    directly without blocking on local plugin-cache discovery.
+    """
     pid = (trim_plugin or "auto").strip().lower()
     if pid not in VALID_PROTOOLS_TRIM_PLUGINS:
         pid = "auto"
@@ -79,10 +83,10 @@ def resolve_protools_trim_availability(
         return pid, True, avail, None
     label = PROTOOLS_TRIM_PLUGIN_LABELS.get(pid, pid)
     warning = (
-        f"Selected Pro Tools gain insert '{label}' was not found in the local AAX plugin cache; "
-        "skipping donor-free Slot A auto-insertion."
+        f"Selected Pro Tools Pre-Insert Trim '{label}' was not found in the local AAX plugin cache; "
+        "instantiating configured plugin anyway (ensure it is installed on the Pro Tools workstation)."
     )
-    return pid, False, avail, warning
+    return pid, True, avail, warning
 
 
 def ptx_config_params() -> list[ParamSpec]:
@@ -869,6 +873,7 @@ def apply_post_close_ptx_patches(
     clip_gains_db: dict[str, float] | None = None,
     slot_a_trims_db: dict[str, float] | None = None,
     slot_a_trim_plugin: str = "auto",
+    replace_slot_a_trim_tracks: Sequence[str] | None = None,
     allow_donorless_trim_synthesis: bool = True,
     track_volumes_db: dict[str, float] | None = None,
     group_actions: list[FolderGroupAction] | None = None,
@@ -883,10 +888,13 @@ def apply_post_close_ptx_patches(
             builder.clear_track_inputs(clear_input_tracks)
         if clip_gains_db:
             builder.set_clip_gains(clip_gains_db, skip_empty_tracks=True)
+        for rep_track in (replace_slot_a_trim_tracks or ()):
+            builder.remove_insert(rep_track, "A")
         if slot_a_trims_db:
             builder.set_slot_a_trim_gains(
                 slot_a_trims_db,
                 activate_if_inactive=True,
+                unbypass_if_bypassed=True,
                 preferred_plugin_id=slot_a_trim_plugin,
                 allow_donorless_synthesis=allow_donorless_trim_synthesis,
             )
@@ -1066,13 +1074,13 @@ def run_post_close_ptx_enhancement(
     eff_stage_buses = bool(stage_bus_faders and session.gain_staging_enabled)
     graph: SignalFlowGraph | None = None
     slot_a_trims_db: dict[str, float] = {}
+    replace_trims: tuple[str, ...] = ()
     if leaf_entries:
         graph = build_annotated_signal_flow(
             dag_ptx, None, sf_cfg,
             stage_bus_faders=eff_stage_buses,
             attenuate_only=signal_flow_attenuate_only(eff_mode, gain_staging_mode=gs_mode),
             strict_slot_a=True,
-            allow_missing_donor=(trim_warn is not None),
             allow_leaf_convergence=(eff_mode == GAIN_MODE_CLIP_AND_FADER and eff_stage_buses),
             leaf_loader=lambda name: _load_leaf_audio_input(*leaf_entries[name.lower()]) if name.lower() in leaf_entries else None,
             leaf_gains=leaf_gains, bus_fader_overrides=bus_fader_overrides,
@@ -1080,6 +1088,7 @@ def run_post_close_ptx_enhancement(
             fader_ceiling_db=fader_ceiling_db,
         )
         slot_a_trims_db = _merge_graph_volumes(graph, created_names, track_volumes_db)
+        replace_trims = graph.replace_slot_a_trim_tracks()
 
     if not (created_names or clip_gains_db or slot_a_trims_db or track_volumes_db or group_actions or fades):
         return None, empty_patch_summary(), graph
@@ -1090,6 +1099,7 @@ def run_post_close_ptx_enhancement(
         clip_gains_db=clip_gains_db or None,
         slot_a_trims_db=slot_a_trims_db or None,
         slot_a_trim_plugin=resolved_trim,
+        replace_slot_a_trim_tracks=replace_trims or None,
         allow_donorless_trim_synthesis=allow_synth,
         track_volumes_db=track_volumes_db or None,
         group_actions=group_actions or None,

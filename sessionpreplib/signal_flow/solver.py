@@ -39,7 +39,6 @@ from .models import (
     PROTOOLS_GAIN_LIMITS,
     HostGainLimits,
     LeafAudioInput,
-    MixerInsert,
     MixerSession,
     MixerTrack,
     SignalFlowEdge,
@@ -48,6 +47,14 @@ from .models import (
     TrimPluginInfo,
 )
 from .trim_codecs import norm_zero, select_preferred_trim_donor
+from .trim_policy import (
+    TrimPolicyConfig,
+    default_trim_policy_for_session,
+    evaluate_bus_slot1_trim,
+    format_blocked_buses_error,
+    has_active_non_trim_inserts,
+    inspect_track_slot1,
+)
 
 log = logging.getLogger(__name__)
 
@@ -77,15 +84,13 @@ class _SolverContext:
     terminal_nodes: set[str]
     post_terminal_nodes: set[str]
     has_template_trims: bool
-    donor_trim_by_format: Mapping[str, TrimPluginInfo]
+    trim_policy: TrimPolicyConfig
     silence_det: SilenceDetector
     cfg: Mapping[str, Any]
     leaf_loader: Callable[[str], LeafAudioInput | None] | None
     progress_cb: Callable[[int, int, str], None] | None
     cancel_cb: Callable[[], bool] | None
     strict_slot_a: bool = True
-    allow_missing_donor: bool = False
-    synthetic_only: bool = False
     allow_leaf_convergence: bool = False
     pan_law_compensated: bool = False
     limits: HostGainLimits = PROTOOLS_GAIN_LIMITS
@@ -160,31 +165,17 @@ def _is_active_stageable_bus(trk: MixerTrack, limits: HostGainLimits = PROTOOLS_
     )
 
 
-def _has_usable_slot_a_trim(trk: MixerTrack, limits: HostGainLimits = PROTOOLS_GAIN_LIMITS) -> bool:
-    return (
-        _is_active_stageable_bus(trk, limits)
-        and trk.slot_a_trim is not None
-        and not trk.slot_a_trim.is_bypassed
-    )
-
-
-def _has_active_unbypassed_inserts(trk: MixerTrack) -> bool:
-    return any(ins.is_active and not ins.is_bypassed for ins in trk.inserts)
-
-
-def _has_empty_slot_a(trk: MixerTrack) -> bool:
-    return not any(ins.slot_index == 0 for ins in trk.inserts)
-
-
-def _can_auto_insert_trim(
+def _has_usable_slot_a_trim(
     trk: MixerTrack,
-    donor_trim_by_format: Mapping[str, TrimPluginInfo] | None = None,
+    policy: TrimPolicyConfig,
+    limits: HostGainLimits = PROTOOLS_GAIN_LIMITS,
 ) -> bool:
-    if donor_trim_by_format:
-        donor = donor_trim_by_format.get(trk.format)
-        if donor is not None and donor.pre_slot_a:
-            return True
-    return _has_empty_slot_a(trk)
+    if not _is_active_stageable_bus(trk, limits):
+        return False
+    insp = inspect_track_slot1(trk, policy)
+    if insp.status == "native_pre_slot_a":
+        return trk.slot_a_trim is not None and trk.slot_a_trim.pre_slot_a
+    return insp.status == "supported_trim" and insp.trim_info is not None
 
 
 def _bfs_active_nodes(
@@ -220,10 +211,10 @@ def _elect_terminal_nodes(
     main_in_deg: Mapping[str, int],
     trim_nodes: set[str],
     raw_downstream_trim: set[str],
+    policy: TrimPolicyConfig,
     limits: HostGainLimits = PROTOOLS_GAIN_LIMITS,
     *,
     has_trim_capability: bool = False,
-    donor_trim_by_format: Mapping[str, TrimPluginInfo] | None = None,
 ) -> set[str]:
     conv_nodes = {
         name for name, trk in audio_tracks.items()
@@ -239,11 +230,15 @@ def _elect_terminal_nodes(
             terminal.update(_bfs_active_nodes(name, main_adj, audio_tracks, trim_nodes, limits=limits) & trim_nodes)
     if terminal or not (trim_nodes or has_trim_capability):
         return terminal
-    eligible = {
+    stageable = {
         name for name, trk in audio_tracks.items()
         if _is_active_stageable_bus(trk, limits) and main_in_deg[name] >= 1
-        and (name in trim_nodes or _can_auto_insert_trim(trk, donor_trim_by_format))
     }
+    eligible = {
+        name for name in stageable
+        if name in trim_nodes
+        or inspect_track_slot1(audio_tracks[name], policy).status in ("native_pre_slot_a", "empty")
+    } or stageable
     sinks = {
         name for name in eligible
         if not any(nxt in eligible for nxt in main_adj[name])
@@ -257,12 +252,10 @@ def _elect_terminal_nodes(
 def _analyze_trim_topology(
     audio_tracks: dict[str, MixerTrack],
     edges: list[SignalFlowEdge],
+    policy: TrimPolicyConfig,
     limits: HostGainLimits = PROTOOLS_GAIN_LIMITS,
-    *,
-    has_synthetic_donors: bool = False,
-    donor_trim_by_format: Mapping[str, TrimPluginInfo] | None = None,
-) -> tuple[set[str], set[str], set[str], bool, bool]:
-    """Return ``(has_downstream_trim, terminal_nodes, post_terminal_nodes, has_trim_capability, synthetic_only)``."""
+) -> tuple[set[str], set[str], set[str], bool]:
+    """Return ``(has_downstream_trim, terminal_nodes, post_terminal_nodes, has_trim_capability)``."""
     main_in_deg: dict[str, int] = {name: 0 for name in audio_tracks}
     main_adj: dict[str, list[str]] = {name: [] for name in audio_tracks}
     for edge in edges:
@@ -275,18 +268,15 @@ def _analyze_trim_topology(
             main_adj[edge.source].append(edge.target)
             main_in_deg[edge.target] += 1
 
-    trim_nodes = {name for name, trk in audio_tracks.items() if _has_usable_slot_a_trim(trk, limits)}
-    has_donors = has_synthetic_donors or bool(donor_trim_by_format)
-    synthetic_only = (not trim_nodes) and has_donors
-    has_trim_capability = bool(trim_nodes) or has_donors
+    trim_nodes = {name for name, trk in audio_tracks.items() if _has_usable_slot_a_trim(trk, policy, limits)}
+    has_trim_capability = bool(trim_nodes) or bool(policy.donor_by_format)
     raw_downstream = {
         name for name in audio_tracks
         if bool(_bfs_active_nodes(name, main_adj, audio_tracks, limits=limits) & (trim_nodes - {name}))
     }
     terminal_nodes = _elect_terminal_nodes(
-        audio_tracks, main_adj, main_in_deg, trim_nodes, raw_downstream, limits,
+        audio_tracks, main_adj, main_in_deg, trim_nodes, raw_downstream, policy, limits,
         has_trim_capability=has_trim_capability,
-        donor_trim_by_format=donor_trim_by_format,
     )
     post_terminal_nodes = {
         nxt for term in terminal_nodes
@@ -298,41 +288,21 @@ def _analyze_trim_topology(
         for name, trk in audio_tracks.items():
             if not _is_active_stageable_bus(trk, limits) or name in post_terminal_nodes:
                 continue
-            if trk.slot_a_trim is not None and trk.slot_a_trim.is_bypassed:
-                continue
-            if synthetic_only and not _can_auto_insert_trim(trk, donor_trim_by_format):
-                continue
-            if name in terminal_nodes or (trk.track_type == "Aux" and _has_active_unbypassed_inserts(trk)):
+            if name in terminal_nodes or (
+                trk.track_type in ("Aux", "RoutingFolder") and has_active_non_trim_inserts(trk, policy)
+            ):
                 effective_trim.add(name)
     has_downstream_trim = {
         name for name in audio_tracks
         if bool(_bfs_active_nodes(name, main_adj, audio_tracks, limits=limits) & (effective_trim - {name}))
     }
-    return has_downstream_trim, terminal_nodes, post_terminal_nodes, has_trim_capability, synthetic_only
-
-
-def _slot_a_blocked_message(trk: MixerTrack, slot_a_ins: MixerInsert) -> str:
-    plug = slot_a_ins.plugin_name or slot_a_ins.plugin_identifier or "unknown plugin"
-    if slot_a_ins.plugin_name in ("TrackControl", "Trim", "Protility", "Mixtool"):
-        return (
-            f"Cannot apply Slot A gain staging on bus {trk.name!r}: Insert Slot A plugin {plug!r} "
-            f"could not be validated (unsupported channel format, multi-mono, or non-default "
-            f"switches such as +12 dB/Mute/Phase). Reset it to default or replace it."
-        )
-    return (
-        f"Cannot apply Slot A gain staging on bus {trk.name!r}: Insert Slot A is occupied by "
-        f"non-trim plugin {plug!r}. Move it to Slot B (or later) or disable bus staging."
-    )
+    return has_downstream_trim, terminal_nodes, post_terminal_nodes, has_trim_capability
 
 
 def _bus_requires_slot_a_trim(trk: MixerTrack, ctx: _SolverContext) -> bool:
     if not ctx.has_template_trims or trk.name in ctx.post_terminal_nodes or trk.track_type not in ("RoutingFolder", "Aux"):
         return False
-    if trk.slot_a_trim is not None and trk.slot_a_trim.is_bypassed:
-        return False
-    if ctx.synthetic_only and not _can_auto_insert_trim(trk, ctx.donor_trim_by_format):
-        return False
-    return trk.name in ctx.terminal_nodes or (trk.track_type == "Aux" and _has_active_unbypassed_inserts(trk))
+    return trk.name in ctx.terminal_nodes or has_active_non_trim_inserts(trk, ctx.trim_policy)
 
 
 def _resolve_bus_slot_a_trim(
@@ -341,38 +311,32 @@ def _resolve_bus_slot_a_trim(
     needed_trim_db: float,
     ctx: _SolverContext,
 ) -> TrimPluginInfo | None:
-    """Return existing or auto-inserted Slot A Trim spec for *trk*, raising or recording on blocked Slot A."""
-    if trk.name in ctx.post_terminal_nodes:
+    """Apply the shared :mod:`trim_policy` evaluator to *trk* and populate *node* trim fields."""
+    decision = evaluate_bus_slot1_trim(
+        trk,
+        ctx.trim_policy,
+        is_terminal=(trk.name in ctx.terminal_nodes),
+        is_post_terminal=(trk.name in ctx.post_terminal_nodes),
+        needed_trim_db=needed_trim_db,
+        has_trim_capability=ctx.has_template_trims,
+    )
+    if decision.action == "skip":
         return None
-    if _has_usable_slot_a_trim(trk, ctx.limits) and trk.slot_a_trim is not None:
-        return trk.slot_a_trim
-    if not _bus_requires_slot_a_trim(trk, ctx) or abs(needed_trim_db) < 0.05:
+    if decision.action == "blocked":
+        node.slot_a_blocked_error = decision.blocked_reason
         return None
-    donor_trim = ctx.donor_trim_by_format.get(trk.format)
-    if not (donor_trim is not None and donor_trim.pre_slot_a):
-        slot_a_ins = next((ins for ins in trk.inserts if ins.slot_index == 0), None)
-        if slot_a_ins is not None:
-            msg = _slot_a_blocked_message(trk, slot_a_ins)
-            node.slot_a_blocked_error = msg
-            if ctx.strict_slot_a:
-                raise ValueError(msg)
-            return None
-    if donor_trim is None:
-        msg = (
-            f"Cannot auto-insert Slot A Trim on {trk.format} bus {trk.name!r}: "
-            f"no matching {trk.format} Slot A Trim donor exists in this template."
-        )
-        node.slot_a_blocked_error = msg
-        if ctx.strict_slot_a and not ctx.allow_missing_donor:
-            raise ValueError(msg)
+    trim_info = decision.trim_info
+    if trim_info is None:
         return None
-    node.slot_a_trim_id = donor_trim.plugin_id
-    node.slot_a_trim_plugin = donor_trim.plugin_name
-    node.slot_a_trim_auto_insert = True
-    node.slot_a_trim_min_db = donor_trim.min_db
-    node.slot_a_trim_max_db = donor_trim.max_db
-    node.slot_a_trim_precision = max(1, int(donor_trim.precision_decimals))
-    return donor_trim
+    node.slot_a_trim_id = trim_info.plugin_id
+    node.slot_a_trim_plugin = trim_info.plugin_name
+    node.slot_a_trim_auto_insert = decision.auto_insert
+    node.slot_a_trim_replace = decision.replace_existing
+    node.slot_a_trim_replaced_plugin = decision.replaced_plugin_name or None
+    node.slot_a_trim_min_db = trim_info.min_db
+    node.slot_a_trim_max_db = trim_info.max_db
+    node.slot_a_trim_precision = max(1, int(trim_info.precision_decimals))
+    return trim_info
 
 
 def _quantize_slot_a_trim(raw_db: float, trim_spec: TrimPluginInfo) -> float:
@@ -518,7 +482,7 @@ def _plan_bus_node_staging(
     trim_spec = _resolve_bus_slot_a_trim(trk, node, needed_trim, ctx) if active_feeders >= 1 else None
     if trim_spec is not None:
         return _apply_trim_staging(node, trim_spec, raw, base_fader, ctx, carry_db=carry_db)
-    if _bus_requires_slot_a_trim(trk, ctx):
+    if node.slot_a_blocked_error or _bus_requires_slot_a_trim(trk, ctx):
         return carry_db
     if _should_stage_fader_only_bus(
         node, active_feeders,
@@ -897,16 +861,18 @@ def _init_signal_flow_nodes(
 def _resolve_donor_trims(
     mixer: MixerSession,
     audio_tracks: Mapping[str, MixerTrack],
-    has_template_trims: bool,
 ) -> dict[str, TrimPluginInfo]:
+    if mixer.trim_policy is not None and mixer.trim_policy.donor_by_format:
+        return dict(mixer.trim_policy.donor_by_format)
     if mixer.donor_trim_by_format is not None:
         return dict(mixer.donor_trim_by_format)
+    pref = mixer.trim_policy.preferred_plugin_id if mixer.trim_policy is not None else "auto"
+    active_tracks = [t for t in mixer.tracks if not t.is_inactive]
     donor_trim_by_format: dict[str, TrimPluginInfo] = {}
-    if has_template_trims:
-        for fmt in {t.format for t in audio_tracks.values()}:
-            donor = select_preferred_trim_donor(mixer.tracks, fmt)
-            if donor is not None and donor.slot_a_trim is not None:
-                donor_trim_by_format[fmt] = donor.slot_a_trim
+    for fmt in {t.format for t in audio_tracks.values()}:
+        donor = select_preferred_trim_donor(active_tracks, fmt, preferred_plugin_id=pref)
+        if donor is not None and donor.slot_a_trim is not None:
+            donor_trim_by_format[fmt] = donor.slot_a_trim
     return donor_trim_by_format
 
 
@@ -979,13 +945,12 @@ def build_signal_flow(
     for edge in edges:
         outgoing[edge.source].append(edge)
 
-    downstream_trim, terminal, post_terminal, has_trims, synthetic_only = _analyze_trim_topology(
-        audio_tracks,
-        edges,
-        limits=host_limits,
-        has_synthetic_donors=bool(mixer.donor_trim_by_format),
-        donor_trim_by_format=mixer.donor_trim_by_format,
+    donor_by_fmt = _resolve_donor_trims(mixer, audio_tracks)
+    trim_policy = default_trim_policy_for_session(mixer, donor_by_fmt)
+    downstream_trim, terminal, post_terminal, has_trims = _analyze_trim_topology(
+        audio_tracks, edges, trim_policy, limits=host_limits,
     )
+    del allow_missing_donor  # Deprecated escape hatch retained for signature compatibility only.
     ctx = _SolverContext(
         order=order, audio_tracks=audio_tracks, outgoing=outgoing,
         leaf_map=leaf_map, gains_map=gains_map, overrides_map=_parse_overrides_map(bus_fader_overrides),
@@ -993,19 +958,22 @@ def build_signal_flow(
         target_rms_db=target_rms_db, stage_bus_faders=stage_bus_faders, attenuate_only=attenuate_only,
         max_bus_fader_db=max_bus_fader_db, max_gain_db=max_gain_db,
         downstream_trim_nodes=downstream_trim, terminal_nodes=terminal, post_terminal_nodes=post_terminal,
-        has_template_trims=has_trims, donor_trim_by_format=_resolve_donor_trims(mixer, audio_tracks, has_trims),
+        has_template_trims=has_trims, trim_policy=trim_policy,
         silence_det=silence_det, cfg=cfg, leaf_loader=leaf_loader, progress_cb=progress_cb, cancel_cb=cancel_cb,
-        strict_slot_a=strict_slot_a, allow_missing_donor=allow_missing_donor, synthetic_only=synthetic_only,
+        strict_slot_a=strict_slot_a,
         allow_leaf_convergence=allow_leaf_convergence, pan_law_compensated=pan_law_compensated, limits=host_limits,
     )
     nodes, leaf_shift_db, passes = _solve_with_convergence(ctx)
     blocked = {name: n.slot_a_blocked_error for name, n in nodes.items() if n.slot_a_blocked_error}
+    if strict_slot_a and blocked:
+        raise ValueError(format_blocked_buses_error(blocked, slot_label=trim_policy.slot_label))
     val_rep = validate_signal_flow_balance(
         mixer, nodes, edges, attenuate_only=attenuate_only, stage_bus_faders=stage_bus_faders,
         passes=passes, leaf_fader_shift_db=leaf_shift_db, parallel_inf_db=host_limits.parallel_inf_db,
+        slot_label=trim_policy.slot_label,
     )
     return SignalFlowGraph(
         session_sr, target_peak_db, target_rms_db, eff_pan_law, dbfs_conv,
         order, nodes, edges, cycles, {}, round(leaf_shift_db, 1), blocked, val_rep.to_dict(),
-        pan_law_compensated=pan_law_compensated,
+        pan_law_compensated=pan_law_compensated, slot_label=trim_policy.slot_label,
     )

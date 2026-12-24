@@ -1091,27 +1091,30 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         impact_scope="phase3",
     ),
     "protools_trim_plugin": ParamHelp(
-        summary="Preferred Slot A AAX gain-trim plugin auto-inserted on Pro Tools mix buses during Signal Flow bus calibration.",
+        summary="Preferred Slot A AAX gain-trim plugin for Pro Tools mix buses during Signal Flow bus calibration.",
         what_it_controls=(
-            "Selects which supported AAX gain-trim plugin SessionPrep inserts into Slot A of Routing "
-            "Folders or Subgroup Aux buses when Stage Mix Buses (Signal Flow) requires pre-insert bus "
-            "trim. Pro Tools audio tracks always use native pre-insert Clip Gain; Slot A AAX Trim "
-            "applies to mix buses only. Third-party choices are cross-validated against your local "
-            "Pro Tools AAX plugin cache; stock Avid Trim is always available."
+            "Selects which supported AAX gain-trim plugin SessionPrep uses in Slot A of Routing "
+            "Folders and Aux buses when Stage Mix Buses (Signal Flow) requires pre-insert bus trim. "
+            "Pro Tools audio tracks always use native pre-insert Clip Gain; Slot A AAX Trim applies "
+            "to mix buses only. Auto keeps any supported trim already in Slot A (activating/unbypassing "
+            "and patching gain in place) and falls back to stock Avid Trim on empty slots; explicit "
+            "choices patch matching trims in place, replace other supported trim plugins in Slot A, "
+            "and synthesize donor-free when Slot A is empty. Unrelated plugins in Slot A block staging "
+            "with a clear fix message."
         ),
         option_effects={
-            "auto": "Prefers the matching trim donor already present in your .ptxt template, falling back to stock Avid Trim if none is present.",
-            "trim": "Always use stock Avid Trim (ships with every Pro Tools installation).",
-            "trackcontrol": "Prefer DMG Audio TrackControl (requires AAX installation or template donor).",
-            "protility": "Prefer Process.Audio Protility (requires AAX installation or template donor).",
+            "auto": "Keeps any supported Slot A trim already present in your template (patching gain in place) and falls back to stock Avid Trim when empty.",
+            "trim": "Use stock Avid Trim everywhere (patching existing Avid Trim, replacing other supported Slot A trims, or inserting into empty Slot A).",
+            "trackcontrol": "Use DMG Audio TrackControl (patching existing TrackControl, replacing other supported Slot A trims, or synthesizing donor-free).",
+            "protility": "Use Process.Audio Protility (patching existing Protility, replacing other supported Slot A trims, or synthesizing donor-free).",
         },
         when_to_adjust=(
             "Keep Auto so templates with TrackControl or Protility stay consistent while fresh templates safely use Avid Trim.",
-            "Pick an explicit plugin if you standardize on one trim plugin across all sessions.",
+            "Pick an explicit plugin if you want to standardize on one trim plugin across all buses.",
         ),
         interactions=(
             "Active when Stage Mix Buses (Signal Flow) is checked; disabled automatically when bus staging is off.",
-            "If a saved preset names a plugin missing from this machine's AAX cache, your saved value is preserved with an amber warning.",
+            "Inactive or bypassed supported trims in Slot A are automatically activated/unbypassed when staged.",
         ),
         impact_scope="phase3",
     ),
@@ -1545,7 +1548,7 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
             "Uncheck to hide 'Blank DAWproject' from the Phase 3 DAW target dropdown when you only use saved templates.",
         ),
         interactions=(
-            "Blank DAWproject uses the default +6.0 dB fader ceiling. In 'Auto (Template)' Slot 1 VST3 Trim method with no template VST3 donor, leaf tracks stay at 0.0 dB to protect mix balance; choose TrackControl/Protility or native Clip Gain to gain-stage leaf tracks.",
+            "Blank DAWproject uses the default +6.0 dB fader ceiling. In 'Auto (Template / TrackControl)' Slot 1 VST3 Trim method, SessionPrep automatically synthesizes calibrated DMG Audio TrackControl .vstpreset blobs for tracks and buses.",
         ),
         impact_scope="phase3",
     ),
@@ -1572,22 +1575,24 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         impact_scope="phase3",
     ),
     "dawproject_trim_plugin": ParamHelp(
-        summary="Selects which supported VST3 trim plugin to insert into Slot 1 (template donor or auto-synthesized).",
+        summary="Selects which supported VST3 trim plugin to use in Slot 1 (template donor or auto-synthesized).",
         what_it_controls=(
             "Chooses the preferred VST3 trim plugin for Slot 1 on audio tracks (when Track Gain Method "
-            "is Slot 1 VST3 Trim) and calibrated submix busses. Auto uses the template's donor only "
-            "(never injecting an uninstalled plugin); explicit TrackControl or Protility clones from "
-            "the template when present or automatically synthesizes a calibrated VST3 .vstpreset on "
-            "zero-donor templates."
+            "is Slot 1 VST3 Trim) and calibrated mix buses. Auto keeps any supported VST3 trim already "
+            "in Slot 1 (activating/unbypassing and patching gain in place) and falls back to template "
+            "donors or synthesized DMG Audio TrackControl when empty. Explicit TrackControl or Protility "
+            "patches matching Slot 1 trims in place, replaces other supported trim plugins in Slot 1, "
+            "and clones or synthesizes calibrated .vstpreset blobs when empty. Unrelated plugins in "
+            "Slot 1 block bus staging with a clear remediation message."
         ),
         option_effects={
-            "auto": "Automatically picks the most-used supported trim donor already present in the .dawproject template (donor-only; skips cleanly if none exists).",
-            "trackcontrol": "Use DMG Audio TrackControl VST3 (clones from template if present, or synthesizes a calibrated VST3 preset automatically).",
-            "protility": "Use Process.Audio Protility VST3 (clones from template if present, or synthesizes a calibrated VST3 preset automatically).",
+            "auto": "Keeps existing supported Slot 1 trims, prefers the template's clean VST3 donor, and falls back to calibrated DMG Audio TrackControl synthesis.",
+            "trackcontrol": "Use DMG Audio TrackControl VST3 (patches existing TrackControl, replaces other supported Slot 1 trims, or clones/synthesizes when empty).",
+            "protility": "Use Process.Audio Protility VST3 (patches existing Protility, replaces other supported Slot 1 trims, or clones/synthesizes when empty).",
         },
         when_to_adjust=(
-            "Keep Auto when your template already carries your preferred trim donor.",
-            "Choose TrackControl or Protility explicitly to enable zero-donor synthesis on templates that do not contain a trim plugin yet.",
+            "Keep Auto (Template / TrackControl) so templates keep their existing trim plugin while donorless and Blank projects use TrackControl automatically.",
+            "Choose TrackControl or Protility explicitly to standardize Slot 1 across all tracks and buses.",
         ),
         interactions=(
             "Active whenever Track Gain Method is Pre-Insert Trim (Slot 1 VST3) or Stage Mix Buses (Signal Flow) is enabled.",
@@ -1853,13 +1858,19 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         impact_scope="phase3",
     ),
     "reaper_trim_plugin": ParamHelp(
-        summary="Selects the Pre-Insert Trim plugin inserted on staged REAPER buses (and audio tracks when Track Gain Method is Pre-Insert Trim).",
-        what_it_controls="Defaults to REAPER's built-in JSFX utility/volume (zero third-party plugins). Also supports Auto (template VST3 / JSFX) or template TrackControl/Protility VST3 donors.",
+        summary="Selects the Pre-Insert Trim plugin used on staged REAPER buses (and audio tracks when Track Gain Method is Pre-Insert Trim).",
+        what_it_controls=(
+            "Defaults to REAPER's built-in JSFX utility/volume (zero third-party plugins). Also "
+            "supports Auto (keeps existing supported trims or falls back to JSFX) and explicit "
+            "TrackControl or Protility VST3 (cloning template donors or synthesizing calibrated "
+            "REAPER VST3 chunks donor-free). Explicit choices replace other supported trim plugins "
+            "in Slot 1, bring offline/bypassed trims online, and block on unrelated Slot 1 plugins."
+        ),
         option_effects={
-            "jsfx_volume": "Use REAPER's built-in JSFX utility/volume (exact dB pre-compensation, 150 dB ceiling, zero third-party plugins required).",
-            "auto": "Prefer a clean TrackControl or Protility VST3 donor already present in the .rpp template, falling back to built-in JSFX utility/volume.",
-            "trackcontrol": "Clone and calibrate a clean DMG Audio TrackControl VST3 donor from the .rpp template.",
-            "protility": "Clone and calibrate a clean Process.Audio Protility VST3 donor from the .rpp template.",
+            "jsfx_volume": "Use REAPER's built-in JSFX utility/volume (exact dB pre-compensation, 150 dB ceiling; replaces other supported Slot 1 trims).",
+            "auto": "Keeps any supported JSFX or VST3 trim already in Slot 1, prefers template VST3 donors when empty, and falls back to built-in JSFX utility/volume.",
+            "trackcontrol": "Use DMG Audio TrackControl VST3 (patches existing TrackControl, replaces other supported Slot 1 trims, or clones/synthesizes donor-free).",
+            "protility": "Use Process.Audio Protility VST3 (patches existing Protility, replaces other supported Slot 1 trims, or clones/synthesizes donor-free).",
         },
         interactions=(
             "Active whenever Track Gain Method is Pre-Insert Trim or Stage Mix Buses (Signal Flow) is enabled.",

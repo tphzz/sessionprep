@@ -192,8 +192,8 @@ def _card_metric_lines(
     ins_hot = ins_pk is not None and _safe_float(ins_pk, -999.0) > target_pk + 0.05
     strat = str(node.get("staging_strategy", "none"))
     if staging_enabled and node.get("staged") and strat in ("trim_and_fader", "trim_only"):
-        auto_tag = " (auto)" if node.get("slot_a_trim_auto_insert") else ""
-        trim_txt = f"{_fmt_num(node.get('recommended_trim_db', 0.0), signed=True)} dB{auto_tag}"
+        trim_tag = " (repl)" if node.get("slot_a_trim_replace") else (" (auto)" if node.get("slot_a_trim_auto_insert") else "")
+        trim_txt = f"{_fmt_num(node.get('recommended_trim_db', 0.0), signed=True)} dB{trim_tag}"
         trim_col = FILE_COLOR_PEAK_CAPPED.name()
     else:
         trim_txt, trim_col = "\u2014", COLORS["metadata"]

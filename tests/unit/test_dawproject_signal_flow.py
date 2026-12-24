@@ -384,7 +384,8 @@ def test_vst3_hardening_comments_trailing_bytes_cumulative_cap_and_device_name()
     assert donor_opaque.is_calibrated is False
     assert donor_opaque.has_valid_state is True
     assert donor_opaque.device_name == "DMGAudio TrackControl"
-    assert not has_calibrated_vst3_trim_donor([donor_opaque])
+    assert not has_calibrated_vst3_trim_donor([donor_opaque], allow_synthesize=False)
+    assert has_calibrated_vst3_trim_donor([donor_opaque], allow_synthesize=True)
     assert select_vst3_trim_donor([donor_opaque], "Stereo", require_calibrated=True) is None
     # Phase 1 unity insert still permits valid-state uncalibrated template donors
     assert select_vst3_trim_donor([donor_opaque], "Stereo", require_calibrated=False) is donor_opaque
@@ -581,7 +582,7 @@ def test_bus_slot1_trim_patching_auto_insert_and_uncalibrated_leaf_fallback(tmp_
     assert mix_plug is not None and mix_plug.get("name") == "TrackControl"
     assert mix_plug.find("State").get("path") in extra_blobs
 
-    # Preview with apply_trim_gain=True on a template with NO calibrated donor falls back cleanly (no leaf balance inversion)
+    # Preview with apply_trim_gain=True on a template with missing donor synthesizes TrackControl cleanly
     no_donor_tpl = tmp_path / "no_donor.dawproject"
     no_donor_xml = CUBASE_MIX_TEMPLATE_XML.replace("plugins/tc_vox.vstpreset", "plugins/missing.vstpreset")
     with zipfile.ZipFile(no_donor_tpl, "w") as zf:
@@ -591,12 +592,12 @@ def test_bus_slot1_trim_patching_auto_insert_and_uncalibrated_leaf_fallback(tmp_
         [t1], {"_use_processed": False}, output_tracks=[t1],
         transfer_manifest=[TransferEntry("e1", t1.filename, "Vox 1")],
     )
-    g_fallback = preview_dawproject_signal_flow(
+    g_synth = preview_dawproject_signal_flow(
         no_donor_tpl, sess_prev, {"e1": "f_vox"}, [{"id": "f_vox", "name": "VOX"}],
         gain_mode=GAIN_MODE_TRIM_AND_FADER, apply_trim_gain=True,
     )
-    assert g_fallback.nodes["Vox 1"].leaf_trim_db == 0.0
-    assert g_fallback.nodes["Vox 1"].recommended_fader_db == 0.0
+    assert g_synth.nodes["Vox 1"].leaf_trim_db == pytest.approx(6.0)
+    assert g_synth.nodes["Vox 1"].recommended_fader_db == pytest.approx(-6.0)
 
 
 def test_dawproject_transfer_end_to_end_trims_and_buses(tmp_path):

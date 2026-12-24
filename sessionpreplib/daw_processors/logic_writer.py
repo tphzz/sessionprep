@@ -145,11 +145,13 @@ def apply_slot1_utility_gain(
 ) -> tuple[bytes, bool]:
     """Insert or update built-in Slot 1 ``Utility -> Gain`` on *owner*.
 
-    Returns ``(updated_data, applied)``. Never overwrites a non-Gain, bypassed,
-    automated, or non-neutral Slot 1 plugin.
+    Returns ``(updated_data, applied)``. Activates/unbypasses and patches Gain
+    in place while preserving non-gain settings; never overwrites a non-Gain or
+    automated Slot 1 plugin.
     """
     from logicxkit.logic.services.mixer.add_plugin import add_plugin
     from logicxkit.logic.services.mixer.plugin_params import set_by_name
+    from logicxkit.logic.services.mixer.slots import set_slot_bypass
     from logicxkit.logic.services.mixer.transplant import slot_at
     from logicxkit.logic.services.stream.stream import HEADER, project_records, reassemble
 
@@ -174,12 +176,14 @@ def apply_slot1_utility_gain(
     info = inspect_logic_slot1_gain(
         data, owner, automated_slot1_objects=automated_slot1_objects, object_id=object_id
     )
-    if info is None or not info.is_clean_donor:
+    automated = object_id is not None and bool(automated_slot1_objects and object_id in automated_slot1_objects)
+    if info is None or automated:
         return data, False
 
     new_payload = set_by_name(table, existing.raw[HEADER:], {"Gain": round(clamped, 4)})
+    patched_rec = set_slot_bypass(existing.raw[:HEADER] + new_payload, False)
     out = [
-        existing.raw[:HEADER] + new_payload
+        patched_rec
         if (r.owner == existing.owner and r.key == existing.key and r.raw == existing.raw)
         else r.raw
         for r in project_records(data)

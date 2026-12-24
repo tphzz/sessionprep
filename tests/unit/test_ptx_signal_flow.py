@@ -413,7 +413,9 @@ def test_recursive_two_level_slot_a_trim_preserves_balance_and_drives_bus_insert
     assert g.nodes["cBAS"].recommended_trim_db == pytest.approx(8.0, abs=0.1)
     assert g.nodes["cBAS"].recommended_fader_db == pytest.approx(-8.0, abs=0.1)
     assert g.nodes["cBAS"].pre_fader_rms_db == pytest.approx(-18.0, abs=0.1)
-    assert g.nodes["cVOX"].staging_strategy == "none" and "cVOX" not in g.recommended_slot_a_trims()
+    # Bypassed Slot A TrackControl is auto-unbypassed and staged cleanly while preserving balance (Q1)
+    assert g.nodes["cVOX"].staging_strategy == "trim_and_fader" and "cVOX" in g.recommended_slot_a_trims()
+    assert g.nodes["cVOX"].recommended_trim_db + g.nodes["cVOX"].recommended_fader_db == pytest.approx(0.0, abs=1e-6)
     assert g.nodes["ALLMUS"].recommended_trim_db + g.nodes["ALLMUS"].recommended_fader_db == pytest.approx(0.0, abs=1e-6)
     # Terminal MIX1 has empty Slot A -> auto-inserts TrackControl (-trim_only, fader=0.0 dB), protecting MIX1 & Master!
     assert g.nodes["MIX1"].staging_strategy == "trim_only"
@@ -525,13 +527,13 @@ def test_slot_a_trim_hard_error_on_occupied_non_trim_and_post_terminal_exemption
 
     # 2. Terminal MIX1 with non-trim plugin in Slot A -> hard ValueError!
     tracks_ok[6].inserts = [non_trim_a]
-    with pytest.raises(ValueError, match="Insert Slot A is occupied by non-trim plugin 'FabFilter Pro-Q 4'"):
+    with pytest.raises(ValueError, match="Insert Slot A is occupied by unrelated plugin 'FabFilter Pro-Q 4'"):
         build_annotated_signal_flow(_wrap(tracks_ok), leaves, {"target_peak": -6.0, "target_rms": -18.0}, stage_bus_faders=True, attenuate_only=True)
 
     # 3. Mono bus with empty Slot A when only Stereo donors exist -> hard ValueError!
     tracks_ok[6].inserts = []
     tracks_ok[6].format = "Mono"
-    with pytest.raises(ValueError, match="no matching Mono Slot A Trim donor"):
+    with pytest.raises(ValueError, match="no calibrated Mono"):
         build_annotated_signal_flow(_wrap(tracks_ok), leaves, {"target_peak": -6.0, "target_rms": -18.0}, stage_bus_faders=True, attenuate_only=True)
 
 
@@ -611,7 +613,7 @@ def test_slot_a_trim_quiet_bus_skips_auto_insert_and_inactive_inserts_exempt():
     g_act = build_annotated_signal_flow(_wrap(tracks), quiet_leaves, {"target_peak": -6.0, "target_rms": -18.0}, stage_bus_faders=True, attenuate_only=True)
     assert g_act.nodes["cVOX"].slot_a_trim_auto_insert is True and g_act.nodes["cVOX"].recommended_trim_db > 0.0
     tracks[3].inserts = [bad_trim_a]
-    with pytest.raises(ValueError, match="could not be validated"):
+    with pytest.raises(ValueError, match="cannot be patched safely"):
         build_annotated_signal_flow(_wrap(tracks), quiet_leaves, {"target_peak": -6.0, "target_rms": -18.0}, stage_bus_faders=True, attenuate_only=True)
 
 
@@ -770,7 +772,7 @@ def test_signal_flow_validation_states_blocked_override_caveat_layout_and_path()
     assert "MIX1" in g_blk.blocked_nodes
     assert g_blk.balance_validation["status"] == "blocked"
     assert g_blk.nodes["MIX1"].slot_a_blocked_error is not None
-    with pytest.raises(ValueError, match="non-trim plugin"):
+    with pytest.raises(ValueError, match="unrelated plugin"):
         build_annotated_signal_flow(
             _wrap(tracks), leaves, {"target_peak": -6.0, "target_rms": -18.0},
             stage_bus_faders=True, attenuate_only=True, strict_slot_a=True,

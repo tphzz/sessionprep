@@ -67,6 +67,7 @@ from .dawproject_vst3 import (
     has_calibrated_vst3_trim_donor,
     insert_vst3_trim_slot1_xml,
     patch_vst3_trim_slot1_xml,
+    replace_vst3_trim_slot1_xml,
     resolve_vst3_trim_donor,
 )
 
@@ -362,15 +363,16 @@ def _patch_graph_bus_trims(
             if cid:
                 failed_cids.add(cid)
             continue
-        if node.slot_a_trim_auto_insert:
+        if node.slot_a_trim_auto_insert or node.slot_a_trim_replace:
             donor = resolve_vst3_trim_donor(
                 mmap.donors, node.format, require_calibrated=True, preferred_plugin_id=pref,
             )
             if donor is None:
-                log.warning("No calibrated VST3 donor (%s) to auto-insert Slot 1 Trim on bus %r.", pref, bus_name)
+                log.warning("No calibrated VST3 donor (%s) to insert Slot 1 Trim on bus %r.", pref, bus_name)
                 failed_cids.add(cid)
                 continue
-            meta = insert_vst3_trim_slot1_xml(
+            fn = replace_vst3_trim_slot1_xml if node.slot_a_trim_replace else insert_vst3_trim_slot1_xml
+            meta = fn(
                 ch_el, donor, make_element=_make_lxml_element, next_xml_id=patch_state.next_id,
                 used_members=patch_state.used_members, state_counter=patch_state.state_counter,
                 extra_archive_blobs=patch_state.extra_blobs, apply_gain_db=target_db,
@@ -378,7 +380,11 @@ def _patch_graph_bus_trims(
             if not meta.get("gain_applied"):
                 failed_cids.add(cid)
             elif patch_state.telemetry is not None:
-                patch_state.telemetry.bus_trims.append((bus_name, {**meta, "auto_inserted": True}))
+                patch_state.telemetry.bus_trims.append((bus_name, {
+                    **meta,
+                    "auto_inserted": node.slot_a_trim_auto_insert,
+                    "replaced": node.slot_a_trim_replaced_plugin or "",
+                }))
         elif not patch_vst3_trim_slot1_xml(
             ch_el, target_db, read_member, make_element=_make_lxml_element,
             next_xml_id=patch_state.next_id, used_members=patch_state.used_members,
@@ -539,7 +545,7 @@ def _apply_signal_flow_and_trims(
         mmap.mixer, None, dict(session.config),
         host_limits=limits, pan_law_db=opts.pan_law_db,
         stage_bus_faders=eff_stage_buses, attenuate_only=attenuate_only,
-        strict_slot_a=False, allow_leaf_convergence=allow_conv,
+        strict_slot_a=True, allow_leaf_convergence=allow_conv,
         leaf_loader=lambda nm: _load_transfer_leaf_audio(*leaf_entries[nm.lower()]) if nm.lower() in leaf_entries else None,
         leaf_gains=leaf_gains, bus_fader_overrides=opts.bus_fader_overrides,
         progress_cb=sf_cb,

@@ -15,6 +15,7 @@ from ..ptx import (
     OfflineGroupRequest,
     OfflinePtxWriteRequest,
     OfflinePtxWriteResult,
+    PtxPatchBuilder,
     PtxTrackStatePatch,
     write_offline_ptx_session,
 )
@@ -256,7 +257,7 @@ def _build_write_request(
             tracks=track_reqs,
             delete_track_names=delete_names,
             clip_gains_db=clip_gains,
-            slot_a_trims_db=dict(plan.recommended_slot_a_trims_db),
+            slot_a_trims_db={},
             slot_a_trim_plugin=plan.trim_plugin,
             allow_donorless_trim_synthesis=plan.allow_donorless_trim_synthesis,
             track_volumes_db=dict(plan.recommended_faders_db),
@@ -270,6 +271,27 @@ def _build_write_request(
         ),
         strip_warnings,
     )
+
+
+def _apply_offline_slot_a_trims(plan: ProToolsCreationPlan, ptx_path: Path, write_result: OfflinePtxWriteResult) -> None:
+    if not plan.recommended_slot_a_trims_db and not plan.replace_slot_a_trim_tracks:
+        return
+    with PtxPatchBuilder.from_file(ptx_path) as builder:
+        for rep_track in plan.replace_slot_a_trim_tracks:
+            builder.remove_insert(rep_track, "A")
+        if plan.recommended_slot_a_trims_db:
+            builder.set_slot_a_trim_gains(
+                dict(plan.recommended_slot_a_trims_db),
+                activate_if_inactive=True,
+                unbypass_if_bypassed=True,
+                allow_auto_insert=True,
+                preferred_plugin_id=plan.trim_plugin,
+                allow_donorless_synthesis=plan.allow_donorless_trim_synthesis,
+            )
+        _orig, trim_summary = builder.commit()
+    write_result.patch_summary["slot_a_trims"].update(trim_summary.get("slot_a_trims", {}))
+    if trim_summary.get("inserts"):
+        write_result.patch_summary["inserts"].extend(trim_summary["inserts"])
 
 
 def execute_offline_ptx_creation(
@@ -290,6 +312,7 @@ def execute_offline_ptx_creation(
         req, strip_warnings = _build_write_request(plan, staged)
         progress.emit(0.80, f"Writing {staged.ptx_path.name}\u2026")
         write_result = write_offline_ptx_session(req)
+        _apply_offline_slot_a_trims(plan, staged.ptx_path, write_result)
         progress.emit(1.0, f"Saved {staged.ptx_path.name}")
     except BaseException:
         cleanup_staged_session_dir(staged.session_dir)

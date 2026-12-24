@@ -110,8 +110,10 @@ def test_vst3_synthesizers_roundtrip_and_hybrid_donor_resolution():
         with pytest.raises(ValueError):
             synthesize_protility_vstpreset(bad)
 
-    # Hybrid rule: Auto stays donor-only; explicit TrackControl/Protility synthesize when template has no donors
-    assert resolve_vst3_trim_donor((), "Stereo", require_calibrated=True, preferred_plugin_id="auto") is None
+    # Unified Q3 rule: Auto falls back to synthesized calibrated TrackControl when template has no donors
+    assert resolve_vst3_trim_donor((), "Stereo", require_calibrated=True, preferred_plugin_id="auto", allow_synthesize=False) is None
+    synth_auto = resolve_vst3_trim_donor((), "Stereo", require_calibrated=True, preferred_plugin_id="auto")
+    assert synth_auto is not None and synth_auto.plugin_id == "trackcontrol" and synth_auto.is_calibrated
     synth_tc = resolve_vst3_trim_donor((), "Mono", require_calibrated=True, preferred_plugin_id="trackcontrol")
     synth_pr = resolve_vst3_trim_donor((), "Stereo", require_calibrated=True, preferred_plugin_id="protility")
     assert synth_tc is not None and synth_tc.plugin_id == "trackcontrol" and synth_tc.is_calibrated

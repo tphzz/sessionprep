@@ -5,9 +5,25 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field
 import math
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
+
+Slot1Status = Literal[
+    "native_pre_slot_a",
+    "empty",
+    "supported_trim",
+    "unpatchable_trim",
+    "occupied_other",
+]
+
+Slot1Action = Literal[
+    "use_existing",
+    "auto_insert",
+    "replace_existing",
+    "skip",
+    "blocked",
+]
 
 TRACK_GAIN_METHOD_CLIP = "clip_gain"
 TRACK_GAIN_METHOD_TRIM = "trim"
@@ -108,6 +124,52 @@ class TrimPluginInfo:
 
 
 @dataclass(frozen=True)
+class Slot1Inspection:
+    """Normalized inspection result for a bus track's pre-insert / Slot A (Slot 1) position."""
+
+    status: Slot1Status
+    plugin_id: str = ""
+    plugin_name: str = ""
+    trim_info: TrimPluginInfo | None = None
+    detail_reason: str = ""
+
+
+@dataclass(frozen=True)
+class TrimPolicyConfig:
+    """DAW-configured pre-insert trim policy shared across Audit, Preview, and Export."""
+
+    preferred_plugin_id: str = "auto"
+    preferred_plugin_label: str = ""
+    slot_label: str = "Slot A"
+    next_slot_label: str = "Slot B"
+    pre_slot_a: bool = False
+    donor_by_format: Mapping[str, TrimPluginInfo] = field(default_factory=dict)
+    auto_choice_label: str | None = None
+    alternative_hint: str | None = None
+    compatible_existing_ids: Mapping[str, frozenset[str]] = field(default_factory=dict)
+
+    @property
+    def is_auto(self) -> bool:
+        return (self.preferred_plugin_id or "auto").strip().lower() == "auto"
+
+    def donor_for_format(self, track_format: str) -> TrimPluginInfo | None:
+        return self.donor_by_format.get(track_format)
+
+
+@dataclass(frozen=True)
+class Slot1TrimDecision:
+    """Authoritative per-bus decision returned by :func:`evaluate_bus_slot1_trim`."""
+
+    action: Slot1Action
+    trim_info: TrimPluginInfo | None = None
+    auto_insert: bool = False
+    replace_existing: bool = False
+    replaced_plugin_name: str = ""
+    blocked_reason: str | None = None
+    blocked_code: str | None = None
+
+
+@dataclass(frozen=True)
 class MixerInsert:
     """One insert slot on a mixer track/bus."""
 
@@ -151,6 +213,7 @@ class MixerTrack:
     inserts: tuple[MixerInsert, ...] = ()
     sends: tuple[MixerSend, ...] = ()
     slot_a_trim: TrimPluginInfo | None = None
+    slot_a_inspection: Slot1Inspection | None = None
     pan_law_db: float | None = None
     pan_law_compensated: bool | None = None
 
@@ -162,6 +225,7 @@ class MixerSession:
     sample_rate: int = 48000
     tracks: tuple[MixerTrack, ...] = ()
     donor_trim_by_format: Mapping[str, TrimPluginInfo] | None = None
+    trim_policy: TrimPolicyConfig | None = None
 
 
 @dataclass(frozen=True)
@@ -229,6 +293,8 @@ class SignalFlowNode:
     slot_a_trim_active: bool = False
     slot_a_trim_bypassed: bool = False
     slot_a_trim_auto_insert: bool = False
+    slot_a_trim_replace: bool = False
+    slot_a_trim_replaced_plugin: str | None = None
     slot_a_trim_min_db: float | None = None
     slot_a_trim_max_db: float | None = None
     slot_a_trim_precision: int = 1
@@ -277,6 +343,7 @@ class SignalFlowGraph:
     blocked_nodes: dict[str, str] = field(default_factory=dict)
     balance_validation: dict[str, Any] = field(default_factory=dict)
     pan_law_compensated: bool = False
+    slot_label: str = "Slot A"
 
     def recommended_bus_faders(self) -> dict[str, float]:
         """Return ``{track_name: fader_db}`` for staged bus/folder nodes whose fader changed."""
@@ -294,11 +361,21 @@ class SignalFlowGraph:
                 continue
             prec = max(1, int(node.slot_a_trim_precision))
             eps = 0.02 if prec >= 2 else 0.05
-            if abs(node.recommended_trim_db - node.template_trim_db) >= eps or (
-                abs(node.recommended_trim_db) >= eps and not node.slot_a_trim_active
+            if (
+                node.slot_a_trim_replace
+                or abs(node.recommended_trim_db - node.template_trim_db) >= eps
+                or (abs(node.recommended_trim_db) >= eps and not node.slot_a_trim_active)
             ):
                 out[name] = round(node.recommended_trim_db, prec)
         return out
+
+    def replace_slot_a_trim_tracks(self) -> tuple[str, ...]:
+        """Return track names where a mismatched Slot A/1 Trim must be replaced by the configured plugin."""
+        staged_trims = self.recommended_slot_a_trims()
+        return tuple(
+            name for name, node in self.nodes.items()
+            if name in staged_trims and node.slot_a_trim_replace
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -307,6 +384,7 @@ class SignalFlowGraph:
             "target_rms_db": self.target_rms_db,
             "pan_law_db": self.pan_law_db,
             "pan_law_compensated": self.pan_law_compensated,
+            "slot_label": self.slot_label,
             "dbfs_convention": self.dbfs_convention,
             "topological_order": list(self.topological_order),
             "nodes": {name: asdict(node) for name, node in self.nodes.items()},

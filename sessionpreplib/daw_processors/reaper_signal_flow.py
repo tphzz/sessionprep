@@ -28,7 +28,10 @@ from ..signal_flow import (
     MixerSession,
     MixerTrack,
     SignalFlowGraph,
+    Slot1Inspection,
     TrackStagingPlan,
+    TrimPluginInfo,
+    TrimPolicyConfig,
     build_signal_flow,
     normalize_track_gain_method,
     resolve_effective_gain_mode,
@@ -65,7 +68,9 @@ from .reaper_trim import (
     ReaperVst3Donor,
     VALID_REAPER_TRIM_PLUGINS,
     collect_reaper_vst3_donors,
+    identify_reaper_slot1_trim_plugin,
     inspect_reaper_slot1_trim,
+    normalize_reaper_trim_plugin,
     parse_fxchain_entries,
     resolve_reaper_trim_donor,
 )
@@ -431,8 +436,32 @@ def _build_mixer_track(
     # Signal-flow pan_stereo expects None/None for stereo unity passthrough and [-100, +100] for mono pan.
     pan_left = round(pan * 100.0, 2) if fmt == "Mono" else None
     slot1 = inspect_reaper_slot1_trim(trk) if meta.apply_trim_gain else None
-    if slot1 is not None and (not slot1.is_active or slot1.is_bypassed or not slot1.is_clean_donor):
-        slot1 = None
+    slot1_insp: Slot1Inspection | None = None
+    if meta.apply_trim_gain:
+        if slot1 is not None:
+            slot1_insp = Slot1Inspection(
+                status="supported_trim",
+                plugin_id=slot1.plugin_id,
+                plugin_name=slot1.plugin_name,
+                trim_info=slot1,
+            )
+        elif fx_entries:
+            known = identify_reaper_slot1_trim_plugin(trk)
+            if known is not None:
+                slot1_insp = Slot1Inspection(
+                    status="unpatchable_trim",
+                    plugin_id=known[0],
+                    plugin_name=known[1],
+                    detail_reason="unrecognized or corrupt plugin state block",
+                )
+            else:
+                slot1_insp = Slot1Inspection(
+                    status="occupied_other",
+                    plugin_id=fx_entries[0].plugin_kind,
+                    plugin_name=fx_entries[0].plugin_name,
+                )
+        else:
+            slot1_insp = Slot1Inspection(status="empty")
     trk_pan = track_pan_law(trk)
     return MixerTrack(
         name=meta.name,
@@ -451,6 +480,7 @@ def _build_mixer_track(
         inserts=inserts,
         sends=tuple(sends),
         slot_a_trim=slot1,
+        slot_a_inspection=slot1_insp,
         pan_law_db=trk_pan.depth_db if trk_pan is not None else None,
         pan_law_compensated=trk_pan.compensated if trk_pan is not None else None,
     )
@@ -532,31 +562,42 @@ def _resolve_mainsend_output(
     return promoted.destination_bus, send_db
 
 
-def rpp_to_mixer_session(
-    root: RppChunk,
-    *,
-    preferred_trim_plugin: str = "jsfx_volume",
-    apply_trim_gain: bool = True,
-) -> ReaperMixerMap:
-    """Convert a parsed ``<REAPER_PROJECT>`` AST into a DAW-agnostic ``MixerSession``."""
-    tracks = root.find_chunks("TRACK")
-    tree = extract_folder_tree(tracks)
-    parent_uid_by_uid: dict[str, str | None] = {}
-    _collect_parent_uids(tree, None, parent_uid_by_uid)
-    flat_nodes = _flatten_tree_in_order(tree)
-    uid_to_idx, name_by_idx, bus_id_by_idx = _index_rpp_tracks(flat_nodes)
-    sends_by_src, receiving_indices = _collect_auxrecvs(tracks, bus_id_by_idx)
-    vca_by_idx, vca_offset_by_idx = _parse_vca_info(tracks)
-    donors = collect_reaper_vst3_donors(root)
-    _pid, _donor, resolved_trim = resolve_reaper_trim_donor(donors, preferred_trim_plugin)
-    donor_map = {"Mono": resolved_trim, "Stereo": resolved_trim} if (apply_trim_gain and resolved_trim) else None
+def _build_reaper_trim_policy(
+    donors: dict[str, ReaperVst3Donor],
+    preferred_trim_plugin: str,
+    apply_trim_gain: bool,
+) -> tuple[dict[str, TrimPluginInfo] | None, TrimPolicyConfig | None]:
+    """Build the donor map and unified ``TrimPolicyConfig`` for a REAPER session."""
+    if not apply_trim_gain:
+        return None, None
+    pref = normalize_reaper_trim_plugin(preferred_trim_plugin)
+    _pid, _donor, resolved_trim = resolve_reaper_trim_donor(donors, pref)
+    donor_map = {"Mono": resolved_trim, "Stereo": resolved_trim} if resolved_trim else None
+    policy = TrimPolicyConfig(
+        preferred_plugin_id=pref,
+        preferred_plugin_label=REAPER_TRIM_PLUGIN_LABELS.get(pref, pref),
+        slot_label="Slot 1",
+        next_slot_label="Slot 2",
+        pre_slot_a=False,
+        donor_by_format=donor_map or {},
+        auto_choice_label=REAPER_TRIM_PLUGIN_LABELS["auto"],
+        compatible_existing_ids={"jsfx_volume": frozenset({"jsfx_volume", "jsfx_volume_pan"})},
+    )
+    return donor_map, policy
 
-    mixer_tracks: list[MixerTrack] = []
-    chunk_by_name: dict[str, RppChunk] = {}
-    uid_by_name: dict[str, str] = {}
-    bus_by_name: dict[str, str] = {}
-    vca_by_name: dict[str, str] = {}
 
+def _collect_reaper_mixer_tracks(
+    flat_nodes: list[Any],
+    parent_uid_by_uid: dict[str, str | None],
+    uid_to_idx: dict[str, int],
+    name_by_idx: dict[int, str],
+    bus_id_by_idx: dict[int, str],
+    sends_by_src: dict[int, list[MixerSend]],
+    receiving_indices: set[int],
+    vca_offset_by_idx: dict[int, float],
+    apply_trim_gain: bool,
+) -> list[MixerTrack]:
+    """Build ``MixerTrack`` instances for all flattened REAPER tracks plus Master."""
     live_bus_ids = {
         bus_id_by_idx[i]
         for i, nd in enumerate(flat_nodes)
@@ -564,6 +605,7 @@ def rpp_to_mixer_session(
         and track_volpan(nd.chunk)[0] > -140.0
         and (track_mainsend(nd.chunk) or bool(sends_by_src.get(i)))
     }
+    mixer_tracks: list[MixerTrack] = []
     for idx, nd in enumerate(flat_nodes):
         nm = name_by_idx[idx]
         p_uid = parent_uid_by_uid.get(nd.uid)
@@ -586,17 +628,46 @@ def rpp_to_mixer_session(
             apply_trim_gain=apply_trim_gain,
         )
         mixer_tracks.append(_build_mixer_track(nd.chunk, meta, sends))
-        chunk_by_name[nm], uid_by_name[nm], bus_by_name[nm] = nd.chunk, nd.uid, bus_id_by_idx[idx]
-        if idx in vca_by_idx:
-            vca_by_name[nm] = vca_by_idx[idx]
-
     mixer_tracks.append(MixerTrack(
         name="Master", track_type="Master", format="Stereo", index=len(mixer_tracks),
         input_bus=None, input_is_bus=False, output_bus=REAPER_MASTER_BUS_ID, volume_db=0.0,
     ))
+    return mixer_tracks
+
+
+def rpp_to_mixer_session(
+    root: RppChunk,
+    *,
+    preferred_trim_plugin: str = "jsfx_volume",
+    apply_trim_gain: bool = True,
+) -> ReaperMixerMap:
+    """Convert a parsed ``<REAPER_PROJECT>`` AST into a DAW-agnostic ``MixerSession``."""
+    tracks = root.find_chunks("TRACK")
+    tree = extract_folder_tree(tracks)
+    parent_uid_by_uid: dict[str, str | None] = {}
+    _collect_parent_uids(tree, None, parent_uid_by_uid)
+    flat_nodes = _flatten_tree_in_order(tree)
+    uid_to_idx, name_by_idx, bus_id_by_idx = _index_rpp_tracks(flat_nodes)
+    sends_by_src, receiving_indices = _collect_auxrecvs(tracks, bus_id_by_idx)
+    vca_by_idx, vca_offset_by_idx = _parse_vca_info(tracks)
+    donors = collect_reaper_vst3_donors(root)
+    donor_map, trim_policy = _build_reaper_trim_policy(donors, preferred_trim_plugin, apply_trim_gain)
+    mixer_tracks = _collect_reaper_mixer_tracks(
+        flat_nodes, parent_uid_by_uid, uid_to_idx, name_by_idx,
+        bus_id_by_idx, sends_by_src, receiving_indices, vca_offset_by_idx, apply_trim_gain,
+    )
+    chunk_by_name = {name_by_idx[i]: nd.chunk for i, nd in enumerate(flat_nodes)}
+    uid_by_name = {name_by_idx[i]: nd.uid for i, nd in enumerate(flat_nodes)}
+    bus_by_name = {name_by_idx[i]: bus_id_by_idx[i] for i in range(len(flat_nodes))}
+    vca_by_name = {name_by_idx[i]: vca_by_idx[i] for i in vca_by_idx}
     proj_pan = project_pan_law(root)
     return ReaperMixerMap(
-        mixer=MixerSession(sample_rate=project_samplerate(root), tracks=tuple(mixer_tracks), donor_trim_by_format=donor_map),
+        mixer=MixerSession(
+            sample_rate=project_samplerate(root),
+            tracks=tuple(mixer_tracks),
+            donor_trim_by_format=donor_map,
+            trim_policy=trim_policy,
+        ),
         track_chunk_by_name=chunk_by_name,
         track_uid_by_name=uid_by_name,
         bus_id_by_track_name=bus_by_name,
@@ -636,6 +707,7 @@ def run_reaper_signal_flow(
     leaf_gains: Mapping[str, tuple[float, float, float, float]],
     opts: ReaperStageOptions,
     *,
+    strict_slot_a: bool = False,
     progress_cb: Callable[[int, int, str], None] | None = None,
     cancel_cb: Callable[[], bool] | None = None,
 ) -> SignalFlowGraph:
@@ -672,7 +744,7 @@ def run_reaper_signal_flow(
         pan_law_compensated=eff_comp,
         stage_bus_faders=eff_stage,
         attenuate_only=attenuate_only,
-        strict_slot_a=False,
+        strict_slot_a=strict_slot_a,
         allow_leaf_convergence=allow_conv,
         leaf_loader=lambda nm: (
             load_reaper_leaf_audio(*leaf_entries[nm.lower()]) if nm.lower() in leaf_entries else None

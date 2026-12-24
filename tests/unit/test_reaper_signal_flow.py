@@ -106,7 +106,7 @@ def test_audit_reaper_template_blank_missing_and_warnings(tmp_path: Path) -> Non
     assert audit.template_samplerate == 44100
     assert audit.template_pan_law_db == pytest.approx(-3.0, abs=0.05)
     assert audit.folder_count == 1
-    assert len(audit.warnings) == 2  # sample rate + missing TrackControl donor (PANLAW auto-read natively)
+    assert len(audit.warnings) == 1  # sample rate only (PANLAW auto-read + TrackControl synthesized donor-free)
     assert not any("PANLAW" in w for w in audit.warnings)
 
 
@@ -353,8 +353,10 @@ def test_reaper_mainsend0_skips_parked_inf_send_and_ignores_offline_slot1_trim()
 """
     mmap = rpp_to_mixer_session(parse_rpp(rpp_text), apply_trim_gain=True)
     by_name = {t.name: t for t in mmap.mixer.tracks}
-    # Offline Slot 1 Trim (BYPASS 0 1 0) must not be handed to solver as an active Trim
-    assert by_name["KIK"].slot_a_trim is None
+    # Offline Slot 1 Trim (BYPASS 0 1 0) is recognized as an inactive supported trim so export brings it online (Q1)
+    assert by_name["KIK"].slot_a_trim is not None
+    assert by_name["KIK"].slot_a_trim.is_active is False and by_name["KIK"].slot_a_trim.is_bypassed is False
+    assert by_name["KIK"].slot_a_inspection is not None and by_name["KIK"].slot_a_inspection.status == "supported_trim"
     # Parked -inf send to ParComp must be skipped in favor of active -3.0 dB send to DrumBus
     assert by_name["KIK"].output_bus == by_name["DrumBus"].input_bus
     assert by_name["KIK"].vca_offset_db == pytest.approx(-3.0, abs=0.05)

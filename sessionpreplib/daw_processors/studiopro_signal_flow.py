@@ -31,8 +31,10 @@ from ..signal_flow import (
     MixerSession,
     MixerTrack,
     SignalFlowGraph,
+    Slot1Inspection,
     TrackStagingPlan,
     TrimPluginInfo,
+    TrimPolicyConfig,
     build_signal_flow,
     normalize_track_gain_method,
     resolve_effective_gain_mode,
@@ -354,7 +356,7 @@ class StudioProMixerMap:
 
 
 def inspect_studiopro_slot1_mixtool(ch: songlib.SongChannel) -> TrimPluginInfo | None:
-    """Inspect Slot 1 pre-fader insert on *ch* for a clean stock ``Mixtool``."""
+    """Inspect Slot 1 pre-fader insert on *ch* for stock ``Mixtool`` (clean or dirty, active or disabled/bypassed)."""
     slot1 = next((ins for ins in ch.inserts if not ins.post_fader and ins.slot_index == 0), None)
     if slot1 is None:
         return None
@@ -364,8 +366,10 @@ def inspect_studiopro_slot1_mixtool(ch: songlib.SongChannel) -> TrimPluginInfo |
     )
     if not is_mixtool:
         return None
+    if slot1.preset_missing or not slot1.preset_path:
+        return None
     params = slot1.parameters or {}
-    clean = not slot1.bypassed
+    clean = (not slot1.bypassed) and (not slot1.disabled)
     for flag_key in ("phaseflipleft", "phaseflipright", "dcblock", "channelflip", "mstransform"):
         raw = params.get(flag_key)
         if raw not in (None, 0, "0", False, 0.0):
@@ -378,16 +382,16 @@ def inspect_studiopro_slot1_mixtool(ch: songlib.SongChannel) -> TrimPluginInfo |
         if db_val is not None and math.isfinite(db_val):
             gain_db = round(float(db_val), 4)
         else:
-            clean = False
+            return None
     except (TypeError, ValueError):
-        clean = False
+        return None
     return TrimPluginInfo(
         plugin_id="studiopro:mixtool",
         plugin_name="Mixtool",
         gain_db=gain_db,
         min_db=STUDIOPRO_TRIM_MIN_DB,
         max_db=STUDIOPRO_TRIM_MAX_DB,
-        is_active=True,
+        is_active=not bool(slot1.disabled),
         is_bypassed=bool(slot1.bypassed),
         is_clean_donor=clean,
         precision_decimals=1,
@@ -598,18 +602,19 @@ def _build_channel_sends(
     return tuple(out)
 
 
-def _channel_slot1_trim(
+def _channel_slot1_trim_and_inspection(
     ch: songlib.SongChannel,
     ttype: str,
     *,
     trim_plugin: str,
     apply_trim_gain: bool,
-) -> TrimPluginInfo | None:
+) -> tuple[TrimPluginInfo | None, Slot1Inspection | None]:
     if not apply_trim_gain or ttype not in ("RoutingFolder", "Aux"):
-        return None
-    if normalize_studiopro_trim_plugin(trim_plugin) == TRIM_PLUGIN_INPUT_FX:
+        return None, None
+    norm_trim = normalize_studiopro_trim_plugin(trim_plugin)
+    if norm_trim == TRIM_PLUGIN_INPUT_FX:
         if ch.input_gain_db is not None and math.isfinite(ch.input_gain_db) and abs(ch.input_gain_db) >= 0.05:
-            return TrimPluginInfo(
+            info = TrimPluginInfo(
                 plugin_id="studiopro:input_fx",
                 plugin_name="Channel Input Trim",
                 gain_db=round(float(ch.input_gain_db), 4),
@@ -621,15 +626,71 @@ def _channel_slot1_trim(
                 precision_decimals=1,
                 pre_slot_a=True,
             )
+            return info, Slot1Inspection(
+                status="native_pre_slot_a",
+                plugin_id=info.plugin_id,
+                plugin_name=info.plugin_name,
+                trim_info=info,
+            )
+        return None, None
+    mixtool_info = inspect_studiopro_slot1_mixtool(ch)
+    if mixtool_info is not None:
+        return mixtool_info, Slot1Inspection(
+            status="supported_trim",
+            plugin_id=mixtool_info.plugin_id,
+            plugin_name=mixtool_info.plugin_name,
+            trim_info=mixtool_info,
+        )
+    slot1 = next((ins for ins in ch.inserts if not ins.post_fader and ins.slot_index == 0), None)
+    if slot1 is None:
+        return None, Slot1Inspection(status="empty")
+    is_mixtool = (
+        (slot1.class_id or "").upper() == MIXTOOL_CLASS_ID.upper()
+        or slot1.name.strip().lower() == "mixtool"
+    )
+    if is_mixtool:
+        return None, Slot1Inspection(
+            status="unpatchable_trim",
+            plugin_id="studiopro:mixtool",
+            plugin_name="Mixtool",
+            detail_reason="Mixtool preset file is missing or unreadable in the .song archive",
+        )
+    return None, Slot1Inspection(
+        status="occupied_other",
+        plugin_id=slot1.class_id or slot1.plugin_format,
+        plugin_name=slot1.name or slot1.class_id or "unknown plugin",
+    )
+
+
+def studiopro_trim_policy(
+    trim_plugin: str,
+    *,
+    apply_trim_gain: bool = True,
+) -> TrimPolicyConfig | None:
+    """Build the shared :class:`TrimPolicyConfig` for Fender Studio Pro."""
+    if not apply_trim_gain:
         return None
-    info = inspect_studiopro_slot1_mixtool(ch)
-    if info is None:
-        return None
-    if info.is_bypassed:
-        return info
-    if not info.is_active or not info.is_clean_donor:
-        return None
-    return info
+    norm = normalize_studiopro_trim_plugin(trim_plugin)
+    donor = studiopro_donor_trim_info(norm)
+    dmap = {"Mono": donor, "Stereo": donor}
+    if norm == TRIM_PLUGIN_INPUT_FX:
+        return TrimPolicyConfig(
+            preferred_plugin_id=donor.plugin_id,
+            preferred_plugin_label=donor.plugin_name,
+            slot_label="InputFX",
+            next_slot_label="Slot 1",
+            pre_slot_a=True,
+            donor_by_format=dmap,
+        )
+    return TrimPolicyConfig(
+        preferred_plugin_id=donor.plugin_id,
+        preferred_plugin_label=donor.plugin_name,
+        slot_label="Slot 1",
+        next_slot_label="Slot 2",
+        pre_slot_a=False,
+        donor_by_format=dmap,
+        alternative_hint="switch Pre-Insert Trim to 'Channel Input Trim (InputFX)'",
+    )
 
 
 @dataclass(frozen=True)
@@ -668,14 +729,16 @@ def _channel_to_mixer_track(
         MixerInsert(
             slot_index=ins.slot_index,
             plugin_name=ins.name,
-            is_active=True,
+            is_active=not bool(ins.disabled),
             is_bypassed=bool(ins.bypassed),
             plugin_identifier=ins.class_id or ins.plugin_format,
         )
         for ins in ch.inserts
         if not ins.post_fader
     )
-    slot1 = _channel_slot1_trim(ch, ttype, trim_plugin=ctx.trim_plugin, apply_trim_gain=ctx.apply_trim_gain)
+    slot1, slot1_insp = _channel_slot1_trim_and_inspection(
+        ch, ttype, trim_plugin=ctx.trim_plugin, apply_trim_gain=ctx.apply_trim_gain,
+    )
     trk = MixerTrack(
         name=mname,
         track_type=ttype,
@@ -693,6 +756,7 @@ def _channel_to_mixer_track(
         inserts=inserts,
         sends=_build_channel_sends(ch, ctx.uid_to_bus_id, ctx.name_to_bus_id, ctx.main_uids),
         slot_a_trim=slot1,
+        slot_a_inspection=slot1_insp,
     )
     return trk, mname, in_bus
 
@@ -786,7 +850,7 @@ def studiopro_to_mixer_session(
     main_ch = next((c for c in song.channels if c.kind == "AudioOutputChannel"), None)
     main_vol = float(main_ch.volume_db) if (main_ch and main_ch.volume_db is not None and math.isfinite(main_ch.volume_db)) else 0.0
     main_inserts = tuple(
-        MixerInsert(ins.slot_index, ins.name, True, bool(ins.bypassed), ins.class_id or ins.plugin_format)
+        MixerInsert(ins.slot_index, ins.name, not bool(ins.disabled), bool(ins.bypassed), ins.class_id or ins.plugin_format)
         for ins in (main_ch.inserts if main_ch else ())
         if not ins.post_fader
     )
@@ -809,10 +873,16 @@ def studiopro_to_mixer_session(
     folder_id_to_name, folder_id_to_bus = _map_assignable_folders_to_mixer(song, name_by_uid)
     donor = studiopro_donor_trim_info(ctx.trim_plugin)
     donor_map = {"Mono": donor, "Stereo": donor} if apply_trim_gain else None
+    policy = studiopro_trim_policy(ctx.trim_plugin, apply_trim_gain=apply_trim_gain)
     eff_sr = int(sample_rate) if (sample_rate and sample_rate > 0) else int(song.info.sample_rate or 48000)
     pan_law = float(song.info.pan_law_db) if song.info.pan_law_db is not None else STUDIOPRO_DEFAULT_PAN_LAW_DB
     return StudioProMixerMap(
-        mixer=MixerSession(sample_rate=eff_sr, tracks=tuple(mixer_tracks), donor_trim_by_format=donor_map),
+        mixer=MixerSession(
+            sample_rate=eff_sr,
+            tracks=tuple(mixer_tracks),
+            donor_trim_by_format=donor_map,
+            trim_policy=policy,
+        ),
         channel_uid_by_name=uid_by_name,
         channel_name_by_uid=name_by_uid,
         bus_id_by_track_name=bus_id_by_name,
@@ -848,6 +918,7 @@ def run_studiopro_signal_flow(
     leaf_gains: Mapping[str, tuple[float, float, float, float]],
     opts: StudioProStageOptions,
     *,
+    strict_slot_a: bool = False,
     progress_cb: Callable[[int, int, str], None] | None = None,
     cancel_cb: Callable[[], bool] | None = None,
 ) -> SignalFlowGraph:
@@ -870,7 +941,7 @@ def run_studiopro_signal_flow(
         pan_law_compensated=False,
         stage_bus_faders=eff_stage,
         attenuate_only=attenuate_only,
-        strict_slot_a=False,
+        strict_slot_a=strict_slot_a,
         allow_leaf_convergence=allow_conv,
         leaf_loader=lambda nm: (
             load_studiopro_leaf_audio(*leaf_entries[nm.lower()]) if nm.lower() in leaf_entries else None

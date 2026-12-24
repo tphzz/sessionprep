@@ -142,7 +142,7 @@ def test_logic_slot1_gain_detector_rejects_bypassed_and_dirty_balance() -> None:
     auto_chk = inspect_logic_slot1_gain(data, owner, automated_slot1_objects={oid}, object_id=oid)
     assert auto_chk is not None and not auto_chk.is_clean_donor
 
-    # Bypassed Slot 1 Gain is rejected as non-clean and apply_slot1_utility_gain refuses to overwrite it
+    # Bypassed Slot 1 Gain is detected as non-clean donor, and apply_slot1_utility_gain unbypasses & patches it (Q1)
     rec = slot_at(data, owner, 1)
     assert rec is not None
     byp_raw = set_slot_bypass(rec.raw, True)
@@ -153,10 +153,12 @@ def test_logic_slot1_gain_detector_rejects_bypassed_and_dirty_balance() -> None:
     byp_chk = inspect_logic_slot1_gain(byp_data, owner, object_id=oid)
     assert byp_chk is not None and byp_chk.is_bypassed and not byp_chk.is_clean_donor
     with writing_formats(SUPPORTED_LOGIC_FORMATS):
-        _d2, applied2 = apply_slot1_utility_gain(byp_data, owner, 2.0, stereo=False, object_id=oid)
-    assert not applied2
+        unbyp_data, applied2 = apply_slot1_utility_gain(byp_data, owner, 2.0, stereo=False, object_id=oid)
+    assert applied2
+    after_unbyp = inspect_logic_slot1_gain(unbyp_data, owner, object_id=oid)
+    assert after_unbyp is not None and not after_unbyp.is_bypassed and after_unbyp.gain_db == pytest.approx(2.0, abs=0.05)
 
-    # Non-zero Balance is detected as dirty
+    # Non-zero Balance is detected as dirty donor, yet patching Gain in place preserves Balance (Q2)
     table = load_tables().get((183, 815))
     assert table is not None
     dirty_payload = set_by_name(table, rec.raw[HEADER:], {"Balance": 25.0})
@@ -166,6 +168,11 @@ def test_logic_slot1_gain_detector_rejects_bypassed_and_dirty_balance() -> None:
     )
     dirty_chk = inspect_logic_slot1_gain(dirty_data, owner, object_id=oid)
     assert dirty_chk is not None and not dirty_chk.is_clean_donor
+    with writing_formats(SUPPORTED_LOGIC_FORMATS):
+        patched_dirty, applied_dirty = apply_slot1_utility_gain(dirty_data, owner, -4.5, stereo=False, object_id=oid)
+    assert applied_dirty
+    patched_chk = inspect_logic_slot1_gain(patched_dirty, owner, object_id=oid)
+    assert patched_chk is not None and not patched_chk.is_clean_donor and patched_chk.gain_db == pytest.approx(-4.5, abs=0.05)
 
 
 def test_logic_to_mixer_session_and_preview_signal_flow_with_overrides(tmp_path: Path) -> None:
@@ -277,7 +284,8 @@ def test_logic_slot1_nonfinite_safety_switch_guard_and_failed_bus_fader(monkeypa
         chk = inspect_logic_slot1_gain(d_nf, owner, object_id=oid)
         assert chk is not None and chk.gain_db == pytest.approx(0.0, abs=1e-3)
 
-    # Unmapped switch mutation (float index 6 != neutral donor) marks dirty & blocks bus fader boost
+    # Unmapped switch mutation (float index 6 != neutral donor) marks dirty donor, patches Gain preserving switch (Q2),
+    # while automated Slot 1 refuses patching and blocks the compensating bus fader boost!
     with writing_formats(SUPPORTED_LOGIC_FORMATS):
         d_clean, _ = apply_slot1_utility_gain(base, owner, 0.0, stereo=False, object_id=oid)
     rec = slot_at(d_clean, owner, 1)
@@ -293,9 +301,21 @@ def test_logic_slot1_nonfinite_safety_switch_guard_and_failed_bus_fader(monkeypa
     assert sw_chk is not None and not sw_chk.is_clean_donor
 
     with writing_formats(SUPPORTED_LOGIC_FORMATS):
-        d_after, failed, _tlog, flog = apply_bus_signal_flow_to_data(
+        d_dirty_ok, failed_dirty, _tlog_d, flog_d = apply_bus_signal_flow_to_data(
             d_sw, {"BusA": owner}, {"BusA": oid}, {"BusA": -6.0}, {"BusA": 6.0},
             apply_trim_gain=True, fader_ceiling_db=6.0, auto_slot1=set(),
+        )
+    assert "BusA" not in failed_dirty and len(flog_d) == 1
+    assert inspect_logic_slot1_gain(d_dirty_ok, owner, object_id=oid).gain_db == pytest.approx(-6.0, abs=0.05)  # type: ignore[union-attr]
+    # Preserved non-default switch float at index 6
+    rec_after = slot_at(d_dirty_ok, owner, 1)
+    assert rec_after is not None and struct.unpack_from("<f", rec_after.raw[HEADER:], off)[0] == pytest.approx(1.0)
+
+    # Automated Slot 1 blocks trim write AND skips compensating fader boost
+    with writing_formats(SUPPORTED_LOGIC_FORMATS):
+        d_after, failed, _tlog, flog = apply_bus_signal_flow_to_data(
+            d_sw, {"BusA": owner}, {"BusA": oid}, {"BusA": -6.0}, {"BusA": 6.0},
+            apply_trim_gain=True, fader_ceiling_db=6.0, auto_slot1={oid},
         )
     assert "BusA" in failed and flog == []
     assert abs(read_levels(d_after)[owner]["fader_db"]) < 0.2

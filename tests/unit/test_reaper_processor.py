@@ -356,7 +356,7 @@ def test_reaper_strip_silence_skip_empty_keep_whole_and_missing_vst3_donor_safet
     assert strip_cmd.params.get("kept_whole_fallback") is True
     assert len(parse_rpp(out2.read_text(encoding="utf-8")).find_chunks("TRACK")[1].find_chunks("ITEM")) == 1
 
-    # Missing VST3 donor must fall back cleanly (no fake Slot 1 Trim, no uncompensated bus fader boost)
+    # Donor-free VST3 synthesis (Q3) instantiates calibrated REAPER 7 TrackControl cleanly on donorless templates
     tpl = tmp_path / "mix_tpl.rpp"
     tpl.write_text(_TEMPLATE_RPP, encoding="utf-8")
     sess_hot = _make_session(tmp_path, with_silence=False)
@@ -368,10 +368,11 @@ def test_reaper_strip_silence_skip_empty_keep_whole_and_missing_vst3_donor_safet
     out3 = tmp_path / "no_donor" / "Rock.rpp"
     res3 = proc_tpl.transfer(sess_hot, str(out3))
     kik_trk = next(t for t in parse_rpp(out3.read_text(encoding="utf-8")).find_chunks("TRACK") if track_name(t) == "KIK")
-    assert inspect_reaper_slot1_trim(kik_trk) is None
-    assert not any(r.command.command_type == "set_slot_a_trim" for r in res3)
+    kik_trim = inspect_reaper_slot1_trim(kik_trk)
+    assert kik_trim is not None and kik_trim.plugin_id == "trackcontrol" and kik_trim.gain_db < 0.0
+    assert any(r.command.command_type == "set_slot_a_trim" for r in res3)
     fdb, _ = track_volpan(kik_trk)
-    assert fdb <= 0.0  # fader_only attenuation only; never a positive compensating boost without trim
+    assert fdb == pytest.approx(0.0, abs=0.1)  # Terminal bus staged via Slot 1 Trim, fader stays at 0.0 dB
 
 
 def test_reaper_empty_isbus0_entry_bus_folders_are_fetched_promoted_and_pruned(tmp_path: Path) -> None:

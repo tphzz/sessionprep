@@ -235,7 +235,11 @@ def _trace_leaf_path_delta(
 
 
 def _format_validation_summary(
-    rep: BalanceValidationReport, *, attenuate_only: bool, stage_bus_faders: bool = True
+    rep: BalanceValidationReport,
+    *,
+    attenuate_only: bool,
+    stage_bus_faders: bool = True,
+    slot_label: str = "Slot A",
 ) -> str:
     if rep.status == "error" and rep.non_finite_nodes:
         first, err = next(iter(rep.non_finite_nodes.items()))
@@ -245,7 +249,7 @@ def _format_validation_summary(
         first, err = next(iter(rep.blocked_busses.items()))
         short_err = err.split(":", 1)[-1].strip() if ":" in err else err
         extra = f" (+{len(rep.blocked_busses) - 1} more)" if len(rep.blocked_busses) > 1 else ""
-        return f"Slot A blocked on {first}{extra}: {short_err}"
+        return f"{slot_label} blocked on {first}{extra}: {short_err}"
     if rep.status == "override_drift":
         names = ", ".join(f"{k} {_fmt_signed(v)} dB" for k, v in list(rep.overridden_busses.items())[:2])
         return f"Balance shifted by override ({names} \u00b7 spread {rep.max_balance_spread_db:.1f} dB)"
@@ -320,9 +324,11 @@ def _collect_validation_metrics(
         exc = _safe_float(_get(node, "trim_clamped_excess_db", 0.0))
         if exc > _BALANCE_TOL_DB and not _get(node, "is_overridden"):
             clamped[name] = round(exc, 2)
-        trim_plug = _get(node, "slot_a_trim_plugin")
+        trim_names = {
+            nm for nm in (_get(node, "slot_a_trim_plugin"), _get(node, "slot_a_trim_replaced_plugin")) if nm
+        }
         raw_ins = list(_get(node, "active_inserts") or ())
-        non_trim_ins = raw_ins[1:] if (trim_plug and raw_ins and raw_ins[0] == trim_plug) else raw_ins
+        non_trim_ins = raw_ins[1:] if (trim_names and raw_ins and raw_ins[0] in trim_names) else raw_ins
         if non_trim_ins and _get(node, "pre_fader_peak_db") is not None and _is_active_node(node):
             unsim_ins.append(name)
             unsim_count += len(non_trim_ins)
@@ -339,6 +345,7 @@ def validate_signal_flow_balance(
     passes: int = 1,
     leaf_fader_shift_db: float = 0.0,
     parallel_inf_db: float = _PARALLEL_INF_DB,
+    slot_label: str = "Slot A",
 ) -> BalanceValidationReport:
     """Compute formal balance-preservation and convergence diagnostics for a SignalFlowGraph."""
     track_deltas, bus_deltas, overridden, clamped, blocked, non_finite, unsim_ins, unsim_count, staged_count = (
@@ -386,7 +393,7 @@ def validate_signal_flow_balance(
         pre_fader_send_caveats=caveats,
     )
     rep.summary = _format_validation_summary(
-        rep, attenuate_only=attenuate_only, stage_bus_faders=stage_bus_faders,
+        rep, attenuate_only=attenuate_only, stage_bus_faders=stage_bus_faders, slot_label=slot_label,
     )
     return rep
 

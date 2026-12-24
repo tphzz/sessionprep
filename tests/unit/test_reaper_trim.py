@@ -158,8 +158,11 @@ def test_resolve_trim_donor_fallback_matrix() -> None:
     pid, donor, info = resolve_reaper_trim_donor({}, "auto")
     assert pid == "jsfx_volume" and donor is None and info is not None
 
+    # Q3: explicit trackcontrol/protility synthesize verified REAPER 7 VST3 donors when template has none
     pid2, donor2, info2 = resolve_reaper_trim_donor({}, "trackcontrol")
-    assert pid2 == "trackcontrol" and donor2 is None and info2 is None
+    assert pid2 == "trackcontrol" and donor2 is not None and info2 is not None
+    pid3, donor3, info3 = resolve_reaper_trim_donor({}, "protility")
+    assert pid3 == "protility" and donor3 is not None and info3 is not None
 
 
 def test_jsfx_volume_compensates_pow2_formula_and_overrides_dash_ceiling() -> None:
@@ -186,15 +189,18 @@ def test_jsfx_volume_pan_preserves_pan_and_rejects_panned_or_nonfinite() -> None
     assert float(toks[0]) == pytest.approx(-8.5, abs=0.001)
     assert toks[1] == "0.0"  # Slider 2 (Pan) must never be overwritten to 150.0!
 
+    # Q2: dirty panned utility/volume_pan is readable and patches Slider 1 in place while preserving Pan (-50.0)
     panned_vp = RppChunk(tag="JS", args=["utility/volume_pan", "JS: Volume/Pan"], children=[RppLine("0.0 -50.0 0.0 -")])
-    assert read_jsfx_volume_gain_db(panned_vp) is None
-    assert patch_jsfx_volume_chunk(panned_vp, -3.0) is False
+    assert read_jsfx_volume_gain_db(panned_vp) == pytest.approx(0.0, abs=0.001)
+    assert patch_jsfx_volume_chunk(panned_vp, -3.0) is True
+    assert panned_vp.children[0].tokens[1] == "-50.0"  # type: ignore[union-attr]
 
-    # apply_reaper_slot1_trim inserts clean utility/volume before panned volume_pan without mutating it
+    # apply_reaper_slot1_trim patches panned volume_pan in place while keeping Pan untouched
     trk = RppChunk(tag="TRACK", children=[RppChunk(tag="FXCHAIN", children=[RppLine("BYPASS 0 0 0"), panned_vp])])
     res = apply_reaper_slot1_trim(trk, -4.0, preferred_plugin="jsfx_volume")
-    assert res["gain_applied"] is True and res["auto_inserted"] is True
+    assert res["gain_applied"] is True and res["auto_inserted"] is False
     assert panned_vp.children[0].tokens[1] == "-50.0"  # type: ignore[union-attr]
+    assert read_jsfx_volume_gain_db(panned_vp) == pytest.approx(-4.0, abs=0.01)
 
     # Non-finite / bool gains must be rejected BEFORE clamping (never +24 dB!)
     for bad in (float("nan"), float("inf"), float("-inf"), True):
@@ -245,26 +251,30 @@ def test_vst3_multiblock_reaper_framing_preserves_header_controller_and_rejects_
     assert inspected is not None and inspected.gain_db == pytest.approx(-7.25, abs=0.1)
 
 
-def test_offline_bypassed_and_dirty_slot1_are_not_patched_inplace_and_unrecognized_protility_fails_closed() -> None:
-    # Offline JSFX utility/volume (BYPASS 0 1 0) must NOT be patched in-place while left offline
+def test_offline_bypassed_and_dirty_slot1_are_activated_and_patched_or_replaced_and_unrecognized_protility_fails_closed() -> None:
+    # Q1: Offline JSFX utility/volume (BYPASS 0 1 0) is brought online (BYPASS 0 0 0) and patched in place
     offline_js = RppChunk(tag="JS", args=["utility/volume", JSFX_VOLUME_DISPLAY], children=[RppLine("0.0 150.0 -")])
     trk_off = RppChunk(tag="TRACK", children=[RppLine('NAME "Drums"'), RppChunk(tag="FXCHAIN", children=[RppLine("BYPASS 0 1 0"), offline_js])])
     info_off = inspect_reaper_slot1_trim(trk_off)
-    assert info_off is not None and info_off.is_active is False and info_off.is_bypassed is True
+    assert info_off is not None and info_off.is_active is False and info_off.is_bypassed is False
 
     res = apply_reaper_slot1_trim(trk_off, -6.0, preferred_plugin="jsfx_volume")
-    assert res["gain_applied"] is True and res["auto_inserted"] is True
-    # Slot 1 is now a fresh active (BYPASS 0 0 0) JSFX Trim; user's offline JSFX sits untouched in Slot 2
+    assert res["gain_applied"] is True and res["auto_inserted"] is False
     inspected_after = inspect_reaper_slot1_trim(trk_off)
     assert inspected_after is not None and inspected_after.is_active is True and inspected_after.is_bypassed is False
     assert inspected_after.gain_db == pytest.approx(-6.0, abs=0.01)
-    assert read_jsfx_volume_gain_db(offline_js) == pytest.approx(0.0, abs=0.01)
 
-    # Dirty TrackControl (kHpfFreq) at Slot 1 must NOT be patched in-place
+    # Q2 + Q4: Dirty TrackControl (kHpfFreq) is patched in place under auto/trackcontrol, and replaced under replace_existing=True
     dirty_tc = _make_trackcontrol_vst_chunk(0.0, extra_params={"kHpfFreq": 0.4})
     trk_dirty = RppChunk(tag="TRACK", children=[RppLine('NAME "Gtr"'), RppChunk(tag="FXCHAIN", children=[RppLine("BYPASS 0 0 0"), dirty_tc])])
-    res_d = apply_reaper_slot1_trim(trk_dirty, -4.0, preferred_plugin="jsfx_volume")
-    assert res_d["gain_applied"] is True and res_d["auto_inserted"] is True
+    res_patch = apply_reaper_slot1_trim(trk_dirty, -4.0, preferred_plugin="auto")
+    assert res_patch["gain_applied"] is True and res_patch["auto_inserted"] is False
+    after_patch = inspect_reaper_slot1_trim(trk_dirty)
+    assert after_patch is not None and after_patch.plugin_id == "trackcontrol" and after_patch.gain_db == pytest.approx(-4.0, abs=0.1)
+    assert after_patch.is_clean_donor is False  # kHpfFreq preserved
+
+    res_rep = apply_reaper_slot1_trim(trk_dirty, -4.0, preferred_plugin="jsfx_volume", replace_existing=True)
+    assert res_rep["gain_applied"] is True and res_rep["replaced"] == "VST3: TrackControl (DMG Audio)"
     assert inspect_reaper_slot1_trim(trk_dirty).plugin_id == "jsfx_volume"  # type: ignore[union-attr]
 
     # Unrecognized outer wrapper around Protility VC2! must fail closed (never corrupt stale outer length)

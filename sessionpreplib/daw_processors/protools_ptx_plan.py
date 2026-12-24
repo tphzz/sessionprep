@@ -96,6 +96,7 @@ class ProToolsCreationPlan:
     signal_flow: SignalFlowGraph | None = None
     recommended_faders_db: dict[str, float] = field(default_factory=dict)
     recommended_slot_a_trims_db: dict[str, float] = field(default_factory=dict)
+    replace_slot_a_trim_tracks: tuple[str, ...] = ()
     trim_plugin: str = "auto"
     allow_donorless_trim_synthesis: bool = True
     expand_folder_names: tuple[str, ...] = ()
@@ -468,12 +469,13 @@ def build_protools_creation_plan(
         gain_mode=gain_mode, stage_bus_faders=stage_bus_faders, pan_law_db=pan_law_db,
         bus_fader_overrides=bus_fader_overrides, preferred_trim_plugin=resolved_trim,
         allow_donorless_synthesis=allow_synth, aax_availability=avail,
-        strict_slot_a=True, allow_missing_donor=(trim_warn is not None),
+        strict_slot_a=True, allow_missing_donor=False,
         progress_cb=progress_cb, cancel_cb=cancel_cb,
         fader_ceiling_db=fader_ceiling_db,
     )
     graph = _compute_plan_signal_flow(ptx, session, bundle, sf_opts) if (compute_signal_flow and bundle.leaf_entries) else None
     faders, trims = _collect_fader_targets(bundle.planned, graph)
+    replace_trims = graph.replace_slot_a_trim_tracks() if graph is not None else ()
     expand_folders = _collect_expand_routing_folders(ptx, cleanup_plan)
     return ProToolsCreationPlan(
         ptxt_path=str(ptxt_path),
@@ -483,6 +485,7 @@ def build_protools_creation_plan(
         source_audio_paths=tuple(dict.fromkeys(pt.source_filepath for pt in bundle.planned)),
         group_actions=tuple(group_actions), cleanup_plan=cleanup_plan, template_audit=audit,
         signal_flow=graph, recommended_faders_db=faders, recommended_slot_a_trims_db=trims,
+        replace_slot_a_trim_tracks=replace_trims,
         trim_plugin=resolved_trim, allow_donorless_trim_synthesis=allow_synth,
         expand_folder_names=expand_folders,
         excluded_tracks=bundle.excluded, warnings=tuple(warnings),

@@ -592,7 +592,12 @@ def _format_slot_a_cell(
     plug = node.get("slot_a_trim_plugin")
     if node.get("staged") and plug and strat in ("trim_and_fader", "trim_only"):
         trim_db = _safe_float(node.get("recommended_trim_db"))
-        tag = "auto" if node.get("slot_a_trim_auto_insert") else _TRIM_SHORT_TAG.get(str(plug), str(plug)[:3])
+        if node.get("slot_a_trim_replace"):
+            tag = "repl"
+        elif node.get("slot_a_trim_auto_insert"):
+            tag = "auto"
+        else:
+            tag = _TRIM_SHORT_TAG.get(str(plug), str(plug)[:3])
         return f"{_format_db(trim_db, signed=True)} ({tag})", FILE_COLOR_PEAK_CAPPED.name(), True
     return "\u2014", COLORS["metadata"], False
 
@@ -605,7 +610,11 @@ def _node_notes(node: dict[str, Any], *, staging_enabled: bool = True, daw_mode:
     if ups:
         parts.append(" + ".join(ups[:3]) + (f" (+{len(ups) - 3})" if len(ups) > 3 else ""))
     trim_plug = node.get("slot_a_trim_plugin")
-    inserts = [p for p in (node.get("active_inserts") or ()) if p != trim_plug]
+    trim_names = {nm for nm in (trim_plug, node.get("slot_a_trim_replaced_plugin")) if nm}
+    raw_ins = list(node.get("active_inserts") or ())
+    if trim_names and raw_ins and raw_ins[0] in trim_names:
+        raw_ins = raw_ins[1:]
+    inserts = raw_ins
     if inserts:
         parts.append("insert: " + ", ".join(inserts[:2]) + (f" +{len(inserts) - 2}" if len(inserts) > 2 else ""))
     if node.get("track_type") == "Master":
@@ -616,7 +625,13 @@ def _node_notes(node: dict[str, Any], *, staging_enabled: bool = True, daw_mode:
     elif staging_enabled:
         strat = str(node.get("staging_strategy") or "")
         if node.get("staged") and trim_plug and strat in ("trim_and_fader", "trim_only"):
-            tag = " (auto-insert)" if node.get("slot_a_trim_auto_insert") else ""
+            if node.get("slot_a_trim_replace"):
+                prev = str(node.get("slot_a_trim_replaced_plugin") or "").strip()
+                tag = f" (replace {prev})" if prev else " (replace)"
+            elif node.get("slot_a_trim_auto_insert"):
+                tag = " (auto-insert)"
+            else:
+                tag = ""
             if daw_mode == "cubase" and trim_plug == "Channel Pre-Gain":
                 parts.append(f"Pre-Gain{tag}: {_format_db(_safe_float(node.get('recommended_trim_db')), signed=True)}")
             else:
@@ -643,8 +658,8 @@ def _collect_unsimulated_inserts(graph_dict: dict[str, Any]) -> tuple[list[str],
         if n.get("is_inactive") or n.get("is_muted") or n.get("is_parallel_parked") or n.get("pre_fader_peak_db") is None:
             continue
         unsim = list(n.get("active_inserts") or ())
-        trim_name = n.get("slot_a_trim_plugin")
-        if trim_name and unsim and unsim[0] == trim_name:
+        trim_names = {nm for nm in (n.get("slot_a_trim_plugin"), n.get("slot_a_trim_replaced_plugin")) if nm}
+        if trim_names and unsim and unsim[0] in trim_names:
             unsim = unsim[1:]
         if unsim:
             plugin_count += len(unsim)
