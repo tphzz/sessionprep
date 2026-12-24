@@ -40,15 +40,9 @@ from ..signal_flow import (
     signal_flow_attenuate_only,
 )
 from ..strip_silence import (
-    STRIP_ALL_SILENT_KEEP_WHOLE,
-    STRIP_ALL_SILENT_SKIP_EMPTY,
-    STRIP_REF_POST_GAIN,
-    STRIP_REF_RAW,
-    STRIP_SCOPE_ALL_TRACKS,
-    STRIP_SCOPE_GROUP_OPT_IN,
-    STRIP_SCOPE_OFF,
     ResolvedTrackStrip,
     StripSilenceParams,
+    build_strip_silence_params,
     default_group_strip_silence,
     resolve_track_strip_decision,
 )
@@ -70,8 +64,8 @@ VALID_STUDIOPRO_TRIM_PLUGINS: tuple[str, ...] = (
     TRIM_PLUGIN_MIXTOOL,
 )
 STUDIOPRO_TRIM_PLUGIN_LABELS: dict[str, str] = {
-    TRIM_PLUGIN_INPUT_FX: "Channel Input Trim (Built-in InputFX)",
-    TRIM_PLUGIN_MIXTOOL: "PreSonus Mixtool (Slot 1, Built-in)",
+    TRIM_PLUGIN_INPUT_FX: "Channel Input Trim (Built-in)",
+    TRIM_PLUGIN_MIXTOOL: "PreSonus Mixtool (Slot 1)",
 }
 
 VALID_STUDIOPRO_GAIN_MODES: tuple[str, ...] = (
@@ -124,22 +118,22 @@ _STUDIOPRO_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
         description=(
             "How pre-insert track gain is applied to Fender Studio Pro audio tracks when Session "
             "Gain Staging is Preserve Mix or Unity: native Clip Gain (AudioEvent volumeCurve, zero "
-            "plugins on audio tracks, default) or Pre-Insert Trim (InputFX / Mixtool)."
+            "plugins on audio tracks, default) or Pre-Insert Trim (Input Trim / Mixtool)."
         ),
         choices=[TRACK_GAIN_METHOD_CLIP, TRACK_GAIN_METHOD_TRIM],
         choice_labels={
             TRACK_GAIN_METHOD_CLIP: "Clip Gain (Native)",
-            TRACK_GAIN_METHOD_TRIM: "Pre-Insert Trim (InputFX / Mixtool)",
+            TRACK_GAIN_METHOD_TRIM: "Pre-Insert Trim (Input Trim / Mixtool)",
         },
     ),
     ParamSpec(
         key="studiopro_trim_plugin",
         type=str,
         default=TRIM_PLUGIN_INPUT_FX,
-        label="Pre-Insert Trim Mechanism (Bus / Track)",
+        label="Pre-Insert Trim",
         description=(
             "Built-in trim stage used for Signal Flow bus calibration (and audio tracks in Pre-Insert Trim mode). "
-            "Channel Input Trim uses Studio Pro's native pre-insert InputFX gain (zero insert slots consumed); "
+            "Channel Input Trim uses Studio Pro's native pre-insert input gain (zero insert slots consumed); "
             "Mixtool inserts or updates stock PreSonus Mixtool in Slot 1."
         ),
         choices=list(VALID_STUDIOPRO_TRIM_PLUGINS),
@@ -154,12 +148,13 @@ _STUDIOPRO_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
             "Write calibrated Peak-Capped RMS gain into bus (and optional track) pre-insert trim. "
             "Uncheck to leave trim at unity 0.0 dB."
         ),
+        gui_hidden=True,
     ),
     ParamSpec(
         key="studiopro_stage_bus_faders",
         type=bool,
         default=True,
-        label="Stage Bus Folder & Group Bus Faders",
+        label="Stage Mix Buses (Signal Flow)",
         description=(
             "Compute and apply Signal Flow gain staging to active Fender Studio Pro Bus Folders "
             "and Group buses in the main summing tree using pre-insert trim and inverse bus faders "
@@ -180,10 +175,11 @@ _STUDIOPRO_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
         key="studiopro_remove_empty_folders",
         type=bool,
         default=True,
-        label="Remove Empty Folders, Unused Buses & VCAs",
+        label="Clean Up Unused Template Tracks",
         description=(
-            "Prune unassigned template Folder Tracks, their unused linked Bus Channels, and "
-            "orphaned VCA masters after populating tracks."
+            "Prune unassigned template Folder Tracks, their linked Bus Channels, cascading "
+            "orphaned downstream Group buses with zero surviving feeders, and unused VCA masters "
+            "while preserving FX folders/returns and active parallel buses."
         ),
     ),
     ParamSpec(
@@ -198,94 +194,6 @@ _STUDIOPRO_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
     ),
 )
 
-_STUDIOPRO_STRIP_PARAMS: tuple[ParamSpec, ...] = (
-    ParamSpec(
-        key="studiopro_strip_scope",
-        type=str,
-        default=STRIP_SCOPE_GROUP_OPT_IN,
-        label="Strip Silence Scope",
-        description=(
-            "Choose which Fender Studio Pro audio tracks receive non-destructive Strip Silence "
-            "AudioEvent subclips during song creation."
-        ),
-        choices=[STRIP_SCOPE_OFF, STRIP_SCOPE_GROUP_OPT_IN, STRIP_SCOPE_ALL_TRACKS],
-        choice_labels={
-            STRIP_SCOPE_OFF: "Off",
-            STRIP_SCOPE_GROUP_OPT_IN: "Opt-in by group (per-track override)",
-            STRIP_SCOPE_ALL_TRACKS: "All tracks (per-track override)",
-        },
-    ),
-    ParamSpec(
-        key="studiopro_strip_threshold_db",
-        type=float,
-        default=-60.0,
-        min=-96.0,
-        max=-12.0,
-        label="Strip Threshold (dB)",
-        description="Signal level below which silence gaps are candidates for stripping.",
-    ),
-    ParamSpec(
-        key="studiopro_strip_min_duration_ms",
-        type=int,
-        default=1500,
-        min=100,
-        max=10000,
-        label="Min Strip Duration (ms)",
-        description="Minimum continuous silence duration required before splitting into subclips.",
-    ),
-    ParamSpec(
-        key="studiopro_strip_start_pad_ms",
-        type=int,
-        default=25,
-        min=0,
-        max=500,
-        label="Clip Start Pad (ms)",
-        description="Pre-roll padding kept before each detected audio event.",
-    ),
-    ParamSpec(
-        key="studiopro_strip_end_pad_ms",
-        type=int,
-        default=100,
-        min=0,
-        max=2000,
-        label="Clip End Pad (ms)",
-        description="Tail padding kept after each detected audio event.",
-    ),
-    ParamSpec(
-        key="studiopro_strip_micro_fade_ms",
-        type=float,
-        default=3.0,
-        min=0.0,
-        max=50.0,
-        label="Boundary Micro-Fade (ms)",
-        description="Non-destructive AudioEvent volumeCurve Fade In / Fade Out duration (ms).",
-    ),
-    ParamSpec(
-        key="studiopro_strip_detection_ref",
-        type=str,
-        default=STRIP_REF_RAW,
-        label="Detection Reference",
-        description="Measure silence against raw source audio or post-Clip-Gain / post-Trim level.",
-        choices=[STRIP_REF_RAW, STRIP_REF_POST_GAIN],
-        choice_labels={
-            STRIP_REF_RAW: "Raw source audio (pre-Clip Gain)",
-            STRIP_REF_POST_GAIN: "Post-gain audio (after Clip Gain / Pre-Insert Trim)",
-        },
-    ),
-    ParamSpec(
-        key="studiopro_strip_all_silent_policy",
-        type=str,
-        default=STRIP_ALL_SILENT_KEEP_WHOLE,
-        label="If Entire Track Is Below Threshold",
-        description="Safety behavior when no sample on a track exceeds the strip threshold.",
-        choices=[STRIP_ALL_SILENT_KEEP_WHOLE, STRIP_ALL_SILENT_SKIP_EMPTY],
-        choice_labels={
-            STRIP_ALL_SILENT_KEEP_WHOLE: "Keep whole clip untouched + warn",
-            STRIP_ALL_SILENT_SKIP_EMPTY: "Create empty track (no audio events)",
-        },
-    ),
-)
-
 
 def studiopro_config_params() -> list[ParamSpec]:
     """Return Fender Studio Pro gain-staging, pre-insert trim, and cleanup ParamSpecs."""
@@ -294,7 +202,7 @@ def studiopro_config_params() -> list[ParamSpec]:
 
 def studiopro_strip_silence_config_params() -> list[ParamSpec]:
     """Return Fender Studio Pro non-destructive Strip Silence ParamSpecs."""
-    return list(_STUDIOPRO_STRIP_PARAMS)
+    return build_strip_silence_params("studiopro_strip_")
 
 
 def studiopro_host_limits(fader_ceiling_db: float = STUDIOPRO_FADER_MAX_DB) -> HostGainLimits:

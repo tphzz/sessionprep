@@ -120,6 +120,7 @@ def build_blank_protools_ptx_bytes(
     sample_rate: int | None = None,
     bit_depth: int | None = None,
     pan_law_db: float = -3.0,
+    apply_track_colors: bool = True,
 ) -> bytes:
     """Synthesize an in-memory blank Pro Tools ``.ptx`` template with Routing Folders per group."""
     effective_folders = list(folders) if folders else build_blank_protools_folders(session)
@@ -145,7 +146,7 @@ def build_blank_protools_ptx_bytes(
         bus_name = _safe_blank_folder_name(bus_base, used_bus_cf)
         bus = builder.add_bus(bus_name, format="Stereo")
         grp_name = str(fdict.get("group_name") or folder_name)
-        color_idx = _resolve_group_pt_color(grp_name, session)
+        color_idx = _resolve_group_pt_color(grp_name, session) if apply_track_colors else None
         builder.add_folder(
             folder_name,
             routing=True,
@@ -165,6 +166,7 @@ def write_blank_protools_ptxt(
     sample_rate: int | None = None,
     bit_depth: int | None = None,
     pan_law_db: float = -3.0,
+    apply_track_colors: bool = True,
 ) -> Path:
     """Write a synthesized blank Pro Tools template to *dest_path* and return its ``Path``."""
     out = Path(dest_path)
@@ -175,6 +177,7 @@ def write_blank_protools_ptxt(
         sample_rate=sample_rate,
         bit_depth=bit_depth,
         pan_law_db=pan_law_db,
+        apply_track_colors=apply_track_colors,
     )
     out.write_bytes(raw)
     return out

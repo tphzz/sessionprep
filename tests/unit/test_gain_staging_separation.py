@@ -377,15 +377,20 @@ def test_preferences_daw_matrix_and_live_default_gain_staging_preview_reactivity
             GAIN_STAGING_OFF,
         ]
 
-        # Pro Tools has no gain_mode combo and shows the read-only Track Gain Stage info row
+        # Pro Tools has no editable gain_mode combo and shows the locked Track Gain Method Fusion row
         pt_fields = dict(dlg._cfg_widgets["daw_processors.protools"])
         assert "protools_gain_mode" not in pt_fields
         pt_page = dlg._preset_stack.widget(
             dlg._preset_page_index[id(dlg._preset_items["daw_processors.protools"])]
         ).widget()
         pt_texts = [lbl.text() for lbl in pt_page.findChildren(QLabel)]
-        assert "Track Gain Stage" in pt_texts
-        assert any("Native Clip Gain" in t for t in pt_texts)
+        assert any("Track Gain Method" in t for t in pt_texts)
+        assert "Fixed" in pt_texts
+        locked_combos = [
+            cb for cb in pt_page.findChildren(QComboBox)
+            if cb.property("lockedFixed") and cb.currentText() == "Clip Gain (Native)"
+        ]
+        assert len(locked_combos) == 1 and not locked_combos[0].isEnabled()
 
         # Other 5 DAWs expose crisp 2-choice *_track_gain_method with zero *_insert_track_trim checkboxes
         for daw_id in ("dawproject", "reaper", "logic", "studiopro", "cubase"):

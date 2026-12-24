@@ -95,6 +95,7 @@ class _LiveProToolsOptions:
     stage_bus_faders: bool
     pan_law_db: float
     remove_unused_aux_tracks: bool
+    apply_track_colors: bool
     strip_scope: str
     strip_params: StripSilenceParams
 
@@ -348,6 +349,7 @@ class ProToolsDawProcessor(DawProcessor):
         self._stage_bus_faders: bool = bool(config.get("protools_stage_bus_faders", True))
         self._pan_law_db: float = float(config.get("protools_pan_law_db", -3.0))
         self._remove_unused_aux_tracks: bool = bool(config.get("protools_remove_unused_aux_tracks", True))
+        self._apply_track_colors: bool = bool(config.get("protools_apply_track_colors", True))
         self._strip_scope: str = str(config.get("protools_strip_scope", STRIP_SCOPE_GROUP_OPT_IN) or STRIP_SCOPE_GROUP_OPT_IN)
         self._strip_params: StripSilenceParams = StripSilenceParams.from_mapping(config, prefix="protools_strip_")
         raw_backend = config.get("protools_transfer_backend")
@@ -372,6 +374,9 @@ class ProToolsDawProcessor(DawProcessor):
             pan_law_db=float(cfg.get("protools_pan_law_db", getattr(self, "_pan_law_db", -3.0))),
             remove_unused_aux_tracks=bool(
                 cfg.get("protools_remove_unused_aux_tracks", getattr(self, "_remove_unused_aux_tracks", True))
+            ),
+            apply_track_colors=bool(
+                cfg.get("protools_apply_track_colors", getattr(self, "_apply_track_colors", True))
             ),
             strip_scope=str(
                 cfg.get("protools_strip_scope", getattr(self, "_strip_scope", STRIP_SCOPE_GROUP_OPT_IN))
@@ -1344,7 +1349,8 @@ class ProToolsDawProcessor(DawProcessor):
             created_session_path = self._create_transfer_session(
                 engine, session, progress_cb, record, target_project_dir=target_project_dir,
             )
-            group_palette_idx = self._build_group_palette(engine, session)
+            opts = self._live_ptx_options(session)
+            group_palette_idx = self._build_group_palette(engine, session) if opts.apply_track_colors else {}
             batch_job_id = ptslh.create_batch_job(engine, "SessionPrep Create", f"Importing {len(valid_work)} tracks")
             if progress_cb:
                 progress_cb(20, 100, "Importing audio to clip list...")
@@ -1428,6 +1434,7 @@ class ProToolsDawProcessor(DawProcessor):
         record,
         *,
         pan_law_db: float | None = None,
+        apply_track_colors: bool = True,
     ) -> Path | None:
         if self._is_blank_project:
             tmp_dir = stack.enter_context(tempfile.TemporaryDirectory(prefix="sp_pt_blank_"))
@@ -1436,6 +1443,7 @@ class ProToolsDawProcessor(DawProcessor):
                 Path(tmp_dir) / "blank_template.ptxt",
                 folders=list(pt_state.get("folders") or ()),
                 pan_law_db=self._pan_law_db if pan_law_db is None else pan_law_db,
+                apply_track_colors=apply_track_colors,
             )
         template_file, _mtime = self._template_file_and_mtime()
         if template_file is None or not is_valid_ptx_file(template_file):
@@ -1472,7 +1480,9 @@ class ProToolsDawProcessor(DawProcessor):
         try:
             with ExitStack() as stack:
                 template_file = self._resolve_offline_template_file(
-                    stack, session, pt_state, record, pan_law_db=opts.pan_law_db,
+                    stack, session, pt_state, record,
+                    pan_law_db=opts.pan_law_db,
+                    apply_track_colors=opts.apply_track_colors,
                 )
                 if template_file is None:
                     return
@@ -1493,6 +1503,7 @@ class ProToolsDawProcessor(DawProcessor):
                     pan_law_db=opts.pan_law_db,
                     fader_ceiling_db=self.fader_ceiling_db,
                     remove_unused_aux_tracks=opts.remove_unused_aux_tracks,
+                    apply_track_colors=opts.apply_track_colors,
                     bus_fader_overrides=overrides if isinstance(overrides, dict) else None,
                     strip_scope=opts.strip_scope,
                     strip_params=opts.strip_params,

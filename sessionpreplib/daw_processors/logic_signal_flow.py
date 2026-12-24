@@ -38,15 +38,9 @@ from ..signal_flow import (
     signal_flow_attenuate_only,
 )
 from ..strip_silence import (
-    STRIP_ALL_SILENT_KEEP_WHOLE,
-    STRIP_ALL_SILENT_SKIP_EMPTY,
-    STRIP_REF_POST_GAIN,
-    STRIP_REF_RAW,
-    STRIP_SCOPE_ALL_TRACKS,
-    STRIP_SCOPE_GROUP_OPT_IN,
-    STRIP_SCOPE_OFF,
     ResolvedTrackStrip,
     StripSilenceParams,
+    build_strip_silence_params,
     default_group_strip_silence,
     resolve_track_strip_decision,
 )
@@ -110,12 +104,12 @@ _LOGIC_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
         description=(
             "How pre-insert track gain is applied to Logic Pro audio tracks when Session Gain Staging "
             "is Preserve Mix or Unity: native Region Gain (1 dB integer steps, zero plugins on audio "
-            "tracks, default) or Slot 1 Apple Utility \u2192 Gain."
+            "tracks, default) or Pre-Insert Trim (Apple Utility \u2192 Gain)."
         ),
         choices=[TRACK_GAIN_METHOD_CLIP, TRACK_GAIN_METHOD_TRIM],
         choice_labels={
-            TRACK_GAIN_METHOD_CLIP: "Region Gain (1 dB Native)",
-            TRACK_GAIN_METHOD_TRIM: "Slot 1 Utility \u2192 Gain",
+            TRACK_GAIN_METHOD_CLIP: "Region Gain (Native \u00b7 1 dB Steps)",
+            TRACK_GAIN_METHOD_TRIM: "Pre-Insert Trim (Utility \u2192 Gain)",
         },
     ),
     ParamSpec(
@@ -125,14 +119,15 @@ _LOGIC_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
         label="Apply Gain to Inserted Trim (Bus / Track)",
         description=(
             "Write calibrated Peak-Capped RMS gain into Slot 1 Utility -> Gain on Summing Stacks / Auxes "
-            "(and audio tracks when Slot 1 Trim mode is active). Uncheck to insert Utility -> Gain at unity 0.0 dB."
+            "(and audio tracks when Pre-Insert Trim mode is active). Uncheck to insert Utility -> Gain at unity 0.0 dB."
         ),
+        gui_hidden=True,
     ),
     ParamSpec(
         key="logic_stage_bus_faders",
         type=bool,
         default=True,
-        label="Stage Summing Stack & Aux Bus Faders",
+        label="Stage Mix Buses (Signal Flow)",
         description=(
             "Compute and apply Signal Flow gain staging to active Logic Pro Summing Track Stacks and "
             "Aux buses using built-in Slot 1 Utility -> Gain and inverse bus faders."
@@ -150,15 +145,17 @@ _LOGIC_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
             ".logicx project's declared Pan Law cannot be read from ProjectData (otherwise "
             "SessionPrep honors the project's exact declared Pan Law, including compensated modes)."
         ),
+        gui_hidden=True,
     ),
     ParamSpec(
         key="logic_hide_unused_stacks",
         type=bool,
         default=True,
-        label="Hide & Power Off Unused Stacks",
+        label="Clean Up Unused Template Tracks",
         description=(
-            "Hide unused template Track Stacks and their empty placeholders from Logic's Tracks area "
-            "and switch their Track Power off to save CPU while keeping template routing intact."
+            "Hide and power off unused template Track Stacks (Summing & Folder), empty member "
+            "placeholders, and arrange-row Auxes from Logic's Tracks area to save CPU while keeping "
+            "template routing, FX stacks, and mixer-only Auxes intact."
         ),
     ),
     ParamSpec(
@@ -173,94 +170,6 @@ _LOGIC_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
     ),
 )
 
-_LOGIC_STRIP_PARAMS: tuple[ParamSpec, ...] = (
-    ParamSpec(
-        key="logic_strip_scope",
-        type=str,
-        default=STRIP_SCOPE_GROUP_OPT_IN,
-        label="Strip Silence Scope",
-        description=(
-            "Choose which tracks receive non-destructive Strip Silence audio subclips "
-            "during Logic Pro project creation."
-        ),
-        choices=[STRIP_SCOPE_OFF, STRIP_SCOPE_GROUP_OPT_IN, STRIP_SCOPE_ALL_TRACKS],
-        choice_labels={
-            STRIP_SCOPE_OFF: "Off",
-            STRIP_SCOPE_GROUP_OPT_IN: "Opt-in by group (per-track override)",
-            STRIP_SCOPE_ALL_TRACKS: "All tracks (per-track override)",
-        },
-    ),
-    ParamSpec(
-        key="logic_strip_threshold_db",
-        type=float,
-        default=-60.0,
-        min=-96.0,
-        max=-12.0,
-        label="Strip Threshold (dB)",
-        description="Signal level below which silence gaps are candidates for stripping.",
-    ),
-    ParamSpec(
-        key="logic_strip_min_duration_ms",
-        type=int,
-        default=1500,
-        min=100,
-        max=10000,
-        label="Min Strip Duration (ms)",
-        description="Minimum continuous silence duration required before splitting into subclips.",
-    ),
-    ParamSpec(
-        key="logic_strip_start_pad_ms",
-        type=int,
-        default=25,
-        min=0,
-        max=500,
-        label="Clip Start Pad (ms)",
-        description="Pre-roll padding kept before each detected audio event.",
-    ),
-    ParamSpec(
-        key="logic_strip_end_pad_ms",
-        type=int,
-        default=100,
-        min=0,
-        max=2000,
-        label="Clip End Pad (ms)",
-        description="Tail padding kept after each detected audio event.",
-    ),
-    ParamSpec(
-        key="logic_strip_micro_fade_ms",
-        type=float,
-        default=3.0,
-        min=0.0,
-        max=50.0,
-        label="Boundary Micro-Fade (ms)",
-        description="Non-destructive region Fade In / Fade Out duration (ms) applied to stripped subclips.",
-    ),
-    ParamSpec(
-        key="logic_strip_detection_ref",
-        type=str,
-        default=STRIP_REF_RAW,
-        label="Detection Reference",
-        description="Measure silence against raw source audio or post-Region-Gain / post-Trim level.",
-        choices=[STRIP_REF_RAW, STRIP_REF_POST_GAIN],
-        choice_labels={
-            STRIP_REF_RAW: "Raw source audio (pre-Region Gain)",
-            STRIP_REF_POST_GAIN: "Post-gain audio (after Region Gain / Slot 1 Trim)",
-        },
-    ),
-    ParamSpec(
-        key="logic_strip_all_silent_policy",
-        type=str,
-        default=STRIP_ALL_SILENT_KEEP_WHOLE,
-        label="If Entire Track Is Below Threshold",
-        description="Safety behavior when no sample on a track exceeds the strip threshold.",
-        choices=[STRIP_ALL_SILENT_KEEP_WHOLE, STRIP_ALL_SILENT_SKIP_EMPTY],
-        choice_labels={
-            STRIP_ALL_SILENT_KEEP_WHOLE: "Keep whole clip untouched + warn",
-            STRIP_ALL_SILENT_SKIP_EMPTY: "Create empty track (no regions)",
-        },
-    ),
-)
-
 
 def logic_config_params() -> list[ParamSpec]:
     """Return Logic Pro gain-staging, Utility -> Gain, and stack cleanup ParamSpecs."""
@@ -269,7 +178,7 @@ def logic_config_params() -> list[ParamSpec]:
 
 def logic_strip_silence_config_params() -> list[ParamSpec]:
     """Return Logic Pro non-destructive Strip Silence ParamSpecs."""
-    return list(_LOGIC_STRIP_PARAMS)
+    return build_strip_silence_params("logic_strip_")
 
 
 def logic_host_limits(fader_ceiling_db: float = LOGIC_FADER_MAX_DB) -> HostGainLimits:

@@ -37,6 +37,7 @@ from .dawproject_signal_flow import (
     normalize_dawproject_trim_plugin,
     read_dawproject_project_xml,
 )
+from .dawproject_vst3 import resolve_vst3_trim_donor
 from .logic_audit import read_active_project_data
 from .logic_signal_flow import (
     LOGIC_STEREO_OUT_BUS_ID,
@@ -167,7 +168,13 @@ def _dp_collect_folders(
     if structure is None:
         return nodes, folder_vca_by_fid
 
-    def _walk(parent_el: Any, parent_fid: str | None, ancestor_target: str | None, is_top: bool) -> None:
+    def _walk(
+        parent_el: Any,
+        parent_fid: str | None,
+        ancestor_target: str | None,
+        ancestor_label: str | None,
+        is_top: bool,
+    ) -> None:
         for trk in parent_el.findall("Track"):
             if not _is_folder_elem(trk):
                 continue
@@ -193,6 +200,7 @@ def _dp_collect_folders(
             out_nid = cid_to_nid.get(dest_cid) if dest_cid else (MASTER_NODE_ID if ch_el is not None else None)
             act_sends, parked_sends = _dp_extract_sends(ch_el, cid_to_nid) if ch_el is not None else ((), ())
             resolved_tgt = fid if ch_el is not None else (ancestor_target or MASTER_NODE_ID)
+            resolved_lbl = fname if ch_el is not None else ancestor_label
             nkind: NodeKind = "fx_folder" if is_fx else ("routing_folder" if ch_el is not None else "basic_folder")
             role_lbl = "FX Folder" if is_fx else ("Submix Folder" if ch_el is not None else "Basic Folder")
             nodes.append(DawTemplateNode(
@@ -202,7 +210,7 @@ def _dp_collect_folders(
                 parent_id=parent_fid,
                 input_bus=fname if ch_el is not None else None,
                 resolved_routing_target=resolved_tgt,
-                resolved_routing_label=fname if ch_el is not None else None,
+                resolved_routing_label=resolved_lbl,
                 main_output_target=out_nid,
                 active_send_targets=act_sends,
                 parked_send_targets=parked_sends,
@@ -211,9 +219,15 @@ def _dp_collect_folders(
                 bus_name=fname if ch_el is not None else "",
                 role_label=role_lbl,
             ))
-            _walk(trk, fid, fid if ch_el is not None else ancestor_target, False)
+            _walk(
+                trk,
+                fid,
+                fid if ch_el is not None else ancestor_target,
+                fname if ch_el is not None else ancestor_label,
+                False,
+            )
 
-    _walk(structure, None, None, True)
+    _walk(structure, None, None, None, True)
     return nodes, folder_vca_by_fid
 
 
@@ -1296,12 +1310,30 @@ def extract_cubase_template_snapshot(cpr_path: str | Path) -> DawTemplateSnapsho
 
 _MASTER_BY_DAW: dict[str, str] = {
     "protools": "Out 1-2",
-    "dawproject": "Stereo Out",
+    "dawproject": "Master",
     "reaper": "Master",
     "logic": "Stereo Out",
     "studiopro": "Main",
     "cubase": "Stereo Out",
 }
+
+
+def _blank_dawproject_donor_meta(
+    trim_plugin: str,
+) -> tuple[str | None, bool, float | None, float | None, dict[str, tuple[float, float]]]:
+    pref = normalize_dawproject_trim_plugin(trim_plugin)
+    bounds: dict[str, tuple[float, float]] = {}
+    donor_name: str | None = None
+    for fmt in ("Mono", "Stereo"):
+        donor = resolve_vst3_trim_donor({}, fmt, require_calibrated=True, preferred_plugin_id=pref)
+        if donor is not None:
+            donor_name = donor_name or donor.trim_info.plugin_name
+            bounds[fmt] = (donor.trim_info.min_db, donor.trim_info.max_db)
+    if not bounds:
+        return None, False, None, None, {}
+    mins = [b[0] for b in bounds.values()]
+    maxs = [b[1] for b in bounds.values()]
+    return donor_name, True, max(mins), min(maxs), bounds
 
 
 def load_daw_template_snapshot(
@@ -1317,11 +1349,23 @@ def load_daw_template_snapshot(
     if is_blank_project:
         if mode == "protools":
             return extract_blank_protools_snapshot([dict(f) for f in (folders or ())])
+        donor_name: str | None = None
+        has_cal = False
+        dmin: float | None = None
+        dmax: float | None = None
+        cal_bounds: dict[str, tuple[float, float]] = {}
+        if mode == "dawproject":
+            donor_name, has_cal, dmin, dmax, cal_bounds = _blank_dawproject_donor_meta(trim_plugin)
         return build_blank_topology_snapshot(
             mode,
             _MASTER_BY_DAW.get(mode, "Master"),
             list(folders or ()),
             supports_deletion=(mode != "logic"),
+            donor_plugin_name=donor_name,
+            has_calibrated_donor=has_cal,
+            donor_min_db=dmin,
+            donor_max_db=dmax,
+            calibrated_bounds_by_format=cal_bounds,
         )
     raw_path = str(template_path or "").strip()
     if not raw_path:

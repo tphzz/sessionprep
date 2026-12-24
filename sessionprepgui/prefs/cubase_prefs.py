@@ -2,10 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
-
-from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QCheckBox, QComboBox, QHBoxLayout, QLabel, QWidget
+from PySide6.QtWidgets import QWidget
 
 from sessionpreplib.daw_processors.cubase_audit import (
     CUBASE_DEFAULT_FADER_CEILING_DB,
@@ -13,7 +10,7 @@ from sessionpreplib.daw_processors.cubase_audit import (
 )
 from sessionpreplib.models import ParamHelp, ParamSpec
 
-from .protools_prefs import _set_param_row_enabled
+from .param_form import build_locked_param_row
 from .templates_table import DawTemplatesTableWidget, TemplateTableSpec
 
 _CUBASE_TEMPLATES_SPEC = ParamSpec(
@@ -58,39 +55,31 @@ class CubaseTemplatesWidget(DawTemplatesTableWidget):
         )
 
 
-def build_cubase_trim_info_row() -> QWidget:
-    """Read-only info row identifying Cubase / Nuendo's built-in Channel Strip Pre-Gain stage."""
-    row = QWidget()
-    h = QHBoxLayout(row)
-    h.setContentsMargins(0, 2, 0, 2)
-    h.setSpacing(8)
-    lbl = QLabel("Channel Strip Pre-Gain")
-    val = QLabel("Built-in Pre-Gain (\u00b148.0 dB \u00b7 pre-Slot 1 \u00b7 zero insert slots)")
-    val.setStyleSheet("color: #b8b8b8;")
-    val.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-    h.addWidget(lbl)
-    h.addStretch(1)
-    h.addWidget(val)
-    return row
+_CUBASE_TRIM_LOCKED_SPEC = ParamSpec(
+    key="cubase_trim_plugin_locked",
+    type=str,
+    default="Channel Strip Pre-Gain (Built-in)",
+    label="Pre-Insert Trim",
+    group="Gain Staging & Bus Calibration",
+    help=ParamHelp(
+        summary="Cubase / Nuendo always uses its built-in Channel Strip Pre-Gain stage (\u00b148 dB, pre-Slot 1).",
+        what_it_controls=(
+            "Cubase / Nuendo provides a native \u00b148.0 dB Channel Strip Pre-Gain stage directly "
+            "before Slot 1 on every audio track and Group Channel, consuming zero insert slots."
+        ),
+        interactions=(
+            "Used automatically for Group Channel bus calibration and for audio tracks whenever Track Gain Method is set to Pre-Insert Trim.",
+        ),
+        impact_scope="phase3",
+    ),
+)
 
 
-def install_cubase_trim_wiring(widgets: list[tuple[str, QWidget]]) -> Callable[[], None]:
-    """Enable ``cubase_apply_trim_gain`` whenever Channel Strip Pre-Gain track method or bus staging is active."""
-    by_key = dict(widgets)
-    method_combo = by_key.get("cubase_track_gain_method")
-    apply_cb = by_key.get("cubase_apply_trim_gain")
-    bus_cb = by_key.get("cubase_stage_bus_faders")
-
-    def _sync() -> None:
-        if not isinstance(apply_cb, QCheckBox):
-            return
-        method = str(method_combo.currentData() or "clip_gain") if isinstance(method_combo, QComboBox) else "clip_gain"
-        bus_on = isinstance(bus_cb, QCheckBox) and bus_cb.isChecked()
-        _set_param_row_enabled(apply_cb, (method == "trim") or bus_on)
-
-    if isinstance(method_combo, QComboBox):
-        method_combo.currentIndexChanged.connect(lambda _i: _sync())
-    if isinstance(bus_cb, QCheckBox):
-        bus_cb.toggled.connect(lambda _c: _sync())
-    _sync()
-    return _sync
+def build_cubase_trim_locked_row(*, session_local: bool = False) -> tuple[QWidget, QWidget]:
+    """Build the locked Fusion row for Cubase / Nuendo's built-in Channel Strip Pre-Gain stage."""
+    return build_locked_param_row(
+        _CUBASE_TRIM_LOCKED_SPEC,
+        daw_name="Cubase / Nuendo",
+        fixed_value_text="Channel Strip Pre-Gain (Built-in)",
+        session_local=session_local,
+    )

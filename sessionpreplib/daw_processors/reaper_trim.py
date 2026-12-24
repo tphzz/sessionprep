@@ -38,10 +38,10 @@ _JSFX_VOL_DB_TO_SLIDER = 6.0 / (20.0 * math.log10(2.0))
 
 VALID_REAPER_TRIM_PLUGINS = ("jsfx_volume", "auto", "trackcontrol", "protility")
 REAPER_TRIM_PLUGIN_LABELS: dict[str, str] = {
-    "jsfx_volume": "JSFX utility/volume (built-in)",
-    "auto": "Auto (Template VST3 / JSFX)",
-    "trackcontrol": "DMG Audio TrackControl (VST3)",
-    "protility": "Process.Audio Protility (VST3)",
+    "jsfx_volume": "JSFX utility/volume (Built-in)",
+    "auto": "Auto (Template / JSFX)",
+    "trackcontrol": "DMG Audio TrackControl",
+    "protility": "Process.Audio Protility",
 }
 
 

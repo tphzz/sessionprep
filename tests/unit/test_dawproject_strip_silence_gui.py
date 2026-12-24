@@ -251,9 +251,9 @@ def test_preferences_dawproject_strip_silence_card_and_scope_wiring(qapp):
         card_titles = list(getattr(page_w, "_section_cards", {}).keys())
         assert card_titles == [
             "General & Mix Templates",
-            "Gain Staging & Slot 1 VST3 Trim",
-            "Bus Staging & Cleanup",
-            "Strip Silence (Subclip Placement)",
+            "Gain Staging & Bus Calibration",
+            "Routing, Cleanup & Colors",
+            "Strip Silence",
         ]
 
         scope_combo.setCurrentIndex(scope_combo.findData(STRIP_SCOPE_OFF))
@@ -290,13 +290,11 @@ def test_dawproject_phase3_strip_silence_column_auto_expand_and_save_session_def
 
 def test_dawproject_phase3_strip_silence_post_gain_respects_apply_trim_flag(qapp, tmp_path):
     tpl = _write_template_dawproject(tmp_path / "mix.dawproject", sample_rate=48000, with_donor=True)
+    # Legacy apply_trim_gain=False is GUI-retired and coerced to True when a calibrated donor is present
     state, _shell, ctrl = _build_dawproject_controller(tmp_path, tpl, apply_trim_gain=False)
     try:
         entry = state.session.transfer_manifest[0]
         params = StripSilenceParams(detection_ref=STRIP_REF_POST_GAIN)
-        assert ctrl.strip_ctrl._entry_clip_gain_db(entry, params) == pytest.approx(0.0)
-
-        state.session_overrides["daw_processors.dawproject.dawproject_apply_trim_gain"] = True
         assert ctrl.strip_ctrl._entry_clip_gain_db(entry, params) == pytest.approx(5.0)
 
         # Turning Session Gain Staging Off fails closed to 0.0 dB in post-gain preview
@@ -306,7 +304,7 @@ def test_dawproject_phase3_strip_silence_post_gain_respects_apply_trim_flag(qapp
     finally:
         ctrl.dispose()
 
-    # Donorless template with apply_trim_gain=True must also fail closed to 0.0 dB
+    # Donorless template must still fail closed to 0.0 dB in trim mode
     tpl_no_donor = _write_template_dawproject(tmp_path / "no_donor.dawproject", sample_rate=48000, with_donor=False)
     state_nd, _shell_nd, ctrl_nd = _build_dawproject_controller(tmp_path, tpl_no_donor, apply_trim_gain=True)
     try:

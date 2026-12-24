@@ -36,6 +36,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QPushButton,
+    QSizePolicy,
     QSlider,
     QSpinBox,
     QStyle,
@@ -856,6 +857,83 @@ def _build_param_row(
     return row_container, w
 
 
+def build_locked_param_row(
+    spec: Any,
+    *,
+    daw_name: str,
+    fixed_value_text: str | None = None,
+    session_local: bool = False,
+) -> tuple[QWidget, QWidget]:
+    """Build a Fusion-aligned row for a DAW-architecture-fixed setting with active ``?`` help."""
+    row_container = QFrame()
+    row_container.setObjectName("paramRowContainer")
+    row_container.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+    row_container.setProperty("selectedRow", False)
+    param_box = QVBoxLayout(row_container)
+    param_box.setContentsMargins(6, 4, 6, 4)
+    param_box.setSpacing(2)
+
+    row = QHBoxLayout()
+    row.setContentsMargins(0, 0, 0, 0)
+    row.setSpacing(6)
+    name_label = QLabel(f"<b>{escape(str(spec.label))}</b>", row_container)
+    name_label.setObjectName("paramRowName")
+    help_btn = _RowHelpButton(spec, row_container)
+    fixed_badge = QLabel("Fixed", row_container)
+    fixed_badge.setObjectName("paramFixedBadge")
+    fixed_badge.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+    fixed_badge.setToolTip(f"Fixed by {daw_name} architecture")
+    row.addWidget(name_label, 0, Qt.AlignmentFlag.AlignVCenter)
+    row.addWidget(help_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+    row.addWidget(fixed_badge, 0, Qt.AlignmentFlag.AlignVCenter)
+    row.addStretch(1)
+
+    editor: QWidget
+    if spec.type is bool:
+        cb = QCheckBox(row_container)
+        cb.setChecked(bool(spec.default))
+        cb.setEnabled(False)
+        editor = cb
+    else:
+        combo = QComboBox(row_container)
+        combo.setProperty("lockedFixed", True)
+        text = fixed_value_text if fixed_value_text is not None else str(spec.default)
+        combo.addItem(text, spec.default)
+        combo.setEnabled(False)
+        editor = combo
+
+    _set_widget_meta(editor, "_param_spec", spec)
+    reset_btn = _FieldResetButton(editor)
+    reset_btn.setParent(row_container)
+    reset_btn.setEnabled(False)
+    reset_btn.setToolTip(f"Fixed by {daw_name} architecture")
+    row.addWidget(editor, 0)
+    row.addWidget(reset_btn, 0)
+    param_box.addLayout(row)
+
+    sub_label = QLabel(row_container)
+    sub_label.setObjectName("paramRowSubtext")
+    sub_label.setTextFormat(Qt.TextFormat.PlainText)
+    sub_label.setWordWrap(True)
+    if session_local:
+        sub_label.setText(f"Fixed by {daw_name}")
+        sub_label.setVisible(True)
+    else:
+        sub_label.setVisible(False)
+    param_box.addWidget(sub_label)
+
+    tooltip = _build_tooltip(spec, preset_value=_BUILT_IN)
+    for target_w in (row_container, name_label, editor, sub_label):
+        target_w.setToolTip(tooltip)
+    _set_widget_meta(editor, "_param_row_widgets", (name_label, sub_label, reset_btn))
+    _set_widget_meta(editor, "_param_row_container", row_container)
+    _set_widget_meta(editor, "_param_row_layout", param_box)
+    _set_widget_meta(editor, "_param_help_button", help_btn)
+    _set_widget_meta(editor, "_param_ref_label", f"Fixed by {daw_name}")
+    _set_widget_meta(editor, "_param_ref_value", fixed_value_text if fixed_value_text is not None else spec.default)
+    return row_container, editor
+
+
 @dataclass
 class HiddenParamStore:
     """Preserves ``gui_hidden`` parameter values across Preferences load/save cycles."""
@@ -879,6 +957,7 @@ def _build_param_page(
     collapsible_groups: frozenset[str] | set[str] | None = None,
     hidden_keys: frozenset[str] | set[str] | None = None,
     group_title_overrides: Mapping[str, str] | None = None,
+    session_local: bool = False,
 ) -> tuple[QWidget, list[tuple[str, QWidget]]]:
     """Build a grouped section-card form page for a list of ParamSpecs.
 
@@ -929,6 +1008,7 @@ def _build_param_page(
 
     page._section_cards = section_cards  # type: ignore[attr-defined]
     page._hidden_param_store = hidden_store  # type: ignore[attr-defined]
+    page._session_local = session_local  # type: ignore[attr-defined]
     outer.addStretch()
     return page, widgets
 

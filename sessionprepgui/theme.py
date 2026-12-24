@@ -5,10 +5,11 @@ from __future__ import annotations
 import html
 import re
 import shiboken6
-from PySide6.QtCore import QEvent, QObject, Qt
+from PySide6.QtCore import QEvent, QObject, QPoint, Qt
 from PySide6.QtGui import QColor, QFocusEvent, QKeyEvent, QPalette
 from PySide6.QtWidgets import (
     QApplication,
+    QComboBox,
     QLabel,
     QProxyStyle,
     QPushButton,
@@ -209,10 +210,33 @@ STYLESHEET = """
     QToolBar QToolButton[primaryAction="true"][primaryBusy="true"]:disabled { color: #4499ff; }
     QToolBar QToolButton[primaryAction="true"][keyboardFocus="true"]:focus { border-color: #4499ff; }
     QComboBox {
+        combobox-popup: 0;
         color: #dddddd; background: #3a3a3a; border: 1px solid #555;
         border-radius: 2px; padding: 2px 0 2px 8px;
     }
+    QComboBox QAbstractItemView {
+        background-color: #2d2d2d;
+        color: #dddddd;
+        border: 1px solid #555;
+        selection-background-color: #2a6db5;
+        selection-color: #ffffff;
+        outline: 0;
+        padding: 2px 0;
+    }
+    QComboBox QAbstractItemView::item {
+        min-height: 22px;
+        padding: 2px 8px;
+    }
+    QComboBox QAbstractItemView::item:disabled {
+        color: #666666;
+    }
     QComboBox:disabled { color: #aaaaaa; background: #2d2d2d; }
+    QComboBox[lockedFixed="true"] {
+        color: #aaaaaa; background: #2d2d2d; border: 1px solid #444444;
+        border-radius: 2px; padding: 2px 8px;
+    }
+    QComboBox[lockedFixed="true"]::drop-down { width: 0px; border: none; padding: 0; }
+    QComboBox[lockedFixed="true"]::down-arrow { image: none; width: 0px; height: 0px; }
     QComboBox:focus { border-color: #4499ff; }
     QDoubleSpinBox[tableNumericEditor="true"] {
         color: #dddddd; background: #3a3a3a; border: 1px solid #555;
@@ -391,6 +415,29 @@ STYLESHEET = """
         font-size: 8.5pt;
         background: transparent;
     }}
+    QLabel#paramFixedBadge {{
+        color: #a8b4c2;
+        background-color: #2b2f35;
+        border: 1px solid #434b56;
+        border-radius: 3px;
+        padding: 0px 6px;
+        font-size: 8pt;
+        font-weight: 600;
+    }}
+    QWidget#settingsSubsectionDivider {{
+        background: transparent;
+    }}
+    QFrame#settingsSubsectionLine {{
+        background-color: #3a3a3a;
+        border: none;
+    }}
+    QLabel#settingsSubsectionLabel {{
+        color: {COLORS["metadata"]};
+        font-size: 7.5pt;
+        font-weight: 600;
+        letter-spacing: 0.5px;
+        background: transparent;
+    }}
     QPushButton#paramHelpButton {{
         background-color: #2f2f2f;
         color: {COLORS["metadata"]};
@@ -454,6 +501,11 @@ class _DesktopStyle(QProxyStyle):
             # inside each edge. Keep the font-dependent hint and add both gaps.
             size.setHeight(size.height() + 5)
         return size
+
+    def styleHint(self, hint, option=None, widget=None, returnData=None):
+        if hint == QStyle.StyleHint.SH_ComboBox_Popup:
+            return 0
+        return super().styleHint(hint, option, widget, returnData)
 
     def pixelMetric(self, metric, option=None, widget=None):
         if metric == QStyle.PixelMetric.PM_DockWidgetSeparatorExtent:
@@ -562,14 +614,44 @@ def _format_tooltip_label(label: QLabel) -> None:
             label.adjustSize()
 
 
+def _fit_combobox_popup(container: QWidget) -> None:
+    """Widen a list-mode QComboBox popup to fit its widest item without screen overflow."""
+    combo = container.parent()
+    if not isinstance(combo, QComboBox) or combo.count() == 0:
+        return
+    view = combo.view()
+    if view is None:
+        return
+    col_w = view.sizeHintForColumn(0)
+    if col_w <= 0:
+        return
+    sb = view.verticalScrollBar()
+    sb_w = sb.sizeHint().width() if (sb is not None and combo.count() > combo.maxVisibleItems()) else 0
+    margins = container.contentsMargins()
+    extra = margins.left() + margins.right() + view.frameWidth() * 2 + 4
+    wanted = max(combo.width(), col_w + sb_w + extra)
+    screen = combo.screen() or QApplication.screenAt(combo.mapToGlobal(QPoint(0, 0))) or QApplication.primaryScreen()
+    if screen is not None:
+        avail = screen.availableGeometry()
+        wanted = min(wanted, max(combo.width(), avail.width() - 16))
+        if wanted > container.width():
+            container.resize(wanted, container.height())
+        if container.x() + container.width() > avail.right() + 1:
+            container.move(max(avail.left(), avail.right() - container.width() + 1), container.y())
+    elif wanted > container.width():
+        container.resize(wanted, container.height())
+
+
 class _AppUiPolishFilter(QObject):
-    """App-wide readable tooltip wrapping and keyboard-only button focus tracking."""
+    """App-wide readable tooltip wrapping, popup width fit, and keyboard-only button focus tracking."""
 
     def eventFilter(self, obj: QObject, event: QEvent) -> bool:
         etype = event.type()
         if etype in (QEvent.Type.Show, QEvent.Type.LayoutRequest):
             if isinstance(obj, QLabel) and obj.inherits("QTipLabel"):
                 _format_tooltip_label(obj)
+            elif etype == QEvent.Type.Show and isinstance(obj, QWidget) and obj.inherits("QComboBoxPrivateContainer"):
+                _fit_combobox_popup(obj)
             return False
         if etype not in _BUTTON_FOCUS_EVENTS:
             return False

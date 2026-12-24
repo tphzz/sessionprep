@@ -39,14 +39,14 @@ def test_daw_ui_capabilities_reaper_contract() -> None:
     assert caps.gain_column_label("clip_gain_and_fader") == "Item Gain"
     assert caps.gain_column_label("trim_and_fader") == "Slot 1 Trim"
     assert caps.folder_tree_headers(is_blank_project=False) == [
-        "Folder / Track", "Folder / Bus", "Slot 1 Trim (JSFX / VST3)", "Routing & VCA",
+        "Folder / Track", "Bus / Role", "Slot 1 Trim (JSFX / VST3)", "Routing & Status",
     ]
     assert caps.folder_tree_headers(is_blank_project=True) == [
-        "Folder / Track", "Folder / Bus", "Slot 1 Trim (JSFX)", "Routing & Color",
+        "Folder / Track", "Bus / Role", "Slot 1 Trim (JSFX)", "Routing & Color",
     ]
     assert capabilities_for_mode("protools").slot_label == "Slot A"
     assert capabilities_for_mode("protools").folder_tree_headers() == [
-        "Folder / Track", "Input Bus", "Planned Group & VCA", "Output Routing",
+        "Folder / Track", "Bus / Role", "Planned Group & VCA", "Routing & Status",
     ]
 
 
@@ -63,9 +63,9 @@ def test_compute_reaper_signal_chain_item_gain_and_slot1_trim_modes() -> None:
     assert labels == [
         "Source WAV",
         "Item Gain (+g)",
-        "Track FX",
+        "Track Inserts",
         "Track Fader (\u2212g)",
-        "Folder / Submix Bus (JSFX Trim, staged)",
+        "Mix Bus (Project Pan Law \u00b7 JSFX Trim \u00b7 staged)",
     ]
 
     trim_stages = compute_reaper_signal_chain(
@@ -77,7 +77,7 @@ def test_compute_reaper_signal_chain_item_gain_and_slot1_trim_modes() -> None:
         pan_law_db=-3.0,
     )
     trim_labels = [s[0] for s in trim_stages]
-    assert "Slot 1 TrackControl (+g)" in trim_labels
+    assert "Slot 1 Trim (TrackControl \u00b7 +g)" in trim_labels
     assert "Item Gain (+g)" not in trim_labels
 
 
@@ -112,9 +112,9 @@ def test_reaper_preferences_page_and_templates_widget_roundtrip() -> None:
     cards = getattr(reaper_page, "_section_cards", {})
     assert list(cards.keys()) == [
         "General & Mix Templates",
-        "Gain Staging & Slot 1 Trim (JSFX / VST3)",
-        "Folder, Bus & VCA Cleanup",
-        "Strip Silence (Subclip Placement)",
+        "Gain Staging & Bus Calibration",
+        "Routing, Cleanup & Colors",
+        "Strip Silence",
     ]
     parsed = read_config_widgets(widgets_dict, custom)
     assert parsed["daw_processors"]["reaper"]["reaper_templates"] == got

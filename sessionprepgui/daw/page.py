@@ -499,18 +499,13 @@ class SessionAssemblyPage(QWidget):
             return
         self.folder_tree.setColumnCount(4)
         labels = caps.folder_tree_headers(is_blank_project=is_blank_project)
-        if mode == "cubase":
-            widths = (185, 165, 185, 260)
-        elif mode in ("dawproject", "reaper", "logic", "studiopro"):
-            widths = (210, 110, 270, 220)
-        else:
-            widths = (220, 115, 195, 210)
+        widths = (175, 100, 165, 320)
         self.folder_tree.setHeaderLabels(labels)
         hdr = self.folder_tree.header()
         for col, width in enumerate(widths):
             hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
             self.folder_tree.setColumnWidth(col, width)
-        hdr.setStretchLastSection(True)
+        hdr.setStretchLastSection(False)
 
     def set_setup_gain_column_label(self, label: str) -> None:
         """Update Setup Table column 4 header text (e.g., ``Slot 1 Trim`` vs. ``Clip Gain``)."""

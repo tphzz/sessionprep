@@ -65,14 +65,7 @@ def _collect_audit_warnings(
             f"Sample-rate mismatch: template SAMPLERATE is {tpl_sr} Hz while assigned tracks use "
             f"{rates_str} (REAPER will resample on playback)."
         )
-    if tpl_pan_law is not None and (
-        abs(tpl_pan_law.depth_db - float(configured_pan_law_db)) >= 0.05 or tpl_pan_law.compensated
-    ):
-        warnings.append(
-            f"Project pan law: template sets PANLAW {tpl_pan_law.label} while "
-            f"fallback Signal-Flow Pan Law is {configured_pan_law_db:.1f} dB — Signal Flow "
-            f"estimates will use template {tpl_pan_law.label}."
-        )
+    del tpl_pan_law, configured_pan_law_db
     pref = normalize_reaper_trim_plugin(trim_plugin)
     if pref in ("trackcontrol", "protility") and (insert_track_trim or apply_trim_gain) and pref not in donor_keys:
         warnings.append(

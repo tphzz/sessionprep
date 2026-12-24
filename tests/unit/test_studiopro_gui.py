@@ -56,24 +56,32 @@ def test_studiopro_prefs_page_templates_widget_trim_wiring_and_signal_chain(qapp
         {"name": "Rock Mix", "template_path": tpl_path, "fader_ceiling_db": 10.0}
     ]
 
-    # Verify trim wiring disables trim controls when bus staging is off and method is Clip Gain
+    # Verify trim wiring disables Pre-Insert Trim when bus staging is off and method is Clip Gain
     by_key = dict(widgets_dict["daw_processors.studiopro"])
-    apply_cb = by_key["studiopro_apply_trim_gain"]
+    assert "studiopro_apply_trim_gain" not in by_key
+    assert "studiopro_insert_track_trim" not in by_key
     trim_cb = by_key["studiopro_trim_plugin"]
     bus_cb = by_key["studiopro_stage_bus_faders"]
     mode_combo = by_key["studiopro_track_gain_method"]
-    assert "studiopro_insert_track_trim" not in by_key
-    assert isinstance(apply_cb, QCheckBox) and isinstance(bus_cb, QCheckBox)
+    assert isinstance(bus_cb, QCheckBox)
     assert isinstance(mode_combo, QComboBox) and isinstance(trim_cb, QComboBox)
-    assert apply_cb.isEnabled() and trim_cb.isEnabled()
+    assert trim_cb.isEnabled()
     bus_cb.setChecked(False)
-    assert not apply_cb.isEnabled() and not trim_cb.isEnabled()
+    assert not trim_cb.isEnabled()
     mode_combo.setCurrentIndex(mode_combo.findData("trim"))
-    assert apply_cb.isEnabled() and trim_cb.isEnabled()
+    assert trim_cb.isEnabled()
     mode_combo.setCurrentIndex(mode_combo.findData("clip_gain"))
-    assert not apply_cb.isEnabled() and not trim_cb.isEnabled()
+    assert not trim_cb.isEnabled()
     bus_cb.setChecked(True)
-    assert apply_cb.isEnabled() and trim_cb.isEnabled()
+    assert trim_cb.isEnabled()
+    sp_page = pages["daw_processors.studiopro"]
+    assert list(getattr(sp_page, "_section_cards", {}).keys()) == [
+        "General & Mix Templates",
+        "Gain Staging & Bus Calibration",
+        "Routing, Cleanup & Colors",
+        "Strip Silence",
+    ]
+    assert sp_page._section_cards["Strip Silence"]._badge_label.text() == "Group Opt-In"
 
     stages = compute_studiopro_signal_chain(
         gain_mode="clip_gain_and_fader",
@@ -83,9 +91,13 @@ def test_studiopro_prefs_page_templates_widget_trim_wiring_and_signal_chain(qapp
         stage_bus_faders=True,
     )
     labels = [lbl for lbl, _active in stages]
-    assert "Clip Gain (+g)" in labels
-    assert "Inserts" in labels
-    assert any("InputFX Trim" in lbl and "-3.0 dB" in lbl for lbl in labels)
+    assert labels == [
+        "Source WAV",
+        "Clip Gain (+g)",
+        "Track Inserts",
+        "Track Fader (\u2212g)",
+        "Mix Bus (Project Pan Law \u00b7 Input Trim \u00b7 staged)",
+    ]
 
 
 def test_studiopro_capabilities_and_session_io_validation() -> None:
@@ -99,10 +111,10 @@ def test_studiopro_capabilities_and_session_io_validation() -> None:
     assert caps.gain_column_label("clip_gain_and_fader") == "Clip Gain"
     assert caps.gain_column_label("trim_and_fader") == "Pre-Insert Trim"
     assert caps.folder_tree_headers(is_blank_project=True) == [
-        "Folder / Track", "Bus Folder", "Pre-Insert Trim", "Routing & Color"
+        "Folder / Track", "Bus / Role", "Pre-Insert Trim", "Routing & Color"
     ]
     assert caps.folder_tree_headers(is_blank_project=False) == [
-        "Folder / Track", "Folder / Bus", "Pre-Insert Trim (InputFX / Mixtool)", "Routing & Bus"
+        "Folder / Track", "Bus / Role", "Pre-Insert Trim (Input Trim / Mixtool)", "Routing & Status"
     ]
 
     _validate_daw_state({
@@ -145,7 +157,7 @@ def test_studiopro_phase3_blank_mode_and_template_readiness(qapp: Any, tmp_path:
         qapp.processEvents()
 
         assert not win.daw_controller.page.fetch_action.isEnabled()
-        assert "Blank \u00b7 Clip + Fader \u00b7 InputFX" in win.daw_controller.page.ptx_summary_label.text()
+        assert "Blank \u00b7 Clip + Fader \u00b7 Input Trim" in win.daw_controller.page.ptx_summary_label.text()
         assert "Fender Studio Pro (Blank)" in win.daw_controller.page.ptx_summary_label.toolTip()
         assert win.daw_controller.page.setup_table.horizontalHeaderItem(4).text() == "Clip Gain"
 
@@ -195,22 +207,20 @@ def test_studiopro_open_settings_trim_autocheck_and_signal_flow_panel(
     mode_cb.addItem("Pre-Insert Trim (InputFX / Mixtool)", "trim")
     trim_cb = QComboBox()
     trim_cb.addItem("InputFX", "input_fx")
-    app_cb = QCheckBox()
     bus_cb = QCheckBox()
     bus_cb.setChecked(False)
     install_studiopro_trim_wiring([
         ("studiopro_track_gain_method", mode_cb),
         ("studiopro_trim_plugin", trim_cb),
-        ("studiopro_apply_trim_gain", app_cb),
         ("studiopro_stage_bus_faders", bus_cb),
     ])
-    assert not app_cb.isEnabled() and not trim_cb.isEnabled()
+    assert not trim_cb.isEnabled()
     mode_cb.setCurrentIndex(1)
-    assert app_cb.isEnabled() and trim_cb.isEnabled()
+    assert trim_cb.isEnabled()
     mode_cb.setCurrentIndex(0)
-    assert not app_cb.isEnabled() and not trim_cb.isEnabled()
+    assert not trim_cb.isEnabled()
     bus_cb.setChecked(True)
-    assert app_cb.isEnabled() and trim_cb.isEnabled()
+    assert trim_cb.isEnabled()
 
     # Trim mode keeps leaf trim active in preview even if raw insert_track_trim flag is False
     trim_stages = compute_studiopro_signal_chain(
@@ -221,7 +231,7 @@ def test_studiopro_open_settings_trim_autocheck_and_signal_flow_panel(
         stage_bus_faders=True,
     )
     trim_labels = [lbl for lbl, _active in trim_stages]
-    assert "InputFX Trim (+g)" in trim_labels
+    assert "Input Trim (+g)" in trim_labels
     assert "Track Fader (\u2212g)" in trim_labels
 
     from sessionprepgui.daw.signal_flow_panel import _TRIM_SHORT_TAG

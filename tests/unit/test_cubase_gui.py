@@ -16,8 +16,7 @@ from sessionprepgui.daw.signal_flow_panel import SignalFlowPanel, _TRIM_SHORT_TA
 from sessionprepgui.prefs.config_pages import build_config_pages, read_config_widgets
 from sessionprepgui.prefs.cubase_prefs import (
     CubaseTemplatesWidget,
-    build_cubase_trim_info_row,
-    install_cubase_trim_wiring,
+    build_cubase_trim_locked_row,
 )
 from sessionprepgui.prefs.signal_chain_preview import compute_cubase_signal_chain
 from sessionprepgui.session.io import _validate_daw_state
@@ -76,19 +75,18 @@ def test_cubase_prefs_page_templates_widget_cards_info_row_trim_wiring_and_signa
     cards = getattr(pages["daw_processors.cubase"], "_section_cards", {})
     assert list(cards.keys()) == [
         "General & Mix Templates",
-        "Gain Staging & Pre-Gain (Channel Strip)",
-        "Folders, Buses & Cleanup",
-        "Strip Silence (Subclip Placement)",
+        "Gain Staging & Bus Calibration",
+        "Routing, Cleanup & Colors",
+        "Strip Silence",
     ]
 
-    # Verify Folders, Buses & Cleanup row ordering and cubase_remove_empty_folders default + ParamHelp
+    # Verify Routing, Cleanup & Colors row ordering and cubase_remove_empty_folders default + ParamHelp
     from sessionpreplib.param_help import resolve_param_group, resolve_param_help
 
     spec_by_key = {s.key: s for s in CubaseDawProcessor.config_params()}
     cb_keys = [k for k, _w in widgets_dict["daw_processors.cubase"]]
-    cleanup_keys = [k for k in cb_keys if resolve_param_group(spec_by_key[k]) == "Folders, Buses & Cleanup"]
+    cleanup_keys = [k for k in cb_keys if resolve_param_group(spec_by_key[k]) == "Routing, Cleanup & Colors"]
     assert cleanup_keys == [
-        "cubase_stage_bus_faders",
         "cubase_auto_route_folders",
         "cubase_remove_empty_folders",
         "cubase_apply_track_colors",
@@ -100,28 +98,20 @@ def test_cubase_prefs_page_templates_widget_cards_info_row_trim_wiring_and_signa
     assert "FX return folders" in phelp.what_it_controls
     assert len(phelp.when_to_adjust) == 2 and len(phelp.interactions) == 1
 
-    # Verify read-only Channel Strip Pre-Gain info row
-    info_row = build_cubase_trim_info_row()
-    info_texts = [lbl.text() for lbl in info_row.findChildren(QLabel)]
-    assert "Channel Strip Pre-Gain" in info_texts
-    assert any("Built-in Pre-Gain" in t and "48.0 dB" in t for t in info_texts)
+    # Verify locked Pre-Insert Trim Fusion row (Fixed badge, disabled combo, active Help)
+    locked_row, locked_editor = build_cubase_trim_locked_row()
+    locked_texts = [lbl.text() for lbl in locked_row.findChildren(QLabel)]
+    assert any("Pre-Insert Trim" in t for t in locked_texts)
+    assert "Fixed" in locked_texts
+    assert isinstance(locked_editor, QComboBox) and not locked_editor.isEnabled()
+    assert locked_editor.currentText() == "Channel Strip Pre-Gain (Built-in)"
 
-    # Verify trim wiring disables apply_trim_gain when bus staging is off and method is Clip Gain
+    # Verify apply_trim_gain and insert_track_trim are absent from visible GUI rows
     by_key = dict(widgets_dict["daw_processors.cubase"])
-    apply_cb = by_key["cubase_apply_trim_gain"]
-    bus_cb = by_key["cubase_stage_bus_faders"]
-    mode_combo = by_key["cubase_track_gain_method"]
+    assert "cubase_apply_trim_gain" not in by_key
     assert "cubase_insert_track_trim" not in by_key
-    assert isinstance(apply_cb, QCheckBox) and isinstance(bus_cb, QCheckBox) and isinstance(mode_combo, QComboBox)
-    assert apply_cb.isEnabled()
-    bus_cb.setChecked(False)
-    assert not apply_cb.isEnabled()
-    mode_combo.setCurrentIndex(mode_combo.findData("trim"))
-    assert apply_cb.isEnabled()
-    mode_combo.setCurrentIndex(mode_combo.findData("clip_gain"))
-    assert not apply_cb.isEnabled()
-    bus_cb.setChecked(True)
-    assert apply_cb.isEnabled()
+    assert isinstance(by_key["cubase_stage_bus_faders"], QCheckBox)
+    assert isinstance(by_key["cubase_track_gain_method"], QComboBox)
 
     stages = compute_cubase_signal_chain(
         gain_mode="clip_gain_and_fader",
@@ -133,9 +123,9 @@ def test_cubase_prefs_page_templates_widget_cards_info_row_trim_wiring_and_signa
     assert labels == [
         "Source WAV",
         "Clip Gain (+g)",
-        "Inserts",
+        "Track Inserts",
         "Track Fader (\u2212g)",
-        "Group Bus (native Pan Law, Pre-Gain, staged)",
+        "Mix Bus (Project Pan Law \u00b7 Pre-Gain \u00b7 staged)",
     ]
 
 
@@ -151,10 +141,10 @@ def test_cubase_capabilities_and_session_io_validation() -> None:
     assert caps.gain_column_label("clip_gain_and_fader") == "Clip Gain"
     assert caps.gain_column_label("trim_and_fader") == "Pre-Gain"
     assert caps.folder_tree_headers(is_blank_project=True) == [
-        "Folder / Track", "Folder / Bus", "Pre-Gain (Channel Strip)", "Routing & Color"
+        "Folder / Track", "Bus / Role", "Pre-Gain (Channel Strip)", "Routing & Color"
     ]
     assert caps.folder_tree_headers(is_blank_project=False) == [
-        "Folder / Track", "Folder / Bus", "Pre-Gain (Channel Strip)", "Routing & Bus"
+        "Folder / Track", "Bus / Role", "Pre-Gain (Channel Strip)", "Routing & Status"
     ]
 
     _validate_daw_state({
@@ -241,25 +231,6 @@ def test_cubase_open_settings_trim_autocheck_signal_flow_panel_and_graph(
         win.deleteLater()
         qapp.processEvents()
 
-    mode_cb = QComboBox()
-    mode_cb.addItem("Clip Gain (Native)", "clip_gain")
-    mode_cb.addItem("Channel Strip Pre-Gain", "trim")
-    app_cb = QCheckBox()
-    bus_cb = QCheckBox()
-    bus_cb.setChecked(False)
-    install_cubase_trim_wiring([
-        ("cubase_track_gain_method", mode_cb),
-        ("cubase_apply_trim_gain", app_cb),
-        ("cubase_stage_bus_faders", bus_cb),
-    ])
-    assert not app_cb.isEnabled()
-    mode_cb.setCurrentIndex(1)
-    assert app_cb.isEnabled()
-    mode_cb.setCurrentIndex(0)
-    assert not app_cb.isEnabled()
-    bus_cb.setChecked(True)
-    assert app_cb.isEnabled()
-
     trim_stages = compute_cubase_signal_chain(
         gain_mode="trim_and_fader",
         insert_track_trim=False,
@@ -319,7 +290,6 @@ def test_cubase_open_settings_trim_autocheck_signal_flow_panel_and_graph(
 def test_cubase_strip_controller_signal_flow_worker_and_auto_route_off_decoration(
     qapp: Any, tmp_path: Path
 ) -> None:
-    from PySide6.QtWidgets import QTreeWidgetItem
     from sessionprepgui.daw.signal_flow_controller import SignalFlowWorker
     from sessionprepgui.mainwindow import SessionPrepWindow
     from sessionpreplib.daw_processors.cubase import BLANK_CUBASE_INSTANCE_ID
@@ -353,35 +323,51 @@ def test_cubase_strip_controller_signal_flow_worker_and_auto_route_off_decoratio
         proc.fetch(sess)
         win._state.active_daw_processor = proc
 
-        # 1. _cubase_options & _decorate_cubase_track_columns honor cubase_auto_route_folders=False
+        # 1. _cubase_options & unified folder tree honor cubase_auto_route_folders=False and cleanup toggles
         cb_opts = win.daw_controller._cubase_options()
         assert cb_opts["auto_route_folders"] is False and cb_opts["apply_track_colors"] is False
         assert cb_opts["remove_empty_folders"] is True
-        t_item = QTreeWidgetItem(["Kick", "", "", ""])
         folder_dict = sess.daw_state[BLANK_CUBASE_INSTANCE_ID]["folders"][0]
-        win.daw_controller._decorate_cubase_track_columns(t_item, folder_dict, tc)
-        assert t_item.text(3) == "Route \u2192 Stereo Out (auto-route off)"
+        sess.daw_state[BLANK_CUBASE_INSTANCE_ID]["assignments"] = {"e1": folder_dict["id"]}
+        win.daw_controller.page.set_daw_mode("cubase", is_blank_project=True)
+        win.daw_controller.populate_folder_tree(force=True)
+        f_item = win.daw_controller.page.folder_tree.topLevelItem(0)
+        assert f_item is not None and f_item.childCount() == 1
+        assert f_item.child(0).text(3) == "\u2192 Stereo Out (auto-route off)"
 
-        # Verify empty template folder decoration flips between pruned-on-export and template-kept,
-        # while standalone Group Buses (aux) and virtual top_level avoid misleading "Empty folder" labels
+        # Verify unified template topology renders deterministic Pruned (empty) vs Kept (cleanup off)
+        # and partitions unassigned legacy aux rows into Downstream Buses & Auxes
+        from sessionpreplib.daw_processors.template_topology import DawTemplateNode, DawTemplateSnapshot
+
         tpl_proc = CubaseDawProcessor(instance_id="cubase_0", template_name="Demo", template_path=str(tmp_path / "t.cpr"))
         win._state.active_daw_processor = tpl_proc
-        empty_f_item = QTreeWidgetItem(["SNR", "", "", ""])
-        empty_f_dict = {"id": "folder:SNR", "name": "SNR", "folder_type": "routing", "output_bus_name": "cSNR"}
-        win.daw_controller._decorate_cubase_folder_columns(empty_f_item, empty_f_dict, 0, has_subtree_tracks=False)
-        assert empty_f_item.text(3) == "Empty folder (pruned on export)"
-        aux_item = QTreeWidgetItem(["MIX", "", "", ""])
-        aux_dict = {"id": "group:MIX", "name": "MIX", "folder_type": "aux", "output_bus_name": "Stereo Out"}
-        win.daw_controller._decorate_cubase_folder_columns(aux_item, aux_dict, 0, has_subtree_tracks=False)
-        assert aux_item.text(3) == "\u2192 Stereo Out (pruned if unreferenced)"
-        top_item = QTreeWidgetItem(["Top Level (No Folder)", "", "", ""])
-        win.daw_controller._decorate_cubase_folder_columns(
-            top_item, {"id": "top_level", "name": "Top Level (No Folder)", "folder_type": "basic"}, 0, has_subtree_tracks=False
+        n_snr = DawTemplateNode(node_id="folder:SNR", name="SNR", node_kind="routing_folder", role_label="Folder Bus", main_output_target="group:MIX")
+        n_mix = DawTemplateNode(node_id="group:MIX", name="MIX", node_kind="bus", role_label="Group Bus", main_output_target=None)
+        snap = DawTemplateSnapshot(
+            daw_mode="cubase", template_path=str(tmp_path / "t.cpr"), master_name="Stereo Out",
+            supports_deletion=True, is_blank_project=False,
+            nodes_by_id={"folder:SNR": n_snr, "group:MIX": n_mix},
+            nodes_by_name={"snr": n_snr, "mix": n_mix},
+            ordered_folder_ids=("folder:SNR",), ordered_bus_ids=("group:MIX",),
         )
-        assert top_item.text(3) == "Top-level tracks (no folder)"
+        win.daw_controller.signal_flow_ctrl._current_snapshot = snap
+        sess.daw_state["cubase_0"] = {
+            "folders": [
+                {"id": "folder:SNR", "name": "SNR", "folder_type": "routing", "output_bus_name": "MIX"},
+                {"id": "group:MIX", "name": "MIX", "folder_type": "aux", "output_bus_name": "Stereo Out"},
+            ],
+            "assignments": {},
+        }
+        win.daw_controller.page.set_daw_mode("cubase", is_blank_project=False)
+        win.daw_controller.populate_folder_tree(force=True)
+        snr_item, sec_item = win.daw_controller.page.folder_tree.topLevelItem(0), win.daw_controller.page.folder_tree.topLevelItem(1)
+        assert snr_item.text(0) == "SNR" and "Pruned (empty)" in snr_item.text(3)
+        assert sec_item.data(0, 257) == "section" and not sec_item.isExpanded()
+        assert sec_item.child(0).text(0) == "MIX" and "Pruned (orphan)" in sec_item.child(0).text(3)
+
         win._state.session_overrides["daw_processors.cubase.cubase_remove_empty_folders"] = False
-        win.daw_controller._decorate_cubase_folder_columns(empty_f_item, empty_f_dict, 0, has_subtree_tracks=False)
-        assert empty_f_item.text(3) == "\u2192 cSNR (template kept)"
+        win.daw_controller.populate_folder_tree(force=True)
+        assert "Kept (cleanup off)" in win.daw_controller.page.folder_tree.topLevelItem(0).text(3)
         win._state.active_daw_processor = proc
 
         # 2. StripSilencePreviewController Cubase paths (incl. session-default save)

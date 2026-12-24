@@ -427,6 +427,7 @@ class LazyConfigPageBook:
             collapsible_groups=collapsible,
             hidden_keys=hidden_keys,
             group_title_overrides=title_overrides,
+            session_local=self._session_local,
         )
         if spec.detector_id == "stereo_compat":
             install_stereo_compat_wiring(section_widgets)

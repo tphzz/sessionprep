@@ -156,6 +156,7 @@ class _TrackPlanOptions:
     auto_route: bool
     gain_mode: str
     fader_ceiling_db: float = 12.0
+    apply_track_colors: bool = True
     strip_scope: str = STRIP_SCOPE_GROUP_OPT_IN
     strip_params: StripSilenceParams | None = None
     strip_overrides: Mapping[str, Any] | None = None
@@ -182,6 +183,7 @@ class _TrackPlanState:
     ptx: PtxSession
     session: SessionContext
     auto_route: bool
+    apply_track_colors: bool
     used_names: set[str]
     warnings: list[str]
 
@@ -224,7 +226,7 @@ def _build_planned_track(
         parent_folder_name=folder_trk.name, parent_folder_uuid=folder_trk.uuid_braced,
         output_bus_name=target_bus, output_bus_uuid_hex=sp.uuid_hex if (target_bus and sp is not None) else "",
         source_filepath=staging.filepath, staging=staging,
-        color_index=_resolve_group_color_index(group_label, state.session),
+        color_index=_resolve_group_color_index(group_label, state.session) if state.apply_track_colors else 0xFFFE,
         group_label=group_label,
         strip_decision=strip_decision,
     )
@@ -243,7 +245,10 @@ def _plan_audio_tracks(
     manifest_map = {e.entry_id: e for e in session.transfer_manifest}
     out_map = {t.filename: t for t in session.output_tracks}
     folder_lookup = {str(f.get("id", "")): f for f in folders}
-    state = _TrackPlanState(ptx, session, options.auto_route, {t.name.lower() for t in ptx.tracks}, [])
+    state = _TrackPlanState(
+        ptx, session, options.auto_route, options.apply_track_colors,
+        {t.name.lower() for t in ptx.tracks}, [],
+    )
     base_strip = (options.strip_params or StripSilenceParams()).validated()
 
     planned: list[PlannedAudioTrack] = []
@@ -423,6 +428,7 @@ def build_protools_creation_plan(
     pan_law_db: float = -3.0,
     fader_ceiling_db: float = 12.0,
     remove_unused_aux_tracks: bool = True,
+    apply_track_colors: bool = True,
     bus_fader_overrides: Mapping[str, float] | None = None,
     aax_availability: AaxTrimAvailability | None = None,
     strip_scope: str = STRIP_SCOPE_GROUP_OPT_IN,
@@ -444,7 +450,10 @@ def build_protools_creation_plan(
         trim_warn = None
     bundle = _plan_audio_tracks(
         ptx, session, assignments, folders, track_order,
-        _TrackPlanOptions(auto_route, gain_mode, fader_ceiling_db, strip_scope, strip_params, strip_overrides),
+        _TrackPlanOptions(
+            auto_route, gain_mode, fader_ceiling_db, apply_track_colors,
+            strip_scope, strip_params, strip_overrides,
+        ),
     )
     warnings = list(bundle.warnings) + ([trim_warn] if trim_warn else [])
     audio_spec = resolve_target_audio_spec(

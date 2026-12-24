@@ -36,15 +36,9 @@ from ..signal_flow import (
     signal_flow_attenuate_only,
 )
 from ..strip_silence import (
-    STRIP_ALL_SILENT_KEEP_WHOLE,
-    STRIP_ALL_SILENT_SKIP_EMPTY,
-    STRIP_REF_POST_GAIN,
-    STRIP_REF_RAW,
-    STRIP_SCOPE_ALL_TRACKS,
-    STRIP_SCOPE_GROUP_OPT_IN,
-    STRIP_SCOPE_OFF,
     ResolvedTrackStrip,
     StripSilenceParams,
+    build_strip_silence_params,
     default_group_strip_silence,
     resolve_track_strip_decision,
 )
@@ -119,19 +113,19 @@ _REAPER_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
         description=(
             "How pre-insert track gain is applied to REAPER audio tracks when Session Gain Staging "
             "is Preserve Mix or Unity: native Item Gain (VOLPAN, zero plugins on audio tracks, default) "
-            "or Slot 1 Trim (JSFX / VST3)."
+            "or Pre-Insert Trim (JSFX / VST3)."
         ),
         choices=[TRACK_GAIN_METHOD_CLIP, TRACK_GAIN_METHOD_TRIM],
         choice_labels={
             TRACK_GAIN_METHOD_CLIP: "Item Gain (Native)",
-            TRACK_GAIN_METHOD_TRIM: "Slot 1 Trim (JSFX / VST3)",
+            TRACK_GAIN_METHOD_TRIM: "Pre-Insert Trim (JSFX / VST3)",
         },
     ),
     ParamSpec(
         key="reaper_trim_plugin",
         type=str,
         default="jsfx_volume",
-        label="Trim Plugin (Slot 1 / Bus)",
+        label="Pre-Insert Trim",
         description=(
             "Plugin used for Slot 1 Bus Trim (and optional Track Slot 1 Trim). "
             "Built-in JSFX utility/volume works in every REAPER installation with zero third-party plugins."
@@ -146,14 +140,15 @@ _REAPER_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
         label="Apply Gain to Inserted Trim (Bus / Track)",
         description=(
             "Write calibrated Peak-Capped RMS trim gain into Slot 1 Bus Trim (and Track Trim "
-            "when Slot 1 Trim mode is active). Uncheck to insert Trim plugins at unity 0.0 dB."
+            "when Pre-Insert Trim mode is active). Uncheck to insert Trim plugins at unity 0.0 dB."
         ),
+        gui_hidden=True,
     ),
     ParamSpec(
         key="reaper_stage_bus_faders",
         type=bool,
         default=True,
-        label="Stage Folder & Submix Bus Faders",
+        label="Stage Mix Buses (Signal Flow)",
         description=(
             "Compute and apply Signal Flow gain staging to active REAPER folder and submix buses "
             "using Slot 1 Trim and inverse bus faders."
@@ -171,15 +166,17 @@ _REAPER_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
             "does not specify PANLAW. Declared project PANLAW (including gain-compensated boost "
             "pans) and per-track VOLPAN overrides are honored automatically."
         ),
+        gui_hidden=True,
     ),
     ParamSpec(
         key="reaper_remove_empty_folders",
         type=bool,
         default=True,
-        label="Remove Empty Folders & Orphaned Buses",
+        label="Clean Up Unused Template Tracks",
         description=(
-            "Automatically prune unassigned template folder tracks and orphaned submix buses "
-            "while keeping ISBUS nesting balanced and AUXRECV send indices remapped."
+            "Automatically prune unassigned template folder tracks, cascading orphaned downstream "
+            "submix buses, and unused VCA leader tracks while keeping ISBUS nesting balanced, "
+            "FX folders/returns and active parallel buses preserved, and AUXRECV send indices remapped."
         ),
     ),
     ParamSpec(
@@ -194,94 +191,6 @@ _REAPER_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
     ),
 )
 
-_REAPER_STRIP_PARAMS: tuple[ParamSpec, ...] = (
-    ParamSpec(
-        key="reaper_strip_scope",
-        type=str,
-        default=STRIP_SCOPE_GROUP_OPT_IN,
-        label="Strip Silence Scope",
-        description=(
-            "Choose which tracks receive non-destructive Strip Silence (<ITEM> subclips) "
-            "during REAPER project creation."
-        ),
-        choices=[STRIP_SCOPE_OFF, STRIP_SCOPE_GROUP_OPT_IN, STRIP_SCOPE_ALL_TRACKS],
-        choice_labels={
-            STRIP_SCOPE_OFF: "Off",
-            STRIP_SCOPE_GROUP_OPT_IN: "Opt-in by group (per-track override)",
-            STRIP_SCOPE_ALL_TRACKS: "All tracks (per-track override)",
-        },
-    ),
-    ParamSpec(
-        key="reaper_strip_threshold_db",
-        type=float,
-        default=-60.0,
-        min=-96.0,
-        max=-12.0,
-        label="Strip Threshold (dB)",
-        description="Signal level below which silence gaps are candidates for stripping.",
-    ),
-    ParamSpec(
-        key="reaper_strip_min_duration_ms",
-        type=int,
-        default=1500,
-        min=100,
-        max=10000,
-        label="Min Strip Duration (ms)",
-        description="Minimum continuous silence duration required before splitting into subclips.",
-    ),
-    ParamSpec(
-        key="reaper_strip_start_pad_ms",
-        type=int,
-        default=25,
-        min=0,
-        max=500,
-        label="Clip Start Pad (ms)",
-        description="Pre-roll padding kept before each detected audio event.",
-    ),
-    ParamSpec(
-        key="reaper_strip_end_pad_ms",
-        type=int,
-        default=100,
-        min=0,
-        max=2000,
-        label="Clip End Pad (ms)",
-        description="Tail padding kept after each detected audio event.",
-    ),
-    ParamSpec(
-        key="reaper_strip_micro_fade_ms",
-        type=float,
-        default=3.0,
-        min=0.0,
-        max=50.0,
-        label="Boundary Micro-Fade (ms)",
-        description="Non-destructive FADEIN/FADEOUT duration written onto each stripped item boundary.",
-    ),
-    ParamSpec(
-        key="reaper_strip_detection_ref",
-        type=str,
-        default=STRIP_REF_RAW,
-        label="Detection Reference",
-        description="Measure silence against raw source audio or post-Item-Gain / post-Trim level.",
-        choices=[STRIP_REF_RAW, STRIP_REF_POST_GAIN],
-        choice_labels={
-            STRIP_REF_RAW: "Raw source audio (pre-Item Gain)",
-            STRIP_REF_POST_GAIN: "Post-gain audio (after Item Gain / Slot 1 Trim)",
-        },
-    ),
-    ParamSpec(
-        key="reaper_strip_all_silent_policy",
-        type=str,
-        default=STRIP_ALL_SILENT_KEEP_WHOLE,
-        label="If Entire Track Is Below Threshold",
-        description="Safety behavior when no sample on a track exceeds the strip threshold.",
-        choices=[STRIP_ALL_SILENT_KEEP_WHOLE, STRIP_ALL_SILENT_SKIP_EMPTY],
-        choice_labels={
-            STRIP_ALL_SILENT_KEEP_WHOLE: "Keep whole clip untouched + warn",
-            STRIP_ALL_SILENT_SKIP_EMPTY: "Create empty track (no items)",
-        },
-    ),
-)
-
 
 def reaper_config_params() -> list[ParamSpec]:
     """Return REAPER gain-staging, JSFX/VST3 Trim, and folder/bus cleanup ParamSpecs."""
@@ -290,7 +199,7 @@ def reaper_config_params() -> list[ParamSpec]:
 
 def reaper_strip_silence_config_params() -> list[ParamSpec]:
     """Return REAPER non-destructive Strip Silence ParamSpecs."""
-    return list(_REAPER_STRIP_PARAMS)
+    return build_strip_silence_params("reaper_strip_")
 
 
 def reaper_host_limits(

@@ -81,7 +81,7 @@ def test_all_six_daw_prefs_share_identical_top_section_and_regular_headers(qapp)
             assert isinstance(spin, QDoubleSpinBox)
             assert spin.locale().decimalPoint() == QLocale.c().decimalPoint()
             assert spin.text().startswith("+") and "." in spin.text() and "," not in spin.text()
-            assert getattr(page, "_extra_help_widgets", []) == [tpl_widget]
+            assert tpl_widget in getattr(page, "_extra_help_widgets", [])
     finally:
         dispose_window(dlg)
 
@@ -221,3 +221,385 @@ def test_templates_table_cell_widget_focus_syncs_row_remove_button_and_dawprojec
         assert not remove_btn.isEnabled()
     finally:
         dispose_window(w)
+
+
+def _card_row_labels(card: Any) -> list[str]:
+    from PySide6.QtWidgets import QLabel
+
+    labels: list[str] = []
+    for row in card.row_widgets:
+        lbl = row.findChild(QLabel, "paramRowName")
+        if lbl is not None:
+            labels.append(lbl.text().replace("<b>", "").replace("</b>", ""))
+    return labels
+
+
+def test_all_six_daw_prefs_share_identical_four_cards_and_common_row_positions(qapp):
+    from PySide6.QtWidgets import QCheckBox, QComboBox, QLabel
+    from sessionprepgui.prefs.param_form import SliderSpinWidget
+
+    cfg = build_defaults()
+    dlg = PreferencesDialog(cfg, initial_preset_section="daw_processors.protools")
+    try:
+        for dp_id in ("protools", "dawproject", "reaper", "logic", "studiopro", "cubase"):
+            sec_key = f"daw_processors.{dp_id}"
+            page = dlg._preset_stack.widget(
+                dlg._preset_page_index[id(dlg._preset_items[sec_key])]
+            ).widget()
+            cards = page._section_cards
+            assert list(cards.keys()) == [
+                "General & Mix Templates",
+                "Gain Staging & Bus Calibration",
+                "Routing, Cleanup & Colors",
+                "Strip Silence",
+            ], f"{dp_id} cards mismatch: {list(cards.keys())}"
+
+            # Card 2: identical top 3 common rows across all 6 DAWs; Pan Law only on DAWproject
+            gain_labels = _card_row_labels(cards["Gain Staging & Bus Calibration"])
+            expected_gain = ["Track Gain Method", "Pre-Insert Trim", "Stage Mix Buses (Signal Flow)"]
+            if dp_id == "dawproject":
+                expected_gain.append("Signal-Flow Pan Law (dB)")
+            assert gain_labels == expected_gain, f"{dp_id} Card 2 rows: {gain_labels}"
+            by_key = dict(dlg._cfg_widgets[sec_key])
+            assert f"{dp_id}_apply_trim_gain" not in by_key
+            assert (f"{dp_id}_pan_law_db" in by_key) == (dp_id == "dawproject")
+
+            # Card 3: identical top 3 common rows across all 6 DAWs; Groups/VCAs only on Pro Tools
+            routing_labels = _card_row_labels(cards["Routing, Cleanup & Colors"])
+            expected_routing = [
+                "Auto-route Tracks to Folder Bus",
+                "Clean Up Unused Template Tracks",
+                "Apply Track Colors from SessionPrep Groups",
+            ]
+            if dp_id == "protools":
+                expected_routing.extend([
+                    "Auto-group Folder Tracks",
+                    "Pro Tools Group Type",
+                    "Link Groups to Template VCAs",
+                ])
+            assert routing_labels == expected_routing, f"{dp_id} Card 3 rows: {routing_labels}"
+
+            # Semantic micro-header dividers only where DAW-specific controls exist
+            div_labels = [
+                lbl.text()
+                for lbl in page.findChildren(QLabel, "settingsSubsectionLabel")
+            ]
+            if dp_id == "dawproject":
+                assert div_labels == ["DAWPROJECT PAN LAW"]
+            elif dp_id == "protools":
+                assert div_labels == ["PRO TOOLS GROUPS & VCAS"]
+            else:
+                assert div_labels == []
+
+            # Card 4: uniform Strip Silence sliders & live scope badge on ALL 6 DAWs (incl. Logic & Studio Pro)
+            strip_card = cards["Strip Silence"]
+            scope_cb = by_key[f"{dp_id}_strip_scope"]
+            thr = by_key[f"{dp_id}_strip_threshold_db"]
+            min_dur = by_key[f"{dp_id}_strip_min_duration_ms"]
+            assert isinstance(scope_cb, QComboBox)
+            assert isinstance(thr, SliderSpinWidget) and isinstance(min_dur, SliderSpinWidget)
+            assert (thr.spin.minimum(), thr.spin.maximum()) == (-96.0, -6.0)
+            assert (min_dur.spin.minimum(), min_dur.spin.maximum()) == (10, 10000)
+            assert strip_card._badge_label.text() == "Group Opt-In"
+            scope_cb.setCurrentIndex(scope_cb.findData("off"))
+            assert strip_card._badge_label.text() == "Off" and not thr.isEnabled()
+            scope_cb.setCurrentIndex(scope_cb.findData("all_tracks"))
+            assert strip_card._badge_label.text() == "All Tracks" and thr.isEnabled()
+
+            # Locked controls carry Fixed badge, disabled editor, disabled Reset, active Help
+            fixed_badges = page.findChildren(QLabel, "paramFixedBadge")
+            expected_locked = {
+                "protools": 1, "dawproject": 1, "reaper": 1, "logic": 2, "studiopro": 0, "cubase": 1,
+            }[dp_id]
+            assert len(fixed_badges) == expected_locked
+            for locked_ed in page._extra_help_widgets[1:]:
+                assert isinstance(locked_ed, (QComboBox, QCheckBox))
+                assert not locked_ed.isEnabled()
+                assert locked_ed._param_help_button.isEnabled()
+                if isinstance(locked_ed, QComboBox):
+                    assert locked_ed.property("lockedFixed") is True
+    finally:
+        dispose_window(dlg)
+
+
+def test_protools_group_vca_and_bus_trim_dependent_gating(qapp):
+    from PySide6.QtWidgets import QCheckBox, QComboBox, QLabel
+
+    cfg = build_defaults()
+    dlg = PreferencesDialog(cfg, initial_preset_section="daw_processors.protools")
+    try:
+        pt_page = dlg._preset_stack.widget(
+            dlg._preset_page_index[id(dlg._preset_items["daw_processors.protools"])]
+        ).widget()
+        pt_fields = dict(dlg._cfg_widgets["daw_processors.protools"])
+        auto_cb = pt_fields["protools_auto_group_folders"]
+        type_cb = pt_fields["protools_group_type"]
+        vca_cb = pt_fields["protools_link_template_vcas"]
+        bus_cb = pt_fields["protools_stage_bus_faders"]
+        trim_cb = pt_fields["protools_trim_plugin"]
+        assert isinstance(auto_cb, QCheckBox) and isinstance(type_cb, QComboBox)
+        assert isinstance(vca_cb, QCheckBox) and isinstance(bus_cb, QCheckBox) and isinstance(trim_cb, QComboBox)
+
+        # Unchecking Auto-group disables both Pro Tools Group Type and Link Groups to Template VCAs
+        auto_cb.setChecked(False)
+        assert not type_cb.isEnabled() and not vca_cb.isEnabled()
+        assert type_cb._param_help_button.isEnabled() and vca_cb._param_help_button.isEnabled()
+
+        # Re-checking Auto-group and picking Edit disables only VCA linking with explanatory tooltip
+        auto_cb.setChecked(True)
+        assert type_cb.isEnabled() and vca_cb.isEnabled()
+        type_cb.setCurrentIndex(type_cb.findData("Edit"))
+        assert type_cb.isEnabled() and not vca_cb.isEnabled()
+        assert "Edit-only" in vca_cb.toolTip()
+        type_cb.setCurrentIndex(type_cb.findData("Mix/Edit"))
+        assert vca_cb.isEnabled()
+
+        # Unchecking Stage Mix Buses disables Pre-Insert Trim on Pro Tools while Help stays clickable
+        bus_cb.setChecked(False)
+        assert not trim_cb.isEnabled() and trim_cb._param_help_button.isEnabled()
+        bus_cb.setChecked(True)
+        assert trim_cb.isEnabled()
+
+        # Subsection divider hides automatically when filter hides all Pro Tools Group/VCA rows
+        div = pt_page.findChild(QLabel, "settingsSubsectionLabel").parentWidget()
+        assert not div.isHidden()
+        dlg._preset_filter_edit.setText("protools_apply_track_colors")
+        assert div.isHidden()
+        dlg._preset_filter_edit.clear()
+        assert not div.isHidden()
+    finally:
+        dispose_window(dlg)
+
+
+def test_session_config_locked_rows_show_fixed_subtext_and_hidden_params_roundtrip(qapp):
+    from PySide6.QtWidgets import QLabel, QStackedWidget, QTreeWidget
+    from sessionprepgui.prefs.config_pages import build_config_pages
+
+    cfg = build_defaults()
+    preset = deepcopy(cfg["config_presets"]["Default"])
+    preset["daw_processors"]["protools"]["protools_pan_law_db"] = -4.5
+    preset["daw_processors"]["reaper"]["reaper_pan_law_db"] = -3.0
+    preset["daw_processors"]["reaper"]["reaper_apply_trim_gain"] = False
+    preset["daw_processors"]["logic"]["logic_pan_law_db"] = -4.5
+    preset["daw_processors"]["dawproject"]["dawproject_apply_trim_gain"] = False
+
+    tree, stack = QTreeWidget(), QStackedWidget()
+    widgets_dict: dict[str, Any] = {}
+    pages: dict[str, Any] = {}
+    try:
+        custom = build_config_pages(
+            tree,
+            preset,
+            widgets_dict,
+            lambda _item, pg, key: (stack.addWidget(pg), pages.__setitem__(key or "", pg)),
+            session_local=True,
+        )
+        # Session Config displays "Fixed by <DAW>" subtext on every locked control
+        for dp_id, expected_sub in (
+            ("protools", "Fixed by Pro Tools"),
+            ("dawproject", "Fixed by DAWproject"),
+            ("reaper", "Fixed by REAPER"),
+            ("logic", "Fixed by Logic Pro"),
+            ("cubase", "Fixed by Cubase / Nuendo"),
+        ):
+            pg = pages[f"daw_processors.{dp_id}"]
+            subs = [lbl.text() for lbl in pg.findChildren(QLabel, "paramRowSubtext") if not lbl.isHidden()]
+            assert expected_sub in subs
+
+        # HiddenParamStore preserves legacy hidden values losslessly across read/load
+        saved = read_config_widgets(widgets_dict, custom)
+        assert saved["daw_processors"]["protools"]["protools_pan_law_db"] == pytest.approx(-4.5)
+        assert saved["daw_processors"]["reaper"]["reaper_pan_law_db"] == pytest.approx(-3.0)
+        assert saved["daw_processors"]["reaper"]["reaper_apply_trim_gain"] is False
+        assert saved["daw_processors"]["logic"]["logic_pan_law_db"] == pytest.approx(-4.5)
+        assert saved["daw_processors"]["dawproject"]["dawproject_apply_trim_gain"] is False
+
+        # GUI runtime coerces legacy apply_trim_gain=False & hidden pan_law_db without mutating input
+        raw_flat = {
+            "dawproject_apply_trim_gain": False,
+            "reaper_apply_trim_gain": False,
+            "protools_pan_law_db": -4.5,
+            "reaper_pan_law_db": -3.0,
+            "logic_pan_law_db": -4.5,
+            "dawproject_pan_law_db": -4.5,
+        }
+        coerced = coerce_gui_daw_config(raw_flat)
+        assert coerced["dawproject_apply_trim_gain"] is True
+        assert coerced["reaper_apply_trim_gain"] is True
+        assert coerced["protools_pan_law_db"] == pytest.approx(-3.0)
+        assert coerced["reaper_pan_law_db"] == pytest.approx(0.0)
+        assert coerced["logic_pan_law_db"] == pytest.approx(-3.0)
+        assert coerced["dawproject_pan_law_db"] == pytest.approx(-4.5)
+        assert raw_flat["dawproject_apply_trim_gain"] is False
+        assert raw_flat["reaper_pan_law_db"] == pytest.approx(-3.0)
+    finally:
+        dispose_window(tree)
+        dispose_window(stack)
+
+
+def test_batch_rehydrate_coerces_hidden_gui_daw_flags_without_mutating_state() -> None:
+    from sessionprepgui.batch.manager import BatchManager
+
+    cfg = build_defaults()
+    saved_cfg = deepcopy(cfg["config_presets"]["Default"])
+    saved_cfg["daw_processors"]["dawproject"]["dawproject_apply_trim_gain"] = False
+    saved_cfg["daw_processors"]["reaper"]["reaper_apply_trim_gain"] = False
+    saved_cfg["daw_processors"]["protools"]["protools_pan_law_db"] = -4.5
+    saved_cfg["daw_processors"]["reaper"]["reaper_pan_law_db"] = -3.0
+    saved_cfg["daw_processors"]["logic"]["logic_pan_law_db"] = -6.0
+    state_dict: dict[str, Any] = {
+        "session_config": saved_cfg,
+        "session_groups": [],
+        "source_dir": "",
+        "tracks": [],
+        "daw_state": {},
+        "prepare_state": "none",
+        "transfer_manifest": [],
+    }
+    session = BatchManager(None)._rehydrate_session(state_dict)
+    assert session.config["dawproject_apply_trim_gain"] is True
+    assert session.config["reaper_apply_trim_gain"] is True
+    assert session.config["protools_pan_law_db"] == pytest.approx(-3.0)
+    assert session.config["reaper_pan_law_db"] == pytest.approx(0.0)
+    assert session.config["logic_pan_law_db"] == pytest.approx(-3.0)
+    assert state_dict["session_config"]["daw_processors"]["dawproject"]["dawproject_apply_trim_gain"] is False
+    assert state_dict["session_config"]["daw_processors"]["reaper"]["reaper_pan_law_db"] == pytest.approx(-3.0)
+
+
+def test_protools_edit_vca_tooltip_survives_preset_reference_reload_and_locked_help_caller(qapp) -> None:
+    from PySide6.QtWidgets import QCheckBox, QComboBox, QWidget
+    from sessionprepgui.prefs.config_pages import load_section_widgets
+
+    cfg = build_defaults()
+    dlg = PreferencesDialog(cfg, initial_preset_section="daw_processors.protools")
+    try:
+        pt_widgets = dlg._cfg_widgets["daw_processors.protools"]
+        by_key = dict(pt_widgets)
+        type_cb = by_key["protools_group_type"]
+        vca_cb = by_key["protools_link_template_vcas"]
+        assert isinstance(type_cb, QComboBox) and isinstance(vca_cb, QCheckBox)
+
+        ref_preset = deepcopy(cfg["config_presets"]["Default"])
+        ref_preset["daw_processors"]["protools"]["protools_group_type"] = "Edit"
+        load_section_widgets("daw_processors.protools", pt_widgets, ref_preset, reference_preset=ref_preset)
+
+        assert not vca_cb.isEnabled()
+        name_lbl = vca_cb._param_row_widgets[0]
+        row_container = vca_cb._param_row_container
+        assert "Edit-only" in vca_cb.toolTip()
+        assert "Edit-only" in name_lbl.toolTip()
+        assert "Edit-only" in row_container.toolTip()
+
+        type_cb.setCurrentIndex(type_cb.findData("Mix/Edit"))
+        assert vca_cb.isEnabled()
+        assert "Edit-only" not in vca_cb.toolTip()
+        assert "Preset:" in vca_cb.toolTip()
+
+        # F1 / open_help_for_focused on a locked disabled row uses row_container as focus-restore caller
+        pt_page = dlg._preset_stack.widget(
+            dlg._preset_page_index[id(dlg._preset_items["daw_processors.protools"])]
+        ).widget()
+        locked_ed = pt_page._extra_help_widgets[1]
+        assert not locked_ed.isEnabled()
+        dlg._preset_help_ctrl.select_row("daw_processors.protools", locked_ed._param_spec, locked_ed)
+        dlg._preset_help_ctrl.open_help_for_focused()
+        assert isinstance(dlg._preset_help_ctrl._last_caller, QWidget)
+        assert dlg._preset_help_ctrl._last_caller is locked_ed._param_row_container
+    finally:
+        dispose_window(dlg)
+
+
+def test_all_daw_prefs_comboboxes_open_downwards_regardless_of_selected_index(qapp) -> None:
+    from PySide6.QtCore import QPoint
+    from PySide6.QtWidgets import QComboBox, QStackedWidget, QStyle, QStyleOptionComboBox, QTreeWidget
+    from sessionprepgui.prefs.config_pages import build_config_pages
+    from sessionprepgui.theme import apply_dark_theme
+
+    cfg = build_defaults()
+    dlg = PreferencesDialog(cfg, initial_preset_section="daw_processors.dawproject")
+    apply_dark_theme(dlg)
+    dlg.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+    screen = qapp.primaryScreen()
+    avail = screen.availableGeometry() if screen is not None else None
+    if avail is not None:
+        dlg.resize(min(1200, avail.width()), min(560, max(360, avail.height() - 180)))
+        dlg.move(avail.left(), avail.top())
+    else:
+        dlg.resize(1200, 560)
+        dlg.move(0, 0)
+    dlg.show()
+    qapp.processEvents()
+    try:
+        for dp_id in ("protools", "dawproject", "reaper", "logic", "studiopro", "cubase"):
+            sec_key = f"daw_processors.{dp_id}"
+            item = dlg._preset_items[sec_key]
+            dlg._preset_tree.setCurrentItem(item)
+            qapp.processEvents()
+            scroll = dlg._preset_stack.widget(dlg._preset_page_index[id(item)])
+            for key, widget in dlg._cfg_widgets[sec_key]:
+                if not isinstance(widget, QComboBox):
+                    continue
+                scroll.ensureWidgetVisible(widget, 0, 120)
+                qapp.processEvents()
+                opt = QStyleOptionComboBox()
+                widget.initStyleOption(opt)
+                assert widget.style().styleHint(QStyle.StyleHint.SH_ComboBox_Popup, opt, widget) == 0, (
+                    f"{dp_id}.{key} must use downward dropdown list mode (SH_ComboBox_Popup == 0)"
+                )
+                for idx in sorted({0, min(1, widget.count() - 1), widget.count() - 1}):
+                    widget.setCurrentIndex(idx)
+                    qapp.processEvents()
+                    box_bottom = widget.mapToGlobal(QPoint(0, widget.height())).y()
+                    widget.showPopup()
+                    qapp.processEvents()
+                    popup_top = widget.view().window().y()
+                    widget.hidePopup()
+                    qapp.processEvents()
+                    assert box_bottom - 2 <= popup_top <= box_bottom + 2, (
+                        f"{dp_id}.{key} (idx={idx}) not attached below box: popup_top={popup_top}, box_bottom={box_bottom}"
+                    )
+
+        # Inline stylesheet override on a QComboBox (e.g. uncached AAX warning) still drops downwards
+        pt_trim = dict(dlg._cfg_widgets["daw_processors.protools"])["protools_trim_plugin"]
+        assert isinstance(pt_trim, QComboBox)
+        pt_trim.setStyleSheet("QComboBox { border: 1px solid #ffaa00; color: #ffaa00; }")
+        opt = QStyleOptionComboBox()
+        pt_trim.initStyleOption(opt)
+        assert pt_trim.style().styleHint(QStyle.StyleHint.SH_ComboBox_Popup, opt, pt_trim) == 0
+
+        # Width-capped QComboBox widens its downward popup to fit longer items and shrinks back when refilled
+        capped = QComboBox(dlg)
+        capped.setMaximumWidth(140)
+        capped.setGeometry(20, 20, 140, 24)
+        capped.addItems(["Short", "Cubase / Nuendo — Hybrid Mix Template"])
+        capped.setCurrentIndex(1)
+        capped.show()
+        qapp.processEvents()
+        capped.showPopup()
+        qapp.processEvents()
+        assert capped.view().window().width() > capped.width()
+        assert capped.view().viewport().width() >= capped.view().sizeHintForColumn(0)
+        capped.hidePopup()
+        capped.clear()
+        capped.addItems(["Short", "Tiny"])
+        capped.showPopup()
+        qapp.processEvents()
+        assert capped.view().window().width() == capped.width()
+        capped.hidePopup()
+    finally:
+        dispose_window(dlg)
+
+    # Phase 2 Session Config (session_local=True) comboboxes also use SH_ComboBox_Popup == 0
+    tree, stack = QTreeWidget(), QStackedWidget()
+    apply_dark_theme(stack)
+    widgets_dict: dict[str, Any] = {}
+    try:
+        build_config_pages(tree, cfg["config_presets"]["Default"], widgets_dict, lambda _i, pg, _k: stack.addWidget(pg), session_local=True)
+        for _key, widget in widgets_dict["daw_processors.dawproject"]:
+            if isinstance(widget, QComboBox):
+                opt = QStyleOptionComboBox()
+                widget.initStyleOption(opt)
+                assert widget.style().styleHint(QStyle.StyleHint.SH_ComboBox_Popup, opt, widget) == 0
+    finally:
+        dispose_window(tree)
+        dispose_window(stack)

@@ -906,6 +906,7 @@ class DawProjectDawProcessor(DawProcessor):
             config.get("dawproject_strip_scope", STRIP_SCOPE_GROUP_OPT_IN) or STRIP_SCOPE_GROUP_OPT_IN
         )
         self._strip_params = StripSilenceParams.from_mapping(config, prefix="dawproject_strip_")
+        self._apply_track_colors: bool = bool(config.get("dawproject_apply_track_colors", True))
 
     # ── Lifecycle ──────────────────────────────────────────────────────
 
@@ -1117,10 +1118,16 @@ class DawProjectDawProcessor(DawProcessor):
         try:
             if self._is_blank_project:
                 dp_state = session.daw_state.get(self.id, {})
+                apply_colors = bool(
+                    (session.config or {}).get(
+                        "dawproject_apply_track_colors", getattr(self, "_apply_track_colors", True)
+                    )
+                )
                 raw_blank = build_blank_dawproject_bytes(
                     session,
                     list(dp_state.get("folders") or ()),
                     project_name=session.project_name,
+                    apply_track_colors=apply_colors,
                 )
                 template = zipfile.ZipFile(io.BytesIO(raw_blank))
             else:
@@ -1591,6 +1598,12 @@ class DawProjectDawProcessor(DawProcessor):
         self, group_name: str | None, session: SessionContext,
     ) -> str | None:
         """Return ``#rrggbb`` for the track's group color, or ``None``."""
+        if not bool(
+            (session.config or {}).get(
+                "dawproject_apply_track_colors", getattr(self, "_apply_track_colors", True)
+            )
+        ):
+            return None
         if not group_name:
             return None
         groups = session.config.get("gui", {}).get("groups", [])

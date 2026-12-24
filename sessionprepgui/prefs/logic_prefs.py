@@ -2,14 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
-
-from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QCheckBox, QComboBox, QHBoxLayout, QLabel, QWidget
+from PySide6.QtWidgets import QWidget
 
 from sessionpreplib.models import ParamHelp, ParamSpec
 
-from .protools_prefs import _set_param_row_enabled
+from .param_form import build_locked_param_row
 from .templates_table import DawTemplatesTableWidget, TemplateTableSpec
 
 _LOGIC_TEMPLATES_SPEC = ParamSpec(
@@ -55,39 +52,32 @@ class LogicTemplatesWidget(DawTemplatesTableWidget):
         )
 
 
-def build_logic_trim_info_row() -> QWidget:
-    """Read-only info row identifying Logic's built-in Apple Utility -> Gain plugin."""
-    row = QWidget()
-    h = QHBoxLayout(row)
-    h.setContentsMargins(0, 2, 0, 2)
-    h.setSpacing(8)
-    lbl = QLabel("Bus / Slot 1 Trim")
-    val = QLabel("Apple Utility \u2192 Gain (built-in \u00b7 Mono & Stereo)")
-    val.setStyleSheet("color: #b8b8b8;")
-    val.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-    h.addWidget(lbl)
-    h.addStretch(1)
-    h.addWidget(val)
-    return row
+_LOGIC_TRIM_LOCKED_SPEC = ParamSpec(
+    key="logic_trim_plugin_locked",
+    type=str,
+    default="Apple Utility \u2192 Gain (Built-in)",
+    label="Pre-Insert Trim",
+    group="Gain Staging & Bus Calibration",
+    help=ParamHelp(
+        summary="Logic Pro always uses Apple's built-in Utility \u2192 Gain plugin in Slot 1 (Mono & Stereo).",
+        what_it_controls=(
+            "Logic Pro ships with Apple's built-in Utility \u2192 Gain plugin (\u221296..+24 dB continuous "
+            "float), so SessionPrep uses it directly for Summing Stack / Aux bus calibration and for "
+            "audio tracks whenever Track Gain Method is set to Pre-Insert Trim."
+        ),
+        interactions=(
+            "Requires zero third-party plugins and works across every Logic Pro installation.",
+        ),
+        impact_scope="phase3",
+    ),
+)
 
 
-def install_logic_trim_wiring(widgets: list[tuple[str, QWidget]]) -> Callable[[], None]:
-    """Enable ``logic_apply_trim_gain`` whenever bus staging or Slot 1 Utility -> Gain track method is active."""
-    by_key = dict(widgets)
-    method_combo = by_key.get("logic_track_gain_method")
-    apply_cb = by_key.get("logic_apply_trim_gain")
-    bus_cb = by_key.get("logic_stage_bus_faders")
-
-    def _sync() -> None:
-        if not isinstance(apply_cb, QCheckBox):
-            return
-        method = str(method_combo.currentData() or "clip_gain") if isinstance(method_combo, QComboBox) else "clip_gain"
-        bus_on = isinstance(bus_cb, QCheckBox) and bus_cb.isChecked()
-        _set_param_row_enabled(apply_cb, (method == "trim") or bus_on)
-
-    if isinstance(method_combo, QComboBox):
-        method_combo.currentIndexChanged.connect(lambda _i: _sync())
-    if isinstance(bus_cb, QCheckBox):
-        bus_cb.toggled.connect(lambda _c: _sync())
-    _sync()
-    return _sync
+def build_logic_trim_locked_row(*, session_local: bool = False) -> tuple[QWidget, QWidget]:
+    """Build the locked Fusion row for Logic Pro's built-in Apple Utility -> Gain stage."""
+    return build_locked_param_row(
+        _LOGIC_TRIM_LOCKED_SPEC,
+        daw_name="Logic Pro",
+        fixed_value_text="Apple Utility \u2192 Gain (Built-in)",
+        session_local=session_local,
+    )

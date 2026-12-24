@@ -77,8 +77,8 @@ def test_protools_ptsl_drawer_auto_collapses_in_offline_and_expands_in_hybrid(qa
         assert list(pt_page_d._section_cards.keys()) == [
             "General & Mix Templates",
             "Gain Staging & Bus Calibration",
-            "Routing, Groups & Cleanup",
-            "Strip Silence (Subclip Placement)",
+            "Routing, Cleanup & Colors",
+            "Strip Silence",
         ]
         assert pt_page_d._ptsl_section_card is None
         pt_fields_d = dict(dlg_default._cfg_widgets["daw_processors.protools"])
@@ -98,8 +98,8 @@ def test_protools_ptsl_drawer_auto_collapses_in_offline_and_expands_in_hybrid(qa
         assert list(pt_page._section_cards.keys()) == [
             "General & Mix Templates",
             "Gain Staging & Bus Calibration",
-            "Routing, Groups & Cleanup",
-            "Strip Silence (Subclip Placement)",
+            "Routing, Cleanup & Colors",
+            "Strip Silence",
             "PTSL Connection Settings",
         ]
 

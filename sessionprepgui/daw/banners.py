@@ -243,7 +243,7 @@ def build_compact_daw_summary(spec: CompactSummarySpec) -> tuple[str, str]:
     row_html = "".join(
         f'<div style="margin-top:2px;">'
         f'<span style="color:{COLORS["metadata"]};">{escape(label)}:</span> '
-        f'<span style="color:{COLORS["text"]};">{escape(val)}</span></div>'
+        f'<span style="color:{COLORS["text"]};">{escape(val).replace(chr(10), "<br/>")}</span></div>'
         for label, val in rows
         if val
     )

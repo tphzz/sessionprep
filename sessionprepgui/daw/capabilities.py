@@ -57,31 +57,23 @@ class DawUiCapabilities:
         return self.default_gain_col_label
 
     def folder_tree_headers(self, *, is_blank_project: bool = False) -> list[str]:
-        """Return 4-column folder tree headers matching the active DAW family."""
+        """Return unified 4-column folder tree headers matching the active DAW family."""
+        col3 = "Routing & Color" if is_blank_project else "Routing & Status"
         if self.mode == "reaper":
-            if is_blank_project:
-                return ["Folder / Track", "Folder / Bus", "Slot 1 Trim (JSFX)", "Routing & Color"]
-            return ["Folder / Track", "Folder / Bus", "Slot 1 Trim (JSFX / VST3)", "Routing & VCA"]
+            col2 = "Slot 1 Trim (JSFX)" if is_blank_project else "Slot 1 Trim (JSFX / VST3)"
+            return ["Folder / Track", "Bus / Role", col2, col3]
         if self.mode == "logic":
-            if is_blank_project:
-                return ["Stack / Track", "Stack / Bus", "Slot 1 Trim (Utility \u2192 Gain)", "Routing & Color"]
-            return ["Stack / Track", "Stack / Bus", "Slot 1 Trim (Utility \u2192 Gain)", "Routing & Bus"]
+            return ["Stack / Track", "Bus / Role", "Slot 1 Trim (Utility \u2192 Gain)", col3]
         if self.mode == "studiopro":
-            if is_blank_project:
-                return ["Folder / Track", "Bus Folder", "Pre-Insert Trim", "Routing & Color"]
-            return ["Folder / Track", "Folder / Bus", "Pre-Insert Trim (InputFX / Mixtool)", "Routing & Bus"]
+            col2 = "Pre-Insert Trim" if is_blank_project else "Pre-Insert Trim (Input Trim / Mixtool)"
+            return ["Folder / Track", "Bus / Role", col2, col3]
         if self.mode == "cubase":
-            if is_blank_project:
-                return ["Folder / Track", "Folder / Bus", "Pre-Gain (Channel Strip)", "Routing & Color"]
-            return ["Folder / Track", "Folder / Bus", "Pre-Gain (Channel Strip)", "Routing & Bus"]
+            return ["Folder / Track", "Bus / Role", "Pre-Gain (Channel Strip)", col3]
         if self.mode == "dawproject":
-            if is_blank_project:
-                return ["Folder / Track", "Submix Bus", "Slot 1 Trim (VST3)", "Output & Color"]
-            return ["Folder / Track", "Bus Channel", "Slot 1 Trim (VST3)", "Output Routing"]
+            return ["Folder / Track", "Bus / Role", "Slot 1 Trim (VST3)", col3]
         if self.mode == "protools":
-            if is_blank_project:
-                return ["Folder / Track", "Input Bus", "Planned Group", "Output & Color"]
-            return ["Folder / Track", "Input Bus", "Planned Group & VCA", "Output Routing"]
+            col2 = "Planned Group" if is_blank_project else "Planned Group & VCA"
+            return ["Folder / Track", "Bus / Role", col2, col3]
         return ["Folder / Track"]
 
 
@@ -216,8 +208,30 @@ def capabilities_for_processor(processor: Any) -> DawUiCapabilities:
     return capabilities_for_mode(daw_mode_for_processor(processor))
 
 
+_HIDDEN_ALWAYS_TRUE_TRIM_KEYS: tuple[str, ...] = (
+    "dawproject_apply_trim_gain",
+    "reaper_apply_trim_gain",
+    "logic_apply_trim_gain",
+    "studiopro_apply_trim_gain",
+    "cubase_apply_trim_gain",
+)
+
+_HIDDEN_DEFAULT_PAN_LAW_DB: dict[str, float] = {
+    "protools_pan_law_db": -3.0,
+    "reaper_pan_law_db": 0.0,
+    "logic_pan_law_db": -3.0,
+}
+
+
 def coerce_gui_daw_config(flat: dict[str, Any]) -> dict[str, Any]:
-    """Coerce hidden Pro Tools PTSL backend to ``offline_ptx`` for GUI runtime without mutating *flat*."""
+    """Coerce hidden GUI-retired DAW flags (PTSL, apply_trim_gain, auto-detected pan laws) without mutating *flat*."""
+    updates: dict[str, Any] = {}
     if not _protools_mod.PROTOOLS_PTSL_UI_ENABLED and flat.get("protools_transfer_backend") != "offline_ptx":
-        return {**flat, "protools_transfer_backend": "offline_ptx"}
-    return flat
+        updates["protools_transfer_backend"] = "offline_ptx"
+    for key in _HIDDEN_ALWAYS_TRUE_TRIM_KEYS:
+        if flat.get(key) is False:
+            updates[key] = True
+    for key, default_db in _HIDDEN_DEFAULT_PAN_LAW_DB.items():
+        if key in flat and flat.get(key) != default_db:
+            updates[key] = default_db
+    return {**flat, **updates} if updates else flat

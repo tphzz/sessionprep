@@ -202,7 +202,10 @@ def test_preferences_exposes_all_6_dawproject_params_and_preserves_widgets():
         dp_widgets = dlg._cfg_widgets.get("daw_processors.dawproject", [])
         keys = [k for k, _w in dp_widgets]
         for spec in dawproject_config_params():
-            assert spec.key in keys
+            if spec.gui_hidden:
+                assert spec.key not in keys
+            else:
+                assert spec.key in keys
         assert "dawproject" in dlg._cfg_daw_custom_widgets
         nav_labels = [item.text(0) for item in dlg._preset_items.values()]
         assert "DAWproject" in nav_labels
@@ -234,22 +237,23 @@ def test_dawproject_routing_tree_nested_basic_folder_and_unity_table(tmp_path):
         table_ctrl.populate_setup_table()
 
         assert ctrl.page.setup_table.horizontalHeaderItem(4).text() == "Slot 1 Trim"
-        assert ctrl.page.setup_table.item(0, 4).text() == "0.0 dB"
-        assert ctrl.page.setup_table.item(0, 5).text() == "0.0 dB"
-        assert "TrackControl (0 dB)" in ctrl.page.ptx_summary_label.text()
-        assert "TrackControl (unity 0.0 dB" in ctrl.page.ptx_summary_label.toolTip()
+        # GUI runtime coerces legacy hidden apply_trim_gain=False to True so calibrated trim applies
+        assert ctrl.page.setup_table.item(0, 4).text() == "+8.0 dB"
+        assert ctrl.page.setup_table.item(0, 5).text() == "-8.0 dB"
+        assert "TrackControl" in ctrl.page.ptx_summary_label.text()
+        assert "TrackControl (calibrated" in ctrl.page.ptx_summary_label.toolTip()
         assert ctrl.page.no_donor_banner.isHidden()
 
         vox_item = ctrl.page.folder_tree.topLevelItem(0)
         sub_item = vox_item.child(0)
         eb_item = ctrl.page.folder_tree.topLevelItem(1)
         # Parent VOX has 0 direct tracks but populated child Sub-Vox -> must NOT be marked pruned!
-        assert "pruned" not in vox_item.text(3)
-        assert "pruned" in eb_item.text(3)
+        assert "pruned" not in vox_item.text(3).lower()
+        assert "pruned (empty)" in eb_item.text(3).lower()
         # Track inside Basic folder Sub-Vox resolves human-readable ancestor channel name "VOX", not raw ID "ch_vox"
         child_trk = sub_item.child(0)
-        assert child_trk.text(2) == "TrackControl (VST3, 0.0 dB)"
-        assert child_trk.text(3) == "Route \u2192 Ch: VOX"
+        assert child_trk.text(2) == "TrackControl (+8.0 dB)"
+        assert child_trk.text(3) == "\u2192 Bus: VOX"
 
         seen_daw: list[str] = []
         ctrl.edit_daw_config_requested.connect(seen_daw.append)
@@ -409,8 +413,8 @@ def test_dawproject_graduated_default_per_track_tree_db_and_clip_gain_gui_mode(t
         assert "Trim + Fader \u00b7 TrackControl \u00b7" in ctrl.page.ptx_summary_label.text()
         assert "TrackControl (calibrated" in ctrl.page.ptx_summary_label.toolTip()
         vox_item = ctrl.page.folder_tree.topLevelItem(0)
-        assert vox_item.text(2) == "Children: TrackControl (VST3, calibrated)"
-        assert vox_item.child(0).text(2) == "TrackControl (VST3, +8.0 dB)"
+        assert vox_item.text(2) == "Children: TrackControl (calibrated)"
+        assert vox_item.child(0).text(2) == "TrackControl (+8.0 dB)"
 
         # Switch to Clip Gain track gain method (leaves audio tracks clean without Slot 1 Trim)
         dp_cfg = state.config["config_presets"]["Default"]["daw_processors"]["dawproject"]
@@ -423,7 +427,7 @@ def test_dawproject_graduated_default_per_track_tree_db_and_clip_gain_gui_mode(t
         assert ctrl.page.setup_table.item(0, 4).text() == "+8.0 dB"
         assert ctrl.page.setup_table.item(0, 5).text() == "-8.0 dB"
         assert "Trim Off" in ctrl.page.ptx_summary_label.text()
-        assert ctrl.page.folder_tree.topLevelItem(0).text(2) == "Insert off (Clip Gain)"
+        assert ctrl.page.folder_tree.topLevelItem(0).text(2) == "Clip Gain"
         assert ctrl.page.folder_tree.topLevelItem(0).child(0).text(2) == "\u2014"
 
         # Session Gain Staging: Off suppresses audio track Slot 1 Trim and leaves calibrated tracks untouched

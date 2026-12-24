@@ -134,19 +134,20 @@ PARAM_GROUP_REGISTRY: dict[str, str] = {
     "protools_trim_plugin": "Gain Staging & Bus Calibration",
     "protools_stage_bus_faders": "Gain Staging & Bus Calibration",
     "protools_pan_law_db": "Gain Staging & Bus Calibration",
-    "protools_auto_route_folders": "Routing, Groups & Cleanup",
-    "protools_auto_group_folders": "Routing, Groups & Cleanup",
-    "protools_link_template_vcas": "Routing, Groups & Cleanup",
-    "protools_group_type": "Routing, Groups & Cleanup",
-    "protools_remove_unused_aux_tracks": "Routing, Groups & Cleanup",
-    "protools_strip_scope": "Strip Silence (Subclip Placement)",
-    "protools_strip_threshold_db": "Strip Silence (Subclip Placement)",
-    "protools_strip_min_duration_ms": "Strip Silence (Subclip Placement)",
-    "protools_strip_start_pad_ms": "Strip Silence (Subclip Placement)",
-    "protools_strip_end_pad_ms": "Strip Silence (Subclip Placement)",
-    "protools_strip_micro_fade_ms": "Strip Silence (Subclip Placement)",
-    "protools_strip_detection_ref": "Strip Silence (Subclip Placement)",
-    "protools_strip_all_silent_policy": "Strip Silence (Subclip Placement)",
+    "protools_auto_route_folders": "Routing, Cleanup & Colors",
+    "protools_remove_unused_aux_tracks": "Routing, Cleanup & Colors",
+    "protools_apply_track_colors": "Routing, Cleanup & Colors",
+    "protools_auto_group_folders": "Routing, Cleanup & Colors",
+    "protools_group_type": "Routing, Cleanup & Colors",
+    "protools_link_template_vcas": "Routing, Cleanup & Colors",
+    "protools_strip_scope": "Strip Silence",
+    "protools_strip_threshold_db": "Strip Silence",
+    "protools_strip_min_duration_ms": "Strip Silence",
+    "protools_strip_start_pad_ms": "Strip Silence",
+    "protools_strip_end_pad_ms": "Strip Silence",
+    "protools_strip_micro_fade_ms": "Strip Silence",
+    "protools_strip_detection_ref": "Strip Silence",
+    "protools_strip_all_silent_policy": "Strip Silence",
     "protools_temp_dir": "PTSL Connection Settings",
     "protools_company_name": "PTSL Connection Settings",
     "protools_application_name": "PTSL Connection Settings",
@@ -158,94 +159,95 @@ PARAM_GROUP_REGISTRY: dict[str, str] = {
     "dawproject_enabled": "General & Mix Templates",
     "dawproject_project_dir": "General & Mix Templates",
     "dawproject_enable_blank_project": "General & Mix Templates",
-    "dawproject_track_gain_method": "Gain Staging & Slot 1 VST3 Trim",
-    "dawproject_trim_plugin": "Gain Staging & Slot 1 VST3 Trim",
-    "dawproject_apply_trim_gain": "Gain Staging & Slot 1 VST3 Trim",
-    "dawproject_stage_bus_faders": "Bus Staging & Cleanup",
-    "dawproject_pan_law_db": "Bus Staging & Cleanup",
-    "dawproject_remove_unused_buses": "Bus Staging & Cleanup",
-    "dawproject_strip_scope": "Strip Silence (Subclip Placement)",
-    "dawproject_strip_threshold_db": "Strip Silence (Subclip Placement)",
-    "dawproject_strip_min_duration_ms": "Strip Silence (Subclip Placement)",
-    "dawproject_strip_start_pad_ms": "Strip Silence (Subclip Placement)",
-    "dawproject_strip_end_pad_ms": "Strip Silence (Subclip Placement)",
-    "dawproject_strip_micro_fade_ms": "Strip Silence (Subclip Placement)",
-    "dawproject_strip_detection_ref": "Strip Silence (Subclip Placement)",
-    "dawproject_strip_all_silent_policy": "Strip Silence (Subclip Placement)",
+    "dawproject_track_gain_method": "Gain Staging & Bus Calibration",
+    "dawproject_trim_plugin": "Gain Staging & Bus Calibration",
+    "dawproject_apply_trim_gain": "Gain Staging & Bus Calibration",
+    "dawproject_stage_bus_faders": "Gain Staging & Bus Calibration",
+    "dawproject_pan_law_db": "Gain Staging & Bus Calibration",
+    "dawproject_remove_unused_buses": "Routing, Cleanup & Colors",
+    "dawproject_apply_track_colors": "Routing, Cleanup & Colors",
+    "dawproject_strip_scope": "Strip Silence",
+    "dawproject_strip_threshold_db": "Strip Silence",
+    "dawproject_strip_min_duration_ms": "Strip Silence",
+    "dawproject_strip_start_pad_ms": "Strip Silence",
+    "dawproject_strip_end_pad_ms": "Strip Silence",
+    "dawproject_strip_micro_fade_ms": "Strip Silence",
+    "dawproject_strip_detection_ref": "Strip Silence",
+    "dawproject_strip_all_silent_policy": "Strip Silence",
     # REAPER
     "reaper_enabled": "General & Mix Templates",
     "reaper_project_dir": "General & Mix Templates",
     "reaper_enable_blank_project": "General & Mix Templates",
-    "reaper_track_gain_method": "Gain Staging & Slot 1 Trim (JSFX / VST3)",
-    "reaper_trim_plugin": "Gain Staging & Slot 1 Trim (JSFX / VST3)",
-    "reaper_apply_trim_gain": "Gain Staging & Slot 1 Trim (JSFX / VST3)",
-    "reaper_stage_bus_faders": "Folder, Bus & VCA Cleanup",
-    "reaper_pan_law_db": "Folder, Bus & VCA Cleanup",
-    "reaper_remove_empty_folders": "Folder, Bus & VCA Cleanup",
-    "reaper_apply_track_colors": "Folder, Bus & VCA Cleanup",
-    "reaper_strip_scope": "Strip Silence (Subclip Placement)",
-    "reaper_strip_threshold_db": "Strip Silence (Subclip Placement)",
-    "reaper_strip_min_duration_ms": "Strip Silence (Subclip Placement)",
-    "reaper_strip_start_pad_ms": "Strip Silence (Subclip Placement)",
-    "reaper_strip_end_pad_ms": "Strip Silence (Subclip Placement)",
-    "reaper_strip_micro_fade_ms": "Strip Silence (Subclip Placement)",
-    "reaper_strip_detection_ref": "Strip Silence (Subclip Placement)",
-    "reaper_strip_all_silent_policy": "Strip Silence (Subclip Placement)",
+    "reaper_track_gain_method": "Gain Staging & Bus Calibration",
+    "reaper_trim_plugin": "Gain Staging & Bus Calibration",
+    "reaper_apply_trim_gain": "Gain Staging & Bus Calibration",
+    "reaper_stage_bus_faders": "Gain Staging & Bus Calibration",
+    "reaper_pan_law_db": "Gain Staging & Bus Calibration",
+    "reaper_remove_empty_folders": "Routing, Cleanup & Colors",
+    "reaper_apply_track_colors": "Routing, Cleanup & Colors",
+    "reaper_strip_scope": "Strip Silence",
+    "reaper_strip_threshold_db": "Strip Silence",
+    "reaper_strip_min_duration_ms": "Strip Silence",
+    "reaper_strip_start_pad_ms": "Strip Silence",
+    "reaper_strip_end_pad_ms": "Strip Silence",
+    "reaper_strip_micro_fade_ms": "Strip Silence",
+    "reaper_strip_detection_ref": "Strip Silence",
+    "reaper_strip_all_silent_policy": "Strip Silence",
     # Logic Pro
     "logic_enabled": "General & Mix Templates",
     "logic_project_dir": "General & Mix Templates",
     "logic_enable_blank_project": "General & Mix Templates",
-    "logic_track_gain_method": "Gain Staging & Slot 1 Trim (Apple Utility \u2192 Gain)",
-    "logic_apply_trim_gain": "Gain Staging & Slot 1 Trim (Apple Utility \u2192 Gain)",
-    "logic_stage_bus_faders": "Stacks, Buses & Cleanup",
-    "logic_pan_law_db": "Stacks, Buses & Cleanup",
-    "logic_hide_unused_stacks": "Stacks, Buses & Cleanup",
-    "logic_apply_track_colors": "Stacks, Buses & Cleanup",
-    "logic_strip_scope": "Strip Silence (Non-Destructive Subclips)",
-    "logic_strip_threshold_db": "Strip Silence (Non-Destructive Subclips)",
-    "logic_strip_min_duration_ms": "Strip Silence (Non-Destructive Subclips)",
-    "logic_strip_start_pad_ms": "Strip Silence (Non-Destructive Subclips)",
-    "logic_strip_end_pad_ms": "Strip Silence (Non-Destructive Subclips)",
-    "logic_strip_micro_fade_ms": "Strip Silence (Non-Destructive Subclips)",
-    "logic_strip_detection_ref": "Strip Silence (Non-Destructive Subclips)",
-    "logic_strip_all_silent_policy": "Strip Silence (Non-Destructive Subclips)",
+    "logic_track_gain_method": "Gain Staging & Bus Calibration",
+    "logic_apply_trim_gain": "Gain Staging & Bus Calibration",
+    "logic_stage_bus_faders": "Gain Staging & Bus Calibration",
+    "logic_pan_law_db": "Gain Staging & Bus Calibration",
+    "logic_hide_unused_stacks": "Routing, Cleanup & Colors",
+    "logic_apply_track_colors": "Routing, Cleanup & Colors",
+    "logic_strip_scope": "Strip Silence",
+    "logic_strip_threshold_db": "Strip Silence",
+    "logic_strip_min_duration_ms": "Strip Silence",
+    "logic_strip_start_pad_ms": "Strip Silence",
+    "logic_strip_end_pad_ms": "Strip Silence",
+    "logic_strip_micro_fade_ms": "Strip Silence",
+    "logic_strip_detection_ref": "Strip Silence",
+    "logic_strip_all_silent_policy": "Strip Silence",
     # Fender Studio Pro
     "studiopro_enabled": "General & Mix Templates",
     "studiopro_project_dir": "General & Mix Templates",
     "studiopro_enable_blank_project": "General & Mix Templates",
-    "studiopro_track_gain_method": "Gain Staging & Pre-Insert Trim (InputFX / Mixtool)",
-    "studiopro_trim_plugin": "Gain Staging & Pre-Insert Trim (InputFX / Mixtool)",
-    "studiopro_apply_trim_gain": "Gain Staging & Pre-Insert Trim (InputFX / Mixtool)",
-    "studiopro_stage_bus_faders": "Folders, Buses & Cleanup",
-    "studiopro_auto_route_folders": "Folders, Buses & Cleanup",
-    "studiopro_remove_empty_folders": "Folders, Buses & Cleanup",
-    "studiopro_apply_track_colors": "Folders, Buses & Cleanup",
-    "studiopro_strip_scope": "Strip Silence (Non-Destructive Subclips)",
-    "studiopro_strip_threshold_db": "Strip Silence (Non-Destructive Subclips)",
-    "studiopro_strip_min_duration_ms": "Strip Silence (Non-Destructive Subclips)",
-    "studiopro_strip_start_pad_ms": "Strip Silence (Non-Destructive Subclips)",
-    "studiopro_strip_end_pad_ms": "Strip Silence (Non-Destructive Subclips)",
-    "studiopro_strip_micro_fade_ms": "Strip Silence (Non-Destructive Subclips)",
-    "studiopro_strip_detection_ref": "Strip Silence (Non-Destructive Subclips)",
-    "studiopro_strip_all_silent_policy": "Strip Silence (Non-Destructive Subclips)",
+    "studiopro_track_gain_method": "Gain Staging & Bus Calibration",
+    "studiopro_trim_plugin": "Gain Staging & Bus Calibration",
+    "studiopro_apply_trim_gain": "Gain Staging & Bus Calibration",
+    "studiopro_stage_bus_faders": "Gain Staging & Bus Calibration",
+    "studiopro_auto_route_folders": "Routing, Cleanup & Colors",
+    "studiopro_remove_empty_folders": "Routing, Cleanup & Colors",
+    "studiopro_apply_track_colors": "Routing, Cleanup & Colors",
+    "studiopro_strip_scope": "Strip Silence",
+    "studiopro_strip_threshold_db": "Strip Silence",
+    "studiopro_strip_min_duration_ms": "Strip Silence",
+    "studiopro_strip_start_pad_ms": "Strip Silence",
+    "studiopro_strip_end_pad_ms": "Strip Silence",
+    "studiopro_strip_micro_fade_ms": "Strip Silence",
+    "studiopro_strip_detection_ref": "Strip Silence",
+    "studiopro_strip_all_silent_policy": "Strip Silence",
     # Cubase / Nuendo
     "cubase_enabled": "General & Mix Templates",
     "cubase_project_dir": "General & Mix Templates",
     "cubase_enable_blank_project": "General & Mix Templates",
-    "cubase_track_gain_method": "Gain Staging & Pre-Gain (Channel Strip)",
-    "cubase_apply_trim_gain": "Gain Staging & Pre-Gain (Channel Strip)",
-    "cubase_stage_bus_faders": "Folders, Buses & Cleanup",
-    "cubase_auto_route_folders": "Folders, Buses & Cleanup",
-    "cubase_remove_empty_folders": "Folders, Buses & Cleanup",
-    "cubase_apply_track_colors": "Folders, Buses & Cleanup",
-    "cubase_strip_scope": "Strip Silence (Subclip Placement)",
-    "cubase_strip_threshold_db": "Strip Silence (Subclip Placement)",
-    "cubase_strip_min_duration_ms": "Strip Silence (Subclip Placement)",
-    "cubase_strip_start_pad_ms": "Strip Silence (Subclip Placement)",
-    "cubase_strip_end_pad_ms": "Strip Silence (Subclip Placement)",
-    "cubase_strip_micro_fade_ms": "Strip Silence (Subclip Placement)",
-    "cubase_strip_detection_ref": "Strip Silence (Subclip Placement)",
-    "cubase_strip_all_silent_policy": "Strip Silence (Subclip Placement)",
+    "cubase_track_gain_method": "Gain Staging & Bus Calibration",
+    "cubase_apply_trim_gain": "Gain Staging & Bus Calibration",
+    "cubase_stage_bus_faders": "Gain Staging & Bus Calibration",
+    "cubase_auto_route_folders": "Routing, Cleanup & Colors",
+    "cubase_remove_empty_folders": "Routing, Cleanup & Colors",
+    "cubase_apply_track_colors": "Routing, Cleanup & Colors",
+    "cubase_strip_scope": "Strip Silence",
+    "cubase_strip_threshold_db": "Strip Silence",
+    "cubase_strip_min_duration_ms": "Strip Silence",
+    "cubase_strip_start_pad_ms": "Strip Silence",
+    "cubase_strip_end_pad_ms": "Strip Silence",
+    "cubase_strip_micro_fade_ms": "Strip Silence",
+    "cubase_strip_detection_ref": "Strip Silence",
+    "cubase_strip_all_silent_policy": "Strip Silence",
 }
 
 # Explicit display ordering for pages whose ParamSpec list order differs from card order.
@@ -272,25 +274,12 @@ PREFERRED_GROUP_ORDER: tuple[str, ...] = (
     # Corrective processing
     "Automatic Repair Selection",
     "Subsonic Filter Cutoff",
-    # Shared top card across all DAW processors
+    # Unified 4-card structure across all 6 DAW processors
     "General & Mix Templates",
-    # Pro Tools
     "Gain Staging & Bus Calibration",
-    "Routing, Groups & Cleanup",
-    # DAWproject, REAPER, Logic Pro, Fender Studio Pro, Cubase / Nuendo
-    "Gain Staging & Slot 1 VST3 Trim",
-    "Gain Staging & Slot 1 Trim (JSFX / VST3)",
-    "Gain Staging & Slot 1 Trim (Apple Utility \u2192 Gain)",
-    "Gain Staging & Pre-Insert Trim (InputFX / Mixtool)",
-    "Gain Staging & Pre-Gain (Channel Strip)",
-    "Bus Staging & Cleanup",
-    "Folder, Bus & VCA Cleanup",
-    "Stacks, Buses & Cleanup",
-    "Folders, Buses & Cleanup",
-    # Shared DAW Strip Silence (4th card across Pro Tools, DAWproject, REAPER, Logic Pro, Fender Studio Pro, and Cubase / Nuendo)
-    "Strip Silence (Subclip Placement)",
-    "Strip Silence (Non-Destructive Subclips)",
-    # Pro Tools (collapsed drawer last)
+    "Routing, Cleanup & Colors",
+    "Strip Silence",
+    # Pro Tools (collapsed drawer last when PTSL UI enabled)
     "PTSL Connection Settings",
 )
 
@@ -1102,12 +1091,13 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         impact_scope="phase3",
     ),
     "protools_trim_plugin": ParamHelp(
-        summary="Preferred Slot A gain-trim AAX plugin auto-inserted on busses when calibration requires trim.",
+        summary="Preferred Slot A AAX gain-trim plugin auto-inserted on Pro Tools mix buses during Signal Flow bus calibration.",
         what_it_controls=(
             "Selects which supported AAX gain-trim plugin SessionPrep inserts into Slot A of Routing "
-            "Folders or Subgroup Aux busses when bus staging requires pre-insert gain trim. Third-party "
-            "choices are cross-validated against your local Pro Tools AAX plugin cache; stock Avid Trim "
-            "is always available."
+            "Folders or Subgroup Aux buses when Stage Mix Buses (Signal Flow) requires pre-insert bus "
+            "trim. Pro Tools audio tracks always use native pre-insert Clip Gain; Slot A AAX Trim "
+            "applies to mix buses only. Third-party choices are cross-validated against your local "
+            "Pro Tools AAX plugin cache; stock Avid Trim is always available."
         ),
         option_effects={
             "auto": "Prefers the matching trim donor already present in your .ptxt template, falling back to stock Avid Trim if none is present.",
@@ -1120,25 +1110,25 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
             "Pick an explicit plugin if you standardize on one trim plugin across all sessions.",
         ),
         interactions=(
-            "Used when Stage Folder & Subgroup Bus Faders needs Slot A trim on a bus.",
+            "Active when Stage Mix Buses (Signal Flow) is checked; disabled automatically when bus staging is off.",
             "If a saved preset names a plugin missing from this machine's AAX cache, your saved value is preserved with an amber warning.",
         ),
         impact_scope="phase3",
     ),
     "protools_stage_bus_faders": ParamHelp(
-        summary="Simulates the template routing graph to calibrate Folder and Subgroup Aux bus levels.",
+        summary="Simulates the template routing graph to calibrate Pro Tools Routing Folder and Aux mix buses.",
         what_it_controls=(
             "Reconstructs your template's complete signal-flow DAG (tracks -> routing folders -> subgroup "
-            "auxes -> mix bus), sums the staged audio tracks through the configured Pan Law, and pre-sets "
-            "bus faders (and Slot A trim when needed) so subgroup inserts hit healthy operating levels "
-            "without clipping."
+            "auxes -> mix bus), sums the staged audio tracks using the template's declared Pan Depth, "
+            "and calibrates mix bus Slot A Trim and bus faders so subgroup inserts hit healthy operating "
+            "levels without clipping."
         ),
         when_to_adjust=(
-            "Keep enabled for multi-bus mix templates so drum, vocal, and instrument busses don't overload when 20+ tracks sum.",
-            "Disable if you want all template bus faders left untouched at their template defaults.",
+            "Keep enabled for multi-bus mix templates so drum, vocal, and instrument buses don't overload when 20+ tracks sum.",
+            "Disable for leaf-only normalization leaving all template mix bus faders and Slot A trims untouched.",
         ),
         interactions=(
-            "Uses Signal-Flow Pan Law (dB) during summing and Gain Insert Plugin (Slot A) when bus trim is needed.",
+            "Uses Pre-Insert Trim (Slot A) on buses and automatically reads the template's Pan Depth.",
             "Previewed live in Phase 3's Signal Flow view.",
         ),
         impact_scope="phase3",
@@ -1156,7 +1146,7 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
             "Only needed for PTSL transfers or legacy templates without a readable pan depth; match Setup -> Session -> Pan Depth in Pro Tools (default −3.0 dB; legacy templates often use −2.5 dB).",
         ),
         interactions=(
-            "Only used when Stage Folder & Subgroup Bus Faders is enabled and the template does not declare a pan depth.",
+            "Only used when Stage Mix Buses (Signal Flow) is enabled and the template does not declare a pan depth.",
         ),
         impact_scope="phase3",
     ),
@@ -1171,7 +1161,7 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
             "Disable only if your template relies on manual routing or non-routing Basic Folders.",
         ),
         interactions=(
-            "Required for accurate downstream bus summing when Stage Folder & Subgroup Bus Faders is enabled.",
+            "Required for accurate downstream bus summing when Stage Mix Buses (Signal Flow) is enabled.",
         ),
         impact_scope="phase3",
     ),
@@ -1226,18 +1216,31 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         impact_scope="phase3",
     ),
     "protools_remove_unused_aux_tracks": ParamHelp(
-        summary="Removes template Aux busses left with zero surviving upstream tracks or sends.",
+        summary="Removes empty template folders, cascading orphaned Aux buses, and unused VCAs on export.",
         what_it_controls=(
-            "After empty template folders are pruned, walks the template's routing graph and removes "
-            "any downstream Aux bus that no longer receives audio from any populated track or send "
-            "(protecting master/print/monitor stems)."
+            "Walks the template routing graph during export and removes unassigned template folders, "
+            "cascading orphaned downstream Aux buses with zero surviving feeders, and unused VCA masters "
+            "while preserving template FX folders/returns, active parallel buses, and master outputs."
         ),
         when_to_adjust=(
-            "Keep enabled for a clean mixer showing only active busses for the current song's instrumentation.",
-            "Disable if you want unused FX returns or empty parallel busses kept ready in the mixer.",
+            "Keep enabled for a clean mixer showing only active folders, buses, and VCAs for the current song.",
+            "Disable if you want unused template folders, buses, and VCAs kept ready in the mixer.",
         ),
         interactions=(
-            "Runs after empty folder cleanup during Phase 3 session generation.",
+            "Directly drives the live Prune summary counter and Downstream Buses & Auxes fates in Phase 3.",
+        ),
+        impact_scope="phase3",
+    ),
+    "protools_apply_track_colors": ParamHelp(
+        summary="Maps SessionPrep group colors onto created Pro Tools tracks and Blank Project folders.",
+        what_it_controls=(
+            "Converts SessionPrep group RGB colors to the nearest Pro Tools palette swatch on created "
+            "audio tracks (and Blank Project Routing Folders). Uncheck to leave tracks at Pro Tools' "
+            "default color."
+        ),
+        when_to_adjust=(
+            "Keep enabled so imported stems match your SessionPrep group color coding immediately.",
+            "Disable if you prefer Pro Tools' default track colors or manual coloring.",
         ),
         impact_scope="phase3",
     ),
@@ -1587,7 +1590,7 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
             "Choose TrackControl or Protility explicitly to enable zero-donor synthesis on templates that do not contain a trim plugin yet.",
         ),
         interactions=(
-            "Active whenever Track Gain Method is Slot 1 VST3 Trim or Stage Folder & Submix Bus Faders is enabled.",
+            "Active whenever Track Gain Method is Pre-Insert Trim (Slot 1 VST3) or Stage Mix Buses (Signal Flow) is enabled.",
         ),
         impact_scope="phase3",
     ),
@@ -1595,7 +1598,7 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         summary="Patches the computed dB gain directly into inserted VST3 .vstpreset state.",
         what_it_controls=(
             "When enabled (default), SessionPrep writes the exact calibrated gain value directly into "
-            "TrackControl or Protility VST3 .vstpreset binary state for tracks (in Slot 1 VST3 Trim "
+            "TrackControl or Protility VST3 .vstpreset binary state for tracks (in Pre-Insert Trim "
             "mode) and staged busses (verified in Cubase 16 & Bitwig 6). Uncheck to insert plugins "
             "safely at unity (0.0 dB)."
         ),
@@ -1604,7 +1607,7 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
             "Uncheck if you want Slot 1 TrackControl/Protility plugins inserted at unity (0.0 dB) for manual dialing.",
         ),
         interactions=(
-            "Active whenever Track Gain Method is Slot 1 VST3 Trim or Stage Folder & Submix Bus Faders is enabled.",
+            "Active whenever Track Gain Method is Pre-Insert Trim (Slot 1 VST3) or Stage Mix Buses (Signal Flow) is enabled.",
         ),
         impact_scope="phase3",
     ),
@@ -1635,22 +1638,35 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
             "Keep at −3.0 dB for constant-power stereo panning; adjust if your DAW project uses −4.5 dB or −6.0 dB.",
         ),
         interactions=(
-            "Only used when Stage Folder & Submix Bus Faders is enabled.",
+            "Only used when Stage Mix Buses (Signal Flow) is enabled.",
         ),
         impact_scope="phase3",
     ),
     "dawproject_remove_unused_buses": ParamHelp(
-        summary="Removes template submix buses that have no surviving upstream tracks or sends.",
+        summary="Removes empty template folders, cascading orphaned submix buses, and unused VCAs on export.",
         what_it_controls=(
-            "After empty folder cleanup, strips out orphaned submix buses from the exported .dawproject "
-            "so your mixer stays uncluttered with only active instrument and FX paths."
+            "Walks the DAWproject routing graph on export and strips unassigned template folders, "
+            "cascading orphaned submix buses with zero surviving feeders, and unused VCA tracks while "
+            "preserving template FX folders/returns and active parallel buses."
         ),
         when_to_adjust=(
             "Keep enabled for lean sessions tailored to the imported tracks.",
-            "Disable if you want empty template submix buses kept for later overdubs or FX routing.",
+            "Disable if you want empty template folders, submixes, and VCAs kept for later additions.",
         ),
         interactions=(
-            "Runs during Phase 3 DAWproject export after folder assignment.",
+            "Directly drives the live Prune summary counter and Downstream Buses & Auxes fates in Phase 3.",
+        ),
+        impact_scope="phase3",
+    ),
+    "dawproject_apply_track_colors": ParamHelp(
+        summary="Applies SessionPrep group RGB colors onto created DAWproject tracks, clips, and Blank Project folders.",
+        what_it_controls=(
+            "Writes SessionPrep group #RRGGBB colors onto created audio tracks, audio clips, and Blank "
+            "Project Submix Folders. Uncheck to omit explicit color attributes."
+        ),
+        when_to_adjust=(
+            "Keep enabled for consistent group color coding across DAWproject-compatible hosts.",
+            "Disable if you want your target DAW to assign its own default track colors on import.",
         ),
         impact_scope="phase3",
     ),
@@ -1768,7 +1784,7 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
             "Keep Raw source audio for predictable threshold behavior independent of trim or clip-gain changes.",
         ),
         interactions=(
-            "Differs from Raw when Apply Gain to Inserted VST3 Trim is enabled with a calibrated/synthesized VST3 plugin or when a Clip Gain mode is active.",
+            "Differs from Raw when a calibrated/synthesized VST3 plugin is active or when a Clip Gain mode is active.",
         ),
         impact_scope="phase3",
     ),
@@ -1837,7 +1853,7 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         impact_scope="phase3",
     ),
     "reaper_trim_plugin": ParamHelp(
-        summary="Selects the Slot 1 Trim plugin inserted on staged REAPER buses (and audio tracks when Track Gain Method is Slot 1 Trim).",
+        summary="Selects the Pre-Insert Trim plugin inserted on staged REAPER buses (and audio tracks when Track Gain Method is Pre-Insert Trim).",
         what_it_controls="Defaults to REAPER's built-in JSFX utility/volume (zero third-party plugins). Also supports Auto (template VST3 / JSFX) or template TrackControl/Protility VST3 donors.",
         option_effects={
             "jsfx_volume": "Use REAPER's built-in JSFX utility/volume (exact dB pre-compensation, 150 dB ceiling, zero third-party plugins required).",
@@ -1846,15 +1862,15 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
             "protility": "Clone and calibrate a clean Process.Audio Protility VST3 donor from the .rpp template.",
         },
         interactions=(
-            "Active whenever Track Gain Method is Slot 1 Trim or Stage Folder & Submix Bus Faders is enabled.",
+            "Active whenever Track Gain Method is Pre-Insert Trim or Stage Mix Buses (Signal Flow) is enabled.",
         ),
         impact_scope="phase3",
     ),
     "reaper_apply_trim_gain": ParamHelp(
-        summary="Write calibrated Peak-Capped RMS trim gain into inserted Slot 1 Trim plugins.",
-        what_it_controls="When unchecked, inserted Slot 1 Trim plugins remain at unity 0.0 dB instead of carrying calibrated trim gain.",
+        summary="Write calibrated Peak-Capped RMS trim gain into inserted Pre-Insert Trim plugins.",
+        what_it_controls="When unchecked, inserted Pre-Insert Trim plugins remain at unity 0.0 dB instead of carrying calibrated trim gain.",
         interactions=(
-            "Active whenever Track Gain Method is Slot 1 Trim or Stage Folder & Submix Bus Faders is enabled.",
+            "Active whenever Track Gain Method is Pre-Insert Trim or Stage Mix Buses (Signal Flow) is enabled.",
         ),
         impact_scope="phase3",
     ),
@@ -1873,8 +1889,13 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         impact_scope="phase3",
     ),
     "reaper_remove_empty_folders": ParamHelp(
-        summary="Prune empty template folders and orphaned submix buses on export.",
-        what_it_controls="Removes unassigned template folder tracks and dead receive buses while preserving balanced ISBUS nesting and remapping surviving AUXRECV send indices.",
+        summary="Prunes empty template folders, cascading orphaned submix buses, and unused VCA leaders on export.",
+        what_it_controls=(
+            "Removes unassigned template folder tracks, cascading orphaned downstream receive/submix "
+            "buses with zero surviving audio feeders (ignoring sidechain receives), and unused VCA "
+            "leader tracks while keeping ISBUS nesting balanced, FX folders/returns and active parallel "
+            "buses preserved, and surviving AUXRECV send indices remapped."
+        ),
         impact_scope="phase3",
     ),
     "reaper_apply_track_colors": ParamHelp(
@@ -1983,9 +2004,9 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
     ),
     "logic_apply_trim_gain": ParamHelp(
         summary="Write calibrated Peak-Capped RMS gain into Slot 1 Utility \u2192 Gain inserts.",
-        what_it_controls="When checked, Summing Stack / Aux bus Utility \u2192 Gain inserts (and audio tracks when Track Gain Method is Slot 1 Utility \u2192 Gain) receive computed Signal Flow gain. Uncheck to insert Utility \u2192 Gain at unity 0.0 dB.",
+        what_it_controls="When checked, Summing Stack / Aux bus Utility \u2192 Gain inserts (and audio tracks when Track Gain Method is Pre-Insert Trim (Utility \u2192 Gain)) receive computed Signal Flow gain. Uncheck to insert Utility \u2192 Gain at unity 0.0 dB.",
         interactions=(
-            "Active whenever Track Gain Method is Slot 1 Utility \u2192 Gain or Stage Summing Stack & Aux Bus Faders is enabled.",
+            "Active whenever Track Gain Method is Pre-Insert Trim (Utility \u2192 Gain) or Stage Mix Buses (Signal Flow) is enabled.",
         ),
         impact_scope="phase3",
     ),
@@ -2006,8 +2027,20 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         impact_scope="phase3",
     ),
     "logic_hide_unused_stacks": ParamHelp(
-        summary="Hide and power off unused template Track Stacks in the exported .logicx project.",
-        what_it_controls="Sets Hide and Track Power Off on unassigned template Summing/Folder Stacks and extra unused placeholders while keeping all template routing intact.",
+        summary="Hides and powers off unused template Track Stacks, empty placeholders, and arrange-row Auxes.",
+        what_it_controls=(
+            "Because Logic Pro .logicx export does not delete binary mixer objects, SessionPrep sets "
+            "Hide and Track Power Off on unused template Track Stacks (Summing & Folder), empty member "
+            "placeholders, and orphaned arrange-row Auxes to save CPU while keeping template routing, "
+            "FX stacks, and mixer-only Auxes intact."
+        ),
+        when_to_adjust=(
+            "Keep enabled for an uncluttered Logic Tracks area with unused stacks powered off.",
+            "Disable if you want all template Track Stacks and arrange-row Auxes left visible and powered on.",
+        ),
+        interactions=(
+            "Directly drives the live Hide summary counter and Downstream Buses & Auxes fates in Phase 3.",
+        ),
         impact_scope="phase3",
     ),
     "logic_apply_track_colors": ParamHelp(
@@ -2116,14 +2149,14 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         impact_scope="phase3",
     ),
     "studiopro_trim_plugin": ParamHelp(
-        summary="Selects the built-in pre-insert trim mechanism used on Studio Pro buses (and audio tracks when Track Gain Method is Pre-Insert Trim).",
-        what_it_controls="Choose between Studio Pro's native pre-insert Channel Input Trim (InputFX/@gain, -24..+24 dB, zero insert slots consumed) and stock PreSonus Mixtool in Slot 1 (-24..+24 dB).",
+        summary="Selects the built-in pre-insert trim stage used on Studio Pro mix buses (and audio tracks in Pre-Insert Trim mode).",
+        what_it_controls="Choose between Studio Pro's native pre-insert Channel Input Trim (-24..+24 dB, zero insert slots consumed) and stock PreSonus Mixtool in Slot 1 (-24..+24 dB).",
         option_effects={
-            "input_fx": "Use Studio Pro's native Console Channel Input Trim (InputFX/@gain, -24..+24 dB) pre-insert before FX01 without consuming an insert slot or colliding with Slot 1 plugins (recommended default).",
+            "input_fx": "Use Studio Pro's native Console Channel Input Trim (-24..+24 dB) pre-insert before FX01 without consuming an insert slot or colliding with Slot 1 plugins (recommended default).",
             "mixtool": "Insert or update stock PreSonus Mixtool (-24..+24 dB) in Slot 1 (FX01), matching Slot 1 Trim workflows in other DAWs.",
         },
         interactions=(
-            "Active whenever Track Gain Method is Pre-Insert Trim or Stage Bus Folder & Group Bus Faders is enabled.",
+            "Active whenever Track Gain Method is Pre-Insert Trim or Stage Mix Buses (Signal Flow) is enabled.",
         ),
         impact_scope="phase3",
     ),
@@ -2131,7 +2164,7 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         summary="Write calibrated Peak-Capped RMS trim gain into Studio Pro pre-insert trim stages.",
         what_it_controls="When checked, Bus Folder / Group / FX bus trims (and audio tracks when Track Gain Method is Pre-Insert Trim) receive computed Signal Flow gain. Uncheck to keep trim at unity 0.0 dB.",
         interactions=(
-            "Active whenever Track Gain Method is Pre-Insert Trim or Stage Bus Folder & Group Bus Faders is enabled.",
+            "Active whenever Track Gain Method is Pre-Insert Trim (Input Trim / Mixtool) or Stage Mix Buses (Signal Flow) is enabled.",
         ),
         impact_scope="phase3",
     ),
@@ -2146,8 +2179,12 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         impact_scope="phase3",
     ),
     "studiopro_remove_empty_folders": ParamHelp(
-        summary="Prune empty template folders, unused linked buses, and orphaned VCAs on export.",
-        what_it_controls="Removes unassigned template Folder Tracks, their unused linked Bus Channels, and orphaned VCA masters while keeping active routing intact.",
+        summary="Prunes empty template folders, cascading orphaned buses, and unused VCAs on export.",
+        what_it_controls=(
+            "Removes unassigned template Folder Tracks, their linked Bus Channels, cascading orphaned "
+            "downstream Group buses with zero surviving feeders, and unused VCA masters while keeping "
+            "FX folders/returns, active parallel buses, and active routing intact."
+        ),
         impact_scope="phase3",
     ),
     "studiopro_apply_track_colors": ParamHelp(
@@ -2257,9 +2294,9 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
     ),
     "cubase_apply_trim_gain": ParamHelp(
         summary="Write calibrated Peak-Capped RMS trim gain into Channel Strip Pre-Gain stages.",
-        what_it_controls="When checked, active Group Channels (and audio tracks when Track Gain Method is Channel Strip Pre-Gain) receive computed Signal Flow Pre-Gain. Uncheck to leave Pre-Gain at unity 0.0 dB.",
+        what_it_controls="When checked, active Group Channels (and audio tracks when Track Gain Method is Pre-Insert Trim (Channel Strip)) receive computed Signal Flow Pre-Gain. Uncheck to leave Pre-Gain at unity 0.0 dB.",
         interactions=(
-            "Active whenever Track Gain Method is Channel Strip Pre-Gain or Stage Group Bus Faders is enabled.",
+            "Active whenever Track Gain Method is Pre-Insert Trim (Channel Strip) or Stage Mix Buses (Signal Flow) is enabled.",
         ),
         impact_scope="phase3",
     ),

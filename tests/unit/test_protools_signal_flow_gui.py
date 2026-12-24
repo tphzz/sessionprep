@@ -487,7 +487,7 @@ def test_daw_controller_protools_tabs_and_enriched_folder_tree(qapp, tmp_path, m
         kik_off = ctrl.page.folder_tree.topLevelItem(0)
         assert kik_off.text(2) == "Auto-grouping off"
         child_off = next(kik_off.child(i) for i in range(kik_off.childCount()) if kik_off.child(i).text(0) == "Kick.wav")
-        assert child_off.text(3) == "Auto-route off"
+        assert "(auto-route off)" in child_off.text(3)
     finally:
         ctrl.page.close()
         ctrl.dispose()

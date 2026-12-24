@@ -315,6 +315,10 @@ class SettingsHelpController(QObject):
             rc = getattr(ed, "_param_row_container", None)
             if isinstance(rc, QWidget) and hasattr(ed, "_param_spec"):
                 by_row[rc] = (ed._param_spec, ed)
+        for extra in page.extra_widgets:
+            rc = getattr(extra, "_param_row_container", None)
+            if isinstance(rc, QWidget) and hasattr(extra, "_param_spec"):
+                by_row[rc] = (extra._param_spec, extra)
         if cards:
             for card in cards.values():
                 if card.isHidden() or (isinstance(card, CollapsibleSectionCard) and not card.is_expanded()):
@@ -477,7 +481,13 @@ class SettingsHelpController(QObject):
         selected = self.selected_row_for_page()
         if selected is not None:
             spec, editor = selected
-            self.show_help_for_widget(spec, editor, caller=editor)
+            row_container = getattr(editor, "_param_row_container", None)
+            caller = (
+                row_container
+                if (not editor.isEnabled() and isinstance(row_container, QWidget))
+                else editor
+            )
+            self.show_help_for_widget(spec, editor, caller=caller)
             return
         self.show_active_page_overview(anchor=self._toggle_btn or self._host)
 
@@ -680,8 +690,10 @@ class SettingsHelpController(QObject):
                 matches += 1
         for extra in page.extra_widgets:
             spec = getattr(extra, "_param_spec", None)
+            rc = getattr(extra, "_param_row_container", None)
+            target = rc if (isinstance(rc, QWidget) and not extra.isAncestorOf(rc)) else extra
             matched = True if not active else _spec_matches_query(spec, query)
-            extra.setVisible(matched)
+            target.setVisible(matched)
             if matched:
                 matches += 1
         cards: dict[str, SettingsSectionCard] = getattr(page.page_widget, "_section_cards", {})

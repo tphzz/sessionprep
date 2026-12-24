@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 from PySide6.QtCore import QEvent, Qt, Signal
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
@@ -39,6 +41,7 @@ class SettingsSectionCard(QFrame):
         self._title = title
         self._row_widgets: list[QWidget] = []
         self._extra_widgets: list[QWidget] = []
+        self._subsection_dividers: list[tuple[QWidget, tuple[QWidget, ...]]] = []
         self.setObjectName("settingsSectionCard")
 
         outer = QVBoxLayout(self)
@@ -96,10 +99,44 @@ class SettingsSectionCard(QFrame):
             if self._badge_label.styleSheet() != badge_css:
                 self._badge_label.setStyleSheet(badge_css)
 
-    def add_row(self, row_widget: QWidget) -> None:
-        """Append a parameter row widget to the card body."""
-        self._row_widgets.append(row_widget)
-        self.body_layout.addWidget(row_widget)
+    def add_row(self, row_widget: QWidget, *, index: int | None = None) -> None:
+        """Append or insert a parameter row widget inside the card body."""
+        if index is None or index < 0 or index >= self.body_layout.count():
+            self._row_widgets.append(row_widget)
+            self.body_layout.addWidget(row_widget)
+        else:
+            self._row_widgets.insert(min(index, len(self._row_widgets)), row_widget)
+            self.body_layout.insertWidget(index, row_widget)
+
+    def add_subsection_divider(
+        self,
+        label: str,
+        *,
+        dependent_rows: Sequence[QWidget] = (),
+        index: int | None = None,
+    ) -> QWidget:
+        """Insert a subtle 1 px divider + uppercase micro-header between common and DAW-specific rows."""
+        divider = QWidget(self.body)
+        divider.setObjectName("settingsSubsectionDivider")
+        lay = QVBoxLayout(divider)
+        lay.setContentsMargins(6, 4, 6, 2)
+        lay.setSpacing(5)
+
+        line = QFrame(divider)
+        line.setObjectName("settingsSubsectionLine")
+        line.setFixedHeight(1)
+        lay.addWidget(line)
+
+        hdr = QLabel(label.strip().upper(), divider)
+        hdr.setObjectName("settingsSubsectionLabel")
+        lay.addWidget(hdr)
+
+        self._subsection_dividers.append((divider, tuple(dependent_rows)))
+        if index is None or index < 0 or index >= self.body_layout.count():
+            self.body_layout.addWidget(divider)
+        else:
+            self.body_layout.insertWidget(index, divider)
+        return divider
 
     def add_extra_widget(self, widget: QWidget, *, index: int | None = None) -> None:
         """Mount a companion widget (e.g. templates table or signal chain preview) inside the card."""
@@ -109,8 +146,26 @@ class SettingsSectionCard(QFrame):
         else:
             self.body_layout.insertWidget(index, widget)
 
+    def _sync_subsection_dividers(self, *, filter_active: bool) -> None:
+        for divider, dep_rows in self._subsection_dividers:
+            if not filter_active:
+                divider.setVisible(True)
+                continue
+            if dep_rows:
+                divider.setVisible(any(not r.isHidden() for r in dep_rows))
+            else:
+                idx = self.body_layout.indexOf(divider)
+                following = [
+                    w for i in range(idx + 1, self.body_layout.count())
+                    if (li := self.body_layout.itemAt(i)) is not None
+                    and (w := li.widget()) is not None
+                    and w in self._row_widgets
+                ]
+                divider.setVisible(any(not r.isHidden() for r in following))
+
     def update_filter_visibility(self, *, filter_active: bool) -> bool:
         """Hide card when filtering leaves zero matching parameter rows."""
+        self._sync_subsection_dividers(filter_active=filter_active)
         if not filter_active:
             for extra in self._extra_widgets:
                 extra.setVisible(True)
@@ -193,8 +248,8 @@ class CollapsibleSectionCard(SettingsSectionCard):
             f"{'Collapse' if self._expanded else 'Expand'} {self._title}"
         )
 
-    def add_row(self, row_widget: QWidget) -> None:
-        super().add_row(row_widget)
+    def add_row(self, row_widget: QWidget, *, index: int | None = None) -> None:
+        super().add_row(row_widget, index=index)
         self._refresh_toggle_text()
 
     def is_expanded(self) -> bool:

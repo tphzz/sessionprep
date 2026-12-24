@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from copy import deepcopy
-from dataclasses import dataclass, replace
+from dataclasses import replace
 import logging
 import os
 from pathlib import Path
@@ -13,7 +13,7 @@ from typing import Any
 import uuid
 
 from PySide6.QtCore import QObject, QThread, Qt, QUrl, Signal, Slot
-from PySide6.QtGui import QColor, QDesktopServices, QIcon, QPainter, QPen, QPixmap
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QFileDialog, QMenu, QMessageBox, QTreeWidgetItem
 from shiboken6 import isValid
 
@@ -23,21 +23,17 @@ from sessionpreplib.daw_processors import create_runtime_daw_processors
 from sessionpreplib.daw_processors.cubase_signal_flow import (
     CLIP_GAIN_CUBASE_MODES,
     normalize_cubase_gain_mode,
-    resolve_cubase_track_staging,
 )
 from sessionpreplib.daw_processors.dawproject_signal_flow import (
     CLIP_GAIN_DAWPROJECT_MODES,
-    resolve_dawproject_track_staging,
 )
 from sessionpreplib.daw_processors.logic_signal_flow import (
     REGION_GAIN_LOGIC_MODES,
     normalize_logic_gain_mode,
-    resolve_logic_track_staging,
 )
 from sessionpreplib.daw_processors.reaper_signal_flow import (
     ITEM_GAIN_REAPER_MODES,
     normalize_reaper_gain_mode,
-    resolve_reaper_track_staging,
 )
 from sessionpreplib.daw_processors.reaper_trim import (
     REAPER_TRIM_PLUGIN_LABELS,
@@ -48,8 +44,8 @@ from sessionpreplib.daw_processors.studiopro_signal_flow import (
     TRIM_PLUGIN_INPUT_FX,
     normalize_studiopro_gain_mode,
     normalize_studiopro_trim_plugin,
-    resolve_studiopro_track_staging,
 )
+from sessionpreplib.daw_processors.template_topology import DawTemplateTopology
 from sessionpreplib.models import (
     GAIN_STAGING_OFF,
     GAIN_STAGING_PRESERVE_MIX,
@@ -71,7 +67,7 @@ from ..controls import set_action_busy
 from ..shell import MainWindowShell
 from ..state import WorkspaceState
 from ..theme import COLORS, PT_DEFAULT_COLORS
-from ..tracks.group_utils import group_color_map, normalize_session_groups, tint_group_color
+from ..tracks.group_utils import group_color_map, normalize_session_groups
 from ..tracks.table_widgets import _PHASE_SETUP, _SETUP_RIGHT_PLACEHOLDER, _SETUP_RIGHT_TREE
 from .banners import (
     CompactSummarySpec,
@@ -81,29 +77,20 @@ from .banners import (
     format_full_gain_mode_label,
 )
 from .capabilities import coerce_gui_daw_config
+from .folder_tree_presenter import (
+    FolderTreeRenderContext,
+    fit_routing_status_column,
+    make_bus_icon,
+    make_folder_icon,
+    partition_primary_and_legacy_aux,
+    populate_unified_folder_tree,
+)
 from .page import SessionAssemblyPage
 from .signal_flow_controller import SignalFlowController
 from .strip_controller import StripSilencePreviewController
 from .template_audit_controller import TemplateAuditController, set_stylesheet_if_changed
 
 log = logging.getLogger(__name__)
-
-
-@dataclass(frozen=True)
-class _FolderTreeRenderContext:
-    """Pre-resolved options and lookup maps hoisted once per Phase 3 folder-tree render."""
-
-    mode: str
-    opts: dict[str, Any]
-    topo: Any
-    children_map: dict[str | None, list[dict[str, Any]]]
-    folder_tracks: dict[str, list[str]]
-    track_map: dict[str, Any]
-    entry_map: dict[str, TransferEntry]
-    gcm: dict[str, str]
-    routing_icon: QIcon
-    basic_icon: QIcon
-    column_count: int
 
 
 class SessionAssemblyController(QObject):
@@ -143,7 +130,9 @@ class SessionAssemblyController(QObject):
         self._offline_ptx_ready: bool | None = None
         self._last_folder_tree_sig: tuple[Any, ...] | None = None
         self._last_folder_tree_session: SessionContext | None = None
-        self._last_folder_tree_topo: Any = None
+        self._last_folder_tree_snapshot: Any = None
+        self._downstream_expanded: dict[tuple[int, str], bool] = {}
+        self._populating_folder_tree: bool = False
 
         self.page = SessionAssemblyPage()
         self.audit_ctrl = TemplateAuditController(
@@ -197,6 +186,8 @@ class SessionAssemblyController(QObject):
         p.open_project_btn.clicked.connect(self._on_open_active_project_folder)
         p.folder_tree.tracks_dropped.connect(self.assign_tracks_to_folder)
         p.folder_tree.tracks_unassigned.connect(self.unassign_tracks)
+        p.folder_tree.itemExpanded.connect(self._on_folder_tree_item_expanded)
+        p.folder_tree.itemCollapsed.connect(self._on_folder_tree_item_collapsed)
         p.edit_config_btn.clicked.connect(self._emit_edit_daw_config)
         p.open_pt_settings_btn.clicked.connect(self._emit_edit_daw_config)
         p.signal_flow_panel.edit_config_requested.connect(self._emit_edit_daw_config)
@@ -234,7 +225,8 @@ class SessionAssemblyController(QObject):
         set_action_busy(self.page.transfer_action, False)
         self._last_folder_tree_sig = None
         self._last_folder_tree_session = None
-        self._last_folder_tree_topo = None
+        self._last_folder_tree_snapshot = None
+        self._downstream_expanded.clear()
         self.page.setup_table.setRowCount(0)
         self.page.folder_tree.clear()
         self.page.clear_rollback_notice()
@@ -333,7 +325,9 @@ class SessionAssemblyController(QObject):
             return ""
         return f"Repaired WAVs: {repaired}/{total} (re-Prepare needed)" if stale else f"Repaired WAVs: {repaired}/{total} auto-routed"
 
-    def _shared_summary_extras(self) -> tuple[list[str], list[tuple[str, str]]]:
+    def _shared_summary_extras(
+        self, *, flat: dict[str, Any] | None = None,
+    ) -> tuple[list[str], list[tuple[str, str]]]:
         tokens: list[str] = []
         details: list[tuple[str, str]] = []
         repaired, total, stale = self._repaired_wav_counts()
@@ -343,8 +337,7 @@ class SessionAssemblyController(QObject):
                 "Repaired WAVs",
                 f"{repaired}/{total} tracks (re-Prepare needed)" if stale else f"{repaired}/{total} tracks auto-routed",
             ))
-        strip_compact = self.strip_ctrl.format_compact_summary_fragment()
-        strip_full = self.strip_ctrl.format_summary_fragment()
+        strip_compact, strip_full = self.strip_ctrl.format_summary_pair(flat=flat)
         if strip_compact:
             tokens.append(strip_compact)
             details.append(("Strip Silence", strip_full.removeprefix("Strip Silence: ").strip()))
@@ -373,8 +366,8 @@ class SessionAssemblyController(QObject):
             raw = flat.get(f"{prefix}_gain_mode")
         return normalize_track_gain_method(raw, default=default)
 
-    def _protools_ptx_options(self) -> dict[str, Any]:
-        flat = self._state.flat_config()
+    def _protools_ptx_options(self, *, flat: dict[str, Any] | None = None) -> dict[str, Any]:
+        flat = coerce_gui_daw_config(self._state.flat_config() if flat is None else flat)
         gs_mode = self._state.gain_staging_mode
         pt = self.signal_flow_ctrl.active_protools_processor()
         preserve = gs_mode == GAIN_STAGING_PRESERVE_MIX
@@ -394,10 +387,11 @@ class SessionAssemblyController(QObject):
             "fader_ceiling_db": float(pt.fader_ceiling_db) if pt is not None else 12.0,
             "is_blank_project": bool(pt.is_blank_project) if pt is not None else False,
             "remove_unused_aux_tracks": bool(flat.get("protools_remove_unused_aux_tracks", True)),
+            "apply_track_colors": bool(flat.get("protools_apply_track_colors", True)),
         }
 
-    def _dawproject_options(self) -> dict[str, Any]:
-        flat = self._state.flat_config()
+    def _dawproject_options(self, *, flat: dict[str, Any] | None = None) -> dict[str, Any]:
+        flat = coerce_gui_daw_config(self._state.flat_config() if flat is None else flat)
         dp = self.signal_flow_ctrl.active_dawproject_processor()
         gs_mode = self._state.gain_staging_mode
         preserve = gs_mode == GAIN_STAGING_PRESERVE_MIX
@@ -416,12 +410,13 @@ class SessionAssemblyController(QObject):
             "stage_bus_faders": (gs_mode != GAIN_STAGING_OFF) and bool(flat.get("dawproject_stage_bus_faders", True)),
             "pan_law_db": float(flat.get("dawproject_pan_law_db", -3.0)),
             "remove_unused_buses": bool(flat.get("dawproject_remove_unused_buses", True)),
+            "apply_track_colors": bool(flat.get("dawproject_apply_track_colors", True)),
             "fader_ceiling_db": float(dp.fader_ceiling_db) if dp is not None else 6.0,
             "is_blank_project": bool(dp.is_blank_project) if dp is not None else False,
         }
 
-    def _reaper_options(self) -> dict[str, Any]:
-        flat = self._state.flat_config()
+    def _reaper_options(self, *, flat: dict[str, Any] | None = None) -> dict[str, Any]:
+        flat = coerce_gui_daw_config(self._state.flat_config() if flat is None else flat)
         rp = self.signal_flow_ctrl.active_reaper_processor()
         gs_mode = self._state.gain_staging_mode
         preserve = gs_mode == GAIN_STAGING_PRESERVE_MIX
@@ -445,8 +440,8 @@ class SessionAssemblyController(QObject):
             "is_blank_project": bool(rp.is_blank_project) if rp is not None else False,
         }
 
-    def _logic_options(self) -> dict[str, Any]:
-        flat = self._state.flat_config()
+    def _logic_options(self, *, flat: dict[str, Any] | None = None) -> dict[str, Any]:
+        flat = coerce_gui_daw_config(self._state.flat_config() if flat is None else flat)
         lp = self.signal_flow_ctrl.active_logic_processor()
         gs_mode = self._state.gain_staging_mode
         preserve = gs_mode == GAIN_STAGING_PRESERVE_MIX
@@ -469,8 +464,8 @@ class SessionAssemblyController(QObject):
             "is_blank_project": bool(lp.is_blank_project) if lp is not None else False,
         }
 
-    def _studiopro_options(self) -> dict[str, Any]:
-        flat = self._state.flat_config()
+    def _studiopro_options(self, *, flat: dict[str, Any] | None = None) -> dict[str, Any]:
+        flat = coerce_gui_daw_config(self._state.flat_config() if flat is None else flat)
         sp = self.signal_flow_ctrl.active_studiopro_processor()
         gs_mode = self._state.gain_staging_mode
         preserve = gs_mode == GAIN_STAGING_PRESERVE_MIX
@@ -494,8 +489,8 @@ class SessionAssemblyController(QObject):
             "is_blank_project": bool(sp.is_blank_project) if sp is not None else False,
         }
 
-    def _cubase_options(self) -> dict[str, Any]:
-        flat = self._state.flat_config()
+    def _cubase_options(self, *, flat: dict[str, Any] | None = None) -> dict[str, Any]:
+        flat = coerce_gui_daw_config(self._state.flat_config() if flat is None else flat)
         cb = self.signal_flow_ctrl.active_cubase_processor()
         gs_mode = self._state.gain_staging_mode
         preserve = gs_mode == GAIN_STAGING_PRESERVE_MIX
@@ -518,18 +513,18 @@ class SessionAssemblyController(QObject):
             "is_blank_project": bool(cb.is_blank_project) if cb is not None else False,
         }
 
-    def _active_mode_options(self, mode: str) -> dict[str, Any]:
+    def _active_mode_options(self, mode: str, *, flat: dict[str, Any] | None = None) -> dict[str, Any]:
         if mode == "cubase":
-            return self._cubase_options()
+            return self._cubase_options(flat=flat)
         if mode == "studiopro":
-            return self._studiopro_options()
+            return self._studiopro_options(flat=flat)
         if mode == "logic":
-            return self._logic_options()
+            return self._logic_options(flat=flat)
         if mode == "reaper":
-            return self._reaper_options()
+            return self._reaper_options(flat=flat)
         if mode == "dawproject":
-            return self._dawproject_options()
-        return self._protools_ptx_options()
+            return self._dawproject_options(flat=flat)
+        return self._protools_ptx_options(flat=flat)
 
     def _mode_can_shift(self, mode: str, opts: dict[str, Any]) -> bool:
         if mode == "dawproject":
@@ -666,10 +661,50 @@ class SessionAssemblyController(QObject):
         )
         return tok, detail, warn
 
-    def _sync_dawproject_summary(self) -> None:
+    @staticmethod
+    def _cleanup_summary_token_and_row(
+        mode: str,
+        opts: dict[str, Any],
+        topo: Any,
+    ) -> tuple[str, str, str]:
+        is_blank = bool(opts.get("is_blank_project"))
+        if is_blank:
+            blank_details = {
+                "dawproject": ("Folders", "Auto-submix folders \u2192 Master"),
+                "logic": ("Track Stacks", "Auto-stacks from SessionPrep groups"),
+                "studiopro": ("Folders", "Zero-donor auto-folders"),
+                "cubase": ("Folders", "Zero-donor auto-folders"),
+            }
+            lbl, val = blank_details.get(mode, ("Folders", "Auto-folders from SessionPrep groups"))
+            return "", lbl, val
+        if isinstance(topo, DawTemplateTopology):
+            lbl = "Unused Stacks & Auxes" if mode == "logic" else "Template Cleanup"
+            return topo.summary_cleanup_token(), lbl, topo.summary_cleanup_tooltip()
+        if mode == "logic":
+            on = bool(opts.get("hide_unused_stacks", True))
+            return (
+                ("Hide: On" if on else "Hide: Off"),
+                "Unused Stacks & Auxes",
+                "Hide & power off unused Track Stacks and arrange Auxes" if on else "Off \u2014 keep all Track Stacks",
+            )
+        if mode == "protools":
+            on = bool(opts.get("remove_unused_aux_tracks", True))
+        elif mode == "dawproject":
+            on = bool(opts.get("remove_unused_buses", True))
+        else:
+            on = bool(opts.get("remove_empty_folders", True))
+        return (
+            ("Prune: On" if on else "Prune: Off"),
+            "Template Cleanup",
+            "Remove empty folders, orphaned buses & VCAs" if on else "Off \u2014 keep unused template tracks",
+        )
+
+    def _sync_dawproject_summary(
+        self, *, opts: dict[str, Any] | None = None, flat: dict[str, Any] | None = None,
+    ) -> None:
         if self.signal_flow_ctrl.active_daw_mode() != "dawproject":
             return
-        opts = self._dawproject_options()
+        opts = self._dawproject_options(flat=flat) if opts is None else opts
         is_clip_mode = opts["gain_mode"] in CLIP_GAIN_DAWPROJECT_MODES
         is_trim_mode = opts["gain_mode"] in ("trim_and_fader", "trim_unity")
         is_blank = bool(opts.get("is_blank_project"))
@@ -683,12 +718,8 @@ class SessionAssemblyController(QObject):
         if not self._last_dawproject_audit_warnings:
             self.page.set_dawproject_donor_warning(no_donor_msg, is_blank_project=is_blank)
         bus_tok, bus_detail = format_compact_bus_token(opts, can_trim_bus=bool(opts["apply_trim_gain"] and has_cal))
-        prune_tok = "Prune" if (not is_blank and opts["remove_unused_buses"]) else ""
-        prune_detail = (
-            "Auto-submix folders \u2192 Master" if is_blank
-            else ("Prune unused buses" if opts["remove_unused_buses"] else "Keep unused buses")
-        )
-        extra_toks, extra_details = self._shared_summary_extras()
+        prune_tok, prune_lbl, prune_detail = self._cleanup_summary_token_and_row("dawproject", opts, topo)
+        extra_toks, extra_details = self._shared_summary_extras(flat=flat)
         summary, tip = build_compact_daw_summary(CompactSummarySpec(
             target_title="DAWproject (Blank)" if is_blank else "DAWproject (.dawproject)",
             is_blank_project=is_blank,
@@ -698,21 +729,23 @@ class SessionAssemblyController(QObject):
             detail_rows=(
                 ("VST3 Trim", trim_detail),
                 ("Bus Staging", bus_detail),
-                ("Orphan Buses" if not is_blank else "Folders", prune_detail),
+                (prune_lbl, prune_detail),
                 *extra_details,
             ),
         ))
         self.page.set_summary_text(summary, tip)
 
-    def _sync_reaper_summary(self) -> None:
+    def _sync_reaper_summary(
+        self, *, opts: dict[str, Any] | None = None, flat: dict[str, Any] | None = None,
+    ) -> None:
         if self.signal_flow_ctrl.active_daw_mode() != "reaper":
             return
-        opts = self._reaper_options()
+        opts = self._reaper_options(flat=flat) if opts is None else opts
         is_blank = bool(opts["is_blank_project"])
         gs_off = opts.get("gain_staging_mode") == GAIN_STAGING_OFF
         self.page.set_setup_gain_column_label("Item Gain" if opts["gain_mode"] in ITEM_GAIN_REAPER_MODES else "Slot 1 Trim")
         trim_key = str(opts["trim_plugin"])
-        trim_lbl = REAPER_TRIM_PLUGIN_LABELS.get(trim_key, "JSFX utility/volume")
+        trim_lbl = REAPER_TRIM_PLUGIN_LABELS.get(trim_key, "JSFX utility/volume (Built-in)")
         reaper_trim_short = {
             "jsfx_volume": "JSFX Trim",
             "auto": "Auto Trim",
@@ -721,8 +754,10 @@ class SessionAssemblyController(QObject):
         }
         trim_short = reaper_trim_short.get(trim_key, trim_lbl)
         bus_tok, bus_detail = format_compact_bus_token(opts, can_trim_bus=bool(opts["apply_trim_gain"]))
-        prune_tok = "Prune" if (not is_blank and opts["remove_empty_folders"]) else ""
-        extra_toks, extra_details = self._shared_summary_extras()
+        prune_tok, prune_lbl, prune_detail = self._cleanup_summary_token_and_row(
+            "reaper", opts, self.signal_flow_ctrl.current_topology,
+        )
+        extra_toks, extra_details = self._shared_summary_extras(flat=flat)
         summary, tip = build_compact_daw_summary(CompactSummarySpec(
             target_title="REAPER (Blank)" if is_blank else "REAPER (.rpp)",
             is_blank_project=is_blank,
@@ -732,23 +767,27 @@ class SessionAssemblyController(QObject):
             detail_rows=(
                 ("Bus Trim", trim_lbl),
                 ("Bus Staging", bus_detail),
-                ("Folders", "Auto-folders from SessionPrep groups" if is_blank else ("Prune empty folders & unused buses" if opts["remove_empty_folders"] else "Keep unused folders")),
+                (prune_lbl, prune_detail),
                 ("Media", "<ProjectDir>/Media/"),
                 *extra_details,
             ),
         ))
         self.page.set_summary_text(summary, tip)
 
-    def _sync_logic_summary(self) -> None:
+    def _sync_logic_summary(
+        self, *, opts: dict[str, Any] | None = None, flat: dict[str, Any] | None = None,
+    ) -> None:
         if self.signal_flow_ctrl.active_daw_mode() != "logic":
             return
-        opts = self._logic_options()
+        opts = self._logic_options(flat=flat) if opts is None else opts
         is_blank = bool(opts["is_blank_project"])
         gs_off = opts.get("gain_staging_mode") == GAIN_STAGING_OFF
         self.page.set_setup_gain_column_label("Region Gain" if opts["gain_mode"] in REGION_GAIN_LOGIC_MODES else "Slot 1 Trim")
         bus_tok, bus_detail = format_compact_bus_token(opts, can_trim_bus=bool(opts["apply_trim_gain"]))
-        hide_tok = "Hide unused" if (not is_blank and opts["hide_unused_stacks"]) else ""
-        extra_toks, extra_details = self._shared_summary_extras()
+        hide_tok, hide_lbl, hide_detail = self._cleanup_summary_token_and_row(
+            "logic", opts, self.signal_flow_ctrl.current_topology,
+        )
+        extra_toks, extra_details = self._shared_summary_extras(flat=flat)
         summary, tip = build_compact_daw_summary(CompactSummarySpec(
             target_title="Logic Pro (Blank)" if is_blank else "Logic Pro (.logicx)",
             is_blank_project=is_blank,
@@ -756,27 +795,33 @@ class SessionAssemblyController(QObject):
             mode_detail=format_full_gain_mode_label("logic", opts),
             tokens=tuple(t for t in (None if gs_off else "Utility Gain", bus_tok, hide_tok, *extra_toks) if t),
             detail_rows=(
-                ("Bus Trim", "Utility \u2192 Gain"),
+                ("Bus Trim", "Apple Utility \u2192 Gain (Built-in)"),
                 ("Bus Staging", bus_detail),
-                ("Track Stacks", "Auto-stacks from SessionPrep groups" if is_blank else ("Hide unused Track Stacks" if opts["hide_unused_stacks"] else "Keep all Track Stacks")),
+                (hide_lbl, hide_detail),
                 ("Media", "<Project>.logicx/Media/Audio Files/"),
                 *extra_details,
             ),
         ))
         self.page.set_summary_text(summary, tip)
 
-    def _sync_studiopro_summary(self) -> None:
+    def _sync_studiopro_summary(
+        self, *, opts: dict[str, Any] | None = None, flat: dict[str, Any] | None = None,
+    ) -> None:
         if self.signal_flow_ctrl.active_daw_mode() != "studiopro":
             return
-        opts = self._studiopro_options()
+        opts = self._studiopro_options(flat=flat) if opts is None else opts
         is_blank = bool(opts["is_blank_project"])
         gs_off = opts.get("gain_staging_mode") == GAIN_STAGING_OFF
         self.page.set_setup_gain_column_label("Clip Gain" if opts["gain_mode"] in CLIP_GAIN_STUDIOPRO_MODES else "Pre-Insert Trim")
         bus_tok, bus_detail = format_compact_bus_token(opts, can_trim_bus=bool(opts["apply_trim_gain"]))
         is_ifx = opts["trim_plugin"] == TRIM_PLUGIN_INPUT_FX
-        trim_short, trim_detail = ("InputFX", "InputFX Trim") if is_ifx else ("Mixtool", "Slot 1 Mixtool")
-        prune_tok = "Prune" if (not is_blank and opts["remove_empty_folders"]) else ""
-        extra_toks, extra_details = self._shared_summary_extras()
+        trim_short, trim_detail = (
+            ("Input Trim", "Channel Input Trim (Built-in)") if is_ifx else ("Mixtool", "PreSonus Mixtool (Slot 1)")
+        )
+        prune_tok, prune_lbl, prune_detail = self._cleanup_summary_token_and_row(
+            "studiopro", opts, self.signal_flow_ctrl.current_topology,
+        )
+        extra_toks, extra_details = self._shared_summary_extras(flat=flat)
         summary, tip = build_compact_daw_summary(CompactSummarySpec(
             target_title="Fender Studio Pro (Blank)" if is_blank else "Fender Studio Pro (.song)",
             is_blank_project=is_blank,
@@ -786,23 +831,27 @@ class SessionAssemblyController(QObject):
             detail_rows=(
                 ("Bus Trim", trim_detail),
                 ("Bus Staging", bus_detail),
-                ("Folders", "Zero-donor auto-folders" if is_blank else ("Prune empty folders & unused buses" if opts["remove_empty_folders"] else "Keep unused folders")),
+                (prune_lbl, prune_detail),
                 ("Media", "Media/"),
                 *extra_details,
             ),
         ))
         self.page.set_summary_text(summary, tip)
 
-    def _sync_cubase_summary(self) -> None:
+    def _sync_cubase_summary(
+        self, *, opts: dict[str, Any] | None = None, flat: dict[str, Any] | None = None,
+    ) -> None:
         if self.signal_flow_ctrl.active_daw_mode() != "cubase":
             return
-        opts = self._cubase_options()
+        opts = self._cubase_options(flat=flat) if opts is None else opts
         is_blank = bool(opts["is_blank_project"])
         gs_off = opts.get("gain_staging_mode") == GAIN_STAGING_OFF
         self.page.set_setup_gain_column_label("Clip Gain" if opts["gain_mode"] in CLIP_GAIN_CUBASE_MODES else "Pre-Gain")
         bus_tok, bus_detail = format_compact_bus_token(opts, can_trim_bus=bool(opts["apply_trim_gain"]))
-        prune_tok = "Prune" if (not is_blank and opts["remove_empty_folders"]) else ""
-        extra_toks, extra_details = self._shared_summary_extras()
+        prune_tok, prune_lbl, prune_detail = self._cleanup_summary_token_and_row(
+            "cubase", opts, self.signal_flow_ctrl.current_topology,
+        )
+        extra_toks, extra_details = self._shared_summary_extras(flat=flat)
         mode_tok = format_compact_gain_mode("cubase", opts)
         bus_trim_tok = None if (gs_off or mode_tok.startswith("Pre-Gain")) else "Pre-Gain"
         summary, tip = build_compact_daw_summary(CompactSummarySpec(
@@ -812,29 +861,31 @@ class SessionAssemblyController(QObject):
             mode_detail=format_full_gain_mode_label("cubase", opts),
             tokens=tuple(t for t in (bus_trim_tok, bus_tok, prune_tok, *extra_toks) if t),
             detail_rows=(
-                ("Bus Trim", "Channel Strip Pre-Gain"),
+                ("Bus Trim", "Channel Strip Pre-Gain (Built-in)"),
                 ("Bus Staging", bus_detail),
-                ("Folders", "Zero-donor auto-folders" if is_blank else ("Prune empty folders, unused buses & VCAs" if opts["remove_empty_folders"] else "Keep unused folders")),
+                (prune_lbl, prune_detail),
                 ("Media", "Audio/"),
                 *extra_details,
             ),
         ))
         self.page.set_summary_text(summary, tip)
 
-    def _refresh_active_daw_summary_text(self) -> None:
+    def _refresh_active_daw_summary_text(
+        self, *, opts: dict[str, Any] | None = None, flat: dict[str, Any] | None = None,
+    ) -> None:
         mode = self.signal_flow_ctrl.active_daw_mode()
         if mode == "dawproject":
-            self._sync_dawproject_summary()
+            self._sync_dawproject_summary(opts=opts, flat=flat)
         elif mode == "reaper":
-            self._sync_reaper_summary()
+            self._sync_reaper_summary(opts=opts, flat=flat)
         elif mode == "logic":
-            self._sync_logic_summary()
+            self._sync_logic_summary(opts=opts, flat=flat)
         elif mode == "studiopro":
-            self._sync_studiopro_summary()
+            self._sync_studiopro_summary(opts=opts, flat=flat)
         elif mode == "cubase":
-            self._sync_cubase_summary()
+            self._sync_cubase_summary(opts=opts, flat=flat)
         elif mode == "protools":
-            self._refresh_protools_summary_text()
+            self._refresh_protools_summary_text(opts=opts, flat=flat)
 
     def _refresh_auto_blank_folders(self) -> None:
         """Sync auto-generated blank-project folders from live session groups once manifest exists."""
@@ -930,10 +981,12 @@ class SessionAssemblyController(QObject):
         self._refresh_protools_summary_text()
         self.update_lifecycle_buttons()
 
-    def _refresh_protools_summary_text(self) -> None:
+    def _refresh_protools_summary_text(
+        self, *, opts: dict[str, Any] | None = None, flat: dict[str, Any] | None = None,
+    ) -> None:
         if self.signal_flow_ctrl.active_daw_mode() != "protools":
             return
-        opts = self._protools_ptx_options()
+        opts = self._protools_ptx_options(flat=flat) if opts is None else opts
         is_blank = bool(opts.get("is_blank_project", False))
         is_offline = _is_offline_ptx_processor(self._state.active_daw_processor)
         target_title = (
@@ -942,30 +995,38 @@ class SessionAssemblyController(QObject):
         )
         bus_tok, bus_detail = format_compact_bus_token(opts, can_trim_bus=True)
         if opts["stage_bus_faders"] and opts.get("gain_staging_mode") != GAIN_STAGING_OFF:
-            bus_detail = f"{bus_detail} \u00b7 {opts['pan_law_db']:.1f} dB pan law"
+            bus_detail = f"{bus_detail} \u00b7 Project Pan Law"
         route_tok = "Auto-route" if (not is_blank and opts["auto_route"]) else ""
+        eff_link_vcas = (
+            bool(opts["link_template_vcas"])
+            and str(opts.get("group_type", "")).strip().lower() != "edit"
+        )
         grp_tok = (
-            ("Groups + VCAs" if opts["link_template_vcas"] else "Groups")
+            ("Groups + VCAs" if eff_link_vcas else "Groups")
             if (not is_blank and opts["auto_group_folders"]) else ""
         )
         grp_detail = (
-            f"On ({opts['group_type']}{' + VCAs' if opts['link_template_vcas'] else ''})"
+            f"On ({opts['group_type']}{' + VCAs' if eff_link_vcas else ''})"
             if opts["auto_group_folders"] else "Off"
         )
-        extra_toks, extra_details = self._shared_summary_extras()
+        prune_tok, prune_lbl, prune_detail = self._cleanup_summary_token_and_row(
+            "protools", opts, self.signal_flow_ctrl.current_topology,
+        )
+        extra_toks, extra_details = self._shared_summary_extras(flat=flat)
         detail_rows: list[tuple[str, str]] = [("Bus Staging", bus_detail)]
         if is_blank:
-            detail_rows.append(("Folders", "Auto-folders from SessionPrep groups"))
+            detail_rows.append((prune_lbl, prune_detail))
         else:
             detail_rows.append(("Auto-route", "On" if opts["auto_route"] else "Off"))
             detail_rows.append(("Groups", grp_detail))
+            detail_rows.append((prune_lbl, prune_detail))
         detail_rows.extend(extra_details)
         summary, tip = build_compact_daw_summary(CompactSummarySpec(
             target_title=target_title,
             is_blank_project=is_blank,
             mode_token=format_compact_gain_mode("protools", opts),
             mode_detail=format_full_gain_mode_label("protools", opts),
-            tokens=tuple(t for t in (bus_tok, route_tok, grp_tok, *extra_toks) if t),
+            tokens=tuple(t for t in (bus_tok, route_tok, grp_tok, prune_tok, *extra_toks) if t),
             detail_rows=tuple(detail_rows),
         ))
         self.page.set_summary_text(summary, tip)
@@ -1548,7 +1609,7 @@ class SessionAssemblyController(QObject):
             self._shell.show_status("Session added to batch queue.")
 
     def _transfer_config(self, session: SessionContext) -> dict[str, Any]:
-        config = {**session.config, **self._state.flat_config()}
+        config = coerce_gui_daw_config({**session.config, **self._state.flat_config()})
         config["gui"] = {
             **config.get("gui", {}),
             "groups": normalize_session_groups(self._state.config, self._state.session_groups),
@@ -1829,13 +1890,35 @@ class SessionAssemblyController(QObject):
             is_repaired_transfer_track(session, tc),
         )
 
+    def _record_downstream_expanded(self, item: QTreeWidgetItem, expanded: bool) -> None:
+        if self._populating_folder_tree or item is None:
+            return
+        if item.data(0, Qt.ItemDataRole.UserRole + 1) != "section":
+            return
+        session, processor = self._state.session, self._state.active_daw_processor
+        if session is not None and processor is not None:
+            self._downstream_expanded[(id(session), processor.id)] = bool(expanded)
+
+    @Slot(QTreeWidgetItem)
+    def _on_folder_tree_item_expanded(self, item: QTreeWidgetItem) -> None:
+        self._record_downstream_expanded(item, True)
+        if not self._populating_folder_tree and item is not None:
+            if item.data(0, Qt.ItemDataRole.UserRole + 1) == "section":
+                fit_routing_status_column(self.page.folder_tree)
+
+    @Slot(QTreeWidgetItem)
+    def _on_folder_tree_item_collapsed(self, item: QTreeWidgetItem) -> None:
+        self._record_downstream_expanded(item, False)
+
     @staticmethod
     def _folder_tree_signature(
         session: SessionContext,
         processor_id: str,
-        ctx: _FolderTreeRenderContext,
+        ctx: FolderTreeRenderContext,
         folders: list[dict[str, Any]],
         dp_state: dict[str, Any],
+        *,
+        downstream_expanded: bool,
     ) -> tuple[Any, ...]:
         folders_sig = tuple(
             (
@@ -1861,10 +1944,28 @@ class SessionAssemblyController(QObject):
             if hasattr(session, "effective_gain_staging_mode")
             else None
         )
+        topo_sig = (
+            (
+                ctx.topo.snapshot.template_path,
+                ctx.topo.snapshot.donor_plugin_name,
+                ctx.topo.snapshot.has_calibrated_donor,
+                ctx.topo.snapshot.donor_min_db,
+                ctx.topo.snapshot.donor_max_db,
+                ctx.topo.cleanup_enabled,
+                ctx.topo.auto_route_enabled,
+                ctx.topo.summary_cleanup_token(),
+                ctx.topo.downstream_section_label(),
+                len(ctx.topo.snapshot.ordered_bus_ids),
+            )
+            if isinstance(ctx.topo, DawTemplateTopology)
+            else ctx.topo
+        )
         return (
             processor_id,
             ctx.mode,
             ctx.column_count,
+            downstream_expanded,
+            topo_sig,
             session.prepare_state,
             session.config.get("_use_processed"),
             gs_mode,
@@ -1876,695 +1977,98 @@ class SessionAssemblyController(QObject):
             tuple(sorted(ctx.gcm.items())),
         )
 
-    def populate_folder_tree(self, *, force: bool = False) -> None:
-        """Build the folder tree from the active DAW processor's daw_state."""
-        tree = self.page.folder_tree
-        session, processor = self._state.session, self._state.active_daw_processor
-        if not session or not processor:
-            self._last_folder_tree_sig = None
-            self._last_folder_tree_session = None
-            self._last_folder_tree_topo = None
-            tree.clear()
-            return
-        dp_state = session.daw_state.get(processor.id, {})
-        folders = dp_state.get("folders", [])
-        column_count = tree.columnCount()
-        mode = self.signal_flow_ctrl.active_daw_mode()
-        opts = self._active_mode_options(mode) if (column_count >= 4 and mode != "basic") else {}
-        ctx = _FolderTreeRenderContext(
+    def _build_folder_tree_render_context(
+        self,
+        session: SessionContext,
+        mode: str,
+        opts: dict[str, Any],
+        topo: Any,
+        dp_state: dict[str, Any],
+        column_count: int,
+    ) -> FolderTreeRenderContext:
+        primary_folders, _demoted = partition_primary_and_legacy_aux(
+            dp_state.get("folders", []), dp_state.get("assignments", {}),
+        )
+        return FolderTreeRenderContext(
+            state=self._state,
+            session=session,
             mode=mode,
             opts=opts,
-            topo=self.signal_flow_ctrl.current_topology,
-            children_map=_build_folder_children_map(folders),
+            topo=topo,
+            primary_folders=primary_folders,
+            children_map=_build_folder_children_map(primary_folders),
             folder_tracks=_build_folder_tracks_map(
                 dp_state.get("assignments", {}), dp_state.get("track_order", {})
             ),
             track_map={t.filename: t for t in session.output_tracks},
             entry_map={e.entry_id: e for e in session.transfer_manifest},
             gcm=group_color_map(self._state),
-            routing_icon=_folder_icon(COLORS["information"]),
-            basic_icon=_folder_icon(COLORS["dim"]),
+            routing_icon=make_folder_icon(COLORS["information"]),
+            fx_icon=make_folder_icon(COLORS["hints"]),
+            basic_icon=make_folder_icon(COLORS["dim"]),
+            bus_icon=make_bus_icon(COLORS["metadata"]),
             column_count=column_count,
         )
-        sig = self._folder_tree_signature(session, processor.id, ctx, folders, dp_state)
+
+    def populate_folder_tree(self, *, force: bool = False) -> None:
+        """Build the unified 4-column folder tree and Downstream Buses & Auxes section."""
+        tree = self.page.folder_tree
+        session, processor = self._state.session, self._state.active_daw_processor
+        if not session or not processor:
+            self._last_folder_tree_sig = None
+            self._last_folder_tree_session = None
+            self._last_folder_tree_snapshot = None
+            tree.clear()
+            return
+        if self._last_folder_tree_session is not None and self._last_folder_tree_session is not session:
+            self._downstream_expanded.clear()
+        dp_state = session.daw_state.get(processor.id, {})
+        folders = dp_state.get("folders", [])
+        column_count = tree.columnCount()
+        mode = self.signal_flow_ctrl.active_daw_mode()
+        flat = self._state.flat_config() if (column_count >= 4 and mode != "basic") else None
+        opts = self._active_mode_options(mode, flat=flat) if flat is not None else {}
+        topo = (
+            self.signal_flow_ctrl.recompute_topology_plan(opts=opts)
+            if (column_count >= 4 and mode != "basic")
+            else self.signal_flow_ctrl.current_topology
+        )
+        downstream_expanded = self._downstream_expanded.get((id(session), processor.id), False)
+        ctx = self._build_folder_tree_render_context(session, mode, opts, topo, dp_state, column_count)
+        sig = self._folder_tree_signature(
+            session, processor.id, ctx, folders, dp_state,
+            downstream_expanded=downstream_expanded,
+        )
+        cur_snap = ctx.topo.snapshot if isinstance(ctx.topo, DawTemplateTopology) else None
+        snap_matches = (
+            cur_snap is None
+            or cur_snap.is_blank_project
+            or self._last_folder_tree_snapshot is cur_snap
+        )
         target_stack = _SETUP_RIGHT_TREE if folders else _SETUP_RIGHT_PLACEHOLDER
         if (
             not force
             and self._last_folder_tree_session is session
-            and self._last_folder_tree_topo is ctx.topo
+            and snap_matches
             and sig == self._last_folder_tree_sig
             and self.page.right_stack.currentIndex() == target_stack
             and (bool(folders) == (tree.topLevelItemCount() > 0))
         ):
             return
         self._last_folder_tree_session = session
-        self._last_folder_tree_topo = ctx.topo
+        self._last_folder_tree_snapshot = cur_snap
         self._last_folder_tree_sig = sig
         self.page.right_stack.setCurrentIndex(target_stack)
-
-        tree.setUpdatesEnabled(False)
+        self._populating_folder_tree = True
         try:
-            tree.clear()
-            for folder in ctx.children_map.get(None, []):
-                self._add_folder_node(tree, folder, ctx)
-            tree.expandAll()
+            if folders:
+                populate_unified_folder_tree(tree, ctx, downstream_expanded=downstream_expanded)
+            else:
+                tree.clear()
         finally:
-            tree.setUpdatesEnabled(True)
-
-    def _add_folder_node(
-        self,
-        parent_widget: Any,
-        folder: dict[str, Any],
-        ctx: _FolderTreeRenderContext,
-    ) -> None:
-        item = QTreeWidgetItem(parent_widget)
-        item.setText(0, folder["name"])
-        item.setData(0, Qt.ItemDataRole.UserRole, folder["id"])
-        item.setData(0, Qt.ItemDataRole.UserRole + 1, "folder")
-        item.setIcon(0, ctx.routing_icon if folder.get("folder_type") == "routing" else ctx.basic_icon)
-        item.setFlags(
-            (item.flags() | Qt.ItemFlag.ItemIsDropEnabled) & ~Qt.ItemFlag.ItemIsDragEnabled
-        )
-        folder_member_fnames = ctx.folder_tracks.get(folder["id"], [])
-        has_subtree = _has_subtree_tracks(folder["id"], ctx.children_map, ctx.folder_tracks)
-        self._decorate_folder_columns(
-            item,
-            folder,
-            len(folder_member_fnames),
-            has_subtree_tracks=has_subtree,
-            opts=ctx.opts,
-            mode=ctx.mode,
-            topo=ctx.topo,
-        )
-        for fname in folder_member_fnames:
-            self._add_folder_track_node(item, folder, fname, ctx)
-        for child in ctx.children_map.get(folder["id"], []):
-            self._add_folder_node(item, child, ctx)
-        item.setExpanded(True)
-
-    def _decorate_dawproject_folder_columns(
-        self,
-        item: QTreeWidgetItem,
-        folder: dict[str, Any],
-        member_count: int,
-        *,
-        has_subtree_tracks: bool,
-        opts: dict[str, Any] | None = None,
-        topo: Any = None,
-    ) -> None:
-        topo = self.signal_flow_ctrl.current_topology if topo is None else topo
-        meta = topo.lookup(str(folder.get("id", "")), str(folder.get("name", ""))) if topo else None
-        opts = self._dawproject_options() if opts is None else opts
-        donor = getattr(topo, "donor_plugin_name", None) if topo is not None else None
-        has_cal = bool(getattr(topo, "has_calibrated_donor", False))
-        is_routing = folder.get("folder_type") == "routing"
-        bus_name = (
-            (getattr(meta, "bus_channel_name", None) if meta is not None else None)
-            or (str(folder.get("bus_name") or folder.get("name") or "") if folder.get("is_blank_auto") else None)
-        )
-        ch_txt = f"Submix: {bus_name}" if (folder.get("is_blank_auto") and bus_name) else (
-            f"Ch: {bus_name}" if bus_name else ("None (Basic)" if not is_routing else "\u2014")
-        )
-        item.setText(1, ch_txt)
-        item.setForeground(1, QColor(COLORS["text"] if bus_name else COLORS["metadata"]))
-
-        is_clip_mode = opts["gain_mode"] in CLIP_GAIN_DAWPROJECT_MODES
-        is_trim_mode = opts["gain_mode"] in ("trim_and_fader", "trim_unity")
-        if not opts["insert_track_trim"]:
-            trim_txt = "Insert off (Clip Gain)" if (is_clip_mode and member_count > 0) else "Insert off"
-            trim_col = COLORS["dim"]
-        elif topo is None or member_count == 0:
-            trim_txt = (
-                "Skipped (Clip Gain)"
-                if (folder.get("is_blank_auto") and not donor and is_clip_mode)
-                else ("Fader fallback" if (folder.get("is_blank_auto") and not donor) else "\u2014")
-            )
-            trim_col = COLORS["dim"]
-        elif donor:
-            tag = "calibrated" if (opts["apply_trim_gain"] and has_cal and is_trim_mode) else "0.0 dB"
-            trim_txt, trim_col = f"Children: {donor} (VST3, {tag})", COLORS["clean"]
-        else:
-            if folder.get("is_blank_auto") and is_clip_mode:
-                trim_txt, trim_col = "Skipped (Clip Gain)", COLORS["dim"]
-            else:
-                trim_txt = "Fader fallback (No donor)" if folder.get("is_blank_auto") else "No VST3 donor"
-                trim_col = COLORS["attention"]
-        item.setText(2, trim_txt)
-        item.setForeground(2, QColor(trim_col))
-
-        chain = (
-            (getattr(meta, "output_chain", "") if meta is not None else "")
-            or (str(folder.get("output_bus_name") or "Master") if folder.get("is_blank_auto") else "")
-        )
-        prefix = "Walks up \u2192 " if (not is_routing and chain) else ("\u2192 " if chain else "")
-        prune_note = ""
-        if not has_subtree_tracks:
-            prune_note = " (empty, pruned + orphan buses)" if (is_routing and opts["remove_unused_buses"]) else " (empty, pruned)"
-        item.setText(3, f"{prefix}{chain}{prune_note}" if (chain or prune_note) else "\u2014")
-        item.setForeground(3, QColor(COLORS["metadata"] if has_subtree_tracks else COLORS["dim"]))
-
-    def _decorate_reaper_folder_columns(
-        self,
-        item: QTreeWidgetItem,
-        folder: dict[str, Any],
-        member_count: int,
-        *,
-        has_subtree_tracks: bool,
-        opts: dict[str, Any] | None = None,
-    ) -> None:
-        opts = self._reaper_options() if opts is None else opts
-        is_blank = opts["is_blank_project"]
-        item.setText(1, "ISBUS Folder" if is_blank else "Folder Bus")
-        item.setForeground(1, QColor(COLORS["text"] if has_subtree_tracks else COLORS["metadata"]))
-        if not has_subtree_tracks:
-            item.setText(2, "\u2014")
-            item.setForeground(2, QColor(COLORS["dim"]))
-            route_txt = (
-                "No assigned tracks (omitted from blank .rpp)"
-                if is_blank
-                else ("Empty folder (pruned)" if opts["remove_empty_folders"] else "Empty folder")
-            )
-            item.setText(3, route_txt)
-            item.setForeground(3, QColor(COLORS["dim"]))
-            return
-        trim_txt = "Bus: JSFX utility/volume" if (is_blank and member_count > 1 and opts["stage_bus_faders"]) else "Unity folder"
-        trim_col = COLORS["clean"] if (is_blank and member_count > 1 and opts["stage_bus_faders"]) else COLORS["metadata"]
-        item.setText(2, trim_txt)
-        item.setForeground(2, QColor(trim_col))
-        route_txt = "Parent Send \u2192 Master \u00b7 Group Color" if is_blank else "ISBUS Folder \u2192 Template Routing"
-        item.setText(3, route_txt)
-        item.setForeground(3, QColor(COLORS["metadata"]))
-
-    def _decorate_logic_folder_columns(
-        self,
-        item: QTreeWidgetItem,
-        folder: dict[str, Any],
-        member_count: int,
-        *,
-        has_subtree_tracks: bool,
-        opts: dict[str, Any] | None = None,
-    ) -> None:
-        opts = self._logic_options() if opts is None else opts
-        is_blank = opts["is_blank_project"]
-        ftype = str(folder.get("folder_type", "RoutingFolder"))
-        kind_lbl = "Summing Stack" if ftype == "RoutingFolder" else ("Aux Bus" if ftype == "Aux" else "Folder Stack")
-        item.setText(1, kind_lbl if has_subtree_tracks else "Stack (empty)")
-        item.setForeground(1, QColor(COLORS["text"] if has_subtree_tracks else COLORS["metadata"]))
-        if not has_subtree_tracks:
-            item.setText(2, "\u2014")
-            item.setForeground(2, QColor(COLORS["dim"]))
-            route_txt = (
-                "No assigned tracks (omitted from blank .logicx)"
-                if is_blank
-                else ("Empty stack (hidden & powered off)" if opts["hide_unused_stacks"] else "Empty stack")
-            )
-            item.setText(3, route_txt)
-            item.setForeground(3, QColor(COLORS["dim"]))
-            return
-        trim_txt = (
-            "Bus: Utility \u2192 Gain"
-            if (is_blank and member_count > 1 and opts["stage_bus_faders"])
-            else "Summing Stack (Utility \u2192 Gain)"
-        )
-        trim_col = COLORS["clean"] if (is_blank and member_count > 1 and opts["stage_bus_faders"]) else COLORS["metadata"]
-        item.setText(2, trim_txt)
-        item.setForeground(2, QColor(trim_col))
-        route_txt = "Output \u2192 Stereo Out \u00b7 Group Color" if is_blank else "Summing Stack \u2192 Template Routing"
-        item.setText(3, route_txt)
-        item.setForeground(3, QColor(COLORS["metadata"]))
-
-    def _decorate_studiopro_folder_columns(
-        self,
-        item: QTreeWidgetItem,
-        folder: dict[str, Any],
-        member_count: int,
-        *,
-        has_subtree_tracks: bool,
-        opts: dict[str, Any] | None = None,
-    ) -> None:
-        opts = self._studiopro_options() if opts is None else opts
-        is_blank = opts["is_blank_project"]
-        ftype = str(folder.get("folder_type", "routing"))
-        kind_lbl = "Bus Folder" if ftype == "routing" else ("Group Bus" if ftype == "aux" else "Folder")
-        item.setText(1, kind_lbl if has_subtree_tracks else f"{kind_lbl} (empty)")
-        item.setForeground(1, QColor(COLORS["text"] if has_subtree_tracks else COLORS["metadata"]))
-        if not has_subtree_tracks:
-            item.setText(2, "\u2014")
-            item.setForeground(2, QColor(COLORS["dim"]))
-            route_txt = (
-                "No assigned tracks (omitted from blank .song)"
-                if is_blank
-                else ("Empty folder (pruned on export)" if opts["remove_empty_folders"] else "Empty folder")
-            )
-            item.setText(3, route_txt)
-            item.setForeground(3, QColor(COLORS["dim"]))
-            return
-        trim_lbl = "InputFX Trim" if opts["trim_plugin"] == TRIM_PLUGIN_INPUT_FX else "Slot 1 Mixtool"
-        bus_name = str(folder.get("bus_name") or "").strip()
-        trim_txt = (
-            f"Bus: {trim_lbl}"
-            if ((is_blank or bus_name) and opts["stage_bus_faders"])
-            else ("Bus Folder" if bus_name else "Plain Folder")
-        )
-        trim_col = COLORS["clean"] if ((is_blank or bus_name) and opts["stage_bus_faders"]) else COLORS["metadata"]
-        item.setText(2, trim_txt)
-        item.setForeground(2, QColor(trim_col))
-        route_txt = (
-            "Output \u2192 Main \u00b7 Group Color"
-            if is_blank
-            else (f"Bus: {bus_name} \u2192 Template Routing" if bus_name else "Folder \u2192 Main")
-        )
-        item.setText(3, route_txt)
-        item.setForeground(3, QColor(COLORS["metadata"]))
-
-    def _decorate_cubase_folder_columns(
-        self,
-        item: QTreeWidgetItem,
-        folder: dict[str, Any],
-        member_count: int,
-        *,
-        has_subtree_tracks: bool,
-        opts: dict[str, Any] | None = None,
-    ) -> None:
-        del member_count
-        opts = self._cubase_options() if opts is None else opts
-        is_blank = opts["is_blank_project"]
-        ftype = str(folder.get("folder_type", "routing"))
-        bus_name = str(folder.get("bus_name") or "").strip()
-        out_name = str(folder.get("output_bus_name") or "").strip()
-        if ftype == "routing":
-            kind_lbl = "Folder + Group (tGgF)"
-            empty_kind = "Folder + Group (empty)"
-        elif ftype == "aux":
-            kind_lbl = "Group Bus"
-            empty_kind = "Group Bus (empty)"
-        else:
-            kind_lbl = "Folder"
-            empty_kind = "Folder (empty)"
-        item.setText(1, kind_lbl if has_subtree_tracks else empty_kind)
-        item.setForeground(1, QColor(COLORS["text"] if has_subtree_tracks else COLORS["metadata"]))
-        if not has_subtree_tracks:
-            item.setText(2, "\u2014")
-            item.setForeground(2, QColor(COLORS["dim"]))
-            if is_blank:
-                route_txt = "No assigned tracks (omitted from blank .cpr)"
-            elif folder.get("id") == "top_level":
-                route_txt = "Top-level tracks (no folder)"
-            elif opts["remove_empty_folders"]:
-                if ftype == "aux":
-                    route_txt = f"\u2192 {out_name} (pruned if unreferenced)" if out_name else "Group bus (pruned if unreferenced)"
-                else:
-                    route_txt = "Empty folder (pruned on export)"
-            elif out_name:
-                route_txt = f"\u2192 {out_name} (template kept)"
-            else:
-                route_txt = "Template folder (kept untouched)"
-            item.setText(3, route_txt)
-            item.setForeground(3, QColor(COLORS["dim"]))
-            return
-        if is_blank:
-            trim_txt = "Bus: Pre-Gain" if opts["stage_bus_faders"] else "Folder + Group"
-            trim_col = COLORS["clean"] if opts["stage_bus_faders"] else COLORS["metadata"]
-            route_txt = "Output \u2192 Stereo Out \u00b7 UColorSet RGB"
-        else:
-            if bus_name and opts["stage_bus_faders"]:
-                trim_txt = (
-                    f"Bus: {bus_name} (Pre-Gain)"
-                    if bus_name != str(folder.get("name") or "")
-                    else "Folder Bus (Pre-Gain)"
-                )
-                trim_col = COLORS["clean"]
-            elif bus_name:
-                trim_txt, trim_col = f"Bus: {bus_name}", COLORS["metadata"]
-            else:
-                trim_txt, trim_col = "Plain Folder", COLORS["metadata"]
-            if bus_name and out_name:
-                route_txt = (
-                    f"{bus_name} \u2192 {out_name}"
-                    if bus_name != str(folder.get("name") or "")
-                    else f"\u2192 {out_name}"
-                )
-            elif bus_name:
-                route_txt = f"Group: {bus_name} \u2192 Stereo Out"
-            else:
-                route_txt = "Folder \u2192 Stereo Out"
-        item.setText(2, trim_txt)
-        item.setForeground(2, QColor(trim_col))
-        item.setText(3, route_txt)
-        item.setForeground(3, QColor(COLORS["metadata"]))
-
-    def _decorate_folder_columns(
-        self,
-        item: QTreeWidgetItem,
-        folder: dict[str, Any],
-        member_count: int,
-        *,
-        has_subtree_tracks: bool | None = None,
-        opts: dict[str, Any] | None = None,
-        mode: str | None = None,
-        topo: Any = None,
-    ) -> None:
-        if self.page.folder_tree.columnCount() < 4:
-            return
-        populated = (member_count > 0) if has_subtree_tracks is None else has_subtree_tracks
-        mode = self.signal_flow_ctrl.active_daw_mode() if mode is None else mode
-        if mode == "dawproject":
-            self._decorate_dawproject_folder_columns(
-                item, folder, member_count, has_subtree_tracks=populated, opts=opts, topo=topo
-            )
-            return
-        if mode == "reaper":
-            self._decorate_reaper_folder_columns(
-                item, folder, member_count, has_subtree_tracks=populated, opts=opts
-            )
-            return
-        if mode == "logic":
-            self._decorate_logic_folder_columns(
-                item, folder, member_count, has_subtree_tracks=populated, opts=opts
-            )
-            return
-        if mode == "studiopro":
-            self._decorate_studiopro_folder_columns(
-                item, folder, member_count, has_subtree_tracks=populated, opts=opts
-            )
-            return
-        if mode == "cubase":
-            self._decorate_cubase_folder_columns(
-                item, folder, member_count, has_subtree_tracks=populated, opts=opts
-            )
-            return
-        topo = self.signal_flow_ctrl.current_topology if topo is None else topo
-        meta = topo.lookup(str(folder.get("id", "")), str(folder.get("name", ""))) if topo else None
-        opts = self._protools_ptx_options() if not opts else opts
-        is_routing = folder.get("folder_type") == "routing"
-        in_bus_val = (
-            (getattr(meta, "input_bus", None) if meta is not None else None)
-            or (str(folder.get("input_bus_name") or folder.get("name") or "") if folder.get("is_blank_auto") else None)
-        )
-        in_bus = f"Bus: {in_bus_val}" if in_bus_val else ("None (Basic)" if not is_routing else "\u2014")
-        item.setText(1, in_bus)
-        item.setForeground(1, QColor(COLORS["text"] if in_bus_val else COLORS["metadata"]))
-
-        vca_val = getattr(meta, "vca_track", None) if meta is not None else None
-        vca = vca_val if (vca_val and opts["link_template_vcas"] and opts["group_type"].lower() != "edit") else None
-        if not opts["auto_group_folders"]:
-            grp_txt, grp_col = "Auto-grouping off", COLORS["dim"]
-        elif member_count > 0:
-            if vca:
-                grp_txt, grp_col = f"Group: {folder['name']} \u2192 {vca}", COLORS["clean"]
-            elif folder.get("is_blank_auto"):
-                grp_txt, grp_col = f"Group: {folder['name']} ({opts['group_type']})", COLORS["metadata"]
-            else:
-                grp_txt, grp_col = f"Group: {folder['name']} (no VCA)", COLORS["metadata"]
-        elif vca:
-            grp_txt, grp_col = f"VCA: {vca} (0 tracks)", COLORS["dim"]
-        else:
-            grp_txt, grp_col = "No tracks (no group)", COLORS["dim"]
-        item.setText(2, grp_txt)
-        item.setForeground(2, QColor(grp_col))
-
-        route_txt = (
-            (getattr(meta, "output_chain", "") if meta is not None else "")
-            or (f"\u2192 {folder.get('output_bus_name') or 'Out 1-2'}" if folder.get("is_blank_auto") else "")
-        )
-        item.setText(3, route_txt)
-        item.setForeground(3, QColor(COLORS["metadata"] if populated else COLORS["dim"]))
-
-    def _dawproject_track_trim_tag(
-        self, track: Any, topo: Any, opts: dict[str, Any], *, has_cal: bool,
-    ) -> str:
-        is_clip_mode = opts["gain_mode"] in CLIP_GAIN_DAWPROJECT_MODES
-        if is_clip_mode or not (opts["apply_trim_gain"] and has_cal):
-            return "0.0 dB"
-        session = self._state.session
-        if track is None or session is None:
-            return "calibrated"
-        try:
-            plan = resolve_dawproject_track_staging(
-                session,
-                track,
-                gain_mode=opts["gain_mode"],
-                apply_trim_gain=True,
-                fader_ceiling_db=float(opts["fader_ceiling_db"]),
-                leaf_trim_min_db=getattr(topo, "donor_min_db", None),
-                leaf_trim_max_db=getattr(topo, "donor_max_db", None),
-            )
-            return "0.0 dB" if abs(plan.trim_gain_db) < 0.05 else f"{plan.trim_gain_db:+.1f} dB"
-        except ValueError:
-            return "calibrated"
-
-    def _decorate_logic_track_columns(
-        self,
-        track_item: QTreeWidgetItem,
-        folder: dict[str, Any],
-        track: Any,
-        *,
-        opts: dict[str, Any] | None = None,
-    ) -> None:
-        opts = self._logic_options() if opts is None else opts
-        session = self._state.session
-        gain_txt = "\u2014"
-        if track is not None and session is not None:
-            try:
-                plan = resolve_logic_track_staging(
-                    session, track,
-                    gain_mode=opts["gain_mode"],
-                    apply_trim_gain=opts["insert_track_trim"] and opts["apply_trim_gain"],
-                    fader_ceiling_db=float(opts["fader_ceiling_db"]),
-                )
-                if opts["gain_mode"] in REGION_GAIN_LOGIC_MODES:
-                    gain_txt = f"Region Gain ({int(round(plan.clip_gain_db)):+d} dB)"
-                elif opts["insert_track_trim"]:
-                    gain_txt = f"Utility \u2192 Gain ({plan.trim_gain_db:+.1f} dB)"
-            except ValueError:
-                gain_txt = "Region Gain"
-        track_item.setText(2, gain_txt)
-        track_item.setForeground(2, QColor(COLORS["metadata"]))
-        track_item.setText(3, f"Stack Member \u2192 {folder.get('name', '')}")
-        track_item.setForeground(3, QColor(COLORS["text"]))
-
-    def _decorate_studiopro_track_columns(
-        self,
-        track_item: QTreeWidgetItem,
-        folder: dict[str, Any],
-        track: Any,
-        *,
-        opts: dict[str, Any] | None = None,
-    ) -> None:
-        opts = self._studiopro_options() if opts is None else opts
-        session = self._state.session
-        gain_txt = "\u2014"
-        if track is not None and session is not None:
-            try:
-                plan = resolve_studiopro_track_staging(
-                    session, track,
-                    gain_mode=opts["gain_mode"],
-                    apply_trim_gain=opts["insert_track_trim"] and opts["apply_trim_gain"],
-                    fader_ceiling_db=float(opts["fader_ceiling_db"]),
-                )
-                if opts["gain_mode"] in CLIP_GAIN_STUDIOPRO_MODES:
-                    gain_txt = f"Clip Gain ({plan.clip_gain_db:+.1f} dB)"
-                elif opts["insert_track_trim"]:
-                    tlbl = "InputFX" if opts["trim_plugin"] == TRIM_PLUGIN_INPUT_FX else "Mixtool"
-                    gain_txt = f"{tlbl} ({plan.trim_gain_db:+.1f} dB)"
-            except ValueError:
-                gain_txt = "Clip Gain"
-        track_item.setText(2, gain_txt)
-        track_item.setForeground(2, QColor(COLORS["metadata"]))
-        bus_name = str(folder.get("bus_name") or "").strip()
-        if opts["auto_route_folders"] and bus_name:
-            route_txt = f"Auto-route \u2192 Bus: {bus_name}"
-        elif not opts["auto_route_folders"]:
-            route_txt = "Route \u2192 Main (auto-route off)"
-        else:
-            route_txt = "Route \u2192 Main"
-        track_item.setText(3, route_txt)
-        track_item.setForeground(3, QColor(COLORS["text"]))
-
-    def _decorate_cubase_track_columns(
-        self,
-        track_item: QTreeWidgetItem,
-        folder: dict[str, Any],
-        track: Any,
-        *,
-        opts: dict[str, Any] | None = None,
-    ) -> None:
-        opts = self._cubase_options() if opts is None else opts
-        session = self._state.session
-        gain_txt = "\u2014"
-        if track is not None and session is not None:
-            try:
-                plan = resolve_cubase_track_staging(
-                    session, track,
-                    gain_mode=opts["gain_mode"],
-                    apply_trim_gain=opts["insert_track_trim"] and opts["apply_trim_gain"],
-                    fader_ceiling_db=float(opts["fader_ceiling_db"]),
-                )
-                if opts["gain_mode"] in CLIP_GAIN_CUBASE_MODES:
-                    gain_txt = f"Clip Gain ({plan.clip_gain_db:+.1f} dB)"
-                elif opts["insert_track_trim"]:
-                    gain_txt = f"Pre-Gain ({plan.trim_gain_db:+.1f} dB)"
-            except ValueError:
-                gain_txt = "Clip Gain"
-        track_item.setText(2, gain_txt)
-        track_item.setForeground(2, QColor(COLORS["metadata"]))
-        bus_name = str(folder.get("bus_name") or "").strip()
-        if opts["auto_route_folders"] and bus_name:
-            route_txt = f"Auto-route \u2192 Group: {bus_name}"
-        elif not opts["auto_route_folders"]:
-            route_txt = "Route \u2192 Stereo Out (auto-route off)"
-        else:
-            route_txt = "Route \u2192 Stereo Out"
-        track_item.setText(3, route_txt)
-        track_item.setForeground(3, QColor(COLORS["text"]))
-
-    def _decorate_dawproject_track_columns(
-        self,
-        track_item: QTreeWidgetItem,
-        folder: dict[str, Any],
-        track: Any,
-        *,
-        opts: dict[str, Any] | None = None,
-        topo: Any = None,
-        meta: Any = None,
-    ) -> None:
-        opts = self._dawproject_options() if opts is None else opts
-        donor = getattr(topo, "donor_plugin_name", None) if topo is not None else None
-        has_cal = bool(getattr(topo, "has_calibrated_donor", False))
-        if opts["insert_track_trim"] and donor:
-            tag = self._dawproject_track_trim_tag(track, topo, opts, has_cal=has_cal)
-            track_item.setText(2, f"{donor} (VST3, {tag})")
-            track_item.setForeground(2, QColor(COLORS["metadata"]))
-        else:
-            track_item.setText(2, "\u2014")
-            track_item.setForeground(2, QColor(COLORS["dim"]))
-        rbus = (
-            getattr(meta, "resolved_routing_channel_name", None)
-            or getattr(meta, "bus_channel_name", None)
-        ) if meta is not None else (
-            str(folder.get("bus_name") or folder.get("name") or "") if folder.get("is_blank_auto") else None
-        )
-        track_item.setText(3, f"Route \u2192 Ch: {rbus}" if rbus else "\u2014")
-        track_item.setForeground(3, QColor(COLORS["text"] if rbus else COLORS["metadata"]))
-
-    def _decorate_reaper_track_columns(
-        self,
-        track_item: QTreeWidgetItem,
-        folder: dict[str, Any],
-        track: Any,
-        *,
-        opts: dict[str, Any] | None = None,
-    ) -> None:
-        opts = self._reaper_options() if opts is None else opts
-        session = self._state.session
-        gain_txt = "\u2014"
-        if track is not None and session is not None:
-            try:
-                plan = resolve_reaper_track_staging(
-                    session, track,
-                    gain_mode=opts["gain_mode"],
-                    apply_trim_gain=opts["insert_track_trim"] and opts["apply_trim_gain"],
-                    fader_ceiling_db=float(opts["fader_ceiling_db"]),
-                )
-                if opts["gain_mode"] in ITEM_GAIN_REAPER_MODES:
-                    gain_txt = f"Item Gain ({plan.clip_gain_db:+.1f} dB)"
-                elif opts["insert_track_trim"]:
-                    gain_txt = f"Slot 1 Trim ({plan.trim_gain_db:+.1f} dB)"
-            except ValueError:
-                gain_txt = "Item Gain"
-        track_item.setText(2, gain_txt)
-        track_item.setForeground(2, QColor(COLORS["metadata"]))
-        track_item.setText(3, f"Parent Send \u2192 {folder.get('name', '')}")
-        track_item.setForeground(3, QColor(COLORS["text"]))
-
-    def _decorate_track_columns(
-        self,
-        track_item: QTreeWidgetItem,
-        folder: dict[str, Any],
-        *,
-        track: Any = None,
-        opts: dict[str, Any] | None = None,
-        mode: str | None = None,
-        topo: Any = None,
-    ) -> None:
-        topo = self.signal_flow_ctrl.current_topology if topo is None else topo
-        meta = topo.lookup(str(folder.get("id", "")), str(folder.get("name", ""))) if topo else None
-        mode = self.signal_flow_ctrl.active_daw_mode() if mode is None else mode
-        track_item.setText(1, "\u2014")
-        track_item.setForeground(1, QColor(COLORS["metadata"]))
-        if mode == "studiopro":
-            self._decorate_studiopro_track_columns(track_item, folder, track, opts=opts)
-            return
-        if mode == "cubase":
-            self._decorate_cubase_track_columns(track_item, folder, track, opts=opts)
-            return
-        if mode == "dawproject":
-            self._decorate_dawproject_track_columns(track_item, folder, track, opts=opts, topo=topo, meta=meta)
-            return
-        if mode == "logic":
-            self._decorate_logic_track_columns(track_item, folder, track, opts=opts)
-            return
-        if mode == "reaper":
-            self._decorate_reaper_track_columns(track_item, folder, track, opts=opts)
-            return
-        opts = self._protools_ptx_options() if not opts else opts
-        grp_lbl = f"member of {folder['name']}" if opts["auto_group_folders"] else "\u2014"
-        track_item.setText(2, grp_lbl)
-        track_item.setForeground(2, QColor(COLORS["metadata"] if opts["auto_group_folders"] else COLORS["dim"]))
-        rbus = (
-            (getattr(meta, "resolved_routing_bus", None) if meta is not None else None)
-            or (str(folder.get("input_bus_name") or folder.get("name") or "") if folder.get("is_blank_auto") else None)
-        )
-        if opts["auto_route"] and rbus:
-            track_item.setText(3, f"Auto-route \u2192 Bus: {rbus}")
-            track_item.setForeground(3, QColor(COLORS["text"]))
-        elif not opts["auto_route"]:
-            track_item.setText(3, "Auto-route off")
-            track_item.setForeground(3, QColor(COLORS["dim"]))
-        else:
-            track_item.setText(3, "\u2014")
-            track_item.setForeground(3, QColor(COLORS["metadata"]))
-
-    def _add_folder_track_node(
-        self,
-        parent_item: QTreeWidgetItem,
-        folder: dict[str, Any],
-        fname: str,
-        ctx: _FolderTreeRenderContext,
-    ) -> None:
-        track_item = QTreeWidgetItem(parent_item)
-        te = ctx.entry_map.get(fname)
-        out_fn = te.output_filename if te else fname
-        tc = ctx.track_map.get(out_fn)
-        repaired_tag = (
-            "  (repaired WAV)"
-            if (tc is not None and self._state.session is not None and is_repaired_transfer_track(self._state.session, tc))
-            else ""
-        )
-        if te:
-            default_stem = os.path.splitext(te.output_filename)[0]
-            label = (
-                f"{te.daw_track_name}  \u2190 {te.output_filename}{repaired_tag}"
-                if te.daw_track_name != default_stem
-                else f"{fname}{repaired_tag}"
-            )
-            track_item.setText(0, label)
-        else:
-            track_item.setText(0, f"{fname}{repaired_tag}")
-        track_item.setData(0, Qt.ItemDataRole.UserRole, fname)
-        track_item.setData(0, Qt.ItemDataRole.UserRole + 1, "track")
-        track_item.setFlags(
-            (track_item.flags() | Qt.ItemFlag.ItemIsDragEnabled) & ~Qt.ItemFlag.ItemIsDropEnabled
-        )
-        if ctx.column_count >= 4:
-            self._decorate_track_columns(
-                track_item, folder, track=tc, opts=ctx.opts, mode=ctx.mode, topo=ctx.topo
-            )
-        if tc and tc.group:
-            tint = tint_group_color(self._state, tc.group, ctx.gcm)
-            if tint:
-                for col in range(ctx.column_count):
-                    track_item.setBackground(col, tint)
+            self._populating_folder_tree = False
+        if mode != "basic":
+            self._refresh_active_daw_summary_text(opts=opts if opts else None, flat=flat)
 
     def _assign_tracks_to_folder_impl(
         self, filenames: list[str], folder_id: str, insert_index: int = -1, *, refresh: bool = True
@@ -2926,39 +2430,15 @@ def _is_cubase_processor(processor: Any) -> bool:
     return processor is not None and str(getattr(processor, "id", "")).startswith("cubase")
 
 
-def _folder_icon(color_hex: str) -> QIcon:
-    sz = 14
-    pix = QPixmap(sz, sz)
-    pix.fill(Qt.GlobalColor.transparent)
-    p = QPainter(pix)
-    p.setRenderHint(QPainter.RenderHint.Antialiasing)
-    p.setBrush(QColor(color_hex))
-    p.setPen(QPen(QColor(color_hex).darker(130), 1))
-    p.drawRoundedRect(1, 1, sz - 2, sz - 2, 3, 3)
-    p.end()
-    return QIcon(pix)
-
-
 def _build_folder_children_map(folders: list[dict[str, Any]]) -> dict[str | None, list[dict[str, Any]]]:
+    known_ids = {f["id"] for f in folders}
     children_map: dict[str | None, list[dict[str, Any]]] = {}
     for folder in folders:
-        children_map.setdefault(folder.get("parent_id"), []).append(folder)
+        pid = folder.get("parent_id")
+        children_map.setdefault(pid if pid in known_ids else None, []).append(folder)
     for children in children_map.values():
         children.sort(key=lambda f: f.get("index", 0))
     return children_map
-
-
-def _has_subtree_tracks(
-    folder_id: str,
-    children_map: dict[str | None, list[dict[str, Any]]],
-    folder_tracks: dict[str, list[str]],
-) -> bool:
-    if folder_tracks.get(folder_id):
-        return True
-    return any(
-        _has_subtree_tracks(child["id"], children_map, folder_tracks)
-        for child in children_map.get(folder_id, [])
-    )
 
 
 def _build_folder_tracks_map(

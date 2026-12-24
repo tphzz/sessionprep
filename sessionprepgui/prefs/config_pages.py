@@ -41,17 +41,19 @@ from .param_form import (
     _build_param_page,
     _read_widget,
     _set_widget_value,
+    build_locked_param_row,
 )
 from .protools_prefs import (
     ProToolsTemplatesWidget,
     _set_param_row_enabled,
+    install_protools_group_wiring,
     install_protools_mode_wiring,
     install_protools_strip_silence_wiring,
     install_protools_trim_plugin_wiring,
     install_strip_silence_wiring,
 )
-from .cubase_prefs import CubaseTemplatesWidget, build_cubase_trim_info_row, install_cubase_trim_wiring
-from .logic_prefs import LogicTemplatesWidget, build_logic_trim_info_row, install_logic_trim_wiring
+from .cubase_prefs import CubaseTemplatesWidget, build_cubase_trim_locked_row
+from .logic_prefs import LogicTemplatesWidget, build_logic_trim_locked_row
 from .reaper_prefs import ReaperTemplatesWidget, install_reaper_trim_wiring
 from .studiopro_prefs import StudioProTemplatesWidget, install_studiopro_trim_wiring
 from .templates_table import DawTemplatesTableWidget, TemplateTableSpec
@@ -594,21 +596,17 @@ def install_stereo_compat_wiring(widgets: list[tuple[str, QWidget]]) -> Callable
 
 
 def install_dawproject_trim_wiring(widgets: list[tuple[str, QWidget]]) -> Callable[[], None]:
-    """Enable DAWproject trim controls whenever Track Gain Method is Slot 1 VST3 Trim or bus staging is active."""
+    """Enable DAWproject Pre-Insert Trim whenever Track Gain Method is Pre-Insert Trim or bus staging is active."""
     by_key = dict(widgets)
     method_combo = by_key.get("dawproject_track_gain_method")
     trim_combo = by_key.get("dawproject_trim_plugin")
-    apply_cb = by_key.get("dawproject_apply_trim_gain")
     bus_cb = by_key.get("dawproject_stage_bus_faders")
 
     def apply_state() -> None:
         method = str(method_combo.currentData() or "trim") if isinstance(method_combo, QComboBox) else "trim"
         bus_on = isinstance(bus_cb, QCheckBox) and bus_cb.isChecked()
-        uses_trim = (method == "trim") or bus_on
         if isinstance(trim_combo, QComboBox):
-            _set_param_row_enabled(trim_combo, uses_trim)
-        if isinstance(apply_cb, QCheckBox):
-            _set_param_row_enabled(apply_cb, uses_trim)
+            _set_param_row_enabled(trim_combo, (method == "trim") or bus_on)
 
     if isinstance(method_combo, QComboBox):
         method_combo.currentIndexChanged.connect(lambda _idx: apply_state())
@@ -618,39 +616,98 @@ def install_dawproject_trim_wiring(widgets: list[tuple[str, QWidget]]) -> Callab
     return apply_state
 
 
+def _build_locked_auto_route_row(
+    daw_name: str,
+    key: str,
+    what_it_controls: str,
+    *,
+    session_local: bool = False,
+) -> tuple[QWidget, QWidget]:
+    """Build the locked Fusion checkbox row for DAWs where folder/stack containment inherently routes audio."""
+    spec = ParamSpec(
+        key=key,
+        type=bool,
+        default=True,
+        label="Auto-route Tracks to Folder Bus",
+        group="Routing, Cleanup & Colors",
+        help=ParamHelp(
+            summary=f"Always enabled in {daw_name}: placing a track inside a folder/stack inherently routes its audio through that bus.",
+            what_it_controls=what_it_controls,
+            impact_scope="phase3",
+        ),
+    )
+    return build_locked_param_row(spec, daw_name=daw_name, session_local=session_local)
+
+
+def _mount_daw_templates_table(
+    pg: QWidget,
+    cards: dict[str, Any],
+    tpl_widget: QWidget,
+) -> None:
+    general_card = cards.get("General & Mix Templates")
+    if general_card is not None:
+        general_card.add_extra_widget(tpl_widget)
+    else:
+        pg_layout = pg.layout()
+        if isinstance(pg_layout, QVBoxLayout):
+            pg_layout.insertWidget(pg_layout.count() - 1, tpl_widget)
+
+
+def _attach_dawproject_prefs_widgets(
+    pg: QWidget,
+    section_cfg: dict[str, Any],
+    dp_widgets: list[tuple[str, QWidget]],
+) -> DawProjectTemplatesWidget:
+    tpl_widget = DawProjectTemplatesWidget()
+    tpl_widget.set_templates(section_cfg.get("dawproject_templates", []))
+    cards = getattr(pg, "_section_cards", {})
+    session_local = bool(getattr(pg, "_session_local", False))
+    extra_help: list[QWidget] = [tpl_widget]
+    _mount_daw_templates_table(pg, cards, tpl_widget)
+    install_dawproject_trim_wiring(dp_widgets)
+    install_strip_silence_wiring(pg, dp_widgets, prefix="dawproject_strip_")
+    dp_preview = build_dawproject_signal_chain_preview(dp_widgets)
+    gain_card = cards.get("Gain Staging & Bus Calibration")
+    if gain_card is not None:
+        pan_w = dict(dp_widgets).get("dawproject_pan_law_db")
+        pan_row = getattr(pan_w, "_param_row_container", None) if pan_w is not None else None
+        if isinstance(pan_row, QWidget):
+            idx = gain_card.body_layout.indexOf(pan_row)
+            gain_card.add_subsection_divider(
+                "DAWPROJECT PAN LAW", dependent_rows=[pan_row], index=idx if idx >= 0 else None,
+            )
+        gain_card.add_extra_widget(dp_preview)
+    routing_card = cards.get("Routing, Cleanup & Colors")
+    if routing_card is not None:
+        ar_row, ar_ed = _build_locked_auto_route_row(
+            "DAWproject",
+            "dawproject_auto_route_locked",
+            "In DAWproject, tracks placed inside a Submix Folder automatically route to that folder's submix channel (or nearest enclosing submix).",
+            session_local=session_local,
+        )
+        routing_card.add_row(ar_row, index=0)
+        extra_help.append(ar_ed)
+    pg._extra_help_widgets = extra_help  # type: ignore[attr-defined]
+    pg._signal_chain_preview = dp_preview  # type: ignore[attr-defined]
+    return tpl_widget
+
+
 def attach_daw_prefs_widgets(
     processor_id: str,
     pg: QWidget,
     section_cfg: dict[str, Any],
     dp_widgets: list[tuple[str, QWidget]],
 ) -> TemplateEditorWidget | None:
-    """Attach templates table, trim/strip wiring, and signal-chain preview for one DAW section."""
+    """Attach templates table, trim/strip wiring, locked rows, and signal-chain preview for one DAW section."""
     if processor_id == "dawproject":
-        tpl_widget = DawProjectTemplatesWidget()
-        tpl_widget.set_templates(section_cfg.get("dawproject_templates", []))
-        cards = getattr(pg, "_section_cards", {})
-        general_card = cards.get("General & Mix Templates")
-        if general_card is not None:
-            general_card.add_extra_widget(tpl_widget)
-        else:
-            pg_layout = pg.layout()
-            if isinstance(pg_layout, QVBoxLayout):
-                pg_layout.insertWidget(pg_layout.count() - 1, tpl_widget)
-        pg._extra_help_widgets = [tpl_widget]  # type: ignore[attr-defined]
-        install_dawproject_trim_wiring(dp_widgets)
-        install_strip_silence_wiring(pg, dp_widgets, prefix="dawproject_strip_")
-        dp_preview = build_dawproject_signal_chain_preview(dp_widgets)
-        gain_card = cards.get("Gain Staging & Slot 1 VST3 Trim")
-        if gain_card is not None:
-            gain_card.add_extra_widget(dp_preview)
-        pg._signal_chain_preview = dp_preview  # type: ignore[attr-defined]
-        return tpl_widget
+        return _attach_dawproject_prefs_widgets(pg, section_cfg, dp_widgets)
     if processor_id == "protools":
         pt_widget = ProToolsTemplatesWidget()
         pt_widget.set_templates(section_cfg.get("protools_templates", []))
         install_protools_mode_wiring(pg, dp_widgets, pt_widget)
         install_protools_strip_silence_wiring(pg, dp_widgets)
         install_protools_trim_plugin_wiring(pg, dp_widgets)
+        install_protools_group_wiring(dp_widgets)
         return pt_widget
     if processor_id == "reaper":
         return _attach_reaper_prefs_widgets(pg, section_cfg, dp_widgets)
@@ -705,20 +762,26 @@ def _attach_reaper_prefs_widgets(
     rp_widget = ReaperTemplatesWidget()
     rp_widget.set_templates(section_cfg.get("reaper_templates", []))
     cards = getattr(pg, "_section_cards", {})
-    general_card = cards.get("General & Mix Templates")
-    if general_card is not None:
-        general_card.add_extra_widget(rp_widget)
-    else:
-        pg_layout = pg.layout()
-        if isinstance(pg_layout, QVBoxLayout):
-            pg_layout.insertWidget(pg_layout.count() - 1, rp_widget)
-    pg._extra_help_widgets = [rp_widget]  # type: ignore[attr-defined]
+    session_local = bool(getattr(pg, "_session_local", False))
+    extra_help: list[QWidget] = [rp_widget]
+    _mount_daw_templates_table(pg, cards, rp_widget)
     install_reaper_trim_wiring(rp_widgets)
     install_strip_silence_wiring(pg, rp_widgets, prefix="reaper_strip_")
     rp_preview = build_reaper_signal_chain_preview(rp_widgets)
-    gain_card = cards.get("Gain Staging & Slot 1 Trim (JSFX / VST3)")
+    gain_card = cards.get("Gain Staging & Bus Calibration")
     if gain_card is not None:
         gain_card.add_extra_widget(rp_preview)
+    routing_card = cards.get("Routing, Cleanup & Colors")
+    if routing_card is not None:
+        ar_row, ar_ed = _build_locked_auto_route_row(
+            "REAPER",
+            "reaper_auto_route_locked",
+            "In REAPER, ISBUS folder containment automatically routes child tracks through their parent folder bus via Parent Send.",
+            session_local=session_local,
+        )
+        routing_card.add_row(ar_row, index=0)
+        extra_help.append(ar_ed)
+    pg._extra_help_widgets = extra_help  # type: ignore[attr-defined]
     pg._signal_chain_preview = rp_preview  # type: ignore[attr-defined]
     return rp_widget
 
@@ -731,21 +794,28 @@ def _attach_logic_prefs_widgets(
     lp_widget = LogicTemplatesWidget()
     lp_widget.set_templates(section_cfg.get("logic_templates", []))
     cards = getattr(pg, "_section_cards", {})
-    general_card = cards.get("General & Mix Templates")
-    if general_card is not None:
-        general_card.add_extra_widget(lp_widget)
-    else:
-        pg_layout = pg.layout()
-        if isinstance(pg_layout, QVBoxLayout):
-            pg_layout.insertWidget(pg_layout.count() - 1, lp_widget)
-    pg._extra_help_widgets = [lp_widget]  # type: ignore[attr-defined]
-    install_logic_trim_wiring(lp_widgets)
+    session_local = bool(getattr(pg, "_session_local", False))
+    extra_help: list[QWidget] = [lp_widget]
+    _mount_daw_templates_table(pg, cards, lp_widget)
     install_strip_silence_wiring(pg, lp_widgets, prefix="logic_strip_")
     lp_preview = build_logic_signal_chain_preview(lp_widgets)
-    gain_card = cards.get("Gain Staging & Slot 1 Trim (Apple Utility \u2192 Gain)")
+    gain_card = cards.get("Gain Staging & Bus Calibration")
     if gain_card is not None:
-        gain_card.add_extra_widget(build_logic_trim_info_row())
+        trim_row, trim_ed = build_logic_trim_locked_row(session_local=session_local)
+        gain_card.add_row(trim_row, index=1)
         gain_card.add_extra_widget(lp_preview)
+        extra_help.append(trim_ed)
+    routing_card = cards.get("Routing, Cleanup & Colors")
+    if routing_card is not None:
+        ar_row, ar_ed = _build_locked_auto_route_row(
+            "Logic Pro",
+            "logic_auto_route_locked",
+            "In Logic Pro, tracks placed inside a Summing Track Stack automatically route to that stack's summing bus.",
+            session_local=session_local,
+        )
+        routing_card.add_row(ar_row, index=0)
+        extra_help.append(ar_ed)
+    pg._extra_help_widgets = extra_help  # type: ignore[attr-defined]
     pg._signal_chain_preview = lp_preview  # type: ignore[attr-defined]
     return lp_widget
 
@@ -758,18 +828,12 @@ def _attach_studiopro_prefs_widgets(
     sp_widget = StudioProTemplatesWidget()
     sp_widget.set_templates(section_cfg.get("studiopro_templates", []))
     cards = getattr(pg, "_section_cards", {})
-    general_card = cards.get("General & Mix Templates")
-    if general_card is not None:
-        general_card.add_extra_widget(sp_widget)
-    else:
-        pg_layout = pg.layout()
-        if isinstance(pg_layout, QVBoxLayout):
-            pg_layout.insertWidget(pg_layout.count() - 1, sp_widget)
+    _mount_daw_templates_table(pg, cards, sp_widget)
     pg._extra_help_widgets = [sp_widget]  # type: ignore[attr-defined]
     install_studiopro_trim_wiring(sp_widgets)
     install_strip_silence_wiring(pg, sp_widgets, prefix="studiopro_strip_")
     sp_preview = build_studiopro_signal_chain_preview(sp_widgets)
-    gain_card = cards.get("Gain Staging & Pre-Insert Trim (InputFX / Mixtool)")
+    gain_card = cards.get("Gain Staging & Bus Calibration")
     if gain_card is not None:
         gain_card.add_extra_widget(sp_preview)
     pg._signal_chain_preview = sp_preview  # type: ignore[attr-defined]
@@ -784,21 +848,18 @@ def _attach_cubase_prefs_widgets(
     cb_widget = CubaseTemplatesWidget()
     cb_widget.set_templates(section_cfg.get("cubase_templates", []))
     cards = getattr(pg, "_section_cards", {})
-    general_card = cards.get("General & Mix Templates")
-    if general_card is not None:
-        general_card.add_extra_widget(cb_widget)
-    else:
-        pg_layout = pg.layout()
-        if isinstance(pg_layout, QVBoxLayout):
-            pg_layout.insertWidget(pg_layout.count() - 1, cb_widget)
-    pg._extra_help_widgets = [cb_widget]  # type: ignore[attr-defined]
-    install_cubase_trim_wiring(cb_widgets)
+    session_local = bool(getattr(pg, "_session_local", False))
+    extra_help: list[QWidget] = [cb_widget]
+    _mount_daw_templates_table(pg, cards, cb_widget)
     install_strip_silence_wiring(pg, cb_widgets, prefix="cubase_strip_")
     cb_preview = build_cubase_signal_chain_preview(cb_widgets)
-    gain_card = cards.get("Gain Staging & Pre-Gain (Channel Strip)")
+    gain_card = cards.get("Gain Staging & Bus Calibration")
     if gain_card is not None:
-        gain_card.add_extra_widget(build_cubase_trim_info_row())
+        trim_row, trim_ed = build_cubase_trim_locked_row(session_local=session_local)
+        gain_card.add_row(trim_row, index=1)
         gain_card.add_extra_widget(cb_preview)
+        extra_help.append(trim_ed)
+    pg._extra_help_widgets = extra_help  # type: ignore[attr-defined]
     pg._signal_chain_preview = cb_preview  # type: ignore[attr-defined]
     return cb_widget
 
@@ -843,6 +904,7 @@ def build_config_pages(
             collapsible_groups=collapsible,
             hidden_keys=hidden_keys,
             group_title_overrides=title_overrides,
+            session_local=session_local,
         )
         return page
 

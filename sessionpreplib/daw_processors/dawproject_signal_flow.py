@@ -49,15 +49,9 @@ from ..signal_flow import (
     signal_flow_attenuate_only,
 )
 from ..strip_silence import (
-    STRIP_ALL_SILENT_KEEP_WHOLE,
-    STRIP_ALL_SILENT_SKIP_EMPTY,
-    STRIP_REF_POST_GAIN,
-    STRIP_REF_RAW,
-    STRIP_SCOPE_ALL_TRACKS,
-    STRIP_SCOPE_GROUP_OPT_IN,
-    STRIP_SCOPE_OFF,
     ResolvedTrackStrip,
     StripSilenceParams,
+    build_strip_silence_params,
     default_group_strip_silence,
     resolve_track_strip_decision,
 )
@@ -171,21 +165,21 @@ def dawproject_config_params() -> list[ParamSpec]:
             default=TRACK_GAIN_METHOD_TRIM,
             choices=[TRACK_GAIN_METHOD_TRIM, TRACK_GAIN_METHOD_CLIP],
             choice_labels={
-                TRACK_GAIN_METHOD_TRIM: "Slot 1 VST3 Trim (cross-DAW)",
-                TRACK_GAIN_METHOD_CLIP: "Clip Gain (Bitwig / spec)",
+                TRACK_GAIN_METHOD_TRIM: "Pre-Insert Trim (VST3 \u00b7 Cross-DAW)",
+                TRACK_GAIN_METHOD_CLIP: "Clip Gain (Native \u00b7 Bitwig / Spec)",
             },
             label="Track Gain Method",
             description=(
                 "How pre-insert track gain is applied in DAWproject when Session Gain Staging is "
-                "Preserve Mix or Unity: Slot 1 VST3 Trim (cross-DAW, default) or native Clip Gain "
-                "(Bitwig / spec, zero plugins on audio tracks)."
+                "Preserve Mix or Unity: Pre-Insert Trim (VST3 \u00b7 Cross-DAW, default) or native Clip Gain "
+                "(Bitwig / Spec, zero plugins on audio tracks)."
             ),
         ),
         ParamSpec(
             key="dawproject_trim_plugin", type=str, default="auto",
             choices=list(VALID_DAWPROJECT_TRIM_PLUGINS),
             choice_labels=dict(DAWPROJECT_TRIM_PLUGIN_LABELS),
-            label="Gain Insert Plugin (Slot 1)",
+            label="Pre-Insert Trim",
             description=(
                 "Preferred VST3 gain-trim plugin inserted into Slot 1. Auto uses the template's "
                 "donor (donor-only); explicit TrackControl/Protility clones from the template or "
@@ -199,13 +193,14 @@ def dawproject_config_params() -> list[ParamSpec]:
                 "Patch the calibrated VST3 .vstpreset gain value directly for TrackControl and "
                 "Protility (verified in Cubase 16 & Bitwig 6). Uncheck to insert unity (0.0 dB) instances."
             ),
+            gui_hidden=True,
         ),
         ParamSpec(
             key="dawproject_stage_bus_faders", type=bool, default=True,
-            label="Stage Folder & Submix Bus Faders",
+            label="Stage Mix Buses (Signal Flow)",
             description=(
-                "Reconstruct the template signal-flow DAG, sum adjusted audio tracks, and pre-set "
-                "routing folder and submix bus faders within the template fader ceiling."
+                "Reconstruct the template signal-flow DAG, sum adjusted audio tracks, and calibrate "
+                "routing folder and submix buses within the template fader ceiling."
             ),
         ),
         ParamSpec(
@@ -215,10 +210,18 @@ def dawproject_config_params() -> list[ParamSpec]:
         ),
         ParamSpec(
             key="dawproject_remove_unused_buses", type=bool, default=True,
-            label="Remove Orphaned Submix Buses",
+            label="Clean Up Unused Template Tracks",
             description=(
-                "Remove template submix channels that have no surviving upstream tracks or sends "
-                "after empty folder cleanup."
+                "Remove empty template folders, cascading orphaned submix buses with zero surviving "
+                "feeders, and unused VCAs on export while preserving FX folders/returns and active parallel buses."
+            ),
+        ),
+        ParamSpec(
+            key="dawproject_apply_track_colors", type=bool, default=True,
+            label="Apply Track Colors from SessionPrep Groups",
+            description=(
+                "Write SessionPrep group RGB colors onto created DAWproject audio tracks, clips, "
+                "and Blank Project Submix Folders."
             ),
         ),
     ]
@@ -226,69 +229,7 @@ def dawproject_config_params() -> list[ParamSpec]:
 
 def dawproject_strip_silence_config_params() -> list[ParamSpec]:
     """Return conservative DAWproject Strip Silence (non-destructive subclip) parameters."""
-    return [
-        ParamSpec(
-            key="dawproject_strip_scope", type=str, default=STRIP_SCOPE_GROUP_OPT_IN,
-            choices=[STRIP_SCOPE_OFF, STRIP_SCOPE_GROUP_OPT_IN, STRIP_SCOPE_ALL_TRACKS],
-            choice_labels={
-                STRIP_SCOPE_OFF: "Off (disabled globally)",
-                STRIP_SCOPE_GROUP_OPT_IN: "Opt-in by group (per-track override)",
-                STRIP_SCOPE_ALL_TRACKS: "All audio tracks (per-track override)",
-            },
-            label="Strip Silence Scope",
-            description="Controls which audio tracks receive non-destructive Strip Silence subclip placement.",
-        ),
-        ParamSpec(
-            key="dawproject_strip_threshold_db", type=float, default=-60.0, min=-96.0, max=-6.0,
-            widget_hint="slider",
-            label="Strip Threshold (dB)",
-            description="Peak level below which audio is treated as silence when creating non-destructive subclips.",
-        ),
-        ParamSpec(
-            key="dawproject_strip_min_duration_ms", type=int, default=1500, min=10, max=10000,
-            widget_hint="slider",
-            label="Min Strip Duration (ms)",
-            description="Minimum silent gap duration between active phrases before splitting into separate subclips.",
-        ),
-        ParamSpec(
-            key="dawproject_strip_start_pad_ms", type=int, default=25, min=0, max=2000,
-            widget_hint="slider",
-            label="Clip Start Pad (ms)",
-            description="Pre-roll margin added before each detected audio onset to preserve breath and attack transients.",
-        ),
-        ParamSpec(
-            key="dawproject_strip_end_pad_ms", type=int, default=100, min=0, max=5000,
-            widget_hint="slider",
-            label="Clip End Pad (ms)",
-            description="Release margin added after each active phrase to protect natural decay and room tails.",
-        ),
-        ParamSpec(
-            key="dawproject_strip_micro_fade_ms", type=float, default=3.0, min=0.0, max=50.0,
-            widget_hint="slider",
-            label="Boundary Micro-Fade (ms)",
-            description="Non-overlapping fade-in/fade-out length written on internal Strip Silence cut edges (0 disables).",
-        ),
-        ParamSpec(
-            key="dawproject_strip_detection_ref", type=str, default=STRIP_REF_RAW,
-            choices=[STRIP_REF_RAW, STRIP_REF_POST_GAIN],
-            choice_labels={
-                STRIP_REF_RAW: "Raw source audio (pre-Trim / Clip Gain)",
-                STRIP_REF_POST_GAIN: "Post-Trim / Clip Gain audio",
-            },
-            label="Detection Reference",
-            description="Whether Strip Threshold is evaluated against raw source peaks or post-Slot 1 Trim / Clip Gain peaks.",
-        ),
-        ParamSpec(
-            key="dawproject_strip_all_silent_policy", type=str, default=STRIP_ALL_SILENT_KEEP_WHOLE,
-            choices=[STRIP_ALL_SILENT_KEEP_WHOLE, STRIP_ALL_SILENT_SKIP_EMPTY],
-            choice_labels={
-                STRIP_ALL_SILENT_KEEP_WHOLE: "Keep whole clip untouched + warn",
-                STRIP_ALL_SILENT_SKIP_EMPTY: "Skip empty track (no clip placed)",
-            },
-            label="If Entire Track Is Below Threshold",
-            description="Safety behavior when every block of an opted-in track falls below Strip Threshold.",
-        ),
-    ]
+    return build_strip_silence_params("dawproject_strip_")
 
 
 def resolve_dawproject_group_strip_opt_in(group_name: str | None, session: SessionContext) -> bool:

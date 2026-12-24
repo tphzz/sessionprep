@@ -19,6 +19,7 @@ from sessionpreplib.daw_processors.template_audit_cache import (
 from ..shell import MainWindowShell
 from ..state import WorkspaceState
 from ..theme import COLORS
+from .capabilities import coerce_gui_daw_config
 from .page import SessionAssemblyPage
 
 
@@ -269,7 +270,7 @@ class TemplateAuditController(QObject):
             self.reset()
             return
 
-        flat = self._state.flat_config()
+        flat = coerce_gui_daw_config(self._state.flat_config())
         needs_async = (not force_sync) and _needs_async_audit(
             mode, proc, flat, self._async_size_threshold
         )
@@ -300,7 +301,7 @@ class TemplateAuditController(QObject):
         proc = self._state.active_daw_processor
         if spec is None or proc is None or not hasattr(proc, "audit_template"):
             return
-        flat = self._state.flat_config()
+        flat = coerce_gui_daw_config(self._state.flat_config())
         if not _needs_async_audit(mode, proc, flat, self._async_size_threshold):
             return
         identity = getattr(proc, "template_identity", None)
@@ -402,7 +403,7 @@ class TemplateAuditController(QObject):
             self.readiness_changed.emit()
             return
         # File snapshot is now cached: evaluate live session tracks & config in < 0.2 ms.
-        self._run_sync_audit(spec, active, self._state.flat_config())
+        self._run_sync_audit(spec, active, coerce_gui_daw_config(self._state.flat_config()))
         self.readiness_changed.emit()
 
     def _show_checking_state(self, spec: _DawAuditUiSpec) -> None:

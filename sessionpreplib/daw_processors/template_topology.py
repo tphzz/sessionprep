@@ -9,7 +9,7 @@ with zero audio I/O or GUI dependencies.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping, Sequence, Set as AbstractSet
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -143,44 +143,82 @@ class DawTemplateTopology:
             return self.plans_by_name.get(name.strip().lower())
         return None
 
-    def downstream_active_count(self) -> int:
-        """Count live downstream bus/aux nodes (excluding dead mixer-only Logic Auxes)."""
-        mixer_only = set(self.kept_mixer_only_auxes)
-        active_fates = {"active", "active_parallel", "preserved_fx", "preserved_kept"}
+    @property
+    def template_path(self) -> str:
+        return self.snapshot.template_path
+
+    @property
+    def donor_plugin_name(self) -> str | None:
+        return self.snapshot.donor_plugin_name
+
+    @property
+    def has_calibrated_donor(self) -> bool:
+        return self.snapshot.has_calibrated_donor
+
+    @property
+    def donor_min_db(self) -> float | None:
+        return self.snapshot.donor_min_db
+
+    @property
+    def donor_max_db(self) -> float | None:
+        return self.snapshot.donor_max_db
+
+    @property
+    def calibrated_bounds_by_format(self) -> Mapping[str, tuple[float, float]]:
+        return self.snapshot.calibrated_bounds_by_format
+
+    def downstream_active_count(self, *, exclude_ids: AbstractSet[str] = frozenset()) -> int:
+        """Count live downstream bus/aux nodes (active, parallel, or FX returns)."""
+        active_fates = {"active", "active_parallel", "preserved_fx"}
         return sum(
             1
             for bid in self.snapshot.ordered_bus_ids
-            if bid in self.plans_by_id
+            if bid not in exclude_ids
+            and bid in self.plans_by_id
             and self.plans_by_id[bid].fate in active_fates
-            and self.plans_by_id[bid].name not in mixer_only
         )
 
-    def downstream_pruned_or_hidden_count(self) -> int:
+    def downstream_pruned_or_hidden_count(self, *, exclude_ids: AbstractSet[str] = frozenset()) -> int:
         """Count downstream bus/aux nodes that will be pruned or hidden/powered off on export."""
         drop_fates = {"pruned_orphan", "pruned_empty", "hidden_powered_off"}
         return sum(
             1
             for bid in self.snapshot.ordered_bus_ids
-            if bid in self.plans_by_id and self.plans_by_id[bid].fate in drop_fates
+            if bid not in exclude_ids
+            and bid in self.plans_by_id
+            and self.plans_by_id[bid].fate in drop_fates
         )
 
-    def downstream_section_label(self) -> str:
+    def downstream_section_label(self, *, exclude_ids: AbstractSet[str] = frozenset()) -> str:
         """Return consistent collapsible header text for the ``Downstream Buses & Auxes`` section."""
-        total = len(self.snapshot.ordered_bus_ids)
+        visible_ids = [bid for bid in self.snapshot.ordered_bus_ids if bid not in exclude_ids]
+        total = len(visible_ids)
         if total == 0:
             return "Downstream Buses & Auxes (0)"
         if not self.cleanup_enabled:
             return f"Downstream Buses & Auxes ({total} kept \u00b7 cleanup off)"
-        active_n = self.downstream_active_count()
-        dropped_n = self.downstream_pruned_or_hidden_count()
+        active_n = self.downstream_active_count(exclude_ids=exclude_ids)
+        dropped_n = self.downstream_pruned_or_hidden_count(exclude_ids=exclude_ids)
+        kept_ids = [
+            bid for bid in visible_ids
+            if bid in self.plans_by_id and self.plans_by_id[bid].fate == "preserved_kept"
+        ]
         if not self.snapshot.supports_deletion:
+            mixer_only = set(self.kept_mixer_only_auxes)
+            mixer_only_n = sum(1 for bid in kept_ids if self.plans_by_id[bid].name in mixer_only)
+            other_kept_n = len(kept_ids) - mixer_only_n
             parts = [f"{active_n} active"]
             if dropped_n:
                 parts.append(f"{dropped_n} hidden")
-            if self.kept_mixer_only_auxes:
-                parts.append(f"{len(self.kept_mixer_only_auxes)} mixer-only")
+            if mixer_only_n:
+                parts.append(f"{mixer_only_n} mixer-only")
+            if other_kept_n:
+                parts.append(f"{other_kept_n} kept")
             return f"Downstream Buses & Auxes ({' \u00b7 '.join(parts)})"
-        return f"Downstream Buses & Auxes ({active_n} active \u00b7 {dropped_n} pruned)"
+        parts = [f"{active_n} active", f"{dropped_n} pruned"]
+        if kept_ids:
+            parts.append(f"{len(kept_ids)} kept")
+        return f"Downstream Buses & Auxes ({' \u00b7 '.join(parts)})"
 
     def summary_cleanup_token(self) -> str:
         """Return compact Phase 3 summary-strip token (e.g. ``Prune: 18F · 8B · 18V``)."""
@@ -241,8 +279,8 @@ class DawTemplateTopology:
             return ""
         if not self.cleanup_enabled:
             if not self.snapshot.supports_deletion:
-                return "Hide & Power Off Unused Stacks & Arrange Auxes is Off."
-            return "Remove Empty Folders, Orphaned Buses & VCAs is Off."
+                return "Clean Up Unused Template Tracks is Off (unused stacks and arrange Auxes kept)."
+            return "Clean Up Unused Template Tracks is Off (empty folders, orphaned buses, and VCAs kept)."
         lines = self._deletion_tooltip_lines() if self.snapshot.supports_deletion else self._hide_tooltip_lines()
         if self.preserved_fx_nodes:
             lines.append(f"Preserved FX ({len(self.preserved_fx_nodes)}): {', '.join(self.preserved_fx_nodes)}")
@@ -617,6 +655,9 @@ def build_blank_topology_snapshot(
     supports_deletion: bool = True,
     donor_plugin_name: str | None = None,
     has_calibrated_donor: bool = False,
+    donor_min_db: float | None = None,
+    donor_max_db: float | None = None,
+    calibrated_bounds_by_format: Mapping[str, tuple[float, float]] | None = None,
 ) -> DawTemplateSnapshot:
     """Build a uniform :class:`DawTemplateSnapshot` for any DAW's Blank Project mode."""
     nodes_by_id: dict[str, DawTemplateNode] = {}
@@ -657,4 +698,7 @@ def build_blank_topology_snapshot(
         supports_deletion=supports_deletion,
         donor_plugin_name=donor_plugin_name,
         has_calibrated_donor=has_calibrated_donor,
+        donor_min_db=donor_min_db,
+        donor_max_db=donor_max_db,
+        calibrated_bounds_by_format=dict(calibrated_bounds_by_format or {}),
     )

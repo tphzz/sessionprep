@@ -38,15 +38,9 @@ from ..signal_flow import (
     signal_flow_attenuate_only,
 )
 from ..strip_silence import (
-    STRIP_ALL_SILENT_KEEP_WHOLE,
-    STRIP_ALL_SILENT_SKIP_EMPTY,
-    STRIP_REF_POST_GAIN,
-    STRIP_REF_RAW,
-    STRIP_SCOPE_ALL_TRACKS,
-    STRIP_SCOPE_GROUP_OPT_IN,
-    STRIP_SCOPE_OFF,
     ResolvedTrackStrip,
     StripSilenceParams,
+    build_strip_silence_params,
     default_group_strip_silence,
     resolve_track_strip_decision,
 )
@@ -106,12 +100,12 @@ _CUBASE_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
         description=(
             "How pre-insert track gain is applied to Cubase / Nuendo audio tracks when Session "
             "Gain Staging is Preserve Mix or Unity: native Event Volume Clip Gain (zero insert "
-            "slots, default) or built-in Channel Strip Pre-Gain (\u00b148.0 dB, pre-Slot 1)."
+            "slots, default) or built-in Pre-Insert Trim (Channel Strip Pre-Gain, \u00b148.0 dB, pre-Slot 1)."
         ),
         choices=[TRACK_GAIN_METHOD_CLIP, TRACK_GAIN_METHOD_TRIM],
         choice_labels={
             TRACK_GAIN_METHOD_CLIP: "Clip Gain (Native)",
-            TRACK_GAIN_METHOD_TRIM: "Channel Strip Pre-Gain",
+            TRACK_GAIN_METHOD_TRIM: "Pre-Insert Trim (Channel Strip)",
         },
     ),
     ParamSpec(
@@ -123,12 +117,13 @@ _CUBASE_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
             "Write calibrated Peak-Capped RMS gain into Channel Strip Pre-Gain on active Group "
             "Channels (and audio tracks when enabled). Uncheck to leave Pre-Gain at unity 0.0 dB."
         ),
+        gui_hidden=True,
     ),
     ParamSpec(
         key="cubase_stage_bus_faders",
         type=bool,
         default=True,
-        label="Stage Group Bus Faders",
+        label="Stage Mix Buses (Signal Flow)",
         description=(
             "Compute and apply Signal Flow gain staging to active Cubase / Nuendo Group Channels "
             "in the main summing tree using Channel Strip Pre-Gain and inverse bus faders "
@@ -139,7 +134,7 @@ _CUBASE_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
         key="cubase_auto_route_folders",
         type=bool,
         default=True,
-        label="Auto-route Tracks to Folder Group Bus",
+        label="Auto-route Tracks to Folder Bus",
         description=(
             "Automatically route each added audio track's output to its assigned folder's linked "
             "Group Channel (or nearest enclosing linked Group Channel for nested plain folders)."
@@ -149,11 +144,11 @@ _CUBASE_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
         key="cubase_remove_empty_folders",
         type=bool,
         default=True,
-        label="Remove Empty Folders, Unused Buses & VCAs",
+        label="Clean Up Unused Template Tracks",
         description=(
             "Prune unassigned template Folder Tracks, their linked Group Channels, cascading "
             "downstream Group buses left with zero surviving feeders, and unused VCA faders on "
-            "export while preserving FX return folders and active routing."
+            "export while preserving FX return folders and active parallel routing."
         ),
     ),
     ParamSpec(
@@ -168,94 +163,6 @@ _CUBASE_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
     ),
 )
 
-_CUBASE_STRIP_PARAMS: tuple[ParamSpec, ...] = (
-    ParamSpec(
-        key="cubase_strip_scope",
-        type=str,
-        default=STRIP_SCOPE_GROUP_OPT_IN,
-        label="Strip Silence Scope",
-        description=(
-            "Choose which Cubase / Nuendo audio tracks receive non-destructive Strip Silence "
-            "audio event subclips during project creation."
-        ),
-        choices=[STRIP_SCOPE_OFF, STRIP_SCOPE_GROUP_OPT_IN, STRIP_SCOPE_ALL_TRACKS],
-        choice_labels={
-            STRIP_SCOPE_OFF: "Off",
-            STRIP_SCOPE_GROUP_OPT_IN: "Opt-in by group (per-track override)",
-            STRIP_SCOPE_ALL_TRACKS: "All tracks (per-track override)",
-        },
-    ),
-    ParamSpec(
-        key="cubase_strip_threshold_db",
-        type=float,
-        default=-60.0,
-        min=-96.0,
-        max=-12.0,
-        label="Strip Threshold (dB)",
-        description="Signal level below which silence gaps are candidates for stripping.",
-    ),
-    ParamSpec(
-        key="cubase_strip_min_duration_ms",
-        type=int,
-        default=1500,
-        min=100,
-        max=10000,
-        label="Min Strip Duration (ms)",
-        description="Minimum continuous silence duration required before splitting into subclips.",
-    ),
-    ParamSpec(
-        key="cubase_strip_start_pad_ms",
-        type=int,
-        default=25,
-        min=0,
-        max=500,
-        label="Clip Start Pad (ms)",
-        description="Pre-roll padding kept before each detected audio event.",
-    ),
-    ParamSpec(
-        key="cubase_strip_end_pad_ms",
-        type=int,
-        default=100,
-        min=0,
-        max=2000,
-        label="Clip End Pad (ms)",
-        description="Tail padding kept after each detected audio event.",
-    ),
-    ParamSpec(
-        key="cubase_strip_micro_fade_ms",
-        type=float,
-        default=3.0,
-        min=0.0,
-        max=50.0,
-        label="Boundary Micro-Fade (ms)",
-        description="Non-destructive linear Fade In / Fade Out duration (ms) on stripped audio events.",
-    ),
-    ParamSpec(
-        key="cubase_strip_detection_ref",
-        type=str,
-        default=STRIP_REF_RAW,
-        label="Detection Reference",
-        description="Measure silence against raw source audio or post-Clip-Gain / post-Pre-Gain level.",
-        choices=[STRIP_REF_RAW, STRIP_REF_POST_GAIN],
-        choice_labels={
-            STRIP_REF_RAW: "Raw source audio (pre-Clip Gain)",
-            STRIP_REF_POST_GAIN: "Post-gain audio (after Clip Gain / Pre-Gain)",
-        },
-    ),
-    ParamSpec(
-        key="cubase_strip_all_silent_policy",
-        type=str,
-        default=STRIP_ALL_SILENT_KEEP_WHOLE,
-        label="If Entire Track Is Below Threshold",
-        description="Safety behavior when no sample on a track exceeds the strip threshold.",
-        choices=[STRIP_ALL_SILENT_KEEP_WHOLE, STRIP_ALL_SILENT_SKIP_EMPTY],
-        choice_labels={
-            STRIP_ALL_SILENT_KEEP_WHOLE: "Keep whole clip untouched + warn",
-            STRIP_ALL_SILENT_SKIP_EMPTY: "Create empty track (no audio events)",
-        },
-    ),
-)
-
 
 def cubase_config_params() -> list[ParamSpec]:
     """Return Cubase / Nuendo gain-staging, Pre-Gain, routing, and color ParamSpecs."""
@@ -264,7 +171,7 @@ def cubase_config_params() -> list[ParamSpec]:
 
 def cubase_strip_silence_config_params() -> list[ParamSpec]:
     """Return Cubase / Nuendo non-destructive Strip Silence ParamSpecs."""
-    return list(_CUBASE_STRIP_PARAMS)
+    return build_strip_silence_params("cubase_strip_")
 
 
 def cubase_host_limits(fader_ceiling_db: float = CUBASE_DEFAULT_FADER_CEILING_DB) -> HostGainLimits:

@@ -168,7 +168,7 @@ def _collect_template_warnings(
         more = f" (+{len(snap.blocked_slot1_buses) - 4} more)" if len(snap.blocked_slot1_buses) > 4 else ""
         warnings.append(
             f"Slot 1 is occupied by a non-Mixtool insert on bus(es): {sample}{more}. "
-            "Switch Pre-Insert Trim to 'Channel Input Trim (Built-in InputFX)' or free Slot 1."
+            "Switch Pre-Insert Trim to 'Channel Input Trim (Built-in)' or free Slot 1."
         )
     return warnings
 

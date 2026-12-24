@@ -245,11 +245,12 @@ class BatchManager(QObject):
             SessionContext,
         )
         from sessionpreplib.processors import default_processors
+        from ..daw.capabilities import coerce_gui_daw_config
 
         main_config = self._main_config()
         app_config = main_config.get("app", {})
         restore_layout_sources(state_dict, app_config.get("phase1_output_folder", "sp_01_tracklayout"))
-        flat_config = self._build_rehydrated_flat_config(state_dict, main_config)
+        flat_config = coerce_gui_daw_config(self._build_rehydrated_flat_config(state_dict, main_config))
 
         all_detectors = default_detectors()
         for d in all_detectors:

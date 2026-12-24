@@ -605,7 +605,7 @@ Phase 3 creates a fresh Pro Tools `.ptx` session (from a mix template or built-i
 ### 9.1 Common Phase 3 Controls
 
 - **Setup table** (`Track Name`, `✓`, `File`, `Ch`, `Clip Gain` / `Item Gain` / `Region Gain` / `Pre-Gain` / `Slot 1 Trim`, `Fader Gain`, `Group`, `Strip`): Double-click any Track Name to rename it for the DAW without renaming the file on disk. Right-click tracks for `Duplicate for DAW` (creates extra manifest entries sharing one audio file with `-[1]`, `-[2]`, … suffixes).
-- **Routing & Folders:** Click `Fetch` to read the template's folder tree offline, drag tracks into folders, or click `Auto-Assign` (from group DAW targets) and `Unassign All`.
+- **Routing & Folders & Downstream Buses Preview:** Click `Fetch` to read the template's folder tree offline, drag tracks into folders, or click `Auto-Assign` (from group DAW targets) and `Unassign All`. Across all 6 DAWs, the 4-column tree displays full untruncated routing chains (`→ Bus → … → Master`), deterministic export fates (`Active (parallel)`, `Preserved (FX)`, `Pruned (empty)`, `Pruned (orphan)`, `Hidden & powered off`, `Kept (mixer-only)`, `Kept (cleanup off)`), structured hover tooltips, and a collapsible read-only **`Downstream Buses & Auxes`** section (collapsed by default) showing every downstream submix bus, Aux, and FX return. The summary strip reports live cleanup counts (`Prune: NF · NB · NV` or `Hide: N stacks` for Logic Pro) that update immediately as tracks are assigned or cleanup settings change.
 - **Unified destination & save behavior:** Every DAW target shares the same `Project directory` rule in both normal mode (`Create`) and Batch Mode (`Enqueue >>`; hovering the button previews the resolved destination):
   - **Configured `Project directory`:** Writes directly with no file/folder dialog — `<project_dir>/<ProjectName>/<ProjectName>.ptx` (+ `Audio Files/`) for Pro Tools, `<project_dir>/<ProjectName>/<ProjectName>.cpr` (+ `Audio/`) for Cubase / Nuendo, `<project_dir>/<ProjectName>/<ProjectName>.logicx` for Logic Pro, `<project_dir>/<ProjectName>/<ProjectName>.rpp` (+ `Media/`) for REAPER, `<project_dir>/<ProjectName>/<ProjectName>.song` (+ `Media/`) for Fender Studio Pro, and `<project_dir>/<ProjectName>.dawproject` for DAWproject (in normal mode, refuses existing Pro Tools folders and confirms before overwriting existing Cubase / Nuendo, Logic Pro, REAPER, Fender Studio Pro, or DAWproject outputs; in Batch Mode, never overwrites existing targets).
   - **Empty `Project directory` (free placement):** Opens a picker starting at `Preferences › Global › Default project directory` (falling back to the current session folder): a parent-folder chooser for folder-based DAWs (Pro Tools, Cubase / Nuendo, Logic Pro, REAPER & Fender Studio Pro, automatically creating `<ChosenFolder>/<ProjectName>/`) and a native Save dialog for single-file DAWproject exports. In Batch Mode, this prompt runs once on `Enqueue >>` to lock in the destination so `Run Batch` executes unattended with zero dialogs.
@@ -643,15 +643,16 @@ Legacy gain-baked WAVs keep Clip Gain at `0.0 dB` (avoiding double-gain) and car
 
 On Windows/macOS with a local Pro Tools AAX plugin cache, missing third-party plugins are marked `(not installed)` in Preferences (preserving any previously saved choice with an inline recovery banner). Existing validated Slot A trims are patched in place and never overwritten. If a bus needs more gain than its trim plugin supports (e.g., `> +6.0 dB` on Avid Trim), the trim clamps at the plugin ceiling while the inverse fader tracks the clamped value so balance stays intact.
 
-#### Routing, cleanup, groups & VCAs
+#### Routing, cleanup, colors, groups & VCAs
 
 | Parameter | Default | Choices / Range | Description |
 |---|---|---|---|
 | `protools_auto_route_folders` | `true` | bool | Routes new audio tracks to parent Routing Folder's input bus (walking up nested Basic Folders) and sets hardware input to `No Input` |
-| `protools_remove_unused_aux_tracks` | `true` | bool | Cleans up unused empty folders, unused template VCAs (incl. cascading super-VCAs), and causally orphaned downstream Auxes while keeping FX returns, parallel auxes, hardware-input auxes, active bus folders, and the Mix Bus chain |
-| `protools_auto_group_folders` | `true` | bool | Creates or updates a group per populated folder (left deselected by default) |
-| `protools_group_type` | `Mix/Edit` | `Mix/Edit`, `Mix`, `Edit` | Group type created for populated folders |
-| `protools_link_template_vcas` | `true` | bool | Links each folder group to its matching template VCA master |
+| `protools_remove_unused_aux_tracks` | `true` | bool | **Clean Up Unused Template Tracks:** Removes empty folders, cascading orphaned downstream Aux buses with zero surviving feeders, and unused template VCAs (incl. cascading super-VCAs) while keeping FX returns, parallel auxes, hardware-input auxes, active bus folders, and the Mix Bus chain |
+| `protools_apply_track_colors` | `true` | bool | **Apply Track Colors from SessionPrep Groups:** Maps SessionPrep group colors to the nearest Pro Tools track color on created audio tracks and Blank Project routing folders |
+| `protools_auto_group_folders` | `true` | bool | Creates or updates a group per populated folder (left deselected by default); disabling also disables `protools_group_type` and `protools_link_template_vcas` |
+| `protools_group_type` | `Mix/Edit` | `Mix/Edit`, `Mix`, `Edit` | Group type created for populated folders (`Edit`-only groups cannot link to VCA masters, automatically disabling `protools_link_template_vcas`) |
+| `protools_link_template_vcas` | `true` | bool | Links each folder group to its matching template VCA master (active when `protools_auto_group_folders` is enabled and `protools_group_type` is `Mix/Edit` or `Mix`) |
 
 ### 9.3 Signal-Flow Bus Gain Staging & Phase 3 Inspector (Pro Tools, Cubase / Nuendo, Logic Pro, REAPER, Fender Studio Pro & DAWproject)
 
@@ -659,8 +660,8 @@ On Windows/macOS with a local Pro Tools AAX plugin cache, missing third-party pl
 
 | Parameter | Default | Range | Description |
 |---|---|---|---|
-| `protools_stage_bus_faders` / `cubase_stage_bus_faders` / `logic_stage_bus_faders` / `reaper_stage_bus_faders` / `studiopro_stage_bus_faders` / `dawproject_stage_bus_faders` | `true` | bool | Enable offline multi-stage bus staging |
-| `protools_pan_law_db` / `logic_pan_law_db` / `dawproject_pan_law_db` (`reaper_pan_law_db`) | `-3.0 dB` (`0.0 dB` REAPER) | `-6.0` to `0.0` | Mono-to-stereo pan law used during offline summing (offline `.ptx`/`.ptxt`, Cubase / Nuendo `.cpr` declared Pan Law `-6 / -3 / 0 dB`, REAPER `.rpp` incl. gain-compensated `PANLAW > 1.0` & per-track overrides, Logic Pro `.logicx`, and Fender Studio Pro `.song`'s fixed `-3.0 dB` law are honored automatically) |
+| `protools_stage_bus_faders` / `cubase_stage_bus_faders` / `logic_stage_bus_faders` / `reaper_stage_bus_faders` / `studiopro_stage_bus_faders` / `dawproject_stage_bus_faders` | `true` | bool | **Stage Mix Buses (Signal Flow):** Enable offline multi-stage bus calibration |
+| `dawproject_pan_law_db` *(GUI & CLI)*; `protools_pan_law_db` / `logic_pan_law_db` / `reaper_pan_law_db` *(CLI fallback only)* | `-3.0 dB` (`0.0 dB` REAPER) | `-6.0` to `0.0` | Mono-to-stereo pan law used during offline summing. Pro Tools `.ptx`/`.ptxt`, Cubase / Nuendo `.cpr`, REAPER `.rpp` (including gain-compensated `PANLAW > 1.0` & per-track overrides), Logic Pro `.logicx`, and Fender Studio Pro `.song` (`-3.0 dB` fixed) read their project Pan Law automatically; DAWproject exposes `Signal-Flow Pan Law (dB)` in Preferences because `.dawproject` files do not declare a pan law |
 
 Reconstructs the template's audio routing DAG, sums time-aligned, gain-adjusted audio in topological order (**mono and stereo** tracks/busses; `>2ch` tracks use channels 1–2 only), and computes summed Peak dBFS, active RMS dBFS, and the governing Peak-Capped RMS constraint (`Governs`: `Peak` or `RMS` on staged busses; `—` on unstaged summing folders and `Master`).
 
@@ -716,10 +717,11 @@ Session Gain Staging (`Preserve Mix` / `Unity` / `Off`) controls fader offsets a
 
 | Parameter | Default | Choices | Description |
 |---|---|---|---|
-| `dawproject_track_gain_method` | `trim` | `trim`, `clip_gain` | Per-DAW pre-insert track gain mechanism (`Slot 1 VST3 Trim (cross-DAW)` vs. `Clip Gain (Bitwig / spec)`) |
-| `dawproject_trim_plugin` | `auto` | `auto`, `trackcontrol`, `protility` | VST3 trim plugin (DMG Audio TrackControl `-200.0` to `+18.0 dB`, Process.Audio Protility `-60.0` to `+24.0 dB`; VST2 excluded). `auto` uses only the template's existing donor; explicit choices clone or generate a clean `.vstpreset` |
-| `dawproject_apply_trim_gain` | `true` | bool | Write calibrated `.vstpreset` gain values (uncheck for unity `0.0 dB` trims) |
-| `dawproject_remove_unused_buses` | `true` | bool | Prune unused template busses alongside empty folder tracks |
+| `dawproject_track_gain_method` | `trim` | `trim`, `clip_gain` | Per-DAW pre-insert track gain mechanism (`Pre-Insert Trim (VST3 · Cross-DAW)` vs. `Clip Gain (Native · Bitwig / Spec)`) |
+| `dawproject_trim_plugin` | `auto` | `auto`, `trackcontrol`, `protility` | **Pre-Insert Trim** VST3 plugin (DMG Audio TrackControl `-200.0` to `+18.0 dB`, Process.Audio Protility `-60.0` to `+24.0 dB`; VST2 excluded). `auto` uses only the template's existing donor; explicit choices clone or generate a clean `.vstpreset` |
+| `dawproject_apply_trim_gain` *(CLI/config only)* | `true` | bool | Write calibrated `.vstpreset` gain values (always enabled in GUI; configurable via CLI/config) |
+| `dawproject_remove_unused_buses` | `true` | bool | **Clean Up Unused Template Tracks:** Prunes empty folders, cascading orphaned submix buses with zero surviving feeders, and unused VCAs while preserving FX returns and active parallel buses |
+| `dawproject_apply_track_colors` | `true` | bool | **Apply Track Colors from SessionPrep Groups:** Writes SessionPrep group `#rrggbb` colors onto created tracks, channels, clips, and Blank Project submix folders |
 
 #### Template audit, schema normalization & cleanup
 
@@ -742,9 +744,9 @@ REAPER host limits: Item Gain `-144.0` to `+24.0 dB`, Track/Bus Fader `-144.0` t
 | Parameter | Default | Choices | Description |
 |---|---|---|---|
 | `reaper_enable_blank_project` | `true` | bool | Expose built-in `Blank REAPER Project` target with auto-created SessionPrep group folders |
-| `reaper_track_gain_method` | `clip_gain` | `clip_gain`, `trim` | Per-DAW pre-insert track gain mechanism (`Item Gain (Native)` vs. `Slot 1 Trim (JSFX / VST3)`) |
+| `reaper_track_gain_method` | `clip_gain` | `clip_gain`, `trim` | Per-DAW pre-insert track gain mechanism (`Item Gain (Native)` vs. `Pre-Insert Trim (JSFX / VST3)`) |
 | `reaper_trim_plugin` | `jsfx_volume` | `jsfx_volume`, `auto`, `trackcontrol`, `protility` | Slot 1 Trim plugin for buses (and audio tracks when `reaper_track_gain_method = "trim"`). Built-in JSFX `utility/volume` (`-150.0` to `+24.0 dB`, ceiling set to `150.0 dB`, exact `2^(s/6)` pre-compensation) works in every REAPER install; `auto` prefers clean template VST3 TrackControl/Protility donors and falls back to JSFX |
-| `reaper_apply_trim_gain` | `true` | bool | Write calibrated gain into Slot 1 Trim (uncheck for unity `0.0 dB` trims) |
+| `reaper_apply_trim_gain` *(CLI/config only)* | `true` | bool | Write calibrated gain into Pre-Insert Trim (always enabled in GUI; configurable via CLI/config) |
 | `reaper_remove_empty_folders` | `true` | bool | Prune unassigned template folder subtrees, orphaned receive-only buses, dead leaf/cascading VCA control tracks, and orphaned `GROUP_NAME` entries while preserving balanced `ISBUS` nesting and remapped `AUXRECV` indices |
 | `reaper_apply_track_colors` | `true` | bool | Write SessionPrep group colors onto created tracks and Blank Project folders via `PEAKCOL` (`0x01BBGGRR`) |
 
@@ -752,7 +754,7 @@ REAPER host limits: Item Gain `-144.0` to `+24.0 dB`, Track/Bus Fader `-144.0` t
 
 - **Portable `<ProjectDir>/Media/` staging:** Copies resolved source and unity-gain repaired WAVs into `<ProjectDir>/Media/` (verifying file size and writing atomically without overwriting existing files in batch non-overwrite mode) and references them via relative `FILE "Media/<filename>.wav"` paths with `RECORD_PATH "Media" ""`.
 - **Lossless template preservation & native 64-group VCA linking:** Parses and serializes `.rpp` templates without altering unknown chunks, plugin states, tempo/markers, or automation envelopes; balances `ISBUS` folder trees; remaps `AUXRECV` track indices; filters MIDI-only and sidechain (ch 3/4+) receives; structurally pairs each active template folder with its leaf VCA control track (without relying on track names) across all 64 REAPER Track Groups (`GROUP_FLAGS` `0..31` and `GROUP_FLAGS_HIGH` `32..63`, plus `GROUP_NAME`), wiring VCA/Mute/Solo Lead & Follow onto newly placed audio tracks while preserving upstream section/master VCA cascades and avoiding double attenuation when a folder already follows a VCA directly; propagates multi-tier cascading VCA lead fader offsets and mutes into Signal Flow; and never patches offline, bypassed, or non-clean Slot 1 plugins in-place.
-- **Offline audit:** Checks `.rpp` syntax and balanced `ISBUS` hierarchy, sample-rate mismatches against assigned tracks, template `PANLAW` vs. `reaper_pan_law_db`, and missing explicit VST3 donors — surfacing `● Template ready`, `● Blank project ready`, non-blocking `▲ Template audit (N)`, or blocking `▲ Template not ready`.
+- **Offline audit:** Checks `.rpp` syntax and balanced `ISBUS` hierarchy, sample-rate mismatches against assigned tracks, and missing explicit VST3 donors (honoring declared project `PANLAW` automatically) — surfacing `● Template ready`, `● Blank project ready`, non-blocking `▲ Template audit (N)`, or blocking `▲ Template not ready`.
 
 ### 9.7 Logic Pro Offline `.logicx` Projects (Mix Templates & Blank Project Mode)
 
@@ -770,11 +772,11 @@ Logic Pro host limits: Native Region Gain `-30` to `+30 dB` (integer 1 dB steps)
 | Parameter | Default | Choices | Description |
 |---|---|---|---|
 | `logic_enable_blank_project` | `true` | bool | Expose built-in `Blank Logic Pro Project` target with auto-created Summing Track Stacks from SessionPrep groups |
-| `logic_track_gain_method` | `clip_gain` | `clip_gain`, `trim` | Per-DAW pre-insert track gain mechanism (`Region Gain (1 dB Native)` vs. `Slot 1 Utility → Gain`) |
-| `logic_apply_trim_gain` | `true` | bool | Write calibrated gain into Slot 1 `Utility → Gain` on Summing Stacks / Auxes (and audio tracks when `logic_track_gain_method = "trim"`) |
-| `logic_stage_bus_faders` | `true` | bool | Compute and apply Signal Flow staging to active Summing Stacks and Aux buses (respecting `+6.0 dB` ceiling) |
-| `logic_pan_law_db` | `-3.0` | `-6.0` to `0.0` | Fallback Signal Flow mono-to-stereo pan law when a template's binary Pan Law cannot be decoded (otherwise SessionPrep automatically honors the project's declared Pan Law, including compensated modes) |
-| `logic_hide_unused_stacks` | `true` | bool | Hide and power off unassigned template Track Stacks and extra empty placeholders while preserving template routing |
+| `logic_track_gain_method` | `clip_gain` | `clip_gain`, `trim` | Per-DAW pre-insert track gain mechanism (`Region Gain (Native · 1 dB Steps)` vs. `Pre-Insert Trim (Utility → Gain)`) |
+| `logic_apply_trim_gain` *(CLI/config only)* | `true` | bool | Write calibrated gain into Slot 1 `Utility → Gain` on Summing Stacks / Auxes and tracks (always enabled in GUI; configurable via CLI/config) |
+| `logic_stage_bus_faders` | `true` | bool | **Stage Mix Buses (Signal Flow):** Compute and apply Signal Flow staging to active Summing Stacks and Aux buses (respecting `+6.0 dB` ceiling) |
+| `logic_pan_law_db` *(CLI/config fallback)* | `-3.0` | `-6.0` to `0.0` | Fallback Signal Flow mono-to-stereo pan law when a template's binary Pan Law cannot be decoded (otherwise SessionPrep automatically honors the project's declared Pan Law, including compensated modes) |
+| `logic_hide_unused_stacks` | `true` | bool | **Clean Up Unused Template Tracks:** Hide and power off unassigned template Track Stacks, extra empty placeholders, and unused arrange Auxes while preserving mixer-only routing |
 | `logic_apply_track_colors` | `true` | bool | Map SessionPrep group colors to Logic Pro's calibrated 96-swatch track and region palette |
 
 #### Media staging, placeholder reuse, Strip Silence & template audit
@@ -800,12 +802,12 @@ Fender Studio Pro host limits: Native Clip Gain (`AudioEvent` `volumeCurve`) `-9
 | Parameter | Default | Choices | Description |
 |---|---|---|---|
 | `studiopro_enable_blank_project` | `true` | bool | Expose built-in zero-donor `Blank Fender Studio Pro Project` target with auto-created Bus Folders from SessionPrep groups |
-| `studiopro_track_gain_method` | `clip_gain` | `clip_gain`, `trim` | Per-DAW pre-insert track gain mechanism (`Clip Gain (Native)` vs. `Pre-Insert Trim (InputFX / Mixtool)`) |
+| `studiopro_track_gain_method` | `clip_gain` | `clip_gain`, `trim` | Per-DAW pre-insert track gain mechanism (`Clip Gain (Native)` vs. `Pre-Insert Trim (Input Trim / Mixtool)`) |
 | `studiopro_trim_plugin` | `input_fx` | `input_fx`, `mixtool` | Built-in pre-insert trim mechanism for staged buses (and audio tracks when `studiopro_track_gain_method = "trim"`): native Console Channel Input Trim (`InputFX/@gain`, zero insert slots consumed and never blocked by Slot 1 plugins) or stock PreSonus `Mixtool` in Slot 1 (`FX01`) |
-| `studiopro_apply_trim_gain` | `true` | bool | Write calibrated Signal Flow trim gain into bus (and optional track) pre-insert trim |
+| `studiopro_apply_trim_gain` *(CLI/config only)* | `true` | bool | Write calibrated Signal Flow trim gain into bus and track pre-insert trim (always enabled in GUI; configurable via CLI/config) |
 | `studiopro_stage_bus_faders` | `true` | bool | Compute and apply Signal Flow gain staging across Bus Folders, Group buses, and VCA chains in the main summing tree (fixed `-3.0 dB` pan law, up to `+10.0 dB` fader ceiling; FX sends are excluded from linear main summing) |
 | `studiopro_auto_route_folders` | `true` | bool | Route added audio tracks to their assigned Bus Folder (or nearest enclosing Bus Folder for nested plain subfolders) |
-| `studiopro_remove_empty_folders` | `true` | bool | Prune unassigned template Folder Tracks, their unused linked Bus Channels, and orphaned VCA masters on export |
+| `studiopro_remove_empty_folders` | `true` | bool | **Clean Up Unused Template Tracks:** Prunes unassigned template Folder Tracks, linked Bus Channels, cascading orphaned downstream Group buses with zero surviving feeders, and orphaned VCA masters while preserving FX returns and active parallel buses |
 | `studiopro_apply_track_colors` | `true` | bool | Write SessionPrep group RGB colors (converted to Studio Pro `AABBGGRR`) onto created tracks and Blank Project Bus Folders |
 
 #### Media staging, Strip Silence, view reset & template audit
@@ -831,8 +833,8 @@ Cubase / Nuendo host limits: Native Event Volume Clip Gain `-96.0` to `+24.0 dB`
 | Parameter | Default | Choices | Description |
 |---|---|---|---|
 | `cubase_enable_blank_project` | `true` | bool | Expose built-in zero-donor `Blank Cubase / Nuendo Project` target with auto-created linked Folder + Group Channel pairs from SessionPrep groups |
-| `cubase_track_gain_method` | `clip_gain` | `clip_gain`, `trim` | Per-DAW pre-insert track gain mechanism (`Clip Gain (Native)` vs. `Channel Strip Pre-Gain`) |
-| `cubase_apply_trim_gain` | `true` | bool | Write calibrated Signal Flow gain into Channel Strip Pre-Gain on active Group Channels (and audio tracks when `cubase_track_gain_method = "trim"`); uncheck to leave Pre-Gain at `0.0 dB` |
+| `cubase_track_gain_method` | `clip_gain` | `clip_gain`, `trim` | Per-DAW pre-insert track gain mechanism (`Clip Gain (Native)` vs. `Pre-Insert Trim (Channel Strip)`) |
+| `cubase_apply_trim_gain` *(CLI/config only)* | `true` | bool | Write calibrated Signal Flow gain into Channel Strip Pre-Gain on active Group Channels and tracks (always enabled in GUI; configurable via CLI/config) |
 | `cubase_stage_bus_faders` | `true` | bool | Compute and apply Signal Flow gain staging across active Group Channels and VCA / MixConsole Link Group chains using the project's declared Pan Law and Channel Strip Pre-Gain + inverse bus faders (FX sends and parallel Direct Routing destinations are excluded from linear main summing) |
 | `cubase_auto_route_folders` | `true` | bool | Automatically route added audio tracks to their assigned folder's linked Group Channel (or nearest enclosing linked Group Channel for nested plain subfolders) |
 | `cubase_remove_empty_folders` | `true` | bool | Prune unassigned template Folder Tracks, their linked Group Channels, cascading downstream Group buses left with zero surviving feeders, and unused VCA faders on export while preserving FX return folders and active routing |
@@ -867,7 +869,7 @@ SessionPrep leaves original source files untouched and writes working outputs in
 
 ### 10.2 Preferences & Session Overrides
 
-- **Global Preferences** (`File → Preferences`, `Ctrl+,`): Persisted in `sessionprep.config.json` inside your OS user config directory. Organized into **Global** (HiDPI scale, multi-track mono pan law, default project directory, color palette, group presets) and **Config Presets** (named Analysis, Detector, Processor, and DAW presets). Includes a live **Filter settings** search box, live **Signal Chain Preview** strips, and an on-demand **Setting Help** dock (`?` or `F1`, `Esc` to close).
+- **Global Preferences** (`File → Preferences`, `Ctrl+,`): Persisted in `sessionprep.config.json` inside your OS user config directory. Organized into **Global** (HiDPI scale, multi-track mono pan law, default project directory, color palette, group presets) and **Config Presets** (named Analysis, Detector, Processor, and DAW presets). All 6 DAW Processor pages follow an identical 4-card layout (`General & Mix Templates`, `Gain Staging & Bus Calibration`, `Routing, Cleanup & Colors`, `Strip Silence`) with shared top-row ordering, locked `Fixed` badges for DAW-architecture-fixed stages, live 5-stage **Signal Chain Preview** strips, a live **Filter settings** search box, and an on-demand **Setting Help** dock (`?` or `F1`, `Esc` to close).
 - **Per-session overrides:** Phase 2's **Config** tab inherits from the active preset and marks per-session overrides with blue dots; individual reset buttons or **Revert to Preset** restore preset defaults.
 - **Opening & saving sessions:** Open a multitrack folder (`File → Open Folder…`, `Ctrl+O`) or reload a saved `.spsession` (`Ctrl+Shift+O`).
 

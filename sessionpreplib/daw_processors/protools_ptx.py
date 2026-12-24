@@ -37,15 +37,9 @@ from ..signal_flow import (
     protools_host_limits,
 )
 from ..strip_silence import (
-    STRIP_ALL_SILENT_KEEP_WHOLE,
-    STRIP_ALL_SILENT_SKIP_EMPTY,
-    STRIP_REF_POST_GAIN,
-    STRIP_REF_RAW,
-    STRIP_SCOPE_ALL_TRACKS,
-    STRIP_SCOPE_GROUP_OPT_IN,
-    STRIP_SCOPE_OFF,
     ResolvedTrackStrip,
     StripSilenceParams,
+    build_strip_silence_params,
     default_group_strip_silence,
     resolve_track_strip_decision,
 )
@@ -95,43 +89,23 @@ def ptx_config_params() -> list[ParamSpec]:
     """Return Pro Tools ``.ptx`` routing, clip-gain, VCA grouping, and bus-staging parameters."""
     return [
         ParamSpec(
-            key="protools_auto_route_folders", type=bool, default=True,
-            label="Auto-route Tracks to Folder Bus",
-            description="Route each inserted audio track's Main Output to its parent Routing Folder's input bus.",
-        ),
-        ParamSpec(
             key="protools_trim_plugin", type=str, default="auto",
             choices=list(VALID_PROTOOLS_TRIM_PLUGINS),
             choice_labels=dict(PROTOOLS_TRIM_PLUGIN_LABELS),
-            label="Gain Insert Plugin (Slot A)",
+            label="Pre-Insert Trim",
             description=(
-                "Preferred Slot A gain-trim plugin auto-inserted on busses when needed. "
-                "Auto prefers the template's donor and falls back to stock Avid Trim; "
-                "third-party choices are cross-validated against the local AAX plugin cache."
+                "Preferred Slot A AAX gain-trim plugin auto-inserted on Pro Tools mix buses when "
+                "Stage Mix Buses (Signal Flow) is enabled. Auto prefers the template's donor and "
+                "falls back to stock Avid Trim; third-party choices are cross-validated against "
+                "the local AAX plugin cache."
             ),
         ),
         ParamSpec(
-            key="protools_auto_group_folders", type=bool, default=True,
-            label="Auto-group Folder Tracks",
-            description="Create or update a Pro Tools group for the inserted audio tracks inside each folder.",
-        ),
-        ParamSpec(
-            key="protools_link_template_vcas", type=bool, default=True,
-            label="Link Groups to Template VCAs",
-            description="Automatically wire each folder's Pro Tools group to its matching template VCA master.",
-        ),
-        ParamSpec(
-            key="protools_group_type", type=str, default="Mix/Edit",
-            choices=["Mix/Edit", "Mix", "Edit"],
-            label="Pro Tools Group Type",
-            description="Group type created for populated folders.",
-        ),
-        ParamSpec(
             key="protools_stage_bus_faders", type=bool, default=True,
-            label="Stage Folder & Subgroup Bus Faders",
+            label="Stage Mix Buses (Signal Flow)",
             description=(
-                "Reconstruct the template signal-flow DAG, sum adjusted audio tracks, and pre-set "
-                "Routing Folder and multi-input subgroup/stem Aux faders."
+                "Reconstruct the template signal-flow DAG, sum adjusted audio tracks, and calibrate "
+                "Routing Folder and subgroup/stem Aux buses with Slot A Trim and inverse bus faders."
             ),
         ),
         ParamSpec(
@@ -141,83 +115,52 @@ def ptx_config_params() -> list[ParamSpec]:
                 "Fallback Pro Tools pan depth used when summing mono/panned tracks through the signal-flow "
                 "DAG (offline .ptx/.ptxt templates honor the session's declared Pan Depth automatically)."
             ),
+            gui_hidden=True,
+        ),
+        ParamSpec(
+            key="protools_auto_route_folders", type=bool, default=True,
+            label="Auto-route Tracks to Folder Bus",
+            description="Route each inserted audio track's Main Output to its parent Routing Folder's input bus.",
         ),
         ParamSpec(
             key="protools_remove_unused_aux_tracks", type=bool, default=True,
-            label="Remove Orphaned Downstream Aux Busses",
+            label="Clean Up Unused Template Tracks",
             description=(
-                "Automatically delete template Aux busses that have no surviving upstream tracks or "
-                "sends feeding them after empty folder cleanup."
+                "Remove unassigned template folders, cascading orphaned downstream Aux buses with zero "
+                "surviving feeders, and unused VCAs on export while preserving FX folders/returns and "
+                "active parallel buses."
             ),
+        ),
+        ParamSpec(
+            key="protools_apply_track_colors", type=bool, default=True,
+            label="Apply Track Colors from SessionPrep Groups",
+            description=(
+                "Map SessionPrep group colors to the nearest Pro Tools palette swatch on created "
+                "audio tracks and Blank Project Routing Folders."
+            ),
+        ),
+        ParamSpec(
+            key="protools_auto_group_folders", type=bool, default=True,
+            label="Auto-group Folder Tracks",
+            description="Create or update a Pro Tools group for the inserted audio tracks inside each folder.",
+        ),
+        ParamSpec(
+            key="protools_group_type", type=str, default="Mix/Edit",
+            choices=["Mix/Edit", "Mix", "Edit"],
+            label="Pro Tools Group Type",
+            description="Group type created for populated folders.",
+        ),
+        ParamSpec(
+            key="protools_link_template_vcas", type=bool, default=True,
+            label="Link Groups to Template VCAs",
+            description="Automatically wire each folder's Pro Tools group to its matching template VCA master.",
         ),
     ]
 
 
 def strip_silence_config_params() -> list[ParamSpec]:
     """Return conservative Pro Tools Strip Silence (non-destructive subclip) parameters."""
-    return [
-        ParamSpec(
-            key="protools_strip_scope", type=str, default=STRIP_SCOPE_GROUP_OPT_IN,
-            choices=[STRIP_SCOPE_OFF, STRIP_SCOPE_GROUP_OPT_IN, STRIP_SCOPE_ALL_TRACKS],
-            choice_labels={
-                STRIP_SCOPE_OFF: "Off (disabled globally)",
-                STRIP_SCOPE_GROUP_OPT_IN: "Opt-in by group (per-track override)",
-                STRIP_SCOPE_ALL_TRACKS: "All audio tracks (per-track override)",
-            },
-            label="Strip Silence Scope",
-            description="Controls which audio tracks receive non-destructive Strip Silence subclip placement.",
-        ),
-        ParamSpec(
-            key="protools_strip_threshold_db", type=float, default=-60.0, min=-96.0, max=-6.0,
-            widget_hint="slider",
-            label="Strip Threshold (dB)",
-            description="Peak level below which audio is treated as silence when creating non-destructive subclips.",
-        ),
-        ParamSpec(
-            key="protools_strip_min_duration_ms", type=int, default=1500, min=10, max=10000,
-            widget_hint="slider",
-            label="Min Strip Duration (ms)",
-            description="Minimum silent gap duration between active phrases before splitting into separate subclips.",
-        ),
-        ParamSpec(
-            key="protools_strip_start_pad_ms", type=int, default=25, min=0, max=2000,
-            widget_hint="slider",
-            label="Clip Start Pad (ms)",
-            description="Pre-roll margin added before each detected audio onset to preserve breath and attack transients.",
-        ),
-        ParamSpec(
-            key="protools_strip_end_pad_ms", type=int, default=100, min=0, max=5000,
-            widget_hint="slider",
-            label="Clip End Pad (ms)",
-            description="Release margin added after each active phrase to protect natural decay and room tails.",
-        ),
-        ParamSpec(
-            key="protools_strip_micro_fade_ms", type=float, default=3.0, min=0.0, max=50.0,
-            widget_hint="slider",
-            label="Boundary Micro-Fade (ms)",
-            description="Non-overlapping fade-in/fade-out length written on internal Strip Silence cut edges (0 disables).",
-        ),
-        ParamSpec(
-            key="protools_strip_detection_ref", type=str, default=STRIP_REF_RAW,
-            choices=[STRIP_REF_RAW, STRIP_REF_POST_GAIN],
-            choice_labels={
-                STRIP_REF_RAW: "Raw source audio (pre-Clip Gain)",
-                STRIP_REF_POST_GAIN: "Post-Clip Gain audio",
-            },
-            label="Detection Reference",
-            description="Whether Strip Threshold is evaluated against raw source peaks or post-Clip Gain peaks.",
-        ),
-        ParamSpec(
-            key="protools_strip_all_silent_policy", type=str, default=STRIP_ALL_SILENT_KEEP_WHOLE,
-            choices=[STRIP_ALL_SILENT_KEEP_WHOLE, STRIP_ALL_SILENT_SKIP_EMPTY],
-            choice_labels={
-                STRIP_ALL_SILENT_KEEP_WHOLE: "Keep whole clip untouched + warn",
-                STRIP_ALL_SILENT_SKIP_EMPTY: "Skip empty track (no clip placed)",
-            },
-            label="If Entire Track Is Below Threshold",
-            description="Safety behavior when every block of an opted-in track falls below Strip Threshold.",
-        ),
-    ]
+    return build_strip_silence_params("protools_strip_")
 
 
 def resolve_group_strip_opt_in(group_name: str | None, session: SessionContext) -> bool:

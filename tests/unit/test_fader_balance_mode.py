@@ -295,7 +295,7 @@ def test_signal_chain_preview_reflects_unity_without_mutating_preset_combo(qapp)
     stage_labels = [label for label, _active in pt_preview.stages]
     assert "Clip Gain (+g)" in stage_labels
     assert "Track Fader (0 dB)" in stage_labels
-    assert "Bus Fader (0 dB)" in stage_labels
+    assert any("Mix Bus" in lbl and "0 dB" in lbl for lbl in stage_labels)
     assert not pt_preview._balance_notice.isHidden()
     assert "Unity (0.0 dB faders)" in pt_preview._balance_notice.text()
     assert "preset dropdown unchanged" not in pt_preview._balance_notice.text()
@@ -321,7 +321,7 @@ def test_signal_chain_preview_reflects_unity_without_mutating_preset_combo(qapp)
     dp_preview.set_preserve_balance_provider(lambda: preserve_flag[0])
     dp_labels = [label for label, _active in dp_preview.stages]
     assert "Track Fader (0 dB)" in dp_labels
-    assert any("0 dB faders" in lbl for lbl in dp_labels)
+    assert any("Mix Bus" in lbl and "0 dB" in lbl for lbl in dp_labels)
     assert dp_method.currentData() == "trim"
 
     preserve_flag[0] = True

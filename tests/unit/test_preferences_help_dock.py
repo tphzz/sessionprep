@@ -53,8 +53,9 @@ def test_preferences_help_dock_open_options_numeric_focus_follow_and_esc(qapp):
         # Clicking a row selects it; pressing F1 opens Help directly for the selected row!
         pt_fields = dict(dlg._cfg_widgets["daw_processors.protools"])
         trim_combo = pt_fields["protools_trim_plugin"]
-        pan_spin = pt_fields["protools_pan_law_db"]
-        assert isinstance(trim_combo, QComboBox) and isinstance(pan_spin, QDoubleSpinBox)
+        thr_ctrl = pt_fields["protools_strip_threshold_db"]
+        assert isinstance(trim_combo, QComboBox) and hasattr(thr_ctrl, "spin")
+        assert isinstance(thr_ctrl.spin, QDoubleSpinBox)
 
         # Clicking (?) does NOT leave keyboard focus stuck on (?) (TabFocus only)
         help_btn = trim_combo._param_help_button
@@ -79,48 +80,48 @@ def test_preferences_help_dock_open_options_numeric_focus_follow_and_esc(qapp):
         assert "protools_trim_plugin" in html
 
         # Clicking another row (row-based selection) moves selection and switches Help Dock live!
-        QTest.mouseClick(pan_spin._param_row_container, Qt.MouseButton.LeftButton)
+        QTest.mouseClick(thr_ctrl._param_row_container, Qt.MouseButton.LeftButton)
         _settle(qapp)
-        assert pan_spin._param_row_container.property("selectedRow") is True
+        assert thr_ctrl._param_row_container.property("selectedRow") is True
         assert trim_combo._param_row_container.property("selectedRow") is False
-        assert ctrl.dock.active_key == "protools_pan_law_db"
-        pan_text = ctrl.dock.panel.browser.toPlainText()
-        assert "Lower" in pan_text and "Higher" in pan_text
-        assert "Effect of value" in pan_text
+        assert ctrl.dock.active_key == "protools_strip_threshold_db"
+        thr_text = ctrl.dock.panel.browser.toPlainText()
+        assert "Lower" in thr_text and "Higher" in thr_text
+        assert "Effect of value" in thr_text
 
         # Up/Down arrow keys on the selected row container step rows and live-update Help Dock!
-        QTest.keyClick(pan_spin._param_row_container, Qt.Key.Key_Up)
+        QTest.keyClick(thr_ctrl._param_row_container, Qt.Key.Key_Up)
         _settle(qapp)
-        assert ctrl.dock.active_key != "protools_pan_law_db"
-        QTest.keyClick(dlg.focusWidget() or pan_spin._param_row_container, Qt.Key.Key_Down)
+        assert ctrl.dock.active_key != "protools_strip_threshold_db"
+        QTest.keyClick(dlg.focusWidget() or thr_ctrl._param_row_container, Qt.Key.Key_Down)
         _settle(qapp)
-        assert ctrl.dock.active_key == "protools_pan_law_db"
+        assert ctrl.dock.active_key == "protools_strip_threshold_db"
 
         # Second click on the same row's (?) button toggles Help Dock closed cleanly!
-        pan_spin._param_help_button.click()
+        thr_ctrl._param_help_button.click()
         _settle(qapp)
         assert not ctrl.dock.isVisible()
         assert not dlg._preset_help_btn.isChecked()
-        pan_spin._param_help_button.click()
+        thr_ctrl._param_help_button.click()
         _settle(qapp)
         assert ctrl.dock.isVisible()
-        assert ctrl.dock.active_key == "protools_pan_law_db"
+        assert ctrl.dock.active_key == "protools_strip_threshold_db"
 
         # Pressing Esc closes ONLY the Help Dock — NOT PreferencesDialog!
-        QTest.keyClick(pan_spin, Qt.Key.Key_Escape)
+        QTest.keyClick(thr_ctrl.spin, Qt.Key.Key_Escape)
         _settle(qapp)
         assert dlg.isVisible()
         assert not ctrl.dock.isVisible()
         assert not dlg._preset_help_btn.isChecked()
         assert not help_btn.hasFocus()
 
-        # F1 with pan_spin's row selected (even without editor focus) opens Help directly for pan_spin!
+        # F1 with thr_ctrl's row selected (even without editor focus) opens Help directly for thr_ctrl!
         dlg._preset_tree.setFocus(Qt.FocusReason.TabFocusReason)
         _settle(qapp)
         QTest.keyClick(dlg._preset_tree, Qt.Key.Key_F1)
         _settle(qapp)
         assert ctrl.dock.isVisible()
-        assert ctrl.dock.active_key == "protools_pan_law_db"
+        assert ctrl.dock.active_key == "protools_strip_threshold_db"
 
         # Narrowing the host below 900 px automatically hides the open Dock so form isn't crushed
         dlg.resize(NARROW_POPOVER_BREAKPOINT - 100, 720)

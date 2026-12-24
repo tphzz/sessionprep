@@ -57,24 +57,23 @@ def test_logic_prefs_page_templates_widget_trim_wiring_and_signal_chain(qapp: An
         {"name": "Rock Mix", "template_path": tpl_path, "fader_ceiling_db": 6.0}
     ]
 
-    # Verify trim wiring disables logic_apply_trim_gain when bus staging is off and method is Region Gain
+    # Verify logic_apply_trim_gain and logic_pan_law_db are hidden from GUI; locked rows present
     by_key = dict(widgets_dict["daw_processors.logic"])
-    apply_cb = by_key["logic_apply_trim_gain"]
-    bus_cb = by_key["logic_stage_bus_faders"]
-    mode_combo = by_key["logic_track_gain_method"]
+    assert "logic_apply_trim_gain" not in by_key
     assert "logic_insert_track_trim" not in by_key
-    assert isinstance(apply_cb, QCheckBox) and isinstance(bus_cb, QCheckBox) and isinstance(mode_combo, QComboBox)
-    assert apply_cb.isEnabled()
-    bus_cb.setChecked(False)
-    assert not apply_cb.isEnabled()
-    mode_combo.setCurrentIndex(mode_combo.findData("trim"))
-    assert apply_cb.isEnabled()
-    mode_combo.setCurrentIndex(mode_combo.findData("clip_gain"))
-    assert not apply_cb.isEnabled()
-    bus_cb.setChecked(True)
-    assert apply_cb.isEnabled()
+    assert "logic_pan_law_db" not in by_key
+    assert isinstance(by_key["logic_stage_bus_faders"], QCheckBox)
+    assert isinstance(by_key["logic_track_gain_method"], QComboBox)
+    lp_page = pages["daw_processors.logic"]
+    assert list(getattr(lp_page, "_section_cards", {}).keys()) == [
+        "General & Mix Templates",
+        "Gain Staging & Bus Calibration",
+        "Routing, Cleanup & Colors",
+        "Strip Silence",
+    ]
+    assert lp_page._section_cards["Strip Silence"]._badge_label.text() == "Group Opt-In"
 
-    # Verify live signal chain stages
+    # Verify live unified 5-stage signal chain
     stages = compute_logic_signal_chain(
         gain_mode="clip_gain_and_fader",
         insert_track_trim=False,
@@ -83,9 +82,13 @@ def test_logic_prefs_page_templates_widget_trim_wiring_and_signal_chain(qapp: An
         pan_law_db=-3.0,
     )
     labels = [lbl for lbl, _active in stages]
-    assert "Region Gain (+g int dB)" in labels
-    assert "Audio FX" in labels
-    assert any("Utility" in lbl and "-3.0 dB" in lbl for lbl in labels)
+    assert labels == [
+        "Source WAV",
+        "Region Gain (+g \u00b7 1 dB)",
+        "Track Inserts",
+        "Track Fader (\u2212g)",
+        "Mix Bus (Project Pan Law \u00b7 Utility \u2192 Gain \u00b7 staged)",
+    ]
 
 
 def test_logic_capabilities_and_session_io_validation() -> None:
@@ -99,10 +102,10 @@ def test_logic_capabilities_and_session_io_validation() -> None:
     assert caps.gain_column_label("clip_gain_and_fader") == "Region Gain"
     assert caps.gain_column_label("trim_and_fader") == "Slot 1 Trim"
     assert caps.folder_tree_headers(is_blank_project=True) == [
-        "Stack / Track", "Stack / Bus", "Slot 1 Trim (Utility \u2192 Gain)", "Routing & Color"
+        "Stack / Track", "Bus / Role", "Slot 1 Trim (Utility \u2192 Gain)", "Routing & Color"
     ]
     assert caps.folder_tree_headers(is_blank_project=False) == [
-        "Stack / Track", "Stack / Bus", "Slot 1 Trim (Utility \u2192 Gain)", "Routing & Bus"
+        "Stack / Track", "Bus / Role", "Slot 1 Trim (Utility \u2192 Gain)", "Routing & Status"
     ]
 
     # Session IO validator must accept both logic_0 and logic_blank states
@@ -179,7 +182,7 @@ def test_logic_open_settings_without_session_platform_browse_and_trim_autocheck(
 
     from sessionprepgui.daw.signal_flow_panel import SignalFlowPanel
     from sessionprepgui.mainwindow import SessionPrepWindow
-    from sessionprepgui.prefs.logic_prefs import install_logic_trim_wiring
+    from sessionprepgui.prefs.logic_prefs import build_logic_trim_locked_row
 
     # 1. Open Logic Pro Settings with session is None navigates to daw_processors.logic
     win = SessionPrepWindow()
@@ -207,25 +210,11 @@ def test_logic_open_settings_without_session_platform_browse_and_trim_autocheck(
     w._browse_for_edit(pe)
     assert calls[-1] == "dir" and pe.text().endswith("Mix.logicx")
 
-    # 3. install_logic_trim_wiring enables logic_apply_trim_gain when method is trim or bus staging is checked
-    mode_cb = QComboBox()
-    mode_cb.addItem("Region Gain (1 dB Native)", "clip_gain")
-    mode_cb.addItem("Slot 1 Utility \u2192 Gain", "trim")
-    app_cb = QCheckBox()
-    bus_cb = QCheckBox()
-    bus_cb.setChecked(False)
-    install_logic_trim_wiring([
-        ("logic_track_gain_method", mode_cb),
-        ("logic_apply_trim_gain", app_cb),
-        ("logic_stage_bus_faders", bus_cb),
-    ])
-    assert not app_cb.isEnabled()
-    mode_cb.setCurrentIndex(1)
-    assert app_cb.isEnabled()
-    mode_cb.setCurrentIndex(0)
-    assert not app_cb.isEnabled()
-    bus_cb.setChecked(True)
-    assert app_cb.isEnabled()
+    # 3. Logic Pro Pre-Insert Trim renders as a locked Fixed row with active contextual Help
+    _row, locked_ed = build_logic_trim_locked_row(session_local=True)
+    assert isinstance(locked_ed, QComboBox)
+    assert not locked_ed.isEnabled() and locked_ed._param_help_button.isEnabled()
+    assert locked_ed.currentText() == "Apple Utility \u2192 Gain (Built-in)"
 
     # 4. SignalFlowPanel normalizes Logic terminology ("buses", "Slot 1", "RG" / "Trim")
     panel = SignalFlowPanel()

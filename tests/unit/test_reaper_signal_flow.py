@@ -106,7 +106,8 @@ def test_audit_reaper_template_blank_missing_and_warnings(tmp_path: Path) -> Non
     assert audit.template_samplerate == 44100
     assert audit.template_pan_law_db == pytest.approx(-3.0, abs=0.05)
     assert audit.folder_count == 1
-    assert len(audit.warnings) == 3  # sample rate + pan law + missing TrackControl donor
+    assert len(audit.warnings) == 2  # sample rate + missing TrackControl donor (PANLAW auto-read natively)
+    assert not any("PANLAW" in w for w in audit.warnings)
 
 
 def test_rpp_to_mixer_session_extracts_isbus_auxrecv_vca_and_solves_signal_flow(tmp_path: Path) -> None:
@@ -489,7 +490,7 @@ def test_reaper_compensated_pan_law_and_per_track_volpan_override_in_signal_flow
     assert audit.template_pan_law is not None
     assert audit.template_pan_law.depth_db == pytest.approx(-3.0, abs=0.05)
     assert audit.template_pan_law.compensated is True
-    assert any("compensated" in w for w in audit.warnings)
+    assert not any("PANLAW" in w for w in audit.warnings)
 
     mmap = rpp_to_mixer_session(parse_rpp(rpp_text))
     tcs = [

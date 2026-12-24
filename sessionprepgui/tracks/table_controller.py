@@ -25,6 +25,7 @@ from sessionpreplib.processors.peak_capped_rms import update_post_gain_metrics
 from sessionpreplib.utils import protools_sort_key
 
 from ..change_marker import change_marker_icon
+from ..daw.capabilities import coerce_gui_daw_config
 from ..detail.repair_options import REPAIR_NAMES, REPAIR_SHORT_LABELS, track_repair_options
 from ..helpers import track_analysis_label, track_analysis_tooltip
 from ..shell import MainWindowShell
@@ -387,7 +388,7 @@ class TrackTableController(QObject):
     ) -> tuple[str, float, float]:
         from sessionpreplib.signal_flow import resolve_effective_gain_mode
 
-        flat = self._state.flat_config()
+        flat = coerce_gui_daw_config(self._state.flat_config())
         gs_mode = self._state.gain_staging_mode
         mode = resolve_effective_gain_mode(raw_method, gain_staging_mode=gs_mode)
         stage_buses = gs_mode != GAIN_STAGING_OFF and bool(flat.get(f"{prefix}_stage_bus_faders", True))
@@ -426,7 +427,7 @@ class TrackTableController(QObject):
             ),
         ):
             return resolve_effective_gain_mode(TRACK_GAIN_METHOD_CLIP, gain_staging_mode=gs_mode), 0.0, 12.0
-        flat = self._state.flat_config()
+        flat = coerce_gui_daw_config(self._state.flat_config())
         if isinstance(active_dp, ProToolsDawProcessor):
             mode = resolve_effective_gain_mode(TRACK_GAIN_METHOD_CLIP, gain_staging_mode=gs_mode)
             can_shift = (
@@ -703,7 +704,7 @@ class TrackTableController(QObject):
     ) -> tuple[str, float, str, float]:
         from sessionpreplib.daw_processors.logic_signal_flow import resolve_logic_track_staging
 
-        flat = self._state.flat_config()
+        flat = coerce_gui_daw_config(self._state.flat_config())
         is_trim = pt_gain_mode in ("trim_and_fader", "trim_unity")
         apply_trim = bool(flat.get("logic_apply_trim_gain", True)) and is_trim
         try:
@@ -727,7 +728,7 @@ class TrackTableController(QObject):
     ) -> tuple[str, float, str, float]:
         from sessionpreplib.daw_processors.studiopro_signal_flow import resolve_studiopro_track_staging
 
-        flat = self._state.flat_config()
+        flat = coerce_gui_daw_config(self._state.flat_config())
         is_trim = pt_gain_mode in ("trim_and_fader", "trim_unity")
         apply_trim = bool(flat.get("studiopro_apply_trim_gain", True)) and is_trim
         try:
@@ -748,7 +749,7 @@ class TrackTableController(QObject):
     ) -> tuple[str, float, str, float]:
         from sessionpreplib.daw_processors.cubase_signal_flow import resolve_cubase_track_staging
 
-        flat = self._state.flat_config()
+        flat = coerce_gui_daw_config(self._state.flat_config())
         is_trim = pt_gain_mode in ("trim_and_fader", "trim_unity")
         apply_trim = bool(flat.get("cubase_apply_trim_gain", True)) and is_trim
         try:
@@ -786,7 +787,7 @@ class TrackTableController(QObject):
         if isinstance(dp, LogicDawProcessor) and track is not None and session is not None:
             return self._setup_logic_gain_display(dp, session, track, clip_gain, fader_gain, pt_gain_mode)
         if isinstance(dp, ReaperDawProcessor) and track is not None and session is not None:
-            flat = self._state.flat_config()
+            flat = coerce_gui_daw_config(self._state.flat_config())
             is_trim = pt_gain_mode in ("trim_and_fader", "trim_unity")
             apply_trim = bool(flat.get("reaper_apply_trim_gain", True)) and is_trim
             try:
@@ -802,7 +803,7 @@ class TrackTableController(QObject):
                 )
             return self._fallback_gain_display(clip_gain, fader_gain, pt_gain_mode, apply_trim=apply_trim)
         if isinstance(dp, DawProjectDawProcessor) and track is not None and session is not None:
-            flat = self._state.flat_config()
+            flat = coerce_gui_daw_config(self._state.flat_config())
             topo = self._on_get_dawproject_topology() if self._on_get_dawproject_topology is not None else None
             has_cal = bool(getattr(topo, "has_calibrated_donor", False))
             is_trim = pt_gain_mode in ("trim_and_fader", "trim_unity")
