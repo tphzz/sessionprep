@@ -49,7 +49,7 @@ def test_read_template_folders_from_ptxt_and_offline_fetch_without_ptsl_or_temp_
     proc.fetch(sess, ignore_cache=True)
     fetched_names = [f["name"] for f in sess.daw_state["protools_0"]["folders"]]
     assert fetched_names == ["KIK", "Sub"]
-    assert (tmp_path / "cache.json").is_file()
+    assert not (tmp_path / "cache.json").exists()
 
 
 def test_protools_offline_backend_dispatch_does_not_require_ptsl(tmp_path: Path):

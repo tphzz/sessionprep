@@ -677,7 +677,6 @@ class ProToolsDawProcessor(DawProcessor):
                 progress_cb(100, 100, "Auto-created blank Pro Tools folders")
             return session
         template_file, current_mtime = self._template_file_and_mtime()
-        cache_file, cache_data = self._load_template_cache()
         if self._instance_ptxt_path:
             norm_path = os.path.normcase(os.path.normpath(os.path.expanduser(self._instance_ptxt_path)))
             cache_key = f"{self._instance_group}/{self._instance_name}|{norm_path}"
@@ -685,6 +684,17 @@ class ProToolsDawProcessor(DawProcessor):
             cache_key = f"{self._instance_group}/{self._instance_name}"
         dbg(f"Pro Tools template fetch requested: key={cache_key} ignore_cache={ignore_cache}")
 
+        offline_folders = self._try_fetch_folders_offline(template_file, progress_cb) if current_mtime is not None else None
+        if offline_folders is not None:
+            self._apply_fetched_folders(session, offline_folders)
+            if progress_cb:
+                progress_cb(100, 100, "Fetch complete")
+            return session
+        if self._transfer_backend == "offline_ptx" or (self._instance_ptxt_path and not self._instance_group):
+            raise RuntimeError(
+                f"Pro Tools template file not found or invalid for offline fetch: {template_file or self._instance_name}"
+            )
+        cache_file, cache_data = self._load_template_cache()
         if not ignore_cache and current_mtime is not None and cache_key in cache_data:
             entry = cache_data[cache_key]
             if entry.get("mtime") == current_mtime:
@@ -693,30 +703,26 @@ class ProToolsDawProcessor(DawProcessor):
                     progress_cb(100, 100, f"Loaded structure for '{self._instance_name}' from cache.")
                 self._apply_fetched_folders(session, entry.get("folders", []))
                 return session
-
-        offline_folders = self._try_fetch_folders_offline(template_file, progress_cb) if current_mtime is not None else None
-        if offline_folders is not None:
-            folders = offline_folders
-        elif self._transfer_backend == "offline_ptx" or (self._instance_ptxt_path and not self._instance_group):
-            raise RuntimeError(
-                f"Pro Tools template file not found or invalid for offline fetch: {template_file or self._instance_name}"
-            )
+            folders = self._fetch_folders_live_validated(template_file, cache_key, current_mtime, progress_cb)
         else:
-            if not self._temp_dir:
-                raise RuntimeError("The 'Temporary project directory' is not configured in Preferences.")
-            if not os.path.isdir(self._temp_dir):
-                raise RuntimeError(f"The configured temporary project directory does not exist: {self._temp_dir}")
-            dbg(
-                f"Pro Tools template cache miss: key={cache_key!r} "
-                f"template_file={str(template_file) if template_file else None!r} mtime={current_mtime}"
-            )
-            folders = self._fetch_folders_live(progress_cb)
+            folders = self._fetch_folders_live_validated(template_file, cache_key, current_mtime, progress_cb)
         self._apply_fetched_folders(session, folders)
         if current_mtime is not None:
             self._save_template_cache(cache_file, cache_data, cache_key, current_mtime, folders)
         if progress_cb:
             progress_cb(100, 100, "Fetch complete")
         return session
+
+    def _fetch_folders_live_validated(self, template_file, cache_key: str, current_mtime, progress_cb) -> list[dict[str, Any]]:
+        if not self._temp_dir:
+            raise RuntimeError("The 'Temporary project directory' is not configured in Preferences.")
+        if not os.path.isdir(self._temp_dir):
+            raise RuntimeError(f"The configured temporary project directory does not exist: {self._temp_dir}")
+        dbg(
+            f"Pro Tools template cache miss: key={cache_key!r} "
+            f"template_file={str(template_file) if template_file else None!r} mtime={current_mtime}"
+        )
+        return self._fetch_folders_live(progress_cb)
 
     def _resolve_group_color(
         self,

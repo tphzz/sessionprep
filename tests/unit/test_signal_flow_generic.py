@@ -593,3 +593,198 @@ def test_vst3_trackcontrol_and_protility_flat_state_and_bypass_codecs():
         extract_trackcontrol_state({"settings": {"currentAB": True}, "ab": [{"parameters": "default"}]})
     with pytest.raises(ValueError, match="currentAB"):
         extract_trackcontrol_state({"settings": {"currentAB": None}, "ab": [{"parameters": "default"}]})
+
+
+def test_parallel_blank_folders_never_elect_asymmetric_terminal_nodes():
+    """Parallel folders routing directly to Master preserve exact balance in both native Pre-Gain and Slot 1 DAWs."""
+    from sessionpreplib.signal_flow.trim_policy import TrimPolicyConfig
+
+    pre_gain = TrimPluginInfo(
+        plugin_id="cubase:pre_gain", plugin_name="Channel Pre-Gain",
+        gain_db=0.0, min_db=-48.0, max_db=48.0,
+        is_active=True, is_bypassed=False, is_clean_donor=True, pre_slot_a=True,
+    )
+    cubase_policy = TrimPolicyConfig(
+        preferred_plugin_id="cubase:pre_gain",
+        preferred_plugin_label="Channel Pre-Gain",
+        slot_label="Pre-Gain",
+        pre_slot_a=True,
+        donor_by_format={"Stereo": pre_gain},
+    )
+    # 1-track Kick + 3-track Vocals routing directly to Stereo Out (Blank Project topology)
+    native_mixer = MixerSession(
+        sample_rate=48000,
+        tracks=(
+            MixerTrack("Kick", "Audio", "Stereo", index=0, output_bus="KickFolder"),
+            MixerTrack("Lead", "Audio", "Stereo", index=1, output_bus="VoxFolder"),
+            MixerTrack("Dbl", "Audio", "Stereo", index=2, output_bus="VoxFolder"),
+            MixerTrack("Harm", "Audio", "Stereo", index=3, output_bus="VoxFolder"),
+            MixerTrack("KickFolder", "RoutingFolder", "Stereo", index=4, input_bus="KickFolder", output_bus="Stereo Out", slot_a_trim=pre_gain),
+            MixerTrack("VoxFolder", "RoutingFolder", "Stereo", index=5, input_bus="VoxFolder", output_bus="Stereo Out", slot_a_trim=pre_gain),
+            MixerTrack("Stereo Out", "Master", "Stereo", index=6, output_bus="Stereo Out"),
+        ),
+        donor_trim_by_format={"Stereo": pre_gain},
+        trim_policy=cubase_policy,
+    )
+    leaves = {
+        "Kick": LeafAudioInput(_sine_stereo(-18.0, freq=80.0), 48000),
+        "Lead": LeafAudioInput(_sine_stereo(-10.0, freq=300.0), 48000),
+        "Dbl": LeafAudioInput(_sine_stereo(-10.0, freq=300.0), 48000),
+        "Harm": LeafAudioInput(_sine_stereo(-10.0, freq=300.0), 48000),
+    }
+    g_native = build_signal_flow(
+        native_mixer, leaves, {"target_peak": -6.0, "target_rms": -18.0},
+        host_limits=DAWPROJECT_GAIN_LIMITS, stage_bus_faders=True,
+        attenuate_only=True, allow_leaf_convergence=True,
+    )
+    assert g_native.nodes["KickFolder"].is_terminal is False
+    assert g_native.nodes["VoxFolder"].is_terminal is False
+    assert g_native.nodes["KickFolder"].staging_strategy == "trim_and_fader"
+    assert g_native.nodes["VoxFolder"].staging_strategy == "trim_and_fader"
+    assert g_native.balance_validation["status"] in ("verified", "converged_shifted")
+    assert g_native.balance_validation["max_balance_spread_db"] <= 0.15
+
+    # Slot 1 plugin DAW Blank Project (zero-insert parallel folders): stay at 0.0 dB unity without asymmetric trims/faders
+    tc_donor = TrimPluginInfo("trackcontrol", "TrackControl", 0.0, -36.0, 18.0, True, False, True)
+    slot1_mixer = MixerSession(
+        sample_rate=48000,
+        tracks=(
+            MixerTrack("Kick", "Audio", "Stereo", index=0, output_bus="KickFolder"),
+            MixerTrack("Lead", "Audio", "Stereo", index=1, output_bus="VoxFolder"),
+            MixerTrack("Dbl", "Audio", "Stereo", index=2, output_bus="VoxFolder"),
+            MixerTrack("KickFolder", "RoutingFolder", "Stereo", index=3, input_bus="KickFolder", output_bus="Master"),
+            MixerTrack("VoxFolder", "RoutingFolder", "Stereo", index=4, input_bus="VoxFolder", output_bus="Master"),
+            MixerTrack("Master", "Master", "Stereo", index=5, output_bus="Master"),
+        ),
+        donor_trim_by_format={"Stereo": tc_donor},
+    )
+    g_slot1 = build_signal_flow(
+        slot1_mixer, {k: v for k, v in leaves.items() if k != "Harm"},
+        {"target_peak": -6.0, "target_rms": -18.0},
+        stage_bus_faders=True, attenuate_only=True, allow_leaf_convergence=True,
+    )
+    assert g_slot1.nodes["KickFolder"].is_terminal is False and g_slot1.nodes["VoxFolder"].is_terminal is False
+    assert g_slot1.nodes["KickFolder"].staging_strategy == "none" and g_slot1.nodes["VoxFolder"].staging_strategy == "none"
+    assert g_slot1.balance_validation["status"] == "verified"
+    assert g_slot1.balance_validation["max_balance_spread_db"] <= 0.1
+
+
+def test_split_stem_inserts_and_bypassed_mix_bus_preserve_balance_while_single_dominator_stays_terminal():
+    """Split-stem insert buses and partial-bypass MIX buses use trim_and_fader; a sole global dominator stays terminal."""
+    tc_donor = TrimPluginInfo("trackcontrol", "TrackControl", 0.0, -36.0, 18.0, True, False, True)
+    eq = MixerInsert(1, "EQ")
+    leaves = {
+        "K1": LeafAudioInput(_sine_stereo(-12.0, freq=80.0), 48000),
+        "K2": LeafAudioInput(_sine_stereo(-12.0, freq=160.0), 48000),
+        "V1": LeafAudioInput(_sine_stereo(-14.0, freq=440.0), 48000),
+    }
+
+    # Partial bypass: K1, K2 -> MIX -> Master, while V1 routes directly to Master (MIX does not dominate V1)
+    bypass_mixer = MixerSession(
+        sample_rate=48000,
+        tracks=(
+            MixerTrack("K1", "Audio", "Stereo", index=0, output_bus="MIX"),
+            MixerTrack("K2", "Audio", "Stereo", index=1, output_bus="MIX"),
+            MixerTrack("V1", "Audio", "Stereo", index=2, output_bus="Master"),
+            MixerTrack("MIX", "Aux", "Stereo", index=3, input_bus="MIX", output_bus="Master", inserts=(eq,)),
+            MixerTrack("Master", "Master", "Stereo", index=4, output_bus="Master"),
+        ),
+        donor_trim_by_format={"Stereo": tc_donor},
+    )
+    g_byp = build_signal_flow(
+        bypass_mixer, leaves, {"target_peak": -6.0, "target_rms": -18.0},
+        stage_bus_faders=True, attenuate_only=True, allow_leaf_convergence=True,
+    )
+    assert g_byp.nodes["MIX"].is_terminal is False
+    assert g_byp.nodes["MIX"].staging_strategy == "trim_and_fader"
+    assert g_byp.balance_validation["status"] in ("verified", "converged_shifted")
+    assert g_byp.balance_validation["max_balance_spread_db"] <= 0.15
+
+    # Single-folder Blank Project (all active leaves route through sole VoxFolder) stays terminal trim_only
+    single_folder = MixerSession(
+        sample_rate=48000,
+        tracks=(
+            MixerTrack("K1", "Audio", "Stereo", index=0, output_bus="OnlyFolder"),
+            MixerTrack("K2", "Audio", "Stereo", index=1, output_bus="OnlyFolder"),
+            MixerTrack("OnlyFolder", "RoutingFolder", "Stereo", index=2, input_bus="OnlyFolder", output_bus="Master"),
+            MixerTrack("Master", "Master", "Stereo", index=3, output_bus="Master"),
+        ),
+        donor_trim_by_format={"Stereo": tc_donor},
+    )
+    g_sole = build_signal_flow(
+        single_folder, {"K1": leaves["K1"], "K2": leaves["K2"]},
+        {"target_peak": -6.0, "target_rms": -18.0},
+        stage_bus_faders=True, attenuate_only=True, allow_leaf_convergence=True,
+    )
+    assert g_sole.nodes["OnlyFolder"].is_terminal is True
+    assert g_sole.nodes["OnlyFolder"].staging_strategy == "trim_only"
+    assert g_sole.balance_validation["status"] == "verified"
+    assert g_sole.balance_validation["max_balance_spread_db"] <= 0.1
+
+
+def test_terminal_mix_bus_survives_send_only_fx_chains_and_disconnected_or_silenced_leaves():
+    """Send-only FX buses, disconnected leaves, muted-folder leaves, and parked leaves never demote MIX 1 or un-exempt MIX 2."""
+    tc_donor = TrimPluginInfo("trackcontrol", "TrackControl", 0.0, -36.0, 18.0, True, False, True)
+    limiter = MixerInsert(0, "Mastering Limiter")
+    sig_k = _sine_stereo(-10.0, freq=80.0)
+    sig_v = _sine_stereo(-12.0, freq=440.0)
+
+    # 1. Multi-branch MIX 1 -> MIX 2 (Slot A occupied) + send-only VERB/DELAY -> FX_SUM -> Master
+    #    + disconnected SC_Key (output_bus=None) + Room inside muted PAR_DRUMS + ParkedLeaf (-144 dB in leaf_map)
+    multi_tracks = (
+        MixerTrack("Kick", "Audio", "Stereo", index=0, output_bus="DRUMS"),
+        MixerTrack("Snare", "Audio", "Stereo", index=1, output_bus="DRUMS"),
+        MixerTrack("Lead", "Audio", "Stereo", index=2, output_bus="VOX"),
+        MixerTrack("SC_Key", "Audio", "Stereo", index=3, output_bus=None),
+        MixerTrack("Room", "Audio", "Stereo", index=4, output_bus="PAR_DRUMS"),
+        MixerTrack("ParkedLeaf", "Audio", "Stereo", index=5, output_bus="Master", volume_db=0.0),
+        MixerTrack("DRUMS", "Aux", "Stereo", index=6, input_bus="DRUMS", output_bus="MIX 1", slot_a_trim=tc_donor),
+        MixerTrack("VOX", "Aux", "Stereo", index=7, input_bus="VOX", output_bus="MIX 1", slot_a_trim=tc_donor),
+        MixerTrack("PAR_DRUMS", "Aux", "Stereo", index=8, input_bus="PAR_DRUMS", output_bus="MIX 1", is_muted=True),
+        MixerTrack("VERB", "Aux", "Stereo", index=9, input_bus="VERB", output_bus="FX_SUM"),
+        MixerTrack("DELAY", "Aux", "Stereo", index=10, input_bus="DELAY", output_bus="FX_SUM"),
+        MixerTrack("FX_SUM", "Aux", "Stereo", index=11, input_bus="FX_SUM", output_bus="Master"),
+        MixerTrack("MIX 1", "Aux", "Stereo", index=12, input_bus="MIX 1", output_bus="MIX 2", slot_a_trim=tc_donor),
+        MixerTrack("MIX 2", "Aux", "Stereo", index=13, input_bus="MIX 2", output_bus="Master", inserts=(limiter,)),
+        MixerTrack("Master", "Master", "Stereo", index=14, output_bus="Master"),
+    )
+    leaves = {
+        "Kick": LeafAudioInput(sig_k, 48000),
+        "Snare": LeafAudioInput(sig_k, 48000),
+        "Lead": LeafAudioInput(sig_v, 48000),
+        "SC_Key": LeafAudioInput(sig_v, 48000),
+        "Room": LeafAudioInput(sig_v, 48000),
+        "ParkedLeaf": LeafAudioInput(sig_v, 48000, fader_db=-144.0),
+    }
+    g_multi = build_signal_flow(
+        MixerSession(sample_rate=48000, tracks=multi_tracks, donor_trim_by_format={"Stereo": tc_donor}),
+        leaves, {"target_peak": -6.0, "target_rms": -18.0},
+        stage_bus_faders=True, attenuate_only=True, strict_slot_a=True, allow_leaf_convergence=True,
+    )
+    assert g_multi.nodes["MIX 1"].is_terminal is True
+    assert g_multi.nodes["MIX 2"].is_post_terminal is True
+    assert g_multi.blocked_nodes == {}
+    assert g_multi.balance_validation["status"] == "verified"
+
+    # 2. Single-branch Kick -> DRUMS -> MIX 1 -> MIX 2 (Slot A occupied) + send-only FX_SUM & FX_BUS -> Master
+    single_tracks = (
+        MixerTrack("Kick", "Audio", "Stereo", index=0, output_bus="DRUMS"),
+        MixerTrack("DRUMS", "Aux", "Stereo", index=1, input_bus="DRUMS", output_bus="MIX 1"),
+        MixerTrack("VERB", "Aux", "Stereo", index=2, input_bus="VERB", output_bus="FX_SUM"),
+        MixerTrack("DELAY", "Aux", "Stereo", index=3, input_bus="DELAY", output_bus="FX_SUM"),
+        MixerTrack("FX_SUM", "Aux", "Stereo", index=4, input_bus="FX_SUM", output_bus="Master"),
+        MixerTrack("VERB2", "Aux", "Stereo", index=5, input_bus="VERB2", output_bus="FX_BUS"),
+        MixerTrack("FX_BUS", "Aux", "Stereo", index=6, input_bus="FX_BUS", output_bus="Master"),
+        MixerTrack("MIX 1", "Aux", "Stereo", index=7, input_bus="MIX 1", output_bus="MIX 2"),
+        MixerTrack("MIX 2", "Aux", "Stereo", index=8, input_bus="MIX 2", output_bus="Master", inserts=(limiter,)),
+        MixerTrack("Master", "Master", "Stereo", index=9, output_bus="Master"),
+    )
+    g_single = build_signal_flow(
+        MixerSession(sample_rate=48000, tracks=single_tracks, donor_trim_by_format={"Stereo": tc_donor}),
+        {"Kick": LeafAudioInput(sig_k, 48000)}, {"target_peak": -6.0, "target_rms": -18.0},
+        stage_bus_faders=True, attenuate_only=True, strict_slot_a=True, allow_leaf_convergence=True,
+    )
+    assert g_single.nodes["MIX 1"].is_terminal is True
+    assert g_single.nodes["MIX 2"].is_post_terminal is True
+    assert g_single.blocked_nodes == {}
+    assert g_single.balance_validation["status"] == "verified"

@@ -731,3 +731,377 @@ def test_signal_flow_controller_async_compute_cancel_overrides_and_stale(qapp, t
     assert alt_pt is not None and alt_pt.id != pt.id
     assert "signal_flow" not in state.session.daw_state.get(alt_pt.id, {})
     ctrl.dispose()
+
+
+def test_signal_flow_cross_daw_staleness_and_gain_staging_mode_mismatch_guard(qapp, tmp_path, monkeypatch):
+    """Switching Gain Staging mode marks inactive DAWs stale and guards against stale Unity-vs-Preserve graphs."""
+    from sessionpreplib.models import GAIN_STAGING_PRESERVE_MIX, GAIN_STAGING_UNITY
+
+    ptxt = tmp_path / "Mix.ptxt"
+    ptxt.write_bytes(_build_nested_folder_ptx(folder_has_input=True))
+    ptx_ref = PtxSession.from_bytes(ptxt.read_bytes())
+    rf_id = ptx_ref.track_by_name("KIK").uuid_braced
+
+    state = WorkspaceState()
+    state.config = build_defaults()
+    pt_cfg = state.config["config_presets"]["Default"]["daw_processors"]["protools"]
+    pt_cfg["protools_enabled"] = True
+    pt_cfg["protools_templates"] = [
+        {"group": "Templates", "name": "MixA"},
+        {"group": "Templates", "name": "MixB"},
+    ]
+    pt_cfg["protools_stage_bus_faders"] = True
+    monkeypatch.setattr(ProToolsDawProcessor, "resolve_template_ptxt_path", lambda _self: ptxt)
+
+    sr = 48000
+    wav1 = tmp_path / "Kick1.wav"
+    sig = _sustained_tone(sr, 0.25, 0.35)
+    sf.write(wav1, sig, sr, subtype="PCM_24")
+    tc1 = TrackContext("Kick1.wav", str(wav1), None, sr, 1, len(sig), "24", "PCM_24", 0.25)
+    tc1.processor_results["bimodal_normalize"] = ProcessorResult(
+        "bimodal_normalize", -3.0, "Transient", "Peak", {"gain_db": -3.0, "fader_offset": -6.0},
+    )
+    state.gain_staging_mode = GAIN_STAGING_UNITY
+    state.session = SessionContext(
+        tracks=[tc1], output_tracks=[tc1], config={"_use_processed": False}, project_name="Song",
+        transfer_manifest=[TransferEntry("Kick1.wav", "Kick1.wav", "Kick1")],
+        gain_staging_mode=GAIN_STAGING_UNITY,
+    )
+    ctrl = SessionAssemblyController(
+        state, _make_shell(qapp),
+        on_capture_session_state=lambda: {},
+        on_enqueue_batch_item=lambda _i: True,
+        on_is_prepare_running=lambda: False,
+    )
+    ctrl.configure_daw_processors()
+    ctrl.populate_daw_combo()
+    pt_a = ctrl.signal_flow_ctrl.active_protools_processor()
+    assert pt_a is not None
+    state.session.daw_state[pt_a.id] = {
+        "folders": [{"id": rf_id, "name": "KIK", "folder_type": "routing", "parent_id": None, "index": 0}],
+        "assignments": {"Kick1.wav": rf_id},
+    }
+    ctrl.sync_protools_ui_mode()
+    ctrl.signal_flow_ctrl.compute_preview()
+    _pump_until_idle(qapp, ctrl)
+    sf_a = state.session.daw_state[pt_a.id]["signal_flow"]
+    assert sf_a["preview_context"]["gain_staging_mode"] == GAIN_STAGING_UNITY
+    assert ctrl.page.signal_flow_panel.stale_banner.isHidden()
+
+    # Switch to second DAW target, then change session Gain Staging mode from Unity -> Preserve Mix
+    ctrl.page.daw_combo.setCurrentIndex(1)
+    state.gain_staging_mode = GAIN_STAGING_PRESERVE_MIX
+    ctrl.on_balance_mode_changed()
+
+    # Switch back to MixA: stale banner MUST appear AND footer must warn out-of-date rather than bogus spread
+    ctrl.page.daw_combo.setCurrentIndex(0)
+    assert not ctrl.page.signal_flow_panel.stale_banner.isHidden()
+    assert ctrl.signal_flow_ctrl.is_active_graph_mode_mismatched() is True
+    assert "out of date" in ctrl.page.setup_footer_label.text().lower()
+
+    # Even if _stale_ids is cleared (simulating .spsession reload of a legacy Unity graph without preview_context)
+    sf_a.pop("preview_context", None)
+    ctrl.signal_flow_ctrl._stale_ids.clear()
+    ctrl.signal_flow_ctrl.sync_from_session()
+    assert not ctrl.page.signal_flow_panel.stale_banner.isHidden()
+    assert ctrl.signal_flow_ctrl.is_active_graph_mode_mismatched() is True
+    ctrl.dispose()
+
+
+def test_fetch_always_evicts_audit_cache_and_drops_stale_signal_flow(qapp, tmp_path, monkeypatch):
+    """Explicit Fetch evicts template audit cache, forces ignore_cache=True, and clears old signal_flow."""
+    from sessionpreplib.daw_processors.template_audit_cache import (
+        file_stat_signature,
+        get_cached_template_snapshot,
+        store_cached_template_snapshot,
+    )
+
+    ptxt = tmp_path / "Mix.ptxt"
+    ptxt.write_bytes(_build_nested_folder_ptx(folder_has_input=True))
+    ptx_ref = PtxSession.from_bytes(ptxt.read_bytes())
+    rf_id = ptx_ref.track_by_name("KIK").uuid_braced
+
+    state = WorkspaceState()
+    state.config = build_defaults()
+    pt_cfg = state.config["config_presets"]["Default"]["daw_processors"]["protools"]
+    pt_cfg["protools_enabled"] = True
+    pt_cfg["protools_templates"] = [{"group": "Templates", "name": "Mix", "ptxt_path": str(ptxt)}]
+
+    state.session = SessionContext(
+        tracks=[], output_tracks=[], config={}, project_name="Song", transfer_manifest=[],
+    )
+    ctrl = SessionAssemblyController(
+        state, _make_shell(qapp),
+        on_capture_session_state=lambda: {},
+        on_enqueue_batch_item=lambda _i: True,
+        on_is_prepare_running=lambda: False,
+    )
+    ctrl.configure_daw_processors()
+    ctrl.populate_daw_combo()
+    pt = ctrl.signal_flow_ctrl.active_protools_processor()
+    assert pt is not None
+
+    state.session.daw_state[pt.id] = {
+        "folders": [{"id": rf_id, "name": "KIK", "folder_type": "routing", "parent_id": None, "index": 0}],
+        "assignments": {},
+        "signal_flow": {"nodes": [], "preview_context": {"gain_staging_mode": "unity"}},
+    }
+    sig = file_stat_signature(ptxt)
+    assert sig is not None
+    store_cached_template_snapshot("protools_topology", sig, {"sentinel": True})
+    assert get_cached_template_snapshot("protools_topology", sig) is not None
+
+    observed_ignore_cache: list[bool] = []
+    orig_start_fetch = ctrl._start_fetch
+
+    def _spy_start_fetch(ignore_cache: bool = True) -> None:
+        observed_ignore_cache.append(ignore_cache)
+        orig_start_fetch(ignore_cache=ignore_cache)
+
+    monkeypatch.setattr(ctrl, "_start_fetch", _spy_start_fetch)
+
+    ctrl.fetch(ignore_cache=False)
+    assert observed_ignore_cache == [True]
+    assert get_cached_template_snapshot("protools_topology", sig) is None
+
+    deadline = time.monotonic() + 10.0
+    while ctrl.daw_operation_running() and time.monotonic() < deadline:
+        qapp.processEvents()
+        time.sleep(0.01)
+    qapp.processEvents()
+
+    assert "signal_flow" not in state.session.daw_state[pt.id]
+    ctrl.dispose()
+
+
+def test_signal_flow_mode_mismatch_legacy_summaries_and_leaf_shift_guard():
+    """Legacy shared summaries (blocked/caveat/override/error/unity-off) never false-flag; gain_mode mismatch zeroes leaf shift."""
+    from sessionprepgui.daw.capabilities import signal_flow_mode_mismatch_reason
+    from sessionprepgui.tracks.table_controller import TrackTableController
+
+    # Shared status summaries in legacy .spsession files (without preview_context) must NOT false-flag under unity
+    for summary in (
+        "Slot 1 blocked on MIX 1: unrelated plugin",
+        "Balance shifted by override on KIK",
+        "Main balance verified; pre-fader send(s) shifted on FX",
+        "Non-finite audio quarantined on Kick.wav",
+    ):
+        legacy = {"balance_validation": {"summary": summary}}
+        assert signal_flow_mode_mismatch_reason(legacy, gain_staging_mode="unity") is None
+        assert signal_flow_mode_mismatch_reason(legacy, gain_staging_mode="preserve_mix") is None
+
+    # Unity + stage_bus_faders=False emits "Gain staging off (0 busses staged)" — must NOT false-flag!
+    gs_off_legacy = {"balance_validation": {"summary": "Gain staging off (0 busses staged)"}}
+    assert signal_flow_mode_mismatch_reason(gs_off_legacy, gain_staging_mode="unity", stage_bus_faders=False) is None
+    assert signal_flow_mode_mismatch_reason(gs_off_legacy, gain_staging_mode="off", stage_bus_faders=True) is None
+    assert signal_flow_mode_mismatch_reason(gs_off_legacy, gain_staging_mode="unity", stage_bus_faders=True) == "gain_staging_mode"
+    assert signal_flow_mode_mismatch_reason(gs_off_legacy, gain_staging_mode="preserve_mix", stage_bus_faders=False) == "gain_staging_mode"
+
+    # Unambiguous preserve_mix and unity legacy summaries DO detect cross-mode mismatch
+    assert signal_flow_mode_mismatch_reason(
+        {"balance_validation": {"summary": "Unity-fader staging: 3 staged"}}, gain_staging_mode="preserve_mix",
+    ) == "gain_staging_mode"
+    assert signal_flow_mode_mismatch_reason(
+        {"balance_validation": {"summary": "File-level balance verified (±0.1 dB)"}}, gain_staging_mode="unity",
+    ) == "gain_staging_mode"
+
+    # Track Gain Method (gain_mode) mismatch suppresses stale leaf_fader_shift_db in TrackTableController
+    dp_state = {
+        "signal_flow": {
+            "leaf_fader_shift_db": -4.5,
+            "preview_context": {"gain_staging_mode": "preserve_mix", "gain_mode": "clip_gain_and_fader"},
+        }
+    }
+    assert TrackTableController._read_leaf_shift_db(
+        dp_state, gain_staging_mode="preserve_mix", gain_mode="clip_gain_and_fader", stage_bus_faders=True,
+    ) == -4.5
+    assert TrackTableController._read_leaf_shift_db(
+        dp_state, gain_staging_mode="preserve_mix", gain_mode="trim_and_fader", stage_bus_faders=True,
+    ) == 0.0
+
+
+def test_authoritative_graph_keeps_launch_context_and_null_tpl_path_preserves_other_caches(qapp, tmp_path):
+    """apply_authoritative_graph preserves launch preview_context staleness; null tpl_path does not wipe other DAW caches."""
+    from sessionprepgui.daw.controller import SessionAssemblyController
+    from sessionpreplib.daw_processors.template_audit_cache import (
+        file_stat_signature,
+        get_cached_template_snapshot,
+        store_cached_template_snapshot,
+    )
+    from sessionpreplib.models import GAIN_STAGING_PRESERVE_MIX, GAIN_STAGING_UNITY
+
+    ptxt = tmp_path / "Mix.ptxt"
+    ptxt.write_bytes(_build_nested_folder_ptx(folder_has_input=True))
+    other_tpl = tmp_path / "Other.cpr"
+    other_tpl.write_bytes(b"cubase-stub")
+    other_sig = file_stat_signature(other_tpl)
+    assert other_sig is not None
+    store_cached_template_snapshot("cubase", other_sig, {"sentinel": "cubase"})
+
+    state = WorkspaceState()
+    state.config = build_defaults()
+    pt_cfg = state.config["config_presets"]["Default"]["daw_processors"]["protools"]
+    pt_cfg["protools_enabled"] = True
+    pt_cfg["protools_templates"] = [{"group": "Templates", "name": "Mix", "ptxt_path": str(ptxt)}]
+    state.gain_staging_mode = GAIN_STAGING_PRESERVE_MIX
+    state.session = SessionContext(
+        tracks=[], output_tracks=[], config={}, project_name="Song",
+        transfer_manifest=[], gain_staging_mode=GAIN_STAGING_PRESERVE_MIX,
+    )
+    ctrl = SessionAssemblyController(
+        state, _make_shell(qapp),
+        on_capture_session_state=lambda: {},
+        on_enqueue_batch_item=lambda _i: True,
+        on_is_prepare_running=lambda: False,
+    )
+    ctrl.configure_daw_processors()
+    ctrl.populate_daw_combo()
+    pt = ctrl.signal_flow_ctrl.active_protools_processor()
+    assert pt is not None
+
+    # Applying an authoritative graph whose launch context was Unity while UI switched to Preserve Mix flags stale
+    launch_ctx = {**ctrl.signal_flow_ctrl.current_preview_context(), "gain_staging_mode": GAIN_STAGING_UNITY}
+    sf = {"nodes": {}, "leaf_fader_shift_db": -3.0, "balance_validation": {"status": "verified", "summary": "ok"}}
+    state.session.daw_state[pt.id] = {"folders": [], "assignments": {}, "signal_flow": sf}
+    ctrl.signal_flow_ctrl.apply_authoritative_graph(sf, preview_context=launch_ctx)
+    assert sf["preview_context"]["gain_staging_mode"] == GAIN_STAGING_UNITY
+    assert not ctrl.page.signal_flow_panel.stale_banner.isHidden()
+    assert ctrl._last_leaf_shift_db == 0.0
+    assert "gain staging mode changed" in ctrl.page.setup_footer_label.text().lower()
+
+    # Switching Track Gain Method mismatch copy
+    method_ctx = {**ctrl.signal_flow_ctrl.current_preview_context(), "gain_mode": "trim_and_fader"}
+    ctrl.signal_flow_ctrl.apply_authoritative_graph(sf, preview_context=method_ctx)
+    assert "track gain method changed" in ctrl.page.setup_footer_label.text().lower()
+
+    # Invalidation when active processor resolves no local template path must NOT evict unrelated DAW caches
+    pt._is_blank_project = True
+    ctrl._invalidate_active_template_cache()
+    assert get_cached_template_snapshot("cubase", other_sig) == {"sentinel": "cubase"}
+    ctrl.dispose()
+
+
+def test_plain_fetch_qaction_and_six_daw_blank_project_disabled_parity(qapp, tmp_path):
+    """Phase 3 Fetch is a plain QAction (no split menu) and disables uniformly across all 6 Blank Project targets."""
+    from PySide6.QtGui import QAction
+    from sessionprepgui.daw.page import FETCH_ACTION_TOOLTIP, FETCH_BLANK_MODE_TOOLTIP
+
+    ptxt = tmp_path / "Mix.ptxt"
+    ptxt.write_bytes(_build_nested_folder_ptx(folder_has_input=True))
+    state = WorkspaceState()
+    state.config = build_defaults()
+    daws_cfg = state.config["config_presets"]["Default"]["daw_processors"]
+    daws_cfg["protools"]["protools_enabled"] = True
+    daws_cfg["protools"]["protools_templates"] = [{"group": "Templates", "name": "Mix", "ptxt_path": str(ptxt)}]
+    for key, blank_flag in (
+        ("protools", "protools_enable_blank_project"),
+        ("dawproject", "dawproject_enable_blank_project"),
+        ("reaper", "reaper_enable_blank_project"),
+        ("logic", "logic_enable_blank_project"),
+        ("studiopro", "studiopro_enable_blank_project"),
+        ("cubase", "cubase_enable_blank_project"),
+    ):
+        daws_cfg[key][f"{key}_enabled"] = True
+        daws_cfg[key][blank_flag] = True
+
+    state.session = SessionContext(
+        tracks=[], output_tracks=[], config={}, project_name="Song", transfer_manifest=[],
+    )
+    ctrl = SessionAssemblyController(
+        state, _make_shell(qapp),
+        on_capture_session_state=lambda: {},
+        on_enqueue_batch_item=lambda _i: True,
+        on_is_prepare_running=lambda: False,
+    )
+    ctrl.configure_daw_processors()
+    ctrl.populate_daw_combo()
+
+    page = ctrl.page
+    assert isinstance(page.fetch_action, QAction)
+    assert page.fetch_action.text() == "Fetch"
+    assert not hasattr(page, "fetch_menu_button")
+    assert not hasattr(page, "fetch_cached_action")
+    assert not hasattr(page, "fetch_ignore_cache_action")
+
+    # Template target: plain Fetch enabled with template reload tooltip
+    assert page.fetch_action.isEnabled() is True
+    assert page.fetch_action.toolTip() == FETCH_ACTION_TOOLTIP
+
+    # Every one of the 6 Blank Project targets (including REAPER) disables Fetch with Blank tooltip
+    blank_seen: set[str] = set()
+    for idx in range(page.daw_combo.count()):
+        page.daw_combo.setCurrentIndex(idx)
+        dp = state.active_daw_processor
+        if dp is not None and getattr(dp, "is_blank_project", False):
+            blank_seen.add(dp.id)
+            assert page.fetch_action.isEnabled() is False, f"{dp.id} should disable Fetch"
+            assert page.fetch_action.toolTip() == FETCH_BLANK_MODE_TOOLTIP
+    assert blank_seen == {
+        "protools_blank", "dawproject_blank", "reaper_blank",
+        "logic_blank", "studiopro_blank", "cubase_blank",
+    }
+    ctrl.dispose()
+
+
+def test_reaper_blank_auto_folders_preserve_signal_flow_and_missing_template_keeps_fetch_enabled(qapp, tmp_path):
+    """REAPER Blank auto-folders preserve assignments/order/signal_flow across tab entry; missing template keeps Fetch enabled."""
+    from sessionprepgui.daw.page import FETCH_ACTION_TOOLTIP
+
+    missing_ptxt = tmp_path / "Missing.ptxt"
+    wav = tmp_path / "Kick.wav"
+    sf.write(wav, _sustained_tone(48000, 0.1, 0.25), 48000, subtype="PCM_24")
+    tc = TrackContext("Kick.wav", str(wav), None, 48000, 1, 4800, "24", "PCM_24", 0.1, group="Kick")
+
+    state = WorkspaceState()
+    state.config = build_defaults()
+    daws_cfg = state.config["config_presets"]["Default"]["daw_processors"]
+    daws_cfg["protools"]["protools_enabled"] = True
+    daws_cfg["protools"]["protools_templates"] = [{"group": "Templates", "name": "Missing", "ptxt_path": str(missing_ptxt)}]
+    daws_cfg["reaper"]["reaper_enabled"] = True
+    daws_cfg["reaper"]["reaper_enable_blank_project"] = True
+
+    state.session = SessionContext(
+        tracks=[tc], output_tracks=[tc], config={}, project_name="Song",
+        transfer_manifest=[TransferEntry("e_kick", "Kick.wav", "Kick", group="Kick")],
+    )
+    ctrl = SessionAssemblyController(
+        state, _make_shell(qapp),
+        on_capture_session_state=lambda: {},
+        on_enqueue_batch_item=lambda _i: True,
+        on_is_prepare_running=lambda: False,
+    )
+    ctrl.configure_daw_processors()
+    ctrl.populate_daw_combo()
+
+    # Missing template target disables Create but keeps Fetch enabled for disk retry
+    pt_idx = next(
+        i for i in range(ctrl.page.daw_combo.count())
+        if state.daw_processors[ctrl.page.daw_combo.itemData(i)].id == "protools_0"
+    )
+    ctrl.page.daw_combo.setCurrentIndex(pt_idx)
+    state.session.daw_state["protools_0"] = {"folders": [{"id": "f1", "name": "KIK"}], "assignments": {"e_kick": "f1"}}
+    ctrl.update_lifecycle_buttons()
+    assert ctrl.page.fetch_action.isEnabled() is True
+    assert ctrl.page.fetch_action.toolTip() == FETCH_ACTION_TOOLTIP
+    assert ctrl.page.transfer_action.isEnabled() is False
+
+    # REAPER Blank Project auto-populates folders on selection/on_phase_entered and preserves assignments, order & signal_flow
+    rp_idx = next(
+        i for i in range(ctrl.page.daw_combo.count())
+        if state.daw_processors[ctrl.page.daw_combo.itemData(i)].id == "reaper_blank"
+    )
+    ctrl.page.daw_combo.setCurrentIndex(rp_idx)
+    rp_state = state.session.daw_state["reaper_blank"]
+    assert any(f["name"] == "Kick" for f in rp_state["folders"])
+    kick_fid = next(f["id"] for f in rp_state["folders"] if f["name"] == "Kick")
+    rp_state["assignments"] = {"e_kick": kick_fid}
+    rp_state["track_order"] = {kick_fid: ["e_kick"]}
+    sentinel_sf = {"nodes": {}, "preview_context": ctrl.signal_flow_ctrl.current_preview_context()}
+    rp_state["signal_flow"] = sentinel_sf
+
+    ctrl.on_phase_entered()
+    after = state.session.daw_state["reaper_blank"]
+    assert after["assignments"] == {"e_kick": kick_fid}
+    assert after["track_order"] == {kick_fid: ["e_kick"]}
+    assert after.get("signal_flow") is sentinel_sf
+    ctrl.dispose()

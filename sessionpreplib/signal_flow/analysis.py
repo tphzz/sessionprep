@@ -209,6 +209,14 @@ def _leaf_total_delta(node: Any) -> float:
     )
 
 
+def _has_disconnected_output(node: Any) -> bool:
+    if _get(node, "track_type") == "Master":
+        return False
+    if isinstance(node, Mapping):
+        return "output_bus" in node and not node.get("output_bus")
+    return not _get(node, "output_bus")
+
+
 def _trace_leaf_path_delta(
     leaf_name: str,
     nodes: Mapping[str, Any],
@@ -217,12 +225,16 @@ def _trace_leaf_path_delta(
     leaf = nodes[leaf_name]
     if not _is_active_node(leaf) or _get(leaf, "post_fader_peak_db") is None:
         return None
+    if _has_disconnected_output(leaf):
+        return None
     total = _leaf_total_delta(leaf)
     visited: set[str] = {leaf_name}
     cur = leaf_name
     while True:
         raw_nxts = [n for n in main_out.get(cur, ()) if n in nodes and n not in visited]
         if not raw_nxts:
+            if cur != leaf_name and _has_disconnected_output(nodes[cur]):
+                return None
             break
         active_nxts = [n for n in raw_nxts if _is_active_node(nodes[n])]
         if not active_nxts:

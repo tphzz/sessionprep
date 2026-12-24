@@ -76,6 +76,7 @@ from sessionpreplib.signal_flow import (
     evaluate_bus_slot1_trim,
     format_blocked_buses_error,
     has_active_non_trim_inserts,
+    has_non_trim_inserts,
     validate_signal_flow_balance,
 )
 
@@ -185,14 +186,18 @@ def test_trim_policy_decision_matrix_empty_active_offline_bypassed_dirty_and_rep
     )
     assert d_unp_noreq.action == "skip"
 
-    # Native pre_slot_a never blocks even when Slot 1 holds SSLComp
+    # Native pre_slot_a always uses built-in pre-gain (even on non-terminal or zero-insert buses) and never blocks Slot 1
     pre_trim = _make_trim("cubase:pre_gain", "Channel Pre-Gain", pre=True)
     pol_pre = TrimPolicyConfig(
         preferred_plugin_id="cubase:pre_gain", preferred_plugin_label="Channel Pre-Gain",
         slot_label="Pre-Gain", pre_slot_a=True, donor_by_format={"Stereo": pre_trim},
     )
     d_pre = evaluate_bus_slot1_trim(comp_bus, pol_pre, is_terminal=True, is_post_terminal=False, needed_trim_db=-5.0)
-    assert d_pre.action == "auto_insert" and d_pre.trim_info == pre_trim
+    assert d_pre.action == "use_existing" and d_pre.trim_info == pre_trim
+    d_pre_folder = evaluate_bus_slot1_trim(empty_bus, pol_pre, is_terminal=False, is_post_terminal=False, needed_trim_db=0.0)
+    assert d_pre_folder.action == "use_existing" and d_pre_folder.trim_info == pre_trim
+    d_pre_post = evaluate_bus_slot1_trim(empty_bus, pol_pre, is_terminal=False, is_post_terminal=True, needed_trim_db=-4.0)
+    assert d_pre_post.action == "skip"
 
 
 def test_solver_intermediate_routing_folder_with_active_inserts_vs_zero_insert_folder_and_strict_multi_bus_error() -> None:
@@ -465,15 +470,18 @@ def test_studiopro_disabled_insert_mapping_gain_only_mixtool_patch_unbypass_and_
     tpl_path = tmp_path / "DirtyMixtool.song"
     b = songlib.SongSessionBuilder(title="DirtyMixtool")
     b.add_bus("MixBus", kind="AudioGroupChannel", output_name="Main", inserts=(dirty_spec,))
-    b.add_bus_folder("Drums", output_name="MixBus", inserts=(disabled_comp,))
+    b.add_bus_folder("Drums", output_name="MixBus")
     b.add_bus_folder("Bass", output_name="MixBus")
+    b.add_bus_folder("DisabledSlot1Bus", output_name="MixBus", inserts=(disabled_comp,))
     b.save(tpl_path)
 
-    # 1. Disabled insert maps to is_active=False; dirty/bypassed/disabled Mixtool is recognized as supported_trim
+    # 1. Disabled insert maps to is_active=False (yet still counts as a template insert requiring Slot 1 staging!);
+    # dirty/bypassed/disabled Mixtool is recognized as supported_trim.
     mmap = studiopro_to_mixer_session(songlib.SongSession.open(tpl_path), trim_plugin=TRIM_PLUGIN_MIXTOOL)
     by_name = {t.name: t for t in mmap.mixer.tracks}
-    assert by_name["Drums"].inserts[0].is_active is False
-    assert not has_active_non_trim_inserts(by_name["Drums"], mmap.mixer.trim_policy)  # type: ignore[arg-type]
+    assert by_name["DisabledSlot1Bus"].inserts[0].is_active is False
+    assert not has_active_non_trim_inserts(by_name["DisabledSlot1Bus"], mmap.mixer.trim_policy)  # type: ignore[arg-type]
+    assert has_non_trim_inserts(by_name["DisabledSlot1Bus"], mmap.mixer.trim_policy)  # type: ignore[arg-type]
     assert by_name["MixBus"].slot_a_inspection is not None and by_name["MixBus"].slot_a_inspection.status == "supported_trim"
     assert by_name["MixBus"].slot_a_trim is not None and by_name["MixBus"].slot_a_trim.is_bypassed is True
 
@@ -840,3 +848,91 @@ def test_reaper_v7_golden_framing_and_post_prune_auto_donor_consistency(tmp_path
     sf_node = sess.daw_state[proc.id]["signal_flow"]["nodes"]["USED"]
     assert written_trim is not None and written_trim.plugin_id == sf_node["slot_a_trim_id"] == "jsfx_volume"
 
+
+def test_cubase_native_pre_gain_stages_all_active_folders_and_powered_off_submix_chains(tmp_path: Path) -> None:
+    """Cubase native Pre-Gain stages insertless Folders and powered-off submix buses while exempting post-terminal."""
+    off_eq = OfflineInsertSpec("Pro-Q 4", "56535446513400000000000000000001", slot_index=1, active=False)
+    cpr_bytes, _ = build_offline_cpr_bytes(
+        cprlib.OfflineCprWriteRequest(
+            folders=(OfflineFolderRequest("KIK"), OfflineFolderRequest("BAS")),
+            group_channels=(
+                OfflineGroupChannelRequest("KIK", folder="KIK", link_to_folder=True, output_bus="cKIK"),
+                OfflineGroupChannelRequest("BAS", folder="BAS", link_to_folder=True, output_bus="cBAS"),
+                OfflineGroupChannelRequest("cKIK", output_bus="MIX 1", inserts=(off_eq,)),
+                OfflineGroupChannelRequest("cBAS", output_bus="MIX 1", inserts=(off_eq,)),
+                OfflineGroupChannelRequest("MIX 1", output_bus="MIX 2"),
+                OfflineGroupChannelRequest("MIX 2", output_bus="Stereo Out"),
+            ),
+        )
+    )
+    tpl = tmp_path / "PoweredOffMixTemplate.cpr"
+    tpl.write_bytes(cpr_bytes)
+    t1 = _tone_wav(tmp_path / "kick.wav", peak_lin=0.25, freq=110.0)
+    t2 = _tone_wav(tmp_path / "bass.wav", peak_lin=0.25, freq=165.0)
+    for tc in (t1, t2):
+        tc.processor_results["bimodal_normalize"] = ProcessorResult(
+            processor_id="bimodal_normalize", classification="RMS", method="RMS",
+            gain_db=-2.0, data={"gain_db": -2.0, "fader_offset": -4.0},
+        )
+    cfg = {**default_config(), "cubase_stage_bus_faders": True, "cubase_apply_trim_gain": True}
+    sess = SessionContext(
+        tracks=[t1, t2], output_tracks=[t1, t2], config=cfg,
+        transfer_manifest=[TransferEntry("e1", "kick.wav", "Kick"), TransferEntry("e2", "bass.wav", "Bass")],
+    )
+    proc = CubaseDawProcessor(instance_id="cubase_0", template_name="CB", template_path=str(tpl), fader_ceiling_db=6.0)
+    proc.configure(cfg)
+    proc.fetch(sess)
+    fmap = {f["name"]: f["id"] for f in sess.daw_state[proc.id]["folders"]}
+    sess.daw_state[proc.id]["assignments"] = {"e1": fmap["KIK"], "e2": fmap["BAS"]}
+
+    g = proc.preview_signal_flow(sess)
+    assert g is not None and not g.blocked_nodes
+    assert g.balance_validation["status"] == "verified"
+    for bname in ("KIK", "BAS", "cKIK", "cBAS", "MIX 1"):
+        nd = g.nodes[bname]
+        assert nd.staged is True and nd.governing in ("Peak", "RMS"), f"{bname} must be staged"
+        assert nd.slot_a_trim_plugin == "Channel Pre-Gain" and not nd.slot_a_trim_auto_insert
+    assert g.nodes["KIK"].recommended_trim_db > 0.0 and g.nodes["KIK"].recommended_fader_db < 0.0
+    assert g.nodes["cKIK"].recommended_trim_db > 0.0 and g.nodes["cKIK"].recommended_fader_db < 0.0
+    assert g.nodes["MIX 2"].is_post_terminal is True and g.nodes["MIX 2"].staged is False
+
+    out_cpr = tmp_path / "out_cb" / "Staged.cpr"
+    res = proc.transfer(sess, str(out_cpr))
+    assert res and all(r.success for r in res), [r.error for r in res if not r.success]
+    written = cprlib.CprSession.from_file(out_cpr)
+    ch_by_name = {c.name: c for c in written.channels}
+    assert (ch_by_name["KIK"].pre_gain_db or 0.0) > 1.0
+    assert (ch_by_name["cKIK"].pre_gain_db or 0.0) > 1.0
+    assert abs(ch_by_name["MIX 2"].pre_gain_db or 0.0) < 0.05
+
+
+def test_slot1_plugin_buses_stage_powered_off_slot2_inserts_and_block_powered_off_slot1_conflicts() -> None:
+    """Powered-off/bypassed Slot 2 template inserts trigger Slot 1 auto-insert; powered-off Slot 1 unrelated plugin blocks."""
+    sr = 48000
+    t = np.arange(sr // 4, dtype=np.float64) / sr
+    hot = np.column_stack([0.8 * np.sin(2.0 * np.pi * 220.0 * t), 0.8 * np.sin(2.0 * np.pi * 220.0 * t)])
+    tc_donor = _make_trim("trackcontrol", "TrackControl")
+    policy = TrimPolicyConfig(
+        preferred_plugin_id="auto", preferred_plugin_label="Auto", slot_label="Slot 1", next_slot_label="Slot 2",
+        donor_by_format={"Stereo": tc_donor},
+    )
+    tracks = (
+        MixerTrack("K1", "Audio", "Stereo", 0, None, False, "OFF_S2", "OFF_S2", 0.0, None, None, False, False),
+        MixerTrack("B1", "Audio", "Stereo", 1, None, False, "OFF_S1", "OFF_S1", 0.0, None, None, False, False),
+        MixerTrack(
+            "OFF_S2", "Aux", "Stereo", 2, "OFF_S2", True, "MIX", "", 0.0, None, None, False, False,
+            inserts=(MixerInsert(1, "SSL 4K E", is_active=False, is_bypassed=False),),
+        ),
+        MixerTrack(
+            "OFF_S1", "Aux", "Stereo", 3, "OFF_S1", True, "MIX", "", 0.0, None, None, False, False,
+            inserts=(MixerInsert(0, "PSP Metra", is_active=True, is_bypassed=True),),
+        ),
+        MixerTrack("MIX", "Aux", "Stereo", 4, "MIX", True, "Out 1-2", "", 0.0, None, None, False, False),
+    )
+    assert has_non_trim_inserts(tracks[2], policy) is True
+    assert has_non_trim_inserts(tracks[3], policy) is True
+    mixer = MixerSession(sr, tracks, donor_trim_by_format={"Stereo": tc_donor}, trim_policy=policy)
+    leaves = {"K1": LeafAudioInput(hot, sr, 0.0, 0.0), "B1": LeafAudioInput(hot, sr, 0.0, 0.0)}
+    g = build_signal_flow(mixer, leaves, stage_bus_faders=True, attenuate_only=True, strict_slot_a=False)
+    assert g.nodes["OFF_S2"].staged is True and g.nodes["OFF_S2"].slot_a_trim_auto_insert is True
+    assert "OFF_S1" in g.blocked_nodes and "PSP Metra" in g.blocked_nodes["OFF_S1"]

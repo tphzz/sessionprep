@@ -66,6 +66,7 @@ from .trim_policy import (
     format_blocked_buses_error,
     format_slot1_blocked_message,
     has_active_non_trim_inserts,
+    has_non_trim_inserts,
     inspect_track_slot1,
     matches_preferred_trim,
 )
@@ -157,6 +158,7 @@ __all__ = [
     "format_blocked_buses_error",
     "format_slot1_blocked_message",
     "has_active_non_trim_inserts",
+    "has_non_trim_inserts",
     "inspect_track_slot1",
     "matches_preferred_trim",
     "norm_zero",

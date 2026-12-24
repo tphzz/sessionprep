@@ -654,17 +654,16 @@ def _cubase_channel_to_mixer_track(
         for ins in ch.inserts
         if not ins.post_fader
     )
-    # Only expose Pre-Gain as a stageable Slot A trim when apply_trim_gain is enabled
-    # so the shared solver does not stage/overwrite bus Pre-Gain when the user opted out.
+    # Always expose built-in Channel Strip Pre-Gain on stageable buses when apply_trim_gain is enabled
+    # so every active Folder Group and Submix/Stem bus is consistently calibrated (even at 0.0 dB default).
     pre_trim: TrimPluginInfo | None = None
-    if (
-        ctx.apply_trim_gain
-        and ttype in ("RoutingFolder", "Aux")
-        and ch.pre_gain_db is not None
-        and math.isfinite(ch.pre_gain_db)
-        and abs(ch.pre_gain_db) >= 0.05
-    ):
-        pre_trim = cubase_pre_gain_trim_info(ch.pre_gain_db)
+    if ctx.apply_trim_gain and ttype in ("RoutingFolder", "Aux"):
+        raw_pre = (
+            float(ch.pre_gain_db)
+            if (ch.pre_gain_db is not None and math.isfinite(ch.pre_gain_db))
+            else 0.0
+        )
+        pre_trim = cubase_pre_gain_trim_info(raw_pre)
     trk = MixerTrack(
         name=mname,
         track_type=ttype,

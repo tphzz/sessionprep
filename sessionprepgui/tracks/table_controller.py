@@ -25,7 +25,7 @@ from sessionpreplib.processors.peak_capped_rms import update_post_gain_metrics
 from sessionpreplib.utils import protools_sort_key
 
 from ..change_marker import change_marker_icon
-from ..daw.capabilities import coerce_gui_daw_config
+from ..daw.capabilities import coerce_gui_daw_config, signal_flow_mode_mismatch_reason
 from ..detail.repair_options import REPAIR_NAMES, REPAIR_SHORT_LABELS, track_repair_options
 from ..helpers import track_analysis_label, track_analysis_tooltip
 from ..shell import MainWindowShell
@@ -396,7 +396,13 @@ class TrackTableController(QObject):
             mode == "clip_gain_and_fader"
             or (bool(flat.get(f"{prefix}_apply_trim_gain", True)) and mode == "trim_and_fader")
         )
-        return mode, (self._read_leaf_shift_db(dp_state) if can_shift else 0.0), ceiling
+        shift = (
+            self._read_leaf_shift_db(
+                dp_state, gain_staging_mode=gs_mode, gain_mode=mode, stage_bus_faders=stage_buses,
+            )
+            if can_shift else 0.0
+        )
+        return mode, shift, ceiling
 
     def _resolve_setup_staging_context(
         self, dp_state: dict[str, Any],
@@ -430,12 +436,15 @@ class TrackTableController(QObject):
         flat = coerce_gui_daw_config(self._state.flat_config())
         if isinstance(active_dp, ProToolsDawProcessor):
             mode = resolve_effective_gain_mode(TRACK_GAIN_METHOD_CLIP, gain_staging_mode=gs_mode)
-            can_shift = (
-                gs_mode != GAIN_STAGING_OFF
-                and mode == "clip_gain_and_fader"
-                and bool(flat.get("protools_stage_bus_faders", True))
+            stage_buses = gs_mode != GAIN_STAGING_OFF and bool(flat.get("protools_stage_bus_faders", True))
+            can_shift = stage_buses and mode == "clip_gain_and_fader"
+            shift = (
+                self._read_leaf_shift_db(
+                    dp_state, gain_staging_mode=gs_mode, gain_mode=mode, stage_bus_faders=stage_buses,
+                )
+                if can_shift else 0.0
             )
-            return mode, (self._read_leaf_shift_db(dp_state) if can_shift else 0.0), float(active_dp.fader_ceiling_db)
+            return mode, shift, float(active_dp.fader_ceiling_db)
         for cls, prefix in (
             (LogicDawProcessor, "logic"),
             (ReaperDawProcessor, "reaper"),
@@ -463,7 +472,13 @@ class TrackTableController(QObject):
             mode == "clip_gain_and_fader"
             or (bool(flat.get("dawproject_apply_trim_gain", True)) and has_cal and mode == "trim_and_fader")
         )
-        return mode, (self._read_leaf_shift_db(dp_state) if can_shift else 0.0), ceiling
+        shift = (
+            self._read_leaf_shift_db(
+                dp_state, gain_staging_mode=gs_mode, gain_mode=mode, stage_bus_faders=stage_buses,
+            )
+            if can_shift else 0.0
+        )
+        return mode, shift, ceiling
 
     @Slot()
     def populate_setup_table(self) -> None:
@@ -523,9 +538,22 @@ class TrackTableController(QObject):
         self.setup_splitter_fit_requested.emit()
 
     @staticmethod
-    def _read_leaf_shift_db(dp_state: dict[str, Any]) -> float:
+    def _read_leaf_shift_db(
+        dp_state: dict[str, Any],
+        *,
+        gain_staging_mode: str = "",
+        gain_mode: str = "",
+        stage_bus_faders: bool = True,
+    ) -> float:
         sf = dp_state.get("signal_flow")
         if not isinstance(sf, dict):
+            return 0.0
+        if gain_staging_mode and signal_flow_mode_mismatch_reason(
+            sf,
+            gain_staging_mode=gain_staging_mode,
+            gain_mode=gain_mode,
+            stage_bus_faders=stage_bus_faders,
+        ) is not None:
             return 0.0
         raw_sh = sf.get("leaf_fader_shift_db", 0.0)
         try:

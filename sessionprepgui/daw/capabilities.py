@@ -235,3 +235,46 @@ def coerce_gui_daw_config(flat: dict[str, Any]) -> dict[str, Any]:
         if key in flat and flat.get(key) != default_db:
             updates[key] = default_db
     return {**flat, **updates} if updates else flat
+
+
+_PRESERVE_MIX_SUMMARY_PREFIXES: tuple[str, ...] = (
+    "File-level balance verified",
+    "Balance converged via",
+    "Could not converge",
+    "Balance spread",
+)
+
+
+def signal_flow_mode_mismatch_reason(
+    graph_dict: dict[str, Any] | None,
+    *,
+    gain_staging_mode: str,
+    gain_mode: str = "",
+    stage_bus_faders: bool = True,
+) -> str | None:
+    """Return ``'gain_staging_mode'``, ``'gain_mode'``, or ``None`` for a cached Signal Flow graph.
+
+    Uses the stamped ``preview_context`` when available, falling back to unambiguous
+    mode-specific ``balance_validation.summary`` prefixes for legacy ``.spsession`` files
+    (never falsely flagging shared status summaries such as ``blocked`` or ``caveat``).
+    """
+    if not isinstance(graph_dict, dict):
+        return None
+    saved_ctx = graph_dict.get("preview_context")
+    if isinstance(saved_ctx, dict):
+        if saved_ctx.get("gain_staging_mode") != gain_staging_mode:
+            return "gain_staging_mode"
+        if gain_mode and saved_ctx.get("gain_mode") != gain_mode:
+            return "gain_mode"
+        return None
+    val = graph_dict.get("balance_validation") or {}
+    summary = str(val.get("summary") or "")
+    if summary.startswith("Unity-fader staging"):
+        return "gain_staging_mode" if gain_staging_mode != "unity" else None
+    if summary.startswith("Gain staging off"):
+        if gain_staging_mode == "preserve_mix" or (gain_staging_mode == "unity" and stage_bus_faders):
+            return "gain_staging_mode"
+        return None
+    if summary.startswith(_PRESERVE_MIX_SUMMARY_PREFIXES):
+        return "gain_staging_mode" if gain_staging_mode != "preserve_mix" else None
+    return None

@@ -52,7 +52,7 @@ from .trim_policy import (
     default_trim_policy_for_session,
     evaluate_bus_slot1_trim,
     format_blocked_buses_error,
-    has_active_non_trim_inserts,
+    has_non_trim_inserts,
     inspect_track_slot1,
 )
 
@@ -174,7 +174,7 @@ def _has_usable_slot_a_trim(
         return False
     insp = inspect_track_slot1(trk, policy)
     if insp.status == "native_pre_slot_a":
-        return trk.slot_a_trim is not None and trk.slot_a_trim.pre_slot_a
+        return insp.trim_info is not None
     return insp.status == "supported_trim" and insp.trim_info is not None
 
 
@@ -205,48 +205,155 @@ def _bfs_active_nodes(
     return hits
 
 
+def _effective_leaf_fader_db(
+    name: str,
+    trk: MixerTrack,
+    leaf_map: Mapping[str, LeafAudioInput],
+    gains_map: Mapping[str, tuple[float, ...]],
+) -> float:
+    lk = name.lower()
+    if lk in leaf_map:
+        return _safe_finite_db(leaf_map[lk].fader_db, 0.0)
+    meta = gains_map.get(lk)
+    if meta is not None and len(meta) >= 2:
+        return _safe_finite_db(meta[1], 0.0)
+    return _safe_finite_db(trk.volume_db, 0.0)
+
+
+def _leaf_reaches_live_output(
+    leaf: str,
+    raw_main_adj: Mapping[str, list[str]],
+    audio_tracks: Mapping[str, MixerTrack],
+    limits: HostGainLimits,
+) -> bool:
+    """Return True when *leaf* has an active main-routing path to Master or an external output."""
+    if not audio_tracks[leaf].output_bus:
+        return False
+    if not raw_main_adj[leaf]:
+        return True
+    visited: set[str] = {leaf}
+    queue: deque[str] = deque(raw_main_adj[leaf])
+    while queue:
+        nxt = queue.popleft()
+        if nxt in visited:
+            continue
+        visited.add(nxt)
+        trk = audio_tracks[nxt]
+        if trk.is_inactive or trk.is_muted:
+            continue
+        if trk.track_type == "Master":
+            return True
+        if trk.track_type in ("RoutingFolder", "Aux") and not _is_active_stageable_bus(trk, limits):
+            continue
+        if not raw_main_adj[nxt]:
+            if trk.output_bus:
+                return True
+            continue
+        queue.extend(raw_main_adj[nxt])
+    return False
+
+
+def _active_main_leaf_names(
+    audio_tracks: Mapping[str, MixerTrack],
+    edges: list[SignalFlowEdge],
+    leaf_map: Mapping[str, LeafAudioInput],
+    gains_map: Mapping[str, tuple[float, ...]],
+    limits: HostGainLimits,
+) -> set[str]:
+    """Return active, unmuted, non-parked main-routed leaf names reaching a live mixer output."""
+    raw_main_adj: dict[str, list[str]] = {name: [] for name in audio_tracks}
+    for edge in edges:
+        if edge.kind == "main" and edge.source in raw_main_adj and edge.target in audio_tracks:
+            raw_main_adj[edge.source].append(edge.target)
+    has_explicit_leaves = bool(leaf_map or gains_map)
+    return {
+        name for name, trk in audio_tracks.items()
+        if trk.track_type in ("Audio", "Instrument")
+        and not trk.is_inactive
+        and not trk.is_muted
+        and bool(trk.output_bus)
+        and _effective_leaf_fader_db(name, trk, leaf_map, gains_map) > limits.parallel_inf_db
+        and (not has_explicit_leaves or name.lower() in leaf_map or name.lower() in gains_map)
+        and _leaf_reaches_live_output(name, raw_main_adj, audio_tracks, limits)
+    }
+
+
+def _dominates_active_leaves(
+    candidate: str,
+    active_leaves: set[str],
+    main_adj: Mapping[str, list[str]],
+    audio_tracks: Mapping[str, MixerTrack],
+    limits: HostGainLimits,
+) -> bool:
+    """Return True when *candidate* sits downstream of every active main-routed leaf."""
+    if not active_leaves:
+        return True
+    return all(
+        candidate in _bfs_active_nodes(leaf, main_adj, audio_tracks, limits=limits)
+        for leaf in active_leaves
+    )
+
+
 def _elect_terminal_nodes(
     audio_tracks: Mapping[str, MixerTrack],
     main_adj: Mapping[str, list[str]],
     main_in_deg: Mapping[str, int],
     trim_nodes: set[str],
-    raw_downstream_trim: set[str],
     policy: TrimPolicyConfig,
     limits: HostGainLimits = PROTOOLS_GAIN_LIMITS,
     *,
     has_trim_capability: bool = False,
+    active_leaves: set[str] | None = None,
 ) -> set[str]:
+    raw_downstream_trim = {
+        name for name in audio_tracks
+        if bool(_bfs_active_nodes(name, main_adj, audio_tracks, limits=limits) & (trim_nodes - {name}))
+    }
+    leaf_reachable: set[str] | None = None
+    if active_leaves:
+        leaf_reachable = set()
+        for leaf in active_leaves:
+            leaf_reachable.update(_bfs_active_nodes(leaf, main_adj, audio_tracks, limits=limits))
     conv_nodes = {
         name for name, trk in audio_tracks.items()
-        if _is_active_stageable_bus(trk, limits) and main_in_deg[name] >= 2
+        if _is_active_stageable_bus(trk, limits)
+        and main_in_deg[name] >= 2
+        and (leaf_reachable is None or name in leaf_reachable)
     }
-    terminal: set[str] = set()
+    candidates: set[str] = set()
     for name in conv_nodes:
         if _bfs_active_nodes(name, main_adj, audio_tracks, limits=limits) & (conv_nodes - {name}):
             continue
         if name in trim_nodes or name not in raw_downstream_trim:
-            terminal.add(name)
+            candidates.add(name)
         else:
-            terminal.update(_bfs_active_nodes(name, main_adj, audio_tracks, trim_nodes, limits=limits) & trim_nodes)
-    if terminal or not (trim_nodes or has_trim_capability):
-        return terminal
-    stageable = {
-        name for name, trk in audio_tracks.items()
-        if _is_active_stageable_bus(trk, limits) and main_in_deg[name] >= 1
-    }
-    eligible = {
-        name for name in stageable
-        if name in trim_nodes
-        or inspect_track_slot1(audio_tracks[name], policy).status in ("native_pre_slot_a", "empty")
-    } or stageable
-    sinks = {
-        name for name in eligible
-        if not any(nxt in eligible for nxt in main_adj[name])
-    }
-    return {
-        name for name in sinks
-        if not any(name in _bfs_active_nodes(other, main_adj, audio_tracks, limits=limits) for other in sinks - {name})
-    }
+            candidates.update(_bfs_active_nodes(name, main_adj, audio_tracks, trim_nodes, limits=limits) & trim_nodes)
+    if not candidates and (trim_nodes or has_trim_capability):
+        stageable = {
+            name for name, trk in audio_tracks.items()
+            if _is_active_stageable_bus(trk, limits)
+            and main_in_deg[name] >= 1
+            and (leaf_reachable is None or name in leaf_reachable)
+        }
+        eligible = {
+            name for name in stageable
+            if name in trim_nodes
+            or inspect_track_slot1(audio_tracks[name], policy).status in ("native_pre_slot_a", "empty")
+        } or stageable
+        sinks = {
+            name for name in eligible
+            if not any(nxt in eligible for nxt in main_adj[name])
+        }
+        candidates = {
+            name for name in sinks
+            if not any(name in _bfs_active_nodes(other, main_adj, audio_tracks, limits=limits) for other in sinks - {name})
+        }
+    if active_leaves:
+        candidates = {
+            cand for cand in candidates
+            if _dominates_active_leaves(cand, active_leaves, main_adj, audio_tracks, limits)
+        }
+    return candidates if len(candidates) == 1 else set()
 
 
 def _analyze_trim_topology(
@@ -254,6 +361,8 @@ def _analyze_trim_topology(
     edges: list[SignalFlowEdge],
     policy: TrimPolicyConfig,
     limits: HostGainLimits = PROTOOLS_GAIN_LIMITS,
+    *,
+    active_leaves: set[str] | None = None,
 ) -> tuple[set[str], set[str], set[str], bool]:
     """Return ``(has_downstream_trim, terminal_nodes, post_terminal_nodes, has_trim_capability)``."""
     main_in_deg: dict[str, int] = {name: 0 for name in audio_tracks}
@@ -270,13 +379,9 @@ def _analyze_trim_topology(
 
     trim_nodes = {name for name, trk in audio_tracks.items() if _has_usable_slot_a_trim(trk, policy, limits)}
     has_trim_capability = bool(trim_nodes) or bool(policy.donor_by_format)
-    raw_downstream = {
-        name for name in audio_tracks
-        if bool(_bfs_active_nodes(name, main_adj, audio_tracks, limits=limits) & (trim_nodes - {name}))
-    }
     terminal_nodes = _elect_terminal_nodes(
-        audio_tracks, main_adj, main_in_deg, trim_nodes, raw_downstream, policy, limits,
-        has_trim_capability=has_trim_capability,
+        audio_tracks, main_adj, main_in_deg, trim_nodes, policy, limits,
+        has_trim_capability=has_trim_capability, active_leaves=active_leaves,
     )
     post_terminal_nodes = {
         nxt for term in terminal_nodes
@@ -289,7 +394,7 @@ def _analyze_trim_topology(
             if not _is_active_stageable_bus(trk, limits) or name in post_terminal_nodes:
                 continue
             if name in terminal_nodes or (
-                trk.track_type in ("Aux", "RoutingFolder") and has_active_non_trim_inserts(trk, policy)
+                trk.track_type in ("Aux", "RoutingFolder") and has_non_trim_inserts(trk, policy)
             ):
                 effective_trim.add(name)
     has_downstream_trim = {
@@ -302,7 +407,7 @@ def _analyze_trim_topology(
 def _bus_requires_slot_a_trim(trk: MixerTrack, ctx: _SolverContext) -> bool:
     if not ctx.has_template_trims or trk.name in ctx.post_terminal_nodes or trk.track_type not in ("RoutingFolder", "Aux"):
         return False
-    return trk.name in ctx.terminal_nodes or has_active_non_trim_inserts(trk, ctx.trim_policy)
+    return trk.name in ctx.terminal_nodes or has_non_trim_inserts(trk, ctx.trim_policy)
 
 
 def _resolve_bus_slot_a_trim(
@@ -358,8 +463,9 @@ def _should_stage_fader_only_bus(
     *,
     has_downstream_trim: bool,
     is_terminal: bool,
+    has_template_trims: bool = False,
 ) -> bool:
-    if has_downstream_trim:
+    if has_downstream_trim or has_template_trims:
         return False
     if is_terminal and active_feeders >= 1 and node.track_type in ("RoutingFolder", "Aux"):
         return True
@@ -488,6 +594,7 @@ def _plan_bus_node_staging(
         node, active_feeders,
         has_downstream_trim=(trk.name in ctx.downstream_trim_nodes),
         is_terminal=is_terminal,
+        has_template_trims=ctx.has_template_trims,
     ):
         node.staged = True
         node.staging_strategy = "fader_only"
@@ -947,8 +1054,9 @@ def build_signal_flow(
 
     donor_by_fmt = _resolve_donor_trims(mixer, audio_tracks)
     trim_policy = default_trim_policy_for_session(mixer, donor_by_fmt)
+    active_leaves = _active_main_leaf_names(audio_tracks, edges, leaf_map, gains_map, host_limits)
     downstream_trim, terminal, post_terminal, has_trims = _analyze_trim_topology(
-        audio_tracks, edges, trim_policy, limits=host_limits,
+        audio_tracks, edges, trim_policy, limits=host_limits, active_leaves=active_leaves,
     )
     del allow_missing_donor  # Deprecated escape hatch retained for signature compatibility only.
     ctx = _SolverContext(

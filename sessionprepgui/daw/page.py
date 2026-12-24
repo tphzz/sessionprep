@@ -13,7 +13,6 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
-    QMenu,
     QSizePolicy,
     QStackedWidget,
     QTableWidget,
@@ -44,34 +43,10 @@ _SETUP_TABLE_EXTRA_WIDTH = 30
 _SETUP_RIGHT_MIN_WIDTH = 360
 _SETUP_TRACK_NAME_MIN_WIDTH = 110
 
-_FETCH_BUTTON_STYLE = """
-QToolButton#fetchSplitButton {
-    color: #dddddd;
-    padding: 4px 18px 4px 8px;
-    background: transparent;
-    border: none;
-}
-QToolButton#fetchSplitButton:hover {
-    background-color: #3a3a3a;
-}
-QToolButton#fetchSplitButton:pressed {
-    background-color: #2a6db5;
-}
-QToolButton#fetchSplitButton:disabled {
-    color: #aaaaaa;
-    background: transparent;
-}
-QToolButton#fetchSplitButton::menu-button {
-    width: 14px;
-    border: none;
-    background: transparent;
-    subcontrol-origin: padding;
-    subcontrol-position: right center;
-}
-QToolButton#fetchSplitButton::menu-button:hover {
-    background-color: #3a3a3a;
-}
-"""
+FETCH_ACTION_TOOLTIP = "Reload folder structure and topology directly from the configured DAW template"
+FETCH_BLANK_MODE_TOOLTIP = (
+    "Fetch is not needed in Blank Project mode \u2014 folders are generated automatically from SessionPrep groups"
+)
 
 
 class _SpaceSafeToolButton(QToolButton):
@@ -187,7 +162,10 @@ class SessionAssemblyPage(QWidget):
         spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         toolbar.addWidget(spacer)
 
-        self._build_fetch_buttons(toolbar)
+        self.fetch_action = QAction("Fetch", self)
+        self.fetch_action.setToolTip(FETCH_ACTION_TOOLTIP)
+        self.fetch_action.setEnabled(False)
+        toolbar.addAction(self.fetch_action)
 
         self.auto_assign_action = QAction("Auto-Assign", self)
         self.auto_assign_action.setEnabled(False)
@@ -203,31 +181,6 @@ class SessionAssemblyPage(QWidget):
         toolbar.addAction(self.transfer_action)
         bind_primary_action(toolbar, self.transfer_action)
         return toolbar
-
-    def _build_fetch_buttons(self, toolbar: QToolBar) -> None:
-        self.fetch_action = QToolButton(self)
-        self.fetch_action.setObjectName("fetchSplitButton")
-        self.fetch_action.setText("Fetch")
-        self.fetch_action.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
-        self.fetch_action.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
-        self.fetch_action.setStyleSheet(_FETCH_BUTTON_STYLE)
-        self.fetch_action.setEnabled(False)
-
-        fetch_menu = QMenu(self.fetch_action)
-        self.fetch_cached_action = fetch_menu.addAction("Fetch (cached)")
-        self.fetch_ignore_cache_action = fetch_menu.addAction("Fetch (ignore cache)")
-
-        self.fetch_menu_button = QToolButton(self)
-        self.fetch_menu_button.setText("v")
-        self.fetch_menu_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
-        self.fetch_menu_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-        self.fetch_menu_button.setMenu(fetch_menu)
-        self.fetch_menu_button.setFixedWidth(14)
-        self.fetch_menu_button.setEnabled(False)
-        self.fetch_menu_button.hide()
-
-        self.fetch_action.setMenu(fetch_menu)
-        toolbar.addWidget(self.fetch_action)
 
     def _build_setup_table(self) -> _SetupDragTable:
         table = _SetupDragTable()

@@ -33,6 +33,7 @@ __all__ = [
     "format_blocked_buses_error",
     "format_slot1_blocked_message",
     "has_active_non_trim_inserts",
+    "has_non_trim_inserts",
     "inspect_track_slot1",
     "matches_preferred_trim",
 ]
@@ -100,6 +101,22 @@ def inspect_track_slot1(trk: MixerTrack, policy: TrimPolicyConfig) -> Slot1Inspe
         plugin_id=slot0.plugin_identifier,
         plugin_name=plug,
     )
+
+
+def has_non_trim_inserts(trk: MixerTrack, policy: TrimPolicyConfig) -> bool:
+    """Return True when *trk* has any pre-fader insert other than a supported Slot A/1 trim.
+
+    Includes powered-off and bypassed template inserts (standard mix-template chains
+    saved offline until engaged during mixing) so pre-insert gain staging calibrates
+    their operating level rather than skipping the bus.
+    """
+    insp = inspect_track_slot1(trk, policy)
+    slot0_is_supported_trim = insp.status == "supported_trim"
+    for ins in trk.inserts:
+        if ins.slot_index == 0 and slot0_is_supported_trim:
+            continue
+        return True
+    return False
 
 
 def has_active_non_trim_inserts(trk: MixerTrack, policy: TrimPolicyConfig) -> bool:
@@ -225,19 +242,16 @@ def evaluate_bus_slot1_trim(
         return Slot1TrimDecision(action="skip")
     insp = inspect_track_slot1(trk, policy)
     if insp.status == "native_pre_slot_a":
-        if trk.slot_a_trim is not None and trk.slot_a_trim.pre_slot_a:
-            return Slot1TrimDecision(action="use_existing", trim_info=trk.slot_a_trim)
-        requires = has_trim_capability and (is_terminal or has_active_non_trim_inserts(trk, policy))
-        if not requires or abs(needed_trim_db) < 0.05 or insp.trim_info is None:
+        if not has_trim_capability or insp.trim_info is None:
             return Slot1TrimDecision(action="skip")
-        return Slot1TrimDecision(action="auto_insert", trim_info=insp.trim_info, auto_insert=True)
+        return Slot1TrimDecision(action="use_existing", trim_info=insp.trim_info)
 
     if insp.status == "supported_trim" and insp.trim_info is not None:
         if matches_preferred_trim(insp.plugin_id, policy):
             return Slot1TrimDecision(action="use_existing", trim_info=insp.trim_info)
         return _decide_replacement(trk, insp, policy)
 
-    requires = has_trim_capability and (is_terminal or has_active_non_trim_inserts(trk, policy))
+    requires = has_trim_capability and (is_terminal or has_non_trim_inserts(trk, policy))
     if insp.status == "unpatchable_trim":
         if requires and insp.plugin_id and not matches_preferred_trim(insp.plugin_id, policy):
             return _decide_replacement(trk, insp, policy)

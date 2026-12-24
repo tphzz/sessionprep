@@ -583,7 +583,7 @@ def test_slot_a_trim_single_branch_fallback_and_effective_downstream_unity():
     assert g_m.nodes["MIX1"].slot_a_trim_auto_insert is True and g_m.nodes["MIX1"].recommended_trim_db < 0.0
 
 
-def test_slot_a_trim_quiet_bus_skips_auto_insert_and_inactive_inserts_exempt():
+def test_slot_a_trim_quiet_bus_skips_auto_insert_and_powered_off_inserts_staged():
     from ptxlib import PtxInsert
 
     _tc_trim, _trk, _wrap, _PtxSend, _PtxRef = _make_trim_session_fixture()
@@ -592,14 +592,13 @@ def test_slot_a_trim_quiet_bus_skips_auto_insert_and_inactive_inserts_exempt():
     active_b = PtxInsert("B", 1, 1, "FabFilter Pro-Q 4", "com.fabfilter.Pro-Q.4", "FabF/FQ4p/FQ4S", True, False)
     bad_trim_a = PtxInsert("A", 0, 2, "Trim", "com.avid.aax.sdk.trim", "Digi/Trim/TR11", True, False)
 
-    # Quiet MIX1 needing 0.0 dB under attenuate_only=True does NOT auto-insert and does NOT false-error
+    # Insertless intermediate Aux & quiet MIX1 under attenuate_only=True skip auto-insert cleanly
     tracks = [
         _trk(0, "K1", "Audio", out_bus="cKIK"), _trk(1, "V1", "Audio", out_bus="cVOX"),
         _trk(2, "cKIK", "Aux", in_bus="cKIK", out_bus="MIX1", trim=_tc_trim()),
         _trk(3, "cVOX", "Aux", in_bus="cVOX", out_bus="MIX1"),
         _trk(4, "MIX1", "Aux", in_bus="MIX1", out_bus="Out 1-2"),
     ]
-    tracks[3].inserts = [inactive_b]  # Inactive insert on intermediate Aux must NOT force auto-insert
     quiet_leaves = {
         "K1": LeafAudioInput(_sustained_tone(sr, 0.5, 10.0 ** (-28.0 / 20.0), freq=80.0), sr),
         "V1": LeafAudioInput(_sustained_tone(sr, 0.5, 10.0 ** (-28.0 / 20.0), freq=440.0), sr),
@@ -608,10 +607,11 @@ def test_slot_a_trim_quiet_bus_skips_auto_insert_and_inactive_inserts_exempt():
     assert g_q.nodes["cVOX"].slot_a_trim_auto_insert is False and g_q.nodes["cVOX"].staging_strategy == "none"
     assert g_q.nodes["MIX1"].slot_a_trim_auto_insert is False and g_q.nodes["MIX1"].staging_strategy == "none"
 
-    # Active Slot B insert on intermediate Aux DOES auto-insert Slot A Trim; invalid Avid Trim in Slot A gives clear error
-    tracks[3].inserts = [active_b]
-    g_act = build_annotated_signal_flow(_wrap(tracks), quiet_leaves, {"target_peak": -6.0, "target_rms": -18.0}, stage_bus_faders=True, attenuate_only=True)
-    assert g_act.nodes["cVOX"].slot_a_trim_auto_insert is True and g_act.nodes["cVOX"].recommended_trim_db > 0.0
+    # Both powered-off and active Slot B template inserts on intermediate Aux DO auto-insert Slot A Trim
+    for ins in (inactive_b, active_b):
+        tracks[3].inserts = [ins]
+        g_ins = build_annotated_signal_flow(_wrap(tracks), quiet_leaves, {"target_peak": -6.0, "target_rms": -18.0}, stage_bus_faders=True, attenuate_only=True)
+        assert g_ins.nodes["cVOX"].slot_a_trim_auto_insert is True and g_ins.nodes["cVOX"].recommended_trim_db > 0.0
     tracks[3].inserts = [bad_trim_a]
     with pytest.raises(ValueError, match="cannot be patched safely"):
         build_annotated_signal_flow(_wrap(tracks), quiet_leaves, {"target_peak": -6.0, "target_rms": -18.0}, stage_bus_faders=True, attenuate_only=True)

@@ -338,3 +338,61 @@ def test_linux_fetch_does_not_use_or_rewrite_native_template_cache(
     assert fake_ptsl[0].closed
     assert result.daw_state["protools_0"]["folders"][0]["name"] == "Routing"
     assert cache_file.read_bytes() == cached_bytes
+
+
+def test_offline_ptxt_fetch_always_reads_source_file_ignoring_stale_json_cache(
+    monkeypatch, tmp_path
+):
+    from sessionpreplib.daw_processors.template_audit_cache import (
+        clear_template_audit_cache,
+        file_stat_signature,
+        get_cached_template_snapshot,
+        invalidate_template_audit_cache,
+        store_cached_template_snapshot,
+    )
+    from tests.unit._ptx_fixtures import _build_clean_template_ptxt
+
+    ptxt = tmp_path / "RealTemplate.ptxt"
+    ptxt.write_bytes(_build_clean_template_ptxt())
+    other = tmp_path / "Other.cpr"
+    other.write_bytes(b"other")
+
+    # Seed a stale pt_template_cache.json entry with matching mtime & wrong folder name
+    cache_file = _cache_file(tmp_path, monkeypatch)
+    norm_key = f"Templates/RealTemplate|{protools.os.path.normcase(protools.os.path.normpath(str(ptxt)))}"
+    cache_file.write_text(
+        json.dumps({
+            norm_key: {
+                "mtime": ptxt.stat().st_mtime,
+                "folders": [{"id": "stale", "name": "StaleCachedFolder", "folder_type": "routing", "index": 1, "parent_id": None}],
+            }
+        }),
+        encoding="utf-8",
+    )
+
+    proc = protools.ProToolsDawProcessor(
+        instance_index=0,
+        instance_group="Templates",
+        instance_name="RealTemplate",
+        instance_ptxt_path=str(ptxt),
+    )
+    proc.configure({"protools_transfer_backend": "offline_ptx"})
+    sess = SessionContext(tracks=[], config={}, daw_state={"protools_0": {"signal_flow": {"stale": True}}})
+    res = proc.fetch(sess, ignore_cache=False)
+    folder_names = [f["name"] for f in res.daw_state["protools_0"]["folders"]]
+    assert "KIK" in folder_names and "StaleCachedFolder" not in folder_names
+    assert "signal_flow" not in res.daw_state["protools_0"]
+
+    # Targeted template_audit_cache invalidation evicts matching template entries without touching unrelated paths
+    clear_template_audit_cache()
+    sig_pt = file_stat_signature(ptxt)
+    sig_other = file_stat_signature(other)
+    assert sig_pt is not None and sig_other is not None
+    store_cached_template_snapshot("protools_topo", sig_pt, "snap_pt")
+    store_cached_template_snapshot("dawproject", (sig_pt, "auto"), "snap_dp")
+    store_cached_template_snapshot("cubase", sig_other, "snap_other")
+    evicted = invalidate_template_audit_cache(ptxt)
+    assert evicted == 2
+    assert get_cached_template_snapshot("protools_topo", sig_pt) is None
+    assert get_cached_template_snapshot("dawproject", (sig_pt, "auto")) is None
+    assert get_cached_template_snapshot("cubase", sig_other) == "snap_other"

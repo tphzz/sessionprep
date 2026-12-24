@@ -659,7 +659,7 @@ class CubaseDawProcessor(DawProcessor):
                 tracks.append(MixerTrack(
                     name=safe_fname, track_type="RoutingFolder", format="Stereo", index=idx,
                     input_bus=bid, input_is_bus=True, output_bus=CUBASE_MAIN_BUS_ID,
-                    volume_db=0.0, slot_a_trim=None,
+                    volume_db=0.0, slot_a_trim=donor if opts.apply_trim_gain else None,
                 ))
                 idx += 1
             fmt = "Stereo" if (rec.out_tc.channels and rec.out_tc.channels >= 2) else "Mono"

@@ -137,6 +137,28 @@ def clear_template_audit_cache() -> None:
         _SNAPSHOT_CACHE.clear()
 
 
+def _key_references_norm_path(key: Any, norm_path: str) -> bool:
+    if isinstance(key, str):
+        return key == norm_path
+    if isinstance(key, tuple):
+        return any(_key_references_norm_path(item, norm_path) for item in key)
+    return False
+
+
+def invalidate_template_audit_cache(path: Path | str | None = None) -> int:
+    """Evict cached audit/topology snapshots for *path* (or all entries when ``None``)."""
+    with _CACHE_LOCK:
+        if path is None:
+            removed = len(_SNAPSHOT_CACHE)
+            _SNAPSHOT_CACHE.clear()
+            return removed
+        norm = os.path.normcase(os.path.realpath(str(path)))
+        drop = [full_key for full_key in _SNAPSHOT_CACHE if _key_references_norm_path(full_key[1], norm)]
+        for full_key in drop:
+            _SNAPSHOT_CACHE.pop(full_key, None)
+        return len(drop)
+
+
 def template_audit_requires_async(
     kind: str,
     template_path: str,

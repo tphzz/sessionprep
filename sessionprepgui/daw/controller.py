@@ -45,6 +45,9 @@ from sessionpreplib.daw_processors.studiopro_signal_flow import (
     normalize_studiopro_gain_mode,
     normalize_studiopro_trim_plugin,
 )
+from sessionpreplib.daw_processors.template_audit_cache import (
+    invalidate_template_audit_cache,
+)
 from sessionpreplib.daw_processors.template_topology import DawTemplateTopology
 from sessionpreplib.models import (
     GAIN_STAGING_OFF,
@@ -85,7 +88,7 @@ from .folder_tree_presenter import (
     partition_primary_and_legacy_aux,
     populate_unified_folder_tree,
 )
-from .page import SessionAssemblyPage
+from .page import FETCH_ACTION_TOOLTIP, FETCH_BLANK_MODE_TOOLTIP, SessionAssemblyPage
 from .signal_flow_controller import SignalFlowController
 from .strip_controller import StripSilencePreviewController
 from .template_audit_controller import TemplateAuditController, set_stylesheet_if_changed
@@ -174,9 +177,7 @@ class SessionAssemblyController(QObject):
     def _connect_page_signals(self) -> None:
         p = self.page
         p.reset_manifest_action.triggered.connect(self.reset_manifest)
-        p.fetch_action.clicked.connect(lambda _c=False: self.fetch(ignore_cache=False))
-        p.fetch_cached_action.triggered.connect(lambda _c=False: self.fetch(ignore_cache=False))
-        p.fetch_ignore_cache_action.triggered.connect(lambda _c=False: self.fetch(ignore_cache=True))
+        p.fetch_action.triggered.connect(lambda _c=False: self.fetch())
         p.auto_assign_action.triggered.connect(self.auto_assign)
         p.unassign_all_action.triggered.connect(self.unassign_all)
         p.transfer_action.triggered.connect(self.transfer)
@@ -270,8 +271,8 @@ class SessionAssemblyController(QObject):
         self.session_config_overrides_changed.emit()
 
     def mark_signal_flow_stale(self) -> None:
-        """Invalidate any cached Signal Flow preview after Phase 2 or config edits."""
-        self.signal_flow_ctrl.mark_stale()
+        """Invalidate all cached Signal Flow previews after Phase 2 or config edits."""
+        self.signal_flow_ctrl.mark_stale(all_daws=True)
 
     @Slot()
     def on_prepare_state_changed(self) -> None:
@@ -280,7 +281,7 @@ class SessionAssemblyController(QObject):
         if self._state.session is not None and self._state.session.transfer_manifest:
             self.populate_folder_tree()
             self._refresh_active_daw_summary_text()
-        self.signal_flow_ctrl.mark_stale()
+        self.signal_flow_ctrl.mark_stale(all_daws=True)
         self.strip_ctrl.invalidate_audio_cache()
 
     @Slot()
@@ -292,13 +293,13 @@ class SessionAssemblyController(QObject):
         self.populate_folder_tree()
         self._refresh_active_daw_summary_text()
         self.update_lifecycle_buttons()
-        self.signal_flow_ctrl.mark_stale()
+        self.signal_flow_ctrl.mark_stale(all_daws=True)
         self.strip_ctrl.invalidate_audio_cache()
 
     @Slot()
     def on_balance_mode_changed(self) -> None:
         """Refresh Phase 3 summaries, warnings, and Signal Flow staleness on Gain Staging switch."""
-        self.signal_flow_ctrl.mark_stale()
+        self.signal_flow_ctrl.mark_stale(all_daws=True)
         self._refresh_active_daw_summary_text()
         dp_state = (
             self._state.session.daw_state.get(self._state.active_daw_processor.id, {})
@@ -555,8 +556,10 @@ class SessionAssemblyController(QObject):
     @Slot(object)
     def _on_signal_flow_updated(self, graph_dict: dict[str, Any] | None) -> None:
         mode = self.signal_flow_ctrl.active_daw_mode()
+        mode_mismatched = self.signal_flow_ctrl.is_active_graph_mode_mismatched()
         can_shift = (
-            self._mode_can_shift(mode, self._active_mode_options(mode))
+            not mode_mismatched
+            and self._mode_can_shift(mode, self._active_mode_options(mode))
             if mode in ("protools", "dawproject", "reaper", "logic", "studiopro", "cubase")
             else False
         )
@@ -571,6 +574,16 @@ class SessionAssemblyController(QObject):
         mode = self.signal_flow_ctrl.active_daw_mode()
         if mode not in ("protools", "dawproject", "reaper", "logic", "studiopro", "cubase") or not isinstance(graph_dict, dict):
             self.page.set_leaf_balance_summary("")
+            return
+        mismatch = self.signal_flow_ctrl.active_graph_mode_mismatch_reason()
+        if mismatch is not None:
+            reason_label = (
+                "Track Gain Method changed" if mismatch == "gain_mode" else "Gain Staging mode changed"
+            )
+            self.page.set_leaf_balance_summary(
+                f"Signal Flow out of date ({reason_label} \u2014 click Refresh in Signal Flow)",
+                shifted=False,
+            )
             return
         opts = self._active_mode_options(mode)
         uses_clip = (
@@ -896,6 +909,7 @@ class SessionAssemblyController(QObject):
         if not (
             _is_offline_ptx_processor(proc)
             or _is_dawproject_processor(proc)
+            or _is_reaper_processor(proc)
             or _is_logic_processor(proc)
             or _is_studiopro_processor(proc)
             or _is_cubase_processor(proc)
@@ -908,7 +922,12 @@ class SessionAssemblyController(QObject):
         gui_dict["groups"] = normalize_session_groups(self._state.config, self._state.session_groups)
         gui_dict["colors"] = deepcopy(self._state.config.get("colors", PT_DEFAULT_COLORS))
         session.config["gui"] = gui_dict
+        prev_state = session.daw_state.get(proc.id)
+        prev_folders = prev_state.get("folders") if isinstance(prev_state, dict) else None
+        prev_sf = prev_state.get("signal_flow") if isinstance(prev_state, dict) else None
         proc.fetch(session)
+        if prev_sf is not None and (session.daw_state.get(proc.id) or {}).get("folders") == prev_folders:
+            session.daw_state.setdefault(proc.id, {})["signal_flow"] = prev_sf
 
     def on_phase_entered(self) -> None:
         """Evaluate Phase 3 default UI state (such as Strip Silence waveform auto-expand)."""
@@ -1181,7 +1200,7 @@ class SessionAssemblyController(QObject):
         previous = self._state.daw_template_bindings
         self.configure_daw_processors()
         self.populate_daw_combo(self.matching_daw_id(active_id, previous))
-        self.signal_flow_ctrl.mark_stale()
+        self.signal_flow_ctrl.mark_stale(all_daws=True)
         self.strip_ctrl.refresh_setup_table_cells()
         self.update_lifecycle_buttons()
 
@@ -1197,7 +1216,6 @@ class SessionAssemblyController(QObject):
         if self.daw_operation_running():
             for widget in (
                 p.fetch_action,
-                p.fetch_menu_button,
                 p.auto_assign_action,
                 p.unassign_all_action,
                 p.transfer_action,
@@ -1210,12 +1228,13 @@ class SessionAssemblyController(QObject):
         is_auto_blank = (
             _is_offline_ptx_processor(self._state.active_daw_processor)
             or _is_dawproject_processor(self._state.active_daw_processor)
+            or _is_reaper_processor(self._state.active_daw_processor)
             or _is_logic_processor(self._state.active_daw_processor)
             or _is_studiopro_processor(self._state.active_daw_processor)
             or _is_cubase_processor(self._state.active_daw_processor)
         ) and bool(getattr(self._state.active_daw_processor, "is_blank_project", False))
         p.fetch_action.setEnabled(has_processor and not is_auto_blank)
-        p.fetch_menu_button.setEnabled(has_processor and not is_auto_blank)
+        p.fetch_action.setToolTip(FETCH_BLANK_MODE_TOOLTIP if is_auto_blank else FETCH_ACTION_TOOLTIP)
         dp_id = self._state.active_daw_processor.id if has_processor else None
         dp_state = (
             self._state.session.daw_state.get(dp_id, {})
@@ -1352,25 +1371,36 @@ class SessionAssemblyController(QObject):
                 )
         self.update_lifecycle_buttons()
 
+    def _invalidate_active_template_cache(self) -> None:
+        self.audit_ctrl.reset()
+        dp = self._state.active_daw_processor
+        if dp is None:
+            return
+        tpl_path: str | Path | None = None
+        if hasattr(dp, "resolve_template_ptxt_path"):
+            tpl_path = dp.resolve_template_ptxt_path()
+        elif getattr(dp, "template_path", ""):
+            tpl_path = str(dp.template_path)
+        if tpl_path:
+            invalidate_template_audit_cache(tpl_path)
+
     @Slot()
-    def fetch(self, ignore_cache: bool = False) -> None:
+    def fetch(self, ignore_cache: bool = True) -> None:
+        del ignore_cache
         if (
             not self._state.active_daw_processor
             or not self._state.session
             or self.daw_operation_running()
         ):
             return
-        log.info("DAW fetch: %s ignore_cache=%s", self._state.active_daw_processor.name, ignore_cache)
+        log.info("DAW fetch (fresh from source): %s", self._state.active_daw_processor.name)
+        self.signal_flow_ctrl.cancel_preview(wait=False, restore_ui=False)
+        self._invalidate_active_template_cache()
         self.page.fetch_action.setEnabled(False)
-        self.page.fetch_menu_button.setEnabled(False)
-        self._start_fetch(ignore_cache=ignore_cache)
+        self._start_fetch(ignore_cache=True)
 
-    def _start_fetch(self, ignore_cache: bool = False) -> None:
-        message = (
-            "Fetching folder structure without cache..."
-            if ignore_cache
-            else "Fetching folder structure..."
-        )
+    def _start_fetch(self, ignore_cache: bool = True) -> None:
+        message = "Fetching folder structure..."
         self.page.right_stack.setCurrentIndex(_SETUP_RIGHT_TREE)
         self.page.folder_tree.clear()
         self._shell.progress_start(message)
@@ -1408,7 +1438,6 @@ class SessionAssemblyController(QObject):
             return
 
         self.page.fetch_action.setEnabled(True)
-        self.page.fetch_menu_button.setEnabled(True)
         if "PRO_TOOLS_SESSION_OPEN" in message:
             self._shell.progress_fail("Fetch aborted: Pro Tools session is open.")
             QMessageBox.warning(
@@ -1421,15 +1450,19 @@ class SessionAssemblyController(QObject):
             self.update_lifecycle_buttons()
             return
 
+        is_active_dp = self._state.active_daw_processor is processor
         if ok and session is not None:
             assert self._state.session is not None
             if processor.id in session.daw_state:
-                self._state.session.daw_state[processor.id] = session.daw_state[processor.id]
-            self.sync_protools_ui_mode()
-            self._refresh_offline_ptx_readiness()
-            self.populate_folder_tree()
-            self.page.right_stack.setCurrentIndex(_SETUP_RIGHT_TREE)
-            self.setup_table_refresh_requested.emit()
+                fetched_state = dict(session.daw_state[processor.id])
+                fetched_state.pop("signal_flow", None)
+                self._state.session.daw_state[processor.id] = fetched_state
+            if is_active_dp:
+                self.sync_protools_ui_mode()
+                self._refresh_offline_ptx_readiness()
+                self.populate_folder_tree()
+                self.page.right_stack.setCurrentIndex(_SETUP_RIGHT_TREE)
+                self.setup_table_refresh_requested.emit()
             self._shell.progress_finish(message)
             if _is_offline_ptx_processor(processor):
                 ptxt = processor.resolve_template_ptxt_path() if hasattr(processor, "resolve_template_ptxt_path") else None
@@ -1438,8 +1471,10 @@ class SessionAssemblyController(QObject):
             else:
                 self._shell.show_status(message)
         else:
-            self._refresh_offline_ptx_readiness()
-            self._refresh_dawproject_readiness()
+            if is_active_dp:
+                self._refresh_offline_ptx_readiness()
+                self._refresh_dawproject_readiness()
+                self.signal_flow_ctrl.sync_from_session()
             self._shell.progress_fail(message)
             if not _is_offline_ptx_processor(processor):
                 QMessageBox.critical(
@@ -1801,6 +1836,11 @@ class SessionAssemblyController(QObject):
             processor, snapshot, output_path, parent=self, close_session=False
         )
         worker._origin_session = source  # type: ignore[attr-defined]
+        worker._preview_context = (  # type: ignore[attr-defined]
+            self.signal_flow_ctrl.current_preview_context()
+            if self._state.active_daw_processor is processor
+            else None
+        )
         self.transfer_worker = worker
         worker.progress.connect(self._on_transfer_progress)
         worker.progress_value.connect(self._on_transfer_progress_value)
@@ -1849,9 +1889,14 @@ class SessionAssemblyController(QObject):
         if dp is not None and snap is not None:
             sf = (snap.daw_state or {}).get(dp.id, {}).get("signal_flow")
             if isinstance(sf, dict):
+                saved_ctx = getattr(worker, "_preview_context", None)
+                if isinstance(saved_ctx, dict):
+                    sf["preview_context"] = dict(saved_ctx)
                 session.daw_state.setdefault(dp.id, {})["signal_flow"] = sf
                 if is_active_dp:
-                    self.signal_flow_ctrl.apply_authoritative_graph(sf)
+                    self.signal_flow_ctrl.apply_authoritative_graph(
+                        sf, preview_context=saved_ctx if isinstance(saved_ctx, dict) else None,
+                    )
         if is_active_dp and isinstance(results, list):
             rollback_errs = [
                 r.error for r in results

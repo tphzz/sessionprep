@@ -613,26 +613,29 @@ def _channel_slot1_trim_and_inspection(
         return None, None
     norm_trim = normalize_studiopro_trim_plugin(trim_plugin)
     if norm_trim == TRIM_PLUGIN_INPUT_FX:
-        if ch.input_gain_db is not None and math.isfinite(ch.input_gain_db) and abs(ch.input_gain_db) >= 0.05:
-            info = TrimPluginInfo(
-                plugin_id="studiopro:input_fx",
-                plugin_name="Channel Input Trim",
-                gain_db=round(float(ch.input_gain_db), 4),
-                min_db=STUDIOPRO_TRIM_MIN_DB,
-                max_db=STUDIOPRO_TRIM_MAX_DB,
-                is_active=True,
-                is_bypassed=False,
-                is_clean_donor=True,
-                precision_decimals=1,
-                pre_slot_a=True,
-            )
-            return info, Slot1Inspection(
-                status="native_pre_slot_a",
-                plugin_id=info.plugin_id,
-                plugin_name=info.plugin_name,
-                trim_info=info,
-            )
-        return None, None
+        raw_in = (
+            float(ch.input_gain_db)
+            if (ch.input_gain_db is not None and math.isfinite(ch.input_gain_db))
+            else 0.0
+        )
+        info = TrimPluginInfo(
+            plugin_id="studiopro:input_fx",
+            plugin_name="Channel Input Trim",
+            gain_db=round(raw_in, 4),
+            min_db=STUDIOPRO_TRIM_MIN_DB,
+            max_db=STUDIOPRO_TRIM_MAX_DB,
+            is_active=True,
+            is_bypassed=False,
+            is_clean_donor=True,
+            precision_decimals=1,
+            pre_slot_a=True,
+        )
+        return info, Slot1Inspection(
+            status="native_pre_slot_a",
+            plugin_id=info.plugin_id,
+            plugin_name=info.plugin_name,
+            trim_info=info,
+        )
     mixtool_info = inspect_studiopro_slot1_mixtool(ch)
     if mixtool_info is not None:
         return mixtool_info, Slot1Inspection(

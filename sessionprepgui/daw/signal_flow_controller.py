@@ -44,7 +44,7 @@ from sessionpreplib.signal_flow import GAIN_MODE_TRIM_AND_FADER
 
 from ..change_marker import set_tab_marker
 from ..state import WorkspaceState
-from .capabilities import coerce_gui_daw_config
+from .capabilities import coerce_gui_daw_config, signal_flow_mode_mismatch_reason
 from .signal_flow_panel import SignalFlowPanel, _STACK_CONTENT
 
 log = logging.getLogger(__name__)
@@ -129,6 +129,7 @@ class SignalFlowWorker(QThread):
         daw_kind: str = "protools",
         silent_refresh: bool = False,
         track_order: dict[str, list[str]] | None = None,
+        preview_context: dict[str, Any] | None = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
@@ -136,6 +137,7 @@ class SignalFlowWorker(QThread):
         self.processor_id = processor_id
         self.daw_kind = daw_kind
         self.silent_refresh = silent_refresh
+        self.preview_context = dict(preview_context) if preview_context is not None else None
         self._template_path = template_path
         self._session = session_snapshot
         self._assignments = dict(assignments)
@@ -755,7 +757,85 @@ class SignalFlowController(QObject):
             return 0, 0
         return len(assignments), len(set(assignments.values()))
 
-    def mark_stale(self) -> None:
+    def _preview_context(self, opts: dict[str, Any]) -> dict[str, Any]:
+        mode = self.active_daw_mode()
+        cleanup_on, auto_route_on = self._cleanup_and_auto_route_flags(mode, opts)
+        flat = self._state.flat_config()
+        ctx: dict[str, Any] = {
+            "daw_mode": mode,
+            "gain_staging_mode": str(opts.get("gain_staging_mode", self._state.gain_staging_mode)),
+            "gain_mode": str(opts.get("gain_mode", "")),
+            "trim_plugin": str(opts.get("trim_plugin", "")),
+            "stage_bus_faders": bool(opts.get("stage_bus_faders", True)),
+            "apply_trim_gain": bool(opts.get("apply_trim_gain", True)),
+            "fader_ceiling_db": round(float(opts.get("fader_ceiling_db", 0.0)), 2),
+            "auto_route": auto_route_on,
+            "cleanup_enabled": cleanup_on,
+            "is_blank_project": bool(opts.get("is_blank_project", False)),
+            "target_peak": round(float(flat.get("target_peak", -6.0)), 2),
+            "target_rms": round(float(flat.get("target_rms", -18.0)), 2),
+            "max_gain_db": round(float(flat.get("max_gain_db", 24.0)), 2),
+            "fader_headroom_db": round(float(flat.get("fader_headroom_db", 6.0)), 2),
+            "dbfs_convention": str(flat.get("dbfs_convention", "aes17")),
+        }
+        if "pan_law_db" in opts and opts["pan_law_db"] is not None:
+            ctx["pan_law_db"] = round(float(opts["pan_law_db"]), 2)
+        if mode == "protools":
+            ctx["auto_group_folders"] = bool(opts.get("auto_group_folders", True))
+            ctx["link_template_vcas"] = bool(opts.get("link_template_vcas", True))
+            ctx["group_type"] = str(opts.get("group_type", "Mix/Edit"))
+        return ctx
+
+    def current_preview_context(self) -> dict[str, Any]:
+        """Return a snapshot of the active DAW's Signal Flow preview context for stamping workers."""
+        return self._preview_context(self._active_options())
+
+    def _mode_mismatch_reason(self, graph_dict: dict[str, Any], opts: dict[str, Any]) -> str | None:
+        return signal_flow_mode_mismatch_reason(
+            graph_dict,
+            gain_staging_mode=str(opts.get("gain_staging_mode", self._state.gain_staging_mode)),
+            gain_mode=str(opts.get("gain_mode", "")),
+            stage_bus_faders=bool(opts.get("stage_bus_faders", True)),
+        )
+
+    def _is_graph_mode_mismatched(self, graph_dict: dict[str, Any], opts: dict[str, Any]) -> bool:
+        return self._mode_mismatch_reason(graph_dict, opts) is not None
+
+    def _is_graph_context_stale(self, graph_dict: dict[str, Any], opts: dict[str, Any]) -> bool:
+        saved_ctx = graph_dict.get("preview_context")
+        if isinstance(saved_ctx, dict):
+            return saved_ctx != self._preview_context(opts)
+        return self._is_graph_mode_mismatched(graph_dict, opts)
+
+    def is_active_graph_stale(self) -> bool:
+        """Return True when the active DAW's cached Signal Flow graph is stale or context-mismatched."""
+        dp = self.active_signal_flow_processor()
+        if dp is None:
+            return False
+        graph_dict = self._dp_state().get("signal_flow")
+        if not isinstance(graph_dict, dict):
+            return False
+        return dp.id in self._stale_ids or self._is_graph_context_stale(graph_dict, self._active_options())
+
+    def active_graph_mode_mismatch_reason(self) -> str | None:
+        """Return ``'gain_staging_mode'``, ``'gain_mode'``, or ``None`` for the active DAW's cached graph."""
+        dp = self.active_signal_flow_processor()
+        if dp is None:
+            return None
+        graph_dict = self._dp_state().get("signal_flow")
+        if not isinstance(graph_dict, dict):
+            return None
+        return self._mode_mismatch_reason(graph_dict, self._active_options())
+
+    def is_active_graph_mode_mismatched(self) -> bool:
+        """Return True when the active DAW's cached Signal Flow graph came from another gain setting."""
+        return self.active_graph_mode_mismatch_reason() is not None
+
+    def mark_stale(self, *, all_daws: bool = False) -> None:
+        if all_daws and self._state.session is not None:
+            for dp_id, state in self._state.session.daw_state.items():
+                if isinstance(state, dict) and isinstance(state.get("signal_flow"), dict):
+                    self._stale_ids.add(dp_id)
         dp = self.active_signal_flow_processor()
         if dp is None:
             return
@@ -818,7 +898,10 @@ class SignalFlowController(QObject):
                 self._panel.show_graph(graph_dict, staging_enabled=staging_on)
                 self._last_shown_graph_ref = graph_dict
                 self._last_shown_graph_key = shown_key
-            self._panel.set_stale(dp.id in self._stale_ids)
+            ctx_stale = self._is_graph_context_stale(graph_dict, opts)
+            if ctx_stale:
+                self._stale_ids.add(dp.id)
+            self._panel.set_stale(dp.id in self._stale_ids or ctx_stale)
         else:
             self._clear_shown_graph_cache()
             assigned, folders = self._assignment_counts()
@@ -830,10 +913,13 @@ class SignalFlowController(QObject):
         )
         self.signal_flow_updated.emit(graph_dict if isinstance(graph_dict, dict) else None)
 
-    def apply_authoritative_graph(self, graph_dict: dict[str, Any] | None) -> None:
+    def apply_authoritative_graph(
+        self,
+        graph_dict: dict[str, Any] | None,
+        *,
+        preview_context: dict[str, Any] | None = None,
+    ) -> None:
         dp = self.active_signal_flow_processor()
-        if dp is not None:
-            self._stale_ids.discard(dp.id)
         dp_state = self._dp_state()
         overrides = _reconcile_overrides(dp_state.get("bus_fader_overrides") or {}, graph_dict)
         if dp_state:
@@ -841,14 +927,26 @@ class SignalFlowController(QObject):
         opts = self._sync_panel_daw_context()
         staging_on = bool(opts.get("stage_bus_faders", True))
         if isinstance(graph_dict, dict):
+            if preview_context is not None:
+                graph_dict["preview_context"] = dict(preview_context)
+            elif not isinstance(graph_dict.get("preview_context"), dict):
+                graph_dict["preview_context"] = self._preview_context(opts)
+            ctx_stale = self._is_graph_context_stale(graph_dict, opts)
+            if dp is not None:
+                if ctx_stale:
+                    self._stale_ids.add(dp.id)
+                else:
+                    self._stale_ids.discard(dp.id)
             self._panel.show_graph(graph_dict, staging_enabled=staging_on)
             if dp is not None:
                 self._last_shown_graph_ref = graph_dict
                 self._last_shown_graph_key = self._shown_graph_key(dp.id, opts, staging_on)
             else:
                 self._clear_shown_graph_cache()
-            self._panel.set_stale(False)
+            self._panel.set_stale(ctx_stale)
         else:
+            if dp is not None:
+                self._stale_ids.discard(dp.id)
             self._clear_shown_graph_cache()
         self._update_tab_chrome(graph_dict, overrides if staging_on else {}, staging_enabled=staging_on)
         self.signal_flow_updated.emit(graph_dict if isinstance(graph_dict, dict) else None)
@@ -914,11 +1012,14 @@ class SignalFlowController(QObject):
         self._cancelled_ids.discard(dp.id)
         dp_state = self._dp_state()
         snapshot = _snapshot_session_for_preview(session, self._state.flat_config())
+        snapshot.set_gain_staging_mode(self._state.gain_staging_mode)
+        preview_ctx = self._preview_context(opts)
         worker = SignalFlowWorker(
             tpl_path if tpl_path is not None else Path(), snapshot, dp_state.get("assignments") or {}, dp_state.get("folders") or [],
             opts, dp_state.get("bus_fader_overrides") or {},
             session_ref=session, processor_id=dp.id, daw_kind=self.active_daw_mode(),
-            silent_refresh=silent, track_order=dp_state.get("track_order") or None, parent=self,
+            silent_refresh=silent, track_order=dp_state.get("track_order") or None,
+            preview_context=preview_ctx, parent=self,
         )
         worker.progress.connect(self._on_worker_progress)
         worker.completed.connect(self._on_worker_completed)
@@ -976,18 +1077,25 @@ class SignalFlowController(QObject):
             return
         self._worker = None
         self._stale_ids.discard(worker.processor_id)
+        opts = self._sync_panel_daw_context()
+        if worker.preview_context is not None:
+            graph_dict["preview_context"] = dict(worker.preview_context)
+        else:
+            graph_dict["preview_context"] = self._preview_context(opts)
         dp_state = self._dp_state()
         dp_state["signal_flow"] = graph_dict
         pruned = _reconcile_overrides(dp_state.get("bus_fader_overrides") or {}, graph_dict)
         dp_state["bus_fader_overrides"] = pruned
-        opts = self._sync_panel_daw_context()
         staging_on = bool(opts.get("stage_bus_faders", True))
         focus_bus = self._pending_focus_bus
         self._pending_focus_bus = None
         self._panel.show_graph(graph_dict, staging_enabled=staging_on, focus_bus=focus_bus)
         self._last_shown_graph_ref = graph_dict
         self._last_shown_graph_key = self._shown_graph_key(worker.processor_id, opts, staging_on)
-        self._panel.set_stale(False)
+        ctx_stale = self._is_graph_context_stale(graph_dict, opts)
+        if ctx_stale:
+            self._stale_ids.add(worker.processor_id)
+        self._panel.set_stale(ctx_stale)
         self._update_tab_chrome(graph_dict, pruned if staging_on else {}, staging_enabled=staging_on)
         self.signal_flow_updated.emit(graph_dict)
 

@@ -182,7 +182,7 @@ def test_fetch_retries_with_inherited_temporary_directory_correction(
 
     monkeypatch.setattr(protools.ProToolsDawProcessor, "_open_engine", unexpected_engine)
 
-    window.daw_controller.page.fetch_action.click()
+    window.daw_controller.page.fetch_action.trigger()
 
     assert [title for title, _message in messages] == ["Fetch Failed"]
     assert str(tmp_path / "temporary-projects") in messages[0][1]
@@ -206,7 +206,7 @@ def test_fetch_retries_with_inherited_temporary_directory_correction(
             "parent_id": None,
         }],
     )
-    window.daw_controller.page.fetch_action.click()
+    window.daw_controller.page.fetch_action.trigger()
 
     assert len(messages) == 1
     assert window.daw_controller.page.folder_tree.topLevelItem(0).text(0) == "Drums"
@@ -245,7 +245,7 @@ def test_reordered_templates_keep_selection_and_assignments_until_replacement(
 
     monkeypatch.setattr(protools.ProToolsDawProcessor, "fetch", fetch_folders)
     monkeypatch.setattr(DawFetchWorker, "start", DawFetchWorker.run)
-    window.daw_controller.page.fetch_action.click()
+    window.daw_controller.page.fetch_action.trigger()
 
     assert window.state.active_daw_processor.id == "protools_0"
     assert window.daw_controller.page.folder_tree.topLevelItem(0).text(0) == "Drums"
@@ -384,7 +384,7 @@ def test_pending_fetch_failure_reports_the_processor_that_started_it(
         raise RuntimeError("Temporary project is unavailable")
 
     monkeypatch.setattr(protools.ProToolsDawProcessor, "fetch", fail)
-    window.daw_controller.page.fetch_action.click()
+    window.daw_controller.page.fetch_action.trigger()
     def _disable_all_daws(dialog):
         _field(dialog._cfg_widgets, "protools_enabled").setChecked(False)
         dict(dialog._cfg_widgets["daw_processors.dawproject"])["dawproject_enabled"].setChecked(False)
@@ -420,7 +420,7 @@ def test_pending_fetch_uses_captured_temp_directory_and_retry_uses_edited_defaul
         return session
 
     monkeypatch.setattr(protools.ProToolsDawProcessor, "fetch", fetch)
-    window.daw_controller.page.fetch_action.click()
+    window.daw_controller.page.fetch_action.trigger()
     corrected = str(tmp_path / "new-scratch")
     _save_preferences(
         window, monkeypatch,
@@ -428,7 +428,7 @@ def test_pending_fetch_uses_captured_temp_directory_and_retry_uses_edited_defaul
     )
     assert not window.daw_controller.page.fetch_action.isEnabled()
     pending.pop().run()
-    window.daw_controller.page.fetch_action.click()
+    window.daw_controller.page.fetch_action.trigger()
     pending.pop().run()
 
     assert reads == [str(tmp_path / "temporary-projects"), corrected]
@@ -452,7 +452,7 @@ def test_pending_fetch_does_not_write_folders_to_a_replaced_target(
         return session
 
     monkeypatch.setattr(protools.ProToolsDawProcessor, "fetch", fetch)
-    window.daw_controller.page.fetch_action.click()
+    window.daw_controller.page.fetch_action.trigger()
     if change == "template":
         _save_preferences(
             window, monkeypatch,
