@@ -47,6 +47,7 @@ from .param_form import (
 from .templates_table import DawTemplatesTableWidget, TemplateTableSpec
 
 if TYPE_CHECKING:
+    from .ardour_prefs import ArdourTemplatesWidget
     from .cubase_prefs import CubaseTemplatesWidget
     from .logic_prefs import LogicTemplatesWidget
     from .reaper_prefs import ReaperTemplatesWidget
@@ -715,6 +716,8 @@ def attach_daw_prefs_widgets(
         return _attach_studiopro_prefs_widgets(pg, section_cfg, dp_widgets)
     if processor_id == "cubase":
         return _attach_cubase_prefs_widgets(pg, section_cfg, dp_widgets)
+    if processor_id == "ardour":
+        return _attach_ardour_prefs_widgets(pg, section_cfg, dp_widgets)
     return None
 
 
@@ -875,6 +878,34 @@ def _attach_cubase_prefs_widgets(
     pg._extra_help_widgets = extra_help  # type: ignore[attr-defined]
     pg._signal_chain_preview = cb_preview  # type: ignore[attr-defined]
     return cb_widget
+
+
+def _attach_ardour_prefs_widgets(
+    pg: QWidget,
+    section_cfg: dict[str, Any],
+    ar_widgets: list[tuple[str, QWidget]],
+) -> ArdourTemplatesWidget:
+    from .ardour_prefs import ArdourTemplatesWidget, build_ardour_trim_locked_row
+    from .protools_prefs import install_strip_silence_wiring
+    from .signal_chain_preview import build_ardour_signal_chain_preview
+
+    ar_widget = ArdourTemplatesWidget()
+    ar_widget.set_templates(section_cfg.get("ardour_templates", []))
+    cards = getattr(pg, "_section_cards", {})
+    session_local = bool(getattr(pg, "_session_local", False))
+    extra_help: list[QWidget] = [ar_widget]
+    _mount_daw_templates_table(pg, cards, ar_widget)
+    install_strip_silence_wiring(pg, ar_widgets, prefix="ardour_strip_")
+    ar_preview = build_ardour_signal_chain_preview(ar_widgets)
+    gain_card = cards.get("Gain Staging & Bus Calibration")
+    if gain_card is not None:
+        trim_row, trim_ed = build_ardour_trim_locked_row(session_local=session_local)
+        gain_card.add_row(trim_row, index=1)
+        gain_card.add_extra_widget(ar_preview)
+        extra_help.append(trim_ed)
+    pg._extra_help_widgets = extra_help  # type: ignore[attr-defined]
+    pg._signal_chain_preview = ar_preview  # type: ignore[attr-defined]
+    return ar_widget
 
 
 def build_config_pages(

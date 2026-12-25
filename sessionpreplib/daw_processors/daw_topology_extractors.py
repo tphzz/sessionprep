@@ -34,6 +34,7 @@ if TYPE_CHECKING:
     from cprlib import CprChannel, CprFolderNode, CprSession
     import songlib
 
+    from .ardour_xml import ArdourRoute, ArdourSession
     from .reaper_rpp import RppChunk, RppTrackNode
 
 log = logging.getLogger(__name__)
@@ -1301,6 +1302,218 @@ def extract_cubase_template_snapshot(cpr_path: str | Path) -> DawTemplateSnapsho
     return snap
 
 
+# ── Ardour ─────────────────────────────────────────────────────────────
+
+
+def _ardour_route_targets(
+    route: ArdourRoute,
+    bus_nid_by_name_lc: Mapping[str, str],
+    bus_nid_by_rid: Mapping[str, str],
+    master_name_lc: str,
+) -> tuple[str | None, tuple[str, ...], tuple[str, ...]]:
+    main_out: str | None = None
+    for tname in route.output_targets:
+        low = tname.strip().lower()
+        if low == master_name_lc or low == "master":
+            main_out = MASTER_NODE_ID
+            break
+        hit = bus_nid_by_name_lc.get(low)
+        if hit and hit != bus_nid_by_rid.get(route.route_id):
+            main_out = hit
+            break
+    act_sends: list[str] = []
+    parked_sends: list[str] = []
+    for snd in route.sends:
+        tgt = bus_nid_by_rid.get(snd.target_route_id)
+        if not tgt or tgt == MASTER_NODE_ID:
+            continue
+        (act_sends if snd.active else parked_sends).append(tgt)
+    return main_out, tuple(act_sends), tuple(parked_sends)
+
+
+@dataclass(frozen=True, slots=True)
+class _ArdourTopoCtx:
+    master_lc: str
+    bus_by_id: Mapping[str, ArdourRoute]
+    bus_nid_by_rid: Mapping[str, str]
+    bus_nid_by_name_lc: Mapping[str, str]
+    primary_ids: frozenset[str]
+    fx_ids: frozenset[str]
+    live_track_ids: frozenset[str]
+    track_fed_nids: frozenset[str]
+    vca_name_by_num: Mapping[int, str]
+    vca_controlled: dict[int, set[str]]
+
+
+def _ardour_group_nodes(
+    sess: ArdourSession,
+    ctx: _ArdourTopoCtx,
+) -> tuple[list[DawTemplateNode], set[str]]:
+    folder_nodes: list[DawTemplateNode] = []
+    claimed_bus_ids: set[str] = set()
+    for rg in sess.route_groups:
+        nid = f"group:{rg.group_id}"
+        sub_bus = ctx.bus_by_id.get(rg.subgroup_bus_id) if rg.subgroup_bus_id else None
+        if sub_bus is not None:
+            claimed_bus_ids.add(sub_bus.route_id)
+            out_nid, act_s, pk_s = _ardour_route_targets(sub_bus, ctx.bus_nid_by_name_lc, ctx.bus_nid_by_rid, ctx.master_lc)
+            for vn in sub_bus.vca_master_numbers:
+                ctx.vca_controlled.setdefault(vn, set()).add(nid)
+        else:
+            out_nid, act_s, pk_s = (MASTER_NODE_ID, (), ())
+        if rg.group_master_number > 0:
+            ctx.vca_controlled.setdefault(rg.group_master_number, set()).add(nid)
+        vca_lbl = ctx.vca_name_by_num.get(rg.group_master_number)
+        if not vca_lbl and sub_bus is not None and sub_bus.vca_master_numbers:
+            vca_lbl = ctx.vca_name_by_num.get(sub_bus.vca_master_numbers[0])
+        has_content = any(rid in ctx.live_track_ids for rid in rg.route_ids) or (nid in ctx.track_fed_nids)
+        folder_nodes.append(DawTemplateNode(
+            node_id=nid, name=rg.name or (sub_bus.name if sub_bus is not None else nid),
+            node_kind="routing_folder" if sub_bus is not None else "basic_folder",
+            input_bus=sub_bus.name if sub_bus is not None else None,
+            resolved_routing_target=nid if sub_bus is not None else MASTER_NODE_ID,
+            resolved_routing_label=sub_bus.name if sub_bus is not None else None,
+            main_output_target=out_nid, active_send_targets=act_s, parked_send_targets=pk_s,
+            vca_track=vca_lbl, has_preexisting_content=has_content,
+            raw_folder_type="routing" if sub_bus is not None else "basic",
+            bus_name=sub_bus.name if sub_bus is not None else "",
+            role_label="Group + Bus" if sub_bus is not None else "Route Group",
+        ))
+    return folder_nodes, claimed_bus_ids
+
+
+def _ardour_unclaimed_bus_nodes(
+    ctx: _ArdourTopoCtx,
+    claimed_bus_ids: set[str],
+) -> tuple[list[DawTemplateNode], list[DawTemplateNode]]:
+    primary_nodes: list[DawTemplateNode] = []
+    bus_nodes: list[DawTemplateNode] = []
+    for bus in sorted(ctx.bus_by_id.values(), key=lambda r: r.order):
+        if bus.route_id in claimed_bus_ids:
+            continue
+        nid = f"bus:{bus.route_id}"
+        out_nid, act_s, pk_s = _ardour_route_targets(bus, ctx.bus_nid_by_name_lc, ctx.bus_nid_by_rid, ctx.master_lc)
+        for vn in bus.vca_master_numbers:
+            ctx.vca_controlled.setdefault(vn, set()).add(nid)
+        vca_lbl = ctx.vca_name_by_num.get(bus.vca_master_numbers[0]) if bus.vca_master_numbers else None
+        is_fx = bus.route_id in ctx.fx_ids
+        is_primary = bus.route_id in ctx.primary_ids and not is_fx
+        is_par = (not is_fx) and (not is_primary) and (out_nid is not None) and (bus.fader_db <= -90.0 or bus.muted)
+        node = DawTemplateNode(
+            node_id=nid, name=bus.name or nid,
+            node_kind="routing_folder" if is_primary else ("fx_bus" if is_fx else "bus"),
+            input_bus=bus.name or None,
+            resolved_routing_target=nid if is_primary else None,
+            resolved_routing_label=bus.name if is_primary else None,
+            main_output_target=out_nid, active_send_targets=act_s, parked_send_targets=pk_s,
+            vca_track=vca_lbl, has_preexisting_content=(nid in ctx.track_fed_nids),
+            is_parallel_parked=is_par,
+            raw_folder_type="routing" if is_primary else "aux",
+            bus_name=bus.name or "",
+            role_label="Audio Bus" if is_primary else ("FX Bus" if is_fx else ("Parallel Bus" if is_par else "Submix Bus")),
+        )
+        (primary_nodes if is_primary else bus_nodes).append(node)
+    return primary_nodes, bus_nodes
+
+
+def _ardour_build_nodes(
+    sess: ArdourSession,
+) -> tuple[str, list[DawTemplateNode], list[DawTemplateNode], list[DawTemplateNode]]:
+    from .ardour_signal_flow import classify_ardour_buses
+
+    master = sess.master_route()
+    master_name = master.name if (master is not None and master.name) else "Master"
+    primary_ids, _downstream_ids, fx_ids = classify_ardour_buses(sess)
+    rg_by_bus_id = {rg.subgroup_bus_id: rg for rg in sess.route_groups if rg.subgroup_bus_id}
+    bus_by_id = {r.route_id: r for r in sess.routes if r.is_audio_bus}
+    bus_nid_by_rid: dict[str, str] = {}
+    bus_nid_by_name_lc: dict[str, str] = {}
+    for bus in bus_by_id.values():
+        rg = rg_by_bus_id.get(bus.route_id)
+        nid = f"group:{rg.group_id}" if rg is not None else f"bus:{bus.route_id}"
+        bus_nid_by_rid[bus.route_id] = nid
+        if bus.name.strip():
+            bus_nid_by_name_lc.setdefault(bus.name.strip().lower(), nid)
+    live_tracks = [r for r in sess.routes if not r.is_audio_bus and not r.is_master and not r.is_special]
+    live_track_ids = frozenset(r.route_id for r in live_tracks)
+    track_fed_nids: set[str] = set()
+    track_slaved_vcas: set[int] = set()
+    for trk in live_tracks:
+        track_slaved_vcas.update(n for n in trk.vca_master_numbers if n > 0)
+        for tname in trk.output_targets:
+            hit = bus_nid_by_name_lc.get(tname.strip().lower())
+            if hit:
+                track_fed_nids.add(hit)
+        for snd in trk.sends:
+            hit = bus_nid_by_rid.get(snd.target_route_id)
+            if hit:
+                track_fed_nids.add(hit)
+    vca_controlled: dict[int, set[str]] = {}
+    for v in sess.vcas:
+        for parent_v in v.master_numbers:
+            if parent_v > 0:
+                vca_controlled.setdefault(parent_v, set()).add(f"vca:{v.number}")
+    ctx = _ArdourTopoCtx(
+        master_lc=master_name.strip().lower(), bus_by_id=bus_by_id,
+        bus_nid_by_rid=bus_nid_by_rid, bus_nid_by_name_lc=bus_nid_by_name_lc,
+        primary_ids=frozenset(primary_ids), fx_ids=frozenset(fx_ids),
+        live_track_ids=live_track_ids, track_fed_nids=frozenset(track_fed_nids),
+        vca_name_by_num={v.number: v.name for v in sess.vcas}, vca_controlled=vca_controlled,
+    )
+    folder_nodes, claimed_bus_ids = _ardour_group_nodes(sess, ctx)
+    primary_nodes, bus_nodes = _ardour_unclaimed_bus_nodes(ctx, claimed_bus_ids)
+    folder_nodes.extend(primary_nodes)
+    vca_nodes = [
+        DawTemplateNode(
+            node_id=f"vca:{v.number}", name=v.name or f"VCA {v.number}", node_kind="vca",
+            vca_controlled_ids=tuple(sorted(ctx.vca_controlled.get(v.number, ()))),
+            is_prunable=(v.number not in track_slaved_vcas), role_label="VCA",
+        )
+        for v in sess.vcas
+    ]
+    return master_name, folder_nodes, bus_nodes, vca_nodes
+
+
+def extract_ardour_snapshot_from_session(sess: ArdourSession, ardour_path: str | Path) -> DawTemplateSnapshot:
+    """Build a :class:`DawTemplateSnapshot` from a parsed :class:`ArdourSession`."""
+    master_name, folder_nodes, bus_nodes, vca_nodes = _ardour_build_nodes(sess)
+    nodes_by_id: dict[str, DawTemplateNode] = {}
+    nodes_by_name: dict[str, DawTemplateNode] = {}
+    for nd in folder_nodes:
+        nodes_by_id[nd.node_id] = nd
+        nodes_by_name[nd.name.lower()] = nd
+    for nd in (*bus_nodes, *vca_nodes):
+        nodes_by_id[nd.node_id] = nd
+        nodes_by_name.setdefault(nd.name.lower(), nd)
+    return DawTemplateSnapshot(
+        daw_mode="ardour",
+        template_path=str(ardour_path),
+        master_name=master_name,
+        nodes_by_id=nodes_by_id,
+        nodes_by_name=nodes_by_name,
+        ordered_folder_ids=tuple(n.node_id for n in folder_nodes),
+        ordered_bus_ids=tuple(n.node_id for n in bus_nodes),
+        ordered_vca_ids=tuple(n.node_id for n in vca_nodes),
+        supports_deletion=True,
+    )
+
+
+def extract_ardour_template_snapshot(ardour_path: str | Path) -> DawTemplateSnapshot:
+    """Parse (or reuse cached) :class:`DawTemplateSnapshot` for an Ardour ``.ardour`` / ``.template`` file."""
+    from .ardour_xml import parse_ardour_file
+
+    path = Path(ardour_path)
+    sig = file_stat_signature(path)
+    if sig is not None:
+        cached = get_cached_template_snapshot("ardour_topo", sig)
+        if isinstance(cached, DawTemplateSnapshot):
+            return cached
+    snap = extract_ardour_snapshot_from_session(parse_ardour_file(path), path)
+    if sig is not None:
+        store_cached_template_snapshot("ardour_topo", sig, snap)
+    return snap
+
+
 # ── Unified Dispatcher ─────────────────────────────────────────────────
 
 
@@ -1311,6 +1524,7 @@ _MASTER_BY_DAW: dict[str, str] = {
     "logic": "Stereo Out",
     "studiopro": "Main",
     "cubase": "Stereo Out",
+    "ardour": "Master",
 }
 
 
@@ -1385,4 +1599,6 @@ def load_daw_template_snapshot(
         return extract_studiopro_template_snapshot(raw_path)
     if mode == "cubase":
         return extract_cubase_template_snapshot(raw_path)
+    if mode == "ardour":
+        return extract_ardour_template_snapshot(raw_path)
     return None

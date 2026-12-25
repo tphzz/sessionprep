@@ -18,6 +18,7 @@ from shiboken6 import isValid
 import soundfile as sf
 
 from sessionpreplib.monitor import DEFAULT_MONITOR_PAN_LAW, parse_monitor_pan_law_db
+from sessionpreplib.daw_processors.ardour_signal_flow import resolve_ardour_track_staging
 from sessionpreplib.daw_processors.cubase_signal_flow import resolve_cubase_track_staging
 from sessionpreplib.daw_processors.dawproject_signal_flow import resolve_dawproject_track_staging
 from sessionpreplib.daw_processors.protools_ptx import resolve_protools_track_staging
@@ -520,6 +521,10 @@ class StripSilencePreviewController(QObject):
         dp = self._state.active_daw_processor
         return dp is not None and str(getattr(dp, "id", "")).startswith("cubase")
 
+    def is_ardour_active(self) -> bool:
+        dp = self._state.active_daw_processor
+        return dp is not None and str(getattr(dp, "id", "")).startswith("ardour")
+
     def is_strip_silence_supported(self) -> bool:
         return (
             self.is_protools_active()
@@ -528,6 +533,7 @@ class StripSilencePreviewController(QObject):
             or self.is_logic_active()
             or self.is_studiopro_active()
             or self.is_cubase_active()
+            or self.is_ardour_active()
         )
 
     def _active_strip_key_prefix(self) -> str:
@@ -541,6 +547,8 @@ class StripSilencePreviewController(QObject):
             return "studiopro_strip_"
         if self.is_cubase_active():
             return "cubase_strip_"
+        if self.is_ardour_active():
+            return "ardour_strip_"
         return "protools_strip_"
 
     def _strip_scope(self, *, flat: dict[str, Any] | None = None) -> str:
@@ -701,6 +709,10 @@ class StripSilencePreviewController(QObject):
         if self.is_cubase_active():
             return self._resolve_clip_trim_gain_db(
                 session, trk, flat, prefix="cubase", default_ceiling=6.0, resolver=resolve_cubase_track_staging
+            )
+        if self.is_ardour_active():
+            return self._resolve_clip_trim_gain_db(
+                session, trk, flat, prefix="ardour", default_ceiling=6.0, resolver=resolve_ardour_track_staging
             )
         eff_pt_mode = resolve_effective_gain_mode(
             TRACK_GAIN_METHOD_CLIP, gain_staging_mode=session.effective_gain_staging_mode(),
@@ -1314,6 +1326,8 @@ class StripSilencePreviewController(QObject):
             section, key_prefix, label = "daw_processors.studiopro.", "studiopro_strip_", "Fender Studio Pro"
         elif self.is_cubase_active():
             section, key_prefix, label = "daw_processors.cubase.", "cubase_strip_", "Cubase / Nuendo"
+        elif self.is_ardour_active():
+            section, key_prefix, label = "daw_processors.ardour.", "ardour_strip_", "Ardour"
         else:
             section, key_prefix, label = "daw_processors.protools.", "protools_strip_", "Pro Tools"
         ov[f"{section}{key_prefix}threshold_db"] = params.threshold_db

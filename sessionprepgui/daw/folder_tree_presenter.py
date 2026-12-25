@@ -13,6 +13,10 @@ from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QTreeWidget, QTreeWidgetItem
 
 from sessionpreplib.daw_processor import is_repaired_transfer_track
+from sessionpreplib.daw_processors.ardour_signal_flow import (
+    REGION_GAIN_ARDOUR_MODES,
+    resolve_ardour_track_staging,
+)
 from sessionpreplib.daw_processors.cubase_signal_flow import (
     CLIP_GAIN_CUBASE_MODES,
     resolve_cubase_track_staging,
@@ -244,6 +248,8 @@ def _folder_bus_role_cell(
         return "Summing Stack", COLORS["text"]
     if mode == "dawproject":
         return "Submix Folder", COLORS["text"]
+    if mode == "ardour":
+        return "Group + Bus", COLORS["text"]
     return "Folder Bus", COLORS["text"]
 
 
@@ -334,6 +340,9 @@ def _folder_slot_cell(
     if mode == "cubase":
         has_bus = is_blank or bool(folder.get("bus_name") or (node and node.bus_name))
         return ("Bus: Pre-Gain", COLORS["clean"]) if (has_bus and stage_bus) else ("Folder + Group" if has_bus else "Plain Folder", COLORS["metadata"])
+    if mode == "ardour":
+        has_bus = is_blank or bool(folder.get("bus_name") or (node and node.bus_name))
+        return ("Bus: Input Trim", COLORS["clean"]) if (has_bus and stage_bus) else ("Group + Bus" if has_bus else "RouteGroup", COLORS["metadata"])
     return "\u2014", COLORS["dim"]
 
 
@@ -438,6 +447,15 @@ def _track_slot_cell(
             if opts["gain_mode"] in CLIP_GAIN_CUBASE_MODES:
                 return f"Clip Gain ({plan.clip_gain_db:+.1f} dB)", COLORS["metadata"]
             return (f"Pre-Gain ({plan.trim_gain_db:+.1f} dB)", COLORS["metadata"]) if opts["insert_track_trim"] else ("\u2014", COLORS["dim"])
+        if mode == "ardour":
+            plan = resolve_ardour_track_staging(
+                session, track, gain_mode=opts["gain_mode"],
+                apply_trim_gain=bool(opts["insert_track_trim"] and opts["apply_trim_gain"]),
+                fader_ceiling_db=float(opts["fader_ceiling_db"]),
+            )
+            if opts["gain_mode"] in REGION_GAIN_ARDOUR_MODES:
+                return f"Region Gain ({plan.clip_gain_db:+.1f} dB)", COLORS["metadata"]
+            return (f"Input Trim ({plan.trim_gain_db:+.1f} dB)", COLORS["metadata"]) if opts["insert_track_trim"] else ("\u2014", COLORS["dim"])
     except ValueError:
         return "Clip Gain", COLORS["metadata"]
     return "\u2014", COLORS["dim"]
@@ -508,6 +526,10 @@ def _track_routing_cell(
         if not opts.get("auto_route_folders", True):
             return f"\u2192 {master} (auto-route off)", COLORS["dim"]
         return (f"\u2192 Group: {target_lbl}", COLORS["text"]) if target_lbl else (f"\u2192 {master}", COLORS["text"])
+    if mode == "ardour":
+        if not opts.get("auto_route_folders", True):
+            return f"\u2192 {master} (auto-route off)", COLORS["dim"]
+        return (f"Auto-routed \u2192 {target_lbl} (AudioBus)", COLORS["text"]) if target_lbl else (f"\u2192 {master}", COLORS["text"])
     if mode == "logic":
         return f"\u2192 Stack: {fname}", COLORS["text"]
     if mode == "reaper":
@@ -600,6 +622,8 @@ def _downstream_bus_slot_cell(
     mode = ctx.mode
     if mode == "cubase":
         return "Pre-Gain", COLORS["metadata"]
+    if mode == "ardour":
+        return "Input Trim", COLORS["metadata"]
     if mode == "logic":
         return "Utility \u2192 Gain", COLORS["metadata"]
     if mode == "studiopro":

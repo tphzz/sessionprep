@@ -989,8 +989,8 @@ def test_authoritative_graph_keeps_launch_context_and_null_tpl_path_preserves_ot
     ctrl.dispose()
 
 
-def test_plain_fetch_qaction_and_six_daw_blank_project_disabled_parity(qapp, tmp_path):
-    """Phase 3 Fetch is a plain QAction (no split menu) and disables uniformly across all 6 Blank Project targets."""
+def test_plain_fetch_qaction_and_seven_daw_blank_project_disabled_parity(qapp, tmp_path):
+    """Phase 3 Fetch is a plain QAction (no split menu) and disables uniformly across all 7 Blank Project targets."""
     from PySide6.QtGui import QAction
     from sessionprepgui.daw.page import FETCH_ACTION_TOOLTIP, FETCH_BLANK_MODE_TOOLTIP
 
@@ -1008,6 +1008,7 @@ def test_plain_fetch_qaction_and_six_daw_blank_project_disabled_parity(qapp, tmp
         ("logic", "logic_enable_blank_project"),
         ("studiopro", "studiopro_enable_blank_project"),
         ("cubase", "cubase_enable_blank_project"),
+        ("ardour", "ardour_enable_blank_project"),
     ):
         daws_cfg[key][f"{key}_enabled"] = True
         daws_cfg[key][blank_flag] = True
@@ -1046,7 +1047,7 @@ def test_plain_fetch_qaction_and_six_daw_blank_project_disabled_parity(qapp, tmp
             assert page.fetch_action.toolTip() == FETCH_BLANK_MODE_TOOLTIP
     assert blank_seen == {
         "protools_blank", "dawproject_blank", "reaper_blank",
-        "logic_blank", "studiopro_blank", "cubase_blank",
+        "logic_blank", "studiopro_blank", "cubase_blank", "ardour_blank",
     }
     ctrl.dispose()
 

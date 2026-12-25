@@ -1,4 +1,4 @@
-"""Pure-Python declarative ParamSpec schemas for all six built-in DAW processors.
+"""Pure-Python declarative ParamSpec schemas for all built-in DAW processors.
 
 Zero third-party or binary DAW library imports (no ``ptxlib``, ``cprlib``,
 ``songlib``, ``logicxkit``, ``numpy``, or ``soundfile``) so loading and
@@ -686,6 +686,89 @@ _CUBASE_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
     ),
 )
 
+_ARDOUR_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
+    ParamSpec(
+        key="ardour_enable_blank_project",
+        type=bool,
+        default=True,
+        label="Enable Blank Project Choice",
+        description=(
+            "Expose a built-in zero-template 'Blank Ardour Project' target that synthesizes "
+            "a complete Ardour 7/8/9 .ardour session from scratch with AudioBus + RouteGroup pairs "
+            "auto-created from active SessionPrep groups."
+        ),
+    ),
+    ParamSpec(
+        key="ardour_track_gain_method",
+        type=str,
+        default=_TRACK_GAIN_METHOD_CLIP,
+        label="Track Gain Method",
+        description=(
+            "How pre-insert track gain is applied to Ardour audio tracks when Session Gain Staging "
+            "is Preserve Mix or Unity: native Region Gain (AudioRegion scale-amplitude, zero insert "
+            "slots, default) or built-in Pre-Insert Trim (Input Trim, \u00b120.0 dB, pre-Slot 1)."
+        ),
+        choices=[_TRACK_GAIN_METHOD_CLIP, _TRACK_GAIN_METHOD_TRIM],
+        choice_labels={
+            _TRACK_GAIN_METHOD_CLIP: "Region Gain (Native)",
+            _TRACK_GAIN_METHOD_TRIM: "Pre-Insert Trim (Built-in)",
+        },
+    ),
+    ParamSpec(
+        key="ardour_apply_trim_gain",
+        type=bool,
+        default=True,
+        label="Apply Gain to Input Trim (Bus / Track)",
+        description=(
+            "Write calibrated Peak-Capped RMS gain into built-in Input Trim on active AudioBuses "
+            "(and audio tracks when enabled). Uncheck to leave Input Trim at unity 0.0 dB."
+        ),
+        gui_hidden=True,
+    ),
+    ParamSpec(
+        key="ardour_stage_bus_faders",
+        type=bool,
+        default=True,
+        label="Stage Mix Buses (Signal Flow)",
+        description=(
+            "Compute and apply Signal Flow gain staging to active Ardour AudioBuses in the main "
+            "summing tree using built-in Input Trim and inverse bus faders (internal FX sends are "
+            "excluded from linear main summing)."
+        ),
+    ),
+    ParamSpec(
+        key="ardour_auto_route_folders",
+        type=bool,
+        default=True,
+        label="Auto-route Tracks to Folder Bus",
+        description=(
+            "Automatically route each added audio track's output to its assigned AudioBus "
+            "(or RouteGroup subgroup bus) instead of Master."
+        ),
+    ),
+    ParamSpec(
+        key="ardour_remove_empty_folders",
+        type=bool,
+        default=True,
+        label="Clean Up Unused Template Tracks",
+        description=(
+            "Prune unassigned template AudioBuses, empty RouteGroups, cascading downstream buses "
+            "left with zero surviving feeders, and unused VCAs on export while preserving Master, "
+            "Monitor/Auditioner routes, FX return buses, and active parallel sends."
+        ),
+    ),
+    ParamSpec(
+        key="ardour_apply_track_colors",
+        type=bool,
+        default=True,
+        label="Apply Track Colors from SessionPrep Groups",
+        description=(
+            "Write SessionPrep group RGB colors directly onto created Ardour audio tracks and "
+            "Blank Project AudioBus / RouteGroup pairs."
+        ),
+    ),
+)
+
 
 def dawproject_core_config_params() -> list[ParamSpec]:
     return list(_DAWPROJECT_CONFIG_PARAMS)
@@ -705,6 +788,10 @@ def studiopro_core_config_params() -> list[ParamSpec]:
 
 def cubase_core_config_params() -> list[ParamSpec]:
     return list(_CUBASE_CONFIG_PARAMS)
+
+
+def ardour_core_config_params() -> list[ParamSpec]:
+    return list(_ARDOUR_CONFIG_PARAMS)
 
 
 def default_daw_config_specs() -> tuple[tuple[str, str, list[ParamSpec]], ...]:
@@ -745,6 +832,13 @@ def default_daw_config_specs() -> tuple[tuple[str, str, list[ParamSpec]], ...]:
             _base_daw_params("cubase", "Cubase / Nuendo")
             + list(_CUBASE_CONFIG_PARAMS)
             + build_strip_silence_params("cubase_strip_"),
+        ),
+        (
+            "ardour",
+            "Ardour",
+            _base_daw_params("ardour", "Ardour")
+            + list(_ARDOUR_CONFIG_PARAMS)
+            + build_strip_silence_params("ardour_strip_"),
         ),
     )
 
@@ -804,7 +898,7 @@ def _first_daw_ceiling_for_spec(
             elif daw_id == "reaper":
                 if not str(item.get("template_path", "") or "").strip():
                     continue
-            elif daw_id in ("studiopro", "cubase"):
+            elif daw_id in ("studiopro", "cubase", "ardour"):
                 if not str(item.get("template_path") or item.get("path") or "").strip():
                     continue
             raw = item.get("fader_ceiling_db", default_db)
@@ -820,6 +914,7 @@ _DAW_CEILING_SPECS: tuple[tuple[str, float, float | None], ...] = (
     ("logic", 6.0, 6.0),
     ("studiopro", 10.0, 10.0),
     ("cubase", 6.0, 12.0),
+    ("ardour", 6.0, 12.0),
 )
 
 

@@ -1320,6 +1320,8 @@ class SessionPrepWindow(QMainWindow):
                 section = "daw_processors.studiopro"
             elif daw_key in ("cubase", "nuendo", "cubase / nuendo"):
                 section = "daw_processors.cubase"
+            elif daw_key == "ardour":
+                section = "daw_processors.ardour"
             else:
                 section = "daw_processors.protools"
             self._on_preferences(initial_preset_section=section)

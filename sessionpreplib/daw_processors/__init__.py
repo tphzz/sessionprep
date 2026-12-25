@@ -8,6 +8,7 @@ from ..daw_processor import DawProcessor
 from .config_specs import default_daw_config_params
 
 if TYPE_CHECKING:
+    from .ardour import ArdourDawProcessor
     from .cubase import CubaseDawProcessor
     from .dawproject import DawProjectDawProcessor
     from .logic import LogicDawProcessor
@@ -16,6 +17,7 @@ if TYPE_CHECKING:
     from .studiopro import StudioProDawProcessor
 
 __all__ = [
+    "ArdourDawProcessor",
     "CubaseDawProcessor",
     "DawProjectDawProcessor",
     "LogicDawProcessor",
@@ -55,6 +57,10 @@ def __getattr__(name: str) -> Any:
         from .cubase import CubaseDawProcessor
 
         value = CubaseDawProcessor
+    elif name == "ArdourDawProcessor":
+        from .ardour import ArdourDawProcessor
+
+        value = ArdourDawProcessor
     else:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     globals()[name] = value
@@ -63,6 +69,7 @@ def __getattr__(name: str) -> Any:
 
 def default_daw_processors() -> list[DawProcessor]:
     """Returns all built-in DAW processors (for config schema / preferences)."""
+    from .ardour import ArdourDawProcessor
     from .cubase import CubaseDawProcessor
     from .dawproject import DawProjectDawProcessor
     from .logic import LogicDawProcessor
@@ -77,6 +84,7 @@ def default_daw_processors() -> list[DawProcessor]:
         LogicDawProcessor(),
         StudioProDawProcessor(),
         CubaseDawProcessor(),
+        ArdourDawProcessor(),
     ]
 
 
@@ -91,6 +99,7 @@ def create_runtime_daw_processors(
     Blank Project instance). Processors disabled via their ``*_enabled`` config
     key are excluded unless requested for reconciling template state.
     """
+    from .ardour import ArdourDawProcessor
     from .cubase import CubaseDawProcessor
     from .dawproject import DawProjectDawProcessor
     from .logic import LogicDawProcessor
@@ -106,6 +115,7 @@ def create_runtime_daw_processors(
         LogicDawProcessor,
         StudioProDawProcessor,
         CubaseDawProcessor,
+        ArdourDawProcessor,
     ):
         for inst in cls.create_instances(flat_config):
             inst.configure(flat_config)

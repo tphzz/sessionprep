@@ -853,6 +853,36 @@ Cubase / Nuendo host limits: Native Event Volume Clip Gain `-96.0` to `+24.0 dB`
 - **Clean Project Window view & atomic commit:** Resets Project Window scroll and zoom to Track #1 / Bar 1 (best-effort on templates containing `WindowLayouts`) with tracks deselected, validates container framing and full session parseability, and publishes `<ProjectName>/` atomically with rollback safety and Batch Mode non-overwrite protection.
 - **Offline audit:** Rejects legacy pre-Cubase 12 32-bit RIFF `.cpr` files, corrupt containers, and templates without an output bus; surfaces non-blocking warnings for sample-rate mismatches, `>2 ch` tracks/buses, active Direct Routing Summing Mode, folder naming issues (`/` or duplicate paths), and flat templates without folders/groups.
 
+### 9.10 Ardour 7 / 8 / 9 Offline `.ardour` / `.template` Projects (Mix Templates & Blank Project Mode)
+
+Configured via `ardour_templates` (name, Ardour 7 / 8 / 9 `.ardour` session or `.template` session template path, and `fader_ceiling_db`, default `+6.0 dB`, range `0.0` to `+12.0 dB`) plus the built-in zero-donor **Blank Ardour Project** target (`ardour_enable_blank_project`, default `true`), which synthesizes a valid Ardour 7/8/9 XML session from scratch with `AudioBus + RouteGroup` pairs auto-created from active SessionPrep groups. Saves to `<project_dir>/<ProjectName>/<ProjectName>.ardour` with staged WAVs in `<ProjectName>/interchange/<ProjectName>/audiofiles/`.
+
+#### Track Gain Method & built-in Input Trim (`ardour_track_gain_method`)
+
+Ardour host limits: Native Region Gain `-96.0` to `+24.0 dB` (continuous float), Track/Bus Fader `-144.0` to per-template `fader_ceiling_db` (up to `+12.0 dB`, `+6.0 dB` default), built-in pre-Slot 1 Input Trim `-20.0` to `+20.0 dB` (zero third-party plugins, never blocked by Slot 1 LV2/VST3/AU/CLAP inserts), and Ardour's fixed `-3.0 dB` equal-power pan law. Session Gain Staging (`Preserve Mix` / `Unity` / `Off`) governs fader offsets and bypass:
+
+| Method | Track Pre-Insert Gain | Track Fader (`Preserve Mix` / `Unity` / `Off`) | Notes |
+|---|---|---|---|
+| `clip_gain` *(default)* | Native Region Gain (`+g`, float) | Exact inverse (`-g`) / `0.0 dB` / `0.0 dB` | Zero plugins on audio tracks |
+| `trim` | Built-in Input Trim (`+g`, pre-Slot 1) | Inverse (`-g`) / `0.0 dB` / `0.0 dB` | Uses Ardour's built-in Input Trim (`±20.0 dB`) ahead of Slot 1 inserts |
+
+| Parameter | Default | Choices | Description |
+|---|---|---|---|
+| `ardour_enable_blank_project` | `true` | bool | Expose built-in zero-donor `Blank Ardour Project` target with auto-created `AudioBus` + `RouteGroup` pairs from SessionPrep groups |
+| `ardour_track_gain_method` | `clip_gain` | `clip_gain`, `trim` | Per-DAW pre-insert track gain mechanism (`Region Gain (Native)` vs. `Pre-Insert Trim (Built-in)`) |
+| `ardour_apply_trim_gain` *(CLI/config only)* | `true` | bool | Write calibrated Signal Flow gain into built-in Input Trim on active AudioBuses and tracks (always enabled in GUI; configurable via CLI/config) |
+| `ardour_stage_bus_faders` | `true` | bool | Compute and apply Signal Flow gain staging across active `AudioBus` chains and cascading VCAs using Ardour's `-3.0 dB` pan law (`Mono to Stereo`, `Equal Power Stereo`, `Stereo Balance`) and built-in Input Trim + inverse bus faders |
+| `ardour_auto_route_folders` | `true` | bool | Automatically route added audio tracks to their assigned `RouteGroup`'s subgroup `AudioBus` or directly assigned `AudioBus` |
+| `ardour_remove_empty_folders` | `true` | bool | Prune unassigned template `AudioBus`es, empty `RouteGroup`s, and unused VCAs on export while preserving FX return buses, existing track/MIDI feeders, and active routing |
+| `ardour_apply_track_colors` | `true` | bool | Write SessionPrep group RGB colors onto created audio tracks and Blank Project `AudioBus` / `RouteGroup` pairs |
+
+#### Media staging, routing, Strip Silence & template audit
+
+- **Automatic sample-rate / bit-depth matching, `interchange/` staging & polyphase SRC:** In Blank Project Mode or on clean Mix Templates containing zero pre-existing audio regions, SessionPrep automatically sets the session sample rate (`44.1 / 48 / 88.2 / 96 / 176.4 / 192 kHz`) and native audio format (`16-bit`, `24-bit`, or `32-bit float`) to match incoming stems so standard WAVs copy bit-identically into `<ProjectName>/interchange/<ProjectName>/audiofiles/` with zero resampling. Mixed-rate outliers and templates containing existing audio preserve the template sample rate, copy template `interchange/` and `plugins/` sidecars, and polyphase-resample mismatched tracks via SessionPrep's shared Kaiser resampler (keeping floating-point sources in 32-bit `FLOAT`).
+- **RouteGroup / AudioBus routing, cascading VCAs & orphan pruning (`ardour_remove_empty_folders`):** Resolves `RouteGroup`s (with or without linked `subgroup-bus`), primary `AudioBus`es, cascading VCA chains (preventing double VCA attenuation when a bus chain already shares a VCA with its `RouteGroup` and syncing VCA `val-ctrl` snapshots on patched bus faders), and flat templates (`Top Level (Master)`). In Mix Template mode, `ardour_remove_empty_folders` (enabled by default) prunes unassigned buses, empty `RouteGroup`s, and unused VCAs while preserving FX return buses and active routing.
+- **Non-destructive Strip Silence (`ardour_strip_*`):** Slices quiet gaps into non-destructive `<Region>` subclips sharing the staged source WAV in `interchange/`, complete with exact superclock boundaries, uniform Region Gain, and `<FadeIn>` / `<FadeOut>` automation envelopes.
+- **Offline audit:** Supports Ardour 7, 8, and 9 (`version >= 7000`); cleanly rejects legacy Ardour `<= 6` (`version < 7000`), Harrison Mixbus sessions/templates, corrupt XML, and templates missing a `Master` bus (`MasterOut`). Surfaces non-blocking warnings for sample-rate resampling, `>2 ch` tracks/buses, duplicate casefolded `AudioBus` or `RouteGroup` names, flat 0-bus/0-group templates, and `.template` `plugins/` sidecars.
+
 ---
 
 ## 10. Preferences, Sessions, Workspace Folders & Logging

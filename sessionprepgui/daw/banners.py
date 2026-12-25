@@ -121,6 +121,14 @@ def summarize_audit_warning(warning: str) -> str:
         return "Duplicate folder path"
     if "no user folder tracks or group channels" in lc:
         return "No template folders or groups"
+    if "duplicate template audiobus name" in lc:
+        return "Duplicate AudioBus name"
+    if "duplicate template routegroup name" in lc:
+        return "Duplicate RouteGroup name"
+    if "no audiobuses or routegroups" in lc:
+        return "No template buses or groups"
+    if "plugin state sidecars in plugins/" in lc:
+        return "Plugin sidecars in plugins/"
     first = re.split(r"\s+\u2014\s+|\s+-\s+|;\s+|\.\s+", text, maxsplit=1)[0].strip().rstrip(".")
     return first if len(first) <= 52 else f"{first[:49].rstrip()}\u2026"
 
@@ -163,8 +171,8 @@ def format_compact_gain_mode(daw_mode: str, opts: Mapping[str, Any]) -> str:
     if gs_mode == GAIN_STAGING_OFF:
         return "Gain: Off"
     eff = str(opts.get("gain_mode", ""))
-    clip_lbl = "Item" if daw_mode == "reaper" else ("Region" if daw_mode == "logic" else "Clip")
-    trim_lbl = "Pre-Gain" if daw_mode == "cubase" else "Trim"
+    clip_lbl = "Item" if daw_mode == "reaper" else ("Region" if daw_mode in ("logic", "ardour") else "Clip")
+    trim_lbl = "Pre-Gain" if daw_mode == "cubase" else ("Input Trim" if daw_mode == "ardour" else "Trim")
     mapping = {
         "clip_gain_and_fader": f"{clip_lbl} + Fader",
         "clip_gain_unity": f"{clip_lbl} (Unity)",
@@ -181,10 +189,11 @@ def format_full_gain_mode_label(daw_mode: str, opts: Mapping[str, Any]) -> str:
     if gs_mode == GAIN_STAGING_OFF:
         return "Off (0.0 dB pre-insert & faders)"
     eff = str(opts.get("gain_mode", ""))
-    clip_lbl = "Item Gain" if daw_mode == "reaper" else ("Region Gain" if daw_mode == "logic" else "Clip Gain")
+    clip_lbl = "Item Gain" if daw_mode == "reaper" else ("Region Gain" if daw_mode in ("logic", "ardour") else "Clip Gain")
     trim_lbl = (
         "Channel Strip Pre-Gain" if daw_mode == "cubase"
-        else ("Pre-Insert Trim" if daw_mode == "studiopro" else "Slot 1 Trim")
+        else ("Input Trim (Built-in)" if daw_mode == "ardour"
+              else ("Pre-Insert Trim" if daw_mode == "studiopro" else "Slot 1 Trim"))
     )
     mapping = {
         "clip_gain_and_fader": f"{clip_lbl} + Inverse Fader",

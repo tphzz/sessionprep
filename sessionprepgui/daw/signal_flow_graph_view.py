@@ -113,6 +113,8 @@ def _role_badge(role: str, node: dict[str, Any], *, daw_mode: str = "protools") 
     if role == "blocked":
         if daw_mode == "cubase":
             return "PRE-GAIN BLOCKED", COLORS["problems"]
+        if daw_mode == "ardour":
+            return "INPUT TRIM BLOCKED", COLORS["problems"]
         return ("SLOT 1 BLOCKED" if daw_mode in ("dawproject", "reaper", "logic", "studiopro") else "SLOT A BLOCKED"), COLORS["problems"]
     if node.get("is_overridden"):
         diff = _safe_float(node.get("recommended_fader_db")) - _safe_float(node.get("auto_fader_db"))
@@ -160,12 +162,14 @@ def _card_metric_lines(
         if abs(baked) >= 0.05 and abs(cg) < 0.05 and abs(ltrim) < 0.05:
             lbl, src_v = "Bk / Fdr", _fmt_num(baked, signed=True)
         elif abs(ltrim) >= 0.05 or (daw_mode == "dawproject" and abs(cg) < 0.05):
-            lbl = "Pre / Fdr" if daw_mode == "cubase" else "S1 / Fdr"
+            lbl = "Pre / Fdr" if daw_mode == "cubase" else ("Trim / Fdr" if daw_mode == "ardour" else "S1 / Fdr")
             src_v = _fmt_num(ltrim, signed=True)
         elif daw_mode == "reaper":
             lbl, src_v = "IG / Fdr", _fmt_num(cg, signed=True)
         elif daw_mode == "logic":
             lbl, src_v = "RG / Fdr", f"{int(round(cg)):+d}"
+        elif daw_mode == "ardour":
+            lbl, src_v = "RG / Fdr", _fmt_num(cg, signed=True)
         else:
             lbl, src_v = "CG / Fdr", _fmt_num(cg, signed=True)
         return [
@@ -203,7 +207,7 @@ def _card_metric_lines(
         FILE_COLOR_PEAK_CAPPED.name() if role == "terminal"
         else (_OVERRIDE_BORDER if (node.get("is_overridden") or abs(net_val) > 0.15) else COLORS["clean"])
     )
-    trim_row_lbl = "Pre" if daw_mode == "cubase" else ("S1" if is_slot1 else "Slot A")
+    trim_row_lbl = "Pre" if daw_mode == "cubase" else ("Trim" if daw_mode == "ardour" else ("S1" if is_slot1 else "Slot A"))
     return [
         ("In", _fmt_pair(in_pk, in_rms, rms_off), COLORS["metadata"]),
         (trim_row_lbl, trim_txt, trim_col),
@@ -263,7 +267,8 @@ class _NodeCardItem(QGraphicsRectItem):
             slot_lbl = (
                 "Pre-Gain"
                 if self._daw_mode == "cubase"
-                else ("Slot 1" if self._daw_mode in ("dawproject", "reaper", "logic", "studiopro") else "Slot A")
+                else ("Input Trim" if self._daw_mode == "ardour"
+                      else ("Slot 1" if self._daw_mode in ("dawproject", "reaper", "logic", "studiopro") else "Slot A"))
             )
             lines.append(f"{slot_lbl}: {n['slot_a_trim_plugin']} ({_fmt_num(n.get('recommended_trim_db', 0.0), signed=True)} dB)")
         if n.get("active_inserts"):
@@ -533,6 +538,46 @@ def _build_edge_path(src: GraphLayoutNode, dst: GraphLayoutNode, edge: GraphLayo
     return path, arrow
 
 
+_GRAPH_COLUMN_REPLACEMENTS: dict[str, tuple[tuple[str, str], ...]] = {
+    "dawproject": (("SUBGROUP AUXES", "SUBMIX BUSES"), ("STEM AUXES", "STEM BUSES")),
+    "reaper": (
+        ("SUBGROUP AUXES", "SUBMIX BUSES"),
+        ("STEM AUXES", "STEM BUSES"),
+        ("ROUTING FOLDERS", "FOLDER TRACKS"),
+    ),
+    "logic": (
+        ("ROUTING FOLDERS", "SUMMING STACKS"),
+        ("SUBGROUP AUXES", "AUX BUSES"),
+        ("STEM AUXES", "STEM BUSES"),
+        ("MASTER", "STEREO OUT"),
+    ),
+    "studiopro": (
+        ("ROUTING FOLDERS", "BUS FOLDERS"),
+        ("SUBGROUP AUXES", "GROUP / FX BUSES"),
+        ("STEM AUXES", "STEM BUSES"),
+        ("MASTER", "MAIN"),
+    ),
+    "cubase": (
+        ("ROUTING FOLDERS", "FOLDER BUSES"),
+        ("SUBGROUP AUXES", "GROUP BUSES"),
+        ("STEM AUXES", "STEM BUSES"),
+        ("MASTER", "STEREO OUT"),
+    ),
+    "ardour": (
+        ("ROUTING FOLDERS", "GROUP & AUDIO BUSES"),
+        ("SUBGROUP AUXES", "SUBGROUP BUSES"),
+        ("STEM AUXES", "STEM BUSES"),
+    ),
+}
+
+
+def _graph_column_title(title: str, daw_mode: str) -> str:
+    col_title = title
+    for src, dst in _GRAPH_COLUMN_REPLACEMENTS.get(daw_mode, ()):
+        col_title = col_title.replace(src, dst)
+    return col_title
+
+
 class SignalFlowGraphView(QWidget):
     """Auto-routed Signal Flow DAG widget with zoom toolbar, path highlight, and node editing."""
 
@@ -657,33 +702,7 @@ class SignalFlowGraphView(QWidget):
         hdr_font.setPointSizeF(7.5)
         hdr_font.setBold(True)
         for _col, title, cx, _cw in layout.columns:
-            col_title = title
-            if daw_mode in ("dawproject", "reaper"):
-                col_title = col_title.replace("SUBGROUP AUXES", "SUBMIX BUSES").replace("STEM AUXES", "STEM BUSES")
-            if daw_mode == "reaper":
-                col_title = col_title.replace("ROUTING FOLDERS", "FOLDER TRACKS")
-            elif daw_mode == "logic":
-                col_title = (
-                    col_title.replace("ROUTING FOLDERS", "SUMMING STACKS")
-                    .replace("SUBGROUP AUXES", "AUX BUSES")
-                    .replace("STEM AUXES", "STEM BUSES")
-                    .replace("MASTER", "STEREO OUT")
-                )
-            elif daw_mode == "studiopro":
-                col_title = (
-                    col_title.replace("ROUTING FOLDERS", "BUS FOLDERS")
-                    .replace("SUBGROUP AUXES", "GROUP / FX BUSES")
-                    .replace("STEM AUXES", "STEM BUSES")
-                    .replace("MASTER", "MAIN")
-                )
-            elif daw_mode == "cubase":
-                col_title = (
-                    col_title.replace("ROUTING FOLDERS", "FOLDER BUSES")
-                    .replace("SUBGROUP AUXES", "GROUP BUSES")
-                    .replace("STEM AUXES", "STEM BUSES")
-                    .replace("MASTER", "STEREO OUT")
-                )
-            lbl = QGraphicsSimpleTextItem(col_title)
+            lbl = QGraphicsSimpleTextItem(_graph_column_title(title, daw_mode))
             lbl.setFont(hdr_font)
             lbl.setBrush(QBrush(QColor(COLORS["metadata"])))
             lbl.setPos(cx, 12.0)

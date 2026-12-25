@@ -85,6 +85,7 @@ _TRIM_SHORT_TAG = {
     "Channel Input Trim": "InFX",
     "Mixtool": "Mxt",
     "Channel Pre-Gain": "Pre",
+    "Input Trim": "Trim",
 }
 _PILL_WRAP_WIDTH = 640
 _PILL_UNWRAP_WIDTH = 664
@@ -424,6 +425,8 @@ def _tier_heading(
             return "TIER 1 \u00b7 BUS FOLDERS"
         if daw_mode == "cubase":
             return "TIER 1 \u00b7 FOLDER GROUP BUSES"
+        if daw_mode == "ardour":
+            return "TIER 1 \u00b7 GROUP & AUDIO BUSES"
         return "TIER 1 \u00b7 ROUTING FOLDERS"
     if tier == 3:
         if daw_mode in ("logic", "cubase"):
@@ -431,7 +434,7 @@ def _tier_heading(
         if daw_mode == "studiopro":
             return "TIER 3 \u00b7 MIX BUS & MAIN"
         return "TIER 3 \u00b7 MIX BUS & MASTER"
-    if daw_mode in ("dawproject", "reaper", "logic", "studiopro", "cubase"):
+    if daw_mode in ("dawproject", "reaper", "logic", "studiopro", "cubase", "ardour"):
         if daw_mode == "logic":
             bus_title = "AUX & STEM BUSES"
             trim_lbl = "Slot 1 Utility \u2192 Gain"
@@ -441,6 +444,9 @@ def _tier_heading(
         elif daw_mode == "cubase":
             bus_title = "GROUP & STEM BUSES"
             trim_lbl = "Channel Strip Pre-Gain"
+        elif daw_mode == "ardour":
+            bus_title = "SUBGROUP & STEM BUSES"
+            trim_lbl = "Input Trim"
         else:
             bus_title = "SUBMIX & STEM BUSES" if daw_mode == "reaper" else "SUBMIX BUSES"
             trim_lbl = "Slot 1 Trim"
@@ -638,6 +644,8 @@ def _node_notes(node: dict[str, Any], *, staging_enabled: bool = True, daw_mode:
                 tag = ""
             if daw_mode == "cubase" and trim_plug == "Channel Pre-Gain":
                 parts.append(f"Pre-Gain{tag}: {_format_db(_safe_float(node.get('recommended_trim_db')), signed=True)}")
+            elif daw_mode == "ardour" and trim_plug == "Input Trim":
+                parts.append(f"Input Trim{tag}: {_format_db(_safe_float(node.get('recommended_trim_db')), signed=True)}")
             else:
                 slot_lbl = (
                     "InputFX"
@@ -1073,7 +1081,7 @@ class SignalFlowPanel(QWidget):
         trim_plugin: str = "",
     ) -> None:
         """Configure DAW-specific terminology, Slot 1 vs. Slot A / InputFX / Pre-Gain headers, and fader ceiling."""
-        self._daw_mode = daw_mode if daw_mode in ("dawproject", "reaper", "logic", "studiopro", "cubase") else "protools"
+        self._daw_mode = daw_mode if daw_mode in ("dawproject", "reaper", "logic", "studiopro", "cubase", "ardour") else "protools"
         caps = capabilities_for_mode(self._daw_mode)
         self._fader_ceiling_db = float(fader_ceiling_db) if math.isfinite(float(fader_ceiling_db)) else 12.0
         self._apply_trim_gain = bool(apply_trim_gain)
@@ -1081,14 +1089,20 @@ class SignalFlowPanel(QWidget):
         self._trim_plugin = str(trim_plugin or "").strip().lower()
         col3_hdr = self.table.horizontalHeaderItem(3)
         if col3_hdr is not None:
-            col3_hdr.setText("Pre-Gain" if self._daw_mode == "cubase" else f"{self._effective_slot_label()} Trim")
+            if self._daw_mode == "cubase":
+                col3_hdr.setText("Pre-Gain")
+            elif self._daw_mode == "ardour":
+                col3_hdr.setText("Input Trim")
+            else:
+                col3_hdr.setText(f"{self._effective_slot_label()} Trim")
         self.active_only_cb.setToolTip(
             "Hide silent or -\u221e dB parked submix buses"
-            if self._daw_mode in ("dawproject", "reaper", "logic", "studiopro", "cubase")
+            if self._daw_mode in ("dawproject", "reaper", "logic", "studiopro", "cubase", "ardour")
             else "Hide silent or -\u221e dB parked parallel aux tracks"
         )
         if self.stack.currentIndex() == _STACK_EMPTY:
-            self.empty_title.setText(f"Assign at least one track to a {caps.display_name} folder")
+            art = "an" if caps.display_name[:1].lower() in "aeiou" else "a"
+            self.empty_title.setText(f"Assign at least one track to {art} {caps.display_name} folder")
 
     def _open_bus_override_dialog(self, bus_name: str) -> None:
         if self._last_graph is None or not self._staging_enabled:
@@ -1189,7 +1203,8 @@ class SignalFlowPanel(QWidget):
         self.reset_all_btn.setEnabled(False)
         if assigned_count <= 0:
             daw_label = capabilities_for_mode(self._daw_mode).display_name
-            self.empty_title.setText(f"Assign at least one track to a {daw_label} template folder")
+            art = "an" if daw_label[:1].lower() in "aeiou" else "a"
+            self.empty_title.setText(f"Assign at least one track to {art} {daw_label} template folder")
             self.empty_detail.setText(
                 "Drag tracks into Routing Folders or click Auto-Assign to enable offline Signal Flow preview."
             )
@@ -1471,8 +1486,8 @@ class SignalFlowPanel(QWidget):
             trim_lbl = "Calibrated" if self._apply_trim_gain else "Unity 0.0 dB"
             spec_line = f"Trim: {trim_lbl} \u00b7 Ceiling: +{self._fader_ceiling_db:.1f} dB \u00b7 Pan law: {pan_law:.1f} dB"
             write_line = caps.write_safety_note
-        elif self._daw_mode in ("reaper", "logic", "studiopro", "cubase"):
-            slot_repl = "Pre-Gain" if self._daw_mode == "cubase" else "Slot 1"
+        elif self._daw_mode in ("reaper", "logic", "studiopro", "cubase", "ardour"):
+            slot_repl = "Pre-Gain" if self._daw_mode == "cubase" else ("Input Trim" if self._daw_mode == "ardour" else "Slot 1")
             headline = headline.replace("busses", "buses").replace("Slot A", slot_repl)
             pan_suffix = " (comp)" if (graph_dict.get("pan_law_compensated") and pan_law < 0.0) else ""
             spec_line = (
@@ -1556,7 +1571,7 @@ class SignalFlowPanel(QWidget):
         slot_lbl = self._effective_slot_label()
         summary_display = (
             summary.replace("busses", "buses").replace("Slot A", slot_lbl)
-            if self._daw_mode in ("dawproject", "reaper", "logic", "studiopro", "cubase")
+            if self._daw_mode in ("dawproject", "reaper", "logic", "studiopro", "cubase", "ardour")
             else summary
         )
         self._balance_lbl.setText(f"{glyph}  {summary_display}")
@@ -1810,7 +1825,7 @@ class SignalFlowPanel(QWidget):
             return
         if self._daw_mode == "reaper" and self._gain_mode in ("clip_gain_and_fader", "clip_gain_unity", ""):
             leaf_pre_lbl = "IG"
-        elif self._daw_mode == "logic" and self._gain_mode in ("clip_gain_and_fader", "clip_gain_unity", ""):
+        elif self._daw_mode in ("logic", "ardour") and self._gain_mode in ("clip_gain_and_fader", "clip_gain_unity", ""):
             leaf_pre_lbl = "RG"
         elif self._daw_mode == "cubase" and self._gain_mode not in (
             "clip_gain_and_fader",
@@ -1818,7 +1833,7 @@ class SignalFlowPanel(QWidget):
             "",
         ):
             leaf_pre_lbl = "Pre-Gain"
-        elif self._daw_mode in ("dawproject", "reaper", "logic", "studiopro") and self._gain_mode not in (
+        elif self._daw_mode in ("dawproject", "reaper", "logic", "studiopro", "ardour") and self._gain_mode not in (
             "clip_gain_and_fader",
             "clip_gain_unity",
         ):

@@ -23,7 +23,7 @@ from sessionpreplib.signal_flow import (
 class DawUiCapabilities:
     """UI presentation and capability descriptors for one DAW processor family."""
 
-    mode: str  # "protools" | "dawproject" | "reaper" | "logic" | "studiopro" | "cubase" | "basic"
+    mode: str  # "protools" | "dawproject" | "reaper" | "logic" | "studiopro" | "cubase" | "ardour" | "basic"
     display_name: str
     enriched_tree: bool
     supports_signal_flow: bool
@@ -55,6 +55,10 @@ class DawUiCapabilities:
             if m in (GAIN_MODE_TRIM_AND_FADER, GAIN_MODE_TRIM_UNITY):
                 return "Pre-Gain"
             return "Clip Gain"
+        if self.mode == "ardour":
+            if m in (GAIN_MODE_TRIM_AND_FADER, GAIN_MODE_TRIM_UNITY):
+                return "Input Trim"
+            return "Region Gain"
         if self.mode == "dawproject":
             if m in (GAIN_MODE_CLIP_AND_FADER, GAIN_MODE_CLIP_UNITY):
                 return "Clip Gain"
@@ -74,6 +78,8 @@ class DawUiCapabilities:
             return ["Folder / Track", "Bus / Role", col2, col3]
         if self.mode == "cubase":
             return ["Folder / Track", "Bus / Role", "Pre-Gain (Channel Strip)", col3]
+        if self.mode == "ardour":
+            return ["Group / Bus / Track", "Bus / Role", "Input Trim (Built-in)", col3]
         if self.mode == "dawproject":
             return ["Folder / Track", "Bus / Role", "Slot 1 Trim (VST3)", col3]
         if self.mode == "protools":
@@ -167,6 +173,20 @@ _CAPABILITIES_BY_MODE: dict[str, DawUiCapabilities] = {
         write_safety_note="Atomic .cpr write + Audio/ WAV staging.",
         supports_blank_project=True,
     ),
+    "ardour": DawUiCapabilities(
+        mode="ardour",
+        display_name="Ardour",
+        enriched_tree=True,
+        supports_signal_flow=True,
+        supports_strip_silence=True,
+        slot_label="Input Trim",
+        bus_plural="buses",
+        default_gain_col_label="Region Gain",
+        strip_prefix="ardour_strip_",
+        config_section_prefix="daw_processors.ardour.",
+        write_safety_note="Atomic .ardour write + interchange/ WAV staging.",
+        supports_blank_project=True,
+    ),
     "basic": DawUiCapabilities(
         mode="basic",
         display_name="DAW",
@@ -200,6 +220,8 @@ def daw_mode_for_processor(processor: Any) -> str:
         return "studiopro"
     if pid.startswith("cubase"):
         return "cubase"
+    if pid.startswith("ardour"):
+        return "ardour"
     return "basic"
 
 
@@ -219,6 +241,7 @@ _HIDDEN_ALWAYS_TRUE_TRIM_KEYS: tuple[str, ...] = (
     "logic_apply_trim_gain",
     "studiopro_apply_trim_gain",
     "cubase_apply_trim_gain",
+    "ardour_apply_trim_gain",
 )
 
 _HIDDEN_DEFAULT_PAN_LAW_DB: dict[str, float] = {

@@ -421,7 +421,7 @@ class SessionAssemblyPage(QWidget):
         self.right_tabs.tabBar().setVisible(enriched)
         self.ptx_summary_bar.setVisible(enriched)
         self.no_donor_banner.collapse()
-        if mode not in ("dawproject", "reaper", "logic", "studiopro", "cubase"):
+        if mode not in ("dawproject", "reaper", "logic", "studiopro", "cubase", "ardour"):
             self.no_donor_banner.hide()
         if mode != "protools":
             self.rollback_banner.hide()

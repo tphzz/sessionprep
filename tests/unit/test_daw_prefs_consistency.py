@@ -35,12 +35,12 @@ def qapp():
     return QApplication.instance() or QApplication([])
 
 
-def test_all_six_daw_prefs_share_identical_top_section_and_regular_headers(qapp):
+def test_all_seven_daw_prefs_share_identical_top_section_and_regular_headers(qapp):
     assert PROTOOLS_PTSL_UI_ENABLED is False
     cfg = build_defaults()
     dlg = PreferencesDialog(cfg, initial_preset_section="daw_processors.protools")
     try:
-        expected_ids = ["protools", "dawproject", "reaper", "logic", "studiopro", "cubase"]
+        expected_ids = ["protools", "dawproject", "reaper", "logic", "studiopro", "cubase", "ardour"]
         assert [dp.id for dp in default_daw_processors()] == expected_ids
 
         for dp_id in expected_ids:
@@ -234,14 +234,14 @@ def _card_row_labels(card: Any) -> list[str]:
     return labels
 
 
-def test_all_six_daw_prefs_share_identical_four_cards_and_common_row_positions(qapp):
+def test_all_seven_daw_prefs_share_identical_four_cards_and_common_row_positions(qapp):
     from PySide6.QtWidgets import QCheckBox, QComboBox, QLabel
     from sessionprepgui.prefs.param_form import SliderSpinWidget
 
     cfg = build_defaults()
     dlg = PreferencesDialog(cfg, initial_preset_section="daw_processors.protools")
     try:
-        for dp_id in ("protools", "dawproject", "reaper", "logic", "studiopro", "cubase"):
+        for dp_id in ("protools", "dawproject", "reaper", "logic", "studiopro", "cubase", "ardour"):
             sec_key = f"daw_processors.{dp_id}"
             page = dlg._preset_stack.widget(
                 dlg._preset_page_index[id(dlg._preset_items[sec_key])]
@@ -309,7 +309,8 @@ def test_all_six_daw_prefs_share_identical_four_cards_and_common_row_positions(q
             # Locked controls carry Fixed badge, disabled editor, disabled Reset, active Help
             fixed_badges = page.findChildren(QLabel, "paramFixedBadge")
             expected_locked = {
-                "protools": 1, "dawproject": 1, "reaper": 1, "logic": 2, "studiopro": 0, "cubase": 1,
+                "protools": 1, "dawproject": 1, "reaper": 1, "logic": 2,
+                "studiopro": 0, "cubase": 1, "ardour": 1,
             }[dp_id]
             assert len(fixed_badges) == expected_locked
             for locked_ed in page._extra_help_widgets[1:]:
@@ -401,6 +402,7 @@ def test_session_config_locked_rows_show_fixed_subtext_and_hidden_params_roundtr
             ("reaper", "Fixed by REAPER"),
             ("logic", "Fixed by Logic Pro"),
             ("cubase", "Fixed by Cubase / Nuendo"),
+            ("ardour", "Fixed by Ardour"),
         ):
             pg = pages[f"daw_processors.{dp_id}"]
             subs = [lbl.text() for lbl in pg.findChildren(QLabel, "paramRowSubtext") if not lbl.isHidden()]
@@ -530,7 +532,7 @@ def test_all_daw_prefs_comboboxes_open_downwards_regardless_of_selected_index(qa
     dlg.show()
     qapp.processEvents()
     try:
-        for dp_id in ("protools", "dawproject", "reaper", "logic", "studiopro", "cubase"):
+        for dp_id in ("protools", "dawproject", "reaper", "logic", "studiopro", "cubase", "ardour"):
             sec_key = f"daw_processors.{dp_id}"
             item = dlg._preset_items[sec_key]
             dlg._preset_tree.setCurrentItem(item)

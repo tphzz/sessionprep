@@ -182,14 +182,15 @@ def template_audit_requires_async(
         if sig is None or has_cached_template_snapshot("logic", (False, sig)):
             return False
     else:
-        ext_map = {
-            "cubase": ".cpr",
-            "studiopro": ".song",
-            "reaper": ".rpp",
-            "dawproject": ".dawproject",
+        ext_map: dict[str, tuple[str, ...]] = {
+            "cubase": (".cpr",),
+            "studiopro": (".song",),
+            "reaper": (".rpp",),
+            "dawproject": (".dawproject",),
+            "ardour": (".ardour", ".template"),
         }
-        expected_ext = ext_map.get(kind)
-        if expected_ext and path.suffix.lower() != expected_ext:
+        expected_exts = ext_map.get(kind)
+        if expected_exts and path.suffix.lower() not in expected_exts:
             return False
         sig_file = file_stat_signature(path)
         if sig_file is None:

@@ -14,6 +14,7 @@ Static preflight and gain staging only — no compression, limiting, saturation,
   - **Fender Studio Pro (`.song`):** Studio Pro 8 `.song` mix templates or built-in zero-donor Blank Project mode — native Clip Gain, built-in Channel Input Trim (`InputFX`), and stock PreSonus `Mixtool`
   - **Logic Pro (`.logicx`):** Logic Pro 12.3.1+ / 13+ mix templates or built-in Blank Project mode — native Region Gain and built-in Apple `Utility → Gain`
   - **REAPER (`.rpp`):** `.rpp` mix templates or built-in Blank Project mode — zero third-party plugins
+  - **Ardour (`.ardour` / `.template`):** Ardour 7, 8, and 9 mix templates or built-in zero-donor Blank Project mode — native Region Gain and built-in Input Trim (`±20 dB`), zero third-party plugins
   - **DAWproject (`.dawproject`):** Bitwig Studio and other compatible hosts
   - **Any DAW:** Optional prepared WAVs and fader reports
 

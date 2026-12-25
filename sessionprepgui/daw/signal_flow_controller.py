@@ -13,6 +13,8 @@ from typing import Any
 from PySide6.QtCore import QObject, QThread, QTimer, Signal, Slot
 from shiboken6 import isValid
 
+from sessionpreplib.daw_processors.ardour import ArdourDawProcessor
+from sessionpreplib.daw_processors.ardour_signal_flow import normalize_ardour_gain_mode
 from sessionpreplib.daw_processors.cubase import CubaseDawProcessor
 from sessionpreplib.daw_processors.cubase_signal_flow import normalize_cubase_gain_mode
 from sessionpreplib.daw_processors.daw_topology_extractors import load_daw_template_snapshot
@@ -300,10 +302,46 @@ class SignalFlowWorker(QThread):
             raise RuntimeError("No assigned tracks to simulate in Cubase / Nuendo Signal Flow.")
         return graph
 
+    def _run_ardour_preview(self, cb: Callable[[int, int, str], None]) -> Any:
+        is_blank = bool(self._options.get("is_blank_project", False))
+        proc = ArdourDawProcessor(
+            instance_id=self.processor_id,
+            template_path="" if is_blank else str(self._template_path),
+            fader_ceiling_db=float(self._options.get("fader_ceiling_db", 6.0)),
+            is_blank_project=is_blank,
+        )
+        self._apply_preview_config_overrides((
+            ("track_gain_method", "ardour_track_gain_method"),
+            ("stage_bus_faders", "ardour_stage_bus_faders"),
+            ("auto_route_folders", "ardour_auto_route_folders"),
+            ("remove_empty_folders", "ardour_remove_empty_folders"),
+            ("apply_track_colors", "ardour_apply_track_colors"),
+        ))
+        if "track_gain_method" not in self._options and "gain_mode" in self._options:
+            self._session.config["ardour_track_gain_method"] = self._options["gain_mode"]
+        ar_state: dict[str, Any] = {
+            "folders": self._folders,
+            "assignments": self._assignments,
+            "bus_fader_overrides": self._bus_overrides,
+        }
+        if self._track_order:
+            ar_state["track_order"] = self._track_order
+        self._session.daw_state[self.processor_id] = ar_state
+        graph = proc.preview_signal_flow(
+            self._session,
+            progress_cb=cb,
+            cancel_cb=self.isInterruptionRequested,
+        )
+        if graph is None:
+            raise RuntimeError("No assigned tracks to simulate in Ardour Signal Flow.")
+        return graph
+
     def _run_preview(self) -> Any:
         cb = lambda cur, tot, nm: self.progress.emit(  # noqa: E731
             cur, tot, f"Summing signal flow — evaluating {tot} nodes ({cur} / {tot}) · {nm}…"
         )
+        if self.daw_kind == "ardour":
+            return self._run_ardour_preview(cb)
         if self.daw_kind == "cubase":
             return self._run_cubase_preview(cb)
         if self.daw_kind == "studiopro":
@@ -385,6 +423,7 @@ class SignalFlowController(QObject):
         get_lp_options: Callable[[], dict[str, Any]] | None = None,
         get_sp_options: Callable[[], dict[str, Any]] | None = None,
         get_cb_options: Callable[[], dict[str, Any]] | None = None,
+        get_ar_options: Callable[[], dict[str, Any]] | None = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
@@ -397,6 +436,7 @@ class SignalFlowController(QObject):
         self._get_lp_options = get_lp_options
         self._get_sp_options = get_sp_options
         self._get_cb_options = get_cb_options
+        self._get_ar_options = get_ar_options
 
         self._worker: SignalFlowWorker | None = None
         self._current_snapshot: DawTemplateSnapshot | None = None
@@ -501,6 +541,10 @@ class SignalFlowController(QObject):
         dp = self._state.active_daw_processor
         return dp if isinstance(dp, CubaseDawProcessor) else None
 
+    def active_ardour_processor(self) -> ArdourDawProcessor | None:
+        dp = self._state.active_daw_processor
+        return dp if isinstance(dp, ArdourDawProcessor) else None
+
     def active_signal_flow_processor(
         self,
     ) -> (
@@ -510,6 +554,7 @@ class SignalFlowController(QObject):
         | LogicDawProcessor
         | StudioProDawProcessor
         | CubaseDawProcessor
+        | ArdourDawProcessor
         | None
     ):
         dp = self._state.active_daw_processor
@@ -524,6 +569,7 @@ class SignalFlowController(QObject):
                     LogicDawProcessor,
                     StudioProDawProcessor,
                     CubaseDawProcessor,
+                    ArdourDawProcessor,
                 ),
             )
             else None
@@ -543,7 +589,22 @@ class SignalFlowController(QObject):
             return "studiopro"
         if isinstance(dp, CubaseDawProcessor):
             return "cubase"
+        if isinstance(dp, ArdourDawProcessor):
+            return "ardour"
         return "basic"
+
+    def _default_ardour_options(self) -> dict[str, Any]:
+        ar = self.active_ardour_processor()
+        return {
+            "gain_mode": normalize_ardour_gain_mode(None),
+            "insert_track_trim": False,
+            "apply_trim_gain": True,
+            "stage_bus_faders": True,
+            "auto_route_folders": True,
+            "remove_empty_folders": True,
+            "fader_ceiling_db": float(ar.fader_ceiling_db) if ar else 6.0,
+            "is_blank_project": bool(ar.is_blank_project) if ar else False,
+        }
 
     def _default_cubase_options(self) -> dict[str, Any]:
         cb = self.active_cubase_processor()
@@ -560,6 +621,8 @@ class SignalFlowController(QObject):
 
     def _active_options(self) -> dict[str, Any]:
         mode = self.active_daw_mode()
+        if mode == "ardour":
+            return self._get_ar_options() if self._get_ar_options is not None else self._default_ardour_options()
         if mode == "cubase":
             return self._get_cb_options() if self._get_cb_options is not None else self._default_cubase_options()
         if mode == "studiopro":
@@ -626,11 +689,11 @@ class SignalFlowController(QObject):
     def _sync_panel_daw_context(self) -> dict[str, Any]:
         mode = self.active_daw_mode()
         opts = self._active_options()
-        default_ceil = 6.0 if mode in ("dawproject", "logic", "cubase") else (10.0 if mode == "studiopro" else 12.0)
+        default_ceil = 6.0 if mode in ("dawproject", "logic", "cubase", "ardour") else (10.0 if mode == "studiopro" else 12.0)
         ceil = float(opts.get("fader_ceiling_db", default_ceil))
         topo = self._current_topology
         has_cal = bool(getattr(topo, "has_calibrated_donor", False))
-        if mode in ("reaper", "logic", "studiopro", "cubase"):
+        if mode in ("reaper", "logic", "studiopro", "cubase", "ardour"):
             eff_apply = bool(opts.get("apply_trim_gain", True))
         elif mode == "dawproject":
             eff_apply = bool(opts.get("apply_trim_gain", True)) and has_cal
@@ -654,7 +717,7 @@ class SignalFlowController(QObject):
                 return None
             raw = (dp.template_path or "").strip()
             return Path(raw) if raw else None
-        if isinstance(dp, (ReaperDawProcessor, LogicDawProcessor, StudioProDawProcessor, CubaseDawProcessor)):
+        if isinstance(dp, (ReaperDawProcessor, LogicDawProcessor, StudioProDawProcessor, CubaseDawProcessor, ArdourDawProcessor)):
             if dp.is_blank_project:
                 return None
             raw = (dp.template_path or "").strip()
@@ -676,7 +739,7 @@ class SignalFlowController(QObject):
             return bool(opts.get("remove_unused_buses", True)), True
         if mode == "logic":
             return bool(opts.get("hide_unused_stacks", True)), True
-        if mode in ("studiopro", "cubase"):
+        if mode in ("studiopro", "cubase", "ardour"):
             return bool(opts.get("remove_empty_folders", True)), bool(opts.get("auto_route_folders", True))
         return bool(opts.get("remove_empty_folders", True)), True
 
@@ -1105,7 +1168,9 @@ class SignalFlowController(QObject):
             else (tpl_path is not None and tpl_path.is_file())
         )
         if not is_blank and not tpl_exists:
-            if isinstance(dp, CubaseDawProcessor):
+            if isinstance(dp, ArdourDawProcessor):
+                detail = f"Could not locate .ardour / .template file '{tpl_path or dp.name}'. Check the template path in Ardour preferences."
+            elif isinstance(dp, CubaseDawProcessor):
                 detail = f"Could not locate .cpr template '{tpl_path or dp.name}'. Check the template path in Cubase / Nuendo preferences."
             elif isinstance(dp, StudioProDawProcessor):
                 detail = f"Could not locate .song template '{tpl_path or dp.name}'. Check the template path in Fender Studio Pro preferences."

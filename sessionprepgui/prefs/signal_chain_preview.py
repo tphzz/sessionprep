@@ -710,6 +710,94 @@ def build_cubase_signal_chain_preview(
     return preview
 
 
+def compute_ardour_signal_chain(
+    *,
+    gain_mode: str = TRACK_GAIN_METHOD_CLIP,
+    insert_track_trim: bool | None = None,
+    apply_trim_gain: bool = True,
+    stage_bus_faders: bool = True,
+    preserve_balance: bool = True,
+    gain_staging_mode: str | None = None,
+) -> list[tuple[str, bool]]:
+    """Return unified 5-stage ``[(stage_label, is_active), ...]`` for Ardour gain staging."""
+    gs_mode = gain_staging_mode or (GAIN_STAGING_PRESERVE_MIX if preserve_balance else GAIN_STAGING_UNITY)
+    gs_off = gs_mode == GAIN_STAGING_OFF
+    eff_preserve = gs_mode == GAIN_STAGING_PRESERVE_MIX
+    method = normalize_track_gain_method(gain_mode, default=TRACK_GAIN_METHOD_CLIP)
+    mode = resolve_effective_gain_mode(method, gain_staging_mode=gs_mode)
+    eff_insert_trim = (
+        (mode in ("trim_and_fader", "trim_unity"))
+        if insert_track_trim is None
+        else ((bool(insert_track_trim) or mode in ("trim_and_fader", "trim_unity")) and not gs_off)
+    )
+
+    if gs_off:
+        track_stage = ("Input Trim (off)" if method == TRACK_GAIN_METHOD_TRIM else "Region Gain (off)", False)
+    elif mode in ("clip_gain_and_fader", "clip_gain_unity"):
+        track_stage = ("Region Gain (+g)", True)
+    elif eff_insert_trim and apply_trim_gain:
+        track_stage = ("Input Trim (+g)", True)
+    elif eff_insert_trim:
+        track_stage = ("Input Trim (0 dB)", True)
+    else:
+        track_stage = ("Input Trim (off)", False)
+
+    if mode == "clip_gain_and_fader" or (mode == "trim_and_fader" and eff_insert_trim and apply_trim_gain):
+        fader_stage = ("Track Fader (\u2212g)", True)
+    else:
+        fader_stage = ("Track Fader (0 dB)", False)
+
+    bus_stage = _unified_mix_bus_stage(
+        pan_label="\u22123.0 dB Pan Law",
+        trim_label="Input Trim",
+        stage_bus_faders=stage_bus_faders,
+        gs_off=gs_off,
+        eff_preserve=eff_preserve,
+        apply_trim_gain=apply_trim_gain,
+    )
+    return [
+        ("Source WAV", True),
+        track_stage,
+        ("Track Inserts", True),
+        fader_stage,
+        bus_stage,
+    ]
+
+
+def build_ardour_signal_chain_preview(
+    widgets: list[tuple[str, QWidget]],
+) -> SignalChainPreviewWidget:
+    """Create and live-wire the Ardour Gain Staging Signal Chain Preview strip."""
+    by_key = dict(widgets)
+    preview = SignalChainPreviewWidget("Live Ardour Signal Chain")
+    method_w = by_key.get("ardour_track_gain_method")
+    bus_w = by_key.get("ardour_stage_bus_faders")
+
+    def refresh() -> None:
+        if not shiboken6.isValid(preview):
+            return
+        method = (
+            str(method_w.currentData() or TRACK_GAIN_METHOD_CLIP)
+            if isinstance(method_w, QComboBox) and shiboken6.isValid(method_w)
+            else TRACK_GAIN_METHOD_CLIP
+        )
+        bus = bus_w.isChecked() if isinstance(bus_w, QCheckBox) and shiboken6.isValid(bus_w) else True
+        gs_mode = preview.gain_staging_mode_active()
+        preview.set_stages(
+            compute_ardour_signal_chain(
+                gain_mode=method,
+                stage_bus_faders=bus,
+                gain_staging_mode=gs_mode,
+            )
+        )
+        preview.set_gain_staging_caption(gs_mode)
+
+    preview._refresh_cb = refresh
+    _connect_preview_signals([method_w, bus_w], refresh)
+    refresh()
+    return preview
+
+
 def build_dawproject_signal_chain_preview(
     widgets: list[tuple[str, QWidget]],
 ) -> SignalChainPreviewWidget:

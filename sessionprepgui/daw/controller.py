@@ -20,6 +20,10 @@ from shiboken6 import isValid
 from sessionpreplib.config import flatten_structured_config
 from sessionpreplib.daw_processor import is_repaired_transfer_track
 from sessionpreplib.daw_processors import create_runtime_daw_processors
+from sessionpreplib.daw_processors.ardour_signal_flow import (
+    REGION_GAIN_ARDOUR_MODES,
+    normalize_ardour_gain_mode,
+)
 from sessionpreplib.daw_processors.cubase_signal_flow import (
     CLIP_GAIN_CUBASE_MODES,
     normalize_cubase_gain_mode,
@@ -81,6 +85,7 @@ from .banners import (
     format_full_gain_mode_label,
 )
 from .capabilities import (
+    capabilities_for_mode,
     coerce_gui_daw_config,
     graph_has_full_fingerprints,
 )
@@ -162,6 +167,7 @@ class SessionAssemblyController(QObject):
             get_lp_options=self._logic_options,
             get_sp_options=self._studiopro_options,
             get_cb_options=self._cubase_options,
+            get_ar_options=self._ardour_options,
             parent=self,
         )
         self.strip_ctrl = StripSilencePreviewController(
@@ -363,6 +369,8 @@ class SessionAssemblyController(QObject):
             self.edit_daw_config_requested.emit("Fender Studio Pro")
         elif mode == "cubase":
             self.edit_daw_config_requested.emit("Cubase / Nuendo")
+        elif mode == "ardour":
+            self.edit_daw_config_requested.emit("Ardour")
         else:
             self.edit_daw_config_requested.emit("Pro Tools")
             self.edit_protools_config_requested.emit()
@@ -521,7 +529,33 @@ class SessionAssemblyController(QObject):
             "is_blank_project": bool(cb.is_blank_project) if cb is not None else False,
         }
 
+    def _ardour_options(self, *, flat: dict[str, Any] | None = None) -> dict[str, Any]:
+        flat = coerce_gui_daw_config(self._state.flat_config() if flat is None else flat)
+        ar = self.signal_flow_ctrl.active_ardour_processor()
+        gs_mode = self._state.gain_staging_mode
+        preserve = gs_mode == GAIN_STAGING_PRESERVE_MIX
+        method = self._read_track_gain_method(flat, "ardour", default=TRACK_GAIN_METHOD_CLIP)
+        eff_mode = resolve_effective_gain_mode(
+            normalize_ardour_gain_mode(method), gain_staging_mode=gs_mode,
+        )
+        return {
+            "track_gain_method": method,
+            "gain_mode": eff_mode,
+            "gain_staging_mode": gs_mode,
+            "preserve_balance": preserve,
+            "insert_track_trim": eff_mode in (GAIN_MODE_TRIM_AND_FADER, GAIN_MODE_TRIM_UNITY),
+            "apply_trim_gain": True,
+            "stage_bus_faders": (gs_mode != GAIN_STAGING_OFF) and bool(flat.get("ardour_stage_bus_faders", True)),
+            "auto_route_folders": bool(flat.get("ardour_auto_route_folders", True)),
+            "remove_empty_folders": bool(flat.get("ardour_remove_empty_folders", True)),
+            "apply_track_colors": bool(flat.get("ardour_apply_track_colors", True)),
+            "fader_ceiling_db": float(ar.fader_ceiling_db) if ar is not None else 6.0,
+            "is_blank_project": bool(ar.is_blank_project) if ar is not None else False,
+        }
+
     def _active_mode_options(self, mode: str, *, flat: dict[str, Any] | None = None) -> dict[str, Any]:
+        if mode == "ardour":
+            return self._ardour_options(flat=flat)
         if mode == "cubase":
             return self._cubase_options(flat=flat)
         if mode == "studiopro":
@@ -537,7 +571,7 @@ class SessionAssemblyController(QObject):
     def _mode_can_shift(self, mode: str, opts: dict[str, Any]) -> bool:
         if mode == "dawproject":
             return self._dawproject_can_shift(opts)
-        if mode in ("reaper", "logic", "studiopro", "cubase"):
+        if mode in ("reaper", "logic", "studiopro", "cubase", "ardour"):
             return bool(opts["stage_bus_faders"]) and (
                 opts["gain_mode"] == "clip_gain_and_fader"
                 or (opts["apply_trim_gain"] and opts["insert_track_trim"] and opts["gain_mode"] == "trim_and_fader")
@@ -567,7 +601,7 @@ class SessionAssemblyController(QObject):
         can_shift = (
             not is_stale
             and self._mode_can_shift(mode, self._active_mode_options(mode))
-            if mode in ("protools", "dawproject", "reaper", "logic", "studiopro", "cubase")
+            if mode in ("protools", "dawproject", "reaper", "logic", "studiopro", "cubase", "ardour")
             else False
         )
         raw_shift = (graph_dict or {}).get("leaf_fader_shift_db", 0.0) if (can_shift and isinstance(graph_dict, dict)) else 0.0
@@ -579,7 +613,7 @@ class SessionAssemblyController(QObject):
 
     def _update_leaf_balance_footer(self, graph_dict: dict[str, Any] | None) -> None:
         mode = self.signal_flow_ctrl.active_daw_mode()
-        if mode not in ("protools", "dawproject", "reaper", "logic", "studiopro", "cubase") or not isinstance(graph_dict, dict):
+        if mode not in ("protools", "dawproject", "reaper", "logic", "studiopro", "cubase", "ardour") or not isinstance(graph_dict, dict):
             self.page.set_leaf_balance_summary("")
             return
         if self.signal_flow_ctrl.active_graph_stale_reasons(graph_dict):
@@ -593,6 +627,7 @@ class SessionAssemblyController(QObject):
             or (mode == "logic" and opts["gain_mode"] in REGION_GAIN_LOGIC_MODES)
             or (mode == "studiopro" and opts["gain_mode"] in CLIP_GAIN_STUDIOPRO_MODES)
             or (mode == "cubase" and opts["gain_mode"] in CLIP_GAIN_CUBASE_MODES)
+            or (mode == "ardour" and opts["gain_mode"] in REGION_GAIN_ARDOUR_MODES)
         )
         nodes = graph_dict.get("nodes") or {}
         leaf_sums: list[float] = []
@@ -615,6 +650,8 @@ class SessionAssemblyController(QObject):
         sum_txt = "0.0 dB" if abs(const_sum) < 0.05 else f"{const_sum:+.1f} dB"
         if mode == "cubase" and not uses_clip:
             pre_lbl = "pre-gain"
+        elif mode == "ardour":
+            pre_lbl = "region gain" if uses_clip else "input trim"
         elif mode == "studiopro" and not uses_clip:
             pre_lbl = "pre-insert trim"
         else:
@@ -687,6 +724,7 @@ class SessionAssemblyController(QObject):
                 "logic": ("Track Stacks", "Auto-stacks from SessionPrep groups"),
                 "studiopro": ("Folders", "Zero-donor auto-folders"),
                 "cubase": ("Folders", "Zero-donor auto-folders"),
+                "ardour": ("Buses & Groups", "Zero-donor AudioBus + RouteGroup pairs"),
             }
             lbl, val = blank_details.get(mode, ("Folders", "Auto-folders from SessionPrep groups"))
             return "", lbl, val
@@ -883,6 +921,40 @@ class SessionAssemblyController(QObject):
         ))
         self.page.set_summary_text(summary, tip)
 
+    def _sync_ardour_summary(
+        self, *, opts: dict[str, Any] | None = None, flat: dict[str, Any] | None = None,
+    ) -> None:
+        if self.signal_flow_ctrl.active_daw_mode() != "ardour":
+            return
+        opts = self._ardour_options(flat=flat) if opts is None else opts
+        is_blank = bool(opts["is_blank_project"])
+        gs_off = opts.get("gain_staging_mode") == GAIN_STAGING_OFF
+        self.page.set_setup_gain_column_label(
+            capabilities_for_mode("ardour").gain_column_label(opts["gain_mode"])
+        )
+        bus_tok, bus_detail = format_compact_bus_token(opts, can_trim_bus=True)
+        prune_tok, prune_lbl, prune_detail = self._cleanup_summary_token_and_row(
+            "ardour", opts, self.signal_flow_ctrl.current_topology,
+        )
+        extra_toks, extra_details = self._shared_summary_extras(flat=flat)
+        mode_tok = format_compact_gain_mode("ardour", opts)
+        bus_trim_tok = None if (gs_off or mode_tok.startswith("Input Trim")) else "Input Trim"
+        summary, tip = build_compact_daw_summary(CompactSummarySpec(
+            target_title="Ardour (Blank)" if is_blank else "Ardour (.ardour)",
+            is_blank_project=is_blank,
+            mode_token=mode_tok,
+            mode_detail=format_full_gain_mode_label("ardour", opts),
+            tokens=tuple(t for t in (bus_trim_tok, bus_tok, prune_tok, *extra_toks) if t),
+            detail_rows=(
+                ("Bus Trim", "Input Trim (Built-in \u00b7 \u00b120 dB)"),
+                ("Bus Staging", bus_detail),
+                (prune_lbl, prune_detail),
+                ("Media", "interchange/<Project>/audiofiles/"),
+                *extra_details,
+            ),
+        ))
+        self.page.set_summary_text(summary, tip)
+
     def _refresh_active_daw_summary_text(
         self, *, opts: dict[str, Any] | None = None, flat: dict[str, Any] | None = None,
     ) -> None:
@@ -897,6 +969,8 @@ class SessionAssemblyController(QObject):
             self._sync_studiopro_summary(opts=opts, flat=flat)
         elif mode == "cubase":
             self._sync_cubase_summary(opts=opts, flat=flat)
+        elif mode == "ardour":
+            self._sync_ardour_summary(opts=opts, flat=flat)
         elif mode == "protools":
             self._refresh_protools_summary_text(opts=opts, flat=flat)
 
@@ -913,6 +987,7 @@ class SessionAssemblyController(QObject):
             or _is_logic_processor(proc)
             or _is_studiopro_processor(proc)
             or _is_cubase_processor(proc)
+            or _is_ardour_processor(proc)
         ):
             return
         if not session.transfer_manifest:
@@ -939,7 +1014,7 @@ class SessionAssemblyController(QObject):
             if self.signal_flow_ctrl.current_topology is None:
                 self.sync_protools_ui_mode()
                 if (
-                    self.signal_flow_ctrl.active_daw_mode() in ("reaper", "logic", "studiopro", "cubase")
+                    self.signal_flow_ctrl.active_daw_mode() in ("reaper", "logic", "studiopro", "cubase", "ardour")
                     or bool(getattr(self._state.active_daw_processor, "is_blank_project", False))
                 ) and self._state.session.transfer_manifest:
                     self.populate_folder_tree()
@@ -950,7 +1025,7 @@ class SessionAssemblyController(QObject):
                     self.signal_flow_ctrl.recheck_staleness()
                 if self.audit_ctrl.is_prewarming or self.audit_ctrl.ready is None:
                     mode = self.signal_flow_ctrl.active_daw_mode()
-                    if mode in ("dawproject", "reaper", "logic", "studiopro", "cubase"):
+                    if mode in ("dawproject", "reaper", "logic", "studiopro", "cubase", "ardour"):
                         self.audit_ctrl.refresh(mode)
                 self.populate_folder_tree()
                 self._refresh_active_daw_summary_text()
@@ -977,10 +1052,11 @@ class SessionAssemblyController(QObject):
         lp = self.signal_flow_ctrl.active_logic_processor()
         sp = self.signal_flow_ctrl.active_studiopro_processor()
         cb = self.signal_flow_ctrl.active_cubase_processor()
-        is_blank = any(bool(p.is_blank_project) for p in (pt, dp, rp, lp, sp, cb) if p is not None)
+        ar = self.signal_flow_ctrl.active_ardour_processor()
+        is_blank = any(bool(p.is_blank_project) for p in (pt, dp, rp, lp, sp, cb, ar) if p is not None)
         self.page.set_daw_mode(mode, is_blank_project=is_blank)
         self.page.edit_config_btn.setEnabled(self._state.session is not None)
-        if mode not in ("dawproject", "reaper", "logic", "studiopro", "cubase"):
+        if mode not in ("dawproject", "reaper", "logic", "studiopro", "cubase", "ardour"):
             self.audit_ctrl.reset()
         if mode == "basic":
             self._last_leaf_shift_db = 0.0
@@ -998,6 +1074,7 @@ class SessionAssemblyController(QObject):
             "logic": self._sync_logic_summary,
             "studiopro": self._sync_studiopro_summary,
             "cubase": self._sync_cubase_summary,
+            "ardour": self._sync_ardour_summary,
         }
         if mode in summary_dispatch:
             self._sync_offline_template_mode(mode, summary_dispatch[mode])
@@ -1066,6 +1143,7 @@ class SessionAssemblyController(QObject):
                 and not _is_logic_processor(proc)
                 and not _is_studiopro_processor(proc)
                 and not _is_cubase_processor(proc)
+                and not _is_ardour_processor(proc)
             ):
                 self.page.set_offline_not_ready_notice("")
             return
@@ -1087,7 +1165,7 @@ class SessionAssemblyController(QObject):
     def _refresh_dawproject_readiness(self) -> None:
         """Refresh compact toolbar readiness badge & audit/recovery banner for offline-audited DAWs."""
         mode = self.signal_flow_ctrl.active_daw_mode()
-        if mode in ("dawproject", "reaper", "logic", "studiopro", "cubase"):
+        if mode in ("dawproject", "reaper", "logic", "studiopro", "cubase", "ardour"):
             self.audit_ctrl.refresh(mode)
         else:
             self.audit_ctrl.reset()
@@ -1111,6 +1189,11 @@ class SessionAssemblyController(QObject):
         """Refresh compact toolbar readiness badge & audit/recovery banner for Cubase / Nuendo."""
         if _is_cubase_processor(self._state.active_daw_processor):
             self.audit_ctrl.refresh("cubase")
+
+    def _refresh_ardour_readiness(self) -> None:
+        """Refresh compact toolbar readiness badge & audit/recovery banner for Ardour."""
+        if _is_ardour_processor(self._state.active_daw_processor):
+            self.audit_ctrl.refresh("ardour")
 
     # ── DAW processor configuration & template bindings ──────────────────
 
@@ -1239,6 +1322,7 @@ class SessionAssemblyController(QObject):
             or _is_logic_processor(self._state.active_daw_processor)
             or _is_studiopro_processor(self._state.active_daw_processor)
             or _is_cubase_processor(self._state.active_daw_processor)
+            or _is_ardour_processor(self._state.active_daw_processor)
         ) and bool(getattr(self._state.active_daw_processor, "is_blank_project", False))
         p.fetch_action.setEnabled(has_processor and not is_auto_blank)
         p.fetch_action.setToolTip(FETCH_BLANK_MODE_TOOLTIP if is_auto_blank else FETCH_ACTION_TOOLTIP)
@@ -1305,6 +1389,8 @@ class SessionAssemblyController(QObject):
             label = "Checking Fender Studio Pro song\u2026"
         elif _is_cubase_processor(processor):
             label = "Checking Cubase / Nuendo project\u2026"
+        elif _is_ardour_processor(processor):
+            label = "Checking Ardour session / template\u2026"
         else:
             label = "Connecting\u2026"
         self.page.daw_check_label.setText(label)
@@ -1343,6 +1429,8 @@ class SessionAssemblyController(QObject):
                 self._refresh_studiopro_readiness()
             elif _is_cubase_processor(worker._processor):
                 self._refresh_cubase_readiness()
+            elif _is_ardour_processor(worker._processor):
+                self._refresh_ardour_readiness()
             else:
                 self.page.daw_check_label.setText(message)
                 set_stylesheet_if_changed(self.page.daw_check_label, f"color: {COLORS['clean']};")
@@ -1370,6 +1458,9 @@ class SessionAssemblyController(QObject):
             elif _is_cubase_processor(worker._processor):
                 self._refresh_cubase_readiness()
                 self._shell.show_status(f"Cubase / Nuendo template not ready: {message}")
+            elif _is_ardour_processor(worker._processor):
+                self._refresh_ardour_readiness()
+                self._shell.show_status(f"Ardour template not ready: {message}")
             else:
                 self.page.daw_check_label.setText("Connection failed")
                 set_stylesheet_if_changed(self.page.daw_check_label, f"color: {COLORS['problems']};")
@@ -2488,6 +2579,10 @@ def _is_studiopro_processor(processor: Any) -> bool:
 
 def _is_cubase_processor(processor: Any) -> bool:
     return processor is not None and str(getattr(processor, "id", "")).startswith("cubase")
+
+
+def _is_ardour_processor(processor: Any) -> bool:
+    return processor is not None and str(getattr(processor, "id", "")).startswith("ardour")
 
 
 def _build_folder_children_map(folders: list[dict[str, Any]]) -> dict[str | None, list[dict[str, Any]]]:

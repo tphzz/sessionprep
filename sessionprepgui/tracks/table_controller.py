@@ -459,6 +459,7 @@ class TrackTableController(QObject):
     def _resolve_setup_staging_context(
         self, dp_state: dict[str, Any],
     ) -> tuple[str, float, float]:
+        from sessionpreplib.daw_processors.ardour import ArdourDawProcessor
         from sessionpreplib.daw_processors.cubase import CubaseDawProcessor
         from sessionpreplib.daw_processors.dawproject import DawProjectDawProcessor
         from sessionpreplib.daw_processors.logic import LogicDawProcessor
@@ -477,6 +478,7 @@ class TrackTableController(QObject):
                 ReaperDawProcessor,
                 StudioProDawProcessor,
                 CubaseDawProcessor,
+                ArdourDawProcessor,
                 DawProjectDawProcessor,
             ),
         ):
@@ -502,6 +504,7 @@ class TrackTableController(QObject):
             (ReaperDawProcessor, "reaper"),
             (StudioProDawProcessor, "studiopro"),
             (CubaseDawProcessor, "cubase"),
+            (ArdourDawProcessor, "ardour"),
         ):
             if isinstance(active_dp, cls):
                 raw_method = flat.get(f"{prefix}_track_gain_method")
@@ -828,7 +831,27 @@ class TrackTableController(QObject):
             )
         return self._fallback_gain_display(clip_gain, fader_gain, pt_gain_mode, apply_trim=apply_trim)
 
+    def _setup_ardour_gain_display(
+        self, dp: Any, session: Any, track: Any, clip_gain: float, fader_gain: float, pt_gain_mode: str,
+    ) -> tuple[str, float, str, float]:
+        from sessionpreplib.daw_processors.ardour_signal_flow import resolve_ardour_track_staging
+
+        is_trim = pt_gain_mode in ("trim_and_fader", "trim_unity")
+        try:
+            ar_staging = resolve_ardour_track_staging(
+                session, track, gain_mode=pt_gain_mode,
+                apply_trim_gain=is_trim, fader_ceiling_db=float(dp.fader_ceiling_db),
+            )
+        except ValueError:
+            ar_staging = None
+        if ar_staging is not None:
+            return self._format_plan_display(
+                ar_staging, pt_gain_mode, clip_modes=("clip_gain_and_fader", "clip_gain_unity"),
+            )
+        return self._fallback_gain_display(clip_gain, fader_gain, pt_gain_mode, apply_trim=is_trim)
+
     def _setup_gain_display(self, track: Any, pr: Any, pt_gain_mode: str) -> tuple[str, float, str, float]:
+        from sessionpreplib.daw_processors.ardour import ArdourDawProcessor
         from sessionpreplib.daw_processors.cubase import CubaseDawProcessor
         from sessionpreplib.daw_processors.dawproject import DawProjectDawProcessor
         from sessionpreplib.daw_processors.dawproject_signal_flow import resolve_dawproject_track_staging
@@ -843,6 +866,8 @@ class TrackTableController(QObject):
         session = self._state.session
         clip_gain = pr.gain_db if pr else 0.0
         fader_gain = pr.data.get("fader_offset", 0.0) if pr else 0.0
+        if isinstance(dp, ArdourDawProcessor) and track is not None and session is not None:
+            return self._setup_ardour_gain_display(dp, session, track, clip_gain, fader_gain, pt_gain_mode)
         if isinstance(dp, CubaseDawProcessor) and track is not None and session is not None:
             return self._setup_cubase_gain_display(dp, session, track, clip_gain, fader_gain, pt_gain_mode)
         if isinstance(dp, StudioProDawProcessor) and track is not None and session is not None:

@@ -14,6 +14,7 @@ from sessionpreplib.config import (
     migrate_legacy_config,
     migrate_legacy_overrides,
 )
+from sessionpreplib.daw_processors.ardour_signal_flow import resolve_ardour_track_staging
 from sessionpreplib.daw_processors.cubase_signal_flow import resolve_cubase_track_staging
 from sessionpreplib.daw_processors.dawproject_signal_flow import resolve_dawproject_track_staging
 from sessionpreplib.daw_processors.logic_signal_flow import resolve_logic_track_staging
@@ -82,8 +83,8 @@ def _make_track(tmp_path: Path, gain_db: float = 6.0, *, baked_fader_db: float =
     return tc
 
 
-def test_two_axis_matrix_session_policy_strictly_governs_all_six_daws(tmp_path: Path) -> None:
-    """Session Gain Staging (Preserve Mix / Unity / Off) strictly leads over Track Gain Method across all 6 DAWs."""
+def test_two_axis_matrix_session_policy_strictly_governs_all_seven_daws(tmp_path: Path) -> None:
+    """Session Gain Staging (Preserve Mix / Unity / Off) strictly leads over Track Gain Method across all 7 DAWs."""
     tc = _make_track(tmp_path, gain_db=6.0)
     cfg = default_config()
 
@@ -121,6 +122,7 @@ def test_two_axis_matrix_session_policy_strictly_governs_all_six_daws(tmp_path: 
             resolve_logic_track_staging,
             resolve_studiopro_track_staging,
             resolve_cubase_track_staging,
+            resolve_ardour_track_staging,
         ):
             r_clip = resolver(sess, tc, gain_mode="clip_gain", apply_trim_gain=True)
             assert r_clip.clip_gain_db == pytest.approx(exp_pre)
@@ -392,8 +394,8 @@ def test_preferences_daw_matrix_and_live_default_gain_staging_preview_reactivity
         ]
         assert len(locked_combos) == 1 and not locked_combos[0].isEnabled()
 
-        # Other 5 DAWs expose crisp 2-choice *_track_gain_method with zero *_insert_track_trim checkboxes
-        for daw_id in ("dawproject", "reaper", "logic", "studiopro", "cubase"):
+        # Other 6 DAWs expose crisp 2-choice *_track_gain_method with zero *_insert_track_trim checkboxes
+        for daw_id in ("dawproject", "reaper", "logic", "studiopro", "cubase", "ardour"):
             fields = dict(dlg._cfg_widgets[f"daw_processors.{daw_id}"])
             assert f"{daw_id}_gain_mode" not in fields
             assert f"{daw_id}_insert_track_trim" not in fields
@@ -402,8 +404,8 @@ def test_preferences_daw_matrix_and_live_default_gain_staging_preview_reactivity
             assert combo.count() == 2
             assert {combo.itemData(0), combo.itemData(1)} == {TRACK_GAIN_METHOD_CLIP, TRACK_GAIN_METHOD_TRIM}
 
-        # Changing Default Gain Staging on Analysis immediately updates all 6 DAW Signal Chain Previews
-        assert len(dlg._preset_signal_chain_previews) == 6
+        # Changing Default Gain Staging on Analysis immediately updates all 7 DAW Signal Chain Previews
+        assert len(dlg._preset_signal_chain_previews) == 7
         default_gs_combo.setCurrentIndex(default_gs_combo.findData(GAIN_STAGING_UNITY))
         qapp.processEvents()
         for prev in dlg._preset_signal_chain_previews:

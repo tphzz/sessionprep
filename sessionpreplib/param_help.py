@@ -248,6 +248,24 @@ PARAM_GROUP_REGISTRY: dict[str, str] = {
     "cubase_strip_micro_fade_ms": "Strip Silence",
     "cubase_strip_detection_ref": "Strip Silence",
     "cubase_strip_all_silent_policy": "Strip Silence",
+    # Ardour
+    "ardour_enabled": "General & Mix Templates",
+    "ardour_project_dir": "General & Mix Templates",
+    "ardour_enable_blank_project": "General & Mix Templates",
+    "ardour_track_gain_method": "Gain Staging & Bus Calibration",
+    "ardour_apply_trim_gain": "Gain Staging & Bus Calibration",
+    "ardour_stage_bus_faders": "Gain Staging & Bus Calibration",
+    "ardour_auto_route_folders": "Routing, Cleanup & Colors",
+    "ardour_remove_empty_folders": "Routing, Cleanup & Colors",
+    "ardour_apply_track_colors": "Routing, Cleanup & Colors",
+    "ardour_strip_scope": "Strip Silence",
+    "ardour_strip_threshold_db": "Strip Silence",
+    "ardour_strip_min_duration_ms": "Strip Silence",
+    "ardour_strip_start_pad_ms": "Strip Silence",
+    "ardour_strip_end_pad_ms": "Strip Silence",
+    "ardour_strip_micro_fade_ms": "Strip Silence",
+    "ardour_strip_detection_ref": "Strip Silence",
+    "ardour_strip_all_silent_policy": "Strip Silence",
 }
 
 # Explicit display ordering for pages whose ParamSpec list order differs from card order.
@@ -2404,6 +2422,143 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         option_effects={
             "keep_whole_warn": "Keep the full original audio event untouched on the track and log a warning (recommended safe default).",
             "skip_empty": "Create an empty Cubase / Nuendo audio track with zero audio events and omit copying the silent WAV into Audio/.",
+        },
+        impact_scope="phase3",
+    ),
+    # ── Ardour ──────────────────────────────────────────────────────────
+    "ardour_enabled": ParamHelp(
+        summary="Enable or hide Ardour (.ardour / .template) targets in Phase 3 Session Assembly.",
+        what_it_controls="Controls whether configured Ardour 7/8/9 mix templates and Blank Ardour Project appear in the Phase 3 DAW target dropdown.",
+        impact_scope="phase3",
+    ),
+    "ardour_project_dir": ParamHelp(
+        summary="Default parent directory for newly created Ardour session folders.",
+        what_it_controls=(
+            "Sets the parent directory for Ardour sessions created in Phase 3. When set, clicking "
+            "Create writes directly into <ProjectDir>/<ProjectName>/<ProjectName>.ardour plus "
+            "interchange/<ProjectName>/audiofiles/ without a folder prompt (confirming before "
+            "overwriting an existing session). Leave empty to choose a parent folder on each Create."
+        ),
+        impact_scope="phase3",
+    ),
+    "ardour_enable_blank_project": ParamHelp(
+        summary="Expose the built-in zero-template 'Blank Ardour Project' target.",
+        what_it_controls="When checked, you can synthesize a fresh Ardour 7/8/9 .ardour session from scratch with AudioBus + RouteGroup pairs auto-created from active SessionPrep groups.",
+        impact_scope="phase3",
+    ),
+    "ardour_track_gain_method": ParamHelp(
+        summary="Chooses how pre-insert track gain is written to Ardour audio tracks when Session Gain Staging is active.",
+        what_it_controls=(
+            "Selects Ardour's track-level pre-insert gain mechanism when Session Gain Staging is "
+            "Preserve Mix or Unity. Fader policy (Preserve Mix vs. Unity vs. Off) is controlled by "
+            "the Session Gain Staging selector in Phase 1 and Phase 2 Session Config."
+        ),
+        option_effects={
+            "clip_gain": "Apply calibrated Peak-Capped RMS gain via native Region Gain (AudioRegion scale-amplitude, zero insert slots, recommended default).",
+            "trim": "Apply calibrated pre-insert gain via built-in Input Trim (\u00b120.0 dB, pre-Slot 1, zero third-party plugins).",
+        },
+        interactions=(
+            "When Session Gain Staging is Off, neither Region Gain nor Input Trim is written on audio tracks.",
+        ),
+        impact_scope="phase3",
+    ),
+    "ardour_apply_trim_gain": ParamHelp(
+        summary="Write calibrated Peak-Capped RMS trim gain into built-in Ardour Input Trim stages.",
+        what_it_controls="When checked, active AudioBuses (and audio tracks when Track Gain Method is Pre-Insert Trim (Built-in)) receive computed Signal Flow Input Trim. Uncheck to leave Input Trim at unity 0.0 dB.",
+        interactions=(
+            "Active whenever Track Gain Method is Pre-Insert Trim (Built-in) or Stage Mix Buses (Signal Flow) is enabled.",
+        ),
+        impact_scope="phase3",
+    ),
+    "ardour_stage_bus_faders": ParamHelp(
+        summary="Calibrate active Ardour AudioBuses via Signal Flow.",
+        what_it_controls="Sums assigned tracks through the template's AudioBus hierarchy and VCA chains using Ardour's fixed -3.0 dB equal-power pan law and applies built-in Input Trim (\u00b120.0 dB) + inverse bus faders (within the template's fader ceiling). Internal FX sends are excluded from linear main summing.",
+        impact_scope="phase3",
+    ),
+    "ardour_auto_route_folders": ParamHelp(
+        summary="Automatically route added audio tracks to their assigned AudioBus or RouteGroup subgroup bus.",
+        what_it_controls="When checked, tracks assigned to an AudioBus or a RouteGroup owning a subgroup bus connect directly to that bus's inputs instead of Master.",
+        impact_scope="phase3",
+    ),
+    "ardour_remove_empty_folders": ParamHelp(
+        summary="Prune unused template AudioBuses, empty RouteGroups, and unused VCAs on export.",
+        what_it_controls=(
+            "Removes unassigned template AudioBuses, empty RouteGroups, cascading downstream buses "
+            "left with zero surviving feeders, and unused VCAs while preserving Master, Monitor/Auditioner "
+            "routes, FX return buses, and active parallel sends."
+        ),
+        when_to_adjust=(
+            "Keep checked for a clean Ardour mixer containing only active stems, buses, and VCAs.",
+            "Uncheck to retain spare template buses, RouteGroups, and VCAs for manual additions later.",
+        ),
+        interactions=("Applies in Mix Template mode only; Blank Project mode creates only active groups.",),
+        impact_scope="phase3",
+    ),
+    "ardour_apply_track_colors": ParamHelp(
+        summary="Apply SessionPrep group colors to newly created Ardour tracks and Blank Project buses.",
+        what_it_controls="Writes exact 32-bit RGBA SessionPrep group colors onto created Ardour audio tracks and Blank Project AudioBus / RouteGroup pairs.",
+        impact_scope="phase3",
+    ),
+    "ardour_strip_scope": ParamHelp(
+        summary="Choose which Ardour tracks receive non-destructive Strip Silence AudioRegion subclips.",
+        what_it_controls="Splits quiet stretches into non-destructive AudioRegion subclips referencing deduplicated interchange/ WAV sources with curved FadeIn / FadeOut envelopes.",
+        option_effects={
+            "off": "Place full unstripped AudioRegions on all Ardour tracks.",
+            "group_opt_in": "Strip silence on opted-in SessionPrep groups (with per-track overrides in Phase 3).",
+            "all_tracks": "Strip silence on every transferred track unless individually forced off.",
+        },
+        impact_scope="phase3",
+    ),
+    "ardour_strip_threshold_db": ParamHelp(
+        summary="Silence threshold (dBFS) below which Ardour Strip Silence removes gaps.",
+        what_it_controls="Audio continuously below this threshold for at least Min Strip Duration is omitted between kept AudioRegion subclips.",
+        effect_low="Lower values keep quieter breaths, tails, and room tone intact.",
+        effect_high="Higher values strip louder bleed and background noise.",
+        impact_scope="phase3",
+    ),
+    "ardour_strip_min_duration_ms": ParamHelp(
+        summary="Minimum silence gap duration (ms) before splitting into Ardour AudioRegion subclips.",
+        what_it_controls="Shorter pauses remain untouched so natural phrasing and breath pauses are preserved.",
+        effect_low="Lower values split shorter pauses into more subclips.",
+        effect_high="Higher values only strip longer silent gaps.",
+        impact_scope="phase3",
+    ),
+    "ardour_strip_start_pad_ms": ParamHelp(
+        summary="Pre-roll padding (ms) preserved before each Ardour AudioRegion subclip.",
+        what_it_controls="Protects drum transients and vocal consonants at AudioRegion start boundaries.",
+        effect_low="Tighter region starts right at threshold crossing.",
+        effect_high="More pre-roll margin before each detected hit or phrase.",
+        impact_scope="phase3",
+    ),
+    "ardour_strip_end_pad_ms": ParamHelp(
+        summary="Tail padding (ms) preserved after each Ardour AudioRegion subclip.",
+        what_it_controls="Preserves natural decay and room tails before the FadeOut curve.",
+        effect_low="Tighter region endings immediately after audio drops below threshold.",
+        effect_high="Longer decay tail preserved after each region.",
+        impact_scope="phase3",
+    ),
+    "ardour_strip_micro_fade_ms": ParamHelp(
+        summary="Non-destructive FadeIn / FadeOut duration (ms) on stripped Ardour AudioRegions.",
+        what_it_controls="Writes editable FadeIn and FadeOut automation curves at internal subclip cuts to prevent clicks.",
+        effect_low="Shorter, sharper fade transitions at edit boundaries.",
+        effect_high="Smoother, longer boundary fades.",
+        impact_scope="phase3",
+    ),
+    "ardour_strip_detection_ref": ParamHelp(
+        summary="Select whether Ardour Strip Silence measures raw source audio or post-gain audio.",
+        what_it_controls="Raw mode evaluates the source WAV directly (pre-Region Gain); post-gain mode offsets by planned Region Gain or Input Trim.",
+        option_effects={
+            "raw": "Evaluate peaks on the source audio transferred to Ardour (original or auto-routed unity-gain repaired WAV).",
+            "post_gain": "Offset peak detection by the track's planned Region Gain or Input Trim before comparing against Strip Threshold.",
+        },
+        impact_scope="phase3",
+    ),
+    "ardour_strip_all_silent_policy": ParamHelp(
+        summary="Safety rule when an opted-in Ardour track stays entirely below Strip Threshold.",
+        what_it_controls="Choose whether to keep the whole AudioRegion untouched with a warning or create an empty track with no regions.",
+        option_effects={
+            "keep_whole_warn": "Keep the full original AudioRegion untouched on the track and log a warning (recommended safe default).",
+            "skip_empty": "Create an empty Ardour audio track with zero AudioRegions and omit copying the silent WAV into interchange/.",
         },
         impact_scope="phase3",
     ),

@@ -68,6 +68,12 @@ _DAW_AUDIT_SPECS: dict[str, _DawAuditUiSpec] = {
         settings_button_text="Open Cubase / Nuendo Settings\u2026",
         blank_tooltip="Blank Cubase / Nuendo Project (zero-donor)",
     ),
+    "ardour": _DawAuditUiSpec(
+        mode="ardour",
+        label="Ardour",
+        settings_button_text="Open Ardour Settings\u2026",
+        blank_tooltip="Blank Ardour Project (zero-donor)",
+    ),
 }
 
 _AMBER_STYLE = "color: #e6a23c;"
