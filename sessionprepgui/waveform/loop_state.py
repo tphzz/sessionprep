@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 
-from sessionpreplib.monitor import MIN_LOOP_SECONDS, min_loop_samples, monitor_fade
+from sessionpreplib.audio_utils import MIN_LOOP_SECONDS, min_loop_samples, monitor_fade_length
 
 
 def format_loop_time(seconds: float, *, decimals: int = 1) -> str:
@@ -33,7 +33,7 @@ def format_loop_duration(seconds: float) -> str:
 
 
 def _effective_min_samples(samplerate: int) -> int:
-    return max(min_loop_samples(samplerate), 2 * len(monitor_fade(samplerate)))
+    return max(min_loop_samples(samplerate), 2 * monitor_fade_length(samplerate))
 
 
 @dataclass(frozen=True, slots=True)

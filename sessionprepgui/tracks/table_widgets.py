@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (
     QTreeWidgetItem,
 )
 
-from ..theme import CONTENT_INSET, DROP_TARGET_BG
+from ..theme import CONTENT_INSET, DROP_TARGET_BG, MONO_FONT_FAMILY
 from ..widgets import BatchEditTableWidget
 
 # ── Constants ────────────────────────────────────────────────────────────────
@@ -65,13 +65,13 @@ _MIME_TRACKS = "application/x-sessionprep-tracks"
 
 _ANALYSIS_STYLE_NORMAL = (
     "QLabel { background: transparent; border: 1px solid transparent;"
-    " border-radius: 3px; font-size: 8pt; font-family: Consolas, monospace;"
+    f" border-radius: 3px; font-size: 8pt; font-family: {MONO_FONT_FAMILY};"
     " padding: 0px 4px; margin: 2px 2px; }"
 )
 _ANALYSIS_CAPSULE_MARKER = "\n/* analysis-selected-capsule */"
 _ANALYSIS_STYLE_SELECTED = (
     "QLabel { background-color: #1e1e1e; border: 1px solid #6ca8e6;"
-    " border-radius: 3px; color: #dddddd; font-size: 8pt; font-family: Consolas, monospace;"
+    f" border-radius: 3px; color: #dddddd; font-size: 8pt; font-family: {MONO_FONT_FAMILY};"
     " padding: 0px 4px; margin: 2px 2px; }"
 )
 

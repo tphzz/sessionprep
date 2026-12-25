@@ -1,11 +1,11 @@
 from __future__ import annotations
 
-import numpy as np
+import math
 
+from ..audio_utils import linear_to_db
 from ..models import ParamSpec
 from ..detector import TrackDetector
 from ..models import DetectorResult, IssueLocation, Severity, TrackContext
-from ..audio import linear_to_db, is_silent
 
 
 class DCOffsetDetector(TrackDetector):
@@ -46,6 +46,9 @@ class DCOffsetDetector(TrackDetector):
         self.warn_db = config.get("dc_offset_warn_db", -40.0)
 
     def analyze(self, track: TrackContext) -> DetectorResult:
+        import numpy as np
+        from ..audio import is_silent
+
         data = track.audio_data
         if is_silent(track) or data is None:
             return DetectorResult(
@@ -53,7 +56,7 @@ class DCOffsetDetector(TrackDetector):
                 severity=Severity.CLEAN,
                 summary="silent track",
                 applicable=False,
-                data={"dc_db": float(-np.inf), "dc_warn": False},
+                data={"dc_db": -math.inf, "dc_warn": False},
             )
 
         means = np.atleast_1d(np.mean(data, axis=0, dtype=np.float64)) if data.size else np.array([])

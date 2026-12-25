@@ -106,7 +106,8 @@ class SessionPersistenceController(QObject):
         *,
         phase2_page: Phase2Page,
         topology_ctrl: TopologyController,
-        daw_ctrl: SessionAssemblyController,
+        daw_ctrl: SessionAssemblyController | None = None,
+        get_daw_ctrl: Callable[[], SessionAssemblyController] | None = None,
         detail_ctrl: TrackDetailController,
         table_ctrl: TrackTableController,
         groups_ctrl: GroupsController,
@@ -122,6 +123,7 @@ class SessionPersistenceController(QObject):
         self._phase2 = phase2_page
         self._topology_ctrl = topology_ctrl
         self._daw_ctrl = daw_ctrl
+        self._get_daw_ctrl = get_daw_ctrl
         self._detail_ctrl = detail_ctrl
         self._table_ctrl = table_ctrl
         self._groups_ctrl = groups_ctrl
@@ -129,8 +131,33 @@ class SessionPersistenceController(QObject):
         self._save_session_action = save_session_action
         self._on_progress_owner = on_progress_owner
         self._on_is_save_blocked = on_is_save_blocked
+        self._pending_project_name: str = ""
 
         self.peak_build_worker: PeakBuildWorker | None = None
+
+    def bind_daw_ctrl(self, daw_ctrl: SessionAssemblyController) -> None:
+        """Attach Phase 3's controller after lazy Phase 3 materialization."""
+        pending_name = self.current_project_name()
+        self._daw_ctrl = daw_ctrl
+        if pending_name and not daw_ctrl.page.project_name_edit.text().strip():
+            edit = daw_ctrl.page.project_name_edit
+            edit.blockSignals(True)
+            edit.setText(pending_name)
+            edit.blockSignals(False)
+
+    def _require_daw_ctrl(self) -> SessionAssemblyController:
+        if self._daw_ctrl is None and self._get_daw_ctrl is not None:
+            self._daw_ctrl = self._get_daw_ctrl()
+        assert self._daw_ctrl is not None, "SessionAssemblyController is not attached"
+        return self._daw_ctrl
+
+    def current_project_name(self) -> str:
+        """Return the current project name from Phase 3 if built, else pending/session state."""
+        if self._daw_ctrl is not None:
+            return self._daw_ctrl.page.project_name_edit.text().strip()
+        if self._state.session is not None and self._state.session.project_name:
+            return self._state.session.project_name.strip()
+        return self._pending_project_name
 
     # ── Worker lifecycle & shutdown ──────────────────────────────────────
 
@@ -170,6 +197,7 @@ class SessionPersistenceController(QObject):
         self._phase2.track_table.setSortingEnabled(True)
 
         self._shell.clear_progress()
+        self._pending_project_name = ""
         self._state.reset_workspace(keep_session_config=keep_session_config)
         self.workspace_cleared.emit(keep_session_config)
 
@@ -209,18 +237,15 @@ class SessionPersistenceController(QObject):
 
     def load_directory(self, path: str, *, keep_session_config: bool = False) -> None:
         log.info("Open folder: %s", path)
-        previous_name = (
-            self._daw_ctrl.page.project_name_edit.text().strip()
-            if keep_session_config
-            else ""
-        )
+        previous_name = self.current_project_name() if keep_session_config else ""
         self.clear_workspace(keep_session_config=keep_session_config)
         self._state.source_dir = path
         self._phase2.track_table.set_source_dir(path)
         self._topology_ctrl.page.input_tree.set_source_dir(path)
         self._config_ctrl.populate_config_preset_combo()
         self._config_ctrl.load_session_widgets(self._state.effective_session_config())
-        self._daw_ctrl.refresh_from_config()
+        if self._daw_ctrl is not None:
+            self._daw_ctrl.refresh_from_config()
         self.tools_menu_refresh_requested.emit()
 
         tracks = self.discover_source_tracks(path, recursive=self._state.recursive_scan)
@@ -230,10 +255,12 @@ class SessionPersistenceController(QObject):
             return
 
         project_name = previous_name or _default_project_name(path)
-        edit = self._daw_ctrl.page.project_name_edit
-        edit.blockSignals(True)
-        edit.setText(project_name)
-        edit.blockSignals(False)
+        self._pending_project_name = project_name
+        if self._daw_ctrl is not None:
+            edit = self._daw_ctrl.page.project_name_edit
+            edit.blockSignals(True)
+            edit.setText(project_name)
+            edit.blockSignals(False)
 
         self._state.topo_source_tracks = list(tracks)
         self._state.topo_topology = None
@@ -294,7 +321,7 @@ class SessionPersistenceController(QObject):
     def capture_session_state(self) -> dict[str, Any]:
         session = self._state.session
         if session:
-            session.project_name = self._daw_ctrl.page.project_name_edit.text().strip()
+            session.project_name = self.current_project_name()
         active_dp = self._state.active_daw_processor
         triage_to_save = (
             prune_stale_triage_entries(
@@ -407,9 +434,10 @@ class SessionPersistenceController(QObject):
         self._config_ctrl.populate_config_preset_combo()
         effective = self._state.effective_session_config()
         self._config_ctrl.load_session_widgets(effective)
-        self._daw_ctrl.configure_daw_processors()
-        daw_state, active_daw_id = self._daw_ctrl.restore_daw_bindings(data)
-        self._daw_ctrl.populate_daw_combo(active_daw_id)
+        daw_ctrl = self._require_daw_ctrl()
+        daw_ctrl.configure_daw_processors()
+        daw_state, active_daw_id = daw_ctrl.restore_daw_bindings(data)
+        daw_ctrl.populate_daw_combo(active_daw_id)
         return effective, daw_state
 
     def _restore_phase1_source_records(
@@ -490,7 +518,9 @@ class SessionPersistenceController(QObject):
         repair_defaults_changed: bool,
         flat: dict[str, Any],
     ) -> None:
-        edit = self._daw_ctrl.page.project_name_edit
+        daw_ctrl = self._require_daw_ctrl()
+        self._pending_project_name = session.project_name
+        edit = daw_ctrl.page.project_name_edit
         edit.blockSignals(True)
         edit.setText(session.project_name)
         edit.blockSignals(False)
@@ -555,13 +585,14 @@ class SessionPersistenceController(QObject):
         self._save_session_action.setEnabled(True)
         self.prepare_button_refresh_requested.emit()
 
-        self._daw_ctrl.sync_protools_ui_mode()
-        self._daw_ctrl.update_lifecycle_buttons()
+        daw_ctrl = self._require_daw_ctrl()
+        daw_ctrl.sync_protools_ui_mode()
+        daw_ctrl.update_lifecycle_buttons()
         if has_manifest and self._state.active_daw_processor:
             dp_state = session.daw_state.get(self._state.active_daw_processor.id, {})
             if dp_state.get("folders"):
-                self._daw_ctrl.populate_folder_tree()
-                self._daw_ctrl.page.right_stack.setCurrentIndex(_SETUP_RIGHT_TREE)
+                daw_ctrl.populate_folder_tree()
+                daw_ctrl.page.right_stack.setCurrentIndex(_SETUP_RIGHT_TREE)
 
     def _rebuild_output_tracks_from_layout(self, session: SessionContext, source_dir: str) -> list[TrackContext]:
         if not self._state.topology_dir or not self._state.topo_topology:

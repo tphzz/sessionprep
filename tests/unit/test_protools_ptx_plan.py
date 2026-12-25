@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-import platform
+import sys
 
 import numpy as np
 import pytest
@@ -155,7 +155,7 @@ def test_explicit_ptxt_path_cross_platform_offline_connectivity_and_fetch(tmp_pa
     proj_dir.mkdir()
 
     # Backward-compatible group + name entry alongside two same-basename explicit ptxt_path entries on Linux
-    monkeypatch.setattr(platform, "system", lambda: "Linux")
+    monkeypatch.setattr(sys, "platform", "linux")
     instances = ProToolsDawProcessor.create_instances({
         "protools_templates": [
             {"group": "bnz", "name": "LegacyTpl"},

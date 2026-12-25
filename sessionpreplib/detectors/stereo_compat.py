@@ -1,22 +1,15 @@
 from __future__ import annotations
 
 import math
-
+from typing import TYPE_CHECKING
 
 from ..models import ParamSpec
 from ..detector import TrackDetector, detector_badge_cell_html
 from ..models import DetectorResult, IssueLocation, Severity, TrackContext
-from ..audio import is_silent, windowed_stereo_correlation
 from ..paths import DEFAULT_STEREO_WINDOW_MS
-from ..mix_bands import overlapping_mix_bands
-from .stereo_spectral import (
-    SpectralStereoOptions,
-    SpectralStereoRegion,
-    choose_spectral_fft_size,
-    format_freq_range,
-    format_optional_freq_range,
-    spectral_stereo_correlation,
-)
+
+if TYPE_CHECKING:
+    from .stereo_spectral import SpectralStereoRegion
 
 _DEFAULT_LOW_END_HZ = 150.0
 
@@ -241,6 +234,9 @@ def _format_region_tooltip(reg: dict, samplerate: int) -> tuple[str, str]:
     title = "Phase Cancellation \u00b7 Low End" if is_low_only else "Stereo Compatibility"
     lines: list[str] = []
     if f_lo is not None and f_hi is not None:
+        from ..mix_bands import overlapping_mix_bands
+        from .stereo_spectral import format_freq_range
+
         freq_str = format_freq_range(float(f_lo), float(f_hi))
         bands = overlapping_mix_bands(float(f_lo), float(f_hi))
         band_str = ", ".join(b.name for b in bands)
@@ -265,6 +261,8 @@ def _format_region_description(reg: dict, samplerate: int) -> str:
     time_str = f"{_fmt_time(t_start)}\u2013{_fmt_time(t_end)}"
     f_lo, f_hi = reg.get("freq_min_hz"), reg.get("freq_max_hz")
     if f_lo is not None and f_hi is not None:
+        from .stereo_spectral import format_freq_range
+
         freq_str = format_freq_range(float(f_lo), float(f_hi))
         zone = " (Low end)" if (reg.get("is_low_end") and not reg.get("has_upper")) else ""
         return f"{freq_str}{zone}: {corr_str}{loss_str} ({time_str})"
@@ -372,6 +370,8 @@ class StereoCompatDetector(TrackDetector):
                 f"mono loss {format_mono_loss(whole_mono_loss)} (> {mono_threshold:g} dB)"
             )
         if has_attention_regions and not summary_parts:
+            from .stereo_spectral import format_optional_freq_range
+
             mc = result_data.get("min_window_corr")
             freq_text = format_optional_freq_range(result_data.get("spectral_freq_range_hz"))
             freq_tag = f" ({freq_text})" if freq_text else ""
@@ -432,6 +432,8 @@ class StereoCompatDetector(TrackDetector):
         return hint_parts
 
     def analyze(self, track: TrackContext) -> DetectorResult:
+        from ..audio import is_silent, windowed_stereo_correlation
+
         if is_silent(track):
             return self._non_applicable("silent track")
 
@@ -498,6 +500,12 @@ class StereoCompatDetector(TrackDetector):
         detail_lines: list[str],
     ) -> dict:
         """Merge broadband windows and 1/3-octave spectral bands into localized regions."""
+        from .stereo_spectral import (
+            SpectralStereoOptions,
+            choose_spectral_fft_size,
+            spectral_stereo_correlation,
+        )
+
         audio = track.audio_data
         if audio is None:
             return {"windowed_regions": []}
@@ -571,6 +579,8 @@ class StereoCompatDetector(TrackDetector):
             ))
         if not regions:
             return
+        from .stereo_spectral import format_freq_range
+
         freq_suffix = (
             f" ({format_freq_range(freq_range[0], freq_range[1])})"
             if freq_range is not None
@@ -652,6 +662,8 @@ class StereoCompatDetector(TrackDetector):
         mono_loss = d.get("mono_loss_db")
         if mono_loss is not None and not math.isnan(mono_loss):
             parts.append(f"mono loss {format_mono_loss(mono_loss)}")
+
+        from .stereo_spectral import format_optional_freq_range
 
         freq_text = format_optional_freq_range(d.get("spectral_freq_range_hz"))
         if freq_text is not None:

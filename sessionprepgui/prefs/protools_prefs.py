@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 import os
-import platform
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -26,7 +26,7 @@ from ptxlib import AaxTrimAvailability, probe_supported_trim_plugins
 from ptxlib.lowlevel import default_aax_cache_dirs, default_aax_plugin_dirs
 
 from ..theme import COLORS
-from .param_form import build_locked_param_row
+from .param_form import _set_param_row_enabled as _set_param_row_enabled, build_locked_param_row
 from .section_card import CollapsibleSectionCard, SettingsSectionCard
 from .signal_chain_preview import build_protools_signal_chain_preview
 from .templates_table import DawTemplatesTableWidget, TemplateTableSpec
@@ -175,7 +175,7 @@ _PROTOOLS_GROUP_TOOLTIP = (
 
 
 def _protools_path_placeholder() -> str:
-    if platform.system() not in ("Windows", "Darwin"):
+    if sys.platform not in ("win32", "darwin"):
         return "Path to .ptxt template file (required on Linux)"
     return "Optional .ptxt path (auto-resolved from Template Group on Win/macOS)"
 
@@ -276,12 +276,6 @@ def build_protools_track_gain_locked_row(*, session_local: bool = False) -> tupl
         fixed_value_text="Clip Gain (Native)",
         session_local=session_local,
     )
-
-
-def _set_param_row_enabled(widget: QWidget, enabled: bool) -> None:
-    widget.setEnabled(enabled)
-    for companion in getattr(widget, "_param_row_widgets", ()):
-        companion.setEnabled(enabled)
 
 
 def _mount_protools_cards(

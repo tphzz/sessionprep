@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-import platform
+import sys
 from pathlib import Path
 
 import pytest
@@ -160,7 +160,7 @@ def test_fetch_retries_with_inherited_temporary_directory_correction(
 ):
     window = phase3_project
     home = tmp_path / "home"
-    monkeypatch.setattr(platform, "system", lambda: "Windows")
+    monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(Path, "home", classmethod(lambda _cls: home))
     template = (
         home / "Documents" / "Pro Tools" / "Session Templates"

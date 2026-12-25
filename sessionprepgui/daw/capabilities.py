@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from sessionpreplib.daw_processors import protools as _protools_mod
+from sessionpreplib.daw_processors.config_specs import effective_protools_ptsl_ui_enabled
 from sessionpreplib.signal_flow import (
     GAIN_MODE_CLIP_AND_FADER,
     GAIN_MODE_CLIP_UNITY,
@@ -226,7 +226,7 @@ _HIDDEN_DEFAULT_PAN_LAW_DB: dict[str, float] = {
 def coerce_gui_daw_config(flat: dict[str, Any]) -> dict[str, Any]:
     """Coerce hidden GUI-retired DAW flags (PTSL, apply_trim_gain, auto-detected pan laws) without mutating *flat*."""
     updates: dict[str, Any] = {}
-    if not _protools_mod.PROTOOLS_PTSL_UI_ENABLED and flat.get("protools_transfer_backend") != "offline_ptx":
+    if not effective_protools_ptsl_ui_enabled() and flat.get("protools_transfer_backend") != "offline_ptx":
         updates["protools_transfer_backend"] = "offline_ptx"
     for key in _HIDDEN_ALWAYS_TRUE_TRIM_KEYS:
         if flat.get(key) is False:

@@ -4,28 +4,23 @@ from dataclasses import dataclass
 import html
 import math
 import re
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import numpy as np
-
-from ..audio import (
+from ..audio_utils import (
     INACTIVE_NORMALIZATION_CLASSIFICATIONS,
     NOISE_FLOOR_PEAK_DB,
     compute_peak_capped_gain,
     db_to_linear,
     dbfs_offset,
-    find_governing_and_next_peak,
-    is_silent,
     legacy_patterns_to_regex,
-    load_track,
-    measure_true_peak_db,
     migrate_legacy_override,
     parse_rms_anchor_override,
-    resolve_rms_anchor,
 )
 from ..models import NormalizationData, ParamSpec, ProcessorResult, RmsMeasurementKey, TrackContext
 from ..processor import AudioProcessor, PRIORITY_NORMALIZE
-from ..repairs import render_corrected
+
+if TYPE_CHECKING:
+    import numpy as np
 
 NEXT_PEAK_EXCLUSION_MS = 100.0
 # Covers +3.01 dB fs/4 sine ISPs and +4.46 dB 4-sample transient ISPs against -1.0 dBTP Amber
@@ -101,6 +96,13 @@ def compute_peak_warning_level(post_peak_db: float, post_true_peak_db: float | N
     return "none"
 
 
+def load_track(filepath: str) -> TrackContext:
+    """Lazy proxy to :func:`sessionpreplib.audio.load_track` (keeps module NumPy/soundfile-free)."""
+    from ..audio import load_track as _load_track
+
+    return _load_track(filepath)
+
+
 def _resolve_source_audio_for_true_peak(
     track: TrackContext | None,
     source_audio: np.ndarray | None,
@@ -115,6 +117,8 @@ def _resolve_source_audio_for_true_peak(
     repair_active = bool(recipe.active)
     if track.audio_data is not None:
         if repair_active:
+            from ..repairs import render_corrected
+
             return render_corrected(track.audio_data, track.samplerate, recipe), track.samplerate
         return track.audio_data, track.samplerate
     if allow_disk_reload and track.filepath:
@@ -124,11 +128,12 @@ def _resolve_source_audio_for_true_peak(
             return None, 0
         if loaded.audio_data is None:
             return None, 0
-        audio = (
-            render_corrected(loaded.audio_data, loaded.samplerate, recipe)
-            if repair_active
-            else loaded.audio_data
-        )
+        if repair_active:
+            from ..repairs import render_corrected
+
+            audio = render_corrected(loaded.audio_data, loaded.samplerate, recipe)
+        else:
+            audio = loaded.audio_data
         return audio, loaded.samplerate
     return None, 0
 
@@ -164,6 +169,8 @@ def update_post_gain_metrics(
                 track, source_audio, allow_disk_reload=allow_disk_reload,
             )
             if pcm is not None and sr > 0:
+                from ..audio import measure_true_peak_db
+
                 src_tp = measure_true_peak_db(pcm, sr)
                 d["source_true_peak_db"] = src_tp
             else:
@@ -338,6 +345,8 @@ class PeakCappedRmsProcessor(AudioProcessor):
 
     def _measure_inputs(self, track: TrackContext) -> tuple[dict[str, Any], dict[str, Any], float | None]:
         if track.audio_data is not None:
+            from ..audio import find_governing_and_next_peak, resolve_rms_anchor
+
             peak_info = find_governing_and_next_peak(
                 track.audio_data, track.samplerate, NEXT_PEAK_EXCLUSION_MS,
             )
@@ -417,6 +426,9 @@ class PeakCappedRmsProcessor(AudioProcessor):
         if silence_result and silence_result.data.get("is_silent"):
             return self._no_gain_result("Silent", governing="Silent")
         if track.audio_data is not None:
+            import numpy as np
+            from ..audio import is_silent
+
             if not np.all(np.isfinite(track.audio_data)):
                 return self._no_gain_result("Error", governing="Error", error="Source contains non-finite samples")
             if is_silent(track):
@@ -599,6 +611,8 @@ class PeakCappedRmsProcessor(AudioProcessor):
             raise ValueError(f"Normalization gain {result.gain_db} dB overflows linear scale") from exc
         if not math.isfinite(linear_gain):
             raise ValueError(f"Normalization gain {result.gain_db} dB overflows linear scale")
+        import numpy as np
+
         out = np.asarray(track.audio_data, dtype=np.float64) * linear_gain
         tiny = np.finfo(np.float64).tiny
         out = np.where(np.abs(out) < tiny, 0.0, out)

@@ -1,18 +1,75 @@
+"""Built-in DAW processors — lazy re-exports for fast startup (Nuitka-traceable)."""
+
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ..daw_processor import DawProcessor
-from .protools import ProToolsDawProcessor
-from .dawproject import DawProjectDawProcessor
-from .reaper import ReaperDawProcessor
-from .logic import LogicDawProcessor
-from .studiopro import StudioProDawProcessor
-from .cubase import CubaseDawProcessor
+from .config_specs import default_daw_config_params
+
+if TYPE_CHECKING:
+    from .cubase import CubaseDawProcessor
+    from .dawproject import DawProjectDawProcessor
+    from .logic import LogicDawProcessor
+    from .protools import ProToolsDawProcessor
+    from .reaper import ReaperDawProcessor
+    from .studiopro import StudioProDawProcessor
+
+__all__ = [
+    "CubaseDawProcessor",
+    "DawProjectDawProcessor",
+    "LogicDawProcessor",
+    "ProToolsDawProcessor",
+    "ReaperDawProcessor",
+    "StudioProDawProcessor",
+    "create_runtime_daw_processors",
+    "default_daw_config_params",
+    "default_daw_processors",
+]
+
+
+def __getattr__(name: str) -> Any:
+    """Resolve DAW processor classes lazily using static imports (Nuitka-traceable)."""
+    value: Any
+    if name == "ProToolsDawProcessor":
+        from .protools import ProToolsDawProcessor
+
+        value = ProToolsDawProcessor
+    elif name == "DawProjectDawProcessor":
+        from .dawproject import DawProjectDawProcessor
+
+        value = DawProjectDawProcessor
+    elif name == "ReaperDawProcessor":
+        from .reaper import ReaperDawProcessor
+
+        value = ReaperDawProcessor
+    elif name == "LogicDawProcessor":
+        from .logic import LogicDawProcessor
+
+        value = LogicDawProcessor
+    elif name == "StudioProDawProcessor":
+        from .studiopro import StudioProDawProcessor
+
+        value = StudioProDawProcessor
+    elif name == "CubaseDawProcessor":
+        from .cubase import CubaseDawProcessor
+
+        value = CubaseDawProcessor
+    else:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    globals()[name] = value
+    return value
 
 
 def default_daw_processors() -> list[DawProcessor]:
     """Returns all built-in DAW processors (for config schema / preferences)."""
+    from .cubase import CubaseDawProcessor
+    from .dawproject import DawProjectDawProcessor
+    from .logic import LogicDawProcessor
+    from .protools import ProToolsDawProcessor
+    from .reaper import ReaperDawProcessor
+    from .studiopro import StudioProDawProcessor
+
     return [
         ProToolsDawProcessor(),
         DawProjectDawProcessor(),
@@ -30,41 +87,28 @@ def create_runtime_daw_processors(
 ) -> list[DawProcessor]:
     """Create configured processor instances for runtime use.
 
-    Pro Tools, DAWproject, and REAPER expand into one instance per configured
-    template (plus an optional Blank REAPER Project instance). Processors that
-    are disabled via their ``*_enabled`` config key are excluded unless
-    requested for reconciling template state.
+    Each DAW expands into one instance per configured template (plus an optional
+    Blank Project instance). Processors disabled via their ``*_enabled`` config
+    key are excluded unless requested for reconciling template state.
     """
+    from .cubase import CubaseDawProcessor
+    from .dawproject import DawProjectDawProcessor
+    from .logic import LogicDawProcessor
+    from .protools import ProToolsDawProcessor
+    from .reaper import ReaperDawProcessor
+    from .studiopro import StudioProDawProcessor
+
     processors: list[DawProcessor] = []
-
-    for pt_inst in ProToolsDawProcessor.create_instances(flat_config):
-        pt_inst.configure(flat_config)
-        if include_disabled or pt_inst.enabled:
-            processors.append(pt_inst)
-
-    for dp_inst in DawProjectDawProcessor.create_instances(flat_config):
-        dp_inst.configure(flat_config)
-        if include_disabled or dp_inst.enabled:
-            processors.append(dp_inst)
-
-    for rp_inst in ReaperDawProcessor.create_instances(flat_config):
-        rp_inst.configure(flat_config)
-        if include_disabled or rp_inst.enabled:
-            processors.append(rp_inst)
-
-    for lp_inst in LogicDawProcessor.create_instances(flat_config):
-        lp_inst.configure(flat_config)
-        if include_disabled or lp_inst.enabled:
-            processors.append(lp_inst)
-
-    for sp_inst in StudioProDawProcessor.create_instances(flat_config):
-        sp_inst.configure(flat_config)
-        if include_disabled or sp_inst.enabled:
-            processors.append(sp_inst)
-
-    for cb_inst in CubaseDawProcessor.create_instances(flat_config):
-        cb_inst.configure(flat_config)
-        if include_disabled or cb_inst.enabled:
-            processors.append(cb_inst)
-
+    for cls in (
+        ProToolsDawProcessor,
+        DawProjectDawProcessor,
+        ReaperDawProcessor,
+        LogicDawProcessor,
+        StudioProDawProcessor,
+        CubaseDawProcessor,
+    ):
+        for inst in cls.create_instances(flat_config):
+            inst.configure(flat_config)
+            if include_disabled or inst.enabled:
+                processors.append(inst)
     return processors

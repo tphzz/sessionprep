@@ -448,11 +448,11 @@ def test_phase_switches_stop_active_playback(_font_app, monkeypatch):
 
         # Phase 2 -> Phase 3 stops Phase 2 playback, clears pending_play, disables Space shortcut
         win.topology_controller.page.wf_panel.waveform.set_cursor(567)
-        win._repair_preview.pending_play = (100, "as_is", None)
+        win.repair_preview.pending_play = (100, "as_is", None)
         playing[0] = True
         win.switch_to_phase(_PHASE_SETUP)
         assert not playing[0] and len(stop_calls) == 2
-        assert win._repair_preview.pending_play is None
+        assert win.repair_preview.pending_play is None
         assert win.topology_controller.page.wf_panel.waveform._cursor_sample == 567
         assert not win._space_shortcut.isEnabled()
 

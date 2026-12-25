@@ -7,7 +7,7 @@ import math
 from collections import defaultdict
 from collections.abc import Collection
 
-from .audio import INACTIVE_NORMALIZATION_CLASSIFICATIONS
+from .audio_utils import INACTIVE_NORMALIZATION_CLASSIFICATIONS
 from .models import (
     GAIN_STAGING_OFF,
     GAIN_STAGING_PRESERVE_MIX,

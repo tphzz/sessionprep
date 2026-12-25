@@ -21,7 +21,7 @@ from dataclasses import asdict
 from typing import Any
 from collections.abc import Callable
 
-from sessionpreplib.audio import file_revision, legacy_patterns_to_regex
+from sessionpreplib.audio_utils import file_revision, legacy_patterns_to_regex
 from sessionpreplib.config import (
     migrate_legacy_config,
     migrate_legacy_override,

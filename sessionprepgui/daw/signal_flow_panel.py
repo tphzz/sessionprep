@@ -34,7 +34,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from sessionpreplib.audio import dbfs_offset
+from sessionpreplib.audio_utils import dbfs_offset
 from sessionpreplib.signal_flow import trace_signal_flow_path
 
 from ..controls import FormActionButton

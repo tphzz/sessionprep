@@ -13,7 +13,7 @@ from numbers import Integral
 from typing import Any
 from urllib.parse import quote
 
-from sessionpreplib.audio import dbfs_offset
+from sessionpreplib.audio_utils import dbfs_offset
 from sessionpreplib.detectors.stereo_spectral import format_optional_freq_range
 from sessionpreplib.repair_verification import CheckOutcome
 

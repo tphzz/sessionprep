@@ -4,13 +4,12 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Callable
-from .audio import INACTIVE_NORMALIZATION_CLASSIFICATIONS
+from .audio_utils import INACTIVE_NORMALIZATION_CLASSIFICATIONS, file_revision
 from dataclasses import dataclass
 import math
 import os
 import stat
 from typing import Any
-from .audio import file_revision
 
 from .models import ParamSpec
 from .models import DawCommand, DawCommandResult, SessionContext, TrackContext

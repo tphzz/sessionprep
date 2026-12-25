@@ -11,7 +11,7 @@ import sys
 from tempfile import mkdtemp
 from typing import Any
 
-from .audio import AUDIO_EXTENSIONS, file_revision
+from .audio_utils import AUDIO_EXTENSIONS, file_revision
 from .file_io import atomic_writer, sha256_file
 
 

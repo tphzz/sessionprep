@@ -45,6 +45,7 @@ from ..strip_silence import (
     default_group_strip_silence,
     resolve_track_strip_decision,
 )
+from .config_specs import cubase_core_config_params
 from .cubase_audit import (
     CUBASE_DEFAULT_FADER_CEILING_DB,
     CUBASE_DEFAULT_PAN_LAW_DB,
@@ -81,93 +82,9 @@ def normalize_cubase_gain_mode(value: str | None) -> str:
     return GAIN_MODE_TRIM_AND_FADER if method == TRACK_GAIN_METHOD_TRIM else GAIN_MODE_CLIP_AND_FADER
 
 
-_CUBASE_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
-    ParamSpec(
-        key="cubase_enable_blank_project",
-        type=bool,
-        default=True,
-        label="Enable Blank Project Choice",
-        description=(
-            "Expose a built-in zero-template 'Blank Cubase / Nuendo Project' target that synthesizes "
-            "a complete 64-bit .cpr project from scratch with linked Folder + Group Channel pairs "
-            "auto-created from active SessionPrep groups."
-        ),
-    ),
-    ParamSpec(
-        key="cubase_track_gain_method",
-        type=str,
-        default=TRACK_GAIN_METHOD_CLIP,
-        label="Track Gain Method",
-        description=(
-            "How pre-insert track gain is applied to Cubase / Nuendo audio tracks when Session "
-            "Gain Staging is Preserve Mix or Unity: native Event Volume Clip Gain (zero insert "
-            "slots, default) or built-in Pre-Insert Trim (Channel Strip Pre-Gain, \u00b148.0 dB, pre-Slot 1)."
-        ),
-        choices=[TRACK_GAIN_METHOD_CLIP, TRACK_GAIN_METHOD_TRIM],
-        choice_labels={
-            TRACK_GAIN_METHOD_CLIP: "Clip Gain (Native)",
-            TRACK_GAIN_METHOD_TRIM: "Pre-Insert Trim (Channel Strip)",
-        },
-    ),
-    ParamSpec(
-        key="cubase_apply_trim_gain",
-        type=bool,
-        default=True,
-        label="Apply Gain to Pre-Gain (Bus / Track)",
-        description=(
-            "Write calibrated Peak-Capped RMS gain into Channel Strip Pre-Gain on active Group "
-            "Channels (and audio tracks when enabled). Uncheck to leave Pre-Gain at unity 0.0 dB."
-        ),
-        gui_hidden=True,
-    ),
-    ParamSpec(
-        key="cubase_stage_bus_faders",
-        type=bool,
-        default=True,
-        label="Stage Mix Buses (Signal Flow)",
-        description=(
-            "Compute and apply Signal Flow gain staging to active Cubase / Nuendo Group Channels "
-            "in the main summing tree using Channel Strip Pre-Gain and inverse bus faders "
-            "(FX sends and Direct Routing parallel destinations are excluded from main summing)."
-        ),
-    ),
-    ParamSpec(
-        key="cubase_auto_route_folders",
-        type=bool,
-        default=True,
-        label="Auto-route Tracks to Folder Bus",
-        description=(
-            "Automatically route each added audio track's output to its assigned folder's linked "
-            "Group Channel (or nearest enclosing linked Group Channel for nested plain folders)."
-        ),
-    ),
-    ParamSpec(
-        key="cubase_remove_empty_folders",
-        type=bool,
-        default=True,
-        label="Clean Up Unused Template Tracks",
-        description=(
-            "Prune unassigned template Folder Tracks, their linked Group Channels, cascading "
-            "downstream Group buses left with zero surviving feeders, and unused VCA faders on "
-            "export while preserving FX return folders and active parallel routing."
-        ),
-    ),
-    ParamSpec(
-        key="cubase_apply_track_colors",
-        type=bool,
-        default=True,
-        label="Apply Track Colors from SessionPrep Groups",
-        description=(
-            "Map SessionPrep group colors to the nearest project UColorSet palette slot in Mix "
-            "Template mode, or synthesize exact RGB UColorSet entries in Blank Project mode."
-        ),
-    ),
-)
-
-
 def cubase_config_params() -> list[ParamSpec]:
     """Return Cubase / Nuendo gain-staging, Pre-Gain, routing, and color ParamSpecs."""
-    return list(_CUBASE_CONFIG_PARAMS)
+    return cubase_core_config_params()
 
 
 def cubase_strip_silence_config_params() -> list[ParamSpec]:

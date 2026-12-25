@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from ..detector import TrackDetector
 from ..models import DetectorResult, IssueLocation, Severity, TrackContext, LifecyclePhase
-from ..audio import is_silent
 
 
 class SilenceDetector(TrackDetector):
@@ -29,6 +28,8 @@ class SilenceDetector(TrackDetector):
         )
 
     def analyze(self, track: TrackContext) -> DetectorResult:
+        from ..audio import is_silent
+
         if is_silent(track):
             return DetectorResult(
                 detector_id=self.id,

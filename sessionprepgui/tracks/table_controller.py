@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from sessionpreplib.audio import NOISE_FLOOR_PEAK_DB
+from sessionpreplib.audio_utils import NOISE_FLOOR_PEAK_DB
 from sessionpreplib.daw_processor import is_repaired_transfer_track
 from sessionpreplib.models import GAIN_STAGING_OFF
 from sessionpreplib.processors.peak_capped_rms import update_post_gain_metrics
@@ -179,6 +179,10 @@ class TrackTableController(QObject):
         self._on_get_dawproject_topology = on_get_dawproject_topology
 
         self.batch_filenames: set[str] = set()
+
+    def bind_setup_table(self, table: _SetupDragTable) -> None:
+        """Attach Phase 3's setup table after lazy Phase 3 materialization."""
+        self._setup_table = table
 
     # ── Track selection & row lookup ─────────────────────────────────────
 

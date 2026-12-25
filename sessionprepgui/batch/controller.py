@@ -219,8 +219,14 @@ class BatchQueueController(QObject):
                 QDesktopServices.openUrl(QUrl.fromLocalFile(grandparent))
                 return
 
+        processors = self._state.daw_processors
+        if not processors:
+            from sessionpreplib.daw_processors import create_runtime_daw_processors
+            from ..daw.capabilities import coerce_gui_daw_config
+
+            processors = create_runtime_daw_processors(coerce_gui_daw_config(self._state.flat_config()))
         daw_processor = next(
-            (dp for dp in self._state.daw_processors if dp.id == item.daw_processor_id),
+            (dp for dp in processors if dp.id == item.daw_processor_id),
             None,
         )
         if not daw_processor:

@@ -12,60 +12,10 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import logging
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from xml.etree import ElementTree as ET
 import zipfile
 
-from cprlib import CprChannel, CprFolderNode, CprSession
-import songlib
-
-from .cubase_signal_flow import (
-    _next_unique_fid,
-    _resolve_folder_direct_group,
-)
-from .dawproject_signal_flow import (
-    _collect_raw_channels,
-    _identify_master_channel_id,
-    _inspect_topology_from_root,
-    _is_folder_elem,
-    _parse_volume_db,
-    _xml_bool,
-    dawproject_xml_to_mixer_session,
-    is_cubase_synthetic_io_folder,
-    is_cubase_template_app,
-    is_dawproject_fx_folder_name,
-    normalize_dawproject_trim_plugin,
-    read_dawproject_project_xml,
-)
-from .dawproject_vst3 import resolve_vst3_trim_donor
-from .logic_audit import read_active_project_data
-from .logic_signal_flow import (
-    LOGIC_STEREO_OUT_BUS_ID,
-    logic_to_mixer_session,
-)
-from .logic_writer import find_clean_placeholder_oids
-from .protools_ptx_preview import (
-    extract_blank_protools_snapshot,
-    extract_protools_template_snapshot,
-)
-from .reaper_rpp import (
-    RppChunk,
-    RppTrackNode,
-    collect_raw_auxrecv_uid_sets,
-    collect_reaper_assignable_folders,
-    extract_folder_tree,
-    is_pure_vca_control_track,
-    parse_auxrecv_audio_line,
-    parse_rpp,
-    read_track_vca_masks,
-    track_mainsend,
-    track_name,
-    track_volpan,
-)
-from .reaper_signal_flow import (
-    _flatten_tree_in_order,
-    _track_is_muted,
-)
 from .template_audit_cache import (
     file_stat_signature,
     get_cached_template_snapshot,
@@ -79,6 +29,12 @@ from .template_topology import (
     NodeKind,
     build_blank_topology_snapshot,
 )
+
+if TYPE_CHECKING:
+    from cprlib import CprChannel, CprFolderNode, CprSession
+    import songlib
+
+    from .reaper_rpp import RppChunk, RppTrackNode
 
 log = logging.getLogger(__name__)
 
@@ -97,6 +53,8 @@ def _dp_channel_id_map(
     master_cid: str | None,
 ) -> tuple[dict[str, str], dict[str, str]]:
     """Map channel_id -> node_id and folder_elem_id -> channel_id."""
+    from . import dawproject_signal_flow as _dp_sf
+
     cid_to_nid: dict[str, str] = {}
     trk_to_cid: dict[str, str] = {}
     for trk_el, ch_el, _pname, cid in raw_entries:
@@ -104,7 +62,7 @@ def _dp_channel_id_map(
             cid_to_nid[cid] = MASTER_NODE_ID
             continue
         role = (ch_el.get("role") or "regular").strip().lower()
-        if trk_el is not None and _is_folder_elem(trk_el):
+        if trk_el is not None and _dp_sf._is_folder_elem(trk_el):
             fid = str(trk_el.get("id") or cid)
             cid_to_nid[cid] = fid
             trk_to_cid[fid] = cid
@@ -117,6 +75,8 @@ def _dp_channel_id_map(
 
 
 def _dp_extract_sends(ch_el: Any, cid_to_nid: Mapping[str, str]) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    from . import dawproject_signal_flow as _dp_sf
+
     sends_el = ch_el.find("Sends")
     if sends_el is None:
         return (), ()
@@ -128,17 +88,19 @@ def _dp_extract_sends(ch_el: Any, cid_to_nid: Mapping[str, str]) -> tuple[tuple[
         if not tgt or tgt == MASTER_NODE_ID:
             continue
         en_el = snd.find("Enable")
-        enabled = _xml_bool(en_el.get("value"), True) if en_el is not None else True
+        enabled = _dp_sf._xml_bool(en_el.get("value"), True) if en_el is not None else True
         (active if enabled else parked).append(tgt)
     return tuple(active), tuple(parked)
 
 
 def _dp_has_non_vca_audio_child(folder_el: Any) -> tuple[bool, bool]:
     """Return ``(has_content_child, has_effect_child)`` across descendants of *folder_el*."""
+    from . import dawproject_signal_flow as _dp_sf
+
     has_content = False
     has_effect = False
     for child in folder_el.findall("Track"):
-        if _is_folder_elem(child):
+        if _dp_sf._is_folder_elem(child):
             c_cont, c_eff = _dp_has_non_vca_audio_child(child)
             has_content = has_content or c_cont
             has_effect = has_effect or c_eff
@@ -161,7 +123,9 @@ def _dp_collect_folders(
     has_top_effects: bool,
     master_cid: str | None,
 ) -> tuple[list[DawTemplateNode], dict[str, str]]:
-    is_cubase = is_cubase_template_app(root)
+    from . import dawproject_signal_flow as _dp_sf
+
+    is_cubase = _dp_sf.is_cubase_template_app(root)
     nodes: list[DawTemplateNode] = []
     folder_vca_by_fid: dict[str, str] = {}
     structure = root.find("Structure")
@@ -176,12 +140,12 @@ def _dp_collect_folders(
         is_top: bool,
     ) -> None:
         for trk in parent_el.findall("Track"):
-            if not _is_folder_elem(trk):
+            if not _dp_sf._is_folder_elem(trk):
                 continue
             fid = str(trk.get("id") or "")
             fname = str(trk.get("name") or "(unnamed)")
             ch_el = trk.find("Channel")
-            if is_cubase_synthetic_io_folder(
+            if _dp_sf.is_cubase_synthetic_io_folder(
                 fname,
                 parent_id=None if is_top else parent_fid,
                 has_channel=ch_el is not None,
@@ -194,7 +158,7 @@ def _dp_collect_folders(
             is_fx = (
                 has_fx_child
                 or (own_cid is not None and own_cid in effect_dest_cids)
-                or (is_cubase and has_top_effects and not trk.findall("Track") and is_dawproject_fx_folder_name(fname))
+                or (is_cubase and has_top_effects and not trk.findall("Track") and _dp_sf.is_dawproject_fx_folder_name(fname))
             )
             dest_cid = (ch_el.get("destination") or "").strip() if ch_el is not None else ""
             out_nid = cid_to_nid.get(dest_cid) if dest_cid else (MASTER_NODE_ID if ch_el is not None else None)
@@ -238,10 +202,12 @@ def _dp_collect_buses_and_vcas(
     main_fed: set[str],
     folder_ids_by_name: Mapping[str, str],
 ) -> tuple[list[DawTemplateNode], list[DawTemplateNode]]:
+    from . import dawproject_signal_flow as _dp_sf
+
     buses: list[DawTemplateNode] = []
     vcas: list[DawTemplateNode] = []
     for trk_el, ch_el, parent_name, cid in raw_entries:
-        if cid == master_cid or (trk_el is not None and _is_folder_elem(trk_el)):
+        if cid == master_cid or (trk_el is not None and _dp_sf._is_folder_elem(trk_el)):
             continue
         role = (ch_el.get("role") or "regular").strip().lower()
         name = str((trk_el.get("name") if trk_el is not None else None) or ch_el.get("name") or cid)
@@ -264,9 +230,9 @@ def _dp_collect_buses_and_vcas(
         dest_cid = (ch_el.get("destination") or "").strip()
         out_nid = cid_to_nid.get(dest_cid) if dest_cid else MASTER_NODE_ID
         act_sends, parked_sends = _dp_extract_sends(ch_el, cid_to_nid)
-        vol_db = _parse_volume_db(ch_el.find("Volume"))
+        vol_db = _dp_sf._parse_volume_db(ch_el.find("Volume"))
         mute_el = ch_el.find("Mute")
-        muted = _xml_bool(mute_el.get("value"), False) if mute_el is not None else False
+        muted = _dp_sf._xml_bool(mute_el.get("value"), False) if mute_el is not None else False
         is_fx = role == "effect"
         is_parallel = not is_fx and bid not in main_fed and out_nid is not None and (vol_db <= -90.0 or muted)
         buses.append(DawTemplateNode(
@@ -294,11 +260,13 @@ def extract_dawproject_snapshot_from_root(
     trim_plugin: str = "auto",
 ) -> DawTemplateSnapshot:
     """Build a :class:`DawTemplateSnapshot` directly from a parsed DAWproject XML root."""
-    pref = normalize_dawproject_trim_plugin(trim_plugin)
-    mmap = dawproject_xml_to_mixer_session(root, read_member, apply_trim_gain=True, preferred_trim_plugin=pref)
-    legacy_topo = _inspect_topology_from_root(root, mmap, template_path, preferred_trim_plugin=pref)
-    raw_entries = _collect_raw_channels(root)
-    master_cid = _identify_master_channel_id(raw_entries)
+    from . import dawproject_signal_flow as _dp_sf
+
+    pref = _dp_sf.normalize_dawproject_trim_plugin(trim_plugin)
+    mmap = _dp_sf.dawproject_xml_to_mixer_session(root, read_member, apply_trim_gain=True, preferred_trim_plugin=pref)
+    legacy_topo = _dp_sf._inspect_topology_from_root(root, mmap, template_path, preferred_trim_plugin=pref)
+    raw_entries = _dp_sf._collect_raw_channels(root)
+    master_cid = _dp_sf._identify_master_channel_id(raw_entries)
     master_name = mmap.node_by_channel_id.get(master_cid or "", "Stereo Out") if master_cid else "Stereo Out"
     cid_to_nid, trk_to_cid = _dp_channel_id_map(raw_entries, master_cid)
 
@@ -355,8 +323,10 @@ def extract_dawproject_template_snapshot(
     trim_plugin: str = "auto",
 ) -> DawTemplateSnapshot:
     """Parse (or reuse cached) :class:`DawTemplateSnapshot` for a ``.dawproject`` template."""
+    from . import dawproject_signal_flow as _dp_sf
+
     path = Path(template_path)
-    pref = normalize_dawproject_trim_plugin(trim_plugin)
+    pref = _dp_sf.normalize_dawproject_trim_plugin(trim_plugin)
     sig = file_stat_signature(path)
     cache_key = (sig, pref) if sig is not None else None
     if cache_key is not None:
@@ -364,7 +334,7 @@ def extract_dawproject_template_snapshot(
         if isinstance(cached, DawTemplateSnapshot):
             return cached
     with zipfile.ZipFile(path, "r") as zf:
-        root = ET.fromstring(read_dawproject_project_xml(zf))
+        root = ET.fromstring(_dp_sf.read_dawproject_project_xml(zf))
         names_lc = {m.replace("\\", "/").lower(): m for m in zf.namelist()}
 
         def _read_member(rel: str) -> bytes | None:
@@ -384,13 +354,15 @@ def _rpp_collect_audio_recvs(
     flat_nodes: list[RppTrackNode],
 ) -> tuple[dict[str, list[tuple[str, float, bool]]], dict[str, list[tuple[str, float, bool]]]]:
     """Return ``(outgoing_by_src_uid, incoming_by_dst_uid)`` filtering out sidechain & MIDI AUXRECVs."""
+    from . import reaper_rpp as _rpp
+
     n_tracks = len(flat_nodes)
     uid_by_idx = {i: nd.uid for i, nd in enumerate(flat_nodes)}
     outgoing: dict[str, list[tuple[str, float, bool]]] = {}
     incoming: dict[str, list[tuple[str, float, bool]]] = {}
     for dst_nd in flat_nodes:
         for ln in dst_nd.chunk.find_lines("AUXRECV"):
-            parsed = parse_auxrecv_audio_line(ln, n_tracks)
+            parsed = _rpp.parse_auxrecv_audio_line(ln, n_tracks)
             if parsed is None:
                 continue
             src_idx, _mode, amp, muted = parsed
@@ -408,8 +380,10 @@ def _rpp_resolve_output_and_sends(
     outgoing: Mapping[str, list[tuple[str, float, bool]]],
     live_bus_uids: set[str],
 ) -> tuple[str | None, tuple[str, ...], tuple[str, ...]]:
+    from . import reaper_rpp as _rpp
+
     sends_raw = list(outgoing.get(nd.uid, ()))
-    if track_mainsend(nd.chunk):
+    if _rpp.track_mainsend(nd.chunk):
         main_out: str | None = parent_uid if parent_uid is not None else MASTER_NODE_ID
     else:
         candidates = [(i, dst, amp) for i, (dst, amp, mut) in enumerate(sends_raw) if not mut and amp > 1e-6]
@@ -433,15 +407,16 @@ def _rpp_vca_links(
     empty_entry_uids: set[str],
 ) -> tuple[set[str], dict[str, set[str]], dict[str, str]]:
     """Return ``(pure_vca_uids, controlled_by_vca_uid, vca_name_by_folder_uid)``."""
+    from . import reaper_rpp as _rpp
     from .reaper import _collect_vca_followers_by_lead, _discover_template_folder_vcas
 
-    raw_in, raw_out = collect_raw_auxrecv_uid_sets(flat_nodes)
+    raw_in, raw_out = _rpp.collect_raw_auxrecv_uid_sets(flat_nodes)
     pure_vcas = {
-        nd.uid for nd in flat_nodes if is_pure_vca_control_track(nd, incoming_uids=raw_in, outgoing_uids=raw_out)
+        nd.uid for nd in flat_nodes if _rpp.is_pure_vca_control_track(nd, incoming_uids=raw_in, outgoing_uids=raw_out)
     }
     bindings = _discover_template_folder_vcas(tree, empty_entry_uids, raw_in, raw_out)
     followers_by_lead, _ = _collect_vca_followers_by_lead(tree, raw_in, raw_out)
-    name_by_uid = {nd.uid: (track_name(nd.chunk) or nd.uid) for nd in flat_nodes}
+    name_by_uid = {nd.uid: (_rpp.track_name(nd.chunk) or nd.uid) for nd in flat_nodes}
 
     controlled: dict[str, set[str]] = {v: set(followers_by_lead.get(v, ())) for v in pure_vcas}
     vca_name_by_folder: dict[str, str] = {}
@@ -465,21 +440,24 @@ class _RppGraphCtx:
 
 
 def _rpp_make_node(nd: RppTrackNode, ctx: _RppGraphCtx) -> tuple[str, DawTemplateNode] | None:
-    nm = track_name(nd.chunk) or nd.uid
+    from . import reaper_rpp as _rpp
+    from . import reaper_signal_flow as _rpp_sf
+
+    nm = _rpp.track_name(nd.chunk) or nd.uid
     puid = ctx.parent_by_uid.get(nd.uid)
     if nd.uid in ctx.pure_vcas:
         ctrl = tuple(sorted(ctx.vca_controlled.get(nd.uid, ())))
-        l_mask, f_mask = read_track_vca_masks(nd.chunk)
+        l_mask, f_mask = _rpp.read_track_vca_masks(nd.chunk)
         is_prun = bool(ctrl) or (l_mask == 0 and f_mask != 0) or (puid is not None)
         return "vca", DawTemplateNode(
             node_id=nd.uid, name=nm, node_kind="vca", parent_id=puid,
             vca_controlled_ids=ctrl, is_prunable=is_prun, role_label="VCA",
         )
     out_uid, act_s, pk_s = _rpp_resolve_output_and_sends(nd, puid, ctx.outgoing, set(ctx.live_bus_uids))
-    vol_db, _pan = track_volpan(nd.chunk)
-    muted = _track_is_muted(nd.chunk)
+    vol_db, _pan = _rpp.track_volpan(nd.chunk)
+    muted = _rpp_sf._track_is_muted(nd.chunk)
     if nd.uid in ctx.folder_uids:
-        has_items = any(c.chunk.find_chunk("ITEM") is not None for c in _flatten_tree_in_order([nd]))
+        has_items = any(c.chunk.find_chunk("ITEM") is not None for c in _rpp_sf._flatten_tree_in_order([nd]))
         return "folder", DawTemplateNode(
             node_id=nd.uid, name=nm, node_kind="routing_folder",
             parent_id=puid if puid in ctx.folder_uids else None, input_bus=nm,
@@ -531,10 +509,13 @@ def _rpp_build_nodes(
 
 def extract_reaper_snapshot_from_root(root: RppChunk, rpp_path: str | Path) -> DawTemplateSnapshot:
     """Build a :class:`DawTemplateSnapshot` directly from a parsed REAPER ``<REAPER_PROJECT>``."""
+    from . import reaper_rpp as _rpp
+    from . import reaper_signal_flow as _rpp_sf
+
     tracks = root.find_chunks("TRACK")
-    tree = extract_folder_tree(tracks)
-    flat_nodes = _flatten_tree_in_order(tree)
-    folder_dicts, empty_entry_uids = collect_reaper_assignable_folders(tracks, tree)
+    tree = _rpp.extract_folder_tree(tracks)
+    flat_nodes = _rpp_sf._flatten_tree_in_order(tree)
+    folder_dicts, empty_entry_uids = _rpp.collect_reaper_assignable_folders(tracks, tree)
     folder_uids = frozenset(str(f["id"]) for f in folder_dicts)
     parent_by_uid: dict[str, str | None] = {str(f["id"]): f.get("parent_id") for f in folder_dicts}
 
@@ -548,8 +529,8 @@ def extract_reaper_snapshot_from_root(root: RppChunk, rpp_path: str | Path) -> D
     pure_vcas, vca_controlled, vca_by_folder = _rpp_vca_links(tree, flat_nodes, empty_entry_uids)
     live_bus = frozenset(
         nd.uid for nd in flat_nodes
-        if not _track_is_muted(nd.chunk) and track_volpan(nd.chunk)[0] > -90.0
-        and (track_mainsend(nd.chunk) or bool(outgoing.get(nd.uid)))
+        if not _rpp_sf._track_is_muted(nd.chunk) and _rpp.track_volpan(nd.chunk)[0] > -90.0
+        and (_rpp.track_mainsend(nd.chunk) or bool(outgoing.get(nd.uid)))
     )
     main_fed: set[str] = set()
     for nd in flat_nodes:
@@ -573,6 +554,8 @@ def extract_reaper_snapshot_from_root(root: RppChunk, rpp_path: str | Path) -> D
 
 def extract_reaper_template_snapshot(rpp_path: str | Path) -> DawTemplateSnapshot:
     """Parse (or reuse cached) :class:`DawTemplateSnapshot` for a REAPER ``.rpp`` template."""
+    from .reaper_rpp import parse_rpp
+
     path = Path(rpp_path)
     sig = file_stat_signature(path)
     if sig is not None:
@@ -595,6 +578,8 @@ def _logic_stack_has_content(
     stack_oids: set[int],
     key_to_oid: Mapping[int, int],
 ) -> bool:
+    from .logic_writer import find_clean_placeholder_oids
+
     member_oids = [key_to_oid[int(mk)] for mk, _nm in st.members if int(mk) in key_to_oid]
     direct_non_stack = [oid for oid in member_oids if oid not in stack_oids]
     if not direct_non_stack:
@@ -607,6 +592,8 @@ def _logic_index_mixer_graph(
     lmap: Any,
     stack_by_oid: Mapping[int, Any],
 ) -> tuple[dict[str, str], dict[str, str], set[str], dict[str, list[float]]]:
+    from .logic_signal_flow import LOGIC_STEREO_OUT_BUS_ID
+
     bus_id_to_nid: dict[str, str] = {LOGIC_STEREO_OUT_BUS_ID: MASTER_NODE_ID}
     nid_by_name: dict[str, str] = {}
     for mt in lmap.mixer.tracks:
@@ -674,6 +661,7 @@ def _logic_build_aux_nodes(
 def extract_logic_snapshot_from_bytes(data: bytes, template_path: str | Path) -> DawTemplateSnapshot:
     """Build a :class:`DawTemplateSnapshot` from a Logic Pro ``ProjectData`` binary image."""
     from logicxkit.logic.services.arrange.stacks import read_stacks, read_tracks
+    from .logic_signal_flow import logic_to_mixer_session
 
     lmap = logic_to_mixer_session(data, apply_trim_gain=True)
     stacks = read_stacks(data)
@@ -726,6 +714,8 @@ def extract_logic_snapshot_from_bytes(data: bytes, template_path: str | Path) ->
 
 def extract_logic_template_snapshot(logicx_path: str | Path) -> DawTemplateSnapshot:
     """Parse (or reuse cached) :class:`DawTemplateSnapshot` for a Logic Pro ``.logicx`` bundle."""
+    from .logic_audit import read_active_project_data
+
     path = Path(logicx_path)
     sig = logic_bundle_stat_signature(path)
     if sig is not None:
@@ -988,6 +978,8 @@ def extract_studiopro_snapshot_from_session(song: songlib.SongSession, song_path
 
 def extract_studiopro_template_snapshot(song_path: str | Path) -> DawTemplateSnapshot:
     """Parse (or reuse cached) :class:`DawTemplateSnapshot` for a Studio Pro ``.song`` template."""
+    import songlib
+
     path = Path(song_path)
     sig = file_stat_signature(path)
     if sig is not None:
@@ -1058,6 +1050,8 @@ def _cpr_walk_folder_specs(
     sess: CprSession,
 ) -> tuple[list[tuple[str, str | None, CprFolderNode, CprChannel | None, bool]], dict[int, str]]:
     """Return ordered ``(fid, parent_fid, node, direct_bus, is_explicit_tggf)`` and ``group_ch_idx -> fid``."""
+    from .cubase_signal_flow import _next_unique_fid, _resolve_folder_direct_group
+
     ch_by_idx = {ch.index: ch for ch in sess.channels}
     trk_by_idx = {t.index: t for t in sess.tracks}
     bound: set[int] = set()
@@ -1293,6 +1287,8 @@ def extract_cubase_snapshot_from_session(sess: CprSession, cpr_path: str | Path)
 
 def extract_cubase_template_snapshot(cpr_path: str | Path) -> DawTemplateSnapshot:
     """Parse (or reuse cached) :class:`DawTemplateSnapshot` for a Cubase / Nuendo ``.cpr`` template."""
+    from cprlib import CprSession
+
     path = Path(cpr_path)
     sig = file_stat_signature(path)
     if sig is not None:
@@ -1321,6 +1317,9 @@ _MASTER_BY_DAW: dict[str, str] = {
 def _blank_dawproject_donor_meta(
     trim_plugin: str,
 ) -> tuple[str | None, bool, float | None, float | None, dict[str, tuple[float, float]]]:
+    from .dawproject_signal_flow import normalize_dawproject_trim_plugin
+    from .dawproject_vst3 import resolve_vst3_trim_donor
+
     pref = normalize_dawproject_trim_plugin(trim_plugin)
     bounds: dict[str, tuple[float, float]] = {}
     donor_name: str | None = None
@@ -1348,6 +1347,8 @@ def load_daw_template_snapshot(
     mode = (daw_mode or "").strip().lower()
     if is_blank_project:
         if mode == "protools":
+            from .protools_ptx_preview import extract_blank_protools_snapshot
+
             return extract_blank_protools_snapshot([dict(f) for f in (folders or ())])
         donor_name: str | None = None
         has_cal = False
@@ -1371,6 +1372,8 @@ def load_daw_template_snapshot(
     if not raw_path:
         return None
     if mode == "protools":
+        from .protools_ptx_preview import extract_protools_template_snapshot
+
         return extract_protools_template_snapshot(raw_path)
     if mode == "dawproject":
         return extract_dawproject_template_snapshot(raw_path, trim_plugin=trim_plugin)

@@ -3,20 +3,19 @@
 from __future__ import annotations
 
 import os
-import platform
+import sys
 
 DEFAULT_STEREO_WINDOW_MS = 250
 
 
 def get_app_dir() -> str:
     """Return the OS-specific configuration directory for SessionPrep."""
-    system = platform.system()
-    if system == "Windows":
+    if sys.platform == "win32":
         base = os.environ.get("APPDATA")
         if not base:
             base = os.path.expanduser("~")
         return os.path.join(base, "sessionprep")
-    if system == "Darwin":
+    if sys.platform == "darwin":
         return os.path.join(
             os.path.expanduser("~"),
             "Library",

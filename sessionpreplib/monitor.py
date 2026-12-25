@@ -10,13 +10,20 @@ import os
 
 import numpy as np
 
+from .audio_utils import (
+    DEFAULT_MONITOR_PAN_LAW as DEFAULT_MONITOR_PAN_LAW,
+    MIN_LOOP_SECONDS as MIN_LOOP_SECONDS,
+    VALID_MONITOR_PAN_LAWS as VALID_MONITOR_PAN_LAWS,
+    format_monitor_pan_law_choice as format_monitor_pan_law_choice,
+    min_loop_samples as min_loop_samples,
+    monitor_fade_length as monitor_fade_length,
+    parse_monitor_pan_law_db as parse_monitor_pan_law_db,
+)
 from .mix_bands import NEUTRAL_MIX_BANDS, MixBandFilterbank, MixBandState
 
 
 _DEVICE_MIN_NORMAL = float(np.finfo(np.float32).tiny)
 
-VALID_MONITOR_PAN_LAWS: tuple[str, ...] = ("-3", "0", "-6")
-DEFAULT_MONITOR_PAN_LAW: str = "-3"
 DEFAULT_MONITOR_TARGET_PEAK_DB: float = -1.0
 DEFAULT_MONITOR_MAX_BOOST_DB: float = 12.0
 DEFAULT_MONITOR_BOOST_FLOOR_DB: float = -60.0
@@ -24,14 +31,6 @@ _MIN_MONITOR_PAN_LAW_DB: float = -60.0
 _MIN_MONITOR_TARGET_PEAK_DB: float = -120.0
 _MAX_MONITOR_BOOST_DB: float = 60.0
 _ITU_FOLD_GAIN: float = 10.0 ** (-3.0 / 20.0)
-MIN_LOOP_SECONDS: float = 0.050
-
-
-def min_loop_samples(sample_rate: float) -> int:
-    """Return the minimum valid loop region length in samples (>= 50 ms, >= 64 samples)."""
-    if not math.isfinite(sample_rate) or sample_rate <= 0:
-        raise ValueError("Sample rate must be positive and finite.")
-    return max(64, math.ceil(MIN_LOOP_SECONDS * sample_rate))
 
 
 def _parse_loop_bound(value: object) -> int | None:
@@ -95,26 +94,6 @@ class MonitorSumResult:
     raw_peak: float
     applied_gain_db: float
     pan_law_db: float
-
-
-def parse_monitor_pan_law_db(value: object) -> float:
-    """Resolve a persisted or numeric pan-law preference to ``-3.0``, ``0.0``, or ``-6.0`` dB."""
-    text = str(value).strip() if value is not None else ""
-    if text in VALID_MONITOR_PAN_LAWS:
-        return float(text)
-    try:
-        numeric = float(text)
-    except ValueError:
-        return float(DEFAULT_MONITOR_PAN_LAW)
-    for valid in VALID_MONITOR_PAN_LAWS:
-        if math.isclose(numeric, float(valid), abs_tol=1e-6):
-            return float(valid)
-    return float(DEFAULT_MONITOR_PAN_LAW)
-
-
-def format_monitor_pan_law_choice(value: object) -> str:
-    """Normalize a persisted or numeric pan-law value to its canonical choice token."""
-    return str(int(round(parse_monitor_pan_law_db(value))))
 
 
 _PARALLEL_SUM_MIN_SAMPLES: int = 262_144
@@ -383,9 +362,7 @@ class MonitorPad:
 @lru_cache(maxsize=16)
 def monitor_fade(sample_rate):
     """Unit step of a 10 ms Blackman-windowed smoothing kernel."""
-    if not math.isfinite(sample_rate) or sample_rate <= 0:
-        raise ValueError("Sample rate must be positive and finite.")
-    t = np.linspace(0., 1., max(2, round(.01 * sample_rate)))
+    t = np.linspace(0., 1., monitor_fade_length(sample_rate))
     phase = (2 * np.pi) * t
     curve = t - (.5 * np.sin(phase) - .04 * np.sin(2 * phase)) / (.42 * 2 * np.pi)
     curve[0], curve[-1] = 0., 1.

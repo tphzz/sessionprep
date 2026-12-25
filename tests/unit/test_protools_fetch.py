@@ -3,7 +3,6 @@ from __future__ import annotations
 import sys
 import types
 import json
-import platform
 from types import SimpleNamespace
 from pathlib import Path
 
@@ -70,10 +69,10 @@ def fake_ptsl(monkeypatch):
     return engines
 
 
-@pytest.fixture(params=("Windows", "Darwin"))
+@pytest.fixture(params=("win32", "darwin"))
 def supported_template_platform(request, monkeypatch):
     """Exercise native template-cache paths independently of the test host."""
-    monkeypatch.setattr(platform, "system", lambda: request.param)
+    monkeypatch.setattr(sys, "platform", request.param)
 
 
 def _processor(tmp_path, timeout=60.0):
@@ -319,7 +318,7 @@ def test_fetch_ignore_cache_refreshes_template_cache(
 def test_linux_fetch_does_not_use_or_rewrite_native_template_cache(
     fake_ptsl, monkeypatch, tmp_path
 ):
-    monkeypatch.setattr(platform, "system", lambda: "Linux")
+    monkeypatch.setattr(sys, "platform", "linux")
     template_file = _template_file(tmp_path, monkeypatch)
     cache_file = _cache_file(tmp_path, monkeypatch)
     cached = {

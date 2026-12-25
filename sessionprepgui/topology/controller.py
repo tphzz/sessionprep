@@ -11,7 +11,6 @@ import sys
 import time
 from typing import TYPE_CHECKING, Any
 
-import numpy as np
 from PySide6.QtCore import QObject, QThread, QTimer, Qt, QUrl, Signal, Slot
 from PySide6.QtGui import QAction, QDesktopServices
 from shiboken6 import isValid
@@ -23,7 +22,7 @@ from PySide6.QtWidgets import (
     QTreeWidgetItem,
 )
 
-from sessionpreplib.monitor import DEFAULT_MONITOR_PAN_LAW, parse_monitor_pan_law_db
+from sessionpreplib.audio_utils import DEFAULT_MONITOR_PAN_LAW, parse_monitor_pan_law_db
 from sessionpreplib.topology import build_default_topology
 
 from ..controls import set_action_busy
@@ -32,7 +31,6 @@ from ..shell import MainWindowShell
 from ..state import WorkspaceState
 from ..theme import COLORS
 from ..tracks.table_widgets import _PHASE_ANALYSIS, _PHASE_SETUP, _PHASE_TOPOLOGY
-from ..waveform.compute import WaveformLoadWorker
 from ..waveform.detach import WaveformDetachController
 from ..waveform.panel import WaveformPanel
 from ..waveform.peakcache import compose_entry_peaks, compose_multi_peaks, peak_source_key
@@ -1329,7 +1327,7 @@ class TopologyController(QObject):
             return
         if (
             audio_data is None
-            or (isinstance(audio_data, np.ndarray) and audio_data.size == 0)
+            or getattr(audio_data, "size", None) == 0
             or (isinstance(audio_data, list) and not audio_data)
         ):
             self.page.wf_panel.waveform.set_loading(False)
@@ -1345,6 +1343,8 @@ class TopologyController(QObject):
         self._cancel_wf_worker()
 
         rid = self.wf_request_id if request_id is None else request_id
+        from ..waveform.compute import WaveformLoadWorker
+
         worker = WaveformLoadWorker(
             audio_data,
             samplerate,
@@ -1525,6 +1525,8 @@ class TopologyController(QObject):
             and channel is not None
             and 0 <= channel < len(display_audio)
         ):
+            import numpy as np
+
             lane = np.asarray(display_audio[channel], dtype=np.float64)
             side = (
                 self.cached_lane_sides[channel]

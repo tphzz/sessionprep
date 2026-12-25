@@ -1046,3 +1046,10 @@ def sanitize_output_folder(name: str) -> str | None:
     if name.upper() in _WINDOWS_RESERVED:
         return None
     return name
+
+
+def _set_param_row_enabled(widget: QWidget, enabled: bool) -> None:
+    """Enable or disable a parameter widget together with its companion row widgets."""
+    widget.setEnabled(enabled)
+    for companion in getattr(widget, "_param_row_widgets", ()):
+        companion.setEnabled(enabled)

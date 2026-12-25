@@ -57,6 +57,11 @@ from ..strip_silence import (
     default_group_strip_silence,
     resolve_track_strip_decision,
 )
+from .config_specs import (
+    DAWPROJECT_TRIM_PLUGIN_LABELS as DAWPROJECT_TRIM_PLUGIN_LABELS,
+    VALID_DAWPROJECT_TRIM_PLUGINS as VALID_DAWPROJECT_TRIM_PLUGINS,
+    dawproject_core_config_params,
+)
 from .dawproject_vst3 import (
     Vst3TrimDonor,
     has_calibrated_vst3_trim_donor,
@@ -137,14 +142,6 @@ _XSD_CHILD_ORDER_BY_PARENT: dict[str, dict[str, int]] = {
     },
 }
 
-VALID_DAWPROJECT_TRIM_PLUGINS = ("auto", "trackcontrol", "protility")
-DAWPROJECT_TRIM_PLUGIN_LABELS: dict[str, str] = {
-    "auto": "Auto (Template / TrackControl)",
-    "trackcontrol": "DMG Audio TrackControl",
-    "protility": "Process.Audio Protility",
-}
-
-
 def normalize_dawproject_trim_plugin(value: str | None) -> str:
     pid = (value or "auto").strip().lower()
     return pid if pid in VALID_DAWPROJECT_TRIM_PLUGINS else "auto"
@@ -152,81 +149,7 @@ def normalize_dawproject_trim_plugin(value: str | None) -> str:
 
 def dawproject_config_params() -> list[ParamSpec]:
     """Return DAWproject blank-project, gain-staging, VST3 Trim, and signal-flow bus parameters."""
-    return [
-        ParamSpec(
-            key="dawproject_enable_blank_project", type=bool, default=True,
-            label="Enable Blank Project Choice",
-            description=(
-                "Expose a built-in zero-template 'Blank DAWproject' target that synthesizes "
-                "a fresh .dawproject archive with Submix Folder tracks auto-created from active SessionPrep groups."
-            ),
-        ),
-        ParamSpec(
-            key="dawproject_track_gain_method",
-            type=str,
-            default=TRACK_GAIN_METHOD_TRIM,
-            choices=[TRACK_GAIN_METHOD_TRIM, TRACK_GAIN_METHOD_CLIP],
-            choice_labels={
-                TRACK_GAIN_METHOD_TRIM: "Pre-Insert Trim (VST3 \u00b7 Cross-DAW)",
-                TRACK_GAIN_METHOD_CLIP: "Clip Gain (Native \u00b7 Bitwig / Spec)",
-            },
-            label="Track Gain Method",
-            description=(
-                "How pre-insert track gain is applied in DAWproject when Session Gain Staging is "
-                "Preserve Mix or Unity: Pre-Insert Trim (VST3 \u00b7 Cross-DAW, default) or native Clip Gain "
-                "(Bitwig / Spec, zero plugins on audio tracks)."
-            ),
-        ),
-        ParamSpec(
-            key="dawproject_trim_plugin", type=str, default="auto",
-            choices=list(VALID_DAWPROJECT_TRIM_PLUGINS),
-            choice_labels=dict(DAWPROJECT_TRIM_PLUGIN_LABELS),
-            label="Pre-Insert Trim",
-            description=(
-                "Preferred VST3 gain-trim plugin inserted into Slot 1. Auto uses the template's "
-                "donor (donor-only); explicit TrackControl/Protility clones from the template or "
-                "synthesizes a calibrated VST3 preset automatically when no donor is present."
-            ),
-        ),
-        ParamSpec(
-            key="dawproject_apply_trim_gain", type=bool, default=True,
-            label="Apply Gain to Inserted VST3 Trim",
-            description=(
-                "Patch the calibrated VST3 .vstpreset gain value directly for TrackControl and "
-                "Protility (verified in Cubase 16 & Bitwig 6). Uncheck to insert unity (0.0 dB) instances."
-            ),
-            gui_hidden=True,
-        ),
-        ParamSpec(
-            key="dawproject_stage_bus_faders", type=bool, default=True,
-            label="Stage Mix Buses (Signal Flow)",
-            description=(
-                "Reconstruct the template signal-flow DAG, sum adjusted audio tracks, and calibrate "
-                "routing folder and submix buses within the template fader ceiling."
-            ),
-        ),
-        ParamSpec(
-            key="dawproject_pan_law_db", type=float, default=-3.0, min=-6.0, max=0.0,
-            label="Signal-Flow Pan Law (dB)",
-            description="Pan depth used when summing mono/panned tracks through the signal-flow DAG.",
-        ),
-        ParamSpec(
-            key="dawproject_remove_unused_buses", type=bool, default=True,
-            label="Clean Up Unused Template Tracks",
-            description=(
-                "Remove empty template folders, cascading orphaned submix buses with zero surviving "
-                "feeders, and unused VCAs on export while preserving FX folders/returns and active parallel buses."
-            ),
-        ),
-        ParamSpec(
-            key="dawproject_apply_track_colors", type=bool, default=True,
-            label="Apply Track Colors from SessionPrep Groups",
-            description=(
-                "Write SessionPrep group RGB colors onto created DAWproject audio tracks, clips, "
-                "and Blank Project Submix Folders."
-            ),
-        ),
-    ]
+    return dawproject_core_config_params()
 
 
 def dawproject_strip_silence_config_params() -> list[ParamSpec]:

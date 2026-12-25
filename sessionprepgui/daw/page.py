@@ -531,6 +531,10 @@ class SessionAssemblyPage(QWidget):
         return width + self.setup_table.verticalHeader().width() + _SETUP_TABLE_EXTRA_WIDTH
 
     def fit_splitter_to_table(self) -> None:
+        from shiboken6 import isValid
+
+        if not isValid(self) or not isValid(self.splitter) or not isValid(self.setup_table):
+            return
         total_width = self.splitter.width() - self.splitter.handleWidth()
         if total_width <= 0:
             return
@@ -541,4 +545,4 @@ class SessionAssemblyPage(QWidget):
         self.splitter.setSizes([left_width, max(0, total_width - left_width)])
 
     def schedule_splitter_fit(self) -> None:
-        QTimer.singleShot(0, self.fit_splitter_to_table)
+        QTimer.singleShot(0, self, self.fit_splitter_to_table)

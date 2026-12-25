@@ -7,7 +7,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 import math
 import os
-import platform
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -29,6 +29,11 @@ from ..strip_silence import (
     compute_strip_regions_from_envelope,
 )
 from . import ptsl_helpers as ptslh
+from .config_specs import (
+    PROTOOLS_PTSL_UI_ENABLED as PROTOOLS_PTSL_UI_ENABLED,
+    protools_all_config_params,
+    protools_ptsl_connection_params,
+)
 from .protools_blank import (
     BLANK_PROTOOLS_DISPLAY_NAME,
     BLANK_PROTOOLS_INSTANCE_ID,
@@ -42,11 +47,9 @@ from .protools_ptx import (
     execute_folder_output_routing,
     is_patchable_ptx_candidate,
     is_valid_ptx_file,
-    ptx_config_params,
     resolve_protools_track_staging,
     resolve_protools_track_strip,
     run_post_close_ptx_enhancement,
-    strip_silence_config_params,
 )
 from .protools_ptx_offline import execute_offline_ptx_creation
 from .protools_ptx_plan import build_protools_creation_plan
@@ -100,11 +103,6 @@ class _LiveProToolsOptions:
     strip_params: StripSilenceParams
 
 
-# Master UI flag hiding Transfer Mode and PTSL Connection Settings in Preferences / Phase 2 Config
-# while keeping Live PTSL + .ptx Hybrid backend code and saved preset keys intact.
-PROTOOLS_PTSL_UI_ENABLED: bool = False
-
-
 def _sanitize_pt_ceiling(value: Any, *, default: float = 12.0) -> float:
     """Coerce *value* to a finite Pro Tools fader ceiling within ``0.0..12.0 dB``."""
     if isinstance(value, bool):
@@ -120,87 +118,13 @@ def _sanitize_pt_ceiling(value: Any, *, default: float = 12.0) -> float:
 
 def default_protools_templates_dir() -> Path | None:
     """Return the default Pro Tools Session Templates directory on Windows/macOS, else ``None``."""
-    if platform.system() not in ("Windows", "Darwin"):
+    if sys.platform not in ("win32", "darwin"):
         return None
     return Path.home() / "Documents" / "Pro Tools" / "Session Templates"
 
 
 def _ptsl_connection_params() -> list[ParamSpec]:
-    hidden = not PROTOOLS_PTSL_UI_ENABLED
-    return [
-        ParamSpec(
-            key="protools_temp_dir",
-            type=str,
-            default="",
-            label="Temporary project directory",
-            description=(
-                "Directory for temporary Pro Tools sessions during Live PTSL inspection "
-                "(PTSL only; leave empty for system temp)."
-            ),
-            widget_hint="path_picker_folder",
-            gui_hidden=hidden,
-        ),
-        ParamSpec(
-            key="protools_company_name",
-            type=str,
-            default="github.com",
-            label="Company Name",
-            description="Company name sent during the PTSL handshake (PTSL only).",
-            gui_hidden=hidden,
-        ),
-        ParamSpec(
-            key="protools_application_name",
-            type=str,
-            default="sessionprep",
-            label="Application Name",
-            description="Application name sent during the PTSL handshake (PTSL only).",
-            gui_hidden=hidden,
-        ),
-        ParamSpec(
-            key="protools_host",
-            type=str,
-            default="localhost",
-            label="Host",
-            description="Hostname or IP address of the Pro Tools PTSL server (PTSL only).",
-            gui_hidden=hidden,
-        ),
-        ParamSpec(
-            key="protools_port",
-            type=int,
-            default=31416,
-            label="Port",
-            description="Port number of the Pro Tools PTSL server (PTSL only).",
-            min=1,
-            max=65535,
-            gui_hidden=hidden,
-        ),
-        ParamSpec(
-            key="protools_command_delay",
-            type=float,
-            default=0.5,
-            label="Command Delay (s)",
-            description=(
-                "Seconds to wait between Pro Tools commands "
-                "(folder select, import, etc.; PTSL only)."
-            ),
-            min=0.1,
-            max=5.0,
-            gui_hidden=hidden,
-        ),
-        ParamSpec(
-            key="protools_template_create_timeout",
-            type=float,
-            default=60.0,
-            label="Template Create Timeout (s)",
-            description=(
-                "Seconds to wait for Pro Tools to create and open a session "
-                "from a template (PTSL only)."
-            ),
-            min=5.0,
-            max=300.0,
-            gui_hidden=hidden,
-        ),
-    ]
+    return protools_ptsl_connection_params(ptsl_ui_enabled=PROTOOLS_PTSL_UI_ENABLED)
 
 
 class ProToolsDawProcessor(DawProcessor):
@@ -289,39 +213,7 @@ class ProToolsDawProcessor(DawProcessor):
 
     @classmethod
     def config_params(cls) -> list[ParamSpec]:
-        base = super().config_params()
-        transfer_mode = ParamSpec(
-            key="protools_transfer_backend",
-            type=str,
-            default="offline_ptx",
-            label="Transfer Mode",
-            description=(
-                "Write .ptx sessions and Audio Files/ directly offline (no Pro Tools required), "
-                "or control a running Pro Tools instance via PTSL + post-close .ptx patching."
-            ),
-            choices=["offline_ptx", "ptsl_hybrid"],
-            choice_labels={
-                "offline_ptx": "Offline .ptx Writer",
-                "ptsl_hybrid": "Live PTSL + .ptx Hybrid",
-            },
-            gui_hidden=not PROTOOLS_PTSL_UI_ENABLED,
-        )
-        enable_blank = ParamSpec(
-            key="protools_enable_blank_project",
-            type=bool,
-            default=True,
-            label="Enable Blank Project Choice",
-            description=(
-                "Expose a built-in zero-template 'Blank Pro Tools Project' target that synthesizes "
-                "a fresh .ptx session with Routing Folders auto-created from active SessionPrep groups."
-            ),
-        )
-        return (
-            [base[0], transfer_mode, *base[1:], enable_blank]
-            + ptx_config_params()
-            + strip_silence_config_params()
-            + _ptsl_connection_params()
-        )
+        return protools_all_config_params(ptsl_ui_enabled=PROTOOLS_PTSL_UI_ENABLED)
 
     def configure(self, config: dict[str, Any]) -> None:
         saved = config.get(f"{self.id}_enabled")

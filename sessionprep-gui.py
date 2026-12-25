@@ -60,6 +60,10 @@ if __name__ == "__main__":
 
         sys.exit(self_test())
 
+    from sessionpreplib.logging_setup import setup_logging
+
+    setup_logging()
+
     from sessionprepgui import main
 
     if "--gui-smoke-test" in sys.argv:

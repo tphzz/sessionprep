@@ -3,14 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .theme import COLORS
-from sessionpreplib.triage import (
-    DetectionTriageEntry,
-    TriageKey,
-    compute_track_triage_summary,
-)
+
+if TYPE_CHECKING:
+    from sessionpreplib.triage import DetectionTriageEntry, TriageKey
 
 
 # ---------------------------------------------------------------------------
@@ -86,6 +84,8 @@ def track_analysis_label(
         track._cache.get("repair_error")
         or (track.corrected_analysis and any(r.error for r in track.corrected_analysis.results.values()))
     )
+    from sessionpreplib.triage import compute_track_triage_summary
+
     summary = compute_track_triage_summary(track, detectors, triage_map, config=config)
 
     if summary.open_trackable > 0:
@@ -129,6 +129,8 @@ def track_analysis_tooltip(
     """Return a concise multi-line tooltip describing per-finding triage state."""
     if track.status != "OK":
         return "Track failed to load or analyze."
+    from sessionpreplib.triage import compute_track_triage_summary
+
     summary = compute_track_triage_summary(track, detectors, triage_map, config=config)
     if not summary.findings:
         return "Clean — no detector findings."

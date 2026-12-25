@@ -4,7 +4,7 @@ from collections import Counter
 
 from ..detector import SessionDetector
 from ..models import DetectorResult, Severity, SessionContext
-from ..audio import format_duration
+from ..audio_utils import format_duration
 
 
 class LengthConsistencyDetector(SessionDetector):

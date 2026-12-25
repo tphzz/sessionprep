@@ -26,7 +26,7 @@ from sessionpreplib.param_help import (
 )
 
 from ..icons import icon
-from ..theme import COLORS
+from ..theme import COLORS, MONO_FONT_FAMILY
 
 HELP_DOCK_WIDTH = 340
 HELP_POPOVER_WIDTH = 340
@@ -202,7 +202,7 @@ def _render_tech_footer_html(spec: Any) -> str:
         parts.append(f"Range: {escape(range_str)}")
     return (
         f'<div style="margin-top:14px; padding-top:8px; border-top:1px solid {COLORS["accent"]}; '
-        f'color:{COLORS["metadata"]}; font-size:8pt; font-family:monospace;">'
+        f'color:{COLORS["metadata"]}; font-size:8pt; font-family:{MONO_FONT_FAMILY};">'
         + " &nbsp;&middot;&nbsp; ".join(parts)
         + "</div>"
     )

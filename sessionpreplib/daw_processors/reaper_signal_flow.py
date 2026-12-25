@@ -61,12 +61,12 @@ from .reaper_rpp import (
     track_pan_law,
     track_volpan,
 )
+from .config_specs import reaper_core_config_params
 from .reaper_trim import (
     JSFX_VOLUME_MAX_DB,
     JSFX_VOLUME_MIN_DB,
     REAPER_TRIM_PLUGIN_LABELS,
     ReaperVst3Donor,
-    VALID_REAPER_TRIM_PLUGINS,
     collect_reaper_vst3_donors,
     identify_reaper_slot1_trim_plugin,
     inspect_reaper_slot1_trim,
@@ -99,107 +99,9 @@ def normalize_reaper_gain_mode(value: str | None) -> str:
     return GAIN_MODE_TRIM_AND_FADER if method == TRACK_GAIN_METHOD_TRIM else GAIN_MODE_CLIP_AND_FADER
 
 
-_REAPER_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
-    ParamSpec(
-        key="reaper_enable_blank_project",
-        type=bool,
-        default=True,
-        label="Enable Blank Project Choice",
-        description=(
-            "Expose a built-in 'Blank REAPER Project' target that requires no .rpp template "
-            "and automatically creates top-level REAPER Folder Tracks from active SessionPrep groups."
-        ),
-    ),
-    ParamSpec(
-        key="reaper_track_gain_method",
-        type=str,
-        default=TRACK_GAIN_METHOD_CLIP,
-        label="Track Gain Method",
-        description=(
-            "How pre-insert track gain is applied to REAPER audio tracks when Session Gain Staging "
-            "is Preserve Mix or Unity: native Item Gain (VOLPAN, zero plugins on audio tracks, default) "
-            "or Pre-Insert Trim (JSFX / VST3)."
-        ),
-        choices=[TRACK_GAIN_METHOD_CLIP, TRACK_GAIN_METHOD_TRIM],
-        choice_labels={
-            TRACK_GAIN_METHOD_CLIP: "Item Gain (Native)",
-            TRACK_GAIN_METHOD_TRIM: "Pre-Insert Trim (JSFX / VST3)",
-        },
-    ),
-    ParamSpec(
-        key="reaper_trim_plugin",
-        type=str,
-        default="jsfx_volume",
-        label="Pre-Insert Trim",
-        description=(
-            "Plugin used for Slot 1 Bus Trim (and optional Track Slot 1 Trim). "
-            "Built-in JSFX utility/volume works in every REAPER installation with zero third-party plugins."
-        ),
-        choices=list(VALID_REAPER_TRIM_PLUGINS),
-        choice_labels=dict(REAPER_TRIM_PLUGIN_LABELS),
-    ),
-    ParamSpec(
-        key="reaper_apply_trim_gain",
-        type=bool,
-        default=True,
-        label="Apply Gain to Inserted Trim (Bus / Track)",
-        description=(
-            "Write calibrated Peak-Capped RMS trim gain into Slot 1 Bus Trim (and Track Trim "
-            "when Pre-Insert Trim mode is active). Uncheck to insert Trim plugins at unity 0.0 dB."
-        ),
-        gui_hidden=True,
-    ),
-    ParamSpec(
-        key="reaper_stage_bus_faders",
-        type=bool,
-        default=True,
-        label="Stage Mix Buses (Signal Flow)",
-        description=(
-            "Compute and apply Signal Flow gain staging to active REAPER folder and submix buses "
-            "using Slot 1 Trim and inverse bus faders."
-        ),
-    ),
-    ParamSpec(
-        key="reaper_pan_law_db",
-        type=float,
-        default=0.0,
-        min=-6.0,
-        max=0.0,
-        label="Signal-Flow Pan Law (dB)",
-        description=(
-            "Fallback stereo pan law for REAPER Signal Flow calculations when the .rpp template "
-            "does not specify PANLAW. Declared project PANLAW (including gain-compensated boost "
-            "pans) and per-track VOLPAN overrides are honored automatically."
-        ),
-        gui_hidden=True,
-    ),
-    ParamSpec(
-        key="reaper_remove_empty_folders",
-        type=bool,
-        default=True,
-        label="Clean Up Unused Template Tracks",
-        description=(
-            "Automatically prune unassigned template folder tracks, cascading orphaned downstream "
-            "submix buses, and unused VCA leader tracks while keeping ISBUS nesting balanced, "
-            "FX folders/returns and active parallel buses preserved, and AUXRECV send indices remapped."
-        ),
-    ),
-    ParamSpec(
-        key="reaper_apply_track_colors",
-        type=bool,
-        default=True,
-        label="Apply Track Colors from SessionPrep Groups",
-        description=(
-            "Write SessionPrep group colors onto newly created REAPER audio tracks and "
-            "Blank Project folder tracks via PEAKCOL."
-        ),
-    ),
-)
-
-
 def reaper_config_params() -> list[ParamSpec]:
     """Return REAPER gain-staging, JSFX/VST3 Trim, and folder/bus cleanup ParamSpecs."""
-    return list(_REAPER_CONFIG_PARAMS)
+    return reaper_core_config_params()
 
 
 def reaper_strip_silence_config_params() -> list[ParamSpec]:

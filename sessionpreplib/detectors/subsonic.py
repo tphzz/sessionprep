@@ -1,11 +1,14 @@
 from __future__ import annotations
 
-import numpy as np
+import math
+from typing import TYPE_CHECKING
 
 from ..models import ParamSpec
 from ..detector import TrackDetector
 from ..models import DetectorResult, IssueLocation, Severity, TrackContext
-from ..audio import is_silent, subsonic_stft_analysis
+
+if TYPE_CHECKING:
+    import numpy as np
 
 
 class SubsonicDetector(TrackDetector):
@@ -149,6 +152,8 @@ class SubsonicDetector(TrackDetector):
         ch_ratios: dict[int, float] = {}
         ch_warn: dict[int, bool] = {}
         ch_win_ratios: dict[int | None, list[tuple[int, int, float]]] = {}
+        from ..audio import subsonic_stft_analysis
+
         for ch, signal in channels_to_analyze:
             whole_ratio, win_ratios = subsonic_stft_analysis(
                 signal, track.samplerate, cutoff,
@@ -157,7 +162,7 @@ class SubsonicDetector(TrackDetector):
             )
             ch_key = ch if ch is not None else 0
             ch_ratios[ch_key] = whole_ratio
-            ch_warn[ch_key] = bool(np.isfinite(whole_ratio) and whole_ratio >= threshold)
+            ch_warn[ch_key] = bool(math.isfinite(whole_ratio) and whole_ratio >= threshold)
             ch_win_ratios[ch] = win_ratios
         return channels_to_analyze, ch_ratios, ch_warn, ch_win_ratios
 
@@ -198,13 +203,15 @@ class SubsonicDetector(TrackDetector):
         ]
 
     def analyze(self, track: TrackContext) -> DetectorResult:
+        from ..audio import is_silent
+
         if is_silent(track):
             return DetectorResult(
                 detector_id=self.id,
                 severity=Severity.CLEAN,
                 summary="silent track",
                 applicable=False,
-                data={"subsonic_ratio_db": float(-np.inf), "subsonic_warn": False,
+                data={"subsonic_ratio_db": -math.inf, "subsonic_warn": False,
                       "per_channel": {}},
             )
 
@@ -214,9 +221,9 @@ class SubsonicDetector(TrackDetector):
             track, cutoff, threshold
         )
 
-        combined_ratio = max(ch_ratios.values()) if ch_ratios else float(-np.inf)
+        combined_ratio = max(ch_ratios.values()) if ch_ratios else -math.inf
         any_ch_warn = any(ch_warn.values())
-        combined_warn = bool(np.isfinite(combined_ratio) and combined_ratio >= threshold)
+        combined_warn = bool(math.isfinite(combined_ratio) and combined_ratio >= threshold)
         result_data: dict = {
             "subsonic_ratio_db": float(combined_ratio),
             "subsonic_warn": combined_warn or any_ch_warn,
@@ -246,7 +253,7 @@ class SubsonicDetector(TrackDetector):
             for ch in sorted(ch_ratios):
                 r = ch_ratios[ch]
                 tag = " ⚠" if ch_warn.get(ch) else ""
-                if np.isfinite(r):
+                if math.isfinite(r):
                     detail_lines.append(f"Channel {ch}: {r:.1f} dB{tag}")
 
         if self.windowed:
@@ -309,7 +316,7 @@ class SubsonicDetector(TrackDetector):
             all_regions.extend(regions)
 
         # Prefer measured band evidence over activity-only fallback locations.
-        all_regions.sort(key=lambda r: r.get("max_ratio_db", -np.inf), reverse=True)
+        all_regions.sort(key=lambda r: r.get("max_ratio_db", -math.inf), reverse=True)
         all_regions = all_regions[:max_reg]
 
         # Build issues and detail lines from regions
@@ -348,7 +355,7 @@ class SubsonicDetector(TrackDetector):
         regions: list[dict] = []
         current: dict | None = None
         for s_start, s_end, ratio in ratios:
-            exceeds = bool(np.isfinite(ratio) and ratio >= threshold)
+            exceeds = bool(math.isfinite(ratio) and ratio >= threshold)
             if exceeds:
                 if current is None:
                     current = {
@@ -386,6 +393,8 @@ class SubsonicDetector(TrackDetector):
         """
         if signal.ndim != 1 or signal.size == 0:
             return []
+
+        import numpy as np
 
         n = signal.size
         win_samples = max(8, int(samplerate * window_ms / 1000))

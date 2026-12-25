@@ -1,22 +1,12 @@
 from __future__ import annotations
 
+import math
 from typing import TypedDict
 
-import numpy as np
-
+from ..audio_utils import format_duration, linear_to_db, parse_rms_anchor_override
 from ..models import ParamSpec
 from ..detector import TrackDetector
 from ..models import DetectorResult, IssueLocation, Severity, TrackContext
-from ..audio import (
-    get_rms_window_means,
-    get_gated_rms_data,
-    get_window_samples,
-    is_silent,
-    linear_to_db,
-    format_duration,
-    parse_rms_anchor_override,
-    resolve_rms_anchor,
-)
 
 
 class _TailRegion(TypedDict):
@@ -100,7 +90,7 @@ class TailExceedanceDetector(TrackDetector):
         self.tail_max_regions = config.get("tail_max_regions", 20)
         self.tail_hop_ms = config.get("tail_hop_ms", 10)
 
-    def _non_applicable(self, summary: str, anchor_db: float = float(-np.inf)) -> DetectorResult:
+    def _non_applicable(self, summary: str, anchor_db: float = -math.inf) -> DetectorResult:
         return DetectorResult(
             detector_id=self.id,
             severity=Severity.CLEAN,
@@ -118,6 +108,9 @@ class TailExceedanceDetector(TrackDetector):
         )
 
     def _scan_tail_regions(self, track: TrackContext, anchor_mean: float) -> list[_TailRegion]:
+        import numpy as np
+        from ..audio import get_gated_rms_data, get_rms_window_means, get_window_samples
+
         window_means = get_rms_window_means(track, self.window_ms, self.stereo_mode)
         if window_means.size == 0:
             return []
@@ -230,6 +223,8 @@ class TailExceedanceDetector(TrackDetector):
         )
 
     def analyze(self, track: TrackContext) -> DetectorResult:
+        from ..audio import is_silent, resolve_rms_anchor
+
         if is_silent(track):
             return self._non_applicable("silent track")
 

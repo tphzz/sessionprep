@@ -5,10 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import logging
 import math
-
-import numpy as np
-
-from sessionpreplib.audio import max_momentary_rms, squared_sample_prefix
+from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import (QColor, QFont, QLinearGradient, QPainter,
@@ -16,6 +13,9 @@ from PySide6.QtGui import (QColor, QFont, QLinearGradient, QPainter,
 
 from ..theme import COLORS
 from .peakcache import PeakData, query_peaks_fast
+
+if TYPE_CHECKING:
+    import numpy as np
 
 _CHANNEL_COLORS = [
     "#44aa44", "#44aaaa", "#aa44aa", "#aaaa44",
@@ -215,7 +215,7 @@ class WaveformRenderer:
         ch_scale = (lane_h / 2.0) * WAVEFORM_AMPLITUDE_FILL * ctx.vscale
         if ch_scale > 0:
             amp = abs(ch_mid_y - my) / ch_scale
-            db_label = f"{20.0 * np.log10(amp):.1f}" if amp > 0 else "-\u221e"
+            db_label = f"{20.0 * math.log10(amp):.1f}" if amp > 0 else "-\u221e"
             painter.setFont(QFont("Consolas", 7))
             label_color = QColor(180, 180, 180, 150)
             painter.setPen(label_color)
@@ -256,6 +256,8 @@ class WaveformRenderer:
     @staticmethod
     def _peaks_for_view(ch_data, vs, ve, width):
         """Compute (mins, maxs) arrays for one channel over samples [vs:ve]."""
+        import numpy as np
+
         view_data = ch_data[vs:ve]
         n = len(view_data)
         if n == 0 or width <= 0:
@@ -322,6 +324,8 @@ class WaveformRenderer:
         shift_bins = int(round((vs - old_vs) * width / view_len))
         if not (0 < abs(shift_bins) < width):
             return False
+        import numpy as np
+
         new_cache = []
         for ch_idx, ch_data in enumerate(channels):
             old_mins, old_maxs = self._peaks_cache[ch_idx]
@@ -382,6 +386,8 @@ class WaveformRenderer:
         view_len = ve - vs
         if view_len <= 0 or len(ch_data) == 0:
             return
+        import numpy as np
+
         mid_y = y_off + lane_h / 2.0
         scale = (lane_h / 2.0) * WAVEFORM_AMPLITUDE_FILL * ctx.vscale
         s_lo = max(0, vs - 1)
@@ -430,6 +436,8 @@ class WaveformRenderer:
         color: QColor,
         spp: float,
     ) -> None:
+        import numpy as np
+
         mid_y = y_off + lane_h / 2.0
         scale = (lane_h / 2.0) * WAVEFORM_AMPLITUDE_FILL * ctx.vscale
         mins, maxs = peaks
@@ -521,6 +529,8 @@ class WaveformRenderer:
         """Draw per-channel and combined RMS envelope lines for visible channels."""
         if not self._rms_envelope:
             return
+        import numpy as np
+
         lw = ctx.wf_line_width
         ch_pen = QPen(QColor(255, 220, 60, 200), float(lw))
         comb_pen = QPen(QColor(255, 100, 40, 220), float(lw) * 1.5)
@@ -698,6 +708,8 @@ class WaveformRenderer:
         self._peak_dirty = False
         if not self._channels:
             return
+        import numpy as np
+
         if len(self._channels) == 1:
             self._peak_sample = int(np.argmax(np.abs(self._channels[0])))
             self._peak_channel = 0
@@ -707,7 +719,7 @@ class WaveformRenderer:
             self._peak_sample = int(np.argmax(max_per_sample))
             self._peak_channel = int(np.argmax(abs_cols[self._peak_sample]))
         peak_lin = abs(float(self._channels[self._peak_channel][self._peak_sample]))
-        self._peak_db = 20.0 * np.log10(peak_lin) if peak_lin > 0 else float('-inf')
+        self._peak_db = 20.0 * math.log10(peak_lin) if peak_lin > 0 else float('-inf')
         self._peak_amplitude = float(self._channels[self._peak_channel][self._peak_sample])
 
     def _ensure_rms_max_computed(self):
@@ -718,6 +730,8 @@ class WaveformRenderer:
 
     def _compute_rms_max_sample(self):
         """Find the sample position of the maximum momentary RMS window."""
+        from sessionpreplib.audio import max_momentary_rms, squared_sample_prefix
+
         prefixes = self._rms_cumsums
         if len(prefixes) != len(self._channels):
             prefixes = [squared_sample_prefix(channel) for channel in self._channels]
@@ -797,6 +811,9 @@ class WaveformRenderer:
             self._rms_envelope = []
             self._rms_combined = []
             return
+        import numpy as np
+        from sessionpreplib.audio import squared_sample_prefix
+
         half_win = win // 2
         have_cumsums = len(self._rms_cumsums) == len(ctx.channels)
         ch_wms: list[np.ndarray] = []

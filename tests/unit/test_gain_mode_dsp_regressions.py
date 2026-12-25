@@ -409,6 +409,7 @@ def test_phase2_repair_edit_after_prepare_updates_phase3_summary_tooltip_and_str
             transfer_manifest=[entry],
             prepare_state="ready",
         )
+        _ = win.daw_controller
         dp = win.state.active_daw_processor
         session.daw_state[dp.id] = {
             "folders": [{"id": "f1", "name": "Drums", "index": 0, "folder_type": "routing", "parent_id": None}],

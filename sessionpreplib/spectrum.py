@@ -12,7 +12,13 @@ from typing import Any
 
 import numpy as np
 
-from .audio import validate_analysis_level
+from .audio_utils import (
+    DEFAULT_FREQ_SCALE as DEFAULT_FREQ_SCALE,
+    FREQ_SCALE_LOG as FREQ_SCALE_LOG,
+    FREQ_SCALE_MEL as FREQ_SCALE_MEL,
+    VALID_FREQ_SCALES as VALID_FREQ_SCALES,
+    validate_analysis_level,
+)
 
 
 _INTERIOR_CHUNK_FRAMES = 256
@@ -30,12 +36,6 @@ _BIAS_FLAT_TOLERANCE = 0.0055
 def _interior_chunk_size(n_fft: int) -> int:
     """Cap batched STFT / local-bias chunk frames to a bounded working set."""
     return max(1, min(_INTERIOR_CHUNK_FRAMES, _MAX_CHUNK_FFT_SAMPLES // max(1, n_fft)))
-
-
-FREQ_SCALE_LOG = "log"
-FREQ_SCALE_MEL = "mel"
-VALID_FREQ_SCALES: tuple[str, ...] = (FREQ_SCALE_LOG, FREQ_SCALE_MEL)
-DEFAULT_FREQ_SCALE: str = FREQ_SCALE_LOG
 
 
 def hz_to_mel(frequency):

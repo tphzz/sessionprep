@@ -1,11 +1,11 @@
 from __future__ import annotations
 
-import numpy as np
+import math
 
+from ..audio_utils import dbfs_offset, linear_to_db
 from ..models import ParamSpec, LifecyclePhase
 from ..detector import TrackDetector
 from ..models import DetectorResult, IssueLocation, Severity, TrackContext
-from ..audio import dbfs_offset, is_silent, linear_to_db, stereo_layout_levels
 
 
 class OneSidedSilenceDetector(TrackDetector):
@@ -58,8 +58,8 @@ class OneSidedSilenceDetector(TrackDetector):
             data={
                 "one_sided_silence": False,
                 "one_sided_silence_side": None,
-                "l_rms_db": float(-np.inf),
-                "r_rms_db": float(-np.inf),
+                "l_rms_db": -math.inf,
+                "r_rms_db": -math.inf,
             },
         )
 
@@ -75,7 +75,7 @@ class OneSidedSilenceDetector(TrackDetector):
         data["topology_channel"] = 1 if side == "L" else 0
 
         def fmt_db(x: float) -> str:
-            return f"{float(x):.1f}" if np.isfinite(x) else "-inf"
+            return f"{float(x):.1f}" if math.isfinite(x) else "-inf"
 
         side_prefix = f"one-sided silence ({side})" if side else "one-sided silence"
         summary = f"{side_prefix} (L {fmt_db(l_rms_db)} dBFS, R {fmt_db(r_rms_db)} dBFS)"
@@ -103,10 +103,10 @@ class OneSidedSilenceDetector(TrackDetector):
             return result.summary
         off = self._db_offset if offset is None else offset
         side = result.data.get("one_sided_silence_side")
-        l_db = result.data.get("l_rms_db", float(-np.inf))
-        r_db = result.data.get("r_rms_db", float(-np.inf))
-        l_str = f"{float(l_db) + off:.1f}" if isinstance(l_db, (int, float)) and np.isfinite(l_db) else "-inf"
-        r_str = f"{float(r_db) + off:.1f}" if isinstance(r_db, (int, float)) and np.isfinite(r_db) else "-inf"
+        l_db = result.data.get("l_rms_db", -math.inf)
+        r_db = result.data.get("r_rms_db", -math.inf)
+        l_str = f"{float(l_db) + off:.1f}" if isinstance(l_db, (int, float)) and math.isfinite(l_db) else "-inf"
+        r_str = f"{float(r_db) + off:.1f}" if isinstance(r_db, (int, float)) and math.isfinite(r_db) else "-inf"
         prefix = f"one-sided silence ({side})" if side else "one-sided silence"
         return f"{prefix} (L {l_str} dBFS, R {r_str} dBFS)"
 
@@ -117,6 +117,8 @@ class OneSidedSilenceDetector(TrackDetector):
         return super().render_html(result, track)
 
     def analyze(self, track: TrackContext) -> DetectorResult:
+        from ..audio import is_silent, stereo_layout_levels
+
         if is_silent(track):
             return self._non_applicable("silent track")
 

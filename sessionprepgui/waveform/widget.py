@@ -4,18 +4,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
-from typing import Any
-
-import numpy as np
+from typing import TYPE_CHECKING, Any
 
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import QToolTip, QWidget
 
+from sessionpreplib.audio_utils import min_loop_samples, monitor_fade_length
 from sessionpreplib.mix_bands import MIX_BANDS, NEUTRAL_MIX_BANDS, MixBandState
-from sessionpreplib.monitor import min_loop_samples, monitor_fade
 from ..theme import COLORS
-from .compute import WaveformLoadWorker, _mel_to_hz  # noqa: F401 (re-export)
 from .loop_overlay import (
     DRAG_THRESHOLD_PX,
     OVERLAY_QUICK_LOOP_PAD_SEC,
@@ -27,6 +24,9 @@ from .loop_state import NEUTRAL_LOOP_STATE, WaveformLoopState
 from .overlay import draw_issue_overlays, draw_time_scale, issue_y_bounds
 from .renderer import WAVEFORM_AMPLITUDE_FILL, WaveformRenderCtx, WaveformRenderer
 from .spectrogram import SpecRenderCtx, SpectrogramRenderer
+
+if TYPE_CHECKING:
+    import numpy as np
 
 
 @dataclass(frozen=True, slots=True)
@@ -153,6 +153,8 @@ class WaveformWidget(QWidget):
             self._num_channels = 0
             self._total_samples = 0
         else:
+            import numpy as np
+
             if audio_data.ndim == 1:
                 self._channels = [np.ascontiguousarray(audio_data)]
             else:
@@ -269,6 +271,7 @@ class WaveformWidget(QWidget):
         """Instantly prepare widget for rendering using only peak cache metadata."""
         import time
         import logging
+        import numpy as np
         t0 = time.perf_counter()
         log = logging.getLogger(__name__)
 
@@ -515,7 +518,7 @@ class WaveformWidget(QWidget):
     def _min_loop_samples_here(self) -> int:
         if self._samplerate <= 0:
             return 64
-        return max(min_loop_samples(self._samplerate), 2 * len(monitor_fade(self._samplerate)))
+        return max(min_loop_samples(self._samplerate), 2 * monitor_fade_length(self._samplerate))
 
     def _make_loop_ctx(self, x0: int, draw_w: int, draw_h: int) -> LoopCanvasCtx:
         return LoopCanvasCtx(
@@ -1098,7 +1101,7 @@ class WaveformWidget(QWidget):
             mid_y = ch * lane_h - self._vscroll_px + lane_h / 2.0
             scale = (lane_h / 2.0) * WAVEFORM_AMPLITUDE_FILL * self._vscale
             amp = abs(self._cursor_y_value)
-            label = f"{20.0 * np.log10(amp):.1f} dBFS" if amp > 0 else "-\u221e dBFS"
+            label = f"{20.0 * math.log10(amp):.1f} dBFS" if amp > 0 else "-\u221e dBFS"
             return int(mid_y - self._cursor_y_value * scale), label
         return -1, ""
 

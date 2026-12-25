@@ -336,7 +336,7 @@ class LazyConfigPageBook:
 
     def _populate_tree(self) -> None:
         from sessionpreplib.config import ANALYSIS_PARAMS, PRESENTATION_PARAMS, REPAIR_PARAMS
-        from sessionpreplib.daw_processors import default_daw_processors
+        from sessionpreplib.daw_processors.config_specs import default_daw_config_specs
         from sessionpreplib.detectors import default_detectors
         from sessionpreplib.processors import default_processors
 
@@ -379,13 +379,12 @@ class LazyConfigPageBook:
             "_daw_processors",
             placeholder_message="Select a DAW processor from the tree to configure.",
         )
-        for dp in default_daw_processors():
-            params = dp.config_params()
+        for dp_id, dp_name, params in default_daw_config_specs():
             if not params:
                 continue
-            child = QTreeWidgetItem(daw_parent, [dp.name])
+            child = QTreeWidgetItem(daw_parent, [dp_name])
             self._add_slot(
-                child, f"daw_processors.{dp.id}", params=params, daw_processor_id=dp.id
+                child, f"daw_processors.{dp_id}", params=params, daw_processor_id=dp_id
             )
 
     def _build_spec(

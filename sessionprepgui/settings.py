@@ -29,6 +29,13 @@ import logging
 import os
 from typing import Any
 
+from sessionpreplib.audio_utils import (
+    DEFAULT_FREQ_SCALE,
+    DEFAULT_MONITOR_PAN_LAW,
+    VALID_FREQ_SCALES,
+    default_group_strip_silence,
+    format_monitor_pan_law_choice,
+)
 from sessionpreplib.config import (
     PRESENTATION_PARAMS,
     build_structured_defaults,
@@ -36,12 +43,6 @@ from sessionpreplib.config import (
     migrate_legacy_config,
     validate_structured_config,
 )
-from sessionpreplib.monitor import (
-    DEFAULT_MONITOR_PAN_LAW,
-    format_monitor_pan_law_choice,
-)
-from sessionpreplib.spectrum import DEFAULT_FREQ_SCALE, VALID_FREQ_SCALES
-from sessionpreplib.strip_silence import default_group_strip_silence
 from .theme import PT_DEFAULT_COLORS
 
 log = logging.getLogger(__name__)

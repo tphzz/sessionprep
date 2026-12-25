@@ -18,51 +18,26 @@ from typing import Any
 import numpy as np
 import soundfile as sf
 
-from .models import ParamSpec
-
-STRIP_SCOPE_OFF = "off"
-STRIP_SCOPE_GROUP_OPT_IN = "group_opt_in"
-STRIP_SCOPE_ALL_TRACKS = "all_tracks"
-VALID_STRIP_SCOPES: frozenset[str] = frozenset({
-    STRIP_SCOPE_OFF,
-    STRIP_SCOPE_GROUP_OPT_IN,
-    STRIP_SCOPE_ALL_TRACKS,
-})
-
-STRIP_REF_RAW = "raw"
-STRIP_REF_POST_GAIN = "post_gain"
-VALID_STRIP_REFS: frozenset[str] = frozenset({
-    STRIP_REF_RAW,
-    STRIP_REF_POST_GAIN,
-})
-
-STRIP_ALL_SILENT_KEEP_WHOLE = "keep_whole_warn"
-STRIP_ALL_SILENT_SKIP_EMPTY = "skip_empty"
-VALID_STRIP_ALL_SILENT: frozenset[str] = frozenset({
-    STRIP_ALL_SILENT_KEEP_WHOLE,
-    STRIP_ALL_SILENT_SKIP_EMPTY,
-})
-
-STRIP_OVERRIDE_FOLLOW = "follow_group"
-STRIP_OVERRIDE_FORCE_ON = "force_on"
-STRIP_OVERRIDE_FORCE_OFF = "force_off"
-STRIP_OVERRIDE_CUSTOM = "custom"
-VALID_STRIP_OVERRIDES: frozenset[str] = frozenset({
-    STRIP_OVERRIDE_FOLLOW,
-    STRIP_OVERRIDE_FORCE_ON,
-    STRIP_OVERRIDE_FORCE_OFF,
-    STRIP_OVERRIDE_CUSTOM,
-})
-
-# Built-in conservative opt-in groups (spot mics & intermittent sources).
-DEFAULT_STRIP_OPT_IN_GROUPS: frozenset[str] = frozenset({
-    "kick",
-    "snare",
-    "toms",
-    "vox",
-    "bgs",
-    "fx",
-})
+from .audio_utils import (
+    DEFAULT_STRIP_OPT_IN_GROUPS as DEFAULT_STRIP_OPT_IN_GROUPS,
+    STRIP_ALL_SILENT_KEEP_WHOLE as STRIP_ALL_SILENT_KEEP_WHOLE,
+    STRIP_ALL_SILENT_SKIP_EMPTY as STRIP_ALL_SILENT_SKIP_EMPTY,
+    STRIP_OVERRIDE_CUSTOM as STRIP_OVERRIDE_CUSTOM,
+    STRIP_OVERRIDE_FOLLOW as STRIP_OVERRIDE_FOLLOW,
+    STRIP_OVERRIDE_FORCE_OFF as STRIP_OVERRIDE_FORCE_OFF,
+    STRIP_OVERRIDE_FORCE_ON as STRIP_OVERRIDE_FORCE_ON,
+    STRIP_REF_POST_GAIN as STRIP_REF_POST_GAIN,
+    STRIP_REF_RAW as STRIP_REF_RAW,
+    STRIP_SCOPE_ALL_TRACKS as STRIP_SCOPE_ALL_TRACKS,
+    STRIP_SCOPE_GROUP_OPT_IN as STRIP_SCOPE_GROUP_OPT_IN,
+    STRIP_SCOPE_OFF as STRIP_SCOPE_OFF,
+    VALID_STRIP_ALL_SILENT as VALID_STRIP_ALL_SILENT,
+    VALID_STRIP_OVERRIDES as VALID_STRIP_OVERRIDES,
+    VALID_STRIP_REFS as VALID_STRIP_REFS,
+    VALID_STRIP_SCOPES as VALID_STRIP_SCOPES,
+    build_strip_silence_params as build_strip_silence_params,
+    default_group_strip_silence as default_group_strip_silence,
+)
 
 
 def _clamp_finite(val: Any, default: float, lo: float, hi: float) -> float:
@@ -73,17 +48,6 @@ def _clamp_finite(val: Any, default: float, lo: float, hi: float) -> float:
     if not math.isfinite(num):
         return default
     return max(lo, min(hi, num))
-
-
-def default_group_strip_silence(group_name: str, *, is_new_group: bool = False) -> bool:
-    """Return default Strip Silence opt-in for a group.
-
-    Newly created user groups default to ``True``; existing built-in group names
-    use the conservative opt-in table; unknown legacy groups default to ``False``.
-    """
-    if is_new_group:
-        return True
-    return group_name.strip().lower() in DEFAULT_STRIP_OPT_IN_GROUPS
 
 
 @dataclass(frozen=True)
@@ -550,67 +514,3 @@ def merge_kept_regions(
             cur_s, cur_e = s, e
     merged.append(StripRegion(cur_s, cur_e))
     return tuple(merged)
-
-
-_STRIP_SCOPE_LABELS = {
-    STRIP_SCOPE_OFF: "Off",
-    STRIP_SCOPE_GROUP_OPT_IN: "Opt-in by group (per-track override)",
-    STRIP_SCOPE_ALL_TRACKS: "All audio tracks (per-track override)",
-}
-_STRIP_REF_LABELS = {
-    STRIP_REF_RAW: "Raw source audio (pre-gain)",
-    STRIP_REF_POST_GAIN: "Post-gain audio (after Track Gain)",
-}
-_STRIP_ALL_SILENT_LABELS = {
-    STRIP_ALL_SILENT_KEEP_WHOLE: "Keep whole clip untouched + warn",
-    STRIP_ALL_SILENT_SKIP_EMPTY: "Create empty track (no clips placed)",
-}
-
-
-def build_strip_silence_params(prefix: str) -> list[ParamSpec]:
-    """Return the unified 8-parameter Strip Silence schema for any DAW processor."""
-    return [
-        ParamSpec(
-            key=f"{prefix}scope", type=str, default=STRIP_SCOPE_GROUP_OPT_IN,
-            choices=[STRIP_SCOPE_OFF, STRIP_SCOPE_GROUP_OPT_IN, STRIP_SCOPE_ALL_TRACKS],
-            choice_labels=_STRIP_SCOPE_LABELS, label="Strip Silence Scope",
-            description="Controls which audio tracks receive non-destructive Strip Silence subclip placement.",
-        ),
-        ParamSpec(
-            key=f"{prefix}threshold_db", type=float, default=-60.0, min=-96.0, max=-6.0,
-            widget_hint="slider", label="Strip Threshold (dB)",
-            description="Peak level below which audio is treated as silence when creating non-destructive subclips.",
-        ),
-        ParamSpec(
-            key=f"{prefix}min_duration_ms", type=int, default=1500, min=10, max=10000,
-            widget_hint="slider", label="Min Strip Duration (ms)",
-            description="Minimum silent gap duration between active phrases before splitting into separate subclips.",
-        ),
-        ParamSpec(
-            key=f"{prefix}start_pad_ms", type=int, default=25, min=0, max=2000,
-            widget_hint="slider", label="Clip Start Pad (ms)",
-            description="Pre-roll margin added before each detected audio onset to preserve breath and attack transients.",
-        ),
-        ParamSpec(
-            key=f"{prefix}end_pad_ms", type=int, default=100, min=0, max=5000,
-            widget_hint="slider", label="Clip End Pad (ms)",
-            description="Release margin added after each active phrase to protect natural decay and room tails.",
-        ),
-        ParamSpec(
-            key=f"{prefix}micro_fade_ms", type=float, default=3.0, min=0.0, max=50.0,
-            widget_hint="slider", label="Boundary Micro-Fade (ms)",
-            description="Non-overlapping fade-in/fade-out length written on internal Strip Silence cut edges (0 disables).",
-        ),
-        ParamSpec(
-            key=f"{prefix}detection_ref", type=str, default=STRIP_REF_RAW,
-            choices=[STRIP_REF_RAW, STRIP_REF_POST_GAIN], choice_labels=_STRIP_REF_LABELS,
-            label="Detection Reference",
-            description="Whether Strip Threshold is evaluated against raw source peaks or post-Track Gain peaks.",
-        ),
-        ParamSpec(
-            key=f"{prefix}all_silent_policy", type=str, default=STRIP_ALL_SILENT_KEEP_WHOLE,
-            choices=[STRIP_ALL_SILENT_KEEP_WHOLE, STRIP_ALL_SILENT_SKIP_EMPTY],
-            choice_labels=_STRIP_ALL_SILENT_LABELS, label="If Entire Track Is Below Threshold",
-            description="Safety behavior when every block of an opted-in track falls below Strip Threshold.",
-        ),
-    ]

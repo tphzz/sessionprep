@@ -8,7 +8,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any
 
-from .audio import legacy_patterns_to_regex, migrate_legacy_override as migrate_legacy_override
+from .audio_utils import legacy_patterns_to_regex, migrate_legacy_override as migrate_legacy_override
 from .models import (
     GAIN_STAGING_OFF,
     GAIN_STAGING_PRESERVE_MIX,
@@ -620,18 +620,17 @@ REPAIR_PARAMS = [
 def _all_param_specs() -> list[ParamSpec]:
     """Collect every :class:`ParamSpec` from analysis, detectors,
     and processors.  Used by the flat-config validators."""
+    from .daw_processors.config_specs import default_daw_config_params
     from .detectors import default_detectors
     from .processors import default_processors
-
-    from .daw_processors import default_daw_processors
 
     specs = [*ANALYSIS_PARAMS, *REPAIR_PARAMS]
     for det in default_detectors():
         specs.extend(det.config_params())
     for proc in default_processors():
         specs.extend(proc.config_params())
-    for dp in default_daw_processors():
-        specs.extend(dp.config_params())
+    for dp_specs in default_daw_config_params().values():
+        specs.extend(dp_specs)
     return specs
 
 
@@ -721,7 +720,7 @@ def build_structured_defaults() -> dict[str, Any]:
     """
     from .detectors import default_detectors
     from .processors import default_processors
-    from .daw_processors import default_daw_processors
+    from .daw_processors.config_specs import default_daw_config_params
 
     structured: dict[str, Any] = {
         "analysis": {p.key: p.default for p in ANALYSIS_PARAMS},
@@ -741,34 +740,11 @@ def build_structured_defaults() -> dict[str, Any]:
             structured["processors"][proc.id] = {p.key: p.default for p in params}
     structured["processors"]["corrective"] = {p.key: p.default for p in REPAIR_PARAMS}
 
-    for dp in default_daw_processors():
-        params = dp.config_params()
+    for daw_id, params in default_daw_config_params().items():
         if params:
-            structured["daw_processors"][dp.id] = {p.key: p.default for p in params}
-        # DAWProject: include templates list default
-        if dp.id == "dawproject":
-            structured["daw_processors"].setdefault(dp.id, {})
-            structured["daw_processors"][dp.id].setdefault("dawproject_templates", [])
-        # Pro Tools: include templates list default
-        elif dp.id == "protools":
-            structured["daw_processors"].setdefault(dp.id, {})
-            structured["daw_processors"][dp.id].setdefault("protools_templates", [])
-        # REAPER: include templates list default
-        elif dp.id == "reaper":
-            structured["daw_processors"].setdefault(dp.id, {})
-            structured["daw_processors"][dp.id].setdefault("reaper_templates", [])
-        # Logic Pro: include templates list default
-        elif dp.id == "logic":
-            structured["daw_processors"].setdefault(dp.id, {})
-            structured["daw_processors"][dp.id].setdefault("logic_templates", [])
-        # Fender Studio Pro: include templates list default
-        elif dp.id == "studiopro":
-            structured["daw_processors"].setdefault(dp.id, {})
-            structured["daw_processors"][dp.id].setdefault("studiopro_templates", [])
-        # Cubase / Nuendo: include templates list default
-        elif dp.id == "cubase":
-            structured["daw_processors"].setdefault(dp.id, {})
-            structured["daw_processors"][dp.id].setdefault("cubase_templates", [])
+            structured["daw_processors"][daw_id] = {p.key: p.default for p in params}
+        structured["daw_processors"].setdefault(daw_id, {})
+        structured["daw_processors"][daw_id].setdefault(f"{daw_id}_templates", [])
 
     return structured
 
@@ -866,7 +842,7 @@ def infer_session_overrides(
 
 
 def _known_config_impacts() -> tuple[dict[tuple[str, str | None, str], str], dict[str, str]]:
-    from .daw_processors import default_daw_processors
+    from .daw_processors.config_specs import default_daw_config_params
     from .detectors import default_detectors
     from .models import LifecyclePhase
     from .processors import default_processors
@@ -888,9 +864,9 @@ def _known_config_impacts() -> tuple[dict[tuple[str, str | None, str], str], dic
     for proc in default_processors():
         for spec in proc.config_params():
             known[("processors", proc.id, spec.key)] = "presentation" if spec.presentation_only else "phase2"
-    for dp in default_daw_processors():
-        for spec in dp.config_params():
-            known[("daw_processors", dp.id, spec.key)] = "presentation" if spec.presentation_only else "daw"
+    for daw_id, params in default_daw_config_params().items():
+        for spec in params:
+            known[("daw_processors", daw_id, spec.key)] = "presentation" if spec.presentation_only else "daw"
     return known, detector_phase
 
 
@@ -983,9 +959,9 @@ def validate_structured_config(
     structured: dict[str, Any],
 ) -> list[ConfigFieldError]:
     """Validate a structured config dict section by section."""
+    from .daw_processors.config_specs import default_daw_config_params
     from .detectors import default_detectors
     from .processors import default_processors
-    from .daw_processors import default_daw_processors
 
     errors: list[ConfigFieldError] = validate_param_values(
         ANALYSIS_PARAMS, structured.get("analysis", {}),
@@ -1007,14 +983,14 @@ def validate_structured_config(
         if proc_id == "bimodal_normalize":
             errors.extend(_validate_normalization_invariants(section, prefix="processors.bimodal_normalize."))
 
-    dp_map = {dp.id: dp for dp in default_daw_processors()}
+    dp_specs_map = default_daw_config_params()
     for dp_id, section in structured.get("daw_processors", {}).items():
-        dp = dp_map.get(dp_id)
-        if dp is None or not isinstance(section, dict):
+        dp_specs = dp_specs_map.get(dp_id)
+        if dp_specs is None or not isinstance(section, dict):
             continue
         if dp_id in ("protools", "dawproject", "reaper", "logic", "studiopro", "cubase"):
             errors.extend(_validate_daw_templates(dp_id, section))
-        errors.extend(_prefix_errors(f"daw_processors.{dp_id}", validate_param_values(dp.config_params(), section)))
+        errors.extend(_prefix_errors(f"daw_processors.{dp_id}", validate_param_values(dp_specs, section)))
     return errors
 
 

@@ -289,6 +289,12 @@ class WorkspaceState(QObject):
         flat.update(flatten_structured_config(self.effective_session_config()))
         if self._active_daw_processor is not None:
             flat["_fader_ceiling_db"] = self._active_daw_processor.fader_ceiling_db
+        else:
+            from sessionpreplib.daw_processors.config_specs import default_active_daw_fader_ceiling_db
+
+            ceiling = default_active_daw_fader_ceiling_db(flat)
+            if ceiling is not None:
+                flat["_fader_ceiling_db"] = ceiling
         return flat
 
     # ── Workspace reset ───────────────────────────────────────────────────

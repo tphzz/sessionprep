@@ -44,6 +44,11 @@ from ..strip_silence import (
     resolve_track_strip_decision,
 )
 from . import ptsl_helpers as ptslh
+from .config_specs import (
+    PROTOOLS_TRIM_PLUGIN_LABELS as PROTOOLS_TRIM_PLUGIN_LABELS,
+    VALID_PROTOOLS_TRIM_PLUGINS as VALID_PROTOOLS_TRIM_PLUGINS,
+    protools_ptx_config_params,
+)
 
 log = logging.getLogger(__name__)
 _PTX_MAGIC = b"\x030010111100101011"
@@ -53,15 +58,6 @@ VALID_GAIN_MODES = (
     GAIN_MODE_CLIP_UNITY,
     GAIN_MODE_NONE,
 )
-
-VALID_PROTOOLS_TRIM_PLUGINS = ("auto", "trim", "trackcontrol", "protility")
-PROTOOLS_TRIM_PLUGIN_LABELS: dict[str, str] = {
-    "auto": "Auto (Template / Avid Trim)",
-    "trim": "Avid Trim",
-    "trackcontrol": "DMG Audio TrackControl",
-    "protility": "Process.Audio Protility",
-}
-
 
 def resolve_protools_trim_availability(
     trim_plugin: str,
@@ -91,75 +87,7 @@ def resolve_protools_trim_availability(
 
 def ptx_config_params() -> list[ParamSpec]:
     """Return Pro Tools ``.ptx`` routing, clip-gain, VCA grouping, and bus-staging parameters."""
-    return [
-        ParamSpec(
-            key="protools_trim_plugin", type=str, default="auto",
-            choices=list(VALID_PROTOOLS_TRIM_PLUGINS),
-            choice_labels=dict(PROTOOLS_TRIM_PLUGIN_LABELS),
-            label="Pre-Insert Trim",
-            description=(
-                "Preferred Slot A AAX gain-trim plugin auto-inserted on Pro Tools mix buses when "
-                "Stage Mix Buses (Signal Flow) is enabled. Auto prefers the template's donor and "
-                "falls back to stock Avid Trim; third-party choices are cross-validated against "
-                "the local AAX plugin cache."
-            ),
-        ),
-        ParamSpec(
-            key="protools_stage_bus_faders", type=bool, default=True,
-            label="Stage Mix Buses (Signal Flow)",
-            description=(
-                "Reconstruct the template signal-flow DAG, sum adjusted audio tracks, and calibrate "
-                "Routing Folder and subgroup/stem Aux buses with Slot A Trim and inverse bus faders."
-            ),
-        ),
-        ParamSpec(
-            key="protools_pan_law_db", type=float, default=-3.0, min=-6.0, max=0.0,
-            label="Signal-Flow Pan Law (dB)",
-            description=(
-                "Fallback Pro Tools pan depth used when summing mono/panned tracks through the signal-flow "
-                "DAG (offline .ptx/.ptxt templates honor the session's declared Pan Depth automatically)."
-            ),
-            gui_hidden=True,
-        ),
-        ParamSpec(
-            key="protools_auto_route_folders", type=bool, default=True,
-            label="Auto-route Tracks to Folder Bus",
-            description="Route each inserted audio track's Main Output to its parent Routing Folder's input bus.",
-        ),
-        ParamSpec(
-            key="protools_remove_unused_aux_tracks", type=bool, default=True,
-            label="Clean Up Unused Template Tracks",
-            description=(
-                "Remove unassigned template folders, cascading orphaned downstream Aux buses with zero "
-                "surviving feeders, and unused VCAs on export while preserving FX folders/returns and "
-                "active parallel buses."
-            ),
-        ),
-        ParamSpec(
-            key="protools_apply_track_colors", type=bool, default=True,
-            label="Apply Track Colors from SessionPrep Groups",
-            description=(
-                "Map SessionPrep group colors to the nearest Pro Tools palette swatch on created "
-                "audio tracks and Blank Project Routing Folders."
-            ),
-        ),
-        ParamSpec(
-            key="protools_auto_group_folders", type=bool, default=True,
-            label="Auto-group Folder Tracks",
-            description="Create or update a Pro Tools group for the inserted audio tracks inside each folder.",
-        ),
-        ParamSpec(
-            key="protools_group_type", type=str, default="Mix/Edit",
-            choices=["Mix/Edit", "Mix", "Edit"],
-            label="Pro Tools Group Type",
-            description="Group type created for populated folders.",
-        ),
-        ParamSpec(
-            key="protools_link_template_vcas", type=bool, default=True,
-            label="Link Groups to Template VCAs",
-            description="Automatically wire each folder's Pro Tools group to its matching template VCA master.",
-        ),
-    ]
+    return protools_ptx_config_params()
 
 
 def strip_silence_config_params() -> list[ParamSpec]:

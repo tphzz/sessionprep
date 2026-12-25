@@ -293,7 +293,7 @@ def test_protools_blank_phase3_lifecycle_refreshes_folders_strip_overrides_and_s
         assert win.daw_controller.page.right_stack.currentIndex() == 0
 
         # Phase 3 Setup Table honors per-template fader_ceiling_db (+6.0 dB -> -6.0 dB clip / +6.0 dB fader)
-        win._table_ctrl.populate_setup_table()
+        win.track_table_controller.populate_setup_table()
         assert win.daw_controller.page.setup_table.item(0, 4).text() == "-6.0 dB"
         assert win.daw_controller.page.setup_table.item(0, 5).text() == "+6.0 dB"
     finally:

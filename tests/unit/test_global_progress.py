@@ -50,6 +50,9 @@ def _progress_panel(window, phase_index):
 def test_phase_progress_panels_exist_and_start_hidden(qapp):
     window = _window(qapp)
     try:
+        # Phase 1 starts registered; Phase 2 and Phase 3 register lazily on materialization.
+        assert set(window.progress_coordinator.phase_layouts) == {_PHASE_TOPOLOGY}
+        _ = window.daw_controller
         assert set(window.progress_coordinator.phase_layouts) == {
             _PHASE_TOPOLOGY, _PHASE_ANALYSIS, _PHASE_SETUP}
         assert set(window.progress_coordinator.phase_panels) == {

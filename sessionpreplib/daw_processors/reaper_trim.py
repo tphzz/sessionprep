@@ -22,6 +22,10 @@ from ..signal_flow.trim_codecs import (
     patch_trackcontrol_dgct_zip,
     read_protility_vc2_state,
 )
+from .config_specs import (
+    REAPER_TRIM_PLUGIN_LABELS as REAPER_TRIM_PLUGIN_LABELS,
+    VALID_REAPER_TRIM_PLUGINS as VALID_REAPER_TRIM_PLUGINS,
+)
 from .dawproject_vst3 import (
     extract_vstpreset_chunk,
     parse_vstpreset,
@@ -78,14 +82,6 @@ _JSFX_SLIDER_SLOTS = 64
 # Cockos utility/volume computes 2^(slider1/6) instead of 10^(slider1/20);
 # pre-scaling slider1 by 6 / (20 * log10(2)) yields exact dB gain (< 0.0001 dB error).
 _JSFX_VOL_DB_TO_SLIDER = 6.0 / (20.0 * math.log10(2.0))
-
-VALID_REAPER_TRIM_PLUGINS = ("jsfx_volume", "auto", "trackcontrol", "protility")
-REAPER_TRIM_PLUGIN_LABELS: dict[str, str] = {
-    "jsfx_volume": "JSFX utility/volume (Built-in)",
-    "auto": "Auto (Template / JSFX)",
-    "trackcontrol": "DMG Audio TrackControl",
-    "protility": "Process.Audio Protility",
-}
 
 
 @dataclass(frozen=True)

@@ -3,7 +3,6 @@ from __future__ import annotations
 from ..models import ParamSpec, LifecyclePhase
 from ..detector import TrackDetector
 from ..models import DetectorResult, Severity, TrackContext
-from ..audio import is_silent, stereo_layout_levels
 
 
 class DualMonoDetector(TrackDetector):
@@ -47,6 +46,8 @@ class DualMonoDetector(TrackDetector):
         self.eps = config.get("dual_mono_eps", 1e-5)
 
     def analyze(self, track: TrackContext) -> DetectorResult:
+        from ..audio import is_silent, stereo_layout_levels
+
         if is_silent(track):
             return DetectorResult(
                 detector_id=self.id,

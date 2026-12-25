@@ -46,6 +46,10 @@ from ..strip_silence import (
     default_group_strip_silence,
     resolve_track_strip_decision,
 )
+from .config_specs import (
+    LOGIC_DEFAULT_PAN_LAW_DB as LOGIC_DEFAULT_PAN_LAW_DB,
+    logic_core_config_params,
+)
 from .logic_audit import LogicPanLaw, read_logic_pan_law
 
 log = logging.getLogger(__name__)
@@ -56,7 +60,6 @@ LOGIC_GAIN_PLUGIN_MIN_DB = -96.0
 LOGIC_GAIN_PLUGIN_MAX_DB = 24.0
 LOGIC_REGION_GAIN_MIN_DB = -30.0
 LOGIC_REGION_GAIN_MAX_DB = 30.0
-LOGIC_DEFAULT_PAN_LAW_DB = -3.0
 LOGIC_STEREO_OUT_BUS_ID = "__logic_stereo_out__"
 LOGIC_GAIN_PLUGIN_NAME = "Utility -> Gain"
 _LOGIC_GAIN_TYPE_ID = 183
@@ -87,95 +90,9 @@ def normalize_logic_gain_mode(value: str | None) -> str:
     return GAIN_MODE_TRIM_AND_FADER if method == TRACK_GAIN_METHOD_TRIM else GAIN_MODE_CLIP_AND_FADER
 
 
-_LOGIC_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
-    ParamSpec(
-        key="logic_enable_blank_project",
-        type=bool,
-        default=True,
-        label="Enable Blank Project Choice",
-        description=(
-            "Expose a built-in 'Blank Logic Pro Project' target using SessionPrep's bundled "
-            "blank .logicx seed that automatically creates Summing Track Stacks from active SessionPrep groups."
-        ),
-    ),
-    ParamSpec(
-        key="logic_track_gain_method",
-        type=str,
-        default=TRACK_GAIN_METHOD_CLIP,
-        label="Track Gain Method",
-        description=(
-            "How pre-insert track gain is applied to Logic Pro audio tracks when Session Gain Staging "
-            "is Preserve Mix or Unity: native Region Gain (1 dB integer steps, zero plugins on audio "
-            "tracks, default) or Pre-Insert Trim (Apple Utility \u2192 Gain)."
-        ),
-        choices=[TRACK_GAIN_METHOD_CLIP, TRACK_GAIN_METHOD_TRIM],
-        choice_labels={
-            TRACK_GAIN_METHOD_CLIP: "Region Gain (Native \u00b7 1 dB Steps)",
-            TRACK_GAIN_METHOD_TRIM: "Pre-Insert Trim (Utility \u2192 Gain)",
-        },
-    ),
-    ParamSpec(
-        key="logic_apply_trim_gain",
-        type=bool,
-        default=True,
-        label="Apply Gain to Inserted Trim (Bus / Track)",
-        description=(
-            "Write calibrated Peak-Capped RMS gain into Slot 1 Utility -> Gain on Summing Stacks / Auxes "
-            "(and audio tracks when Pre-Insert Trim mode is active). Uncheck to insert Utility -> Gain at unity 0.0 dB."
-        ),
-        gui_hidden=True,
-    ),
-    ParamSpec(
-        key="logic_stage_bus_faders",
-        type=bool,
-        default=True,
-        label="Stage Mix Buses (Signal Flow)",
-        description=(
-            "Compute and apply Signal Flow gain staging to active Logic Pro Summing Track Stacks and "
-            "Aux buses using built-in Slot 1 Utility -> Gain and inverse bus faders."
-        ),
-    ),
-    ParamSpec(
-        key="logic_pan_law_db",
-        type=float,
-        default=LOGIC_DEFAULT_PAN_LAW_DB,
-        min=-6.0,
-        max=0.0,
-        label="Fallback Signal-Flow Pan Law (dB)",
-        description=(
-            "Fallback mono-to-stereo pan law used by Logic Pro Signal Flow only if the "
-            ".logicx project's declared Pan Law cannot be read from ProjectData (otherwise "
-            "SessionPrep honors the project's exact declared Pan Law, including compensated modes)."
-        ),
-        gui_hidden=True,
-    ),
-    ParamSpec(
-        key="logic_hide_unused_stacks",
-        type=bool,
-        default=True,
-        label="Clean Up Unused Template Tracks",
-        description=(
-            "Hide and power off unused template Track Stacks (Summing & Folder), empty member "
-            "placeholders, and arrange-row Auxes from Logic's Tracks area to save CPU while keeping "
-            "template routing, FX stacks, and mixer-only Auxes intact."
-        ),
-    ),
-    ParamSpec(
-        key="logic_apply_track_colors",
-        type=bool,
-        default=True,
-        label="Apply Track Colors from SessionPrep Groups",
-        description=(
-            "Map SessionPrep group colors to Logic Pro's calibrated 96-swatch palette on created "
-            "audio tracks and Blank Project Summing Stacks."
-        ),
-    ),
-)
-
-
 def logic_config_params() -> list[ParamSpec]:
     """Return Logic Pro gain-staging, Utility -> Gain, and stack cleanup ParamSpecs."""
-    return list(_LOGIC_CONFIG_PARAMS)
+    return logic_core_config_params()
 
 
 def logic_strip_silence_config_params() -> list[ParamSpec]:

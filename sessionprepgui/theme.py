@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 import re
+import sys
 import shiboken6
 from PySide6.QtCore import QEvent, QObject, QPoint, Qt
 from PySide6.QtGui import QColor, QFocusEvent, QKeyEvent, QPalette
@@ -47,6 +48,23 @@ COLORS = {
 CONTENT_INSET = 6
 REPORT_INSET = 12
 WINDOW_MARGIN = CONTENT_INSET
+
+# OS-native concrete font families (avoid CSS generic fallback names on Windows/macOS,
+# which trigger synchronous full system font-database scans in Qt 6).
+MONO_FONT_FAMILY = (
+    "Consolas"
+    if sys.platform == "win32"
+    else "Menlo"
+    if sys.platform == "darwin"
+    else "monospace"
+)
+UI_SANS_FONT_FAMILY = (
+    "'Segoe UI'"
+    if sys.platform == "win32"
+    else "'Helvetica Neue'"
+    if sys.platform == "darwin"
+    else "sans-serif"
+)
 
 _SCROLLBAR_TRACK = QColor("#2d2d2d")
 _SCROLLBAR_THUMB = QColor("#7d7d7d")
@@ -690,9 +708,20 @@ def _has_desktop_style(app: QApplication) -> bool:
     )
 
 
-def apply_dark_app_style() -> None:
+def install_ui_polish_filter() -> None:
+    """Install the app-wide UI polish event filter (tooltips, popups, keyboard focus)."""
+    global _ui_polish_filter
+    app = QApplication.instance()
+    if not isinstance(app, QApplication):
+        return
+    if _ui_polish_filter is None or not shiboken6.isValid(_ui_polish_filter):
+        _ui_polish_filter = _AppUiPolishFilter(app)
+        app.installEventFilter(_ui_polish_filter)
+
+
+def apply_dark_app_style(*, install_event_filter: bool = True) -> None:
     """Install the dark Fusion proxy style and palette on the QApplication."""
-    global _desktop_style, _ui_polish_filter
+    global _desktop_style
     app = QApplication.instance()
     if not isinstance(app, QApplication):
         return
@@ -726,9 +755,8 @@ def apply_dark_app_style() -> None:
         style = _DesktopStyle("Fusion")
         app.setStyle(style)
         _desktop_style = style
-    if _ui_polish_filter is None or not shiboken6.isValid(_ui_polish_filter):
-        _ui_polish_filter = _AppUiPolishFilter(app)
-        app.installEventFilter(_ui_polish_filter)
+    if install_event_filter:
+        install_ui_polish_filter()
     app.setPalette(palette)
 
 

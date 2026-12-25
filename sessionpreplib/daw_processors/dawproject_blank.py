@@ -9,7 +9,6 @@ from typing import Any
 from xml.etree import ElementTree as ET
 import zipfile
 
-from .._version import __version__
 from ..models import SessionContext
 
 BLANK_DAWPROJECT_INSTANCE_ID = "dawproject_blank"
@@ -176,6 +175,8 @@ def build_blank_dawproject_bytes(
     effective_folders = list(folders) if folders else build_blank_dawproject_folders(session)
     next_id = [0]
     used_ids: set[str] = set()
+
+    from .._version import __version__
 
     project = ET.Element("Project", {"version": "1.0"})
     ET.SubElement(project, "Application", {"name": "SessionPrep", "version": __version__})

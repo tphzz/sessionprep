@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from pathlib import Path
-import platform
+import sys
 from typing import Any
 
 import pytest
@@ -154,7 +154,7 @@ def test_protools_template_group_auto_inferred_and_always_editable_with_ceiling(
     tpl_file = home / "Documents" / "Pro Tools" / "Session Templates" / "RockMix" / "StudioA.ptxt"
     tpl_file.parent.mkdir(parents=True)
     tpl_file.write_bytes(b"")
-    monkeypatch.setattr(platform, "system", lambda: "Windows")
+    monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
     monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *a, **k: (str(tpl_file), ""))
 

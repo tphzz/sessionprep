@@ -38,6 +38,7 @@ import time as _time
 
 from PySide6.QtCore import Qt, QItemSelectionModel, QLocale, QTimer, Signal, QPoint
 from PySide6.QtGui import QBrush, QColor, QPainter, QPalette, QTextDocument
+from .theme import UI_SANS_FONT_FAMILY
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -490,7 +491,7 @@ class _ColorCell(QPushButton):
             f"QPushButton {{"
             f"  background-color: {rgb}; color: {text_col};"
             f"  border: {border}; border-radius: 2px;"
-            f"  font-family: 'Segoe UI', 'Helvetica Neue', sans-serif;"
+            f"  font-family: {UI_SANS_FONT_FAMILY};"
             f"  font-size: 8pt; padding: 1px 2px;"
             f"  text-align: center;"
             f"}}"

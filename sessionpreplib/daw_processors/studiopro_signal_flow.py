@@ -48,6 +48,13 @@ from ..strip_silence import (
     default_group_strip_silence,
     resolve_track_strip_decision,
 )
+from .config_specs import (
+    STUDIOPRO_TRIM_PLUGIN_LABELS as STUDIOPRO_TRIM_PLUGIN_LABELS,
+    TRIM_PLUGIN_INPUT_FX as TRIM_PLUGIN_INPUT_FX,
+    TRIM_PLUGIN_MIXTOOL as TRIM_PLUGIN_MIXTOOL,
+    VALID_STUDIOPRO_TRIM_PLUGINS as VALID_STUDIOPRO_TRIM_PLUGINS,
+    studiopro_core_config_params,
+)
 from .studiopro_audit import STUDIOPRO_DEFAULT_PAN_LAW_DB, STUDIOPRO_FADER_MAX_DB
 
 log = logging.getLogger(__name__)
@@ -58,17 +65,6 @@ STUDIOPRO_CLIP_GAIN_MAX_DB = 24.0
 STUDIOPRO_TRIM_MIN_DB = -24.0
 STUDIOPRO_TRIM_MAX_DB = 24.0
 STUDIOPRO_MAIN_BUS_ID = "__studiopro_main__"
-
-TRIM_PLUGIN_INPUT_FX = "input_fx"
-TRIM_PLUGIN_MIXTOOL = "mixtool"
-VALID_STUDIOPRO_TRIM_PLUGINS: tuple[str, ...] = (
-    TRIM_PLUGIN_INPUT_FX,
-    TRIM_PLUGIN_MIXTOOL,
-)
-STUDIOPRO_TRIM_PLUGIN_LABELS: dict[str, str] = {
-    TRIM_PLUGIN_INPUT_FX: "Channel Input Trim (Built-in)",
-    TRIM_PLUGIN_MIXTOOL: "PreSonus Mixtool (Slot 1)",
-}
 
 VALID_STUDIOPRO_GAIN_MODES: tuple[str, ...] = (
     GAIN_MODE_CLIP_AND_FADER,
@@ -101,105 +97,9 @@ def normalize_studiopro_trim_plugin(value: str | None) -> str:
     return raw if raw in VALID_STUDIOPRO_TRIM_PLUGINS else TRIM_PLUGIN_INPUT_FX
 
 
-_STUDIOPRO_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
-    ParamSpec(
-        key="studiopro_enable_blank_project",
-        type=bool,
-        default=True,
-        label="Enable Blank Project Choice",
-        description=(
-            "Expose a built-in zero-template 'Blank Fender Studio Pro Project' target that synthesizes "
-            "a complete .song archive from scratch with Bus Folders auto-created from active SessionPrep groups."
-        ),
-    ),
-    ParamSpec(
-        key="studiopro_track_gain_method",
-        type=str,
-        default=TRACK_GAIN_METHOD_CLIP,
-        label="Track Gain Method",
-        description=(
-            "How pre-insert track gain is applied to Fender Studio Pro audio tracks when Session "
-            "Gain Staging is Preserve Mix or Unity: native Clip Gain (AudioEvent volumeCurve, zero "
-            "plugins on audio tracks, default) or Pre-Insert Trim (Input Trim / Mixtool)."
-        ),
-        choices=[TRACK_GAIN_METHOD_CLIP, TRACK_GAIN_METHOD_TRIM],
-        choice_labels={
-            TRACK_GAIN_METHOD_CLIP: "Clip Gain (Native)",
-            TRACK_GAIN_METHOD_TRIM: "Pre-Insert Trim (Input Trim / Mixtool)",
-        },
-    ),
-    ParamSpec(
-        key="studiopro_trim_plugin",
-        type=str,
-        default=TRIM_PLUGIN_INPUT_FX,
-        label="Pre-Insert Trim",
-        description=(
-            "Built-in trim stage used for Signal Flow bus calibration (and audio tracks in Pre-Insert Trim mode). "
-            "Channel Input Trim uses Studio Pro's native pre-insert input gain (zero insert slots consumed); "
-            "Mixtool inserts or updates stock PreSonus Mixtool in Slot 1."
-        ),
-        choices=list(VALID_STUDIOPRO_TRIM_PLUGINS),
-        choice_labels=dict(STUDIOPRO_TRIM_PLUGIN_LABELS),
-    ),
-    ParamSpec(
-        key="studiopro_apply_trim_gain",
-        type=bool,
-        default=True,
-        label="Apply Gain to Pre-Insert Trim (Bus / Track)",
-        description=(
-            "Write calibrated Peak-Capped RMS gain into bus (and optional track) pre-insert trim. "
-            "Uncheck to leave trim at unity 0.0 dB."
-        ),
-        gui_hidden=True,
-    ),
-    ParamSpec(
-        key="studiopro_stage_bus_faders",
-        type=bool,
-        default=True,
-        label="Stage Mix Buses (Signal Flow)",
-        description=(
-            "Compute and apply Signal Flow gain staging to active Fender Studio Pro Bus Folders "
-            "and Group buses in the main summing tree using pre-insert trim and inverse bus faders "
-            "(FX sends are excluded from linear main summing)."
-        ),
-    ),
-    ParamSpec(
-        key="studiopro_auto_route_folders",
-        type=bool,
-        default=True,
-        label="Auto-route Tracks to Folder Bus",
-        description=(
-            "Automatically route each added audio track's output to its assigned Bus Folder "
-            "(or nearest enclosing Bus Folder for nested plain folders)."
-        ),
-    ),
-    ParamSpec(
-        key="studiopro_remove_empty_folders",
-        type=bool,
-        default=True,
-        label="Clean Up Unused Template Tracks",
-        description=(
-            "Prune unassigned template Folder Tracks, their linked Bus Channels, cascading "
-            "orphaned downstream Group buses with zero surviving feeders, and unused VCA masters "
-            "while preserving FX folders/returns and active parallel buses."
-        ),
-    ),
-    ParamSpec(
-        key="studiopro_apply_track_colors",
-        type=bool,
-        default=True,
-        label="Apply Track Colors from SessionPrep Groups",
-        description=(
-            "Write SessionPrep group RGB colors (converted to Studio Pro AABBGGRR) onto created "
-            "audio tracks and Blank Project Bus Folders."
-        ),
-    ),
-)
-
-
 def studiopro_config_params() -> list[ParamSpec]:
     """Return Fender Studio Pro gain-staging, pre-insert trim, and cleanup ParamSpecs."""
-    return list(_STUDIOPRO_CONFIG_PARAMS)
+    return studiopro_core_config_params()
 
 
 def studiopro_strip_silence_config_params() -> list[ParamSpec]:

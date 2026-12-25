@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from pathlib import Path
-import platform
+import sys
 from typing import Any
 
 import pytest
@@ -184,7 +184,7 @@ def test_protools_prefs_transfer_mode_disables_all_7_ptsl_params_and_dirty_track
 
 
 def test_protools_templates_widget_4_columns_browse_and_remove(qapp, monkeypatch):
-    monkeypatch.setattr(platform, "system", lambda: "Windows")
+    monkeypatch.setattr(sys, "platform", "win32")
     w = ProToolsTemplatesWidget()
     try:
         w.set_templates([
@@ -311,24 +311,24 @@ def test_protools_config_params_order_and_choice_labels():
     }
 
 
-@pytest.mark.parametrize("os_name", ["Windows", "Darwin"])
+@pytest.mark.parametrize("os_name", ["win32", "darwin"])
 def test_default_protools_templates_dir_windows_and_macos(tmp_path: Path, monkeypatch, os_name: str):
     home = tmp_path / "userhome"
-    monkeypatch.setattr(platform, "system", lambda: os_name)
+    monkeypatch.setattr(sys, "platform", os_name)
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("USERPROFILE", str(home))
     assert default_protools_templates_dir() == home / "Documents" / "Pro Tools" / "Session Templates"
 
 
-@pytest.mark.parametrize("os_name", ["Linux", "FreeBSD"])
+@pytest.mark.parametrize("os_name", ["linux", "freebsd14"])
 def test_default_protools_templates_dir_other_os_is_none(tmp_path: Path, monkeypatch, os_name: str):
-    monkeypatch.setattr(platform, "system", lambda: os_name)
+    monkeypatch.setattr(sys, "platform", os_name)
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
     assert default_protools_templates_dir() is None
 
 
-@pytest.mark.parametrize("os_name", ["Windows", "Darwin"])
+@pytest.mark.parametrize("os_name", ["win32", "darwin"])
 def test_protools_templates_browse_starts_at_os_default_location(
     qapp, tmp_path: Path, monkeypatch, os_name: str
 ):
@@ -336,7 +336,7 @@ def test_protools_templates_browse_starts_at_os_default_location(
     templates_dir = home / "Documents" / "Pro Tools" / "Session Templates"
     group_dir = templates_dir / "bnz"
     group_dir.mkdir(parents=True)
-    monkeypatch.setattr(platform, "system", lambda: os_name)
+    monkeypatch.setattr(sys, "platform", os_name)
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("USERPROFILE", str(home))
@@ -388,7 +388,7 @@ def test_protools_templates_browse_fallback_when_default_missing_and_linux_empty
     w = ProToolsTemplatesWidget()
     try:
         # Windows/macOS: walks up missing Session Templates -> Pro Tools -> Documents -> ""
-        monkeypatch.setattr(platform, "system", lambda: "Windows")
+        monkeypatch.setattr(sys, "platform", "win32")
         w.set_templates([{"group": "bnz", "name": "MixA"}])
         pe0 = w._table.cellWidget(0, 1).findChild(QLineEdit)
         assert pe0 is not None
@@ -407,8 +407,8 @@ def test_protools_templates_browse_fallback_when_default_missing_and_linux_empty
         # Non-Windows/macOS (Linux/FreeBSD): no default even if the folder exists on disk,
         # while an explicit row path still takes precedence.
         (pt_dir / "Session Templates").mkdir(parents=True)
-        for os_name in ("Linux", "FreeBSD"):
-            monkeypatch.setattr(platform, "system", lambda o=os_name: o)
+        for os_name in ("linux", "freebsd14"):
+            monkeypatch.setattr(sys, "platform", os_name)
             w._browse_for_edit(pe0)
             assert seen_starts[-1] == ""
 
@@ -422,7 +422,7 @@ def test_protools_templates_browse_fallback_when_default_missing_and_linux_empty
 
 
 def test_protools_templates_group_column_stays_editable_with_explicit_path(qapp, monkeypatch):
-    monkeypatch.setattr(platform, "system", lambda: "Windows")
+    monkeypatch.setattr(sys, "platform", "win32")
     w = ProToolsTemplatesWidget()
     try:
         w.set_templates([

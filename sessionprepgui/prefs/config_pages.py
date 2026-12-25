@@ -6,7 +6,7 @@ Depends on sessionpreplib.  Not portable to other apps as-is.
 from __future__ import annotations
 
 import re
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 from collections.abc import Callable
 
 from PySide6.QtCore import QSignalBlocker, Qt, Signal
@@ -24,8 +24,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from sessionpreplib.audio_utils import default_group_strip_silence
 from sessionpreplib.models import ParamHelp, ParamSpec
-from sessionpreplib.strip_silence import default_group_strip_silence
 
 from ..widgets import ColorPickerButton, TableCellComboBox
 
@@ -40,30 +40,17 @@ from .param_form import (
     HiddenParamStore,
     _build_param_page,
     _read_widget,
+    _set_param_row_enabled,
     _set_widget_value,
     build_locked_param_row,
 )
-from .protools_prefs import (
-    ProToolsTemplatesWidget,
-    _set_param_row_enabled,
-    install_protools_group_wiring,
-    install_protools_mode_wiring,
-    install_protools_strip_silence_wiring,
-    install_protools_trim_plugin_wiring,
-    install_strip_silence_wiring,
-)
-from .cubase_prefs import CubaseTemplatesWidget, build_cubase_trim_locked_row
-from .logic_prefs import LogicTemplatesWidget, build_logic_trim_locked_row
-from .reaper_prefs import ReaperTemplatesWidget, install_reaper_trim_wiring
-from .studiopro_prefs import StudioProTemplatesWidget, install_studiopro_trim_wiring
 from .templates_table import DawTemplatesTableWidget, TemplateTableSpec
-from .signal_chain_preview import (
-    build_cubase_signal_chain_preview,
-    build_dawproject_signal_chain_preview,
-    build_logic_signal_chain_preview,
-    build_reaper_signal_chain_preview,
-    build_studiopro_signal_chain_preview,
-)
+
+if TYPE_CHECKING:
+    from .cubase_prefs import CubaseTemplatesWidget
+    from .logic_prefs import LogicTemplatesWidget
+    from .reaper_prefs import ReaperTemplatesWidget
+    from .studiopro_prefs import StudioProTemplatesWidget
 
 
 # ---------------------------------------------------------------------------
@@ -658,6 +645,9 @@ def _attach_dawproject_prefs_widgets(
     section_cfg: dict[str, Any],
     dp_widgets: list[tuple[str, QWidget]],
 ) -> DawProjectTemplatesWidget:
+    from .protools_prefs import install_strip_silence_wiring
+    from .signal_chain_preview import build_dawproject_signal_chain_preview
+
     tpl_widget = DawProjectTemplatesWidget()
     tpl_widget.set_templates(section_cfg.get("dawproject_templates", []))
     cards = getattr(pg, "_section_cards", {})
@@ -702,6 +692,14 @@ def attach_daw_prefs_widgets(
     if processor_id == "dawproject":
         return _attach_dawproject_prefs_widgets(pg, section_cfg, dp_widgets)
     if processor_id == "protools":
+        from .protools_prefs import (
+            ProToolsTemplatesWidget,
+            install_protools_group_wiring,
+            install_protools_mode_wiring,
+            install_protools_strip_silence_wiring,
+            install_protools_trim_plugin_wiring,
+        )
+
         pt_widget = ProToolsTemplatesWidget()
         pt_widget.set_templates(section_cfg.get("protools_templates", []))
         install_protools_mode_wiring(pg, dp_widgets, pt_widget)
@@ -727,7 +725,7 @@ def _register_daw_pages(
     build_page,
     register_page,
 ) -> dict[str, TemplateEditorWidget]:
-    from sessionpreplib.daw_processors import default_daw_processors
+    from sessionpreplib.daw_processors.config_specs import default_daw_config_specs
 
     daw_custom_widgets: dict[str, TemplateEditorWidget] = {}
     daw_parent = QTreeWidgetItem(tree, ["DAW Processors"])
@@ -738,18 +736,17 @@ def _register_daw_pages(
         "_daw_processors",
     )
     dp_sections = preset.get("daw_processors", {})
-    for dp in default_daw_processors():
-        params = dp.config_params()
+    for dp_id, dp_name, params in default_daw_config_specs():
         if not params:
             continue
-        child = QTreeWidgetItem(daw_parent, [dp.name])
-        section_key = f"daw_processors.{dp.id}"
+        child = QTreeWidgetItem(daw_parent, [dp_name])
+        section_key = f"daw_processors.{dp_id}"
         pg = build_page(section_key, params)
         custom = attach_daw_prefs_widgets(
-            dp.id, pg, dp_sections.get(dp.id, {}), widgets_dict.get(section_key, [])
+            dp_id, pg, dp_sections.get(dp_id, {}), widgets_dict.get(section_key, [])
         )
         if custom is not None:
-            daw_custom_widgets[dp.id] = custom
+            daw_custom_widgets[dp_id] = custom
         register_page(child, pg, section_key)
     return daw_custom_widgets
 
@@ -759,6 +756,10 @@ def _attach_reaper_prefs_widgets(
     section_cfg: dict[str, Any],
     rp_widgets: list[tuple[str, QWidget]],
 ) -> ReaperTemplatesWidget:
+    from .protools_prefs import install_strip_silence_wiring
+    from .reaper_prefs import ReaperTemplatesWidget, install_reaper_trim_wiring
+    from .signal_chain_preview import build_reaper_signal_chain_preview
+
     rp_widget = ReaperTemplatesWidget()
     rp_widget.set_templates(section_cfg.get("reaper_templates", []))
     cards = getattr(pg, "_section_cards", {})
@@ -791,6 +792,10 @@ def _attach_logic_prefs_widgets(
     section_cfg: dict[str, Any],
     lp_widgets: list[tuple[str, QWidget]],
 ) -> LogicTemplatesWidget:
+    from .logic_prefs import LogicTemplatesWidget, build_logic_trim_locked_row
+    from .protools_prefs import install_strip_silence_wiring
+    from .signal_chain_preview import build_logic_signal_chain_preview
+
     lp_widget = LogicTemplatesWidget()
     lp_widget.set_templates(section_cfg.get("logic_templates", []))
     cards = getattr(pg, "_section_cards", {})
@@ -825,6 +830,10 @@ def _attach_studiopro_prefs_widgets(
     section_cfg: dict[str, Any],
     sp_widgets: list[tuple[str, QWidget]],
 ) -> StudioProTemplatesWidget:
+    from .protools_prefs import install_strip_silence_wiring
+    from .signal_chain_preview import build_studiopro_signal_chain_preview
+    from .studiopro_prefs import StudioProTemplatesWidget, install_studiopro_trim_wiring
+
     sp_widget = StudioProTemplatesWidget()
     sp_widget.set_templates(section_cfg.get("studiopro_templates", []))
     cards = getattr(pg, "_section_cards", {})
@@ -845,6 +854,10 @@ def _attach_cubase_prefs_widgets(
     section_cfg: dict[str, Any],
     cb_widgets: list[tuple[str, QWidget]],
 ) -> CubaseTemplatesWidget:
+    from .cubase_prefs import CubaseTemplatesWidget, build_cubase_trim_locked_row
+    from .protools_prefs import install_strip_silence_wiring
+    from .signal_chain_preview import build_cubase_signal_chain_preview
+
     cb_widget = CubaseTemplatesWidget()
     cb_widget.set_templates(section_cfg.get("cubase_templates", []))
     cards = getattr(pg, "_section_cards", {})
@@ -1036,8 +1049,8 @@ def read_config_widgets(
     daw_custom_widgets: dict[str, TemplateEditorWidget] | None = None,
 ) -> dict[str, Any]:
     """Read current widget values into a structured config dict."""
+    from sessionpreplib.daw_processors.config_specs import default_daw_config_specs
     from sessionpreplib.detectors import default_detectors
-    from sessionpreplib.daw_processors import default_daw_processors
 
     if daw_custom_widgets is None:
         daw_custom_widgets = {}
@@ -1059,14 +1072,14 @@ def read_config_widgets(
     }
 
     daw_procs: dict[str, dict] = {}
-    for dp in default_daw_processors():
-        wkey = f"daw_processors.{dp.id}"
+    for dp_id, _dp_name, _params in default_daw_config_specs():
+        wkey = f"daw_processors.{dp_id}"
         if wkey not in widgets_dict:
             continue
-        daw_procs[dp.id] = read_section_values(
+        daw_procs[dp_id] = read_section_values(
             widgets_dict[wkey],
-            custom_widget=daw_custom_widgets.get(dp.id),
-            processor_id=dp.id,
+            custom_widget=daw_custom_widgets.get(dp_id),
+            processor_id=dp_id,
         )
     cfg["daw_processors"] = daw_procs
 
