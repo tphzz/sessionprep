@@ -137,6 +137,11 @@ jobs:
         # Self-hosted runners keep uv's local cache. The remote cache only held
         # a pruned copy, and saving it pruned downloaded wheels locally.
         enable-cache: false
+    - name: Configure timing log
+      shell: bash
+      run: |
+        set -euo pipefail
+        printf 'SESSIONPREP_TIMING_LOG=%s\n' "$RUNNER_TEMP/sessionprep-timings-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-release.jsonl" >> "$GITHUB_ENV"
     - name: Download artifacts from this run
       uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
       with:
@@ -147,8 +152,8 @@ jobs:
       run: |
         set -euo pipefail
         cd "$SOURCE_DIR"
-        uv sync --frozen --no-default-groups
-        uv run --frozen --no-default-groups python packaging/github/build.py collect --artifact-root downloaded-artifacts --version "$BUILD_VERSION" --sha "$SOURCE_SHA" --output release-assets
+        python3 packaging/github/ci_timings.py run --log "$SESSIONPREP_TIMING_LOG" --phase "uv sync" -- uv sync --frozen --no-default-groups
+        python3 packaging/github/ci_timings.py run --log "$SESSIONPREP_TIMING_LOG" --phase "Validate deliverables" -- uv run --frozen --no-default-groups python packaging/github/build.py collect --artifact-root downloaded-artifacts --version "$BUILD_VERSION" --sha "$SOURCE_SHA" --output release-assets
       env:
         UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/sessionprep-env-${{ github.run_id }}-${{ github.run_attempt }}-release
     - name: Replace only owned unpublished draft
@@ -161,7 +166,16 @@ jobs:
         mode=branch
         title="SessionPrep preview: $REF_NAME"
         if [[ "$REF_TYPE" == "tag" ]]; then mode=tag; title="SessionPrep $REF_NAME"; fi
-        bash packaging/github/publish-draft-release.sh --artifact-root release-assets --staging-dir staged-release --mode "$mode" --ref-name "$REF_NAME" --target "$SOURCE_SHA" --repo "$GITHUB_REPOSITORY" --release-title "$title" --producer-run-id "$GITHUB_RUN_ID"
+        python3 packaging/github/ci_timings.py run --log "$SESSIONPREP_TIMING_LOG" --phase "Publish draft release" -- bash packaging/github/publish-draft-release.sh --artifact-root release-assets --staging-dir staged-release --mode "$mode" --ref-name "$REF_NAME" --target "$SOURCE_SHA" --repo "$GITHUB_REPOSITORY" --release-title "$title" --producer-run-id "$GITHUB_RUN_ID"
+    - name: Publish timing summary
+      if: ${{ always() && env.SESSIONPREP_TIMING_LOG != '' }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        trap 'rm -f "$SESSIONPREP_TIMING_LOG"' EXIT
+        if [[ -f "$SOURCE_DIR/packaging/github/ci_timings.py" ]]; then
+          python3 "$SOURCE_DIR/packaging/github/ci_timings.py" summary --log "$SESSIONPREP_TIMING_LOG" --title "Collect & publish draft release" --github-step-summary "${GITHUB_STEP_SUMMARY:-}" || echo "::warning::Timing summary failed"
+        fi
     - name: Clean only run-owned workspace
       if: ${{ always() }}
       shell: bash
@@ -186,3 +200,75 @@ jobs:
         PY
       env:
         CLEANUP_NAMES: '["release"]'
+  workflow-summary:
+    name: Workflow timing summary
+    if: ${{ !cancelled() }}
+    needs:
+    - checks
+    - linux-x64
+    - windows-x64
+    - linux-arm64
+    - windows-arm64
+    - macos
+    - windows-installer
+    - release
+    runs-on:
+    - self-hosted
+    - Linux
+    - X64
+    - jammy
+    - docker
+    concurrency:
+      group: sessionprep-x64-host
+      cancel-in-progress: false
+      queue: max
+    permissions:
+      actions: read
+      contents: read
+    env:
+      SOURCE_DIR: src-${{ github.run_id }}-${{ github.run_attempt }}-summary
+    steps:
+    - name: Checkout timing tool
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: ${{ github.sha }}
+        fetch-depth: 1
+        path: ${{ env.SOURCE_DIR }}
+    - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+      with:
+        python-version: '3.13'
+    - name: Publish workflow timing summary
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        python3 "$SOURCE_DIR/packaging/github/ci_timings.py" workflow-summary --repository "$GITHUB_REPOSITORY" --run-id "$GITHUB_RUN_ID" --github-step-summary "${GITHUB_STEP_SUMMARY:-}" || echo "::warning::Workflow timing summary failed"
+    - name: Clean only run-owned workspace
+      if: ${{ always() }}
+      shell: bash
+      run: |
+        "${CI_PYTHON:-python3}" - <<'PY'
+        import json, os, pathlib, shutil, stat, sys
+        workspace = pathlib.Path(os.environ["GITHUB_WORKSPACE"]).resolve()
+        temporary = pathlib.Path(os.environ["RUNNER_TEMP"]).resolve()
+        run = os.environ["GITHUB_RUN_ID"] + "-" + os.environ["GITHUB_RUN_ATTEMPT"]
+        def remove_readonly(function, path, error):
+            exc = error[1] if isinstance(error, tuple) else error
+            if not isinstance(exc, PermissionError):
+                raise exc
+            os.chmod(path, stat.S_IWRITE)
+            function(path)
+        for name in json.loads(os.environ["CLEANUP_NAMES"]):
+            for parent, child in ((workspace, "src-" + run + "-" + name), (temporary, "sessionprep-env-" + run + "-" + name)):
+                target = (parent / child).resolve()
+                if target.parent != parent:
+                    raise RuntimeError("Cleanup target escaped the run workspace")
+                if target.exists():
+                    if sys.version_info >= (3, 12):
+                        shutil.rmtree(target, onexc=remove_readonly)
+                    else:
+                        shutil.rmtree(target, onerror=remove_readonly)
+        PY
+      env:
+        CLEANUP_NAMES: '["summary"]'

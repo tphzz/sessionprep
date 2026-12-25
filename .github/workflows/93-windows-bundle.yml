@@ -56,6 +56,12 @@ jobs:
         # Self-hosted runners keep uv's local cache. The remote cache only held
         # a pruned copy, and saving it pruned downloaded wheels locally.
         enable-cache: false
+    - name: Configure timing log
+      shell: bash
+      run: |
+        set -euo pipefail
+        timing_root="$(cygpath -m "$RUNNER_TEMP")"
+        printf 'SESSIONPREP_TIMING_LOG=%s\n' "$timing_root/sessionprep-timings-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-windows-bundle.jsonl" >> "$GITHUB_ENV"
     - name: Download x64 payload
       uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
       with:
@@ -71,12 +77,12 @@ jobs:
       run: |
         set -euo pipefail
         cd "$SOURCE_DIR"
-        uv sync --frozen --no-default-groups --python "$CI_PYTHON"
+        "$CI_PYTHON" packaging/github/ci_timings.py run --log "$SESSIONPREP_TIMING_LOG" --phase "uv sync" -- uv sync --frozen --no-default-groups --python "$CI_PYTHON"
         configuration=release
         flags=()
         if [[ "$DEBUG_BUILD" == "true" ]]; then configuration=debug; flags+=(--debug); fi
-        uv run --frozen --no-default-groups python packaging/windows/build_installer.py bundle --artifact-root inputs --version "$BUILD_VERSION" --sha "$SOURCE_SHA" --configuration "$configuration" --output artifacts
-        uv run --frozen --no-default-groups python packaging/github/build.py manifest --platform win-universal --version "$BUILD_VERSION" --sha "$SOURCE_SHA" --output artifacts "${flags[@]}"
+        "$CI_PYTHON" packaging/github/ci_timings.py run --log "$SESSIONPREP_TIMING_LOG" --phase "Assemble adaptive installer (Inno Setup)" -- uv run --frozen --no-default-groups python packaging/windows/build_installer.py bundle --artifact-root inputs --version "$BUILD_VERSION" --sha "$SOURCE_SHA" --configuration "$configuration" --output artifacts
+        "$CI_PYTHON" packaging/github/ci_timings.py run --log "$SESSIONPREP_TIMING_LOG" --phase "Write artifact manifest" -- uv run --frozen --no-default-groups python packaging/github/build.py manifest --platform win-universal --version "$BUILD_VERSION" --sha "$SOURCE_SHA" --output artifacts "${flags[@]}"
       env:
         UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/sessionprep-env-${{ github.run_id }}-${{ github.run_attempt }}-windows-bundle
     - name: Upload platform artifacts
@@ -85,6 +91,17 @@ jobs:
         name: sessionprep-win-universal-${{ inputs.debug && 'debug' || 'release' }}
         path: ${{ env.SOURCE_DIR }}/artifacts
         if-no-files-found: error
+    - name: Publish timing summary
+      if: ${{ always() && env.SESSIONPREP_TIMING_LOG != '' }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        trap 'rm -f "$SESSIONPREP_TIMING_LOG"' EXIT
+        config="Release"
+        if [[ "${DEBUG_BUILD:-}" == "true" ]]; then config="Debug"; fi
+        if [[ -n "${CI_PYTHON:-}" && -f "$SOURCE_DIR/packaging/github/ci_timings.py" ]]; then
+          "$CI_PYTHON" "$SOURCE_DIR/packaging/github/ci_timings.py" summary --log "$SESSIONPREP_TIMING_LOG" --title "Adaptive Windows installer ($config)" --github-step-summary "${GITHUB_STEP_SUMMARY:-}" || echo "::warning::Timing summary failed"
+        fi
     - name: Clean only run-owned workspace (Windows)
       if: ${{ always() }}
       shell: powershell

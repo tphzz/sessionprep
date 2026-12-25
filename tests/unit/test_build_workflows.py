@@ -280,3 +280,89 @@ def test_logicxkit_package_data_excludes_swift_and_macos_signing_relocates_data(
     assert "*Mach-O*" in sign_script
 
 
+# ── CI timing transparency & build speedups ─────────────────────────────────
+
+def test_all_ci_jobs_record_step_scoped_timing_logs_and_publish_summaries():
+    targets = [
+        ("90-build-checks.yml", "checks", False),
+        ("91-build-platform.yml", "build", True),
+        ("92-build-macos.yml", "macos", False),
+        ("93-windows-bundle.yml", "bundle", True),
+        ("build-nuitka.yml", "release", False),
+    ]
+    for filename, job_name, needs_cygpath in targets:
+        steps = load(filename)["jobs"][job_name]["steps"]
+        cfg_idx, cfg_step = next(
+            (i, s) for i, s in enumerate(steps) if s.get("name") == "Configure timing log"
+        )
+        assert "SESSIONPREP_TIMING_LOG=" in cfg_step["run"]
+        assert "GITHUB_ENV" in cfg_step["run"]
+        if needs_cygpath:
+            assert "cygpath -m" in cfg_step["run"]
+
+        pub_idx, pub_step = next(
+            (i, s) for i, s in enumerate(steps) if s.get("name") == "Publish timing summary"
+        )
+        assert pub_idx > cfg_idx
+        assert "always()" in pub_step["if"] and "env.SESSIONPREP_TIMING_LOG != ''" in pub_step["if"]
+        assert "trap 'rm -f \"$SESSIONPREP_TIMING_LOG\"' EXIT" in pub_step["run"]
+        assert "ci_timings.py" in pub_step["run"] and " summary " in pub_step["run"]
+        assert '"${GITHUB_STEP_SUMMARY:-}"' in pub_step["run"]
+        assert '|| echo "::warning::' in pub_step["run"]
+        assert "${{ inputs." not in pub_step["run"]
+
+        if filename == "93-windows-bundle.yml":
+            cleanup_idx = next(
+                i for i, s in enumerate(steps) if s.get("name") == "Clean only run-owned workspace (Windows)"
+            )
+            assert pub_idx < cleanup_idx
+
+
+def test_windows_native_build_enables_clcache_direct_mode():
+    _, builds = native_build_steps("91-build-platform.yml")
+    assert len(builds) == 1
+    script = builds[0]["run"]
+    win_guard = 'if [[ "${RUNNER_OS:-}" == "Windows" ]]; then'
+    assert win_guard in script
+    guard_block = script.split(win_guard, 1)[1].split("fi", 1)[0]
+    assert "export CLCACHE_NODIRECT=0" in guard_block
+    assert "export CLCACHE_OBJECT_CACHE_TIMEOUT_MS=60000" in guard_block
+    assert "ci_timings.py nuitka" in script
+    assert script.index(win_guard) < script.index("ci_timings.py nuitka")
+
+
+def test_checks_workflow_runs_pytest_in_parallel_with_bounded_workers():
+    import shlex
+
+    checks = load("90-build-checks.yml")["jobs"]["checks"]["steps"]
+    command, = [line for step in checks for line in step.get("run", "").splitlines() if " pytest " in line]
+    arguments = shlex.split(command)
+    assert "packaging/github/ci_timings.py" in arguments
+    assert arguments[arguments.index("-n") + 1] == "auto"
+    assert "--maxprocesses=4" in arguments
+    assert arguments[arguments.index("--dist") + 1] == "worksteal"
+    assert "--durations=15" in arguments
+
+
+def test_workflow_summary_job_is_read_only_non_blocking_and_cleans_up():
+    jobs = load("build-nuitka.yml")["jobs"]
+    summary = jobs["workflow-summary"]
+    assert "!cancelled()" in summary["if"]
+    expected_needs = {
+        "checks", "linux-x64", "windows-x64", "linux-arm64",
+        "windows-arm64", "macos", "windows-installer", "release",
+    }
+    assert set(summary["needs"]) == expected_needs
+    assert summary["permissions"] == {"actions": "read", "contents": "read"}
+    assert summary["concurrency"]["cancel-in-progress"] is False
+    assert summary["concurrency"]["queue"] == "max"
+    steps = summary["steps"]
+    assert any(s.get("uses", "").startswith("actions/setup-python@") for s in steps)
+    pub = next(s for s in steps if s.get("name") == "Publish workflow timing summary")
+    assert "ci_timings.py" in pub["run"] and "workflow-summary" in pub["run"]
+    assert '"${GITHUB_STEP_SUMMARY:-}"' in pub["run"]
+    assert '|| echo "::warning::' in pub["run"]
+    assert pub["env"]["GH_TOKEN"] == "${{ github.token }}"
+    cleanup = next(s for s in steps if s.get("name") == "Clean only run-owned workspace")
+    assert "always()" in cleanup["if"]
+

@@ -109,6 +109,11 @@ jobs:
             printf 'MACOS_BOOTSTRAP_PYTHON=%s\n' "$bootstrap_python" >> "$GITHUB_ENV"
           fi
         done
+    - name: Configure timing log
+      shell: bash
+      run: |
+        set -euo pipefail
+        printf 'SESSIONPREP_TIMING_LOG=%s\n' "$RUNNER_TEMP/sessionprep-timings-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-macos.jsonl" >> "$GITHUB_ENV"
     - name: Verify persistent signing
       shell: bash
       env:
@@ -117,7 +122,7 @@ jobs:
       run: |
         set -euo pipefail
         cd "$SOURCE_DIR"
-        "$PYTHON_INSTALL" packaging/macos/ci_signing.py prepare
+        "$PYTHON_INSTALL" packaging/github/ci_timings.py run --log "$SESSIONPREP_TIMING_LOG" --phase "Verify persistent signing" -- "$PYTHON_INSTALL" packaging/macos/ci_signing.py prepare
     - name: Build and package macOS arm64
       if: ${{ inputs.architecture != 'x64' }}
       shell: bash
@@ -130,12 +135,12 @@ jobs:
         set -euo pipefail
         cd "$SOURCE_DIR"
         python_path="$PYTHON_INSTALL"
-        uv sync --frozen --extra cli --extra gui --python "$python_path"
+        "$python_path" packaging/github/ci_timings.py run --log "$SESSIONPREP_TIMING_LOG" --phase "arm64: uv sync" -- uv sync --frozen --extra cli --extra gui --python "$python_path"
         build_args=(--platform "$BUILD_PLATFORM" --version "$BUILD_VERSION" --sha "$SOURCE_SHA")
         if [[ "$DEBUG_BUILD" == "true" ]]; then build_args+=(--debug); fi
-        uv run --frozen --python "$python_path" python packaging/github/build.py compile "${build_args[@]}"
-        uv run --frozen --python "$python_path" python packaging/github/build.py package "${build_args[@]}" --output artifacts
-        uv run --frozen --python "$python_path" python packaging/github/smoke.py native --platform "$BUILD_PLATFORM" --version "$BUILD_VERSION"
+        "$python_path" packaging/github/ci_timings.py nuitka --log "$SESSIONPREP_TIMING_LOG" --phase "arm64: Compile GUI (Nuitka)" -- uv run --frozen --python "$python_path" python packaging/github/build.py compile "${build_args[@]}"
+        "$python_path" packaging/github/ci_timings.py run --log "$SESSIONPREP_TIMING_LOG" --phase "arm64: Package & sign DMG" -- uv run --frozen --python "$python_path" python packaging/github/build.py package "${build_args[@]}" --output artifacts
+        "$python_path" packaging/github/ci_timings.py run --log "$SESSIONPREP_TIMING_LOG" --phase "arm64: Smoke test" -- uv run --frozen --python "$python_path" python packaging/github/smoke.py native --platform "$BUILD_PLATFORM" --version "$BUILD_VERSION"
     - name: Upload platform artifacts
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
       with:
@@ -162,12 +167,12 @@ jobs:
         set -euo pipefail
         cd "$SOURCE_DIR"
         python_path="$PYTHON_INSTALL"
-        uv sync --frozen --extra cli --extra gui --python "$python_path"
+        "$python_path" packaging/github/ci_timings.py run --log "$SESSIONPREP_TIMING_LOG" --phase "x64: uv sync" -- uv sync --frozen --extra cli --extra gui --python "$python_path"
         build_args=(--platform "$BUILD_PLATFORM" --version "$BUILD_VERSION" --sha "$SOURCE_SHA")
         if [[ "$DEBUG_BUILD" == "true" ]]; then build_args+=(--debug); fi
-        uv run --frozen --python "$python_path" python packaging/github/build.py compile "${build_args[@]}"
-        uv run --frozen --python "$python_path" python packaging/github/build.py package "${build_args[@]}" --output artifacts
-        uv run --frozen --python "$python_path" python packaging/github/smoke.py native --platform "$BUILD_PLATFORM" --version "$BUILD_VERSION"
+        "$python_path" packaging/github/ci_timings.py nuitka --log "$SESSIONPREP_TIMING_LOG" --phase "x64: Compile GUI (Nuitka)" -- uv run --frozen --python "$python_path" python packaging/github/build.py compile "${build_args[@]}"
+        "$python_path" packaging/github/ci_timings.py run --log "$SESSIONPREP_TIMING_LOG" --phase "x64: Package & sign DMG" -- uv run --frozen --python "$python_path" python packaging/github/build.py package "${build_args[@]}" --output artifacts
+        "$python_path" packaging/github/ci_timings.py run --log "$SESSIONPREP_TIMING_LOG" --phase "x64: Smoke test" -- uv run --frozen --python "$python_path" python packaging/github/smoke.py native --platform "$BUILD_PLATFORM" --version "$BUILD_VERSION"
     - name: Upload platform artifacts
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
       with:
@@ -175,3 +180,16 @@ jobs:
         path: ${{ env.SOURCE_DIR }}-x64/artifacts
         if-no-files-found: error
       if: ${{ inputs.architecture != 'arm64' }}
+    - name: Publish timing summary
+      if: ${{ always() && env.SESSIONPREP_TIMING_LOG != '' }}
+      shell: bash
+      env:
+        SELECTED_ARCH: ${{ inputs.architecture }}
+      run: |
+        set -euo pipefail
+        trap 'rm -f "$SESSIONPREP_TIMING_LOG"' EXIT
+        config="Release"
+        if [[ "${DEBUG_BUILD:-}" == "true" ]]; then config="Debug"; fi
+        if [[ -n "${MACOS_BOOTSTRAP_PYTHON:-}" && -f "$SOURCE_DIR/packaging/github/ci_timings.py" ]]; then
+          "$MACOS_BOOTSTRAP_PYTHON" "$SOURCE_DIR/packaging/github/ci_timings.py" summary --log "$SESSIONPREP_TIMING_LOG" --title "macOS ($SELECTED_ARCH, $config)" --github-step-summary "${GITHUB_STEP_SUMMARY:-}" || echo "::warning::Timing summary failed"
+        fi

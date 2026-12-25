@@ -78,6 +78,7 @@ gui = [
 dev = [
     "pytest>=8.0",
     "pytest-cov>=5.0",
+    "pytest-xdist>=3.6",
     "nuitka>=4.0",
     "zstandard>=0.25.0",
     "rich>=13.0",
