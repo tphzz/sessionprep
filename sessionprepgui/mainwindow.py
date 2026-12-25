@@ -1082,6 +1082,7 @@ class SessionPrepWindow(QMainWindow):
                 daw_ctrl.sync_protools_ui_mode()
                 daw_ctrl.update_lifecycle_buttons()
         daw_ctrl.strip_ctrl.set_phase_active(self._active_phase == _PHASE_SETUP)
+        daw_ctrl.signal_flow_ctrl.set_phase_active(self._active_phase == _PHASE_SETUP, trigger=False)
         if sync_session and self._state.session is not None and self._state.session.transfer_manifest:
             assert self._table_ctrl is not None
             self._table_ctrl.populate_setup_table()
@@ -1266,6 +1267,7 @@ class SessionPrepWindow(QMainWindow):
             self._detail_ctrl.set_phase_active(index == _PHASE_ANALYSIS)
         if self._daw_ctrl is not None:
             self._daw_ctrl.strip_ctrl.set_phase_active(index == _PHASE_SETUP)
+            self._daw_ctrl.signal_flow_ctrl.set_phase_active(index == _PHASE_SETUP, trigger=False)
         if prev_phase == _PHASE_TOPOLOGY and index != _PHASE_TOPOLOGY:
             self._topology_ctrl.stop_preview()
         elif prev_phase == _PHASE_ANALYSIS and index != _PHASE_ANALYSIS and self._detail_ctrl is not None:

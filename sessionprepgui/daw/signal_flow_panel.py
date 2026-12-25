@@ -707,10 +707,14 @@ class SignalFlowPanel(QWidget):
         self._pill_html = ""
         self._is_stale = False
         self._stale_args: tuple[str, tuple[str, ...], bool] | None = None
+        self._is_updating = False
+        self._updating_args: tuple[tuple[str, ...], bool] | None = None
+        self._has_overrides = False
         self._fresh_pill_state: tuple[str, str, str, str, str, str] | None = None
         self._has_balance_banner = False
         self._status_popover = _StatusPillPopover(self)
         self._spin_by_bus: dict[str, BusFaderSpinBox] = {}
+        self._row_reset_btns: list[QPushButton] = []
         self._row_by_node: dict[str, int] = {}
 
         root = QVBoxLayout(self)
@@ -775,8 +779,31 @@ class SignalFlowPanel(QWidget):
         self.graph_view.select_node(None, emit=False)
         self.path_bar.hide()
 
+    def _visible_action_btn(self) -> QPushButton:
+        return self.cancel_inline_btn if self._is_updating else self.refresh_btn
+
+    def is_updating(self) -> bool:
+        """Return True while the panel is displaying non-blocking in-place update chrome."""
+        return self._is_updating
+
+    def _editors_locked(self) -> bool:
+        return bool(self._is_updating and self._updating_args is not None and self._updating_args[1])
+
+    def _set_row_editors_enabled(self, enabled: bool) -> None:
+        for spin in self._spin_by_bus.values():
+            spin.setEnabled(enabled)
+        for rst in self._row_reset_btns:
+            rst.setEnabled(enabled)
+
+    def _clear_updating_visuals(self) -> None:
+        self._is_updating = False
+        self._updating_args = None
+        self.cancel_inline_btn.hide()
+        self.refresh_btn.show()
+        self._set_row_editors_enabled(True)
+
     def _build_controls_bar(self) -> QWidget:
-        bar = _ControlsBarWidget(lambda: (self.view_toggle, self.refresh_btn, self.reset_all_btn))
+        bar = _ControlsBarWidget(lambda: (self.view_toggle, self._visible_action_btn(), self.reset_all_btn))
         bar.setObjectName("sfControlsBar")
         bar.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         bar.setStyleSheet(
@@ -800,6 +827,16 @@ class SignalFlowPanel(QWidget):
         self.refresh_btn.setStyleSheet(_FOCUS_BTN_QSS)
         self.refresh_btn.clicked.connect(self.compute_requested.emit)
         self._ctrl_grid.addWidget(self.refresh_btn, 0, 1)
+
+        self.cancel_inline_btn = FormActionButton("Cancel")
+        self.cancel_inline_btn.setToolTip("Cancel Signal Flow update (Esc)")
+        self.cancel_inline_btn.setAccessibleName("Cancel Signal Flow update")
+        self.cancel_inline_btn.setMinimumHeight(24)
+        self.cancel_inline_btn.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.cancel_inline_btn.setStyleSheet(_FOCUS_BTN_QSS)
+        self.cancel_inline_btn.clicked.connect(self.cancel_requested.emit)
+        self.cancel_inline_btn.hide()
+        self._ctrl_grid.addWidget(self.cancel_inline_btn, 0, 1)
 
         self.reset_all_btn = FormActionButton("Reset")
         self.reset_all_btn.setToolTip("Reset all manual bus fader overrides")
@@ -841,7 +878,7 @@ class SignalFlowPanel(QWidget):
     def _sync_pill_wrap(self, width: int) -> None:
         left_w = (
             self.view_toggle.sizeHint().width()
-            + self.refresh_btn.sizeHint().width()
+            + self._visible_action_btn().sizeHint().width()
             + self.reset_all_btn.sizeHint().width()
             + self.active_only_cb.sizeHint().width()
             + 38
@@ -1105,7 +1142,7 @@ class SignalFlowPanel(QWidget):
             self.empty_title.setText(f"Assign at least one track to {art} {caps.display_name} folder")
 
     def _open_bus_override_dialog(self, bus_name: str) -> None:
-        if self._last_graph is None or not self._staging_enabled:
+        if self._last_graph is None or not self._staging_enabled or self._editors_locked():
             return
         node = (self._last_graph.get("nodes") or {}).get(bus_name)
         if not isinstance(node, dict) or not node.get("staged") or node.get("slot_a_blocked_error"):
@@ -1142,18 +1179,20 @@ class SignalFlowPanel(QWidget):
             val = round(spin.value(), 1)
         finally:
             dlg.deleteLater()
-        if accepted and self._last_graph is not None and self._staging_enabled:
+        if accepted and self._last_graph is not None and self._staging_enabled and not self._editors_locked():
             if reset_clicked[0]:
                 self.bus_override_reset.emit(bus_name)
             else:
                 self.bus_override_changed.emit(bus_name, val)
 
     def _on_escape_pressed(self) -> None:
-        if self.stack.currentIndex() == _STACK_BUSY:
+        if self.stack.currentIndex() == _STACK_BUSY or self._is_updating:
             self.cancel_requested.emit()
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
-        if event.key() == Qt.Key.Key_Escape and self.stack.currentIndex() == _STACK_BUSY:
+        if event.key() == Qt.Key.Key_Escape and (
+            self.stack.currentIndex() == _STACK_BUSY or self._is_updating
+        ):
             self.cancel_requested.emit()
             event.accept()
             return
@@ -1162,10 +1201,15 @@ class SignalFlowPanel(QWidget):
     def _on_active_only_changed(self, checked: bool) -> None:
         self.active_only_toggled.emit(checked)
         if self._last_graph is not None:
+            was_updating = self._is_updating
+            updating_args = self._updating_args
             was_stale = self._is_stale
             stale_args = self._stale_args
             self.show_graph(self._last_graph, staging_enabled=self._staging_enabled)
-            if was_stale and stale_args is not None:
+            if was_updating and updating_args is not None:
+                reasons, lock_editors = updating_args
+                self.set_updating(True, reasons=reasons, lock_editors=lock_editors)
+            elif was_stale and stale_args is not None:
                 msg, reasons, has_ov = stale_args
                 self.set_stale(True, msg, reasons=reasons, has_overrides=has_ov)
 
@@ -1190,9 +1234,12 @@ class SignalFlowPanel(QWidget):
         self._selected_node = None
         self._is_stale = False
         self._stale_args = None
+        self._has_overrides = False
         self._fresh_pill_state = None
         self._has_balance_banner = False
+        self._clear_updating_visuals()
         self._spin_by_bus.clear()
+        self._row_reset_btns.clear()
         self._row_by_node.clear()
         self._esc_shortcut.setEnabled(False)
         self._hide_all_banners()
@@ -1233,12 +1280,14 @@ class SignalFlowPanel(QWidget):
             self._stale_args = None
             self._fresh_pill_state = None
             self._has_balance_banner = False
+            self._clear_updating_visuals()
             self._hide_all_banners()
             self._status_popover.hide()
             self.path_bar.hide()
             self.refresh_btn.setEnabled(False)
             self.reset_all_btn.setEnabled(False)
             self._pill_html = ""
+            self.status_pill.setCursor(Qt.CursorShape.ArrowCursor)
             self.status_pill.setText("Calculating\u2026")
             self.status_pill.setToolTip("")
             self.status_pill.setEnabled(False)
@@ -1258,9 +1307,12 @@ class SignalFlowPanel(QWidget):
         self._selected_node = None
         self._is_stale = False
         self._stale_args = None
+        self._has_overrides = False
         self._fresh_pill_state = None
         self._has_balance_banner = False
+        self._clear_updating_visuals()
         self._spin_by_bus.clear()
+        self._row_reset_btns.clear()
         self._row_by_node.clear()
         self._esc_shortcut.setEnabled(False)
         self._hide_all_banners()
@@ -1284,6 +1336,7 @@ class SignalFlowPanel(QWidget):
     ) -> None:
         self._pill_html = rich
         self.status_pill.setEnabled(True)
+        self.status_pill.setCursor(Qt.CursorShape.PointingHandCursor)
         self.status_pill.setText(pill_txt)
         self.status_pill.setToolTip(plain)
         self.status_pill.setAccessibleName(pill_txt)
@@ -1322,6 +1375,53 @@ class SignalFlowPanel(QWidget):
         )
         return plain, rich
 
+    def set_updating(
+        self,
+        updating: bool,
+        *,
+        reasons: Sequence[str] = (),
+        lock_editors: bool = True,
+    ) -> None:
+        """Toggle non-blocking in-place updating chrome while keeping the current graph visible."""
+        if updating and self._last_graph is not None:
+            had_refresh_focus = QApplication.focusWidget() is self.refresh_btn
+            reason_tuple = tuple(reasons)
+            self._is_updating = True
+            self._updating_args = (reason_tuple, bool(lock_editors))
+            self._is_stale = False
+            self._stale_args = None
+            self.stale_banner.hide()
+            self.balance_banner.hide()
+            self._status_popover.hide()
+            self.refresh_btn.hide()
+            self.cancel_inline_btn.show()
+            self.cancel_inline_btn.setEnabled(True)
+            if had_refresh_focus:
+                self.cancel_inline_btn.setFocus(Qt.FocusReason.OtherFocusReason)
+            self.reset_all_btn.setEnabled(False)
+            self._esc_shortcut.setEnabled(True)
+            self._set_row_editors_enabled(not lock_editors)
+            short = format_stale_reasons_short(reason_tuple)
+            tip = f"Updating Signal Flow ({short})\u2026" if short else "Updating Signal Flow\u2026"
+            self._pill_html = ""
+            self.status_pill.setEnabled(True)
+            self.status_pill.setCursor(Qt.CursorShape.ArrowCursor)
+            self.status_pill.setText("\u27f3 Updating\u2026")
+            self.status_pill.setToolTip(tip)
+            self.status_pill.setAccessibleName("Updating Signal Flow")
+            self.status_pill.setAccessibleDescription(tip)
+            self.status_pill.setStyleSheet(_pill_qss(_INFO_BG, _INFO_BORDER, "#78b7ff"))
+            self.status_pill.show()
+            self._sync_pill_wrap(self.width())
+            return
+        was_updating = self._is_updating
+        self._clear_updating_visuals()
+        if self.stack.currentIndex() != _STACK_BUSY:
+            self._esc_shortcut.setEnabled(False)
+        if was_updating:
+            self.reset_all_btn.setEnabled(self._has_overrides)
+            self._sync_pill_wrap(self.width())
+
     def set_stale(
         self,
         stale: bool,
@@ -1330,6 +1430,8 @@ class SignalFlowPanel(QWidget):
         reasons: Sequence[str] = (),
         has_overrides: bool = False,
     ) -> None:
+        if self._is_updating:
+            self.set_updating(False)
         if stale and self._last_graph is not None:
             reason_tuple = tuple(reasons)
             self._is_stale = True
@@ -1378,6 +1480,7 @@ class SignalFlowPanel(QWidget):
     ) -> None:
         self._last_graph = graph_dict
         self._staging_enabled = staging_enabled
+        self._clear_updating_visuals()
         self._esc_shortcut.setEnabled(False)
         self.refresh_btn.setEnabled(True)
 
@@ -1628,6 +1731,7 @@ class SignalFlowPanel(QWidget):
     ) -> None:
         self._populating = True
         self._spin_by_bus.clear()
+        self._row_reset_btns.clear()
         self._row_by_node.clear()
         try:
             self.table.setRowCount(0)
@@ -1648,7 +1752,8 @@ class SignalFlowPanel(QWidget):
                 if node.get("is_overridden"):
                     override_count += 1
                 tiers[_classify_tier(node)].append(node)
-            self.reset_all_btn.setEnabled(staging_enabled and override_count > 0)
+            self._has_overrides = bool(staging_enabled and override_count > 0)
+            self.reset_all_btn.setEnabled(self._has_overrides)
             for tier_id in (1, 2, 3):
                 rows = tiers[tier_id]
                 if not rows:
@@ -1806,6 +1911,7 @@ class SignalFlowPanel(QWidget):
                 f'QPushButton[keyboardFocus="true"]:focus {{ border: 2px solid {COLORS["information"]}; }}'
             )
             rst.clicked.connect(lambda _c=False, bn=bus_name: self.bus_override_reset.emit(bn))
+            self._row_reset_btns.append(rst)
             lay.addWidget(rst)
         else:
             spacer = QWidget()

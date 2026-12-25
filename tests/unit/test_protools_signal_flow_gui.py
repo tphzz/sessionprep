@@ -636,8 +636,7 @@ def test_signal_flow_controller_async_compute_cancel_overrides_and_stale(qapp, t
     monkeypatch.setattr(ProToolsDawProcessor, "resolve_template_ptxt_path", lambda _self: ptxt)
 
     sr = 48000
-    wav1 = tmp_path / "Kick1.wav"
-    wav2 = tmp_path / "Kick2.wav"
+    wav1, wav2 = tmp_path / "Kick1.wav", tmp_path / "Kick2.wav"
     sig = _sustained_tone(sr, 0.25, 0.35)
     sf.write(wav1, sig, sr, subtype="PCM_24")
     sf.write(wav2, sig, sr, subtype="PCM_24")
@@ -654,7 +653,6 @@ def test_signal_flow_controller_async_compute_cancel_overrides_and_stale(qapp, t
             TransferEntry("Kick2.wav", "Kick2.wav", "Kick2"),
         ],
     )
-
     ctrl = SessionAssemblyController(
         state, _make_shell(qapp),
         on_capture_session_state=lambda: {},
@@ -700,14 +698,17 @@ def test_signal_flow_controller_async_compute_cancel_overrides_and_stale(qapp, t
     assert not dp_state.get("bus_fader_overrides")
     assert bar.is_marked(1) is False
 
-    # Re-apply override, mark stale mid-refresh -> exits busy stack, re-enables Refresh, shows stale banner
+    # Re-apply override, manual Refresh runs in-place on visible graph; mark_stale mid-refresh restores stale banner
     ctrl.signal_flow_ctrl.set_bus_override("KIK", -5.0)
     _pump_until_idle(qapp, ctrl)
     assert bar.is_marked(1) is True
     ctrl.signal_flow_ctrl.compute_preview()
-    assert ctrl.page.signal_flow_panel.stack.currentIndex() == 1
+    assert ctrl.page.signal_flow_panel.stack.currentIndex() == 3
+    assert ctrl.page.signal_flow_panel.is_updating() is True
+    assert not ctrl.page.signal_flow_panel.cancel_inline_btn.isHidden()
     ctrl.signal_flow_ctrl.mark_stale()
     assert ctrl.page.signal_flow_panel.stack.currentIndex() == 3
+    assert ctrl.page.signal_flow_panel.is_updating() is False
     assert ctrl.page.signal_flow_panel.refresh_btn.isEnabled()
     assert not ctrl.page.signal_flow_panel.stale_banner.isHidden()
 

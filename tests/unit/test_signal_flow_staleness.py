@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+from typing import Any
 
 import pytest
 import soundfile as sf
@@ -68,6 +69,7 @@ def _pump_until_idle(qapp: QApplication, ctrl: SessionAssemblyController, timeou
         if (
             not ctrl.signal_flow_ctrl.is_running()
             and not ctrl.signal_flow_ctrl._override_timer.isActive()
+            and not ctrl.signal_flow_ctrl.is_auto_refresh_pending()
         ) or elapsed[0] >= timeout_ms:
             timer.stop()
             loop.quit()
@@ -1027,3 +1029,532 @@ def test_split_topology_output_tracks_rebalance_on_spsession_reload_and_batch_re
         assert batch_sess.output_tracks[0].processor_results["bimodal_normalize"].data["fader_offset"] == pytest.approx(0.0)
     finally:
         dispose_window(win)
+
+
+def _assert_updating_in_place_chrome(ctrl: SessionAssemblyController, expected_reason: str = "") -> None:
+    tabs = ctrl.page.right_tabs
+    panel = ctrl.page.signal_flow_panel
+    assert panel.stack.currentIndex() == 3
+    assert panel.is_updating() is True
+    assert panel.refresh_btn.isHidden()
+    assert not panel.cancel_inline_btn.isHidden()
+    assert panel.cancel_inline_btn.isEnabled()
+    assert not panel.reset_all_btn.isEnabled()
+    assert panel.stale_banner.isHidden()
+    assert panel.balance_banner.isHidden()
+    assert "updating" in panel.status_pill.text().lower()
+    assert "#78b7ff" in panel.status_pill.styleSheet()
+    assert panel.status_pill.isEnabled()
+    assert is_tab_marked(tabs, 1) is True
+    assert tab_marker_color(tabs, 1) == COLORS["information"]
+    if expected_reason:
+        assert expected_reason.lower() in tabs.tabToolTip(1).lower()
+        assert expected_reason.lower() in panel.status_pill.toolTip().lower()
+
+
+def test_phase3_debounced_auto_refresh_coalesces_burst_and_reverts_with_zero_workers(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Rapid Phase 3 edits coalesce into 1 worker after 350 ms; reverting within 350 ms launches 0 workers."""
+    from sessionprepgui.daw import signal_flow_controller as sf_mod
+
+    state, ctrl, _pt, rf_id, _ptxt = _make_two_track_env(qapp, tmp_path, monkeypatch)
+    assert state.session is not None
+    launched = [0]
+    orig_start = sf_mod.SignalFlowWorker.start
+
+    def _counting_start(self: sf_mod.SignalFlowWorker) -> None:
+        launched[0] += 1
+        orig_start(self)
+
+    monkeypatch.setattr(sf_mod.SignalFlowWorker, "start", _counting_start)
+    try:
+        ctrl.signal_flow_ctrl.set_phase_active(True)
+        # 1. Revert within 350 ms -> 0 workers launched, returns directly to Fresh
+        ctrl.unassign_tracks(["Kick2.wav"])
+        _assert_updating_in_place_chrome(ctrl, "Track routing changed")
+        assert ctrl.signal_flow_ctrl.is_auto_refresh_pending() is True
+        ctrl.assign_tracks_to_folder(["Kick2.wav"], rf_id)
+        assert ctrl.signal_flow_ctrl.is_auto_refresh_pending() is False
+        assert ctrl.page.signal_flow_panel.is_updating() is False
+        _assert_fresh_surfaces(ctrl)
+        assert launched[0] == 0
+
+        # 2. Burst of 3 edits in Phase 3 -> coalesces into exactly 1 worker launch
+        ctrl.unassign_tracks(["Kick2.wav"])
+        ctrl.assign_tracks_to_folder(["Kick2.wav"], rf_id)
+        ctrl.unassign_tracks(["Kick2.wav"])
+        _assert_updating_in_place_chrome(ctrl, "Track routing changed")
+        _pump_until_idle(qapp, ctrl)
+        assert launched[0] == 1
+        assert ctrl.page.signal_flow_panel.is_updating() is False
+        _assert_fresh_surfaces(ctrl)
+        assert ctrl.signal_flow_ctrl.active_graph_stale_reasons() == []
+    finally:
+        ctrl.dispose()
+
+
+def test_off_phase_deferral_flushes_immediately_on_phase3_entry_and_updates_setup_table(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Off-phase edits launch 0 workers; Phase 3 entry flushes immediately via on_phase_entered and updates Setup Table."""
+    from sessionprepgui.daw import signal_flow_controller as sf_mod
+
+    state, ctrl, pt, _rf_id, _ptxt = _make_two_track_env(qapp, tmp_path, monkeypatch)
+    assert state.session is not None
+    launched = [0]
+    table_refreshes = [0]
+    ctrl.setup_table_refresh_requested.connect(lambda: table_refreshes.__setitem__(0, table_refreshes[0] + 1))
+    orig_start = sf_mod.SignalFlowWorker.start
+
+    def _counting_start(self: sf_mod.SignalFlowWorker) -> None:
+        launched[0] += 1
+        orig_start(self)
+
+    monkeypatch.setattr(sf_mod.SignalFlowWorker, "start", _counting_start)
+    try:
+        state.session.daw_state[pt.id]["signal_flow"]["leaf_fader_shift_db"] = -3.5
+        ctrl._last_leaf_shift_db = -3.5
+        # Phase 1/2 active (_phase_active=False): Gain Staging switch shows red stale with 0 workers
+        state.gain_staging_mode = GAIN_STAGING_UNITY
+        state.session.set_gain_staging_mode(GAIN_STAGING_UNITY)
+        apply_group_gains(state.session, linked_groups=set(), headroom_db=6.0, anchor=None, allow_disk_reload=False)
+        ctrl.on_balance_mode_changed()
+        assert launched[0] == 0
+        assert ctrl._last_leaf_shift_db == 0.0
+        assert table_refreshes[0] >= 1
+        _assert_stale_surfaces_red(ctrl, "Gain Staging mode changed")
+
+        # MainWindow Phase 3 entry sequence: set_phase_active(True, trigger=False) -> on_phase_entered()
+        ctrl.signal_flow_ctrl.set_phase_active(True, trigger=False)
+        ctrl.on_phase_entered()
+        assert launched[0] == 1
+        _assert_updating_in_place_chrome(ctrl, "Gain Staging mode changed")
+        _pump_until_idle(qapp, ctrl)
+        _assert_fresh_surfaces(ctrl)
+        assert "unity 0 db" in ctrl.page.signal_flow_panel.status_pill.text().lower()
+
+        # Leaving Phase 3 mid-debounce stops timer and exits Updating into Red Stale fallback
+        ctrl.unassign_tracks(["Kick2.wav"])
+        assert ctrl.signal_flow_ctrl.is_auto_refresh_pending() is True
+        ctrl.signal_flow_ctrl.set_phase_active(False)
+        assert ctrl.signal_flow_ctrl.is_auto_refresh_pending() is False
+        assert ctrl.page.signal_flow_panel.is_updating() is False
+        _assert_stale_surfaces_red(ctrl, "Track routing changed")
+    finally:
+        ctrl.dispose()
+
+
+def test_cancel_button_and_escape_restore_red_stale_pause_daw_until_manual_refresh(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Inline Cancel and Escape stop in-place update, restore Red Stale, and pause auto-refresh until manual Refresh."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QKeyEvent
+
+    state, ctrl, _pt, rf_id, _ptxt = _make_two_track_env(qapp, tmp_path, monkeypatch)
+    panel = ctrl.page.signal_flow_panel
+    try:
+        ctrl.signal_flow_ctrl.set_phase_active(True)
+        # 1. Inline Cancel during debounce restores Red Stale & pauses auto-refresh for this DAW
+        ctrl.unassign_tracks(["Kick2.wav"])
+        _assert_updating_in_place_chrome(ctrl, "Track routing changed")
+        panel.cancel_inline_btn.click()
+        assert ctrl.signal_flow_ctrl.is_auto_refresh_pending() is False
+        assert ctrl.signal_flow_ctrl.is_running() is False
+        assert panel.is_updating() is False
+        assert not panel.refresh_btn.isHidden()
+        assert panel.cancel_inline_btn.isHidden()
+        _assert_stale_surfaces_red(ctrl, "Track routing changed")
+
+        # Subsequent edit while paused must NOT auto-refresh until user manually clicks Refresh
+        state.gain_staging_mode = GAIN_STAGING_UNITY
+        assert state.session is not None
+        state.session.set_gain_staging_mode(GAIN_STAGING_UNITY)
+        ctrl.on_balance_mode_changed()
+        assert ctrl.signal_flow_ctrl.is_auto_refresh_pending() is False
+        assert ctrl.signal_flow_ctrl.is_running() is False
+        _assert_stale_surfaces_red(ctrl, "Gain Staging mode changed")
+
+        # Manual Refresh clears pause, runs in-place, and restores fresh state
+        panel.refresh_btn.click()
+        _assert_updating_in_place_chrome(ctrl)
+        _pump_until_idle(qapp, ctrl)
+        _assert_fresh_surfaces(ctrl)
+
+        # 2. Escape key during in-place updating also cancels cleanly and restores Red Stale
+        ctrl.assign_tracks_to_folder(["Kick2.wav"], rf_id)
+        _assert_updating_in_place_chrome(ctrl, "Track routing changed")
+        panel.keyPressEvent(QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier))
+        assert panel.is_updating() is False
+        _assert_stale_surfaces_red(ctrl, "Track routing changed")
+    finally:
+        ctrl.dispose()
+
+
+def test_uncomputed_daw_never_auto_computes_until_first_signal_flow_tab_visit(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Computed-only gate: edits in Phase 3 do not compute an uncomputed DAW; first Signal Flow visit still computes."""
+    state, ctrl, pt, rf_id, _ptxt = _make_two_track_env(qapp, tmp_path, monkeypatch)
+    assert state.session is not None
+    try:
+        # Clear computed signal_flow to simulate a fresh uncomputed DAW in Phase 3
+        state.session.daw_state[pt.id].pop("signal_flow", None)
+        ctrl.signal_flow_ctrl.sync_from_session()
+        ctrl.page.right_tabs.setCurrentIndex(0)
+        ctrl.signal_flow_ctrl.set_phase_active(True)
+
+        # Routing & mode mutations must NOT launch any worker while graph is uncomputed
+        ctrl.unassign_tracks(["Kick2.wav"])
+        ctrl.assign_tracks_to_folder(["Kick2.wav"], rf_id)
+        assert ctrl.signal_flow_ctrl.is_auto_refresh_pending() is False
+        assert ctrl.signal_flow_ctrl.is_running() is False
+        assert ctrl.page.signal_flow_panel.stack.currentIndex() == 0
+
+        # First visit to Signal Flow tab computes via Initial Busy and populates the graph
+        ctrl.page.right_tabs.setCurrentIndex(1)
+        assert ctrl.signal_flow_ctrl.is_running() is True
+        assert ctrl.page.signal_flow_panel.stack.currentIndex() == 1
+        _pump_until_idle(qapp, ctrl)
+        assert ctrl.page.signal_flow_panel.stack.currentIndex() == 3
+        _assert_fresh_surfaces(ctrl)
+    finally:
+        ctrl.dispose()
+
+
+def test_tab_switch_flushes_debounce_and_busy_blocker_defers_auto_refresh(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Switching to Signal Flow tab flushes pending debounce immediately; busy blockers suppress auto-refresh."""
+    state, ctrl, _pt, rf_id, _ptxt = _make_two_track_env(qapp, tmp_path, monkeypatch)
+    try:
+        ctrl.page.right_tabs.setCurrentIndex(0)
+        ctrl.signal_flow_ctrl.set_phase_active(True)
+        ctrl.unassign_tracks(["Kick2.wav"])
+        assert ctrl.signal_flow_ctrl.is_auto_refresh_pending() is True
+        ctrl.page.right_tabs.setCurrentIndex(1)
+        assert ctrl.signal_flow_ctrl.is_auto_refresh_pending() is False
+        assert ctrl.signal_flow_ctrl.is_running() is True
+        _pump_until_idle(qapp, ctrl)
+        _assert_fresh_surfaces(ctrl)
+
+        # Busy blocker (Create / Fetch / Prepare running) suppresses auto-refresh cleanly
+        ctrl.signal_flow_ctrl._is_busy_blocker = lambda: True
+        ctrl.assign_tracks_to_folder(["Kick2.wav"], rf_id)
+        assert ctrl.signal_flow_ctrl.is_auto_refresh_pending() is False
+        assert ctrl.signal_flow_ctrl.is_running() is False
+        _assert_stale_surfaces_red(ctrl, "Track routing changed")
+    finally:
+        ctrl.dispose()
+
+
+def test_multi_daw_switch_in_phase3_auto_refreshes_stale_target_immediately(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Switching DAW targets in Phase 3 immediately auto-refreshes a stale cached graph on the newly selected DAW."""
+    state, ctrl, pt, _rf_id, _ptxt = _make_two_track_env(qapp, tmp_path, monkeypatch)
+    assert state.session is not None
+    try:
+        daws = state.config["config_presets"]["Default"]["daw_processors"]
+        daws["cubase"]["cubase_enabled"] = True
+        daws["cubase"]["cubase_enable_blank_project"] = True
+        ctrl.configure_daw_processors()
+        ctrl.populate_daw_combo("cubase_blank")
+        cb_state = state.session.daw_state["cubase_blank"]
+        cb_fid = cb_state["folders"][0]["id"]
+        cb_state["assignments"] = {"Kick1.wav": cb_fid, "Kick2.wav": cb_fid}
+        ctrl.sync_protools_ui_mode()
+        ctrl.signal_flow_ctrl.compute_preview()
+        _pump_until_idle(qapp, ctrl)
+        _assert_fresh_surfaces(ctrl)
+
+        # Switch back to Pro Tools, activate Phase 3, change Gain Staging mode (auto-refreshes PT; Cubase becomes stale)
+        ctrl.populate_daw_combo(pt.id)
+        ctrl.signal_flow_ctrl.set_phase_active(True)
+        state.gain_staging_mode = GAIN_STAGING_UNITY
+        state.session.set_gain_staging_mode(GAIN_STAGING_UNITY)
+        apply_group_gains(state.session, linked_groups=set(), headroom_db=6.0, anchor=None, allow_disk_reload=False)
+        ctrl.on_balance_mode_changed()
+        _pump_until_idle(qapp, ctrl)
+        _assert_fresh_surfaces(ctrl)
+
+        # Switch DAW combo to Cubase Blank in Phase 3 -> immediately auto-refreshes stale Cubase graph in place
+        ctrl.populate_daw_combo("cubase_blank")
+        assert ctrl.signal_flow_ctrl.is_running() is True
+        _assert_updating_in_place_chrome(ctrl, "Gain Staging mode changed")
+        _pump_until_idle(qapp, ctrl)
+        _assert_fresh_surfaces(ctrl)
+        assert "unity 0 db" in ctrl.page.signal_flow_panel.status_pill.text().lower()
+    finally:
+        ctrl.dispose()
+
+
+def test_first_visit_and_cached_error_non_loop_revert_on_phase_entered_and_recovery(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """First-visit and cached errors never loop, preserve _STACK_ERROR on Phase 3 re-entry, and recover on revert/fix/Retry."""
+    from sessionprepgui.daw import signal_flow_controller as sf_mod
+
+    state, ctrl, pt, rf_id, _ptxt = _make_two_track_env(qapp, tmp_path, monkeypatch)
+    assert state.session is not None
+    calls = [0]
+    fail_flag = [True]
+    orig_run = sf_mod.SignalFlowWorker._run_preview
+
+    def _maybe_fail(self: sf_mod.SignalFlowWorker) -> Any:
+        calls[0] += 1
+        if fail_flag[0]:
+            raise RuntimeError("Simulated corrupt template")
+        return orig_run(self)
+
+    monkeypatch.setattr(sf_mod.SignalFlowWorker, "_run_preview", _maybe_fail)
+    try:
+        # 1. First-visit error (no prior signal_flow): tab toggling must NOT retry in a loop
+        state.session.daw_state[pt.id].pop("signal_flow", None)
+        ctrl.signal_flow_ctrl.sync_from_session()
+        ctrl.page.right_tabs.setCurrentIndex(0)
+        ctrl.signal_flow_ctrl.set_phase_active(True)
+        ctrl.page.right_tabs.setCurrentIndex(1)
+        _pump_until_idle(qapp, ctrl)
+        assert calls[0] == 1 and ctrl.page.signal_flow_panel.stack.currentIndex() == 2
+        assert tab_marker_color(ctrl.page.right_tabs, 1) == COLORS["problems"]
+
+        ctrl.page.right_tabs.setCurrentIndex(0)
+        ctrl.page.right_tabs.setCurrentIndex(1)
+        _pump_until_idle(qapp, ctrl)
+        assert calls[0] == 1 and ctrl.page.signal_flow_panel.stack.currentIndex() == 2
+
+        # Manual Retry clears failed fingerprint and populates cached graph
+        fail_flag[0] = False
+        ctrl.page.signal_flow_panel.retry_btn.click()
+        _pump_until_idle(qapp, ctrl)
+        assert calls[0] == 2 and ctrl.page.signal_flow_panel.stack.currentIndex() == 3
+        _assert_fresh_surfaces(ctrl)
+
+        # 2. Cached-graph error: on_phase_entered preserves _STACK_ERROR & error tooltip; revert restores valid cached graph
+        fail_flag[0] = True
+        ctrl.unassign_tracks(["Kick2.wav"])
+        _pump_until_idle(qapp, ctrl)
+        assert calls[0] == 3 and ctrl.page.signal_flow_panel.stack.currentIndex() == 2
+        assert "failed" in ctrl.page.right_tabs.tabToolTip(1).lower()
+
+        ctrl.signal_flow_ctrl.set_phase_active(False)
+        ctrl.signal_flow_ctrl.set_phase_active(True, trigger=False)
+        ctrl.on_phase_entered()
+        _pump_until_idle(qapp, ctrl)
+        assert calls[0] == 3 and ctrl.page.signal_flow_panel.stack.currentIndex() == 2
+        assert "failed" in ctrl.page.right_tabs.tabToolTip(1).lower()
+
+        # Reverting back to exact cached context restores _STACK_CONTENT + Fresh chrome
+        ctrl.assign_tracks_to_folder(["Kick2.wav"], rf_id)
+        assert ctrl.page.signal_flow_panel.stack.currentIndex() == 3
+        _assert_fresh_surfaces(ctrl)
+
+        # Fixing context after error recovers via auto-refresh when fingerprint changes
+        ctrl.unassign_tracks(["Kick2.wav"])
+        _pump_until_idle(qapp, ctrl)
+        assert ctrl.page.signal_flow_panel.stack.currentIndex() == 2
+        fail_flag[0] = False
+        state.gain_staging_mode = GAIN_STAGING_UNITY
+        state.session.set_gain_staging_mode(GAIN_STAGING_UNITY)
+        ctrl.on_balance_mode_changed()
+        _pump_until_idle(qapp, ctrl)
+        assert ctrl.page.signal_flow_panel.stack.currentIndex() == 3
+        _assert_fresh_surfaces(ctrl)
+    finally:
+        ctrl.dispose()
+
+
+def test_set_stale_false_and_fetch_abort_never_strand_updating_state(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """set_stale(False) clears Updating chrome, and aborted/failed Fetch never strands Cancel or locked editors."""
+    state, ctrl, pt, _rf_id, _ptxt = _make_two_track_env(qapp, tmp_path, monkeypatch)
+    panel = ctrl.page.signal_flow_panel
+    try:
+        ctrl.signal_flow_ctrl.set_bus_override("KIK", -5.0)
+        _pump_until_idle(qapp, ctrl)
+        panel.set_updating(True, reasons=("routing",), lock_editors=True)
+        panel.set_stale(False)
+        assert panel.is_updating() is False
+        assert panel.cancel_inline_btn.isHidden()
+        assert not panel.refresh_btn.isHidden()
+        assert panel.reset_all_btn.isEnabled()
+        assert all(s.isEnabled() for s in panel._spin_by_bus.values())
+        assert all(b.isEnabled() for b in panel._row_reset_btns)
+
+        # Simulate Fetch interrupting an in-place update then aborting with PRO_TOOLS_SESSION_OPEN
+        from PySide6.QtWidgets import QMessageBox
+
+        monkeypatch.setattr(QMessageBox, "warning", lambda *_a, **_kw: QMessageBox.StandardButton.Ok)
+        panel.set_updating(True, reasons=("routing",), lock_editors=True)
+        ctrl.signal_flow_ctrl.cancel_preview(wait=False, restore_ui=False)
+        assert panel.is_updating() is False
+
+        class _FakeFetchWorker:
+            _session = state.session
+            _processor = pt
+
+        ctrl.fetch_worker = _FakeFetchWorker()  # type: ignore[assignment]
+        ctrl._on_daw_fetch_result(False, "PRO_TOOLS_SESSION_OPEN", None)
+        assert panel.is_updating() is False
+        assert panel.cancel_inline_btn.isHidden()
+        assert not panel.refresh_btn.isHidden()
+    finally:
+        ctrl.dispose()
+
+
+def test_graph_view_override_lock_live_scrub_tab_dot_and_post_cancel_focus(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Graph override dialog honors lock_editors, live scrub keeps updating dot, and Cancel restores Refresh focus."""
+    from PySide6.QtWidgets import QDialog
+
+    state, ctrl, _pt, _rf_id, _ptxt = _make_two_track_env(qapp, tmp_path, monkeypatch)
+    panel = ctrl.page.signal_flow_panel
+    try:
+        dialog_opens = [0]
+        monkeypatch.setattr(QDialog, "exec", lambda _self: (dialog_opens.__setitem__(0, dialog_opens[0] + 1), 0)[1])
+        panel.set_updating(True, reasons=("routing",), lock_editors=True)
+        panel._open_bus_override_dialog("KIK")
+        assert dialog_opens[0] == 0
+        panel.set_updating(False)
+
+        # Override mutation during pending Phase 3 debounce keeps Updating chrome (never flashes Red Stale)
+        ctrl.signal_flow_ctrl.set_phase_active(True)
+        ctrl.unassign_tracks(["Kick2.wav"])
+        assert ctrl.signal_flow_ctrl.is_auto_refresh_pending() is True
+        ctrl.signal_flow_ctrl.set_bus_override("KIK", -4.0)
+        assert ctrl.signal_flow_ctrl.is_auto_refresh_pending() is True
+        assert panel.is_updating() is True
+        assert panel.stale_banner.isHidden()
+        assert tab_marker_color(ctrl.page.right_tabs, 1) == COLORS["information"]
+        _pump_until_idle(qapp, ctrl)
+
+        # Live override scrub (lock_editors=False) keeps spinboxes live and preserves updating tab dot back at auto
+        auto_db = float(state.session.daw_state[_pt.id]["signal_flow"]["nodes"]["KIK"]["auto_fader_db"])  # type: ignore[union-attr]
+        ctrl.signal_flow_ctrl.compute_preview(silent=True, user_initiated=False, lock_editors=False)
+        assert panel.is_updating() is True
+        assert all(s.isEnabled() for s in panel._spin_by_bus.values())
+        ctrl.signal_flow_ctrl.set_bus_override("KIK", auto_db)
+        assert is_tab_marked(ctrl.page.right_tabs, 1) is True
+        assert tab_marker_color(ctrl.page.right_tabs, 1) == COLORS["information"]
+
+        # Cancel restores keyboard focus to Refresh when panel is visible
+        ctrl.page.show()
+        ctrl.page.right_tabs.setCurrentIndex(1)
+        qapp.processEvents()
+        panel.cancel_inline_btn.click()
+        qapp.processEvents()
+        assert panel.refresh_btn.hasFocus()
+    finally:
+        ctrl.page.close()
+        ctrl.dispose()
+
+
+def test_in_place_editor_locking_active_only_preservation_and_360px_narrow_updating_wrap(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """In-place Updating locks Reset + spinboxes + inline row reset, survives Active only, and wraps cleanly at 360 px."""
+    state, ctrl, _pt, _rf_id, _ptxt = _make_two_track_env(qapp, tmp_path, monkeypatch)
+    panel = ctrl.page.signal_flow_panel
+    try:
+        # Apply a manual override so both toolbar Reset and per-row inline ConfigResetButton exist
+        ctrl.signal_flow_ctrl.set_bus_override("KIK", -5.0)
+        _pump_until_idle(qapp, ctrl)
+        assert panel.reset_all_btn.isEnabled()
+        assert len(panel._row_reset_btns) >= 1
+        assert all(b.isEnabled() for b in panel._row_reset_btns)
+        assert all(s.isEnabled() for s in panel._spin_by_bus.values())
+
+        # Enter Updating with lock_editors=True -> all row editors & Reset lock; Active only preserves Updating
+        panel.set_updating(True, reasons=("routing",), lock_editors=True)
+        assert panel.is_updating() is True
+        assert not panel.reset_all_btn.isEnabled()
+        assert all(not b.isEnabled() for b in panel._row_reset_btns)
+        assert all(not s.isEnabled() for s in panel._spin_by_bus.values())
+
+        panel.active_only_cb.setChecked(False)
+        assert panel.is_updating() is True
+        assert not panel.cancel_inline_btn.isHidden()
+        assert "updating" in panel.status_pill.text().lower()
+        assert all(not b.isEnabled() for b in panel._row_reset_btns)
+
+        # Narrow 360 px controls-bar wrap in Updating mode: 3 rows, zero horizontal overflow (<= 340 px min)
+        from sessionprepgui.daw.signal_flow_panel import SignalFlowPanel
+
+        narrow = SignalFlowPanel()
+        narrow.show()
+        try:
+            narrow.show_graph(state.session.daw_state[_pt.id]["signal_flow"], staging_enabled=True)  # type: ignore[union-attr]
+            narrow.set_updating(True, reasons=("routing",), lock_editors=True)
+            narrow.resize(360, 600)
+            qapp.processEvents()
+            assert narrow.controls_bar.minimumSizeHint().width() <= 340
+            assert narrow._cb_wrapped is True
+            assert narrow._pill_wrapped is True
+            assert narrow._ctrl_grid.getItemPosition(narrow._ctrl_grid.indexOf(narrow.cancel_inline_btn))[:2] == (0, 1)
+            assert narrow._ctrl_grid.getItemPosition(narrow._ctrl_grid.indexOf(narrow.active_only_cb))[:2] == (1, 0)
+            assert narrow._ctrl_grid.getItemPosition(narrow._ctrl_grid.indexOf(narrow.status_pill))[:2] == (2, 0)
+
+            # Medium 540 px: 2-row wrap; Wide 800 px: single-row
+            narrow.resize(540, 600)
+            qapp.processEvents()
+            assert narrow._cb_wrapped is False
+            assert narrow._pill_wrapped is True
+            narrow.resize(800, 600)
+            qapp.processEvents()
+            assert narrow._cb_wrapped is False
+            assert narrow._pill_wrapped is False
+        finally:
+            narrow.close()
+            narrow.deleteLater()
+
+        # Exiting Updating unlocks row editors & restores toolbar Reset
+        panel.set_updating(False)
+        assert panel.reset_all_btn.isEnabled()
+        assert all(b.isEnabled() for b in panel._row_reset_btns)
+        assert all(s.isEnabled() for s in panel._spin_by_bus.values())
+    finally:
+        ctrl.dispose()
+
+
+def test_post_completion_drift_schedules_single_followup_auto_refresh(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If session state drifts before an in-flight worker completes in Phase 3, one follow-up refresh runs cleanly."""
+    from sessionprepgui.daw.signal_flow_controller import SignalFlowWorker
+
+    state, ctrl, pt, _rf_id, _ptxt = _make_two_track_env(qapp, tmp_path, monkeypatch)
+    assert state.session is not None
+    try:
+        ctrl.signal_flow_ctrl.set_phase_active(True)
+        # Simulate a completed worker whose launch preview_context was stale relative to live session
+        old_ctx = {**ctrl.signal_flow_ctrl.current_preview_context(), "gain_staging_mode": GAIN_STAGING_UNITY}
+        fake_graph = dict(state.session.daw_state[pt.id]["signal_flow"])
+
+        worker = SignalFlowWorker(
+            _ptxt,
+            state.session,
+            {},
+            [],
+            {},
+            {},
+            session_ref=state.session,
+            processor_id=pt.id,
+            preview_context=old_ctx,
+            parent=ctrl.signal_flow_ctrl,
+        )
+        ctrl.signal_flow_ctrl._worker = worker
+        with monkeypatch.context() as mp:
+            mp.setattr(ctrl.signal_flow_ctrl, "sender", lambda: worker)
+            ctrl.signal_flow_ctrl._on_worker_completed(fake_graph)
+
+        assert ctrl.signal_flow_ctrl.is_auto_refresh_pending() is True
+        _assert_updating_in_place_chrome(ctrl, "Gain Staging mode changed")
+        _pump_until_idle(qapp, ctrl)
+        _assert_fresh_surfaces(ctrl)
+        assert ctrl.signal_flow_ctrl.active_graph_stale_reasons() == []
+    finally:
+        ctrl.dispose()

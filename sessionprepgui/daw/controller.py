@@ -168,6 +168,7 @@ class SessionAssemblyController(QObject):
             get_sp_options=self._studiopro_options,
             get_cb_options=self._cubase_options,
             get_ar_options=self._ardour_options,
+            is_busy_blocker=lambda: self.daw_operation_running() or self._on_is_prepare_running(),
             parent=self,
         )
         self.strip_ctrl = StripSilencePreviewController(
@@ -1029,6 +1030,7 @@ class SessionAssemblyController(QObject):
                         self.audit_ctrl.refresh(mode)
                 self.populate_folder_tree()
                 self._refresh_active_daw_summary_text()
+            self.signal_flow_ctrl.flush_pending_auto_refresh()
             self.update_lifecycle_buttons()
         self.strip_ctrl.maybe_auto_expand_for_strip_silence()
 
@@ -1540,6 +1542,8 @@ class SessionAssemblyController(QObject):
 
         self.page.fetch_action.setEnabled(True)
         if "PRO_TOOLS_SESSION_OPEN" in message:
+            if self._state.active_daw_processor is processor:
+                self.signal_flow_ctrl.sync_from_session()
             self._shell.progress_fail("Fetch aborted: Pro Tools session is open.")
             QMessageBox.warning(
                 self._shell.dialog_parent(),
