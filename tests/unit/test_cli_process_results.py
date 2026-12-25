@@ -17,8 +17,8 @@ CLI = Path(__file__).resolve().parents[2] / "sessionprep.py"
 
 def run_cli(directory, *options):
     return subprocess.run([sys.executable, str(CLI), str(directory), *options], cwd=directory.parent,
-                          env={**os.environ, "PYTHONUTF8": "1", "SP_LOG_LEVEL": "NONE"}, encoding="utf8", capture_output=True,
-                          check=False, timeout=45)
+                          env={**os.environ, "PYTHONUTF8": "1", "SP_LOG_LEVEL": "NONE", "COLUMNS": "200"},
+                          encoding="utf8", capture_output=True, check=False, timeout=45)
 
 
 def digests(paths):
@@ -70,7 +70,7 @@ def test_invalid_config_and_destination_leave_intact_input(tmp_path):
     blocked = tmp_path / "occupied"
     blocked.write_bytes(b"existing content")
     failure = run_cli(source, "--execute", "--output_folder", str(blocked))
-    assert failure.returncode != 0 and "occupied" in (failure.stdout + failure.stderr)
+    assert failure.returncode != 0 and "occupied" in (failure.stdout + failure.stderr).replace("\n", "")
     assert "Traceback" not in failure.stderr and blocked.read_bytes() == b"existing content"
     assert digests(source.iterdir()) == original
 

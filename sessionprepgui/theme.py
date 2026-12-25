@@ -752,9 +752,12 @@ def apply_dark_app_style(*, install_event_filter: bool = True) -> None:
     palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.ButtonText, QColor("#666666"))
 
     if not _has_desktop_style(app):
-        style = _DesktopStyle("Fusion")
-        app.setStyle(style)
-        _desktop_style = style
+        for _ in range(2):
+            app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        if not _has_desktop_style(app):
+            style = _DesktopStyle("Fusion")
+            app.setStyle(style)
+            _desktop_style = style
     if install_event_filter:
         install_ui_polish_filter()
     app.setPalette(palette)

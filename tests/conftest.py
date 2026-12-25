@@ -33,19 +33,63 @@ def _reset_template_audit_cache():
     clear_template_audit_cache()
 
 
-@pytest.fixture(autouse=True)
-def _flush_qt_deferred_deletes():
-    """Flush pending Qt DeferredDelete events after each test when QApplication exists."""
-    yield
+def _dispose_leaked_qt_widgets(before_ptrs: set[int], destroyed_conns: list[object]) -> None:
     if "PySide6.QtWidgets" not in sys.modules:
         return
-    from PySide6.QtCore import QEvent
+    import shiboken6
+    from PySide6.QtCore import QEvent, QObject, QThread
     from PySide6.QtWidgets import QApplication
 
     app = QApplication.instance()
-    if app is not None:
-        app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
-        app.processEvents()
+    if app is None:
+        for conn in destroyed_conns:
+            QObject.disconnect(conn)
+        return
+    app.processEvents()
+    app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    for conn in destroyed_conns:
+        QObject.disconnect(conn)
+    if isinstance(app, QApplication):
+        for widget in list(app.topLevelWidgets()):
+            if not shiboken6.isValid(widget) or widget.parent() is not None:
+                continue
+            if int(shiboken6.getCppPointer(widget)[0]) in before_ptrs or widget.inherits("QTipLabel"):
+                continue
+            for thread in widget.findChildren(QThread):
+                if shiboken6.isValid(thread) and thread.isRunning():
+                    cancel = getattr(thread, "cancel", None)
+                    cancel() if callable(cancel) else thread.requestInterruption()
+                    thread.wait(5000)
+            widget.hide()
+            if shiboken6.isValid(widget):
+                widget.deleteLater()
+    app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    app.processEvents()
+    app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+
+@pytest.fixture(autouse=True)
+def _flush_qt_deferred_deletes():
+    """Dispose leaked top-level Qt widgets and flush DeferredDelete events after each test."""
+    before_ptrs: set[int] = set()
+    destroyed_conns: list[object] = []
+    if "PySide6.QtWidgets" in sys.modules:
+        import shiboken6
+        from PySide6.QtWidgets import QApplication
+
+        app = QApplication.instance()
+        if isinstance(app, QApplication):
+            for widget in app.topLevelWidgets():
+                if shiboken6.isValid(widget) and not widget.inherits("QTipLabel"):
+                    ptr = int(shiboken6.getCppPointer(widget)[0])
+                    before_ptrs.add(ptr)
+                    destroyed_conns.append(
+                        widget.destroyed.connect(lambda _o=None, p=ptr: before_ptrs.discard(p))
+                    )
+    try:
+        yield
+    finally:
+        _dispose_leaked_qt_widgets(before_ptrs, destroyed_conns)
 
 
 @pytest.fixture(scope="session")
