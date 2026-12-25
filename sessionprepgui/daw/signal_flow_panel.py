@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 import html
 import math
 from typing import Any
@@ -41,7 +41,11 @@ from ..controls import FormActionButton
 from ..icons import icon, icon_path
 from ..prefs.param_form import ConfigResetButton
 from ..theme import COLORS, FILE_COLOR_RMS_TARGET, FILE_COLOR_PEAK_CAPPED
-from .capabilities import capabilities_for_mode
+from .capabilities import (
+    SIGNAL_FLOW_STALE_LABELS,
+    capabilities_for_mode,
+    format_stale_reasons_short,
+)
 from .signal_flow_graph_view import SignalFlowGraphView
 
 _STACK_EMPTY = 0
@@ -693,6 +697,10 @@ class SignalFlowPanel(QWidget):
         self._pill_wrapped = False
         self._cb_wrapped = False
         self._pill_html = ""
+        self._is_stale = False
+        self._stale_args: tuple[str, tuple[str, ...], bool] | None = None
+        self._fresh_pill_state: tuple[str, str, str, str, str, str] | None = None
+        self._has_balance_banner = False
         self._status_popover = _StatusPillPopover(self)
         self._spin_by_bus: dict[str, BusFaderSpinBox] = {}
         self._row_by_node: dict[str, int] = {}
@@ -714,7 +722,7 @@ class SignalFlowPanel(QWidget):
         root.addWidget(self.balance_banner)
 
         self.stale_banner, self._stale_lbl, self._stale_btn = _make_banner(
-            _INFO_BG, COLORS["information"], COLORS["accent"], action_label="Refresh",
+            _ERR_BG, COLORS["problems"], _ERR_BORDER, action_label="Refresh",
         )
         assert self._stale_btn is not None
         self._stale_btn.clicked.connect(self.compute_requested.emit)
@@ -1140,7 +1148,12 @@ class SignalFlowPanel(QWidget):
     def _on_active_only_changed(self, checked: bool) -> None:
         self.active_only_toggled.emit(checked)
         if self._last_graph is not None:
+            was_stale = self._is_stale
+            stale_args = self._stale_args
             self.show_graph(self._last_graph, staging_enabled=self._staging_enabled)
+            if was_stale and stale_args is not None:
+                msg, reasons, has_ov = stale_args
+                self.set_stale(True, msg, reasons=reasons, has_overrides=has_ov)
 
     def focus_bus_editor(self, bus_name: str) -> None:
         if self.view_stack.currentIndex() == _VIEW_GRAPH:
@@ -1161,6 +1174,10 @@ class SignalFlowPanel(QWidget):
     def show_empty(self, *, assigned_count: int, folder_count: int, template_name: str = "") -> None:
         self._last_graph = None
         self._selected_node = None
+        self._is_stale = False
+        self._stale_args = None
+        self._fresh_pill_state = None
+        self._has_balance_banner = False
         self._spin_by_bus.clear()
         self._row_by_node.clear()
         self._esc_shortcut.setEnabled(False)
@@ -1197,6 +1214,10 @@ class SignalFlowPanel(QWidget):
             self.setFocus(Qt.FocusReason.OtherFocusReason)
         self._esc_shortcut.setEnabled(True)
         if entering:
+            self._is_stale = False
+            self._stale_args = None
+            self._fresh_pill_state = None
+            self._has_balance_banner = False
             self._hide_all_banners()
             self._status_popover.hide()
             self.path_bar.hide()
@@ -1220,6 +1241,10 @@ class SignalFlowPanel(QWidget):
     def show_error(self, title: str, detail: str) -> None:
         self._last_graph = None
         self._selected_node = None
+        self._is_stale = False
+        self._stale_args = None
+        self._fresh_pill_state = None
+        self._has_balance_banner = False
         self._spin_by_bus.clear()
         self._row_by_node.clear()
         self._esc_shortcut.setEnabled(False)
@@ -1233,15 +1258,97 @@ class SignalFlowPanel(QWidget):
         self.error_detail.setText(detail)
         self.stack.setCurrentIndex(_STACK_ERROR)
 
-    def set_stale(self, stale: bool, message: str = "") -> None:
+    def _apply_status_pill(
+        self,
+        pill_txt: str,
+        bg: str,
+        bdr: str,
+        fg: str,
+        plain: str,
+        rich: str,
+    ) -> None:
+        self._pill_html = rich
+        self.status_pill.setEnabled(True)
+        self.status_pill.setText(pill_txt)
+        self.status_pill.setToolTip(plain)
+        self.status_pill.setAccessibleName(pill_txt)
+        self.status_pill.setAccessibleDescription(plain)
+        self.status_pill.setStyleSheet(_pill_qss(bg, bdr, fg))
+        self.status_pill.show()
+        self._sync_pill_wrap(self.width())
+        if self._status_popover.isVisible():
+            self._status_popover.show_below(self.status_pill, rich, align_left=self._pill_wrapped)
+
+    @staticmethod
+    def _stale_pill_copy(reasons: Sequence[str], *, has_overrides: bool) -> tuple[str, str]:
+        headline = "Signal Flow preview is out of date"
+        bullets: list[str] = []
+        for key in reasons:
+            lbl = SIGNAL_FLOW_STALE_LABELS.get(key)
+            if lbl and lbl not in bullets:
+                bullets.append(lbl)
+        if not bullets:
+            bullets = [SIGNAL_FLOW_STALE_LABELS["external"]]
+        bullet_plain = "\n".join(f"\u2022 {b}" for b in bullets)
+        bullet_html = "<br/>".join(f"<span style='color:#dddddd;'>\u2022 {html.escape(b)}</span>" for b in bullets)
+        prev_line = "Shown bus trims and faders reflect the previous calculation."
+        create_line = "Create always recomputes fresh values."
+        ov_suffix = " (manual overrides preserved)" if has_overrides else ""
+        hint_line = f"Click Refresh to recalculate{ov_suffix}."
+        plain = "\n".join([headline, bullet_plain, prev_line, create_line, hint_line])
+        rich = (
+            f"<div style='margin:0;'>"
+            f"<b>{html.escape(headline)}</b><br/>"
+            f"{bullet_html}<br/>"
+            f"<span style='color:#cccccc;'>{html.escape(prev_line)}</span><br/>"
+            f"<span style='color:#aaaaaa;'>{html.escape(create_line)}</span><br/>"
+            f"<span style='color:#78b7ff;'>{html.escape(hint_line)}</span>"
+            f"</div>"
+        )
+        return plain, rich
+
+    def set_stale(
+        self,
+        stale: bool,
+        message: str = "",
+        *,
+        reasons: Sequence[str] = (),
+        has_overrides: bool = False,
+    ) -> None:
         if stale and self._last_graph is not None:
-            self._stale_lbl.setText(
-                message
-                or "\u21bb  Signal Flow preview is out of date \u2014 click Refresh Preview to recalculate (manual overrides preserved)."
-            )
+            reason_tuple = tuple(reasons)
+            self._is_stale = True
+            self._stale_args = (message, reason_tuple, bool(has_overrides))
+            self.balance_banner.hide()
+            if message:
+                banner_txt = message
+            else:
+                short = format_stale_reasons_short(reason_tuple)
+                ov_note = " (manual overrides preserved)" if has_overrides else ""
+                reason_part = f" ({short})" if short else ""
+                banner_txt = (
+                    f"\u2715  Signal Flow is out of date{reason_part} "
+                    f"\u2014 click Refresh to recalculate{ov_note}."
+                )
+            self._stale_lbl.setText(banner_txt)
             self.stale_banner.show()
-        else:
-            self.stale_banner.hide()
+            plain, rich = self._stale_pill_copy(reason_tuple, has_overrides=has_overrides)
+            self._apply_status_pill(
+                "\u2715 Out of date \u00b7 Refresh needed  \u24d8",
+                _ERR_BG,
+                _ERR_BORDER,
+                "#ff8888",
+                plain,
+                rich,
+            )
+            return
+        self._is_stale = False
+        self._stale_args = None
+        self.stale_banner.hide()
+        if self._last_graph is not None:
+            self.balance_banner.setVisible(self._has_balance_banner)
+            if self._fresh_pill_state is not None:
+                self._apply_status_pill(*self._fresh_pill_state)
 
     def _hide_all_banners(self) -> None:
         for b in (self.balance_banner, self.stale_banner, self.disabled_banner, self.cycle_banner, self.excluded_banner):
@@ -1418,27 +1525,20 @@ class SignalFlowPanel(QWidget):
         plain, rich = self._pill_detail_copy(
             graph_dict, headline, target_pk=target_pk, target_rms=target_rms, pan_law=pan_law, rms_off=rms_off, conv=conv,
         )
-        self._pill_html = rich
-        self.status_pill.setEnabled(True)
-        self.status_pill.setText(pill_txt)
-        self.status_pill.setToolTip(plain)
-        self.status_pill.setAccessibleName(pill_txt)
-        self.status_pill.setAccessibleDescription(plain)
-        self.status_pill.setStyleSheet(_pill_qss(bg, bdr, fg))
-        self.status_pill.show()
-        self._sync_pill_wrap(self.width())
-        if self._status_popover.isVisible():
-            self._status_popover.show_below(self.status_pill, rich, align_left=self._pill_wrapped)
+        self._fresh_pill_state = (pill_txt, bg, bdr, fg, plain, rich)
+        self._apply_status_pill(pill_txt, bg, bdr, fg, plain, rich)
 
     def _update_balance_strip(self, graph_dict: dict[str, Any], staging_enabled: bool) -> None:
         assert self._balance_btn is not None
         val = graph_dict.get("balance_validation") or {}
         status = str(val.get("status", "verified"))
         if status in ("verified", "converged_shifted") or (not staging_enabled and status not in ("blocked", "error")):
+            self._has_balance_banner = False
             self.balance_banner.hide()
             return
         summary = str(val.get("summary") or "")
         if not summary:
+            self._has_balance_banner = False
             self.balance_banner.hide()
             return
         palette_map = {
@@ -1473,6 +1573,7 @@ class SignalFlowPanel(QWidget):
             self._balance_btn.show()
         else:
             self._balance_btn.hide()
+        self._has_balance_banner = True
         self.balance_banner.show()
 
     def _update_graph_banners(self, graph_dict: dict[str, Any], staging_enabled: bool) -> None:

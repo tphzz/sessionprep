@@ -235,16 +235,28 @@ class SessionAssemblyPage(QWidget):
         lay.addWidget(self.setup_footer_label)
         return pane
 
-    def set_leaf_balance_summary(self, text: str, *, shifted: bool = False) -> None:
+    def set_leaf_balance_summary(
+        self,
+        text: str,
+        *,
+        shifted: bool = False,
+        stale: bool = False,
+    ) -> None:
         if not text:
             self.setup_footer_label.hide()
             self.setup_footer_label.setText("")
             return
-        col = COLORS["information"] if shifted else COLORS["metadata"]
-        self.setup_footer_label.setStyleSheet(
-            f"QLabel#setupLeafBalanceFooter {{ background-color: {COLORS['surface']}; "
-            f"border-top: 1px solid {COLORS['accent']}; color: {col}; padding: 4px 8px; }}"
-        )
+        if stale:
+            self.setup_footer_label.setStyleSheet(
+                "QLabel#setupLeafBalanceFooter { background-color: #2e1a1a; "
+                "border-top: 1px solid #6e3030; color: #ff8888; padding: 4px 8px; }"
+            )
+        else:
+            col = COLORS["information"] if shifted else COLORS["metadata"]
+            self.setup_footer_label.setStyleSheet(
+                f"QLabel#setupLeafBalanceFooter {{ background-color: {COLORS['surface']}; "
+                f"border-top: 1px solid {COLORS['accent']}; color: {col}; padding: 4px 8px; }}"
+            )
         self.setup_footer_label.setText(text)
         self.setup_footer_label.show()
 

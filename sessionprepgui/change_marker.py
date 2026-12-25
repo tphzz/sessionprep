@@ -111,7 +111,7 @@ class ChangeMarkerSlot(QWidget):
         super().__init__(parent)
         self._marked = False
         self._on_selection = on_selection
-        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.setFixedSize(MARKER_GAP + MARKER_DOT, MARKER_SLOT)
 
     def is_marked(self) -> bool:
@@ -145,9 +145,10 @@ _MARKABLE = "sessionprep-change-marker"
 class _TabSpacer(QWidget):
     """Invisible right-side tab button that widens a marked tab."""
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, color: str | None = None):
         super().__init__(parent)
-        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.marker_color: str = color or COLORS["information"]
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.setFixedSize(MARKER_GAP + MARKER_DOT, MARKER_SLOT)
 
 
@@ -167,10 +168,13 @@ class MarkerTabBar(QTabBar):
     def is_markable(self, index: int) -> bool:
         return self.tabData(index) == _MARKABLE
 
-    def set_marked(self, index: int, marked: bool) -> None:
+    def set_marked(self, index: int, marked: bool, *, color: str | None = None) -> None:
+        resolved = color or COLORS["information"]
         current = self.tabButton(index, QTabBar.ButtonPosition.RightSide)
-        if marked and not isinstance(current, _TabSpacer):
-            self.setTabButton(index, QTabBar.ButtonPosition.RightSide, _TabSpacer(self))
+        if marked and isinstance(current, _TabSpacer):
+            current.marker_color = resolved
+        elif marked and not isinstance(current, _TabSpacer):
+            self.setTabButton(index, QTabBar.ButtonPosition.RightSide, _TabSpacer(self, color=resolved))
             self._sync_spacers()
         elif not marked and isinstance(current, _TabSpacer):
             self.setTabButton(index, QTabBar.ButtonPosition.RightSide, None)
@@ -180,6 +184,10 @@ class MarkerTabBar(QTabBar):
 
     def is_marked(self, index: int) -> bool:
         return isinstance(self.tabButton(index, QTabBar.ButtonPosition.RightSide), _TabSpacer)
+
+    def marker_color(self, index: int) -> str | None:
+        current = self.tabButton(index, QTabBar.ButtonPosition.RightSide)
+        return current.marker_color if isinstance(current, _TabSpacer) else None
 
     def _label_width(self, index: int) -> int:
         return self.fontMetrics().size(Qt.TextFlag.TextShowMnemonic, self.tabText(index)).width()
@@ -222,14 +230,15 @@ class MarkerTabBar(QTabBar):
         super().paintEvent(event)
         painter = QPainter(self)
         for index in range(self.count()):
-            if not self.is_marked(index) or not self.isTabEnabled(index):
+            spacer = self.tabButton(index, QTabBar.ButtonPosition.RightSide)
+            if not isinstance(spacer, _TabSpacer) or not self.isTabEnabled(index):
                 continue
             rect = self.tabRect(index)
             text = self.style().subElementRect(QStyle.SE_TabBarTabText, self._option(index), self)
             left = min(text.left() + min(self._label_width(index), text.width()) + MARKER_GAP,
                        rect.right() + 1 - MARKER_DOT)
             _paint_dot(painter, _dot_slot(left + MARKER_DOT / 2, rect.center().y() + 0.5),
-                       COLORS["information"])
+                       spacer.marker_color)
         painter.end()
 
 
@@ -253,7 +262,14 @@ def install_tab_marker(tabs: QTabWidget, index: int) -> None:
     bar.make_markable(index)
 
 
-def set_tab_marker(tabs: QTabWidget, index: int, marked: bool, tooltip: str) -> None:
+def set_tab_marker(
+    tabs: QTabWidget,
+    index: int,
+    marked: bool,
+    tooltip: str,
+    *,
+    color: str | None = None,
+) -> None:
     """Show or clear a tab's marker; disabled tabs never show it.
 
     Call it again after enabling or disabling the tab: a marked tab that is
@@ -263,7 +279,7 @@ def set_tab_marker(tabs: QTabWidget, index: int, marked: bool, tooltip: str) -> 
     if bar is None or not bar.is_markable(index):
         return
     marked = bool(marked) and tabs.isTabEnabled(index)
-    bar.set_marked(index, marked)
+    bar.set_marked(index, marked, color=color)
     tabs.setTabToolTip(index, tooltip if marked else "")
     if hasattr(bar, "setAccessibleTabName"):
         label = tabs.tabText(index)
@@ -273,6 +289,14 @@ def set_tab_marker(tabs: QTabWidget, index: int, marked: bool, tooltip: str) -> 
 def is_tab_marked(tabs: QTabWidget, index: int) -> bool:
     bar = _marker_bar(tabs)
     return bool(bar and bar.is_marked(index) and tabs.isTabEnabled(index))
+
+
+def tab_marker_color(tabs: QTabWidget, index: int) -> str | None:
+    """Return the active dot color hex for a marked enabled tab, or ``None``."""
+    bar = _marker_bar(tabs)
+    if bar is None or not tabs.isTabEnabled(index):
+        return None
+    return bar.marker_color(index)
 
 
 class _ButtonMarkerFilter(QObject):

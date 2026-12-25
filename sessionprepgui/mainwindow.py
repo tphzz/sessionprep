@@ -1035,7 +1035,10 @@ class SessionPrepWindow(QMainWindow):
         )
         self._daw_ctrl = daw_ctrl
         self._swap_phase_tab(_PHASE_SETUP, daw_ctrl.page)
-        self._table_ctrl.bind_setup_table(daw_ctrl.page.setup_table)
+        self._table_ctrl.bind_setup_table(
+            daw_ctrl.page.setup_table,
+            on_is_signal_flow_stale=daw_ctrl.signal_flow_ctrl.is_active_graph_stale,
+        )
         self._persistence_ctrl.bind_daw_ctrl(daw_ctrl)
 
         app_cfg = self._state.config.get("app", {})
@@ -1092,10 +1095,18 @@ class SessionPrepWindow(QMainWindow):
         self._table_ctrl.setup_splitter_fit_requested.connect(daw.page.schedule_splitter_fit)
         self._table_ctrl.setup_table_populating_changed.connect(daw.set_setup_table_populating)
         self._table_ctrl.setup_table_populated.connect(daw.strip_ctrl.refresh_setup_table_cells)
-        self._table_ctrl.prepare_stale_requested.connect(daw.mark_signal_flow_stale)
-        self._groups_ctrl.prepare_stale_requested.connect(daw.mark_signal_flow_stale)
-        self._config_ctrl.prepare_stale_requested.connect(daw.mark_signal_flow_stale)
-        self._config_ctrl.config_impact_applied.connect(lambda _imp: daw.mark_signal_flow_stale())
+        self._table_ctrl.prepare_stale_requested.connect(
+            lambda: daw.mark_signal_flow_stale(reason="track_gains")
+        )
+        self._groups_ctrl.prepare_stale_requested.connect(
+            lambda: daw.mark_signal_flow_stale(reason="track_gains")
+        )
+        self._config_ctrl.prepare_stale_requested.connect(
+            lambda: daw.mark_signal_flow_stale(reason="daw_config")
+        )
+        self._config_ctrl.config_impact_applied.connect(
+            lambda _imp: daw.mark_signal_flow_stale(reason="daw_config")
+        )
 
         daw.setup_table_refresh_requested.connect(self._table_ctrl.populate_setup_table)
         daw.clear_workspace_requested.connect(self._persistence_ctrl.clear_workspace)
@@ -1129,7 +1140,7 @@ class SessionPrepWindow(QMainWindow):
     def _on_analysis_completed_for_daw(self, _session: Any, _summary: Any) -> None:
         if self._daw_ctrl is not None:
             self._daw_ctrl.sync_protools_ui_mode()
-            self._daw_ctrl.mark_signal_flow_stale()
+            self._daw_ctrl.mark_signal_flow_stale(reason="track_gains")
 
     def _is_track_repair_pending(self, filename: str) -> bool:
         if self._analysis_ctrl is None:

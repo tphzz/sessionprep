@@ -177,12 +177,22 @@ class TrackTableController(QObject):
         self._on_is_analysis_running = on_is_analysis_running
         self._on_is_repair_running = on_is_repair_running
         self._on_get_dawproject_topology = on_get_dawproject_topology
+        self._on_is_signal_flow_stale: Callable[[], bool] | None = None
 
         self.batch_filenames: set[str] = set()
 
-    def bind_setup_table(self, table: _SetupDragTable) -> None:
+    def bind_setup_table(
+        self,
+        table: _SetupDragTable,
+        *,
+        on_is_signal_flow_stale: Callable[[], bool] | None = None,
+    ) -> None:
         """Attach Phase 3's setup table after lazy Phase 3 materialization."""
         self._setup_table = table
+        self._on_is_signal_flow_stale = on_is_signal_flow_stale
+
+    def _is_signal_flow_stale(self) -> bool:
+        return bool(self._on_is_signal_flow_stale()) if self._on_is_signal_flow_stale is not None else False
 
     # ── Track selection & row lookup ─────────────────────────────────────
 
@@ -402,7 +412,45 @@ class TrackTableController(QObject):
         )
         shift = (
             self._read_leaf_shift_db(
-                dp_state, gain_staging_mode=gs_mode, gain_mode=mode, stage_bus_faders=stage_buses,
+                dp_state,
+                gain_staging_mode=gs_mode,
+                gain_mode=mode,
+                stage_bus_faders=stage_buses,
+                is_stale=self._is_signal_flow_stale(),
+            )
+            if can_shift else 0.0
+        )
+        return mode, shift, ceiling
+
+    def _resolve_dawproject_staging_context(
+        self,
+        dp_state: dict[str, Any],
+        flat: dict[str, Any],
+        ceiling: float,
+    ) -> tuple[str, float, float]:
+        from sessionpreplib.signal_flow import TRACK_GAIN_METHOD_TRIM, resolve_effective_gain_mode
+
+        gs_mode = self._state.gain_staging_mode
+        raw_method = flat.get("dawproject_track_gain_method")
+        if raw_method is None:
+            raw_method = flat.get("dawproject_gain_mode")
+        mode = resolve_effective_gain_mode(
+            raw_method, gain_staging_mode=gs_mode, default_method=TRACK_GAIN_METHOD_TRIM,
+        )
+        topo = self._on_get_dawproject_topology() if self._on_get_dawproject_topology is not None else None
+        has_cal = bool(getattr(topo, "has_calibrated_donor", False))
+        stage_buses = gs_mode != GAIN_STAGING_OFF and bool(flat.get("dawproject_stage_bus_faders", True))
+        can_shift = stage_buses and (
+            mode == "clip_gain_and_fader"
+            or (bool(flat.get("dawproject_apply_trim_gain", True)) and has_cal and mode == "trim_and_fader")
+        )
+        shift = (
+            self._read_leaf_shift_db(
+                dp_state,
+                gain_staging_mode=gs_mode,
+                gain_mode=mode,
+                stage_bus_faders=stage_buses,
+                is_stale=self._is_signal_flow_stale(),
             )
             if can_shift else 0.0
         )
@@ -417,11 +465,7 @@ class TrackTableController(QObject):
         from sessionpreplib.daw_processors.protools import ProToolsDawProcessor
         from sessionpreplib.daw_processors.reaper import ReaperDawProcessor
         from sessionpreplib.daw_processors.studiopro import StudioProDawProcessor
-        from sessionpreplib.signal_flow import (
-            TRACK_GAIN_METHOD_CLIP,
-            TRACK_GAIN_METHOD_TRIM,
-            resolve_effective_gain_mode,
-        )
+        from sessionpreplib.signal_flow import TRACK_GAIN_METHOD_CLIP, resolve_effective_gain_mode
 
         active_dp = self._state.active_daw_processor
         gs_mode = self._state.gain_staging_mode
@@ -444,7 +488,11 @@ class TrackTableController(QObject):
             can_shift = stage_buses and mode == "clip_gain_and_fader"
             shift = (
                 self._read_leaf_shift_db(
-                    dp_state, gain_staging_mode=gs_mode, gain_mode=mode, stage_bus_faders=stage_buses,
+                    dp_state,
+                    gain_staging_mode=gs_mode,
+                    gain_mode=mode,
+                    stage_bus_faders=stage_buses,
+                    is_stale=self._is_signal_flow_stale(),
                 )
                 if can_shift else 0.0
             )
@@ -462,27 +510,7 @@ class TrackTableController(QObject):
                 return self._resolve_clip_trim_daw_context(
                     dp_state, prefix, raw_method, float(active_dp.fader_ceiling_db)
                 )
-        raw_method = flat.get("dawproject_track_gain_method")
-        if raw_method is None:
-            raw_method = flat.get("dawproject_gain_mode")
-        mode = resolve_effective_gain_mode(
-            raw_method, gain_staging_mode=gs_mode, default_method=TRACK_GAIN_METHOD_TRIM,
-        )
-        ceiling = float(active_dp.fader_ceiling_db)
-        topo = self._on_get_dawproject_topology() if self._on_get_dawproject_topology is not None else None
-        has_cal = bool(getattr(topo, "has_calibrated_donor", False))
-        stage_buses = gs_mode != GAIN_STAGING_OFF and bool(flat.get("dawproject_stage_bus_faders", True))
-        can_shift = stage_buses and (
-            mode == "clip_gain_and_fader"
-            or (bool(flat.get("dawproject_apply_trim_gain", True)) and has_cal and mode == "trim_and_fader")
-        )
-        shift = (
-            self._read_leaf_shift_db(
-                dp_state, gain_staging_mode=gs_mode, gain_mode=mode, stage_bus_faders=stage_buses,
-            )
-            if can_shift else 0.0
-        )
-        return mode, shift, ceiling
+        return self._resolve_dawproject_staging_context(dp_state, flat, float(active_dp.fader_ceiling_db))
 
     @Slot()
     def populate_setup_table(self) -> None:
@@ -548,7 +576,10 @@ class TrackTableController(QObject):
         gain_staging_mode: str = "",
         gain_mode: str = "",
         stage_bus_faders: bool = True,
+        is_stale: bool = False,
     ) -> float:
+        if is_stale:
+            return 0.0
         sf = dp_state.get("signal_flow")
         if not isinstance(sf, dict):
             return 0.0

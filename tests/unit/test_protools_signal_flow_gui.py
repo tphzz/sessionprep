@@ -718,9 +718,13 @@ def test_signal_flow_controller_async_compute_cancel_overrides_and_stale(qapp, t
     assert snap.tracks[0] is not state.session.tracks[0]
     assert snap.tracks[0].processor_results.keys() == state.session.tracks[0].processor_results.keys()
 
+    # Resetting overrides while already stale clears overrides without silently auto-recomputing; Refresh clears stale
     ctrl.signal_flow_ctrl.reset_all_overrides()
-    _pump_until_idle(qapp, ctrl)
     assert not dp_state.get("bus_fader_overrides")
+    assert ctrl.signal_flow_ctrl.is_running() is False
+    assert bar.is_marked(1) is True
+    ctrl.signal_flow_ctrl.compute_preview()
+    _pump_until_idle(qapp, ctrl)
     assert bar.is_marked(1) is False
 
     # Switching to second template cancels any running preview & isolates daw_state

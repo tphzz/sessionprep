@@ -79,7 +79,11 @@ from .banners import (
     format_compact_gain_mode,
     format_full_gain_mode_label,
 )
-from .capabilities import coerce_gui_daw_config
+from .capabilities import (
+    coerce_gui_daw_config,
+    format_stale_reasons_short,
+    graph_has_full_fingerprints,
+)
 from .folder_tree_presenter import (
     FolderTreeRenderContext,
     fit_routing_status_column,
@@ -270,9 +274,9 @@ class SessionAssemblyController(QObject):
             self._state.active_daw_processor.configure(flat)
         self.session_config_overrides_changed.emit()
 
-    def mark_signal_flow_stale(self) -> None:
+    def mark_signal_flow_stale(self, *, reason: str = "daw_config") -> None:
         """Invalidate all cached Signal Flow previews after Phase 2 or config edits."""
-        self.signal_flow_ctrl.mark_stale(all_daws=True)
+        self.signal_flow_ctrl.mark_stale(all_daws=True, reason=reason)
 
     @Slot()
     def on_prepare_state_changed(self) -> None:
@@ -281,7 +285,7 @@ class SessionAssemblyController(QObject):
         if self._state.session is not None and self._state.session.transfer_manifest:
             self.populate_folder_tree()
             self._refresh_active_daw_summary_text()
-        self.signal_flow_ctrl.mark_stale(all_daws=True)
+        self.signal_flow_ctrl.mark_stale(all_daws=True, reason="track_gains")
         self.strip_ctrl.invalidate_audio_cache()
 
     @Slot()
@@ -293,13 +297,13 @@ class SessionAssemblyController(QObject):
         self.populate_folder_tree()
         self._refresh_active_daw_summary_text()
         self.update_lifecycle_buttons()
-        self.signal_flow_ctrl.mark_stale(all_daws=True)
+        self.signal_flow_ctrl.mark_stale(all_daws=True, reason="track_gains")
         self.strip_ctrl.invalidate_audio_cache()
 
     @Slot()
     def on_balance_mode_changed(self) -> None:
         """Refresh Phase 3 summaries, warnings, and Signal Flow staleness on Gain Staging switch."""
-        self.signal_flow_ctrl.mark_stale(all_daws=True)
+        self.signal_flow_ctrl.mark_stale(all_daws=True, reason="gain_staging_mode")
         self._refresh_active_daw_summary_text()
         dp_state = (
             self._state.session.daw_state.get(self._state.active_daw_processor.id, {})
@@ -556,9 +560,9 @@ class SessionAssemblyController(QObject):
     @Slot(object)
     def _on_signal_flow_updated(self, graph_dict: dict[str, Any] | None) -> None:
         mode = self.signal_flow_ctrl.active_daw_mode()
-        mode_mismatched = self.signal_flow_ctrl.is_active_graph_mode_mismatched()
+        is_stale = bool(self.signal_flow_ctrl.active_graph_stale_reasons(graph_dict))
         can_shift = (
-            not mode_mismatched
+            not is_stale
             and self._mode_can_shift(mode, self._active_mode_options(mode))
             if mode in ("protools", "dawproject", "reaper", "logic", "studiopro", "cubase")
             else False
@@ -575,14 +579,12 @@ class SessionAssemblyController(QObject):
         if mode not in ("protools", "dawproject", "reaper", "logic", "studiopro", "cubase") or not isinstance(graph_dict, dict):
             self.page.set_leaf_balance_summary("")
             return
-        mismatch = self.signal_flow_ctrl.active_graph_mode_mismatch_reason()
-        if mismatch is not None:
-            reason_label = (
-                "Track Gain Method changed" if mismatch == "gain_mode" else "Gain Staging mode changed"
-            )
+        reasons = self.signal_flow_ctrl.active_graph_stale_reasons(graph_dict)
+        if reasons:
+            reason_label = format_stale_reasons_short(reasons) or "Preview out of date"
             self.page.set_leaf_balance_summary(
-                f"Signal Flow out of date ({reason_label} \u2014 click Refresh in Signal Flow)",
-                shifted=False,
+                f"\u2715  Signal Flow out of date ({reason_label} \u2014 Refresh in Signal Flow)",
+                stale=True,
             )
             return
         opts = self._active_mode_options(mode)
@@ -926,8 +928,11 @@ class SessionAssemblyController(QObject):
         prev_folders = prev_state.get("folders") if isinstance(prev_state, dict) else None
         prev_sf = prev_state.get("signal_flow") if isinstance(prev_state, dict) else None
         proc.fetch(session)
-        if prev_sf is not None and (session.daw_state.get(proc.id) or {}).get("folders") == prev_folders:
-            session.daw_state.setdefault(proc.id, {})["signal_flow"] = prev_sf
+        new_state = session.daw_state.get(proc.id)
+        if prev_sf is not None and isinstance(new_state, dict) and new_state.get("assignments"):
+            new_state["signal_flow"] = prev_sf
+            if new_state.get("folders") != prev_folders and not graph_has_full_fingerprints(prev_sf):
+                self.signal_flow_ctrl.mark_legacy_stale(proc.id, "routing")
 
     def on_phase_entered(self) -> None:
         """Evaluate Phase 3 default UI state (such as Strip Silence waveform auto-expand)."""
@@ -943,6 +948,8 @@ class SessionAssemblyController(QObject):
             elif self._state.session.transfer_manifest:
                 if getattr(self._state.active_daw_processor, "is_blank_project", False):
                     self.signal_flow_ctrl.sync_from_session()
+                else:
+                    self.signal_flow_ctrl.recheck_staleness()
                 if self.audit_ctrl.is_prewarming or self.audit_ctrl.ready is None:
                     mode = self.signal_flow_ctrl.active_daw_mode()
                     if mode in ("dawproject", "reaper", "logic", "studiopro", "cubase"):
@@ -1200,7 +1207,7 @@ class SessionAssemblyController(QObject):
         previous = self._state.daw_template_bindings
         self.configure_daw_processors()
         self.populate_daw_combo(self.matching_daw_id(active_id, previous))
-        self.signal_flow_ctrl.mark_stale(all_daws=True)
+        self.signal_flow_ctrl.mark_stale(all_daws=True, reason="daw_config")
         self.strip_ctrl.refresh_setup_table_cells()
         self.update_lifecycle_buttons()
 
@@ -2149,8 +2156,8 @@ class SessionAssemblyController(QObject):
         if refresh:
             self.populate_folder_tree()
             self._refresh_dawproject_readiness()
+            self.signal_flow_ctrl.mark_stale(reason="routing")
             self.setup_table_refresh_requested.emit()
-            self.signal_flow_ctrl.mark_stale()
             self.update_lifecycle_buttons()
 
     @Slot(list, str, int)
@@ -2178,8 +2185,8 @@ class SessionAssemblyController(QObject):
                     pass
         self.populate_folder_tree()
         self._refresh_dawproject_readiness()
+        self.signal_flow_ctrl.mark_stale(reason="routing")
         self.setup_table_refresh_requested.emit()
-        self.signal_flow_ctrl.mark_stale()
         self.update_lifecycle_buttons()
 
     @Slot()
@@ -2211,8 +2218,8 @@ class SessionAssemblyController(QObject):
         track_order.clear()
         self.populate_folder_tree()
         self._refresh_dawproject_readiness()
+        self.signal_flow_ctrl.mark_stale(reason="routing")
         self.setup_table_refresh_requested.emit()
-        self.signal_flow_ctrl.mark_stale()
         self.update_lifecycle_buttons()
         self._shell.show_status("All DAW folder assignments cleared.")
 
@@ -2257,8 +2264,8 @@ class SessionAssemblyController(QObject):
             total += len(fnames)
         self.populate_folder_tree()
         self._refresh_dawproject_readiness()
+        self.signal_flow_ctrl.mark_stale(reason="routing")
         self.setup_table_refresh_requested.emit()
-        self.signal_flow_ctrl.mark_stale()
         self.update_lifecycle_buttons()
         self._shell.show_status(
             f"Auto-Assign: assigned {total} track(s) to {len(batch)} folder(s)."
@@ -2330,8 +2337,10 @@ class SessionAssemblyController(QObject):
             group=source.group,
         )
         manifest.insert(source_idx + 1, new_entry)
-        self.setup_table_refresh_requested.emit()
         self.populate_folder_tree()
+        if max_n == 0:
+            self.signal_flow_ctrl.mark_stale(all_daws=True, reason="track_gains")
+        self.setup_table_refresh_requested.emit()
         self._shell.show_status(f"Duplicated → '{new_entry.daw_track_name}'")
 
     def _on_setup_table_item_changed(self, item: Any) -> None:
@@ -2354,7 +2363,7 @@ class SessionAssemblyController(QObject):
         if entry.daw_track_name != new_name:
             entry.daw_track_name = new_name
             self.populate_folder_tree()
-            self.signal_flow_ctrl.mark_stale()
+            self.signal_flow_ctrl.mark_stale(all_daws=True, reason="track_gains")
 
     def reset_manifest(self) -> None:
         session = self._state.session
@@ -2372,9 +2381,9 @@ class SessionAssemblyController(QObject):
             return
         self.prune_assignments_to_manifest()
         self._refresh_dawproject_readiness()
-        self.setup_table_refresh_requested.emit()
         self.populate_folder_tree()
-        self.signal_flow_ctrl.mark_stale()
+        self.signal_flow_ctrl.mark_stale(all_daws=True, reason="routing")
+        self.setup_table_refresh_requested.emit()
         self.update_lifecycle_buttons()
         self._shell.show_status("DAW track list reset.")
 
@@ -2413,9 +2422,9 @@ class SessionAssemblyController(QObject):
                     del manifest[i]
                     self.prune_assignments_to_manifest()
                     self._refresh_dawproject_readiness()
-                    self.setup_table_refresh_requested.emit()
                     self.populate_folder_tree()
-                    self.signal_flow_ctrl.mark_stale()
+                    self.signal_flow_ctrl.mark_stale(all_daws=True, reason="routing")
+                    self.setup_table_refresh_requested.emit()
                     self.update_lifecycle_buttons()
                     self._shell.show_status(f"Removed duplicate '{entry.daw_track_name}'")
                 break
