@@ -441,19 +441,22 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         summary="Reserves fader travel below your DAW's fader ceiling by shifting all inverse faders together.",
         what_it_controls=(
             "Inverse fader offsets preserve the original mix balance after clip/trim gain is applied. "
-            "If any track's inverse fader would land too close to the DAW's fader ceiling (+12 dB in Pro Tools, "
-            "template ceiling in DAWproject), SessionPrep shifts ALL track faders down uniformly so the highest "
-            "fader leaves at least this much mixing room. Set to 0 to disable shifting."
+            "If any track's inverse fader would exceed max(0.0 dB, ceiling \u2212 headroom) for the active DAW "
+            "(+12 dB in Pro Tools, +10 dB in Studio Pro, +6 dB in Cubase/Logic/DAWproject), SessionPrep shifts "
+            "ALL track faders down uniformly to that target ceiling. The target is floored at 0.0 dB unity so "
+            "lower-ceiling DAWs (+6 dB with 8 dB headroom) cap the hottest fader at 0.0 dB instead of pulling "
+            "it negative. Set to 0 to disable shifting."
         ),
         effect_low="Less uniform fader shift; loud boosts can leave faders high near the top of the throw.",
-        effect_high="Pulls the whole mix bank further down for generous upward fader throw during mixing.",
+        effect_high="Pulls the whole mix bank further down (down to a 0.0 dB unity cap) for upward fader throw.",
         when_to_adjust=(
-            "Keep at 8.0 dB so the highest fader sits around +4 dB on a +12 dB fader throw.",
+            "Keep at 8.0 dB so the highest fader sits around +4 dB on +12 dB faders, +2 dB on +10 dB faders, and 0.0 dB unity on +6 dB faders.",
             "Set to 0.0 dB if you want exact 1:1 inverse fader offsets with no global bank shift.",
         ),
         interactions=(
             "Applies to inverse fader offsets whenever Session Gain Staging is set to Preserve Mix.",
             "Relative balance between tracks is always preserved because every track receives the same shift.",
+            "Automatically rebalances when switching DAW targets in Phase 3.",
         ),
         impact_scope="phase2",
     ),

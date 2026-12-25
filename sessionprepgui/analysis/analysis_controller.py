@@ -364,6 +364,52 @@ class AnalysisPrepareController(QObject):
         else:
             self._on_analyze_error(message)
 
+    def _sync_gain_staging_config(self, session: SessionContext) -> dict[str, Any]:
+        """Sync active DAW ceiling, fader headroom, and anchor onto *session.config*."""
+        flat = self._state.flat_config()
+        session.config["_fader_ceiling_db"] = float(flat.get("_fader_ceiling_db", 12.0))
+        session.config["fader_headroom_db"] = flat.get("fader_headroom_db", 8.0)
+        session.config["anchor"] = flat.get("anchor")
+        return flat
+
+    def rebalance_for_active_daw(self) -> bool:
+        """Re-run DAW-ceiling fader rebalance on the active session without marking Prepare stale."""
+        session = self._state.session
+        if session is None or not session.processors:
+            return False
+        before = [
+            (pr.gain_db, pr.data.get("fader_offset", 0.0), pr.data.get("fader_rebalance_shift"))
+            for t in session.tracks
+            for pr in t.processor_results.values()
+        ]
+        had_summary = bool(session.gain_staging)
+        self._sync_gain_staging_config(session)
+        linked = {
+            name for name, is_linked in self._groups_ctrl.gain_linked_map().items() if is_linked
+        }
+        apply_group_gains(
+            session,
+            linked_groups=linked,
+            headroom_db=session.config.get("fader_headroom_db", 8.0),
+            anchor=session.config.get("anchor"),
+            allow_disk_reload=False,
+        )
+        multi_source_conflict = sync_output_track_gain_state(session)
+        if multi_source_conflict and session.prepare_state == "ready":
+            session.prepare_state = "stale"
+            self.update_prepare_button()
+            self.prepare_state_changed.emit()
+        after = [
+            (pr.gain_db, pr.data.get("fader_offset", 0.0), pr.data.get("fader_rebalance_shift"))
+            for t in session.tracks
+            for pr in t.processor_results.values()
+        ]
+        if after != before or not had_summary:
+            self._detail_ctrl.render_summary()
+            if self._state.current_track and self._state.current_track.status == "OK":
+                self._detail_ctrl.refresh_file_report(self._state.current_track)
+        return multi_source_conflict
+
     @Slot(str)
     def set_gain_staging_mode(self, mode: str) -> None:
         """Switch session gain staging mode (Preserve Mix | Unity | Off) instantaneously."""
@@ -377,6 +423,7 @@ class AnalysisPrepareController(QObject):
         if session is not None:
             session.set_gain_staging_mode(mode)
             if session.processors:
+                self._sync_gain_staging_config(session)
                 linked = {
                     name for name, is_linked in self._groups_ctrl.gain_linked_map().items() if is_linked
                 }

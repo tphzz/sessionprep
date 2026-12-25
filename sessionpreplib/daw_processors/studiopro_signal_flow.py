@@ -36,6 +36,7 @@ from ..signal_flow import (
     TrimPluginInfo,
     TrimPolicyConfig,
     build_signal_flow,
+    leaf_file_signatures_from_entries,
     normalize_track_gain_method,
     resolve_effective_gain_mode,
     resolve_track_staging,
@@ -850,6 +851,7 @@ def run_studiopro_signal_flow(
             load_studiopro_leaf_audio(*leaf_entries[nm.lower()]) if nm.lower() in leaf_entries else None
         ),
         leaf_gains=dict(leaf_gains),
+        leaf_file_signatures=leaf_file_signatures_from_entries(leaf_entries),
         bus_fader_overrides=opts.bus_fader_overrides,
         progress_cb=progress_cb,
         cancel_cb=cancel_cb,

@@ -45,6 +45,7 @@ from ..signal_flow import (
     TrackStagingPlan,
     TrimPolicyConfig,
     build_signal_flow,
+    leaf_file_signatures_from_entries,
     normalize_track_gain_method,
     resolve_effective_gain_mode,
     resolve_track_staging,
@@ -353,6 +354,7 @@ class DawProjectMixerMap:
     master_channel_id: str | None
     donors: tuple[Vst3TrimDonor, ...]
     sample_rate: int
+    has_explicit_sample_rate: bool = True
 
 
 def dawproject_host_limits(
@@ -788,7 +790,8 @@ def _build_mixer_track_from_xml(
     if ttype is None:
         return None
     raw_name = (trk_el.get("name") if trk_el is not None else None) or ch_el.get("name") or cid
-    node_name = _unique_node_name(str(raw_name), used_names, "Bus" if trk_el is None else cid)
+    suffix = "Bus" if trk_el is None else ("Track" if ttype == "Audio" else cid)
+    node_name = _unique_node_name(str(raw_name), used_names, suffix)
     ch_count_s = ch_el.get("audioChannels")
     try:
         ch_count = int(ch_count_s) if ch_count_s is not None else 2
@@ -840,7 +843,8 @@ def dawproject_xml_to_mixer_session(
     reader = read_member or (lambda _p: None)
     raw_entries = _collect_raw_channels(root)
     master_cid = _identify_master_channel_id(raw_entries)
-    sample_rate = _detect_template_sample_rate(root)
+    explicit_sr = _detect_optional_template_sample_rate(root)
+    sample_rate = explicit_sr or 48000
 
     tracks: list[MixerTrack] = []
     donors: list[Vst3TrimDonor] = []
@@ -898,6 +902,7 @@ def dawproject_xml_to_mixer_session(
         master_channel_id=master_cid,
         donors=tuple(donors),
         sample_rate=sample_rate,
+        has_explicit_sample_rate=explicit_sr is not None,
     )
 
 
@@ -1810,8 +1815,16 @@ def _inject_virtual_preview_leaves(
         leaf_entries[vname.lower()] = (track, plan)
         leaf_gains[vname] = (plan.clip_gain_db, plan.fader_db, plan.baked_gain_db, plan.trim_gain_db)
 
+    eff_sr = mmap.mixer.sample_rate
+    if not mmap.has_explicit_sample_rate:
+        first_sr = next(
+            (int(tc.samplerate) for tc, _pl in leaf_entries.values() if tc.samplerate and tc.samplerate > 0),
+            0,
+        )
+        if first_sr > 0:
+            eff_sr = first_sr
     combined = MixerSession(
-        sample_rate=mmap.mixer.sample_rate,
+        sample_rate=eff_sr,
         tracks=mmap.mixer.tracks + tuple(extra_tracks),
         donor_trim_by_format=mmap.mixer.donor_trim_by_format,
         trim_policy=mmap.mixer.trim_policy,
@@ -1876,6 +1889,10 @@ def _load_preview_dawproject(
         raw = build_blank_dawproject_bytes(session, folders)
         with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
             root = ET.fromstring(read_dawproject_project_xml(zf))
+            if remove_unused_buses and populated_folder_ids:
+                prune_dawproject_orphans_xml(
+                    root, remove_unused_buses=True, populated_folder_ids=populated_folder_ids,
+                )
             mmap = dawproject_xml_to_mixer_session(
                 root, lambda _rel: None, apply_trim_gain=apply_trim_gain, preferred_trim_plugin=preferred_trim_plugin,
             )
@@ -1967,7 +1984,9 @@ def preview_dawproject_signal_flow(
         stage_bus_faders=eff_stage_buses, attenuate_only=attenuate_only,
         strict_slot_a=False, allow_leaf_convergence=allow_convergence,
         leaf_loader=lambda name: _load_preview_leaf(name, leaf_entries, excluded),
-        leaf_gains=leaf_gains, bus_fader_overrides=bus_fader_overrides,
+        leaf_gains=leaf_gains,
+        leaf_file_signatures=leaf_file_signatures_from_entries(leaf_entries),
+        bus_fader_overrides=bus_fader_overrides,
         progress_cb=progress_cb, cancel_cb=cancel_cb,
     )
     graph.excluded_tracks = excluded

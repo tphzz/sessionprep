@@ -217,7 +217,7 @@ def block_window_sums(power: np.ndarray, window_samples: int) -> np.ndarray:
         return np.array([float(np.sum(power, dtype=np.float64))], dtype=np.float64)
     count = len(power) - window_samples + 1
     out = np.empty(count, dtype=np.float64)
-    batch = window_samples * max(1, 65536 // window_samples)
+    batch = window_samples * max(1, 262144 // window_samples)
     for start in range(0, count, batch):
         chunk = power[start:start + batch + window_samples]
         padding = -len(chunk) % window_samples
@@ -281,9 +281,13 @@ def get_gated_rms_data(
     key = f"gated_rms_{window_ms}_{stereo_mode}_{gate_relative_db}"
     if key not in track._cache:
         window_means = get_rms_window_means(track, window_ms, stereo_mode)
-        if window_means.size and not np.all(np.isfinite(window_means)):
-            raise ValueError("Source contains non-finite samples")
-        max_mean = float(np.max(window_means)) if window_means.size else 0.0
+        if window_means.size:
+            min_mean = float(np.min(window_means))
+            max_mean = float(np.max(window_means))
+            if not (math.isfinite(min_mean) and math.isfinite(max_mean)):
+                raise ValueError("Source contains non-finite samples")
+        else:
+            max_mean = 0.0
         if max_mean <= 0.0:
             track._cache[key] = {
                 "active_means": np.zeros(0, dtype=np.float64),
@@ -292,14 +296,14 @@ def get_gated_rms_data(
                 "window_means": window_means,
             }
             return track._cache[key]
-        floor = np.finfo(np.float64).tiny
         positive = window_means > 0.0
-        window_rms_db = np.where(
-            positive, 10.0 * np.log10(np.maximum(window_means, floor)), float("-inf"),
-        )
         max_window_db = float(10.0 * math.log10(max_mean))
-        gate_threshold_db = max_window_db - float(gate_relative_db)
-        active_mask = window_rms_db >= gate_threshold_db
+        gate_db = float(gate_relative_db)
+        if not math.isfinite(gate_db):
+            active_mask = positive if gate_db > 0.0 else np.zeros(window_means.shape, dtype=bool)
+        else:
+            gate_lin = max_mean * (10.0 ** max(-300.0, min(300.0, -gate_db / 10.0)))
+            active_mask = positive & (window_means >= gate_lin)
         active_means = window_means[active_mask] if active_mask.size else window_means
         if active_means.size == 0:
             active_means = window_means[positive]

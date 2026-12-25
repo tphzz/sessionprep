@@ -4,32 +4,38 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Callable, Mapping
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 import logging
 import math
+import os
 from typing import Any
 
 import numpy as np
 
-from ..audio import NOISE_FLOOR_PEAK_DB
-from ..detectors.silence import SilenceDetector
+from ..audio import NOISE_FLOOR_PEAK_DB, compute_peak_capped_gain
 from .analysis import validate_signal_flow_balance
+from .cache import (
+    build_signal_flow_cache_key,
+    get_cached_signal_flow,
+    store_cached_signal_flow,
+)
 from .math import (
-    accumulate_into,
-    adapt_for_target,
-    balance_stereo,
+    MAX_FLOAT64_DB,
+    ScaledContrib,
+    accumulate_scaled_chunked,
     clamp_baked_gain,
     clamp_clip_gain,
     clamp_fader_db,
     clamp_leaf_trim_gain,
     compute_bus_target_fader,
     compute_unconstrained_bus_gain,
+    contrib_adapted_status,
     db_to_lin,
     empty_like_format,
-    has_audible_energy,
     measure_buffer,
     normalize_track_buffer,
-    pan_stereo,
+    pan_gains,
     resample_if_needed,
     round_opt,
 )
@@ -60,6 +66,62 @@ log = logging.getLogger(__name__)
 
 _CONVERGENCE_TOL_DB = 0.15
 _MAX_CONVERGENCE_PASSES = 4
+_MAX_DAG_WORKERS = 4
+_EMPTY_F64 = np.zeros(0, dtype=np.float64)
+
+
+@dataclass(frozen=True, slots=True)
+class _LeafBaseEval:
+    """Cached raw leaf buffer and scalar gains/levels reused across convergence passes."""
+
+    clip_gain_db: float
+    fader_db: float
+    baked_gain_db: float
+    trim_gain_db: float
+    buf: np.ndarray
+    peak_db: float | None
+    rms_db: float | None
+    cls_label: str
+    err: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class _ScaledSignal:
+    """Zero-copy deferred-gain audio carrier with exact known linear/dB levels."""
+
+    buf: np.ndarray
+    scale: float
+    peak_db: float | None
+    rms_db: float | None
+    cls_label: str = "Silent"
+    err: str | None = None
+    mono_pan: tuple[float, float] | None = None
+
+    @property
+    def is_audible(self) -> bool:
+        return (
+            self.buf.shape[0] > 0
+            and self.scale > 0.0
+            and self.peak_db is not None
+            and self.peak_db > MIN_SIGNAL_DB
+        )
+
+
+_EMPTY_SIGNAL = _ScaledSignal(_EMPTY_F64, 0.0, None, None)
+
+
+@dataclass(frozen=True, slots=True)
+class _IncomingContrib:
+    """One active incoming edge payload awaiting bus evaluation."""
+
+    source_name: str
+    signal: _ScaledSignal
+    send_db: float
+    send_lin: float
+    src_trk: MixerTrack
+    pan_law_db: float
+    pan_law_comp: bool
+    edge_index: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,7 +147,6 @@ class _SolverContext:
     post_terminal_nodes: set[str]
     has_template_trims: bool
     trim_policy: TrimPolicyConfig
-    silence_det: SilenceDetector
     cfg: Mapping[str, Any]
     leaf_loader: Callable[[str], LeafAudioInput | None] | None
     progress_cb: Callable[[int, int, str], None] | None
@@ -669,64 +730,147 @@ def _make_initial_node(
     )
 
 
-def _evaluate_leaf_node(
-    trk: MixerTrack,
-    node: SignalFlowNode,
-    leaf: LeafAudioInput,
+def _classify_shifted_levels(
+    peak_db: float | None,
+    rms_db: float | None,
     ctx: _SolverContext,
-    *,
-    leaf_fader_shift_db: float = 0.0,
-) -> tuple[np.ndarray, np.ndarray]:
+) -> tuple[float | None, float | None, str, str | None]:
+    if peak_db is None or not math.isfinite(peak_db):
+        return None, None, "Silent", None
+    eff_rms = rms_db if (rms_db is not None and math.isfinite(rms_db)) else float("-inf")
+    gov, _g, _cl = compute_peak_capped_gain(peak_db, eff_rms, ctx.target_peak_db, ctx.target_rms_db)
+    if gov == "Silent":
+        return None, None, "Silent", None
+    if gov == "NoiseFloor":
+        return peak_db, (eff_rms if math.isfinite(eff_rms) else None), "Noise Floor", None
+    return peak_db, (eff_rms if math.isfinite(eff_rms) else None), gov, gov
+
+
+def _load_and_measure_leaf_base(
+    trk: MixerTrack,
+    leaf_opt: LeafAudioInput | None,
+    name: str,
+    ctx: _SolverContext,
+) -> _LeafBaseEval | None:
+    """Load, normalize, resample, and measure one raw leaf buffer (pure worker function)."""
+    leaf = leaf_opt if leaf_opt is not None else (ctx.leaf_loader(name) if ctx.leaf_loader is not None else None)
+    if leaf is None:
+        return None
     is_mono = trk.format == "Mono"
-    empty = empty_like_format(is_mono)
     norm = normalize_track_buffer(leaf.samples, is_mono)
     if norm is None:
         log.warning("Signal-flow DAG skipped non-finite audio on track %r", trk.name)
-        node.classification = "Error"
-        node.non_finite_error = "Non-finite samples in leaf audio"
-        return empty, empty
+        return _LeafBaseEval(
+            leaf.clip_gain_db, leaf.fader_db, leaf.baked_gain_db, leaf.trim_gain_db,
+            empty_like_format(is_mono), None, None, "Error", "Non-finite samples in leaf audio",
+        )
     base_buf = resample_if_needed(norm, leaf.samplerate, ctx.session_sr)
-    eff_clip = clamp_clip_gain(leaf.clip_gain_db, ctx.limits)
-    eff_ltrim = clamp_leaf_trim_gain(leaf.trim_gain_db, ctx.limits)
-    pre_buf = base_buf * db_to_lin(eff_clip + eff_ltrim, ctx.limits)
-    pre_pk, pre_rms, cls_label, gov, err = measure_buffer(
-        pre_buf, ctx.session_sr, ctx.silence_det, ctx.cfg, ctx.target_peak_db, ctx.target_rms_db,
+    pk, rms, cls_label, _gov, err = measure_buffer(
+        base_buf, ctx.session_sr, None, ctx.cfg, ctx.target_peak_db, ctx.target_rms_db,
     )
+    return _LeafBaseEval(
+        leaf.clip_gain_db, leaf.fader_db, leaf.baked_gain_db, leaf.trim_gain_db,
+        base_buf, pk, rms, cls_label, err,
+    )
+
+
+def _apply_leaf_eval(
+    node: SignalFlowNode,
+    base: _LeafBaseEval,
+    ctx: _SolverContext,
+    *,
+    leaf_fader_shift_db: float = 0.0,
+) -> tuple[_ScaledSignal, _ScaledSignal]:
+    """Apply leaf clip/trim/fader gains analytically without copying the sample buffer."""
+    if base.err:
+        node.classification, node.non_finite_error = "Error", base.err
+        return _EMPTY_SIGNAL, _EMPTY_SIGNAL
+    eff_clip = clamp_clip_gain(base.clip_gain_db, ctx.limits)
+    eff_ltrim = clamp_leaf_trim_gain(base.trim_gain_db, ctx.limits)
+    pre_gain_db = max(-200.0, min(200.0, eff_clip + eff_ltrim))
+    pre_gain_lin = db_to_lin(pre_gain_db, ctx.limits)
+    if base.peak_db is not None and pre_gain_lin > 0.0:
+        raw_pk = base.peak_db + pre_gain_db
+        if not math.isfinite(raw_pk) or raw_pk > MAX_FLOAT64_DB:
+            node.classification, node.non_finite_error = "Error", "Non-finite samples after leaf pre-gain scaling"
+            return _EMPTY_SIGNAL, _EMPTY_SIGNAL
+        raw_rms = (base.rms_db + pre_gain_db) if base.rms_db is not None else None
+        pre_pk, pre_rms, cls_label, gov = _classify_shifted_levels(raw_pk, raw_rms, ctx)
+    else:
+        pre_pk, pre_rms, cls_label, gov = None, None, "Silent", None
+
     node.pre_fader_peak_db, node.pre_fader_rms_db = round_opt(pre_pk), round_opt(pre_rms)
     node.classification, node.governing, node.is_transient = cls_label, gov, (gov == "Peak")
-    node.non_finite_error = err
-    eff_fader = clamp_fader_db(leaf.fader_db + leaf_fader_shift_db, ctx.limits)
-    node.baked_gain_db = round(clamp_baked_gain(leaf.baked_gain_db), 2)
-    node.clip_gain_db = round(eff_clip, 2)
-    node.leaf_trim_db = round(eff_ltrim, 2)
+    node.non_finite_error = None
+    eff_fader = clamp_fader_db(base.fader_db + leaf_fader_shift_db, ctx.limits)
+    node.baked_gain_db = round(clamp_baked_gain(base.baked_gain_db), 2)
+    node.clip_gain_db, node.leaf_trim_db = round(eff_clip, 2), round(eff_ltrim, 2)
     node.recommended_fader_db = eff_fader
     node.net_gain_delta_db = norm_zero(
         round(node.baked_gain_db + node.clip_gain_db + node.leaf_trim_db + eff_fader, 2)
     )
-    if node.is_muted or node.is_inactive or err:
-        return empty, empty
+    if node.is_muted or node.is_inactive:
+        return _EMPTY_SIGNAL, _EMPTY_SIGNAL
+    pre_sig = (
+        _ScaledSignal(base.buf, pre_gain_lin, pre_pk, pre_rms, cls_label)
+        if (pre_pk is not None and pre_pk > MIN_SIGNAL_DB and pre_gain_lin > 0.0)
+        else _EMPTY_SIGNAL
+    )
     total_db = eff_fader + node.vca_offset_db
     post_gain = db_to_lin(total_db, ctx.limits)
-    if post_gain <= 0.0 or not has_audible_energy(pre_buf):
-        return pre_buf, empty
-    post_buf = pre_buf * post_gain
-    if not has_audible_energy(post_buf):
-        return pre_buf, empty
-    node.post_fader_peak_db = round_opt(pre_pk + total_db) if pre_pk is not None else None
-    node.post_fader_rms_db = round_opt(pre_rms + total_db) if pre_rms is not None else None
-    return pre_buf, post_buf
+    if post_gain <= 0.0 or not pre_sig.is_audible or pre_pk is None:
+        return pre_sig, _EMPTY_SIGNAL
+    post_pk = pre_pk + total_db
+    if not math.isfinite(post_pk) or post_pk > MAX_FLOAT64_DB:
+        node.classification, node.non_finite_error = "Error", "Non-finite samples after leaf fader scaling"
+        return _EMPTY_SIGNAL, _EMPTY_SIGNAL
+    if post_pk <= MIN_SIGNAL_DB:
+        return pre_sig, _EMPTY_SIGNAL
+    post_rms = (pre_rms + total_db) if pre_rms is not None else None
+    node.post_fader_peak_db, node.post_fader_rms_db = round_opt(post_pk), round_opt(post_rms)
+    return pre_sig, _ScaledSignal(base.buf, pre_gain_lin * post_gain, post_pk, post_rms, cls_label)
+
+
+def _has_non_identity_stereo_pan(trk: MixerTrack) -> bool:
+    if trk.format == "Mono":
+        return False
+    has_bal = trk.stereo_balance is not None and math.isfinite(trk.stereo_balance) and abs(trk.stereo_balance) >= 1e-6
+    return (
+        has_bal
+        or (trk.pan_left is not None and trk.pan_left != -100)
+        or (trk.pan_right is not None and trk.pan_right != 100)
+    )
+
+
+def _measure_panned_bus_post(
+    trk: MixerTrack,
+    node: SignalFlowNode,
+    post_sig: _ScaledSignal,
+    ctx: _SolverContext,
+) -> _ScaledSignal:
+    trk_pan_db, trk_pan_comp = _effective_track_pan_law(trk, ctx)
+    panned_post = accumulate_scaled_chunked(
+        (ScaledContrib(post_sig.buf, post_sig.scale, trk, trk_pan_db, trk_pan_comp, post_sig.mono_pan),),
+        trk,
+    )
+    m_pk, m_rms, m_cls, _, m_err = measure_buffer(
+        panned_post, ctx.session_sr, None, ctx.cfg, ctx.target_peak_db, ctx.target_rms_db,
+    )
+    if m_err:
+        node.classification, node.non_finite_error = "Error", m_err
+        return _EMPTY_SIGNAL
+    node.post_fader_peak_db, node.post_fader_rms_db = round_opt(m_pk), round_opt(m_rms)
+    if m_pk is None or m_pk <= MIN_SIGNAL_DB or m_cls == "Silent":
+        return _EMPTY_SIGNAL
+    return post_sig
 
 
 def _apply_bus_trim_and_post_fader(
     trk: MixerTrack,
     node: SignalFlowNode,
-    pre_buf: np.ndarray,
-    pre_in_pk: float | None,
-    pre_in_rms: float | None,
+    in_sig: _ScaledSignal,
     ctx: _SolverContext,
-) -> tuple[np.ndarray, np.ndarray]:
-    is_mono = trk.format == "Mono"
-    empty = empty_like_format(is_mono)
+) -> tuple[_ScaledSignal, _ScaledSignal]:
     if node.staged and node.staging_strategy in ("trim_and_fader", "trim_only"):
         eff_trim_db = node.recommended_trim_db
     elif trk.slot_a_trim is not None and trk.slot_a_trim.is_active and not trk.slot_a_trim.is_bypassed:
@@ -735,81 +879,143 @@ def _apply_bus_trim_and_post_fader(
         eff_trim_db = 0.0
 
     trim_lin = db_to_lin(eff_trim_db, ctx.limits)
-    if trim_lin <= 0.0:
-        post_trim_buf = empty
+    pre_in_pk, pre_in_rms = in_sig.peak_db, in_sig.rms_db
+    if trim_lin <= 0.0 or in_sig.buf.shape[0] == 0 or in_sig.scale <= 0.0 or pre_in_pk is None:
+        post_trim_sig = _EMPTY_SIGNAL
         node.pre_fader_peak_db, node.pre_fader_rms_db = None, None
-    elif abs(eff_trim_db) < 0.005:
-        post_trim_buf = pre_buf
-        node.pre_fader_peak_db, node.pre_fader_rms_db = round_opt(pre_in_pk), round_opt(pre_in_rms)
     else:
-        post_trim_buf = pre_buf * trim_lin
-        node.pre_fader_peak_db = round_opt(pre_in_pk + eff_trim_db) if pre_in_pk is not None else None
-        node.pre_fader_rms_db = round_opt(pre_in_rms + eff_trim_db) if pre_in_rms is not None else None
+        pt_pk, pt_scale = pre_in_pk + eff_trim_db, in_sig.scale * trim_lin
+        if not math.isfinite(pt_pk) or not math.isfinite(pt_scale) or pt_pk > MAX_FLOAT64_DB:
+            node.classification, node.non_finite_error = "Error", "Non-finite samples after bus trim scaling"
+            return _EMPTY_SIGNAL, _EMPTY_SIGNAL
+        pt_rms = (pre_in_rms + eff_trim_db) if pre_in_rms is not None else None
+        node.pre_fader_peak_db, node.pre_fader_rms_db = round_opt(pt_pk), round_opt(pt_rms)
+        post_trim_sig = (
+            _ScaledSignal(in_sig.buf, pt_scale, pt_pk, pt_rms, in_sig.cls_label, None, in_sig.mono_pan)
+            if pt_pk > MIN_SIGNAL_DB else _EMPTY_SIGNAL
+        )
 
     if node.is_muted or node.is_inactive:
-        return empty, empty
+        return _EMPTY_SIGNAL, _EMPTY_SIGNAL
     total_db = node.recommended_fader_db + node.vca_offset_db
     post_gain = db_to_lin(total_db, ctx.limits)
-    if post_gain <= 0.0 or not has_audible_energy(post_trim_buf):
-        return post_trim_buf, empty
-    post_buf = post_trim_buf * post_gain
-    if not has_audible_energy(post_buf):
-        return post_trim_buf, empty
-    has_stereo_balance = (
-        (not is_mono)
-        and trk.stereo_balance is not None
-        and math.isfinite(trk.stereo_balance)
-        and abs(trk.stereo_balance) >= 1e-6
+    if post_gain <= 0.0 or not post_trim_sig.is_audible or post_trim_sig.peak_db is None:
+        return post_trim_sig, _EMPTY_SIGNAL
+    post_pk, post_scale = post_trim_sig.peak_db + total_db, post_trim_sig.scale * post_gain
+    if not math.isfinite(post_pk) or not math.isfinite(post_scale) or post_pk > MAX_FLOAT64_DB:
+        node.classification, node.non_finite_error = "Error", "Non-finite samples after bus fader scaling"
+        return post_trim_sig, _EMPTY_SIGNAL
+    if post_pk <= MIN_SIGNAL_DB:
+        return post_trim_sig, _EMPTY_SIGNAL
+    post_rms = (post_trim_sig.rms_db + total_db) if post_trim_sig.rms_db is not None else None
+    post_sig = _ScaledSignal(
+        post_trim_sig.buf, post_scale, post_pk, post_rms,
+        post_trim_sig.cls_label, None, post_trim_sig.mono_pan,
     )
-    has_non_identity_stereo_pan = (not is_mono) and (
-        has_stereo_balance
-        or (trk.pan_left is not None and trk.pan_left != -100)
-        or (trk.pan_right is not None and trk.pan_right != 100)
-    )
-    if has_non_identity_stereo_pan:
-        trk_pan_db, trk_pan_comp = _effective_track_pan_law(trk, ctx)
-        panned_post = (
-            balance_stereo(post_buf, trk.stereo_balance)
-            if has_stereo_balance
-            else pan_stereo(post_buf, trk.pan_left, trk.pan_right, trk_pan_db, compensated=trk_pan_comp)
-        )
-        post_pk, post_rms, _, _, _ = measure_buffer(
-            panned_post, ctx.session_sr, ctx.silence_det, ctx.cfg, ctx.target_peak_db, ctx.target_rms_db,
-        )
-        node.post_fader_peak_db, node.post_fader_rms_db = round_opt(post_pk), round_opt(post_rms)
+    if _has_non_identity_stereo_pan(trk):
+        return post_trim_sig, _measure_panned_bus_post(trk, node, post_sig, ctx)
+    node.post_fader_peak_db, node.post_fader_rms_db = round_opt(post_pk), round_opt(post_rms)
+    return post_trim_sig, post_sig
+
+
+def _try_single_feeder_bypass(
+    c: _IncomingContrib,
+    dst_trk: MixerTrack,
+    ctx: _SolverContext,
+) -> tuple[_ScaledSignal, str | None] | None:
+    """Analytically compute exact bus input levels for a single-feeder bus without summing."""
+    sig = c.signal
+    if not sig.is_audible or sig.peak_db is None:
+        return _EMPTY_SIGNAL, None
+    dst_mono = dst_trk.format == "Mono"
+    src_raw_mono = sig.buf.ndim == 1 and sig.mono_pan is None
+    if not src_raw_mono and dst_mono:
+        return None
+    if src_raw_mono and dst_mono:
+        in_pk = sig.peak_db + c.send_db
+        in_rms = (sig.rms_db + c.send_db) if sig.rms_db is not None else None
+        in_scale, in_mpan = sig.scale * c.send_lin, None
+    elif src_raw_mono and not dst_mono:
+        gl, gr = pan_gains(c.src_trk.pan_left, c.pan_law_db, compensated=c.pan_law_comp)
+        peak_f = max(abs(gl), abs(gr))
+        if peak_f <= 0.0:
+            return _EMPTY_SIGNAL, None
+        stereo_mode = str(ctx.cfg.get("stereo_mode", "avg"))
+        pwr_f = (gl * gl + gr * gr) * (1.0 if stereo_mode == "sum" else 0.5)
+        in_pk = sig.peak_db + c.send_db + 20.0 * math.log10(peak_f)
+        in_rms = (sig.rms_db + c.send_db + 10.0 * math.log10(pwr_f)) if (sig.rms_db is not None and pwr_f > 0.0) else None
+        in_scale, in_mpan = sig.scale * c.send_lin, (gl, gr)
     else:
-        base_pk = pre_in_pk + eff_trim_db if pre_in_pk is not None else None
-        base_rms = pre_in_rms + eff_trim_db if pre_in_rms is not None else None
-        node.post_fader_peak_db = round_opt(base_pk + total_db) if base_pk is not None else None
-        node.post_fader_rms_db = round_opt(base_rms + total_db) if base_rms is not None else None
-    return post_trim_buf, post_buf
+        if _has_non_identity_stereo_pan(c.src_trk):
+            return None
+        in_pk = sig.peak_db + c.send_db
+        in_rms = (sig.rms_db + c.send_db) if sig.rms_db is not None else None
+        in_scale, in_mpan = sig.scale * c.send_lin, sig.mono_pan
+    if not math.isfinite(in_pk) or not math.isfinite(in_scale) or in_pk > MAX_FLOAT64_DB:
+        return _ScaledSignal(_EMPTY_F64, 0.0, None, None, "Error", "Non-finite samples in single-feeder bus scaling"), None
+    if in_pk <= MIN_SIGNAL_DB or in_scale <= 0.0:
+        return _EMPTY_SIGNAL, None
+    c_pk, c_rms, cls_label, gov = _classify_shifted_levels(in_pk, in_rms, ctx)
+    return _ScaledSignal(sig.buf, in_scale, c_pk, c_rms, cls_label, None, in_mpan), gov
 
 
-def _evaluate_bus_node(
+def _sum_and_measure_bus_inputs(
+    contribs: list[_IncomingContrib],
+    dst_trk: MixerTrack,
+    ctx: _SolverContext,
+) -> tuple[_ScaledSignal, str | None, list[str]]:
+    """Fuse-sum incoming contributions in chunks and measure bus input (pure worker function)."""
+    scaled_items: list[ScaledContrib] = []
+    audible_sources: list[str] = []
+    for c in contribs:
+        sc = ScaledContrib(c.signal.buf, c.signal.scale * c.send_lin, c.src_trk, c.pan_law_db, c.pan_law_comp, c.signal.mono_pan)
+        mp = c.signal.mono_pan
+        mp_pk = max(abs(mp[0]), abs(mp[1])) if mp is not None else 1.0
+        src_raw_pk = (
+            c.signal.peak_db - 20.0 * math.log10(c.signal.scale) - (20.0 * math.log10(mp_pk) if mp is not None else 0.0)
+            if (c.signal.peak_db is not None and c.signal.scale > 0.0 and mp_pk > 0.0)
+            else None
+        )
+        is_aud, is_fin = contrib_adapted_status(sc, dst_trk, src_peak_db=src_raw_pk)
+        if not is_fin:
+            return _ScaledSignal(_EMPTY_F64, 0.0, None, None, "Error", "Non-finite samples in signal-flow buffer"), None, audible_sources
+        if not is_aud:
+            continue
+        scaled_items.append(sc)
+        if c.source_name not in audible_sources:
+            audible_sources.append(c.source_name)
+    if not scaled_items:
+        return _EMPTY_SIGNAL, None, []
+    acc = accumulate_scaled_chunked(scaled_items, dst_trk)
+    pk, rms, cls_label, gov, err = measure_buffer(
+        acc, ctx.session_sr, None, ctx.cfg, ctx.target_peak_db, ctx.target_rms_db,
+    )
+    if err:
+        return _ScaledSignal(_EMPTY_F64, 0.0, None, None, "Error", err), None, audible_sources
+    return _ScaledSignal(acc, 1.0, pk, rms, cls_label), gov, audible_sources
+
+
+def _finalize_bus_node(
     trk: MixerTrack,
     node: SignalFlowNode,
-    pre_buf: np.ndarray | None,
+    in_sig: _ScaledSignal,
+    gov: str | None,
     ctx: _SolverContext,
     *,
     carry_db: float = 0.0,
-) -> tuple[np.ndarray, np.ndarray, float]:
-    empty = empty_like_format(trk.format == "Mono")
-    if pre_buf is None or pre_buf.shape[0] == 0:
-        return empty, empty, carry_db
-    pre_in_pk, pre_in_rms, cls_label, gov, err = measure_buffer(
-        pre_buf, ctx.session_sr, ctx.silence_det, ctx.cfg, ctx.target_peak_db, ctx.target_rms_db,
-    )
-    node.pre_insert_peak_db, node.pre_insert_rms_db = round_opt(pre_in_pk), round_opt(pre_in_rms)
-    node.classification, node.is_transient = cls_label, (gov == "Peak")
-    node.non_finite_error = err
-    if err:
-        node.governing = None
-        return empty, empty, carry_db
-
-    out_carry = _plan_bus_node_staging(trk, node, pre_in_pk, pre_in_rms, ctx, carry_db=carry_db)
+) -> tuple[_ScaledSignal, _ScaledSignal, float]:
+    if in_sig.err:
+        node.classification, node.non_finite_error, node.governing = "Error", in_sig.err, None
+        return _EMPTY_SIGNAL, _EMPTY_SIGNAL, carry_db
+    if not in_sig.is_audible and in_sig.peak_db is None:
+        return _EMPTY_SIGNAL, _EMPTY_SIGNAL, carry_db
+    node.pre_insert_peak_db, node.pre_insert_rms_db = round_opt(in_sig.peak_db), round_opt(in_sig.rms_db)
+    node.classification, node.is_transient = in_sig.cls_label, (gov == "Peak")
+    node.non_finite_error = None
+    out_carry = _plan_bus_node_staging(trk, node, in_sig.peak_db, in_sig.rms_db, ctx, carry_db=carry_db)
     node.governing = gov if node.staged else None
-    post_trim_buf, post_buf = _apply_bus_trim_and_post_fader(trk, node, pre_buf, pre_in_pk, pre_in_rms, ctx)
-    return post_trim_buf, post_buf, out_carry
+    pre_sig, post_sig = _apply_bus_trim_and_post_fader(trk, node, in_sig, ctx)
+    return pre_sig, post_sig, out_carry
 
 
 def _effective_track_pan_law(trk: MixerTrack, ctx: _SolverContext) -> tuple[float, bool]:
@@ -822,35 +1028,217 @@ def _effective_track_pan_law(trk: MixerTrack, ctx: _SolverContext) -> tuple[floa
     return law_db, comp
 
 
-def _propagate_outgoing(
+def _deliver_outgoing(
     source_name: str,
-    pre_buf: np.ndarray,
-    post_buf: np.ndarray,
-    nodes: dict[str, SignalFlowNode],
-    accumulators: dict[str, np.ndarray | None],
+    pre_sig: _ScaledSignal,
+    post_sig: _ScaledSignal,
+    pending_contribs: dict[str, list[_IncomingContrib]],
+    in_deg: dict[str, int],
     ctx: _SolverContext,
-) -> None:
+) -> list[str]:
+    """Queue audible outgoing contributions and return targets whose in-degree just hit zero."""
     src_trk = ctx.audio_tracks[source_name]
     trk_pan_db, trk_pan_comp = _effective_track_pan_law(src_trk, ctx)
-    for edge in ctx.outgoing[source_name]:
+    newly_ready: list[str] = []
+    for edge_idx, edge in enumerate(ctx.outgoing[source_name]):
+        target = edge.target
+        if target not in in_deg:
+            continue
         if edge.kind == "main":
-            raw_src = post_buf
+            sig, send_db, send_lin = post_sig, 0.0, 1.0
         else:
-            src_buf = pre_buf if edge.is_pre_fader else post_buf
-            gain = db_to_lin(float(edge.send_volume_db or 0.0), ctx.limits)
-            if src_buf.shape[0] == 0 or gain <= 0.0:
-                continue
-            raw_src = src_buf * gain
-        if not has_audible_energy(raw_src):
-            continue
-        contrib = adapt_for_target(
-            raw_src, src_trk, ctx.audio_tracks[edge.target], trk_pan_db, compensated=trk_pan_comp
+            sig = pre_sig if edge.is_pre_fader else post_sig
+            send_db = float(edge.send_volume_db or 0.0)
+            send_lin = db_to_lin(send_db, ctx.limits)
+        if sig.is_audible and send_lin > 0.0 and sig.peak_db is not None and (sig.peak_db + send_db) > MIN_SIGNAL_DB:
+            pending_contribs[target].append(
+                _IncomingContrib(source_name, sig, send_db, send_lin, src_trk, trk_pan_db, trk_pan_comp, edge_idx)
+            )
+        in_deg[target] -= 1
+        if in_deg[target] == 0:
+            newly_ready.append(target)
+    return newly_ready
+
+
+def _record_upstream_sources(
+    node: SignalFlowNode,
+    sources: list[str],
+    order_rank: Mapping[str, int],
+) -> None:
+    ordered = sorted(set(sources), key=lambda s: order_rank.get(s, 0))
+    for s in ordered:
+        if s not in node.upstream_tracks:
+            node.upstream_tracks.append(s)
+
+
+def _node_is_leaf(name: str, ctx: _SolverContext) -> bool:
+    lk = name.lower()
+    return lk in ctx.leaf_map or (ctx.leaf_loader is not None and lk in ctx.gains_map)
+
+
+def _build_kahn_state(
+    ctx: _SolverContext,
+) -> tuple[dict[str, int], dict[str, int], dict[str, list[_IncomingContrib]], deque[str]]:
+    order_rank = {name: idx for idx, name in enumerate(ctx.order)}
+    in_deg = {name: 0 for name in ctx.order}
+    for src in ctx.order:
+        for edge in ctx.outgoing[src]:
+            if edge.target in in_deg:
+                in_deg[edge.target] += 1
+    pending: dict[str, list[_IncomingContrib]] = {name: [] for name in ctx.order}
+    ready: deque[str] = deque(name for name in ctx.order if in_deg[name] == 0)
+    return order_rank, in_deg, pending, ready
+
+
+def _should_use_thread_pool(
+    ctx: _SolverContext,
+    leaf_eval_cache: dict[str, _LeafBaseEval | None] | None,
+) -> bool:
+    workers = min(_MAX_DAG_WORKERS, os.cpu_count() or 1)
+    if workers <= 1:
+        return False
+    uncached_leaves = sum(
+        1 for nm in ctx.order
+        if _node_is_leaf(nm, ctx) and (leaf_eval_cache is None or nm.lower() not in leaf_eval_cache)
+    )
+    return uncached_leaves >= 2 or len(ctx.order) >= 8
+
+
+def _resolve_bus_inline(
+    name: str,
+    contribs: list[_IncomingContrib],
+    nodes: dict[str, SignalFlowNode],
+    carry_out: dict[str, float],
+    order_rank: Mapping[str, int],
+    ctx: _SolverContext,
+) -> tuple[_ScaledSignal, _ScaledSignal] | None:
+    """Resolve empty or single-feeder bypass bus inline; return ``None`` if heavy sum is needed."""
+    trk, node = ctx.audio_tracks[name], nodes[name]
+    if not contribs:
+        carry_out[name] = 0.0
+        return _EMPTY_SIGNAL, _EMPTY_SIGNAL
+    if len(contribs) == 1:
+        bypass = _try_single_feeder_bypass(contribs[0], trk, ctx)
+        if bypass is not None:
+            in_sig, gov = bypass
+            if in_sig.is_audible:
+                _record_upstream_sources(node, [contribs[0].source_name], order_rank)
+            in_carries = [carry_out.get(u, 0.0) for u in node.upstream_tracks]
+            in_carry = (sum(in_carries) / len(in_carries)) if in_carries else 0.0
+            pre_sig, post_sig, out_carry = _finalize_bus_node(trk, node, in_sig, gov, ctx, carry_db=in_carry)
+            carry_out[name] = out_carry
+            return pre_sig, post_sig
+    return None
+
+
+class _DagTraversalRunner:
+    """Single-coordinator dynamic Kahn scheduler driving an optional ThreadPoolExecutor."""
+
+    def __init__(
+        self,
+        nodes: dict[str, SignalFlowNode],
+        ctx: _SolverContext,
+        *,
+        leaf_fader_shift_db: float,
+        leaf_eval_cache: dict[str, _LeafBaseEval | None] | None,
+        report_progress: bool,
+    ) -> None:
+        self.nodes = nodes
+        self.ctx = ctx
+        self.leaf_fader_shift_db = leaf_fader_shift_db
+        self.leaf_eval_cache = leaf_eval_cache
+        self.report_progress = report_progress
+        self.order_rank, self.in_deg, self.pending, self.ready = _build_kahn_state(ctx)
+        self.carry_out: dict[str, float] = {}
+        self.total = len(ctx.order)
+        self.done = 0
+        self.had_missing_leaf = False
+        self.in_flight: dict[Future[Any], tuple[str, str, list[_IncomingContrib] | None]] = {}
+
+    def _finish_node(self, name: str, pre_sig: _ScaledSignal, post_sig: _ScaledSignal) -> None:
+        self.done += 1
+        if self.report_progress and self.ctx.progress_cb is not None:
+            self.ctx.progress_cb(self.done, self.total, name)
+        for nxt in _deliver_outgoing(name, pre_sig, post_sig, self.pending, self.in_deg, self.ctx):
+            self.ready.append(nxt)
+
+    def _complete_leaf(self, name: str, base: _LeafBaseEval | None) -> None:
+        if base is None or base.err:
+            self.had_missing_leaf = True
+        if self.leaf_eval_cache is not None:
+            self.leaf_eval_cache[name.lower()] = base
+        self.carry_out[name] = 0.0
+        pre_sig, post_sig = (
+            _apply_leaf_eval(self.nodes[name], base, self.ctx, leaf_fader_shift_db=self.leaf_fader_shift_db)
+            if base is not None else (_EMPTY_SIGNAL, _EMPTY_SIGNAL)
         )
-        if not has_audible_energy(contrib):
-            continue
-        if source_name not in nodes[edge.target].upstream_tracks:
-            nodes[edge.target].upstream_tracks.append(source_name)
-        accumulators[edge.target] = accumulate_into(accumulators.get(edge.target), contrib)
+        self._finish_node(name, pre_sig, post_sig)
+
+    def _complete_bus(self, name: str, in_sig: _ScaledSignal, gov: str | None, srcs: list[str]) -> None:
+        trk, node = self.ctx.audio_tracks[name], self.nodes[name]
+        _record_upstream_sources(node, srcs, self.order_rank)
+        in_carries = [self.carry_out.get(u, 0.0) for u in node.upstream_tracks]
+        in_carry = (sum(in_carries) / len(in_carries)) if in_carries else 0.0
+        pre_sig, post_sig, out_carry = _finalize_bus_node(trk, node, in_sig, gov, self.ctx, carry_db=in_carry)
+        self.carry_out[name] = out_carry
+        self._finish_node(name, pre_sig, post_sig)
+
+    def _dispatch_ready(self, pool: ThreadPoolExecutor | None) -> None:
+        while self.ready:
+            if self.ctx.cancel_cb is not None and self.ctx.cancel_cb():
+                raise InterruptedError("Signal-flow computation cancelled.")
+            name = self.ready.popleft()
+            trk, lk = self.ctx.audio_tracks[name], name.lower()
+            if _node_is_leaf(name, self.ctx):
+                if self.leaf_eval_cache is not None and lk in self.leaf_eval_cache:
+                    self._complete_leaf(name, self.leaf_eval_cache[lk])
+                elif pool is not None:
+                    leaf_fut: Future[Any] = pool.submit(_load_and_measure_leaf_base, trk, self.ctx.leaf_map.get(lk), name, self.ctx)
+                    self.in_flight[leaf_fut] = ("leaf", name, None)
+                else:
+                    self._complete_leaf(name, _load_and_measure_leaf_base(trk, self.ctx.leaf_map.get(lk), name, self.ctx))
+            else:
+                contribs = self.pending.pop(name, [])
+                if len(contribs) > 1:
+                    contribs.sort(key=lambda c: (self.order_rank.get(c.source_name, 0), c.edge_index))
+                inline = _resolve_bus_inline(name, contribs, self.nodes, self.carry_out, self.order_rank, self.ctx)
+                if inline is not None:
+                    contribs.clear()
+                    self._finish_node(name, inline[0], inline[1])
+                elif pool is not None:
+                    bus_fut: Future[Any] = pool.submit(_sum_and_measure_bus_inputs, contribs, trk, self.ctx)
+                    self.in_flight[bus_fut] = ("bus", name, contribs)
+                else:
+                    in_sig, gov, srcs = _sum_and_measure_bus_inputs(contribs, trk, self.ctx)
+                    contribs.clear()
+                    self._complete_bus(name, in_sig, gov, srcs)
+
+    def run(self) -> None:
+        use_pool = _should_use_thread_pool(self.ctx, self.leaf_eval_cache)
+        pool = ThreadPoolExecutor(max_workers=min(_MAX_DAG_WORKERS, os.cpu_count() or 1)) if use_pool else None
+        try:
+            self._dispatch_ready(pool)
+            while self.in_flight:
+                completed, _ = wait(self.in_flight.keys(), return_when=FIRST_COMPLETED)
+                for fut in completed:
+                    kind, name, contribs = self.in_flight.pop(fut)
+                    if self.ctx.cancel_cb is not None and self.ctx.cancel_cb():
+                        raise InterruptedError("Signal-flow computation cancelled.")
+                    if kind == "leaf":
+                        self._complete_leaf(name, fut.result())
+                    else:
+                        in_sig, gov, srcs = fut.result()
+                        if contribs is not None:
+                            contribs.clear()
+                        self._complete_bus(name, in_sig, gov, srcs)
+                self._dispatch_ready(pool)
+        except BaseException:
+            for fut in self.in_flight:
+                fut.cancel()
+            raise
+        finally:
+            if pool is not None:
+                pool.shutdown(wait=True, cancel_futures=True)
 
 
 def _run_dag_traversal(
@@ -858,39 +1246,15 @@ def _run_dag_traversal(
     ctx: _SolverContext,
     *,
     leaf_fader_shift_db: float = 0.0,
-    leaf_cache: dict[str, LeafAudioInput | None] | None = None,
+    leaf_eval_cache: dict[str, _LeafBaseEval | None] | None = None,
     report_progress: bool = True,
-) -> None:
-    accumulators: dict[str, np.ndarray | None] = {name: None for name in ctx.audio_tracks}
-    carry_out: dict[str, float] = {}
-    total = len(ctx.order)
-    for idx, name in enumerate(ctx.order, 1):
-        if ctx.cancel_cb is not None and ctx.cancel_cb():
-            raise InterruptedError("Signal-flow computation cancelled.")
-        if report_progress and ctx.progress_cb is not None:
-            ctx.progress_cb(idx, total, name)
-        trk, node = ctx.audio_tracks[name], nodes[name]
-        lk = name.lower()
-        if lk in ctx.leaf_map:
-            leaf: LeafAudioInput | None = ctx.leaf_map[lk]
-        elif leaf_cache is not None and lk in leaf_cache:
-            leaf = leaf_cache[lk]
-        elif ctx.leaf_loader is not None and lk in ctx.gains_map:
-            leaf = ctx.leaf_loader(name)
-            if leaf_cache is not None:
-                leaf_cache[lk] = leaf
-        else:
-            leaf = None
-        if leaf is not None:
-            pre_buf, post_buf = _evaluate_leaf_node(trk, node, leaf, ctx, leaf_fader_shift_db=leaf_fader_shift_db)
-            carry_out[name] = 0.0
-        else:
-            acc = accumulators.pop(name, None)
-            in_carries = [carry_out.get(u, 0.0) for u in node.upstream_tracks]
-            in_carry = (sum(in_carries) / len(in_carries)) if in_carries else 0.0
-            pre_buf, post_buf, out_carry = _evaluate_bus_node(trk, node, acc, ctx, carry_db=in_carry)
-            carry_out[name] = out_carry
-        _propagate_outgoing(name, pre_buf, post_buf, nodes, accumulators, ctx)
+) -> bool:
+    runner = _DagTraversalRunner(
+        nodes, ctx, leaf_fader_shift_db=leaf_fader_shift_db,
+        leaf_eval_cache=leaf_eval_cache, report_progress=report_progress,
+    )
+    runner.run()
+    return runner.had_missing_leaf
 
 
 def _compute_next_leaf_shift_step(
@@ -983,26 +1347,98 @@ def _resolve_donor_trims(
     return donor_trim_by_format
 
 
-def _solve_with_convergence(ctx: _SolverContext) -> tuple[dict[str, SignalFlowNode], float, int]:
+def _solve_with_convergence(ctx: _SolverContext) -> tuple[dict[str, SignalFlowNode], float, int, bool]:
     can_converge = ctx.allow_leaf_convergence and ctx.stage_bus_faders and ctx.attenuate_only
-    leaf_cache: dict[str, LeafAudioInput | None] | None = {} if can_converge else None
-    leaf_shift_db, passes, nodes = 0.0, 0, {}
+    leaf_eval_cache: dict[str, _LeafBaseEval | None] | None = {} if can_converge else None
+    leaf_shift_db, passes, nodes, had_missing = 0.0, 0, {}, False
     while True:
         passes += 1
         nodes = _init_signal_flow_nodes(ctx, leaf_shift_db)
-        _run_dag_traversal(
+        had_missing = _run_dag_traversal(
             nodes, ctx,
             leaf_fader_shift_db=leaf_shift_db,
-            leaf_cache=leaf_cache,
+            leaf_eval_cache=leaf_eval_cache,
             report_progress=(passes == 1),
-        )
+        ) or had_missing
         if not can_converge or passes >= _MAX_CONVERGENCE_PASSES:
             break
         step = _compute_next_leaf_shift_step(nodes, ctx.limits)
         if step < 0.1:
             break
         leaf_shift_db = round(leaf_shift_db - step, 1)
-    return nodes, leaf_shift_db, passes
+    return nodes, leaf_shift_db, passes, had_missing
+
+
+def _compute_cache_key(
+    mixer: MixerSession,
+    edges: list[SignalFlowEdge],
+    gains_map: Mapping[str, tuple[float, ...]],
+    leaf_file_signatures: Mapping[str, tuple[str, int, int] | None] | None,
+    overrides_map: Mapping[str, float],
+    cfg: Mapping[str, Any],
+    opts: tuple[HostGainLimits, float, bool, bool, bool, bool, bool],
+) -> str | None:
+    if leaf_file_signatures is None:
+        return None
+    limits, pan_law, pan_comp, stage_buses, att_only, inc_sends, allow_conv = opts
+    return build_signal_flow_cache_key(
+        mixer, edges, gains_map, leaf_file_signatures, overrides_map, cfg,
+        host_limits=limits, eff_pan_law=pan_law, pan_law_compensated=pan_comp,
+        stage_bus_faders=stage_buses, attenuate_only=att_only,
+        include_sends=inc_sends, allow_leaf_convergence=allow_conv,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _SolverBuildOptions:
+    leaf_map: dict[str, LeafAudioInput]
+    gains_map: dict[str, tuple[float, ...]]
+    overrides_map: dict[str, float]
+    session_sr: int
+    eff_pan_law: float
+    pan_law_compensated: bool
+    host_limits: HostGainLimits
+    stage_bus_faders: bool
+    attenuate_only: bool
+    strict_slot_a: bool
+    allow_leaf_convergence: bool
+    leaf_loader: Callable[[str], LeafAudioInput | None] | None
+    progress_cb: Callable[[int, int, str], None] | None
+    cancel_cb: Callable[[], bool] | None
+
+
+def _build_solver_context(
+    mixer: MixerSession,
+    audio_tracks: dict[str, MixerTrack],
+    edges: list[SignalFlowEdge],
+    order: list[str],
+    cfg: dict[str, Any],
+    opts: _SolverBuildOptions,
+) -> _SolverContext:
+    outgoing: dict[str, list[SignalFlowEdge]] = {name: [] for name in audio_tracks}
+    for edge in edges:
+        outgoing[edge.source].append(edge)
+    trim_policy = default_trim_policy_for_session(mixer, _resolve_donor_trims(mixer, audio_tracks))
+    active_leaves = _active_main_leaf_names(audio_tracks, edges, opts.leaf_map, opts.gains_map, opts.host_limits)
+    downstream_trim, terminal, post_terminal, has_trims = _analyze_trim_topology(
+        audio_tracks, edges, trim_policy, limits=opts.host_limits, active_leaves=active_leaves,
+    )
+    return _SolverContext(
+        order=order, audio_tracks=audio_tracks, outgoing=outgoing,
+        leaf_map=opts.leaf_map, gains_map=opts.gains_map, overrides_map=opts.overrides_map,
+        session_sr=opts.session_sr, pan_law_db=opts.eff_pan_law,
+        target_peak_db=float(cfg.get("target_peak", -6.0)),
+        target_rms_db=float(cfg.get("target_rms", -18.0)),
+        stage_bus_faders=opts.stage_bus_faders, attenuate_only=opts.attenuate_only,
+        max_bus_fader_db=max(0.0, opts.host_limits.fader_max_db - max(0.0, float(cfg.get("fader_headroom_db", 8.0)))),
+        max_gain_db=float(cfg.get("max_gain_db", 24.0)),
+        downstream_trim_nodes=downstream_trim, terminal_nodes=terminal, post_terminal_nodes=post_terminal,
+        has_template_trims=has_trims, trim_policy=trim_policy,
+        cfg=cfg, leaf_loader=opts.leaf_loader,
+        progress_cb=opts.progress_cb, cancel_cb=opts.cancel_cb,
+        strict_slot_a=opts.strict_slot_a, allow_leaf_convergence=opts.allow_leaf_convergence,
+        pan_law_compensated=opts.pan_law_compensated, limits=opts.host_limits,
+    )
 
 
 def build_signal_flow(
@@ -1021,67 +1457,60 @@ def build_signal_flow(
     allow_leaf_convergence: bool = False,
     leaf_loader: Callable[[str], LeafAudioInput | None] | None = None,
     leaf_gains: Mapping[str, tuple[float, ...]] | None = None,
+    leaf_file_signatures: Mapping[str, tuple[str, int, int] | None] | None = None,
     bus_fader_overrides: Mapping[str, float] | None = None,
     progress_cb: Callable[[int, int, str], None] | None = None,
     cancel_cb: Callable[[], bool] | None = None,
 ) -> SignalFlowGraph:
     """Reconstruct a DAW signal-flow DAG, sum audio in float64, and stage bus trims/faders."""
+    del allow_missing_donor  # Deprecated escape hatch retained for signature compatibility only.
     cfg = dict(config or {})
-    target_peak_db, target_rms_db = float(cfg.get("target_peak", -6.0)), float(cfg.get("target_rms", -18.0))
-    max_gain_db = float(cfg.get("max_gain_db", 24.0))
     eff_pan_law = (
-        float(pan_law_db)
-        if pan_law_db is not None
+        float(pan_law_db) if pan_law_db is not None
         else float(cfg.get("pan_law_db", cfg.get("protools_pan_law_db", -3.0)))
     )
-    max_bus_fader_db = max(0.0, host_limits.fader_max_db - max(0.0, float(cfg.get("fader_headroom_db", 8.0))))
-    dbfs_conv = str(cfg.get("dbfs_convention", "standard"))
-
-    silence_det = SilenceDetector()
-    silence_det.configure(cfg)
     leaf_map = {k.lower(): v for k, v in (leaf_audio or {}).items()}
     gains_map = {k.lower(): v for k, v in (leaf_gains or {}).items()}
+    overrides_map = _parse_overrides_map(bus_fader_overrides)
     session_sr = (
-        mixer.sample_rate
-        if mixer.sample_rate > 0
+        mixer.sample_rate if mixer.sample_rate > 0
         else next((inp.samplerate for inp in leaf_map.values() if inp.samplerate > 0), 48000)
     )
     audio_tracks, edges = _build_routing_edges(mixer, include_sends=include_sends, limits=host_limits)
     order, cycles = _topological_sort(list(audio_tracks), edges)
-    outgoing: dict[str, list[SignalFlowEdge]] = {name: [] for name in audio_tracks}
-    for edge in edges:
-        outgoing[edge.source].append(edge)
+    cache_key = None if leaf_map else _compute_cache_key(
+        mixer, edges, gains_map, leaf_file_signatures, overrides_map, cfg,
+        (host_limits, eff_pan_law, pan_law_compensated, stage_bus_faders, attenuate_only, include_sends, allow_leaf_convergence),
+    )
+    if cache_key is not None and (cached := get_cached_signal_flow(cache_key)) is not None:
+        if progress_cb is not None:
+            progress_cb(len(order), len(order), "Cached")
+        if strict_slot_a and cached.blocked_nodes:
+            raise ValueError(format_blocked_buses_error(cached.blocked_nodes, slot_label=cached.slot_label))
+        return cached
 
-    donor_by_fmt = _resolve_donor_trims(mixer, audio_tracks)
-    trim_policy = default_trim_policy_for_session(mixer, donor_by_fmt)
-    active_leaves = _active_main_leaf_names(audio_tracks, edges, leaf_map, gains_map, host_limits)
-    downstream_trim, terminal, post_terminal, has_trims = _analyze_trim_topology(
-        audio_tracks, edges, trim_policy, limits=host_limits, active_leaves=active_leaves,
+    build_opts = _SolverBuildOptions(
+        leaf_map=leaf_map, gains_map=gains_map, overrides_map=overrides_map,
+        session_sr=session_sr, eff_pan_law=eff_pan_law, pan_law_compensated=pan_law_compensated,
+        host_limits=host_limits, stage_bus_faders=stage_bus_faders, attenuate_only=attenuate_only,
+        strict_slot_a=strict_slot_a, allow_leaf_convergence=allow_leaf_convergence,
+        leaf_loader=leaf_loader, progress_cb=progress_cb, cancel_cb=cancel_cb,
     )
-    del allow_missing_donor  # Deprecated escape hatch retained for signature compatibility only.
-    ctx = _SolverContext(
-        order=order, audio_tracks=audio_tracks, outgoing=outgoing,
-        leaf_map=leaf_map, gains_map=gains_map, overrides_map=_parse_overrides_map(bus_fader_overrides),
-        session_sr=session_sr, pan_law_db=eff_pan_law, target_peak_db=target_peak_db,
-        target_rms_db=target_rms_db, stage_bus_faders=stage_bus_faders, attenuate_only=attenuate_only,
-        max_bus_fader_db=max_bus_fader_db, max_gain_db=max_gain_db,
-        downstream_trim_nodes=downstream_trim, terminal_nodes=terminal, post_terminal_nodes=post_terminal,
-        has_template_trims=has_trims, trim_policy=trim_policy,
-        silence_det=silence_det, cfg=cfg, leaf_loader=leaf_loader, progress_cb=progress_cb, cancel_cb=cancel_cb,
-        strict_slot_a=strict_slot_a,
-        allow_leaf_convergence=allow_leaf_convergence, pan_law_compensated=pan_law_compensated, limits=host_limits,
-    )
-    nodes, leaf_shift_db, passes = _solve_with_convergence(ctx)
+    ctx = _build_solver_context(mixer, audio_tracks, edges, order, cfg, build_opts)
+    nodes, leaf_shift_db, passes, had_missing = _solve_with_convergence(ctx)
     blocked = {name: n.slot_a_blocked_error for name, n in nodes.items() if n.slot_a_blocked_error}
-    if strict_slot_a and blocked:
-        raise ValueError(format_blocked_buses_error(blocked, slot_label=trim_policy.slot_label))
     val_rep = validate_signal_flow_balance(
         mixer, nodes, edges, attenuate_only=attenuate_only, stage_bus_faders=stage_bus_faders,
         passes=passes, leaf_fader_shift_db=leaf_shift_db, parallel_inf_db=host_limits.parallel_inf_db,
-        slot_label=trim_policy.slot_label,
+        slot_label=ctx.trim_policy.slot_label,
     )
-    return SignalFlowGraph(
-        session_sr, target_peak_db, target_rms_db, eff_pan_law, dbfs_conv,
+    graph = SignalFlowGraph(
+        session_sr, ctx.target_peak_db, ctx.target_rms_db, eff_pan_law, str(cfg.get("dbfs_convention", "standard")),
         order, nodes, edges, cycles, {}, round(leaf_shift_db, 1), blocked, val_rep.to_dict(),
-        pan_law_compensated=pan_law_compensated, slot_label=trim_policy.slot_label,
+        pan_law_compensated=pan_law_compensated, slot_label=ctx.trim_policy.slot_label,
     )
+    if cache_key is not None and not had_missing and not any(n.non_finite_error for n in nodes.values()):
+        store_cached_signal_flow(cache_key, graph)
+    if strict_slot_a and blocked:
+        raise ValueError(format_blocked_buses_error(blocked, slot_label=ctx.trim_policy.slot_label))
+    return graph

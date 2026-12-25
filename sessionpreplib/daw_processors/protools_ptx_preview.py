@@ -12,7 +12,11 @@ import numpy as np
 import soundfile as sf
 
 from ..models import SessionContext, TrackContext
-from ..signal_flow import resolve_effective_gain_mode, signal_flow_attenuate_only
+from ..signal_flow import (
+    leaf_file_signatures_from_entries,
+    resolve_effective_gain_mode,
+    signal_flow_attenuate_only,
+)
 from ..ptx import (
     AaxTrimAvailability,
     LeafAudioInput,
@@ -747,6 +751,7 @@ def preview_protools_signal_flow(
         allow_leaf_convergence=allow_convergence,
         leaf_loader=lambda name: _load_preview_leaf(name, leaf_entries, excluded),
         leaf_gains=leaf_gains,
+        leaf_file_signatures=leaf_file_signatures_from_entries(leaf_entries),
         bus_fader_overrides=bus_fader_overrides,
         preferred_trim_plugin=resolved_trim,
         allow_donorless_synthesis=allow_synth,

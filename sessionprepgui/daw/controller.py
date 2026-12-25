@@ -60,6 +60,7 @@ from sessionpreplib.signal_flow import (
     GAIN_MODE_TRIM_UNITY,
     TRACK_GAIN_METHOD_CLIP,
     TRACK_GAIN_METHOD_TRIM,
+    clear_signal_flow_cache,
     normalize_track_gain_method,
     planned_normalization_gains,
     resolve_effective_gain_mode,
@@ -81,7 +82,6 @@ from .banners import (
 )
 from .capabilities import (
     coerce_gui_daw_config,
-    format_stale_reasons_short,
     graph_has_full_fingerprints,
 )
 from .folder_tree_presenter import (
@@ -119,6 +119,7 @@ class SessionAssemblyController(QObject):
         on_capture_session_state: Callable[[], dict[str, Any]],
         on_enqueue_batch_item: Callable[[Any], bool],
         on_is_prepare_running: Callable[[], bool],
+        on_daw_ceiling_changed: Callable[[], Any] | None = None,
         playback: Any = None,
         parent: QObject | None = None,
     ) -> None:
@@ -128,6 +129,7 @@ class SessionAssemblyController(QObject):
         self._on_capture_session_state = on_capture_session_state
         self._on_enqueue_batch_item = on_enqueue_batch_item
         self._on_is_prepare_running = on_is_prepare_running
+        self._on_daw_ceiling_changed = on_daw_ceiling_changed
 
         self.check_worker: DawCheckWorker | None = None
         self.pending_after_check: Callable[[], None] | None = None
@@ -239,6 +241,7 @@ class SessionAssemblyController(QObject):
         self.page.set_leaf_balance_summary("")
         self._last_leaf_shift_db = 0.0
         self.page.edit_config_btn.setEnabled(False)
+        clear_signal_flow_cache()
         self.signal_flow_ctrl.clear_workspace()
         self.strip_ctrl.clear_workspace()
         self.page.right_stack.setCurrentIndex(_SETUP_RIGHT_PLACEHOLDER)
@@ -579,13 +582,8 @@ class SessionAssemblyController(QObject):
         if mode not in ("protools", "dawproject", "reaper", "logic", "studiopro", "cubase") or not isinstance(graph_dict, dict):
             self.page.set_leaf_balance_summary("")
             return
-        reasons = self.signal_flow_ctrl.active_graph_stale_reasons(graph_dict)
-        if reasons:
-            reason_label = format_stale_reasons_short(reasons) or "Preview out of date"
-            self.page.set_leaf_balance_summary(
-                f"\u2715  Signal Flow out of date ({reason_label} \u2014 Refresh in Signal Flow)",
-                stale=True,
-            )
+        if self.signal_flow_ctrl.active_graph_stale_reasons(graph_dict):
+            self.page.set_leaf_balance_summary("")
             return
         opts = self._active_mode_options(mode)
         uses_clip = (
@@ -1197,6 +1195,8 @@ class SessionAssemblyController(QObject):
             self._offline_ptx_ready = None
             self._dawproject_ready = None
             self._last_dawproject_audit_warnings = ()
+            if self._on_daw_ceiling_changed is not None:
+                self._on_daw_ceiling_changed()
             self.signal_flow_ctrl.on_daw_processor_changed()
             self.sync_protools_ui_mode()
             self.update_lifecycle_buttons()
@@ -1277,6 +1277,8 @@ class SessionAssemblyController(QObject):
         self._last_leaf_shift_db = 0.0
         self.page.clear_rollback_notice()
         self.page.set_dawproject_donor_warning("")
+        if self._on_daw_ceiling_changed is not None:
+            self._on_daw_ceiling_changed()
         self.signal_flow_ctrl.on_daw_processor_changed()
         self.sync_protools_ui_mode()
         self._refresh_offline_ptx_readiness()
@@ -1380,6 +1382,7 @@ class SessionAssemblyController(QObject):
 
     def _invalidate_active_template_cache(self) -> None:
         self.audit_ctrl.reset()
+        clear_signal_flow_cache()
         dp = self._state.active_daw_processor
         if dp is None:
             return
@@ -1626,6 +1629,9 @@ class SessionAssemblyController(QObject):
             transfer_manifest=deepcopy(source.transfer_manifest),
             output_tracks=list(source.output_tracks),
         )
+        dp_snap = snapshot.daw_state.get(processor.id)
+        if isinstance(dp_snap, dict):
+            dp_snap.pop("signal_flow", None)
         if self._shell.is_batch_mode():
             self._enqueue_batch_transfer(processor, snapshot, project_name)
             return

@@ -582,7 +582,12 @@ def _tracks_context_changed(
     *,
     gs_changed: bool,
 ) -> bool:
-    key = "tracks_source_hashes" if (gs_changed and "tracks_source_hashes" in saved_ctx) else "tracks_fingerprint"
+    rebalance_cfg_changed = (
+        ("fader_ceiling_db" in saved_ctx and saved_ctx.get("fader_ceiling_db") != current_ctx.get("fader_ceiling_db"))
+        or ("fader_headroom_db" in saved_ctx and saved_ctx.get("fader_headroom_db") != current_ctx.get("fader_headroom_db"))
+    )
+    use_source = (gs_changed or rebalance_cfg_changed) and "tracks_source_hashes" in saved_ctx
+    key = "tracks_source_hashes" if use_source else "tracks_fingerprint"
     saved_val = saved_ctx.get(key)
     cur_val = current_ctx.get(key)
     if saved_val is None:

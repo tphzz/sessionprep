@@ -22,6 +22,10 @@ if TYPE_CHECKING:
         trace_signal_flow_path,
         validate_signal_flow_balance,
     )
+    from .cache import (
+        clear_signal_flow_cache,
+        leaf_file_signatures_from_entries,
+    )
     from .math import (
         compute_bus_target_fader,
         compute_unconstrained_bus_gain,
@@ -116,6 +120,11 @@ _ANALYSIS_EXPORTS = frozenset({
     "compute_signal_flow_graph_layout",
     "trace_signal_flow_path",
     "validate_signal_flow_balance",
+})
+
+_CACHE_EXPORTS = frozenset({
+    "clear_signal_flow_cache",
+    "leaf_file_signatures_from_entries",
 })
 
 _MATH_EXPORTS = frozenset({
@@ -248,6 +257,7 @@ __all__ = [
     "VALID_GAIN_MODES",
     "VALID_TRACK_GAIN_METHODS",
     "build_signal_flow",
+    "clear_signal_flow_cache",
     "compute_bus_target_fader",
     "compute_signal_flow_graph_layout",
     "compute_unconstrained_bus_gain",
@@ -263,6 +273,7 @@ __all__ = [
     "has_active_non_trim_inserts",
     "has_non_trim_inserts",
     "inspect_track_slot1",
+    "leaf_file_signatures_from_entries",
     "matches_preferred_trim",
     "norm_zero",
     "normalize_track_gain_method",
@@ -290,6 +301,9 @@ def __getattr__(name: str) -> Any:
     if name in _MODELS_EXPORTS:
         from . import models
         val = getattr(models, name)
+    elif name in _CACHE_EXPORTS:
+        from . import cache
+        val = getattr(cache, name)
     elif name in _MATH_EXPORTS:
         from . import math
         val = getattr(math, name)

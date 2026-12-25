@@ -27,6 +27,7 @@ from ..signal_flow import (
     SignalFlowGraph,
     TrackStagingPlan,
     build_signal_flow,
+    leaf_file_signatures_from_entries,
     resolve_effective_gain_mode,
     signal_flow_attenuate_only,
 )
@@ -547,7 +548,9 @@ def _apply_signal_flow_and_trims(
         stage_bus_faders=eff_stage_buses, attenuate_only=attenuate_only,
         strict_slot_a=True, allow_leaf_convergence=allow_conv,
         leaf_loader=lambda nm: _load_transfer_leaf_audio(*leaf_entries[nm.lower()]) if nm.lower() in leaf_entries else None,
-        leaf_gains=leaf_gains, bus_fader_overrides=opts.bus_fader_overrides,
+        leaf_gains=leaf_gains,
+        leaf_file_signatures=leaf_file_signatures_from_entries(leaf_entries),
+        bus_fader_overrides=opts.bus_fader_overrides,
         progress_cb=sf_cb,
     )
     if progress is not None:

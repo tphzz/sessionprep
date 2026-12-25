@@ -115,6 +115,7 @@ class SessionPersistenceController(QObject):
         save_session_action: QAction,
         on_progress_owner: Callable[[], Any] | None = None,
         on_is_save_blocked: Callable[[], bool] | None = None,
+        on_rebalance_for_active_daw: Callable[[], Any] | None = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
@@ -131,6 +132,7 @@ class SessionPersistenceController(QObject):
         self._save_session_action = save_session_action
         self._on_progress_owner = on_progress_owner
         self._on_is_save_blocked = on_is_save_blocked
+        self._on_rebalance_for_active_daw = on_rebalance_for_active_daw
         self._pending_project_name: str = ""
 
         self.peak_build_worker: PeakBuildWorker | None = None
@@ -497,6 +499,7 @@ class SessionPersistenceController(QObject):
             groups={},
             detectors=pipeline.repair_verification.detectors + pipeline.session_detectors,
             processors=pipeline.audio_processors,
+            topology=data.get("topology"),
             daw_state=daw_state,
             prepare_state=prepare_state,
             transfer_manifest=data.get("transfer_manifest", []),
@@ -529,8 +532,6 @@ class SessionPersistenceController(QObject):
         self._table_ctrl.rebuild_track_table_rows(session.tracks)
         self._groups_ctrl.populate_groups_tab()
         self._groups_ctrl.populate_group_preset_combo()
-        self._table_ctrl.populate_table(session)
-        self._detail_ctrl.render_summary()
 
         app_cfg = self._state.config.get("app", {})
         layout_dir = restore_layout_sources(data, app_cfg.get("phase1_output_folder", "sp_01_tracklayout"))
@@ -541,6 +542,10 @@ class SessionPersistenceController(QObject):
             if data.get("output_tracks")
             else self._rebuild_output_tracks_from_layout(session, source_dir)
         )
+        if self._on_rebalance_for_active_daw is not None:
+            self._on_rebalance_for_active_daw()
+        self._table_ctrl.populate_table(session)
+        self._detail_ctrl.render_summary()
 
         self._restore_phase_tabs_and_daw(data, session)
         self._table_ctrl.auto_fit_track_table()

@@ -251,9 +251,10 @@ def test_reopened_group_edit_uses_the_selected_template_fader_ceiling(project, t
     save_session(str(saved), window.persistence_controller.capture_session_state())
     window.persistence_controller.restore_session_state(load_session(str(saved)))
     assert window.state.active_daw_processor.id == daw.id
-    # With 8 dB of headroom on a +6 dB console, the highest fader is -2 dB.
+    # With 8 dB of headroom on a +6 dB console, max(0.0, 6 - 8) floors at 0 dB unity
+    # (distinct from a +12 dB console's +4 dB ceiling target).
     for track, gain in zip(window.state.session.tracks, (-10.0, 0.0, 1.0)):
         track.processor_results["bimodal_normalize"].data["gain_db_individual"] = gain
     window.groups_controller.apply_linked_group_levels()
     assert [t.processor_results["bimodal_normalize"].data["fader_offset"]
-            for t in window.state.session.tracks] == pytest.approx([-2.0, -12.0, -13.0])
+            for t in window.state.session.tracks] == pytest.approx([0.0, -10.0, -11.0])

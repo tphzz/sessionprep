@@ -67,11 +67,12 @@ def _rebalance_and_anchor(
     shift = 0.0
     if headroom_db > 0 and eligible:
         highest_fader = max(-result.gain_db for _, result in eligible)
-        shift = max(0.0, highest_fader - (ceiling - headroom_db))
+        target_max_fader = max(0.0, ceiling - headroom_db)
+        shift = max(0.0, highest_fader - target_max_fader)
         if shift:
             log.debug(
-                "Fader rebalance (%s): shifted %.1f dB down (ceiling %.1f dB, headroom %.1f dB)",
-                proc_id, shift, ceiling, headroom_db,
+                "Fader rebalance (%s): shifted %.1f dB down (ceiling %.1f dB, headroom %.1f dB, target max %.1f dB)",
+                proc_id, shift, ceiling, headroom_db, target_max_fader,
             )
     for _, result in eligible:
         result.data["fader_offset"] = (-result.gain_db - shift) + 0.0

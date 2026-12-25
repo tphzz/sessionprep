@@ -6,6 +6,7 @@ from typing import Any
 from collections.abc import Callable
 
 from PySide6.QtCore import QObject, Signal, Slot
+from sessionpreplib.gain_staging import apply_group_gains, sync_output_track_gain_state
 from sessionpreplib.models import SessionContext
 from sessionpreplib.daw_processor import DawProcessor
 from sessionpreplib.daw_processors import create_runtime_daw_processors
@@ -100,6 +101,10 @@ class BatchManager(QObject):
                 self._current_session.config["_batch_transfer"] = True
                 self._current_dp = self._get_daw_processor(
                     item.daw_processor_id, self._current_session.config)
+                if self._current_dp is not None:
+                    self._rebalance_session_for_processor(
+                        self._current_session, self._current_dp, item.session_state,
+                    )
             except Exception as exc:
                 self._complete_item("Failed", f"Failed to prepare job: {exc}")
                 continue
@@ -276,6 +281,7 @@ class BatchManager(QObject):
             groups={},
             detectors=all_detectors,
             processors=all_processors,
+            topology=state_dict.get("topology"),
             daw_state=state_dict.get("daw_state", {}),
             prepare_state=state_dict.get("prepare_state", "none"),
             transfer_manifest=state_dict.get("transfer_manifest", []),
@@ -285,6 +291,33 @@ class BatchManager(QObject):
         )
         session.output_tracks = state_dict.get("output_tracks", [])
         return session
+
+    @staticmethod
+    def _rebalance_session_for_processor(
+        session: SessionContext,
+        dp: DawProcessor,
+        state_dict: dict[str, Any],
+    ) -> None:
+        ceiling = getattr(dp, "fader_ceiling_db", None)
+        if ceiling is None or isinstance(ceiling, bool):
+            return
+        session.config["_fader_ceiling_db"] = float(ceiling)
+        if not session.processors:
+            return
+        raw_groups = state_dict.get("session_groups") or ()
+        linked = {
+            str(g["name"])
+            for g in raw_groups
+            if isinstance(g, dict) and g.get("name") and g.get("gain_linked")
+        }
+        apply_group_gains(
+            session,
+            linked_groups=linked,
+            headroom_db=session.config.get("fader_headroom_db", 8.0),
+            anchor=session.config.get("anchor"),
+            allow_disk_reload=False,
+        )
+        sync_output_track_gain_state(session)
 
     def _get_daw_processor(self, dp_id: str, flat_config: dict[str, Any]) -> DawProcessor | None:
         processors = create_runtime_daw_processors(coerce_gui_daw_config(flat_config))

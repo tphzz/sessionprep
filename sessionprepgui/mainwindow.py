@@ -838,6 +838,7 @@ class SessionPrepWindow(QMainWindow):
             save_session_action=self._save_session_action,
             on_progress_owner=lambda: self._progress.owner,
             on_is_save_blocked=self._analysis_ctrl.is_save_blocked,
+            on_rebalance_for_active_daw=self._analysis_ctrl.rebalance_for_active_daw,
             parent=self,
         )
 
@@ -1030,6 +1031,9 @@ class SessionPrepWindow(QMainWindow):
             on_is_prepare_running=lambda: (
                 self._analysis_ctrl is not None and self._analysis_ctrl.is_prepare_running()
             ),
+            on_daw_ceiling_changed=(
+                self._analysis_ctrl.rebalance_for_active_daw if self._analysis_ctrl is not None else None
+            ),
             playback=self._playback,
             parent=self,
         )
@@ -1072,6 +1076,8 @@ class SessionPrepWindow(QMainWindow):
                 daw_ctrl.populate_daw_combo(preserved_dp.id)
             else:
                 self._state.active_daw_processor = preserved_dp
+                if self._analysis_ctrl is not None:
+                    self._analysis_ctrl.rebalance_for_active_daw()
                 daw_ctrl.signal_flow_ctrl.on_daw_processor_changed()
                 daw_ctrl.sync_protools_ui_mode()
                 daw_ctrl.update_lifecycle_buttons()
@@ -1295,6 +1301,8 @@ class SessionPrepWindow(QMainWindow):
         """Rebuild DAW processors and related Phase 3 UI from current config."""
         if self._daw_ctrl is not None:
             self._daw_ctrl.refresh_from_config()
+        elif self._analysis_ctrl is not None:
+            self._analysis_ctrl.rebalance_for_active_daw()
         self._update_tools_menu()
 
     @Slot(str)

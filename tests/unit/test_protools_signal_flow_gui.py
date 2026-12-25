@@ -797,11 +797,13 @@ def test_signal_flow_cross_daw_staleness_and_gain_staging_mode_mismatch_guard(qa
     state.gain_staging_mode = GAIN_STAGING_PRESERVE_MIX
     ctrl.on_balance_mode_changed()
 
-    # Switch back to MixA: stale banner MUST appear AND footer must warn out-of-date rather than bogus spread
+    # Switch back to MixA: stale banner MUST appear AND left Setup Table footer must hide rather than show bogus spread
     ctrl.page.daw_combo.setCurrentIndex(0)
     assert not ctrl.page.signal_flow_panel.stale_banner.isHidden()
     assert ctrl.signal_flow_ctrl.is_active_graph_mode_mismatched() is True
-    assert "out of date" in ctrl.page.setup_footer_label.text().lower()
+    assert "gain staging mode changed" in ctrl.page.signal_flow_panel._stale_lbl.text().lower()
+    assert ctrl.page.setup_footer_label.isHidden()
+    assert ctrl.page.setup_footer_label.text() == ""
 
     # Even if _stale_ids is cleared (simulating .spsession reload of a legacy Unity graph without preview_context)
     sf_a.pop("preview_context", None)
@@ -971,12 +973,14 @@ def test_authoritative_graph_keeps_launch_context_and_null_tpl_path_preserves_ot
     assert sf["preview_context"]["gain_staging_mode"] == GAIN_STAGING_UNITY
     assert not ctrl.page.signal_flow_panel.stale_banner.isHidden()
     assert ctrl._last_leaf_shift_db == 0.0
-    assert "gain staging mode changed" in ctrl.page.setup_footer_label.text().lower()
+    assert "gain staging mode changed" in ctrl.page.signal_flow_panel._stale_lbl.text().lower()
+    assert ctrl.page.setup_footer_label.isHidden()
 
     # Switching Track Gain Method mismatch copy
     method_ctx = {**ctrl.signal_flow_ctrl.current_preview_context(), "gain_mode": "trim_and_fader"}
     ctrl.signal_flow_ctrl.apply_authoritative_graph(sf, preview_context=method_ctx)
-    assert "track gain method changed" in ctrl.page.setup_footer_label.text().lower()
+    assert "track gain method changed" in ctrl.page.signal_flow_panel._stale_lbl.text().lower()
+    assert ctrl.page.setup_footer_label.isHidden()
 
     # Invalidation when active processor resolves no local template path must NOT evict unrelated DAW caches
     pt._is_blank_project = True

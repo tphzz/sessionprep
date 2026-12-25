@@ -730,6 +730,10 @@ class GroupsController(QObject):
         if not session:
             return
         if session.processors:
+            flat = self._state.flat_config()
+            session.config["_fader_ceiling_db"] = float(flat.get("_fader_ceiling_db", 12.0))
+            session.config["fader_headroom_db"] = flat.get("fader_headroom_db", 8.0)
+            session.config["anchor"] = flat.get("anchor")
             previous = [
                 (pr, pr.gain_db, pr.data.get("fader_offset", 0.0))
                 for t in session.tracks

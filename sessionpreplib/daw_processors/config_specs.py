@@ -808,8 +808,6 @@ def _first_daw_ceiling_for_spec(
                 if not str(item.get("template_path") or item.get("path") or "").strip():
                     continue
             raw = item.get("fader_ceiling_db", default_db)
-            if daw_id == "logic":
-                return float(raw) if isinstance(raw, (int, float)) else default_db
             return _coerce_ceiling(raw, default=default_db, max_db=max_db)
     blank_flag = flat_config.get(f"{daw_id}_enable_blank_project", True)
     return default_db if bool(blank_flag) else None
@@ -819,7 +817,7 @@ _DAW_CEILING_SPECS: tuple[tuple[str, float, float | None], ...] = (
     ("protools", 12.0, 12.0),
     ("dawproject", 6.0, 48.0),
     ("reaper", 12.0, None),
-    ("logic", 6.0, None),
+    ("logic", 6.0, 6.0),
     ("studiopro", 10.0, 10.0),
     ("cubase", 6.0, 12.0),
 )

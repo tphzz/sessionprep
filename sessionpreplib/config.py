@@ -480,9 +480,10 @@ ANALYSIS_PARAMS: list[ParamSpec] = [
         label="Fader headroom (dB)",
         description=(
             "Minimum dB of headroom to reserve at the top of the DAW fader "
-            "range for mixing moves. Fader offsets are shifted so the highest "
-            "fader stays this many dB below the DAW's fader ceiling. "
-            "Set to 0 to disable rebalancing."
+            "range for mixing moves. Fader offsets are shifted uniformly so the "
+            "highest fader stays at or below max(0.0 dB, ceiling − headroom) — "
+            "clamped at 0.0 dB unity on lower-ceiling DAWs (+6 dB) so the hottest "
+            "fader is never pulled below unity. Set to 0 to disable rebalancing."
         ),
     ),
 ]

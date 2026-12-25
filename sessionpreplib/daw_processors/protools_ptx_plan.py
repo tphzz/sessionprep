@@ -9,7 +9,11 @@ from pathlib import Path
 from typing import Any
 
 from ..models import SessionContext, TrackContext
-from ..signal_flow import resolve_effective_gain_mode, signal_flow_attenuate_only
+from ..signal_flow import (
+    leaf_file_signatures_from_entries,
+    resolve_effective_gain_mode,
+    signal_flow_attenuate_only,
+)
 from ptxlib.lowlevel import closest_pt_color_index
 from ..ptx import (
     AaxTrimAvailability,
@@ -337,6 +341,7 @@ def _compute_plan_signal_flow(
         allow_leaf_convergence=(eff_mode == GAIN_MODE_CLIP_AND_FADER and eff_stage_buses),
         leaf_loader=lambda name: load_preview_leaf(name, bundle.leaf_entries, bundle.excluded),
         leaf_gains=bundle.leaf_gains,
+        leaf_file_signatures=leaf_file_signatures_from_entries(bundle.leaf_entries),
         bus_fader_overrides=opts.bus_fader_overrides,
         preferred_trim_plugin=opts.preferred_trim_plugin,
         allow_donorless_synthesis=opts.allow_donorless_synthesis,

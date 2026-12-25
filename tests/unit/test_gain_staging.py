@@ -4,6 +4,7 @@ import html
 import json
 import math
 import re
+from typing import Any
 
 import numpy as np
 import pytest
@@ -242,3 +243,120 @@ def test_linked_and_bypassed_tracks_reach_receipts_and_manifest_with_one_headroo
     anchor_pipeline.plan(session, preserve_selections={track.filename for track in tracks})
     faders = [t.processor_results["bimodal_normalize"].data["fader_offset"] for t in tracks]
     assert faders == pytest.approx([0, 0, 7, 0, 0])
+
+
+@pytest.mark.parametrize("ceiling,headroom,gains,expected_shift,expected_faders", [
+    # +6 dB DAW with default 8 dB headroom floors target max fader at 0.0 dB unity (NOT -2.0 dB)
+    (6.0, 8.0, [-7.0, -3.0, 0.5], 7.0, [0.0, -4.0, -7.5]),
+    # Boosted-only tracks (raw faders <= 0 dB) receive 0.0 dB shift on +6 dB / 8 dB headroom
+    (6.0, 8.0, [2.0, 4.0], 0.0, [-2.0, -4.0]),
+    # Pro Tools (+12 dB) with 8 dB headroom keeps +4.0 dB max fader
+    (12.0, 8.0, [-7.0, -3.0], 3.0, [4.0, 0.0]),
+    # Studio Pro (+10 dB) with 8 dB headroom keeps +2.0 dB max fader
+    (10.0, 8.0, [-7.0, -3.0], 5.0, [2.0, -2.0]),
+    # Low headroom (+6 dB ceiling, 3 dB headroom) still caps at +3.0 dB
+    (6.0, 3.0, [-7.0, -3.0], 4.0, [3.0, -1.0]),
+    # Zero headroom disables rebalancing
+    (6.0, 0.0, [-7.0, -3.0], 0.0, [7.0, 3.0]),
+])
+def test_fader_rebalance_unity_floor_clamps_low_ceiling_daws_to_zero_db(
+    ceiling: float,
+    headroom: float,
+    gains: list[float],
+    expected_shift: float,
+    expected_faders: list[float],
+) -> None:
+    """_rebalance_and_anchor floors target max fader at max(0.0, ceiling - headroom_db)."""
+    from sessionpreplib.gain_staging import apply_group_gains
+    from sessionpreplib.models import GAIN_STAGING_PRESERVE_MIX, ProcessorResult
+
+    tracks = []
+    for idx, g in enumerate(gains):
+        tc = TrackContext(f"T{idx}.wav", "", None, 48000, 1, 4800, "24", "PCM_24", 0.1)
+        tc.processor_results["bimodal_normalize"] = ProcessorResult(
+            "bimodal_normalize", g, "Auto (Peak)", "Peak",
+            {"gain_db": g, "gain_db_individual": g, "fader_offset": -g},
+        )
+        tracks.append(tc)
+    session = SessionContext(
+        tracks=tracks,
+        config={"_fader_ceiling_db": ceiling, "fader_headroom_db": headroom},
+        processors=[PeakCappedRmsProcessor()],
+        gain_staging_mode=GAIN_STAGING_PRESERVE_MIX,
+    )
+    apply_group_gains(session, linked_groups=set(), headroom_db=headroom, anchor=None, allow_disk_reload=False)
+    assert session.gain_staging["bimodal_normalize"].fader_rebalance_shift == pytest.approx(expected_shift)
+    actual = [t.processor_results["bimodal_normalize"].data["fader_offset"] for t in tracks]
+    assert actual == pytest.approx(expected_faders)
+
+
+@pytest.mark.parametrize("gain_mode", [GAIN_MODE_CLIP_AND_FADER, "trim_and_fader"])
+def test_reaper_track_staging_clamps_fader_and_pulls_back_pre_gain_at_limits(tmp_path, gain_mode: str) -> None:
+    """resolve_reaper_track_staging clamps upper/lower faders, double saturation, baked bypass, and non-finite ceiling."""
+    from sessionpreplib.daw_processors.reaper_signal_flow import resolve_reaper_track_staging
+    from sessionpreplib.models import GAIN_STAGING_PRESERVE_MIX, ProcessorResult
+
+    wav = tmp_path / "Hot.wav"
+    sf.write(wav, np.zeros(4800), 48000, subtype="PCM_24")
+
+    def _run(gain_db: float, fader_off: float, ceiling: Any, *, baked: bool = False):
+        tc = TrackContext("Hot.wav", str(wav), None, 48000, 1, 4800, "24", "PCM_24", 0.1)
+        if baked:
+            tc.processed_filepath = str(wav)
+            tc.applied_processors = ["bimodal_normalize"]
+            tc.prepared_fader_db = fader_off
+        tc.processor_results["bimodal_normalize"] = ProcessorResult(
+            "bimodal_normalize", gain_db, "Auto (Peak)", "Peak",
+            {"gain_db": gain_db, "gain_db_individual": gain_db, "fader_offset": fader_off},
+        )
+        session = SessionContext(
+            tracks=[tc], config={}, prepare_state="ready" if baked else "none",
+            gain_staging_mode=GAIN_STAGING_PRESERVE_MIX,
+        )
+        return resolve_reaper_track_staging(session, tc, gain_mode=gain_mode, fader_ceiling_db=ceiling)
+
+    is_clip = gain_mode == GAIN_MODE_CLIP_AND_FADER
+    # 1. Upper fader clamp (+10.0 > +6.0 ceiling) pulls back pre-gain to preserve 0.0 dB net
+    p_hi = _run(-10.0, 10.0, 6.0)
+    pre_hi = p_hi.clip_gain_db if is_clip else p_hi.trim_gain_db
+    assert p_hi.fader_db == pytest.approx(6.0)
+    assert pre_hi == pytest.approx(-6.0)
+    assert pre_hi + p_hi.fader_db == pytest.approx(0.0)
+
+    # 2. Lower fader clamp (-150.0 < -144.0 floor) pulls back pre-gain to preserve -130.0 dB net
+    p_lo = _run(20.0, -150.0, 12.0)
+    pre_lo = p_lo.clip_gain_db if is_clip else p_lo.trim_gain_db
+    assert p_lo.fader_db == pytest.approx(-144.0)
+    assert pre_lo == pytest.approx(14.0)
+    assert pre_lo + p_lo.fader_db == pytest.approx(-130.0)
+
+    # 3. Double saturation (pre-gain hits +24 dB cap while fader hits -144 dB floor) stays finite & bounded
+    p_sat = _run(24.0, -200.0, 12.0)
+    assert p_sat.fader_db == pytest.approx(-144.0)
+
+    # 4. Non-finite/boolean ceiling safely falls back to 12.0 dB instead of bypassing clamp
+    for bad_ceil in (float("nan"), float("inf"), True):
+        p_bad = _run(-18.0, 18.0, bad_ceil)
+        assert p_bad.fader_db == pytest.approx(12.0)
+        assert (p_bad.clip_gain_db if is_clip else p_bad.trim_gain_db) == pytest.approx(-12.0)
+
+    # 5. Baked prepared track does not apply pre-gain clamp-and-pullback
+    p_baked = _run(-10.0, 4.0, 6.0, baked=True)
+    assert p_baked.clip_gain_db == 0.0 and p_baked.trim_gain_db == 0.0
+    assert p_baked.fader_db == pytest.approx(4.0)
+
+
+def test_logic_default_active_daw_ceiling_clamps_to_6db() -> None:
+    """default_active_daw_fader_ceiling_db clamps Logic Pro template ceilings to 6.0 dB."""
+    from sessionpreplib.daw_processors.config_specs import default_active_daw_fader_ceiling_db
+
+    cfg = {
+        "protools_enabled": False,
+        "dawproject_enabled": False,
+        "reaper_enabled": False,
+        "logic_enabled": True,
+        "logic_templates": [{"name": "Mix", "template_path": "/tmp/Mix.logicx", "fader_ceiling_db": 18.0}],
+    }
+    assert default_active_daw_fader_ceiling_db(cfg) == pytest.approx(6.0)
+    cfg["logic_templates"][0]["fader_ceiling_db"] = True
+    assert default_active_daw_fader_ceiling_db(cfg) == pytest.approx(6.0)

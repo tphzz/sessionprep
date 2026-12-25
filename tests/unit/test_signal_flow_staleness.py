@@ -1,4 +1,4 @@
-"""Regression tests for fingerprint-accurate Signal Flow staleness and red stale UI across all 4 surfaces."""
+"""Regression tests for fingerprint-accurate Signal Flow staleness and red stale UI across Phase 3."""
 
 from __future__ import annotations
 
@@ -145,7 +145,7 @@ def _make_two_track_env(
     return state, ctrl, pt, rf_id, ptxt
 
 
-def _assert_all_four_surfaces_red_stale(ctrl: SessionAssemblyController, expected_reason: str) -> None:
+def _assert_stale_surfaces_red(ctrl: SessionAssemblyController, expected_reason: str) -> None:
     tabs = ctrl.page.right_tabs
     panel = ctrl.page.signal_flow_panel
     assert is_tab_marked(tabs, 1) is True
@@ -158,9 +158,8 @@ def _assert_all_four_surfaces_red_stale(ctrl: SessionAssemblyController, expecte
     assert COLORS["problems"] in panel.stale_banner.styleSheet()
     assert expected_reason.lower() in panel._stale_lbl.text().lower()
     assert "refresh preview" not in panel._stale_lbl.text().lower()
-    assert not ctrl.page.setup_footer_label.isHidden()
-    assert "#ff8888" in ctrl.page.setup_footer_label.styleSheet()
-    assert expected_reason.lower() in ctrl.page.setup_footer_label.text().lower()
+    assert ctrl.page.setup_footer_label.isHidden()
+    assert ctrl.page.setup_footer_label.text() == ""
 
 
 def _assert_fresh_surfaces(ctrl: SessionAssemblyController, *, expect_blue_override: bool = False) -> None:
@@ -168,7 +167,6 @@ def _assert_fresh_surfaces(ctrl: SessionAssemblyController, *, expect_blue_overr
     panel = ctrl.page.signal_flow_panel
     assert panel.stale_banner.isHidden()
     assert "out of date" not in panel.status_pill.text().lower()
-    assert "#ff8888" not in ctrl.page.setup_footer_label.styleSheet()
     if expect_blue_override:
         assert is_tab_marked(tabs, 1) is True
         assert tab_marker_color(tabs, 1) == COLORS["information"]
@@ -177,10 +175,10 @@ def _assert_fresh_surfaces(ctrl: SessionAssemblyController, *, expect_blue_overr
         assert tab_marker_color(tabs, 1) is None
 
 
-def test_routing_delete_marks_all_four_surfaces_red_stale_and_suppresses_leaf_shift(
+def test_routing_delete_marks_red_stale_hides_left_footer_and_suppresses_leaf_shift(
     qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Deleting a track assignment turns all 4 Phase 3 surfaces red stale and zeroes stale leaf shift."""
+    """Deleting a track assignment turns Signal Flow surfaces red stale, hides left footer, and zeroes leaf shift."""
     state, ctrl, pt, _rf_id, _ptxt = _make_two_track_env(qapp, tmp_path, monkeypatch)
     try:
         _assert_fresh_surfaces(ctrl)
@@ -189,7 +187,7 @@ def test_routing_delete_marks_all_four_surfaces_red_stale_and_suppresses_leaf_sh
         ctrl._last_leaf_shift_db = -4.5
 
         ctrl.unassign_tracks(["Kick2.wav"])
-        _assert_all_four_surfaces_red_stale(ctrl, "Track routing changed")
+        _assert_stale_surfaces_red(ctrl, "Track routing changed")
         assert ctrl.signal_flow_ctrl.active_graph_stale_reasons() == ["routing"]
         assert ctrl._last_leaf_shift_db == 0.0
         assert TrackTableController._read_leaf_shift_db(
@@ -210,7 +208,7 @@ def test_exact_revert_clears_staleness_while_post_refresh_readd_marks_stale(
     _state, ctrl, _pt, rf_id, _ptxt = _make_two_track_env(qapp, tmp_path, monkeypatch)
     try:
         ctrl.unassign_tracks(["Kick2.wav"])
-        _assert_all_four_surfaces_red_stale(ctrl, "Track routing changed")
+        _assert_stale_surfaces_red(ctrl, "Track routing changed")
 
         # Drag exact same track back to exact same folder without refreshing -> clears automatically
         ctrl.assign_tracks_to_folder(["Kick2.wav"], rf_id)
@@ -225,7 +223,7 @@ def test_exact_revert_clears_staleness_while_post_refresh_readd_marks_stale(
 
         ctrl.assign_tracks_to_folder(["Kick2.wav"], rf_id)
         assert ctrl.signal_flow_ctrl.active_graph_stale_reasons() == ["routing"]
-        _assert_all_four_surfaces_red_stale(ctrl, "Track routing changed")
+        _assert_stale_surfaces_red(ctrl, "Track routing changed")
     finally:
         ctrl.dispose()
 
@@ -262,7 +260,7 @@ def test_gain_staging_mode_switch_never_auto_refreshes_and_reverts_cleanly(
         ctrl.page.right_tabs.setCurrentIndex(1)
         assert ctrl.signal_flow_ctrl.is_running() is False
         assert ctrl.signal_flow_ctrl.active_graph_stale_reasons() == ["gain_staging_mode"]
-        _assert_all_four_surfaces_red_stale(ctrl, "Gain Staging mode changed")
+        _assert_stale_surfaces_red(ctrl, "Gain Staging mode changed")
 
         # Switching to Off must also report strictly gain_staging_mode (no spurious daw_config/gain_mode noise)
         state.gain_staging_mode = GAIN_STAGING_OFF
@@ -270,7 +268,7 @@ def test_gain_staging_mode_switch_never_auto_refreshes_and_reverts_cleanly(
         apply_group_gains(state.session, linked_groups=set(), headroom_db=6.0, anchor=None, allow_disk_reload=False)
         ctrl.on_balance_mode_changed()
         assert ctrl.signal_flow_ctrl.active_graph_stale_reasons() == ["gain_staging_mode"]
-        _assert_all_four_surfaces_red_stale(ctrl, "Gain Staging mode changed")
+        _assert_stale_surfaces_red(ctrl, "Gain Staging mode changed")
 
         # Switching back to Preserve Mix restores exact gains -> clears staleness automatically
         state.gain_staging_mode = GAIN_STAGING_PRESERVE_MIX
@@ -299,20 +297,20 @@ def test_stale_red_dot_supersedes_blue_override_dot_hides_balance_banner_and_sur
 
         # Make stale via routing deletion: red dot supersedes blue, outdated balance_banner hides, Reset stays enabled
         ctrl.unassign_tracks(["Kick2.wav"])
-        _assert_all_four_surfaces_red_stale(ctrl, "Track routing changed")
+        _assert_stale_surfaces_red(ctrl, "Track routing changed")
         assert panel.balance_banner.isHidden()
         assert panel.reset_all_btn.isEnabled()
         assert "manual overrides preserved" in panel._stale_lbl.text().lower()
 
         # Toggling Active only while stale must keep red pill, red stale banner, and hidden balance_banner
         panel.active_only_cb.setChecked(False)
-        _assert_all_four_surfaces_red_stale(ctrl, "Track routing changed")
+        _assert_stale_surfaces_red(ctrl, "Track routing changed")
         assert panel.balance_banner.isHidden()
 
         # Cancelling Refresh mid-flight must restore previous graph still marked red stale
         ctrl.signal_flow_ctrl.compute_preview()
         ctrl.signal_flow_ctrl.cancel_preview(wait=True, restore_ui=True, user_initiated=True)
-        _assert_all_four_surfaces_red_stale(ctrl, "Track routing changed")
+        _assert_stale_surfaces_red(ctrl, "Track routing changed")
 
         # Refreshing recomputes cleanly and restores the blue manual-override dot + balance_banner
         ctrl.signal_flow_ctrl.compute_preview()
@@ -342,7 +340,7 @@ def test_persisted_fingerprints_survive_json_reload_and_legacy_graphs_flag_stale
         ctrl.signal_flow_ctrl._stale_ids.clear()
         ctrl.signal_flow_ctrl.sync_from_session()
         assert ctrl.signal_flow_ctrl.active_graph_stale_reasons() == ["routing"]
-        _assert_all_four_surfaces_red_stale(ctrl, "Track routing changed")
+        _assert_stale_surfaces_red(ctrl, "Track routing changed")
 
         # Restore routing, edit template mtime -> template staleness detected across reload
         dp_state["assignments"]["Kick2.wav"] = dp_state["folders"][0]["id"]
@@ -351,7 +349,7 @@ def test_persisted_fingerprints_survive_json_reload_and_legacy_graphs_flag_stale
         ctrl.signal_flow_ctrl._stale_ids.clear()
         ctrl.signal_flow_ctrl.sync_from_session()
         assert ctrl.signal_flow_ctrl.active_graph_stale_reasons() == ["template"]
-        _assert_all_four_surfaces_red_stale(ctrl, "DAW template changed")
+        _assert_stale_surfaces_red(ctrl, "DAW template changed")
 
         # Legacy graph without routing_fingerprint / tracks_fingerprint still marks stale on unassign
         sf = dp_state["signal_flow"]
@@ -362,7 +360,7 @@ def test_persisted_fingerprints_survive_json_reload_and_legacy_graphs_flag_stale
         ctrl.signal_flow_ctrl.sync_from_session()
         _assert_fresh_surfaces(ctrl)
         ctrl.unassign_tracks(["Kick2.wav"])
-        _assert_all_four_surfaces_red_stale(ctrl, "Track routing changed")
+        _assert_stale_surfaces_red(ctrl, "Track routing changed")
     finally:
         ctrl.dispose()
 
@@ -463,10 +461,10 @@ def test_format_stale_reasons_short_and_live_window_setup_table_shift_suppressio
         dispose_window(win)
 
 
-def test_duplicate_assigned_track_marks_all_four_surfaces_stale_while_unassigned_stays_fresh(
+def test_duplicate_assigned_track_marks_stale_while_unassigned_stays_fresh(
     qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Duplicating an assigned track renames it and marks all 4 surfaces red stale; unassigned duplicates stay fresh."""
+    """Duplicating an assigned track renames it and marks Signal Flow red stale; unassigned duplicates stay fresh."""
     state, ctrl, pt, _rf_id, _ptxt = _make_two_track_env(qapp, tmp_path, monkeypatch)
     assert state.session is not None
     try:
@@ -481,14 +479,14 @@ def test_duplicate_assigned_track_marks_all_four_surfaces_stale_while_unassigned
         assert ctrl.signal_flow_ctrl.is_active_graph_stale() is False
         _assert_fresh_surfaces(ctrl)
 
-        # Duplicating assigned Kick1 renames Kick1 -> Kick1-[1] and must mark all 4 surfaces red stale in lockstep
+        # Duplicating assigned Kick1 renames Kick1 -> Kick1-[1] and must mark Signal Flow red stale in lockstep
         sf = state.session.daw_state[pt.id]["signal_flow"]
         sf["leaf_fader_shift_db"] = -4.0
         ctrl._last_leaf_shift_db = -4.0
         ctrl.duplicate_transfer_entry("Kick1.wav")
         assert ctrl.signal_flow_ctrl.active_graph_stale_reasons() == ["track_gains"]
         assert ctrl._last_leaf_shift_db == 0.0
-        _assert_all_four_surfaces_red_stale(ctrl, "Track gains or repairs changed")
+        _assert_stale_surfaces_red(ctrl, "Track gains or repairs changed")
     finally:
         ctrl.dispose()
 
@@ -545,7 +543,7 @@ def test_blank_project_group_change_marks_red_stale_instead_of_wiping_signal_flo
         assert state.session.daw_state["reaper_blank"].get("signal_flow") is not None
         assert ctrl.page.signal_flow_panel.stack.currentIndex() == 3
         assert ctrl.signal_flow_ctrl.active_graph_stale_reasons() == ["routing"]
-        _assert_all_four_surfaces_red_stale(ctrl, "Track routing changed")
+        _assert_stale_surfaces_red(ctrl, "Track routing changed")
 
         # Clicking Signal Flow tab must NOT auto-launch SignalFlowWorker
         ctrl.page.right_tabs.setCurrentIndex(1)
@@ -566,7 +564,7 @@ def test_pending_repairs_stale_prepare_and_missing_wav_mark_stale_without_crashi
         tc.repair_recipe = RepairRecipe(dc_remove=True)
         ctrl.on_prepare_state_changed()
         assert ctrl.signal_flow_ctrl.active_graph_stale_reasons() == ["track_gains"]
-        _assert_all_four_surfaces_red_stale(ctrl, "Track gains or repairs changed")
+        _assert_stale_surfaces_red(ctrl, "Track gains or repairs changed")
 
         # Revert repair recipe -> clears cleanly
         tc.repair_recipe = RepairRecipe()
@@ -580,7 +578,7 @@ def test_pending_repairs_stale_prepare_and_missing_wav_mark_stale_without_crashi
         state.session.prepare_state = "stale"
         ctrl.on_prepare_state_changed()
         assert ctrl.signal_flow_ctrl.active_graph_stale_reasons() == ["track_gains"]
-        _assert_all_four_surfaces_red_stale(ctrl, "Track gains or repairs changed")
+        _assert_stale_surfaces_red(ctrl, "Track gains or repairs changed")
 
         # 3. Missing WAV on disk (resolve_transfer_audio raises ValueError)
         tc.processed_filepath = None
@@ -588,7 +586,7 @@ def test_pending_repairs_stale_prepare_and_missing_wav_mark_stale_without_crashi
         Path(tc.filepath).unlink()
         ctrl.signal_flow_ctrl.recheck_staleness()
         assert ctrl.signal_flow_ctrl.active_graph_stale_reasons() == ["track_gains"]
-        _assert_all_four_surfaces_red_stale(ctrl, "Track gains or repairs changed")
+        _assert_stale_surfaces_red(ctrl, "Track gains or repairs changed")
     finally:
         ctrl.dispose()
 
@@ -652,13 +650,13 @@ def test_bus_override_edits_do_not_flash_red_dot_and_reset_while_stale_does_not_
 
         # Make stale via routing deletion, then click Reset -> clears overrides without launching worker!
         ctrl.unassign_tracks(["Kick2.wav"])
-        _assert_all_four_surfaces_red_stale(ctrl, "Track routing changed")
+        _assert_stale_surfaces_red(ctrl, "Track routing changed")
         assert ctrl.page.signal_flow_panel.reset_all_btn.isEnabled()
         ctrl.signal_flow_ctrl.reset_all_overrides()
         assert not state.session.daw_state[pt.id].get("bus_fader_overrides")
         assert ctrl.signal_flow_ctrl.is_running() is False
         assert not ctrl.page.signal_flow_panel.reset_all_btn.isEnabled()
-        _assert_all_four_surfaces_red_stale(ctrl, "Track routing changed")
+        _assert_stale_surfaces_red(ctrl, "Track routing changed")
         assert "manual overrides preserved" not in ctrl.page.signal_flow_panel._stale_lbl.text().lower()
     finally:
         ctrl.dispose()
@@ -702,3 +700,330 @@ def test_rms_measurement_config_keys_partial_saved_ctx_and_stage_bus_faders_togg
         assert ctrl.signal_flow_ctrl.active_graph_stale_reasons() == []
     finally:
         ctrl.dispose()
+
+
+def test_daw_switch_rebalances_faders_preserves_prepare_ready_and_roundtrips_fresh(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Switching Pro Tools (+12 dB) -> Cubase (+6 dB) -> Pro Tools rebalances faders, keeps Prepare ready, and stays fresh."""
+    from copy import deepcopy
+    from sessionpreplib.processors.peak_capped_rms import PeakCappedRmsProcessor
+
+    win = SessionPrepWindow()
+    try:
+        ptxt = tmp_path / "Mix.ptxt"
+        ptxt.write_bytes(_build_nested_folder_ptx(folder_has_input=True))
+        ptx_ref = PtxSession.from_bytes(ptxt.read_bytes())
+        rf_id = ptx_ref.track_by_name("KIK").uuid_braced
+        monkeypatch.setattr(ProToolsDawProcessor, "resolve_template_ptxt_path", lambda _self: ptxt)
+
+        daws = win.state.config["config_presets"]["Default"]["daw_processors"]
+        daws["protools"]["protools_enabled"] = True
+        daws["protools"]["protools_templates"] = [{"group": "Templates", "name": "Mix", "ptxt_path": str(ptxt), "fader_ceiling_db": 12.0}]
+        daws["cubase"]["cubase_enabled"] = True
+        daws["cubase"]["cubase_enable_blank_project"] = True
+
+        sr = 48000
+        wav1, wav2 = tmp_path / "Vocoder.wav", tmp_path / "BassDrum.wav"
+        sig = _sustained_tone(sr, 0.25, 0.35)
+        sf.write(wav1, sig, sr, subtype="PCM_24")
+        sf.write(wav2, sig, sr, subtype="PCM_24")
+        t1 = TrackContext("Vocoder.wav", str(wav1), None, sr, 1, len(sig), "24", "PCM_24", 0.25)
+        t2 = TrackContext("BassDrum.wav", str(wav2), None, sr, 1, len(sig), "24", "PCM_24", 0.25)
+        t1.processor_results["bimodal_normalize"] = ProcessorResult(
+            "bimodal_normalize", -7.0, "Auto (Peak)", "Peak",
+            {"gain_db": -7.0, "gain_db_individual": -7.0, "fader_offset": 4.0},
+        )
+        t2.processor_results["bimodal_normalize"] = ProcessorResult(
+            "bimodal_normalize", -3.0, "Auto (Peak)", "Peak",
+            {"gain_db": -3.0, "gain_db_individual": -3.0, "fader_offset": 0.0},
+        )
+        proc = PeakCappedRmsProcessor()
+        proc.configure({})
+        win.state.gain_staging_mode = GAIN_STAGING_PRESERVE_MIX
+        win.state.session = SessionContext(
+            tracks=[t1, t2],
+            output_tracks=[deepcopy(t1), deepcopy(t2)],
+            config={"_use_processed": False, "_fader_ceiling_db": 12.0, "fader_headroom_db": 8.0},
+            processors=[proc],
+            project_name="Song",
+            prepare_state="ready",
+            transfer_manifest=[
+                TransferEntry("Vocoder.wav", "Vocoder.wav", "Vocoder"),
+                TransferEntry("BassDrum.wav", "BassDrum.wav", "BassDrum"),
+            ],
+            gain_staging_mode=GAIN_STAGING_PRESERVE_MIX,
+        )
+        win.state.current_track = t2
+        daw_ctrl = win.daw_controller
+        daw_ctrl.configure_daw_processors()
+        daw_ctrl.populate_daw_combo("protools_0")
+        pt = daw_ctrl.signal_flow_ctrl.active_protools_processor()
+        assert pt is not None
+        win.state.session.daw_state[pt.id] = {
+            "folders": [{"id": rf_id, "name": "KIK", "folder_type": "routing", "parent_id": None, "index": 0}],
+            "assignments": {"Vocoder.wav": rf_id, "BassDrum.wav": rf_id},
+        }
+        daw_ctrl.sync_protools_ui_mode()
+        daw_ctrl.signal_flow_ctrl.compute_preview()
+        _pump_until_idle(qapp, daw_ctrl)
+        assert daw_ctrl.signal_flow_ctrl.active_graph_stale_reasons() == []
+        assert t1.processor_results["bimodal_normalize"].data["fader_offset"] == pytest.approx(4.0)
+        assert t2.processor_results["bimodal_normalize"].data["fader_offset"] == pytest.approx(0.0)
+
+        # Switch to Cubase Blank (+6.0 dB ceiling -> unity floor 0.0 dB: Vocoder=0.0, BassDrum=-4.0)
+        daw_ctrl.populate_daw_combo("cubase_blank")
+        assert win.state.session.prepare_state == "ready"
+        assert t1.processor_results["bimodal_normalize"].data["fader_offset"] == pytest.approx(0.0)
+        assert t2.processor_results["bimodal_normalize"].data["fader_offset"] == pytest.approx(-4.0)
+        assert win.state.session.output_tracks[1].processor_results["bimodal_normalize"].data["fader_offset"] == pytest.approx(-4.0)
+        assert daw_ctrl.page.setup_table.item(1, 5).text() == "-4.0 dB"  # type: ignore[union-attr]
+
+        # Switch back to Pro Tools (+12.0 dB ceiling): exact faders restored & cached Signal Flow stays 100% FRESH
+        daw_ctrl.populate_daw_combo("protools_0")
+        assert win.state.session.prepare_state == "ready"
+        assert t1.processor_results["bimodal_normalize"].data["fader_offset"] == pytest.approx(4.0)
+        assert t2.processor_results["bimodal_normalize"].data["fader_offset"] == pytest.approx(0.0)
+        assert daw_ctrl.page.setup_table.item(1, 5).text() == "0.0 dB"  # type: ignore[union-attr]
+        assert daw_ctrl.signal_flow_ctrl.active_graph_stale_reasons() == []
+
+        # Editing fader_headroom_db reports clean single reason ["daw_config"] (no duplicate "track_gains")
+        saved_ctx = win.state.session.daw_state[pt.id]["signal_flow"]["preview_context"]
+        win.state.session_overrides["analysis.fader_headroom_db"] = 4.0
+        win._analysis_ctrl.rebalance_for_active_daw()  # type: ignore[union-attr]
+        cur_ctx = daw_ctrl.signal_flow_ctrl.current_preview_context()
+        assert signal_flow_staleness_reasons({"preview_context": saved_ctx}, cur_ctx) == ["daw_config"]
+    finally:
+        dispose_window(win)
+
+
+def test_prefs_ceiling_edit_before_phase3_spsession_reload_and_batch_rebalance(
+    qapp: QApplication, tmp_path: Path,
+) -> None:
+    """Rebalance fires before Phase 3 materialization, on .spsession restore, and during Batch rehydration."""
+    from copy import deepcopy
+    from sessionpreplib.daw_processors.cubase import CubaseDawProcessor
+    from sessionpreplib.processors.peak_capped_rms import PeakCappedRmsProcessor
+    from sessionprepgui.batch.manager import BatchManager
+
+    win = SessionPrepWindow()
+    try:
+        win._ensure_phase2()
+        assert win._daw_ctrl is None  # Phase 3 NOT materialized yet!
+        sr = 48000
+        wav = tmp_path / "Hot.wav"
+        sf.write(wav, _sustained_tone(sr, 0.2, 0.35), sr, subtype="PCM_24")
+        tc = TrackContext("Hot.wav", str(wav), None, sr, 1, 9600, "24", "PCM_24", 0.2)
+        tc.processor_results["bimodal_normalize"] = ProcessorResult(
+            "bimodal_normalize", -7.0, "Auto (Peak)", "Peak",
+            {"gain_db": -7.0, "gain_db_individual": -7.0, "fader_offset": 4.0},
+        )
+        win.state.session = SessionContext(
+            tracks=[tc],
+            output_tracks=[deepcopy(tc)],
+            config={"_fader_ceiling_db": 12.0, "fader_headroom_db": 8.0},
+            processors=[PeakCappedRmsProcessor()],
+            gain_staging_mode=GAIN_STAGING_PRESERVE_MIX,
+        )
+        # Disable Pro Tools / DAWproject / REAPER so first enabled DAW is Cubase Blank (+6 dB)
+        daws = win.state.config["config_presets"]["Default"]["daw_processors"]
+        for k in ("protools", "dawproject", "reaper", "logic", "studiopro"):
+            daws[k][f"{k}_enabled"] = False
+        daws["cubase"]["cubase_enabled"] = True
+        daws["cubase"]["cubase_enable_blank_project"] = True
+        win._refresh_daw_processors_from_config()
+        assert win._daw_ctrl is None
+        assert tc.processor_results["bimodal_normalize"].data["fader_offset"] == pytest.approx(0.0)
+
+        # BatchManager rehydration rebalances queued session to target DAW's ceiling (+6 dB) with linked groups
+        tc_b1 = TrackContext("B1.wav", str(wav), None, sr, 1, 9600, "24", "PCM_24", 0.2, group="Kick")
+        tc_b2 = TrackContext("B2.wav", str(wav), None, sr, 1, 9600, "24", "PCM_24", 0.2, group="Kick")
+        tc_b1.processor_results["bimodal_normalize"] = ProcessorResult(
+            "bimodal_normalize", -7.0, "Auto (Peak)", "Peak",
+            {"gain_db": -7.0, "gain_db_individual": -7.0, "fader_offset": 4.0},
+        )
+        tc_b2.processor_results["bimodal_normalize"] = ProcessorResult(
+            "bimodal_normalize", -2.0, "Auto (Peak)", "Peak",
+            {"gain_db": -2.0, "gain_db_individual": -2.0, "fader_offset": -1.0},
+        )
+        batch_sess = SessionContext(
+            tracks=[tc_b1, tc_b2],
+            output_tracks=[deepcopy(tc_b1), deepcopy(tc_b2)],
+            config={"_fader_ceiling_db": 12.0, "fader_headroom_db": 8.0},
+            processors=[PeakCappedRmsProcessor()],
+            gain_staging_mode=GAIN_STAGING_PRESERVE_MIX,
+        )
+        cb = CubaseDawProcessor(is_blank_project=True)
+        BatchManager._rebalance_session_for_processor(
+            batch_sess, cb, {"session_groups": [{"name": "Kick", "gain_linked": True}]},
+        )
+        # Linked Kick group takes -7.0 dB for both; +6 dB Cubase ceiling floors both faders at 0.0 dB
+        assert tc_b1.processor_results["bimodal_normalize"].data["fader_offset"] == pytest.approx(0.0)
+        assert tc_b2.processor_results["bimodal_normalize"].data["fader_offset"] == pytest.approx(0.0)
+        assert batch_sess.output_tracks[1].processor_results["bimodal_normalize"].data["fader_offset"] == pytest.approx(0.0)
+    finally:
+        dispose_window(win)
+
+
+def test_failed_transfer_does_not_stamp_stale_preview_as_authoritative(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When transfer() strips pre-existing signal_flow and fails early, stale preview is NOT stamped as fresh."""
+    state, ctrl, pt, _rf_id, _ptxt = _make_two_track_env(qapp, tmp_path, monkeypatch)
+    assert state.session is not None
+    try:
+        # Make existing preview stale via routing edit
+        ctrl.unassign_tracks(["Kick2.wav"])
+        assert ctrl.signal_flow_ctrl.active_graph_stale_reasons() == ["routing"]
+        old_ctx = dict(state.session.daw_state[pt.id]["signal_flow"]["preview_context"])
+
+        # Intercept _do_transfer (with run_daw_check_then invoking its callback) to inspect snapshot directly
+        captured_snap: list[SessionContext] = []
+        monkeypatch.setattr(ctrl, "run_daw_check_then", lambda _proc, cb: cb())
+        monkeypatch.setattr(ctrl, "_do_transfer", lambda _p, _src, snap: captured_snap.append(snap))
+        ctrl.page.project_name_edit.setText("FailSong")
+        ctrl.transfer()
+        assert len(captured_snap) == 1
+        snap = captured_snap[0]
+        assert "signal_flow" not in snap.daw_state[pt.id]
+
+        # Simulate worker failing before writing a new signal_flow onto snap
+        class _FakeWorker:
+            _origin_session = state.session
+            _processor = pt
+            _session = snap
+            _preview_context = ctrl.signal_flow_ctrl.current_preview_context()
+
+        ctrl._sync_transfer_signal_flow_and_rollback(_FakeWorker(), [])
+        # Original stale preview context must remain untouched & still flagged stale!
+        assert state.session.daw_state[pt.id]["signal_flow"]["preview_context"] == old_ctx
+        assert ctrl.signal_flow_ctrl.active_graph_stale_reasons() == ["routing"]
+    finally:
+        ctrl.dispose()
+
+
+def test_spsession_restore_heals_stale_daw_ceiling_faders_and_populates_gain_staging(
+    qapp: QApplication, tmp_path: Path,
+) -> None:
+    """Loading a .spsession saved with stale Pro Tools faders onto a +6 dB Cubase target heals faders & gain_staging."""
+    from copy import deepcopy
+
+    win = SessionPrepWindow()
+    try:
+        win._ensure_phase2()
+        daws = win.state.config["config_presets"]["Default"]["daw_processors"]
+        daws["cubase"]["cubase_enabled"] = True
+        daws["cubase"]["cubase_enable_blank_project"] = True
+
+        sr = 48000
+        wav = tmp_path / "Vocoder.wav"
+        sig = _sustained_tone(sr, 0.25, 0.35)
+        sf.write(wav, sig, sr, subtype="PCM_24")
+        tc = TrackContext("Vocoder.wav", str(wav), None, sr, 1, len(sig), "24", "PCM_24", 0.25)
+        # Saved with stale Pro Tools (+12 dB ceiling -> +4.0 dB) fader offset despite active Cubase (+6 dB) target
+        tc.processor_results["bimodal_normalize"] = ProcessorResult(
+            "bimodal_normalize", -7.0, "Auto (Peak)", "Peak",
+            {"gain_db": -7.0, "gain_db_individual": -7.0, "fader_offset": 4.0},
+        )
+        saved_data = {
+            "source_dir": str(tmp_path),
+            "active_config_preset": "Default",
+            "session_config": win.state.effective_session_config(),
+            "session_config_overrides": {},
+            "session_groups": [],
+            "daw_state": {},
+            "active_daw_processor_id": "cubase_blank",
+            "tracks": [tc],
+            "output_tracks": [deepcopy(tc)],
+            "transfer_manifest": [TransferEntry("Vocoder.wav", "Vocoder.wav", "Vocoder")],
+            "base_transfer_manifest": [TransferEntry("Vocoder.wav", "Vocoder.wav", "Vocoder")],
+            "prepare_state": "ready",
+            "gain_staging_mode": GAIN_STAGING_PRESERVE_MIX,
+            "project_name": "HealedSong",
+        }
+        assert win._persistence_ctrl is not None
+        assert win._persistence_ctrl.restore_session_state(saved_data) is True
+        restored = win.state.session
+        assert restored is not None
+        assert restored.prepare_state == "ready"
+        assert "bimodal_normalize" in restored.gain_staging
+        assert restored.gain_staging["bimodal_normalize"].fader_rebalance_shift == pytest.approx(7.0)
+        assert restored.tracks[0].processor_results["bimodal_normalize"].data["fader_offset"] == pytest.approx(0.0)
+        assert restored.output_tracks[0].processor_results["bimodal_normalize"].data["fader_offset"] == pytest.approx(0.0)
+        assert win.daw_controller.page.setup_table.item(0, 5).text() == "0.0 dB"  # type: ignore[union-attr]
+    finally:
+        dispose_window(win)
+
+
+def test_split_topology_output_tracks_rebalance_on_spsession_reload_and_batch_rehydrate(
+    qapp: QApplication, tmp_path: Path,
+) -> None:
+    """Phase 1 split-stereo output_tracks (Guitar_LR -> Guitar_L/R) rebalance on both .spsession reload and Batch."""
+    from sessionpreplib.daw_processors.cubase import CubaseDawProcessor
+    from sessionpreplib.topology import TopologyEntry, TopologyMapping, TopologySource, extract_channel
+    from sessionprepgui.batch.manager import BatchManager
+
+    win = SessionPrepWindow()
+    try:
+        win._ensure_phase2()
+        daws = win.state.config["config_presets"]["Default"]["daw_processors"]
+        daws["cubase"]["cubase_enabled"] = True
+        daws["cubase"]["cubase_enable_blank_project"] = True
+
+        sr = 48000
+        src_wav = tmp_path / "Guitar_LR.wav"
+        left_wav = tmp_path / "Guitar_L.wav"
+        sig = _sustained_tone(sr, 0.2, 0.35)
+        sf.write(src_wav, sig, sr, subtype="PCM_24")
+        sf.write(left_wav, sig, sr, subtype="PCM_24")
+
+        src_tc = TrackContext("Guitar_LR.wav", str(src_wav), None, sr, 2, len(sig), "24", "PCM_24", 0.2)
+        src_tc.processor_results["bimodal_normalize"] = ProcessorResult(
+            "bimodal_normalize", -7.0, "Auto (Peak)", "Peak",
+            {"gain_db": -7.0, "gain_db_individual": -7.0, "fader_offset": 4.0},
+        )
+        out_tc = TrackContext("Guitar_L.wav", str(left_wav), None, sr, 1, len(sig), "24", "PCM_24", 0.2)
+        out_tc.processor_results["bimodal_normalize"] = ProcessorResult(
+            "bimodal_normalize", -7.0, "Auto (Peak)", "Peak",
+            {"gain_db": -7.0, "gain_db_individual": -7.0, "fader_offset": 4.0},
+        )
+        topo = TopologyMapping(entries=[
+            TopologyEntry(
+                output_filename="Guitar_L.wav",
+                output_channels=1,
+                sources=[TopologySource(input_filename="Guitar_LR.wav", routes=extract_channel(0))],
+            )
+        ])
+        saved_data = {
+            "source_dir": str(tmp_path),
+            "active_config_preset": "Default",
+            "session_config": win.state.effective_session_config(),
+            "session_config_overrides": {},
+            "session_groups": [],
+            "daw_state": {},
+            "active_daw_processor_id": "cubase_blank",
+            "topology": topo,
+            "tracks": [src_tc],
+            "output_tracks": [out_tc],
+            "transfer_manifest": [TransferEntry("Guitar_L.wav", "Guitar_L.wav", "Guitar_L")],
+            "base_transfer_manifest": [TransferEntry("Guitar_L.wav", "Guitar_L.wav", "Guitar_L")],
+            "prepare_state": "ready",
+            "gain_staging_mode": GAIN_STAGING_PRESERVE_MIX,
+            "project_name": "SplitSong",
+        }
+        assert win._persistence_ctrl is not None
+        assert win._persistence_ctrl.restore_session_state(saved_data) is True
+        restored = win.state.session
+        assert restored is not None and restored.topology is topo
+        assert restored.output_tracks[0].processor_results["bimodal_normalize"].data["fader_offset"] == pytest.approx(0.0)
+
+        # Reset stale +4.0 dB fader and verify BatchManager._rehydrate_session preserves topology & rebalances split output
+        src_tc.processor_results["bimodal_normalize"].data["fader_offset"] = 4.0
+        out_tc.processor_results["bimodal_normalize"].data["fader_offset"] = 4.0
+        mgr = BatchManager(win)
+        batch_sess = mgr._rehydrate_session(saved_data)
+        assert batch_sess.topology is topo
+        BatchManager._rebalance_session_for_processor(batch_sess, CubaseDawProcessor(is_blank_project=True), saved_data)
+        assert batch_sess.output_tracks[0].processor_results["bimodal_normalize"].data["fader_offset"] == pytest.approx(0.0)
+    finally:
+        dispose_window(win)

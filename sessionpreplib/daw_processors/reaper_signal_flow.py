@@ -33,6 +33,7 @@ from ..signal_flow import (
     TrimPluginInfo,
     TrimPolicyConfig,
     build_signal_flow,
+    leaf_file_signatures_from_entries,
     normalize_track_gain_method,
     resolve_effective_gain_mode,
     resolve_track_staging,
@@ -109,20 +110,39 @@ def reaper_strip_silence_config_params() -> list[ParamSpec]:
     return build_strip_silence_params("reaper_strip_")
 
 
+def _finite_bound(value: Any, default: float, *, lo: float | None = None, hi: float | None = None) -> float:
+    if isinstance(value, bool):
+        return default
+    try:
+        fv = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if not math.isfinite(fv):
+        return default
+    if lo is not None:
+        fv = max(lo, fv)
+    if hi is not None:
+        fv = min(hi, fv)
+    return fv
+
+
 def reaper_host_limits(
     fader_ceiling_db: float = 12.0,
     *,
     leaf_trim_min_db: float | None = None,
     leaf_trim_max_db: float | None = None,
 ) -> HostGainLimits:
-    """Build REAPER ``HostGainLimits`` with per-template fader ceiling and Trim bounds."""
+    """Build REAPER ``HostGainLimits`` with sanitized per-template fader ceiling and Trim bounds."""
+    ceil = _finite_bound(fader_ceiling_db, 12.0, lo=0.0, hi=48.0)
+    lt_min = JSFX_VOLUME_MIN_DB if leaf_trim_min_db is None else _finite_bound(leaf_trim_min_db, JSFX_VOLUME_MIN_DB)
+    lt_max = JSFX_VOLUME_MAX_DB if leaf_trim_max_db is None else _finite_bound(leaf_trim_max_db, JSFX_VOLUME_MAX_DB)
     return HostGainLimits(
         fader_min_db=-144.0,
-        fader_max_db=float(fader_ceiling_db),
+        fader_max_db=ceil,
         clip_gain_min_db=-144.0,
         clip_gain_max_db=24.0,
-        leaf_trim_min_db=JSFX_VOLUME_MIN_DB if leaf_trim_min_db is None else float(leaf_trim_min_db),
-        leaf_trim_max_db=JSFX_VOLUME_MAX_DB if leaf_trim_max_db is None else float(leaf_trim_max_db),
+        leaf_trim_min_db=lt_min,
+        leaf_trim_max_db=lt_max,
         leaf_shift_floor_db=-136.0,
         parallel_inf_db=-140.0,
     )
@@ -155,6 +175,27 @@ def resolve_reaper_track_staging(
             clip_gain_db=0.0,
             trim_gain_db=0.0,
             fader_db=0.0,
+            baked_gain_db=plan.baked_gain_db,
+            prepared_fader_db=plan.prepared_fader_db,
+        )
+    if eff_mode in (GAIN_MODE_CLIP_AND_FADER, GAIN_MODE_TRIM_AND_FADER) and abs(plan.baked_gain_db) < 1e-9:
+        is_clip = eff_mode == GAIN_MODE_CLIP_AND_FADER
+        pre_gain = plan.clip_gain_db if is_clip else plan.trim_gain_db
+        lo_pre = limits.clip_gain_min_db if is_clip else limits.leaf_trim_min_db
+        hi_pre = limits.clip_gain_max_db if is_clip else limits.leaf_trim_max_db
+        target_net = pre_gain + plan.fader_db
+        fader = plan.fader_db
+        if fader > limits.fader_max_db:
+            pre_gain = max(lo_pre, min(hi_pre, target_net - limits.fader_max_db))
+            fader = max(limits.fader_min_db, min(limits.fader_max_db, target_net - pre_gain))
+        elif fader < limits.fader_min_db:
+            pre_gain = max(lo_pre, min(hi_pre, target_net - limits.fader_min_db))
+            fader = max(limits.fader_min_db, min(limits.fader_max_db, target_net - pre_gain))
+        return TrackStagingPlan(
+            filepath=plan.filepath,
+            clip_gain_db=(round(pre_gain, 4) + 0.0) if is_clip else 0.0,
+            trim_gain_db=(round(pre_gain, 4) + 0.0) if not is_clip else 0.0,
+            fader_db=round(fader, 4) + 0.0,
             baked_gain_db=plan.baked_gain_db,
             prepared_fader_db=plan.prepared_fader_db,
         )
@@ -652,6 +693,7 @@ def run_reaper_signal_flow(
             load_reaper_leaf_audio(*leaf_entries[nm.lower()]) if nm.lower() in leaf_entries else None
         ),
         leaf_gains=dict(leaf_gains),
+        leaf_file_signatures=leaf_file_signatures_from_entries(leaf_entries),
         bus_fader_overrides=opts.bus_fader_overrides,
         progress_cb=progress_cb,
         cancel_cb=cancel_cb,
