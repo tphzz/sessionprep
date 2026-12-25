@@ -1110,6 +1110,7 @@ class CubaseDawProcessor(DawProcessor):
             tracks=tuple(track_reqs),
             initial_view=None,
             deselect_tracks=True,
+            folder_insert_position="before_vca",
         )
         cpr_bytes, _res = build_offline_cpr_bytes(req)
         if opts.remove_empty_folders:

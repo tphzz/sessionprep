@@ -15,11 +15,15 @@ from typing import Any
 from cprlib import (
     ChannelMixerPatch,
     CprColorEntry,
+    CprCorruptFileError,
+    CprError,
+    CprNotFoundError,
     CprSession,
     OfflineAudioEventSpec,
     patch_channel_pre_gain,
     patch_channel_volume,
     patch_channels_mixer,
+    patch_mixer_scroll,
     set_window_view,
     verify_cpr_container,
 )
@@ -468,13 +472,60 @@ def apply_cubase_bus_and_leaf_staging(
     return data, trim_log, fader_log
 
 
+def _reset_mixer_scroll_best_effort(cpr_bytes: bytes) -> bytes:
+    """Best-effort MixConsole horizontal & vertical scroll reset when full window-view patching is unavailable."""
+    try:
+        return patch_mixer_scroll(cpr_bytes, horizontal_scroll=0, vertical_scroll=0)
+    except CprCorruptFileError as mx_exc:
+        log.warning("Skipping Cubase MixConsole scroll reset due to non-standard Devices data: %s", mx_exc)
+    except CprError as mx_exc:
+        log.debug("Skipping Cubase MixConsole scroll reset: %s", mx_exc)
+    return cpr_bytes
+
+
 def finalize_cubase_cpr_bytes(cpr_bytes: bytes) -> bytes:
-    """Apply best-effort Project Window scroll reset and validate container + full session parse."""
+    """Reset Project Window & MixConsole view (closed, leftmost scroll) and validate container + session parse."""
     out = cpr_bytes
     try:
-        out = set_window_view(out, view="project", vertical_scroll=0, zoom_left=0.0, deselect_tracks=True)
-    except Exception as exc:
-        log.debug("Skipping Cubase window-view reset (template lacks WindowLayouts): %s", exc)
+        out = set_window_view(
+            out,
+            view="project",
+            vertical_scroll=0,
+            zoom_left=0.0,
+            deselect_tracks=True,
+            close_mixer=True,
+            mixer_horizontal_scroll=0,
+            mixer_vertical_scroll=0,
+        )
+    except CprCorruptFileError as exc:
+        log.warning("Skipping Cubase window-view reset due to non-standard layout data: %s", exc)
+        out = _reset_mixer_scroll_best_effort(out)
+    except CprNotFoundError as exc:
+        if "Zoom Left" in str(exc):
+            log.debug("Primary Cubase window-view reset fell back without zoom_left: %s", exc)
+            try:
+                out = set_window_view(
+                    out,
+                    view="project",
+                    vertical_scroll=0,
+                    zoom_left=None,
+                    deselect_tracks=True,
+                    close_mixer=True,
+                    mixer_horizontal_scroll=0,
+                    mixer_vertical_scroll=0,
+                )
+            except CprCorruptFileError as exc2:
+                log.warning("Skipping Cubase window-view reset due to non-standard layout data: %s", exc2)
+                out = _reset_mixer_scroll_best_effort(out)
+            except CprError as exc2:
+                log.debug("Skipping Cubase window-view reset after zoom_left fallback: %s", exc2)
+                out = _reset_mixer_scroll_best_effort(out)
+        else:
+            log.debug("Skipping Cubase window-view reset (template lacks WindowLayouts): %s", exc)
+            out = _reset_mixer_scroll_best_effort(out)
+    except CprError as exc:
+        log.debug("Skipping Cubase window-view reset: %s", exc)
+        out = _reset_mixer_scroll_best_effort(out)
     check = verify_cpr_container(out, allow_legacy=False)
     if not check.ok:
         preview = "; ".join(check.errors[:3]) or "container verification failed"

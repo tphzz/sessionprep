@@ -7,7 +7,7 @@ license = "LGPL-3.0-or-later"
 requires-python = ">=3.13,<3.14"
 
 dependencies = [
-    "cprlib @ https://github.com/tphzz/cprlib/releases/download/v0.4.0/cprlib-0.4.0-py3-none-any.whl",
+    "cprlib @ https://github.com/tphzz/cprlib/releases/download/v0.4.1/cprlib-0.4.1-py3-none-any.whl",
     "logicxkit>=0.18.0",
     "numpy>=1.26",
     "packaging>=24",

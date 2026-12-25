@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import struct
 
 from cprlib import (
+    CprRecord,
     CprSession,
     CprSessionBuilder,
     OfflineAudioEventSpec,
@@ -16,6 +18,14 @@ from cprlib import (
     OfflineInsertSpec,
     build_offline_cpr_bytes,
     verify_cpr_container,
+)
+from cprlib.lowlevel import (
+    parse_cpr_container,
+    parse_record_sequence,
+    read_archive_object_header,
+    rebuild_rif2_container,
+    scan_mixer_scroll_spans,
+    serialize_record,
 )
 import numpy as np
 import pytest
@@ -33,6 +43,7 @@ from sessionpreplib.daw_processors.cubase_audit import (
 )
 from sessionpreplib.daw_processors.cubase_writer import (
     apply_cubase_bus_and_leaf_staging,
+    finalize_cubase_cpr_bytes,
     nearest_cubase_color_index,
     rgb_hex_to_argb_u32,
     stage_cubase_wav,
@@ -278,6 +289,12 @@ def test_cubase_blank_zero_donor_end_to_end_clip_gain_pre_gain_and_colors(tmp_pa
     assert kick_ch.channel_width == 1 and oh_ch.channel_width == 2
     assert drums_ch.volume_db is not None
     assert any(rgb_hex_to_argb_u32(c.rgb_hex) == rgb_hex_to_argb_u32("#ffe53935") for c in cpr.color_palette)
+    assert cpr.window_view.active_window == "project"
+    assert cpr.window_view.open_windows == ("PArrangeWindow",)
+    assert cpr.window_view.vertical_scroll == 0
+    assert cpr.window_view.zoom_left == pytest.approx(0.0, abs=1e-6)
+    assert cpr.window_view.mixer_horizontal_scroll is None
+    assert cpr.window_view.mixer_scroll_positions == ()
 
     # Also test Pre-Gain mode (`trim_and_fader`) writes leaf Pre-Gain cleanly
     cfg2 = dict(cfg)
@@ -809,3 +826,256 @@ def test_cubase_orphan_pruning_edge_cases_autoroute_off_ref_audio_overrides_and_
     res_b = bproc.transfer(sess_b, str(dest_b))
     assert any(r.command.command_type == "save_project" and r.success for r in res_b)
     assert not any(r.command.command_type == "prune_empty_folders" for r in res_b)
+
+
+def test_cubase_template_transfer_places_audio_before_folder_vcas(tmp_path: Path) -> None:
+    """Inserted audio tracks land before existing folder VCAs (detected structurally, never by name)."""
+    tpl_dir = tmp_path / "Tpl"
+    tpl_audio = tpl_dir / "Audio"
+    tpl_audio.mkdir(parents=True)
+    existing_vox_wav = tpl_audio / "existing_vox.wav"
+    _write_wav(existing_vox_wav, np.zeros(48000, dtype=np.float32), sr=48000)
+
+    b = CprSessionBuilder(sample_rate=48000.0, bit_depth=24, bpm=120.0)
+    b.add_link_group("Group 1", "Kick Master")
+    b.add_link_group("Group 2", "VOX-VCA")
+    f_kik = b.add_folder("KIK")
+    b.add_group_channel("KIK", folder=f_kik, link_to_folder=True, output_bus="MIX", vca_group="Group 1")
+    b.add_vca_fader("Kick Master", folder=f_kik, controls_group="Group 1")
+
+    f_vox = b.add_folder("VOX")
+    b.add_group_channel("VOX", folder=f_vox, link_to_folder=True, output_bus="MIX", vca_group="Group 2")
+    b.add_audio_track("ExistingVox", folder=f_vox, output_bus="VOX").add_event(existing_vox_wav, start_sec=0.0)
+    b.add_vca_fader("VOX-VCA", folder=f_vox, controls_group="Group 2")
+    b.add_group_channel("MIX", output_bus="Stereo Out")
+
+    tpl_path = tpl_dir / "VcaOrderTpl.cpr"
+    tpl_path.write_bytes(b.build_bytes())
+
+    t = np.arange(48000) / 48000.0
+    kik_in, kik_out, lead_vox = tmp_path / "KickIn.wav", tmp_path / "KickOut.wav", tmp_path / "LeadVox.wav"
+    _write_wav(kik_in, 0.25 * np.sin(2 * np.pi * 70 * t), sr=48000)
+    _write_wav(kik_out, 0.25 * np.sin(2 * np.pi * 100 * t), sr=48000)
+    _write_wav(lead_vox, 0.25 * np.sin(2 * np.pi * 300 * t), sr=48000)
+    tcs = [
+        _make_tc(kik_in, gain_db=-2.0, group="Kick"),
+        _make_tc(kik_out, gain_db=-1.0, group="Kick"),
+        _make_tc(lead_vox, gain_db=0.0, group="Vox"),
+    ]
+    cfg = default_config()
+    sess = SessionContext(tracks=tcs, output_tracks=tcs, config=cfg, project_name="VcaOrderOut")
+    sess.transfer_manifest = [
+        TransferEntry("e1", "KickIn.wav", "KickIn", "Kick"),
+        TransferEntry("e2", "KickOut.wav", "KickOut", "Kick"),
+        TransferEntry("e3", "LeadVox.wav", "LeadVox", "Vox"),
+    ]
+    proc = CubaseDawProcessor(instance_id="cubase_0", template_name="VcaOrder", template_path=str(tpl_path))
+    proc.configure(cfg)
+    proc.fetch(sess)
+    folders = sess.daw_state["cubase_0"]["folders"]
+    kik_fid = next(f["id"] for f in folders if f["name"] == "KIK")
+    vox_fid = next(f["id"] for f in folders if f["name"] == "VOX")
+    sess.daw_state["cubase_0"]["assignments"] = {"e1": kik_fid, "e2": kik_fid, "e3": vox_fid}
+    sess.daw_state["cubase_0"]["track_order"] = {kik_fid: ["e1", "e2"], vox_fid: ["e3"]}
+
+    dest = tmp_path / "out" / "VcaOrderOut" / "VcaOrderOut.cpr"
+    res = proc.transfer(sess, str(dest))
+    assert any(r.command.command_type == "save_project" and r.success for r in res)
+
+    exported = CprSession.open(dest)
+    kik_children = [(trk.name, trk.track_type) for trk in exported.tracks if trk.folder_path == ("KIK",)]
+    vox_children = [(trk.name, trk.track_type) for trk in exported.tracks if trk.folder_path == ("VOX",)]
+    assert kik_children == [
+        ("KIK", "group"),
+        ("KickIn", "audio"),
+        ("KickOut", "audio"),
+        ("Kick Master", "vca"),
+    ]
+    assert vox_children == [
+        ("VOX", "group"),
+        ("ExistingVox", "audio"),
+        ("LeadVox", "audio"),
+        ("VOX-VCA", "vca"),
+    ]
+    assert exported.channel("KickIn").output_bus_name == "KIK"
+    assert exported.channel("KickOut").output_bus_name == "KIK"
+    assert exported.channel("LeadVox").output_bus_name == "VOX"
+    assert {lg.group_id for lg in exported.link_groups} == {"Group 1", "Group 2"}
+
+
+def _cpr_root_payload(name: str, obj_type: str) -> bytes:
+    nb, tb = name.encode("ascii") + b"\x00", obj_type.encode("ascii") + b"\x00"
+    return struct.pack(">I", len(nb)) + nb + struct.pack(">I", len(tb)) + tb
+
+
+def _cpr_obj_chain(base_cls: str, sub_cls: str, payload: bytes) -> bytes:
+    bb, sb = base_cls.encode("ascii") + b"\x00", sub_cls.encode("ascii") + b"\x00"
+    return (
+        b"\xff\xff\xff\xff\xff\xff\xff\xfe"
+        + struct.pack(">I", len(bb)) + bb + struct.pack(">H", 0)
+        + b"\xff\xff\xff\xff\xff\xff\xff\xff"
+        + struct.pack(">I", len(sb)) + sb + struct.pack(">HQ", 0, len(payload))
+        + payload
+    )
+
+
+def _splice_devices_mixer_units(dev_arch: bytes, unit_recs: tuple[CprRecord, ...]) -> bytes:
+    obj = read_archive_object_header(dev_arch, 0, {})
+    recs, _, _ = parse_record_sequence(dev_arch, obj.payload_offset + 4, len(dev_arch))
+    mx = next(r for r in recs if r.name == "Mixer")
+    existing = mx.value if isinstance(mx.value, tuple) else ()
+    new_mx = serialize_record(
+        CprRecord("Mixer", 2, (*existing, CprRecord("unitAttr", 2, unit_recs, subtype_code=0x0006)), subtype_code=0x0006)
+    )
+    return _cpr_obj_chain("CmObject", "FAttributes", dev_arch[obj.payload_offset : mx.offset] + new_mx + dev_arch[mx.end_offset :])
+
+
+def _inject_open_mixer_and_scroll(
+    cpr_bytes: bytes,
+    *,
+    include_zoom_left: bool = True,
+    include_layouts: bool = True,
+    empty_window_layouts: bool = False,
+) -> bytes:
+    unit_recs = tuple(
+        CprRecord(
+            uname, 2, (
+                CprRecord("verticalScroll", 1, vscroll),
+                CprRecord("GConfig", 2, (CprRecord("version", 1, 1), CprRecord("horizontalScroll", 1, hscroll)), subtype_code=0x0006),
+            ), subtype_code=0x0006,
+        )
+        for uname, hscroll, vscroll in (("Mixer 1", 29, 12), ("IMC-1", 42, 3), ("CTR-1", 15, 4))
+    )
+    hdr = parse_cpr_container(cpr_bytes, allow_legacy=False)
+    sections: list[tuple[str, bytes]] = []
+    idx = 0
+    while idx < len(hdr.sections):
+        sec = hdr.sections[idx]
+        if sec.tag == "ROOT" and sec.root_name in ("WindowLayouts", "ProjectLayouts"):
+            idx += 2 if idx + 1 < len(hdr.sections) and hdr.sections[idx + 1].tag == "ARCH" else 1
+            continue
+        if sec.tag == "ROOT" and sec.root_name == "Devices" and idx + 1 < len(hdr.sections) and hdr.sections[idx + 1].tag == "ARCH":
+            dev_sec = hdr.sections[idx + 1]
+            sections.append(("ROOT", cpr_bytes[sec.payload_offset : sec.end_offset]))
+            sections.append(("ARCH", _splice_devices_mixer_units(cpr_bytes[dev_sec.payload_offset : dev_sec.end_offset], unit_recs)))
+            idx += 2
+            continue
+        sections.append((sec.tag, cpr_bytes[sec.payload_offset : sec.end_offset]))
+        idx += 1
+
+    if empty_window_layouts:
+        sections.append(("ROOT", _cpr_root_payload("WindowLayouts", "UWindowLayout")))
+        sections.append(("ARCH", _cpr_obj_chain("CmObject", "UWindowLayout", struct.pack(">IQ", 6, 0))))
+    elif include_layouts:
+        ctrl = (CprRecord("VerticalScroll", 1, 260), CprRecord("DataZoom", 4, 1.0))
+        state_items: list[CprRecord] = [CprRecord("Maximized", 1, 1)]
+        if include_zoom_left:
+            state_items.append(CprRecord("Zoom Left", 4, 8.5))
+        state_items.append(CprRecord("Controller", 2, (ctrl,), subtype_code=0x0005))
+        arr_recs = (
+            CprRecord("Factory ID", 8, "PArrangeWindow", string_encoding="plain_nul"),
+            CprRecord("State", 2, tuple(state_items), subtype_code=0x0006),
+        )
+        mx_recs = (
+            CprRecord("Factory ID", 8, "Mixer", string_encoding="plain_nul"),
+            CprRecord("State", 2, (CprRecord("Maximized", 1, 0),), subtype_code=0x0006),
+        )
+        wl_body = (
+            struct.pack(">IQ", 6, 2)
+            + struct.pack(">I", len(mx_recs)) + b"".join(serialize_record(r) for r in mx_recs)
+            + struct.pack(">I", len(arr_recs)) + b"".join(serialize_record(r) for r in arr_recs)
+            + struct.pack(">III", 2, 0, 1) + b"\x00\x02\x00\x00\x0d\x70\x00\x00\x09\xd8"
+        )
+        sections.append(("ROOT", _cpr_root_payload("WindowLayouts", "UWindowLayout")))
+        sections.append(("ARCH", _cpr_obj_chain("CmObject", "UWindowLayout", wl_body)))
+
+        ws_grp = (
+            CprRecord("Name", 8, "None", string_encoding="plain_nul"),
+            CprRecord("Window States", 2, (mx_recs, arr_recs), subtype_code=0x0005),
+            CprRecord("Z-Order", 2, (0, 1), subtype_code=0x0002),
+            CprRecord("GUID", 8, "WS-GUID", string_encoding="plain_nul"),
+        )
+        ws_root = CprRecord(
+            "Workspaces", 2, (
+                CprRecord("Active Workspace GUID", 8, "WS-GUID", string_encoding="plain_nul"),
+                CprRecord("Active Workspace Index", 1, 0),
+                CprRecord("None Workspace", 2, (ws_grp,), subtype_code=0x0005),
+            ), subtype_code=0x0006,
+        )
+        sections.append(("ROOT", _cpr_root_payload("ProjectLayouts", "FAttributes")))
+        sections.append(("ARCH", _cpr_obj_chain("CmObject", "FAttributes", struct.pack(">I", 1) + serialize_record(ws_root))))
+
+    return rebuild_rif2_container(sections)
+
+
+def test_cubase_finalize_closes_open_mixer_and_resets_mixer_scroll_leftmost(tmp_path: Path) -> None:
+    """Exported Cubase .cpr files close MixConsole by default and reset all MixConsole scrolls to leftmost (0)."""
+    b = CprSessionBuilder(sample_rate=48000.0, bit_depth=24, bpm=120.0)
+    f_drm = b.add_folder("DRUMS")
+    b.add_group_channel("DRUMS", folder=f_drm, link_to_folder=True, output_bus="Stereo Out")
+    tpl_bytes = _inject_open_mixer_and_scroll(b.build_bytes())
+
+    pre = CprSession.from_bytes(tpl_bytes)
+    assert pre.window_view.active_window == "mixer"
+    assert "Mixer" in pre.window_view.open_windows
+    assert pre.window_view.mixer_horizontal_scroll == 29
+    assert dict(pre.window_view.mixer_scroll_positions) == {"Mixer 1": 29, "IMC-1": 42, "CTR-1": 15}
+
+    tpl_path = tmp_path / "OpenMixerTpl.cpr"
+    tpl_path.write_bytes(tpl_bytes)
+    assert audit_cubase_template(str(tpl_path)).is_valid
+    wav = tmp_path / "Kick.wav"
+    _write_wav(wav, 0.25 * np.sin(2 * np.pi * 80 * np.arange(48000) / 48000), sr=48000)
+    tc = _make_tc(wav, gain_db=-3.0, group="Drums")
+    cfg = default_config()
+    sess = SessionContext(tracks=[tc], output_tracks=[tc], config=cfg, project_name="MixerClosedOut")
+    sess.transfer_manifest = [TransferEntry("e1", "Kick.wav", "Kick", "Drums")]
+
+    proc = CubaseDawProcessor(instance_id="cubase_0", template_name="OpenMixer", template_path=str(tpl_path))
+    proc.configure(cfg)
+    proc.fetch(sess)
+    drm_fid = next(f["id"] for f in sess.daw_state["cubase_0"]["folders"] if f["name"] == "DRUMS")
+    sess.daw_state["cubase_0"]["assignments"] = {"e1": drm_fid}
+
+    dest = tmp_path / "out" / "MixerClosedOut" / "MixerClosedOut.cpr"
+    res = proc.transfer(sess, str(dest))
+    assert any(r.command.command_type == "save_project" and r.success for r in res)
+
+    exported_bytes = dest.read_bytes()
+    exported = CprSession.from_bytes(exported_bytes)
+    assert exported.window_view.active_window == "project"
+    assert exported.window_view.open_windows == ("PArrangeWindow",)
+    assert exported.window_view.vertical_scroll == 0
+    assert exported.window_view.zoom_left == pytest.approx(0.0, abs=1e-6)
+    assert exported.window_view.mixer_horizontal_scroll == 0
+    assert dict(exported.window_view.mixer_scroll_positions) == {"Mixer 1": 0, "IMC-1": 0, "CTR-1": 0}
+    spans = scan_mixer_scroll_spans(exported_bytes, parse_cpr_container(exported_bytes, allow_legacy=False))
+    assert all(sp.horizontal_scroll == 0 and sp.vertical_scroll == 0 for sp in spans)
+    assert not any(trk.selected for trk in exported.tracks)
+
+    # Fallback 1: PArrangeWindow missing Zoom Left still closes Mixer and resets Project & MixConsole scrolls to 0
+    no_zl = finalize_cubase_cpr_bytes(_inject_open_mixer_and_scroll(b.build_bytes(), include_zoom_left=False))
+    no_zl_sess = CprSession.from_bytes(no_zl)
+    assert no_zl_sess.window_view.active_window == "project"
+    assert no_zl_sess.window_view.open_windows == ("PArrangeWindow",)
+    assert no_zl_sess.window_view.vertical_scroll == 0
+    assert no_zl_sess.window_view.mixer_horizontal_scroll == 0
+    assert dict(no_zl_sess.window_view.mixer_scroll_positions) == {"Mixer 1": 0, "IMC-1": 0, "CTR-1": 0}
+    no_zl_spans = scan_mixer_scroll_spans(no_zl, parse_cpr_container(no_zl, allow_legacy=False))
+    assert all(sp.horizontal_scroll == 0 and sp.vertical_scroll == 0 for sp in no_zl_spans)
+
+    # Fallback 2: Template without WindowLayouts/ProjectLayouts still resets MixConsole horizontal & vertical scroll to 0
+    no_lay = finalize_cubase_cpr_bytes(_inject_open_mixer_and_scroll(b.build_bytes(), include_layouts=False))
+    no_lay_sess = CprSession.from_bytes(no_lay)
+    assert no_lay_sess.window_view.mixer_horizontal_scroll == 0
+    assert dict(no_lay_sess.window_view.mixer_scroll_positions) == {"Mixer 1": 0, "IMC-1": 0, "CTR-1": 0}
+    no_lay_spans = scan_mixer_scroll_spans(no_lay, parse_cpr_container(no_lay, allow_legacy=False))
+    assert all(sp.horizontal_scroll == 0 and sp.vertical_scroll == 0 for sp in no_lay_spans)
+
+    # Fallback 3: Non-standard empty WindowLayouts (CprCorruptFileError in strict set_window_view) still resets MixConsole scroll
+    empty_wl = finalize_cubase_cpr_bytes(_inject_open_mixer_and_scroll(b.build_bytes(), empty_window_layouts=True))
+    empty_wl_sess = CprSession.from_bytes(empty_wl)
+    assert empty_wl_sess.window_view.mixer_horizontal_scroll == 0
+    assert dict(empty_wl_sess.window_view.mixer_scroll_positions) == {"Mixer 1": 0, "IMC-1": 0, "CTR-1": 0}
+    empty_wl_spans = scan_mixer_scroll_spans(empty_wl, parse_cpr_container(empty_wl, allow_legacy=False))
+    assert all(sp.horizontal_scroll == 0 and sp.vertical_scroll == 0 for sp in empty_wl_spans)
