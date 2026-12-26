@@ -241,8 +241,38 @@ class DawProcessor(ABC):
     name: str = ""
     fader_ceiling_db: float = 12.0
     output_kind: str = "folder"
+    is_bundle_output: bool = False
     output_file_filter: str = ""
     output_dialog_title: str = ""
+
+    @property
+    def supports_overwrite(self) -> bool:
+        """Whether interactive Create may replace an existing destination."""
+        return True
+
+    def project_root_for_output_path(self, output_path: str) -> str:
+        """Return the filesystem root (folder, bundle, or file) replaced on write."""
+        clean = (output_path or "").strip()
+        if not clean:
+            return ""
+        if self.output_kind == "file" or self.is_bundle_output:
+            return clean
+        from pathlib import Path
+
+        target = Path(clean)
+        has_parent = bool(target.anchor) or len(target.parts) > 1
+        return str(target.parent) if has_parent else clean
+
+    def validate_output_destination(
+        self,
+        session: SessionContext,
+        output_path: str,
+        *,
+        replace_existing: bool = True,
+    ) -> str | None:
+        """Validate *output_path* against safety/template/source-audio/Batch rules (None when safe)."""
+        del session, output_path, replace_existing
+        return None
 
     def clip_gain_quant_margin_db(self, flat_config: Mapping[str, Any]) -> float:
         """Return integer clip-gain quantization margin (dB) reserved below fader ceiling."""

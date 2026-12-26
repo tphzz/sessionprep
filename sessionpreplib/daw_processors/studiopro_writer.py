@@ -10,8 +10,6 @@ import os
 from pathlib import Path
 import re
 import shutil
-import stat
-from typing import Any
 
 import soundfile as sf
 import songlib
@@ -30,6 +28,11 @@ from songlib.lowlevel import (
 
 from ..strip_silence import StripSilenceResult
 from .audio_src import convert_and_write_wav, verify_float_wav_finite
+from .project_io import (
+    canonical_project_path,
+    cleanup_dir_safe as cleanup_dir_safe,
+    commit_project_dir_atomic,
+)
 from .studiopro_audit import STUDIOPRO_FADER_MAX_DB
 from .studiopro_signal_flow import (
     STUDIOPRO_CLIP_GAIN_MAX_DB,
@@ -223,7 +226,9 @@ def build_studiopro_clip_specs(
     strip_res: StripSilenceResult | None = None,
 ) -> tuple[songlib.SongClipSpec, ...]:
     """Build one whole-file or multi-subclip ``SongClipSpec`` tuple for a Studio Pro audio track."""
-    file_path = staged.final_path.resolve(strict=False).as_posix()
+    file_path = canonical_project_path(
+        staged.final_path.parent.parent, staged.final_path.parent.name, staged.final_path.name
+    ).as_posix()
     total_dur = staged.frames / float(staged.sample_rate)
     eff_gain = _clamp_clip_gain_db(clip_gain_db)
 
@@ -742,26 +747,6 @@ def finalize_studiopro_song_bytes(song_bytes: bytes) -> bytes:
     return final_bytes
 
 
-def _on_rmtree_error(func: Any, path: str, _exc: BaseException) -> None:
-    try:
-        os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
-        func(path)
-    except OSError:
-        pass
-
-
-def cleanup_dir_safe(path: Path) -> None:
-    """Best-effort cleanup of a file, symlink, or directory tree (tolerating Windows read-only flags)."""
-    if path.is_symlink() or path.is_file():
-        try:
-            os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
-        except OSError:
-            pass
-        path.unlink(missing_ok=True)
-    elif path.exists():
-        shutil.rmtree(path, onexc=_on_rmtree_error)
-
-
 def commit_studiopro_project_atomic(
     staged_project_dir: Path,
     dest_project_dir: Path,
@@ -769,27 +754,9 @@ def commit_studiopro_project_atomic(
     replace_existing: bool = True,
 ) -> None:
     """Atomically publish *staged_project_dir* to *dest_project_dir* with rollback on failure."""
-    dest_res = dest_project_dir.resolve(strict=False)
-    if dest_res == dest_res.parent:
-        raise ValueError(f"Refusing to publish Fender Studio Pro project to filesystem root: {dest_project_dir}")
-    if dest_project_dir.is_file() or (dest_project_dir.is_symlink() and not dest_project_dir.is_dir()):
-        raise FileExistsError(f"Output Fender Studio Pro project folder path is an existing file: {dest_project_dir}")
-    dest_project_dir.parent.mkdir(parents=True, exist_ok=True)
-    if dest_project_dir.exists() or dest_project_dir.is_symlink():
-        if not replace_existing:
-            raise FileExistsError(f"Output Fender Studio Pro project folder already exists: {dest_project_dir}")
-        backup = dest_project_dir.parent / f".{dest_project_dir.name}.sp_old_{os.getpid()}"
-        cleanup_dir_safe(backup)
-        os.replace(dest_project_dir, backup)
-        try:
-            os.replace(staged_project_dir, dest_project_dir)
-        except Exception:
-            if not dest_project_dir.exists() and backup.exists():
-                try:
-                    os.replace(backup, dest_project_dir)
-                except OSError:
-                    pass
-            raise
-        cleanup_dir_safe(backup)
-    else:
-        os.replace(staged_project_dir, dest_project_dir)
+    commit_project_dir_atomic(
+        staged_project_dir,
+        dest_project_dir,
+        replace_existing=replace_existing,
+        daw_label="Fender Studio Pro",
+    )

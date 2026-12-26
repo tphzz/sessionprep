@@ -82,6 +82,7 @@ from .logic_writer import (
     stage_logic_wav_for_import,
     update_logic_metadata_samplerate,
 )
+from .project_io import DestinationCheckSpec, validate_project_destination
 
 log = logging.getLogger(__name__)
 
@@ -163,6 +164,7 @@ class LogicDawProcessor(DawProcessor):
     name = "Logic Pro"
     fader_ceiling_db = LOGIC_FADER_MAX_DB
     output_kind = "folder"
+    is_bundle_output = True
     output_file_filter = ""
     output_dialog_title = "Select Parent Folder for Logic Pro Project"
 
@@ -1144,6 +1146,27 @@ class LogicDawProcessor(DawProcessor):
                 final_faders[item.rec.entry_id] = item.rec.plan.fader_db
         return data, graph, final_faders
 
+    def validate_output_destination(
+        self,
+        session: SessionContext,
+        output_path: str,
+        *,
+        replace_existing: bool = True,
+    ) -> str | None:
+        if not (output_path or "").strip():
+            return None
+        dest = Path(output_path)
+        return validate_project_destination(DestinationCheckSpec(
+            output_path=dest,
+            project_root=dest,
+            output_kind="folder",
+            daw_label="Logic Pro",
+            template_path=self._template_path,
+            is_blank_project=self._is_blank_project,
+            replace_existing=replace_existing,
+            session=session,
+        ))
+
     def transfer(
         self,
         session: SessionContext,
@@ -1151,25 +1174,22 @@ class LogicDawProcessor(DawProcessor):
         progress_cb: Callable[[int, int, str], None] | None = None,
         close_when_done: bool = True,
     ) -> list[DawCommandResult]:
+        del close_when_done
         if not session.daw_state.get(self.id, {}).get("assignments"):
             return []
         dest = Path(output_path)
-        if not self._is_blank_project and self._template_path:
-            if os.path.normcase(os.path.realpath(str(dest))) == os.path.normcase(os.path.realpath(self._template_path)):
-                return [DawCommandResult(
-                    DawCommand("save_project", output_path, {}), False,
-                    "Choose a different output path to preserve the Logic Pro .logicx template.",
-                )]
+        replace_existing = not session.config.get("_batch_transfer", False)
+        dest_err = self.validate_output_destination(session, output_path, replace_existing=replace_existing)
+        if dest_err:
+            return [DawCommandResult(DawCommand("save_project", output_path, {}), False, dest_err)]
         opts = self._stage_options_from_session(session)
         results: list[DawCommandResult] = []
         progress = StageProgress(progress_cb)
         progress.emit(0.01, "Building Logic Pro project\u2026")
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        tmp_root = Path(tempfile.mkdtemp(prefix=f".{dest.name}.sp_stage_", dir=str(dest.parent)))
+        tmp_root: Path | None = None
         try:
-            replace_existing = not session.config.get("_batch_transfer", False)
-            if not replace_existing and (dest.exists() or dest.is_symlink()):
-                raise FileExistsError(f"Output Logic Pro project already exists: {dest}")
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            tmp_root = Path(tempfile.mkdtemp(prefix=f".{dest.name}.sp_stage_", dir=str(dest.parent)))
             graph, placed, final_faders, hidden_names, clip_warnings = self._execute_staged_transfer(
                 session, opts, dest, tmp_root, results,
                 replace_existing=replace_existing, progress=progress,
@@ -1188,7 +1208,8 @@ class LogicDawProcessor(DawProcessor):
                     r.error = "Track could not be published because Logic Pro project save failed."
             results.append(DawCommandResult(DawCommand("save_project", output_path, {}), False, f"Failed to save: {exc}"))
         finally:
-            cleanup_dir_safe(tmp_root)
+            if tmp_root is not None:
+                cleanup_dir_safe(tmp_root)
         session.daw_command_log.extend(results)
         return results
 

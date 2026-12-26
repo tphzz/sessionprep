@@ -89,6 +89,7 @@ from .cubase_writer import (
     stage_cubase_wav,
 )
 from .daw_topology_extractors import _cpr_walk_folder_specs, extract_cubase_snapshot_from_session
+from .project_io import DestinationCheckSpec, canonical_project_path, validate_project_destination
 from .template_topology import evaluate_template_topology
 
 log = logging.getLogger(__name__)
@@ -145,12 +146,6 @@ class _CubaseMediaContext:
     clip_warnings: list[tuple[str, float]]
     project_bd: int = 24
     project_is_float: bool = False
-
-
-def _path_is_same_or_inside(child: Path, parent: Path) -> bool:
-    c = Path(os.path.normcase(os.path.realpath(str(child))))
-    p = Path(os.path.normcase(os.path.realpath(str(parent))))
-    return c == p or c.is_relative_to(p)
 
 
 _RESERVED_BLANK_NAMES_CF: frozenset[str] = frozenset({
@@ -955,8 +950,8 @@ class CubaseDawProcessor(DawProcessor):
             bpm=120.0,
             pan_law_code=6,
             project_name=final_cpr_path.name,
-            project_dir=str(final_cpr_path.parent.resolve(strict=False)),
-            audio_dir=media.final_audio_dir.resolve(strict=False),
+            project_dir=str(canonical_project_path(final_cpr_path.parent)),
+            audio_dir=canonical_project_path(final_cpr_path.parent, "Audio"),
             copy_audio_files=False,
             colors=palette,
             folders=tuple(folder_reqs),
@@ -1104,8 +1099,8 @@ class CubaseDawProcessor(DawProcessor):
         req = OfflineCprWriteRequest(
             template_bytes=base_bytes,
             project_name=final_cpr_path.name,
-            project_dir=str(final_cpr_path.parent.resolve(strict=False)),
-            audio_dir=media.final_audio_dir.resolve(strict=False),
+            project_dir=str(canonical_project_path(final_cpr_path.parent)),
+            audio_dir=canonical_project_path(final_cpr_path.parent, "Audio"),
             copy_audio_files=False,
             tracks=tuple(track_reqs),
             initial_view=None,
@@ -1200,21 +1195,33 @@ class CubaseDawProcessor(DawProcessor):
 
     # ── Transfer Execution (Atomic <Project>/<Project>.cpr + Audio/) ───
 
-    def _validate_transfer_output_path(self, dest_cpr: Path) -> str | None:
-        dest_dir = dest_cpr.parent
-        dest_dir_res = dest_dir.resolve(strict=False)
-        if dest_dir_res == dest_dir_res.parent:
-            return "Choose a project subfolder (not a filesystem root) for the Cubase / Nuendo project."
-        if dest_dir.is_file() or (dest_dir.is_symlink() and not dest_dir.is_dir()):
-            return f"Output Cubase / Nuendo project folder path is an existing file: {dest_dir}"
-        if not self._is_blank_project and self._template_path:
-            tpl_path = Path(self._template_path)
-            if _path_is_same_or_inside(tpl_path, dest_cpr) or _path_is_same_or_inside(tpl_path, dest_dir):
-                return (
-                    "Choose a separate output project folder outside the template directory to "
-                    "preserve the Cubase / Nuendo .cpr template."
-                )
-        return None
+    def _normalize_output_cpr_path(self, session: SessionContext, output_path: str) -> Path:
+        dest_cpr = Path(output_path)
+        if dest_cpr.suffix.lower() != ".cpr":
+            stem = self._safe_project_stem(session)
+            dest_cpr = dest_cpr / stem / f"{stem}.cpr"
+        return dest_cpr
+
+    def validate_output_destination(
+        self,
+        session: SessionContext,
+        output_path: str,
+        *,
+        replace_existing: bool = True,
+    ) -> str | None:
+        if not (output_path or "").strip():
+            return None
+        dest_cpr = self._normalize_output_cpr_path(session, output_path)
+        return validate_project_destination(DestinationCheckSpec(
+            output_path=dest_cpr,
+            project_root=dest_cpr.parent,
+            output_kind="folder",
+            daw_label="Cubase / Nuendo",
+            template_path=self._template_path,
+            is_blank_project=self._is_blank_project,
+            replace_existing=replace_existing,
+            session=session,
+        ))
 
     def transfer(
         self,
@@ -1226,11 +1233,9 @@ class CubaseDawProcessor(DawProcessor):
         del close_when_done
         if not session.daw_state.get(self.id, {}).get("assignments"):
             return []
-        dest_cpr = Path(output_path)
-        if dest_cpr.suffix.lower() != ".cpr":
-            stem = self._safe_project_stem(session)
-            dest_cpr = dest_cpr / stem / f"{stem}.cpr"
-        err_msg = self._validate_transfer_output_path(dest_cpr)
+        dest_cpr = self._normalize_output_cpr_path(session, output_path)
+        replace_existing = not session.config.get("_batch_transfer", False)
+        err_msg = self.validate_output_destination(session, str(dest_cpr), replace_existing=replace_existing)
         if err_msg:
             return [DawCommandResult(DawCommand("save_project", str(dest_cpr), {}), False, err_msg)]
         opts = self._stage_options_from_session(session)
@@ -1242,9 +1247,6 @@ class CubaseDawProcessor(DawProcessor):
         try:
             dest_dir.parent.mkdir(parents=True, exist_ok=True)
             tmp_root = Path(tempfile.mkdtemp(prefix=f".{dest_dir.name}.sp_stage_", dir=str(dest_dir.parent)))
-            replace_existing = not session.config.get("_batch_transfer", False)
-            if not replace_existing and (dest_dir.exists() or dest_dir.is_symlink()):
-                raise FileExistsError(f"Output Cubase / Nuendo project already exists: {dest_dir}")
             graph, placed, final_faders, clip_warnings = self._execute_staged_transfer(
                 session, opts, dest_cpr, tmp_root, results,
                 replace_existing=replace_existing, progress=progress,

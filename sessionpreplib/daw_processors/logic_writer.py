@@ -12,11 +12,9 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 import logging
 import math
-import os
 from pathlib import Path
 import plistlib
 import shutil
-import stat
 import struct
 import unicodedata
 from typing import Any
@@ -25,6 +23,7 @@ import soundfile as sf
 
 from ..strip_silence import StripSilenceResult
 from .audio_src import convert_and_write_wav
+from .project_io import cleanup_dir_safe as cleanup_dir_safe, commit_project_dir_atomic
 from .logic_audit import (
     GNOS_BASE_44100_WORD,
     GNOS_BASE_48000_WORD,
@@ -618,31 +617,6 @@ def hide_and_power_off_tracks(
     return data
 
 
-def _on_rmtree_exc(func: Any, path: str, _exc: BaseException) -> None:
-    try:
-        os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
-        func(path)
-    except OSError:
-        pass
-
-
-def cleanup_dir_safe(path: Path) -> None:
-    """Safely remove a temporary directory without following symlinks/junctions."""
-    is_link = path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction())
-    if path.exists() and not is_link:
-        shutil.rmtree(path, onexc=_on_rmtree_exc)
-
-
-def _remove_path_safe(path: Path) -> None:
-    """Remove a directory, file, or symlink safely without traversing symlink targets."""
-    if path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction()):
-        path.unlink(missing_ok=True)
-    elif path.is_dir():
-        cleanup_dir_safe(path)
-    elif path.exists():
-        path.unlink(missing_ok=True)
-
-
 def commit_logicx_bundle_atomic(
     staged_bundle: Path,
     dest_bundle: Path,
@@ -650,26 +624,13 @@ def commit_logicx_bundle_atomic(
     replace_existing: bool,
 ) -> None:
     """Atomically replace *dest_bundle* with *staged_bundle* using same-filesystem ``os.replace``."""
-    dest_bundle.parent.mkdir(parents=True, exist_ok=True)
-    dest_present = dest_bundle.exists() or dest_bundle.is_symlink()
-    if dest_present:
-        if not replace_existing:
-            raise FileExistsError(f"Logic Pro project already exists: {dest_bundle}")
-        if dest_bundle.exists() and not dest_bundle.is_symlink() and not dest_bundle.is_dir():
-            raise IsADirectoryError(f"Cannot overwrite non-directory file with .logicx bundle: {dest_bundle}")
-        backup = dest_bundle.with_name(f".{dest_bundle.name}.sp_bak_{os.getpid()}")
-        _remove_path_safe(backup)
-        os.replace(dest_bundle, backup)
-        try:
-            os.replace(staged_bundle, dest_bundle)
-        except BaseException:
-            _remove_path_safe(dest_bundle)
-            if backup.exists() or backup.is_symlink():
-                os.replace(backup, dest_bundle)
-            raise
-        _remove_path_safe(backup)
-    else:
-        os.replace(staged_bundle, dest_bundle)
+    commit_project_dir_atomic(
+        staged_bundle,
+        dest_bundle,
+        replace_existing=replace_existing,
+        daw_label="Logic Pro",
+        file_collision_error=IsADirectoryError,
+    )
 
 
 def collect_logic_assignable_folders(

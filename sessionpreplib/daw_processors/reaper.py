@@ -31,6 +31,12 @@ from ..strip_silence import (
     compute_strip_regions_from_envelope,
 )
 from .dawproject_signal_flow import strip_known_audio_ext as _strip_known_audio_ext
+from .project_io import (
+    DestinationCheckSpec,
+    commit_project_dir_atomic,
+    staged_project_dir,
+    validate_project_destination,
+)
 from .reaper_audit import ReaperTemplateAudit, audit_reaper_template
 from .reaper_rpp import (
     REAPER_GF_MUTE_FOLLOW,
@@ -1627,6 +1633,34 @@ class ReaperDawProcessor(DawProcessor):
         )
         return asm.graph
 
+    def _normalize_output_rpp_path(self, session: SessionContext, output_path: str) -> Path:
+        dest_rpp = Path(output_path)
+        if dest_rpp.suffix.lower() != ".rpp":
+            stem = self._safe_project_stem(session)
+            dest_rpp = dest_rpp / stem / f"{stem}.rpp"
+        return dest_rpp
+
+    def validate_output_destination(
+        self,
+        session: SessionContext,
+        output_path: str,
+        *,
+        replace_existing: bool = True,
+    ) -> str | None:
+        if not (output_path or "").strip():
+            return None
+        dest_rpp = self._normalize_output_rpp_path(session, output_path)
+        return validate_project_destination(DestinationCheckSpec(
+            output_path=dest_rpp,
+            project_root=dest_rpp.parent,
+            output_kind="folder",
+            daw_label="REAPER",
+            template_path=self._template_path,
+            is_blank_project=self._is_blank_project,
+            replace_existing=replace_existing,
+            session=session,
+        ))
+
     def transfer(
         self,
         session: SessionContext,
@@ -1634,23 +1668,19 @@ class ReaperDawProcessor(DawProcessor):
         progress_cb: Callable[[int, int, str], None] | None = None,
         close_when_done: bool = True,
     ) -> list[DawCommandResult]:
+        del close_when_done
         if not session.daw_state.get(self.id, {}).get("assignments"):
             return []
-        path = Path(output_path)
-        if not self._is_blank_project and self._template_path:
-            if path.resolve() == Path(self._template_path).resolve():
-                return [DawCommandResult(
-                    DawCommand("save_project", output_path, {}), False,
-                    "Choose a different output path to preserve the REAPER .rpp template.",
-                )]
+        path = self._normalize_output_rpp_path(session, output_path)
+        replace_existing = not session.config.get("_batch_transfer", False)
+        dest_err = self.validate_output_destination(session, str(path), replace_existing=replace_existing)
+        if dest_err:
+            return [DawCommandResult(DawCommand("save_project", str(path), {}), False, dest_err)]
         opts = self._stage_options_from_session(session)
         results: list[DawCommandResult] = []
         progress = StageProgress(progress_cb)
         progress.emit(0.01, "Building REAPER project\u2026")
         try:
-            replace_existing = not session.config.get("_batch_transfer", False)
-            if not replace_existing and path.exists():
-                raise FileExistsError(f"Output file already exists: {path}")
             asm = self._assemble_project_ast(
                 session, opts, results, compute_strips=True, strict_slot_a=True, stage_progress=progress,
             )
@@ -1658,21 +1688,25 @@ class ReaperDawProcessor(DawProcessor):
                 session.daw_command_log.extend(results)
                 return results
             rpp_text = serialize_rpp(asm.root)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            _stage_media_files(path.parent, asm.staged_media, progress=progress)
-            progress.emit(0.96, f"Saving {path.name}\u2026")
-            with atomic_writer(path, binary=False, replace_existing=replace_existing) as stream:
-                stream.write(rpp_text)
+            with staged_project_dir(path.parent) as staged_dir:
+                staged_dir.mkdir(parents=True, exist_ok=True)
+                _stage_media_files(staged_dir, asm.staged_media, progress=progress)
+                progress.emit(0.96, f"Saving {path.name}\u2026")
+                with atomic_writer(staged_dir / path.name, binary=False, replace_existing=True) as stream:
+                    stream.write(rpp_text)
+                commit_project_dir_atomic(
+                    staged_dir, path.parent, replace_existing=replace_existing, daw_label="REAPER",
+                )
             if asm.graph is not None:
                 session.daw_state.setdefault(self.id, {})["signal_flow"] = asm.graph.to_dict()
-            self._append_transfer_results(results, asm, output_path)
+            self._append_transfer_results(results, asm, str(path))
             progress.emit(1.0, f"Saved {path.name}")
         except Exception as exc:
             for r in results:
                 if r.success:
                     r.success = False
                     r.error = "Track could not be published because REAPER project save failed."
-            results.append(DawCommandResult(DawCommand("save_project", output_path, {}), False, f"Failed to save: {exc}"))
+            results.append(DawCommandResult(DawCommand("save_project", str(path), {}), False, f"Failed to save: {exc}"))
         session.daw_command_log.extend(results)
         return results
 

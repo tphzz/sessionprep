@@ -9,7 +9,6 @@ import math
 import os
 from pathlib import Path
 import shutil
-import stat
 from xml.etree import ElementTree as ET
 
 from ..strip_silence import StripSilenceResult
@@ -34,6 +33,7 @@ from .ardour_xml import (
     verify_ardour_xml,
 )
 from .audio_src import convert_and_write_wav, verify_float_wav_finite
+from .project_io import cleanup_dir_safe as cleanup_dir_safe, commit_project_dir_atomic
 
 log = logging.getLogger(__name__)
 
@@ -1123,28 +1123,6 @@ def finalize_ardour_xml_bytes(root: ET.Element, alloc: ArdourIdAllocator) -> byt
     return xml_bytes
 
 
-def cleanup_dir_safe(path: Path) -> None:
-    """Best-effort cleanup handling symlinks, files, and Windows read-only attributes."""
-    if not path.exists() and not path.is_symlink():
-        return
-    if path.is_symlink() or path.is_file():
-        try:
-            path.unlink()
-        except OSError:
-            pass
-        return
-
-    def _onexc(func: object, target: str, _exc: BaseException) -> None:
-        try:
-            os.chmod(target, stat.S_IWRITE | stat.S_IREAD)
-            if callable(func):
-                func(target)
-        except OSError:
-            pass
-
-    shutil.rmtree(path, onexc=_onexc)
-
-
 def atomic_write_bytes(path: Path, data: bytes) -> None:
     """Write *data* to *path* atomically via sibling temporary file + ``os.replace``."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1168,30 +1146,10 @@ def commit_ardour_project_atomic(
     replace_existing: bool = True,
 ) -> None:
     """Publish staged Ardour project folder atomically with rollback protection."""
-    dest_res = dest_dir.resolve(strict=False)
-    staged_res = staged_dir.resolve(strict=False)
-    if dest_res == dest_res.parent:
-        raise ValueError(f"Refusing to publish Ardour project to filesystem root: {dest_dir}")
-    if dest_dir.is_file() or (dest_dir.is_symlink() and not dest_dir.is_dir()):
-        raise ValueError(f"Refusing to overwrite non-directory target: {dest_dir}")
-    if staged_res == dest_res or staged_res.is_relative_to(dest_res) or dest_res.is_relative_to(staged_res):
-        raise ValueError(f"Invalid staging/destination overlap: {staged_dir} vs {dest_dir}")
-    backup_dir: Path | None = None
-    if dest_dir.exists() or dest_dir.is_symlink():
-        if not replace_existing:
-            raise FileExistsError(f"Output Ardour project already exists: {dest_dir}")
-        backup_dir = dest_dir.with_name(f".{dest_dir.name}.sp_old_{os.getpid()}")
-        if backup_dir.exists() or backup_dir.is_symlink():
-            cleanup_dir_safe(backup_dir)
-        os.replace(str(dest_dir), str(backup_dir))
-    try:
-        os.replace(str(staged_dir), str(dest_dir))
-    except Exception:
-        if backup_dir is not None and (backup_dir.exists() or backup_dir.is_symlink()) and not dest_dir.exists():
-            try:
-                os.replace(str(backup_dir), str(dest_dir))
-            except OSError:
-                pass
-        raise
-    if backup_dir is not None and (backup_dir.exists() or backup_dir.is_symlink()):
-        cleanup_dir_safe(backup_dir)
+    commit_project_dir_atomic(
+        staged_dir,
+        dest_dir,
+        replace_existing=replace_existing,
+        daw_label="Ardour",
+        file_collision_error=ValueError,
+    )

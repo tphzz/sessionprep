@@ -63,6 +63,7 @@ from .studiopro_signal_flow import (
     studiopro_to_mixer_session,
     studiopro_trim_policy,
 )
+from .project_io import DestinationCheckSpec, canonical_project_path, validate_project_destination
 from .studiopro_writer import (
     StagedStudioProWav,
     apply_studiopro_bus_and_leaf_staging,
@@ -128,12 +129,6 @@ class _StudioProMediaContext:
     staged_by_src: dict[str, StagedStudioProWav]
     clip_warnings: list[tuple[str, float]]
     project_bd: int = 24
-
-
-def _path_is_same_or_inside(child: Path, parent: Path) -> bool:
-    c = Path(os.path.normcase(os.path.realpath(str(child))))
-    p = Path(os.path.normcase(os.path.realpath(str(parent))))
-    return c == p or c.is_relative_to(p)
 
 
 def _safe_blank_bus_folder_name(raw_name: str, used_lc: set[str]) -> str:
@@ -880,7 +875,9 @@ class StudioProDawProcessor(DawProcessor):
                     idx += 1
                 media.used_names_lc.add(dst_name.lower())
                 shutil.copy2(cand, media.staged_media_dir / dst_name)
-                final_clip = (media.final_media_dir / dst_name).resolve(strict=False).as_posix()
+                final_clip = canonical_project_path(
+                    media.final_media_dir.parent, media.final_media_dir.name, dst_name
+                ).as_posix()
                 copied_by_src[src_key] = final_clip
             editor.relink_clip(media_id=clip.media_id, new_path=final_clip)
 
@@ -970,7 +967,7 @@ class StudioProDawProcessor(DawProcessor):
         final_spec = replace(
             base_spec,
             length_seconds=max(base_spec.length_seconds, round(max_end_sec + 16.0, 2)),
-            document_path=final_song_path.resolve(strict=False).as_posix(),
+            document_path=canonical_project_path(final_song_path.parent, final_song_path.name).as_posix(),
         )
         song_bytes = songlib.build_song_bytes_from_spec(final_spec)
         return song_bytes, self._bind_placed_channel_uids(song_bytes, placed, set())
@@ -1037,7 +1034,7 @@ class StudioProDawProcessor(DawProcessor):
         tpl_bytes = Path(self._template_path).read_bytes()
         work_bytes = rename_folder_tracks_by_id(tpl_bytes, sentinel_by_tid) if sentinel_by_tid else tpl_bytes
         editor = songlib.SongSessionEditor.from_bytes(work_bytes)
-        doc_path_str = final_song_path.resolve(strict=False).as_posix()
+        doc_path_str = canonical_project_path(final_song_path.parent, final_song_path.name).as_posix()
         editor.set_document_path(doc_path_str)
         editor.set_metainfo("Document:Title", self._safe_project_stem(session))
         if media.project_sr != tpl_sr or project_bd != tpl_bd:
@@ -1164,21 +1161,33 @@ class StudioProDawProcessor(DawProcessor):
 
     # ── Transfer Execution (Atomic <Project>/<Project>.song + Media/) ──
 
-    def _validate_transfer_output_path(self, dest_song: Path) -> str | None:
-        dest_dir = dest_song.parent
-        dest_dir_res = dest_dir.resolve(strict=False)
-        if dest_dir_res == dest_dir_res.parent:
-            return "Choose a project subfolder (not a filesystem root) for the Fender Studio Pro song."
-        if dest_dir.is_file() or (dest_dir.is_symlink() and not dest_dir.is_dir()):
-            return f"Output Fender Studio Pro project folder path is an existing file: {dest_dir}"
-        if not self._is_blank_project and self._template_path:
-            tpl_path = Path(self._template_path)
-            if _path_is_same_or_inside(tpl_path, dest_song) or _path_is_same_or_inside(tpl_path, dest_dir):
-                return (
-                    "Choose a separate output project folder outside the template directory to "
-                    "preserve the Fender Studio Pro .song template."
-                )
-        return None
+    def _normalize_output_song_path(self, session: SessionContext, output_path: str) -> Path:
+        dest_song = Path(output_path)
+        if dest_song.suffix.lower() != ".song":
+            stem = self._safe_project_stem(session)
+            dest_song = dest_song / stem / f"{stem}.song"
+        return dest_song
+
+    def validate_output_destination(
+        self,
+        session: SessionContext,
+        output_path: str,
+        *,
+        replace_existing: bool = True,
+    ) -> str | None:
+        if not (output_path or "").strip():
+            return None
+        dest_song = self._normalize_output_song_path(session, output_path)
+        return validate_project_destination(DestinationCheckSpec(
+            output_path=dest_song,
+            project_root=dest_song.parent,
+            output_kind="folder",
+            daw_label="Fender Studio Pro",
+            template_path=self._template_path,
+            is_blank_project=self._is_blank_project,
+            replace_existing=replace_existing,
+            session=session,
+        ))
 
     def transfer(
         self,
@@ -1187,13 +1196,12 @@ class StudioProDawProcessor(DawProcessor):
         progress_cb: Callable[[int, int, str], None] | None = None,
         close_when_done: bool = True,
     ) -> list[DawCommandResult]:
+        del close_when_done
         if not session.daw_state.get(self.id, {}).get("assignments"):
             return []
-        dest_song = Path(output_path)
-        if dest_song.suffix.lower() != ".song":
-            stem = self._safe_project_stem(session)
-            dest_song = dest_song / stem / f"{stem}.song"
-        err_msg = self._validate_transfer_output_path(dest_song)
+        dest_song = self._normalize_output_song_path(session, output_path)
+        replace_existing = not session.config.get("_batch_transfer", False)
+        err_msg = self.validate_output_destination(session, str(dest_song), replace_existing=replace_existing)
         if err_msg:
             return [DawCommandResult(DawCommand("save_project", str(dest_song), {}), False, err_msg)]
         opts = self._stage_options_from_session(session)
@@ -1201,12 +1209,10 @@ class StudioProDawProcessor(DawProcessor):
         progress = StageProgress(progress_cb)
         progress.emit(0.01, "Building Fender Studio Pro song\u2026")
         dest_dir = dest_song.parent
-        dest_dir.parent.mkdir(parents=True, exist_ok=True)
-        tmp_root = Path(tempfile.mkdtemp(prefix=f".{dest_dir.name}.sp_stage_", dir=str(dest_dir.parent)))
+        tmp_root: Path | None = None
         try:
-            replace_existing = not session.config.get("_batch_transfer", False)
-            if not replace_existing and (dest_dir.exists() or dest_dir.is_symlink()):
-                raise FileExistsError(f"Output Fender Studio Pro project already exists: {dest_dir}")
+            dest_dir.parent.mkdir(parents=True, exist_ok=True)
+            tmp_root = Path(tempfile.mkdtemp(prefix=f".{dest_dir.name}.sp_stage_", dir=str(dest_dir.parent)))
             graph, placed, final_faders, pruned_counts, clip_warnings = self._execute_staged_transfer(
                 session, opts, dest_song, tmp_root, results,
                 replace_existing=replace_existing, progress=progress,
@@ -1227,7 +1233,8 @@ class StudioProDawProcessor(DawProcessor):
                     r.error = "Track could not be published because Fender Studio Pro song save failed."
             results.append(DawCommandResult(DawCommand("save_project", str(dest_song), {}), False, f"Failed to save: {exc}"))
         finally:
-            cleanup_dir_safe(tmp_root)
+            if tmp_root is not None:
+                cleanup_dir_safe(tmp_root)
         session.daw_command_log.extend(results)
         return results
 

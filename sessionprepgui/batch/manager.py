@@ -96,12 +96,32 @@ class BatchManager(QObject):
                 source_dir = item.session_state.get("source_dir")
                 if source_dir and not os.path.isdir(source_dir):
                     raise ValueError(f"Source directory is unavailable: {source_dir}")
-                if item.output_path and os.path.lexists(item.output_path):
-                    raise ValueError(f"Project already exists: {item.output_path}. Choose a new destination before retrying.")
                 self._current_session = self._rehydrate_session(item.session_state)
                 self._current_session.config["_batch_transfer"] = True
                 self._current_dp = self._get_daw_processor(
                     item.daw_processor_id, self._current_session.config)
+                effective_out = item.output_path or (
+                    self._current_dp.default_output_path(self._current_session)
+                    if self._current_dp is not None
+                    else ""
+                )
+                if effective_out:
+                    proj_root = (
+                        self._current_dp.project_root_for_output_path(effective_out)
+                        if (self._current_dp is not None and hasattr(self._current_dp, "project_root_for_output_path"))
+                        else ""
+                    )
+                    if os.path.lexists(effective_out) or (proj_root and os.path.lexists(proj_root)):
+                        existing = proj_root if (proj_root and os.path.lexists(proj_root)) else effective_out
+                        raise ValueError(
+                            f"Project already exists: {existing}. Choose a new destination before retrying."
+                        )
+                    if self._current_dp is not None and hasattr(self._current_dp, "validate_output_destination"):
+                        dest_err = self._current_dp.validate_output_destination(
+                            self._current_session, effective_out, replace_existing=False,
+                        )
+                        if dest_err:
+                            raise ValueError(dest_err)
                 if self._current_dp is not None:
                     self._rebalance_session_for_processor(
                         self._current_session, self._current_dp, item.session_state,

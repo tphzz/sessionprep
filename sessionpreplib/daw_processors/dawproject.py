@@ -71,6 +71,7 @@ from .dawproject_vst3 import (
     replace_vst3_trim_slot1_xml,
     resolve_vst3_trim_donor,
 )
+from .project_io import DestinationCheckSpec, validate_project_destination
 
 
 log = logging.getLogger(__name__)
@@ -1092,6 +1093,27 @@ class DawProjectDawProcessor(DawProcessor):
             base_dir = os.path.join(source_dir, output_folder) if source_dir else ""
         return self.output_path_in_dir(base_dir, session)
 
+    def validate_output_destination(
+        self,
+        session: SessionContext,
+        output_path: str,
+        *,
+        replace_existing: bool = True,
+    ) -> str | None:
+        if not (output_path or "").strip():
+            return None
+        dest = Path(output_path)
+        return validate_project_destination(DestinationCheckSpec(
+            output_path=dest,
+            project_root=dest,
+            output_kind="file",
+            daw_label="DAWproject",
+            template_path=self._template_path,
+            is_blank_project=self._is_blank_project,
+            replace_existing=replace_existing,
+            session=session,
+        ))
+
     @_with_model_registry
     def transfer(
         self,
@@ -1111,17 +1133,13 @@ class DawProjectDawProcessor(DawProcessor):
                 error="dawproject package not installed",
             )]
 
-        if (
-            not self._is_blank_project
-            and self._template_path
-            and output_path
-            and os.path.normcase(os.path.realpath(output_path))
-            == os.path.normcase(os.path.realpath(self._template_path))
-        ):
+        replace_existing = not session.config.get("_batch_transfer", False)
+        dest_err = self.validate_output_destination(session, output_path, replace_existing=replace_existing)
+        if dest_err:
             return [DawCommandResult(
                 command=DawCommand("save_project", output_path, {}),
                 success=False,
-                error="Choose a different output path to preserve the DAWproject template.",
+                error=dest_err,
             )]
 
         try:

@@ -1554,16 +1554,6 @@ class SessionAssemblyController(QObject):
                 "Please create it or specify a different directory in Preferences.",
             )
             return False
-        if str(getattr(processor, "id", "")).startswith("protools") and os.path.lexists(
-            os.path.join(project_dir, project_name)
-        ):
-            QMessageBox.warning(
-                parent,
-                "Project Already Exists",
-                f"A folder named '{project_name}' already exists in the project directory.\n\n"
-                "Please choose a different project name.",
-            )
-            return False
         return True
 
     @Slot()
@@ -1634,51 +1624,75 @@ class SessionAssemblyController(QObject):
 
     @staticmethod
     def _confirm_folder_collision(
-        parent: Any, target_path: str, *, parent_dir: str, allow_overwrite: bool
+        parent: Any,
+        target_path: str,
+        *,
+        parent_dir: str,
+        allow_overwrite: bool,
+        project_root: str | None = None,
+        is_bundle: bool = False,
+        supports_overwrite: bool = True,
     ) -> bool:
         if not target_path:
             return True
-        clean_parent = parent_dir.strip()
-        target_obj = Path(target_path)
-        norm_target = str(target_obj)
-        has_parent = bool(target_obj.anchor) or len(target_obj.parts) > 1
-        target_parent = str(target_obj.parent) if has_parent else ""
-        is_bundle_target = bool(
-            clean_parent and target_obj.parent.absolute() == Path(clean_parent).absolute()
-        )
-        project_folder = norm_target if is_bundle_target else target_parent
-        if (
-            project_folder
-            and os.path.isfile(project_folder)
-            and not (is_bundle_target and os.path.islink(project_folder))
-        ):
+        if project_root is not None:
+            folder_root = project_root
+            is_bundle_target = is_bundle
+        else:
+            clean_parent = parent_dir.strip()
+            target_obj = Path(target_path)
+            has_parent = bool(target_obj.anchor) or len(target_obj.parts) > 1
+            target_parent = str(target_obj.parent) if has_parent else ""
+            is_bundle_target = bool(
+                clean_parent and target_obj.parent.absolute() == Path(clean_parent).absolute()
+            )
+            folder_root = str(target_obj) if is_bundle_target else target_parent
+        if folder_root and os.path.isfile(folder_root) and not os.path.islink(folder_root):
             QMessageBox.warning(
                 parent,
                 "Project Already Exists",
-                f"A file already exists at the project folder path:\n\n{project_folder}\n\n"
+                f"A file already exists at the project folder path:\n\n{folder_root}\n\n"
                 "Please choose a different project name or parent folder.",
             )
             return False
-        folder_non_empty = False
-        if not is_bundle_target and project_folder and os.path.isdir(project_folder):
-            try:
-                with os.scandir(project_folder) as entries:
-                    folder_non_empty = next(entries, None) is not None
-            except OSError:
-                folder_non_empty = True
-        if (norm_target and os.path.lexists(norm_target)) or folder_non_empty:
+        target_exists = bool(target_path and os.path.lexists(target_path))
+        root_exists = bool(folder_root and os.path.lexists(folder_root))
+        if target_exists or root_exists:
+            display_path = folder_root or target_path
+            if not supports_overwrite:
+                QMessageBox.warning(
+                    parent,
+                    "Project Already Exists",
+                    f"A project folder already exists at:\n\n{display_path}\n\n"
+                    "The active session assembly backend cannot overwrite existing sessions. "
+                    "Please choose a different project name or parent folder.",
+                )
+                return False
             if not allow_overwrite:
                 QMessageBox.warning(
                     parent,
                     "Project Already Exists",
-                    f"A project already exists at:\n\n{target_path}\n\n"
-                    "Batch Mode does not overwrite existing projects. Please choose a different project name or parent folder.",
+                    f"A project already exists at:\n\n{display_path}\n\n"
+                    "Batch Mode does not overwrite existing projects. "
+                    "Please choose a different project name or parent folder.",
                 )
                 return False
+            if is_bundle_target:
+                body = (
+                    f"A Logic Pro project already exists at:\n\n{display_path}\n\n"
+                    "Continuing will replace the entire .logicx bundle and permanently delete "
+                    "its existing contents. Continue?"
+                )
+            else:
+                body = (
+                    f"A project folder already exists at:\n\n{display_path}\n\n"
+                    "Continuing will replace the entire folder and permanently delete "
+                    "all existing files inside it. Continue?"
+                )
             answer = QMessageBox.question(
                 parent,
                 "Overwrite Existing Project?",
-                f"A project already exists at:\n\n{target_path}\n\nOverwrite the existing project files?",
+                body,
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No,
             )
@@ -1688,28 +1702,35 @@ class SessionAssemblyController(QObject):
     def _confirm_destination_collision(
         self,
         processor: Any,
+        snapshot: SessionContext,
         parent_dir: str,
         target_path: str,
-        project_name: str,
         *,
         allow_overwrite: bool = True,
     ) -> bool:
-        """Guard against silently overwriting an existing project folder or file."""
+        """Guard against unsafe destinations or silently overwriting an existing project."""
         parent = self._shell.dialog_parent()
-        if str(getattr(processor, "id", "")).startswith("protools"):
-            if project_name and os.path.lexists(os.path.join(parent_dir, project_name)):
-                QMessageBox.warning(
-                    parent,
-                    "Project Already Exists",
-                    f"A folder named '{project_name}' already exists in:\n\n{parent_dir}\n\n"
-                    "Please choose a different project name or parent folder.",
-                )
+        if target_path and hasattr(processor, "validate_output_destination"):
+            safety_err = processor.validate_output_destination(snapshot, target_path, replace_existing=True)
+            if safety_err:
+                title = "Project Already Exists" if "existing file" in safety_err.lower() else "Invalid Project Destination"
+                QMessageBox.warning(parent, title, safety_err)
                 return False
-            return True
 
         if self._processor_output_kind(processor) == "folder":
+            proj_root = (
+                str(processor.project_root_for_output_path(target_path))
+                if hasattr(processor, "project_root_for_output_path")
+                else None
+            )
             return self._confirm_folder_collision(
-                parent, target_path, parent_dir=parent_dir, allow_overwrite=allow_overwrite
+                parent,
+                target_path,
+                parent_dir=parent_dir,
+                allow_overwrite=allow_overwrite,
+                project_root=proj_root,
+                is_bundle=bool(getattr(processor, "is_bundle_output", False)),
+                supports_overwrite=bool(getattr(processor, "supports_overwrite", True)),
             )
 
         if target_path and os.path.lexists(target_path):
@@ -1724,7 +1745,7 @@ class SessionAssemblyController(QObject):
             answer = QMessageBox.question(
                 parent,
                 "Overwrite Existing File?",
-                f"A file already exists at:\n\n{target_path}\n\nOverwrite it?",
+                f"A file already exists at:\n\n{target_path}\n\nOverwrite the existing file?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No,
             )
@@ -1752,6 +1773,11 @@ class SessionAssemblyController(QObject):
             )
             if not path:
                 return None
+            if hasattr(processor, "validate_output_destination"):
+                safety_err = processor.validate_output_destination(snapshot, path, replace_existing=True)
+                if safety_err:
+                    QMessageBox.warning(parent, "Invalid Project Destination", safety_err)
+                    return None
             if not allow_overwrite and os.path.lexists(path):
                 QMessageBox.warning(
                     parent,
@@ -1769,7 +1795,7 @@ class SessionAssemblyController(QObject):
             return None
         target_path = self._resolve_in_dir(processor, chosen_dir, snapshot)
         if not self._confirm_destination_collision(
-            processor, chosen_dir, target_path, project_name, allow_overwrite=allow_overwrite,
+            processor, snapshot, chosen_dir, target_path, allow_overwrite=allow_overwrite,
         ):
             return None
         return target_path
@@ -1789,7 +1815,7 @@ class SessionAssemblyController(QObject):
         if configured_dir:
             target_path = self._resolve_in_dir(processor, configured_dir, snapshot)
             if not self._confirm_destination_collision(
-                processor, configured_dir, target_path, project_name, allow_overwrite=allow_overwrite,
+                processor, snapshot, configured_dir, target_path, allow_overwrite=allow_overwrite,
             ):
                 return None
             return target_path

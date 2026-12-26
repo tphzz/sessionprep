@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+import os
 from pathlib import Path
+import uuid
 
 from ptxlib.lowlevel import AudioFileWriteSpec
 from ..daw_processor import StageProgress
@@ -26,11 +28,19 @@ from ..strip_silence import (
     compute_strip_regions_for_file,
     compute_strip_regions_from_envelope,
 )
+from .project_io import (
+    canonical_project_path,
+    cleanup_dir_safe,
+    commit_project_dir_atomic,
+    is_link_or_junction,
+    path_lexists,
+    staged_project_dir,
+)
 from .protools_ptx_media import (
     StagedSessionDir,
-    cleanup_staged_session_dir,
     get_volume_info,
     stage_session_audio_files,
+    validate_session_name,
 )
 from .protools_ptx_plan import PlannedAudioTrack, ProToolsCreationPlan
 
@@ -213,6 +223,8 @@ def _build_expand_track_states(
 def _build_write_request(
     plan: ProToolsCreationPlan,
     staged: StagedSessionDir,
+    *,
+    final_session_dir: Path | None = None,
 ) -> tuple[OfflinePtxWriteRequest, tuple[str, ...]]:
     audio_files = tuple(
         AudioFileWriteSpec(
@@ -246,11 +258,12 @@ def _build_write_request(
     )
     track_states = _build_expand_track_states(plan.expand_folder_names, delete_names)
     vol_serial, vol_label = get_volume_info(staged.session_dir)
+    embedded_session_dir = final_session_dir if final_session_dir is not None else staged.session_dir
     return (
         OfflinePtxWriteRequest(
             ptxt_path=Path(plan.ptxt_path),
             output_ptx_path=staged.ptx_path,
-            session_dir=staged.session_dir,
+            session_dir=embedded_session_dir,
             sample_rate=staged.spec.sample_rate,
             bit_depth=staged.spec.bit_depth,
             audio_files=audio_files,
@@ -294,29 +307,107 @@ def _apply_offline_slot_a_trims(plan: ProToolsCreationPlan, ptx_path: Path, writ
         write_result.patch_summary["inserts"].extend(trim_summary["inserts"])
 
 
+def _remap_staged_to_final(staged: StagedSessionDir, final_session_dir: Path) -> StagedSessionDir:
+    final_audio_dir = final_session_dir / "Audio Files"
+    remapped_files = tuple(replace(sf, dest_path=str(final_audio_dir / sf.filename)) for sf in staged.staged_files)
+    by_norm = {k: replace(sf, dest_path=str(final_audio_dir / sf.filename)) for k, sf in staged.by_source_norm.items()}
+    return StagedSessionDir(
+        session_dir=final_session_dir,
+        audio_files_dir=final_audio_dir,
+        ptx_path=final_session_dir / staged.ptx_path.name,
+        spec=staged.spec,
+        staged_files=remapped_files,
+        by_source_norm=by_norm,
+    )
+
+
+def _write_and_publish_ptx(
+    plan: ProToolsCreationPlan,
+    req: OfflinePtxWriteRequest,
+    staged_dir: Path,
+    staged_ptx: Path,
+    final_session_dir: Path,
+    *,
+    replace_existing: bool,
+) -> OfflinePtxWriteResult:
+    """Write ``.ptx``, apply Slot A trims, and publish *staged_dir* atomically.
+
+    When overwriting a live symlink/junction, parks the link aside before ``write_offline_ptx_session``
+    so embedded ``0x1004`` audio paths resolve to *final_session_dir* rather than the old link target.
+    """
+    link_backup: Path | None = None
+    if replace_existing and is_link_or_junction(final_session_dir):
+        link_backup = final_session_dir.with_name(
+            f".{final_session_dir.name}.sp_old_{os.getpid()}_{uuid.uuid4().hex[:6]}"
+        )
+        cleanup_dir_safe(link_backup)
+        try:
+            os.replace(final_session_dir, link_backup)
+        except PermissionError as exc:
+            raise PermissionError(
+                f"Cannot replace existing Pro Tools project folder '{final_session_dir}' because one or more "
+                "files inside it are open in another application (such as your DAW). "
+                "Close the project and try again."
+            ) from exc
+    try:
+        write_result = write_offline_ptx_session(req)
+        _apply_offline_slot_a_trims(plan, staged_ptx, write_result)
+        commit_project_dir_atomic(
+            staged_dir,
+            final_session_dir,
+            replace_existing=replace_existing if link_backup is None else False,
+            daw_label="Pro Tools",
+        )
+    except BaseException:
+        if link_backup is not None and path_lexists(link_backup) and not path_lexists(final_session_dir):
+            try:
+                os.replace(link_backup, final_session_dir)
+            except OSError:
+                pass
+        raise
+    if link_backup is not None and path_lexists(link_backup):
+        try:
+            cleanup_dir_safe(link_backup)
+        except OSError:
+            pass
+    return write_result
+
+
 def execute_offline_ptx_creation(
     plan: ProToolsCreationPlan,
     project_dir: str | Path,
     *,
+    replace_existing: bool = False,
     progress_cb: Callable[[int, int, str], None] | None = None,
 ) -> OfflineProToolsSessionOutput:
-    """Stage audio media and write a complete ``.ptx`` session offline with atomic rollback on error."""
+    """Stage audio media and write a complete ``.ptx`` session offline with atomic publish/rollback."""
+    clean_name = validate_session_name(plan.session_name)
+    parent = Path(project_dir)
+    if not parent.is_dir():
+        raise FileNotFoundError(f"Pro Tools project directory does not exist: {parent}")
+    final_session_dir = parent / clean_name
+    if not replace_existing and path_lexists(final_session_dir):
+        raise FileExistsError(f"Output Pro Tools project already exists: {final_session_dir}")
+
     progress = StageProgress(progress_cb)
     progress.emit(0.02, f"Staging {len(plan.source_audio_paths)} audio files\u2026")
-    staged = stage_session_audio_files(
-        project_dir, plan.session_name, plan.source_audio_paths, plan.audio_spec,
-        progress_cb=progress.sub_callback(0.05, 0.60),
-    )
-    try:
+    with staged_project_dir(final_session_dir) as staged_dir:
+        staged = stage_session_audio_files(
+            project_dir, clean_name, plan.source_audio_paths, plan.audio_spec,
+            progress_cb=progress.sub_callback(0.05, 0.60),
+            staging_dir=staged_dir,
+        )
         progress.emit(0.64, "Preparing tracks and Strip Silence clips\u2026")
-        req, strip_warnings = _build_write_request(plan, staged)
+        canonical_final = canonical_project_path(final_session_dir)
+        req, strip_warnings = _build_write_request(plan, staged, final_session_dir=canonical_final)
         progress.emit(0.80, f"Writing {staged.ptx_path.name}\u2026")
-        write_result = write_offline_ptx_session(req)
-        _apply_offline_slot_a_trims(plan, staged.ptx_path, write_result)
-        progress.emit(1.0, f"Saved {staged.ptx_path.name}")
-    except BaseException:
-        cleanup_staged_session_dir(staged.session_dir)
-        raise
+        write_result = _write_and_publish_ptx(
+            plan, req, staged_dir, staged.ptx_path, final_session_dir,
+            replace_existing=replace_existing,
+        )
+        final_staged = _remap_staged_to_final(staged, final_session_dir)
+        write_result = replace(write_result, ptx_path=final_staged.ptx_path)
+        progress.emit(1.0, f"Saved {final_staged.ptx_path.name}")
     return OfflineProToolsSessionOutput(
-        plan=plan, staged=staged, write_result=write_result, strip_warnings=strip_warnings,
+        plan=plan, staged=final_staged, write_result=write_result, strip_warnings=strip_warnings,
     )

@@ -89,6 +89,7 @@ from .ardour_xml import (
     update_ardour_sample_format,
 )
 from .daw_topology_extractors import extract_ardour_snapshot_from_session
+from .project_io import DestinationCheckSpec, validate_project_destination
 from .template_topology import evaluate_template_topology
 
 log = logging.getLogger(__name__)
@@ -146,12 +147,6 @@ class _ArdourMediaContext:
     staged_by_src: dict[str, StagedArdourWav]
     source_ids_by_file: dict[str, tuple[str, ...]]
     clip_warnings: list[tuple[str, float]]
-
-
-def _path_is_same_or_inside(child: Path, parent: Path) -> bool:
-    c = Path(os.path.normcase(os.path.realpath(str(child))))
-    p = Path(os.path.normcase(os.path.realpath(str(parent))))
-    return c == p or c.is_relative_to(p)
 
 
 def _sanitize_ardour_route_name(raw_name: str, fallback: str) -> str:
@@ -1178,37 +1173,34 @@ class ArdourDawProcessor(DawProcessor):
 
     # ── Transfer Execution (Atomic <Project>/<Project>.ardour + interchange/) ──
 
-    def _validate_transfer_output_path(
+    def _normalize_output_ardour_path(self, session: SessionContext, output_path: str) -> Path:
+        dest_ardour = Path(output_path)
+        if dest_ardour.suffix.lower() != ".ardour":
+            stem = self._safe_project_stem(session)
+            dest_ardour = dest_ardour / stem / f"{stem}.ardour"
+        return dest_ardour
+
+    def validate_output_destination(
         self,
-        dest_ardour: Path,
-        session: SessionContext | None = None,
+        session: SessionContext,
+        output_path: str,
+        *,
+        replace_existing: bool = True,
     ) -> str | None:
-        dest_dir = dest_ardour.parent
-        dest_dir_res = dest_dir.resolve(strict=False)
-        if dest_dir_res == dest_dir_res.parent:
-            return "Choose a project subfolder (not a filesystem root) for the Ardour session."
-        if dest_dir.is_file() or (dest_dir.is_symlink() and not dest_dir.is_dir()):
-            return f"Output Ardour session folder path is an existing file: {dest_dir}"
-        if not self._is_blank_project and self._template_path:
-            tpl_path = Path(self._template_path)
-            if (
-                _path_is_same_or_inside(tpl_path, dest_ardour)
-                or _path_is_same_or_inside(tpl_path, dest_dir)
-                or _path_is_same_or_inside(dest_dir, tpl_path.parent)
-            ):
-                return (
-                    "Choose a separate output session folder outside the template directory to "
-                    "preserve the Ardour template."
-                )
-        if session is not None:
-            for tc in (*session.output_tracks, *session.tracks):
-                for raw_p in (tc.filepath, tc.processed_filepath):
-                    if raw_p and _path_is_same_or_inside(Path(raw_p), dest_dir):
-                        return (
-                            "Choose an output Ardour session folder outside the source audio directory "
-                            "so source files are never overwritten."
-                        )
-        return None
+        if not (output_path or "").strip():
+            return None
+        dest_ardour = self._normalize_output_ardour_path(session, output_path)
+        return validate_project_destination(DestinationCheckSpec(
+            output_path=dest_ardour,
+            project_root=dest_ardour.parent,
+            output_kind="folder",
+            daw_label="Ardour",
+            template_path=self._template_path,
+            is_blank_project=self._is_blank_project,
+            replace_existing=replace_existing,
+            forbid_inside_template_parent=True,
+            session=session,
+        ))
 
     def transfer(
         self,
@@ -1220,11 +1212,9 @@ class ArdourDawProcessor(DawProcessor):
         del close_when_done
         if not session.daw_state.get(self.id, {}).get("assignments"):
             return []
-        dest_ardour = Path(output_path)
-        if dest_ardour.suffix.lower() != ".ardour":
-            stem = self._safe_project_stem(session)
-            dest_ardour = dest_ardour / stem / f"{stem}.ardour"
-        err_msg = self._validate_transfer_output_path(dest_ardour, session=session)
+        dest_ardour = self._normalize_output_ardour_path(session, output_path)
+        replace_existing = not session.config.get("_batch_transfer", False)
+        err_msg = self.validate_output_destination(session, str(dest_ardour), replace_existing=replace_existing)
         if err_msg:
             return [DawCommandResult(DawCommand("save_project", str(dest_ardour), {}), False, err_msg)]
         opts = self._stage_options_from_session(session)
@@ -1236,9 +1226,6 @@ class ArdourDawProcessor(DawProcessor):
         try:
             dest_dir.parent.mkdir(parents=True, exist_ok=True)
             tmp_root = Path(tempfile.mkdtemp(prefix=f".{dest_dir.name}.sp_stage_", dir=str(dest_dir.parent)))
-            replace_existing = not session.config.get("_batch_transfer", False)
-            if not replace_existing and (dest_dir.exists() or dest_dir.is_symlink()):
-                raise FileExistsError(f"Output Ardour session already exists: {dest_dir}")
             graph, placed, final_faders, clip_warnings = self._execute_staged_transfer(
                 session, opts, dest_ardour, tmp_root, results,
                 replace_existing=replace_existing, progress=progress,

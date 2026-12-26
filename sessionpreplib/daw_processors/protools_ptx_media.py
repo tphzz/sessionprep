@@ -13,7 +13,6 @@ from pathlib import Path
 import re
 import secrets
 import shutil
-import stat
 import struct
 import sys
 import tempfile
@@ -28,6 +27,7 @@ from .audio_src import (
     convert_and_write_wav,
     verify_float_wav_finite as _verify_float_wav_finite,
 )
+from .project_io import cleanup_dir_safe as _cleanup_dir_safe
 from ptxlib.constants import VALID_PROTOOLS_SAMPLE_RATES
 
 log = logging.getLogger(__name__)
@@ -154,6 +154,9 @@ def _validate_session_name(session_name: str) -> str:
     ):
         raise ValueError(f"Invalid Pro Tools session name: {session_name!r}")
     return clean
+
+
+validate_session_name = _validate_session_name
 
 
 def _unique_wav_filename(stem: str, used_lower: set[str]) -> str:
@@ -383,22 +386,12 @@ def _stage_single_audio_file(
     )
 
 
-def _on_rmtree_exc(func, path: str, _exc: BaseException) -> None:
-    try:
-        os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
-        func(path)
-    except OSError:
-        pass
-
-
 def cleanup_staged_session_dir(session_dir: Path) -> None:
     """Remove a newly staged session directory on failure (never follows symlinks/junctions or masks errors)."""
-    is_link = session_dir.is_symlink() or (hasattr(session_dir, "is_junction") and session_dir.is_junction())
-    if session_dir.exists() and not is_link:
-        try:
-            shutil.rmtree(session_dir, onexc=_on_rmtree_exc)
-        except OSError as exc:
-            log.warning("Failed to clean up staged session directory %s: %s", session_dir, exc)
+    try:
+        _cleanup_dir_safe(session_dir)
+    except OSError as exc:
+        log.warning("Failed to clean up staged session directory %s: %s", session_dir, exc)
 
 
 def stage_session_audio_files(
@@ -408,11 +401,12 @@ def stage_session_audio_files(
     spec: TargetAudioSpec,
     *,
     progress_cb: Callable[[int, int, str], None] | None = None,
+    staging_dir: Path | None = None,
 ) -> StagedSessionDir:
-    """Create ``<project_dir>/<session_name>/Audio Files/`` and stage deduplicated WAV assets.
+    """Create ``<session_dir>/Audio Files/`` and stage deduplicated WAV assets.
 
-    Atomically creates ``session_dir`` first (refusing pre-existing directories) and cleans up
-    only a directory created by this call if staging fails.
+    When *staging_dir* is ``None``, atomically creates ``<project_dir>/<session_name>``
+    (refusing pre-existing directories) and cleans up only that directory on failure.
     """
     clean_name = _validate_session_name(session_name)
     parent = Path(project_dir)
@@ -428,7 +422,7 @@ def stage_session_audio_files(
             seen_norm.add(norm_key)
             unique_sources.append((src, norm_key))
 
-    session_dir = parent / clean_name
+    session_dir = Path(staging_dir) if staging_dir is not None else (parent / clean_name)
     session_dir.mkdir(parents=False, exist_ok=False)
     audio_dir = session_dir / "Audio Files"
     staged: list[StagedAudioFile] = []

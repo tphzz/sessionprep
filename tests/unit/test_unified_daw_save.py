@@ -207,28 +207,41 @@ def test_configured_project_dir_guards_against_silent_overwrites(
     )
     try:
         warnings: list[str] = []
-        questions: list[str] = []
+        questions: list[tuple[str, str]] = []
         monkeypatch.setattr(QMessageBox, "warning", lambda _p, title, _msg: warnings.append(title))
+        monkeypatch.setattr(
+            QMessageBox, "question",
+            lambda _p, title, body, *_a: (questions.append((title, body)) or QMessageBox.StandardButton.No),
+        )
 
         snap = SessionContext(tracks=[], config={}, project_name="Song One")
         pt = next(p for p in state.daw_processors if isinstance(p, ProToolsDawProcessor))
         rp = next(p for p in state.daw_processors if isinstance(p, ReaperDawProcessor))
         dp = next(p for p in state.daw_processors if isinstance(p, DawProjectDawProcessor))
 
+        # Pro Tools Offline .ptx, REAPER, and DAWproject all prompt uniformly on interactive overwrite
         assert ctrl.resolve_output_path(pt, snap, batch_mode=False) is None
-        assert warnings == ["Project Already Exists"]
-
-        monkeypatch.setattr(
-            QMessageBox, "question",
-            lambda _p, title, *_a: (questions.append(title) or QMessageBox.StandardButton.No),
-        )
         assert ctrl.resolve_output_path(rp, snap, batch_mode=False) is None
         assert ctrl.resolve_output_path(dp, snap, batch_mode=False) is None
-        assert questions == ["Overwrite Existing Project?", "Overwrite Existing File?"]
+        assert [t for t, _b in questions] == [
+            "Overwrite Existing Project?",
+            "Overwrite Existing Project?",
+            "Overwrite Existing File?",
+        ]
+        assert "replace the entire folder" in questions[0][1]
+        assert "replace the entire folder" in questions[1][1]
+        assert warnings == []
 
         monkeypatch.setattr(QMessageBox, "question", lambda *_a: QMessageBox.StandardButton.Yes)
+        assert ctrl.resolve_output_path(pt, snap, batch_mode=False) == str(pt_dir / "Song One" / "Song One.ptx")
         assert ctrl.resolve_output_path(rp, snap, batch_mode=False) == str(rp_dir / "Song One" / "Song One.rpp")
         assert ctrl.resolve_output_path(dp, snap, batch_mode=False) == str(dp_dir / "Song One.dawproject")
+
+        # Live PTSL mode explicitly refuses overwrite (supports_overwrite=False)
+        pt.configure({"protools_transfer_backend": "ptsl_hybrid", "protools_project_dir": str(pt_dir)})
+        assert pt.supports_overwrite is False
+        assert ctrl.resolve_output_path(pt, snap, batch_mode=False) is None
+        assert warnings == ["Project Already Exists"]
     finally:
         _cleanup(ctrl)
 
