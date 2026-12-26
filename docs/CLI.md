@@ -18,9 +18,7 @@ The CLI covers Phase 2 workflows: batch diagnostics, optional whole-track correc
 
 ## 1. Installation & Running
 
-### Standalone executable (Windows & Linux)
-
-The Windows installer and Linux packages (`.tar.gz`, `.deb`, `.rpm`) from the GitHub Releases page include both `sessionprep-gui` and the `sessionprep` CLI executable. (macOS releases ship only the desktop `SessionPrep.app` bundle; on macOS, install from source below to use the CLI.)
+Standalone downloads on the GitHub Releases page ship the desktop GUI. To use the `sessionprep` CLI, run directly from a repository checkout or install the Python package:
 
 ### From source / Python package
 

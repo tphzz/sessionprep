@@ -1,4 +1,4 @@
-"""Package native Windows payloads and assemble one adaptive x64/ARM64 setup."""
+"""Package native GUI Windows payloads into platform-specific x64/ARM64 installers and signing kits."""
 from __future__ import annotations
 
 import argparse
@@ -30,27 +30,7 @@ def verify_pe(path, architecture):
 
 
 def verify_payload(root, architecture):
-    for stem in ("sessionprep", "sessionprep-gui"):
-        verify_pe(Path(root) / f"{stem}.dist" / f"{stem}-win-{architecture}.exe", architecture)
-
-
-def extract_payload(archive, destination, version, sha, architecture, configuration):
-    destination = Path(destination)
-    expected = dict(schema=1, version=version, sha=sha, architecture=architecture, configuration=configuration)
-    with zipfile.ZipFile(archive) as stream:
-        for info in stream.infolist():
-            name = info.filename.replace("\\", "/")
-            resolved = (destination / name).resolve()
-            if (not resolved.is_relative_to(destination.resolve()) or name.startswith("/")
-                    or ":" in name or (info.external_attr >> 16) & 0o170000 == 0o120000):
-                raise ValueError(f"Unsafe ZIP member: {info.filename}")
-        actual = json.loads(stream.read("innosetup-rebuild.json"))
-        if actual != expected:
-            raise ValueError(f"Windows payload identity mismatch: {archive}")
-        destination.mkdir(parents=True, exist_ok=False)
-        stream.extractall(destination)
-    verify_payload(destination / "dist_nuitka", architecture)
-    return destination / "dist_nuitka"
+    verify_pe(Path(root) / "sessionprep-gui.dist" / f"sessionprep-gui-win-{architecture}.exe", architecture)
 
 
 def copy_definitions(stage):
@@ -70,8 +50,9 @@ def create_kit(stage, output, version, suffix, dist_dir):
         'sessionprepSignTool definition: signtool.exe sign /a /fd SHA256 /t http://time.certum.pl/ $f\n',
         encoding="utf-8")
     target = output / f"sessionprep-{version}-{suffix}-innosetup-input.zip"
-    with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as stream:
-        for path in stage.rglob("*"):
+    # ZIP_STORED avoids single-threaded double-deflation: CI artifact upload compresses once on the wire.
+    with zipfile.ZipFile(target, "w", zipfile.ZIP_STORED) as stream:
+        for path in sorted(stage.rglob("*")):
             if path.is_file():
                 stream.write(path, path.relative_to(stage).as_posix())
 
@@ -118,14 +99,13 @@ def main():
     parser = argparse.ArgumentParser(__doc__)
     modes = parser.add_subparsers(dest="mode", required=True)
     modes.add_parser("check", help="Check installer compiler discovery without building")
-    for mode in ("single", "bundle"):
-        child = modes.add_parser(mode)
-        child.add_argument("--architecture", choices=("x64", "arm64"))
-        child.add_argument("--version", required=True)
-        child.add_argument("--sha", required=True)
-        child.add_argument("--configuration", required=True, choices=("release", "debug"))
-        child.add_argument("--artifact-root", type=Path)
-        child.add_argument("--output", type=Path, required=True)
+    single = modes.add_parser("single", help="Build a platform-specific Windows installer and rebuild kit")
+    single.add_argument("--architecture", choices=("x64", "arm64"), required=True)
+    single.add_argument("--version", required=True)
+    single.add_argument("--sha", required=True)
+    single.add_argument("--configuration", required=True, choices=("release", "debug"))
+    single.add_argument("--output", type=Path, required=True)
+    single.add_argument("--kit-output", type=Path, help="Optional separate directory for the rebuild kit ZIP")
     args = parser.parse_args()
     compiler = resolve_iscc()
     if args.mode == "check":
@@ -133,42 +113,21 @@ def main():
         return
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
+    kit_output = args.kit_output.resolve() if args.kit_output is not None else output
+    kit_output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="sessionprep-inno-") as temporary:
         stage = Path(temporary)
         copy_definitions(stage)
-        if args.mode == "single":
-            if not args.architecture:
-                parser.error("single mode requires --architecture")
-            verify_payload(ROOT / "dist_nuitka", args.architecture)
-            payload = stage / "dist_nuitka"
-            payload.mkdir()
-            for stem in ("sessionprep", "sessionprep-gui"):
-                shutil.copytree(ROOT / "dist_nuitka" / f"{stem}.dist", payload / f"{stem}.dist")
-            (stage / "innosetup-rebuild.json").write_text(json.dumps(dict(
-                schema=1, version=args.version, sha=args.sha, architecture=args.architecture,
-                configuration=args.configuration)), encoding="utf-8")
-            suffix, dist_dir = "win-" + args.architecture, "dist_nuitka"
-        else:
-            if args.artifact_root is None:
-                parser.error("bundle mode requires --artifact-root")
-            # Validate the checksummed outer artifacts before extracting any payload.
-            import importlib.util
-            spec = importlib.util.spec_from_file_location("ci_artifacts", ROOT / "packaging/github/build.py")
-            ci = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(ci)
-            (stage / "payloads").mkdir()
-            for architecture in ("x64", "arm64"):
-                artifact = args.artifact_root / f"sessionprep-win-{architecture}-{args.configuration}"
-                ci.verify_manifest(artifact, "win-" + architecture, args.version, args.sha,
-                                   args.configuration == "debug")
-                archive = artifact / f"sessionprep-{args.version}-win-{architecture}-innosetup-input.zip"
-                extracted = extract_payload(archive, stage / ("input-" + architecture), args.version,
-                                            args.sha, architecture, args.configuration)
-                shutil.move(str(extracted), stage / "payloads" / architecture)
-                shutil.rmtree(stage / ("input-" + architecture))
-            suffix, dist_dir = "win-universal", "payloads"
+        verify_payload(ROOT / "dist_nuitka", args.architecture)
+        payload = stage / "dist_nuitka"
+        payload.mkdir()
+        shutil.copytree(ROOT / "dist_nuitka" / "sessionprep-gui.dist", payload / "sessionprep-gui.dist")
+        (stage / "innosetup-rebuild.json").write_text(json.dumps(dict(
+            schema=1, version=args.version, sha=args.sha, architecture=args.architecture,
+            configuration=args.configuration)), encoding="utf-8")
+        suffix, dist_dir = "win-" + args.architecture, "dist_nuitka"
         compile_installer(stage, output, args.version, suffix, dist_dir)
-        create_kit(stage, output, args.version, suffix, dist_dir)
+        create_kit(stage, kit_output, args.version, suffix, dist_dir)
 
 
 if __name__ == "__main__":

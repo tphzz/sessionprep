@@ -138,27 +138,8 @@ NUITKA_GUI_USER_PACKAGE_CONFIGS_BY_PLATFORM = {
     ),
 }
 
-# Target Definitions
+# Target Definitions (standalone builds ship the desktop GUI only; CLI runs from source / Python package)
 TARGETS = {
-    "cli": {
-        "script": "sessionprep.py",
-        "name": get_executable_name("sessionprep"),
-        "console": True,
-        # Nuitka specific
-        "nuitka_exclude": [
-            "PySide6", "shiboken6", "sessionprepgui", "tkinter", "unittest"
-        ],
-        "nuitka_plugins": [],
-        "nuitka_include_modules": [BUILD_VERSION_MODULE],
-        # Rich selects versioned terminal-width tables through importlib at runtime.
-        "nuitka_include_packages": ["rich._unicode_data"],
-        # logicxkit loads stock Apple AU donor blobs and parameter tables from package data;
-        # restrict patterns so unused macOS Swift helper scripts in logicxkit/native/ are excluded.
-        "nuitka_include_package_data": ["logicxkit:*.slot", "logicxkit:*.json"],
-        "include_data": [
-            (LIB_RES_DIR, os.path.join("sessionpreplib", "res")),
-        ],
-    },
     "gui": {
         "script": "sessionprep-gui.py",
         "name": get_executable_name("sessionprep-gui"),

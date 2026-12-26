@@ -47,6 +47,7 @@ first and therefore requires authenticated read access.
 | `--staging-dir DIR` | Selected output; may not overlap artifacts or the working directory. |
 | `--release-tag TAG` / `--release-title TITLE` | Optional technical tag/title override; ownership checks still apply. |
 | `--producer-run-id ID` | Producing run ID; defaults to `GITHUB_RUN_ID`, otherwise zero. |
+| `--upload-concurrency N` | Parallel asset uploads (`1`–`4`, default `1`). |
 | `--dry-run` | Stage without release API writes. |
 
 The generic CLI checks allowlisted files and duplicate basenames. SessionPrep's

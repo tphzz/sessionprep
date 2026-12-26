@@ -105,10 +105,7 @@ def native_executables(dist, platform):
             executable = plistlib.load(stream)["CFBundleExecutable"]
         return None, contents / "MacOS" / executable
     suffix = platform + (".exe" if platform.startswith("win-") else "")
-    cli = dist / "sessionprep.dist" / f"sessionprep-{suffix}"
-    # Linux packaging merges both payloads into the installed directory.
-    gui_root = cli.parent if platform.startswith("linux-") else dist / "sessionprep-gui.dist"
-    return cli, gui_root / f"sessionprep-gui-{suffix}"
+    return None, dist / "sessionprep-gui.dist" / f"sessionprep-gui-{suffix}"
 
 
 def main():

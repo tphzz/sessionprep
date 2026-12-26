@@ -85,22 +85,15 @@ jobs:
       architecture: both
     secrets:
       MACOS_DEV_ID_CERT_NAME: ${{ secrets.MACOS_DEV_ID_CERT_NAME }}
-  windows-installer:
-    needs:
-    - checks
-    - windows-x64
-    - windows-arm64
-    uses: ./.github/workflows/93-windows-bundle.yml
-    with:
-      version: ${{ needs.checks.outputs.version }}
-      sha: ${{ needs.checks.outputs.sha }}
-      debug: ${{ inputs.debug }}
   release:
     name: Collect verified artifacts and replace owned draft
     if: ${{ !inputs.debug }}
     needs:
     - checks
-    - windows-installer
+    - linux-x64
+    - windows-x64
+    - linux-arm64
+    - windows-arm64
     - macos
     runs-on:
     - self-hosted
@@ -166,7 +159,7 @@ jobs:
         mode=branch
         title="SessionPrep preview: $REF_NAME"
         if [[ "$REF_TYPE" == "tag" ]]; then mode=tag; title="SessionPrep $REF_NAME"; fi
-        python3 packaging/github/ci_timings.py run --log "$SESSIONPREP_TIMING_LOG" --phase "Publish draft release" -- bash packaging/github/publish-draft-release.sh --artifact-root release-assets --staging-dir staged-release --mode "$mode" --ref-name "$REF_NAME" --target "$SOURCE_SHA" --repo "$GITHUB_REPOSITORY" --release-title "$title" --producer-run-id "$GITHUB_RUN_ID"
+        python3 packaging/github/ci_timings.py run --log "$SESSIONPREP_TIMING_LOG" --phase "Publish draft release" -- bash packaging/github/publish-draft-release.sh --artifact-root release-assets --staging-dir staged-release --mode "$mode" --ref-name "$REF_NAME" --target "$SOURCE_SHA" --repo "$GITHUB_REPOSITORY" --release-title "$title" --producer-run-id "$GITHUB_RUN_ID" --upload-concurrency 2
     - name: Publish timing summary
       if: ${{ always() && env.SESSIONPREP_TIMING_LOG != '' }}
       shell: bash
@@ -210,7 +203,6 @@ jobs:
     - linux-arm64
     - windows-arm64
     - macos
-    - windows-installer
     - release
     runs-on:
     - self-hosted

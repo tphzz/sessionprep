@@ -135,7 +135,7 @@ jobs:
         set -euo pipefail
         cd "$SOURCE_DIR"
         python_path="$PYTHON_INSTALL"
-        "$python_path" packaging/github/ci_timings.py run --log "$SESSIONPREP_TIMING_LOG" --phase "arm64: uv sync" -- uv sync --frozen --extra cli --extra gui --python "$python_path"
+        "$python_path" packaging/github/ci_timings.py run --log "$SESSIONPREP_TIMING_LOG" --phase "arm64: uv sync" -- uv sync --frozen --extra gui --python "$python_path"
         build_args=(--platform "$BUILD_PLATFORM" --version "$BUILD_VERSION" --sha "$SOURCE_SHA")
         if [[ "$DEBUG_BUILD" == "true" ]]; then build_args+=(--debug); fi
         "$python_path" packaging/github/ci_timings.py nuitka --log "$SESSIONPREP_TIMING_LOG" --phase "arm64: Compile GUI (Nuitka)" -- uv run --frozen --python "$python_path" python packaging/github/build.py compile "${build_args[@]}"
@@ -167,7 +167,7 @@ jobs:
         set -euo pipefail
         cd "$SOURCE_DIR"
         python_path="$PYTHON_INSTALL"
-        "$python_path" packaging/github/ci_timings.py run --log "$SESSIONPREP_TIMING_LOG" --phase "x64: uv sync" -- uv sync --frozen --extra cli --extra gui --python "$python_path"
+        "$python_path" packaging/github/ci_timings.py run --log "$SESSIONPREP_TIMING_LOG" --phase "x64: uv sync" -- uv sync --frozen --extra gui --python "$python_path"
         build_args=(--platform "$BUILD_PLATFORM" --version "$BUILD_VERSION" --sha "$SOURCE_SHA")
         if [[ "$DEBUG_BUILD" == "true" ]]; then build_args+=(--debug); fi
         "$python_path" packaging/github/ci_timings.py nuitka --log "$SESSIONPREP_TIMING_LOG" --phase "x64: Compile GUI (Nuitka)" -- uv run --frozen --python "$python_path" python packaging/github/build.py compile "${build_args[@]}"

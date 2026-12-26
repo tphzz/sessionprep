@@ -1,5 +1,7 @@
 """Pure ownership and ordering rules for unpublished GitHub release replacement."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
 import hashlib
 import json
 from pathlib import Path
@@ -13,6 +15,7 @@ from urllib.parse import quote, urlsplit
 
 
 _UPLOAD_ATTEMPTS = 3
+_MAX_UPLOAD_CONCURRENCY = 4
 _TRANSIENT_UPLOAD_STATUS = {"408", "500", "502", "503", "504"}
 _TRANSIENT_CURL_ERRORS = {5, 6, 7, 18, 28, 52, 55, 56, 92}
 
@@ -178,7 +181,92 @@ class GitHub:
         return [item for page in pages for item in page]
 
 
-def publish(client, *, mode, ref_name, release_tag, target, run_id, title, assets):
+def _upload_assets(client, candidate, assets, upload_concurrency=1):
+    workers = max(1, min(_MAX_UPLOAD_CONCURRENCY, int(upload_concurrency)))
+    if workers <= 1 or len(assets) <= 1:
+        for path in assets:
+            client.upload(candidate, path)
+        return
+    with ThreadPoolExecutor(max_workers=min(workers, len(assets))) as pool:
+        futures = [pool.submit(client.upload, candidate, path) for path in assets]
+        first_error = None
+        for future in as_completed(futures):
+            try:
+                future.result()
+            except Exception as exc:
+                if first_error is None:
+                    first_error = exc
+                    for pending in futures:
+                        pending.cancel()
+        if first_error is not None:
+            raise first_error
+
+
+def _verify_uploaded_assets(client, identifier, assets):
+    uploaded = client.assets(identifier)
+    expected = {path.name: path.stat().st_size for path in assets}
+    completed = {item["name"]: item["size"] for item in uploaded if item.get("state") == "uploaded"}
+    if len(uploaded) != len(expected) or completed != expected:
+        raise ValueError(f"Uploaded asset count/name/size mismatch or unfinished upload for release {identifier}")
+    by_name = {item["name"]: item for item in uploaded}
+    for path in assets:
+        digest = hashlib.sha256()
+        with path.open("rb") as source:
+            for block in iter(lambda: source.read(1024 * 1024), b""):
+                digest.update(block)
+        if by_name[path.name].get("digest") != "sha256:" + digest.hexdigest():
+            raise ValueError(f"Uploaded asset digest mismatch for {path.name}")
+
+
+@dataclass(frozen=True)
+class _PublishContext:
+    mode: str
+    ref_name: str
+    release_tag: str
+    target: str
+    run_id: int
+    title: str
+    body: str
+    tag_exists: bool
+
+
+def _check_retirement_preconditions(client, ctx, *, candidate, original, plan):
+    identifier = candidate["id"]
+    fresh = [item for item in client.releases() if item["id"] != identifier]
+    fresh_plan = replacement_plan(fresh, ctx.mode, ctx.ref_name, ctx.release_tag, ctx.run_id)
+    if fresh_plan["skip"]:
+        raise ValueError("A newer preview appeared during upload; retaining it")
+    if ctx.mode == "tag" and not client.resolve_tag(ctx.release_tag).lower().startswith(ctx.target.lower()):
+        raise ValueError("Tag moved during upload; keeping prior releases unchanged")
+    originals = {item["id"]: item for item in original}
+    if fresh_plan["delete"] != plan["delete"]:
+        raise ValueError("Release set changed during upload; retry this build")
+    assert_deletable(client.get_release(identifier), candidate, ctx.mode, ctx.ref_name)
+    for old_id in plan["delete"]:
+        assert_deletable(client.get_release(old_id), originals[old_id], ctx.mode, ctx.ref_name)
+    return originals
+
+
+def _execute_retirement_and_promote(client, ctx, *, candidate, originals, plan, retired_flag):
+    identifier = candidate["id"]
+    for old_id in plan["delete"]:
+        assert_deletable(client.get_release(old_id), originals[old_id], ctx.mode, ctx.ref_name)
+        retired_flag[0] = True
+        client.delete_release(old_id)
+    if ctx.tag_exists:
+        if any(item.get("tag_name") == ctx.release_tag for item in client.releases()):
+            raise ValueError("Synthetic tag acquired another release; refusing deletion")
+        retired_flag[0] = True
+        client.delete_tag(ctx.release_tag)
+    assert_deletable(client.get_release(identifier), candidate, ctx.mode, ctx.ref_name)
+    final = client.update_release(identifier, dict(
+        tag_name=ctx.release_tag, target_commitish=ctx.target, name=ctx.title,
+        body=ctx.body, draft=True, prerelease=ctx.mode == "branch",
+    ))
+    print(f"Draft release ready: id={identifier} url={final.get('html_url', '')}")
+
+
+def publish(client, *, mode, ref_name, release_tag, target, run_id, title, assets, upload_concurrency=1):
     original = client.releases()
     plan = replacement_plan(original, mode, ref_name, release_tag, run_id)
     if plan["skip"]:
@@ -191,61 +279,25 @@ def publish(client, *, mode, ref_name, release_tag, target, run_id, title, asset
         raise ValueError("Refusing to move a synthetic tag without matching draft ownership")
     marker = f"<!-- github-draft-release-key: {mode}:{ref_name} -->"
     body = f"{marker}\n<!-- sessionprep-run: {run_id} -->\n\nSource: {ref_name} at {target}."
+    ctx = _PublishContext(mode, ref_name, release_tag, target, run_id, title, body, tag_exists)
     candidate_tag = f"sessionprep-staging-{hashlib.sha256(release_tag.encode()).hexdigest()[:12]}-{run_id}-{uuid.uuid4().hex[:8]}"
     candidate = client.create_release(dict(tag_name=candidate_tag, target_commitish=target,
         name=title + " (preparing)", body=body + "\n<!-- sessionprep-candidate -->", draft=True,
         prerelease=mode == "branch"))
     identifier = candidate["id"]
-    retirement_started = False
+    retired_flag = [False]
     try:
-        for path in assets:
-            client.upload(candidate, path)
-        uploaded = client.assets(identifier)
-        expected = {path.name: path.stat().st_size for path in assets}
-        completed = {item["name"]: item["size"] for item in uploaded if item.get("state") == "uploaded"}
-        if len(uploaded) != len(expected) or completed != expected:
-            raise ValueError(f"Uploaded asset count/name/size mismatch or unfinished upload for release {identifier}")
-        by_name = {item["name"]: item for item in uploaded}
-        for path in assets:
-            digest = hashlib.sha256()
-            with path.open("rb") as source:
-                for block in iter(lambda: source.read(1024 * 1024), b""):
-                    digest.update(block)
-            if by_name[path.name].get("digest") != "sha256:" + digest.hexdigest():
-                raise ValueError(f"Uploaded asset digest mismatch for {path.name}")
-        # Another producer or a human may have acted during uploads.
-        fresh = [item for item in client.releases() if item["id"] != identifier]
-        fresh_plan = replacement_plan(fresh, mode, ref_name, release_tag, run_id)
-        if fresh_plan["skip"]:
-            raise ValueError("A newer preview appeared during upload; retaining it")
-        if mode == "tag" and not client.resolve_tag(release_tag).lower().startswith(target.lower()):
-            raise ValueError("Tag moved during upload; keeping prior releases unchanged")
-        originals = {item["id"]: item for item in original}
-        # Never delete an object that appeared/changed after the reviewed snapshot.
-        if fresh_plan["delete"] != plan["delete"]:
-            raise ValueError("Release set changed during upload; retry this build")
-        assert_deletable(client.get_release(identifier), candidate, mode, ref_name)
-        for old_id in plan["delete"]:
-            assert_deletable(client.get_release(old_id), originals[old_id], mode, ref_name)
-        for old_id in plan["delete"]:
-            assert_deletable(client.get_release(old_id), originals[old_id], mode, ref_name)
-            retirement_started = True
-            client.delete_release(old_id)
-        if tag_exists:
-            if any(item.get("tag_name") == release_tag for item in client.releases()):
-                raise ValueError("Synthetic tag acquired another release; refusing deletion")
-            retirement_started = True
-            client.delete_tag(release_tag)
-        assert_deletable(client.get_release(identifier), candidate, mode, ref_name)
-        final = client.update_release(identifier, dict(tag_name=release_tag, target_commitish=target,
-                    name=title, body=body, draft=True, prerelease=mode == "branch"))
-        print(f"Draft release ready: id={identifier} url={final.get('html_url', '')}")
+        _upload_assets(client, candidate, assets, upload_concurrency=upload_concurrency)
+        _verify_uploaded_assets(client, identifier, assets)
+        originals = _check_retirement_preconditions(client, ctx, candidate=candidate, original=original, plan=plan)
+        _execute_retirement_and_promote(
+            client, ctx, candidate=candidate, originals=originals, plan=plan, retired_flag=retired_flag,
+        )
     except Exception:
-        if retirement_started:
+        if retired_flag[0]:
             print(f"Verified candidate {identifier} retained after retirement began; review/retry promotion.", file=sys.stderr)
             raise
         # Failed preparation must preserve prior previews and published human work.
-        # An ambiguous successful promotion is retained rather than deleted.
         try:
             current = client.get_release(identifier)
             assert_deletable(current, candidate, mode, ref_name)
@@ -268,15 +320,19 @@ def main():
         command.add_argument("--" + name, required=True)
     command.add_argument("--producer-run-id", type=int, required=True)
     command.add_argument("--assets", type=Path, required=True)
+    command.add_argument("--upload-concurrency", type=int, default=1)
     args = parser.parse_args()
     if args.command == "tag":
         print(branch_tag(args.ref_name))
     else:
+        if args.upload_concurrency < 1:
+            raise ValueError("--upload-concurrency must be >= 1")
         assets = sorted(path for path in args.assets.iterdir() if path.is_file())
         if not assets:
             raise ValueError("No staged release assets")
         publish(GitHub(args.repo), mode=args.mode, ref_name=args.ref_name, release_tag=args.release_tag,
-                target=args.target, run_id=args.producer_run_id, title=args.title, assets=assets)
+                target=args.target, run_id=args.producer_run_id, title=args.title, assets=assets,
+                upload_concurrency=args.upload_concurrency)
 
 
 if __name__ == "__main__":

@@ -12,40 +12,25 @@ installer = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(installer)
 
 
-def test_payload_extraction_rejects_traversal(tmp_path):
-    archive = tmp_path / "input.zip"
-    with zipfile.ZipFile(archive, "w") as stream:
-        stream.writestr("../escape", "bad")
-    with pytest.raises(ValueError, match="Unsafe"):
-        installer.extract_payload(archive, tmp_path / "stage", "0.3.5", "a" * 40, "x64", "release")
-    assert not (tmp_path / "escape").exists()
-
-
-def test_payload_extraction_rejects_wrong_commit_before_copying(tmp_path):
-    archive = tmp_path / "input.zip"
-    with zipfile.ZipFile(archive, "w") as stream:
-        stream.writestr("innosetup-rebuild.json", json.dumps(dict(schema=1, version="0.3.5", sha="b" * 40,
-                                                                  architecture="x64", configuration="release")))
-    with pytest.raises(ValueError, match="identity"):
-        installer.extract_payload(archive, tmp_path / "stage", "0.3.5", "a" * 40, "x64", "release")
-    assert not (tmp_path / "stage").exists()
-
-
-def test_pe_machine_check_distinguishes_x64_and_arm64(tmp_path):
-    binary = tmp_path / "program.exe"
+def _make_pe(machine: int) -> bytes:
     content = bytearray(132)
     content[:2] = b"MZ"
     content[60:64] = (100).to_bytes(4, "little")
     content[100:104] = b"PE\0\0"
-    content[104:106] = (0xAA64).to_bytes(2, "little")
-    binary.write_bytes(content)
+    content[104:106] = machine.to_bytes(2, "little")
+    return bytes(content)
+
+
+def test_pe_machine_check_distinguishes_x64_and_arm64(tmp_path):
+    binary = tmp_path / "program.exe"
+    binary.write_bytes(_make_pe(0xAA64))
     installer.verify_pe(binary, "arm64")
     with pytest.raises(ValueError, match="architecture"):
         installer.verify_pe(binary, "x64")
 
 
-@pytest.mark.parametrize("architecture", ["x64", "arm64", "universal"])
-def test_inno_compiles_native_and_adaptive_definitions(tmp_path, architecture):
+@pytest.mark.parametrize("architecture", ["x64", "arm64"])
+def test_inno_compiles_native_gui_only_definitions(tmp_path, architecture):
     if sys.platform != "win32":
         pytest.skip("Inno Setup compiler is only available on Windows")
     try:
@@ -57,20 +42,80 @@ def test_inno_compiles_native_and_adaptive_definitions(tmp_path, architecture):
     stage = tmp_path / "kit"
     stage.mkdir()
     installer.copy_definitions(stage)
-    platforms = ("x64", "arm64") if architecture == "universal" else (architecture,)
-    directory = "payloads" if architecture == "universal" else "dist_nuitka"
-    for platform in platforms:
-        base = stage / directory
-        if architecture == "universal":
-            base /= platform
-        for stem in ("sessionprep", "sessionprep-gui"):
-            target = base / f"{stem}.dist" / f"{stem}-win-{platform}.exe"
-            target.parent.mkdir(parents=True)
-            target.write_bytes(b"test fixture; never executed")
+    target = stage / "dist_nuitka" / "sessionprep-gui.dist" / f"sessionprep-gui-win-{architecture}.exe"
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"test fixture; never executed")
     output = tmp_path / "output"
     output.mkdir()
-    installer.compile_installer(stage, output, "0.3.5", "win-" + architecture, directory)
-    assert (output / f"sessionprep-0.3.5-win-{architecture}-setup.exe").is_file()
+    installer.compile_installer(stage, output, "0.4.3", "win-" + architecture, "dist_nuitka")
+    assert (output / f"sessionprep-0.4.3-win-{architecture}-setup.exe").is_file()
+
+
+@pytest.mark.parametrize("architecture,machine", [("x64", 0x8664), ("arm64", 0xAA64)])
+def test_single_mode_writes_stored_signing_kit_to_separate_kit_output(
+    tmp_path, monkeypatch, architecture, machine
+):
+    fake_root = tmp_path / "repo"
+    for rel in (
+        "packaging/windows/sessionprep.iss",
+        "packaging/windows/sessionprep-signed.iss",
+        "packaging/windows/sessionprep-common.isinc",
+        "sessionprepgui/res/sessionprep.ico",
+    ):
+        dest = fake_root / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(b"stub")
+    gui_exe = fake_root / "dist_nuitka" / "sessionprep-gui.dist" / f"sessionprep-gui-win-{architecture}.exe"
+    gui_exe.parent.mkdir(parents=True)
+    gui_exe.write_bytes(_make_pe(machine))
+
+    out_dir = tmp_path / "output"
+    kit_dir = tmp_path / "signing-kit"
+
+    def fake_compile(stage, output, version, suffix, payload_dir):
+        assert suffix == f"win-{architecture}"
+        assert payload_dir == "dist_nuitka"
+        assert (stage / "dist_nuitka" / "sessionprep-gui.dist" / gui_exe.name).is_file()
+        assert not (stage / "dist_nuitka" / "sessionprep.dist").exists()
+        setup = output / f"sessionprep-{version}-{suffix}-setup.exe"
+        setup.write_bytes(b"setup")
+
+    monkeypatch.setattr(installer, "ROOT", fake_root)
+    monkeypatch.setattr(installer, "resolve_iscc", lambda: str(tmp_path / "ISCC.exe"))
+    monkeypatch.setattr(installer, "compile_installer", fake_compile)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "build_installer.py",
+            "single",
+            "--architecture",
+            architecture,
+            "--version",
+            "0.4.3",
+            "--sha",
+            "a" * 40,
+            "--configuration",
+            "release",
+            "--output",
+            str(out_dir),
+            "--kit-output",
+            str(kit_dir),
+        ],
+    )
+    installer.main()
+
+    assert (out_dir / f"sessionprep-0.4.3-win-{architecture}-setup.exe").is_file()
+    assert not (out_dir / f"sessionprep-0.4.3-win-{architecture}-innosetup-input.zip").exists()
+    kit_zip = kit_dir / f"sessionprep-0.4.3-win-{architecture}-innosetup-input.zip"
+    assert kit_zip.is_file()
+    with zipfile.ZipFile(kit_zip) as archive:
+        assert archive.infolist()
+        assert all(info.compress_type == zipfile.ZIP_STORED for info in archive.infolist())
+        meta = json.loads(archive.read("innosetup-rebuild.json").decode("utf-8"))
+        assert meta["architecture"] == architecture
+        assert meta["configuration"] == "release"
+        assert f"dist_nuitka/sessionprep-gui.dist/{gui_exe.name}" in archive.namelist()
 
 
 @pytest.fixture
@@ -156,27 +201,31 @@ def test_inno_compile_uses_iscc_path_as_one_argument(inno_environment, monkeypat
     assert calls[0][1] == "/O" + str(output)
 
 
-def test_inno_universal_isolates_arch_solid_blocks_and_guards_icon_overwrite():
+def test_inno_common_configures_lzma2_gui_only_cleanup_and_icon_guard():
     text = (ROOT / "packaging/windows/sessionprep-common.isinc").read_text(encoding="utf-8")
+    assert "Compression=lzma2" in text
+    assert "LZMANumBlockThreads=4" in text
+    assert "SolidCompression=yes" in text
+    assert "win-universal" not in text
+    assert "sessionprep.dist" not in text
+    assert "addtopath" not in text
+
+    install_delete = text.split("[InstallDelete]", 1)[1].split("[Files]", 1)[0]
+    assert 'Name: "{app}\\sessionprep-win-x64.exe"' in install_delete
+    assert 'Name: "{app}\\sessionprep-win-arm64.exe"' in install_delete
+
     files_section = text.split("[Files]", 1)[1].split("[Icons]", 1)[0]
-
     icon_pos = files_section.index('DestName: "sessionprep.ico"')
-    x64_pos = files_section.index(r"x64\sessionprep-gui.dist\*")
-    arm64_pos = files_section.index(r"arm64\sessionprep-gui.dist\*")
-    assert icon_pos < x64_pos < arm64_pos
+    gui_pos = files_section.index(r"sessionprep-gui.dist\*")
+    assert icon_pos < gui_pos
 
-    icon_block = files_section[:x64_pos]
+    icon_block = files_section[:gui_pos]
     assert "Check: NeedsIconInstall" in icon_block
     assert "restartreplace" in icon_block
     assert "GetSHA256OfFile(AddBackslash(SourcePath) + AppIconSrc)" in text
     assert "GetSHA1OfFile(AddBackslash(SourcePath) + AppIconSrc)" in text
     assert "function NeedsIconInstall: Boolean;" in text
-
-    for line in files_section.splitlines():
-        if "sessionprep-gui.dist" in line:
-            assert "solidbreak" in line
-        elif "sessionprep.dist" in line:
-            assert "solidbreak" not in line
+    assert "RemoveDirFromPath(ExpandConstant('{app}'))" in text
 
     uninstall_section = text.split("[UninstallDelete]", 1)[1].split("[Code]", 1)[0]
     assert 'Name: "{app}\\sessionprep.ico"' in uninstall_section

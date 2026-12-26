@@ -192,27 +192,22 @@ ensuring `rich` is never bundled with the GUI.
 
 ### 2.2 Nuitka Build
 
-The `build_nuitka.py` script uses Nuitka to transpile the Python code into C
-and compile it to a native machine-code binary. This results in faster startup
-times and better performance, at the cost of significantly longer compilation
-times.
+The `build_nuitka.py` script uses Nuitka to transpile the desktop GUI Python
+code into C and compile it to a native machine-code binary. This results in
+faster startup times and better performance, at the cost of longer compilation
+times. (Standalone executables ship the desktop GUI only; run the CLI from
+source via `uv run --extra cli python sessionprep.py` or `pip install ".[cli]"`.)
 
 ```bash
-# Build both CLI and GUI
-uv run python build_nuitka.py all
-
-# Build CLI only
-uv run python build_nuitka.py cli
-
-# Build GUI only
+# Build the standalone GUI (`all` is kept as an alias for `gui`)
 uv run python build_nuitka.py gui
 
 # Clean cache before building
-uv run python build_nuitka.py --clean all
+uv run python build_nuitka.py --clean gui
 
 # Optional flags: debug symbols/reports, low-memory mode, explicit compiler jobs
-uv run python build_nuitka.py all --debug
-uv run python build_nuitka.py all --low-memory --jobs 4
+uv run python build_nuitka.py gui --debug
+uv run python build_nuitka.py gui --low-memory --jobs 4
 ```
 
 Output goes to `dist_nuitka/`.
@@ -224,17 +219,17 @@ Platform notes:
 
 ### 2.3 Platform Suffixes
 
-Each executable name includes a platform and architecture suffix generated
+Each GUI executable name includes a platform and architecture suffix generated
 automatically by `build_conf.py`:
 
-| Platform      | CLI output filename         | GUI output filename             |
-|---------------|-----------------------------|---------------------------------|
-| Windows x64   | `sessionprep-win-x64.exe`   | `sessionprep-gui-win-x64.exe`   |
-| Windows ARM64 | `sessionprep-win-arm64.exe` | `sessionprep-gui-win-arm64.exe` |
-| macOS ARM     | `sessionprep-macos-arm64`   | `sessionprep-gui-macos-arm64`   |
-| macOS Intel   | `sessionprep-macos-x64`     | `sessionprep-gui-macos-x64`     |
-| Linux x64     | `sessionprep-linux-x64`     | `sessionprep-gui-linux-x64`     |
-| Linux ARM64   | `sessionprep-linux-arm64`   | `sessionprep-gui-linux-arm64`   |
+| Platform      | GUI output filename             |
+|---------------|---------------------------------|
+| Windows x64   | `sessionprep-gui-win-x64.exe`   |
+| Windows ARM64 | `sessionprep-gui-win-arm64.exe` |
+| macOS ARM     | `sessionprep-gui-macos-arm64`   |
+| macOS Intel   | `sessionprep-gui-macos-x64`     |
+| Linux x64     | `sessionprep-gui-linux-x64`     |
+| Linux ARM64   | `sessionprep-gui-linux-arm64`   |
 
 Note on macOS: GUI builds always use `onedir` mode (producing a `.app`
 bundle) rather than `--onefile` for macOS GUI apps. The build/packaging

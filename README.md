@@ -157,8 +157,8 @@ For the full engineering rationale and trade-offs, see [docs/TECHNICAL.md](docs/
 ## Installation & Quick Start
 
 ### Standalone download (no Python required)
-Download the latest installer or bundle from [GitHub Releases](https://github.com/tphzz/sessionprep/releases):
-- **Windows:** unified installer (auto-selects x64 or ARM64)
+Download the latest desktop GUI installer or bundle from [GitHub Releases](https://github.com/tphzz/sessionprep/releases):
+- **Windows:** separate x64 and ARM64 installers
 - **macOS:** separate Apple Silicon (`arm64`) and Intel (`x64`) `.dmg` bundles
 - **Linux:** `.tar.gz`, `.deb`, and `.rpm` packages for x64 and ARM64
 
@@ -172,7 +172,7 @@ To run from source or build locally, see [docs/DEVELOPMENT.md](docs/DEVELOPMENT.
 ## Extras & Automation
 
 - **Pro Tools Utils (`Tools → Pro Tools Utils…`):** Optional companion window that connects to a running Pro Tools session over PTSL for live Color Picker swatches (CIE L\*a\*b\* matched to Pro Tools) and named Track Height presets. See [docs/REFERENCE.md §8](docs/REFERENCE.md#8-pro-tools-utils-window).
-- **CLI & Python automation:** All core analysis, repair, and gain-staging logic lives in `sessionpreplib`, powering both the standalone `sessionprep` CLI (included in Windows and Linux releases) and custom Python batch scripts. See [docs/CLI.md](docs/CLI.md) and [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
+- **CLI & Python automation:** All core analysis, repair, and gain-staging logic lives in `sessionpreplib`, powering both the `sessionprep` CLI (run from source or installed as a Python package) and custom Python batch scripts. See [docs/CLI.md](docs/CLI.md) and [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
 
 ## Documentation
 

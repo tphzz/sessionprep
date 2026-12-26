@@ -34,12 +34,9 @@ def test_compiled_smoke_selects_only_the_shipped_entry_points(tmp_path, arch):
     contents.mkdir(parents=True)
     (contents / "Info.plist").write_bytes(plistlib.dumps({"CFBundleExecutable": "SessionPrep"}))
     assert paths(tmp_path, f"macos-{arch}") == (None, contents / "MacOS/SessionPrep")
-    merged = tmp_path / "sessionprep.dist"
-    assert paths(tmp_path, f"linux-{arch}") == (
-        merged / f"sessionprep-linux-{arch}", merged / f"sessionprep-gui-linux-{arch}")
-    assert paths(tmp_path, f"win-{arch}") == (
-        merged / f"sessionprep-win-{arch}.exe",
-        tmp_path / "sessionprep-gui.dist" / f"sessionprep-gui-win-{arch}.exe")
+    gui_dir = tmp_path / "sessionprep-gui.dist"
+    assert paths(tmp_path, f"linux-{arch}") == (None, gui_dir / f"sessionprep-gui-linux-{arch}")
+    assert paths(tmp_path, f"win-{arch}") == (None, gui_dir / f"sessionprep-gui-win-{arch}.exe")
 
 
 def test_manifest_rejects_unlisted_files(tmp_path):
@@ -80,18 +77,170 @@ def test_release_preflight_checks_workflow_changes_before_builds(tmp_path, monke
 
 
 def test_collector_accepts_only_complete_matching_platform_artifacts(tmp_path):
-    artifact_root=tmp_path/"artifacts"
-    for platform in (*ci.PLATFORMS,"win-universal"):
-        directory=artifact_root/f"sessionprep-{platform}-release"
+    artifact_root = tmp_path / "artifacts"
+    for platform in ci.PLATFORMS:
+        directory = artifact_root / f"sessionprep-{platform}-release"
         directory.mkdir(parents=True)
-        suffixes=("tar.gz","deb","rpm") if platform.startswith("linux-") else ("dmg",) if platform.startswith("macos-") else ("exe",)
+        suffixes = (
+            ("tar.gz", "deb", "rpm")
+            if platform.startswith("linux-")
+            else ("dmg",)
+            if platform.startswith("macos-")
+            else ("exe",)
+        )
         for suffix in suffixes:
-            (directory/f"sessionprep-0.3.5-{platform}.{suffix}").write_bytes(platform.encode())
-        ci.write_manifest(directory,platform,"0.3.5","a"*40,False)
-    ci.collect(artifact_root,tmp_path/"release","0.3.5","a"*40)
-    delivered=list((tmp_path/"release").iterdir())
-    assert len(delivered)==9
-    assert len([p for p in delivered if p.suffix==".exe"])==1
+            (directory / f"sessionprep-0.4.3-{platform}.{suffix}").write_bytes(platform.encode())
+        ci.write_manifest(directory, platform, "0.4.3", "a" * 40, False)
+    ci.collect(artifact_root, tmp_path / "release", "0.4.3", "a" * 40)
+    delivered = sorted(p.name for p in (tmp_path / "release").iterdir())
+    assert len(delivered) == 10
+    assert [name for name in delivered if name.endswith(".exe")] == [
+        "sessionprep-0.4.3-win-arm64.exe",
+        "sessionprep-0.4.3-win-x64.exe",
+    ]
+
+
+def test_windows_package_writes_separate_installer_and_kit_manifests(tmp_path, monkeypatch):
+    import argparse
+
+    out_dir = tmp_path / "output"
+    kit_dir = tmp_path / "signing-kit"
+
+    def fake_run(*command, **kwargs):
+        assert "--kit-output" in command
+        assert command[command.index("--kit-output") + 1] == kit_dir.resolve()
+        (out_dir / "sessionprep-0.4.3-win-x64-setup.exe").write_bytes(b"setup")
+        (kit_dir / "sessionprep-0.4.3-win-x64-innosetup-input.zip").write_bytes(b"kit")
+
+    monkeypatch.setattr(ci, "run", fake_run)
+    args = argparse.Namespace(
+        platform="win-x64",
+        version="0.4.3",
+        sha="a" * 40,
+        debug=False,
+        output=out_dir,
+        kit_output=kit_dir,
+        notarize=False,
+    )
+    ci.package(args)
+    assert [p.name for p in ci.verify_manifest(out_dir, "win-x64", "0.4.3", "a" * 40, False)] == [
+        "sessionprep-0.4.3-win-x64-setup.exe"
+    ]
+    assert [p.name for p in ci.verify_manifest(kit_dir, "win-x64", "0.4.3", "a" * 40, False)] == [
+        "sessionprep-0.4.3-win-x64-innosetup-input.zip"
+    ]
+
+
+def test_linux_package_runs_deb_rpm_and_tar_in_parallel_from_gui_dist(tmp_path, monkeypatch):
+    import argparse
+    import threading
+
+    fake_root = tmp_path / "repo"
+    (fake_root / "dist_nuitka" / "sessionprep-gui.dist").mkdir(parents=True)
+    (fake_root / "dist_nuitka" / "sessionprep-gui.dist" / "sessionprep-gui-linux-arm64").write_bytes(b"bin")
+    (fake_root / "packaging" / "linux").mkdir(parents=True)
+    (fake_root / "packaging" / "linux" / "nfpm.yaml").write_text("name: sessionprep\n", encoding="utf-8")
+    (fake_root / "packaging" / "linux" / "sessionprep.desktop").write_text("[Desktop Entry]\n", encoding="utf-8")
+    (fake_root / "packaging" / "linux" / "install-sessionprep.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+    (fake_root / "sessionprepgui" / "res").mkdir(parents=True)
+    (fake_root / "sessionprepgui" / "res" / "sessionprep.png").write_bytes(b"png")
+    monkeypatch.setattr(ci, "ROOT", fake_root)
+
+    seen_targets: list[str] = []
+    lock = threading.Lock()
+
+    def fake_run(*command, **kwargs):
+        cmd_strs = [str(c) for c in command]
+        if cmd_strs[0] == "nfpm":
+            packager = cmd_strs[cmd_strs.index("--packager") + 1]
+            target_dir = Path(cmd_strs[cmd_strs.index("--target") + 1])
+            (target_dir / f"sessionprep-0.4.3-linux-arm64.{packager}").write_bytes(b"pkg")
+            with lock:
+                seen_targets.append(f".{packager}")
+        elif cmd_strs[0] == "tar":
+            target = Path(cmd_strs[2])
+            target.write_bytes(b"tar")
+            with lock:
+                seen_targets.append(".tar.gz")
+
+    monkeypatch.setattr(ci, "run", fake_run)
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    ci.linux_package(argparse.Namespace(platform="linux-arm64", version="0.4.3", output=out_dir))
+    assert sorted(seen_targets) == [".deb", ".rpm", ".tar.gz"]
+    assert not (fake_root / "dist_nuitka" / "sessionprep.dist").exists()
+    assert not (out_dir / "sessionprep-0.4.3-linux-arm64").exists()
+
+
+@pytest.mark.parametrize("arch", ["x64", "arm64"])
+def test_linux_install_script_resolves_arch_and_preserves_user_cli(tmp_path, arch):
+    import os
+    import shutil
+    import subprocess
+
+    bash = (
+        str(Path("C:/Program Files/Git/bin/bash.exe"))
+        if os.name == "nt" and Path("C:/Program Files/Git/bin/bash.exe").is_file()
+        else shutil.which("bash")
+    )
+    if not bash:
+        pytest.skip("bash not available")
+
+    bundle = tmp_path / "bundle"
+    (bundle / "sessionprep-gui.dist").mkdir(parents=True)
+    (bundle / "sessionprep-gui.dist" / f"sessionprep-gui-linux-{arch}").write_bytes(b"gui")
+    (bundle / "sessionprep.png").write_bytes(b"png")
+    (bundle / "sessionprep.desktop").write_text(
+        "[Desktop Entry]\nExec=/usr/local/bin/sessionprep-gui\n", encoding="utf-8", newline="\n"
+    )
+    script = bundle / "install-sessionprep.sh"
+    script.write_text(
+        (ROOT / "packaging/linux/install-sessionprep.sh").read_text(encoding="utf-8"),
+        encoding="utf-8",
+        newline="\n",
+    )
+    script.chmod(0o755)
+
+    # 1. User-installed pip CLI at $PREFIX/bin/sessionprep must survive BOTH install and uninstall.
+    prefix_user = tmp_path / "prefix_user"
+    (prefix_user / "bin").mkdir(parents=True)
+    user_cli = prefix_user / "bin" / "sessionprep"
+    user_cli.write_text("#!/usr/bin/env python3\n", encoding="utf-8", newline="\n")
+
+    def run_sh(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run([bash, script.as_posix(), *args], text=True, capture_output=True, check=False)
+
+    res_in = run_sh(prefix_user.as_posix())
+    assert res_in.returncode == 0, res_in.stdout + res_in.stderr
+    assert user_cli.is_file()
+    assert (prefix_user / "lib/sessionprep" / f"sessionprep-gui-linux-{arch}").is_file()
+    desktop_text = (prefix_user / "share/applications/sessionprep.desktop").read_text(encoding="utf-8")
+    assert f"Exec={prefix_user.as_posix()}/bin/sessionprep-gui" in desktop_text
+
+    res_un = run_sh("--uninstall", prefix_user.as_posix())
+    assert res_un.returncode == 0, res_un.stdout + res_un.stderr
+    assert user_cli.is_file()
+    assert not (prefix_user / "lib/sessionprep").exists()
+
+    # 2. Legacy tarball CLI symlink pointing inside $LIB_DIR/ IS cleaned up on install/uninstall.
+    if os.name != "nt":
+        prefix_legacy = tmp_path / "prefix_legacy"
+        (prefix_legacy / "bin").mkdir(parents=True)
+        legacy_link = prefix_legacy / "bin" / "sessionprep"
+        legacy_link.symlink_to(prefix_legacy / "lib/sessionprep" / f"sessionprep-linux-{arch}")
+        res_leg = run_sh(prefix_legacy.as_posix())
+        assert res_leg.returncode == 0, res_leg.stdout + res_leg.stderr
+        assert not legacy_link.exists() and not legacy_link.is_symlink()
+
+    # 3. Ambiguous (2 binaries) or missing (0 binaries) fails cleanly.
+    other = "arm64" if arch == "x64" else "x64"
+    (bundle / "sessionprep-gui.dist" / f"sessionprep-gui-linux-{other}").write_bytes(b"gui2")
+    res_dup = run_sh((tmp_path / "prefix_dup").as_posix())
+    assert res_dup.returncode != 0 and "found 2" in res_dup.stderr
+    for p in (bundle / "sessionprep-gui.dist").glob("sessionprep-gui-linux-*"):
+        p.unlink()
+    res_none = run_sh((tmp_path / "prefix_none").as_posix())
+    assert res_none.returncode != 0 and "found 0" in res_none.stderr
 
 
 
@@ -222,6 +371,7 @@ def test_ci_bounds_windows_compiler_memory(monkeypatch, native_platform,
     if python_platform == "win32":
         assert started[0][0][1:] == (ROOT / "packaging/windows/build_installer.py", "check")
     command, options = started[-1]
+    assert command[2] == "gui"
     assert ("--low-memory" in command) is low_memory
     # x64 checks its warm clcache in parallel; ARM64 keeps one SciPy-safe job.
     assert (command[command.index("--jobs") + 1] if "--jobs" in command else None) == jobs

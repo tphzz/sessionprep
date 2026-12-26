@@ -26,14 +26,22 @@ def test_manual_entrypoints_and_checkbox_defaults():
 
 
 def test_all_platforms_preserves_hardware_lanes_and_release_join():
+    assert not (WORKFLOWS / "93-windows-bundle.yml").exists()
     jobs = load("build-nuitka.yml")["jobs"]
+    assert "windows-installer" not in jobs
     assert "linux-x64" in jobs["windows-x64"]["needs"]
     assert "linux-arm64" in jobs["windows-arm64"]["needs"]
     assert "windows-arm64" in jobs["macos"]["needs"]
-    assert set(jobs["windows-installer"]["needs"]) >= {"windows-x64", "windows-arm64", "checks"}
-    assert set(jobs["release"]["needs"]) >= {"windows-installer", "macos", "checks"}
+    assert set(jobs["release"]["needs"]) == {
+        "checks", "linux-x64", "windows-x64", "linux-arm64", "windows-arm64", "macos",
+    }
     assert "!inputs.debug" in jobs["release"]["if"]
     assert jobs["release"]["permissions"]["contents"] == "write"
+    publish_step = next(
+        step for step in jobs["release"]["steps"]
+        if "publish-draft-release.sh" in step.get("run", "")
+    )
+    assert "--upload-concurrency 2" in publish_step["run"]
 
 
 def test_only_all_platforms_can_publish():
@@ -66,7 +74,7 @@ def test_native_smoke_runs_on_packaged_payload_before_artifact_upload(workflow):
 
 
 def test_resource_locks_are_shared_and_never_cancel_running_work():
-    for name in ("90-build-checks.yml", "91-build-platform.yml", "92-build-macos.yml", "93-windows-bundle.yml"):
+    for name in ("90-build-checks.yml", "91-build-platform.yml", "92-build-macos.yml"):
         for job in load(name)["jobs"].values():
             lock = job["concurrency"]
             assert lock["queue"] == "max" and lock["cancel-in-progress"] is False
@@ -97,15 +105,14 @@ def test_runner_context_is_only_used_after_job_is_scheduled():
 
 
 def test_windows_native_python_validation_precedes_uv_and_exports():
-    for name in ("91-build-platform.yml", "93-windows-bundle.yml"):
-        steps = next(iter(load(name)["jobs"].values()))["steps"]
-        index, step = next((i, step) for i, step in enumerate(steps)
-                           if step.get("name") == "Verify native Windows Python and expose Git Bash")
-        script = step["run"]
-        assert "windows_python.ps1" in script
-        assert "Find-SessionPrepPython" in script
-        assert script.index("Find-SessionPrepPython") < script.index('"CI_PYTHON=$python"')
-        assert index < next(i for i, step in enumerate(steps) if step.get("name") == "Set up uv")
+    steps = next(iter(load("91-build-platform.yml")["jobs"].values()))["steps"]
+    index, step = next((i, step) for i, step in enumerate(steps)
+                       if step.get("name") == "Verify native Windows Python and expose Git Bash")
+    script = step["run"]
+    assert "windows_python.ps1" in script
+    assert "Find-SessionPrepPython" in script
+    assert script.index("Find-SessionPrepPython") < script.index('"CI_PYTHON=$python"')
+    assert index < next(i for i, step in enumerate(steps) if step.get("name") == "Set up uv")
 
 
 
@@ -126,17 +133,13 @@ def test_windows_python_powershell_guard_rejects_wrong_arch_before_export(tmp_pa
     (source / "packaging/github").mkdir(parents=True)
     shutil.copy2(ROOT / "build_conf.py", source)
     shutil.copy2(ROOT / "packaging/github/windows_python.ps1", source / "packaging/github")
-    for name, target in (
-        ("91-build-platform.yml", "win-x64"),
-        ("91-build-platform.yml", "win-arm64"),
-        ("93-windows-bundle.yml", "win-x64"),
-    ):
+    for target in ("win-x64", "win-arm64"):
         succeeds = target == native
-        steps = next(iter(load(name)["jobs"].values()))["steps"]
+        steps = next(iter(load("91-build-platform.yml")["jobs"].values()))["steps"]
         script = next(step["run"] for step in steps
                       if step.get("name") == "Verify native Windows Python and expose Git Bash")
         script = script.split("$git =", 1)[0]
-        destination = tmp_path / (name + target + ".env")
+        destination = tmp_path / (target + ".env")
         environment = dict(os.environ, SOURCE_DIR=source.name, BUILD_PLATFORM=target,
                            CI_PYTHON=sys.executable, GITHUB_ENV=str(destination),
                            PYTHONDONTWRITEBYTECODE="1")
@@ -150,80 +153,28 @@ def test_windows_python_powershell_guard_rejects_wrong_arch_before_export(tmp_pa
             assert target in result.stdout + result.stderr
 
 
+def test_platform_builds_are_gui_only_and_split_windows_signing_kits():
+    import fnmatch
 
-def windows_cleanup_step(name):
-    steps = next(iter(load(name)["jobs"].values()))["steps"]
-    return next(step for step in steps if step.get("name") == "Clean only run-owned workspace (Windows)")
+    for name in ("91-build-platform.yml", "92-build-macos.yml"):
+        _, builds = native_build_steps(name)
+        assert builds
+        for step in builds:
+            assert "--extra cli" not in step["run"]
+            assert "--extra gui" in step["run"]
 
+    steps = load("91-build-platform.yml")["jobs"]["build"]["steps"]
+    build_step = next(step for step in steps if "build.py package" in step.get("run", ""))
+    assert "--kit-output signing-kit" in build_step["run"]
 
-@pytest.mark.parametrize("name", ["93-windows-bundle.yml"])
-def test_windows_cleanup_has_native_shell_even_before_preflight(name):
-    step = windows_cleanup_step(name)
-    assert step["shell"] == "powershell"
-    assert "always()" in step["if"]
-
-
-@pytest.mark.parametrize("name", ["93-windows-bundle.yml"])
-def test_windows_cleanup_runs_without_bash_or_exported_ci_python(tmp_path, name):
-    import os
-    import shutil
-    import stat
-    import subprocess
-    import sys
-    powershell = shutil.which("powershell.exe")
-    if sys.platform != "win32" or powershell is None:
-        pytest.skip("Native PowerShell verification requires Windows")
-    workspace = tmp_path / "workspace [literal]"
-    temporary = tmp_path / "temporary [literal]"
-    workspace.mkdir()
-    temporary.mkdir()
-    source = workspace / "src-123-1-win-arm64"
-    environment = temporary / "sessionprep-env-123-1-win-arm64"
-    for target in (source, environment):
-        (target / "nested").mkdir(parents=True)
-        readonly = target / "nested" / "readonly.dat"
-        readonly.write_bytes(b"run-owned")
-        readonly.chmod(stat.S_IREAD)
-    unrelated = workspace / "src-other-run-win-arm64"
-    unrelated.mkdir()
-    (unrelated / "keep.dat").write_bytes(b"keep")
-    variables = dict(os.environ, PATH=str(Path(sys.executable).parent),
-                     GITHUB_WORKSPACE=str(workspace), RUNNER_TEMP=str(temporary),
-                     GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT="1",
-                     CLEANUP_NAMES=json.dumps(["win-arm64"]), PYTHONDONTWRITEBYTECODE="1")
-    variables.pop("CI_PYTHON", None)
-    result = subprocess.run([powershell, "-NoProfile", "-NonInteractive", "-Command",
-                             windows_cleanup_step(name)["run"]], env=variables, text=True, capture_output=True)
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert not source.exists() and not environment.exists()
-    assert (unrelated / "keep.dat").read_bytes() == b"keep"
-    assert workspace.is_dir() and temporary.is_dir()
-
-
-def test_windows_cleanup_rejects_paths_outside_run_roots(tmp_path):
-    import os
-    import shutil
-    import subprocess
-    import sys
-    powershell = shutil.which("powershell.exe")
-    if sys.platform != "win32" or powershell is None:
-        pytest.skip("Native PowerShell verification requires Windows")
-    workspace, temporary = tmp_path / "workspace", tmp_path / "temporary"
-    workspace.mkdir()
-    temporary.mkdir()
-    outside = tmp_path / "outside"
-    outside.mkdir()
-    (outside / "keep.dat").write_bytes(b"keep")
-    variables = dict(os.environ, CI_PYTHON=sys.executable,
-                     GITHUB_WORKSPACE=str(workspace), RUNNER_TEMP=str(temporary),
-                     GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT="1",
-                     CLEANUP_NAMES=json.dumps(["../../../outside"]), PYTHONDONTWRITEBYTECODE="1")
-    result = subprocess.run([powershell, "-NoProfile", "-NonInteractive", "-Command",
-                             windows_cleanup_step("93-windows-bundle.yml")["run"]],
-                            env=variables, text=True, capture_output=True)
-    assert result.returncode != 0
-    assert "escaped" in result.stdout + result.stderr
-    assert (outside / "keep.dat").read_bytes() == b"keep"
+    kit_upload = next(step for step in steps if step.get("name") == "Upload Windows signing kit")
+    assert "runner.os == 'Windows'" in kit_upload["if"]
+    assert kit_upload["with"]["path"].endswith("/signing-kit")
+    # Signing kit artifact names must NOT match release download glob `sessionprep-*-release`.
+    for platform in ("win-x64", "win-arm64"):
+        kit_name = f"sessionprep-{platform}-release-signing-kit"
+        assert not fnmatch.fnmatch(kit_name, "sessionprep-*-release")
+        assert fnmatch.fnmatch(f"sessionprep-{platform}-release", "sessionprep-*-release")
 
 
 # ── Build caching ───────────────────────────────────────────────────────────
@@ -264,10 +215,10 @@ def test_self_hosted_builds_keep_caches_local():
 def test_logicxkit_package_data_excludes_swift_and_macos_signing_relocates_data():
     import build_conf
 
-    for key in ("cli", "gui"):
-        entries = build_conf.TARGETS[key]["nuitka_include_package_data"]
-        assert "logicxkit" not in entries
-        assert "logicxkit:*.slot" in entries and "logicxkit:*.json" in entries
+    assert set(build_conf.TARGETS) == {"gui"}
+    entries = build_conf.TARGETS["gui"]["nuitka_include_package_data"]
+    assert "logicxkit" not in entries
+    assert "logicxkit:*.slot" in entries and "logicxkit:*.json" in entries
 
     sign_script = (ROOT / "packaging" / "macos" / "appbundle-sign.sh").read_text(encoding="utf-8")
     assert "$macos_dir/sessionpreplib/res" in sign_script
@@ -287,7 +238,6 @@ def test_all_ci_jobs_record_step_scoped_timing_logs_and_publish_summaries():
         ("90-build-checks.yml", "checks", False),
         ("91-build-platform.yml", "build", True),
         ("92-build-macos.yml", "macos", False),
-        ("93-windows-bundle.yml", "bundle", True),
         ("build-nuitka.yml", "release", False),
     ]
     for filename, job_name, needs_cygpath in targets:
@@ -310,12 +260,6 @@ def test_all_ci_jobs_record_step_scoped_timing_logs_and_publish_summaries():
         assert '"${GITHUB_STEP_SUMMARY:-}"' in pub_step["run"]
         assert '|| echo "::warning::' in pub_step["run"]
         assert "${{ inputs." not in pub_step["run"]
-
-        if filename == "93-windows-bundle.yml":
-            cleanup_idx = next(
-                i for i, s in enumerate(steps) if s.get("name") == "Clean only run-owned workspace (Windows)"
-            )
-            assert pub_idx < cleanup_idx
 
 
 def test_windows_native_build_enables_clcache_direct_mode():
@@ -350,7 +294,7 @@ def test_workflow_summary_job_is_read_only_non_blocking_and_cleans_up():
     assert "!cancelled()" in summary["if"]
     expected_needs = {
         "checks", "linux-x64", "windows-x64", "linux-arm64",
-        "windows-arm64", "macos", "windows-installer", "release",
+        "windows-arm64", "macos", "release",
     }
     assert set(summary["needs"]) == expected_needs
     assert summary["permissions"] == {"actions": "read", "contents": "read"}

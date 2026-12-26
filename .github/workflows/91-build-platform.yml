@@ -100,7 +100,7 @@ jobs:
       with:
         arch: ${{ inputs.platform == 'win-arm64' && 'arm64' || 'x64' }}
         vs-path: ${{ steps.visual-studio.outputs.path }}
-    - name: Build and package native CLI and GUI
+    - name: Build and package native GUI
       shell: bash
       env:
         PYTHON_INSTALL: ${{ steps.python.outputs.python-path }}
@@ -109,21 +109,30 @@ jobs:
         set -euo pipefail
         cd "$SOURCE_DIR"
         python_path="${CI_PYTHON:-$PYTHON_INSTALL}"
+        pkg_args=()
         if [[ "${RUNNER_OS:-}" == "Windows" ]]; then
           export CLCACHE_NODIRECT=0
           export CLCACHE_OBJECT_CACHE_TIMEOUT_MS=60000
+          pkg_args+=(--kit-output signing-kit)
         fi
-        "$python_path" packaging/github/ci_timings.py run --log "$SESSIONPREP_TIMING_LOG" --phase "uv sync" -- uv sync --frozen --extra cli --extra gui --python "$python_path"
+        "$python_path" packaging/github/ci_timings.py run --log "$SESSIONPREP_TIMING_LOG" --phase "uv sync" -- uv sync --frozen --extra gui --python "$python_path"
         build_args=(--platform "$BUILD_PLATFORM" --version "$BUILD_VERSION" --sha "$SOURCE_SHA")
         if [[ "$DEBUG_BUILD" == "true" ]]; then build_args+=(--debug); fi
-        "$python_path" packaging/github/ci_timings.py nuitka --log "$SESSIONPREP_TIMING_LOG" --phase "Compile CLI and GUI (Nuitka)" -- uv run --frozen python packaging/github/build.py compile "${build_args[@]}"
-        "$python_path" packaging/github/ci_timings.py run --log "$SESSIONPREP_TIMING_LOG" --phase "Package deliverables" -- uv run --frozen python packaging/github/build.py package "${build_args[@]}" --output artifacts
+        "$python_path" packaging/github/ci_timings.py nuitka --log "$SESSIONPREP_TIMING_LOG" --phase "Compile GUI (Nuitka)" -- uv run --frozen python packaging/github/build.py compile "${build_args[@]}"
+        "$python_path" packaging/github/ci_timings.py run --log "$SESSIONPREP_TIMING_LOG" --phase "Package deliverables" -- uv run --frozen python packaging/github/build.py package "${build_args[@]}" --output artifacts "${pkg_args[@]}"
         "$python_path" packaging/github/ci_timings.py run --log "$SESSIONPREP_TIMING_LOG" --phase "Smoke test" -- uv run --frozen python packaging/github/smoke.py native --platform "$BUILD_PLATFORM" --version "$BUILD_VERSION"
     - name: Upload platform artifacts
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
       with:
         name: sessionprep-${{ inputs.platform }}-${{ inputs.debug && 'debug' || 'release' }}
         path: ${{ env.SOURCE_DIR }}/artifacts
+        if-no-files-found: error
+    - name: Upload Windows signing kit
+      if: ${{ runner.os == 'Windows' }}
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      with:
+        name: sessionprep-${{ inputs.platform }}-${{ inputs.debug && 'debug' || 'release' }}-signing-kit
+        path: ${{ env.SOURCE_DIR }}/signing-kit
         if-no-files-found: error
     - name: Publish timing summary
       if: ${{ always() && env.SESSIONPREP_TIMING_LOG != '' }}

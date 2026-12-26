@@ -1,9 +1,10 @@
 """
 Nuitka build script for SessionPrep.
-Builds standalone executables for CLI and GUI with optimized settings.
+Builds the standalone desktop GUI executable with optimized settings.
+For CLI usage, run `uv run --extra cli python sessionprep.py` from the repository.
 
 Usage:
-    uv run python build_nuitka.py [cli|gui|all] [--clean] [--low-memory] [--jobs N]
+    uv run python build_nuitka.py [gui|all] [--clean] [--low-memory] [--jobs N]
 """
 import sys
 import os
@@ -163,8 +164,19 @@ def run_nuitka(target_key, clean=False, *, debug=False, build_version=None, low_
         print("[SUCCESS] Build completed")
 
 def main():
-    parser = argparse.ArgumentParser(description="Build SessionPrep with Nuitka")
-    parser.add_argument("target", choices=["cli", "gui", "all"], default="all", nargs="?")
+    parser = argparse.ArgumentParser(
+        description=(
+            "Build the standalone SessionPrep GUI executable with Nuitka "
+            "(CLI runs from source via `uv run --extra cli python sessionprep.py`)."
+        ),
+    )
+    parser.add_argument(
+        "target",
+        choices=["gui", "all"],
+        default="gui",
+        nargs="?",
+        help="Target to build ('gui' or alias 'all')",
+    )
     parser.add_argument("--clean", action="store_true", help="Clean cache before building")
     parser.add_argument("--debug", action="store_true", help="Keep symbols and attach GUI console diagnostics")
     parser.add_argument("--build-version", help="Validated version resolved for this CI commit")
@@ -176,14 +188,7 @@ def main():
     # Ensure dist folder exists
     os.makedirs(DIST_NUITKA, exist_ok=True)
 
-    targets_to_build = []
-    if args.target == "all":
-        if sys.platform == "darwin":
-            targets_to_build = ["gui"]  # macOS only ships the .app bundle
-        else:
-            targets_to_build = ["cli", "gui"]
-    else:
-        targets_to_build = [args.target]
+    targets_to_build = ["gui"]
 
     for t in targets_to_build:
         try:

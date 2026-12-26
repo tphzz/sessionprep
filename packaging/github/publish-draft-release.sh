@@ -23,6 +23,7 @@ RELEASE_TAG=""
 RELEASE_TITLE=""
 RELEASE_PYTHON="${SESSIONPREP_RELEASE_PYTHON:-python3}"
 PRODUCER_RUN_ID="${GITHUB_RUN_ID:-0}"
+UPLOAD_CONCURRENCY=1
 DRY_RUN=0
 
 PATTERNS=()
@@ -65,6 +66,7 @@ Options:
   --release-tag TAG        Override generated technical release tag_name.
   --release-title TITLE    Override generated release title.
   --producer-run-id ID     Producing run ID; an older run cannot replace a newer preview.
+  --upload-concurrency N   Parallel asset uploads (1..4, default 1).
   --dry-run                Select and stage files, but do not call GitHub.
   -h, --help               Show this help.
 
@@ -92,6 +94,7 @@ while [[ $# -gt 0 ]]; do
         --release-tag) RELEASE_TAG="${2:-}"; shift 2 ;;
         --release-title) RELEASE_TITLE="${2:-}"; shift 2 ;;
         --producer-run-id) PRODUCER_RUN_ID="${2:-}"; shift 2 ;;
+        --upload-concurrency) UPLOAD_CONCURRENCY="${2:-}"; shift 2 ;;
         --dry-run) DRY_RUN=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) die "Unknown argument: $1" ;;
@@ -108,6 +111,7 @@ validate_basic_inputs() {
     fi
 
     [[ "$PRODUCER_RUN_ID" =~ ^[0-9]+$ ]] || die "--producer-run-id must be numeric"
+    [[ "$UPLOAD_CONCURRENCY" =~ ^[1-9][0-9]*$ ]] || die "--upload-concurrency must be a positive integer"
     [[ -n "$ARTIFACT_ROOT" ]] || die "--artifact-root is required unless --download-run-id is used"
     [[ -n "$MODE" ]] || die "--mode is required"
     [[ -n "$REF_NAME" ]] || die "--ref-name is required"
@@ -347,7 +351,7 @@ publish_release() {
     "$RELEASE_PYTHON" "$SCRIPT_DIR/release_policy.py" publish --mode "$MODE" \
         --ref-name "$REF_NAME" --release-tag "$RELEASE_TAG" --target "$TARGET_SHA" \
         --repo "$REPO" --title "$RELEASE_TITLE" --producer-run-id "$PRODUCER_RUN_ID" \
-        --assets "$STAGING_DIR"
+        --upload-concurrency "$UPLOAD_CONCURRENCY" --assets "$STAGING_DIR"
 }
 
 main() {
