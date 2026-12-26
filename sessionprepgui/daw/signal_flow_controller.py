@@ -495,7 +495,8 @@ class SignalFlowController(QObject):
         return self._current_topology
 
     def is_running(self) -> bool:
-        return self._worker is not None and isValid(self._worker) and self._worker.isRunning()
+        """Return True while a preview worker is running or awaiting GUI-thread delivery."""
+        return self._worker is not None and isValid(self._worker)
 
     def is_auto_refresh_pending(self) -> bool:
         """Return True while the Phase 3 auto-refresh debounce timer is waiting to fire."""
@@ -1621,8 +1622,8 @@ class SignalFlowController(QObject):
         worker.completed.connect(self._on_worker_completed)
         worker.failed.connect(self._on_worker_failed)
         worker.cancelled.connect(self._on_worker_cancelled)
+        worker.finished.connect(self._on_worker_finished)
         worker.finished.connect(worker.deleteLater)
-        self._worker = worker
         graph_dict = dp_state.get("signal_flow")
         if in_place and isinstance(graph_dict, dict):
             self._enter_updating_chrome(
@@ -1631,7 +1632,17 @@ class SignalFlowController(QObject):
         else:
             self._clear_shown_graph_cache()
             self._panel.show_busy(0, 0, "Summing template signal flow\u2026")
-        worker.start()
+        self._worker = worker
+        try:
+            worker.start()
+        except Exception:
+            if self._worker is worker:
+                self._worker = None
+            _disconnect_worker(worker)
+            worker.deleteLater()
+            self._panel.set_updating(False)
+            self.sync_from_session(suppress_auto_refresh=True)
+            raise
 
     @Slot()
     def compute_preview(
@@ -1711,6 +1722,17 @@ class SignalFlowController(QObject):
             return None
         return sender
 
+    def _consume_active_worker(self, sender: Any) -> SignalFlowWorker | None:
+        if sender is not self._worker or not isinstance(sender, SignalFlowWorker):
+            return None
+        self._worker = None
+        dp = self.active_signal_flow_processor()
+        if dp is None or dp.id != sender.processor_id or self._state.session is not sender.session_ref:
+            self._panel.set_updating(False)
+            self.sync_from_session(suppress_auto_refresh=True)
+            return None
+        return sender
+
     @Slot(int, int, str)
     def _on_worker_progress(self, current: int, total: int, message: str) -> None:
         worker = self._matches_active_worker(self.sender())
@@ -1721,10 +1743,9 @@ class SignalFlowController(QObject):
 
     @Slot(object)
     def _on_worker_completed(self, graph_dict: dict[str, Any]) -> None:
-        worker = self._matches_active_worker(self.sender())
+        worker = self._consume_active_worker(self.sender())
         if worker is None:
             return
-        self._worker = None
         self._stale_ids.pop(worker.processor_id, None)
         self._failed_auto_fingerprint.pop(worker.processor_id, None)
         if self._error_dp_id == worker.processor_id:
@@ -1772,10 +1793,9 @@ class SignalFlowController(QObject):
 
     @Slot(str, str)
     def _on_worker_failed(self, title: str, detail: str) -> None:
-        worker = self._matches_active_worker(self.sender())
+        worker = self._consume_active_worker(self.sender())
         if worker is None:
             return
-        self._worker = None
         self._pending_focus_bus = None
         if worker.preview_context is not None:
             self._failed_auto_fingerprint[worker.processor_id] = hash_canonical_json(worker.preview_context)
@@ -1786,7 +1806,14 @@ class SignalFlowController(QObject):
 
     @Slot()
     def _on_worker_cancelled(self) -> None:
-        if self._matches_active_worker(self.sender()) is None:
+        if self._consume_active_worker(self.sender()) is None:
+            return
+        self._panel.set_updating(False)
+        self.sync_from_session(suppress_auto_refresh=True)
+
+    @Slot()
+    def _on_worker_finished(self) -> None:
+        if self.sender() is not self._worker:
             return
         self._worker = None
         self._panel.set_updating(False)

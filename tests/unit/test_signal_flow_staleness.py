@@ -1555,3 +1555,90 @@ def test_post_completion_drift_schedules_single_followup_auto_refresh(
         assert ctrl.signal_flow_ctrl.active_graph_stale_reasons() == []
     finally:
         ctrl.dispose()
+
+
+def test_fast_worker_completion_before_gui_delivery_stays_in_flight_and_blocks_duplicates_or_stale_overwrite(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A worker that exits run() before Qt delivers its queued signal stays running, blocks duplicates, and cancels cleanly."""
+    from sessionprepgui.daw import signal_flow_controller as sf_mod
+
+    state, ctrl, pt, _rf_id, _ptxt = _make_two_track_env(qapp, tmp_path, monkeypatch)
+    assert state.session is not None
+    launched = [0]
+    orig_start = sf_mod.SignalFlowWorker.start
+
+    def _counting_start(self: sf_mod.SignalFlowWorker) -> None:
+        launched[0] += 1
+        orig_start(self)
+
+    monkeypatch.setattr(sf_mod.SignalFlowWorker, "start", _counting_start)
+    try:
+        # 1. Force worker.run() to exit BEFORE Qt delivers its queued completed signal
+        ctrl.signal_flow_ctrl.set_phase_active(True)
+        state.gain_staging_mode = GAIN_STAGING_UNITY
+        state.session.set_gain_staging_mode(GAIN_STAGING_UNITY)
+        apply_group_gains(state.session, linked_groups=set(), headroom_db=6.0, anchor=None, allow_disk_reload=False)
+        ctrl.signal_flow_ctrl.compute_preview(user_initiated=False)
+        worker = ctrl.signal_flow_ctrl._worker
+        assert worker is not None and launched[0] == 1
+        assert worker.wait(5000) is True
+        assert worker.isRunning() is False
+
+        # Still logically in-flight until GUI-thread slot runs -> no duplicate launch on flush/recheck
+        assert ctrl.signal_flow_ctrl.is_running() is True
+        ctrl.signal_flow_ctrl.flush_pending_auto_refresh()
+        ctrl.signal_flow_ctrl.recheck_staleness()
+        assert launched[0] == 1
+        _pump_until_idle(qapp, ctrl)
+        assert ctrl.signal_flow_ctrl.is_running() is False
+        _assert_fresh_surfaces(ctrl)
+
+        # 2. Stale mutation during post-run/pre-delivery window disconnects queued completed result
+        ctrl.signal_flow_ctrl.set_phase_active(False)
+        ctrl.signal_flow_ctrl.compute_preview(user_initiated=True)
+        w2 = ctrl.signal_flow_ctrl._worker
+        assert w2 is not None and w2.wait(5000) is True and w2.isRunning() is False
+        ctrl.unassign_tracks(["Kick2.wav"])
+        assert ctrl.signal_flow_ctrl.is_running() is False
+        qapp.processEvents()
+        _assert_stale_surfaces_red(ctrl, "Track routing changed")
+        assert ctrl.signal_flow_ctrl.active_graph_stale_reasons() == ["routing"]
+
+        # 3. Mismatched terminal delivery, abnormal finished fallback, and start failure all clear _worker & UI
+        w3 = sf_mod.SignalFlowWorker(
+            _ptxt, state.session, {}, [], {}, {},
+            session_ref=object(), processor_id=pt.id, parent=ctrl.signal_flow_ctrl,
+        )
+        ctrl.page.signal_flow_panel.set_updating(True, reasons=["routing"], lock_editors=True)
+        ctrl.signal_flow_ctrl._worker = w3
+        with monkeypatch.context() as mp:
+            mp.setattr(ctrl.signal_flow_ctrl, "sender", lambda: w3)
+            ctrl.signal_flow_ctrl._on_worker_completed({})
+        assert ctrl.signal_flow_ctrl.is_running() is False
+        assert ctrl.page.signal_flow_panel.is_updating() is False
+        _assert_stale_surfaces_red(ctrl, "Track routing changed")
+
+        ctrl.page.signal_flow_panel.set_updating(True, reasons=["routing"], lock_editors=True)
+        ctrl.signal_flow_ctrl._worker = w3
+        with monkeypatch.context() as mp:
+            mp.setattr(ctrl.signal_flow_ctrl, "sender", lambda: w3)
+            ctrl.signal_flow_ctrl._on_worker_finished()
+        assert ctrl.signal_flow_ctrl.is_running() is False
+        assert ctrl.page.signal_flow_panel.is_updating() is False
+        _assert_stale_surfaces_red(ctrl, "Track routing changed")
+
+        with monkeypatch.context() as mp:
+            def _boom(_self: sf_mod.SignalFlowWorker) -> None:
+                raise RuntimeError("Simulated thread start error")
+
+            mp.setattr(sf_mod.SignalFlowWorker, "start", _boom)
+            with pytest.raises(RuntimeError, match="Simulated thread start error"):
+                ctrl.signal_flow_ctrl.compute_preview(user_initiated=True)
+        assert ctrl.signal_flow_ctrl.is_running() is False
+        assert ctrl.page.signal_flow_panel.is_updating() is False
+        assert ctrl.page.signal_flow_panel.stack.currentIndex() == 3
+        _assert_stale_surfaces_red(ctrl, "Track routing changed")
+    finally:
+        ctrl.dispose()
+
