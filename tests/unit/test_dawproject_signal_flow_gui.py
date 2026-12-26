@@ -184,7 +184,6 @@ def _build_daw_fixture(tmp_path: Path, *, apply_trim_gain: bool = False):
         state, shell,  # type: ignore[arg-type]
         track_table=dummy_track_table,  # type: ignore[arg-type]
         setup_table=ctrl.page.setup_table,
-        on_get_dawproject_topology=lambda: ctrl.signal_flow_ctrl.current_topology,
     )
     return state, session, ctrl, table_ctrl, dummy_track_table
 
@@ -236,10 +235,11 @@ def test_dawproject_routing_tree_nested_basic_folder_and_unity_table(tmp_path):
         ctrl.populate_folder_tree()
         table_ctrl.populate_setup_table()
 
-        assert ctrl.page.setup_table.horizontalHeaderItem(4).text() == "Slot 1 Trim"
-        # GUI runtime coerces legacy hidden apply_trim_gain=False to True so calibrated trim applies
-        assert ctrl.page.setup_table.item(0, 4).text() == "+8.0 dB"
-        assert ctrl.page.setup_table.item(0, 5).text() == "-8.0 dB"
+        assert ctrl.page.setup_table.columnCount() == 6
+        assert [ctrl.page.setup_table.horizontalHeaderItem(c).text() for c in range(6)] == [
+            "Track Name", "\u2713", "File", "Ch", "Group", "Strip",
+        ]
+        assert ctrl.page.signal_flow_panel.table.horizontalHeaderItem(3).text() == "Slot 1 Trim"
         assert "TrackControl" in ctrl.page.ptx_summary_label.text()
         assert "TrackControl (calibrated" in ctrl.page.ptx_summary_label.toolTip()
         assert ctrl.page.no_donor_banner.isHidden()
@@ -270,30 +270,25 @@ def test_dawproject_calibrated_donorless_fallback_missing_tpl_and_daw_switch_hyg
     _qapp()
     state, session, ctrl, table_ctrl, dummy_tbl = _build_daw_fixture(tmp_path, apply_trim_gain=True)
     try:
-        # Clean calibrated template shows non-zero Slot 1 Trim (+8.0 dB / -8.0 dB)
+        # Clean calibrated template shows 6-column setup table & calibrated TrackControl summary
         _select_combo(ctrl, "Cubase Mix")
         table_ctrl.populate_setup_table()
-        assert ctrl.page.setup_table.item(0, 4).text() == "+8.0 dB"
-        assert ctrl.page.setup_table.item(0, 5).text() == "-8.0 dB"
+        assert ctrl.page.setup_table.columnCount() == 6
+        assert "TrackControl" in ctrl.page.ptx_summary_label.text()
 
-        # Simulate Pro Tools rollback banner & leaf shift, then switch to VST2-only DAWproject template:
+        # Simulate Pro Tools rollback banner, then switch to VST2-only DAWproject template:
         # Auto (Template / TrackControl) synthesizes calibrated TrackControl cleanly (no amber no-donor banner!)
         ctrl.page.show_rollback_notice("PTX rollback error")
-        ctrl._last_leaf_shift_db = -3.0
         _select_combo(ctrl, "Legacy VST2")
         table_ctrl.populate_setup_table()
         assert ctrl.page.rollback_banner.isHidden()
-        assert ctrl._last_leaf_shift_db == 0.0
         assert ctrl.page.no_donor_banner.isHidden()
-        assert ctrl.page.setup_table.item(0, 4).text() == "+8.0 dB"
-        assert ctrl.page.setup_table.item(0, 5).text() == "-8.0 dB"
 
-        # Missing template file shows "Template unavailable", hides no-donor banner, and fails closed to 0.0 dB
+        # Missing template file shows "Template unavailable" and hides no-donor banner
         _select_combo(ctrl, "Missing Tpl")
         table_ctrl.populate_setup_table()
         assert ctrl.page.no_donor_banner.isHidden()
         assert "Template unavailable" in ctrl.page.ptx_summary_label.text()
-        assert ctrl.page.setup_table.item(0, 4).text() == "0.0 dB"
 
         # Workspace clear keeps amber no-donor banner hidden cleanly
         _select_combo(ctrl, "Legacy VST2")
@@ -421,9 +416,8 @@ def test_dawproject_graduated_default_per_track_tree_db_and_clip_gain_gui_mode(t
         ctrl.populate_folder_tree()
         table_ctrl.populate_setup_table()
 
-        assert ctrl.page.setup_table.horizontalHeaderItem(4).text() == "Clip Gain"
-        assert ctrl.page.setup_table.item(0, 4).text() == "+8.0 dB"
-        assert ctrl.page.setup_table.item(0, 5).text() == "-8.0 dB"
+        assert ctrl.page.setup_table.columnCount() == 6
+        assert ctrl.page.signal_flow_panel.table.horizontalHeaderItem(3).text() == "Slot 1 Trim / Clip"
         assert "Trim Off" in ctrl.page.ptx_summary_label.text()
         assert ctrl.page.folder_tree.topLevelItem(0).text(2) == "Clip Gain"
         assert ctrl.page.folder_tree.topLevelItem(0).child(0).text(2) == "\u2014"

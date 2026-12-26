@@ -189,12 +189,10 @@ def test_cubase_phase3_blank_mode_and_template_readiness(qapp: Any, tmp_path: Pa
         assert not win.daw_controller.page.fetch_action.isEnabled()
         assert "Blank \u00b7 Clip + Fader \u00b7 Pre-Gain" in win.daw_controller.page.ptx_summary_label.text()
         assert "Cubase / Nuendo (Blank)" in win.daw_controller.page.ptx_summary_label.toolTip()
-        assert win.daw_controller.page.setup_table.horizontalHeaderItem(4).text() == "Clip Gain"
-
-        c_txt, c_val, _f_txt, f_val = win.track_table_controller._setup_gain_display(
-            tc, tc.processor_results["bimodal_normalize"], "clip_gain_and_fader"
-        )
-        assert c_txt == "+4.4 dB" and c_val == pytest.approx(4.4) and f_val == pytest.approx(-4.4)
+        assert win.daw_controller.page.setup_table.columnCount() == 6
+        assert [win.daw_controller.page.setup_table.horizontalHeaderItem(c).text() for c in range(6)] == [
+            "Track Name", "\u2713", "File", "Ch", "Group", "Strip",
+        ]
 
         missing_dp = CubaseDawProcessor(
             instance_id="cubase_0", template_name="Missing", template_path=str(tmp_path / "missing.cpr")
@@ -244,7 +242,10 @@ def test_cubase_open_settings_trim_autocheck_signal_flow_panel_and_graph(
 
     panel = SignalFlowPanel()
     panel.set_daw_context("cubase", fader_ceiling_db=6.0, gain_mode="clip_gain_and_fader")
+    assert panel.table.horizontalHeaderItem(3).text() == "Pre-Gain / Clip"
+    panel.set_daw_context("cubase", fader_ceiling_db=6.0, gain_mode="trim_and_fader")
     assert panel.table.horizontalHeaderItem(3).text() == "Pre-Gain"
+    panel.set_daw_context("cubase", fader_ceiling_db=6.0, gain_mode="clip_gain_and_fader")
 
     graph_dict = {
         "nodes": {

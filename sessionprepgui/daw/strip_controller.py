@@ -79,7 +79,7 @@ log = logging.getLogger(__name__)
 
 _MAX_ENVELOPE_CACHE = 128
 _MAX_AUDIO_CACHE_BYTES = 128 * 1024 * 1024
-_STRIP_COL = 7
+_STRIP_COL = 5
 
 
 def next_kept_playback_sample(sample: int, regions: tuple[StripRegion, ...]) -> int | None:
@@ -763,7 +763,7 @@ class StripSilencePreviewController(QObject):
         self._active_clip_end = None
 
     def refresh_setup_table_cells(self) -> None:
-        """Populate Column 7 (Strip) for all rows and schedule missing envelopes."""
+        """Populate Column 5 (Strip) for all rows and schedule missing envelopes."""
         table = self._page.setup_table
         session = self._state.session
         if session is None or not self.is_strip_silence_supported():
@@ -812,6 +812,18 @@ class StripSilencePreviewController(QObject):
         current_phase = getattr(self._shell, "current_phase", None)
         if callable(current_phase) and current_phase() == _PHASE_SETUP:
             self.maybe_auto_expand_for_strip_silence()
+
+    def entry_strip_text(self, entry_id: str) -> str:
+        """Return the current formatted Strip Silence label for *entry_id*, or ``""``."""
+        if not self.is_strip_silence_supported():
+            return ""
+        entry = self._find_entry(entry_id)
+        if entry is None:
+            return ""
+        dec = self.resolve_entry(entry)
+        res = self._compute_result(entry, dec)
+        text, _sort, _col, _tip = _format_strip_cell(entry, dec, res)
+        return text
 
     def _set_strip_cell(
         self, row: int, entry: Any, decision: ResolvedTrackStrip, result: StripSilenceResult | None

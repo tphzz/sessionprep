@@ -273,9 +273,9 @@ def test_dawproject_phase3_strip_silence_column_auto_expand_and_save_session_def
     state, shell, ctrl = _build_dawproject_controller(tmp_path, tpl)
     try:
         assert ctrl.strip_ctrl.is_dawproject_active() and ctrl.strip_ctrl.is_strip_silence_supported()
-        assert not ctrl.page.setup_table.isColumnHidden(7)
+        assert not ctrl.page.setup_table.isColumnHidden(5)
         assert ctrl.page.wf_panel.is_expanded()
-        _spin_until(qapp, lambda: "Auto (On) · 2" in (ctrl.page.setup_table.item(0, 7).text() if ctrl.page.setup_table.item(0, 7) else ""))
+        _spin_until(qapp, lambda: "Auto (On) · 2" in (ctrl.page.setup_table.item(0, 5).text() if ctrl.page.setup_table.item(0, 5) else ""))
         assert "Strip 1/2" in ctrl.page.ptx_summary_label.text()
         assert "1/2 tracks (2 subclips)" in ctrl.page.ptx_summary_label.toolTip()
 

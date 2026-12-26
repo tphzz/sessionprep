@@ -783,9 +783,6 @@ class SessionPrepWindow(QMainWindow):
             on_is_repair_running=lambda: (
                 self._analysis_ctrl.is_repair_running() if self._analysis_ctrl else False
             ),
-            on_get_dawproject_topology=lambda: (
-                self._daw_ctrl.signal_flow_ctrl.current_topology if self._daw_ctrl else None
-            ),
             parent=self,
         )
         self._triage_ctrl = TriageController(
@@ -1039,10 +1036,7 @@ class SessionPrepWindow(QMainWindow):
         )
         self._daw_ctrl = daw_ctrl
         self._swap_phase_tab(_PHASE_SETUP, daw_ctrl.page)
-        self._table_ctrl.bind_setup_table(
-            daw_ctrl.page.setup_table,
-            on_is_signal_flow_stale=daw_ctrl.signal_flow_ctrl.is_active_graph_stale,
-        )
+        self._table_ctrl.bind_setup_table(daw_ctrl.page.setup_table)
         self._persistence_ctrl.bind_daw_ctrl(daw_ctrl)
 
         app_cfg = self._state.config.get("app", {})

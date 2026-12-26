@@ -62,6 +62,7 @@ from .capabilities import (
     signal_flow_mode_mismatch_reason,
     signal_flow_staleness_reasons,
 )
+from .signal_flow_leaf import build_leaf_track_metadata
 from .signal_flow_panel import SignalFlowPanel, _STACK_CONTENT, _STACK_ERROR
 
 log = logging.getLogger(__name__)
@@ -426,6 +427,7 @@ class SignalFlowController(QObject):
         get_cb_options: Callable[[], dict[str, Any]] | None = None,
         get_ar_options: Callable[[], dict[str, Any]] | None = None,
         is_busy_blocker: Callable[[], bool] | None = None,
+        get_strip_text: Callable[[str], str] | None = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
@@ -440,6 +442,7 @@ class SignalFlowController(QObject):
         self._get_cb_options = get_cb_options
         self._get_ar_options = get_ar_options
         self._is_busy_blocker = is_busy_blocker
+        self._get_strip_text = get_strip_text
 
         self._worker: SignalFlowWorker | None = None
         self._current_snapshot: DawTemplateSnapshot | None = None
@@ -452,6 +455,7 @@ class SignalFlowController(QObject):
         self._pending_focus_bus: str | None = None
         self._last_shown_graph_key: tuple[Any, ...] | None = None
         self._last_shown_graph_ref: dict[str, Any] | None = None
+        self._tier0_collapsed: dict[tuple[int, str], bool] = {}
 
         self._override_timer = QTimer(self)
         self._override_timer.setSingleShot(True)
@@ -468,6 +472,7 @@ class SignalFlowController(QObject):
         panel.reset_all_overrides_requested.connect(self.reset_all_overrides)
         panel.bus_override_changed.connect(self.set_bus_override)
         panel.bus_override_reset.connect(self.reset_bus_override)
+        panel.tier0_collapsed_changed.connect(self._on_tier0_collapsed_changed)
         panel.back_to_routing_requested.connect(lambda: self._right_tabs.setCurrentIndex(0))
         right_tabs.currentChanged.connect(self._on_right_tab_changed)
 
@@ -536,6 +541,7 @@ class SignalFlowController(QObject):
         self._pending_focus_bus = None
         self._current_snapshot = None
         self._current_topology = None
+        self._tier0_collapsed.clear()
         self._clear_shown_graph_cache()
         self._update_tab_chrome(None, {})
         self._panel.show_empty(assigned_count=0, folder_count=0)
@@ -1040,6 +1046,57 @@ class SignalFlowController(QObject):
             and self._failed_auto_fingerprint.get(dp.id) == self._context_hash(opts)
         )
 
+    def _tier0_state_key(self, dp_id: str) -> tuple[int, str] | None:
+        session = self._state.session
+        if session is None or not dp_id:
+            return None
+        return (id(session), dp_id)
+
+    @Slot(bool)
+    def _on_tier0_collapsed_changed(self, collapsed: bool) -> None:
+        dp = self.active_signal_flow_processor()
+        if dp is None:
+            return
+        key = self._tier0_state_key(dp.id)
+        if key is not None:
+            self._tier0_collapsed[key] = bool(collapsed)
+
+    def _show_panel_graph(
+        self,
+        dp_id: str,
+        graph_dict: dict[str, Any],
+        opts: dict[str, Any],
+        *,
+        staging_enabled: bool,
+        focus_bus: str | None = None,
+    ) -> None:
+        leaf_meta, unassigned = build_leaf_track_metadata(
+            self._state.session, dp_id, opts, self._get_strip_text,
+        )
+        key = self._tier0_state_key(dp_id)
+        collapsed = self._tier0_collapsed.get(key, False) if key is not None else False
+        self._panel.show_graph(
+            graph_dict,
+            staging_enabled=staging_enabled,
+            focus_bus=focus_bus,
+            leaf_meta=leaf_meta,
+            unassigned_leaves=unassigned,
+            tier0_collapsed=collapsed,
+        )
+
+    def refresh_leaf_metadata(self) -> None:
+        """Refresh TIER 0 / Graph leaf annotations in place when Strip Silence or track metadata changes."""
+        dp = self.active_signal_flow_processor()
+        if dp is None or self._state.session is None:
+            return
+        if self._panel.stack.currentIndex() != _STACK_CONTENT:
+            return
+        opts = self._active_options()
+        leaf_meta, unassigned = build_leaf_track_metadata(
+            self._state.session, dp.id, opts, self._get_strip_text,
+        )
+        self._panel.update_leaf_metadata(leaf_meta, unassigned)
+
     def _ensure_graph_displayed(self, dp_id: str, graph_dict: dict[str, Any], opts: dict[str, Any]) -> None:
         staging_on = bool(opts.get("stage_bus_faders", True))
         shown_key = self._shown_graph_key(dp_id, opts, staging_on)
@@ -1049,9 +1106,14 @@ class SignalFlowController(QObject):
             or shown_key != self._last_shown_graph_key
         ):
             self._error_dp_id = None
-            self._panel.show_graph(graph_dict, staging_enabled=staging_on)
+            self._show_panel_graph(dp_id, graph_dict, opts, staging_enabled=staging_on)
             self._last_shown_graph_ref = graph_dict
             self._last_shown_graph_key = shown_key
+        else:
+            leaf_meta, unassigned = build_leaf_track_metadata(
+                self._state.session, dp_id, opts, self._get_strip_text,
+            )
+            self._panel.update_leaf_metadata(leaf_meta, unassigned)
 
     def _enter_updating_chrome(
         self,
@@ -1346,7 +1408,7 @@ class SignalFlowController(QObject):
                 graph_dict["preview_context"] = self._preview_context(opts)
             if dp is not None:
                 self._stale_ids.pop(dp.id, None)
-            self._panel.show_graph(graph_dict, staging_enabled=staging_on)
+            self._show_panel_graph(dp.id if dp is not None else "", graph_dict, opts, staging_enabled=staging_on)
             if dp is not None:
                 self._last_shown_graph_ref = graph_dict
                 self._last_shown_graph_key = self._shown_graph_key(dp.id, opts, staging_on)
@@ -1579,7 +1641,9 @@ class SignalFlowController(QObject):
             graph_dict["preview_context"] = self._preview_context(opts)
         focus_bus = self._pending_focus_bus
         self._pending_focus_bus = None
-        self._panel.show_graph(graph_dict, staging_enabled=staging_on, focus_bus=focus_bus)
+        self._show_panel_graph(
+            worker.processor_id, graph_dict, opts, staging_enabled=staging_on, focus_bus=focus_bus,
+        )
         self._last_shown_graph_ref = graph_dict
         self._last_shown_graph_key = self._shown_graph_key(worker.processor_id, opts, staging_on)
         reasons = self.active_graph_stale_reasons(graph_dict, opts=opts)

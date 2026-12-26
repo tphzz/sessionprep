@@ -42,7 +42,6 @@ from sessionprepgui.daw.controller import SessionAssemblyController
 from sessionprepgui.mainwindow import SessionPrepWindow
 from sessionprepgui.state import WorkspaceState
 from sessionprepgui.theme import COLORS
-from sessionprepgui.tracks.table_controller import TrackTableController
 from tests.unit.qt_helpers import dispose_window
 from tests.unit.test_protools_signal_flow_gui import _build_nested_folder_ptx, _make_shell, _sustained_tone
 
@@ -160,8 +159,7 @@ def _assert_stale_surfaces_red(ctrl: SessionAssemblyController, expected_reason:
     assert COLORS["problems"] in panel.stale_banner.styleSheet()
     assert expected_reason.lower() in panel._stale_lbl.text().lower()
     assert "refresh preview" not in panel._stale_lbl.text().lower()
-    assert ctrl.page.setup_footer_label.isHidden()
-    assert ctrl.page.setup_footer_label.text() == ""
+    assert not hasattr(ctrl.page, "setup_footer_label")
 
 
 def _assert_fresh_surfaces(ctrl: SessionAssemblyController, *, expect_blue_override: bool = False) -> None:
@@ -180,25 +178,17 @@ def _assert_fresh_surfaces(ctrl: SessionAssemblyController, *, expect_blue_overr
 def test_routing_delete_marks_red_stale_hides_left_footer_and_suppresses_leaf_shift(
     qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Deleting a track assignment turns Signal Flow surfaces red stale, hides left footer, and zeroes leaf shift."""
+    """Deleting a track assignment turns Signal Flow surfaces red stale cleanly."""
     state, ctrl, pt, _rf_id, _ptxt = _make_two_track_env(qapp, tmp_path, monkeypatch)
     try:
         _assert_fresh_surfaces(ctrl)
         sf = state.session.daw_state[pt.id]["signal_flow"]  # type: ignore[union-attr]
         sf["leaf_fader_shift_db"] = -4.5
-        ctrl._last_leaf_shift_db = -4.5
 
         ctrl.unassign_tracks(["Kick2.wav"])
         _assert_stale_surfaces_red(ctrl, "Track routing changed")
         assert ctrl.signal_flow_ctrl.active_graph_stale_reasons() == ["routing"]
-        assert ctrl._last_leaf_shift_db == 0.0
-        assert TrackTableController._read_leaf_shift_db(
-            state.session.daw_state[pt.id],  # type: ignore[union-attr]
-            gain_staging_mode=GAIN_STAGING_PRESERVE_MIX,
-            gain_mode="clip_gain_and_fader",
-            stage_bus_faders=True,
-            is_stale=True,
-        ) == 0.0
+        assert ctrl.signal_flow_ctrl.is_active_graph_stale() is True
     finally:
         ctrl.dispose()
 
@@ -444,21 +434,29 @@ def test_format_stale_reasons_short_and_live_window_setup_table_shift_suppressio
         }
         win.state.session.daw_state[pt.id]["signal_flow"] = {
             "leaf_fader_shift_db": -5.0,
-            "nodes": {},
-            "balance_validation": {"status": "verified", "summary": "ok"},
+            "topological_order": ["Kick1"],
+            "nodes": {
+                "Kick1": {
+                    "track_name": "Kick1", "track_type": "Audio", "classification": "Peak", "governing": "Peak",
+                    "clip_gain_db": -3.0, "recommended_fader_db": -2.0, "net_gain_delta_db": -5.0,
+                    "pre_insert_peak_db": -3.0, "pre_fader_peak_db": -6.0, "post_fader_peak_db": -8.0,
+                },
+            },
+            "balance_validation": {"status": "converged_shifted", "leaf_fader_shift_db": -5.0, "summary": "ok"},
             "preview_context": {**daw_ctrl.signal_flow_ctrl.current_preview_context()},
         }
-        # Fresh: Setup Table shows shifted fader (+3.0 - 5.0 = -2.0 dB)
+        # Fresh: Left Setup Table is pure 6-col; TIER 0 shows shifted fader (-2.0 dB) with headroom-shift tooltip
         win.track_table_controller.populate_setup_table()
-        fader_item_fresh = daw_ctrl.page.setup_table.item(0, 5)
-        assert fader_item_fresh is not None and fader_item_fresh.text() == "-2.0 dB"
+        assert daw_ctrl.page.setup_table.columnCount() == 6
+        daw_ctrl.signal_flow_ctrl.sync_from_session()
+        assert daw_ctrl.page.signal_flow_panel.table.item(1, 5).text() == "-2.0 dB (fixed)"
+        assert "headroom shift" in daw_ctrl.page.signal_flow_panel.table.item(1, 5).toolTip()
 
-        # Mark stale via manual gain edit -> Setup Table drops stale shift back to +4.0 dB
+        # Manual gain edit marks Signal Flow red stale cleanly
         tc.processor_results["bimodal_normalize"].gain_db = -4.0
         tc.processor_results["bimodal_normalize"].data["fader_offset"] = 4.0
-        win.track_table_controller.populate_setup_table()
-        fader_item_stale = daw_ctrl.page.setup_table.item(0, 5)
-        assert fader_item_stale is not None and fader_item_stale.text() == "+4.0 dB"
+        daw_ctrl.signal_flow_ctrl.recheck_staleness()
+        assert daw_ctrl.signal_flow_ctrl.active_graph_stale_reasons() == ["track_gains"]
     finally:
         dispose_window(win)
 
@@ -482,12 +480,8 @@ def test_duplicate_assigned_track_marks_stale_while_unassigned_stays_fresh(
         _assert_fresh_surfaces(ctrl)
 
         # Duplicating assigned Kick1 renames Kick1 -> Kick1-[1] and must mark Signal Flow red stale in lockstep
-        sf = state.session.daw_state[pt.id]["signal_flow"]
-        sf["leaf_fader_shift_db"] = -4.0
-        ctrl._last_leaf_shift_db = -4.0
         ctrl.duplicate_transfer_entry("Kick1.wav")
         assert ctrl.signal_flow_ctrl.active_graph_stale_reasons() == ["track_gains"]
-        assert ctrl._last_leaf_shift_db == 0.0
         _assert_stale_surfaces_red(ctrl, "Track gains or repairs changed")
     finally:
         ctrl.dispose()
@@ -779,14 +773,13 @@ def test_daw_switch_rebalances_faders_preserves_prepare_ready_and_roundtrips_fre
         assert t1.processor_results["bimodal_normalize"].data["fader_offset"] == pytest.approx(0.0)
         assert t2.processor_results["bimodal_normalize"].data["fader_offset"] == pytest.approx(-4.0)
         assert win.state.session.output_tracks[1].processor_results["bimodal_normalize"].data["fader_offset"] == pytest.approx(-4.0)
-        assert daw_ctrl.page.setup_table.item(1, 5).text() == "-4.0 dB"  # type: ignore[union-attr]
+        assert daw_ctrl.page.setup_table.columnCount() == 6
 
         # Switch back to Pro Tools (+12.0 dB ceiling): exact faders restored & cached Signal Flow stays 100% FRESH
         daw_ctrl.populate_daw_combo("protools_0")
         assert win.state.session.prepare_state == "ready"
         assert t1.processor_results["bimodal_normalize"].data["fader_offset"] == pytest.approx(4.0)
         assert t2.processor_results["bimodal_normalize"].data["fader_offset"] == pytest.approx(0.0)
-        assert daw_ctrl.page.setup_table.item(1, 5).text() == "0.0 dB"  # type: ignore[union-attr]
         assert daw_ctrl.signal_flow_ctrl.active_graph_stale_reasons() == []
 
         # Editing fader_headroom_db reports clean single reason ["daw_config"] (no duplicate "track_gains")
@@ -952,7 +945,7 @@ def test_spsession_restore_heals_stale_daw_ceiling_faders_and_populates_gain_sta
         assert restored.gain_staging["bimodal_normalize"].fader_rebalance_shift == pytest.approx(7.0)
         assert restored.tracks[0].processor_results["bimodal_normalize"].data["fader_offset"] == pytest.approx(0.0)
         assert restored.output_tracks[0].processor_results["bimodal_normalize"].data["fader_offset"] == pytest.approx(0.0)
-        assert win.daw_controller.page.setup_table.item(0, 5).text() == "0.0 dB"  # type: ignore[union-attr]
+        assert win.daw_controller.page.setup_table.columnCount() == 6
     finally:
         dispose_window(win)
 
@@ -1113,16 +1106,12 @@ def test_off_phase_deferral_flushes_immediately_on_phase3_entry_and_updates_setu
 
     monkeypatch.setattr(sf_mod.SignalFlowWorker, "start", _counting_start)
     try:
-        state.session.daw_state[pt.id]["signal_flow"]["leaf_fader_shift_db"] = -3.5
-        ctrl._last_leaf_shift_db = -3.5
         # Phase 1/2 active (_phase_active=False): Gain Staging switch shows red stale with 0 workers
         state.gain_staging_mode = GAIN_STAGING_UNITY
         state.session.set_gain_staging_mode(GAIN_STAGING_UNITY)
         apply_group_gains(state.session, linked_groups=set(), headroom_db=6.0, anchor=None, allow_disk_reload=False)
         ctrl.on_balance_mode_changed()
         assert launched[0] == 0
-        assert ctrl._last_leaf_shift_db == 0.0
-        assert table_refreshes[0] >= 1
         _assert_stale_surfaces_red(ctrl, "Gain Staging mode changed")
 
         # MainWindow Phase 3 entry sequence: set_phase_active(True, trigger=False) -> on_phase_entered()

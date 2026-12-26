@@ -292,9 +292,12 @@ def test_protools_blank_phase3_lifecycle_refreshes_folders_strip_overrides_and_s
         win.daw_controller.populate_folder_tree()
         assert win.daw_controller.page.right_stack.currentIndex() == 0
 
-        # Phase 3 Setup Table honors per-template fader_ceiling_db (+6.0 dB -> -6.0 dB clip / +6.0 dB fader)
+        # Phase 3 Setup Table is a pure 6-col assignment table; Signal Flow honors per-template fader_ceiling_db (+6.0 dB)
+        win.daw_controller.sync_protools_ui_mode()
         win.track_table_controller.populate_setup_table()
-        assert win.daw_controller.page.setup_table.item(0, 4).text() == "-6.0 dB"
-        assert win.daw_controller.page.setup_table.item(0, 5).text() == "+6.0 dB"
+        assert win.daw_controller.page.setup_table.columnCount() == 6
+        assert win.daw_controller.page.setup_table.item(0, 4).text() == "Kick"
+        assert win.daw_controller._protools_ptx_options()["fader_ceiling_db"] == pytest.approx(6.0)
+        assert win.daw_controller.page.signal_flow_panel._fader_ceiling_db == pytest.approx(6.0)
     finally:
         dispose_window(win)

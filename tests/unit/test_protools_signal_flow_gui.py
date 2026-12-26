@@ -297,12 +297,19 @@ def test_signal_flow_panel_states_and_table_formatting(qapp):
         # Path bar stays hidden until a row or graph node is clicked
         assert not panel.path_bar.isVisible()
 
-        assert not (panel.table.item(0, 0).flags() & Qt.ItemFlag.ItemIsSelectable)
+        # Row 0 is the collapsible TIER 0 · AUDIO TRACKS toggle header; TIER 1 header stays non-selectable
+        assert "TIER 0 \u00b7 AUDIO TRACKS" in panel.table.item(0, 0).text()
+        tier1_row = next(
+            r for r in range(panel.table.rowCount())
+            if panel.table.item(r, 0) is not None and "TIER 1" in panel.table.item(r, 0).text()
+        )
+        assert not (panel.table.item(tier1_row, 0).flags() & Qt.ItemFlag.ItemIsSelectable)
         row_by_name = {
             panel.table.item(r, 0).text(): r
             for r in range(panel.table.rowCount())
             if panel.table.item(r, 0) is not None
         }
+        assert "Kick" in row_by_name
         assert panel.table.item(row_by_name["cKIK"], 5).text() == "-3.5 dB (fixed)"
         assert "+4.5 dB (TC)" in panel.table.item(row_by_name["cBAS"], 3).text()
         assert panel.table.item(row_by_name["cBAS"], 7).text() == "0.0 \u2713"
@@ -505,22 +512,27 @@ def test_daw_controller_signal_flow_tab_chrome_footer_rollback_and_mode_switch(q
         assert bar.is_marked(1) is True
         assert ctrl.page.right_tabs.tabText(1) == "Signal Flow"
 
+        # TIER 0 · AUDIO TRACKS header inside SignalFlowPanel carries the leaf-balance summary (left footer removed)
+        assert not hasattr(ctrl.page, "setup_footer_label")
+        panel = ctrl.page.signal_flow_panel
         sf_sample = {
-            "leaf_fader_shift_db": -3.5,
+            "topological_order": ["Kick"],
+            "balance_validation": {"status": "converged_shifted", "leaf_fader_shift_db": -3.5, "summary": "ok"},
             "nodes": {
-                "Kick": {"track_type": "Audio", "baked_gain_db": 0.0, "clip_gain_db": -8.0, "recommended_fader_db": 4.5, "post_fader_peak_db": -3.5},
+                "Kick": {
+                    "track_name": "Kick", "track_type": "Audio", "classification": "Peak", "governing": "Peak",
+                    "baked_gain_db": 0.0, "clip_gain_db": -8.0, "recommended_fader_db": 4.5,
+                    "pre_insert_peak_db": 2.0, "pre_fader_peak_db": -6.0, "post_fader_peak_db": -1.5,
+                    "net_gain_delta_db": -3.5,
+                },
             },
         }
-        state.gain_staging_mode = "preserve_mix"
-        pt_cfg["protools_stage_bus_faders"] = True
-        ctrl._update_leaf_balance_footer(sf_sample)
-        assert "headroom shift" in ctrl.page.setup_footer_label.text()
-        pt_cfg["protools_stage_bus_faders"] = False
-        ctrl._update_leaf_balance_footer(sf_sample)
-        assert "headroom shift" not in ctrl.page.setup_footer_label.text()
-        state.gain_staging_mode = "unity"
-        ctrl._update_leaf_balance_footer(sf_sample)
-        assert "Gain Staging: Unity" in ctrl.page.setup_footer_label.text()
+        panel.set_daw_context("protools", gain_mode="clip_gain_and_fader")
+        panel.show_graph(sf_sample, staging_enabled=True)
+        assert "headroom shift" in panel.table.item(0, 0).text()
+        panel.set_daw_context("protools", gain_mode="clip_gain_unity")
+        panel.show_graph(sf_sample, staging_enabled=True)
+        assert "0 dB Faders" in panel.table.item(0, 0).text() and "unity faders" in panel.table.item(0, 0).text()
 
         ctrl.signal_flow_ctrl._update_tab_chrome(
             {"recommended_bus_faders": {"KIK": -1.1}, "recommended_slot_a_trims": {"cKIK": 4.5}},
@@ -572,49 +584,57 @@ def test_setup_table_clip_gain_baked_display_and_gain_modes(qapp, tmp_path):
     page = SessionAssemblyPage()
     tbl_ctrl = TrackTableController(state, _make_shell(qapp), track_table=page.setup_table, setup_table=page.setup_table)
 
-    # Raw WAV + Preserve Mix -> +6.0 dB Clip Gain, -6.0 dB Fader
+    # Left Setup Table is pure 6-column assignment sources (preserving File & [R] contract, zero gain columns)
     tbl_ctrl.populate_setup_table()
+    assert page.setup_table.columnCount() == 6
+    assert page.setup_table.item(0, 0).text() == "Kick"
     assert page.setup_table.item(0, 2).text() == "Kick.wav"
-    assert page.setup_table.item(0, 4).text() == "+6.0 dB"
-    assert page.setup_table.item(0, 5).text() == "-6.0 dB"
 
-    # Stale prepared audio respects Session Gain Staging: Off instead of crashing
-    state.session.config["_use_processed"] = True
-    state.session.prepare_state = "stale"
-    state.gain_staging_mode = "off"
-    state.session.set_gain_staging_mode("off")
-    tbl_ctrl.populate_setup_table()
-    assert page.setup_table.item(0, 4).text() == "0.0 dB"
-    assert page.setup_table.item(0, 5).text() == "0.0 dB"
-
-    # Prepared WAV (_use_processed=True, prepare_state="ready") -> 0.0 dB (baked) Clip Gain, -6.0 dB Fader
-    state.gain_staging_mode = "preserve_mix"
-    state.session.set_gain_staging_mode("preserve_mix")
-    state.session.prepare_state = "ready"
-    tbl_ctrl.populate_setup_table()
-    assert page.setup_table.item(0, 2).text() == "Kick.wav"
-    assert page.setup_table.item(0, 4).text() == "0.0 dB (baked)"
-    assert page.setup_table.item(0, 5).text() == "-6.0 dB"
-
-    # Unity mode with raw WAV -> +6.0 dB Clip Gain, 0.0 dB Fader (no leading '+' on zero)
-    state.session.config["_use_processed"] = False
-    state.gain_staging_mode = "unity"
-    state.session.set_gain_staging_mode("unity")
-    tbl_ctrl.populate_setup_table()
-    assert page.setup_table.item(0, 4).text() == "+6.0 dB"
-    assert page.setup_table.item(0, 5).text() == "0.0 dB"
-
-    # Converged leaf_fader_shift_db updates assigned leaf Fader Gain cell + tooltip in Preserve Mix mode
-    state.gain_staging_mode = "preserve_mix"
-    state.session.set_gain_staging_mode("preserve_mix")
-    state.session.daw_state[state.active_daw_processor.id] = {
-        "assignments": {"Kick.wav": "f1"},
-        "signal_flow": {"leaf_fader_shift_db": -3.5},
+    # All track gain display modes (raw, Off, legacy baked, Unity, headroom shift) live in Signal Flow TIER 0
+    sf_panel = page.signal_flow_panel
+    base_graph = {
+        "topological_order": ["Kick"],
+        "balance_validation": {"status": "verified", "leaf_fader_shift_db": 0.0, "summary": "ok"},
+        "nodes": {
+            "Kick": {
+                "track_name": "Kick", "track_type": "Audio", "classification": "Peak", "governing": "Peak",
+                "clip_gain_db": 6.0, "baked_gain_db": 0.0, "recommended_fader_db": -6.0,
+                "pre_insert_peak_db": -12.0, "pre_fader_peak_db": -6.0, "post_fader_peak_db": -12.0,
+                "net_gain_delta_db": 0.0,
+            },
+        },
     }
-    tbl_ctrl.populate_setup_table()
-    assert page.setup_table.item(0, 4).text() == "+6.0 dB"
-    assert page.setup_table.item(0, 5).text() == "-9.5 dB"
-    assert "headroom shift" in page.setup_table.item(0, 5).toolTip()
+    sf_panel.set_daw_context("protools", gain_mode="clip_gain_and_fader")
+    sf_panel.show_graph(base_graph, staging_enabled=True)
+    assert sf_panel.table.item(1, 3).text() == "+6.0 dB (CG)"
+    assert sf_panel.table.item(1, 5).text() == "-6.0 dB (fixed)"
+
+    off_graph = {
+        **base_graph,
+        "preview_context": {"gain_staging_mode": "off"},
+        "nodes": {"Kick": {**base_graph["nodes"]["Kick"], "clip_gain_db": 0.0, "recommended_fader_db": 0.0, "net_gain_delta_db": 0.0}},
+    }
+    sf_panel.show_graph(off_graph, staging_enabled=True)
+    assert sf_panel.table.item(1, 1).text() == "\u2014"
+    assert sf_panel.table.item(1, 3).text() == "0.0 dB"
+    assert sf_panel.table.item(1, 5).text() == "0.0 dB (fixed)"
+
+    baked_graph = {
+        **base_graph,
+        "nodes": {"Kick": {**base_graph["nodes"]["Kick"], "clip_gain_db": 0.0, "baked_gain_db": 6.0, "pre_insert_peak_db": -6.0, "recommended_fader_db": -6.0}},
+    }
+    sf_panel.show_graph(baked_graph, staging_enabled=True)
+    assert sf_panel.table.item(1, 3).text() == "0.0 dB (baked)"
+    assert sf_panel.table.item(1, 5).text() == "-6.0 dB (fixed)"
+
+    shifted_graph = {
+        **base_graph,
+        "balance_validation": {"status": "converged_shifted", "leaf_fader_shift_db": -3.5, "summary": "ok"},
+        "nodes": {"Kick": {**base_graph["nodes"]["Kick"], "recommended_fader_db": -9.5, "net_gain_delta_db": -3.5}},
+    }
+    sf_panel.show_graph(shifted_graph, staging_enabled=True)
+    assert sf_panel.table.item(1, 5).text() == "-9.5 dB (fixed)"
+    assert "headroom shift" in sf_panel.table.item(1, 5).toolTip()
 
 
 def test_signal_flow_controller_async_compute_cancel_overrides_and_stale(qapp, tmp_path, monkeypatch):
@@ -798,13 +818,12 @@ def test_signal_flow_cross_daw_staleness_and_gain_staging_mode_mismatch_guard(qa
     state.gain_staging_mode = GAIN_STAGING_PRESERVE_MIX
     ctrl.on_balance_mode_changed()
 
-    # Switch back to MixA: stale banner MUST appear AND left Setup Table footer must hide rather than show bogus spread
+    # Switch back to MixA: stale banner MUST appear cleanly (left footer removed permanently)
     ctrl.page.daw_combo.setCurrentIndex(0)
     assert not ctrl.page.signal_flow_panel.stale_banner.isHidden()
     assert ctrl.signal_flow_ctrl.is_active_graph_mode_mismatched() is True
     assert "gain staging mode changed" in ctrl.page.signal_flow_panel._stale_lbl.text().lower()
-    assert ctrl.page.setup_footer_label.isHidden()
-    assert ctrl.page.setup_footer_label.text() == ""
+    assert not hasattr(ctrl.page, "setup_footer_label")
 
     # Even if _stale_ids is cleared (simulating .spsession reload of a legacy Unity graph without preview_context)
     sf_a.pop("preview_context", None)
@@ -884,7 +903,6 @@ def test_fetch_always_evicts_audit_cache_and_drops_stale_signal_flow(qapp, tmp_p
 def test_signal_flow_mode_mismatch_legacy_summaries_and_leaf_shift_guard():
     """Legacy shared summaries (blocked/caveat/override/error/unity-off) never false-flag; gain_mode mismatch zeroes leaf shift."""
     from sessionprepgui.daw.capabilities import signal_flow_mode_mismatch_reason
-    from sessionprepgui.tracks.table_controller import TrackTableController
 
     # Shared status summaries in legacy .spsession files (without preview_context) must NOT false-flag under unity
     for summary in (
@@ -912,19 +930,17 @@ def test_signal_flow_mode_mismatch_legacy_summaries_and_leaf_shift_guard():
         {"balance_validation": {"summary": "File-level balance verified (±0.1 dB)"}}, gain_staging_mode="unity",
     ) == "gain_staging_mode"
 
-    # Track Gain Method (gain_mode) mismatch suppresses stale leaf_fader_shift_db in TrackTableController
-    dp_state = {
-        "signal_flow": {
-            "leaf_fader_shift_db": -4.5,
-            "preview_context": {"gain_staging_mode": "preserve_mix", "gain_mode": "clip_gain_and_fader"},
-        }
+    # Track Gain Method (gain_mode) mismatch is detected directly by signal_flow_mode_mismatch_reason
+    sf_clip = {
+        "leaf_fader_shift_db": -4.5,
+        "preview_context": {"gain_staging_mode": "preserve_mix", "gain_mode": "clip_gain_and_fader"},
     }
-    assert TrackTableController._read_leaf_shift_db(
-        dp_state, gain_staging_mode="preserve_mix", gain_mode="clip_gain_and_fader", stage_bus_faders=True,
-    ) == -4.5
-    assert TrackTableController._read_leaf_shift_db(
-        dp_state, gain_staging_mode="preserve_mix", gain_mode="trim_and_fader", stage_bus_faders=True,
-    ) == 0.0
+    assert signal_flow_mode_mismatch_reason(
+        sf_clip, gain_staging_mode="preserve_mix", gain_mode="clip_gain_and_fader", stage_bus_faders=True,
+    ) is None
+    assert signal_flow_mode_mismatch_reason(
+        sf_clip, gain_staging_mode="preserve_mix", gain_mode="trim_and_fader", stage_bus_faders=True,
+    ) == "gain_mode"
 
 
 def test_authoritative_graph_keeps_launch_context_and_null_tpl_path_preserves_other_caches(qapp, tmp_path):
@@ -973,15 +989,13 @@ def test_authoritative_graph_keeps_launch_context_and_null_tpl_path_preserves_ot
     ctrl.signal_flow_ctrl.apply_authoritative_graph(sf, preview_context=launch_ctx)
     assert sf["preview_context"]["gain_staging_mode"] == GAIN_STAGING_UNITY
     assert not ctrl.page.signal_flow_panel.stale_banner.isHidden()
-    assert ctrl._last_leaf_shift_db == 0.0
     assert "gain staging mode changed" in ctrl.page.signal_flow_panel._stale_lbl.text().lower()
-    assert ctrl.page.setup_footer_label.isHidden()
+    assert not hasattr(ctrl.page, "setup_footer_label")
 
     # Switching Track Gain Method mismatch copy
     method_ctx = {**ctrl.signal_flow_ctrl.current_preview_context(), "gain_mode": "trim_and_fader"}
     ctrl.signal_flow_ctrl.apply_authoritative_graph(sf, preview_context=method_ctx)
     assert "track gain method changed" in ctrl.page.signal_flow_panel._stale_lbl.text().lower()
-    assert ctrl.page.setup_footer_label.isHidden()
 
     # Invalidation when active processor resolves no local template path must NOT evict unrelated DAW caches
     pt._is_blank_project = True

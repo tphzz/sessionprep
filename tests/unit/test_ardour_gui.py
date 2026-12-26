@@ -187,18 +187,16 @@ def test_ardour_phase3_blank_mode_and_blocking_legacy_v6_rejection(
         assert not win.daw_controller.page.fetch_action.isEnabled()
         assert "Blank \u00b7 Region + Fader \u00b7 Input Trim" in win.daw_controller.page.ptx_summary_label.text()
         assert "Ardour (Blank)" in win.daw_controller.page.ptx_summary_label.toolTip()
-        assert win.daw_controller.page.setup_table.horizontalHeaderItem(4).text() == "Region Gain"
-        # Gain Staging Off keeps "Region Gain" column header rather than flipping to "Input Trim"
+        assert win.daw_controller.page.setup_table.columnCount() == 6
+        assert [win.daw_controller.page.setup_table.horizontalHeaderItem(c).text() for c in range(6)] == [
+            "Track Name", "\u2713", "File", "Ch", "Group", "Strip",
+        ]
+        # Gain Staging Off keeps pure 6-column assignment layout and updates Signal Flow Col 3 header cleanly
         sess.gain_staging_mode = "off"
         win.daw_controller.sync_protools_ui_mode()
-        assert win.daw_controller.page.setup_table.horizontalHeaderItem(4).text() == "Region Gain"
+        assert win.daw_controller.page.setup_table.columnCount() == 6
         sess.gain_staging_mode = "preserve_mix"
         win.daw_controller.sync_protools_ui_mode()
-
-        c_txt, c_val, _f_txt, f_val = win.track_table_controller._setup_gain_display(
-            tc, tc.processor_results["bimodal_normalize"], "clip_gain_and_fader"
-        )
-        assert c_txt == "+4.4 dB" and c_val == pytest.approx(4.4) and f_val == pytest.approx(-4.4)
 
         legacy_dp = ArdourDawProcessor(
             instance_id="ardour_0", template_name="Legacy_Mix_v6", template_path=str(legacy_v6)
@@ -243,7 +241,10 @@ def test_ardour_open_settings_signal_flow_panel_and_graph_terminology(
     panel.set_daw_context("ardour", fader_ceiling_db=6.0, gain_mode="clip_gain_and_fader")
     panel.show_empty(assigned_count=0, folder_count=0)
     assert "an Ardour template folder" in panel.empty_title.text()
+    assert panel.table.horizontalHeaderItem(3).text() == "Input Trim / Region"
+    panel.set_daw_context("ardour", fader_ceiling_db=6.0, gain_mode="trim_and_fader")
     assert panel.table.horizontalHeaderItem(3).text() == "Input Trim"
+    panel.set_daw_context("ardour", fader_ceiling_db=6.0, gain_mode="clip_gain_and_fader")
 
     graph_dict = {
         "nodes": {
@@ -289,7 +290,7 @@ def test_ardour_open_settings_signal_flow_panel_and_graph_terminology(
     bus_lines = _card_metric_lines("bus", graph_dict["nodes"]["ALLDRM"], 0.0, -6.0, True, daw_mode="ardour")
     assert any(lbl == "Trim" for lbl, _val, _col in bus_lines)
     leaf_lines = _card_metric_lines("leaf", graph_dict["nodes"]["Kick"], 0.0, -6.0, True, daw_mode="ardour")
-    assert any(lbl == "RG / Fdr" for lbl, _val, _col in leaf_lines)
+    assert any(lbl == "RG" and "+4.4 \u00b7 Fdr -4.4" in val for lbl, val, _col in leaf_lines)
 
     gview = SignalFlowGraphView()
     gview.set_graph(graph_dict, active_only=True, staging_enabled=True, daw_mode="ardour")

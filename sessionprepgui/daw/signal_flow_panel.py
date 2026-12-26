@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 import html
 import math
 from typing import Any
@@ -47,6 +47,25 @@ from .capabilities import (
     format_stale_reasons_short,
 )
 from .signal_flow_graph_view import SignalFlowGraphView
+from .signal_flow_leaf import (
+    LeafRenderContext,
+    LeafTrackMeta,
+    TIER0_TOGGLE_ROLE,
+    Tier0HeaderSpec,
+    UNASSIGNED_LEAF_ROLE,
+    build_tier0_heading,
+    build_unassigned_leaf_node,
+    format_leaf_notes,
+    graph_leaf_fader_shift_db,
+    is_graph_gain_staging_off,
+    is_graph_unity_mode,
+    is_leaf_inactive_class,
+    lookup_leaf_meta,
+    resolve_col3_header,
+    resolve_leaf_governing,
+    resolve_leaf_in_levels,
+    resolve_leaf_pre_gain,
+)
 
 _STACK_EMPTY = 0
 _STACK_BUSY = 1
@@ -472,9 +491,7 @@ def _tier_heading(
 
 def _staging_balance_modes(graph_dict: dict[str, Any], gain_mode: str = "") -> tuple[bool, bool]:
     """Return ``(ignore_balance, all_faders_unity)`` truthfully separating balance mode from fader fallback."""
-    val = graph_dict.get("balance_validation") or {}
-    summary = str(val.get("summary") or "")
-    ignore_balance = summary.startswith("Unity-fader staging") or gain_mode in ("clip_gain_unity", "trim_unity")
+    ignore_balance = is_graph_unity_mode(graph_dict, gain_mode)
     rec = graph_dict.get("recommended_bus_faders") or {}
     all_faders_unity = all(abs(_safe_float(v)) < 0.05 for v in rec.values())
     return ignore_balance, all_faders_unity
@@ -679,6 +696,45 @@ def _collect_unsimulated_inserts(graph_dict: dict[str, Any]) -> tuple[list[str],
     return items, plugin_count
 
 
+class _SignalFlowTableWidget(QTableWidget):
+    """Signal Flow table that toggles TIER 0 on Space/Enter without leaking Space to playback."""
+
+    def __init__(
+        self,
+        rows: int,
+        cols: int,
+        *,
+        on_tier0_toggle: Callable[[], None],
+        tier0_row_getter: Callable[[], int | None],
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(rows, cols, parent)
+        self._on_tier0_toggle = on_tier0_toggle
+        self._tier0_row_getter = tier0_row_getter
+
+    def _on_tier0_row(self) -> bool:
+        t0 = self._tier0_row_getter()
+        return t0 is not None and self.currentRow() == t0
+
+    def event(self, ev: QEvent) -> bool:
+        if ev.type() == QEvent.Type.ShortcutOverride and isinstance(ev, QKeyEvent):
+            if ev.key() == Qt.Key.Key_Space and self._on_tier0_row():
+                ev.accept()
+                return True
+        return super().event(ev)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        if self._on_tier0_row() and event.key() in (
+            Qt.Key.Key_Space,
+            Qt.Key.Key_Return,
+            Qt.Key.Key_Enter,
+        ):
+            self._on_tier0_toggle()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+
 class SignalFlowPanel(QWidget):
     """Pure UI view for Phase 3 Signal Flow Table, Graph View, Validation Strip, and Path Bar."""
 
@@ -688,6 +744,7 @@ class SignalFlowPanel(QWidget):
     bus_override_changed = Signal(str, float)
     bus_override_reset = Signal(str)
     active_only_toggled = Signal(bool)
+    tier0_collapsed_changed = Signal(bool)
     edit_config_requested = Signal()
     back_to_routing_requested = Signal()
 
@@ -716,6 +773,12 @@ class SignalFlowPanel(QWidget):
         self._spin_by_bus: dict[str, BusFaderSpinBox] = {}
         self._row_reset_btns: list[QPushButton] = []
         self._row_by_node: dict[str, int] = {}
+        self._leaf_meta: dict[str, LeafTrackMeta] = {}
+        self._unassigned_leaves: tuple[LeafTrackMeta, ...] = ()
+        self._tier0_collapsed: bool = False
+        self._tier0_header_row: int | None = None
+        self._tier0_track_rows: list[int] = []
+        self._tier0_spec: Tier0HeaderSpec | None = None
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 6, 0, 0)
@@ -723,7 +786,24 @@ class SignalFlowPanel(QWidget):
 
         self.controls_bar = self._build_controls_bar()
         root.addWidget(self.controls_bar)
+        self._build_banners(root)
 
+        self.stack = _CurrentPageStackedWidget()
+        self.stack.addWidget(self._build_empty_page())
+        self.stack.addWidget(self._build_busy_page())
+        self.stack.addWidget(self._build_error_page())
+        self.stack.addWidget(self._build_content_page())
+        root.addWidget(self.stack, 1)
+
+        self.path_bar = _PathBarWidget(self._dismiss_path_bar, self)
+        root.addWidget(self.path_bar)
+
+        self._esc_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
+        self._esc_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self._esc_shortcut.setEnabled(False)
+        self._esc_shortcut.activated.connect(self._on_escape_pressed)
+
+    def _build_banners(self, root: QVBoxLayout) -> None:
         self.balance_banner, self._balance_lbl, self._balance_btn = _make_banner(
             _AMBER_BG, COLORS["attention"], _AMBER_BORDER, action_label="Action", flat_link=True,
         )
@@ -753,21 +833,6 @@ class SignalFlowPanel(QWidget):
 
         self.excluded_banner, self._excluded_lbl, _ = _make_banner(_AMBER_BG, COLORS["attention"], _AMBER_BORDER)
         root.addWidget(self.excluded_banner)
-
-        self.stack = _CurrentPageStackedWidget()
-        self.stack.addWidget(self._build_empty_page())
-        self.stack.addWidget(self._build_busy_page())
-        self.stack.addWidget(self._build_error_page())
-        self.stack.addWidget(self._build_content_page())
-        root.addWidget(self.stack, 1)
-
-        self.path_bar = _PathBarWidget(self._dismiss_path_bar, self)
-        root.addWidget(self.path_bar)
-
-        self._esc_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
-        self._esc_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
-        self._esc_shortcut.setEnabled(False)
-        self._esc_shortcut.activated.connect(self._on_escape_pressed)
 
     def path_text(self) -> str:
         """Return the current contextual Path trace text."""
@@ -1032,10 +1097,15 @@ class SignalFlowPanel(QWidget):
         return self.view_stack
 
     def _build_table(self) -> QTableWidget:
-        tbl = QTableWidget(0, 9)
+        tbl = _SignalFlowTableWidget(
+            0,
+            9,
+            on_tier0_toggle=self.toggle_tier0_collapsed,
+            tier0_row_getter=lambda: self._tier0_header_row,
+        )
         tbl.setHorizontalHeaderLabels([
-            "Node", "Governs", "Bus In (Pk / RMS)", "Slot A Trim", "To Inserts",
-            "Bus Fader", "Bus Out (Pk / RMS)", "Net \u0394 (dB)", "Feeders / Notes",
+            "Node", "Governs", "In (Pk / RMS)", resolve_col3_header(self._daw_mode, self._gain_mode, self._trim_plugin),
+            "To Inserts", "Fader", "Out (Pk / RMS)", "Net \u0394 (dB)", "Feeders / Notes",
         ])
         tbl.setItemDelegate(_SelectedWhiteTextDelegate(tbl))
         tbl.verticalHeader().setVisible(False)
@@ -1046,16 +1116,49 @@ class SignalFlowPanel(QWidget):
         tbl.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         tbl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         tbl.itemSelectionChanged.connect(self._on_table_selection_changed)
-        tbl.cellClicked.connect(lambda _r, _c: self._on_table_selection_changed())
+        tbl.cellClicked.connect(self._on_table_cell_clicked)
 
         hdr = tbl.horizontalHeader()
         hdr.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-        widths = [110, 76, 114, 118, 108, 148, 114, 78, 220]
+        widths = [118, 72, 114, 134, 108, 138, 114, 78, 220]
         for col, w in enumerate(widths):
             hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
             tbl.setColumnWidth(col, w)
         hdr.setStretchLastSection(True)
         return tbl
+
+    def is_tier0_collapsed(self) -> bool:
+        """Return True when TIER 0 · AUDIO TRACKS rows are collapsed."""
+        return self._tier0_collapsed
+
+    def set_tier0_collapsed(self, collapsed: bool, *, emit: bool = False) -> None:
+        """Collapse or expand TIER 0 · AUDIO TRACKS rows in place without rebuilding the table."""
+        target = bool(collapsed)
+        changed = target != self._tier0_collapsed
+        self._tier0_collapsed = target
+        for r in self._tier0_track_rows:
+            if 0 <= r < self.table.rowCount():
+                self.table.setRowHidden(r, target)
+        if self._tier0_header_row is not None and self._tier0_spec is not None:
+            hdr_item = self.table.item(self._tier0_header_row, 0)
+            if hdr_item is not None:
+                hdr_item.setText(build_tier0_heading(self._tier0_spec, collapsed=target))
+        if emit and changed:
+            self.tier0_collapsed_changed.emit(target)
+
+    def toggle_tier0_collapsed(self) -> None:
+        """Toggle TIER 0 · AUDIO TRACKS collapsed state and notify observers."""
+        if self._tier0_header_row is None:
+            return
+        self.set_tier0_collapsed(not self._tier0_collapsed, emit=True)
+
+    def _on_table_cell_clicked(self, row: int, _col: int) -> None:
+        if self._populating:
+            return
+        if self._tier0_header_row is not None and row == self._tier0_header_row:
+            self.toggle_tier0_collapsed()
+            return
+        self._on_table_selection_changed()
 
     def _on_view_mode_changed(self, mode: int) -> None:
         self.view_stack.setCurrentIndex(mode)
@@ -1076,6 +1179,14 @@ class SignalFlowPanel(QWidget):
             return
         it = self.table.item(row, 0)
         if it is None or not (it.flags() & Qt.ItemFlag.ItemIsSelectable):
+            return
+        role_data = it.data(Qt.ItemDataRole.UserRole)
+        if role_data == TIER0_TOGGLE_ROLE:
+            return
+        if role_data == UNASSIGNED_LEAF_ROLE:
+            self._selected_node = None
+            self.graph_view.select_node(None, emit=False)
+            self.path_bar.hide()
             return
         name = it.text()
         self._selected_node = name
@@ -1126,16 +1237,11 @@ class SignalFlowPanel(QWidget):
         self._trim_plugin = str(trim_plugin or "").strip().lower()
         col3_hdr = self.table.horizontalHeaderItem(3)
         if col3_hdr is not None:
-            if self._daw_mode == "cubase":
-                col3_hdr.setText("Pre-Gain")
-            elif self._daw_mode == "ardour":
-                col3_hdr.setText("Input Trim")
-            else:
-                col3_hdr.setText(f"{self._effective_slot_label()} Trim")
+            col3_hdr.setText(resolve_col3_header(self._daw_mode, self._gain_mode, self._trim_plugin))
         self.active_only_cb.setToolTip(
-            "Hide silent or -\u221e dB parked submix buses"
+            "Hide unassigned tracks and silent or -\u221e dB parked submix buses"
             if self._daw_mode in ("dawproject", "reaper", "logic", "studiopro", "cubase", "ardour")
-            else "Hide silent or -\u221e dB parked parallel aux tracks"
+            else "Hide unassigned tracks and silent or -\u221e dB parked parallel aux tracks"
         )
         if self.stack.currentIndex() == _STACK_EMPTY:
             art = "an" if caps.display_name[:1].lower() in "aeiou" else "a"
@@ -1198,20 +1304,54 @@ class SignalFlowPanel(QWidget):
             return
         super().keyPressEvent(event)
 
+    def _re_render_current_graph_preserving_chrome(self) -> None:
+        if self._last_graph is None:
+            return
+        was_updating = self._is_updating
+        updating_args = self._updating_args
+        was_stale = self._is_stale
+        stale_args = self._stale_args
+        self.show_graph(
+            self._last_graph,
+            staging_enabled=self._staging_enabled,
+            leaf_meta=self._leaf_meta,
+            unassigned_leaves=self._unassigned_leaves,
+            tier0_collapsed=self._tier0_collapsed,
+        )
+        if was_updating and updating_args is not None:
+            reasons, lock_editors = updating_args
+            self.set_updating(True, reasons=reasons, lock_editors=lock_editors)
+        elif was_stale and stale_args is not None:
+            msg, reasons, has_ov = stale_args
+            self.set_stale(True, msg, reasons=reasons, has_overrides=has_ov)
+
     def _on_active_only_changed(self, checked: bool) -> None:
         self.active_only_toggled.emit(checked)
-        if self._last_graph is not None:
-            was_updating = self._is_updating
-            updating_args = self._updating_args
-            was_stale = self._is_stale
-            stale_args = self._stale_args
-            self.show_graph(self._last_graph, staging_enabled=self._staging_enabled)
-            if was_updating and updating_args is not None:
-                reasons, lock_editors = updating_args
-                self.set_updating(True, reasons=reasons, lock_editors=lock_editors)
-            elif was_stale and stale_args is not None:
-                msg, reasons, has_ov = stale_args
-                self.set_stale(True, msg, reasons=reasons, has_overrides=has_ov)
+        self._re_render_current_graph_preserving_chrome()
+
+    def _spin_editor_has_focus(self) -> bool:
+        fw = QApplication.focusWidget()
+        if fw is None:
+            return False
+        return any(fw is spin or spin.isAncestorOf(fw) for spin in self._spin_by_bus.values())
+
+    def update_leaf_metadata(
+        self,
+        leaf_meta: Mapping[str, LeafTrackMeta] | None,
+        unassigned_leaves: Sequence[LeafTrackMeta] = (),
+    ) -> None:
+        """Refresh TIER 0 / Graph leaf annotations in place without re-summing audio or stealing spinbox focus."""
+        new_meta = dict(leaf_meta) if leaf_meta is not None else {}
+        new_unassigned = tuple(unassigned_leaves)
+        if new_meta == self._leaf_meta and new_unassigned == self._unassigned_leaves:
+            return
+        self._leaf_meta = new_meta
+        self._unassigned_leaves = new_unassigned
+        if self._last_graph is None or self.stack.currentIndex() != _STACK_CONTENT:
+            return
+        if self._spin_editor_has_focus():
+            return
+        self._re_render_current_graph_preserving_chrome()
 
     def focus_bus_editor(self, bus_name: str) -> None:
         if self.view_stack.currentIndex() == _VIEW_GRAPH:
@@ -1241,6 +1381,11 @@ class SignalFlowPanel(QWidget):
         self._spin_by_bus.clear()
         self._row_reset_btns.clear()
         self._row_by_node.clear()
+        self._leaf_meta.clear()
+        self._unassigned_leaves = ()
+        self._tier0_header_row = None
+        self._tier0_track_rows.clear()
+        self._tier0_spec = None
         self._esc_shortcut.setEnabled(False)
         self._hide_all_banners()
         self._status_popover.hide()
@@ -1314,6 +1459,11 @@ class SignalFlowPanel(QWidget):
         self._spin_by_bus.clear()
         self._row_reset_btns.clear()
         self._row_by_node.clear()
+        self._leaf_meta.clear()
+        self._unassigned_leaves = ()
+        self._tier0_header_row = None
+        self._tier0_track_rows.clear()
+        self._tier0_spec = None
         self._esc_shortcut.setEnabled(False)
         self._hide_all_banners()
         self._status_popover.hide()
@@ -1477,9 +1627,16 @@ class SignalFlowPanel(QWidget):
         *,
         staging_enabled: bool = True,
         focus_bus: str | None = None,
+        leaf_meta: Mapping[str, LeafTrackMeta] | None = None,
+        unassigned_leaves: Sequence[LeafTrackMeta] = (),
+        tier0_collapsed: bool | None = None,
     ) -> None:
         self._last_graph = graph_dict
         self._staging_enabled = staging_enabled
+        self._leaf_meta = dict(leaf_meta) if leaf_meta is not None else {}
+        self._unassigned_leaves = tuple(unassigned_leaves)
+        if tier0_collapsed is not None:
+            self._tier0_collapsed = bool(tier0_collapsed)
         self._clear_updating_visuals()
         self._esc_shortcut.setEnabled(False)
         self.refresh_btn.setEnabled(True)
@@ -1522,6 +1679,9 @@ class SignalFlowPanel(QWidget):
             staging_enabled=staging_enabled,
             selected_node=self._selected_node,
             daw_mode=self._daw_mode,
+            leaf_meta=self._leaf_meta,
+            gain_mode=self._gain_mode,
+            trim_plugin=self._trim_plugin,
         )
         self._update_path_bar(self._selected_node)
         self.stack.setCurrentIndex(_STACK_CONTENT)
@@ -1733,11 +1893,27 @@ class SignalFlowPanel(QWidget):
         self._spin_by_bus.clear()
         self._row_reset_btns.clear()
         self._row_by_node.clear()
+        self._tier0_header_row = None
+        self._tier0_track_rows.clear()
+        self._tier0_spec = None
         try:
             self.table.setRowCount(0)
             nodes_map: dict[str, dict[str, Any]] = graph_dict.get("nodes") or {}
             order: list[str] = list(graph_dict.get("topological_order") or nodes_map.keys())
             active_only = self.active_only_cb.isChecked()
+            leaf_ctx = LeafRenderContext(
+                daw_mode=self._daw_mode,
+                gain_mode=self._gain_mode,
+                trim_plugin=self._trim_plugin,
+                rms_off=rms_off,
+                target_pk=target_pk,
+                staging_enabled=staging_enabled,
+                gain_staging_off=is_graph_gain_staging_off(graph_dict),
+                ignore_balance=ignore_balance,
+                leaf_shift_db=graph_leaf_fader_shift_db(graph_dict),
+            )
+            self._append_tier0_section(graph_dict, nodes_map, order, leaf_ctx, active_only=active_only)
+
             has_trims = staging_enabled and any(
                 n.get("slot_a_trim_plugin") or n.get("slot_a_blocked_error") for n in nodes_map.values()
             )
@@ -1772,6 +1948,233 @@ class SignalFlowPanel(QWidget):
                     self._append_bus_row(node, target_pk, rms_off, staging_enabled, ignore_balance=ignore_balance)
         finally:
             self._populating = False
+
+    def _append_tier0_section(
+        self,
+        graph_dict: dict[str, Any],
+        nodes_map: dict[str, dict[str, Any]],
+        order: list[str],
+        leaf_ctx: LeafRenderContext,
+        *,
+        active_only: bool,
+    ) -> None:
+        leaf_nodes: list[dict[str, Any]] = []
+        for name in order:
+            node = nodes_map.get(name)
+            if not node or node.get("track_type") not in ("Audio", "Instrument"):
+                continue
+            is_silent_only = (
+                node.get("classification") == "Silent"
+                and node.get("pre_insert_peak_db") is None
+                and node.get("pre_fader_peak_db") is None
+                and not node.get("non_finite_error")
+            )
+            if active_only and (is_silent_only or node.get("is_inactive")):
+                continue
+            leaf_nodes.append(node)
+        unassigned = () if active_only else self._unassigned_leaves
+        if not leaf_nodes and not unassigned:
+            return
+        targets: dict[str, str] = {}
+        for edge in graph_dict.get("edges") or ():
+            if isinstance(edge, Mapping) and edge.get("kind", "main") == "main":
+                targets.setdefault(str(edge.get("source") or ""), str(edge.get("target") or ""))
+        peak_cnt, rms_cnt, net_vals = 0, 0, []
+        for node in leaf_nodes:
+            meta = lookup_leaf_meta(str(node.get("track_name") or ""), self._leaf_meta)
+            gov, _col, _bold = resolve_leaf_governing(node, meta, gain_staging_off=leaf_ctx.gain_staging_off)
+            if gov == "Peak":
+                peak_cnt += 1
+            elif gov == "RMS":
+                rms_cnt += 1
+            if not leaf_ctx.gain_staging_off and not is_leaf_inactive_class(node, meta) and node.get("classification") != "Error":
+                net_vals.append(_safe_float(node.get("net_gain_delta_db")))
+        spread = round(max(net_vals) - min(net_vals), 1) if len(net_vals) >= 2 else 0.0
+        spec = Tier0HeaderSpec(
+            daw_mode=self._daw_mode,
+            gain_mode=self._gain_mode,
+            active_count=len(leaf_nodes),
+            unassigned_count=len(unassigned),
+            peak_count=peak_cnt,
+            rms_count=rms_cnt,
+            ignore_balance=leaf_ctx.ignore_balance,
+            gain_staging_off=leaf_ctx.gain_staging_off,
+            leaf_fader_shift_db=leaf_ctx.leaf_shift_db,
+            max_leaf_spread_db=spread,
+        )
+        self._tier0_spec = spec
+        self._append_tier0_header(spec)
+        use_trim = self._gain_mode in ("trim_and_fader", "trim_unity") or (
+            self._daw_mode == "dawproject" and self._gain_mode not in ("clip_gain_and_fader", "clip_gain_unity")
+        )
+        for node in leaf_nodes:
+            nm = str(node.get("track_name") or "")
+            meta = lookup_leaf_meta(nm, self._leaf_meta)
+            row = self._append_leaf_row(node, meta, leaf_ctx, target_folder=targets.get(nm, ""), unassigned=False)
+            self._tier0_track_rows.append(row)
+        for u_meta in unassigned:
+            u_node = build_unassigned_leaf_node(u_meta, use_trim=use_trim)
+            row = self._append_leaf_row(u_node, u_meta, leaf_ctx, target_folder="", unassigned=True)
+            self._tier0_track_rows.append(row)
+        for r in self._tier0_track_rows:
+            self.table.setRowHidden(r, self._tier0_collapsed)
+
+    def _append_tier0_header(self, spec: Tier0HeaderSpec) -> None:
+        r = self.table.rowCount()
+        self.table.insertRow(r)
+        self.table.setRowHeight(r, max(24, self.fontMetrics().height() + 10))
+        self.table.setSpan(r, 0, 1, 9)
+        item = QTableWidgetItem(build_tier0_heading(spec, collapsed=self._tier0_collapsed))
+        item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+        item.setData(Qt.ItemDataRole.UserRole, TIER0_TOGGLE_ROLE)
+        item.setToolTip("Click or press Space/Enter to collapse or expand TIER 0 audio tracks")
+        item.setForeground(QColor("#78b7ff"))
+        item.setBackground(QColor(_INFO_BG))
+        font = item.font()
+        font.setBold(True)
+        item.setFont(font)
+        self.table.setItem(r, 0, item)
+        self._tier0_header_row = r
+
+    @staticmethod
+    def _leaf_fader_cell(
+        node: dict[str, Any],
+        ctx: LeafRenderContext,
+        *,
+        inactive: bool,
+        unassigned: bool,
+    ) -> tuple[str, str, bool, str]:
+        fdr_val = 0.0 if ctx.gain_staging_off else _safe_float(node.get("recommended_fader_db"))
+        txt = f"{_format_db(fdr_val, signed=True)} (fixed)"
+        if unassigned or inactive:
+            return txt, COLORS["dim"] if unassigned else COLORS["metadata"], False, ""
+        if abs(ctx.leaf_shift_db) >= 0.05:
+            base_fdr = fdr_val - ctx.leaf_shift_db
+            tip = (
+                f"Effective track fader: {_format_db(fdr_val, signed=True)} "
+                f"(base {_format_db(base_fdr, signed=True)} + {_format_db(ctx.leaf_shift_db, signed=True)} headroom shift)"
+            )
+            return txt, COLORS["information"], True, tip
+        return txt, COLORS["metadata"], False, ""
+
+    @staticmethod
+    def _leaf_net_delta_cell(
+        node: dict[str, Any],
+        ctx: LeafRenderContext,
+        *,
+        is_err: bool,
+        inactive: bool,
+        unassigned: bool,
+    ) -> tuple[str, str, bool]:
+        if is_err:
+            return "Error", COLORS["problems"], True
+        net_val = 0.0 if ctx.gain_staging_off else _safe_float(node.get("net_gain_delta_db"))
+        base = _format_num(net_val, signed=True)
+        if unassigned or inactive:
+            return base, COLORS["dim"] if unassigned else COLORS["metadata"], False
+        if ctx.ignore_balance:
+            return base, "#bbbbbb", False
+        if abs(ctx.leaf_shift_db) >= 0.05 and abs(net_val - ctx.leaf_shift_db) <= 0.15:
+            return f"{base} \u2713", COLORS["information"], True
+        if abs(net_val) <= 0.15:
+            return f"{base} \u2713", COLORS["clean"], True
+        return f"{base} \u25b2", COLORS["attention"], True
+
+    def _set_leaf_level_cells(
+        self,
+        row: int,
+        node: dict[str, Any],
+        meta: LeafTrackMeta | None,
+        ctx: LeafRenderContext,
+        *,
+        inactive: bool,
+        unassigned: bool,
+        meta_col: str,
+    ) -> None:
+        in_pk, in_rms = resolve_leaf_in_levels(node, meta)
+        in_clip = not inactive and not unassigned and in_pk is not None and in_pk >= -0.05
+        in_hot = not inactive and not unassigned and in_pk is not None and in_pk > ctx.target_pk + 0.05
+        in_col = COLORS["problems"] if in_clip else (COLORS["attention"] if in_hot else meta_col)
+        self.table.setItem(row, 2, _make_table_item(_format_pk_rms_pair(in_pk, in_rms, ctx.rms_off), in_col, bold=(in_clip or in_hot)))
+
+        ins_pk, ins_rms = node.get("pre_fader_peak_db"), node.get("pre_fader_rms_db")
+        ins_hot = not inactive and not unassigned and ins_pk is not None and _safe_float(ins_pk, -999.0) > ctx.target_pk + 0.05
+        ins_col = meta_col if (unassigned or inactive) else (
+            COLORS["attention"] if ins_hot else (COLORS["clean"] if ins_pk is not None else COLORS["text"])
+        )
+        self.table.setItem(
+            row, 4, _make_table_item(_format_pk_rms_pair(ins_pk, ins_rms, ctx.rms_off), ins_col, bold=(not unassigned and not inactive and ins_pk is not None)),
+        )
+
+        out_pk, out_rms = node.get("post_fader_peak_db"), node.get("post_fader_rms_db")
+        out_hot = not inactive and not unassigned and out_pk is not None and _safe_float(out_pk, -999.0) > ctx.target_pk + 0.05
+        out_col = meta_col if (unassigned or is_leaf_inactive_class(node, meta)) else (
+            COLORS["attention"] if out_hot else COLORS["text"]
+        )
+        self.table.setItem(row, 6, _make_table_item(_format_pk_rms_pair(out_pk, out_rms, ctx.rms_off), out_col, bold=out_hot))
+
+    def _append_leaf_row(
+        self,
+        node: dict[str, Any],
+        meta: LeafTrackMeta | None,
+        ctx: LeafRenderContext,
+        *,
+        target_folder: str,
+        unassigned: bool,
+    ) -> int:
+        r = self.table.rowCount()
+        self.table.insertRow(r)
+        self.table.setRowHeight(r, max(26, self.fontMetrics().height() + 12))
+        name = str(node.get("track_name") or "")
+        if not unassigned:
+            self._row_by_node[name] = r
+        is_err = str(node.get("classification") or "") == "Error" or bool(node.get("non_finite_error")) or (
+            meta is not None and meta.classification == "Error"
+        )
+        gs_off = meta.gain_staging_off if (unassigned and meta is not None) else ctx.gain_staging_off
+        row_ctx = ctx if gs_off == ctx.gain_staging_off else LeafRenderContext(
+            daw_mode=ctx.daw_mode, gain_mode=ctx.gain_mode, trim_plugin=ctx.trim_plugin,
+            rms_off=ctx.rms_off, target_pk=ctx.target_pk, staging_enabled=ctx.staging_enabled,
+            gain_staging_off=gs_off, ignore_balance=ctx.ignore_balance, leaf_shift_db=ctx.leaf_shift_db,
+        )
+        inactive = is_err or gs_off or is_leaf_inactive_class(node, meta)
+        dim_row = unassigned or is_leaf_inactive_class(node, meta)
+        name_col = COLORS["problems"] if is_err else (COLORS["dim"] if dim_row else COLORS["heading"])
+        meta_col = COLORS["dim"] if dim_row else COLORS["metadata"]
+
+        name_it = _make_table_item(name, name_col, bold=(not dim_row or is_err))
+        if unassigned:
+            name_it.setData(Qt.ItemDataRole.UserRole, UNASSIGNED_LEAF_ROLE)
+        self.table.setItem(r, 0, name_it)
+
+        gov_txt, gov_col, gov_bold = resolve_leaf_governing(node, meta, gain_staging_off=gs_off)
+        self.table.setItem(r, 1, _make_table_item(gov_txt, COLORS["dim"] if unassigned else gov_col, bold=(gov_bold and not unassigned)))
+
+        self._set_leaf_level_cells(r, node, meta, row_ctx, inactive=inactive, unassigned=unassigned, meta_col=meta_col)
+
+        _tag, _sv, pre_txt, pre_col, pre_bold, pre_tip = resolve_leaf_pre_gain(
+            node, meta, daw_mode=ctx.daw_mode, gain_mode=ctx.gain_mode, trim_plugin=ctx.trim_plugin, gain_staging_off=gs_off,
+        )
+        pre_it = _make_table_item(pre_txt, COLORS["dim"] if unassigned else pre_col, bold=(pre_bold and not unassigned))
+        if pre_tip:
+            pre_it.setToolTip(pre_tip)
+        self.table.setItem(r, 3, pre_it)
+
+        fdr_txt, fdr_col, fdr_bold, fdr_tip = self._leaf_fader_cell(node, row_ctx, inactive=inactive, unassigned=unassigned)
+        fdr_it = _make_table_item(fdr_txt, fdr_col, bold=fdr_bold)
+        if fdr_tip:
+            fdr_it.setToolTip(fdr_tip)
+        self.table.setItem(r, 5, fdr_it)
+
+        net_txt, net_col, net_bold = self._leaf_net_delta_cell(node, row_ctx, is_err=is_err, inactive=inactive, unassigned=unassigned)
+        self.table.setItem(r, 7, _make_table_item(net_txt, net_col, bold=net_bold))
+
+        notes = format_leaf_notes(node, meta, target_folder=target_folder, unassigned=unassigned)
+        notes_it = _make_table_item(notes, COLORS["problems"] if is_err else meta_col)
+        if notes:
+            notes_it.setToolTip(notes)
+        self.table.setItem(r, 8, notes_it)
+        return r
 
     def _append_tier_row(self, title: str) -> None:
         r = self.table.rowCount()

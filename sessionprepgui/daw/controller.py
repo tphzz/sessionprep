@@ -20,31 +20,15 @@ from shiboken6 import isValid
 from sessionpreplib.config import flatten_structured_config
 from sessionpreplib.daw_processor import is_repaired_transfer_track
 from sessionpreplib.daw_processors import create_runtime_daw_processors
-from sessionpreplib.daw_processors.ardour_signal_flow import (
-    REGION_GAIN_ARDOUR_MODES,
-    normalize_ardour_gain_mode,
-)
-from sessionpreplib.daw_processors.cubase_signal_flow import (
-    CLIP_GAIN_CUBASE_MODES,
-    normalize_cubase_gain_mode,
-)
-from sessionpreplib.daw_processors.dawproject_signal_flow import (
-    CLIP_GAIN_DAWPROJECT_MODES,
-)
-from sessionpreplib.daw_processors.logic_signal_flow import (
-    REGION_GAIN_LOGIC_MODES,
-    normalize_logic_gain_mode,
-)
-from sessionpreplib.daw_processors.reaper_signal_flow import (
-    ITEM_GAIN_REAPER_MODES,
-    normalize_reaper_gain_mode,
-)
+from sessionpreplib.daw_processors.ardour_signal_flow import normalize_ardour_gain_mode
+from sessionpreplib.daw_processors.cubase_signal_flow import normalize_cubase_gain_mode
+from sessionpreplib.daw_processors.logic_signal_flow import normalize_logic_gain_mode
+from sessionpreplib.daw_processors.reaper_signal_flow import normalize_reaper_gain_mode
 from sessionpreplib.daw_processors.reaper_trim import (
     REAPER_TRIM_PLUGIN_LABELS,
     normalize_reaper_trim_plugin,
 )
 from sessionpreplib.daw_processors.studiopro_signal_flow import (
-    CLIP_GAIN_STUDIOPRO_MODES,
     TRIM_PLUGIN_INPUT_FX,
     normalize_studiopro_gain_mode,
     normalize_studiopro_trim_plugin,
@@ -85,7 +69,6 @@ from .banners import (
     format_full_gain_mode_label,
 )
 from .capabilities import (
-    capabilities_for_mode,
     coerce_gui_daw_config,
     graph_has_full_fingerprints,
 )
@@ -169,6 +152,9 @@ class SessionAssemblyController(QObject):
             get_cb_options=self._cubase_options,
             get_ar_options=self._ardour_options,
             is_busy_blocker=lambda: self.daw_operation_running() or self._on_is_prepare_running(),
+            get_strip_text=lambda eid: (
+                self.strip_ctrl.entry_strip_text(eid) if hasattr(self, "strip_ctrl") else ""
+            ),
             parent=self,
         )
         self.strip_ctrl = StripSilencePreviewController(
@@ -180,6 +166,7 @@ class SessionAssemblyController(QObject):
             parent=self,
         )
         self.strip_ctrl.strip_summary_changed.connect(self._refresh_active_daw_summary_text)
+        self.strip_ctrl.strip_summary_changed.connect(self.signal_flow_ctrl.refresh_leaf_metadata)
         self.strip_ctrl.session_config_overrides_changed.connect(self._on_strip_session_defaults_saved)
         self._shell.register_phase_progress_layout(_PHASE_SETUP, self.page.main_layout)
         self._connect_page_signals()
@@ -206,8 +193,6 @@ class SessionAssemblyController(QObject):
         p.open_pt_settings_btn.clicked.connect(self._emit_edit_daw_config)
         p.signal_flow_panel.edit_config_requested.connect(self._emit_edit_daw_config)
         p.open_log_btn.clicked.connect(self.open_log_viewer_requested.emit)
-        self.signal_flow_ctrl.signal_flow_updated.connect(self._on_signal_flow_updated)
-        self._last_leaf_shift_db: float = 0.0
 
     # ── Lifecycle & workspace clearing ───────────────────────────────────
 
@@ -245,8 +230,6 @@ class SessionAssemblyController(QObject):
         self.page.folder_tree.clear()
         self.page.clear_rollback_notice()
         self.page.set_dawproject_donor_warning("")
-        self.page.set_leaf_balance_summary("")
-        self._last_leaf_shift_db = 0.0
         self.page.edit_config_btn.setEnabled(False)
         clear_signal_flow_cache()
         self.signal_flow_ctrl.clear_workspace()
@@ -315,12 +298,6 @@ class SessionAssemblyController(QObject):
         """Refresh Phase 3 summaries, warnings, and Signal Flow staleness on Gain Staging switch."""
         self.signal_flow_ctrl.mark_stale(all_daws=True, reason="gain_staging_mode")
         self._refresh_active_daw_summary_text()
-        dp_state = (
-            self._state.session.daw_state.get(self._state.active_daw_processor.id, {})
-            if self._state.session is not None and self._state.active_daw_processor is not None
-            else {}
-        )
-        self._update_leaf_balance_footer(dp_state.get("signal_flow"))
 
     def _repaired_wav_counts(self) -> tuple[int, int, bool]:
         session = self._state.session
@@ -569,117 +546,6 @@ class SessionAssemblyController(QObject):
             return self._dawproject_options(flat=flat)
         return self._protools_ptx_options(flat=flat)
 
-    def _mode_can_shift(self, mode: str, opts: dict[str, Any]) -> bool:
-        if mode == "dawproject":
-            return self._dawproject_can_shift(opts)
-        if mode in ("reaper", "logic", "studiopro", "cubase", "ardour"):
-            return bool(opts["stage_bus_faders"]) and (
-                opts["gain_mode"] == "clip_gain_and_fader"
-                or (opts["apply_trim_gain"] and opts["insert_track_trim"] and opts["gain_mode"] == "trim_and_fader")
-            )
-        if mode == "protools":
-            return opts["gain_mode"] == "clip_gain_and_fader" and bool(opts["stage_bus_faders"])
-        return False
-
-    def _dawproject_can_shift(self, opts: dict[str, Any]) -> bool:
-        if not opts["stage_bus_faders"]:
-            return False
-        if opts["gain_mode"] == "clip_gain_and_fader":
-            return True
-        topo = self.signal_flow_ctrl.current_topology
-        has_cal = bool(getattr(topo, "has_calibrated_donor", False))
-        return bool(
-            opts["apply_trim_gain"]
-            and opts["insert_track_trim"]
-            and has_cal
-            and opts["gain_mode"] == "trim_and_fader"
-        )
-
-    @Slot(object)
-    def _on_signal_flow_updated(self, graph_dict: dict[str, Any] | None) -> None:
-        mode = self.signal_flow_ctrl.active_daw_mode()
-        is_stale = bool(self.signal_flow_ctrl.active_graph_stale_reasons(graph_dict))
-        can_shift = (
-            not is_stale
-            and self._mode_can_shift(mode, self._active_mode_options(mode))
-            if mode in ("protools", "dawproject", "reaper", "logic", "studiopro", "cubase", "ardour")
-            else False
-        )
-        raw_shift = (graph_dict or {}).get("leaf_fader_shift_db", 0.0) if (can_shift and isinstance(graph_dict, dict)) else 0.0
-        shift = float(raw_shift) if isinstance(raw_shift, (int, float)) and not isinstance(raw_shift, bool) else 0.0
-        if abs(shift - self._last_leaf_shift_db) >= 0.05:
-            self._last_leaf_shift_db = shift
-            self.setup_table_refresh_requested.emit()
-        self._update_leaf_balance_footer(graph_dict)
-
-    def _update_leaf_balance_footer(self, graph_dict: dict[str, Any] | None) -> None:
-        mode = self.signal_flow_ctrl.active_daw_mode()
-        if mode not in ("protools", "dawproject", "reaper", "logic", "studiopro", "cubase", "ardour") or not isinstance(graph_dict, dict):
-            self.page.set_leaf_balance_summary("")
-            return
-        if self.signal_flow_ctrl.active_graph_stale_reasons(graph_dict):
-            self.page.set_leaf_balance_summary("")
-            return
-        opts = self._active_mode_options(mode)
-        uses_clip = (
-            mode == "protools"
-            or (mode == "dawproject" and opts["gain_mode"] in CLIP_GAIN_DAWPROJECT_MODES)
-            or (mode == "reaper" and opts["gain_mode"] in ITEM_GAIN_REAPER_MODES)
-            or (mode == "logic" and opts["gain_mode"] in REGION_GAIN_LOGIC_MODES)
-            or (mode == "studiopro" and opts["gain_mode"] in CLIP_GAIN_STUDIOPRO_MODES)
-            or (mode == "cubase" and opts["gain_mode"] in CLIP_GAIN_CUBASE_MODES)
-            or (mode == "ardour" and opts["gain_mode"] in REGION_GAIN_ARDOUR_MODES)
-        )
-        nodes = graph_dict.get("nodes") or {}
-        leaf_sums: list[float] = []
-        for n in nodes.values():
-            if not isinstance(n, dict) or n.get("track_type") not in ("Audio", "Instrument"):
-                continue
-            if n.get("post_fader_peak_db") is None or n.get("is_muted") or n.get("is_inactive") or n.get("is_parallel_parked"):
-                continue
-            bk = float(n.get("baked_gain_db") or 0.0)
-            pre = float(n.get("clip_gain_db") or 0.0) if uses_clip else float(n.get("leaf_trim_db") or 0.0)
-            fd = float(n.get("recommended_fader_db") or 0.0)
-            leaf_sums.append(round(bk + pre + fd, 1))
-        if not leaf_sums:
-            self.page.set_leaf_balance_summary("")
-            return
-        spread = round(max(leaf_sums) - min(leaf_sums), 1)
-        const_sum = sorted(leaf_sums)[len(leaf_sums) // 2]
-        can_shift = self._mode_can_shift(mode, opts)
-        shift = float(graph_dict.get("leaf_fader_shift_db") or 0.0) if can_shift else 0.0
-        sum_txt = "0.0 dB" if abs(const_sum) < 0.05 else f"{const_sum:+.1f} dB"
-        if mode == "cubase" and not uses_clip:
-            pre_lbl = "pre-gain"
-        elif mode == "ardour":
-            pre_lbl = "region gain" if uses_clip else "input trim"
-        elif mode == "studiopro" and not uses_clip:
-            pre_lbl = "pre-insert trim"
-        else:
-            pre_lbl = "slot 1 trim" if not uses_clip else "clip gain"
-        if opts.get("gain_staging_mode") == GAIN_STAGING_OFF:
-            self.page.set_leaf_balance_summary(
-                f"Gain Staging: Off \u2014 {len(leaf_sums)} active tracks (0.0 dB pre-insert & faders)",
-                shifted=False,
-            )
-        elif not opts.get("preserve_balance", True):
-            self.page.set_leaf_balance_summary(
-                f"Gain Staging: Unity \u2014 {len(leaf_sums)} active tracks (per-track {pre_lbl}, 0.0 dB faders)",
-                shifted=False,
-            )
-        elif spread > 0.2:
-            self.page.set_leaf_balance_summary(f"Leaf balance spread: \u00b1{spread:.1f} dB across {len(leaf_sums)} active tracks", shifted=False)
-        elif abs(shift) >= 0.05:
-            self.page.set_leaf_balance_summary(
-                f"Leaf balance: each of {len(leaf_sums)} tracks nets {sum_txt} ({pre_lbl} + fader; includes {shift:+.1f} dB headroom shift)",
-                shifted=True,
-            )
-        else:
-            self.page.set_leaf_balance_summary(
-                f"Leaf balance: each of {len(leaf_sums)} tracks nets {sum_txt} ({pre_lbl} + fader; \u00b1{spread:.1f} dB)",
-                shifted=False,
-            )
-
     @staticmethod
     def _resolve_dawproject_trim_summary(
         opts: dict[str, Any],
@@ -757,11 +623,9 @@ class SessionAssemblyController(QObject):
         if self.signal_flow_ctrl.active_daw_mode() != "dawproject":
             return
         opts = self._dawproject_options(flat=flat) if opts is None else opts
-        is_clip_mode = opts["gain_mode"] in CLIP_GAIN_DAWPROJECT_MODES
         is_trim_mode = opts["gain_mode"] in ("trim_and_fader", "trim_unity")
         is_blank = bool(opts.get("is_blank_project"))
         gs_off = opts.get("gain_staging_mode") == GAIN_STAGING_OFF
-        self.page.set_setup_gain_column_label("Clip Gain" if is_clip_mode else "Slot 1 Trim")
         topo = self.signal_flow_ctrl.current_topology
         has_cal = bool(getattr(topo, "has_calibrated_donor", False))
         trim_tok, trim_detail, no_donor_msg = self._resolve_dawproject_trim_summary(
@@ -795,7 +659,6 @@ class SessionAssemblyController(QObject):
         opts = self._reaper_options(flat=flat) if opts is None else opts
         is_blank = bool(opts["is_blank_project"])
         gs_off = opts.get("gain_staging_mode") == GAIN_STAGING_OFF
-        self.page.set_setup_gain_column_label("Item Gain" if opts["gain_mode"] in ITEM_GAIN_REAPER_MODES else "Slot 1 Trim")
         trim_key = str(opts["trim_plugin"])
         trim_lbl = REAPER_TRIM_PLUGIN_LABELS.get(trim_key, "JSFX utility/volume (Built-in)")
         reaper_trim_short = {
@@ -834,7 +697,6 @@ class SessionAssemblyController(QObject):
         opts = self._logic_options(flat=flat) if opts is None else opts
         is_blank = bool(opts["is_blank_project"])
         gs_off = opts.get("gain_staging_mode") == GAIN_STAGING_OFF
-        self.page.set_setup_gain_column_label("Region Gain" if opts["gain_mode"] in REGION_GAIN_LOGIC_MODES else "Slot 1 Trim")
         bus_tok, bus_detail = format_compact_bus_token(opts, can_trim_bus=bool(opts["apply_trim_gain"]))
         hide_tok, hide_lbl, hide_detail = self._cleanup_summary_token_and_row(
             "logic", opts, self.signal_flow_ctrl.current_topology,
@@ -864,7 +726,6 @@ class SessionAssemblyController(QObject):
         opts = self._studiopro_options(flat=flat) if opts is None else opts
         is_blank = bool(opts["is_blank_project"])
         gs_off = opts.get("gain_staging_mode") == GAIN_STAGING_OFF
-        self.page.set_setup_gain_column_label("Clip Gain" if opts["gain_mode"] in CLIP_GAIN_STUDIOPRO_MODES else "Pre-Insert Trim")
         bus_tok, bus_detail = format_compact_bus_token(opts, can_trim_bus=bool(opts["apply_trim_gain"]))
         is_ifx = opts["trim_plugin"] == TRIM_PLUGIN_INPUT_FX
         trim_short, trim_detail = (
@@ -898,7 +759,6 @@ class SessionAssemblyController(QObject):
         opts = self._cubase_options(flat=flat) if opts is None else opts
         is_blank = bool(opts["is_blank_project"])
         gs_off = opts.get("gain_staging_mode") == GAIN_STAGING_OFF
-        self.page.set_setup_gain_column_label("Clip Gain" if opts["gain_mode"] in CLIP_GAIN_CUBASE_MODES else "Pre-Gain")
         bus_tok, bus_detail = format_compact_bus_token(opts, can_trim_bus=bool(opts["apply_trim_gain"]))
         prune_tok, prune_lbl, prune_detail = self._cleanup_summary_token_and_row(
             "cubase", opts, self.signal_flow_ctrl.current_topology,
@@ -930,9 +790,6 @@ class SessionAssemblyController(QObject):
         opts = self._ardour_options(flat=flat) if opts is None else opts
         is_blank = bool(opts["is_blank_project"])
         gs_off = opts.get("gain_staging_mode") == GAIN_STAGING_OFF
-        self.page.set_setup_gain_column_label(
-            capabilities_for_mode("ardour").gain_column_label(opts["gain_mode"])
-        )
         bus_tok, bus_detail = format_compact_bus_token(opts, can_trim_bus=True)
         prune_tok, prune_lbl, prune_detail = self._cleanup_summary_token_and_row(
             "ardour", opts, self.signal_flow_ctrl.current_topology,
@@ -1061,8 +918,6 @@ class SessionAssemblyController(QObject):
         if mode not in ("dawproject", "reaper", "logic", "studiopro", "cubase", "ardour"):
             self.audit_ctrl.reset()
         if mode == "basic":
-            self._last_leaf_shift_db = 0.0
-            self.page.set_leaf_balance_summary("")
             self.strip_ctrl.on_daw_mode_deactivated()
             return
         if self._state.session is not None:
@@ -1271,7 +1126,6 @@ class SessionAssemblyController(QObject):
             self._on_daw_combo_changed(selected)
         else:
             self._state.active_daw_processor = None
-            self._last_leaf_shift_db = 0.0
             self.page.daw_check_label.setText("")
             self.page.daw_check_label.setToolTip("")
             self.page.clear_rollback_notice()
@@ -1360,7 +1214,6 @@ class SessionAssemblyController(QObject):
             self._state.active_daw_processor = self._state.daw_processors[proc_idx]
         self.page.daw_check_label.setText("")
         self.page.daw_check_label.setToolTip("")
-        self._last_leaf_shift_db = 0.0
         self.page.clear_rollback_notice()
         self.page.set_dawproject_donor_warning("")
         if self._on_daw_ceiling_changed is not None:
@@ -2465,6 +2318,7 @@ class SessionAssemblyController(QObject):
             entry.daw_track_name = new_name
             self.populate_folder_tree()
             self.signal_flow_ctrl.mark_stale(all_daws=True, reason="track_gains")
+            self.signal_flow_ctrl.refresh_leaf_metadata()
 
     def reset_manifest(self) -> None:
         session = self._state.session

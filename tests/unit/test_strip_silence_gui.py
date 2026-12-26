@@ -258,13 +258,13 @@ def test_phase3_live_preview_slider_all_silent_and_space_guards(qapp, tmp_path):
     try:
         # Auto-expands by default in Phase 3 when >= 1 track has Strip Silence = On
         assert page.wf_panel.is_expanded()
-        assert not page.setup_table.isColumnHidden(7) and page.wf_panel._play_mode_combo.count() >= 1
+        assert not page.setup_table.isColumnHidden(5) and page.wf_panel._play_mode_combo.count() >= 1
         assert page.wf_panel.mono_toggle.accessibleName() == "Mono fold-down"
         assert page.gap_mode_selector.mode() == GAP_MODE_SKIP and not page.gap_mode_selector.isHidden()
 
-        _spin_until(qapp, lambda: "· 2" in (page.setup_table.item(0, 7).text() if page.setup_table.item(0, 7) else "") and "All below thr" in (page.setup_table.item(3, 7).text() if page.setup_table.item(3, 7) else ""))
-        assert "Auto (On)" in page.setup_table.item(0, 7).text()
-        assert page.setup_table.item(2, 7).text() == "Auto (Off)"
+        _spin_until(qapp, lambda: "· 2" in (page.setup_table.item(0, 5).text() if page.setup_table.item(0, 5) else "") and "All below thr" in (page.setup_table.item(3, 5).text() if page.setup_table.item(3, 5) else ""))
+        assert "Auto (On)" in page.setup_table.item(0, 5).text()
+        assert page.setup_table.item(2, 5).text() == "Auto (Off)"
         assert "Strip " in page.ptx_summary_label.text()
         assert "Strip Silence" in page.ptx_summary_label.toolTip()
 
@@ -343,7 +343,7 @@ def test_phase3_apply_to_group_save_session_default_wrap_and_non_protools_hide(q
         qapp.processEvents()
         assert page.strip_bar._two_row_mode is False
         page.set_daw_mode("basic")
-        assert page.setup_table.isColumnHidden(7) and not page.strip_bar.isVisible() and not page.gap_mode_selector.isVisible()
+        assert page.setup_table.isColumnHidden(5) and not page.strip_bar.isVisible() and not page.gap_mode_selector.isVisible()
     finally:
         daw_ctrl.dispose()
         page.deleteLater()

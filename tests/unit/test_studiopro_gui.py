@@ -159,12 +159,10 @@ def test_studiopro_phase3_blank_mode_and_template_readiness(qapp: Any, tmp_path:
         assert not win.daw_controller.page.fetch_action.isEnabled()
         assert "Blank \u00b7 Clip + Fader \u00b7 Input Trim" in win.daw_controller.page.ptx_summary_label.text()
         assert "Fender Studio Pro (Blank)" in win.daw_controller.page.ptx_summary_label.toolTip()
-        assert win.daw_controller.page.setup_table.horizontalHeaderItem(4).text() == "Clip Gain"
-
-        c_txt, c_val, _f_txt, f_val = win.track_table_controller._setup_gain_display(
-            tc, tc.processor_results["bimodal_normalize"], "clip_gain_and_fader"
-        )
-        assert c_txt == "+4.4 dB" and c_val == pytest.approx(4.4) and f_val == pytest.approx(-4.4)
+        assert win.daw_controller.page.setup_table.columnCount() == 6
+        assert [win.daw_controller.page.setup_table.horizontalHeaderItem(c).text() for c in range(6)] == [
+            "Track Name", "\u2713", "File", "Ch", "Group", "Strip",
+        ]
 
         missing_dp = StudioProDawProcessor(
             instance_id="studiopro_0", template_name="Missing", template_path=str(tmp_path / "missing.song")
@@ -241,9 +239,11 @@ def test_studiopro_open_settings_trim_autocheck_and_signal_flow_panel(
 
     panel = SignalFlowPanel()
     panel.set_daw_context("studiopro", fader_ceiling_db=10.0, gain_mode="clip_gain_and_fader", trim_plugin="input_fx")
-    assert panel.table.horizontalHeaderItem(3).text() == "InputFX Trim"
+    assert panel.table.horizontalHeaderItem(3).text() == "InputFX / Clip"
     panel.set_daw_context("studiopro", fader_ceiling_db=10.0, gain_mode="clip_gain_and_fader", trim_plugin="mixtool")
-    assert panel.table.horizontalHeaderItem(3).text() == "Slot 1 Trim"
+    assert panel.table.horizontalHeaderItem(3).text() == "Slot 1 / Clip"
+    panel.set_daw_context("studiopro", fader_ceiling_db=10.0, gain_mode="trim_and_fader", trim_plugin="input_fx")
+    assert panel.table.horizontalHeaderItem(3).text() == "Pre-Insert Trim"
     panel.set_daw_context("studiopro", fader_ceiling_db=10.0, gain_mode="clip_gain_and_fader", trim_plugin="input_fx")
     panel._last_graph = {
         "nodes": {

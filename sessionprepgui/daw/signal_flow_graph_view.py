@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import math
 from typing import Any
 
@@ -45,6 +46,18 @@ from sessionpreplib.signal_flow import (
 )
 
 from ..theme import COLORS, FILE_COLOR_RMS_TARGET, FILE_COLOR_PEAK_CAPPED
+from .signal_flow_leaf import (
+    LeafRenderContext,
+    LeafTrackMeta,
+    graph_leaf_fader_shift_db,
+    is_graph_gain_staging_off,
+    is_graph_unity_mode,
+    is_leaf_inactive_class,
+    lookup_leaf_meta,
+    resolve_leaf_governing,
+    resolve_leaf_in_levels,
+    resolve_leaf_pre_gain,
+)
 
 _ZOOM_MIN = 0.45
 _ZOOM_MAX = 1.85
@@ -109,13 +122,27 @@ def _fmt_pair(pk: Any, rms: Any, rms_off: float) -> str:
     return f"{_fmt_num(pk)} / {_fmt_num(rms, rms_off)}"
 
 
-def _role_badge(role: str, node: dict[str, Any], *, daw_mode: str = "protools") -> tuple[str, str]:
+def _role_badge(
+    role: str,
+    node: dict[str, Any],
+    *,
+    daw_mode: str = "protools",
+    leaf_meta: LeafTrackMeta | None = None,
+    gain_staging_off: bool = False,
+) -> tuple[str, str]:
     if role == "blocked":
         if daw_mode == "cubase":
             return "PRE-GAIN BLOCKED", COLORS["problems"]
         if daw_mode == "ardour":
             return "INPUT TRIM BLOCKED", COLORS["problems"]
         return ("SLOT 1 BLOCKED" if daw_mode in ("dawproject", "reaper", "logic", "studiopro") else "SLOT A BLOCKED"), COLORS["problems"]
+    if role == "leaf":
+        gov_txt, gov_col, _bold = resolve_leaf_governing(node, leaf_meta, gain_staging_off=gain_staging_off)
+        if gov_txt == "Error":
+            return "ERR", COLORS["problems"]
+        if gov_txt in ("Peak", "RMS"):
+            return gov_txt, gov_col
+        return "", COLORS["metadata"]
     if node.get("is_overridden"):
         diff = _safe_float(node.get("recommended_fader_db")) - _safe_float(node.get("auto_fader_db"))
         return f"{_fmt_num(diff, signed=True)} \u26a0", _OVERRIDE_BORDER
@@ -124,7 +151,7 @@ def _role_badge(role: str, node: dict[str, Any], *, daw_mode: str = "protools") 
     if role == "exempt":
         return "POST-TERM", COLORS["metadata"]
     if role == "master":
-        return ("STEREO OUT" if daw_mode == "cubase" else "MASTER"), COLORS["metadata"]
+        return ("STEREO OUT" if daw_mode in ("cubase", "logic") else ("MAIN" if daw_mode == "studiopro" else "MASTER")), COLORS["metadata"]
     if node.get("classification") == "Error":
         return "ERR", COLORS["problems"]
     gov = node.get("governing")
@@ -135,6 +162,65 @@ def _role_badge(role: str, node: dict[str, Any], *, daw_mode: str = "protools") 
     return "", COLORS["metadata"]
 
 
+def _leaf_metric_lines(
+    node: dict[str, Any],
+    ctx: LeafRenderContext,
+    leaf_meta: LeafTrackMeta | None = None,
+) -> list[tuple[str, str, str]]:
+    """Build 4 unified metric lines (In, Pre/Fdr, Ins, Net) for an AUDIO TRACKS leaf card."""
+    gs_off = ctx.gain_staging_off
+    is_err = str(node.get("classification") or "") == "Error" or bool(node.get("non_finite_error"))
+    inactive = is_err or gs_off or is_leaf_inactive_class(node, leaf_meta)
+    in_pk, in_rms = resolve_leaf_in_levels(node, leaf_meta)
+    in_clip = not inactive and in_pk is not None and in_pk >= -0.05
+    in_hot = not inactive and in_pk is not None and in_pk > ctx.target_pk + 0.05
+    in_col = COLORS["problems"] if in_clip else (COLORS["attention"] if in_hot else COLORS["metadata"])
+
+    short_tag, short_val, _tbl_txt, _pre_col, _pre_bold, _tip = resolve_leaf_pre_gain(
+        node,
+        leaf_meta,
+        daw_mode=ctx.daw_mode,
+        gain_mode=ctx.gain_mode,
+        trim_plugin=ctx.trim_plugin,
+        gain_staging_off=gs_off,
+    )
+    fdr_val = 0.0 if gs_off else _safe_float(node.get("recommended_fader_db", 0.0))
+    fdr_txt = _fmt_num(fdr_val, signed=True)
+    pre_lbl = short_tag or "Gain"
+    pre_line = f"{short_val} \u00b7 Fdr {fdr_txt}"
+    pre_col = COLORS["information"] if (not inactive and abs(ctx.leaf_shift_db) >= 0.05) else (
+        COLORS["metadata"] if inactive else COLORS["text"]
+    )
+
+    ins_pk, ins_rms = node.get("pre_fader_peak_db"), node.get("pre_fader_rms_db")
+    ins_hot = not inactive and ins_pk is not None and _safe_float(ins_pk, -999.0) > ctx.target_pk + 0.05
+    ins_col = COLORS["metadata"] if inactive else (
+        COLORS["attention"] if ins_hot else (COLORS["clean"] if ins_pk is not None else COLORS["text"])
+    )
+
+    net_val = 0.0 if gs_off else _safe_float(node.get("net_gain_delta_db", 0.0))
+    net_txt = "Error" if is_err else f"{_fmt_num(net_val, signed=True)} dB"
+    if is_err:
+        net_col = COLORS["problems"]
+    elif inactive:
+        net_col = COLORS["metadata"]
+    elif ctx.ignore_balance:
+        net_col = "#bbbbbb"
+    elif abs(ctx.leaf_shift_db) >= 0.05 and abs(net_val - ctx.leaf_shift_db) <= 0.15:
+        net_col = COLORS["information"]
+    elif abs(net_val) <= 0.15:
+        net_col = COLORS["clean"]
+    else:
+        net_col = COLORS["attention"]
+
+    return [
+        ("In", _fmt_pair(in_pk, in_rms, ctx.rms_off), in_col),
+        (pre_lbl, pre_line, pre_col),
+        ("Ins", _fmt_pair(ins_pk, ins_rms, ctx.rms_off), ins_col),
+        ("Net", net_txt, net_col),
+    ]
+
+
 def _card_metric_lines(
     role: str,
     node: dict[str, Any],
@@ -143,6 +229,8 @@ def _card_metric_lines(
     staging_enabled: bool,
     *,
     daw_mode: str = "protools",
+    leaf_ctx: LeafRenderContext | None = None,
+    leaf_meta: LeafTrackMeta | None = None,
 ) -> list[tuple[str, str, str]]:
     """Return ``(label, value, color_hex)`` lines for one DAG node card."""
     is_slot1 = daw_mode in ("dawproject", "reaper", "logic", "studiopro")
@@ -154,28 +242,10 @@ def _card_metric_lines(
             ("Action", "Move plugin to Slot 2" if is_slot1 else "Move plugin to Slot B", COLORS["attention"]),
         ]
     if role == "leaf":
-        baked = _safe_float(node.get("baked_gain_db"))
-        cg = _safe_float(node.get("clip_gain_db"))
-        ltrim = _safe_float(node.get("leaf_trim_db"))
-        fdr = _fmt_num(node.get("recommended_fader_db", 0.0), signed=True)
-        net = _fmt_num(node.get("net_gain_delta_db", 0.0), signed=True)
-        if abs(baked) >= 0.05 and abs(cg) < 0.05 and abs(ltrim) < 0.05:
-            lbl, src_v = "Bk / Fdr", _fmt_num(baked, signed=True)
-        elif abs(ltrim) >= 0.05 or (daw_mode == "dawproject" and abs(cg) < 0.05):
-            lbl = "Pre / Fdr" if daw_mode == "cubase" else ("Trim / Fdr" if daw_mode == "ardour" else "S1 / Fdr")
-            src_v = _fmt_num(ltrim, signed=True)
-        elif daw_mode == "reaper":
-            lbl, src_v = "IG / Fdr", _fmt_num(cg, signed=True)
-        elif daw_mode == "logic":
-            lbl, src_v = "RG / Fdr", f"{int(round(cg)):+d}"
-        elif daw_mode == "ardour":
-            lbl, src_v = "RG / Fdr", _fmt_num(cg, signed=True)
-        else:
-            lbl, src_v = "CG / Fdr", _fmt_num(cg, signed=True)
-        return [
-            (lbl, f"{src_v} / {fdr} dB", COLORS["text"]),
-            ("Out / \u0394", f"{_fmt_num(node.get('post_fader_peak_db'))} pk \u00b7 {net}", COLORS["metadata"]),
-        ]
+        ctx = leaf_ctx if leaf_ctx is not None else LeafRenderContext(
+            daw_mode=daw_mode, rms_off=rms_off, target_pk=target_pk, staging_enabled=staging_enabled,
+        )
+        return _leaf_metric_lines(node, ctx, leaf_meta)
     in_pk = node.get("pre_insert_peak_db") if node.get("pre_insert_peak_db") is not None else node.get("pre_fader_peak_db")
     in_rms = node.get("pre_insert_rms_db") if node.get("pre_insert_rms_db") is not None else node.get("pre_fader_rms_db")
     out_pk, out_rms = node.get("post_fader_peak_db"), node.get("post_fader_rms_db")
@@ -207,9 +277,12 @@ def _card_metric_lines(
         FILE_COLOR_PEAK_CAPPED.name() if role == "terminal"
         else (_OVERRIDE_BORDER if (node.get("is_overridden") or abs(net_val) > 0.15) else COLORS["clean"])
     )
+    in_col = COLORS["problems"] if (in_pk is not None and _safe_float(in_pk, -999.0) >= -0.05) else (
+        COLORS["attention"] if (in_pk is not None and _safe_float(in_pk, -999.0) > target_pk + 0.05) else COLORS["metadata"]
+    )
     trim_row_lbl = "Pre" if daw_mode == "cubase" else ("Trim" if daw_mode == "ardour" else ("S1" if is_slot1 else "Slot A"))
     return [
-        ("In", _fmt_pair(in_pk, in_rms, rms_off), COLORS["metadata"]),
+        ("In", _fmt_pair(in_pk, in_rms, rms_off), in_col),
         (trim_row_lbl, trim_txt, trim_col),
         ("Ins", _fmt_pair(ins_pk, ins_rms, rms_off), COLORS["attention"] if ins_hot else COLORS["clean"]),
         ("Fdr", fdr_txt, fdr_col),
@@ -225,24 +298,37 @@ class _NodeCardItem(QGraphicsRectItem):
         layout_node: GraphLayoutNode,
         node_dict: dict[str, Any],
         *,
-        rms_off: float,
-        target_pk: float,
-        staging_enabled: bool,
+        render_ctx: LeafRenderContext,
+        leaf_meta: LeafTrackMeta | None,
         on_click: Any,
         on_double_click: Any,
         on_hover: Any,
-        daw_mode: str = "protools",
     ) -> None:
         super().__init__(0.0, 0.0, layout_node.width, layout_node.height)
         self.setPos(layout_node.x, layout_node.y)
         self.layout_node = layout_node
         self.node_dict = node_dict
         self.node_name = layout_node.name
-        self._daw_mode = daw_mode
+        self._render_ctx = render_ctx
+        self._leaf_meta = leaf_meta
+        self._daw_mode = render_ctx.daw_mode
         self._lines = _card_metric_lines(
-            layout_node.role, node_dict, rms_off, target_pk, staging_enabled, daw_mode=daw_mode,
+            layout_node.role,
+            node_dict,
+            render_ctx.rms_off,
+            render_ctx.target_pk,
+            render_ctx.staging_enabled,
+            daw_mode=render_ctx.daw_mode,
+            leaf_ctx=render_ctx,
+            leaf_meta=leaf_meta,
         )
-        self._badge_txt, self._badge_col = _role_badge(layout_node.role, node_dict, daw_mode=daw_mode)
+        self._badge_txt, self._badge_col = _role_badge(
+            layout_node.role,
+            node_dict,
+            daw_mode=render_ctx.daw_mode,
+            leaf_meta=leaf_meta,
+            gain_staging_off=render_ctx.gain_staging_off,
+        )
         self._on_click = on_click
         self._on_double_click = on_double_click
         self._on_hover = on_hover
@@ -263,6 +349,10 @@ class _NodeCardItem(QGraphicsRectItem):
             self.setToolTip(str(n["slot_a_blocked_error"]))
             return
         lines = [f"{self.node_name} ({n.get('track_type', '')})"]
+        if self.layout_node.role == "leaf":
+            self._append_leaf_tooltip_lines(lines)
+            self.setToolTip("\n".join(lines))
+            return
         if n.get("slot_a_trim_plugin"):
             slot_lbl = (
                 "Pre-Gain"
@@ -276,6 +366,26 @@ class _NodeCardItem(QGraphicsRectItem):
         if n.get("staged"):
             lines.append("Double-click to edit bus fader override")
         self.setToolTip("\n".join(lines))
+
+    def _append_leaf_tooltip_lines(self, lines: list[str]) -> None:
+        ctx = self._render_ctx
+        meta = self._leaf_meta
+        gov_txt, _col, _bold = resolve_leaf_governing(self.node_dict, meta, gain_staging_off=ctx.gain_staging_off)
+        if gov_txt != "\u2014":
+            lines.append(f"Governs: {gov_txt}")
+        if abs(ctx.leaf_shift_db) >= 0.05 and not ctx.gain_staging_off:
+            eff_fdr = _safe_float(self.node_dict.get("recommended_fader_db", 0.0))
+            base_fdr = eff_fdr - ctx.leaf_shift_db
+            lines.append(
+                f"Fader: {_fmt_num(eff_fdr, signed=True)} dB "
+                f"(base {_fmt_num(base_fdr, signed=True)} + {_fmt_num(ctx.leaf_shift_db, signed=True)} headroom shift)"
+            )
+        if meta is not None and meta.is_repaired:
+            lines.append("[R] Repaired WAV")
+        if meta is not None and meta.strip_summary:
+            lines.append(f"Strip: {meta.strip_summary}")
+        if self.node_dict.get("non_finite_error"):
+            lines.append(str(self.node_dict["non_finite_error"]))
 
     def set_visual_state(self, *, selected: bool, highlighted: bool, dimmed: bool, focused: bool) -> None:
         self._is_selected = selected
@@ -671,12 +781,27 @@ class SignalFlowGraphView(QWidget):
         staging_enabled: bool = True,
         selected_node: str | None = None,
         daw_mode: str = "protools",
+        leaf_meta: Mapping[str, LeafTrackMeta] | None = None,
+        gain_mode: str = "",
+        trim_plugin: str = "",
     ) -> None:
         self._graph = graph_dict
         self._staging_enabled = staging_enabled
         self._hovered_node = None
         self._layout = compute_signal_flow_graph_layout(graph_dict, active_only=active_only)
-        self._rebuild_scene(graph_dict, self._layout, staging_enabled, daw_mode=daw_mode)
+        conv = str(graph_dict.get("dbfs_convention", "standard"))
+        render_ctx = LeafRenderContext(
+            daw_mode=daw_mode,
+            gain_mode=gain_mode,
+            trim_plugin=trim_plugin,
+            rms_off=dbfs_offset({"dbfs_convention": conv}),
+            target_pk=_safe_float(graph_dict.get("target_peak_db", -6.0), -6.0),
+            staging_enabled=staging_enabled,
+            gain_staging_off=is_graph_gain_staging_off(graph_dict),
+            ignore_balance=is_graph_unity_mode(graph_dict, gain_mode),
+            leaf_shift_db=graph_leaf_fader_shift_db(graph_dict),
+        )
+        self._rebuild_scene(graph_dict, self._layout, render_ctx, leaf_meta)
         order = list(graph_dict.get("topological_order") or self._layout.nodes.keys())
         self.view.set_navigation_graph(order, self._layout.nodes)
         target_sel = selected_node if selected_node in self._card_items else None
@@ -686,23 +811,19 @@ class SignalFlowGraphView(QWidget):
         self,
         graph_dict: dict[str, Any],
         layout: SignalFlowGraphLayout,
-        staging_enabled: bool,
-        *,
-        daw_mode: str = "protools",
+        render_ctx: LeafRenderContext,
+        leaf_meta: Mapping[str, LeafTrackMeta] | None,
     ) -> None:
         self.scene.clear()
         self._card_items.clear()
         self._edge_items.clear()
-        conv = str(graph_dict.get("dbfs_convention", "standard"))
-        rms_off = dbfs_offset({"dbfs_convention": conv})
-        target_pk = _safe_float(graph_dict.get("target_peak_db", -6.0), -6.0)
         nodes_map: dict[str, dict[str, Any]] = graph_dict.get("nodes") or {}
 
         hdr_font = QFont()
         hdr_font.setPointSizeF(7.5)
         hdr_font.setBold(True)
         for _col, title, cx, _cw in layout.columns:
-            lbl = QGraphicsSimpleTextItem(_graph_column_title(title, daw_mode))
+            lbl = QGraphicsSimpleTextItem(_graph_column_title(title, render_ctx.daw_mode))
             lbl.setFont(hdr_font)
             lbl.setBrush(QBrush(QColor(COLORS["metadata"])))
             lbl.setPos(cx, 12.0)
@@ -723,12 +844,15 @@ class SignalFlowGraphView(QWidget):
 
         for name, lnode in layout.nodes.items():
             ndict = nodes_map.get(name) or {"track_name": name}
+            meta = lookup_leaf_meta(name, leaf_meta) if lnode.role == "leaf" else None
             card = _NodeCardItem(
-                lnode, ndict, rms_off=rms_off, target_pk=target_pk, staging_enabled=staging_enabled,
+                lnode,
+                ndict,
+                render_ctx=render_ctx,
+                leaf_meta=meta,
                 on_click=lambda nm=name: self.select_node(nm, emit=True),
                 on_double_click=self._on_card_double_clicked,
                 on_hover=self._on_card_hover,
-                daw_mode=daw_mode,
             )
             card.setZValue(2.0)
             self.scene.addItem(card)

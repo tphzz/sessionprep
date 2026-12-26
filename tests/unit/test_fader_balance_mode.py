@@ -383,10 +383,11 @@ def test_mainwindow_balance_toggle_syncs_phases_and_keeps_prepare_ready(qapp, tm
         assert trk.processor_results[proc.id].data["fader_offset"] == 0.0
         assert session.prepare_state == "ready"  # non-destructive toggle
 
-        # Phase 3 setup table shows 0.0 dB fader
+        # Phase 3 setup table stays a pure 6-column assignment sources table
         setup_tbl = win.daw_controller.page.setup_table
         assert setup_tbl.rowCount() == 1
-        assert setup_tbl.item(0, 5).text() == "0.0 dB"
+        assert setup_tbl.columnCount() == 6
+        assert setup_tbl.item(0, 0).text() == "Lead"
 
         # Toggle back via Phase 2 Summary link -> syncs Phase 1 switch back to Preserve Mix
         win.phase2_page.summary_view.activate_report_link(QUrl("balance:preserve"))

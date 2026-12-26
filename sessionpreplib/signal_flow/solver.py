@@ -789,6 +789,12 @@ def _apply_leaf_eval(
     eff_ltrim = clamp_leaf_trim_gain(base.trim_gain_db, ctx.limits)
     pre_gain_db = max(-200.0, min(200.0, eff_clip + eff_ltrim))
     pre_gain_lin = db_to_lin(pre_gain_db, ctx.limits)
+    if base.peak_db is not None and base.cls_label != "Silent":
+        node.pre_insert_peak_db = round_opt(base.peak_db)
+        node.pre_insert_rms_db = round_opt(base.rms_db)
+    else:
+        node.pre_insert_peak_db = None
+        node.pre_insert_rms_db = None
     if base.peak_db is not None and pre_gain_lin > 0.0:
         raw_pk = base.peak_db + pre_gain_db
         if not math.isfinite(raw_pk) or raw_pk > MAX_FLOAT64_DB:

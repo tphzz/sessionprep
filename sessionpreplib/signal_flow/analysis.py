@@ -19,7 +19,7 @@ COLUMN_TITLES: tuple[str, ...] = (
     "MIX BUS CHAIN",
     "MASTER",
 )
-COLUMN_WIDTHS: tuple[int, ...] = (156, 148, 184, 184, 198, 160)
+COLUMN_WIDTHS: tuple[int, ...] = (172, 148, 184, 184, 198, 160)
 COLUMN_GAP_X = 34
 ROW_GAP_Y = 16
 CANVAS_PAD_X = 16
@@ -443,7 +443,7 @@ def _classify_graph_column(
 
 def _card_height_for_role(role: str) -> float:
     return {
-        "leaf": 58.0,
+        "leaf": 92.0,
         "folder": 72.0,
         "bus": 108.0,
         "terminal": 114.0,

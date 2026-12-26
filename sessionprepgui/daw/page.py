@@ -184,9 +184,9 @@ class SessionAssemblyPage(QWidget):
 
     def _build_setup_table(self) -> _SetupDragTable:
         table = _SetupDragTable()
-        table.setColumnCount(8)
+        table.setColumnCount(6)
         table.setHorizontalHeaderLabels(
-            ["Track Name", "\u2713", "File", "Ch", "Clip Gain", "Fader Gain", "Group", "Strip"]
+            ["Track Name", "\u2713", "File", "Ch", "Group", "Strip"]
         )
         table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         table.setSelectionMode(QTableWidget.SelectionMode.ExtendedSelection)
@@ -208,14 +208,10 @@ class SessionAssemblyPage(QWidget):
         sh.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
         sh.setSectionResizeMode(4, QHeaderView.ResizeMode.Interactive)
         sh.setSectionResizeMode(5, QHeaderView.ResizeMode.Interactive)
-        sh.setSectionResizeMode(6, QHeaderView.ResizeMode.Interactive)
-        sh.setSectionResizeMode(7, QHeaderView.ResizeMode.Interactive)
-        sh.resizeSection(2, 170)
+        sh.resizeSection(2, 164)
         sh.resizeSection(3, 30)
-        sh.resizeSection(4, 86)
-        sh.resizeSection(5, 86)
-        sh.resizeSection(6, 100)
-        sh.resizeSection(7, 124)
+        sh.resizeSection(4, 82)
+        sh.resizeSection(5, 124)
         return table
 
     def _build_left_pane(self) -> QWidget:
@@ -224,34 +220,7 @@ class SessionAssemblyPage(QWidget):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
         lay.addWidget(self.setup_table, 1)
-        self.setup_footer_label = QLabel("")
-        self.setup_footer_label.setObjectName("setupLeafBalanceFooter")
-        self.setup_footer_label.setStyleSheet(
-            f"QLabel#setupLeafBalanceFooter {{ background-color: {COLORS['surface']}; "
-            f"border-top: 1px solid {COLORS['accent']}; color: {COLORS['metadata']}; padding: 4px 8px; }}"
-        )
-        self.setup_footer_label.setWordWrap(True)
-        self.setup_footer_label.hide()
-        lay.addWidget(self.setup_footer_label)
         return pane
-
-    def set_leaf_balance_summary(
-        self,
-        text: str,
-        *,
-        shifted: bool = False,
-    ) -> None:
-        if not text:
-            self.setup_footer_label.hide()
-            self.setup_footer_label.setText("")
-            return
-        col = COLORS["information"] if shifted else COLORS["metadata"]
-        self.setup_footer_label.setStyleSheet(
-            f"QLabel#setupLeafBalanceFooter {{ background-color: {COLORS['surface']}; "
-            f"border-top: 1px solid {COLORS['accent']}; color: {col}; padding: 4px 8px; }}"
-        )
-        self.setup_footer_label.setText(text)
-        self.setup_footer_label.show()
 
     def _build_right_stack(self) -> QStackedWidget:
         stack = QStackedWidget()
@@ -428,7 +397,7 @@ class SessionAssemblyPage(QWidget):
         if not enriched:
             self.offline_not_ready_banner.hide()
         strip_supported = caps.supports_strip_silence
-        self.setup_table.setColumnHidden(7, not strip_supported)
+        self.setup_table.setColumnHidden(5, not strip_supported)
         self.wf_panel.set_header_control_wanted(self.strip_toggle_btn, strip_supported)
         self.wf_panel.set_transport_control_visible(self.gap_mode_selector, strip_supported)
         if not strip_supported:
@@ -443,10 +412,6 @@ class SessionAssemblyPage(QWidget):
         if self.right_tabs.styleSheet() != pane_css:
             self.right_tabs.setStyleSheet(pane_css)
         self._routing_tab_layout.setContentsMargins(0, 6 if enriched else 0, 0, 0)
-
-        hdr_item = self.setup_table.horizontalHeaderItem(4)
-        if hdr_item is not None:
-            hdr_item.setText(caps.default_gain_col_label)
 
         if not enriched:
             self.right_tabs.setCurrentIndex(0)
@@ -464,12 +429,6 @@ class SessionAssemblyPage(QWidget):
             hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
             self.folder_tree.setColumnWidth(col, width)
         hdr.setStretchLastSection(False)
-
-    def set_setup_gain_column_label(self, label: str) -> None:
-        """Update Setup Table column 4 header text (e.g., ``Slot 1 Trim`` vs. ``Clip Gain``)."""
-        hdr_item = self.setup_table.horizontalHeaderItem(4)
-        if hdr_item is not None and hdr_item.text() != label:
-            hdr_item.setText(label)
 
     def set_protools_mode(self, enabled: bool) -> None:
         """Backward-compatible wrapper for toggling Pro Tools enriched mode."""

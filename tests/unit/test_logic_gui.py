@@ -148,13 +148,18 @@ def test_logic_phase3_blank_mode_and_template_readiness(qapp: Any, tmp_path: Pat
         assert "Blank \u00b7 Region + Fader \u00b7 Utility Gain" in win.daw_controller.page.ptx_summary_label.text()
         assert "Logic Pro (Blank)" in win.daw_controller.page.ptx_summary_label.toolTip()
         assert "&lt;Project&gt;.logicx/Media/Audio Files/" in win.daw_controller.page.ptx_summary_label.toolTip()
-        assert win.daw_controller.page.setup_table.horizontalHeaderItem(4).text() == "Region Gain"
+        assert win.daw_controller.page.setup_table.columnCount() == 6
+        assert [win.daw_controller.page.setup_table.horizontalHeaderItem(c).text() for c in range(6)] == [
+            "Track Name", "\u2713", "File", "Ch", "Group", "Strip",
+        ]
 
-        # Integer Region Gain formatting in Setup Table
-        c_txt, c_val, _f_txt, f_val = win.track_table_controller._setup_gain_display(
-            tc, tc.processor_results["bimodal_normalize"], "clip_gain_and_fader"
+        # Integer Region Gain formatting lives in Signal Flow TIER 0 for Logic Pro
+        from sessionprepgui.daw.signal_flow_leaf import resolve_leaf_pre_gain
+
+        tag, sv, tbl_txt, _col, _bold, _tip = resolve_leaf_pre_gain(
+            {"clip_gain_db": 4.4, "classification": "Peak"}, None, daw_mode="logic", gain_mode="clip_gain_and_fader",
         )
-        assert c_txt == "+4 dB" and c_val == pytest.approx(4.0) and f_val == pytest.approx(-4.0)
+        assert tag == "RG" and sv == "+4" and tbl_txt == "+4 dB (RG)"
 
         # Missing template shows blocking "▲ Template not ready" and "Open Logic Pro Settings…"
         missing_dp = LogicDawProcessor(instance_index=0, template_name="Missing", template_path=str(tmp_path / "missing.logicx"))

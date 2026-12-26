@@ -151,7 +151,7 @@ def test_signal_flow_panel_governs_column_estimates_and_exact_insert_count(qapp)
     try:
         panel.show_graph(graph, staging_enabled=True)
         assert panel.table.horizontalHeaderItem(1).text() == "Governs"
-        assert panel.table.horizontalHeaderItem(3).text() == "Slot A Trim"
+        assert panel.table.horizontalHeaderItem(3).text() == "Slot A Trim / Clip"
         assert panel.table.horizontalHeaderItem(7).text() == "Net \u0394 (dB)"
         assert "Initial linear estimates" in panel.status_pill.toolTip()
         assert "2 active template inserts unsimulated" in panel.status_pill.toolTip()
