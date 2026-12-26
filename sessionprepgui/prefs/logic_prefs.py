@@ -19,7 +19,7 @@ _LOGIC_TEMPLATES_SPEC = ParamSpec(
         summary="Named Logic Pro mix templates (.logicx) selectable in Phase 3, with per-template Fader Ceiling (dB).",
         what_it_controls=(
             "Configures the Logic Pro .logicx mix templates offered in Phase 3 Session Assembly. "
-            "Fader Ceiling (dB) caps leaf and bus fader staging (0.0 to +6.0 dB, default +6.0 dB)."
+            "Fader Ceiling (dB) caps track and bus fader levels (0.0 to +6.0 dB, default +6.0 dB)."
         ),
         when_to_adjust=(
             "Add one row for each Logic Pro mix template package (.logicx) you use.",
@@ -61,9 +61,9 @@ _LOGIC_TRIM_LOCKED_SPEC = ParamSpec(
     help=ParamHelp(
         summary="Logic Pro always uses Apple's built-in Utility \u2192 Gain plugin in Slot 1 (Mono & Stereo).",
         what_it_controls=(
-            "Logic Pro ships with Apple's built-in Utility \u2192 Gain plugin (\u221296..+24 dB continuous "
-            "float), so SessionPrep uses it directly for Summing Stack / Aux bus calibration and for "
-            "audio tracks whenever Track Gain Method is set to Pre-Insert Trim."
+            "Logic Pro ships with Apple's built-in Utility \u2192 Gain plugin (\u221296 to +24 dB smooth "
+            "continuous range), so SessionPrep uses it directly for Summing Stack / Aux bus calibration "
+            "and for audio tracks whenever Track Gain Method is set to Pre-Insert Trim."
         ),
         interactions=(
             "Requires zero third-party plugins and works across every Logic Pro installation.",

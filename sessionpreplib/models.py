@@ -85,6 +85,7 @@ VALID_PARAM_IMPACT_SCOPES: frozenset[str] = frozenset({
     "phase1",
     "phase2",
     "phase3",
+    "new_session",
     "display",
     "restart",
 })
@@ -93,6 +94,7 @@ PARAM_IMPACT_LABELS: dict[str, str] = {
     "phase1": "Re-runs Phase 1",
     "phase2": "Re-runs Phase 2",
     "phase3": "Applies in Phase 3",
+    "new_session": "New sessions",
     "display": "Display only",
     "restart": "Requires restart",
 }

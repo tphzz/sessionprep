@@ -49,9 +49,8 @@ class TailExceedanceDetector(TrackDetector):
     def html_help(cls) -> str:
         return (
             "<b>Description</b><br/>"
-            "Identifies regions where the RMS level significantly exceeds the "
-            "percentile-based anchor RMS. Uses a hop-based scan to find "
-            "contiguous loud sections."
+            "Scans across the track to pinpoint sustained loud sections where "
+            "the RMS level jumps noticeably above the track's loudness anchor."
             "<br/><br/>"
             "<b>Results</b><br/>"
             "<b>OK</b> – No tail exceedances found.<br/>"

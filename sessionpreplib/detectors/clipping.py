@@ -46,7 +46,7 @@ class ClippingDetector(TrackDetector):
             "<b>OK</b> – No flat-topped clipping or float overs detected.<br/>"
             "<b>INFO</b> – Smooth, unclipped floating-point peaks above 0 dBFS (losslessly "
             "recovered by negative Clip Gain / Peak-Capped RMS).<br/>"
-            "<b>PROBLEM</b> – True flat-topped digital clipping runs (or non-finite samples) found."
+            "<b>PROBLEM</b> – True flat-topped digital clipping runs (or corrupted/invalid audio samples) found."
             "<br/><br/>"
             "<b>Interpretation</b><br/>"
             "Flat-topped digital clipping permanently truncates the waveform and causes audible "

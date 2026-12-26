@@ -23,7 +23,7 @@ _ARDOUR_TEMPLATES_SPEC = ParamSpec(
         summary="Named Ardour 7 / 8 / 9 sessions (.ardour) or templates (.template) selectable in Phase 3.",
         what_it_controls=(
             "Configures the Ardour 7 / 8 / 9 .ardour sessions and .template session templates offered in "
-            "Phase 3 Session Assembly. Fader Ceiling (dB) caps leaf and bus fader staging (0.0 to +12.0 dB, "
+            "Phase 3 Session Assembly. Fader Ceiling (dB) caps track and bus fader levels (0.0 to +12.0 dB, "
             "default +6.0 dB)."
         ),
         when_to_adjust=(
@@ -32,7 +32,7 @@ _ARDOUR_TEMPLATES_SPEC = ParamSpec(
         ),
         interactions=(
             "Enable Blank Project Choice above adds a zero-template 'Blank Ardour Project' target (+6.0 dB default ceiling).",
-            "Legacy Ardour <= 6 files (version < 7000) and Harrison Mixbus sessions/templates are rejected during template audit.",
+            "Older Ardour 6 (and earlier) sessions and Harrison Mixbus sessions/templates are rejected during template validation.",
         ),
         impact_scope="phase3",
     ),
@@ -66,12 +66,12 @@ _ARDOUR_TRIM_LOCKED_SPEC = ParamSpec(
     help=ParamHelp(
         summary="Ardour always uses its built-in pre-Slot 1 Input Trim stage (\u00b120.0 dB, zero third-party plugins).",
         what_it_controls=(
-            "Ardour provides a built-in \u00b120.0 dB Input Trim processor directly before Slot 1 inserts "
-            "on every AudioTrack and AudioBus, consuming zero insert slots and never blocked by existing "
+            "Ardour provides a built-in \u00b120.0 dB Input Trim stage directly before Slot 1 inserts "
+            "on every audio track and bus, consuming zero insert slots and never blocked by existing "
             "LV2/VST3/AU/CLAP bus plugins."
         ),
         interactions=(
-            "Used automatically for AudioBus calibration and for audio tracks whenever Track Gain Method is set to Pre-Insert Trim (Built-in).",
+            "Used automatically for mix bus calibration and for audio tracks whenever Track Gain Method is set to Pre-Insert Trim (Built-in).",
         ),
         impact_scope="phase3",
     ),

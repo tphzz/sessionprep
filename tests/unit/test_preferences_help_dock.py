@@ -266,3 +266,96 @@ def test_phase2_session_config_help_shows_preset_reference_and_narrow_popover(qa
         assert "Preset: 400" in ctrl.help_controller.dock.panel.browser.toPlainText()
     finally:
         dispose_window(page)
+
+
+def test_help_dock_wraps_long_default_pills_without_horizontal_overflow(qapp):
+    from sessionpreplib.config import ANALYSIS_PARAMS, PRESENTATION_PARAMS, REPAIR_PARAMS
+    from sessionpreplib.daw_processors import default_daw_processors
+    from sessionpreplib.detectors import default_detectors
+    from sessionpreplib.processors import default_processors
+    from sessionprepgui.prefs.ardour_prefs import _ARDOUR_TEMPLATES_SPEC, _ARDOUR_TRIM_LOCKED_SPEC
+    from sessionprepgui.prefs.config_pages import _DAWPROJECT_TEMPLATES_SPEC
+    from sessionprepgui.prefs.cubase_prefs import _CUBASE_TEMPLATES_SPEC, _CUBASE_TRIM_LOCKED_SPEC
+    from sessionprepgui.prefs.logic_prefs import _LOGIC_TEMPLATES_SPEC, _LOGIC_TRIM_LOCKED_SPEC
+    from sessionprepgui.prefs.page_general import _APP_PARAMS
+    from sessionprepgui.prefs.protools_prefs import (
+        _PROTOOLS_TEMPLATES_SPEC,
+        _PROTOOLS_TRACK_GAIN_LOCKED_SPEC,
+    )
+    from sessionprepgui.prefs.reaper_prefs import _REAPER_TEMPLATES_SPEC
+    from sessionprepgui.prefs.studiopro_prefs import _STUDIOPRO_TEMPLATES_SPEC
+
+    cfg = build_defaults()
+    dlg = PreferencesDialog(cfg, initial_preset_section="analysis")
+    try:
+        dlg.resize(1280, 760)
+        dlg.show()
+        _settle(qapp)
+
+        analysis_fields = dict(dlg._cfg_widgets["analysis"])
+        rebalance_combo = analysis_fields["fader_rebalance_mode"]
+        rebalance_combo._param_help_button.click()
+        _settle(qapp)
+
+        dock = dlg._preset_help_ctrl.dock
+        assert dock.isVisible()
+        assert dock.active_key == "fader_rebalance_mode"
+        plain = dock.panel.browser.toPlainText()
+        assert "Applies in Phase 3" in plain
+        assert "Default: P95" in plain
+        assert "Outliers)" in plain
+        assert dock.panel.browser.horizontalScrollBar().maximum() == 0
+
+        all_specs = (
+            list(ANALYSIS_PARAMS)
+            + list(PRESENTATION_PARAMS)
+            + list(REPAIR_PARAMS)
+            + list(_APP_PARAMS)
+            + [
+                _PROTOOLS_TEMPLATES_SPEC,
+                _PROTOOLS_TRACK_GAIN_LOCKED_SPEC,
+                _DAWPROJECT_TEMPLATES_SPEC,
+                _REAPER_TEMPLATES_SPEC,
+                _LOGIC_TEMPLATES_SPEC,
+                _LOGIC_TRIM_LOCKED_SPEC,
+                _STUDIOPRO_TEMPLATES_SPEC,
+                _CUBASE_TEMPLATES_SPEC,
+                _CUBASE_TRIM_LOCKED_SPEC,
+                _ARDOUR_TEMPLATES_SPEC,
+                _ARDOUR_TRIM_LOCKED_SPEC,
+            ]
+        )
+        for det in default_detectors():
+            all_specs.extend(det.config_params())
+        for proc in default_processors():
+            all_specs.extend(proc.config_params())
+        for dp in default_daw_processors():
+            all_specs.extend(dp.config_params())
+
+        overflows: list[str] = []
+        for spec in all_specs:
+            dock.show_param(spec, current_value=spec.default)
+            qapp.processEvents()
+            hmax = dock.panel.browser.horizontalScrollBar().maximum()
+            if hmax > 0:
+                overflows.append(f"{spec.key}: horizontalScrollBar.maximum={hmax}")
+
+        # Long Preset: path values and narrow 340x440 Popover must also wrap with zero overflow.
+        dir_spec = next(s for s in all_specs if s.key == "protools_project_dir")
+        long_path = "D:/Mix Sessions/2026/ClientName/LongProjectDestinationFolder"
+        dock.show_param(dir_spec, current_value=long_path, ref_label="Preset", ref_value=long_path)
+        qapp.processEvents()
+        if (hmax := dock.panel.browser.horizontalScrollBar().maximum()) > 0:
+            overflows.append(f"dock long preset path: horizontalScrollBar.maximum={hmax}")
+
+        popover = dlg._preset_help_ctrl.popover
+        rebal_spec = next(s for s in all_specs if s.key == "fader_rebalance_mode")
+        popover.show_param_near(rebalance_combo, rebal_spec, current_value=rebal_spec.default, ref_label="Preset")
+        _settle(qapp)
+        if (hmax := popover.panel.browser.horizontalScrollBar().maximum()) > 0:
+            overflows.append(f"popover fader_rebalance_mode: horizontalScrollBar.maximum={hmax}")
+        popover.close()
+
+        assert not overflows, "Help Dock / Popover horizontal overflow:\n" + "\n".join(overflows)
+    finally:
+        dispose_window(dlg)

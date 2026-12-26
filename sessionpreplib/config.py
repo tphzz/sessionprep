@@ -502,11 +502,10 @@ ANALYSIS_PARAMS: list[ParamSpec] = [
         min=0.0,
         label="Fader headroom (dB)",
         description=(
-            "Minimum dB of headroom to reserve at the top of the DAW fader "
-            "range for mixing moves. Bulk fader offsets are shifted uniformly so "
-            "non-outlier tracks stay at or below max(0.0 dB, ceiling \u2212 headroom) \u2014 "
-            "clamped at 0.0 dB unity on lower-ceiling DAWs (+6 dB). Set to 0 to "
-            "disable rebalancing."
+            "Minimum upward fader room to reserve below your DAW's top fader limit "
+            "in Preserve Mix mode. All track faders shift down together so normal "
+            "tracks stay below the ceiling minus this headroom (never forcing the "
+            "highest normal track below 0.0 dB unity). Set to 0 to disable rebalancing."
         ),
     ),
     ParamSpec(
@@ -521,10 +520,10 @@ ANALYSIS_PARAMS: list[ParamSpec] = [
         },
         label="Fader rebalance mode",
         description=(
-            "Order-statistic policy used when Preserve Mix rebalances inverse faders "
-            "across logical gain units (gain-linked groups and split-stereo pairs count "
-            "as 1 unit). P95 (default) activates at >= 8 logical units so one loud outlier "
-            "cannot drag the rest of the mix bank down."
+            "Controls how Preserve Mix ignores hot outlier tracks when shifting "
+            "inverse faders (gain-linked groups and split-stereo L/R pairs count as "
+            "one track). P95 activates at 8 or more tracks so one loud outlier "
+            "cannot drag the rest of your mix faders down."
         ),
     ),
     ParamSpec(
@@ -534,9 +533,9 @@ ANALYSIS_PARAMS: list[ParamSpec] = [
         min=0.0,
         label="Outlier fader headroom (dB)",
         description=(
-            "Minimum upward fader throw reserved below the DAW fader ceiling for "
-            "outlier tracks under P95/P90 rebalancing (default 2.0 dB; also capped at "
-            "T_bulk + 4.0 dB so outliers stay out of the coarse top fader taper)."
+            "Minimum upward fader room kept below your DAW's top fader limit for "
+            "outlier tracks in P95/P90 mode (default 2.0 dB, and kept within 4.0 dB "
+            "above normal tracks so faders stay in their usable upper range)."
         ),
     ),
     ParamSpec(
@@ -545,11 +544,11 @@ ANALYSIS_PARAMS: list[ParamSpec] = [
         default=True,
         label="Allow bounded peak relaxation for outliers",
         description=(
-            "When enabled in non-destructive DAW workflows, outlier tracks whose "
-            "unrelaxed inverse fader still exceeds the outlier ceiling relax their "
-            "peak-capped clip/trim attenuation just enough to fit, strictly bounded by "
-            "<= min(-2.0, target_peak + 4.0) dBFS, <= -1.0 dBTP true peak, <= target_rms "
-            "+ 3.0 dB RMS, and downstream single-feeder folder safety."
+            "Slightly eases clip/trim peak attenuation on outlier tracks just enough "
+            "to keep them under the outlier fader limit without dragging other faders "
+            "down, while enforcing strict safety caps (at or below -2.0 dBFS sample "
+            "peak, -1.0 dBTP true peak, within 3.0 dB of Target RMS, and safe folder "
+            "bus headroom)."
         ),
     ),
 ]
@@ -674,7 +673,7 @@ def validate_param_values(
 
 REPAIR_PARAMS = [
     ParamSpec("repair_auto_dc", bool, False, "DC removal",
-              "Automatically select 2 Hz DC removal when a track has a persistent signed bias."),
+              "Automatically select 2 Hz DC removal when a track has a persistent DC offset."),
     ParamSpec("repair_auto_low_cut", bool, False, "Subsonic filter",
               "Automatically select the low cut for sustained infrasonic energy after DC treatment."),
     ParamSpec("repair_auto_ultrasonic", bool, False, "Ultrasonic filter",

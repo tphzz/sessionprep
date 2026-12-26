@@ -263,7 +263,7 @@ def test_preferences_dawproject_strip_silence_card_and_scope_wiring(qapp):
 
         groups_tbl = GroupsTableWidget(lambda: (["Red"], lambda _n: "#ffff0000"))
         tip = groups_tbl.table.horizontalHeaderItem(3).toolTip()
-        assert "Pro Tools" in tip and "DAWproject" in tip
+        assert "Strip Silence" in tip and "Opt-in by group" in tip
     finally:
         dlg.close()
 

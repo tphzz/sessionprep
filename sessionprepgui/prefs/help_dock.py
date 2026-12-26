@@ -36,6 +36,7 @@ _SCOPE_PILL_STYLES: dict[str, tuple[str, str, str]] = {
     "phase1": (COLORS["attention"], "#332919", "#5c4924"),
     "phase2": (COLORS["information"], "#1e2a38", "#304f6e"),
     "phase3": (COLORS["hints"], "#1b2f31", "#2c5457"),
+    "new_session": ("#b8c4d0", "#252a30", "#3e4854"),
     "display": (COLORS["metadata"], "#2b2b2b", "#454545"),
     "restart": (COLORS["attention"], "#332919", "#5c4924"),
 }
@@ -87,24 +88,55 @@ def _format_value_display(spec: Any, value: Any) -> str:
     return str(value)
 
 
-def _pill_cell_html(text: str, fg: str, bg: str, border: str) -> str:
+_MAX_INLINE_PILLS_CHARS = 32
+_MAX_NOWRAP_PILL_CHARS = 28
+
+
+def _pill_cell_html(
+    text: str,
+    fg: str,
+    bg: str,
+    border: str,
+    *,
+    allow_wrap: bool = False,
+) -> str:
+    wrap_css = "white-space:normal;" if allow_wrap else "white-space:nowrap;"
     return (
         f'<td style="color:{fg}; background-color:{bg}; '
-        f'border:1px solid {border}; padding:2px 7px; font-size:8.5pt; white-space:nowrap;">'
+        f'border:1px solid {border}; padding:2px 7px; font-size:8.5pt; {wrap_css}">'
         f"{escape(text)}</td>"
     )
 
 
 def _render_pills_row_html(pills: list[tuple[str, str, str, str]]) -> str:
-    cells: list[str] = []
+    if not pills:
+        return ""
+    if len(pills) == 1:
+        text, fg, bg, border = pills[0]
+        return (
+            '<table cellspacing="0" cellpadding="0" style="margin:0 0 10px 0; border-collapse:separate;">'
+            f'<tr>{_pill_cell_html(text, fg, bg, border, allow_wrap=True)}</tr></table>'
+        )
+    total_chars = sum(len(text) for text, *_ in pills)
+    max_pill = max(len(text) for text, *_ in pills)
+    if total_chars <= _MAX_INLINE_PILLS_CHARS and max_pill <= _MAX_NOWRAP_PILL_CHARS:
+        cells: list[str] = []
+        for idx, (text, fg, bg, border) in enumerate(pills):
+            if idx > 0:
+                cells.append('<td width="6" style="border:none;"></td>')
+            cells.append(_pill_cell_html(text, fg, bg, border, allow_wrap=False))
+        return (
+            '<table cellspacing="0" cellpadding="0" style="margin:0 0 10px 0; border-collapse:separate;">'
+            f'<tr>{"".join(cells)}</tr></table>'
+        )
+    stacked: list[str] = []
     for idx, (text, fg, bg, border) in enumerate(pills):
-        if idx > 0:
-            cells.append('<td width="6" style="border:none;"></td>')
-        cells.append(_pill_cell_html(text, fg, bg, border))
-    return (
-        '<table cellspacing="0" cellpadding="0" style="margin:0 0 10px 0; border-collapse:separate;">'
-        f'<tr>{"".join(cells)}</tr></table>'
-    )
+        margin_bottom = "10px" if idx == len(pills) - 1 else "5px"
+        stacked.append(
+            f'<table cellspacing="0" cellpadding="0" style="margin:0 0 {margin_bottom} 0; border-collapse:separate;">'
+            f'<tr>{_pill_cell_html(text, fg, bg, border, allow_wrap=True)}</tr></table>'
+        )
+    return "".join(stacked)
 
 
 def _render_options_html(spec: Any, option_effects: dict[Any, str], current_value: Any) -> str:
@@ -248,7 +280,7 @@ def render_param_help_html(
 
 _STATIC_PAGE_HELP: dict[str, tuple[str, tuple[str, ...]]] = {
     "Colors": (
-        "Defines the named ARGB color palette shared by track groups, Phase 2 track tints, "
+        "Defines the named color palette shared by track groups, Phase 2 track tints, "
         "DAW folder assignments, and the Pro Tools Color Picker utility.",
         (
             "Double-click any color swatch in the table to open the color picker.",
@@ -261,8 +293,8 @@ _STATIC_PAGE_HELP: dict[str, tuple[str, tuple[str, ...]]] = {
         "apply color coding, link normalization gain across related tracks, and map tracks to DAW folders.",
         (
             "Enable Gain-Linked on stereo pairs or drum close mics so sibling tracks share one uniform gain shift.",
-            "Set DAW Target to your Pro Tools or DAWproject folder name for automatic Phase 3 folder routing.",
-            "Choose contains or regex in Match to automatically assign incoming tracks on folder open.",
+            "Set DAW Target to your DAW template's folder or bus name for automatic Phase 3 routing.",
+            "Choose 'contains' (simple keywords) or 'regex' (advanced patterns like kick|snare|tom) in Match to auto-assign incoming tracks on folder open.",
         ),
     ),
 }

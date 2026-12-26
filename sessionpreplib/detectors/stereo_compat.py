@@ -33,7 +33,7 @@ _STEREO_COMPAT_PARAMS: tuple[ParamSpec, ...] = (
         description=(
             "Mono fold-down loss above this level triggers a warning. "
             "This measures how much RMS level is lost when summing "
-            "stereo to mono via (L+R)/2."
+            "stereo to mono."
         ),
     ),
     ParamSpec(
@@ -283,10 +283,10 @@ class StereoCompatDetector(TrackDetector):
     def html_help(cls) -> str:
         return (
             "<b>Description</b><br/>"
-            "Analyzes stereo compatibility by computing the Pearson correlation "
-            "coefficient between left and right channels and measuring mono "
-            "fold-down loss ((L+R)/2 vs. stereo RMS), both broadband and across "
-            "IEC 61260-1 base-2 1/3-octave spectral bands."
+            "Analyzes stereo compatibility by measuring left/right phase correlation "
+            "and mono fold-down loss (how much RMS level drops when left and right "
+            "are summed to mono), both across the full track and inside 1/3-octave "
+            "frequency bands."
             "<br/><br/>"
             "<b>Correlation values</b><br/>"
             "<table style='margin:4px 0; font-size:8pt;'>"

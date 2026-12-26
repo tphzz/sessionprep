@@ -58,7 +58,7 @@ _APP_PARAMS = [
         description=(
             "Name of the subfolder (relative to the project directory) "
             "where track-layout audio files are written after "
-            "applying the channel topology. "
+            "applying channel layout changes. "
             "Must be a simple folder name without path separators."
         ),
         group="Folders & Output Paths",
@@ -66,7 +66,7 @@ _APP_PARAMS = [
             summary="Subfolder inside the project directory where Phase 1 track-layout audio is written.",
             what_it_controls=(
                 "Names the relative subfolder created when Phase 1 applies stereo splits, dual-mono "
-                "collapses, or channel topology edits. Must be a single safe folder name without "
+                "collapses, or channel layout changes. Must be a single safe folder name without "
                 "slashes or reserved OS characters."
             ),
             when_to_adjust=(
@@ -90,10 +90,10 @@ _APP_PARAMS = [
         ),
         group="Folders & Output Paths",
         help=ParamHelp(
-            summary="Subfolder inside the project directory where Phase 2 unity-gain repaired audio is written.",
+            summary="Subfolder inside the project directory where Phase 2 repaired audio is written.",
             what_it_controls=(
-                "Names the relative subfolder created when Phase 2 Prepare renders unity-gain "
-                "repaired audio stems (DC removal, Subsonic filter, Ultrasonic filter). "
+                "Names the relative subfolder created when Phase 2 Prepare renders repaired "
+                "audio stems (DC removal, Subsonic filter, Ultrasonic filter). "
                 "Must be a single safe folder name without path separators."
             ),
             when_to_adjust=(
@@ -118,7 +118,7 @@ _APP_PARAMS = [
         help=ParamHelp(
             summary="Global UI zoom multiplier for SessionPrep's interface (requires restart).",
             what_it_controls=(
-                "Scales SessionPrep's Qt interface independently of your OS display scaling so "
+                "Scales SessionPrep's interface independently of your OS display scaling so "
                 "tables, waveforms, and controls stay crisp and comfortable on 4K or ultrawide monitors."
             ),
             effect_low="Smaller, denser UI (0.75–1.0); fits more tracks and columns on screen.",
@@ -147,7 +147,7 @@ _APP_PARAMS = [
         help=ParamHelp(
             summary="Color palette used to map spectral energy in the File Detail spectrogram.",
             what_it_controls=(
-                "Selects the perceptually uniform color ramp used to display low-to-high energy "
+                "Selects the color scale used to display low-to-high energy "
                 "across frequency and time in the spectrogram view."
             ),
             option_effects={
@@ -172,19 +172,18 @@ _APP_PARAMS = [
         label="Report verbosity",
         description=(
             "Controls the level of detail shown in track reports. "
-            "Verbose mode includes additional analytical data such as "
-            "classification metrics."
+            "Verbose mode includes additional level and gain-staging details."
         ),
         group="Waveform & Reports",
         help=ParamHelp(
-            summary="Controls whether File Reports show concise summaries or extended classification metrics.",
+            summary="Controls whether File Reports show concise summaries or extended level and gain-staging details.",
             what_it_controls=(
                 "Adjusts the amount of analytical detail rendered in per-track File Reports without "
                 "changing any detection thresholds or gain-staging calculations."
             ),
             option_effects={
                 "normal": "Shows key peak/RMS values, governing gain mode, and actionable detector findings.",
-                "verbose": "Adds extended diagnostic metrics, intermediate gain calculations, and extra classification details.",
+                "verbose": "Adds extended diagnostic metrics, intermediate gain calculations, and extra level details.",
             },
             when_to_adjust=(
                 "Keep Normal for fast daily mix prep.",

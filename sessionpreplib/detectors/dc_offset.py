@@ -37,8 +37,8 @@ class DCOffsetDetector(TrackDetector):
             "<br/><br/>"
             "<b>Interpretation</b><br/>"
             "DC offset wastes headroom and can cause clicks at edit points. "
-            "Apply a DC removal filter or a high-pass filter at ~5 Hz before "
-            "mastering."
+            "Enable DC Removal in Phase 2 or apply a gentle high-pass filter "
+            "at ~5 Hz before mixing."
         )
 
     def configure(self, config):

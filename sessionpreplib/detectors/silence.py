@@ -23,8 +23,8 @@ class SilenceDetector(TrackDetector):
             "<br/><br/>"
             "<b>Interpretation</b><br/>"
             "Silent files may be placeholders, accidentally empty exports, "
-            "or intentionally blank tracks. Confirm with the mix engineer "
-            "before mastering."
+            "or intentionally blank tracks. Confirm with the client or producer "
+            "whether the track should be dropped or replaced before mixing."
         )
 
     def analyze(self, track: TrackContext) -> DetectorResult:

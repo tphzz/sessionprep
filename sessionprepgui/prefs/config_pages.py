@@ -123,8 +123,8 @@ class GroupsTableWidget(QWidget):
         strip_hdr = self._table.horizontalHeaderItem(3)
         if strip_hdr is not None:
             strip_hdr.setToolTip(
-                "Opt this group in to Strip Silence (Pro Tools & DAWproject) when scope is 'Opt-in by group'. "
-                "Built-in presets enable spot mics/vocals conservatively; newly added groups start checked."
+                "Opt this group in to Strip Silence when scope is 'Opt-in by group'. "
+                "Built-in presets enable spot mics and vocals conservatively; newly added groups start checked."
             )
         vh = self._table.verticalHeader()
         vh.setSectionsMovable(True)
@@ -479,7 +479,7 @@ _DAWPROJECT_TEMPLATES_SPEC = ParamSpec(
         summary="Named DAWproject mix templates (.dawproject) selectable in Phase 3, with per-template Fader Ceiling (dB).",
         what_it_controls=(
             "Configures the .dawproject mix templates offered in Phase 3 Session Assembly. "
-            "Fader Ceiling (dB) caps leaf and bus fader staging (0.0 to +48.0 dB, default +6.0 dB)."
+            "Fader Ceiling (dB) caps track and bus fader levels (0.0 to +48.0 dB, default +6.0 dB)."
         ),
         when_to_adjust=(
             "Add one row for each DAWproject mix template you export into.",
@@ -780,7 +780,7 @@ def _attach_reaper_prefs_widgets(
         ar_row, ar_ed = _build_locked_auto_route_row(
             "REAPER",
             "reaper_auto_route_locked",
-            "In REAPER, ISBUS folder containment automatically routes child tracks through their parent folder bus via Parent Send.",
+            "In REAPER, folder track nesting automatically routes child tracks through their parent folder bus via Parent Send.",
             session_local=session_local,
         )
         routing_card.add_row(ar_row, index=0)

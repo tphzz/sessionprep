@@ -102,17 +102,17 @@ _PTX_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
         choice_labels=dict(PROTOOLS_TRIM_PLUGIN_LABELS),
         label="Pre-Insert Trim",
         description=(
-            "Preferred Slot A AAX gain-trim plugin auto-inserted on Pro Tools mix buses when "
-            "Stage Mix Buses (Signal Flow) is enabled. Auto prefers the template's donor and "
-            "falls back to stock Avid Trim; third-party choices are cross-validated against "
-            "the local AAX plugin cache."
+            "Preferred Slot A AAX gain-trim plugin for Pro Tools mix buses when "
+            "Stage Mix Buses (Signal Flow) is enabled. Auto keeps any supported trim "
+            "already in your template and falls back to stock Avid Trim; third-party "
+            "choices are checked against your installed AAX plugins."
         ),
     ),
     ParamSpec(
         key="protools_stage_bus_faders", type=bool, default=True,
         label="Stage Mix Buses (Signal Flow)",
         description=(
-            "Reconstruct the template signal-flow DAG, sum adjusted audio tracks, and calibrate "
+            "Follow your template's routing chain, sum staged audio tracks, and calibrate "
             "Routing Folder and subgroup/stem Aux buses with Slot A Trim and inverse bus faders."
         ),
     ),
@@ -120,8 +120,8 @@ _PTX_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
         key="protools_pan_law_db", type=float, default=-3.0, min=-6.0, max=0.0,
         label="Signal-Flow Pan Law (dB)",
         description=(
-            "Fallback Pro Tools pan depth used when summing mono/panned tracks through the signal-flow "
-            "DAG (offline .ptx/.ptxt templates honor the session's declared Pan Depth automatically)."
+            "Fallback Pro Tools pan depth used when summing mono and panned tracks into stereo "
+            "buses (offline .ptx/.ptxt templates read the session's Pan Depth automatically)."
         ),
         gui_hidden=True,
     ),
@@ -134,8 +134,8 @@ _PTX_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
         key="protools_remove_unused_aux_tracks", type=bool, default=True,
         label="Clean Up Unused Template Tracks",
         description=(
-            "Remove unassigned template folders, cascading orphaned downstream Aux buses with zero "
-            "surviving feeders, and unused VCAs on export while preserving FX folders/returns and "
+            "Remove unassigned template folders, empty downstream Aux buses with no audio "
+            "feeding them, and unused VCAs on export while preserving FX folders/returns and "
             "active parallel buses."
         ),
     ),
@@ -238,7 +238,7 @@ def protools_all_config_params(*, ptsl_ui_enabled: bool | None = None) -> list[P
         default=True,
         label="Enable Blank Project Choice",
         description=(
-            "Expose a built-in zero-template 'Blank Pro Tools Project' target that synthesizes "
+            "Expose a built-in zero-template 'Blank Pro Tools Project' target that creates "
             "a fresh .ptx session with Routing Folders auto-created from active SessionPrep groups."
         ),
     )
@@ -255,8 +255,8 @@ _DAWPROJECT_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
         key="dawproject_enable_blank_project", type=bool, default=True,
         label="Enable Blank Project Choice",
         description=(
-            "Expose a built-in zero-template 'Blank DAWproject' target that synthesizes "
-            "a fresh .dawproject archive with Submix Folder tracks auto-created from active SessionPrep groups."
+            "Expose a built-in zero-template 'Blank DAWproject' target that creates "
+            "a fresh .dawproject session with Submix Folder tracks auto-created from active SessionPrep groups."
         ),
     ),
     ParamSpec(
@@ -281,17 +281,17 @@ _DAWPROJECT_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
         choice_labels=dict(DAWPROJECT_TRIM_PLUGIN_LABELS),
         label="Pre-Insert Trim",
         description=(
-            "Preferred VST3 gain-trim plugin inserted into Slot 1. Auto uses the template's "
-            "donor (donor-only); explicit TrackControl/Protility clones from the template or "
-            "synthesizes a calibrated VST3 preset automatically when no donor is present."
+            "Preferred VST3 gain-trim plugin inserted into Slot 1. Auto keeps your template's "
+            "supported trim plugin and falls back to calibrated DMG Audio TrackControl; explicit "
+            "TrackControl or Protility creates calibrated presets automatically when Slot 1 is empty."
         ),
     ),
     ParamSpec(
         key="dawproject_apply_trim_gain", type=bool, default=True,
         label="Apply Gain to Inserted VST3 Trim",
         description=(
-            "Patch the calibrated VST3 .vstpreset gain value directly for TrackControl and "
-            "Protility (verified in Cubase 16 & Bitwig 6). Uncheck to insert unity (0.0 dB) instances."
+            "Write calibrated gain directly into inserted TrackControl and Protility VST3 "
+            "settings (verified in Cubase 16 & Bitwig 6). Uncheck to insert plugins at unity (0.0 dB)."
         ),
         gui_hidden=True,
     ),
@@ -299,21 +299,21 @@ _DAWPROJECT_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
         key="dawproject_stage_bus_faders", type=bool, default=True,
         label="Stage Mix Buses (Signal Flow)",
         description=(
-            "Reconstruct the template signal-flow DAG, sum adjusted audio tracks, and calibrate "
+            "Follow the template routing chain, sum staged audio tracks, and calibrate "
             "routing folder and submix buses within the template fader ceiling."
         ),
     ),
     ParamSpec(
         key="dawproject_pan_law_db", type=float, default=-3.0, min=-6.0, max=0.0,
         label="Signal-Flow Pan Law (dB)",
-        description="Pan depth used when summing mono/panned tracks through the signal-flow DAG.",
+        description="Pan depth used when summing mono and panned tracks into stereo buses.",
     ),
     ParamSpec(
         key="dawproject_remove_unused_buses", type=bool, default=True,
         label="Clean Up Unused Template Tracks",
         description=(
-            "Remove empty template folders, cascading orphaned submix buses with zero surviving "
-            "feeders, and unused VCAs on export while preserving FX folders/returns and active parallel buses."
+            "Remove empty template folders, empty submix buses with no audio feeding them, "
+            "and unused VCAs on export while preserving FX folders/returns and active parallel buses."
         ),
     ),
     ParamSpec(
@@ -344,7 +344,7 @@ _REAPER_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
         label="Track Gain Method",
         description=(
             "How pre-insert track gain is applied to REAPER audio tracks when Session Gain Staging "
-            "is Preserve Mix or Unity: native Item Gain (VOLPAN, zero plugins on audio tracks, default) "
+            "is Preserve Mix or Unity: native Item Gain (zero plugins on audio tracks, default) "
             "or Pre-Insert Trim (JSFX / VST3)."
         ),
         choices=[_TRACK_GAIN_METHOD_CLIP, _TRACK_GAIN_METHOD_TRIM],
@@ -395,8 +395,8 @@ _REAPER_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
         label="Signal-Flow Pan Law (dB)",
         description=(
             "Fallback stereo pan law for REAPER Signal Flow calculations when the .rpp template "
-            "does not specify PANLAW. Declared project PANLAW (including gain-compensated boost "
-            "pans) and per-track VOLPAN overrides are honored automatically."
+            "does not set a project pan law. Configured project pan laws (including gain-compensated "
+            "modes) and per-track pan-law overrides are read automatically."
         ),
         gui_hidden=True,
     ),
@@ -406,9 +406,9 @@ _REAPER_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
         default=True,
         label="Clean Up Unused Template Tracks",
         description=(
-            "Automatically prune unassigned template folder tracks, cascading orphaned downstream "
-            "submix buses, and unused VCA leader tracks while keeping ISBUS nesting balanced, "
-            "FX folders/returns and active parallel buses preserved, and AUXRECV send indices remapped."
+            "Automatically remove unassigned template folder tracks, empty downstream submix buses "
+            "with no audio feeding them, and unused VCA leaders while preserving folder nesting, "
+            "FX folders/returns, parallel buses, and active sends."
         ),
     ),
     ParamSpec(
@@ -417,8 +417,8 @@ _REAPER_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
         default=True,
         label="Apply Track Colors from SessionPrep Groups",
         description=(
-            "Write SessionPrep group colors onto newly created REAPER audio tracks and "
-            "Blank Project folder tracks via PEAKCOL."
+            "Apply SessionPrep group colors onto newly created REAPER audio tracks and "
+            "Blank Project folder tracks."
         ),
     ),
 )
@@ -430,8 +430,8 @@ _LOGIC_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
         default=True,
         label="Enable Blank Project Choice",
         description=(
-            "Expose a built-in 'Blank Logic Pro Project' target using SessionPrep's bundled "
-            "blank .logicx seed that automatically creates Summing Track Stacks from active SessionPrep groups."
+            "Expose a built-in 'Blank Logic Pro Project' target that creates a fresh .logicx "
+            "project from scratch with Summing Track Stacks auto-created from active SessionPrep groups."
         ),
     ),
     ParamSpec(
@@ -480,8 +480,8 @@ _LOGIC_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
         label="Fallback Signal-Flow Pan Law (dB)",
         description=(
             "Fallback mono-to-stereo pan law used by Logic Pro Signal Flow only if the "
-            ".logicx project's declared Pan Law cannot be read from ProjectData (otherwise "
-            "SessionPrep honors the project's exact declared Pan Law, including compensated modes)."
+            ".logicx project's Pan Law cannot be read (otherwise SessionPrep reads the "
+            "project's configured Pan Law automatically, including compensated modes)."
         ),
         gui_hidden=True,
     ),
@@ -515,8 +515,8 @@ _STUDIOPRO_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
         default=True,
         label="Enable Blank Project Choice",
         description=(
-            "Expose a built-in zero-template 'Blank Fender Studio Pro Project' target that synthesizes "
-            "a complete .song archive from scratch with Bus Folders auto-created from active SessionPrep groups."
+            "Expose a built-in zero-template 'Blank Fender Studio Pro Project' target that creates "
+            "a fresh .song project from scratch with Bus Folders auto-created from active SessionPrep groups."
         ),
     ),
     ParamSpec(
@@ -526,8 +526,8 @@ _STUDIOPRO_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
         label="Track Gain Method",
         description=(
             "How pre-insert track gain is applied to Fender Studio Pro audio tracks when Session "
-            "Gain Staging is Preserve Mix or Unity: native Clip Gain (AudioEvent volumeCurve, zero "
-            "plugins on audio tracks, default) or Pre-Insert Trim (Input Trim / Mixtool)."
+            "Gain Staging is Preserve Mix or Unity: native Clip Gain (zero plugins on audio tracks, "
+            "default) or Pre-Insert Trim (Input Trim / Mixtool)."
         ),
         choices=[_TRACK_GAIN_METHOD_CLIP, _TRACK_GAIN_METHOD_TRIM],
         choice_labels={
@@ -586,9 +586,9 @@ _STUDIOPRO_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
         default=True,
         label="Clean Up Unused Template Tracks",
         description=(
-            "Prune unassigned template Folder Tracks, their linked Bus Channels, cascading "
-            "orphaned downstream Group buses with zero surviving feeders, and unused VCA masters "
-            "while preserving FX folders/returns and active parallel buses."
+            "Remove unassigned template Folder Tracks, their linked Bus Channels, empty downstream "
+            "Group buses with no audio feeding them, and unused VCA masters while preserving "
+            "FX folders/returns and active parallel buses."
         ),
     ),
     ParamSpec(
@@ -597,8 +597,8 @@ _STUDIOPRO_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
         default=True,
         label="Apply Track Colors from SessionPrep Groups",
         description=(
-            "Write SessionPrep group RGB colors (converted to Studio Pro AABBGGRR) onto created "
-            "audio tracks and Blank Project Bus Folders."
+            "Apply SessionPrep group colors onto newly created Studio Pro audio tracks and "
+            "Blank Project Bus Folders."
         ),
     ),
 )
@@ -610,8 +610,8 @@ _CUBASE_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
         default=True,
         label="Enable Blank Project Choice",
         description=(
-            "Expose a built-in zero-template 'Blank Cubase / Nuendo Project' target that synthesizes "
-            "a complete 64-bit .cpr project from scratch with linked Folder + Group Channel pairs "
+            "Expose a built-in zero-template 'Blank Cubase / Nuendo Project' target that creates "
+            "a fresh 64-bit .cpr project from scratch with linked Folder + Group Channel pairs "
             "auto-created from active SessionPrep groups."
         ),
     ),
@@ -669,9 +669,9 @@ _CUBASE_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
         default=True,
         label="Clean Up Unused Template Tracks",
         description=(
-            "Prune unassigned template Folder Tracks, their linked Group Channels, cascading "
-            "downstream Group buses left with zero surviving feeders, and unused VCA faders on "
-            "export while preserving FX return folders and active parallel routing."
+            "Remove unassigned template Folder Tracks, their linked Group Channels, empty downstream "
+            "Group buses with no audio feeding them, and unused VCA faders on export while preserving "
+            "FX return folders and active parallel routing."
         ),
     ),
     ParamSpec(
@@ -680,8 +680,8 @@ _CUBASE_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
         default=True,
         label="Apply Track Colors from SessionPrep Groups",
         description=(
-            "Map SessionPrep group colors to the nearest project UColorSet palette slot in Mix "
-            "Template mode, or synthesize exact RGB UColorSet entries in Blank Project mode."
+            "Map SessionPrep group colors to the nearest color in your template's project palette "
+            "in Mix Template mode, or add exact SessionPrep group colors in Blank Project mode."
         ),
     ),
 )
@@ -693,9 +693,9 @@ _ARDOUR_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
         default=True,
         label="Enable Blank Project Choice",
         description=(
-            "Expose a built-in zero-template 'Blank Ardour Project' target that synthesizes "
-            "a complete Ardour 7/8/9 .ardour session from scratch with AudioBus + RouteGroup pairs "
-            "auto-created from active SessionPrep groups."
+            "Expose a built-in zero-template 'Blank Ardour Project' target that creates "
+            "a fresh Ardour 7/8/9 .ardour session from scratch with subgroup buses and track "
+            "groups auto-created from active SessionPrep groups."
         ),
     ),
     ParamSpec(
@@ -705,8 +705,8 @@ _ARDOUR_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
         label="Track Gain Method",
         description=(
             "How pre-insert track gain is applied to Ardour audio tracks when Session Gain Staging "
-            "is Preserve Mix or Unity: native Region Gain (AudioRegion scale-amplitude, zero insert "
-            "slots, default) or built-in Pre-Insert Trim (Input Trim, \u00b120.0 dB, pre-Slot 1)."
+            "is Preserve Mix or Unity: native Region Gain (zero insert slots, default) or built-in "
+            "Pre-Insert Trim (Input Trim, \u00b120.0 dB, pre-Slot 1)."
         ),
         choices=[_TRACK_GAIN_METHOD_CLIP, _TRACK_GAIN_METHOD_TRIM],
         choice_labels={
@@ -720,7 +720,7 @@ _ARDOUR_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
         default=True,
         label="Apply Gain to Input Trim (Bus / Track)",
         description=(
-            "Write calibrated Peak-Capped RMS gain into built-in Input Trim on active AudioBuses "
+            "Write calibrated Peak-Capped RMS gain into built-in Input Trim on active buses "
             "(and audio tracks when enabled). Uncheck to leave Input Trim at unity 0.0 dB."
         ),
         gui_hidden=True,
@@ -731,8 +731,8 @@ _ARDOUR_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
         default=True,
         label="Stage Mix Buses (Signal Flow)",
         description=(
-            "Compute and apply Signal Flow gain staging to active Ardour AudioBuses in the main "
-            "summing tree using built-in Input Trim and inverse bus faders (internal FX sends are "
+            "Compute and apply Signal Flow gain staging to active Ardour mix buses in the main "
+            "summing chain using built-in Input Trim and inverse bus faders (internal FX sends are "
             "excluded from linear main summing)."
         ),
     ),
@@ -742,8 +742,8 @@ _ARDOUR_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
         default=True,
         label="Auto-route Tracks to Folder Bus",
         description=(
-            "Automatically route each added audio track's output to its assigned AudioBus "
-            "(or RouteGroup subgroup bus) instead of Master."
+            "Automatically route each added audio track's output to its assigned subgroup bus "
+            "or group bus instead of Master."
         ),
     ),
     ParamSpec(
@@ -752,8 +752,8 @@ _ARDOUR_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
         default=True,
         label="Clean Up Unused Template Tracks",
         description=(
-            "Prune unassigned template AudioBuses, empty RouteGroups, cascading downstream buses "
-            "left with zero surviving feeders, and unused VCAs on export while preserving Master, "
+            "Remove unassigned template buses, empty track groups, empty downstream buses "
+            "with no audio feeding them, and unused VCAs on export while preserving Master, "
             "Monitor/Auditioner routes, FX return buses, and active parallel sends."
         ),
     ),
@@ -763,8 +763,8 @@ _ARDOUR_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
         default=True,
         label="Apply Track Colors from SessionPrep Groups",
         description=(
-            "Write SessionPrep group RGB colors directly onto created Ardour audio tracks and "
-            "Blank Project AudioBus / RouteGroup pairs."
+            "Apply SessionPrep group colors onto newly created Ardour audio tracks and "
+            "Blank Project buses and track groups."
         ),
     ),
 )

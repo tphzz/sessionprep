@@ -35,10 +35,11 @@ class DualMonoDetector(TrackDetector):
             "<b>INFO</b> – Left and right are identical."
             "<br/><br/>"
             "<b>Interpretation</b><br/>"
-            "A dual-mono file carries the same content on both channels, "
-            "wasting storage and bandwidth. It may be intentional (mono source "
-            "panned center) or indicate a routing error. Consider exporting as "
-            "a mono file."
+            "A dual-mono file carries the same mono signal on both channels, "
+            "using stereo tracks and stereo plugin processing unnecessarily. "
+            "It may be a mono source bounced as stereo or a routing oversight. "
+            "Collapse it to a mono track in Phase 1 Track Layout to keep your "
+            "mixer clean and save CPU."
         )
 
     def configure(self, config):

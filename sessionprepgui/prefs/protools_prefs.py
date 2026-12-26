@@ -128,7 +128,7 @@ _PROTOOLS_TEMPLATES_SPEC = ParamSpec(
             "Configures the Pro Tools mix templates offered in Phase 3 Session Assembly. "
             "Set an explicit .ptxt path, or leave Template Path empty on Windows/macOS to "
             "auto-resolve ~/Documents/Pro Tools/Session Templates/<Template Group>/<Name>.ptxt. "
-            "Fader Ceiling (dB) caps leaf and bus fader staging (0.0 to +12.0 dB, default +12.0 dB)."
+            "Fader Ceiling (dB) caps track and bus fader levels (0.0 to +12.0 dB, default +12.0 dB)."
         ),
         when_to_adjust=(
             "Add one row for each Pro Tools mix template you routinely start sessions from.",
@@ -136,8 +136,8 @@ _PROTOOLS_TEMPLATES_SPEC = ParamSpec(
             "Set Template Group (Col 4) for automatic ~/Documents/Pro Tools/Session Templates resolution or PTSL.",
         ),
         interactions=(
-            "Templates containing a supported gain plugin on Slot A can also act as donors "
-            "during Offline .ptx creation.",
+            "Templates with a supported gain plugin on Slot A supply their existing trim settings "
+            "automatically during Offline .ptx creation.",
             "Enable Blank Project Choice above adds a zero-template 'Blank Pro Tools Project' target (+12.0 dB default ceiling).",
         ),
         impact_scope="phase3",
@@ -589,8 +589,9 @@ def install_protools_trim_plugin_wiring(
             base = base_labels.get(pid, pid)
             banner_label.setText(
                 f"\u26a0 {base} was not found in the local Pro Tools AAX plugin cache. "
-                "Your saved setting is preserved; donor-free Slot A auto-insertion will be skipped "
-                "unless the template provides a donor. Choose an installed plugin or click Reset to revert."
+                "Your saved setting is preserved; automatic Slot A insertion will be skipped "
+                "unless your template already includes that plugin. Choose an installed plugin "
+                "or click Reset to revert."
             )
             banner.setVisible(True)
             combo.setStyleSheet(_TRIM_WARNING_COMBO_STYLE)

@@ -240,8 +240,8 @@ class PeakCappedRmsProcessor(AudioProcessor):
                 key="force_peak", type=str, default="",
                 label="Force peak pattern",
                 description=(
-                    "Optional regex for track names that always target the peak ceiling "
-                    "(e.g. kick|snare|tom)."
+                    "Optional track-name pattern that always targets the peak ceiling "
+                    "(separate multiple keywords with |, e.g. kick|snare|tom)."
                 ),
             ),
         ]
