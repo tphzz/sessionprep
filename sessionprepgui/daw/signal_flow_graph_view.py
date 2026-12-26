@@ -10,6 +10,7 @@ from PySide6.QtCore import QEvent, QPointF, QRect, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
+    QCursor,
     QFocusEvent,
     QFont,
     QFontMetrics,
@@ -69,6 +70,8 @@ from .signal_flow_node_popover import (
 )
 
 _HOVER_POPOVER_DELAY_MS = 400
+_HOVER_DISMISS_GRACE_MS = 240
+_POPOVER_LEAVE_GRACE_MS = 140
 _ZOOM_MIN = 0.45
 _ZOOM_MAX = 1.85
 _ZOOM_STEP = 1.15
@@ -229,7 +232,7 @@ def _leaf_metric_lines(
         net_txt, net_col = base_net, "#bbbbbb"
     elif abs(expected_shift) >= 0.05 and abs(net_val - expected_shift) <= 0.15:
         net_txt, net_col = f"{base_net} \u2713", COLORS["information"]
-    elif abs(net_val) <= 0.15:
+    elif abs(expected_shift) < 0.05 and abs(net_val) <= 0.15:
         net_txt, net_col = f"{base_net} \u2713", COLORS["clean"]
     else:
         net_txt, net_col = f"{base_net} \u25b2", COLORS["attention"]
@@ -710,15 +713,23 @@ class SignalFlowGraphView(QWidget):
         self._selected_node: str | None = None
         self._hovered_node: str | None = None
         self._pending_popover_node: str | None = None
+        self._popover_reported_visible = False
         self._card_items: dict[str, _NodeCardItem] = {}
         self._edge_items: list[tuple[tuple[str, str], bool, QGraphicsPathItem, QGraphicsItem]] = []
         self._audio_subtitle_item: QGraphicsSimpleTextItem | None = None
 
         self._hover_popover = GraphNodeHoverPopover(self)
+        self._hover_popover.pin_requested.connect(self._on_card_clicked)
+        self._hover_popover.edit_requested.connect(self._on_card_double_clicked)
+        self._hover_popover.hover_changed.connect(self._on_popover_hover_changed)
         self._hover_timer = QTimer(self)
         self._hover_timer.setSingleShot(True)
         self._hover_timer.setInterval(_HOVER_POPOVER_DELAY_MS)
         self._hover_timer.timeout.connect(self._on_hover_timer_timeout)
+        self._dismiss_timer = QTimer(self)
+        self._dismiss_timer.setSingleShot(True)
+        self._dismiss_timer.setInterval(_HOVER_DISMISS_GRACE_MS)
+        self._dismiss_timer.timeout.connect(self._on_dismiss_timer_timeout)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -732,8 +743,8 @@ class SignalFlowGraphView(QWidget):
         self.view.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.view.zoom_changed.connect(self._on_view_zoom_changed)
         self.view.interaction_started.connect(self.dismiss_hover_popover)
-        self.view.horizontalScrollBar().valueChanged.connect(lambda _v: self.dismiss_hover_popover())
-        self.view.verticalScrollBar().valueChanged.connect(lambda _v: self.dismiss_hover_popover())
+        self.view.horizontalScrollBar().valueChanged.connect(self.dismiss_hover_popover)
+        self.view.verticalScrollBar().valueChanged.connect(self.dismiss_hover_popover)
         self.view.node_focus_changed.connect(self._on_focus_changed)
         self.view.node_activated.connect(self._on_node_activated)
         self.view.selection_cleared.connect(self._on_view_selection_cleared)
@@ -744,27 +755,17 @@ class SignalFlowGraphView(QWidget):
         if isinstance(app, QApplication):
             app.applicationStateChanged.connect(self._on_app_state_changed)
             app.focusWindowChanged.connect(self._on_focus_window_changed)
-            self.destroyed.connect(self._disconnect_app_signals)
-
-    def _disconnect_app_signals(self) -> None:
-        app = QApplication.instance()
-        if not isinstance(app, QApplication):
-            return
-        for sig, slot in (
-            (app.applicationStateChanged, self._on_app_state_changed),
-            (app.focusWindowChanged, self._on_focus_window_changed),
-        ):
-            try:
-                sig.disconnect(slot)
-            except (RuntimeError, TypeError):
-                pass
 
     def _on_app_state_changed(self, state: Qt.ApplicationState) -> None:
         if state != Qt.ApplicationState.ApplicationActive:
             self.dismiss_hover_popover()
 
     def _on_focus_window_changed(self, window: Any) -> None:
-        if window is None or window is not self.window():
+        if window is not None and window is self._hover_popover.windowHandle():
+            return
+        host = self.window()
+        host_handle = host.windowHandle() if host is not None else None
+        if window is None or (host_handle is not None and window is not host_handle):
             self.dismiss_hover_popover()
 
     def _build_zoom_bar(self) -> QWidget:
@@ -818,17 +819,49 @@ class SignalFlowGraphView(QWidget):
         return self._hover_popover.isVisible()
 
     def dismiss_hover_popover(self) -> None:
-        """Stop pending hover timer and hide any visible graph node explanation popover."""
+        """Stop pending hover/dismiss timers and hide any visible graph node explanation popover."""
         self._hover_timer.stop()
+        self._dismiss_timer.stop()
         self._pending_popover_node = None
-        was_visible = self._hover_popover.isVisible()
+        was_visible = self._popover_reported_visible or self._hover_popover.isVisible()
+        self._popover_reported_visible = False
         self._hover_popover.dismiss()
         if was_visible:
             self.hover_popover_visibility_changed.emit(False)
 
+    def _schedule_popover_dismiss(self, delay_ms: int = _HOVER_DISMISS_GRACE_MS) -> None:
+        if not self._hover_popover.isVisible():
+            self._hover_timer.stop()
+            self._pending_popover_node = None
+            return
+        self._dismiss_timer.start(delay_ms)
+
+    def _on_popover_hover_changed(self, hovered: bool) -> None:
+        if hovered:
+            self._dismiss_timer.stop()
+        elif self._hovered_node != self._hover_popover.current_node:
+            self._schedule_popover_dismiss(_POPOVER_LEAVE_GRACE_MS)
+
+    def _on_dismiss_timer_timeout(self) -> None:
+        if not self._hover_popover.isVisible():
+            return
+        cur = self._hover_popover.current_node
+        if self._hover_popover.is_hovered or (cur is not None and self._hovered_node == cur):
+            return
+        if self._hover_popover.frameGeometry().contains(QCursor.pos()):
+            self._dismiss_timer.start(_POPOVER_LEAVE_GRACE_MS)
+            return
+        self.dismiss_hover_popover()
+        self._apply_highlight(self._active_highlight_node())
+
     def event(self, event: QEvent) -> bool:
-        if event.type() in (QEvent.Type.WindowDeactivate, QEvent.Type.Leave):
+        if event.type() == QEvent.Type.WindowDeactivate:
             self.dismiss_hover_popover()
+        elif event.type() == QEvent.Type.Leave:
+            if self._hover_popover.isVisible():
+                self._schedule_popover_dismiss()
+            else:
+                self.dismiss_hover_popover()
         return super().event(event)
 
     def hideEvent(self, event: QHideEvent) -> None:
@@ -856,6 +889,7 @@ class SignalFlowGraphView(QWidget):
             return
         anchor_rect = self._card_global_rect(card)
         self._hover_popover.show_for_node(name, card.explanation, anchor_rect, anchor_widget=self.view)
+        self._popover_reported_visible = True
         self.hover_popover_visibility_changed.emit(True)
 
     def audio_tracks_subtitle_text(self) -> str:
@@ -989,7 +1023,11 @@ class SignalFlowGraphView(QWidget):
         self.scene.setSceneRect(0.0, 0.0, layout.canvas_width, layout.canvas_height + y_offset)
 
     def _active_highlight_node(self) -> str | None:
-        return self._hovered_node if self._hovered_node is not None else self._selected_node
+        if self._hovered_node is not None:
+            return self._hovered_node
+        if self._hover_popover.isVisible() and self._hover_popover.current_node is not None:
+            return self._hover_popover.current_node
+        return self._selected_node
 
     def _on_card_clicked(self, name: str) -> None:
         self.dismiss_hover_popover()
@@ -999,13 +1037,26 @@ class SignalFlowGraphView(QWidget):
         if name == self._hovered_node:
             return
         self._hovered_node = name
+        if name is None:
+            self._hover_timer.stop()
+            self._pending_popover_node = None
+            if self._hover_popover.isVisible():
+                self._schedule_popover_dismiss()
+            else:
+                self._apply_highlight(self._active_highlight_node())
+            return
+        self._dismiss_timer.stop()
+        if self._hover_popover.isVisible() and self._hover_popover.current_node == name:
+            self._apply_highlight(self._active_highlight_node())
+            return
         self.dismiss_hover_popover()
         self._apply_highlight(self._active_highlight_node())
-        if name is not None and self.isVisible():
+        if self.isVisible():
             self._pending_popover_node = name
             self._hover_timer.start()
 
     def _on_card_double_clicked(self, name: str) -> None:
+        self._hovered_node = None
         self.dismiss_hover_popover()
         self.select_node(name, emit=True)
         if self._staging_enabled and self._graph is not None:

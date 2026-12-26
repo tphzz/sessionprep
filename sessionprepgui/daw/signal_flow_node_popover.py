@@ -8,7 +8,8 @@ import html
 import math
 from typing import Any
 
-from PySide6.QtCore import QPoint, QRect, Qt
+from PySide6.QtCore import QEvent, QPoint, QRect, Qt, Signal
+from PySide6.QtGui import QEnterEvent
 from PySide6.QtWidgets import QApplication, QFrame, QLabel, QVBoxLayout, QWidget
 
 from ..theme import COLORS, FILE_COLOR_PEAK_CAPPED, FILE_COLOR_RMS_TARGET
@@ -29,8 +30,23 @@ from .signal_flow_leaf import (
 # WCAG AA (>= 4.5:1) red on #2b2b2b popover surface (6.16:1 contrast ratio).
 POPOVER_RED = "#ff8888"
 POPOVER_MAX_WIDTH = 380
+TABLE_POPOVER_MAX_WIDTH = 430
 _POPOVER_BG = "#2b2b2b"
+_TABLE_POPOVER_BG = "#202226"
 _POPOVER_BORDER = "#4a4a4a"
+_TABLE_POPOVER_BORDER = "#48505a"
+
+
+@dataclass(frozen=True, slots=True)
+class TableBreakdownCard:
+    """Styled rich breakdown card shown when hovering TIER 0 Fader or Net Δ table cells."""
+
+    title: str
+    detail_lines: tuple[str, ...]
+    summary_line: str
+    summary_color: str
+    accent_color: str
+    plain_text: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,6 +72,7 @@ class GraphNodeExplanation:
     equation_lines: tuple[str, ...]
     footer: str
     plain_text: str
+    footer_actions: tuple[tuple[str, str], ...] = ()
 
 
 def _fmt_pair(pk: Any, rms: Any, rms_off: float) -> str:
@@ -102,6 +119,8 @@ def _compose_explanation(
     rows: list[PopoverRow],
     equation_lines: list[str],
     footer: str,
+    *,
+    footer_actions: tuple[tuple[str, str], ...] = (),
 ) -> GraphNodeExplanation:
     plain_parts = [f"{title} [{badge}]" if badge else title]
     if subtitle:
@@ -121,6 +140,7 @@ def _compose_explanation(
         equation_lines=tuple(equation_lines),
         footer=footer,
         plain_text="\n".join(plain_parts),
+        footer_actions=footer_actions,
     )
 
 
@@ -142,7 +162,7 @@ def _leaf_net_row(
     expected = ctx.shift_summary.total_uniform_shift_db if ctx.shift_summary.is_shifted else ctx.leaf_shift_db
     if abs(expected) >= 0.05 and abs(net_val - expected) <= 0.15:
         return PopoverRow("Net \u0394", f"{base} \u2713 (matches uniform TIER 0 shift)", COLORS["information"], bold=True)
-    if abs(net_val) <= 0.15:
+    if abs(expected) < 0.05 and abs(net_val) <= 0.15:
         return PopoverRow("Net \u0394", f"{base} \u2713 (mix balance preserved)", COLORS["clean"], bold=True)
     return PopoverRow("Net \u0394", f"{base} \u25b2 (differs from {format_db(expected, signed=True)})", COLORS["attention"], bold=True)
 
@@ -265,6 +285,7 @@ def _explain_leaf_node(
         eq_lines.append(f"Strip Silence: {meta.strip_summary}")
     return _compose_explanation(
         node_name, badge, badge_col, accent, subtitle, rows, eq_lines, "Click to pin path trace",
+        footer_actions=(("pin", "Click to pin path trace"),),
     )
 
 
@@ -350,16 +371,15 @@ def _explain_bus_node(
         )
     unsim = _bus_unsimulated_inserts(node)
     if unsim:
-        eq_lines.append("Unsimulated template inserts: " + ", ".join(unsim[:3]) + (f" (+{len(unsim) - 3})" if len(unsim) > 3 else ""))
-    footer = (
-        "Double-click to edit bus fader override \u00b7 Click to trace path"
-        if staged
-        else "Click to trace path"
+        extra = f" (+{len(unsim) - 3})" if len(unsim) > 3 else ""
+        eq_lines.append("Unsimulated template inserts: " + ", ".join(unsim[:3]) + extra)
+    footer = "Double-click to edit bus fader override \u00b7 Click to trace path" if staged else "Click to trace path"
+    actions: tuple[tuple[str, str], ...] = (
+        (("pin", "Click to pin path trace"), ("edit", "Edit bus fader override")) if staged
+        else (("pin", "Click to pin path trace"),)
     )
-    return _compose_explanation(
-        node_name, badge, badge_col, accent, f"{node.get('track_type', 'Bus')} \u00b7 Staged Bus" if staged else str(node.get("track_type", "Bus")),
-        rows, eq_lines, footer,
-    )
+    sub = f"{node.get('track_type', 'Bus')} \u00b7 Staged Bus" if staged else str(node.get("track_type", "Bus"))
+    return _compose_explanation(node_name, badge, badge_col, accent, sub, rows, eq_lines, footer, footer_actions=actions)
 
 
 def _explain_terminal_node(
@@ -388,10 +408,17 @@ def _explain_terminal_node(
         _bus_feeders_line(node),
         "Terminal mix bus trims the full summed mix to target headroom before mix-bus inserts; no inverse fader compensation is needed because all stems are already combined.",
     ]
+    can_edit = ctx.staging_enabled and bool(node.get("staged"))
+    actions: tuple[tuple[str, str], ...] = (
+        (("pin", "Click to pin path trace"), ("edit", "Override fader"))
+        if can_edit
+        else (("pin", "Click to pin path trace"),)
+    )
     return _compose_explanation(
         node_name, "TERMINAL", COLORS["information"], COLORS["information"],
         "Terminal Mix Bus", rows, eq_lines,
-        "Double-click to override fader \u00b7 Click to trace path" if ctx.staging_enabled else "Click to trace path",
+        "Double-click to override fader \u00b7 Click to trace path" if can_edit else "Click to trace path",
+        footer_actions=actions,
     )
 
 
@@ -424,6 +451,7 @@ def _explain_exempt_or_folder_node(
         node_name, "POST-TERM" if is_exempt else "PASSTHROUGH", COLORS["metadata"], "#7a8490",
         "Post-Terminal Bus (Exempt)" if is_exempt else str(node.get("track_type", "Folder / Bus")),
         rows, [_bus_feeders_line(node), note], "Click to trace path",
+        footer_actions=(("pin", "Click to pin path trace"),),
     )
 
 
@@ -445,6 +473,7 @@ def _explain_master_node(
     eq_lines = [_bus_feeders_line(node), "Master output is measured for peak/RMS verification and never altered on Create."]
     return _compose_explanation(
         node_name, badge, COLORS["metadata"], out_col, "Master Output", rows, eq_lines, "Click to trace path",
+        footer_actions=(("pin", "Click to pin path trace"),),
     )
 
 
@@ -495,6 +524,99 @@ def build_graph_node_explanation(
     return _explain_bus_node(node_name, node_dict, render_ctx)
 
 
+def build_leaf_fader_breakdown_card(
+    node: Mapping[str, Any],
+    meta: LeafTrackMeta | None,
+    ctx: LeafRenderContext,
+) -> TableBreakdownCard:
+    """Build a styled rich breakdown card for Signal Flow Table Fader and Net Δ hover tooltips."""
+    eff_fdr = 0.0 if ctx.gain_staging_off else safe_float(node.get("recommended_fader_db"))
+    net_val = 0.0 if ctx.gain_staging_off else safe_float(node.get("net_gain_delta_db"))
+    title = f"Effective fader: {format_db(eff_fdr, signed=True)}"
+
+    if ctx.ignore_balance:
+        unity_lines: tuple[str, ...] = ("Unity mode: track fader held at 0.0 dB (no inverse fader shift).",)
+        summary_line = f"Net track \u0394: {format_db(net_val, signed=True)} (unity faders)"
+        return TableBreakdownCard(
+            title=title,
+            detail_lines=unity_lines,
+            summary_line=summary_line,
+            summary_color="#bbbbbb",
+            accent_color="#7a8490",
+            plain_text="Unity mode: track fader held at 0.0 dB.",
+        )
+
+    raw_lines = build_leaf_fader_breakdown_lines(
+        node, meta, ctx.shift_summary, daw_mode=ctx.daw_mode, gain_mode=ctx.gain_mode,
+    )
+    detail_lines: tuple[str, ...] = tuple(
+        ln for ln in raw_lines
+        if not ln.startswith("Effective track fader:") and not ln.startswith("Net track delta:")
+    )
+    expected = ctx.shift_summary.total_uniform_shift_db if ctx.shift_summary.is_shifted else ctx.leaf_shift_db
+    is_relaxed = meta is not None and meta.outlier_relaxed_db >= 0.05
+    if abs(expected) >= 0.05 and abs(net_val - expected) <= 0.15:
+        summary_line = (
+            f"Net track \u0394: {format_db(net_val, signed=True)} \u2713 "
+            "(uniform across TIER 0 \u2014 relative balance preserved)"
+        )
+        summary_color = "#78b7ff"
+        accent_color = COLORS["attention"] if is_relaxed else COLORS["information"]
+    elif abs(expected) < 0.05 and abs(net_val) <= 0.15:
+        summary_line = f"Net track \u0394: {format_db(net_val, signed=True)} \u2713 (relative balance preserved)"
+        summary_color = COLORS["clean"]
+        accent_color = COLORS["clean"]
+    else:
+        summary_line = (
+            f"Net track \u0394: {format_db(net_val, signed=True)} \u25b2 "
+            f"(differs from {format_db(expected, signed=True)} TIER 0 baseline)"
+        )
+        summary_color = COLORS["attention"]
+        accent_color = COLORS["attention"]
+    return TableBreakdownCard(
+        title=title,
+        detail_lines=detail_lines,
+        summary_line=summary_line,
+        summary_color=summary_color,
+        accent_color=accent_color,
+        plain_text="\n".join(raw_lines),
+    )
+
+
+def _render_table_breakdown_html(card: TableBreakdownCard) -> str:
+    title_html = (
+        f"<div style='color:#ffffff; font-weight:bold; font-size:9pt; margin-bottom:4px;'>"
+        f"{html.escape(card.title)}</div>"
+    )
+    details_html = "".join(
+        f"<div style='color:#cccccc; font-size:8.3pt; margin-bottom:2px;'>{html.escape(line)}</div>"
+        for line in card.detail_lines
+    )
+    summary_html = (
+        f"<table width='100%' cellspacing='0' cellpadding='0' style='margin-top:5px;'>"
+        f"<tr><td style='border-top:1px solid #3a4048; padding-top:5px; "
+        f"color:{card.summary_color}; font-weight:bold; font-size:8.3pt;'>"
+        f"{html.escape(card.summary_line)}</td></tr></table>"
+        if card.summary_line
+        else ""
+    )
+    return f"<div style='margin:0;'>{title_html}{details_html}{summary_html}</div>"
+
+
+def _render_footer_html(exp: GraphNodeExplanation) -> str:
+    if exp.footer_actions:
+        link_css = "color:#78b7ff; text-decoration:none;"
+        parts = [
+            f"<a href='{html.escape(href)}' style='{link_css}'>{html.escape(label)}</a>"
+            for href, label in exp.footer_actions
+        ]
+        sep = " <span style='color:#666666;'>&middot;</span> "
+        return f"<div style='font-size:8pt; margin-top:6px;'>{sep.join(parts)}</div>"
+    if not exp.footer:
+        return ""
+    return f"<div style='color:#78b7ff; font-size:7.8pt; margin-top:6px;'>{html.escape(exp.footer)}</div>"
+
+
 def _render_explanation_html(exp: GraphNodeExplanation) -> str:
     badge_html = (
         f"<span style='color:{exp.badge_color}; font-weight:bold; font-size:8pt;'>{html.escape(exp.badge)}</span>"
@@ -529,22 +651,102 @@ def _render_explanation_html(exp: GraphNodeExplanation) -> str:
             for line in exp.equation_lines
         )
         eq_html = f"<div style='border-top:1px solid #3c3c3c; margin-top:6px; padding-top:5px; font-size:8pt;'>{items}</div>"
-    foot = (
-        f"<div style='color:#78b7ff; font-size:7.8pt; margin-top:6px;'>{html.escape(exp.footer)}</div>"
-        if exp.footer
-        else ""
-    )
+    foot = _render_footer_html(exp)
     return f"<div style='margin:0;'>{header}{sub}{tbl}{eq_html}{foot}</div>"
 
 
-class GraphNodeHoverPopover(QFrame):
-    """Non-activating, mouse-transparent rich math inspector popover anchored beside a DAG node card."""
+class TableBreakdownPopover(QFrame):
+    """Non-activating, styled dark hover card anchored to a Signal Flow Table cell."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent, Qt.WindowType.ToolTip | Qt.WindowType.FramelessWindowHint)
-        self.setObjectName("sfNodeHoverPopover")
+        super().__init__(
+            parent,
+            Qt.WindowType.ToolTip | Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowDoesNotAcceptFocus,
+        )
+        self.setObjectName("sfTableBreakdownPopover")
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setMaximumWidth(TABLE_POPOVER_MAX_WIDTH)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(12, 9, 12, 9)
+        lay.setSpacing(0)
+        self._body = QLabel("")
+        self._body.setWordWrap(True)
+        self._body.setTextFormat(Qt.TextFormat.RichText)
+        self._body.setMaximumWidth(TABLE_POPOVER_MAX_WIDTH - 28)
+        self._body.setStyleSheet("border: none; background: transparent; color: #dddddd;")
+        lay.addWidget(self._body)
+        self._current_plain: str = ""
+
+    @property
+    def plain_text(self) -> str:
+        return self._current_plain
+
+    def _compute_placement(self, cell_rect: QRect, avail: QRect) -> QPoint:
+        w, h = self.width(), self.height()
+        x = max(avail.left(), min(cell_rect.left(), avail.right() - w + 1))
+        below_y = cell_rect.bottom() + 4
+        above_y = cell_rect.top() - h - 4
+        if below_y + h <= avail.bottom() + 1:
+            return QPoint(x, max(avail.top(), below_y))
+        if above_y >= avail.top():
+            return QPoint(x, above_y)
+        return QPoint(x, max(avail.top(), min(below_y, avail.bottom() - h + 1)))
+
+    def show_for_cell(
+        self,
+        card: TableBreakdownCard,
+        cell_rect: QRect,
+        *,
+        anchor_widget: QWidget | None = None,
+    ) -> None:
+        """Show styled breakdown card anchored below/above *cell_rect* (global screen coords)."""
+        self._current_plain = card.plain_text
+        self.setStyleSheet(
+            f"QFrame#sfTableBreakdownPopover {{ background-color: {_TABLE_POPOVER_BG}; "
+            f"border: 1px solid {_TABLE_POPOVER_BORDER}; border-left: 3px solid {card.accent_color}; "
+            f"border-radius: 3px; }}"
+        )
+        self._body.setText(_render_table_breakdown_html(card))
+        fm = self._body.fontMetrics()
+        widest = max(
+            (fm.horizontalAdvance(t) for t in (card.title, *card.detail_lines, card.summary_line) if t),
+            default=260,
+        )
+        body_w = max(260, min(TABLE_POPOVER_MAX_WIDTH - 28, widest + 16))
+        self._body.setFixedWidth(body_w)
+        self.adjustSize()
+        screen = (
+            QApplication.screenAt(cell_rect.center())
+            or (anchor_widget.screen() if anchor_widget is not None else None)
+            or QApplication.primaryScreen()
+        )
+        if screen is not None:
+            pos = self._compute_placement(cell_rect, screen.availableGeometry())
+        else:
+            pos = QPoint(cell_rect.left(), cell_rect.bottom() + 4)
+        self.move(pos)
+        self.show()
+
+    def dismiss(self) -> None:
+        if self.isVisible():
+            self.hide()
+
+
+class GraphNodeHoverPopover(QFrame):
+    """Non-activating rich math inspector popover with clickable path-trace/edit footer actions."""
+
+    pin_requested = Signal(str)
+    edit_requested = Signal(str)
+    hover_changed = Signal(bool)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(
+            parent,
+            Qt.WindowType.ToolTip | Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowDoesNotAcceptFocus,
+        )
+        self.setObjectName("sfNodeHoverPopover")
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setMaximumWidth(POPOVER_MAX_WIDTH)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(11, 9, 11, 9)
@@ -552,11 +754,16 @@ class GraphNodeHoverPopover(QFrame):
         self._body = QLabel("")
         self._body.setWordWrap(True)
         self._body.setTextFormat(Qt.TextFormat.RichText)
+        self._body.setTextInteractionFlags(Qt.TextInteractionFlag.LinksAccessibleByMouse)
+        self._body.setOpenExternalLinks(False)
         self._body.setMaximumWidth(POPOVER_MAX_WIDTH - 22)
         self._body.setStyleSheet("border: none; background: transparent; color: #dddddd;")
+        self._body.linkActivated.connect(self._on_link_activated)
+        self._body.linkHovered.connect(self._on_link_hovered)
         lay.addWidget(self._body)
         self._current_node: str | None = None
         self._current_plain: str = ""
+        self._hovered = False
 
     @property
     def current_node(self) -> str | None:
@@ -565,6 +772,35 @@ class GraphNodeHoverPopover(QFrame):
     @property
     def plain_text(self) -> str:
         return self._current_plain
+
+    @property
+    def is_hovered(self) -> bool:
+        return self._hovered
+
+    def _on_link_hovered(self, href: str) -> None:
+        self._body.setCursor(Qt.CursorShape.PointingHandCursor if href else Qt.CursorShape.ArrowCursor)
+
+    def _on_link_activated(self, href: str) -> None:
+        node = self._current_node
+        if not node:
+            return
+        if href == "edit":
+            self.edit_requested.emit(node)
+        else:
+            self.pin_requested.emit(node)
+        if self.isVisible():
+            self.dismiss()
+
+    def enterEvent(self, event: QEnterEvent) -> None:
+        self._hovered = True
+        self.hover_changed.emit(True)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event: QEvent) -> None:
+        self._hovered = False
+        self._body.setCursor(Qt.CursorShape.ArrowCursor)
+        self.hover_changed.emit(False)
+        super().leaveEvent(event)
 
     def _compute_placement(self, anchor_rect: QRect, avail: QRect) -> QPoint:
         w, h = self.width(), self.height()
@@ -618,5 +854,7 @@ class GraphNodeHoverPopover(QFrame):
     def dismiss(self) -> None:
         """Hide popover cleanly without disturbing focus."""
         self._current_node = None
+        self._hovered = False
+        self._body.setCursor(Qt.CursorShape.ArrowCursor)
         if self.isVisible():
             self.hide()

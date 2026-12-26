@@ -7,8 +7,8 @@ import html
 import math
 from typing import Any
 
-from PySide6.QtCore import QEvent, QLocale, QPoint, QPointF, QRectF, QSize, Qt, Signal
-from PySide6.QtGui import QBrush, QColor, QHideEvent, QKeyEvent, QKeySequence, QPainter, QPalette, QPen, QResizeEvent, QShortcut
+from PySide6.QtCore import QEvent, QLocale, QPoint, QPointF, QRect, QRectF, QSize, Qt, Signal
+from PySide6.QtGui import QBrush, QColor, QHelpEvent, QHideEvent, QHoverEvent, QKeyEvent, QKeySequence, QMouseEvent, QPainter, QPalette, QPen, QResizeEvent, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -31,6 +31,7 @@ from PySide6.QtWidgets import (
     QTableWidget,
     QTableWidgetItem,
     QToolButton,
+    QToolTip,
     QVBoxLayout,
     QWidget,
 )
@@ -49,6 +50,11 @@ from .capabilities import (
     format_stale_reasons_short,
 )
 from .signal_flow_graph_view import SignalFlowGraphView
+from .signal_flow_node_popover import (
+    TableBreakdownCard,
+    TableBreakdownPopover,
+    build_leaf_fader_breakdown_card,
+)
 from .signal_flow_leaf import (
     LeafRenderContext,
     LeafTrackMeta,
@@ -118,6 +124,7 @@ _PILL_POPOVER_MAX_W = 360
 _TABLE_COL_COUNT = 10
 _OUTLIER_COL = 8
 _NOTES_COL = 9
+_RICH_BREAKDOWN_ROLE = int(Qt.ItemDataRole.UserRole) + 7
 
 
 class _ControlsBarWidget(QWidget):
@@ -924,7 +931,9 @@ def _collect_unsimulated_inserts(graph_dict: dict[str, Any]) -> tuple[list[str],
 
 
 class _SignalFlowTableWidget(QTableWidget):
-    """Signal Flow table that toggles TIER 0 on Space/Enter without leaking Space to playback."""
+    """Signal Flow table with TIER 0 keyboard toggle and styled rich Fader / Net Δ hover card."""
+
+    breakdown_popover_visibility_changed = Signal(bool)
 
     def __init__(
         self,
@@ -938,12 +947,129 @@ class _SignalFlowTableWidget(QTableWidget):
         super().__init__(rows, cols, parent)
         self._on_tier0_toggle = on_tier0_toggle
         self._tier0_row_getter = tier0_row_getter
+        self.breakdown_popover = TableBreakdownPopover(self)
+        self._popover_cell: tuple[int, int] | None = None
+        self._app_filter_installed = False
+        self.viewport().setMouseTracking(True)
+        self.verticalScrollBar().valueChanged.connect(self.dismiss_breakdown_popover)
+        self.horizontalScrollBar().valueChanged.connect(self.dismiss_breakdown_popover)
+        app = QApplication.instance()
+        if isinstance(app, QApplication):
+            app.applicationStateChanged.connect(self._on_app_state_changed)
+
+    def _install_app_filter(self) -> None:
+        if self._app_filter_installed:
+            return
+        app = QApplication.instance()
+        if isinstance(app, QApplication):
+            app.installEventFilter(self)
+            self._app_filter_installed = True
+
+    def _remove_app_filter(self) -> None:
+        if not self._app_filter_installed:
+            return
+        app = QApplication.instance()
+        if isinstance(app, QApplication):
+            app.removeEventFilter(self)
+        self._app_filter_installed = False
+
+    def _on_app_state_changed(self, state: Qt.ApplicationState) -> None:
+        if state != Qt.ApplicationState.ApplicationActive:
+            self.dismiss_breakdown_popover()
+
+    def dismiss_breakdown_popover(self) -> None:
+        was_visible = self.breakdown_popover.isVisible() or self._app_filter_installed
+        self._remove_app_filter()
+        self._popover_cell = None
+        self.breakdown_popover.dismiss()
+        if was_visible:
+            self.breakdown_popover_visibility_changed.emit(False)
 
     def _on_tier0_row(self) -> bool:
         t0 = self._tier0_row_getter()
         return t0 is not None and self.currentRow() == t0
 
+    def _show_cell_breakdown_if_available(self, pos: QPoint) -> bool:
+        idx = self.indexAt(pos)
+        if not idx.isValid():
+            self.dismiss_breakdown_popover()
+            return False
+        item = self.item(idx.row(), idx.column())
+        card = item.data(_RICH_BREAKDOWN_ROLE) if item is not None else None
+        if not isinstance(card, TableBreakdownCard):
+            self.dismiss_breakdown_popover()
+            return False
+        vrect = self.visualRect(idx)
+        cell_rect = QRect(
+            self.viewport().mapToGlobal(vrect.topLeft()),
+            self.viewport().mapToGlobal(vrect.bottomRight()),
+        )
+        QToolTip.hideText()
+        self._popover_cell = (idx.row(), idx.column())
+        self.breakdown_popover.show_for_cell(card, cell_rect, anchor_widget=self)
+        self._install_app_filter()
+        self.breakdown_popover_visibility_changed.emit(True)
+        return True
+
+    def _point_inside_anchored_cell(self, global_pos: QPoint) -> bool:
+        vp = self.viewport()
+        vp_pos = vp.mapFromGlobal(global_pos)
+        if not vp.rect().contains(vp_pos):
+            return False
+        idx = self.indexAt(vp_pos)
+        return idx.isValid() and (idx.row(), idx.column()) == self._popover_cell
+
+    def eventFilter(self, watched: Any, event: QEvent) -> bool:
+        if not self.breakdown_popover.isVisible():
+            return super().eventFilter(watched, event)
+        ev_type = event.type()
+        if ev_type == QEvent.Type.MouseMove and isinstance(event, QMouseEvent):
+            if not self._point_inside_anchored_cell(event.globalPosition().toPoint()):
+                self.dismiss_breakdown_popover()
+        elif ev_type == QEvent.Type.HoverMove and isinstance(event, QHoverEvent):
+            if not self._point_inside_anchored_cell(event.globalPosition().toPoint()):
+                self.dismiss_breakdown_popover()
+        elif ev_type in (QEvent.Type.Enter, QEvent.Type.HoverEnter):
+            if (
+                isinstance(watched, QWidget)
+                and watched is not self.viewport()
+                and self.viewport().isAncestorOf(watched)
+            ):
+                self.dismiss_breakdown_popover()
+        elif ev_type in (
+            QEvent.Type.MouseButtonPress,
+            QEvent.Type.Wheel,
+            QEvent.Type.KeyPress,
+        ):
+            self.dismiss_breakdown_popover()
+        elif ev_type == QEvent.Type.WindowDeactivate and watched is self.window():
+            self.dismiss_breakdown_popover()
+        elif ev_type == QEvent.Type.ToolTip and watched is not self.viewport():
+            self.dismiss_breakdown_popover()
+        return super().eventFilter(watched, event)
+
+    def viewportEvent(self, event: QEvent) -> bool:
+        ev_type = event.type()
+        if ev_type == QEvent.Type.ToolTip and isinstance(event, QHelpEvent):
+            if self._show_cell_breakdown_if_available(event.pos()):
+                event.accept()
+                return True
+        elif ev_type == QEvent.Type.MouseMove and isinstance(event, QMouseEvent):
+            if self.breakdown_popover.isVisible():
+                idx = self.indexAt(event.pos())
+                if not idx.isValid() or (idx.row(), idx.column()) != self._popover_cell:
+                    self.dismiss_breakdown_popover()
+        elif ev_type in (QEvent.Type.Leave, QEvent.Type.MouseButtonPress, QEvent.Type.Wheel):
+            self.dismiss_breakdown_popover()
+        return super().viewportEvent(event)
+
+    def hideEvent(self, event: QHideEvent) -> None:
+        self.dismiss_breakdown_popover()
+        super().hideEvent(event)
+
     def event(self, ev: QEvent) -> bool:
+        if ev.type() == QEvent.Type.WindowDeactivate:
+            self.dismiss_breakdown_popover()
         if ev.type() == QEvent.Type.ShortcutOverride and isinstance(ev, QKeyEvent):
             if ev.key() == Qt.Key.Key_Space and self._on_tier0_row():
                 ev.accept()
@@ -951,6 +1077,8 @@ class _SignalFlowTableWidget(QTableWidget):
         return super().event(ev)
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
+        if self.breakdown_popover.isVisible():
+            self.dismiss_breakdown_popover()
         if self._on_tier0_row() and event.key() in (
             Qt.Key.Key_Space,
             Qt.Key.Key_Return,
@@ -1258,6 +1386,7 @@ class SignalFlowPanel(QWidget):
 
     def hideEvent(self, event: QHideEvent) -> None:
         self._status_popover.hide()
+        self.table.dismiss_breakdown_popover()
         self.graph_view.dismiss_hover_popover()
         super().hideEvent(event)
 
@@ -1372,6 +1501,7 @@ class SignalFlowPanel(QWidget):
     def _build_content_page(self) -> QWidget:
         self.view_stack = QStackedWidget()
         self.table = self._build_table()
+        self.table.breakdown_popover_visibility_changed.connect(self._sync_esc_shortcut)
         self.graph_view = SignalFlowGraphView()
         self.graph_view.node_selected.connect(self._on_graph_node_selected)
         self.graph_view.selection_cleared.connect(self._on_graph_selection_cleared)
@@ -1381,7 +1511,7 @@ class SignalFlowPanel(QWidget):
         self.view_stack.addWidget(self.graph_view)
         return self.view_stack
 
-    def _build_table(self) -> QTableWidget:
+    def _build_table(self) -> _SignalFlowTableWidget:
         tbl = _SignalFlowTableWidget(
             0,
             _TABLE_COL_COUNT,
@@ -1453,6 +1583,7 @@ class SignalFlowPanel(QWidget):
         target = bool(collapsed)
         changed = target != self._tier0_collapsed
         self._tier0_collapsed = target
+        self.table.dismiss_breakdown_popover()
         for r in self._tier0_track_rows:
             if 0 <= r < self.table.rowCount():
                 self.table.setRowHidden(r, target)
@@ -1480,6 +1611,8 @@ class SignalFlowPanel(QWidget):
     def _on_view_mode_changed(self, mode: int) -> None:
         if mode != _VIEW_GRAPH:
             self.graph_view.dismiss_hover_popover()
+        if mode != _VIEW_TABLE:
+            self.table.dismiss_breakdown_popover()
         self.view_stack.setCurrentIndex(mode)
         if mode == _VIEW_GRAPH and self._last_graph is not None:
             self.graph_view.select_node(self._selected_node, emit=False)
@@ -1614,10 +1747,14 @@ class SignalFlowPanel(QWidget):
         self._esc_shortcut.setEnabled(
             self.stack.currentIndex() == _STACK_BUSY
             or self._is_updating
+            or self.table.breakdown_popover.isVisible()
             or self.graph_view.is_hover_popover_visible()
         )
 
     def _on_escape_pressed(self) -> None:
+        if self.table.breakdown_popover.isVisible():
+            self.table.dismiss_breakdown_popover()
+            return
         if self.graph_view.is_hover_popover_visible():
             self.graph_view.dismiss_hover_popover()
             return
@@ -1626,6 +1763,10 @@ class SignalFlowPanel(QWidget):
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
         if event.key() == Qt.Key.Key_Escape:
+            if self.table.breakdown_popover.isVisible():
+                self.table.dismiss_breakdown_popover()
+                event.accept()
+                return
             if self.graph_view.is_hover_popover_visible():
                 self.graph_view.dismiss_hover_popover()
                 event.accept()
@@ -1807,6 +1948,7 @@ class SignalFlowPanel(QWidget):
         self._tier0_header_row = None
         self._tier0_track_rows.clear()
         self._tier0_spec = None
+        self.table.dismiss_breakdown_popover()
         self.graph_view.dismiss_hover_popover()
         self._sync_esc_shortcut()
         self._hide_all_banners()
@@ -1975,6 +2117,7 @@ class SignalFlowPanel(QWidget):
         tier0_collapsed: bool | None = None,
     ) -> None:
         self._capture_focused_outlier_file()
+        self.table.dismiss_breakdown_popover()
         self._last_graph = graph_dict
         self._staging_enabled = staging_enabled
         self._leaf_meta = dict(leaf_meta) if leaf_meta is not None else {}
@@ -2481,7 +2624,7 @@ class SignalFlowPanel(QWidget):
         expected = ctx.shift_summary.total_uniform_shift_db if ctx.shift_summary.is_shifted else ctx.leaf_shift_db
         if abs(expected) >= 0.05 and abs(net_val - expected) <= 0.15:
             return f"{base} \u2713", COLORS["information"], True
-        if abs(net_val) <= 0.15:
+        if abs(expected) < 0.05 and abs(net_val) <= 0.15:
             return f"{base} \u2713", COLORS["clean"], True
         return f"{base} \u25b2", COLORS["attention"], True
 
@@ -2610,6 +2753,41 @@ class SignalFlowPanel(QWidget):
         )
         self.table.setItem(row, 6, _make_table_item(_format_pk_rms_pair(out_pk, out_rms, ctx.rms_off), out_col, bold=out_hot))
 
+    def _set_leaf_fader_and_net_cells(
+        self,
+        row: int,
+        node: dict[str, Any],
+        meta: LeafTrackMeta | None,
+        row_ctx: LeafRenderContext,
+        *,
+        is_err: bool,
+        inactive: bool,
+        unassigned: bool,
+    ) -> None:
+        fdr_txt, fdr_col, fdr_bold, fdr_tip = self._leaf_fader_cell(
+            node, meta, row_ctx, inactive=inactive, unassigned=unassigned,
+        )
+        fdr_it = _make_table_item(fdr_txt, fdr_col, bold=fdr_bold)
+        breakdown_card = (
+            build_leaf_fader_breakdown_card(node, meta, row_ctx)
+            if (not unassigned and not inactive)
+            else None
+        )
+        if fdr_tip:
+            fdr_it.setToolTip(fdr_tip)
+        if breakdown_card is not None:
+            fdr_it.setData(_RICH_BREAKDOWN_ROLE, breakdown_card)
+        self.table.setItem(row, 5, fdr_it)
+
+        net_txt, net_col, net_bold = self._leaf_net_delta_cell(
+            node, row_ctx, is_err=is_err, inactive=inactive, unassigned=unassigned,
+        )
+        net_it = _make_table_item(net_txt, net_col, bold=net_bold)
+        if breakdown_card is not None:
+            net_it.setToolTip(breakdown_card.plain_text)
+            net_it.setData(_RICH_BREAKDOWN_ROLE, breakdown_card)
+        self.table.setItem(row, 7, net_it)
+
     def _append_leaf_row(
         self,
         node: dict[str, Any],
@@ -2668,17 +2846,9 @@ class SignalFlowPanel(QWidget):
             pre_it.setToolTip(pre_tip)
         self.table.setItem(r, 3, pre_it)
 
-        fdr_txt, fdr_col, fdr_bold, fdr_tip = self._leaf_fader_cell(
-            node, meta, row_ctx, inactive=inactive, unassigned=unassigned,
+        self._set_leaf_fader_and_net_cells(
+            r, node, meta, row_ctx, is_err=is_err, inactive=inactive, unassigned=unassigned,
         )
-        fdr_it = _make_table_item(fdr_txt, fdr_col, bold=fdr_bold)
-        if fdr_tip:
-            fdr_it.setToolTip(fdr_tip)
-        self.table.setItem(r, 5, fdr_it)
-
-        net_txt, net_col, net_bold = self._leaf_net_delta_cell(node, row_ctx, is_err=is_err, inactive=inactive, unassigned=unassigned)
-        self.table.setItem(r, 7, _make_table_item(net_txt, net_col, bold=net_bold))
-
         self._set_leaf_outlier_cell(r, meta, row_ctx, inactive=inactive)
 
         notes = format_leaf_notes(node, meta, target_folder=target_folder, unassigned=unassigned)

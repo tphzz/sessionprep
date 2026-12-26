@@ -723,3 +723,172 @@ def test_single_source_non_unity_route_leaf_metadata_and_hover_popover_match_rou
         tp_rows = [r for r in expl.rows if r.label == "True Peak"]
         assert tp_rows and tp_rows[0].color_hex == POPOVER_RED
         assert f"{disk_tp + gain_db:.1f} dBTP" in tp_rows[0].value
+
+
+def test_table_fader_and_net_delta_cells_show_styled_breakdown_popover_and_dismiss() -> None:
+    from PySide6.QtGui import QHelpEvent
+
+    app = _qapp()
+    panel = SignalFlowPanel()
+    try:
+        panel.set_daw_context("cubase", gain_mode="clip_gain_and_fader")
+        panel.show_graph(_p95_cubase_graph(), staging_enabled=True, leaf_meta=_p95_meta())
+        panel.resize(1200, 700)
+        panel.show()
+        app.processEvents()
+
+        row = panel._row_by_node["Bass drum_01"]
+        for col in (5, 7):
+            vrect = panel.table.visualRect(panel.table.model().index(row, col))
+            pos = vrect.center()
+            gpos = panel.table.viewport().mapToGlobal(pos)
+            ev = QHelpEvent(QEvent.Type.ToolTip, pos, gpos)
+            handled = panel.table.viewportEvent(ev)
+            app.processEvents()
+            assert handled is True
+            pop = panel.table.breakdown_popover
+            assert pop.isVisible()
+            assert bool(pop.windowFlags() & Qt.WindowType.WindowDoesNotAcceptFocus)
+            assert pop.width() <= 430
+            assert "Effective fader: -0.5 dB" in pop._body.text()
+            assert "uniform across TIER 0" in pop._body.text()
+            assert "border-left: 3px solid" in pop.styleSheet()
+
+        # Esc dismisses the styled table breakdown popover cleanly and disables Esc shortcut
+        assert panel._esc_shortcut.isEnabled()
+        panel._on_escape_pressed()
+        app.processEvents()
+        assert not panel.table.breakdown_popover.isVisible()
+        assert not panel._esc_shortcut.isEnabled()
+
+        # Moving onto adjacent Outlier checkbox or BusFaderSpinBox cellWidgets dismisses cleanly
+        from PySide6.QtCore import QPointF
+        from PySide6.QtGui import QEnterEvent
+
+        kik_spin = panel.table.cellWidget(panel._row_by_node["KIK"], 5)
+        assert kik_spin is not None
+        for cell_widget in (panel._outlier_cb_by_file["Bass drum_01.wav"], kik_spin):
+            vrect = panel.table.visualRect(panel.table.model().index(row, 7))
+            panel.table.viewportEvent(
+                QHelpEvent(QEvent.Type.ToolTip, vrect.center(), panel.table.viewport().mapToGlobal(vrect.center()))
+            )
+            app.processEvents()
+            assert panel.table.breakdown_popover.isVisible()
+            lpt = QPointF(cell_widget.rect().center())
+            gpt = QPointF(cell_widget.mapToGlobal(cell_widget.rect().center()))
+            QApplication.sendEvent(cell_widget, QEnterEvent(lpt, lpt, gpt))
+            app.processEvents()
+            assert not panel.table.breakdown_popover.isVisible()
+
+        # Collapsing TIER 0 programmatically also dismisses any visible breakdown popover
+        out_row = panel._row_by_node["Vocoder_01"]
+        vrect = panel.table.visualRect(panel.table.model().index(out_row, 5))
+        panel.table.viewportEvent(
+            QHelpEvent(QEvent.Type.ToolTip, vrect.center(), panel.table.viewport().mapToGlobal(vrect.center()))
+        )
+        app.processEvents()
+        assert panel.table.breakdown_popover.isVisible()
+        assert "Outlier status: auto outlier" in panel.table.breakdown_popover.plain_text
+        panel.set_tier0_collapsed(True)
+        app.processEvents()
+        assert not panel.table.breakdown_popover.isVisible()
+
+        # 0.0 dB track inside a uniformly shifted TIER 0 session is flagged amber drift, not green balanced
+        g_shift = _p95_cubase_graph()
+        drifted = dict(g_shift["nodes"]["Bass drum_01"], net_gain_delta_db=0.0)
+        from sessionprepgui.daw.signal_flow_node_popover import build_leaf_fader_breakdown_card
+        card = build_leaf_fader_breakdown_card(
+            drifted,
+            _p95_meta()["Bass drum_01"],
+            LeafRenderContext(
+                daw_mode="cubase", gain_mode="clip_gain_and_fader",
+                shift_summary=resolve_tier0_shift_summary(g_shift),
+            ),
+        )
+        assert "differs from -3.5 dB" in card.summary_line and card.accent_color == "#ffaa00"
+    finally:
+        dispose_window(panel)
+
+
+def test_graph_hover_popover_bridge_allows_clicking_pin_and_edit_links(monkeypatch) -> None:
+    from PySide6.QtGui import QCursor
+
+    app = _qapp()
+    panel = SignalFlowPanel()
+    try:
+        panel.set_daw_context("cubase", gain_mode="clip_gain_and_fader")
+        panel.show_graph(_p95_cubase_graph(), staging_enabled=True, leaf_meta=_p95_meta())
+        panel.view_toggle.graph_btn.click()
+        panel.resize(1200, 700)
+        panel.show()
+        app.processEvents()
+
+        gview = panel.graph_view
+        pinned: list[str] = []
+        edited: list[str] = []
+        gview.node_selected.connect(pinned.append)
+        gview.node_edit_requested.connect(edited.append)
+        # Prevent _open_bus_override_dialog's modal QDialog.exec() from blocking headless tests
+        gview.node_edit_requested.disconnect(panel._open_bus_override_dialog)
+        monkeypatch.setattr(panel, "_open_bus_override_dialog", lambda _bus: None)
+        monkeypatch.setattr(QCursor, "pos", staticmethod(lambda: QPoint(-99999, -99999)))
+
+        # Hover Bass drum_01 -> open popover -> leave card starts bridge grace timer (does NOT vanish instantly!)
+        gview._on_card_hover("Bass drum_01")
+        gview._on_hover_timer_timeout()
+        pop = gview._hover_popover
+        assert pop.isVisible() and pop.current_node == "Bass drum_01"
+        assert bool(pop.windowFlags() & Qt.WindowType.WindowDoesNotAcceptFocus)
+        assert "href='pin'" in pop._body.text()
+        assert panel._esc_shortcut.isEnabled()
+
+        gview._on_card_hover(None)
+        assert pop.isVisible() and gview._dismiss_timer.isActive()
+        assert gview._active_highlight_node() == "Bass drum_01"
+
+        # Moving cursor into the popover cancels dismiss and keeps popover open
+        gview._on_popover_hover_changed(True)
+        assert not gview._dismiss_timer.isActive() and pop.isVisible()
+
+        # Real mouse click on "Click to pin path trace" pins Bass drum_01, shows Path Bar, and clears Esc shortcut
+        click_pt = QPoint(40, max(4, pop._body.height() - 8))
+        QTest.mouseClick(pop._body, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, click_pt)
+        app.processEvents()
+        assert not pop.isVisible()
+        assert not panel._esc_shortcut.isEnabled()
+        assert pinned == ["Bass drum_01"]
+        assert gview._selected_node == "Bass drum_01"
+        assert panel.path_bar.isVisible() and "Bass drum_01" in panel.path_text()
+
+        # Hovering staged bus KIK exposes clickable edit link and emits node_edit_requested (unstaged terminal omits edit)
+        gview._on_card_hover("KIK")
+        gview._on_hover_timer_timeout()
+        gview._on_card_hover(None)
+        gview._on_popover_hover_changed(True)
+        assert pop.isVisible() and "href='edit'" in pop._body.text()
+        pop._body.linkActivated.emit("edit")
+        app.processEvents()
+        assert not pop.isVisible()
+        assert not panel._esc_shortcut.isEnabled()
+        assert edited == ["KIK"]
+
+        unstaged_term = dict(_p95_cubase_graph()["nodes"]["MIX 1"], staged=False)
+        exp_ut = build_graph_node_explanation(
+            "MIX 1", "terminal", unstaged_term, _p95_cubase_graph(),
+            render_ctx=LeafRenderContext(daw_mode="cubase", staging_enabled=True),
+        )
+        assert all(href != "edit" for href, _lbl in exp_ut.footer_actions)
+
+        # Leaving popover without clicking dismisses cleanly (and re-arms if cursor stays on frame border)
+        gview._on_card_hover("KIK")
+        gview._on_hover_timer_timeout()
+        gview._on_card_hover(None)
+        gview._on_popover_hover_changed(False)
+        monkeypatch.setattr(QCursor, "pos", staticmethod(lambda: pop.frameGeometry().topLeft()))
+        gview._on_dismiss_timer_timeout()
+        assert pop.isVisible() and gview._dismiss_timer.isActive()
+        monkeypatch.setattr(QCursor, "pos", staticmethod(lambda: QPoint(-99999, -99999)))
+        gview._on_dismiss_timer_timeout()
+        assert not pop.isVisible() and not panel._esc_shortcut.isEnabled()
+    finally:
+        dispose_window(panel)
