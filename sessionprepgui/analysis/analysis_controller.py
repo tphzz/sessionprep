@@ -88,6 +88,8 @@ class AnalysisPrepareController(QObject):
     save_enabled_changed = Signal(bool)
     balance_mode_changed = Signal(bool)             # True=Preserve Mix, False=Unity/Off
     gain_staging_mode_changed = Signal(str)         # "preserve_mix" | "unity" | "off"
+    post_gain_rebalanced = Signal()                 # emitted when outlier relaxation changes any track gain_db
+    outlier_override_changed = Signal()             # emitted when per-track outlier overrides change
     peak_build_requested = Signal(object, object, object)  # (tracks, base_dir, additional_groups)
 
     def __init__(
@@ -365,23 +367,40 @@ class AnalysisPrepareController(QObject):
             self._on_analyze_error(message)
 
     def _sync_gain_staging_config(self, session: SessionContext) -> dict[str, Any]:
-        """Sync active DAW ceiling, fader headroom, and anchor onto *session.config*."""
+        """Sync active DAW ceiling, headroom, rebalance options, and anchor onto *session.config*."""
         flat = self._state.flat_config()
         session.config["_fader_ceiling_db"] = float(flat.get("_fader_ceiling_db", 12.0))
+        session.config["_clip_gain_quant_margin_db"] = float(flat.get("_clip_gain_quant_margin_db", 0.0))
         session.config["fader_headroom_db"] = flat.get("fader_headroom_db", 8.0)
+        session.config["fader_rebalance_mode"] = flat.get("fader_rebalance_mode", "p95")
+        session.config["fader_outlier_headroom_db"] = flat.get("fader_outlier_headroom_db", 2.0)
+        session.config["fader_rebalance_outlier_relax"] = bool(flat.get("fader_rebalance_outlier_relax", True))
         session.config["anchor"] = flat.get("anchor")
         return flat
+
+    @staticmethod
+    def _rebalance_state_snapshot(session: SessionContext) -> tuple[list[float], list[tuple[Any, ...]]]:
+        gains: list[float] = []
+        rows: list[tuple[Any, ...]] = []
+        for t in session.tracks:
+            for pr in t.processor_results.values():
+                gains.append(round(float(pr.gain_db), 4))
+                rows.append((
+                    round(float(pr.gain_db), 4),
+                    round(float(pr.data.get("fader_offset", 0.0)), 4),
+                    pr.data.get("fader_rebalance_shift"),
+                    pr.data.get("rebalance_mode"),
+                    pr.data.get("rebalance_outlier"),
+                    pr.data.get("outlier_relaxed_db"),
+                ))
+        return gains, rows
 
     def rebalance_for_active_daw(self) -> bool:
         """Re-run DAW-ceiling fader rebalance on the active session without marking Prepare stale."""
         session = self._state.session
         if session is None or not session.processors:
             return False
-        before = [
-            (pr.gain_db, pr.data.get("fader_offset", 0.0), pr.data.get("fader_rebalance_shift"))
-            for t in session.tracks
-            for pr in t.processor_results.values()
-        ]
+        before_gains, before_rows = self._rebalance_state_snapshot(session)
         had_summary = bool(session.gain_staging)
         self._sync_gain_staging_config(session)
         linked = {
@@ -392,6 +411,9 @@ class AnalysisPrepareController(QObject):
             linked_groups=linked,
             headroom_db=session.config.get("fader_headroom_db", 8.0),
             anchor=session.config.get("anchor"),
+            rebalance_mode=session.config.get("fader_rebalance_mode"),
+            outlier_headroom_db=session.config.get("fader_outlier_headroom_db"),
+            allow_outlier_relax=session.config.get("fader_rebalance_outlier_relax"),
             allow_disk_reload=False,
         )
         multi_source_conflict = sync_output_track_gain_state(session)
@@ -399,16 +421,108 @@ class AnalysisPrepareController(QObject):
             session.prepare_state = "stale"
             self.update_prepare_button()
             self.prepare_state_changed.emit()
-        after = [
-            (pr.gain_db, pr.data.get("fader_offset", 0.0), pr.data.get("fader_rebalance_shift"))
-            for t in session.tracks
-            for pr in t.processor_results.values()
-        ]
-        if after != before or not had_summary:
+        after_gains, after_rows = self._rebalance_state_snapshot(session)
+        if after_rows != before_rows or not had_summary:
+            if after_gains != before_gains:
+                self._table_ctrl.sync_gain_spinboxes(session)
+            self._table_ctrl.refresh_mode_column()
             self._detail_ctrl.render_summary()
             if self._state.current_track and self._state.current_track.status == "OK":
                 self._detail_ctrl.refresh_file_report(self._state.current_track)
+            if after_gains != before_gains:
+                self.post_gain_rebalanced.emit()
         return multi_source_conflict
+
+    def _resolve_outlier_target_tracks(
+        self, session: SessionContext, filename: str,
+    ) -> list[TrackContext]:
+        """Resolve transitive closure of source tracks affected by an outlier override (multi-source topology + linked groups)."""
+        by_name = {t.filename: t for t in session.tracks}
+        topo_entries = list(getattr(getattr(session, "topology", None), "entries", None) or ())
+        queue: list[str] = []
+        if filename in by_name:
+            queue.append(filename)
+        for entry in topo_entries:
+            if entry.output_filename == filename:
+                for src in entry.sources:
+                    if src.input_filename in by_name and src.input_filename not in queue:
+                        queue.append(src.input_filename)
+        if not queue:
+            return []
+        linked_map = self._groups_ctrl.gain_linked_map()
+        seen: set[str] = set()
+        affected: list[TrackContext] = []
+        idx = 0
+        while idx < len(queue):
+            fn = queue[idx]
+            idx += 1
+            if fn in seen:
+                continue
+            trk = by_name.get(fn)
+            if trk is None:
+                continue
+            seen.add(fn)
+            affected.append(trk)
+            if trk.group and linked_map.get(trk.group):
+                for sib in session.tracks:
+                    if sib.group == trk.group and sib.filename not in seen:
+                        queue.append(sib.filename)
+            for entry in topo_entries:
+                src_names = [s.input_filename for s in entry.sources]
+                if len(src_names) > 1 and fn in src_names:
+                    for peer in src_names:
+                        if peer in by_name and peer not in seen:
+                            queue.append(peer)
+        return affected
+
+    def set_track_outlier_override(self, filename: str, value: bool | None) -> bool:
+        """Set ``rebalance_outlier_override`` on *filename* (plus multi-source & gain-linked siblings) and rebalance."""
+        session = self._state.session
+        if session is None or not session.tracks:
+            return False
+        affected = self._resolve_outlier_target_tracks(session, filename)
+        if not affected:
+            return False
+        for trk in affected:
+            trk.rebalance_outlier_override = value
+        self.rebalance_for_active_daw()
+        self.outlier_override_changed.emit()
+        return True
+
+    @Slot(str)
+    def toggle_track_outlier_override(self, filename: str) -> bool:
+        """Flip *filename* between outlier and bulk using smart Auto-clearing semantics."""
+        session = self._state.session
+        if session is None or not session.tracks:
+            return False
+        affected = self._resolve_outlier_target_tracks(session, filename)
+        if not affected:
+            return False
+        prs = [
+            t.processor_results.get("bimodal_normalize")
+            for t in affected
+            if t.processor_results.get("bimodal_normalize") is not None
+        ]
+        is_out = any(bool(pr.data.get("rebalance_outlier", False)) for pr in prs if pr is not None)
+        is_auto = any(bool(pr.data.get("rebalance_auto_outlier", False)) for pr in prs if pr is not None)
+        want = not is_out
+        new_ov: bool | None = None if (want == is_auto) else want
+        return self.set_track_outlier_override(filename, new_ov)
+
+    def reset_all_outlier_overrides(self) -> bool:
+        """Clear all per-track outlier overrides back to Auto and rebalance."""
+        session = self._state.session
+        if session is None:
+            return False
+        changed = False
+        for trk in session.tracks:
+            if trk.rebalance_outlier_override is not None:
+                trk.rebalance_outlier_override = None
+                changed = True
+        if changed:
+            self.rebalance_for_active_daw()
+            self.outlier_override_changed.emit()
+        return changed
 
     @Slot(str)
     def set_gain_staging_mode(self, mode: str) -> None:
@@ -432,9 +546,13 @@ class AnalysisPrepareController(QObject):
                     linked_groups=linked,
                     headroom_db=session.config.get("fader_headroom_db", 8.0),
                     anchor=session.config.get("anchor"),
+                    rebalance_mode=session.config.get("fader_rebalance_mode"),
+                    outlier_headroom_db=session.config.get("fader_outlier_headroom_db"),
+                    allow_outlier_relax=session.config.get("fader_rebalance_outlier_relax"),
                     allow_disk_reload=False,
                 )
                 multi_source_conflict = sync_output_track_gain_state(session)
+                self._table_ctrl.sync_gain_spinboxes(session)
                 from sessionpreplib.daw_processor import is_legacy_baked_prepared_track
                 baked_off_conflict = mode == GAIN_STAGING_OFF and any(
                     is_legacy_baked_prepared_track(session, ot) for ot in session.output_tracks
@@ -493,6 +611,8 @@ class AnalysisPrepareController(QObject):
                 overrides["repair_overrides"] = dict(t.repair_overrides)
             if t.manual_gain_db is not None:
                 overrides["manual_gain_db"] = t.manual_gain_db
+            if t.rebalance_outlier_override is not None:
+                overrides["rebalance_outlier_override"] = t.rebalance_outlier_override
             if t.group is not None:
                 overrides["group"] = t.group
             if overrides:

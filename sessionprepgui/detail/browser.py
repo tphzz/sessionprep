@@ -188,6 +188,7 @@ class ReportBrowser(_HelpBrowser):
     peakJumpRequested = Signal(int)
     balanceToggleRequested = Signal(bool)
     gainStagingModeRequested = Signal(str)
+    outlierToggleRequested = Signal()
     triageToggleRequested = Signal(str, str, str)
     triageNoteRequested = Signal(str, str, QPoint)
     copyPunchListRequested = Signal()
@@ -923,7 +924,7 @@ class ReportBrowser(_HelpBrowser):
                                        "report-repair", "report-repairs", "report-original", "report-corrected",
                                        "report-retry", "report-triage-set", "report-triage-note",
                                        "report-triage-note-edit", "report-copy-punchlist", "report-normalization",
-                                       "peak", "balance", "gain_staging"}:
+                                       "peak", "balance", "gain_staging", "outlier"}:
                 self.activate_report_link(QUrl(href), from_keyboard=True)
                 event.accept()
                 return
@@ -942,6 +943,10 @@ class ReportBrowser(_HelpBrowser):
         scheme = url.scheme()
         raw_path = url.path(QUrl.ComponentFormattingOption.FullyEncoded)
         key = unquote(raw_path)
+        if scheme == "outlier":
+            if key == "toggle":
+                self.outlierToggleRequested.emit()
+            return
         if scheme == "gain_staging":
             if key in ("preserve_mix", "unity", "off"):
                 self.gainStagingModeRequested.emit(key)

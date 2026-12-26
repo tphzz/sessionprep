@@ -23,6 +23,7 @@ from collections.abc import Callable
 
 from sessionpreplib.audio_utils import file_revision, legacy_patterns_to_regex
 from sessionpreplib.config import (
+    FADER_REBALANCE_P100,
     migrate_legacy_config,
     migrate_legacy_override,
     migrate_legacy_overrides,
@@ -59,7 +60,9 @@ from sessionpreplib.triage import deserialize_triage_map, serialize_triage_map
 # Version & migration table
 # ---------------------------------------------------------------------------
 
-CURRENT_VERSION: int = 11
+CURRENT_VERSION: int = 12
+
+LEGACY_P100_REBALANCE_BASELINE = "legacy_p100"
 
 
 def _migrate_v7_processor_result(pr: dict[str, Any], orig_override: str | None) -> None:
@@ -131,6 +134,22 @@ def _migrate_v7_to_v8(d: dict) -> dict:
     return out
 
 
+def _migrate_v11_to_v12(d: dict) -> dict:
+    """Preserve exact P100 unrelaxed recall on pre-v12 sessions across GUI and BatchManager."""
+    out = deepcopy(d)
+    out["version"] = 12
+    cfg = out.get("session_config")
+    analysis = cfg.get("analysis") if isinstance(cfg, dict) else None
+    has_explicit_mode = isinstance(analysis, dict) and ("fader_rebalance_mode" in analysis)
+    if not has_explicit_mode:
+        if isinstance(analysis, dict):
+            analysis.setdefault("fader_rebalance_mode", FADER_REBALANCE_P100)
+            analysis.setdefault("fader_outlier_headroom_db", 2.0)
+            analysis.setdefault("fader_rebalance_outlier_relax", False)
+        out["rebalance_baseline"] = LEGACY_P100_REBALANCE_BASELINE
+    return out
+
+
 # Each entry upgrades from key-version to key+1.
 _MIGRATIONS: dict[int, Callable[[dict], dict]] = {
     1: lambda d: {
@@ -178,6 +197,7 @@ _MIGRATIONS: dict[int, Callable[[dict], dict]] = {
         "detection_triage": [],
         "version": 11,
     },
+    11: _migrate_v11_to_v12,
 }
 
 
@@ -463,6 +483,8 @@ def _serialize_track(track: TrackContext) -> dict:
         data["repair_error"] = track._cache["repair_error"]
     if track.manual_gain_db is not None:
         data["manual_gain_db"] = track.manual_gain_db
+    if track.rebalance_outlier_override is not None:
+        data["rebalance_outlier_override"] = bool(track.rebalance_outlier_override)
     if track.applied_processors:
         data["applied_processors"] = list(track.applied_processors)
     if track.source_file_signature is not None:
@@ -498,6 +520,10 @@ def _deserialize_track(filename: str, filepath: str, d: dict, *, output: bool = 
     if d.get("repair_error"):
         track._cache["repair_error"] = d["repair_error"]
     track.manual_gain_db = d.get("manual_gain_db")
+    raw_out_ov = d.get("rebalance_outlier_override")
+    if raw_out_ov is not None and not isinstance(raw_out_ov, bool):
+        raise ValueError(f"Invalid 'rebalance_outlier_override' on track '{filename}': expected boolean or null.")
+    track.rebalance_outlier_override = raw_out_ov
     track.applied_processors = list(d.get("applied_processors", []))
     if d.get("source_file_signature") is not None:
         track.source_file_signature = tuple(d["source_file_signature"])
@@ -753,6 +779,8 @@ def serialize_session_state(data: dict) -> dict:
     }
     if "use_processed" in data and data["use_processed"] is not None:
         payload["use_processed"] = bool(data["use_processed"])
+    if data.get("rebalance_baseline") == LEGACY_P100_REBALANCE_BASELINE:
+        payload["rebalance_baseline"] = LEGACY_P100_REBALANCE_BASELINE
     return payload
 
 def _validate_daw_state(states: dict) -> None:
@@ -842,7 +870,7 @@ def _validate_session_top_fields(raw: dict) -> None:
     ):
         if key in raw and not isinstance(raw[key], kind):
             raise ValueError(f"Invalid session field '{key}': expected {kind.__name__}.")
-    for key in ("topology_dir", "active_daw_processor_id"):
+    for key in ("topology_dir", "active_daw_processor_id", "rebalance_baseline"):
         if raw.get(key) is not None and not isinstance(raw[key], str):
             raise ValueError(f"Invalid session field '{key}': expected text.")
     _validate_editable_fields(raw)
@@ -931,6 +959,7 @@ def deserialize_session_state(raw: dict) -> dict:
         "project_name": raw.get("project_name", ""),
         "active_daw_processor_id": raw.get("active_daw_processor_id"),
         "detection_triage": deserialize_triage_map(raw.get("detection_triage")),
+        "rebalance_baseline": raw.get("rebalance_baseline"),
         "migrated_from_v7": bool(raw.get("_migrated_from_v7", False)),
     }
     if "use_processed" in raw:

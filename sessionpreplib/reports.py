@@ -69,6 +69,8 @@ def _processing_outcomes(session: SessionContext) -> dict[str, dict[str, Any]]:
             "fader_db": _report_db(receipt["fader_db"]) if receipt else None,
             "gain_individual_db": _report_db(result.data.get("gain_db_individual", planned_gain))
                                   if result else _report_db(planned_gain),
+            "rebalance_outlier": bool(result.data.get("rebalance_outlier", False)) if result else False,
+            "outlier_relaxed_db": _report_db(result.data.get("outlier_relaxed_db", 0.0)) if result else 0.0,
             "group": track.group,
         }
     return outcomes
@@ -113,7 +115,13 @@ def _report_fader_lines(session: SessionContext, outcomes: dict[str, dict[str, A
         gain_str = f"{gain:+.2f} dB" if gain is not None else "—"
         fader_str = f"{fader:+.2f} dB" if fader is not None else "—"
         repairs = outcome["applied_repairs"] if outcome["status"] == "written" else outcome["planned_repairs"]
-        detail = ", ".join([outcome["classification"], *repairs])
+        tags = [outcome["classification"], *repairs]
+        relaxed = outcome.get("outlier_relaxed_db") or 0.0
+        if relaxed >= 0.05:
+            tags.append(f"outlier +{relaxed:.1f} dB")
+        elif outcome.get("rebalance_outlier"):
+            tags.append("outlier")
+        detail = ", ".join(tags)
         lines.append(f"{t.filename:<32} {outcome['status']:<8} {gain_str:>12} {fader_str:>12}  {detail}")
         lines.extend(f"  {warning}" for warning in format_boundary_settling(outcome["boundary_settling"]))
     return lines
@@ -192,6 +200,21 @@ def _report_overview_lines(session: SessionContext, outcomes: dict[str, dict[str
     return lines
 
 
+def _effective_rebalance_report_fields(
+    session: SessionContext,
+    config: dict[str, Any],
+) -> tuple[str, Any, Any, bool]:
+    gs = session.gain_staging.get("bimodal_normalize")
+    if gs is not None:
+        return (str(gs.rebalance_mode), gs.headroom_db, gs.outlier_headroom_db, bool(gs.outlier_relax_enabled))
+    return (
+        str(config.get("fader_rebalance_mode", "p95")),
+        config.get("fader_headroom_db", 8.0),
+        config.get("fader_outlier_headroom_db", 2.0),
+        bool(config.get("fader_rebalance_outlier_relax", True)),
+    )
+
+
 def generate_report(
     session: SessionContext,
     config: dict[str, Any],
@@ -202,6 +225,7 @@ def generate_report(
     """Generate a text report with fader positions and diagnostics."""
     timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     outcomes = _processing_outcomes(session)
+    reb_mode, reb_hr, reb_out_hr, reb_relax = _effective_rebalance_report_fields(session, config)
     lines = [
         "=" * 80, "SessionPrep Report", "=" * 80,
         f"Generated: {timestamp}",
@@ -210,6 +234,10 @@ def generate_report(
         f"Target RMS: {config.get('target_rms', -18.0)} dBFS (unweighted) | "
         f"Peak Ceiling: {config.get('target_peak', -6.0)} dBFS | "
         f"Max Boost: +{config.get('max_gain_db', 24.0)} dB",
+        f"Fader Rebalance: {str(reb_mode).upper()} | "
+        f"Headroom: {reb_hr} dB | "
+        f"Outlier Headroom: {reb_out_hr} dB | "
+        f"Outlier Peak Relax: {'on' if reb_relax else 'off'}",
         f"Clipping Detection Threshold: {config.get('clip_consecutive', 3)} consecutive flat-topped full-scale samples",
         "",
     ]
@@ -255,6 +283,7 @@ def save_json(
     """Generate JSON output for automation tools."""
     source_dir = config.get("_source_dir", "")
     outcomes = _processing_outcomes(session)
+    reb_mode, reb_hr, reb_out_hr, reb_relax = _effective_rebalance_report_fields(session, config)
 
     tracks_data: list[dict[str, Any]] = []
     data: dict[str, Any] = {
@@ -276,6 +305,10 @@ def save_json(
                 "tail_hop_ms": config.get("tail_hop_ms", 10),
                 "preserve_incoming_balance": bool(session.preserve_incoming_balance),
                 "gain_staging_mode": session.effective_gain_staging_mode(),
+                "fader_headroom_db": reb_hr,
+                "fader_rebalance_mode": str(reb_mode),
+                "fader_outlier_headroom_db": reb_out_hr,
+                "fader_rebalance_outlier_relax": bool(reb_relax),
             }
         },
         "tracks": tracks_data,

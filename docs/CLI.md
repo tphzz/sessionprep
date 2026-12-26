@@ -165,7 +165,10 @@ Run `sessionprep --help` for the live flag list. For detailed explanations of ev
 | `--rms_percentile` | `95.0` | Percentile used when `--rms_anchor percentile` (`0`–`100` exclusive) |
 | `--gate_relative_db` | `40.0` | Relative gate span below the loudest RMS window in dB |
 | `--fader_headroom_db` | `8.0` | Minimum dB of headroom at top of fader range (`0` disables) |
-| `--anchor` | none | Anchor track filename kept at `0.0 dB` fader offset |
+| `--fader_rebalance_mode` | `p95` | Fader rebalance outlier mode (`p100` strict, `p95` robust default, `p90` aggressive) |
+| `--fader_outlier_headroom_db` | `2.0` | Minimum upward fader throw preserved for excluded outliers below the DAW fader ceiling (`≥ 0.0 dB`, clamped dynamically to `fader_headroom_db` and the `T_bulk + 4.0 dB` upper outlier band) |
+| `--outlier-relax` / `--no-outlier-relax` | off | Opt into bounded peak/RMS relaxation on extreme outliers (`<= min(-2.0, target_peak + 4.0) dBFS`, `<= -1.0 dBTP`, `<= target_rms + 3.0 dB`). Defaults to `off` in CLI (both dry-run and `-x`) so baked WAVs strictly obey `target_peak`; passing `--outlier-relax` explicitly opts in (including for `-x` renders). In the GUI, non-destructive DAW staging defaults to `on`, while library `Pipeline.execute()` / `prepare(bake_gain=True)` force `off` unless `bake_outlier_relax=True`. |
+| `--anchor` | none | Anchor track filename kept at `0.0 dB` fader offset (bypasses percentile rebalance & relaxation) |
 | `--unity-faders`, `--ignore-balance` | off | Ignore incoming mix balance: apply technical Peak-Capped RMS gain (and linked groups) only and leave all faders at `0.0 dB` unity |
 | `--gain-staging-off`, `--no-gain-staging` | off | Bypass Peak-Capped RMS gain staging (`0.0 dB` gain and faders) while keeping diagnostics and `--fix` corrective repairs active |
 | `--group` | none | Repeatable `Name:pattern1,pattern2` gain-linked group specification |

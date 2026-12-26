@@ -1,0 +1,622 @@
+"""Pure-Python Signal Flow Graph node explanation builders and debounced hover popover widget."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+import html
+import math
+from typing import Any
+
+from PySide6.QtCore import QPoint, QRect, Qt
+from PySide6.QtWidgets import QApplication, QFrame, QLabel, QVBoxLayout, QWidget
+
+from ..theme import COLORS, FILE_COLOR_PEAK_CAPPED, FILE_COLOR_RMS_TARGET
+from .capabilities import capabilities_for_mode
+from .signal_flow_leaf import (
+    LeafRenderContext,
+    LeafTrackMeta,
+    build_leaf_fader_breakdown_lines,
+    format_db,
+    format_num,
+    is_leaf_inactive_class,
+    resolve_leaf_governing,
+    resolve_leaf_in_levels,
+    resolve_leaf_pre_gain,
+    safe_float,
+)
+
+# WCAG AA (>= 4.5:1) red on #2b2b2b popover surface (6.16:1 contrast ratio).
+POPOVER_RED = "#ff8888"
+POPOVER_MAX_WIDTH = 380
+_POPOVER_BG = "#2b2b2b"
+_POPOVER_BORDER = "#4a4a4a"
+
+
+@dataclass(frozen=True, slots=True)
+class PopoverRow:
+    """One structured key/value readout inside ``GraphNodeHoverPopover``."""
+
+    label: str
+    value: str
+    color_hex: str = "#dddddd"
+    bold: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class GraphNodeExplanation:
+    """Complete structured and plain-text math explanation for one Signal Flow DAG node."""
+
+    title: str
+    badge: str
+    badge_color: str
+    accent_color: str
+    subtitle: str
+    rows: tuple[PopoverRow, ...]
+    equation_lines: tuple[str, ...]
+    footer: str
+    plain_text: str
+
+
+def _fmt_pair(pk: Any, rms: Any, rms_off: float) -> str:
+    if pk is None and rms is None:
+        return "\u2014"
+    p_s = "\u2014" if pk is None else format_num(pk)
+    if rms is None:
+        r_s = "\u2014"
+    else:
+        rv = safe_float(rms, float("nan"))
+        r_s = "\u2014" if rv != rv else format_num(rv + rms_off)
+    return f"{p_s} / {r_s} dBFS"
+
+
+def _level_color(pk: Any, target_pk: float, *, default: str = "#cccccc") -> str:
+    if pk is None:
+        return default
+    val = safe_float(pk, -999.0)
+    if val >= -0.05:
+        return POPOVER_RED
+    if val > target_pk + 0.05:
+        return COLORS["attention"]
+    return default
+
+
+def _slot_label_for_node(daw_mode: str, node: Mapping[str, Any]) -> str:
+    mode = (daw_mode or "protools").strip().lower()
+    plug = str(node.get("slot_a_trim_plugin") or "")
+    if mode == "cubase" and (not plug or plug == "Channel Pre-Gain"):
+        return "Pre-Gain"
+    if mode == "ardour" and (not plug or plug == "Input Trim"):
+        return "Input Trim"
+    if mode == "studiopro" and plug == "Channel Input Trim":
+        return "InputFX"
+    return capabilities_for_mode(mode).slot_label
+
+
+def _compose_explanation(
+    title: str,
+    badge: str,
+    badge_color: str,
+    accent_color: str,
+    subtitle: str,
+    rows: list[PopoverRow],
+    equation_lines: list[str],
+    footer: str,
+) -> GraphNodeExplanation:
+    plain_parts = [f"{title} [{badge}]" if badge else title]
+    if subtitle:
+        plain_parts.append(subtitle)
+    for r in rows:
+        plain_parts.append(f"{r.label}: {r.value}")
+    plain_parts.extend(equation_lines)
+    if footer:
+        plain_parts.append(footer)
+    return GraphNodeExplanation(
+        title=title,
+        badge=badge,
+        badge_color=badge_color,
+        accent_color=accent_color,
+        subtitle=subtitle,
+        rows=tuple(rows),
+        equation_lines=tuple(equation_lines),
+        footer=footer,
+        plain_text="\n".join(plain_parts),
+    )
+
+
+def _leaf_net_row(
+    node: Mapping[str, Any],
+    ctx: LeafRenderContext,
+    *,
+    is_err: bool,
+    inactive: bool,
+) -> PopoverRow:
+    if is_err:
+        return PopoverRow("Net \u0394", "Error", POPOVER_RED, bold=True)
+    net_val = 0.0 if ctx.gain_staging_off else safe_float(node.get("net_gain_delta_db"))
+    base = format_db(net_val, signed=True)
+    if inactive:
+        return PopoverRow("Net \u0394", base, COLORS["metadata"])
+    if ctx.ignore_balance:
+        return PopoverRow("Net \u0394", f"{base} (unity faders)", "#bbbbbb")
+    expected = ctx.shift_summary.total_uniform_shift_db if ctx.shift_summary.is_shifted else ctx.leaf_shift_db
+    if abs(expected) >= 0.05 and abs(net_val - expected) <= 0.15:
+        return PopoverRow("Net \u0394", f"{base} \u2713 (matches uniform TIER 0 shift)", COLORS["information"], bold=True)
+    if abs(net_val) <= 0.15:
+        return PopoverRow("Net \u0394", f"{base} \u2713 (mix balance preserved)", COLORS["clean"], bold=True)
+    return PopoverRow("Net \u0394", f"{base} \u25b2 (differs from {format_db(expected, signed=True)})", COLORS["attention"], bold=True)
+
+
+def _append_leaf_relax_rows(
+    rows: list[PopoverRow],
+    meta: LeafTrackMeta,
+    node: Mapping[str, Any],
+    ctx: LeafRenderContext,
+    *,
+    target_rms: float,
+) -> None:
+    if meta.outlier_relaxed_db < 0.05:
+        return
+    before_s = format_db(meta.gain_before_outlier_relax_db, signed=True) if meta.gain_before_outlier_relax_db is not None else "\u2014"
+    after_s = format_db(meta.planned_pre_db, signed=True)
+    ins_pk = node.get("pre_fader_peak_db")
+    ins_rms = node.get("pre_fader_rms_db")
+    pk_over = (float(ins_pk) - ctx.target_pk) if (ins_pk is not None and math.isfinite(float(ins_pk))) else -1.0
+    rms_over = (float(ins_rms) - target_rms) if (ins_rms is not None and math.isfinite(float(ins_rms))) else -1.0
+    if meta.group_limited:
+        if pk_over > 0.05:
+            detail = f"{format_db(meta.outlier_relaxed_db, signed=True)} with group; +{pk_over:.1f} dB above {ctx.target_pk:.1f} dBFS ceiling"
+        elif rms_over > 0.05:
+            detail = f"{format_db(meta.outlier_relaxed_db, signed=True)} with group; +{rms_over:.1f} dB above {target_rms + ctx.rms_off:.1f} dBFS RMS target"
+        else:
+            detail = f"{format_db(meta.outlier_relaxed_db, signed=True)} with linked group; within targets"
+    elif pk_over > 0.05:
+        detail = f"{format_db(meta.outlier_relaxed_db, signed=True)}; +{pk_over:.1f} dB above {ctx.target_pk:.1f} dBFS target"
+    elif rms_over > 0.05:
+        detail = f"{format_db(meta.outlier_relaxed_db, signed=True)}; +{rms_over:.1f} dB above {target_rms + ctx.rms_off:.1f} dBFS RMS target"
+    else:
+        detail = f"{format_db(meta.outlier_relaxed_db, signed=True)}; within targets"
+    rows.append(PopoverRow("Outlier Relax", f"{before_s} \u2192 {after_s} ({detail})", COLORS["attention"], bold=True))
+    eff_tp = meta.post_true_peak_db
+    if eff_tp is None and meta.source_true_peak_db is not None:
+        eff_tp = meta.source_true_peak_db + meta.planned_pre_db
+    if eff_tp is not None:
+        tp_col = POPOVER_RED if eff_tp > -0.95 else COLORS["clean"]
+        rows.append(PopoverRow("True Peak", f"{eff_tp:.1f} dBTP (ceiling \u2264 -1.0 dBTP)", tp_col))
+    else:
+        rows.append(PopoverRow("True Peak", "Unverified (capped \u2264 -5.5 dBFS)", COLORS["metadata"]))
+
+
+def _leaf_header_meta(
+    node: Mapping[str, Any],
+    ctx: LeafRenderContext,
+    meta: LeafTrackMeta | None,
+    *,
+    is_err: bool,
+) -> tuple[str, str, str, str]:
+    gov_txt, gov_col, _bold = resolve_leaf_governing(node, meta, gain_staging_off=ctx.gain_staging_off)
+    is_relaxed = meta is not None and meta.outlier_relaxed_db >= 0.05
+    is_outlier = meta is not None and meta.rebalance_outlier
+    badge = (
+        "ERROR" if is_err
+        else (f"{gov_txt} \u00b7 Outlier" if (is_outlier and gov_txt in ("Peak", "RMS"))
+              else ("Outlier" if is_outlier else ("" if gov_txt == "\u2014" else gov_txt)))
+    )
+    badge_col = POPOVER_RED if is_err else (COLORS["attention"] if is_relaxed else gov_col)
+    accent = POPOVER_RED if is_err else (COLORS["attention"] if is_relaxed else COLORS["information"])
+    sub_parts = ["Audio Track"]
+    ch_lbl = str(node.get("format") or ("Mono" if (meta and meta.channels == 1) else "Stereo"))
+    if ch_lbl:
+        sub_parts.append(ch_lbl)
+    if meta is not None and meta.folder_name:
+        sub_parts.append(f"To {meta.folder_name}")
+    if meta is not None and meta.group:
+        sub_parts.append(f"Group: {meta.group}")
+    return badge, badge_col, accent, " \u00b7 ".join(sub_parts)
+
+
+def _explain_leaf_node(
+    node_name: str,
+    node: Mapping[str, Any],
+    ctx: LeafRenderContext,
+    meta: LeafTrackMeta | None,
+    *,
+    target_rms: float = -18.0,
+) -> GraphNodeExplanation:
+    is_err = str(node.get("classification") or "") == "Error" or bool(node.get("non_finite_error"))
+    inactive = is_err or ctx.gain_staging_off or is_leaf_inactive_class(node, meta)
+    badge, badge_col, accent, subtitle = _leaf_header_meta(node, ctx, meta, is_err=is_err)
+    in_pk, in_rms = resolve_leaf_in_levels(node, meta)
+    _tag, _sv, pre_txt, _pre_col, _pre_bold, pre_tip = resolve_leaf_pre_gain(
+        node, meta, daw_mode=ctx.daw_mode, gain_mode=ctx.gain_mode,
+        trim_plugin=ctx.trim_plugin, gain_staging_off=ctx.gain_staging_off,
+    )
+    ins_pk, ins_rms = node.get("pre_fader_peak_db"), node.get("pre_fader_rms_db")
+    out_pk, out_rms = node.get("post_fader_peak_db"), node.get("post_fader_rms_db")
+    rows: list[PopoverRow] = [
+        PopoverRow("In (Pk / RMS)", _fmt_pair(in_pk, in_rms, ctx.rms_off), _level_color(in_pk, ctx.target_pk)),
+        PopoverRow("Pre-Gain / Clip", pre_txt, COLORS["metadata"] if inactive else FILE_COLOR_PEAK_CAPPED.name(), bold=not inactive),
+    ]
+    if meta is not None:
+        _append_leaf_relax_rows(rows, meta, node, ctx, target_rms=target_rms)
+    rows.extend((
+        PopoverRow("To Inserts", _fmt_pair(ins_pk, ins_rms, ctx.rms_off), COLORS["metadata"] if inactive else _level_color(ins_pk, ctx.target_pk, default=COLORS["clean"]), bold=not inactive),
+        PopoverRow("Out (Pk / RMS)", _fmt_pair(out_pk, out_rms, ctx.rms_off), _level_color(out_pk, ctx.target_pk, default="#dddddd")),
+        _leaf_net_row(node, ctx, is_err=is_err, inactive=inactive),
+    ))
+    eq_lines: list[str] = []
+    if is_err and node.get("non_finite_error"):
+        eq_lines.append(str(node["non_finite_error"]))
+    elif not inactive and not ctx.ignore_balance:
+        eq_lines = build_leaf_fader_breakdown_lines(
+            node, meta, ctx.shift_summary, daw_mode=ctx.daw_mode, gain_mode=ctx.gain_mode,
+        )
+    elif ctx.ignore_balance and not inactive:
+        eq_lines.append("Unity mode: track fader held at 0.0 dB (no inverse fader shift).")
+    elif ctx.gain_staging_off:
+        eq_lines.append("Gain Staging is Off: pre-gain and track fader held at 0.0 dB.")
+    if pre_tip:
+        eq_lines.append(pre_tip)
+    if meta is not None and meta.group_limited and meta.group_governing_track:
+        eq_lines.append(f"Linked group limited by {meta.group_governing_track} ({meta.group_governing_constraint}).")
+    if meta is not None and meta.is_repaired:
+        eq_lines.append("Uses [R] Repaired WAV from Phase 2 Prepare.")
+    if meta is not None and meta.strip_summary:
+        eq_lines.append(f"Strip Silence: {meta.strip_summary}")
+    return _compose_explanation(
+        node_name, badge, badge_col, accent, subtitle, rows, eq_lines, "Click to pin path trace",
+    )
+
+
+def _bus_feeders_line(node: Mapping[str, Any]) -> str:
+    ups = [str(u) for u in (node.get("upstream_tracks") or ()) if u]
+    if not ups:
+        return "No active feeders"
+    shown = " + ".join(ups[:4])
+    return f"Feeders: {shown} (+{len(ups) - 4})" if len(ups) > 4 else f"Feeders: {shown}"
+
+
+def _bus_unsimulated_inserts(node: Mapping[str, Any]) -> list[str]:
+    trim_names = {nm for nm in (node.get("slot_a_trim_plugin"), node.get("slot_a_trim_replaced_plugin")) if nm}
+    raw_ins = [str(p) for p in (node.get("active_inserts") or ()) if p]
+    if trim_names and raw_ins and raw_ins[0] in trim_names:
+        return raw_ins[1:]
+    return raw_ins
+
+
+def _explain_bus_node(
+    node_name: str,
+    node: Mapping[str, Any],
+    ctx: LeafRenderContext,
+) -> GraphNodeExplanation:
+    overridden = bool(node.get("is_overridden"))
+    staged = bool(node.get("staged")) and ctx.staging_enabled
+    gov = str(node.get("governing") or "")
+    badge = (
+        f"OVERRIDE {format_num(safe_float(node.get('recommended_fader_db')) - safe_float(node.get('auto_fader_db')), signed=True)} dB"
+        if overridden
+        else (gov if (staged and gov in ("Peak", "RMS")) else ("Read-Only" if not ctx.staging_enabled else "Unstaged"))
+    )
+    badge_col = (
+        COLORS["attention"] if overridden
+        else (FILE_COLOR_PEAK_CAPPED.name() if gov == "Peak"
+              else (FILE_COLOR_RMS_TARGET.name() if gov == "RMS" else COLORS["metadata"]))
+    )
+    accent = COLORS["attention"] if overridden else (COLORS["clean"] if staged else "#7a8490")
+    slot_lbl = _slot_label_for_node(ctx.daw_mode, node)
+    in_pk = node.get("pre_insert_peak_db") if node.get("pre_insert_peak_db") is not None else node.get("pre_fader_peak_db")
+    in_rms = node.get("pre_insert_rms_db") if node.get("pre_insert_rms_db") is not None else node.get("pre_fader_rms_db")
+    ins_pk, ins_rms = node.get("pre_fader_peak_db"), node.get("pre_fader_rms_db")
+    out_pk, out_rms = node.get("post_fader_peak_db"), node.get("post_fader_rms_db")
+    trim_db = safe_float(node.get("recommended_trim_db"))
+    fdr_db = safe_float(node.get("recommended_fader_db"))
+    auto_db = safe_float(node.get("auto_fader_db"))
+    net_db = safe_float(node.get("net_gain_delta_db"))
+    plug = str(node.get("slot_a_trim_plugin") or "")
+    strat = str(node.get("staging_strategy") or "")
+    uses_trim = staged and strat in ("trim_and_fader", "trim_only")
+
+    trim_val = (
+        f"{format_db(trim_db, signed=True)} ({plug})" if (uses_trim and plug)
+        else (format_db(trim_db, signed=True) if uses_trim else "\u2014")
+    )
+    fdr_val = (
+        f"{format_db(fdr_db, signed=True)} (auto {format_db(auto_db, signed=True)})"
+        if overridden
+        else format_db(fdr_db, signed=True)
+    )
+    net_col = (
+        COLORS["attention"] if (overridden or (staged and not ctx.ignore_balance and abs(net_db) > 0.15))
+        else (COLORS["clean"] if staged else COLORS["metadata"])
+    )
+    rows = [
+        PopoverRow("Bus In (Pk / RMS)", _fmt_pair(in_pk, in_rms, ctx.rms_off), _level_color(in_pk, ctx.target_pk)),
+        PopoverRow(slot_lbl, trim_val, FILE_COLOR_PEAK_CAPPED.name() if (uses_trim and plug) else COLORS["metadata"], bold=uses_trim and bool(plug)),
+        PopoverRow("To Inserts", _fmt_pair(ins_pk, ins_rms, ctx.rms_off), _level_color(ins_pk, ctx.target_pk, default=COLORS["clean"]), bold=staged),
+        PopoverRow("Bus Fader", fdr_val, COLORS["attention"] if overridden else "#dddddd", bold=overridden),
+        PopoverRow("Bus Out (Pk / RMS)", _fmt_pair(out_pk, out_rms, ctx.rms_off), _level_color(out_pk, ctx.target_pk, default="#dddddd")),
+        PopoverRow("Net \u0394", f"{format_db(net_db, signed=True)} {'\u2713' if (staged and not overridden and abs(net_db) <= 0.15) else ''}".strip(), net_col, bold=staged),
+    ]
+    eq_lines = [_bus_feeders_line(node)]
+    if uses_trim and not ctx.ignore_balance:
+        eq_lines.append(
+            f"Math: {format_db(trim_db, signed=True)} {slot_lbl} + {format_db(fdr_db, signed=True)} Fader = {format_db(net_db, signed=True)} net"
+        )
+    elif uses_trim and ctx.ignore_balance:
+        eq_lines.append(f"Unity mode: {format_db(trim_db, signed=True)} {slot_lbl} hits insert target; bus fader held at {format_db(fdr_db, signed=True)}.")
+    elif staged:
+        eq_lines.append(
+            f"Fader-only staging: no {slot_lbl} trim applied; bus fader set to {format_db(fdr_db, signed=True)} (net {format_db(net_db, signed=True)})."
+        )
+    unsim = _bus_unsimulated_inserts(node)
+    if unsim:
+        eq_lines.append("Unsimulated template inserts: " + ", ".join(unsim[:3]) + (f" (+{len(unsim) - 3})" if len(unsim) > 3 else ""))
+    footer = (
+        "Double-click to edit bus fader override \u00b7 Click to trace path"
+        if staged
+        else "Click to trace path"
+    )
+    return _compose_explanation(
+        node_name, badge, badge_col, accent, f"{node.get('track_type', 'Bus')} \u00b7 Staged Bus" if staged else str(node.get("track_type", "Bus")),
+        rows, eq_lines, footer,
+    )
+
+
+def _explain_terminal_node(
+    node_name: str,
+    node: Mapping[str, Any],
+    ctx: LeafRenderContext,
+) -> GraphNodeExplanation:
+    slot_lbl = _slot_label_for_node(ctx.daw_mode, node)
+    in_pk = node.get("pre_insert_peak_db") if node.get("pre_insert_peak_db") is not None else node.get("pre_fader_peak_db")
+    in_rms = node.get("pre_insert_rms_db") if node.get("pre_insert_rms_db") is not None else node.get("pre_fader_rms_db")
+    ins_pk, ins_rms = node.get("pre_fader_peak_db"), node.get("pre_fader_rms_db")
+    out_pk, out_rms = node.get("post_fader_peak_db"), node.get("post_fader_rms_db")
+    trim_db = safe_float(node.get("recommended_trim_db"))
+    fdr_db = safe_float(node.get("recommended_fader_db"))
+    net_db = safe_float(node.get("net_gain_delta_db"))
+    plug = str(node.get("slot_a_trim_plugin") or "")
+    rows = [
+        PopoverRow("Summed In", _fmt_pair(in_pk, in_rms, ctx.rms_off), _level_color(in_pk, ctx.target_pk)),
+        PopoverRow(slot_lbl, f"{format_db(trim_db, signed=True)} ({plug})" if plug else format_db(trim_db, signed=True), FILE_COLOR_PEAK_CAPPED.name(), bold=True),
+        PopoverRow("To Inserts", _fmt_pair(ins_pk, ins_rms, ctx.rms_off), _level_color(ins_pk, ctx.target_pk, default=COLORS["clean"]), bold=True),
+        PopoverRow("Bus Fader", f"{format_db(fdr_db, signed=True)} (terminal ceiling)", "#dddddd"),
+        PopoverRow("Mix Out", _fmt_pair(out_pk, out_rms, ctx.rms_off), _level_color(out_pk, ctx.target_pk, default="#dddddd")),
+        PopoverRow("Net \u0394", f"{format_db(net_db, signed=True)} T (terminal mix attenuation)", COLORS["information"], bold=True),
+    ]
+    eq_lines = [
+        _bus_feeders_line(node),
+        "Terminal mix bus trims the full summed mix to target headroom before mix-bus inserts; no inverse fader compensation is needed because all stems are already combined.",
+    ]
+    return _compose_explanation(
+        node_name, "TERMINAL", COLORS["information"], COLORS["information"],
+        "Terminal Mix Bus", rows, eq_lines,
+        "Double-click to override fader \u00b7 Click to trace path" if ctx.staging_enabled else "Click to trace path",
+    )
+
+
+def _explain_exempt_or_folder_node(
+    node_name: str,
+    role: str,
+    node: Mapping[str, Any],
+    ctx: LeafRenderContext,
+) -> GraphNodeExplanation:
+    is_exempt = role == "exempt"
+    in_pk = node.get("pre_insert_peak_db") if node.get("pre_insert_peak_db") is not None else node.get("pre_fader_peak_db")
+    in_rms = node.get("pre_insert_rms_db") if node.get("pre_insert_rms_db") is not None else node.get("pre_fader_rms_db")
+    out_pk, out_rms = node.get("post_fader_peak_db"), node.get("post_fader_rms_db")
+    net_db = safe_float(node.get("net_gain_delta_db"))
+    rows = [
+        PopoverRow("In (Pk / RMS)", _fmt_pair(in_pk, in_rms, ctx.rms_off), _level_color(in_pk, ctx.target_pk)),
+        PopoverRow("Out (Pk / RMS)", _fmt_pair(out_pk, out_rms, ctx.rms_off), _level_color(out_pk, ctx.target_pk, default="#dddddd")),
+        PopoverRow("Net \u0394", format_db(net_db, signed=True), COLORS["metadata"]),
+    ]
+    note = (
+        "Post-terminal bus sits downstream of the terminal Mix Bus and is exempt from re-staging (0.0 dB passthrough)."
+        if is_exempt
+        else (
+            "Parked parallel aux (-144.0 dB template default) \u2014 left untouched."
+            if node.get("is_parallel_parked")
+            else "Passthrough folder / bus \u2014 no pre-insert trim or fader adjustment applied."
+        )
+    )
+    return _compose_explanation(
+        node_name, "POST-TERM" if is_exempt else "PASSTHROUGH", COLORS["metadata"], "#7a8490",
+        "Post-Terminal Bus (Exempt)" if is_exempt else str(node.get("track_type", "Folder / Bus")),
+        rows, [_bus_feeders_line(node), note], "Click to trace path",
+    )
+
+
+def _explain_master_node(
+    node_name: str,
+    node: Mapping[str, Any],
+    ctx: LeafRenderContext,
+) -> GraphNodeExplanation:
+    in_pk = node.get("pre_insert_peak_db") if node.get("pre_insert_peak_db") is not None else node.get("pre_fader_peak_db")
+    in_rms = node.get("pre_insert_rms_db") if node.get("pre_insert_rms_db") is not None else node.get("pre_fader_rms_db")
+    out_pk, out_rms = node.get("post_fader_peak_db"), node.get("post_fader_rms_db")
+    out_col = _level_color(out_pk, ctx.target_pk, default=COLORS["clean"])
+    badge = "STEREO OUT" if ctx.daw_mode in ("cubase", "logic") else ("MAIN" if ctx.daw_mode == "studiopro" else "MASTER")
+    rows = [
+        PopoverRow("In (Pk / RMS)", _fmt_pair(in_pk, in_rms, ctx.rms_off), _level_color(in_pk, ctx.target_pk)),
+        PopoverRow("Post-Fader Out", _fmt_pair(out_pk, out_rms, ctx.rms_off), out_col, bold=True),
+        PopoverRow("Staging Mode", "Annotated only (0.0 dB fader)", COLORS["metadata"]),
+    ]
+    eq_lines = [_bus_feeders_line(node), "Master output is measured for peak/RMS verification and never altered on Create."]
+    return _compose_explanation(
+        node_name, badge, COLORS["metadata"], out_col, "Master Output", rows, eq_lines, "Click to trace path",
+    )
+
+
+def _explain_blocked_node(
+    node_name: str,
+    node: Mapping[str, Any],
+    ctx: LeafRenderContext,
+) -> GraphNodeExplanation:
+    slot_lbl = _slot_label_for_node(ctx.daw_mode, node)
+    err_msg = str(node.get("slot_a_blocked_error") or f"{slot_lbl} is occupied by an incompatible plugin.")
+    in_pk = node.get("pre_insert_peak_db") if node.get("pre_insert_peak_db") is not None else node.get("pre_fader_peak_db")
+    in_rms = node.get("pre_insert_rms_db") if node.get("pre_insert_rms_db") is not None else node.get("pre_fader_rms_db")
+    remedy = (
+        "Move the occupied insert down one slot in your template, or adjust Pre-Insert Trim in Session Config."
+    )
+    rows = [
+        PopoverRow("Bus In (Pk / RMS)", _fmt_pair(in_pk, in_rms, ctx.rms_off), "#dddddd"),
+        PopoverRow(slot_lbl, "Occupied / Blocked", POPOVER_RED, bold=True),
+        PopoverRow("Action", remedy, COLORS["attention"]),
+    ]
+    return _compose_explanation(
+        node_name, f"{slot_lbl.upper()} BLOCKED", POPOVER_RED, POPOVER_RED,
+        "Blocked Bus — Staging Refused", rows, [err_msg], "Resolve template slot conflict before Create",
+    )
+
+
+def build_graph_node_explanation(
+    node_name: str,
+    role: str,
+    node_dict: Mapping[str, Any],
+    graph_dict: Mapping[str, Any] | None,
+    *,
+    render_ctx: LeafRenderContext,
+    leaf_meta: LeafTrackMeta | None = None,
+) -> GraphNodeExplanation:
+    """Build structured math explanation for any Signal Flow Graph node role."""
+    if role == "blocked" or node_dict.get("slot_a_blocked_error"):
+        return _explain_blocked_node(node_name, node_dict, render_ctx)
+    if role == "leaf":
+        target_rms = safe_float(graph_dict.get("target_rms_db"), -18.0) if graph_dict else -18.0
+        return _explain_leaf_node(node_name, node_dict, render_ctx, leaf_meta, target_rms=target_rms)
+    if role == "terminal":
+        return _explain_terminal_node(node_name, node_dict, render_ctx)
+    if role == "master":
+        return _explain_master_node(node_name, node_dict, render_ctx)
+    if role in ("exempt", "folder"):
+        return _explain_exempt_or_folder_node(node_name, role, node_dict, render_ctx)
+    return _explain_bus_node(node_name, node_dict, render_ctx)
+
+
+def _render_explanation_html(exp: GraphNodeExplanation) -> str:
+    badge_html = (
+        f"<span style='color:{exp.badge_color}; font-weight:bold; font-size:8pt;'>{html.escape(exp.badge)}</span>"
+        if exp.badge
+        else ""
+    )
+    header = (
+        f"<table width='100%' cellspacing='0' cellpadding='0'><tr>"
+        f"<td style='color:#ffffff; font-weight:bold; font-size:9.5pt;'>{html.escape(exp.title)}</td>"
+        f"<td align='right'>{badge_html}</td>"
+        f"</tr></table>"
+    )
+    sub = (
+        f"<div style='color:#aaaaaa; font-size:8pt; margin-top:2px; margin-bottom:6px;'>{html.escape(exp.subtitle)}</div>"
+        if exp.subtitle
+        else ""
+    )
+    rows_html = "".join(
+        f"<tr>"
+        f"<td style='color:#aaaaaa; padding:1px 8px 1px 0; white-space:nowrap;'>{html.escape(r.label)}</td>"
+        f"<td align='right' style='color:{r.color_hex}; {'font-weight:bold;' if r.bold else ''} padding:1px 0;'>"
+        f"{html.escape(r.value)}</td>"
+        f"</tr>"
+        for r in exp.rows
+    )
+    tbl = f"<table width='100%' cellspacing='0' cellpadding='0' style='font-size:8.5pt;'>{rows_html}</table>" if rows_html else ""
+    eq_html = ""
+    if exp.equation_lines:
+        items = "<br/>".join(
+            f"<span style='color:{POPOVER_RED if exp.accent_color == POPOVER_RED else '#cccccc'};'>"
+            f"{html.escape(line)}</span>"
+            for line in exp.equation_lines
+        )
+        eq_html = f"<div style='border-top:1px solid #3c3c3c; margin-top:6px; padding-top:5px; font-size:8pt;'>{items}</div>"
+    foot = (
+        f"<div style='color:#78b7ff; font-size:7.8pt; margin-top:6px;'>{html.escape(exp.footer)}</div>"
+        if exp.footer
+        else ""
+    )
+    return f"<div style='margin:0;'>{header}{sub}{tbl}{eq_html}{foot}</div>"
+
+
+class GraphNodeHoverPopover(QFrame):
+    """Non-activating, mouse-transparent rich math inspector popover anchored beside a DAG node card."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent, Qt.WindowType.ToolTip | Qt.WindowType.FramelessWindowHint)
+        self.setObjectName("sfNodeHoverPopover")
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setMaximumWidth(POPOVER_MAX_WIDTH)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(11, 9, 11, 9)
+        lay.setSpacing(0)
+        self._body = QLabel("")
+        self._body.setWordWrap(True)
+        self._body.setTextFormat(Qt.TextFormat.RichText)
+        self._body.setMaximumWidth(POPOVER_MAX_WIDTH - 22)
+        self._body.setStyleSheet("border: none; background: transparent; color: #dddddd;")
+        lay.addWidget(self._body)
+        self._current_node: str | None = None
+        self._current_plain: str = ""
+
+    @property
+    def current_node(self) -> str | None:
+        return self._current_node
+
+    @property
+    def plain_text(self) -> str:
+        return self._current_plain
+
+    def _compute_placement(self, anchor_rect: QRect, avail: QRect) -> QPoint:
+        w, h = self.width(), self.height()
+        clamped_y = max(avail.top(), min(anchor_rect.top(), avail.bottom() - h + 1))
+        clamped_x = max(avail.left(), min(anchor_rect.left(), avail.right() - w + 1))
+        candidates = (
+            QPoint(anchor_rect.right() + 10, clamped_y),
+            QPoint(anchor_rect.left() - w - 10, clamped_y),
+            QPoint(clamped_x, anchor_rect.bottom() + 8),
+            QPoint(clamped_x, anchor_rect.top() - h - 8),
+        )
+        for pt in candidates:
+            rect = QRect(pt.x(), pt.y(), w, h)
+            if avail.contains(rect) and not rect.intersects(anchor_rect):
+                return pt
+        best = candidates[0]
+        x = max(avail.left(), min(best.x(), avail.right() - w + 1))
+        y = max(avail.top(), min(best.y(), avail.bottom() - h + 1))
+        return QPoint(x, y)
+
+    def show_for_node(
+        self,
+        node_name: str,
+        explanation: GraphNodeExplanation,
+        anchor_rect: QRect,
+        *,
+        anchor_widget: QWidget | None = None,
+    ) -> None:
+        """Render *explanation* and show it non-occluding beside *anchor_rect* (global screen coords)."""
+        self._current_node = node_name
+        self._current_plain = explanation.plain_text
+        self.setStyleSheet(
+            f"QFrame#sfNodeHoverPopover {{ background-color: {_POPOVER_BG}; "
+            f"border: 1px solid {_POPOVER_BORDER}; border-left: 3px solid {explanation.accent_color}; "
+            f"border-radius: 3px; }}"
+        )
+        self._body.setText(_render_explanation_html(explanation))
+        self.adjustSize()
+        screen = (
+            QApplication.screenAt(anchor_rect.center())
+            or (anchor_widget.screen() if anchor_widget is not None else None)
+            or QApplication.primaryScreen()
+        )
+        if screen is not None:
+            pos = self._compute_placement(anchor_rect, screen.availableGeometry())
+        else:
+            pos = QPoint(anchor_rect.right() + 10, anchor_rect.top())
+        self.move(pos)
+        self.show()
+
+    def dismiss(self) -> None:
+        """Hide popover cleanly without disturbing focus."""
+        self._current_node = None
+        if self.isVisible():
+            self.hide()

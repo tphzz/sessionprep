@@ -50,6 +50,41 @@ VALID_GAIN_MODES = (
     GAIN_MODE_NONE,
 )
 
+_CLIP_METHOD_ALIASES: frozenset[str] = frozenset({
+    TRACK_GAIN_METHOD_CLIP,
+    GAIN_MODE_CLIP_AND_FADER,
+    GAIN_MODE_CLIP_UNITY,
+    "item_gain_and_fader",
+    "item_gain_only",
+    "item_gain_unity",
+    "region_gain_and_fader",
+    "region_gain_only",
+    "region_gain_unity",
+    "event_gain_and_fader",
+    "event_gain_only",
+    "event_gain_unity",
+})
+
+_TRIM_METHOD_ALIASES: frozenset[str] = frozenset({
+    TRACK_GAIN_METHOD_TRIM,
+    GAIN_MODE_TRIM_AND_FADER,
+    GAIN_MODE_TRIM_UNITY,
+})
+
+
+def normalize_track_gain_method(
+    value: Any,
+    *,
+    default: str = TRACK_GAIN_METHOD_CLIP,
+) -> str:
+    """Normalize a per-DAW track gain method (or legacy gain-mode slug) to ``clip_gain`` or ``trim``."""
+    raw = str(value or "").strip().lower()
+    if raw in _TRIM_METHOD_ALIASES:
+        return TRACK_GAIN_METHOD_TRIM
+    if raw in _CLIP_METHOD_ALIASES:
+        return TRACK_GAIN_METHOD_CLIP
+    return default
+
 AUDIO_TRACK_TYPES = frozenset({"Audio", "RoutingFolder", "Aux", "Instrument", "Master"})
 MIN_SIGNAL_DB = -120.0
 MIN_SIGNAL_LIN = 10.0 ** (MIN_SIGNAL_DB / 20.0)

@@ -6,6 +6,7 @@ from typing import Any
 from collections.abc import Callable
 
 from PySide6.QtCore import QObject, Signal, Slot
+from sessionpreplib.config import FADER_REBALANCE_P100
 from sessionpreplib.gain_staging import apply_group_gains, sync_output_track_gain_state
 from sessionpreplib.models import SessionContext
 from sessionpreplib.daw_processor import DawProcessor
@@ -13,7 +14,7 @@ from sessionpreplib.daw_processors import create_runtime_daw_processors
 
 from ..daw.capabilities import coerce_gui_daw_config
 from sessionprepgui.analysis.worker import DawCheckWorker, SessionAssemblyWorker
-from sessionprepgui.session.io import restore_layout_sources
+from sessionprepgui.session.io import LEGACY_P100_REBALANCE_BASELINE, restore_layout_sources
 
 from .panel import BatchItem
 
@@ -220,7 +221,11 @@ class BatchManager(QObject):
     def _build_rehydrated_flat_config(
         self, state_dict: dict[str, Any], main_config: dict[str, Any]
     ) -> dict[str, Any]:
-        from sessionpreplib.config import default_config, flatten_structured_config
+        from sessionpreplib.config import (
+            default_config,
+            flatten_structured_config,
+            resolve_session_config,
+        )
         from sessionpreplib.daw_processors import default_daw_processors
         from sessionpreplib.detectors import default_detectors
         from sessionpreplib.processors import default_processors
@@ -230,8 +235,15 @@ class BatchManager(QObject):
         for component in (*default_detectors(), *default_processors(), *default_daw_processors()):
             for param in getattr(component.__class__, "config_params", lambda: [])():
                 flat_config[param.key] = param.default
+        if state_dict.get("rebalance_baseline") == LEGACY_P100_REBALANCE_BASELINE:
+            flat_config["fader_rebalance_mode"] = FADER_REBALANCE_P100
+            flat_config["fader_outlier_headroom_db"] = 2.0
+            flat_config["fader_rebalance_outlier_relax"] = False
         if state_dict.get("session_config"):
             flat_config.update(flatten_structured_config(state_dict["session_config"]))
+        elif isinstance(state_dict.get("session_config_overrides"), dict) and state_dict["session_config_overrides"]:
+            resolved_ov = resolve_session_config({}, state_dict["session_config_overrides"])
+            flat_config.update(flatten_structured_config(resolved_ov))
         flat_config.setdefault("gui", {})["groups"] = state_dict.get("session_groups", [])
         flat_config["gui"]["colors"] = main_config.get("colors", PT_DEFAULT_COLORS)
         flat_config["_source_dir"] = state_dict.get("source_dir", "")
@@ -301,7 +313,16 @@ class BatchManager(QObject):
         ceiling = getattr(dp, "fader_ceiling_db", None)
         if ceiling is None or isinstance(ceiling, bool):
             return
+        daw_id = str(getattr(dp, "id", "") or "")
+        session.config["_active_daw_id"] = daw_id
         session.config["_fader_ceiling_db"] = float(ceiling)
+        margin_fn = getattr(dp, "clip_gain_quant_margin_db", None)
+        if callable(margin_fn):
+            session.config["_clip_gain_quant_margin_db"] = float(margin_fn(session.config))
+        else:
+            from sessionpreplib.daw_processors.config_specs import daw_clip_gain_quant_margin_db
+
+            session.config["_clip_gain_quant_margin_db"] = daw_clip_gain_quant_margin_db(daw_id, session.config)
         if not session.processors:
             return
         raw_groups = state_dict.get("session_groups") or ()
@@ -315,9 +336,13 @@ class BatchManager(QObject):
             linked_groups=linked,
             headroom_db=session.config.get("fader_headroom_db", 8.0),
             anchor=session.config.get("anchor"),
+            rebalance_mode=session.config.get("fader_rebalance_mode"),
+            outlier_headroom_db=session.config.get("fader_outlier_headroom_db"),
+            allow_outlier_relax=session.config.get("fader_rebalance_outlier_relax"),
             allow_disk_reload=False,
         )
-        sync_output_track_gain_state(session)
+        if sync_output_track_gain_state(session) and session.prepare_state == "ready":
+            session.prepare_state = "stale"
 
     def _get_daw_processor(self, dp_id: str, flat_config: dict[str, Any]) -> DawProcessor | None:
         processors = create_runtime_daw_processors(coerce_gui_daw_config(flat_config))

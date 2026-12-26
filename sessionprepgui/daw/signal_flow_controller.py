@@ -45,7 +45,8 @@ from sessionpreplib.daw_processors.template_topology import (
     DawTemplateTopology,
     evaluate_template_topology,
 )
-from sessionpreplib.models import SessionContext, TrackContext
+from sessionpreplib.config import FADER_REBALANCE_P95
+from sessionpreplib.models import GAIN_STAGING_PRESERVE_MIX, SessionContext, TrackContext
 from sessionpreplib.signal_flow import GAIN_MODE_TRIM_AND_FADER
 
 from ..change_marker import set_tab_marker
@@ -83,6 +84,9 @@ def _snapshot_session_for_preview(session: SessionContext, flat_cfg: dict[str, A
     for key in ("_use_processed",):
         if key in session.config:
             merged_cfg[key] = session.config[key]
+    if "_gain_linked_groups" in session.config:
+        raw_lg = session.config["_gain_linked_groups"]
+        merged_cfg["_gain_linked_groups"] = None if raw_lg is None else set(raw_lg)
     tracks = [_snapshot_track(t) for t in session.tracks]
     out_tracks = [_snapshot_track(t) for t in session.output_tracks]
     return replace(
@@ -412,6 +416,9 @@ class SignalFlowController(QObject):
 
     topology_updated = Signal(object)
     signal_flow_updated = Signal(object)
+    rebalance_mode_changed = Signal(str)
+    outlier_override_toggled = Signal(str, object)
+    reset_all_outlier_overrides_requested = Signal()
 
     def __init__(
         self,
@@ -472,6 +479,9 @@ class SignalFlowController(QObject):
         panel.reset_all_overrides_requested.connect(self.reset_all_overrides)
         panel.bus_override_changed.connect(self.set_bus_override)
         panel.bus_override_reset.connect(self.reset_bus_override)
+        panel.rebalance_mode_changed.connect(self.rebalance_mode_changed.emit)
+        panel.outlier_override_toggled.connect(self.outlier_override_toggled.emit)
+        panel.reset_all_outlier_overrides_requested.connect(self.reset_all_outlier_overrides_requested.emit)
         panel.tier0_collapsed_changed.connect(self._on_tier0_collapsed_changed)
         panel.back_to_routing_requested.connect(lambda: self._right_tabs.setCurrentIndex(0))
         right_tabs.currentChanged.connect(self._on_right_tab_changed)
@@ -746,6 +756,17 @@ class SignalFlowController(QObject):
             gain_mode=str(opts.get("gain_mode", "")),
             trim_plugin=str(opts.get("trim_plugin", "")),
         )
+        flat = self._state.flat_config()
+        baseline_mode = str(
+            self._state.session_baseline_preset()
+            .get("analysis", {})
+            .get("fader_rebalance_mode", FADER_REBALANCE_P95)
+        )
+        self._panel.set_rebalance_context(
+            str(flat.get("fader_rebalance_mode", FADER_REBALANCE_P95)),
+            baseline_mode=baseline_mode,
+            enabled=self._state.gain_staging_mode == GAIN_STAGING_PRESERVE_MIX,
+        )
         return opts
 
     def _active_template_path(self) -> Path | None:
@@ -889,6 +910,58 @@ class SignalFlowController(QObject):
         )
         return hash_canonical_json(sig) if sig is not None else ""
 
+    @staticmethod
+    def _manifest_display_map(session: SessionContext | None) -> dict[str, str]:
+        if session is None:
+            return {}
+        out: dict[str, str] = {}
+        topo = getattr(session, "topology", None)
+        srcs_by_out: dict[str, list[str]] = {}
+        for te in (getattr(topo, "entries", None) or ()):
+            if te.sources:
+                srcs_by_out[str(te.output_filename)] = [str(s.input_filename) for s in te.sources]
+        for entry in session.transfer_manifest:
+            disp = (entry.daw_track_name or "").strip() or entry.output_filename
+            out[entry.output_filename] = disp
+            for src_fn in srcs_by_out.get(entry.output_filename, ()):
+                out.setdefault(src_fn, disp)
+        return out
+
+    def _stamp_phase2_provenance(
+        self,
+        ctx: dict[str, Any],
+        flat: dict[str, Any],
+        gs_mode: str,
+    ) -> None:
+        session = self._state.session
+        gs = session.gain_staging.get("bimodal_normalize") if session is not None else None
+        is_preserve = gs_mode == GAIN_STAGING_PRESERVE_MIX
+        default_mode = str(flat.get("fader_rebalance_mode", FADER_REBALANCE_P95))
+        if gs is None or not is_preserve:
+            ctx["phase2_rebalance_shift_db"] = 0.0
+            ctx["phase2_anchor_offset_db"] = 0.0
+            ctx["phase2_rebalance_mode"] = default_mode
+            ctx["phase2_driver_tracks"] = []
+            ctx["phase2_outlier_tracks"] = []
+            ctx["phase2_relaxed_outlier_tracks"] = []
+            ctx["phase2_anchor_track"] = ""
+            ctx["phase2_rebalance_unit_count"] = 0
+            return
+        disp_map = self._manifest_display_map(session)
+        rebal_shift = -float(gs.fader_rebalance_shift)
+        anchor_off = -float(gs.anchor_offset)
+        ctx["phase2_rebalance_shift_db"] = 0.0 if abs(rebal_shift) < 1e-9 else round(rebal_shift, 2)
+        ctx["phase2_anchor_offset_db"] = 0.0 if abs(anchor_off) < 1e-9 else round(anchor_off, 2)
+        ctx["phase2_rebalance_mode"] = gs.rebalance_mode or default_mode
+        ctx["phase2_driver_tracks"] = list(dict.fromkeys(disp_map.get(fn, fn) for fn in gs.rebalance_driver_tracks))
+        ctx["phase2_outlier_tracks"] = list(dict.fromkeys(disp_map.get(fn, fn) for fn in gs.rebalance_outlier_tracks))
+        ctx["phase2_relaxed_outlier_tracks"] = list(dict.fromkeys(disp_map.get(fn, fn) for fn in gs.relaxed_outlier_tracks))
+        anc = gs.anchor_track or ""
+        ctx["phase2_anchor_track"] = disp_map.get(anc, anc) if anc else ""
+        ctx["phase2_target_max_fader_db"] = round(float(gs.target_max_fader_db), 2)
+        ctx["phase2_outlier_fader_cap_db"] = round(float(gs.outlier_fader_cap_db), 2)
+        ctx["phase2_rebalance_unit_count"] = int(gs.rebalance_unit_count)
+
     def _preview_context(self, opts: dict[str, Any]) -> dict[str, Any]:
         mode = self.active_daw_mode()
         cleanup_on, auto_route_on = self._cleanup_and_auto_route_flags(mode, opts)
@@ -898,10 +971,11 @@ class SignalFlowController(QObject):
         folders = dp_state.get("folders") or ()
         overrides = dp_state.get("bus_fader_overrides") or {}
         stage_buses = bool(opts.get("stage_bus_faders", True))
+        gs_mode = str(opts.get("gain_staging_mode", self._state.gain_staging_mode))
         eff_hashes, src_hashes = build_tracks_fingerprints(self._state.session, assignments)
         ctx: dict[str, Any] = {
             "daw_mode": mode,
-            "gain_staging_mode": str(opts.get("gain_staging_mode", self._state.gain_staging_mode)),
+            "gain_staging_mode": gs_mode,
             "track_gain_method": str(opts.get("track_gain_method", "")),
             "gain_mode": str(opts.get("gain_mode", "")),
             "trim_plugin": str(opts.get("trim_plugin", "")),
@@ -915,6 +989,9 @@ class SignalFlowController(QObject):
             "target_rms": round(float(flat.get("target_rms", -18.0)), 2),
             "max_gain_db": round(float(flat.get("max_gain_db", 24.0)), 2),
             "fader_headroom_db": round(float(flat.get("fader_headroom_db", 8.0)), 2),
+            "fader_rebalance_mode": str(flat.get("fader_rebalance_mode", FADER_REBALANCE_P95)),
+            "fader_outlier_headroom_db": round(float(flat.get("fader_outlier_headroom_db", 2.0)), 2),
+            "fader_rebalance_outlier_relax": bool(flat.get("fader_rebalance_outlier_relax", True)),
             "dbfs_convention": str(flat.get("dbfs_convention", "aes17")),
             "window": int(flat.get("window", 400)),
             "stereo_mode": str(flat.get("stereo_mode", "sum_avg")),
@@ -927,6 +1004,7 @@ class SignalFlowController(QObject):
             "overrides_fingerprint": build_overrides_fingerprint(overrides, stage_bus_faders=stage_buses),
             "template_signature": self._current_template_signature(),
         }
+        self._stamp_phase2_provenance(ctx, flat, gs_mode)
         if "pan_law_db" in opts and opts["pan_law_db"] is not None:
             ctx["pan_law_db"] = round(float(opts["pan_law_db"]), 2)
         if mode == "protools":
@@ -1085,17 +1163,40 @@ class SignalFlowController(QObject):
         )
 
     def refresh_leaf_metadata(self) -> None:
-        """Refresh TIER 0 / Graph leaf annotations in place when Strip Silence or track metadata changes."""
+        """Refresh TIER 0 / Graph leaf annotations and cached Phase 2 provenance in place."""
         dp = self.active_signal_flow_processor()
         if dp is None or self._state.session is None:
             return
         if self._panel.stack.currentIndex() != _STACK_CONTENT:
             return
         opts = self._active_options()
+        provenance_changed = False
+        graph_dict = self._dp_state().get("signal_flow")
+        if isinstance(graph_dict, dict):
+            ctx = graph_dict.get("preview_context")
+            if isinstance(ctx, dict):
+                before = (
+                    ctx.get("phase2_rebalance_shift_db"),
+                    ctx.get("phase2_rebalance_mode"),
+                    tuple(ctx.get("phase2_driver_tracks") or ()),
+                    tuple(ctx.get("phase2_outlier_tracks") or ()),
+                    tuple(ctx.get("phase2_relaxed_outlier_tracks") or ()),
+                )
+                flat = self._state.flat_config()
+                gs_mode = str(opts.get("gain_staging_mode", self._state.session.effective_gain_staging_mode()))
+                self._stamp_phase2_provenance(ctx, flat, gs_mode)
+                after = (
+                    ctx.get("phase2_rebalance_shift_db"),
+                    ctx.get("phase2_rebalance_mode"),
+                    tuple(ctx.get("phase2_driver_tracks") or ()),
+                    tuple(ctx.get("phase2_outlier_tracks") or ()),
+                    tuple(ctx.get("phase2_relaxed_outlier_tracks") or ()),
+                )
+                provenance_changed = after != before
         leaf_meta, unassigned = build_leaf_track_metadata(
             self._state.session, dp.id, opts, self._get_strip_text,
         )
-        self._panel.update_leaf_metadata(leaf_meta, unassigned)
+        self._panel.update_leaf_metadata(leaf_meta, unassigned, force_render=provenance_changed)
 
     def _ensure_graph_displayed(self, dp_id: str, graph_dict: dict[str, Any], opts: dict[str, Any]) -> None:
         staging_on = bool(opts.get("stage_bus_faders", True))
@@ -1317,6 +1418,9 @@ class SignalFlowController(QObject):
             if self._error_dp_id == dp.id:
                 self._error_dp_id = None
             self._clear_shown_graph_cache()
+            if was_running and self._phase_active and not self._is_busy_blocked() and self._template_is_available(dp):
+                self.compute_preview(user_initiated=False)
+                return
             self._panel.show_empty(
                 assigned_count=assigned, folder_count=folders, template_name=self._current_template_name(),
             )

@@ -918,8 +918,9 @@ _DAW_CEILING_SPECS: tuple[tuple[str, float, float | None], ...] = (
 )
 
 
-def default_active_daw_fader_ceiling_db(flat_config: Mapping[str, Any]) -> float | None:
-    """Resolve the first enabled DAW processor's fader ceiling without importing DAW backends."""
+def _first_active_daw_id_and_ceiling(
+    flat_config: Mapping[str, Any],
+) -> tuple[str, float] | None:
     for daw_id, default_db, max_db in _DAW_CEILING_SPECS:
         if not flat_config.get(f"{daw_id}_enabled", True):
             continue
@@ -927,5 +928,30 @@ def default_active_daw_fader_ceiling_db(flat_config: Mapping[str, Any]) -> float
             flat_config, daw_id, default_db=default_db, max_db=max_db
         )
         if ceiling is not None:
-            return ceiling
+            return daw_id, ceiling
     return None
+
+
+def default_active_daw_fader_ceiling_db(flat_config: Mapping[str, Any]) -> float | None:
+    """Resolve the first enabled DAW processor's fader ceiling without importing DAW backends."""
+    found = _first_active_daw_id_and_ceiling(flat_config)
+    return found[1] if found is not None else None
+
+
+def daw_clip_gain_quant_margin_db(daw_id: str, flat_config: Mapping[str, Any]) -> float:
+    """Return worst-case integer clip-gain quantization margin (dB) for *daw_id* without loading numpy."""
+    if not str(daw_id or "").startswith("logic"):
+        return 0.0
+    from ..signal_flow.models import TRACK_GAIN_METHOD_CLIP, normalize_track_gain_method
+
+    method = normalize_track_gain_method(
+        flat_config.get("logic_track_gain_method"),
+        default=TRACK_GAIN_METHOD_CLIP,
+    )
+    return 1.0 if method == TRACK_GAIN_METHOD_CLIP else 0.0
+
+
+def default_active_daw_clip_gain_quant_margin_db(flat_config: Mapping[str, Any]) -> float:
+    """Resolve the first enabled DAW processor's clip-gain quantization margin without loading DAW backends."""
+    found = _first_active_daw_id_and_ceiling(flat_config)
+    return daw_clip_gain_quant_margin_db(found[0], flat_config) if found is not None else 0.0

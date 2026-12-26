@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 import math
 from typing import Any
@@ -29,6 +29,29 @@ UNASSIGNED_LEAF_ROLE = "__unassigned_leaf__"
 
 
 @dataclass(frozen=True, slots=True)
+class Tier0ShiftSummary:
+    """Resolved uniform Phase 2 + Phase 3 TIER 0 fader shift provenance from graph_dict."""
+
+    phase2_rebalance_shift_db: float = 0.0
+    phase2_anchor_offset_db: float = 0.0
+    phase3_leaf_shift_db: float = 0.0
+    total_uniform_shift_db: float = 0.0
+    rebalance_mode: str = ""
+    driver_tracks: tuple[str, ...] = ()
+    outlier_tracks: tuple[str, ...] = ()
+    relaxed_outlier_tracks: tuple[str, ...] = ()
+    anchor_track: str = ""
+    target_max_fader_db: float | None = None
+    outlier_fader_cap_db: float | None = None
+    rebalance_unit_count: int = 0
+    inferred_from_legacy_leaves: bool = False
+
+    @property
+    def is_shifted(self) -> bool:
+        return abs(self.total_uniform_shift_db) >= 0.05
+
+
+@dataclass(frozen=True, slots=True)
 class LeafRenderContext:
     """Bundled display context for rendering TIER 0 table rows and Graph View leaf cards."""
 
@@ -41,6 +64,7 @@ class LeafRenderContext:
     gain_staging_off: bool = False
     ignore_balance: bool = False
     leaf_shift_db: float = 0.0
+    shift_summary: Tier0ShiftSummary = Tier0ShiftSummary()
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,6 +81,7 @@ class Tier0HeaderSpec:
     gain_staging_off: bool
     leaf_fader_shift_db: float
     max_leaf_spread_db: float
+    shift_summary: Tier0ShiftSummary = Tier0ShiftSummary()
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,6 +105,20 @@ class LeafTrackMeta:
     baked_gain_db: float = 0.0
     gain_staging_off: bool = False
     legacy_baked: bool = False
+    source_filename: str = ""
+    rebalance_outlier: bool = False
+    rebalance_auto_outlier: bool = False
+    rebalance_outlier_override: bool | None = None
+    outlier_relaxed_db: float = 0.0
+    gain_before_outlier_relax_db: float | None = None
+    group_limited: bool = False
+    group_governing_track: str = ""
+    group_governing_constraint: str = ""
+    gain_for_peak_db: float | None = None
+    gain_for_rms_db: float | None = None
+    source_true_peak_db: float | None = None
+    post_true_peak_db: float | None = None
+    manual_gain_db: float | None = None
 
 
 def safe_float(val: Any, default: float = 0.0) -> float:
@@ -381,6 +420,158 @@ def format_leaf_notes(
     return " \u00b7 ".join(parts)
 
 
+def _display_track_label(name: str) -> str:
+    txt = str(name or "").strip()
+    low = txt.lower()
+    for ext in _AUDIO_EXTS:
+        if low.endswith(ext):
+            return txt[: -len(ext)]
+    return txt
+
+
+def _str_tuple(raw: Any) -> tuple[str, ...]:
+    if not isinstance(raw, (list, tuple)):
+        return ()
+    return tuple(str(x) for x in raw if x)
+
+
+def _legacy_leaf_median_shift(graph_dict: Mapping[str, Any], p3_shift: float) -> Tier0ShiftSummary:
+    nodes = graph_dict.get("nodes") or {}
+    leaf_nets: list[float] = []
+    for node in nodes.values():
+        if not isinstance(node, Mapping) or node.get("track_type") not in ("Audio", "Instrument"):
+            continue
+        cls = str(node.get("classification") or "")
+        if cls in _INACTIVE_LEAF_CLASSES or cls == "Error":
+            continue
+        if node.get("is_inactive") or node.get("non_finite_error"):
+            continue
+        nv = _opt_float(node.get("net_gain_delta_db"))
+        if nv is not None:
+            leaf_nets.append(nv)
+    if leaf_nets:
+        leaf_nets.sort()
+        spread = leaf_nets[-1] - leaf_nets[0]
+        mid = len(leaf_nets) // 2
+        med = leaf_nets[mid] if len(leaf_nets) % 2 == 1 else 0.5 * (leaf_nets[mid - 1] + leaf_nets[mid])
+        if spread <= 0.15 and abs(med) >= 0.05 and abs(med - p3_shift) >= 0.05:
+            p2_inferred = round(med - p3_shift, 2)
+            return Tier0ShiftSummary(
+                phase2_rebalance_shift_db=p2_inferred,
+                phase3_leaf_shift_db=p3_shift,
+                total_uniform_shift_db=round(med, 2),
+                inferred_from_legacy_leaves=True,
+            )
+    return Tier0ShiftSummary(phase3_leaf_shift_db=p3_shift, total_uniform_shift_db=p3_shift)
+
+
+def resolve_tier0_shift_summary(graph_dict: Mapping[str, Any], gain_mode: str = "") -> Tier0ShiftSummary:
+    """Resolve signed uniform Phase 2 + Phase 3 TIER 0 shift provenance strictly from *graph_dict*."""
+    if is_graph_gain_staging_off(graph_dict) or is_graph_unity_mode(graph_dict, gain_mode):
+        return Tier0ShiftSummary()
+    p3_shift = graph_leaf_fader_shift_db(graph_dict)
+    ctx = graph_dict.get("preview_context")
+    if isinstance(ctx, Mapping) and (
+        "phase2_rebalance_shift_db" in ctx or "phase2_anchor_offset_db" in ctx
+    ):
+        p2_rebal = safe_float(ctx.get("phase2_rebalance_shift_db"))
+        p2_anchor = safe_float(ctx.get("phase2_anchor_offset_db"))
+        total = round(p2_rebal + p2_anchor + p3_shift, 2)
+        mode_raw = str(ctx.get("phase2_rebalance_mode") or ctx.get("fader_rebalance_mode") or "").strip().lower()
+        return Tier0ShiftSummary(
+            phase2_rebalance_shift_db=round(p2_rebal, 2),
+            phase2_anchor_offset_db=round(p2_anchor, 2),
+            phase3_leaf_shift_db=round(p3_shift, 2),
+            total_uniform_shift_db=total,
+            rebalance_mode=mode_raw,
+            driver_tracks=_str_tuple(ctx.get("phase2_driver_tracks")),
+            outlier_tracks=_str_tuple(ctx.get("phase2_outlier_tracks")),
+            relaxed_outlier_tracks=_str_tuple(ctx.get("phase2_relaxed_outlier_tracks")),
+            anchor_track=str(ctx.get("phase2_anchor_track") or ""),
+            target_max_fader_db=_opt_float(ctx.get("phase2_target_max_fader_db")),
+            outlier_fader_cap_db=_opt_float(ctx.get("phase2_outlier_fader_cap_db")),
+            rebalance_unit_count=int(ctx.get("phase2_rebalance_unit_count") or 0),
+            inferred_from_legacy_leaves=False,
+        )
+    return _legacy_leaf_median_shift(graph_dict, round(p3_shift, 2))
+
+
+def format_driver_compact(tracks: tuple[str, ...]) -> str:
+    """Format driver track list compactly (e.g. ``Synths_01`` or ``Synths_01 (+1)``)."""
+    if not tracks:
+        return ""
+    first = _display_track_label(tracks[0])
+    return f"{first} (+{len(tracks) - 1})" if len(tracks) > 1 else first
+
+
+def build_graph_audio_tracks_subtitle(shift: Tier0ShiftSummary) -> str:
+    """Format the concise blue subtitle rendered under Graph View's AUDIO TRACKS column header."""
+    if not shift.is_shifted and not shift.outlier_tracks:
+        return ""
+    mode_lbl = shift.rebalance_mode.upper() if shift.rebalance_mode else ""
+    tot_s = format_db(shift.total_uniform_shift_db, signed=True)
+    if abs(shift.phase2_anchor_offset_db) >= 0.05:
+        anchor_lbl = _display_track_label(shift.anchor_track) if shift.anchor_track else "Anchor"
+        return f"Anchor \u00b7 Net {tot_s} \u00b7 {anchor_lbl}"
+    if abs(shift.phase3_leaf_shift_db) >= 0.05 and abs(shift.phase2_rebalance_shift_db) < 0.05 and not shift.outlier_tracks:
+        return f"Bus shift \u00b7 Net {tot_s}"
+    parts: list[str] = []
+    if mode_lbl:
+        parts.append(mode_lbl)
+    if shift.is_shifted:
+        parts.append(f"Net {tot_s}")
+    drv = format_driver_compact(shift.driver_tracks)
+    if drv:
+        parts.append(drv)
+    elif abs(shift.phase3_leaf_shift_db) >= 0.05 and abs(shift.phase2_rebalance_shift_db) < 0.05:
+        parts.append("Bus shift")
+    elif not shift.is_shifted and shift.outlier_tracks:
+        n_out = len(shift.outlier_tracks)
+        parts.append(f"{n_out} {'outlier' if n_out == 1 else 'outliers'}")
+    return " \u00b7 ".join(parts)
+
+
+def _format_tier0_balance_part(spec: Tier0HeaderSpec, *, collapsed: bool) -> str:
+    shift = spec.shift_summary
+    eff_shift = shift.total_uniform_shift_db if shift.is_shifted else spec.leaf_fader_shift_db
+    if spec.max_leaf_spread_db > 0.15:
+        return f"spread \u00b1{spec.max_leaf_spread_db:.1f} dB"
+    mode_lbl = shift.rebalance_mode.upper() if shift.rebalance_mode else ""
+    mode_prefix = f"{mode_lbl} " if mode_lbl else ""
+    n_out = len(shift.outlier_tracks)
+    out_suffix = f" \u00b7 {n_out} {'outlier' if n_out == 1 else 'outliers'}" if (n_out > 0 and not collapsed) else ""
+    if abs(eff_shift) < 0.05:
+        return f"each nets 0.0 dB{out_suffix}"
+    tot_s = format_db(eff_shift, signed=True)
+    has_p2_rebal = abs(shift.phase2_rebalance_shift_db) >= 0.05
+    has_p2_anchor = abs(shift.phase2_anchor_offset_db) >= 0.05
+    has_p3 = abs(shift.phase3_leaf_shift_db) >= 0.05
+    if has_p2_anchor and has_p3:
+        if collapsed:
+            return f"each nets {tot_s} shifted"
+        p2s = format_db(shift.phase2_anchor_offset_db, signed=True)
+        p3s = format_db(shift.phase3_leaf_shift_db, signed=True)
+        return f"each nets {tot_s} ({p2s} anchor + {p3s} bus shift)"
+    if has_p2_anchor:
+        if collapsed:
+            return f"each nets {tot_s} anchor"
+        anc = _display_track_label(shift.anchor_track)
+        return f"each nets {tot_s} anchored to {anc}" if anc else f"each nets {tot_s} anchor shift"
+    if has_p2_rebal and has_p3:
+        if collapsed:
+            return f"each nets {tot_s} {mode_prefix}shifted"
+        p2s = format_db(shift.phase2_rebalance_shift_db, signed=True)
+        p3s = format_db(shift.phase3_leaf_shift_db, signed=True)
+        return f"each nets {tot_s} ({p2s} {mode_prefix}rebalance + {p3s} bus shift){out_suffix}"
+    if has_p2_rebal:
+        if collapsed:
+            return f"each nets {tot_s} {mode_prefix}rebalance"
+        drv = format_driver_compact(shift.driver_tracks)
+        drv_part = f" \u00b7 {drv}" if drv else ""
+        return f"each nets {tot_s} {mode_prefix}rebalance{drv_part}{out_suffix}"
+    return f"each nets {tot_s} bus shift" if collapsed else f"each nets {tot_s} bus headroom shift"
+
+
 def build_tier0_heading(spec: Tier0HeaderSpec, *, collapsed: bool) -> str:
     """Format the collapsible TIER 0 · AUDIO TRACKS header bar text for expanded or collapsed state."""
     chevron = "\u25b8" if collapsed else "\u25be"
@@ -393,12 +584,7 @@ def build_tier0_heading(spec: Tier0HeaderSpec, *, collapsed: bool) -> str:
         bal_part = "unity faders"
     else:
         mode_part = f"{track_lbl} + Inverse Fader"
-        if abs(spec.leaf_fader_shift_db) >= 0.05:
-            bal_part = f"each nets {format_db(spec.leaf_fader_shift_db, signed=True)} headroom shift"
-        elif spec.max_leaf_spread_db > 0.15:
-            bal_part = f"spread \u00b1{spec.max_leaf_spread_db:.1f} dB"
-        else:
-            bal_part = "each nets 0.0 dB"
+        bal_part = _format_tier0_balance_part(spec, collapsed=collapsed)
     cnt_part = f"{spec.active_count} active"
     if spec.unassigned_count > 0:
         cnt_part += f", {spec.unassigned_count} unassigned"
@@ -418,6 +604,61 @@ def build_tier0_heading(spec: Tier0HeaderSpec, *, collapsed: bool) -> str:
         f"{chevron} TIER 0 \u00b7 AUDIO TRACKS \u00b7 {mode_part} "
         f"({cnt_part} \u00b7 {bal_part} \u2014 click to collapse)"
     )
+
+
+def build_leaf_fader_breakdown_lines(
+    node: Mapping[str, Any],
+    meta: LeafTrackMeta | None,
+    shift: Tier0ShiftSummary,
+    *,
+    daw_mode: str = "protools",
+    gain_mode: str = "",
+) -> list[str]:
+    """Build exact arithmetic breakdown lines explaining a TIER 0 track's effective fader."""
+    gain_lbl = capabilities_for_mode(daw_mode).gain_column_label(gain_mode)
+    actual_pre = safe_float(node.get("clip_gain_db")) + safe_float(node.get("leaf_trim_db"))
+    baked = safe_float(node.get("baked_gain_db"))
+    eff_fdr = safe_float(node.get("recommended_fader_db"))
+    planned_pre = meta.planned_pre_db if (meta is not None and not meta.legacy_baked) else actual_pre
+    raw_inv = -planned_pre if (meta is not None and not meta.legacy_baked) else -(actual_pre + baked)
+    lines: list[str] = []
+
+    if meta is not None and meta.outlier_relaxed_db >= 0.05 and meta.gain_before_outlier_relax_db is not None:
+        lines.append(
+            f"Outlier peak relaxation: {format_db(meta.gain_before_outlier_relax_db, signed=True)} "
+            f"\u2192 {format_db(planned_pre, signed=True)} ({format_db(meta.outlier_relaxed_db, signed=True)})"
+        )
+    lines.append(
+        f"Raw inverse fader: {format_db(raw_inv, signed=True)} "
+        f"(compensates {format_db(-raw_inv, signed=True)} {gain_lbl})"
+    )
+    residual = planned_pre - actual_pre
+    if meta is not None and not meta.legacy_baked and abs(residual) >= 0.05:
+        lines.append(
+            f"DAW pre-gain clamp/quant residual: {format_db(residual, signed=True)} "
+            f"(planned {format_db(planned_pre, signed=True)} vs applied {format_db(actual_pre, signed=True)})"
+        )
+    if abs(shift.phase2_anchor_offset_db) >= 0.05:
+        anc = _display_track_label(shift.anchor_track)
+        anc_note = f" (anchored to {anc})" if anc else ""
+        lines.append(f"Phase 2 anchor shift: {format_db(shift.phase2_anchor_offset_db, signed=True)}{anc_note}")
+    elif abs(shift.phase2_rebalance_shift_db) >= 0.05:
+        mode_lbl = shift.rebalance_mode.upper() if shift.rebalance_mode else "Headroom"
+        drv = format_driver_compact(shift.driver_tracks)
+        drv_note = f" (driven by {drv})" if drv else ""
+        lines.append(f"Phase 2 {mode_lbl} rebalance shift: {format_db(shift.phase2_rebalance_shift_db, signed=True)}{drv_note}")
+    if abs(shift.phase3_leaf_shift_db) >= 0.05:
+        lines.append(f"Phase 3 bus headroom shift: {format_db(shift.phase3_leaf_shift_db, signed=True)}")
+    if meta is not None and meta.rebalance_outlier:
+        cap_s = f", cap {format_db(shift.outlier_fader_cap_db, signed=True)}" if shift.outlier_fader_cap_db is not None else ""
+        src_lbl = "manual outlier" if meta.rebalance_outlier_override is True else "auto outlier"
+        lines.append(f"Outlier status: {src_lbl} (exempt from bulk shift{cap_s})")
+    elif meta is not None and meta.rebalance_outlier_override is False:
+        lines.append("Outlier status: manually pinned to bulk")
+    lines.append(f"Effective track fader: {format_db(eff_fdr, signed=True)}")
+    net_val = safe_float(node.get("net_gain_delta_db"))
+    lines.append(f"Net track delta: {format_db(net_val, signed=True)}")
+    return lines
 
 
 def _track_classification_summary(track: Any, src: Any) -> tuple[str | None, str, float | None, float | None]:
@@ -451,6 +692,147 @@ def _track_classification_summary(track: Any, src: Any) -> tuple[str | None, str
     return override, "", raw_pk, raw_rms
 
 
+def _unified_sources_override(sources: Sequence[Any]) -> bool | None:
+    has_true = False
+    for trk in sources:
+        ov = getattr(trk, "rebalance_outlier_override", None)
+        if ov is False:
+            return False
+        if ov is True:
+            has_true = True
+    return True if has_true else None
+
+
+def _extract_rebalance_meta(
+    track: Any,
+    src: Any,
+    *,
+    all_sources: Sequence[Any] = (),
+    use_output_levels: bool = False,
+) -> dict[str, Any]:
+    multi = len(all_sources) > 1
+    live = track if multi else (src if src is not None else track)
+    out_pr = (track.processor_results or {}).get("bimodal_normalize") if track is not None else None
+    src_pr = (src.processor_results or {}).get("bimodal_normalize") if src is not None else None
+    pr = (out_pr if out_pr is not None else src_pr) if (multi or use_output_levels) else (src_pr if src_pr is not None else out_pr)
+    data = pr.data if (pr is not None and isinstance(pr.data, Mapping)) else {}
+    if multi:
+        ov = _unified_sources_override(all_sources)
+    else:
+        raw_ov = getattr(live, "rebalance_outlier_override", None)
+        ov = raw_ov if isinstance(raw_ov, bool) else None
+    relaxed = safe_float(data.get("outlier_relaxed_db"), 0.0)
+    src_tp = _opt_float(data.get("source_true_peak_db"))
+    post_tp = (
+        round(src_tp + float(pr.gain_db), 2)
+        if (src_tp is not None and pr is not None)
+        else _opt_float(data.get("post_true_peak_db"))
+    )
+    return {
+        "rebalance_outlier": bool(data.get("rebalance_outlier", False)),
+        "rebalance_auto_outlier": bool(data.get("rebalance_auto_outlier", False)),
+        "rebalance_outlier_override": ov,
+        "outlier_relaxed_db": relaxed,
+        "gain_before_outlier_relax_db": _opt_float(data.get("gain_db_before_outlier_relax")),
+        "group_limited": bool(data.get("group_limited", False)),
+        "group_governing_track": str(data.get("group_governing_track") or ""),
+        "group_governing_constraint": str(data.get("group_governing_constraint") or ""),
+        "gain_for_peak_db": _opt_float(data.get("gain_for_peak")),
+        "gain_for_rms_db": _opt_float(data.get("gain_for_rms")),
+        "source_true_peak_db": src_tp,
+        "post_true_peak_db": post_tp,
+        "manual_gain_db": _opt_float(getattr(live, "manual_gain_db", None)),
+    }
+
+
+def _resolve_entry_source_tracks(
+    session: SessionContext,
+    entry: Any,
+    src_map: Mapping[str, Any],
+) -> list[Any]:
+    topo = getattr(session, "topology", None)
+    for topo_entry in (getattr(topo, "entries", None) or ()):
+        if topo_entry.output_filename == entry.output_filename and topo_entry.sources:
+            found: list[Any] = []
+            seen: set[str] = set()
+            for src in topo_entry.sources:
+                hit = src_map.get(src.input_filename)
+                if hit is not None and hit.filename not in seen:
+                    seen.add(hit.filename)
+                    found.append(hit)
+            if found:
+                return found
+    direct = src_map.get(entry.output_filename)
+    return [direct] if direct is not None else []
+
+
+@dataclass(frozen=True, slots=True)
+class _LeafBuildContext:
+    session: SessionContext
+    assignments: Mapping[str, str]
+    folder_names: Mapping[str, str]
+    out_map: Mapping[str, Any]
+    src_map: Mapping[str, Any]
+    topo_by_out: Mapping[str, Any]
+    gs_off: bool
+    get_strip_text: Callable[[str], str] | None
+
+
+def _build_single_leaf_meta(entry: Any, ctx: _LeafBuildContext) -> tuple[LeafTrackMeta, bool]:
+    from sessionpreplib.gain_staging import entry_needs_routed_envelope
+
+    out_tc = ctx.out_map.get(entry.output_filename)
+    all_srcs = _resolve_entry_source_tracks(ctx.session, entry, ctx.src_map)
+    src_tc = all_srcs[0] if all_srcs else None
+    ref_tc = out_tc if out_tc is not None else src_tc
+    folder_id = ctx.assignments.get(entry.entry_id)
+    is_assigned = bool(folder_id)
+    folder_name = ctx.folder_names.get(str(folder_id), "") if is_assigned else ""
+    strip_txt = ctx.get_strip_text(entry.entry_id) if ctx.get_strip_text is not None else ""
+    legacy_baked = bool(ref_tc is not None and is_legacy_baked_prepared_track(ctx.session, ref_tc))
+    topo_entry = ctx.topo_by_out.get(entry.output_filename)
+    routed_out = bool(
+        out_tc is not None and not legacy_baked
+        and (len(all_srcs) > 1 or (topo_entry is not None and entry_needs_routed_envelope(topo_entry)))
+    )
+    cls_src = None if routed_out else src_tc
+    override, cls_lbl, raw_pk, raw_rms = (
+        _track_classification_summary(ref_tc, cls_src) if ref_tc is not None else (None, "", None, None)
+    )
+    rebal_extra = (
+        _extract_rebalance_meta(ref_tc, src_tc, all_sources=all_srcs, use_output_levels=routed_out)
+        if ref_tc is not None else {}
+    )
+    repaired = bool(ref_tc is not None and is_repaired_transfer_track(ctx.session, ref_tc))
+    fwd_db, fdr_db = planned_normalization_gains(ctx.session, ref_tc) if ref_tc is not None else (0.0, 0.0)
+    channels = int(getattr(ref_tc, "channels", 2) or 2) if ref_tc is not None else 2
+    src_fn = str(entry.output_filename) if len(all_srcs) > 1 else (
+        str(src_tc.filename) if src_tc is not None else str(entry.output_filename)
+    )
+    meta = LeafTrackMeta(
+        daw_track_name=(entry.daw_track_name or "").strip() or entry.output_filename,
+        output_filename=entry.output_filename,
+        source_filename=src_fn,
+        channels=channels,
+        group=str(entry.group or ""),
+        folder_name=folder_name,
+        assigned=is_assigned,
+        is_repaired=repaired,
+        strip_summary=strip_txt,
+        governing_override=override,
+        classification=cls_lbl,
+        raw_peak_db=raw_pk,
+        raw_rms_db=raw_rms,
+        planned_pre_db=0.0 if (ctx.gs_off or legacy_baked) else fwd_db,
+        planned_fader_db=0.0 if ctx.gs_off else fdr_db,
+        baked_gain_db=fwd_db if legacy_baked else 0.0,
+        gain_staging_off=ctx.gs_off,
+        legacy_baked=legacy_baked,
+        **rebal_extra,
+    )
+    return meta, is_assigned
+
+
 def build_leaf_track_metadata(
     session: SessionContext | None,
     dp_id: str,
@@ -461,53 +843,29 @@ def build_leaf_track_metadata(
     if session is None:
         return {}, ()
     dp_state = session.daw_state.get(dp_id) or {}
-    assignments: Mapping[str, str] = dp_state.get("assignments") or {}
     folder_names = {
         str(f.get("id", "")): str(f.get("name", ""))
         for f in (dp_state.get("folders") or ())
         if isinstance(f, Mapping)
     }
-    out_map = {t.filename: t for t in session.output_tracks}
-    src_map = {t.filename: t for t in session.tracks}
-    gs_off = str(opts.get("gain_staging_mode", session.effective_gain_staging_mode())) == GAIN_STAGING_OFF
+    ctx = _LeafBuildContext(
+        session=session,
+        assignments=dp_state.get("assignments") or {},
+        folder_names=folder_names,
+        out_map={t.filename: t for t in session.output_tracks},
+        src_map={t.filename: t for t in session.tracks},
+        topo_by_out={
+            e.output_filename: e
+            for e in (getattr(getattr(session, "topology", None), "entries", None) or ())
+        },
+        gs_off=str(opts.get("gain_staging_mode", session.effective_gain_staging_mode())) == GAIN_STAGING_OFF,
+        get_strip_text=get_strip_text,
+    )
     assigned_map: dict[str, LeafTrackMeta] = {}
     used_lc: set[str] = set()
     unassigned: list[LeafTrackMeta] = []
-
     for entry in session.transfer_manifest:
-        out_tc = out_map.get(entry.output_filename)
-        src_tc = src_map.get(entry.output_filename)
-        ref_tc = out_tc if out_tc is not None else src_tc
-        folder_id = assignments.get(entry.entry_id)
-        is_assigned = bool(folder_id)
-        folder_name = folder_names.get(str(folder_id), "") if is_assigned else ""
-        strip_txt = get_strip_text(entry.entry_id) if get_strip_text is not None else ""
-        override, cls_lbl, raw_pk, raw_rms = (
-            _track_classification_summary(ref_tc, src_tc) if ref_tc is not None else (None, "", None, None)
-        )
-        repaired = bool(ref_tc is not None and is_repaired_transfer_track(session, ref_tc))
-        legacy_baked = bool(ref_tc is not None and is_legacy_baked_prepared_track(session, ref_tc))
-        fwd_db, fdr_db = planned_normalization_gains(session, ref_tc) if ref_tc is not None else (0.0, 0.0)
-        channels = int(getattr(ref_tc, "channels", 2) or 2) if ref_tc is not None else 2
-        meta = LeafTrackMeta(
-            daw_track_name=(entry.daw_track_name or "").strip() or entry.output_filename,
-            output_filename=entry.output_filename,
-            channels=channels,
-            group=str(entry.group or ""),
-            folder_name=folder_name,
-            assigned=is_assigned,
-            is_repaired=repaired,
-            strip_summary=strip_txt,
-            governing_override=override,
-            classification=cls_lbl,
-            raw_peak_db=raw_pk,
-            raw_rms_db=raw_rms,
-            planned_pre_db=0.0 if (gs_off or legacy_baked) else fwd_db,
-            planned_fader_db=0.0 if gs_off else fdr_db,
-            baked_gain_db=fwd_db if legacy_baked else 0.0,
-            gain_staging_off=gs_off,
-            legacy_baked=legacy_baked,
-        )
+        meta, is_assigned = _build_single_leaf_meta(entry, ctx)
         if is_assigned:
             key = meta.daw_track_name
             if key.lower() in used_lc:
@@ -535,7 +893,7 @@ def build_unassigned_leaf_node(meta: LeafTrackMeta, *, use_trim: bool = False) -
         "track_name": meta.daw_track_name,
         "track_type": "Audio",
         "format": "Mono" if meta.channels == 1 else "Stereo",
-        "classification": meta.classification or "Silent",
+        "classification": meta.classification or ("Silent" if in_pk is None else "Peak"),
         "governing": meta.classification if meta.classification in ("Peak", "RMS") else None,
         "pre_insert_peak_db": in_pk,
         "pre_insert_rms_db": in_rms,

@@ -20,7 +20,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from sessionpreplib.daw_processor import track_has_baked_gain
 from sessionpreplib.gain_staging import apply_group_gains, sync_output_track_gain_state
+from sessionpreplib.models import GAIN_STAGING_OFF
 from sessionpreplib.strip_silence import default_group_strip_silence
 
 from ..prefs.groups_table_layout import apply_groups_table_layout
@@ -74,6 +76,8 @@ class GroupsController(QObject):
     setup_table_refresh_requested = Signal()
     file_tab_refresh_requested = Signal(object)
     mode_cells_refresh_requested = Signal()
+    post_gain_rebalanced = Signal()
+    track_gains_changed = Signal()
     prepare_stale_requested = Signal()
     detail_tab_dirty_changed = Signal(int, str, bool)
     auto_fit_requested = Signal()
@@ -730,12 +734,20 @@ class GroupsController(QObject):
         if not session:
             return
         if session.processors:
+            from .table_controller import apply_gain_spinbox_tooltip
+
             flat = self._state.flat_config()
             session.config["_fader_ceiling_db"] = float(flat.get("_fader_ceiling_db", 12.0))
+            session.config["_clip_gain_quant_margin_db"] = float(flat.get("_clip_gain_quant_margin_db", 0.0))
             session.config["fader_headroom_db"] = flat.get("fader_headroom_db", 8.0)
+            session.config["fader_rebalance_mode"] = flat.get("fader_rebalance_mode", "p95")
+            session.config["fader_outlier_headroom_db"] = flat.get("fader_outlier_headroom_db", 2.0)
+            session.config["fader_rebalance_outlier_relax"] = bool(flat.get("fader_rebalance_outlier_relax", True))
             session.config["anchor"] = flat.get("anchor")
+            prev_linked = session.config.get("_gain_linked_groups")
+            prev_linked_snap = None if prev_linked is None else set(prev_linked)
             previous = [
-                (pr, pr.gain_db, pr.data.get("fader_offset", 0.0))
+                (pr, float(pr.gain_db), float(pr.data.get("fader_offset", 0.0)))
                 for t in session.tracks
                 for pr in t.processor_results.values()
             ]
@@ -744,15 +756,24 @@ class GroupsController(QObject):
                 linked_groups={name for name, linked in self.gain_linked_map().items() if linked},
                 headroom_db=session.config.get("fader_headroom_db", 8.0),
                 anchor=session.config.get("anchor"),
+                rebalance_mode=session.config.get("fader_rebalance_mode"),
+                outlier_headroom_db=session.config.get("fader_outlier_headroom_db"),
+                allow_outlier_relax=session.config.get("fader_rebalance_outlier_relax"),
                 allow_disk_reload=False,
             )
-            sync_output_track_gain_state(session)
-            if any(
-                pr.gain_db != gain or pr.data.get("fader_offset", 0.0) != fader
-                for pr, gain, fader in previous
+            stale_or_conflict = sync_output_track_gain_state(session)
+            gains_changed = any(abs(float(pr.gain_db) - g) > 1e-9 for pr, g, _f in previous)
+            faders_changed = any(
+                abs(float(pr.data.get("fader_offset", 0.0)) - f) > 1e-9 for pr, _g, f in previous
+            )
+            linked_changed = prev_linked_snap != session.config.get("_gain_linked_groups")
+            if stale_or_conflict or (
+                (gains_changed or faders_changed)
+                and any(track_has_baked_gain(t) for t in (*session.tracks, *session.output_tracks))
             ):
                 self.prepare_stale_requested.emit()
 
+            gs_off = session.effective_gain_staging_mode() == GAIN_STAGING_OFF
             self._track_table.setSortingEnabled(False)
             for row in range(self._track_table.rowCount()):
                 fname_item = self._track_table.item(row, TrackCol.FILE)
@@ -767,14 +788,20 @@ class GroupsController(QObject):
                 spin = self._track_table.cellWidget(row, TrackCol.GAIN)
                 if isinstance(spin, QDoubleSpinBox):
                     spin.blockSignals(True)
-                    spin.setValue(pr.gain_db)
+                    spin.setValue(0.0 if gs_off else pr.gain_db)
                     spin.blockSignals(False)
+                    apply_gain_spinbox_tooltip(spin, pr, gs_off=gs_off)
                 gain_sort = self._track_table.item(row, TrackCol.GAIN)
                 if isinstance(gain_sort, _SortableItem):
-                    gain_sort.setText(f"{pr.gain_db:+.1f}")
-                    gain_sort._sort_key = pr.gain_db
+                    val = 0.0 if gs_off else pr.gain_db
+                    gain_sort.setText(f"{val:+.1f}")
+                    gain_sort._sort_key = val
             self._track_table.setSortingEnabled(True)
             self.mode_cells_refresh_requested.emit()
+            if gains_changed:
+                self.post_gain_rebalanced.emit()
+            if gains_changed or faders_changed or linked_changed:
+                self.track_gains_changed.emit()
         self.setup_table_refresh_requested.emit()
         if self._state.current_track and self._state.current_track.status == "OK":
             self.file_tab_refresh_requested.emit(self._state.current_track)

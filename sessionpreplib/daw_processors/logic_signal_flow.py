@@ -131,6 +131,196 @@ def logic_donor_trim_info() -> TrimPluginInfo:
     )
 
 
+def _opt_finite_float(val: Any) -> float | None:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    f = float(val)
+    return f if math.isfinite(f) else None
+
+
+def _is_active_norm_track(session: SessionContext, track: TrackContext) -> bool:
+    """Return True when *track* actively participates in Peak-Capped RMS normalization."""
+    from ..audio_utils import INACTIVE_NORMALIZATION_CLASSIFICATIONS
+
+    if not bool(session.config.get("bimodal_normalize_enabled", True)):
+        return False
+    if track.status != "OK" or "bimodal_normalize" in track.processor_skip:
+        return False
+    pr = track.processor_results.get("bimodal_normalize")
+    return pr is not None and not pr.error and pr.classification not in INACTIVE_NORMALIZATION_CLASSIFICATIONS
+
+
+def _rg_cap_from_levels(
+    det_pk: float | None,
+    src_tp: float | None,
+    det_rms: float | None,
+    *,
+    tgt_pk: float,
+    tgt_rms: float,
+    tp_missing: bool = False,
+) -> int:
+    from ..processors.peak_capped_rms import TRUE_PEAK_CHECK_THRESHOLD_DB
+
+    caps: list[float] = [0.0]
+    if det_pk is not None:
+        if src_tp is not None and not tp_missing:
+            caps.append(min(-2.0, tgt_pk + 4.0) - det_pk)
+            caps.append(-1.0 - src_tp)
+        else:
+            caps.append(min(TRUE_PEAK_CHECK_THRESHOLD_DB, tgt_pk + 0.5) - det_pk)
+            if src_tp is not None:
+                caps.append(-1.0 - src_tp)
+    if det_rms is not None:
+        caps.append((tgt_rms + 3.0) - det_rms)
+    safe_floor = math.floor(min(caps) + 1e-9)
+    return max(int(LOGIC_REGION_GAIN_MIN_DB), min(int(LOGIC_REGION_GAIN_MAX_DB), safe_floor))
+
+
+def _single_track_relaxed_rg_cap(track: TrackContext, *, require_relaxed: bool = True) -> int | None:
+    """Return strict integer Region Gain upper bound for one track, else None."""
+    pr = track.processor_results.get("bimodal_normalize")
+    if pr is None or pr.classification in ("Silent", "Error", "Unknown"):
+        return None
+    data = pr.data if isinstance(pr.data, Mapping) else {}
+    relaxed = _opt_finite_float(data.get("outlier_relaxed_db")) or 0.0
+    if require_relaxed and relaxed <= 1e-9:
+        return None
+    tgt_pk = _opt_finite_float(data.get("target_peak"))
+    tgt_rms = _opt_finite_float(data.get("target_rms"))
+    return _rg_cap_from_levels(
+        _opt_finite_float(data.get("detected_peak_db")),
+        _opt_finite_float(data.get("source_true_peak_db")),
+        _opt_finite_float(data.get("detected_rms_db")),
+        tgt_pk=-6.0 if tgt_pk is None else tgt_pk,
+        tgt_rms=-18.0 if tgt_rms is None else tgt_rms,
+    )
+
+
+def _resolve_logic_rg_active_members(
+    session: SessionContext,
+    track: TrackContext,
+    by_name: Mapping[str, TrackContext],
+    entry: Any,
+    *,
+    is_output_track: bool,
+) -> list[TrackContext]:
+    """Resolve live active normalization source tracks for *track* (avoiding stale output_tracks metadata)."""
+    if is_output_track:
+        live_sources: list[TrackContext] = []
+        seen_src: set[int] = set()
+        if entry is not None:
+            for s in (getattr(entry, "sources", None) or ()):
+                st = by_name.get(getattr(s, "input_filename", ""))
+                if st is not None and id(st) not in seen_src:
+                    seen_src.add(id(st))
+                    live_sources.append(st)
+        elif track.filename in by_name:
+            live_sources.append(by_name[track.filename])
+        if live_sources:
+            return [st for st in live_sources if _is_active_norm_track(session, st)]
+    return [track] if _is_active_norm_track(session, track) else []
+
+
+def _logic_relaxed_rg_cap(session: SessionContext, track: TrackContext) -> int | None:
+    """Return shared minimum integer Region Gain cap across active *track*, routed outputs, and linked siblings."""
+    from ..gain_staging import compute_routed_channel_envelopes, entry_needs_routed_envelope
+
+    if not _is_active_norm_track(session, track):
+        return None
+    by_name = {t.filename: t for t in session.tracks if t.status == "OK"}
+    is_output_track = any(ot is track for ot in (session.output_tracks or ()))
+    topo_entries = getattr(getattr(session, "topology", None), "entries", None) or ()
+    entry = (
+        next((e for e in topo_entries if getattr(e, "output_filename", None) == track.filename), None)
+        if is_output_track
+        else None
+    )
+    active_members = _resolve_logic_rg_active_members(
+        session, track, by_name, entry, is_output_track=is_output_track,
+    )
+    if not active_members:
+        return None
+
+    linked_groups = session.config.get("_gain_linked_groups")
+    active_groups = {
+        m.group for m in active_members
+        if m.group and (linked_groups is None or m.group in linked_groups)
+    }
+    linked_siblings: list[TrackContext] = []
+    seen_ids = {id(m) for m in active_members}
+    if active_groups:
+        for sibling in session.tracks:
+            if id(sibling) not in seen_ids and sibling.group in active_groups and _is_active_norm_track(session, sibling):
+                seen_ids.add(id(sibling))
+                linked_siblings.append(sibling)
+
+    any_relaxed = any(
+        (_opt_finite_float((pr.data if isinstance(pr.data, Mapping) else {}).get("outlier_relaxed_db")) or 0.0) > 1e-9
+        for m in (*active_members, *linked_siblings)
+        for pr in (m.processor_results.get("bimodal_normalize"),)
+        if pr is not None
+    )
+    if not any_relaxed:
+        return None
+
+    caps: list[int] = []
+    if entry is not None and entry_needs_routed_envelope(entry):
+        pr = track.processor_results.get("bimodal_normalize")
+        data = pr.data if (pr is not None and isinstance(pr.data, Mapping)) else {}
+        tgt_pk = _opt_finite_float(data.get("target_peak"))
+        tgt_rms = _opt_finite_float(data.get("target_rms"))
+        for env in compute_routed_channel_envelopes(entry, by_name):
+            caps.append(_rg_cap_from_levels(
+                env.peak_db, env.true_peak_db, env.rms_db,
+                tgt_pk=-6.0 if tgt_pk is None else tgt_pk,
+                tgt_rms=-18.0 if tgt_rms is None else tgt_rms,
+                tp_missing=env.true_peak_missing,
+            ))
+        for sib in linked_siblings:
+            c = _single_track_relaxed_rg_cap(sib, require_relaxed=False)
+            if c is not None:
+                caps.append(c)
+    else:
+        for m in (*active_members, *linked_siblings):
+            c = _single_track_relaxed_rg_cap(m, require_relaxed=False)
+            if c is not None:
+                caps.append(c)
+    return min(caps) if caps else None
+
+
+def _resolve_logic_region_gain_plan(
+    session: SessionContext,
+    track: TrackContext,
+    plan: TrackStagingPlan,
+    eff_mode: str,
+    limits: HostGainLimits,
+) -> TrackStagingPlan:
+    safe_cap = _logic_relaxed_rg_cap(session, track)
+    upper = safe_cap if safe_cap is not None else int(LOGIC_REGION_GAIN_MAX_DB)
+    int_rg = max(int(LOGIC_REGION_GAIN_MIN_DB), min(upper, round(plan.clip_gain_db)))
+    if eff_mode == GAIN_MODE_CLIP_AND_FADER:
+        target_net = plan.clip_gain_db + plan.fader_db
+        raw_fader = target_net - float(int_rg)
+        if raw_fader > limits.fader_max_db:
+            needed = math.ceil(target_net - limits.fader_max_db)
+            int_rg = max(int(LOGIC_REGION_GAIN_MIN_DB), min(upper, needed))
+            raw_fader = target_net - float(int_rg)
+        elif raw_fader < limits.fader_min_db:
+            int_rg = max(int(LOGIC_REGION_GAIN_MIN_DB), min(upper, math.floor(target_net - limits.fader_min_db)))
+            raw_fader = target_net - float(int_rg)
+        fader = round(max(limits.fader_min_db, min(limits.fader_max_db, raw_fader)), 4)
+    else:
+        fader = 0.0
+    return TrackStagingPlan(
+        filepath=plan.filepath,
+        clip_gain_db=float(int_rg),
+        trim_gain_db=0.0,
+        fader_db=fader + 0.0,
+        baked_gain_db=plan.baked_gain_db,
+        prepared_fader_db=plan.prepared_fader_db,
+    )
+
+
 def resolve_logic_track_staging(
     session: SessionContext,
     track: TrackContext,
@@ -144,8 +334,8 @@ def resolve_logic_track_staging(
     In Region Gain modes (``clip_gain_and_fader`` / ``clip_gain_unity``), Logic Pro stores
     Region Gain in integer 1 dB steps (``-30..+30 dB``). Preserves session-level rebalance
     shifts and named anchors in ``plan.fader_db`` by absorbing only the quantization residual
-    and bounding pre-insert gain whenever the fader would otherwise exceed host limits so
-    per-track and bus-sum rough-mix balance stays at 0.00 dB drift.
+    and bounding pre-insert gain whenever the fader would otherwise exceed host limits, while
+    guaranteeing relaxed outliers never round up past pre-insert peak/true-peak safety ceilings.
     """
     eff_mode = resolve_effective_gain_mode(
         normalize_logic_gain_mode(gain_mode),
@@ -154,33 +344,7 @@ def resolve_logic_track_staging(
     limits = logic_host_limits(fader_ceiling_db)
     plan = resolve_track_staging(session, track, eff_mode, limits=limits)
     if eff_mode in REGION_GAIN_LOGIC_MODES and abs(plan.baked_gain_db) < 1e-9:
-        int_rg = max(int(LOGIC_REGION_GAIN_MIN_DB), min(int(LOGIC_REGION_GAIN_MAX_DB), round(plan.clip_gain_db)))
-        if eff_mode == GAIN_MODE_CLIP_AND_FADER:
-            target_net = plan.clip_gain_db + plan.fader_db
-            raw_fader = target_net - float(int_rg)
-            if raw_fader > limits.fader_max_db:
-                int_rg = max(
-                    int(LOGIC_REGION_GAIN_MIN_DB),
-                    min(int(LOGIC_REGION_GAIN_MAX_DB), math.ceil(target_net - limits.fader_max_db)),
-                )
-                raw_fader = target_net - float(int_rg)
-            elif raw_fader < limits.fader_min_db:
-                int_rg = max(
-                    int(LOGIC_REGION_GAIN_MIN_DB),
-                    min(int(LOGIC_REGION_GAIN_MAX_DB), math.floor(target_net - limits.fader_min_db)),
-                )
-                raw_fader = target_net - float(int_rg)
-            fader = round(max(limits.fader_min_db, min(limits.fader_max_db, raw_fader)), 4)
-        else:
-            fader = 0.0
-        return TrackStagingPlan(
-            filepath=plan.filepath,
-            clip_gain_db=float(int_rg),
-            trim_gain_db=0.0,
-            fader_db=fader + 0.0,
-            baked_gain_db=plan.baked_gain_db,
-            prepared_fader_db=plan.prepared_fader_db,
-        )
+        return _resolve_logic_region_gain_plan(session, track, plan, eff_mode, limits)
     if not apply_trim_gain and abs(plan.baked_gain_db) < 1e-9 and abs(plan.trim_gain_db) > 1e-9:
         return TrackStagingPlan(
             filepath=plan.filepath,

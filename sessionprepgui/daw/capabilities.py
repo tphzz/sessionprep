@@ -331,6 +331,9 @@ _DAW_CONFIG_CONTEXT_KEYS: tuple[str, ...] = (
     "target_rms",
     "max_gain_db",
     "fader_headroom_db",
+    "fader_rebalance_mode",
+    "fader_outlier_headroom_db",
+    "fader_rebalance_outlier_relax",
     "dbfs_convention",
     "window",
     "stereo_mode",
@@ -389,10 +392,6 @@ def _resolve_live_source_tracks(
     """Return live ``session.tracks`` source instance(s) feeding *track* (including topology sources)."""
     sources: list[Any] = []
     seen: set[int] = set()
-    direct = src_map.get(track.filename)
-    if direct is not None:
-        sources.append(direct)
-        seen.add(id(direct))
     topo = getattr(session, "topology", None)
     for topo_entry in (getattr(topo, "entries", None) or ()):
         if getattr(topo_entry, "output_filename", None) != track.filename:
@@ -402,7 +401,10 @@ def _resolve_live_source_tracks(
             if st is not None and id(st) not in seen:
                 sources.append(st)
                 seen.add(id(st))
-    return sources if sources else [track]
+    if sources:
+        return sources
+    direct = src_map.get(track.filename)
+    return [direct] if direct is not None else [track]
 
 
 def _raw_track_gain_state(session: Any, track: Any, primary_source: Any) -> tuple[float, float, bool]:
@@ -464,7 +466,12 @@ def _single_source_gain_tuple(session: Any, track: Any, source: Any) -> tuple[An
     manual_r = round(float(manual), 4) if (manual is not None and math.isfinite(float(manual))) else None
     cls_ov = getattr(source, "classification_override", None) or getattr(track, "classification_override", None)
     anchor_ov = getattr(source, "rms_anchor_override", None) or getattr(track, "rms_anchor_override", None)
+    out_ov = getattr(source, "rebalance_outlier_override", None)
+    if out_ov is None:
+        out_ov = getattr(track, "rebalance_outlier_override", None)
     group = getattr(source, "group", None) or getattr(track, "group", None) or ""
+    linked_groups = cfg.get("_gain_linked_groups")
+    group_linked = bool(group) and (linked_groups is None or group in linked_groups)
     return (
         str(getattr(source, "filename", "")),
         enabled,
@@ -474,7 +481,9 @@ def _single_source_gain_tuple(session: Any, track: Any, source: Any) -> tuple[An
         manual_r,
         cls_ov,
         anchor_ov,
+        out_ov,
         str(group),
+        group_linked,
         _repair_recipe_tuple(getattr(source, "repair_recipe", None)),
     )
 
@@ -530,7 +539,8 @@ def build_tracks_fingerprints(
             src_hashes[entry_id] = eff_hashes[entry_id]
             continue
         sources = _resolve_live_source_tracks(session, tc, src_map)
-        fwd, raw_fdr, active = _raw_track_gain_state(session, tc, sources[0])
+        primary_src = tc if len(sources) > 1 else sources[0]
+        fwd, raw_fdr, active = _raw_track_gain_state(session, tc, primary_src)
         is_baked = bool(is_legacy_baked_prepared_track(session, tc))
         norm_media, stat_pair, media_fdr, resolve_err = _resolved_media_fingerprint(session, tc)
         tc_recipe = _repair_recipe_tuple(getattr(tc, "repair_recipe", None))
@@ -605,9 +615,15 @@ def _tracks_context_changed(
     *,
     gs_changed: bool,
 ) -> bool:
-    rebalance_cfg_changed = (
-        ("fader_ceiling_db" in saved_ctx and saved_ctx.get("fader_ceiling_db") != current_ctx.get("fader_ceiling_db"))
-        or ("fader_headroom_db" in saved_ctx and saved_ctx.get("fader_headroom_db") != current_ctx.get("fader_headroom_db"))
+    rebalance_cfg_changed = any(
+        k in saved_ctx and saved_ctx.get(k) != current_ctx.get(k)
+        for k in (
+            "fader_ceiling_db",
+            "fader_headroom_db",
+            "fader_rebalance_mode",
+            "fader_outlier_headroom_db",
+            "fader_rebalance_outlier_relax",
+        )
     )
     use_source = (gs_changed or rebalance_cfg_changed) and "tracks_source_hashes" in saved_ctx
     key = "tracks_source_hashes" if use_source else "tracks_fingerprint"

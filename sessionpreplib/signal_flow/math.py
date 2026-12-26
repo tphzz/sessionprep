@@ -39,6 +39,7 @@ from .models import (
     HostGainLimits,
     MixerTrack,
     TrackStagingPlan,
+    normalize_track_gain_method,
 )
 
 
@@ -670,42 +671,6 @@ def compute_bus_target_fader(
     return round(max(limits.fader_min_db, min(upper, raw)), 1)
 
 
-_CLIP_METHOD_ALIASES: frozenset[str] = frozenset({
-    TRACK_GAIN_METHOD_CLIP,
-    GAIN_MODE_CLIP_AND_FADER,
-    GAIN_MODE_CLIP_UNITY,
-    "item_gain_and_fader",
-    "item_gain_only",
-    "item_gain_unity",
-    "region_gain_and_fader",
-    "region_gain_only",
-    "region_gain_unity",
-    "event_gain_and_fader",
-    "event_gain_only",
-    "event_gain_unity",
-})
-
-_TRIM_METHOD_ALIASES: frozenset[str] = frozenset({
-    TRACK_GAIN_METHOD_TRIM,
-    GAIN_MODE_TRIM_AND_FADER,
-    GAIN_MODE_TRIM_UNITY,
-})
-
-
-def normalize_track_gain_method(
-    value: Any,
-    *,
-    default: str = TRACK_GAIN_METHOD_CLIP,
-) -> str:
-    """Normalize a per-DAW track gain method (or legacy gain-mode slug) to ``clip_gain`` or ``trim``."""
-    raw = str(value or "").strip().lower()
-    if raw in _TRIM_METHOD_ALIASES:
-        return TRACK_GAIN_METHOD_TRIM
-    if raw in _CLIP_METHOD_ALIASES:
-        return TRACK_GAIN_METHOD_CLIP
-    return default
-
-
 def resolve_effective_gain_mode(
     gain_mode: str | None,
     *,
@@ -754,7 +719,14 @@ def planned_normalization_gains(session: SessionContext, track: TrackContext) ->
     if gs_mode == GAIN_STAGING_OFF:
         return 0.0, 0.0
     proc_id = "bimodal_normalize"
-    source = next((t for t in session.tracks if t.filename == track.filename), track)
+    topo_entries = getattr(getattr(session, "topology", None), "entries", None) or ()
+    entry = next((e for e in topo_entries if getattr(e, "output_filename", None) == track.filename), None)
+    is_multi_out = (
+        entry is not None
+        and len({s.input_filename for s in (getattr(entry, "sources", None) or ())}) > 1
+        and any(ot is track for ot in (session.output_tracks or ()))
+    )
+    source = track if is_multi_out else next((t for t in session.tracks if t.filename == track.filename), track)
     enabled = bool(session.config.get(f"{proc_id}_enabled", True))
     skipped = proc_id in track.processor_skip or proc_id in source.processor_skip
     result = track.processor_results.get(proc_id) or source.processor_results.get(proc_id)

@@ -7,8 +7,8 @@ import html
 import math
 from typing import Any
 
-from PySide6.QtCore import QEvent, QLocale, QPoint, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QHideEvent, QKeyEvent, QKeySequence, QPalette, QResizeEvent, QShortcut
+from PySide6.QtCore import QEvent, QLocale, QPoint, QPointF, QRectF, QSize, Qt, Signal
+from PySide6.QtGui import QBrush, QColor, QHideEvent, QKeyEvent, QKeySequence, QPainter, QPalette, QPen, QResizeEvent, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QMenu,
     QProgressBar,
     QPushButton,
     QSizePolicy,
@@ -35,6 +36,7 @@ from PySide6.QtWidgets import (
 )
 
 from sessionpreplib.audio_utils import dbfs_offset
+from sessionpreplib.config import FADER_REBALANCE_P90, FADER_REBALANCE_P95, FADER_REBALANCE_P100, VALID_FADER_REBALANCE_MODES
 from sessionpreplib.signal_flow import trace_signal_flow_path
 
 from ..controls import FormActionButton
@@ -53,10 +55,11 @@ from .signal_flow_leaf import (
     TIER0_TOGGLE_ROLE,
     Tier0HeaderSpec,
     UNASSIGNED_LEAF_ROLE,
+    build_leaf_fader_breakdown_lines,
     build_tier0_heading,
     build_unassigned_leaf_node,
+    format_driver_compact,
     format_leaf_notes,
-    graph_leaf_fader_shift_db,
     is_graph_gain_staging_off,
     is_graph_unity_mode,
     is_leaf_inactive_class,
@@ -65,6 +68,7 @@ from .signal_flow_leaf import (
     resolve_leaf_governing,
     resolve_leaf_in_levels,
     resolve_leaf_pre_gain,
+    resolve_tier0_shift_summary,
 )
 
 _STACK_EMPTY = 0
@@ -106,11 +110,14 @@ _TRIM_SHORT_TAG = {
     "Channel Pre-Gain": "Pre",
     "Input Trim": "Trim",
 }
-_PILL_WRAP_WIDTH = 640
-_PILL_UNWRAP_WIDTH = 664
-_CB_WRAP_WIDTH = 440
-_CB_UNWRAP_WIDTH = 464
+_PILL_WRAP_WIDTH = 760
+_PILL_UNWRAP_WIDTH = 784
+_CB_WRAP_WIDTH = 520
+_CB_UNWRAP_WIDTH = 544
 _PILL_POPOVER_MAX_W = 360
+_TABLE_COL_COUNT = 10
+_OUTLIER_COL = 8
+_NOTES_COL = 9
 
 
 class _ControlsBarWidget(QWidget):
@@ -336,6 +343,226 @@ class _ViewModeToggle(QWidget):
             event.accept()
             return
         super().keyPressEvent(event)
+
+
+class _RebalanceModeToggle(QWidget):
+    """Accessible Rebalance: [P100 | P95 | P90] segmented control with keyboard nav and override indicator."""
+
+    mode_changed = Signal(str)
+
+    _MODES: tuple[tuple[str, str, str], ...] = (
+        (
+            FADER_REBALANCE_P100,
+            "P100",
+            "Strict (P100) \u2014 shift all tracks so the single hottest track fits bulk headroom (0 outliers)",
+        ),
+        (
+            FADER_REBALANCE_P95,
+            "P95",
+            "Robust (P95, default) \u2014 ignore top 5% outliers (activates at \u2265 8 gain units)",
+        ),
+        (
+            FADER_REBALANCE_P90,
+            "P90",
+            "Aggressive (P90) \u2014 ignore top 10% outliers (activates at \u2265 5 gain units)",
+        ),
+    )
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._mode: str = FADER_REBALANCE_P95
+        self._baseline_mode: str = FADER_REBALANCE_P95
+        self._enabled_state: bool = True
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(4)
+
+        self._label = QLabel("Rebalance:")
+        self._label.setStyleSheet(f"border: none; background: transparent; color: {COLORS['metadata']};")
+        lay.addWidget(self._label)
+
+        seg = QHBoxLayout()
+        seg.setContentsMargins(0, 0, 0, 0)
+        seg.setSpacing(0)
+        self._buttons: dict[str, _ShortcutSafeButton] = {}
+        for key, text, tip in self._MODES:
+            btn = _ShortcutSafeButton(text)
+            btn.setCheckable(True)
+            btn.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+            btn.setAccessibleName(f"Rebalance mode {text}")
+            btn.setToolTip(tip)
+            btn.setMinimumHeight(24)
+            btn.clicked.connect(lambda _c=False, k=key: self.set_mode(k, emit=True))
+            self._buttons[key] = btn
+            seg.addWidget(btn)
+        lay.addLayout(seg)
+        self._apply_styles()
+
+    @property
+    def mode(self) -> str:
+        return self._mode
+
+    @property
+    def is_overridden(self) -> bool:
+        return self._mode != self._baseline_mode
+
+    def set_state(
+        self,
+        mode: str,
+        *,
+        baseline_mode: str | None = None,
+        enabled: bool | None = None,
+        emit: bool = False,
+    ) -> None:
+        norm = str(mode or FADER_REBALANCE_P95).strip().lower()
+        if norm not in VALID_FADER_REBALANCE_MODES:
+            norm = FADER_REBALANCE_P95
+        changed = norm != self._mode
+        self._mode = norm
+        if baseline_mode is not None:
+            bn = str(baseline_mode or FADER_REBALANCE_P95).strip().lower()
+            if bn in VALID_FADER_REBALANCE_MODES:
+                self._baseline_mode = bn
+        if enabled is not None:
+            self._enabled_state = bool(enabled)
+        self._apply_styles()
+        if emit and changed:
+            self.mode_changed.emit(self._mode)
+
+    def set_mode(self, mode: str, *, emit: bool = True) -> None:
+        if not self._enabled_state:
+            return
+        self.set_state(mode, emit=emit)
+
+    def _apply_styles(self) -> None:
+        overridden = self._enabled_state and self._mode != self._baseline_mode
+        dot = f"<span style='color:{COLORS['information']};'>\u25cf </span>" if overridden else ""
+        lbl_col = COLORS["metadata"] if self._enabled_state else COLORS["dim"]
+        self._label.setText(f"{dot}<span style='color:{lbl_col};'>Rebalance:</span>")
+        self._label.setToolTip(
+            "Overridden for this session (preset default: "
+            f"{self._baseline_mode.upper()})"
+            if overridden
+            else (
+                "Fader rebalance outlier mode"
+                if self._enabled_state
+                else "Rebalance mode applies only in Preserve Mix"
+            )
+        )
+        base = (
+            "QPushButton { min-width: 0px; padding: 1px 6px; border: 1px solid #444444; background-color: #2c2c2c; color: #cccccc; }"
+            "QPushButton:hover:enabled { background-color: #3a3a3a; color: #ffffff; }"
+            "QPushButton:checked:enabled { background-color: #2a6db5; border-color: #2a6db5; color: #ffffff; font-weight: bold; }"
+            "QPushButton:disabled { background-color: #252525; border-color: #3a3a3a; color: #666666; }"
+            "QPushButton:checked:disabled { background-color: #2f3b49; border-color: #3a4a5e; color: #888888; }"
+            f'QPushButton[keyboardFocus="true"]:focus {{ padding: 0px 5px; border: 2px solid {COLORS["information"]}; }}'
+        )
+        keys = VALID_FADER_REBALANCE_MODES
+        for idx, key in enumerate(keys):
+            btn = self._buttons[key]
+            btn.setEnabled(self._enabled_state)
+            btn.setChecked(self._mode == key)
+            if idx == 0:
+                extra = (
+                    "QPushButton { border-right: none; border-top-left-radius: 3px; border-bottom-left-radius: 3px; }"
+                    f'QPushButton[keyboardFocus="true"]:focus {{ border-right: 2px solid {COLORS["information"]}; }}'
+                )
+            elif idx == len(keys) - 1:
+                extra = "QPushButton { border-top-right-radius: 3px; border-bottom-right-radius: 3px; }"
+            else:
+                extra = (
+                    "QPushButton { border-right: none; }"
+                    f'QPushButton[keyboardFocus="true"]:focus {{ border-right: 2px solid {COLORS["information"]}; }}'
+                )
+            btn.setStyleSheet(base + extra)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        if not self._enabled_state:
+            super().keyPressEvent(event)
+            return
+        keys = VALID_FADER_REBALANCE_MODES
+        idx = keys.index(self._mode) if self._mode in keys else 1
+        key = event.key()
+        target_idx: int | None = None
+        if key == Qt.Key.Key_Left:
+            target_idx = max(0, idx - 1)
+        elif key == Qt.Key.Key_Right:
+            target_idx = min(len(keys) - 1, idx + 1)
+        elif key == Qt.Key.Key_Home:
+            target_idx = 0
+        elif key == Qt.Key.Key_End:
+            target_idx = len(keys) - 1
+        elif key == Qt.Key.Key_Space:
+            target_idx = (idx + 1) % len(keys)
+        if target_idx is not None:
+            target_key = keys[target_idx]
+            self.set_mode(target_key, emit=True)
+            self._buttons[target_key].setFocus(Qt.FocusReason.TabFocusReason)
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+
+class _ShortcutSafeCheckBox(QCheckBox):
+    """QCheckBox that claims Space via ShortcutOverride so global playback shortcuts never steal it."""
+
+    def event(self, ev: QEvent) -> bool:
+        if ev.type() == QEvent.Type.ShortcutOverride and isinstance(ev, QKeyEvent):
+            if ev.key() == Qt.Key.Key_Space and not ev.modifiers():
+                ev.accept()
+                return True
+        return super().event(ev)
+
+
+class _OutlierCheckBox(_ShortcutSafeCheckBox):
+    """Crisp dark-theme table checkbox with explicit auto-blue / manual-amber indicator painting."""
+
+    def __init__(self, *, is_manual: bool = False, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._is_manual = is_manual
+        self.setFixedSize(18, 18)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def sizeHint(self) -> QSize:
+        return QSize(18, 18)
+
+    def paintEvent(self, _event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        box = QRectF(2.5, 2.5, 13.0, 13.0)
+        enabled = self.isEnabled()
+        checked = self.isChecked()
+        hovered = enabled and self.underMouse()
+        if not enabled:
+            border, fill, tick = "#484848", "#222222", "#666666"
+        elif self._is_manual:
+            accent = COLORS["attention"]
+            border = accent
+            fill = accent if checked else "#2b2416"
+            tick = "#141414"
+        elif checked:
+            accent = COLORS["information"]
+            border, fill, tick = accent, accent, "#ffffff"
+        else:
+            border = "#8e8e8e" if hovered else "#686868"
+            fill, tick = "#1c1c1c", "#ffffff"
+
+        if enabled and self.hasFocus():
+            p.setPen(QPen(QColor(COLORS["information"]), 1.2))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRoundedRect(box.adjusted(-1.5, -1.5, 1.5, 1.5), 3.0, 3.0)
+
+        p.setPen(QPen(QColor(border), 1.1))
+        p.setBrush(QBrush(QColor(fill)))
+        p.drawRoundedRect(box, 2.2, 2.2)
+
+        if checked:
+            pen = QPen(QColor(tick), 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+            p.setPen(pen)
+            p.drawLine(QPointF(5.2, 9.2), QPointF(7.8, 11.7))
+            p.drawLine(QPointF(7.8, 11.7), QPointF(12.8, 6.2))
+        p.end()
 
 
 class BusFaderSpinBox(QDoubleSpinBox):
@@ -743,6 +970,9 @@ class SignalFlowPanel(QWidget):
     reset_all_overrides_requested = Signal()
     bus_override_changed = Signal(str, float)
     bus_override_reset = Signal(str)
+    rebalance_mode_changed = Signal(str)
+    outlier_override_toggled = Signal(str, object)
+    reset_all_outlier_overrides_requested = Signal()
     active_only_toggled = Signal(bool)
     tier0_collapsed_changed = Signal(bool)
     edit_config_requested = Signal()
@@ -772,7 +1002,11 @@ class SignalFlowPanel(QWidget):
         self._status_popover = _StatusPillPopover(self)
         self._spin_by_bus: dict[str, BusFaderSpinBox] = {}
         self._row_reset_btns: list[QPushButton] = []
+        self._outlier_checks: list[tuple[QCheckBox, bool]] = []
+        self._outlier_cb_by_file: dict[str, QCheckBox] = {}
+        self._pending_focus_outlier: str | None = None
         self._row_by_node: dict[str, int] = {}
+        self._row_leaf_meta: dict[int, LeafTrackMeta] = {}
         self._leaf_meta: dict[str, LeafTrackMeta] = {}
         self._unassigned_leaves: tuple[LeafTrackMeta, ...] = ()
         self._tier0_collapsed: bool = False
@@ -854,11 +1088,26 @@ class SignalFlowPanel(QWidget):
     def _editors_locked(self) -> bool:
         return bool(self._is_updating and self._updating_args is not None and self._updating_args[1])
 
+    def _capture_focused_outlier_file(self) -> None:
+        if self._pending_focus_outlier is not None:
+            return
+        fw = QApplication.focusWidget()
+        if fw is None:
+            return
+        for fn, cb in self._outlier_cb_by_file.items():
+            if cb is fw:
+                self._pending_focus_outlier = fn
+                return
+
     def _set_row_editors_enabled(self, enabled: bool) -> None:
+        if not enabled:
+            self._capture_focused_outlier_file()
         for spin in self._spin_by_bus.values():
             spin.setEnabled(enabled)
         for rst in self._row_reset_btns:
             rst.setEnabled(enabled)
+        for cb, base_enabled in self._outlier_checks:
+            cb.setEnabled(enabled and base_enabled)
 
     def _clear_updating_visuals(self) -> None:
         self._is_updating = False
@@ -866,6 +1115,33 @@ class SignalFlowPanel(QWidget):
         self.cancel_inline_btn.hide()
         self.refresh_btn.show()
         self._set_row_editors_enabled(True)
+
+    def _build_filter_rebal_group(self) -> QWidget:
+        grp = QWidget()
+        grp.setStyleSheet("border: none; background: transparent;")
+        fg_lay = QHBoxLayout(grp)
+        fg_lay.setContentsMargins(0, 0, 0, 0)
+        fg_lay.setSpacing(6)
+
+        self.active_only_cb = _ShortcutSafeCheckBox("Active only")
+        self.active_only_cb.setChecked(True)
+        self.active_only_cb.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.active_only_cb.setStyleSheet("border: none; background: transparent;")
+        self.active_only_cb.setToolTip("Hide silent or -\u221e dB parked parallel aux tracks")
+        self.active_only_cb.toggled.connect(self._on_active_only_changed)
+        fg_lay.addWidget(self.active_only_cb)
+
+        self._rebal_sep = QFrame()
+        self._rebal_sep.setFrameShape(QFrame.Shape.VLine)
+        self._rebal_sep.setFixedWidth(1)
+        self._rebal_sep.setFixedHeight(18)
+        self._rebal_sep.setStyleSheet("background-color: #3a3a3a; border: none;")
+        fg_lay.addWidget(self._rebal_sep)
+
+        self.rebalance_toggle = _RebalanceModeToggle()
+        self.rebalance_toggle.mode_changed.connect(self.rebalance_mode_changed.emit)
+        fg_lay.addWidget(self.rebalance_toggle)
+        return grp
 
     def _build_controls_bar(self) -> QWidget:
         bar = _ControlsBarWidget(lambda: (self.view_toggle, self._visible_action_btn(), self.reset_all_btn))
@@ -913,14 +1189,8 @@ class SignalFlowPanel(QWidget):
         self.reset_all_btn.clicked.connect(self.reset_all_overrides_requested.emit)
         self._ctrl_grid.addWidget(self.reset_all_btn, 0, 2)
 
-        self.active_only_cb = QCheckBox("Active only")
-        self.active_only_cb.setChecked(True)
-        self.active_only_cb.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self.active_only_cb.setStyleSheet("border: none; background: transparent;")
-        self.active_only_cb.setToolTip("Hide silent or -\u221e dB parked parallel aux tracks")
-        self.active_only_cb.toggled.connect(self._on_active_only_changed)
-        self._ctrl_grid.addWidget(self.active_only_cb, 0, 3)
-
+        self._filter_rebal_group = self._build_filter_rebal_group()
+        self._ctrl_grid.addWidget(self._filter_rebal_group, 0, 3)
         self._ctrl_grid.setColumnStretch(4, 1)
 
         self.status_pill = _ShortcutSafeButton("")
@@ -934,6 +1204,16 @@ class SignalFlowPanel(QWidget):
         self._ctrl_grid.addWidget(self.status_pill, 0, 5, Qt.AlignmentFlag.AlignRight)
         return bar
 
+    def set_rebalance_context(
+        self,
+        mode: str,
+        *,
+        baseline_mode: str = FADER_REBALANCE_P95,
+        enabled: bool = True,
+    ) -> None:
+        """Sync the toolbar Rebalance: [P100|P95|P90] toggle with session state without emitting."""
+        self.rebalance_toggle.set_state(mode, baseline_mode=baseline_mode, enabled=enabled, emit=False)
+
     def _toggle_status_popover(self) -> None:
         if self._status_popover.isVisible():
             self._status_popover.hide()
@@ -941,32 +1221,35 @@ class SignalFlowPanel(QWidget):
             self._status_popover.show_below(self.status_pill, self._pill_html, align_left=self._pill_wrapped)
 
     def _sync_pill_wrap(self, width: int) -> None:
-        left_w = (
+        primary_w = (
             self.view_toggle.sizeHint().width()
             + self._visible_action_btn().sizeHint().width()
             + self.reset_all_btn.sizeHint().width()
-            + self.active_only_cb.sizeHint().width()
-            + 38
+            + 26
         )
+        group_w = self._filter_rebal_group.sizeHint().width()
+        left_w = primary_w + group_w + 12
         pill_w = self.status_pill.sizeHint().width() if self.status_pill.isVisible() else 0
         wrap_thr = max(_PILL_WRAP_WIDTH, left_w + pill_w + 16)
         unwrap_thr = max(_PILL_UNWRAP_WIDTH, wrap_thr + 24)
+        cb_thr = max(_CB_WRAP_WIDTH, left_w + 16)
+        cb_un_thr = max(_CB_UNWRAP_WIDTH, cb_thr + 24)
         want_pill = width < wrap_thr if not self._pill_wrapped else width < unwrap_thr
-        want_cb = width < _CB_WRAP_WIDTH if not self._cb_wrapped else width < _CB_UNWRAP_WIDTH
+        want_cb = width < cb_thr if not self._cb_wrapped else width < cb_un_thr
         if want_pill == self._pill_wrapped and want_cb == self._cb_wrapped:
             return
         self._pill_wrapped = want_pill
         self._cb_wrapped = want_cb
-        self._ctrl_grid.removeWidget(self.active_only_cb)
+        self._ctrl_grid.removeWidget(self._filter_rebal_group)
         self._ctrl_grid.removeWidget(self.status_pill)
         if want_cb:
-            self._ctrl_grid.addWidget(self.active_only_cb, 1, 0, 1, 6, Qt.AlignmentFlag.AlignLeft)
+            self._ctrl_grid.addWidget(self._filter_rebal_group, 1, 0, 1, 6, Qt.AlignmentFlag.AlignLeft)
             self._ctrl_grid.addWidget(self.status_pill, 2, 0, 1, 6, Qt.AlignmentFlag.AlignLeft)
         elif want_pill:
-            self._ctrl_grid.addWidget(self.active_only_cb, 0, 3)
+            self._ctrl_grid.addWidget(self._filter_rebal_group, 0, 3)
             self._ctrl_grid.addWidget(self.status_pill, 1, 0, 1, 6, Qt.AlignmentFlag.AlignLeft)
         else:
-            self._ctrl_grid.addWidget(self.active_only_cb, 0, 3)
+            self._ctrl_grid.addWidget(self._filter_rebal_group, 0, 3)
             self._ctrl_grid.addWidget(self.status_pill, 0, 5, Qt.AlignmentFlag.AlignRight)
 
     def resizeEvent(self, event: QResizeEvent) -> None:
@@ -975,6 +1258,7 @@ class SignalFlowPanel(QWidget):
 
     def hideEvent(self, event: QHideEvent) -> None:
         self._status_popover.hide()
+        self.graph_view.dismiss_hover_popover()
         super().hideEvent(event)
 
     def _build_empty_page(self) -> QWidget:
@@ -1092,6 +1376,7 @@ class SignalFlowPanel(QWidget):
         self.graph_view.node_selected.connect(self._on_graph_node_selected)
         self.graph_view.selection_cleared.connect(self._on_graph_selection_cleared)
         self.graph_view.node_edit_requested.connect(self._open_bus_override_dialog)
+        self.graph_view.hover_popover_visibility_changed.connect(self._sync_esc_shortcut)
         self.view_stack.addWidget(self.table)
         self.view_stack.addWidget(self.graph_view)
         return self.view_stack
@@ -1099,13 +1384,13 @@ class SignalFlowPanel(QWidget):
     def _build_table(self) -> QTableWidget:
         tbl = _SignalFlowTableWidget(
             0,
-            9,
+            _TABLE_COL_COUNT,
             on_tier0_toggle=self.toggle_tier0_collapsed,
             tier0_row_getter=lambda: self._tier0_header_row,
         )
         tbl.setHorizontalHeaderLabels([
             "Node", "Governs", "In (Pk / RMS)", resolve_col3_header(self._daw_mode, self._gain_mode, self._trim_plugin),
-            "To Inserts", "Fader", "Out (Pk / RMS)", "Net \u0394 (dB)", "Feeders / Notes",
+            "To Inserts", "Fader", "Out (Pk / RMS)", "Net \u0394 (dB)", "Outlier", "Feeders / Notes",
         ])
         tbl.setItemDelegate(_SelectedWhiteTextDelegate(tbl))
         tbl.verticalHeader().setVisible(False)
@@ -1115,17 +1400,49 @@ class SignalFlowPanel(QWidget):
         tbl.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         tbl.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         tbl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        tbl.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        tbl.customContextMenuRequested.connect(self._on_table_context_menu)
         tbl.itemSelectionChanged.connect(self._on_table_selection_changed)
         tbl.cellClicked.connect(self._on_table_cell_clicked)
 
         hdr = tbl.horizontalHeader()
         hdr.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-        widths = [118, 72, 114, 134, 108, 138, 114, 78, 220]
+        widths = [118, 72, 114, 134, 108, 138, 114, 78, 58, 220]
         for col, w in enumerate(widths):
             hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
             tbl.setColumnWidth(col, w)
+        out_hdr = tbl.horizontalHeaderItem(_OUTLIER_COL)
+        if out_hdr is not None:
+            out_hdr.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            out_hdr.setToolTip(
+                "Exclude a track from the bulk headroom rebalance pool (checked = outlier, unchecked = bulk)"
+            )
         hdr.setStretchLastSection(True)
         return tbl
+
+    def _on_table_context_menu(self, pos: QPoint) -> None:
+        if self._last_graph is None or self._editors_locked():
+            return
+        idx = self.table.indexAt(pos)
+        row = idx.row()
+        meta = self._row_leaf_meta.get(row)
+        has_any_override = any(
+            m.rebalance_outlier_override is not None
+            for m in (*self._leaf_meta.values(), *self._unassigned_leaves)
+        )
+        if meta is None and not has_any_override:
+            return
+        menu = QMenu(self)
+        if meta is not None and meta.rebalance_outlier_override is not None:
+            act_one = menu.addAction(f"Reset '{meta.daw_track_name}' outlier override to Auto")
+            act_one.triggered.connect(
+                lambda _c=False, fn=meta.source_filename: self.outlier_override_toggled.emit(fn, None)
+            )
+        if has_any_override:
+            act_all = menu.addAction("Reset all outlier overrides to Auto")
+            act_all.triggered.connect(self.reset_all_outlier_overrides_requested.emit)
+        if menu.actions():
+            menu.exec(self.table.viewport().mapToGlobal(pos))
 
     def is_tier0_collapsed(self) -> bool:
         """Return True when TIER 0 · AUDIO TRACKS rows are collapsed."""
@@ -1161,6 +1478,8 @@ class SignalFlowPanel(QWidget):
         self._on_table_selection_changed()
 
     def _on_view_mode_changed(self, mode: int) -> None:
+        if mode != _VIEW_GRAPH:
+            self.graph_view.dismiss_hover_popover()
         self.view_stack.setCurrentIndex(mode)
         if mode == _VIEW_GRAPH and self._last_graph is not None:
             self.graph_view.select_node(self._selected_node, emit=False)
@@ -1291,17 +1610,30 @@ class SignalFlowPanel(QWidget):
             else:
                 self.bus_override_changed.emit(bus_name, val)
 
+    def _sync_esc_shortcut(self, *_args: Any) -> None:
+        self._esc_shortcut.setEnabled(
+            self.stack.currentIndex() == _STACK_BUSY
+            or self._is_updating
+            or self.graph_view.is_hover_popover_visible()
+        )
+
     def _on_escape_pressed(self) -> None:
+        if self.graph_view.is_hover_popover_visible():
+            self.graph_view.dismiss_hover_popover()
+            return
         if self.stack.currentIndex() == _STACK_BUSY or self._is_updating:
             self.cancel_requested.emit()
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
-        if event.key() == Qt.Key.Key_Escape and (
-            self.stack.currentIndex() == _STACK_BUSY or self._is_updating
-        ):
-            self.cancel_requested.emit()
-            event.accept()
-            return
+        if event.key() == Qt.Key.Key_Escape:
+            if self.graph_view.is_hover_popover_visible():
+                self.graph_view.dismiss_hover_popover()
+                event.accept()
+                return
+            if self.stack.currentIndex() == _STACK_BUSY or self._is_updating:
+                self.cancel_requested.emit()
+                event.accept()
+                return
         super().keyPressEvent(event)
 
     def _re_render_current_graph_preserving_chrome(self) -> None:
@@ -1339,11 +1671,13 @@ class SignalFlowPanel(QWidget):
         self,
         leaf_meta: Mapping[str, LeafTrackMeta] | None,
         unassigned_leaves: Sequence[LeafTrackMeta] = (),
+        *,
+        force_render: bool = False,
     ) -> None:
         """Refresh TIER 0 / Graph leaf annotations in place without re-summing audio or stealing spinbox focus."""
         new_meta = dict(leaf_meta) if leaf_meta is not None else {}
         new_unassigned = tuple(unassigned_leaves)
-        if new_meta == self._leaf_meta and new_unassigned == self._unassigned_leaves:
+        if not force_render and new_meta == self._leaf_meta and new_unassigned == self._unassigned_leaves:
             return
         self._leaf_meta = new_meta
         self._unassigned_leaves = new_unassigned
@@ -1380,13 +1714,17 @@ class SignalFlowPanel(QWidget):
         self._clear_updating_visuals()
         self._spin_by_bus.clear()
         self._row_reset_btns.clear()
+        self._outlier_checks.clear()
+        self._outlier_cb_by_file.clear()
+        self._pending_focus_outlier = None
         self._row_by_node.clear()
+        self._row_leaf_meta.clear()
         self._leaf_meta.clear()
         self._unassigned_leaves = ()
         self._tier0_header_row = None
         self._tier0_track_rows.clear()
         self._tier0_spec = None
-        self._esc_shortcut.setEnabled(False)
+        self._sync_esc_shortcut()
         self._hide_all_banners()
         self._status_popover.hide()
         self.status_pill.hide()
@@ -1416,6 +1754,7 @@ class SignalFlowPanel(QWidget):
             self.view_toggle.table_btn,
             self.view_toggle.graph_btn,
             self.active_only_cb,
+            *self.rebalance_toggle._buttons.values(),
         )
         if fw is not None and self.isAncestorOf(fw) and fw not in keep_focus:
             self.setFocus(Qt.FocusReason.OtherFocusReason)
@@ -1458,13 +1797,18 @@ class SignalFlowPanel(QWidget):
         self._clear_updating_visuals()
         self._spin_by_bus.clear()
         self._row_reset_btns.clear()
+        self._outlier_checks.clear()
+        self._outlier_cb_by_file.clear()
+        self._pending_focus_outlier = None
         self._row_by_node.clear()
+        self._row_leaf_meta.clear()
         self._leaf_meta.clear()
         self._unassigned_leaves = ()
         self._tier0_header_row = None
         self._tier0_track_rows.clear()
         self._tier0_spec = None
-        self._esc_shortcut.setEnabled(False)
+        self.graph_view.dismiss_hover_popover()
+        self._sync_esc_shortcut()
         self._hide_all_banners()
         self._status_popover.hide()
         self.status_pill.hide()
@@ -1566,8 +1910,7 @@ class SignalFlowPanel(QWidget):
             return
         was_updating = self._is_updating
         self._clear_updating_visuals()
-        if self.stack.currentIndex() != _STACK_BUSY:
-            self._esc_shortcut.setEnabled(False)
+        self._sync_esc_shortcut()
         if was_updating:
             self.reset_all_btn.setEnabled(self._has_overrides)
             self._sync_pill_wrap(self.width())
@@ -1631,6 +1974,7 @@ class SignalFlowPanel(QWidget):
         unassigned_leaves: Sequence[LeafTrackMeta] = (),
         tier0_collapsed: bool | None = None,
     ) -> None:
+        self._capture_focused_outlier_file()
         self._last_graph = graph_dict
         self._staging_enabled = staging_enabled
         self._leaf_meta = dict(leaf_meta) if leaf_meta is not None else {}
@@ -1638,7 +1982,7 @@ class SignalFlowPanel(QWidget):
         if tier0_collapsed is not None:
             self._tier0_collapsed = bool(tier0_collapsed)
         self._clear_updating_visuals()
-        self._esc_shortcut.setEnabled(False)
+        self._sync_esc_shortcut()
         self.refresh_btn.setEnabled(True)
 
         target_pk = _safe_float(graph_dict.get("target_peak_db", -6.0), -6.0)
@@ -1685,8 +2029,15 @@ class SignalFlowPanel(QWidget):
         )
         self._update_path_bar(self._selected_node)
         self.stack.setCurrentIndex(_STACK_CONTENT)
+        pending_outlier = self._pending_focus_outlier
+        self._pending_focus_outlier = None
         if focus_bus:
             self.focus_bus_editor(focus_bus)
+        elif pending_outlier and self.view_stack.currentIndex() == _VIEW_TABLE:
+            fw = QApplication.focusWidget()
+            cb = self._outlier_cb_by_file.get(pending_outlier)
+            if cb is not None and cb.isEnabled() and (fw is None or self.isAncestorOf(fw)):
+                cb.setFocus(Qt.FocusReason.OtherFocusReason)
 
     def _pill_badge_spec(
         self,
@@ -1731,6 +2082,38 @@ class SignalFlowPanel(QWidget):
             return f"\u25cf Bus staging \u00b7 {staged_cnt} staged{master_s}  \u24d8", _INFO_BG, _INFO_BORDER, "#78b7ff", f"Bus staging active ({staged_cnt} {bus_word} staged \u2014 fader fallback)"
         return f"\u25cf Balance verified \u00b7 {staged_cnt} staged{master_s}  \u24d8", _GREEN_BG, _GREEN_BORDER, "#9fe0b0", str(val.get("summary") or f"File-level balance verified ({staged_cnt} {bus_word} staged)")
 
+    @staticmethod
+    def _format_pill_shift_line(shift: Any) -> str:
+        if not shift.is_shifted and not shift.outlier_tracks:
+            return ""
+        tot_s = _format_db(shift.total_uniform_shift_db, signed=True)
+        if abs(shift.phase2_anchor_offset_db) >= 0.05:
+            anc = shift.anchor_track or "Anchor"
+            extra = " \u00b7 Bus shift" if abs(shift.phase3_leaf_shift_db) >= 0.05 else ""
+            return f"TIER 0 shift: {tot_s} (Anchor \u00b7 {anc}{extra})"
+        if abs(shift.phase3_leaf_shift_db) >= 0.05 and abs(shift.phase2_rebalance_shift_db) < 0.05 and not shift.outlier_tracks:
+            return f"TIER 0 shift: {tot_s} (Bus shift)"
+        mode_tag = shift.rebalance_mode.upper() if shift.rebalance_mode else "Rebalance"
+        n_units = int(getattr(shift, "rebalance_unit_count", 0) or 0)
+        n_out = len(shift.outlier_tracks)
+        if n_out == 0 and n_units > 0:
+            if shift.rebalance_mode == FADER_REBALANCE_P95 and n_units < 8:
+                mode_tag = "P95 (<8 units)"
+            elif shift.rebalance_mode == FADER_REBALANCE_P90 and n_units < 5:
+                mode_tag = "P90 (<5 units)"
+        drv = format_driver_compact(shift.driver_tracks)
+        bits = [mode_tag]
+        if drv:
+            bits.append(drv)
+        if n_out > 0:
+            bits.append(f"{n_out} {'outlier' if n_out == 1 else 'outliers'}")
+        cap_part = (
+            f" \u00b7 outlier cap {shift.outlier_fader_cap_db:+.1f} dB"
+            if (n_out > 0 and shift.outlier_fader_cap_db is not None)
+            else ""
+        )
+        return f"TIER 0 shift: {tot_s} ({' \u00b7 '.join(bits)}){cap_part}"
+
     def _pill_detail_copy(
         self,
         graph_dict: dict[str, Any],
@@ -1771,12 +2154,20 @@ class SignalFlowPanel(QWidget):
             est_line = "Initial linear estimates (unity non-trim inserts, initial faders)."
         scale_txt = "AES17 RMS (+3.01 dB, peaks unshifted)" if conv == "aes17" else "Standard dBFS"
         scale_line = f"Scale: {scale_txt} \u00b7 {write_line}"
+        shift = resolve_tier0_shift_summary(graph_dict, self._gain_mode)
+        shift_line = self._format_pill_shift_line(shift)
         hint_line = "Click or press Space on pill to pin \u00b7 Click any row to trace path."
-        plain = "\n".join([headline, spec_line, est_line, scale_line, hint_line])
+        plain_lines = [headline, spec_line]
+        if shift_line:
+            plain_lines.append(shift_line)
+        plain_lines.extend([est_line, scale_line, hint_line])
+        plain = "\n".join(plain_lines)
+        shift_html = f"<span style='color:#78b7ff;'>{html.escape(shift_line)}</span><br/>" if shift_line else ""
         rich = (
             f"<div style='margin:0;'>"
             f"<b>{html.escape(headline)}</b><br/>"
             f"<span style='color:#cccccc;'>{html.escape(spec_line)}</span><br/>"
+            f"{shift_html}"
             f"<span style='color:#cccccc;'>{html.escape(est_line)}</span><br/>"
             f"<span style='color:#aaaaaa;'>{html.escape(scale_line)}</span><br/>"
             f"<span style='color:#78b7ff;'>{html.escape(hint_line)}</span>"
@@ -1892,7 +2283,10 @@ class SignalFlowPanel(QWidget):
         self._populating = True
         self._spin_by_bus.clear()
         self._row_reset_btns.clear()
+        self._outlier_checks.clear()
+        self._outlier_cb_by_file.clear()
         self._row_by_node.clear()
+        self._row_leaf_meta.clear()
         self._tier0_header_row = None
         self._tier0_track_rows.clear()
         self._tier0_spec = None
@@ -1901,6 +2295,7 @@ class SignalFlowPanel(QWidget):
             nodes_map: dict[str, dict[str, Any]] = graph_dict.get("nodes") or {}
             order: list[str] = list(graph_dict.get("topological_order") or nodes_map.keys())
             active_only = self.active_only_cb.isChecked()
+            shift_summary = resolve_tier0_shift_summary(graph_dict, self._gain_mode)
             leaf_ctx = LeafRenderContext(
                 daw_mode=self._daw_mode,
                 gain_mode=self._gain_mode,
@@ -1910,7 +2305,8 @@ class SignalFlowPanel(QWidget):
                 staging_enabled=staging_enabled,
                 gain_staging_off=is_graph_gain_staging_off(graph_dict),
                 ignore_balance=ignore_balance,
-                leaf_shift_db=graph_leaf_fader_shift_db(graph_dict),
+                leaf_shift_db=shift_summary.total_uniform_shift_db,
+                shift_summary=shift_summary,
             )
             self._append_tier0_section(graph_dict, nodes_map, order, leaf_ctx, active_only=active_only)
 
@@ -2001,6 +2397,7 @@ class SignalFlowPanel(QWidget):
             gain_staging_off=leaf_ctx.gain_staging_off,
             leaf_fader_shift_db=leaf_ctx.leaf_shift_db,
             max_leaf_spread_db=spread,
+            shift_summary=leaf_ctx.shift_summary,
         )
         self._tier0_spec = spec
         self._append_tier0_header(spec)
@@ -2023,7 +2420,7 @@ class SignalFlowPanel(QWidget):
         r = self.table.rowCount()
         self.table.insertRow(r)
         self.table.setRowHeight(r, max(24, self.fontMetrics().height() + 10))
-        self.table.setSpan(r, 0, 1, 9)
+        self.table.setSpan(r, 0, 1, _TABLE_COL_COUNT)
         item = QTableWidgetItem(build_tier0_heading(spec, collapsed=self._tier0_collapsed))
         item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
         item.setData(Qt.ItemDataRole.UserRole, TIER0_TOGGLE_ROLE)
@@ -2039,6 +2436,7 @@ class SignalFlowPanel(QWidget):
     @staticmethod
     def _leaf_fader_cell(
         node: dict[str, Any],
+        meta: LeafTrackMeta | None,
         ctx: LeafRenderContext,
         *,
         inactive: bool,
@@ -2048,14 +2446,20 @@ class SignalFlowPanel(QWidget):
         txt = f"{_format_db(fdr_val, signed=True)} (fixed)"
         if unassigned or inactive:
             return txt, COLORS["dim"] if unassigned else COLORS["metadata"], False, ""
-        if abs(ctx.leaf_shift_db) >= 0.05:
-            base_fdr = fdr_val - ctx.leaf_shift_db
-            tip = (
-                f"Effective track fader: {_format_db(fdr_val, signed=True)} "
-                f"(base {_format_db(base_fdr, signed=True)} + {_format_db(ctx.leaf_shift_db, signed=True)} headroom shift)"
+        expected = ctx.shift_summary.total_uniform_shift_db if ctx.shift_summary.is_shifted else ctx.leaf_shift_db
+        is_outlier = meta is not None and meta.rebalance_outlier
+        tip = (
+            "\n".join(
+                build_leaf_fader_breakdown_lines(
+                    node, meta, ctx.shift_summary, daw_mode=ctx.daw_mode, gain_mode=ctx.gain_mode,
+                )
             )
+            if not ctx.ignore_balance
+            else "Unity mode: track fader held at 0.0 dB."
+        )
+        if not ctx.ignore_balance and (abs(expected) >= 0.05 or is_outlier):
             return txt, COLORS["information"], True, tip
-        return txt, COLORS["metadata"], False, ""
+        return txt, COLORS["metadata"], False, tip
 
     @staticmethod
     def _leaf_net_delta_cell(
@@ -2074,11 +2478,83 @@ class SignalFlowPanel(QWidget):
             return base, COLORS["dim"] if unassigned else COLORS["metadata"], False
         if ctx.ignore_balance:
             return base, "#bbbbbb", False
-        if abs(ctx.leaf_shift_db) >= 0.05 and abs(net_val - ctx.leaf_shift_db) <= 0.15:
+        expected = ctx.shift_summary.total_uniform_shift_db if ctx.shift_summary.is_shifted else ctx.leaf_shift_db
+        if abs(expected) >= 0.05 and abs(net_val - expected) <= 0.15:
             return f"{base} \u2713", COLORS["information"], True
         if abs(net_val) <= 0.15:
             return f"{base} \u2713", COLORS["clean"], True
         return f"{base} \u25b2", COLORS["attention"], True
+
+    def _set_leaf_outlier_cell(
+        self,
+        row: int,
+        meta: LeafTrackMeta | None,
+        ctx: LeafRenderContext,
+        *,
+        inactive: bool,
+    ) -> None:
+        can_edit = (
+            meta is not None
+            and bool(meta.source_filename)
+            and not inactive
+            and not ctx.gain_staging_off
+            and not ctx.ignore_balance
+            and self.rebalance_toggle._enabled_state
+        )
+        is_checked = bool(can_edit and meta is not None and meta.rebalance_outlier)
+        is_auto = bool(meta is not None and meta.rebalance_auto_outlier)
+        override = meta.rebalance_outlier_override if meta is not None else None
+        is_manual = can_edit and override is not None
+
+        cell = QWidget()
+        if is_manual:
+            cell.setObjectName("outlierOverrideCell")
+            cell.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+            cell.setStyleSheet(
+                f"QWidget#outlierOverrideCell {{ background-color: {_OVERRIDE_TINT}; "
+                f"border: 1px solid {COLORS['attention']}; border-radius: 2px; }}"
+            )
+        else:
+            cell.setObjectName("outlierCell")
+            cell.setStyleSheet("QWidget#outlierCell { background: transparent; }")
+        lay = QHBoxLayout(cell)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        cb = _OutlierCheckBox(is_manual=is_manual, parent=cell)
+        cb.setChecked(is_checked)
+        cb.setEnabled(can_edit and not self._editors_locked())
+        cb.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        trk_lbl = meta.daw_track_name if meta is not None else "track"
+        cb.setAccessibleName(f"Treat {trk_lbl} as rebalance outlier")
+        if not can_edit:
+            tip = "Outlier control applies only to active tracks in Preserve Mix."
+        elif override is True:
+            tip = "Manual override: forced as outlier (exempt from bulk shift). Right-click to reset to Auto."
+        elif override is False:
+            tip = "Manual override: pinned to bulk pool. Right-click to reset to Auto."
+        elif is_checked:
+            tip = "Auto outlier (exempt from bulk headroom shift). Uncheck to pin to bulk."
+        else:
+            tip = "In bulk rebalance pool. Check to exclude this track as an outlier."
+        cb.setToolTip(tip)
+        if can_edit and meta is not None:
+            src_fn = meta.source_filename
+            cb.toggled.connect(
+                lambda checked, fn=src_fn, auto_flag=is_auto: self._on_outlier_cb_toggled(fn, checked, auto_flag)
+            )
+        lay.addWidget(cb)
+        self._outlier_checks.append((cb, can_edit))
+        if meta is not None and meta.source_filename:
+            self._outlier_cb_by_file[meta.source_filename] = cb
+        self.table.setCellWidget(row, _OUTLIER_COL, cell)
+
+    def _on_outlier_cb_toggled(self, source_filename: str, checked: bool, is_auto_outlier: bool) -> None:
+        if self._populating:
+            return
+        self._pending_focus_outlier = source_filename
+        new_override: bool | None = None if (bool(checked) == bool(is_auto_outlier)) else bool(checked)
+        self.outlier_override_toggled.emit(source_filename, new_override)
 
     def _set_leaf_level_cells(
         self,
@@ -2102,9 +2578,30 @@ class SignalFlowPanel(QWidget):
         ins_col = meta_col if (unassigned or inactive) else (
             COLORS["attention"] if ins_hot else (COLORS["clean"] if ins_pk is not None else COLORS["text"])
         )
-        self.table.setItem(
-            row, 4, _make_table_item(_format_pk_rms_pair(ins_pk, ins_rms, ctx.rms_off), ins_col, bold=(not unassigned and not inactive and ins_pk is not None)),
+        ins_it = _make_table_item(
+            _format_pk_rms_pair(ins_pk, ins_rms, ctx.rms_off),
+            ins_col,
+            bold=(not unassigned and not inactive and ins_pk is not None),
         )
+        if meta is not None and meta.outlier_relaxed_db >= 0.05 and not inactive:
+            ins_pk_f = _safe_float(ins_pk, -999.0) if ins_pk is not None else -999.0
+            if ins_pk_f > ctx.target_pk + 0.05:
+                ins_it.setToolTip(
+                    f"Outlier peak relaxed {_format_db(meta.outlier_relaxed_db, signed=True)} "
+                    f"(+{ins_pk_f - ctx.target_pk:.1f} dB above {ctx.target_pk:.1f} dBFS target peak; "
+                    "bounded within \u2264 -2.0 dBFS / \u2264 -1.0 dBTP)."
+                )
+            elif meta.group_limited:
+                ins_it.setToolTip(
+                    f"Outlier relaxed {_format_db(meta.outlier_relaxed_db, signed=True)} with linked group "
+                    "(within peak target ceiling)."
+                )
+            else:
+                ins_it.setToolTip(
+                    f"Outlier relaxed {_format_db(meta.outlier_relaxed_db, signed=True)} "
+                    "(bounded within \u2264 target RMS + 3.0 dB and \u2264 -1.0 dBTP)."
+                )
+        self.table.setItem(row, 4, ins_it)
 
         out_pk, out_rms = node.get("post_fader_peak_db"), node.get("post_fader_rms_db")
         out_hot = not inactive and not unassigned and out_pk is not None and _safe_float(out_pk, -999.0) > ctx.target_pk + 0.05
@@ -2128,6 +2625,8 @@ class SignalFlowPanel(QWidget):
         name = str(node.get("track_name") or "")
         if not unassigned:
             self._row_by_node[name] = r
+        if meta is not None:
+            self._row_leaf_meta[r] = meta
         is_err = str(node.get("classification") or "") == "Error" or bool(node.get("non_finite_error")) or (
             meta is not None and meta.classification == "Error"
         )
@@ -2135,7 +2634,8 @@ class SignalFlowPanel(QWidget):
         row_ctx = ctx if gs_off == ctx.gain_staging_off else LeafRenderContext(
             daw_mode=ctx.daw_mode, gain_mode=ctx.gain_mode, trim_plugin=ctx.trim_plugin,
             rms_off=ctx.rms_off, target_pk=ctx.target_pk, staging_enabled=ctx.staging_enabled,
-            gain_staging_off=gs_off, ignore_balance=ctx.ignore_balance, leaf_shift_db=ctx.leaf_shift_db,
+            gain_staging_off=gs_off, ignore_balance=ctx.ignore_balance,
+            leaf_shift_db=ctx.leaf_shift_db, shift_summary=ctx.shift_summary,
         )
         inactive = is_err or gs_off or is_leaf_inactive_class(node, meta)
         dim_row = unassigned or is_leaf_inactive_class(node, meta)
@@ -2155,12 +2655,22 @@ class SignalFlowPanel(QWidget):
         _tag, _sv, pre_txt, pre_col, pre_bold, pre_tip = resolve_leaf_pre_gain(
             node, meta, daw_mode=ctx.daw_mode, gain_mode=ctx.gain_mode, trim_plugin=ctx.trim_plugin, gain_staging_off=gs_off,
         )
+        if meta is not None and meta.outlier_relaxed_db >= 0.05 and not inactive:
+            relax_kind = "Outlier peak relaxation" if gov_txt == "Peak" else "Outlier relaxation"
+            relax_note = (
+                f"{relax_kind}: {_format_db(meta.gain_before_outlier_relax_db, signed=True)} "
+                f"\u2192 {_format_db(meta.planned_pre_db, signed=True)} "
+                f"({_format_db(meta.outlier_relaxed_db, signed=True)})"
+            )
+            pre_tip = f"{pre_tip}\n{relax_note}" if pre_tip else relax_note
         pre_it = _make_table_item(pre_txt, COLORS["dim"] if unassigned else pre_col, bold=(pre_bold and not unassigned))
         if pre_tip:
             pre_it.setToolTip(pre_tip)
         self.table.setItem(r, 3, pre_it)
 
-        fdr_txt, fdr_col, fdr_bold, fdr_tip = self._leaf_fader_cell(node, row_ctx, inactive=inactive, unassigned=unassigned)
+        fdr_txt, fdr_col, fdr_bold, fdr_tip = self._leaf_fader_cell(
+            node, meta, row_ctx, inactive=inactive, unassigned=unassigned,
+        )
         fdr_it = _make_table_item(fdr_txt, fdr_col, bold=fdr_bold)
         if fdr_tip:
             fdr_it.setToolTip(fdr_tip)
@@ -2169,18 +2679,20 @@ class SignalFlowPanel(QWidget):
         net_txt, net_col, net_bold = self._leaf_net_delta_cell(node, row_ctx, is_err=is_err, inactive=inactive, unassigned=unassigned)
         self.table.setItem(r, 7, _make_table_item(net_txt, net_col, bold=net_bold))
 
+        self._set_leaf_outlier_cell(r, meta, row_ctx, inactive=inactive)
+
         notes = format_leaf_notes(node, meta, target_folder=target_folder, unassigned=unassigned)
         notes_it = _make_table_item(notes, COLORS["problems"] if is_err else meta_col)
         if notes:
             notes_it.setToolTip(notes)
-        self.table.setItem(r, 8, notes_it)
+        self.table.setItem(r, _NOTES_COL, notes_it)
         return r
 
     def _append_tier_row(self, title: str) -> None:
         r = self.table.rowCount()
         self.table.insertRow(r)
         self.table.setRowHeight(r, max(22, self.fontMetrics().height() + 8))
-        self.table.setSpan(r, 0, 1, 9)
+        self.table.setSpan(r, 0, 1, _TABLE_COL_COUNT)
         item = QTableWidgetItem(title)
         item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsSelectable)
         item.setForeground(QColor(COLORS["metadata"]))
@@ -2277,8 +2789,9 @@ class SignalFlowPanel(QWidget):
             node, blocked=blocked, staged=staged, overridden=overridden, ignore_balance=ignore_balance, meta_col=meta_col,
         )
         self.table.setItem(r, 7, _make_table_item(net_txt, net_col, bold=net_bold, blocked=blocked, is_master=is_master))
+        self.table.setItem(r, _OUTLIER_COL, _make_table_item("", meta_col, blocked=blocked, is_master=is_master))
         self.table.setItem(
-            r, 8, _make_table_item(_node_notes(node, staging_enabled=staging_enabled, daw_mode=self._daw_mode), COLORS["problems"] if blocked else meta_col, blocked=blocked, is_master=is_master),
+            r, _NOTES_COL, _make_table_item(_node_notes(node, staging_enabled=staging_enabled, daw_mode=self._daw_mode), COLORS["problems"] if blocked else meta_col, blocked=blocked, is_master=is_master),
         )
 
     def _set_fader_editor_cell(

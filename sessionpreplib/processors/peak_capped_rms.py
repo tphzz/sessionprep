@@ -89,9 +89,9 @@ def compute_peak_warning_level(post_peak_db: float, post_true_peak_db: float | N
     if not peaks:
         return "none"
     worst = max(peaks)
-    if worst > 0.0:
+    if worst > 0.0 + 1e-9:
         return "red"
-    if worst > -1.0:
+    if worst > -1.0 + 1e-9:
         return "amber"
     return "none"
 
@@ -111,7 +111,7 @@ def _resolve_source_audio_for_true_peak(
 ) -> tuple[np.ndarray | None, int]:
     if source_audio is not None and track is not None:
         return source_audio, track.samplerate
-    if track is None:
+    if track is None or not allow_disk_reload:
         return None, 0
     recipe = track.repair_recipe
     repair_active = bool(recipe.active)
@@ -121,7 +121,7 @@ def _resolve_source_audio_for_true_peak(
 
             return render_corrected(track.audio_data, track.samplerate, recipe), track.samplerate
         return track.audio_data, track.samplerate
-    if allow_disk_reload and track.filepath:
+    if track.filepath:
         try:
             loaded = load_track(track.filepath)
         except Exception:
@@ -190,9 +190,13 @@ class PeakCappedRmsProcessor(AudioProcessor):
 
     Latency: 0 samples (no filtering, look-ahead, or delay).
     Worst-case output for full-scale (0 dBFS) input:
-      - ``Auto`` / ``Peak`` modes: held ``<= target_peak`` (``<= 0.0 dBFS``).
+      - ``Auto`` / ``Peak`` modes (unrelaxed): held ``<= target_peak`` (``<= 0.0 dBFS``).
+      - ``Auto`` / ``Peak`` peak-relaxed outlier (Preserve Mix P95/P90 non-destructive DAW):
+        strictly bounded by ``<= min(-2.0, target_peak + 4.0) dBFS`` sample peak,
+        ``<= -1.0 dBTP`` verified true peak (or ``<= -5.5 dBFS`` fail-closed when unverified),
+        ``<= target_rms + 3.0 dB`` RMS, and ``<= 0.0 dB`` gain (never turns cuts into boosts).
       - ``RMS`` override: up to ``+max_gain_db`` (max ``+36.0 dB``) sustained;
-        guarded by lazy oversampled true-peak warnings (``> -1.0`` / ``> 0.0 dBTP``)
+        guarded by oversampled true-peak warnings (``> -1.0`` / ``> 0.0 dBTP``)
         and Prepare output-headroom checks.
       - Noise Floor Hold: tracks at or below ``-70.0 dBFS`` peak hold at ``0.0 dB``.
     """
@@ -421,6 +425,30 @@ class PeakCappedRmsProcessor(AudioProcessor):
             ),
         )
 
+    def _maybe_attach_source_true_peak(
+        self,
+        data: NormalizationData,
+        track: TrackContext,
+        cached_src_tp: float | None,
+        *,
+        gain_db: float,
+        peak_db: float,
+    ) -> None:
+        if cached_src_tp is not None:
+            data["source_true_peak_db"] = cached_src_tp
+        elif track.audio_data is not None and track.samplerate > 0 and (gain_db < 0.0 or peak_db > self.target_peak):
+            from ..audio import measure_true_peak_db
+
+            data["source_true_peak_db"] = measure_true_peak_db(track.audio_data, track.samplerate)
+
+    def _build_measurement_key(self, anchor_spec: str) -> RmsMeasurementKey:
+        return RmsMeasurementKey(
+            window_ms=self.window_ms,
+            stereo_mode=self.stereo_mode,
+            gate_relative_db=self.gate_relative_db,
+            anchor_spec=anchor_spec,
+        )
+
     def process(self, track: TrackContext) -> ProcessorResult:
         silence_result = track.detector_results.get("silence")
         if silence_result and silence_result.data.get("is_silent"):
@@ -438,16 +466,13 @@ class PeakCappedRmsProcessor(AudioProcessor):
         if override == "Skip":
             prior = track.processor_results.get(self.id)
             return self._no_gain_result(
-                "Skip",
-                mode="Skip",
-                governing="Skip",
+                "Skip", mode="Skip", governing="Skip",
                 extra=self._prior_source_snapshot(track),
                 measurement_key=prior.measurement_key if prior is not None else None,
             )
 
         peak_info, anchor, cached_src_tp = self._measure_inputs(track)
-        peak_db = float(peak_info["peak_db"])
-        rms_anchor_db = float(anchor["rms_anchor_db"])
+        peak_db, rms_anchor_db = float(peak_info["peak_db"]), float(anchor["rms_anchor_db"])
         anchor_label = str(anchor.get("rms_anchor_label", self._rms_anchor_label))
         anchor_spec = self._effective_anchor_spec(track)
         if math.isnan(peak_db) or peak_db == float("inf") or math.isnan(rms_anchor_db) or rms_anchor_db == float("inf"):
@@ -480,23 +505,11 @@ class PeakCappedRmsProcessor(AudioProcessor):
             "effective_crest_db": float(peak_db - rms_anchor_db),
             "stereo_mode": self.stereo_mode, "rms_weighting": "unweighted",
         }
-        if cached_src_tp is not None:
-            data["source_true_peak_db"] = cached_src_tp
+        self._maybe_attach_source_true_peak(data, track, cached_src_tp, gain_db=float(gain), peak_db=peak_db)
         result = ProcessorResult(
-            processor_id=self.id,
-            gain_db=float(gain),
-            classification=classification,
-            method=method,
-            data=dict(data),
-            measurement_key=RmsMeasurementKey(
-                window_ms=self.window_ms,
-                stereo_mode=self.stereo_mode,
-                gate_relative_db=self.gate_relative_db,
-                anchor_spec=anchor_spec,
-            ),
+            processor_id=self.id, gain_db=float(gain), classification=classification,
+            method=method, data=dict(data), measurement_key=self._build_measurement_key(anchor_spec),
         )
-        # Pass track.audio_data directly as source_audio because Pipeline._plan_track invokes
-        # process(gain_track) where gain_track.audio_data is already the post-repair PCM.
         update_post_gain_metrics(result, track, float(gain), source_audio=track.audio_data)
         return result
 
@@ -743,8 +756,10 @@ def _render_inactive_html(
 
 
 def _summary_mode_label(mode: str, governing: str, d: dict[str, Any], *, compact_group: bool = False) -> str:
+    relaxed = _safe_db(d.get("outlier_relaxed_db"), 0.0)
+    relax_tag = f" &middot; Outlier +{relaxed:.1f} dB" if relaxed >= 0.05 else ""
     if d.get("group_limited"):
-        prefix = f"{mode} (Grp)" if mode in ("Peak", "RMS") else "Auto (Grp)"
+        prefix = f"{mode} (Grp{relax_tag})" if mode in ("Peak", "RMS") else f"Auto (Grp{relax_tag})"
         if compact_group:
             return prefix
         src = html.escape(str(d.get("group_governing_track", "group")))
@@ -753,8 +768,9 @@ def _summary_mode_label(mode: str, governing: str, d: dict[str, Any], *, compact
     if mode == "RMS":
         return "RMS (override)"
     if mode == "Peak":
-        return "Peak (pattern)" if d.get("forced_by_pattern") else "Peak (override)"
-    return f"Auto ({html.escape(governing)})"
+        kind = "pattern" if d.get("forced_by_pattern") else "override"
+        return f"Peak ({kind}{relax_tag})"
+    return f"Auto ({html.escape(governing)}{relax_tag})"
 
 
 def _build_card_summary_html(
@@ -767,6 +783,8 @@ def _build_card_summary_html(
     metadata: str,
 ) -> str:
     header_label = _summary_mode_label(mode, governing, d, compact_group=True)
+    relaxed = _safe_db(d.get("outlier_relaxed_db"), 0.0)
+    badge_color = "#ffaa00" if relaxed >= 0.05 else type_color
     post_pk = _safe_db(d.get("post_peak_db"), _safe_db(d.get("detected_peak_db")) + result.gain_db)
     post_rms = _safe_db(d.get("post_rms_db"), _safe_db(d.get("detected_rms_db")) + result.gain_db)
     warn = str(d.get("peak_warning_level", "none"))
@@ -778,7 +796,7 @@ def _build_card_summary_html(
         else ""
     )
     return (
-        f'<span style="color:{type_color}; font-weight:bold;">{header_label}</span>'
+        f'<span style="color:{badge_color}; font-weight:bold;">{header_label}</span>'
         f' &nbsp;&middot;&nbsp; <b>{_fmt_rel_db(result.gain_db)} dB</b>'
         f' &nbsp;&middot;&nbsp; <span style="color:{metadata};">'
         f'Peak {_fmt_abs_db(post_pk, 0.0, plus_sign=pk_plus)}{tp_frag} &middot; '
@@ -809,6 +827,70 @@ def _fmt_delta_note(target: float, post: float, unit_noun: str, *, verb: str = "
     return f"{prefix}{-delta:.1f} dB above {unit_noun}"
 
 
+def _relaxed_result_notes(
+    result: ProcessorResult,
+    d: dict[str, Any],
+    governing: str,
+    rms_off: float,
+    metadata: str,
+) -> tuple[str, str]:
+    relaxed = _safe_db(d.get("outlier_relaxed_db"), 0.0)
+    tgt_peak = _safe_db(d.get("target_peak"), -6.0)
+    tgt_rms = _safe_db(d.get("target_rms"), -18.0)
+    post_pk = _safe_db(d.get("post_peak_db"), _safe_db(d.get("detected_peak_db")) + result.gain_db)
+    post_rms = _safe_db(d.get("post_rms_db"), _safe_db(d.get("detected_rms_db")) + result.gain_db)
+    unrel_g = _safe_db(d.get("gain_db_before_outlier_relax"), result.gain_db - relaxed)
+    if bool(d.get("group_limited", False)):
+        if math.isfinite(post_pk) and post_pk > tgt_peak + 0.05:
+            pk_note = (
+                f'<span style="color:#ffaa00; font-weight:600;">'
+                f'Relaxed +{relaxed:.1f} dB ({post_pk - tgt_peak:.1f} dB above ceiling)</span>'
+            )
+        else:
+            pk_note = f'<span style="color:{metadata};">{_fmt_delta_note(tgt_peak, post_pk, "ceiling")}</span>'
+        rms_note = (
+            f'<span style="color:{metadata};">Group-limited &middot; '
+            f'<span style="color:#ffaa00; font-weight:600;">Relaxed +{relaxed:.1f} dB</span> '
+            f'({_fmt_rel_db(unrel_g)} &rarr; {_fmt_rel_db(result.gain_db)} dB) &middot; '
+            f'{_fmt_delta_note(tgt_rms, post_rms, "target")}</span>'
+        )
+        return pk_note, rms_note
+    if governing == "RMS":
+        pk_note = f'<span style="color:{metadata};">{_fmt_delta_note(tgt_peak, post_pk, "ceiling")}</span>'
+        above_rms = max(0.0, post_rms - tgt_rms) if math.isfinite(post_rms) else relaxed
+        if above_rms > 0.05:
+            rms_note = (
+                f'<span style="color:#ffaa00; font-weight:600;">'
+                f'Relaxed +{relaxed:.1f} dB ({above_rms:.1f} dB above target)</span>'
+            )
+        else:
+            rms_note = (
+                f'<span style="color:#ffaa00; font-weight:600;">Relaxed +{relaxed:.1f} dB</span> '
+                f'<span style="color:{metadata};">({_fmt_delta_note(tgt_rms, post_rms, "target")})</span>'
+            )
+        return pk_note, rms_note
+    above_pk = max(0.0, post_pk - tgt_peak) if math.isfinite(post_pk) else relaxed
+    if above_pk > 0.05:
+        pk_note = (
+            f'<span style="color:#ffaa00; font-weight:600;">'
+            f'Relaxed +{relaxed:.1f} dB ({above_pk:.1f} dB above ceiling)</span>'
+        )
+    else:
+        pk_note = (
+            f'<span style="color:#ffaa00; font-weight:600;">Relaxed +{relaxed:.1f} dB</span> '
+            f'<span style="color:{metadata};">({_fmt_delta_note(tgt_peak, post_pk, "ceiling")})</span>'
+        )
+    rms_lim = tgt_rms + 3.0
+    if math.isfinite(post_rms) and post_rms <= rms_lim + 0.05:
+        rms_note = (
+            f'<span style="color:#44cc44;">Within headroom '
+            f'(post {_fmt_abs_db(post_rms, rms_off)} &le; {_fmt_abs_db(rms_lim, rms_off)} dBFS)</span>'
+        )
+    else:
+        rms_note = f'<span style="color:{metadata};">{_fmt_delta_note(tgt_rms, post_rms, "target", verb="Lands")}</span>'
+    return pk_note, rms_note
+
+
 def _result_cell_notes(
     result: ProcessorResult,
     d: dict[str, Any],
@@ -816,6 +898,8 @@ def _result_cell_notes(
     governing: str,
     type_color: str,
     metadata: str,
+    *,
+    rms_off: float = 0.0,
 ) -> tuple[str, str]:
     tgt_peak = _safe_db(d.get("target_peak"), -6.0)
     tgt_rms = _safe_db(d.get("target_rms"), -18.0)
@@ -828,9 +912,11 @@ def _result_cell_notes(
     warn = str(d.get("peak_warning_level", "none"))
     clamped = bool(d.get("boost_clamped", False))
     max_g = _safe_db(d.get("max_gain_db"), 24.0)
-    group_limited = bool(d.get("group_limited", False))
+    relaxed = _safe_db(d.get("outlier_relaxed_db"), 0.0)
 
-    if group_limited:
+    if relaxed >= 0.05 and warn not in ("red", "amber"):
+        return _relaxed_result_notes(result, d, governing, rms_off, metadata)
+    if bool(d.get("group_limited", False)):
         pk_note = (
             _fmt_peak_warn_cell(post_pk, post_tp_opt, warn)
             if warn in ("red", "amber")
@@ -838,7 +924,6 @@ def _result_cell_notes(
         )
         rms_note = f'<span style="color:{metadata};">Group-limited &middot; {_fmt_delta_note(tgt_rms, post_rms, "target")}</span>'
         return pk_note, rms_note
-
     if mode == "RMS":
         pk_note = (
             _fmt_peak_warn_cell(post_pk, post_tp_opt, warn)
@@ -847,7 +932,6 @@ def _result_cell_notes(
         )
         rms_txt = f"Clamped (+{max_g:.1f} dB max)" if clamped else "Governs"
         return pk_note, f'<span style="color:{type_color}; font-weight:600;">{rms_txt}</span>'
-
     if governing == "Peak":
         pk_note = (
             _fmt_peak_warn_cell(post_pk, post_tp_opt, warn)
@@ -857,7 +941,6 @@ def _result_cell_notes(
         )
         rms_note = f'<span style="color:{metadata};">{_fmt_delta_note(tgt_rms, post_rms, "target", verb="Lands")}</span>'
         return pk_note, rms_note
-
     pk_note = (
         _fmt_peak_warn_cell(post_pk, post_tp_opt, warn)
         if warn in ("red", "amber")
@@ -865,6 +948,33 @@ def _result_cell_notes(
     )
     rms_txt = f"Clamped (+{max_g:.1f} dB max)" if clamped else "Governs"
     return pk_note, f'<span style="color:{type_color}; font-weight:600;">{rms_txt}</span>'
+
+
+def _build_relaxed_true_peak_row(
+    result: ProcessorResult,
+    d: dict[str, Any],
+    metadata: str,
+) -> tuple[str, tuple[str, str, str], bool, str]:
+    src_tp = _safe_db(d.get("source_true_peak_db"), float("nan"))
+    post_tp = _safe_db(d.get("post_true_peak_db"), float("nan"))
+    if math.isfinite(src_tp) and not math.isfinite(post_tp):
+        post_tp = src_tp + result.gain_db
+    if math.isfinite(src_tp) and math.isfinite(post_tp):
+        det_str = f"{_fmt_abs_db(src_tp, 0.0, plus_sign=(src_tp > 0.0))} dBTP"
+        ok = post_tp <= -1.0 + 0.05
+        col = "#44cc44" if ok else "#ffaa00"
+        mark = " &#10003;" if ok else ""
+        note = (
+            f'<span style="color:{col};">Verified '
+            f'{_fmt_abs_db(post_tp, 0.0, plus_sign=(post_tp > 0.0))} dBTP &le; &minus;1.0 dBTP{mark}</span>'
+        )
+        return ("True Peak", (det_str, "&le; &minus;1.0 dBTP", f"{_fmt_rel_db(result.gain_db)} dB applied"), False, note)
+    return (
+        "True Peak",
+        ("&mdash;", "&le; &minus;5.5 dBFS", f"{_fmt_rel_db(result.gain_db)} dB applied"),
+        False,
+        f'<span style="color:{metadata};">Fail-closed sample cap (&le; &minus;5.5 dBFS)</span>',
+    )
 
 
 def _build_result_table_html(
@@ -883,24 +993,41 @@ def _build_result_table_html(
     tgt_rms = _safe_db(d.get("target_rms"), -18.0)
     anchor_label = str(d.get("rms_anchor_label", "p95"))
     rms_metric = f"RMS ({anchor_label})" if anchor_label else "RMS"
+    relaxed = _safe_db(d.get("outlier_relaxed_db"), 0.0)
     peak_active = governing == "Peak" and not d.get("group_limited")
     rms_active = governing == "RMS" and not d.get("group_limited")
-    pk_note, rms_note = _result_cell_notes(result, d, mode, governing, type_color, metadata)
+    pk_note, rms_note = _result_cell_notes(
+        result, d, mode, governing, type_color, metadata, rms_off=rms_off,
+    )
+    unrel_g = _safe_db(d.get("gain_db_before_outlier_relax"), result.gain_db - relaxed)
+    applied_arrow = f"{_fmt_rel_db(unrel_g)} dB &rarr; {_fmt_rel_db(result.gain_db)} dB"
+    pk_gain_txt = (
+        applied_arrow if (relaxed >= 0.05 and peak_active)
+        else f"{_fmt_rel_db(_safe_db(d.get('gain_for_peak'), 0.0))} dB"
+    )
+    rms_gain_txt = (
+        applied_arrow if (relaxed >= 0.05 and rms_active)
+        else f"{_fmt_rel_db(_safe_db(d.get('gain_for_rms'), 0.0))} dB"
+    )
+    det_pk = _safe_db(d.get("detected_peak_db"))
     # AES17 offset applies ONLY to RMS readouts/targets; sample peaks stay unshifted.
     peak_values = (
-        f"{_fmt_abs_db(_safe_db(d.get('detected_peak_db')), 0.0)} dBFS",
+        f"{_fmt_abs_db(det_pk, 0.0, plus_sign=(math.isfinite(det_pk) and det_pk > 0.0))} dBFS",
         f"{_fmt_abs_db(tgt_peak, 0.0)} dBFS",
-        f"{_fmt_rel_db(_safe_db(d.get('gain_for_peak'), 0.0))} dB",
+        pk_gain_txt,
     )
     rms_values = (
         f"{_fmt_abs_db(_safe_db(d.get('detected_rms_db')), rms_off)} dBFS",
         f"{_fmt_abs_db(tgt_rms, rms_off)} dBFS",
-        f"{_fmt_rel_db(_safe_db(d.get('gain_for_rms'), 0.0))} dB",
+        rms_gain_txt,
     )
-    return _render_comparison_table(
-        peak_values, rms_values, peak_active, rms_active,
-        pk_note, rms_note, rms_metric, compact=compact, narrow=narrow,
-    )
+    rows: list[tuple[str, tuple[str, str, str], bool, str]] = [
+        ("Peak", peak_values, peak_active, pk_note),
+        (rms_metric, rms_values, rms_active, rms_note),
+    ]
+    if relaxed >= 0.05:
+        rows.append(_build_relaxed_true_peak_row(result, d, metadata))
+    return _render_comparison_table(rows, compact=compact, narrow=narrow)
 
 
 def _build_fader_balance_html(
@@ -923,28 +1050,39 @@ def _build_fader_balance_html(
             f'<div style="margin-top:6px; color:{metadata};">'
             f'Gain Staging: Unity (0.0 dB faders &mdash; incoming mix balance ignored){toggle}</div>'
         )
+    reb_mode = str(d.get("rebalance_mode") or "").upper()
+    mode_tag = f" ({reb_mode})" if reb_mode in ("P100", "P95", "P90") else ""
+    is_outlier = bool(d.get("rebalance_outlier", False))
+    relaxed = _safe_db(d.get("outlier_relaxed_db"), 0.0)
+    outlier_frag = (
+        f" &middot; Outlier peak relaxed +{relaxed:.1f} dB" if relaxed >= 0.05
+        else (" &middot; Outlier" if is_outlier else "")
+    )
+    outlier_link = (
+        f' &middot; <a href="outlier:toggle" style="color:#4499ff; text-decoration:none;">'
+        f'{"Pin to bulk" if is_outlier else "Mark as outlier"}</a>'
+        if (show_balance_toggle and reb_mode in ("P100", "P95", "P90")) else ""
+    )
+    toggle = (
+        ' &middot; Switch: '
+        '<a href="gain_staging:unity" style="color:#4499ff; text-decoration:none;">Unity</a>'
+        ' &middot; '
+        '<a href="gain_staging:off" style="color:#4499ff; text-decoration:none;">Off</a>'
+        if show_balance_toggle else ""
+    )
     if rebalance != 0.0:
         fader_off = _safe_db(d.get("fader_offset"), 0.0)
-        toggle = (
-            ' &middot; Switch: '
-            '<a href="gain_staging:unity" style="color:#4499ff; text-decoration:none;">Unity</a>'
-            ' &middot; '
-            '<a href="gain_staging:off" style="color:#4499ff; text-decoration:none;">Off</a>'
-            if show_balance_toggle else ""
-        )
         return (
             f'<div style="margin-top:6px; color:{metadata};">'
-            f'Fader rebalanced: {_fmt_rel_db(-rebalance)} dB shift'
-            f' &rarr; fader offset {_fmt_rel_db(fader_off)} dB{toggle}</div>'
+            f'Fader rebalanced{mode_tag}: {_fmt_rel_db(-rebalance)} dB shift'
+            f' &rarr; fader offset {_fmt_rel_db(fader_off)} dB{outlier_frag}{outlier_link}{toggle}</div>'
         )
-    if show_balance_toggle:
+    if show_balance_toggle or outlier_frag:
         fader_off = _safe_db(d.get("fader_offset"), -result.gain_db)
         return (
             f'<div style="margin-top:6px; color:{metadata};">'
-            f'Gain Staging: Preserve Mix (offset {_fmt_rel_db(fader_off)} dB) &middot; Switch: '
-            f'<a href="gain_staging:unity" style="color:#4499ff; text-decoration:none;">Unity</a>'
-            f' &middot; '
-            f'<a href="gain_staging:off" style="color:#4499ff; text-decoration:none;">Off</a></div>'
+            f'Gain Staging: Preserve Mix{mode_tag} (offset {_fmt_rel_db(fader_off)} dB)'
+            f'{outlier_frag}{outlier_link}{toggle}</div>'
         )
     return ""
 
@@ -1058,13 +1196,7 @@ def _render_narrow_rows(
 
 
 def _render_comparison_table(
-    peak_values: tuple[str, str, str],
-    rms_values: tuple[str, str, str],
-    peak_active: bool,
-    rms_active: bool,
-    pk_note: str,
-    rms_note: str,
-    rms_metric: str,
+    rows: list[tuple[str, tuple[str, str, str], bool, str]],
     *,
     compact: bool,
     narrow: bool,
@@ -1077,7 +1209,6 @@ def _render_comparison_table(
         f' border-bottom:1px solid {separator};'
     )
     cell = f'padding:4px {hpad}px; border-bottom:1px solid {separator};'
-    rows = [("Peak", peak_values, peak_active, pk_note), (rms_metric, rms_values, rms_active, rms_note)]
 
     def value_cells(values: tuple[str, str, str], active: bool, width_attrs: tuple[str, ...]) -> str:
         weight = " font-weight:bold;" if active else ""

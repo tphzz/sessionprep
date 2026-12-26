@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from typing import Any
 
 from PySide6.QtCore import QObject, Signal
 
 from sessionpreplib.config import (
+    FADER_REBALANCE_P100,
     default_config,
     flatten_structured_config,
     resolve_session_config,
@@ -62,6 +64,7 @@ class WorkspaceState(QObject):
         self._preserve_incoming_balance: bool = self._gain_staging_mode == GAIN_STAGING_PRESERVE_MIX
         self._active_session_preset: str = "Default"
         self._session_overrides: dict[str, Any] = {}
+        self._legacy_rebalance_baseline: dict[str, Any] = {}
         self._session_groups: list[dict[str, Any]] = []
         self._daw_processors: list[Any] = []
         self._active_daw_processor: Any = None
@@ -215,6 +218,27 @@ class WorkspaceState(QObject):
         self.config_changed.emit()
 
     @property
+    def legacy_rebalance_baseline(self) -> dict[str, Any]:
+        return self._legacy_rebalance_baseline
+
+    @legacy_rebalance_baseline.setter
+    def legacy_rebalance_baseline(self, value: dict[str, Any]) -> None:
+        self._legacy_rebalance_baseline = dict(value) if value else {}
+        self.config_changed.emit()
+
+    def set_legacy_p100_rebalance_baseline(self, enabled: bool) -> None:
+        """Enable/disable v1-v11 legacy P100 recall baseline without dirtying session_overrides."""
+        self.legacy_rebalance_baseline = (
+            {
+                "fader_rebalance_mode": FADER_REBALANCE_P100,
+                "fader_outlier_headroom_db": 2.0,
+                "fader_rebalance_outlier_relax": False,
+            }
+            if enabled
+            else {}
+        )
+
+    @property
     def session_groups(self) -> list[dict[str, Any]]:
         return self._session_groups
 
@@ -280,21 +304,43 @@ class WorkspaceState(QObject):
         """Return the active config preset's structured dict."""
         return resolve_config_preset(self._config, self._active_config_preset_name)
 
+    def session_baseline_preset(self) -> dict[str, Any]:
+        """Return the active preset merged with any legacy v1-v11 rebalance baseline."""
+        base = self.active_preset()
+        if not self._legacy_rebalance_baseline:
+            return base
+        merged = deepcopy(base)
+        merged.setdefault("analysis", {}).update(self._legacy_rebalance_baseline)
+        return merged
+
     def effective_session_config(self) -> dict[str, Any]:
-        return resolve_session_config(self.active_preset(), self._session_overrides)
+        return resolve_session_config(self.session_baseline_preset(), self._session_overrides)
 
     def flat_config(self) -> dict[str, Any]:
         """Return the flattened effective configuration for runtime consumers."""
         flat = default_config()
         flat.update(flatten_structured_config(self.effective_session_config()))
         if self._active_daw_processor is not None:
-            flat["_fader_ceiling_db"] = self._active_daw_processor.fader_ceiling_db
+            daw_id = str(getattr(self._active_daw_processor, "id", "") or "")
+            flat["_active_daw_id"] = daw_id
+            flat["_fader_ceiling_db"] = float(getattr(self._active_daw_processor, "fader_ceiling_db", 12.0))
+            margin_fn = getattr(self._active_daw_processor, "clip_gain_quant_margin_db", None)
+            if callable(margin_fn):
+                flat["_clip_gain_quant_margin_db"] = float(margin_fn(flat))
+            else:
+                from sessionpreplib.daw_processors.config_specs import daw_clip_gain_quant_margin_db
+
+                flat["_clip_gain_quant_margin_db"] = daw_clip_gain_quant_margin_db(daw_id, flat)
         else:
-            from sessionpreplib.daw_processors.config_specs import default_active_daw_fader_ceiling_db
+            from sessionpreplib.daw_processors.config_specs import (
+                default_active_daw_clip_gain_quant_margin_db,
+                default_active_daw_fader_ceiling_db,
+            )
 
             ceiling = default_active_daw_fader_ceiling_db(flat)
             if ceiling is not None:
                 flat["_fader_ceiling_db"] = ceiling
+            flat["_clip_gain_quant_margin_db"] = default_active_daw_clip_gain_quant_margin_db(flat)
         return flat
 
     # ── Workspace reset ───────────────────────────────────────────────────
@@ -312,6 +358,7 @@ class WorkspaceState(QObject):
         self.topo_topology = None
         if not keep_session_config:
             self._session_overrides.clear()
+            self._legacy_rebalance_baseline = {}
             self.active_config_preset_name = self.default_config_preset_name()
             self.gain_staging_mode = self.default_gain_staging_mode()
         self.session_groups = []

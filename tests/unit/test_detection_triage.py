@@ -301,7 +301,7 @@ def test_prune_stale_triage_entries_drops_missing_findings_and_tracks() -> None:
 
 
 def test_session_io_v10_migration_and_v11_triage_roundtrip(tmp_path: Any) -> None:
-    assert CURRENT_VERSION == 11
+    assert CURRENT_VERSION == 12
     v10 = {
         "version": 10,
         "source_dir": str(tmp_path),
@@ -310,7 +310,7 @@ def test_session_io_v10_migration_and_v11_triage_roundtrip(tmp_path: Any) -> Non
         "tracks": [],
     }
     migrated = _migrate(v10)
-    assert migrated["version"] == 11
+    assert migrated["version"] == 12
     assert migrated["detection_triage"] == []
 
     session, _ = _make_triage_session()

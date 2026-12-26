@@ -130,7 +130,6 @@ _CACHE_EXPORTS = frozenset({
 _MATH_EXPORTS = frozenset({
     "compute_bus_target_fader",
     "compute_unconstrained_bus_gain",
-    "normalize_track_gain_method",
     "pan_gains",
     "planned_normalization_gains",
     "resolve_effective_gain_mode",
@@ -163,6 +162,7 @@ _MODELS_EXPORTS = frozenset({
     "SignalFlowNode",
     "TrackStagingPlan",
     "TrimPluginInfo",
+    "normalize_track_gain_method",
     "protools_host_limits",
 })
 

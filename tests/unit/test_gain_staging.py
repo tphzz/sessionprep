@@ -218,7 +218,7 @@ def test_linked_and_bypassed_tracks_reach_receipts_and_manifest_with_one_headroo
         assert result.gain_db + expected[track.filename] == pytest.approx(-6)
         for narrow in (True, False):
             rendered = html.unescape(pipeline.audio_processors[0].render_html(result, track, narrow=narrow))
-            assert "Fader rebalanced: −6.0 dB shift" in rendered
+            assert "Fader rebalanced (P95): −6.0 dB shift" in rendered
     assert tracks[4].processor_results["bimodal_normalize"].data["fader_offset"] == 0
     pipeline.prepare(session, str(tmp_path / "prepared"))
     outputs = {t.filename: t for t in session.output_tracks}

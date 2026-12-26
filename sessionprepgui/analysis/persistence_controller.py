@@ -38,6 +38,7 @@ from sessionpreplib.triage import collect_active_triage_keys, prune_stale_triage
 
 from ..prefs.config_pages import _config_section_values
 from ..session.io import (
+    LEGACY_P100_REBALANCE_BASELINE,
     capture_phase1_sources,
     load_session as _load_session_file,
     restore_layout_sources,
@@ -357,6 +358,9 @@ class SessionPersistenceController(QObject):
             "gain_staging_mode": self._state.gain_staging_mode,
             "project_name": session.project_name if session else "",
             "detection_triage": triage_to_save,
+            "rebalance_baseline": (
+                LEGACY_P100_REBALANCE_BASELINE if self._state.legacy_rebalance_baseline else None
+            ),
         }
 
     @Slot()
@@ -426,11 +430,14 @@ class SessionPersistenceController(QObject):
     def _restore_config_and_daw(self, data: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
         preset_name = data.get("active_config_preset", "Default")
         self._state.active_config_preset_name = self._state.existing_config_preset_name(preset_name)
+        self._state.set_legacy_p100_rebalance_baseline(
+            data.get("rebalance_baseline") == LEGACY_P100_REBALANCE_BASELINE
+        )
         overrides = data.get("session_config_overrides")
         self._state.session_overrides = (
             copy.deepcopy(overrides)
             if isinstance(overrides, dict)
-            else infer_session_overrides(self._state.active_preset(), data.get("session_config"))
+            else infer_session_overrides(self._state.session_baseline_preset(), data.get("session_config"))
         )
         self._state.session_groups = data.get("session_groups", [])
         self._config_ctrl.populate_config_preset_combo()

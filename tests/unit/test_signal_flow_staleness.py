@@ -1484,15 +1484,23 @@ def test_in_place_editor_locking_active_only_preservation_and_360px_narrow_updat
             assert narrow._cb_wrapped is True
             assert narrow._pill_wrapped is True
             assert narrow._ctrl_grid.getItemPosition(narrow._ctrl_grid.indexOf(narrow.cancel_inline_btn))[:2] == (0, 1)
-            assert narrow._ctrl_grid.getItemPosition(narrow._ctrl_grid.indexOf(narrow.active_only_cb))[:2] == (1, 0)
+            assert narrow._ctrl_grid.getItemPosition(narrow._ctrl_grid.indexOf(narrow._filter_rebal_group))[:2] == (1, 0)
             assert narrow._ctrl_grid.getItemPosition(narrow._ctrl_grid.indexOf(narrow.status_pill))[:2] == (2, 0)
 
-            # Medium 540 px: 2-row wrap; Wide 800 px: single-row
-            narrow.resize(540, 600)
+            # Medium width (fits left controls on Row 0, pill wraps to Row 1); Wide width: single-row
+            row0_left = (
+                narrow.view_toggle.sizeHint().width()
+                + narrow.cancel_inline_btn.sizeHint().width()
+                + narrow.reset_all_btn.sizeHint().width()
+                + narrow._filter_rebal_group.sizeHint().width()
+            )
+            medium_w = max(660, row0_left + 84)
+            narrow.resize(medium_w, 600)
             qapp.processEvents()
             assert narrow._cb_wrapped is False
             assert narrow._pill_wrapped is True
-            narrow.resize(800, 600)
+            wide_w = max(960, medium_w + narrow.status_pill.sizeHint().width() + 80)
+            narrow.resize(wide_w, 600)
             qapp.processEvents()
             assert narrow._cb_wrapped is False
             assert narrow._pill_wrapped is False

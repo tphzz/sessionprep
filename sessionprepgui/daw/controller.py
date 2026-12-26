@@ -98,6 +98,9 @@ class SessionAssemblyController(QObject):
     edit_daw_config_requested = Signal(str)
     open_log_viewer_requested = Signal()
     session_config_overrides_changed = Signal()
+    rebalance_mode_changed = Signal(str)
+    outlier_override_toggled = Signal(str, object)
+    reset_all_outlier_overrides_requested = Signal()
 
     def __init__(
         self,
@@ -168,6 +171,11 @@ class SessionAssemblyController(QObject):
         self.strip_ctrl.strip_summary_changed.connect(self._refresh_active_daw_summary_text)
         self.strip_ctrl.strip_summary_changed.connect(self.signal_flow_ctrl.refresh_leaf_metadata)
         self.strip_ctrl.session_config_overrides_changed.connect(self._on_strip_session_defaults_saved)
+        self.signal_flow_ctrl.rebalance_mode_changed.connect(self.rebalance_mode_changed.emit)
+        self.signal_flow_ctrl.outlier_override_toggled.connect(self.outlier_override_toggled.emit)
+        self.signal_flow_ctrl.reset_all_outlier_overrides_requested.connect(
+            self.reset_all_outlier_overrides_requested.emit
+        )
         self._shell.register_phase_progress_layout(_PHASE_SETUP, self.page.main_layout)
         self._connect_page_signals()
         self.configure_daw_processors()
@@ -270,6 +278,12 @@ class SessionAssemblyController(QObject):
     def mark_signal_flow_stale(self, *, reason: str = "daw_config") -> None:
         """Invalidate all cached Signal Flow previews after Phase 2 or config edits."""
         self.signal_flow_ctrl.mark_stale(all_daws=True, reason=reason)
+
+    @Slot()
+    def on_outlier_override_changed(self) -> None:
+        """Refresh leaf Outlier checkboxes immediately and mark Signal Flow stale if track gains changed."""
+        self.signal_flow_ctrl.refresh_leaf_metadata()
+        self.mark_signal_flow_stale(reason="track_gains")
 
     @Slot()
     def on_prepare_state_changed(self) -> None:

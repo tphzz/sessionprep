@@ -23,6 +23,21 @@ from .paths import (
 
 PRESET_SCHEMA_VERSION = "1.0"
 
+FADER_REBALANCE_P100 = "p100"
+FADER_REBALANCE_P95 = "p95"
+FADER_REBALANCE_P90 = "p90"
+VALID_FADER_REBALANCE_MODES: tuple[str, ...] = (
+    FADER_REBALANCE_P100,
+    FADER_REBALANCE_P95,
+    FADER_REBALANCE_P90,
+)
+REBALANCE_ONLY_CONFIG_PATHS: frozenset[str] = frozenset({
+    "analysis.fader_headroom_db",
+    "analysis.fader_rebalance_mode",
+    "analysis.fader_outlier_headroom_db",
+    "analysis.fader_rebalance_outlier_relax",
+})
+
 # Keys that are internal/CLI-only and should not be saved in presets
 _INTERNAL_KEYS = {
     "execute",
@@ -76,7 +91,15 @@ class ConfigChangeImpact:
 
     @property
     def requires_phase2(self) -> bool:
-        return bool(self.phase2_keys)
+        return bool(self.phase2_keys - REBALANCE_ONLY_CONFIG_PATHS)
+
+    @property
+    def rebalance_keys(self) -> frozenset[str]:
+        return self.phase2_keys & REBALANCE_ONLY_CONFIG_PATHS
+
+    @property
+    def has_rebalance_change(self) -> bool:
+        return bool(self.rebalance_keys)
 
     @property
     def presentation_only(self) -> bool:
@@ -480,10 +503,53 @@ ANALYSIS_PARAMS: list[ParamSpec] = [
         label="Fader headroom (dB)",
         description=(
             "Minimum dB of headroom to reserve at the top of the DAW fader "
-            "range for mixing moves. Fader offsets are shifted uniformly so the "
-            "highest fader stays at or below max(0.0 dB, ceiling − headroom) — "
-            "clamped at 0.0 dB unity on lower-ceiling DAWs (+6 dB) so the hottest "
-            "fader is never pulled below unity. Set to 0 to disable rebalancing."
+            "range for mixing moves. Bulk fader offsets are shifted uniformly so "
+            "non-outlier tracks stay at or below max(0.0 dB, ceiling \u2212 headroom) \u2014 "
+            "clamped at 0.0 dB unity on lower-ceiling DAWs (+6 dB). Set to 0 to "
+            "disable rebalancing."
+        ),
+    ),
+    ParamSpec(
+        key="fader_rebalance_mode",
+        type=str,
+        default=FADER_REBALANCE_P95,
+        choices=list(VALID_FADER_REBALANCE_MODES),
+        choice_labels={
+            FADER_REBALANCE_P100: "P100 \u2014 Strict (All Tracks)",
+            FADER_REBALANCE_P95: "P95 \u2014 Robust (Ignore Top 5% Outliers)",
+            FADER_REBALANCE_P90: "P90 \u2014 Aggressive (Ignore Top 10% Outliers)",
+        },
+        label="Fader rebalance mode",
+        description=(
+            "Order-statistic policy used when Preserve Mix rebalances inverse faders "
+            "across logical gain units (gain-linked groups and split-stereo pairs count "
+            "as 1 unit). P95 (default) activates at >= 8 logical units so one loud outlier "
+            "cannot drag the rest of the mix bank down."
+        ),
+    ),
+    ParamSpec(
+        key="fader_outlier_headroom_db",
+        type=(int, float),
+        default=2.0,
+        min=0.0,
+        label="Outlier fader headroom (dB)",
+        description=(
+            "Minimum upward fader throw reserved below the DAW fader ceiling for "
+            "outlier tracks under P95/P90 rebalancing (default 2.0 dB; also capped at "
+            "T_bulk + 4.0 dB so outliers stay out of the coarse top fader taper)."
+        ),
+    ),
+    ParamSpec(
+        key="fader_rebalance_outlier_relax",
+        type=bool,
+        default=True,
+        label="Allow bounded peak relaxation for outliers",
+        description=(
+            "When enabled in non-destructive DAW workflows, outlier tracks whose "
+            "unrelaxed inverse fader still exceeds the outlier ceiling relax their "
+            "peak-capped clip/trim attenuation just enough to fit, strictly bounded by "
+            "<= min(-2.0, target_peak + 4.0) dBFS, <= -1.0 dBTP true peak, <= target_rms "
+            "+ 3.0 dB RMS, and downstream single-feeder folder safety."
         ),
     ),
 ]

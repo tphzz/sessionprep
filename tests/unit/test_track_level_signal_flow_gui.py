@@ -188,9 +188,9 @@ def test_tier0_audio_tracks_default_expanded_click_and_keyboard_collapse_with_pe
         graph = _sample_two_leaf_graph()
         sf_ctrl._show_panel_graph(pt_a.id, graph, {"gain_mode": "clip_gain_and_fader"}, staging_enabled=True)
 
-        assert [panel.table.horizontalHeaderItem(c).text() for c in range(9)] == [
+        assert [panel.table.horizontalHeaderItem(c).text() for c in range(10)] == [
             "Node", "Governs", "In (Pk / RMS)", "Pre-Gain / Clip", "To Inserts",
-            "Fader", "Out (Pk / RMS)", "Net \u0394 (dB)", "Feeders / Notes",
+            "Fader", "Out (Pk / RMS)", "Net \u0394 (dB)", "Outlier", "Feeders / Notes",
         ]
         assert panel.is_tier0_collapsed() is False
         t0_item = panel.table.item(0, 0)
@@ -273,8 +273,8 @@ def test_tier0_active_only_unassigned_stage_bus_off_and_edge_case_rows() -> None
         assert "Kick_In" in panel._row_by_node and "Unused_Vox" not in panel._row_by_node
         kick_r = panel._row_by_node["Kick_In"]
         assert panel.table.item(kick_r, 1).text() == "RMS"  # manual Phase 2 override wins over solver Peak
-        assert "[R] Repaired WAV" in panel.table.item(kick_r, 8).text()
-        assert "Strip: Force On \u00b7 5" in panel.table.item(kick_r, 8).text()
+        assert "[R] Repaired WAV" in panel.table.item(kick_r, 9).text()
+        assert "Strip: Force On \u00b7 5" in panel.table.item(kick_r, 9).text()
         assert "headroom shift" in panel.table.item(kick_r, 5).toolTip()
         assert panel.table.item(kick_r, 5).foreground().color().name().lower() == COLORS["information"]
 
@@ -298,7 +298,7 @@ def test_tier0_active_only_unassigned_stage_bus_off_and_edge_case_rows() -> None
         ]
         assert len(u_rows) == 1
         assert panel.table.item(u_rows[0], 0).text() == "Unused_Vox"
-        assert "Unassigned" in panel.table.item(u_rows[0], 8).text()
+        assert "Unassigned" in panel.table.item(u_rows[0], 9).text()
         panel.table.selectRow(panel._row_by_node["Kick_In"])
         assert not panel.path_bar.isHidden() and panel._selected_node == "Kick_In"
         panel.table.selectRow(u_rows[0])
@@ -375,8 +375,10 @@ def test_graph_view_upgraded_leaf_cards_and_bidirectional_tier0_selection_sync()
         assert kick_card._lines[0][1] == "-1.8 / -16.2" and kick_card._lines[0][2] == COLORS["attention"]
         assert "-4.2 \u00b7 Fdr +4.2" in kick_card._lines[1][1]
         assert kick_card._lines[2][1] == "-6.0 / -20.4" and kick_card._lines[2][2] == COLORS["clean"]
-        assert kick_card._lines[3][1] == "0.0 dB" and kick_card._lines[3][2] == COLORS["clean"]
-        assert "[R] Repaired WAV" in kick_card.toolTip() and "Strip: Auto (On) \u00b7 14" in kick_card.toolTip()
+        assert kick_card._lines[3][1] == "0.0 dB \u2713" and kick_card._lines[3][2] == COLORS["clean"]
+        assert kick_card.toolTip() == ""
+        exp_txt = kick_card.explanation_plain_text()
+        assert "[R] Repaired WAV" in exp_txt and "Strip Silence: Auto (On) \u00b7 14" in exp_txt
 
         # Gain Staging Off leaf badge is blank and lines stay neutral
         off_badge = _role_badge("leaf", graph["nodes"]["Kick_In"], gain_staging_off=True)

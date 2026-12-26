@@ -262,6 +262,11 @@ class NormalizationData(TypedDict, total=False):
     peak_warning_level: str
     fader_offset: float
     fader_rebalance_shift: float
+    rebalance_mode: str
+    rebalance_outlier: bool
+    rebalance_auto_outlier: bool
+    outlier_relaxed_db: float
+    gain_db_before_outlier_relax: float
     balance_ignored: bool
     gain_staging_off: bool
     group_limited: bool
@@ -421,6 +426,7 @@ class TrackContext:
     repair_recipe: RepairRecipe = field(default_factory=RepairRecipe)
     repair_measurements: dict[str, Any] = field(default_factory=dict)
     manual_gain_db: float | None = None
+    rebalance_outlier_override: bool | None = None
     prepared_fader_db: float | None = None
     prepared_file_signature: tuple[int, int] | None = None
     prepared_file_revision: str | None = None
@@ -458,11 +464,29 @@ class FormatConsensus:
 
 @dataclass
 class GainStagingSummary:
-    """Session-wide fader rebalance and anchor offsets for one audio processor."""
+    """Session-wide fader rebalance and anchor offsets for one audio processor.
+
+    Sign convention: ``fader_rebalance_shift`` (``>= 0.0``) and ``anchor_offset``
+    are stored as attenuation magnitudes subtracted from each track's raw inverse
+    fader (``fader_offset = -gain_db - fader_rebalance_shift``). Display layers
+    negate them when presenting signed ``TIER 0`` net-gain deltas (``<= 0.0 dB``).
+    """
     fader_rebalance_shift: float = 0.0
     anchor_offset: float = 0.0
     balance_preserved: bool = True
     gain_staging_enabled: bool = True
+    rebalance_mode: str = "p100"
+    outlier_relax_enabled: bool = False
+    outlier_headroom_db: float = 2.0
+    rebalance_unit_count: int = 0
+    rebalance_driver_tracks: tuple[str, ...] = ()
+    rebalance_outlier_tracks: tuple[str, ...] = ()
+    relaxed_outlier_tracks: tuple[str, ...] = ()
+    anchor_track: str | None = None
+    fader_ceiling_db: float = 12.0
+    headroom_db: float = 8.0
+    target_max_fader_db: float = 0.0
+    outlier_fader_cap_db: float = 0.0
 
 
 @dataclass

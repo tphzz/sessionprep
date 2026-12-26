@@ -946,6 +946,7 @@ class SessionPrepWindow(QMainWindow):
             and self._repair_preview is not None
         )
         self._config_ctrl.daw_refresh_requested.connect(self._refresh_daw_processors_from_config)
+        self._config_ctrl.rebalance_config_changed.connect(self._analysis_ctrl.rebalance_for_active_daw)
         self._config_ctrl.prepare_stale_requested.connect(self._analysis_ctrl.mark_prepare_stale)
         self._config_ctrl.repair_plan_requested.connect(self._analysis_ctrl.queue_repair_plan)
         self._config_ctrl.reanalyze_phase1_requested.connect(self._persistence_ctrl.reanalyze_topology)
@@ -963,6 +964,7 @@ class SessionPrepWindow(QMainWindow):
         )
         self._detail_ctrl.peak_prioritize_requested.connect(self._persistence_ctrl.prioritize_peak)
         self._detail_ctrl.gain_staging_mode_requested.connect(self._analysis_ctrl.set_gain_staging_mode)
+        self._detail_ctrl.outlier_toggle_requested.connect(self._analysis_ctrl.toggle_track_outlier_override)
         self._repair_preview.revalidate_repair_requested.connect(
             lambda track: self._analysis_ctrl.queue_repair_plan([track], revalidate_source=True) if self._analysis_ctrl else None
         )
@@ -1102,7 +1104,13 @@ class SessionPrepWindow(QMainWindow):
         self._groups_ctrl.prepare_stale_requested.connect(
             lambda: daw.mark_signal_flow_stale(reason="track_gains")
         )
+        self._groups_ctrl.track_gains_changed.connect(
+            lambda: daw.mark_signal_flow_stale(reason="track_gains")
+        )
         self._config_ctrl.prepare_stale_requested.connect(
+            lambda: daw.mark_signal_flow_stale(reason="daw_config")
+        )
+        self._config_ctrl.rebalance_config_changed.connect(
             lambda: daw.mark_signal_flow_stale(reason="daw_config")
         )
         self._config_ctrl.config_impact_applied.connect(
@@ -1113,6 +1121,9 @@ class SessionPrepWindow(QMainWindow):
         daw.clear_workspace_requested.connect(self._persistence_ctrl.clear_workspace)
         daw.edit_daw_config_requested.connect(self._open_daw_session_config)
         daw.open_log_viewer_requested.connect(self._on_open_log_viewer)
+        daw.rebalance_mode_changed.connect(self._config_ctrl.set_rebalance_mode_override)
+        daw.outlier_override_toggled.connect(self._analysis_ctrl.set_track_outlier_override)
+        daw.reset_all_outlier_overrides_requested.connect(self._analysis_ctrl.reset_all_outlier_overrides)
         daw.session_config_overrides_changed.connect(
             lambda: self._config_ctrl.load_session_widgets(self._state.effective_session_config()) if self._config_ctrl else None
         )
@@ -1126,6 +1137,9 @@ class SessionPrepWindow(QMainWindow):
         self._batch_ctrl.batch_mode_changed.connect(lambda _c: daw.update_lifecycle_buttons())
         self._persistence_ctrl.workspace_cleared.connect(lambda _k: daw.clear_workspace())
         self._analysis_ctrl.gain_staging_mode_changed.connect(lambda _mode: daw.on_balance_mode_changed())
+        self._analysis_ctrl.outlier_override_changed.connect(daw.on_outlier_override_changed)
+        self._analysis_ctrl.post_gain_rebalanced.connect(daw.strip_ctrl.refresh_setup_table_cells)
+        self._groups_ctrl.post_gain_rebalanced.connect(daw.strip_ctrl.refresh_setup_table_cells)
         self._analysis_ctrl.prepare_state_changed.connect(daw.on_prepare_state_changed)
         self._analysis_ctrl.phase1_completed.connect(lambda _s: daw.sync_protools_ui_mode())
         self._analysis_ctrl.analysis_completed.connect(self._on_analysis_completed_for_daw)

@@ -89,6 +89,9 @@ PARAM_GROUP_REGISTRY: dict[str, str] = {
     "dbfs_convention": "Metering & Display",
     "default_gain_staging_mode": "Default Gain Staging & Headroom",
     "fader_headroom_db": "Default Gain Staging & Headroom",
+    "fader_rebalance_mode": "Default Gain Staging & Headroom",
+    "fader_outlier_headroom_db": "Default Gain Staging & Headroom",
+    "fader_rebalance_outlier_relax": "Default Gain Staging & Headroom",
     # Presentation
     "show_clean_detectors": "Diagnostic Visibility",
     # Repairs
@@ -474,9 +477,74 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         interactions=(
             "Applies to inverse fader offsets whenever Session Gain Staging is set to Preserve Mix.",
             "Relative balance between tracks is always preserved because every track receives the same shift.",
-            "Automatically rebalances when switching DAW targets in Phase 3.",
+            "Rebalances instantaneously without triggering Phase 2 reanalysis and updates automatically when switching DAW targets.",
         ),
-        impact_scope="phase2",
+        impact_scope="display",
+    ),
+    "fader_rebalance_mode": ParamHelp(
+        summary="Chooses how Preserve Mix computes the global TIER 0 fader shift across logical gain units.",
+        what_it_controls=(
+            "Prevents one hot outlier stem from burying an entire mix bank in the coarse lower fader taper. "
+            "Gain-linked groups and split-stereo .L/.R pairs collapse to 1 logical gain unit before ranking. "
+            "Non-outlier (bulk) tracks stay at or below T_bulk = max(0.0, ceiling \u2212 headroom), while "
+            "outliers sit in the upper outlier band up to T_out."
+        ),
+        option_effects={
+            "p100": "Strict (All Tracks): anchors global shift to the single loudest unit (0 auto-outliers). Legacy v1\u2013v11 recall default.",
+            "p95": "Robust (Ignore Top 5% Outliers): activates at \u2265 8 logical units (1 outlier at 8\u201321, 2 at 22\u201341); lets top 5% sit in outlier band \u2264 T_out.",
+            "p90": "Aggressive (Ignore Top 10% Outliers): activates at \u2265 5 logical units (1 outlier at 5\u201311, 2 at 12\u201321); for heavily skewed multitracks.",
+        },
+        when_to_adjust=(
+            "Keep P95 so 1\u20132 hot stems never push 50+ instruments out of the 0 to \u22126 dB fader sweet spot.",
+            "Use P100 if you strictly require every track fader \u2264 target max fader (0 auto-outliers).",
+        ),
+        interactions=(
+            "Live-overridable per session via Phase 3 Signal Flow \u203a Rebalance: [P100 | P95 | P90] with zero Phase 2 reanalysis.",
+            "Per-track Outlier checkboxes in TIER 0 pin or exclude individual tracks (synced across linked groups).",
+            "Named fader anchors take precedence over headroom rebalancing.",
+        ),
+        impact_scope="display",
+    ),
+    "fader_outlier_headroom_db": ParamHelp(
+        summary="Minimum upward fader throw reserved below the DAW fader ceiling for outlier tracks.",
+        what_it_controls=(
+            "Sets the outlier fader cap T_out = max(T_bulk, min(ceiling \u2212 min(outlier_headroom, headroom), "
+            "T_bulk + 4.0 dB)). At the default 2.0 dB, outliers stay at or below +4.0 dB on +6 dB DAWs "
+            "(Cubase, Logic, DAWproject, Ardour), +6.0 dB on +10 dB Studio Pro, and +8.0 dB on +12 dB "
+            "Pro Tools / REAPER, keeping usable upward throw without parking faders at the top rail."
+        ),
+        effect_low="Allows outliers closer to the DAW fader ceiling (still capped at T_bulk + 4.0 dB).",
+        effect_high="Reserves more upward throw for outliers, increasing bounded relaxation or global shift.",
+        when_to_adjust=(
+            "Keep at 2.0 dB so even hot outlier tracks retain immediate +2 dB ride room.",
+            "Increase to 3.0\u20134.0 dB if you frequently push outlier stems above their starting balance.",
+        ),
+        interactions=(
+            "Also guarantees single-feeder trim-staged parent folders stay within ceiling without self-cancellation.",
+            "Applies live without re-running Phase 2 analysis.",
+        ),
+        impact_scope="display",
+    ),
+    "fader_rebalance_outlier_relax": ParamHelp(
+        summary="Allows bounded peak-ceiling relaxation on outlier tracks so they fit under the outlier fader cap.",
+        what_it_controls=(
+            "When enabled in non-destructive DAW sessions, an outlier track whose unrelaxed inverse fader "
+            "still exceeds T_out relaxes its peak-capped clip/trim attenuation only by the minimum amount "
+            "needed, strictly bounded by \u2264 min(\u22122.0, target_peak + 4.0) dBFS sample peak, "
+            "\u2264 \u22121.0 dBTP verified true peak (\u2264 \u22125.5 dBFS fail-closed if unverified), "
+            "\u2264 target_rms + 3.0 dB RMS, \u2264 0.0 dB gain (never turns cuts into boosts), and downstream "
+            "single-feeder folder ceiling safety."
+        ),
+        when_to_adjust=(
+            "Keep enabled for high-throughput mixing so one +3 dBFS clipped snare never drags 60 tracks down.",
+            "Disable if fixed-threshold channel-strip dynamics on every track must strictly see \u2264 target_peak.",
+        ),
+        interactions=(
+            "Strictly locked off (0 dB relaxation) for manual gain overrides, RMS overrides, legacy gain-baked "
+            "WAVs, named anchor sessions, and destructive CLI WAV baking (unless explicitly opted in).",
+            "Changes apply live and refresh post-gain Strip Silence previews automatically.",
+        ),
+        impact_scope="display",
     ),
 
     # ── Presentation ────────────────────────────────────────────────────

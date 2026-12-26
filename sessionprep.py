@@ -207,6 +207,12 @@ def _add_analysis_and_output_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--anchor", type=str, default=None, help="Anchor track filename (fader stays at 0dB)")
     parser.add_argument("--fader_headroom_db", type=float, default=8.0,
                         help="Minimum dB of headroom at top of DAW fader range (default: 8.0, 0=disable)")
+    parser.add_argument("--fader_rebalance_mode", type=str, choices=["p100", "p95", "p90"], default="p95",
+                        help="Order-statistic fader rebalance mode across logical gain units (default: p95)")
+    parser.add_argument("--fader_outlier_headroom_db", type=float, default=2.0,
+                        help="Minimum upward fader throw reserved below DAW fader ceiling for outliers (default: 2.0)")
+    parser.add_argument("--outlier-relax", dest="outlier_relax", action=argparse.BooleanOptionalAction, default=False,
+                        help="Allow bounded peak relaxation on outlier tracks (default: disabled in CLI to keep baked WAVs <= target_peak)")
     parser.add_argument("--unity-faders", "--ignore-balance", dest="unity_faders", action="store_true",
                         help="Ignore incoming mix balance: apply technical Peak-Capped RMS gain only and leave all faders at 0.0 dB unity")
     parser.add_argument("--gain-staging-off", "--no-gain-staging", dest="gain_staging_off", action="store_true",
@@ -266,6 +272,10 @@ def parse_arguments():
         parser.error("--low-cut-hz must be between 5 and 40 Hz")
     if args.one_sided_silence_db > 0.0:
         parser.error("--one_sided_silence_db must be <= 0")
+    if args.fader_headroom_db < 0.0:
+        parser.error("--fader_headroom_db must be >= 0")
+    if args.fader_outlier_headroom_db < 0.0:
+        parser.error("--fader_outlier_headroom_db must be >= 0")
     return args
 
 
@@ -441,6 +451,10 @@ def _build_cli_config(args, source_dir: str) -> dict:
         "group": args.group,
         "anchor": args.anchor,
         "fader_headroom_db": args.fader_headroom_db,
+        "fader_rebalance_mode": args.fader_rebalance_mode,
+        "fader_outlier_headroom_db": args.fader_outlier_headroom_db,
+        "fader_rebalance_outlier_relax": bool(args.outlier_relax),
+        "bake_outlier_relax": bool(args.outlier_relax),
         "execute": args.execute,
         "overwrite": args.overwrite,
         "output_folder": args.output_folder,

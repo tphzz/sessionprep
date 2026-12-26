@@ -6,14 +6,16 @@ from collections.abc import Mapping
 import math
 from typing import Any
 
-from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QEvent, QPointF, QRect, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
     QFocusEvent,
     QFont,
     QFontMetrics,
+    QHideEvent,
     QKeyEvent,
+    QMouseEvent,
     QPainter,
     QPainterPath,
     QPen,
@@ -21,6 +23,7 @@ from PySide6.QtGui import (
     QWheelEvent,
 )
 from PySide6.QtWidgets import (
+    QApplication,
     QGraphicsItem,
     QGraphicsPathItem,
     QGraphicsRectItem,
@@ -49,7 +52,7 @@ from ..theme import COLORS, FILE_COLOR_RMS_TARGET, FILE_COLOR_PEAK_CAPPED
 from .signal_flow_leaf import (
     LeafRenderContext,
     LeafTrackMeta,
-    graph_leaf_fader_shift_db,
+    build_graph_audio_tracks_subtitle,
     is_graph_gain_staging_off,
     is_graph_unity_mode,
     is_leaf_inactive_class,
@@ -57,8 +60,15 @@ from .signal_flow_leaf import (
     resolve_leaf_governing,
     resolve_leaf_in_levels,
     resolve_leaf_pre_gain,
+    resolve_tier0_shift_summary,
+)
+from .signal_flow_node_popover import (
+    GraphNodeExplanation,
+    GraphNodeHoverPopover,
+    build_graph_node_explanation,
 )
 
+_HOVER_POPOVER_DELAY_MS = 400
 _ZOOM_MIN = 0.45
 _ZOOM_MAX = 1.85
 _ZOOM_STEP = 1.15
@@ -140,6 +150,11 @@ def _role_badge(
         gov_txt, gov_col, _bold = resolve_leaf_governing(node, leaf_meta, gain_staging_off=gain_staging_off)
         if gov_txt == "Error":
             return "ERR", COLORS["problems"]
+        is_outlier = leaf_meta is not None and leaf_meta.rebalance_outlier and not gain_staging_off
+        is_relaxed = leaf_meta is not None and leaf_meta.outlier_relaxed_db >= 0.05 and not gain_staging_off
+        if is_outlier:
+            lbl = f"{gov_txt} \u00b7 Out" if gov_txt in ("Peak", "RMS") else "Outlier"
+            return lbl, COLORS["attention"] if is_relaxed else COLORS["information"]
         if gov_txt in ("Peak", "RMS"):
             return gov_txt, gov_col
         return "", COLORS["metadata"]
@@ -188,7 +203,13 @@ def _leaf_metric_lines(
     fdr_txt = _fmt_num(fdr_val, signed=True)
     pre_lbl = short_tag or "Gain"
     pre_line = f"{short_val} \u00b7 Fdr {fdr_txt}"
-    pre_col = COLORS["information"] if (not inactive and abs(ctx.leaf_shift_db) >= 0.05) else (
+    expected_shift = (
+        ctx.shift_summary.total_uniform_shift_db
+        if ctx.shift_summary.is_shifted
+        else ctx.leaf_shift_db
+    )
+    is_outlier = leaf_meta is not None and leaf_meta.rebalance_outlier
+    pre_col = COLORS["information"] if (not inactive and (abs(expected_shift) >= 0.05 or is_outlier)) else (
         COLORS["metadata"] if inactive else COLORS["text"]
     )
 
@@ -199,19 +220,19 @@ def _leaf_metric_lines(
     )
 
     net_val = 0.0 if gs_off else _safe_float(node.get("net_gain_delta_db", 0.0))
-    net_txt = "Error" if is_err else f"{_fmt_num(net_val, signed=True)} dB"
+    base_net = f"{_fmt_num(net_val, signed=True)} dB"
     if is_err:
-        net_col = COLORS["problems"]
+        net_txt, net_col = "Error", COLORS["problems"]
     elif inactive:
-        net_col = COLORS["metadata"]
+        net_txt, net_col = base_net, COLORS["metadata"]
     elif ctx.ignore_balance:
-        net_col = "#bbbbbb"
-    elif abs(ctx.leaf_shift_db) >= 0.05 and abs(net_val - ctx.leaf_shift_db) <= 0.15:
-        net_col = COLORS["information"]
+        net_txt, net_col = base_net, "#bbbbbb"
+    elif abs(expected_shift) >= 0.05 and abs(net_val - expected_shift) <= 0.15:
+        net_txt, net_col = f"{base_net} \u2713", COLORS["information"]
     elif abs(net_val) <= 0.15:
-        net_col = COLORS["clean"]
+        net_txt, net_col = f"{base_net} \u2713", COLORS["clean"]
     else:
-        net_col = COLORS["attention"]
+        net_txt, net_col = f"{base_net} \u25b2", COLORS["attention"]
 
     return [
         ("In", _fmt_pair(in_pk, in_rms, ctx.rms_off), in_col),
@@ -300,12 +321,14 @@ class _NodeCardItem(QGraphicsRectItem):
         *,
         render_ctx: LeafRenderContext,
         leaf_meta: LeafTrackMeta | None,
+        graph_dict: Mapping[str, Any] | None = None,
+        y_offset: float = 0.0,
         on_click: Any,
         on_double_click: Any,
         on_hover: Any,
     ) -> None:
         super().__init__(0.0, 0.0, layout_node.width, layout_node.height)
-        self.setPos(layout_node.x, layout_node.y)
+        self.setPos(layout_node.x, layout_node.y + y_offset)
         self.layout_node = layout_node
         self.node_dict = node_dict
         self.node_name = layout_node.name
@@ -329,6 +352,14 @@ class _NodeCardItem(QGraphicsRectItem):
             leaf_meta=leaf_meta,
             gain_staging_off=render_ctx.gain_staging_off,
         )
+        self._explanation = build_graph_node_explanation(
+            layout_node.name,
+            layout_node.role,
+            node_dict,
+            graph_dict,
+            render_ctx=render_ctx,
+            leaf_meta=leaf_meta,
+        )
         self._on_click = on_click
         self._on_double_click = on_double_click
         self._on_hover = on_hover
@@ -338,54 +369,17 @@ class _NodeCardItem(QGraphicsRectItem):
         self._is_focused = False
         self.setAcceptHoverEvents(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._init_tooltip()
+
+    @property
+    def explanation(self) -> GraphNodeExplanation:
+        return self._explanation
+
+    def explanation_plain_text(self) -> str:
+        """Return structured plain-text explanation used by GraphNodeHoverPopover and tests."""
+        return self._explanation.plain_text
 
     def boundingRect(self) -> QRectF:
         return self.rect().adjusted(-4.0, -4.0, 4.0, 4.0)
-
-    def _init_tooltip(self) -> None:
-        n = self.node_dict
-        if n.get("slot_a_blocked_error"):
-            self.setToolTip(str(n["slot_a_blocked_error"]))
-            return
-        lines = [f"{self.node_name} ({n.get('track_type', '')})"]
-        if self.layout_node.role == "leaf":
-            self._append_leaf_tooltip_lines(lines)
-            self.setToolTip("\n".join(lines))
-            return
-        if n.get("slot_a_trim_plugin"):
-            slot_lbl = (
-                "Pre-Gain"
-                if self._daw_mode == "cubase"
-                else ("Input Trim" if self._daw_mode == "ardour"
-                      else ("Slot 1" if self._daw_mode in ("dawproject", "reaper", "logic", "studiopro") else "Slot A"))
-            )
-            lines.append(f"{slot_lbl}: {n['slot_a_trim_plugin']} ({_fmt_num(n.get('recommended_trim_db', 0.0), signed=True)} dB)")
-        if n.get("active_inserts"):
-            lines.append("Inserts: " + ", ".join(str(x) for x in n["active_inserts"]))
-        if n.get("staged"):
-            lines.append("Double-click to edit bus fader override")
-        self.setToolTip("\n".join(lines))
-
-    def _append_leaf_tooltip_lines(self, lines: list[str]) -> None:
-        ctx = self._render_ctx
-        meta = self._leaf_meta
-        gov_txt, _col, _bold = resolve_leaf_governing(self.node_dict, meta, gain_staging_off=ctx.gain_staging_off)
-        if gov_txt != "\u2014":
-            lines.append(f"Governs: {gov_txt}")
-        if abs(ctx.leaf_shift_db) >= 0.05 and not ctx.gain_staging_off:
-            eff_fdr = _safe_float(self.node_dict.get("recommended_fader_db", 0.0))
-            base_fdr = eff_fdr - ctx.leaf_shift_db
-            lines.append(
-                f"Fader: {_fmt_num(eff_fdr, signed=True)} dB "
-                f"(base {_fmt_num(base_fdr, signed=True)} + {_fmt_num(ctx.leaf_shift_db, signed=True)} headroom shift)"
-            )
-        if meta is not None and meta.is_repaired:
-            lines.append("[R] Repaired WAV")
-        if meta is not None and meta.strip_summary:
-            lines.append(f"Strip: {meta.strip_summary}")
-        if self.node_dict.get("non_finite_error"):
-            lines.append(str(self.node_dict["non_finite_error"]))
 
     def set_visual_state(self, *, selected: bool, highlighted: bool, dimmed: bool, focused: bool) -> None:
         self._is_selected = selected
@@ -493,6 +487,7 @@ class _DagGraphicsView(QGraphicsView):
     node_activated = Signal(str)
     selection_cleared = Signal()
     focus_state_changed = Signal()
+    interaction_started = Signal()
 
     def __init__(self, scene: QGraphicsScene, parent: QWidget | None = None) -> None:
         super().__init__(scene, parent)
@@ -564,7 +559,12 @@ class _DagGraphicsView(QGraphicsView):
         self.scale(eff, eff)
         self.zoom_changed.emit(int(round(eff * 100)))
 
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        self.interaction_started.emit()
+        super().mousePressEvent(event)
+
     def wheelEvent(self, event: QWheelEvent) -> None:
+        self.interaction_started.emit()
         if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
             delta = event.angleDelta().y()
             self.set_zoom(self._zoom * (_ZOOM_STEP if delta > 0 else 1.0 / _ZOOM_STEP))
@@ -630,17 +630,23 @@ class _DagGraphicsView(QGraphicsView):
         super().keyPressEvent(event)
 
 
-def _build_edge_path(src: GraphLayoutNode, dst: GraphLayoutNode, edge: GraphLayoutEdge) -> tuple[QPainterPath, QPolygonF]:
+def _build_edge_path(
+    src: GraphLayoutNode,
+    dst: GraphLayoutNode,
+    edge: GraphLayoutEdge,
+    *,
+    y_offset: float = 0.0,
+) -> tuple[QPainterPath, QPolygonF]:
     path = QPainterPath()
     if edge.is_intra_column:
-        p1 = QPointF(src.x + src.width * 0.5, src.y + src.height)
-        p2 = QPointF(dst.x + dst.width * 0.5, dst.y)
+        p1 = QPointF(src.x + src.width * 0.5, src.y + y_offset + src.height)
+        p2 = QPointF(dst.x + dst.width * 0.5, dst.y + y_offset)
         path.moveTo(p1)
         path.lineTo(p2)
         arrow = QPolygonF([p2, QPointF(p2.x() - 4.0, p2.y() - 7.0), QPointF(p2.x() + 4.0, p2.y() - 7.0)])
         return path, arrow
-    p1 = QPointF(src.x + src.width, src.y + src.height * 0.5)
-    p2 = QPointF(dst.x, dst.y + dst.height * 0.5)
+    p1 = QPointF(src.x + src.width, src.y + y_offset + src.height * 0.5)
+    p2 = QPointF(dst.x, dst.y + y_offset + dst.height * 0.5)
     dx = max(20.0, abs(p2.x() - p1.x()) * 0.45)
     path.moveTo(p1)
     path.cubicTo(QPointF(p1.x() + dx, p1.y()), QPointF(p2.x() - dx, p2.y()), p2)
@@ -694,6 +700,7 @@ class SignalFlowGraphView(QWidget):
     node_selected = Signal(str)
     selection_cleared = Signal()
     node_edit_requested = Signal(str)
+    hover_popover_visibility_changed = Signal(bool)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -702,8 +709,16 @@ class SignalFlowGraphView(QWidget):
         self._staging_enabled = True
         self._selected_node: str | None = None
         self._hovered_node: str | None = None
+        self._pending_popover_node: str | None = None
         self._card_items: dict[str, _NodeCardItem] = {}
         self._edge_items: list[tuple[tuple[str, str], bool, QGraphicsPathItem, QGraphicsItem]] = []
+        self._audio_subtitle_item: QGraphicsSimpleTextItem | None = None
+
+        self._hover_popover = GraphNodeHoverPopover(self)
+        self._hover_timer = QTimer(self)
+        self._hover_timer.setSingleShot(True)
+        self._hover_timer.setInterval(_HOVER_POPOVER_DELAY_MS)
+        self._hover_timer.timeout.connect(self._on_hover_timer_timeout)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -715,12 +730,42 @@ class SignalFlowGraphView(QWidget):
         self.scene = QGraphicsScene(self)
         self.view = _DagGraphicsView(self.scene, self)
         self.view.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-        self.view.zoom_changed.connect(lambda pct: self.zoom_reset_btn.setText(f"{pct}%"))
+        self.view.zoom_changed.connect(self._on_view_zoom_changed)
+        self.view.interaction_started.connect(self.dismiss_hover_popover)
+        self.view.horizontalScrollBar().valueChanged.connect(lambda _v: self.dismiss_hover_popover())
+        self.view.verticalScrollBar().valueChanged.connect(lambda _v: self.dismiss_hover_popover())
         self.view.node_focus_changed.connect(self._on_focus_changed)
         self.view.node_activated.connect(self._on_node_activated)
-        self.view.selection_cleared.connect(lambda: self.select_node(None, emit=True))
+        self.view.selection_cleared.connect(self._on_view_selection_cleared)
         self.view.focus_state_changed.connect(lambda: self._apply_highlight(self._active_highlight_node()))
         root.addWidget(self.view, 1)
+
+        app = QApplication.instance()
+        if isinstance(app, QApplication):
+            app.applicationStateChanged.connect(self._on_app_state_changed)
+            app.focusWindowChanged.connect(self._on_focus_window_changed)
+            self.destroyed.connect(self._disconnect_app_signals)
+
+    def _disconnect_app_signals(self) -> None:
+        app = QApplication.instance()
+        if not isinstance(app, QApplication):
+            return
+        for sig, slot in (
+            (app.applicationStateChanged, self._on_app_state_changed),
+            (app.focusWindowChanged, self._on_focus_window_changed),
+        ):
+            try:
+                sig.disconnect(slot)
+            except (RuntimeError, TypeError):
+                pass
+
+    def _on_app_state_changed(self, state: Qt.ApplicationState) -> None:
+        if state != Qt.ApplicationState.ApplicationActive:
+            self.dismiss_hover_popover()
+
+    def _on_focus_window_changed(self, window: Any) -> None:
+        if window is None or window is not self.window():
+            self.dismiss_hover_popover()
 
     def _build_zoom_bar(self) -> QWidget:
         bar = QWidget()
@@ -755,22 +800,82 @@ class SignalFlowGraphView(QWidget):
         self.fit_btn.clicked.connect(self.fit_to_view)
         lay.addWidget(self.fit_btn)
 
-        self.hint_label = QLabel("Click node to trace path \u00b7 Double-click staged bus to edit fader")
+        self.hint_label = QLabel("Hover node for math \u00b7 Click to trace \u00b7 Double-click bus to edit")
         self.hint_label.setStyleSheet(f"color: {COLORS['metadata']}; border: none; background: transparent;")
         self.hint_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         lay.addWidget(self.hint_label, 1)
         return bar
 
+    def _on_view_zoom_changed(self, pct: int) -> None:
+        self.dismiss_hover_popover()
+        self.zoom_reset_btn.setText(f"{pct}%")
+
+    def _on_view_selection_cleared(self) -> None:
+        self.dismiss_hover_popover()
+        self.select_node(None, emit=True)
+
+    def is_hover_popover_visible(self) -> bool:
+        return self._hover_popover.isVisible()
+
+    def dismiss_hover_popover(self) -> None:
+        """Stop pending hover timer and hide any visible graph node explanation popover."""
+        self._hover_timer.stop()
+        self._pending_popover_node = None
+        was_visible = self._hover_popover.isVisible()
+        self._hover_popover.dismiss()
+        if was_visible:
+            self.hover_popover_visibility_changed.emit(False)
+
+    def event(self, event: QEvent) -> bool:
+        if event.type() in (QEvent.Type.WindowDeactivate, QEvent.Type.Leave):
+            self.dismiss_hover_popover()
+        return super().event(event)
+
+    def hideEvent(self, event: QHideEvent) -> None:
+        self.dismiss_hover_popover()
+        super().hideEvent(event)
+
+    def changeEvent(self, event: QEvent) -> None:
+        if event.type() in (QEvent.Type.ActivationChange, QEvent.Type.WindowDeactivate):
+            self.dismiss_hover_popover()
+        super().changeEvent(event)
+
+    def _card_global_rect(self, card: _NodeCardItem) -> QRect:
+        poly = self.view.mapFromScene(card.sceneBoundingRect())
+        vp_rect = poly.boundingRect()
+        tl = self.view.viewport().mapToGlobal(vp_rect.topLeft())
+        br = self.view.viewport().mapToGlobal(vp_rect.bottomRight())
+        return QRect(tl, br)
+
+    def _on_hover_timer_timeout(self) -> None:
+        name = self._pending_popover_node
+        if not name or name != self._hovered_node or not self.isVisible():
+            return
+        card = self._card_items.get(name)
+        if card is None:
+            return
+        anchor_rect = self._card_global_rect(card)
+        self._hover_popover.show_for_node(name, card.explanation, anchor_rect, anchor_widget=self.view)
+        self.hover_popover_visibility_changed.emit(True)
+
+    def audio_tracks_subtitle_text(self) -> str:
+        """Return the active AUDIO TRACKS column subtitle text (or empty string)."""
+        return self._audio_subtitle_item.text() if self._audio_subtitle_item is not None else ""
+
     def zoom_in(self) -> None:
+        self.dismiss_hover_popover()
         self.view.set_zoom(self.view._zoom * _ZOOM_STEP)
 
     def zoom_out(self) -> None:
+        self.dismiss_hover_popover()
         self.view.set_zoom(self.view._zoom / _ZOOM_STEP)
 
     def zoom_reset(self) -> None:
+        self.dismiss_hover_popover()
         self.view.set_zoom(1.0)
 
     def fit_to_view(self) -> None:
+        self.dismiss_hover_popover()
         self.view.fit_contents()
 
     def set_graph(
@@ -785,11 +890,13 @@ class SignalFlowGraphView(QWidget):
         gain_mode: str = "",
         trim_plugin: str = "",
     ) -> None:
+        self.dismiss_hover_popover()
         self._graph = graph_dict
         self._staging_enabled = staging_enabled
         self._hovered_node = None
         self._layout = compute_signal_flow_graph_layout(graph_dict, active_only=active_only)
         conv = str(graph_dict.get("dbfs_convention", "standard"))
+        shift_summary = resolve_tier0_shift_summary(graph_dict, gain_mode)
         render_ctx = LeafRenderContext(
             daw_mode=daw_mode,
             gain_mode=gain_mode,
@@ -799,7 +906,8 @@ class SignalFlowGraphView(QWidget):
             staging_enabled=staging_enabled,
             gain_staging_off=is_graph_gain_staging_off(graph_dict),
             ignore_balance=is_graph_unity_mode(graph_dict, gain_mode),
-            leaf_shift_db=graph_leaf_fader_shift_db(graph_dict),
+            leaf_shift_db=shift_summary.total_uniform_shift_db,
+            shift_summary=shift_summary,
         )
         self._rebuild_scene(graph_dict, self._layout, render_ctx, leaf_meta)
         order = list(graph_dict.get("topological_order") or self._layout.nodes.keys())
@@ -817,23 +925,41 @@ class SignalFlowGraphView(QWidget):
         self.scene.clear()
         self._card_items.clear()
         self._edge_items.clear()
+        self._audio_subtitle_item = None
         nodes_map: dict[str, dict[str, Any]] = graph_dict.get("nodes") or {}
+
+        subtitle_txt = build_graph_audio_tracks_subtitle(render_ctx.shift_summary)
+        has_audio_col = any(title == "AUDIO TRACKS" for _col, title, _cx, _cw in layout.columns)
+        y_offset = 12.0 if (subtitle_txt and has_audio_col) else 0.0
 
         hdr_font = QFont()
         hdr_font.setPointSizeF(7.5)
         hdr_font.setBold(True)
+        sub_font = QFont()
+        sub_font.setPixelSize(9)
+        sub_font.setBold(True)
         for _col, title, cx, _cw in layout.columns:
             lbl = QGraphicsSimpleTextItem(_graph_column_title(title, render_ctx.daw_mode))
             lbl.setFont(hdr_font)
             lbl.setBrush(QBrush(QColor(COLORS["metadata"])))
             lbl.setPos(cx, 12.0)
             self.scene.addItem(lbl)
+            if title == "AUDIO TRACKS" and subtitle_txt:
+                max_sub_w = int(_cw)
+                elided_sub = QFontMetrics(sub_font).elidedText(subtitle_txt, Qt.TextElideMode.ElideRight, max_sub_w)
+                sub_item = QGraphicsSimpleTextItem(elided_sub)
+                sub_item.setFont(sub_font)
+                sub_item.setBrush(QBrush(QColor(COLORS["information"])))
+                sub_item.setToolTip(subtitle_txt)
+                sub_item.setPos(cx, 25.0)
+                self.scene.addItem(sub_item)
+                self._audio_subtitle_item = sub_item
 
         for edge in layout.edges:
             src_n, dst_n = layout.nodes.get(edge.source), layout.nodes.get(edge.target)
             if src_n is None or dst_n is None:
                 continue
-            path, arrow_poly = _build_edge_path(src_n, dst_n, edge)
+            path, arrow_poly = _build_edge_path(src_n, dst_n, edge, y_offset=y_offset)
             base_col = QColor(_OVERRIDE_BORDER if edge.is_pre_fader else "#565e68")
             pen = QPen(base_col, 1.4, Qt.PenStyle.DashLine if edge.is_pre_fader else Qt.PenStyle.SolidLine)
             e_item = self.scene.addPath(path, pen)
@@ -850,7 +976,9 @@ class SignalFlowGraphView(QWidget):
                 ndict,
                 render_ctx=render_ctx,
                 leaf_meta=meta,
-                on_click=lambda nm=name: self.select_node(nm, emit=True),
+                graph_dict=graph_dict,
+                y_offset=y_offset,
+                on_click=lambda nm=name: self._on_card_clicked(nm),
                 on_double_click=self._on_card_double_clicked,
                 on_hover=self._on_card_hover,
             )
@@ -858,18 +986,27 @@ class SignalFlowGraphView(QWidget):
             self.scene.addItem(card)
             self._card_items[name] = card
 
-        self.scene.setSceneRect(0.0, 0.0, layout.canvas_width, layout.canvas_height)
+        self.scene.setSceneRect(0.0, 0.0, layout.canvas_width, layout.canvas_height + y_offset)
 
     def _active_highlight_node(self) -> str | None:
         return self._hovered_node if self._hovered_node is not None else self._selected_node
+
+    def _on_card_clicked(self, name: str) -> None:
+        self.dismiss_hover_popover()
+        self.select_node(name, emit=True)
 
     def _on_card_hover(self, name: str | None) -> None:
         if name == self._hovered_node:
             return
         self._hovered_node = name
+        self.dismiss_hover_popover()
         self._apply_highlight(self._active_highlight_node())
+        if name is not None and self.isVisible():
+            self._pending_popover_node = name
+            self._hover_timer.start()
 
     def _on_card_double_clicked(self, name: str) -> None:
+        self.dismiss_hover_popover()
         self.select_node(name, emit=True)
         if self._staging_enabled and self._graph is not None:
             node = (self._graph.get("nodes") or {}).get(name)

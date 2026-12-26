@@ -313,7 +313,7 @@ def test_signal_flow_panel_states_and_table_formatting(qapp):
         assert panel.table.item(row_by_name["cKIK"], 5).text() == "-3.5 dB (fixed)"
         assert "+4.5 dB (TC)" in panel.table.item(row_by_name["cBAS"], 3).text()
         assert panel.table.item(row_by_name["cBAS"], 7).text() == "0.0 \u2713"
-        assert "Slot A TrackControl: +4.5 dB" in panel.table.item(row_by_name["cBAS"], 8).text()
+        assert "Slot A TrackControl: +4.5 dB" in panel.table.item(row_by_name["cBAS"], 9).text()
         assert "RYT-PA" not in row_by_name
         # Clicking a row opens contextual Path bar; clicking x dismisses & clears selection
         panel.table.selectRow(row_by_name["cBAS"])

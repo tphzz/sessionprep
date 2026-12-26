@@ -24,6 +24,8 @@ from PySide6.QtWidgets import (
 
 from sessionpreplib.config import (
     ConfigChangeImpact,
+    FADER_REBALANCE_P95,
+    VALID_FADER_REBALANCE_MODES,
     classify_structured_config_change,
     resolve_session_config,
 )
@@ -147,6 +149,7 @@ class SessionConfigController(QObject):
 
     config_impact_applied = Signal(object)  # ConfigChangeImpact
     daw_refresh_requested = Signal()
+    rebalance_config_changed = Signal()
     prepare_stale_requested = Signal()
     repair_plan_requested = Signal(object)  # list[TrackContext]
     reanalyze_phase1_requested = Signal()
@@ -339,7 +342,7 @@ class SessionConfigController(QObject):
                 section_widgets,
                 self._state.effective_session_config(),
                 custom_widget,
-                reference_preset=self._state.active_preset(),
+                reference_preset=self._state.session_baseline_preset(),
             )
         finally:
             self._loading_widgets = False
@@ -433,7 +436,7 @@ class SessionConfigController(QObject):
                 self.session_widgets,
                 preset,
                 self.session_daw_custom_widgets,
-                reference_preset=self._state.active_preset(),
+                reference_preset=self._state.session_baseline_preset(),
             )
         finally:
             self._loading_widgets = False
@@ -446,7 +449,7 @@ class SessionConfigController(QObject):
     def on_session_config_reset(self) -> None:
         old_config = self._state.effective_session_config()
         self._state.session_overrides.clear()
-        preset = self._state.active_preset()
+        preset = self._state.session_baseline_preset()
         self.load_session_widgets(preset)
         self.refresh_effective_config(classify_structured_config_change(old_config, preset))
         self._shell.show_status("Session config reverted to preset.")
@@ -456,7 +459,7 @@ class SessionConfigController(QObject):
             return
         old_config = self._state.effective_session_config()
         section, key = path.rsplit(".", 1)
-        values = _config_section_values(self._state.active_preset(), section)
+        values = _config_section_values(self._state.session_baseline_preset(), section)
         preset_value = values.get(key, widget._param_spec.default)
         self._state.session_overrides.pop(path, None)
         self._loading_widgets = True
@@ -505,7 +508,7 @@ class SessionConfigController(QObject):
 
         old_config = self._state.effective_session_config()
         candidate_overrides = {**self._state.session_overrides, path: value}
-        candidate_cfg = resolve_session_config(self._state.active_preset(), candidate_overrides)
+        candidate_cfg = resolve_session_config(self._state.session_baseline_preset(), candidate_overrides)
         errs = validate_structured_config(candidate_cfg)
         if errs:
             self._shell.show_status(f"Invalid setting (not applied): {errs[0].message}")
@@ -531,6 +534,8 @@ class SessionConfigController(QObject):
             )
         elif impact.requires_phase2:
             self._shell.show_status("Config changed: press Reanalyze to update Phase 2.")
+        elif impact.has_rebalance_change:
+            self._shell.show_status("Config changed: fader rebalance updated live.")
         elif impact.daw_keys:
             self._shell.show_status("Config changed: Phase 3 DAW settings updated.")
 
@@ -553,6 +558,7 @@ class SessionConfigController(QObject):
             self.config_preset_combo.blockSignals(False)
             return
 
+        self._state.set_legacy_p100_rebalance_baseline(False)
         self._state.active_config_preset_name = name
         if self._state.session is None:
             self._state.config.setdefault("app", {})["active_config_preset"] = name
@@ -627,6 +633,8 @@ class SessionConfigController(QObject):
         if impact.requires_phase1 or impact.requires_phase2:
             self.prepare_stale_requested.emit()
         session = self._state.session
+        if session and not reanalyzing and impact.has_rebalance_change:
+            self.rebalance_config_changed.emit()
         if session and self._shell.is_phase_enabled(_PHASE_ANALYSIS) and not reanalyzing:
             if impact.repair_keys:
                 self.repair_plan_requested.emit(session.tracks)
@@ -640,6 +648,26 @@ class SessionConfigController(QObject):
                     self.repair_plan_requested.emit(tracks)
         if impact.presentation_keys and session:
             self.refresh_presentation()
+
+    @Slot(str)
+    def set_rebalance_mode_override(self, mode: str) -> None:
+        """Update session-local ``analysis.fader_rebalance_mode`` from Phase 3 toolbar without reanalysis."""
+        norm = str(mode or "").strip().lower()
+        if norm not in VALID_FADER_REBALANCE_MODES:
+            return
+        baseline = str(
+            self._state.session_baseline_preset()
+            .get("analysis", {})
+            .get("fader_rebalance_mode", FADER_REBALANCE_P95)
+        )
+        if norm == baseline:
+            self._state.session_overrides.pop("analysis.fader_rebalance_mode", None)
+        else:
+            self._state.session_overrides["analysis.fader_rebalance_mode"] = norm
+        if self._state.session is not None:
+            self.load_session_widgets(self._state.effective_session_config())
+            self.refresh_dirty_indicators()
+        self.rebalance_config_changed.emit()
 
     def refresh_config_changed_display(self) -> None:
         if self._state.session:
@@ -718,7 +746,7 @@ class SessionConfigController(QObject):
         if not self._state.session or not self.session_widgets:
             return set()
         current = self._state.effective_session_config()
-        preset = self._state.active_preset()
+        preset = self._state.session_baseline_preset()
         dirty_keys: set[str] = set()
         if current.get("analysis") != preset.get("analysis"):
             dirty_keys.add("analysis")

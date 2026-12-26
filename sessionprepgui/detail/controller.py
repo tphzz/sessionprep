@@ -68,6 +68,7 @@ class TrackDetailController(QObject):
     peak_prioritize_requested = Signal(str)       # source_key
     balance_toggle_requested = Signal(bool)       # True=Preserve Mix, False=Unity
     gain_staging_mode_requested = Signal(str)     # "preserve_mix" | "unity" | "off"
+    outlier_toggle_requested = Signal(str)        # track filename
     summary_rendered = Signal()
 
     def __init__(
@@ -140,6 +141,9 @@ class TrackDetailController(QObject):
         )
         if self.detach_ctrl is not None:
             self._sync_detach_visibility()
+        self._connect_report_browsers()
+
+    def _connect_report_browsers(self) -> None:
         if self._summary_view is not None:
             if hasattr(self._summary_view, "gainStagingModeRequested"):
                 self._summary_view.gainStagingModeRequested.connect(self.gain_staging_mode_requested.emit)
@@ -150,11 +154,19 @@ class TrackDetailController(QObject):
                 self._file_report.gainStagingModeRequested.connect(self.gain_staging_mode_requested.emit)
             if hasattr(self._file_report, "balanceToggleRequested"):
                 self._file_report.balanceToggleRequested.connect(self.balance_toggle_requested.emit)
+            if hasattr(self._file_report, "outlierToggleRequested"):
+                self._file_report.outlierToggleRequested.connect(self._on_file_report_outlier_toggle)
 
     def set_phase_active(self, active: bool) -> None:
         """Follow Phase 2 visibility across all 4 detail tabs for any detached waveform window."""
         self._phase_active = bool(active)
         self._sync_detach_visibility()
+
+    @Slot()
+    def _on_file_report_outlier_toggle(self) -> None:
+        track = self._state.current_track
+        if track is not None and track.status == "OK":
+            self.outlier_toggle_requested.emit(track.filename)
 
     def _sync_detach_visibility(self) -> None:
         if self.detach_ctrl is not None:

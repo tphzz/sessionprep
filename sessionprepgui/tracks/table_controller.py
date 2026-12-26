@@ -123,7 +123,27 @@ def _mode_display_info(track: Any, pr: Any) -> tuple[str, str | None, str, str]:
         tips.append("Matched by force_peak pattern")
     if data.get("boost_clamped"):
         tips.append("Auto gain clamped to max boost ceiling")
+    relaxed_db = float(data.get("outlier_relaxed_db", 0.0) or 0.0)
+    if relaxed_db >= 0.05:
+        tips.append(f"Outlier peak relaxed +{relaxed_db:.1f} dB under fader rebalancing")
+    elif data.get("rebalance_outlier"):
+        tips.append("Classified as fader rebalance outlier")
     return label, override, color, "\n".join(tips)
+
+
+def apply_gain_spinbox_tooltip(spin: QDoubleSpinBox, pr: Any, *, gs_off: bool = False) -> None:
+    """Set or clear the Phase 2 Gain spinbox outlier-relaxation tooltip."""
+    if gs_off or pr is None or not isinstance(getattr(pr, "data", None), dict):
+        spin.setToolTip("")
+        return
+    relaxed_db = float(pr.data.get("outlier_relaxed_db", 0.0) or 0.0)
+    if relaxed_db >= 0.05:
+        unrel = float(pr.data.get("gain_db_before_outlier_relax", float(pr.gain_db) - relaxed_db))
+        spin.setToolTip(
+            f"Outlier peak relaxed +{relaxed_db:.1f} dB (unrelaxed {unrel:+.1f} dB \u2192 {float(pr.gain_db):+.1f} dB)"
+        )
+    else:
+        spin.setToolTip("")
 
 
 class TrackTableController(QObject):
@@ -371,6 +391,7 @@ class TrackTableController(QObject):
         spin.blockSignals(False)
         spin.setProperty("track_filename", track.filename)
         spin.setEnabled(not gs_off and override != "Skip" and pr.classification != "Skip")
+        apply_gain_spinbox_tooltip(spin, pr, gs_off=gs_off)
         spin.valueChanged.connect(lambda value, s=spin: self.on_gain_changed(value, s))
         self._track_table.setCellWidget(row, TrackCol.GAIN, spin)
 
@@ -634,6 +655,34 @@ class TrackTableController(QObject):
                 gain_sort._sort_key = effective
         if self._state.current_track and self._state.current_track.filename == fname:
             self.file_report_refresh_requested.emit(track)
+
+    def sync_gain_spinboxes(self, session: Any) -> None:
+        """Update Phase 2 Gain column spinboxes in place without triggering manual_gain_db overrides."""
+        track_map = {t.filename: t for t in (session.tracks or ())}
+        sorting = self._track_table.isSortingEnabled()
+        self._track_table.setSortingEnabled(False)
+        try:
+            for row in range(self._track_table.rowCount()):
+                fname_item = self._track_table.item(row, TrackCol.FILE)
+                if fname_item is None:
+                    continue
+                trk = track_map.get(fname_item.text())
+                if trk is None or trk.status != "OK":
+                    continue
+                pr = trk.processor_results.get("bimodal_normalize")
+                if pr is None:
+                    continue
+                spin = self._track_table.cellWidget(row, TrackCol.GAIN)
+                if isinstance(spin, QDoubleSpinBox):
+                    with QSignalBlocker(spin):
+                        spin.setValue(float(pr.gain_db))
+                    apply_gain_spinbox_tooltip(spin, pr, gs_off=self._gain_staging_is_off())
+                gain_sort = self._track_table.item(row, TrackCol.GAIN)
+                if isinstance(gain_sort, _SortableItem):
+                    gain_sort.setText(f"{pr.gain_db:+.1f}")
+                    gain_sort._sort_key = float(pr.gain_db)
+        finally:
+            self._track_table.setSortingEnabled(sorting)
 
     # ── RMS Anchor column ────────────────────────────────────────────────
 
@@ -942,6 +991,7 @@ class TrackTableController(QObject):
                 spin.setValue(gain_val)
                 spin.setEnabled(not gs_off and not is_skip)
                 spin.blockSignals(False)
+                apply_gain_spinbox_tooltip(spin, pr, gs_off=gs_off)
             gain_sort = self._track_table.item(row, TrackCol.GAIN)
             if isinstance(gain_sort, _SortableItem):
                 gain_sort.setText(f"{gain_val:+.1f}")
@@ -974,6 +1024,7 @@ class TrackTableController(QObject):
             spin.setValue(new_gain)
             spin.setEnabled(not gs_off and not is_skip)
             spin.blockSignals(False)
+            apply_gain_spinbox_tooltip(spin, pr, gs_off=gs_off)
         anchor_w = self._track_table.cellWidget(row, TrackCol.ANCHOR)
         if isinstance(anchor_w, QComboBox):
             anchor_w.setEnabled(not gs_off)
