@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 import logging
 import math
@@ -661,16 +661,201 @@ def _port_owner_prefix(other: str) -> str:
     return ""
 
 
-def _remove_connections_for_routes(root: ET.Element, removed_names_lc: set[str], removed_ids: set[str]) -> None:
+_SPECIAL_UNORDERED_FLAGS: frozenset[str] = frozenset({
+    "MonitorOut",
+    "Auditioner",
+    "SurroundMaster",
+    "FoldbackBus",
+})
+
+
+def _presentation_flags(el: ET.Element) -> set[str]:
+    pi = el.find("PresentationInfo")
+    if pi is None:
+        return set()
+    return {tok.strip() for tok in (pi.get("flags") or "").split(",") if tok.strip()}
+
+
+def _presentation_order(el: ET.Element, fallback: int) -> int:
+    pi = el.find("PresentationInfo")
+    if pi is None:
+        return fallback
+    raw = (pi.get("order") or "").strip()
+    try:
+        return int(raw) if raw else fallback
+    except ValueError:
+        return fallback
+
+
+def _infer_route_default_flag(r_el: ET.Element) -> str:
+    if r_el.get("audio-playlist"):
+        return "AudioTrack"
+    if r_el.get("midi-playlist"):
+        return "MidiTrack"
+    if (r_el.get("default-type") or "").strip().lower() == "midi":
+        return "MidiBus"
+    return "AudioBus"
+
+
+def _set_presentation_order(el: ET.Element, order: int, *, default_flag: str) -> None:
+    pi = el.find("PresentationInfo")
+    if pi is None:
+        ET.SubElement(el, "PresentationInfo", {"order": str(order), "flags": f"{default_flag},OrderSet", "color": "0"})
+        return
+    pi.set("order", str(order))
+    flags = [tok.strip() for tok in (pi.get("flags") or "").split(",") if tok.strip()]
+    if "OrderSet" not in flags:
+        flags.append("OrderSet")
+    pi.set("flags", ",".join(flags))
+
+
+def _contiguous_subgroup_anchors(
+    root: ET.Element,
+    existing_normal: Sequence[ET.Element],
+) -> dict[str, str]:
+    """Map each RouteGroup ``subgroup-bus`` ID to its last contiguous existing member (or itself)."""
+    members_by_sub: dict[str, set[str]] = {}
+    rgs_el = root.find("RouteGroups")
+    if rgs_el is not None:
+        for rg_el in rgs_el.findall("RouteGroup"):
+            sub_id = (rg_el.get("subgroup-bus") or "").strip()
+            if not sub_id:
+                continue
+            members = {tok for tok in (rg_el.get("routes") or "").split() if tok}
+            if members:
+                members_by_sub.setdefault(sub_id, set()).update(members)
+    anchors: dict[str, str] = {}
+    for idx, r_el in enumerate(existing_normal):
+        rid = (r_el.get("id") or "").strip()
+        sub_members = members_by_sub.get(rid)
+        if not sub_members:
+            continue
+        anchor_id = rid
+        j = idx + 1
+        while j < len(existing_normal) and (existing_normal[j].get("id") or "").strip() in sub_members:
+            anchor_id = (existing_normal[j].get("id") or "").strip() or anchor_id
+            j += 1
+        anchors[rid] = anchor_id
+    return anchors
+
+
+def _group_unanchored_routes(unanchored: Sequence[ET.Element]) -> list[ET.Element]:
+    """Keep unanchored tracks sharing the same ``route-group`` contiguous in first-seen order."""
+    grouped: dict[str, list[ET.Element]] = {}
+    group_order: list[str] = []
+    ungrouped: list[ET.Element] = []
+    for r_el in unanchored:
+        rg_name = (r_el.get("route-group") or "").strip()
+        if not rg_name:
+            ungrouped.append(r_el)
+            continue
+        key = rg_name.casefold()
+        if key not in grouped:
+            grouped[key] = []
+            group_order.append(key)
+        grouped[key].append(r_el)
+    out: list[ET.Element] = []
+    for key in group_order:
+        out.extend(grouped[key])
+    out.extend(ungrouped)
+    return out
+
+
+def _compact_vca_presentation_orders(root: ET.Element, start_order: int) -> None:
+    vm = root.find("VCAManager")
+    if vm is None:
+        return
+    other_children = [c for c in list(vm) if c.tag != "VCA"]
+    vca_indexed = [
+        (_presentation_order(v_el, idx), idx, v_el)
+        for idx, v_el in enumerate(vm.findall("VCA"))
+    ]
+    vca_indexed.sort(key=lambda item: (item[0], item[1]))
+    ordered_vcas = [item[2] for item in vca_indexed]
+    vm[:] = other_children + ordered_vcas
+    for v_offset, v_el in enumerate(ordered_vcas):
+        _set_presentation_order(v_el, start_order + v_offset, default_flag="VCA")
+
+
+def normalize_ardour_strip_order(
+    root: ET.Element,
+    *,
+    inserted_anchor_by_route_id: Mapping[str, str] | None = None,
+    master_at_end: bool = True,
+) -> None:
+    """Place inserted AudioTracks after their folder bus, move Master as requested, and compact orders."""
     routes_el = root.find("Routes")
     if routes_el is None:
         return
+    other_children = [c for c in list(routes_el) if c.tag != "Route"]
+    inserted_anchors = dict(inserted_anchor_by_route_id or {})
+    special_routes: list[ET.Element] = []
+    master_routes: list[tuple[int, int, ET.Element]] = []
+    existing_indexed: list[tuple[int, int, ET.Element]] = []
+    inserted_by_id: dict[str, ET.Element] = {}
+    for xml_idx, r_el in enumerate(routes_el.findall("Route")):
+        flags = _presentation_flags(r_el)
+        rid = (r_el.get("id") or "").strip()
+        if flags & _SPECIAL_UNORDERED_FLAGS:
+            special_routes.append(r_el)
+        elif "MasterOut" in flags:
+            master_routes.append((_presentation_order(r_el, xml_idx), xml_idx, r_el))
+        elif rid and rid in inserted_anchors:
+            inserted_by_id[rid] = r_el
+        else:
+            existing_indexed.append((_presentation_order(r_el, xml_idx), xml_idx, r_el))
+
+    existing_indexed.sort(key=lambda item: (item[0], item[1]))
+    master_routes.sort(key=lambda item: (item[0], item[1]))
+    existing_normal = [item[2] for item in existing_indexed]
+    existing_ids = {(r.get("id") or "").strip() for r in existing_normal}
+    effective_anchor = _contiguous_subgroup_anchors(root, existing_normal)
+
+    bucket_after: dict[str, list[ET.Element]] = {}
+    unanchored: list[ET.Element] = []
+    for rid, raw_anchor in inserted_anchors.items():
+        ins_el = inserted_by_id.get(rid)
+        if ins_el is None:
+            continue
+        target_id = effective_anchor.get(raw_anchor, raw_anchor)
+        if target_id and target_id in existing_ids:
+            bucket_after.setdefault(target_id, []).append(ins_el)
+        else:
+            unanchored.append(ins_el)
+
+    ordered_normal: list[ET.Element] = []
+    for r_el in existing_normal:
+        ordered_normal.append(r_el)
+        rid = (r_el.get("id") or "").strip()
+        if rid in bucket_after:
+            ordered_normal.extend(bucket_after[rid])
+    ordered_normal.extend(_group_unanchored_routes(unanchored))
+
+    masters = [item[2] for item in master_routes]
+    final_routes = (ordered_normal + masters) if master_at_end else (masters + ordered_normal)
+    routes_el[:] = other_children + final_routes + special_routes
+    for order_idx, r_el in enumerate(final_routes):
+        _set_presentation_order(r_el, order_idx, default_flag=_infer_route_default_flag(r_el))
+    _compact_vca_presentation_orders(root, len(final_routes))
+
+
+def _remove_connections_for_routes(
+    root: ET.Element,
+    removed_owners_lc: set[str],
+    removed_ids: set[str],
+    removed_ports_lc: set[str] | None = None,
+) -> None:
+    routes_el = root.find("Routes")
+    if routes_el is None:
+        return
+    ports_lc = removed_ports_lc or set()
     for r_el in routes_el.findall("Route"):
-        for io_el in r_el.findall("IO"):
+        for io_el in r_el.findall(".//IO"):
             for port in io_el.findall("Port"):
                 for conn in list(port.findall("Connection")):
                     other = (conn.get("other") or "").strip()
-                    if _port_owner_prefix(other) in removed_names_lc:
+                    owner = _port_owner_prefix(other)
+                    if (other and other.lower() in ports_lc) or (owner and owner in removed_owners_lc):
                         port.remove(conn)
         for proc in list(r_el.findall("Processor")):
             if (proc.get("type") or "").strip().lower() == "intsend" and (proc.get("target") or "") in removed_ids:
@@ -812,11 +997,21 @@ def prune_ardour_template_orphans(
     drop_bus_names_lc = {bus_name_by_id[bid].strip().lower() for bid in drop_bus_ids}
 
     routes_el = root.find("Routes")
+    removed_owners_lc = {n for n in drop_bus_names_lc if n}
+    removed_ports_lc: set[str] = set()
     if routes_el is not None and drop_bus_ids:
         for r_el in list(routes_el.findall("Route")):
             if (r_el.get("id") or "") in drop_bus_ids:
+                for io_el in r_el.findall(".//IO"):
+                    io_nm = (io_el.get("name") or "").strip().lower()
+                    if io_nm:
+                        removed_owners_lc.add(io_nm)
+                    for p_el in io_el.findall("Port"):
+                        p_nm = (p_el.get("name") or "").strip().lower()
+                        if p_nm:
+                            removed_ports_lc.add(p_nm)
                 routes_el.remove(r_el)
-        _remove_connections_for_routes(root, drop_bus_names_lc, drop_bus_ids)
+        _remove_connections_for_routes(root, removed_owners_lc, drop_bus_ids, removed_ports_lc)
 
     surviving_rids = {(r.get("id") or "") for r in (routes_el.findall("Route") if routes_el is not None else ())}
     groups_removed = _prune_empty_route_groups(root, surviving_rids)

@@ -522,3 +522,286 @@ def test_auto_route_off_preserves_assigned_bus_and_skip_empty_policy_and_bad_wav
     qtrk = exp.route_by_name("Quiet")
     assert qtrk is not None and "Master" in qtrk.output_targets
     assert exp.playlist_region_counts.get(qtrk.audio_playlist_id, 0) == 0
+
+
+def test_mix_template_orders_tracks_after_folder_bus_moves_master_last_and_prunes_sidechain_conns(
+    tmp_path: Path,
+) -> None:
+    """Inserted tracks sit directly after their folder bus, Master sits last, orders compact, and pruned SC conns vanish."""
+    tpl_sess = parse_ardour_xml(build_blank_ardour_xml("OrderTpl", 48000))
+    root = tpl_sess.root
+    alloc = ArdourIdAllocator(root)
+    rgs = root.find("RouteGroups")
+    routes = root.find("Routes")
+    vm = root.find("VCAManager")
+    assert rgs is not None and routes is not None and vm is not None
+
+    def _add_plain_bus(name: str, target: str) -> str:
+        bid, _ = add_ardour_bus_and_group(root, alloc, name, target_bus_name=target)
+        for rg in list(rgs.findall("RouteGroup")):
+            if rg.get("subgroup-bus") == bid:
+                rgs.remove(rg)
+        return bid
+
+    kik_id, _ = add_ardour_bus_and_group(root, alloc, "KIK", target_bus_name="Master")
+    eb_id, _ = add_ardour_bus_and_group(root, alloc, "EB", target_bus_name="Master")
+    vox_id, _ = add_ardour_bus_and_group(root, alloc, "VOX", target_bus_name="Master")
+    fxrv_id, fxrv_rg = add_ardour_bus_and_group(root, alloc, "FXRV", target_bus_name="Master")
+    rv_cls_id = _add_plain_bus("RV-CLS", "FXRV")
+    cvox_id = _add_plain_bus("cVOX", "Master")
+    cvoxdbl_id = _add_plain_bus("cVOXDBL", "Master")
+    mix3_id = _add_plain_bus("MIX 3", "Master")
+    del eb_id, vox_id, fxrv_id, cvox_id, mix3_id
+
+    # Mark RV-CLS as member of FXRV RouteGroup and send KIK -> RV-CLS so FXRV/RV-CLS stay live
+    for rg in rgs.findall("RouteGroup"):
+        if rg.get("id") == fxrv_rg:
+            rg.set("routes", f"{rv_cls_id} ")
+    kik_el = next(r for r in routes.findall("Route") if r.get("id") == kik_id)
+    send_el = ET.SubElement(kik_el, "Processor", {"id": alloc.next_id(), "name": "RV-CLS", "active": "1", "type": "intsend", "target": rv_cls_id})
+    ET.SubElement(send_el, "Controllable", {"name": "gaincontrol", "id": alloc.next_id(), "value": "0.5"})
+    # Rewire VOX -> cVOX so cVOX stays live while cVOXDBL is pruned
+    vox_el = next(r for r in routes.findall("Route") if r.get("name") == "VOX")
+    for p in vox_el.findall("IO[@direction='Output']/Port"):
+        for c in list(p.findall("Connection")):
+            p.remove(c)
+        ch = (p.get("name") or "1").rsplit(" ", 1)[-1]
+        ET.SubElement(p, "Connection", {"other": f"cVOX/audio_in {ch}"})
+    # Attach nested VST3 sidechain on RV-CLS fed by both cVOX (live) and cVOXDBL (pruned)
+    rv_el = next(r for r in routes.findall("Route") if r.get("id") == rv_cls_id)
+    vst_el = ET.SubElement(rv_el, "Processor", {"id": alloc.next_id(), "name": "Pro-Q 4", "active": "0", "type": "vst3"})
+    sc_el = ET.SubElement(vst_el, "Processor", {"id": alloc.next_id(), "name": "SC RV-CLS/Pro-Q 4", "active": "1", "type": "sidechain"})
+    sc_io = ET.SubElement(sc_el, "IO", {"name": "SC RV-CLS/Pro-Q 4", "id": alloc.next_id(), "direction": "Input"})
+    sc_p1 = ET.SubElement(sc_io, "Port", {"name": "SC RV-CLS/Pro-Q 4/audio_in 1", "type": "audio", "direction": "Input"})
+    ET.SubElement(sc_p1, "Connection", {"other": "cVOX/audio_out 1"})
+    ET.SubElement(sc_p1, "Connection", {"other": "cVOXDBL/audio_out 1"})
+    # Keep a live VCA on KIK group so we verify VCAs sort strictly after Master
+    for rg in rgs.findall("RouteGroup"):
+        if rg.get("subgroup-bus") == kik_id:
+            rg.set("group-master-number", "1")
+    v1 = ET.SubElement(vm, "VCA", {"name": "KIK-VCA", "number": "1"})
+    ET.SubElement(v1, "PresentationInfo", {"order": "50", "flags": "VCA,OrderSet", "color": "0"})
+    ET.SubElement(v1, "Controllable", {"name": "gaincontrol", "id": alloc.next_id(), "value": "1"})
+    ET.SubElement(v1, "Slavable")
+    alloc.vca_counter = 2
+    del cvoxdbl_id
+
+    tpl_dir = tmp_path / "tpl_ord"
+    tpl_dir.mkdir()
+    tpl_file = tpl_dir / "order.ardour"
+    tpl_file.write_bytes(finalize_ardour_xml_bytes(root, alloc))
+
+    # Deliberately assign tracks in scrambled order across EB, KIK, VOX, KIK
+    session = _make_session(tmp_path, [
+        ("e1", "Bass_01.wav", 2, 0.0, 0.0, "Bass"),
+        ("e2", "Kick_01.wav", 2, 0.0, 0.0, "Kick"),
+        ("e3", "LeadVox_01.wav", 1, 0.0, 0.0, "Vocals"),
+        ("e4", "KickSub_01.wav", 2, 0.0, 0.0, "Kick"),
+    ])
+    proc = ArdourDawProcessor(instance_id="ardour_0", template_name="Ord", template_path=str(tpl_file))
+    proc.configure(session.config)
+    proc.fetch(session)
+    by_name = {f["name"]: f["id"] for f in session.daw_state[proc.id]["folders"]}
+    session.daw_state[proc.id]["assignments"] = {
+        "e1": by_name["EB"],
+        "e2": by_name["KIK"],
+        "e3": by_name["VOX"],
+        "e4": by_name["KIK"],
+    }
+
+    out_ardour = tmp_path / "out_ord" / "OrdOut" / "OrdOut.ardour"
+    res = proc.transfer(session, str(out_ardour))
+    assert res and all(r.success for r in res)
+
+    exp = parse_ardour_file(out_ardour)
+    ordered_routes = [(r.order, r.name) for r in sorted(exp.routes, key=lambda r: r.order)]
+    expected_names = ["KIK", "Kick_01", "KickSub_01", "EB", "Bass_01", "VOX", "LeadVox_01", "FXRV", "RV-CLS", "cVOX", "Master"]
+    assert ordered_routes == list(enumerate(expected_names))
+    # XML <Route> child order matches PresentationInfo@order
+    xml_names = [el.get("name") for el in exp.root.findall("Routes/Route")]
+    assert xml_names == expected_names
+    # Surviving VCA sits strictly after Master with contiguous order
+    vca_pi = exp.root.find("VCAManager/VCA[@name='KIK-VCA']/PresentationInfo")
+    assert vca_pi is not None and vca_pi.get("order") == str(len(expected_names))
+    # Nested sidechain pruned cVOXDBL while preserving cVOX
+    rv_out = next(el for el in exp.root.findall("Routes/Route") if el.get("name") == "RV-CLS")
+    sc_conns = [c.get("other") for c in rv_out.findall(".//Processor[@type='sidechain']//Connection")]
+    assert sc_conns == ["cVOX/audio_out 1"]
+
+
+def test_blank_ardour_project_groups_tracks_after_folder_bus_and_places_master_last(tmp_path: Path) -> None:
+    """Blank Ardour project creates buses in SessionPrep group order, groups member tracks under each bus, and puts Master last."""
+    session = _make_session(
+        tmp_path,
+        [
+            ("e1", "Bass_01.wav", 2, 0.0, 0.0, "Bass"),
+            ("e2", "Kick_01.wav", 2, 0.0, 0.0, "Kick"),
+            ("e3", "SubBass_01.wav", 2, 0.0, 0.0, "Bass"),
+            ("e4", "Vox_01.wav", 1, 0.0, 0.0, "Vocals"),
+        ],
+        extra_config={
+            "gui": {
+                "groups": [
+                    {"name": "Kick", "color": "Red"},
+                    {"name": "Vocals", "color": "Green"},
+                    {"name": "Bass", "color": "Blue"},
+                ],
+                "colors": [
+                    {"name": "Red", "argb": "#ffd94444"},
+                    {"name": "Green", "argb": "#ff44aa66"},
+                    {"name": "Blue", "argb": "#ff4466dd"},
+                ],
+            }
+        },
+    )
+    proc = ArdourDawProcessor(instance_id=BLANK_ARDOUR_INSTANCE_ID, is_blank_project=True)
+    proc.configure(session.config)
+    proc.fetch(session)
+    by_name = {f["name"]: f["id"] for f in session.daw_state[proc.id]["folders"]}
+    session.daw_state[proc.id]["assignments"] = {
+        "e1": by_name["Bass"],
+        "e2": by_name["Kick"],
+        "e3": by_name["Bass"],
+        "e4": by_name["Vocals"],
+    }
+
+    out_ardour = tmp_path / "out_blank_ord" / "BlankOrd" / "BlankOrd.ardour"
+    res = proc.transfer(session, str(out_ardour))
+    assert res and all(r.success for r in res)
+
+    exp = parse_ardour_file(out_ardour)
+    ordered = [(r.order, r.name) for r in sorted(exp.routes, key=lambda r: r.order)]
+    assert ordered == list(enumerate(["Kick", "Kick_01", "Vocals", "Vox_01", "Bass", "Bass_01", "SubBass_01", "Master"]))
+
+
+def test_normalize_ardour_strip_order_edge_cases_and_bidirectional_sidechain_pruning() -> None:
+    """Order compaction handles contiguous members, special routes, missing PI, unanchored clustering, master_at_end, and reverse SC pruning."""
+    from sessionpreplib.daw_processors.ardour_writer import (
+        normalize_ardour_strip_order,
+        prune_ardour_template_orphans,
+    )
+
+    root = parse_ardour_xml(build_blank_ardour_xml("EdgeOrd", 48000)).root
+    alloc = ArdourIdAllocator(root)
+    routes = root.find("Routes")
+    rgs = root.find("RouteGroups")
+    assert routes is not None and rgs is not None
+
+    fxrv_id, fxrv_rg = add_ardour_bus_and_group(root, alloc, "FXRV", target_bus_name="Master")
+    rv_cls_id, _ = add_ardour_bus_and_group(root, alloc, "RV-CLS", target_bus_name="FXRV")
+    for rg in list(rgs.findall("RouteGroup")):
+        if rg.get("subgroup-bus") == rv_cls_id:
+            rgs.remove(rg)
+        elif rg.get("id") == fxrv_rg:
+            rg.set("routes", f"{rv_cls_id} ")
+
+    # Special MonitorOut route with UINT32_MAX order must remain untouched
+    mon_el = ET.SubElement(routes, "Route", {"id": alloc.next_id(), "name": "Monitor"})
+    ET.SubElement(mon_el, "PresentationInfo", {"order": "4294967295", "flags": "MonitorOut,OrderSet", "color": "0"})
+    # AudioTrack missing PresentationInfo + duplicate orders + unanchored group clustering
+    t_fx = ET.SubElement(routes, "Route", {"id": "9001", "name": "NewFX", "audio-playlist": "p1", "route-group": "FXRV"})
+    t_u1 = ET.SubElement(routes, "Route", {"id": "9002", "name": "U_A1", "audio-playlist": "p2", "route-group": "EmptyGrp"})
+    ET.SubElement(t_u1, "PresentationInfo", {"order": "5", "flags": "AudioTrack,OrderSet", "color": "0"})
+    t_ung = ET.SubElement(routes, "Route", {"id": "9003", "name": "TopSolo", "audio-playlist": "p3"})
+    ET.SubElement(t_ung, "PresentationInfo", {"order": "5", "flags": "AudioTrack,OrderSet", "color": "0"})
+    t_u2 = ET.SubElement(routes, "Route", {"id": "9004", "name": "U_A2", "audio-playlist": "p4", "route-group": "EmptyGrp"})
+    ET.SubElement(t_u2, "PresentationInfo", {"order": "5", "flags": "AudioTrack,OrderSet", "color": "0"})
+    del t_fx
+
+    anchors = {"9001": fxrv_id, "9002": "", "9003": "", "9004": "missing_pruned_id"}
+    normalize_ardour_strip_order(root, inserted_anchor_by_route_id=anchors, master_at_end=True)
+    names_end = [r.get("name") for r in routes.findall("Route") if r.get("name") != "Monitor"]
+    assert names_end == ["FXRV", "RV-CLS", "NewFX", "U_A1", "U_A2", "TopSolo", "Master"]
+    assert mon_el.find("PresentationInfo").get("order") == "4294967295"  # type: ignore[union-attr]
+    new_fx_pi = next(r for r in routes.findall("Route") if r.get("id") == "9001").find("PresentationInfo")
+    assert new_fx_pi is not None and "AudioTrack" in (new_fx_pi.get("flags") or "")
+    # Idempotence & master_at_end=False
+    snap_first = [(r.get("name"), r.find("PresentationInfo").get("order")) for r in routes.findall("Route")]  # type: ignore[union-attr]
+    normalize_ardour_strip_order(root, master_at_end=True)
+    snap_second = [(r.get("name"), r.find("PresentationInfo").get("order")) for r in routes.findall("Route")]  # type: ignore[union-attr]
+    assert snap_second == snap_first
+    normalize_ardour_strip_order(root, master_at_end=False)
+    assert [r.get("name") for r in routes.findall("Route") if r.get("name") != "Monitor"][0] == "Master"
+
+    # Bidirectional sidechain pruning: pruning a sidechain-hosting bus removes reverse connections on surviving feeder
+    root2 = parse_ardour_xml(build_blank_ardour_xml("RevSC", 48000)).root
+    alloc2 = ArdourIdAllocator(root2)
+    ckik_id, _ = add_ardour_bus_and_group(root2, alloc2, "cKIK", target_bus_name="Master")
+    eb_id, _ = add_ardour_bus_and_group(root2, alloc2, "EB", target_bus_name="Master")
+    routes2 = root2.find("Routes")
+    assert routes2 is not None
+    ckik_el = next(r for r in routes2.findall("Route") if r.get("id") == ckik_id)
+    eb_el = next(r for r in routes2.findall("Route") if r.get("id") == eb_id)
+    sc_vst = ET.SubElement(eb_el, "Processor", {"id": alloc2.next_id(), "name": "Pro-Q 4", "active": "0", "type": "vst3"})
+    sc_p = ET.SubElement(sc_vst, "Processor", {"id": alloc2.next_id(), "name": "SC EB/Pro-Q 4 1", "active": "1", "type": "sidechain"})
+    sc_io = ET.SubElement(sc_p, "IO", {"name": "SC EB/Pro-Q 4 1", "id": alloc2.next_id(), "direction": "Input"})
+    sc_port = ET.SubElement(sc_io, "Port", {"name": "SC EB/Pro-Q 4 1/audio_in 1", "type": "audio", "direction": "Input"})
+    ET.SubElement(sc_port, "Connection", {"other": "cKIK/audio_out 1"})
+    ckik_out_p1 = ckik_el.find("IO[@direction='Output']/Port")
+    assert ckik_out_p1 is not None
+    ET.SubElement(ckik_out_p1, "Connection", {"other": "SC EB/Pro-Q 4 1/audio_in 1"})
+
+    prune_ardour_template_orphans(root2, preserve_bus_ids={ckik_id})
+    ckik_conns = [c.get("other") for c in ckik_el.findall(".//Connection")]
+    assert not any("SC EB/" in (c or "") for c in ckik_conns)
+
+
+def test_basic_routegroup_reordered_members_pruned_member_and_auto_route_off_ordering(tmp_path: Path) -> None:
+    """Basic RouteGroup resolves anchor by visual order after pruning, and auto_route_folders=False preserves folder adjacency."""
+    tpl_sess = parse_ardour_xml(build_blank_ardour_xml("BasicRG", 48000))
+    root = tpl_sess.root
+    alloc = ArdourIdAllocator(root)
+    routes = root.find("Routes")
+    rgs = root.find("RouteGroups")
+    assert routes is not None and rgs is not None
+
+    # Create two existing AudioTracks (Vox_A at order 1, Vox_B at order 2), an unused bus, and an Other bus + KIK folder
+    def _mk_existing_track(name: str, order: int) -> str:
+        rid, pl = alloc.next_id(), alloc.next_id()
+        r_el = ET.SubElement(routes, "Route", {"id": rid, "name": name, "audio-playlist": pl, "route-group": "VOX_GRP"})
+        ET.SubElement(r_el, "PresentationInfo", {"order": str(order), "flags": "AudioTrack,OrderSet", "color": "0"})
+        io_out = ET.SubElement(r_el, "IO", {"name": name, "id": alloc.next_id(), "direction": "Output", "default-type": "audio"})
+        p1 = ET.SubElement(io_out, "Port", {"name": f"{name}/audio_out 1", "type": "audio", "direction": "Output"})
+        ET.SubElement(p1, "Connection", {"other": "Master/audio_in 1"})
+        ET.SubElement(r_el, "Slavable")
+        return rid
+
+    vox_a_id = _mk_existing_track("Vox_A", 1)
+    vox_b_id = _mk_existing_track("Vox_B", 2)
+    pruned_bus_id, _ = add_ardour_bus_and_group(root, alloc, "DeadBus", target_bus_name="Master")
+    kik_id, _ = add_ardour_bus_and_group(root, alloc, "KIK", target_bus_name="Master")
+    other_id, _ = add_ardour_bus_and_group(root, alloc, "OTHER", target_bus_name="Master")
+    for rg in list(rgs.findall("RouteGroup")):
+        if rg.get("subgroup-bus") in (pruned_bus_id, other_id):
+            rgs.remove(rg)
+    del kik_id
+    # Basic RouteGroup lists Vox_B before Vox_A and ends with a bus that will be pruned
+    ET.SubElement(rgs, "RouteGroup", {
+        "id": alloc.next_id(), "name": "VOX_GRP", "active": "1",
+        "routes": f"{vox_b_id} {vox_a_id} {pruned_bus_id} ",
+    })
+
+    tpl_dir = tmp_path / "tpl_basic_rg"
+    tpl_dir.mkdir()
+    tpl_file = tpl_dir / "basic.ardour"
+    tpl_file.write_bytes(finalize_ardour_xml_bytes(root, alloc))
+
+    session = _make_session(
+        tmp_path,
+        [("e1", "NewVox.wav", 1, 0.0, 0.0, "Vocals"), ("e2", "KickHit.wav", 2, 0.0, 0.0, "Kick")],
+        extra_config={"ardour_auto_route_folders": False, "ardour_remove_empty_folders": True},
+    )
+    proc = ArdourDawProcessor(instance_id="ardour_0", template_name="BasicRG", template_path=str(tpl_file))
+    proc.configure(session.config)
+    proc.fetch(session)
+    by_name = {f["name"]: f["id"] for f in session.daw_state[proc.id]["folders"]}
+    session.daw_state[proc.id]["assignments"] = {"e1": by_name["VOX_GRP"], "e2": by_name["KIK"]}
+
+    out_ardour = tmp_path / "out_basic_rg" / "BasicOut" / "BasicOut.ardour"
+    res = proc.transfer(session, str(out_ardour))
+    assert res and all(r.success for r in res)
+
+    exp = parse_ardour_file(out_ardour)
+    ordered_names = [r.name for r in sorted(exp.routes, key=lambda r: r.order)]
+    assert ordered_names == ["Vox_A", "Vox_B", "NewVox", "KIK", "KickHit", "Master"]
+    assert "Master" in (exp.route_by_name("KickHit").output_targets)  # type: ignore[union-attr]

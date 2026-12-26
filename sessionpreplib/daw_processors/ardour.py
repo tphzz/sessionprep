@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 import logging
 import math
@@ -74,6 +74,7 @@ from .ardour_writer import (
     commit_ardour_project_atomic,
     ensure_ardour_session_dirs,
     finalize_ardour_xml_bytes,
+    normalize_ardour_strip_order,
     prune_ardour_template_orphans,
     stage_ardour_wav,
     update_ardour_session_range,
@@ -879,6 +880,36 @@ class ArdourDawProcessor(DawProcessor):
         if tpl_plugins.is_dir():
             shutil.copytree(tpl_plugins, staged_dir / "plugins", dirs_exist_ok=True)
 
+    def _precreate_blank_folder_buses(
+        self,
+        root: ET.Element,
+        alloc: ArdourIdAllocator,
+        session: SessionContext,
+        records: Sequence[_ArdourLeafRecord],
+        opts: ArdourStageOptions,
+    ) -> dict[str, tuple[str, str, str]]:
+        """Create Blank-Project folder buses in SessionPrep group order before inserting member tracks."""
+        used_folders: dict[str, Mapping[str, Any]] = {}
+        for rec in records:
+            used_folders.setdefault(rec.folder_id, rec.folder_dict)
+        ordered_fids = sorted(
+            used_folders,
+            key=lambda fid: int(used_folders[fid].get("index", 0) or 0),
+        )
+        bus_by_fid: dict[str, tuple[str, str, str]] = {}
+        used_bus_lc: set[str] = set(_RESERVED_BLANK_NAMES_CF)
+        for fid in ordered_fids:
+            fdict = used_folders[fid]
+            fname = str(fdict.get("name") or "")
+            safe_gname = _safe_blank_group_name(fname, used_bus_lc)
+            orig_grp = str(fdict.get("group_name") or fname)
+            gcolor = self._resolve_group_color(orig_grp, session) if opts.apply_track_colors else None
+            bid, rg_id = add_ardour_bus_and_group(
+                root, alloc, safe_gname, target_bus_name="Master", color_hex=gcolor
+            )
+            bus_by_fid[fid] = (bid, safe_gname, rg_id)
+        return bus_by_fid
+
     def _build_blank_root(
         self,
         session: SessionContext,
@@ -897,22 +928,14 @@ class ArdourDawProcessor(DawProcessor):
         alloc = ArdourIdAllocator(root)
         sps = sess.info.superclocks_per_second
 
-        bus_by_fid: dict[str, tuple[str, str, str]] = {}
-        used_bus_lc: set[str] = set(_RESERVED_BLANK_NAMES_CF)
+        bus_by_fid = self._precreate_blank_folder_buses(root, alloc, session, records, opts)
+        anchor_by_rid: dict[str, str] = {}
         placed: list[_PlacedArdourTrack] = []
         max_end_sc = 0
         total_rec = max(1, len(records))
         for idx, rec in enumerate(records):
             if progress is not None:
                 progress.step(0.15, 0.55, idx, total_rec, f"Staging audio ({idx + 1}/{total_rec}): {rec.track_name}\u2026")
-            if rec.folder_id not in bus_by_fid:
-                safe_gname = _safe_blank_group_name(rec.folder_name, used_bus_lc)
-                orig_grp = str(rec.folder_dict.get("group_name") or rec.folder_name)
-                gcolor = self._resolve_group_color(orig_grp, session) if opts.apply_track_colors else None
-                bid, rg_id = add_ardour_bus_and_group(
-                    root, alloc, safe_gname, target_bus_name="Master", color_hex=gcolor
-                )
-                bus_by_fid[rec.folder_id] = (bid, safe_gname, rg_id)
             bus_rid, bus_name, rg_id = bus_by_fid[rec.folder_id]
             staged_wav, ch_cnt = self._stage_leaf_wav(rec, media)
             spec = ArdourTrackSpec(
@@ -930,10 +953,54 @@ class ArdourDawProcessor(DawProcessor):
                 strip_res=rec.strip_res,
             )
             rid, clips, end_sc = add_ardour_audio_track(root, alloc, spec, media.source_ids_by_file, sps=sps)
+            anchor_by_rid[rid] = bus_rid
             max_end_sc = max(max_end_sc, end_sc)
             placed.append(_PlacedArdourTrack(rec=rec, route_id=rid, clips_created=clips))
         update_ardour_session_range(root, max_end_sc)
+        normalize_ardour_strip_order(root, inserted_anchor_by_route_id=anchor_by_rid, master_at_end=True)
         return root, alloc, placed
+
+    @staticmethod
+    def _resolve_template_anchor_route_id(
+        root: ET.Element,
+        folder_dict: Mapping[str, Any],
+        *,
+        inserted_rids: frozenset[str],
+    ) -> str:
+        """Return the surviving template route ID to place new member tracks directly after."""
+        bus_rid = str(folder_dict.get("bus_route_id") or "").strip()
+        if bus_rid:
+            return bus_rid
+        rg_id = str(folder_dict.get("route_group_id") or "").strip()
+        if not rg_id:
+            return ""
+        rgs_el, routes_el = root.find("RouteGroups"), root.find("Routes")
+        if rgs_el is None or routes_el is None:
+            return ""
+        member_ids: set[str] = set()
+        for rg_el in rgs_el.findall("RouteGroup"):
+            if (rg_el.get("id") or "").strip() == rg_id:
+                member_ids = {tok for tok in (rg_el.get("routes") or "").split() if tok and tok not in inserted_rids}
+                break
+        if not member_ids:
+            return ""
+        best_rid = ""
+        best_key: tuple[int, int] | None = None
+        skip_flags = {"MasterOut", "MonitorOut", "Auditioner", "SurroundMaster", "FoldbackBus"}
+        for xml_idx, r_el in enumerate(routes_el.findall("Route")):
+            rid = (r_el.get("id") or "").strip()
+            if rid not in member_ids:
+                continue
+            pi = r_el.find("PresentationInfo")
+            flags = {tok.strip() for tok in ((pi.get("flags") if pi is not None else "") or "").split(",") if tok.strip()}
+            if flags & skip_flags:
+                continue
+            raw_ord = (pi.get("order") if pi is not None else "") or ""
+            ord_val = int(raw_ord) if raw_ord.isdigit() else xml_idx
+            cand_key = (ord_val, xml_idx)
+            if best_key is None or cand_key > best_key:
+                best_key, best_rid = cand_key, rid
+        return best_rid
 
     @staticmethod
     def _prune_template_root_orphans(
@@ -1026,6 +1093,14 @@ class ArdourDawProcessor(DawProcessor):
         update_ardour_session_range(root, max_end_sc)
         if opts.remove_empty_folders:
             self._prune_template_root_orphans(root, records, results, progress)
+        inserted_rids = frozenset(item.route_id for item in placed)
+        anchor_by_rid = {
+            item.route_id: self._resolve_template_anchor_route_id(
+                root, item.rec.folder_dict, inserted_rids=inserted_rids
+            )
+            for item in placed
+        }
+        normalize_ardour_strip_order(root, inserted_anchor_by_route_id=anchor_by_rid, master_at_end=True)
         return root, alloc, placed
 
     def _apply_bus_staging_and_convergence(
