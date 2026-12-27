@@ -424,8 +424,20 @@ class _StrategyMetrics:
     sweet_spot_pct: float
     buried_pct: float
     min_ride_room_db: float
+    p10_ride_room_db: float
+    median_ride_room_db: float
     ceiling_violations: int
     balance_spread_db: float
+
+
+@dataclass(frozen=True, slots=True)
+class _StabilityMetrics:
+    strategy: str
+    worst_min_ride_room_db: float
+    avg_p10_ride_room_db: float
+    avg_median_ride_room_db: float
+    avg_max_sens_all: float
+    max_sens_unconstrained: float
 
 
 _MUSICAL_SCENARIOS: tuple[_MixScenario, ...] = (
@@ -516,6 +528,7 @@ def _summarize_faders(
 ) -> _StrategyMetrics:
     arr = np.asarray(faders_db, dtype=np.float64)
     abs_arr = np.abs(arr)
+    rr = ceiling_db - arr
     nets = np.asarray(gains_db, dtype=np.float64) + arr
     sweet = float(np.mean((arr >= -6.0 - 1e-6) & (arr <= sweet_hi_db + 1e-6)) * 100.0)
     buried = float(np.mean(arr < -10.0 - 1e-6) * 100.0)
@@ -525,7 +538,9 @@ def _summarize_faders(
         mean_abs_fader_db=round(float(np.mean(abs_arr)), 2),
         sweet_spot_pct=round(sweet, 1),
         buried_pct=round(buried, 1),
-        min_ride_room_db=round(float(ceiling_db - np.max(arr)), 2),
+        min_ride_room_db=round(float(np.min(rr)), 2),
+        p10_ride_room_db=round(float(np.percentile(rr, 10)), 2),
+        median_ride_room_db=round(float(np.median(rr)), 2),
         ceiling_violations=int(np.sum(arr > ceiling_db + 1e-6)),
         balance_spread_db=round(float(np.max(nets) - np.min(nets)), 6),
     )
@@ -776,8 +791,80 @@ def _build_multitier_fixture() -> tuple[
     return scen, fnames, order, edges, tracks, nodes, baseline, trim
 
 
+def _run_median_p95_relax_dag(*, ceiling_db: float) -> _StrategyMetrics:
+    """Solve exact unweighted L1 (Median) over the IDENTICAL coupled DAG polytope and relaxation budgets as v13."""
+    from sessionpreplib.fader_taper import compute_relaxation_budget
+
+    scen, fnames, _order, _edges, _tracks, _nodes, baseline, _trim = _build_multitier_fixture()
+    band = resolve_daw_headroom_band(ceiling_db, mode=HEADROOM_MODE_AUTO_BALANCED)
+    out_leaf = max((s.name for s in scen.stems), key=lambda k: (-baseline[k].intrinsic_gain_db, k.lower()))
+    out_caps = {
+        0: min(min(max(0.0, -2.0 - float(baseline[s.name].out_peak_db or 0.0)), max(0.0, -1.0 - float(baseline[s.name].out_true_peak_db or 0.0))) for s in scen.stems),
+        1: min(min(max(0.0, -2.0 - float(baseline[fn].out_peak_db or 0.0)), max(0.0, -1.0 - float(baseline[fn].out_true_peak_db or 0.0))) for fn in fnames),
+    }
+    specs: list[CoupledNodeSpec] = []
+    for name, in_cut, out_cut, is_out, policy in (
+        *((s.name, None, 0, s.name == out_leaf, "unrestricted") for s in scen.stems),
+        *((fn, 0, 1, fn == "F_VOX", "protected") for fn in fnames),
+    ):
+        m = baseline[name]
+        rb = compute_relaxation_budget(
+            baseline_gain_db=m.intrinsic_gain_db, post_peak_db=float(m.in_peak_db or 0.0) + m.intrinsic_gain_db,
+            post_rms_db=float(m.in_rms_db or 0.0) + m.intrinsic_gain_db,
+            post_true_peak_db=float(m.in_true_peak_db or 0.0) + m.intrinsic_gain_db,
+            target_peak_db=-6.0, target_rms_db=-18.0, max_gain_db=24.0, policy=policy,
+        ) if is_out else 0.0
+        pref = (band.outlier_planning_db if rb > 1e-9 else band.outlier_target_db) if is_out else band.normal_target_db
+        specs.append(CoupledNodeSpec(
+            name, in_cut, out_cut, m.intrinsic_gain_db, -m.intrinsic_gain_db, ceiling_db,
+            -48.0, 48.0, -136.0, ceiling_db, pref, relaxation_budget_db=rb, scoring=not is_out,
+        ))
+    specs.append(CoupledNodeSpec(
+        "MIX 1", 1, 2, baseline["MIX 1"].intrinsic_gain_db, 0.0, ceiling_db,
+        -48.0, 48.0, -136.0, ceiling_db, 0.0, is_trim_only_terminal=True, reference_trim_db=0.0,
+    ))
+    poly = _build_independent_polytope(specs, output_caps_by_cut=out_caps)
+    scored = [nd for nd in specs if nd.scoring and not nd.is_trim_only_terminal]
+    n_base, n_tot = poly.n_vars, poly.n_vars + len(scored)
+    c = np.zeros(n_tot)
+    for col in poly.excess_idx.values():
+        c[col] = 1e6
+    for col in poly.relax_idx.values():
+        c[col] = 1e-4
+    c[n_base:] = 1.0
+    ub_rows = [list(row) + [0.0] * len(scored) for row in poly.a_ub]
+    ub_rhs = list(poly.b_ub)
+    for j, nd in enumerate(scored):
+        yi, ri = poly.cut_idx[nd.out_cut], poly.relax_idx.get(nd.shared_relax_group or nd.node_id)
+        for sgn in (1.0, -1.0):
+            row = [0.0] * n_tot
+            row[yi], row[n_base + j] = sgn, -1.0
+            if ri is not None:
+                row[ri] = -sgn
+            ub_rows.append(row)
+            ub_rhs.append(-sgn * nd.raw_fader_db)
+    eq_rows = [list(row) + [0.0] * len(scored) for row in poly.a_eq]
+    res = linprog(
+        c, A_ub=np.array(ub_rows), b_ub=np.array(ub_rhs),
+        A_eq=np.array(eq_rows) if eq_rows else None, b_eq=poly.b_eq if eq_rows else None,
+        bounds=list(poly.bounds) + [(0.0, None)] * len(scored), method="highs",
+    )
+    assert res.success, res.message
+    gains = [
+        nd.baseline_gain_db - (float(res.x[poly.cut_idx[nd.in_cut]]) if nd.in_cut is not None else 0.0)
+        + (float(res.x[poly.relax_idx[nd.node_id]]) if nd.node_id in poly.relax_idx else 0.0)
+        for nd in specs[:-1]
+    ]
+    faders = [
+        nd.raw_fader_db + float(res.x[poly.cut_idx[nd.out_cut]])
+        - (float(res.x[poly.relax_idx[nd.node_id]]) if nd.node_id in poly.relax_idx else 0.0)
+        for nd in specs[:-1]
+    ]
+    return _summarize_faders("Median + P95 + Relax + DAG-Cuts", gains, faders, ceiling_db=ceiling_db, sweet_hi_db=band.normal_target_db)
+
+
 def evaluate_multitier_ablation(*, ceiling_db: float = 6.0) -> tuple[_StrategyMetrics, ...]:
-    """Controlled multi-tier ablation isolating P95+Relax, Huber vs. Median, and Multi-Cut DAG decomposition."""
+    """Controlled multi-tier ablation isolating P95+Relax, Huber vs. Median (both w/ and w/o DAG), and DAG-Cuts."""
     m_legacy, _m_p100, m_huber_p95_dag = evaluate_multitier_bus_comparison(ceiling_db=ceiling_db)
     scen, fnames, order, edges, tracks, nodes, baseline, trim = _build_multitier_fixture()
     band = resolve_daw_headroom_band(ceiling_db)
@@ -816,7 +903,10 @@ def evaluate_multitier_ablation(*, ceiling_db: float = 6.0) -> tuple[_StrategyMe
         [float(nodes[s.name].recommended_fader_db) for s in scen.stems] + [float(nodes[fn].recommended_fader_db) for fn in fnames],
         ceiling_db=ceiling_db, sweet_hi_db=band.normal_target_db,
     )
-    return (m_legacy, m_med95_nodag, m_hub95_nodag, m_hp100_dag, m_huber_p95_dag)
+
+    # 4. Median + P95 + Relax + DAG-Cuts (isolates Huber vs. Median inside the FULL multi-cut DAG system!)
+    m_med95_dag = _run_median_p95_relax_dag(ceiling_db=ceiling_db)
+    return (m_legacy, m_med95_nodag, m_hub95_nodag, m_hp100_dag, m_med95_dag, m_huber_p95_dag)
 
 
 def evaluate_multitier_bus_comparison(*, ceiling_db: float = 6.0) -> tuple[_StrategyMetrics, _StrategyMetrics, _StrategyMetrics]:
@@ -963,15 +1053,61 @@ def test_musical_fader_optimality_beats_naive_baselines_across_daws_and_archetyp
     assert len(render_musical_comparison_markdown((6.0,))) > 200
 
 
+def evaluate_perturbation_stability(
+    *,
+    ceiling_db: float,
+    delta_db: float = 0.5,
+) -> tuple[_StabilityMetrics, ...]:
+    """Measure ride-room distribution and single-stem perturbation sensitivity |d(shift)/d(input)| under identical P95+Relax."""
+    out: list[_StabilityMetrics] = []
+    for label, kind in (
+        ("Mean + P95 + Identical Relax", "mean"),
+        ("Median + P95 + Identical Relax", "median"),
+        ("Huber + P95 + Identical Relax", "huber"),
+    ):
+        def _solve_kf(sc: _MixScenario, k_kind: str = kind) -> tuple[float, np.ndarray]:
+            if k_kind == "huber":
+                g, f = _run_v13_track_bank(sc, ceiling_db=ceiling_db, rebalance_mode=FADER_REBALANCE_P95, relax_enabled=True)
+            else:
+                g, f = _run_center_with_v13_p95_relax(sc, ceiling_db=ceiling_db, center_kind=k_kind)
+            return float(g[0] + f[0]), np.asarray(f, dtype=np.float64)
+
+        min_rrs, p10_rrs, med_rrs, all_sens, uncon_sens = [], [], [], [], []
+        for sc in _MUSICAL_SCENARIOS:
+            k0, f0 = _solve_kf(sc)
+            rr = ceiling_db - f0
+            min_rrs.append(float(np.min(rr)))
+            p10_rrs.append(float(np.percentile(rr, 10)))
+            med_rrs.append(float(np.median(rr)))
+            sens = []
+            for idx, s in enumerate(sc.stems):
+                st2 = list(sc.stems)
+                st2[idx] = _MixStem(s.name, s.peak_db + delta_db, s.rms_db + delta_db, s.tp_offset_db, s.group_id)
+                k1, _ = _solve_kf(_MixScenario(sc.slug, sc.title, tuple(st2)))
+                sens.append(abs(k1 - k0) / delta_db)
+            all_sens.append(max(sens))
+            if sc.slug in ("brickwalled_stems", "quiet_fx_tail_clean"):
+                uncon_sens.append(max(sens))
+        out.append(_StabilityMetrics(
+            strategy=label,
+            worst_min_ride_room_db=round(min(min_rrs), 2),
+            avg_p10_ride_room_db=round(sum(p10_rrs) / len(p10_rrs), 2),
+            avg_median_ride_room_db=round(sum(med_rrs) / len(med_rrs), 2),
+            avg_max_sens_all=round(sum(all_sens) / len(all_sens), 3),
+            max_sens_unconstrained=round(max(uncon_sens), 3),
+        ))
+    return tuple(out)
+
+
 def render_ablation_markdown(ceilings: Sequence[float] = (6.0, 10.0, 12.0)) -> str:
-    """Render controlled ablation tables isolating Huber vs. Median vs. Mean, P100 vs. P95+Relax, and DAG-Cuts."""
+    """Render controlled ablation tables isolating Huber vs. Median vs. Mean, P100 vs. P95+Relax, DAG-Cuts, and stability."""
     lines: list[str] = ["## Controlled Ablation Study", ""]
     for ceil in ceilings:
         band = resolve_daw_headroom_band(ceil)
         lines.append(f"### Track-Bank Ablation (+{ceil:.0f} dB DAW, Sweet Spot `[-6.0, +{band.normal_target_db:.1f}] dB`, 7 Archetypes Avg)")
         lines.append("")
-        lines.append("| Configuration | Avg Median |Fader| | Avg Mean |Fader| | Avg Sweet Spot % | Avg Buried % | Overflows |")
-        lines.append("|---|---:|---:|---:|---:|---:|")
+        lines.append("| Configuration | Avg Median |Fader| | Avg Mean |Fader| | Avg Sweet Spot % | Avg Buried % | Worst Min RR | Avg P10 RR | Overflows |")
+        lines.append("|---|---:|---:|---:|---:|---:|---:|---:|")
         agg: dict[str, list[_StrategyMetrics]] = {}
         for scen in _MUSICAL_SCENARIOS:
             for m in evaluate_track_ablation(scen, ceiling_db=ceil):
@@ -982,18 +1118,32 @@ def render_ablation_markdown(ceilings: Sequence[float] = (6.0, 10.0, 12.0)) -> s
                 f"| {sum(r.mean_abs_fader_db for r in rows)/len(rows):.2f} dB "
                 f"| {sum(r.sweet_spot_pct for r in rows)/len(rows):.1f}% "
                 f"| {sum(r.buried_pct for r in rows)/len(rows):.1f}% "
+                f"| {min(r.min_ride_room_db for r in rows):+.2f} dB "
+                f"| {sum(r.p10_ride_room_db for r in rows)/len(rows):+.2f} dB "
                 f"| {sum(r.ceiling_violations for r in rows)} |"
             )
         lines.append("")
     lines.append("### Multi-Tier Template Ablation (12 Audio Tracks + 4 Folder Buses -> Mix Bus)")
     lines.append("")
-    lines.append("| DAW Ceiling | Configuration | Median |Fader| | Mean |Fader| | Sweet Spot % | Buried % | Min Ride Room | Overflows |")
-    lines.append("|---|---|---:|---:|---:|---:|---:|---:|")
+    lines.append("| DAW | Configuration | Median |Fader| | Mean |Fader| | Sweet Spot % | Buried % | Min RR | P10 RR | Med RR | Overflows |")
+    lines.append("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|")
     for ceil in ceilings:
         for m in evaluate_multitier_ablation(ceiling_db=ceil):
             lines.append(
                 f"| +{ceil:.0f} dB | {m.strategy} | {m.median_abs_fader_db:.2f} dB | {m.mean_abs_fader_db:.2f} dB "
-                f"| {m.sweet_spot_pct:.1f}% | {m.buried_pct:.1f}% | {m.min_ride_room_db:+.2f} dB | {m.ceiling_violations} |"
+                f"| {m.sweet_spot_pct:.1f}% | {m.buried_pct:.1f}% | {m.min_ride_room_db:+.2f} dB "
+                f"| {m.p10_ride_room_db:+.2f} dB | {m.median_ride_room_db:+.2f} dB | {m.ceiling_violations} |"
+            )
+    lines.append("")
+    lines.append("### Ride-Room Distribution & Perturbation Stability (+0.5 dB Single-Stem Nudge)")
+    lines.append("")
+    lines.append("| DAW | Configuration | Worst Min RR | Avg P10 RR | Avg Med RR | Avg Max |dShift/dIn| (7 Arch) | Max |dShift/dIn| (Unconstrained) |")
+    lines.append("|---|---|---:|---:|---:|---:|---:|")
+    for ceil in ceilings:
+        for st in evaluate_perturbation_stability(ceiling_db=ceil):
+            lines.append(
+                f"| +{ceil:.0f} dB | {st.strategy} | {st.worst_min_ride_room_db:+.2f} dB | {st.avg_p10_ride_room_db:+.2f} dB "
+                f"| {st.avg_median_ride_room_db:+.2f} dB | {st.avg_max_sens_all:.3f} | {st.max_sens_unconstrained:.3f} |"
             )
     lines.append("")
     return "\n".join(lines)
@@ -1010,22 +1160,33 @@ def test_controlled_ablation_isolates_huber_p95_relax_and_dag_cuts() -> None:
                 agg.setdefault(m.strategy, []).append(m)
         avg_med = {k: sum(r.median_abs_fader_db for r in v) / len(v) for k, v in agg.items()}
         avg_sweet = {k: sum(r.sweet_spot_pct for r in v) / len(v) for k, v in agg.items()}
-        # P95 outlier band alone improves over P100, and adding bounded relaxation improves further on tight ceilings
         assert avg_med["Huber + P95 (No Outlier Relax)"] < avg_med["Huber + P100 (No Outlier Relax)"]
         assert avg_sweet["Huber + P95 (No Outlier Relax)"] > avg_sweet["Huber + P100 (No Outlier Relax)"]
         assert avg_sweet["Huber + P95 + Identical Relax"] >= avg_sweet["Huber + P95 (No Outlier Relax)"]
-        # With identical P95 + Relax budgets, Huber matches Median on sweet-spot % and beats Mean on avg median |fader|
         assert avg_sweet["Huber + P95 + Identical Relax"] == avg_sweet["Median + P95 + Identical Relax"]
         assert avg_med["Huber + P95 + Identical Relax"] <= avg_med["Mean + P95 + Identical Relax"] + 0.05
 
-        # Multi-tier ablation: DAG-Cuts eliminate bus overflows and dramatically improve sweet-spot coverage over uncentered buses
-        m_leg, m_med_nodag, m_hub_nodag, m_hp100_dag, m_hp95_dag = evaluate_multitier_ablation(ceiling_db=ceil)
-        assert m_hp100_dag.ceiling_violations == 0 and m_hp95_dag.ceiling_violations == 0
+        m_leg, m_med_nodag, m_hub_nodag, m_hp100_dag, m_med_dag, m_hp95_dag = evaluate_multitier_ablation(ceiling_db=ceil)
+        assert m_hp100_dag.ceiling_violations == 0 and m_med_dag.ceiling_violations == 0 and m_hp95_dag.ceiling_violations == 0
+        assert m_med_dag.sweet_spot_pct == m_hp95_dag.sweet_spot_pct
         assert m_hp95_dag.sweet_spot_pct > m_med_nodag.sweet_spot_pct
         assert m_hp95_dag.sweet_spot_pct > m_hub_nodag.sweet_spot_pct
         assert m_hp95_dag.median_abs_fader_db < m_hp100_dag.median_abs_fader_db
         assert m_hp95_dag.median_abs_fader_db < m_leg.median_abs_fader_db
     assert len(render_ablation_markdown((6.0,))) > 200
+
+
+def test_ride_room_distribution_and_perturbation_stability_ablation() -> None:
+    """Verify Huber provides markedly lower single-stem perturbation sensitivity than Median/Mean under identical P95+Relax."""
+    for ceil in (6.0, 10.0, 12.0):
+        st_mean, st_med, st_hub = evaluate_perturbation_stability(ceiling_db=ceil, delta_db=0.5)
+        assert st_hub.worst_min_ride_room_db >= 2.0
+        # Huber has strictly lower average worst-case sensitivity across all 7 archetypes than both Mean and Median
+        assert st_hub.avg_max_sens_all < st_med.avg_max_sens_all
+        assert st_hub.avg_max_sens_all < st_mean.avg_max_sens_all
+        # On unconstrained mixes, Huber is >= 4x more stable to a +0.5 dB single-stem nudge than Median (1.0x pass-through)
+        assert st_hub.max_sens_unconstrained < 0.25 * st_med.max_sens_unconstrained
+        assert st_hub.max_sens_unconstrained < 0.25 * st_mean.max_sens_unconstrained
 
 
 if __name__ == "__main__":
