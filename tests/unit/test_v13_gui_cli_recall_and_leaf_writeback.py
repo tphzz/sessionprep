@@ -775,3 +775,135 @@ def test_v13_stage_mix_buses_off_surfaces_dry_output_error_pill() -> None:
     panel._update_balance_strip(graph_dict, staging_enabled=False)
     assert panel._has_balance_banner is True
     panel.deleteLater()
+
+
+def test_legacy_p100_recall_migrates_to_v13_on_toolbar_revert_and_prefs_and_detects_outlier() -> None:
+    """Recalled v11 legacy_p100 session migrates cleanly on toolbar P95, Revert to Preset, and Preferences."""
+    from sessionpreplib.config import FADER_REBALANCE_P90
+    from sessionpreplib.gain_staging import apply_group_gains
+    from sessionpreplib.models import ProcessorResult
+    from sessionprepgui.analysis.config_controller import SessionConfigController
+    from sessionprepgui.state import WorkspaceState
+
+    _qapp()
+    ws = WorkspaceState()
+    ws.set_legacy_rebalance_baseline("legacy_p100")
+
+    class _StubShell:
+        def show_status(self, _msg: str, _timeout: int = 0) -> None:
+            return None
+
+        def dialog_parent(self) -> Any:
+            return None
+
+        def is_phase_enabled(self, _phase: int) -> bool:
+            return False
+
+    tracks: list[TrackContext] = []
+    for name, gain_db, pk_db, rms_db in (
+        ("Bass_01.wav", -0.2, -6.6, -17.8),
+        ("Bass drum_01.wav", -3.0, -3.0, -15.2),
+        ("Break Harm_01.wav", -1.1, -4.9, -19.1),
+        ("Ch Harms_01.wav", 0.4, -6.4, -19.1),
+        ("Ch Lead_01.wav", -0.6, -5.4, -20.6),
+        ("Other Drums_01.wav", -2.1, -3.9, -20.8),
+        ("Preco lead_01.wav", -1.5, -7.1, -16.5),
+        ("Strings_01.wav", 0.6, -7.8, -18.6),
+        ("Synths_01.wav", -3.5, -2.5, -16.9),
+        ("Vocoder_01.wav", -7.0, 1.0, -13.8),
+        ("Vs harms_01.wav", 2.8, -8.8, -22.4),
+        ("Vs Lead copy_01.wav", 3.8, -11.4, -21.8),
+    ):
+        tc = TrackContext(name, f"/fake/{name}", None, 48000, 2, 48000, "24", "PCM_24", 1.0, status="OK")
+        tc.processor_results["bimodal_normalize"] = ProcessorResult(
+            "bimodal_normalize", gain_db, "Auto (Peak)", "peak",
+            {"fader_offset": -gain_db, "detected_peak_db": pk_db, "detected_rms_db": rms_db, "governing": "Peak"},
+        )
+        tracks.append(tc)
+
+    ws.session = SessionContext(
+        tracks=tracks, output_tracks=tracks, config=ws.flat_config(),
+        processors=[PeakCappedRmsProcessor()], gain_staging_mode=GAIN_STAGING_PRESERVE_MIX,
+    )
+    ctrl = SessionConfigController(ws, _StubShell())  # type: ignore[arg-type]
+    try:
+        ctrl.init_session_config()
+        # 1. Untouched legacy_p100 session stays on P100 (0 auto-outliers)
+        assert ws.flat_config()["_rebalance_solver_mode"] == "legacy_p100"
+        assert ws.flat_config()["fader_rebalance_mode"] == FADER_REBALANCE_P100
+
+        # 2. Switching Phase 3 toolbar to P95 migrates legacy baseline -> v13 and detects Vocoder_01 as outlier
+        ctrl.set_rebalance_mode_override(FADER_REBALANCE_P95)
+        assert ws.rebalance_baseline_token is None
+        assert ws.flat_config()["_rebalance_solver_mode"] == "v13"
+        assert ws.flat_config()["fader_headroom_mode"] == HEADROOM_MODE_AUTO_BALANCED
+        ws.session.config = {**ws.flat_config(), "_fader_ceiling_db": 6.0}
+        apply_group_gains(ws.session, linked_groups=None, headroom_db=8.0, anchor=None, allow_disk_reload=False)
+        assert "Vocoder_01.wav" in ws.session.gain_staging["bimodal_normalize"].rebalance_outlier_tracks
+
+        # 3. Revert to Preset also clears legacy baseline back to active preset's v13 Ride-Room profile
+        ws.set_legacy_rebalance_baseline("legacy_p100")
+        ctrl.init_session_config()
+        ctrl.on_session_config_reset()
+        assert ws.rebalance_baseline_token is None
+        assert ws.flat_config()["_rebalance_solver_mode"] == "v13"
+        assert ws.flat_config()["fader_rebalance_mode"] == FADER_REBALANCE_P95
+
+        # 4. Direct apply_group_gains with legacy_p100 solver token + explicit P90 no longer forces P100
+        ws.session.config = {
+            **default_config(), "_fader_ceiling_db": 6.0,
+            "_rebalance_solver_mode": "legacy_p100", "fader_rebalance_mode": FADER_REBALANCE_P90,
+        }
+        apply_group_gains(ws.session, linked_groups=None, headroom_db=8.0, anchor=None, allow_disk_reload=False)
+        assert "Vocoder_01.wav" in ws.session.gain_staging["bimodal_normalize"].rebalance_outlier_tracks
+    finally:
+        ctrl.page.deleteLater()
+        ctrl.deleteLater()
+
+
+def test_legacy_custom_headroom_edit_preserves_custom_mode_and_v12_override_toolbar_migrates() -> None:
+    """Editing Custom headroom on recalled legacy keeps Custom enabled; toolbar P95 migrates v12 w/ P90 override."""
+    from sessionpreplib.config import FADER_REBALANCE_P90
+    from sessionprepgui.analysis.config_controller import SessionConfigController
+    from sessionprepgui.state import WorkspaceState
+
+    _qapp()
+    ws = WorkspaceState()
+
+    class _StubShell:
+        def show_status(self, _msg: str, _timeout: int = 0) -> None:
+            return None
+
+        def dialog_parent(self) -> Any:
+            return None
+
+        def is_phase_enabled(self, _phase: int) -> bool:
+            return False
+
+    ws.session = SessionContext(
+        tracks=[], output_tracks=[], config=ws.flat_config(),
+        processors=[PeakCappedRmsProcessor()], gain_staging_mode=GAIN_STAGING_PRESERVE_MIX,
+    )
+    ctrl = SessionConfigController(ws, _StubShell())  # type: ignore[arg-type]
+    try:
+        # 1. Editing Custom headroom (dB) on recalled legacy_p100 migrates to v13 while keeping Custom mode enabled
+        ws.set_legacy_rebalance_baseline("legacy_p100")
+        ctrl.init_session_config()
+        ctrl.on_session_config_value_changed("analysis.fader_headroom_db", 5.5)
+        assert ws.rebalance_baseline_token is None
+        eff = ws.effective_session_config()["analysis"]
+        assert eff["fader_headroom_mode"] == HEADROOM_MODE_CUSTOM
+        assert eff["fader_headroom_db"] == pytest.approx(5.5)
+
+        # 2. Recalled legacy_v12 with saved override P90 migrates cleanly when toolbar selects P95
+        ws.session_overrides.clear()
+        ws.set_legacy_rebalance_baseline("legacy_v12")
+        ws.session_overrides["analysis.fader_rebalance_mode"] = FADER_REBALANCE_P90
+        ctrl.init_session_config()
+        ctrl.set_rebalance_mode_override(FADER_REBALANCE_P95)
+        assert ws.rebalance_baseline_token is None
+        assert ws.flat_config()["_rebalance_solver_mode"] == "v13"
+        assert ws.flat_config()["fader_rebalance_mode"] == FADER_REBALANCE_P95
+    finally:
+        ctrl.page.deleteLater()
+        ctrl.deleteLater()

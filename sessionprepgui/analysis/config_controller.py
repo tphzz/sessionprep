@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
 from sessionpreplib.config import (
     ConfigChangeImpact,
     FADER_REBALANCE_P95,
+    HEADROOM_MODE_CUSTOM,
     VALID_FADER_REBALANCE_MODES,
     classify_structured_config_change,
     resolve_session_config,
@@ -57,6 +58,16 @@ from .analysis_controller import repair_settings_can_apply
 
 if TYPE_CHECKING:
     from PySide6.QtWidgets import QTabWidget
+
+
+_V13_MIGRATION_PATHS: frozenset[str] = frozenset({
+    "analysis.fader_headroom_mode",
+    "analysis.fader_headroom_db",
+    "analysis.fader_rebalance_mode",
+    "analysis.fader_outlier_headroom_db",
+    "analysis.fader_rebalance_outlier_relax",
+    "analysis.fader_strict_bus_relaxation",
+})
 
 
 class _ResponsiveSessionConfigHeader(QWidget):
@@ -449,6 +460,8 @@ class SessionConfigController(QObject):
     def on_session_config_reset(self) -> None:
         old_config = self._state.effective_session_config()
         self._state.session_overrides.clear()
+        if self._state.rebalance_baseline_token is not None:
+            self._state.set_legacy_rebalance_baseline(None)
         preset = self._state.session_baseline_preset()
         self.load_session_widgets(preset)
         self.refresh_effective_config(classify_structured_config_change(old_config, preset))
@@ -509,10 +522,17 @@ class SessionConfigController(QObject):
         old_config = self._state.effective_session_config()
         migrating_v13 = (
             self._state.rebalance_baseline_token is not None
-            and path in ("analysis.fader_headroom_mode", "analysis.fader_strict_bus_relaxation")
+            and path in _V13_MIGRATION_PATHS
         )
         base_preset = self._state.active_preset() if migrating_v13 else self._state.session_baseline_preset()
+        preserve_custom = (
+            migrating_v13
+            and path == "analysis.fader_headroom_db"
+            and old_config.get("analysis", {}).get("fader_headroom_mode") == HEADROOM_MODE_CUSTOM
+        )
         candidate_overrides = {**self._state.session_overrides, path: value}
+        if preserve_custom:
+            candidate_overrides["analysis.fader_headroom_mode"] = HEADROOM_MODE_CUSTOM
         candidate_cfg = resolve_session_config(base_preset, candidate_overrides)
         errs = validate_structured_config(candidate_cfg)
         if errs:
@@ -520,9 +540,19 @@ class SessionConfigController(QObject):
             return
         if migrating_v13:
             self._state.set_legacy_rebalance_baseline(None)
-        self._state.session_overrides[path] = value
-        if migrating_v13:
+            if preserve_custom:
+                if _config_section_values(base_preset, "analysis").get("fader_headroom_mode") == HEADROOM_MODE_CUSTOM:
+                    self._state.session_overrides.pop("analysis.fader_headroom_mode", None)
+                else:
+                    self._state.session_overrides["analysis.fader_headroom_mode"] = HEADROOM_MODE_CUSTOM
+            sec, key = path.rsplit(".", 1)
+            if _config_section_values(base_preset, sec).get(key) == value:
+                self._state.session_overrides.pop(path, None)
+            else:
+                self._state.session_overrides[path] = value
             self.load_session_widgets(self._state.effective_session_config())
+        else:
+            self._state.session_overrides[path] = value
         self.apply_session_config_edit(old_config)
         if migrating_v13:
             self._shell.show_status("Migrated recalled session to v13 fader placement; updated live.")
@@ -666,6 +696,15 @@ class SessionConfigController(QObject):
         norm = str(mode or "").strip().lower()
         if norm not in VALID_FADER_REBALANCE_MODES:
             return
+        migrated_v13 = False
+        recalled_mode = str(
+            self._state.effective_session_config()
+            .get("analysis", {})
+            .get("fader_rebalance_mode", FADER_REBALANCE_P95)
+        )
+        if self._state.rebalance_baseline_token is not None and norm != recalled_mode:
+            self._state.set_legacy_rebalance_baseline(None)
+            migrated_v13 = True
         baseline = str(
             self._state.session_baseline_preset()
             .get("analysis", {})
@@ -679,6 +718,8 @@ class SessionConfigController(QObject):
             self.load_session_widgets(self._state.effective_session_config())
             self.refresh_dirty_indicators()
         self.rebalance_config_changed.emit()
+        if migrated_v13:
+            self._shell.show_status("Migrated recalled session to v13 fader placement; updated live.")
 
     def refresh_config_changed_display(self) -> None:
         if self._state.session:

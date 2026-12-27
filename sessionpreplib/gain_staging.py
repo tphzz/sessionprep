@@ -557,8 +557,8 @@ def _rebalance_legacy(
     opts: _RebalanceOptions,
     band: _RebalanceBand,
 ) -> GainStagingSummary:
-    eff_mode = FADER_REBALANCE_P100 if opts.solver_mode == "legacy_p100" else opts.rebalance_mode
-    relax_on = False if opts.solver_mode == "legacy_p100" else opts.outlier_relax_enabled
+    eff_mode = opts.rebalance_mode
+    relax_on = opts.outlier_relax_enabled
     eff_opts = _RebalanceOptions(
         opts.proc_id, opts.ceiling, opts.headroom_mode, opts.headroom_db,
         eff_mode, opts.outlier_headroom_db, relax_on, opts.strict_bus_relaxation,

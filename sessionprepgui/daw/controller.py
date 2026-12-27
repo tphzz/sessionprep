@@ -281,9 +281,10 @@ class SessionAssemblyController(QObject):
 
     @Slot()
     def on_outlier_override_changed(self) -> None:
-        """Refresh leaf Outlier checkboxes immediately and mark Signal Flow stale if track gains changed."""
-        self.signal_flow_ctrl.refresh_leaf_metadata()
+        """Mark Signal Flow stale on outlier toggle; avoid redundant synchronous table rebuild when auto-refreshing."""
         self.mark_signal_flow_stale(reason="track_gains")
+        if not self.signal_flow_ctrl.is_auto_refresh_pending() and not self.signal_flow_ctrl.is_running():
+            self.signal_flow_ctrl.refresh_leaf_metadata()
 
     @Slot()
     def on_prepare_state_changed(self) -> None:

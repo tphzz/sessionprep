@@ -61,6 +61,7 @@ from .signal_flow_leaf import (
     is_graph_unity_mode,
     is_leaf_inactive_class,
     lookup_leaf_meta,
+    resolve_graph_headroom_context,
     resolve_leaf_governing,
     resolve_leaf_in_levels,
     resolve_leaf_pre_gain,
@@ -1210,6 +1211,7 @@ class SignalFlowGraphView(QWidget):
         self._layout = compute_signal_flow_graph_layout(graph_dict, active_only=active_only)
         conv = str(graph_dict.get("dbfs_convention", "standard"))
         shift_summary = resolve_tier0_shift_summary(graph_dict, gain_mode)
+        ceil_db, hm_mode, hr_db, max_spread = resolve_graph_headroom_context(graph_dict, daw_mode)
         render_ctx = LeafRenderContext(
             daw_mode=daw_mode,
             gain_mode=gain_mode,
@@ -1221,6 +1223,10 @@ class SignalFlowGraphView(QWidget):
             ignore_balance=is_graph_unity_mode(graph_dict, gain_mode),
             leaf_shift_db=shift_summary.total_uniform_shift_db,
             shift_summary=shift_summary,
+            fader_ceiling_db=ceil_db,
+            headroom_mode=hm_mode,
+            fader_headroom_db=hr_db,
+            max_balance_spread_db=max_spread,
         )
         self._rebuild_scene(graph_dict, self._layout, render_ctx, leaf_meta)
         self._populate_cut_legend(graph_dict)

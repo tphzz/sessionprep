@@ -25,45 +25,64 @@ class HostControlGrid:
     step_den: int = 10
     explicit_values: tuple[float, ...] | None = None
     tie_mode: str = "down"  # "down" | "nearest_even" | "up"
+    _step_frac: Fraction = field(init=False, repr=False, compare=False)
+    _step_f: float = field(init=False, repr=False, compare=False)
+    _lo_tick: int = field(init=False, repr=False, compare=False)
+    _hi_tick: int = field(init=False, repr=False, compare=False)
+    _sorted_exp: tuple[float, ...] = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        step = Fraction(self.step_num, self.step_den)
+        object.__setattr__(self, "_step_frac", step)
+        object.__setattr__(self, "_step_f", self.step_num / self.step_den)
+        if self.explicit_values is not None:
+            exp = tuple(
+                sorted(v for v in self.explicit_values if self.min_db - _GRID_EPS <= v <= self.max_db + _GRID_EPS)
+            )
+            object.__setattr__(self, "_sorted_exp", exp)
+            object.__setattr__(self, "_lo_tick", 0)
+            object.__setattr__(self, "_hi_tick", -1)
+        else:
+            object.__setattr__(self, "_sorted_exp", ())
+            lo_t = math.ceil(Fraction(str(round(self.min_db, 9))) / step)
+            hi_t = math.floor(Fraction(str(round(self.max_db, 9))) / step)
+            object.__setattr__(self, "_lo_tick", lo_t)
+            object.__setattr__(self, "_hi_tick", hi_t)
 
     @property
     def step_fraction(self) -> Fraction:
-        return Fraction(self.step_num, self.step_den)
+        return self._step_frac
 
     def _sorted_explicit(self) -> tuple[float, ...]:
-        assert self.explicit_values is not None
-        return tuple(sorted(v for v in self.explicit_values if self.min_db - _GRID_EPS <= v <= self.max_db + _GRID_EPS))
+        return self._sorted_exp
 
     def _tick_bounds(self) -> tuple[int, int]:
-        step = self.step_fraction
-        lo_t = math.ceil(Fraction(str(round(self.min_db, 9))) / step)
-        hi_t = math.floor(Fraction(str(round(self.max_db, 9))) / step)
-        return lo_t, hi_t
+        return self._lo_tick, self._hi_tick
 
     def _from_tick(self, tick: int) -> float:
-        return float(tick * self.step_fraction)
+        return (tick * self.step_num) / self.step_den
 
     def floor_value(self, target_db: float) -> float | None:
         """Largest legal grid value <= target_db."""
         if self.explicit_values is not None:
-            vals = [v for v in self._sorted_explicit() if v <= target_db + _GRID_EPS]
+            vals = [v for v in self._sorted_exp if v <= target_db + _GRID_EPS]
             return vals[-1] if vals else None
-        lo_t, hi_t = self._tick_bounds()
+        lo_t, hi_t = self._lo_tick, self._hi_tick
         if lo_t > hi_t:
             return None
-        t = math.floor((target_db + _GRID_EPS) / float(self.step_fraction))
-        return None if t < lo_t else self._from_tick(min(hi_t, t))
+        t = math.floor((target_db + _GRID_EPS) / self._step_f)
+        return None if t < lo_t else ((min(hi_t, t) * self.step_num) / self.step_den)
 
     def ceil_value(self, target_db: float) -> float | None:
         """Smallest legal grid value >= target_db."""
         if self.explicit_values is not None:
-            vals = [v for v in self._sorted_explicit() if v >= target_db - _GRID_EPS]
+            vals = [v for v in self._sorted_exp if v >= target_db - _GRID_EPS]
             return vals[0] if vals else None
-        lo_t, hi_t = self._tick_bounds()
+        lo_t, hi_t = self._lo_tick, self._hi_tick
         if lo_t > hi_t:
             return None
-        t = math.ceil((target_db - _GRID_EPS) / float(self.step_fraction))
-        return None if t > hi_t else self._from_tick(max(lo_t, t))
+        t = math.ceil((target_db - _GRID_EPS) / self._step_f)
+        return None if t > hi_t else ((max(lo_t, t) * self.step_num) / self.step_den)
 
     def nearest_value(self, target_db: float) -> float | None:
         """Nearest legal grid value using the grid's deterministic tie-breaking rule."""
@@ -87,34 +106,35 @@ class HostControlGrid:
     def neighbors(self, target_db: float, *, radius: int = 2) -> tuple[float, ...]:
         """Return sorted legal grid values near *target_db* within *radius* ticks."""
         if self.explicit_values is not None:
-            vals = self._sorted_explicit()
+            vals = self._sorted_exp
             if not vals:
                 return ()
             ranked = sorted(vals, key=lambda v: (abs(v - target_db), v))
             return tuple(sorted(set(ranked[: max(2, 2 * radius + 1)])))
-        lo_t, hi_t = self._tick_bounds()
+        lo_t, hi_t = self._lo_tick, self._hi_tick
         if lo_t > hi_t:
             return ()
-        center = round(target_db / float(self.step_fraction))
+        center = round(target_db / self._step_f)
         a = max(lo_t, center - radius)
         b = min(hi_t, center + radius)
-        out = [self._from_tick(t) for t in range(a, b + 1)]
-        if not out:
-            out.append(self._from_tick(max(lo_t, min(hi_t, center))))
-        return tuple(out)
+        sn, sd = self.step_num, self.step_den
+        if a <= b:
+            return tuple((t * sn) / sd for t in range(a, b + 1))
+        return ((max(lo_t, min(hi_t, center)) * sn) / sd,)
 
     def exact_tick(self, value_db: float) -> Fraction | None:
         """Return exact rational dB representation if *value_db* lies on this grid."""
         if value_db < self.min_db - _GRID_EPS or value_db > self.max_db + _GRID_EPS:
             return None
         if self.explicit_values is not None:
-            for v in self._sorted_explicit():
+            for v in self._sorted_exp:
                 if abs(v - value_db) <= _GRID_EPS:
                     return Fraction(str(round(v, 9)))
             return None
-        step = self.step_fraction
-        exact = round(value_db / float(step)) * step
-        return exact if abs(float(exact) - value_db) <= _GRID_EPS else None
+        k = round(value_db / self._step_f)
+        if abs((k * self.step_num) / self.step_den - value_db) <= _GRID_EPS:
+            return k * self._step_frac
+        return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -831,6 +851,42 @@ def _realize_cut_nodes_exact(
     return local_map
 
 
+def _is_partial_cut_pruned(
+    best_key: tuple[float, float, float, float, float, float] | None,
+    p_anc: float,
+    p_sf: float,
+    p_loss: float,
+) -> bool:
+    if best_key is None:
+        return False
+    b_anc, b_sf, b_spr, b_loss, _, _ = best_key
+    if p_anc > b_anc + 1e-7:
+        return True
+    anc_ge = b_anc == 0.0 or p_anc >= b_anc + 1e-9
+    if anc_ge and p_sf > b_sf + 1e-7:
+        return True
+    sf_ge = b_sf == 0.0 or p_sf >= b_sf + 1e-9
+    return anc_ge and sf_ge and b_spr <= 1e-9 and p_loss > b_loss + 1e-7
+
+
+def _realize_cut_with_shortfall(
+    cut_nodes: Sequence[DiscreteNodeSpec],
+    phi_c: float,
+    chosen_phi: Mapping[int, float],
+    continuous_potentials: Mapping[int, float],
+    *,
+    allow_ride_room_excess: bool,
+) -> tuple[dict[str, NodeRoundingAccounting], float] | None:
+    local_map = _realize_cut_nodes_exact(
+        cut_nodes, phi_c, chosen_phi, continuous_potentials,
+        allow_ride_room_excess=allow_ride_room_excess,
+    )
+    if local_map is None:
+        return None
+    d_sf = sum(nd.weight * local_map[nd.node_id].ride_room_shortfall_db for nd in cut_nodes)
+    return local_map, d_sf
+
+
 def _try_exact_common_potentials(
     ctx: _DiscreteSearchCtx,
     *,
@@ -841,12 +897,20 @@ def _try_exact_common_potentials(
     for nd in ctx.nodes:
         nodes_by_cut.setdefault(nd.out_cut, []).append(nd)
     cut_ids = sorted(nodes_by_cut.keys())
+    in_cuts_by_cut = {
+        c: tuple(sorted({nd.in_cut for nd in nodes_by_cut[c] if nd.in_cut is not None}))
+        for c in cut_ids
+    }
+    scoring_by_cut = {c: tuple(nd for nd in nodes_by_cut[c] if nd.scoring) for c in cut_ids}
     stage = "exact_common_excess" if allow_ride_room_excess else "exact_common_preferred"
     best: tuple[tuple[float, float, float, float, float, float], DiscreteSolveResult] | None = None
     chosen_phi: dict[int, float] = {}
     chosen_acc: dict[str, NodeRoundingAccounting] = {}
+    cands_memo: dict[tuple[int, tuple[float, ...]], tuple[tuple[float, ...], bool]] = {}
+    real_memo: dict[tuple[int, float, tuple[float, ...]], tuple[dict[str, NodeRoundingAccounting], float] | None] = {}
+    loss_memo: dict[tuple[int, float], float] = {}
 
-    def _dfs(c_idx: int) -> None:
+    def _dfs(c_idx: int, p_anc: float, p_sf: float, p_loss: float) -> None:
         nonlocal best
         if ctx.explored >= ctx.max_states:
             ctx.truncated = True
@@ -860,30 +924,46 @@ def _try_exact_common_potentials(
                 best = scored
             return
         c = cut_ids[c_idx]
-        upstream = {**ctx.continuous_potentials, **chosen_phi}
-        cands, was_trunc = _candidate_cut_targets(
-            nodes_by_cut[c],
-            ctx.continuous_potentials.get(c, 0.0),
-            upstream,
-            anchor_val=ctx.cut_anchors.get(c),
-            output_cap=ctx.output_caps_by_cut.get(c),
-        )
+        up_key = tuple(chosen_phi.get(ic, ctx.continuous_potentials.get(ic, 0.0)) for ic in in_cuts_by_cut[c])
+        cached_cands = cands_memo.get((c, up_key))
+        if cached_cands is None:
+            cached_cands = _candidate_cut_targets(
+                nodes_by_cut[c], ctx.continuous_potentials.get(c, 0.0), {**ctx.continuous_potentials, **chosen_phi},
+                anchor_val=ctx.cut_anchors.get(c), output_cap=ctx.output_caps_by_cut.get(c),
+            )
+            cands_memo[(c, up_key)] = cached_cands
+        cands, was_trunc = cached_cands
         if was_trunc:
             ctx.truncated = True
+        anc_c = ctx.cut_anchors.get(c)
         for phi_c in cands:
+            n_anc = p_anc + (abs(phi_c - anc_c) if anc_c is not None else 0.0)
+            d_loss = loss_memo.get((c, phi_c))
+            if d_loss is None:
+                d_loss = sum(nd.weight * huber_loss(nd.raw_fader_db + phi_c, nd.ceiling_db) for nd in scoring_by_cut[c])
+                loss_memo[(c, phi_c)] = d_loss
+            n_loss = p_loss + d_loss
+            if _is_partial_cut_pruned(best[0] if best is not None else None, n_anc, p_sf, n_loss):
+                continue
             chosen_phi[c] = phi_c
-            local_map = _realize_cut_nodes_exact(
-                nodes_by_cut[c], phi_c, chosen_phi, ctx.continuous_potentials,
-                allow_ride_room_excess=allow_ride_room_excess,
-            )
-            if local_map is not None:
-                chosen_acc.update(local_map)
-                _dfs(c_idx + 1)
-                for nid in local_map:
-                    chosen_acc.pop(nid, None)
+            rkey = (c, phi_c, up_key)
+            if rkey not in real_memo:
+                real_memo[rkey] = _realize_cut_with_shortfall(
+                    nodes_by_cut[c], phi_c, chosen_phi, ctx.continuous_potentials,
+                    allow_ride_room_excess=allow_ride_room_excess,
+                )
+            real_entry = real_memo[rkey]
+            if real_entry is not None:
+                local_map, d_sf = real_entry
+                n_sf = p_sf + d_sf
+                if not _is_partial_cut_pruned(best[0] if best is not None else None, n_anc, n_sf, n_loss):
+                    chosen_acc.update(local_map)
+                    _dfs(c_idx + 1, n_anc, n_sf, n_loss)
+                    for nid in local_map:
+                        chosen_acc.pop(nid, None)
             chosen_phi.pop(c, None)
 
-    _dfs(0)
+    _dfs(0, 0.0, 0.0, 0.0)
     return best[1] if best is not None else None
 
 

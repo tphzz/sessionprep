@@ -4,11 +4,14 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+import hashlib
+import json
 import math
 import os
 from typing import Any
 
 from ..config import FADER_REBALANCE_P95
+from .cache import get_cached_v13_baseline, store_cached_v13_baseline
 from ..fader_taper import (
     BALANCE_SPREAD_LIMIT_DB,
     DRY_OUTPUT_PEAK_CAP_DB,
@@ -40,11 +43,15 @@ from .math import (
     compute_unconstrained_bus_gain,
     db_to_lin,
     normalize_track_buffer,
+    pan_gains,
     resample_if_needed,
     round_opt,
+    stereo_pan_matrix,
 )
 from .models import (
     MIN_SIGNAL_DB,
+    MIN_SIGNAL_LIN,
+    STREAM_METER_VERSION,
     HostGainLimits,
     LeafAudioInput,
     MixerTrack,
@@ -88,6 +95,7 @@ class V13RunnerInput:
     cfg: Mapping[str, Any]
     leaf_loader: Callable[[str], LeafAudioInput | None] | None = None
     leaf_filepaths: Mapping[str, str] = field(default_factory=dict)
+    leaf_file_signatures: Mapping[str, tuple[str, int, int] | None] | None = None
     dry_null_specs: tuple[StrictPhaseGroupSpec, ...] = ()
     streaming_budget: StreamingAnalysisBudget | None = None
     include_sends: bool = False
@@ -901,9 +909,96 @@ def extract_session_phase3_specs(
     return tuple(taps), tuple(strict_pairs), tuple(dn_specs)
 
 
+def _analytic_single_path_peak_db(
+    leaf: str,
+    bus: str,
+    stream_meas: Mapping[str, StreamedNodeMeasurement],
+    path_nodes: Sequence[str],
+    out_scales: Mapping[str, float],
+    inp: V13RunnerInput,
+) -> float | None:
+    sm = stream_meas.get(leaf)
+    if sm is None or sm.rms.has_non_finite or sm.rms.peak_db is None:
+        return None
+    ch = list(sm.rms.channel_peaks) if sm.rms.channel_peaks else [sm.rms.peak_linear]
+    for i in range(len(path_nodes) - 1):
+        u, v = path_nodes[i], path_nodes[i + 1]
+        sc = out_scales.get(u, 0.0)
+        if sc <= 0.0:
+            return None
+        tu, tv = inp.audio_tracks[u], inp.audio_tracks[v]
+        law = float(tu.pan_law_db) if (tu.pan_law_db is not None and math.isfinite(float(tu.pan_law_db))) else inp.pan_law_db
+        comp = inp.pan_law_comp if tu.pan_law_compensated is None else bool(tu.pan_law_compensated)
+        if tu.format == "Mono" and tv.format == "Mono":
+            ch = [ch[0] * sc]
+        elif tu.format == "Mono":
+            pl, pr = pan_gains(tu.pan_left, law, compensated=comp)
+            ch = [ch[0] * sc * abs(pl), ch[0] * sc * abs(pr)]
+        elif tv.format == "Mono":
+            return math.nan  # Stereo->Mono fold depends on L/R phase; fall back to streaming
+        else:
+            ll, lr, rl, rr = stereo_pan_matrix(tu, law, compensated=comp)
+            if abs(lr) > 1e-9 or abs(rl) > 1e-9 or len(ch) < 2:
+                return math.nan  # Cross-channel mix depends on L/R phase; fall back to streaming
+            ch = [ch[0] * sc * abs(ll), ch[1] * sc * abs(rr)]
+    pk_lin = max(ch, default=0.0)
+    return float(20.0 * math.log10(pk_lin)) if pk_lin > MIN_SIGNAL_LIN else None
+
+
+def _resolve_analytic_mixed_peaks(
+    selected_leaves: Sequence[str],
+    mixed_buses: set[str],
+    stream_meas: Mapping[str, StreamedNodeMeasurement],
+    main_in: Mapping[str, list[str]],
+    out_scales: Mapping[str, float],
+    inp: V13RunnerInput,
+) -> tuple[dict[str, dict[str, float]], list[str], set[str]]:
+    peaks: dict[str, dict[str, float]] = {b: {} for b in mixed_buses}
+    stream_leaves: list[str] = []
+    stream_buses: set[str] = set()
+    for lf in sorted(selected_leaves):
+        cnt: dict[str, int] = {lf: 1}
+        parent: dict[str, str] = {}
+        for nm in inp.order:
+            if nm == lf:
+                continue
+            preds = [p for p in main_in.get(nm, ()) if cnt.get(p, 0) > 0 and out_scales.get(p, 0.0) > 0.0]
+            if not preds:
+                continue
+            tot = sum(cnt[p] for p in preds)
+            cnt[nm] = tot
+            if tot == 1:
+                parent[nm] = preds[0]
+        need_stream = False
+        for b in mixed_buses:
+            c = cnt.get(b, 0)
+            if c == 0:
+                continue
+            if c == 1 and not inp.include_sends:
+                chain = [b]
+                cur = b
+                while cur != lf and cur in parent:
+                    cur = parent[cur]
+                    chain.append(cur)
+                chain.reverse()
+                pk = _analytic_single_path_peak_db(lf, b, stream_meas, chain, out_scales, inp)
+                if pk is not None and math.isnan(pk):
+                    need_stream = True
+                    stream_buses.add(b)
+                elif pk is not None:
+                    peaks[b][lf] = pk
+            else:
+                need_stream = True
+                stream_buses.add(b)
+        if need_stream:
+            stream_leaves.append(lf)
+    return peaks, stream_leaves, stream_buses
+
+
 def _compute_streamed_mixed_bus_peaks(
     analyzer: StreamingDagAnalyzer,
-    sources: Mapping[str, BlockStreamSource],
+    ensure_sources: Callable[[], dict[str, BlockStreamSource]],
+    stream_meas: Mapping[str, StreamedNodeMeasurement],
     baseline: dict[str, BaselineNodeMetrics],
     node_ref: Mapping[str, tuple[float, float]],
     main_in: Mapping[str, list[str]],
@@ -922,10 +1017,17 @@ def _compute_streamed_mixed_bus_peaks(
     }
     if not mixed_buses:
         return
-    peaks_by_bus = analyzer.stream_coherent_leaf_peaks(
-        sources, sorted(selected_leaves), mixed_buses,
-        node_ref_gains=node_ref, diagnostics=diagnostics,
+    out_scales = analyzer._compute_out_scales(dict(node_ref))
+    peaks_by_bus, stream_leaves, stream_buses = _resolve_analytic_mixed_peaks(
+        sorted(selected_leaves), mixed_buses, stream_meas, main_in, out_scales, inp,
     )
+    if stream_leaves and stream_buses:
+        streamed = analyzer.stream_coherent_leaf_peaks(
+            ensure_sources(), stream_leaves, stream_buses,
+            node_ref_gains=node_ref, diagnostics=diagnostics,
+        )
+        for b, cmap in streamed.items():
+            peaks_by_bus.setdefault(b, {}).update(cmap)
     for b, cmap in peaks_by_bus.items():
         if cmap:
             m = baseline[b]
@@ -1049,6 +1151,62 @@ def _resum_send_targets_realized(
     _reevaluate_stem_prints_after_resum(inp, outcome)
 
 
+def _build_v13_baseline_cache_key(
+    inp: V13RunnerInput,
+    node_ref: Mapping[str, tuple[float, float]],
+    tp_nodes: set[str],
+    leaf_cached_tp: Mapping[str, float],
+) -> str | None:
+    if inp.leaf_map or inp.streaming_budget is not None or not inp.leaf_file_signatures:
+        return None
+    sigs_lc = {str(k).lower(): v for k, v in inp.leaf_file_signatures.items()}
+    leaf_names = [
+        nm for nm in inp.order
+        if inp.audio_tracks[nm].track_type in ("Audio", "Instrument")
+        and (nm.lower() in inp.leaf_filepaths or nm.lower() in inp.gains_map)
+    ]
+    if any(sigs_lc.get(nm.lower()) is None for nm in leaf_names):
+        return None
+    node_rows = [
+        [
+            nm, inp.audio_tracks[nm].track_type, inp.audio_tracks[nm].format,
+            _finite_or_none(inp.audio_tracks[nm].pan_left), _finite_or_none(inp.audio_tracks[nm].pan_right),
+            _finite_or_none(inp.audio_tracks[nm].stereo_balance),
+            bool(inp.nodes[nm].is_muted), bool(inp.nodes[nm].is_inactive), bool(inp.nodes[nm].is_parallel_parked),
+            _finite_or_none(inp.nodes[nm].vca_offset_db),
+            _finite_or_none(inp.audio_tracks[nm].pan_law_db), inp.audio_tracks[nm].pan_law_compensated,
+            [_finite_or_none(node_ref[nm][0]), _finite_or_none(node_ref[nm][1])],
+            nm in tp_nodes, _finite_or_none(leaf_cached_tp.get(nm)),
+        ]
+        for nm in inp.order
+    ]
+    edge_rows = sorted(
+        (e.source, e.target, e.kind, e.send_slot, _finite_or_none(e.send_volume_db), bool(e.is_pre_fader))
+        for e in inp.edges
+    )
+    cfg_keys = ("window", "stereo_mode", "gate_relative_db", "rms_anchor", "rms_percentile", "dbfs_convention", "silence_threshold")
+    payload = {
+        "v": 1, "meter_v": STREAM_METER_VERSION, "sr": int(inp.session_sr),
+        "pan_law": _finite_or_none(inp.pan_law_db), "pan_comp": bool(inp.pan_law_comp),
+        "include_sends": bool(inp.include_sends), "par_inf": _finite_or_none(inp.limits.parallel_inf_db),
+        "tp_cfg": [_finite_or_none(inp.placement_cfg.target_peak_db), _finite_or_none(inp.placement_cfg.target_rms_db)],
+        "cfg": {k: inp.cfg.get(k) for k in cfg_keys},
+        "nodes": node_rows, "edges": edge_rows,
+        "files": sorted((nm.lower(), list(sig)) for nm in leaf_names if (sig := sigs_lc[nm.lower()]) is not None),
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def _collect_leaf_cached_tp(inp: V13RunnerInput) -> dict[str, float]:
+    out: dict[str, float] = {}
+    for nm in inp.order:
+        if inp.audio_tracks[nm].track_type in ("Audio", "Instrument"):
+            tp = _finite_or_none((inp.leaf_metadata.get(nm.lower()) or inp.leaf_metadata.get(nm) or {}).get("source_true_peak_db"))
+            if tp is not None:
+                out[nm] = tp
+    return out
+
+
 def run_v13_signal_flow(inp: V13RunnerInput) -> V13RunnerResult:
     """Execute single-pass block-streamed baseline, DAG-cut placement, and selective verification."""
     main_in: dict[str, list[str]] = {n: [] for n in inp.order}
@@ -1059,61 +1217,71 @@ def run_v13_signal_flow(inp: V13RunnerInput) -> V13RunnerResult:
             main_in[e.target].append(e.source)
 
     sources: dict[str, BlockStreamSource] = {}
+    sources_opened = False
+    leaf_gains: dict[str, tuple[float, ...]] = {}
+    had_missing = False
+
+    def _ensure_sources() -> dict[str, BlockStreamSource]:
+        nonlocal sources_opened, leaf_gains, had_missing
+        if not sources_opened:
+            leaf_gains, had_missing = _open_leaf_stream_sources(inp, sources)
+            sources_opened = True
+        return sources
+
     try:
-        leaf_gains, had_missing = _open_leaf_stream_sources(inp, sources)
-        node_ref, leaf_resolved = _build_node_ref_gains(inp, leaf_gains)
-        vca_map = {nm: inp.nodes[nm].vca_offset_db for nm in inp.order}
-        inact = {
-            nm for nm in inp.order
-            if inp.nodes[nm].is_muted or inp.nodes[nm].is_inactive or inp.nodes[nm].is_parallel_parked
-        }
+        leaf_cached_tp = _collect_leaf_cached_tp(inp)
         tap_nodes = {t[0] for t in inp.placement_cfg.stem_print_taps}
         tp_nodes = {
             nm for nm in inp.order
-            if (not main_out.get(nm))
-            or nm in inp.terminal_nodes
-            or nm in tap_nodes
+            if (not main_out.get(nm)) or nm in inp.terminal_nodes or nm in tap_nodes
             or inp.audio_tracks[nm].track_type in ("RoutingFolder", "Aux", "Master")
-            or (
-                inp.audio_tracks[nm].track_type in ("Audio", "Instrument")
-                and _finite_or_none((inp.leaf_metadata.get(nm.lower()) or {}).get("source_true_peak_db")) is None
-            )
+            or (inp.audio_tracks[nm].track_type in ("Audio", "Instrument") and nm not in leaf_cached_tp)
         }
+        vca_map = {nm: inp.nodes[nm].vca_offset_db for nm in inp.order}
+        inact = {nm for nm in inp.order if inp.nodes[nm].is_muted or inp.nodes[nm].is_inactive or inp.nodes[nm].is_parallel_parked}
         analyzer = StreamingDagAnalyzer(
             inp.order, inp.edges, inp.audio_tracks,
             session_sr=inp.session_sr, pan_law_db=inp.pan_law_db, pan_law_comp=inp.pan_law_comp,
-            limits=inp.limits, cfg=inp.cfg,
-            target_peak_db=inp.placement_cfg.target_peak_db,
-            target_rms_db=inp.placement_cfg.target_rms_db,
-            max_gain_db=inp.placement_cfg.max_gain_db,
-            budget=inp.streaming_budget, vca_offsets_db=vca_map, inactive_nodes=inact,
-            include_sends=inp.include_sends,
+            limits=inp.limits, cfg=inp.cfg, target_peak_db=inp.placement_cfg.target_peak_db,
+            target_rms_db=inp.placement_cfg.target_rms_db, max_gain_db=inp.placement_cfg.max_gain_db,
+            budget=inp.streaming_budget, vca_offsets_db=vca_map, inactive_nodes=inact, include_sends=inp.include_sends,
         )
-        stream_res = analyzer.run_baseline(
-            sources, node_ref_gains=node_ref, measure_tp_nodes=tp_nodes,
-            progress_cb=inp.progress_cb, cancel_cb=inp.cancel_cb,
-        )
-        baseline = _build_baseline_from_stream(inp, stream_res.measurements, node_ref, leaf_resolved, sources)
-        _compute_streamed_mixed_bus_peaks(analyzer, sources, baseline, node_ref, main_in, inp, stream_res.diagnostics)
+        provisional_gains = {nm: inp.gains_map.get(nm.lower(), (0.0, 0.0, 0.0, 0.0)) for nm in inp.order if inp.audio_tracks[nm].track_type in ("Audio", "Instrument")}
+        node_ref, leaf_resolved = _build_node_ref_gains(inp, provisional_gains)
+        b_key = _build_v13_baseline_cache_key(inp, node_ref, tp_nodes, leaf_cached_tp)
+        cached_bl = get_cached_v13_baseline(b_key) if b_key is not None else None
+        if cached_bl is not None:
+            stream_meas, s_diag = cached_bl
+            leaf_gains = provisional_gains
+            present_sources: Mapping[str, Any] = {nm: True for nm in inp.order if inp.audio_tracks[nm].track_type in ("Audio", "Instrument") and (nm.lower() in inp.leaf_filepaths or nm.lower() in inp.gains_map)}
+        else:
+            _ensure_sources()
+            node_ref, leaf_resolved = _build_node_ref_gains(inp, leaf_gains)
+            stream_res = analyzer.run_baseline(
+                sources, node_ref_gains=node_ref, measure_tp_nodes=tp_nodes,
+                leaf_cached_tp_db=leaf_cached_tp, progress_cb=inp.progress_cb, cancel_cb=inp.cancel_cb,
+            )
+            stream_meas, s_diag = stream_res.measurements, stream_res.diagnostics
+            present_sources = sources
+            if b_key is not None and not had_missing and not any(m.rms.has_non_finite for m in stream_meas.values()):
+                store_cached_v13_baseline(b_key, stream_meas, s_diag)
+        baseline = _build_baseline_from_stream(inp, stream_meas, node_ref, leaf_resolved, present_sources)
+        _compute_streamed_mixed_bus_peaks(analyzer, _ensure_sources, stream_meas, baseline, node_ref, main_in, inp, s_diag)
         outcome = solve_dag_fader_placement(
             inp.order, inp.edges, inp.audio_tracks, inp.nodes, baseline,
             terminal_nodes=inp.terminal_nodes, post_terminal_nodes=inp.post_terminal_nodes,
             trim_policy=inp.trim_policy, has_trim_capability=inp.has_trim_capability,
             limits=inp.limits, cfg=inp.placement_cfg,
         )
-        resummed = _resum_nonuniform_or_cancelled(
-            analyzer, sources, outcome, baseline, main_in, main_out, inp, stream_res.diagnostics,
-        )
+        resummed = _resum_nonuniform_or_cancelled(analyzer, _ensure_sources(), outcome, baseline, main_in, main_out, inp, s_diag) if _physical_nonuniform_nodes(inp, outcome, main_in, baseline, _realized_gains_map(inp, baseline)) else []
         if inp.include_sends:
-            _resum_send_targets_realized(analyzer, sources, outcome, baseline, main_out, inp, stream_res.diagnostics)
+            _resum_send_targets_realized(analyzer, _ensure_sources(), outcome, baseline, main_out, inp, s_diag)
         else:
             _eval_send_only_targets(inp, baseline)
         _check_leaf_reference_consistency(inp, leaf_gains, outcome)
-        _run_strict_dry_null_checks(analyzer, sources, outcome, node_ref, baseline, inp, stream_res.diagnostics)
-        return V13RunnerResult(
-            outcome=outcome, had_missing_leaf=had_missing,
-            resummed_nodes=resummed, streaming_diagnostics=stream_res.diagnostics,
-        )
+        if inp.dry_null_specs:
+            _run_strict_dry_null_checks(analyzer, _ensure_sources(), outcome, node_ref, baseline, inp, s_diag)
+        return V13RunnerResult(outcome=outcome, had_missing_leaf=had_missing, resummed_nodes=resummed, streaming_diagnostics=s_diag)
     finally:
         for src in sources.values():
             src.close()

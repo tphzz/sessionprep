@@ -1221,7 +1221,14 @@ class SignalFlowController(QObject):
         )
         self._panel.update_leaf_metadata(leaf_meta, unassigned, force_render=provenance_changed)
 
-    def _ensure_graph_displayed(self, dp_id: str, graph_dict: dict[str, Any], opts: dict[str, Any]) -> None:
+    def _ensure_graph_displayed(
+        self,
+        dp_id: str,
+        graph_dict: dict[str, Any],
+        opts: dict[str, Any],
+        *,
+        skip_metadata_rerender: bool = False,
+    ) -> None:
         staging_on = bool(opts.get("stage_bus_faders", True))
         shown_key = self._shown_graph_key(dp_id, opts, staging_on)
         if (
@@ -1233,7 +1240,7 @@ class SignalFlowController(QObject):
             self._show_panel_graph(dp_id, graph_dict, opts, staging_enabled=staging_on)
             self._last_shown_graph_ref = graph_dict
             self._last_shown_graph_key = shown_key
-        else:
+        elif not skip_metadata_rerender:
             leaf_meta, unassigned = build_leaf_track_metadata(
                 self._state.session, dp_id, opts, self._get_strip_text,
             )
@@ -1249,7 +1256,7 @@ class SignalFlowController(QObject):
         lock_editors: bool,
         emit_update: bool,
     ) -> None:
-        self._ensure_graph_displayed(dp_id, graph_dict, opts)
+        self._ensure_graph_displayed(dp_id, graph_dict, opts, skip_metadata_rerender=True)
         self._panel.set_updating(True, reasons=reasons, lock_editors=lock_editors)
         staging_on = bool(opts.get("stage_bus_faders", True))
         overrides = (self._dp_state().get("bus_fader_overrides") or {}) if staging_on else {}

@@ -13,7 +13,7 @@ from typing import Any
 import numpy as np
 
 from ..audio import block_window_sums, compute_peak_capped_gain, parse_rms_anchor_override
-from ..fader_taper import DRY_OUTPUT_PEAK_CAP_DB, DRY_OUTPUT_TRUE_PEAK_CAP_DBTP
+from ..fader_taper import DRY_OUTPUT_PEAK_CAP_DB, DRY_OUTPUT_TRUE_PEAK_CAP_DBTP, TRUE_PEAK_METER_L1_BOUND_DB
 from .dag_placement import BaselineNodeMetrics
 from .math import (
     ScaledContrib,
@@ -328,6 +328,12 @@ class StatefulTruePeakMeter:
             if not math.isfinite(col_max):
                 self._has_non_finite = True
                 return
+            if (
+                self._max_tp_db is not None
+                and 1e-150 <= col_max <= 1e150
+                and (20.0 * math.log10(col_max) + TRUE_PEAK_METER_L1_BOUND_DB + 0.10) <= self._max_tp_db - 1e-6
+            ):
+                continue
             exp = 0
             if col_max > 1e150 or col_max < 1e-150:
                 _, exp = math.frexp(col_max)
@@ -817,6 +823,103 @@ class _StreamRunState:
     upstream_sources: dict[str, set[str]]
     non_finite_nodes: set[str]
     cancel_active: set[str]
+    passthrough_of: Mapping[str, tuple[str, float]] = field(default_factory=dict)
+    tp_wanted: set[str] = field(default_factory=set)
+    leaf_cached_tp_db: Mapping[str, float] = field(default_factory=dict)
+
+
+def _is_neutral_passthrough_pan(trk: MixerTrack) -> bool:
+    if trk.format == "Mono":
+        return True
+    if trk.stereo_balance is not None and abs(float(trk.stereo_balance)) > 1e-6:
+        return False
+    if trk.pan_left is not None and abs(float(trk.pan_left) + 100.0) > 1e-6:
+        return False
+    if trk.pan_right is not None and abs(float(trk.pan_right) - 100.0) > 1e-6:
+        return False
+    return True
+
+
+def _resolve_passthrough_source_tp_db(
+    src_name: str,
+    meas: Mapping[str, StreamedNodeMeasurement],
+    passthrough_of: Mapping[str, tuple[str, float]],
+    leaf_cached_tp_db: Mapping[str, float],
+) -> float | None:
+    cur = src_name
+    cum_gain_db = 0.0
+    while True:
+        m = meas.get(cur)
+        if m is not None and m.true_peak is not None and m.true_peak.verified and m.true_peak.peak_db is not None:
+            return m.true_peak.peak_db + cum_gain_db
+        if cur in leaf_cached_tp_db:
+            return leaf_cached_tp_db[cur] + cum_gain_db
+        nxt = passthrough_of.get(cur)
+        if nxt is None:
+            return None
+        cur, sc = nxt
+        if sc <= 0.0:
+            return None
+        cum_gain_db += float(20.0 * math.log10(sc))
+
+
+def _scale_passthrough_measurement(
+    name: str,
+    src_name: str,
+    src_meas: StreamedNodeMeasurement,
+    scale: float,
+    *,
+    want_tp: bool,
+    src_cached_tp_db: float | None,
+    target_pk: float,
+    target_rms: float,
+    is_act: bool,
+) -> StreamedNodeMeasurement:
+    sr = src_meas.rms
+    if sr.has_non_finite:
+        r_nf = RmsStreamResult(float("nan"), None, float("nan"), None, float("nan"), None, "Error", None, sr.total_frames, True, sr.error)
+        tp_nf = TruePeakStreamResult(float("nan"), None, False, True) if want_tp else None
+        return StreamedNodeMeasurement(name, r_nf, tp_nf, True, False, (src_name,))
+    if sr.peak_db is None or sr.peak_linear <= 0.0:
+        is_can = bool(is_act and src_meas.is_cancellation_silent)
+        aud_in = bool(src_meas.is_cancellation_silent)
+        r_sil = RmsStreamResult(0.0, None, 0.0, None, 0.0, None, "Silent", None, sr.total_frames, False, None)
+        tp_sil = TruePeakStreamResult(0.0, None, True, False) if want_tp else None
+        return StreamedNodeMeasurement(name, r_sil, tp_sil, aud_in, is_can, (src_name,) if aud_in else ())
+    gain_db = float(20.0 * math.log10(scale))
+    pk_lin = sr.peak_linear * scale
+    if pk_lin <= MIN_SIGNAL_LIN:
+        r_sil = RmsStreamResult(0.0, None, 0.0, None, 0.0, None, "Silent", None, sr.total_frames, False, None)
+        tp_sil = TruePeakStreamResult(0.0, None, True, False) if want_tp else None
+        return StreamedNodeMeasurement(name, r_sil, tp_sil, False, False, ())
+    pk_db = sr.peak_db + gain_db
+    ovr_lin = sr.overall_rms_linear * scale
+    ovr_db = (sr.overall_rms_db + gain_db) if sr.overall_rms_db is not None else None
+    anc_lin = sr.rms_anchor_linear * scale
+    anc_db = (sr.rms_anchor_db + gain_db) if sr.rms_anchor_db is not None else None
+    ch_pks = tuple(p * scale for p in sr.channel_peaks)
+    if anc_db is not None and math.isfinite(anc_db):
+        gov_raw, _g, _cl = compute_peak_capped_gain(pk_db, anc_db, target_pk, target_rms, max_gain_db=120.0)
+        cls_map = {"Peak": ("Peak-Capped", "Peak"), "RMS": ("RMS-Targeted", "RMS"), "NoiseFloor": ("Noise Floor", None)}
+        cls_lbl, gov = cls_map.get(gov_raw, ("Silent", None))
+    else:
+        cls_lbl, gov = "Peak-Capped", "Peak"
+    r_out = RmsStreamResult(
+        pk_lin, pk_db, ovr_lin, ovr_db, anc_lin, anc_db, cls_lbl, gov, sr.total_frames, False, None, ch_pks,
+    )
+    tp_out: TruePeakStreamResult | None = None
+    if want_tp:
+        src_tp_db = (
+            src_meas.true_peak.peak_db
+            if (src_meas.true_peak is not None and src_meas.true_peak.verified and src_meas.true_peak.peak_db is not None)
+            else src_cached_tp_db
+        )
+        if src_tp_db is not None:
+            tp_db = src_tp_db + gain_db
+            tp_out = TruePeakStreamResult(float(10.0 ** (tp_db / 20.0)), tp_db, True, False)
+        elif src_meas.true_peak is not None:
+            tp_out = src_meas.true_peak
+    return StreamedNodeMeasurement(name, r_out, tp_out, True, False, (src_name,))
 
 
 def _build_send_graph_maps(
@@ -955,12 +1058,46 @@ class StreamingDagAnalyzer:
             return db_to_lin(st.pre_gains_db.get(edge.source, 0.0), self.limits) * s_lin
         return st.out_scales.get(edge.source, 0.0) * s_lin
 
+    def _find_uniform_passthroughs(self, out_scales: Mapping[str, float]) -> dict[str, tuple[str, float]]:
+        pt: dict[str, tuple[str, float]] = {}
+        for name in self.order:
+            trk = self.audio_tracks[name]
+            if trk.track_type in ("Audio", "Instrument"):
+                continue
+            if len(self._main_in[name]) != 1 or self._send_in.get(name):
+                continue
+            src_nm = self._main_in[name][0]
+            sc = out_scales.get(src_nm, 0.0)
+            src_trk = self.audio_tracks[src_nm]
+            if (
+                1e-120 <= sc <= 1e120
+                and src_trk.format == trk.format
+                and _is_neutral_passthrough_pan(src_trk)
+            ):
+                pt[name] = (src_nm, sc)
+        return pt
+
+    def _step_passthrough_node(self, name: str, n_consumers: int, m_bytes: int, st: _StreamRunState) -> None:
+        src_nm, sc = st.passthrough_of[name]
+        buf = st.pool.acquire_and_release(src_nm)
+        if src_nm in st.non_finite_nodes:
+            st.non_finite_nodes.add(name)
+            return
+        if src_nm in st.cancel_active:
+            st.cancel_active.add(name)
+        if buf is not None and n_consumers > 0:
+            out_buf = buf if abs(sc - 1.0) <= 1e-12 else (buf * sc)
+            st.pool.store(name, out_buf, n_consumers, meter_bytes=m_bytes)
+
     def _step_block(self, pos: int, blk_frames: int, st: _StreamRunState) -> None:
         m_bytes = self._meter_bytes_total(st.rms_acc, st.tp_acc)
         for name in self.order:
             trk = self.audio_tracks[name]
             is_mono = trk.format == "Mono"
             n_consumers = len(self._main_out[name]) + self._send_out_cnt.get(name, 0)
+            if name in st.passthrough_of:
+                self._step_passthrough_node(name, n_consumers, m_bytes, st)
+                continue
             if trk.track_type in ("Audio", "Instrument"):
                 src = st.leaf_sources.get(name)
                 if src is None:
@@ -1025,13 +1162,30 @@ class StreamingDagAnalyzer:
         for name in self.order:
             trk = self.audio_tracks[name]
             is_leaf = trk.track_type in ("Audio", "Instrument")
-            r_res = st.rms_acc[name].finalize()
-            tp_res = st.tp_acc[name].finalize() if name in st.tp_acc else None
-            aud_in = bool(st.any_aud_in.get(name, False))
             is_act = self._is_node_active(name)
-            is_cancel = is_act and (not is_leaf) and aud_in and (not r_res.has_non_finite) and (r_res.peak_db is None or r_res.peak_db <= MIN_SIGNAL_DB)
-            up_srcs = tuple(sorted(st.upstream_sources.get(name, ())))
-            meas[name] = StreamedNodeMeasurement(name, r_res, tp_res, aud_in, is_cancel, up_srcs)
+            if name in st.passthrough_of:
+                src_nm, sc = st.passthrough_of[name]
+                want_tp = name in st.tp_wanted
+                src_tp_db = (
+                    _resolve_passthrough_source_tp_db(src_nm, meas, st.passthrough_of, st.leaf_cached_tp_db)
+                    if want_tp
+                    else None
+                )
+                sm = _scale_passthrough_measurement(
+                    name, src_nm, meas[src_nm], sc,
+                    want_tp=want_tp,
+                    src_cached_tp_db=src_tp_db,
+                    target_pk=self.target_peak_db, target_rms=self.target_rms_db, is_act=is_act,
+                )
+                meas[name] = sm
+                r_res, tp_res, is_cancel = sm.rms, sm.true_peak, sm.is_cancellation_silent
+            else:
+                r_res = st.rms_acc[name].finalize()
+                tp_res = st.tp_acc[name].finalize() if name in st.tp_acc else None
+                aud_in = bool(st.any_aud_in.get(name, False))
+                is_cancel = is_act and (not is_leaf) and aud_in and (not r_res.has_non_finite) and (r_res.peak_db is None or r_res.peak_db <= MIN_SIGNAL_DB)
+                up_srcs = tuple(sorted(st.upstream_sources.get(name, ())))
+                meas[name] = StreamedNodeMeasurement(name, r_res, tp_res, aud_in, is_cancel, up_srcs)
             ref_pre, ref_fdr = node_ref_gains.get(name, (0.0, float(trk.volume_db or 0.0)))
             vca_db = self._node_vca_db(name)
             is_aud = is_act and (not r_res.has_non_finite) and (r_res.peak_db is not None and r_res.peak_db > MIN_SIGNAL_DB)
@@ -1061,18 +1215,38 @@ class StreamingDagAnalyzer:
             )
         return meas, metrics
 
+    @staticmethod
+    def _resolve_tp_eval_set(
+        tp_set: set[str],
+        passthrough_of: Mapping[str, tuple[str, float]],
+        cached_tp: Mapping[str, float],
+    ) -> set[str]:
+        tp_eval = set(tp_set)
+        for n in list(tp_eval):
+            cur = n
+            while cur in passthrough_of:
+                cur = passthrough_of[cur][0]
+                if cur in cached_tp:
+                    break
+                tp_eval.add(cur)
+        return tp_eval - set(passthrough_of)
+
     def run_baseline(
         self,
         leaf_sources: Mapping[str, BlockStreamSource],
         *,
         node_ref_gains: Mapping[str, tuple[float, float]] | None = None,
         measure_tp_nodes: set[str] | None = None,
+        leaf_cached_tp_db: Mapping[str, float] | None = None,
         progress_cb: Callable[[int, int, str], None] | None = None,
         cancel_cb: Callable[[], bool] | None = None,
     ) -> StreamingDagBaselineResult:
         """Stream the full DAG in one topological pass with refcounted block reuse."""
         t0 = time.perf_counter()
         ref_gains = dict(node_ref_gains or {})
+        out_scales = self._compute_out_scales(ref_gains)
+        passthrough_of = self._find_uniform_passthroughs(out_scales)
+        cached_tp = dict(leaf_cached_tp_db or {})
         max_frames = max((s.total_frames for s in leaf_sources.values()), default=0)
         max_ch = max((1 if t.format == "Mono" else 2 for t in self.audio_tracks.values()), default=2)
         max_live = _max_dag_live_blocks(self.order, self._main_in, self._main_out)
@@ -1087,31 +1261,31 @@ class StreamingDagAnalyzer:
         tp_set = set(measure_tp_nodes) if measure_tp_nodes is not None else {
             n for n in self.order if not self._main_out[n] or self.audio_tracks[n].track_type == "Master"
         }
-        pool_est = (max_live + 2) * blk_frames * max_ch * 8 + len(tp_set) * 2 * _TP_OVERLAP_PAD * max_ch * 8
+        tp_eval = self._resolve_tp_eval_set(tp_set, passthrough_of, cached_tp)
+        pool_est = (max_live + 2) * blk_frames * max_ch * 8 + len(tp_eval) * 2 * _TP_OVERLAP_PAD * max_ch * 8
         avail_exact = max(0, int(self.budget.max_working_bytes * 0.80) - pool_est)
-        per_node_exact_cap = min(
-            _EXACT_WINDOW_CAP,
-            max(_MIN_EXACT_WINDOW_CAP, (avail_exact // max(1, len(self.order))) // 8),
-        )
+        n_active_rms = max(1, len(self.order) - len(passthrough_of))
+        per_node_exact_cap = min(_EXACT_WINDOW_CAP, max(_MIN_EXACT_WINDOW_CAP, (avail_exact // n_active_rms) // 8))
         pool = _RefcountedBlockPool(self.budget.max_working_bytes)
         rms_acc = {
             n: StatefulRmsAccumulator(
                 self.session_sr, self.cfg, self.target_peak_db, self.target_rms_db,
                 exact_hop=self.exact_hop, exact_window_cap=per_node_exact_cap,
             )
-            for n in self.order
+            for n in self.order if n not in passthrough_of
         }
         tp_acc = {
             n: StatefulTruePeakMeter(self.session_sr, 1 if self.audio_tracks[n].format == "Mono" else 2)
-            for n in self.order if n in tp_set
+            for n in self.order if n in tp_eval
         }
         st = _StreamRunState(
-            leaf_sources=leaf_sources, out_scales=self._compute_out_scales(ref_gains),
+            leaf_sources=leaf_sources, out_scales=out_scales,
             pre_gains_db={n: ref_gains.get(n, (0.0, 0.0))[0] for n in self.order},
             pool=pool, rms_acc=rms_acc, tp_acc=tp_acc,
             any_aud_in={n: False for n in self.order},
             upstream_sources={n: set() for n in self.order},
             non_finite_nodes=set(), cancel_active=set(),
+            passthrough_of=passthrough_of, tp_wanted=tp_set, leaf_cached_tp_db=cached_tp,
         )
         n_blocks = max(1, (max_frames + blk_frames - 1) // blk_frames) if max_frames > 0 else 0
         for b_idx, pos in enumerate(range(0, max_frames, blk_frames), start=1):

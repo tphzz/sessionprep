@@ -894,3 +894,94 @@ def test_graph_hover_popover_bridge_allows_clicking_pin_and_edit_links(monkeypat
         assert not pop.isVisible() and not panel._esc_shortcut.isEnabled()
     finally:
         dispose_window(panel)
+
+
+def test_v13_table_and_graph_overlays_render_pills_cut_context_and_inset_callout() -> None:
+    from sessionprepgui.daw.signal_flow_node_popover import (
+        GraphNodeHoverPopover,
+        TableBreakdownPopover,
+        build_bus_breakdown_card,
+        build_leaf_fader_breakdown_card,
+    )
+
+    app = _qapp()
+    ctx = LeafRenderContext(
+        daw_mode="cubase", gain_mode="clip_gain_and_fader", rms_off=0.0, target_pk=-6.0,
+        staging_enabled=True, fader_ceiling_db=6.0, headroom_mode="auto_balanced",
+        fader_headroom_db=8.0, max_balance_spread_db=0.0,
+    )
+    leaf_nd = {
+        "track_name": "Bass drum_01", "track_type": "Audio", "format": "Stereo",
+        "classification": "Peak", "governing": "Peak",
+        "out_cut_id": "C0", "cut_display_label": "C0", "cut_potential_db": -2.0,
+        "pre_insert_peak_db": -3.0, "pre_insert_rms_db": -15.2,
+        "clip_gain_db": -3.0, "unrelaxed_pre_gain_db": -3.0,
+        "pre_fader_peak_db": -6.0, "pre_fader_rms_db": -18.2,
+        "recommended_fader_db": 1.0, "post_fader_peak_db": -5.0, "post_fader_rms_db": -17.2,
+        "net_gain_delta_db": -2.0, "relaxation_db": 0.0, "quantization_attenuation_db": 0.0,
+        "ride_room_shortfall_db": 0.0,
+    }
+    bus_nd = {
+        "track_name": "ALLDRM", "track_type": "Aux", "format": "Stereo",
+        "classification": "Peak", "governing": "Peak", "staged": True,
+        "staging_strategy": "trim_and_fader", "slot_a_trim_plugin": "Channel Pre-Gain",
+        "in_cut_id": "C1", "out_cut_id": "C1", "cut_display_label": "C1\u00b7Lock",
+        "in_cut_potential_db": -3.8, "cut_potential_db": -3.8, "is_cut_locked": True,
+        "pre_insert_peak_db": -4.2, "pre_insert_rms_db": -16.8,
+        "recommended_trim_db": -1.8, "recommended_fader_db": 1.8, "auto_fader_db": 1.8,
+        "pre_fader_peak_db": -6.0, "pre_fader_rms_db": -18.6,
+        "post_fader_peak_db": -4.2, "post_fader_rms_db": -16.8,
+        "net_gain_delta_db": 0.0, "relaxation_db": 0.0, "quantization_attenuation_db": 0.0,
+        "ride_room_shortfall_db": 0.0, "upstream_tracks": ["cKIK", "cDRM"],
+    }
+    meta = LeafTrackMeta(
+        "Bass drum_01", "Bass drum_01.wav", 2, "KIK", "KIK", True,
+        strip_summary="Force On \u00b7 1", planned_pre_db=-3.0, planned_fader_db=1.0,
+        source_filename="Bass drum_01.wav",
+    )
+
+    tpop = TableBreakdownPopover()
+    gpop = GraphNodeHoverPopover()
+    try:
+        lcard = build_leaf_fader_breakdown_card(leaf_nd, meta, ctx)
+        assert lcard.title == "Effective fader: +1.0 dB \u00b7 Cut C0 (-2.0 dB)"
+        assert any("+5.0 dB ride room" in ln for ln in lcard.detail_lines)
+        assert any("Balanced 60% reserve" in ln and "Normal \u2264 +2.4 dB on Cubase" in ln for ln in lcard.detail_lines)
+        assert lcard.summary_line == "Relax 0.0 \u00b7 QuantAtten 0.0 \u00b7 Shortfall 0.0 dB \u00b7 Spread 0.00 dB \u2713"
+        tpop.show_for_cell(lcard, QRect(100, 100, 80, 24))
+        app.processEvents()
+        assert tpop.width() <= 430 and "border-radius: 5px" in tpop.styleSheet()
+
+        bcard = build_bus_breakdown_card(bus_nd, ctx)
+        assert bcard is not None and "ALLDRM \u00b7 Cut C1\u00b7Lock (-3.8 dB)" in bcard.title
+        assert any("Mandatory summing lock" in ln for ln in bcard.detail_lines)
+        assert "Relax 0.0 \u00b7 QuantAtten 0.0 \u00b7 Shortfall 0.0 dB \u00b7 Spread 0.00 dB \u2713" == bcard.summary_line
+
+        bexp = build_graph_node_explanation("ALLDRM", "bus", bus_nd, {"target_rms_db": -18.0}, render_ctx=ctx)
+        assert bexp.badge == "C1\u00b7Lock \u00b7 Peak" and bexp.badge_bg and bexp.badge_border
+        assert "In: Cut C1 (-3.8 dB) \u2192 Out: Cut C1 (-3.8 dB) \u00b7 Lock" in bexp.subtitle
+        assert bexp.callout_summary == "Relax 0.0 \u00b7 QuantAtten 0.0 \u00b7 Shortfall 0.0 dB \u00b7 Spread 0.00 dB \u2713"
+        assert any(r.label == "Bus Out (Pk / RMS)" for r in bexp.bottom_rows)
+        assert "huber" not in bexp.plain_text.lower()
+        gpop.show_for_node("ALLDRM", bexp, QRect(100, 100, 120, 60))
+        app.processEvents()
+        assert gpop.width() <= 430 and "#15191e" in gpop._body.text()
+
+        # Relaxed v13 outlier leaf equation uses applied inverse (-actual_pre) so terms sum cleanly to effective fader
+        rel_nd = dict(
+            leaf_nd, track_name="Vocoder_01", clip_gain_db=-6.0, unrelaxed_pre_gain_db=-7.0,
+            recommended_fader_db=4.0, relaxation_db=1.0, is_rebalance_outlier=True,
+        )
+        rel_meta = LeafTrackMeta(
+            "Vocoder_01", "Vocoder_01.wav", 2, "VOX", "VOX", True,
+            planned_pre_db=-6.0, planned_fader_db=4.0, source_filename="Vocoder_01.wav",
+            rebalance_outlier=True, rebalance_auto_outlier=True, outlier_relaxed_db=1.0,
+            gain_before_outlier_relax_db=-7.0, post_true_peak_db=-3.2,
+        )
+        rexp = build_graph_node_explanation("Vocoder_01", "leaf", rel_nd, {"target_rms_db": -18.0}, render_ctx=ctx, leaf_meta=rel_meta)
+        assert rexp.badge == "Peak +1.0"
+        assert any("+6.0 dB applied inverse (cancels -6.0 dB Clip Gain; unrelaxed -7.0 dB" in ln for ln in rexp.equation_lines)
+        assert any("= +4.0 dB fader" in ln for ln in rexp.equation_lines)
+    finally:
+        tpop.close()
+        gpop.close()

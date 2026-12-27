@@ -1355,6 +1355,7 @@ class SessionPrepWindow(QMainWindow):
         old_scale = old_app.get("scale_factor", DEFAULT_SCALE_FACTOR)
         old_pan_law = old_app.get("monitor_pan_law_db")
         old_config = self._state.effective_session_config()
+        old_preset_analysis = dict(self._state.active_preset().get("analysis", {}))
         old_group_preset = self._state.config.get("group_presets", {}).get(
             self._state.active_session_preset
         )
@@ -1370,6 +1371,20 @@ class SessionPrepWindow(QMainWindow):
         if self._state.session is not None:
             name = dlg.preset_name_after_save(self._state.active_config_preset_name)
             self._state.active_config_preset_name = self._state.existing_config_preset_name(name)
+            if self._state.rebalance_baseline_token is not None:
+                new_preset_analysis = self._state.active_preset().get("analysis", {})
+                if any(
+                    new_preset_analysis.get(k) != old_preset_analysis.get(k)
+                    for k in (
+                        "fader_headroom_mode",
+                        "fader_headroom_db",
+                        "fader_rebalance_mode",
+                        "fader_outlier_headroom_db",
+                        "fader_rebalance_outlier_relax",
+                        "fader_strict_bus_relaxation",
+                    )
+                ):
+                    self._state.set_legacy_rebalance_baseline(None)
         else:
             self._state.active_config_preset_name = self._state.default_config_preset_name()
             self._state.gain_staging_mode = self._state.default_gain_staging_mode()

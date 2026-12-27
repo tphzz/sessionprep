@@ -128,6 +128,40 @@ class LeafRenderContext:
     ignore_balance: bool = False
     leaf_shift_db: float = 0.0
     shift_summary: Tier0ShiftSummary = Tier0ShiftSummary()
+    fader_ceiling_db: float = 12.0
+    headroom_mode: str = "auto_balanced"
+    fader_headroom_db: float = 8.0
+    max_balance_spread_db: float | None = None
+
+
+def resolve_graph_headroom_context(
+    graph_dict: Mapping[str, Any],
+    daw_mode: str,
+    *,
+    fallback_ceiling: float | None = None,
+) -> tuple[float, str, float, float | None]:
+    """Resolve ``(fader_ceiling_db, headroom_mode, fader_headroom_db, max_balance_spread_db)`` from *graph_dict*."""
+    mode_low = (daw_mode or "protools").strip().lower()
+    default_ceil = (
+        fallback_ceiling
+        if fallback_ceiling is not None
+        else (6.0 if mode_low in ("cubase", "logic", "dawproject", "ardour") else (10.0 if mode_low == "studiopro" else 12.0))
+    )
+    pctx = graph_dict.get("preview_context") if isinstance(graph_dict, Mapping) else None
+    val = graph_dict.get("balance_validation") if isinstance(graph_dict, Mapping) else None
+    raw_ceil = pctx.get("fader_ceiling_db") if isinstance(pctx, Mapping) else None
+    ceil_val = _opt_float(raw_ceil)
+    eff_ceil = ceil_val if (ceil_val is not None and ceil_val > 0.0) else float(default_ceil)
+    hm_raw = (
+        (graph_dict.get("headroom_mode") if isinstance(graph_dict, Mapping) else None)
+        or (val.get("headroom_mode") if isinstance(val, Mapping) else None)
+        or (pctx.get("fader_headroom_mode") if isinstance(pctx, Mapping) else None)
+        or "auto_balanced"
+    )
+    hr_raw = pctx.get("fader_headroom_db") if isinstance(pctx, Mapping) else None
+    hr_db = _opt_float(hr_raw)
+    spread = _opt_float(val.get("max_balance_spread_db")) if isinstance(val, Mapping) else None
+    return eff_ceil, str(hm_raw), (8.0 if hr_db is None else hr_db), spread
 
 
 @dataclass(frozen=True, slots=True)

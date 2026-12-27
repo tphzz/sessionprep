@@ -1475,6 +1475,7 @@ class _V13DispatchOpts:
     fader_step_db: float = 0.1
     named_anchor_leaf: str | None = None
     include_sends: bool = False
+    leaf_file_signatures: Mapping[str, tuple[str, int, int] | None] | None = None
 
 
 def _run_v13_dispatch(
@@ -1508,6 +1509,7 @@ def _run_v13_dispatch(
         terminal_nodes=ctx.terminal_nodes, post_terminal_nodes=ctx.post_terminal_nodes,
         has_trim_capability=ctx.has_template_trims, placement_cfg=p_cfg, cfg=cfg,
         leaf_loader=ctx.leaf_loader, leaf_filepaths=dict(v13_opts.leaf_filepaths or {}),
+        leaf_file_signatures=dict(v13_opts.leaf_file_signatures) if v13_opts.leaf_file_signatures is not None else None,
         dry_null_specs=tuple(v13_opts.dry_null_specs), streaming_budget=v13_opts.streaming_budget,
         include_sends=v13_opts.include_sends,
         progress_cb=ctx.progress_cb, cancel_cb=ctx.cancel_cb,
@@ -1660,7 +1662,7 @@ def build_signal_flow(
         dry_null_specs=tuple(dry_null_specs or ()), leaf_filepaths=leaf_filepaths,
         streaming_budget=streaming_budget,
         leaf_quant_step_db=leaf_quant_step_db, fader_step_db=fader_step_db, named_anchor_leaf=named_anchor_leaf,
-        include_sends=include_sends,
+        include_sends=include_sends, leaf_file_signatures=leaf_file_signatures,
     )
     cache_key = None if (leaf_map or streaming_budget is not None) else _compute_cache_key(
         mixer, edges, gains_map, leaf_file_signatures, overrides_map, cfg,

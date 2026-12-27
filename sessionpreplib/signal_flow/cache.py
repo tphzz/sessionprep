@@ -26,6 +26,8 @@ from .models import (
 _SF_CACHE_MAXSIZE = 8
 _SF_CACHE_LOCK = threading.Lock()
 _SF_CACHE: OrderedDict[str, SignalFlowGraph] = OrderedDict()
+_BASELINE_CACHE_MAXSIZE = 8
+_BASELINE_CACHE: OrderedDict[str, tuple[dict[str, Any], Any]] = OrderedDict()
 _SOLVER_CACHE_VERSION = "v13.2"
 _STREAM_METER_CACHE_VERSION = STREAM_METER_VERSION
 
@@ -302,7 +304,29 @@ def store_cached_signal_flow(key: str, graph: SignalFlowGraph) -> None:
             _SF_CACHE.popitem(last=False)
 
 
+def get_cached_v13_baseline(key: str) -> tuple[dict[str, Any], Any] | None:
+    """Return a copy of cached v13 baseline ``(measurements, diagnostics)`` for *key*."""
+    with _SF_CACHE_LOCK:
+        hit = _BASELINE_CACHE.get(key)
+        if hit is None:
+            return None
+        _BASELINE_CACHE.move_to_end(key)
+        meas, diag = hit
+        return dict(meas), copy.deepcopy(diag)
+
+
+def store_cached_v13_baseline(key: str, measurements: Mapping[str, Any], diagnostics: Any) -> None:
+    """Store immutable v13 baseline ``(measurements, diagnostics)`` in the bounded LRU cache."""
+    snap = (dict(measurements), copy.deepcopy(diagnostics))
+    with _SF_CACHE_LOCK:
+        _BASELINE_CACHE[key] = snap
+        _BASELINE_CACHE.move_to_end(key)
+        while len(_BASELINE_CACHE) > _BASELINE_CACHE_MAXSIZE:
+            _BASELINE_CACHE.popitem(last=False)
+
+
 def clear_signal_flow_cache() -> None:
-    """Evict all cached :class:`SignalFlowGraph` entries."""
+    """Evict all cached :class:`SignalFlowGraph` and baseline-stream entries."""
     with _SF_CACHE_LOCK:
         _SF_CACHE.clear()
+        _BASELINE_CACHE.clear()

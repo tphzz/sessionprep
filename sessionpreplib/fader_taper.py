@@ -891,22 +891,35 @@ def _solve_linear_system(mat: list[list[float]], rhs: list[float]) -> list[float
     if n == 0:
         return []
     aug = [list(mat[i]) + [rhs[i]] for i in range(n)]
+    n1 = n + 1
     for col in range(n):
-        piv_row = max(range(col, n), key=lambda r: abs(aug[r][col]))
-        if abs(aug[piv_row][col]) < 1e-13:
+        piv_row = col
+        best_abs = abs(aug[col][col])
+        for r in range(col + 1, n):
+            v = abs(aug[r][col])
+            if v > best_abs:
+                best_abs = v
+                piv_row = r
+        if best_abs < 1e-13:
             return None
         if piv_row != col:
             aug[col], aug[piv_row] = aug[piv_row], aug[col]
-        piv = aug[col][col]
+        piv_r = aug[col]
+        inv_piv = 1.0 / piv_r[col]
         for r in range(col + 1, n):
-            factor = aug[r][col] / piv
-            if factor != 0.0:
-                for j in range(col, n + 1):
-                    aug[r][j] -= factor * aug[col][j]
+            row_r = aug[r]
+            col_v = row_r[col]
+            if col_v != 0.0:
+                factor = col_v * inv_piv
+                for j in range(col + 1, n1):
+                    row_r[j] -= factor * piv_r[j]
     sol = [0.0] * n
     for i in range(n - 1, -1, -1):
-        s = aug[i][n] - sum(aug[i][j] * sol[j] for j in range(i + 1, n))
-        sol[i] = s / aug[i][i]
+        row_i = aug[i]
+        s = row_i[n]
+        for j in range(i + 1, n):
+            s -= row_i[j] * sol[j]
+        sol[i] = s / row_i[i]
     return sol
 
 

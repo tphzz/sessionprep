@@ -926,3 +926,129 @@ def test_cache_skips_missing_leaf_unverified_ram_audio_and_handles_mixed_case_an
     assert g_cap.leaf_fader_shift_db == pytest.approx(-(sf_solver._MAX_CONVERGENCE_PASSES - 1.0), abs=0.05)
     assert g_cap.nodes["B1"].pre_insert_peak_db is not None and math.isfinite(g_cap.nodes["B1"].pre_insert_peak_db)
     clear_signal_flow_cache()
+
+
+def test_v13_baseline_cache_skips_restream_on_outlier_and_rebalance_switches_and_matches_passthrough(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """v13 baseline cache reuses streamed baseline on outlier/mode toggles; passthrough & L1 pruning match reference."""
+    import sessionpreplib.signal_flow.streaming as sf_stream
+    from sessionpreplib.audio import db_to_linear, load_track
+    from sessionpreplib.config import default_config
+    from sessionpreplib.daw_processors.cubase import CubaseDawProcessor
+    from sessionpreplib.models import GAIN_STAGING_PRESERVE_MIX, SessionContext, TransferEntry
+    from sessionpreplib.pipeline import Pipeline
+    from sessionpreplib.processors.peak_capped_rms import PeakCappedRmsProcessor
+
+    clear_signal_flow_cache()
+    sr = 48000
+    n = sr // 2
+    t = np.arange(n, dtype=np.float64) / sr
+    specs = [
+        ("Kick.wav", -3.0, "KIK"),
+        ("Bass.wav", -6.5, "EB"),
+        ("Synth.wav", -2.5, "SYN"),
+        ("Lead.wav", -5.0, "VOX"),
+        ("Pad.wav", -7.0, "SYN"),
+        ("Harm.wav", -6.0, "VOX"),
+        ("Perc.wav", -4.0, "KIK"),
+        ("Vocoder.wav", 0.5, "HIT"),
+    ]
+    tracks: list[TrackContext] = []
+    manifest: list[TransferEntry] = []
+    for i, (fn, pk_db, grp) in enumerate(specs):
+        p = tmp_path / fn
+        sig = np.sin(2.0 * np.pi * (160.0 + 30.0 * i) * t) * db_to_linear(pk_db - 12.0)
+        sig[4000 + i * 50] = db_to_linear(pk_db)
+        sf.write(p, np.column_stack([sig, sig]).astype(np.float32), sr, subtype="FLOAT")
+        tc = load_track(str(p))
+        tc.group = grp
+        tracks.append(tc)
+        manifest.append(TransferEntry(f"e{i}", fn, fn[:-4], group=grp))
+
+    cfg = {
+        **default_config(), "_use_processed": False, "_fader_ceiling_db": 6.0,
+        "fader_rebalance_mode": "p95", "fader_headroom_mode": "auto_balanced",
+        "cubase_strip_scope": "off",
+    }
+    pipe = Pipeline([], [PeakCappedRmsProcessor()], cfg, max_workers=1)
+    sess = SessionContext(
+        tracks=tracks, output_tracks=tracks, config=cfg,
+        processors=[PeakCappedRmsProcessor()], transfer_manifest=manifest,
+        gain_staging_mode=GAIN_STAGING_PRESERVE_MIX,
+    )
+    pipe.plan(sess)
+    proc = CubaseDawProcessor(is_blank_project=True)
+    proc.configure(cfg)
+    proc.fetch(sess)
+    fmap = {f["name"]: f["id"] for f in sess.daw_state[proc.id]["folders"]}
+    sess.daw_state[proc.id]["assignments"] = {e.entry_id: fmap[e.group] for e in manifest}
+
+    baseline_calls = [0]
+    orig_run_baseline = sf_stream.StreamingDagAnalyzer.run_baseline
+
+    def _counting_baseline(self_runner: Any, *args: Any, **kwargs: Any) -> Any:
+        baseline_calls[0] += 1
+        return orig_run_baseline(self_runner, *args, **kwargs)
+
+    monkeypatch.setattr(sf_stream.StreamingDagAnalyzer, "run_baseline", _counting_baseline)
+    g1 = proc.preview_signal_flow(sess)
+    assert g1 is not None and baseline_calls[0] == 1
+
+    # Toggling outlier override and switching P95 -> P90 hits the baseline cache (0 extra streaming passes!)
+    next(tr for tr in sess.tracks if tr.filename == "Synth.wav").rebalance_outlier_override = True
+    pipe.plan(sess)
+    g2 = proc.preview_signal_flow(sess)
+    assert g2 is not None and baseline_calls[0] == 1
+    assert g2.nodes["Synth"].is_rebalance_outlier is True
+
+    sess.config["fader_rebalance_mode"] = "p90"
+    pipe.plan(sess)
+    g3 = proc.preview_signal_flow(sess)
+    assert g3 is not None and baseline_calls[0] == 1
+
+    # Passthrough shortcut & L1 block pruning match unpruned reference on single-feeder bus
+    monkeypatch.setattr(sf_stream.StreamingDagAnalyzer, "_find_uniform_passthroughs", lambda *_a, **_kw: {})
+    clear_signal_flow_cache()
+    g_ref = proc.preview_signal_flow(sess)
+    assert g_ref is not None
+    for nm, nd in g3.nodes.items():
+        rn = g_ref.nodes[nm]
+        assert nd.pre_insert_peak_db == pytest.approx(rn.pre_insert_peak_db, abs=1e-3)
+        assert nd.recommended_fader_db == pytest.approx(rn.recommended_fader_db, abs=1e-3)
+    clear_signal_flow_cache()
+
+
+def test_multihop_passthrough_chain_preserves_verified_true_peak_when_intermediate_omitted(tmp_path: Path) -> None:
+    """Multi-hop Leaf -> SubBus -> Master 1-feeder passthrough keeps verified True Peak on Master."""
+    from sessionpreplib.signal_flow.streaming import BlockStreamSource, StreamingDagAnalyzer
+    from sessionpreplib.signal_flow.models import SignalFlowEdge
+
+    sr = 48000
+    sig = _make_sparse_signal(sr, 0.5, channels=2, seed=77)
+    wav = tmp_path / "Solo.wav"
+    sf.write(wav, sig.astype(np.float32), sr, subtype="FLOAT")
+    tracks = {
+        "Leaf": MixerTrack("Leaf", "Audio", "Stereo", 0, None, False, "B1", volume_db=-2.0),
+        "SubBus": MixerTrack("SubBus", "Aux", "Stereo", 1, "B1", True, "B2", volume_db=-1.5),
+        "Master": MixerTrack("Master", "Master", "Stereo", 2, "B2", True, None, volume_db=0.0),
+    }
+    edges = (
+        SignalFlowEdge("Leaf", "SubBus", "B1", "main"),
+        SignalFlowEdge("SubBus", "Master", "B2", "main"),
+    )
+    an = StreamingDagAnalyzer(("Leaf", "SubBus", "Master"), edges, tracks, session_sr=sr, cfg={"window": 400})
+    src = BlockStreamSource.from_file(wav)
+    try:
+        res_fast = an.run_baseline({"Leaf": src}, node_ref_gains={"Leaf": (0.0, -2.0), "SubBus": (0.0, -1.5), "Master": (0.0, 0.0)}, measure_tp_nodes={"Master"})
+        assert res_fast.measurements["SubBus"].true_peak is None
+        assert res_fast.measurements["Master"].true_peak is not None
+        assert res_fast.measurements["Master"].true_peak.verified is True
+        assert res_fast.baseline_metrics["Master"].tp_verified is True
+
+        res_full = an.run_baseline({"Leaf": src}, node_ref_gains={"Leaf": (0.0, -2.0), "SubBus": (0.0, -1.5), "Master": (0.0, 0.0)}, measure_tp_nodes={"Leaf", "SubBus", "Master"})
+        assert res_fast.measurements["Master"].true_peak.peak_db == pytest.approx(
+            res_full.measurements["Master"].true_peak.peak_db, abs=1e-3,
+        )
+    finally:
+        src.close()

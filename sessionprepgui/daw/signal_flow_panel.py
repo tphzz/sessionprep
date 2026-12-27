@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace as dc_replace
 import html
 import math
 from typing import Any
@@ -74,6 +75,7 @@ from .signal_flow_leaf import (
     is_leaf_inactive_class,
     lookup_leaf_meta,
     resolve_col3_header,
+    resolve_graph_headroom_context,
     resolve_leaf_governing,
     resolve_leaf_in_levels,
     resolve_leaf_pre_gain,
@@ -2628,6 +2630,36 @@ class SignalFlowPanel(QWidget):
         else:
             self.excluded_banner.hide()
 
+    def _build_leaf_render_context(
+        self,
+        graph_dict: dict[str, Any],
+        target_pk: float,
+        rms_off: float,
+        staging_enabled: bool,
+        *,
+        ignore_balance: bool,
+    ) -> LeafRenderContext:
+        shift_summary = resolve_tier0_shift_summary(graph_dict, self._gain_mode)
+        ceil_db, hm_mode, hr_db, max_spread = resolve_graph_headroom_context(
+            graph_dict, self._daw_mode, fallback_ceiling=self._fader_ceiling_db,
+        )
+        return LeafRenderContext(
+            daw_mode=self._daw_mode,
+            gain_mode=self._gain_mode,
+            trim_plugin=self._trim_plugin,
+            rms_off=rms_off,
+            target_pk=target_pk,
+            staging_enabled=staging_enabled,
+            gain_staging_off=is_graph_gain_staging_off(graph_dict),
+            ignore_balance=ignore_balance,
+            leaf_shift_db=shift_summary.total_uniform_shift_db,
+            shift_summary=shift_summary,
+            fader_ceiling_db=ceil_db,
+            headroom_mode=hm_mode,
+            fader_headroom_db=hr_db,
+            max_balance_spread_db=max_spread,
+        )
+
     def _populate_table(
         self,
         graph_dict: dict[str, Any],
@@ -2655,18 +2687,8 @@ class SignalFlowPanel(QWidget):
             nodes_map: dict[str, dict[str, Any]] = graph_dict.get("nodes") or {}
             order: list[str] = list(graph_dict.get("topological_order") or nodes_map.keys())
             active_only = self.active_only_cb.isChecked()
-            shift_summary = resolve_tier0_shift_summary(graph_dict, self._gain_mode)
-            leaf_ctx = LeafRenderContext(
-                daw_mode=self._daw_mode,
-                gain_mode=self._gain_mode,
-                trim_plugin=self._trim_plugin,
-                rms_off=rms_off,
-                target_pk=target_pk,
-                staging_enabled=staging_enabled,
-                gain_staging_off=is_graph_gain_staging_off(graph_dict),
-                ignore_balance=ignore_balance,
-                leaf_shift_db=shift_summary.total_uniform_shift_db,
-                shift_summary=shift_summary,
+            leaf_ctx = self._build_leaf_render_context(
+                graph_dict, target_pk, rms_off, staging_enabled, ignore_balance=ignore_balance,
             )
             self._append_tier0_section(graph_dict, nodes_map, order, leaf_ctx, active_only=active_only)
 
@@ -2911,11 +2933,34 @@ class SignalFlowPanel(QWidget):
             self._outlier_cb_by_file[meta.source_filename] = cb
         self.table.setCellWidget(row, _OUTLIER_COL, cell)
 
+    @staticmethod
+    def _apply_outlier_cell_manual_style(cb: QCheckBox | None, is_manual: bool) -> None:
+        if cb is None:
+            return
+        if isinstance(cb, _OutlierCheckBox):
+            cb._is_manual = is_manual
+            cb.setProperty("manualOverride", is_manual)
+            cb.style().unpolish(cb)
+            cb.style().polish(cb)
+        cell = cb.parentWidget()
+        if cell is not None:
+            if is_manual:
+                cell.setObjectName("outlierOverrideCell")
+                cell.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+                cell.setStyleSheet(
+                    f"QWidget#outlierOverrideCell {{ background-color: {_OVERRIDE_TINT}; "
+                    f"border: 1px solid {COLORS['attention']}; border-radius: 2px; }}"
+                )
+            else:
+                cell.setObjectName("outlierCell")
+                cell.setStyleSheet("QWidget#outlierCell { background: transparent; }")
+
     def _on_outlier_cb_toggled(self, source_filename: str, checked: bool, is_auto_outlier: bool) -> None:
         if self._populating:
             return
         self._pending_focus_outlier = source_filename
         new_override: bool | None = None if (bool(checked) == bool(is_auto_outlier)) else bool(checked)
+        self._apply_outlier_cell_manual_style(self._outlier_cb_by_file.get(source_filename), new_override is not None)
         self.outlier_override_toggled.emit(source_filename, new_override)
 
     def _set_leaf_level_cells(
@@ -2982,29 +3027,30 @@ class SignalFlowPanel(QWidget):
         is_err: bool,
         inactive: bool,
         unassigned: bool,
+        breakdown_card: TableBreakdownCard | None = None,
     ) -> None:
         fdr_txt, fdr_col, fdr_bold, fdr_tip = self._leaf_fader_cell(
             node, meta, row_ctx, inactive=inactive, unassigned=unassigned,
         )
         fdr_it = _make_table_item(fdr_txt, fdr_col, bold=fdr_bold)
-        breakdown_card = (
-            build_leaf_fader_breakdown_card(node, meta, row_ctx)
-            if (not unassigned and not inactive)
-            else None
+        card = (
+            breakdown_card
+            if breakdown_card is not None
+            else (build_leaf_fader_breakdown_card(node, meta, row_ctx) if (not unassigned and not inactive) else None)
         )
         if fdr_tip:
             fdr_it.setToolTip(fdr_tip)
-        if breakdown_card is not None:
-            fdr_it.setData(_RICH_BREAKDOWN_ROLE, breakdown_card)
+        if card is not None:
+            fdr_it.setData(_RICH_BREAKDOWN_ROLE, card)
         self.table.setItem(row, 6, fdr_it)
 
         net_txt, net_col, net_bold = self._leaf_net_delta_cell(
             node, row_ctx, is_err=is_err, inactive=inactive, unassigned=unassigned,
         )
         net_it = _make_table_item(net_txt, net_col, bold=net_bold)
-        if breakdown_card is not None:
-            net_it.setToolTip(breakdown_card.plain_text)
-            net_it.setData(_RICH_BREAKDOWN_ROLE, breakdown_card)
+        if card is not None:
+            net_it.setToolTip(card.plain_text)
+            net_it.setData(_RICH_BREAKDOWN_ROLE, card)
         self.table.setItem(row, 8, net_it)
 
     @staticmethod
@@ -3049,12 +3095,7 @@ class SignalFlowPanel(QWidget):
             meta is not None and meta.classification == "Error"
         )
         gs_off = meta.gain_staging_off if (unassigned and meta is not None) else ctx.gain_staging_off
-        row_ctx = ctx if gs_off == ctx.gain_staging_off else LeafRenderContext(
-            daw_mode=ctx.daw_mode, gain_mode=ctx.gain_mode, trim_plugin=ctx.trim_plugin,
-            rms_off=ctx.rms_off, target_pk=ctx.target_pk, staging_enabled=ctx.staging_enabled,
-            gain_staging_off=gs_off, ignore_balance=ctx.ignore_balance,
-            leaf_shift_db=ctx.leaf_shift_db, shift_summary=ctx.shift_summary,
-        )
+        row_ctx = ctx if gs_off == ctx.gain_staging_off else dc_replace(ctx, gain_staging_off=gs_off)
         inactive = is_err or gs_off or is_leaf_inactive_class(node, meta)
         dim_row = unassigned or is_leaf_inactive_class(node, meta)
         name_col = COLORS["problems"] if is_err else (COLORS["dim"] if dim_row else COLORS["heading"])
@@ -3064,7 +3105,12 @@ class SignalFlowPanel(QWidget):
         if unassigned:
             name_it.setData(Qt.ItemDataRole.UserRole, UNASSIGNED_LEAF_ROLE)
         self.table.setItem(r, 0, name_it)
-        self.table.setItem(r, _CUT_COL, self._make_cut_item(node))
+        leaf_card = (
+            build_leaf_fader_breakdown_card(node, meta, row_ctx)
+            if (not unassigned and not inactive)
+            else None
+        )
+        self.table.setItem(r, _CUT_COL, self._make_cut_item(node, card=leaf_card))
 
         gov_txt, gov_col, gov_bold = resolve_leaf_governing(node, meta, gain_staging_off=gs_off)
         self.table.setItem(r, 2, _make_table_item(gov_txt, COLORS["dim"] if unassigned else gov_col, bold=(gov_bold and not unassigned)))
@@ -3089,6 +3135,7 @@ class SignalFlowPanel(QWidget):
 
         self._set_leaf_fader_and_net_cells(
             r, node, meta, row_ctx, is_err=is_err, inactive=inactive, unassigned=unassigned,
+            breakdown_card=leaf_card,
         )
         self._set_leaf_outlier_cell(r, node, meta, row_ctx, inactive=inactive)
 
@@ -3208,7 +3255,9 @@ class SignalFlowPanel(QWidget):
     def _on_bus_outlier_cb_toggled(self, bus_name: str, checked: bool, is_auto_outlier: bool) -> None:
         if self._populating:
             return
+        self._pending_focus_outlier = f"bus:{bus_name}"
         new_override: bool | None = None if (bool(checked) == bool(is_auto_outlier)) else bool(checked)
+        self._apply_outlier_cell_manual_style(self._bus_outlier_cb_by_name.get(bus_name), new_override is not None)
         self.bus_outlier_override_toggled.emit(bus_name, new_override)
 
     def _append_bus_row(
