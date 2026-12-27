@@ -3,17 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import os
 from pathlib import Path
 from typing import Any
 
 from ..models import SessionContext, TrackContext
-from ..signal_flow import (
-    leaf_file_signatures_from_entries,
-    resolve_effective_gain_mode,
-    signal_flow_attenuate_only,
-)
 from ptxlib.lowlevel import closest_pt_color_index
 from ..ptx import (
     AaxTrimAvailability,
@@ -22,7 +17,6 @@ from ..ptx import (
     PtxSignalPathRef,
     PtxTrack,
     SignalFlowGraph,
-    build_annotated_signal_flow,
 )
 from ..strip_silence import (
     STRIP_SCOPE_GROUP_OPT_IN,
@@ -181,6 +175,7 @@ class _SignalFlowPlanOptions:
     progress_cb: Callable[[int, int, str], None] | None
     cancel_cb: Callable[[], bool] | None
     fader_ceiling_db: float = 12.0
+    bus_outlier_overrides: Mapping[str, bool] | None = None
 
 
 @dataclass(slots=True)
@@ -297,6 +292,29 @@ def _plan_audio_tracks(
     return _PlannedTracksBundle(planned, leaf_entries, leaf_gains, chosen_tracks, excluded, state.warnings)
 
 
+def _reconcile_planned_leaf_gains(
+    planned: list[PlannedAudioTrack],
+    graph: SignalFlowGraph | None,
+) -> list[PlannedAudioTrack]:
+    """Propagate v13-solved leaf clip gain and fader back into PlannedAudioTrack staging."""
+    if graph is None or graph.solver_mode != "v13":
+        return planned
+    nodes_lc = {k.lower(): v for k, v in graph.nodes.items()}
+    updated: list[PlannedAudioTrack] = []
+    for pt in planned:
+        node = nodes_lc.get(pt.track_name.lower())
+        if node is None or pt.staging.baked_gain_db != 0.0:
+            updated.append(pt)
+            continue
+        new_cg = round(node.clip_gain_db, 2)
+        new_fdr = round(node.recommended_fader_db, 1)
+        if abs(new_cg - pt.staging.clip_gain_db) >= 1e-4 or abs(new_fdr - pt.staging.fader_db) >= 1e-4:
+            updated.append(replace(pt, staging=replace(pt.staging, clip_gain_db=new_cg, fader_db=new_fdr)))
+        else:
+            updated.append(pt)
+    return updated
+
+
 def _collect_fader_targets(
     planned: list[PlannedAudioTrack], graph: SignalFlowGraph | None
 ) -> tuple[dict[str, float], dict[str, float]]:
@@ -306,6 +324,7 @@ def _collect_fader_targets(
             faders[pt.track_name] = round(pt.staging.fader_db, 1)
     if graph is None:
         return faders, {}
+    is_v13 = graph.solver_mode == "v13"
     nodes_lc = {k.lower(): v for k, v in graph.nodes.items()}
     for pt in planned:
         node = nodes_lc.get(pt.track_name.lower())
@@ -313,7 +332,8 @@ def _collect_fader_targets(
             continue
         rec = round(node.recommended_fader_db, 1)
         cur = round(pt.staging.fader_db, 1)
-        if abs(graph.leaf_fader_shift_db) >= 0.05 or abs(rec - cur) >= 0.05:
+        eps = 1e-4 if (is_v13 and abs(pt.staging.baked_gain_db) < 1e-9) else 0.05
+        if abs(graph.leaf_fader_shift_db) >= eps or abs(rec - cur) >= eps:
             faders[pt.track_name] = rec
     for bus_name, bus_db in graph.recommended_bus_faders().items():
         faders.setdefault(bus_name, bus_db)
@@ -326,27 +346,21 @@ def _compute_plan_signal_flow(
     bundle: _PlannedTracksBundle,
     opts: _SignalFlowPlanOptions,
 ) -> SignalFlowGraph:
-    sf_cfg = {**session.config, "protools_pan_law_db": opts.pan_law_db}
-    gs_mode = session.effective_gain_staging_mode()
-    eff_mode = resolve_effective_gain_mode(
-        "clip_gain", gain_staging_mode=gs_mode,
-    )
-    eff_stage_buses = bool(opts.stage_bus_faders and session.gain_staging_enabled)
-    graph = build_annotated_signal_flow(
-        ptx, None, sf_cfg,
-        stage_bus_faders=eff_stage_buses,
-        attenuate_only=signal_flow_attenuate_only(eff_mode, gain_staging_mode=gs_mode),
+    from .protools_ptx import run_protools_signal_flow
+
+    graph = run_protools_signal_flow(
+        ptx, session, bundle.leaf_entries, bundle.leaf_gains,
+        stage_bus_faders=opts.stage_bus_faders,
+        pan_law_db=opts.pan_law_db,
+        fader_ceiling_db=opts.fader_ceiling_db,
         strict_slot_a=opts.strict_slot_a,
         allow_missing_donor=opts.allow_missing_donor,
-        allow_leaf_convergence=(eff_mode == GAIN_MODE_CLIP_AND_FADER and eff_stage_buses),
         leaf_loader=lambda name: load_preview_leaf(name, bundle.leaf_entries, bundle.excluded),
-        leaf_gains=bundle.leaf_gains,
-        leaf_file_signatures=leaf_file_signatures_from_entries(bundle.leaf_entries),
         bus_fader_overrides=opts.bus_fader_overrides,
+        bus_outlier_overrides=opts.bus_outlier_overrides,
         preferred_trim_plugin=opts.preferred_trim_plugin,
         allow_donorless_synthesis=opts.allow_donorless_synthesis,
         aax_availability=opts.aax_availability,
-        fader_ceiling_db=opts.fader_ceiling_db,
         progress_cb=opts.progress_cb,
         cancel_cb=opts.cancel_cb,
     )
@@ -436,6 +450,7 @@ def build_protools_creation_plan(
     remove_unused_aux_tracks: bool = True,
     apply_track_colors: bool = True,
     bus_fader_overrides: Mapping[str, float] | None = None,
+    bus_outlier_overrides: Mapping[str, bool] | None = None,
     aax_availability: AaxTrimAvailability | None = None,
     strip_scope: str = STRIP_SCOPE_GROUP_OPT_IN,
     strip_params: StripSilenceParams | None = None,
@@ -477,21 +492,19 @@ def build_protools_creation_plan(
         strict_slot_a=True, allow_missing_donor=False,
         progress_cb=progress_cb, cancel_cb=cancel_cb,
         fader_ceiling_db=fader_ceiling_db,
+        bus_outlier_overrides=bus_outlier_overrides,
     )
     graph = _compute_plan_signal_flow(ptx, session, bundle, sf_opts) if (compute_signal_flow and bundle.leaf_entries) else None
-    faders, trims = _collect_fader_targets(bundle.planned, graph)
-    replace_trims = graph.replace_slot_a_trim_tracks() if graph is not None else ()
-    expand_folders = _collect_expand_routing_folders(ptx, cleanup_plan)
+    final_planned = _reconcile_planned_leaf_gains(bundle.planned, graph)
+    faders, trims = _collect_fader_targets(final_planned, graph)
     return ProToolsCreationPlan(
-        ptxt_path=str(ptxt_path),
-        session_name=(session.project_name or "").strip() or "Session",
-        audio_spec=audio_spec,
-        tracks=tuple(bundle.planned),
+        ptxt_path=str(ptxt_path), session_name=(session.project_name or "").strip() or "Session",
+        audio_spec=audio_spec, tracks=tuple(final_planned),
         source_audio_paths=tuple(dict.fromkeys(pt.source_filepath for pt in bundle.planned)),
         group_actions=tuple(group_actions), cleanup_plan=cleanup_plan, template_audit=audit,
         signal_flow=graph, recommended_faders_db=faders, recommended_slot_a_trims_db=trims,
-        replace_slot_a_trim_tracks=replace_trims,
+        replace_slot_a_trim_tracks=(graph.replace_slot_a_trim_tracks() if graph is not None else ()),
         trim_plugin=resolved_trim, allow_donorless_trim_synthesis=allow_synth,
-        expand_folder_names=expand_folders,
+        expand_folder_names=_collect_expand_routing_folders(ptx, cleanup_plan),
         excluded_tracks=bundle.excluded, warnings=tuple(warnings),
     )

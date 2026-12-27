@@ -133,9 +133,9 @@ def test_phase3_page_and_signal_flow_panel_reaper_mode() -> None:
     panel = SignalFlowPanel()
     panel.show_empty(assigned_count=0, folder_count=2)
     panel.set_daw_context("reaper", fader_ceiling_db=12.0, apply_trim_gain=True, gain_mode="clip_gain_and_fader")
-    assert panel.table.horizontalHeaderItem(3).text() == "Slot 1 Trim / Item"
+    assert panel.table.horizontalHeaderItem(4).text() == "Slot 1 Trim / Item"
     panel.set_daw_context("reaper", fader_ceiling_db=12.0, apply_trim_gain=True, gain_mode="trim_and_fader")
-    assert panel.table.horizontalHeaderItem(3).text() == "Slot 1 Trim"
+    assert panel.table.horizontalHeaderItem(4).text() == "Slot 1 Trim"
     panel.set_daw_context("reaper", fader_ceiling_db=12.0, apply_trim_gain=True, gain_mode="clip_gain_and_fader")
     assert panel.empty_title.text() == "Assign at least one track to a REAPER folder"
 

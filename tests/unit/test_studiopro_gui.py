@@ -239,11 +239,11 @@ def test_studiopro_open_settings_trim_autocheck_and_signal_flow_panel(
 
     panel = SignalFlowPanel()
     panel.set_daw_context("studiopro", fader_ceiling_db=10.0, gain_mode="clip_gain_and_fader", trim_plugin="input_fx")
-    assert panel.table.horizontalHeaderItem(3).text() == "InputFX / Clip"
+    assert panel.table.horizontalHeaderItem(4).text() == "InputFX / Clip"
     panel.set_daw_context("studiopro", fader_ceiling_db=10.0, gain_mode="clip_gain_and_fader", trim_plugin="mixtool")
-    assert panel.table.horizontalHeaderItem(3).text() == "Slot 1 / Clip"
+    assert panel.table.horizontalHeaderItem(4).text() == "Slot 1 / Clip"
     panel.set_daw_context("studiopro", fader_ceiling_db=10.0, gain_mode="trim_and_fader", trim_plugin="input_fx")
-    assert panel.table.horizontalHeaderItem(3).text() == "Pre-Insert Trim"
+    assert panel.table.horizontalHeaderItem(4).text() == "Pre-Insert Trim"
     panel.set_daw_context("studiopro", fader_ceiling_db=10.0, gain_mode="clip_gain_and_fader", trim_plugin="input_fx")
     panel._last_graph = {
         "nodes": {

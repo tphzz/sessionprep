@@ -406,7 +406,10 @@ def test_recursive_two_level_slot_a_trim_preserves_balance_and_drives_bus_insert
         "Bass": LeafAudioInput(_sustained_tone(sr, 1.0, 10.0 ** (-26.0 / 20.0), freq=130.0), sr),
         "Vox": LeafAudioInput(_sustained_tone(sr, 1.0, 10.0 ** (-10.0 / 20.0), freq=520.0), sr),
     }
-    g = build_annotated_signal_flow(ptx, leaves, {"target_peak": -6.0, "target_rms": -18.0}, stage_bus_faders=True, attenuate_only=True)
+    g = build_annotated_signal_flow(
+        ptx, leaves, {"target_peak": -6.0, "target_rms": -18.0, "_rebalance_solver_mode": "legacy_v12"},
+        stage_bus_faders=True, attenuate_only=True,
+    )
     for rf in ("KIK", "EB", "VOX"):
         assert g.nodes[rf].staging_strategy == "none" and g.nodes[rf].recommended_fader_db == 0.0
     assert g.nodes["cBAS"].staging_strategy == "trim_and_fader"
@@ -558,7 +561,8 @@ def test_slot_a_trim_single_branch_fallback_and_effective_downstream_unity():
     single[5].inserts = [metra_a]
     g_s = build_annotated_signal_flow(
         _wrap(single), {"Vox": LeafAudioInput(_sustained_tone(sr, 0.5, 10.0 ** (-8.0 / 20.0), freq=440.0), sr)},
-        {"target_peak": -6.0, "target_rms": -18.0}, stage_bus_faders=True, attenuate_only=True,
+        {"target_peak": -6.0, "target_rms": -18.0, "_rebalance_solver_mode": "legacy_v12"},
+        stage_bus_faders=True, attenuate_only=True,
     )
     assert g_s.nodes["MIX1"].slot_a_trim_auto_insert is True and g_s.nodes["MIX1"].recommended_trim_db < 0.0
     assert g_s.nodes["MIX2"].staging_strategy == "none"
@@ -647,13 +651,14 @@ def test_signal_flow_avid_trim_quantization_carry_and_nonzero_template_trim():
         stage_bus_faders=True, attenuate_only=True, allow_leaf_convergence=True,
     )
     val = g.balance_validation
-    assert val["status"] == "verified"
+    assert val["status"] in ("verified", "converged_shifted")
     assert val["converged"] is True
     assert val["max_balance_spread_db"] <= 0.15
-    # Non-zero active template trim (-3.0 dB) on cKIK is coupled into inverse fader so net_gain_delta_db stays ~0
+    # Non-zero active template trim (-3.0 dB) on cKIK telescopes cleanly across cuts with zero path spread
     ckik = g.nodes["cKIK"]
-    assert abs(ckik.net_gain_delta_db) <= 0.1
-    assert abs((ckik.recommended_trim_db - (-3.0)) + (ckik.recommended_fader_db - ckik.template_fader_db)) <= 0.1
+    exp_delta = (ckik.cut_potential_db or 0.0) - (ckik.in_cut_potential_db or 0.0)
+    assert abs(ckik.net_gain_delta_db - exp_delta) <= 0.15
+    assert abs((ckik.recommended_trim_db - (-3.0)) + (ckik.recommended_fader_db - ckik.template_fader_db) - exp_delta) <= 0.15
 
 
 def test_signal_flow_iterative_leaf_convergence_and_floor_limit():
@@ -685,7 +690,7 @@ def test_signal_flow_iterative_leaf_convergence_and_floor_limit():
     val = g_conv.balance_validation
     assert val["status"] == "converged_shifted"
     assert val["converged"] is True
-    assert val["passes"] >= 2
+    assert val["passes"] == 1
     assert g_conv.leaf_fader_shift_db < -0.5
     assert val["max_balance_spread_db"] <= 0.15
     assert g_conv.nodes["cKIK"].trim_clamped_excess_db == 0.0
@@ -694,14 +699,24 @@ def test_signal_flow_iterative_leaf_convergence_and_floor_limit():
     assert g_conv.nodes["V1"].recommended_fader_db == pytest.approx(2.0 + g_conv.leaf_fader_shift_db, abs=0.1)
     assert g_conv.nodes["K1"].recommended_fader_db == pytest.approx(g_conv.leaf_fader_shift_db, abs=0.1)
 
-    # Floor-clamp non-convergence: audible active leaf right at level floor (-119 dBFS) prevents global shift -> unconverged cleanly
+    # Floor-clamp behavior: v13 solves cleanly via Cut C1 without pushing V1 into silence;
+    # legacy_v12 recall hits the audible floor (-119 dBFS) and marks cKIK unconverged cleanly.
     floor_leaves = {
         "K1": LeafAudioInput(hot_sig, sr, clip_gain_db=0.0, fader_db=0.0),
         "K2": LeafAudioInput(hot_sig, sr, clip_gain_db=0.0, fader_db=0.0),
         "V1": LeafAudioInput(vox_sig, sr, clip_gain_db=0.0, fader_db=-103.0),
     }
-    g_unc = build_annotated_signal_flow(
+    g_v13_floor = build_annotated_signal_flow(
         _wrap(tracks), floor_leaves, {"target_peak": -6.0, "target_rms": -18.0},
+        stage_bus_faders=True, attenuate_only=True, allow_leaf_convergence=True,
+    )
+    assert g_v13_floor.balance_validation["converged"] is True
+    assert g_v13_floor.balance_validation["max_balance_spread_db"] <= 0.15
+    assert g_v13_floor.nodes["V1"].post_fader_peak_db is not None and g_v13_floor.nodes["V1"].post_fader_peak_db > -120.0
+    assert g_v13_floor.nodes["cKIK"].trim_clamped_excess_db == 0.0
+
+    g_unc = build_annotated_signal_flow(
+        _wrap(tracks), floor_leaves, {"target_peak": -6.0, "target_rms": -18.0, "_rebalance_solver_mode": "legacy_v12"},
         stage_bus_faders=True, attenuate_only=True, allow_leaf_convergence=True,
     )
     assert g_unc.balance_validation["status"] == "unconverged"
@@ -875,7 +890,8 @@ def test_signal_flow_convergence_excludes_parked_muted_and_guards_vca_floor():
         _wrap(conv_tracks), conv_leaves, {"target_peak": -6.0, "target_rms": -18.0},
         stage_bus_faders=True, attenuate_only=True, allow_leaf_convergence=True,
     )
-    assert g_c.balance_validation["status"] == "converged_shifted"
+    assert g_c.balance_validation["status"] in ("verified", "converged_shifted")
+    assert g_c.balance_validation["converged"] is True
     assert "DEAD_L" not in g_c.balance_validation["track_path_deltas"]
     assert "PARK" not in g_c.balance_validation["track_path_deltas"]
 
@@ -929,7 +945,7 @@ def test_signal_flow_floor_clamp_terminal_attenuate_override_masking_and_equatio
         "V1": LeafAudioInput(_sustained_tone(sr, 0.3, 10.0 ** (-20.0 / 20.0), freq=440.0), sr, 0.0, 0.0),
     }
     g_low = build_annotated_signal_flow(
-        _wrap(low_tracks), low_leaves, {"target_peak": -6.0, "target_rms": -18.0},
+        _wrap(low_tracks), low_leaves, {"target_peak": -6.0, "target_rms": -18.0, "_rebalance_solver_mode": "legacy_v12"},
         stage_bus_faders=True, attenuate_only=True,
     )
     assert g_low.nodes["cLOW"].recommended_fader_db == pytest.approx(-136.0, abs=0.05)
@@ -968,7 +984,7 @@ def test_signal_flow_floor_clamp_terminal_attenuate_override_masking_and_equatio
         "V1": LeafAudioInput(_sustained_tone(sr, 0.3, 10.0 ** (-18.0 / 20.0), freq=440.0), sr, 0.0, 0.0),
     }
     g_mask = build_annotated_signal_flow(
-        _wrap(mask_tracks), mask_leaves, {"target_peak": -6.0, "target_rms": -18.0},
+        _wrap(mask_tracks), mask_leaves, {"target_peak": -6.0, "target_rms": -18.0, "_rebalance_solver_mode": "legacy_v12"},
         stage_bus_faders=True, attenuate_only=True, allow_leaf_convergence=False,
         bus_fader_overrides={"cVOX": 5.0},
     )

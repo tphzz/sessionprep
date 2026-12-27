@@ -241,9 +241,9 @@ def test_ardour_open_settings_signal_flow_panel_and_graph_terminology(
     panel.set_daw_context("ardour", fader_ceiling_db=6.0, gain_mode="clip_gain_and_fader")
     panel.show_empty(assigned_count=0, folder_count=0)
     assert "an Ardour template folder" in panel.empty_title.text()
-    assert panel.table.horizontalHeaderItem(3).text() == "Input Trim / Region"
+    assert panel.table.horizontalHeaderItem(4).text() == "Input Trim / Region"
     panel.set_daw_context("ardour", fader_ceiling_db=6.0, gain_mode="trim_and_fader")
-    assert panel.table.horizontalHeaderItem(3).text() == "Input Trim"
+    assert panel.table.horizontalHeaderItem(4).text() == "Input Trim"
     panel.set_daw_context("ardour", fader_ceiling_db=6.0, gain_mode="clip_gain_and_fader")
 
     graph_dict = {

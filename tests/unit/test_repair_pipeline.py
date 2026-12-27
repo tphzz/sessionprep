@@ -179,7 +179,8 @@ def test_normalization_uses_corrected_peak_and_each_render_starts_from_original(
     gain = normalization.gain_db
     assert normalization.data["detected_peak_db"] == pytest.approx(corrected_peak, abs=1e-5)
     assert gain == pytest.approx(-6 - corrected_peak, abs=1e-5)
-    assert normalization.data["fader_offset"] == pytest.approx(-gain)
+    shift = session.gain_staging["bimodal_normalize"].fader_rebalance_shift
+    assert normalization.data["fader_offset"] == pytest.approx(-gain + shift)
     output = tmp_path / "output"
     render = getattr(pipeline, writer)
     expected_with_gain = corrected if writer == "prepare" else corrected * 10 ** (gain / 20)
@@ -227,9 +228,10 @@ def test_gain_linked_group_uses_the_corrected_sustained_rms_before_rebalancing(t
     first_gain = -18 - 20 * math.log10(0.07 / math.sqrt(2))
     second_gain = -18 - 20 * math.log10(0.25 / math.sqrt(2))
     assert first_result.data["gain_db_individual"] == pytest.approx(first_gain, abs=0.03)
+    shift = session.gain_staging["bimodal_normalize"].fader_rebalance_shift
     for result in [first_result, second_result]:
         assert result.gain_db == pytest.approx(second_gain, abs=0.03)
-        assert result.data["fader_offset"] == pytest.approx(-second_gain, abs=0.03)
+        assert result.data["fader_offset"] == pytest.approx(-second_gain + shift, abs=0.03)
 
 
 def test_local_rumble_is_eligible_when_the_whole_track_average_is_clean(tmp_path):
@@ -460,7 +462,7 @@ def test_multi_source_prepare_only_publishes_a_representable_fader(tmp_path):
     time = np.arange(rate) / rate
     tracks = [source_track(tmp_path, f"Stem{i}.wav", 0.05 * np.sin(2 * np.pi * hz * time), rate)
               for i, hz in enumerate([330, 550])]
-    pipeline, session = analyze(tracks, fader_headroom_db=0)
+    pipeline, session = analyze(tracks, fader_headroom_mode="custom", fader_headroom_db=0)
     routes = [TopologySource(track.filename, [ChannelRoute(0, 0)]) for track in tracks]
     session.topology = TopologyMapping([TopologyEntry("Mix.wav", 1, routes)])
     target = tmp_path / "prepared"

@@ -88,6 +88,7 @@ def normalize_track_gain_method(
 AUDIO_TRACK_TYPES = frozenset({"Audio", "RoutingFolder", "Aux", "Instrument", "Master"})
 MIN_SIGNAL_DB = -120.0
 MIN_SIGNAL_LIN = 10.0 ** (MIN_SIGNAL_DB / 20.0)
+STREAM_METER_VERSION = "v13.stream.2"
 
 
 @dataclass(frozen=True)
@@ -286,6 +287,7 @@ class LeafAudioInput:
     fader_db: float = 0.0
     baked_gain_db: float = 0.0
     trim_gain_db: float = 0.0
+    filepath: str | None = None
 
 
 @dataclass(frozen=True)
@@ -359,6 +361,32 @@ class SignalFlowNode:
     recommended_fader_db: float = 0.0
     post_fader_peak_db: float | None = None
     post_fader_rms_db: float | None = None
+    # Schema v13 DAG-cut placement, relaxation, separate rounding accounting, and cancellation status
+    in_cut_id: str | None = None
+    out_cut_id: str | None = None
+    cut_display_label: str = ""
+    cut_potential_db: float | None = None
+    in_cut_potential_db: float | None = None
+    is_cut_locked: bool = False
+    is_rebalance_outlier: bool = False
+    is_auto_outlier: bool = False
+    outlier_driver: str | None = None
+    relaxation_policy: str = "ordinary"
+    relaxation_db: float = 0.0
+    unrelaxed_pre_gain_db: float | None = None
+    true_peak_db: float | None = None
+    pre_fader_true_peak_db: float | None = None
+    post_fader_true_peak_db: float | None = None
+    true_peak_verified: bool = False
+    quantization_attenuation_db: float = 0.0
+    ride_room_shortfall_db: float = 0.0
+    gain_rounding_error_db: float = 0.0
+    ride_room_available_db: float | None = None
+    path_delta_min_db: float | None = None
+    path_delta_max_db: float | None = None
+    is_cancellation_silent: bool = False
+    cancellation_residual_db: float | None = None
+    is_balance_excluded: bool = False
 
 
 @dataclass
@@ -380,14 +408,28 @@ class SignalFlowGraph:
     balance_validation: dict[str, Any] = field(default_factory=dict)
     pan_law_compensated: bool = False
     slot_label: str = "Slot A"
+    cut_potentials: dict[str, float] = field(default_factory=dict)
+    cut_labels: dict[str, str] = field(default_factory=dict)
+    cut_members: dict[str, list[str]] = field(default_factory=dict)
+    optional_cuts_split: bool = False
+    solver_mode: str = "v13"
+    headroom_mode: str = "auto_balanced"
+    strict_bus_relaxation: bool = False
+    bus_outlier_overrides: dict[str, bool] = field(default_factory=dict)
 
     def recommended_bus_faders(self) -> dict[str, float]:
-        """Return ``{track_name: fader_db}`` for staged bus/folder nodes whose fader changed."""
-        return {
-            name: round(node.recommended_fader_db, 1)
-            for name, node in self.nodes.items()
-            if node.staged and (node.is_overridden or abs(node.recommended_fader_db - node.template_fader_db) >= 0.05)
-        }
+        """Return ``{track_name: fader_db}`` for staged or overridden bus/folder nodes whose fader changed."""
+        is_v13 = self.solver_mode == "v13"
+        eps = 1e-4 if is_v13 else 0.05
+        ndigits = 2 if is_v13 else 1
+        out: dict[str, float] = {}
+        for name, node in self.nodes.items():
+            if not (node.is_overridden or (node.staged and node.staging_strategy in ("trim_and_fader", "fader_only"))):
+                continue
+            target_fdr = round(node.recommended_fader_db, ndigits)
+            if node.is_overridden or abs(target_fdr - node.template_fader_db) >= eps:
+                out[name] = target_fdr
+        return out
 
     def recommended_slot_a_trims(self) -> dict[str, float]:
         """Return ``{track_name: trim_db}`` for staged bus nodes whose Slot A Trim should be patched."""
@@ -396,7 +438,7 @@ class SignalFlowGraph:
             if not (node.staged and node.slot_a_trim_plugin and node.staging_strategy in ("trim_and_fader", "trim_only")):
                 continue
             prec = max(1, int(node.slot_a_trim_precision))
-            eps = 0.02 if prec >= 2 else 0.05
+            eps = 1e-4 if self.solver_mode == "v13" else (0.02 if prec >= 2 else 0.05)
             if (
                 node.slot_a_trim_replace
                 or abs(node.recommended_trim_db - node.template_trim_db) >= eps
@@ -430,6 +472,14 @@ class SignalFlowGraph:
             "leaf_fader_shift_db": self.leaf_fader_shift_db,
             "blocked_nodes": dict(self.blocked_nodes),
             "balance_validation": dict(self.balance_validation),
+            "cut_potentials": dict(self.cut_potentials),
+            "cut_labels": dict(self.cut_labels),
+            "cut_members": {k: list(v) for k, v in self.cut_members.items()},
+            "optional_cuts_split": bool(self.optional_cuts_split),
+            "solver_mode": self.solver_mode,
+            "headroom_mode": self.headroom_mode,
+            "strict_bus_relaxation": bool(self.strict_bus_relaxation),
+            "bus_outlier_overrides": dict(self.bus_outlier_overrides),
             "recommended_bus_faders": self.recommended_bus_faders(),
             "recommended_slot_a_trims": self.recommended_slot_a_trims(),
         }

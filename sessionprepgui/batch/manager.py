@@ -6,7 +6,7 @@ from typing import Any
 from collections.abc import Callable
 
 from PySide6.QtCore import QObject, Signal, Slot
-from sessionpreplib.config import FADER_REBALANCE_P100
+from sessionpreplib.config import FADER_REBALANCE_P100, HEADROOM_MODE_CUSTOM
 from sessionpreplib.gain_staging import apply_group_gains, sync_output_track_gain_state
 from sessionpreplib.models import SessionContext
 from sessionpreplib.daw_processor import DawProcessor
@@ -14,7 +14,11 @@ from sessionpreplib.daw_processors import create_runtime_daw_processors
 
 from ..daw.capabilities import coerce_gui_daw_config
 from sessionprepgui.analysis.worker import DawCheckWorker, SessionAssemblyWorker
-from sessionprepgui.session.io import LEGACY_P100_REBALANCE_BASELINE, restore_layout_sources
+from sessionprepgui.session.io import (
+    LEGACY_P100_REBALANCE_BASELINE,
+    LEGACY_V12_REBALANCE_BASELINE,
+    restore_layout_sources,
+)
 
 from .panel import BatchItem
 
@@ -255,10 +259,20 @@ class BatchManager(QObject):
         for component in (*default_detectors(), *default_processors(), *default_daw_processors()):
             for param in getattr(component.__class__, "config_params", lambda: [])():
                 flat_config[param.key] = param.default
-        if state_dict.get("rebalance_baseline") == LEGACY_P100_REBALANCE_BASELINE:
+        rebal_token = state_dict.get("rebalance_baseline")
+        if rebal_token == LEGACY_P100_REBALANCE_BASELINE:
+            flat_config["fader_headroom_mode"] = HEADROOM_MODE_CUSTOM
             flat_config["fader_rebalance_mode"] = FADER_REBALANCE_P100
             flat_config["fader_outlier_headroom_db"] = 2.0
             flat_config["fader_rebalance_outlier_relax"] = False
+            flat_config["fader_strict_bus_relaxation"] = False
+            flat_config["_rebalance_solver_mode"] = LEGACY_P100_REBALANCE_BASELINE
+        elif rebal_token == LEGACY_V12_REBALANCE_BASELINE:
+            flat_config["fader_headroom_mode"] = HEADROOM_MODE_CUSTOM
+            flat_config["fader_strict_bus_relaxation"] = False
+            flat_config["_rebalance_solver_mode"] = LEGACY_V12_REBALANCE_BASELINE
+        else:
+            flat_config["_rebalance_solver_mode"] = "v13"
         if state_dict.get("session_config"):
             flat_config.update(flatten_structured_config(state_dict["session_config"]))
         elif isinstance(state_dict.get("session_config_overrides"), dict) and state_dict["session_config_overrides"]:
@@ -320,6 +334,13 @@ class BatchManager(QObject):
             base_transfer_manifest=state_dict.get("base_transfer_manifest", []),
             project_name=state_dict.get("project_name", ""),
             gain_staging_mode=gs_mode,
+            strict_phase_groups=list(state_dict.get("strict_phase_groups") or []),
+            dry_null_config=(
+                dict(state_dict["dry_null_config"])
+                if isinstance(state_dict.get("dry_null_config"), dict)
+                else {}
+            ),
+            stem_print_taps=list(state_dict.get("stem_print_taps") or []),
         )
         session.output_tracks = state_dict.get("output_tracks", [])
         return session
@@ -356,9 +377,12 @@ class BatchManager(QObject):
             linked_groups=linked,
             headroom_db=session.config.get("fader_headroom_db", 8.0),
             anchor=session.config.get("anchor"),
+            headroom_mode=session.config.get("fader_headroom_mode"),
             rebalance_mode=session.config.get("fader_rebalance_mode"),
             outlier_headroom_db=session.config.get("fader_outlier_headroom_db"),
             allow_outlier_relax=session.config.get("fader_rebalance_outlier_relax"),
+            strict_bus_relaxation=session.config.get("fader_strict_bus_relaxation"),
+            solver_mode=session.config.get("_rebalance_solver_mode"),
             allow_disk_reload=False,
         )
         if sync_output_track_gain_state(session) and session.prepare_state == "ready":

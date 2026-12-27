@@ -149,7 +149,8 @@ def test_dawproject_6db_fader_ceiling_and_iterative_leaf_convergence():
     assert g_conv.balance_validation["converged"] is True
     assert g_conv.balance_validation["max_balance_spread_db"] <= 0.15
 
-    # Compare against Pro Tools +12 dB ceiling: needs no leaf shift for the same -12 dB trim!
+    # Compare against Pro Tools +12 dB ceiling:
+    # Under v13 Balanced Ride Room (+12 dB -> +4.8 dB normal target), Cut 0 shifts down so VOX BUS gets ride room.
     g_pt = build_signal_flow(
         mixer, leaves, cfg,
         host_limits=PROTOOLS_GAIN_LIMITS,
@@ -157,9 +158,22 @@ def test_dawproject_6db_fader_ceiling_and_iterative_leaf_convergence():
         attenuate_only=True,
         allow_leaf_convergence=True,
     )
-    assert g_pt.leaf_fader_shift_db == 0.0
-    assert g_pt.nodes["VOX BUS"].recommended_fader_db == pytest.approx(12.0, abs=0.1)
-    assert g_pt.balance_validation["status"] == "verified"
+    assert g_pt.nodes["VOX BUS"].recommended_fader_db <= 4.85
+    assert g_pt.nodes["VOX BUS"].trim_clamped_excess_db <= 0.15
+    assert g_pt.balance_validation["converged"] is True
+    assert g_pt.balance_validation["max_balance_spread_db"] <= 0.15
+
+    # Under legacy v12 / custom zero headroom, Pro Tools +12 dB ceiling needs no leaf shift for -12 dB trim!
+    g_pt_leg = build_signal_flow(
+        mixer, leaves, {**cfg, "_rebalance_solver_mode": "legacy_v12"},
+        host_limits=PROTOOLS_GAIN_LIMITS,
+        stage_bus_faders=True,
+        attenuate_only=True,
+        allow_leaf_convergence=True,
+    )
+    assert g_pt_leg.leaf_fader_shift_db == 0.0
+    assert g_pt_leg.nodes["VOX BUS"].recommended_fader_db == pytest.approx(12.0, abs=0.1)
+    assert g_pt_leg.balance_validation["status"] == "verified"
 
 
 def test_leaf_trim_gain_staging_balance_caveat_and_equation():

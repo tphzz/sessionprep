@@ -10,6 +10,11 @@ from typing import Any
 
 _PARALLEL_INF_DB = -140.0
 _BALANCE_TOL_DB = 0.15
+_V13_BALANCE_TOL_DB = 0.10
+DRY_OUTPUT_SCOPE_NOTE = (
+    "Covers the checked dry routes and print taps. "
+    "Later plugin processing and FX returns can still cause clipping."
+)
 
 COLUMN_TITLES: tuple[str, ...] = (
     "AUDIO TRACKS",
@@ -58,6 +63,31 @@ class BalanceValidationReport:
     non_finite_nodes: dict[str, str] = field(default_factory=dict)
     pre_fader_send_caveats: list[PreFaderSendCaveat] = field(default_factory=list)
     summary: str = ""
+    # Schema v13 dry-balance, dry-output, cut, taper-health, and Phase 3 verification diagnostics
+    solver_mode: str = "v13"
+    headroom_mode: str = "auto_balanced"
+    dry_balance_verified: bool = False
+    dry_output_verified: bool | None = None
+    dry_output_peak_db: float | None = None
+    dry_output_true_peak_db: float | None = None
+    dry_output_scope_note: str = DRY_OUTPUT_SCOPE_NOTE
+    true_peak_unverified: bool = False
+    ride_room_reduced: bool = False
+    max_ride_room_shortfall_db: float = 0.0
+    reduced_allowance_disclosed: bool = False
+    optional_cuts_split: bool = False
+    cut_count: int = 0
+    cut_potentials: dict[str, float] = field(default_factory=dict)
+    cut_labels: dict[str, str] = field(default_factory=dict)
+    taper_health: dict[str, Any] = field(default_factory=dict)
+    path_witnesses: dict[str, Any] = field(default_factory=dict)
+    conflict_diagnostics: list[str] = field(default_factory=list)
+    cancellation_silent_nodes: list[str] = field(default_factory=list)
+    stem_print_results: list[dict[str, Any]] = field(default_factory=list)
+    strict_group_results: list[dict[str, Any]] = field(default_factory=list)
+    dry_null_results: list[dict[str, Any]] = field(default_factory=list)
+    verification_boundary: str = "plan"
+    streaming_diagnostics: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -217,11 +247,11 @@ def _has_disconnected_output(node: Any) -> bool:
     return not _get(node, "output_bus")
 
 
-def _trace_leaf_path_delta(
+def _trace_leaf_path_and_sink(
     leaf_name: str,
     nodes: Mapping[str, Any],
     main_out: Mapping[str, list[str]],
-) -> float | None:
+) -> tuple[float, str] | None:
     leaf = nodes[leaf_name]
     if not _is_active_node(leaf) or _get(leaf, "post_fader_peak_db") is None:
         return None
@@ -243,7 +273,40 @@ def _trace_leaf_path_delta(
         visited.add(nxt)
         total += _safe_float(_get(nodes[nxt], "net_gain_delta_db", 0.0))
         cur = nxt
-    return round(total, 2)
+    cur_nd = nodes[cur]
+    sink_key = (
+        f"master:{cur}"
+        if str(_get(cur_nd, "track_type", "")) == "Master"
+        else f"out:{str(_get(cur_nd, 'output_bus', '') or cur)}"
+    )
+    return round(total, 2), sink_key
+
+
+def _trace_leaf_path_delta(
+    leaf_name: str,
+    nodes: Mapping[str, Any],
+    main_out: Mapping[str, list[str]],
+) -> float | None:
+    res = _trace_leaf_path_and_sink(leaf_name, nodes, main_out)
+    return res[0] if res is not None else None
+
+
+def _realized_spread_by_sink(
+    nodes: Mapping[str, Any],
+    main_out: Mapping[str, list[str]],
+    track_deltas: Mapping[str, float],
+) -> float:
+    by_sink: dict[str, list[float]] = {}
+    for name, delta in track_deltas.items():
+        if not math.isfinite(delta):
+            continue
+        traced = _trace_leaf_path_and_sink(name, nodes, main_out)
+        sink_key = traced[1] if traced is not None else "__default__"
+        by_sink.setdefault(sink_key, []).append(delta)
+    return round(
+        max((max(g) - min(g) for g in by_sink.values() if len(g) >= 2), default=0.0),
+        3,
+    )
 
 
 def _format_validation_summary(
@@ -322,9 +385,10 @@ def _collect_validation_metrics(
         if _get(node, "slot_a_blocked_error"):
             blocked[name] = str(_get(node, "slot_a_blocked_error"))
         if ttype in ("Audio", "Instrument"):
-            delta = _trace_leaf_path_delta(name, nodes, main_out)
-            if delta is not None:
-                track_deltas[name] = delta
+            if not _get(node, "is_balance_excluded", False):
+                delta = _trace_leaf_path_delta(name, nodes, main_out)
+                if delta is not None:
+                    track_deltas[name] = delta
             continue
         if _get(node, "staged"):
             staged_count += 1
@@ -347,6 +411,43 @@ def _collect_validation_metrics(
     return track_deltas, bus_deltas, overridden, clamped, blocked, non_finite, unsim_ins, unsim_count, staged_count
 
 
+def _apply_placement_extras(
+    rep: BalanceValidationReport,
+    ex: Mapping[str, Any],
+    *,
+    dry_bal_ok: bool,
+    solver_mode: str,
+    headroom_mode: str,
+) -> None:
+    cut_pots = dict(ex.get("cut_potentials") or {})
+    rep.solver_mode = solver_mode
+    rep.headroom_mode = headroom_mode
+    rep.dry_balance_verified = dry_bal_ok
+    rep.dry_output_verified = (
+        bool(ex["dry_output_verified"]) if "dry_output_verified" in ex else None
+    )
+    rep.dry_output_peak_db = ex.get("dry_output_peak_db")
+    rep.dry_output_true_peak_db = ex.get("dry_output_true_peak_db")
+    rep.dry_output_scope_note = DRY_OUTPUT_SCOPE_NOTE
+    rep.true_peak_unverified = bool(ex.get("true_peak_unverified", False))
+    rep.ride_room_reduced = bool(ex.get("ride_room_reduced", False))
+    rep.max_ride_room_shortfall_db = float(ex.get("max_ride_room_shortfall_db", 0.0))
+    rep.reduced_allowance_disclosed = bool(ex.get("reduced_allowance_disclosed", False))
+    rep.optional_cuts_split = bool(ex.get("optional_cuts_split", False))
+    rep.cut_count = len(cut_pots)
+    rep.cut_potentials = cut_pots
+    rep.cut_labels = dict(ex.get("cut_labels") or {})
+    rep.taper_health = dict(ex.get("taper_health") or {})
+    rep.path_witnesses = dict(ex.get("path_witnesses") or {})
+    rep.conflict_diagnostics = list(ex.get("conflict_diagnostics") or ())
+    rep.cancellation_silent_nodes = list(ex.get("cancellation_silent_nodes") or ())
+    rep.stem_print_results = list(ex.get("stem_print_results") or ())
+    rep.strict_group_results = list(ex.get("strict_group_results") or ())
+    rep.dry_null_results = list(ex.get("dry_null_results") or ())
+    rep.verification_boundary = str(ex.get("verification_boundary", "plan"))
+    rep.streaming_diagnostics = dict(ex["streaming_diagnostics"]) if isinstance(ex.get("streaming_diagnostics"), Mapping) else None
+
+
 def validate_signal_flow_balance(
     session_like: Any,
     nodes: Mapping[str, Any],
@@ -358,25 +459,42 @@ def validate_signal_flow_balance(
     leaf_fader_shift_db: float = 0.0,
     parallel_inf_db: float = _PARALLEL_INF_DB,
     slot_label: str = "Slot A",
+    solver_mode: str = "v13",
+    headroom_mode: str = "auto_balanced",
+    placement_extras: Mapping[str, Any] | None = None,
 ) -> BalanceValidationReport:
     """Compute formal balance-preservation and convergence diagnostics for a SignalFlowGraph."""
+    main_out = _main_outgoing_map(edges)
     track_deltas, bus_deltas, overridden, clamped, blocked, non_finite, unsim_ins, unsim_count, staged_count = (
-        _collect_validation_metrics(nodes, _main_outgoing_map(edges))
+        _collect_validation_metrics(nodes, main_out)
     )
     vals = [v for v in track_deltas.values() if math.isfinite(v)]
-    spread = round(max(vals) - min(vals), 2) if len(vals) >= 2 else 0.0
+    ex = dict(placement_extras or {})
+    realized_spread = _realized_spread_by_sink(nodes, main_out, track_deltas)
+    ext_spread = ex.get("max_balance_spread_db")
+    if ext_spread is not None and math.isfinite(float(ext_spread)):
+        use_realized = bool(ex.get("has_neutral_leaf_metadata")) and not overridden
+        spread = round(max(float(ext_spread), realized_spread if use_realized else float(ext_spread)), 3)
+    else:
+        spread = round(realized_spread, 2)
     global_delta = round(sorted(vals)[len(vals) // 2], 2) if vals else None
     caveats = _scan_pre_fader_send_caveats(session_like, nodes, parallel_inf_db=parallel_inf_db)
+    tol_db = _V13_BALANCE_TOL_DB if solver_mode == "v13" else _BALANCE_TOL_DB
+    conflicts = list(ex.get("conflict_diagnostics") or ())
+    feasible = bool(ex.get("feasible", True))
+    has_dry_out_flag = "dry_output_verified" in ex
+    dry_out_ok = bool(ex.get("dry_output_verified", True)) if has_dry_out_flag else True
+    has_dry_signal = bool(vals) or (ex.get("dry_output_peak_db") is not None)
 
     if non_finite:
         status, converged = "error", False
     elif blocked:
         status, converged = "blocked", False
-    elif clamped:
+    elif clamped or not feasible or conflicts or (solver_mode == "v13" and attenuate_only and has_dry_signal and not dry_out_ok):
         status, converged = "unconverged", False
     elif overridden:
         status, converged = "override_drift", True
-    elif attenuate_only and spread > _BALANCE_TOL_DB:
+    elif attenuate_only and spread > tol_db + 1e-9:
         status, converged = "unconverged", False
     elif caveats:
         status, converged = "caveat", True
@@ -385,25 +503,17 @@ def validate_signal_flow_balance(
     else:
         status, converged = "verified", True
 
+    dry_bal_ok = bool(attenuate_only and converged and not non_finite and not blocked and not overridden and spread <= tol_db + 1e-9)
     rep = BalanceValidationReport(
-        status=status,
-        converged=converged,
-        passes=passes,
-        leaf_fader_shift_db=round(leaf_fader_shift_db, 1),
-        global_path_delta_db=global_delta,
-        max_balance_spread_db=spread,
-        active_leaf_count=len(vals),
-        staged_bus_count=staged_count,
-        unsimulated_insert_busses=unsim_ins,
-        unsimulated_insert_count=unsim_count,
-        track_path_deltas=track_deltas,
-        bus_net_deltas=bus_deltas,
-        overridden_busses=overridden,
-        clamped_busses=clamped,
-        blocked_busses=blocked,
-        non_finite_nodes=non_finite,
-        pre_fader_send_caveats=caveats,
+        status=status, converged=converged, passes=passes,
+        leaf_fader_shift_db=round(leaf_fader_shift_db, 2), global_path_delta_db=global_delta,
+        max_balance_spread_db=spread, active_leaf_count=len(vals), staged_bus_count=staged_count,
+        unsimulated_insert_busses=unsim_ins, unsimulated_insert_count=unsim_count,
+        track_path_deltas=track_deltas, bus_net_deltas=bus_deltas,
+        overridden_busses=overridden, clamped_busses=clamped, blocked_busses=blocked,
+        non_finite_nodes=non_finite, pre_fader_send_caveats=caveats,
     )
+    _apply_placement_extras(rep, ex, dry_bal_ok=dry_bal_ok, solver_mode=solver_mode, headroom_mode=headroom_mode)
     rep.summary = _format_validation_summary(
         rep, attenuate_only=attenuate_only, stage_bus_faders=stage_bus_faders, slot_label=slot_label,
     )

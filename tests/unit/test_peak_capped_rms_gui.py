@@ -150,15 +150,16 @@ def test_signal_flow_panel_governs_column_estimates_and_exact_insert_count(qapp)
     }
     try:
         panel.show_graph(graph, staging_enabled=True)
-        assert panel.table.horizontalHeaderItem(1).text() == "Governs"
-        assert panel.table.horizontalHeaderItem(3).text() == "Slot A Trim / Clip"
-        assert panel.table.horizontalHeaderItem(7).text() == "Net \u0394 (dB)"
+        assert panel.table.horizontalHeaderItem(1).text() == "Cut"
+        assert panel.table.horizontalHeaderItem(2).text() == "Governs"
+        assert panel.table.horizontalHeaderItem(4).text() == "Slot A Trim / Clip"
+        assert panel.table.horizontalHeaderItem(8).text() == "Net \u0394 (dB)"
         assert "Initial linear estimates" in panel.status_pill.toolTip()
         assert "2 active template inserts unsimulated" in panel.status_pill.toolTip()
         # Non-staged Tier 1 RoutingFolder & Master show em-dash; staged cBAS shows RMS
-        assert panel.table.item(panel._row_by_node["KIK"], 1).text() == "\u2014"
-        assert panel.table.item(panel._row_by_node["cBAS"], 1).text() == "RMS"
-        assert panel.table.item(panel._row_by_node["Master"], 1).text() == "\u2014"
+        assert panel.table.item(panel._row_by_node["KIK"], 2).text() == "\u2014"
+        assert panel.table.item(panel._row_by_node["cBAS"], 2).text() == "RMS"
+        assert panel.table.item(panel._row_by_node["Master"], 2).text() == "\u2014"
         # Graph view badge shows RMS for staged bus and blank for non-staged folder
         assert _role_badge("bus", graph["nodes"]["cBAS"])[0] == "RMS"
         assert _role_badge("folder", graph["nodes"]["KIK"])[0] == ""

@@ -6,7 +6,7 @@ from collections.abc import Mapping
 import math
 from typing import Any
 
-from PySide6.QtCore import QEvent, QPointF, QRect, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -31,6 +31,7 @@ from PySide6.QtWidgets import (
     QGraphicsScene,
     QGraphicsSimpleTextItem,
     QGraphicsView,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QPushButton,
@@ -54,6 +55,8 @@ from .signal_flow_leaf import (
     LeafRenderContext,
     LeafTrackMeta,
     build_graph_audio_tracks_subtitle,
+    cut_badge_style,
+    format_db,
     is_graph_gain_staging_off,
     is_graph_unity_mode,
     is_leaf_inactive_class,
@@ -61,6 +64,7 @@ from .signal_flow_leaf import (
     resolve_leaf_governing,
     resolve_leaf_in_levels,
     resolve_leaf_pre_gain,
+    resolve_node_cut_badge,
     resolve_tier0_shift_summary,
 )
 from .signal_flow_node_popover import (
@@ -153,11 +157,13 @@ def _role_badge(
         gov_txt, gov_col, _bold = resolve_leaf_governing(node, leaf_meta, gain_staging_off=gain_staging_off)
         if gov_txt == "Error":
             return "ERR", COLORS["problems"]
-        is_outlier = leaf_meta is not None and leaf_meta.rebalance_outlier and not gain_staging_off
-        is_relaxed = leaf_meta is not None and leaf_meta.outlier_relaxed_db >= 0.05 and not gain_staging_off
+        is_outlier = (
+            bool(node.get("is_rebalance_outlier"))
+            or (leaf_meta is not None and leaf_meta.rebalance_outlier)
+        ) and not gain_staging_off
         if is_outlier:
             lbl = f"{gov_txt} \u00b7 Out" if gov_txt in ("Peak", "RMS") else "Outlier"
-            return lbl, COLORS["attention"] if is_relaxed else COLORS["information"]
+            return lbl, COLORS["attention"]
         if gov_txt in ("Peak", "RMS"):
             return gov_txt, gov_col
         return "", COLORS["metadata"]
@@ -173,6 +179,9 @@ def _role_badge(
     if node.get("classification") == "Error":
         return "ERR", COLORS["problems"]
     gov = node.get("governing")
+    if node.get("staged") and node.get("is_rebalance_outlier"):
+        lbl = f"{gov} \u00b7 Out" if gov in ("Peak", "RMS") else "Outlier"
+        return lbl, COLORS["attention"]
     if node.get("staged") and gov == "Peak":
         return "Peak", FILE_COLOR_PEAK_CAPPED.name()
     if node.get("staged") and gov == "RMS":
@@ -245,6 +254,36 @@ def _leaf_metric_lines(
     ]
 
 
+def _master_card_lines(
+    node: dict[str, Any],
+    rms_off: float,
+    target_pk: float,
+    graph_dict: Mapping[str, Any] | None = None,
+) -> list[tuple[str, str, str]]:
+    in_pk = node.get("pre_insert_peak_db") if node.get("pre_insert_peak_db") is not None else node.get("pre_fader_peak_db")
+    in_rms = node.get("pre_insert_rms_db") if node.get("pre_insert_rms_db") is not None else node.get("pre_fader_rms_db")
+    out_pk, out_rms = node.get("post_fader_peak_db"), node.get("post_fader_rms_db")
+    hot = out_pk is not None and _safe_float(out_pk, -999.0) > target_pk + 0.05
+    val = (graph_dict or {}).get("balance_validation") if isinstance(graph_dict, Mapping) else None
+    if isinstance(val, Mapping) and str(val.get("solver_mode") or "") == "v13":
+        if val.get("dry_output_verified"):
+            dry_txt, dry_col = "Dry Output Verified", COLORS["clean"]
+        elif val.get("true_peak_unverified"):
+            dry_txt, dry_col = "True Peak Unverified", COLORS["attention"]
+        else:
+            dry_txt, dry_col = "Dry Output Exceeded", COLORS["problems"]
+        return [
+            ("In", _fmt_pair(in_pk, in_rms, rms_off), COLORS["metadata"]),
+            ("Post", _fmt_pair(out_pk, out_rms, rms_off), COLORS["attention"] if hot else COLORS["clean"]),
+            ("Dry", dry_txt, dry_col),
+        ]
+    return [
+        ("In", _fmt_pair(in_pk, in_rms, rms_off), COLORS["metadata"]),
+        ("Post", _fmt_pair(out_pk, out_rms, rms_off), COLORS["attention"] if hot else COLORS["clean"]),
+        ("Mode", "Annotated only", COLORS["metadata"]),
+    ]
+
+
 def _card_metric_lines(
     role: str,
     node: dict[str, Any],
@@ -255,6 +294,7 @@ def _card_metric_lines(
     daw_mode: str = "protools",
     leaf_ctx: LeafRenderContext | None = None,
     leaf_meta: LeafTrackMeta | None = None,
+    graph_dict: Mapping[str, Any] | None = None,
 ) -> list[tuple[str, str, str]]:
     """Return ``(label, value, color_hex)`` lines for one DAG node card."""
     is_slot1 = daw_mode in ("dawproject", "reaper", "logic", "studiopro")
@@ -270,6 +310,8 @@ def _card_metric_lines(
             daw_mode=daw_mode, rms_off=rms_off, target_pk=target_pk, staging_enabled=staging_enabled,
         )
         return _leaf_metric_lines(node, ctx, leaf_meta)
+    if role == "master":
+        return _master_card_lines(node, rms_off, target_pk, graph_dict)
     in_pk = node.get("pre_insert_peak_db") if node.get("pre_insert_peak_db") is not None else node.get("pre_fader_peak_db")
     in_rms = node.get("pre_insert_rms_db") if node.get("pre_insert_rms_db") is not None else node.get("pre_fader_rms_db")
     out_pk, out_rms = node.get("post_fader_peak_db"), node.get("post_fader_rms_db")
@@ -278,13 +320,6 @@ def _card_metric_lines(
         return [
             ("In", _fmt_pair(in_pk, in_rms, rms_off), COLORS["text"]),
             ("Out", f"{_fmt_pair(out_pk, out_rms, rms_off)} ({_fmt_num(net_val, signed=True)})", COLORS["metadata"]),
-        ]
-    if role == "master":
-        hot = out_pk is not None and _safe_float(out_pk, -999.0) > target_pk + 0.05
-        return [
-            ("In", _fmt_pair(in_pk, in_rms, rms_off), COLORS["metadata"]),
-            ("Post", _fmt_pair(out_pk, out_rms, rms_off), COLORS["attention"] if hot else COLORS["clean"]),
-            ("Mode", "Annotated only", COLORS["metadata"]),
         ]
     ins_pk, ins_rms = node.get("pre_fader_peak_db"), node.get("pre_fader_rms_db")
     ins_hot = ins_pk is not None and _safe_float(ins_pk, -999.0) > target_pk + 0.05
@@ -297,9 +332,11 @@ def _card_metric_lines(
         trim_txt, trim_col = "\u2014", COLORS["metadata"]
     fdr_txt = f"{_fmt_num(node.get('recommended_fader_db', 0.0), signed=True)} dB" + (" *" if node.get("is_overridden") else "")
     fdr_col = _OVERRIDE_BORDER if node.get("is_overridden") else COLORS["text"]
+    in_p, out_p = node.get("in_cut_potential_db"), node.get("cut_potential_db")
+    exp_net = (_safe_float(out_p) - _safe_float(in_p)) if (in_p is not None and out_p is not None) else 0.0
     net_col = (
         FILE_COLOR_PEAK_CAPPED.name() if role == "terminal"
-        else (_OVERRIDE_BORDER if (node.get("is_overridden") or abs(net_val) > 0.15) else COLORS["clean"])
+        else (_OVERRIDE_BORDER if (node.get("is_overridden") or abs(net_val - exp_net) > 0.15) else COLORS["clean"])
     )
     in_col = COLORS["problems"] if (in_pk is not None and _safe_float(in_pk, -999.0) >= -0.05) else (
         COLORS["attention"] if (in_pk is not None and _safe_float(in_pk, -999.0) > target_pk + 0.05) else COLORS["metadata"]
@@ -347,6 +384,7 @@ class _NodeCardItem(QGraphicsRectItem):
             daw_mode=render_ctx.daw_mode,
             leaf_ctx=render_ctx,
             leaf_meta=leaf_meta,
+            graph_dict=graph_dict,
         )
         self._badge_txt, self._badge_col = _role_badge(
             layout_node.role,
@@ -355,6 +393,8 @@ class _NodeCardItem(QGraphicsRectItem):
             leaf_meta=leaf_meta,
             gain_staging_off=render_ctx.gain_staging_off,
         )
+        self._cut_badge = cut_badge_style(resolve_node_cut_badge(node_dict))
+        self._cut_highlight_color: str | None = None
         self._explanation = build_graph_node_explanation(
             layout_node.name,
             layout_node.role,
@@ -384,11 +424,20 @@ class _NodeCardItem(QGraphicsRectItem):
     def boundingRect(self) -> QRectF:
         return self.rect().adjusted(-4.0, -4.0, 4.0, 4.0)
 
-    def set_visual_state(self, *, selected: bool, highlighted: bool, dimmed: bool, focused: bool) -> None:
+    def set_visual_state(
+        self,
+        *,
+        selected: bool,
+        highlighted: bool,
+        dimmed: bool,
+        focused: bool,
+        cut_highlight_color: str | None = None,
+    ) -> None:
         self._is_selected = selected
         self._is_highlighted = highlighted
         self._is_dimmed = dimmed
         self._is_focused = focused
+        self._cut_highlight_color = cut_highlight_color
         self.setOpacity(0.42 if dimmed else 1.0)
         self.update()
 
@@ -414,33 +463,8 @@ class _NodeCardItem(QGraphicsRectItem):
             return
         super().mouseDoubleClickEvent(event)
 
-    def paint(self, painter: QPainter, _option: Any, _widget: Any = None) -> None:
-        painter.save()
-        rect = self.rect()
-        role = self.layout_node.role
-        overridden = bool(self.node_dict.get("is_overridden")) and role != "blocked"
-        base_bg = _OVERRIDE_BG if overridden else _ROLE_BG.get(role, "#23262b")
-        bg = QColor("#1f2e42" if (self._is_selected and not overridden and role != "blocked") else base_bg)
-        if self._is_selected or self._is_highlighted:
-            border_col, border_w = QColor(COLORS["information"]), (2.0 if self._is_selected else 1.5)
-        elif role == "blocked":
-            border_col, border_w = QColor(_BLOCKED_BORDER), 2.0
-        elif overridden:
-            border_col, border_w = QColor(_OVERRIDE_BORDER), 1.5
-        else:
-            border_col, border_w = QColor(_ROLE_BORDER.get(role, "#3a414c")), 1.0
-
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.setBrush(QBrush(bg))
-        painter.setPen(QPen(border_col, border_w))
-        painter.drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), 4.0, 4.0)
-
-        if self._is_focused:
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.setPen(QPen(QColor(COLORS["information"]), 2.0))
-            painter.drawRoundedRect(rect.adjusted(-2.5, -2.5, 2.5, 2.5), 5.0, 5.0)
-
-        badge_w = 0.0
+    def _paint_header_badges(self, painter: QPainter, rect: QRectF) -> float:
+        right_used = 0.0
         if self._badge_txt:
             b_font = QFont(painter.font())
             b_font.setPointSizeF(7.0)
@@ -453,13 +477,60 @@ class _NodeCardItem(QGraphicsRectItem):
                 Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
                 self._badge_txt,
             )
+            right_used += badge_w + 4.0
 
+        cut_txt, cut_fg, cut_bg, cut_bdr = self._cut_badge
+        if cut_bg:
+            c_font = QFont(painter.font())
+            c_font.setPointSizeF(6.5)
+            c_font.setBold(True)
+            painter.setFont(c_font)
+            cw = float(QFontMetrics(c_font).horizontalAdvance(cut_txt)) + 8.0
+            cx = rect.width() - right_used - cw - 6.0
+            if cx > 44.0:
+                pill = QRectF(cx, 5.0, cw, 13.0)
+                painter.setBrush(QBrush(QColor(cut_bg)))
+                painter.setPen(QPen(QColor(cut_bdr), 0.9))
+                painter.drawRoundedRect(pill, 2.5, 2.5)
+                painter.setPen(QColor(cut_fg))
+                painter.drawText(pill, Qt.AlignmentFlag.AlignCenter, cut_txt)
+                right_used += cw + 5.0
+        return right_used
+
+    def paint(self, painter: QPainter, _option: Any, _widget: Any = None) -> None:
+        painter.save()
+        rect = self.rect()
+        role = self.layout_node.role
+        overridden = bool(self.node_dict.get("is_overridden")) and role != "blocked"
+        base_bg = _OVERRIDE_BG if overridden else _ROLE_BG.get(role, "#23262b")
+        bg = QColor("#1f2e42" if (self._is_selected and not overridden and role != "blocked") else base_bg)
+        if self._cut_highlight_color:
+            border_col, border_w = QColor(self._cut_highlight_color), 2.0
+        elif self._is_selected or self._is_highlighted:
+            border_col, border_w = QColor(COLORS["information"]), (2.0 if self._is_selected else 1.5)
+        elif role == "blocked":
+            border_col, border_w = QColor(_BLOCKED_BORDER), 2.0
+        elif overridden:
+            border_col, border_w = QColor(_OVERRIDE_BORDER), 1.5
+        else:
+            border_col, border_w = QColor(_ROLE_BORDER.get(role, "#3a414c")), 1.0
+
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setBrush(QBrush(bg))
+        painter.setPen(QPen(border_col, border_w))
+        painter.drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), 4.0, 4.0)
+        if self._is_focused:
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(QColor(COLORS["information"]), 2.0))
+            painter.drawRoundedRect(rect.adjusted(-2.5, -2.5, 2.5, 2.5), 5.0, 5.0)
+
+        right_used = self._paint_header_badges(painter, rect)
         hdr_font = QFont(painter.font())
         hdr_font.setPointSizeF(8.5)
         hdr_font.setBold(True)
         painter.setFont(hdr_font)
         painter.setPen(QColor(COLORS["heading"]))
-        title_w = max(24.0, rect.width() - 14.0 - (badge_w + 6.0 if badge_w > 0 else 0.0))
+        title_w = max(24.0, rect.width() - 14.0 - (right_used + 2.0 if right_used > 0 else 0.0))
         elided = painter.fontMetrics().elidedText(self.node_name, Qt.TextElideMode.ElideRight, int(title_w))
         painter.drawText(QRectF(7.0, 4.0, title_w, 15.0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, elided)
 
@@ -697,6 +768,147 @@ def _graph_column_title(title: str, daw_mode: str) -> str:
     return col_title
 
 
+_LEGEND_WRAP_WIDTH = 680
+_HINT_HIDE_WIDTH = 1100
+
+
+class _CutPillButton(QPushButton):
+    """Hoverable/clickable cut legend pill for highlighting all members of a topological cut."""
+
+    hovered = Signal(str)
+    unhovered = Signal(str)
+
+    def __init__(self, cut_id: str, label: str, *, fg: str, bg: str, border: str, parent: QWidget | None = None) -> None:
+        super().__init__(label, parent)
+        self.cut_id = cut_id
+        self.fg_color = fg
+        self.setCheckable(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setMinimumHeight(20)
+        self.setStyleSheet(
+            f"QPushButton {{ background-color: {bg}; color: {fg}; border: 1px solid {border}; "
+            f"border-radius: 3px; padding: 1px 7px; font-size: 8pt; font-weight: 600; }}"
+            f"QPushButton:hover {{ border-color: {fg}; }}"
+            f"QPushButton:checked {{ border: 2px solid {fg}; padding: 0px 6px; }}"
+            f'QPushButton[keyboardFocus="true"]:focus {{ border: 2px solid {COLORS["information"]}; }}'
+        )
+
+    def enterEvent(self, event: Any) -> None:
+        self.hovered.emit(self.cut_id)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event: Any) -> None:
+        self.unhovered.emit(self.cut_id)
+        super().leaveEvent(event)
+
+    def event(self, ev: QEvent) -> bool:
+        if ev.type() == QEvent.Type.ShortcutOverride and isinstance(ev, QKeyEvent):
+            if ev.key() in (Qt.Key.Key_Space, Qt.Key.Key_Escape):
+                ev.accept()
+                return True
+        return super().event(ev)
+
+
+class _CutLegendStrip(QWidget):
+    """Wrap-ready Topological Cuts legend bar above the Signal Flow DAG canvas."""
+
+    cut_hover_changed = Signal(object)
+    cut_pinned_changed = Signal(object)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("sfCutLegendStrip")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setStyleSheet(
+            f"QWidget#sfCutLegendStrip {{ background-color: {COLORS['surface']}; "
+            f"border: 1px solid {COLORS['accent']}; border-radius: 2px; }}"
+        )
+        self._grid = QGridLayout(self)
+        self._grid.setContentsMargins(6, 3, 6, 3)
+        self._grid.setHorizontalSpacing(5)
+        self._grid.setVerticalSpacing(3)
+        self._title = QLabel("Topological Cuts:")
+        self._title.setStyleSheet(f"border: none; background: transparent; color: {COLORS['metadata']}; font-weight: 600;")
+        self._pills: list[_CutPillButton] = []
+        self._pinned_cut: str | None = None
+        self._wrapped = False
+        self.hide()
+
+    def set_cuts(self, entries: list[tuple[str, str, str]]) -> None:
+        """Populate cut pills from ``[(cut_id, badge_key, shift_text), ...]``."""
+        self._pinned_cut = None
+        for btn in self._pills:
+            self._grid.removeWidget(btn)
+            btn.deleteLater()
+        self._pills.clear()
+        if not entries:
+            self.hide()
+            return
+        for cid, badge_key, label_txt in entries:
+            _, fg, bg, bdr = cut_badge_style(badge_key)
+            btn = _CutPillButton(cid, label_txt, fg=fg, bg=bg or "#24272c", border=bdr or "#48505a", parent=self)
+            btn.setAccessibleName(f"Highlight topological cut {cid}")
+            btn.hovered.connect(self._on_pill_hover)
+            btn.unhovered.connect(self._on_pill_unhover)
+            btn.clicked.connect(lambda _c=False, k=cid: self._on_pill_clicked(k))
+            self._pills.append(btn)
+        self._relayout(force=True)
+        self.show()
+
+    def _on_pill_hover(self, cid: str) -> None:
+        self.cut_hover_changed.emit(cid)
+
+    def _on_pill_unhover(self, cid: str) -> None:
+        if self._pinned_cut != cid:
+            self.cut_hover_changed.emit(None)
+
+    def _on_pill_clicked(self, cid: str) -> None:
+        self._pinned_cut = None if self._pinned_cut == cid else cid
+        for btn in self._pills:
+            btn.setChecked(btn.cut_id == self._pinned_cut)
+        self.cut_pinned_changed.emit(self._pinned_cut)
+
+    def has_pinned_cut(self) -> bool:
+        return self._pinned_cut is not None
+
+    def clear_pin(self) -> None:
+        if self._pinned_cut is not None:
+            self._pinned_cut = None
+            for btn in self._pills:
+                btn.setChecked(False)
+            self.cut_pinned_changed.emit(None)
+
+    def _relayout(self, *, force: bool = False) -> None:
+        want_wrap = self.width() > 0 and self.width() < _LEGEND_WRAP_WIDTH
+        if not force and want_wrap == self._wrapped:
+            return
+        self._wrapped = want_wrap
+        self._grid.removeWidget(self._title)
+        for btn in self._pills:
+            self._grid.removeWidget(btn)
+        self._grid.addWidget(self._title, 0, 0, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        if want_wrap:
+            row, col = 1, 0
+            max_cols = 4
+            for btn in self._pills:
+                self._grid.addWidget(btn, row, col, Qt.AlignmentFlag.AlignLeft)
+                col += 1
+                if col >= max_cols:
+                    col = 0
+                    row += 1
+            self._grid.setColumnStretch(max_cols, 1)
+        else:
+            for idx, btn in enumerate(self._pills, start=1):
+                self._grid.addWidget(btn, 0, idx, Qt.AlignmentFlag.AlignLeft)
+            self._grid.setColumnStretch(len(self._pills) + 1, 1)
+
+    def resizeEvent(self, event: Any) -> None:
+        super().resizeEvent(event)
+        if self._pills:
+            self._relayout()
+
+
 class SignalFlowGraphView(QWidget):
     """Auto-routed Signal Flow DAG widget with zoom toolbar, path highlight, and node editing."""
 
@@ -712,6 +924,9 @@ class SignalFlowGraphView(QWidget):
         self._staging_enabled = True
         self._selected_node: str | None = None
         self._hovered_node: str | None = None
+        self._hovered_cut: str | None = None
+        self._pinned_cut: str | None = None
+        self._cut_members_map: dict[str, set[str]] = {}
         self._pending_popover_node: str | None = None
         self._popover_reported_visible = False
         self._card_items: dict[str, _NodeCardItem] = {}
@@ -737,6 +952,12 @@ class SignalFlowGraphView(QWidget):
 
         self.toolbar = self._build_zoom_bar()
         root.addWidget(self.toolbar)
+
+        self.cut_legend_bar = _CutLegendStrip(self)
+        self.cut_legend_bar.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.cut_legend_bar.cut_hover_changed.connect(self._on_cut_hover_changed)
+        self.cut_legend_bar.cut_pinned_changed.connect(self._on_cut_pinned_changed)
+        root.addWidget(self.cut_legend_bar)
 
         self.scene = QGraphicsScene(self)
         self.view = _DagGraphicsView(self.scene, self)
@@ -797,15 +1018,73 @@ class SignalFlowGraphView(QWidget):
 
         self.fit_btn = QPushButton("Fit")
         self.fit_btn.setAccessibleName("Fit signal flow graph to view")
+        self.fit_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.fit_btn.setStyleSheet(_ZOOM_BTN_QSS)
         self.fit_btn.clicked.connect(self.fit_to_view)
         lay.addWidget(self.fit_btn)
 
         self.hint_label = QLabel("Hover node for math \u00b7 Click to trace \u00b7 Double-click bus to edit")
         self.hint_label.setStyleSheet(f"color: {COLORS['metadata']}; border: none; background: transparent;")
+        self.hint_label.setMinimumWidth(0)
         self.hint_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         lay.addWidget(self.hint_label, 1)
+        lay.addStretch(0)
         return bar
+
+    def minimumSizeHint(self) -> QSize:
+        return QSize(260, 100)
+
+    def resizeEvent(self, event: Any) -> None:
+        super().resizeEvent(event)
+        w = event.size().width()
+        show_hint = w <= 0 or w >= _HINT_HIDE_WIDTH
+        self.hint_label.setVisible(show_hint)
+        lay = self.toolbar.layout()
+        if isinstance(lay, QHBoxLayout) and lay.count() >= 6:
+            lay.setStretch(lay.count() - 1, 0 if show_hint else 1)
+
+    def has_pinned_cut(self) -> bool:
+        return self.cut_legend_bar.has_pinned_cut()
+
+    def clear_pinned_cut(self) -> None:
+        self.cut_legend_bar.clear_pin()
+
+    def _on_cut_hover_changed(self, cid: Any) -> None:
+        self._hovered_cut = str(cid) if cid else None
+        self._apply_highlight(self._active_highlight_node())
+
+    def _on_cut_pinned_changed(self, cid: Any) -> None:
+        self._pinned_cut = str(cid) if cid else None
+        self._apply_highlight(self._active_highlight_node())
+
+    def _populate_cut_legend(self, graph_dict: dict[str, Any]) -> None:
+        self._hovered_cut = None
+        self._pinned_cut = None
+        self._cut_members_map.clear()
+        cut_pots = graph_dict.get("cut_potentials") or {}
+        raw_members = graph_dict.get("cut_members") or {}
+        nodes = graph_dict.get("nodes") or {}
+        entries: list[tuple[str, str, str]] = []
+        if isinstance(cut_pots, Mapping):
+            for cid, pot in cut_pots.items():
+                cid_s = str(cid)
+                members = {str(m) for m in (raw_members.get(cid_s) or ()) if m in self._card_items}
+                if not members:
+                    members = {
+                        nm for nm, nd in nodes.items()
+                        if nm in self._card_items and isinstance(nd, Mapping) and str(nd.get("out_cut_id") or "") == cid_s
+                    }
+                if members:
+                    self._cut_members_map[cid_s] = members
+                    entries.append((cid_s, cid_s, f"{cid_s} ({format_db(pot, signed=True)})"))
+        term_members = {
+            nm for nm, nd in nodes.items()
+            if nm in self._card_items and isinstance(nd, Mapping) and nd.get("is_terminal")
+        }
+        if term_members and entries:
+            self._cut_members_map["Term"] = term_members
+            entries.append(("Term", "Term", "Term"))
+        self.cut_legend_bar.set_cuts(entries)
 
     def _on_view_zoom_changed(self, pct: int) -> None:
         self.dismiss_hover_popover()
@@ -944,6 +1223,7 @@ class SignalFlowGraphView(QWidget):
             shift_summary=shift_summary,
         )
         self._rebuild_scene(graph_dict, self._layout, render_ctx, leaf_meta)
+        self._populate_cut_legend(graph_dict)
         order = list(graph_dict.get("topological_order") or self._layout.nodes.keys())
         self.view.set_navigation_graph(order, self._layout.nodes)
         target_sel = selected_node if selected_node in self._card_items else None
@@ -1089,6 +1369,29 @@ class SignalFlowGraphView(QWidget):
         return trace
 
     def _apply_highlight(self, active: str | None) -> PathTraceResult | None:
+        active_cut = self._hovered_cut or self._pinned_cut
+        if active_cut and active_cut in self._cut_members_map and not self._hovered_node:
+            cut_nodes = self._cut_members_map[active_cut]
+            cut_col = cut_badge_style(active_cut)[1]
+            focused = self.view.focused_node if self.view.hasFocus() else None
+            for nm, card in self._card_items.items():
+                in_cut = nm in cut_nodes
+                card.set_visual_state(
+                    selected=(nm == self._selected_node),
+                    highlighted=in_cut,
+                    dimmed=not in_cut,
+                    focused=(nm == focused),
+                    cut_highlight_color=(cut_col if in_cut else None),
+                )
+            for key, is_pre, e_item, a_item in self._edge_items:
+                is_hi = key[0] in cut_nodes or key[1] in cut_nodes
+                col = QColor(_OVERRIDE_BORDER) if is_pre else QColor(cut_col if is_hi else "#3a414b")
+                e_item.setPen(QPen(col, 1.8 if is_hi else 1.2, Qt.PenStyle.DashLine if is_pre else Qt.PenStyle.SolidLine))
+                e_item.setZValue(1.8 if is_hi else 1.0)
+                if hasattr(a_item, "setBrush"):
+                    a_item.setBrush(QBrush(col))
+            return None
+
         trace: PathTraceResult | None = None
         if active and self._graph is not None:
             trace = trace_signal_flow_path(self._graph, active)
@@ -1102,6 +1405,7 @@ class SignalFlowGraphView(QWidget):
                 highlighted=(nm in hi_nodes),
                 dimmed=(active is not None and nm not in hi_nodes),
                 focused=(nm == focused),
+                cut_highlight_color=None,
             )
         for key, is_pre, e_item, a_item in self._edge_items:
             is_hi = key in hi_edges

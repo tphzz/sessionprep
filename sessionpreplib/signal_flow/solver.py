@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 import logging
@@ -14,12 +14,16 @@ from typing import Any
 import numpy as np
 
 from ..audio import NOISE_FLOOR_PEAK_DB, compute_peak_capped_gain
+from ..fader_taper import HEADROOM_MODE_AUTO_BALANCED, normalize_headroom_mode
 from .analysis import validate_signal_flow_balance
 from .cache import (
     build_signal_flow_cache_key,
     get_cached_signal_flow,
     store_cached_signal_flow,
 )
+from .dry_null import StrictPhaseGroupSpec
+from .streaming import StreamingAnalysisBudget
+from .v13_runner import V13RunnerInput, build_placement_config, run_v13_signal_flow
 from .math import (
     MAX_FLOAT64_DB,
     ScaledContrib,
@@ -690,7 +694,8 @@ def _make_initial_node(
     limits: HostGainLimits = PROTOOLS_GAIN_LIMITS,
 ) -> SignalFlowNode:
     tpl_vol = _safe_finite_db(trk.volume_db, 0.0)
-    eff_fader = clamp_fader_db(leaf_meta[1], limits) if (leaf_meta is not None and len(leaf_meta) >= 2) else round(tpl_vol, 1)
+    tpl_fader = max(limits.fader_min_db, min(limits.fader_max_db, tpl_vol))
+    eff_fader = clamp_fader_db(leaf_meta[1], limits) if (leaf_meta is not None and len(leaf_meta) >= 2) else tpl_fader
     eff_clip = round(clamp_clip_gain(leaf_meta[0], limits), 2) if (leaf_meta is not None and len(leaf_meta) >= 1) else 0.0
     eff_baked = round(clamp_baked_gain(leaf_meta[2]), 2) if (leaf_meta is not None and len(leaf_meta) >= 3) else 0.0
     eff_ltrim = round(clamp_leaf_trim_gain(leaf_meta[3], limits), 2) if (leaf_meta is not None and len(leaf_meta) >= 4) else 0.0
@@ -1383,6 +1388,7 @@ def _compute_cache_key(
     overrides_map: Mapping[str, float],
     cfg: Mapping[str, Any],
     opts: tuple[HostGainLimits, float, bool, bool, bool, bool, bool],
+    extra_fingerprint: Mapping[str, Any] | None = None,
 ) -> str | None:
     if leaf_file_signatures is None:
         return None
@@ -1392,6 +1398,7 @@ def _compute_cache_key(
         host_limits=limits, eff_pan_law=pan_law, pan_law_compensated=pan_comp,
         stage_bus_faders=stage_buses, attenuate_only=att_only,
         include_sends=inc_sends, allow_leaf_convergence=allow_conv,
+        extra_fingerprint=extra_fingerprint,
     )
 
 
@@ -1447,6 +1454,162 @@ def _build_solver_context(
     )
 
 
+def _parse_bus_outlier_overrides(raw: Mapping[str, bool] | None) -> dict[str, bool]:
+    out: dict[str, bool] = {}
+    for k, v in (raw or {}).items():
+        if isinstance(k, str) and isinstance(v, bool):
+            out[k] = v
+    return out
+
+
+@dataclass(frozen=True, slots=True)
+class _V13DispatchOpts:
+    leaf_metadata: Mapping[str, Mapping[str, Any]] | None = None
+    bus_outlier_overrides: Mapping[str, bool] = ()  # type: ignore[assignment]
+    stem_print_taps: Sequence[tuple[str, str, float] | tuple[str, str, float, float | None]] = ()
+    strict_groups: Sequence[tuple[str, tuple[str, ...]] | tuple[str, tuple[str, ...], str | None]] = ()
+    dry_null_specs: Sequence[StrictPhaseGroupSpec] = ()
+    leaf_filepaths: Mapping[str, str] | None = None
+    streaming_budget: StreamingAnalysisBudget | None = None
+    leaf_quant_step_db: float = 0.0
+    fader_step_db: float = 0.1
+    named_anchor_leaf: str | None = None
+    include_sends: bool = False
+
+
+def _run_v13_dispatch(
+    ctx: _SolverContext,
+    edges: list[SignalFlowEdge],
+    cfg: Mapping[str, Any],
+    v13_opts: _V13DispatchOpts,
+) -> tuple[dict[str, SignalFlowNode], float, bool, dict[str, Any], dict[str, Any]]:
+    nodes = _init_signal_flow_nodes(ctx, 0.0)
+    eff_q = v13_opts.leaf_quant_step_db if v13_opts.leaf_quant_step_db > 0.0 else float(cfg.get("_clip_gain_quant_margin_db", 0.0) or 0.0)
+    strict_by_id: dict[str, tuple[str, tuple[str, ...]] | tuple[str, tuple[str, ...], str | None]] = {}
+    for g in v13_opts.strict_groups:
+        strict_by_id[g[0]] = g
+    for spec in v13_opts.dry_null_specs:
+        strict_by_id[spec.group_id] = (spec.group_id, tuple(spec.members), spec.comparison_tap or None)
+    all_strict = list(strict_by_id.values())
+    p_cfg = build_placement_config(
+        cfg,
+        stage_bus_faders=ctx.stage_bus_faders, attenuate_only=ctx.attenuate_only,
+        lock_leaves=(not ctx.allow_leaf_convergence),
+        leaf_quant_step_db=eff_q, fader_step_db=v13_opts.fader_step_db,
+        named_anchor_leaf=v13_opts.named_anchor_leaf,
+        bus_fader_overrides=ctx.overrides_map, bus_outlier_overrides=v13_opts.bus_outlier_overrides,
+        stem_print_taps=v13_opts.stem_print_taps, strict_groups=all_strict,
+    )
+    runner_in = V13RunnerInput(
+        order=ctx.order, edges=edges, audio_tracks=ctx.audio_tracks, nodes=nodes,
+        leaf_map=ctx.leaf_map, gains_map=ctx.gains_map, leaf_metadata=v13_opts.leaf_metadata or {},
+        session_sr=ctx.session_sr, pan_law_db=ctx.pan_law_db, pan_law_comp=ctx.pan_law_compensated,
+        limits=ctx.limits, trim_policy=ctx.trim_policy,
+        terminal_nodes=ctx.terminal_nodes, post_terminal_nodes=ctx.post_terminal_nodes,
+        has_trim_capability=ctx.has_template_trims, placement_cfg=p_cfg, cfg=cfg,
+        leaf_loader=ctx.leaf_loader, leaf_filepaths=dict(v13_opts.leaf_filepaths or {}),
+        dry_null_specs=tuple(v13_opts.dry_null_specs), streaming_budget=v13_opts.streaming_budget,
+        include_sends=v13_opts.include_sends,
+        progress_cb=ctx.progress_cb, cancel_cb=ctx.cancel_cb,
+    )
+    res = run_v13_signal_flow(runner_in)
+    out = res.outcome
+    sd = res.streaming_diagnostics
+    extras: dict[str, Any] = {
+        "feasible": out.feasible, "max_balance_spread_db": out.path_report.max_spread_db,
+        "dry_output_verified": out.dry_output_verified,
+        "dry_output_peak_db": out.dry_output_peak_db, "dry_output_true_peak_db": out.dry_output_true_peak_db,
+        "true_peak_unverified": out.true_peak_unverified, "ride_room_reduced": out.ride_room_reduced,
+        "max_ride_room_shortfall_db": out.max_ride_room_shortfall_db,
+        "reduced_allowance_disclosed": out.reduced_allowance_disclosed,
+        "optional_cuts_split": out.optional_cuts_split,
+        "cut_potentials": out.cut_potentials, "cut_labels": out.cut_labels,
+        "taper_health": out.taper_health,
+        "path_witnesses": {nm: {"min_path": list(w[0]), "max_path": list(w[1])} for nm, w in out.path_report.witness_paths.items()},
+        "conflict_diagnostics": list(out.conflict_diagnostics),
+        "cancellation_silent_nodes": list(out.cancellation_silent_nodes),
+        "stem_print_results": list(out.stem_print_results),
+        "strict_group_results": list(out.strict_group_results),
+        "dry_null_results": list(out.dry_null_results),
+        "has_neutral_leaf_metadata": any(
+            bool(m.get("has_intrinsic", "intrinsic_gain_db" in m)) for m in (v13_opts.leaf_metadata or {}).values()
+        ),
+        "streaming_diagnostics": (
+            {
+                "block_frames": sd.block_frames, "max_working_bytes": sd.max_working_bytes,
+                "effective_workers": sd.effective_workers,
+                "peak_live_blocks": sd.peak_live_blocks, "peak_working_bytes": sd.peak_working_bytes,
+                "total_frames_processed": sd.total_frames_processed,
+                "replay_count": sd.replay_count, "budget_exceeded": sd.budget_exceeded,
+                "meter_version": sd.meter_version,
+            }
+            if sd is not None else None
+        ),
+    }
+    gmeta: dict[str, Any] = {
+        "cut_potentials": out.cut_potentials, "cut_labels": out.cut_labels,
+        "cut_members": out.cut_members, "optional_cuts_split": out.optional_cuts_split,
+        "headroom_mode": p_cfg.headroom_mode, "strict_bus_relaxation": p_cfg.strict_bus_relaxation,
+    }
+    return nodes, out.leaf_cut_shift_db, res.had_missing_leaf, extras, gmeta
+
+
+def _assemble_graph(
+    mixer: MixerSession,
+    ctx: _SolverContext,
+    edges: list[SignalFlowEdge],
+    cycles: list[list[str]],
+    cfg: Mapping[str, Any],
+    solver_mode: str,
+    v13_opts: _V13DispatchOpts,
+) -> tuple[SignalFlowGraph, bool]:
+    use_v13 = ctx.attenuate_only and solver_mode == "v13"
+    if use_v13:
+        nodes, leaf_shift_db, had_missing, extras, gmeta = _run_v13_dispatch(ctx, edges, cfg, v13_opts)
+        passes = 1
+    else:
+        nodes, leaf_shift_db, passes, had_missing = _solve_with_convergence(ctx)
+        extras, gmeta = {}, {
+            "cut_potentials": {}, "cut_labels": {}, "cut_members": {}, "optional_cuts_split": False,
+            "headroom_mode": normalize_headroom_mode(cfg.get("fader_headroom_mode", HEADROOM_MODE_AUTO_BALANCED)),
+            "strict_bus_relaxation": bool(cfg.get("fader_strict_bus_relaxation", False)),
+        }
+    blocked = {name: n.slot_a_blocked_error for name, n in nodes.items() if n.slot_a_blocked_error}
+    val_rep = validate_signal_flow_balance(
+        mixer, nodes, edges, attenuate_only=ctx.attenuate_only, stage_bus_faders=ctx.stage_bus_faders,
+        passes=passes, leaf_fader_shift_db=leaf_shift_db, parallel_inf_db=ctx.limits.parallel_inf_db,
+        slot_label=ctx.trim_policy.slot_label, solver_mode=solver_mode,
+        headroom_mode=str(gmeta["headroom_mode"]), placement_extras=extras or None,
+    )
+    graph = SignalFlowGraph(
+        ctx.session_sr, ctx.target_peak_db, ctx.target_rms_db, ctx.pan_law_db, str(cfg.get("dbfs_convention", "standard")),
+        ctx.order, nodes, edges, cycles, {}, round(leaf_shift_db, 2), blocked, val_rep.to_dict(),
+        pan_law_compensated=ctx.pan_law_compensated, slot_label=ctx.trim_policy.slot_label,
+        cut_potentials=gmeta["cut_potentials"], cut_labels=gmeta["cut_labels"],
+        cut_members=gmeta["cut_members"], optional_cuts_split=bool(gmeta["optional_cuts_split"]),
+        solver_mode=solver_mode, headroom_mode=str(gmeta["headroom_mode"]),
+        strict_bus_relaxation=bool(gmeta["strict_bus_relaxation"]),
+        bus_outlier_overrides=dict(v13_opts.bus_outlier_overrides),
+    )
+    return graph, had_missing
+
+
+def _v13_cache_extra_fingerprint(v13_opts: _V13DispatchOpts) -> dict[str, Any]:
+    return {
+        "bus_out": sorted(v13_opts.bus_outlier_overrides.items()),
+        "leaf_meta": sorted((k.lower(), sorted(v.items())) for k, v in (v13_opts.leaf_metadata or {}).items()),
+        "taps": list(v13_opts.stem_print_taps),
+        "strict": [(g[0], list(g[1]), g[2] if len(g) >= 3 else None) for g in v13_opts.strict_groups],
+        "dry_null": [
+            (s.group_id, s.comparison_tap, list(s.members), s.limits.max_residual_peak_db, s.limits.max_residual_rms_db, s.limits.max_relative_energy_db)
+            for s in v13_opts.dry_null_specs
+        ],
+        "lq": round(float(v13_opts.leaf_quant_step_db), 4),
+        "fs": round(float(v13_opts.fader_step_db), 4),
+        "anc": v13_opts.named_anchor_leaf,
+    }
+
+
 def build_signal_flow(
     mixer: MixerSession,
     leaf_audio: Mapping[str, LeafAudioInput] | None = None,
@@ -1465,28 +1628,44 @@ def build_signal_flow(
     leaf_gains: Mapping[str, tuple[float, ...]] | None = None,
     leaf_file_signatures: Mapping[str, tuple[str, int, int] | None] | None = None,
     bus_fader_overrides: Mapping[str, float] | None = None,
+    bus_outlier_overrides: Mapping[str, bool] | None = None,
+    leaf_metadata: Mapping[str, Mapping[str, Any]] | None = None,
+    stem_print_taps: Sequence[tuple[str, str, float] | tuple[str, str, float, float | None]] | None = None,
+    strict_groups: Sequence[tuple[str, tuple[str, ...]] | tuple[str, tuple[str, ...], str | None]] | None = None,
+    dry_null_specs: Sequence[StrictPhaseGroupSpec] | None = None,
+    leaf_filepaths: Mapping[str, str] | None = None,
+    streaming_budget: StreamingAnalysisBudget | None = None,
+    leaf_quant_step_db: float = 0.0,
+    fader_step_db: float = 0.1,
+    named_anchor_leaf: str | None = None,
     progress_cb: Callable[[int, int, str], None] | None = None,
     cancel_cb: Callable[[], bool] | None = None,
 ) -> SignalFlowGraph:
     """Reconstruct a DAW signal-flow DAG, sum audio in float64, and stage bus trims/faders."""
-    del allow_missing_donor  # Deprecated escape hatch retained for signature compatibility only.
+    del allow_missing_donor
     cfg = dict(config or {})
-    eff_pan_law = (
-        float(pan_law_db) if pan_law_db is not None
-        else float(cfg.get("pan_law_db", cfg.get("protools_pan_law_db", -3.0)))
-    )
+    eff_pan_law = float(pan_law_db) if pan_law_db is not None else float(cfg.get("pan_law_db", cfg.get("protools_pan_law_db", -3.0)))
     leaf_map = {k.lower(): v for k, v in (leaf_audio or {}).items()}
     gains_map = {k.lower(): v for k, v in (leaf_gains or {}).items()}
     overrides_map = _parse_overrides_map(bus_fader_overrides)
-    session_sr = (
-        mixer.sample_rate if mixer.sample_rate > 0
-        else next((inp.samplerate for inp in leaf_map.values() if inp.samplerate > 0), 48000)
-    )
+    solver_mode = str(cfg.get("_rebalance_solver_mode", "v13")).strip().lower()
+    if solver_mode not in ("v13", "legacy_p100", "legacy_v12"):
+        solver_mode = "v13"
+    session_sr = mixer.sample_rate if mixer.sample_rate > 0 else next((i.samplerate for i in leaf_map.values() if i.samplerate > 0), 48000)
     audio_tracks, edges = _build_routing_edges(mixer, include_sends=include_sends, limits=host_limits)
     order, cycles = _topological_sort(list(audio_tracks), edges)
-    cache_key = None if leaf_map else _compute_cache_key(
+    v13_opts = _V13DispatchOpts(
+        leaf_metadata=leaf_metadata, bus_outlier_overrides=_parse_bus_outlier_overrides(bus_outlier_overrides),
+        stem_print_taps=tuple(stem_print_taps or ()), strict_groups=tuple(strict_groups or ()),
+        dry_null_specs=tuple(dry_null_specs or ()), leaf_filepaths=leaf_filepaths,
+        streaming_budget=streaming_budget,
+        leaf_quant_step_db=leaf_quant_step_db, fader_step_db=fader_step_db, named_anchor_leaf=named_anchor_leaf,
+        include_sends=include_sends,
+    )
+    cache_key = None if (leaf_map or streaming_budget is not None) else _compute_cache_key(
         mixer, edges, gains_map, leaf_file_signatures, overrides_map, cfg,
         (host_limits, eff_pan_law, pan_law_compensated, stage_bus_faders, attenuate_only, include_sends, allow_leaf_convergence),
+        extra_fingerprint=_v13_cache_extra_fingerprint(v13_opts),
     )
     if cache_key is not None and (cached := get_cached_signal_flow(cache_key)) is not None:
         if progress_cb is not None:
@@ -1494,7 +1673,6 @@ def build_signal_flow(
         if strict_slot_a and cached.blocked_nodes:
             raise ValueError(format_blocked_buses_error(cached.blocked_nodes, slot_label=cached.slot_label))
         return cached
-
     build_opts = _SolverBuildOptions(
         leaf_map=leaf_map, gains_map=gains_map, overrides_map=overrides_map,
         session_sr=session_sr, eff_pan_law=eff_pan_law, pan_law_compensated=pan_law_compensated,
@@ -1503,20 +1681,9 @@ def build_signal_flow(
         leaf_loader=leaf_loader, progress_cb=progress_cb, cancel_cb=cancel_cb,
     )
     ctx = _build_solver_context(mixer, audio_tracks, edges, order, cfg, build_opts)
-    nodes, leaf_shift_db, passes, had_missing = _solve_with_convergence(ctx)
-    blocked = {name: n.slot_a_blocked_error for name, n in nodes.items() if n.slot_a_blocked_error}
-    val_rep = validate_signal_flow_balance(
-        mixer, nodes, edges, attenuate_only=attenuate_only, stage_bus_faders=stage_bus_faders,
-        passes=passes, leaf_fader_shift_db=leaf_shift_db, parallel_inf_db=host_limits.parallel_inf_db,
-        slot_label=ctx.trim_policy.slot_label,
-    )
-    graph = SignalFlowGraph(
-        session_sr, ctx.target_peak_db, ctx.target_rms_db, eff_pan_law, str(cfg.get("dbfs_convention", "standard")),
-        order, nodes, edges, cycles, {}, round(leaf_shift_db, 1), blocked, val_rep.to_dict(),
-        pan_law_compensated=pan_law_compensated, slot_label=ctx.trim_policy.slot_label,
-    )
-    if cache_key is not None and not had_missing and not any(n.non_finite_error for n in nodes.values()):
+    graph, had_missing = _assemble_graph(mixer, ctx, edges, cycles, cfg, solver_mode, v13_opts)
+    if cache_key is not None and not had_missing and not any(n.non_finite_error for n in graph.nodes.values()):
         store_cached_signal_flow(cache_key, graph)
-    if strict_slot_a and blocked:
-        raise ValueError(format_blocked_buses_error(blocked, slot_label=ctx.trim_policy.slot_label))
+    if strict_slot_a and graph.blocked_nodes:
+        raise ValueError(format_blocked_buses_error(graph.blocked_nodes, slot_label=ctx.trim_policy.slot_label))
     return graph

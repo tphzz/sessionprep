@@ -176,7 +176,15 @@ def test_logical_unit_order_statistic_split_stereo_linked_drums_and_small_n_thre
     gs_int = s_int.gain_staging["bimodal_normalize"]
     gs_spl = s_spl.gain_staging["bimodal_normalize"]
     assert gs_int.fader_rebalance_shift == pytest.approx(gs_spl.fader_rebalance_shift, abs=1e-9)
-    assert gs_int.fader_rebalance_shift == pytest.approx(2.5, abs=1e-6)  # T08 (-3.5 pk -> +2.5 fdr) drives bulk
+    assert gs_int.fader_rebalance_shift == pytest.approx(-0.1, abs=1e-6)  # v13 centers bulk bank near 0 dB (T08 <= +2.4)
+    # Legacy v12 recall preserves -2.5 dB downward-only shift
+    s_leg12 = _make_session(
+        [_make_peak_track(f"T{i:02d}.wav", pk, src_tp_db=pk + 0.1) for i, pk in enumerate(peaks)],
+        ceiling=6.0, headroom=8.0, mode=FADER_REBALANCE_P95,
+    )
+    s_leg12.config["_rebalance_solver_mode"] = "legacy_v12"
+    _rebalance(s_leg12)
+    assert s_leg12.gain_staging["bimodal_normalize"].fader_rebalance_shift == pytest.approx(-2.5, abs=1e-6)
     for i in range(10):
         pr_l = split_stereo[2 * i].processor_results["bimodal_normalize"]
         pr_r = split_stereo[2 * i + 1].processor_results["bimodal_normalize"]
@@ -196,16 +204,18 @@ def test_logical_unit_order_statistic_split_stereo_linked_drums_and_small_n_thre
         trks = [_make_peak_track(f"X{i:02d}.wav", -4.0 + 0.1 * i, src_tp_db=-3.9 + 0.1 * i) for i in range(n)]
         sess = _make_session(trks, mode=mode, relax=False)
         _rebalance(sess)
-        return len(sess.gain_staging["bimodal_normalize"].rebalance_outlier_tracks)
+        # Clean balanced material shows ZERO spurious visible outlier badges (Test 9)
+        assert sess.gain_staging["bimodal_normalize"].rebalance_outlier_tracks == ()
+        return sum(1 for t in trks if t.processor_results["bimodal_normalize"].data.get("rebalance_auto_outlier"))
 
     assert _n_auto_outliers(7, FADER_REBALANCE_P95) == 0
     assert _n_auto_outliers(8, FADER_REBALANCE_P95) == 1
-    assert _n_auto_outliers(21, FADER_REBALANCE_P95) == 1
-    assert _n_auto_outliers(22, FADER_REBALANCE_P95) == 2
+    assert _n_auto_outliers(20, FADER_REBALANCE_P95) == 1
+    assert _n_auto_outliers(21, FADER_REBALANCE_P95) == 2
     assert _n_auto_outliers(4, FADER_REBALANCE_P90) == 0
     assert _n_auto_outliers(5, FADER_REBALANCE_P90) == 1
-    assert _n_auto_outliers(11, FADER_REBALANCE_P90) == 1
-    assert _n_auto_outliers(12, FADER_REBALANCE_P90) == 2
+    assert _n_auto_outliers(10, FADER_REBALANCE_P90) == 1
+    assert _n_auto_outliers(11, FADER_REBALANCE_P90) == 2
     assert _n_auto_outliers(30, FADER_REBALANCE_P100) == 0
 
     # 4. Outlier magnitude immunity (+25 dBFS single outlier does not drag bulk shift when P95 unrelaxed <= T_out)
@@ -296,23 +306,32 @@ def test_real_pcm_isp_true_peak_ceiling_and_ram_vs_reload_determinism(tmp_path: 
 
 
 def test_bounded_relaxation_conservative_targets_downstream_bus_cap_and_no_over_relax() -> None:
-    # 1. Scenario A: Fab Crave 12 tracks on Cubase +6.0 dB (T_bulk=0.0, T_out=+4.0)
+    # 1. Scenario A: Fab Crave 12 tracks on Cubase +6.0 dB (v13 Balanced + legacy v12 recall)
     fab_peaks = [-6.6, -3.0, -4.9, -6.4, -5.4, -3.9, -7.1, -7.8, -2.5, +1.05, -8.8, -11.4]
     fab_rms = [-17.8, -15.2, -19.1, -19.1, -20.6, -20.8, -16.5, -18.6, -16.9, -13.8, -22.4, -21.8]
-    for mode, want_shift, want_relax_max in (
-        (FADER_REBALANCE_P100, 7.05, 0.0),
-        (FADER_REBALANCE_P95, 3.5, 0.0),   # Vocoder_01 fader = +3.55 <= +4.0 -> ZERO over-relaxation!
-        (FADER_REBALANCE_P90, 3.0, 0.1),   # Vocoder_01 relaxes 0.05 dB to sit at +4.0 dB
+    v13_shifts: dict[str, float] = {}
+    for mode, leg_shift, leg_relax_max in (
+        (FADER_REBALANCE_P100, -7.05, 0.0),
+        (FADER_REBALANCE_P95, -3.5, 0.0),   # Vocoder_01 fader = +3.55 <= +4.0 -> ZERO over-relaxation!
+        (FADER_REBALANCE_P90, -3.0, 0.1),   # Vocoder_01 relaxes 0.05 dB to sit at +4.0 dB
     ):
         trks = [_make_peak_track(f"Fab{i:02d}.wav", pk, rms, src_tp_db=pk + 0.1) for i, (pk, rms) in enumerate(zip(fab_peaks, fab_rms))]
         sess = _make_session(trks, ceiling=6.0, headroom=8.0, mode=mode, outlier_hr=2.0, relax=True)
         _rebalance(sess)
         gs = sess.gain_staging["bimodal_normalize"]
-        assert gs.fader_rebalance_shift == pytest.approx(want_shift, abs=0.06)
-        assert max(t.processor_results["bimodal_normalize"].data.get("outlier_relaxed_db", 0.0) for t in trks) <= want_relax_max + 1e-6
-        # Relative mix balance 0.00 dB invariant across ALL tracks
+        v13_shifts[mode] = gs.fader_rebalance_shift
         nets = [t.processor_results["bimodal_normalize"].gain_db + t.processor_results["bimodal_normalize"].data["fader_offset"] for t in trks]
         assert max(nets) - min(nets) < 1e-9
+
+        # Legacy v12 recall matches exact historical downward shifts & relaxation bounds
+        trks_l = [_make_peak_track(f"Fab{i:02d}.wav", pk, rms, src_tp_db=pk + 0.1) for i, (pk, rms) in enumerate(zip(fab_peaks, fab_rms))]
+        sess_l = _make_session(trks_l, ceiling=6.0, headroom=8.0, mode=mode, outlier_hr=2.0, relax=True)
+        sess_l.config["_rebalance_solver_mode"] = "legacy_v12"
+        _rebalance(sess_l)
+        gs_l = sess_l.gain_staging["bimodal_normalize"]
+        assert gs_l.fader_rebalance_shift == pytest.approx(leg_shift, abs=0.06)
+        assert max(t.processor_results["bimodal_normalize"].data.get("outlier_relaxed_db", 0.0) for t in trks_l) <= leg_relax_max + 1e-6
+    assert v13_shifts[FADER_REBALANCE_P100] <= v13_shifts[FADER_REBALANCE_P95] + 1e-6 <= v13_shifts[FADER_REBALANCE_P90] + 1e-6
 
     # 2. Conservative target_peak = -12 dBFS caps verified relaxation at -8.0 dBFS (target_peak + 4.0), never -2.0!
     cons_trks = [_make_peak_track(f"C{i}.wav", -10.0, rms_db=-24.0, src_tp_db=-9.9, target_peak=-12.0) for i in range(8)]
@@ -330,7 +349,7 @@ def test_bounded_relaxation_conservative_targets_downstream_bus_cap_and_no_over_
                 sess = _make_session(trks, ceiling=ceil, headroom=8.0, mode=FADER_REBALANCE_P95, outlier_hr=out_hr, target_peak=t_pk)
                 _rebalance(sess)
                 gs = sess.gain_staging["bimodal_normalize"]
-                assert gs.fader_rebalance_shift >= 0.0
+                assert gs.fader_rebalance_shift <= 0.0 + 1e-6
                 for t in trks:
                     pr = t.processor_results["bimodal_normalize"]
                     assert pr.data["fader_offset"] <= gs.outlier_fader_cap_db + 1e-6
@@ -339,11 +358,12 @@ def test_bounded_relaxation_conservative_targets_downstream_bus_cap_and_no_over_
                         assert pr.data["post_peak_db"] <= min(-2.0, t_pk + 4.0) + 1e-6
                         assert pr.data["source_true_peak_db"] + pr.gain_db <= -1.0 + 1e-6
 
-    # All-quiet session & headroom=0 bypass -> S_final == 0.0, 0 relaxation
+    # All-quiet session centers upward (capped below -2 dBFS dry safety) & custom headroom=0 disables rebalancing
     quiet = [_make_peak_track(f"Q{i}.wav", -18.0, rms_db=-26.0, src_tp_db=-17.9) for i in range(10)]
     s_q = _make_session(quiet, ceiling=6.0, headroom=8.0, mode=FADER_REBALANCE_P95)
     _rebalance(s_q)
-    assert s_q.gain_staging["bimodal_normalize"].fader_rebalance_shift == 0.0
+    assert s_q.gain_staging["bimodal_normalize"].fader_rebalance_shift >= 0.0
+    assert quiet[0].processor_results["bimodal_normalize"].data["fader_offset"] == pytest.approx(0.0, abs=1e-6)
     s_hr0 = _make_session([_make_peak_track("H.wav", +4.0, src_tp_db=4.0)], ceiling=6.0, headroom=0.0, mode=FADER_REBALANCE_P95)
     _rebalance(s_hr0)
     assert s_hr0.gain_staging["bimodal_normalize"].fader_rebalance_shift == 0.0
@@ -414,8 +434,10 @@ def test_end_to_end_phase2_to_phase3_daw_staging_logic_rg_anchor_baked_wav_and_c
     s_cb = _make_session(bulks + [snare], ceiling=6.0, headroom=8.0, mode=FADER_REBALANCE_P95, outlier_hr=2.0, relax=True)
     _rebalance(s_cb)
     snare_pr = snare.processor_results["bimodal_normalize"]
-    assert snare_pr.data["outlier_relaxed_db"] == pytest.approx(2.0, abs=0.05)  # capped by room_downstream = 2.0
+    assert snare_pr.data["outlier_relaxed_db"] == pytest.approx(3.0, abs=0.05)
     assert snare_pr.data["fader_offset"] == pytest.approx(4.0, abs=0.05)
+    assert snare_pr.data["post_peak_db"] <= -2.0 + 1e-6
+    assert snare_pr.data["source_true_peak_db"] + snare_pr.gain_db <= -1.0 + 1e-6
 
     pre_trim = TrimPluginInfo(
         plugin_id="cubase_pre_gain", plugin_name="Channel Pre-Gain", gain_db=0.0,
@@ -513,7 +535,7 @@ def test_v11_legacy_spsession_recall_in_gui_and_batch_manager_and_zero_gui_threa
         "tracks": [],
     }
     migrated = _migrate(dict(v11_data))
-    assert migrated["version"] == CURRENT_VERSION == 12
+    assert migrated["version"] == CURRENT_VERSION == 13
     assert migrated["rebalance_baseline"] == "legacy_p100"
     assert migrated["session_config"]["analysis"]["fader_rebalance_mode"] == FADER_REBALANCE_P100
     assert migrated["session_config"]["analysis"]["fader_rebalance_outlier_relax"] is False
@@ -609,8 +631,8 @@ def test_phase2_report_truth_aes17_invariance_and_post_gain_strip_silence_refres
     assert isinstance(proc, PeakCappedRmsProcessor)
     pr = hot.processor_results["bimodal_normalize"]
     html_std = proc.render_html(pr, hot, show_balance_toggle=True)
-    assert "Outlier +2.0 dB" in html_std
-    assert "Relaxed +2.0 dB" in html_std
+    assert "Outlier +3.0 dB" in html_std
+    assert "Relaxed +3.0 dB" in html_std
     assert "True Peak" in html_std
     assert "outlier:toggle" in html_std and "Pin to bulk" in html_std
 
@@ -738,11 +760,11 @@ def test_auto_rms_and_group_limited_relaxed_readouts_logic_rg_and_prepare_bake_g
     proc = sess.processors[0]
     assert isinstance(proc, PeakCappedRmsProcessor)
     pr_rms = rms_out.processor_results["bimodal_normalize"]
-    assert pr_rms.data["outlier_relaxed_db"] == pytest.approx(2.0, abs=0.05)
+    assert pr_rms.data["outlier_relaxed_db"] == pytest.approx(3.0, abs=0.05)
     html_rms = html.unescape(proc.render_html(pr_rms, rms_out, show_balance_toggle=True))
     assert "above ceiling" not in html_rms
     assert "above target" in html_rms
-    assert "\u221210.0 dB \u2192 \u22128.0 dB" in html_rms
+    assert "\u221210.0 dB \u2192 \u22127.0 dB" in html_rms
     pr_ohr = oh_r.processor_results["bimodal_normalize"]
     html_ohr = html.unescape(proc.render_html(pr_ohr, oh_r, show_balance_toggle=True))
     assert "Group-limited" in html_ohr
@@ -831,7 +853,8 @@ def test_baked_multisource_rebalance_invariance_logic_linked_stereo_and_tight_he
     for nm, db in src_peaks.items():
         sf.write(str(tmp_path / nm), (sine * (10.0 ** (db / 20.0))).astype(np.float32), sr, subtype="FLOAT")
     cfg_b: dict[str, Any] = {
-        "target_peak": -6.0, "target_rms": -18.0, "_fader_ceiling_db": 6.0, "fader_headroom_db": 4.0,
+        "target_peak": -6.0, "target_rms": -18.0, "_fader_ceiling_db": 6.0,
+        "fader_headroom_mode": "custom", "fader_headroom_db": 4.0,
         "fader_rebalance_mode": "p95", "fader_outlier_headroom_db": 2.0,
         "fader_rebalance_outlier_relax": True, "_gain_linked_groups": {"Gtr"},
     }
@@ -905,7 +928,7 @@ def test_baked_multisource_rebalance_invariance_logic_linked_stereo_and_tight_he
     s_p100 = _run_mono(FADER_REBALANCE_P100, False)
     s_p95_no = _run_mono(FADER_REBALANCE_P95, False)
     s_p95_yes = _run_mono(FADER_REBALANCE_P95, True)
-    assert s_p95_yes <= s_p95_no + 1e-9 <= s_p100 + 2e-9
+    assert s_p95_yes >= s_p95_no - 1e-9 >= s_p100 - 2e-9
 
     # 4. BatchManager honors session_config_overrides when session_config is None
     ws_bm = WorkspaceState()
@@ -931,7 +954,7 @@ def test_ungrouped_unequal_multisource_unity_output_stays_synced_across_ceiling_
     quiet_l_wav = tmp_path / "Gtr.L.wav"
     hot_r_wav = tmp_path / "Gtr.R.wav"
     sf.write(str(quiet_l_wav), (pulse * db_to_linear(-2.0)).astype(np.float32), sr, subtype="FLOAT")
-    sf.write(str(hot_r_wav), (pulse * db_to_linear(+3.0)).astype(np.float32), sr, subtype="FLOAT")
+    sf.write(str(hot_r_wav), (pulse * db_to_linear(+5.5)).astype(np.float32), sr, subtype="FLOAT")
 
     bulk_tracks: list[TrackContext] = []
     for idx in range(8):
@@ -997,7 +1020,7 @@ def test_ungrouped_unequal_multisource_unity_output_stays_synced_across_ceiling_
         allow_outlier_relax=True, allow_disk_reload=False,
     )
     assert sync_output_track_gain_state(sess) is False
-    assert pr_gtr.gain_db == pytest.approx(-9.0, abs=1e-4)
+    assert pr_gtr.gain_db == pytest.approx(-11.5, abs=1e-4)
     assert pr_gtr.data.get("outlier_relaxed_db", 0.0) == 0.0
     assert pr_gtr.data["fader_offset"] == 0.0
 
@@ -1044,7 +1067,10 @@ def test_multisource_unity_skip_isolation_isp_envelope_and_logic_rg_true_peak_ca
         TopologyEntry("Mix1_St.wav", 2, [TopologySource("SkipL.wav", [ChannelRoute(0, 0)]), TopologySource("HotR.wav", [ChannelRoute(0, 1)])]),
         *[TopologyEntry(b.filename, 1, [TopologySource(b.filename, [ChannelRoute(0, 0)])]) for b in bulks1],
     ])
-    cfg1 = {"target_peak": -6.0, "target_rms": -18.0, "fader_headroom_db": 4.0, "fader_rebalance_mode": FADER_REBALANCE_P100, "_fader_ceiling_db": 6.0}
+    cfg1 = {
+        "target_peak": -6.0, "target_rms": -18.0, "fader_headroom_mode": "custom", "fader_headroom_db": 4.0,
+        "fader_rebalance_mode": FADER_REBALANCE_P100, "_fader_ceiling_db": 6.0,
+    }
     s1 = SessionContext(tracks=[tl1, tr1, *bulks1], config=cfg1, topology=topo1, processors=[PeakCappedRmsProcessor()])
     pipe1 = Pipeline(detectors=[], audio_processors=[PeakCappedRmsProcessor()], config=cfg1)
     pipe1.plan(s1)

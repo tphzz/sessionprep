@@ -147,6 +147,7 @@ class SignalFlowWorker(QThread):
         options: dict[str, Any],
         bus_overrides: dict[str, float],
         *,
+        bus_outlier_overrides: dict[str, bool] | None = None,
         session_ref: Any,
         processor_id: str,
         daw_kind: str = "protools",
@@ -167,6 +168,7 @@ class SignalFlowWorker(QThread):
         self._folders = deepcopy(folders)
         self._options = dict(options)
         self._bus_overrides = dict(bus_overrides)
+        self._bus_outlier_overrides = dict(bus_outlier_overrides) if bus_outlier_overrides else {}
         self._track_order = deepcopy(track_order) if track_order else {}
 
     def _apply_preview_config_overrides(self, opt_map: tuple[tuple[str, str], ...]) -> None:
@@ -192,6 +194,7 @@ class SignalFlowWorker(QThread):
             "folders": self._folders,
             "assignments": self._assignments,
             "bus_fader_overrides": self._bus_overrides,
+            "bus_outlier_overrides": self._bus_outlier_overrides,
         }
         if self._track_order:
             logic_state["track_order"] = self._track_order
@@ -225,6 +228,7 @@ class SignalFlowWorker(QThread):
             "folders": self._folders,
             "assignments": self._assignments,
             "bus_fader_overrides": self._bus_overrides,
+            "bus_outlier_overrides": self._bus_outlier_overrides,
         }
         if self._track_order:
             sp_state["track_order"] = self._track_order
@@ -257,6 +261,7 @@ class SignalFlowWorker(QThread):
             "folders": self._folders,
             "assignments": self._assignments,
             "bus_fader_overrides": self._bus_overrides,
+            "bus_outlier_overrides": self._bus_outlier_overrides,
         }
         if self._track_order:
             reaper_state["track_order"] = self._track_order
@@ -295,6 +300,7 @@ class SignalFlowWorker(QThread):
             "folders": self._folders,
             "assignments": self._assignments,
             "bus_fader_overrides": self._bus_overrides,
+            "bus_outlier_overrides": self._bus_outlier_overrides,
         }
         if self._track_order:
             cb_state["track_order"] = self._track_order
@@ -329,6 +335,7 @@ class SignalFlowWorker(QThread):
             "folders": self._folders,
             "assignments": self._assignments,
             "bus_fader_overrides": self._bus_overrides,
+            "bus_outlier_overrides": self._bus_outlier_overrides,
         }
         if self._track_order:
             ar_state["track_order"] = self._track_order
@@ -373,6 +380,7 @@ class SignalFlowWorker(QThread):
                 is_blank_project=is_blank,
                 remove_unused_buses=bool(self._options.get("remove_unused_buses", True)),
                 bus_fader_overrides=self._bus_overrides or None,
+                bus_outlier_overrides=self._bus_outlier_overrides or None,
                 progress_cb=cb,
                 cancel_cb=self.isInterruptionRequested,
             )
@@ -394,6 +402,7 @@ class SignalFlowWorker(QThread):
             is_blank_project=is_blank_pt,
             remove_unused_aux_tracks=bool(self._options.get("remove_unused_aux_tracks", True)),
             bus_fader_overrides=self._bus_overrides or None,
+            bus_outlier_overrides=self._bus_outlier_overrides or None,
             progress_cb=cb,
             cancel_cb=self.isInterruptionRequested,
         )
@@ -481,7 +490,8 @@ class SignalFlowController(QObject):
         panel.bus_override_reset.connect(self.reset_bus_override)
         panel.rebalance_mode_changed.connect(self.rebalance_mode_changed.emit)
         panel.outlier_override_toggled.connect(self.outlier_override_toggled.emit)
-        panel.reset_all_outlier_overrides_requested.connect(self.reset_all_outlier_overrides_requested.emit)
+        panel.bus_outlier_override_toggled.connect(self.set_bus_outlier_override)
+        panel.reset_all_outlier_overrides_requested.connect(self._on_reset_all_outlier_overrides)
         panel.tier0_collapsed_changed.connect(self._on_tier0_collapsed_changed)
         panel.back_to_routing_requested.connect(lambda: self._right_tabs.setCurrentIndex(0))
         right_tabs.currentChanged.connect(self._on_right_tab_changed)
@@ -949,7 +959,7 @@ class SignalFlowController(QObject):
             ctx["phase2_rebalance_unit_count"] = 0
             return
         disp_map = self._manifest_display_map(session)
-        rebal_shift = -float(gs.fader_rebalance_shift)
+        rebal_shift = float(gs.fader_rebalance_shift)
         anchor_off = -float(gs.anchor_offset)
         ctx["phase2_rebalance_shift_db"] = 0.0 if abs(rebal_shift) < 1e-9 else round(rebal_shift, 2)
         ctx["phase2_anchor_offset_db"] = 0.0 if abs(anchor_off) < 1e-9 else round(anchor_off, 2)
@@ -989,10 +999,19 @@ class SignalFlowController(QObject):
             "target_peak": round(float(flat.get("target_peak", -6.0)), 2),
             "target_rms": round(float(flat.get("target_rms", -18.0)), 2),
             "max_gain_db": round(float(flat.get("max_gain_db", 24.0)), 2),
+            "fader_headroom_mode": str(flat.get("fader_headroom_mode", "auto_balanced")),
             "fader_headroom_db": round(float(flat.get("fader_headroom_db", 8.0)), 2),
             "fader_rebalance_mode": str(flat.get("fader_rebalance_mode", FADER_REBALANCE_P95)),
             "fader_outlier_headroom_db": round(float(flat.get("fader_outlier_headroom_db", 2.0)), 2),
             "fader_rebalance_outlier_relax": bool(flat.get("fader_rebalance_outlier_relax", True)),
+            "fader_strict_bus_relaxation": bool(flat.get("fader_strict_bus_relaxation", False)),
+            "_rebalance_solver_mode": str(flat.get("_rebalance_solver_mode", "v13")),
+            "anchor": str(flat.get("anchor") or ""),
+            "phase3_specs_fingerprint": hash_canonical_json({
+                "strict_phase_groups": list(getattr(self._state.session, "strict_phase_groups", ()) or ()),
+                "dry_null_config": getattr(self._state.session, "dry_null_config", None),
+                "stem_print_taps": list(getattr(self._state.session, "stem_print_taps", ()) or ()),
+            }),
             "dbfs_convention": str(flat.get("dbfs_convention", "aes17")),
             "window": int(flat.get("window", 400)),
             "stereo_mode": str(flat.get("stereo_mode", "sum_avg")),
@@ -1003,6 +1022,9 @@ class SignalFlowController(QObject):
             "tracks_fingerprint": eff_hashes,
             "tracks_source_hashes": src_hashes,
             "overrides_fingerprint": build_overrides_fingerprint(overrides, stage_bus_faders=stage_buses),
+            "bus_outlier_overrides_fingerprint": hash_canonical_json(
+                sorted((str(k).lower(), bool(v)) for k, v in (dp_state.get("bus_outlier_overrides") or {}).items() if isinstance(v, bool))
+            ) if stage_buses else hash_canonical_json([]),
             "template_signature": self._current_template_signature(),
         }
         self._stamp_phase2_provenance(ctx, flat, gs_mode)
@@ -1610,6 +1632,7 @@ class SignalFlowController(QObject):
             dp_state.get("folders") or [],
             opts,
             dp_state.get("bus_fader_overrides") or {},
+            bus_outlier_overrides=dp_state.get("bus_outlier_overrides") or None,
             session_ref=session,
             processor_id=dp.id,
             daw_kind=self.active_daw_mode(),
@@ -1893,6 +1916,37 @@ class SignalFlowController(QObject):
         overrides.pop(bus_name, None)
         self._pending_focus_bus = bus_name
         self._sync_override_mutation(dp_state.get("signal_flow"), overrides, debounced=False)
+
+    @Slot(str, object)
+    def set_bus_outlier_override(self, bus_name: str, state: Any) -> None:
+        """Persist a per-bus manual outlier override in active DAW state and trigger refresh."""
+        key = str(bus_name or "").strip()
+        if not key:
+            return
+        dp_state = self._dp_state()
+        overrides = dp_state.setdefault("bus_outlier_overrides", {})
+        for existing in list(overrides):
+            if str(existing).lower() == key.lower():
+                overrides.pop(existing, None)
+        if isinstance(state, bool):
+            overrides[key] = state
+        dp = self._state.active_daw_processor
+        if dp is not None:
+            self._cancelled_ids.discard(dp.id)
+        self.recheck_staleness()
+
+    @Slot()
+    def _on_reset_all_outlier_overrides(self) -> None:
+        dp_state = self._dp_state()
+        had_bus = bool(dp_state.get("bus_outlier_overrides"))
+        if had_bus:
+            dp_state["bus_outlier_overrides"] = {}
+        dp = self._state.active_daw_processor
+        if dp is not None:
+            self._cancelled_ids.discard(dp.id)
+        self.reset_all_outlier_overrides_requested.emit()
+        if had_bus:
+            self.recheck_staleness()
 
     @Slot()
     def reset_all_overrides(self) -> None:

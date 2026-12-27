@@ -26,10 +26,7 @@ from ..signal_flow import (
     LeafAudioInput,
     SignalFlowGraph,
     TrackStagingPlan,
-    build_signal_flow,
-    leaf_file_signatures_from_entries,
     resolve_effective_gain_mode,
-    signal_flow_attenuate_only,
 )
 from ..strip_silence import (
     STRIP_SCOPE_GROUP_OPT_IN,
@@ -50,7 +47,6 @@ from .dawproject_signal_flow import (
     DawprojectTemplateAudit,
     audit_dawproject_template,
     dawproject_config_params,
-    dawproject_host_limits,
     dawproject_strip_silence_config_params,
     dawproject_xml_to_mixer_session,
     is_cubase_synthetic_io_folder,
@@ -62,10 +58,10 @@ from .dawproject_signal_flow import (
     read_dawproject_project_xml,
     resolve_dawproject_track_staging,
     resolve_dawproject_track_strip,
+    run_dawproject_signal_flow,
     strip_known_audio_ext as _strip_known_audio_ext,
 )
 from .dawproject_vst3 import (
-    has_calibrated_vst3_trim_donor,
     insert_vst3_trim_slot1_xml,
     patch_vst3_trim_slot1_xml,
     replace_vst3_trim_slot1_xml,
@@ -404,6 +400,142 @@ def _patch_graph_bus_trims(
     return failed_cids
 
 
+def _make_gain_points_element(lin_str: str) -> Any:
+    pts = _make_lxml_element("Points", {"unit": "linear"})
+    pts.append(_make_lxml_element("Target", {"expression": "gain"}))
+    pts.append(_make_lxml_element("RealPoint", {"time": "0.0", "value": lin_str, "interpolation": "linear"}))
+    return pts
+
+
+def _patch_one_inner_clip_gain(inner_clip: Any, lin_str: str) -> None:
+    updated_existing = False
+    for pts in inner_clip.iter("Points"):
+        tgt = pts.find("Target")
+        if tgt is not None and (tgt.get("expression") or "").strip() == "gain":
+            rps = pts.findall("RealPoint")
+            if rps:
+                for rp in rps:
+                    rp.set("value", lin_str)
+            else:
+                pts.append(_make_lxml_element("RealPoint", {"time": "0.0", "value": lin_str, "interpolation": "linear"}))
+            updated_existing = True
+    if updated_existing:
+        return
+    inner_lanes = inner_clip.find("Lanes")
+    if inner_lanes is not None:
+        inner_lanes.append(_make_gain_points_element(lin_str))
+        return
+    audio_el = inner_clip.find("Audio")
+    if audio_el is not None:
+        idx = list(inner_clip).index(audio_el)
+        inner_clip.remove(audio_el)
+        wrapped = _make_lxml_element("Lanes")
+        wrapped.append(audio_el)
+        wrapped.append(_make_gain_points_element(lin_str))
+        inner_clip.insert(idx, wrapped)
+
+
+def _patch_dawproject_leaf_clip_gain_xml(root: Any, track_id: str, clip_gain_db: float) -> None:
+    if not track_id:
+        return
+    lin_str = f"{10.0 ** (clip_gain_db / 20.0):.6f}"
+    for lanes in root.iter("Lanes"):
+        if (lanes.get("track") or "").strip() != track_id:
+            continue
+        inner_clips = [
+            cl for cl in lanes.iter("Clip")
+            if cl.find("Audio") is not None or cl.find("Lanes") is not None
+        ]
+        if inner_clips:
+            for cl in inner_clips:
+                _patch_one_inner_clip_gain(cl, lin_str)
+        else:
+            for pts in lanes.iter("Points"):
+                tgt = pts.find("Target")
+                if tgt is not None and (tgt.get("expression") or "").strip() == "gain":
+                    for rp in pts.findall("RealPoint"):
+                        rp.set("value", lin_str)
+
+
+def _sync_dawproject_v13_command_log(
+    results: list[DawCommandResult],
+    graph: SignalFlowGraph,
+    session: SessionContext | None = None,
+) -> None:
+    """Update DAWproject command log entries with final v13-solved leaf faders and clip gains."""
+    if graph.solver_mode != "v13":
+        return
+    nodes_lc = {k.lower(): v for k, v in graph.nodes.items()}
+    eid_to_node: dict[str, Any] = {}
+    if session is not None:
+        for entry in getattr(session, "transfer_manifest", ()):
+            eid_lc = str(getattr(entry, "entry_id", "") or "").lower()
+            if not eid_lc:
+                continue
+            for cand in (
+                str(getattr(entry, "daw_track_name", "") or "").strip(),
+                os.path.splitext(str(getattr(entry, "daw_track_name", "") or "").strip())[0],
+                str(getattr(entry, "output_filename", "") or "").strip(),
+                os.path.splitext(str(getattr(entry, "output_filename", "") or "").strip())[0],
+            ):
+                if cand and cand.lower() in nodes_lc:
+                    eid_to_node[eid_lc] = nodes_lc[cand.lower()]
+                    break
+    for res in results:
+        cmd = res.command
+        if not res.success or cmd.command_type not in ("add_track", "set_clip_gain"):
+            continue
+        t_lc = cmd.target.lower()
+        nd = eid_to_node.get(t_lc) or nodes_lc.get(t_lc) or nodes_lc.get(os.path.splitext(t_lc)[0])
+        if nd is None:
+            continue
+        if cmd.command_type == "add_track" and "fader_db" in cmd.params:
+            cmd.params["fader_db"] = round(nd.recommended_fader_db, 1)
+        elif cmd.command_type == "set_clip_gain" and "clip_gain_db" in cmd.params:
+            cmd.params["clip_gain_db"] = round(nd.clip_gain_db, 1)
+
+
+def _patch_graph_leaf_pre_gains(
+    root: Any,
+    graph: SignalFlowGraph,
+    mmap: Any,
+    leaf_xml_records: list[tuple[str, Any, TrackContext, TrackStagingPlan, str]],
+    plan_overrides: Mapping[str, TrackStagingPlan],
+    read_member: Any,
+    patch_state: _ArchivePatchState,
+    mode_flags: tuple[bool, bool, bool],
+) -> set[str]:
+    insert_trim, apply_trim_gain, allow_leaf_convergence = mode_flags
+    failed_cids: set[str] = set()
+    if graph.solver_mode != "v13" or not allow_leaf_convergence:
+        return failed_cids
+    eps = 1e-4
+    for _tname, trk_el, _tc, plan, _fmt in leaf_xml_records:
+        ch_el = trk_el.find("Channel")
+        cid = (ch_el.get("id") or "").strip() if ch_el is not None else ""
+        nm = mmap.node_by_channel_id.get(cid) if cid else None
+        node = graph.nodes.get(nm) if nm else None
+        if node is None or ch_el is None:
+            continue
+        eff_plan = plan_overrides.get(cid, plan)
+        if insert_trim and apply_trim_gain and abs(node.leaf_trim_db - eff_plan.trim_gain_db) >= eps:
+            if not patch_vst3_trim_slot1_xml(
+                ch_el, node.leaf_trim_db, read_member, make_element=_make_lxml_element,
+                next_xml_id=patch_state.next_id, used_members=patch_state.used_members,
+                state_counter=patch_state.state_counter, extra_archive_blobs=patch_state.extra_blobs,
+            ):
+                log.warning("Could not patch Slot 1 VST3 Trim on leaf %r; skipping compensating fader.", nm)
+                failed_cids.add(cid)
+        elif (
+            (not insert_trim)
+            and abs(eff_plan.baked_gain_db) < 1e-9
+            and abs(eff_plan.prepared_fader_db) < 1e-9
+            and abs(node.clip_gain_db - eff_plan.clip_gain_db) >= eps
+        ):
+            _patch_dawproject_leaf_clip_gain_xml(root, (trk_el.get("id") or "").strip(), node.clip_gain_db)
+    return failed_cids
+
+
 def _patch_graph_channel_volumes(
     root: Any,
     graph: SignalFlowGraph,
@@ -411,16 +543,33 @@ def _patch_graph_channel_volumes(
     leaf_cids: list[str],
     next_id: Any,
     *,
+    leaf_entries: Mapping[str, tuple[TrackContext, TrackStagingPlan]] | None = None,
     skip_cids: set[str] | None = None,
+    allow_leaf_convergence: bool = True,
     telemetry: _DawprojectPatchTelemetry | None = None,
 ) -> None:
     blocked = skip_cids or set()
     vols_to_patch: dict[str, float] = {}
-    if abs(graph.leaf_fader_shift_db) >= 0.05 and not blocked:
-        for cid in leaf_cids:
-            nm = mmap.node_by_channel_id.get(cid)
-            if nm and nm in graph.nodes:
-                vols_to_patch[cid] = round(graph.nodes[nm].recommended_fader_db, 1)
+    is_v13_active = graph.solver_mode == "v13" and allow_leaf_convergence
+    for cid in leaf_cids:
+        if cid in blocked:
+            continue
+        nm = mmap.node_by_channel_id.get(cid)
+        if nm and nm in graph.nodes:
+            rec_fdr = round(graph.nodes[nm].recommended_fader_db, 1)
+            plan_pair = leaf_entries.get(nm.lower()) if leaf_entries else None
+            eff_plan = plan_pair[1] if plan_pair is not None else None
+            orig_fdr = float(eff_plan.fader_db) if eff_plan is not None else None
+            is_baked = eff_plan is not None and (
+                abs(eff_plan.baked_gain_db) > 1e-9 or abs(eff_plan.prepared_fader_db) > 1e-9
+            )
+            eps = 1e-4 if (is_v13_active and not is_baked) else 0.05
+            changed = (orig_fdr is None) or (abs(rec_fdr - orig_fdr) >= eps)
+            if changed and (
+                (is_v13_active and not is_baked)
+                or abs(graph.leaf_fader_shift_db) >= 0.05
+            ):
+                vols_to_patch[cid] = rec_fdr
     for bus_name, bus_db in graph.recommended_bus_faders().items():
         cid = mmap.channel_id_by_node.get(bus_name)
         if cid and cid not in blocked and cid not in vols_to_patch:
@@ -466,11 +615,13 @@ class _DawprojectStageOptions:
     remove_unused_buses: bool = True
     fader_ceiling_db: float = 6.0
     bus_fader_overrides: dict[str, float] | None = None
+    bus_outlier_overrides: dict[str, bool] | None = None
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any] | None) -> _DawprojectStageOptions:
         opts = raw or {}
         overrides = opts.get("bus_fader_overrides")
+        bus_out_ovr = opts.get("bus_outlier_overrides")
         return cls(
             gain_mode=str(opts.get("gain_mode", GAIN_MODE_TRIM_AND_FADER)),
             insert_track_trim=bool(opts.get("insert_track_trim", True)),
@@ -481,6 +632,7 @@ class _DawprojectStageOptions:
             remove_unused_buses=bool(opts.get("remove_unused_buses", True)),
             fader_ceiling_db=float(opts.get("fader_ceiling_db", 6.0)),
             bus_fader_overrides=overrides if isinstance(overrides, dict) else None,
+            bus_outlier_overrides=bus_out_ovr if isinstance(bus_out_ovr, dict) else None,
         )
 
 
@@ -503,7 +655,11 @@ def _apply_signal_flow_and_trims(
     names_lc = {m.replace("\\", "/").lower(): m for m in source.namelist()}
 
     def _read_member(rel: str) -> bytes | None:
-        actual = names_lc.get(rel.replace("\\", "/").lower())
+        norm = rel.replace("\\", "/").lower()
+        for ek, eb in extra_blobs.items():
+            if ek.replace("\\", "/").lower() == norm:
+                return eb
+        actual = names_lc.get(norm)
         return source.read(actual) if actual else None
 
     next_id = _next_xml_id_factory(root)
@@ -524,43 +680,29 @@ def _apply_signal_flow_and_trims(
         else {}
     )
     leaf_cids, leaf_entries, leaf_gains = _collect_leaf_signal_flow_inputs(leaf_xml_records, plan_overrides, mmap)
-    cal_donor = (
-        resolve_vst3_trim_donor(mmap.donors, "Stereo", require_calibrated=True, preferred_plugin_id=pref)
-        or resolve_vst3_trim_donor(mmap.donors, "Mono", require_calibrated=True, preferred_plugin_id=pref)
-    )
-    limits = dawproject_host_limits(
-        opts.fader_ceiling_db,
-        leaf_trim_min_db=cal_donor.trim_info.min_db if cal_donor else None,
-        leaf_trim_max_db=cal_donor.trim_info.max_db if cal_donor else None,
-    )
-    eff_stage_buses = bool(opts.stage_bus_faders and session.gain_staging_enabled)
-    has_trim_conv = (
-        opts.apply_trim_gain
-        and eff_insert_trim
-        and has_calibrated_vst3_trim_donor(mmap.donors, preferred_plugin_id=pref)
-        and eff_mode == GAIN_MODE_TRIM_AND_FADER
-    )
-    allow_conv = eff_stage_buses and (eff_mode == GAIN_MODE_CLIP_AND_FADER or has_trim_conv)
-    attenuate_only = signal_flow_attenuate_only(eff_mode, gain_staging_mode=gs_mode)
     sf_cb = progress.sub_callback(0.36, 0.64, prefix="Computing Signal Flow: ") if progress is not None else None
-    graph = build_signal_flow(
-        mmap.mixer, None, dict(session.config),
-        host_limits=limits, pan_law_db=opts.pan_law_db,
-        stage_bus_faders=eff_stage_buses, attenuate_only=attenuate_only,
-        strict_slot_a=True, allow_leaf_convergence=allow_conv,
+    graph = run_dawproject_signal_flow(
+        mmap.mixer, mmap.donors, session, leaf_entries, leaf_gains,
+        gain_mode=opts.gain_mode, insert_track_trim=opts.insert_track_trim, trim_plugin=pref,
+        apply_trim_gain=opts.apply_trim_gain, stage_bus_faders=opts.stage_bus_faders,
+        pan_law_db=opts.pan_law_db, fader_ceiling_db=opts.fader_ceiling_db, strict_slot_a=True,
         leaf_loader=lambda nm: _load_transfer_leaf_audio(*leaf_entries[nm.lower()]) if nm.lower() in leaf_entries else None,
-        leaf_gains=leaf_gains,
-        leaf_file_signatures=leaf_file_signatures_from_entries(leaf_entries),
-        bus_fader_overrides=opts.bus_fader_overrides,
+        bus_fader_overrides=opts.bus_fader_overrides, bus_outlier_overrides=opts.bus_outlier_overrides,
         progress_cb=sf_cb,
     )
     if progress is not None:
         progress.emit(0.65, "Applying bus trims and faders\u2026")
-    failed_bus_cids = (
-        _patch_graph_bus_trims(root, graph, mmap, _read_member, patch_state, trim_plugin=pref)
-        if opts.apply_trim_gain else set()
+    allow_leaf_conv = eff_mode in (GAIN_MODE_TRIM_AND_FADER, GAIN_MODE_CLIP_AND_FADER)
+    failed_bus_cids = _patch_graph_bus_trims(root, graph, mmap, _read_member, patch_state, trim_plugin=pref) if opts.apply_trim_gain else set()
+    failed_leaf_cids = _patch_graph_leaf_pre_gains(
+        root, graph, mmap, leaf_xml_records, plan_overrides, _read_member, patch_state,
+        (eff_insert_trim, opts.apply_trim_gain, allow_leaf_conv),
     )
-    _patch_graph_channel_volumes(root, graph, mmap, leaf_cids, next_id, skip_cids=failed_bus_cids, telemetry=telemetry)
+    _patch_graph_channel_volumes(
+        root, graph, mmap, leaf_cids, next_id,
+        leaf_entries=leaf_entries, skip_cids=(failed_bus_cids | failed_leaf_cids),
+        allow_leaf_convergence=allow_leaf_conv, telemetry=telemetry,
+    )
     return graph
 
 
@@ -1027,6 +1169,8 @@ class DawProjectDawProcessor(DawProcessor):
             new_state["track_order"] = track_order
         if isinstance(dp_state.get("bus_fader_overrides"), dict) and dp_state["bus_fader_overrides"]:
             new_state["bus_fader_overrides"] = dict(dp_state["bus_fader_overrides"])
+        if isinstance(dp_state.get("bus_outlier_overrides"), dict) and dp_state["bus_outlier_overrides"]:
+            new_state["bus_outlier_overrides"] = dict(dp_state["bus_outlier_overrides"])
         if isinstance(dp_state.get("strip_overrides"), dict) and dp_state["strip_overrides"]:
             new_state["strip_overrides"] = dict(dp_state["strip_overrides"])
         session.daw_state[self.id] = dict(new_state)
@@ -1321,6 +1465,7 @@ class DawProjectDawProcessor(DawProcessor):
         cfg = session.config or {}
         dp_state = session.daw_state.get(self.id, {})
         overrides = dp_state.get("bus_fader_overrides")
+        bus_out_ovr = dp_state.get("bus_outlier_overrides")
         raw_method = cfg.get("dawproject_track_gain_method")
         if raw_method is None:
             raw_method = cfg.get("dawproject_gain_mode")
@@ -1339,6 +1484,7 @@ class DawProjectDawProcessor(DawProcessor):
             "remove_unused_buses": bool(cfg.get("dawproject_remove_unused_buses", True)),
             "fader_ceiling_db": float(self.fader_ceiling_db),
             "bus_fader_overrides": overrides if isinstance(overrides, dict) else None,
+            "bus_outlier_overrides": bus_out_ovr if isinstance(bus_out_ovr, dict) else None,
         }
 
     def _save_dawproject_output(
@@ -1361,7 +1507,19 @@ class DawProjectDawProcessor(DawProcessor):
             if save_spec.progress is not None:
                 save_spec.progress.emit(1.0, f"Saved {path.name}")
             if graph is not None:
-                session.daw_state.setdefault(self.id, {})["signal_flow"] = graph.to_dict()
+                sf_dict = graph.to_dict()
+                from .export_readback import attach_export_readback_to_signal_flow
+
+                eff_ins = bool(
+                    save_spec.stage_options is not None
+                    and save_spec.stage_options.insert_track_trim
+                    and save_spec.stage_options.apply_trim_gain
+                )
+                attach_export_readback_to_signal_flow(
+                    "dawproject", str(path), sf_dict, leaf_uses_trim=eff_ins,
+                )
+                session.daw_state.setdefault(self.id, {})["signal_flow"] = sf_dict
+                _sync_dawproject_v13_command_log(results, graph, session)
             for tname, info in telemetry.leaf_trims:
                 results.append(DawCommandResult(DawCommand("set_slot_a_trim", tname, {
                     "plugin": info.get("plugin"), "trim_db": info.get("target_db", 0.0),

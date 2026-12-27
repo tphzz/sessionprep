@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 import logging
 import os
@@ -31,6 +31,9 @@ from ..signal_flow import (
     GAIN_MODE_CLIP_UNITY,
     GAIN_MODE_NONE,
     TRACK_GAIN_METHOD_CLIP,
+    build_session_leaf_metadata,
+    extract_session_phase3_specs,
+    leaf_file_signatures_from_entries,
     resolve_effective_gain_mode,
     resolve_track_staging,
     signal_flow_attenuate_only,
@@ -901,19 +904,97 @@ def _apply_group_actions_in_memory(raw_ptx: bytes, group_actions: list[FolderGro
     return PtxSession.from_bytes(patched)
 
 
+def run_protools_signal_flow(
+    ptx: PtxSession,
+    session: SessionContext,
+    leaf_entries: Mapping[str, tuple[TrackContext, ProToolsTrackStaging]],
+    leaf_gains: Mapping[str, tuple[float, ...]],
+    *,
+    stage_bus_faders: bool = True,
+    pan_law_db: float = -3.0,
+    fader_ceiling_db: float = 12.0,
+    strict_slot_a: bool = False,
+    allow_missing_donor: bool = False,
+    leaf_loader: Callable[[str], LeafAudioInput | None] | None = None,
+    bus_fader_overrides: Mapping[str, float] | None = None,
+    bus_outlier_overrides: Mapping[str, bool] | None = None,
+    preferred_trim_plugin: str = "auto",
+    allow_donorless_synthesis: bool = False,
+    aax_availability: AaxTrimAvailability | None = None,
+    progress_cb: Callable[[int, int, str], None] | None = None,
+    cancel_cb: Callable[[], bool] | None = None,
+) -> SignalFlowGraph:
+    """Shared Pro Tools signal-flow solver entry point for preview, offline plan, and PTSL post-close."""
+    sf_cfg = {**session.config, "protools_pan_law_db": pan_law_db}
+    gs_mode = session.effective_gain_staging_mode()
+    eff_mode = resolve_effective_gain_mode(
+        TRACK_GAIN_METHOD_CLIP, gain_staging_mode=gs_mode, default_method=TRACK_GAIN_METHOD_CLIP,
+    )
+    eff_stage_buses = bool(stage_bus_faders and session.gain_staging_enabled)
+    leaf_tracks = {k: tc for k, (tc, _st) in leaf_entries.items()}
+    leaf_meta, anchor_leaf = build_session_leaf_metadata(session, leaf_tracks, uses_trim=False)
+    stem_taps, strict_groups, dry_null_specs = extract_session_phase3_specs(session)
+    leaf_sigs = leaf_file_signatures_from_entries(leaf_entries)
+    leaf_filepaths = (
+        {k: st.filepath for k, (_tc, st) in leaf_entries.items() if st.filepath}
+        if leaf_sigs is not None
+        else {}
+    )
+    loader = leaf_loader or (
+        lambda name: _load_leaf_audio_input(*leaf_entries[name.lower()]) if name.lower() in leaf_entries else None
+    )
+    return build_annotated_signal_flow(
+        ptx, None, sf_cfg,
+        stage_bus_faders=eff_stage_buses,
+        attenuate_only=signal_flow_attenuate_only(eff_mode, gain_staging_mode=gs_mode),
+        strict_slot_a=strict_slot_a,
+        allow_missing_donor=allow_missing_donor,
+        allow_leaf_convergence=(eff_mode == GAIN_MODE_CLIP_AND_FADER),
+        leaf_loader=loader,
+        leaf_gains=dict(leaf_gains),
+        leaf_file_signatures=leaf_sigs,
+        leaf_filepaths=leaf_filepaths,
+        bus_fader_overrides=bus_fader_overrides,
+        bus_outlier_overrides=bus_outlier_overrides,
+        leaf_metadata=leaf_meta,
+        named_anchor_leaf=anchor_leaf,
+        stem_print_taps=stem_taps or None,
+        strict_groups=strict_groups or None,
+        dry_null_specs=dry_null_specs or None,
+        preferred_trim_plugin=preferred_trim_plugin,
+        allow_donorless_synthesis=allow_donorless_synthesis,
+        aax_availability=aax_availability,
+        fader_ceiling_db=fader_ceiling_db,
+        progress_cb=progress_cb,
+        cancel_cb=cancel_cb,
+    )
+
+
 def _merge_graph_volumes(
     graph: SignalFlowGraph,
     created_names: list[str],
     track_volumes_db: dict[str, float],
+    clip_gains_db: dict[str, float] | None = None,
+    leaf_entries: Mapping[str, tuple[TrackContext, ProToolsTrackStaging]] | None = None,
 ) -> dict[str, float]:
     nodes_lc = {k.lower(): v for k, v in graph.nodes.items()}
+    is_v13 = graph.solver_mode == "v13"
     for created_name in created_names:
         leaf_node = nodes_lc.get(created_name.lower())
         if leaf_node is None:
             continue
+        if is_v13 and clip_gains_db is not None:
+            pair = leaf_entries.get(created_name.lower()) if leaf_entries else None
+            baked = pair[1].baked_gain_db if pair is not None else 0.0
+            if abs(baked) < 1e-9:
+                new_cg = round(leaf_node.clip_gain_db, 2)
+                cur_cg = round(clip_gains_db.get(created_name, 0.0), 2)
+                if abs(new_cg - cur_cg) >= 1e-4:
+                    clip_gains_db[created_name] = new_cg
         rec = round(leaf_node.recommended_fader_db, 1)
-        cur = round(track_volumes_db.get(created_name, 0.0), 1)
-        if abs(graph.leaf_fader_shift_db) >= 0.05 or abs(rec - cur) >= 0.05:
+        cur = float(track_volumes_db.get(created_name, 0.0))
+        eps = 1e-4 if is_v13 else 0.05
+        if abs(graph.leaf_fader_shift_db) >= eps or abs(rec - cur) >= eps:
             track_volumes_db[created_name] = rec
     for bus_name, bus_db in graph.recommended_bus_faders().items():
         if bus_name not in track_volumes_db:
@@ -971,6 +1052,7 @@ def run_post_close_ptx_enhancement(
     pan_law_db: float = -3.0,
     fader_ceiling_db: float = 12.0,
     bus_fader_overrides: Mapping[str, float] | None = None,
+    bus_outlier_overrides: Mapping[str, bool] | None = None,
     aax_availability: AaxTrimAvailability | None = None,
     fades: Sequence[OfflineFadeRequest] | None = None,
 ) -> tuple[bytes | None, PatchSummary, SignalFlowGraph | None]:
@@ -994,28 +1076,25 @@ def run_post_close_ptx_enhancement(
         if auto_group_folders else []
     )
     dag_ptx = _apply_group_actions_in_memory(raw_bytes, group_actions) if group_actions else ptx
-    sf_cfg = {**session.config, "protools_pan_law_db": pan_law_db}
-    gs_mode = session.effective_gain_staging_mode()
-    eff_mode = resolve_effective_gain_mode(
-        TRACK_GAIN_METHOD_CLIP, gain_staging_mode=gs_mode, default_method=TRACK_GAIN_METHOD_CLIP,
-    )
-    eff_stage_buses = bool(stage_bus_faders and session.gain_staging_enabled)
     graph: SignalFlowGraph | None = None
     slot_a_trims_db: dict[str, float] = {}
     replace_trims: tuple[str, ...] = ()
     if leaf_entries:
-        graph = build_annotated_signal_flow(
-            dag_ptx, None, sf_cfg,
-            stage_bus_faders=eff_stage_buses,
-            attenuate_only=signal_flow_attenuate_only(eff_mode, gain_staging_mode=gs_mode),
-            strict_slot_a=True,
-            allow_leaf_convergence=(eff_mode == GAIN_MODE_CLIP_AND_FADER and eff_stage_buses),
-            leaf_loader=lambda name: _load_leaf_audio_input(*leaf_entries[name.lower()]) if name.lower() in leaf_entries else None,
-            leaf_gains=leaf_gains, bus_fader_overrides=bus_fader_overrides,
-            preferred_trim_plugin=resolved_trim, allow_donorless_synthesis=allow_synth, aax_availability=avail,
+        graph = run_protools_signal_flow(
+            dag_ptx, session, leaf_entries, leaf_gains,
+            stage_bus_faders=stage_bus_faders,
+            pan_law_db=pan_law_db,
             fader_ceiling_db=fader_ceiling_db,
+            strict_slot_a=True,
+            bus_fader_overrides=bus_fader_overrides,
+            bus_outlier_overrides=bus_outlier_overrides,
+            preferred_trim_plugin=resolved_trim,
+            allow_donorless_synthesis=allow_synth,
+            aax_availability=avail,
         )
-        slot_a_trims_db = _merge_graph_volumes(graph, created_names, track_volumes_db)
+        slot_a_trims_db = _merge_graph_volumes(
+            graph, created_names, track_volumes_db, clip_gains_db, leaf_entries,
+        )
         replace_trims = graph.replace_slot_a_trim_tracks()
 
     if not (created_names or clip_gains_db or slot_a_trims_db or track_volumes_db or group_actions or fades):

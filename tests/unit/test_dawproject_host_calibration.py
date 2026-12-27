@@ -234,7 +234,7 @@ def test_dawproject_clip_gain_modes_emit_xsd_valid_points_and_cubase_audit_warni
         gain_mode=GAIN_MODE_CLIP_AND_FADER, insert_track_trim=False, apply_trim_gain=False,
     )
     assert graph.nodes["Lead"].clip_gain_db == pytest.approx(6.0)
-    assert graph.nodes["Lead"].recommended_fader_db == pytest.approx(-6.0)
+    assert graph.nodes["Lead"].recommended_fader_db == pytest.approx(0.0)
     assert graph.balance_validation["converged"] is True
 
     out = tmp_path / "ClipGainStripped.dawproject"
@@ -249,7 +249,7 @@ def test_dawproject_clip_gain_modes_emit_xsd_valid_points_and_cubase_audit_warni
         trk = root.find(".//Track[@id='f_vox']/Track")
         assert trk is not None
         vol = trk.find("Channel/Volume")
-        assert float(vol.get("value")) == pytest.approx(10.0 ** (-6.0 / 20.0), rel=1e-4)
+        assert float(vol.get("value")) == pytest.approx(1.0, rel=1e-4)
         outer_clips = root.findall(f".//Lanes[@track='{trk.get('id')}']/Clips/Clip")
         assert len(outer_clips) == 2  # post_gain saw +6 dB Clip Gain -> 2 bursts kept!
         for oc in outer_clips:

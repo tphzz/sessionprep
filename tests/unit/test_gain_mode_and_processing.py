@@ -149,7 +149,7 @@ def test_gain_staging_off_mode_math_and_lossless_roundtrip(tmp_path) -> None:
     trk.manual_gain_db = +4.2
     session = SessionContext(tracks=[trk], config={}, processors=[proc], gain_staging_mode=GAIN_STAGING_PRESERVE_MIX)
 
-    apply_group_gains(session, linked_groups=set(), headroom_db=8.0, anchor=None)
+    apply_group_gains(session, linked_groups=set(), headroom_db=0.0, anchor=None)
     saved_gain = trk.processor_results[proc.id].gain_db
     saved_fader = trk.processor_results[proc.id].data["fader_offset"]
     assert saved_gain == pytest.approx(4.2)
@@ -157,7 +157,7 @@ def test_gain_staging_off_mode_math_and_lossless_roundtrip(tmp_path) -> None:
 
     # Switch to Off: effective gain/fader = 0.0 dB, user overrides preserved.
     session.set_gain_staging_mode(GAIN_STAGING_OFF)
-    apply_group_gains(session, linked_groups=set(), headroom_db=8.0, anchor=None)
+    apply_group_gains(session, linked_groups=set(), headroom_db=0.0, anchor=None)
     pr_off = trk.processor_results[proc.id]
     assert pr_off.gain_db == 0.0
     assert pr_off.data["fader_offset"] == 0.0
@@ -173,7 +173,7 @@ def test_gain_staging_off_mode_math_and_lossless_roundtrip(tmp_path) -> None:
 
     # Round-trip back to Preserve Mix restores original gain & inverse fader losslessly.
     session.set_gain_staging_mode(GAIN_STAGING_PRESERVE_MIX)
-    apply_group_gains(session, linked_groups=set(), headroom_db=8.0, anchor=None)
+    apply_group_gains(session, linked_groups=set(), headroom_db=0.0, anchor=None)
     pr_restored = trk.processor_results[proc.id]
     assert pr_restored.gain_db == pytest.approx(saved_gain)
     assert pr_restored.data["fader_offset"] == pytest.approx(saved_fader)

@@ -367,7 +367,9 @@ sessionpreplib/
     monitor.py                   # Real-time monitor playback, fades, and common monitor pad
     chunks.py                    # WAV/AIFF metadata chunk I/O
     file_io.py                   # Atomic writes, backup receipts, and file signature helpers
-    gain_staging.py              # Group levelling, fader offsets, headroom rebalancing, anchors
+    fader_taper.py               # Pure-Python Huber-derived asymmetric fader centering, Ride-Room Profiles & coupled KKT solver
+    fader_grid.py                # Exact per-DAW HostControlGrid quantization, linked-group rounding & path interval checks
+    gain_staging.py              # Group levelling, fader offsets, headroom rebalancing, Taper Health summary & anchors
     layout_files.py              # Transactional Track Layout staging and directory locking
     paths.py                     # Path normalization and safe output path helpers
     utils.py                     # Keyword matching, group assignment, sort key
@@ -415,13 +417,24 @@ sessionpreplib/
         dawproject.py            # DawProjectDawProcessor — self-contained .dawproject archive export & staging
         dawproject_vst3.py       # Pure-Python VST3 .vstpreset codec, donor selection & Slot 1 Trim XML helper
         dawproject_signal_flow.py # DAWproject XML->MixerSession adapter, audit, preview, bus patching & pruning
+        cubase.py / cubase_writer.py / cubase_signal_flow.py          # Cubase / Nuendo .cpr processor & staging
+        logic.py / logic_writer.py / logic_signal_flow.py             # Logic Pro .logicx processor & staging
+        reaper.py / reaper_rpp.py / reaper_signal_flow.py             # REAPER .rpp processor & staging
+        studiopro.py / studiopro_writer.py / studiopro_signal_flow.py # Fender Studio Pro .song processor & staging
+        ardour.py / ardour_writer.py / ardour_signal_flow.py          # Ardour .ardour processor & staging
+        export_readback.py       # Serialized DAW project export readback verification across all 7 DAW formats
     signal_flow/
         __init__.py              # DAW-agnostic signal-flow DAG, staging-math & Trim-codec exports
         models.py                # HostGainLimits, MixerSession/Track/Insert/Send, TrimPluginInfo, SignalFlowGraph
         trim_codecs.py           # Format-agnostic TrackControl & Protility trim parameter codecs + donor selection
         math.py                  # Pan law, float64 buffer normalization/measurement, bus gain math & staging solver helpers
         analysis.py              # Balance validation, pre-fader send caveats, path tracing & semantic-tier DAG layout
-        solver.py                # DAW-agnostic DAG reconstruction, float64 summing & recursive multi-stage bus staging
+        solver.py                # DAW-agnostic DAG reconstruction, float64 summing & multi-stage bus staging
+        dag_placement.py         # Active subgraph cut decomposition, single-pass DAG fader placement & stem-print checks
+        v13_runner.py            # Single-pass v13 solver bridge, outlier classification & Taper Health aggregation
+        cache.py                 # Thread-safe bounded solver-input LRU cache for SignalFlowGraph
+        streaming.py             # Bounded-memory block-streamed DAG analyzer, stateful BS.1770 true-peak & RMS meters
+        dry_null.py              # Strict phase-sensitive groups, Dry Null residual verifier & stem-print checks
     ptx/
         __init__.py              # Compatibility facade re-exporting ptxlib plus SessionPrep Signal Flow adapters
         signal_flow.py / signal_flow_analysis.py          # Pro Tools adapter over sessionpreplib.signal_flow
@@ -454,8 +467,10 @@ sessionprepgui/                  # GUI package (PySide6)
     daw/
         page.py                  # SessionAssemblyPage — Phase 3 Session Assembly widgets (Routing & Folders, Signal Flow, Strip Silence)
         controller.py            # SessionAssemblyController — DAW selection, fetch, assembly, folder tree, assignments
-        signal_flow_panel.py     # SignalFlowPanel & BusFaderSpinBox — [Table | Graph] toggle, balance banner & overrides
-        signal_flow_graph_view.py # SignalFlowGraphView — auto-routed QGraphicsView DAG renderer with path tracing
+        signal_flow_panel.py     # SignalFlowPanel & BusFaderSpinBox — [Table | Graph] toggle, Cut/Outlier columns, balance pill & overrides
+        signal_flow_leaf.py      # Shared TIER 0 leaf metadata, cut badges & v13 accounting text helpers
+        signal_flow_node_popover.py # Debounced 400 ms hover explanation popover across all Signal Flow node roles
+        signal_flow_graph_view.py # SignalFlowGraphView — auto-routed QGraphicsView DAG renderer with Cut legend & path tracing
         signal_flow_controller.py # SignalFlowController & SignalFlowWorker — async offline preview & debounced overrides
         strip_bar.py / strip_controller.py / gap_mode_selector.py
                                  # Phase 3 Strip Silence controls, live preview controller & 3-way gap playback toggle
@@ -480,7 +495,7 @@ sessionprepgui/                  # GUI package (PySide6)
         page.py / controller.py / dialogs.py              # Phase 1 Track Layout widgets, controller & dialogs
         input_tree.py / output_tree.py / operations.py    # Drag-and-drop source/output channel trees & mutations
     session/
-        io.py                    # Session save/load (.spsession JSON, v8) — serialises analysis & DAW state
+        io.py                    # Session save/load (.spsession JSON, v13) — serialises analysis, v13 recall baselines & DAW state
     tracks/
         group_utils.py           # Pure stateless helpers for group colors, row tinting, normalization & lookup maps
         phase2_page.py           # Phase2Page — Phase 2 toolbar, track table, detail tabs, review & waveform container
@@ -1484,7 +1499,11 @@ normalization, repair, and CLI keys include:
     "target_rms": -18.0,           "target_peak": -6.0,
     "max_gain_db": 24.0,           "force_peak": "",
     "group": [],                   "anchor": None,
-    "fader_headroom_db": 8.0,
+    "fader_headroom_mode": "auto_balanced",
+    "fader_headroom_db": 8.0,      "fader_rebalance_mode": "p95",
+    "fader_outlier_headroom_db": 2.0,
+    "fader_rebalance_outlier_relax": True,
+    "fader_strict_bus_relaxation": False,
     # Corrective processing defaults
     "repair_auto_dc": False,       "repair_auto_low_cut": False,
     "repair_auto_ultrasonic": False, "repair_low_cut_hz": 10.0,
@@ -1594,7 +1613,7 @@ Serialized outputs carry an explicit version field:
 
 - `sessionprep.json` (analysis/automation report export): `"schema_version": "3.0"`
 - Preset files (via `save_preset()`): `"schema_version": "1.0"`
-- GUI session files (`.spsession` via `sessionprepgui/session/io.py`): `"version": 8` (with forward migrations from older versions)
+- GUI session files (`.spsession` via `sessionprepgui/session/io.py`): `"version": 13` (with automatic forward migrations from older versions and `legacy_p100` / `legacy_v12` recall baselines)
 
 ---
 
@@ -1879,7 +1898,7 @@ separator.
 | `detail/repair_preview.py`| `RepairPreview` — async original/corrected audition and waveform/spectrogram preview lifecycle |
 | `detail/playback.py`      | `PlaybackController` — sounddevice OutputStream lifecycle, QTimer cursor updates, signal-based API |
 | `detail/report.py`        | HTML rendering: `render_summary_html()`, `render_fader_table_html()`, `render_track_detail_html()` |
-| `session/io.py`           | Session save/load — serialises full analysis and DAW state (detector + processor results, user edits, recursive_scan flag) to `.spsession` JSON without re-running analysis. Versioned format (`v8`) with forward-compatible migrations. |
+| `session/io.py`           | Session save/load — serialises full analysis and DAW state (detector + processor results, user edits, recursive_scan flag, v13 rebalance recall baselines) to `.spsession` JSON without re-running analysis. Versioned format (`v13`) with forward-compatible migrations. |
 | `tracks/group_utils.py`   | Pure stateless helpers for session group colors, row tinting, normalization, and gain-link/rank lookup maps |
 | `tracks/phase2_page.py`   | `Phase2Page` — Phase 2 toolbar, track table, detail tabs, file review, and waveform panel container |
 | `tracks/table_controller.py` | `TrackTableController` — Phase 2 & Phase 3 track tables, cell editors, sorting, and `Alt+Shift` batch edits |

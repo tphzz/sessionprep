@@ -1074,7 +1074,7 @@ def _build_fader_balance_html(
         fader_off = _safe_db(d.get("fader_offset"), 0.0)
         return (
             f'<div style="margin-top:6px; color:{metadata};">'
-            f'Fader rebalanced{mode_tag}: {_fmt_rel_db(-rebalance)} dB shift'
+            f'Fader rebalanced{mode_tag}: {_fmt_rel_db(rebalance)} dB shift'
             f' &rarr; fader offset {_fmt_rel_db(fader_off)} dB{outlier_frag}{outlier_link}{toggle}</div>'
         )
     if show_balance_toggle or outlier_frag:

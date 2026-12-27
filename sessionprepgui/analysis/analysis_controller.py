@@ -368,15 +368,7 @@ class AnalysisPrepareController(QObject):
 
     def _sync_gain_staging_config(self, session: SessionContext) -> dict[str, Any]:
         """Sync active DAW ceiling, headroom, rebalance options, and anchor onto *session.config*."""
-        flat = self._state.flat_config()
-        session.config["_fader_ceiling_db"] = float(flat.get("_fader_ceiling_db", 12.0))
-        session.config["_clip_gain_quant_margin_db"] = float(flat.get("_clip_gain_quant_margin_db", 0.0))
-        session.config["fader_headroom_db"] = flat.get("fader_headroom_db", 8.0)
-        session.config["fader_rebalance_mode"] = flat.get("fader_rebalance_mode", "p95")
-        session.config["fader_outlier_headroom_db"] = flat.get("fader_outlier_headroom_db", 2.0)
-        session.config["fader_rebalance_outlier_relax"] = bool(flat.get("fader_rebalance_outlier_relax", True))
-        session.config["anchor"] = flat.get("anchor")
-        return flat
+        return self._state.sync_rebalance_config_to_session(session)
 
     @staticmethod
     def _rebalance_state_snapshot(session: SessionContext) -> tuple[list[float], list[tuple[Any, ...]]]:
@@ -411,9 +403,12 @@ class AnalysisPrepareController(QObject):
             linked_groups=linked,
             headroom_db=session.config.get("fader_headroom_db", 8.0),
             anchor=session.config.get("anchor"),
+            headroom_mode=session.config.get("fader_headroom_mode"),
             rebalance_mode=session.config.get("fader_rebalance_mode"),
             outlier_headroom_db=session.config.get("fader_outlier_headroom_db"),
             allow_outlier_relax=session.config.get("fader_rebalance_outlier_relax"),
+            strict_bus_relaxation=session.config.get("fader_strict_bus_relaxation"),
+            solver_mode=session.config.get("_rebalance_solver_mode"),
             allow_disk_reload=False,
         )
         multi_source_conflict = sync_output_track_gain_state(session)

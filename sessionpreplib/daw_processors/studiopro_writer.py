@@ -676,6 +676,67 @@ def _stage_one_bus_trim(
         state.trim_log.append((bname, trim_db, False, "Mixtool"))
 
 
+_CHANNEL_ID_TAG_RE = re.compile(r"<UID\b[^>]*\bx:id=[\"']channelID[\"'][^>]*>")
+_VOLUME_CURVE_TAG_RE = re.compile(r"<Attributes\b[^>]*\bx:id=[\"']volumeCurve[\"'][^>]*/?>")
+
+
+def _patch_one_audio_event_gain(eblk: str, clamped_cg: float | None, lvl_str: str) -> str:
+    vc_m = _VOLUME_CURVE_TAG_RE.search(eblk)
+    if vc_m is not None:
+        return eblk[: vc_m.start()] + set_xml_attr(vc_m.group(0), "level", lvl_str) + eblk[vc_m.end() :]
+    if clamped_cg is None:
+        return eblk
+    stripped = eblk.rstrip()
+    vc_elem = f'<Attributes x:id="volumeCurve" level="{lvl_str}" />'
+    if stripped.endswith("/>"):
+        open_hdr = re.sub(r"\s*/>$", ">", stripped)
+        return f"{open_hdr}\r\n\t\t\t\t\t\t{vc_elem}\r\n\t\t\t\t\t</AudioEvent>"
+    close_idx = eblk.rfind("</AudioEvent>")
+    if close_idx >= 0:
+        return f"{eblk[:close_idx]}\t\t\t\t\t\t{vc_elem}\r\n\t\t\t\t\t{eblk[close_idx:]}"
+    return eblk
+
+
+def _patch_studiopro_leaf_clip_gains(
+    song_bytes: bytes,
+    leaf_clip_gains: Mapping[str, float],
+) -> bytes:
+    """Patch ``volumeCurve/@level`` on ``AudioEvent`` elements of updated Studio Pro audio tracks."""
+    if not leaf_clip_gains:
+        return song_bytes
+    buf = SongBuffer.from_bytes(song_bytes)
+    if not buf.has_entry("Song/song.xml"):
+        return song_bytes
+    text = buf.read_text("Song/song.xml")
+    lookup_lc = {k.lower(): v for k, v in leaf_clip_gains.items() if k}
+    spans: list[tuple[int, int, str]] = []
+    for s, e, ot in find_balanced_blocks(text, "MediaTrack"):
+        blk = text[s:e]
+        cid_m = _CHANNEL_ID_TAG_RE.search(blk)
+        ch_uid = (extract_xml_attr(cid_m.group(0), "uid") or "").lower() if cid_m else ""
+        tname = extract_xml_attr(ot, "name") or ""
+        if ch_uid and ch_uid in lookup_lc:
+            target_db = lookup_lc[ch_uid]
+        elif tname in leaf_clip_gains:
+            target_db = leaf_clip_gains[tname]
+        else:
+            continue
+        clamped_cg = _clamp_clip_gain_db(target_db)
+        lvl_str = format_s1_float32(gain_from_db(clamped_cg if clamped_cg is not None else 0.0))
+        ev_spans: list[tuple[int, int, str]] = []
+        for es, ee, _eot in find_balanced_blocks(blk, "AudioEvent"):
+            eblk = blk[es:ee]
+            patched_ev = _patch_one_audio_event_gain(eblk, clamped_cg, lvl_str)
+            if patched_ev != eblk:
+                ev_spans.append((es, ee, patched_ev))
+        if ev_spans:
+            spans.append((s, e, replace_spans(blk, ev_spans)))
+    if not spans:
+        return song_bytes
+    buf.write_text("Song/song.xml", replace_spans(text, spans))
+    return buf.to_bytes()
+
+
 def apply_studiopro_bus_and_leaf_staging(
     song_bytes: bytes,
     song: songlib.SongSession,
@@ -684,15 +745,13 @@ def apply_studiopro_bus_and_leaf_staging(
     recommended_trims: Mapping[str, float],
     recommended_faders: Mapping[str, float],
     leaf_fader_updates: Mapping[str, float],
+    leaf_trim_updates: Mapping[str, float] | None = None,
+    leaf_clip_gains: Mapping[str, float] | None = None,
     trim_plugin: str = TRIM_PLUGIN_INPUT_FX,
     apply_trim_gain: bool = True,
     fader_ceiling_db: float = STUDIOPRO_FADER_MAX_DB,
 ) -> tuple[bytes, list[tuple[str, float, bool, str]], list[tuple[str, float]]]:
-    """Apply Signal Flow bus trims, bus faders, and leaf convergence faders to *song_bytes*.
-
-    Returns ``(updated_bytes, trim_log, fader_log)`` where each ``trim_log`` item is
-    ``(bus_name, trim_db, applied, plugin_label)``.
-    """
+    """Apply Signal Flow bus trims, bus faders, and leaf pre-gains/faders to *song_bytes*."""
     ch_by_uid = {ch.uid.lower(): ch for ch in song.channels if ch.uid}
     norm_trim = normalize_studiopro_trim_plugin(trim_plugin)
     state = _BusTrimStagingState(
@@ -713,6 +772,18 @@ def apply_studiopro_bus_and_leaf_staging(
             trim_db = clamp_studiopro_trim_db(raw_trim) if apply_trim_gain else 0.0
             _stage_one_bus_trim(bname, uid, ch, trim_db, norm_trim, state)
 
+    bus_trim_count = len(state.trim_log)
+    failed_leaf_uids: set[str] = set()
+    for uid, raw_trim in (leaf_trim_updates or {}).items():
+        ch = ch_by_uid.get(uid.lower())
+        if ch is None:
+            failed_leaf_uids.add(uid)
+            continue
+        lkey = f"__leaf__:{uid}"
+        _stage_one_bus_trim(lkey, uid, ch, clamp_studiopro_trim_db(raw_trim), norm_trim, state)
+        if lkey in state.failed_bus_names:
+            failed_leaf_uids.add(uid)
+
     for bname, raw_fader in recommended_faders.items():
         if bname in state.failed_bus_names:
             continue
@@ -725,6 +796,8 @@ def apply_studiopro_bus_and_leaf_staging(
         fader_log.append((bname, fdb))
 
     for uid, raw_fader in leaf_fader_updates.items():
+        if uid in failed_leaf_uids:
+            continue
         fdb = clamp_studiopro_fader_db(raw_fader, ceiling_db=fader_ceiling_db)
         state.editor.channel_by_uid(uid).set_volume_db(fdb)
         state.any_editor_ops = True
@@ -732,7 +805,9 @@ def apply_studiopro_bus_and_leaf_staging(
     updated = state.editor.to_bytes(verify=True) if state.any_editor_ops else song_bytes
     if state.preset_updates:
         updated = _update_existing_mixtool_presets(updated, state.preset_updates, state.dirty_mixtool_uids)
-    return updated, state.trim_log, fader_log
+    if leaf_clip_gains:
+        updated = _patch_studiopro_leaf_clip_gains(updated, leaf_clip_gains)
+    return updated, state.trim_log[:bus_trim_count], fader_log
 
 
 def finalize_studiopro_song_bytes(song_bytes: bytes) -> bytes:

@@ -12,11 +12,7 @@ import numpy as np
 import soundfile as sf
 
 from ..models import SessionContext, TrackContext
-from ..signal_flow import (
-    leaf_file_signatures_from_entries,
-    resolve_effective_gain_mode,
-    signal_flow_attenuate_only,
-)
+from ..signal_flow import resolve_effective_gain_mode
 from ..ptx import (
     AaxTrimAvailability,
     LeafAudioInput,
@@ -26,7 +22,6 @@ from ..ptx import (
     PtxSignalPathRef,
     PtxTrack,
     SignalFlowGraph,
-    build_annotated_signal_flow,
 )
 from .protools_ptx import (
     GAIN_MODE_CLIP_AND_FADER,
@@ -39,6 +34,7 @@ from .protools_ptx import (
     plan_folder_groups_and_vcas,
     resolve_protools_track_staging,
     resolve_protools_trim_availability,
+    run_protools_signal_flow,
 )
 from .template_audit_cache import (
     file_stat_signature,
@@ -714,6 +710,7 @@ def preview_protools_signal_flow(
     is_blank_project: bool = False,
     remove_unused_aux_tracks: bool = True,
     bus_fader_overrides: Mapping[str, float] | None = None,
+    bus_outlier_overrides: Mapping[str, bool] | None = None,
     aax_availability: AaxTrimAvailability | None = None,
     progress_cb: Callable[[int, int, str], None] | None = None,
     cancel_cb: Callable[[], bool] | None = None,
@@ -724,10 +721,7 @@ def preview_protools_signal_flow(
         trim_plugin, aax_availability=aax_availability,
     )
     gs_mode = session.effective_gain_staging_mode()
-    eff_mode = resolve_effective_gain_mode(
-        "clip_gain", gain_staging_mode=gs_mode,
-    )
-    eff_stage_buses = bool(stage_bus_faders and session.gain_staging_enabled)
+    eff_mode = resolve_effective_gain_mode("clip_gain", gain_staging_mode=gs_mode)
     excluded: dict[str, str] = {}
     leaf_entries, leaf_gains = _inject_virtual_leaves(
         ptx, session, assignments, folders,
@@ -739,24 +733,18 @@ def preview_protools_signal_flow(
         excluded,
     )
     _prune_preview_empty_branches(ptx, remove_unused_aux_tracks=remove_unused_aux_tracks)
-    sf_cfg = dict(session.config)
-    sf_cfg["protools_pan_law_db"] = pan_law_db
-    attenuate_only = signal_flow_attenuate_only(eff_mode, gain_staging_mode=gs_mode)
-    allow_convergence = eff_mode == GAIN_MODE_CLIP_AND_FADER and eff_stage_buses
-    graph = build_annotated_signal_flow(
-        ptx, None, sf_cfg,
-        stage_bus_faders=eff_stage_buses,
-        attenuate_only=attenuate_only,
+    graph = run_protools_signal_flow(
+        ptx, session, leaf_entries, leaf_gains,
+        stage_bus_faders=stage_bus_faders,
+        pan_law_db=pan_law_db,
+        fader_ceiling_db=fader_ceiling_db,
         strict_slot_a=False,
-        allow_leaf_convergence=allow_convergence,
         leaf_loader=lambda name: _load_preview_leaf(name, leaf_entries, excluded),
-        leaf_gains=leaf_gains,
-        leaf_file_signatures=leaf_file_signatures_from_entries(leaf_entries),
         bus_fader_overrides=bus_fader_overrides,
+        bus_outlier_overrides=bus_outlier_overrides,
         preferred_trim_plugin=resolved_trim,
         allow_donorless_synthesis=allow_synth,
         aax_availability=avail,
-        fader_ceiling_db=fader_ceiling_db,
         progress_cb=progress_cb,
         cancel_cb=cancel_cb,
     )

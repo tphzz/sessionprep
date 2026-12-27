@@ -190,7 +190,7 @@ def test_reported_target_gain_and_decoded_stereo_pcm(tmp_path, stereo_mode, anch
 
 
 def test_linked_and_bypassed_tracks_reach_receipts_and_manifest_with_one_headroom_shift(tmp_path):
-    config = {"_fader_ceiling_db": 6, "fader_headroom_db": 3}
+    config = {"_fader_ceiling_db": 6, "fader_headroom_mode": "custom", "fader_headroom_db": 3}
     tracks = []
     for name, manual, group in [
         ("Room L", 6, "Pair"), ("Room R", -2, "Pair"), ("Snare", -9, None),
@@ -211,14 +211,22 @@ def test_linked_and_bypassed_tracks_reach_receipts_and_manifest_with_one_headroo
     pipeline.analyze_phase2(session)
     pipeline.plan(session)
 
-    # Eligible gains are -2, -2 and -9. A common 6 dB fader shift puts +9 at the +3 ceiling.
-    expected = {"Room L.wav": -4, "Room R.wav": -4, "Snare.wav": 3, "Bypassed.wav": 0}
+    # Eligible gains are -2 (Pair, 1 logical unit) and -9 (Snare). v13 centers the bank within B=+3.0 dB.
+    shift = session.gain_staging["bimodal_normalize"].fader_rebalance_shift
+    assert shift <= -6.0 + 1e-6
+    expected = {
+        "Room L.wav": 2.0 + shift,
+        "Room R.wav": 2.0 + shift,
+        "Snare.wav": 9.0 + shift,
+        "Bypassed.wav": 0.0,
+    }
+    assert expected["Snare.wav"] <= 3.0 + 1e-6
     for track in tracks[:3]:
         result = track.processor_results["bimodal_normalize"]
-        assert result.gain_db + expected[track.filename] == pytest.approx(-6)
+        assert result.gain_db + expected[track.filename] == pytest.approx(shift)
         for narrow in (True, False):
             rendered = html.unescape(pipeline.audio_processors[0].render_html(result, track, narrow=narrow))
-            assert "Fader rebalanced (P95): −6.0 dB shift" in rendered
+            assert f"Fader rebalanced (P95): −{abs(shift):.1f} dB shift" in rendered
     assert tracks[4].processor_results["bimodal_normalize"].data["fader_offset"] == 0
     pipeline.prepare(session, str(tmp_path / "prepared"))
     outputs = {t.filename: t for t in session.output_tracks}
@@ -234,7 +242,9 @@ def test_linked_and_bypassed_tracks_reach_receipts_and_manifest_with_one_headroo
     report_path = tmp_path / "results.json"
     save_json(session, config, str(report_path), [])
     records = json.loads(report_path.read_text(encoding="utf8"))["tracks"]
-    assert {r["filename"]: r["processing"]["fader_db"] for r in records} == {**expected, "Silent.wav": 0}
+    assert {r["filename"]: r["processing"]["fader_db"] for r in records} == pytest.approx(
+        {**expected, "Silent.wav": 0}, abs=0.01,
+    )
 
     # Raising the -4 dB Room anchor to unity raises Snare from +3 to +7,
     # above the DAW's +6 dB maximum. The planner preserves relative balance.
@@ -284,8 +294,11 @@ def test_fader_rebalance_unity_floor_clamps_low_ceiling_daws_to_zero_db(
         processors=[PeakCappedRmsProcessor()],
         gain_staging_mode=GAIN_STAGING_PRESERVE_MIX,
     )
-    apply_group_gains(session, linked_groups=set(), headroom_db=headroom, anchor=None, allow_disk_reload=False)
-    assert session.gain_staging["bimodal_normalize"].fader_rebalance_shift == pytest.approx(expected_shift)
+    apply_group_gains(
+        session, linked_groups=set(), headroom_db=headroom, anchor=None,
+        solver_mode="legacy_v12", allow_disk_reload=False,
+    )
+    assert session.gain_staging["bimodal_normalize"].fader_rebalance_shift == pytest.approx(-expected_shift)
     actual = [t.processor_results["bimodal_normalize"].data["fader_offset"] for t in tracks]
     assert actual == pytest.approx(expected_faders)
 

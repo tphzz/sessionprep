@@ -16,6 +16,7 @@ from .models import (
     HostGainLimits,
     MixerSession,
     MixerTrack,
+    STREAM_METER_VERSION,
     SignalFlowEdge,
     SignalFlowGraph,
     TrimPluginInfo,
@@ -25,15 +26,22 @@ from .models import (
 _SF_CACHE_MAXSIZE = 8
 _SF_CACHE_LOCK = threading.Lock()
 _SF_CACHE: OrderedDict[str, SignalFlowGraph] = OrderedDict()
+_SOLVER_CACHE_VERSION = "v13.2"
+_STREAM_METER_CACHE_VERSION = STREAM_METER_VERSION
 
 _CACHE_CONFIG_KEYS: tuple[str, ...] = (
     "target_peak",
     "target_rms",
     "max_gain_db",
+    "fader_headroom_mode",
     "fader_headroom_db",
     "fader_rebalance_mode",
     "fader_outlier_headroom_db",
     "fader_rebalance_outlier_relax",
+    "fader_strict_bus_relaxation",
+    "_rebalance_solver_mode",
+    "_clip_gain_quant_margin_db",
+    "anchor",
     "dbfs_convention",
     "window",
     "stereo_mode",
@@ -222,6 +230,7 @@ def build_signal_flow_cache_key(
     attenuate_only: bool,
     include_sends: bool,
     allow_leaf_convergence: bool,
+    extra_fingerprint: Mapping[str, Any] | None = None,
 ) -> str | None:
     """Compute a deterministic SHA-256 digest of all solver inputs (invariant to synthetic bus IDs)."""
     sigs_lc = {str(k).lower(): v for k, v in leaf_file_signatures.items()}
@@ -247,7 +256,9 @@ def build_signal_flow_cache_key(
         key=lambda row: str(row[0]).lower(),
     )
     payload: dict[str, Any] = {
-        "v": 1,
+        "v": 3,
+        "solver_v": _SOLVER_CACHE_VERSION,
+        "meter_v": _STREAM_METER_CACHE_VERSION,
         "sr": int(mixer.sample_rate),
         "tracks": non_leaves,
         "leaves": leaves,
@@ -265,6 +276,7 @@ def build_signal_flow_cache_key(
         "include_sends": bool(include_sends),
         "allow_conv": bool(allow_leaf_convergence),
         "cfg": {k: cfg.get(k) for k in _CACHE_CONFIG_KEYS},
+        "extra": dict(extra_fingerprint) if extra_fingerprint else None,
     }
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()

@@ -178,20 +178,26 @@ def test_single_plain_classification_and_bypass_update_linked_gain_and_faders(pr
     individual = result.data["gain_db_individual"]
     assert individual > shared + 5
     assert result.gain_db == pytest.approx(shared)
-    assert result.data["fader_offset"] == pytest.approx(-shared)
+    shift1 = window.state.session.gain_staging[selected].fader_rebalance_shift
+    assert result.data["fader_offset"] == pytest.approx(-shared + shift1)
 
     choose(window, repaired, 3, "Skip")
     assert repaired.classification_override == "Skip"
     assert repaired.processor_results[selected].data["fader_offset"] == 0
     assert plain.processor_results[selected].gain_db == pytest.approx(individual)
-    assert plain.processor_results[selected].data["fader_offset"] == pytest.approx(-individual)
+    shift2 = window.state.session.gain_staging[selected].fader_rebalance_shift
+    assert plain.processor_results[selected].data["fader_offset"] == pytest.approx(-individual + shift2)
 
 
 def test_group_link_recomputes_named_anchor_after_edits_and_reopen(project, tmp_path):
     window = project
     session = window.state.session
     anchor, peer, _ = session.tracks
-    window.state.session_overrides.update({"analysis.anchor": anchor.filename, "analysis.fader_headroom_db": 0})
+    window.state.session_overrides.update({
+        "analysis.anchor": anchor.filename,
+        "analysis.fader_headroom_mode": "custom",
+        "analysis.fader_headroom_db": 0,
+    })
     session.config.update(window.state.flat_config())
     session.config["_gain_linked_groups"] = set()
     for track, gain in zip(session.tracks, (6.0, -2.0, 1.0)):
@@ -251,10 +257,14 @@ def test_reopened_group_edit_uses_the_selected_template_fader_ceiling(project, t
     save_session(str(saved), window.persistence_controller.capture_session_state())
     window.persistence_controller.restore_session_state(load_session(str(saved)))
     assert window.state.active_daw_processor.id == daw.id
-    # With 8 dB of headroom on a +6 dB console, max(0.0, 6 - 8) floors at 0 dB unity
-    # (distinct from a +12 dB console's +4 dB ceiling target).
+    # On a +6 dB console under Balanced Ride Room (60% reserve -> +2.4 dB normal target),
+    # the hottest track (+10 dB raw fader) is pulled down to <= +2.4 dB (distinct from +12 dB's +4.8 dB)
+    # while preserving exact relative differences (0, -10, -11 dB).
     for track, gain in zip(window.state.session.tracks, (-10.0, 0.0, 1.0)):
         track.processor_results["bimodal_normalize"].data["gain_db_individual"] = gain
     window.groups_controller.apply_linked_group_levels()
-    assert [t.processor_results["bimodal_normalize"].data["fader_offset"]
-            for t in window.state.session.tracks] == pytest.approx([0.0, -10.0, -11.0])
+    faders = [t.processor_results["bimodal_normalize"].data["fader_offset"] for t in window.state.session.tracks]
+    assert faders[0] <= 2.4 + 1e-6
+    assert faders[0] - faders[1] == pytest.approx(10.0, abs=1e-6)
+    assert faders[0] - faders[2] == pytest.approx(11.0, abs=1e-6)
+    assert window.state.session.gain_staging["bimodal_normalize"].fader_ceiling_db == pytest.approx(6.0)

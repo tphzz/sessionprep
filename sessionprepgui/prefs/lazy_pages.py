@@ -20,6 +20,7 @@ from .config_pages import (
     _config_section_values,
     _make_section_placeholder,
     attach_daw_prefs_widgets,
+    install_headroom_profile_wiring,
     install_stereo_compat_wiring,
 )
 from .param_form import _build_param_page
@@ -428,6 +429,8 @@ class LazyConfigPageBook:
             group_title_overrides=title_overrides,
             session_local=self._session_local,
         )
+        if spec.section_key == "analysis":
+            install_headroom_profile_wiring(section_widgets)
         if spec.detector_id == "stereo_compat":
             install_stereo_compat_wiring(section_widgets)
         custom: TemplateEditorWidget | None = None

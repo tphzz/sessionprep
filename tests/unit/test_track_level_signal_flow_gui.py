@@ -188,8 +188,8 @@ def test_tier0_audio_tracks_default_expanded_click_and_keyboard_collapse_with_pe
         graph = _sample_two_leaf_graph()
         sf_ctrl._show_panel_graph(pt_a.id, graph, {"gain_mode": "clip_gain_and_fader"}, staging_enabled=True)
 
-        assert [panel.table.horizontalHeaderItem(c).text() for c in range(10)] == [
-            "Node", "Governs", "In (Pk / RMS)", "Pre-Gain / Clip", "To Inserts",
+        assert [panel.table.horizontalHeaderItem(c).text() for c in range(11)] == [
+            "Node", "Cut", "Governs", "In (Pk / RMS)", "Pre-Gain / Clip", "To Inserts",
             "Fader", "Out (Pk / RMS)", "Net \u0394 (dB)", "Outlier", "Feeders / Notes",
         ]
         assert panel.is_tier0_collapsed() is False
@@ -198,8 +198,8 @@ def test_tier0_audio_tracks_default_expanded_click_and_keyboard_collapse_with_pe
         assert "\u25be TIER 0 \u00b7 AUDIO TRACKS" in t0_item.text()
         assert "2 active \u00b7 each nets 0.0 dB" in t0_item.text()
         assert panel.table.isRowHidden(1) is False and panel.table.isRowHidden(2) is False
-        assert panel.table.item(1, 0).text() == "Kick_In" and panel.table.item(1, 1).text() == "Peak"
-        assert panel.table.item(2, 0).text() == "Bass_DI" and panel.table.item(2, 1).text() == "RMS"
+        assert panel.table.item(1, 0).text() == "Kick_In" and panel.table.item(1, 2).text() == "Peak"
+        assert panel.table.item(2, 0).text() == "Bass_DI" and panel.table.item(2, 2).text() == "RMS"
 
         # 1-click on row 0 collapses TIER 0 with Peak/RMS summary and persists for pt_a
         panel._on_table_cell_clicked(0, 0)
@@ -272,23 +272,23 @@ def test_tier0_active_only_unassigned_stage_bus_off_and_edge_case_rows() -> None
         panel.show_graph(graph, staging_enabled=False, leaf_meta=meta, unassigned_leaves=unassigned)
         assert "Kick_In" in panel._row_by_node and "Unused_Vox" not in panel._row_by_node
         kick_r = panel._row_by_node["Kick_In"]
-        assert panel.table.item(kick_r, 1).text() == "RMS"  # manual Phase 2 override wins over solver Peak
-        assert "[R] Repaired WAV" in panel.table.item(kick_r, 9).text()
-        assert "Strip: Force On \u00b7 5" in panel.table.item(kick_r, 9).text()
-        assert "headroom shift" in panel.table.item(kick_r, 5).toolTip()
-        assert panel.table.item(kick_r, 5).foreground().color().name().lower() == COLORS["information"]
+        assert panel.table.item(kick_r, 2).text() == "RMS"  # manual Phase 2 override wins over solver Peak
+        assert "[R] Repaired WAV" in panel.table.item(kick_r, 10).text()
+        assert "Strip: Force On \u00b7 5" in panel.table.item(kick_r, 10).text()
+        assert "headroom shift" in panel.table.item(kick_r, 6).toolTip()
+        assert panel.table.item(kick_r, 6).foreground().color().name().lower() == COLORS["information"]
 
         skip_r = panel._row_by_node["SkipTrk"]
-        assert panel.table.item(skip_r, 1).text() == "\u2014"
-        assert panel.table.item(skip_r, 2).foreground().color().name().lower() != COLORS["attention"]
+        assert panel.table.item(skip_r, 2).text() == "\u2014"
+        assert panel.table.item(skip_r, 3).foreground().color().name().lower() != COLORS["attention"]
 
         baked_r = panel._row_by_node["BakedTrk"]
-        assert panel.table.item(baked_r, 2).text() == "-6.0 / -18.0"
-        assert panel.table.item(baked_r, 3).text() == "0.0 dB (baked)"
+        assert panel.table.item(baked_r, 3).text() == "-6.0 / -18.0"
+        assert panel.table.item(baked_r, 4).text() == "0.0 dB (baked)"
 
         err_r = panel._row_by_node["ErrTrk"]
-        assert panel.table.item(err_r, 1).text() == "Error"
-        assert panel.table.item(err_r, 7).text() == "Error"
+        assert panel.table.item(err_r, 2).text() == "Error"
+        assert panel.table.item(err_r, 8).text() == "Error"
 
         # Unchecking Active only appends dimmed unassigned row; clicking it clears prior path trace & graph selection
         panel.active_only_cb.setChecked(False)
@@ -298,7 +298,7 @@ def test_tier0_active_only_unassigned_stage_bus_off_and_edge_case_rows() -> None
         ]
         assert len(u_rows) == 1
         assert panel.table.item(u_rows[0], 0).text() == "Unused_Vox"
-        assert "Unassigned" in panel.table.item(u_rows[0], 9).text()
+        assert "Unassigned" in panel.table.item(u_rows[0], 10).text()
         panel.table.selectRow(panel._row_by_node["Kick_In"])
         assert not panel.path_bar.isHidden() and panel._selected_node == "Kick_In"
         panel.table.selectRow(u_rows[0])
@@ -308,10 +308,10 @@ def test_tier0_active_only_unassigned_stage_bus_off_and_edge_case_rows() -> None
         off_graph = _sample_two_leaf_graph(gs_mode="off")
         panel.show_graph(off_graph, staging_enabled=True)
         k_off = panel._row_by_node["Kick_In"]
-        assert panel.table.item(k_off, 1).text() == "\u2014"
-        assert panel.table.item(k_off, 2).foreground().color().name().lower() == COLORS["metadata"]
-        assert panel.table.item(k_off, 3).text() == "0.0 dB"
-        assert panel.table.item(k_off, 5).text() == "0.0 dB (fixed)"
+        assert panel.table.item(k_off, 2).text() == "\u2014"
+        assert panel.table.item(k_off, 3).foreground().color().name().lower() == COLORS["metadata"]
+        assert panel.table.item(k_off, 4).text() == "0.0 dB"
+        assert panel.table.item(k_off, 6).text() == "0.0 dB (fixed)"
     finally:
         dispose_window(panel)
 
@@ -455,8 +455,8 @@ def test_unity_stage_bus_off_and_stale_mode_transitions_preserve_cached_graph_ma
         assert "Gain Staging Off" not in panel.table.item(0, 0).text()
         assert "0 dB Faders" in panel.table.item(0, 0).text()
         kr = panel._row_by_node["Kick_In"]
-        assert panel.table.item(kr, 1).text() == "Peak"
-        assert panel.table.item(kr, 3).text() == "-4.2 dB (CG)"
+        assert panel.table.item(kr, 2).text() == "Peak"
+        assert panel.table.item(kr, 4).text() == "-4.2 dB (CG)"
         assert panel.graph_view._card_items["Kick_In"]._badge_txt == "Peak"
 
         # Legacy graph without preview_context whose summary starts with "Gain staging off" but has active leaf gain
@@ -477,8 +477,8 @@ def test_unity_stage_bus_off_and_stale_mode_transitions_preserve_cached_graph_ma
         assert "Inverse Fader" in panel.table.item(0, 0).text()
         assert "headroom shift" in panel.table.item(0, 0).text()
         kr2 = panel._row_by_node["Kick_In"]
-        assert panel.table.item(kr2, 1).text() == "Peak"
-        assert panel.table.item(kr2, 3).text() == "-4.2 dB (CG)"
+        assert panel.table.item(kr2, 2).text() == "Peak"
+        assert panel.table.item(kr2, 4).text() == "-4.2 dB (CG)"
         assert panel.graph_view._card_items["Kick_In"]._badge_txt == "Peak"
     finally:
         dispose_window(panel)

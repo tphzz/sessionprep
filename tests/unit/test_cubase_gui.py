@@ -242,9 +242,9 @@ def test_cubase_open_settings_trim_autocheck_signal_flow_panel_and_graph(
 
     panel = SignalFlowPanel()
     panel.set_daw_context("cubase", fader_ceiling_db=6.0, gain_mode="clip_gain_and_fader")
-    assert panel.table.horizontalHeaderItem(3).text() == "Pre-Gain / Clip"
+    assert panel.table.horizontalHeaderItem(4).text() == "Pre-Gain / Clip"
     panel.set_daw_context("cubase", fader_ceiling_db=6.0, gain_mode="trim_and_fader")
-    assert panel.table.horizontalHeaderItem(3).text() == "Pre-Gain"
+    assert panel.table.horizontalHeaderItem(4).text() == "Pre-Gain"
     panel.set_daw_context("cubase", fader_ceiling_db=6.0, gain_mode="clip_gain_and_fader")
 
     graph_dict = {

@@ -9,6 +9,13 @@ from dataclasses import dataclass
 from typing import Any
 
 from .audio_utils import legacy_patterns_to_regex, migrate_legacy_override as migrate_legacy_override
+from .fader_taper import (
+    HEADROOM_MODE_AUTO_BALANCED as HEADROOM_MODE_AUTO_BALANCED,
+    HEADROOM_MODE_AUTO_EXTRA_ROOM as HEADROOM_MODE_AUTO_EXTRA_ROOM,
+    HEADROOM_MODE_AUTO_MAX_RES as HEADROOM_MODE_AUTO_MAX_RES,
+    HEADROOM_MODE_CUSTOM as HEADROOM_MODE_CUSTOM,
+    VALID_HEADROOM_MODES as VALID_HEADROOM_MODES,
+)
 from .models import (
     GAIN_STAGING_OFF,
     GAIN_STAGING_PRESERVE_MIX,
@@ -32,10 +39,12 @@ VALID_FADER_REBALANCE_MODES: tuple[str, ...] = (
     FADER_REBALANCE_P90,
 )
 REBALANCE_ONLY_CONFIG_PATHS: frozenset[str] = frozenset({
+    "analysis.fader_headroom_mode",
     "analysis.fader_headroom_db",
     "analysis.fader_rebalance_mode",
     "analysis.fader_outlier_headroom_db",
     "analysis.fader_rebalance_outlier_relax",
+    "analysis.fader_strict_bus_relaxation",
 })
 
 # Keys that are internal/CLI-only and should not be saved in presets
@@ -496,16 +505,34 @@ ANALYSIS_PARAMS: list[ParamSpec] = [
         ),
     ),
     ParamSpec(
+        key="fader_headroom_mode",
+        type=str,
+        default=HEADROOM_MODE_AUTO_BALANCED,
+        choices=list(VALID_HEADROOM_MODES),
+        choice_labels={
+            HEADROOM_MODE_AUTO_BALANCED: "Balanced \u2014 60% Reserve",
+            HEADROOM_MODE_AUTO_EXTRA_ROOM: "Extra Room \u2014 70% Reserve",
+            HEADROOM_MODE_AUTO_MAX_RES: "Max Resolution \u2014 50% Reserve",
+            HEADROOM_MODE_CUSTOM: "Custom (dB)",
+        },
+        label="Ride-Room Profile",
+        description=(
+            "Sets how much positive fader travel above 0 dB is reserved for rides "
+            "on each DAW ceiling. Balanced reserves 60% (+2.4 dB on +6 dB DAWs, "
+            "+4.0 dB on +10 dB DAWs, +4.8 dB on +12 dB DAWs; capped at +6.0 dB). "
+            "Choose Custom (dB) to use a literal Custom headroom (dB) reserve."
+        ),
+    ),
+    ParamSpec(
         key="fader_headroom_db",
         type=(int, float),
         default=8.0,
         min=0.0,
-        label="Fader headroom (dB)",
+        label="Custom headroom (dB)",
         description=(
-            "Minimum upward fader room to reserve below your DAW's top fader limit "
-            "in Preserve Mix mode. All track faders shift down together so normal "
-            "tracks stay below the ceiling minus this headroom (never forcing the "
-            "highest normal track below 0.0 dB unity). Set to 0 to disable rebalancing."
+            "Literal positive fader headroom reserve (dB) used when Ride-Room Profile "
+            "is set to Custom (dB). Setting Custom to 0.0 dB disables automatic cut "
+            "repositioning and relaxation while keeping terminal dry-output safety."
         ),
     ),
     ParamSpec(
@@ -549,6 +576,17 @@ ANALYSIS_PARAMS: list[ParamSpec] = [
             "down, while enforcing strict safety caps (at or below -2.0 dBFS sample "
             "peak, -1.0 dBTP true peak, within 3.0 dB of Target RMS, and safe folder "
             "bus headroom)."
+        ),
+    ),
+    ParamSpec(
+        key="fader_strict_bus_relaxation",
+        type=bool,
+        default=False,
+        label="Strict bus protection (no bus peak relaxation)",
+        description=(
+            "Sets a 0.0 dB peak-relaxation budget on every summing bus (even mixed "
+            "outlier buses) while keeping track-level bounded outlier relaxation "
+            "available. Kept strictly separate from phase-sensitive path alignment."
         ),
     ),
 ]

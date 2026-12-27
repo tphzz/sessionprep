@@ -64,6 +64,11 @@ if TYPE_CHECKING:
         protools_host_limits,
     )
     from .solver import build_signal_flow
+    from .v13_runner import (
+        build_session_leaf_metadata,
+        extract_session_leaf_metadata,
+        extract_session_phase3_specs,
+    )
     from .trim_codecs import (
         MAX_PLUGIN_PAYLOAD_BYTES,
         PROTILITY_CLEAN_DEFAULTS,
@@ -256,6 +261,7 @@ __all__ = [
     "TrimPolicyConfig",
     "VALID_GAIN_MODES",
     "VALID_TRACK_GAIN_METHODS",
+    "build_session_leaf_metadata",
     "build_signal_flow",
     "clear_signal_flow_cache",
     "compute_bus_target_fader",
@@ -265,6 +271,8 @@ __all__ = [
     "decompress_bounded",
     "default_trim_policy_for_session",
     "evaluate_bus_slot1_trim",
+    "extract_session_leaf_metadata",
+    "extract_session_phase3_specs",
     "extract_trackcontrol_gain",
     "extract_trackcontrol_state",
     "f32_round",
@@ -313,6 +321,9 @@ def __getattr__(name: str) -> Any:
     elif name == "build_signal_flow":
         from . import solver
         val = solver.build_signal_flow
+    elif name in ("build_session_leaf_metadata", "extract_session_leaf_metadata", "extract_session_phase3_specs"):
+        from . import v13_runner
+        val = getattr(v13_runner, name)
     elif name in _TRIM_POLICY_EXPORTS:
         from . import trim_policy
         val = getattr(trim_policy, name)

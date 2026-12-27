@@ -507,14 +507,25 @@ class SessionConfigController(QObject):
         from sessionpreplib.config import validate_structured_config
 
         old_config = self._state.effective_session_config()
+        migrating_v13 = (
+            self._state.rebalance_baseline_token is not None
+            and path in ("analysis.fader_headroom_mode", "analysis.fader_strict_bus_relaxation")
+        )
+        base_preset = self._state.active_preset() if migrating_v13 else self._state.session_baseline_preset()
         candidate_overrides = {**self._state.session_overrides, path: value}
-        candidate_cfg = resolve_session_config(self._state.session_baseline_preset(), candidate_overrides)
+        candidate_cfg = resolve_session_config(base_preset, candidate_overrides)
         errs = validate_structured_config(candidate_cfg)
         if errs:
             self._shell.show_status(f"Invalid setting (not applied): {errs[0].message}")
             return
+        if migrating_v13:
+            self._state.set_legacy_rebalance_baseline(None)
         self._state.session_overrides[path] = value
+        if migrating_v13:
+            self.load_session_widgets(self._state.effective_session_config())
         self.apply_session_config_edit(old_config)
+        if migrating_v13:
+            self._shell.show_status("Migrated recalled session to v13 fader placement; updated live.")
 
     def apply_session_config_edit(self, old_config: dict[str, Any]) -> None:
         impact = classify_structured_config_change(old_config, self._state.effective_session_config())
@@ -558,7 +569,7 @@ class SessionConfigController(QObject):
             self.config_preset_combo.blockSignals(False)
             return
 
-        self._state.set_legacy_p100_rebalance_baseline(False)
+        self._state.set_legacy_rebalance_baseline(None)
         self._state.active_config_preset_name = name
         if self._state.session is None:
             self._state.config.setdefault("app", {})["active_config_preset"] = name

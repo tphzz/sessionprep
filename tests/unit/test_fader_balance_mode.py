@@ -362,16 +362,20 @@ def test_mainwindow_balance_toggle_syncs_phases_and_keeps_prepare_ready(qapp, tm
         trk = _make_track("Lead.wav", +5.0)
         trk.filepath = str(wav_path)
         entry = TransferEntry(entry_id="e1", output_filename="Lead.wav", daw_track_name="Lead")
+        win.state.session_overrides.update({
+            "analysis.fader_headroom_mode": "custom",
+            "analysis.fader_headroom_db": 0.0,
+        })
         session = SessionContext(
             tracks=[trk],
             output_tracks=[trk],
-            config={"_fader_ceiling_db": 12.0},
+            config={"_fader_ceiling_db": 12.0, "fader_headroom_mode": "custom", "fader_headroom_db": 0.0},
             processors=[proc],
             transfer_manifest=[entry],
             prepare_state="ready",
             preserve_incoming_balance=True,
         )
-        apply_group_gains(session, linked_groups=set(), headroom_db=8.0, anchor=None)
+        apply_group_gains(session, linked_groups=set(), headroom_db=0.0, anchor=None)
         win.state.session = session
         win.state.summary = {"clean_count": 1, "total_ok": 1}
         win.state.current_track = trk
@@ -638,10 +642,12 @@ def test_post_prepare_bidirectional_toggle_and_multi_source_conflict(tmp_path) -
     apply_group_gains(session, linked_groups=set(), headroom_db=8.0, anchor=None)
     conflict = sync_output_track_gain_state(session)
     assert conflict is True
-    assert out_1to1.prepared_fader_db == pytest.approx(-6.0)
+    expected_fader_a = float(trk_a.processor_results[proc.id].data["fader_offset"])
+    assert expected_fader_a < -1.0
+    assert out_1to1.prepared_fader_db == pytest.approx(expected_fader_a)
     plan_pres = resolve_track_staging(session, out_1to1, GAIN_MODE_CLIP_AND_FADER)
-    assert plan_pres.fader_db == pytest.approx(-6.0)
-    assert plan_pres.prepared_fader_db == pytest.approx(-6.0)
+    assert plan_pres.fader_db == pytest.approx(expected_fader_a)
+    assert plan_pres.prepared_fader_db == pytest.approx(expected_fader_a)
 
     # Toggling back to Unity zeroes both fader_db and prepared_fader_db with no conflict
     session.preserve_incoming_balance = False
@@ -858,7 +864,7 @@ def test_signal_flow_tab_chrome_truthful_fader_fallback(qapp) -> None:
         assert "Bus staging" in panel.status_pill.text()
         assert "Inverse Fader" not in panel.table.item(0, 0).text()
         drums_row = panel._row_by_node["Drums"]
-        assert panel.table.item(drums_row, 7).text() == "-6.0"
+        assert panel.table.item(drums_row, 8).text() == "-6.0"
         assert win.daw_controller.page.right_tabs.tabText(1) == "Signal Flow"
     finally:
         dispose_window(win)
@@ -915,7 +921,7 @@ def test_sync_output_track_gain_state_handles_split_stereo_and_active_plus_skip_
         topology=topo_clean,
         preserve_incoming_balance=True,
     )
-    apply_group_gains(session, linked_groups=set(), headroom_db=8.0, anchor=None)
+    apply_group_gains(session, linked_groups=set(), headroom_db=0.0, anchor=None)
     assert sync_output_track_gain_state(session) is False
     assert out_gtr_l.processor_results[proc.id].data["fader_offset"] == pytest.approx(-6.0)
     assert out_gtr_l.processor_results[proc.id].data["balance_ignored"] is False

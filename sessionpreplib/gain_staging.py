@@ -8,6 +8,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 import logging
 import math
+import statistics
 from typing import Any
 
 from .audio_utils import INACTIVE_NORMALIZATION_CLASSIFICATIONS
@@ -15,9 +16,21 @@ from .config import (
     FADER_REBALANCE_P90,
     FADER_REBALANCE_P95,
     FADER_REBALANCE_P100,
+    HEADROOM_MODE_AUTO_BALANCED,
+    HEADROOM_MODE_CUSTOM,
     VALID_FADER_REBALANCE_MODES,
 )
 from .daw_processor import is_legacy_baked_prepared_track, track_has_baked_gain
+from .fader_taper import (
+    DawHeadroomBand,
+    HUBER_NEG_KNEE_DB,
+    ScoringUnit,
+    TRUE_PEAK_METER_L1_BOUND_DB,
+    compute_relaxation_budget,
+    normalize_headroom_mode,
+    resolve_daw_headroom_band,
+    solve_cut_taper_potential,
+)
 from .models import (
     GAIN_STAGING_OFF,
     GAIN_STAGING_PRESERVE_MIX,
@@ -57,10 +70,13 @@ _UNVERIFIED_REL_PEAK_CAP_DB = 0.5
 class _RebalanceOptions:
     proc_id: str
     ceiling: float
+    headroom_mode: str
     headroom_db: float
     rebalance_mode: str
     outlier_headroom_db: float
     outlier_relax_enabled: bool
+    strict_bus_relaxation: bool
+    solver_mode: str
     anchor: str | None
 
 
@@ -72,6 +88,15 @@ class _LogicalGainUnit:
     raw_fader_db: float
     first_filename: str
     override: bool | None
+
+
+@dataclass(frozen=True, slots=True)
+class _TaperHealthStats:
+    median_fader_db: float | None
+    mean_abs_fader_db: float | None
+    comfort_band_pct: float | None
+    comfort_low_db: float
+    comfort_high_db: float
 
 
 def _finite_float(val: Any, default: float) -> float:
@@ -170,7 +195,7 @@ def _build_logical_gain_units(
     units: list[_LogicalGainUnit] = []
     for gname, members in grouped.items():
         g_u = min(float(r.gain_db) for _, r in members)
-        first_fn = min(t.filename for t, _ in members)
+        first_fn = min((t.filename for t, _ in members), key=str.lower)
         units.append(_LogicalGainUnit(
             unit_id=f"group:{gname}",
             members=tuple(members),
@@ -189,7 +214,7 @@ def _build_logical_gain_units(
             first_filename=track.filename,
             override=track.rebalance_outlier_override,
         ))
-    units.sort(key=lambda u: (u.raw_fader_db, u.first_filename))
+    units.sort(key=lambda u: (u.raw_fader_db, u.first_filename.lower(), u.unit_id.lower()))
     return units
 
 
@@ -197,11 +222,21 @@ def _classify_auto_outliers(
     units: list[_LogicalGainUnit],
     mode: str,
     t_bulk: float,
+    *,
+    v13_rank: bool = True,
 ) -> set[str]:
     """Compute fixed-pool pure-Auto outlier unit IDs before applying per-track overrides."""
     n = len(units)
     if n == 0 or mode == FADER_REBALANCE_P100:
         return set()
+    if v13_rank:
+        if mode == FADER_REBALANCE_P95:
+            retain = math.floor(0.95 * n) if n >= _P95_MIN_UNITS else n
+        elif mode == FADER_REBALANCE_P90:
+            retain = math.floor(0.90 * n) if n >= _P90_MIN_UNITS else n
+        else:
+            retain = n
+        return {units[i].unit_id for i in range(retain, n)}
     if mode == FADER_REBALANCE_P95:
         k = math.floor(0.95 * (n - 1)) if n >= _P95_MIN_UNITS else n - 1
     elif mode == FADER_REBALANCE_P90:
@@ -239,7 +274,7 @@ def _compute_track_max_relax(
     session: SessionContext,
     *,
     proc_id: str,
-    room_downstream: float,
+    room_downstream: float | None = None,
 ) -> float:
     """Return strict bounded peak-relaxation budget (dB >= 0) for one outlier track."""
     if proc_id != "bimodal_normalize":
@@ -256,8 +291,10 @@ def _compute_track_max_relax(
     d = result.data
     cfg_pk = _finite_float(session.config.get("target_peak"), -6.0)
     cfg_rms = _finite_float(session.config.get("target_rms"), -18.0)
+    cfg_max_g = _finite_float(session.config.get("max_gain_db"), 24.0)
     target_pk = _finite_float(d.get("target_peak"), cfg_pk)
     target_rms = _finite_float(d.get("target_rms"), cfg_rms)
+    max_g = _finite_float(d.get("max_gain_db"), cfg_max_g)
     det_pk = _finite_float(d.get("detected_peak_db"), float("nan"))
     det_rms = _finite_float(d.get("detected_rms_db"), float("nan"))
     post_pk = _finite_float(d.get("post_peak_db"), det_pk + g_m if math.isfinite(det_pk) else float("nan"))
@@ -266,25 +303,51 @@ def _compute_track_max_relax(
         return 0.0
 
     src_tp = _finite_float(d.get("source_true_peak_db"), float("nan"))
-    if math.isfinite(src_tp):
-        if target_pk > _RELAX_ABS_PEAK_CEILING_DB:
-            return 0.0
-        pk_cap = min(_RELAX_ABS_PEAK_CEILING_DB, target_pk + _RELAX_REL_PEAK_HEADROOM_DB)
-        room_pk = _safe_room_below(det_pk, g_m, pk_cap) if math.isfinite(det_pk) else max(0.0, pk_cap - post_pk)
-        room_tp = _safe_room_below(src_tp, g_m, _RELAX_TRUE_PEAK_CEILING_DBTP)
-    else:
-        pk_cap = min(TRUE_PEAK_CHECK_THRESHOLD_DB, target_pk + _UNVERIFIED_REL_PEAK_CAP_DB)
-        room_pk = _safe_room_below(det_pk, g_m, pk_cap) if math.isfinite(det_pk) else max(0.0, pk_cap - post_pk)
-        room_tp = room_pk
-
-    rms_cap = target_rms + _RELAX_RMS_HEADROOM_DB
-    room_rms = (
-        _safe_room_below(det_rms, g_m, rms_cap)
-        if math.isfinite(det_rms)
-        else (max(0.0, rms_cap - post_rms) if math.isfinite(post_rms) else float("inf"))
+    post_tp = (src_tp + g_m) if math.isfinite(src_tp) else None
+    budget = compute_relaxation_budget(
+        baseline_gain_db=g_m,
+        post_peak_db=post_pk,
+        post_rms_db=post_rms if math.isfinite(post_rms) else None,
+        post_true_peak_db=post_tp,
+        target_peak_db=target_pk,
+        target_rms_db=target_rms,
+        max_gain_db=max_g,
+        policy="unrestricted",
+        allow_unverified_sample_fallback=(room_downstream is not None),
     )
-    room_zero = max(0.0, -g_m)
-    return max(0.0, min(room_pk, room_tp, room_rms, room_zero, max(0.0, room_downstream)))
+    if room_downstream is not None:
+        budget = min(budget, max(0.0, room_downstream))
+    # Float64 ULP safety guard against post_pk / post_tp / post_rms overshooting cap
+    tp_certified = math.isfinite(src_tp) or (post_pk + TRUE_PEAK_METER_L1_BOUND_DB < _RELAX_TRUE_PEAK_CEILING_DBTP)
+    if budget > 0.0 and math.isfinite(det_pk):
+        pk_cap = (
+            min(_RELAX_ABS_PEAK_CEILING_DB, target_pk + _RELAX_REL_PEAK_HEADROOM_DB)
+            if tp_certified
+            else min(TRUE_PEAK_CHECK_THRESHOLD_DB, target_pk + _UNVERIFIED_REL_PEAK_CAP_DB)
+        )
+        budget = min(budget, _safe_room_below(det_pk, g_m, pk_cap))
+    if budget > 0.0 and math.isfinite(src_tp):
+        budget = min(budget, _safe_room_below(src_tp, g_m, _RELAX_TRUE_PEAK_CEILING_DBTP))
+    elif budget > 0.0 and tp_certified and math.isfinite(det_pk):
+        budget = min(budget, _safe_room_below(det_pk + TRUE_PEAK_METER_L1_BOUND_DB, g_m, _RELAX_TRUE_PEAK_CEILING_DBTP))
+    if budget > 0.0 and math.isfinite(det_rms):
+        budget = min(budget, _safe_room_below(det_rms, g_m, target_rms + _RELAX_RMS_HEADROOM_DB))
+    return max(0.0, budget)
+
+
+def _compute_taper_health(
+    faders: list[float],
+    *,
+    comfort_high_db: float,
+) -> _TaperHealthStats:
+    low_db = -HUBER_NEG_KNEE_DB
+    if not faders:
+        return _TaperHealthStats(None, None, None, low_db, comfort_high_db)
+    med = float(statistics.median(faders))
+    mean_abs = sum(abs(f) for f in faders) / len(faders)
+    in_band = sum(1 for f in faders if (low_db - 1e-9) <= f <= (comfort_high_db + 1e-9))
+    pct = 100.0 * in_band / len(faders)
+    return _TaperHealthStats(round(med, 3), round(mean_abs, 3), round(pct, 1), low_db, comfort_high_db)
 
 
 def _apply_named_anchor(
@@ -311,8 +374,11 @@ def _apply_named_anchor(
         anchor_offset=anchor_offset,
         balance_preserved=True,
         gain_staging_enabled=True,
+        headroom_mode=opts.headroom_mode,
         rebalance_mode=opts.rebalance_mode,
         outlier_relax_enabled=opts.outlier_relax_enabled,
+        strict_bus_relaxation=opts.strict_bus_relaxation,
+        solver_mode=opts.solver_mode,
         outlier_headroom_db=band.outlier_hr_eff,
         rebalance_unit_count=len(eligible),
         anchor_track=anchor_track.filename,
@@ -329,20 +395,18 @@ def _select_driver_tracks(
     r_max_by_unit: dict[str, float],
     cap_by_unit: dict[str, float],
     *,
-    s_bulk: float,
-    s_final: float,
+    signed_shift: float,
     t_bulk: float,
 ) -> tuple[str, ...]:
-    if s_final <= 1e-9:
+    if abs(signed_shift) <= 1e-9:
         return ()
     drivers: list[str] = []
-    if bulk_units and s_bulk >= s_final - 1e-6:
-        for u in bulk_units:
-            if (u.raw_fader_db - t_bulk) >= s_final - 0.05:
-                drivers.extend(t.filename for t, _ in u.members)
-    else:
+    for u in bulk_units:
+        if abs((u.raw_fader_db + signed_shift) - t_bulk) <= 0.05:
+            drivers.extend(t.filename for t, _ in u.members)
+    if not drivers:
         for u in units:
-            if ((u.raw_fader_db - r_max_by_unit[u.unit_id]) - cap_by_unit[u.unit_id]) >= s_final - 0.05:
+            if abs(((u.raw_fader_db - r_max_by_unit[u.unit_id]) + signed_shift) - cap_by_unit[u.unit_id]) <= 0.05:
                 drivers.extend(t.filename for t, _ in u.members)
     return tuple(dict.fromkeys(drivers))
 
@@ -352,25 +416,37 @@ def _apply_unshifted_rebalance(
     opts: _RebalanceOptions,
     band: _RebalanceBand,
 ) -> GainStagingSummary:
+    faders: list[float] = []
     for _, result in eligible:
-        result.data["fader_offset"] = (-float(result.gain_db)) + 0.0
+        fdr = (-float(result.gain_db)) + 0.0
+        result.data["fader_offset"] = fdr
         result.data["rebalance_mode"] = opts.rebalance_mode
         result.data["rebalance_outlier"] = False
         result.data["rebalance_auto_outlier"] = False
         result.data["outlier_relaxed_db"] = 0.0
+        faders.append(fdr)
+    th = _compute_taper_health(faders, comfort_high_db=band.t_bulk)
     return GainStagingSummary(
         fader_rebalance_shift=0.0,
         anchor_offset=0.0,
         balance_preserved=True,
         gain_staging_enabled=True,
+        headroom_mode=opts.headroom_mode,
         rebalance_mode=opts.rebalance_mode,
         outlier_relax_enabled=opts.outlier_relax_enabled,
+        strict_bus_relaxation=opts.strict_bus_relaxation,
+        solver_mode=opts.solver_mode,
         outlier_headroom_db=band.outlier_hr_eff,
         rebalance_unit_count=len(eligible),
         fader_ceiling_db=band.ceiling_eff,
         headroom_db=band.headroom_eff,
         target_max_fader_db=band.t_bulk,
         outlier_fader_cap_db=band.t_out,
+        median_fader_db=th.median_fader_db,
+        mean_abs_fader_db=th.mean_abs_fader_db,
+        comfort_band_pct=th.comfort_band_pct,
+        comfort_band_low_db=th.comfort_low_db,
+        comfort_band_high_db=th.comfort_high_db,
     )
 
 
@@ -382,19 +458,30 @@ def _apply_unit_shifts_and_relaxation(
     cap_by_unit: dict[str, float],
     opts: _RebalanceOptions,
     *,
-    s_final: float,
-) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    signed_shift: float,
+    normal_target_db: float,
+    v13_badge_rule: bool = True,
+) -> tuple[tuple[str, ...], tuple[str, ...], list[float]]:
     outlier_tracks: list[str] = []
     relaxed_tracks: list[str] = []
+    bulk_faders: list[float] = []
     for u in units:
         is_out = is_outlier_map[u.unit_id]
         is_auto = u.unit_id in auto_outliers
         t_cap = cap_by_unit[u.unit_id]
         r_u = (
-            min(r_max_by_unit[u.unit_id], max(0.0, (u.raw_fader_db - s_final) - t_cap))
+            min(r_max_by_unit[u.unit_id], max(0.0, (u.raw_fader_db + signed_shift) - t_cap))
             if (is_out and opts.outlier_relax_enabled)
             else 0.0
         )
+        eff_fdr = (u.raw_fader_db + signed_shift - r_u) + 0.0
+        show_badge = (
+            (u.override is True or (is_out and (eff_fdr > normal_target_db + 1e-9 or r_u > 1e-9)))
+            if v13_badge_rule
+            else is_out
+        )
+        if not is_out:
+            bulk_faders.append(eff_fdr)
         for track, result in u.members:
             if r_u > 1e-9:
                 result.data["gain_db_before_outlier_relax"] = float(result.gain_db)
@@ -406,31 +493,53 @@ def _apply_unit_shifts_and_relaxation(
                 relaxed_tracks.append(track.filename)
             else:
                 result.data["outlier_relaxed_db"] = 0.0
-            result.data["fader_offset"] = (-float(result.gain_db) - s_final) + 0.0
-            if s_final > 1e-9:
-                result.data["fader_rebalance_shift"] = float(s_final)
+            result.data["fader_offset"] = (-float(result.gain_db) + signed_shift) + 0.0
+            if abs(signed_shift) > 1e-9:
+                result.data["fader_rebalance_shift"] = float(signed_shift)
             result.data["rebalance_mode"] = opts.rebalance_mode
-            result.data["rebalance_outlier"] = is_out
+            result.data["rebalance_outlier"] = show_badge
             result.data["rebalance_auto_outlier"] = is_auto
-            if is_out:
+            if show_badge:
                 outlier_tracks.append(track.filename)
-    return tuple(outlier_tracks), tuple(relaxed_tracks)
+    return tuple(outlier_tracks), tuple(relaxed_tracks), bulk_faders
+
+
+def _resolve_quant_margin(session: SessionContext) -> float:
+    raw_qm = session.config.get("_clip_gain_quant_margin_db")
+    if raw_qm is None and session.config.get("_active_daw_id"):
+        from .daw_processors.config_specs import daw_clip_gain_quant_margin_db
+
+        return daw_clip_gain_quant_margin_db(str(session.config["_active_daw_id"]), session.config)
+    return max(0.0, _finite_float(raw_qm, 0.0))
 
 
 def _resolve_rebalance_band(
     session: SessionContext,
     opts: _RebalanceOptions,
-) -> _RebalanceBand:
+) -> tuple[_RebalanceBand, DawHeadroomBand | None]:
     ceiling_eff = max(0.0, _finite_float(opts.ceiling, 12.0))
     headroom_eff = max(0.0, _finite_float(opts.headroom_db, 0.0))
     outlier_hr_eff = max(0.0, _finite_float(opts.outlier_headroom_db, 2.0))
-    raw_qm = session.config.get("_clip_gain_quant_margin_db")
-    if raw_qm is None and session.config.get("_active_daw_id"):
-        from .daw_processors.config_specs import daw_clip_gain_quant_margin_db
-
-        quant_margin = daw_clip_gain_quant_margin_db(str(session.config["_active_daw_id"]), session.config)
-    else:
-        quant_margin = max(0.0, _finite_float(raw_qm, 0.0))
+    quant_margin = _resolve_quant_margin(session)
+    if opts.solver_mode == "v13":
+        hw_band = resolve_daw_headroom_band(
+            ceiling_eff,
+            mode=opts.headroom_mode,
+            custom_headroom_db=headroom_eff,
+            outlier_headroom_db=outlier_hr_eff,
+            quant_margin_db=quant_margin,
+        )
+        return (
+            _RebalanceBand(
+                ceiling_eff=hw_band.ceiling_db,
+                headroom_eff=hw_band.effective_reserve_db,
+                outlier_hr_eff=hw_band.outlier_cushion_db,
+                t_bulk=hw_band.normal_planning_db,
+                t_out=hw_band.outlier_preference_db,
+                t_out_relax=hw_band.outlier_planning_db,
+            ),
+            hw_band,
+        )
     eff_out_hr = min(max(outlier_hr_eff, quant_margin), headroom_eff) if headroom_eff > 0.0 else 0.0
     t_bulk = max(0.0, ceiling_eff - headroom_eff)
     t_out = max(t_bulk, min(ceiling_eff - eff_out_hr, t_bulk + _OUTLIER_BAND_MAX_ABOVE_BULK_DB))
@@ -439,31 +548,29 @@ def _resolve_rebalance_band(
         t_bulk = min(t_bulk, unrel_quant_cap)
         t_out = min(t_out, unrel_quant_cap)
     t_out_relax = min(t_out, max(0.0, ceiling_eff - quant_margin)) if quant_margin > 0.0 else t_out
-    return _RebalanceBand(ceiling_eff, headroom_eff, outlier_hr_eff, t_bulk, t_out, t_out_relax)
+    return _RebalanceBand(ceiling_eff, headroom_eff, outlier_hr_eff, t_bulk, t_out, t_out_relax), None
 
 
-def _rebalance_and_anchor(
-    eligible: list[tuple[TrackContext, ProcessorResult]],
-    linked_groups: Collection[str] | None,
+def _rebalance_legacy(
+    units: list[_LogicalGainUnit],
     session: SessionContext,
     opts: _RebalanceOptions,
+    band: _RebalanceBand,
 ) -> GainStagingSummary:
-    band = _resolve_rebalance_band(session, opts)
-    anchored = _apply_named_anchor(eligible, opts, band)
-    if anchored is not None:
-        return anchored
-    if band.headroom_eff <= 0.0 or not eligible:
-        return _apply_unshifted_rebalance(eligible, opts, band)
-
-    units = _build_logical_gain_units(eligible, linked_groups)
-    auto_outliers = _classify_auto_outliers(units, opts.rebalance_mode, band.t_bulk)
+    eff_mode = FADER_REBALANCE_P100 if opts.solver_mode == "legacy_p100" else opts.rebalance_mode
+    relax_on = False if opts.solver_mode == "legacy_p100" else opts.outlier_relax_enabled
+    eff_opts = _RebalanceOptions(
+        opts.proc_id, opts.ceiling, opts.headroom_mode, opts.headroom_db,
+        eff_mode, opts.outlier_headroom_db, relax_on, opts.strict_bus_relaxation,
+        opts.solver_mode, opts.anchor,
+    )
+    auto_outliers = _classify_auto_outliers(units, eff_mode, band.t_bulk, v13_rank=False)
     is_outlier_map = {
         u.unit_id: (True if u.override is True else (False if u.override is False else u.unit_id in auto_outliers))
         for u in units
     }
     bulk_units = [u for u in units if not is_outlier_map[u.unit_id]]
     s_bulk = max(0.0, max(u.raw_fader_db for u in bulk_units) - band.t_bulk) if bulk_units else 0.0
-
     room_downstream = max(0.0, band.ceiling_eff - band.t_out_relax)
     relax_margin_cost = max(0.0, band.t_out - band.t_out_relax)
     r_max_by_unit: dict[str, float] = {}
@@ -474,39 +581,137 @@ def _rebalance_and_anchor(
                 _compute_track_max_relax(t, r, session, proc_id=opts.proc_id, room_downstream=room_downstream)
                 for t, r in u.members
             )
-            if (is_outlier_map[u.unit_id] and opts.outlier_relax_enabled)
+            if (is_outlier_map[u.unit_id] and relax_on)
             else 0.0
         )
-        use_relax = (
-            r_cand > relax_margin_cost + 1e-9
-            and (u.raw_fader_db - s_bulk) > band.t_out + 1e-9
-        )
+        use_relax = r_cand > relax_margin_cost + 1e-9 and (u.raw_fader_db - s_bulk) > band.t_out + 1e-9
         r_max_by_unit[u.unit_id] = r_cand if use_relax else 0.0
         cap_by_unit[u.unit_id] = band.t_out_relax if use_relax else band.t_out
     s_outlier_floor = max((u.raw_fader_db - r_max_by_unit[u.unit_id]) - cap_by_unit[u.unit_id] for u in units)
-    s_final = max(0.0, s_bulk, s_outlier_floor)
-    if s_final > 1e-9:
-        log.debug(
-            "Fader rebalance (%s/%s): shifted %.2f dB down (ceiling %.1f dB, T_bulk %.1f dB, T_out %.1f dB)",
-            opts.proc_id, opts.rebalance_mode, s_final, band.ceiling_eff, band.t_bulk, band.t_out,
-        )
-
-    outlier_tracks, relaxed_tracks = _apply_unit_shifts_and_relaxation(
-        units, is_outlier_map, auto_outliers, r_max_by_unit, cap_by_unit, opts, s_final=s_final,
+    signed_shift = -max(0.0, s_bulk, s_outlier_floor) + 0.0
+    outlier_tracks, relaxed_tracks, bulk_faders = _apply_unit_shifts_and_relaxation(
+        units, is_outlier_map, auto_outliers, r_max_by_unit, cap_by_unit, eff_opts,
+        signed_shift=signed_shift, normal_target_db=band.t_bulk, v13_badge_rule=False,
     )
     drivers = _select_driver_tracks(
-        units, bulk_units, r_max_by_unit, cap_by_unit,
-        s_bulk=s_bulk, s_final=s_final, t_bulk=band.t_bulk,
+        units, bulk_units, r_max_by_unit, cap_by_unit, signed_shift=signed_shift, t_bulk=band.t_bulk,
     )
+    th = _compute_taper_health(bulk_faders, comfort_high_db=band.t_bulk)
     return GainStagingSummary(
-        fader_rebalance_shift=s_final, anchor_offset=0.0, balance_preserved=True,
-        gain_staging_enabled=True, rebalance_mode=opts.rebalance_mode,
-        outlier_relax_enabled=opts.outlier_relax_enabled, outlier_headroom_db=band.outlier_hr_eff,
-        rebalance_unit_count=len(units),
-        rebalance_driver_tracks=drivers, rebalance_outlier_tracks=outlier_tracks,
-        relaxed_outlier_tracks=relaxed_tracks, anchor_track=None,
-        fader_ceiling_db=band.ceiling_eff, headroom_db=band.headroom_eff,
+        fader_rebalance_shift=signed_shift, anchor_offset=0.0, balance_preserved=True,
+        gain_staging_enabled=True, headroom_mode=opts.headroom_mode, rebalance_mode=eff_mode,
+        outlier_relax_enabled=relax_on, strict_bus_relaxation=opts.strict_bus_relaxation,
+        solver_mode=opts.solver_mode, outlier_headroom_db=band.outlier_hr_eff,
+        rebalance_unit_count=len(units), rebalance_driver_tracks=drivers,
+        rebalance_outlier_tracks=outlier_tracks, relaxed_outlier_tracks=relaxed_tracks,
+        anchor_track=None, fader_ceiling_db=band.ceiling_eff, headroom_db=band.headroom_eff,
         target_max_fader_db=band.t_bulk, outlier_fader_cap_db=band.t_out,
+        median_fader_db=th.median_fader_db, mean_abs_fader_db=th.mean_abs_fader_db,
+        comfort_band_pct=th.comfort_band_pct, comfort_band_low_db=th.comfort_low_db,
+        comfort_band_high_db=th.comfort_high_db,
+        taper_health_unit_count=len(bulk_faders),
+    )
+
+
+def _rebalance_v13(
+    units: list[_LogicalGainUnit],
+    session: SessionContext,
+    opts: _RebalanceOptions,
+    band: _RebalanceBand,
+    *,
+    reduced_allowance_disclosed: bool = False,
+) -> GainStagingSummary:
+    auto_outliers = _classify_auto_outliers(units, opts.rebalance_mode, band.t_bulk, v13_rank=True)
+    is_outlier_map = {
+        u.unit_id: (True if u.override is True else (False if u.override is False else u.unit_id in auto_outliers))
+        for u in units
+    }
+    bulk_units = [u for u in units if not is_outlier_map[u.unit_id]]
+    scoring_pool = bulk_units if bulk_units else units
+    scoring_units = [ScoringUnit(u.unit_id, u.raw_fader_db, band.ceiling_eff) for u in scoring_pool]
+
+    r_max_by_unit: dict[str, float] = {}
+    cap_by_unit: dict[str, float] = {}
+    for u in units:
+        is_out = is_outlier_map[u.unit_id]
+        r_cand = (
+            min(_compute_track_max_relax(t, r, session, proc_id=opts.proc_id) for t, r in u.members)
+            if (is_out and opts.outlier_relax_enabled)
+            else 0.0
+        )
+        r_max_by_unit[u.unit_id] = r_cand
+        cap_by_unit[u.unit_id] = (band.t_out_relax if r_cand > 1e-9 else band.t_out) if is_out else band.t_bulk
+
+    fader_floor = _finite_float(session.config.get("_fader_floor_db"), -136.0)
+    k_lower = max(fader_floor - u.raw_fader_db for u in units)
+    k_output_cap = math.inf
+    # Never shift a bank upward past the dry-output safety ceiling (-2 dBFS / -1 dBTP)
+    for u in units:
+        for _trk, res in u.members:
+            det_pk = _finite_or_none(res.data.get("detected_peak_db"))
+            if det_pk is not None:
+                k_output_cap = min(k_output_cap, max(0.0, _RELAX_ABS_PEAK_CEILING_DB - det_pk))
+            src_tp = _finite_or_none(res.data.get("source_true_peak_db"))
+            if src_tp is not None:
+                k_output_cap = min(k_output_cap, max(0.0, _RELAX_TRUE_PEAK_CEILING_DBTP - src_tp))
+    k_upper_pref = min(cap_by_unit[u.unit_id] + r_max_by_unit[u.unit_id] - u.raw_fader_db for u in units)
+    k_upper = min(k_upper_pref, k_output_cap)
+    if k_lower > k_upper:
+        # Ride room infeasible for extreme spread: relax preferred target to physical ceiling while retaining output cap
+        k_upper_phys = min(band.ceiling_eff + r_max_by_unit[u.unit_id] - u.raw_fader_db for u in units)
+        k_upper = min(k_upper_phys, k_output_cap)
+    interval_feasible = k_lower <= k_upper + 1e-9
+    if interval_feasible:
+        sol = solve_cut_taper_potential(scoring_units, lower_bound=k_lower, upper_bound=max(k_lower, k_upper))
+        signed_shift = sol.potential_db + 0.0
+    else:
+        signed_shift = 0.0
+    outlier_tracks, relaxed_tracks, bulk_faders = _apply_unit_shifts_and_relaxation(
+        units, is_outlier_map, auto_outliers, r_max_by_unit, cap_by_unit, opts,
+        signed_shift=signed_shift, normal_target_db=band.t_bulk, v13_badge_rule=True,
+    )
+    drivers = _select_driver_tracks(
+        units, bulk_units, r_max_by_unit, cap_by_unit, signed_shift=signed_shift, t_bulk=band.t_bulk,
+    )
+    th_faders = bulk_faders if bulk_faders else [u.raw_fader_db + signed_shift for u in units]
+    th = _compute_taper_health(th_faders, comfort_high_db=band.t_bulk)
+    return GainStagingSummary(
+        fader_rebalance_shift=signed_shift, anchor_offset=0.0, balance_preserved=interval_feasible,
+        gain_staging_enabled=True, headroom_mode=opts.headroom_mode, rebalance_mode=opts.rebalance_mode,
+        outlier_relax_enabled=opts.outlier_relax_enabled, strict_bus_relaxation=opts.strict_bus_relaxation,
+        solver_mode=opts.solver_mode, outlier_headroom_db=band.outlier_hr_eff,
+        rebalance_unit_count=len(units), rebalance_driver_tracks=drivers,
+        rebalance_outlier_tracks=outlier_tracks, relaxed_outlier_tracks=relaxed_tracks,
+        anchor_track=None, fader_ceiling_db=band.ceiling_eff, headroom_db=band.headroom_eff,
+        target_max_fader_db=band.t_bulk, outlier_fader_cap_db=band.t_out,
+        median_fader_db=th.median_fader_db, mean_abs_fader_db=th.mean_abs_fader_db,
+        comfort_band_pct=th.comfort_band_pct, comfort_band_low_db=th.comfort_low_db,
+        comfort_band_high_db=th.comfort_high_db,
+        taper_health_unit_count=len(th_faders),
+        reduced_allowance_disclosed=reduced_allowance_disclosed,
+    )
+
+
+def _rebalance_and_anchor(
+    eligible: list[tuple[TrackContext, ProcessorResult]],
+    linked_groups: Collection[str] | None,
+    session: SessionContext,
+    opts: _RebalanceOptions,
+) -> GainStagingSummary:
+    band, hw_band = _resolve_rebalance_band(session, opts)
+    anchored = _apply_named_anchor(eligible, opts, band)
+    if anchored is not None:
+        return anchored
+    disabled = (hw_band is not None and not hw_band.enabled) or (hw_band is None and band.headroom_eff <= 0.0)
+    if disabled or not eligible:
+        return _apply_unshifted_rebalance(eligible, opts, band)
+
+    units = _build_logical_gain_units(eligible, linked_groups)
+    if opts.solver_mode in ("legacy_p100", "legacy_v12"):
+        return _rebalance_legacy(units, session, opts, band)
+    return _rebalance_v13(
+        units, session, opts, band,
+        reduced_allowance_disclosed=bool(hw_band.reduced_allowance_disclosed) if hw_band is not None else False,
     )
 
 
@@ -591,34 +796,77 @@ def _collect_eligible_for_processor(
     return eligible, groups
 
 
+def _resolve_apply_options(
+    session: SessionContext,
+    proc_id: str,
+    headroom_db: float,
+    anchor: str | None,
+    overrides: Mapping[str, Any],
+) -> _RebalanceOptions:
+    ceiling = _finite_float(session.config.get("_fader_ceiling_db"), 12.0)
+    raw_solver = overrides.get("solver_mode")
+    eff_solver = str(
+        session.config.get("_rebalance_solver_mode", "v13") if raw_solver is None else raw_solver
+    ).strip().lower()
+    if eff_solver not in ("v13", "legacy_p100", "legacy_v12"):
+        eff_solver = "v13"
+    raw_hm = overrides.get("headroom_mode")
+    if raw_hm is not None:
+        eff_hm = normalize_headroom_mode(raw_hm)
+    elif "fader_headroom_mode" in session.config and session.config["fader_headroom_mode"]:
+        eff_hm = normalize_headroom_mode(session.config["fader_headroom_mode"])
+    elif eff_solver in ("legacy_p100", "legacy_v12") or _finite_float(headroom_db, 0.0) <= 0.0:
+        eff_hm = HEADROOM_MODE_CUSTOM
+    else:
+        eff_hm = HEADROOM_MODE_AUTO_BALANCED
+    raw_mode = overrides.get("rebalance_mode")
+    raw_out_hr = overrides.get("outlier_headroom_db")
+    raw_relax = overrides.get("allow_outlier_relax")
+    raw_strict = overrides.get("strict_bus_relaxation")
+    return _RebalanceOptions(
+        proc_id=proc_id,
+        ceiling=ceiling,
+        headroom_mode=eff_hm,
+        headroom_db=headroom_db,
+        rebalance_mode=normalize_fader_rebalance_mode(
+            session.config.get("fader_rebalance_mode", FADER_REBALANCE_P95)
+            if raw_mode is None else raw_mode
+        ),
+        outlier_headroom_db=_finite_float(
+            session.config.get("fader_outlier_headroom_db", 2.0)
+            if raw_out_hr is None else raw_out_hr,
+            2.0,
+        ),
+        outlier_relax_enabled=bool(
+            session.config.get("fader_rebalance_outlier_relax", True)
+            if raw_relax is None else raw_relax
+        ),
+        strict_bus_relaxation=bool(
+            session.config.get("fader_strict_bus_relaxation", False)
+            if raw_strict is None else raw_strict
+        ),
+        solver_mode=eff_solver,
+        anchor=anchor,
+    )
+
+
 def apply_group_gains(
     session: SessionContext,
     *,
     linked_groups: Collection[str] | None,
     headroom_db: float,
     anchor: str | None,
+    headroom_mode: str | None = None,
     rebalance_mode: str | None = None,
     outlier_headroom_db: float | None = None,
     allow_outlier_relax: bool | None = None,
+    strict_bus_relaxation: bool | None = None,
+    solver_mode: str | None = None,
     allow_disk_reload: bool = True,
 ) -> None:
-    """Recompute linked group gains, robust DAW headroom rebalance, and named fader anchor."""
+    """Recompute linked group gains, DAW-aware fader placement, and named fader anchor."""
     if linked_groups is not None:
         session.config["_gain_linked_groups"] = set(linked_groups)
-    ceiling = _finite_float(session.config.get("_fader_ceiling_db"), 12.0)
-    eff_mode = normalize_fader_rebalance_mode(
-        session.config.get("fader_rebalance_mode", FADER_REBALANCE_P95)
-        if rebalance_mode is None else rebalance_mode
-    )
-    eff_out_hr = _finite_float(
-        session.config.get("fader_outlier_headroom_db", 2.0)
-        if outlier_headroom_db is None else outlier_headroom_db,
-        2.0,
-    )
-    eff_relax = bool(
-        session.config.get("fader_rebalance_outlier_relax", True)
-        if allow_outlier_relax is None else allow_outlier_relax
-    )
     gs_mode = session.effective_gain_staging_mode()
     if gs_mode == GAIN_STAGING_OFF:
         for proc in session.processors:
@@ -626,27 +874,34 @@ def apply_group_gains(
         return
 
     preserve_balance = gs_mode == GAIN_STAGING_PRESERVE_MIX
+    ovr = {
+        "headroom_mode": headroom_mode,
+        "rebalance_mode": rebalance_mode,
+        "outlier_headroom_db": outlier_headroom_db,
+        "allow_outlier_relax": allow_outlier_relax,
+        "strict_bus_relaxation": strict_bus_relaxation,
+        "solver_mode": solver_mode,
+    }
     for proc in session.processors:
         eligible, groups = _collect_eligible_for_processor(
             session, proc.id, linked_groups=linked_groups,
             preserve_balance=preserve_balance, allow_disk_reload=allow_disk_reload,
         )
         _apply_linked_group_gains(proc.id, groups, allow_disk_reload=allow_disk_reload)
+        opts = _resolve_apply_options(session, proc.id, headroom_db, anchor, ovr)
         if preserve_balance:
-            opts = _RebalanceOptions(
-                proc_id=proc.id, ceiling=ceiling, headroom_db=headroom_db,
-                rebalance_mode=eff_mode, outlier_headroom_db=eff_out_hr,
-                outlier_relax_enabled=eff_relax, anchor=anchor,
-            )
             summary = _rebalance_and_anchor(eligible, linked_groups, session, opts)
         else:
             for _, result in eligible:
                 result.data["fader_offset"] = 0.0
             summary = GainStagingSummary(
                 fader_rebalance_shift=0.0, anchor_offset=0.0, balance_preserved=False,
-                gain_staging_enabled=True, rebalance_mode=eff_mode,
-                outlier_relax_enabled=eff_relax, outlier_headroom_db=max(0.0, eff_out_hr),
-                fader_ceiling_db=max(0.0, ceiling), headroom_db=max(0.0, _finite_float(headroom_db, 0.0)),
+                gain_staging_enabled=True, headroom_mode=opts.headroom_mode,
+                rebalance_mode=opts.rebalance_mode, outlier_relax_enabled=opts.outlier_relax_enabled,
+                strict_bus_relaxation=opts.strict_bus_relaxation, solver_mode=opts.solver_mode,
+                outlier_headroom_db=max(0.0, opts.outlier_headroom_db),
+                fader_ceiling_db=max(0.0, opts.ceiling),
+                headroom_db=max(0.0, _finite_float(headroom_db, 0.0)),
             )
         session.gain_staging[proc.id] = summary
         session.config[f"_fader_rebalance_{proc.id}"] = summary.fader_rebalance_shift

@@ -1045,6 +1045,28 @@ def _patch_route_processor_gain(route_el: ET.Element, proc_type: str, ctrl_name:
     return False
 
 
+def _patch_ardour_leaf_region_gains(root: ET.Element, route_el: ET.Element, region_gain_db: float) -> None:
+    """Update ``scale-amplitude`` on all ``<Region>`` children of *route_el*'s playlist."""
+    pls = root.find("Playlists")
+    if pls is None:
+        return
+    pl_id = (route_el.get("audio-playlist") or "").strip()
+    route_id = (route_el.get("id") or "").strip()
+    pl_name = (route_el.get("playlist") or "").strip()
+    if not (pl_id or route_id or pl_name):
+        return
+    scale_str = f"{db_to_linear_ardour(clamp_ardour_region_gain_db(region_gain_db)):.12g}"
+    for pl in pls.findall("Playlist"):
+        matched = (
+            (bool(pl_id) and (pl.get("id") or "").strip() == pl_id)
+            or (bool(route_id) and (pl.get("orig-track-id") or "").strip() == route_id)
+            or (bool(pl_name) and (pl.get("name") or "").strip() == pl_name)
+        )
+        if matched:
+            for reg in pl.findall("Region"):
+                reg.set("scale-amplitude", scale_str)
+
+
 def apply_ardour_bus_and_leaf_staging(
     root: ET.Element,
     *,
@@ -1052,11 +1074,13 @@ def apply_ardour_bus_and_leaf_staging(
     recommended_trims: Mapping[str, float],
     recommended_faders: Mapping[str, float],
     leaf_fader_updates: Mapping[str, float],
+    leaf_trim_updates: Mapping[str, float] | None = None,
+    leaf_region_gain_updates: Mapping[str, float] | None = None,
     apply_trim_gain: bool = True,
     fader_ceiling_db: float = ARDOUR_DEFAULT_FADER_CEILING_DB,
     current_routes: Mapping[str, tuple[float, bool, float]] | None = None,
 ) -> tuple[list[tuple[str, float, bool, str]], list[tuple[str, float]]]:
-    """Patch bus Input Trim, bus Amp faders, and leaf convergence faders directly on *root*."""
+    """Patch bus Input Trim, bus Amp faders, and leaf pre-gains/faders directly on *root*."""
     routes_el = root.find("Routes")
     if routes_el is None:
         return [], []
@@ -1072,7 +1096,7 @@ def apply_ardour_bus_and_leaf_staging(
             continue
         trim_db = clamp_ardour_trim_db(raw_trim) if apply_trim_gain else 0.0
         cur_trim, cur_active, _cur_fdr = cur_map.get(rid, (0.0, True, 0.0))
-        if cur_active and abs(trim_db - cur_trim) < 0.05:
+        if cur_active and abs(trim_db - cur_trim) < 1e-4:
             trim_log.append((bname, trim_db, True, "Input Trim"))
             continue
         ok = _patch_route_processor_gain(r_el, "trim", "trimcontrol", trim_db, activate=True)
@@ -1085,17 +1109,30 @@ def apply_ardour_bus_and_leaf_staging(
             continue
         fdb = clamp_ardour_fader_db(raw_fader, ceiling_db=fader_ceiling_db)
         _ct, _ca, cur_fdr = cur_map.get(rid, (0.0, True, 0.0))
-        if abs(fdb - cur_fdr) >= 0.05:
-            if _patch_route_processor_gain(r_el, "amp", "gaincontrol", fdb):
-                fader_log.append((bname, fdb))
+        if abs(fdb - cur_fdr) >= 1e-4 and _patch_route_processor_gain(r_el, "amp", "gaincontrol", fdb):
+            fader_log.append((bname, fdb))
+
+    failed_leaf_rids: set[str] = set()
+    for rid, raw_trim in (leaf_trim_updates or {}).items():
+        r_el = by_rid.get(rid)
+        if r_el is not None:
+            if not _patch_route_processor_gain(r_el, "trim", "trimcontrol", clamp_ardour_trim_db(raw_trim), activate=True):
+                failed_leaf_rids.add(rid)
+
+    for rid, raw_rg in (leaf_region_gain_updates or {}).items():
+        r_el = by_rid.get(rid)
+        if r_el is not None:
+            _patch_ardour_leaf_region_gains(root, r_el, raw_rg)
 
     for rid, raw_fader in leaf_fader_updates.items():
+        if rid in failed_leaf_rids:
+            continue
         r_el = by_rid.get(rid)
         if r_el is None:
             continue
         fdb = clamp_ardour_fader_db(raw_fader, ceiling_db=fader_ceiling_db)
         _ct, _ca, cur_fdr = cur_map.get(rid, (0.0, True, 0.0))
-        if abs(fdb - cur_fdr) >= 0.05:
+        if abs(fdb - cur_fdr) >= 1e-4:
             _patch_route_processor_gain(r_el, "amp", "gaincontrol", fdb)
 
     return trim_log, fader_log

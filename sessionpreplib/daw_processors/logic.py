@@ -15,6 +15,7 @@ from typing import Any
 from ..daw_processor import DawProcessor, StageProgress
 from ..models import DawCommand, DawCommandResult, LogicDawState, ParamSpec, SessionContext, TrackContext
 from ..signal_flow import (
+    GAIN_MODE_CLIP_AND_FADER,
     GAIN_MODE_TRIM_AND_FADER,
     GAIN_MODE_TRIM_UNITY,
     MixerSession,
@@ -74,6 +75,7 @@ from .logic_writer import (
     commit_logicx_bundle_atomic,
     find_clean_placeholder_oids,
     hide_and_power_off_tracks,
+    patch_track_regions_gain_db,
     reuse_audio_track,
     seed_used_media_names,
     set_channel_fader_db,
@@ -322,6 +324,8 @@ class LogicDawProcessor(DawProcessor):
             new_state["track_order"] = track_order
         if isinstance(prev.get("bus_fader_overrides"), dict) and prev["bus_fader_overrides"]:
             new_state["bus_fader_overrides"] = dict(prev["bus_fader_overrides"])
+        if isinstance(prev.get("bus_outlier_overrides"), dict) and prev["bus_outlier_overrides"]:
+            new_state["bus_outlier_overrides"] = dict(prev["bus_outlier_overrides"])
         if isinstance(prev.get("strip_overrides"), dict) and prev["strip_overrides"]:
             new_state["strip_overrides"] = dict(prev["strip_overrides"])
         session.daw_state[self.id] = dict(new_state)
@@ -356,6 +360,7 @@ class LogicDawProcessor(DawProcessor):
         cfg = session.config or {}
         l_state = session.daw_state.get(self.id, {})
         overrides = l_state.get("bus_fader_overrides")
+        bus_out_ovr = l_state.get("bus_outlier_overrides")
         raw_method = cfg.get("logic_track_gain_method")
         if raw_method is None:
             raw_method = cfg.get("logic_gain_mode")
@@ -372,6 +377,7 @@ class LogicDawProcessor(DawProcessor):
             apply_track_colors=bool(cfg.get("logic_apply_track_colors", True)),
             fader_ceiling_db=float(self.fader_ceiling_db),
             bus_fader_overrides=dict(overrides) if isinstance(overrides, dict) else None,
+            bus_outlier_overrides=dict(bus_out_ovr) if isinstance(bus_out_ovr, dict) else None,
         )
 
     def _effective_strip_settings(
@@ -709,8 +715,10 @@ class LogicDawProcessor(DawProcessor):
             r.track_name.lower(): (r.plan.clip_gain_db, r.plan.fader_db, r.plan.baked_gain_db, r.plan.trim_gain_db)
             for r in records
         }
+        leaf_tracks = {r.track_name: r.out_tc for r in records}
         return run_logic_signal_flow(
-            mmap, session, leaf_entries, leaf_gains, opts, progress_cb=progress_cb, cancel_cb=cancel_cb
+            mmap, session, leaf_entries, leaf_gains, opts,
+            leaf_tracks=leaf_tracks, progress_cb=progress_cb, cancel_cb=cancel_cb,
         )
 
     # ── Transfer Execution (Atomic .logicx Package Creation) ───────────
@@ -1103,19 +1111,23 @@ class LogicDawProcessor(DawProcessor):
         mmap = logic_to_mixer_session(data, sample_rate=project_sr, apply_trim_gain=opts.apply_trim_gain)
         leaf_entries: dict[str, tuple[str, TrackStagingPlan]] = {}
         leaf_gains: dict[str, tuple[float, float, float, float]] = {}
+        leaf_tracks: dict[str, TrackContext] = {}
         for item in placed:
             if item.regions_created <= 0:
                 continue
             cur_owner = live_bmap.get(item.object_id, item.owner)
-            mname = mmap.owner_to_track_name.get(cur_owner, item.rec.track_name).lower()
+            mname_raw = mmap.owner_to_track_name.get(cur_owner, item.rec.track_name)
+            mname = mname_raw.lower()
             leaf_entries[mname] = (item.rec.plan.filepath, item.rec.plan)
             leaf_gains[mname] = (
                 item.rec.plan.clip_gain_db, item.rec.plan.fader_db,
                 item.rec.plan.baked_gain_db, item.rec.plan.trim_gain_db,
             )
+            leaf_tracks[mname_raw] = item.rec.out_tc
         sf_cb = progress.sub_callback(0.66, 0.88, prefix="Computing Signal Flow: ") if progress is not None else None
         graph = run_logic_signal_flow(
-            mmap, session, leaf_entries, leaf_gains, opts, strict_slot_a=True, progress_cb=sf_cb,
+            mmap, session, leaf_entries, leaf_gains, opts,
+            leaf_tracks=leaf_tracks, strict_slot_a=True, progress_cb=sf_cb,
         )
         if progress is not None:
             progress.emit(0.90, "Applying bus trims and faders\u2026")
@@ -1135,11 +1147,25 @@ class LogicDawProcessor(DawProcessor):
 
         final_faders: dict[str, float] = {}
         live_bmap_after = bound_channels(data)
+        is_v13 = graph.solver_mode == "v13"
+        allow_conv = opts.gain_mode in (GAIN_MODE_TRIM_AND_FADER, GAIN_MODE_CLIP_AND_FADER)
         for item in placed:
             cur_owner = live_bmap_after.get(item.object_id, item.owner)
             mname = mmap.owner_to_track_name.get(live_bmap.get(item.object_id, item.owner), item.rec.track_name)
             node = graph.nodes.get(mname)
-            if node is not None and abs(node.recommended_fader_db - item.rec.plan.fader_db) >= 0.05:
+            eps = 1e-4 if (is_v13 and allow_conv and abs(item.rec.plan.baked_gain_db) < 1e-9) else 0.05
+            trim_failed = False
+            if node is not None and is_v13 and allow_conv:
+                stereo = bool(item.rec.out_tc.channels and item.rec.out_tc.channels >= 2)
+                if opts.insert_track_trim and opts.apply_trim_gain and abs(node.leaf_trim_db - item.rec.plan.trim_gain_db) >= eps:
+                    data, ok_tr = apply_slot1_utility_gain(data, cur_owner, node.leaf_trim_db, stereo=stereo, object_id=item.object_id)
+                    if not ok_tr:
+                        trim_failed = True
+                elif (not opts.insert_track_trim) and abs(item.rec.plan.baked_gain_db) < 1e-9 and int(round(node.clip_gain_db)) != int(round(item.rec.plan.clip_gain_db)):
+                    data = patch_track_regions_gain_db(
+                        data, item.rec.track_name, int(round(node.clip_gain_db)), object_id=item.object_id,
+                    )
+            if node is not None and not trim_failed and abs(node.recommended_fader_db - item.rec.plan.fader_db) >= eps:
                 data = set_channel_fader_db(data, cur_owner, node.recommended_fader_db, ceiling_db=opts.fader_ceiling_db)
                 final_faders[item.rec.entry_id] = node.recommended_fader_db
             else:
@@ -1198,8 +1224,16 @@ class LogicDawProcessor(DawProcessor):
                 session.daw_command_log.extend(results)
                 return results
             if graph is not None:
-                session.daw_state.setdefault(self.id, {})["signal_flow"] = graph.to_dict()
-            self._append_transfer_results(results, placed, final_faders, hidden_names, clip_warnings, output_path)
+                sf_dict = graph.to_dict()
+                from .export_readback import attach_export_readback_to_signal_flow
+
+                attach_export_readback_to_signal_flow(
+                    "logic", str(dest), sf_dict, leaf_uses_trim=(opts.insert_track_trim and opts.apply_trim_gain),
+                )
+                session.daw_state.setdefault(self.id, {})["signal_flow"] = sf_dict
+            self._append_transfer_results(
+                results, placed, final_faders, hidden_names, clip_warnings, output_path, graph=graph, opts=opts,
+            )
             progress.emit(1.0, f"Saved {dest.name}")
         except Exception as exc:
             for r in results:
@@ -1311,7 +1345,12 @@ class LogicDawProcessor(DawProcessor):
         hidden_names: list[str],
         clip_warnings: list[tuple[str, float]],
         output_path: str,
+        *,
+        graph: SignalFlowGraph | None = None,
+        opts: LogicStageOptions | None = None,
     ) -> None:
+        is_v13 = graph is not None and graph.solver_mode == "v13"
+        uses_trim = bool(opts is not None and opts.insert_track_trim and opts.apply_trim_gain)
         for item in placed:
             rec = item.rec
             fader_out = final_faders.get(rec.entry_id, rec.plan.fader_db)
@@ -1319,9 +1358,15 @@ class LogicDawProcessor(DawProcessor):
                 DawCommand("add_track", rec.entry_id, {"folder": rec.folder_name, "fader_db": fader_out}),
                 True,
             ))
-            if abs(rec.plan.clip_gain_db) >= 0.5:
+            nd = graph.nodes.get(rec.track_name) if (is_v13 and graph is not None) else None
+            cg_val = (
+                nd.clip_gain_db
+                if (nd is not None and not uses_trim and abs(rec.plan.baked_gain_db) < 1e-9)
+                else rec.plan.clip_gain_db
+            )
+            if abs(cg_val) >= 0.5:
                 results.append(DawCommandResult(
-                    DawCommand("set_region_gain", rec.track_name, {"region_gain_db": int(round(rec.plan.clip_gain_db))}),
+                    DawCommand("set_region_gain", rec.track_name, {"region_gain_db": int(round(cg_val))}),
                     True,
                 ))
             if rec.strip_res is not None:

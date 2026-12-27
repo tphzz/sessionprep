@@ -322,7 +322,9 @@ def test_transfer_end_to_end_routes_stages_and_groups(tmp_path, monkeypatch):
     patched = PtxSession.from_file(state["reopened"][0])
     assert patched.track_by_name("Kick").input_path is None
     assert patched.clips[0].gain_db == pytest.approx(6.0, abs=0.02)
-    assert patched.track_by_name("Kick").volume_db == -6.0
+    sf_kick = session.daw_state[processor.id]["signal_flow"]["nodes"]["Kick"]
+    assert patched.track_by_name("Kick").volume_db == pytest.approx(sf_kick["recommended_fader_db"], abs=0.1)
+    assert patched.track_by_name("Kick").volume_db == pytest.approx(0.0, abs=0.1)
     assert patched.group_by_name("KIK").vca_track_name == "KIK-VCA"
     assert patched.track_by_name("KIK-VCA").vca_group_name == "KIK"
 

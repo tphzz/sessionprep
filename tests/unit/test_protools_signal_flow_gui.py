@@ -310,10 +310,10 @@ def test_signal_flow_panel_states_and_table_formatting(qapp):
             if panel.table.item(r, 0) is not None
         }
         assert "Kick" in row_by_name
-        assert panel.table.item(row_by_name["cKIK"], 5).text() == "-3.5 dB (fixed)"
-        assert "+4.5 dB (TC)" in panel.table.item(row_by_name["cBAS"], 3).text()
-        assert panel.table.item(row_by_name["cBAS"], 7).text() == "0.0 \u2713"
-        assert "Slot A TrackControl: +4.5 dB" in panel.table.item(row_by_name["cBAS"], 9).text()
+        assert panel.table.item(row_by_name["cKIK"], 6).text() == "-3.5 dB (fixed)"
+        assert "+4.5 dB (TC)" in panel.table.item(row_by_name["cBAS"], 4).text()
+        assert panel.table.item(row_by_name["cBAS"], 8).text() == "0.0 \u2713"
+        assert "Slot A TrackControl: +4.5 dB" in panel.table.item(row_by_name["cBAS"], 10).text()
         assert "RYT-PA" not in row_by_name
         # Clicking a row opens contextual Path bar; clicking x dismisses & clears selection
         panel.table.selectRow(row_by_name["cBAS"])
@@ -323,7 +323,7 @@ def test_signal_flow_panel_states_and_table_formatting(qapp):
 
         opt = QStyleOptionViewItem()
         opt.state |= QStyle.StateFlag.State_Selected
-        panel.table.itemDelegate().initStyleOption(opt, panel.table.model().index(row_by_name["cBAS"], 3))
+        panel.table.itemDelegate().initStyleOption(opt, panel.table.model().index(row_by_name["cBAS"], 4))
         assert opt.palette.color(opt.palette.ColorRole.Text).name().lower() == "#ffffff"
         assert opt.palette.color(opt.palette.ColorRole.HighlightedText).name().lower() == "#ffffff"
     finally:
@@ -394,7 +394,7 @@ def test_signal_flow_panel_overrides_blocked_slot_a_and_staging_disabled(qapp):
         assert panel.reset_all_btn.isEnabled()
         assert panel._balance_btn is not None and panel._balance_btn.isVisible()
         mix_row = next(r for r in range(panel.table.rowCount()) if panel.table.item(r, 0) and panel.table.item(r, 0).text() == "MIX 1")
-        override_cell = panel.table.cellWidget(mix_row, 5)
+        override_cell = panel.table.cellWidget(mix_row, 6)
         assert override_cell is not None and override_cell.objectName() == "overrideCell"
         assert panel._spin_by_bus["MIX 1"].accessibleName() == "MIX 1 target fader (dB)"
 
@@ -403,8 +403,8 @@ def test_signal_flow_panel_overrides_blocked_slot_a_and_staging_disabled(qapp):
         graph["balance_validation"]["summary"] = "Slot A blocked on MIX 1 (1 bus)"
         panel.show_graph(graph, staging_enabled=True)
         blk_row = next(r for r in range(panel.table.rowCount()) if panel.table.item(r, 0) and panel.table.item(r, 0).text() == "MIX 1")
-        assert panel.table.item(blk_row, 3).text() == "SLOT A BLOCKED"
-        assert panel.table.item(blk_row, 7).text() == "BLOCKED"
+        assert panel.table.item(blk_row, 4).text() == "SLOT A BLOCKED"
+        assert panel.table.item(blk_row, 8).text() == "BLOCKED"
         graph["nodes"]["MIX 1"].pop("slot_a_blocked_error")
         graph["balance_validation"]["status"] = "verified"
 
@@ -417,10 +417,10 @@ def test_signal_flow_panel_overrides_blocked_slot_a_and_staging_disabled(qapp):
             for r in range(panel.table.rowCount())
             if panel.table.item(r, 0) is not None
         }
-        assert panel.table.item(row_by_name_off["Master"], 5).text() == "0.0 dB (fixed)"
-        assert "(staging off)" in panel.table.item(row_by_name_off["KIK"], 5).text()
-        assert "(staging off)" in panel.table.item(row_by_name_off["MIX 1"], 5).text()
-        assert "Slot A TrackControl" not in panel.table.item(row_by_name_off["cBAS"], 8).text()
+        assert panel.table.item(row_by_name_off["Master"], 6).text() == "0.0 dB (fixed)"
+        assert "(staging off)" in panel.table.item(row_by_name_off["KIK"], 6).text()
+        assert "(staging off)" in panel.table.item(row_by_name_off["MIX 1"], 6).text()
+        assert "Slot A TrackControl" not in panel.table.item(row_by_name_off["cBAS"], 10).text()
     finally:
         _close_panel(panel, qapp)
 
@@ -606,8 +606,8 @@ def test_setup_table_clip_gain_baked_display_and_gain_modes(qapp, tmp_path):
     }
     sf_panel.set_daw_context("protools", gain_mode="clip_gain_and_fader")
     sf_panel.show_graph(base_graph, staging_enabled=True)
-    assert sf_panel.table.item(1, 3).text() == "+6.0 dB (CG)"
-    assert sf_panel.table.item(1, 5).text() == "-6.0 dB (fixed)"
+    assert sf_panel.table.item(1, 4).text() == "+6.0 dB (CG)"
+    assert sf_panel.table.item(1, 6).text() == "-6.0 dB (fixed)"
 
     off_graph = {
         **base_graph,
@@ -615,17 +615,17 @@ def test_setup_table_clip_gain_baked_display_and_gain_modes(qapp, tmp_path):
         "nodes": {"Kick": {**base_graph["nodes"]["Kick"], "clip_gain_db": 0.0, "recommended_fader_db": 0.0, "net_gain_delta_db": 0.0}},
     }
     sf_panel.show_graph(off_graph, staging_enabled=True)
-    assert sf_panel.table.item(1, 1).text() == "\u2014"
-    assert sf_panel.table.item(1, 3).text() == "0.0 dB"
-    assert sf_panel.table.item(1, 5).text() == "0.0 dB (fixed)"
+    assert sf_panel.table.item(1, 2).text() == "\u2014"
+    assert sf_panel.table.item(1, 4).text() == "0.0 dB"
+    assert sf_panel.table.item(1, 6).text() == "0.0 dB (fixed)"
 
     baked_graph = {
         **base_graph,
         "nodes": {"Kick": {**base_graph["nodes"]["Kick"], "clip_gain_db": 0.0, "baked_gain_db": 6.0, "pre_insert_peak_db": -6.0, "recommended_fader_db": -6.0}},
     }
     sf_panel.show_graph(baked_graph, staging_enabled=True)
-    assert sf_panel.table.item(1, 3).text() == "0.0 dB (baked)"
-    assert sf_panel.table.item(1, 5).text() == "-6.0 dB (fixed)"
+    assert sf_panel.table.item(1, 4).text() == "0.0 dB (baked)"
+    assert sf_panel.table.item(1, 6).text() == "-6.0 dB (fixed)"
 
     shifted_graph = {
         **base_graph,
@@ -633,8 +633,8 @@ def test_setup_table_clip_gain_baked_display_and_gain_modes(qapp, tmp_path):
         "nodes": {"Kick": {**base_graph["nodes"]["Kick"], "recommended_fader_db": -9.5, "net_gain_delta_db": -3.5}},
     }
     sf_panel.show_graph(shifted_graph, staging_enabled=True)
-    assert sf_panel.table.item(1, 5).text() == "-9.5 dB (fixed)"
-    assert "headroom shift" in sf_panel.table.item(1, 5).toolTip()
+    assert sf_panel.table.item(1, 6).text() == "-9.5 dB (fixed)"
+    assert "headroom shift" in sf_panel.table.item(1, 6).toolTip()
 
 
 def test_signal_flow_controller_async_compute_cancel_overrides_and_stale(qapp, tmp_path, monkeypatch):

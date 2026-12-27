@@ -15,6 +15,7 @@ from ..daw_processor import DawProcessor, StageProgress
 from ..file_io import atomic_writer
 from ..models import DawCommand, DawCommandResult, ParamSpec, ReaperDawState, SessionContext, TrackContext
 from ..signal_flow import (
+    GAIN_MODE_CLIP_AND_FADER,
     GAIN_MODE_TRIM_AND_FADER,
     GAIN_MODE_TRIM_UNITY,
     SignalFlowGraph,
@@ -210,6 +211,48 @@ def _build_rpp_item_chunk(spec: _ReaperItemSpec) -> RppChunk:
             ),
         ],
     )
+
+
+def _patch_rpp_track_item_gains(chunk: RppChunk, item_gain_db: float) -> None:
+    """Update ``VOLPAN`` amplitude on every child ``<ITEM>`` chunk of a REAPER track."""
+    amp_str = f"{db_to_reaper_amp(item_gain_db):.14f}"
+    for item in chunk.find_chunks("ITEM"):
+        line = item.find_line("VOLPAN")
+        if line is None:
+            continue
+        toks = line.tokens
+        rest = toks[2:] if len(toks) >= 2 else ["0", "1", "-1"]
+        line.raw = format_rpp_tokens(["VOLPAN", amp_str, *rest])
+
+
+def _reconcile_reaper_leaf_staging(
+    leaf_by_uid: Mapping[str, tuple[RppChunk, _ReaperLeafRecord]],
+    mixer_name_by_uid: Mapping[str, str],
+    graph: SignalFlowGraph,
+    opts: ReaperStageOptions,
+    donors: Any,
+) -> dict[str, float]:
+    final_faders: dict[str, float] = {}
+    is_v13 = graph.solver_mode == "v13"
+    allow_conv = opts.gain_mode in (GAIN_MODE_TRIM_AND_FADER, GAIN_MODE_CLIP_AND_FADER)
+    for uid, (chunk, rec) in leaf_by_uid.items():
+        mname = mixer_name_by_uid.get(uid, rec.track_name)
+        node = graph.nodes.get(mname)
+        eps = 1e-4 if (is_v13 and allow_conv and abs(rec.plan.baked_gain_db) < 1e-9) else 0.05
+        trim_failed = False
+        if node is not None and is_v13 and allow_conv:
+            if opts.insert_track_trim and opts.apply_trim_gain and abs(node.leaf_trim_db - rec.plan.trim_gain_db) >= eps:
+                tr_res = apply_reaper_slot1_trim(chunk, node.leaf_trim_db, preferred_plugin=opts.trim_plugin, donors=donors)
+                if not tr_res.get("gain_applied"):
+                    trim_failed = True
+            elif (not opts.insert_track_trim) and abs(rec.plan.baked_gain_db) < 1e-9 and abs(node.clip_gain_db - rec.plan.clip_gain_db) >= eps:
+                _patch_rpp_track_item_gains(chunk, node.clip_gain_db)
+        if node is not None and not trim_failed and abs(node.recommended_fader_db - rec.plan.fader_db) >= eps:
+            set_track_fader_db(chunk, node.recommended_fader_db)
+            final_faders[rec.entry_id] = node.recommended_fader_db
+        else:
+            final_faders[rec.entry_id] = rec.plan.fader_db
+    return final_faders
 
 
 def _build_rpp_track_chunk(
@@ -1233,6 +1276,8 @@ class ReaperDawProcessor(DawProcessor):
             new_state["track_order"] = track_order
         if isinstance(prev.get("bus_fader_overrides"), dict) and prev["bus_fader_overrides"]:
             new_state["bus_fader_overrides"] = dict(prev["bus_fader_overrides"])
+        if isinstance(prev.get("bus_outlier_overrides"), dict) and prev["bus_outlier_overrides"]:
+            new_state["bus_outlier_overrides"] = dict(prev["bus_outlier_overrides"])
         if isinstance(prev.get("strip_overrides"), dict) and prev["strip_overrides"]:
             new_state["strip_overrides"] = dict(prev["strip_overrides"])
         session.daw_state[self.id] = dict(new_state)
@@ -1268,6 +1313,7 @@ class ReaperDawProcessor(DawProcessor):
         cfg = session.config or {}
         r_state = session.daw_state.get(self.id, {})
         overrides = r_state.get("bus_fader_overrides")
+        bus_out_ovr = r_state.get("bus_outlier_overrides")
         raw_method = cfg.get("reaper_track_gain_method")
         if raw_method is None:
             raw_method = cfg.get("reaper_gain_mode")
@@ -1284,6 +1330,7 @@ class ReaperDawProcessor(DawProcessor):
             apply_track_colors=bool(cfg.get("reaper_apply_track_colors", True)),
             fader_ceiling_db=float(self.fader_ceiling_db),
             bus_fader_overrides=dict(overrides) if isinstance(overrides, dict) else None,
+            bus_outlier_overrides=dict(bus_out_ovr) if isinstance(bus_out_ovr, dict) else None,
         )
 
     def _effective_strip_settings(
@@ -1559,17 +1606,20 @@ class ReaperDawProcessor(DawProcessor):
         mixer_name_by_uid = {uid: nm for nm, uid in mmap.track_uid_by_name.items()}
         leaf_entries: dict[str, tuple[str, TrackStagingPlan]] = {}
         leaf_gains: dict[str, tuple[float, float, float, float]] = {}
+        leaf_tracks: dict[str, TrackContext] = {}
         for uid, (_chunk, rec) in leaf_by_uid.items():
             if rec.media_rel_path is None:
                 continue
-            mname = mixer_name_by_uid.get(uid, rec.track_name).lower()
+            mname_raw = mixer_name_by_uid.get(uid, rec.track_name)
+            mname = mname_raw.lower()
             leaf_entries[mname] = (rec.plan.filepath, rec.plan)
             leaf_gains[mname] = (
                 rec.plan.clip_gain_db, rec.plan.fader_db, rec.plan.baked_gain_db, rec.plan.trim_gain_db,
             )
+            leaf_tracks[mname_raw] = rec.out_tc
         graph = run_reaper_signal_flow(
             mmap, session, leaf_entries, leaf_gains, opts,
-            strict_slot_a=strict_slot_a, progress_cb=progress_cb, cancel_cb=cancel_cb,
+            leaf_tracks=leaf_tracks, strict_slot_a=strict_slot_a, progress_cb=progress_cb, cancel_cb=cancel_cb,
         )
         failed_bus_names: set[str] = set()
         if opts.apply_trim_gain:
@@ -1602,15 +1652,7 @@ class ReaperDawProcessor(DawProcessor):
             if chunk is not None:
                 set_track_fader_db(chunk, fader_db)
                 results.append(DawCommandResult(DawCommand("set_fader", bname, {"fader_db": fader_db}), True))
-        final_faders: dict[str, float] = {}
-        for uid, (chunk, rec) in leaf_by_uid.items():
-            mname = mixer_name_by_uid.get(uid, rec.track_name)
-            node = graph.nodes.get(mname)
-            if node is not None and abs(node.recommended_fader_db - rec.plan.fader_db) >= 0.05:
-                set_track_fader_db(chunk, node.recommended_fader_db)
-                final_faders[rec.entry_id] = node.recommended_fader_db
-            else:
-                final_faders[rec.entry_id] = rec.plan.fader_db
+        final_faders = _reconcile_reaper_leaf_staging(leaf_by_uid, mixer_name_by_uid, graph, opts, mmap.donors)
         return graph, final_faders
 
     # ── Preview & Transfer ─────────────────────────────────────────────
@@ -1698,8 +1740,14 @@ class ReaperDawProcessor(DawProcessor):
                     staged_dir, path.parent, replace_existing=replace_existing, daw_label="REAPER",
                 )
             if asm.graph is not None:
-                session.daw_state.setdefault(self.id, {})["signal_flow"] = asm.graph.to_dict()
-            self._append_transfer_results(results, asm, str(path))
+                sf_dict = asm.graph.to_dict()
+                from .export_readback import attach_export_readback_to_signal_flow
+
+                attach_export_readback_to_signal_flow(
+                    "reaper", str(path), sf_dict, leaf_uses_trim=(opts.insert_track_trim and opts.apply_trim_gain),
+                )
+                session.daw_state.setdefault(self.id, {})["signal_flow"] = sf_dict
+            self._append_transfer_results(results, asm, str(path), opts=opts)
             progress.emit(1.0, f"Saved {path.name}")
         except Exception as exc:
             for r in results:
@@ -1715,16 +1763,27 @@ class ReaperDawProcessor(DawProcessor):
         results: list[DawCommandResult],
         asm: _ReaperAssemblyResult,
         output_path: str,
+        *,
+        opts: ReaperStageOptions | None = None,
     ) -> None:
+        graph = asm.graph
+        is_v13 = graph is not None and graph.solver_mode == "v13"
+        uses_trim = bool(opts is not None and opts.insert_track_trim and opts.apply_trim_gain)
         for rec in asm.records:
             fader_out = asm.final_faders.get(rec.entry_id, rec.plan.fader_db)
             results.append(DawCommandResult(
                 DawCommand("add_track", rec.entry_id, {"folder": rec.folder_name, "fader_db": fader_out}),
                 True,
             ))
-            if abs(rec.plan.clip_gain_db) >= 0.05:
+            nd = graph.nodes.get(rec.track_name) if (is_v13 and graph is not None) else None
+            cg_val = (
+                nd.clip_gain_db
+                if (nd is not None and not uses_trim and abs(rec.plan.baked_gain_db) < 1e-9)
+                else rec.plan.clip_gain_db
+            )
+            if abs(cg_val) >= 0.05:
                 results.append(DawCommandResult(
-                    DawCommand("set_item_gain", rec.track_name, {"item_gain_db": round(rec.plan.clip_gain_db, 1)}),
+                    DawCommand("set_item_gain", rec.track_name, {"item_gain_db": round(cg_val, 1)}),
                     True,
                 ))
             if rec.strip_res is not None:

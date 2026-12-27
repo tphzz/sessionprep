@@ -413,6 +413,7 @@ class LogicStageOptions:
     apply_track_colors: bool = True
     fader_ceiling_db: float = LOGIC_FADER_MAX_DB
     bus_fader_overrides: dict[str, float] | None = None
+    bus_outlier_overrides: dict[str, bool] | None = None
 
 
 @dataclass
@@ -1029,6 +1030,7 @@ def run_logic_signal_flow(
     leaf_gains: Mapping[str, tuple[float, float, float, float]],
     opts: LogicStageOptions,
     *,
+    leaf_tracks: Mapping[str, TrackContext] | None = None,
     strict_slot_a: bool = False,
     progress_cb: Callable[[int, int, str], None] | None = None,
     cancel_cb: Callable[[], bool] | None = None,
@@ -1038,7 +1040,8 @@ def run_logic_signal_flow(
     gs_mode = session.effective_gain_staging_mode()
     eff_mode = resolve_effective_gain_mode(normalize_logic_gain_mode(opts.gain_mode), gain_staging_mode=gs_mode)
     eff_stage = bool(opts.stage_bus_faders and session.gain_staging_enabled)
-    allow_conv = eff_stage and (
+    uses_trim = eff_mode in (GAIN_MODE_TRIM_AND_FADER, GAIN_MODE_TRIM_UNITY)
+    allow_conv = (
         eff_mode == GAIN_MODE_CLIP_AND_FADER
         or (eff_mode == GAIN_MODE_TRIM_AND_FADER and opts.insert_track_trim and opts.apply_trim_gain)
     )
@@ -1049,6 +1052,20 @@ def run_logic_signal_flow(
     else:
         eff_pan_db = float(opts.pan_law_db)
         eff_pan_comp = False
+    from ..signal_flow import (
+        build_session_leaf_metadata,
+        extract_session_leaf_metadata,
+        extract_session_phase3_specs,
+    )
+
+    if leaf_tracks is not None:
+        leaf_meta, anchor_leaf = build_session_leaf_metadata(session, leaf_tracks, uses_trim=uses_trim)
+    else:
+        leaf_meta, anchor_leaf = extract_session_leaf_metadata(session, leaf_gains, uses_trim=uses_trim)
+    stem_taps, strict_groups, dry_null_specs = extract_session_phase3_specs(session)
+    leaf_sigs = leaf_file_signatures_from_entries(leaf_entries)
+    leaf_filepaths = {k: fp for k, (fp, _pl) in leaf_entries.items() if fp} if leaf_sigs is not None else {}
+    leaf_q = 1.0 if eff_mode == GAIN_MODE_CLIP_AND_FADER else 0.0
     return build_signal_flow(
         mmap.mixer,
         None,
@@ -1064,8 +1081,16 @@ def run_logic_signal_flow(
             load_logic_leaf_audio(*leaf_entries[nm.lower()]) if nm.lower() in leaf_entries else None
         ),
         leaf_gains=dict(leaf_gains),
-        leaf_file_signatures=leaf_file_signatures_from_entries(leaf_entries),
+        leaf_file_signatures=leaf_sigs,
+        leaf_filepaths=leaf_filepaths,
         bus_fader_overrides=opts.bus_fader_overrides,
+        bus_outlier_overrides=opts.bus_outlier_overrides,
+        leaf_metadata=leaf_meta,
+        leaf_quant_step_db=leaf_q,
+        named_anchor_leaf=anchor_leaf,
+        stem_print_taps=stem_taps or None,
+        strict_groups=strict_groups or None,
+        dry_null_specs=dry_null_specs or None,
         progress_cb=progress_cb,
         cancel_cb=cancel_cb,
     )

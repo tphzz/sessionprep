@@ -21,6 +21,7 @@ from cprlib import (
     patch_channel_pre_gain,
     patch_channel_volume,
     patch_channels_mixer,
+    patch_event_gain,
     patch_mixer_scroll,
     set_window_view,
     verify_cpr_container,
@@ -368,7 +369,7 @@ def _collect_cubase_mixer_updates(
         trim_db = clamp_cubase_pre_gain_db(raw_trim) if apply_trim_gain else 0.0
         cur_pre = cur_map.get(ch_idx, (None, None))[0]
         cur_pre_val = 0.0 if cur_pre is None else float(cur_pre)
-        needs_write = not (ch_idx in cur_map and math.isfinite(cur_pre_val) and abs(trim_db - cur_pre_val) < 0.05)
+        needs_write = not (ch_idx in cur_map and math.isfinite(cur_pre_val) and abs(trim_db - cur_pre_val) < 1e-4)
         trim_ops.append((bname, ch_idx, raw_name, trim_db, needs_write))
 
     bus_fader_ops: list[tuple[str, int, str, float, bool]] = []
@@ -379,7 +380,7 @@ def _collect_cubase_mixer_updates(
             continue
         fdb = clamp_cubase_fader_db(raw_fader, ceiling_db=fader_ceiling_db)
         cur_vol = cur_map.get(ch_idx, (None, None))[1]
-        needs_write = cur_vol is None or not math.isfinite(cur_vol) or abs(fdb - float(cur_vol)) >= 0.05
+        needs_write = cur_vol is None or not math.isfinite(cur_vol) or abs(fdb - float(cur_vol)) >= 1e-4
         bus_fader_ops.append((bname, ch_idx, raw_name, fdb, needs_write))
 
     leaf_ops: list[tuple[int, str, float]] = []
@@ -389,7 +390,7 @@ def _collect_cubase_mixer_updates(
             continue
         fdb = clamp_cubase_fader_db(raw_fader, ceiling_db=fader_ceiling_db)
         cur_vol = cur_map.get(ch_idx, (None, None))[1]
-        if cur_vol is None or not math.isfinite(cur_vol) or abs(fdb - float(cur_vol)) >= 0.05:
+        if cur_vol is None or not math.isfinite(cur_vol) or abs(fdb - float(cur_vol)) >= 1e-4:
             leaf_ops.append((ch_idx, raw_name, fdb))
 
     return trim_ops, bus_fader_ops, leaf_ops
@@ -426,6 +427,23 @@ def _try_batch_cubase_mixer_patches(
         return None
 
 
+def _patch_cubase_leaf_clip_gains(
+    data: bytes,
+    leaf_event_gains: Sequence[tuple[str, int | None, int, float]],
+) -> bytes:
+    """Patch Event Volume Clip Gain across all placed events of updated v13 Cubase audio tracks."""
+    out = data
+    for track_name, track_index, clip_count, gain_db in leaf_event_gains:
+        clamped = clamp_cubase_clip_gain_db(gain_db)
+        for ev_idx in range(max(0, int(clip_count))):
+            try:
+                out = patch_event_gain(out, track_name, ev_idx, clamped, track_index=track_index)
+            except Exception as exc:
+                log.warning("Could not update Event Volume on Cubase track '%s' event %d: %s", track_name, ev_idx, exc)
+                break
+    return out
+
+
 def apply_cubase_bus_and_leaf_staging(
     cpr_bytes: bytes,
     *,
@@ -434,18 +452,26 @@ def apply_cubase_bus_and_leaf_staging(
     recommended_trims: Mapping[str, float],
     recommended_faders: Mapping[str, float],
     leaf_fader_updates: Mapping[int, float],
+    leaf_trim_updates: Mapping[int, float] | None = None,
+    leaf_event_gains: Sequence[tuple[str, int | None, int, float]] = (),
     apply_trim_gain: bool = True,
     fader_ceiling_db: float = CUBASE_DEFAULT_FADER_CEILING_DB,
     current_channels: Mapping[int, tuple[float | None, float | None]] | None = None,
 ) -> tuple[bytes, list[tuple[str, float, bool, str]], list[tuple[str, float]]]:
-    """Apply Signal Flow bus Pre-Gain, bus faders, and leaf convergence faders in-place."""
+    """Apply Signal Flow bus Pre-Gain, bus faders, and leaf pre-gains/faders in-place."""
     trim_ops, bus_fader_ops, leaf_ops = _collect_cubase_mixer_updates(
         channel_index_by_name, raw_name_by_index, recommended_trims, recommended_faders, leaf_fader_updates,
         apply_trim_gain=apply_trim_gain, fader_ceiling_db=fader_ceiling_db, cur_map=current_channels or {},
     )
+    for ch_idx, raw_trim in (leaf_trim_updates or {}).items():
+        rn = raw_name_by_index.get(ch_idx)
+        if rn:
+            trim_ops.append((rn, ch_idx, rn, clamp_cubase_pre_gain_db(raw_trim), True))
     batched = _try_batch_cubase_mixer_patches(cpr_bytes, trim_ops, bus_fader_ops, leaf_ops)
     if batched is not None:
-        trim_log = [(bname, trim_db, True, "Channel Pre-Gain") for bname, _i, _rn, trim_db, _nw in trim_ops]
+        if leaf_event_gains:
+            batched = _patch_cubase_leaf_clip_gains(batched, leaf_event_gains)
+        trim_log = [(bname, trim_db, True, "Channel Pre-Gain") for bname, _i, _rn, trim_db, _nw in trim_ops if bname in recommended_trims]
         fader_log = [(bname, fdb) for bname, _i, _rn, fdb, _nw in bus_fader_ops]
         return batched, trim_log, fader_log
 
@@ -453,17 +479,24 @@ def apply_cubase_bus_and_leaf_staging(
     trim_log = []
     fader_log = []
     failed_buses: set[str] = set()
+    failed_leaf_idxs: set[int] = set()
     for bname, ch_idx, raw_name, trim_db, needs_write in trim_ops:
+        is_bus = bname in recommended_trims
         if not needs_write:
-            trim_log.append((bname, trim_db, True, "Channel Pre-Gain"))
+            if is_bus:
+                trim_log.append((bname, trim_db, True, "Channel Pre-Gain"))
             continue
         try:
             data = patch_channel_pre_gain(data, raw_name, trim_db, channel_index=ch_idx)
-            trim_log.append((bname, trim_db, True, "Channel Pre-Gain"))
+            if is_bus:
+                trim_log.append((bname, trim_db, True, "Channel Pre-Gain"))
         except Exception as exc:
-            log.warning("Could not patch Pre-Gain on Cubase bus '%s' (idx %d): %s", bname, ch_idx, exc)
-            failed_buses.add(bname)
-            trim_log.append((bname, trim_db, False, "Channel Pre-Gain"))
+            log.warning("Could not patch Pre-Gain on Cubase channel '%s' (idx %d): %s", bname, ch_idx, exc)
+            if is_bus:
+                failed_buses.add(bname)
+                trim_log.append((bname, trim_db, False, "Channel Pre-Gain"))
+            else:
+                failed_leaf_idxs.add(ch_idx)
     for bname, ch_idx, raw_name, fdb, needs_write in bus_fader_ops:
         if bname in failed_buses:
             continue
@@ -471,7 +504,11 @@ def apply_cubase_bus_and_leaf_staging(
             data = patch_channel_volume(data, raw_name, fdb, channel_index=ch_idx)
         fader_log.append((bname, fdb))
     for ch_idx, raw_name, fdb in leaf_ops:
+        if ch_idx in failed_leaf_idxs:
+            continue
         data = patch_channel_volume(data, raw_name, fdb, channel_index=ch_idx)
+    if leaf_event_gains:
+        data = _patch_cubase_leaf_clip_gains(data, leaf_event_gains)
     return data, trim_log, fader_log
 
 

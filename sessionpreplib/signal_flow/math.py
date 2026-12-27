@@ -263,7 +263,7 @@ class ScaledContrib:
     mono_pan: tuple[float, float] | None = None
 
 
-def _stereo_pan_matrix(
+def stereo_pan_matrix(
     trk: MixerTrack,
     pan_law_db: float,
     *,
@@ -281,6 +281,9 @@ def _stereo_pan_matrix(
     ll, lr = pan_gains(pl, pan_law_db, compensated=compensated)
     rl, rr = pan_gains(pr, pan_law_db, compensated=compensated)
     return ll, lr, rl, rr
+
+
+_stereo_pan_matrix = stereo_pan_matrix
 
 
 def _accumulate_one_contrib(acc: np.ndarray, c: ScaledContrib, dst_mono: bool) -> None:
@@ -488,6 +491,9 @@ def _select_subblock_hop(window_samples: int, samplerate: int) -> int:
     return best
 
 
+select_subblock_hop = _select_subblock_hop
+
+
 def _sample_power_1d(blk: np.ndarray, stereo_mode: str, inv_scale: float) -> np.ndarray:
     """Compute per-sample squared power for a float64 block with optional pre-scaling."""
     if inv_scale != 1.0:
@@ -506,6 +512,9 @@ def _sample_power_1d(blk: np.ndarray, stereo_mode: str, inv_scale: float) -> np.
             sq /= blk.shape[1]
         return sq
     return np.square(blk.reshape(-1))
+
+
+sample_power_1d = _sample_power_1d
 
 
 def _hop_power_sums(buf: np.ndarray, hop: int, stereo_mode: str, inv_scale: float) -> np.ndarray:

@@ -24,6 +24,7 @@ from collections.abc import Callable
 from sessionpreplib.audio_utils import file_revision, legacy_patterns_to_regex
 from sessionpreplib.config import (
     FADER_REBALANCE_P100,
+    HEADROOM_MODE_CUSTOM,
     migrate_legacy_config,
     migrate_legacy_override,
     migrate_legacy_overrides,
@@ -60,9 +61,14 @@ from sessionpreplib.triage import deserialize_triage_map, serialize_triage_map
 # Version & migration table
 # ---------------------------------------------------------------------------
 
-CURRENT_VERSION: int = 12
+CURRENT_VERSION: int = 13
 
 LEGACY_P100_REBALANCE_BASELINE = "legacy_p100"
+LEGACY_V12_REBALANCE_BASELINE = "legacy_v12"
+VALID_REBALANCE_BASELINES: frozenset[str] = frozenset({
+    LEGACY_P100_REBALANCE_BASELINE,
+    LEGACY_V12_REBALANCE_BASELINE,
+})
 
 
 def _migrate_v7_processor_result(pr: dict[str, Any], orig_override: str | None) -> None:
@@ -150,6 +156,27 @@ def _migrate_v11_to_v12(d: dict) -> dict:
     return out
 
 
+def _migrate_v12_to_v13(d: dict) -> dict:
+    """Preserve exact legacy_p100 / legacy_v12 solver recall on v1-v12 sessions without dirtying Config."""
+    out = deepcopy(d)
+    out["version"] = 13
+    cfg = out.get("session_config")
+    analysis = cfg.get("analysis") if isinstance(cfg, dict) else None
+    existing_token = out.get("rebalance_baseline")
+    if existing_token == LEGACY_P100_REBALANCE_BASELINE:
+        if isinstance(analysis, dict):
+            analysis.setdefault("fader_headroom_mode", HEADROOM_MODE_CUSTOM)
+            analysis.setdefault("fader_strict_bus_relaxation", False)
+    else:
+        has_explicit_hm = isinstance(analysis, dict) and ("fader_headroom_mode" in analysis)
+        if not has_explicit_hm:
+            if isinstance(analysis, dict):
+                analysis.setdefault("fader_headroom_mode", HEADROOM_MODE_CUSTOM)
+                analysis.setdefault("fader_strict_bus_relaxation", False)
+            out["rebalance_baseline"] = LEGACY_V12_REBALANCE_BASELINE
+    return out
+
+
 # Each entry upgrades from key-version to key+1.
 _MIGRATIONS: dict[int, Callable[[dict], dict]] = {
     1: lambda d: {
@@ -198,6 +225,7 @@ _MIGRATIONS: dict[int, Callable[[dict], dict]] = {
         "version": 11,
     },
     11: _migrate_v11_to_v12,
+    12: _migrate_v12_to_v13,
 }
 
 
@@ -779,8 +807,11 @@ def serialize_session_state(data: dict) -> dict:
     }
     if "use_processed" in data and data["use_processed"] is not None:
         payload["use_processed"] = bool(data["use_processed"])
-    if data.get("rebalance_baseline") == LEGACY_P100_REBALANCE_BASELINE:
-        payload["rebalance_baseline"] = LEGACY_P100_REBALANCE_BASELINE
+    if data.get("rebalance_baseline") in VALID_REBALANCE_BASELINES:
+        payload["rebalance_baseline"] = data["rebalance_baseline"]
+    for opt_key in ("strict_phase_groups", "dry_null_config", "stem_print_taps"):
+        if data.get(opt_key):
+            payload[opt_key] = _make_json_safe(data[opt_key])
     return payload
 
 def _validate_daw_state(states: dict) -> None:
@@ -825,6 +856,13 @@ def _validate_daw_state(states: dict) -> None:
                 for k, v in overrides.items()
             ):
                 raise ValueError(f"Invalid bus fader overrides for '{processor_id}'.")
+        if "bus_outlier_overrides" in state:
+            bov = state["bus_outlier_overrides"]
+            if not isinstance(bov, dict) or any(
+                not isinstance(k, str) or not isinstance(v, bool)
+                for k, v in bov.items()
+            ):
+                raise ValueError(f"Invalid bus outlier overrides for '{processor_id}'.")
         if "signal_flow" in state and state["signal_flow"] is not None and not isinstance(state["signal_flow"], dict):
             raise ValueError(f"Invalid signal flow cache for '{processor_id}'.")
         if "strip_overrides" in state:
@@ -859,6 +897,55 @@ def _validate_editable_fields(raw: dict) -> None:
     _validate_daw_state(raw.get("daw_state", {}))
 
 
+def _validate_phase3_verification_fields(raw: dict) -> None:
+    if raw.get("strict_phase_groups") is not None:
+        if not isinstance(raw["strict_phase_groups"], list):
+            raise ValueError("Invalid session field 'strict_phase_groups': expected list.")
+        for idx, grp in enumerate(raw["strict_phase_groups"]):
+            if not isinstance(grp, dict):
+                raise ValueError(f"Invalid strict_phase_groups[{idx}]: expected object.")
+            if not isinstance(grp.get("group_id"), str) or not grp["group_id"].strip():
+                raise ValueError(f"Invalid strict_phase_groups[{idx}].group_id: expected non-empty text.")
+            mems = grp.get("members")
+            if not isinstance(mems, list) or not all(isinstance(m, str) and m.strip() for m in mems):
+                raise ValueError(f"Invalid strict_phase_groups[{idx}].members: expected list of track names.")
+            tap = grp.get("comparison_tap")
+            if tap is not None and not isinstance(tap, str):
+                raise ValueError(f"Invalid strict_phase_groups[{idx}].comparison_tap: expected text.")
+            lim = grp.get("limits")
+            if lim is not None:
+                if not isinstance(lim, dict):
+                    raise ValueError(f"Invalid strict_phase_groups[{idx}].limits: expected object.")
+                for lk in ("max_residual_peak_db", "max_residual_rms_db", "max_relative_energy_db"):
+                    if lk in lim and lim[lk] is not None and (type(lim[lk]) not in (int, float) or not math.isfinite(lim[lk])):
+                        raise ValueError(f"Invalid strict_phase_groups[{idx}].limits.{lk}: expected finite number.")
+    if raw.get("dry_null_config") is not None:
+        dnc = raw["dry_null_config"]
+        if not isinstance(dnc, dict):
+            raise ValueError("Invalid session field 'dry_null_config': expected object.")
+        for lk in ("max_residual_peak_db", "max_residual_rms_db", "max_relative_energy_db"):
+            if lk in dnc and dnc[lk] is not None and (type(dnc[lk]) not in (int, float) or not math.isfinite(dnc[lk])):
+                raise ValueError(f"Invalid dry_null_config.{lk}: expected finite number.")
+    if raw.get("stem_print_taps") is not None:
+        if not isinstance(raw["stem_print_taps"], list):
+            raise ValueError("Invalid session field 'stem_print_taps': expected list.")
+        for idx, tap in enumerate(raw["stem_print_taps"]):
+            if not isinstance(tap, dict):
+                raise ValueError(f"Invalid stem_print_taps[{idx}]: expected object.")
+            if not isinstance(tap.get("node_name"), str) or not tap["node_name"].strip():
+                raise ValueError(f"Invalid stem_print_taps[{idx}].node_name: expected non-empty text.")
+            tp = tap.get("tap_point", "post_fader")
+            if tp not in ("pre_fader", "post_fader"):
+                raise ValueError(f"Invalid stem_print_taps[{idx}].tap_point: expected 'pre_fader' or 'post_fader'.")
+            pl = tap.get("peak_limit_db", -1.0)
+            if type(pl) not in (int, float) or not math.isfinite(pl):
+                raise ValueError(f"Invalid stem_print_taps[{idx}].peak_limit_db: expected finite number.")
+            if "true_peak_limit_dbtp" in tap and tap["true_peak_limit_dbtp"] is not None:
+                tpl = tap["true_peak_limit_dbtp"]
+                if type(tpl) not in (int, float) or not math.isfinite(tpl):
+                    raise ValueError(f"Invalid stem_print_taps[{idx}].true_peak_limit_dbtp: expected finite number or null.")
+
+
 def _validate_session_top_fields(raw: dict) -> None:
     for key, kind in (
         ("source_dir", str), ("project_name", str), ("active_config_preset", str),
@@ -873,6 +960,9 @@ def _validate_session_top_fields(raw: dict) -> None:
     for key in ("topology_dir", "active_daw_processor_id", "rebalance_baseline"):
         if raw.get(key) is not None and not isinstance(raw[key], str):
             raise ValueError(f"Invalid session field '{key}': expected text.")
+    if raw.get("rebalance_baseline") is not None and raw["rebalance_baseline"] not in VALID_REBALANCE_BASELINES:
+        raise ValueError(f"Invalid session field 'rebalance_baseline': {raw['rebalance_baseline']!r}.")
+    _validate_phase3_verification_fields(raw)
     _validate_editable_fields(raw)
     snapshot = raw.get("session_config")
     overrides = raw.get("session_config_overrides")
@@ -960,6 +1050,9 @@ def deserialize_session_state(raw: dict) -> dict:
         "active_daw_processor_id": raw.get("active_daw_processor_id"),
         "detection_triage": deserialize_triage_map(raw.get("detection_triage")),
         "rebalance_baseline": raw.get("rebalance_baseline"),
+        "strict_phase_groups": deepcopy(raw.get("strict_phase_groups", [])),
+        "dry_null_config": deepcopy(raw.get("dry_null_config")),
+        "stem_print_taps": deepcopy(raw.get("stem_print_taps", [])),
         "migrated_from_v7": bool(raw.get("_migrated_from_v7", False)),
     }
     if "use_processed" in raw:

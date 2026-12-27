@@ -38,7 +38,7 @@ from sessionpreplib.triage import collect_active_triage_keys, prune_stale_triage
 
 from ..prefs.config_pages import _config_section_values
 from ..session.io import (
-    LEGACY_P100_REBALANCE_BASELINE,
+    VALID_REBALANCE_BASELINES,
     capture_phase1_sources,
     load_session as _load_session_file,
     restore_layout_sources,
@@ -359,7 +359,24 @@ class SessionPersistenceController(QObject):
             "project_name": session.project_name if session else "",
             "detection_triage": triage_to_save,
             "rebalance_baseline": (
-                LEGACY_P100_REBALANCE_BASELINE if self._state.legacy_rebalance_baseline else None
+                self._state.rebalance_baseline_token
+                if self._state.rebalance_baseline_token in VALID_REBALANCE_BASELINES
+                else None
+            ),
+            "strict_phase_groups": copy.deepcopy(
+                session.strict_phase_groups
+                if session is not None and session.strict_phase_groups
+                else self._state.strict_phase_groups
+            ),
+            "dry_null_config": copy.deepcopy(
+                session.dry_null_config
+                if session is not None and session.dry_null_config is not None
+                else self._state.dry_null_config
+            ),
+            "stem_print_taps": copy.deepcopy(
+                session.stem_print_taps
+                if session is not None and session.stem_print_taps
+                else self._state.stem_print_taps
             ),
         }
 
@@ -430,16 +447,32 @@ class SessionPersistenceController(QObject):
     def _restore_config_and_daw(self, data: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
         preset_name = data.get("active_config_preset", "Default")
         self._state.active_config_preset_name = self._state.existing_config_preset_name(preset_name)
-        self._state.set_legacy_p100_rebalance_baseline(
-            data.get("rebalance_baseline") == LEGACY_P100_REBALANCE_BASELINE
+        token = data.get("rebalance_baseline")
+        self._state.set_legacy_rebalance_baseline(
+            token if token in VALID_REBALANCE_BASELINES else None
         )
+        baseline = self._state.session_baseline_preset()
         overrides = data.get("session_config_overrides")
-        self._state.session_overrides = (
-            copy.deepcopy(overrides)
-            if isinstance(overrides, dict)
-            else infer_session_overrides(self._state.session_baseline_preset(), data.get("session_config"))
-        )
+        if isinstance(overrides, dict):
+            cleaned = copy.deepcopy(overrides)
+            if token in VALID_REBALANCE_BASELINES:
+                base_analysis = baseline.get("analysis", {})
+                for key in (
+                    "fader_rebalance_mode",
+                    "fader_rebalance_outlier_relax",
+                    "fader_headroom_mode",
+                    "fader_strict_bus_relaxation",
+                ):
+                    path = f"analysis.{key}"
+                    if path in cleaned and cleaned[path] == base_analysis.get(key):
+                        cleaned.pop(path, None)
+            self._state.session_overrides = cleaned
+        else:
+            self._state.session_overrides = infer_session_overrides(baseline, data.get("session_config"))
         self._state.session_groups = data.get("session_groups", [])
+        self._state.strict_phase_groups = copy.deepcopy(data.get("strict_phase_groups") or [])
+        self._state.dry_null_config = copy.deepcopy(data.get("dry_null_config"))
+        self._state.stem_print_taps = copy.deepcopy(data.get("stem_print_taps") or [])
         self._config_ctrl.populate_config_preset_combo()
         effective = self._state.effective_session_config()
         self._config_ctrl.load_session_widgets(effective)
@@ -514,6 +547,13 @@ class SessionPersistenceController(QObject):
             project_name=data.get("project_name", ""),
             gain_staging_mode=gs_mode,
             detection_triage=dict(data.get("detection_triage") or {}),
+            strict_phase_groups=copy.deepcopy(data.get("strict_phase_groups") or []),
+            dry_null_config=(
+                copy.deepcopy(data["dry_null_config"])
+                if isinstance(data.get("dry_null_config"), dict)
+                else {}
+            ),
+            stem_print_taps=copy.deepcopy(data.get("stem_print_taps") or []),
         )
         return session, analysis_changed, repair_defaults_changed
 

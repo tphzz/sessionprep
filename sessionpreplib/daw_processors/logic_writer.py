@@ -431,6 +431,31 @@ def _normalize_strip_spans(
     return merged
 
 
+def patch_track_regions_gain_db(
+    data: bytes,
+    track_name: str,
+    region_gain_db: int,
+    *,
+    object_id: int | None = None,
+) -> bytes:
+    """Update integer Region Gain across all regions placed on *track_name* (or exact *object_id*)."""
+    from logicxkit.logic.services.regions.region_locate import listed
+    from logicxkit.logic.services.regions.region_params import RegionParams
+    from logicxkit.logic.services.regions.region_params_write import set_params
+
+    clamped = max(int(LOGIC_REGION_GAIN_MIN_DB), min(int(LOGIC_REGION_GAIN_MAX_DB), int(region_gain_db)))
+    nums = [
+        idx
+        for idx, loc in enumerate(listed(data), 1)
+        if (object_id is not None and loc.region.object_id == object_id)
+        or (object_id is None and loc.region.track == track_name)
+    ]
+    out = data
+    for num in nums:
+        out = set_params(out, num, RegionParams(gain=clamped))
+    return out
+
+
 def _style_region(
     data: bytes,
     region_num: int,

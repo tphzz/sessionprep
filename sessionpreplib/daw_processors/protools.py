@@ -398,6 +398,9 @@ class ProToolsDawProcessor(DawProcessor):
         old_overrides = pt_state.get("bus_fader_overrides")
         if isinstance(old_overrides, dict) and old_overrides:
             new_state["bus_fader_overrides"] = dict(old_overrides)
+        old_bus_out = pt_state.get("bus_outlier_overrides")
+        if isinstance(old_bus_out, dict) and old_bus_out:
+            new_state["bus_outlier_overrides"] = dict(old_bus_out)
         old_order = pt_state.get("track_order")
         if isinstance(old_order, dict) and old_order:
             pruned_order = {fid: list(order) for fid, order in old_order.items() if fid in valid_ids and isinstance(order, list)}
@@ -1177,7 +1180,9 @@ class ProToolsDawProcessor(DawProcessor):
         meta: PatchSummary = empty_patch_summary()
         graph = None
         opts = self._live_ptx_options(session)
-        overrides = session.daw_state.get(self.id, {}).get("bus_fader_overrides")
+        pt_state = session.daw_state.get(self.id, {})
+        overrides = pt_state.get("bus_fader_overrides")
+        bus_out_ovr = pt_state.get("bus_outlier_overrides")
         try:
             orig_bytes, meta, graph = run_post_close_ptx_enhancement(
                 created_session_path, session, created_tracks,
@@ -1190,6 +1195,7 @@ class ProToolsDawProcessor(DawProcessor):
                 pan_law_db=opts.pan_law_db,
                 fader_ceiling_db=self.fader_ceiling_db,
                 bus_fader_overrides=overrides if isinstance(overrides, dict) else None,
+                bus_outlier_overrides=bus_out_ovr if isinstance(bus_out_ovr, dict) else None,
                 fades=strip_fades,
             )
         except Exception as exc:
@@ -1200,14 +1206,22 @@ class ProToolsDawProcessor(DawProcessor):
                 except Exception as reopen_exc:
                     record("reopen_session", session.project_name, error=f"Could not reopen session after patch failure: {reopen_exc}")
             return
+        sf_dict: dict[str, Any] | None = None
+        if graph is not None:
+            sf_dict = graph.to_dict()
+            from .export_readback import attach_export_readback_to_signal_flow
+
+            attach_export_readback_to_signal_flow(
+                "protools", created_session_path, sf_dict, leaf_uses_trim=False,
+            )
         if not close_when_done:
             try:
                 ptslh.open_session(engine, created_session_path)
             except Exception as exc:
                 self._rollback_and_reopen(engine, session.project_name, created_session_path, orig_bytes, exc, record)
                 return
-        if graph is not None:
-            session.daw_state.setdefault(self.id, {})["signal_flow"] = graph.to_dict()
+        if sf_dict is not None:
+            session.daw_state.setdefault(self.id, {})["signal_flow"] = sf_dict
         for tname, info in (meta.get("cleared_inputs") or {}).items():
             if info.get("cleared"):
                 record("clear_input", tname, previous_input=info.get("previous_input"))
@@ -1386,7 +1400,11 @@ class ProToolsDawProcessor(DawProcessor):
         for grp in meta.get("groups") or ():
             record("set_group", grp["name"], vca_track=grp.get("vca_track"), members=grp.get("member_tracks", []))
         if plan.signal_flow is not None:
-            session.daw_state.setdefault(self.id, {})["signal_flow"] = plan.signal_flow.to_dict()
+            sf_dict = plan.signal_flow.to_dict()
+            from .export_readback import attach_export_readback_to_signal_flow
+
+            attach_export_readback_to_signal_flow("protools", str(staged.ptx_path), sf_dict, leaf_uses_trim=False)
+            session.daw_state.setdefault(self.id, {})["signal_flow"] = sf_dict
 
     def _resolve_offline_template_file(
         self,
@@ -1425,6 +1443,7 @@ class ProToolsDawProcessor(DawProcessor):
         progress: StageProgress,
     ):
         overrides = pt_state.get("bus_fader_overrides")
+        bus_out_ovr = pt_state.get("bus_outlier_overrides")
         strip_overrides = pt_state.get("strip_overrides")
         return build_protools_creation_plan(
             template_file, session,
@@ -1443,6 +1462,7 @@ class ProToolsDawProcessor(DawProcessor):
             remove_unused_aux_tracks=opts.remove_unused_aux_tracks,
             apply_track_colors=opts.apply_track_colors,
             bus_fader_overrides=overrides if isinstance(overrides, dict) else None,
+            bus_outlier_overrides=bus_out_ovr if isinstance(bus_out_ovr, dict) else None,
             strip_scope=opts.strip_scope,
             strip_params=opts.strip_params,
             strip_overrides=strip_overrides if isinstance(strip_overrides, dict) else None,

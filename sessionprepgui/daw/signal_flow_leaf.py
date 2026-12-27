@@ -27,6 +27,69 @@ _AUDIO_EXTS: frozenset[str] = frozenset({".wav", ".aif", ".aiff", ".flac", ".mp3
 TIER0_TOGGLE_ROLE = "__tier0_toggle__"
 UNASSIGNED_LEAF_ROLE = "__unassigned_leaf__"
 
+_CUT_PALETTE: tuple[tuple[str, str, str], ...] = (
+    ("#78b7ff", "#1c2634", "#2e5078"),  # C0: blue
+    ("#44cccc", "#182b2e", "#2a5c62"),  # C1: teal
+    ("#cc77ff", "#291d36", "#563578"),  # C2: violet
+    ("#66cc99", "#192d24", "#2c5e48"),  # C3: mint
+    ("#e5a44d", "#2f2616", "#6a4f1f"),  # C4: warm amber
+)
+
+
+def cut_badge_style(label: str) -> tuple[str, str, str, str]:
+    """Return ``(text, fg_hex, bg_hex, border_hex)`` for a topological cut badge label."""
+    raw = str(label or "").strip()
+    if not raw or raw == "\u2014":
+        return "\u2014", COLORS["dim"], "", ""
+    if raw == "Term":
+        return "Term", "#ffaa00", "#2f2616", "#6a4f1f"
+    if raw == "Exempt":
+        return "Exempt", "#9aa4b0", "#24272c", "#424852"
+    base, sep, suffix = raw.partition("\u00b7")
+    if base.startswith("C") and base[1:].isdigit():
+        idx = int(base[1:])
+        fg, bg, bdr = _CUT_PALETTE[idx % len(_CUT_PALETTE)]
+        if sep and suffix in ("Pass", "Lock"):
+            return raw, fg, "#24272c", "#48505a"
+        return raw, fg, bg, bdr
+    return raw, "#9aa4b0", "#24272c", "#48505a"
+
+
+def resolve_node_cut_badge(node: Mapping[str, Any]) -> str:
+    """Resolve the concise cut badge text for any Signal Flow node dict."""
+    lbl = str(node.get("cut_display_label") or "").strip()
+    if lbl:
+        return lbl
+    if node.get("is_terminal"):
+        return "Term"
+    if node.get("is_post_terminal"):
+        return "Exempt"
+    out_id = str(node.get("out_cut_id") or "").strip()
+    if out_id:
+        return f"{out_id}\u00b7Lock" if node.get("is_cut_locked") else out_id
+    return "\u2014"
+
+
+def build_v13_accounting_lines(node: Mapping[str, Any]) -> list[str]:
+    """Build separate Relax / QuantAtten / Shortfall / Spread diagnostic lines when nonzero."""
+    lines: list[str] = []
+    relax = safe_float(node.get("relaxation_db"))
+    if relax >= 0.01:
+        unrel = _opt_float(node.get("unrelaxed_pre_gain_db"))
+        extra = f" (unrelaxed {format_db(unrel, signed=True)})" if unrel is not None else ""
+        lines.append(f"Relax: +{relax:.2f} dB{extra}")
+    q_atten = safe_float(node.get("quantization_attenuation_db"))
+    if abs(q_atten) >= 0.01:
+        lines.append(f"QuantAtten: {q_atten:+.2f} dB")
+    shortfall = safe_float(node.get("ride_room_shortfall_db"))
+    if shortfall >= 0.01:
+        lines.append(f"Shortfall: {shortfall:.2f} dB (ride room reduced)")
+    lo = _opt_float(node.get("path_delta_min_db"))
+    hi = _opt_float(node.get("path_delta_max_db"))
+    if lo is not None and hi is not None and (hi - lo) >= 0.01:
+        lines.append(f"Spread: {hi - lo:.2f} dB ({lo:+.2f}..{hi:+.2f} dB)")
+    return lines
+
 
 @dataclass(frozen=True, slots=True)
 class Tier0ShiftSummary:
@@ -620,10 +683,13 @@ def build_leaf_fader_breakdown_lines(
     baked = safe_float(node.get("baked_gain_db"))
     eff_fdr = safe_float(node.get("recommended_fader_db"))
     planned_pre = meta.planned_pre_db if (meta is not None and not meta.legacy_baked) else actual_pre
-    raw_inv = -planned_pre if (meta is not None and not meta.legacy_baked) else -(actual_pre + baked)
+    unrel_v13 = _opt_float(node.get("unrelaxed_pre_gain_db"))
+    v13_cut = str(node.get("out_cut_id") or "").strip()
+    v13_pot = _opt_float(node.get("cut_potential_db"))
+    raw_inv = -(unrel_v13 if unrel_v13 is not None else (planned_pre if (meta is not None and not meta.legacy_baked) else (actual_pre + baked)))
     lines: list[str] = []
 
-    if meta is not None and meta.outlier_relaxed_db >= 0.05 and meta.gain_before_outlier_relax_db is not None:
+    if meta is not None and meta.outlier_relaxed_db >= 0.05 and meta.gain_before_outlier_relax_db is not None and not v13_cut:
         lines.append(
             f"Outlier peak relaxation: {format_db(meta.gain_before_outlier_relax_db, signed=True)} "
             f"\u2192 {format_db(planned_pre, signed=True)} ({format_db(meta.outlier_relaxed_db, signed=True)})"
@@ -632,26 +698,32 @@ def build_leaf_fader_breakdown_lines(
         f"Raw inverse fader: {format_db(raw_inv, signed=True)} "
         f"(compensates {format_db(-raw_inv, signed=True)} {gain_lbl})"
     )
-    residual = planned_pre - actual_pre
-    if meta is not None and not meta.legacy_baked and abs(residual) >= 0.05:
-        lines.append(
-            f"DAW pre-gain clamp/quant residual: {format_db(residual, signed=True)} "
-            f"(planned {format_db(planned_pre, signed=True)} vs applied {format_db(actual_pre, signed=True)})"
-        )
-    if abs(shift.phase2_anchor_offset_db) >= 0.05:
-        anc = _display_track_label(shift.anchor_track)
-        anc_note = f" (anchored to {anc})" if anc else ""
-        lines.append(f"Phase 2 anchor shift: {format_db(shift.phase2_anchor_offset_db, signed=True)}{anc_note}")
-    elif abs(shift.phase2_rebalance_shift_db) >= 0.05:
-        mode_lbl = shift.rebalance_mode.upper() if shift.rebalance_mode else "Headroom"
-        drv = format_driver_compact(shift.driver_tracks)
-        drv_note = f" (driven by {drv})" if drv else ""
-        lines.append(f"Phase 2 {mode_lbl} rebalance shift: {format_db(shift.phase2_rebalance_shift_db, signed=True)}{drv_note}")
-    if abs(shift.phase3_leaf_shift_db) >= 0.05:
-        lines.append(f"Phase 3 bus headroom shift: {format_db(shift.phase3_leaf_shift_db, signed=True)}")
-    if meta is not None and meta.rebalance_outlier:
+    if v13_cut and v13_pot is not None:
+        lines.append(f"Cut {v13_cut} shift: {format_db(v13_pot, signed=True)}")
+        lines.extend(build_v13_accounting_lines(node))
+    else:
+        residual = planned_pre - actual_pre
+        if meta is not None and not meta.legacy_baked and abs(residual) >= 0.05:
+            lines.append(
+                f"DAW pre-gain clamp/quant residual: {format_db(residual, signed=True)} "
+                f"(planned {format_db(planned_pre, signed=True)} vs applied {format_db(actual_pre, signed=True)})"
+            )
+        if abs(shift.phase2_anchor_offset_db) >= 0.05:
+            anc = _display_track_label(shift.anchor_track)
+            anc_note = f" (anchored to {anc})" if anc else ""
+            lines.append(f"Phase 2 anchor shift: {format_db(shift.phase2_anchor_offset_db, signed=True)}{anc_note}")
+        elif abs(shift.phase2_rebalance_shift_db) >= 0.05:
+            mode_lbl = shift.rebalance_mode.upper() if shift.rebalance_mode else "Headroom"
+            drv = format_driver_compact(shift.driver_tracks)
+            drv_note = f" (driven by {drv})" if drv else ""
+            lines.append(f"Phase 2 {mode_lbl} rebalance shift: {format_db(shift.phase2_rebalance_shift_db, signed=True)}{drv_note}")
+        if abs(shift.phase3_leaf_shift_db) >= 0.05:
+            lines.append(f"Phase 3 bus headroom shift: {format_db(shift.phase3_leaf_shift_db, signed=True)}")
+
+    is_out = bool(node.get("is_rebalance_outlier")) or (meta is not None and meta.rebalance_outlier)
+    if is_out:
         cap_s = f", cap {format_db(shift.outlier_fader_cap_db, signed=True)}" if shift.outlier_fader_cap_db is not None else ""
-        src_lbl = "manual outlier" if meta.rebalance_outlier_override is True else "auto outlier"
+        src_lbl = "manual outlier" if (meta is not None and meta.rebalance_outlier_override is True) else "auto outlier"
         lines.append(f"Outlier status: {src_lbl} (exempt from bulk shift{cap_s})")
     elif meta is not None and meta.rebalance_outlier_override is False:
         lines.append("Outlier status: manually pinned to bulk")

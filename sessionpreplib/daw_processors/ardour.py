@@ -17,6 +17,7 @@ from xml.etree import ElementTree as ET
 from ..daw_processor import DawProcessor, StageProgress
 from ..models import ArdourDawState, DawCommand, DawCommandResult, ParamSpec, SessionContext, TrackContext
 from ..signal_flow import (
+    GAIN_MODE_CLIP_AND_FADER,
     GAIN_MODE_TRIM_AND_FADER,
     GAIN_MODE_TRIM_UNITY,
     MixerSession,
@@ -444,6 +445,8 @@ class ArdourDawProcessor(DawProcessor):
             new_state["track_order"] = track_order
         if isinstance(prev.get("bus_fader_overrides"), dict) and prev["bus_fader_overrides"]:
             new_state["bus_fader_overrides"] = dict(prev["bus_fader_overrides"])
+        if isinstance(prev.get("bus_outlier_overrides"), dict) and prev["bus_outlier_overrides"]:
+            new_state["bus_outlier_overrides"] = dict(prev["bus_outlier_overrides"])
         if isinstance(prev.get("strip_overrides"), dict) and prev["strip_overrides"]:
             new_state["strip_overrides"] = dict(prev["strip_overrides"])
         session.daw_state[self.id] = dict(new_state)
@@ -479,6 +482,7 @@ class ArdourDawProcessor(DawProcessor):
         cfg = session.config or {}
         s_state = session.daw_state.get(self.id, {})
         overrides = s_state.get("bus_fader_overrides")
+        bus_out_ovr = s_state.get("bus_outlier_overrides")
         raw_mode = normalize_ardour_gain_mode(cfg.get("ardour_track_gain_method"))
         eff_mode = resolve_effective_gain_mode(raw_mode, gain_staging_mode=session.effective_gain_staging_mode())
         eff_insert_trim = eff_mode in (GAIN_MODE_TRIM_AND_FADER, GAIN_MODE_TRIM_UNITY)
@@ -492,6 +496,7 @@ class ArdourDawProcessor(DawProcessor):
             apply_track_colors=bool(cfg.get("ardour_apply_track_colors", True)),
             fader_ceiling_db=float(self.fader_ceiling_db),
             bus_fader_overrides=dict(overrides) if isinstance(overrides, dict) else None,
+            bus_outlier_overrides=dict(bus_out_ovr) if isinstance(bus_out_ovr, dict) else None,
         )
 
     def _effective_strip_settings(
@@ -809,8 +814,10 @@ class ArdourDawProcessor(DawProcessor):
             r.track_name.lower(): (r.plan.clip_gain_db, r.plan.fader_db, r.plan.baked_gain_db, r.plan.trim_gain_db)
             for r in records
         }
+        leaf_tracks = {r.track_name: r.out_tc for r in records}
         return run_ardour_signal_flow(
-            mmap, session, leaf_entries, leaf_gains, opts, progress_cb=progress_cb, cancel_cb=cancel_cb
+            mmap, session, leaf_entries, leaf_gains, opts,
+            leaf_tracks=leaf_tracks, progress_cb=progress_cb, cancel_cb=cancel_cb,
         )
 
     # ── Project Building, Template Patching & Bus Convergence ──────────
@@ -1098,6 +1105,35 @@ class ArdourDawProcessor(DawProcessor):
         normalize_ardour_strip_order(root, inserted_anchor_by_route_id=anchor_by_rid, master_at_end=True)
         return root, alloc, placed
 
+    @staticmethod
+    def _collect_leaf_updates(
+        placed: list[_PlacedArdourTrack],
+        placed_mname: Mapping[str, str],
+        graph: SignalFlowGraph,
+        opts: ArdourStageOptions,
+    ) -> tuple[dict[str, float], dict[str, float], dict[str, float], dict[str, float]]:
+        faders: dict[str, float] = {}
+        trims: dict[str, float] = {}
+        rgs: dict[str, float] = {}
+        final_faders: dict[str, float] = {}
+        is_v13 = graph.solver_mode == "v13"
+        allow_conv = opts.gain_mode in (GAIN_MODE_TRIM_AND_FADER, GAIN_MODE_CLIP_AND_FADER)
+        for item in placed:
+            rec = item.rec
+            node = graph.nodes.get(placed_mname.get(rec.entry_id, rec.track_name))
+            eps = 1e-4 if (is_v13 and allow_conv and abs(rec.plan.baked_gain_db) < 1e-9) else 0.05
+            if node is not None and is_v13 and allow_conv:
+                if opts.insert_track_trim and opts.apply_trim_gain and abs(node.leaf_trim_db - rec.plan.trim_gain_db) >= eps:
+                    trims[item.route_id] = node.leaf_trim_db
+                elif (not opts.insert_track_trim) and abs(rec.plan.baked_gain_db) < 1e-9 and abs(node.clip_gain_db - rec.plan.clip_gain_db) >= eps:
+                    rgs[item.route_id] = node.clip_gain_db
+            if node is not None and abs(node.recommended_fader_db - rec.plan.fader_db) >= eps:
+                faders[item.route_id] = node.recommended_fader_db
+                final_faders[rec.entry_id] = node.recommended_fader_db
+            else:
+                final_faders[rec.entry_id] = rec.plan.fader_db
+        return faders, trims, rgs, final_faders
+
     def _apply_bus_staging_and_convergence(
         self,
         root: ET.Element,
@@ -1112,10 +1148,10 @@ class ArdourDawProcessor(DawProcessor):
     ) -> tuple[SignalFlowGraph, dict[str, float]]:
         alloc.sync_to_root(root)
         built_sess = parse_ardour_xml(finalize_ardour_xml_bytes(root, alloc))
-        # Re-point to built_sess.root? Keep mutating caller's root in sync.
         mmap = ardour_to_mixer_session(built_sess, sample_rate=project_sr, apply_trim_gain=opts.apply_trim_gain)
         leaf_entries: dict[str, tuple[str, TrackStagingPlan]] = {}
         leaf_gains: dict[str, tuple[float, float, float, float]] = {}
+        leaf_tracks: dict[str, TrackContext] = {}
         placed_mname: dict[str, str] = {}
         for item in placed:
             mname = mmap.route_name_by_id.get(item.route_id) or item.rec.track_name
@@ -1128,23 +1164,16 @@ class ArdourDawProcessor(DawProcessor):
                 item.rec.plan.clip_gain_db, item.rec.plan.fader_db,
                 item.rec.plan.baked_gain_db, item.rec.plan.trim_gain_db,
             )
+            leaf_tracks[mname] = item.rec.out_tc
 
         sf_cb = progress.sub_callback(0.68, 0.88, prefix="Computing Signal Flow: ") if progress is not None else None
         graph = run_ardour_signal_flow(
-            mmap, session, leaf_entries, leaf_gains, opts, strict_slot_a=True, progress_cb=sf_cb,
+            mmap, session, leaf_entries, leaf_gains, opts,
+            leaf_tracks=leaf_tracks, strict_slot_a=True, progress_cb=sf_cb,
         )
-        leaf_fader_updates: dict[str, float] = {}
-        final_faders: dict[str, float] = {}
-        for item in placed:
-            rec = item.rec
-            mname = placed_mname.get(rec.entry_id, rec.track_name)
-            node = graph.nodes.get(mname)
-            if node is not None and abs(node.recommended_fader_db - rec.plan.fader_db) >= 0.05:
-                leaf_fader_updates[item.route_id] = node.recommended_fader_db
-                final_faders[rec.entry_id] = node.recommended_fader_db
-            else:
-                final_faders[rec.entry_id] = rec.plan.fader_db
-
+        leaf_fader_updates, leaf_trim_updates, leaf_rg_updates, final_faders = self._collect_leaf_updates(
+            placed, placed_mname, graph, opts,
+        )
         if progress is not None:
             progress.emit(0.89, "Applying bus Input Trim and fader staging\u2026")
         current_routes = {r.route_id: (r.trim_db, r.trim_active, r.fader_db) for r in built_sess.routes}
@@ -1154,6 +1183,8 @@ class ArdourDawProcessor(DawProcessor):
             recommended_trims=graph.recommended_slot_a_trims(),
             recommended_faders=graph.recommended_bus_faders(),
             leaf_fader_updates=leaf_fader_updates,
+            leaf_trim_updates=leaf_trim_updates,
+            leaf_region_gain_updates=leaf_rg_updates,
             apply_trim_gain=opts.apply_trim_gain,
             fader_ceiling_db=opts.fader_ceiling_db,
             current_routes=current_routes,
@@ -1234,8 +1265,14 @@ class ArdourDawProcessor(DawProcessor):
                 session.daw_command_log.extend(results)
                 return results
             if graph is not None:
-                session.daw_state.setdefault(self.id, {})["signal_flow"] = graph.to_dict()
-            self._append_transfer_results(results, placed, final_faders, clip_warnings, str(dest_ardour))
+                sf_dict = graph.to_dict()
+                from .export_readback import attach_export_readback_to_signal_flow
+
+                attach_export_readback_to_signal_flow(
+                    "ardour", str(dest_ardour), sf_dict, leaf_uses_trim=(opts.insert_track_trim and opts.apply_trim_gain),
+                )
+                session.daw_state.setdefault(self.id, {})["signal_flow"] = sf_dict
+            self._append_transfer_results(results, placed, final_faders, clip_warnings, str(dest_ardour), graph=graph, opts=opts)
             progress.emit(1.0, f"Saved {dest_ardour.name}")
         except Exception as exc:
             for r in results:
@@ -1328,7 +1365,12 @@ class ArdourDawProcessor(DawProcessor):
         final_faders: Mapping[str, float],
         clip_warnings: list[tuple[str, float]],
         output_path: str,
+        *,
+        graph: SignalFlowGraph | None = None,
+        opts: ArdourStageOptions | None = None,
     ) -> None:
+        is_v13 = graph is not None and graph.solver_mode == "v13"
+        uses_trim = bool(opts is not None and opts.insert_track_trim and opts.apply_trim_gain)
         for item in placed:
             rec = item.rec
             fader_out = final_faders.get(rec.entry_id, rec.plan.fader_db)
@@ -1336,9 +1378,15 @@ class ArdourDawProcessor(DawProcessor):
                 DawCommand("add_track", rec.entry_id, {"folder": rec.folder_name, "fader_db": fader_out}),
                 True,
             ))
-            if abs(rec.plan.clip_gain_db) >= 0.05:
+            nd = graph.nodes.get(rec.track_name) if (is_v13 and graph is not None) else None
+            cg_val = (
+                nd.clip_gain_db
+                if (nd is not None and not uses_trim and abs(rec.plan.baked_gain_db) < 1e-9)
+                else rec.plan.clip_gain_db
+            )
+            if abs(cg_val) >= 0.05:
                 results.append(DawCommandResult(
-                    DawCommand("set_clip_gain", rec.track_name, {"clip_gain_db": round(rec.plan.clip_gain_db, 2)}),
+                    DawCommand("set_clip_gain", rec.track_name, {"clip_gain_db": round(cg_val, 2)}),
                     True,
                 ))
             if rec.strip_res is not None:

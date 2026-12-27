@@ -283,6 +283,7 @@ class ProToolsDawState(TypedDict, total=False):
     assignments: dict[str, str]
     track_order: dict[str, list[str]]
     bus_fader_overrides: dict[str, float]
+    bus_outlier_overrides: dict[str, bool]
     strip_overrides: dict[str, dict[str, Any]]
     signal_flow: dict[str, Any] | None
     template_path: str
@@ -296,6 +297,7 @@ class DawprojectDawState(TypedDict, total=False):
     assignments: dict[str, str]
     track_order: dict[str, list[str]]
     bus_fader_overrides: dict[str, float]
+    bus_outlier_overrides: dict[str, bool]
     strip_overrides: dict[str, dict[str, Any]]
     signal_flow: dict[str, Any] | None
     template_path: str
@@ -309,6 +311,7 @@ class ReaperDawState(TypedDict, total=False):
     assignments: dict[str, str]
     track_order: dict[str, list[str]]
     bus_fader_overrides: dict[str, float]
+    bus_outlier_overrides: dict[str, bool]
     strip_overrides: dict[str, dict[str, Any]]
     signal_flow: dict[str, Any] | None
     template_path: str
@@ -322,6 +325,7 @@ class LogicDawState(TypedDict, total=False):
     assignments: dict[str, str]
     track_order: dict[str, list[str]]
     bus_fader_overrides: dict[str, float]
+    bus_outlier_overrides: dict[str, bool]
     strip_overrides: dict[str, dict[str, Any]]
     signal_flow: dict[str, Any] | None
     template_path: str
@@ -335,6 +339,7 @@ class StudioProDawState(TypedDict, total=False):
     assignments: dict[str, str]
     track_order: dict[str, list[str]]
     bus_fader_overrides: dict[str, float]
+    bus_outlier_overrides: dict[str, bool]
     strip_overrides: dict[str, dict[str, Any]]
     signal_flow: dict[str, Any] | None
     template_path: str
@@ -348,6 +353,7 @@ class CubaseDawState(TypedDict, total=False):
     assignments: dict[str, str]
     track_order: dict[str, list[str]]
     bus_fader_overrides: dict[str, float]
+    bus_outlier_overrides: dict[str, bool]
     strip_overrides: dict[str, dict[str, Any]]
     signal_flow: dict[str, Any] | None
     template_path: str
@@ -361,6 +367,7 @@ class ArdourDawState(TypedDict, total=False):
     assignments: dict[str, str]
     track_order: dict[str, list[str]]
     bus_fader_overrides: dict[str, float]
+    bus_outlier_overrides: dict[str, bool]
     strip_overrides: dict[str, dict[str, Any]]
     signal_flow: dict[str, Any] | None
     template_path: str
@@ -468,17 +475,22 @@ class FormatConsensus:
 class GainStagingSummary:
     """Session-wide fader rebalance and anchor offsets for one audio processor.
 
-    Sign convention: ``fader_rebalance_shift`` (``>= 0.0``) and ``anchor_offset``
-    are stored as attenuation magnitudes subtracted from each track's raw inverse
-    fader (``fader_offset = -gain_db - fader_rebalance_shift``). Display layers
-    negate them when presenting signed ``TIER 0`` net-gain deltas (``<= 0.0 dB``).
+    Sign convention: ``fader_rebalance_shift`` is stored as the **signed** Phase 2
+    provisional Cut 0 shift added to each track's raw inverse fader
+    (``fader_offset = -gain_db + fader_rebalance_shift``; negative pulls hot banks
+    down, positive lifts quiet banks toward 0 dB unity). ``anchor_offset`` remains
+    the raw inverse fader of the named anchor track (subtracted so the anchor sits
+    at 0.0 dB).
     """
     fader_rebalance_shift: float = 0.0
     anchor_offset: float = 0.0
     balance_preserved: bool = True
     gain_staging_enabled: bool = True
+    headroom_mode: str = "auto_balanced"
     rebalance_mode: str = "p100"
     outlier_relax_enabled: bool = False
+    strict_bus_relaxation: bool = False
+    solver_mode: str = "v13"
     outlier_headroom_db: float = 2.0
     rebalance_unit_count: int = 0
     rebalance_driver_tracks: tuple[str, ...] = ()
@@ -489,6 +501,13 @@ class GainStagingSummary:
     headroom_db: float = 8.0
     target_max_fader_db: float = 0.0
     outlier_fader_cap_db: float = 0.0
+    median_fader_db: float | None = None
+    mean_abs_fader_db: float | None = None
+    comfort_band_pct: float | None = None
+    comfort_band_low_db: float = -6.0
+    comfort_band_high_db: float = 2.4
+    taper_health_unit_count: int = 0
+    reduced_allowance_disclosed: bool = False
 
 
 @dataclass
@@ -523,6 +542,9 @@ class SessionContext:
     preserve_incoming_balance: bool = True
     gain_staging_mode: str = GAIN_STAGING_PRESERVE_MIX
     detection_triage: dict[TriageKey, DetectionTriageEntry] = field(default_factory=dict)
+    strict_phase_groups: list[dict[str, Any]] = field(default_factory=list)
+    dry_null_config: dict[str, Any] = field(default_factory=dict)
+    stem_print_taps: list[dict[str, Any]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if self.gain_staging_mode not in VALID_GAIN_STAGING_MODES:

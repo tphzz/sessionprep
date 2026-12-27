@@ -12,24 +12,29 @@ from PySide6.QtCore import QEvent, QPoint, QRect, Qt, Signal
 from PySide6.QtGui import QEnterEvent
 from PySide6.QtWidgets import QApplication, QFrame, QLabel, QVBoxLayout, QWidget
 
+from sessionpreplib.signal_flow.analysis import DRY_OUTPUT_SCOPE_NOTE
+
 from ..theme import COLORS, FILE_COLOR_PEAK_CAPPED, FILE_COLOR_RMS_TARGET
 from .capabilities import capabilities_for_mode
 from .signal_flow_leaf import (
     LeafRenderContext,
     LeafTrackMeta,
     build_leaf_fader_breakdown_lines,
+    build_v13_accounting_lines,
+    cut_badge_style,
     format_db,
     format_num,
     is_leaf_inactive_class,
     resolve_leaf_governing,
     resolve_leaf_in_levels,
     resolve_leaf_pre_gain,
+    resolve_node_cut_badge,
     safe_float,
 )
 
 # WCAG AA (>= 4.5:1) red on #2b2b2b popover surface (6.16:1 contrast ratio).
 POPOVER_RED = "#ff8888"
-POPOVER_MAX_WIDTH = 380
+POPOVER_MAX_WIDTH = 430
 TABLE_POPOVER_MAX_WIDTH = 430
 _POPOVER_BG = "#2b2b2b"
 _TABLE_POPOVER_BG = "#202226"
@@ -235,6 +240,39 @@ def _leaf_header_meta(
     return badge, badge_col, accent, " \u00b7 ".join(sub_parts)
 
 
+def _cut_transition_line(node: Mapping[str, Any]) -> str:
+    in_c = str(node.get("in_cut_id") or "").strip()
+    out_c = str(node.get("out_cut_id") or "").strip()
+    in_p = node.get("in_cut_potential_db")
+    out_p = node.get("cut_potential_db")
+    net_db = safe_float(node.get("net_gain_delta_db"))
+    if in_c and out_c and in_p is not None and out_p is not None:
+        return (
+            f"In Cut ({in_c}, {format_db(in_p, signed=True)}) \u2192 "
+            f"Out Cut ({out_c}, {format_db(out_p, signed=True)}) = Net \u0394 {format_db(net_db, signed=True)}"
+        )
+    if out_c and out_p is not None:
+        return f"Cut {out_c} shift: {format_db(out_p, signed=True)}"
+    return ""
+
+
+def _cut_popover_row(node: Mapping[str, Any]) -> PopoverRow | None:
+    badge = resolve_node_cut_badge(node)
+    if not badge or badge == "\u2014":
+        return None
+    _, fg, _, _ = cut_badge_style(badge)
+    in_c = str(node.get("in_cut_id") or "").strip()
+    out_c = str(node.get("out_cut_id") or "").strip()
+    out_p = node.get("cut_potential_db")
+    if in_c and out_c and in_c != out_c and out_p is not None:
+        val = f"{badge} ({in_c} \u2192 {out_c}, {format_db(out_p, signed=True)})"
+    elif out_p is not None:
+        val = f"{badge} ({format_db(out_p, signed=True)})"
+    else:
+        val = badge
+    return PopoverRow("Topological Cut", val, fg, bold=True)
+
+
 def _explain_leaf_node(
     node_name: str,
     node: Mapping[str, Any],
@@ -253,10 +291,14 @@ def _explain_leaf_node(
     )
     ins_pk, ins_rms = node.get("pre_fader_peak_db"), node.get("pre_fader_rms_db")
     out_pk, out_rms = node.get("post_fader_peak_db"), node.get("post_fader_rms_db")
-    rows: list[PopoverRow] = [
+    rows: list[PopoverRow] = []
+    cut_row = _cut_popover_row(node)
+    if cut_row is not None:
+        rows.append(cut_row)
+    rows.extend((
         PopoverRow("In (Pk / RMS)", _fmt_pair(in_pk, in_rms, ctx.rms_off), _level_color(in_pk, ctx.target_pk)),
         PopoverRow("Pre-Gain / Clip", pre_txt, COLORS["metadata"] if inactive else FILE_COLOR_PEAK_CAPPED.name(), bold=not inactive),
-    ]
+    ))
     if meta is not None:
         _append_leaf_relax_rows(rows, meta, node, ctx, target_rms=target_rms)
     rows.extend((
@@ -305,60 +347,41 @@ def _bus_unsimulated_inserts(node: Mapping[str, Any]) -> list[str]:
     return raw_ins
 
 
-def _explain_bus_node(
-    node_name: str,
+def _bus_badge_and_accent(
     node: Mapping[str, Any],
     ctx: LeafRenderContext,
-) -> GraphNodeExplanation:
+) -> tuple[str, str, str]:
     overridden = bool(node.get("is_overridden"))
     staged = bool(node.get("staged")) and ctx.staging_enabled
     gov = str(node.get("governing") or "")
-    badge = (
-        f"OVERRIDE {format_num(safe_float(node.get('recommended_fader_db')) - safe_float(node.get('auto_fader_db')), signed=True)} dB"
-        if overridden
-        else (gov if (staged and gov in ("Peak", "RMS")) else ("Read-Only" if not ctx.staging_enabled else "Unstaged"))
-    )
-    badge_col = (
-        COLORS["attention"] if overridden
-        else (FILE_COLOR_PEAK_CAPPED.name() if gov == "Peak"
-              else (FILE_COLOR_RMS_TARGET.name() if gov == "RMS" else COLORS["metadata"]))
-    )
-    accent = COLORS["attention"] if overridden else (COLORS["clean"] if staged else "#7a8490")
-    slot_lbl = _slot_label_for_node(ctx.daw_mode, node)
-    in_pk = node.get("pre_insert_peak_db") if node.get("pre_insert_peak_db") is not None else node.get("pre_fader_peak_db")
-    in_rms = node.get("pre_insert_rms_db") if node.get("pre_insert_rms_db") is not None else node.get("pre_fader_rms_db")
-    ins_pk, ins_rms = node.get("pre_fader_peak_db"), node.get("pre_fader_rms_db")
-    out_pk, out_rms = node.get("post_fader_peak_db"), node.get("post_fader_rms_db")
+    is_out = bool(node.get("is_rebalance_outlier"))
+    if overridden:
+        diff = safe_float(node.get("recommended_fader_db")) - safe_float(node.get("auto_fader_db"))
+        return f"OVERRIDE {format_num(diff, signed=True)} dB", COLORS["attention"], COLORS["attention"]
+    if staged and is_out:
+        lbl = f"{gov} \u00b7 Out" if gov in ("Peak", "RMS") else "Outlier"
+        return lbl, COLORS["attention"], COLORS["attention"]
+    if staged and gov in ("Peak", "RMS"):
+        col = FILE_COLOR_PEAK_CAPPED.name() if gov == "Peak" else FILE_COLOR_RMS_TARGET.name()
+        return gov, col, COLORS["clean"]
+    return ("Read-Only" if not ctx.staging_enabled else "Unstaged"), COLORS["metadata"], (COLORS["clean"] if staged else "#7a8490")
+
+
+def _bus_equation_lines(
+    node: Mapping[str, Any],
+    ctx: LeafRenderContext,
+    *,
+    slot_lbl: str,
+    uses_trim: bool,
+    staged: bool,
+) -> list[str]:
     trim_db = safe_float(node.get("recommended_trim_db"))
     fdr_db = safe_float(node.get("recommended_fader_db"))
-    auto_db = safe_float(node.get("auto_fader_db"))
     net_db = safe_float(node.get("net_gain_delta_db"))
-    plug = str(node.get("slot_a_trim_plugin") or "")
-    strat = str(node.get("staging_strategy") or "")
-    uses_trim = staged and strat in ("trim_and_fader", "trim_only")
-
-    trim_val = (
-        f"{format_db(trim_db, signed=True)} ({plug})" if (uses_trim and plug)
-        else (format_db(trim_db, signed=True) if uses_trim else "\u2014")
-    )
-    fdr_val = (
-        f"{format_db(fdr_db, signed=True)} (auto {format_db(auto_db, signed=True)})"
-        if overridden
-        else format_db(fdr_db, signed=True)
-    )
-    net_col = (
-        COLORS["attention"] if (overridden or (staged and not ctx.ignore_balance and abs(net_db) > 0.15))
-        else (COLORS["clean"] if staged else COLORS["metadata"])
-    )
-    rows = [
-        PopoverRow("Bus In (Pk / RMS)", _fmt_pair(in_pk, in_rms, ctx.rms_off), _level_color(in_pk, ctx.target_pk)),
-        PopoverRow(slot_lbl, trim_val, FILE_COLOR_PEAK_CAPPED.name() if (uses_trim and plug) else COLORS["metadata"], bold=uses_trim and bool(plug)),
-        PopoverRow("To Inserts", _fmt_pair(ins_pk, ins_rms, ctx.rms_off), _level_color(ins_pk, ctx.target_pk, default=COLORS["clean"]), bold=staged),
-        PopoverRow("Bus Fader", fdr_val, COLORS["attention"] if overridden else "#dddddd", bold=overridden),
-        PopoverRow("Bus Out (Pk / RMS)", _fmt_pair(out_pk, out_rms, ctx.rms_off), _level_color(out_pk, ctx.target_pk, default="#dddddd")),
-        PopoverRow("Net \u0394", f"{format_db(net_db, signed=True)} {'\u2713' if (staged and not overridden and abs(net_db) <= 0.15) else ''}".strip(), net_col, bold=staged),
-    ]
     eq_lines = [_bus_feeders_line(node)]
+    cut_line = _cut_transition_line(node)
+    if cut_line:
+        eq_lines.append(cut_line)
     if uses_trim and not ctx.ignore_balance:
         eq_lines.append(
             f"Math: {format_db(trim_db, signed=True)} {slot_lbl} + {format_db(fdr_db, signed=True)} Fader = {format_db(net_db, signed=True)} net"
@@ -369,10 +392,67 @@ def _explain_bus_node(
         eq_lines.append(
             f"Fader-only staging: no {slot_lbl} trim applied; bus fader set to {format_db(fdr_db, signed=True)} (net {format_db(net_db, signed=True)})."
         )
+    if node.get("is_cut_locked"):
+        eq_lines.append("Locked across shared cut: bypass route locks upstream and downstream cuts together.")
+    if node.get("is_rebalance_outlier") and node.get("outlier_driver"):
+        pol = str(node.get("relaxation_policy") or "ordinary")
+        eq_lines.append(f"Outlier driver: {node['outlier_driver']} ({pol} relaxation policy)")
+    eq_lines.extend(build_v13_accounting_lines(node))
     unsim = _bus_unsimulated_inserts(node)
     if unsim:
         extra = f" (+{len(unsim) - 3})" if len(unsim) > 3 else ""
         eq_lines.append("Unsimulated template inserts: " + ", ".join(unsim[:3]) + extra)
+    return eq_lines
+
+
+def _explain_bus_node(
+    node_name: str,
+    node: Mapping[str, Any],
+    ctx: LeafRenderContext,
+) -> GraphNodeExplanation:
+    overridden = bool(node.get("is_overridden"))
+    staged = bool(node.get("staged")) and ctx.staging_enabled
+    badge, badge_col, accent = _bus_badge_and_accent(node, ctx)
+    slot_lbl = _slot_label_for_node(ctx.daw_mode, node)
+    in_pk = node.get("pre_insert_peak_db") if node.get("pre_insert_peak_db") is not None else node.get("pre_fader_peak_db")
+    in_rms = node.get("pre_insert_rms_db") if node.get("pre_insert_rms_db") is not None else node.get("pre_fader_rms_db")
+    ins_pk, ins_rms = node.get("pre_fader_peak_db"), node.get("pre_fader_rms_db")
+    out_pk, out_rms = node.get("post_fader_peak_db"), node.get("post_fader_rms_db")
+    trim_db = safe_float(node.get("recommended_trim_db"))
+    fdr_db = safe_float(node.get("recommended_fader_db"))
+    auto_db = safe_float(node.get("auto_fader_db"))
+    net_db = safe_float(node.get("net_gain_delta_db"))
+    plug = str(node.get("slot_a_trim_plugin") or "")
+    uses_trim = staged and str(node.get("staging_strategy") or "") in ("trim_and_fader", "trim_only")
+
+    trim_val = (
+        f"{format_db(trim_db, signed=True)} ({plug})" if (uses_trim and plug)
+        else (format_db(trim_db, signed=True) if uses_trim else "\u2014")
+    )
+    fdr_val = (
+        f"{format_db(fdr_db, signed=True)} (auto {format_db(auto_db, signed=True)})"
+        if overridden
+        else format_db(fdr_db, signed=True)
+    )
+    in_p, out_p = node.get("in_cut_potential_db"), node.get("cut_potential_db")
+    exp_net = (safe_float(out_p) - safe_float(in_p)) if (in_p is not None and out_p is not None) else 0.0
+    net_ok = staged and not overridden and abs(net_db - exp_net) <= 0.15
+    net_col = COLORS["attention"] if (overridden or (staged and not ctx.ignore_balance and not net_ok)) else (
+        COLORS["clean"] if staged else COLORS["metadata"]
+    )
+    rows: list[PopoverRow] = []
+    cut_row = _cut_popover_row(node)
+    if cut_row is not None:
+        rows.append(cut_row)
+    rows.extend((
+        PopoverRow("Bus In (Pk / RMS)", _fmt_pair(in_pk, in_rms, ctx.rms_off), _level_color(in_pk, ctx.target_pk)),
+        PopoverRow(slot_lbl, trim_val, FILE_COLOR_PEAK_CAPPED.name() if (uses_trim and plug) else COLORS["metadata"], bold=uses_trim and bool(plug)),
+        PopoverRow("To Inserts", _fmt_pair(ins_pk, ins_rms, ctx.rms_off), _level_color(ins_pk, ctx.target_pk, default=COLORS["clean"]), bold=staged),
+        PopoverRow("Bus Fader", fdr_val, COLORS["attention"] if overridden else "#dddddd", bold=overridden),
+        PopoverRow("Bus Out (Pk / RMS)", _fmt_pair(out_pk, out_rms, ctx.rms_off), _level_color(out_pk, ctx.target_pk, default="#dddddd")),
+        PopoverRow("Net \u0394", f"{format_db(net_db, signed=True)} {'\u2713' if net_ok else ''}".strip(), net_col, bold=staged),
+    ))
+    eq_lines = _bus_equation_lines(node, ctx, slot_lbl=slot_lbl, uses_trim=uses_trim, staged=staged)
     footer = "Double-click to edit bus fader override \u00b7 Click to trace path" if staged else "Click to trace path"
     actions: tuple[tuple[str, str], ...] = (
         (("pin", "Click to pin path trace"), ("edit", "Edit bus fader override")) if staged
@@ -459,6 +539,7 @@ def _explain_master_node(
     node_name: str,
     node: Mapping[str, Any],
     ctx: LeafRenderContext,
+    graph_dict: Mapping[str, Any] | None = None,
 ) -> GraphNodeExplanation:
     in_pk = node.get("pre_insert_peak_db") if node.get("pre_insert_peak_db") is not None else node.get("pre_fader_peak_db")
     in_rms = node.get("pre_insert_rms_db") if node.get("pre_insert_rms_db") is not None else node.get("pre_fader_rms_db")
@@ -468,9 +549,22 @@ def _explain_master_node(
     rows = [
         PopoverRow("In (Pk / RMS)", _fmt_pair(in_pk, in_rms, ctx.rms_off), _level_color(in_pk, ctx.target_pk)),
         PopoverRow("Post-Fader Out", _fmt_pair(out_pk, out_rms, ctx.rms_off), out_col, bold=True),
-        PopoverRow("Staging Mode", "Annotated only (0.0 dB fader)", COLORS["metadata"]),
     ]
-    eq_lines = [_bus_feeders_line(node), "Master output is measured for peak/RMS verification and never altered on Create."]
+    val = (graph_dict or {}).get("balance_validation") if isinstance(graph_dict, Mapping) else None
+    eq_lines = [_bus_feeders_line(node)]
+    if isinstance(val, Mapping) and val.get("solver_mode") == "v13":
+        tp = val.get("dry_output_true_peak_db")
+        if val.get("dry_output_verified"):
+            tp_s = f" ({float(tp):.1f} dBTP)" if tp is not None else ""
+            rows.append(PopoverRow("Dry Output", f"Dry Output Verified{tp_s}", COLORS["clean"], bold=True))
+        elif val.get("true_peak_unverified"):
+            rows.append(PopoverRow("Dry Output", "True Peak Unverified", COLORS["attention"], bold=True))
+        else:
+            rows.append(PopoverRow("Dry Output", "Exceeds dry limit (-2 dBFS / -1 dBTP)", POPOVER_RED, bold=True))
+        eq_lines.append(str(val.get("dry_output_scope_note") or DRY_OUTPUT_SCOPE_NOTE))
+    else:
+        rows.append(PopoverRow("Staging Mode", "Annotated only (0.0 dB fader)", COLORS["metadata"]))
+        eq_lines.append("Master output is measured for peak/RMS verification and never altered on Create.")
     return _compose_explanation(
         node_name, badge, COLORS["metadata"], out_col, "Master Output", rows, eq_lines, "Click to trace path",
         footer_actions=(("pin", "Click to pin path trace"),),
@@ -518,10 +612,63 @@ def build_graph_node_explanation(
     if role == "terminal":
         return _explain_terminal_node(node_name, node_dict, render_ctx)
     if role == "master":
-        return _explain_master_node(node_name, node_dict, render_ctx)
+        return _explain_master_node(node_name, node_dict, render_ctx, graph_dict)
     if role in ("exempt", "folder"):
         return _explain_exempt_or_folder_node(node_name, role, node_dict, render_ctx)
     return _explain_bus_node(node_name, node_dict, render_ctx)
+
+
+def build_bus_breakdown_card(
+    node: Mapping[str, Any],
+    ctx: LeafRenderContext,
+) -> TableBreakdownCard | None:
+    """Build a styled rich breakdown card for bus Cut / Fader / Net Δ hover cells."""
+    name = str(node.get("track_name") or "Bus")
+    badge = resolve_node_cut_badge(node)
+    cut_line = _cut_transition_line(node)
+    acct = build_v13_accounting_lines(node)
+    staged = bool(node.get("staged")) and ctx.staging_enabled
+    if not cut_line and not acct and not staged:
+        return None
+    slot_lbl = _slot_label_for_node(ctx.daw_mode, node)
+    trim_db = safe_float(node.get("recommended_trim_db"))
+    fdr_db = safe_float(node.get("recommended_fader_db"))
+    net_db = safe_float(node.get("net_gain_delta_db"))
+    details: list[str] = []
+    if cut_line:
+        details.append(cut_line)
+    if staged and str(node.get("staging_strategy") or "") in ("trim_and_fader", "trim_only"):
+        details.append(
+            f"Math: {format_db(trim_db, signed=True)} {slot_lbl} + {format_db(fdr_db, signed=True)} Fader = {format_db(net_db, signed=True)}"
+        )
+    if node.get("is_cut_locked"):
+        details.append("Locked across shared cut: bypass route locks upstream & downstream cuts together.")
+    if node.get("is_rebalance_outlier") and node.get("outlier_driver"):
+        pol = str(node.get("relaxation_policy") or "ordinary")
+        details.append(f"Outlier driver: {node['outlier_driver']} ({pol} policy)")
+    details.extend(acct)
+    in_p, out_p = node.get("in_cut_potential_db"), node.get("cut_potential_db")
+    exp_net = (safe_float(out_p) - safe_float(in_p)) if (in_p is not None and out_p is not None) else 0.0
+    is_out = bool(node.get("is_rebalance_outlier"))
+    if node.get("is_terminal"):
+        sum_line = f"Net \u0394: {format_db(net_db, signed=True)} T (terminal mix ceiling)"
+        sum_col, acc_col = "#78b7ff", "#ffaa00"
+    elif abs(net_db - exp_net) <= 0.15 and not node.get("is_overridden"):
+        sum_line = f"Net \u0394: {format_db(net_db, signed=True)} \u2713 (dry balance preserved)"
+        sum_col = COLORS["clean"]
+        acc_col = COLORS["attention"] if is_out else cut_badge_style(badge)[1]
+    else:
+        sum_line = f"Net \u0394: {format_db(net_db, signed=True)} \u25b2"
+        sum_col = acc_col = COLORS["attention"]
+    title = f"{name} \u00b7 Cut {badge}" if badge and badge != "\u2014" else name
+    return TableBreakdownCard(
+        title=title,
+        detail_lines=tuple(details),
+        summary_line=sum_line,
+        summary_color=sum_col,
+        accent_color=acc_col,
+        plain_text="\n".join([title, *details, sum_line]),
+    )
 
 
 def build_leaf_fader_breakdown_card(

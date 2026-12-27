@@ -195,11 +195,11 @@ def test_tier0_header_fader_and_net_delta_reflect_p95_rebalance_relaxed_outlier_
 
         # Shifted balanced leaves show calm #4499ff Fader + breakdown tooltip and -3.5 ✓ Net Δ (NOT amber ▲!)
         kick_r = panel._row_by_node["Bass drum_01"]
-        assert panel.table.item(kick_r, 5).foreground().color().name().lower() == COLORS["information"]
-        fdr_tip = panel.table.item(kick_r, 5).toolTip()
+        assert panel.table.item(kick_r, 6).foreground().color().name().lower() == COLORS["information"]
+        fdr_tip = panel.table.item(kick_r, 6).toolTip()
         assert "Raw inverse fader: +3.0 dB" in fdr_tip and "Phase 2 P95 rebalance shift: -3.5 dB" in fdr_tip
-        assert panel.table.item(kick_r, 7).text() == "-3.5 \u2713"
-        assert panel.table.item(kick_r, 7).foreground().color().name().lower() == COLORS["information"]
+        assert panel.table.item(kick_r, 8).text() == "-3.5 \u2713"
+        assert panel.table.item(kick_r, 8).foreground().color().name().lower() == COLORS["information"]
 
         # Status pill tooltip includes TIER 0 shift provenance
         assert "TIER 0 shift: -3.5 dB (P95 \u00b7 Synths_01 \u00b7 1 outlier)" in panel.status_pill.toolTip()
@@ -208,10 +208,10 @@ def test_tier0_header_fader_and_net_delta_reflect_p95_rebalance_relaxed_outlier_
         graph["nodes"]["Bass drum_01"]["net_gain_delta_db"] = -2.2
         panel.show_graph(graph, staging_enabled=True, leaf_meta=meta)
         kr2 = panel._row_by_node["Bass drum_01"]
-        assert panel.table.item(kr2, 7).text() == "-2.2 \u25b2"
-        assert panel.table.item(kr2, 7).foreground().color().name().lower() == COLORS["attention"]
+        assert panel.table.item(kr2, 8).text() == "-2.2 \u25b2"
+        assert panel.table.item(kr2, 8).foreground().color().name().lower() == COLORS["attention"]
 
-        # Relaxed outlier adds explicit relaxation tooltips on Col 3 & Col 4
+        # Relaxed outlier adds explicit relaxation tooltips on Col 4 & Col 5
         meta["Vocoder_01"] = LeafTrackMeta(
             "Vocoder_01", "Vocoder_01.wav", 2, "HIT", "HIT", True,
             planned_pre_db=-7.0, planned_fader_db=3.5, source_filename="Vocoder_01.wav",
@@ -221,8 +221,8 @@ def test_tier0_header_fader_and_net_delta_reflect_p95_rebalance_relaxed_outlier_
         graph["nodes"]["Vocoder_01"]["pre_fader_peak_db"] = -4.0
         panel.show_graph(graph, staging_enabled=True, leaf_meta=meta)
         vr = panel._row_by_node["Vocoder_01"]
-        assert "Outlier peak relaxation: -9.0 dB" in panel.table.item(vr, 3).toolTip()
-        assert "Outlier peak relaxed +2.0 dB" in panel.table.item(vr, 4).toolTip()
+        assert "Outlier peak relaxation: -9.0 dB" in panel.table.item(vr, 4).toolTip()
+        assert "Outlier peak relaxed +2.0 dB" in panel.table.item(vr, 5).toolTip()
     finally:
         dispose_window(panel)
 
@@ -291,18 +291,20 @@ def test_signal_flow_toolbar_rebalance_toggle_outlier_checkbox_unassigned_and_36
         panel.show_graph(graph, staging_enabled=True, leaf_meta=_p95_meta(), unassigned_leaves=unassigned)
         panel.active_only_cb.setChecked(False)
 
-        voc_cb = panel.table.cellWidget(panel._row_by_node["Vocoder_01"], 8).findChild(QCheckBox)
-        kik_cb = panel.table.cellWidget(panel._row_by_node["Bass drum_01"], 8).findChild(QCheckBox)
+        voc_cb = panel.table.cellWidget(panel._row_by_node["Vocoder_01"], 9).findChild(QCheckBox)
+        kik_cb = panel.table.cellWidget(panel._row_by_node["Bass drum_01"], 9).findChild(QCheckBox)
         u_row = next(
             r for r in range(panel.table.rowCount())
             if panel.table.item(r, 0) and panel.table.item(r, 0).data(Qt.ItemDataRole.UserRole) == UNASSIGNED_LEAF_ROLE
         )
-        un_cb = panel.table.cellWidget(u_row, 8).findChild(QCheckBox)
+        un_cb = panel.table.cellWidget(u_row, 9).findChild(QCheckBox)
         assert voc_cb is not None and voc_cb.isChecked() is True and voc_cb.isEnabled() is True
         assert kik_cb is not None and kik_cb.isChecked() is False and kik_cb.isEnabled() is True
         assert un_cb is not None and un_cb.isEnabled() is True
-        # Bus rows have no checkbox in Col 8
-        assert panel.table.cellWidget(panel._row_by_node["KIK"], 8) is None
+        # Staged non-terminal bus KIK exposes interactive bus Outlier checkbox in Col 9; Terminal MIX 1 & Stereo Out do not
+        assert panel.table.cellWidget(panel._row_by_node["KIK"], 9).findChild(QCheckBox) is not None
+        assert panel.table.cellWidget(panel._row_by_node["MIX 1"], 9) is None
+        assert panel.table.cellWidget(panel._row_by_node["Stereo Out"], 9) is None
 
         # Smart toggle: unchecking auto-outlier emits False; checking bulk emits True; checking unassigned emits True
         voc_cb.setChecked(False)
@@ -407,7 +409,7 @@ def test_graph_hover_popover_debounce_cancel_and_dismiss_lifecycle() -> None:
         assert gview._hover_popover.isVisible()
         assert gview._hover_popover.current_node == "Bass drum_01"
         assert "Phase 2 P95 rebalance shift: -3.5 dB" in gview._hover_popover.plain_text
-        assert gview._hover_popover.width() <= 380
+        assert gview._hover_popover.width() <= 430
 
         # Click, zoom, Esc, and hideEvent all dismiss immediately
         gview._on_card_clicked("Bass drum_01")
@@ -738,7 +740,7 @@ def test_table_fader_and_net_delta_cells_show_styled_breakdown_popover_and_dismi
         app.processEvents()
 
         row = panel._row_by_node["Bass drum_01"]
-        for col in (5, 7):
+        for col in (6, 8):
             vrect = panel.table.visualRect(panel.table.model().index(row, col))
             pos = vrect.center()
             gpos = panel.table.viewport().mapToGlobal(pos)
@@ -765,10 +767,10 @@ def test_table_fader_and_net_delta_cells_show_styled_breakdown_popover_and_dismi
         from PySide6.QtCore import QPointF
         from PySide6.QtGui import QEnterEvent
 
-        kik_spin = panel.table.cellWidget(panel._row_by_node["KIK"], 5)
+        kik_spin = panel.table.cellWidget(panel._row_by_node["KIK"], 6)
         assert kik_spin is not None
         for cell_widget in (panel._outlier_cb_by_file["Bass drum_01.wav"], kik_spin):
-            vrect = panel.table.visualRect(panel.table.model().index(row, 7))
+            vrect = panel.table.visualRect(panel.table.model().index(row, 8))
             panel.table.viewportEvent(
                 QHelpEvent(QEvent.Type.ToolTip, vrect.center(), panel.table.viewport().mapToGlobal(vrect.center()))
             )
@@ -782,7 +784,7 @@ def test_table_fader_and_net_delta_cells_show_styled_breakdown_popover_and_dismi
 
         # Collapsing TIER 0 programmatically also dismisses any visible breakdown popover
         out_row = panel._row_by_node["Vocoder_01"]
-        vrect = panel.table.visualRect(panel.table.model().index(out_row, 5))
+        vrect = panel.table.visualRect(panel.table.model().index(out_row, 6))
         panel.table.viewportEvent(
             QHelpEvent(QEvent.Type.ToolTip, vrect.center(), panel.table.viewport().mapToGlobal(vrect.center()))
         )

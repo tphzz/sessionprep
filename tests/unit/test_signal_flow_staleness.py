@@ -449,8 +449,8 @@ def test_format_stale_reasons_short_and_live_window_setup_table_shift_suppressio
         win.track_table_controller.populate_setup_table()
         assert daw_ctrl.page.setup_table.columnCount() == 6
         daw_ctrl.signal_flow_ctrl.sync_from_session()
-        assert daw_ctrl.page.signal_flow_panel.table.item(1, 5).text() == "-2.0 dB (fixed)"
-        assert "headroom shift" in daw_ctrl.page.signal_flow_panel.table.item(1, 5).toolTip()
+        assert daw_ctrl.page.signal_flow_panel.table.item(1, 6).text() == "-2.0 dB (fixed)"
+        assert "headroom shift" in daw_ctrl.page.signal_flow_panel.table.item(1, 6).toolTip()
 
         # Manual gain edit marks Signal Flow red stale cleanly
         tc.processor_results["bimodal_normalize"].gain_db = -4.0
@@ -764,27 +764,31 @@ def test_daw_switch_rebalances_faders_preserves_prepare_ready_and_roundtrips_fre
         daw_ctrl.signal_flow_ctrl.compute_preview()
         _pump_until_idle(qapp, daw_ctrl)
         assert daw_ctrl.signal_flow_ctrl.active_graph_stale_reasons() == []
-        assert t1.processor_results["bimodal_normalize"].data["fader_offset"] == pytest.approx(4.0)
-        assert t2.processor_results["bimodal_normalize"].data["fader_offset"] == pytest.approx(0.0)
+        pt_f1 = t1.processor_results["bimodal_normalize"].data["fader_offset"]
+        pt_f2 = t2.processor_results["bimodal_normalize"].data["fader_offset"]
+        assert pt_f1 - pt_f2 == pytest.approx(4.0, abs=1e-6)
+        assert pt_f1 <= 4.8 + 1e-6
 
-        # Switch to Cubase Blank (+6.0 dB ceiling -> unity floor 0.0 dB: Vocoder=0.0, BassDrum=-4.0)
+        # Switch to Cubase Blank (+6.0 dB ceiling -> tighter ceiling-aware centering)
         daw_ctrl.populate_daw_combo("cubase_blank")
         assert win.state.session.prepare_state == "ready"
-        assert t1.processor_results["bimodal_normalize"].data["fader_offset"] == pytest.approx(0.0)
-        assert t2.processor_results["bimodal_normalize"].data["fader_offset"] == pytest.approx(-4.0)
-        assert win.state.session.output_tracks[1].processor_results["bimodal_normalize"].data["fader_offset"] == pytest.approx(-4.0)
+        cb_f1 = t1.processor_results["bimodal_normalize"].data["fader_offset"]
+        cb_f2 = t2.processor_results["bimodal_normalize"].data["fader_offset"]
+        assert cb_f1 - cb_f2 == pytest.approx(4.0, abs=1e-6)
+        assert cb_f1 < pt_f1 - 0.1
+        assert win.state.session.output_tracks[1].processor_results["bimodal_normalize"].data["fader_offset"] == pytest.approx(cb_f2)
         assert daw_ctrl.page.setup_table.columnCount() == 6
 
         # Switch back to Pro Tools (+12.0 dB ceiling): exact faders restored & cached Signal Flow stays 100% FRESH
         daw_ctrl.populate_daw_combo("protools_0")
         assert win.state.session.prepare_state == "ready"
-        assert t1.processor_results["bimodal_normalize"].data["fader_offset"] == pytest.approx(4.0)
-        assert t2.processor_results["bimodal_normalize"].data["fader_offset"] == pytest.approx(0.0)
+        assert t1.processor_results["bimodal_normalize"].data["fader_offset"] == pytest.approx(pt_f1)
+        assert t2.processor_results["bimodal_normalize"].data["fader_offset"] == pytest.approx(pt_f2)
         assert daw_ctrl.signal_flow_ctrl.active_graph_stale_reasons() == []
 
-        # Editing fader_headroom_db reports clean single reason ["daw_config"] (no duplicate "track_gains")
+        # Editing fader_headroom_mode reports clean single reason ["daw_config"] (no duplicate "track_gains")
         saved_ctx = win.state.session.daw_state[pt.id]["signal_flow"]["preview_context"]
-        win.state.session_overrides["analysis.fader_headroom_db"] = 4.0
+        win.state.session_overrides["analysis.fader_headroom_mode"] = "auto_extra_room"
         win._analysis_ctrl.rebalance_for_active_daw()  # type: ignore[union-attr]
         cur_ctx = daw_ctrl.signal_flow_ctrl.current_preview_context()
         assert signal_flow_staleness_reasons({"preview_context": saved_ctx}, cur_ctx) == ["daw_config"]
@@ -942,7 +946,7 @@ def test_spsession_restore_heals_stale_daw_ceiling_faders_and_populates_gain_sta
         assert restored is not None
         assert restored.prepare_state == "ready"
         assert "bimodal_normalize" in restored.gain_staging
-        assert restored.gain_staging["bimodal_normalize"].fader_rebalance_shift == pytest.approx(7.0)
+        assert restored.gain_staging["bimodal_normalize"].fader_rebalance_shift == pytest.approx(-7.0)
         assert restored.tracks[0].processor_results["bimodal_normalize"].data["fader_offset"] == pytest.approx(0.0)
         assert restored.output_tracks[0].processor_results["bimodal_normalize"].data["fader_offset"] == pytest.approx(0.0)
         assert win.daw_controller.page.setup_table.columnCount() == 6

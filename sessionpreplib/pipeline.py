@@ -407,9 +407,12 @@ class Pipeline:
             session, linked_groups=session.config.get("_gain_linked_groups"),
             headroom_db=self.config.get("fader_headroom_db", 8.0),
             anchor=self.config.get("anchor"),
+            headroom_mode=self.config.get("fader_headroom_mode"),
             rebalance_mode=self.config.get("fader_rebalance_mode"),
             outlier_headroom_db=self.config.get("fader_outlier_headroom_db"),
             allow_outlier_relax=self.config.get("fader_rebalance_outlier_relax"),
+            strict_bus_relaxation=self.config.get("fader_strict_bus_relaxation"),
+            solver_mode=self.config.get("_rebalance_solver_mode"),
         )
         self._emit("session.group_gains_complete")
         return session
@@ -807,7 +810,8 @@ class Pipeline:
             and float(pr.data.get("outlier_relaxed_db", 0.0) or 0.0) > 1e-9
             for t in session.tracks
         )
-        if not has_relaxed:
+        gs_norm = session.gain_staging.get("bimodal_normalize")
+        if not has_relaxed and not (gs_norm is not None and gs_norm.outlier_relax_enabled):
             return
         headroom = self.config.get("fader_headroom_db", session.config.get("fader_headroom_db", 8.0))
         anchor = self.config.get("anchor", session.config.get("anchor"))
@@ -818,9 +822,12 @@ class Pipeline:
             linked_groups=session.config.get("_gain_linked_groups"),
             headroom_db=headroom,
             anchor=anchor,
+            headroom_mode=self.config.get("fader_headroom_mode", session.config.get("fader_headroom_mode")),
             rebalance_mode=reb_mode,
             outlier_headroom_db=out_hr,
             allow_outlier_relax=False,
+            strict_bus_relaxation=self.config.get("fader_strict_bus_relaxation", session.config.get("fader_strict_bus_relaxation")),
+            solver_mode=self.config.get("_rebalance_solver_mode", session.config.get("_rebalance_solver_mode")),
             allow_disk_reload=False,
         )
         if session.output_tracks:

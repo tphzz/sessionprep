@@ -1919,6 +1919,75 @@ def _load_preview_dawproject(
     return mmap, _inspect_topology_from_root(root, mmap, path, preferred_trim_plugin=preferred_trim_plugin)
 
 
+def run_dawproject_signal_flow(
+    mixer: MixerSession,
+    donors: tuple[Vst3TrimDonor, ...],
+    session: SessionContext,
+    leaf_entries: Mapping[str, tuple[TrackContext, TrackStagingPlan]],
+    leaf_gains: Mapping[str, tuple[float, float, float, float]],
+    *,
+    gain_mode: str = GAIN_MODE_TRIM_AND_FADER,
+    insert_track_trim: bool = True,
+    trim_plugin: str = "auto",
+    apply_trim_gain: bool = True,
+    stage_bus_faders: bool = True,
+    pan_law_db: float = -3.0,
+    fader_ceiling_db: float = 6.0,
+    strict_slot_a: bool = False,
+    leaf_loader: Callable[[str], LeafAudioInput | None] | None = None,
+    bus_fader_overrides: Mapping[str, float] | None = None,
+    bus_outlier_overrides: Mapping[str, bool] | None = None,
+    progress_cb: Callable[[int, int, str], None] | None = None,
+    cancel_cb: Callable[[], bool] | None = None,
+) -> SignalFlowGraph:
+    """Shared DAWproject signal-flow solver entry point used by both preview and export."""
+    pref = normalize_dawproject_trim_plugin(trim_plugin)
+    gs_mode = session.effective_gain_staging_mode()
+    eff_mode = resolve_effective_gain_mode(
+        gain_mode, gain_staging_mode=gs_mode, default_method=TRACK_GAIN_METHOD_TRIM,
+    )
+    eff_insert_trim = bool(insert_track_trim) and eff_mode in (GAIN_MODE_TRIM_AND_FADER, GAIN_MODE_TRIM_UNITY)
+    cal_bounds = (
+        calibrated_vst3_donor_bounds(donors, preferred_plugin_id=pref)
+        if (apply_trim_gain and eff_insert_trim)
+        else {}
+    )
+    st_bounds = cal_bounds.get("Stereo") or next(iter(cal_bounds.values()), None)
+    lt_min, lt_max = st_bounds if st_bounds is not None else (None, None)
+    limits = dawproject_host_limits(fader_ceiling_db, leaf_trim_min_db=lt_min, leaf_trim_max_db=lt_max)
+    eff_stage_buses = bool(stage_bus_faders and session.gain_staging_enabled)
+    uses_trim = eff_mode in (GAIN_MODE_TRIM_AND_FADER, GAIN_MODE_TRIM_UNITY)
+    from ..signal_flow import build_session_leaf_metadata, extract_session_phase3_specs
+
+    leaf_tracks = {k: tc for k, (tc, _pl) in leaf_entries.items()}
+    leaf_meta, anchor_leaf = build_session_leaf_metadata(session, leaf_tracks, uses_trim=uses_trim)
+    stem_taps, strict_groups, dry_null_specs = extract_session_phase3_specs(session)
+    has_trim_conv = (
+        apply_trim_gain and eff_insert_trim and eff_mode == GAIN_MODE_TRIM_AND_FADER
+        and has_calibrated_vst3_trim_donor(donors, preferred_plugin_id=pref)
+    )
+    allow_convergence = (eff_mode == GAIN_MODE_CLIP_AND_FADER or has_trim_conv) and any(
+        m.get("has_intrinsic") for m in leaf_meta.values()
+    )
+    leaf_sigs = leaf_file_signatures_from_entries(leaf_entries)
+    leaf_filepaths = {k: pl.filepath for k, (_tc, pl) in leaf_entries.items() if pl.filepath} if leaf_sigs is not None else {}
+    return build_signal_flow(
+        mixer, None, dict(session.config),
+        host_limits=limits, pan_law_db=pan_law_db, stage_bus_faders=eff_stage_buses,
+        attenuate_only=signal_flow_attenuate_only(eff_mode, gain_staging_mode=gs_mode),
+        strict_slot_a=strict_slot_a, allow_leaf_convergence=allow_convergence,
+        leaf_loader=leaf_loader, leaf_gains=dict(leaf_gains),
+        leaf_file_signatures=leaf_sigs,
+        leaf_filepaths=leaf_filepaths,
+        bus_fader_overrides=bus_fader_overrides, bus_outlier_overrides=bus_outlier_overrides,
+        leaf_metadata=leaf_meta, named_anchor_leaf=anchor_leaf,
+        stem_print_taps=stem_taps or None,
+        strict_groups=strict_groups or None,
+        dry_null_specs=dry_null_specs or None,
+        progress_cb=progress_cb, cancel_cb=cancel_cb,
+    )
+
+
 def preview_dawproject_signal_flow(
     template_path: str | Path | None,
     session: SessionContext,
@@ -1935,6 +2004,7 @@ def preview_dawproject_signal_flow(
     is_blank_project: bool = False,
     remove_unused_buses: bool = True,
     bus_fader_overrides: Mapping[str, float] | None = None,
+    bus_outlier_overrides: Mapping[str, bool] | None = None,
     progress_cb: Callable[[int, int, str], None] | None = None,
     cancel_cb: Callable[[], bool] | None = None,
 ) -> SignalFlowGraph:
@@ -1958,7 +2028,6 @@ def preview_dawproject_signal_flow(
     st_bounds = cal_bounds.get("Stereo") or next(iter(cal_bounds.values()), None)
     lt_min, lt_max = st_bounds if st_bounds is not None else (None, None)
 
-    eff_stage_buses = bool(stage_bus_faders and session.gain_staging_enabled)
     excluded: dict[str, str] = {}
     mixer, leaf_entries, leaf_gains = _inject_virtual_preview_leaves(
         mmap, topo, session, assignments, folders,
@@ -1969,24 +2038,13 @@ def preview_dawproject_signal_flow(
         ),
         excluded,
     )
-    limits = dawproject_host_limits(fader_ceiling_db, leaf_trim_min_db=lt_min, leaf_trim_max_db=lt_max)
-    attenuate_only = signal_flow_attenuate_only(eff_mode, gain_staging_mode=gs_mode)
-    allow_convergence = eff_stage_buses and (
-        eff_mode == GAIN_MODE_CLIP_AND_FADER
-        or (
-            apply_trim_gain and eff_insert_trim and eff_mode == GAIN_MODE_TRIM_AND_FADER
-            and has_calibrated_vst3_trim_donor(mmap.donors, preferred_plugin_id=pref)
-        )
-    )
-    graph = build_signal_flow(
-        mixer, None, dict(session.config),
-        host_limits=limits, pan_law_db=pan_law_db,
-        stage_bus_faders=eff_stage_buses, attenuate_only=attenuate_only,
-        strict_slot_a=False, allow_leaf_convergence=allow_convergence,
+    graph = run_dawproject_signal_flow(
+        mixer, mmap.donors, session, leaf_entries, leaf_gains,
+        gain_mode=gain_mode, insert_track_trim=insert_track_trim, trim_plugin=pref,
+        apply_trim_gain=apply_trim_gain, stage_bus_faders=stage_bus_faders,
+        pan_law_db=pan_law_db, fader_ceiling_db=fader_ceiling_db, strict_slot_a=False,
         leaf_loader=lambda name: _load_preview_leaf(name, leaf_entries, excluded),
-        leaf_gains=leaf_gains,
-        leaf_file_signatures=leaf_file_signatures_from_entries(leaf_entries),
-        bus_fader_overrides=bus_fader_overrides,
+        bus_fader_overrides=bus_fader_overrides, bus_outlier_overrides=bus_outlier_overrides,
         progress_cb=progress_cb, cancel_cb=cancel_cb,
     )
     graph.excluded_tracks = excluded

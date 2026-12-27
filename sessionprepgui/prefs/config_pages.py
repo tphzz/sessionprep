@@ -557,6 +557,39 @@ def _register_processor_pages(tree, build_page, register_page, repair_params) ->
     register_page(repair_item, repairs, "processors.corrective")
 
 
+def install_headroom_profile_wiring(widgets: list[tuple[str, QWidget]]) -> Callable[[], None]:
+    """Gate Custom headroom (dB) on Ride-Room Profile and Strict bus protection on outlier relaxation."""
+    by_key = dict(widgets)
+    mode_combo = by_key.get("fader_headroom_mode")
+    custom_db = by_key.get("fader_headroom_db")
+    relax_cb = by_key.get("fader_rebalance_outlier_relax")
+    strict_bus_cb = by_key.get("fader_strict_bus_relaxation")
+
+    def apply_state() -> None:
+        mode = (
+            str(mode_combo.currentData() or "auto_balanced")
+            if isinstance(mode_combo, QComboBox)
+            else "auto_balanced"
+        )
+        if custom_db is not None:
+            _set_param_row_enabled(custom_db, mode == "custom")
+        relax_on = not isinstance(relax_cb, QCheckBox) or relax_cb.isChecked()
+        if strict_bus_cb is not None:
+            _set_param_row_enabled(strict_bus_cb, relax_on)
+
+    if isinstance(mode_combo, QComboBox):
+        mode_combo.currentIndexChanged.connect(lambda _idx: apply_state())
+    if isinstance(relax_cb, QCheckBox):
+        relax_cb.toggled.connect(lambda _checked: apply_state())
+    if widgets:
+        first_w = widgets[0][1]
+        hooks = list(getattr(first_w, "_section_wiring_hooks", ()))
+        hooks.append(apply_state)
+        first_w._section_wiring_hooks = tuple(hooks)  # type: ignore[attr-defined]
+    apply_state()
+    return apply_state
+
+
 def install_stereo_compat_wiring(widgets: list[tuple[str, QWidget]]) -> Callable[[], None]:
     """Gate Stereo Compatibility windowed and low-end controls on their enabling checkboxes."""
     by_key = dict(widgets)
@@ -954,7 +987,9 @@ def build_config_pages(
 
     item = QTreeWidgetItem(tree, ["Analysis"])
     item.setFont(0, QFont("", -1, QFont.Weight.Bold))
-    register_page(item, build_page("analysis", ANALYSIS_PARAMS), "analysis")
+    analysis_pg = build_page("analysis", ANALYSIS_PARAMS)
+    install_headroom_profile_wiring(widgets_dict.get("analysis", []))
+    register_page(item, analysis_pg, "analysis")
 
     det_parent = QTreeWidgetItem(tree, ["Detectors"])
     det_parent.setFont(0, QFont("", -1, QFont.Weight.Bold))
@@ -1002,6 +1037,9 @@ def load_section_widgets(
                 preset_value=reference.get(key, widget._param_spec.default)  # type: ignore[attr-defined]
             )
         _set_widget_value(widget, values.get(key, widget._param_spec.default))  # type: ignore[attr-defined]
+    if widgets:
+        for hook in getattr(widgets[0][1], "_section_wiring_hooks", ()):
+            hook()
     if custom_widget is not None and section.startswith("daw_processors."):
         processor_id = section.removeprefix("daw_processors.")
         custom_widget.set_templates(values.get(f"{processor_id}_templates", []))

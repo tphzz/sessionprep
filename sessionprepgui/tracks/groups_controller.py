@@ -728,22 +728,43 @@ class GroupsController(QObject):
 
     # ── Linked group levels ──────────────────────────────────────────────
 
+    def _sync_rebalance_config_to_session(self, session: Any) -> None:
+        self._state.sync_rebalance_config_to_session(session)
+
+    def _refresh_track_table_gain_cells(self, session: Any, *, gs_off: bool) -> None:
+        from .table_controller import apply_gain_spinbox_tooltip
+
+        self._track_table.setSortingEnabled(False)
+        for row in range(self._track_table.rowCount()):
+            fname_item = self._track_table.item(row, TrackCol.FILE)
+            if not fname_item:
+                continue
+            track = next((t for t in session.tracks if t.filename == fname_item.text()), None)
+            if not track or track.status != "OK":
+                continue
+            pr = next(iter(track.processor_results.values()), None)
+            if not pr:
+                continue
+            spin = self._track_table.cellWidget(row, TrackCol.GAIN)
+            if isinstance(spin, QDoubleSpinBox):
+                spin.blockSignals(True)
+                spin.setValue(0.0 if gs_off else pr.gain_db)
+                spin.blockSignals(False)
+                apply_gain_spinbox_tooltip(spin, pr, gs_off=gs_off)
+            gain_sort = self._track_table.item(row, TrackCol.GAIN)
+            if isinstance(gain_sort, _SortableItem):
+                val = 0.0 if gs_off else pr.gain_db
+                gain_sort.setText(f"{val:+.1f}")
+                gain_sort._sort_key = val
+        self._track_table.setSortingEnabled(True)
+
     @Slot()
     def apply_linked_group_levels(self) -> None:
         session = self._state.session
         if not session:
             return
         if session.processors:
-            from .table_controller import apply_gain_spinbox_tooltip
-
-            flat = self._state.flat_config()
-            session.config["_fader_ceiling_db"] = float(flat.get("_fader_ceiling_db", 12.0))
-            session.config["_clip_gain_quant_margin_db"] = float(flat.get("_clip_gain_quant_margin_db", 0.0))
-            session.config["fader_headroom_db"] = flat.get("fader_headroom_db", 8.0)
-            session.config["fader_rebalance_mode"] = flat.get("fader_rebalance_mode", "p95")
-            session.config["fader_outlier_headroom_db"] = flat.get("fader_outlier_headroom_db", 2.0)
-            session.config["fader_rebalance_outlier_relax"] = bool(flat.get("fader_rebalance_outlier_relax", True))
-            session.config["anchor"] = flat.get("anchor")
+            self._sync_rebalance_config_to_session(session)
             prev_linked = session.config.get("_gain_linked_groups")
             prev_linked_snap = None if prev_linked is None else set(prev_linked)
             previous = [
@@ -756,9 +777,12 @@ class GroupsController(QObject):
                 linked_groups={name for name, linked in self.gain_linked_map().items() if linked},
                 headroom_db=session.config.get("fader_headroom_db", 8.0),
                 anchor=session.config.get("anchor"),
+                headroom_mode=session.config.get("fader_headroom_mode"),
                 rebalance_mode=session.config.get("fader_rebalance_mode"),
                 outlier_headroom_db=session.config.get("fader_outlier_headroom_db"),
                 allow_outlier_relax=session.config.get("fader_rebalance_outlier_relax"),
+                strict_bus_relaxation=session.config.get("fader_strict_bus_relaxation"),
+                solver_mode=session.config.get("_rebalance_solver_mode"),
                 allow_disk_reload=False,
             )
             stale_or_conflict = sync_output_track_gain_state(session)
@@ -773,30 +797,9 @@ class GroupsController(QObject):
             ):
                 self.prepare_stale_requested.emit()
 
-            gs_off = session.effective_gain_staging_mode() == GAIN_STAGING_OFF
-            self._track_table.setSortingEnabled(False)
-            for row in range(self._track_table.rowCount()):
-                fname_item = self._track_table.item(row, TrackCol.FILE)
-                if not fname_item:
-                    continue
-                track = next((t for t in session.tracks if t.filename == fname_item.text()), None)
-                if not track or track.status != "OK":
-                    continue
-                pr = next(iter(track.processor_results.values()), None)
-                if not pr:
-                    continue
-                spin = self._track_table.cellWidget(row, TrackCol.GAIN)
-                if isinstance(spin, QDoubleSpinBox):
-                    spin.blockSignals(True)
-                    spin.setValue(0.0 if gs_off else pr.gain_db)
-                    spin.blockSignals(False)
-                    apply_gain_spinbox_tooltip(spin, pr, gs_off=gs_off)
-                gain_sort = self._track_table.item(row, TrackCol.GAIN)
-                if isinstance(gain_sort, _SortableItem):
-                    val = 0.0 if gs_off else pr.gain_db
-                    gain_sort.setText(f"{val:+.1f}")
-                    gain_sort._sort_key = val
-            self._track_table.setSortingEnabled(True)
+            self._refresh_track_table_gain_cells(
+                session, gs_off=(session.effective_gain_staging_mode() == GAIN_STAGING_OFF),
+            )
             self.mode_cells_refresh_requested.emit()
             if gains_changed:
                 self.post_gain_rebalanced.emit()

@@ -221,10 +221,11 @@ def test_rendered_and_original_samples_survive_reopening_with_exactly_one_gain(t
     assert auto.fader_db == 0.0
     np.testing.assert_allclose(sf.read(auto.filepath)[0], corrected, atol=1e-7)
     staging = resolve_track_staging(reopened, output, GAIN_MODE_CLIP_AND_FADER)
+    shift = session.gain_staging["bimodal_normalize"].fader_rebalance_shift
     assert staging.clip_gain_db == pytest.approx(gain)
-    assert staging.fader_db == pytest.approx(-gain)
+    assert staging.fader_db == pytest.approx(-gain + shift)
     np.testing.assert_allclose(
-        sf.read(auto.filepath)[0] * 10 ** ((staging.clip_gain_db + staging.fader_db) / 20),
+        sf.read(auto.filepath)[0] * 10 ** ((staging.clip_gain_db + staging.fader_db - shift) / 20),
         corrected,
         atol=1e-7,
     )

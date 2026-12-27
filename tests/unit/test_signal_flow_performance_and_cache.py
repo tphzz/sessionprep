@@ -561,13 +561,19 @@ def test_reaper_and_dawproject_preview_to_create_hit_signal_flow_cache(
     rp_state["assignments"] = {"Bass.wav": rp_fid}
     rp.preview_signal_flow(session)
     orig_solve = sf_solver._solve_with_convergence
+    orig_v13 = sf_solver._run_v13_dispatch
     solve_calls = [0]
 
     def _counted_solve(*args: Any, **kwargs: Any) -> Any:
         solve_calls[0] += 1
         return orig_solve(*args, **kwargs)
 
+    def _counted_v13(*args: Any, **kwargs: Any) -> Any:
+        solve_calls[0] += 1
+        return orig_v13(*args, **kwargs)
+
     monkeypatch.setattr(sf_solver, "_solve_with_convergence", _counted_solve)
+    monkeypatch.setattr(sf_solver, "_run_v13_dispatch", _counted_v13)
     out_rpp = tmp_path / "out_rp" / "CacheSong.rpp"
     results_rp = rp.transfer(session, str(out_rpp))
     assert results_rp and all(r.success for r in results_rp)
@@ -575,6 +581,7 @@ def test_reaper_and_dawproject_preview_to_create_hit_signal_flow_cache(
 
     # 2. Blank DAWproject (44.1 kHz SR alignment!) Preview -> Create
     monkeypatch.setattr(sf_solver, "_solve_with_convergence", orig_solve)
+    monkeypatch.setattr(sf_solver, "_run_v13_dispatch", orig_v13)
     session.config["dawproject_track_gain_method"] = "clip_gain"
     dp = DawProjectDawProcessor(is_blank_project=True)
     dp.configure({"dawproject_enabled": True, "dawproject_track_gain_method": "clip_gain", "dawproject_stage_bus_faders": True, "dawproject_strip_scope": "off"})
@@ -588,6 +595,7 @@ def test_reaper_and_dawproject_preview_to_create_hit_signal_flow_cache(
     )
     solve_calls[0] = 0
     monkeypatch.setattr(sf_solver, "_solve_with_convergence", _counted_solve)
+    monkeypatch.setattr(sf_solver, "_run_v13_dispatch", _counted_v13)
     out_dp = tmp_path / "CacheSong.dawproject"
     results_dp = dp.transfer(session, str(out_dp))
     assert results_dp and all(r.success for r in results_dp)
@@ -889,8 +897,17 @@ def test_cache_skips_missing_leaf_unverified_ram_audio_and_handles_mixed_case_an
         hot_loads[0] += 1
         return LeafAudioInput(hot, sr, clip_gain_db=18.0, fader_db=0.0)
 
-    gc = build_signal_flow(
+    # v13 solves in a single pass with 1 audio read; legacy_v12 exercises multi-pass convergence capped at 4 passes
+    gc_v13 = build_signal_flow(
         mc, None, {"window": 400, "target_peak": -6.0, "target_rms": -18.0},
+        leaf_loader=_hot_loader, leaf_gains={"Hot": (18.0, 0.0, 0.0)},
+        stage_bus_faders=True, attenuate_only=True, allow_leaf_convergence=True, strict_slot_a=False,
+    )
+    assert gc_v13.balance_validation["passes"] == 1 and hot_loads[0] == 1
+
+    hot_loads[0] = 0
+    gc = build_signal_flow(
+        mc, None, {"window": 400, "target_peak": -6.0, "target_rms": -18.0, "_rebalance_solver_mode": "legacy_v12"},
         leaf_loader=_hot_loader, leaf_gains={"Hot": (18.0, 0.0, 0.0)},
         stage_bus_faders=True, attenuate_only=True, allow_leaf_convergence=True, strict_slot_a=False,
     )
@@ -898,11 +915,11 @@ def test_cache_skips_missing_leaf_unverified_ram_audio_and_handles_mixed_case_an
     assert gc.leaf_fader_shift_db < 0.0
     assert hot_loads[0] == 1  # Pass 2 reused leaf_eval_cache without reloading audio
 
-    # Persistent non-zero step terminates strictly at _MAX_CONVERGENCE_PASSES (4) with finite results
+    # Persistent non-zero step in legacy_v12 terminates strictly at _MAX_CONVERGENCE_PASSES (4) with finite results
     monkeypatch.setattr(sf_solver, "_compute_next_leaf_shift_step", lambda *_a, **_kw: 1.0)
     g_cap = build_signal_flow(
         mc, {"Hot": LeafAudioInput(hot, sr, clip_gain_db=18.0, fader_db=0.0)},
-        {"window": 400, "target_peak": -6.0, "target_rms": -18.0},
+        {"window": 400, "target_peak": -6.0, "target_rms": -18.0, "_rebalance_solver_mode": "legacy_v12"},
         stage_bus_faders=True, attenuate_only=True, allow_leaf_convergence=True, strict_slot_a=False,
     )
     assert g_cap.balance_validation["passes"] == sf_solver._MAX_CONVERGENCE_PASSES

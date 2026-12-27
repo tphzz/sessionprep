@@ -164,10 +164,12 @@ Run `sessionprep --help` for the live flag list. For detailed explanations of ev
 | `--rms_anchor` | `percentile` | Momentary RMS anchor strategy (`percentile` or `max`) |
 | `--rms_percentile` | `95.0` | Percentile used when `--rms_anchor percentile` (`0`–`100` exclusive) |
 | `--gate_relative_db` | `40.0` | Relative gate span below the loudest RMS window in dB |
-| `--fader_headroom_db` | `8.0` | Minimum dB of headroom at top of fader range (`0` disables) |
+| `--fader_headroom_mode` | `auto_balanced` | DAW-aware Ride-Room Profile in Preserve Mix (`auto_balanced` default, `auto_extra_room`, `auto_max_res`, `custom`). Passing `--fader_headroom_db` without `--fader_headroom_mode` automatically selects `custom`; combining `--fader_headroom_db` with an explicit `--fader_headroom_mode auto_*` raises a validation error |
+| `--fader_headroom_db` | `8.0` | Explicit minimum dB of headroom at top of fader range when `--fader_headroom_mode custom` (`0` disables) |
 | `--fader_rebalance_mode` | `p95` | Outlier rebalance mode in Preserve Mix (`p100` strict — all tracks, `p95` ignore top 5% outliers at 8+ tracks, `p90` ignore top 10% at 5+ tracks) |
-| `--fader_outlier_headroom_db` | `2.0` | Minimum upward fader room kept below the DAW fader ceiling for outlier tracks (`>= 0.0 dB`, also capped within `4.0 dB` above normal tracks) |
-| `--outlier-relax` / `--no-outlier-relax` | off | Opt into bounded peak relaxation on outlier tracks (sample peak `<= -2.0 dBFS` and within `4.0 dB` of Peak ceiling, true peak `<= -1.0 dBTP`, RMS within `3.0 dB` of Target RMS). Defaults to `off` in CLI (both dry-run and `-x`) so rendered WAVs strictly obey Peak ceiling; pass `--outlier-relax` to opt in. In the GUI, non-destructive DAW staging defaults to `on`. |
+| `--fader_outlier_headroom_db` | `2.0` | Minimum upward fader room kept below the DAW fader ceiling for outlier tracks and eligible buses (`>= 0.0 dB`, also capped within `4.0 dB` above normal tracks) |
+| `--outlier-relax` / `--no-outlier-relax` | off | Opt into bounded peak relaxation on outlier tracks (sample peak `<= min(-2.0, target_peak + 4.0) dBFS`, true peak `<= -1.0 dBTP`, RMS within `3.0 dB` of `target_rms`). Defaults to `off` in CLI (both dry-run and `-x`) so rendered WAVs strictly obey `target_peak`; pass `--outlier-relax` to opt in. In the GUI, non-destructive DAW staging defaults to `on`. |
+| `--strict-bus-relaxation` / `--no-strict-bus-relaxation` | off | Lock bounded peak relaxation to `0 dB` on intermediate mixed buses while keeping outlier relaxation active on audio tracks |
 | `--anchor` | none | Anchor track filename kept at `0.0 dB` fader offset (bypasses percentile rebalance & relaxation) |
 | `--unity-faders`, `--ignore-balance` | off | Ignore incoming mix balance: apply technical Peak-Capped RMS gain (and linked groups) only and leave all faders at `0.0 dB` unity |
 | `--gain-staging-off`, `--no-gain-staging` | off | Bypass Peak-Capped RMS gain staging (`0.0 dB` gain and faders) while keeping diagnostics and `--fix` corrective repairs active |

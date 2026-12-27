@@ -482,6 +482,30 @@ def test_prune_orphaned_submix_dangling_idrefs_and_decibel_bounds():
     assert float(vol.get("max")) == pytest.approx(9.5)
 
 
+def _make_sustained_wav_track(tmp_path, fname: str, freq: float) -> TrackContext:
+    wav = tmp_path / fname
+    sf.write(wav, _sine_stereo(-12.0, freq=freq), 48000, subtype="PCM_24")
+    return TrackContext(
+        filename=fname, filepath=str(wav), audio_data=None, samplerate=48000, channels=2,
+        total_samples=24000, bitdepth="24-bit", subtype="PCM_24", duration_sec=0.5,
+        processor_results={
+            "bimodal_normalize": ProcessorResult(
+                processor_id="bimodal_normalize", classification="Sustained", method="RMS",
+                gain_db=6.0, data={"fader_offset": -6.0},
+            )
+        },
+    )
+
+
+def _append_audio_track_el(folder: ET.Element, tid: str, cid: str, name: str, dest: str, fader_db: float) -> ET.Element:
+    el = ET.fromstring(
+        f'<Track id="{tid}" name="{name}" contentType="audio"><Channel id="{cid}" role="regular" audioChannels="2" destination="{dest}">'
+        f'<Volume id="v_{cid}" value="{10 ** (fader_db / 20.0):.6f}" unit="linear" min="0.0" max="2.0"/></Channel></Track>'
+    )
+    folder.append(el)
+    return el
+
+
 def test_bus_slot1_trim_patching_auto_insert_and_uncalibrated_leaf_fallback(tmp_path, monkeypatch):
     """Calibrated bus Slot 1 trims patch existing & auto-insert terminal plugins; missing donor falls back safely."""
     import sessionpreplib.daw_processors.dawproject as dp_mod
@@ -493,61 +517,28 @@ def test_bus_slot1_trim_patching_auto_insert_and_uncalibrated_leaf_fallback(tmp_
         lambda root: (lambda c=[100]: (c.__setitem__(0, c[0] + 1) or f"id{c[0]}")),
     )
 
-    # Build a Cubase-style template ZIP where VOX BUS has Slot 1 TrackControl and MIX BUS has empty Devices
     tpl_path = tmp_path / "calibrated.dawproject"
-    tc_clean = _make_trackcontrol_vstpreset(0.0, clean=True)
     with zipfile.ZipFile(tpl_path, "w") as zf:
         zf.writestr("project.xml", CUBASE_MIX_TEMPLATE_XML)
         zf.writestr("metadata.xml", "<MetaData/>")
-        zf.writestr("plugins/tc_vox.vstpreset", tc_clean)
+        zf.writestr("plugins/tc_vox.vstpreset", _make_trackcontrol_vstpreset(0.0, clean=True))
         zf.writestr("plugins/tc_dirty.vstpreset", _make_trackcontrol_vstpreset(-4.0, clean=False))
 
-    # Hot stereo leaf tracks that drive VOX BUS (existing TC) and MIX BUS (auto-insert TC)
-    wav1 = tmp_path / "vox1.wav"
-    wav2 = tmp_path / "vox2.wav"
-    sf.write(wav1, _sine_stereo(-12.0, freq=330.0), 48000, subtype="PCM_24")
-    sf.write(wav2, _sine_stereo(-12.0, freq=550.0), 48000, subtype="PCM_24")
-    t1 = TrackContext(
-        filename="vox1.wav", filepath=str(wav1), audio_data=None, samplerate=48000, channels=2,
-        total_samples=24000, bitdepth="24-bit", subtype="PCM_24", duration_sec=0.5,
-        processor_results={
-            "bimodal_normalize": ProcessorResult(
-                processor_id="bimodal_normalize", classification="Sustained", method="RMS",
-                gain_db=6.0, data={"fader_offset": -6.0},
-            )
-        },
-    )
-    t2 = TrackContext(
-        filename="vox2.wav", filepath=str(wav2), audio_data=None, samplerate=48000, channels=2,
-        total_samples=24000, bitdepth="24-bit", subtype="PCM_24", duration_sec=0.5,
-        processor_results={
-            "bimodal_normalize": ProcessorResult(
-                processor_id="bimodal_normalize", classification="Sustained", method="RMS",
-                gain_db=6.0, data={"fader_offset": -6.0},
-            )
-        },
-    )
-    session = SessionContext([t1, t2], {"_use_processed": False, "target_rms": -18.0, "target_peak": -6.0})
+    t1 = _make_sustained_wav_track(tmp_path, "vox1.wav", 330.0)
+    t2 = _make_sustained_wav_track(tmp_path, "vox2.wav", 550.0)
+    t3 = _make_sustained_wav_track(tmp_path, "inst1.wav", 220.0)
+    session = SessionContext([t1, t2, t3], {"_use_processed": False, "target_rms": -18.0, "target_peak": -6.0})
 
     root = ET.fromstring(CUBASE_MIX_TEMPLATE_XML)
-    # Remove <Devices> from ch_mix so MIX BUS genuinely exercises auto-insertion on an empty Slot 1
     mix_ch = root.find(".//Channel[@id='ch_mix']")
-    mix_devs = mix_ch.find("Devices")
-    if mix_devs is not None:
+    if (mix_devs := mix_ch.find("Devices")) is not None:
         mix_ch.remove(mix_devs)
-    vox_folder = root.find(".//Track[@id='f_vox']")
     p1 = resolve_dawproject_track_staging(session, t1, gain_mode=GAIN_MODE_TRIM_AND_FADER, apply_trim_gain=True)
     p2 = resolve_dawproject_track_staging(session, t2, gain_mode=GAIN_MODE_TRIM_AND_FADER, apply_trim_gain=True)
-    trk1_el = ET.fromstring(
-        f'<Track id="t_v1" name="Vox 1" contentType="audio"><Channel id="ch_v1" role="regular" audioChannels="2" destination="ch_vox_f">'
-        f'<Volume id="v_v1" value="{10 ** (p1.fader_db / 20.0):.6f}" unit="linear" min="0.0" max="2.0"/></Channel></Track>'
-    )
-    trk2_el = ET.fromstring(
-        f'<Track id="t_v2" name="Vox 2" contentType="audio"><Channel id="ch_v2" role="regular" audioChannels="2" destination="ch_vox_f">'
-        f'<Volume id="v_v2" value="{10 ** (p2.fader_db / 20.0):.6f}" unit="linear" min="0.0" max="2.0"/></Channel></Track>'
-    )
-    vox_folder.append(trk1_el)
-    vox_folder.append(trk2_el)
+    p3 = resolve_dawproject_track_staging(session, t3, gain_mode=GAIN_MODE_TRIM_AND_FADER, apply_trim_gain=True)
+    trk1_el = _append_audio_track_el(root.find(".//Track[@id='f_vox']"), "t_v1", "ch_v1", "Vox 1", "ch_vox_f", p1.fader_db)
+    trk2_el = _append_audio_track_el(root.find(".//Track[@id='f_vox']"), "t_v2", "ch_v2", "Vox 2", "ch_vox_f", p2.fader_db)
+    trk3_el = _append_audio_track_el(root.find(".//Track[@id='f_inst']"), "t_i1", "ch_i1", "Inst 1", "ch_inst_f", p3.fader_db)
 
     extra_blobs: dict[str, bytes] = {}
     used_members = {"project.xml", "metadata.xml", "plugins/tc_vox.vstpreset", "plugins/tc_dirty.vstpreset"}
@@ -556,7 +547,7 @@ def test_bus_slot1_trim_patching_auto_insert_and_uncalibrated_leaf_fallback(tmp_
     with zipfile.ZipFile(tpl_path, "r") as zf:
         graph = _apply_signal_flow_and_trims(
             zf, root, session,
-            [("Vox 1", trk1_el, t1, p1, "Stereo"), ("Vox 2", trk2_el, t2, p2, "Stereo")],
+            [("Vox 1", trk1_el, t1, p1, "Stereo"), ("Vox 2", trk2_el, t2, p2, "Stereo"), ("Inst 1", trk3_el, t3, p3, "Stereo")],
             _DawprojectStageOptions(
                 gain_mode=GAIN_MODE_TRIM_AND_FADER, insert_track_trim=True, apply_trim_gain=True,
                 stage_bus_faders=True, pan_law_db=-3.0, fader_ceiling_db=6.0,
@@ -597,7 +588,8 @@ def test_bus_slot1_trim_patching_auto_insert_and_uncalibrated_leaf_fallback(tmp_
         gain_mode=GAIN_MODE_TRIM_AND_FADER, apply_trim_gain=True,
     )
     assert g_synth.nodes["Vox 1"].leaf_trim_db == pytest.approx(6.0)
-    assert g_synth.nodes["Vox 1"].recommended_fader_db == pytest.approx(-6.0)
+    assert g_synth.nodes["Vox 1"].recommended_fader_db == pytest.approx(0.0)
+    assert g_synth.balance_validation["dry_output_verified"] is True
 
 
 def test_dawproject_transfer_end_to_end_trims_and_buses(tmp_path):

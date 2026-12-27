@@ -239,7 +239,7 @@ def test_dawproject_routing_tree_nested_basic_folder_and_unity_table(tmp_path):
         assert [ctrl.page.setup_table.horizontalHeaderItem(c).text() for c in range(6)] == [
             "Track Name", "\u2713", "File", "Ch", "Group", "Strip",
         ]
-        assert ctrl.page.signal_flow_panel.table.horizontalHeaderItem(3).text() == "Slot 1 Trim"
+        assert ctrl.page.signal_flow_panel.table.horizontalHeaderItem(4).text() == "Slot 1 Trim"
         assert "TrackControl" in ctrl.page.ptx_summary_label.text()
         assert "TrackControl (calibrated" in ctrl.page.ptx_summary_label.toolTip()
         assert ctrl.page.no_donor_banner.isHidden()
@@ -319,7 +319,7 @@ def test_dawproject_signal_flow_table_graph_and_unity_path_equation(tmp_path):
     try:
         panel.set_daw_context("dawproject", fader_ceiling_db=6.0, apply_trim_gain=True)
         panel.show_graph(g_cal, staging_enabled=True)
-        assert panel.table.horizontalHeaderItem(3).text() == "Slot 1 Trim"
+        assert panel.table.horizontalHeaderItem(4).text() == "Slot 1 Trim"
         assert "Trim: Calibrated" in panel.status_pill.toolTip()
         assert "(Exp.)" not in panel.status_pill.toolTip()
         assert "Ceiling: +6.0 dB" in panel.status_pill.toolTip()
@@ -378,8 +378,9 @@ def test_dawproject_signal_flow_controller_async_worker(tmp_path):
         app.processEvents()
         assert done and "nodes" in done[-1]
         assert tabs.tabText(1) == "Signal Flow"
-        assert "staged" in panel.status_pill.text()
-        assert "buses" in panel.status_pill.toolTip() or "1 bus" in panel.status_pill.toolTip()
+        assert "Dry Balance Verified" in panel.status_pill.text() or "staged" in panel.status_pill.text()
+        assert "Dry Balance Verified" in panel.status_pill.toolTip() or "buses" in panel.status_pill.toolTip()
+        assert "Atomic .dawproject ZIP export" in panel.status_pill.toolTip()
     finally:
         sf_ctrl.dispose()
         dispose_window(tabs)
@@ -417,7 +418,7 @@ def test_dawproject_graduated_default_per_track_tree_db_and_clip_gain_gui_mode(t
         table_ctrl.populate_setup_table()
 
         assert ctrl.page.setup_table.columnCount() == 6
-        assert ctrl.page.signal_flow_panel.table.horizontalHeaderItem(3).text() == "Slot 1 Trim / Clip"
+        assert ctrl.page.signal_flow_panel.table.horizontalHeaderItem(4).text() == "Slot 1 Trim / Clip"
         assert "Trim Off" in ctrl.page.ptx_summary_label.text()
         assert ctrl.page.folder_tree.topLevelItem(0).text(2) == "Clip Gain"
         assert ctrl.page.folder_tree.topLevelItem(0).child(0).text(2) == "\u2014"

@@ -316,6 +316,7 @@ SIGNAL_FLOW_STALE_LABELS: dict[str, str] = {
     "daw_config": "DAW or analysis settings changed",
     "template": "DAW template changed",
     "overrides": "Bus fader overrides changed",
+    "bus_outliers": "Bus outlier selections changed",
     "external": "Session state changed",
 }
 
@@ -330,10 +331,15 @@ _DAW_CONFIG_CONTEXT_KEYS: tuple[str, ...] = (
     "target_peak",
     "target_rms",
     "max_gain_db",
+    "fader_headroom_mode",
     "fader_headroom_db",
     "fader_rebalance_mode",
     "fader_outlier_headroom_db",
     "fader_rebalance_outlier_relax",
+    "fader_strict_bus_relaxation",
+    "_rebalance_solver_mode",
+    "anchor",
+    "phase3_specs_fingerprint",
     "dbfs_convention",
     "window",
     "stereo_mode",
@@ -619,10 +625,13 @@ def _tracks_context_changed(
         k in saved_ctx and saved_ctx.get(k) != current_ctx.get(k)
         for k in (
             "fader_ceiling_db",
+            "fader_headroom_mode",
             "fader_headroom_db",
             "fader_rebalance_mode",
             "fader_outlier_headroom_db",
             "fader_rebalance_outlier_relax",
+            "fader_strict_bus_relaxation",
+            "_rebalance_solver_mode",
         )
     )
     use_source = (gs_changed or rebalance_cfg_changed) and "tracks_source_hashes" in saved_ctx
@@ -687,6 +696,15 @@ def signal_flow_staleness_reasons(
         and saved_ctx.get("overrides_fingerprint") != current_ctx.get("overrides_fingerprint")
     ):
         reasons.append("overrides")
+    if (
+        "bus_outlier_overrides_fingerprint" in saved_ctx
+        and saved_gs != "off"
+        and cur_gs != "off"
+        and bool(saved_ctx.get("stage_bus_faders", True))
+        and bool(current_ctx.get("stage_bus_faders", True))
+        and saved_ctx.get("bus_outlier_overrides_fingerprint") != current_ctx.get("bus_outlier_overrides_fingerprint")
+    ):
+        reasons.append("bus_outliers")
     return reasons
 
 

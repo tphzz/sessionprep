@@ -39,6 +39,7 @@ from PySide6.QtWidgets import (
 from sessionpreplib.audio_utils import dbfs_offset
 from sessionpreplib.config import FADER_REBALANCE_P90, FADER_REBALANCE_P95, FADER_REBALANCE_P100, VALID_FADER_REBALANCE_MODES
 from sessionpreplib.signal_flow import trace_signal_flow_path
+from sessionpreplib.signal_flow.analysis import DRY_OUTPUT_SCOPE_NOTE
 
 from ..controls import FormActionButton
 from ..icons import icon, icon_path
@@ -53,6 +54,7 @@ from .signal_flow_graph_view import SignalFlowGraphView
 from .signal_flow_node_popover import (
     TableBreakdownCard,
     TableBreakdownPopover,
+    build_bus_breakdown_card,
     build_leaf_fader_breakdown_card,
 )
 from .signal_flow_leaf import (
@@ -64,6 +66,7 @@ from .signal_flow_leaf import (
     build_leaf_fader_breakdown_lines,
     build_tier0_heading,
     build_unassigned_leaf_node,
+    cut_badge_style,
     format_driver_compact,
     format_leaf_notes,
     is_graph_gain_staging_off,
@@ -74,6 +77,7 @@ from .signal_flow_leaf import (
     resolve_leaf_governing,
     resolve_leaf_in_levels,
     resolve_leaf_pre_gain,
+    resolve_node_cut_badge,
     resolve_tier0_shift_summary,
 )
 
@@ -118,13 +122,16 @@ _TRIM_SHORT_TAG = {
 }
 _PILL_WRAP_WIDTH = 760
 _PILL_UNWRAP_WIDTH = 784
+_PILL_COMPACT_WIDTH = 460
 _CB_WRAP_WIDTH = 520
 _CB_UNWRAP_WIDTH = 544
 _PILL_POPOVER_MAX_W = 360
-_TABLE_COL_COUNT = 10
-_OUTLIER_COL = 8
-_NOTES_COL = 9
+_TABLE_COL_COUNT = 11
+_CUT_COL = 1
+_OUTLIER_COL = 9
+_NOTES_COL = 10
 _RICH_BREAKDOWN_ROLE = int(Qt.ItemDataRole.UserRole) + 7
+_CUT_BADGE_ROLE = int(Qt.ItemDataRole.UserRole) + 8
 
 
 class _ControlsBarWidget(QWidget):
@@ -242,7 +249,7 @@ def _safe_float(val: Any, default: float = 0.0) -> float:
 
 
 class _SelectedWhiteTextDelegate(QStyledItemDelegate):
-    """Guarantee pure #ffffff text across all cells when a table row is selected on #2a6db5."""
+    """Render pure #ffffff text on selected rows and crisp rounded Cut pill badges in Col 1."""
 
     def initStyleOption(self, option: Any, index: Any) -> None:
         super().initStyleOption(option, index)
@@ -250,6 +257,37 @@ class _SelectedWhiteTextDelegate(QStyledItemDelegate):
             white = QColor("#ffffff")
             option.palette.setColor(QPalette.ColorRole.Text, white)
             option.palette.setColor(QPalette.ColorRole.HighlightedText, white)
+
+    def paint(self, painter: QPainter, option: Any, index: Any) -> None:
+        badge_info = index.data(_CUT_BADGE_ROLE) if index.column() == _CUT_COL else None
+        if not isinstance(badge_info, tuple) or len(badge_info) != 4 or not badge_info[2]:
+            super().paint(painter, option, index)
+            return
+        text, fg_hex, bg_hex, bdr_hex = badge_info
+        opt = option
+        self.initStyleOption(opt, index)
+        selected = bool(opt.state & QStyle.StateFlag.State_Selected)
+        style = opt.widget.style() if opt.widget is not None else QApplication.style()
+        opt.text = ""
+        style.drawControl(QStyle.ControlElement.CE_ItemViewItem, opt, painter, opt.widget)
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        font = opt.font
+        font.setPointSizeF(max(7.2, font.pointSizeF() - 0.8))
+        font.setBold(True)
+        painter.setFont(font)
+        fm = painter.fontMetrics()
+        pill_w = min(opt.rect.width() - 8, fm.horizontalAdvance(text) + 12)
+        pill_h = min(opt.rect.height() - 6, fm.height() + 4)
+        px = opt.rect.left() + 4
+        py = opt.rect.top() + (opt.rect.height() - pill_h) // 2
+        pill_rect = QRectF(px, py, max(22, pill_w), max(16, pill_h))
+        painter.setBrush(QBrush(QColor("#1a4c82" if selected else bg_hex)))
+        painter.setPen(QPen(QColor("#ffffff" if selected else bdr_hex), 1.0))
+        painter.drawRoundedRect(pill_rect, 3.0, 3.0)
+        painter.setPen(QColor("#ffffff" if selected else fg_hex))
+        painter.drawText(pill_rect, Qt.AlignmentFlag.AlignCenter, fm.elidedText(text, Qt.TextElideMode.ElideRight, int(pill_rect.width() - 4)))
+        painter.restore()
 
 
 class _CurrentPageStackedWidget(QStackedWidget):
@@ -1100,6 +1138,7 @@ class SignalFlowPanel(QWidget):
     bus_override_reset = Signal(str)
     rebalance_mode_changed = Signal(str)
     outlier_override_toggled = Signal(str, object)
+    bus_outlier_override_toggled = Signal(str, object)
     reset_all_outlier_overrides_requested = Signal()
     active_only_toggled = Signal(bool)
     tier0_collapsed_changed = Signal(bool)
@@ -1120,18 +1159,22 @@ class SignalFlowPanel(QWidget):
         self._pill_wrapped = False
         self._cb_wrapped = False
         self._pill_html = ""
+        self._pill_wide_text = ""
+        self._pill_compact_text = ""
         self._is_stale = False
         self._stale_args: tuple[str, tuple[str, ...], bool] | None = None
         self._is_updating = False
         self._updating_args: tuple[tuple[str, ...], bool] | None = None
         self._has_overrides = False
-        self._fresh_pill_state: tuple[str, str, str, str, str, str] | None = None
+        self._fresh_pill_state: tuple[str, str, str, str, str, str, str] | None = None
         self._has_balance_banner = False
         self._status_popover = _StatusPillPopover(self)
         self._spin_by_bus: dict[str, BusFaderSpinBox] = {}
         self._row_reset_btns: list[QPushButton] = []
         self._outlier_checks: list[tuple[QCheckBox, bool]] = []
         self._outlier_cb_by_file: dict[str, QCheckBox] = {}
+        self._bus_outlier_cb_by_name: dict[str, QCheckBox] = {}
+        self._row_bus_name: dict[int, str] = {}
         self._pending_focus_outlier: str | None = None
         self._row_by_node: dict[str, int] = {}
         self._row_leaf_meta: dict[int, LeafTrackMeta] = {}
@@ -1224,7 +1267,11 @@ class SignalFlowPanel(QWidget):
             return
         for fn, cb in self._outlier_cb_by_file.items():
             if cb is fw:
-                self._pending_focus_outlier = fn
+                self._pending_focus_outlier = f"leaf:{fn}"
+                return
+        for bn, cb in self._bus_outlier_cb_by_name.items():
+            if cb is fw:
+                self._pending_focus_outlier = f"bus:{bn}"
                 return
 
     def _set_row_editors_enabled(self, enabled: bool) -> None:
@@ -1382,7 +1429,12 @@ class SignalFlowPanel(QWidget):
 
     def resizeEvent(self, event: QResizeEvent) -> None:
         super().resizeEvent(event)
-        self._sync_pill_wrap(event.size().width())
+        w = event.size().width()
+        if self._pill_wide_text and self._pill_compact_text and self.status_pill.isVisible():
+            want_txt = self._pill_compact_text if w < _PILL_COMPACT_WIDTH else self._pill_wide_text
+            if self.status_pill.text() != want_txt:
+                self.status_pill.setText(want_txt)
+        self._sync_pill_wrap(w)
 
     def hideEvent(self, event: QHideEvent) -> None:
         self._status_popover.hide()
@@ -1507,6 +1559,7 @@ class SignalFlowPanel(QWidget):
         self.graph_view.selection_cleared.connect(self._on_graph_selection_cleared)
         self.graph_view.node_edit_requested.connect(self._open_bus_override_dialog)
         self.graph_view.hover_popover_visibility_changed.connect(self._sync_esc_shortcut)
+        self.graph_view.cut_legend_bar.cut_pinned_changed.connect(self._sync_esc_shortcut)
         self.view_stack.addWidget(self.table)
         self.view_stack.addWidget(self.graph_view)
         return self.view_stack
@@ -1519,7 +1572,7 @@ class SignalFlowPanel(QWidget):
             tier0_row_getter=lambda: self._tier0_header_row,
         )
         tbl.setHorizontalHeaderLabels([
-            "Node", "Governs", "In (Pk / RMS)", resolve_col3_header(self._daw_mode, self._gain_mode, self._trim_plugin),
+            "Node", "Cut", "Governs", "In (Pk / RMS)", resolve_col3_header(self._daw_mode, self._gain_mode, self._trim_plugin),
             "To Inserts", "Fader", "Out (Pk / RMS)", "Net \u0394 (dB)", "Outlier", "Feeders / Notes",
         ])
         tbl.setItemDelegate(_SelectedWhiteTextDelegate(tbl))
@@ -1537,15 +1590,20 @@ class SignalFlowPanel(QWidget):
 
         hdr = tbl.horizontalHeader()
         hdr.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-        widths = [118, 72, 114, 134, 108, 138, 114, 78, 58, 220]
+        widths = [114, 68, 68, 110, 130, 106, 134, 110, 76, 56, 210]
         for col, w in enumerate(widths):
             hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
             tbl.setColumnWidth(col, w)
+        cut_hdr = tbl.horizontalHeaderItem(_CUT_COL)
+        if cut_hdr is not None:
+            cut_hdr.setToolTip(
+                "Topological cut membership (C0, C1, C2, Term) — tracks and buses in the same cut share a coordinated shift."
+            )
         out_hdr = tbl.horizontalHeaderItem(_OUTLIER_COL)
         if out_hdr is not None:
             out_hdr.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
             out_hdr.setToolTip(
-                "Exclude a track from the bulk headroom rebalance pool (checked = outlier, unchecked = bulk)"
+                "Exclude a track or eligible bus from the bulk headroom rebalance pool (checked = outlier, unchecked = bulk)"
             )
         hdr.setStretchLastSection(True)
         return tbl
@@ -1556,17 +1614,25 @@ class SignalFlowPanel(QWidget):
         idx = self.table.indexAt(pos)
         row = idx.row()
         meta = self._row_leaf_meta.get(row)
-        has_any_override = any(
+        bus_nm = self._row_bus_name.get(row)
+        bus_ovrs = self._last_graph.get("bus_outlier_overrides") or {}
+        has_bus_ovr = bool(bus_nm and bus_nm.lower() in {str(k).lower() for k in bus_ovrs})
+        has_any_override = bool(bus_ovrs) or any(
             m.rebalance_outlier_override is not None
             for m in (*self._leaf_meta.values(), *self._unassigned_leaves)
         )
-        if meta is None and not has_any_override:
+        if meta is None and not has_bus_ovr and not has_any_override:
             return
         menu = QMenu(self)
         if meta is not None and meta.rebalance_outlier_override is not None:
             act_one = menu.addAction(f"Reset '{meta.daw_track_name}' outlier override to Auto")
             act_one.triggered.connect(
                 lambda _c=False, fn=meta.source_filename: self.outlier_override_toggled.emit(fn, None)
+            )
+        elif has_bus_ovr and bus_nm is not None:
+            act_bus = menu.addAction(f"Reset '{bus_nm}' bus outlier override to Auto")
+            act_bus.triggered.connect(
+                lambda _c=False, bn=bus_nm: self.bus_outlier_override_toggled.emit(bn, None)
             )
         if has_any_override:
             act_all = menu.addAction("Reset all outlier overrides to Auto")
@@ -1687,7 +1753,7 @@ class SignalFlowPanel(QWidget):
         self._apply_trim_gain = bool(apply_trim_gain)
         self._gain_mode = str(gain_mode or "")
         self._trim_plugin = str(trim_plugin or "").strip().lower()
-        col3_hdr = self.table.horizontalHeaderItem(3)
+        col3_hdr = self.table.horizontalHeaderItem(4)
         if col3_hdr is not None:
             col3_hdr.setText(resolve_col3_header(self._daw_mode, self._gain_mode, self._trim_plugin))
         self.active_only_cb.setToolTip(
@@ -1749,6 +1815,7 @@ class SignalFlowPanel(QWidget):
             or self._is_updating
             or self.table.breakdown_popover.isVisible()
             or self.graph_view.is_hover_popover_visible()
+            or self.graph_view.has_pinned_cut()
         )
 
     def _on_escape_pressed(self) -> None:
@@ -1757,6 +1824,9 @@ class SignalFlowPanel(QWidget):
             return
         if self.graph_view.is_hover_popover_visible():
             self.graph_view.dismiss_hover_popover()
+            return
+        if self.graph_view.has_pinned_cut():
+            self.graph_view.clear_pinned_cut()
             return
         if self.stack.currentIndex() == _STACK_BUSY or self._is_updating:
             self.cancel_requested.emit()
@@ -1769,6 +1839,10 @@ class SignalFlowPanel(QWidget):
                 return
             if self.graph_view.is_hover_popover_visible():
                 self.graph_view.dismiss_hover_popover()
+                event.accept()
+                return
+            if self.graph_view.has_pinned_cut():
+                self.graph_view.clear_pinned_cut()
                 event.accept()
                 return
             if self.stack.currentIndex() == _STACK_BUSY or self._is_updating:
@@ -1857,6 +1931,8 @@ class SignalFlowPanel(QWidget):
         self._row_reset_btns.clear()
         self._outlier_checks.clear()
         self._outlier_cb_by_file.clear()
+        self._bus_outlier_cb_by_name.clear()
+        self._row_bus_name.clear()
         self._pending_focus_outlier = None
         self._row_by_node.clear()
         self._row_leaf_meta.clear()
@@ -1940,6 +2016,8 @@ class SignalFlowPanel(QWidget):
         self._row_reset_btns.clear()
         self._outlier_checks.clear()
         self._outlier_cb_by_file.clear()
+        self._bus_outlier_cb_by_name.clear()
+        self._row_bus_name.clear()
         self._pending_focus_outlier = None
         self._row_by_node.clear()
         self._row_leaf_meta.clear()
@@ -1969,11 +2047,19 @@ class SignalFlowPanel(QWidget):
         fg: str,
         plain: str,
         rich: str,
+        compact_txt: str = "",
     ) -> None:
         self._pill_html = rich
+        self._pill_wide_text = pill_txt
+        self._pill_compact_text = compact_txt or pill_txt
+        shown_txt = (
+            self._pill_compact_text
+            if (self.width() > 0 and self.width() < _PILL_COMPACT_WIDTH)
+            else self._pill_wide_text
+        )
         self.status_pill.setEnabled(True)
         self.status_pill.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.status_pill.setText(pill_txt)
+        self.status_pill.setText(shown_txt)
         self.status_pill.setToolTip(plain)
         self.status_pill.setAccessibleName(pill_txt)
         self.status_pill.setAccessibleDescription(plain)
@@ -2040,6 +2126,8 @@ class SignalFlowPanel(QWidget):
             short = format_stale_reasons_short(reason_tuple)
             tip = f"Updating Signal Flow ({short})\u2026" if short else "Updating Signal Flow\u2026"
             self._pill_html = ""
+            self._pill_wide_text = ""
+            self._pill_compact_text = ""
             self.status_pill.setEnabled(True)
             self.status_pill.setCursor(Qt.CursorShape.ArrowCursor)
             self.status_pill.setText("\u27f3 Updating\u2026")
@@ -2178,9 +2266,42 @@ class SignalFlowPanel(QWidget):
             self.focus_bus_editor(focus_bus)
         elif pending_outlier and self.view_stack.currentIndex() == _VIEW_TABLE:
             fw = QApplication.focusWidget()
-            cb = self._outlier_cb_by_file.get(pending_outlier)
+            if pending_outlier.startswith("bus:"):
+                cb = self._bus_outlier_cb_by_name.get(pending_outlier[4:])
+            elif pending_outlier.startswith("leaf:"):
+                cb = self._outlier_cb_by_file.get(pending_outlier[5:])
+            else:
+                cb = self._outlier_cb_by_file.get(pending_outlier) or self._bus_outlier_cb_by_name.get(pending_outlier)
             if cb is not None and cb.isEnabled() and (fw is None or self.isAncestorOf(fw)):
                 cb.setFocus(Qt.FocusReason.OtherFocusReason)
+
+    @staticmethod
+    def _v13_pill_badge_spec(
+        val: Mapping[str, Any],
+        *,
+        cut_count: int,
+    ) -> tuple[str, str, str, str, str, str] | None:
+        if str(val.get("solver_mode") or "") != "v13":
+            return None
+        spread = _safe_float(val.get("max_balance_spread_db"))
+        cuts_lbl = f"{cut_count} {'Cut' if cut_count == 1 else 'Cuts'}"
+        if val.get("true_peak_unverified"):
+            wide = f"\u25b2 True Peak Unverified \u00b7 {cuts_lbl}  \u24d8"
+            comp = "\u25b2 True Peak Unverified  \u24d8"
+            return wide, comp, _AMBER_BG, _AMBER_BORDER, "#f0c46c", str(val.get("summary") or "True Peak unverified on dry output")
+        if val.get("dry_output_verified") is False:
+            wide = f"\u25b2 Dry Output Limit Exceeded \u00b7 {cuts_lbl}  \u24d8"
+            comp = "\u25b2 Dry Output Limit Exceeded  \u24d8"
+            return wide, comp, _ERR_BG, _ERR_BORDER, "#ff8888", str(val.get("summary") or "Dry output exceeds safety ceiling")
+        if val.get("ride_room_reduced"):
+            wide = f"\u25b2 Ride Room Reduced \u00b7 {cuts_lbl}  \u24d8"
+            comp = "\u25b2 Ride Room Reduced  \u24d8"
+            return wide, comp, _AMBER_BG, _AMBER_BORDER, "#f0c46c", str(val.get("summary") or "Ride room reduced to preserve dry balance")
+        if val.get("dry_balance_verified"):
+            wide = f"\u25cf Dry Balance Verified \u00b7 {cuts_lbl} \u00b7 {spread:.2f} dB  \u24d8"
+            comp = f"\u25cf Dry Balance Verified \u00b7 {spread:.2f} dB  \u24d8"
+            return wide, comp, _GREEN_BG, _GREEN_BORDER, "#9fe0b0", str(val.get("summary") or f"Dry balance verified across {cuts_lbl}")
+        return None
 
     def _pill_badge_spec(
         self,
@@ -2189,7 +2310,7 @@ class SignalFlowPanel(QWidget):
         staging_enabled: bool,
         ignore_balance: bool,
         all_faders_unity: bool,
-    ) -> tuple[str, str, str, str, str]:
+    ) -> tuple[str, str, str, str, str, str]:
         val = graph_dict.get("balance_validation") or {}
         status = str(val.get("status", "verified"))
         staged_cnt = _count_staged_buses(graph_dict, staging_enabled)
@@ -2206,24 +2327,47 @@ class SignalFlowPanel(QWidget):
         drift = _safe_float(val.get("max_balance_spread_db"))
 
         if status == "error":
-            return f"\u2715 Non-finite audio{master_s}  \u24d8", _ERR_BG, _ERR_BORDER, "#ff8888", str(val.get("summary") or "Non-finite audio quarantined")
+            t = f"\u2715 Non-finite audio{master_s}  \u24d8"
+            return t, t, _ERR_BG, _ERR_BORDER, "#ff8888", str(val.get("summary") or "Non-finite audio quarantined")
         if status == "blocked":
             slot_lbl = caps.slot_label
-            return f"\u2715 {slot_lbl} blocked{master_s}  \u24d8", _ERR_BG, _ERR_BORDER, "#ff8888", str(val.get("summary") or f"{slot_lbl} blocked")
+            t = f"\u2715 {slot_lbl} blocked{master_s}  \u24d8"
+            return t, t, _ERR_BG, _ERR_BORDER, "#ff8888", str(val.get("summary") or f"{slot_lbl} blocked")
+        if (
+            not ignore_balance
+            and str(val.get("solver_mode") or "") == "v13"
+            and (val.get("true_peak_unverified") or val.get("dry_output_verified") is False)
+        ):
+            cut_cnt_s = max(1, int(val.get("cut_count") or len(graph_dict.get("cut_potentials") or {})))
+            v13_safety = self._v13_pill_badge_spec(val, cut_count=cut_cnt_s)
+            if v13_safety is not None:
+                return v13_safety
         if not staging_enabled:
-            return f"\u2139 Staging off{master_s}  \u24d8", _INFO_BG, _INFO_BORDER, "#78b7ff", "Bus staging disabled (read-only summed levels)"
+            t = f"\u2139 Staging off{master_s}  \u24d8"
+            return t, t, _INFO_BG, _INFO_BORDER, "#78b7ff", "Bus staging disabled (read-only summed levels)"
         if status == "override_drift":
             ov_lbl = f"{ov_cnt} override" if ov_cnt == 1 else f"{ov_cnt} overrides"
-            return f"\u25b2 {ov_lbl} \u00b7 Drift {drift:+.1f} dB{master_s}  \u24d8", _AMBER_BG, _AMBER_BORDER, "#f0c46c", str(val.get("summary") or f"{ov_lbl} active")
+            t = f"\u25b2 {ov_lbl} \u00b7 Drift {drift:+.1f} dB{master_s}  \u24d8"
+            return t, t, _AMBER_BG, _AMBER_BORDER, "#f0c46c", str(val.get("summary") or f"{ov_lbl} active")
         if status in ("caveat", "unconverged"):
-            return f"\u25b2 Attention \u00b7 {staged_cnt} staged{master_s}  \u24d8", _AMBER_BG, _AMBER_BORDER, "#f0c46c", str(val.get("summary") or "Signal Flow attention")
-        if status == "converged_shifted":
-            return f"\u25cf Balance shifted \u00b7 {staged_cnt} staged{master_s}  \u24d8", _INFO_BG, _INFO_BORDER, "#78b7ff", str(val.get("summary") or f"Balance converged ({staged_cnt} {bus_word} staged)")
+            t = f"\u25b2 Attention \u00b7 {staged_cnt} staged{master_s}  \u24d8"
+            return t, t, _AMBER_BG, _AMBER_BORDER, "#f0c46c", str(val.get("summary") or "Signal Flow attention")
         if ignore_balance:
             if all_faders_unity:
-                return f"\u25cf Unity 0 dB \u00b7 {staged_cnt} staged{master_s}  \u24d8", _GREEN_BG, _GREEN_BORDER, "#9fe0b0", f"Unity-fader staging active ({staged_cnt} {bus_word} staged)"
-            return f"\u25cf Bus staging \u00b7 {staged_cnt} staged{master_s}  \u24d8", _INFO_BG, _INFO_BORDER, "#78b7ff", f"Bus staging active ({staged_cnt} {bus_word} staged \u2014 fader fallback)"
-        return f"\u25cf Balance verified \u00b7 {staged_cnt} staged{master_s}  \u24d8", _GREEN_BG, _GREEN_BORDER, "#9fe0b0", str(val.get("summary") or f"File-level balance verified ({staged_cnt} {bus_word} staged)")
+                t = f"\u25cf Unity 0 dB \u00b7 {staged_cnt} staged{master_s}  \u24d8"
+                return t, t, _GREEN_BG, _GREEN_BORDER, "#9fe0b0", f"Unity-fader staging active ({staged_cnt} {bus_word} staged)"
+            t = f"\u25cf Bus staging \u00b7 {staged_cnt} staged{master_s}  \u24d8"
+            return t, t, _INFO_BG, _INFO_BORDER, "#78b7ff", f"Bus staging active ({staged_cnt} {bus_word} staged \u2014 fader fallback)"
+        cut_cnt = int(val.get("cut_count") or len(graph_dict.get("cut_potentials") or {}))
+        if cut_cnt > 0:
+            v13_spec = self._v13_pill_badge_spec(val, cut_count=cut_cnt)
+            if v13_spec is not None:
+                return v13_spec
+        if status == "converged_shifted":
+            t = f"\u25cf Balance shifted \u00b7 {staged_cnt} staged{master_s}  \u24d8"
+            return t, t, _INFO_BG, _INFO_BORDER, "#78b7ff", str(val.get("summary") or f"Balance converged ({staged_cnt} {bus_word} staged)")
+        t = f"\u25cf Balance verified \u00b7 {staged_cnt} staged{master_s}  \u24d8"
+        return t, t, _GREEN_BG, _GREEN_BORDER, "#9fe0b0", str(val.get("summary") or f"File-level balance verified ({staged_cnt} {bus_word} staged)")
 
     @staticmethod
     def _format_pill_shift_line(shift: Any) -> str:
@@ -2256,6 +2400,69 @@ class SignalFlowPanel(QWidget):
             else ""
         )
         return f"TIER 0 shift: {tot_s} ({' \u00b7 '.join(bits)}){cap_part}"
+
+    @staticmethod
+    def _v13_pill_popover_sections(graph_dict: Mapping[str, Any]) -> tuple[list[str], str]:
+        val = graph_dict.get("balance_validation") or {}
+        if str(val.get("solver_mode") or "") != "v13" or (
+            val.get("dry_output_verified") is None and not val.get("cut_potentials")
+        ):
+            return [], ""
+        plain_bits: list[str] = []
+        html_bits: list[str] = []
+        dry_bal = bool(val.get("dry_balance_verified"))
+        dry_out = bool(val.get("dry_output_verified"))
+        tp_unv = bool(val.get("true_peak_unverified"))
+        rr_red = bool(val.get("ride_room_reduced"))
+        out_pk = val.get("dry_output_peak_db")
+        out_tp = val.get("dry_output_true_peak_db")
+
+        bal_txt = "\u2713 Dry Balance Verified" if dry_bal else "\u25b2 Dry Balance Unverified"
+        bal_col = "#9fe0b0" if dry_bal else "#f0c46c"
+        if dry_out:
+            pk_s = f" ({float(out_pk):.1f} dBFS" + (f" / {float(out_tp):.1f} dBTP)" if out_tp is not None else ")") if out_pk is not None else ""
+            out_txt, out_col = f"\u2713 Dry Output Verified{pk_s}", "#9fe0b0"
+        elif tp_unv:
+            out_txt, out_col = "\u25b2 True Peak Unverified", "#f0c46c"
+        else:
+            out_txt, out_col = "\u25b2 Dry Output Exceeds Ceiling", "#ff8888"
+        plain_bits.append(f"{bal_txt} \u00b7 {out_txt}")
+        html_bits.append(
+            f"<span style='color:{bal_col}; font-weight:bold;'>{html.escape(bal_txt)}</span>"
+            f" <span style='color:#666666;'>\u00b7</span> "
+            f"<span style='color:{out_col}; font-weight:bold;'>{html.escape(out_txt)}</span><br/>"
+        )
+        if rr_red:
+            sf = _safe_float(val.get("max_ride_room_shortfall_db"))
+            rr_line = f"Ride Room Reduced (max shortfall {sf:.2f} dB)"
+            plain_bits.append(rr_line)
+            html_bits.append(f"<span style='color:#f0c46c;'>{html.escape(rr_line)}</span><br/>")
+
+        scope = str(val.get("dry_output_scope_note") or DRY_OUTPUT_SCOPE_NOTE)
+        plain_bits.append(scope)
+        html_bits.append(f"<span style='color:#9aa4b0; font-size:8pt;'>{html.escape(scope)}</span><br/>")
+
+        cuts = val.get("cut_potentials") or graph_dict.get("cut_potentials") or {}
+        if isinstance(cuts, Mapping) and cuts:
+            cut_parts = [f"{cid}: {_format_db(pot, signed=True)}" for cid, pot in cuts.items()]
+            cut_line = "Cuts: " + " \u00b7 ".join(cut_parts)
+            plain_bits.append(cut_line)
+            html_bits.append(f"<span style='color:#78b7ff;'>{html.escape(cut_line)}</span><br/>")
+
+        th = val.get("taper_health")
+        if isinstance(th, Mapping) and int(th.get("unit_count") or 0) > 0:
+            n_u = int(th["unit_count"])
+            med = _format_db(th.get("median_fader_db"), signed=True)
+            ma = _format_db(th.get("mean_abs_fader_db"))
+            pct = _safe_float(th.get("comfort_band_pct"))
+            lo = _safe_float(th.get("comfort_band_low_db"), -6.0)
+            hi = _safe_float(th.get("comfort_band_high_db"), 0.0)
+            n_out = int(th.get("outlier_count") or 0)
+            out_s = f" \u00b7 {n_out} {'outlier' if n_out == 1 else 'outliers'}" if n_out > 0 else ""
+            th_line = f"Taper Health ({n_u} units): Med {med} \u00b7 Mean |f| {ma} \u00b7 {pct:.0f}% in {lo:+.1f}..{hi:+.1f} dB{out_s}"
+            plain_bits.append(th_line)
+            html_bits.append(f"<span style='color:#cccccc;'>{html.escape(th_line)}</span><br/>")
+        return plain_bits, "".join(html_bits)
 
     def _pill_detail_copy(
         self,
@@ -2297,10 +2504,11 @@ class SignalFlowPanel(QWidget):
             est_line = "Initial linear estimates (unity non-trim inserts, initial faders)."
         scale_txt = "AES17 RMS (+3.01 dB, peaks unshifted)" if conv == "aes17" else "Standard dBFS"
         scale_line = f"Scale: {scale_txt} \u00b7 {write_line}"
+        v13_plain, v13_html = self._v13_pill_popover_sections(graph_dict)
         shift = resolve_tier0_shift_summary(graph_dict, self._gain_mode)
-        shift_line = self._format_pill_shift_line(shift)
+        shift_line = "" if v13_plain else self._format_pill_shift_line(shift)
         hint_line = "Click or press Space on pill to pin \u00b7 Click any row to trace path."
-        plain_lines = [headline, spec_line]
+        plain_lines = [headline, *v13_plain, spec_line]
         if shift_line:
             plain_lines.append(shift_line)
         plain_lines.extend([est_line, scale_line, hint_line])
@@ -2309,6 +2517,7 @@ class SignalFlowPanel(QWidget):
         rich = (
             f"<div style='margin:0;'>"
             f"<b>{html.escape(headline)}</b><br/>"
+            f"{v13_html}"
             f"<span style='color:#cccccc;'>{html.escape(spec_line)}</span><br/>"
             f"{shift_html}"
             f"<span style='color:#cccccc;'>{html.escape(est_line)}</span><br/>"
@@ -2331,20 +2540,26 @@ class SignalFlowPanel(QWidget):
         ignore_balance: bool,
         all_faders_unity: bool,
     ) -> None:
-        pill_txt, bg, bdr, fg, headline = self._pill_badge_spec(
+        pill_txt, compact_txt, bg, bdr, fg, headline = self._pill_badge_spec(
             graph_dict, staging_enabled=staging_enabled, ignore_balance=ignore_balance, all_faders_unity=all_faders_unity,
         )
         plain, rich = self._pill_detail_copy(
             graph_dict, headline, target_pk=target_pk, target_rms=target_rms, pan_law=pan_law, rms_off=rms_off, conv=conv,
         )
-        self._fresh_pill_state = (pill_txt, bg, bdr, fg, plain, rich)
-        self._apply_status_pill(pill_txt, bg, bdr, fg, plain, rich)
+        self._fresh_pill_state = (pill_txt, bg, bdr, fg, plain, rich, compact_txt)
+        self._apply_status_pill(pill_txt, bg, bdr, fg, plain, rich, compact_txt)
 
     def _update_balance_strip(self, graph_dict: dict[str, Any], staging_enabled: bool) -> None:
         assert self._balance_btn is not None
         val = graph_dict.get("balance_validation") or {}
         status = str(val.get("status", "verified"))
-        if status in ("verified", "converged_shifted") or (not staging_enabled and status not in ("blocked", "error")):
+        has_v13_safety_err = str(val.get("solver_mode") or "") == "v13" and (
+            val.get("true_peak_unverified") or val.get("dry_output_verified") is False
+        )
+        if (
+            (status in ("verified", "converged_shifted") and not has_v13_safety_err)
+            or (not staging_enabled and status not in ("blocked", "error") and not has_v13_safety_err)
+        ):
             self._has_balance_banner = False
             self.balance_banner.hide()
             return
@@ -2428,6 +2643,8 @@ class SignalFlowPanel(QWidget):
         self._row_reset_btns.clear()
         self._outlier_checks.clear()
         self._outlier_cb_by_file.clear()
+        self._bus_outlier_cb_by_name.clear()
+        self._row_bus_name.clear()
         self._row_by_node.clear()
         self._row_leaf_meta.clear()
         self._tier0_header_row = None
@@ -2484,7 +2701,7 @@ class SignalFlowPanel(QWidget):
                     )
                 )
                 for node in rows:
-                    self._append_bus_row(node, target_pk, rms_off, staging_enabled, ignore_balance=ignore_balance)
+                    self._append_bus_row(node, leaf_ctx, graph_dict)
         finally:
             self._populating = False
 
@@ -2631,6 +2848,7 @@ class SignalFlowPanel(QWidget):
     def _set_leaf_outlier_cell(
         self,
         row: int,
+        node: Mapping[str, Any],
         meta: LeafTrackMeta | None,
         ctx: LeafRenderContext,
         *,
@@ -2644,9 +2862,10 @@ class SignalFlowPanel(QWidget):
             and not ctx.ignore_balance
             and self.rebalance_toggle._enabled_state
         )
-        is_checked = bool(can_edit and meta is not None and meta.rebalance_outlier)
-        is_auto = bool(meta is not None and meta.rebalance_auto_outlier)
         override = meta.rebalance_outlier_override if meta is not None else None
+        is_auto = bool(node.get("is_auto_outlier")) or bool(meta is not None and meta.rebalance_auto_outlier)
+        node_out = bool(node.get("is_rebalance_outlier")) or bool(meta is not None and meta.rebalance_outlier)
+        is_checked = bool(override) if (can_edit and override is not None) else bool(can_edit and node_out)
         is_manual = can_edit and override is not None
 
         cell = QWidget()
@@ -2714,7 +2933,7 @@ class SignalFlowPanel(QWidget):
         in_clip = not inactive and not unassigned and in_pk is not None and in_pk >= -0.05
         in_hot = not inactive and not unassigned and in_pk is not None and in_pk > ctx.target_pk + 0.05
         in_col = COLORS["problems"] if in_clip else (COLORS["attention"] if in_hot else meta_col)
-        self.table.setItem(row, 2, _make_table_item(_format_pk_rms_pair(in_pk, in_rms, ctx.rms_off), in_col, bold=(in_clip or in_hot)))
+        self.table.setItem(row, 3, _make_table_item(_format_pk_rms_pair(in_pk, in_rms, ctx.rms_off), in_col, bold=(in_clip or in_hot)))
 
         ins_pk, ins_rms = node.get("pre_fader_peak_db"), node.get("pre_fader_rms_db")
         ins_hot = not inactive and not unassigned and ins_pk is not None and _safe_float(ins_pk, -999.0) > ctx.target_pk + 0.05
@@ -2744,14 +2963,14 @@ class SignalFlowPanel(QWidget):
                     f"Outlier relaxed {_format_db(meta.outlier_relaxed_db, signed=True)} "
                     "(bounded within \u2264 target RMS + 3.0 dB and \u2264 -1.0 dBTP)."
                 )
-        self.table.setItem(row, 4, ins_it)
+        self.table.setItem(row, 5, ins_it)
 
         out_pk, out_rms = node.get("post_fader_peak_db"), node.get("post_fader_rms_db")
         out_hot = not inactive and not unassigned and out_pk is not None and _safe_float(out_pk, -999.0) > ctx.target_pk + 0.05
         out_col = meta_col if (unassigned or is_leaf_inactive_class(node, meta)) else (
             COLORS["attention"] if out_hot else COLORS["text"]
         )
-        self.table.setItem(row, 6, _make_table_item(_format_pk_rms_pair(out_pk, out_rms, ctx.rms_off), out_col, bold=out_hot))
+        self.table.setItem(row, 7, _make_table_item(_format_pk_rms_pair(out_pk, out_rms, ctx.rms_off), out_col, bold=out_hot))
 
     def _set_leaf_fader_and_net_cells(
         self,
@@ -2777,7 +2996,7 @@ class SignalFlowPanel(QWidget):
             fdr_it.setToolTip(fdr_tip)
         if breakdown_card is not None:
             fdr_it.setData(_RICH_BREAKDOWN_ROLE, breakdown_card)
-        self.table.setItem(row, 5, fdr_it)
+        self.table.setItem(row, 6, fdr_it)
 
         net_txt, net_col, net_bold = self._leaf_net_delta_cell(
             node, row_ctx, is_err=is_err, inactive=inactive, unassigned=unassigned,
@@ -2786,7 +3005,28 @@ class SignalFlowPanel(QWidget):
         if breakdown_card is not None:
             net_it.setToolTip(breakdown_card.plain_text)
             net_it.setData(_RICH_BREAKDOWN_ROLE, breakdown_card)
-        self.table.setItem(row, 7, net_it)
+        self.table.setItem(row, 8, net_it)
+
+    @staticmethod
+    def _make_cut_item(
+        node: Mapping[str, Any],
+        *,
+        blocked: bool = False,
+        is_master: bool = False,
+        card: TableBreakdownCard | None = None,
+    ) -> QTableWidgetItem:
+        badge = resolve_node_cut_badge(node)
+        style = cut_badge_style(badge)
+        it = _make_table_item(style[0], style[1], bold=bool(style[2]), blocked=blocked, is_master=is_master)
+        it.setData(_CUT_BADGE_ROLE, style)
+        if card is not None:
+            it.setToolTip(card.plain_text)
+            it.setData(_RICH_BREAKDOWN_ROLE, card)
+        elif badge and badge != "\u2014":
+            pot = node.get("cut_potential_db")
+            tip = f"Cut {badge} ({_format_db(pot, signed=True)})" if pot is not None else f"Cut {badge}"
+            it.setToolTip(tip)
+        return it
 
     def _append_leaf_row(
         self,
@@ -2824,9 +3064,10 @@ class SignalFlowPanel(QWidget):
         if unassigned:
             name_it.setData(Qt.ItemDataRole.UserRole, UNASSIGNED_LEAF_ROLE)
         self.table.setItem(r, 0, name_it)
+        self.table.setItem(r, _CUT_COL, self._make_cut_item(node))
 
         gov_txt, gov_col, gov_bold = resolve_leaf_governing(node, meta, gain_staging_off=gs_off)
-        self.table.setItem(r, 1, _make_table_item(gov_txt, COLORS["dim"] if unassigned else gov_col, bold=(gov_bold and not unassigned)))
+        self.table.setItem(r, 2, _make_table_item(gov_txt, COLORS["dim"] if unassigned else gov_col, bold=(gov_bold and not unassigned)))
 
         self._set_leaf_level_cells(r, node, meta, row_ctx, inactive=inactive, unassigned=unassigned, meta_col=meta_col)
 
@@ -2844,12 +3085,12 @@ class SignalFlowPanel(QWidget):
         pre_it = _make_table_item(pre_txt, COLORS["dim"] if unassigned else pre_col, bold=(pre_bold and not unassigned))
         if pre_tip:
             pre_it.setToolTip(pre_tip)
-        self.table.setItem(r, 3, pre_it)
+        self.table.setItem(r, 4, pre_it)
 
         self._set_leaf_fader_and_net_cells(
             r, node, meta, row_ctx, is_err=is_err, inactive=inactive, unassigned=unassigned,
         )
-        self._set_leaf_outlier_cell(r, meta, row_ctx, inactive=inactive)
+        self._set_leaf_outlier_cell(r, node, meta, row_ctx, inactive=inactive)
 
         notes = format_leaf_notes(node, meta, target_folder=target_folder, unassigned=unassigned)
         notes_it = _make_table_item(notes, COLORS["problems"] if is_err else meta_col)
@@ -2890,28 +3131,98 @@ class SignalFlowPanel(QWidget):
             return f"{base} T", COLORS["information"], True
         if overridden:
             return f"{base} \u25b2", COLORS["attention"], True
-        if staged and not node.get("is_terminal") and abs(net_val) > 0.15:
+        in_p, out_p = node.get("in_cut_potential_db"), node.get("cut_potential_db")
+        exp_net = (_safe_float(out_p) - _safe_float(in_p)) if (in_p is not None and out_p is not None) else 0.0
+        if staged and not node.get("is_terminal") and abs(net_val - exp_net) > 0.15:
             if ignore_balance:
                 return base, "#bbbbbb", False
             return f"{base} \u25b2", COLORS["attention"], True
         if staged:
-            return f"{base} \u2713", COLORS["clean"], True
+            return f"{base} \u2713", COLORS["information"] if abs(exp_net) >= 0.05 else COLORS["clean"], True
         return base, meta_col, False
+
+    def _set_bus_outlier_cell(
+        self,
+        row: int,
+        node: dict[str, Any],
+        ctx: LeafRenderContext,
+        graph_dict: Mapping[str, Any],
+        *,
+        blocked: bool,
+        is_master: bool,
+        meta_col: str,
+    ) -> None:
+        name = str(node.get("track_name") or "")
+        eligible = (
+            bool(node.get("staged"))
+            and ctx.staging_enabled
+            and not blocked
+            and not is_master
+            and not node.get("is_terminal")
+            and not node.get("is_post_terminal")
+            and not node.get("is_cut_locked")
+            and not ctx.ignore_balance
+            and not ctx.gain_staging_off
+            and self.rebalance_toggle._enabled_state
+        )
+        if not eligible:
+            self.table.setItem(row, _OUTLIER_COL, _make_table_item("", meta_col, blocked=blocked, is_master=is_master))
+            return
+        bus_ovrs = graph_dict.get("bus_outlier_overrides") or {}
+        bus_ovr = next((bool(v) for k, v in bus_ovrs.items() if str(k).lower() == name.lower() and isinstance(v, bool)), None)
+        is_auto = bool(node.get("is_auto_outlier"))
+        is_checked = bool(bus_ovr) if bus_ovr is not None else bool(node.get("is_rebalance_outlier"))
+        is_manual = bus_ovr is not None
+
+        cell = QWidget()
+        if is_manual:
+            cell.setObjectName("outlierOverrideCell")
+            cell.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+            cell.setStyleSheet(
+                f"QWidget#outlierOverrideCell {{ background-color: {_OVERRIDE_TINT}; "
+                f"border: 1px solid {COLORS['attention']}; border-radius: 2px; }}"
+            )
+        else:
+            cell.setObjectName("outlierCell")
+            cell.setStyleSheet("QWidget#outlierCell { background: transparent; }")
+        lay = QHBoxLayout(cell)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        cb = _OutlierCheckBox(is_manual=is_manual, parent=cell)
+        cb.setChecked(is_checked)
+        cb.setEnabled(not self._editors_locked())
+        cb.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        cb.setAccessibleName(f"Treat bus {name} as rebalance outlier")
+        cb.setToolTip(
+            "Manual override: forced as bus outlier. Right-click to reset to Auto." if bus_ovr is True
+            else ("Manual override: pinned to normal bus pool. Right-click to reset to Auto." if bus_ovr is False
+                  else ("Auto bus outlier (fed by outlier stem). Uncheck to pin to normal bus pool." if is_checked
+                        else "In bulk bus pool. Check to allow outlier handling on this bus."))
+        )
+        cb.toggled.connect(lambda checked, bn=name, auto_f=is_auto: self._on_bus_outlier_cb_toggled(bn, checked, auto_f))
+        lay.addWidget(cb)
+        self._outlier_checks.append((cb, True))
+        self._bus_outlier_cb_by_name[name] = cb
+        self.table.setCellWidget(row, _OUTLIER_COL, cell)
+
+    def _on_bus_outlier_cb_toggled(self, bus_name: str, checked: bool, is_auto_outlier: bool) -> None:
+        if self._populating:
+            return
+        new_override: bool | None = None if (bool(checked) == bool(is_auto_outlier)) else bool(checked)
+        self.bus_outlier_override_toggled.emit(bus_name, new_override)
 
     def _append_bus_row(
         self,
         node: dict[str, Any],
-        target_pk: float,
-        rms_off: float,
-        staging_enabled: bool,
-        *,
-        ignore_balance: bool = False,
+        ctx: LeafRenderContext,
+        graph_dict: Mapping[str, Any],
     ) -> None:
         r = self.table.rowCount()
         self.table.insertRow(r)
         self.table.setRowHeight(r, max(28, self.fontMetrics().height() + 14))
         name = str(node.get("track_name", ""))
         self._row_by_node[name] = r
+        self._row_bus_name[r] = name
         ttype = str(node.get("track_type", ""))
         cls = str(node.get("classification", "Silent"))
         staged, overridden, blocked = bool(node.get("staged")), bool(node.get("is_overridden")), bool(node.get("slot_a_blocked_error"))
@@ -2932,36 +3243,45 @@ class SignalFlowPanel(QWidget):
         ins_pk, ins_rms = node.get("pre_fader_peak_db"), node.get("pre_fader_rms_db")
         out_pk, out_rms = node.get("post_fader_peak_db"), node.get("post_fader_rms_db")
         in_val = _safe_float(in_pk, -999.0)
-        in_clip, in_hot = (in_pk is not None and in_val >= -0.05), (in_pk is not None and in_val > target_pk + 0.05)
+        in_clip, in_hot = (in_pk is not None and in_val >= -0.05), (in_pk is not None and in_val > ctx.target_pk + 0.05)
         in_col = COLORS["problems"] if in_clip else (COLORS["attention"] if in_hot else meta_col)
-        ins_hot = ins_pk is not None and _safe_float(ins_pk, -999.0) > target_pk + 0.05
-        out_hot = out_pk is not None and _safe_float(out_pk, -999.0) > target_pk + 0.05
+        ins_hot = ins_pk is not None and _safe_float(ins_pk, -999.0) > ctx.target_pk + 0.05
+        out_hot = out_pk is not None and _safe_float(out_pk, -999.0) > ctx.target_pk + 0.05
+        bus_card = build_bus_breakdown_card(node, ctx)
 
         self.table.setItem(r, 0, _make_table_item(name, name_col, bold=(staged or is_master or blocked), blocked=blocked, is_master=is_master))
-        self.table.setItem(r, 1, _make_table_item(gov_txt, gov_col, bold=gov_bold, blocked=blocked, is_master=is_master))
-        self.table.setItem(r, 2, _make_table_item(_format_pk_rms_pair(in_pk, in_rms, rms_off), in_col, bold=(in_clip or in_hot), blocked=blocked, is_master=is_master))
+        self.table.setItem(r, _CUT_COL, self._make_cut_item(node, blocked=blocked, is_master=is_master, card=bus_card))
+        self.table.setItem(r, 2, _make_table_item(gov_txt, gov_col, bold=gov_bold, blocked=blocked, is_master=is_master))
+        self.table.setItem(r, 3, _make_table_item(_format_pk_rms_pair(in_pk, in_rms, ctx.rms_off), in_col, bold=(in_clip or in_hot), blocked=blocked, is_master=is_master))
 
-        trim_txt, trim_col, trim_bold = _format_slot_a_cell(node, staging_enabled, daw_mode=self._daw_mode)
-        self.table.setItem(r, 3, _make_table_item(trim_txt, trim_col, bold=trim_bold, blocked=blocked, is_master=is_master))
+        trim_txt, trim_col, trim_bold = _format_slot_a_cell(node, ctx.staging_enabled, daw_mode=self._daw_mode)
+        self.table.setItem(r, 4, _make_table_item(trim_txt, trim_col, bold=trim_bold, blocked=blocked, is_master=is_master))
 
         ins_col = COLORS["attention"] if ins_hot else (COLORS["clean"] if (staged and ins_pk is not None) else name_col)
-        self.table.setItem(r, 4, _make_table_item(_format_pk_rms_pair(ins_pk, ins_rms, rms_off), ins_col, bold=(staged or ins_hot), blocked=blocked, is_master=is_master))
+        self.table.setItem(r, 5, _make_table_item(_format_pk_rms_pair(ins_pk, ins_rms, ctx.rms_off), ins_col, bold=(staged or ins_hot), blocked=blocked, is_master=is_master))
 
-        if staged and staging_enabled and not blocked:
+        if staged and ctx.staging_enabled and not blocked:
             self._set_fader_editor_cell(r, name, _safe_float(node.get("recommended_fader_db")), _safe_float(node.get("auto_fader_db")), overridden)
         else:
-            self.table.setItem(r, 5, _make_table_item(_format_non_staged_fader(node, staging_enabled), meta_col, blocked=blocked, is_master=is_master))
+            fdr_it = _make_table_item(_format_non_staged_fader(node, ctx.staging_enabled), meta_col, blocked=blocked, is_master=is_master)
+            if bus_card is not None:
+                fdr_it.setData(_RICH_BREAKDOWN_ROLE, bus_card)
+            self.table.setItem(r, 6, fdr_it)
 
         out_col = COLORS["attention"] if out_hot else (COLORS["clean"] if (is_master and out_pk is not None) else name_col)
-        self.table.setItem(r, 6, _make_table_item(_format_pk_rms_pair(out_pk, out_rms, rms_off), out_col, bold=(out_hot or is_master), blocked=blocked, is_master=is_master))
+        self.table.setItem(r, 7, _make_table_item(_format_pk_rms_pair(out_pk, out_rms, ctx.rms_off), out_col, bold=(out_hot or is_master), blocked=blocked, is_master=is_master))
 
         net_txt, net_col, net_bold = self._format_net_delta_cell(
-            node, blocked=blocked, staged=staged, overridden=overridden, ignore_balance=ignore_balance, meta_col=meta_col,
+            node, blocked=blocked, staged=staged, overridden=overridden, ignore_balance=ctx.ignore_balance, meta_col=meta_col,
         )
-        self.table.setItem(r, 7, _make_table_item(net_txt, net_col, bold=net_bold, blocked=blocked, is_master=is_master))
-        self.table.setItem(r, _OUTLIER_COL, _make_table_item("", meta_col, blocked=blocked, is_master=is_master))
+        net_it = _make_table_item(net_txt, net_col, bold=net_bold, blocked=blocked, is_master=is_master)
+        if bus_card is not None:
+            net_it.setToolTip(bus_card.plain_text)
+            net_it.setData(_RICH_BREAKDOWN_ROLE, bus_card)
+        self.table.setItem(r, 8, net_it)
+        self._set_bus_outlier_cell(r, node, ctx, graph_dict, blocked=blocked, is_master=is_master, meta_col=meta_col)
         self.table.setItem(
-            r, _NOTES_COL, _make_table_item(_node_notes(node, staging_enabled=staging_enabled, daw_mode=self._daw_mode), COLORS["problems"] if blocked else meta_col, blocked=blocked, is_master=is_master),
+            r, _NOTES_COL, _make_table_item(_node_notes(node, staging_enabled=ctx.staging_enabled, daw_mode=self._daw_mode), COLORS["problems"] if blocked else meta_col, blocked=blocked, is_master=is_master),
         )
 
     def _set_fader_editor_cell(
@@ -3005,7 +3325,7 @@ class SignalFlowPanel(QWidget):
             lay.addWidget(spacer)
         lay.addStretch(1)
         self.table.setRowHeight(row, max(self.table.rowHeight(row), editor_h + 6))
-        self.table.setCellWidget(row, 5, cell)
+        self.table.setCellWidget(row, 6, cell)
 
     def _emit_override(self, bus_name: str, val: float) -> None:
         if not self._populating:

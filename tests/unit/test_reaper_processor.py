@@ -207,7 +207,7 @@ def test_reaper_blank_project_mode_creates_auto_folders_media_and_item_gain(tmp_
     assert track_name(kick_trk) == "Kick_In"
     assert kick_trk.find_line("PEAKCOL") is not None
     fader_db, _ = track_volpan(kick_trk)
-    assert fader_db == pytest.approx(-4.2, abs=0.1)
+    assert fader_db == pytest.approx(preview.nodes["Kick_In"].recommended_fader_db, abs=0.1)
 
     # Strip Silence split Kick_In into 2 non-destructive <ITEM> subclips with Item Gain +4.2 dB
     items = kick_trk.find_chunks("ITEM")

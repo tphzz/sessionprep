@@ -88,10 +88,12 @@ PARAM_GROUP_REGISTRY: dict[str, str] = {
     "gate_relative_db": "Loudness & RMS Windowing",
     "dbfs_convention": "Metering & Display",
     "default_gain_staging_mode": "Default Gain Staging & Headroom",
+    "fader_headroom_mode": "Default Gain Staging & Headroom",
     "fader_headroom_db": "Default Gain Staging & Headroom",
     "fader_rebalance_mode": "Default Gain Staging & Headroom",
     "fader_outlier_headroom_db": "Default Gain Staging & Headroom",
     "fader_rebalance_outlier_relax": "Default Gain Staging & Headroom",
+    "fader_strict_bus_relaxation": "Default Gain Staging & Headroom",
     # Presentation
     "show_clean_detectors": "Diagnostic Visibility",
     # Repairs
@@ -460,27 +462,62 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         ),
         impact_scope="new_session",
     ),
-    "fader_headroom_db": ParamHelp(
-        summary="Reserves upward mixing room below your DAW's top fader limit by shifting all track faders together.",
+    "fader_headroom_mode": ParamHelp(
+        summary="Automatically reserves positive fader travel above 0 dB for each DAW's fader ceiling.",
         what_it_controls=(
-            "In Preserve Mix mode, inverse faders can end up high near the top of the fader travel on "
-            "tracks that needed heavy clip or trim reduction. To keep room for mixing rides, SessionPrep "
-            "shifts all track faders down together so normal (non-outlier) tracks stay below your DAW's "
-            "fader ceiling minus this headroom \u2014 while never forcing the highest normal track below "
-            "0.0 dB unity. At the default 8.0 dB headroom, normal tracks stay at or below +4.0 dB on "
-            "+12 dB faders (Pro Tools, REAPER), +2.0 dB on +10 dB faders (Studio Pro), and 0.0 dB unity "
-            "on +6 dB faders (Cubase, Logic, DAWproject, Ardour). Set to 0.0 dB to disable shifting."
+            "Sets how much positive fader travel above 0 dB is reserved for rides on each DAW "
+            "ceiling in Preserve Mix mode. Quiet banks move up toward 0 dB and hot banks move "
+            "down into the fine fader taper around unity, adapting automatically when you switch "
+            "between +6 dB, +10 dB, and +12 dB DAWs."
         ),
-        effect_low="Less downward bank shift; faders sit higher and closer to the top of the DAW's fader range.",
-        effect_high="Pulls the whole mix bank further down (down to a 0.0 dB cap for the highest normal track) to reserve more upward ride room.",
+        option_effects={
+            "auto_balanced": (
+                "Reserves 60% above unity: Cubase/Logic/DAWproject/Ardour +6 dB \u2192 normal \u2264 +2.4 dB "
+                "(outlier +4.0 dB); Studio Pro +10 dB \u2192 +4.0 dB; Pro Tools/REAPER +12 dB \u2192 +4.8 dB; "
+                "capped at +6.0 dB on +24/+48 dB rails."
+            ),
+            "auto_extra_room": (
+                "Reserves 70% above unity (+1.8 dB on +6 dB DAWs, +3.6 dB on +12 dB DAWs) "
+                "for heavier upward fader rides."
+            ),
+            "auto_max_res": (
+                "Reserves 50% above unity (+3.0 dB on +6 dB DAWs, +6.0 dB on +12 dB DAWs) "
+                "to keep more faders right around 0 dB."
+            ),
+            "custom": (
+                "Uses the literal Custom headroom (dB) value below. Setting Custom to 0.0 dB "
+                "disables automatic cut shifts and relaxation while retaining dry-output safety."
+            ),
+        },
         when_to_adjust=(
-            "Keep at 8.0 dB so normal tracks land around 0 dB to +4 dB at the top of the bank with plenty of room to push up.",
-            "Set to 0.0 dB if you want exact 1:1 inverse faders with no shared bank shift.",
+            "Keep Balanced (60%) for automatic DAW switching across Cubase, Logic, Studio Pro, REAPER, Ardour, and Pro Tools.",
+            "Switch to Custom (dB) only when you want a fixed dB reserve independent of the active DAW ceiling.",
         ),
         interactions=(
-            "Applies only when Session Gain Staging is set to Preserve Mix.",
-            "Because every track shifts by the exact same amount, the relative mix balance stays untouched.",
-            "Recalculates instantly when switching DAW targets without re-analyzing audio.",
+            "Custom headroom (dB) is dimmed while an automatic profile is selected and activates when Custom (dB) is chosen.",
+            "Target Peak and Target RMS remain user preferences; fixed output safety caps (\u22122 dBFS / \u22121 dBTP) guard blank and no-terminal exports.",
+            "Recalculates live in Phase 3 without re-running Phase 2 analysis.",
+        ),
+        impact_scope="phase3",
+    ),
+    "fader_headroom_db": ParamHelp(
+        summary="Literal positive fader headroom reserve (dB) used when Ride-Room Profile is set to Custom (dB).",
+        what_it_controls=(
+            "Sets an explicit fader reserve below your DAW's positive fader ceiling when Ride-Room "
+            "Profile is set to Custom (dB). The normal fader target becomes ceiling \u2212 headroom "
+            "(a reserve larger than the ceiling intentionally permits a negative target). Setting "
+            "Custom headroom to 0.0 dB disables automatic cut shifts and outlier relaxation while "
+            "keeping configured terminal dry-output safety checks active."
+        ),
+        effect_low="Less reserve; normal faders may sit higher and closer to the DAW's positive fader ceiling.",
+        effect_high="More upward ride room reserved below the fader ceiling, pulling hot banks further down.",
+        when_to_adjust=(
+            "Leave Ride-Room Profile on Balanced (60%) unless a studio delivery template specifies an exact dB reserve.",
+            "Set Custom headroom to 0.0 dB if you want exact 1:1 inverse faders with no automatic cut shifts.",
+        ),
+        interactions=(
+            "Only active when Ride-Room Profile = Custom (dB).",
+            "Applies live in Phase 3 without re-analyzing audio.",
         ),
         impact_scope="phase3",
     ),
@@ -550,6 +587,26 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         interactions=(
             "Automatically locked off on tracks with manual gain or RMS overrides, baked audio exports, and named fader-anchor sessions.",
             "Applies live in Phase 3 and refreshes post-gain Strip Silence previews automatically.",
+        ),
+        impact_scope="phase3",
+    ),
+    "fader_strict_bus_relaxation": ParamHelp(
+        summary="Forbids peak relaxation on every summing bus while keeping track-level outlier relaxation available.",
+        what_it_controls=(
+            "Forces a 0.0 dB pre-insert relaxation budget on all summing buses (including mixed buses "
+            "driven by an outlier track) so every bus insert sees strictly calibrated pre-insert peaks "
+            "at or below Target Peak. When disabled (default), mixed buses containing a dominant outlier "
+            "may use protected relaxation (capped at \u22123.0 dBFS and +1.5 dB RMS) only when required "
+            "to stay within the outlier fader band."
+        ),
+        when_to_adjust=(
+            "Leave disabled (default) for high-throughput mixing so one hot stem in a vocal or drum bus does not drag sibling stem faders down.",
+            "Enable if fixed-threshold bus compressors or saturators require strict 0.0 dB peak relaxation on every summing bus.",
+        ),
+        interactions=(
+            "Gated by 'Allow bounded peak relaxation for outliers' (when track/bus relaxation is disabled globally, bus relaxation is already 0.0 dB).",
+            "Strictly independent of phase-sensitive strict path alignment and Dry Null verification.",
+            "Refreshes Signal Flow live in Phase 3 without re-running Phase 2 analysis.",
         ),
         impact_scope="phase3",
     ),

@@ -236,16 +236,19 @@ def test_logic_blank_project_transfer_creates_summing_stacks_reuses_audio1_and_v
     pad_regs = [r for r in regs if r.track == "Pad"]
     assert len(kick_regs) == 2
     assert all(r.params.gain == 4 and r.fade.in_ms == 3 and r.fade.out_ms == 3 for r in kick_regs)
-    assert len(snare_regs) == 1 and snare_regs[0].params.gain == 6
+    assert len(snare_regs) == 1 and snare_regs[0].params.gain == 5
     assert len(pad_regs) == 1 and pad_regs[0].params.gain == -3
 
-    # Verify exact inverse track fader (-applied_int_rg) -> 0.00 dB mix balance drift
+    # Verify exact realized dry balance parity across all 3 tracks (RG + fader equal across Cut 0)
     bmap = bound_channels(data)
     lvls = read_levels(data)
     by_name = {t["name"]: int(t["object_id"]) for t in read_tracks(data)}
-    assert abs(lvls[bmap[by_name["Kick"]]]["fader_db"] - (-4.0)) < 0.15
-    assert abs(lvls[bmap[by_name["Snare"]]]["fader_db"] - (-6.0)) < 0.15
-    assert abs(lvls[bmap[by_name["Pad"]]]["fader_db"] - 3.0) < 0.15
+    nets = [
+        kick_regs[0].params.gain + lvls[bmap[by_name["Kick"]]]["fader_db"],
+        snare_regs[0].params.gain + lvls[bmap[by_name["Snare"]]]["fader_db"],
+        pad_regs[0].params.gain + lvls[bmap[by_name["Pad"]]]["fader_db"],
+    ]
+    assert max(nets) - min(nets) < 0.15
 
 
 def test_logic_template_transfer_reuses_placeholder_and_hides_unused_stacks(tmp_path: Path) -> None:
