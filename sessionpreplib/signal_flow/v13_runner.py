@@ -1005,7 +1005,7 @@ def _compute_streamed_mixed_bus_peaks(
     inp: V13RunnerInput,
     diagnostics: StreamingDiagnostics,
 ) -> None:
-    selected_leaves, _auto = rank_leaf_outliers(baseline, inp.placement_cfg.rebalance_mode)
+    selected_leaves, _auto = rank_leaf_outliers(baseline, inp.placement_cfg.rebalance_mode, limits=inp.limits)
     if not selected_leaves:
         return
     anc = leaf_ancestors_map(inp.order, main_in, baseline)

@@ -191,6 +191,9 @@ class DagPlacementOutcome:
 def rank_leaf_outliers(
     baseline: Mapping[str, BaselineNodeMetrics],
     rebalance_mode: str,
+    *,
+    limits: HostGainLimits | None = None,
+    effective_gains: Mapping[str, float] | None = None,
 ) -> tuple[set[str], set[str]]:
     """Return ``(selected_leaf_names, auto_leaf_names)`` using §2.7 logical-unit ranking."""
     grouped: dict[str, list[BaselineNodeMetrics]] = {}
@@ -200,9 +203,18 @@ def rank_leaf_outliers(
         uid = f"group:{m.leaf_group_id}" if m.leaf_group_id else f"track:{name}"
         grouped.setdefault(uid, []).append(m)
 
+    def _eff_gain(m: BaselineNodeMetrics) -> float:
+        if effective_gains is not None and m.node_name in effective_gains:
+            return effective_gains[m.node_name]
+        g = m.intrinsic_gain_db
+        if limits is not None and not m.baked_locked and not m.manual_gain_locked:
+            g_max = limits.leaf_trim_max_db if m.leaf_uses_trim else limits.clip_gain_max_db
+            g = min(g, g_max)
+        return g
+
     rows = [
         (
-            max(m.ref_fader_db + m.ref_pre_gain_db - m.intrinsic_gain_db for m in members),
+            max(m.ref_fader_db + m.ref_pre_gain_db - _eff_gain(m) for m in members),
             min(m.node_name.lower() for m in members),
             uid,
             members,
@@ -483,6 +495,23 @@ def _compute_node_fader_floor(
     return min(f_floor, lim.fader_max_db)
 
 
+def _effective_leaf_baseline_and_bounds(
+    name: str,
+    m: BaselineNodeMetrics,
+    pctx: _PlacementContext,
+) -> tuple[float, float, float, float | None, bool]:
+    """Return ``(eff_b, g_lo, g_hi, pf_cap, can_att_print)`` respecting leaf physical pre-gain and print caps."""
+    lim = pctx.limits
+    pf_cap = _pre_fader_print_gain_cap(name, m, pctx)
+    can_att_print = pf_cap is not None and not m.baked_locked and not m.manual_gain_locked
+    g_min = lim.leaf_trim_min_db if m.leaf_uses_trim else lim.clip_gain_min_db
+    g_max = lim.leaf_trim_max_db if m.leaf_uses_trim else lim.clip_gain_max_db
+    g_lo = m.intrinsic_gain_db if m.baked_locked else g_min
+    g_hi = m.intrinsic_gain_db if m.baked_locked else (min(g_max, pf_cap) if (can_att_print and pf_cap is not None) else g_max)
+    eff_b = m.intrinsic_gain_db if (m.baked_locked or m.manual_gain_locked) else min(m.intrinsic_gain_db, g_hi)
+    return eff_b, g_lo, g_hi, pf_cap, can_att_print
+
+
 def _build_leaf_spec_pair(
     name: str,
     is_sel: bool,
@@ -519,10 +548,8 @@ def _build_leaf_spec_pair(
         return cs, ds
 
     raw_budget = _leaf_relax_budget(m, is_sel, pctx) if budget_override is None else budget_override
-    pf_cap = _pre_fader_print_gain_cap(name, m, pctx)
-    can_att_print = pf_cap is not None and not m.baked_locked and not m.manual_gain_locked
-    eff_b = min(m.intrinsic_gain_db, pf_cap) if (can_att_print and pf_cap is not None) else m.intrinsic_gain_db
-    budget = min(raw_budget, max(0.0, pf_cap - eff_b)) if pf_cap is not None else raw_budget
+    eff_b, g_lo, g_hi, pf_cap, can_att_print = _effective_leaf_baseline_and_bounds(name, m, pctx)
+    budget = min(raw_budget, max(0.0, g_hi - eff_b)) if not m.baked_locked else raw_budget
     pref_cont = min(
         (band.outlier_planning_db if budget > 1e-9 else band.outlier_preference_db) if is_sel else band.normal_planning_db,
         lim.fader_max_db,
@@ -530,10 +557,6 @@ def _build_leaf_spec_pair(
     pref_disc = min(band.outlier_preference_db if is_sel else band.normal_planning_db, lim.fader_max_db)
     raw_fdr = m.ref_fader_db + m.ref_pre_gain_db - eff_b
     f_floor = _compute_node_fader_floor(m, eff_b, raw_fdr, lim, enforce_audibility_floor=True)
-    g_min = lim.leaf_trim_min_db if m.leaf_uses_trim else lim.clip_gain_min_db
-    g_max = lim.leaf_trim_max_db if m.leaf_uses_trim else lim.clip_gain_max_db
-    g_lo = m.intrinsic_gain_db if m.baked_locked else g_min
-    g_hi = m.intrinsic_gain_db if m.baked_locked else (min(g_max, pf_cap) if (can_att_print and pf_cap is not None) else g_max)
     pre_grid, fdr_grid = _node_grids(True, None, pctx, leaf_uses_trim=m.leaf_uses_trim, fader_floor_db=f_floor)
     if m.baked_locked:
         pre_grid = HostControlGrid(0.0, 0.0, explicit_values=(0.0,))
@@ -1263,7 +1286,11 @@ def _collect_specs_for_placement(
         canon = min(
             mems,
             key=lambda n: (
-                -(pctx.baseline[n].ref_fader_db + pctx.baseline[n].ref_pre_gain_db - pctx.baseline[n].intrinsic_gain_db),
+                -(
+                    pctx.baseline[n].ref_fader_db
+                    + pctx.baseline[n].ref_pre_gain_db
+                    - _effective_leaf_baseline_and_bounds(n, pctx.baseline[n], pctx)[0]
+                ),
                 n.lower(),
             ),
         )
@@ -1556,7 +1583,8 @@ def _resolve_cut_anchors(
             ak = next((k for k in pctx.baseline if k.lower() == ak_lc), "")
         if ak in pctx.baseline:
             am = pctx.baseline[ak]
-            return {0: -(am.ref_fader_db + am.ref_pre_gain_db - am.intrinsic_gain_db)}
+            eff_b = _effective_leaf_baseline_and_bounds(ak, am, pctx)[0] if am.is_leaf else am.intrinsic_gain_db
+            return {0: -(am.ref_fader_db + am.ref_pre_gain_db - eff_b)}
     return {}
 
 
@@ -1964,25 +1992,23 @@ def solve_dag_fader_placement(
     )
     active_main_out_nodes = frozenset(
         e.source for e in edges
-        if e.kind == "main"
-        and e.source in baseline and e.target in baseline
+        if e.kind == "main" and e.source in baseline and e.target in baseline
         and baseline[e.source].is_active and baseline[e.target].is_active
     )
     rt = _RoutedTrimsBundle(
         main_edges, main_in, main_out, active_leaves, stageable_trims, terminal_trims,
         down_gains, fader_only_faders, active_main_out_nodes,
     )
+    eff_leaf_gains = {k: _effective_leaf_baseline_and_bounds(k, v, pctx)[0] for k, v in baseline.items() if v.is_leaf and k in active_leaf_set}
     selected_leaves, auto_leaves = rank_leaf_outliers(
         {k: v for k, v in baseline.items() if (not v.is_leaf) or (k in active_leaf_set)},
-        cfg.rebalance_mode,
+        cfg.rebalance_mode, effective_gains=eff_leaf_gains,
     )
     coupled, discrete, meta_by_node, canonical_leaf, ovr_buses = _collect_specs_for_placement(
         pctx, stageable_trims, terminal_trims, main_in, down_gains, selected_leaves, auto_leaves, active_leaf_set,
     )
     mand_pair = _rekey_mandatory_with_proxy(coupled, discrete, decomp, canonical_leaf, ovr_buses)
-    cont_res, disc_res, path_rep, term_evals = _solve_continuous_and_discrete(
-        pctx, coupled, discrete, rt, nodes, mand_pair,
-    )
+    cont_res, disc_res, path_rep, term_evals = _solve_continuous_and_discrete(pctx, coupled, discrete, rt, nodes, mand_pair)
     if cont_res.status == "infeasible" or disc_res.status != "verified":
         _record_trim_rail_clamps(
             nodes, baseline, stageable_trims, terminal_trims, disc_res.cut_targets_db, decomp,
@@ -1995,11 +2021,8 @@ def solve_dag_fader_placement(
     stamped = _stamp_all_nodes(nodes, pctx, disc_res, path_rep, rt, meta_by_node, node_badges, term_evals)
     held_audible = [
         n for n in order
-        if n in baseline
-        and baseline[n].is_leaf
-        and baseline[n].is_active
-        and baseline[n].is_audible
-        and (baseline[n].is_skipped or baseline[n].is_noise_floor)
+        if n in baseline and baseline[n].is_leaf and baseline[n].is_active
+        and baseline[n].is_audible and (baseline[n].is_skipped or baseline[n].is_noise_floor)
     ]
     return _finalize_placement_outcome(
         nodes, pctx, rt, (cont_res, disc_res, path_rep), stamped,

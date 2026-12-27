@@ -519,8 +519,11 @@ def _candidate_pre_gains(
     fl = nd.pre_grid.floor_value(g_ideal)
     if fl is not None:
         candidates.add(fl)
-    # Project fader-grid ticks back onto pre_grid so fine pre_grid (e.g. 0.01 dB) aligns with coarse fader_grid (0.1 dB).
-    f_ideal = nd.reference_fader_db + target_delta - (g_ideal - nd.reference_pre_gain_db)
+    if g_ideal > nd.pre_grid.max_db + _GRID_EPS:
+        candidates.update(nd.pre_grid.neighbors(nd.pre_grid.max_db, radius=2))
+    # Project fader-grid ticks back onto pre_grid using clamped g_proj so coarse faders align cleanly when saturated.
+    g_proj = min(nd.pre_grid.max_db, max(nd.pre_grid.min_db, g_ideal))
+    f_ideal = nd.reference_fader_db + target_delta - (g_proj - nd.reference_pre_gain_db)
     f_cands = set(nd.fader_grid.neighbors(f_ideal, radius=4))
     for fn in (nd.fader_grid.floor_value, nd.fader_grid.ceil_value):
         fv = fn(f_ideal)
@@ -581,7 +584,7 @@ def _node_exact_realization_for_delta(
 def _linked_group_exact_realization(
     group_nodes: Sequence[DiscreteNodeSpec],
     p_in_by_node: Mapping[str, float],
-    phi_c: float,
+    phi_out_by_node: Mapping[str, float],
     *,
     allow_ride_room_excess: bool,
 ) -> dict[str, NodeRoundingAccounting] | None:
@@ -590,7 +593,7 @@ def _linked_group_exact_realization(
     per_member: list[tuple[DiscreteNodeSpec, dict[float, NodeRoundingAccounting]]] = []
     for nd in group_nodes:
         p_in = p_in_by_node[nd.node_id]
-        target_delta = phi_c - p_in
+        target_delta = phi_out_by_node[nd.node_id] - p_in
         g_ideal = nd.baseline_gain_db - p_in
         by_dg: dict[float, NodeRoundingAccounting] = {}
         for g_act in _candidate_pre_gains(nd, p_in, target_delta, grp_budget):
@@ -816,16 +819,18 @@ def _realize_cut_nodes_exact(
     linked_buckets: dict[str, list[DiscreteNodeSpec]] = {}
     singles: list[DiscreteNodeSpec] = []
     for nd in cut_nodes:
-        if nd.output_delta_cap_db is not None and phi_c > nd.output_delta_cap_db + _GRID_EPS:
+        phi_out = chosen_phi.get(nd.out_cut, phi_c)
+        if nd.output_delta_cap_db is not None and phi_out > nd.output_delta_cap_db + _GRID_EPS:
             return None
         if nd.linked_group_id:
             linked_buckets.setdefault(nd.linked_group_id, []).append(nd)
         else:
             singles.append(nd)
     for nd in singles:
+        phi_out = chosen_phi.get(nd.out_cut, phi_c)
         p_in = 0.0 if nd.in_cut is None else chosen_phi.get(nd.in_cut, continuous_potentials.get(nd.in_cut, 0.0))
         acc = _node_exact_realization_for_delta(
-            nd, p_in, phi_c - p_in, allow_ride_room_excess=allow_ride_room_excess,
+            nd, p_in, phi_out - p_in, allow_ride_room_excess=allow_ride_room_excess,
         )
         if acc is None:
             return None
@@ -835,16 +840,17 @@ def _realize_cut_nodes_exact(
             nd.node_id: (0.0 if nd.in_cut is None else chosen_phi.get(nd.in_cut, continuous_potentials.get(nd.in_cut, 0.0)))
             for nd in grp
         }
+        phi_out_map = {nd.node_id: chosen_phi.get(nd.out_cut, phi_c) for nd in grp}
         if len(grp) == 1:
             nd = grp[0]
             acc = _node_exact_realization_for_delta(
-                nd, p_map[nd.node_id], phi_c - p_map[nd.node_id], allow_ride_room_excess=allow_ride_room_excess,
+                nd, p_map[nd.node_id], phi_out_map[nd.node_id] - p_map[nd.node_id], allow_ride_room_excess=allow_ride_room_excess,
             )
             if acc is None:
                 return None
             local_map[nd.node_id] = acc
         else:
-            res = _linked_group_exact_realization(grp, p_map, phi_c, allow_ride_room_excess=allow_ride_room_excess)
+            res = _linked_group_exact_realization(grp, p_map, phi_out_map, allow_ride_room_excess=allow_ride_room_excess)
             if res is None:
                 return None
             local_map.update(res)
@@ -887,27 +893,74 @@ def _realize_cut_with_shortfall(
     return local_map, d_sf
 
 
+@dataclass(frozen=True, slots=True)
+class _ExactStagePlan:
+    cut_ids: tuple[int, ...]
+    cand_nodes_by_stage: tuple[tuple[DiscreteNodeSpec, ...], ...]
+    cand_up_cuts_by_stage: tuple[tuple[int, ...], ...]
+    ready_nodes_by_stage: tuple[tuple[DiscreteNodeSpec, ...], ...]
+    ready_dep_cuts_by_stage: tuple[tuple[int, ...], ...]
+    scoring_by_cut: Mapping[int, tuple[DiscreteNodeSpec, ...]]
+
+
+def _build_exact_stage_plan(nodes: Sequence[DiscreteNodeSpec]) -> _ExactStagePlan:
+    """Schedule every node once BOTH its in_cut and out_cut are assigned (handles return-to-earlier-cut buses)."""
+    nodes_by_cut: dict[int, list[DiscreteNodeSpec]] = {}
+    for nd in nodes:
+        nodes_by_cut.setdefault(nd.out_cut, []).append(nd)
+    cut_ids = tuple(sorted(nodes_by_cut.keys()))
+    cut_pos = {c: idx for idx, c in enumerate(cut_ids)}
+    raw_pos: dict[str, int] = {}
+    grp_pos: dict[str, int] = {}
+    for nd in nodes:
+        pos = cut_pos[nd.out_cut]
+        if nd.in_cut is not None and nd.in_cut in cut_pos:
+            pos = max(pos, cut_pos[nd.in_cut])
+        raw_pos[nd.node_id] = pos
+        if nd.linked_group_id:
+            gid = nd.linked_group_id
+            grp_pos[gid] = max(grp_pos.get(gid, 0), pos)
+    ready_lists: list[list[DiscreteNodeSpec]] = [[] for _ in cut_ids]
+    for nd in nodes:
+        stage_i = grp_pos[nd.linked_group_id] if nd.linked_group_id else raw_pos[nd.node_id]
+        ready_lists[stage_i].append(nd)
+    cand_nodes: list[tuple[DiscreteNodeSpec, ...]] = []
+    cand_up: list[tuple[int, ...]] = []
+    ready_dep: list[tuple[int, ...]] = []
+    for idx, c in enumerate(cut_ids):
+        direct = tuple(
+            nd for nd in nodes_by_cut[c]
+            if nd.in_cut is None or nd.in_cut not in cut_pos or cut_pos[nd.in_cut] < idx
+        )
+        cn = direct if direct else tuple(nodes_by_cut[c])
+        cand_nodes.append(cn)
+        cand_up.append(tuple(sorted({nd.in_cut for nd in cn if nd.in_cut is not None})))
+        rdeps = {nd.out_cut for nd in ready_lists[idx]} | {nd.in_cut for nd in ready_lists[idx] if nd.in_cut is not None}
+        ready_dep.append(tuple(sorted(rdeps)))
+    return _ExactStagePlan(
+        cut_ids=cut_ids,
+        cand_nodes_by_stage=tuple(cand_nodes),
+        cand_up_cuts_by_stage=tuple(cand_up),
+        ready_nodes_by_stage=tuple(tuple(r) for r in ready_lists),
+        ready_dep_cuts_by_stage=tuple(ready_dep),
+        scoring_by_cut={c: tuple(nd for nd in nodes_by_cut[c] if nd.scoring) for c in cut_ids},
+    )
+
+
 def _try_exact_common_potentials(
     ctx: _DiscreteSearchCtx,
     *,
     allow_ride_room_excess: bool,
     optional_split_applied: bool,
 ) -> DiscreteSolveResult | None:
-    nodes_by_cut: dict[int, list[DiscreteNodeSpec]] = {}
-    for nd in ctx.nodes:
-        nodes_by_cut.setdefault(nd.out_cut, []).append(nd)
-    cut_ids = sorted(nodes_by_cut.keys())
-    in_cuts_by_cut = {
-        c: tuple(sorted({nd.in_cut for nd in nodes_by_cut[c] if nd.in_cut is not None}))
-        for c in cut_ids
-    }
-    scoring_by_cut = {c: tuple(nd for nd in nodes_by_cut[c] if nd.scoring) for c in cut_ids}
+    plan = _build_exact_stage_plan(ctx.nodes)
+    cut_ids = plan.cut_ids
     stage = "exact_common_excess" if allow_ride_room_excess else "exact_common_preferred"
     best: tuple[tuple[float, float, float, float, float, float], DiscreteSolveResult] | None = None
     chosen_phi: dict[int, float] = {}
     chosen_acc: dict[str, NodeRoundingAccounting] = {}
     cands_memo: dict[tuple[int, tuple[float, ...]], tuple[tuple[float, ...], bool]] = {}
-    real_memo: dict[tuple[int, float, tuple[float, ...]], tuple[dict[str, NodeRoundingAccounting], float] | None] = {}
+    real_memo: dict[tuple[int, tuple[float, ...]], tuple[dict[str, NodeRoundingAccounting], float] | None] = {}
     loss_memo: dict[tuple[int, float], float] = {}
 
     def _dfs(c_idx: int, p_anc: float, p_sf: float, p_loss: float) -> None:
@@ -924,32 +977,35 @@ def _try_exact_common_potentials(
                 best = scored
             return
         c = cut_ids[c_idx]
-        up_key = tuple(chosen_phi.get(ic, ctx.continuous_potentials.get(ic, 0.0)) for ic in in_cuts_by_cut[c])
-        cached_cands = cands_memo.get((c, up_key))
+        up_key = tuple(chosen_phi.get(ic, ctx.continuous_potentials.get(ic, 0.0)) for ic in plan.cand_up_cuts_by_stage[c_idx])
+        cached_cands = cands_memo.get((c_idx, up_key))
         if cached_cands is None:
             cached_cands = _candidate_cut_targets(
-                nodes_by_cut[c], ctx.continuous_potentials.get(c, 0.0), {**ctx.continuous_potentials, **chosen_phi},
+                plan.cand_nodes_by_stage[c_idx], ctx.continuous_potentials.get(c, 0.0),
+                {**ctx.continuous_potentials, **chosen_phi},
                 anchor_val=ctx.cut_anchors.get(c), output_cap=ctx.output_caps_by_cut.get(c),
             )
-            cands_memo[(c, up_key)] = cached_cands
+            cands_memo[(c_idx, up_key)] = cached_cands
         cands, was_trunc = cached_cands
         if was_trunc:
             ctx.truncated = True
         anc_c = ctx.cut_anchors.get(c)
+        ready_nodes = plan.ready_nodes_by_stage[c_idx]
+        dep_cuts = plan.ready_dep_cuts_by_stage[c_idx]
         for phi_c in cands:
             n_anc = p_anc + (abs(phi_c - anc_c) if anc_c is not None else 0.0)
             d_loss = loss_memo.get((c, phi_c))
             if d_loss is None:
-                d_loss = sum(nd.weight * huber_loss(nd.raw_fader_db + phi_c, nd.ceiling_db) for nd in scoring_by_cut[c])
+                d_loss = sum(nd.weight * huber_loss(nd.raw_fader_db + phi_c, nd.ceiling_db) for nd in plan.scoring_by_cut[c])
                 loss_memo[(c, phi_c)] = d_loss
             n_loss = p_loss + d_loss
             if _is_partial_cut_pruned(best[0] if best is not None else None, n_anc, p_sf, n_loss):
                 continue
             chosen_phi[c] = phi_c
-            rkey = (c, phi_c, up_key)
+            rkey = (c_idx, tuple(chosen_phi.get(k, ctx.continuous_potentials.get(k, 0.0)) for k in dep_cuts))
             if rkey not in real_memo:
                 real_memo[rkey] = _realize_cut_with_shortfall(
-                    nodes_by_cut[c], phi_c, chosen_phi, ctx.continuous_potentials,
+                    ready_nodes, phi_c, chosen_phi, ctx.continuous_potentials,
                     allow_ride_room_excess=allow_ride_room_excess,
                 )
             real_entry = real_memo[rkey]
@@ -1079,19 +1135,58 @@ def _build_spread_peer_map(
     return {k: tuple(sorted(v)) for k, v in peers.items()}
 
 
+def _compute_constrained_leaf_bounds(
+    ctx: _DiscreteSearchCtx,
+    *,
+    allow_ride_room_excess: bool,
+) -> tuple[bool, dict[int, float]]:
+    """Compute provable per-node physical bounds; return ``(infeasible, min_leaf_y_max_by_cut)``."""
+    min_leaf_y_max: dict[int, float] = {}
+    for nd in ctx.nodes:
+        if nd.is_passthrough:
+            continue
+        f_hi = nd.fader_grid.max_db if allow_ride_room_excess else min(nd.fader_grid.max_db, nd.preferred_fader_max_db)
+        if nd.fixed_fader_db is not None:
+            f_hi = min(f_hi, nd.fixed_fader_db)
+        y_max_phys = (nd.baseline_gain_db + nd.relaxation_budget_db - nd.reference_pre_gain_db) + (f_hi - nd.reference_fader_db)
+        if nd.in_cut is None:
+            g_hi_tick = nd.pre_grid.floor_value(nd.baseline_gain_db + nd.relaxation_budget_db)
+            if g_hi_tick is None:
+                return True, {}
+            y_max_phys = min(y_max_phys, (g_hi_tick - nd.reference_pre_gain_db) + (f_hi - nd.reference_fader_db))
+            prev = min_leaf_y_max.get(nd.out_cut)
+            min_leaf_y_max[nd.out_cut] = y_max_phys if prev is None else min(prev, y_max_phys)
+        max_err = max(0.35, float(nd.fader_grid.step_fraction), float(nd.pre_grid.step_fraction)) + _GRID_EPS
+        if nd.out_cut in ctx.cut_anchors:
+            y_tgt = ctx.cut_anchors[nd.out_cut]
+            cap_c = ctx.output_caps_by_cut.get(nd.out_cut)
+            eff_y = min(y_tgt, cap_c) if cap_c is not None else y_tgt
+            if eff_y - max_err > y_max_phys + _GRID_EPS:
+                return True, {}
+        if nd.in_cut is None and nd.out_cut in ctx.output_caps_by_cut:
+            cap = ctx.output_caps_by_cut[nd.out_cut]
+            f_lo = nd.fixed_fader_db if nd.fixed_fader_db is not None else nd.fader_grid.min_db
+            min_delta = (nd.pre_grid.min_db - nd.reference_pre_gain_db) + (f_lo - nd.reference_fader_db)
+            if min_delta > cap + _GRID_EPS:
+                return True, {}
+    return False, min_leaf_y_max
+
+
 def _try_constrained_rounding(
     ctx: _DiscreteSearchCtx,
     *,
     allow_ride_room_excess: bool,
     optional_split_applied: bool,
 ) -> DiscreteSolveResult | None:
+    is_infeas, min_leaf_y_max = _compute_constrained_leaf_bounds(ctx, allow_ride_room_excess=allow_ride_room_excess)
+    if is_infeas:
+        return None
     node_map = {nd.node_id: nd for nd in ctx.nodes}
-    order = list(ctx.topological_order)
+    order = ctx.topological_order
     cut_groups_map, grp_min_budget = _group_metadata(ctx.nodes)
     intact_groups = tuple(tuple(v) for v in cut_groups_map.values() if len(v) >= 2)
     peer_map = _build_spread_peer_map(ctx.preds_by_node, cut_groups_map)
     stage = "constrained_rounding_excess" if allow_ride_room_excess else "constrained_rounding_preferred"
-
     chosen: dict[str, NodeRoundingAccounting] = {}
     out_iv: dict[str, tuple[float, float]] = {}
     chosen_grp_dg: dict[str, tuple[float, int]] = {}
@@ -1106,8 +1201,7 @@ def _try_constrained_rounding(
         if idx == len(order):
             realized_pots = _realized_potentials_from_intervals(ctx.continuous_potentials, cut_groups_map, out_iv)
             scored = _validate_and_score_assignment(
-                ctx, chosen, realized_pots,
-                stage=stage, optional_split_applied=optional_split_applied, extra_linked_groups=intact_groups,
+                ctx, chosen, realized_pots, stage=stage, optional_split_applied=optional_split_applied, extra_linked_groups=intact_groups,
             )
             if scored is not None and (best is None or scored[0] < best[0]):
                 best = scored
@@ -1130,16 +1224,18 @@ def _try_constrained_rounding(
         y_tgt = ctx.cut_anchors.get(nd.out_cut, ctx.continuous_potentials.get(nd.out_cut, 0.0))
         gid = nd.linked_group_id
         req_dg = chosen_grp_dg[gid][0] if (gid and gid in chosen_grp_dg) else None
-        max_r = grp_min_budget[gid] if gid else None
-        cap_c = ctx.output_caps_by_cut.get(nd.out_cut)
         cands, was_trunc = _node_constrained_candidates(
             nd, hi_in, y_tgt, allow_ride_room_excess=allow_ride_room_excess,
-            max_relax_override=max_r, required_delta_g=req_dg, output_cap=cap_c,
+            max_relax_override=(grp_min_budget[gid] if gid else None), required_delta_g=req_dg,
+            output_cap=ctx.output_caps_by_cut.get(nd.out_cut),
         )
         if was_trunc:
             ctx.truncated = True
+        cut_hi_lim = min_leaf_y_max.get(nd.out_cut)
         for acc in cands:
             cand_iv = (lo_in + acc.local_delta_db, hi_in + acc.local_delta_db)
+            if cut_hi_lim is not None and cand_iv[1] > cut_hi_lim + ctx.spread_limit_db + _GRID_EPS:
+                continue
             if _violates_early_spread(nid, cand_iv, out_iv, peer_map, ctx.spread_limit_db):
                 continue
             chosen[nid], out_iv[nid] = acc, cand_iv

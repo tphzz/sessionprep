@@ -929,6 +929,8 @@ class _CoupledModel:
     cut_idx: Mapping[int, int]
     relax_keys: tuple[str, ...]
     relax_idx: Mapping[str, int]
+    shortfall_ids: tuple[str, ...]
+    shortfall_idx: Mapping[str, int]
     term_ids: tuple[str, ...]
     term_idx: Mapping[str, int]
     excess_ids: tuple[str, ...]
@@ -947,6 +949,7 @@ class _CoupledModel:
 class _ModelBuilder:
     cut_idx: dict[int, int]
     relax_idx: dict[str, int]
+    shortfall_idx: dict[str, int]
     term_idx: dict[str, int]
     excess_idx: dict[str, int]
     n_vars: int
@@ -957,6 +960,7 @@ class _ModelBuilder:
     b_eq: list[float] = field(default_factory=list)
     pref_w: dict[int, float] = field(default_factory=dict)
     scoring_by_cut: dict[int, list[ScoringUnit]] = field(default_factory=dict)
+    infeasible_static: bool = False
 
     def add_ub(self, entries: Sequence[tuple[int, float]], rhs: float) -> None:
         arr = [0.0] * self.n_vars
@@ -992,51 +996,77 @@ def _append_node_constraints(ctx: _ModelBuilder, nd: CoupledNodeSpec) -> None:
             ctx.add_ub([(yi, 1.0)], nd.output_delta_cap_db)
         return
 
-    ri = ctx.relax_idx[nd.shared_relax_group or nd.node_id]
-    ctx.add_ub([(ri, 1.0)], nd.relaxation_budget_db)
-    ctx.add_ub([(ri, 1.0)] + ([(xi, -1.0)] if xi is not None else []), nd.pre_gain_max_db - nd.baseline_gain_db)
-    ctx.add_ub([(ri, -1.0)] + ([(xi, 1.0)] if xi is not None else []), nd.baseline_gain_db - nd.pre_gain_min_db)
+    ri = ctx.relax_idx.get(nd.shared_relax_group or nd.node_id)
+    si = ctx.shortfall_idx.get(nd.node_id)
+    if ri is not None:
+        ctx.add_ub([(ri, 1.0)], nd.relaxation_budget_db)
+    pre_hi_terms = ([(ri, 1.0)] if ri is not None else []) + ([(si, -1.0)] if si is not None else []) + ([(xi, -1.0)] if xi is not None else [])
+    pre_lo_terms = ([(ri, -1.0)] if ri is not None else []) + ([(si, 1.0)] if si is not None else []) + ([(xi, 1.0)] if xi is not None else [])
+    if pre_hi_terms:
+        ctx.add_ub(pre_hi_terms, nd.pre_gain_max_db - nd.baseline_gain_db)
+    elif nd.baseline_gain_db > nd.pre_gain_max_db + _FEAS_TOL:
+        ctx.infeasible_static = True
+    if pre_lo_terms:
+        ctx.add_ub(pre_lo_terms, nd.baseline_gain_db - nd.pre_gain_min_db)
+    elif nd.baseline_gain_db < nd.pre_gain_min_db - _FEAS_TOL:
+        ctx.infeasible_static = True
     if nd.fixed_fader_db is not None:
-        ctx.add_eq([(yi, 1.0), (ri, -1.0)], nd.fixed_fader_db - nd.raw_fader_db)
+        ctx.add_eq([(yi, 1.0)] + ([(ri, -1.0)] if ri is not None else []), nd.fixed_fader_db - nd.raw_fader_db)
         return
 
-    ctx.add_ub([(yi, 1.0), (ri, -1.0)], nd.fader_max_db - nd.raw_fader_db)
-    ctx.add_ub([(yi, -1.0), (ri, 1.0)], nd.raw_fader_db - nd.fader_min_db)
+    fdr_terms = [(yi, 1.0)] + ([(ri, -1.0)] if ri is not None else []) + ([(si, 1.0)] if si is not None else [])
+    fdr_neg = [(yi, -1.0)] + ([(ri, 1.0)] if ri is not None else []) + ([(si, -1.0)] if si is not None else [])
+    ctx.add_ub(fdr_terms, nd.fader_max_db - nd.raw_fader_db)
+    ctx.add_ub(fdr_neg, nd.raw_fader_db - nd.fader_min_db)
     if ctx.use_preferred_caps and nd.preferred_fader_max_db < nd.fader_max_db - _FEAS_TOL:
         if nd.node_id in ctx.excess_idx:
             ei = ctx.excess_idx[nd.node_id]
-            ctx.add_ub([(yi, 1.0), (ri, -1.0), (ei, -1.0)], nd.preferred_fader_max_db - nd.raw_fader_db)
+            ctx.add_ub(fdr_terms + [(ei, -1.0)], nd.preferred_fader_max_db - nd.raw_fader_db)
             ctx.pref_w[ei] = nd.weight
         else:
-            ctx.add_ub([(yi, 1.0), (ri, -1.0)], nd.preferred_fader_max_db - nd.raw_fader_db)
+            ctx.add_ub(fdr_terms, nd.preferred_fader_max_db - nd.raw_fader_db)
     if nd.scoring:
         ctx.scoring_by_cut[nd.out_cut].append(
             ScoringUnit(nd.node_id, nd.raw_fader_db, nd.ceiling_db, nd.weight)
         )
 
 
-def _build_coupled_model(
+def _index_coupled_vars(
     nodes: Sequence[CoupledNodeSpec],
-    *,
     cut_anchors: Mapping[int, float],
     output_caps_by_cut: Mapping[int, float],
+    *,
     include_excess: bool,
-    use_preferred_caps: bool,
-) -> _CoupledModel:
+    allow_boost_shortfall: bool,
+) -> tuple[
+    tuple[int, ...],
+    tuple[str, ...],
+    tuple[str, ...],
+    tuple[str, ...],
+    tuple[str, ...],
+]:
     cut_set: set[int] = set(cut_anchors.keys()) | set(output_caps_by_cut.keys())
+    min_relax: dict[str, float] = {}
     for nd in nodes:
         cut_set.add(nd.out_cut)
         if nd.in_cut is not None:
             cut_set.add(nd.in_cut)
+        if not nd.is_passthrough and not nd.is_trim_only_terminal:
+            rkey = nd.shared_relax_group or nd.node_id
+            prev = min_relax.get(rkey)
+            min_relax[rkey] = nd.relaxation_budget_db if prev is None else min(prev, nd.relaxation_budget_db)
     cut_ids = tuple(sorted(cut_set))
-    cut_idx = {c: i for i, c in enumerate(cut_ids)}
-    relax_keys = tuple(sorted({
-        nd.shared_relax_group or nd.node_id
-        for nd in nodes if not nd.is_passthrough and not nd.is_trim_only_terminal
-    }))
-    relax_idx = {k: len(cut_ids) + i for i, k in enumerate(relax_keys)}
+    relax_keys = tuple(sorted(k for k, bud in min_relax.items() if bud > _FEAS_TOL))
+    shortfall_ids = (
+        tuple(sorted(
+            nd.node_id for nd in nodes
+            if not nd.is_passthrough and not nd.is_trim_only_terminal
+            and nd.in_cut is not None and nd.fixed_fader_db is None
+        ))
+        if allow_boost_shortfall
+        else ()
+    )
     term_ids = tuple(sorted(nd.node_id for nd in nodes if nd.is_trim_only_terminal))
-    term_idx = {k: len(cut_ids) + len(relax_keys) + i for i, k in enumerate(term_ids)}
     excess_ids = (
         tuple(sorted(
             nd.node_id for nd in nodes
@@ -1046,16 +1076,35 @@ def _build_coupled_model(
         if include_excess
         else ()
     )
-    excess_idx = {k: len(cut_ids) + len(relax_keys) + len(term_ids) + i for i, k in enumerate(excess_ids)}
-    n_vars = len(cut_ids) + len(relax_keys) + len(term_ids) + len(excess_ids)
+    return cut_ids, relax_keys, shortfall_ids, term_ids, excess_ids
+
+
+def _build_coupled_model(
+    nodes: Sequence[CoupledNodeSpec],
+    *,
+    cut_anchors: Mapping[int, float],
+    output_caps_by_cut: Mapping[int, float],
+    include_excess: bool,
+    use_preferred_caps: bool,
+    allow_boost_shortfall: bool = False,
+) -> _CoupledModel | None:
+    cut_ids, relax_keys, shortfall_ids, term_ids, excess_ids = _index_coupled_vars(
+        nodes, cut_anchors, output_caps_by_cut,
+        include_excess=include_excess, allow_boost_shortfall=allow_boost_shortfall,
+    )
+    cut_idx = {c: i for i, c in enumerate(cut_ids)}
+    relax_idx = {k: len(cut_ids) + i for i, k in enumerate(relax_keys)}
+    base_sf = len(cut_ids) + len(relax_keys)
+    shortfall_idx = {k: base_sf + i for i, k in enumerate(shortfall_ids)}
+    base_t = base_sf + len(shortfall_ids)
+    term_idx = {k: base_t + i for i, k in enumerate(term_ids)}
+    base_e = base_t + len(term_ids)
+    excess_idx = {k: base_e + i for i, k in enumerate(excess_ids)}
+    n_vars = base_e + len(excess_ids)
     ctx = _ModelBuilder(
-        cut_idx=cut_idx,
-        relax_idx=relax_idx,
-        term_idx=term_idx,
-        excess_idx=excess_idx,
-        n_vars=n_vars,
-        use_preferred_caps=use_preferred_caps,
-        scoring_by_cut={c: [] for c in cut_ids},
+        cut_idx=cut_idx, relax_idx=relax_idx, shortfall_idx=shortfall_idx,
+        term_idx=term_idx, excess_idx=excess_idx, n_vars=n_vars,
+        use_preferred_caps=use_preferred_caps, scoring_by_cut={c: [] for c in cut_ids},
     )
     for c, val in sorted(cut_anchors.items()):
         ctx.add_eq([(cut_idx[c], 1.0)], val)
@@ -1063,23 +1112,16 @@ def _build_coupled_model(
         ctx.add_ub([(cut_idx[c], 1.0)], cap)
     for nd in sorted(nodes, key=lambda n: n.node_id):
         _append_node_constraints(ctx, nd)
+    if ctx.infeasible_static:
+        return None
 
     return _CoupledModel(
-        cut_ids=cut_ids,
-        cut_idx=cut_idx,
-        relax_keys=relax_keys,
-        relax_idx=relax_idx,
-        term_ids=term_ids,
-        term_idx=term_idx,
-        excess_ids=excess_ids,
-        excess_idx=excess_idx,
-        n_vars=n_vars,
-        scoring_by_cut={c: tuple(v) for c, v in ctx.scoring_by_cut.items()},
-        a_ub=tuple(ctx.a_ub),
-        b_ub=tuple(ctx.b_ub),
-        a_eq=tuple(ctx.a_eq),
-        b_eq=tuple(ctx.b_eq),
-        nonneg_vars=frozenset(list(relax_idx.values()) + list(excess_idx.values())),
+        cut_ids=cut_ids, cut_idx=cut_idx, relax_keys=relax_keys, relax_idx=relax_idx,
+        shortfall_ids=shortfall_ids, shortfall_idx=shortfall_idx,
+        term_ids=term_ids, term_idx=term_idx, excess_ids=excess_ids, excess_idx=excess_idx,
+        n_vars=n_vars, scoring_by_cut={c: tuple(v) for c, v in ctx.scoring_by_cut.items()},
+        a_ub=tuple(ctx.a_ub), b_ub=tuple(ctx.b_ub), a_eq=tuple(ctx.a_eq), b_eq=tuple(ctx.b_eq),
+        nonneg_vars=frozenset(list(relax_idx.values()) + list(shortfall_idx.values()) + list(excess_idx.values())),
         pref_excess_weights=ctx.pref_w,
     )
 
@@ -1353,11 +1395,13 @@ def _extract_coupled_solution(
             fdr_map[nd.node_id] = nd.raw_fader_db
             term_map[nd.node_id] = g_t
         else:
-            r_val = max(0.0, z_opt[model.relax_idx[nd.shared_relax_group or nd.node_id]])
+            rkey = nd.shared_relax_group or nd.node_id
+            r_val = max(0.0, z_opt[model.relax_idx[rkey]]) if rkey in model.relax_idx else 0.0
+            s_val = max(0.0, z_opt[model.shortfall_idx[nd.node_id]]) if nd.node_id in model.shortfall_idx else 0.0
             relax_map[nd.node_id] = r_val
-            pre_map[nd.node_id] = nd.baseline_gain_db - x_in + r_val
+            pre_map[nd.node_id] = nd.baseline_gain_db - x_in + r_val - s_val
             fdr_map[nd.node_id] = (
-                nd.fixed_fader_db if nd.fixed_fader_db is not None else (nd.raw_fader_db + y_out - r_val)
+                nd.fixed_fader_db if nd.fixed_fader_db is not None else (nd.raw_fader_db + y_out - r_val + s_val)
             )
     return CoupledSolveResult(
         status="optimal_coupled",
@@ -1378,6 +1422,7 @@ def _solve_coupled_single_grouping(
     cut_anchors: Mapping[int, float],
     output_caps_by_cut: Mapping[int, float],
     optional_split_applied: bool,
+    allow_boost_shortfall: bool = False,
 ) -> CoupledSolveResult:
     """Solve coupled continuous problem under a fixed cut grouping in strict §2.8 priority order."""
     model = _build_coupled_model(
@@ -1386,7 +1431,19 @@ def _solve_coupled_single_grouping(
         output_caps_by_cut=output_caps_by_cut,
         include_excess=True,
         use_preferred_caps=True,
+        allow_boost_shortfall=allow_boost_shortfall,
     )
+    if model is None:
+        return CoupledSolveResult(
+            status="infeasible",
+            cut_potentials_db={},
+            node_relaxation_db={},
+            node_pre_gain_db={},
+            node_fader_db={},
+            used_coupled_fallback=True,
+            optional_split_applied=optional_split_applied,
+            conflict_detail="Hard physical, trim, fader, anchor, or output constraints are infeasible",
+        )
     c_excess = [0.0] * model.n_vars
     for ei, w in model.pref_excess_weights.items():
         c_excess[ei] = w
@@ -1425,6 +1482,8 @@ def _solve_coupled_single_grouping(
     c_relax = [0.0] * model.n_vars
     for ri in model.relax_idx.values():
         c_relax[ri] = 1.0
+    for si in model.shortfall_idx.values():
+        c_relax[si] = 2.0
     for ti in model.term_idx.values():
         c_relax[ti] = -1e-3
     ok_r, z_final, _ = _solve_lp_free(
@@ -1457,11 +1516,27 @@ def solve_continuous_gain_plan(
     coupled = _solve_coupled_single_grouping(
         nodes, cut_anchors=anchors, output_caps_by_cut=out_caps, optional_split_applied=False,
     )
-    if coupled.status != "infeasible" or mandatory_nodes is None:
+    if coupled.status != "infeasible":
         return coupled
 
     m_anchors = dict(mandatory_cut_anchors) if mandatory_cut_anchors is not None else anchors
     m_caps = dict(mandatory_output_caps) if mandatory_output_caps is not None else out_caps
+    if mandatory_nodes is not None:
+        mand_res = _solve_coupled_single_grouping(
+            mandatory_nodes, cut_anchors=m_anchors, output_caps_by_cut=m_caps, optional_split_applied=True,
+        )
+        if mand_res.status != "infeasible":
+            return mand_res
+
+    # Last-resort fallback (only after strict preferred & mandatory splits both prove hard-infeasible):
+    # allow nonnegative bus pre-gain shortfall s_v >= 0 (e.g., Pro Tools +12 dB Trim boost-rail saturation or fader floor).
+    sf_res = _solve_coupled_single_grouping(
+        nodes, cut_anchors=anchors, output_caps_by_cut=out_caps,
+        optional_split_applied=False, allow_boost_shortfall=True,
+    )
+    if sf_res.status != "infeasible" or mandatory_nodes is None:
+        return sf_res
     return _solve_coupled_single_grouping(
-        mandatory_nodes, cut_anchors=m_anchors, output_caps_by_cut=m_caps, optional_split_applied=True,
+        mandatory_nodes, cut_anchors=m_anchors, output_caps_by_cut=m_caps,
+        optional_split_applied=True, allow_boost_shortfall=True,
     )
