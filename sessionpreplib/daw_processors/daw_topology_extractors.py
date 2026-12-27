@@ -20,6 +20,7 @@ from .template_audit_cache import (
     file_stat_signature,
     get_cached_template_snapshot,
     logic_bundle_stat_signature,
+    register_topology_snapshot_warmer,
     store_cached_template_snapshot,
 )
 from .template_topology import (
@@ -1549,6 +1550,51 @@ def _blank_dawproject_donor_meta(
     return donor_name, True, max(mins), min(maxs), bounds
 
 
+def get_cached_daw_template_snapshot(
+    daw_mode: str,
+    template_path: str | Path | None,
+    *,
+    is_blank_project: bool = False,
+    folders: Sequence[Mapping[str, Any]] | None = None,
+    trim_plugin: str = "auto",
+) -> DawTemplateSnapshot | None:
+    """Return an already-cached :class:`DawTemplateSnapshot` without performing disk parsing."""
+    mode = (daw_mode or "").strip().lower()
+    if is_blank_project:
+        return load_daw_template_snapshot(
+            mode, None, is_blank_project=True, folders=folders, trim_plugin=trim_plugin,
+        )
+    raw_path = str(template_path or "").strip()
+    if not raw_path:
+        return None
+    path = Path(raw_path)
+    if mode == "logic":
+        sig = logic_bundle_stat_signature(path)
+        cached = get_cached_template_snapshot("logic_topo", sig) if sig is not None else None
+        return cached if isinstance(cached, DawTemplateSnapshot) else None
+    sig_file = file_stat_signature(path)
+    if sig_file is None:
+        return None
+    if mode == "dawproject":
+        from . import dawproject_signal_flow as _dp_sf
+
+        pref = _dp_sf.normalize_dawproject_trim_plugin(trim_plugin)
+        cached = get_cached_template_snapshot("dawproject_topo", (sig_file, pref))
+        return cached if isinstance(cached, DawTemplateSnapshot) else None
+    kind_by_mode = {
+        "protools": "protools_topo",
+        "reaper": "reaper_topo",
+        "studiopro": "studiopro_topo",
+        "cubase": "cubase_topo",
+        "ardour": "ardour_topo",
+    }
+    kind = kind_by_mode.get(mode)
+    if kind is None:
+        return None
+    cached = get_cached_template_snapshot(kind, sig_file)
+    return cached if isinstance(cached, DawTemplateSnapshot) else None
+
+
 def load_daw_template_snapshot(
     daw_mode: str,
     template_path: str | Path | None,
@@ -1602,3 +1648,11 @@ def load_daw_template_snapshot(
     if mode == "ardour":
         return extract_ardour_template_snapshot(raw_path)
     return None
+
+
+register_topology_snapshot_warmer("dawproject", extract_dawproject_snapshot_from_root)
+register_topology_snapshot_warmer("reaper", extract_reaper_snapshot_from_root)
+register_topology_snapshot_warmer("logic", extract_logic_snapshot_from_bytes)
+register_topology_snapshot_warmer("studiopro", extract_studiopro_snapshot_from_session)
+register_topology_snapshot_warmer("cubase", extract_cubase_snapshot_from_session)
+register_topology_snapshot_warmer("ardour", extract_ardour_snapshot_from_session)

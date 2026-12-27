@@ -422,6 +422,22 @@ class _NodeCardItem(QGraphicsRectItem):
         """Return structured plain-text explanation used by GraphNodeHoverPopover and tests."""
         return self._explanation.plain_text
 
+    def update_leaf_meta(
+        self,
+        leaf_meta: LeafTrackMeta | None,
+        graph_dict: Mapping[str, Any] | None,
+    ) -> None:
+        """Refresh leaf tooltip metadata in place without rebuilding scene geometry."""
+        self._leaf_meta = leaf_meta
+        self._explanation = build_graph_node_explanation(
+            self.layout_node.name,
+            self.layout_node.role,
+            self.node_dict,
+            graph_dict,
+            render_ctx=self._render_ctx,
+            leaf_meta=leaf_meta,
+        )
+
     def boundingRect(self) -> QRectF:
         return self.rect().adjusted(-4.0, -4.0, 4.0, 4.0)
 
@@ -1234,6 +1250,17 @@ class SignalFlowGraphView(QWidget):
         self.view.set_navigation_graph(order, self._layout.nodes)
         target_sel = selected_node if selected_node in self._card_items else None
         self.select_node(target_sel, emit=False)
+
+    def update_leaf_strip_metadata(self, leaf_meta: Mapping[str, LeafTrackMeta]) -> None:
+        """Refresh leaf hover explanations in place when only Strip Silence text changed."""
+        if self._graph is None or not self._card_items:
+            return
+        for name, card in self._card_items.items():
+            if card.layout_node.role != "leaf":
+                continue
+            meta = lookup_leaf_meta(name, leaf_meta)
+            if meta != card._leaf_meta:
+                card.update_leaf_meta(meta, self._graph)
 
     def _rebuild_scene(
         self,

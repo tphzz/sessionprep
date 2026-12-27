@@ -11,7 +11,6 @@ from sessionpreplib.config import (
     FADER_REBALANCE_P100,
     HEADROOM_MODE_CUSTOM,
     default_config,
-    flatten_structured_config,
     resolve_session_config,
 )
 from sessionpreplib.models import (
@@ -23,6 +22,58 @@ from sessionpreplib.models import (
 )
 
 from .settings import resolve_config_preset
+
+
+def _copy_if_mutable(value: Any) -> Any:
+    return deepcopy(value) if isinstance(value, (dict, list)) else value
+
+
+def _apply_flat_overrides_for_section(
+    flat: dict[str, Any],
+    overrides: dict[str, Any],
+    section_name: str,
+    *,
+    component_section: bool,
+) -> None:
+    prefix = f"{section_name}."
+    for path, value in overrides.items():
+        if not path.startswith(prefix):
+            continue
+        field = path[len(prefix):]
+        if component_section:
+            component, _, key = field.rpartition(".")
+            if component and key:
+                flat[key] = _copy_if_mutable(value)
+        elif field:
+            flat[field] = _copy_if_mutable(value)
+
+
+def _flatten_preset_with_overrides(
+    preset: dict[str, Any],
+    legacy_baseline: dict[str, Any],
+    overrides: dict[str, Any],
+) -> dict[str, Any]:
+    """Flatten *preset*, *legacy_baseline*, and *overrides* without deep-copying the whole tree."""
+    flat = default_config()
+    analysis = preset.get("analysis")
+    if isinstance(analysis, dict):
+        for k, v in analysis.items():
+            flat[k] = _copy_if_mutable(v)
+    if legacy_baseline:
+        for k, v in legacy_baseline.items():
+            flat[k] = _copy_if_mutable(v)
+    if overrides:
+        _apply_flat_overrides_for_section(flat, overrides, "analysis", component_section=False)
+    for section_name in ("detectors", "processors", "daw_processors"):
+        section_map = preset.get(section_name)
+        if isinstance(section_map, dict):
+            for comp_values in section_map.values():
+                if isinstance(comp_values, dict):
+                    for k, v in comp_values.items():
+                        flat[k] = _copy_if_mutable(v)
+        if overrides:
+            _apply_flat_overrides_for_section(flat, overrides, section_name, component_section=True)
+    return flat
 
 
 class WorkspaceState(QObject):
@@ -365,10 +416,24 @@ class WorkspaceState(QObject):
     def effective_session_config(self) -> dict[str, Any]:
         return resolve_session_config(self.session_baseline_preset(), self._session_overrides)
 
+    def _raw_active_preset(self) -> dict[str, Any]:
+        presets = self._config.get("config_presets")
+        if isinstance(presets, dict):
+            preset = presets.get(self._active_config_preset_name)
+            if isinstance(preset, dict):
+                return preset
+            default_preset = presets.get("Default")
+            if isinstance(default_preset, dict):
+                return default_preset
+        return self.active_preset()
+
     def flat_config(self) -> dict[str, Any]:
         """Return the flattened effective configuration for runtime consumers."""
-        flat = default_config()
-        flat.update(flatten_structured_config(self.effective_session_config()))
+        flat = _flatten_preset_with_overrides(
+            self._raw_active_preset(),
+            self._legacy_rebalance_baseline,
+            self._session_overrides,
+        )
         flat["_rebalance_solver_mode"] = self._rebalance_baseline_token or "v13"
         if self._active_daw_processor is not None:
             daw_id = str(getattr(self._active_daw_processor, "id", "") or "")

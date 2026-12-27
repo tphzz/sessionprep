@@ -602,25 +602,61 @@ class SessionPrepWindow(QMainWindow):
     def _on_open_folder_requested(self) -> None:
         self._ensure_phase2()
         assert self._persistence_ctrl is not None
+        if self._persistence_ctrl.is_loading_session():
+            return
         self._persistence_ctrl.open_directory_dialog()
 
     @Slot()
     def _on_load_session_requested(self) -> None:
         self._ensure_phase2()
         assert self._persistence_ctrl is not None
-        self._persistence_ctrl.load_session_dialog()
+        if self._persistence_ctrl.is_loading_session():
+            return
+        self._persistence_ctrl.load_session_dialog(async_load=True)
 
     @Slot()
     def _on_load_batch_requested(self) -> None:
         self._ensure_phase2()
         assert self._batch_ctrl is not None
+        if self._persistence_ctrl is not None and self._persistence_ctrl.is_loading_session():
+            return
         self._batch_ctrl.load_queue()
 
     @Slot()
     def _on_save_session_requested(self) -> None:
         self._ensure_phase2()
         assert self._persistence_ctrl is not None
+        if self._persistence_ctrl.is_loading_session():
+            return
         self._persistence_ctrl.save_session_dialog()
+
+    def _is_session_load_blocked(self) -> bool:
+        if self._persistence_ctrl is not None and self._persistence_ctrl.is_loading_session():
+            return True
+        return self._daw_ctrl is not None and self._daw_ctrl.has_running_workers()
+
+    @Slot(bool)
+    def _on_session_load_busy_changed(self, busy: bool) -> None:
+        enabled = not busy
+        self._open_action.setEnabled(enabled)
+        self._load_session_action.setEnabled(enabled)
+        self._load_batch_action.setEnabled(enabled)
+        self._batch_mode_action.setEnabled(enabled)
+        if self._phase2_page is not None:
+            if busy:
+                self._phase2_page.analyze_action.setEnabled(False)
+                self._phase2_page.prepare_action.setEnabled(False)
+            else:
+                self._phase2_page.analyze_action.setEnabled(bool(self._state.source_dir))
+                if self._analysis_ctrl is not None:
+                    self._analysis_ctrl.update_prepare_button()
+        if self._daw_ctrl is not None:
+            self._daw_ctrl.update_lifecycle_buttons()
+        if busy:
+            self._save_session_action.setEnabled(False)
+        else:
+            save_blocked = self._analysis_ctrl is not None and self._analysis_ctrl.is_save_blocked()
+            self._save_session_action.setEnabled(bool(self._state.session and not save_blocked))
 
     @Slot()
     def _on_save_batch_requested(self) -> None:
@@ -632,12 +668,16 @@ class SessionPrepWindow(QMainWindow):
     def _on_batch_mode_action_toggled(self, checked: bool) -> None:
         self._ensure_phase2()
         assert self._batch_ctrl is not None
+        if self._persistence_ctrl is not None and self._persistence_ctrl.is_loading_session():
+            return
         self._batch_ctrl.on_batch_mode_toggled(checked)
 
     @Slot()
     def _on_reanalyze_topology_requested(self) -> None:
         self._ensure_phase2()
         assert self._persistence_ctrl is not None
+        if self._persistence_ctrl.is_loading_session():
+            return
         self._persistence_ctrl.reanalyze_topology()
 
     @Slot()
@@ -649,6 +689,8 @@ class SessionPrepWindow(QMainWindow):
     def _on_layout_applied(self, _out_dir: str) -> None:
         self._ensure_phase2()
         assert self._analysis_ctrl is not None
+        if self._persistence_ctrl is not None and self._persistence_ctrl.is_loading_session():
+            return
         self._analysis_ctrl.analyze()
 
     @Slot(str)
@@ -843,6 +885,7 @@ class SessionPrepWindow(QMainWindow):
             save_session_action=self._save_session_action,
             on_progress_owner=lambda: self._progress.owner,
             on_is_save_blocked=self._analysis_ctrl.is_save_blocked,
+            on_is_load_blocked=self._is_session_load_blocked,
             on_rebalance_for_active_daw=self._analysis_ctrl.rebalance_for_active_daw,
             parent=self,
         )
@@ -1011,8 +1054,13 @@ class SessionPrepWindow(QMainWindow):
             self._analysis_ctrl.update_prepare_button
         )
         self._persistence_ctrl.tools_menu_refresh_requested.connect(self._update_tools_menu)
+        self._persistence_ctrl.session_load_busy_changed.connect(self._on_session_load_busy_changed)
 
-        self._analysis_ctrl.save_enabled_changed.connect(self._save_session_action.setEnabled)
+        self._analysis_ctrl.save_enabled_changed.connect(
+            lambda enabled: self._save_session_action.setEnabled(
+                bool(enabled) and not (self._persistence_ctrl is not None and self._persistence_ctrl.is_loading_session())
+            )
+        )
         self._analysis_ctrl.peak_build_requested.connect(self._persistence_ctrl.on_peak_build_requested)
         self._analysis_ctrl.prepare_completed.connect(self._on_prepare_completed)
 
@@ -1036,7 +1084,8 @@ class SessionPrepWindow(QMainWindow):
             on_capture_session_state=lambda: self._persistence_ctrl.capture_session_state() if self._persistence_ctrl else {},
             on_enqueue_batch_item=self._batch_ctrl.enqueue_item,
             on_is_prepare_running=lambda: (
-                self._analysis_ctrl is not None and self._analysis_ctrl.is_prepare_running()
+                (self._analysis_ctrl is not None and self._analysis_ctrl.is_prepare_running())
+                or (self._persistence_ctrl is not None and self._persistence_ctrl.is_loading_session())
             ),
             on_daw_ceiling_changed=(
                 self._analysis_ctrl.rebalance_for_active_daw if self._analysis_ctrl is not None else None

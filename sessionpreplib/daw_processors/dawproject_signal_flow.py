@@ -1135,6 +1135,8 @@ def _load_dawproject_audit_snapshot(
                 root, _read_member, apply_trim_gain=True, preferred_trim_plugin=pref,
             )
             topo = _inspect_topology_from_root(root, mmap, path, preferred_trim_plugin=pref)
+            if cache_key is not None:
+                _warm_dawproject_topology_snapshot(root, path, _read_member, pref, cache_key)
     except (OSError, zipfile.BadZipFile, ET.ParseError, zlib.error, RuntimeError, NotImplementedError, ValueError) as exc:
         return None, f"Invalid DAWproject template: {exc}"
 
@@ -1151,6 +1153,21 @@ def _load_dawproject_audit_snapshot(
     if cache_key is not None:
         store_cached_template_snapshot("dawproject", cache_key, snap)
     return snap, None
+
+
+def _warm_dawproject_topology_snapshot(
+    root: ET.Element,
+    path: Path,
+    read_member: Callable[[str], bytes | None],
+    pref: str,
+    cache_key: tuple[tuple[str, int, int], str],
+) -> None:
+    """Populate the shared topology snapshot cache from an already-parsed DAWproject XML root."""
+    from .template_audit_cache import warm_topology_snapshot_from_parsed
+
+    warm_topology_snapshot_from_parsed(
+        "dawproject", "dawproject_topo", cache_key, root, path, read_member=read_member, trim_plugin=pref,
+    )
 
 
 def _audit_blank_dawproject(

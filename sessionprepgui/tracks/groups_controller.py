@@ -193,6 +193,7 @@ class GroupsController(QObject):
         match_pattern: str = "",
         *,
         strip_silence: bool | None = None,
+        colors: list[dict[str, str]] | None = None,
     ) -> None:
         table = self.page.table
         name_item = QTableWidgetItem(name)
@@ -205,9 +206,8 @@ class GroupsController(QObject):
         name_item.setData(Qt.ItemDataRole.UserRole + 1, eff_strip)
         table.setItem(row, 0, name_item)
 
-        colors = self._state.config.get("colors", PT_DEFAULT_COLORS)
-        color_picker = ColorPickerButton(colors, table)
-        color_picker.setCurrentColor(color)
+        palette = self._state.config.get("colors", PT_DEFAULT_COLORS) if colors is None else colors
+        color_picker = ColorPickerButton(palette, table, initial_color=color)
         color_picker.colorChanged.connect(self._on_tab_color_changed)
         table.setCellWidget(row, 1, color_picker)
 
@@ -247,23 +247,30 @@ class GroupsController(QObject):
     def populate_groups_tab(self) -> None:
         self._state.session_groups = self.normalize_session_groups(self._state.session_groups)
         table = self.page.table
+        colors = self._state.config.get("colors", PT_DEFAULT_COLORS)
+        was_updates = table.updatesEnabled()
+        table.setUpdatesEnabled(False)
         table.blockSignals(True)
-        table.setRowCount(0)
-        table.setRowCount(len(self._state.session_groups))
-        for row, g in enumerate(self._state.session_groups):
-            self._set_tab_row(
-                row,
-                g["name"],
-                g.get("color", ""),
-                g.get("gain_linked", False),
-                g.get("daw_target", ""),
-                g.get("match_method", "contains"),
-                g.get("match_pattern", ""),
-                strip_silence=g.get("strip_silence"),
-            )
-        table.blockSignals(False)
-        self._apply_groups_tab_layout()
-        self.refresh_dirty_indicators()
+        try:
+            table.setRowCount(0)
+            table.setRowCount(len(self._state.session_groups))
+            for row, g in enumerate(self._state.session_groups):
+                self._set_tab_row(
+                    row,
+                    g["name"],
+                    g.get("color", ""),
+                    g.get("gain_linked", False),
+                    g.get("daw_target", ""),
+                    g.get("match_method", "contains"),
+                    g.get("match_pattern", ""),
+                    strip_silence=g.get("strip_silence"),
+                    colors=colors,
+                )
+        finally:
+            table.blockSignals(False)
+            self._apply_groups_tab_layout()
+            self.refresh_dirty_indicators()
+            table.setUpdatesEnabled(was_updates)
 
     def read_session_groups(self) -> list[dict[str, Any]]:
         return _read_groups_table(self.page.table, range(self.page.table.rowCount()))
@@ -526,12 +533,17 @@ class GroupsController(QObject):
         widget = table.cellWidget(row, col)
         if widget is None:
             return
-        widget.setProperty("sessionDirty", dirty)
+        if widget.property("sessionDirty") != dirty:
+            widget.setProperty("sessionDirty", dirty)
         if isinstance(widget, ColorPickerButton):
             widget.setDirtyIndicator(dirty)
         else:
-            widget.setStyleSheet(f"background-color: {_GROUP_DIRTY_BG.name()};" if dirty else "")
-        widget.setToolTip("Changed from selected preset" if dirty else "")
+            css = f"background-color: {_GROUP_DIRTY_BG.name()};" if dirty else ""
+            if widget.styleSheet() != css:
+                widget.setStyleSheet(css)
+        tip = "Changed from selected preset" if dirty else ""
+        if widget.toolTip() != tip:
+            widget.setToolTip(tip)
 
     # ── Auto-group ───────────────────────────────────────────────────────
 
@@ -626,7 +638,11 @@ class GroupsController(QObject):
         _select_combo_group(combo, track.group)
         combo.blockSignals(False)
         combo.setProperty("track_filename", track.filename)
-        combo.setStyleSheet(f"QComboBox {{ color: {COLORS['text']}; }}")
+        css = f"QComboBox {{ color: {COLORS['text']}; }}"
+        if getattr(self._track_table, "_batch_depth", 0) > 0:
+            combo.setProperty("_base_ss", css)
+        else:
+            combo.setStyleSheet(css)
         combo.textActivated.connect(lambda text, c=combo: self.on_group_changed(text, c))
         self._track_table.setCellWidget(row, TrackCol.GROUP, combo)
 

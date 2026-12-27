@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from PySide6.QtGui import QColor, QIcon, QPixmap
+from PySide6.QtWidgets import QApplication
 
 from sessionpreplib.strip_silence import default_group_strip_silence
 
@@ -14,6 +15,8 @@ from ..theme import PT_DEFAULT_COLORS, argb_to_qcolor as _argb_to_qcolor, normal
 GROUP_NONE_LABEL = "(None)"
 LINK_INDICATOR = " 🔗"
 _TINT_FACTOR = 0.15
+_SWATCH_ICON_CACHE: dict[tuple[int, str, int], QIcon] = {}
+_SWATCH_CACHE_MAX = 256
 
 
 def color_names_from_config(config: dict[str, Any]) -> list[str]:
@@ -32,9 +35,18 @@ def color_argb_by_name(config: dict[str, Any], name: str) -> str | None:
 
 
 def color_swatch_icon(argb: str, size: int = 16) -> QIcon:
+    app = QApplication.instance()
+    key = (id(app), argb, size)
+    cached = _SWATCH_ICON_CACHE.get(key)
+    if cached is not None:
+        return cached
     pm = QPixmap(size, size)
     pm.fill(_argb_to_qcolor(argb))
-    return QIcon(pm)
+    icon = QIcon(pm)
+    if len(_SWATCH_ICON_CACHE) >= _SWATCH_CACHE_MAX:
+        _SWATCH_ICON_CACHE.clear()
+    _SWATCH_ICON_CACHE[key] = icon
+    return icon
 
 
 def group_color_map(state: WorkspaceState) -> dict[str, str]:

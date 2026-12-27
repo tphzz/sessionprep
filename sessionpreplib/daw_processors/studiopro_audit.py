@@ -270,7 +270,15 @@ def _load_studiopro_template_snapshot(
     )
     if sig is not None:
         store_cached_template_snapshot("studiopro", sig, snap)
+        _warm_studiopro_topology_snapshot(song, path, sig)
     return snap, []
+
+
+def _warm_studiopro_topology_snapshot(song: object, path: Path, sig: tuple[str, int, int]) -> None:
+    """Populate the shared topology snapshot cache from an already-parsed ``songlib.SongSession``."""
+    from .template_audit_cache import warm_topology_snapshot_from_parsed
+
+    warm_topology_snapshot_from_parsed("studiopro", "studiopro_topo", sig, song, path)
 
 
 @dataclass(frozen=True)

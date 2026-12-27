@@ -8,16 +8,17 @@ changes its ``(mtime_ns, size)`` signature and automatically invalidates the ent
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Hashable, Mapping
+from collections.abc import Callable, Hashable, Mapping
 import os
 from pathlib import Path
 import plistlib
 import threading
 from typing import Any
 
-_CACHE_MAXSIZE = 32
+_CACHE_MAXSIZE = 64
 _CACHE_LOCK = threading.RLock()
 _SNAPSHOT_CACHE: OrderedDict[tuple[str, Hashable], Any] = OrderedDict()
+_TOPOLOGY_WARMERS: dict[str, Callable[..., Any]] = {}
 
 ASYNC_AUDIT_SIZE_THRESHOLD_BYTES = 64 * 1024
 _DAWPROJECT_TRIM_IDS: frozenset[str] = frozenset({"auto", "trackcontrol", "protility"})
@@ -129,6 +130,32 @@ def has_cached_template_snapshot(kind: str, key: Hashable) -> bool:
     """Return ``True`` if ``(kind, key)`` is currently cached."""
     with _CACHE_LOCK:
         return (kind, key) in _SNAPSHOT_CACHE
+
+
+def register_topology_snapshot_warmer(mode: str, builder: Callable[..., Any]) -> None:
+    """Register a higher-layer topology snapshot builder for *mode* without cyclic imports."""
+    with _CACHE_LOCK:
+        _TOPOLOGY_WARMERS[mode] = builder
+
+
+def warm_topology_snapshot_from_parsed(
+    mode: str,
+    topo_kind: str,
+    cache_key: Hashable,
+    *args: Any,
+    **kwargs: Any,
+) -> None:
+    """Populate ``(topo_kind, cache_key)`` from an already-parsed template object if registered."""
+    with _CACHE_LOCK:
+        builder = _TOPOLOGY_WARMERS.get(mode)
+        if builder is None or (topo_kind, cache_key) in _SNAPSHOT_CACHE:
+            return
+    try:
+        snap = builder(*args, **kwargs)
+    except Exception:
+        return
+    if snap is not None:
+        store_cached_template_snapshot(topo_kind, cache_key, snap)
 
 
 def clear_template_audit_cache() -> None:

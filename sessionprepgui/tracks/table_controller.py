@@ -279,7 +279,7 @@ class TrackTableController(QObject):
         self._track_table.setItem(row, TrackCol.ANALYSIS, item)
         self._track_table.setCellWidget(row, TrackCol.ANALYSIS, lbl)
         sel_model = self._track_table.selectionModel()
-        if sel_model is not None:
+        if sel_model is not None and sel_model.hasSelection():
             lbl.set_selected(any(idx.row() == row for idx in sel_model.selectedRows()), force=True)
 
     def find_table_row(self, filename: str) -> int:
@@ -305,29 +305,40 @@ class TrackTableController(QObject):
                 self._track_table.setItem(row, col, cell)
         self._track_table.setSortingEnabled(True)
 
-    def populate_table(self, session: Any) -> None:
+    def populate_table(self, session: Any, *, auto_fit: bool = True) -> None:
         """Update the Phase 2 track table with analysis results."""
         self._track_table.setSortingEnabled(False)
         track_map = {t.filename: t for t in session.tracks}
         dets = session.detectors if hasattr(session, "detectors") else None
-        for row in range(self._track_table.rowCount()):
-            for col in (
-                TrackCol.CLASSIFICATION,
-                TrackCol.GAIN,
-                TrackCol.ANCHOR,
-                TrackCol.GROUP,
-                TrackCol.PROCESSING,
-            ):
-                self._track_table.removeCellWidget(row, col)
-            fname_item = self._track_table.item(row, TrackCol.FILE)
-            track = track_map.get(fname_item.text()) if fname_item else None
-            if track is not None:
-                self.populate_track_row(row, track, dets)
+        gcm = group_utils.group_color_map(self._state)
+        with self._track_table.batch_update():
+            for row in range(self._track_table.rowCount()):
+                for col in (
+                    TrackCol.CLASSIFICATION,
+                    TrackCol.GAIN,
+                    TrackCol.ANCHOR,
+                    TrackCol.GROUP,
+                    TrackCol.PROCESSING,
+                ):
+                    if self._track_table.cellWidget(row, col) is not None:
+                        self._track_table.removeCellWidget(row, col)
+                fname_item = self._track_table.item(row, TrackCol.FILE)
+                track = track_map.get(fname_item.text()) if fname_item else None
+                if track is not None:
+                    self.populate_track_row(row, track, dets, gcm=gcm)
         self._track_table.setSortingEnabled(True)
         self.sync_analysis_selection_capsules()
-        self.auto_fit_track_table()
+        if auto_fit:
+            self.auto_fit_track_table()
 
-    def populate_track_row(self, row: int, track: Any, detectors: Any) -> None:
+    def populate_track_row(
+        self,
+        row: int,
+        track: Any,
+        detectors: Any,
+        *,
+        gcm: dict[str, str] | None = None,
+    ) -> None:
         ch_item = _SortableItem(str(track.channels), track.channels)
         ch_item.setForeground(QColor(COLORS["metadata"]))
         self._track_table.setItem(row, TrackCol.CHANNELS, ch_item)
@@ -340,8 +351,8 @@ class TrackTableController(QObject):
         elif pr and pr.classification == "Silent":
             self._set_static_cls_gain(row, "Silent", "silent", FILE_COLOR_SILENT, "0.0 dB", 0.0)
         elif pr:
-            self._install_classification_and_gain_widgets(row, track, pr)
-            self.create_anchor_combo(row, track)
+            self._install_classification_and_gain_widgets(row, track, pr, defer_style=(track.status == "OK"))
+            self.create_anchor_combo(row, track, defer_style=(track.status == "OK"))
         else:
             gain = track.manual_gain_db
             self._track_table.setItem(row, TrackCol.CLASSIFICATION, _SortableItem("", "zzz"))
@@ -354,8 +365,8 @@ class TrackTableController(QObject):
         if track.status == "OK":
             if self._on_create_group_combo is not None:
                 self._on_create_group_combo(row, track)
-            self.create_processing_button(row, track)
-            group_utils.apply_row_group_color(self._track_table, self._state, row, track.group)
+            self.create_processing_button(row, track, defer_style=True)
+            group_utils.apply_row_group_color(self._track_table, self._state, row, track.group, gcm)
 
     def _set_static_cls_gain(
         self, row: int, cls_text: str, cls_sort: str, cls_color: QColor, gain_text: str, gain_val: float
@@ -373,10 +384,17 @@ class TrackTableController(QObject):
             return session.effective_gain_staging_mode() == GAIN_STAGING_OFF
         return self._state.gain_staging_mode == GAIN_STAGING_OFF
 
-    def _install_classification_and_gain_widgets(self, row: int, track: Any, pr: Any) -> None:
+    def _install_classification_and_gain_widgets(
+        self,
+        row: int,
+        track: Any,
+        pr: Any,
+        *,
+        defer_style: bool = False,
+    ) -> None:
         label, override, _color, _tip = _mode_display_info(track, pr)
         self._track_table.setItem(row, TrackCol.CLASSIFICATION, _SortableItem(label, label.lower()))
-        self.replace_classification_combo(row, track, pr)
+        self.replace_classification_combo(row, track, pr, defer_style=defer_style)
 
         gs_off = self._gain_staging_is_off()
         gain_db = 0.0 if gs_off else pr.gain_db
@@ -407,33 +425,34 @@ class TrackTableController(QObject):
         self.setup_table_populating_changed.emit(True)
         table.setSortingEnabled(False)
         try:
-            table.setRowCount(0)
-            manifest = session.transfer_manifest
-            if not manifest:
-                return
+            with table.batch_update():
+                table.setRowCount(0)
+                manifest = session.transfer_manifest
+                if not manifest:
+                    return
 
-            out_map = {t.filename: t for t in session.output_tracks}
-            table.setRowCount(len(manifest))
-            gcm = group_utils.group_color_map(self._state)
-            gcm_rank = group_utils.group_rank_map(self._state)
-            glm = group_utils.gain_linked_map(self._state)
+                out_map = {t.filename: t for t in session.output_tracks}
+                table.setRowCount(len(manifest))
+                gcm = group_utils.group_color_map(self._state)
+                gcm_rank = group_utils.group_rank_map(self._state)
+                glm = group_utils.gain_linked_map(self._state)
 
-            dp_state = (
-                session.daw_state.get(self._state.active_daw_processor.id, {})
-                if session.daw_state and self._state.active_daw_processor
-                else {}
-            )
-            assignments: dict[str, str] = dp_state.get("assignments", {})
+                dp_state = (
+                    session.daw_state.get(self._state.active_daw_processor.id, {})
+                    if session.daw_state and self._state.active_daw_processor
+                    else {}
+                )
+                assignments: dict[str, str] = dp_state.get("assignments", {})
 
-            setup_ctx = _SetupRowContext(
-                out_map=out_map,
-                assignments=assignments,
-                group_color_map=gcm,
-                group_color_rank=gcm_rank,
-                group_link_map=glm,
-            )
-            for row, entry in enumerate(manifest):
-                self._populate_setup_row(row, entry, setup_ctx)
+                setup_ctx = _SetupRowContext(
+                    out_map=out_map,
+                    assignments=assignments,
+                    group_color_map=gcm,
+                    group_color_rank=gcm_rank,
+                    group_link_map=glm,
+                )
+                for row, entry in enumerate(manifest):
+                    self._populate_setup_row(row, entry, setup_ctx)
         finally:
             table.setSortingEnabled(True)
             self.setup_table_populating_changed.emit(False)
@@ -546,10 +565,20 @@ class TrackTableController(QObject):
     # ── Mode & gain overrides ────────────────────────────────────────────
 
     @staticmethod
-    def style_classification_combo(combo: QComboBox, color_hex: str) -> None:
-        combo.setStyleSheet(f"QComboBox {{ color: {color_hex}; font-weight: bold; }}")
+    def style_classification_combo(combo: QComboBox, color_hex: str, *, defer_style: bool = False) -> None:
+        css = f"QComboBox {{ color: {color_hex}; font-weight: bold; }}"
+        combo.setProperty("_base_ss", css)
+        if not defer_style and combo.styleSheet() != css:
+            combo.setStyleSheet(css)
 
-    def _populate_mode_combo_items(self, combo: BatchComboBox, track: Any, pr: Any) -> str:
+    def _populate_mode_combo_items(
+        self,
+        combo: BatchComboBox,
+        track: Any,
+        pr: Any,
+        *,
+        defer_style: bool = False,
+    ) -> str:
         """Populate/update *combo* items in place and return the displayed Gain Mode label."""
         label, override, color_hex, tooltip = _mode_display_info(track, pr)
         gs_off = self._gain_staging_is_off()
@@ -574,12 +603,19 @@ class TrackTableController(QObject):
         combo.setEnabled(not gs_off)
         combo.setProperty("track_filename", track.filename)
         combo.setToolTip(tooltip)
-        self.style_classification_combo(combo, color_hex)
+        self.style_classification_combo(combo, color_hex, defer_style=defer_style)
         return label
 
-    def replace_classification_combo(self, row: int, track: Any, pr: Any) -> BatchComboBox:
+    def replace_classification_combo(
+        self,
+        row: int,
+        track: Any,
+        pr: Any,
+        *,
+        defer_style: bool = False,
+    ) -> BatchComboBox:
         combo = BatchComboBox()
-        self._populate_mode_combo_items(combo, track, pr)
+        self._populate_mode_combo_items(combo, track, pr, defer_style=defer_style)
         combo.activated.connect(lambda idx, c=combo: self.on_classification_changed(idx, c))
         self._track_table.setCellWidget(row, TrackCol.CLASSIFICATION, combo)
         return combo
@@ -686,7 +722,7 @@ class TrackTableController(QObject):
 
     # ── RMS Anchor column ────────────────────────────────────────────────
 
-    def create_anchor_combo(self, row: int, track: Any) -> None:
+    def create_anchor_combo(self, row: int, track: Any, *, defer_style: bool = False) -> None:
         anchor_label = _OVERRIDE_TO_LABEL.get(track.rms_anchor_override, "Default")
         self._track_table.setItem(row, TrackCol.ANCHOR, _SortableItem(anchor_label, anchor_label.lower()))
         combo = BatchComboBox()
@@ -696,7 +732,10 @@ class TrackTableController(QObject):
         combo.blockSignals(False)
         combo.setProperty("track_filename", track.filename)
         combo.setEnabled(not self._gain_staging_is_off())
-        combo.setStyleSheet(f"QComboBox {{ color: {COLORS['text']}; }}")
+        css = f"QComboBox {{ color: {COLORS['text']}; }}"
+        combo.setProperty("_base_ss", css)
+        if not defer_style and combo.styleSheet() != css:
+            combo.setStyleSheet(css)
         combo.textActivated.connect(lambda text, c=combo: self.on_rms_anchor_changed(text, c))
         self._track_table.setCellWidget(row, TrackCol.ANCHOR, combo)
 
@@ -727,7 +766,7 @@ class TrackTableController(QObject):
 
     # ── Processing column ────────────────────────────────────────────────
 
-    def create_processing_button(self, row: int, track: Any) -> None:
+    def create_processing_button(self, row: int, track: Any, *, defer_style: bool = False) -> None:
         if track.status != "OK":
             self._track_table.setItem(row, TrackCol.PROCESSING, _SortableItem("", "zzz"))
             return
@@ -747,9 +786,9 @@ class TrackTableController(QObject):
         btn.repair_action.triggered.connect(lambda _c=False, t=track: self.track_repairs_requested.emit(t))
         btn.setMenu(menu)
         menu.aboutToShow.connect(lambda b=btn, t=track: self.update_processing_button_label(b, t, []))
-        self.update_processing_button_label(btn, track, [])
         applied_count = len(track.repair_recipe.applied_ids())
         self._track_table.setItem(row, TrackCol.PROCESSING, _SortableItem("", -applied_count))
+        self.update_processing_button_label(btn, track, [], row=row, defer_style=defer_style)
         self._track_table.setCellWidget(row, TrackCol.PROCESSING, btn)
 
     def _format_processing_tooltip(self, track: Any, applied: list[str], recommended: set[str]) -> str:
@@ -773,7 +812,15 @@ class TrackTableController(QObject):
         lines.append("Click to toggle per-track repairs or configure & A/B in the File pane.")
         return "\n".join(lines)
 
-    def update_processing_button_label(self, btn: Any, track: Any, processors: Any = ()) -> None:
+    def update_processing_button_label(
+        self,
+        btn: Any,
+        track: Any,
+        processors: Any = (),
+        *,
+        row: int | None = None,
+        defer_style: bool = False,
+    ) -> None:
         del processors
         options = track_repair_options(track, self._state.session)
         recipe = track.repair_recipe
@@ -803,17 +850,24 @@ class TrackTableController(QObject):
         applied = recipe.applied_ids()
         if not applied:
             btn.setText("None")
-            btn.setStyleSheet(f"QToolButton {{ color: {COLORS['dim']}; }}")
+            css = f"QToolButton {{ color: {COLORS['dim']}; }}"
         elif len(applied) <= 2:
             btn.setText("+".join(REPAIR_SHORT_LABELS[k] for k in applied))
-            btn.setStyleSheet(f"QToolButton {{ color: {COLORS['text']}; font-weight: 600; }}")
+            css = f"QToolButton {{ color: {COLORS['text']}; font-weight: 600; }}"
         else:
             btn.setText(f"{len(applied)} active")
-            btn.setStyleSheet(f"QToolButton {{ color: {COLORS['text']}; font-weight: 600; }}")
+            css = f"QToolButton {{ color: {COLORS['text']}; font-weight: 600; }}"
+        btn.setProperty("_base_ss", css)
         btn.setToolTip(self._format_processing_tooltip(track, applied, options.recommended))
-        row = self.find_table_row(track.filename)
-        if row >= 0:
-            sort_item = self._track_table.item(row, TrackCol.PROCESSING)
+        target_row = self.find_table_row(track.filename) if row is None else row
+        if not defer_style:
+            if target_row >= 0 and self._track_table.cellWidget(target_row, TrackCol.PROCESSING) is btn:
+                tint = group_utils.tint_group_color(self._state, track.group)
+                self._track_table.refresh_widget_row_color(target_row, btn, tint)
+            elif btn.styleSheet() != css:
+                btn.setStyleSheet(css)
+        if target_row >= 0:
+            sort_item = self._track_table.item(target_row, TrackCol.PROCESSING)
             if isinstance(sort_item, _SortableItem):
                 sort_item._sort_key = -len(applied)
 
@@ -975,9 +1029,9 @@ class TrackTableController(QObject):
                 continue
             existing = self._track_table.cellWidget(row, TrackCol.CLASSIFICATION)
             if isinstance(existing, BatchComboBox):
-                label = self._populate_mode_combo_items(existing, track, pr)
+                label = self._populate_mode_combo_items(existing, track, pr, defer_style=True)
             else:
-                self.replace_classification_combo(row, track, pr)
+                self.replace_classification_combo(row, track, pr, defer_style=True)
                 label, _, _, _ = _mode_display_info(track, pr)
             sort_item = self._track_table.item(row, TrackCol.CLASSIFICATION)
             if isinstance(sort_item, _SortableItem):

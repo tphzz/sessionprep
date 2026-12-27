@@ -99,7 +99,15 @@ def _load_reaper_template_snapshot(path: Path) -> _ReaperTemplateSnapshot:
     )
     if sig is not None:
         store_cached_template_snapshot("reaper", sig, snap)
+        _warm_reaper_topology_snapshot(root, path, sig)
     return snap
+
+
+def _warm_reaper_topology_snapshot(root: object, path: Path, sig: tuple[str, int, int]) -> None:
+    """Populate the shared topology snapshot cache from an already-parsed REAPER root chunk."""
+    from .template_audit_cache import warm_topology_snapshot_from_parsed
+
+    warm_topology_snapshot_from_parsed("reaper", "reaper_topo", sig, root, path)
 
 
 def audit_reaper_template(

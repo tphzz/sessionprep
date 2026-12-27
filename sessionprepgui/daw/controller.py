@@ -12,7 +12,7 @@ import re
 from typing import Any
 import uuid
 
-from PySide6.QtCore import QObject, QThread, Qt, QUrl, Signal, Slot
+from PySide6.QtCore import QObject, QThread, QTimer, Qt, QUrl, Signal, Slot
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QFileDialog, QMenu, QMessageBox, QTreeWidgetItem
 from shiboken6 import isValid
@@ -142,7 +142,6 @@ class SessionAssemblyController(QObject):
             on_sync_dawproject_summary=self._sync_dawproject_summary,
             parent=self,
         )
-        self.audit_ctrl.readiness_changed.connect(self.update_lifecycle_buttons)
         self.signal_flow_ctrl = SignalFlowController(
             self._state,
             self.page.signal_flow_panel,
@@ -168,19 +167,29 @@ class SessionAssemblyController(QObject):
             get_dawproject_topology=lambda: self.signal_flow_ctrl.current_topology,
             parent=self,
         )
+        self._leaf_meta_timer = QTimer(self)
+        self._leaf_meta_timer.setSingleShot(True)
+        self._leaf_meta_timer.setInterval(60)
+        self._leaf_meta_timer.timeout.connect(self.signal_flow_ctrl.refresh_leaf_metadata)
+
+        self._connect_child_controller_signals()
+        self._shell.register_phase_progress_layout(_PHASE_SETUP, self.page.main_layout)
+        self._connect_page_signals()
+        self.configure_daw_processors()
+        self.populate_daw_combo()
+        self.page.daw_combo.currentIndexChanged.connect(self._on_daw_combo_changed)
+
+    def _connect_child_controller_signals(self) -> None:
+        self.audit_ctrl.readiness_changed.connect(self._on_audit_readiness_changed)
+        self.signal_flow_ctrl.topology_warmed.connect(self._on_topology_snapshot_warmed)
         self.strip_ctrl.strip_summary_changed.connect(self._refresh_active_daw_summary_text)
-        self.strip_ctrl.strip_summary_changed.connect(self.signal_flow_ctrl.refresh_leaf_metadata)
+        self.strip_ctrl.strip_summary_changed.connect(self._schedule_leaf_metadata_refresh)
         self.strip_ctrl.session_config_overrides_changed.connect(self._on_strip_session_defaults_saved)
         self.signal_flow_ctrl.rebalance_mode_changed.connect(self.rebalance_mode_changed.emit)
         self.signal_flow_ctrl.outlier_override_toggled.connect(self.outlier_override_toggled.emit)
         self.signal_flow_ctrl.reset_all_outlier_overrides_requested.connect(
             self.reset_all_outlier_overrides_requested.emit
         )
-        self._shell.register_phase_progress_layout(_PHASE_SETUP, self.page.main_layout)
-        self._connect_page_signals()
-        self.configure_daw_processors()
-        self.populate_daw_combo()
-        self.page.daw_combo.currentIndexChanged.connect(self._on_daw_combo_changed)
 
     def _connect_page_signals(self) -> None:
         p = self.page
@@ -228,7 +237,28 @@ class SessionAssemblyController(QObject):
         """Silently warm the active DAW template audit cache in the background."""
         self.audit_ctrl.prewarm_active_template(self.signal_flow_ctrl.active_daw_mode())
 
+    @Slot()
+    def _schedule_leaf_metadata_refresh(self) -> None:
+        if self._shell.current_phase() != _PHASE_SETUP:
+            self.signal_flow_ctrl.mark_leaf_metadata_dirty()
+            return
+        self._leaf_meta_timer.start()
+
+    @Slot()
+    def _on_audit_readiness_changed(self) -> None:
+        self.update_lifecycle_buttons()
+        if self.signal_flow_ctrl.on_template_snapshot_warmed():
+            self._on_topology_snapshot_warmed()
+
+    @Slot()
+    def _on_topology_snapshot_warmed(self) -> None:
+        self._refresh_active_daw_summary_text()
+        if self._shell.current_phase() == _PHASE_SETUP and self._state.session is not None:
+            if self._state.session.transfer_manifest:
+                self.populate_folder_tree()
+
     def clear_workspace(self) -> None:
+        self._leaf_meta_timer.stop()
         set_action_busy(self.page.transfer_action, False)
         self._last_folder_tree_sig = None
         self._last_folder_tree_session = None
@@ -255,6 +285,7 @@ class SessionAssemblyController(QObject):
         return False
 
     def dispose(self) -> None:
+        self._leaf_meta_timer.stop()
         self.pending_after_check = None
         self.audit_ctrl.dispose()
         self.signal_flow_ctrl.dispose()
@@ -882,8 +913,12 @@ class SessionAssemblyController(QObject):
 
     def on_phase_entered(self) -> None:
         """Evaluate Phase 3 default UI state (such as Strip Silence waveform auto-expand)."""
+        if self._leaf_meta_timer.isActive():
+            self._leaf_meta_timer.stop()
+            self.signal_flow_ctrl.mark_leaf_metadata_dirty()
         if self._state.session is not None:
             self._refresh_auto_blank_folders()
+            self.signal_flow_ctrl.flush_deferred_render()
             if self.signal_flow_ctrl.current_topology is None:
                 self.sync_protools_ui_mode()
                 if (
@@ -906,18 +941,6 @@ class SessionAssemblyController(QObject):
             self.update_lifecycle_buttons()
         self.strip_ctrl.maybe_auto_expand_for_strip_silence()
 
-    def _sync_offline_template_mode(
-        self,
-        mode: str,
-        sync_summary: Callable[[], None],
-    ) -> None:
-        if self._state.session is not None or self._shell.current_phase() == _PHASE_SETUP:
-            self.audit_ctrl.refresh(mode, silent_prewarm=(self._shell.current_phase() != _PHASE_SETUP))
-            self.update_lifecycle_buttons()
-        else:
-            self.audit_ctrl.reset()
-        sync_summary()
-
     def sync_protools_ui_mode(self) -> None:
         mode = self.signal_flow_ctrl.active_daw_mode()
         pt = self.signal_flow_ctrl.active_protools_processor()
@@ -939,7 +962,7 @@ class SessionAssemblyController(QObject):
             self._refresh_auto_blank_folders()
             if is_blank and (self._state.session.daw_state.get(getattr(self._state.active_daw_processor, "id", "")) or {}).get("folders"):
                 self.page.right_stack.setCurrentIndex(_SETUP_RIGHT_TREE)
-        self.signal_flow_ctrl.sync_from_session()
+        in_phase3 = self._shell.current_phase() == _PHASE_SETUP
         summary_dispatch: dict[str, Callable[[], None]] = {
             "dawproject": self._sync_dawproject_summary,
             "reaper": self._sync_reaper_summary,
@@ -949,8 +972,21 @@ class SessionAssemblyController(QObject):
             "ardour": self._sync_ardour_summary,
         }
         if mode in summary_dispatch:
-            self._sync_offline_template_mode(mode, summary_dispatch[mode])
+            if self._state.session is not None or in_phase3:
+                self.audit_ctrl.refresh(mode, silent_prewarm=(not in_phase3))
+                self.update_lifecycle_buttons()
+            else:
+                self.audit_ctrl.reset()
+            self.signal_flow_ctrl.sync_from_session(
+                defer_panel_render=(not in_phase3),
+                allow_sync_topology_parse=False,
+            )
+            summary_dispatch[mode]()
             return
+        self.signal_flow_ctrl.sync_from_session(
+            defer_panel_render=(not in_phase3),
+            allow_sync_topology_parse=False,
+        )
         self._refresh_protools_summary_text()
         self.update_lifecycle_buttons()
 
@@ -1125,7 +1161,12 @@ class SessionAssemblyController(QObject):
         }
         return self.rebind_daw_state(daw_state, previous), self.matching_daw_id(active_id, previous)
 
-    def populate_daw_combo(self, preferred_id: str | None = None) -> None:
+    def populate_daw_combo(
+        self,
+        preferred_id: str | None = None,
+        *,
+        defer_ui_sync: bool = False,
+    ) -> None:
         selected = -1
         combo = self.page.daw_combo
         combo.blockSignals(True)
@@ -1137,23 +1178,37 @@ class SessionAssemblyController(QObject):
                     selected = combo.count() - 1
         combo.setCurrentIndex(selected)
         combo.blockSignals(False)
+        if defer_ui_sync:
+            self._apply_daw_selection_only(selected)
+            return
         if combo.count() > 0:
             self._on_daw_combo_changed(selected)
         else:
+            self._clear_daw_selection_ui()
+
+    def _apply_daw_selection_only(self, selected: int) -> None:
+        combo = self.page.daw_combo
+        if 0 <= selected < combo.count():
+            proc_idx = combo.itemData(selected)
+            self._state.active_daw_processor = self._state.daw_processors[proc_idx]
+        else:
             self._state.active_daw_processor = None
-            self.page.daw_check_label.setText("")
-            self.page.daw_check_label.setToolTip("")
-            self.page.clear_rollback_notice()
-            self.page.set_dawproject_donor_warning("")
-            self.page.set_offline_not_ready_notice("")
-            self._offline_ptx_ready = None
-            self._dawproject_ready = None
-            self._last_dawproject_audit_warnings = ()
-            if self._on_daw_ceiling_changed is not None:
-                self._on_daw_ceiling_changed()
-            self.signal_flow_ctrl.on_daw_processor_changed()
-            self.sync_protools_ui_mode()
-            self.update_lifecycle_buttons()
+        self.page.daw_check_label.setText("")
+        self.page.daw_check_label.setToolTip("")
+        self.page.clear_rollback_notice()
+        self.page.set_dawproject_donor_warning("")
+        self.page.set_offline_not_ready_notice("")
+        self._offline_ptx_ready = None
+        self._dawproject_ready = None
+        self._last_dawproject_audit_warnings = ()
+
+    def _clear_daw_selection_ui(self) -> None:
+        self._apply_daw_selection_only(-1)
+        if self._on_daw_ceiling_changed is not None:
+            self._on_daw_ceiling_changed()
+        self.signal_flow_ctrl.on_daw_processor_changed()
+        self.sync_protools_ui_mode()
+        self.update_lifecycle_buttons()
 
     def refresh_from_config(self) -> None:
         """Rebuild DAW processors and related Phase 3 UI from current config."""
@@ -2076,7 +2131,7 @@ class SessionAssemblyController(QObject):
         flat = self._state.flat_config() if (column_count >= 4 and mode != "basic") else None
         opts = self._active_mode_options(mode, flat=flat) if flat is not None else {}
         topo = (
-            self.signal_flow_ctrl.recompute_topology_plan(opts=opts)
+            self.signal_flow_ctrl.recompute_topology_plan(opts=opts, allow_sync_parse=False)
             if (column_count >= 4 and mode != "basic")
             else self.signal_flow_ctrl.current_topology
         )

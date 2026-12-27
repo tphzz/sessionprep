@@ -405,7 +405,15 @@ def _load_cubase_template_snapshot(path: Path) -> tuple[_CubaseTemplateSnapshot 
     )
     if sig is not None:
         store_cached_template_snapshot("cubase", sig, snap)
+        _warm_cubase_topology_snapshot(sess, path, sig)
     return snap, []
+
+
+def _warm_cubase_topology_snapshot(sess: CprSession, path: Path, sig: tuple[str, int, int]) -> None:
+    """Populate the shared topology snapshot cache from an already-parsed ``CprSession``."""
+    from .template_audit_cache import warm_topology_snapshot_from_parsed
+
+    warm_topology_snapshot_from_parsed("cubase", "cubase_topo", sig, sess, path)
 
 
 def audit_cubase_template(

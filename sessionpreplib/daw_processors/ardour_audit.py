@@ -341,7 +341,15 @@ def _load_or_build_snapshot(path: Path) -> tuple[_ArdourTemplateSnapshot | None,
     )
     if sig is not None:
         store_cached_template_snapshot("ardour", sig, snap)
+        _warm_ardour_topology_snapshot(sess, path, sig)
     return snap, []
+
+
+def _warm_ardour_topology_snapshot(sess: ArdourSession, path: Path, sig: tuple[str, int, int]) -> None:
+    """Populate the shared topology snapshot cache from an already-parsed ``ArdourSession``."""
+    from .template_audit_cache import warm_topology_snapshot_from_parsed
+
+    warm_topology_snapshot_from_parsed("ardour", "ardour_topo", sig, sess, path)
 
 
 def audit_ardour_template(

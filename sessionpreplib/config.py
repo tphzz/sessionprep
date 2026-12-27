@@ -123,8 +123,10 @@ class ConfigChangeImpact:
         )
 
 
-def default_config() -> dict[str, Any]:
-    """Returns the built-in default configuration derived from ParamSpec definitions."""
+_DEFAULT_CONFIG_TEMPLATE: dict[str, Any] | None = None
+
+
+def _build_default_config_template() -> dict[str, Any]:
     from .detectors import default_detectors
     from .processors import default_processors
 
@@ -145,6 +147,17 @@ def default_config() -> dict[str, Any]:
         "json": "sessionprep.json",
     })
     return cfg
+
+
+def default_config() -> dict[str, Any]:
+    """Returns the built-in default configuration derived from ParamSpec definitions."""
+    global _DEFAULT_CONFIG_TEMPLATE
+    if _DEFAULT_CONFIG_TEMPLATE is None:
+        _DEFAULT_CONFIG_TEMPLATE = _build_default_config_template()
+    return {
+        k: (deepcopy(v) if isinstance(v, (dict, list)) else v)
+        for k, v in _DEFAULT_CONFIG_TEMPLATE.items()
+    }
 
 
 def merge_configs(*configs: dict[str, Any]) -> dict[str, Any]:

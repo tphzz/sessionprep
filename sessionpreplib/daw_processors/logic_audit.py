@@ -369,10 +369,21 @@ def _validate_logic_bundle_data(
     aux_count = sum(1 for c in chans.values() if c.in_use and c.label.startswith("Aux "))
     if not is_blank and not errors and not stacks and aux_count == 0:
         errors.append("Template has no Track Stacks or active Aux buses to assign tracks into.")
+    if not is_blank and not errors:
+        _warm_logic_topology_snapshot(data, bundle_path)
     return _BundleInspection(
         fmt, label, tpl_sr, has_existing_audio, pan_law, len(tracks), len(stacks), aux_count,
         active_alt, tuple(alts), tuple(errors),
     )
+
+
+def _warm_logic_topology_snapshot(data: bytes, bundle_path: Path) -> None:
+    """Populate the shared topology snapshot cache from already-read Logic ``ProjectData`` bytes."""
+    from .template_audit_cache import logic_bundle_stat_signature, warm_topology_snapshot_from_parsed
+
+    sig = logic_bundle_stat_signature(bundle_path)
+    if sig is not None:
+        warm_topology_snapshot_from_parsed("logic", "logic_topo", sig, data, bundle_path)
 
 
 def _build_audit_from_inspection(

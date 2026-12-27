@@ -1884,6 +1884,73 @@ class SignalFlowPanel(QWidget):
             return False
         return any(fw is spin or spin.isAncestorOf(fw) for spin in self._spin_by_bus.values())
 
+    @staticmethod
+    def _only_strip_summary_changed(
+        old_meta: Mapping[str, LeafTrackMeta],
+        new_meta: Mapping[str, LeafTrackMeta],
+        old_unassigned: tuple[LeafTrackMeta, ...],
+        new_unassigned: tuple[LeafTrackMeta, ...],
+    ) -> bool:
+        if old_meta.keys() != new_meta.keys() or len(old_unassigned) != len(new_unassigned):
+            return False
+        for key, old_m in old_meta.items():
+            new_m = new_meta[key]
+            if old_m != new_m and dc_replace(old_m, strip_summary=new_m.strip_summary) != new_m:
+                return False
+        for old_u, new_u in zip(old_unassigned, new_unassigned):
+            if old_u != new_u and dc_replace(old_u, strip_summary=new_u.strip_summary) != new_u:
+                return False
+        return True
+
+    def _update_tier0_strip_notes_in_place(
+        self,
+        new_meta: dict[str, LeafTrackMeta],
+        new_unassigned: tuple[LeafTrackMeta, ...],
+    ) -> None:
+        self._leaf_meta = new_meta
+        self._unassigned_leaves = new_unassigned
+        nodes_map: dict[str, dict[str, Any]] = (
+            self._last_graph.get("nodes") or {} if isinstance(self._last_graph, dict) else {}
+        )
+        edges = self._last_graph.get("edges") or () if isinstance(self._last_graph, dict) else ()
+        targets = {
+            str(e.get("source", "")): str(e.get("target", ""))
+            for e in edges
+            if isinstance(e, dict) and e.get("kind", "main") == "main"
+        }
+        unassigned_by_key = {
+            (m.daw_track_name, m.output_filename): m for m in new_unassigned
+        }
+        for row in self._tier0_track_rows:
+            name_it = self.table.item(row, 0)
+            if name_it is None:
+                continue
+            is_unassigned = name_it.data(Qt.ItemDataRole.UserRole) == UNASSIGNED_LEAF_ROLE
+            old_m = self._row_leaf_meta.get(row)
+            if is_unassigned:
+                if old_m is None:
+                    continue
+                new_m = unassigned_by_key.get((old_m.daw_track_name, old_m.output_filename))
+            else:
+                new_m = lookup_leaf_meta(name_it.text(), new_meta)
+            if new_m is None or new_m == old_m:
+                continue
+            self._row_leaf_meta[row] = new_m
+            node = {} if is_unassigned else (nodes_map.get(name_it.text()) or {"track_name": name_it.text()})
+            notes = format_leaf_notes(
+                node,
+                new_m,
+                target_folder="" if is_unassigned else targets.get(name_it.text(), ""),
+                unassigned=is_unassigned,
+            )
+            notes_it = self.table.item(row, _NOTES_COL)
+            if notes_it is not None:
+                if notes_it.text() != notes:
+                    notes_it.setText(notes)
+                if notes_it.toolTip() != notes:
+                    notes_it.setToolTip(notes)
+        self.graph_view.update_leaf_strip_metadata(new_meta)
+
     def update_leaf_metadata(
         self,
         leaf_meta: Mapping[str, LeafTrackMeta] | None,
@@ -1895,6 +1962,17 @@ class SignalFlowPanel(QWidget):
         new_meta = dict(leaf_meta) if leaf_meta is not None else {}
         new_unassigned = tuple(unassigned_leaves)
         if not force_render and new_meta == self._leaf_meta and new_unassigned == self._unassigned_leaves:
+            return
+        if (
+            not force_render
+            and self._last_graph is not None
+            and self.stack.currentIndex() == _STACK_CONTENT
+            and self._tier0_track_rows
+            and self._only_strip_summary_changed(
+                self._leaf_meta, new_meta, self._unassigned_leaves, new_unassigned,
+            )
+        ):
+            self._update_tier0_strip_notes_in_place(new_meta, new_unassigned)
             return
         self._leaf_meta = new_meta
         self._unassigned_leaves = new_unassigned

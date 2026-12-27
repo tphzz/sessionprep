@@ -17,7 +17,10 @@ from sessionpreplib.daw_processors.ardour import ArdourDawProcessor
 from sessionpreplib.daw_processors.ardour_signal_flow import normalize_ardour_gain_mode
 from sessionpreplib.daw_processors.cubase import CubaseDawProcessor
 from sessionpreplib.daw_processors.cubase_signal_flow import normalize_cubase_gain_mode
-from sessionpreplib.daw_processors.daw_topology_extractors import load_daw_template_snapshot
+from sessionpreplib.daw_processors.daw_topology_extractors import (
+    get_cached_daw_template_snapshot,
+    load_daw_template_snapshot,
+)
 from sessionpreplib.daw_processors.dawproject import DawProjectDawProcessor
 from sessionpreplib.daw_processors.dawproject_signal_flow import (
     preview_dawproject_signal_flow,
@@ -37,8 +40,11 @@ from sessionpreplib.daw_processors.studiopro_signal_flow import (
     normalize_studiopro_gain_mode,
 )
 from sessionpreplib.daw_processors.template_audit_cache import (
+    ASYNC_AUDIT_SIZE_THRESHOLD_BYTES,
     file_stat_signature,
+    has_cached_template_snapshot,
     logic_bundle_stat_signature,
+    template_payload_size_bytes,
 )
 from sessionpreplib.daw_processors.template_topology import (
     DawTemplateSnapshot,
@@ -420,10 +426,48 @@ class SignalFlowWorker(QThread):
             self.failed.emit("Offline Signal Flow preview failed", str(exc))
 
 
+class _TopologySnapshotWorker(QThread):
+    """Background worker warming an uncached ``DawTemplateSnapshot`` off the GUI thread."""
+
+    snapshot_ready = Signal(int, object)
+
+    def __init__(
+        self,
+        generation: int,
+        daw_mode: str,
+        template_path: Path,
+        template_identity: Any,
+        trim_plugin: str = "auto",
+        parent: QObject | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.generation = generation
+        self._daw_mode = daw_mode
+        self._template_path = template_path
+        self._template_identity = template_identity
+        self._trim_plugin = trim_plugin
+
+    def run(self) -> None:
+        if self.isInterruptionRequested():
+            return
+        try:
+            load_daw_template_snapshot(
+                self._daw_mode,
+                self._template_path,
+                is_blank_project=False,
+                trim_plugin=self._trim_plugin,
+            )
+        except Exception as exc:
+            log.warning("Background template topology parse failed for %s: %s", self._template_path, exc)
+        if not self.isInterruptionRequested():
+            self.snapshot_ready.emit(self.generation, self._template_identity)
+
+
 class SignalFlowController(QObject):
     """Owns offline template topology inspection, SignalFlowWorker, and bus fader overrides."""
 
     topology_updated = Signal(object)
+    topology_warmed = Signal()
     signal_flow_updated = Signal(object)
     rebalance_mode_changed = Signal(str)
     outlier_override_toggled = Signal(str, object)
@@ -472,6 +516,12 @@ class SignalFlowController(QObject):
         self._last_shown_graph_key: tuple[Any, ...] | None = None
         self._last_shown_graph_ref: dict[str, Any] | None = None
         self._tier0_collapsed: dict[tuple[int, str], bool] = {}
+        self._panel_render_dirty: bool = False
+        self._leaf_metadata_dirty: bool = False
+        self._allow_sync_topology_parse: bool = True
+        self._topo_warm_generation: int = 0
+        self._topo_warm_worker: _TopologySnapshotWorker | None = None
+        self._retired_topo_workers: list[_TopologySnapshotWorker] = []
 
         self._override_timer = QTimer(self)
         self._override_timer.setSingleShot(True)
@@ -522,12 +572,67 @@ class SignalFlowController(QObject):
                 if not self.is_running() and self._panel.is_updating():
                     self.recheck_staleness()
             return
+        if not was_active:
+            self.flush_deferred_render()
         if trigger and not was_active:
             self.flush_pending_auto_refresh()
+
+    def mark_leaf_metadata_dirty(self) -> None:
+        """Mark TIER 0 leaf annotations dirty for deferred refresh on next Phase 3 activation."""
+        self._leaf_metadata_dirty = True
+
+    def flush_deferred_render(self) -> None:
+        """Render any Signal Flow table/graph or leaf metadata deferred while Phase 3 was hidden."""
+        if self._state.session is None:
+            self._panel_render_dirty = False
+            self._leaf_metadata_dirty = False
+            return
+        if self._panel_render_dirty:
+            self._panel_render_dirty = False
+            self._leaf_metadata_dirty = False
+            self.sync_from_session(
+                suppress_auto_refresh=True,
+                defer_panel_render=False,
+                allow_sync_topology_parse=False,
+            )
+        elif self._leaf_metadata_dirty:
+            self._leaf_metadata_dirty = False
+            self.refresh_leaf_metadata()
+
+    def _cancel_topology_warm_worker(self, *, wait: bool = False) -> None:
+        self._topo_warm_generation += 1
+        worker = self._topo_warm_worker
+        self._topo_warm_worker = None
+        if worker is not None and isValid(worker):
+            try:
+                worker.snapshot_ready.disconnect()
+            except (RuntimeError, TypeError):
+                pass
+            if worker.isRunning():
+                worker.requestInterruption()
+                if wait:
+                    worker.wait()
+                    if worker in self._retired_topo_workers:
+                        self._retired_topo_workers.remove(worker)
+                    worker.deleteLater()
+                else:
+                    self._retired_topo_workers.append(worker)
+            else:
+                worker.deleteLater()
 
     def dispose(self) -> None:
         self._override_timer.stop()
         self._auto_refresh_timer.stop()
+        self._cancel_topology_warm_worker(wait=True)
+        for w in list(self._retired_topo_workers):
+            if isValid(w) and w.isRunning():
+                w.requestInterruption()
+                w.wait()
+        self._retired_topo_workers.clear()
+        for w in self.findChildren(_TopologySnapshotWorker):
+            if isValid(w) and w.isRunning():
+                w.requestInterruption()
+                w.wait()
         self.cancel_preview(wait=True, restore_ui=False)
         for worker in self.findChildren(SignalFlowWorker):
             if isValid(worker) and worker.isRunning():
@@ -554,6 +659,7 @@ class SignalFlowController(QObject):
     def clear_workspace(self) -> None:
         self._override_timer.stop()
         self._auto_refresh_timer.stop()
+        self._cancel_topology_warm_worker(wait=False)
         self.cancel_preview(wait=False, restore_ui=False)
         self._stale_ids.clear()
         self._cancelled_ids.clear()
@@ -562,6 +668,8 @@ class SignalFlowController(QObject):
         self._pending_focus_bus = None
         self._current_snapshot = None
         self._current_topology = None
+        self._panel_render_dirty = False
+        self._leaf_metadata_dirty = False
         self._tier0_collapsed.clear()
         self._clear_shown_graph_cache()
         self._update_tab_chrome(None, {})
@@ -571,10 +679,13 @@ class SignalFlowController(QObject):
     def on_daw_processor_changed(self) -> None:
         self._override_timer.stop()
         self._auto_refresh_timer.stop()
+        self._cancel_topology_warm_worker(wait=False)
         self._error_dp_id = None
         self._pending_focus_bus = None
         self._current_snapshot = None
         self._current_topology = None
+        self._panel_render_dirty = False
+        self._leaf_metadata_dirty = False
         self._clear_shown_graph_cache()
         self.cancel_preview(wait=False, restore_ui=False)
 
@@ -815,7 +926,105 @@ class SignalFlowController(QObject):
             return bool(opts.get("remove_empty_folders", True)), bool(opts.get("auto_route_folders", True))
         return bool(opts.get("remove_empty_folders", True)), True
 
-    def _load_active_snapshot(self, *, opts: dict[str, Any] | None = None) -> DawTemplateSnapshot | None:
+    def _start_topology_prewarm(
+        self,
+        mode: str,
+        dp: Any,
+        tpl_path: Path,
+        trim_plugin: str,
+    ) -> None:
+        identity = getattr(dp, "template_identity", None)
+        existing = self._topo_warm_worker
+        if (
+            existing is not None
+            and isValid(existing)
+            and existing.isRunning()
+            and existing._template_identity == identity
+        ):
+            return
+        self._cancel_topology_warm_worker(wait=False)
+        worker = _TopologySnapshotWorker(
+            self._topo_warm_generation, mode, tpl_path, identity, trim_plugin=trim_plugin, parent=self,
+        )
+        worker.snapshot_ready.connect(self._on_topology_warm_completed)
+        worker.finished.connect(self._on_topology_warm_finished)
+        self._topo_warm_worker = worker
+        worker.start(QThread.Priority.LowPriority)
+
+    @Slot()
+    def _on_topology_warm_finished(self) -> None:
+        sender = self.sender()
+        if not isinstance(sender, _TopologySnapshotWorker):
+            return
+        if self._topo_warm_worker is sender:
+            self._topo_warm_worker = None
+        if sender in self._retired_topo_workers:
+            self._retired_topo_workers.remove(sender)
+        if isValid(sender):
+            sender.deleteLater()
+
+    @Slot(int, object)
+    def _on_topology_warm_completed(self, generation: int, template_identity: Any) -> None:
+        if generation != self._topo_warm_generation:
+            return
+        dp = self.active_signal_flow_processor()
+        if dp is None or getattr(dp, "template_identity", None) != template_identity:
+            return
+        if self.on_template_snapshot_warmed():
+            self.topology_warmed.emit()
+
+    def on_template_snapshot_warmed(self) -> bool:
+        """Hydrate live topology from a newly warmed shared snapshot cache without disk parsing."""
+        dp = self.active_signal_flow_processor()
+        if dp is None or self._state.session is None:
+            return False
+        if self._current_topology is not None and self._current_snapshot is not None:
+            return False
+        topo = self.recompute_topology_plan(reload_snapshot=True, allow_sync_parse=False)
+        if topo is not None and self._phase_active:
+            self._sync_panel_daw_context()
+        return topo is not None
+
+    @staticmethod
+    def _has_cached_audit_snapshot(mode: str, tpl_path: Path, dp_trim: str) -> bool:
+        if mode == "logic":
+            sig_l = logic_bundle_stat_signature(tpl_path)
+            return sig_l is not None and has_cached_template_snapshot("logic", (False, sig_l))
+        sig_f = file_stat_signature(tpl_path)
+        if sig_f is None:
+            return False
+        if mode == "dawproject":
+            from sessionpreplib.daw_processors.dawproject_signal_flow import normalize_dawproject_trim_plugin
+
+            return has_cached_template_snapshot("dawproject", (sig_f, normalize_dawproject_trim_plugin(dp_trim)))
+        return has_cached_template_snapshot(mode, sig_f)
+
+    def _load_nonblocking_template_snapshot(
+        self,
+        mode: str,
+        dp: Any,
+        tpl_path: Path,
+        dp_trim: str,
+    ) -> tuple[bool, DawTemplateSnapshot | None]:
+        """Return ``(handled, snapshot)`` without parsing heavy uncached files on the GUI thread."""
+        cached = get_cached_daw_template_snapshot(
+            mode, tpl_path, is_blank_project=False, trim_plugin=dp_trim,
+        )
+        if cached is not None:
+            return True, cached
+        payload_size = template_payload_size_bytes(mode, str(tpl_path))
+        if payload_size is not None and payload_size < ASYNC_AUDIT_SIZE_THRESHOLD_BYTES:
+            return False, None
+        if mode == "protools" or self._has_cached_audit_snapshot(mode, tpl_path, dp_trim):
+            self._start_topology_prewarm(mode, dp, tpl_path, dp_trim)
+        return True, None
+
+    def _load_active_snapshot(
+        self,
+        *,
+        opts: dict[str, Any] | None = None,
+        allow_sync_parse: bool = True,
+    ) -> DawTemplateSnapshot | None:
         dp = self.active_signal_flow_processor()
         if dp is None:
             return None
@@ -840,6 +1049,10 @@ class SignalFlowController(QObject):
         exists = tpl_path.is_dir() if mode == "logic" else tpl_path.is_file()
         if not exists:
             return None
+        if not allow_sync_parse:
+            handled, cached = self._load_nonblocking_template_snapshot(mode, dp, tpl_path, dp_trim)
+            if handled:
+                return cached
         try:
             return load_daw_template_snapshot(
                 mode, tpl_path, is_blank_project=False, trim_plugin=dp_trim,
@@ -849,7 +1062,11 @@ class SignalFlowController(QObject):
             return None
 
     def recompute_topology_plan(
-        self, *, reload_snapshot: bool = False, opts: dict[str, Any] | None = None,
+        self,
+        *,
+        reload_snapshot: bool = False,
+        opts: dict[str, Any] | None = None,
+        allow_sync_parse: bool = True,
     ) -> DawTemplateTopology | None:
         """Evaluate ``DawTemplateTopology`` from the cached snapshot and live assignments (< 1 ms)."""
         dp = self.active_signal_flow_processor()
@@ -865,7 +1082,9 @@ class SignalFlowController(QObject):
             elif self._current_topology is not None and not is_blank:
                 return self._current_topology
         if reload_snapshot or self._current_snapshot is None or is_blank:
-            self._current_snapshot = self._load_active_snapshot(opts=opts)
+            self._current_snapshot = self._load_active_snapshot(
+                opts=opts, allow_sync_parse=allow_sync_parse,
+            )
         snap = self._current_snapshot
         if snap is None:
             if reload_snapshot or self._current_topology is None or isinstance(self._current_topology, DawTemplateTopology):
@@ -892,7 +1111,9 @@ class SignalFlowController(QObject):
 
     def refresh_template_topology(self) -> DawTemplateTopology | None:
         """Load/refresh cached ``DawTemplateSnapshot`` for any of the 6 DAWs and evaluate live topology."""
-        return self.recompute_topology_plan(reload_snapshot=True)
+        return self.recompute_topology_plan(
+            reload_snapshot=True, allow_sync_parse=self._allow_sync_topology_parse,
+        )
 
     def _dp_state(self) -> dict[str, Any]:
         session = self._state.session
@@ -1190,6 +1411,9 @@ class SignalFlowController(QObject):
         dp = self.active_signal_flow_processor()
         if dp is None or self._state.session is None:
             return
+        if not self._phase_active:
+            self._leaf_metadata_dirty = True
+            return
         if self._panel.stack.currentIndex() != _STACK_CONTENT:
             return
         opts = self._active_options()
@@ -1456,14 +1680,25 @@ class SignalFlowController(QObject):
             )
             self._update_tab_chrome(None, {}, staging_enabled=bool(opts.get("stage_bus_faders", True)))
 
-    def sync_from_session(self, *, suppress_auto_refresh: bool = False) -> None:
+    def sync_from_session(
+        self,
+        *,
+        suppress_auto_refresh: bool = False,
+        defer_panel_render: bool = False,
+        allow_sync_topology_parse: bool = True,
+    ) -> None:
         dp = self.active_signal_flow_processor()
         if dp is None:
             self._clear_shown_graph_cache()
             self._update_tab_chrome(None, {})
             return
         if self._state.session is not None:
-            self.refresh_template_topology()
+            prev_allow = self._allow_sync_topology_parse
+            self._allow_sync_topology_parse = allow_sync_topology_parse
+            try:
+                self.refresh_template_topology()
+            finally:
+                self._allow_sync_topology_parse = prev_allow
         else:
             self._current_topology = None
         dp_state = self._dp_state()
@@ -1471,6 +1706,25 @@ class SignalFlowController(QObject):
         overrides = dp_state.get("bus_fader_overrides") or {}
         opts = self._sync_panel_daw_context()
         staging_on = bool(opts.get("stage_bus_faders", True))
+        if defer_panel_render and not self._phase_active:
+            self._sync_deferred_chrome(dp, graph_dict, overrides, opts, staging_on)
+            return
+        self._panel_render_dirty = False
+        self._leaf_metadata_dirty = False
+        self._sync_rendered_panel(
+            dp, graph_dict, overrides, opts, staging_on, suppress_auto_refresh=suppress_auto_refresh,
+        )
+
+    def _sync_rendered_panel(
+        self,
+        dp: Any,
+        graph_dict: Any,
+        overrides: dict[str, Any],
+        opts: dict[str, Any],
+        staging_on: bool,
+        *,
+        suppress_auto_refresh: bool,
+    ) -> None:
         reasons: list[str] = []
         if isinstance(graph_dict, dict):
             reasons = self.active_graph_stale_reasons(graph_dict, opts=opts)
@@ -1501,6 +1755,37 @@ class SignalFlowController(QObject):
             self._panel.show_empty(
                 assigned_count=assigned, folder_count=folders, template_name=self._current_template_name(),
             )
+        self._update_tab_chrome(
+            graph_dict if isinstance(graph_dict, dict) else None,
+            overrides if staging_on else {},
+            staging_enabled=staging_on,
+            stale_reasons=reasons,
+        )
+        self.signal_flow_updated.emit(graph_dict if isinstance(graph_dict, dict) else None)
+
+    def _sync_deferred_chrome(
+        self,
+        dp: Any,
+        graph_dict: Any,
+        overrides: dict[str, Any],
+        opts: dict[str, Any],
+        staging_on: bool,
+    ) -> None:
+        """Update tab chrome while Phase 3 is hidden and defer heavy SignalFlowPanel rendering."""
+        self._panel_render_dirty = True
+        reasons: list[str] = []
+        if isinstance(graph_dict, dict):
+            reasons = self.active_graph_stale_reasons(graph_dict, opts=opts)
+            if reasons and self._is_showing_same_failed_context(dp, opts):
+                self._update_tab_chrome(None, {}, error_state=True)
+                self.signal_flow_updated.emit(graph_dict)
+                return
+            if not reasons:
+                self._failed_auto_fingerprint.pop(dp.id, None)
+        elif self._is_showing_same_failed_context(dp, opts):
+            self._update_tab_chrome(None, {}, error_state=True)
+            self.signal_flow_updated.emit(None)
+            return
         self._update_tab_chrome(
             graph_dict if isinstance(graph_dict, dict) else None,
             overrides if staging_on else {},
