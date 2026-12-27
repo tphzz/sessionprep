@@ -40,6 +40,7 @@ from ..controls import (
     fit_navigation_pane,
     inset_pane,
 )
+from ..help_window import HelpWindowStore
 from ..prefs.config_pages import _config_section_values, load_section_widgets
 from ..prefs.help_controller import SettingsHelpController
 from ..prefs.lazy_pages import LazyConfigPageBook, LazyStackedWidget
@@ -182,6 +183,8 @@ class SessionConfigController(QObject):
         *,
         detail_tabs: QTabWidget | None = None,
         on_is_repair_pending_or_running: Callable[[], bool] | None = None,
+        help_store: HelpWindowStore | None = None,
+        window_parent: QWidget | None = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
@@ -189,6 +192,10 @@ class SessionConfigController(QObject):
         self._shell = shell
         self._detail_tabs = detail_tabs
         self._on_is_repair_pending_or_running = on_is_repair_pending_or_running
+        self._help_store = help_store
+        self._window_parent = window_parent
+        self._phase_active = True
+        self._modal_suspended = False
 
         self.session_widgets: Any = {}
         self.session_page_index: dict[int, int] = {}
@@ -202,6 +209,7 @@ class SessionConfigController(QObject):
         self.page = self._build_tab()
         if self._detail_tabs is not None:
             self._detail_tabs.currentChanged.connect(self._on_detail_tab_changed)
+        self._sync_help_owner_active()
 
     # ── UI construction ──────────────────────────────────────────────────
 
@@ -212,7 +220,12 @@ class SessionConfigController(QObject):
         layout.setContentsMargins(DETAIL_TAB_INSET, DETAIL_TAB_INSET, DETAIL_TAB_INSET, 0)
         layout.setSpacing(0)
 
-        self.help_controller = SettingsHelpController(page, dock_parent=page)
+        self.help_controller = SettingsHelpController(
+            page,
+            dock_parent=page,
+            help_store=self._help_store,
+            window_parent=self._window_parent,
+        )
 
         desc = QLabel(
             "Session-local config adjustments. Changes here apply only to the current session."
@@ -328,15 +341,35 @@ class SessionConfigController(QObject):
         self.session_daw_custom_widgets = self._session_book.daw_custom_widgets
         self.help_controller.set_before_filter_hook(self._session_book.materialize_all)
 
+    def set_phase_active(self, active: bool) -> None:
+        self._phase_active = bool(active)
+        self._sync_help_owner_active()
+
+    def set_modal_suspended(self, suspended: bool) -> None:
+        self._modal_suspended = bool(suspended)
+        self._sync_help_owner_active()
+
+    def _sync_help_owner_active(self) -> None:
+        tab_active = (
+            self._detail_tabs is None
+            or self._detail_tabs.currentIndex() == _TAB_SESSION
+        )
+        self.help_controller.set_owner_active(
+            self._phase_active and not self._modal_suspended and tab_active
+        )
+
+    def dispose(self) -> None:
+        self.help_controller.dispose()
+
     def _on_detail_tab_changed(self, index: int) -> None:
-        if index != _TAB_SESSION:
-            return
-        cur = self.session_tree.currentItem()
-        if cur is not None:
-            self._session_book.materialize_item(cur)
-            key = self.session_item_keys.get(id(cur))
-            if key:
-                self.help_controller.set_active_page(key)
+        if index == _TAB_SESSION:
+            cur = self.session_tree.currentItem()
+            if cur is not None:
+                self._session_book.materialize_item(cur)
+                key = self.session_item_keys.get(id(cur))
+                if key:
+                    self.help_controller.set_active_page(key)
+        self._sync_help_owner_active()
 
     def _on_session_section_built(
         self,

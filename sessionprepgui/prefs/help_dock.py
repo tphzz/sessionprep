@@ -5,14 +5,13 @@ from __future__ import annotations
 from html import escape
 from typing import Any
 
-from PySide6.QtCore import QEvent, QPoint, QSize, Qt, Signal
+from PySide6.QtCore import QPoint, QSize, Qt, Signal
 from PySide6.QtGui import QFont, QGuiApplication, QKeySequence, QShortcut, QTextOption
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
     QTextBrowser,
-    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -25,6 +24,7 @@ from sessionpreplib.param_help import (
     resolve_param_help,
 )
 
+from ..help_window import HelpHeaderToolButton
 from ..icons import icon
 from ..theme import COLORS, MONO_FONT_FAMILY
 
@@ -47,6 +47,10 @@ _PANEL_STYLE = f"""
         border: 1px solid {COLORS["border"]};
         border-radius: 3px;
     }}
+    QFrame#paramHelpPanel[detachedWindow="true"] {{
+        border: 0;
+        border-radius: 0;
+    }}
     QFrame#paramHelpHeader {{
         background-color: {COLORS["surface"]};
         border: 0;
@@ -57,13 +61,19 @@ _PANEL_STYLE = f"""
         color: {COLORS["text"]};
         border: 0;
     }}
-    QToolButton#paramHelpClose {{
+    QToolButton#paramHelpDetach, QToolButton#paramHelpClose {{
         background: transparent;
         border: 1px solid transparent;
+        border-radius: 3px;
         padding: 0;
     }}
-    QToolButton#paramHelpClose:hover {{ background-color: {COLORS["accent"]}; }}
-    QToolButton#paramHelpClose[keyboardFocus="true"]:focus {{ border-color: {COLORS["information"]}; }}
+    QToolButton#paramHelpDetach:hover, QToolButton#paramHelpClose:hover {{
+        background-color: {COLORS["accent"]};
+    }}
+    QToolButton#paramHelpDetach[keyboardFocus="true"]:focus,
+    QToolButton#paramHelpClose[keyboardFocus="true"]:focus {{
+        border-color: {COLORS["information"]};
+    }}
 """
 
 
@@ -300,7 +310,9 @@ _STATIC_PAGE_HELP: dict[str, tuple[str, tuple[str, ...]]] = {
 }
 
 
-def render_page_overview_html(page_title: str, specs: list[Any]) -> str:
+def render_page_overview_html(
+    page_title: str, specs: list[Any], *, is_popover: bool = False
+) -> str:
     """Build overview HTML shown when Help is opened before a specific parameter is chosen."""
     if not specs and page_title in _STATIC_PAGE_HELP:
         summary, tips = _STATIC_PAGE_HELP[page_title]
@@ -326,6 +338,13 @@ def render_page_overview_html(page_title: str, specs: list[Any]) -> str:
         if group_items
         else ""
     )
+    tip_text = (
+        "Tip: Click the Detach button in the header to keep this Help open while browsing rows. "
+        "Press <b>Esc</b> to close."
+        if is_popover
+        else "Tip: While this Help panel is open, selecting any row switches help automatically. "
+        "Press <b>Esc</b> to close."
+    )
     return (
         f'<body style="background-color:{COLORS["surface"]}; color:{COLORS["text"]}; font-size:9.5pt;">'
         f'<p style="margin:0 0 8px 0;">Select any setting row and press <b>F1</b> — or click its '
@@ -333,36 +352,24 @@ def render_page_overview_html(page_title: str, specs: list[Any]) -> str:
         f"interacts with other settings.</p>"
         f"{list_block}"
         f'<p style="margin-top:12px; color:{COLORS["metadata"]}; font-size:8.5pt;">'
-        f"Tip: While this Help panel is open, selecting any row switches help automatically. "
-        f"Press <b>Esc</b> to close.</p>"
+        f"{tip_text}</p>"
         f"</body>"
     )
 
 
-class _CloseToolButton(QToolButton):
-    def event(self, event) -> bool:
-        if event.type() == QEvent.Type.ShortcutOverride and event.key() == Qt.Key.Key_Space:
-            event.accept()
-            return True
-        return super().event(event)
-
-    def keyPressEvent(self, event) -> None:
-        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
-            self.click()
-            event.accept()
-            return
-        super().keyPressEvent(event)
-
-
 class ParamHelpBody(QFrame):
-    """Shared header + independently scrolling rich body used by both Dock and Popover."""
+    """Shared header + independently scrolling rich body used by Dock, Popover, and Detached Window."""
 
     close_requested = Signal()
+    detach_requested = Signal()
+    reattach_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        self._detached = False
         self.setObjectName("paramHelpPanel")
         self.setAccessibleName("Setting help")
+        self.setProperty("detachedWindow", False)
         self.setStyleSheet(_PANEL_STYLE)
 
         layout = QVBoxLayout(self)
@@ -378,6 +385,9 @@ class ParamHelpBody(QFrame):
         self.browser.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
         self.browser.document().setDocumentMargin(14)
         layout.addWidget(self.browser, 1)
+
+        QWidget.setTabOrder(self.detach_button, self.close_button)
+        QWidget.setTabOrder(self.close_button, self.browser)
 
     def _build_header(self) -> QFrame:
         header = QFrame(self)
@@ -404,30 +414,84 @@ class ParamHelpBody(QFrame):
         titles.addWidget(self.title_label)
         h_lay.addLayout(titles, 1)
 
-        self.close_button = _CloseToolButton(header)
-        self.close_button.setObjectName("paramHelpClose")
-        self.close_button.setAutoRaise(True)
-        self.close_button.setIcon(icon("close"))
-        self.close_button.setIconSize(QSize(16, 16))
-        self.close_button.setFixedSize(28, 28)
-        self.close_button.setToolTip("Close setting help (Esc)")
-        self.close_button.setAccessibleName("Close setting help")
-        self.close_button.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        actions = QHBoxLayout()
+        actions.setContentsMargins(0, 0, 0, 0)
+        actions.setSpacing(4)
+        self.detach_button = HelpHeaderToolButton(
+            icon_name="detach",
+            size=28,
+            glyph_size=16,
+            object_name="paramHelpDetach",
+            tooltip="Detach setting help into a floating window",
+            accessible_name="Detach setting help",
+            parent=header,
+        )
+        self.detach_button.clicked.connect(self._on_detach_clicked)
+        actions.addWidget(self.detach_button, 0, Qt.AlignmentFlag.AlignTop)
+
+        self.close_button = HelpHeaderToolButton(
+            icon_name="close",
+            size=28,
+            glyph_size=16,
+            object_name="paramHelpClose",
+            tooltip="Close setting help (Esc)",
+            accessible_name="Close setting help",
+            parent=header,
+        )
         self.close_button.clicked.connect(self.close_requested.emit)
-        h_lay.addWidget(self.close_button, 0, Qt.AlignmentFlag.AlignTop)
+        actions.addWidget(self.close_button, 0, Qt.AlignmentFlag.AlignTop)
+        h_lay.addLayout(actions, 0)
         return header
 
-    def set_content(self, title: str, html: str) -> None:
+    def _on_detach_clicked(self) -> None:
+        if self._detached:
+            self.reattach_requested.emit()
+        else:
+            self.detach_requested.emit()
+
+    def set_detached_ui(self, detached: bool, *, narrow_fallback: bool = False) -> None:
+        """Toggle between Docked/Popover header ([Detach][Close]) and Detached header (symbol-only [Re-attach])."""
+        self._detached = bool(detached)
+        self.close_button.setVisible(not self._detached)
+        if self._detached:
+            self.detach_button.setIcon(icon("attach"))
+            self.detach_button.setIconSize(QSize(16, 16))
+            self.detach_button.setAccessibleName("Re-attach setting help")
+            self.update_reattach_tooltip(narrow_fallback=narrow_fallback)
+        else:
+            self.detach_button.setIcon(icon("detach"))
+            self.detach_button.setIconSize(QSize(16, 16))
+            self.detach_button.setToolTip("Detach setting help into a floating window")
+            self.detach_button.setAccessibleName("Detach setting help")
+        if bool(self.property("detachedWindow")) != self._detached:
+            self.setProperty("detachedWindow", self._detached)
+            self.style().unpolish(self)
+            self.style().polish(self)
+            self.update()
+
+    def update_reattach_tooltip(self, *, narrow_fallback: bool) -> None:
+        """Update the symbol-only Re-attach tooltip to disclose narrow (< 900 px) Popover fallback."""
+        if not self._detached:
+            return
+        self.detach_button.setToolTip(
+            "Re-attach setting help (opens as popover on narrow panes)"
+            if narrow_fallback
+            else "Dock setting help back into panel"
+        )
+
+    def set_content(self, title: str, html: str, *, preserve_scroll: bool = False) -> None:
+        scroll = self.browser.verticalScrollBar().value() if preserve_scroll else 0
         self.title_label.setText(title)
         self.browser.setAccessibleName(f"Help for {title}")
         self.browser.setHtml(html)
-        self.browser.verticalScrollBar().setValue(0)
+        self.browser.verticalScrollBar().setValue(scroll)
 
 
 class ParamHelpDock(QWidget):
     """Right-side 340 px on-demand Help Dock (hidden by default)."""
 
     close_requested = Signal()
+    detach_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -441,12 +505,16 @@ class ParamHelpDock(QWidget):
         layout.setSpacing(0)
         self.panel = ParamHelpBody(self)
         self.panel.close_requested.connect(self.close_requested.emit)
+        self.panel.detach_requested.connect(self.detach_requested.emit)
         layout.addWidget(self.panel, 1)
-
-        self._esc = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
-        self._esc.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
-        self._esc.activated.connect(self.close_requested.emit)
         self.hide()
+
+    def keyPressEvent(self, event: Any) -> None:
+        if event.key() == Qt.Key.Key_Escape:
+            self.close_requested.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     @property
     def active_key(self) -> str | None:
@@ -459,7 +527,9 @@ class ParamHelpDock(QWidget):
         current_value: Any = None,
         ref_label: str = "Default",
         ref_value: Any = None,
+        preserve_scroll: bool = False,
     ) -> None:
+        same_key = self._active_key == str(spec.key)
         self._active_key = str(spec.key)
         html = render_param_help_html(
             spec,
@@ -467,7 +537,9 @@ class ParamHelpDock(QWidget):
             ref_label=ref_label,
             ref_value=ref_value,
         )
-        self.panel.set_content(str(spec.label or spec.key), html)
+        self.panel.set_content(
+            str(spec.label or spec.key), html, preserve_scroll=(preserve_scroll and same_key)
+        )
         self.show()
 
     def show_overview(self, page_title: str, specs: list[Any]) -> None:
@@ -480,6 +552,7 @@ class ParamHelpPopover(QFrame):
     """Floating screen-clamped Help Popover used automatically on narrow (< 900 px) panes."""
 
     closed = Signal()
+    detach_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
@@ -490,6 +563,7 @@ class ParamHelpPopover(QFrame):
         layout.setSpacing(0)
         self.panel = ParamHelpBody(self)
         self.panel.close_requested.connect(self.close)
+        self.panel.detach_requested.connect(self.detach_requested.emit)
         layout.addWidget(self.panel, 1)
 
         self._esc = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
@@ -522,7 +596,9 @@ class ParamHelpPopover(QFrame):
 
     def show_overview_near(self, anchor: QWidget, page_title: str, specs: list[Any]) -> None:
         self._active_key = None
-        self.panel.set_content(page_title, render_page_overview_html(page_title, specs))
+        self.panel.set_content(
+            page_title, render_page_overview_html(page_title, specs, is_popover=True)
+        )
         self._position_near(anchor)
         self.show()
 

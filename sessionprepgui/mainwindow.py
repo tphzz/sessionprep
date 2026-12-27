@@ -28,6 +28,7 @@ from sessionpreplib.config import ConfigChangeImpact, classify_structured_config
 from sessionpreplib.models import VALID_GAIN_STAGING_MODES
 
 from .detail.playback import PlaybackController
+from .help_window import HelpWindowStore
 from .log import dbg
 from .progress import ProgressCoordinator
 from .settings import DEFAULT_SCALE_FACTOR, build_defaults, load_config, save_config
@@ -130,6 +131,7 @@ class SessionPrepWindow(QMainWindow):
         dbg(f"load_config: {(time.perf_counter() - t0) * 1000:.1f} ms")
         self._state = WorkspaceState(self, config=loaded_config)
         self._state.recursive_scan = loaded_config.get("app", {}).get("recursive_scan", False)
+        self._help_store = HelpWindowStore.from_config(self._state.config, persist_to_disk=True)
 
         self._pt_utils_window: Any = None
         self._log_viewer_window: Any = None
@@ -682,6 +684,9 @@ class SessionPrepWindow(QMainWindow):
         freq_scale = self._state.config.get("app", {}).get("spectrogram_freq_scale", "log")
         self._phase2_page.wf_panel.set_spec_freq_scale(freq_scale, emit=False)
         self._detail_ctrl.set_phase_active(self._active_phase == _PHASE_ANALYSIS)
+        self._phase2_page.set_phase_active(self._active_phase == _PHASE_ANALYSIS)
+        if self._config_ctrl is not None:
+            self._config_ctrl.set_phase_active(self._active_phase == _PHASE_ANALYSIS)
         self._phase2_ready = True
         self._refresh_report_browser_fonts()
         dbg(f"_ensure_phase2: {(time.perf_counter() - t0) * 1000:.1f} ms")
@@ -697,6 +702,7 @@ class SessionPrepWindow(QMainWindow):
             self._detector_help = detector_help_map()
         invert_scroll = self._state.config.get("app", {}).get("invert_scroll", "default")
         self._phase2_page = Phase2Page(self._detector_help, invert_scroll=invert_scroll, parent=self)
+        self._phase2_page.file_report_pane.set_help_store(self._help_store, window_parent=self)
         self.register_phase_progress_layout(_PHASE_ANALYSIS, self._phase2_page.main_layout)
 
         self._groups_ctrl = GroupsController(
@@ -716,6 +722,8 @@ class SessionPrepWindow(QMainWindow):
             on_is_repair_pending_or_running=lambda: (
                 self._analysis_ctrl.is_repair_pending_or_running() if self._analysis_ctrl else False
             ),
+            help_store=self._help_store,
+            window_parent=self,
             parent=self,
         )
         self._phase2_page.add_config_tab(self._config_ctrl.page)
@@ -1273,6 +1281,10 @@ class SessionPrepWindow(QMainWindow):
         self._topology_ctrl.set_phase_active(index == _PHASE_TOPOLOGY)
         if self._detail_ctrl is not None:
             self._detail_ctrl.set_phase_active(index == _PHASE_ANALYSIS)
+        if self._phase2_page is not None:
+            self._phase2_page.set_phase_active(index == _PHASE_ANALYSIS)
+        if self._config_ctrl is not None:
+            self._config_ctrl.set_phase_active(index == _PHASE_ANALYSIS)
         if self._daw_ctrl is not None:
             self._daw_ctrl.strip_ctrl.set_phase_active(index == _PHASE_SETUP)
             self._daw_ctrl.signal_flow_ctrl.set_phase_active(index == _PHASE_SETUP, trigger=False)
@@ -1347,6 +1359,12 @@ class SessionPrepWindow(QMainWindow):
         """Jump from Phase 3's read-only summary bar to Phase 2 › Config › Pro Tools."""
         self._open_daw_session_config("Pro Tools")
 
+    def _set_help_modal_suspended(self, suspended: bool) -> None:
+        if self._phase2_page is not None:
+            self._phase2_page.set_modal_suspended(suspended)
+        if self._config_ctrl is not None:
+            self._config_ctrl.set_modal_suspended(suspended)
+
     @Slot()
     def _on_preferences(self, initial_preset_section: Any = None) -> None:
         from .prefs import PreferencesDialog
@@ -1361,12 +1379,24 @@ class SessionPrepWindow(QMainWindow):
         )
 
         section = initial_preset_section if isinstance(initial_preset_section, str) else None
-        dlg = PreferencesDialog(self._state.config, parent=self, initial_preset_section=section)
-        dlg.exec()
+        self._set_help_modal_suspended(True)
+        try:
+            dlg = PreferencesDialog(
+                self._state.config,
+                parent=self,
+                initial_preset_section=section,
+                help_store=self._help_store,
+            )
+            dlg.exec()
+        finally:
+            self._set_help_modal_suspended(False)
         if not dlg.saved:
             return
 
+        old_state_config = self._state.config
         self._state.config = dlg.result_config()
+        self._help_store.unregister_live_config(old_state_config)
+        self._help_store.register_live_config(self._state.config)
         save_config(self._state.config)
         if self._state.session is not None:
             name = dlg.preset_name_after_save(self._state.active_config_preset_name)
@@ -1550,6 +1580,10 @@ class SessionPrepWindow(QMainWindow):
             self._daw_ctrl.dispose()
         if self._detail_ctrl is not None:
             self._detail_ctrl.dispose()
+        if self._phase2_page is not None:
+            self._phase2_page.file_report_pane.dispose()
+        if self._config_ctrl is not None:
+            self._config_ctrl.dispose()
 
         for worker in self.findChildren(QThread):
             if isValid(worker) and worker.isRunning():

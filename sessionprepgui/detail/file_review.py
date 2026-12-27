@@ -11,6 +11,7 @@ from .repair_options import track_repair_options
 
 class FileReviewPane(QStackedWidget):
     processingFocusRequested = Signal(str)
+    reviewModeChanged = Signal(bool)
 
     def __init__(self, findings, parent=None):
         super().__init__(parent)
@@ -57,7 +58,12 @@ class FileReviewPane(QStackedWidget):
             self._help_position = self.findings.capture_help_position()
         self._opener = detector
         self.editor.show_track(track, session, detector, options)
+        was_findings = self.currentWidget() is self.findings
         self.setCurrentWidget(self.scroll)
+        if was_findings:
+            if hasattr(self.findings, "set_in_repair_editor"):
+                self.findings.set_in_repair_editor(True)
+            self.reviewModeChanged.emit(True)
         self.editor.set_viewport_width(self.scroll.viewport().width())
         self.scroll.verticalScrollBar().setValue(0)
         self.editor.back_button.setFocus(Qt.OtherFocusReason)
@@ -70,10 +76,15 @@ class FileReviewPane(QStackedWidget):
             self._show_findings()
 
     def _show_findings(self):
+        was_editor = self.currentWidget() is self.scroll
         self._back.setEnabled(False)
         self.editor.track = self.editor.session = None
         self._reading_anchor = self._help_position = self._opener = None
         self.setCurrentWidget(self.findings)
+        if was_editor:
+            if hasattr(self.findings, "set_in_repair_editor"):
+                self.findings.set_in_repair_editor(False)
+            self.reviewModeChanged.emit(False)
 
     def _keyboard_back(self):
         if QApplication.activePopupWidget() is None:

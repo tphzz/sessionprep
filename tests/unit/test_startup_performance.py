@@ -202,7 +202,14 @@ def test_preferences_save_from_phase1_does_not_materialize_disabled_phases(
         saved_configs: list[dict[str, Any]] = []
 
         class _FakePrefsDialog:
-            def __init__(self, _cfg: Any, *, parent: Any = None, initial_preset_section: Any = None) -> None:
+            def __init__(
+                self,
+                _cfg: Any,
+                *,
+                parent: Any = None,
+                initial_preset_section: Any = None,
+                help_store: Any = None,
+            ) -> None:
                 self.saved = True
 
             def exec(self) -> int:

@@ -73,6 +73,10 @@ _APP_DEFAULTS: dict[str, Any] = {
     "default_project_dir": "",
     "invert_scroll": "default",
     "monitor_pan_law_db": DEFAULT_MONITOR_PAN_LAW,
+    "setting_help_detached": False,
+    "setting_help_geometry": None,
+    "detector_help_detached": False,
+    "detector_help_geometry": None,
     "active_config_preset": "Default",
     "active_group_preset": "Default",
     "active_protools_track_height_preset": "Default",
@@ -457,6 +461,72 @@ def save_config(config: dict[str, Any]) -> str:
     return path
 
 
+_HELP_APP_KEYS = frozenset({
+    "setting_help_detached",
+    "setting_help_geometry",
+    "detector_help_detached",
+    "detector_help_geometry",
+})
+
+
+def sanitize_window_rect(raw: Any) -> list[int] | None:
+    """Validate a persisted ``[x, y, w, h]`` window geometry list, returning ``None`` if malformed."""
+    if not isinstance(raw, (list, tuple)) or len(raw) != 4:
+        return None
+    out: list[int] = []
+    for item in raw:
+        if isinstance(item, bool) or not isinstance(item, (int, float)):
+            return None
+        fval = float(item)
+        if fval != fval or abs(fval) > 100_000:  # NaN / Inf / absurd guard
+            return None
+        out.append(int(round(fval)))
+    if out[2] <= 0 or out[3] <= 0:
+        return None
+    return out
+
+
+def update_app_ui_preferences(updates: dict[str, Any]) -> None:
+    """Orthogonally persist UI-only ``app`` keys (e.g. Help detach/geometry) to disk.
+
+    Never overwrites unrelated unsaved Preferences edits or creates corrupt files.
+    """
+    filtered: dict[str, Any] = {}
+    for k, v in updates.items():
+        if k not in _HELP_APP_KEYS:
+            continue
+        if k.endswith("_detached"):
+            filtered[k] = bool(v)
+        else:
+            filtered[k] = sanitize_window_rect(v)
+    if not filtered:
+        return
+    path = config_path()
+    try:
+        data: dict[str, Any]
+        if os.path.isfile(path):
+            with open(path, encoding="utf-8") as f:
+                loaded = json.load(f)
+            data = loaded if isinstance(loaded, dict) else build_defaults()
+        else:
+            data = build_defaults()
+        app_section = data.setdefault("app", {})
+        if not isinstance(app_section, dict):
+            app_section = {}
+            data["app"] = app_section
+        if all(app_section.get(k) == v for k, v in filtered.items()):
+            return
+        app_section.update(filtered)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp_path = f"{path}.tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=4, ensure_ascii=False)
+            f.write("\n")
+        os.replace(tmp_path, path)
+    except (OSError, ValueError) as exc:
+        log.warning("Could not persist Help UI preferences: %s", exc)
+
+
 # ---------------------------------------------------------------------------
 # Internal helpers
 # ---------------------------------------------------------------------------
@@ -487,6 +557,10 @@ def _merge_structured(
         )
         if app_defaults.get("spectrogram_freq_scale") not in VALID_FREQ_SCALES:
             app_defaults["spectrogram_freq_scale"] = DEFAULT_FREQ_SCALE
+        for det_key in ("setting_help_detached", "detector_help_detached"):
+            app_defaults[det_key] = bool(app_defaults.get(det_key, False))
+        for geom_key in ("setting_help_geometry", "detector_help_geometry"):
+            app_defaults[geom_key] = sanitize_window_rect(app_defaults.get(geom_key))
 
     # -- colors: replace wholesale --
     if "colors" in overrides and isinstance(overrides["colors"], list):
