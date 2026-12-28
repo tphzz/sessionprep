@@ -39,6 +39,21 @@ _MIN_TICK_SPACING: int = 18
 log = logging.getLogger(__name__)
 
 
+_BG_COLOR = QColor(COLORS["bg"])
+
+
+def _blend_opaque(color: QColor, bg: QColor, alpha: int) -> QColor:
+    """Pre-blend *color* at *alpha* (0..255) over *bg* into an opaque QColor."""
+    a = alpha / 255.0
+    inv = 1.0 - a
+    return QColor(
+        round(color.red() * a + bg.red() * inv),
+        round(color.green() * a + bg.green() * inv),
+        round(color.blue() * a + bg.blue() * inv),
+        255,
+    )
+
+
 def _visible_lane_range(nch: int, lane_h: float, draw_h: int, vscroll_px: int) -> tuple[int, int]:
     """Return half-open channel index range ``[first, last)`` intersecting ``[0, draw_h)``."""
     if nch <= 0 or lane_h <= 0.0 or draw_h <= 0:
@@ -442,24 +457,19 @@ class WaveformRenderer:
         scale = (lane_h / 2.0) * WAVEFORM_AMPLITUDE_FILL * ctx.vscale
         mins, maxs = peaks
         n_pts = len(mins)
-        xs = np.arange(n_pts, dtype=np.float64) + ctx.x0
-        ys_top = mid_y - maxs * scale
-        ys_bot = mid_y - mins * scale
-        env_x = np.concatenate([xs, xs[::-1]])
-        env_y = np.concatenate([ys_top, ys_bot[::-1]])
-        env_poly = QPolygonF([QPointF(env_x[i], env_y[i]) for i in range(len(env_x))])
+        xs = (np.arange(n_pts, dtype=np.float64) + ctx.x0).tolist()
+        top_pts = list(map(QPointF, xs, (mid_y - maxs * scale).tolist()))
+        bot_pts = list(map(QPointF, xs, (mid_y - mins * scale).tolist()))
+        env_poly = QPolygonF(top_pts + bot_pts[::-1])
 
         grad = QLinearGradient(0, y_off, 0, y_off + lane_h)
-        color_edge, color_mid = QColor(color), QColor(color)
-        color_edge.setAlpha(30)
-        color_mid.setAlpha(140)
+        color_edge = _blend_opaque(color, _BG_COLOR, 30)
+        color_mid = _blend_opaque(color, _BG_COLOR, 140)
         grad.setColorAt(0.0, color_edge)
         grad.setColorAt(0.5, color_mid)
         grad.setColorAt(1.0, color_edge)
 
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(COLORS["bg"]))
-        painter.drawPolygon(env_poly)
         painter.setBrush(grad)
         painter.drawPolygon(env_poly)
 
@@ -467,8 +477,8 @@ class WaveformRenderer:
         outline.setAlpha(max(100, min(200, int(200 - spp * 0.1))))
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.setPen(QPen(outline, ctx.wf_line_width))
-        painter.drawPolyline(QPolygonF([QPointF(xs[i], ys_top[i]) for i in range(n_pts)]))
-        painter.drawPolyline(QPolygonF([QPointF(xs[i], ys_bot[i]) for i in range(n_pts)]))
+        painter.drawPolyline(QPolygonF(top_pts))
+        painter.drawPolyline(QPolygonF(bot_pts))
 
     def _draw_waveform_channels(
         self,

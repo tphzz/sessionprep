@@ -11,6 +11,7 @@ from shiboken6 import isValid
 from sessionpreplib.audio import get_window_samples
 from ..state import WorkspaceState
 from ..waveform.compute import WaveformLoadWorker
+from ..waveform.peakcache import peak_source_key
 
 if TYPE_CHECKING:
     from ..waveform.panel import WaveformPanel
@@ -77,6 +78,7 @@ class RepairPreview(QObject):
         self.pending = False
         self.preserve_view = False
         self.displayed = False
+        self._peak_preview_active = False
         self._streaming_view_initialized = False
         self._streaming_last_frac = -1.0
         self.cache: OrderedDict[tuple[Any, ...], Any] = OrderedDict()
@@ -141,12 +143,35 @@ class RepairPreview(QObject):
             detail.waveform_context_generation = None
             detail.update_time_label(0)
         detail.waveform_unavailable_generation = None
+        self._peak_preview_active = False if refresh else self._try_show_peak_preview(track)
         detail.refresh_waveform_issues()
         self.request()
+
+    def _try_show_peak_preview(self, track: Any) -> bool:
+        """Render cached mipmap peaks immediately while full audio loads off-thread."""
+        if (
+            self.displayed
+            or self.panel.corrected
+            or self._is_track_repair_pending(track.filename)
+            or self.panel.waveform._display_mode == "spectrogram"
+            or getattr(track, "status", None) != "OK"
+        ):
+            return False
+        key = peak_source_key(getattr(track, "filepath", None))
+        peak_data = self._state.peak_cache.get(key) if key else None
+        if peak_data is None:
+            return False
+        ready = self.panel.waveform.set_preview_mode(
+            track.channels, track.total_samples, track.samplerate, peak_data
+        )
+        if ready:
+            self._get_detail_ctrl().waveform_context_generation = self._file_report.context_generation
+        return bool(ready)
 
     def clear_material(self) -> None:
         self.generation += 1
         self.pending = False
+        self._peak_preview_active = False
         if self.worker is not None:
             self.worker.cancel()
         self.audition = None
@@ -209,7 +234,9 @@ class RepairPreview(QObject):
         self.generation += 1
         self.pending = True
         self.preserve_view = self.displayed
-        if update_plot:
+        if self.panel.corrected or self.panel.waveform._display_mode == "spectrogram":
+            self._peak_preview_active = False
+        if update_plot and not (self._peak_preview_active and not self.displayed):
             self.panel.waveform.set_loading(True, preserve_view=self.preserve_view)
         if self.audition is None:
             self.panel.set_preview_notice()
@@ -398,6 +425,7 @@ class RepairPreview(QObject):
         self.cache.move_to_end(worker.key)
         while len(self.cache) > self._CACHE_MAX_ENTRIES:
             self.cache.popitem(last=False)
+        self._peak_preview_active = False
         self._get_detail_ctrl().on_waveform_loaded(result, self.track, preserve_view=preserve)
         self.displayed = True
 
@@ -416,6 +444,7 @@ class RepairPreview(QObject):
         self.panel.set_spectrogram_progress(None)
         if detail_ctrl.is_phase_active():
             self._playback.stop()
+        self._peak_preview_active = False
         self.panel.waveform.set_unavailable()
         detail_ctrl.pending_detector_visualization = None
         detail_ctrl.waveform_context_generation = None

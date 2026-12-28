@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -39,7 +39,14 @@ from ..theme import (
 from ..widgets import BatchComboBox, BatchToolButton, TableCellDoubleSpinBox
 from . import group_utils
 from .table_layout import TRACK_TABLE_RIGHT_MIN_WIDTH, apply_track_table_layout
-from .table_widgets import AnalysisCellLabel, TrackCol, _PAGE_TABS, _SortableItem, _make_analysis_cell
+from .table_widgets import (
+    AnalysisCellLabel,
+    TrackCol,
+    _PAGE_TABS,
+    _PHASE_SETUP,
+    _SortableItem,
+    _make_analysis_cell,
+)
 
 if TYPE_CHECKING:
     from PySide6.QtWidgets import QSplitter, QStackedWidget, QTabWidget
@@ -192,10 +199,35 @@ class TrackTableController(QObject):
         self._on_is_repair_running = on_is_repair_running
 
         self.batch_filenames: set[str] = set()
+        self._setup_table_dirty: bool = False
+        self._file_tab_refresh_seq: int = 0
+        self._mode_refresh_seq: int = 0
 
     def bind_setup_table(self, table: _SetupDragTable) -> None:
         """Attach Phase 3's setup table after lazy Phase 3 materialization."""
         self._setup_table = table
+
+    def mark_setup_table_dirty(self) -> None:
+        """Mark Phase 3's setup table for deferred refresh on next Phase 3 entry."""
+        self._setup_table_dirty = True
+
+    def clear_setup_table_dirty(self) -> None:
+        """Clear any pending deferred Phase 3 setup-table refresh flag."""
+        self._setup_table_dirty = False
+
+    @Slot()
+    def request_setup_table_refresh(self) -> None:
+        """Refresh Phase 3's setup table immediately if Phase 3 is active, else defer."""
+        current_phase = getattr(self._shell, "current_phase", None)
+        if self._setup_table is not None and callable(current_phase) and current_phase() == _PHASE_SETUP:
+            self.populate_setup_table()
+        else:
+            self._setup_table_dirty = True
+
+    def flush_setup_table_if_dirty(self) -> None:
+        """Populate Phase 3's setup table if any Phase 2 changes were deferred."""
+        if self._setup_table_dirty:
+            self.populate_setup_table()
 
     # ── Track selection & row lookup ─────────────────────────────────────
 
@@ -259,7 +291,14 @@ class TrackTableController(QObject):
             if isinstance(w, AnalysisCellLabel):
                 w.set_selected(row in selected_rows)
 
-    def set_analysis_cell(self, row: int, track: Any, detectors: Any = None) -> None:
+    def set_analysis_cell(
+        self,
+        row: int,
+        track: Any,
+        detectors: Any = None,
+        *,
+        defer_style: bool = False,
+    ) -> None:
         session = self._state.session
         triage_map = session.detection_triage if session is not None else None
         config = session.config if session is not None else None
@@ -269,18 +308,16 @@ class TrackTableController(QObject):
             track, detectors, triage_map, config=config
         )
         tooltip = track_analysis_tooltip(track, detectors, triage_map, config=config)
-        lbl, item = _make_analysis_cell(html, sort_key, tooltip)
+        lbl, item = _make_analysis_cell(html, sort_key, tooltip, defer_style=defer_style)
         if prev_bg is not None and prev_bg.style() != Qt.BrushStyle.NoBrush:
             item.setBackground(prev_bg)
-            c = prev_bg.color()
-            lbl.setProperty("_base_ss", lbl.styleSheet())
-            trimmed = lbl.styleSheet().rstrip().rstrip("}").rstrip()
-            lbl.setStyleSheet(f"{trimmed} background-color: rgb({c.red()}, {c.green()}, {c.blue()}); }}")
+            if not defer_style:
+                c = prev_bg.color()
+                lbl.setProperty("_base_ss", lbl.styleSheet())
+                trimmed = lbl.styleSheet().rstrip().rstrip("}").rstrip()
+                lbl.setStyleSheet(f"{trimmed} background-color: rgb({c.red()}, {c.green()}, {c.blue()}); }}")
         self._track_table.setItem(row, TrackCol.ANALYSIS, item)
         self._track_table.setCellWidget(row, TrackCol.ANALYSIS, lbl)
-        sel_model = self._track_table.selectionModel()
-        if sel_model is not None and sel_model.hasSelection():
-            lbl.set_selected(any(idx.row() == row for idx in sel_model.selectedRows()), force=True)
 
     def find_table_row(self, filename: str) -> int:
         for row in range(self._track_table.rowCount()):
@@ -343,7 +380,7 @@ class TrackTableController(QObject):
         ch_item.setForeground(QColor(COLORS["metadata"]))
         self._track_table.setItem(row, TrackCol.CHANNELS, ch_item)
 
-        self.set_analysis_cell(row, track, detectors)
+        self.set_analysis_cell(row, track, detectors, defer_style=(track.status == "OK"))
 
         pr = track.processor_results.get("bimodal_normalize") if track.processor_results else None
         if track.status != "OK":
@@ -422,6 +459,7 @@ class TrackTableController(QObject):
         table = self._setup_table
         if not session or table is None:
             return
+        self._setup_table_dirty = False
         self.setup_table_populating_changed.emit(True)
         table.setSortingEnabled(False)
         try:
@@ -571,17 +609,21 @@ class TrackTableController(QObject):
         if not defer_style and combo.styleSheet() != css:
             combo.setStyleSheet(css)
 
-    def _populate_mode_combo_items(
+    def _sync_mode_combo_items(
         self,
         combo: BatchComboBox,
         track: Any,
         pr: Any,
         *,
         defer_style: bool = False,
-    ) -> str:
-        """Populate/update *combo* items in place and return the displayed Gain Mode label."""
+    ) -> tuple[str, bool]:
+        """Update *combo* items only when its rendered mode state changed."""
         label, override, color_hex, tooltip = _mode_display_info(track, pr)
         gs_off = self._gain_staging_is_off()
+        state = (gs_off, override, label, color_hex, tooltip)
+        if combo.property("_mode_render_state") == state and combo.count() > 0:
+            combo.setProperty("track_filename", track.filename)
+            return label, False
         selected_idx = 0
         marker = change_marker_icon()
         with QSignalBlocker(combo):
@@ -602,8 +644,21 @@ class TrackTableController(QObject):
                 combo.setCurrentIndex(selected_idx)
         combo.setEnabled(not gs_off)
         combo.setProperty("track_filename", track.filename)
+        combo.setProperty("_mode_render_state", state)
         combo.setToolTip(tooltip)
         self.style_classification_combo(combo, color_hex, defer_style=defer_style)
+        return label, True
+
+    def _populate_mode_combo_items(
+        self,
+        combo: BatchComboBox,
+        track: Any,
+        pr: Any,
+        *,
+        defer_style: bool = False,
+    ) -> str:
+        """Populate/update *combo* items in place and return the displayed Gain Mode label."""
+        label, _changed = self._sync_mode_combo_items(combo, track, pr, defer_style=defer_style)
         return label
 
     def replace_classification_combo(
@@ -653,9 +708,15 @@ class TrackTableController(QObject):
             if track.classification_override == new_override:
                 return
             track.classification_override = new_override
-            self.recalculate_processor(track)
-            self.update_track_row(fname)
-            self.refresh_file_tab(track)
+            mode_seq = self._mode_refresh_seq
+            file_seq = self._file_tab_refresh_seq
+            synced = self.recalculate_processor(track)
+            if not synced or self._mode_refresh_seq == mode_seq:
+                self.update_track_row(fname)
+            else:
+                self.update_track_analysis_cell(fname)
+            if self._file_tab_refresh_seq == file_seq:
+                self.refresh_file_tab(track)
         self.prepare_stale_requested.emit()
 
     def on_gain_changed(self, value: float, spin: Any = None) -> None:
@@ -677,6 +738,7 @@ class TrackTableController(QObject):
             pr.data["gain_db_individual"] = float(value)
             update_post_gain_metrics(pr, track, float(value), allow_disk_reload=False)
             needs_tp_hydration = bool(pr.data.get("true_peak_unverified"))
+        file_seq = self._file_tab_refresh_seq
         self.linked_group_levels_requested.emit()
         if needs_tp_hydration or (self._on_is_repair_running is not None and self._on_is_repair_running()):
             self.repair_plan_requested.emit([track], False)
@@ -689,7 +751,11 @@ class TrackTableController(QObject):
                 effective = float(pr.gain_db) if pr else float(value)
                 gain_sort.setText(f"{effective:+.1f}")
                 gain_sort._sort_key = effective
-        if self._state.current_track and self._state.current_track.filename == fname:
+        if (
+            self._file_tab_refresh_seq == file_seq
+            and self._state.current_track
+            and self._state.current_track.filename == fname
+        ):
             self.file_report_refresh_requested.emit(track)
 
     def sync_gain_spinboxes(self, session: Any) -> None:
@@ -986,14 +1052,14 @@ class TrackTableController(QObject):
         self._track_table.setSortingEnabled(True)
         self._track_table.restore_selection(self.batch_filenames)
         self.batch_filenames = set()
-        self.populate_setup_table()
+        self.request_setup_table_refresh()
         if self._state.current_track:
             self.refresh_file_tab(self._state.current_track)
 
-    def recalculate_processor(self, track: Any) -> None:
+    def recalculate_processor(self, track: Any) -> bool:
         session = self._state.session
         if not session or not session.processors:
-            return
+            return False
         if (
             track.audio_data is None
             or track.repair_recipe.active
@@ -1002,12 +1068,46 @@ class TrackTableController(QObject):
             or (self._on_is_repair_running is not None and self._on_is_repair_running())
         ):
             self.repair_plan_requested.emit([track], False)
-            return
+            return False
         for proc in session.processors:
             result = proc.process(track)
             result.data["gain_db_individual"] = result.gain_db
             track.processor_results[proc.id] = result
         self.linked_group_levels_requested.emit()
+        return True
+
+    def _sync_gain_and_anchor_cells(
+        self,
+        row: int,
+        track: Any,
+        pr: Any,
+        *,
+        gs_off: bool,
+    ) -> None:
+        gain_val = 0.0 if gs_off else (pr.gain_db if pr else (track.manual_gain_db or 0.0))
+        is_skip = (track.classification_override == "Skip") or (pr is not None and pr.classification == "Skip")
+        want_enabled = not gs_off and not is_skip
+        spin = self._track_table.cellWidget(row, TrackCol.GAIN)
+        if isinstance(spin, QDoubleSpinBox):
+            if abs(spin.value() - gain_val) > 1e-9:
+                with QSignalBlocker(spin):
+                    spin.setValue(gain_val)
+            if spin.isEnabled() != want_enabled:
+                spin.setEnabled(want_enabled)
+            apply_gain_spinbox_tooltip(spin, pr, gs_off=gs_off)
+        gain_sort = self._track_table.item(row, TrackCol.GAIN)
+        if isinstance(gain_sort, _SortableItem):
+            text = (
+                f"{gain_val:+.1f}"
+                if isinstance(spin, QDoubleSpinBox)
+                else (f"{gain_val:+.1f} dB" if pr or track.manual_gain_db is not None else "")
+            )
+            if gain_sort.text() != text:
+                gain_sort.setText(text)
+            gain_sort._sort_key = gain_val
+        anchor_w = self._track_table.cellWidget(row, TrackCol.ANCHOR)
+        if isinstance(anchor_w, QComboBox) and anchor_w.isEnabled() != (not gs_off):
+            anchor_w.setEnabled(not gs_off)
 
     @Slot()
     def refresh_mode_column(self) -> None:
@@ -1015,93 +1115,100 @@ class TrackTableController(QObject):
         session = self._state.session
         if not session:
             return
+        self._mode_refresh_seq += 1
         gs_off = self._gain_staging_is_off()
         track_map = {t.filename: t for t in session.tracks}
+        gcm = group_utils.group_color_map(self._state)
         sorting = self._track_table.isSortingEnabled()
         self._track_table.setSortingEnabled(False)
-        for row in range(self._track_table.rowCount()):
-            fname_item = self._track_table.item(row, TrackCol.FILE)
-            track = track_map.get(fname_item.text()) if fname_item else None
-            if not track or track.status != "OK":
-                continue
-            pr = track.processor_results.get("bimodal_normalize")
-            if not pr or pr.classification == "Silent":
-                continue
+        try:
+            with self._track_table.batch_update():
+                for row in range(self._track_table.rowCount()):
+                    fname_item = self._track_table.item(row, TrackCol.FILE)
+                    track = track_map.get(fname_item.text()) if fname_item else None
+                    if not track or track.status != "OK":
+                        continue
+                    pr = track.processor_results.get("bimodal_normalize")
+                    if not pr:
+                        continue
+                    if pr.classification == "Silent":
+                        self._sync_gain_and_anchor_cells(row, track, pr, gs_off=gs_off)
+                        continue
+                    existing = self._track_table.cellWidget(row, TrackCol.CLASSIFICATION)
+                    if isinstance(existing, BatchComboBox):
+                        label, mode_changed = self._sync_mode_combo_items(existing, track, pr, defer_style=True)
+                    else:
+                        self.replace_classification_combo(row, track, pr, defer_style=True)
+                        label, _, _, _ = _mode_display_info(track, pr)
+                        mode_changed = True
+                    sort_item = self._track_table.item(row, TrackCol.CLASSIFICATION)
+                    if isinstance(sort_item, _SortableItem) and sort_item.text() != label:
+                        sort_item.setText(label)
+                        sort_item._sort_key = label.lower()
+                    self._sync_gain_and_anchor_cells(row, track, pr, gs_off=gs_off)
+                    if mode_changed:
+                        group_utils.apply_row_group_color(self._track_table, self._state, row, track.group, gcm)
+        finally:
+            self._track_table.setSortingEnabled(sorting)
+
+    def _update_single_track_row(
+        self,
+        row: int,
+        track: Any,
+        detectors: Any,
+        *,
+        gs_off: bool,
+        gcm: dict[str, str],
+    ) -> None:
+        self.set_analysis_cell(row, track, detectors, defer_style=(track.status == "OK"))
+        pr = track.processor_results.get("bimodal_normalize")
+        self._sync_gain_and_anchor_cells(row, track, pr, gs_off=gs_off)
+        if pr is not None and pr.classification != "Silent":
             existing = self._track_table.cellWidget(row, TrackCol.CLASSIFICATION)
             if isinstance(existing, BatchComboBox):
-                label = self._populate_mode_combo_items(existing, track, pr, defer_style=True)
+                label, _changed = self._sync_mode_combo_items(existing, track, pr, defer_style=True)
             else:
                 self.replace_classification_combo(row, track, pr, defer_style=True)
-                label, _, _, _ = _mode_display_info(track, pr)
+                label, _override, _color, _tip = _mode_display_info(track, pr)
             sort_item = self._track_table.item(row, TrackCol.CLASSIFICATION)
             if isinstance(sort_item, _SortableItem):
                 sort_item.setText(label)
                 sort_item._sort_key = label.lower()
-            is_skip = (track.classification_override == "Skip") or (pr.classification == "Skip")
-            gain_val = 0.0 if gs_off else pr.gain_db
-            spin = self._track_table.cellWidget(row, TrackCol.GAIN)
-            if isinstance(spin, QDoubleSpinBox):
-                spin.blockSignals(True)
-                spin.setValue(gain_val)
-                spin.setEnabled(not gs_off and not is_skip)
-                spin.blockSignals(False)
-                apply_gain_spinbox_tooltip(spin, pr, gs_off=gs_off)
-            gain_sort = self._track_table.item(row, TrackCol.GAIN)
-            if isinstance(gain_sort, _SortableItem):
-                gain_sort.setText(f"{gain_val:+.1f}")
-                gain_sort._sort_key = gain_val
-            anchor_w = self._track_table.cellWidget(row, TrackCol.ANCHOR)
-            if isinstance(anchor_w, QComboBox):
-                anchor_w.setEnabled(not gs_off)
-            group_utils.apply_row_group_color(self._track_table, self._state, row, track.group)
-        self._track_table.setSortingEnabled(sorting)
+        group_utils.apply_row_group_color(self._track_table, self._state, row, track.group, gcm)
+
+    def update_track_rows(self, filenames: Iterable[str]) -> None:
+        """Batch-update Phase 2 table rows for *filenames* with one column fit and setup-table sync."""
+        session = self._state.session
+        targets = set(filenames)
+        if not session or not targets:
+            return
+        track_map = {t.filename: t for t in session.tracks if t.filename in targets}
+        if not track_map:
+            return
+        row_map: dict[str, int] = {}
+        for row in range(self._track_table.rowCount()):
+            item = self._track_table.item(row, TrackCol.FILE)
+            if item is not None and item.text() in track_map:
+                row_map[item.text()] = row
+        if not row_map:
+            return
+        gs_off = self._gain_staging_is_off()
+        gcm = group_utils.group_color_map(self._state)
+        sorting = self._track_table.isSortingEnabled()
+        self._track_table.setSortingEnabled(False)
+        try:
+            with self._track_table.batch_update():
+                for fname, row in row_map.items():
+                    self._update_single_track_row(
+                        row, track_map[fname], session.detectors, gs_off=gs_off, gcm=gcm
+                    )
+        finally:
+            self._track_table.setSortingEnabled(sorting)
+        self.ensure_analysis_column_fits()
+        self.request_setup_table_refresh()
 
     def update_track_row(self, filename: str) -> None:
-        session = self._state.session
-        if not session:
-            return
-        track = next((t for t in session.tracks if t.filename == filename), None)
-        row = self.find_table_row(filename) if track else -1
-        if not track or row < 0:
-            return
-
-        self.set_analysis_cell(row, track, session.detectors)
-
-        gs_off = self._gain_staging_is_off()
-        pr = track.processor_results.get("bimodal_normalize")
-        new_gain = 0.0 if gs_off else (pr.gain_db if pr else (track.manual_gain_db or 0.0))
-        is_skip = (track.classification_override == "Skip") or (pr is not None and pr.classification == "Skip")
-
-        spin = self._track_table.cellWidget(row, TrackCol.GAIN)
-        if isinstance(spin, QDoubleSpinBox):
-            spin.blockSignals(True)
-            spin.setValue(new_gain)
-            spin.setEnabled(not gs_off and not is_skip)
-            spin.blockSignals(False)
-            apply_gain_spinbox_tooltip(spin, pr, gs_off=gs_off)
-        anchor_w = self._track_table.cellWidget(row, TrackCol.ANCHOR)
-        if isinstance(anchor_w, QComboBox):
-            anchor_w.setEnabled(not gs_off)
-        gain_sort = self._track_table.item(row, TrackCol.GAIN)
-        if isinstance(gain_sort, _SortableItem):
-            gain_sort.setText(
-                f"{new_gain:+.1f}"
-                if isinstance(spin, QDoubleSpinBox)
-                else (f"{new_gain:+.1f} dB" if pr or track.manual_gain_db is not None else "")
-            )
-            gain_sort._sort_key = new_gain
-
-        if pr is not None and pr.classification != "Silent":
-            label, _override, _color, _tip = _mode_display_info(track, pr)
-            self.replace_classification_combo(row, track, pr)
-            sort_item = self._track_table.item(row, TrackCol.CLASSIFICATION)
-            if isinstance(sort_item, _SortableItem):
-                sort_item.setText(label)
-                sort_item._sort_key = label.lower()
-
-        self.ensure_analysis_column_fits()
-        group_utils.apply_row_group_color(self._track_table, self._state, row, track.group)
-        self.populate_setup_table()
+        self.update_track_rows((filename,))
 
     def update_track_analysis_cell(self, filename: str) -> None:
         """Update only the Analysis column badge for *filename* in place without rebuilding widgets."""
@@ -1162,6 +1269,7 @@ class TrackTableController(QObject):
     def refresh_file_tab(self, track: Any) -> None:
         if not self._state.current_track or self._state.current_track.filename != track.filename:
             return
+        self._file_tab_refresh_seq += 1
         self.file_report_refresh_requested.emit(track)
         self.waveform_issues_refresh_requested.emit()
 

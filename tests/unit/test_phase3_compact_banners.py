@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 
 import pytest
@@ -26,8 +25,6 @@ from sessionprepgui.daw.banners import (
 )
 from sessionprepgui.daw.page import SessionAssemblyPage
 from tests.unit.qt_helpers import dispose_window
-
-os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 
 @pytest.fixture(scope="module")

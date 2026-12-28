@@ -321,7 +321,11 @@ class SessionAssemblyController(QObject):
     def on_prepare_state_changed(self) -> None:
         """Refresh Phase 3 controls, routing cues, summary, and Strip Silence cache on Prepare state change."""
         self.update_lifecycle_buttons()
-        if self._state.session is not None and self._state.session.transfer_manifest:
+        if (
+            self._shell.current_phase() == _PHASE_SETUP
+            and self._state.session is not None
+            and self._state.session.transfer_manifest
+        ):
             self.populate_folder_tree()
             self._refresh_active_daw_summary_text()
         self.signal_flow_ctrl.mark_stale(all_daws=True, reason="track_gains")
@@ -921,10 +925,7 @@ class SessionAssemblyController(QObject):
             self.signal_flow_ctrl.flush_deferred_render()
             if self.signal_flow_ctrl.current_topology is None:
                 self.sync_protools_ui_mode()
-                if (
-                    self.signal_flow_ctrl.active_daw_mode() in ("reaper", "logic", "studiopro", "cubase", "ardour")
-                    or bool(getattr(self._state.active_daw_processor, "is_blank_project", False))
-                ) and self._state.session.transfer_manifest:
+                if self._state.session.transfer_manifest:
                     self.populate_folder_tree()
             elif self._state.session.transfer_manifest:
                 if getattr(self._state.active_daw_processor, "is_blank_project", False):

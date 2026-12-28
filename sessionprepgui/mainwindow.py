@@ -978,7 +978,7 @@ class SessionPrepWindow(QMainWindow):
         )
         self._table_ctrl.analyze_enabled_requested.connect(self._phase2_page.analyze_action.setEnabled)
 
-        self._groups_ctrl.setup_table_refresh_requested.connect(self._table_ctrl.populate_setup_table)
+        self._groups_ctrl.setup_table_refresh_requested.connect(self._table_ctrl.request_setup_table_refresh)
         self._groups_ctrl.file_tab_refresh_requested.connect(self._table_ctrl.refresh_file_tab)
         self._groups_ctrl.mode_cells_refresh_requested.connect(self._table_ctrl.refresh_mode_column)
         self._groups_ctrl.prepare_stale_requested.connect(self._analysis_ctrl.mark_prepare_stale)
@@ -1195,8 +1195,20 @@ class SessionPrepWindow(QMainWindow):
         self._persistence_ctrl.workspace_cleared.connect(lambda _k: daw.clear_workspace())
         self._analysis_ctrl.gain_staging_mode_changed.connect(lambda _mode: daw.on_balance_mode_changed())
         self._analysis_ctrl.outlier_override_changed.connect(daw.on_outlier_override_changed)
-        self._analysis_ctrl.post_gain_rebalanced.connect(daw.strip_ctrl.refresh_setup_table_cells)
-        self._groups_ctrl.post_gain_rebalanced.connect(daw.strip_ctrl.refresh_setup_table_cells)
+        self._analysis_ctrl.post_gain_rebalanced.connect(
+            lambda: (
+                daw.strip_ctrl.refresh_setup_table_cells()
+                if self._active_phase == _PHASE_SETUP
+                else self._table_ctrl.mark_setup_table_dirty()
+            )
+        )
+        self._groups_ctrl.post_gain_rebalanced.connect(
+            lambda: (
+                daw.strip_ctrl.refresh_setup_table_cells()
+                if self._active_phase == _PHASE_SETUP
+                else self._table_ctrl.mark_setup_table_dirty()
+            )
+        )
         self._analysis_ctrl.prepare_state_changed.connect(daw.on_prepare_state_changed)
         self._analysis_ctrl.phase1_completed.connect(lambda _s: daw.sync_protools_ui_mode())
         self._analysis_ctrl.analysis_completed.connect(self._on_analysis_completed_for_daw)
@@ -1346,6 +1358,8 @@ class SessionPrepWindow(QMainWindow):
         if index != _PHASE_TOPOLOGY:
             self._topology_ctrl.dismiss_overwrite_prompt()
         if index == _PHASE_SETUP and self._daw_ctrl is not None:
+            if self._table_ctrl is not None:
+                self._table_ctrl.flush_setup_table_if_dirty()
             self._daw_ctrl.on_phase_entered()
         if hasattr(self, "_space_shortcut"):
             self._space_shortcut.setEnabled(

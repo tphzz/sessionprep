@@ -131,6 +131,11 @@ class ProgressPanel(QWidget):
         self.setVisible(False)
 
 
+_STATE_SELECTED = QStyle.StateFlag.State_Selected
+_WHITE_COLOR = QColor("#ffffff")
+_DEFAULT_SELECTED_BRUSH = QBrush(QColor(42, 109, 181))
+
+
 class _RowTintDelegate(QStyledItemDelegate):
     """Item delegate that blends selection highlight with row background.
 
@@ -142,26 +147,24 @@ class _RowTintDelegate(QStyledItemDelegate):
 
     def initStyleOption(self, option, index):
         super().initStyleOption(option, index)
-        bg = index.data(Qt.BackgroundRole)
-        has_bg = (bg is not None and isinstance(bg, QBrush)
-                  and bg.style() != Qt.BrushStyle.NoBrush)
-        selected = bool(option.state & QStyle.State_Selected)
+        if not (option.state & _STATE_SELECTED):
+            return
 
-        if selected:
-            option.palette.setColor(QPalette.ColorRole.Text, QColor('#ffffff'))
-            option.palette.setColor(QPalette.ColorRole.HighlightedText, QColor('#ffffff'))
-            option.state &= ~QStyle.State_Selected
-            if has_bg:
-                gc = bg.color()
-                sc = _SELECTION_COLOR
-                a = sc.alphaF()
-                option.backgroundBrush = QBrush(QColor(
-                    int(sc.red() * a + gc.red() * (1.0 - a)),
-                    int(sc.green() * a + gc.green() * (1.0 - a)),
-                    int(sc.blue() * a + gc.blue() * (1.0 - a)),
-                ))
-            else:
-                option.backgroundBrush = QBrush(QColor(42, 109, 181))
+        option.palette.setColor(QPalette.ColorRole.Text, _WHITE_COLOR)
+        option.palette.setColor(QPalette.ColorRole.HighlightedText, _WHITE_COLOR)
+        option.state &= ~_STATE_SELECTED
+        bg = index.data(Qt.BackgroundRole)
+        if bg is not None and isinstance(bg, QBrush) and bg.style() != Qt.BrushStyle.NoBrush:
+            gc = bg.color()
+            sc = _SELECTION_COLOR
+            a = sc.alphaF()
+            option.backgroundBrush = QBrush(QColor(
+                int(sc.red() * a + gc.red() * (1.0 - a)),
+                int(sc.green() * a + gc.green() * (1.0 - a)),
+                int(sc.blue() * a + gc.blue() * (1.0 - a)),
+            ))
+        else:
+            option.backgroundBrush = _DEFAULT_SELECTED_BRUSH
 
 
 _SELECTED_ROW_MARKER = "\n/* selected-row foreground */"

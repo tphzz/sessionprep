@@ -160,6 +160,13 @@ def _apply_report_inset(document):
     """Inset report text by the shared detail-tab inset on every side."""
     root = document.rootFrame()
     fmt = root.frameFormat()
+    if (
+        fmt.leftMargin() == REPORT_INSET
+        and fmt.rightMargin() == REPORT_INSET
+        and fmt.topMargin() == REPORT_INSET
+        and fmt.bottomMargin() == REPORT_INSET
+    ):
+        return
     fmt.setLeftMargin(REPORT_INSET)
     fmt.setRightMargin(REPORT_INSET)
     fmt.setTopMargin(REPORT_INSET)
@@ -196,6 +203,7 @@ class ReportBrowser(_HelpBrowser):
 
     def __init__(self, help_map, parent=None):
         super().__init__(help_map, parent)
+        self.document().setDocumentMargin(REPORT_INSET)
         self.report_session = None
         self.report_track = None
         self._mode = None
@@ -477,7 +485,6 @@ class ReportBrowser(_HelpBrowser):
             QToolTip.hideText()
         super().setHtml(wrap_report_html(html))
         _apply_report_inset(self.document())
-        self.document().documentLayout().documentSize()
         ranges, hrefs, names = _scan_document(self.document())
         self._anchor_positions = hrefs
         self._named_positions = names
@@ -665,6 +672,7 @@ class ReportBrowser(_HelpBrowser):
             if len(cache) >= 12:  # wide/compact/narrow headers at a few fonts
                 cache.clear()
             document = QTextDocument()
+            document.setDocumentMargin(REPORT_INSET)
             document.setDefaultFont(self.font())
             document.setDefaultTextOption(self.document().defaultTextOption())
             document.setHtml(wrap_report_html(header))

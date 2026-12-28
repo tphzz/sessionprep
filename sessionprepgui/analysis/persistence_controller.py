@@ -269,6 +269,8 @@ class SessionPersistenceController(QObject):
         self.workspace_clearing.emit()
         self.cancel_peak_worker()
         self._table_ctrl.batch_filenames = set()
+        if hasattr(self._table_ctrl, "clear_setup_table_dirty"):
+            self._table_ctrl.clear_setup_table_dirty()
         self._phase2.track_table.setSortingEnabled(True)
 
         if clear_progress:

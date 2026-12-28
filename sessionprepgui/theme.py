@@ -204,7 +204,7 @@ def normalize_color_name(
 
 STYLESHEET = """
     QMainWindow, QDialog { background-color: #1e1e1e; }
-    QMainWindow::separator { background-color: #555; }
+    QMainWindow::separator { background-color: #555; width: 1px; height: 1px; }
     QMenuBar { background-color: #252525; color: #dddddd; }
     QMenuBar::item:selected { background-color: #3a3a3a; }
     QMenu { background-color: #2d2d2d; color: #dddddd; border: 1px solid #555; }
@@ -511,26 +511,6 @@ def tune_toolbar_checkbox(checkbox) -> None:
 
 
 class _DesktopStyle(QProxyStyle):
-    def sizeFromContents(self, contents_type, option, contents_size, widget=None):
-        size = super().sizeFromContents(contents_type, option, contents_size, widget)
-        if (contents_type == QStyle.CT_SpinBox and widget is not None
-                and widget.property("formNumericEditor")):
-            # Fusion's spin hint is 3 px shorter and its frame paints 1 px
-            # inside each edge. Keep the font-dependent hint and add both gaps.
-            size.setHeight(size.height() + 5)
-        return size
-
-    def styleHint(self, hint, option=None, widget=None, returnData=None):
-        if hint == QStyle.StyleHint.SH_ComboBox_Popup:
-            return 0
-        return super().styleHint(hint, option, widget, returnData)
-
-    def pixelMetric(self, metric, option=None, widget=None):
-        if metric == QStyle.PixelMetric.PM_DockWidgetSeparatorExtent:
-            # QMainWindow keeps its wider native drag target around the line.
-            return 1
-        return super().pixelMetric(metric, option, widget)
-
     def drawComplexControl(self, control, option, painter, widget=None):
         super().drawComplexControl(control, option, painter, widget)
         if control != QStyle.CC_ScrollBar or not isinstance(option, QStyleOptionSlider):
@@ -585,6 +565,11 @@ _BUTTON_FOCUS_EVENTS = frozenset({
     QEvent.Type.MouseButtonPress,
     QEvent.Type.KeyPress,
 })
+_SHOW_OR_LAYOUT_EVENTS = frozenset({
+    QEvent.Type.Show,
+    QEvent.Type.LayoutRequest,
+})
+_POLISH_EVENTS = _SHOW_OR_LAYOUT_EVENTS | _BUTTON_FOCUS_EVENTS
 
 
 def _clamp_tooltip_to_screen(label: QLabel) -> None:
@@ -665,13 +650,13 @@ class _AppUiPolishFilter(QObject):
 
     def eventFilter(self, obj: QObject, event: QEvent) -> bool:
         etype = event.type()
-        if etype in (QEvent.Type.Show, QEvent.Type.LayoutRequest):
+        if etype not in _POLISH_EVENTS:
+            return False
+        if etype in _SHOW_OR_LAYOUT_EVENTS:
             if isinstance(obj, QLabel) and obj.inherits("QTipLabel"):
                 _format_tooltip_label(obj)
             elif etype == QEvent.Type.Show and isinstance(obj, QWidget) and obj.inherits("QComboBoxPrivateContainer"):
                 _fit_combobox_popup(obj)
-            return False
-        if etype not in _BUTTON_FOCUS_EVENTS:
             return False
         if isinstance(obj, (QPushButton, QToolButton)) and obj.objectName() != "waveformPreviewDisclosure":
             if etype == QEvent.Type.FocusIn and isinstance(event, QFocusEvent):

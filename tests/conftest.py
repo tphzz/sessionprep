@@ -21,6 +21,12 @@ def pytest_addoption(parser):
 
 def pytest_configure(config):
     config.addinivalue_line("markers", "ptsl_live: mark test to require a live Pro Tools connection")
+    if (
+        sys.platform.startswith("linux")
+        and not os.environ.get("DISPLAY")
+        and not os.environ.get("WAYLAND_DISPLAY")
+    ):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 
 @pytest.fixture(autouse=True)
@@ -68,6 +74,22 @@ def _dispose_leaked_qt_widgets(before_ptrs: set[int], destroyed_conns: list[obje
     app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
 
+def _ensure_windows_offscreen_font(app) -> int:
+    """Register Segoe UI once per worker when running Qt offscreen on Windows."""
+    from PySide6.QtGui import QFont, QFontDatabase
+
+    windows_directory = os.environ.get("WINDIR")
+    if not windows_directory or app.platformName() != "offscreen" or QFontDatabase.families():
+        return -1
+    font_file = Path(windows_directory) / "Fonts" / "segoeui.ttf"
+    if not font_file.is_file():
+        return -1
+    font_id = QFontDatabase.addApplicationFont(str(font_file))
+    if font_id >= 0:
+        app.setFont(QFont(QFontDatabase.applicationFontFamilies(font_id)[0], 9))
+    return font_id
+
+
 @pytest.fixture(autouse=True)
 def _flush_qt_deferred_deletes():
     """Dispose leaked top-level Qt widgets and flush DeferredDelete events after each test."""
@@ -79,6 +101,7 @@ def _flush_qt_deferred_deletes():
 
         app = QApplication.instance()
         if isinstance(app, QApplication):
+            _ensure_windows_offscreen_font(app)
             for widget in app.topLevelWidgets():
                 if shiboken6.isValid(widget) and not widget.inherits("QTipLabel"):
                     ptr = int(shiboken6.getCppPointer(widget)[0])
@@ -95,18 +118,12 @@ def _flush_qt_deferred_deletes():
 @pytest.fixture(scope="session")
 def _font_app():
     """Keep the fallback face registered for the lifetime of headless Qt tests."""
-    from PySide6.QtGui import QFont, QFontDatabase
+    from PySide6.QtGui import QFontDatabase
     from PySide6.QtWidgets import QApplication
 
     app = QApplication.instance() or QApplication([])
     original = app.font()
-    font_id = -1
-    windows_directory = os.environ.get("WINDIR")
-    if windows_directory and app.platformName() == "offscreen" and not QFontDatabase.families():
-        font_file = Path(windows_directory) / "Fonts" / "segoeui.ttf"
-        font_id = QFontDatabase.addApplicationFont(str(font_file))
-        if font_id >= 0:
-            app.setFont(QFont(QFontDatabase.applicationFontFamilies(font_id)[0], 9))
+    font_id = _ensure_windows_offscreen_font(app)
     yield app
     if font_id >= 0:
         app.setFont(original)

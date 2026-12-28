@@ -232,17 +232,20 @@ class SummaryTriageHeader(QFrame):
         }
         for key, btn in self.filter_buttons.items():
             active = key == self._active_filter
-            btn.setChecked(active)
+            if btn.isChecked() != active:
+                btn.setChecked(active)
             border = accents[key] if active else "#444444"
             bg = "#22364d" if active else "#282828"
             fg = "#ffffff" if active else "#cccccc"
             weight = "600" if active else "400"
-            btn.setStyleSheet(
+            css = (
                 f"QPushButton {{ background-color: {bg}; color: {fg}; border: 1px solid {border};"
                 f" border-radius: 3px; padding: 3px 9px; font-weight: {weight}; }}"
                 "QPushButton:hover { background-color: #343434; }"
                 "QPushButton:focus { border: 1px solid #4499ff; }"
             )
+            if btn.styleSheet() != css:
+                btn.setStyleSheet(css)
 
     def _layout_filter_controls(self, *, wrapped: bool) -> None:
         self._wrapped = wrapped
@@ -580,6 +583,8 @@ class TriageController(QObject):
         self._table_ctrl = table_ctrl
         self._detail_ctrl = detail_ctrl
         self._active_popover: DetectionNotePopover | None = None
+        self._last_header_summary: SessionTriageSummary | None = None
+        self._header_refreshed_seq: int = 0
 
         self._summary_header.filterChanged.connect(self.set_summary_filter)
 
@@ -606,9 +611,13 @@ class TriageController(QObject):
         session = self._state.session
         summary = self._state.summary
         if session is None or not summary:
+            self._last_header_summary = None
+            self._header_refreshed_seq += 1
             self._summary_header.update_summary(None)
             return
         stats = compute_session_triage_summary(summary, session)
+        self._last_header_summary = stats
+        self._header_refreshed_seq += 1
         self._summary_header.update_summary(stats)
 
     def _finding_context(
@@ -723,6 +732,7 @@ class TriageController(QObject):
             self._table_ctrl.update_track_row(track_filename)
         else:
             self._table_ctrl.refresh_analysis_column()
+        header_seq = self._header_refreshed_seq
         patched_summary = False
         if comment is None and hasattr(self._detail_ctrl, "patch_summary_triage_in_place"):
             eff = resolve_effective_triage(
@@ -738,9 +748,13 @@ class TriageController(QObject):
         ):
             self._detail_ctrl.refresh_file_report(self._state.current_track)
         if self._state.summary:
-            stats = compute_session_triage_summary(self._state.summary, session)
-            self._summary_header.update_summary(stats)
-            if stats.total_trackable > 0:
+            if self._header_refreshed_seq != header_seq:
+                stats = self._last_header_summary
+            else:
+                stats = compute_session_triage_summary(self._state.summary, session)
+                self._last_header_summary = stats
+                self._summary_header.update_summary(stats)
+            if stats is not None and stats.total_trackable > 0:
                 self._shell.show_status(
                     f"Triage: {stats.handled_trackable}/{stats.total_trackable} findings handled"
                     f" ({stats.open_count} open \u00b7 {stats.daw_work_count} DAW work)"

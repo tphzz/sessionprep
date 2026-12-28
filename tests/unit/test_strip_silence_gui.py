@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 import time
 
@@ -90,7 +89,6 @@ class _DummyShell:
 
 @pytest.fixture(scope="module")
 def qapp():
-    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     app = QApplication.instance()
     if app is None:
         app = QApplication([])

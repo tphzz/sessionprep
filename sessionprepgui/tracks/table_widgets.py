@@ -79,12 +79,15 @@ _ANALYSIS_STYLE_SELECTED = (
 class AnalysisCellLabel(QLabel):
     """QLabel for the Analysis column with a high-contrast capsule when its row is selected."""
 
-    def __init__(self, html: str, parent=None) -> None:
+    def __init__(self, html: str, parent=None, *, defer_style: bool = False) -> None:
         super().__init__(html, parent)
         self._selected = False
         self.setTextFormat(Qt.TextFormat.RichText)
         self.setProperty("preserveSemanticHtmlOnSelect", True)
-        self.setStyleSheet(_ANALYSIS_STYLE_NORMAL)
+        if defer_style:
+            self.setProperty("_base_ss", _ANALYSIS_STYLE_NORMAL)
+        else:
+            self.setStyleSheet(_ANALYSIS_STYLE_NORMAL)
 
     @property
     def selected_capsule(self) -> bool:
@@ -95,18 +98,22 @@ class AnalysisCellLabel(QLabel):
         if not force and flag == self._selected:
             return
         self._selected = flag
-        base = self.styleSheet().split(_ANALYSIS_CAPSULE_MARKER, 1)[0]
-        if flag:
-            self.setStyleSheet(base + _ANALYSIS_CAPSULE_MARKER + _ANALYSIS_STYLE_SELECTED)
-        else:
-            self.setStyleSheet(base)
+        current_ss = self.styleSheet()
+        base = current_ss.split(_ANALYSIS_CAPSULE_MARKER, 1)[0]
+        if not base:
+            if not flag and self.property("_base_ss"):
+                return
+            base = self.property("_base_ss") or _ANALYSIS_STYLE_NORMAL
+        target = (base + _ANALYSIS_CAPSULE_MARKER + _ANALYSIS_STYLE_SELECTED) if flag else base
+        if current_ss != target:
+            self.setStyleSheet(target)
 
 
 def _make_analysis_cell(
-    html: str, sort_key: int, tooltip: str = "",
+    html: str, sort_key: int, tooltip: str = "", *, defer_style: bool = False,
 ) -> tuple[AnalysisCellLabel, _SortableItem]:
     """Create an AnalysisCellLabel + hidden sort item for the Analysis column."""
-    lbl = AnalysisCellLabel(html)
+    lbl = AnalysisCellLabel(html, defer_style=defer_style)
     if tooltip:
         lbl.setToolTip(tooltip)
     item = _SortableItem("", sort_key)

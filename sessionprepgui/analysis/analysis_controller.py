@@ -561,7 +561,7 @@ class AnalysisPrepareController(QObject):
             if self._state.current_track and self._state.current_track.status == "OK":
                 self._detail_ctrl.refresh_file_report(self._state.current_track)
             if session.transfer_manifest:
-                self._table_ctrl.populate_setup_table()
+                self._table_ctrl.request_setup_table_refresh()
         self._config_ctrl.refresh_signal_chain_previews()
         self.gain_staging_mode_changed.emit(mode)
         self.balance_mode_changed.emit(mode == GAIN_STAGING_PRESERVE_MIX)
@@ -738,11 +738,11 @@ class AnalysisPrepareController(QObject):
 
         if not self._state.session_groups:
             self._state.active_session_preset = "Default"
-            self._groups_ctrl.merge_groups_from_preset()
+            self._groups_ctrl.merge_groups_from_preset(refresh_table=False)
             self._groups_ctrl.populate_group_preset_combo()
         else:
             self._groups_ctrl.populate_groups_tab()
-            self._groups_ctrl.refresh_group_combos()
+        self._groups_ctrl.reconcile_session_groups_and_levels()
 
         self._table_ctrl.rebuild_track_table_rows(session.tracks)
         self._table_ctrl.populate_table(session)
@@ -760,7 +760,7 @@ class AnalysisPrepareController(QObject):
         has_manifest = bool(session.transfer_manifest)
         self._shell.set_phase_enabled(_PHASE_SETUP, has_manifest)
         if has_manifest:
-            self._table_ctrl.populate_setup_table()
+            self._table_ctrl.request_setup_table_refresh()
         if session.prepare_state == "ready":
             session.prepare_state = "stale"
         self.update_prepare_button()
@@ -911,8 +911,7 @@ class AnalysisPrepareController(QObject):
         if not verification_only:
             self.mark_prepare_stale()
         self._detail_ctrl.refresh_verified_summary()
-        for name in changed:
-            self._table_ctrl.update_track_row(name)
+        self._table_ctrl.update_track_rows(changed)
         cur = self._state.current_track
         if cur and cur.filename in changed:
             self._table_ctrl.refresh_file_tab(cur)
@@ -992,9 +991,14 @@ class AnalysisPrepareController(QObject):
         session.config.update(self._state.flat_config())
         self._groups_ctrl.apply_linked_group_levels()
         self._detail_ctrl.refresh_verified_summary()
+        self._table_ctrl.update_track_rows(t.filename for t in committed)
+        row_map = {
+            item.text(): r
+            for r in range(self._phase2.track_table.rowCount())
+            if (item := self._phase2.track_table.item(r, TrackCol.FILE)) is not None
+        }
         for t in committed:
-            self._table_ctrl.update_track_row(t.filename)
-            row = self._table_ctrl.find_table_row(t.filename)
+            row = row_map.get(t.filename, -1)
             button = self._phase2.track_table.cellWidget(row, TrackCol.PROCESSING) if row >= 0 else None
             if button:
                 self._table_ctrl.update_processing_button_label(button, t, session.processors)

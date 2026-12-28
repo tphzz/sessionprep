@@ -45,8 +45,6 @@ from sessionprepgui.theme import COLORS
 from tests.unit.qt_helpers import dispose_window
 from tests.unit.test_protools_signal_flow_gui import _build_nested_folder_ptx, _make_shell, _sustained_tone
 
-os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-
 
 @pytest.fixture(scope="module")
 def qapp() -> QApplication:

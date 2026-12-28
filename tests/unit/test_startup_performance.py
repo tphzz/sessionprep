@@ -27,8 +27,6 @@ from sessionprepgui.theme import MONO_FONT_FAMILY, UI_SANS_FONT_FAMILY
 from sessionprepgui.tracks.table_widgets import _PHASE_ANALYSIS, _PHASE_SETUP, _PHASE_TOPOLOGY
 from tests.unit.qt_helpers import dispose_window
 
-os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-
 _CSS_GENERIC_FONT_RE = re.compile(r"font-family\s*:[^;]*\b(monospace|sans-serif)\b", re.IGNORECASE)
 
 
