@@ -615,7 +615,7 @@ def _downstream_bus_slot_cell(
         return "\u2014", COLORS["dim"]
     if plan.fate == "preserved_fx":
         return "FX Return", COLORS["metadata"]
-    if node.vca_track:
+    if node.vca_track and (ctx.opts.get("link_template_vcas", True) or not node.vca_track_is_conditional):
         return f"VCA: {node.vca_track}", COLORS["metadata"]
     if not ctx.opts.get("stage_bus_faders", True):
         return "\u2014", COLORS["dim"]

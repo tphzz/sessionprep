@@ -1156,3 +1156,123 @@ def test_reaper_vca_nested_entry_preallocated_shared_direct_and_fixed_point_bus_
     for gone in ("PAD", "cPAD", "BUS_BOX", "BusBox Control"):
         assert gone not in by_name
     assert 7 not in read_project_group_names(root)
+
+
+def test_reaper_link_template_vcas_disabled_skips_vca_linking_and_respects_cleanup(tmp_path: Path) -> None:
+    tpl = tmp_path / "structural_vcas.rpp"
+    tpl.write_text(_build_structural_vca_template_rpp(), encoding="utf-8")
+
+    for remove_empty, tag in ((True, "RpVcaOffPrune"), (False, "RpVcaOffKeep")):
+        tag_dir = tmp_path / tag
+        tag_dir.mkdir(parents=True, exist_ok=True)
+        session = _make_session(tag_dir, with_silence=False)
+        session.config["reaper_link_template_vcas"] = False
+        session.config["reaper_remove_empty_folders"] = remove_empty
+        proc = ReaperDawProcessor(instance_id="reaper_0", template_name="StructVCA", template_path=str(tpl))
+        proc.configure(session.config)
+        proc.fetch(session)
+        kik_fid = next(f["id"] for f in session.daw_state["reaper_0"]["folders"] if f["name"] == "KIK")
+        session.daw_state["reaper_0"]["assignments"] = {"Kick_In.wav": kik_fid}
+
+        out_rpp = tmp_path / f"{tag}_out" / f"{tag}.rpp"
+        res = proc.transfer(session, str(out_rpp))
+        assert any(r.command.command_type == "save_project" and r.success for r in res)
+        assert not any(r.command.command_type == "link_vca" for r in res)
+
+        root = parse_rpp(out_rpp.read_text(encoding="utf-8"))
+        tracks_by_name = {track_name(t): t for t in root.find_chunks("TRACK")}
+        _lead, follow = read_track_vca_masks(tracks_by_name["Kick_In"])
+        assert follow == 0, "Kick_In should not follow any VCA when reaper_link_template_vcas=False"
+        if remove_empty:
+            assert "Kick Level" not in tracks_by_name
+            assert "Snare Level" not in tracks_by_name
+            assert "Drums Master" in tracks_by_name  # still controls Live Guitar Audio
+            assert "Reverb Level" in tracks_by_name and "Master Control" in tracks_by_name
+        else:
+            assert "Kick Level" in tracks_by_name and "Drums Master" in tracks_by_name
+
+
+def test_reaper_downstream_bus_chain_vca_guard_and_standalone_nested_vca_pruning(tmp_path: Path) -> None:
+    """Bus-chain double-VCA guard blocks REAPER leaf VCA linking when downstream bus follows an ancestor VCA; standalone leaf VCAs prune when Off."""
+    rpp_text = """<REAPER_PROJECT 0.1 "7.15" 0
+  SAMPLERATE 48000 0 0
+  GROUP_NAME 0 "MUS-VCA"
+  <TRACK {F-GTR}
+    NAME "GTR"
+    VOLPAN 1 0 -1 -1 1
+    ISBUS 1 1
+    TRACKID {F-GTR}
+    MAINSEND 0 0
+  >
+  <TRACK {V-GTR}
+    NAME "GTR-VCA"
+    VOLPAN 1 0 -1 -1 1
+    ISBUS 2 -1
+    GROUP_FLAGS 0 0 0 0 0 1 0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 1
+    TRACKID {V-GTR}
+    MAINSEND 1 0
+  >
+  <TRACK {B-CMUS}
+    NAME "cMUS"
+    VOLPAN 1 0 -1 -1 1
+    ISBUS 0 0
+    AUXRECV 0 0 1 0 0 0 0 0 0 -1:U 0 -1 ''
+    GROUP_FLAGS 0 0 0 0 0 1 0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 1
+    TRACKID {B-CMUS}
+    MAINSEND 1 0
+  >
+  <TRACK {V-MUS}
+    NAME "MUS-VCA"
+    VOLPAN 1 0 -1 -1 1
+    ISBUS 0 0
+    GROUP_FLAGS 0 0 0 0 1 0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0
+    TRACKID {V-MUS}
+    MAINSEND 1 0
+  >
+  <TRACK {F-KIK}
+    NAME "KIK"
+    VOLPAN 1 0 -1 -1 1
+    ISBUS 1 1
+    TRACKID {F-KIK}
+    MAINSEND 1 0
+  >
+  <TRACK {V-KIK}
+    NAME "KIK-VCA"
+    VOLPAN 1 0 -1 -1 1
+    ISBUS 2 -1
+    GROUP_FLAGS 0 0 0 0 2 0 2 0 0 0 0 0 0 0 0 0 0 0 0 0 2 0
+    TRACKID {V-KIK}
+    MAINSEND 1 0
+  >
+>
+"""
+    tpl = tmp_path / "downstream_guard.rpp"
+    tpl.write_text(rpp_text, encoding="utf-8")
+
+    def _run(link_vcas: bool, tag: str) -> dict[str, object]:
+        d = tmp_path / tag
+        d.mkdir(parents=True, exist_ok=True)
+        sess = _make_session(d, with_silence=False)
+        sess.config["reaper_link_template_vcas"] = link_vcas
+        sess.config["reaper_remove_empty_folders"] = True
+        proc = ReaperDawProcessor(instance_id="reaper_0", template_name="Guard", template_path=str(tpl))
+        proc.configure(sess.config)
+        proc.fetch(sess)
+        fmap = {f["name"]: f["id"] for f in sess.daw_state["reaper_0"]["folders"]}
+        sess.daw_state["reaper_0"]["assignments"] = {"Kick_In.wav": fmap["KIK"], "Snare_Top.wav": fmap["GTR"]}
+        out = tmp_path / f"{tag}_out" / f"{tag}.rpp"
+        res = proc.transfer(sess, str(out))
+        assert any(r.command.command_type == "save_project" and r.success for r in res)
+        return {track_name(t): t for t in parse_rpp(out.read_text(encoding="utf-8")).find_chunks("TRACK")}
+
+    on_map = _run(True, "GuardOn")
+    # Snare_Top in GTR must NOT be linked to GTR-VCA because cMUS already follows ancestor MUS-VCA
+    assert read_track_vca_masks(on_map["Snare_Top"]) == (0, 0)
+    assert "MUS-VCA" in on_map and "GTR-VCA" not in on_map
+    # Kick_In in KIK links cleanly to standalone nested KIK-VCA
+    assert read_track_vca_masks(on_map["Kick_In"])[1] != 0 and "KIK-VCA" in on_map
+
+    off_map = _run(False, "GuardOff")
+    assert read_track_vca_masks(off_map["Kick_In"]) == (0, 0)
+    assert "KIK-VCA" not in off_map
+    assert "MUS-VCA" in off_map

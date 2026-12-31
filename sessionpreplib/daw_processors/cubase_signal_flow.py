@@ -209,9 +209,19 @@ class CubaseStageOptions:
     auto_route_folders: bool = True
     remove_empty_folders: bool = True
     apply_track_colors: bool = True
+    link_template_vcas: bool = True
     fader_ceiling_db: float = CUBASE_DEFAULT_FADER_CEILING_DB
     bus_fader_overrides: dict[str, float] | None = None
     bus_outlier_overrides: dict[str, bool] | None = None
+
+
+@dataclass(frozen=True)
+class CubaseFolderVcaBinding:
+    """Validated mapping from an assignable Cubase folder to an unlinked template leaf VCA."""
+
+    vca_channel_index: int
+    vca_name: str
+    vca_group: str
 
 
 @dataclass
@@ -242,8 +252,8 @@ def _unique_name(base: str, used_lc: set[str], fallback: str) -> str:
     return cand
 
 
-def _compute_cubase_vca_chain_state(sess: CprSession) -> dict[int, tuple[float, bool]]:
-    """Compute cumulative ``(offset_db, muted)`` for every channel controlled by VCA faders."""
+def _build_cubase_parent_vca_map(sess: CprSession) -> dict[int, list[CprChannel]]:
+    """Map every channel index to the VCA channels directly controlling it."""
     vca_by_group: dict[str, list[CprChannel]] = {}
     for ch in sess.channels:
         if ch.channel_type == "vca" and ch.vca_controls_group:
@@ -265,6 +275,12 @@ def _compute_cubase_vca_chain_state(sess: CprSession) -> dict[int, tuple[float, 
                 if vc.index not in seen_i and vc.index != member_idx:
                     existing.append(vc)
                     seen_i.add(vc.index)
+    return parent_vcas
+
+
+def _compute_cubase_vca_chain_state(sess: CprSession) -> dict[int, tuple[float, bool]]:
+    """Compute cumulative ``(offset_db, muted)`` for every channel controlled by VCA faders."""
+    parent_vcas = _build_cubase_parent_vca_map(sess)
 
     def _walk(start_idx: int) -> tuple[float, bool]:
         total_db = 0.0
@@ -285,6 +301,226 @@ def _compute_cubase_vca_chain_state(sess: CprSession) -> dict[int, tuple[float, 
         return round(total_db, 4), muted
 
     return {ch.index: _walk(ch.index) for ch in sess.channels}
+
+
+def cubase_vca_effective_state(
+    sess: CprSession,
+    vca_ch_index: int,
+    *,
+    vca_chain_state: Mapping[int, tuple[float, bool]] | None = None,
+) -> tuple[float, bool]:
+    """Return cumulative ``(offset_db, muted)`` for a leaf track slaved to *vca_ch_index*."""
+    vca = next((c for c in sess.channels if c.index == vca_ch_index and c.channel_type == "vca"), None)
+    if vca is None:
+        return 0.0, False
+    chain = _compute_cubase_vca_chain_state(sess) if vca_chain_state is None else vca_chain_state
+    parent_db, parent_muted = chain.get(vca_ch_index, (0.0, False))
+    vdb = vca.volume_db
+    if vca.muted or vdb is None or not math.isfinite(vdb) or vdb <= CUBASE_FADER_MIN_DB or parent_muted:
+        return 0.0, True
+    return round(float(vdb) + float(parent_db), 4), False
+
+
+@dataclass(frozen=True)
+class _CubaseVcaIndex:
+    ch_by_idx: Mapping[int, CprChannel]
+    ch_by_uid: Mapping[int, CprChannel]
+    ch_by_name: Mapping[str, CprChannel]
+    trk_by_idx: Mapping[int, Any]
+    vca_by_idx: Mapping[int, CprChannel]
+    vca_by_name: Mapping[str, CprChannel]
+    vca_name_counts: Mapping[str, int]
+    members_by_group: Mapping[str, frozenset[int]]
+    parent_vcas: Mapping[int, list[CprChannel]]
+    folder_node_by_fid: Mapping[str, CprFolderNode]
+
+
+def _cubase_folder_nodes_by_fid(sess: CprSession) -> dict[str, CprFolderNode]:
+    used_fids: set[str] = set()
+    by_fid: dict[str, CprFolderNode] = {}
+
+    def _walk(nodes: Sequence[CprFolderNode]) -> None:
+        for nd in nodes:
+            if nd.is_system:
+                continue
+            fid = _next_unique_fid(f"folder:{'/'.join(nd.folder_path)}", used_fids)
+            by_fid[fid] = nd
+            _walk(nd.children)
+
+    _walk(sess.folders)
+    return by_fid
+
+
+def _build_cubase_vca_index(sess: CprSession) -> _CubaseVcaIndex:
+    ch_by_idx = {ch.index: ch for ch in sess.channels}
+    ch_by_uid: dict[int, CprChannel] = {}
+    ch_by_name: dict[str, CprChannel] = {}
+    vca_by_idx: dict[int, CprChannel] = {}
+    vca_by_name: dict[str, CprChannel] = {}
+    vca_name_counts: dict[str, int] = {}
+    members_by_group: dict[str, set[int]] = {}
+    for ch in sess.channels:
+        for uid in (ch.bus_uid, ch.output_bus_self_uid):
+            if uid is not None and uid > 0:
+                ch_by_uid.setdefault(uid, ch)
+        nm_lc = (ch.name or "").strip().lower()
+        if ch.channel_type == "vca":
+            vca_by_idx[ch.index] = ch
+            if nm_lc:
+                vca_by_name.setdefault(nm_lc, ch)
+                vca_name_counts[nm_lc] = vca_name_counts.get(nm_lc, 0) + 1
+        elif nm_lc:
+            ch_by_name.setdefault(nm_lc, ch)
+        if ch.vca_group:
+            members_by_group.setdefault(ch.vca_group, set()).add(ch.index)
+    for lg in sess.link_groups:
+        grp_names: set[str] = set()
+        for vi in lg.vca_channel_indices:
+            vch = vca_by_idx.get(vi)
+            if vch is not None and vch.vca_controls_group:
+                grp_names.add(vch.vca_controls_group)
+        for gn in grp_names:
+            bucket = members_by_group.setdefault(gn, set())
+            for mi in lg.member_channel_indices:
+                if mi not in lg.vca_channel_indices:
+                    bucket.add(mi)
+    return _CubaseVcaIndex(
+        ch_by_idx=ch_by_idx,
+        ch_by_uid=ch_by_uid,
+        ch_by_name=ch_by_name,
+        trk_by_idx={t.index: t for t in sess.tracks},
+        vca_by_idx=vca_by_idx,
+        vca_by_name=vca_by_name,
+        vca_name_counts=vca_name_counts,
+        members_by_group={k: frozenset(v) for k, v in members_by_group.items()},
+        parent_vcas=_build_cubase_parent_vca_map(sess),
+        folder_node_by_fid=_cubase_folder_nodes_by_fid(sess),
+    )
+
+
+def _cubase_vca_ancestors(start_vca_idx: int, parent_vcas: Mapping[int, list[CprChannel]]) -> set[int]:
+    ancestors: set[int] = set()
+    stack = [start_vca_idx]
+    while stack:
+        cur = stack.pop()
+        if cur in ancestors:
+            continue
+        ancestors.add(cur)
+        for pv in parent_vcas.get(cur, ()):
+            stack.append(pv.index)
+    return ancestors
+
+
+def _cubase_next_buses(ch: CprChannel, idx: _CubaseVcaIndex) -> list[CprChannel]:
+    out: list[CprChannel] = []
+    seen: set[int] = set()
+
+    def _add(hit: CprChannel | None) -> None:
+        if hit is not None and hit.index not in seen:
+            seen.add(hit.index)
+            out.append(hit)
+
+    if ch.output_bus_enabled:
+        if ch.output_bus_uid and ch.output_bus_uid in idx.ch_by_uid:
+            _add(idx.ch_by_uid[ch.output_bus_uid])
+        elif ch.output_bus_name:
+            _add(idx.ch_by_name.get(ch.output_bus_name.strip().lower()))
+    if ch.direct_routing is not None and not ch.direct_routing.bypassed:
+        for slot in sorted(ch.direct_routing.slots, key=lambda s: s.slot_index):
+            if slot.slot_index >= 1 and slot.enabled:
+                if slot.destination_uid and slot.destination_uid in idx.ch_by_uid:
+                    _add(idx.ch_by_uid[slot.destination_uid])
+                elif slot.destination_name:
+                    _add(idx.ch_by_name.get(slot.destination_name.strip().lower()))
+    return out
+
+
+def _cubase_bus_chain_vca_indices(start_ch_idx: int, idx: _CubaseVcaIndex) -> set[int]:
+    vcas: set[int] = set()
+    visited: set[int] = set()
+    start = idx.ch_by_idx.get(start_ch_idx)
+    queue: list[CprChannel] = [start] if start is not None else []
+    while queue:
+        cur = queue.pop(0)
+        if cur.index in visited or cur.channel_type == "output":
+            continue
+        visited.add(cur.index)
+        for pv in idx.parent_vcas.get(cur.index, ()):
+            vcas.update(_cubase_vca_ancestors(pv.index, idx.parent_vcas))
+        queue.extend(_cubase_next_buses(cur, idx))
+    return vcas
+
+
+def _cubase_candidate_vca(fdict: Mapping[str, Any], idx: _CubaseVcaIndex) -> CprChannel | None:
+    fid = str(fdict["id"])
+    nd = idx.folder_node_by_fid.get(fid)
+    if nd is not None:
+        child_vcas = [
+            idx.vca_by_idx[idx.trk_by_idx[ti].channel_index]
+            for ti in nd.track_indices
+            if ti in idx.trk_by_idx
+            and idx.trk_by_idx[ti].track_type == "vca"
+            and idx.trk_by_idx[ti].channel_index in idx.vca_by_idx
+        ]
+        if len(child_vcas) == 1:
+            return child_vcas[0]
+        if len(child_vcas) > 1:
+            return None
+    fname_lc = str(fdict.get("name") or "").strip().lower()
+    if not fname_lc:
+        return None
+    for pat in (f"{fname_lc}-vca", f"{fname_lc} vca", f"{fname_lc}_vca"):
+        if idx.vca_name_counts.get(pat, 0) == 1 and pat in idx.vca_by_name:
+            return idx.vca_by_name[pat]
+    return None
+
+
+def discover_cubase_folder_vcas(
+    sess: CprSession,
+    *,
+    auto_route_folders: bool = True,
+) -> dict[str, CubaseFolderVcaBinding]:
+    """Pair assignable Cubase folders with clean, unlinked template leaf VCA faders."""
+    idx = _build_cubase_vca_index(sess)
+    if not idx.vca_by_idx:
+        return {}
+    bindings: dict[str, CubaseFolderVcaBinding] = {}
+    claimed: set[int] = set()
+    for fdict in collect_cubase_assignable_folders(sess):
+        vca = _cubase_candidate_vca(fdict, idx)
+        if vca is None or vca.index in claimed:
+            continue
+        grp = (vca.vca_controls_group or "").strip()
+        if not grp:
+            log.debug("Skipping Cubase VCA '%s' (no GroupToControl link group configured)", vca.name)
+            continue
+        nd = idx.folder_node_by_fid.get(str(fdict["id"]))
+        folder_audio_ch_indices = {
+            idx.trk_by_idx[ti].channel_index
+            for ti in (nd.track_indices if nd is not None else ())
+            if ti in idx.trk_by_idx
+            and idx.trk_by_idx[ti].track_type == "audio"
+            and idx.trk_by_idx[ti].channel_index is not None
+        }
+        members = idx.members_by_group.get(grp, frozenset())
+        if any(
+            (mi not in idx.ch_by_idx)
+            or (idx.ch_by_idx[mi].channel_type != "audio")
+            or (mi not in folder_audio_ch_indices)
+            for mi in members
+        ):
+            continue
+        bus_ch_idx = fdict.get("bus_channel_index")
+        if auto_route_folders and isinstance(bus_ch_idx, int) and not isinstance(bus_ch_idx, bool):
+            if _cubase_vca_ancestors(vca.index, idx.parent_vcas) & _cubase_bus_chain_vca_indices(bus_ch_idx, idx):
+                continue
+        claimed.add(vca.index)
+        bindings[str(fdict["id"])] = CubaseFolderVcaBinding(
+            vca_channel_index=vca.index,
+            vca_name=vca.name or f"VCA {vca.index + 1}",
+            vca_group=grp,
+        )
+    return bindings
 
 
 def _resolve_folder_direct_group(

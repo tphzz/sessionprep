@@ -229,6 +229,7 @@ class SignalFlowWorker(QThread):
             ("stage_bus_faders", "studiopro_stage_bus_faders"),
             ("auto_route_folders", "studiopro_auto_route_folders"),
             ("remove_empty_folders", "studiopro_remove_empty_folders"),
+            ("link_template_vcas", "studiopro_link_template_vcas"),
         ))
         sp_state: dict[str, Any] = {
             "folders": self._folders,
@@ -262,6 +263,7 @@ class SignalFlowWorker(QThread):
             ("apply_trim_gain", "reaper_apply_trim_gain"),
             ("stage_bus_faders", "reaper_stage_bus_faders"),
             ("remove_empty_folders", "reaper_remove_empty_folders"),
+            ("link_template_vcas", "reaper_link_template_vcas"),
         ))
         reaper_state: dict[str, Any] = {
             "folders": self._folders,
@@ -296,6 +298,7 @@ class SignalFlowWorker(QThread):
             ("auto_route_folders", "cubase_auto_route_folders"),
             ("remove_empty_folders", "cubase_remove_empty_folders"),
             ("apply_track_colors", "cubase_apply_track_colors"),
+            ("link_template_vcas", "cubase_link_template_vcas"),
         )
         for opt_key, cfg_key in opt_map:
             if opt_key in self._options:
@@ -334,6 +337,7 @@ class SignalFlowWorker(QThread):
             ("auto_route_folders", "ardour_auto_route_folders"),
             ("remove_empty_folders", "ardour_remove_empty_folders"),
             ("apply_track_colors", "ardour_apply_track_colors"),
+            ("link_template_vcas", "ardour_link_template_vcas"),
         ))
         if "track_gain_method" not in self._options and "gain_mode" in self._options:
             self._session.config["ardour_track_gain_method"] = self._options["gain_mode"]
@@ -774,6 +778,7 @@ class SignalFlowController(QObject):
             "stage_bus_faders": True,
             "auto_route_folders": True,
             "remove_empty_folders": True,
+            "link_template_vcas": True,
             "fader_ceiling_db": float(ar.fader_ceiling_db) if ar else 6.0,
             "is_blank_project": bool(ar.is_blank_project) if ar else False,
         }
@@ -787,6 +792,7 @@ class SignalFlowController(QObject):
             "stage_bus_faders": True,
             "auto_route_folders": True,
             "remove_empty_folders": True,
+            "link_template_vcas": True,
             "fader_ceiling_db": float(cb.fader_ceiling_db) if cb else 6.0,
             "is_blank_project": bool(cb.is_blank_project) if cb else False,
         }
@@ -809,6 +815,7 @@ class SignalFlowController(QObject):
                 "stage_bus_faders": True,
                 "auto_route_folders": True,
                 "remove_empty_folders": True,
+                "link_template_vcas": True,
                 "fader_ceiling_db": float(sp.fader_ceiling_db) if sp else 10.0,
                 "is_blank_project": bool(sp.is_blank_project) if sp else False,
             }
@@ -838,6 +845,7 @@ class SignalFlowController(QObject):
                 "stage_bus_faders": True,
                 "pan_law_db": 0.0,
                 "remove_empty_folders": True,
+                "link_template_vcas": True,
                 "fader_ceiling_db": float(rp.fader_ceiling_db) if rp else 12.0,
                 "is_blank_project": bool(rp.is_blank_project) if rp else False,
             }
@@ -1099,11 +1107,13 @@ class SignalFlowController(QObject):
         mode = self.active_daw_mode()
         eff_opts = opts if opts is not None else self._active_options()
         cleanup_on, auto_route_on = self._cleanup_and_auto_route_flags(mode, eff_opts)
+        link_vcas_on = bool(eff_opts.get("link_template_vcas", True)) if mode in ("protools", "reaper", "studiopro", "cubase", "ardour") else True
         self._current_topology = evaluate_template_topology(
             snap,
             assignments,
             cleanup_enabled=cleanup_on,
             auto_route_enabled=auto_route_on,
+            link_template_vcas=link_vcas_on,
             folder_name_by_id=folder_name_by_id,
         )
         self.topology_updated.emit(self._current_topology)
@@ -1255,6 +1265,8 @@ class SignalFlowController(QObject):
             ctx["auto_group_folders"] = bool(opts.get("auto_group_folders", True))
             ctx["link_template_vcas"] = bool(opts.get("link_template_vcas", True))
             ctx["group_type"] = str(opts.get("group_type", "Mix/Edit"))
+        elif mode in ("reaper", "studiopro", "cubase", "ardour"):
+            ctx["link_template_vcas"] = bool(opts.get("link_template_vcas", True))
         return ctx
 
     def current_preview_context(self) -> dict[str, Any]:

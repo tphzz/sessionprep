@@ -480,6 +480,7 @@ class SessionAssemblyController(QObject):
             "pan_law_db": float(flat.get("reaper_pan_law_db", 0.0)),
             "remove_empty_folders": bool(flat.get("reaper_remove_empty_folders", True)),
             "apply_track_colors": bool(flat.get("reaper_apply_track_colors", True)),
+            "link_template_vcas": bool(flat.get("reaper_link_template_vcas", True)),
             "fader_ceiling_db": float(rp.fader_ceiling_db) if rp is not None else 12.0,
             "is_blank_project": bool(rp.is_blank_project) if rp is not None else False,
         }
@@ -529,6 +530,7 @@ class SessionAssemblyController(QObject):
             "auto_route_folders": bool(flat.get("studiopro_auto_route_folders", True)),
             "remove_empty_folders": bool(flat.get("studiopro_remove_empty_folders", True)),
             "apply_track_colors": bool(flat.get("studiopro_apply_track_colors", True)),
+            "link_template_vcas": bool(flat.get("studiopro_link_template_vcas", True)),
             "fader_ceiling_db": float(sp.fader_ceiling_db) if sp is not None else 10.0,
             "is_blank_project": bool(sp.is_blank_project) if sp is not None else False,
         }
@@ -553,6 +555,7 @@ class SessionAssemblyController(QObject):
             "auto_route_folders": bool(flat.get("cubase_auto_route_folders", True)),
             "remove_empty_folders": bool(flat.get("cubase_remove_empty_folders", True)),
             "apply_track_colors": bool(flat.get("cubase_apply_track_colors", True)),
+            "link_template_vcas": bool(flat.get("cubase_link_template_vcas", True)),
             "fader_ceiling_db": float(cb.fader_ceiling_db) if cb is not None else 6.0,
             "is_blank_project": bool(cb.is_blank_project) if cb is not None else False,
         }
@@ -577,6 +580,7 @@ class SessionAssemblyController(QObject):
             "auto_route_folders": bool(flat.get("ardour_auto_route_folders", True)),
             "remove_empty_folders": bool(flat.get("ardour_remove_empty_folders", True)),
             "apply_track_colors": bool(flat.get("ardour_apply_track_colors", True)),
+            "link_template_vcas": bool(flat.get("ardour_link_template_vcas", True)),
             "fader_ceiling_db": float(ar.fader_ceiling_db) if ar is not None else 6.0,
             "is_blank_project": bool(ar.is_blank_project) if ar is not None else False,
         }
@@ -719,6 +723,8 @@ class SessionAssemblyController(QObject):
         }
         trim_short = reaper_trim_short.get(trim_key, trim_lbl)
         bus_tok, bus_detail = format_compact_bus_token(opts, can_trim_bus=bool(opts["apply_trim_gain"]))
+        vca_tok = "VCAs" if (not is_blank and opts.get("link_template_vcas", True)) else None
+        vca_rows = (("Template VCAs", "On" if opts.get("link_template_vcas", True) else "Off"),) if not is_blank else ()
         prune_tok, prune_lbl, prune_detail = self._cleanup_summary_token_and_row(
             "reaper", opts, self.signal_flow_ctrl.current_topology,
         )
@@ -728,10 +734,11 @@ class SessionAssemblyController(QObject):
             is_blank_project=is_blank,
             mode_token=format_compact_gain_mode("reaper", opts),
             mode_detail=format_full_gain_mode_label("reaper", opts),
-            tokens=tuple(t for t in (None if gs_off else trim_short, bus_tok, prune_tok, *extra_toks) if t),
+            tokens=tuple(t for t in (None if gs_off else trim_short, bus_tok, vca_tok, prune_tok, *extra_toks) if t),
             detail_rows=(
                 ("Bus Trim", trim_lbl),
                 ("Bus Staging", bus_detail),
+                *vca_rows,
                 (prune_lbl, prune_detail),
                 ("Media", "<ProjectDir>/Media/"),
                 *extra_details,
@@ -781,6 +788,8 @@ class SessionAssemblyController(QObject):
         trim_short, trim_detail = (
             ("Input Trim", "Channel Input Trim (Built-in)") if is_ifx else ("Mixtool", "PreSonus Mixtool (Slot 1)")
         )
+        vca_tok = "VCAs" if (not is_blank and opts.get("link_template_vcas", True)) else None
+        vca_rows = (("Template VCAs", "On" if opts.get("link_template_vcas", True) else "Off"),) if not is_blank else ()
         prune_tok, prune_lbl, prune_detail = self._cleanup_summary_token_and_row(
             "studiopro", opts, self.signal_flow_ctrl.current_topology,
         )
@@ -790,10 +799,11 @@ class SessionAssemblyController(QObject):
             is_blank_project=is_blank,
             mode_token=format_compact_gain_mode("studiopro", opts),
             mode_detail=format_full_gain_mode_label("studiopro", opts),
-            tokens=tuple(t for t in (None if gs_off else trim_short, bus_tok, prune_tok, *extra_toks) if t),
+            tokens=tuple(t for t in (None if gs_off else trim_short, bus_tok, vca_tok, prune_tok, *extra_toks) if t),
             detail_rows=(
                 ("Bus Trim", trim_detail),
                 ("Bus Staging", bus_detail),
+                *vca_rows,
                 (prune_lbl, prune_detail),
                 ("Media", "Media/"),
                 *extra_details,
@@ -810,6 +820,8 @@ class SessionAssemblyController(QObject):
         is_blank = bool(opts["is_blank_project"])
         gs_off = opts.get("gain_staging_mode") == GAIN_STAGING_OFF
         bus_tok, bus_detail = format_compact_bus_token(opts, can_trim_bus=bool(opts["apply_trim_gain"]))
+        vca_tok = "VCAs" if (not is_blank and opts.get("link_template_vcas", True)) else None
+        vca_rows = (("Template VCAs", "On" if opts.get("link_template_vcas", True) else "Off"),) if not is_blank else ()
         prune_tok, prune_lbl, prune_detail = self._cleanup_summary_token_and_row(
             "cubase", opts, self.signal_flow_ctrl.current_topology,
         )
@@ -821,10 +833,11 @@ class SessionAssemblyController(QObject):
             is_blank_project=is_blank,
             mode_token=mode_tok,
             mode_detail=format_full_gain_mode_label("cubase", opts),
-            tokens=tuple(t for t in (bus_trim_tok, bus_tok, prune_tok, *extra_toks) if t),
+            tokens=tuple(t for t in (bus_trim_tok, bus_tok, vca_tok, prune_tok, *extra_toks) if t),
             detail_rows=(
                 ("Bus Trim", "Channel Strip Pre-Gain (Built-in)"),
                 ("Bus Staging", bus_detail),
+                *vca_rows,
                 (prune_lbl, prune_detail),
                 ("Media", "Audio/"),
                 *extra_details,
@@ -841,6 +854,8 @@ class SessionAssemblyController(QObject):
         is_blank = bool(opts["is_blank_project"])
         gs_off = opts.get("gain_staging_mode") == GAIN_STAGING_OFF
         bus_tok, bus_detail = format_compact_bus_token(opts, can_trim_bus=True)
+        vca_tok = "VCAs" if (not is_blank and opts.get("link_template_vcas", True)) else None
+        vca_rows = (("Template VCAs", "On" if opts.get("link_template_vcas", True) else "Off"),) if not is_blank else ()
         prune_tok, prune_lbl, prune_detail = self._cleanup_summary_token_and_row(
             "ardour", opts, self.signal_flow_ctrl.current_topology,
         )
@@ -852,10 +867,11 @@ class SessionAssemblyController(QObject):
             is_blank_project=is_blank,
             mode_token=mode_tok,
             mode_detail=format_full_gain_mode_label("ardour", opts),
-            tokens=tuple(t for t in (bus_trim_tok, bus_tok, prune_tok, *extra_toks) if t),
+            tokens=tuple(t for t in (bus_trim_tok, bus_tok, vca_tok, prune_tok, *extra_toks) if t),
             detail_rows=(
                 ("Bus Trim", "Input Trim (Built-in \u00b7 \u00b120 dB)"),
                 ("Bus Staging", bus_detail),
+                *vca_rows,
                 (prune_lbl, prune_detail),
                 ("Media", "interchange/<Project>/audiofiles/"),
                 *extra_details,

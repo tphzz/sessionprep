@@ -54,6 +54,8 @@ class DawTemplateNode:
     parked_send_targets: tuple[str, ...] = ()
     vca_track: str | None = None
     vca_controlled_ids: tuple[str, ...] = ()
+    vca_folder_binding_ids: tuple[str, ...] = ()
+    vca_track_is_conditional: bool = False
     has_preexisting_content: bool = False
     is_arrange_row: bool = True
     is_parallel_parked: bool = False
@@ -394,6 +396,8 @@ def _propagate_liveness(
     assigned_counts: Mapping[str, int],
     fx_ids: set[str],
     template_feeders: Mapping[str, set[str]],
+    *,
+    link_template_vcas: bool = True,
 ) -> set[str]:
     """Compute least-fixed-point live node set across outputs, active sends, nesting, and VCAs."""
     live: set[str] = set(fx_ids)
@@ -428,7 +432,17 @@ def _propagate_liveness(
         for vca in vca_nodes:
             if vca.node_id in live:
                 continue
-            if any(cid in live or cid not in snapshot.nodes_by_id for cid in vca.vca_controlled_ids):
+            static_live = any(
+                cid in live or cid not in snapshot.nodes_by_id
+                for cid in vca.vca_controlled_ids
+            )
+            cond_live = False
+            if link_template_vcas and vca.vca_folder_binding_ids:
+                if snapshot.daw_mode == "ardour":
+                    cond_live = any(cid in live for cid in vca.vca_folder_binding_ids)
+                else:
+                    cond_live = any(assigned_counts.get(cid, 0) > 0 for cid in vca.vca_folder_binding_ids)
+            if static_live or cond_live:
                 live.add(vca.node_id)
                 changed = True
     return live
@@ -489,6 +503,8 @@ def _compute_pruned_cascades(
     snapshot: DawTemplateSnapshot,
     fates_by_id: Mapping[str, NodeFate],
     vca_by_controlled: Mapping[str, list[str]],
+    *,
+    link_template_vcas: bool = True,
 ) -> tuple[dict[str, tuple[str, ...]], dict[str, tuple[str, ...]]]:
     """Compute downstream orphaned buses and VCAs removed alongside each pruned/hidden node."""
     drop_fates = {"pruned_empty", "pruned_orphan", "hidden_powered_off"}
@@ -516,7 +532,7 @@ def _compute_pruned_cascades(
                 vname = snapshot.nodes_by_id[vid].name
                 if vname not in vcas:
                     vcas.append(vname)
-        if nd.vca_track and not vcas:
+        if nd.vca_track and not vcas and (link_template_vcas or not nd.vca_track_is_conditional):
             vnode = snapshot.nodes_by_name.get(nd.vca_track.strip().lower())
             if vnode is not None and vnode.node_kind == "vca" and fates_by_id.get(vnode.node_id) in drop_fates:
                 vcas.append(vnode.name)
@@ -524,12 +540,21 @@ def _compute_pruned_cascades(
     return downstream_map, vca_map
 
 
-def _index_vca_controllers(snapshot: DawTemplateSnapshot) -> dict[str, list[str]]:
+def _index_vca_controllers(
+    snapshot: DawTemplateSnapshot,
+    *,
+    link_template_vcas: bool = True,
+) -> dict[str, list[str]]:
     by_controlled: dict[str, list[str]] = {}
     for nid, nd in snapshot.nodes_by_id.items():
         if nd.node_kind != "vca":
             continue
-        for cid in nd.vca_controlled_ids:
+        controlled = (
+            nd.vca_controlled_ids + nd.vca_folder_binding_ids
+            if link_template_vcas
+            else nd.vca_controlled_ids
+        )
+        for cid in controlled:
             by_controlled.setdefault(cid, []).append(nid)
     return by_controlled
 
@@ -579,11 +604,17 @@ def _build_node_plans(
     fx_ids: set[str],
     *,
     cleanup_enabled: bool,
+    link_template_vcas: bool = True,
 ) -> tuple[dict[str, DawNodePlan], dict[str, DawNodePlan]]:
     fates_by_id, reasons_by_id, live_feeders_by_id, pruned_feeders_by_id = _evaluate_all_fates(
         snapshot, template_feeders, live_ids, fx_ids, cleanup_enabled=cleanup_enabled,
     )
-    casc_buses, casc_vcas = _compute_pruned_cascades(snapshot, fates_by_id, _index_vca_controllers(snapshot))
+    casc_buses, casc_vcas = _compute_pruned_cascades(
+        snapshot,
+        fates_by_id,
+        _index_vca_controllers(snapshot, link_template_vcas=link_template_vcas),
+        link_template_vcas=link_template_vcas,
+    )
     plans_by_id: dict[str, DawNodePlan] = {}
     plans_by_name: dict[str, DawNodePlan] = {}
     for nid, nd in snapshot.nodes_by_id.items():
@@ -610,15 +641,24 @@ def evaluate_template_topology(
     *,
     cleanup_enabled: bool = True,
     auto_route_enabled: bool = True,
+    link_template_vcas: bool = True,
     folder_name_by_id: Mapping[str, str] | None = None,
 ) -> DawTemplateTopology:
     """Evaluate deterministic routing chains and pruning/hiding fates for *snapshot* in ``< 1 ms``."""
     template_feeders = _build_template_feeders(snapshot)
     assigned_counts = _resolve_assigned_counts(snapshot, assignments, folder_name_by_id)
     fx_ids = _collect_fx_node_ids(snapshot, template_feeders)
-    live_ids = _propagate_liveness(snapshot, assigned_counts, fx_ids, template_feeders)
+    live_ids = _propagate_liveness(
+        snapshot, assigned_counts, fx_ids, template_feeders, link_template_vcas=link_template_vcas,
+    )
     plans_by_id, plans_by_name = _build_node_plans(
-        snapshot, assigned_counts, template_feeders, live_ids, fx_ids, cleanup_enabled=cleanup_enabled,
+        snapshot,
+        assigned_counts,
+        template_feeders,
+        live_ids,
+        fx_ids,
+        cleanup_enabled=cleanup_enabled,
+        link_template_vcas=link_template_vcas,
     )
     kept_mixer_auxes = tuple(
         plans_by_id[nid].name

@@ -441,6 +441,7 @@ class ReaperStageOptions:
     pan_law_db: float = 0.0
     remove_empty_folders: bool = True
     apply_track_colors: bool = True
+    link_template_vcas: bool = True
     fader_ceiling_db: float = 12.0
     bus_fader_overrides: dict[str, float] | None = None
     bus_outlier_overrides: dict[str, bool] | None = None

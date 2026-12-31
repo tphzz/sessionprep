@@ -73,6 +73,7 @@ from .reaper_rpp import (
     set_project_group_name,
     set_track_fader_db,
     set_track_group_field_bits,
+    track_mainsend,
     track_name,
     track_volpan,
 )
@@ -609,6 +610,7 @@ class _TemplatePruneContext:
     incoming_uids: set[str]
     outgoing_uids: set[str]
     vca_bindings: dict[str, _FolderVcaBinding]
+    rejected_vca_uids: frozenset[str] = frozenset()
 
 
 def _build_template_vca_index(
@@ -761,11 +763,89 @@ def _bind_child_and_nested_vcas(
             blocked.add(vca.uid)
 
 
+def _reaper_vca_ancestor_uids(start_uid: str, vca_idx: _TemplateVcaIndex) -> set[str]:
+    ancestors: set[str] = set()
+    stack = [start_uid]
+    while stack:
+        cur = stack.pop()
+        if cur in ancestors:
+            continue
+        ancestors.add(cur)
+        f_mask = vca_idx.follow_by_uid.get(cur, 0)
+        for g in range(REAPER_MAX_TRACK_GROUPS):
+            if f_mask & (1 << g):
+                stack.extend(vca_idx.vca_leads_by_group.get(g, ()))
+    return ancestors
+
+
+def _reaper_main_output_map(
+    tree: list[RppTrackNode],
+    all_nodes: list[RppTrackNode],
+) -> dict[str, str | None]:
+    """Map each REAPER track UID to its main downstream bus UID (enclosing folder or promoted MAINSEND 0 send)."""
+    parent_by_uid: dict[str, str | None] = {}
+
+    def _walk(nodes: list[RppTrackNode], puid: str | None) -> None:
+        for nd in nodes:
+            parent_by_uid[nd.uid] = puid
+            _walk(nd.children, nd.uid)
+
+    _walk(tree, None)
+    outgoing: dict[str, list[tuple[str, float, bool]]] = {}
+    n_tracks = len(all_nodes)
+    for dst in all_nodes:
+        for line in dst.chunk.find_lines("AUXRECV"):
+            parsed = parse_auxrecv_audio_line(line, n_tracks)
+            if parsed is None:
+                continue
+            src_idx, _mode, vol, muted = parsed
+            outgoing.setdefault(all_nodes[src_idx].uid, []).append((dst.uid, vol, muted))
+    live_bus = {
+        nd.uid for nd in all_nodes
+        if not _track_is_muted(nd.chunk) and track_volpan(nd.chunk)[0] > -90.0
+        and (track_mainsend(nd.chunk) or bool(outgoing.get(nd.uid)))
+    }
+    main_out: dict[str, str | None] = {}
+    for nd in all_nodes:
+        if track_mainsend(nd.chunk):
+            main_out[nd.uid] = parent_by_uid.get(nd.uid)
+        else:
+            cands = [(dst, vol) for dst, vol, mut in outgoing.get(nd.uid, ()) if not mut and vol > 1e-6]
+            pick = next((dst for dst, vol in cands if abs(vol - 1.0) < 0.02 and dst in live_bus), None)
+            if pick is None:
+                pick = next((dst for dst, _v in cands if dst in live_bus), None)
+            if pick is None and cands:
+                pick = cands[0][0]
+            main_out[nd.uid] = pick
+    return main_out
+
+
+def _reaper_bus_chain_vcas(
+    start_uid: str,
+    main_out: Mapping[str, str | None],
+    vca_idx: _TemplateVcaIndex,
+) -> set[str]:
+    vcas: set[str] = set()
+    visited: set[str] = set()
+    cur: str | None = start_uid
+    while cur is not None and cur not in visited:
+        visited.add(cur)
+        f_mask = vca_idx.follow_by_uid.get(cur, 0)
+        for g in range(REAPER_MAX_TRACK_GROUPS):
+            if f_mask & (1 << g):
+                for lead_uid in vca_idx.vca_leads_by_group.get(g, ()):
+                    vcas.update(_reaper_vca_ancestor_uids(lead_uid, vca_idx))
+        cur = main_out.get(cur)
+    return vcas
+
+
 def _discover_template_folder_vcas(
     tree: list[RppTrackNode],
     empty_entry_uids: set[str],
     incoming_uids: set[str],
     outgoing_uids: set[str],
+    *,
+    rejected_vca_uids: set[str] | None = None,
 ) -> dict[str, _FolderVcaBinding]:
     """Pair assignable REAPER folders with template leaf VCA tracks structurally (zero name matching)."""
     all_nodes: list[RppTrackNode] = []
@@ -778,6 +858,15 @@ def _discover_template_folder_vcas(
     blocked = _bind_direct_folder_vcas(assignable, vca_idx, bindings)
     adjacent_vcas = _bind_adjacent_entry_vcas(tree, empty_entry_uids, vca_idx, bindings, blocked)
     _bind_child_and_nested_vcas(assignable, empty_entry_uids, vca_idx, bindings, blocked, adjacent_vcas)
+    main_out = _reaper_main_output_map(tree, all_nodes)
+    for fuid in list(bindings):
+        bind = bindings[fuid]
+        if bind.controls_folder_directly:
+            continue
+        if _reaper_vca_ancestor_uids(bind.vca_uid, vca_idx) & _reaper_bus_chain_vcas(fuid, main_out, vca_idx):
+            if rejected_vca_uids is not None:
+                rejected_vca_uids.add(bind.vca_uid)
+            del bindings[fuid]
     return bindings
 
 
@@ -979,7 +1068,7 @@ def _prune_orphaned_rpp_vcas(
             in_active_folder = parent_by_uid.get(nd.uid) in active_folder_uids
             dead_unbound_leaf = (
                 (l_mask == 0)
-                and (f_mask != 0)
+                and (f_mask != 0 or nd.uid in paired_vca_uids)
                 and not (f_mask & active_leaf_vca_mask)
                 and (not in_active_folder or nd.uid in paired_vca_uids)
             )
@@ -1006,7 +1095,7 @@ def _prune_template_orphans(
     linked_vca_uids: set[str],
 ) -> tuple[list[RppTrackNode], list[str], list[str], list[str]]:
     _, initial_lead_masks = _collect_vca_followers_by_lead(tree, ctx.incoming_uids, ctx.outgoing_uids)
-    paired_vca_uids = {b.vca_uid for b in ctx.vca_bindings.values()}
+    paired_vca_uids = {b.vca_uid for b in ctx.vca_bindings.values()} | set(ctx.rejected_vca_uids)
     removed_folders, removed_buses, removed_vcas = list[str](), list[str](), list[str]()
     all_pruned_uids: set[str] = set()
     changed = True
@@ -1328,6 +1417,7 @@ class ReaperDawProcessor(DawProcessor):
             pan_law_db=float(cfg.get("reaper_pan_law_db", 0.0)),
             remove_empty_folders=bool(cfg.get("reaper_remove_empty_folders", True)),
             apply_track_colors=bool(cfg.get("reaper_apply_track_colors", True)),
+            link_template_vcas=bool(cfg.get("reaper_link_template_vcas", True)),
             fader_ceiling_db=float(self.fader_ceiling_db),
             bus_fader_overrides=dict(overrides) if isinstance(overrides, dict) else None,
             bus_outlier_overrides=dict(bus_out_ovr) if isinstance(bus_out_ovr, dict) else None,
@@ -1530,8 +1620,13 @@ class ReaperDawProcessor(DawProcessor):
         orig_flat = flatten_folder_tree(tree)
         old_uid_by_idx = {idx: nd.uid for idx, nd in enumerate(orig_flat)}
         in_uids, out_uids = collect_raw_auxrecv_uid_sets(orig_flat, old_uid_by_idx)
-        bindings = _discover_template_folder_vcas(tree, empty_entry_uids, in_uids, out_uids)
-        ctx = _TemplatePruneContext(old_uid_by_idx, empty_entry_uids, in_uids, out_uids, bindings)
+        rejected_vcas: set[str] = set()
+        bindings = _discover_template_folder_vcas(
+            tree, empty_entry_uids, in_uids, out_uids, rejected_vca_uids=rejected_vcas,
+        )
+        ctx = _TemplatePruneContext(
+            old_uid_by_idx, empty_entry_uids, in_uids, out_uids, bindings, frozenset(rejected_vcas),
+        )
         return root, tree, collect_reaper_vst3_donors(root), ctx
 
     def _assemble_project_ast(
@@ -1565,7 +1660,11 @@ class ReaperDawProcessor(DawProcessor):
         leaf_by_uid, protected_uids = self._insert_leaf_nodes(session, tree, records, opts, donors)
         removed_folders, removed_buses, removed_vcas = list[str](), list[str](), list[str]()
         if prune_ctx is not None:
-            linked_vca_uids = _link_active_folder_vcas(root, tree, prune_ctx.vca_bindings, leaf_by_uid, results)
+            linked_vca_uids = (
+                _link_active_folder_vcas(root, tree, prune_ctx.vca_bindings, leaf_by_uid, results)
+                if opts.link_template_vcas
+                else set()
+            )
             if opts.remove_empty_folders:
                 tree, removed_folders, removed_buses, removed_vcas = _prune_template_orphans(
                     root, tree, prune_ctx, protected_uids, linked_vca_uids,

@@ -805,3 +805,164 @@ def test_basic_routegroup_reordered_members_pruned_member_and_auto_route_off_ord
     ordered_names = [r.name for r in sorted(exp.routes, key=lambda r: r.order)]
     assert ordered_names == ["Vox_A", "Vox_B", "NewVox", "KIK", "KickHit", "Master"]
     assert "Master" in (exp.route_by_name("KickHit").output_targets)  # type: ignore[union-attr]
+
+
+def test_ardour_link_template_vcas_toggle_clears_unslaved_group_master_and_matches_preview(tmp_path: Path) -> None:
+    tpl_sess = parse_ardour_xml(build_blank_ardour_xml("ArVcaToggle", 48000))
+    root = tpl_sess.root
+    alloc = ArdourIdAllocator(root)
+    kik_id, kik_rg = add_ardour_bus_and_group(root, alloc, "KIK", target_bus_name="Master")
+    fx_id, _ = add_ardour_bus_and_group(root, alloc, "REV-1", target_bus_name="Master")
+    rgs = root.find("RouteGroups")
+    routes = root.find("Routes")
+    assert rgs is not None and routes is not None
+    # Make REV-1 an FX bus fed via send from KIK, and slave REV-1 to FX-VCA (#3)
+    kik_el = next(r for r in routes.findall("Route") if r.get("id") == kik_id)
+    fx_el = next(r for r in routes.findall("Route") if r.get("id") == fx_id)
+    for rg in list(rgs.findall("RouteGroup")):
+        if rg.get("id") == kik_rg:
+            rg.set("group-master-number", "1")
+        elif rg.get("subgroup-bus") == fx_id:
+            rgs.remove(rg)
+    ET.SubElement(kik_el, "Processor", {"id": alloc.next_id(), "name": "REV-1", "active": "1", "type": "intsend", "target": fx_id})
+    fx_slav = fx_el.find("Slavable")
+    if fx_slav is None:
+        fx_slav = ET.SubElement(fx_el, "Slavable")
+    ET.SubElement(fx_slav, "Master", {"number": "3"})
+    vm = root.find("VCAManager")
+    if vm is None:
+        vm = ET.SubElement(root, "VCAManager")
+    for num, nm, g_db, parent_n in ((1, "KIK-VCA", -3.0, 2), (2, "DRM-VCA", -2.0, 0), (3, "FX-VCA", 0.0, 0)):
+        vel = ET.SubElement(vm, "VCA", {"id": alloc.next_id(), "name": nm, "number": str(num)})
+        ET.SubElement(vel, "PresentationInfo", {"order": str(10 + num), "flags": "VCA,OrderSet", "color": "0"})
+        ET.SubElement(vel, "Controllable", {"name": "gaincontrol", "id": alloc.next_id(), "value": f"{db_to_linear_ardour(g_db):.12g}"})
+        ET.SubElement(vel, "Controllable", {"name": "mute", "id": alloc.next_id(), "value": "0"})
+        slav = ET.SubElement(vel, "Slavable")
+        if parent_n:
+            ET.SubElement(slav, "Master", {"number": str(parent_n)})
+    tpl_dir = tmp_path / "tpl_ar_vca"
+    tpl_dir.mkdir()
+    tpl_file = tpl_dir / "ar_vca.ardour"
+    tpl_file.write_bytes(finalize_ardour_xml_bytes(root, alloc))
+
+    def _run(link_vcas: bool, prune: bool, tag: str) -> tuple[object, object]:
+        tag_dir = tmp_path / tag
+        tag_dir.mkdir(parents=True, exist_ok=True)
+        sess = _make_session(
+            tag_dir,
+            [("e1", "Kick.wav", 2, 0.0, 0.0, "Kick")],
+            extra_config={"ardour_link_template_vcas": link_vcas, "ardour_remove_empty_folders": prune},
+        )
+        proc = ArdourDawProcessor(instance_id="ardour_0", template_name="ArVca", template_path=str(tpl_file))
+        proc.configure(sess.config)
+        proc.fetch(sess)
+        fids = {f["name"]: f["id"] for f in sess.daw_state[proc.id]["folders"]}
+        sess.daw_state[proc.id]["assignments"] = {"e1": fids["KIK"]}
+        prev = proc.preview_signal_flow(sess)
+        out = tmp_path / f"{tag}_out" / f"{tag}.ardour"
+        res = proc.transfer(sess, str(out))
+        assert res and all(r.success for r in res)
+        return parse_ardour_file(out), prev
+
+    exp_on, prev_on = _run(True, True, "ArVcaOn")
+    assert exp_on.route_by_name("Kick").vca_master_numbers == (1,)  # type: ignore[union-attr]
+    assert prev_on.nodes["Kick"].vca_offset_db == -5.0  # type: ignore[union-attr]
+    assert sorted(v.name for v in exp_on.vcas) == ["DRM-VCA", "FX-VCA", "KIK-VCA"]  # type: ignore[union-attr]
+
+    exp_off_p, prev_off = _run(False, True, "ArVcaOffPrune")
+    assert exp_off_p.route_by_name("Kick").vca_master_numbers == ()  # type: ignore[union-attr]
+    assert prev_off.nodes["Kick"].vca_offset_db == 0.0  # type: ignore[union-attr]
+    assert next(rg for rg in exp_off_p.route_groups if rg.name == "KIK").group_master_number == 0  # type: ignore[union-attr]
+    assert [v.name for v in exp_off_p.vcas] == ["FX-VCA"]  # type: ignore[union-attr]
+
+    exp_off_k, _ = _run(False, False, "ArVcaOffKeep")
+    assert exp_off_k.route_by_name("Kick").vca_master_numbers == ()  # type: ignore[union-attr]
+    assert next(rg for rg in exp_off_k.route_groups if rg.name == "KIK").group_master_number == 0  # type: ignore[union-attr]
+    assert sorted(v.name for v in exp_off_k.vcas) == ["DRM-VCA", "FX-VCA", "KIK-VCA"]  # type: ignore[union-attr]
+
+
+def test_ardour_vca_off_detaches_unpopulated_surviving_groups_preserves_preslaved_and_blank_mode(tmp_path: Path) -> None:
+    """Disabling ardour_link_template_vcas with cleanup matches preview across unpopulated surviving RouteGroups, preserves pre-slaved groups, and succeeds in Blank mode."""
+    from sessionpreplib.daw_processors.daw_topology_extractors import extract_ardour_template_snapshot
+    from sessionpreplib.daw_processors.template_topology import evaluate_template_topology
+
+    tpl_sess = parse_ardour_xml(build_blank_ardour_xml("ArParityOff", 48000))
+    root = tpl_sess.root
+    alloc = ArdourIdAllocator(root)
+    cmus_id, cmus_rg = add_ardour_bus_and_group(root, alloc, "cMUS", target_bus_name="Master")
+    gtr_id, gtr_rg = add_ardour_bus_and_group(root, alloc, "GTR", target_bus_name="cMUS")
+    pre_id, pre_rg = add_ardour_bus_and_group(root, alloc, "PRE", target_bus_name="Master")
+    rgs = root.find("RouteGroups")
+    routes = root.find("Routes")
+    assert rgs is not None and routes is not None
+    # Slave cMUS bus to MUS-VCA (#2); assign unslaved CMUS-VCA (#4) to cMUS RouteGroup and GTR-VCA (#3 -> #2) to GTR RouteGroup
+    cmus_el = next(r for r in routes.findall("Route") if r.get("id") == cmus_id)
+    cmus_slav = cmus_el.find("Slavable")
+    if cmus_slav is None:
+        cmus_slav = ET.SubElement(cmus_el, "Slavable")
+    ET.SubElement(cmus_slav, "Master", {"number": "2"})
+    # Pre-existing slaved track inside PRE RouteGroup on PRE-VCA (#5)
+    pre_trk_id = alloc.next_id()
+    pre_trk = ET.SubElement(routes, "Route", {"id": pre_trk_id, "name": "PreAudio", "default-type": "audio"})
+    ET.SubElement(pre_trk, "PresentationInfo", {"order": "5", "flags": "AudioTrack,OrderSet", "color": "0"})
+    pre_slav = ET.SubElement(pre_trk, "Slavable")
+    ET.SubElement(pre_slav, "Master", {"number": "5"})
+    for rg in rgs.findall("RouteGroup"):
+        if rg.get("id") == gtr_rg:
+            rg.set("group-master-number", "3")
+        elif rg.get("id") == cmus_rg:
+            rg.set("group-master-number", "4")
+        elif rg.get("id") == pre_rg:
+            rg.set("group-master-number", "5")
+            rg.set("routes", pre_trk_id)
+    vm = root.find("VCAManager")
+    if vm is None:
+        vm = ET.SubElement(root, "VCAManager")
+    for num, nm, parent_n in ((2, "MUS-VCA", 0), (3, "GTR-VCA", 2), (4, "CMUS-VCA", 0), (5, "PRE-VCA", 0)):
+        vel = ET.SubElement(vm, "VCA", {"id": alloc.next_id(), "name": nm, "number": str(num)})
+        ET.SubElement(vel, "PresentationInfo", {"order": str(20 + num), "flags": "VCA,OrderSet", "color": "0"})
+        ET.SubElement(vel, "Controllable", {"name": "gaincontrol", "id": alloc.next_id(), "value": "1"})
+        ET.SubElement(vel, "Controllable", {"name": "mute", "id": alloc.next_id(), "value": "0"})
+        slav = ET.SubElement(vel, "Slavable")
+        if parent_n:
+            ET.SubElement(slav, "Master", {"number": str(parent_n)})
+    tpl_dir = tmp_path / "tpl_ar_parity"
+    tpl_dir.mkdir()
+    tpl_file = tpl_dir / "ar_parity.ardour"
+    tpl_file.write_bytes(finalize_ardour_xml_bytes(root, alloc))
+
+    snap = extract_ardour_template_snapshot(tpl_file)
+    assert snap is not None
+    gtr_nid = f"group:{gtr_rg}"
+    assert snap.nodes_by_id[gtr_nid].vca_track is None  # Bus-chain double-VCA guard suppresses blocked GTR-VCA on GTR
+    plan_off = evaluate_template_topology(snap, {"e1": gtr_nid}, cleanup_enabled=True, link_template_vcas=False)
+    assert set(plan_off.orphan_vcas_pruned) == {"CMUS-VCA", "GTR-VCA"}
+
+    src_dir = tmp_path / "src_run"
+    src_dir.mkdir()
+    sess = _make_session(
+        src_dir, [("e1", "Gtr.wav", 2, 0.0, 0.0, "Gtr")],
+        extra_config={"ardour_link_template_vcas": False, "ardour_remove_empty_folders": True},
+    )
+    proc = ArdourDawProcessor(instance_id="ardour_0", template_name="Parity", template_path=str(tpl_file))
+    proc.configure(sess.config)
+    proc.fetch(sess)
+    fids = {f["name"]: f["id"] for f in sess.daw_state[proc.id]["folders"]}
+    sess.daw_state[proc.id]["assignments"] = {"e1": fids["GTR"]}
+    out = tmp_path / "out_parity" / "ArParityOff.ardour"
+    res = proc.transfer(sess, str(out))
+    assert res and all(r.success for r in res)
+    exp = parse_ardour_file(out)
+    assert sorted(v.name for v in exp.vcas) == ["MUS-VCA", "PRE-VCA"]
+    assert next(rg for rg in exp.route_groups if rg.name == "PRE").group_master_number == 5
+
+    # Blank Ardour project with ardour_link_template_vcas=False succeeds cleanly
+    blank_proc = ArdourDawProcessor(instance_id="ardour_blank", template_name="Blank Ardour", is_blank_project=True)
+    blank_proc.configure(sess.config)
+    blank_proc.fetch(sess)
+    bfids = sess.daw_state[blank_proc.id]["folders"]
+    assert bfids
+    sess.daw_state[blank_proc.id]["assignments"] = {"e1": bfids[0]["id"]}
+    out_blank = tmp_path / "out_blank" / "BlankNoVca.ardour"
+    res_blank = blank_proc.transfer(sess, str(out_blank))
+    assert res_blank and all(r.success for r in res_blank)

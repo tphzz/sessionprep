@@ -7,13 +7,14 @@ from dataclasses import dataclass, field
 import logging
 import math
 import os
+import re
 from typing import Any
 
 import numpy as np
 import soundfile as sf
 import songlib
 from songlib.constants import MIXTOOL_CLASS_ID
-from songlib.lowlevel import db_from_gain
+from songlib.lowlevel import db_from_gain, extract_xml_attr, find_balanced_blocks
 
 from ..models import ParamSpec, SessionContext, TrackContext
 from ..signal_flow import (
@@ -84,6 +85,7 @@ _BUS_CHANNEL_KINDS: frozenset[str] = frozenset({"AudioGroupChannel", "BusChannel
 _FX_CHANNEL_KINDS: frozenset[str] = frozenset({"AudioEffectChannel", "FXChannel"})
 _VCA_CHANNEL_KINDS: frozenset[str] = frozenset({"AudioVCAChannel", "VCAChannel"})
 _AUDIO_LEAF_KINDS: frozenset[str] = frozenset({"AudioTrackChannel", "AudioSynthChannel", "InstrumentChannel"})
+_AUTO_PARAM_UID_RE = re.compile(r"param:///AudioMixer/(\{[0-9A-Fa-f-]+\})/")
 
 
 def normalize_studiopro_gain_mode(value: str | None) -> str:
@@ -238,9 +240,19 @@ class StudioProStageOptions:
     auto_route_folders: bool = True
     remove_empty_folders: bool = True
     apply_track_colors: bool = True
+    link_template_vcas: bool = True
     fader_ceiling_db: float = STUDIOPRO_FADER_MAX_DB
     bus_fader_overrides: dict[str, float] | None = None
     bus_outlier_overrides: dict[str, bool] | None = None
+
+
+@dataclass(frozen=True)
+class StudioProFolderVcaBinding:
+    """Validated mapping from an assignable Studio Pro folder to an unlinked template leaf VCA."""
+
+    vca_uid: str
+    vca_name: str
+    vca_lookup_name: str = ""
 
 
 @dataclass
@@ -313,13 +325,7 @@ def _compute_vca_chain_state(song: songlib.SongSession) -> dict[str, tuple[float
                 vca_by_name[lbl] = ch
 
     def _resolve_vca(uid_ref: str | None, name_ref: str | None) -> songlib.SongChannel | None:
-        if uid_ref:
-            found = vca_by_uid.get(uid_ref.lower())
-            if found is not None:
-                return found
-        if name_ref:
-            return vca_by_name.get(name_ref.strip().lower())
-        return None
+        return _resolve_studiopro_vca_ref(uid_ref, name_ref, vca_by_uid, vca_by_name)
 
     def _walk(ch: songlib.SongChannel) -> tuple[float, bool]:
         total_db = 0.0
@@ -344,6 +350,207 @@ def _compute_vca_chain_state(song: songlib.SongSession) -> dict[str, tuple[float
         if ch.uid:
             result[ch.uid.lower()] = _walk(ch)
     return result
+
+
+def studiopro_vca_effective_state(
+    song: songlib.SongSession,
+    vca_uid: str,
+    *,
+    vca_chain_state: Mapping[str, tuple[float, bool]] | None = None,
+) -> tuple[float, bool]:
+    """Return cumulative ``(offset_db, muted)`` for a leaf track slaved to *vca_uid*."""
+    target_lc = (vca_uid or "").strip().lower()
+    if not target_lc:
+        return 0.0, False
+    vca = next((c for c in song.channels if c.kind in _VCA_CHANNEL_KINDS and c.uid and c.uid.lower() == target_lc), None)
+    if vca is None:
+        return 0.0, False
+    chain = _compute_vca_chain_state(song) if vca_chain_state is None else vca_chain_state
+    parent_db, parent_muted = chain.get(target_lc, (0.0, False))
+    vdb = vca.volume_db
+    if vca.muted or vdb is None or not math.isfinite(vdb) or vdb <= STUDIOPRO_FADER_MIN_DB or parent_muted:
+        return 0.0, True
+    return round(float(vdb) + float(parent_db), 4), False
+
+
+@dataclass(frozen=True)
+class _StudioProVcaIndex:
+    ch_by_uid: Mapping[str, songlib.SongChannel]
+    ch_by_name: Mapping[str, songlib.SongChannel]
+    vca_by_uid: Mapping[str, songlib.SongChannel]
+    vca_by_name: Mapping[str, songlib.SongChannel]
+    vca_key_counts: Mapping[str, int]
+    controlled_channels: Mapping[str, tuple[songlib.SongChannel, ...]]
+    folder_child_ch_uids: Mapping[str, frozenset[str]]
+    auto_vcas_by_folder: Mapping[str, tuple[str, ...]]
+
+
+def _extract_studiopro_folder_auto_vcas(song_xml: str, vca_uids_lc: set[str]) -> dict[str, tuple[str, ...]]:
+    """Map lowercase ``FolderTrack`` IDs to ordered unique VCA UIDs targeted by child ``AutomationTrack``s."""
+    by_folder: dict[str, list[str]] = {}
+    for s, e, ot in find_balanced_blocks(song_xml, "AutomationTrack"):
+        pf = (extract_xml_attr(ot, "parentFolder") or "").strip().lower()
+        if not pf:
+            continue
+        bucket = by_folder.setdefault(pf, [])
+        for m in _AUTO_PARAM_UID_RE.finditer(song_xml[s:e]):
+            uid_lc = m.group(1).lower()
+            if uid_lc in vca_uids_lc and uid_lc not in bucket:
+                bucket.append(uid_lc)
+    return {k: tuple(v) for k, v in by_folder.items() if v}
+
+
+def _resolve_studiopro_vca_ref(
+    uid_ref: str | None,
+    name_ref: str | None,
+    vca_by_uid: Mapping[str, songlib.SongChannel],
+    vca_by_name: Mapping[str, songlib.SongChannel],
+) -> songlib.SongChannel | None:
+    if uid_ref:
+        hit = vca_by_uid.get(uid_ref.split("/", 1)[0].strip().lower())
+        if hit is not None:
+            return hit
+    if name_ref:
+        return vca_by_name.get(name_ref.strip().lower())
+    return None
+
+
+def _build_studiopro_vca_index(song: songlib.SongSession, song_xml: str | None) -> _StudioProVcaIndex:
+    ch_by_uid: dict[str, songlib.SongChannel] = {}
+    ch_by_name: dict[str, songlib.SongChannel] = {}
+    vca_by_uid: dict[str, songlib.SongChannel] = {}
+    vca_by_name: dict[str, songlib.SongChannel] = {}
+    vca_key_counts: dict[str, int] = {}
+    for ch in song.channels:
+        if ch.uid:
+            ch_by_uid[ch.uid.lower()] = ch
+        for raw_k in (ch.label, ch.name):
+            k = (raw_k or "").strip().lower()
+            if k and ch.kind not in _VCA_CHANNEL_KINDS:
+                ch_by_name.setdefault(k, ch)
+        if ch.kind in _VCA_CHANNEL_KINDS and ch.uid:
+            vca_by_uid[ch.uid.lower()] = ch
+            keys = {(raw_k or "").strip().lower() for raw_k in (ch.label, ch.name) if (raw_k or "").strip()}
+            for k in keys:
+                vca_by_name.setdefault(k, ch)
+                vca_key_counts[k] = vca_key_counts.get(k, 0) + 1
+
+    controlled: dict[str, list[songlib.SongChannel]] = {}
+    for ch in song.channels:
+        if not (ch.vca_parent_id or ch.vca_parent):
+            continue
+        parent_vca = _resolve_studiopro_vca_ref(ch.vca_parent_id, ch.vca_parent, vca_by_uid, vca_by_name)
+        if parent_vca is not None and parent_vca.uid:
+            controlled.setdefault(parent_vca.uid.lower(), []).append(ch)
+
+    child_ch: dict[str, set[str]] = {}
+    for trk in song.tracks:
+        if trk.tag in ("MediaTrack", "SynthTrack", "InstrumentTrack") and trk.parent_folder_id and trk.channel_id:
+            child_ch.setdefault(trk.parent_folder_id.lower(), set()).add(trk.channel_id.lower())
+
+    auto_vcas = _extract_studiopro_folder_auto_vcas(song_xml, set(vca_by_uid)) if song_xml else {}
+    return _StudioProVcaIndex(
+        ch_by_uid=ch_by_uid,
+        ch_by_name=ch_by_name,
+        vca_by_uid=vca_by_uid,
+        vca_by_name=vca_by_name,
+        vca_key_counts=vca_key_counts,
+        controlled_channels={k: tuple(v) for k, v in controlled.items()},
+        folder_child_ch_uids={k: frozenset(v) for k, v in child_ch.items()},
+        auto_vcas_by_folder=auto_vcas,
+    )
+
+
+def _studiopro_vca_ancestors(start_uid_lc: str, idx: _StudioProVcaIndex) -> set[str]:
+    ancestors: set[str] = set()
+    cur = idx.vca_by_uid.get(start_uid_lc)
+    while cur is not None and cur.uid:
+        uid_lc = cur.uid.lower()
+        if uid_lc in ancestors:
+            break
+        ancestors.add(uid_lc)
+        cur = _resolve_studiopro_vca_ref(cur.vca_parent_id, cur.vca_parent, idx.vca_by_uid, idx.vca_by_name)
+    return ancestors
+
+
+def _studiopro_bus_chain_vca_uids(start_bus_uid_lc: str, idx: _StudioProVcaIndex) -> set[str]:
+    vcas: set[str] = set()
+    visited: set[str] = set()
+    cur = idx.ch_by_uid.get(start_bus_uid_lc)
+    while cur is not None and cur.uid:
+        uid_lc = cur.uid.lower()
+        if uid_lc in visited or cur.kind == "AudioOutputChannel":
+            break
+        visited.add(uid_lc)
+        v_parent = _resolve_studiopro_vca_ref(cur.vca_parent_id, cur.vca_parent, idx.vca_by_uid, idx.vca_by_name)
+        if v_parent is not None and v_parent.uid:
+            vcas.update(_studiopro_vca_ancestors(v_parent.uid.lower(), idx))
+        nxt: songlib.SongChannel | None = None
+        if cur.output_id:
+            nxt = idx.ch_by_uid.get(cur.output_id.split("/", 1)[0].strip().lower())
+        if nxt is None and cur.output_name:
+            nxt = idx.ch_by_name.get(cur.output_name.strip().lower())
+        cur = nxt
+    return vcas
+
+
+def _studiopro_candidate_vca(fdict: Mapping[str, Any], idx: _StudioProVcaIndex) -> songlib.SongChannel | None:
+    tid_lc = str(fdict.get("track_id") or "").strip().lower()
+    if tid_lc:
+        auto_cands = idx.auto_vcas_by_folder.get(tid_lc, ())
+        if len(auto_cands) == 1:
+            return idx.vca_by_uid.get(auto_cands[0])
+        if len(auto_cands) > 1:
+            return None
+    fname_lc = str(fdict.get("name") or "").strip().lower()
+    if not fname_lc:
+        return None
+    for pat in (f"{fname_lc}-vca", f"{fname_lc} vca", f"{fname_lc}_vca"):
+        if idx.vca_key_counts.get(pat, 0) == 1 and pat in idx.vca_by_name:
+            return idx.vca_by_name[pat]
+    return None
+
+
+def discover_studiopro_folder_vcas(
+    song: songlib.SongSession,
+    song_xml: str | None = None,
+    *,
+    auto_route_folders: bool = True,
+) -> dict[str, StudioProFolderVcaBinding]:
+    """Pair assignable Studio Pro folders with clean, unlinked template leaf VCA channels."""
+    idx = _build_studiopro_vca_index(song, song_xml)
+    if not idx.vca_by_uid:
+        return {}
+    bindings: dict[str, StudioProFolderVcaBinding] = {}
+    claimed_uids: set[str] = set()
+    for fdict in collect_studiopro_assignable_folders(song):
+        vca = _studiopro_candidate_vca(fdict, idx)
+        if vca is None or not vca.uid:
+            continue
+        v_uid_lc = vca.uid.lower()
+        if v_uid_lc in claimed_uids:
+            continue
+        raw_vca_name = vca.label if (vca.label or "").strip() else (vca.name or "")
+        vca_name = raw_vca_name.strip()
+        if not vca_name or idx.vca_key_counts.get(vca_name.lower(), 0) != 1:
+            continue
+        tid_lc = str(fdict.get("track_id") or "").strip().lower()
+        folder_children = idx.folder_child_ch_uids.get(tid_lc, frozenset())
+        existing = idx.controlled_channels.get(v_uid_lc, ())
+        if any(
+            (ch.kind not in _AUDIO_LEAF_KINDS) or ((ch.uid or "").lower() not in folder_children)
+            for ch in existing
+        ):
+            continue
+        bus_uid_lc = str(fdict.get("bus_channel_uid") or "").strip().lower()
+        if auto_route_folders and bus_uid_lc:
+            if _studiopro_vca_ancestors(v_uid_lc, idx) & _studiopro_bus_chain_vca_uids(bus_uid_lc, idx):
+                continue
+        claimed_uids.add(v_uid_lc)
+        bindings[str(fdict["id"])] = StudioProFolderVcaBinding(
+            vca_uid=vca.uid, vca_name=vca_name, vca_lookup_name=raw_vca_name,
+        )
+    return bindings
 
 
 def collect_studiopro_assignable_folders(

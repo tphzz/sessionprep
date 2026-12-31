@@ -264,7 +264,7 @@ def test_all_seven_daw_prefs_share_identical_four_cards_and_common_row_positions
             assert f"{dp_id}_apply_trim_gain" not in by_key
             assert (f"{dp_id}_pan_law_db" in by_key) == (dp_id == "dawproject")
 
-            # Card 3: identical top 3 common rows across all 6 DAWs; Groups/VCAs only on Pro Tools
+            # Card 3: identical top 3 common rows across all 7 DAWs; Row 4 VCA link on 4 direct-VCA DAWs; subsection only on Pro Tools
             routing_labels = _card_row_labels(cards["Routing, Cleanup & Colors"])
             expected_routing = [
                 "Auto-route Tracks to Folder Bus",
@@ -277,6 +277,8 @@ def test_all_seven_daw_prefs_share_identical_four_cards_and_common_row_positions
                     "Pro Tools Group Type",
                     "Link Groups to Template VCAs",
                 ])
+            elif dp_id in ("reaper", "studiopro", "cubase", "ardour"):
+                expected_routing.append("Link Tracks to Template VCAs")
             assert routing_labels == expected_routing, f"{dp_id} Card 3 rows: {routing_labels}"
 
             # Semantic micro-header dividers only where DAW-specific controls exist

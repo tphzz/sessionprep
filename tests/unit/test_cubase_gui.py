@@ -90,6 +90,7 @@ def test_cubase_prefs_page_templates_widget_cards_info_row_trim_wiring_and_signa
         "cubase_auto_route_folders",
         "cubase_remove_empty_folders",
         "cubase_apply_track_colors",
+        "cubase_link_template_vcas",
     ]
     prune_cb = dict(widgets_dict["daw_processors.cubase"])["cubase_remove_empty_folders"]
     assert isinstance(prune_cb, QCheckBox) and prune_cb.isChecked() is True

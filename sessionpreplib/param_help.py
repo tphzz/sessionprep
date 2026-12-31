@@ -190,6 +190,7 @@ PARAM_GROUP_REGISTRY: dict[str, str] = {
     "reaper_pan_law_db": "Gain Staging & Bus Calibration",
     "reaper_remove_empty_folders": "Routing, Cleanup & Colors",
     "reaper_apply_track_colors": "Routing, Cleanup & Colors",
+    "reaper_link_template_vcas": "Routing, Cleanup & Colors",
     "reaper_strip_scope": "Strip Silence",
     "reaper_strip_threshold_db": "Strip Silence",
     "reaper_strip_min_duration_ms": "Strip Silence",
@@ -227,6 +228,7 @@ PARAM_GROUP_REGISTRY: dict[str, str] = {
     "studiopro_auto_route_folders": "Routing, Cleanup & Colors",
     "studiopro_remove_empty_folders": "Routing, Cleanup & Colors",
     "studiopro_apply_track_colors": "Routing, Cleanup & Colors",
+    "studiopro_link_template_vcas": "Routing, Cleanup & Colors",
     "studiopro_strip_scope": "Strip Silence",
     "studiopro_strip_threshold_db": "Strip Silence",
     "studiopro_strip_min_duration_ms": "Strip Silence",
@@ -245,6 +247,7 @@ PARAM_GROUP_REGISTRY: dict[str, str] = {
     "cubase_auto_route_folders": "Routing, Cleanup & Colors",
     "cubase_remove_empty_folders": "Routing, Cleanup & Colors",
     "cubase_apply_track_colors": "Routing, Cleanup & Colors",
+    "cubase_link_template_vcas": "Routing, Cleanup & Colors",
     "cubase_strip_scope": "Strip Silence",
     "cubase_strip_threshold_db": "Strip Silence",
     "cubase_strip_min_duration_ms": "Strip Silence",
@@ -263,6 +266,7 @@ PARAM_GROUP_REGISTRY: dict[str, str] = {
     "ardour_auto_route_folders": "Routing, Cleanup & Colors",
     "ardour_remove_empty_folders": "Routing, Cleanup & Colors",
     "ardour_apply_track_colors": "Routing, Cleanup & Colors",
+    "ardour_link_template_vcas": "Routing, Cleanup & Colors",
     "ardour_strip_scope": "Strip Silence",
     "ardour_strip_threshold_db": "Strip Silence",
     "ardour_strip_min_duration_ms": "Strip Silence",
@@ -2069,6 +2073,24 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         what_it_controls="Applies SessionPrep group colors onto newly created REAPER audio tracks and Blank Project auto-folders.",
         impact_scope="phase3",
     ),
+    "reaper_link_template_vcas": ParamHelp(
+        summary="Links newly inserted REAPER audio tracks to their assigned folder's template leaf VCA leader.",
+        what_it_controls=(
+            "Links newly inserted audio tracks directly to their assigned folder's template leaf VCA "
+            "master (via REAPER VCA Track Groups) so VCA faders scale individual tracks and their "
+            "post-fader sends rather than the folder bus."
+        ),
+        when_to_adjust=(
+            "Keep enabled if your template uses per-folder leaf VCAs (e.g., KIK-VCA, VOX-VCA) feeding family VCAs.",
+            "Disable if you want inserted tracks unlinked from template VCAs for manual VCA wiring.",
+        ),
+        interactions=(
+            "Double-VCA protection: automatically skips leaf VCA linking if the folder bus or any downstream bus is already controlled by that VCA or a parent VCA, preventing double attenuation.",
+            "When disabled with Clean Up Unused Template Tracks enabled, unused leaf and parent VCAs with zero controlled tracks or buses are pruned (FX VCAs remain intact).",
+            "Applies in Mix Template mode only (Blank Project mode has no template VCAs); reflected live in Phase 3's summary strip (VCAs) and Signal Flow preview.",
+        ),
+        impact_scope="phase3",
+    ),
     "reaper_strip_scope": ParamHelp(
         summary="Choose which REAPER tracks receive non-destructive Strip Silence subclips.",
         what_it_controls="Splits quiet gaps into non-destructive item subclips with boundary fades referencing the original audio files in the project's Media folder.",
@@ -2358,6 +2380,24 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         what_it_controls="Applies your SessionPrep group colors to created Studio Pro tracks, console channels, and Blank Project Bus Folders.",
         impact_scope="phase3",
     ),
+    "studiopro_link_template_vcas": ParamHelp(
+        summary="Links newly inserted Studio Pro audio tracks to their assigned folder's template leaf VCA channel.",
+        what_it_controls=(
+            "Links newly inserted audio tracks directly to their assigned folder's template leaf VCA "
+            "channel so VCA faders scale individual tracks and their post-fader sends rather than "
+            "the folder's bus channel."
+        ),
+        when_to_adjust=(
+            "Keep enabled if your template uses per-folder leaf VCAs (e.g., KIK-VCA, VOX-VCA) feeding family VCAs.",
+            "Disable if you want inserted tracks unlinked from template VCAs for manual VCA wiring.",
+        ),
+        interactions=(
+            "Double-VCA protection: automatically skips leaf VCA linking if the folder's bus or any downstream bus is already controlled by that VCA or a parent VCA, preventing double attenuation.",
+            "When disabled with Clean Up Unused Template Tracks enabled, unused leaf and parent VCAs with zero controlled tracks or buses are pruned (FX VCAs remain intact).",
+            "Applies in Mix Template mode only (Blank Project mode has no template VCAs); reflected live in Phase 3's summary strip (VCAs) and Signal Flow preview.",
+        ),
+        impact_scope="phase3",
+    ),
     "studiopro_strip_scope": ParamHelp(
         summary="Choose which Fender Studio Pro tracks receive non-destructive Strip Silence subclips.",
         what_it_controls="Splits quiet stretches into non-destructive audio event subclips referencing the shared WAV files in the song's Media folder, complete with editable fade-in and fade-out handles.",
@@ -2495,6 +2535,24 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         what_it_controls="Maps SessionPrep group colors to the closest color in your template's project palette in Mix Template mode, or adds your exact SessionPrep group colors in Blank Project mode.",
         impact_scope="phase3",
     ),
+    "cubase_link_template_vcas": ParamHelp(
+        summary="Links newly inserted Cubase / Nuendo audio tracks to their assigned folder's template leaf VCA fader.",
+        what_it_controls=(
+            "Links newly inserted audio tracks directly to their assigned folder's template leaf VCA "
+            "fader so VCA faders scale individual tracks and their post-fader sends rather than "
+            "the folder's Group Channel."
+        ),
+        when_to_adjust=(
+            "Keep enabled if your template uses per-folder leaf VCAs (e.g., KIK-VCA, VOX-VCA) feeding family VCAs.",
+            "Disable if you want inserted tracks unlinked from template VCAs for manual VCA wiring.",
+        ),
+        interactions=(
+            "Double-VCA protection: automatically skips leaf VCA linking if the folder's Group Channel or any downstream bus is already controlled by that VCA or a parent VCA, preventing double attenuation.",
+            "When disabled with Clean Up Unused Template Tracks enabled, unused leaf and parent VCAs with zero controlled tracks or buses are pruned (FX VCAs remain intact).",
+            "Applies in Mix Template mode only (Blank Project mode has no template VCAs); reflected live in Phase 3's summary strip (VCAs) and Signal Flow preview.",
+        ),
+        impact_scope="phase3",
+    ),
     "cubase_strip_scope": ParamHelp(
         summary="Choose which Cubase / Nuendo tracks receive non-destructive Strip Silence audio event subclips.",
         what_it_controls="Splits quiet stretches into non-destructive audio event subclips referencing the shared audio files in the project's Audio pool, with editable linear Fade In and Fade Out.",
@@ -2630,6 +2688,24 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
     "ardour_apply_track_colors": ParamHelp(
         summary="Apply SessionPrep group colors to newly created Ardour tracks and Blank Project buses.",
         what_it_controls="Applies your exact SessionPrep group colors onto created Ardour audio tracks and Blank Project buses and track groups.",
+        impact_scope="phase3",
+    ),
+    "ardour_link_template_vcas": ParamHelp(
+        summary="Links newly inserted Ardour audio tracks to their assigned group's template leaf VCA master.",
+        what_it_controls=(
+            "Links newly inserted audio tracks directly to their assigned group's template leaf VCA "
+            "master so VCA faders scale individual tracks and their post-fader sends rather than "
+            "the subgroup bus."
+        ),
+        when_to_adjust=(
+            "Keep enabled if your template uses per-folder leaf VCAs (e.g., KIK-VCA, VOX-VCA) feeding family VCAs.",
+            "Disable if you want inserted tracks unlinked from template VCAs for manual VCA wiring.",
+        ),
+        interactions=(
+            "Double-VCA protection: automatically skips leaf VCA linking if the folder's bus or any downstream bus is already controlled by that VCA or a parent VCA, preventing double attenuation.",
+            "When disabled with Clean Up Unused Template Tracks enabled, unused leaf and parent VCAs with zero controlled tracks or buses are pruned (FX VCAs remain intact).",
+            "Applies in Mix Template mode only (Blank Project mode has no template VCAs); reflected live in Phase 3's summary strip (VCAs) and Signal Flow preview.",
+        ),
         impact_scope="phase3",
     ),
     "ardour_strip_scope": ParamHelp(

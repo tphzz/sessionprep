@@ -946,6 +946,42 @@ def _slavable_master_nums(el: ET.Element) -> list[int]:
     ]
 
 
+def detach_unslaved_route_group_vcas(
+    root: ET.Element,
+    route_group_ids: Collection[str] | None = None,
+) -> None:
+    """Clear ``group-master-number`` to ``0`` on unslaved RouteGroups (all groups if ``route_group_ids is None``)."""
+    target_ids = (
+        {str(gid).strip() for gid in route_group_ids if str(gid).strip()}
+        if route_group_ids is not None
+        else None
+    )
+    rgs_el = root.find("RouteGroups")
+    routes_el = root.find("Routes")
+    if rgs_el is None or (target_ids is not None and not target_ids):
+        return
+    slaved_nums_by_rid: dict[str, set[int]] = {}
+    if routes_el is not None:
+        for r_el in routes_el.findall("Route"):
+            rid = (r_el.get("id") or "").strip()
+            if rid:
+                slaved_nums_by_rid[rid] = {n for n in _slavable_master_nums(r_el) if n > 0}
+    for rg_el in rgs_el.findall("RouteGroup"):
+        rg_id = (rg_el.get("id") or "").strip()
+        if target_ids is not None and rg_id not in target_ids:
+            continue
+        raw_n = (rg_el.get("group-master-number") or "").strip()
+        vnum = int(raw_n) if raw_n.isdigit() else 0
+        if vnum <= 0:
+            continue
+        check_rids = [tok for tok in (rg_el.get("routes") or "").split() if tok]
+        sub_id = (rg_el.get("subgroup-bus") or "").strip()
+        if sub_id:
+            check_rids.append(sub_id)
+        if not any(vnum in slaved_nums_by_rid.get(rid, ()) for rid in check_rids):
+            rg_el.set("group-master-number", "0")
+
+
 def _prune_unused_vcas(root: ET.Element) -> tuple[str, ...]:
     used_vca_nums: set[int] = set()
     routes_el = root.find("Routes")

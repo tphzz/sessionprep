@@ -407,8 +407,8 @@ def _rpp_vca_links(
     tree: list[RppTrackNode],
     flat_nodes: list[RppTrackNode],
     empty_entry_uids: set[str],
-) -> tuple[set[str], dict[str, set[str]], dict[str, str]]:
-    """Return ``(pure_vca_uids, controlled_by_vca_uid, vca_name_by_folder_uid)``."""
+) -> tuple[set[str], dict[str, set[str]], dict[str, set[str]], dict[str, str], set[str]]:
+    """Return ``(pure_vcas, static_controlled, cond_folder_bindings, vca_name_by_folder, cond_folders)``."""
     from . import reaper_rpp as _rpp
     from .reaper import _collect_vca_followers_by_lead, _discover_template_folder_vcas
 
@@ -420,12 +420,18 @@ def _rpp_vca_links(
     followers_by_lead, _ = _collect_vca_followers_by_lead(tree, raw_in, raw_out)
     name_by_uid = {nd.uid: (_rpp.track_name(nd.chunk) or nd.uid) for nd in flat_nodes}
 
-    controlled: dict[str, set[str]] = {v: set(followers_by_lead.get(v, ())) for v in pure_vcas}
+    static_controlled: dict[str, set[str]] = {v: set(followers_by_lead.get(v, ())) for v in pure_vcas}
+    cond_bindings: dict[str, set[str]] = {}
     vca_name_by_folder: dict[str, str] = {}
+    cond_folders: set[str] = set()
     for fuid, bind in bindings.items():
-        controlled.setdefault(bind.vca_uid, set()).add(fuid)
+        if bind.controls_folder_directly:
+            static_controlled.setdefault(bind.vca_uid, set()).add(fuid)
+        else:
+            cond_bindings.setdefault(bind.vca_uid, set()).add(fuid)
+            cond_folders.add(fuid)
         vca_name_by_folder[fuid] = name_by_uid.get(bind.vca_uid, bind.vca_uid)
-    return pure_vcas, controlled, vca_name_by_folder
+    return pure_vcas, static_controlled, cond_bindings, vca_name_by_folder, cond_folders
 
 
 @dataclass(frozen=True, slots=True)
@@ -436,7 +442,9 @@ class _RppGraphCtx:
     incoming: Mapping[str, list[tuple[str, float, bool]]]
     pure_vcas: frozenset[str]
     vca_controlled: Mapping[str, set[str]]
+    vca_folder_bindings: Mapping[str, set[str]]
     vca_by_folder: Mapping[str, str]
+    conditional_vca_folders: frozenset[str]
     live_bus_uids: frozenset[str]
     main_fed: frozenset[str]
 
@@ -449,11 +457,12 @@ def _rpp_make_node(nd: RppTrackNode, ctx: _RppGraphCtx) -> tuple[str, DawTemplat
     puid = ctx.parent_by_uid.get(nd.uid)
     if nd.uid in ctx.pure_vcas:
         ctrl = tuple(sorted(ctx.vca_controlled.get(nd.uid, ())))
+        cond = tuple(sorted(ctx.vca_folder_bindings.get(nd.uid, ())))
         l_mask, f_mask = _rpp.read_track_vca_masks(nd.chunk)
-        is_prun = bool(ctrl) or (l_mask == 0 and f_mask != 0) or (puid is not None)
+        is_prun = bool(ctrl or cond) or (l_mask == 0 and f_mask != 0) or (puid is not None)
         return "vca", DawTemplateNode(
             node_id=nd.uid, name=nm, node_kind="vca", parent_id=puid,
-            vca_controlled_ids=ctrl, is_prunable=is_prun, role_label="VCA",
+            vca_controlled_ids=ctrl, vca_folder_binding_ids=cond, is_prunable=is_prun, role_label="VCA",
         )
     out_uid, act_s, pk_s = _rpp_resolve_output_and_sends(nd, puid, ctx.outgoing, set(ctx.live_bus_uids))
     vol_db, _pan = _rpp.track_volpan(nd.chunk)
@@ -465,7 +474,9 @@ def _rpp_make_node(nd: RppTrackNode, ctx: _RppGraphCtx) -> tuple[str, DawTemplat
             parent_id=puid if puid in ctx.folder_uids else None, input_bus=nm,
             resolved_routing_target=nd.uid, resolved_routing_label=nm,
             main_output_target=out_uid, active_send_targets=act_s, parked_send_targets=pk_s,
-            vca_track=ctx.vca_by_folder.get(nd.uid), has_preexisting_content=has_items,
+            vca_track=ctx.vca_by_folder.get(nd.uid),
+            vca_track_is_conditional=(nd.uid in ctx.conditional_vca_folders),
+            has_preexisting_content=has_items,
             raw_folder_type="routing", bus_name=nm, role_label="Folder Bus",
         )
     if nd.uid in ctx.incoming and nd.chunk.find_chunk("ITEM") is None:
@@ -528,7 +539,9 @@ def extract_reaper_snapshot_from_root(root: RppChunk, rpp_path: str | Path) -> D
 
     _map_parents(tree, None)
     outgoing, incoming = _rpp_collect_audio_recvs(flat_nodes)
-    pure_vcas, vca_controlled, vca_by_folder = _rpp_vca_links(tree, flat_nodes, empty_entry_uids)
+    pure_vcas, vca_controlled, vca_folder_bindings, vca_by_folder, cond_vca_folders = _rpp_vca_links(
+        tree, flat_nodes, empty_entry_uids
+    )
     live_bus = frozenset(
         nd.uid for nd in flat_nodes
         if not _rpp_sf._track_is_muted(nd.chunk) and _rpp.track_volpan(nd.chunk)[0] > -90.0
@@ -542,7 +555,9 @@ def extract_reaper_snapshot_from_root(root: RppChunk, rpp_path: str | Path) -> D
                 main_fed.add(out_uid)
     ctx = _RppGraphCtx(
         folder_uids=folder_uids, parent_by_uid=parent_by_uid, outgoing=outgoing, incoming=incoming,
-        pure_vcas=frozenset(pure_vcas), vca_controlled=vca_controlled, vca_by_folder=vca_by_folder,
+        pure_vcas=frozenset(pure_vcas), vca_controlled=vca_controlled,
+        vca_folder_bindings=vca_folder_bindings, vca_by_folder=vca_by_folder,
+        conditional_vca_folders=frozenset(cond_vca_folders),
         live_bus_uids=live_bus, main_fed=frozenset(main_fed),
     )
     nodes_by_id, nodes_by_name, ordered_folders, ordered_buses, ordered_vcas = _rpp_build_nodes(flat_nodes, ctx)
@@ -849,6 +864,8 @@ def _sp_build_vca_maps(
             continue
         v_nid = _sp_resolve_target(ch.vca_parent_id, ch.vca_parent, uid_to_nid, name_to_nid, main_uids)
         src_nid = uid_to_nid.get((ch.uid or "").lower())
+        if not src_nid and ch.kind not in _SP_VCA_KINDS:
+            src_nid = f"track:{ch.uid or ch.name or ch.label}"
         if v_nid and v_nid.startswith("vca:") and src_nid:
             vca_controlled.setdefault(v_nid, set()).add(src_nid)
             if ch.uid and ch.vca_parent:
@@ -856,13 +873,37 @@ def _sp_build_vca_maps(
     return vca_controlled, vca_name_by_ch_uid
 
 
+def _sp_read_song_xml_if_present(song_path: str | Path) -> str | None:
+    path = Path(song_path) if song_path else None
+    if path is None or not path.is_file():
+        return None
+    try:
+        with zipfile.ZipFile(path, "r") as zf:
+            for name in zf.namelist():
+                if name.replace("\\", "/").lower() == "song/song.xml":
+                    return zf.read(name).decode("utf-8", errors="replace")
+    except Exception:
+        return None
+    return None
+
+
+@dataclass(frozen=True, slots=True)
+class _SpTopoCtx:
+    uid_to_nid: Mapping[str, str]
+    name_to_nid: Mapping[str, str]
+    main_uids: set[str]
+    main_fed: set[str]
+    send_fed: set[str]
+    fx_fed_nids: set[str]
+    vca_controlled: Mapping[str, set[str]]
+    vca_name_by_ch_uid: Mapping[str, str]
+    vca_folder_bindings: Mapping[str, set[str]]
+    cond_vca_by_fid: Mapping[str, str]
+
+
 def _sp_build_folder_nodes(
     song: songlib.SongSession,
-    uid_to_nid: Mapping[str, str],
-    name_to_nid: Mapping[str, str],
-    main_uids: set[str],
-    fx_fed_nids: set[str],
-    vca_name_by_ch_uid: Mapping[str, str],
+    ctx: _SpTopoCtx,
 ) -> tuple[list[DawTemplateNode], set[str]]:
     ch_by_uid = {c.uid.lower(): c for c in song.channels if c.uid}
     folder_tracks = [t for t in song.tracks if t.tag == "FolderTrack"]
@@ -878,23 +919,26 @@ def _sp_build_folder_nodes(
         p_trk = folder_by_tid.get(trk.parent_folder_id.lower()) if trk.parent_folder_id else None
         p_nid = f"folder:{p_trk.track_id or p_trk.index}" if p_trk is not None else None
         out_nid = (
-            _sp_resolve_target(direct_ch.output_id, direct_ch.output_name, uid_to_nid, name_to_nid, main_uids)
+            _sp_resolve_target(direct_ch.output_id, direct_ch.output_name, ctx.uid_to_nid, ctx.name_to_nid, ctx.main_uids)
             if direct_ch is not None else None
         )
         act_s, pk_s = (
-            _sp_collect_channel_sends(direct_ch, uid_to_nid, name_to_nid, main_uids)
+            _sp_collect_channel_sends(direct_ch, ctx.uid_to_nid, ctx.name_to_nid, ctx.main_uids)
             if direct_ch is not None else ((), ())
         )
-        is_fx = fid in fx_fed_nids
+        is_fx = fid in ctx.fx_fed_nids
         nkind: NodeKind = "fx_folder" if is_fx else ("routing_folder" if direct_ch is not None else "basic_folder")
         bname = (direct_ch.label or direct_ch.name) if direct_ch is not None else ""
+        static_vca = ctx.vca_name_by_ch_uid.get((direct_ch.uid or "").lower()) if direct_ch is not None else None
+        cond_vca = ctx.cond_vca_by_fid.get(fid)
         nodes.append(DawTemplateNode(
             node_id=fid, name=trk.name or f"Folder {idx + 1}", node_kind=nkind, parent_id=p_nid,
             input_bus=bname or None, resolved_routing_target=fid if direct_ch is not None else p_nid,
             resolved_routing_label=bname or None,
             main_output_target=out_nid or (MASTER_NODE_ID if direct_ch is not None else None),
             active_send_targets=act_s, parked_send_targets=pk_s,
-            vca_track=vca_name_by_ch_uid.get((direct_ch.uid or "").lower()) if direct_ch is not None else None,
+            vca_track=static_vca or cond_vca,
+            vca_track_is_conditional=bool(cond_vca and not static_vca),
             has_preexisting_content=(fid in content_fids), raw_folder_type="routing" if direct_ch is not None else "basic",
             bus_name=bname, role_label="FX Folder" if is_fx else ("Bus Folder" if direct_ch is not None else "Basic Folder"),
         ))
@@ -903,13 +947,8 @@ def _sp_build_folder_nodes(
 
 def _sp_build_bus_and_vca_nodes(
     song: songlib.SongSession,
-    uid_to_nid: Mapping[str, str],
-    name_to_nid: Mapping[str, str],
-    main_uids: set[str],
-    main_fed: set[str],
-    send_fed: set[str],
+    ctx: _SpTopoCtx,
     bound_bus_uids: set[str],
-    vca_controlled: Mapping[str, set[str]],
 ) -> tuple[list[DawTemplateNode], list[DawTemplateNode]]:
     buses: list[DawTemplateNode] = []
     vcas: list[DawTemplateNode] = []
@@ -920,39 +959,59 @@ def _sp_build_bus_and_vca_nodes(
             nm = (ch.label or ch.name or f"VCA {ch.index + 1}").strip()
             vcas.append(DawTemplateNode(
                 node_id=vid, name=nm, node_kind="vca",
-                vca_controlled_ids=tuple(sorted(vca_controlled.get(vid, ()))), is_prunable=True, role_label="VCA",
+                vca_controlled_ids=tuple(sorted(ctx.vca_controlled.get(vid, ()))),
+                vca_folder_binding_ids=tuple(sorted(ctx.vca_folder_bindings.get(vid, ()))),
+                is_prunable=True, role_label="VCA",
             ))
             continue
         if (ch.kind not in _SP_BUS_KINDS and ch.kind not in _SP_FX_KINDS) or (uid_lc and uid_lc in bound_bus_uids):
             continue
         bid = f"bus:{ch.uid or ch.index}"
         nm = (ch.label or ch.name or f"Bus {ch.index + 1}").strip()
-        out_nid = _sp_resolve_target(ch.output_id, ch.output_name, uid_to_nid, name_to_nid, main_uids) or MASTER_NODE_ID
-        act_s, pk_s = _sp_collect_channel_sends(ch, uid_to_nid, name_to_nid, main_uids)
+        out_nid = _sp_resolve_target(ch.output_id, ch.output_name, ctx.uid_to_nid, ctx.name_to_nid, ctx.main_uids) or MASTER_NODE_ID
+        act_s, pk_s = _sp_collect_channel_sends(ch, ctx.uid_to_nid, ctx.name_to_nid, ctx.main_uids)
         is_fx = ch.kind in _SP_FX_KINDS
         is_par = (
-            not is_fx and bid not in main_fed and bid in send_fed
+            not is_fx and bid not in ctx.main_fed and bid in ctx.send_fed
             and (ch.volume_db is None or ch.volume_db <= -90.0 or bool(ch.muted))
         )
+        cond_vca = ctx.cond_vca_by_fid.get(bid)
         buses.append(DawTemplateNode(
             node_id=bid, name=nm, node_kind="fx_bus" if is_fx else "bus", input_bus=nm,
             main_output_target=out_nid, active_send_targets=act_s, parked_send_targets=pk_s,
+            vca_track=cond_vca, vca_track_is_conditional=bool(cond_vca),
             is_parallel_parked=is_par, raw_folder_type="aux", bus_name=nm,
             role_label="FX Bus" if is_fx else ("Parallel Bus" if is_par else "Group Bus"),
         ))
     return buses, vcas
 
 
-def extract_studiopro_snapshot_from_session(song: songlib.SongSession, song_path: str | Path) -> DawTemplateSnapshot:
+def extract_studiopro_snapshot_from_session(
+    song: songlib.SongSession,
+    song_path: str | Path,
+    *,
+    song_xml: str | None = None,
+) -> DawTemplateSnapshot:
     """Build a :class:`DawTemplateSnapshot` from a parsed ``songlib.SongSession``."""
+    from .studiopro_signal_flow import discover_studiopro_folder_vcas
+
     uid_to_nid, name_to_nid, main_uids, main_fed, send_fed, fx_fed_nids = _sp_index_graph(song)
     vca_controlled, vca_name_by_ch_uid = _sp_build_vca_maps(song, uid_to_nid, name_to_nid, main_uids)
-    folder_nodes, bound_bus_uids = _sp_build_folder_nodes(
-        song, uid_to_nid, name_to_nid, main_uids, fx_fed_nids, vca_name_by_ch_uid,
+    eff_xml = song_xml if song_xml is not None else _sp_read_song_xml_if_present(song_path)
+    leaf_vca_bindings = discover_studiopro_folder_vcas(song, eff_xml)
+    vca_folder_bindings: dict[str, set[str]] = {}
+    cond_vca_by_fid: dict[str, str] = {}
+    for fid, bind in leaf_vca_bindings.items():
+        vca_folder_bindings.setdefault(f"vca:{bind.vca_uid}", set()).add(fid)
+        cond_vca_by_fid[fid] = bind.vca_name
+    ctx = _SpTopoCtx(
+        uid_to_nid=uid_to_nid, name_to_nid=name_to_nid, main_uids=main_uids,
+        main_fed=main_fed, send_fed=send_fed, fx_fed_nids=fx_fed_nids,
+        vca_controlled=vca_controlled, vca_name_by_ch_uid=vca_name_by_ch_uid,
+        vca_folder_bindings=vca_folder_bindings, cond_vca_by_fid=cond_vca_by_fid,
     )
-    bus_nodes, vca_nodes = _sp_build_bus_and_vca_nodes(
-        song, uid_to_nid, name_to_nid, main_uids, main_fed, send_fed, bound_bus_uids, vca_controlled,
-    )
+    folder_nodes, bound_bus_uids = _sp_build_folder_nodes(song, ctx)
+    bus_nodes, vca_nodes = _sp_build_bus_and_vca_nodes(song, ctx, bound_bus_uids)
     nodes_by_id: dict[str, DawTemplateNode] = {}
     nodes_by_name: dict[str, DawTemplateNode] = {}
     ordered_folders = [n.node_id for n in folder_nodes]
@@ -1097,9 +1156,14 @@ def _cpr_vca_map(
     for ch in sess.channels:
         if ch.channel_type == "vca" and ch.vca_controls_group:
             vca_by_group.setdefault(ch.vca_controls_group, []).append(ch)
+    ch_by_idx = {c.index: c for c in sess.channels}
     for ch in sess.channels:
+        if not ch.vca_group:
+            continue
         tgt_nid = ch_idx_to_nid.get(ch.index)
-        if not tgt_nid or not ch.vca_group:
+        if not tgt_nid and ch.channel_type not in ("vca", "output"):
+            tgt_nid = f"track:{ch.index}"
+        if not tgt_nid:
             continue
         for vca in vca_by_group.get(ch.vca_group, ()):
             vid = f"vca:{vca.index}"
@@ -1108,10 +1172,16 @@ def _cpr_vca_map(
     for lg in sess.link_groups:
         for v_idx in lg.vca_channel_indices:
             vid = f"vca:{v_idx}"
-            v_ch = next((c for c in sess.channels if c.index == v_idx), None)
+            v_ch = ch_by_idx.get(v_idx)
             for m_idx in lg.member_channel_indices:
+                if m_idx == v_idx:
+                    continue
                 m_nid = ch_idx_to_nid.get(m_idx)
-                if m_nid and m_idx != v_idx:
+                if not m_nid:
+                    m_ch = ch_by_idx.get(m_idx)
+                    if m_ch is not None and m_ch.channel_type not in ("vca", "output"):
+                        m_nid = f"track:{m_idx}"
+                if m_nid:
                     vca_controlled.setdefault(vid, set()).add(m_nid)
                     if v_ch is not None:
                         vca_name_by_nid.setdefault(m_nid, v_ch.name)
@@ -1129,12 +1199,16 @@ class _CprGraphCtx:
     send_fed: frozenset[str]
     vca_controlled: dict[str, set[str]]
     vca_name_by_nid: dict[str, str]
+    vca_folder_bindings: Mapping[str, set[str]]
+    cond_vca_by_fid: Mapping[str, str]
 
 
 def _cpr_index_channels(
     sess: CprSession,
     ch_idx_to_fid: Mapping[int, str],
 ) -> _CprGraphCtx:
+    from .cubase_signal_flow import discover_cubase_folder_vcas
+
     uid_to_nid: dict[int, str] = {}
     name_to_nid: dict[str, str] = {}
     output_uids: set[int] = set()
@@ -1167,11 +1241,17 @@ def _cpr_index_channels(
             main_fed.add(out_nid)
         send_fed.update(act_s)
     vca_controlled, vca_name_by_nid = _cpr_vca_map(sess, ch_idx_to_nid)
+    vca_folder_bindings: dict[str, set[str]] = {}
+    cond_vca_by_fid: dict[str, str] = {}
+    for fid, bind in discover_cubase_folder_vcas(sess).items():
+        vca_folder_bindings.setdefault(f"vca:{bind.vca_channel_index}", set()).add(fid)
+        cond_vca_by_fid[fid] = bind.vca_name
     return _CprGraphCtx(
         master_name=master_name, ch_idx_to_fid=ch_idx_to_fid, uid_to_nid=uid_to_nid,
         name_to_nid=name_to_nid, output_uids=frozenset(output_uids),
         main_fed=frozenset(main_fed), send_fed=frozenset(send_fed),
         vca_controlled=vca_controlled, vca_name_by_nid=vca_name_by_nid,
+        vca_folder_bindings=vca_folder_bindings, cond_vca_by_fid=cond_vca_by_fid,
     )
 
 
@@ -1193,8 +1273,6 @@ def _cpr_build_folder_nodes(
             if t.channel_index is not None:
                 if t.track_type == "vca":
                     vca_parent_fid[t.channel_index] = fid
-                    ctx.vca_controlled.setdefault(f"vca:{t.channel_index}", set()).add(fid)
-                    ctx.vca_name_by_nid.setdefault(fid, t.name)
                 elif t.track_type == "fx":
                     fx_parent_fid[t.channel_index] = fid
         out_nid, act_s, pk_s = (
@@ -1204,13 +1282,17 @@ def _cpr_build_folder_nodes(
         is_fx_f = has_fx and not has_content
         is_prun = direct_bus is None or is_tggf or fid in ctx.main_fed or fid in ctx.send_fed
         nkind: NodeKind = "fx_folder" if is_fx_f else ("routing_folder" if direct_bus is not None else "basic_folder")
+        static_vca = ctx.vca_name_by_nid.get(fid)
+        cond_vca = ctx.cond_vca_by_fid.get(fid)
         folder_nodes.append(DawTemplateNode(
             node_id=fid, name=nd.name or fid, node_kind=nkind, parent_id=parent_fid,
             input_bus=direct_bus.name if direct_bus is not None else None,
             resolved_routing_target=fid if direct_bus is not None else parent_fid,
             resolved_routing_label=direct_bus.name if direct_bus is not None else None,
             main_output_target=out_nid, active_send_targets=act_s, parked_send_targets=pk_s,
-            vca_track=ctx.vca_name_by_nid.get(fid), has_preexisting_content=has_content, is_prunable=is_prun,
+            vca_track=static_vca or cond_vca,
+            vca_track_is_conditional=bool(cond_vca and not static_vca),
+            has_preexisting_content=has_content, is_prunable=is_prun,
             raw_folder_type="routing" if direct_bus is not None else "basic",
             bus_name=direct_bus.name if direct_bus is not None else "",
             role_label="FX Folder" if is_fx_f else ("Folder + Group" if direct_bus is not None else "Basic Folder"),
@@ -1233,7 +1315,9 @@ def _cpr_build_bus_and_vca_nodes(
             vcas.append(DawTemplateNode(
                 node_id=vid, name=ch.name or f"VCA {ch.index + 1}", node_kind="vca",
                 parent_id=vca_parent_fid.get(ch.index),
-                vca_controlled_ids=tuple(sorted(ctx.vca_controlled.get(vid, ()))), is_prunable=True, role_label="VCA",
+                vca_controlled_ids=tuple(sorted(ctx.vca_controlled.get(vid, ()))),
+                vca_folder_binding_ids=tuple(sorted(ctx.vca_folder_bindings.get(vid, ()))),
+                is_prunable=True, role_label="VCA",
             ))
             continue
         if ch.channel_type not in ("group", "fx") or ch.index in ctx.ch_idx_to_fid:
@@ -1245,11 +1329,15 @@ def _cpr_build_bus_and_vca_nodes(
             not is_fx and bid not in ctx.main_fed and bid in ctx.send_fed and out_nid is not None
             and (ch.volume_db is None or ch.volume_db <= -90.0 or bool(ch.muted))
         )
+        static_vca = ctx.vca_name_by_nid.get(bid)
+        cond_vca = ctx.cond_vca_by_fid.get(bid)
         buses.append(DawTemplateNode(
             node_id=bid, name=ch.name or f"Group {ch.index + 1}", node_kind="fx_bus" if is_fx else "bus",
             parent_id=fx_parent_fid.get(ch.index), input_bus=ch.name or None,
             main_output_target=out_nid, active_send_targets=act_s, parked_send_targets=pk_s,
-            vca_track=ctx.vca_name_by_nid.get(bid), is_parallel_parked=is_par,
+            vca_track=static_vca or cond_vca,
+            vca_track_is_conditional=bool(cond_vca and not static_vca),
+            is_parallel_parked=is_par,
             raw_folder_type="aux", bus_name=ch.name or "",
             role_label="FX Bus" if is_fx else ("Parallel Bus" if is_par else "Group Bus"),
         ))
@@ -1341,17 +1429,35 @@ class _ArdourTopoCtx:
     primary_ids: frozenset[str]
     fx_ids: frozenset[str]
     live_track_ids: frozenset[str]
+    track_by_id: Mapping[str, ArdourRoute]
     track_fed_nids: frozenset[str]
     vca_name_by_num: Mapping[int, str]
     vca_controlled: dict[int, set[str]]
+    vca_folder_bindings: dict[int, set[str]]
 
 
 def _ardour_group_nodes(
     sess: ArdourSession,
     ctx: _ArdourTopoCtx,
 ) -> tuple[list[DawTemplateNode], set[str]]:
+    from .ardour_signal_flow import ardour_bus_chain_vca_numbers
+
     folder_nodes: list[DawTemplateNode] = []
     claimed_bus_ids: set[str] = set()
+    vca_by_num = {v.number: v for v in sess.vcas}
+
+    def _vca_anc(start_n: int) -> set[int]:
+        seen: set[int] = set()
+        stk = [start_n]
+        while stk:
+            c = stk.pop()
+            if c > 0 and c not in seen:
+                seen.add(c)
+                vo = vca_by_num.get(c)
+                if vo is not None:
+                    stk.extend(vo.master_numbers)
+        return seen
+
     for rg in sess.route_groups:
         nid = f"group:{rg.group_id}"
         sub_bus = ctx.bus_by_id.get(rg.subgroup_bus_id) if rg.subgroup_bus_id else None
@@ -1362,11 +1468,28 @@ def _ardour_group_nodes(
                 ctx.vca_controlled.setdefault(vn, set()).add(nid)
         else:
             out_nid, act_s, pk_s = (MASTER_NODE_ID, (), ())
+        is_cond_vca = False
+        vca_lbl: str | None = None
         if rg.group_master_number > 0:
-            ctx.vca_controlled.setdefault(rg.group_master_number, set()).add(nid)
-        vca_lbl = ctx.vca_name_by_num.get(rg.group_master_number)
+            bus_chain_vcas = ardour_bus_chain_vca_numbers(sess, sub_bus.route_id) if sub_bus is not None else frozenset()
+            pre_slaved = any(
+                rg.group_master_number in ctx.track_by_id[rid].vca_master_numbers
+                for rid in rg.route_ids
+                if rid in ctx.track_by_id
+            )
+            direct_bus_slaved = sub_bus is not None and rg.group_master_number in sub_bus.vca_master_numbers
+            if pre_slaved or direct_bus_slaved:
+                ctx.vca_controlled.setdefault(rg.group_master_number, set()).add(nid)
+                vca_lbl = ctx.vca_name_by_num.get(rg.group_master_number)
+            elif _vca_anc(rg.group_master_number) & bus_chain_vcas:
+                ctx.vca_folder_bindings.setdefault(rg.group_master_number, set()).add(nid)
+            else:
+                ctx.vca_folder_bindings.setdefault(rg.group_master_number, set()).add(nid)
+                vca_lbl = ctx.vca_name_by_num.get(rg.group_master_number)
+                is_cond_vca = True
         if not vca_lbl and sub_bus is not None and sub_bus.vca_master_numbers:
             vca_lbl = ctx.vca_name_by_num.get(sub_bus.vca_master_numbers[0])
+            is_cond_vca = False
         has_content = any(rid in ctx.live_track_ids for rid in rg.route_ids) or (nid in ctx.track_fed_nids)
         folder_nodes.append(DawTemplateNode(
             node_id=nid, name=rg.name or (sub_bus.name if sub_bus is not None else nid),
@@ -1375,7 +1498,8 @@ def _ardour_group_nodes(
             resolved_routing_target=nid if sub_bus is not None else MASTER_NODE_ID,
             resolved_routing_label=sub_bus.name if sub_bus is not None else None,
             main_output_target=out_nid, active_send_targets=act_s, parked_send_targets=pk_s,
-            vca_track=vca_lbl, has_preexisting_content=has_content,
+            vca_track=vca_lbl, vca_track_is_conditional=is_cond_vca,
+            has_preexisting_content=has_content,
             raw_folder_type="routing" if sub_bus is not None else "basic",
             bus_name=sub_bus.name if sub_bus is not None else "",
             role_label="Group + Bus" if sub_bus is not None else "Route Group",
@@ -1450,6 +1574,7 @@ def _ardour_build_nodes(
             if hit:
                 track_fed_nids.add(hit)
     vca_controlled: dict[int, set[str]] = {}
+    vca_folder_bindings: dict[int, set[str]] = {}
     for v in sess.vcas:
         for parent_v in v.master_numbers:
             if parent_v > 0:
@@ -1458,8 +1583,10 @@ def _ardour_build_nodes(
         master_lc=master_name.strip().lower(), bus_by_id=bus_by_id,
         bus_nid_by_rid=bus_nid_by_rid, bus_nid_by_name_lc=bus_nid_by_name_lc,
         primary_ids=frozenset(primary_ids), fx_ids=frozenset(fx_ids),
-        live_track_ids=live_track_ids, track_fed_nids=frozenset(track_fed_nids),
-        vca_name_by_num={v.number: v.name for v in sess.vcas}, vca_controlled=vca_controlled,
+        live_track_ids=live_track_ids, track_by_id={r.route_id: r for r in live_tracks},
+        track_fed_nids=frozenset(track_fed_nids),
+        vca_name_by_num={v.number: v.name for v in sess.vcas},
+        vca_controlled=vca_controlled, vca_folder_bindings=vca_folder_bindings,
     )
     folder_nodes, claimed_bus_ids = _ardour_group_nodes(sess, ctx)
     primary_nodes, bus_nodes = _ardour_unclaimed_bus_nodes(ctx, claimed_bus_ids)
@@ -1468,6 +1595,7 @@ def _ardour_build_nodes(
         DawTemplateNode(
             node_id=f"vca:{v.number}", name=v.name or f"VCA {v.number}", node_kind="vca",
             vca_controlled_ids=tuple(sorted(ctx.vca_controlled.get(v.number, ()))),
+            vca_folder_binding_ids=tuple(sorted(ctx.vca_folder_bindings.get(v.number, ()))),
             is_prunable=(v.number not in track_slaved_vcas), role_label="VCA",
         )
         for v in sess.vcas

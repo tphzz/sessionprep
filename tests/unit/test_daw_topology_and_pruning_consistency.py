@@ -463,3 +463,151 @@ def test_protools_edit_summary_suppresses_vca_and_unfetched_folder_tree_caches_c
     finally:
         ctrl.dispose()
         dispose_window(ctrl.page)
+
+
+def test_cross_daw_vca_toggle_updates_summary_strip_tooltip_staleness_and_topology_counts(
+    qapp: QApplication, tmp_path: Path,
+) -> None:
+    """All 4 direct-VCA DAWs reflect link_template_vcas in Phase 3 summary, tooltip, staleness, and prune counts."""
+    from sessionpreplib.daw_processors.ardour import ArdourDawProcessor
+    from sessionpreplib.daw_processors.reaper import ReaperDawProcessor
+    from sessionpreplib.daw_processors.studiopro import StudioProDawProcessor
+    from sessionpreplib.models import GAIN_STAGING_OFF
+    from sessionprepgui.daw.capabilities import signal_flow_staleness_reasons
+
+    def _vca_snap(daw_mode: str) -> DawTemplateSnapshot:
+        nodes = {
+            "f_kik": DawTemplateNode(
+                node_id="f_kik", name="KIK", node_kind="routing_folder",
+                input_bus="KIK", resolved_routing_target="f_kik", resolved_routing_label="KIK",
+                main_output_target=MASTER_NODE_ID, vca_track="KIK-VCA", vca_track_is_conditional=True,
+                raw_folder_type="routing", bus_name="KIK", role_label="Folder Bus",
+            ),
+            "fx_rev": DawTemplateNode(
+                node_id="fx_rev", name="REV", node_kind="fx_bus",
+                main_output_target=MASTER_NODE_ID, role_label="FX Bus",
+            ),
+            "v_kik": DawTemplateNode(
+                node_id="v_kik", name="KIK-VCA", node_kind="vca",
+                vca_folder_binding_ids=("f_kik",), role_label="VCA",
+            ),
+            "v_drm": DawTemplateNode(
+                node_id="v_drm", name="DRM-VCA", node_kind="vca",
+                vca_controlled_ids=("v_kik",), role_label="VCA",
+            ),
+            "v_fx": DawTemplateNode(
+                node_id="v_fx", name="FX-VCA", node_kind="vca",
+                vca_controlled_ids=("fx_rev",), role_label="VCA",
+            ),
+        }
+        return DawTemplateSnapshot(
+            daw_mode=daw_mode, template_path=str(tmp_path / f"demo.{daw_mode}"),
+            master_name="Master", nodes_by_id=nodes,
+            nodes_by_name={n.name.lower(): n for n in nodes.values()},
+            ordered_folder_ids=("f_kik",), ordered_bus_ids=("fx_rev",),
+            ordered_vca_ids=("v_kik", "v_drm", "v_fx"), supports_deletion=True,
+        )
+
+    cases = [
+        ("reaper", ReaperDawProcessor(instance_id="reaper_0", template_name="Demo", template_path=str(tmp_path / "d.rpp"))),
+        ("studiopro", StudioProDawProcessor(instance_id="studiopro_0", template_name="Demo", template_path=str(tmp_path / "d.song"))),
+        ("cubase", CubaseDawProcessor(instance_id="cubase_0", template_name="Demo", template_path=str(tmp_path / "d.cpr"))),
+        ("ardour", ArdourDawProcessor(instance_id="ardour_0", template_name="Demo", template_path=str(tmp_path / "d.ardour"))),
+    ]
+    for mode, proc in cases:
+        snap = _vca_snap(mode)
+        state, ctrl = _make_controller(tmp_path, proc, snap)
+        try:
+            state.session.daw_state[proc.id]["folders"] = [
+                {"id": "f_kik", "name": "KIK", "folder_type": "routing", "parent_id": None, "index": 0},
+            ]
+            state.session.daw_state[proc.id]["assignments"] = {"Kick.wav": "f_kik"}
+            ctrl.populate_folder_tree(force=True)
+
+            txt_on = ctrl.page.ptx_summary_label.text()
+            tip_on = ctrl.page.ptx_summary_label.toolTip()
+            assert "VCAs" in txt_on, f"{mode}: {txt_on}"
+            assert "Template VCAs" in tip_on and "On" in tip_on
+            ctx_on = ctrl.signal_flow_ctrl.current_preview_context()
+            assert ctx_on.get("link_template_vcas") is True
+
+            state.gain_staging_mode = GAIN_STAGING_OFF
+            ctrl._refresh_active_daw_summary_text()
+            assert "Gain: Off" in ctrl.page.ptx_summary_label.text()
+            assert "VCAs" in ctrl.page.ptx_summary_label.text()
+            state.gain_staging_mode = "preserve_mix"
+
+            state.session_overrides[f"daw_processors.{mode}.{mode}_link_template_vcas"] = False
+            topo_off = ctrl.signal_flow_ctrl.recompute_topology_plan()
+            ctrl.populate_folder_tree(force=True)
+            assert topo_off is not None and topo_off.orphan_vcas_pruned == ("KIK-VCA", "DRM-VCA")
+            txt_off = ctrl.page.ptx_summary_label.text()
+            tip_off = ctrl.page.ptx_summary_label.toolTip()
+            assert "VCAs" not in txt_off and "Prune: 2V" in txt_off, f"{mode}: {txt_off}"
+            assert "Template VCAs" in tip_off and "Off" in tip_off
+            ctx_off = ctrl.signal_flow_ctrl.current_preview_context()
+            assert "daw_config" in signal_flow_staleness_reasons({"preview_context": ctx_on}, ctx_off)
+        finally:
+            ctrl.dispose()
+            dispose_window(ctrl.page)
+
+
+def test_blank_mode_omits_vca_summary_and_downstream_hides_conditional_vca_when_off(
+    qapp: QApplication, tmp_path: Path,
+) -> None:
+    """Blank project summary omits VCAs on all 4 DAWs; Downstream Buses & Auxes hides conditional VCAs when Off."""
+    from sessionpreplib.daw_processors.ardour import ArdourDawProcessor
+    from sessionpreplib.daw_processors.reaper import ReaperDawProcessor
+    from sessionpreplib.daw_processors.studiopro import StudioProDawProcessor
+
+    blank_cases = [
+        ("reaper", ReaperDawProcessor(instance_id="reaper_blank", template_name="Blank", is_blank_project=True)),
+        ("studiopro", StudioProDawProcessor(instance_id="studiopro_blank", template_name="Blank", is_blank_project=True)),
+        ("cubase", CubaseDawProcessor(instance_id="cubase_blank", template_name="Blank", is_blank_project=True)),
+        ("ardour", ArdourDawProcessor(instance_id="ardour_blank", template_name="Blank", is_blank_project=True)),
+    ]
+    for mode, proc in blank_cases:
+        bsnap = DawTemplateSnapshot(
+            daw_mode=mode, template_path="", master_name="Master", is_blank_project=True,
+            nodes_by_id={"f_kik": DawTemplateNode(node_id="f_kik", name="KIK", node_kind="routing_folder", role_label="Folder Bus", main_output_target=MASTER_NODE_ID, is_blank_auto=True)},
+            nodes_by_name={"kik": DawTemplateNode(node_id="f_kik", name="KIK", node_kind="routing_folder", role_label="Folder Bus", main_output_target=MASTER_NODE_ID, is_blank_auto=True)},
+            ordered_folder_ids=("f_kik",), ordered_bus_ids=(),
+        )
+        _st, ctrl = _make_controller(tmp_path, proc, bsnap)
+        try:
+            ctrl.page.set_daw_mode(mode, is_blank_project=True)
+            ctrl._refresh_active_daw_summary_text()
+            assert "VCAs" not in ctrl.page.ptx_summary_label.text(), f"{mode}: {ctrl.page.ptx_summary_label.text()}"
+            assert "Template VCAs" not in ctrl.page.ptx_summary_label.toolTip()
+        finally:
+            ctrl.dispose()
+            dispose_window(ctrl.page)
+
+    # Verify folder_tree_presenter hides conditional VCA label on downstream row when link_template_vcas=False while keeping static VCA
+    nodes = {
+        "f_kik": DawTemplateNode(node_id="f_kik", name="KIK", node_kind="routing_folder", role_label="Folder Bus", main_output_target="b_cond"),
+        "b_cond": DawTemplateNode(node_id="b_cond", name="cCOND", node_kind="bus", role_label="Group Bus", main_output_target="b_stat", vca_track="COND-VCA", vca_track_is_conditional=True),
+        "b_stat": DawTemplateNode(node_id="b_stat", name="cSTAT", node_kind="bus", role_label="Group Bus", main_output_target=MASTER_NODE_ID, vca_track="STAT-VCA", vca_track_is_conditional=False),
+    }
+    snap = DawTemplateSnapshot(
+        daw_mode="cubase", template_path=str(tmp_path / "d.cpr"), master_name="Stereo Out",
+        nodes_by_id=nodes, nodes_by_name={n.name.lower(): n for n in nodes.values()},
+        ordered_folder_ids=("f_kik",), ordered_bus_ids=("b_cond", "b_stat"), supports_deletion=True,
+    )
+    proc = CubaseDawProcessor(instance_id="cubase_0", template_name="Demo", template_path=str(tmp_path / "d.cpr"))
+    state, ctrl = _make_controller(tmp_path, proc, snap)
+    try:
+        state.session.daw_state[proc.id]["folders"] = [{"id": "f_kik", "name": "KIK", "folder_type": "routing", "parent_id": None, "index": 0}]
+        state.session.daw_state[proc.id]["assignments"] = {"Kick.wav": "f_kik"}
+        ctrl.populate_folder_tree(force=True)
+        sec_on = ctrl.page.folder_tree.topLevelItem(1)
+        assert "VCA: COND-VCA" in sec_on.child(0).text(2) and "VCA: STAT-VCA" in sec_on.child(1).text(2)
+
+        state.session_overrides["daw_processors.cubase.cubase_link_template_vcas"] = False
+        ctrl.populate_folder_tree(force=True)
+        sec_off = ctrl.page.folder_tree.topLevelItem(1)
+        assert "VCA: COND-VCA" not in sec_off.child(0).text(2)
+        assert "VCA: STAT-VCA" in sec_off.child(1).text(2)
+    finally:
+        ctrl.dispose()
+        dispose_window(ctrl.page)

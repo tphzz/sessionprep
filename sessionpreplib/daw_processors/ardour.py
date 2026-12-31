@@ -73,6 +73,7 @@ from .ardour_writer import (
     clamp_ardour_trim_db,
     cleanup_dir_safe,
     commit_ardour_project_atomic,
+    detach_unslaved_route_group_vcas,
     ensure_ardour_session_dirs,
     finalize_ardour_xml_bytes,
     normalize_ardour_strip_order,
@@ -494,6 +495,7 @@ class ArdourDawProcessor(DawProcessor):
             auto_route_folders=bool(cfg.get("ardour_auto_route_folders", True)),
             remove_empty_folders=bool(cfg.get("ardour_remove_empty_folders", True)),
             apply_track_colors=bool(cfg.get("ardour_apply_track_colors", True)),
+            link_template_vcas=bool(cfg.get("ardour_link_template_vcas", True)),
             fader_ceiling_db=float(self.fader_ceiling_db),
             bus_fader_overrides=dict(overrides) if isinstance(overrides, dict) else None,
             bus_outlier_overrides=dict(bus_out_ovr) if isinstance(bus_out_ovr, dict) else None,
@@ -729,7 +731,11 @@ class ArdourDawProcessor(DawProcessor):
         snap = extract_ardour_snapshot_from_session(sess, self._template_path)
         assignments = {rec.entry_id: rec.folder_id for rec in records}
         topo = evaluate_template_topology(
-            snap, assignments, cleanup_enabled=True, auto_route_enabled=opts.auto_route_folders,
+            snap,
+            assignments,
+            cleanup_enabled=True,
+            auto_route_enabled=opts.auto_route_folders,
+            link_template_vcas=opts.link_template_vcas,
         )
         dropped_nids = {nid for nid, plan in topo.plans_by_id.items() if plan.fate in ("pruned_empty", "pruned_orphan")}
         if not dropped_nids:
@@ -763,7 +769,11 @@ class ArdourDawProcessor(DawProcessor):
             target_name = mmap.folder_id_to_track_name.get(rec.folder_id) if opts.auto_route_folders else None
             out_bus = mmap.bus_id_by_track_name.get(target_name) if target_name else ARDOUR_MAIN_BUS_ID
             target_bus_rid = str(rec.folder_dict.get("bus_route_id") or "") if opts.auto_route_folders else ""
-            leaf_vca = _resolve_leaf_vca_number(sess, rec.folder_dict, target_bus_rid)
+            leaf_vca = (
+                _resolve_leaf_vca_number(sess, rec.folder_dict, target_bus_rid)
+                if opts.link_template_vcas
+                else 0
+            )
             vca_off, vca_mut = vca_state.get(leaf_vca, (0.0, False)) if leaf_vca > 0 else (0.0, False)
             fmt = "Stereo" if (rec.out_tc.channels and rec.out_tc.channels >= 2) else "Mono"
             tracks.append(MixerTrack(
@@ -1030,6 +1040,53 @@ class ArdourDawProcessor(DawProcessor):
                 True,
             ))
 
+    def _insert_template_tracks(
+        self,
+        tpl_sess: ArdourSession,
+        root: ET.Element,
+        alloc: ArdourIdAllocator,
+        records: list[_ArdourLeafRecord],
+        opts: ArdourStageOptions,
+        media: _ArdourMediaContext,
+        progress: StageProgress | None = None,
+    ) -> tuple[list[_PlacedArdourTrack], int]:
+        sps = tpl_sess.info.superclocks_per_second
+        master = tpl_sess.master_route()
+        master_name = master.name if master is not None else "Master"
+        placed: list[_PlacedArdourTrack] = []
+        max_end_sc = 0
+        total_rec = max(1, len(records))
+        for idx, rec in enumerate(records):
+            if progress is not None:
+                progress.step(0.15, 0.55, idx, total_rec, f"Staging audio ({idx + 1}/{total_rec}): {rec.track_name}\u2026")
+            staged_wav, ch_cnt = self._stage_leaf_wav(rec, media)
+            bname = str(rec.folder_dict.get("bus_name") or "").strip()
+            target_bus_rid = str(rec.folder_dict.get("bus_route_id") or "") if opts.auto_route_folders else ""
+            target_bus = (bname or master_name) if opts.auto_route_folders else master_name
+            spec = ArdourTrackSpec(
+                name=rec.track_name,
+                staged_wav=staged_wav,
+                channels=ch_cnt,
+                target_bus_name=target_bus,
+                target_bus_route_id=target_bus_rid,
+                route_group_id=str(rec.folder_dict.get("route_group_id") or ""),
+                route_group_name=str(rec.folder_dict.get("route_group_name") or ""),
+                vca_number=(
+                    _resolve_leaf_vca_number(tpl_sess, rec.folder_dict, target_bus_rid)
+                    if opts.link_template_vcas
+                    else 0
+                ),
+                region_gain_db=rec.plan.clip_gain_db,
+                trim_db=self._leaf_trim_db(rec, opts),
+                fader_db=clamp_ardour_fader_db(rec.plan.fader_db, ceiling_db=opts.fader_ceiling_db),
+                color_hex=rec.color_hex if opts.apply_track_colors else None,
+                strip_res=rec.strip_res,
+            )
+            rid, clips, end_sc = add_ardour_audio_track(root, alloc, spec, media.source_ids_by_file, sps=sps)
+            max_end_sc = max(max_end_sc, end_sc)
+            placed.append(_PlacedArdourTrack(rec=rec, route_id=rid, clips_created=clips))
+        return placed, max_end_sc
+
     def _patch_template_root(
         self,
         tpl_sess: ArdourSession,
@@ -1059,40 +1116,18 @@ class ArdourDawProcessor(DawProcessor):
             ))
         self._copy_template_sidecars(tpl_sess, self._template_path, staged_dir, media)
         alloc = ArdourIdAllocator(root)
-        sps = tpl_sess.info.superclocks_per_second
-        master = tpl_sess.master_route()
-        master_name = master.name if master is not None else "Master"
-
-        placed: list[_PlacedArdourTrack] = []
-        max_end_sc = 0
-        total_rec = max(1, len(records))
-        for idx, rec in enumerate(records):
-            if progress is not None:
-                progress.step(0.15, 0.55, idx, total_rec, f"Staging audio ({idx + 1}/{total_rec}): {rec.track_name}\u2026")
-            staged_wav, ch_cnt = self._stage_leaf_wav(rec, media)
-            bname = str(rec.folder_dict.get("bus_name") or "").strip()
-            target_bus_rid = str(rec.folder_dict.get("bus_route_id") or "") if opts.auto_route_folders else ""
-            target_bus = (bname or master_name) if opts.auto_route_folders else master_name
-            spec = ArdourTrackSpec(
-                name=rec.track_name,
-                staged_wav=staged_wav,
-                channels=ch_cnt,
-                target_bus_name=target_bus,
-                target_bus_route_id=target_bus_rid,
-                route_group_id=str(rec.folder_dict.get("route_group_id") or ""),
-                route_group_name=str(rec.folder_dict.get("route_group_name") or ""),
-                vca_number=_resolve_leaf_vca_number(tpl_sess, rec.folder_dict, target_bus_rid),
-                region_gain_db=rec.plan.clip_gain_db,
-                trim_db=self._leaf_trim_db(rec, opts),
-                fader_db=clamp_ardour_fader_db(rec.plan.fader_db, ceiling_db=opts.fader_ceiling_db),
-                color_hex=rec.color_hex if opts.apply_track_colors else None,
-                strip_res=rec.strip_res,
-            )
-            rid, clips, end_sc = add_ardour_audio_track(root, alloc, spec, media.source_ids_by_file, sps=sps)
-            max_end_sc = max(max_end_sc, end_sc)
-            placed.append(_PlacedArdourTrack(rec=rec, route_id=rid, clips_created=clips))
-
+        placed, max_end_sc = self._insert_template_tracks(tpl_sess, root, alloc, records, opts, media, progress=progress)
         update_ardour_session_range(root, max_end_sc)
+        if not opts.link_template_vcas:
+            if opts.remove_empty_folders:
+                detach_unslaved_route_group_vcas(root, None)
+            else:
+                populated_rg_ids = {
+                    str(rec.folder_dict.get("route_group_id") or "")
+                    for rec in records
+                    if rec.folder_dict.get("route_group_id")
+                }
+                detach_unslaved_route_group_vcas(root, populated_rg_ids)
         if opts.remove_empty_folders:
             self._prune_template_root_orphans(root, records, results, progress)
         inserted_rids = frozenset(item.route_id for item in placed)

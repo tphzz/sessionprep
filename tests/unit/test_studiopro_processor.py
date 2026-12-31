@@ -708,3 +708,202 @@ def test_studiopro_spaced_project_and_media_paths_unencoded_and_relink_clean(tmp
     assert "My Mix Blank/My Mix Blank.song" in blank_mp
     blank_rep = songlib.relink_check(songlib.SongSession.open(blank_song))
     assert blank_rep.total_clips == 2 and blank_rep.resolved_count == 2 and blank_rep.missing_count == 0 and blank_rep.external_count == 0
+
+
+def _inject_studiopro_vca_auto_lanes(raw: bytes, folder_vca_pairs: list[tuple[str, str]]) -> bytes:
+    parsed = songlib.SongSession.from_bytes(raw)
+    ch_uid = {(c.label or c.name): c.uid for c in parsed.channels if c.uid}
+    fld_tid = {t.name: t.track_id for t in parsed.tracks if t.tag == "FolderTrack" and t.track_id}
+    buf = songlib.lowlevel.SongBuffer.from_bytes(raw)
+    song_xml = buf.read_text("Song/song.xml")
+    blocks: list[str] = []
+    for idx, (fname, vname) in enumerate(folder_vca_pairs, 1):
+        blocks.append(
+            f'\t\t\t<AutomationTrack version="1" trackID="{{11111111-1111-1111-1111-1111111111{idx:02d}}}" '
+            f'parentFolder="{fld_tid[fname]}" timeFormat="2" name="{vname}">\r\n'
+            f'\t\t\t\t<Attributes x:id="AutomationRegionList" focusRegion="0" visible="0">\r\n'
+            f'\t\t\t\t\t<AutomationRegion title="Volume" identity="param:///AudioMixer/{ch_uid[vname]}/volume" metaIdentity="AudioVCAChannel/volume"/>\r\n'
+            f'\t\t\t\t</Attributes>\r\n\t\t\t</AutomationTrack>\r\n'
+        )
+    ins_at = song_xml.rfind("</List>")
+    buf.write_text("Song/song.xml", song_xml[:ins_at] + "".join(blocks) + song_xml[ins_at:])
+    return buf.to_bytes()
+
+
+def test_studiopro_leaf_vca_linking_structural_and_name_fallback_with_toggle_and_prune(tmp_path: Path) -> None:
+    b = songlib.SongSessionBuilder(title="LeafVcaTpl", sample_rate=48000, bit_depth=24)
+    b.add_vca("ALL-VCA")
+    b.add_vca("DRM-VCA", vca_parent="ALL-VCA")
+    b.add_vca("FX-VCA", vca_parent="ALL-VCA")
+    b.add_vca("KIK-VCA", vca_parent="DRM-VCA")
+    b.add_vca("SNR-VCA", vca_parent="DRM-VCA")
+    b.add_vca("VOX-VCA", vca_parent="ALL-VCA")
+    b.add_bus_folder("KIK", output_name="Main")
+    b.add_bus_folder("SNR", output_name="Main")
+    b.add_bus_folder("VOX", output_name="Main")
+    b.add_bus("REV-1", kind="AudioEffectChannel", output_name="Main", vca_parent="FX-VCA")
+    tpl = tmp_path / "leaf_vca.song"
+    tpl.write_bytes(_inject_studiopro_vca_auto_lanes(b.to_bytes(), [("KIK", "KIK-VCA"), ("SNR", "SNR-VCA")]))
+
+    wav_k, wav_v = tmp_path / "Kick.wav", tmp_path / "LeadVox.wav"
+    tone = 0.25 * np.sin(2 * np.pi * 110 * np.arange(48000) / 48000)
+    _write_wav(wav_k, tone)
+    _write_wav(wav_v, tone)
+    tc_k, tc_v = _make_tc(wav_k, gain_db=0.0, group="Drums"), _make_tc(wav_v, gain_db=0.0, group="VOX")
+
+    def _run_export(link_vcas: bool, prune: bool, tag: str) -> tuple[songlib.SongSession, list]:
+        cfg = default_config()
+        cfg["studiopro_link_template_vcas"] = link_vcas
+        cfg["studiopro_remove_empty_folders"] = prune
+        sess = SessionContext(tracks=[tc_k, tc_v], output_tracks=[tc_k, tc_v], config=cfg, project_name=tag)
+        sess.transfer_manifest = [
+            TransferEntry("e1", wav_k.name, "Kick", "Drums"),
+            TransferEntry("e2", wav_v.name, "LeadVox", "VOX"),
+        ]
+        proc = StudioProDawProcessor(instance_id="studiopro_0", template_name="Leaf", template_path=str(tpl))
+        proc.configure(cfg)
+        proc.fetch(sess)
+        fids = {f["name"]: f["id"] for f in sess.daw_state["studiopro_0"]["folders"]}
+        sess.daw_state["studiopro_0"]["assignments"] = {"e1": fids["KIK"], "e2": fids["VOX"]}
+        out_song = tmp_path / tag / f"{tag}.song"
+        res = proc.transfer(sess, str(out_song))
+        assert any(r.command.command_type == "save_project" and r.success for r in res)
+        return songlib.SongSession.open(out_song), res
+
+    exp_on, res_on = _run_export(True, True, "VcaOn")
+    assert exp_on.find_channel("Kick").vca_parent == "KIK-VCA"
+    assert exp_on.find_channel("LeadVox").vca_parent == "VOX-VCA"
+    assert exp_on.find_channel("KIK").vca_parent is None
+    assert exp_on.find_channel("VOX").vca_parent is None
+    assert sorted(c.label or c.name for c in exp_on.channels if c.kind == "AudioVCAChannel") == [
+        "ALL-VCA", "DRM-VCA", "FX-VCA", "KIK-VCA", "VOX-VCA",
+    ]
+    assert {r.command.target for r in res_on if r.command.command_type == "link_vca" and r.success} == {"KIK-VCA", "VOX-VCA"}
+
+    exp_off_prune, res_off = _run_export(False, True, "VcaOffPrune")
+    assert exp_off_prune.find_channel("Kick").vca_parent is None
+    assert exp_off_prune.find_channel("LeadVox").vca_parent is None
+    assert not any(r.command.command_type == "link_vca" for r in res_off)
+    assert sorted(c.label or c.name for c in exp_off_prune.channels if c.kind == "AudioVCAChannel") == ["ALL-VCA", "FX-VCA"]
+
+    exp_off_keep, _ = _run_export(False, False, "VcaOffKeep")
+    assert exp_off_keep.find_channel("Kick").vca_parent is None
+    assert len([c for c in exp_off_keep.channels if c.kind == "AudioVCAChannel"]) == 6
+
+
+def test_studiopro_leaf_vca_double_gain_guard_and_non_unity_preview_parity(tmp_path: Path) -> None:
+    b = songlib.SongSessionBuilder(title="GuardAndParity", sample_rate=48000, bit_depth=24)
+    b.add_vca("DRM-VCA", volume_db=-2.0)
+    b.add_vca("KIK-VCA", volume_db=-3.0, vca_parent="DRM-VCA")
+    b.add_vca("BASS-VCA", volume_db=-2.0)
+    b.add_vca("MUS-VCA", volume_db=-1.5)
+    b.add_vca("GTR-VCA", volume_db=-1.0, vca_parent="MUS-VCA")
+    b.add_bus("cMUS", kind="AudioGroupChannel", output_name="Main", vca_parent="MUS-VCA")
+    b.add_bus_folder("KIK", output_name="Main")
+    b.add_folder("BASS", bus_channel=songlib.SongChannelSpec(name="BASS", kind="AudioGroupChannel", group_name="AudioGroup", output_name="Main", vca_parent="BASS-VCA"))
+    b.add_bus_folder("GTR", output_name="cMUS")
+    tpl = tmp_path / "guard_parity.song"
+    tpl.write_bytes(_inject_studiopro_vca_auto_lanes(b.to_bytes(), [("KIK", "KIK-VCA"), ("BASS", "BASS-VCA"), ("GTR", "GTR-VCA")]))
+
+    tone = 0.2 * np.sin(2 * np.pi * 120 * np.arange(48000) / 48000)
+    wavs = [tmp_path / n for n in ("Kick_In.wav", "Bass_In.wav", "Gtr_In.wav")]
+    for w in wavs:
+        _write_wav(w, tone)
+    tcs = [_make_tc(w, gain_db=0.0, group="Mix") for w in wavs]
+    cfg = default_config()
+    cfg["studiopro_link_template_vcas"] = True
+    sess = SessionContext(tracks=tcs, output_tracks=tcs, config=cfg, project_name="ParityOut")
+    sess.transfer_manifest = [
+        TransferEntry("e1", "Kick_In.wav", "Kick_In", "Mix"),
+        TransferEntry("e2", "Bass_In.wav", "Bass_In", "Mix"),
+        TransferEntry("e3", "Gtr_In.wav", "Gtr_In", "Mix"),
+    ]
+    proc = StudioProDawProcessor(instance_id="studiopro_0", template_name="Guard", template_path=str(tpl))
+    proc.configure(cfg)
+    proc.fetch(sess)
+    fids = {f["name"]: f["id"] for f in sess.daw_state["studiopro_0"]["folders"]}
+    sess.daw_state["studiopro_0"]["assignments"] = {"e1": fids["KIK"], "e2": fids["BASS"], "e3": fids["GTR"]}
+
+    preview = proc.preview_signal_flow(sess)
+    assert preview is not None
+    assert preview.nodes["Kick_In"].vca_offset_db == pytest.approx(-5.0, abs=0.05)
+    assert preview.nodes["Bass_In"].vca_offset_db == pytest.approx(0.0, abs=0.05)
+    assert preview.nodes["Gtr_In"].vca_offset_db == pytest.approx(0.0, abs=0.05)
+
+    out_song = tmp_path / "ParityOut" / "ParityOut.song"
+    res = proc.transfer(sess, str(out_song))
+    assert any(r.command.command_type == "save_project" and r.success for r in res)
+    exp = songlib.SongSession.open(out_song)
+    assert exp.find_channel("Kick_In").vca_parent == "KIK-VCA"
+    assert exp.find_channel("Bass_In").vca_parent is None
+    assert exp.find_channel("Gtr_In").vca_parent is None
+    sf_exp = sess.daw_state["studiopro_0"]["signal_flow"]
+    assert sf_exp["nodes"]["Kick_In"]["vca_offset_db"] == pytest.approx(preview.nodes["Kick_In"].vca_offset_db, abs=0.05)
+    assert sf_exp["nodes"]["KIK"]["pre_insert_peak_db"] == pytest.approx(preview.nodes["KIK"].pre_insert_peak_db, abs=0.05)
+
+
+def test_studiopro_vca_whitespace_label_super_vca_guard_output_uid_and_preexisting_track_topology(tmp_path: Path) -> None:
+    """Whitespace VCA labels link safely, super-VCAs are not misbound, /Output UIDs resolve, and pre-existing slaved tracks survive."""
+    from sessionpreplib.daw_processors.daw_topology_extractors import extract_studiopro_template_snapshot
+    from sessionpreplib.daw_processors.studiopro_signal_flow import (
+        discover_studiopro_folder_vcas,
+        studiopro_vca_effective_state,
+    )
+    from sessionpreplib.daw_processors.template_topology import evaluate_template_topology
+
+    b = songlib.SongSessionBuilder(title="SpVcaEdge", sample_rate=48000, bit_depth=24)
+    b.add_vca("DRM-VCA", volume_db=-2.0)
+    b.add_vca("KIK-VCA ", volume_db=-3.0, vca_parent="DRM-VCA")
+    b.add_vca("DUP-VCA")
+    b.add_vca("DUP-VCA")
+    b.add_vca("PRE-VCA")
+    b.add_bus_folder("DRM", output_name="Main")
+    b.add_bus_folder("KIK", parent_folder="DRM", output_name="DRM")
+    b.add_bus_folder("DUP", output_name="Main")
+    b.add_bus_folder("PRE", output_name="Main")
+    b.add_audio_track("ExistingLead", parent_folder="PRE", output_name="PRE", vca_parent="PRE-VCA")
+    raw_bytes = _inject_studiopro_vca_auto_lanes(b.to_bytes(), [("KIK", "KIK-VCA "), ("DRM", "DRM-VCA")])
+    tpl = tmp_path / "sp_vca_edge.song"
+    tpl.write_bytes(raw_bytes)
+
+    parsed = songlib.SongSession.open(tpl)
+    # Verify super-VCA DRM-VCA is NOT bound as leaf VCA on DRM, DUP-VCA duplicate is skipped, and KIK-VCA  is bound
+    from sessionpreplib.daw_processors.daw_topology_extractors import _sp_read_song_xml_if_present
+    from sessionpreplib.daw_processors.studiopro_signal_flow import collect_studiopro_assignable_folders
+    bindings = discover_studiopro_folder_vcas(parsed, _sp_read_song_xml_if_present(tpl))
+    by_fname = {f["name"]: bindings.get(f["id"]) for f in collect_studiopro_assignable_folders(parsed)}
+    assert by_fname["KIK"] is not None and by_fname["KIK"].vca_lookup_name == "KIK-VCA "
+    assert by_fname["DRM"] is None
+    assert by_fname["DUP"] is None
+
+    # Verify /Output UID resolution even when friendlyName is stale/renamed
+    drm_vca = parsed.find_channel("DRM-VCA")
+    kik_vca = parsed.find_channel("KIK-VCA ")
+    object.__setattr__(kik_vca, "vca_parent_id", f"{drm_vca.uid}/Output")
+    object.__setattr__(kik_vca, "vca_parent", "StaleOldName")
+    assert studiopro_vca_effective_state(parsed, kik_vca.uid) == (-5.0, False)
+
+    # Verify transfer succeeds with whitespace-padded VCA label (no SongNotFoundError)
+    wav = tmp_path / "Kick_In.wav"
+    _write_wav(wav, 0.2 * np.sin(2 * np.pi * 120 * np.arange(48000) / 48000))
+    tc = _make_tc(wav, gain_db=0.0, group="Drums")
+    cfg = default_config()
+    sess = SessionContext(tracks=[tc], output_tracks=[tc], config=cfg, project_name="SpEdgeOut")
+    sess.transfer_manifest = [TransferEntry("e1", "Kick_In.wav", "Kick_In", "Drums")]
+    proc = StudioProDawProcessor(instance_id="studiopro_0", template_name="Edge", template_path=str(tpl))
+    proc.configure(cfg)
+    proc.fetch(sess)
+    fids = {f["name"]: f["id"] for f in sess.daw_state["studiopro_0"]["folders"]}
+    sess.daw_state["studiopro_0"]["assignments"] = {"e1": fids["KIK"]}
+    out_song = tmp_path / "SpEdgeOut" / "SpEdgeOut.song"
+    res = proc.transfer(sess, str(out_song))
+    assert any(r.command.command_type == "save_project" and r.success for r in res)
+    exp = songlib.SongSession.open(out_song)
+    assert exp.find_channel("Kick_In").vca_parent == "KIK-VCA "
+
+    # Verify pre-existing slaved track keeps PRE-VCA alive in topology preview even when link_template_vcas=False
+    snap = extract_studiopro_template_snapshot(tpl)
+    assert snap is not None
+    plan_off = evaluate_template_topology(snap, {"e1": fids["KIK"]}, cleanup_enabled=True, link_template_vcas=False)
+    assert "PRE-VCA" not in plan_off.orphan_vcas_pruned
+    assert "KIK-VCA" in plan_off.orphan_vcas_pruned

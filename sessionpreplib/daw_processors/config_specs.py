@@ -421,6 +421,17 @@ _REAPER_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
             "Blank Project folder tracks."
         ),
     ),
+    ParamSpec(
+        key="reaper_link_template_vcas",
+        type=bool,
+        default=True,
+        label="Link Tracks to Template VCAs",
+        description=(
+            "Link newly inserted REAPER audio tracks directly to their assigned folder's "
+            "unlinked template leaf VCA master (automatically skipping any VCA that already "
+            "controls the folder bus or a downstream bus to prevent double attenuation)."
+        ),
+    ),
 )
 
 _LOGIC_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
@@ -601,6 +612,17 @@ _STUDIOPRO_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
             "Blank Project Bus Folders."
         ),
     ),
+    ParamSpec(
+        key="studiopro_link_template_vcas",
+        type=bool,
+        default=True,
+        label="Link Tracks to Template VCAs",
+        description=(
+            "Link newly inserted Fender Studio Pro audio tracks directly to their assigned "
+            "folder's unlinked template leaf VCA channel (automatically skipping any VCA that "
+            "already controls the folder bus or a downstream bus to prevent double attenuation)."
+        ),
+    ),
 )
 
 _CUBASE_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
@@ -684,6 +706,17 @@ _CUBASE_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
             "in Mix Template mode, or add exact SessionPrep group colors in Blank Project mode."
         ),
     ),
+    ParamSpec(
+        key="cubase_link_template_vcas",
+        type=bool,
+        default=True,
+        label="Link Tracks to Template VCAs",
+        description=(
+            "Link newly inserted Cubase / Nuendo audio tracks directly to their assigned "
+            "folder's unlinked template leaf VCA fader (automatically skipping any VCA that "
+            "already controls the folder's Group Channel or a downstream bus to prevent double attenuation)."
+        ),
+    ),
 )
 
 _ARDOUR_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
@@ -765,6 +798,17 @@ _ARDOUR_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
         description=(
             "Apply SessionPrep group colors onto newly created Ardour audio tracks and "
             "Blank Project buses and track groups."
+        ),
+    ),
+    ParamSpec(
+        key="ardour_link_template_vcas",
+        type=bool,
+        default=True,
+        label="Link Tracks to Template VCAs",
+        description=(
+            "Link newly inserted Ardour audio tracks directly to their assigned group's "
+            "unlinked template leaf VCA master (automatically skipping any VCA that already "
+            "controls the subgroup bus or a downstream bus to prevent double attenuation)."
         ),
     ),
 )

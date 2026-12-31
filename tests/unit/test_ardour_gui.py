@@ -88,6 +88,7 @@ def test_ardour_prefs_page_4_cards_locked_input_trim_and_signal_chain(
         "ardour_auto_route_folders",
         "ardour_remove_empty_folders",
         "ardour_apply_track_colors",
+        "ardour_link_template_vcas",
     ]
     prune_cb = dict(widgets_dict["daw_processors.ardour"])["ardour_remove_empty_folders"]
     assert isinstance(prune_cb, QCheckBox) and prune_cb.isChecked() is True

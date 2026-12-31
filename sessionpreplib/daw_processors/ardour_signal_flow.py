@@ -219,6 +219,7 @@ class ArdourStageOptions:
     auto_route_folders: bool = True
     remove_empty_folders: bool = True
     apply_track_colors: bool = True
+    link_template_vcas: bool = True
     fader_ceiling_db: float = ARDOUR_DEFAULT_FADER_CEILING_DB
     bus_fader_overrides: dict[str, float] | None = None
     bus_outlier_overrides: dict[str, bool] | None = None

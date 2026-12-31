@@ -1079,3 +1079,195 @@ def test_cubase_finalize_closes_open_mixer_and_resets_mixer_scroll_leftmost(tmp_
     assert dict(empty_wl_sess.window_view.mixer_scroll_positions) == {"Mixer 1": 0, "IMC-1": 0, "CTR-1": 0}
     empty_wl_spans = scan_mixer_scroll_spans(empty_wl, parse_cpr_container(empty_wl, allow_legacy=False))
     assert all(sp.horizontal_scroll == 0 and sp.vertical_scroll == 0 for sp in empty_wl_spans)
+
+
+def test_cubase_leaf_vca_linking_structural_and_name_fallback_with_toggle_and_prune(tmp_path: Path) -> None:
+    b = CprSessionBuilder(sample_rate=48000.0, bit_depth=24, bpm=120.0)
+    f_kik = b.add_folder("KIK")
+    b.add_group_channel("KIK", folder=f_kik, link_to_folder=True, output_bus="Stereo Out")
+    b.add_vca_fader("KIK-VCA", controls_group="Group 1", folder=f_kik, vca_group="Group 5")
+    f_snr = b.add_folder("SNR")
+    b.add_group_channel("SNR", folder=f_snr, link_to_folder=True, output_bus="Stereo Out")
+    b.add_vca_fader("SNR-VCA", controls_group="Group 2", folder=f_snr, vca_group="Group 5")
+    f_vox = b.add_folder("VOX")
+    b.add_group_channel("VOX", folder=f_vox, link_to_folder=True, output_bus="Stereo Out")
+    b.add_vca_fader("VOX-VCA", controls_group="Group 3", vca_group="Group 6")
+    b.add_fx_channel("REV-1", output_bus="Stereo Out", vca_group="Group 4")
+    b.add_vca_fader("FX-VCA", controls_group="Group 4", vca_group="Group 6")
+    b.add_vca_fader("DRM-VCA", controls_group="Group 5", vca_group="Group 6")
+    b.add_vca_fader("ALL-VCA", controls_group="Group 6")
+    tpl = tmp_path / "leaf_vca.cpr"
+    tpl.write_bytes(b.build_bytes())
+
+    wav_k, wav_v = tmp_path / "Kick.wav", tmp_path / "LeadVox.wav"
+    tone = 0.25 * np.sin(2 * np.pi * 110 * np.arange(48000) / 48000)
+    _write_wav(wav_k, tone, sr=48000)
+    _write_wav(wav_v, tone, sr=48000)
+    tc_k, tc_v = _make_tc(wav_k, gain_db=0.0, group="Drums"), _make_tc(wav_v, gain_db=0.0, group="VOX")
+
+    def _run(link_vcas: bool, prune: bool, tag: str) -> tuple[CprSession, list]:
+        cfg = default_config()
+        cfg["cubase_link_template_vcas"] = link_vcas
+        cfg["cubase_remove_empty_folders"] = prune
+        sess = SessionContext(tracks=[tc_k, tc_v], output_tracks=[tc_k, tc_v], config=cfg, project_name=tag)
+        sess.transfer_manifest = [
+            TransferEntry("e1", wav_k.name, "Kick", "Drums"),
+            TransferEntry("e2", wav_v.name, "LeadVox", "VOX"),
+        ]
+        proc = CubaseDawProcessor(instance_id="cubase_0", template_name="Leaf", template_path=str(tpl))
+        proc.configure(cfg)
+        proc.fetch(sess)
+        fids = {f["name"]: f["id"] for f in sess.daw_state["cubase_0"]["folders"]}
+        sess.daw_state["cubase_0"]["assignments"] = {"e1": fids["KIK"], "e2": fids["VOX"]}
+        dest = tmp_path / tag / f"{tag}.cpr"
+        res = proc.transfer(sess, str(dest))
+        assert any(r.command.command_type == "save_project" and r.success for r in res)
+        return CprSession.open(dest, allow_legacy=False), res
+
+    exp_on, res_on = _run(True, True, "CbVcaOn")
+    ch_on = {c.name: c for c in exp_on.channels}
+    assert ch_on["Kick"].vca_group == "Group 1"
+    assert ch_on["LeadVox"].vca_group == "Group 3"
+    assert ch_on["KIK"].vca_group is None and ch_on["VOX"].vca_group is None
+    assert sorted(c.name for c in exp_on.channels if c.channel_type == "vca") == [
+        "ALL-VCA", "DRM-VCA", "FX-VCA", "KIK-VCA", "VOX-VCA",
+    ]
+    assert {r.command.target for r in res_on if r.command.command_type == "link_vca" and r.success} == {"KIK-VCA", "VOX-VCA"}
+
+    exp_off_prune, res_off = _run(False, True, "CbVcaOffPrune")
+    ch_off = {c.name: c for c in exp_off_prune.channels}
+    assert ch_off["Kick"].vca_group is None and ch_off["LeadVox"].vca_group is None
+    assert not any(r.command.command_type == "link_vca" for r in res_off)
+    assert sorted(c.name for c in exp_off_prune.channels if c.channel_type == "vca") == ["ALL-VCA", "FX-VCA"]
+
+    exp_off_keep, _ = _run(False, False, "CbVcaOffKeep")
+    assert {c.name: c for c in exp_off_keep.channels}["Kick"].vca_group is None
+    assert len([c for c in exp_off_keep.channels if c.channel_type == "vca"]) == 6
+
+
+def test_cubase_leaf_vca_double_gain_guard_and_non_unity_preview_parity(tmp_path: Path) -> None:
+    b = CprSessionBuilder(sample_rate=48000.0, bit_depth=24, bpm=120.0)
+    b.add_vca_fader("DRM-VCA", controls_group="Group 10", volume_db=-2.0)
+    b.add_vca_fader("MUS-VCA", controls_group="Group 11", volume_db=-1.5)
+    b.add_group_channel("cMUS", output_bus="Stereo Out", vca_group="Group 11")
+    f_kik = b.add_folder("KIK")
+    b.add_group_channel("KIK", folder=f_kik, link_to_folder=True, output_bus="Stereo Out")
+    b.add_vca_fader("KIK-VCA", controls_group="Group 1", folder=f_kik, volume_db=-3.0, vca_group="Group 10")
+    f_bas = b.add_folder("BASS")
+    b.add_group_channel("BASS", folder=f_bas, link_to_folder=True, output_bus="Stereo Out", vca_group="Group 2")
+    b.add_vca_fader("BASS-VCA", controls_group="Group 2", folder=f_bas, volume_db=-2.0)
+    f_gtr = b.add_folder("GTR")
+    b.add_group_channel("GTR", folder=f_gtr, link_to_folder=True, output_bus="cMUS")
+    b.add_vca_fader("GTR-VCA", controls_group="Group 3", folder=f_gtr, volume_db=-1.0, vca_group="Group 11")
+    tpl = tmp_path / "cb_guard_parity.cpr"
+    tpl.write_bytes(b.build_bytes())
+
+    tone = 0.2 * np.sin(2 * np.pi * 120 * np.arange(48000) / 48000)
+    wavs = [tmp_path / n for n in ("Kick_In.wav", "Bass_In.wav", "Gtr_In.wav")]
+    for w in wavs:
+        _write_wav(w, tone, sr=48000)
+    tcs = [_make_tc(w, gain_db=0.0, group="Mix") for w in wavs]
+    cfg = default_config()
+    cfg["cubase_link_template_vcas"] = True
+    sess = SessionContext(tracks=tcs, output_tracks=tcs, config=cfg, project_name="CbParityOut")
+    sess.transfer_manifest = [
+        TransferEntry("e1", "Kick_In.wav", "Kick_In", "Mix"),
+        TransferEntry("e2", "Bass_In.wav", "Bass_In", "Mix"),
+        TransferEntry("e3", "Gtr_In.wav", "Gtr_In", "Mix"),
+    ]
+    proc = CubaseDawProcessor(instance_id="cubase_0", template_name="Guard", template_path=str(tpl))
+    proc.configure(cfg)
+    proc.fetch(sess)
+    fids = {f["name"]: f["id"] for f in sess.daw_state["cubase_0"]["folders"]}
+    sess.daw_state["cubase_0"]["assignments"] = {"e1": fids["KIK"], "e2": fids["BASS"], "e3": fids["GTR"]}
+
+    preview = proc.preview_signal_flow(sess)
+    assert preview is not None
+    assert preview.nodes["Kick_In"].vca_offset_db == pytest.approx(-5.0, abs=0.05)
+    assert preview.nodes["Bass_In"].vca_offset_db == pytest.approx(0.0, abs=0.05)
+    assert preview.nodes["Gtr_In"].vca_offset_db == pytest.approx(0.0, abs=0.05)
+
+    dest = tmp_path / "CbParityOut" / "CbParityOut.cpr"
+    res = proc.transfer(sess, str(dest))
+    assert any(r.command.command_type == "save_project" and r.success for r in res)
+    exp = CprSession.open(dest, allow_legacy=False)
+    ch_map = {c.name: c for c in exp.channels}
+    assert ch_map["Kick_In"].vca_group == "Group 1"
+    assert ch_map["Bass_In"].vca_group is None
+    assert ch_map["Gtr_In"].vca_group is None
+    sf_exp = sess.daw_state["cubase_0"]["signal_flow"]
+    assert sf_exp["nodes"]["Kick_In"]["vca_offset_db"] == pytest.approx(preview.nodes["Kick_In"].vca_offset_db, abs=0.05)
+    assert sf_exp["nodes"]["KIK"]["pre_insert_peak_db"] == pytest.approx(preview.nodes["KIK"].pre_insert_peak_db, abs=0.05)
+
+
+def test_cubase_vca_parent_folder_parity_empty_group_direct_routing_and_preexisting_track(tmp_path: Path) -> None:
+    """Cubase preview matches export for unpopulated live parent folders, pre-existing slaved tracks, empty VCA groups, and Direct Routing Summing Mode."""
+    from cprlib import CprDirectRouting, CprDirectRoutingSlot
+    from sessionpreplib.daw_processors.cubase_signal_flow import discover_cubase_folder_vcas
+    from sessionpreplib.daw_processors.daw_topology_extractors import extract_cubase_template_snapshot
+    from sessionpreplib.daw_processors.template_topology import evaluate_template_topology
+
+    b = CprSessionBuilder(sample_rate=48000.0, bit_depth=24, bpm=120.0)
+    f_drm = b.add_folder("DRUMS")
+    b.add_group_channel("DRUMS", folder=f_drm, link_to_folder=True, output_bus="Stereo Out")
+    b.add_vca_fader("DRUMS-VCA", controls_group="Group 1", folder=f_drm)
+    f_kik = b.add_folder("KIK", parent=f_drm)
+    b.add_group_channel("KIK", folder=f_kik, link_to_folder=True, output_bus="DRUMS")
+    b.add_vca_fader("KIK-VCA", controls_group="Group 2", folder=f_kik)
+    f_pre = b.add_folder("PRE")
+    b.add_group_channel("PRE", folder=f_pre, link_to_folder=True, output_bus="Stereo Out")
+    b.add_vca_fader("PRE-VCA", controls_group="Group 3", folder=f_pre)
+    b.add_audio_track("ExistingVox", folder=f_pre, output_bus="PRE", vca_group="Group 3")
+    f_bad = b.add_folder("BAD")
+    b.add_group_channel("BAD", folder=f_bad, link_to_folder=True, output_bus="Stereo Out")
+    b.add_vca_fader("BAD-VCA", controls_group=None, folder=f_bad)
+    tpl = tmp_path / "cb_edge_parity.cpr"
+    tpl.write_bytes(b.build_bytes())
+
+    parsed = CprSession.open(tpl, allow_legacy=False)
+    binds = discover_cubase_folder_vcas(parsed)
+    assert all(bind.vca_name != "BAD-VCA" for bind in binds.values())
+
+    # Parent folder DRUMS is live (via child KIK) with 0 tracks assigned directly: preview & export BOTH prune DRUMS-VCA
+    snap = extract_cubase_template_snapshot(tpl)
+    assert snap is not None
+    kik_fid = next(fid for fid in snap.ordered_folder_ids if snap.nodes_by_id[fid].name == "KIK")
+    plan_on = evaluate_template_topology(snap, {"e1": kik_fid}, cleanup_enabled=True, link_template_vcas=True)
+    assert "DRUMS-VCA" in plan_on.orphan_vcas_pruned and "KIK-VCA" not in plan_on.orphan_vcas_pruned
+    assert "PRE-VCA" not in plan_on.orphan_vcas_pruned
+    plan_off = evaluate_template_topology(snap, {"e1": kik_fid}, cleanup_enabled=True, link_template_vcas=False)
+    assert "PRE-VCA" not in plan_off.orphan_vcas_pruned and "KIK-VCA" in plan_off.orphan_vcas_pruned
+
+    wav = tmp_path / "Kick_In.wav"
+    _write_wav(wav, 0.2 * np.sin(2 * np.pi * 120 * np.arange(48000) / 48000), sr=48000)
+    tc = _make_tc(wav, gain_db=0.0, group="Drums")
+    cfg = default_config()
+    sess = SessionContext(tracks=[tc], output_tracks=[tc], config=cfg, project_name="CbEdgeOut")
+    sess.transfer_manifest = [TransferEntry("e1", "Kick_In.wav", "Kick_In", "Drums")]
+    proc = CubaseDawProcessor(instance_id="cubase_0", template_name="Edge", template_path=str(tpl))
+    proc.configure(cfg)
+    proc.fetch(sess)
+    fids = {f["name"]: f["id"] for f in sess.daw_state["cubase_0"]["folders"]}
+    sess.daw_state["cubase_0"]["assignments"] = {"e1": fids["KIK"]}
+    dest = tmp_path / "CbEdgeOut" / "CbEdgeOut.cpr"
+    res = proc.transfer(sess, str(dest))
+    assert any(r.command.command_type == "save_project" and r.success for r in res)
+    exp = CprSession.open(dest, allow_legacy=False)
+    surv_vcas = sorted(c.name for c in exp.channels if c.channel_type == "vca")
+    assert surv_vcas == ["KIK-VCA", "PRE-VCA"]
+
+    # Direct Routing Summing Mode BFS: Slot 0 -> Stereo Out (no VCA), Slot 1 -> cMUS (MUS-VCA) blocks GTR-VCA -> MUS-VCA
+    b2 = CprSessionBuilder(sample_rate=48000.0, bit_depth=24, bpm=120.0)
+    b2.add_vca_fader("MUS-VCA", controls_group="Group 10")
+    b2.add_group_channel("cMUS", output_bus="Stereo Out", vca_group="Group 10")
+    f_gtr = b2.add_folder("GTR")
+    b2.add_group_channel("GTR", folder=f_gtr, link_to_folder=True, output_bus="Stereo Out")
+    b2.add_vca_fader("GTR-VCA", controls_group="Group 1", folder=f_gtr, vca_group="Group 10")
+    s2 = CprSession.from_bytes(b2.build_bytes(), allow_legacy=False)
+    gtr_ch = next(c for c in s2.channels if c.name == "GTR")
+    cmus_ch = next(c for c in s2.channels if c.name == "cMUS")
+    object.__setattr__(gtr_ch, "direct_routing", CprDirectRouting(
+        summing_mode=True, bypassed=False,
+        slots=(CprDirectRoutingSlot(slot_index=1, enabled=True, destination_uid=cmus_ch.bus_uid, destination_name="cMUS"),),
+    ))
+    assert discover_cubase_folder_vcas(s2) == {}

@@ -760,6 +760,7 @@ REAPER host limits: Item Gain `-144.0` to `+24.0 dB`, Track/Bus Fader `-144.0` t
 | `reaper_apply_trim_gain` *(CLI/config only)* | `true` | bool | Write calibrated gain into Pre-Insert Trim (always enabled in GUI; configurable via CLI/config) |
 | `reaper_remove_empty_folders` | `true` | bool | Prune unassigned template folder subtrees, orphaned receive-only buses, dead leaf/cascading VCA control tracks, and orphaned `GROUP_NAME` entries while preserving balanced `ISBUS` nesting and remapped `AUXRECV` indices |
 | `reaper_apply_track_colors` | `true` | bool | Write SessionPrep group colors onto created tracks and Blank Project folders via `PEAKCOL` (`0x01BBGGRR`) |
+| `reaper_link_template_vcas` | `true` | bool | **Link Tracks to Template VCAs:** Link newly inserted audio tracks to their assigned folder's unlinked template leaf VCA master via REAPER Track Groups (automatically skipping any VCA already controlling the folder bus or a downstream bus) |
 
 #### Media staging, lossless `.rpp` editing & template audit
 
@@ -820,6 +821,7 @@ Fender Studio Pro host limits: Native Clip Gain (`AudioEvent` `volumeCurve`) `-9
 | `studiopro_auto_route_folders` | `true` | bool | Route added audio tracks to their assigned Bus Folder (or nearest enclosing Bus Folder for nested plain subfolders) |
 | `studiopro_remove_empty_folders` | `true` | bool | **Clean Up Unused Template Tracks:** Prunes unassigned template Folder Tracks, linked Bus Channels, cascading orphaned downstream Group buses with zero surviving feeders, and orphaned VCA masters while preserving FX returns and active parallel buses |
 | `studiopro_apply_track_colors` | `true` | bool | Write SessionPrep group RGB colors (converted to Studio Pro `AABBGGRR`) onto created tracks and Blank Project Bus Folders |
+| `studiopro_link_template_vcas` | `true` | bool | **Link Tracks to Template VCAs:** Link newly inserted audio tracks to their assigned folder's unlinked template leaf VCA channel (automatically skipping any VCA already controlling the folder bus or a downstream bus) |
 
 #### Media staging, Strip Silence, view reset & template audit
 
@@ -850,6 +852,7 @@ Cubase / Nuendo host limits: Native Event Volume Clip Gain `-96.0` to `+24.0 dB`
 | `cubase_auto_route_folders` | `true` | bool | Automatically route added audio tracks to their assigned folder's linked Group Channel (or nearest enclosing linked Group Channel for nested plain subfolders) |
 | `cubase_remove_empty_folders` | `true` | bool | Prune unassigned template Folder Tracks, their linked Group Channels, cascading downstream Group buses left with zero surviving feeders, and unused VCA faders on export while preserving FX return folders and active routing |
 | `cubase_apply_track_colors` | `true` | bool | Map SessionPrep group RGB colors to the nearest `UColorSet` palette slot in Mix Template mode, or write exact RGB `UColorSet` entries in Blank Project mode |
+| `cubase_link_template_vcas` | `true` | bool | **Link Tracks to Template VCAs:** Link newly inserted audio tracks to their assigned folder's unlinked template leaf VCA fader (automatically skipping any VCA already controlling the folder's Group Channel or a downstream bus) |
 
 #### Media staging, routing, Strip Silence, view reset & template audit
 
@@ -881,6 +884,7 @@ Ardour host limits: Native Region Gain `-96.0` to `+24.0 dB` (continuous float),
 | `ardour_auto_route_folders` | `true` | bool | Automatically route added audio tracks to their assigned `RouteGroup`'s subgroup `AudioBus` or directly assigned `AudioBus` |
 | `ardour_remove_empty_folders` | `true` | bool | Prune unassigned template `AudioBus`es, empty `RouteGroup`s, and unused VCAs on export while preserving FX return buses, existing track/MIDI feeders, and active routing |
 | `ardour_apply_track_colors` | `true` | bool | Write SessionPrep group RGB colors onto created audio tracks and Blank Project `AudioBus` / `RouteGroup` pairs |
+| `ardour_link_template_vcas` | `true` | bool | **Link Tracks to Template VCAs:** Link newly inserted audio tracks to their assigned group's unlinked template leaf VCA master (automatically skipping any VCA already controlling the subgroup bus or a downstream bus; clears unslaved `RouteGroup` master references when disabled) |
 
 #### Media staging, routing, Strip Silence & template audit
 
