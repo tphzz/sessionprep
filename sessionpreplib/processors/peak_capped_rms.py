@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import html
 import math
 import re
@@ -208,7 +208,9 @@ class PeakCappedRmsProcessor(AudioProcessor):
 
     @classmethod
     def config_params(cls) -> list[ParamSpec]:
-        return super().config_params() + [
+        base_params = super().config_params()
+        base_hidden = [replace(spec, gui_hidden=True) for spec in base_params]
+        return base_hidden + [
             ParamSpec(
                 key="target_rms", type=(int, float), default=-18.0,
                 min=-80.0, max=0.0,
@@ -1070,19 +1072,32 @@ def _build_fader_balance_html(
         '<a href="gain_staging:off" style="color:#4499ff; text-decoration:none;">Off</a>'
         if show_balance_toggle else ""
     )
+    ph_extra = _safe_db(d.get("post_headroom_extra_shift_db"), 0.0)
+    ph_clamped = bool(d.get("post_headroom_clamped", False))
+    ph_cap = _safe_db(d.get("post_max_peak_db"), -1.0)
+    ph_drv = str(d.get("post_headroom_driver") or "")
+    ph_frag = ""
+    if ph_clamped:
+        ph_frag = f" &middot; Post-fader headroom (&le; {ph_cap:+.1f} dBFS): rail-limited"
+    elif ph_extra <= -0.05:
+        drv_s = f" ({html.escape(ph_drv)})" if ph_drv else ""
+        ph_frag = (
+            f" &middot; Post-fader headroom (&le; {ph_cap:+.1f} dBFS): "
+            f"{_fmt_rel_db(ph_extra)} dB{drv_s}"
+        )
     if rebalance != 0.0:
         fader_off = _safe_db(d.get("fader_offset"), 0.0)
         return (
             f'<div style="margin-top:6px; color:{metadata};">'
             f'Fader rebalanced{mode_tag}: {_fmt_rel_db(rebalance)} dB shift'
-            f' &rarr; fader offset {_fmt_rel_db(fader_off)} dB{outlier_frag}{outlier_link}{toggle}</div>'
+            f' &rarr; fader offset {_fmt_rel_db(fader_off)} dB{ph_frag}{outlier_frag}{outlier_link}{toggle}</div>'
         )
-    if show_balance_toggle or outlier_frag:
+    if show_balance_toggle or outlier_frag or ph_frag:
         fader_off = _safe_db(d.get("fader_offset"), -result.gain_db)
         return (
             f'<div style="margin-top:6px; color:{metadata};">'
             f'Gain Staging: Preserve Mix{mode_tag} (offset {_fmt_rel_db(fader_off)} dB)'
-            f'{outlier_frag}{outlier_link}{toggle}</div>'
+            f'{ph_frag}{outlier_frag}{outlier_link}{toggle}</div>'
         )
     return ""
 

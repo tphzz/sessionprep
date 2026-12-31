@@ -298,11 +298,12 @@ class WorkspaceState(QObject):
         self.config_changed.emit()
 
     def set_legacy_rebalance_baseline(self, token: str | None) -> None:
-        """Enable/disable v1-v11 (legacy_p100) or v12 (legacy_v12) recall baseline cleanly."""
+        """Enable/disable legacy v1-v13 recall baselines cleanly without dirtying session_overrides."""
         if token == "legacy_p100":
             self._rebalance_baseline_token = "legacy_p100"
             self._legacy_rebalance_baseline = {
                 "fader_headroom_mode": HEADROOM_MODE_CUSTOM,
+                "fader_post_headroom_enabled": False,
                 "fader_rebalance_mode": FADER_REBALANCE_P100,
                 "fader_outlier_headroom_db": 2.0,
                 "fader_rebalance_outlier_relax": False,
@@ -312,7 +313,13 @@ class WorkspaceState(QObject):
             self._rebalance_baseline_token = "legacy_v12"
             self._legacy_rebalance_baseline = {
                 "fader_headroom_mode": HEADROOM_MODE_CUSTOM,
+                "fader_post_headroom_enabled": False,
                 "fader_strict_bus_relaxation": False,
+            }
+        elif token == "legacy_v13_no_post_cap":
+            self._rebalance_baseline_token = "legacy_v13_no_post_cap"
+            self._legacy_rebalance_baseline = {
+                "fader_post_headroom_enabled": False,
             }
         else:
             self._rebalance_baseline_token = None
@@ -443,7 +450,11 @@ class WorkspaceState(QObject):
             self._legacy_rebalance_baseline,
             self._session_overrides,
         )
-        flat["_rebalance_solver_mode"] = self._rebalance_baseline_token or "v13"
+        flat["_rebalance_solver_mode"] = (
+            self._rebalance_baseline_token
+            if self._rebalance_baseline_token in ("legacy_p100", "legacy_v12")
+            else "v13"
+        )
         if self._active_daw_processor is not None:
             daw_id = str(getattr(self._active_daw_processor, "id", "") or "")
             flat["_active_daw_id"] = daw_id
@@ -475,6 +486,8 @@ class WorkspaceState(QObject):
         session.config["_rebalance_solver_mode"] = str(flat.get("_rebalance_solver_mode", "v13"))
         session.config["fader_headroom_mode"] = flat.get("fader_headroom_mode", "auto_balanced")
         session.config["fader_headroom_db"] = flat.get("fader_headroom_db", 8.0)
+        session.config["fader_post_headroom_enabled"] = bool(flat.get("fader_post_headroom_enabled", True))
+        session.config["fader_post_max_peak_db"] = float(flat.get("fader_post_max_peak_db", -1.0))
         session.config["fader_rebalance_mode"] = flat.get("fader_rebalance_mode", "p95")
         session.config["fader_outlier_headroom_db"] = flat.get("fader_outlier_headroom_db", 2.0)
         session.config["fader_rebalance_outlier_relax"] = bool(flat.get("fader_rebalance_outlier_relax", True))

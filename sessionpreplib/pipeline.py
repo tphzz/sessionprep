@@ -403,16 +403,17 @@ class Pipeline:
 
         session.processors = list(self.audio_processors)
         self._emit("session.group_gains_start")
+        cfg = self.config
         apply_group_gains(
             session, linked_groups=session.config.get("_gain_linked_groups"),
-            headroom_db=self.config.get("fader_headroom_db", 8.0),
-            anchor=self.config.get("anchor"),
-            headroom_mode=self.config.get("fader_headroom_mode"),
-            rebalance_mode=self.config.get("fader_rebalance_mode"),
-            outlier_headroom_db=self.config.get("fader_outlier_headroom_db"),
-            allow_outlier_relax=self.config.get("fader_rebalance_outlier_relax"),
-            strict_bus_relaxation=self.config.get("fader_strict_bus_relaxation"),
-            solver_mode=self.config.get("_rebalance_solver_mode"),
+            headroom_db=cfg.get("fader_headroom_db", 8.0), anchor=cfg.get("anchor"),
+            headroom_mode=cfg.get("fader_headroom_mode"), rebalance_mode=cfg.get("fader_rebalance_mode"),
+            outlier_headroom_db=cfg.get("fader_outlier_headroom_db"),
+            allow_outlier_relax=cfg.get("fader_rebalance_outlier_relax"),
+            strict_bus_relaxation=cfg.get("fader_strict_bus_relaxation"),
+            post_headroom_enabled=cfg.get("fader_post_headroom_enabled"),
+            post_max_peak_db=cfg.get("fader_post_max_peak_db"),
+            solver_mode=cfg.get("_rebalance_solver_mode"),
         )
         self._emit("session.group_gains_complete")
         return session
@@ -827,6 +828,8 @@ class Pipeline:
             outlier_headroom_db=out_hr,
             allow_outlier_relax=False,
             strict_bus_relaxation=self.config.get("fader_strict_bus_relaxation", session.config.get("fader_strict_bus_relaxation")),
+            post_headroom_enabled=self.config.get("fader_post_headroom_enabled", session.config.get("fader_post_headroom_enabled")),
+            post_max_peak_db=self.config.get("fader_post_max_peak_db", session.config.get("fader_post_max_peak_db")),
             solver_mode=self.config.get("_rebalance_solver_mode", session.config.get("_rebalance_solver_mode")),
             allow_disk_reload=False,
         )

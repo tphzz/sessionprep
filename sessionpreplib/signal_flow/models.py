@@ -415,6 +415,9 @@ class SignalFlowGraph:
     solver_mode: str = "v13"
     headroom_mode: str = "auto_balanced"
     strict_bus_relaxation: bool = False
+    post_headroom_enabled: bool = True
+    post_max_peak_db: float = -1.0
+    post_headroom_bindings: dict[str, dict[str, Any]] = field(default_factory=dict)
     bus_outlier_overrides: dict[str, bool] = field(default_factory=dict)
 
     def recommended_bus_faders(self) -> dict[str, float]:
@@ -479,6 +482,9 @@ class SignalFlowGraph:
             "solver_mode": self.solver_mode,
             "headroom_mode": self.headroom_mode,
             "strict_bus_relaxation": bool(self.strict_bus_relaxation),
+            "post_headroom_enabled": bool(self.post_headroom_enabled),
+            "post_max_peak_db": self.post_max_peak_db,
+            "post_headroom_bindings": {k: dict(v) for k, v in self.post_headroom_bindings.items()},
             "bus_outlier_overrides": dict(self.bus_outlier_overrides),
             "recommended_bus_faders": self.recommended_bus_faders(),
             "recommended_slot_a_trims": self.recommended_slot_a_trims(),

@@ -724,7 +724,8 @@ def test_single_source_non_unity_route_leaf_metadata_and_hover_popover_match_rou
         expl = build_graph_node_explanation(stem, "leaf", node, {}, render_ctx=ctx_pop, leaf_meta=meta)
         tp_rows = [r for r in expl.rows if r.label == "True Peak"]
         assert tp_rows and tp_rows[0].color_hex == POPOVER_RED
-        assert f"{disk_tp + gain_db:.1f} dBTP" in tp_rows[0].value
+        assert meta.post_true_peak_db is not None
+        assert f"{meta.post_true_peak_db:.1f} dBTP" in tp_rows[0].value
 
 
 def test_table_fader_and_net_delta_cells_show_styled_breakdown_popover_and_dismiss() -> None:

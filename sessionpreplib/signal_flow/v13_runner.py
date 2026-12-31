@@ -748,6 +748,8 @@ def build_placement_config(
         max_gain_db=_safe_float(cfg.get("max_gain_db"), 24.0),
         headroom_mode=normalize_headroom_mode(cfg.get("fader_headroom_mode", HEADROOM_MODE_AUTO_BALANCED)),
         headroom_db=max(0.0, _safe_float(cfg.get("fader_headroom_db"), 8.0)),
+        post_headroom_enabled=bool(cfg.get("fader_post_headroom_enabled", True)),
+        post_max_peak_db=max(-24.0, min(0.0, _safe_float(cfg.get("fader_post_max_peak_db"), -1.0))),
         rebalance_mode=str(cfg.get("fader_rebalance_mode", FADER_REBALANCE_P95)).strip().lower() or FADER_REBALANCE_P95,
         outlier_headroom_db=max(0.0, _safe_float(cfg.get("fader_outlier_headroom_db"), 2.0)),
         outlier_relax_enabled=bool(cfg.get("fader_rebalance_outlier_relax", True)),
@@ -758,7 +760,11 @@ def build_placement_config(
         leaf_quant_step_db=max(0.0, float(leaf_quant_step_db)),
         fader_step_db=max(0.01, float(fader_step_db)),
         named_anchor_leaf=named_anchor_leaf,
-        bus_fader_overrides={str(k).lower(): float(v) for k, v in bus_fader_overrides.items()},
+        bus_fader_overrides={
+            str(k).lower(): fv
+            for k, v in bus_fader_overrides.items()
+            if (fv := _safe_float(v, float("nan"))) == fv and math.isfinite(fv)
+        },
         bus_outlier_overrides={str(k).lower(): bool(v) for k, v in bus_outlier_overrides.items()},
         stem_print_taps=tuple(stem_print_taps),
         strict_groups=tuple(strict_groups),

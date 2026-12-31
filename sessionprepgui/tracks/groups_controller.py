@@ -805,6 +805,8 @@ class GroupsController(QObject):
             outlier_headroom_db=session.config.get("fader_outlier_headroom_db"),
             allow_outlier_relax=session.config.get("fader_rebalance_outlier_relax"),
             strict_bus_relaxation=session.config.get("fader_strict_bus_relaxation"),
+            post_headroom_enabled=session.config.get("fader_post_headroom_enabled"),
+            post_max_peak_db=session.config.get("fader_post_max_peak_db"),
             solver_mode=session.config.get("_rebalance_solver_mode"),
             allow_disk_reload=False,
         )

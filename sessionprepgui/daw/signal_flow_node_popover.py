@@ -413,6 +413,74 @@ def _leaf_header_meta(
     return badge, badge_col, accent, " \u00b7 ".join(sub_parts)
 
 
+def _post_headroom_cut_lines(cut_id: str, ctx: LeafRenderContext) -> list[str]:
+    """Return explicit post-fader headroom shift attribution lines for *cut_id* when active."""
+    if not cut_id or not ctx.post_headroom_enabled:
+        return []
+    binding = ctx.post_headroom_bindings.get(cut_id)
+    if not isinstance(binding, Mapping) or not binding.get("active"):
+        return []
+    cap_db = safe_float(binding.get("cap_db"), ctx.post_max_peak_db)
+    if binding.get("clamped"):
+        ach_pk = _opt_float(binding.get("achieved_peak_db"))
+        pk_s = f"{ach_pk:+.1f} dBFS" if ach_pk is not None else "limit"
+        reason = str(binding.get("clamped_reason") or "physical trim/fader rail")
+        return [f"Post-fader headroom (\u2264 {cap_db:+.1f} dBFS): rail-limited at {pk_s} ({reason})"]
+    extra = safe_float(binding.get("extra_shift_db"))
+    if extra > -0.05:
+        return []
+    drv = str(binding.get("driver_node") or "")
+    raw_pk = _opt_float(binding.get("driver_raw_peak_db"))
+    drv_part = (
+        f" ({drv} {raw_pk:+.1f})"
+        if (drv and raw_pk is not None)
+        else (f" ({drv})" if drv else "")
+    )
+    return [
+        f"Post-fader headroom shift (\u2264 {cap_db:+.1f} dBFS): "
+        f"{format_db(extra, signed=True)} extra on {cut_id}{drv_part}"
+    ]
+
+
+def _bus_incoming_trim_comp_lines(
+    node: Mapping[str, Any],
+    ctx: LeafRenderContext,
+    slot_lbl: str,
+) -> list[str]:
+    """Explain how a staged bus's Slot A Trim / Pre-Gain absorbs an incoming cut's shift (incl. headroom shift)."""
+    if ctx.ignore_balance or not bool(node.get("staged")):
+        return []
+    strat = str(node.get("staging_strategy") or "")
+    if strat not in ("trim_and_fader", "trim_only"):
+        return []
+    in_c = str(node.get("in_cut_id") or "").strip()
+    in_p = _opt_float(node.get("in_cut_potential_db"))
+    if not in_c or in_p is None or abs(in_p) < 0.05:
+        return []
+    trim_db = safe_float(node.get("recommended_trim_db"))
+    # Attenuate-only terminal buses clamped at 0.0 dB did not boost to compensate an incoming cut.
+    if strat == "trim_only" and trim_db >= -1e-4:
+        return []
+    relax_db = safe_float(node.get("relaxation_db"))
+    base_trim = trim_db + in_p - relax_db
+    comp = -in_p
+    relax_s = f" {format_db(relax_db, signed=True)} relax" if abs(relax_db) >= 0.05 else ""
+    lines = [
+        f"{slot_lbl}: {format_db(trim_db, signed=True)} = base {format_num(base_trim, signed=True)} "
+        f"{format_db(comp, signed=True)} In {in_c} comp{relax_s}"
+    ]
+    in_b = ctx.post_headroom_bindings.get(in_c) if ctx.post_headroom_enabled else None
+    if isinstance(in_b, Mapping) and in_b.get("active"):
+        extra = safe_float(in_b.get("extra_shift_db"))
+        if extra <= -0.05:
+            drv = str(in_b.get("driver_node") or "")
+            drv_s = f" ({drv})" if drv else ""
+            lines.append(
+                f"\u21b3 Includes {format_db(-extra, signed=True)} compensating {in_c} headroom shift{drv_s}"
+            )
+    return lines
+
+
 def _build_leaf_v13_callout(
     node: Mapping[str, Any],
     meta: LeafTrackMeta | None,
@@ -443,6 +511,7 @@ def _build_leaf_v13_callout(
     lines = [
         inv_line,
         f"{format_db(cut_pot, signed=True)} Cut {cut_id} shift ({_profile_context_label(ctx)})",
+        *_post_headroom_cut_lines(cut_id, ctx),
         f"= {format_db(eff_fdr, signed=True)} fader ({ride_room:+.1f}\u00a0dB ride room on {_fmt_ceil(ctx.fader_ceiling_db)})",
     ]
     is_out = bool(node.get("is_rebalance_outlier")) or (meta is not None and meta.rebalance_outlier)
@@ -612,11 +681,15 @@ def _bus_callout_content(
         lock_ctx = f" across {out_c}" if out_c else ""
         lines.append(f"Mandatory summing lock: keeps parallel paths aligned{lock_ctx}.")
     if uses_trim and not ctx.ignore_balance:
+        lines.extend(_bus_incoming_trim_comp_lines(node, ctx, slot_lbl))
         short_slot = "Pre" if slot_lbl == "Pre-Gain" else slot_lbl
         lines.append(
             f"{short_slot} {format_num(trim_db, signed=True)} + Fdr {format_num(fdr_db, signed=True)} = "
             f"Net \u0394 {format_db(net_db, signed=True)} ({ride_room:+.1f}\u00a0dB ride room on {_fmt_ceil(ctx.fader_ceiling_db)})"
         )
+        out_c = str(node.get("out_cut_id") or "").strip()
+        if out_c and not node.get("is_overridden"):
+            lines.extend(_post_headroom_cut_lines(out_c, ctx))
     elif uses_trim and ctx.ignore_balance:
         lines.append(f"Unity mode: {format_db(trim_db, signed=True)} {slot_lbl} hits insert target; bus fader held at {format_db(fdr_db, signed=True)}.")
     elif staged:
@@ -910,11 +983,14 @@ def build_bus_breakdown_card(
     elif out_c and out_p is not None:
         details.append(f"Cut {out_c} shift: {format_db(out_p, signed=True)}")
     if staged and str(node.get("staging_strategy") or "") in ("trim_and_fader", "trim_only"):
+        details.extend(_bus_incoming_trim_comp_lines(node, ctx, slot_lbl))
         short_slot = "Pre" if slot_lbl == "Pre-Gain" else slot_lbl
         details.append(
             f"{short_slot} {format_num(trim_db, signed=True)} + Fdr {format_num(fdr_db, signed=True)} = "
             f"Net \u0394 {format_db(net_db, signed=True)} ({ride_room:+.1f}\u00a0dB ride room on {_fmt_ceil(ctx.fader_ceiling_db)})"
         )
+    if out_c and not node.get("is_overridden"):
+        details.extend(_post_headroom_cut_lines(out_c, ctx))
     if node.get("is_rebalance_outlier") and node.get("outlier_driver"):
         pol = str(node.get("relaxation_policy") or "ordinary")
         details.append(f"Outlier driver: {node['outlier_driver']} ({pol} policy)")
@@ -958,6 +1034,7 @@ def _build_v13_leaf_breakdown_card(
     details = [
         f"{inv_hdr}: {format_db(applied_inv, signed=True)} (cancels {format_db(actual_pre, signed=True)} {gain_lbl}) \u00b7 {ride_room:+.1f} dB ride room",
         f"Cut {cut_id} shift: {format_db(cut_pot, signed=True)} ({_profile_context_label(ctx)})",
+        *_post_headroom_cut_lines(cut_id, ctx),
     ]
     if rel >= 0.05 and unrel is not None:
         details.append(f"Outlier peak relaxation: {format_db(unrel, signed=True)} \u2192 {format_db(actual_pre, signed=True)} (+{rel:.1f} dB)")

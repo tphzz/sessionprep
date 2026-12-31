@@ -96,10 +96,10 @@ def test_explicit_param_help_and_group_override_registry():
 
 def test_all_builtin_params_have_complete_structured_help_and_groups():
     specs = _collect_all_specs()
-    # 194 library specs + 8 GUI Global General specs = 202 total
-    assert len(_collect_library_specs()) == 194
-    if len(specs) > 194:
-        assert len(specs) == 202
+    # 196 library specs + 8 GUI Global General specs = 204 total
+    assert len(_collect_library_specs()) == 196
+    if len(specs) > 196:
+        assert len(specs) == 204
 
     seen_keys: set[str] = set()
     for spec in specs:
@@ -187,6 +187,8 @@ def test_gain_staging_and_headroom_params_report_phase3_impact_scope():
     specs_by_key = {spec.key: spec for spec in _collect_library_specs()}
     for key in (
         "fader_headroom_db",
+        "fader_post_headroom_enabled",
+        "fader_post_max_peak_db",
         "fader_rebalance_mode",
         "fader_outlier_headroom_db",
         "fader_rebalance_outlier_relax",

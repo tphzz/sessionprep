@@ -224,20 +224,31 @@ def test_preferences_headroom_profile_wiring_dims_custom_and_strict_bus_while_he
     from tests.unit.qt_helpers import dispose_window
 
     _qapp()
-    dlg = PreferencesDialog(copy.deepcopy(default_config()), initial_preset_section="analysis")
+    dlg = PreferencesDialog(copy.deepcopy(default_config()), initial_preset_section="gain_staging")
     try:
-        by_key = dict(dlg._cfg_widgets["analysis"])
+        by_key = dict(dlg._cfg_widgets["gain_staging"])
         mode_cb = by_key["fader_headroom_mode"]
         custom_spin = by_key["fader_headroom_db"]
+        post_cb = by_key["fader_post_headroom_enabled"]
+        post_spin = by_key["fader_post_max_peak_db"]
         relax_cb = by_key["fader_rebalance_outlier_relax"]
         strict_cb = by_key["fader_strict_bus_relaxation"]
         assert isinstance(mode_cb, QComboBox) and isinstance(custom_spin, QDoubleSpinBox)
+        assert isinstance(post_cb, QCheckBox) and isinstance(post_spin, QDoubleSpinBox)
         assert isinstance(relax_cb, QCheckBox) and isinstance(strict_cb, QCheckBox)
 
         assert custom_spin.isEnabled() is False
+        assert post_cb.isChecked() is True and post_spin.isEnabled() is True
         assert strict_cb.isEnabled() is True
         help_btns = [b for b in custom_spin.parentWidget().findChildren(QPushButton) if b.text() == "?"]
         assert help_btns and all(b.isEnabled() for b in help_btns)
+
+        post_cb.setChecked(False)
+        assert post_spin.isEnabled() is False
+        post_help_btns = [b for b in post_spin.parentWidget().findChildren(QPushButton) if b.text() == "?"]
+        assert post_help_btns and all(b.isEnabled() for b in post_help_btns)
+        post_cb.setChecked(True)
+        assert post_spin.isEnabled() is True
 
         custom_idx = mode_cb.findData(HEADROOM_MODE_CUSTOM)
         assert custom_idx >= 0
@@ -464,7 +475,7 @@ def test_cli_ride_room_flags_conflicts_and_v11_v12_v13_spsession_recall(
         "session_config": {"analysis": {"fader_headroom_db": 8.0}},
         "session_config_overrides": {}, "tracks": [],
     })
-    assert v11_mig["version"] == CURRENT_VERSION == 13
+    assert v11_mig["version"] == CURRENT_VERSION == 14
     assert v11_mig["rebalance_baseline"] == "legacy_p100"
     assert v11_mig["session_config_overrides"] == {}
 
@@ -473,21 +484,34 @@ def test_cli_ride_room_flags_conflicts_and_v11_v12_v13_spsession_recall(
         "session_config": {"analysis": {"fader_headroom_db": 8.0, "fader_rebalance_mode": FADER_REBALANCE_P95}},
         "session_config_overrides": {}, "tracks": [],
     })
-    assert v12_mig["version"] == CURRENT_VERSION == 13
+    assert v12_mig["version"] == CURRENT_VERSION == 14
     assert v12_mig["rebalance_baseline"] == "legacy_v12"
     assert v12_mig["session_config_overrides"] == {}
+
+    v13_mig = _migrate({
+        "version": 13, "source_dir": str(tmp_path), "active_config_preset": "Default",
+        "session_config": {"analysis": {"fader_headroom_mode": HEADROOM_MODE_AUTO_BALANCED}},
+        "session_config_overrides": {}, "tracks": [],
+    })
+    assert v13_mig["version"] == CURRENT_VERSION == 14
+    assert v13_mig["rebalance_baseline"] == "legacy_v13_no_post_cap"
+    assert v13_mig["session_config"]["analysis"]["fader_post_headroom_enabled"] is False
+    assert v13_mig["session_config_overrides"] == {}
 
     ws = WorkspaceState()
     bm = BatchManager(ws.config)
     for mig, expected_solver, expected_mode in (
         (v11_mig, "legacy_p100", FADER_REBALANCE_P100),
         (v12_mig, "legacy_v12", FADER_REBALANCE_P95),
+        (v13_mig, "v13", FADER_REBALANCE_P95),
     ):
         ws.set_legacy_rebalance_baseline(mig["rebalance_baseline"])
         flat_gui = ws.flat_config()
         flat_bm = bm._build_rehydrated_flat_config(mig, ws.config)
         assert flat_gui["_rebalance_solver_mode"] == flat_bm["_rebalance_solver_mode"] == expected_solver
         assert flat_gui["fader_rebalance_mode"] == flat_bm["fader_rebalance_mode"] == expected_mode
+        assert flat_gui["fader_post_headroom_enabled"] is False
+        assert flat_bm["fader_post_headroom_enabled"] is False
 
     ser = serialize_session_state({
         "source_dir": str(tmp_path),

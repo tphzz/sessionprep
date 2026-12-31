@@ -19,7 +19,10 @@ from .config_pages import (
     TemplateEditorWidget,
     _config_section_values,
     _make_section_placeholder,
+    analysis_measurement_params,
     attach_daw_prefs_widgets,
+    config_param_qualified_path,
+    gain_staging_section_params,
     install_headroom_profile_wiring,
     install_stereo_compat_wiring,
 )
@@ -336,7 +339,7 @@ class LazyConfigPageBook:
             self.daw_custom_widgets.register_processor(daw_processor_id)
 
     def _populate_tree(self) -> None:
-        from sessionpreplib.config import ANALYSIS_PARAMS, PRESENTATION_PARAMS, REPAIR_PARAMS
+        from sessionpreplib.config import PRESENTATION_PARAMS, REPAIR_PARAMS
         from sessionpreplib.daw_processors.config_specs import default_daw_config_specs
         from sessionpreplib.detectors import default_detectors
         from sessionpreplib.processors import default_processors
@@ -345,7 +348,11 @@ class LazyConfigPageBook:
 
         analysis_item = QTreeWidgetItem(self._tree, ["Analysis"])
         analysis_item.setFont(0, bold)
-        self._add_slot(analysis_item, "analysis", params=ANALYSIS_PARAMS)
+        self._add_slot(analysis_item, "analysis", params=analysis_measurement_params())
+
+        gs_item = QTreeWidgetItem(self._tree, ["Gain Staging"])
+        gs_item.setFont(0, bold)
+        self._add_slot(gs_item, "gain_staging", params=gain_staging_section_params())
 
         det_parent = QTreeWidgetItem(self._tree, ["Detectors"])
         det_parent.setFont(0, bold)
@@ -357,21 +364,18 @@ class LazyConfigPageBook:
             child = QTreeWidgetItem(det_parent, [det.name])
             self._add_slot(child, f"detectors.{det.id}", params=params, detector_id=det.id)
 
-        proc_parent = QTreeWidgetItem(self._tree, ["Processors"])
-        proc_parent.setFont(0, bold)
-        self._add_slot(
-            proc_parent,
-            "_processors",
-            placeholder_message="Select a processor from the tree to configure.",
-        )
+        repair_item = QTreeWidgetItem(self._tree, ["Corrective Processing"])
+        repair_item.setFont(0, bold)
+        self._add_slot(repair_item, "processors.corrective", params=REPAIR_PARAMS)
         for proc in default_processors():
+            if proc.id == "bimodal_normalize":
+                continue
             params = proc.config_params()
             if not params:
                 continue
-            child = QTreeWidgetItem(proc_parent, [proc.name])
+            child = QTreeWidgetItem(self._tree, [proc.name])
+            child.setFont(0, bold)
             self._add_slot(child, f"processors.{proc.id}", params=params)
-        repair_item = QTreeWidgetItem(proc_parent, ["Corrective processing"])
-        self._add_slot(repair_item, "processors.corrective", params=REPAIR_PARAMS)
 
         daw_parent = QTreeWidgetItem(self._tree, ["DAW Processors"])
         daw_parent.setFont(0, bold)
@@ -395,13 +399,12 @@ class LazyConfigPageBook:
             return _make_section_placeholder(spec.placeholder_message or ""), [], None
 
         preset = self._preset_provider()
-        prefix = "presentation" if spec.section_key == "_presentation" else spec.section_key
         reset_cb: Callable[[str, QWidget], None] | None = None
         if self._on_reset is not None:
             reset_fn = self._on_reset
 
             def _reset(key: str, widget: QWidget) -> None:
-                reset_fn(f"{prefix}.{key}", widget)
+                reset_fn(config_param_qualified_path(spec.section_key, key), widget)
 
             reset_cb = _reset
 
@@ -412,12 +415,7 @@ class LazyConfigPageBook:
         )
         hidden_keys = (
             frozenset({"default_gain_staging_mode"})
-            if (self._session_local and spec.section_key == "analysis")
-            else None
-        )
-        title_overrides = (
-            {"Default Gain Staging & Headroom": "DAW Mix Headroom"}
-            if (self._session_local and spec.section_key == "analysis")
+            if (self._session_local and spec.section_key == "gain_staging")
             else None
         )
         page, section_widgets = _build_param_page(
@@ -426,10 +424,9 @@ class LazyConfigPageBook:
             on_reset=reset_cb,
             collapsible_groups=collapsible,
             hidden_keys=hidden_keys,
-            group_title_overrides=title_overrides,
             session_local=self._session_local,
         )
-        if spec.section_key == "analysis":
+        if spec.section_key == "gain_staging":
             install_headroom_profile_wiring(section_widgets)
         if spec.detector_id == "stereo_compat":
             install_stereo_compat_wiring(section_widgets)

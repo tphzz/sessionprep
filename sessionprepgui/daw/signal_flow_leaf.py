@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 from typing import Any
 
@@ -132,6 +132,48 @@ class LeafRenderContext:
     headroom_mode: str = "auto_balanced"
     fader_headroom_db: float = 8.0
     max_balance_spread_db: float | None = None
+    post_headroom_enabled: bool = True
+    post_max_peak_db: float = -1.0
+    post_headroom_bindings: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
+
+
+def resolve_post_headroom_context(
+    graph_dict: Mapping[str, Any],
+) -> tuple[bool, float, dict[str, dict[str, Any]]]:
+    """Resolve ``(enabled, max_peak_db, bindings_by_cut)`` from *graph_dict*."""
+    val = graph_dict.get("balance_validation") if isinstance(graph_dict, Mapping) else None
+    pctx = graph_dict.get("preview_context") if isinstance(graph_dict, Mapping) else None
+    raw_en = (
+        graph_dict.get("post_headroom_enabled")
+        if (isinstance(graph_dict, Mapping) and "post_headroom_enabled" in graph_dict)
+        else (
+            val.get("post_headroom_enabled")
+            if (isinstance(val, Mapping) and "post_headroom_enabled" in val)
+            else (pctx.get("fader_post_headroom_enabled") if isinstance(pctx, Mapping) else True)
+        )
+    )
+    enabled = True if raw_en is None else bool(raw_en)
+    raw_pk = (
+        graph_dict.get("post_max_peak_db")
+        if (isinstance(graph_dict, Mapping) and graph_dict.get("post_max_peak_db") is not None)
+        else (
+            val.get("post_max_peak_db")
+            if (isinstance(val, Mapping) and val.get("post_max_peak_db") is not None)
+            else (pctx.get("fader_post_max_peak_db") if isinstance(pctx, Mapping) else -1.0)
+        )
+    )
+    pk_val = _opt_float(raw_pk)
+    max_pk = -1.0 if pk_val is None else pk_val
+    raw_b = (
+        graph_dict.get("post_headroom_bindings")
+        if (isinstance(graph_dict, Mapping) and isinstance(graph_dict.get("post_headroom_bindings"), Mapping))
+        else (val.get("post_headroom_bindings") if isinstance(val, Mapping) else None)
+    )
+    bindings = (
+        {str(k): dict(v) for k, v in raw_b.items() if isinstance(v, Mapping)}
+        if isinstance(raw_b, Mapping) else {}
+    )
+    return enabled, max_pk, bindings
 
 
 def resolve_graph_headroom_context(
@@ -179,6 +221,7 @@ class Tier0HeaderSpec:
     leaf_fader_shift_db: float
     max_leaf_spread_db: float
     shift_summary: Tier0ShiftSummary = Tier0ShiftSummary()
+    post_headroom_summary: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -601,8 +644,20 @@ def format_driver_compact(tracks: tuple[str, ...]) -> str:
     return f"{first} (+{len(tracks) - 1})" if len(tracks) > 1 else first
 
 
-def build_graph_audio_tracks_subtitle(shift: Tier0ShiftSummary) -> str:
+def build_graph_audio_tracks_subtitle(
+    shift: Tier0ShiftSummary,
+    post_headroom_bindings: Mapping[str, Mapping[str, Any]] | None = None,
+) -> str:
     """Format the concise blue subtitle rendered under Graph View's AUDIO TRACKS column header."""
+    c0_b = (post_headroom_bindings or {}).get("C0") if post_headroom_bindings else None
+    if isinstance(c0_b, Mapping) and c0_b.get("active"):
+        ach = _opt_float(c0_b.get("achieved_phi_db"))
+        uncon = _opt_float(c0_b.get("unconstrained_phi_db"))
+        extra = _opt_float(c0_b.get("extra_shift_db"))
+        if c0_b.get("clamped") and ach is not None:
+            return f"C0 {format_db(ach, signed=True)} (rail-limited)"
+        if ach is not None and uncon is not None and extra is not None and extra <= -0.05:
+            return f"C0 {format_db(ach, signed=True)} ({format_num(uncon, signed=True)} + {format_num(extra, signed=True)} headroom)"
     if not shift.is_shifted and not shift.outlier_tracks:
         return ""
     mode_lbl = shift.rebalance_mode.upper() if shift.rebalance_mode else ""
@@ -696,6 +751,11 @@ def build_tier0_heading(spec: Tier0HeaderSpec, *, collapsed: bool) -> str:
         return (
             f"{chevron} TIER 0 \u00b7 AUDIO TRACKS \u00b7 {mode_part} \u00b7 "
             f"{cnt_part} ({inner}) \u2014 click or press Space to expand"
+        )
+    if not collapsed and spec.post_headroom_summary:
+        return (
+            f"{chevron} TIER 0 \u00b7 AUDIO TRACKS \u00b7 {mode_part} "
+            f"({cnt_part} \u00b7 {bal_part} \u00b7 {spec.post_headroom_summary} \u2014 click to collapse)"
         )
     return (
         f"{chevron} TIER 0 \u00b7 AUDIO TRACKS \u00b7 {mode_part} "

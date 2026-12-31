@@ -66,6 +66,7 @@ from .signal_flow_leaf import (
     resolve_leaf_in_levels,
     resolve_leaf_pre_gain,
     resolve_node_cut_badge,
+    resolve_post_headroom_context,
     resolve_tier0_shift_summary,
 )
 from .signal_flow_node_popover import (
@@ -83,6 +84,8 @@ _ZOOM_STEP = 1.15
 _OVERRIDE_BG = "#4a3b1f"
 _OVERRIDE_BORDER = "#ffaa00"
 _BLOCKED_BORDER = "#ff4444"
+_ACTIVE_NODE_BORDER = "#ffe047"
+_ACTIVE_NODE_BG = "#2d2a1a"
 
 _ROLE_BG: dict[str, str] = {
     "leaf": "#23262b",
@@ -408,6 +411,7 @@ class _NodeCardItem(QGraphicsRectItem):
         self._on_double_click = on_double_click
         self._on_hover = on_hover
         self._is_selected = False
+        self._is_active_node = False
         self._is_highlighted = False
         self._is_dimmed = False
         self._is_focused = False
@@ -448,9 +452,11 @@ class _NodeCardItem(QGraphicsRectItem):
         highlighted: bool,
         dimmed: bool,
         focused: bool,
+        active_node: bool = False,
         cut_highlight_color: str | None = None,
     ) -> None:
         self._is_selected = selected
+        self._is_active_node = active_node or selected
         self._is_highlighted = highlighted
         self._is_dimmed = dimmed
         self._is_focused = focused
@@ -520,11 +526,16 @@ class _NodeCardItem(QGraphicsRectItem):
         role = self.layout_node.role
         overridden = bool(self.node_dict.get("is_overridden")) and role != "blocked"
         base_bg = _OVERRIDE_BG if overridden else _ROLE_BG.get(role, "#23262b")
-        bg = QColor("#1f2e42" if (self._is_selected and not overridden and role != "blocked") else base_bg)
-        if self._cut_highlight_color:
+        is_active = self._is_active_node or self._is_selected
+        bg = QColor(_ACTIVE_NODE_BG if (is_active and not overridden and role != "blocked") else base_bg)
+        if is_active:
+            border_col, border_w = QColor(_ACTIVE_NODE_BORDER), 2.5
+        elif self._is_focused:
+            border_col, border_w = QColor(_ACTIVE_NODE_BORDER), 2.0
+        elif self._cut_highlight_color:
             border_col, border_w = QColor(self._cut_highlight_color), 2.0
-        elif self._is_selected or self._is_highlighted:
-            border_col, border_w = QColor(COLORS["information"]), (2.0 if self._is_selected else 1.5)
+        elif self._is_highlighted:
+            border_col, border_w = QColor(COLORS["information"]), 1.5
         elif role == "blocked":
             border_col, border_w = QColor(_BLOCKED_BORDER), 2.0
         elif overridden:
@@ -536,10 +547,6 @@ class _NodeCardItem(QGraphicsRectItem):
         painter.setBrush(QBrush(bg))
         painter.setPen(QPen(border_col, border_w))
         painter.drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), 4.0, 4.0)
-        if self._is_focused:
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.setPen(QPen(QColor(COLORS["information"]), 2.0))
-            painter.drawRoundedRect(rect.adjusted(-2.5, -2.5, 2.5, 2.5), 5.0, 5.0)
 
         right_used = self._paint_header_badges(painter, rect)
         hdr_font = QFont(painter.font())
@@ -1045,6 +1052,15 @@ class SignalFlowGraphView(QWidget):
         self.hint_label.setMinimumWidth(0)
         self.hint_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         lay.addWidget(self.hint_label, 1)
+
+        self.selected_swatch = QLabel(
+            f"<span style='color:{_ACTIVE_NODE_BORDER};'>\u25a0</span> "
+            f"<span style='color:{COLORS['metadata']};'>Selected</span>"
+        )
+        self.selected_swatch.setTextFormat(Qt.TextFormat.RichText)
+        self.selected_swatch.setStyleSheet("border: none; background: transparent; font-size: 8pt;")
+        self.selected_swatch.setToolTip("Currently selected or hovered graph node")
+        lay.addWidget(self.selected_swatch, 0)
         lay.addStretch(0)
         return bar
 
@@ -1082,6 +1098,7 @@ class SignalFlowGraphView(QWidget):
         raw_members = graph_dict.get("cut_members") or {}
         nodes = graph_dict.get("nodes") or {}
         entries: list[tuple[str, str, str]] = []
+        ph_en, _ph_pk, ph_bindings = resolve_post_headroom_context(graph_dict)
         if isinstance(cut_pots, Mapping):
             for cid, pot in cut_pots.items():
                 cid_s = str(cid)
@@ -1093,7 +1110,20 @@ class SignalFlowGraphView(QWidget):
                     }
                 if members:
                     self._cut_members_map[cid_s] = members
-                    entries.append((cid_s, cid_s, f"{cid_s} ({format_db(pot, signed=True)})"))
+                    b_info = ph_bindings.get(cid_s) if ph_en else None
+                    if isinstance(b_info, Mapping) and b_info.get("active"):
+                        if b_info.get("clamped"):
+                            lbl = f"{cid_s} ({format_db(pot, signed=True)}, rail-limited)"
+                        else:
+                            extra = _safe_float(b_info.get("extra_shift_db"))
+                            lbl = (
+                                f"{cid_s} ({format_db(pot, signed=True)}, incl. {format_db(extra, signed=True)} headroom)"
+                                if extra <= -0.05
+                                else f"{cid_s} ({format_db(pot, signed=True)})"
+                            )
+                    else:
+                        lbl = f"{cid_s} ({format_db(pot, signed=True)})"
+                    entries.append((cid_s, cid_s, lbl))
         term_members = {
             nm for nm, nd in nodes.items()
             if nm in self._card_items and isinstance(nd, Mapping) and nd.get("is_terminal")
@@ -1228,6 +1258,7 @@ class SignalFlowGraphView(QWidget):
         conv = str(graph_dict.get("dbfs_convention", "standard"))
         shift_summary = resolve_tier0_shift_summary(graph_dict, gain_mode)
         ceil_db, hm_mode, hr_db, max_spread = resolve_graph_headroom_context(graph_dict, daw_mode)
+        ph_en, ph_pk, ph_bindings = resolve_post_headroom_context(graph_dict)
         render_ctx = LeafRenderContext(
             daw_mode=daw_mode,
             gain_mode=gain_mode,
@@ -1243,6 +1274,9 @@ class SignalFlowGraphView(QWidget):
             headroom_mode=hm_mode,
             fader_headroom_db=hr_db,
             max_balance_spread_db=max_spread,
+            post_headroom_enabled=ph_en,
+            post_max_peak_db=ph_pk,
+            post_headroom_bindings=ph_bindings,
         )
         self._rebuild_scene(graph_dict, self._layout, render_ctx, leaf_meta)
         self._populate_cut_legend(graph_dict)
@@ -1275,7 +1309,10 @@ class SignalFlowGraphView(QWidget):
         self._audio_subtitle_item = None
         nodes_map: dict[str, dict[str, Any]] = graph_dict.get("nodes") or {}
 
-        subtitle_txt = build_graph_audio_tracks_subtitle(render_ctx.shift_summary)
+        subtitle_txt = build_graph_audio_tracks_subtitle(
+            render_ctx.shift_summary,
+            render_ctx.post_headroom_bindings if render_ctx.post_headroom_enabled else None,
+        )
         has_audio_col = any(title == "AUDIO TRACKS" for _col, title, _cx, _cw in layout.columns)
         y_offset = 12.0 if (subtitle_txt and has_audio_col) else 0.0
 
@@ -1411,6 +1448,7 @@ class SignalFlowGraphView(QWidget):
                 in_cut = nm in cut_nodes
                 card.set_visual_state(
                     selected=(nm == self._selected_node),
+                    active_node=(nm == active),
                     highlighted=in_cut,
                     dimmed=not in_cut,
                     focused=(nm == focused),
@@ -1435,6 +1473,7 @@ class SignalFlowGraphView(QWidget):
         for nm, card in self._card_items.items():
             card.set_visual_state(
                 selected=(nm == self._selected_node),
+                active_node=(nm == active),
                 highlighted=(nm in hi_nodes),
                 dimmed=(active is not None and nm not in hi_nodes),
                 focused=(nm == focused),

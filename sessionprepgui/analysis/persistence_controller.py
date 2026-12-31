@@ -735,6 +735,8 @@ class SessionPersistenceController(QObject):
                     "fader_rebalance_mode",
                     "fader_rebalance_outlier_relax",
                     "fader_headroom_mode",
+                    "fader_post_headroom_enabled",
+                    "fader_post_max_peak_db",
                     "fader_strict_bus_relaxation",
                 ):
                     path = f"analysis.{key}"

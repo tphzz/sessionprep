@@ -80,20 +80,23 @@ PARAM_CHOICE_LABELS: dict[str, dict[Any, str]] = {
 # ---------------------------------------------------------------------------
 
 PARAM_GROUP_REGISTRY: dict[str, str] = {
-    # Analysis
+    # Analysis (measurement & metering only)
     "window": "Loudness & RMS Windowing",
     "stereo_mode": "Loudness & RMS Windowing",
     "rms_anchor": "Loudness & RMS Windowing",
     "rms_percentile": "Loudness & RMS Windowing",
     "gate_relative_db": "Loudness & RMS Windowing",
     "dbfs_convention": "Metering & Display",
-    "default_gain_staging_mode": "Default Gain Staging & Headroom",
-    "fader_headroom_mode": "Default Gain Staging & Headroom",
-    "fader_headroom_db": "Default Gain Staging & Headroom",
-    "fader_rebalance_mode": "Default Gain Staging & Headroom",
-    "fader_outlier_headroom_db": "Default Gain Staging & Headroom",
-    "fader_rebalance_outlier_relax": "Default Gain Staging & Headroom",
-    "fader_strict_bus_relaxation": "Default Gain Staging & Headroom",
+    # Gain Staging (unified left-to-right console order: Pre-Fader -> Post-Fader -> Outliers)
+    "default_gain_staging_mode": "Post-Fader Placement & Headroom",
+    "fader_headroom_mode": "Post-Fader Placement & Headroom",
+    "fader_headroom_db": "Post-Fader Placement & Headroom",
+    "fader_post_headroom_enabled": "Post-Fader Placement & Headroom",
+    "fader_post_max_peak_db": "Post-Fader Placement & Headroom",
+    "fader_rebalance_mode": "Outlier Handling & Peak Relaxation",
+    "fader_outlier_headroom_db": "Outlier Handling & Peak Relaxation",
+    "fader_rebalance_outlier_relax": "Outlier Handling & Peak Relaxation",
+    "fader_strict_bus_relaxation": "Outlier Handling & Peak Relaxation",
     # Presentation
     "show_clean_detectors": "Diagnostic Visibility",
     # Repairs
@@ -124,13 +127,13 @@ PARAM_GROUP_REGISTRY: dict[str, str] = {
     "tail_min_exceed_db": "Thresholds & Sensitivity",
     "tail_max_regions": "Thresholds & Sensitivity",
     "tail_hop_ms": "Thresholds & Sensitivity",
-    # Peak-Capped RMS processor
+    # Peak-Capped RMS processor (unified under Gain Staging)
     "bimodal_normalize_enabled": "Activation",
     "bimodal_normalize_default": "Activation",
-    "target_rms": "Loudness Targets & Ceiling",
-    "target_peak": "Loudness Targets & Ceiling",
-    "max_gain_db": "Loudness Targets & Ceiling",
-    "force_peak": "Track Overrides",
+    "target_rms": "Pre-Fader Targets (To Inserts)",
+    "target_peak": "Pre-Fader Targets (To Inserts)",
+    "max_gain_db": "Pre-Fader Targets (To Inserts)",
+    "force_peak": "Pre-Fader Targets (To Inserts)",
     # Pro Tools
     "protools_enabled": "General & Mix Templates",
     "protools_transfer_backend": "General & Mix Templates",
@@ -286,18 +289,22 @@ PREFERRED_GROUP_ORDER: tuple[str, ...] = (
     # Analysis
     "Loudness & RMS Windowing",
     "Metering & Display",
+    # Gain Staging (unified console order)
+    "Pre-Fader Targets (To Inserts)",
+    "Post-Fader Placement & Headroom",
+    "Outlier Handling & Peak Relaxation",
+    # Legacy aliases kept for backwards compatibility
     "Default Gain Staging & Headroom",
     "DAW Mix Headroom",
+    "Activation",
+    "Loudness Targets & Ceiling",
+    "Track Overrides",
     # Presentation / Detectors
     "Diagnostic Visibility",
     "Reporting",
     "Thresholds & Sensitivity",
     "Windowed Localization",
     "Low-End Spectral Threshold",
-    # Peak-Capped RMS
-    "Activation",
-    "Loudness Targets & Ceiling",
-    "Track Overrides",
     # Corrective processing
     "Automatic Repair Selection",
     "Subsonic Filter Cutoff",
@@ -522,6 +529,52 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         interactions=(
             "Only active when Ride-Room Profile = Custom (dB).",
             "Applies live in Phase 3 without re-analyzing audio.",
+        ),
+        impact_scope="phase3",
+    ),
+    "fader_post_headroom_enabled": ParamHelp(
+        summary="Shifts each non-terminal fader bank symmetrically downward so active post-fader meters stay cleanly below 0 dBFS.",
+        what_it_controls=(
+            "When raw 32-bit float stems peak above 0 dBFS, an inverse fader restoring the client's "
+            "rough-mix balance can still push a channel or bus post-fader meter into the red even though "
+            "its pre-insert level is cleanly calibrated to Peak ceiling. Enabling this option shifts each "
+            "non-terminal bank (audio tracks and intermediate buses, including P95/P90 outliers) down "
+            "symmetrically by the exact amount needed so every active post-fader sample peak stays at or "
+            "below Max post-fader peak (dBFS). Pre-Fader Targets (To Inserts) and 0.00 dB dry relative "
+            "balance remain completely unchanged."
+        ),
+        when_to_adjust=(
+            "Keep enabled (default) for clean, non-clipping post-fader channel and bus meters on every DAW.",
+            "Disable if you want purely ride-room-driven fader placement even when hot float stems peak above 0 dBFS post-fader.",
+        ),
+        interactions=(
+            "Downstream summing buses automatically absorb the upstream headroom shift in Slot A Trim / Pre-Gain, keeping bus inserts at Target Peak/RMS and 0.00 dB relative balance.",
+            "Skipped, silent, Noise Floor, manually overridden, and terminal Mix Bus / Master channels are excluded; Unity, Off, named anchor, and Custom 0.0 dB modes take precedence.",
+            "If an extreme float stem collides with a downstream bus trim boost rail, only the post-fader shift relaxes to the tightest feasible rail bound without breaking 0.00 dB dry balance.",
+            "Applies live in Phase 3 using the cached streaming baseline without re-running Phase 2 analysis.",
+        ),
+        impact_scope="phase3",
+    ),
+    "fader_post_max_peak_db": ParamHelp(
+        summary="Maximum allowed post-fader sample peak (dBFS) across active tracks and intermediate buses.",
+        what_it_controls=(
+            "Sets the post-fader sample-peak ceiling for every non-terminal track and bus bank "
+            "(including P95/P90 outliers) when 'Shift faders for post-fader headroom' is enabled. "
+            "Because Pre-Fader Targets (To Inserts) stay untouched, lowering this value shifts the "
+            "fader bank symmetrically downward to open extra post-fader meter headroom while preserving "
+            "0.00 dB dry relative mix balance."
+        ),
+        effect_low="More post-fader headroom (e.g. \u22123 to \u22126 dBFS); shifts the whole bank further down.",
+        effect_high="Keeps faders closer to 0 dB unity (up to 0.0 dBFS); less post-fader meter margin.",
+        when_to_adjust=(
+            "Keep at \u22121.0 dBFS (default) for clean post-fader meters with minimal fader movement.",
+            "Lower to \u22123.0 dBFS if you prefer extra post-fader safety margin before downstream analog-modeled bus stages.",
+        ),
+        interactions=(
+            "Gated by 'Shift faders for post-fader headroom' (dimmed when disabled; help remains clickable).",
+            "Applies to all non-terminal cuts (audio tracks and intermediate buses, including outliers); terminal Mix Bus / Master outputs remain protected by \u22122.0 dBFS / \u22121.0 dBTP dry-output safety.",
+            "Downstream buses automatically compensate the shift via Slot A Trim / Pre-Gain without changing insert calibration.",
+            "Applies live in Phase 3 without re-running Phase 2 analysis.",
         ),
         impact_scope="phase3",
     ),

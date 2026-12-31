@@ -80,6 +80,7 @@ from .signal_flow_leaf import (
     resolve_leaf_in_levels,
     resolve_leaf_pre_gain,
     resolve_node_cut_badge,
+    resolve_post_headroom_context,
     resolve_tier0_shift_summary,
 )
 
@@ -903,7 +904,38 @@ def _format_slot_a_cell(
     return "\u2014", COLORS["metadata"], False
 
 
-def _node_notes(node: dict[str, Any], *, staging_enabled: bool = True, daw_mode: str = "protools") -> str:
+def _bus_in_cut_headroom_note(
+    node: Mapping[str, Any],
+    post_headroom_bindings: Mapping[str, Mapping[str, Any]] | None,
+) -> str:
+    if not node.get("staged"):
+        return ""
+    strat = str(node.get("staging_strategy") or "")
+    if strat not in ("trim_and_fader", "trim_only"):
+        return ""
+    if strat == "trim_only" and _safe_float(node.get("recommended_trim_db")) >= -1e-4:
+        return ""
+    in_c = str(node.get("in_cut_id") or "").strip()
+    in_p = node.get("in_cut_potential_db")
+    in_b = (post_headroom_bindings or {}).get(in_c) if in_c else None
+    if not (isinstance(in_b, Mapping) and in_b.get("active") and in_p is not None and abs(_safe_float(in_p)) >= 0.05):
+        return ""
+    extra = _safe_float(in_b.get("extra_shift_db"))
+    if extra > -0.05:
+        return ""
+    return (
+        f"Trim {_format_num(-_safe_float(in_p), signed=True)} In {in_c} comp "
+        f"({_format_num(-extra, signed=True)} headroom)"
+    )
+
+
+def _node_notes(
+    node: dict[str, Any],
+    *,
+    staging_enabled: bool = True,
+    daw_mode: str = "protools",
+    post_headroom_bindings: Mapping[str, Mapping[str, Any]] | None = None,
+) -> str:
     if node.get("slot_a_blocked_error"):
         return str(node["slot_a_blocked_error"])
     parts: list[str] = []
@@ -946,6 +978,9 @@ def _node_notes(node: dict[str, Any], *, staging_enabled: bool = True, daw_mode:
                 parts.append(
                     f"{slot_lbl} {trim_plug}{tag}: {_format_db(_safe_float(node.get('recommended_trim_db')), signed=True)}"
                 )
+            comp_note = _bus_in_cut_headroom_note(node, post_headroom_bindings)
+            if comp_note:
+                parts.append(comp_note)
         elif node.get("staged") and not node.get("is_overridden") and abs(_safe_float(node.get("recommended_fader_db"))) >= 0.05:
             parts.append("auto-staged")
     return " \u00b7 ".join(parts)
@@ -2482,6 +2517,30 @@ class SignalFlowPanel(QWidget):
         return f"TIER 0 shift: {tot_s} ({' \u00b7 '.join(bits)}){cap_part}"
 
     @staticmethod
+    def _v13_post_headroom_pill_line(graph_dict: Mapping[str, Any]) -> tuple[str, str]:
+        ph_en, ph_pk, ph_bindings = resolve_post_headroom_context(graph_dict)
+        if not ph_en:
+            return "Post-fader headroom: Off", "#9aa4b0"
+        parts: list[str] = []
+        any_clamped = False
+        for cid, b in sorted(ph_bindings.items()):
+            if b.get("clamped"):
+                any_clamped = True
+                ach_pk = b.get("achieved_peak_db")
+                pk_s = f"{float(ach_pk):+.1f} dBFS" if ach_pk is not None else "rail limit"
+                parts.append(f"{cid} rail-limited ({pk_s})")
+            elif b.get("active") and _safe_float(b.get("extra_shift_db")) <= -0.05:
+                drv = f" ({b['driver_node']})" if b.get("driver_node") else ""
+                parts.append(f"{cid} {_format_db(_safe_float(b.get('extra_shift_db')), signed=True)}{drv}")
+        if parts:
+            suffix = f" (+{len(parts) - 3})" if len(parts) > 3 else ""
+            return (
+                f"Post-fader headroom (\u2264 {ph_pk:+.1f} dBFS): " + " \u00b7 ".join(parts[:3]) + suffix,
+                "#f0c46c" if any_clamped else "#78b7ff",
+            )
+        return f"Post-fader headroom (\u2264 {ph_pk:+.1f} dBFS): Active (0.0 dB extra)", "#9fe0b0"
+
+    @staticmethod
     def _v13_pill_popover_sections(graph_dict: Mapping[str, Any]) -> tuple[list[str], str]:
         val = graph_dict.get("balance_validation") or {}
         if str(val.get("solver_mode") or "") != "v13" or (
@@ -2528,6 +2587,10 @@ class SignalFlowPanel(QWidget):
             cut_line = "Cuts: " + " \u00b7 ".join(cut_parts)
             plain_bits.append(cut_line)
             html_bits.append(f"<span style='color:#78b7ff;'>{html.escape(cut_line)}</span><br/>")
+
+        ph_line, ph_col = SignalFlowPanel._v13_post_headroom_pill_line(graph_dict)
+        plain_bits.append(ph_line)
+        html_bits.append(f"<span style='color:{ph_col};'>{html.escape(ph_line)}</span><br/>")
 
         th = val.get("taper_health")
         if isinstance(th, Mapping) and int(th.get("unit_count") or 0) > 0:
@@ -2721,6 +2784,7 @@ class SignalFlowPanel(QWidget):
         ceil_db, hm_mode, hr_db, max_spread = resolve_graph_headroom_context(
             graph_dict, self._daw_mode, fallback_ceiling=self._fader_ceiling_db,
         )
+        ph_en, ph_pk, ph_bindings = resolve_post_headroom_context(graph_dict)
         return LeafRenderContext(
             daw_mode=self._daw_mode,
             gain_mode=self._gain_mode,
@@ -2736,6 +2800,9 @@ class SignalFlowPanel(QWidget):
             headroom_mode=hm_mode,
             fader_headroom_db=hr_db,
             max_balance_spread_db=max_spread,
+            post_headroom_enabled=ph_en,
+            post_max_peak_db=ph_pk,
+            post_headroom_bindings=ph_bindings,
         )
 
     def _populate_table(
@@ -2805,6 +2872,21 @@ class SignalFlowPanel(QWidget):
         finally:
             self._populating = False
 
+    @staticmethod
+    def _tier0_post_headroom_summary(leaf_ctx: LeafRenderContext) -> str:
+        c0_b = leaf_ctx.post_headroom_bindings.get("C0") if leaf_ctx.post_headroom_enabled else None
+        if not isinstance(c0_b, Mapping) or not c0_b.get("active"):
+            return ""
+        if c0_b.get("clamped"):
+            return f"post-fader headroom rail-limited (\u2264 {leaf_ctx.post_max_peak_db:+.1f} dBFS)"
+        extra = _safe_float(c0_b.get("extra_shift_db"))
+        if extra <= -0.05:
+            return (
+                f"incl. {_format_db(extra, signed=True)} "
+                f"post-fader headroom \u2264 {leaf_ctx.post_max_peak_db:+.1f} dBFS"
+            )
+        return ""
+
     def _append_tier0_section(
         self,
         graph_dict: dict[str, Any],
@@ -2858,6 +2940,7 @@ class SignalFlowPanel(QWidget):
             leaf_fader_shift_db=leaf_ctx.leaf_shift_db,
             max_leaf_spread_db=spread,
             shift_summary=leaf_ctx.shift_summary,
+            post_headroom_summary=self._tier0_post_headroom_summary(leaf_ctx),
         )
         self._tier0_spec = spec
         self._append_tier0_header(spec)
@@ -3407,9 +3490,9 @@ class SignalFlowPanel(QWidget):
             net_it.setData(_RICH_BREAKDOWN_ROLE, bus_card)
         self.table.setItem(r, 8, net_it)
         self._set_bus_outlier_cell(r, node, ctx, graph_dict, blocked=blocked, is_master=is_master, meta_col=meta_col)
-        self.table.setItem(
-            r, _NOTES_COL, _make_table_item(_node_notes(node, staging_enabled=ctx.staging_enabled, daw_mode=self._daw_mode), COLORS["problems"] if blocked else meta_col, blocked=blocked, is_master=is_master),
-        )
+        ph_b = ctx.post_headroom_bindings if ctx.post_headroom_enabled else None
+        notes_txt = _node_notes(node, staging_enabled=ctx.staging_enabled, daw_mode=self._daw_mode, post_headroom_bindings=ph_b)
+        self.table.setItem(r, _NOTES_COL, _make_table_item(notes_txt, COLORS["problems"] if blocked else meta_col, blocked=blocked, is_master=is_master))
 
     def _set_fader_editor_cell(
         self, row: int, bus_name: str, value_db: float, auto_db: float, overridden: bool,

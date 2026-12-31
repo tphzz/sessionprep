@@ -39,6 +39,8 @@ from ..help_window import DetachedHelpWindow, HELP_FAMILY_SETTING, HelpWindowSto
 from ..settings import _build_default_config_preset
 from .config_pages import (
     TemplateEditorWidget,
+    _config_section_values,
+    apply_section_values_to_preset,
     load_config_widgets,
     merge_config_widgets,
     read_section_values,
@@ -168,7 +170,8 @@ class PreferencesDialog(QDialog):
 
     def select_preset_section(self, section_key: str) -> bool:
         """Switch to the Config Presets tab and select *section_key* if present."""
-        item = self._preset_items.get(section_key)
+        resolved = "gain_staging" if section_key == "processors.bimodal_normalize" else section_key
+        item = self._preset_items.get(resolved)
         if item is None:
             return False
         self._preset_tree.setCurrentItem(item)
@@ -478,7 +481,7 @@ class PreferencesDialog(QDialog):
             self._preset_signal_chain_previews.append(preview)
             if hasattr(preview, "refresh"):
                 preview.refresh()
-        if section_key == "analysis":
+        if section_key == "gain_staging":
             combo = dict(section_widgets).get("default_gain_staging_mode")
             if isinstance(combo, QComboBox):
                 combo.currentIndexChanged.connect(lambda _i: self._refresh_preset_signal_chain_previews())
@@ -497,9 +500,9 @@ class PreferencesDialog(QDialog):
             )
 
     def _current_preset_default_gain_staging_mode(self) -> str:
-        if self._cfg_widgets.is_built("analysis"):
-            analysis_widgets = dict(self._cfg_widgets["analysis"])
-            combo = analysis_widgets.get("default_gain_staging_mode")
+        if self._cfg_widgets.is_built("gain_staging"):
+            gs_widgets = dict(self._cfg_widgets["gain_staging"])
+            combo = gs_widgets.get("default_gain_staging_mode")
             if isinstance(combo, QComboBox):
                 val = combo.currentData()
                 if val in VALID_GAIN_STAGING_MODES:
@@ -575,10 +578,8 @@ class PreferencesDialog(QDialog):
 
     @staticmethod
     def _get_preset_section(preset: dict[str, Any], section_key: str) -> Any:
-        if section_key == "analysis":
-            return preset.get("analysis")
-        if section_key == "_presentation":
-            return preset.get("presentation")
+        if section_key in ("analysis", "gain_staging", "_presentation"):
+            return _config_section_values(preset, section_key)
         for prefix, bucket in (
             ("detectors.", "detectors"),
             ("processors.", "processors"),
@@ -590,16 +591,7 @@ class PreferencesDialog(QDialog):
 
     @staticmethod
     def _set_preset_section(preset: dict[str, Any], section_key: str, value: dict[str, Any]) -> None:
-        if section_key == "analysis":
-            preset["analysis"] = value
-        elif section_key == "_presentation":
-            preset["presentation"] = value
-        elif section_key.startswith("detectors."):
-            preset.setdefault("detectors", {})[section_key.removeprefix("detectors.")] = value
-        elif section_key.startswith("processors."):
-            preset.setdefault("processors", {})[section_key.removeprefix("processors.")] = value
-        elif section_key.startswith("daw_processors."):
-            preset.setdefault("daw_processors", {})[section_key.removeprefix("daw_processors.")] = value
+        apply_section_values_to_preset(preset, section_key, value)
 
     def _calibrate_section_baseline(
         self,
@@ -683,8 +675,10 @@ class PreferencesDialog(QDialog):
         merge_config_widgets(current_preset, self._cfg_widgets, self._cfg_daw_custom_widgets)
 
         dirty_keys: set[str] = set()
-        if current_preset.get("analysis") != original_preset.get("analysis"):
+        if _config_section_values(current_preset, "analysis") != _config_section_values(original_preset, "analysis"):
             dirty_keys.add("analysis")
+        if _config_section_values(current_preset, "gain_staging") != _config_section_values(original_preset, "gain_staging"):
+            dirty_keys.add("gain_staging")
         if current_preset.get("presentation") != original_preset.get("presentation"):
             dirty_keys.add("_presentation")
 
@@ -712,8 +706,6 @@ class PreferencesDialog(QDialog):
 
         if any(key.startswith("detectors.") for key in dirty_keys):
             dirty_keys.add("_presentation")
-        if any(key.startswith("processors.") for key in dirty_keys):
-            dirty_keys.add("_processors")
         if any(key.startswith("daw_processors.") for key in dirty_keys):
             dirty_keys.add("_daw_processors")
         return dirty_keys

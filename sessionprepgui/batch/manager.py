@@ -17,6 +17,7 @@ from sessionprepgui.analysis.worker import DawCheckWorker, SessionAssemblyWorker
 from sessionprepgui.session.io import (
     LEGACY_P100_REBALANCE_BASELINE,
     LEGACY_V12_REBALANCE_BASELINE,
+    LEGACY_V13_NO_POST_CAP_BASELINE,
     restore_layout_sources,
 )
 
@@ -262,6 +263,7 @@ class BatchManager(QObject):
         rebal_token = state_dict.get("rebalance_baseline")
         if rebal_token == LEGACY_P100_REBALANCE_BASELINE:
             flat_config["fader_headroom_mode"] = HEADROOM_MODE_CUSTOM
+            flat_config["fader_post_headroom_enabled"] = False
             flat_config["fader_rebalance_mode"] = FADER_REBALANCE_P100
             flat_config["fader_outlier_headroom_db"] = 2.0
             flat_config["fader_rebalance_outlier_relax"] = False
@@ -269,8 +271,12 @@ class BatchManager(QObject):
             flat_config["_rebalance_solver_mode"] = LEGACY_P100_REBALANCE_BASELINE
         elif rebal_token == LEGACY_V12_REBALANCE_BASELINE:
             flat_config["fader_headroom_mode"] = HEADROOM_MODE_CUSTOM
+            flat_config["fader_post_headroom_enabled"] = False
             flat_config["fader_strict_bus_relaxation"] = False
             flat_config["_rebalance_solver_mode"] = LEGACY_V12_REBALANCE_BASELINE
+        elif rebal_token == LEGACY_V13_NO_POST_CAP_BASELINE:
+            flat_config["fader_post_headroom_enabled"] = False
+            flat_config["_rebalance_solver_mode"] = "v13"
         else:
             flat_config["_rebalance_solver_mode"] = "v13"
         if state_dict.get("session_config"):
@@ -382,6 +388,8 @@ class BatchManager(QObject):
             outlier_headroom_db=session.config.get("fader_outlier_headroom_db"),
             allow_outlier_relax=session.config.get("fader_rebalance_outlier_relax"),
             strict_bus_relaxation=session.config.get("fader_strict_bus_relaxation"),
+            post_headroom_enabled=session.config.get("fader_post_headroom_enabled"),
+            post_max_peak_db=session.config.get("fader_post_max_peak_db"),
             solver_mode=session.config.get("_rebalance_solver_mode"),
             allow_disk_reload=False,
         )

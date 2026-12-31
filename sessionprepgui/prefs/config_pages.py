@@ -518,12 +518,119 @@ class DawProjectTemplatesWidget(DawTemplatesTableWidget):
 # Shared config page builder / loader / reader
 # ---------------------------------------------------------------------------
 
-def _config_section_values(preset: dict[str, Any], section: str) -> dict[str, Any]:
+GAIN_STAGING_ANALYSIS_KEYS: frozenset[str] = frozenset({
+    "default_gain_staging_mode",
+    "fader_headroom_mode",
+    "fader_headroom_db",
+    "fader_post_headroom_enabled",
+    "fader_post_max_peak_db",
+    "fader_rebalance_mode",
+    "fader_outlier_headroom_db",
+    "fader_rebalance_outlier_relax",
+    "fader_strict_bus_relaxation",
+})
+
+
+def config_param_qualified_path(section: str, key: str) -> str:
+    """Resolve the persisted dotted config path for *(section, key)* across composite sections."""
+    if section == "_presentation":
+        return f"presentation.{key}"
+    if section == "gain_staging":
+        return (
+            f"analysis.{key}"
+            if key in GAIN_STAGING_ANALYSIS_KEYS
+            else f"processors.bimodal_normalize.{key}"
+        )
+    return f"{section}.{key}"
+
+
+def analysis_measurement_params() -> list[ParamSpec]:
+    """Return measurement-and-metering-only ParamSpecs shown on the Analysis page."""
+    from sessionpreplib.config import ANALYSIS_PARAMS
+
+    return [p for p in ANALYSIS_PARAMS if p.key not in GAIN_STAGING_ANALYSIS_KEYS]
+
+
+def gain_staging_section_params() -> list[ParamSpec]:
+    """Return unified Gain Staging ParamSpecs (Pre-Fader Targets + Post-Fader + Outliers)."""
+    from sessionpreplib.config import ANALYSIS_PARAMS
+    from sessionpreplib.processors import default_processors
+
+    pre_params: list[ParamSpec] = []
+    for proc in default_processors():
+        if proc.id == "bimodal_normalize":
+            pre_params.extend(proc.config_params())
+    post_params = [p for p in ANALYSIS_PARAMS if p.key in GAIN_STAGING_ANALYSIS_KEYS]
+    return pre_params + post_params
+
+
+def config_preset_value_for_path(
+    preset: dict[str, Any],
+    path: str,
+    default: Any = None,
+) -> Any:
+    """Read one value from *preset* by its persisted dotted *path* (unfiltered by UI grouping)."""
+    section, _, key = path.rpartition(".")
+    if not section:
+        return preset.get(path, default)
     if section == "_presentation":
         section = "presentation"
     category, _, component = section.partition(".")
+    bucket = preset.get(category, {})
+    if component:
+        bucket = bucket.get(component, {}) if isinstance(bucket, dict) else {}
+    return bucket.get(key, default) if isinstance(bucket, dict) else default
+
+
+def _config_section_values(preset: dict[str, Any], section: str) -> dict[str, Any]:
+    if section == "_presentation":
+        return dict(preset.get("presentation", {}))
+    if section == "analysis":
+        raw = preset.get("analysis", {})
+        return {k: v for k, v in raw.items() if k not in GAIN_STAGING_ANALYSIS_KEYS}
+    if section == "gain_staging":
+        norm_vals = preset.get("processors", {}).get("bimodal_normalize", {})
+        analysis_vals = preset.get("analysis", {})
+        merged = dict(norm_vals)
+        for k, v in analysis_vals.items():
+            if k in GAIN_STAGING_ANALYSIS_KEYS:
+                merged[k] = v
+        return merged
+    category, _, component = section.partition(".")
     values = preset.get(category, {})
     return values.get(component, {}) if component else values
+
+
+def apply_section_values_to_preset(
+    target_preset: dict[str, Any],
+    section: str,
+    values: dict[str, Any],
+) -> None:
+    """Write read-back *values* for *section* into *target_preset* without clobbering sibling keys."""
+    if section == "analysis":
+        analysis_bucket = target_preset.setdefault("analysis", {})
+        for k, v in values.items():
+            if k not in GAIN_STAGING_ANALYSIS_KEYS:
+                analysis_bucket[k] = v
+    elif section == "gain_staging":
+        analysis_bucket = target_preset.setdefault("analysis", {})
+        norm_bucket = target_preset.setdefault("processors", {}).setdefault("bimodal_normalize", {})
+        for k, v in values.items():
+            if k in GAIN_STAGING_ANALYSIS_KEYS:
+                analysis_bucket[k] = v
+            else:
+                norm_bucket[k] = v
+    elif section == "_presentation":
+        target_preset["presentation"] = dict(values)
+    elif section.startswith("detectors."):
+        det_id = section.removeprefix("detectors.")
+        target_preset.setdefault("detectors", {})[det_id] = dict(values)
+    elif section.startswith("processors."):
+        proc_id = section.removeprefix("processors.")
+        target_preset.setdefault("processors", {})[proc_id] = dict(values)
+    elif section.startswith("daw_processors."):
+        dp_id = section.removeprefix("daw_processors.")
+        target_preset.setdefault("daw_processors", {})[dp_id] = dict(values)
 
 
 def _make_section_placeholder(message: str) -> QWidget:
@@ -538,30 +645,26 @@ def _make_section_placeholder(message: str) -> QWidget:
 def _register_processor_pages(tree, build_page, register_page, repair_params) -> None:
     from sessionpreplib.processors import default_processors
 
-    proc_parent = QTreeWidgetItem(tree, ["Processors"])
-    proc_parent.setFont(0, QFont("", -1, QFont.Weight.Bold))
-    register_page(
-        proc_parent,
-        _make_section_placeholder("Select a processor from the tree to configure."),
-        "_processors",
-    )
-    for proc in default_processors():
-        params = proc.config_params()
-        if not params:
-            continue
-        child = QTreeWidgetItem(proc_parent, [proc.name])
-        register_page(child, build_page(f"processors.{proc.id}", params), f"processors.{proc.id}")
-
-    repair_item = QTreeWidgetItem(proc_parent, ["Corrective processing"])
+    bold = QFont("", -1, QFont.Weight.Bold)
+    repair_item = QTreeWidgetItem(tree, ["Corrective Processing"])
+    repair_item.setFont(0, bold)
     repairs = build_page("processors.corrective", repair_params)
     register_page(repair_item, repairs, "processors.corrective")
 
+    extra_procs = [p for p in default_processors() if p.id != "bimodal_normalize" and p.config_params()]
+    for proc in extra_procs:
+        child = QTreeWidgetItem(tree, [proc.name])
+        child.setFont(0, bold)
+        register_page(child, build_page(f"processors.{proc.id}", proc.config_params()), f"processors.{proc.id}")
+
 
 def install_headroom_profile_wiring(widgets: list[tuple[str, QWidget]]) -> Callable[[], None]:
-    """Gate Custom headroom (dB) on Ride-Room Profile and Strict bus protection on outlier relaxation."""
+    """Gate Custom headroom, Max post-fader peak, and Strict bus protection on their toggles."""
     by_key = dict(widgets)
     mode_combo = by_key.get("fader_headroom_mode")
     custom_db = by_key.get("fader_headroom_db")
+    post_cb = by_key.get("fader_post_headroom_enabled")
+    post_peak_db = by_key.get("fader_post_max_peak_db")
     relax_cb = by_key.get("fader_rebalance_outlier_relax")
     strict_bus_cb = by_key.get("fader_strict_bus_relaxation")
 
@@ -573,12 +676,17 @@ def install_headroom_profile_wiring(widgets: list[tuple[str, QWidget]]) -> Calla
         )
         if custom_db is not None:
             _set_param_row_enabled(custom_db, mode == "custom")
+        post_on = not isinstance(post_cb, QCheckBox) or post_cb.isChecked()
+        if post_peak_db is not None:
+            _set_param_row_enabled(post_peak_db, post_on)
         relax_on = not isinstance(relax_cb, QCheckBox) or relax_cb.isChecked()
         if strict_bus_cb is not None:
             _set_param_row_enabled(strict_bus_cb, relax_on)
 
     if isinstance(mode_combo, QComboBox):
         mode_combo.currentIndexChanged.connect(lambda _idx: apply_state())
+    if isinstance(post_cb, QCheckBox):
+        post_cb.toggled.connect(lambda _checked: apply_state())
     if isinstance(relax_cb, QCheckBox):
         relax_cb.toggled.connect(lambda _checked: apply_state())
     if widgets:
@@ -950,29 +1058,23 @@ def build_config_pages(
     on_reset: Callable[[str, QWidget], None] | None = None,
     session_local: bool = False,
 ) -> dict[str, TemplateEditorWidget]:
-    """Build the common config tree pages (Analysis, Detectors, Processors, DAW Processors)."""
-    from sessionpreplib.config import ANALYSIS_PARAMS, PRESENTATION_PARAMS, REPAIR_PARAMS
+    """Build the unified 5-root config tree (Analysis, Gain Staging, Detectors, Corrective Processing, DAW Processors)."""
+    from sessionpreplib.config import PRESENTATION_PARAMS, REPAIR_PARAMS
     from sessionpreplib.detectors import default_detectors
 
     def build_page(section: str, params: list[Any]) -> QWidget:
-        prefix = "presentation" if section == "_presentation" else section
         reset_cb: Callable[[str, QWidget], None] | None = None
         if on_reset is not None:
             reset_fn = on_reset
 
             def _reset(key: str, widget: QWidget) -> None:
-                reset_fn(f"{prefix}.{key}", widget)
+                reset_fn(config_param_qualified_path(section, key), widget)
 
             reset_cb = _reset
 
         collapsible = frozenset({"PTSL Connection Settings"}) if section == "daw_processors.protools" else None
         hidden_keys = (
-            frozenset({"default_gain_staging_mode"}) if (session_local and section == "analysis") else None
-        )
-        title_overrides = (
-            {"Default Gain Staging & Headroom": "DAW Mix Headroom"}
-            if (session_local and section == "analysis")
-            else None
+            frozenset({"default_gain_staging_mode"}) if (session_local and section == "gain_staging") else None
         )
         page, widgets_dict[section] = _build_param_page(
             params,
@@ -980,19 +1082,23 @@ def build_config_pages(
             on_reset=reset_cb,
             collapsible_groups=collapsible,
             hidden_keys=hidden_keys,
-            group_title_overrides=title_overrides,
             session_local=session_local,
         )
         return page
 
+    bold = QFont("", -1, QFont.Weight.Bold)
     item = QTreeWidgetItem(tree, ["Analysis"])
-    item.setFont(0, QFont("", -1, QFont.Weight.Bold))
-    analysis_pg = build_page("analysis", ANALYSIS_PARAMS)
-    install_headroom_profile_wiring(widgets_dict.get("analysis", []))
-    register_page(item, analysis_pg, "analysis")
+    item.setFont(0, bold)
+    register_page(item, build_page("analysis", analysis_measurement_params()), "analysis")
+
+    gs_item = QTreeWidgetItem(tree, ["Gain Staging"])
+    gs_item.setFont(0, bold)
+    gs_pg = build_page("gain_staging", gain_staging_section_params())
+    install_headroom_profile_wiring(widgets_dict.get("gain_staging", []))
+    register_page(gs_item, gs_pg, "gain_staging")
 
     det_parent = QTreeWidgetItem(tree, ["Detectors"])
-    det_parent.setFont(0, QFont("", -1, QFont.Weight.Bold))
+    det_parent.setFont(0, bold)
     register_page(det_parent, build_page("_presentation", PRESENTATION_PARAMS), "_presentation")
     for det in default_detectors():
         params = det.config_params()
@@ -1096,21 +1202,13 @@ def merge_config_widgets(
     )
 
     for section, fields in widget_items:
-        if section == "analysis":
-            target_preset["analysis"] = read_section_values(fields)
-        elif section == "_presentation":
-            target_preset["presentation"] = read_section_values(fields)
-        elif section.startswith("detectors."):
-            det_id = section.removeprefix("detectors.")
-            target_preset.setdefault("detectors", {})[det_id] = read_section_values(fields)
-        elif section.startswith("processors."):
-            proc_id = section.removeprefix("processors.")
-            target_preset.setdefault("processors", {})[proc_id] = read_section_values(fields)
-        elif section.startswith("daw_processors."):
-            dp_id = section.removeprefix("daw_processors.")
-            target_preset.setdefault("daw_processors", {})[dp_id] = read_section_values(
-                fields, custom_widget=custom_map.get(dp_id), processor_id=dp_id
-            )
+        dp_id = section.removeprefix("daw_processors.") if section.startswith("daw_processors.") else None
+        vals = read_section_values(
+            fields,
+            custom_widget=custom_map.get(dp_id) if dp_id is not None else None,
+            processor_id=dp_id,
+        )
+        apply_section_values_to_preset(target_preset, section, vals)
 
 
 def read_config_widgets(
@@ -1124,32 +1222,35 @@ def read_config_widgets(
     if daw_custom_widgets is None:
         daw_custom_widgets = {}
 
-    cfg: dict[str, Any] = {}
-    cfg["analysis"] = read_section_values(widgets_dict.get("analysis", []))
-    cfg["presentation"] = read_section_values(widgets_dict.get("_presentation", []))
+    cfg: dict[str, Any] = {
+        "analysis": {},
+        "presentation": read_section_values(widgets_dict.get("_presentation", [])),
+        "detectors": {},
+        "processors": {},
+        "daw_processors": {},
+    }
+    if "analysis" in widgets_dict:
+        apply_section_values_to_preset(cfg, "analysis", read_section_values(widgets_dict["analysis"]))
+    if "gain_staging" in widgets_dict:
+        apply_section_values_to_preset(cfg, "gain_staging", read_section_values(widgets_dict["gain_staging"]))
 
-    detectors: dict[str, dict] = {}
     for det in default_detectors():
         wkey = f"detectors.{det.id}"
         if wkey in widgets_dict:
-            detectors[det.id] = read_section_values(widgets_dict[wkey])
-    cfg["detectors"] = detectors
+            cfg["detectors"][det.id] = read_section_values(widgets_dict[wkey])
 
-    cfg["processors"] = {
-        section.removeprefix("processors."): read_section_values(fields)
-        for section, fields in widgets_dict.items() if section.startswith("processors.")
-    }
+    for section, fields in widgets_dict.items():
+        if section.startswith("processors."):
+            cfg["processors"][section.removeprefix("processors.")] = read_section_values(fields)
 
-    daw_procs: dict[str, dict] = {}
     for dp_id, _dp_name, _params in default_daw_config_specs():
         wkey = f"daw_processors.{dp_id}"
         if wkey not in widgets_dict:
             continue
-        daw_procs[dp_id] = read_section_values(
+        cfg["daw_processors"][dp_id] = read_section_values(
             widgets_dict[wkey],
             custom_widget=daw_custom_widgets.get(dp_id),
             processor_id=dp_id,
         )
-    cfg["daw_processors"] = daw_procs
 
     return cfg

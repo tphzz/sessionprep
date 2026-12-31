@@ -88,6 +88,9 @@ class BalanceValidationReport:
     dry_null_results: list[dict[str, Any]] = field(default_factory=list)
     verification_boundary: str = "plan"
     streaming_diagnostics: dict[str, Any] | None = None
+    post_headroom_enabled: bool = True
+    post_max_peak_db: float = -1.0
+    post_headroom_bindings: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -446,6 +449,17 @@ def _apply_placement_extras(
     rep.dry_null_results = list(ex.get("dry_null_results") or ())
     rep.verification_boundary = str(ex.get("verification_boundary", "plan"))
     rep.streaming_diagnostics = dict(ex["streaming_diagnostics"]) if isinstance(ex.get("streaming_diagnostics"), Mapping) else None
+    rep.post_headroom_enabled = bool(ex.get("post_headroom_enabled", True))
+    try:
+        pm_val = float(ex.get("post_max_peak_db", -1.0))
+    except (TypeError, ValueError):
+        pm_val = -1.0
+    rep.post_max_peak_db = max(-24.0, min(0.0, pm_val)) if math.isfinite(pm_val) else -1.0
+    raw_phb = ex.get("post_headroom_bindings")
+    rep.post_headroom_bindings = (
+        {str(k): dict(v) for k, v in raw_phb.items() if isinstance(v, Mapping)}
+        if isinstance(raw_phb, Mapping) else {}
+    )
 
 
 def validate_signal_flow_balance(

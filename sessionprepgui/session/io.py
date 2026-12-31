@@ -61,13 +61,15 @@ from sessionpreplib.triage import deserialize_triage_map, serialize_triage_map
 # Version & migration table
 # ---------------------------------------------------------------------------
 
-CURRENT_VERSION: int = 13
+CURRENT_VERSION: int = 14
 
 LEGACY_P100_REBALANCE_BASELINE = "legacy_p100"
 LEGACY_V12_REBALANCE_BASELINE = "legacy_v12"
+LEGACY_V13_NO_POST_CAP_BASELINE = "legacy_v13_no_post_cap"
 VALID_REBALANCE_BASELINES: frozenset[str] = frozenset({
     LEGACY_P100_REBALANCE_BASELINE,
     LEGACY_V12_REBALANCE_BASELINE,
+    LEGACY_V13_NO_POST_CAP_BASELINE,
 })
 
 
@@ -177,6 +179,27 @@ def _migrate_v12_to_v13(d: dict) -> dict:
     return out
 
 
+def _migrate_v13_to_v14(d: dict) -> dict:
+    """Preserve exact v1-v13 fader recall (no post-fader headroom shift) without dirtying Config."""
+    out = deepcopy(d)
+    out["version"] = 14
+    cfg = out.get("session_config")
+    analysis = cfg.get("analysis") if isinstance(cfg, dict) else None
+    existing_token = out.get("rebalance_baseline")
+    if existing_token in (LEGACY_P100_REBALANCE_BASELINE, LEGACY_V12_REBALANCE_BASELINE):
+        if isinstance(analysis, dict):
+            analysis.setdefault("fader_post_headroom_enabled", False)
+            analysis.setdefault("fader_post_max_peak_db", -1.0)
+    else:
+        has_explicit = isinstance(analysis, dict) and ("fader_post_headroom_enabled" in analysis)
+        if not has_explicit:
+            if isinstance(analysis, dict):
+                analysis.setdefault("fader_post_headroom_enabled", False)
+                analysis.setdefault("fader_post_max_peak_db", -1.0)
+            out["rebalance_baseline"] = LEGACY_V13_NO_POST_CAP_BASELINE
+    return out
+
+
 # Each entry upgrades from key-version to key+1.
 _MIGRATIONS: dict[int, Callable[[dict], dict]] = {
     1: lambda d: {
@@ -226,6 +249,7 @@ _MIGRATIONS: dict[int, Callable[[dict], dict]] = {
     },
     11: _migrate_v11_to_v12,
     12: _migrate_v12_to_v13,
+    13: _migrate_v13_to_v14,
 }
 
 

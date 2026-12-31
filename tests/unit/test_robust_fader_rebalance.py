@@ -126,10 +126,12 @@ def _make_session(
     target_peak: float = -6.0,
     target_rms: float = -18.0,
     anchor: str | None = None,
+    post_headroom: bool = False,
 ) -> SessionContext:
     cfg: dict[str, Any] = {
         "_fader_ceiling_db": ceiling,
         "fader_headroom_db": headroom,
+        "fader_post_headroom_enabled": post_headroom,
         "fader_rebalance_mode": mode,
         "fader_outlier_headroom_db": outlier_hr,
         "fader_rebalance_outlier_relax": relax,
@@ -535,7 +537,7 @@ def test_v11_legacy_spsession_recall_in_gui_and_batch_manager_and_zero_gui_threa
         "tracks": [],
     }
     migrated = _migrate(dict(v11_data))
-    assert migrated["version"] == CURRENT_VERSION == 13
+    assert migrated["version"] == CURRENT_VERSION == 14
     assert migrated["rebalance_baseline"] == "legacy_p100"
     assert migrated["session_config"]["analysis"]["fader_rebalance_mode"] == FADER_REBALANCE_P100
     assert migrated["session_config"]["analysis"]["fader_rebalance_outlier_relax"] is False
@@ -972,6 +974,7 @@ def test_ungrouped_unequal_multisource_unity_output_stays_synced_across_ceiling_
     ])
     cfg = {
         "target_peak": -6.0, "target_rms": -18.0, "fader_headroom_db": 8.0,
+        "fader_post_headroom_enabled": False,
         "fader_rebalance_mode": FADER_REBALANCE_P95, "fader_outlier_headroom_db": 2.0,
         "fader_rebalance_outlier_relax": True, "_fader_ceiling_db": 12.0,
     }

@@ -111,6 +111,8 @@ class DagPlacementConfig:
     max_gain_db: float = 24.0
     headroom_mode: str = HEADROOM_MODE_AUTO_BALANCED
     headroom_db: float = 8.0
+    post_headroom_enabled: bool = True
+    post_max_peak_db: float = -1.0
     rebalance_mode: str = FADER_REBALANCE_P95
     outlier_headroom_db: float = 2.0
     outlier_relax_enabled: bool = True
@@ -155,6 +157,33 @@ class _RoutedTrimsBundle:
     down_gains: Mapping[str, float]
     fader_only_faders: Mapping[str, float] = field(default_factory=dict)
     active_main_out_nodes: frozenset[str] = field(default_factory=frozenset)
+    terminal_nodes: frozenset[str] = field(default_factory=frozenset)
+    post_terminal_nodes: frozenset[str] = field(default_factory=frozenset)
+
+
+@dataclass(frozen=True, slots=True)
+class _PostHeadroomCutCap:
+    """Tightest post-fader sample-peak headroom bound for one non-terminal cut."""
+
+    cap_phi_db: float
+    driver_node: str
+    driver_raw_peak_db: float
+
+
+@dataclass(frozen=True, slots=True)
+class _SolveInputs:
+    """Bundled immutable solver arguments shared across primary, rail-fallback, and attribution passes."""
+
+    pctx: _PlacementContext
+    coupled: list[CoupledNodeSpec]
+    discrete: list[DiscreteNodeSpec]
+    rt: _RoutedTrimsBundle
+    nodes: Mapping[str, SignalFlowNode]
+    mand_nodes: list[CoupledNodeSpec] | None
+    mand_discrete: list[DiscreteNodeSpec] | None
+    cut_anchors: dict[int, float]
+    mand_anchors: dict[int, float]
+    routed_strict: tuple[tuple[str, tuple[str, ...]] | tuple[str, tuple[str, ...], str | None], ...]
 
 
 @dataclass
@@ -186,6 +215,9 @@ class DagPlacementOutcome:
     dry_null_results: list[dict[str, Any]] = field(default_factory=list)
     unrounded_node_peaks: dict[str, tuple[float | None, float | None, float | None, float | None]] = field(default_factory=dict)
     held_audible_leaves: list[str] = field(default_factory=list)
+    post_headroom_enabled: bool = True
+    post_max_peak_db: float = -1.0
+    post_headroom_bindings: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 def rank_leaf_outliers(
@@ -1629,6 +1661,560 @@ def _compute_terminal_decisions(
     return term_evals
 
 
+def _collect_post_headroom_cut_caps(
+    pctx: _PlacementContext,
+    rt: _RoutedTrimsBundle,
+    cut_anchors: Mapping[int, float],
+    *,
+    use_mandatory: bool = False,
+) -> dict[int, _PostHeadroomCutCap]:
+    """Compute per-cut post-fader sample-peak upper caps across all non-terminal cuts (incl. outliers)."""
+    if (
+        not pctx.cfg.post_headroom_enabled
+        or not math.isfinite(pctx.cfg.post_max_peak_db)
+        or not pctx.leaf_band.enabled
+    ):
+        return {}
+    _in_map, out_map = _active_cut_maps(pctx.decomp, use_mandatory)
+    term_out_cuts = {out_map[t] for t in rt.terminal_trims if t in out_map}
+    caps: dict[int, _PostHeadroomCutCap] = {}
+    for name in pctx.order:
+        if (
+            name in rt.terminal_nodes
+            or name in rt.post_terminal_nodes
+            or pctx.audio_tracks[name].track_type == "Master"
+            or name in rt.fader_only_faders
+        ):
+            continue
+        m = pctx.baseline[name]
+        if (
+            not m.is_active
+            or not m.is_audible
+            or m.is_cancellation_silent
+            or m.is_pan_silent
+            or m.is_skipped
+            or m.is_noise_floor
+            or m.out_peak_db is None
+            or not math.isfinite(m.out_peak_db)
+            or (
+                not m.is_leaf
+                and (ovr := pctx.cfg.bus_fader_overrides.get(name.lower())) is not None
+                and math.isfinite(ovr)
+            )
+        ):
+            continue
+        cid = out_map.get(name)
+        if cid is None or cid in cut_anchors or cid in term_out_cuts:
+            continue
+        cand_phi = pctx.cfg.post_max_peak_db - m.out_peak_db
+        prev = caps.get(cid)
+        if (
+            prev is None
+            or cand_phi < prev.cap_phi_db - 1e-12
+            or (abs(cand_phi - prev.cap_phi_db) <= 1e-12 and name.lower() < prev.driver_node.lower())
+        ):
+            caps[cid] = _PostHeadroomCutCap(cand_phi, name, m.out_peak_db)
+    return caps
+
+
+def _merge_cut_caps(
+    hard_caps: Mapping[int, float],
+    post_caps: Mapping[int, _PostHeadroomCutCap],
+) -> dict[int, float]:
+    merged = dict(hard_caps)
+    for cid, pinfo in post_caps.items():
+        merged[cid] = min(merged.get(cid, float("inf")), pinfo.cap_phi_db)
+    return merged
+
+
+def _run_mandatory_solve_pass(
+    sin: _SolveInputs,
+    mand_caps: Mapping[int, float],
+    *,
+    allow_boost_shortfall: bool = True,
+) -> tuple[CoupledSolveResult, DiscreteSolveResult]:
+    """Run one continuous + discrete solve pass directly in the mandatory-split namespace."""
+    assert sin.mand_nodes is not None and sin.mand_discrete is not None
+    pctx, rt = sin.pctx, sin.rt
+    cont_mand = solve_continuous_gain_plan(
+        sin.mand_nodes, cut_anchors=sin.mand_anchors or None,
+        output_caps_by_cut=dict(mand_caps) or None,
+        allow_boost_shortfall=allow_boost_shortfall,
+    )
+    cont_out = replace(cont_mand, optional_split_applied=True)
+    if cont_mand.status not in ("optimal_fast", "optimal_coupled"):
+        return cont_out, DiscreteSolveResult(
+            status="infeasible", stage_used="mandatory_continuous_infeasible",
+            optional_split_applied=True, cut_targets_db={}, node_controls={}, interval_report=None,
+        )
+    m_disc = [
+        replace(d, planned_relaxation_db=cont_mand.node_relaxation_db.get(d.node_id))
+        for d in sin.mand_discrete
+    ]
+    disc_mand = solve_discrete_host_grid(
+        m_disc, rt.main_edges, leaves=rt.active_leaves, topological_order=pctx.order,
+        continuous_potentials=cont_mand.cut_potentials_db,
+        mandatory_cut_anchors=sin.mand_anchors or None,
+        mandatory_output_caps=dict(mand_caps) or None,
+        already_mandatory_split=True, strict_groups=sin.routed_strict,
+        spread_limit_db=BALANCE_SPREAD_LIMIT_DB,
+    )
+    return cont_out, disc_mand
+
+
+def _run_solve_pass(
+    sin: _SolveInputs,
+    cut_caps: Mapping[int, float],
+    mand_caps: Mapping[int, float],
+    *,
+    allow_boost_shortfall: bool = True,
+    force_mandatory_split: bool = False,
+) -> tuple[CoupledSolveResult, DiscreteSolveResult]:
+    """Run one continuous + discrete solve pass for the supplied cut cap maps."""
+    if force_mandatory_split and sin.mand_nodes is not None and sin.mand_discrete is not None:
+        return _run_mandatory_solve_pass(sin, mand_caps, allow_boost_shortfall=allow_boost_shortfall)
+    pctx, rt = sin.pctx, sin.rt
+    cont_res = solve_continuous_gain_plan(
+        sin.coupled, cut_anchors=sin.cut_anchors or None, output_caps_by_cut=dict(cut_caps) or None,
+        mandatory_nodes=sin.mand_nodes, mandatory_cut_anchors=sin.mand_anchors or None,
+        mandatory_output_caps=dict(mand_caps) or None,
+        allow_boost_shortfall=allow_boost_shortfall,
+    )
+    if cont_res.optional_split_applied and sin.mand_discrete is not None:
+        m_disc = [replace(d, planned_relaxation_db=cont_res.node_relaxation_db.get(d.node_id)) for d in sin.mand_discrete]
+        disc_res = solve_discrete_host_grid(
+            m_disc, rt.main_edges, leaves=rt.active_leaves, topological_order=pctx.order,
+            continuous_potentials=cont_res.cut_potentials_db,
+            mandatory_cut_anchors=sin.mand_anchors or None, mandatory_output_caps=dict(mand_caps) or None,
+            already_mandatory_split=True, strict_groups=sin.routed_strict, spread_limit_db=BALANCE_SPREAD_LIMIT_DB,
+        )
+        return cont_res, disc_res
+    pref_disc = (
+        [replace(d, planned_relaxation_db=cont_res.node_relaxation_db.get(d.node_id)) for d in sin.discrete]
+        if cont_res.status in ("optimal_fast", "optimal_coupled") else sin.discrete
+    )
+    disc_res = solve_discrete_host_grid(
+        pref_disc, rt.main_edges, leaves=rt.active_leaves, topological_order=pctx.order,
+        continuous_potentials=cont_res.cut_potentials_db,
+        cut_anchors=sin.cut_anchors or None, output_caps_by_cut=dict(cut_caps) or None,
+        allow_optional_split=(sin.mand_nodes is None),
+        strict_groups=sin.routed_strict, spread_limit_db=BALANCE_SPREAD_LIMIT_DB,
+    )
+    if disc_res.status != "verified" and sin.mand_nodes is not None and sin.mand_discrete is not None:
+        cont_mand = solve_continuous_gain_plan(
+            sin.mand_nodes, cut_anchors=sin.mand_anchors or None, output_caps_by_cut=dict(mand_caps) or None,
+            allow_boost_shortfall=allow_boost_shortfall,
+        )
+        m_pots = (
+            cont_mand.cut_potentials_db
+            if cont_mand.status in ("optimal_fast", "optimal_coupled")
+            else {d.mandatory_out_class: cont_res.cut_potentials_db.get(d.out_cut, 0.0) for d in sin.discrete}
+        )
+        m_rel = cont_mand.node_relaxation_db if cont_mand.status in ("optimal_fast", "optimal_coupled") else cont_res.node_relaxation_db
+        m_disc = [replace(d, planned_relaxation_db=m_rel.get(d.node_id)) for d in sin.mand_discrete]
+        disc_res = solve_discrete_host_grid(
+            m_disc, rt.main_edges, leaves=rt.active_leaves, topological_order=pctx.order,
+            continuous_potentials=m_pots,
+            mandatory_cut_anchors=sin.mand_anchors or None, mandatory_output_caps=dict(mand_caps) or None,
+            already_mandatory_split=True, strict_groups=sin.routed_strict, spread_limit_db=BALANCE_SPREAD_LIMIT_DB,
+        )
+        if cont_mand.status in ("optimal_fast", "optimal_coupled"):
+            cont_res = replace(cont_mand, optional_split_applied=True)
+    return cont_res, disc_res
+
+
+def _bus_attenuation_ceilings(
+    sin: _SolveInputs,
+    disc_hard: DiscreteSolveResult | None,
+) -> dict[str, float]:
+    """Compute per-bus pre-insert attenuation guard relative to the unconstrained baseline."""
+    lim_tol = max(0.25, sin.pctx.cfg.fader_step_db + 0.15)
+    if disc_hard is None:
+        return {nm: lim_tol for nm in sin.rt.stageable_trims}
+    return {
+        nm: (
+            max(lim_tol, disc_hard.node_controls[nm].quantization_attenuation_db + 0.15)
+            if nm in disc_hard.node_controls else lim_tol
+        )
+        for nm in sin.rt.stageable_trims
+    }
+
+
+def _is_solve_ok(
+    cont_res: CoupledSolveResult,
+    disc_res: DiscreteSolveResult,
+    *,
+    forbid_boost_shortfall: bool = False,
+    max_bus_att: Mapping[str, float] | None = None,
+) -> bool:
+    if cont_res.status not in ("optimal_fast", "optimal_coupled") or disc_res.status != "verified":
+        return False
+    if forbid_boost_shortfall and cont_res.used_boost_shortfall:
+        return False
+    if max_bus_att is not None:
+        for nm, lim in max_bus_att.items():
+            ctrl = disc_res.node_controls.get(nm)
+            if ctrl is not None and ctrl.quantization_attenuation_db > lim + 1e-6:
+                return False
+    return True
+
+
+def _lookup_cut_potential_for_node(
+    decomp: DagCutDecomposition,
+    disc_res: DiscreteSolveResult | None,
+    driver_node: str,
+    fallback_val: float,
+) -> float:
+    """Resolve *driver_node*'s cut potential in *disc_res*'s active preferred/mandatory namespace."""
+    if disc_res is None:
+        return fallback_val
+    _in_map, out_map = _active_cut_maps(decomp, disc_res.optional_split_applied)
+    cid = out_map.get(driver_node)
+    if cid is not None and cid in disc_res.cut_targets_db:
+        return float(disc_res.cut_targets_db[cid])
+    return fallback_val
+
+
+def _diagnose_post_headroom_rail_reason(
+    sin: _SolveInputs,
+    disc_res: DiscreteSolveResult,
+    driver_node: str,
+) -> str:
+    """Identify the limiting downstream trim boost rail or fader floor causing post-fader headroom relaxation."""
+    in_map, out_map = _active_cut_maps(sin.pctx.decomp, disc_res.optional_split_applied)
+    cid = out_map.get(driver_node)
+    if cid is None:
+        return f"Physical trim/fader rail limit for '{driver_node}'"
+    slot_lbl = sin.pctx.trim_policy.slot_label
+    for nm, tspec in sin.rt.stageable_trims.items():
+        if in_map.get(nm) != cid:
+            continue
+        ctrl = disc_res.node_controls.get(nm)
+        if ctrl is not None and ctrl.pre_gain_db >= tspec.max_db - max(0.2, sin.pctx.cfg.fader_step_db):
+            return f"Bus '{nm}' {slot_lbl} {tspec.plugin_name} rail ({tspec.max_db:+.1f} dB max)"
+    for nm in sin.pctx.order:
+        if out_map.get(nm) != cid:
+            continue
+        ctrl = disc_res.node_controls.get(nm)
+        if ctrl is not None and ctrl.fader_db <= sin.pctx.limits.fader_min_db + 0.5:
+            return f"'{nm}' fader floor ({sin.pctx.limits.fader_min_db:+.1f} dB min)"
+    return f"Physical trim/fader rail limit on cut C{cid}"
+
+
+def _sync_mand_cap_for_pref_cut(
+    sin: _SolveInputs,
+    pref_cid: int,
+    cap_val: float,
+    hard_mand: Mapping[int, float],
+    mand_post_caps: Mapping[int, _PostHeadroomCutCap],
+    target_mand: dict[int, float],
+) -> None:
+    """Mirror a preferred-cut cap onto mandatory subclasses without over-tightening looser subclasses."""
+    decomp = sin.pctx.decomp
+    for nm, pcid in decomp.preferred_cut_by_node.items():
+        if pcid == pref_cid:
+            mcid = decomp.mandatory_class_by_node.get(nm)
+            if mcid is not None:
+                eff_cap = max(cap_val, mand_post_caps[mcid].cap_phi_db) if mcid in mand_post_caps else cap_val
+                target_mand[mcid] = min(hard_mand.get(mcid, float("inf")), eff_cap)
+
+
+def _sync_pref_cap_for_mand_cut(
+    sin: _SolveInputs,
+    mand_cid: int,
+    cap_val: float,
+    hard_pref: Mapping[int, float],
+    target_pref: dict[int, float],
+) -> None:
+    """Mirror a mandatory-class cap onto its preferred cuts without loosening prior sibling caps."""
+    decomp = sin.pctx.decomp
+    for nm, mcid in decomp.mandatory_class_by_node.items():
+        if mcid == mand_cid:
+            pcid = decomp.preferred_cut_by_node.get(nm)
+            if pcid is not None:
+                cur = target_pref.get(pcid, hard_pref.get(pcid, float("inf")))
+                target_pref[pcid] = min(cur, cap_val)
+
+
+def _trial_caps_honored(
+    sin: _SolveInputs,
+    disc_res: DiscreteSolveResult,
+    use_mand: bool,
+    cid: int,
+    cap_val: float,
+    mand_post_caps: Mapping[int, _PostHeadroomCutCap],
+) -> bool:
+    """Verify *disc_res* actually stayed within *cap_val* (or each subclass's own cap on optional split)."""
+    if disc_res.optional_split_applied == use_mand:
+        ach = disc_res.cut_targets_db.get(cid)
+        return ach is not None and ach <= cap_val + 1e-6
+    decomp = sin.pctx.decomp
+    src_map = decomp.mandatory_class_by_node if use_mand else decomp.preferred_cut_by_node
+    dst_map = decomp.mandatory_class_by_node if disc_res.optional_split_applied else decomp.preferred_cut_by_node
+    mapped = {dst_map[nm] for nm, sc in src_map.items() if sc == cid and nm in dst_map}
+    if not mapped:
+        return False
+    for mc in mapped:
+        ach = disc_res.cut_targets_db.get(mc)
+        req = (
+            max(cap_val, mand_post_caps[mc].cap_phi_db)
+            if (disc_res.optional_split_applied and mc in mand_post_caps)
+            else cap_val
+        )
+        if ach is None or ach > req + 1e-6:
+            return False
+    return True
+
+
+def _set_trial_cut_cap(
+    sin: _SolveInputs,
+    use_mand: bool,
+    cid: int,
+    cap_val: float,
+    hard_pair: tuple[Mapping[int, float], Mapping[int, float]],
+    cur_pair: tuple[dict[int, float], dict[int, float]],
+    mand_post_caps: Mapping[int, _PostHeadroomCutCap],
+) -> tuple[dict[int, float], dict[int, float]]:
+    hard_pref, hard_mand = hard_pair
+    trial_p, trial_m = dict(cur_pair[0]), dict(cur_pair[1])
+    if use_mand:
+        trial_m[cid] = cap_val
+        _sync_pref_cap_for_mand_cut(sin, cid, cap_val, hard_pref, trial_p)
+    else:
+        trial_p[cid] = cap_val
+        _sync_mand_cap_for_pref_cut(sin, cid, cap_val, hard_mand, mand_post_caps, trial_m)
+    return trial_p, trial_m
+
+
+@dataclass(frozen=True, slots=True)
+class _PostFallbackCtx:
+    """Immutable baseline context shared across per-cut post-fader headroom fallback."""
+
+    sin: _SolveInputs
+    hard_pref: Mapping[int, float]
+    hard_mand: Mapping[int, float]
+    mand_post_caps: Mapping[int, _PostHeadroomCutCap]
+    allow_boost_shortfall: bool
+    max_bus_att: Mapping[str, float]
+
+
+def _mand_cap_overshoot(
+    decomp: DagCutDecomposition,
+    disc_res: DiscreteSolveResult,
+    mand_post_caps: Mapping[int, _PostHeadroomCutCap],
+) -> float:
+    """Return total dB overshoot across all mandatory post-fader headroom caps."""
+    total = 0.0
+    for mp in mand_post_caps.values():
+        ach = _lookup_cut_potential_for_node(decomp, disc_res, mp.driver_node, float("inf"))
+        if math.isfinite(ach) and ach > mp.cap_phi_db + 1e-6:
+            total += ach - mp.cap_phi_db
+    return total
+
+
+def _bisect_single_cut_cap(
+    fctx: _PostFallbackCtx,
+    use_mand: bool,
+    cid: int,
+    pinfo: _PostHeadroomCutCap,
+    state: tuple[dict[int, float], dict[int, float], CoupledSolveResult, DiscreteSolveResult],
+    *,
+    force_mandatory_split: bool = False,
+) -> tuple[dict[int, float], dict[int, float], CoupledSolveResult, DiscreteSolveResult, str | None]:
+    """Enforce *pinfo* on cut *cid*, bisecting down to the tightest feasible rail bound if needed."""
+    sin = fctx.sin
+    hard_pair = (fctx.hard_pref, fctx.hard_mand)
+    cur_p, cur_m, best_c, best_d = state
+    hard_lim = (fctx.hard_mand if use_mand else fctx.hard_pref).get(cid, float("inf"))
+    target = min(hard_lim, pinfo.cap_phi_db)
+    hi_ref = _lookup_cut_potential_for_node(sin.pctx.decomp, best_d, pinfo.driver_node, float("inf"))
+    if not math.isfinite(hi_ref) or hi_ref <= target + 1e-6:
+        np_, nm_ = _set_trial_cut_cap(sin, use_mand, cid, target, hard_pair, (cur_p, cur_m), fctx.mand_post_caps)
+        return np_, nm_, best_c, best_d, None
+    forbid_sf = not fctx.allow_boost_shortfall
+    tp, tm = _set_trial_cut_cap(sin, use_mand, cid, target, hard_pair, (cur_p, cur_m), fctx.mand_post_caps)
+    tc, td = _run_solve_pass(
+        sin, tp, tm, allow_boost_shortfall=fctx.allow_boost_shortfall, force_mandatory_split=force_mandatory_split,
+    )
+    if (
+        _is_solve_ok(tc, td, forbid_boost_shortfall=forbid_sf, max_bus_att=fctx.max_bus_att)
+        and _trial_caps_honored(sin, td, use_mand, cid, target, fctx.mand_post_caps)
+    ):
+        return tp, tm, tc, td, None
+    lo_bad, hi_ok, found_tighter = target, min(hard_lim, hi_ref), False
+    for _ in range(14):
+        mid = 0.5 * (lo_bad + hi_ok)
+        mp, mm = _set_trial_cut_cap(sin, use_mand, cid, mid, hard_pair, (cur_p, cur_m), fctx.mand_post_caps)
+        mc, md = _run_solve_pass(
+            sin, mp, mm, allow_boost_shortfall=fctx.allow_boost_shortfall, force_mandatory_split=force_mandatory_split,
+        )
+        if (
+            _is_solve_ok(mc, md, forbid_boost_shortfall=forbid_sf, max_bus_att=fctx.max_bus_att)
+            and _trial_caps_honored(sin, md, use_mand, cid, mid, fctx.mand_post_caps)
+        ):
+            hi_ok, cur_p, cur_m, best_c, best_d, found_tighter = mid, mp, mm, mc, md, True
+        else:
+            lo_bad = mid
+    if not found_tighter and hi_ok < hard_lim - 1e-6:
+        pp, pm = _set_trial_cut_cap(sin, use_mand, cid, hi_ok, hard_pair, (cur_p, cur_m), fctx.mand_post_caps)
+        pc, pd = _run_solve_pass(
+            sin, pp, pm, allow_boost_shortfall=fctx.allow_boost_shortfall, force_mandatory_split=force_mandatory_split,
+        )
+        if _is_solve_ok(pc, pd, forbid_boost_shortfall=forbid_sf, max_bus_att=fctx.max_bus_att):
+            cur_p, cur_m = pp, pm
+    reason = _diagnose_post_headroom_rail_reason(sin, best_d, pinfo.driver_node)
+    return cur_p, cur_m, best_c, best_d, reason
+
+
+def _run_cut_fallback_loop(
+    fctx: _PostFallbackCtx,
+    use_mand: bool,
+    active_post: Mapping[int, _PostHeadroomCutCap],
+    init_state: tuple[CoupledSolveResult, DiscreteSolveResult],
+    *,
+    force_mandatory_split: bool = False,
+) -> tuple[CoupledSolveResult, DiscreteSolveResult, dict[str, str]]:
+    """Sequentially enforce/bisect each cut cap in *active_post*."""
+    cur_p, cur_m = dict(fctx.hard_pref), dict(fctx.hard_mand)
+    best_c, best_d = init_state
+    clamped_by_node: dict[str, str] = {}
+    for cid in sorted(active_post):
+        pinfo = active_post[cid]
+        cur_p, cur_m, best_c, best_d, reason = _bisect_single_cut_cap(
+            fctx, use_mand, cid, pinfo, (cur_p, cur_m, best_c, best_d),
+            force_mandatory_split=force_mandatory_split,
+        )
+        if reason is not None:
+            clamped_by_node[pinfo.driver_node] = reason
+        if not force_mandatory_split and best_d.optional_split_applied:
+            break
+    return best_c, best_d, clamped_by_node
+
+
+def _try_mandatory_split_fallback(
+    fctx: _PostFallbackCtx,
+    merged_m: Mapping[int, float],
+) -> tuple[CoupledSolveResult, DiscreteSolveResult, dict[str, str]] | None:
+    """Run independent mandatory-subclass post-fader headroom fallback on split-eligible DAGs."""
+    forbid_sf = not fctx.allow_boost_shortfall
+    tc_m, td_m = _run_mandatory_solve_pass(fctx.sin, merged_m, allow_boost_shortfall=fctx.allow_boost_shortfall)
+    if _is_solve_ok(tc_m, td_m, forbid_boost_shortfall=forbid_sf, max_bus_att=fctx.max_bus_att):
+        return tc_m, td_m, {}
+    cont_mh, disc_mh = _run_mandatory_solve_pass(
+        fctx.sin, fctx.hard_mand, allow_boost_shortfall=fctx.allow_boost_shortfall,
+    )
+    if not _is_solve_ok(cont_mh, disc_mh, forbid_boost_shortfall=forbid_sf, max_bus_att=fctx.max_bus_att):
+        return None
+    return _run_cut_fallback_loop(
+        fctx, True, fctx.mand_post_caps, (cont_mh, disc_mh), force_mandatory_split=True,
+    )
+
+
+def _apply_post_headroom_rail_fallback(
+    sin: _SolveInputs,
+    hard_caps: Mapping[int, float],
+    mand_hard_caps: Mapping[int, float],
+    post_caps: Mapping[int, _PostHeadroomCutCap],
+    mand_post_caps: Mapping[int, _PostHeadroomCutCap],
+) -> tuple[CoupledSolveResult, DiscreteSolveResult, DiscreteSolveResult, dict[str, str]] | None:
+    """Relax only conflicting post-fader headroom caps to the tightest feasible rail bound."""
+    allow_sf = False
+    cont_hard, disc_hard = _run_solve_pass(sin, hard_caps, mand_hard_caps, allow_boost_shortfall=False)
+    if not _is_solve_ok(cont_hard, disc_hard):
+        allow_sf = True
+        cont_hard, disc_hard = _run_solve_pass(sin, hard_caps, mand_hard_caps, allow_boost_shortfall=True)
+        if not _is_solve_ok(cont_hard, disc_hard):
+            return None
+    base_att = _bus_attenuation_ceilings(sin, disc_hard)
+    merged_p, merged_m = _merge_cut_caps(hard_caps, post_caps), _merge_cut_caps(mand_hard_caps, mand_post_caps)
+    tc_all, td_all = _run_solve_pass(sin, merged_p, merged_m, allow_boost_shortfall=allow_sf)
+    if _is_solve_ok(tc_all, td_all, forbid_boost_shortfall=not allow_sf, max_bus_att=base_att):
+        return tc_all, td_all, disc_hard, {}
+    fctx = _PostFallbackCtx(sin, hard_caps, mand_hard_caps, mand_post_caps, allow_sf, base_att)
+    can_split = sin.mand_nodes is not None and sin.mand_discrete is not None and bool(mand_post_caps)
+    if disc_hard.optional_split_applied and can_split:
+        best_c, best_d, clamped_by_node = _run_cut_fallback_loop(
+            fctx, True, mand_post_caps, (cont_hard, disc_hard), force_mandatory_split=True,
+        )
+        return best_c, best_d, disc_hard, clamped_by_node
+    best_c, best_d, clamped_by_node = _run_cut_fallback_loop(
+        fctx, False, post_caps, (cont_hard, disc_hard), force_mandatory_split=False,
+    )
+    if can_split and (best_d.optional_split_applied or clamped_by_node):
+        mand_res = _try_mandatory_split_fallback(fctx, merged_m)
+        if mand_res is not None:
+            mc, md, m_clamped = mand_res
+            decomp = sin.pctx.decomp
+            if (
+                best_d.optional_split_applied
+                or _mand_cap_overshoot(decomp, md, mand_post_caps)
+                < _mand_cap_overshoot(decomp, best_d, mand_post_caps) - 0.05
+            ):
+                return mc, md, disc_hard, m_clamped
+    return best_c, best_d, disc_hard, clamped_by_node
+
+
+def _build_post_headroom_bindings(
+    sin: _SolveInputs,
+    disc_res: DiscreteSolveResult,
+    hard_caps: Mapping[int, float],
+    mand_hard_caps: Mapping[int, float],
+    post_caps: Mapping[int, _PostHeadroomCutCap],
+    mand_post_caps: Mapping[int, _PostHeadroomCutCap],
+    *,
+    unconstrained_disc: DiscreteSolveResult | None = None,
+    clamped_by_node: Mapping[str, str] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Build per-cut post-fader headroom shift attribution for UI/popover transparency."""
+    if not sin.pctx.cfg.post_headroom_enabled:
+        return {}
+    use_mand = disc_res.optional_split_applied and bool(mand_post_caps)
+    active_post = mand_post_caps if use_mand else post_caps
+    active_hard = mand_hard_caps if use_mand else hard_caps
+    if not active_post:
+        return {}
+    clamped_nodes = clamped_by_node or {}
+    _in_map, out_map = _active_cut_maps(sin.pctx.decomp, use_mand)
+    clamped_by_cid: dict[int, str] = {}
+    for drv_nm, rsn in clamped_nodes.items():
+        if (dcid := out_map.get(drv_nm)) is not None:
+            clamped_by_cid.setdefault(dcid, rsn)
+    tol = max(sin.pctx.cfg.fader_step_db, 1.0) + 0.05
+    may_bind = bool(clamped_by_cid) or disc_res.optional_split_applied or any(
+        (ach := disc_res.cut_targets_db.get(cid)) is not None
+        and pinfo.cap_phi_db < active_hard.get(cid, float("inf")) - 1e-6
+        and ach >= pinfo.cap_phi_db - tol
+        for cid, pinfo in active_post.items()
+    )
+    ref_disc = unconstrained_disc
+    if ref_disc is None and may_bind:
+        _rc, rd = _run_solve_pass(sin, hard_caps, mand_hard_caps)
+        if rd.status == "verified":
+            ref_disc = rd
+    bindings: dict[str, dict[str, Any]] = {}
+    for cid, pinfo in sorted(active_post.items()):
+        achieved = disc_res.cut_targets_db.get(cid)
+        if achieved is None:
+            continue
+        uncon = _lookup_cut_potential_for_node(sin.pctx.decomp, ref_disc, pinfo.driver_node, achieved)
+        extra = norm_zero(round(achieved - uncon, 2))
+        is_clamped = cid in clamped_by_cid
+        bindings[f"C{cid}"] = {
+            "cap_db": round(float(sin.pctx.cfg.post_max_peak_db), 2),
+            "cap_phi_db": round(float(pinfo.cap_phi_db), 3),
+            "achieved_phi_db": round(float(achieved), 3),
+            "unconstrained_phi_db": round(float(uncon), 3),
+            "extra_shift_db": extra,
+            "driver_node": pinfo.driver_node,
+            "driver_raw_peak_db": round(float(pinfo.driver_raw_peak_db), 2),
+            "achieved_peak_db": round(float(pinfo.driver_raw_peak_db + achieved), 2),
+            "active": bool(extra <= -0.05 or is_clamped),
+            "clamped": is_clamped,
+            "clamped_reason": clamped_by_cid.get(cid, ""),
+        }
+    return bindings
+
+
 def _solve_continuous_and_discrete(
     pctx: _PlacementContext,
     coupled: list[CoupledNodeSpec],
@@ -1636,66 +2222,52 @@ def _solve_continuous_and_discrete(
     rt: _RoutedTrimsBundle,
     nodes: Mapping[str, SignalFlowNode],
     mand_pair: tuple[list[CoupledNodeSpec], list[DiscreteNodeSpec]] | None,
-) -> tuple[CoupledSolveResult, DiscreteSolveResult, PathIntervalReport, dict[str, tuple[float, float, bool, float]]]:
+) -> tuple[
+    CoupledSolveResult,
+    DiscreteSolveResult,
+    PathIntervalReport,
+    dict[str, tuple[float, float, bool, float]],
+    dict[str, dict[str, Any]],
+]:
     cut_anchors = _resolve_cut_anchors(pctx, rt, use_mandatory=False)
-    cut_caps = _collect_cut_caps(pctx, rt.terminal_trims, rt.stageable_trims, rt.main_in, rt.main_out, rt.down_gains, use_mandatory=False)
+    hard_caps = _collect_cut_caps(pctx, rt.terminal_trims, rt.stageable_trims, rt.main_in, rt.main_out, rt.down_gains, use_mandatory=False)
     mand_nodes = mand_pair[0] if mand_pair is not None else None
     mand_discrete = mand_pair[1] if mand_pair is not None else None
     mand_anchors = _resolve_cut_anchors(pctx, rt, use_mandatory=True) if mand_nodes is not None else {}
-    mand_caps = (
+    mand_hard_caps = (
         _collect_cut_caps(pctx, rt.terminal_trims, rt.stageable_trims, rt.main_in, rt.main_out, rt.down_gains, use_mandatory=True)
         if mand_nodes is not None else {}
     )
-    cont_res = solve_continuous_gain_plan(
-        coupled, cut_anchors=cut_anchors or None, output_caps_by_cut=cut_caps or None,
-        mandatory_nodes=mand_nodes, mandatory_cut_anchors=mand_anchors or None, mandatory_output_caps=mand_caps or None,
+    post_caps = _collect_post_headroom_cut_caps(pctx, rt, cut_anchors, use_mandatory=False)
+    mand_post_caps = (
+        _collect_post_headroom_cut_caps(pctx, rt, mand_anchors, use_mandatory=True)
+        if mand_nodes is not None else {}
     )
     order_set = set(pctx.order)
     routed_strict = tuple(
         g for g in pctx.cfg.strict_groups
         if all(m in order_set for m in g[1]) and (len(g) < 3 or not g[2] or g[2] in order_set)
     )
-    if cont_res.optional_split_applied and mand_discrete is not None:
-        m_disc = [replace(d, planned_relaxation_db=cont_res.node_relaxation_db.get(d.node_id)) for d in mand_discrete]
-        disc_res = solve_discrete_host_grid(
-            m_disc, rt.main_edges, leaves=rt.active_leaves, topological_order=pctx.order,
-            continuous_potentials=cont_res.cut_potentials_db,
-            mandatory_cut_anchors=mand_anchors or None, mandatory_output_caps=mand_caps or None,
-            already_mandatory_split=True, strict_groups=routed_strict, spread_limit_db=BALANCE_SPREAD_LIMIT_DB,
-        )
-    else:
-        pref_disc = (
-            [replace(d, planned_relaxation_db=cont_res.node_relaxation_db.get(d.node_id)) for d in discrete]
-            if cont_res.status in ("optimal_fast", "optimal_coupled") else discrete
-        )
-        disc_res = solve_discrete_host_grid(
-            pref_disc, rt.main_edges, leaves=rt.active_leaves, topological_order=pctx.order,
-            continuous_potentials=cont_res.cut_potentials_db,
-            cut_anchors=cut_anchors or None, output_caps_by_cut=cut_caps or None,
-            allow_optional_split=(mand_nodes is None),
-            strict_groups=routed_strict, spread_limit_db=BALANCE_SPREAD_LIMIT_DB,
-        )
-        if disc_res.status != "verified" and mand_nodes is not None and mand_discrete is not None:
-            cont_mand = solve_continuous_gain_plan(
-                mand_nodes, cut_anchors=mand_anchors or None, output_caps_by_cut=mand_caps or None,
-            )
-            m_pots = (
-                cont_mand.cut_potentials_db
-                if cont_mand.status in ("optimal_fast", "optimal_coupled")
-                else {d.mandatory_out_class: cont_res.cut_potentials_db.get(d.out_cut, 0.0) for d in discrete}
-            )
-            m_rel = cont_mand.node_relaxation_db if cont_mand.status in ("optimal_fast", "optimal_coupled") else cont_res.node_relaxation_db
-            m_disc = [replace(d, planned_relaxation_db=m_rel.get(d.node_id)) for d in mand_discrete]
-            disc_res = solve_discrete_host_grid(
-                m_disc, rt.main_edges, leaves=rt.active_leaves, topological_order=pctx.order,
-                continuous_potentials=m_pots,
-                mandatory_cut_anchors=mand_anchors or None, mandatory_output_caps=mand_caps or None,
-                already_mandatory_split=True, strict_groups=routed_strict, spread_limit_db=BALANCE_SPREAD_LIMIT_DB,
-            )
-            if cont_mand.status in ("optimal_fast", "optimal_coupled"):
-                cont_res = replace(cont_mand, optional_split_applied=True)
+    sin = _SolveInputs(pctx, coupled, discrete, rt, nodes, mand_nodes, mand_discrete, cut_anchors, mand_anchors, routed_strict)
+    merged_p, merged_m = _merge_cut_caps(hard_caps, post_caps), _merge_cut_caps(mand_hard_caps, mand_post_caps)
+    has_post = bool(post_caps or mand_post_caps)
+    cont_res, disc_res = _run_solve_pass(sin, merged_p, merged_m, allow_boost_shortfall=not has_post)
+    uncon_disc: DiscreteSolveResult | None = None
+    clamped_by_node: dict[str, str] = {}
+    if has_post and not _is_solve_ok(
+        cont_res, disc_res, forbid_boost_shortfall=True, max_bus_att=_bus_attenuation_ceilings(sin, None),
+    ):
+        fb = _apply_post_headroom_rail_fallback(sin, hard_caps, mand_hard_caps, post_caps, mand_post_caps)
+        if fb is not None:
+            cont_res, disc_res, uncon_disc, clamped_by_node = fb
+        else:
+            cont_res, disc_res = _run_solve_pass(sin, hard_caps, mand_hard_caps, allow_boost_shortfall=True)
     if pctx.cfg.lock_leaves and disc_res.status == "infeasible" and rt.stageable_trims:
         disc_res = _locked_leaf_clamped_fallback(pctx, discrete, rt, nodes)
+    bindings = _build_post_headroom_bindings(
+        sin, disc_res, hard_caps, mand_hard_caps, post_caps, mand_post_caps,
+        unconstrained_disc=uncon_disc, clamped_by_node=clamped_by_node,
+    )
     term_evals = _compute_terminal_decisions(pctx, disc_res, rt, nodes)
     deltas, exact_deltas = _build_path_deltas(pctx, disc_res, term_evals, rt)
     path_rep = validate_realized_path_intervals(
@@ -1703,7 +2275,7 @@ def _solve_continuous_and_discrete(
         strict_groups=pctx.cfg.strict_groups, exact_node_deltas=exact_deltas or None,
         spread_limit_db=BALANCE_SPREAD_LIMIT_DB,
     )
-    return cont_res, disc_res, path_rep, term_evals
+    return cont_res, disc_res, path_rep, term_evals, bindings
 
 
 def _active_routed_edges_and_leaves(
@@ -1914,6 +2486,7 @@ def _finalize_placement_outcome(
     labels: tuple[dict[str, str], dict[str, list[str]], set[str], set[str]],
     *,
     held_audible_leaves: list[str] | None = None,
+    post_headroom_bindings: Mapping[str, dict[str, Any]] | None = None,
 ) -> DagPlacementOutcome:
     cont_res, disc_res, path_rep = sol
     raw_dry_pk, raw_dry_tp, rr_red, max_sf, dry_tp_unv, unrounded_peaks = stamped
@@ -1952,6 +2525,9 @@ def _finalize_placement_outcome(
         cancellation_silent_nodes=[n for n, m in pctx.baseline.items() if m.is_cancellation_silent],
         stem_print_results=print_results, unrounded_node_peaks=unrounded_peaks,
         held_audible_leaves=held_list,
+        post_headroom_enabled=bool(pctx.cfg.post_headroom_enabled),
+        post_max_peak_db=round(float(pctx.cfg.post_max_peak_db), 2),
+        post_headroom_bindings={k: dict(v) for k, v in (post_headroom_bindings or {}).items()},
     )
 
 
@@ -1998,6 +2574,7 @@ def solve_dag_fader_placement(
     rt = _RoutedTrimsBundle(
         main_edges, main_in, main_out, active_leaves, stageable_trims, terminal_trims,
         down_gains, fader_only_faders, active_main_out_nodes,
+        frozenset(terminal_nodes), frozenset(post_terminal_nodes),
     )
     eff_leaf_gains = {k: _effective_leaf_baseline_and_bounds(k, v, pctx)[0] for k, v in baseline.items() if v.is_leaf and k in active_leaf_set}
     selected_leaves, auto_leaves = rank_leaf_outliers(
@@ -2008,7 +2585,9 @@ def solve_dag_fader_placement(
         pctx, stageable_trims, terminal_trims, main_in, down_gains, selected_leaves, auto_leaves, active_leaf_set,
     )
     mand_pair = _rekey_mandatory_with_proxy(coupled, discrete, decomp, canonical_leaf, ovr_buses)
-    cont_res, disc_res, path_rep, term_evals = _solve_continuous_and_discrete(pctx, coupled, discrete, rt, nodes, mand_pair)
+    cont_res, disc_res, path_rep, term_evals, ph_bindings = _solve_continuous_and_discrete(
+        pctx, coupled, discrete, rt, nodes, mand_pair,
+    )
     if cont_res.status == "infeasible" or disc_res.status != "verified":
         _record_trim_rail_clamps(
             nodes, baseline, stageable_trims, terminal_trims, disc_res.cut_targets_db, decomp,
@@ -2028,4 +2607,5 @@ def solve_dag_fader_placement(
         nodes, pctx, rt, (cont_res, disc_res, path_rep), stamped,
         (cut_labels, cut_members, selected_leaves, active_leaf_set),
         held_audible_leaves=held_audible,
+        post_headroom_bindings=ph_bindings,
     )

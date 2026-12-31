@@ -1478,6 +1478,47 @@ class _V13DispatchOpts:
     leaf_file_signatures: Mapping[str, tuple[str, int, int] | None] | None = None
 
 
+def _build_v13_placement_extras(
+    out: Any,
+    sd: Any,
+    leaf_metadata: Mapping[str, Mapping[str, Any]] | None,
+) -> dict[str, Any]:
+    return {
+        "feasible": out.feasible, "max_balance_spread_db": out.path_report.max_spread_db,
+        "dry_output_verified": out.dry_output_verified,
+        "dry_output_peak_db": out.dry_output_peak_db, "dry_output_true_peak_db": out.dry_output_true_peak_db,
+        "true_peak_unverified": out.true_peak_unverified, "ride_room_reduced": out.ride_room_reduced,
+        "max_ride_room_shortfall_db": out.max_ride_room_shortfall_db,
+        "reduced_allowance_disclosed": out.reduced_allowance_disclosed,
+        "optional_cuts_split": out.optional_cuts_split,
+        "cut_potentials": out.cut_potentials, "cut_labels": out.cut_labels,
+        "taper_health": out.taper_health,
+        "post_headroom_enabled": out.post_headroom_enabled,
+        "post_max_peak_db": out.post_max_peak_db,
+        "post_headroom_bindings": out.post_headroom_bindings,
+        "path_witnesses": {nm: {"min_path": list(w[0]), "max_path": list(w[1])} for nm, w in out.path_report.witness_paths.items()},
+        "conflict_diagnostics": list(out.conflict_diagnostics),
+        "cancellation_silent_nodes": list(out.cancellation_silent_nodes),
+        "stem_print_results": list(out.stem_print_results),
+        "strict_group_results": list(out.strict_group_results),
+        "dry_null_results": list(out.dry_null_results),
+        "has_neutral_leaf_metadata": any(
+            bool(m.get("has_intrinsic", "intrinsic_gain_db" in m)) for m in (leaf_metadata or {}).values()
+        ),
+        "streaming_diagnostics": (
+            {
+                "block_frames": sd.block_frames, "max_working_bytes": sd.max_working_bytes,
+                "effective_workers": sd.effective_workers,
+                "peak_live_blocks": sd.peak_live_blocks, "peak_working_bytes": sd.peak_working_bytes,
+                "total_frames_processed": sd.total_frames_processed,
+                "replay_count": sd.replay_count, "budget_exceeded": sd.budget_exceeded,
+                "meter_version": sd.meter_version,
+            }
+            if sd is not None else None
+        ),
+    }
+
+
 def _run_v13_dispatch(
     ctx: _SolverContext,
     edges: list[SignalFlowEdge],
@@ -1516,42 +1557,14 @@ def _run_v13_dispatch(
     )
     res = run_v13_signal_flow(runner_in)
     out = res.outcome
-    sd = res.streaming_diagnostics
-    extras: dict[str, Any] = {
-        "feasible": out.feasible, "max_balance_spread_db": out.path_report.max_spread_db,
-        "dry_output_verified": out.dry_output_verified,
-        "dry_output_peak_db": out.dry_output_peak_db, "dry_output_true_peak_db": out.dry_output_true_peak_db,
-        "true_peak_unverified": out.true_peak_unverified, "ride_room_reduced": out.ride_room_reduced,
-        "max_ride_room_shortfall_db": out.max_ride_room_shortfall_db,
-        "reduced_allowance_disclosed": out.reduced_allowance_disclosed,
-        "optional_cuts_split": out.optional_cuts_split,
-        "cut_potentials": out.cut_potentials, "cut_labels": out.cut_labels,
-        "taper_health": out.taper_health,
-        "path_witnesses": {nm: {"min_path": list(w[0]), "max_path": list(w[1])} for nm, w in out.path_report.witness_paths.items()},
-        "conflict_diagnostics": list(out.conflict_diagnostics),
-        "cancellation_silent_nodes": list(out.cancellation_silent_nodes),
-        "stem_print_results": list(out.stem_print_results),
-        "strict_group_results": list(out.strict_group_results),
-        "dry_null_results": list(out.dry_null_results),
-        "has_neutral_leaf_metadata": any(
-            bool(m.get("has_intrinsic", "intrinsic_gain_db" in m)) for m in (v13_opts.leaf_metadata or {}).values()
-        ),
-        "streaming_diagnostics": (
-            {
-                "block_frames": sd.block_frames, "max_working_bytes": sd.max_working_bytes,
-                "effective_workers": sd.effective_workers,
-                "peak_live_blocks": sd.peak_live_blocks, "peak_working_bytes": sd.peak_working_bytes,
-                "total_frames_processed": sd.total_frames_processed,
-                "replay_count": sd.replay_count, "budget_exceeded": sd.budget_exceeded,
-                "meter_version": sd.meter_version,
-            }
-            if sd is not None else None
-        ),
-    }
+    extras = _build_v13_placement_extras(out, res.streaming_diagnostics, v13_opts.leaf_metadata)
     gmeta: dict[str, Any] = {
         "cut_potentials": out.cut_potentials, "cut_labels": out.cut_labels,
         "cut_members": out.cut_members, "optional_cuts_split": out.optional_cuts_split,
         "headroom_mode": p_cfg.headroom_mode, "strict_bus_relaxation": p_cfg.strict_bus_relaxation,
+        "post_headroom_enabled": out.post_headroom_enabled,
+        "post_max_peak_db": out.post_max_peak_db,
+        "post_headroom_bindings": out.post_headroom_bindings,
     }
     return nodes, out.leaf_cut_shift_db, res.had_missing_leaf, extras, gmeta
 
@@ -1571,10 +1584,19 @@ def _assemble_graph(
         passes = 1
     else:
         nodes, leaf_shift_db, passes, had_missing = _solve_with_convergence(ctx)
+        raw_pm = cfg.get("fader_post_max_peak_db", -1.0)
+        try:
+            pm_f = float(raw_pm)
+        except (TypeError, ValueError):
+            pm_f = -1.0
+        pm_clamped = max(-24.0, min(0.0, pm_f)) if math.isfinite(pm_f) else -1.0
         extras, gmeta = {}, {
             "cut_potentials": {}, "cut_labels": {}, "cut_members": {}, "optional_cuts_split": False,
             "headroom_mode": normalize_headroom_mode(cfg.get("fader_headroom_mode", HEADROOM_MODE_AUTO_BALANCED)),
             "strict_bus_relaxation": bool(cfg.get("fader_strict_bus_relaxation", False)),
+            "post_headroom_enabled": bool(cfg.get("fader_post_headroom_enabled", True)),
+            "post_max_peak_db": pm_clamped,
+            "post_headroom_bindings": {},
         }
     blocked = {name: n.slot_a_blocked_error for name, n in nodes.items() if n.slot_a_blocked_error}
     val_rep = validate_signal_flow_balance(
@@ -1591,6 +1613,9 @@ def _assemble_graph(
         cut_members=gmeta["cut_members"], optional_cuts_split=bool(gmeta["optional_cuts_split"]),
         solver_mode=solver_mode, headroom_mode=str(gmeta["headroom_mode"]),
         strict_bus_relaxation=bool(gmeta["strict_bus_relaxation"]),
+        post_headroom_enabled=bool(gmeta["post_headroom_enabled"]),
+        post_max_peak_db=float(gmeta["post_max_peak_db"]),
+        post_headroom_bindings=dict(gmeta["post_headroom_bindings"]),
         bus_outlier_overrides=dict(v13_opts.bus_outlier_overrides),
     )
     return graph, had_missing

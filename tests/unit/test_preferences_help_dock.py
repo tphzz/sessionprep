@@ -286,14 +286,14 @@ def test_help_dock_wraps_long_default_pills_without_horizontal_overflow(qapp):
     from sessionprepgui.prefs.studiopro_prefs import _STUDIOPRO_TEMPLATES_SPEC
 
     cfg = build_defaults()
-    dlg = PreferencesDialog(cfg, initial_preset_section="analysis")
+    dlg = PreferencesDialog(cfg, initial_preset_section="gain_staging")
     try:
         dlg.resize(1280, 760)
         dlg.show()
         _settle(qapp)
 
-        analysis_fields = dict(dlg._cfg_widgets["analysis"])
-        rebalance_combo = analysis_fields["fader_rebalance_mode"]
+        gs_fields = dict(dlg._cfg_widgets["gain_staging"])
+        rebalance_combo = gs_fields["fader_rebalance_mode"]
         rebalance_combo._param_help_button.click()
         _settle(qapp)
 

@@ -207,9 +207,10 @@ def test_preferences_exposes_all_6_dawproject_params_and_preserves_widgets():
                 assert spec.key in keys
         assert "dawproject" in dlg._cfg_daw_custom_widgets
         nav_labels = [item.text(0) for item in dlg._preset_items.values()]
+        assert "Gain Staging" in nav_labels
         assert "DAWproject" in nav_labels
         assert "Subsonic Content" in nav_labels
-        assert "Corrective processing" in nav_labels
+        assert "Corrective Processing" in nav_labels
     finally:
         dispose_window(dlg)
 

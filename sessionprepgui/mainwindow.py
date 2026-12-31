@@ -81,6 +81,33 @@ def _window_state_text(state: Any) -> str:
     return f"{state} ({value})"
 
 
+_V14_POST_HEADROOM_PRESET_KEYS = ("fader_post_headroom_enabled", "fader_post_max_peak_db")
+_LEGACY_REBALANCE_PRESET_KEYS = (
+    "fader_headroom_mode",
+    "fader_headroom_db",
+    "fader_post_headroom_enabled",
+    "fader_post_max_peak_db",
+    "fader_rebalance_mode",
+    "fader_outlier_headroom_db",
+    "fader_rebalance_outlier_relax",
+    "fader_strict_bus_relaxation",
+)
+
+
+def _preset_analysis_invalidates_legacy_baseline(
+    token: str | None,
+    old_analysis: dict[str, Any],
+    new_analysis: dict[str, Any],
+) -> bool:
+    """Return True when a Preferences preset edit should clear the recalled legacy rebalance baseline."""
+    if token is None:
+        return False
+    from .session.io import LEGACY_V13_NO_POST_CAP_BASELINE
+
+    keys = _V14_POST_HEADROOM_PRESET_KEYS if token == LEGACY_V13_NO_POST_CAP_BASELINE else _LEGACY_REBALANCE_PRESET_KEYS
+    return any(new_analysis.get(k) != old_analysis.get(k) for k in keys)
+
+
 class _CurrentPageTabWidget(QTabWidget):
     """Tab widget whose minimum hints are based on the active page."""
 
@@ -1481,20 +1508,12 @@ class SessionPrepWindow(QMainWindow):
         if self._state.session is not None:
             name = dlg.preset_name_after_save(self._state.active_config_preset_name)
             self._state.active_config_preset_name = self._state.existing_config_preset_name(name)
-            if self._state.rebalance_baseline_token is not None:
-                new_preset_analysis = self._state.active_preset().get("analysis", {})
-                if any(
-                    new_preset_analysis.get(k) != old_preset_analysis.get(k)
-                    for k in (
-                        "fader_headroom_mode",
-                        "fader_headroom_db",
-                        "fader_rebalance_mode",
-                        "fader_outlier_headroom_db",
-                        "fader_rebalance_outlier_relax",
-                        "fader_strict_bus_relaxation",
-                    )
-                ):
-                    self._state.set_legacy_rebalance_baseline(None)
+            if _preset_analysis_invalidates_legacy_baseline(
+                self._state.rebalance_baseline_token,
+                old_preset_analysis,
+                self._state.active_preset().get("analysis", {}),
+            ):
+                self._state.set_legacy_rebalance_baseline(None)
         else:
             self._state.active_config_preset_name = self._state.default_config_preset_name()
             self._state.gain_staging_mode = self._state.default_gain_staging_mode()

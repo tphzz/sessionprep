@@ -54,6 +54,10 @@ _REBALANCE_DATA_KEYS: tuple[str, ...] = (
     "rebalance_auto_outlier",
     "outlier_relaxed_db",
     "gain_db_before_outlier_relax",
+    "post_headroom_extra_shift_db",
+    "post_headroom_driver",
+    "post_max_peak_db",
+    "post_headroom_clamped",
 )
 
 _P95_MIN_UNITS = 8
@@ -78,6 +82,8 @@ class _RebalanceOptions:
     strict_bus_relaxation: bool
     solver_mode: str
     anchor: str | None
+    post_headroom_enabled: bool = True
+    post_max_peak_db: float = -1.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -386,6 +392,8 @@ def _apply_named_anchor(
         headroom_db=band.headroom_eff,
         target_max_fader_db=band.t_bulk,
         outlier_fader_cap_db=band.t_out,
+        post_headroom_enabled=opts.post_headroom_enabled,
+        post_max_peak_db=round(float(opts.post_max_peak_db), 2),
     )
 
 
@@ -447,6 +455,8 @@ def _apply_unshifted_rebalance(
         comfort_band_pct=th.comfort_band_pct,
         comfort_band_low_db=th.comfort_low_db,
         comfort_band_high_db=th.comfort_high_db,
+        post_headroom_enabled=opts.post_headroom_enabled,
+        post_max_peak_db=round(float(opts.post_max_peak_db), 2),
     )
 
 
@@ -610,6 +620,98 @@ def _rebalance_legacy(
         comfort_band_pct=th.comfort_band_pct, comfort_band_low_db=th.comfort_low_db,
         comfort_band_high_db=th.comfort_high_db,
         taper_health_unit_count=len(bulk_faders),
+        post_headroom_enabled=False,
+        post_max_peak_db=round(float(opts.post_max_peak_db), 2),
+    )
+
+
+def _compute_phase2_post_headroom_cap(
+    units: list[_LogicalGainUnit],
+    opts: _RebalanceOptions,
+) -> tuple[float, str | None, float | None]:
+    """Return ``(cap_shift_db, driver_filename, driver_raw_peak_db)`` across all active units (incl. outliers)."""
+    if not opts.post_headroom_enabled or not math.isfinite(opts.post_max_peak_db):
+        return math.inf, None, None
+    cap_shift = math.inf
+    driver_name: str | None = None
+    driver_peak: float | None = None
+    for u in units:
+        for trk, res in u.members:
+            det_pk = _finite_or_none(res.data.get("detected_peak_db"))
+            if det_pk is None:
+                continue
+            cand = opts.post_max_peak_db - det_pk
+            if (
+                cand < cap_shift - 1e-12
+                or (
+                    abs(cand - cap_shift) <= 1e-12
+                    and (driver_name is None or trk.filename.lower() < driver_name.lower())
+                )
+            ):
+                cap_shift = cand
+                driver_name = trk.filename
+                driver_peak = det_pk
+    return cap_shift, driver_name, driver_peak
+
+
+@dataclass(frozen=True, slots=True)
+class _V13ShiftSolve:
+    signed_shift: float
+    interval_feasible: bool
+    post_active: bool
+    extra_shift_db: float
+    post_driver: str | None
+    post_driver_peak_db: float | None
+    post_clamped: bool
+
+
+def _solve_v13_shift_interval(
+    units: list[_LogicalGainUnit],
+    scoring_units: list[ScoringUnit],
+    r_max_by_unit: Mapping[str, float],
+    cap_by_unit: Mapping[str, float],
+    session: SessionContext,
+    opts: _RebalanceOptions,
+    band: _RebalanceBand,
+) -> _V13ShiftSolve:
+    fader_floor = _finite_float(session.config.get("_fader_floor_db"), -136.0)
+    k_lower = max(fader_floor - u.raw_fader_db for u in units)
+    k_output_cap = math.inf
+    for u in units:
+        for _trk, res in u.members:
+            det_pk = _finite_or_none(res.data.get("detected_peak_db"))
+            if det_pk is not None:
+                k_output_cap = min(k_output_cap, max(0.0, _RELAX_ABS_PEAK_CEILING_DB - det_pk))
+            src_tp = _finite_or_none(res.data.get("source_true_peak_db"))
+            if src_tp is not None:
+                k_output_cap = min(k_output_cap, max(0.0, _RELAX_TRUE_PEAK_CEILING_DBTP - src_tp))
+    k_upper_pref = min(cap_by_unit[u.unit_id] + r_max_by_unit[u.unit_id] - u.raw_fader_db for u in units)
+    k_upper_base = min(k_upper_pref, k_output_cap)
+    if k_lower > k_upper_base:
+        k_upper_phys = min(band.ceiling_eff + r_max_by_unit[u.unit_id] - u.raw_fader_db for u in units)
+        k_upper_base = min(k_upper_phys, k_output_cap)
+    k_post_cap, post_driver, post_driver_pk = _compute_phase2_post_headroom_cap(units, opts)
+    post_clamped = math.isfinite(k_post_cap) and (k_post_cap < k_lower - 1e-6)
+    k_upper = min(k_upper_base, max(k_lower, k_post_cap)) if math.isfinite(k_post_cap) else k_upper_base
+    interval_feasible = k_lower <= k_upper + 1e-9
+    extra_shift = 0.0
+    if interval_feasible:
+        sol = solve_cut_taper_potential(scoring_units, lower_bound=k_lower, upper_bound=max(k_lower, k_upper))
+        signed_shift = sol.potential_db + 0.0
+        if math.isfinite(k_post_cap) and k_post_cap < k_upper_base - 1e-6:
+            uncon_sol = solve_cut_taper_potential(scoring_units, lower_bound=k_lower, upper_bound=max(k_lower, k_upper_base))
+            extra_shift = round((signed_shift - uncon_sol.potential_db) + 0.0, 2)
+    else:
+        signed_shift = 0.0
+    post_active = bool(opts.post_headroom_enabled and (extra_shift <= -0.05 or post_clamped))
+    return _V13ShiftSolve(
+        signed_shift=signed_shift,
+        interval_feasible=interval_feasible,
+        post_active=post_active,
+        extra_shift_db=extra_shift,
+        post_driver=post_driver if post_active else None,
+        post_driver_peak_db=round(post_driver_pk, 2) if (post_active and post_driver_pk is not None) else None,
+        post_clamped=post_clamped,
     )
 
 
@@ -642,41 +744,27 @@ def _rebalance_v13(
         r_max_by_unit[u.unit_id] = r_cand
         cap_by_unit[u.unit_id] = (band.t_out_relax if r_cand > 1e-9 else band.t_out) if is_out else band.t_bulk
 
-    fader_floor = _finite_float(session.config.get("_fader_floor_db"), -136.0)
-    k_lower = max(fader_floor - u.raw_fader_db for u in units)
-    k_output_cap = math.inf
-    # Never shift a bank upward past the dry-output safety ceiling (-2 dBFS / -1 dBTP)
-    for u in units:
-        for _trk, res in u.members:
-            det_pk = _finite_or_none(res.data.get("detected_peak_db"))
-            if det_pk is not None:
-                k_output_cap = min(k_output_cap, max(0.0, _RELAX_ABS_PEAK_CEILING_DB - det_pk))
-            src_tp = _finite_or_none(res.data.get("source_true_peak_db"))
-            if src_tp is not None:
-                k_output_cap = min(k_output_cap, max(0.0, _RELAX_TRUE_PEAK_CEILING_DBTP - src_tp))
-    k_upper_pref = min(cap_by_unit[u.unit_id] + r_max_by_unit[u.unit_id] - u.raw_fader_db for u in units)
-    k_upper = min(k_upper_pref, k_output_cap)
-    if k_lower > k_upper:
-        # Ride room infeasible for extreme spread: relax preferred target to physical ceiling while retaining output cap
-        k_upper_phys = min(band.ceiling_eff + r_max_by_unit[u.unit_id] - u.raw_fader_db for u in units)
-        k_upper = min(k_upper_phys, k_output_cap)
-    interval_feasible = k_lower <= k_upper + 1e-9
-    if interval_feasible:
-        sol = solve_cut_taper_potential(scoring_units, lower_bound=k_lower, upper_bound=max(k_lower, k_upper))
-        signed_shift = sol.potential_db + 0.0
-    else:
-        signed_shift = 0.0
+    sv = _solve_v13_shift_interval(units, scoring_units, r_max_by_unit, cap_by_unit, session, opts, band)
     outlier_tracks, relaxed_tracks, bulk_faders = _apply_unit_shifts_and_relaxation(
         units, is_outlier_map, auto_outliers, r_max_by_unit, cap_by_unit, opts,
-        signed_shift=signed_shift, normal_target_db=band.t_bulk, v13_badge_rule=True,
+        signed_shift=sv.signed_shift, normal_target_db=band.t_bulk, v13_badge_rule=True,
     )
+    if sv.post_active or sv.post_clamped:
+        for u in units:
+            for _, res in u.members:
+                res.data["post_headroom_extra_shift_db"] = sv.extra_shift_db
+                res.data["post_headroom_driver"] = sv.post_driver
+                res.data["post_max_peak_db"] = round(float(opts.post_max_peak_db), 2)
+                res.data["post_headroom_clamped"] = sv.post_clamped
     drivers = _select_driver_tracks(
-        units, bulk_units, r_max_by_unit, cap_by_unit, signed_shift=signed_shift, t_bulk=band.t_bulk,
+        units, bulk_units, r_max_by_unit, cap_by_unit, signed_shift=sv.signed_shift, t_bulk=band.t_bulk,
     )
-    th_faders = bulk_faders if bulk_faders else [u.raw_fader_db + signed_shift for u in units]
+    if sv.post_active and sv.post_driver and not drivers:
+        drivers = (sv.post_driver,)
+    th_faders = bulk_faders if bulk_faders else [u.raw_fader_db + sv.signed_shift for u in units]
     th = _compute_taper_health(th_faders, comfort_high_db=band.t_bulk)
     return GainStagingSummary(
-        fader_rebalance_shift=signed_shift, anchor_offset=0.0, balance_preserved=interval_feasible,
+        fader_rebalance_shift=sv.signed_shift, anchor_offset=0.0, balance_preserved=sv.interval_feasible,
         gain_staging_enabled=True, headroom_mode=opts.headroom_mode, rebalance_mode=opts.rebalance_mode,
         outlier_relax_enabled=opts.outlier_relax_enabled, strict_bus_relaxation=opts.strict_bus_relaxation,
         solver_mode=opts.solver_mode, outlier_headroom_db=band.outlier_hr_eff,
@@ -689,6 +777,13 @@ def _rebalance_v13(
         comfort_band_high_db=th.comfort_high_db,
         taper_health_unit_count=len(th_faders),
         reduced_allowance_disclosed=reduced_allowance_disclosed,
+        post_headroom_enabled=opts.post_headroom_enabled,
+        post_max_peak_db=round(float(opts.post_max_peak_db), 2),
+        post_headroom_active=sv.post_active,
+        post_headroom_extra_shift_db=sv.extra_shift_db,
+        post_headroom_driver=sv.post_driver,
+        post_headroom_driver_peak_db=sv.post_driver_peak_db,
+        post_headroom_clamped=sv.post_clamped,
     )
 
 
@@ -740,11 +835,14 @@ def _apply_off_mode_for_processor(
         if proc_id == "bimodal_normalize":
             result.data["rms_anchor_active"] = False
             update_post_gain_metrics(result, track, 0.0, allow_disk_reload=allow_disk_reload)
+    raw_pm = _finite_float(session.config.get("fader_post_max_peak_db"), -1.0)
     session.gain_staging[proc_id] = GainStagingSummary(
         fader_rebalance_shift=0.0,
         anchor_offset=0.0,
         balance_preserved=False,
         gain_staging_enabled=False,
+        post_headroom_enabled=bool(session.config.get("fader_post_headroom_enabled", True)),
+        post_max_peak_db=round(max(-24.0, min(0.0, raw_pm)), 2),
     )
     session.config[f"_fader_rebalance_{proc_id}"] = 0.0
     session.config[f"_anchor_offset_{proc_id}"] = 0.0
@@ -823,6 +921,8 @@ def _resolve_apply_options(
     raw_out_hr = overrides.get("outlier_headroom_db")
     raw_relax = overrides.get("allow_outlier_relax")
     raw_strict = overrides.get("strict_bus_relaxation")
+    raw_post_en = overrides.get("post_headroom_enabled")
+    raw_post_pk = overrides.get("post_max_peak_db")
     return _RebalanceOptions(
         proc_id=proc_id,
         ceiling=ceiling,
@@ -847,6 +947,21 @@ def _resolve_apply_options(
         ),
         solver_mode=eff_solver,
         anchor=anchor,
+        post_headroom_enabled=bool(
+            session.config.get("fader_post_headroom_enabled", True)
+            if raw_post_en is None else raw_post_en
+        ),
+        post_max_peak_db=max(
+            -24.0,
+            min(
+                0.0,
+                _finite_float(
+                    session.config.get("fader_post_max_peak_db", -1.0)
+                    if raw_post_pk is None else raw_post_pk,
+                    -1.0,
+                ),
+            ),
+        ),
     )
 
 
@@ -861,6 +976,8 @@ def apply_group_gains(
     outlier_headroom_db: float | None = None,
     allow_outlier_relax: bool | None = None,
     strict_bus_relaxation: bool | None = None,
+    post_headroom_enabled: bool | None = None,
+    post_max_peak_db: float | None = None,
     solver_mode: str | None = None,
     allow_disk_reload: bool = True,
 ) -> None:
@@ -880,6 +997,8 @@ def apply_group_gains(
         "outlier_headroom_db": outlier_headroom_db,
         "allow_outlier_relax": allow_outlier_relax,
         "strict_bus_relaxation": strict_bus_relaxation,
+        "post_headroom_enabled": post_headroom_enabled,
+        "post_max_peak_db": post_max_peak_db,
         "solver_mode": solver_mode,
     }
     for proc in session.processors:
@@ -902,6 +1021,8 @@ def apply_group_gains(
                 outlier_headroom_db=max(0.0, opts.outlier_headroom_db),
                 fader_ceiling_db=max(0.0, opts.ceiling),
                 headroom_db=max(0.0, _finite_float(headroom_db, 0.0)),
+                post_headroom_enabled=opts.post_headroom_enabled,
+                post_max_peak_db=round(float(opts.post_max_peak_db), 2),
             )
         session.gain_staging[proc.id] = summary
         session.config[f"_fader_rebalance_{proc.id}"] = summary.fader_rebalance_shift

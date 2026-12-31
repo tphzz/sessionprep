@@ -665,6 +665,7 @@ class CoupledSolveResult:
     total_ride_room_excess_db: float = 0.0
     used_coupled_fallback: bool = False
     optional_split_applied: bool = False
+    used_boost_shortfall: bool = False
     conflict_detail: str = ""
 
 
@@ -1403,6 +1404,7 @@ def _extract_coupled_solution(
             fdr_map[nd.node_id] = (
                 nd.fixed_fader_db if nd.fixed_fader_db is not None else (nd.raw_fader_db + y_out - r_val + s_val)
             )
+    used_sf = any(z_opt[idx] > _FEAS_TOL for idx in model.shortfall_idx.values())
     return CoupledSolveResult(
         status="optimal_coupled",
         cut_potentials_db=potentials,
@@ -1413,6 +1415,7 @@ def _extract_coupled_solution(
         total_ride_room_excess_db=max(0.0, min_excess),
         used_coupled_fallback=True,
         optional_split_applied=optional_split_applied,
+        used_boost_shortfall=used_sf,
     )
 
 
@@ -1504,6 +1507,7 @@ def solve_continuous_gain_plan(
     mandatory_nodes: Sequence[CoupledNodeSpec] | None = None,
     mandatory_cut_anchors: Mapping[int, float] | None = None,
     mandatory_output_caps: Mapping[int, float] | None = None,
+    allow_boost_shortfall: bool = True,
 ) -> CoupledSolveResult:
     """Solve continuous cut potentials via fast scalar path, falling back to coupled KKT and optional split."""
     anchors = dict(cut_anchors) if cut_anchors else {}
@@ -1527,6 +1531,9 @@ def solve_continuous_gain_plan(
         )
         if mand_res.status != "infeasible":
             return mand_res
+
+    if not allow_boost_shortfall:
+        return coupled
 
     # Last-resort fallback (only after strict preferred & mandatory splits both prove hard-infeasible):
     # allow nonnegative bus pre-gain shortfall s_v >= 0 (e.g., Pro Tools +12 dB Trim boost-rail saturation or fader floor).

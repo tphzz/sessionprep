@@ -508,6 +508,13 @@ class GainStagingSummary:
     comfort_band_high_db: float = 2.4
     taper_health_unit_count: int = 0
     reduced_allowance_disclosed: bool = False
+    post_headroom_enabled: bool = True
+    post_max_peak_db: float = -1.0
+    post_headroom_active: bool = False
+    post_headroom_extra_shift_db: float = 0.0
+    post_headroom_driver: str | None = None
+    post_headroom_driver_peak_db: float | None = None
+    post_headroom_clamped: bool = False
 
 
 @dataclass

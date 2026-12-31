@@ -302,6 +302,62 @@ def _report_signal_flow_verification_lines(session: SessionContext) -> list[str]
     return lines
 
 
+def _safe_post_max_peak_db(raw: Any) -> float:
+    if isinstance(raw, bool):
+        return -1.0
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return -1.0
+    return round(max(-24.0, min(0.0, val)), 2) if math.isfinite(val) else -1.0
+
+
+def _effective_post_headroom_report_fields(
+    session: SessionContext,
+    config: dict[str, Any],
+) -> tuple[bool, float]:
+    gs = session.gain_staging.get("bimodal_normalize")
+    if gs is not None:
+        return bool(gs.post_headroom_enabled), _safe_post_max_peak_db(gs.post_max_peak_db)
+    return (
+        bool(config.get("fader_post_headroom_enabled", True)),
+        _safe_post_max_peak_db(config.get("fader_post_max_peak_db", -1.0)),
+    )
+
+
+def _post_headroom_json_summary(session: SessionContext) -> dict[str, Any] | None:
+    gs = session.gain_staging.get("bimodal_normalize")
+    if gs is None or not (gs.post_headroom_active or gs.post_headroom_clamped):
+        return None
+    return {
+        "active": bool(gs.post_headroom_active),
+        "max_peak_db": _safe_post_max_peak_db(gs.post_max_peak_db),
+        "extra_shift_db": round(float(gs.post_headroom_extra_shift_db), 2),
+        "driver": gs.post_headroom_driver,
+        "driver_peak_db": (
+            round(float(gs.post_headroom_driver_peak_db), 2)
+            if gs.post_headroom_driver_peak_db is not None and math.isfinite(gs.post_headroom_driver_peak_db)
+            else None
+        ),
+        "clamped": bool(gs.post_headroom_clamped),
+    }
+
+
+def _format_post_headroom_text(session: SessionContext, post_hr_en: bool, post_max_pk: float) -> str:
+    if not post_hr_en:
+        return "off"
+    gs = session.gain_staging.get("bimodal_normalize")
+    base = f"<= {post_max_pk:+.1f} dBFS"
+    if gs is None:
+        return base
+    if gs.post_headroom_clamped:
+        return f"{base} (rail-limited)"
+    if gs.post_headroom_active and gs.post_headroom_extra_shift_db <= -0.05:
+        drv = f", driven by {gs.post_headroom_driver}" if gs.post_headroom_driver else ""
+        return f"{base} ({gs.post_headroom_extra_shift_db:+.1f} dB extra shift{drv})"
+    return base
+
+
 def generate_report(
     session: SessionContext,
     config: dict[str, Any],
@@ -313,6 +369,8 @@ def generate_report(
     timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     outcomes = _processing_outcomes(session)
     reb_hm, reb_mode, reb_hr, reb_out_hr, reb_relax, reb_strict_bus, _solver = _effective_rebalance_report_fields(session, config)
+    post_hr_en, post_max_pk = _effective_post_headroom_report_fields(session, config)
+    post_hr_txt = _format_post_headroom_text(session, post_hr_en, post_max_pk)
     th = _taper_health_json(session)
     th_line = (
         f"Taper Health ({th['unit_count']} units): Med {th['median_fader_db']:+.1f} dB | "
@@ -332,6 +390,7 @@ def generate_report(
         f"Fader Rebalance: {str(reb_mode).upper()} | "
         f"Profile: {reb_hm} | "
         f"Headroom: {reb_hr} dB | "
+        f"Post-Fader Headroom: {post_hr_txt} | "
         f"Outlier Headroom: {reb_out_hr} dB | "
         f"Outlier Peak Relax: {'on' if reb_relax else 'off'}"
         + (" | Strict Bus Protection: on" if reb_strict_bus else ""),
@@ -380,6 +439,7 @@ def _json_session_config(
     reb_hm, reb_mode, reb_hr, reb_out_hr, reb_relax, reb_strict_bus, reb_solver = _effective_rebalance_report_fields(
         session, config,
     )
+    post_hr_en, post_max_pk = _effective_post_headroom_report_fields(session, config)
     return {
         "target_rms": config.get("target_rms", -18.0),
         "target_peak": config.get("target_peak", -6.0),
@@ -395,6 +455,8 @@ def _json_session_config(
         "gain_staging_mode": session.effective_gain_staging_mode(),
         "fader_headroom_mode": str(reb_hm),
         "fader_headroom_db": reb_hr,
+        "fader_post_headroom_enabled": bool(post_hr_en),
+        "fader_post_max_peak_db": post_max_pk,
         "fader_rebalance_mode": str(reb_mode),
         "fader_outlier_headroom_db": reb_out_hr,
         "fader_rebalance_outlier_relax": bool(reb_relax),
@@ -413,6 +475,7 @@ def save_json(
     source_dir = config.get("_source_dir", "")
     outcomes = _processing_outcomes(session)
     taper_health = _taper_health_json(session)
+    post_hr_summary = _post_headroom_json_summary(session)
     tracks_data: list[dict[str, Any]] = []
     data: dict[str, Any] = {
         "schema_version": "3.0",
@@ -422,6 +485,7 @@ def save_json(
             "warnings": warnings,
             "config": _json_session_config(session, config),
             **({"taper_health": taper_health} if taper_health is not None else {}),
+            **({"post_headroom": post_hr_summary} if post_hr_summary is not None else {}),
         },
         "tracks": tracks_data,
     }

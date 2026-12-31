@@ -584,7 +584,8 @@ def evaluate_musical_strategies(
     m_med = _summarize_faders("Median-Centered + Clamp", raw_gains, [f + shift_med for f in raw_faders], ceiling_db=ceiling_db, sweet_hi_db=t_bulk)
 
     # 6. SessionPrep v13 (actual production PeakCappedRms + Huber asymmetric centering + P95 + bounded outlier relaxation)
-    #    Evaluated with the EXACT SAME sweet-spot window [-6 dB, +T_bulk] as every naive baseline (strictly apples-to-apples).
+    #    Evaluated with post_headroom_enabled=False so Huber, Median, Mean, and P100 share the exact same polytope,
+    #    and on the EXACT SAME sweet-spot window [-6 dB, +T_bulk] as every naive baseline (strictly apples-to-apples).
     tracks: list[TrackContext] = []
     for s, g_db in zip(scenario.stems, raw_gains):
         tc = TrackContext(f"{s.name}.wav", f"/bench/{s.name}.wav", None, 48000, 2, 48000, "24", "PCM_24", 1.0, status="OK")
@@ -602,6 +603,7 @@ def evaluate_musical_strategies(
         "_fader_ceiling_db": ceiling_db,
         "target_peak": target_peak_db, "target_rms": target_rms_db,
         "fader_headroom_mode": HEADROOM_MODE_AUTO_BALANCED,
+        "fader_post_headroom_enabled": False,
         "fader_rebalance_mode": FADER_REBALANCE_P95,
         "fader_rebalance_outlier_relax": True,
     }
@@ -641,6 +643,7 @@ def _run_v13_track_bank(
         "_fader_ceiling_db": ceiling_db,
         "target_peak": target_peak_db, "target_rms": target_rms_db,
         "fader_headroom_mode": HEADROOM_MODE_AUTO_BALANCED,
+        "fader_post_headroom_enabled": False,
         "fader_rebalance_mode": rebalance_mode,
         "fader_rebalance_outlier_relax": relax_enabled,
     }
@@ -894,6 +897,7 @@ def evaluate_multitier_ablation(*, ceiling_db: float = 6.0) -> tuple[_StrategyMe
         cfg=DagPlacementConfig(
             target_peak_db=-6.0, target_rms_db=-18.0, headroom_mode=HEADROOM_MODE_AUTO_BALANCED,
             rebalance_mode=FADER_REBALANCE_P100, outlier_relax_enabled=False,
+            post_headroom_enabled=False,
         ),
     )
     assert out_hp100.feasible
@@ -917,7 +921,10 @@ def evaluate_multitier_bus_comparison(*, ceiling_db: float = 6.0) -> tuple[_Stra
     out_v13 = solve_dag_fader_placement(
         order, edges, tracks, nodes, baseline, terminal_nodes={"MIX 1"}, post_terminal_nodes=set(),
         trim_policy=policy, has_trim_capability=True, limits=lim,
-        cfg=DagPlacementConfig(target_peak_db=-6.0, target_rms_db=-18.0, headroom_mode=HEADROOM_MODE_AUTO_BALANCED, rebalance_mode=FADER_REBALANCE_P95),
+        cfg=DagPlacementConfig(
+            target_peak_db=-6.0, target_rms_db=-18.0, headroom_mode=HEADROOM_MODE_AUTO_BALANCED,
+            rebalance_mode=FADER_REBALANCE_P95, post_headroom_enabled=False,
+        ),
     )
     assert out_v13.feasible
 

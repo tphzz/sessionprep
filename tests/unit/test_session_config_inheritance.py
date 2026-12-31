@@ -203,14 +203,29 @@ def test_declining_preset_switch_keeps_project_selection_and_overrides(
 def test_processor_enable_override_updates_processing_controls_without_reanalysis(
     project, phase_work,
 ):
-    switch = _field(
-        project.config_controller.session_widgets, "processors.bimodal_normalize", "bimodal_normalize_enabled")
+    assert "processors.bimodal_normalize" not in project.config_controller.session_widgets
+    gs_fields = dict(project.config_controller.session_widgets["gain_staging"])
+    assert "bimodal_normalize_enabled" not in gs_fields
+    assert "bimodal_normalize_default" not in gs_fields
+
+    # Live Gain Staging post-fader headroom toggle updates runtime config without Phase 2 reanalysis
+    post_cb = gs_fields["fader_post_headroom_enabled"]
+    assert post_cb.isChecked() is True
+    post_cb.setChecked(False)
+    assert project.state.flat_config()["fader_post_headroom_enabled"] is False
+    post_cb.setChecked(True)
+    assert project.state.flat_config()["fader_post_headroom_enabled"] is True
+
+    # Legacy programmatic bimodal_normalize_enabled override still gates session.processors losslessly
     before = [processor.id for processor in project.state.session.processors]
     assert "bimodal_normalize" in before
-
-    switch.setChecked(False)
+    old_cfg = project.state.effective_session_config()
+    project.state.session_overrides["processors.bimodal_normalize.bimodal_normalize_enabled"] = False
+    project.config_controller.apply_session_config_edit(old_cfg)
     assert "bimodal_normalize" not in [processor.id for processor in project.state.session.processors]
-    switch.setChecked(True)
+    old_cfg2 = project.state.effective_session_config()
+    project.state.session_overrides.pop("processors.bimodal_normalize.bimodal_normalize_enabled", None)
+    project.config_controller.apply_session_config_edit(old_cfg2)
     assert [processor.id for processor in project.state.session.processors] == before
     assert project.state.session.prepare_state == "stale"
     assert phase_work == []

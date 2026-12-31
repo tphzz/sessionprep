@@ -41,7 +41,12 @@ from ..controls import (
     inset_pane,
 )
 from ..help_window import HelpWindowStore
-from ..prefs.config_pages import _config_section_values, load_section_widgets
+from ..prefs.config_pages import (
+    _config_section_values,
+    config_param_qualified_path,
+    config_preset_value_for_path,
+    load_section_widgets,
+)
 from ..prefs.help_controller import SettingsHelpController
 from ..prefs.lazy_pages import LazyConfigPageBook, LazyStackedWidget
 from ..prefs.param_form import ConfigResetButton, _read_widget, _set_widget_value
@@ -61,9 +66,16 @@ if TYPE_CHECKING:
     from PySide6.QtWidgets import QTabWidget
 
 
+_V14_POST_HEADROOM_PATHS: frozenset[str] = frozenset({
+    "analysis.fader_post_headroom_enabled",
+    "analysis.fader_post_max_peak_db",
+})
+
 _V13_MIGRATION_PATHS: frozenset[str] = frozenset({
     "analysis.fader_headroom_mode",
     "analysis.fader_headroom_db",
+    "analysis.fader_post_headroom_enabled",
+    "analysis.fader_post_max_peak_db",
     "analysis.fader_rebalance_mode",
     "analysis.fader_outlier_headroom_db",
     "analysis.fader_rebalance_outlier_relax",
@@ -504,9 +516,9 @@ class SessionConfigController(QObject):
         if not self._state.session or self._loading_widgets:
             return
         old_config = self._state.effective_session_config()
-        section, key = path.rsplit(".", 1)
-        values = _config_section_values(self._state.session_baseline_preset(), section)
-        preset_value = values.get(key, widget._param_spec.default)
+        preset_value = config_preset_value_for_path(
+            self._state.session_baseline_preset(), path, widget._param_spec.default
+        )
         self._state.session_overrides.pop(path, None)
         self._loading_widgets = True
         try:
@@ -522,9 +534,8 @@ class SessionConfigController(QObject):
         widgets: list[tuple[str, QWidget]],
         custom_widget: Any = None,
     ) -> None:
-        prefix = "presentation" if section == "_presentation" else section
         for key, widget in widgets:
-            self._connect_widget_dirty_signal(f"{prefix}.{key}", widget)
+            self._connect_widget_dirty_signal(config_param_qualified_path(section, key), widget)
         if custom_widget is not None and section.startswith("daw_processors."):
             processor_id = section.removeprefix("daw_processors.")
             path = f"daw_processors.{processor_id}.{processor_id}_templates"
@@ -553,10 +564,11 @@ class SessionConfigController(QObject):
         from sessionpreplib.config import validate_structured_config
 
         old_config = self._state.effective_session_config()
+        baseline_tok = self._state.rebalance_baseline_token
+        migrating_v14 = baseline_tok == "legacy_v13_no_post_cap" and path in _V14_POST_HEADROOM_PATHS
         migrating_v13 = (
-            self._state.rebalance_baseline_token is not None
-            and path in _V13_MIGRATION_PATHS
-        )
+            baseline_tok in ("legacy_p100", "legacy_v12") and path in _V13_MIGRATION_PATHS
+        ) or migrating_v14
         base_preset = self._state.active_preset() if migrating_v13 else self._state.session_baseline_preset()
         preserve_custom = (
             migrating_v13
@@ -574,12 +586,11 @@ class SessionConfigController(QObject):
         if migrating_v13:
             self._state.set_legacy_rebalance_baseline(None)
             if preserve_custom:
-                if _config_section_values(base_preset, "analysis").get("fader_headroom_mode") == HEADROOM_MODE_CUSTOM:
+                if config_preset_value_for_path(base_preset, "analysis.fader_headroom_mode") == HEADROOM_MODE_CUSTOM:
                     self._state.session_overrides.pop("analysis.fader_headroom_mode", None)
                 else:
                     self._state.session_overrides["analysis.fader_headroom_mode"] = HEADROOM_MODE_CUSTOM
-            sec, key = path.rsplit(".", 1)
-            if _config_section_values(base_preset, sec).get(key) == value:
+            if config_preset_value_for_path(base_preset, path) == value:
                 self._state.session_overrides.pop(path, None)
             else:
                 self._state.session_overrides[path] = value
@@ -587,8 +598,10 @@ class SessionConfigController(QObject):
         else:
             self._state.session_overrides[path] = value
         self.apply_session_config_edit(old_config)
-        if migrating_v13:
-            self._shell.show_status("Migrated recalled session to v13 fader placement; updated live.")
+        if migrating_v14:
+            self._shell.show_status("Upgraded recalled v13 session to v14 post-fader headroom; updated live.")
+        elif migrating_v13:
+            self._shell.show_status("Migrated recalled session to v14 fader placement; updated live.")
 
     def apply_session_config_edit(self, old_config: dict[str, Any]) -> None:
         impact = classify_structured_config_change(old_config, self._state.effective_session_config())
@@ -833,8 +846,10 @@ class SessionConfigController(QObject):
         current = self._state.effective_session_config()
         preset = self._state.session_baseline_preset()
         dirty_keys: set[str] = set()
-        if current.get("analysis") != preset.get("analysis"):
+        if _config_section_values(current, "analysis") != _config_section_values(preset, "analysis"):
             dirty_keys.add("analysis")
+        if _config_section_values(current, "gain_staging") != _config_section_values(preset, "gain_staging"):
+            dirty_keys.add("gain_staging")
         if current.get("presentation") != preset.get("presentation"):
             dirty_keys.add("_presentation")
 
@@ -848,8 +863,6 @@ class SessionConfigController(QObject):
 
         if any(key.startswith("detectors.") for key in dirty_keys):
             dirty_keys.add("_presentation")
-        if any(key.startswith("processors.") for key in dirty_keys):
-            dirty_keys.add("_processors")
         if any(key.startswith("daw_processors.") for key in dirty_keys):
             dirty_keys.add("_daw_processors")
         return dirty_keys

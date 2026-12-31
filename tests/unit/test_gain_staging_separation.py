@@ -323,16 +323,21 @@ def test_phase2_session_config_header_live_sync_wrap_and_hidden_default_row(qapp
         page = cfg_ctrl.page
         header = cfg_ctrl.header_widget
 
-        # Session-local Analysis hides default_gain_staging_mode and titles the card "DAW Mix Headroom"
+        # Session-local Analysis keeps pure measurement keys; Gain Staging hides default_gain_staging_mode
         analysis_keys = [k for k, _w in cfg_ctrl.session_widgets["analysis"]]
         assert "default_gain_staging_mode" not in analysis_keys
-        assert "fader_headroom_db" in analysis_keys
-        analysis_scroll = cfg_ctrl.session_stack.widget(
-            cfg_ctrl.session_page_index[id(cfg_ctrl.session_tree.topLevelItem(0))]
+        assert "fader_headroom_db" not in analysis_keys
+        gs_keys = [k for k, _w in cfg_ctrl.session_widgets["gain_staging"]]
+        assert "default_gain_staging_mode" not in gs_keys
+        assert "fader_headroom_db" in gs_keys
+        assert "fader_post_headroom_enabled" in gs_keys
+        assert "fader_post_max_peak_db" in gs_keys
+        gs_scroll = cfg_ctrl.session_stack.widget(
+            cfg_ctrl.session_page_index[id(cfg_ctrl.session_tree.topLevelItem(1))]
         )
-        headroom_card = analysis_scroll.widget()._section_cards["DAW Mix Headroom"]
+        headroom_card = gs_scroll.widget()._section_cards["Post-Fader Placement & Headroom"]
         card_titles = [lbl.text() for lbl in headroom_card.findChildren(QLabel)]
-        assert "DAW Mix Headroom" in card_titles
+        assert "Post-Fader Placement & Headroom" in card_titles
         assert "Default Gain Staging & Headroom" not in card_titles
 
         # Live two-way sync between Phase 2 header, Phase 1 selector, and WorkspaceState with zero dirty overrides
@@ -365,13 +370,13 @@ def test_phase2_session_config_header_live_sync_wrap_and_hidden_default_row(qapp
 
 
 def test_preferences_daw_matrix_and_live_default_gain_staging_preview_reactivity(qapp) -> None:
-    """Preferences shows Pro Tools info row, 2-choice methods on 5 DAWs, and live-updates all 6 previews from Analysis."""
+    """Preferences shows Pro Tools info row, 2-choice methods on 6 DAWs, and live-updates all 7 previews from Gain Staging."""
     cfg = build_defaults()
-    dlg = PreferencesDialog(cfg, initial_preset_section="analysis")
+    dlg = PreferencesDialog(cfg, initial_preset_section="gain_staging")
     try:
-        # Analysis shows Default Gain Staging above Fader headroom in "Default Gain Staging & Headroom" card
-        analysis_fields = dict(dlg._cfg_widgets["analysis"])
-        default_gs_combo = analysis_fields["default_gain_staging_mode"]
+        # Gain Staging shows Default Gain Staging in "Post-Fader Placement & Headroom" card
+        gs_fields = dict(dlg._cfg_widgets["gain_staging"])
+        default_gs_combo = gs_fields["default_gain_staging_mode"]
         assert isinstance(default_gs_combo, QComboBox)
         assert [default_gs_combo.itemData(i) for i in range(default_gs_combo.count())] == [
             GAIN_STAGING_PRESERVE_MIX,

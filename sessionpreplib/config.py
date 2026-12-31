@@ -41,6 +41,8 @@ VALID_FADER_REBALANCE_MODES: tuple[str, ...] = (
 REBALANCE_ONLY_CONFIG_PATHS: frozenset[str] = frozenset({
     "analysis.fader_headroom_mode",
     "analysis.fader_headroom_db",
+    "analysis.fader_post_headroom_enabled",
+    "analysis.fader_post_max_peak_db",
     "analysis.fader_rebalance_mode",
     "analysis.fader_outlier_headroom_db",
     "analysis.fader_rebalance_outlier_relax",
@@ -546,6 +548,31 @@ ANALYSIS_PARAMS: list[ParamSpec] = [
             "Literal positive fader headroom reserve (dB) used when Ride-Room Profile "
             "is set to Custom (dB). Setting Custom to 0.0 dB disables automatic cut "
             "repositioning and relaxation while keeping terminal dry-output safety."
+        ),
+    ),
+    ParamSpec(
+        key="fader_post_headroom_enabled",
+        type=bool,
+        default=True,
+        label="Shift faders for post-fader headroom",
+        description=(
+            "Shifts each non-terminal fader bank symmetrically downward by the minimum "
+            "amount needed so no active post-fader channel or bus peak (including P95/P90 "
+            "outliers) exceeds Max post-fader peak (dBFS), while keeping pre-insert levels "
+            "and 0.00 dB dry mix balance unchanged."
+        ),
+    ),
+    ParamSpec(
+        key="fader_post_max_peak_db",
+        type=(int, float),
+        default=-1.0,
+        min=-24.0,
+        max=0.0,
+        label="Max post-fader peak (dBFS)",
+        description=(
+            "Maximum allowed post-fader sample peak (dBFS) across active tracks and "
+            "intermediate buses when 'Shift faders for post-fader headroom' is enabled "
+            "(default -1.0 dBFS). Does not alter Pre-Fader Targets (To Inserts)."
         ),
     ),
     ParamSpec(

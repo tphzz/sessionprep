@@ -28,7 +28,7 @@ _SF_CACHE_LOCK = threading.Lock()
 _SF_CACHE: OrderedDict[str, SignalFlowGraph] = OrderedDict()
 _BASELINE_CACHE_MAXSIZE = 8
 _BASELINE_CACHE: OrderedDict[str, tuple[dict[str, Any], Any]] = OrderedDict()
-_SOLVER_CACHE_VERSION = "v13.2"
+_SOLVER_CACHE_VERSION = "v14.0"
 _STREAM_METER_CACHE_VERSION = STREAM_METER_VERSION
 
 _CACHE_CONFIG_KEYS: tuple[str, ...] = (
@@ -37,6 +37,8 @@ _CACHE_CONFIG_KEYS: tuple[str, ...] = (
     "max_gain_db",
     "fader_headroom_mode",
     "fader_headroom_db",
+    "fader_post_headroom_enabled",
+    "fader_post_max_peak_db",
     "fader_rebalance_mode",
     "fader_outlier_headroom_db",
     "fader_rebalance_outlier_relax",

@@ -1232,6 +1232,8 @@ class SignalFlowController(QObject):
             "max_gain_db": round(float(flat.get("max_gain_db", 24.0)), 2),
             "fader_headroom_mode": str(flat.get("fader_headroom_mode", "auto_balanced")),
             "fader_headroom_db": round(float(flat.get("fader_headroom_db", 8.0)), 2),
+            "fader_post_headroom_enabled": bool(flat.get("fader_post_headroom_enabled", True)),
+            "fader_post_max_peak_db": round(float(flat.get("fader_post_max_peak_db", -1.0)), 2),
             "fader_rebalance_mode": str(flat.get("fader_rebalance_mode", FADER_REBALANCE_P95)),
             "fader_outlier_headroom_db": round(float(flat.get("fader_outlier_headroom_db", 2.0)), 2),
             "fader_rebalance_outlier_relax": bool(flat.get("fader_rebalance_outlier_relax", True)),

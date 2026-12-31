@@ -25,7 +25,7 @@ def test_preferences_pages_render_grouped_section_cards_without_dev_metadata(qap
     cfg = build_defaults()
     dlg = PreferencesDialog(cfg, initial_preset_section="analysis")
     try:
-        # Analysis page has 3 semantic section cards
+        # Analysis page has 2 pure measurement/metering cards; Gain Staging holds the 3 staging cards
         analysis_scroll = dlg._preset_stack.widget(
             dlg._preset_page_index[id(dlg._preset_items["analysis"])]
         )
@@ -33,7 +33,15 @@ def test_preferences_pages_render_grouped_section_cards_without_dev_metadata(qap
         assert list(analysis_page._section_cards.keys()) == [
             "Loudness & RMS Windowing",
             "Metering & Display",
-            "Default Gain Staging & Headroom",
+        ]
+        gs_scroll = dlg._preset_stack.widget(
+            dlg._preset_page_index[id(dlg._preset_items["gain_staging"])]
+        )
+        gs_page = gs_scroll.widget()
+        assert list(gs_page._section_cards.keys()) == [
+            "Pre-Fader Targets (To Inserts)",
+            "Post-Fader Placement & Headroom",
+            "Outlier Handling & Peak Relaxation",
         ]
 
         # Compact rows hide inline help text in Preferences (summary lives in hover tooltip & Help Dock)
