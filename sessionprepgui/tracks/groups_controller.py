@@ -28,6 +28,7 @@ from sessionpreplib.strip_silence import default_group_strip_silence
 from ..prefs.groups_table_layout import apply_groups_table_layout
 from ..settings import build_defaults
 from ..shell import MainWindowShell
+from ..searchable_combo import SearchableBatchComboBox
 from ..state import WorkspaceState
 from ..theme import COLORS, PT_DEFAULT_COLORS
 from ..widgets import BatchComboBox, ColorPickerButton, TableCellComboBox
@@ -633,7 +634,10 @@ class GroupsController(QObject):
         rank = grm.get(track.group, len(grm)) if track.group else len(grm)
         self._track_table.setItem(row, TrackCol.GROUP, _SortableItem(display, rank))
 
-        combo = BatchComboBox()
+        combo = SearchableBatchComboBox(
+            filter_placeholder="Filter groups\u2026",
+            empty_text="No matching groups",
+        )
         self._populate_group_combo_widget(combo, glm, self.group_color_map())
         combo.blockSignals(True)
         _select_combo_group(combo, track.group)

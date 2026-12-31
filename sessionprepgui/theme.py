@@ -248,6 +248,54 @@ STYLESHEET = """
     QComboBox QAbstractItemView::item:disabled {
         color: #666666;
     }
+    QFrame#searchableComboPopup {
+        background-color: #2d2d2d;
+        border: 1px solid #555555;
+        border-radius: 2px;
+    }
+    QWidget#searchableComboSearchBar {
+        background-color: #2d2d2d;
+        border-bottom: 1px solid #3a3a3a;
+    }
+    QFrame#searchableComboPopup QLineEdit#searchableComboFilter {
+        background-color: #252525;
+        color: #dddddd;
+        border: 1px solid #555555;
+        border-radius: 2px;
+        padding: 3px 6px;
+        selection-background-color: #2a6db5;
+        selection-color: #ffffff;
+    }
+    QFrame#searchableComboPopup QLineEdit#searchableComboFilter:focus {
+        border-color: #4499ff;
+    }
+    QFrame#searchableComboPopup QLineEdit#searchableComboFilter QToolButton {
+        background: transparent;
+        border: none;
+        padding: 0;
+        color: #aaaaaa;
+    }
+    QFrame#searchableComboPopup QListView#searchableComboList {
+        background-color: #2d2d2d;
+        color: #dddddd;
+        border: none;
+        outline: 0;
+        padding: 2px 0;
+    }
+    QFrame#searchableComboPopup QListView#searchableComboList::item {
+        min-height: 22px;
+        padding: 2px 8px;
+    }
+    QFrame#searchableComboPopup QListView#searchableComboList::item:selected,
+    QFrame#searchableComboPopup QListView#searchableComboList::item:selected:!active {
+        background-color: #2a6db5;
+        color: #ffffff;
+    }
+    QFrame#searchableComboPopup QLabel#searchableComboEmpty {
+        color: #888888;
+        background: transparent;
+        padding: 10px 8px;
+    }
     QComboBox:disabled { color: #aaaaaa; background: #2d2d2d; }
     QComboBox[lockedFixed="true"] {
         color: #aaaaaa; background: #2d2d2d; border: 1px solid #444444;

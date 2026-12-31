@@ -6,6 +6,7 @@ pytest.importorskip("PySide6")
 
 from PySide6.QtWidgets import QApplication, QHeaderView, QTableWidgetItem
 
+from sessionprepgui.searchable_combo import SearchableBatchComboBox
 from sessionprepgui.tracks.table_layout import (
     TRACK_TABLE_CLASSIFICATION_MIN_WIDTH,
     TRACK_TABLE_FILE_MIN_WIDTH,
@@ -62,7 +63,7 @@ def _track_table() -> BatchEditTableWidget:
     anchor_combo.addItems(["Default", "Max", "P99", "P95", "P90", "P85"])
     table.setCellWidget(0, 5, anchor_combo)
 
-    group_combo = BatchComboBox()
+    group_combo = SearchableBatchComboBox()
     group_combo.addItems(["(None)", "Wide Background Vocals"])
     group_combo.setCurrentText("Wide Background Vocals")
     table.setCellWidget(0, 6, group_combo)
