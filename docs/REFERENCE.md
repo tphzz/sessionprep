@@ -912,7 +912,7 @@ SessionPrep leaves original source files untouched and writes working outputs in
 
 - **Global Preferences** (`File → Preferences`, `Ctrl+,`): Persisted in `sessionprep.config.json` inside your OS user config directory. Organized into **Global** (HiDPI scale, multi-track mono pan law, default project directory, color palette, group presets) and **Config Presets** (named Analysis, Detector, Processor, and DAW presets). All 7 DAW Processor pages follow an identical 4-card layout (`General & Mix Templates`, `Gain Staging & Bus Calibration`, `Routing, Cleanup & Colors`, `Strip Silence`) with shared top-row ordering, locked `Fixed` badges for DAW-architecture-fixed stages, live 5-stage **Signal Chain Preview** strips, a live **Filter settings** search box, and an on-demand **Setting Help** dock (`?` or `F1`, `Esc` to close).
 - **Per-session overrides:** Phase 2's **Config** tab inherits from the active preset and marks per-session overrides with blue dots; individual reset buttons or **Revert to Preset** restore preset defaults.
-- **Opening & saving sessions:** Open a multitrack folder (`File → Open Folder…`, `Ctrl+O`) or reload a saved `.spsession` (`Ctrl+Shift+O`).
+- **Opening & saving sessions:** Open a multitrack folder (`File → Open Folder…`, `Ctrl+O`), reload a saved `.spsession` (`Ctrl+Shift+O`), save in place (`File → Save Session`, `Ctrl+S` — prompts only when unsaved), or save under a new filename (`File → Save Session As…`, `Ctrl+Shift+S`).
 
 ### 10.3 Logging
 

@@ -370,32 +370,74 @@ class SessionPersistenceController(QObject):
 
     # ── Save & load session ──────────────────────────────────────────────
 
+    def _can_save_session(self) -> bool:
+        return bool(
+            self._state.session
+            and self._state.source_dir
+            and not self.is_loading_session()
+            and not (self._on_is_save_blocked is not None and self._on_is_save_blocked())
+        )
+
+    def _usable_session_file_path(self) -> str | None:
+        existing = self._state.session_file_path
+        if not existing:
+            return None
+        abs_existing = os.path.abspath(existing)
+        parent_dir = os.path.dirname(abs_existing)
+        if parent_dir and os.path.isdir(parent_dir) and not os.path.isdir(abs_existing):
+            return abs_existing
+        return None
+
+    def _write_session_to_path(self, path: str) -> bool:
+        abs_path = os.path.abspath(path)
+        try:
+            _save_session_file(abs_path, self.capture_session_state())
+        except Exception as exc:
+            QMessageBox.critical(
+                self._shell.dialog_parent(), "Save Session Failed", f"Could not save session:\n\n{exc}"
+            )
+            return False
+        self._state.session_file_path = abs_path
+        self._shell.show_status(f"Session saved to {abs_path}")
+        return True
+
+    @Slot()
+    def save_session(self) -> None:
+        """Overwrite the active ``.spsession`` file in place, or prompt on first save."""
+        if not self._can_save_session():
+            return
+        existing = self._usable_session_file_path()
+        if existing is not None:
+            log.info("Save session: %s", existing)
+            self._write_session_to_path(existing)
+            return
+        self.save_session_as_dialog(prompt_title="Save Session")
+
     @Slot()
     def save_session_dialog(self) -> None:
-        if (
-            not self._state.session
-            or not self._state.source_dir
-            or self.is_loading_session()
-            or (self._on_is_save_blocked is not None and self._on_is_save_blocked())
-        ):
+        """Save to the active ``.spsession`` path in place, or prompt when unsaved."""
+        self.save_session()
+
+    @Slot()
+    def save_session_as_dialog(self, *, prompt_title: str = "Save Session As") -> None:
+        """Prompt for a target ``.spsession`` path and save the current workspace there."""
+        if not self._can_save_session():
             return
-        log.info("Save session")
-        default_path = os.path.join(self._state.source_dir, "session.spsession")
+        assert self._state.source_dir is not None
+        log.info("%s", prompt_title)
+        default_path = (
+            self._usable_session_file_path()
+            or os.path.join(self._state.source_dir, "session.spsession")
+        )
         path, _ = QFileDialog.getSaveFileName(
             self._shell.dialog_parent(),
-            "Save Session",
+            prompt_title,
             default_path,
             "SessionPrep Session (*.spsession);;All Files (*)",
         )
         if not path:
             return
-        try:
-            _save_session_file(path, self.capture_session_state())
-            self._shell.show_status(f"Session saved to {path}")
-        except Exception as exc:
-            QMessageBox.critical(
-                self._shell.dialog_parent(), "Save Session Failed", f"Could not save session:\n\n{exc}"
-            )
+        self._write_session_to_path(path)
 
     def capture_session_state(self) -> dict[str, Any]:
         session = self._state.session
@@ -485,7 +527,7 @@ class SessionPersistenceController(QObject):
                 self._shell.dialog_parent(), "Load Session Failed", f"Could not load session:\n\n{exc}"
             )
             return
-        self.restore_session_state(data)
+        self.restore_session_state(data, session_path=path)
 
     def load_session_async(self, path: str) -> bool:
         """Load *path* on a background thread while reporting determinate progress."""
@@ -541,7 +583,10 @@ class SessionPersistenceController(QObject):
             self._shell.progress_message("Restoring workspace\u2026")
         try:
             ok = self.restore_session_state(
-                result.data, preloaded=result.preloaded, preserve_progress=owner_matches,
+                result.data,
+                preloaded=result.preloaded,
+                preserve_progress=owner_matches,
+                session_path=result.path,
             )
         except Exception as exc:
             log.exception("Failed to restore session %s", result.path)
@@ -618,6 +663,7 @@ class SessionPersistenceController(QObject):
         *,
         preloaded: PreloadedSessionInputs | None = None,
         preserve_progress: bool = False,
+        session_path: str | None = None,
     ) -> bool:
         source_dir = data["source_dir"]
         if not os.path.isdir(source_dir):
@@ -645,6 +691,7 @@ class SessionPersistenceController(QObject):
             data, session, source_dir, source_tracks, pipeline,
             analysis_changed, repair_defaults_changed, flat, preloaded=preloaded,
         )
+        self._state.session_file_path = os.path.abspath(session_path) if session_path else None
         return True
 
     def _restore_workspace_inputs(

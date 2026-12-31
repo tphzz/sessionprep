@@ -516,6 +516,10 @@ class SessionPrepWindow(QMainWindow):
         self._load_session_action.triggered.connect(self._on_load_session_requested)
         self._load_batch_action.triggered.connect(self._on_load_batch_requested)
         self._save_session_action.triggered.connect(self._on_save_session_requested)
+        self._save_session_as_action.triggered.connect(self._on_save_session_as_requested)
+        self._save_session_action.changed.connect(
+            lambda: self._save_session_as_action.setEnabled(self._save_session_action.isEnabled())
+        )
         self._save_batch_action.triggered.connect(self._on_save_batch_requested)
         self._batch_mode_action.toggled.connect(self._on_batch_mode_action_toggled)
 
@@ -628,7 +632,15 @@ class SessionPrepWindow(QMainWindow):
         assert self._persistence_ctrl is not None
         if self._persistence_ctrl.is_loading_session():
             return
-        self._persistence_ctrl.save_session_dialog()
+        self._persistence_ctrl.save_session()
+
+    @Slot()
+    def _on_save_session_as_requested(self) -> None:
+        self._ensure_phase2()
+        assert self._persistence_ctrl is not None
+        if self._persistence_ctrl.is_loading_session():
+            return
+        self._persistence_ctrl.save_session_as_dialog()
 
     def _is_session_load_blocked(self) -> bool:
         if self._persistence_ctrl is not None and self._persistence_ctrl.is_loading_session():
@@ -1267,10 +1279,15 @@ class SessionPrepWindow(QMainWindow):
 
         file_menu.addSeparator()
 
-        self._save_session_action = QAction("&Save Session...", self)
+        self._save_session_action = QAction("&Save Session", self)
         self._save_session_action.setShortcut("Ctrl+S")
         self._save_session_action.setEnabled(False)
         file_menu.addAction(self._save_session_action)
+
+        self._save_session_as_action = QAction("Save Session &As...", self)
+        self._save_session_as_action.setShortcut("Ctrl+Shift+S")
+        self._save_session_as_action.setEnabled(False)
+        file_menu.addAction(self._save_session_as_action)
 
         self._save_batch_action = QAction("Save Batch Queue...", self)
         file_menu.addAction(self._save_batch_action)

@@ -102,6 +102,7 @@ class WorkspaceState(QObject):
     ) -> None:
         super().__init__(parent)
         self._session: SessionContext | None = None
+        self._session_file_path: str | None = None
         self._summary: dict[str, Any] | None = None
         self._source_dir: str | None = None
         self._topology_dir: str | None = None
@@ -147,6 +148,14 @@ class WorkspaceState(QObject):
     def summary(self, value: dict[str, Any] | None) -> None:
         self._summary = value
         self.summary_changed.emit(value)
+
+    @property
+    def session_file_path(self) -> str | None:
+        return self._session_file_path
+
+    @session_file_path.setter
+    def session_file_path(self, value: str | None) -> None:
+        self._session_file_path = value
 
     @property
     def source_dir(self) -> str | None:
@@ -479,6 +488,7 @@ class WorkspaceState(QObject):
         """Reset all per-project workspace fields to an empty state."""
         self.peak_cache = {}
         self.session = None
+        self.session_file_path = None
         self.summary = None
         self.current_track = None
         self.selected_detector_overlays = set()
