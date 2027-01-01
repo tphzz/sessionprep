@@ -431,69 +431,11 @@ def _normalize_strip_spans(
     return merged
 
 
-_LOGIC_RG_TENTHS_AT = 48
-_LOGIC_RG_WHOLE_AT = 52
-_LOGIC_RG_TENTHS_MASK = 0x1F
-
-
-def encode_logic_region_gain_bytes(gain_db: float) -> tuple[int, int]:
-    """Encode Logic Pro Region Gain (``-30.0..+30.0 dB``, 0.1 dB steps) to ``(byte52_whole, low5_tenths)``."""
+def logic_region_gain_to_tenths(gain_db: float) -> int:
+    """Convert dB gain to clamped Logic Pro Region Gain tenths (``-300..+300``)."""
     val = 0.0 if not math.isfinite(gain_db) else float(gain_db)
     clamped = max(LOGIC_REGION_GAIN_MIN_DB, min(LOGIC_REGION_GAIN_MAX_DB, val))
-    tenths = int(round(clamped * 10.0))
-    whole = -(abs(tenths) // 10) if tenths < 0 else (tenths // 10)
-    rem = tenths - 10 * whole
-    return whole & 0xFF, rem & _LOGIC_RG_TENTHS_MASK
-
-
-def decode_logic_region_gain_bytes(byte48: int, byte52: int) -> float:
-    """Decode Logic Pro Region Gain in dB (0.1 dB resolution) from entry offsets ``+48`` and ``+52``."""
-    whole = byte52 - 256 if byte52 > 127 else byte52
-    raw5 = byte48 & _LOGIC_RG_TENTHS_MASK
-    rem = raw5 - 32 if raw5 > 15 else raw5
-    return round((10 * whole + rem) / 10.0, 1) + 0.0
-
-
-def _song_container_payload(
-    records: list[Any],
-    track_count: int | None,
-) -> tuple[Any, bytes]:
-    from logicxkit.logic.services.arrange.tracklist import arrange_run
-    from logicxkit.logic.services.regions.regions import song_container
-    from logicxkit.logic.services.stream.stream import HEADER
-
-    song = song_container(records, arrange_run(records, track_count))
-    if song is None:
-        raise ValueError("no song container")
-    return song, records[song.end].raw[HEADER:]
-
-
-def _rewrite_region_gains_at_offsets(
-    data: bytes,
-    offsets: list[int],
-    region_gain_db: float,
-    *,
-    track_count: int | None = None,
-) -> bytes:
-    from logicxkit.logic.services.regions.regions import ENTRY
-    from logicxkit.logic.services.stream.recbuild import rec
-    from logicxkit.logic.services.stream.stream import project_records, reassemble
-    from logicxkit.logic.services.stream.validate import require_valid
-
-    whole_b, rem_bits = encode_logic_region_gain_bytes(region_gain_db)
-    records = project_records(data)
-    song, payload = _song_container_payload(records, track_count)
-    buf = bytearray(payload)
-    for at in offsets:
-        if at < 0 or at + ENTRY > len(buf):
-            raise ValueError(f"audio region entry offset {at} out of bounds")
-        buf[at + _LOGIC_RG_TENTHS_AT] = (buf[at + _LOGIC_RG_TENTHS_AT] & ~_LOGIC_RG_TENTHS_MASK) | rem_bits
-        buf[at + _LOGIC_RG_WHOLE_AT] = whole_b
-    out = [r.raw for r in records]
-    out[song.end] = rec(b"qSvE", records[song.end].raw, bytes(buf))
-    result = reassemble(data, out)
-    require_valid(result)
-    return result
+    return int(round(clamped * 10.0))
 
 
 def set_logic_region_gain_db(
@@ -503,13 +445,17 @@ def set_logic_region_gain_db(
     *,
     track_count: int | None = None,
 ) -> bytes:
-    """Write Logic Pro Region Gain (0.1 dB steps, ``-30.0..+30.0 dB``) into audio region *number*."""
+    """Write Logic Pro Region Gain (0.1 dB steps, ``-30.0..+30.0 dB``) via ``logicxkit``."""
+    from dataclasses import replace
+
     from logicxkit.logic.services.regions.region_locate import located
+    from logicxkit.logic.services.regions.region_params_write import set_params
 
     loc = located(data, number, track_count)
     if loc.audio is None:
         raise ValueError(f"region {number} is not an audio region")
-    return _rewrite_region_gains_at_offsets(data, [loc.audio.at], region_gain_db, track_count=track_count)
+    tenths = logic_region_gain_to_tenths(region_gain_db)
+    return set_params(data, number, replace(loc.audio.params, gain_tenths=tenths), track_count=track_count)
 
 
 def read_logic_audio_region_gains_db(
@@ -517,26 +463,13 @@ def read_logic_audio_region_gains_db(
     *,
     track_count: int | None = None,
 ) -> list[tuple[int, str, float]]:
-    """Return ``[(object_id, track_name, gain_db), ...]`` decoded directly from audio region entry bytes."""
+    """Return ``[(object_id, track_name, gain_db), ...]`` via ``logicxkit``."""
     from logicxkit.logic.services.regions.audio_regions import read_audio_regions
-    from logicxkit.logic.services.regions.regions import ENTRY
-    from logicxkit.logic.services.stream.stream import project_records
 
-    regs = read_audio_regions(data, track_count)
-    if not regs:
-        return []
-    records = project_records(data)
-    _song, payload = _song_container_payload(records, track_count)
-    out: list[tuple[int, str, float]] = []
-    for reg in regs:
-        at = reg.at
-        if at < 0 or at + ENTRY > len(payload):
-            raise ValueError(f"audio region entry offset {at} out of bounds")
-        gain_db = decode_logic_region_gain_bytes(
-            payload[at + _LOGIC_RG_TENTHS_AT], payload[at + _LOGIC_RG_WHOLE_AT],
-        )
-        out.append((int(reg.object_id), str(getattr(reg, "track", "") or ""), gain_db))
-    return out
+    return [
+        (int(reg.object_id), str(reg.track or ""), round(float(reg.params.gain), 1) + 0.0)
+        for reg in read_audio_regions(data, track_count)
+    ]
 
 
 def patch_track_regions_gain_db(
@@ -548,17 +481,43 @@ def patch_track_regions_gain_db(
     track_count: int | None = None,
 ) -> bytes:
     """Update Region Gain (0.1 dB steps) across all audio regions placed on *track_name* (or exact *object_id*)."""
-    from logicxkit.logic.services.regions.audio_regions import read_audio_regions
+    from dataclasses import replace
 
-    offsets = [
-        reg.at
+    from logicxkit.logic.services.arrange.tracklist import arrange_run
+    from logicxkit.logic.services.regions.audio_regions import read_audio_regions
+    from logicxkit.logic.services.regions.region_params import with_params
+    from logicxkit.logic.services.regions.regions import ENTRY, song_container
+    from logicxkit.logic.services.stream.recbuild import rec
+    from logicxkit.logic.services.stream.stream import HEADER, project_records, reassemble
+    from logicxkit.logic.services.stream.validate import require_valid
+
+    tenths = logic_region_gain_to_tenths(region_gain_db)
+    targets = [
+        reg
         for reg in read_audio_regions(data, track_count)
-        if (object_id is not None and reg.object_id == object_id)
-        or (object_id is None and reg.track == track_name)
+        if reg.params.gain_tenths != tenths
+        and (
+            (object_id is not None and reg.object_id == object_id)
+            or (object_id is None and reg.track == track_name)
+        )
     ]
-    if not offsets:
+    if not targets:
         return data
-    return _rewrite_region_gains_at_offsets(data, offsets, region_gain_db, track_count=track_count)
+    records = project_records(data)
+    song = song_container(records, arrange_run(records, track_count))
+    if song is None:
+        raise ValueError("no song container")
+    buf = bytearray(records[song.end].raw[HEADER:])
+    for reg in targets:
+        at = reg.at
+        if at < 0 or at + ENTRY > len(buf):
+            raise ValueError(f"audio region entry offset {at} out of bounds")
+        buf[at:at + ENTRY] = with_params(bytes(buf[at:at + ENTRY]), replace(reg.params, gain_tenths=tenths))
+    out = [r.raw for r in records]
+    out[song.end] = rec(b"qSvE", records[song.end].raw, bytes(buf))
+    result = reassemble(data, out)
+    require_valid(result)
+    return result
 
 
 def _style_region(

@@ -8,7 +8,7 @@ requires-python = ">=3.13,<3.14"
 
 dependencies = [
     "cprlib @ https://github.com/tphzz/cprlib/releases/download/v0.4.1/cprlib-0.4.1-py3-none-any.whl",
-    "logicxkit>=0.18.0",
+    "logicxkit>=0.23.0",
     "numpy>=1.26",
     "packaging>=24",
     "ptxlib @ https://github.com/tphzz/ptxlib/archive/8a3b08460ef22d2579cf567823e0b36a940ea052.zip",

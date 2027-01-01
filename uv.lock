@@ -184,14 +184,14 @@ wheels = [
 
 [[package]]
 name = "groovebin"
-version = "0.9.0"
+version = "0.17.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "pw-foundation" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/2f/78/d96843f3acf615f3bbe59a87c9e0ac37cd8a120332462f6e28e02a81858a/groovebin-0.9.0.tar.gz", hash = "sha256:aec0fe1ac294130d44963fb07da0657622685bbb92ca32960dc9c3e835553d35", size = 115456, upload-time = "2026-11-25T00:30:59.851Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/b1/ff/42b855660698c42910a87b178f7bce406047d3927b7cf18802f61dab696f/groovebin-0.17.1.tar.gz", hash = "sha256:456a0b83963ea69c9599f309adbd8036649adba0c56451d999aea90d6e859b0d", size = 154857, upload-time = "2026-12-25T00:20:41.174Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/31/39/4908a2fdf5d1f1ebafc9f5a257005d2a06f0cfc143ce05c05f78b331a567/groovebin-0.9.0-py3-none-any.whl", hash = "sha256:bca01197c3087fbf9a4943287b8e4160f36c0d1eb81b8baf91865c39b8ca44af", size = 133865, upload-time = "2026-11-25T00:30:58.674Z" },
+    { url = "https://files.pythonhosted.org/packages/99/f1/d3554e6bf6fbcc38e534dde0f92a7060545a2e01069480b2c023b5d53c4f/groovebin-0.17.1-py3-none-any.whl", hash = "sha256:dbdcbb27bd844efac51dddf9cef2e6d5e7d599e7221e74af72722dc33ac78b00", size = 175206, upload-time = "2026-12-25T00:20:39.701Z" },
 ]
 
 [[package]]
@@ -262,15 +262,15 @@ wheels = [
 
 [[package]]
 name = "logicxkit"
-version = "0.18.0"
+version = "0.23.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "groovebin" },
     { name = "pw-foundation" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/18/bc/28a82f965aaa8357c540038f44f78f5e6fda15ce58358ec25ba25a880545/logicxkit-0.18.0.tar.gz", hash = "sha256:94a5765d4a84039e14caf23219f38c434d2458012fc28c02fc1ec93efe056e7a", size = 1192564, upload-time = "2026-11-30T05:08:35.472Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/4c/8e/98573871e735ab5d22e95c958f7d70c1dda62286d8642d5a65c9377f5a2f/logicxkit-0.23.0.tar.gz", hash = "sha256:fa5e6f5179bb5459be2e9aad6706199b293a714cede0b2ef323bf8eb47ce1fcb", size = 1485434, upload-time = "2026-12-30T21:19:21.078Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/2b/e0/a55e4f5ede141996a70322d552f7e82d5126b3d13c0f10157e4122ccab78/logicxkit-0.18.0-py3-none-any.whl", hash = "sha256:993e14625fe3f0f60f36024377b2f9393f37734259f5607746486c28dcd2c8c0", size = 910207, upload-time = "2026-11-30T05:08:33.87Z" },
+    { url = "https://files.pythonhosted.org/packages/f6/6c/e1a0e27345ab4c068b2b4cf9b75da9097c400f5e48a47e6087acfa43d03c/logicxkit-0.23.0-py3-none-any.whl", hash = "sha256:65f66abfb793e9a356a79df88633330edf83697df0b150e4b56f748149d9ec49", size = 1002208, upload-time = "2026-12-30T21:19:19.512Z" },
 ]
 
 [[package]]
@@ -478,7 +478,7 @@ sdist = { hash = "sha256:170d53c738493ff3e66fa33876dac02b68a80729c2539c4f6109003
 
 [[package]]
 name = "pw-foundation"
-version = "1.0.0"
+version = "1.3.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "nanoid" },
@@ -487,9 +487,9 @@ dependencies = [
     { name = "rich" },
     { name = "structlog" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/5d/17/d048a6ae8d8260acfdde12946fb5ddbf20e40d2064414cefd08bb1583831/pw_foundation-1.0.0.tar.gz", hash = "sha256:b23102fbea06cbcb3021267ff60771e4b540d272e9b6a0c79620e44ad56cb0c3", size = 122941, upload-time = "2026-10-18T23:28:41.794Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/7d/94/f0c363b7ce3556eb88798d90c9180dd41cebed3a74179f94a0dfbb70238e/pw_foundation-1.3.0.tar.gz", hash = "sha256:ba9355e669d0186df2d20d0ca602e0eb857837c417f3924dfeab9d25c489abcd", size = 126607, upload-time = "2026-12-24T01:27:02.348Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/75/71/d366b87ee8112a7bec121a01201e5bdee4243f2e23a539cce2c69779dcb7/pw_foundation-1.0.0-py3-none-any.whl", hash = "sha256:56f28e45d242886f1756306d5f0223b379ea30e8ef4beeefb990b517ea4d0acf", size = 150569, upload-time = "2026-10-18T23:28:40.097Z" },
+    { url = "https://files.pythonhosted.org/packages/f8/6c/b95b9096217b763f7193c949e44e703f1ca3ac4b0a0daf829b3d098b3dc6/pw_foundation-1.3.0-py3-none-any.whl", hash = "sha256:135c1f2eefedc9be3c88c1ae2079e1a4f37502169711724c284336353d03be57", size = 154655, upload-time = "2026-12-24T01:27:01.104Z" },
 ]
 
 [[package]]
@@ -793,7 +793,7 @@ dev = [
 requires-dist = [
     { name = "cprlib", url = "https://github.com/tphzz/cprlib/releases/download/v0.4.1/cprlib-0.4.1-py3-none-any.whl" },
     { name = "dawproject", marker = "extra == 'gui'", url = "https://github.com/roex-audio/dawproject-py/archive/70e65aeb7b260cfec3871ca89ca8d80022c44496.zip" },
-    { name = "logicxkit", specifier = ">=0.18.0" },
+    { name = "logicxkit", specifier = ">=0.23.0" },
     { name = "numpy", specifier = ">=1.26" },
     { name = "packaging", specifier = ">=24" },
     { name = "ptxlib", url = "https://github.com/tphzz/ptxlib/archive/8a3b08460ef22d2579cf567823e0b36a940ea052.zip" },

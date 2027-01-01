@@ -795,9 +795,10 @@ def test_logic_auto_samplerate_matching_and_existing_audio_guard(tmp_path: Path)
     assert sf.info(dest_locked / "Media" / "Audio Files" / "Kick44.wav").samplerate == 48000
 
 
-def test_logic_region_gain_binary_codec_uses_tenths_db_and_preserves_entry_flags(tmp_path: Path) -> None:
-    """Logic Region Gain writes whole dB to +52 and tenths to +48 low5 (0.1 dB), preserving Reverse/Flex bits."""
+def test_logic_region_gain_delegates_tenths_db_and_preserves_entry_flags(tmp_path: Path) -> None:
+    """Logic Region Gain delegates 0.1 dB tenths to logicxkit, verifying +52/+48 bytes, Reverse bit, and multi-region patch."""
     from logicxkit.logic.services.arrange.project_copy import find_project
+    from logicxkit.logic.services.arrange.stacks import read_tracks
     from logicxkit.logic.services.regions.region_entry import _container, _entry
     from logicxkit.logic.services.regions.region_locate import located
     from logicxkit.logic.services.regions.region_params import REVERSE_BIT, RegionParams
@@ -805,42 +806,25 @@ def test_logic_region_gain_binary_codec_uses_tenths_db_and_preserves_entry_flags
     from logicxkit.logic.services.stream.stream import project_records
     from logicxkit.logic.services.stream.validate import validate_project
     from logicxkit.logicx.container import project_data
+    from sessionpreplib.daw_processors.logic_audit import resolve_blank_logic_seed
     from sessionpreplib.daw_processors.logic_writer import (
-        decode_logic_region_gain_bytes,
-        encode_logic_region_gain_bytes,
+        logic_region_gain_to_tenths,
         patch_track_regions_gain_db,
         read_logic_audio_region_gains_db,
         set_logic_region_gain_db,
     )
 
-    # 1. Exact known Logic Pro byte pairs (+52 whole dB i8, +48 low-5 signed tenths)
-    known = [
-        (0.0, 0x00, 0x00),
-        (-0.4, 0x00, 0x1C),
-        (-0.6, 0x00, 0x1A),
-        (-1.7, 0xFF, 0x19),
-        (-3.5, 0xFD, 0x1B),
-        (-4.0, 0xFC, 0x00),
-        (-6.0, 0xFA, 0x00),
-        (3.5, 0x03, 0x05),
-        (-30.0, 0xE2, 0x00),
-        (30.0, 0x1E, 0x00),
-    ]
-    for db, exp_whole, exp_rem in known:
-        whole_b, rem_bits = encode_logic_region_gain_bytes(db)
-        assert (whole_b, rem_bits) == (exp_whole, exp_rem), f"{db} dB"
-        assert decode_logic_region_gain_bytes(rem_bits, whole_b) == pytest.approx(db, abs=1e-9)
+    # 1. Tenths clamping and non-finite guard
+    assert logic_region_gain_to_tenths(-4.0) == -40
+    assert logic_region_gain_to_tenths(-6.3) == -63
+    assert logic_region_gain_to_tenths(3.5) == 35
+    assert logic_region_gain_to_tenths(-45.0) == -300
+    assert logic_region_gain_to_tenths(45.0) == 300
+    assert logic_region_gain_to_tenths(float("nan")) == 0
+    assert logic_region_gain_to_tenths(float("inf")) == 0
+    assert logic_region_gain_to_tenths(float("-inf")) == 0
 
-    # Full 601-step -30.0..+30.0 dB sweep + clamping + non-finite guard + high-bit preservation
-    for tenths in range(-300, 301):
-        db = round(tenths / 10.0, 1)
-        wb, rb = encode_logic_region_gain_bytes(db)
-        assert decode_logic_region_gain_bytes(0xA0 | rb, wb) == pytest.approx(db, abs=1e-9)
-    assert encode_logic_region_gain_bytes(-45.0) == (0xE2, 0x00)
-    assert encode_logic_region_gain_bytes(45.0) == (0x1E, 0x00)
-    assert encode_logic_region_gain_bytes(float("nan")) == (0x00, 0x00)
-
-    # 2. Live ProjectData write, byte-offset verification, Reverse bit preservation, and batch patch
+    # 2. Live ProjectData write via logicxkit: verify raw +52 (whole dB) / +48 low5 (tenths) bytes & Reverse preservation
     w = tmp_path / "Synth.wav"
     _write_test_wav(w, 0.2 * np.sin(2 * np.pi * 220 * np.arange(48000) / 48000.0), sr=48000)
     tc = _make_track_context(w, gain_db=-4.0, group="SYN")
@@ -856,26 +840,28 @@ def test_logic_region_gain_binary_codec_uses_tenths_db_and_preserves_entry_flags
     assert all(r.success for r in proc.transfer(sess, str(dest)))
 
     data = project_data(find_project(dest))
-    # Set Reverse bit via logicxkit, then apply -6.3 dB via our codec -> Reverse bit must stay intact
-    data = set_params(data, 1, RegionParams(gain=0, reverse=True))
+    data = set_params(data, 1, RegionParams(gain_tenths=0, delay=-240, transpose=3, fine_tune=-15, reverse=True))
     data = set_logic_region_gain_db(data, 1, -6.3)
     assert validate_project(data) == []
     recs = project_records(data)
     _song, payload = _container(recs, None)
-    ent = _entry(payload, located(data, 1, None))
+    loc1 = located(data, 1, None)
+    ent = _entry(payload, loc1)
     assert ent[52] == (-6 & 0xFF)
     assert (ent[48] & 0x1F) == (-3 & 0x1F)
     assert bool(ent[48] & REVERSE_BIT) is True
+    assert loc1.audio is not None
+    assert loc1.audio.params == RegionParams(gain_tenths=-63, delay=-240, transpose=3, fine_tune=-15, reverse=True)
     assert read_logic_audio_region_gains_db(data)[0][2] == pytest.approx(-6.3, abs=1e-9)
 
+    assert patch_track_regions_gain_db(data, "NoSuchTrack", -4.0) is data
     data = patch_track_regions_gain_db(data, "Synths_01", -4.0)
     assert validate_project(data) == []
+    assert patch_track_regions_gain_db(data, "Synths_01", -4.0) is data
+    assert located(data, 1, None).audio.params == RegionParams(gain_tenths=-40, delay=-240, transpose=3, fine_tune=-15, reverse=True)
     assert read_logic_audio_region_gains_db(data)[0][2] == pytest.approx(-4.0, abs=1e-9)
 
     # 3. Empty blank project readback returns [] and multi-region object_id patching updates all subclips & resets to 0.0
-    from logicxkit.logic.services.arrange.stacks import read_tracks
-    from sessionpreplib.daw_processors.logic_audit import resolve_blank_logic_seed
-
     blank_data = project_data(find_project(resolve_blank_logic_seed()))
     assert read_logic_audio_region_gains_db(blank_data) == []
 
