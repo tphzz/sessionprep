@@ -26,9 +26,9 @@ flowchart TB
 
         subgraph DawLayer ["DAW Integration (outside Pipeline)"]
             direction TB
-            DAWPROC["DawProcessor ABC\nProToolsDawProcessor\nDawProjectDawProcessor"]:::daw
-            SF["signal_flow\nDAG summing · recursive bus staging\ntrim codecs · balance validation"]:::daw
-            PTX["ptx & strip_silence\nOffline .ptx/.ptxt I/O\nStrip Silence DSP"]:::daw
+            DAWPROC["DawProcessor ABC\n7 Offline DAW Processors\nPTX · CPR · SONG · LOGICX · RPP · ARDOUR · DAWproject"]:::daw
+            SF["signal_flow\nDAG summing · single-pass cut placement\ntrim codecs · dry-balance verification"]:::daw
+            PTX["Format Libraries & Strip Silence\nptxlib · cprlib · songlib · .logicx/.rpp/.ardour\nNon-destructive Strip Silence DSP"]:::daw
             DAWPROC --> SF
             DAWPROC --> PTX
         end
