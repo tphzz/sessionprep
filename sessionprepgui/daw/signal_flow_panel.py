@@ -73,6 +73,7 @@ from .signal_flow_leaf import (
     is_graph_gain_staging_off,
     is_graph_unity_mode,
     is_leaf_inactive_class,
+    is_output_blocked_validation,
     lookup_leaf_meta,
     resolve_col3_header,
     resolve_graph_headroom_context,
@@ -2500,20 +2501,21 @@ class SignalFlowPanel(QWidget):
             return None
         spread = _safe_float(val.get("max_balance_spread_db"))
         cuts_lbl = f"{cut_count} {'Cut' if cut_count == 1 else 'Cuts'}"
+        cuts_part = f" \u00b7 {cuts_lbl}" if cut_count > 0 else ""
         if val.get("true_peak_unverified"):
-            wide = f"\u25b2 True Peak Unverified \u00b7 {cuts_lbl}  \u24d8"
+            wide = f"\u25b2 True Peak Unverified{cuts_part}  \u24d8"
             comp = "\u25b2 True Peak Unverified  \u24d8"
             return wide, comp, _AMBER_BG, _AMBER_BORDER, "#f0c46c", str(val.get("summary") or "True Peak unverified on dry output")
         if val.get("dry_output_verified") is False:
-            wide = f"\u25b2 Dry Output Limit Exceeded \u00b7 {cuts_lbl}  \u24d8"
+            wide = f"\u25b2 Dry Output Limit Exceeded{cuts_part}  \u24d8"
             comp = "\u25b2 Dry Output Limit Exceeded  \u24d8"
             return wide, comp, _ERR_BG, _ERR_BORDER, "#ff8888", str(val.get("summary") or "Dry output exceeds safety ceiling")
         if val.get("ride_room_reduced"):
-            wide = f"\u25b2 Ride Room Reduced \u00b7 {cuts_lbl}  \u24d8"
+            wide = f"\u25b2 Ride Room Reduced{cuts_part}  \u24d8"
             comp = "\u25b2 Ride Room Reduced  \u24d8"
             return wide, comp, _AMBER_BG, _AMBER_BORDER, "#f0c46c", str(val.get("summary") or "Ride room reduced to preserve dry balance")
         if val.get("dry_balance_verified"):
-            wide = f"\u25cf Dry Balance Verified \u00b7 {cuts_lbl} \u00b7 {spread:.2f} dB  \u24d8"
+            wide = f"\u25cf Dry Balance Verified{cuts_part} \u00b7 {spread:.2f} dB  \u24d8"
             comp = f"\u25cf Dry Balance Verified \u00b7 {spread:.2f} dB  \u24d8"
             return wide, comp, _GREEN_BG, _GREEN_BORDER, "#9fe0b0", str(val.get("summary") or f"Dry balance verified across {cuts_lbl}")
         return None
@@ -2535,7 +2537,7 @@ class SignalFlowPanel(QWidget):
         master_pk = _master_peak_db(graph_dict)
         if master_pk is not None and abs(master_pk) < 0.05:
             master_pk = 0.0
-        master_name = "Stereo Out" if self._daw_mode == "cubase" else "Master"
+        master_name = "Stereo Out" if self._daw_mode in ("cubase", "logic") else "Master"
         master_s = f" \u00b7 {master_name} {master_pk:.1f} dBFS" if master_pk is not None else ""
         overridden = val.get("overridden_busses") or {}
         ov_cnt = len(overridden) if isinstance(overridden, dict) else 0
@@ -2548,12 +2550,16 @@ class SignalFlowPanel(QWidget):
             slot_lbl = caps.slot_label
             t = f"\u2715 {slot_lbl} blocked{master_s}  \u24d8"
             return t, t, _ERR_BG, _ERR_BORDER, "#ff8888", str(val.get("summary") or f"{slot_lbl} blocked")
+        if is_output_blocked_validation(val):
+            wide = f"\u25b2 Output Muted / Parked \u00b7 0 tracks reach {master_name}  \u24d8"
+            comp = "\u25b2 Output Muted / Parked  \u24d8"
+            return wide, comp, _AMBER_BG, _AMBER_BORDER, "#f0c46c", str(val.get("summary") or f"0 tracks reach {master_name}")
         if (
             not ignore_balance
             and str(val.get("solver_mode") or "") == "v13"
             and (val.get("true_peak_unverified") or val.get("dry_output_verified") is False)
         ):
-            cut_cnt_s = max(1, int(val.get("cut_count") or len(graph_dict.get("cut_potentials") or {})))
+            cut_cnt_s = int(val.get("cut_count") or len(graph_dict.get("cut_potentials") or {}))
             v13_safety = self._v13_pill_badge_spec(val, cut_count=cut_cnt_s)
             if v13_safety is not None:
                 return v13_safety
@@ -2641,8 +2647,37 @@ class SignalFlowPanel(QWidget):
         return f"Post-fader headroom (\u2264 {ph_pk:+.1f} dBFS): Active (0.0 dB extra)", "#9fe0b0"
 
     @staticmethod
-    def _v13_pill_popover_sections(graph_dict: Mapping[str, Any]) -> tuple[list[str], str]:
+    def _output_blocked_popover_section(
+        val: Mapping[str, Any],
+        master_name: str,
+    ) -> tuple[list[str], str]:
+        if not is_output_blocked_validation(val):
+            return [], ""
+        buses = val.get("output_blocked_buses") or []
+        n_leaves = int(val.get("output_blocked_leaf_count") or 0)
+        count_txt = f"0 of {n_leaves} {'track' if n_leaves == 1 else 'tracks'}" if n_leaves > 0 else "0 tracks"
+        hdr = f"\u25b2 Output Muted / Parked \u00b7 {count_txt} reach {master_name}"
+        preview = ", ".join(str(b) for b in buses[:5]) + (f" (+{len(buses) - 5} more)" if len(buses) > 5 else "")
+        hint = (
+            f"Blocked at: {preview} \u2014 unmute or raise these template buses "
+            f"if audio should reach {master_name}."
+        )
+        rich = (
+            f"<span style='color:#f0c46c; font-weight:bold;'>{html.escape(hdr)}</span><br/>"
+            f"<span style='color:#cccccc;'>{html.escape(hint)}</span><br/>"
+        )
+        return [hdr, hint], rich
+
+    @staticmethod
+    def _v13_pill_popover_sections(
+        graph_dict: Mapping[str, Any],
+        *,
+        master_name: str = "Master",
+    ) -> tuple[list[str], str]:
         val = graph_dict.get("balance_validation") or {}
+        blk_plain, blk_html = SignalFlowPanel._output_blocked_popover_section(val, master_name)
+        if blk_plain:
+            return blk_plain, blk_html
         if str(val.get("solver_mode") or "") != "v13" or (
             val.get("dry_output_verified") is None and not val.get("cut_potentials")
         ):
@@ -2747,7 +2782,8 @@ class SignalFlowPanel(QWidget):
             est_line = "Initial linear estimates (unity non-trim inserts, initial faders)."
         scale_txt = "AES17 RMS (+3.01 dB, peaks unshifted)" if conv == "aes17" else "Standard dBFS"
         scale_line = f"Scale: {scale_txt} \u00b7 {write_line}"
-        v13_plain, v13_html = self._v13_pill_popover_sections(graph_dict)
+        master_name = "Stereo Out" if self._daw_mode in ("cubase", "logic") else "Master"
+        v13_plain, v13_html = self._v13_pill_popover_sections(graph_dict, master_name=master_name)
         shift = resolve_tier0_shift_summary(graph_dict, self._gain_mode)
         shift_line = "" if v13_plain else self._format_pill_shift_line(shift)
         hint_line = "Click or press Space on pill to pin \u00b7 Click any row to trace path."
@@ -2799,9 +2835,10 @@ class SignalFlowPanel(QWidget):
         has_v13_safety_err = str(val.get("solver_mode") or "") == "v13" and (
             val.get("true_peak_unverified") or val.get("dry_output_verified") is False
         )
+        has_output_blocked = is_output_blocked_validation(val)
         if (
-            (status in ("verified", "converged_shifted") and not has_v13_safety_err)
-            or (not staging_enabled and status not in ("blocked", "error") and not has_v13_safety_err)
+            (status in ("verified", "converged_shifted") and not has_v13_safety_err and not has_output_blocked)
+            or (not staging_enabled and status not in ("blocked", "error") and not has_v13_safety_err and not has_output_blocked)
         ):
             self._has_balance_banner = False
             self.balance_banner.hide()
@@ -2834,6 +2871,12 @@ class SignalFlowPanel(QWidget):
         blocked_map = val.get("blocked_busses") or {}
         if isinstance(blocked_map, dict) and blocked_map:
             tips.append(f"Blocked {slot_lbl} buses:\n" + "\n".join(f"{k}: {v}" for k, v in blocked_map.items()))
+        out_blk_reasons = val.get("output_blocked_reasons") or {}
+        if isinstance(out_blk_reasons, dict) and out_blk_reasons:
+            tips.append(
+                "Downstream buses blocking output:\n"
+                + "\n".join(f"{k}: {v}" for k, v in out_blk_reasons.items())
+            )
         for cav in val.get("pre_fader_send_caveats") or ():
             tips.append(f"Pre-fader send: {cav.get('source')} -> {cav.get('destination')} ({_safe_float(cav.get('shift_db')):+.1f} dB)")
         self.balance_banner.setToolTip("\n\n".join(tips))

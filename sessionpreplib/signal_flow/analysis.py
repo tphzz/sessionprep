@@ -91,6 +91,9 @@ class BalanceValidationReport:
     post_headroom_enabled: bool = True
     post_max_peak_db: float = -1.0
     post_headroom_bindings: dict[str, dict[str, Any]] = field(default_factory=dict)
+    output_blocked_buses: list[str] = field(default_factory=list)
+    output_blocked_reasons: dict[str, str] = field(default_factory=dict)
+    output_blocked_leaf_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -312,6 +315,73 @@ def _realized_spread_by_sink(
     )
 
 
+def _node_block_reason(node: Any) -> str:
+    if _get(node, "is_inactive"):
+        return "inactive"
+    if _get(node, "is_muted"):
+        return "muted"
+    if _get(node, "is_parallel_parked"):
+        return "parked at -\u221e dB"
+    return ""
+
+
+def _find_output_blocking_buses(
+    nodes: Mapping[str, Any],
+    main_out: Mapping[str, list[str]],
+) -> tuple[list[str], dict[str, str], int]:
+    """Identify muted/inactive/parked downstream buses ONLY when >0 audible tracks exist yet 0 reach live output."""
+    audible_leaves = [
+        nm for nm, nd in nodes.items()
+        if str(_get(nd, "track_type", "")) in ("Audio", "Instrument")
+        and _is_active_node(nd)
+        and not _has_disconnected_output(nd)
+        and any(
+            _get(nd, k) is not None
+            for k in ("post_fader_peak_db", "pre_fader_peak_db", "pre_insert_peak_db")
+        )
+    ]
+    if not audible_leaves:
+        return [], {}, 0
+    blocked_reasons: dict[str, str] = {}
+    for leaf in audible_leaves:
+        queue: deque[str] = deque([leaf])
+        visited: set[str] = {leaf}
+        while queue:
+            cur = queue.popleft()
+            raw_nxts = [n for n in main_out.get(cur, ()) if n in nodes]
+            if not raw_nxts:
+                if not _has_disconnected_output(nodes[cur]):
+                    return [], {}, 0
+                continue
+            for nxt in raw_nxts:
+                if not _is_active_node(nodes[nxt]):
+                    blocked_reasons.setdefault(nxt, _node_block_reason(nodes[nxt]))
+                elif nxt not in visited:
+                    visited.add(nxt)
+                    queue.append(nxt)
+    if not blocked_reasons:
+        return [], {}, 0
+    ordered = [nm for nm in nodes if nm in blocked_reasons]
+    return ordered, {nm: blocked_reasons[nm] for nm in ordered}, len(audible_leaves)
+
+
+def _format_output_blocked_summary(rep: BalanceValidationReport) -> str:
+    buses = rep.output_blocked_buses
+    reasons = {rep.output_blocked_reasons.get(b, "") for b in buses if rep.output_blocked_reasons.get(b)}
+    if reasons == {"parked at -\u221e dB"}:
+        reason_lbl = "-\u221e dB parked"
+    elif reasons == {"muted"}:
+        reason_lbl = "muted"
+    elif reasons == {"inactive"}:
+        reason_lbl = "inactive"
+    else:
+        reason_lbl = "muted/parked"
+    preview = ", ".join(buses[:4]) + (f" (+{len(buses) - 4} more)" if len(buses) > 4 else "")
+    bus_word = "bus" if len(buses) == 1 else "busses"
+    trk_word = "track" if rep.output_blocked_leaf_count == 1 else "tracks"
+    return f"0 of {rep.output_blocked_leaf_count} {trk_word} reach output \u2014 blocked by {reason_lbl} {bus_word}: {preview}"
+
+
 def _format_validation_summary(
     rep: BalanceValidationReport,
     *,
@@ -340,6 +410,8 @@ def _format_validation_summary(
             )
         return f"Balance spread {rep.max_balance_spread_db:.1f} dB across {rep.active_leaf_count} tracks"
     if rep.status == "caveat":
+        if rep.output_blocked_buses:
+            return _format_output_blocked_summary(rep)
         n = len(rep.pre_fader_send_caveats)
         return f"Main balance verified (\u00b1{rep.max_balance_spread_db:.1f} dB) \u00b7 {n} pre-fader send{'s' if n != 1 else ''} shifted by gain staging"
     if rep.status == "converged_shifted":
@@ -462,6 +534,36 @@ def _apply_placement_extras(
     )
 
 
+def _resolve_balance_status(
+    *,
+    has_non_finite: bool,
+    has_blocked: bool,
+    has_unconverged_err: bool,
+    has_out_blocked: bool,
+    has_overridden: bool,
+    has_spread_err: bool,
+    has_caveats: bool,
+    leaf_fader_shift_db: float,
+) -> tuple[str, bool]:
+    if has_non_finite:
+        return "error", False
+    if has_blocked:
+        return "blocked", False
+    if has_unconverged_err:
+        return "unconverged", False
+    if has_out_blocked:
+        return "caveat", True
+    if has_overridden:
+        return "override_drift", True
+    if has_spread_err:
+        return "unconverged", False
+    if has_caveats:
+        return "caveat", True
+    if abs(leaf_fader_shift_db) >= 0.05:
+        return "converged_shifted", True
+    return "verified", True
+
+
 def validate_signal_flow_balance(
     session_like: Any,
     nodes: Mapping[str, Any],
@@ -494,30 +596,25 @@ def validate_signal_flow_balance(
     global_delta = round(sorted(vals)[len(vals) // 2], 2) if vals else None
     caveats = _scan_pre_fader_send_caveats(session_like, nodes, parallel_inf_db=parallel_inf_db)
     tol_db = _V13_BALANCE_TOL_DB if solver_mode == "v13" else _BALANCE_TOL_DB
-    conflicts = list(ex.get("conflict_diagnostics") or ())
-    feasible = bool(ex.get("feasible", True))
-    has_dry_out_flag = "dry_output_verified" in ex
-    dry_out_ok = bool(ex.get("dry_output_verified", True)) if has_dry_out_flag else True
+    dry_out_ok = bool(ex.get("dry_output_verified", True)) if "dry_output_verified" in ex else True
     has_dry_signal = bool(vals) or (ex.get("dry_output_peak_db") is not None)
-
-    if non_finite:
-        status, converged = "error", False
-    elif blocked:
-        status, converged = "blocked", False
-    elif clamped or not feasible or conflicts or (solver_mode == "v13" and attenuate_only and has_dry_signal and not dry_out_ok):
-        status, converged = "unconverged", False
-    elif overridden:
-        status, converged = "override_drift", True
-    elif attenuate_only and spread > tol_db + 1e-9:
-        status, converged = "unconverged", False
-    elif caveats:
-        status, converged = "caveat", True
-    elif abs(leaf_fader_shift_db) >= 0.05:
-        status, converged = "converged_shifted", True
-    else:
-        status, converged = "verified", True
-
-    dry_bal_ok = bool(attenuate_only and converged and not non_finite and not blocked and not overridden and spread <= tol_db + 1e-9)
+    out_blk_buses, out_blk_reasons, out_blk_leaves = (
+        _find_output_blocking_buses(nodes, main_out) if not vals else ([], {}, 0)
+    )
+    unconv_err = bool(
+        clamped or not bool(ex.get("feasible", True)) or ex.get("conflict_diagnostics")
+        or (solver_mode == "v13" and attenuate_only and has_dry_signal and not dry_out_ok)
+    )
+    status, converged = _resolve_balance_status(
+        has_non_finite=bool(non_finite), has_blocked=bool(blocked),
+        has_unconverged_err=unconv_err, has_out_blocked=bool(out_blk_buses),
+        has_overridden=bool(overridden), has_spread_err=bool(attenuate_only and spread > tol_db + 1e-9),
+        has_caveats=bool(caveats), leaf_fader_shift_db=leaf_fader_shift_db,
+    )
+    dry_bal_ok = bool(
+        attenuate_only and converged and not non_finite and not blocked
+        and not overridden and not out_blk_buses and spread <= tol_db + 1e-9
+    )
     rep = BalanceValidationReport(
         status=status, converged=converged, passes=passes,
         leaf_fader_shift_db=round(leaf_fader_shift_db, 2), global_path_delta_db=global_delta,
@@ -526,8 +623,18 @@ def validate_signal_flow_balance(
         track_path_deltas=track_deltas, bus_net_deltas=bus_deltas,
         overridden_busses=overridden, clamped_busses=clamped, blocked_busses=blocked,
         non_finite_nodes=non_finite, pre_fader_send_caveats=caveats,
+        output_blocked_buses=out_blk_buses, output_blocked_reasons=out_blk_reasons,
+        output_blocked_leaf_count=out_blk_leaves,
     )
     _apply_placement_extras(rep, ex, dry_bal_ok=dry_bal_ok, solver_mode=solver_mode, headroom_mode=headroom_mode)
+    if (
+        rep.dry_output_verified is False
+        and rep.dry_output_peak_db is None
+        and rep.active_leaf_count == 0
+        and not rep.conflict_diagnostics
+        and not rep.true_peak_unverified
+    ):
+        rep.dry_output_verified = None
     rep.summary = _format_validation_summary(
         rep, attenuate_only=attenuate_only, stage_bus_faders=stage_bus_faders, slot_label=slot_label,
     )

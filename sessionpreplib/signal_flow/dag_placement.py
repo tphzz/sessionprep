@@ -156,7 +156,7 @@ class _RoutedTrimsBundle:
     terminal_trims: Mapping[str, TrimPluginInfo]
     down_gains: Mapping[str, float]
     fader_only_faders: Mapping[str, float] = field(default_factory=dict)
-    active_main_out_nodes: frozenset[str] = field(default_factory=frozenset)
+    raw_main_out_nodes: frozenset[str] = field(default_factory=frozenset)
     terminal_nodes: frozenset[str] = field(default_factory=frozenset)
     post_terminal_nodes: frozenset[str] = field(default_factory=frozenset)
 
@@ -1402,7 +1402,7 @@ def _stamp_all_nodes(
         node.is_cancellation_silent, node.true_peak_verified = m.is_cancellation_silent, m.tp_verified
         node.is_balance_excluded = bool(m.is_leaf and (m.is_skipped or m.is_noise_floor))
         is_sink = (
-            (name not in rt.active_main_out_nodes)
+            (name not in rt.raw_main_out_nodes)
             and m.is_active
             and (pctx.audio_tracks[name].track_type == "Master" or bool(pctx.audio_tracks[name].output_bus))
             and (not m.is_leaf or name in disc.node_controls or (m.is_audible and (m.is_skipped or m.is_noise_floor)))
@@ -2492,14 +2492,14 @@ def _finalize_placement_outcome(
     raw_dry_pk, raw_dry_tp, rr_red, max_sf, dry_tp_unv, unrounded_peaks = stamped
     cut_labels, cut_members, selected_leaves, active_leaf_set = labels
     held_list = list(held_audible_leaves or ())
-    has_audible_signal = bool(rt.active_leaves or held_list or raw_dry_pk is not None)
+    has_dry_output_signal = bool(rt.active_leaves or raw_dry_pk is not None)
     print_results, print_errs, prints_ok = evaluate_all_stem_prints(
         nodes, pctx.cfg.stem_print_taps, unrounded_peaks=unrounded_peaks,
     )
     ovr_down = _downstream_of_overrides(nodes, rt.main_out)
     path_viols = tuple(v for v in path_rep.violations if not any(v.startswith(f"{dn}:") for dn in ovr_down))
     dry_ok = _is_dry_output_verified(raw_dry_pk, raw_dry_tp, dry_tp_unv, pctx.order, rt.main_out, pctx.baseline, rt.active_leaves) and prints_ok
-    dry_msgs = _dry_output_conflict_messages(raw_dry_pk, raw_dry_tp, dry_tp_unv, dry_ok, has_audible_signal)
+    dry_msgs = _dry_output_conflict_messages(raw_dry_pk, raw_dry_tp, dry_tp_unv, dry_ok, has_dry_output_signal)
     conflicts = [c for c in (cont_res.conflict_detail, disc_res.conflict_detail, *path_viols, *path_rep.strict_violations, *print_errs, *dry_msgs) if c]
     path_ok = (not path_viols) and (not path_rep.strict_violations)
     feasible = (
@@ -2507,7 +2507,7 @@ def _finalize_placement_outcome(
         and disc_res.status == "verified"
         and path_ok
         and prints_ok
-        and (dry_ok or not has_audible_signal)
+        and (dry_ok or not has_dry_output_signal)
     )
     return DagPlacementOutcome(
         feasible=feasible, decomp=pctx.decomp, continuous=cont_res, discrete=disc_res, path_report=path_rep,
@@ -2566,14 +2566,13 @@ def solve_dag_fader_placement(
     fader_only_faders = _compute_fader_only_buses(
         pctx, main_in, nodes, (terminal_nodes, post_terminal_nodes), has_trim_capability,
     )
-    active_main_out_nodes = frozenset(
+    raw_main_out_nodes = frozenset(
         e.source for e in edges
         if e.kind == "main" and e.source in baseline and e.target in baseline
-        and baseline[e.source].is_active and baseline[e.target].is_active
     )
     rt = _RoutedTrimsBundle(
         main_edges, main_in, main_out, active_leaves, stageable_trims, terminal_trims,
-        down_gains, fader_only_faders, active_main_out_nodes,
+        down_gains, fader_only_faders, raw_main_out_nodes,
         frozenset(terminal_nodes), frozenset(post_terminal_nodes),
     )
     eff_leaf_gains = {k: _effective_leaf_baseline_and_bounds(k, v, pctx)[0] for k, v in baseline.items() if v.is_leaf and k in active_leaf_set}

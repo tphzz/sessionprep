@@ -60,6 +60,7 @@ from .signal_flow_leaf import (
     is_graph_gain_staging_off,
     is_graph_unity_mode,
     is_leaf_inactive_class,
+    is_output_blocked_validation,
     lookup_leaf_meta,
     resolve_graph_headroom_context,
     resolve_leaf_governing,
@@ -274,12 +275,22 @@ def _master_card_lines(
             dry_txt, dry_col = "Dry Output Verified", COLORS["clean"]
         elif val.get("true_peak_unverified"):
             dry_txt, dry_col = "True Peak Unverified", COLORS["attention"]
-        else:
+        elif val.get("dry_output_verified") is False:
             dry_txt, dry_col = "Dry Output Exceeded", COLORS["problems"]
+        elif is_output_blocked_validation(val):
+            dry_txt, dry_col = "Output Muted / Parked", COLORS["attention"]
+        else:
+            dry_txt, dry_col = "No dry signal", COLORS["metadata"]
         return [
             ("In", _fmt_pair(in_pk, in_rms, rms_off), COLORS["metadata"]),
             ("Post", _fmt_pair(out_pk, out_rms, rms_off), COLORS["attention"] if hot else COLORS["clean"]),
             ("Dry", dry_txt, dry_col),
+        ]
+    if is_output_blocked_validation(val):
+        return [
+            ("In", _fmt_pair(in_pk, in_rms, rms_off), COLORS["metadata"]),
+            ("Post", _fmt_pair(out_pk, out_rms, rms_off), COLORS["attention"] if hot else COLORS["clean"]),
+            ("Mode", "Output Muted / Parked", COLORS["attention"]),
         ]
     return [
         ("In", _fmt_pair(in_pk, in_rms, rms_off), COLORS["metadata"]),

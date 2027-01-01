@@ -25,6 +25,7 @@ from .signal_flow_leaf import (
     format_db,
     format_num,
     is_leaf_inactive_class,
+    is_output_blocked_validation,
     resolve_leaf_governing,
     resolve_leaf_in_levels,
     resolve_leaf_pre_gain,
@@ -882,15 +883,23 @@ def _explain_master_node(
     ]
     val = (graph_dict or {}).get("balance_validation") if isinstance(graph_dict, Mapping) else None
     eq_lines: list[str] = []
-    if isinstance(val, Mapping) and val.get("solver_mode") == "v13":
+    if is_output_blocked_validation(val):
+        assert isinstance(val, Mapping)
+        buses = val.get("output_blocked_buses") or []
+        preview = ", ".join(str(b) for b in buses[:4]) + (f" (+{len(buses) - 4} more)" if len(buses) > 4 else "")
+        rows.append(PopoverRow("Dry Output", "Output Muted / Parked (0 tracks reach output)", COLORS["attention"], bold=True))
+        eq_lines.append(f"Blocked at: {preview} \u2014 unmute or raise these template buses if audio should reach this output.")
+    elif isinstance(val, Mapping) and val.get("solver_mode") == "v13":
         tp = val.get("dry_output_true_peak_db")
         if val.get("dry_output_verified"):
             tp_s = f" ({float(tp):.1f} dBTP)" if tp is not None else ""
             rows.append(PopoverRow("Dry Output", f"Dry Output Verified{tp_s}", COLORS["clean"], bold=True))
         elif val.get("true_peak_unverified"):
             rows.append(PopoverRow("Dry Output", "True Peak Unverified", COLORS["attention"], bold=True))
-        else:
+        elif val.get("dry_output_verified") is False:
             rows.append(PopoverRow("Dry Output", "Exceeds dry limit (-2 dBFS / -1 dBTP)", POPOVER_RED, bold=True))
+        else:
+            rows.append(PopoverRow("Dry Output", "No dry signal", COLORS["metadata"]))
         eq_lines.append(str(val.get("dry_output_scope_note") or DRY_OUTPUT_SCOPE_NOTE))
     else:
         rows.append(PopoverRow("Staging Mode", "Annotated only (0.0 dB fader)", COLORS["metadata"]))

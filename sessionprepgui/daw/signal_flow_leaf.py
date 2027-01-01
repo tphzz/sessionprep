@@ -365,6 +365,19 @@ def graph_leaf_fader_shift_db(graph_dict: Mapping[str, Any]) -> float:
     return safe_float(graph_dict.get("leaf_fader_shift_db"))
 
 
+def is_output_blocked_validation(val: Mapping[str, Any] | None) -> bool:
+    """Return True when ``balance_validation`` reports all audible tracks blocked by muted/parked downstream buses."""
+    if not isinstance(val, Mapping):
+        return False
+    buses = val.get("output_blocked_buses")
+    return (
+        isinstance(buses, list)
+        and bool(buses)
+        and int(val.get("active_leaf_count") or 0) == 0
+        and not val.get("conflict_diagnostics")
+    )
+
+
 def resolve_col3_header(daw_mode: str, gain_mode: str = "", trim_plugin: str = "") -> str:
     """Return the unified Col 3 header label for bus pre-insert trim and TIER 0 track gain."""
     mode = (daw_mode or "protools").strip().lower()
