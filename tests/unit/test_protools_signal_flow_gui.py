@@ -1129,3 +1129,71 @@ def test_reaper_blank_auto_folders_preserve_signal_flow_and_missing_template_kee
     assert after["track_order"] == {kick_fid: ["e_kick"]}
     assert after.get("signal_flow") is sentinel_sf
     ctrl.dispose()
+
+
+def test_signal_flow_fader_spinboxes_are_unclipped_centered_and_chevron_aligned(qapp):
+    """BusFaderSpinBox fits unclipped inside dark-themed table cells and spin-up/down SVGs align."""
+    import re
+    from sessionprepgui.icons import icon_path
+    from sessionprepgui.theme import apply_dark_theme
+
+    # 1. spin-up and spin-down SVGs share exact horizontal & vertical center in their 16x16 viewBox
+    up_svg = icon_path("spin-up").read_text(encoding="utf-8")
+    dn_svg = icon_path("spin-down").read_text(encoding="utf-8")
+    up_m = re.search(r'd="M([\d.]+)\s+([\d.]+)L([\d.]+)\s+([\d.]+)L([\d.]+)\s+([\d.]+)"', up_svg)
+    dn_m = re.search(r'd="M([\d.]+)\s+([\d.]+)L([\d.]+)\s+([\d.]+)L([\d.]+)\s+([\d.]+)"', dn_svg)
+    assert up_m is not None and dn_m is not None
+    up_pts = [float(v) for v in up_m.groups()]
+    dn_pts = [float(v) for v in dn_m.groups()]
+    assert (up_pts[0], up_pts[2], up_pts[4]) == (dn_pts[0], dn_pts[2], dn_pts[4]) == (4.0, 8.0, 12.0)
+    assert (up_pts[1] + up_pts[3]) / 2.0 == (dn_pts[1] + dn_pts[3]) / 2.0 == 8.0
+
+    # 2. Dark-themed SignalFlowPanel renders normal + overridden BusFaderSpinBox rows without vertical clipping
+    panel = SignalFlowPanel()
+    apply_dark_theme(panel)
+    panel.resize(1100, 500)
+    graph = {
+        "target_peak_db": -6.0, "target_rms_db": -18.0, "pan_law_db": -3.0, "dbfs_convention": "standard",
+        "topological_order": ["Kick", "cKIK", "cBAS", "Master"],
+        "edges": [
+            {"source": "Kick", "target": "cKIK", "bus_name": "cKIK", "kind": "main"},
+            {"source": "cKIK", "target": "Master", "bus_name": "Out 1-2", "kind": "main"},
+            {"source": "cBAS", "target": "Master", "bus_name": "Out 1-2", "kind": "main"},
+        ],
+        "recommended_bus_faders": {"cKIK": 0.0, "cBAS": -1.8},
+        "recommended_slot_a_trims": {"cKIK": 0.0, "cBAS": 1.8},
+        "nodes": {
+            "Kick": {"track_name": "Kick", "track_type": "Audio", "classification": "Transient", "clip_gain_db": -3.0, "recommended_fader_db": 0.0, "pre_fader_peak_db": -6.0, "post_fader_peak_db": -6.0, "net_gain_delta_db": -3.0},
+            "cKIK": {"track_name": "cKIK", "track_type": "Aux", "classification": "Transient", "staged": True, "is_overridden": False, "auto_fader_db": 0.0, "recommended_fader_db": 0.0, "slot_a_trim_plugin": "TrackControl", "recommended_trim_db": 0.0, "staging_strategy": "trim_and_fader", "pre_fader_peak_db": -6.0, "post_fader_peak_db": -6.0, "net_gain_delta_db": 0.0},
+            "cBAS": {"track_name": "cBAS", "track_type": "Aux", "classification": "Sustained", "staged": True, "is_overridden": True, "auto_fader_db": -3.0, "recommended_fader_db": -1.8, "slot_a_trim_plugin": "TrackControl", "recommended_trim_db": 3.0, "staging_strategy": "trim_and_fader", "pre_fader_peak_db": -6.0, "post_fader_peak_db": -7.8, "net_gain_delta_db": 1.2},
+            "Master": {"track_name": "Master", "track_type": "Master", "classification": "Transient", "staged": False, "pre_fader_peak_db": -6.0, "post_fader_peak_db": -6.0, "net_gain_delta_db": 0.0},
+        },
+    }
+    panel.show_graph(graph, staging_enabled=True)
+    panel.show()
+    qapp.processEvents()
+    try:
+        for bus_name in ("cKIK", "cBAS"):
+            spin = panel._spin_by_bus[bus_name]
+            cell = spin.parentWidget()
+            assert cell is not None
+            expected_h = max(22, spin.sizeHint().height())
+            assert spin.height() == expected_h
+            assert spin.y() >= 0
+            assert spin.y() + spin.height() <= cell.height()
+            bottom_gap = cell.height() - (spin.y() + spin.height())
+            assert abs(spin.y() - bottom_gap) <= 1
+
+            # Focusing must not change height or cause vertical clipping
+            spin.setFocus()
+            qapp.processEvents()
+            assert spin.height() == expected_h
+            assert spin.y() + spin.height() <= cell.height()
+
+        # Overridden row fills full cell gutter with override tint; non-overridden row stays untinted
+        ovr_item = panel.table.item(panel._row_by_node["cBAS"], 6)
+        assert ovr_item is not None and ovr_item.background().color().name() == "#4a3b1f"
+        assert panel.table.item(panel._row_by_node["cKIK"], 6) is None
+    finally:
+        panel.close()
+        qapp.processEvents()

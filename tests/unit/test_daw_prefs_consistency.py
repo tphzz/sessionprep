@@ -607,3 +607,127 @@ def test_all_daw_prefs_comboboxes_open_downwards_regardless_of_selected_index(qa
     finally:
         dispose_window(tree)
         dispose_window(stack)
+
+
+def test_combobox_popup_geometry_expands_snaps_flips_and_clamps_multi_monitor():
+    """List-mode QComboBox geometry expands to screen space, snaps rows on overflow, and flips above."""
+    from PySide6.QtCore import QRect
+    from sessionprepgui.theme import _ComboPopupMetrics, _compute_combobox_popup_rect
+
+    avail = QRect(0, 0, 1920, 1040)
+    # 14 items easily fit below -> full height, no scrollbar, no wasted scrollbar width
+    rect, vscroll = _compute_combobox_popup_rect(_ComboPopupMetrics(
+        anchor=QRect(40, 80, 260, 28),
+        avail=avail,
+        row_heights=(26,) * 14,
+        total_count=14,
+        widest_item_w=290,
+        scrollbar_w=14,
+        chrome_w=10,
+        chrome_h=6,
+    ))
+    assert vscroll is False
+    assert rect.height() == 14 * 26 + 6
+    assert rect.width() == 290 + 10
+    assert rect.top() == 80 + 28 - 1
+
+    # 60 items overflow below -> snapped to whole rows, vscroll True, scrollbar_w added, respects 12 px margin
+    rect_ov, vscroll_ov = _compute_combobox_popup_rect(_ComboPopupMetrics(
+        anchor=QRect(40, 80, 260, 28),
+        avail=avail,
+        row_heights=(26,) * 40,
+        total_count=60,
+        widest_item_w=290,
+        scrollbar_w=14,
+        chrome_w=10,
+        chrome_h=6,
+    ))
+    assert vscroll_ov is True
+    assert (rect_ov.height() - 6) % 26 == 0
+    assert rect_ov.height() > 10 * 26 + 6
+    assert rect_ov.bottom() <= avail.bottom() - 12
+    assert rect_ov.width() == 290 + 14 + 10
+
+    # Near bottom of screen -> flips cleanly above when space_above > space_below
+    rect_up, vscroll_up = _compute_combobox_popup_rect(_ComboPopupMetrics(
+        anchor=QRect(40, 920, 260, 28),
+        avail=avail,
+        row_heights=(26,) * 14,
+        total_count=14,
+        widest_item_w=240,
+        scrollbar_w=14,
+        chrome_w=10,
+        chrome_h=6,
+    ))
+    assert vscroll_up is False
+    assert rect_up.height() == 14 * 26 + 6
+    assert rect_up.bottom() == 920
+
+    # Negative-X secondary monitor clamps right edge inside that monitor
+    neg_avail = QRect(-1920, 0, 1920, 1080)
+    rect_neg, _ = _compute_combobox_popup_rect(_ComboPopupMetrics(
+        anchor=QRect(-120, 80, 100, 28),
+        avail=neg_avail,
+        row_heights=(26,) * 6,
+        total_count=6,
+        widest_item_w=320,
+        scrollbar_w=14,
+        chrome_w=10,
+        chrome_h=6,
+    ))
+    assert rect_neg.left() >= neg_avail.left()
+    assert rect_neg.right() <= neg_avail.right()
+
+
+def test_combobox_popup_restores_vertical_scrollbar_and_expands_beyond_ten_items(qapp):
+    """QComboBox popups expand past Qt's 10-row cap and show a vertical scrollbar on first open when overflowing."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QComboBox, QMainWindow, QToolBar
+    from sessionprepgui.theme import apply_dark_theme
+
+    win = QMainWindow()
+    apply_dark_theme(win)
+    tb = QToolBar()
+    win.addToolBar(tb)
+    cb14 = QComboBox()
+    cb14.setMaximumWidth(260)
+    for i in range(14):
+        cb14.addItem(f"DAW {i + 1:02d} — mixing_template_v003")
+    cb80 = QComboBox()
+    cb80.setMaximumWidth(260)
+    for i in range(80):
+        cb80.addItem(f"Template #{i + 1:02d} — long_session_template_v003")
+    cb80.setCurrentIndex(79)
+    tb.addWidget(cb14)
+    tb.addWidget(cb80)
+    win.resize(700, 400)
+    win.move(80, 60)
+    win.show()
+    qapp.processEvents()
+    try:
+        # 14 items expand beyond Qt's default 10-row cap on first open
+        cb14.showPopup()
+        qapp.processEvents()
+        v14 = cb14.view()
+        row_h = max(20, v14.sizeHintForRow(0))
+        assert v14.verticalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAsNeeded
+        assert v14.window().height() > 10 * row_h
+        cb14.hidePopup()
+        qapp.processEvents()
+
+        # Even if a view starts with ScrollBarAlwaysOff (pre-polish Qt6 Fusion quirk), first open restores scrollbar
+        cb80.view().setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        cb80.showPopup()
+        qapp.processEvents()
+        v80 = cb80.view()
+        sb80 = v80.verticalScrollBar()
+        assert v80.verticalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAsNeeded
+        assert sb80.isVisible() is True
+        assert sb80.maximum() > 0
+        assert v80.window().height() > 10 * row_h
+        last_rect = v80.visualRect(v80.model().index(79, 0))
+        assert v80.viewport().rect().intersects(last_rect)
+        cb80.hidePopup()
+        qapp.processEvents()
+    finally:
+        dispose_window(win)

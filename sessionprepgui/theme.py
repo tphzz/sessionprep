@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import html
 import re
 import sys
 import shiboken6
-from PySide6.QtCore import QEvent, QObject, QPoint, Qt
+from PySide6.QtCore import QEvent, QObject, QPoint, QRect, Qt
 from PySide6.QtGui import QColor, QFocusEvent, QKeyEvent, QPalette
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QApplication,
     QComboBox,
     QLabel,
@@ -559,6 +561,13 @@ def tune_toolbar_checkbox(checkbox) -> None:
 
 
 class _DesktopStyle(QProxyStyle):
+    def styleHint(self, hint, option=None, widget=None, returnData=None):
+        # Match QComboBox { combobox-popup: 0; } before first QSS polish so Qt6
+        # never locks combo list views to ScrollBarAlwaysOff on initial open.
+        if hint == QStyle.StyleHint.SH_ComboBox_Popup:
+            return 0
+        return super().styleHint(hint, option, widget, returnData)
+
     def drawComplexControl(self, control, option, painter, widget=None):
         super().drawComplexControl(control, option, painter, widget)
         if control != QStyle.CC_ScrollBar or not isinstance(option, QStyleOptionSlider):
@@ -665,32 +674,132 @@ def _format_tooltip_label(label: QLabel) -> None:
             label.adjustSize()
 
 
+_COMBO_POPUP_SCREEN_MARGIN = 12
+
+
+@dataclass(frozen=True)
+class _ComboPopupMetrics:
+    """Measured inputs for screen-bounded list-mode QComboBox popup geometry."""
+
+    anchor: QRect
+    avail: QRect
+    row_heights: tuple[int, ...]
+    total_count: int
+    widest_item_w: int
+    scrollbar_w: int
+    chrome_w: int
+    chrome_h: int
+    margin: int = _COMBO_POPUP_SCREEN_MARGIN
+
+
+def _compute_combobox_popup_rect(m: _ComboPopupMetrics) -> tuple[QRect, bool]:
+    """Compute screen-bounded popup rect (snapped to whole rows on overflow) and vscroll flag."""
+    eff_margin = m.margin if m.avail.height() > 2 * m.margin else 0
+    max_total_h = max(1, m.avail.height() - 2 * eff_margin)
+    space_below = min(max_total_h, max(0, m.avail.bottom() - eff_margin - m.anchor.bottom() + 1))
+    space_above = min(max_total_h, max(0, m.anchor.top() - (m.avail.top() + eff_margin) + 1))
+
+    all_measured = len(m.row_heights) == m.total_count
+    full_h = sum(m.row_heights) + m.chrome_h
+    open_below = (all_measured and full_h <= space_below) or (space_below >= space_above)
+    side_space = space_below if open_below else space_above
+    max_content_h = max(0, side_space - m.chrome_h)
+
+    used_h = 0
+    shown = 0
+    for rh in m.row_heights:
+        if used_h + rh <= max_content_h:
+            used_h += rh
+            shown += 1
+        else:
+            break
+
+    first_h = m.row_heights[0] if m.row_heights else 24
+    if shown > 0:
+        height = used_h + m.chrome_h
+    else:
+        height = min(max(1, side_space), first_h + m.chrome_h)
+    height = min(height, max_total_h)
+    needs_vscroll = shown < m.total_count or not all_measured or height < full_h
+
+    raw_y = m.anchor.bottom() if open_below else (m.anchor.top() - height + 1)
+    min_y = m.avail.top() + eff_margin
+    max_y = max(min_y, m.avail.bottom() - eff_margin - height + 1)
+    y = max(min_y, min(raw_y, max_y))
+
+    sb_w = m.scrollbar_w if needs_vscroll else 0
+    max_w = max(m.anchor.width(), m.avail.width() - 16)
+    width = min(max(m.anchor.width(), m.widest_item_w + sb_w + m.chrome_w), max_w)
+    x = m.anchor.left()
+    if x + width > m.avail.right() + 1:
+        x = max(m.avail.left(), m.avail.right() - width + 1)
+    elif x < m.avail.left():
+        x = m.avail.left()
+    return QRect(x, y, width, height), needs_vscroll
+
+
+def _measure_combobox_row_heights(
+    view: QAbstractItemView, count: int, max_content_limit: int,
+) -> tuple[int, ...]:
+    """Measure combo popup row heights up to the largest available screen side."""
+    fallback = max(20, view.sizeHintForRow(0)) if count > 0 else 24
+    heights: list[int] = []
+    acc = 0
+    for row in range(count):
+        rh = view.sizeHintForRow(row)
+        rh = rh if rh > 0 else fallback
+        heights.append(rh)
+        acc += rh
+        if acc > max_content_limit + fallback:
+            break
+    return tuple(heights)
+
+
 def _fit_combobox_popup(container: QWidget) -> None:
-    """Widen a list-mode QComboBox popup to fit its widest item without screen overflow."""
+    """Size a list-mode QComboBox popup to available screen space with a working vertical scrollbar."""
     combo = container.parent()
     if not isinstance(combo, QComboBox) or combo.count() == 0:
         return
     view = combo.view()
     if view is None:
         return
+    if view.verticalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAlwaysOff:
+        view.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
     col_w = view.sizeHintForColumn(0)
     if col_w <= 0:
         return
     sb = view.verticalScrollBar()
-    sb_w = sb.sizeHint().width() if (sb is not None and combo.count() > combo.maxVisibleItems()) else 0
-    margins = container.contentsMargins()
-    extra = margins.left() + margins.right() + view.frameWidth() * 2 + 4
-    wanted = max(combo.width(), col_w + sb_w + extra)
-    screen = combo.screen() or QApplication.screenAt(combo.mapToGlobal(QPoint(0, 0))) or QApplication.primaryScreen()
-    if screen is not None:
-        avail = screen.availableGeometry()
-        wanted = min(wanted, max(combo.width(), avail.width() - 16))
+    sb_w = sb.sizeHint().width() if sb is not None else 0
+    cm = container.contentsMargins()
+    vm = view.contentsMargins()
+    chrome_w = cm.left() + cm.right() + view.frameWidth() * 2 + 4
+    chrome_h = cm.top() + cm.bottom() + max(vm.top() + vm.bottom(), view.frameWidth() * 2)
+    anchor = QRect(combo.mapToGlobal(QPoint(0, 0)), combo.size())
+    screen = QApplication.screenAt(anchor.center()) or combo.screen() or QApplication.primaryScreen()
+    if screen is None:
+        wanted = max(combo.width(), col_w + (sb_w if combo.count() > combo.maxVisibleItems() else 0) + chrome_w)
         if wanted > container.width():
             container.resize(wanted, container.height())
-        if container.x() + container.width() > avail.right() + 1:
-            container.move(max(avail.left(), avail.right() - container.width() + 1), container.y())
-    elif wanted > container.width():
-        container.resize(wanted, container.height())
+        return
+    avail = screen.availableGeometry()
+    max_side_h = max(avail.height(), container.height())
+    row_heights = _measure_combobox_row_heights(view, combo.count(), max_side_h)
+    rect, needs_vscroll = _compute_combobox_popup_rect(
+        _ComboPopupMetrics(
+            anchor=anchor,
+            avail=avail,
+            row_heights=row_heights,
+            total_count=combo.count(),
+            widest_item_w=col_w,
+            scrollbar_w=sb_w,
+            chrome_w=chrome_w,
+            chrome_h=chrome_h,
+        )
+    )
+    if container.geometry() != rect:
+        container.setGeometry(rect)
+    if needs_vscroll and combo.currentIndex() >= 0:
+        view.scrollTo(view.currentIndex(), QAbstractItemView.ScrollHint.EnsureVisible)
 
 
 class _AppUiPolishFilter(QObject):

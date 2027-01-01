@@ -649,8 +649,8 @@ class BusFaderSpinBox(QDoubleSpinBox):
         dn_url = icon_path("spin-down").as_posix()
         self.setStyleSheet(
             f"QDoubleSpinBox {{ background-color: #3a3a3a; color: {COLORS['text']}; "
-            f"border: 1px solid {COLORS['border']}; border-radius: 2px; padding: 1px 4px; }}"
-            f"QDoubleSpinBox:focus {{ border: 2px solid {COLORS['information']}; }}"
+            f"border: 1px solid {COLORS['border']}; border-radius: 2px; padding: 0px 2px; }}"
+            f"QDoubleSpinBox:focus {{ border-color: {COLORS['information']}; }}"
             f"QDoubleSpinBox:disabled {{ background-color: #2b2b2b; color: {COLORS['dim']}; border-color: #3a3a3a; }}"
             f"QDoubleSpinBox::up-button, QDoubleSpinBox::down-button {{ border: none; background: transparent; }}"
             f"QDoubleSpinBox::up-button:hover:enabled, QDoubleSpinBox::down-button:hover:enabled {{ background: #4a4a4a; }}"
@@ -3602,8 +3602,12 @@ class SignalFlowPanel(QWidget):
             cell.setObjectName("overrideCell")
             cell.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
             cell.setStyleSheet(f"QWidget#overrideCell {{ background-color: {_OVERRIDE_TINT}; }}")
+            bg_item = QTableWidgetItem("")
+            bg_item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+            bg_item.setBackground(QColor(_OVERRIDE_TINT))
+            self.table.setItem(row, 6, bg_item)
         lay = QHBoxLayout(cell)
-        lay.setContentsMargins(4, 2, 4, 2)
+        lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(4)
         spin = BusFaderSpinBox(cell)
         spin.setRange(-144.0, self._fader_ceiling_db)
@@ -3611,8 +3615,8 @@ class SignalFlowPanel(QWidget):
         spin.setValue(value_db)
         spin.valueChanged.connect(lambda val, bn=bus_name: self._emit_override(bn, val))
         editor_h = max(22, spin.sizeHint().height())
-        spin.setMinimumHeight(editor_h)
-        lay.addWidget(spin)
+        spin.setFixedHeight(editor_h)
+        lay.addWidget(spin, 0, Qt.AlignmentFlag.AlignVCenter)
         self._spin_by_bus[bus_name] = spin
         if overridden:
             rst = ConfigResetButton()
@@ -3628,13 +3632,13 @@ class SignalFlowPanel(QWidget):
             )
             rst.clicked.connect(lambda _c=False, bn=bus_name: self.bus_override_reset.emit(bn))
             self._row_reset_btns.append(rst)
-            lay.addWidget(rst)
+            lay.addWidget(rst, 0, Qt.AlignmentFlag.AlignVCenter)
         else:
             spacer = QWidget()
             spacer.setFixedSize(max(24, editor_h + 2), editor_h)
-            lay.addWidget(spacer)
+            lay.addWidget(spacer, 0, Qt.AlignmentFlag.AlignVCenter)
         lay.addStretch(1)
-        self.table.setRowHeight(row, max(self.table.rowHeight(row), editor_h + 6))
+        self.table.setRowHeight(row, max(self.table.rowHeight(row), editor_h + 7))
         self.table.setCellWidget(row, 6, cell)
 
     def _emit_override(self, bus_name: str, val: float) -> None:
