@@ -341,7 +341,7 @@ def test_all_seven_daws_dynamic_col3_headers_and_tier0_graph_tags() -> None:
         ("cubase", "trim_and_fader", "", {"leaf_trim_db": -3.2}, "Pre", "-3.2 dB (Pre)"),
         ("dawproject", "trim_and_fader", "", {"leaf_trim_db": 2.4}, "S1", "+2.4 dB (S1)"),
         ("reaper", "clip_gain_and_fader", "", {"clip_gain_db": 1.8}, "IG", "+1.8 dB (IG)"),
-        ("logic", "clip_gain_and_fader", "", {"clip_gain_db": -3.6}, "RG", "-4 dB (RG)"),
+        ("logic", "clip_gain_and_fader", "", {"clip_gain_db": -3.6}, "RG", "-3.6 dB (RG)"),
         ("studiopro", "trim_and_fader", "input_fx", {"leaf_trim_db": -2.0}, "InFX", "-2.0 dB (InFX)"),
         ("studiopro", "trim_and_fader", "mixtool", {"leaf_trim_db": -2.0}, "Mxt", "-2.0 dB (Mxt)"),
         ("ardour", "clip_gain_and_fader", "", {"clip_gain_db": -1.5}, "RG", "-1.5 dB (RG)"),

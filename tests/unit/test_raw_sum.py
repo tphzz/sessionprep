@@ -666,6 +666,14 @@ def test_block_size_invariance_and_multi_block_batched_seeking(
     assert _null_residual_db(batched_arr, expected) == float("-inf")
 
 
+def _strip_wav_peak_timestamp(raw: bytes) -> bytes:
+    """Zero out libsndfile's 4-byte Unix-seconds timestamp inside a WAV PEAK chunk."""
+    idx = raw.find(b"PEAK")
+    if idx < 0 or idx + 16 > len(raw):
+        return raw
+    return raw[:idx + 12] + b"\x00\x00\x00\x00" + raw[idx + 16:]
+
+
 def test_multirate_impulse_alignment_symmetry_headroom_silence_and_bad_options(tmp_path: Path) -> None:
     # Multi-rate sample-0 impulse alignment + repeat-run determinism (Tests 12, 13, 18)
     for sr in (44_100, 48_000, 96_000, 192_000):
@@ -677,7 +685,7 @@ def test_multirate_impulse_alignment_symmetry_headroom_silence_and_bad_options(t
         o1, o2 = tmp_path / f"o1_{sr}.wav", tmp_path / f"o2_{sr}.wav"
         export_unaltered_sum(src, str(o1), RawSumOptions(output_format="float64"))
         export_unaltered_sum(src, str(o2), RawSumOptions(output_format="float64"))
-        assert o1.read_bytes() == o2.read_bytes()
+        assert _strip_wav_peak_timestamp(o1.read_bytes()) == _strip_wav_peak_timestamp(o2.read_bytes())
         arr, read_sr = sf.read(str(o1), dtype="float64", always_2d=True)
         assert read_sr == sr
         assert arr[0, 0] == 1.0 and arr[17, 1] == -0.5
