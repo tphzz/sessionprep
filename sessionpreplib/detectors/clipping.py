@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import math
+from typing import TYPE_CHECKING
 
 from ..models import ParamSpec
 from ..detector import TrackDetector
 from ..models import DetectorResult, IssueLocation, Severity, TrackContext
-from ..audio import ClippingAnalysis, analyze_clipping_and_overs, is_silent
+
+if TYPE_CHECKING:
+    from ..audio import ClippingAnalysis
 
 
 class ClippingDetector(TrackDetector):
@@ -43,7 +46,7 @@ class ClippingDetector(TrackDetector):
             "<b>OK</b> – No flat-topped clipping or float overs detected.<br/>"
             "<b>INFO</b> – Smooth, unclipped floating-point peaks above 0 dBFS (losslessly "
             "recovered by negative Clip Gain / Peak-Capped RMS).<br/>"
-            "<b>PROBLEM</b> – True flat-topped digital clipping runs (or non-finite samples) found."
+            "<b>PROBLEM</b> – True flat-topped digital clipping runs (or corrupted/invalid audio samples) found."
             "<br/><br/>"
             "<b>Interpretation</b><br/>"
             "Flat-topped digital clipping permanently truncates the waveform and causes audible "
@@ -134,6 +137,8 @@ class ClippingDetector(TrackDetector):
         )
 
     def analyze(self, track: TrackContext) -> DetectorResult:
+        from ..audio import analyze_clipping_and_overs, is_silent
+
         data = track.audio_data
         if is_silent(track) or data is None:
             return DetectorResult(

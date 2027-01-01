@@ -15,12 +15,14 @@ from typing import Any
 from ..daw_processor import DawProcessor, StageProgress
 from ..models import DawCommand, DawCommandResult, LogicDawState, ParamSpec, SessionContext, TrackContext
 from ..signal_flow import (
+    GAIN_MODE_CLIP_AND_FADER,
     GAIN_MODE_TRIM_AND_FADER,
     GAIN_MODE_TRIM_UNITY,
     MixerSession,
     MixerTrack,
     SignalFlowGraph,
     TrackStagingPlan,
+    TrimPolicyConfig,
     resolve_effective_gain_mode,
 )
 from ..strip_silence import (
@@ -33,6 +35,8 @@ from ..strip_silence import (
     compute_strip_regions_from_envelope,
 )
 from .dawproject_signal_flow import strip_known_audio_ext as _strip_known_audio_ext
+from .daw_topology_extractors import extract_logic_snapshot_from_bytes
+from .template_topology import evaluate_template_topology
 from .logic_audit import (
     SUPPORTED_LOGIC_FORMATS,
     LogicTemplateAudit,
@@ -71,6 +75,7 @@ from .logic_writer import (
     commit_logicx_bundle_atomic,
     find_clean_placeholder_oids,
     hide_and_power_off_tracks,
+    patch_track_regions_gain_db,
     reuse_audio_track,
     seed_used_media_names,
     set_channel_fader_db,
@@ -79,6 +84,7 @@ from .logic_writer import (
     stage_logic_wav_for_import,
     update_logic_metadata_samplerate,
 )
+from .project_io import DestinationCheckSpec, validate_project_destination
 
 log = logging.getLogger(__name__)
 
@@ -160,6 +166,7 @@ class LogicDawProcessor(DawProcessor):
     name = "Logic Pro"
     fader_ceiling_db = LOGIC_FADER_MAX_DB
     output_kind = "folder"
+    is_bundle_output = True
     output_file_filter = ""
     output_dialog_title = "Select Parent Folder for Logic Pro Project"
 
@@ -317,6 +324,8 @@ class LogicDawProcessor(DawProcessor):
             new_state["track_order"] = track_order
         if isinstance(prev.get("bus_fader_overrides"), dict) and prev["bus_fader_overrides"]:
             new_state["bus_fader_overrides"] = dict(prev["bus_fader_overrides"])
+        if isinstance(prev.get("bus_outlier_overrides"), dict) and prev["bus_outlier_overrides"]:
+            new_state["bus_outlier_overrides"] = dict(prev["bus_outlier_overrides"])
         if isinstance(prev.get("strip_overrides"), dict) and prev["strip_overrides"]:
             new_state["strip_overrides"] = dict(prev["strip_overrides"])
         session.daw_state[self.id] = dict(new_state)
@@ -351,6 +360,7 @@ class LogicDawProcessor(DawProcessor):
         cfg = session.config or {}
         l_state = session.daw_state.get(self.id, {})
         overrides = l_state.get("bus_fader_overrides")
+        bus_out_ovr = l_state.get("bus_outlier_overrides")
         raw_method = cfg.get("logic_track_gain_method")
         if raw_method is None:
             raw_method = cfg.get("logic_gain_mode")
@@ -367,6 +377,7 @@ class LogicDawProcessor(DawProcessor):
             apply_track_colors=bool(cfg.get("logic_apply_track_colors", True)),
             fader_ceiling_db=float(self.fader_ceiling_db),
             bus_fader_overrides=dict(overrides) if isinstance(overrides, dict) else None,
+            bus_outlier_overrides=dict(bus_out_ovr) if isinstance(bus_out_ovr, dict) else None,
         )
 
     def _effective_strip_settings(
@@ -532,7 +543,7 @@ class LogicDawProcessor(DawProcessor):
                 rates.append(sr)
         return rates
 
-    def _load_template_preview_base(self, opts: LogicStageOptions) -> tuple[LogicMixerMap, int, bool]:
+    def _load_template_preview_base(self, opts: LogicStageOptions) -> tuple[LogicMixerMap, int, bool, bytes]:
         from logicxkit.logic.services.arrange.project_copy import find_project
         from logicxkit.logic.services.regions.audio_regions import read_audio_regions
 
@@ -541,22 +552,50 @@ class LogicDawProcessor(DawProcessor):
         tpl_sr = logic_project_samplerate(proj, data=data, alternative=active_alt)
         has_audio = bool(read_audio_regions(data))
         mmap = logic_to_mixer_session(data, sample_rate=tpl_sr, apply_trim_gain=opts.apply_trim_gain)
-        return mmap, tpl_sr, has_audio
+        return mmap, tpl_sr, has_audio, data
+
+    def _apply_preview_hidden_flags(
+        self,
+        tracks: list[MixerTrack],
+        mmap: LogicMixerMap,
+        tpl_data: bytes,
+        records: list[_LogicLeafRecord],
+    ) -> list[MixerTrack]:
+        snap = extract_logic_snapshot_from_bytes(tpl_data, self._template_path)
+        assignments = {rec.entry_id: rec.folder_id for rec in records}
+        topo = evaluate_template_topology(snap, assignments, cleanup_enabled=True, auto_route_enabled=True)
+        hidden_nids = {nid for nid, plan in topo.plans_by_id.items() if plan.fate == "hidden_powered_off"}
+        if not hidden_nids:
+            return tracks
+        out: list[MixerTrack] = []
+        for mt in tracks:
+            oid = mmap.object_id_by_track_name.get(mt.name)
+            ow = mmap.owner_by_track_name.get(mt.name)
+            is_hidden = (
+                (oid is not None and f"stack:{oid}" in hidden_nids)
+                or (ow is not None and f"aux:{ow}" in hidden_nids)
+            )
+            out.append(replace(mt, is_inactive=True) if is_hidden else mt)
+        return out
 
     def _build_preview_mixer_map(
         self,
         records: list[_LogicLeafRecord],
         opts: LogicStageOptions,
         *,
-        base_info: tuple[LogicMixerMap, int, bool] | None = None,
+        base_info: tuple[LogicMixerMap, int, bool, bytes] | None = None,
     ) -> LogicMixerMap:
         if self._is_blank_project:
             return self._build_blank_preview_map(records, opts)
-        mmap, tpl_sr, has_audio = base_info if base_info is not None else self._load_template_preview_base(opts)
+        mmap, tpl_sr, has_audio, tpl_data = (
+            base_info if base_info is not None else self._load_template_preview_base(opts)
+        )
         eff_sr = resolve_target_logic_samplerate(
             self._record_sample_rates(records), template_sr=tpl_sr, has_existing_audio=has_audio
         )
         tracks = list(mmap.mixer.tracks)
+        if opts.hide_unused_stacks:
+            tracks = self._apply_preview_hidden_flags(tracks, mmap, tpl_data, records)
         idx = len(tracks)
         for rec in records:
             target_name = mmap.folder_id_to_track_name.get(rec.folder_id)
@@ -609,6 +648,18 @@ class LogicDawProcessor(DawProcessor):
         ))
         donor = logic_donor_trim_info()
         dmap = {"Mono": donor, "Stereo": donor} if opts.apply_trim_gain else None
+        trim_policy = (
+            TrimPolicyConfig(
+                preferred_plugin_id=donor.plugin_id,
+                preferred_plugin_label=LOGIC_GAIN_PLUGIN_NAME,
+                slot_label="Slot 1",
+                next_slot_label="Slot 2",
+                pre_slot_a=False,
+                donor_by_format=dmap or {},
+            )
+            if opts.apply_trim_gain
+            else None
+        )
         seed = resolve_blank_logic_seed()
         tpl_sr, pan_law = 48000, None
         if seed is not None:
@@ -622,7 +673,12 @@ class LogicDawProcessor(DawProcessor):
             cls._record_sample_rates(records), template_sr=tpl_sr, has_existing_audio=False
         )
         return LogicMixerMap(
-            mixer=MixerSession(sample_rate=eff_sr, tracks=tuple(tracks), donor_trim_by_format=dmap),
+            mixer=MixerSession(
+                sample_rate=eff_sr,
+                tracks=tuple(tracks),
+                donor_trim_by_format=dmap,
+                trim_policy=trim_policy,
+            ),
             pan_law=pan_law,
         )
 
@@ -639,7 +695,7 @@ class LogicDawProcessor(DawProcessor):
             return None
         opts = self._stage_options_from_session(session)
         used_names: set[str] = {"stereo out", "output 1-2", "master"}
-        base_info: tuple[LogicMixerMap, int, bool] | None = None
+        base_info: tuple[LogicMixerMap, int, bool, bytes] | None = None
         if self._is_blank_project:
             used_names |= {
                 str(f.get("name", "")).strip().lower()
@@ -659,8 +715,10 @@ class LogicDawProcessor(DawProcessor):
             r.track_name.lower(): (r.plan.clip_gain_db, r.plan.fader_db, r.plan.baked_gain_db, r.plan.trim_gain_db)
             for r in records
         }
+        leaf_tracks = {r.track_name: r.out_tc for r in records}
         return run_logic_signal_flow(
-            mmap, session, leaf_entries, leaf_gains, opts, progress_cb=progress_cb, cancel_cb=cancel_cb
+            mmap, session, leaf_entries, leaf_gains, opts,
+            leaf_tracks=leaf_tracks, progress_cb=progress_cb, cancel_cb=cancel_cb,
         )
 
     # ── Transfer Execution (Atomic .logicx Package Creation) ───────────
@@ -805,7 +863,112 @@ class LogicDawProcessor(DawProcessor):
         return data, placed, hidden_names, added_count
 
     @staticmethod
+    def _seed_active_logic_objects(
+        data: bytes,
+        lmap: LogicMixerMap,
+        all_stacks: list[Any],
+        arrange_tracks: list[dict[str, Any]],
+        populated_stack_oids: set[int],
+        extra_unused_oids: set[int],
+    ) -> tuple[set[int], set[int], set[str]]:
+        """Seed active arrange object IDs, active mixer owners, and template-fed input buses."""
+        key_to_oid = {int(t["key"]): int(t["object_id"]) for t in arrange_tracks}
+        stack_oids = {int(s.object_id) for s in all_stacks}
+        member_oids_all = {
+            key_to_oid[int(mk)] for st in all_stacks for mk, _nm in st.members if int(mk) in key_to_oid
+        }
+        non_stack_oids = [int(t["object_id"]) for t in arrange_tracks if int(t["object_id"]) not in stack_oids]
+        clean_ph = set(find_clean_placeholder_oids(data, non_stack_oids)) | extra_unused_oids
+
+        active_oids: set[int] = set(populated_stack_oids)
+        for st in all_stacks:
+            m_oids = [key_to_oid[int(mk)] for mk, _nm in st.members if int(mk) in key_to_oid]
+            if any(oid not in stack_oids and oid not in clean_ph for oid in m_oids):
+                active_oids.add(int(st.object_id))
+        for oid in non_stack_oids:
+            if oid not in member_oids_all and oid not in clean_ph:
+                active_oids.add(oid)
+
+        main_fed = {mt.output_bus for mt in lmap.mixer.tracks if mt.output_bus and mt.output_bus != LOGIC_STEREO_OUT_BUS_ID}
+        active_send_fed = {
+            s.destination_bus for mt in lmap.mixer.tracks for s in mt.sends
+            if not s.is_muted and s.destination_bus != LOGIC_STEREO_OUT_BUS_ID and (s.volume_db or -144.0) > -90.0
+        }
+        template_fed = main_fed | {
+            s.destination_bus for mt in lmap.mixer.tracks for s in mt.sends if not s.is_muted
+        }
+        active_owners: set[int] = set()
+        for mt in lmap.mixer.tracks:
+            mt_oid = lmap.object_id_by_track_name.get(mt.name)
+            ow = lmap.owner_by_track_name.get(mt.name)
+            if mt_oid is not None and mt_oid in active_oids and ow is not None:
+                active_owners.add(ow)
+            if (
+                mt.track_type == "Aux"
+                and mt.input_bus
+                and mt.input_bus not in main_fed
+                and mt.input_bus not in active_send_fed
+                and mt.output_bus
+                and mt.output_bus != LOGIC_STEREO_OUT_BUS_ID
+                and ow is not None
+            ):
+                active_owners.add(ow)
+                if mt_oid is not None:
+                    active_oids.add(mt_oid)
+        return active_oids, active_owners, template_fed
+
+    @staticmethod
+    def _propagate_active_logic_routing(
+        lmap: LogicMixerMap,
+        all_stacks: list[Any],
+        active_oids: set[int],
+        active_owners: set[int],
+    ) -> None:
+        stack_by_oid = {int(s.object_id): s for s in all_stacks}
+        mt_by_owner = {
+            ow: mt for mt in lmap.mixer.tracks if (ow := lmap.owner_by_track_name.get(mt.name)) is not None
+        }
+        owner_by_bus = {
+            mt.input_bus: ow for mt in lmap.mixer.tracks
+            if mt.input_bus and (ow := lmap.owner_by_track_name.get(mt.name)) is not None
+        }
+        oid_by_owner = {
+            ow: oid for nm, ow in lmap.owner_by_track_name.items()
+            if (oid := lmap.object_id_by_track_name.get(nm)) is not None
+        }
+        owner_by_oid = {oid: ow for ow, oid in oid_by_owner.items()}
+        changed = True
+        while changed:
+            changed = False
+            for oid in list(active_oids):
+                ow = owner_by_oid.get(oid)
+                if ow is not None and ow not in active_owners:
+                    active_owners.add(ow)
+                    changed = True
+                cur = stack_by_oid.get(oid)
+                while cur is not None and cur.parent is not None:
+                    p_oid = int(cur.parent)
+                    if p_oid not in active_oids:
+                        active_oids.add(p_oid)
+                        changed = True
+                    cur = stack_by_oid.get(p_oid)
+            for ow in list(active_owners):
+                mt = mt_by_owner.get(ow)
+                if mt is None:
+                    continue
+                targets = [mt.output_bus] + [s.destination_bus for s in mt.sends if not s.is_muted]
+                for bus in targets:
+                    dst_ow = owner_by_bus.get(bus) if bus else None
+                    if dst_ow is not None and dst_ow not in active_owners:
+                        active_owners.add(dst_ow)
+                        changed = True
+                        dst_oid = oid_by_owner.get(dst_ow)
+                        if dst_oid is not None and dst_oid not in active_oids:
+                            active_oids.add(dst_oid)
+
+    @classmethod
     def _hide_unused_template_stacks(
+        cls,
         data: bytes,
         populated_stack_oids: set[int],
         extra_unused_oids: list[int],
@@ -813,26 +976,35 @@ class LogicDawProcessor(DawProcessor):
         from logicxkit.logic.services.arrange.stacks import read_stacks, read_tracks
 
         all_stacks = read_stacks(data)
-        key_to_oid = {int(t["key"]): int(t["object_id"]) for t in read_tracks(data)}
-        stack_by_oid = {int(s.object_id): s for s in all_stacks}
-        active_stack_oids: set[int] = set(populated_stack_oids)
-        for st_oid in list(populated_stack_oids):
-            cur = stack_by_oid.get(st_oid)
-            while cur is not None and cur.parent is not None:
-                p_oid = int(cur.parent)
-                active_stack_oids.add(p_oid)
-                cur = stack_by_oid.get(p_oid)
+        arrange_tracks = read_tracks(data)
+        arrange_oids = {int(t["object_id"]) for t in arrange_tracks}
+        key_to_oid = {int(t["key"]): int(t["object_id"]) for t in arrange_tracks}
+        stack_oids = {int(s.object_id) for s in all_stacks}
+        lmap = logic_to_mixer_session(data, apply_trim_gain=False)
+        active_oids, active_owners, template_fed = cls._seed_active_logic_objects(
+            data, lmap, all_stacks, arrange_tracks, populated_stack_oids, set(extra_unused_oids),
+        )
+        cls._propagate_active_logic_routing(lmap, all_stacks, active_oids, active_owners)
+
         hide_oids = list(extra_unused_oids)
         hidden_names: list[str] = []
         for st in all_stacks:
-            if int(st.object_id) in active_stack_oids:
+            if int(st.object_id) in active_oids:
                 continue
             hide_oids.append(int(st.object_id))
             hidden_names.append(st.name)
             for m_key, _m_name in st.members:
                 m_oid = key_to_oid.get(int(m_key))
-                if m_oid is not None and m_oid not in active_stack_oids:
+                if m_oid is not None and m_oid not in active_oids:
                     hide_oids.append(m_oid)
+        for mt in lmap.mixer.tracks:
+            if mt.track_type != "Aux" or not mt.input_bus or mt.input_bus not in template_fed:
+                continue
+            oid = lmap.object_id_by_track_name.get(mt.name)
+            ow = lmap.owner_by_track_name.get(mt.name)
+            if oid is not None and oid in arrange_oids and oid not in stack_oids and ow not in active_owners:
+                hide_oids.append(oid)
+                hidden_names.append(mt.name)
         if hide_oids:
             data = hide_and_power_off_tracks(data, list(dict.fromkeys(hide_oids)))
         return data, hidden_names
@@ -916,7 +1088,7 @@ class LogicDawProcessor(DawProcessor):
             project_sr=media.project_sr,
             src_sr=staged.src_sr,
             total_frames=staged.frames,
-            region_gain_db=int(round(rec.plan.clip_gain_db)),
+            region_gain_db=round(float(rec.plan.clip_gain_db), 1) + 0.0,
             colour=rec.colour,
             strip_res=rec.strip_res,
         )
@@ -939,18 +1111,24 @@ class LogicDawProcessor(DawProcessor):
         mmap = logic_to_mixer_session(data, sample_rate=project_sr, apply_trim_gain=opts.apply_trim_gain)
         leaf_entries: dict[str, tuple[str, TrackStagingPlan]] = {}
         leaf_gains: dict[str, tuple[float, float, float, float]] = {}
+        leaf_tracks: dict[str, TrackContext] = {}
         for item in placed:
             if item.regions_created <= 0:
                 continue
             cur_owner = live_bmap.get(item.object_id, item.owner)
-            mname = mmap.owner_to_track_name.get(cur_owner, item.rec.track_name).lower()
+            mname_raw = mmap.owner_to_track_name.get(cur_owner, item.rec.track_name)
+            mname = mname_raw.lower()
             leaf_entries[mname] = (item.rec.plan.filepath, item.rec.plan)
             leaf_gains[mname] = (
                 item.rec.plan.clip_gain_db, item.rec.plan.fader_db,
                 item.rec.plan.baked_gain_db, item.rec.plan.trim_gain_db,
             )
+            leaf_tracks[mname_raw] = item.rec.out_tc
         sf_cb = progress.sub_callback(0.66, 0.88, prefix="Computing Signal Flow: ") if progress is not None else None
-        graph = run_logic_signal_flow(mmap, session, leaf_entries, leaf_gains, opts, progress_cb=sf_cb)
+        graph = run_logic_signal_flow(
+            mmap, session, leaf_entries, leaf_gains, opts,
+            leaf_tracks=leaf_tracks, strict_slot_a=True, progress_cb=sf_cb,
+        )
         if progress is not None:
             progress.emit(0.90, "Applying bus trims and faders\u2026")
         auto_slot1 = _automated_slot1_objects(data)
@@ -969,16 +1147,51 @@ class LogicDawProcessor(DawProcessor):
 
         final_faders: dict[str, float] = {}
         live_bmap_after = bound_channels(data)
+        is_v13 = graph.solver_mode == "v13"
+        allow_conv = opts.gain_mode in (GAIN_MODE_TRIM_AND_FADER, GAIN_MODE_CLIP_AND_FADER)
         for item in placed:
             cur_owner = live_bmap_after.get(item.object_id, item.owner)
             mname = mmap.owner_to_track_name.get(live_bmap.get(item.object_id, item.owner), item.rec.track_name)
             node = graph.nodes.get(mname)
-            if node is not None and abs(node.recommended_fader_db - item.rec.plan.fader_db) >= 0.05:
+            eps = 1e-4 if (is_v13 and allow_conv and abs(item.rec.plan.baked_gain_db) < 1e-9) else 0.05
+            trim_failed = False
+            if node is not None and is_v13 and allow_conv:
+                stereo = bool(item.rec.out_tc.channels and item.rec.out_tc.channels >= 2)
+                if opts.insert_track_trim and opts.apply_trim_gain and abs(node.leaf_trim_db - item.rec.plan.trim_gain_db) >= eps:
+                    data, ok_tr = apply_slot1_utility_gain(data, cur_owner, node.leaf_trim_db, stereo=stereo, object_id=item.object_id)
+                    if not ok_tr:
+                        trim_failed = True
+                elif (not opts.insert_track_trim) and abs(item.rec.plan.baked_gain_db) < 1e-9 and abs(round(node.clip_gain_db, 1) - round(item.rec.plan.clip_gain_db, 1)) >= 0.05:
+                    data = patch_track_regions_gain_db(
+                        data, item.rec.track_name, round(float(node.clip_gain_db), 1) + 0.0, object_id=item.object_id,
+                    )
+            if node is not None and not trim_failed and abs(node.recommended_fader_db - item.rec.plan.fader_db) >= eps:
                 data = set_channel_fader_db(data, cur_owner, node.recommended_fader_db, ceiling_db=opts.fader_ceiling_db)
                 final_faders[item.rec.entry_id] = node.recommended_fader_db
             else:
                 final_faders[item.rec.entry_id] = item.rec.plan.fader_db
         return data, graph, final_faders
+
+    def validate_output_destination(
+        self,
+        session: SessionContext,
+        output_path: str,
+        *,
+        replace_existing: bool = True,
+    ) -> str | None:
+        if not (output_path or "").strip():
+            return None
+        dest = Path(output_path)
+        return validate_project_destination(DestinationCheckSpec(
+            output_path=dest,
+            project_root=dest,
+            output_kind="folder",
+            daw_label="Logic Pro",
+            template_path=self._template_path,
+            is_blank_project=self._is_blank_project,
+            replace_existing=replace_existing,
+            session=session,
+        ))
 
     def transfer(
         self,
@@ -987,25 +1200,22 @@ class LogicDawProcessor(DawProcessor):
         progress_cb: Callable[[int, int, str], None] | None = None,
         close_when_done: bool = True,
     ) -> list[DawCommandResult]:
+        del close_when_done
         if not session.daw_state.get(self.id, {}).get("assignments"):
             return []
         dest = Path(output_path)
-        if not self._is_blank_project and self._template_path:
-            if os.path.normcase(os.path.realpath(str(dest))) == os.path.normcase(os.path.realpath(self._template_path)):
-                return [DawCommandResult(
-                    DawCommand("save_project", output_path, {}), False,
-                    "Choose a different output path to preserve the Logic Pro .logicx template.",
-                )]
+        replace_existing = not session.config.get("_batch_transfer", False)
+        dest_err = self.validate_output_destination(session, output_path, replace_existing=replace_existing)
+        if dest_err:
+            return [DawCommandResult(DawCommand("save_project", output_path, {}), False, dest_err)]
         opts = self._stage_options_from_session(session)
         results: list[DawCommandResult] = []
         progress = StageProgress(progress_cb)
         progress.emit(0.01, "Building Logic Pro project\u2026")
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        tmp_root = Path(tempfile.mkdtemp(prefix=f".{dest.name}.sp_stage_", dir=str(dest.parent)))
+        tmp_root: Path | None = None
         try:
-            replace_existing = not session.config.get("_batch_transfer", False)
-            if not replace_existing and (dest.exists() or dest.is_symlink()):
-                raise FileExistsError(f"Output Logic Pro project already exists: {dest}")
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            tmp_root = Path(tempfile.mkdtemp(prefix=f".{dest.name}.sp_stage_", dir=str(dest.parent)))
             graph, placed, final_faders, hidden_names, clip_warnings = self._execute_staged_transfer(
                 session, opts, dest, tmp_root, results,
                 replace_existing=replace_existing, progress=progress,
@@ -1014,8 +1224,16 @@ class LogicDawProcessor(DawProcessor):
                 session.daw_command_log.extend(results)
                 return results
             if graph is not None:
-                session.daw_state.setdefault(self.id, {})["signal_flow"] = graph.to_dict()
-            self._append_transfer_results(results, placed, final_faders, hidden_names, clip_warnings, output_path)
+                sf_dict = graph.to_dict()
+                from .export_readback import attach_export_readback_to_signal_flow
+
+                attach_export_readback_to_signal_flow(
+                    "logic", str(dest), sf_dict, leaf_uses_trim=(opts.insert_track_trim and opts.apply_trim_gain),
+                )
+                session.daw_state.setdefault(self.id, {})["signal_flow"] = sf_dict
+            self._append_transfer_results(
+                results, placed, final_faders, hidden_names, clip_warnings, output_path, graph=graph, opts=opts,
+            )
             progress.emit(1.0, f"Saved {dest.name}")
         except Exception as exc:
             for r in results:
@@ -1024,7 +1242,8 @@ class LogicDawProcessor(DawProcessor):
                     r.error = "Track could not be published because Logic Pro project save failed."
             results.append(DawCommandResult(DawCommand("save_project", output_path, {}), False, f"Failed to save: {exc}"))
         finally:
-            cleanup_dir_safe(tmp_root)
+            if tmp_root is not None:
+                cleanup_dir_safe(tmp_root)
         session.daw_command_log.extend(results)
         return results
 
@@ -1126,7 +1345,12 @@ class LogicDawProcessor(DawProcessor):
         hidden_names: list[str],
         clip_warnings: list[tuple[str, float]],
         output_path: str,
+        *,
+        graph: SignalFlowGraph | None = None,
+        opts: LogicStageOptions | None = None,
     ) -> None:
+        is_v13 = graph is not None and graph.solver_mode == "v13"
+        uses_trim = bool(opts is not None and opts.insert_track_trim and opts.apply_trim_gain)
         for item in placed:
             rec = item.rec
             fader_out = final_faders.get(rec.entry_id, rec.plan.fader_db)
@@ -1134,9 +1358,15 @@ class LogicDawProcessor(DawProcessor):
                 DawCommand("add_track", rec.entry_id, {"folder": rec.folder_name, "fader_db": fader_out}),
                 True,
             ))
-            if abs(rec.plan.clip_gain_db) >= 0.5:
+            nd = graph.nodes.get(rec.track_name) if (is_v13 and graph is not None) else None
+            cg_val = (
+                nd.clip_gain_db
+                if (nd is not None and not uses_trim and abs(rec.plan.baked_gain_db) < 1e-9)
+                else rec.plan.clip_gain_db
+            )
+            if abs(cg_val) >= 0.05:
                 results.append(DawCommandResult(
-                    DawCommand("set_region_gain", rec.track_name, {"region_gain_db": int(round(rec.plan.clip_gain_db))}),
+                    DawCommand("set_region_gain", rec.track_name, {"region_gain_db": round(float(cg_val), 1) + 0.0}),
                     True,
                 ))
             if rec.strip_res is not None:

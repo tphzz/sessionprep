@@ -11,8 +11,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from functools import lru_cache
 import math
+from typing import TYPE_CHECKING
 
-import numpy as np
+if TYPE_CHECKING:
+    import numpy as np
 
 
 @dataclass(frozen=True, slots=True)
@@ -152,6 +154,8 @@ def overlapping_mix_bands(freq_min_hz: float, freq_max_hz: float) -> tuple[MixBa
 @lru_cache(maxsize=1)
 def _get_sosfilt_inplace():
     """Return an in-place ``(sos, x_ch_n, zi_ch_sec_2)`` kernel with public fallback."""
+    import numpy as np
+
     try:
         from scipy.signal._sosfilt import _sosfilt as c_sosfilt
 
@@ -183,6 +187,8 @@ def prepare_mix_band_coeffs(sample_rate: float) -> None:
 @lru_cache(maxsize=16)
 def _blackman_ramp(sample_rate: float, duration_sec: float) -> np.ndarray:
     """Unit C2-continuous Blackman-integrated S-curve ramp."""
+    import numpy as np
+
     length = max(2, round(duration_sec * sample_rate))
     t = np.linspace(0.0, 1.0, length, dtype=np.float64)
     phase = (2.0 * np.pi) * t
@@ -204,6 +210,8 @@ def _butter4_matched_allpass(bw4_sos: np.ndarray) -> np.ndarray:
     reciprocal polynomial section ``[a2, a1, 1, 1, a1, a2]`` has unity magnitude
     everywhere and matches the phase of ``LR8_LP + LR8_HP`` to machine precision.
     """
+    import numpy as np
+
     ap = np.empty_like(bw4_sos, dtype=np.float64)
     ap[:, 0] = bw4_sos[:, 5]
     ap[:, 1] = bw4_sos[:, 4]
@@ -219,6 +227,7 @@ def _design_lr8_ladder(
     sample_rate: float,
 ) -> tuple[tuple[np.ndarray, np.ndarray, np.ndarray], ...]:
     """Design all active LR8 split stages ``(lp_sos, hp_sos, ap_sos)`` for *sample_rate*."""
+    import numpy as np
     from scipy.signal import butter
 
     nyquist = 0.5 * sample_rate
@@ -241,6 +250,9 @@ class _StepSmoother:
     """Superposed C2-smooth step response for click-free gain transitions."""
 
     def __init__(self, curve: np.ndarray, initial: float = 0.0) -> None:
+        import numpy as np
+
+        self._np = np
         self._curve = curve
         self._len = len(curve)
         self._buf = np.full(self._len, float(initial), dtype=np.float64)
@@ -265,6 +277,7 @@ class _StepSmoother:
         self.value = val
 
     def set_target(self, target: float) -> None:
+        np = self._np
         new_target = float(target)
         delta = new_target - self.target
         if delta == 0.0:
@@ -327,6 +340,9 @@ class MixBandFilterbank:
             raise ValueError(f"sample_rate must be positive and finite, got {sample_rate!r}.")
         if channels < 1:
             raise ValueError(f"channels must be >= 1, got {channels!r}.")
+        import numpy as np
+
+        self._np = np
         self.sample_rate = float(sample_rate)
         self.channels = int(channels)
         self._max_chunk = max(16, int(max_chunk))
@@ -357,6 +373,7 @@ class MixBandFilterbank:
         self._warmup_remaining = 0
 
     def _init_scratch_buffers(self) -> None:
+        np = self._np
         ch = self.channels
         self._lp_zi = [np.zeros((ch, 4, 2), dtype=np.float64) for _ in range(self._num_stages)]
         self._hp_zi = [np.zeros((ch, 4, 2), dtype=np.float64) for _ in range(self._num_stages)]
@@ -407,6 +424,7 @@ class MixBandFilterbank:
             zi.fill(0.0)
 
     def _sanitize_into(self, src: np.ndarray, dst: np.ndarray) -> None:
+        np = self._np
         n = src.shape[0]
         target = dst[:n]
         np.copyto(target, src)
@@ -421,6 +439,7 @@ class MixBandFilterbank:
         """Warm up LR8 states off the audio thread using audio preceding playback start."""
         if not warmup or not self._filter_active or pre_audio.size == 0 or self._num_stages == 0:
             return
+        np = self._np
         arr = np.asarray(pre_audio, dtype=np.float64)
         if arr.ndim == 1:
             arr = arr[:, np.newaxis]
@@ -472,6 +491,7 @@ class MixBandFilterbank:
             self._wet.set_target(1.0)
 
     def _run_ladder_warmup(self, clean: np.ndarray, gains: tuple[float, ...]) -> None:
+        np = self._np
         stages = self._stages
         sosfilt_ip = self._sosfilt
         n = clean.shape[0]
@@ -497,8 +517,8 @@ class MixBandFilterbank:
                 out_sum += high
             has_sum = True
 
-    @staticmethod
     def _flush_zi_group(
+        self,
         zi_list: list[np.ndarray],
         abs_buf: np.ndarray,
         abs_0: np.ndarray,
@@ -507,6 +527,7 @@ class MixBandFilterbank:
         m_b: np.ndarray,
         mask_3d: np.ndarray,
     ) -> None:
+        np = self._np
         thr = _ZI_FLUSH_THRESHOLD
         for zi in zi_list:
             np.absolute(zi, out=abs_buf)
@@ -528,6 +549,7 @@ class MixBandFilterbank:
         )
 
     def _process_filtered_chunk(self, buf: np.ndarray, *, dry_warmup: bool = False) -> None:
+        np = self._np
         stages = self._stages
         sosfilt_ip = self._sosfilt
         n = buf.shape[0]
@@ -603,6 +625,7 @@ class MixBandFilterbank:
 
     def process(self, audio: np.ndarray) -> np.ndarray:
         """Return a processed float64 copy of 1-D or 2-D *audio*."""
+        np = self._np
         arr = np.asarray(audio, dtype=np.float64)
         was_1d = arr.ndim == 1
         work = arr[:, np.newaxis].copy() if was_1d else arr.copy()

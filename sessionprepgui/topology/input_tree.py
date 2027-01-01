@@ -207,73 +207,65 @@ class InputTree(QTreeWidget):
     ) -> None:
         """Rebuild the tree from *source_tracks*."""
         state = self._save_state()
-        self.clear()
         ok_tracks = [t for t in source_tracks if t.status == "OK"]
         used = used_channels(topology) if topology else set()
+        was_updates = self.updatesEnabled()
+        self.setUpdatesEnabled(False)
+        try:
+            self.clear()
+            top_items = [self._build_input_file_item(track, used) for track in ok_tracks]
+            if top_items:
+                self.addTopLevelItems(top_items)
+            self.expandAll()
+            self._restore_state(state)
+        finally:
+            self.setUpdatesEnabled(was_updates)
 
-        for track in ok_tracks:
-            unassigned = {
-                ch
-                for ch in range(track.channels)
-                if (track.filename, ch) not in used
-            }
+    @staticmethod
+    def _build_input_file_item(
+        track: TrackContext, used: set[tuple[str, int]]
+    ) -> QTreeWidgetItem:
+        unassigned = {ch for ch in range(track.channels) if (track.filename, ch) not in used}
+        p1_warnings = [
+            res.summary
+            for res in track.detector_results.values()
+            if res.severity and res.severity.name != "CLEAN"
+        ]
+        file_color = FILE_COLOR_WARNING if p1_warnings else (FILE_COLOR_OK if unassigned else _DIM)
+        file_item = QTreeWidgetItem()
+        display_name = track.filename
+        if p1_warnings:
+            display_name += f"  [{', '.join(p1_warnings)}]"
+            file_item.setToolTip(COL_NAME, "\\n".join(p1_warnings))
 
-            # Check for Phase 1 detector warnings/suggestions
-            p1_warnings = []
-            for _det_id, res in track.detector_results.items():
-                if res.severity and res.severity.name != "CLEAN":
-                    p1_warnings.append(res.summary)
+        file_item.setText(COL_NAME, display_name)
+        file_item.setForeground(COL_NAME, file_color)
+        file_item.setText(COL_CH, str(track.channels))
+        file_item.setForeground(COL_CH, _DIM)
+        file_item.setText(COL_SR, str(track.samplerate))
+        file_item.setForeground(COL_SR, _DIM)
+        file_item.setText(COL_BIT, track.bitdepth or "")
+        file_item.setForeground(COL_BIT, _DIM)
+        file_item.setText(COL_DUR, _format_duration(track.duration_sec))
+        file_item.setForeground(COL_DUR, _DIM)
+        file_item.setData(COL_NAME, Qt.ItemDataRole.UserRole, ("file", track.filename))
+        file_item.setFlags(file_item.flags() | Qt.ItemFlag.ItemIsDragEnabled)
+        if unassigned:
+            _set_routing_status(file_item, f"{len(unassigned)} unassigned")
 
-            file_color = FILE_COLOR_OK if unassigned else _DIM
-            if p1_warnings:
-                file_color = FILE_COLOR_WARNING
-
-            file_item = QTreeWidgetItem()
-
-            display_name = track.filename
-            if p1_warnings:
-                display_name += f"  [{', '.join(p1_warnings)}]"
-                file_item.setToolTip(COL_NAME, "\\n".join(p1_warnings))
-
-            file_item.setText(COL_NAME, display_name)
-            file_item.setForeground(COL_NAME, file_color)
-            file_item.setText(COL_CH, str(track.channels))
-            file_item.setForeground(COL_CH, _DIM)
-            file_item.setText(COL_SR, str(track.samplerate))
-            file_item.setForeground(COL_SR, _DIM)
-            file_item.setText(COL_BIT, track.bitdepth or "")
-            file_item.setForeground(COL_BIT, _DIM)
-            file_item.setText(COL_DUR, _format_duration(track.duration_sec))
-            file_item.setForeground(COL_DUR, _DIM)
-            file_item.setData(
-                COL_NAME, Qt.ItemDataRole.UserRole, ("file", track.filename))
-            file_item.setFlags(
-                file_item.flags() | Qt.ItemFlag.ItemIsDragEnabled)
-            if unassigned:
-                _set_routing_status(file_item, f"{len(unassigned)} unassigned")
-
-            # Channel children
-            for ch in range(track.channels):
-                label = channel_label(ch, track.channels)
-                ch_item = QTreeWidgetItem()
-                ch_item.setText(COL_NAME, f"{ch} ({label}): {track.filename}")
-                if ch in unassigned:
-                    ch_item.setForeground(COL_NAME, UNASSIGNED_INPUT_TEXT)
-                    _set_routing_status(ch_item, "Unassigned")
-                else:
-                    ch_item.setForeground(COL_NAME, _DIM)
-                ch_item.setData(
-                    COL_NAME, Qt.ItemDataRole.UserRole,
-                    ("channel", track.filename, ch))
-                ch_item.setFlags(
-                    ch_item.flags() | Qt.ItemFlag.ItemIsDragEnabled)
-                file_item.addChild(ch_item)
-
-            self.addTopLevelItem(file_item)
-
-        # Expand all by default so channels are visible
-        self.expandAll()
-        self._restore_state(state)
+        for ch in range(track.channels):
+            label = channel_label(ch, track.channels)
+            ch_item = QTreeWidgetItem()
+            ch_item.setText(COL_NAME, f"{ch} ({label}): {track.filename}")
+            if ch in unassigned:
+                ch_item.setForeground(COL_NAME, UNASSIGNED_INPUT_TEXT)
+                _set_routing_status(ch_item, "Unassigned")
+            else:
+                ch_item.setForeground(COL_NAME, _DIM)
+            ch_item.setData(COL_NAME, Qt.ItemDataRole.UserRole, ("channel", track.filename, ch))
+            ch_item.setFlags(ch_item.flags() | Qt.ItemFlag.ItemIsDragEnabled)
+            file_item.addChild(ch_item)
+        return file_item
 
     # ------------------------------------------------------------------
     # State save / restore

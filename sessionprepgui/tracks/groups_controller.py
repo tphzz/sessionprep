@@ -20,12 +20,15 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from sessionpreplib.daw_processor import track_has_baked_gain
 from sessionpreplib.gain_staging import apply_group_gains, sync_output_track_gain_state
+from sessionpreplib.models import GAIN_STAGING_OFF
 from sessionpreplib.strip_silence import default_group_strip_silence
 
 from ..prefs.groups_table_layout import apply_groups_table_layout
 from ..settings import build_defaults
 from ..shell import MainWindowShell
+from ..searchable_combo import SearchableBatchComboBox
 from ..state import WorkspaceState
 from ..theme import COLORS, PT_DEFAULT_COLORS
 from ..widgets import BatchComboBox, ColorPickerButton, TableCellComboBox
@@ -74,6 +77,8 @@ class GroupsController(QObject):
     setup_table_refresh_requested = Signal()
     file_tab_refresh_requested = Signal(object)
     mode_cells_refresh_requested = Signal()
+    post_gain_rebalanced = Signal()
+    track_gains_changed = Signal()
     prepare_stale_requested = Signal()
     detail_tab_dirty_changed = Signal(int, str, bool)
     auto_fit_requested = Signal()
@@ -189,6 +194,7 @@ class GroupsController(QObject):
         match_pattern: str = "",
         *,
         strip_silence: bool | None = None,
+        colors: list[dict[str, str]] | None = None,
     ) -> None:
         table = self.page.table
         name_item = QTableWidgetItem(name)
@@ -201,9 +207,8 @@ class GroupsController(QObject):
         name_item.setData(Qt.ItemDataRole.UserRole + 1, eff_strip)
         table.setItem(row, 0, name_item)
 
-        colors = self._state.config.get("colors", PT_DEFAULT_COLORS)
-        color_picker = ColorPickerButton(colors, table)
-        color_picker.setCurrentColor(color)
+        palette = self._state.config.get("colors", PT_DEFAULT_COLORS) if colors is None else colors
+        color_picker = ColorPickerButton(palette, table, initial_color=color)
         color_picker.colorChanged.connect(self._on_tab_color_changed)
         table.setCellWidget(row, 1, color_picker)
 
@@ -243,23 +248,30 @@ class GroupsController(QObject):
     def populate_groups_tab(self) -> None:
         self._state.session_groups = self.normalize_session_groups(self._state.session_groups)
         table = self.page.table
+        colors = self._state.config.get("colors", PT_DEFAULT_COLORS)
+        was_updates = table.updatesEnabled()
+        table.setUpdatesEnabled(False)
         table.blockSignals(True)
-        table.setRowCount(0)
-        table.setRowCount(len(self._state.session_groups))
-        for row, g in enumerate(self._state.session_groups):
-            self._set_tab_row(
-                row,
-                g["name"],
-                g.get("color", ""),
-                g.get("gain_linked", False),
-                g.get("daw_target", ""),
-                g.get("match_method", "contains"),
-                g.get("match_pattern", ""),
-                strip_silence=g.get("strip_silence"),
-            )
-        table.blockSignals(False)
-        self._apply_groups_tab_layout()
-        self.refresh_dirty_indicators()
+        try:
+            table.setRowCount(0)
+            table.setRowCount(len(self._state.session_groups))
+            for row, g in enumerate(self._state.session_groups):
+                self._set_tab_row(
+                    row,
+                    g["name"],
+                    g.get("color", ""),
+                    g.get("gain_linked", False),
+                    g.get("daw_target", ""),
+                    g.get("match_method", "contains"),
+                    g.get("match_pattern", ""),
+                    strip_silence=g.get("strip_silence"),
+                    colors=colors,
+                )
+        finally:
+            table.blockSignals(False)
+            self._apply_groups_tab_layout()
+            self.refresh_dirty_indicators()
+            table.setUpdatesEnabled(was_updates)
 
     def read_session_groups(self) -> list[dict[str, Any]]:
         return _read_groups_table(self.page.table, range(self.page.table.rowCount()))
@@ -427,7 +439,7 @@ class GroupsController(QObject):
         self.refresh_dirty_indicators()
 
     @Slot()
-    def merge_groups_from_preset(self) -> None:
+    def merge_groups_from_preset(self, *, refresh_table: bool = True) -> None:
         presets = self._state.config.get(
             "group_presets", build_defaults().get("group_presets", {})
         )
@@ -440,7 +452,8 @@ class GroupsController(QObject):
                     track.group = None
         self._state.session_groups = new_groups
         self.populate_groups_tab()
-        self.refresh_group_combos()
+        if refresh_table:
+            self.refresh_group_combos()
         self.refresh_dirty_indicators()
 
     @Slot(str)
@@ -522,12 +535,17 @@ class GroupsController(QObject):
         widget = table.cellWidget(row, col)
         if widget is None:
             return
-        widget.setProperty("sessionDirty", dirty)
+        if widget.property("sessionDirty") != dirty:
+            widget.setProperty("sessionDirty", dirty)
         if isinstance(widget, ColorPickerButton):
             widget.setDirtyIndicator(dirty)
         else:
-            widget.setStyleSheet(f"background-color: {_GROUP_DIRTY_BG.name()};" if dirty else "")
-        widget.setToolTip("Changed from selected preset" if dirty else "")
+            css = f"background-color: {_GROUP_DIRTY_BG.name()};" if dirty else ""
+            if widget.styleSheet() != css:
+                widget.setStyleSheet(css)
+        tip = "Changed from selected preset" if dirty else ""
+        if widget.toolTip() != tip:
+            widget.setToolTip(tip)
 
     # ── Auto-group ───────────────────────────────────────────────────────
 
@@ -616,13 +634,20 @@ class GroupsController(QObject):
         rank = grm.get(track.group, len(grm)) if track.group else len(grm)
         self._track_table.setItem(row, TrackCol.GROUP, _SortableItem(display, rank))
 
-        combo = BatchComboBox()
+        combo = SearchableBatchComboBox(
+            filter_placeholder="Filter groups\u2026",
+            empty_text="No matching groups",
+        )
         self._populate_group_combo_widget(combo, glm, self.group_color_map())
         combo.blockSignals(True)
         _select_combo_group(combo, track.group)
         combo.blockSignals(False)
         combo.setProperty("track_filename", track.filename)
-        combo.setStyleSheet(f"QComboBox {{ color: {COLORS['text']}; }}")
+        css = f"QComboBox {{ color: {COLORS['text']}; }}"
+        if getattr(self._track_table, "_batch_depth", 0) > 0:
+            combo.setProperty("_base_ss", css)
+        else:
+            combo.setStyleSheet(css)
         combo.textActivated.connect(lambda text, c=combo: self.on_group_changed(text, c))
         self._track_table.setCellWidget(row, TrackCol.GROUP, combo)
 
@@ -724,53 +749,114 @@ class GroupsController(QObject):
 
     # ── Linked group levels ──────────────────────────────────────────────
 
+    def _sync_rebalance_config_to_session(self, session: Any) -> None:
+        self._state.sync_rebalance_config_to_session(session)
+
+    def _refresh_track_table_gain_cells(self, session: Any, *, gs_off: bool) -> None:
+        from .table_controller import apply_gain_spinbox_tooltip
+
+        track_map = {t.filename: t for t in session.tracks}
+        sorting = self._track_table.isSortingEnabled()
+        self._track_table.setSortingEnabled(False)
+        try:
+            with self._track_table.batch_update():
+                for row in range(self._track_table.rowCount()):
+                    fname_item = self._track_table.item(row, TrackCol.FILE)
+                    track = track_map.get(fname_item.text()) if fname_item else None
+                    if not track or track.status != "OK":
+                        continue
+                    pr = next(iter(track.processor_results.values()), None)
+                    if not pr:
+                        continue
+                    val = 0.0 if gs_off else pr.gain_db
+                    spin = self._track_table.cellWidget(row, TrackCol.GAIN)
+                    if isinstance(spin, QDoubleSpinBox):
+                        if abs(spin.value() - val) > 1e-9:
+                            spin.blockSignals(True)
+                            spin.setValue(val)
+                            spin.blockSignals(False)
+                        apply_gain_spinbox_tooltip(spin, pr, gs_off=gs_off)
+                    gain_sort = self._track_table.item(row, TrackCol.GAIN)
+                    if isinstance(gain_sort, _SortableItem):
+                        text = f"{val:+.1f}"
+                        if gain_sort.text() != text:
+                            gain_sort.setText(text)
+                        gain_sort._sort_key = val
+        finally:
+            self._track_table.setSortingEnabled(sorting)
+
+    def _compute_linked_group_levels(self, session: Any) -> tuple[bool, bool, bool, bool]:
+        """Apply linked-group gains and fader rebalancing to *session* in memory."""
+        self._sync_rebalance_config_to_session(session)
+        prev_linked = session.config.get("_gain_linked_groups")
+        prev_linked_snap = None if prev_linked is None else set(prev_linked)
+        previous = [
+            (pr, float(pr.gain_db), float(pr.data.get("fader_offset", 0.0)))
+            for t in session.tracks
+            for pr in t.processor_results.values()
+        ]
+        apply_group_gains(
+            session,
+            linked_groups={name for name, linked in self.gain_linked_map().items() if linked},
+            headroom_db=session.config.get("fader_headroom_db", 8.0),
+            anchor=session.config.get("anchor"),
+            headroom_mode=session.config.get("fader_headroom_mode"),
+            rebalance_mode=session.config.get("fader_rebalance_mode"),
+            outlier_headroom_db=session.config.get("fader_outlier_headroom_db"),
+            allow_outlier_relax=session.config.get("fader_rebalance_outlier_relax"),
+            strict_bus_relaxation=session.config.get("fader_strict_bus_relaxation"),
+            post_headroom_enabled=session.config.get("fader_post_headroom_enabled"),
+            post_max_peak_db=session.config.get("fader_post_max_peak_db"),
+            solver_mode=session.config.get("_rebalance_solver_mode"),
+            allow_disk_reload=False,
+        )
+        stale_or_conflict = sync_output_track_gain_state(session)
+        gains_changed = any(abs(float(pr.gain_db) - g) > 1e-9 for pr, g, _f in previous)
+        faders_changed = any(
+            abs(float(pr.data.get("fader_offset", 0.0)) - f) > 1e-9 for pr, _g, f in previous
+        )
+        linked_changed = prev_linked_snap != session.config.get("_gain_linked_groups")
+        return stale_or_conflict, gains_changed, faders_changed, linked_changed
+
+    def reconcile_session_groups_and_levels(self) -> None:
+        """Drop stale track group names and apply linked-group gains before table rebuild."""
+        session = self._state.session
+        if not session:
+            return
+        valid_groups = {g["name"] for g in self._state.session_groups}
+        for track in session.tracks:
+            if track.group is not None and track.group not in valid_groups:
+                track.group = None
+        if session.processors:
+            self._compute_linked_group_levels(session)
+
     @Slot()
     def apply_linked_group_levels(self) -> None:
         session = self._state.session
         if not session:
             return
         if session.processors:
-            previous = [
-                (pr, pr.gain_db, pr.data.get("fader_offset", 0.0))
-                for t in session.tracks
-                for pr in t.processor_results.values()
-            ]
-            apply_group_gains(
-                session,
-                linked_groups={name for name, linked in self.gain_linked_map().items() if linked},
-                headroom_db=session.config.get("fader_headroom_db", 8.0),
-                anchor=session.config.get("anchor"),
-                allow_disk_reload=False,
+            stale_or_conflict, gains_changed, faders_changed, linked_changed = (
+                self._compute_linked_group_levels(session)
             )
-            sync_output_track_gain_state(session)
-            if any(
-                pr.gain_db != gain or pr.data.get("fader_offset", 0.0) != fader
-                for pr, gain, fader in previous
+            if stale_or_conflict or (
+                (gains_changed or faders_changed)
+                and any(track_has_baked_gain(t) for t in (*session.tracks, *session.output_tracks))
             ):
                 self.prepare_stale_requested.emit()
 
-            self._track_table.setSortingEnabled(False)
-            for row in range(self._track_table.rowCount()):
-                fname_item = self._track_table.item(row, TrackCol.FILE)
-                if not fname_item:
-                    continue
-                track = next((t for t in session.tracks if t.filename == fname_item.text()), None)
-                if not track or track.status != "OK":
-                    continue
-                pr = next(iter(track.processor_results.values()), None)
-                if not pr:
-                    continue
-                spin = self._track_table.cellWidget(row, TrackCol.GAIN)
-                if isinstance(spin, QDoubleSpinBox):
-                    spin.blockSignals(True)
-                    spin.setValue(pr.gain_db)
-                    spin.blockSignals(False)
-                gain_sort = self._track_table.item(row, TrackCol.GAIN)
-                if isinstance(gain_sort, _SortableItem):
-                    gain_sort.setText(f"{pr.gain_db:+.1f}")
-                    gain_sort._sort_key = pr.gain_db
-            self._track_table.setSortingEnabled(True)
-            self.mode_cells_refresh_requested.emit()
+            from PySide6.QtCore import SIGNAL
+
+            if self.receivers(SIGNAL("mode_cells_refresh_requested()")) > 0:
+                self.mode_cells_refresh_requested.emit()
+            else:
+                self._refresh_track_table_gain_cells(
+                    session, gs_off=(session.effective_gain_staging_mode() == GAIN_STAGING_OFF),
+                )
+            if gains_changed:
+                self.post_gain_rebalanced.emit()
+            if gains_changed or faders_changed or linked_changed:
+                self.track_gains_changed.emit()
         self.setup_table_refresh_requested.emit()
         if self._state.current_track and self._state.current_track.status == "OK":
             self.file_tab_refresh_requested.emit(self._state.current_track)

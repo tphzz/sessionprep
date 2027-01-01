@@ -28,23 +28,21 @@ from ..signal_flow import (
     MixerSession,
     MixerTrack,
     SignalFlowGraph,
+    Slot1Inspection,
     TrackStagingPlan,
+    TrimPluginInfo,
+    TrimPolicyConfig,
     build_signal_flow,
+    leaf_file_signatures_from_entries,
     normalize_track_gain_method,
     resolve_effective_gain_mode,
     resolve_track_staging,
     signal_flow_attenuate_only,
 )
 from ..strip_silence import (
-    STRIP_ALL_SILENT_KEEP_WHOLE,
-    STRIP_ALL_SILENT_SKIP_EMPTY,
-    STRIP_REF_POST_GAIN,
-    STRIP_REF_RAW,
-    STRIP_SCOPE_ALL_TRACKS,
-    STRIP_SCOPE_GROUP_OPT_IN,
-    STRIP_SCOPE_OFF,
     ResolvedTrackStrip,
     StripSilenceParams,
+    build_strip_silence_params,
     default_group_strip_silence,
     resolve_track_strip_decision,
 )
@@ -64,14 +62,16 @@ from .reaper_rpp import (
     track_pan_law,
     track_volpan,
 )
+from .config_specs import reaper_core_config_params
 from .reaper_trim import (
     JSFX_VOLUME_MAX_DB,
     JSFX_VOLUME_MIN_DB,
     REAPER_TRIM_PLUGIN_LABELS,
     ReaperVst3Donor,
-    VALID_REAPER_TRIM_PLUGINS,
     collect_reaper_vst3_donors,
+    identify_reaper_slot1_trim_plugin,
     inspect_reaper_slot1_trim,
+    normalize_reaper_trim_plugin,
     parse_fxchain_entries,
     resolve_reaper_trim_donor,
 )
@@ -100,197 +100,30 @@ def normalize_reaper_gain_mode(value: str | None) -> str:
     return GAIN_MODE_TRIM_AND_FADER if method == TRACK_GAIN_METHOD_TRIM else GAIN_MODE_CLIP_AND_FADER
 
 
-_REAPER_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
-    ParamSpec(
-        key="reaper_enable_blank_project",
-        type=bool,
-        default=True,
-        label="Enable Blank Project Choice",
-        description=(
-            "Expose a built-in 'Blank REAPER Project' target that requires no .rpp template "
-            "and automatically creates top-level REAPER Folder Tracks from active SessionPrep groups."
-        ),
-    ),
-    ParamSpec(
-        key="reaper_track_gain_method",
-        type=str,
-        default=TRACK_GAIN_METHOD_CLIP,
-        label="Track Gain Method",
-        description=(
-            "How pre-insert track gain is applied to REAPER audio tracks when Session Gain Staging "
-            "is Preserve Mix or Unity: native Item Gain (VOLPAN, zero plugins on audio tracks, default) "
-            "or Slot 1 Trim (JSFX / VST3)."
-        ),
-        choices=[TRACK_GAIN_METHOD_CLIP, TRACK_GAIN_METHOD_TRIM],
-        choice_labels={
-            TRACK_GAIN_METHOD_CLIP: "Item Gain (Native)",
-            TRACK_GAIN_METHOD_TRIM: "Slot 1 Trim (JSFX / VST3)",
-        },
-    ),
-    ParamSpec(
-        key="reaper_trim_plugin",
-        type=str,
-        default="jsfx_volume",
-        label="Trim Plugin (Slot 1 / Bus)",
-        description=(
-            "Plugin used for Slot 1 Bus Trim (and optional Track Slot 1 Trim). "
-            "Built-in JSFX utility/volume works in every REAPER installation with zero third-party plugins."
-        ),
-        choices=list(VALID_REAPER_TRIM_PLUGINS),
-        choice_labels=dict(REAPER_TRIM_PLUGIN_LABELS),
-    ),
-    ParamSpec(
-        key="reaper_apply_trim_gain",
-        type=bool,
-        default=True,
-        label="Apply Gain to Inserted Trim (Bus / Track)",
-        description=(
-            "Write calibrated Peak-Capped RMS trim gain into Slot 1 Bus Trim (and Track Trim "
-            "when Slot 1 Trim mode is active). Uncheck to insert Trim plugins at unity 0.0 dB."
-        ),
-    ),
-    ParamSpec(
-        key="reaper_stage_bus_faders",
-        type=bool,
-        default=True,
-        label="Stage Folder & Submix Bus Faders",
-        description=(
-            "Compute and apply Signal Flow gain staging to active REAPER folder and submix buses "
-            "using Slot 1 Trim and inverse bus faders."
-        ),
-    ),
-    ParamSpec(
-        key="reaper_pan_law_db",
-        type=float,
-        default=0.0,
-        min=-6.0,
-        max=0.0,
-        label="Signal-Flow Pan Law (dB)",
-        description=(
-            "Fallback stereo pan law for REAPER Signal Flow calculations when the .rpp template "
-            "does not specify PANLAW. Declared project PANLAW (including gain-compensated boost "
-            "pans) and per-track VOLPAN overrides are honored automatically."
-        ),
-    ),
-    ParamSpec(
-        key="reaper_remove_empty_folders",
-        type=bool,
-        default=True,
-        label="Remove Empty Folders & Orphaned Buses",
-        description=(
-            "Automatically prune unassigned template folder tracks and orphaned submix buses "
-            "while keeping ISBUS nesting balanced and AUXRECV send indices remapped."
-        ),
-    ),
-    ParamSpec(
-        key="reaper_apply_track_colors",
-        type=bool,
-        default=True,
-        label="Apply Track Colors from SessionPrep Groups",
-        description=(
-            "Write SessionPrep group colors onto newly created REAPER audio tracks and "
-            "Blank Project folder tracks via PEAKCOL."
-        ),
-    ),
-)
-
-_REAPER_STRIP_PARAMS: tuple[ParamSpec, ...] = (
-    ParamSpec(
-        key="reaper_strip_scope",
-        type=str,
-        default=STRIP_SCOPE_GROUP_OPT_IN,
-        label="Strip Silence Scope",
-        description=(
-            "Choose which tracks receive non-destructive Strip Silence (<ITEM> subclips) "
-            "during REAPER project creation."
-        ),
-        choices=[STRIP_SCOPE_OFF, STRIP_SCOPE_GROUP_OPT_IN, STRIP_SCOPE_ALL_TRACKS],
-        choice_labels={
-            STRIP_SCOPE_OFF: "Off",
-            STRIP_SCOPE_GROUP_OPT_IN: "Opt-in by group (per-track override)",
-            STRIP_SCOPE_ALL_TRACKS: "All tracks (per-track override)",
-        },
-    ),
-    ParamSpec(
-        key="reaper_strip_threshold_db",
-        type=float,
-        default=-60.0,
-        min=-96.0,
-        max=-12.0,
-        label="Strip Threshold (dB)",
-        description="Signal level below which silence gaps are candidates for stripping.",
-    ),
-    ParamSpec(
-        key="reaper_strip_min_duration_ms",
-        type=int,
-        default=1500,
-        min=100,
-        max=10000,
-        label="Min Strip Duration (ms)",
-        description="Minimum continuous silence duration required before splitting into subclips.",
-    ),
-    ParamSpec(
-        key="reaper_strip_start_pad_ms",
-        type=int,
-        default=25,
-        min=0,
-        max=500,
-        label="Clip Start Pad (ms)",
-        description="Pre-roll padding kept before each detected audio event.",
-    ),
-    ParamSpec(
-        key="reaper_strip_end_pad_ms",
-        type=int,
-        default=100,
-        min=0,
-        max=2000,
-        label="Clip End Pad (ms)",
-        description="Tail padding kept after each detected audio event.",
-    ),
-    ParamSpec(
-        key="reaper_strip_micro_fade_ms",
-        type=float,
-        default=3.0,
-        min=0.0,
-        max=50.0,
-        label="Boundary Micro-Fade (ms)",
-        description="Non-destructive FADEIN/FADEOUT duration written onto each stripped item boundary.",
-    ),
-    ParamSpec(
-        key="reaper_strip_detection_ref",
-        type=str,
-        default=STRIP_REF_RAW,
-        label="Detection Reference",
-        description="Measure silence against raw source audio or post-Item-Gain / post-Trim level.",
-        choices=[STRIP_REF_RAW, STRIP_REF_POST_GAIN],
-        choice_labels={
-            STRIP_REF_RAW: "Raw source audio (pre-Item Gain)",
-            STRIP_REF_POST_GAIN: "Post-gain audio (after Item Gain / Slot 1 Trim)",
-        },
-    ),
-    ParamSpec(
-        key="reaper_strip_all_silent_policy",
-        type=str,
-        default=STRIP_ALL_SILENT_KEEP_WHOLE,
-        label="If Entire Track Is Below Threshold",
-        description="Safety behavior when no sample on a track exceeds the strip threshold.",
-        choices=[STRIP_ALL_SILENT_KEEP_WHOLE, STRIP_ALL_SILENT_SKIP_EMPTY],
-        choice_labels={
-            STRIP_ALL_SILENT_KEEP_WHOLE: "Keep whole clip untouched + warn",
-            STRIP_ALL_SILENT_SKIP_EMPTY: "Create empty track (no items)",
-        },
-    ),
-)
-
-
 def reaper_config_params() -> list[ParamSpec]:
     """Return REAPER gain-staging, JSFX/VST3 Trim, and folder/bus cleanup ParamSpecs."""
-    return list(_REAPER_CONFIG_PARAMS)
+    return reaper_core_config_params()
 
 
 def reaper_strip_silence_config_params() -> list[ParamSpec]:
     """Return REAPER non-destructive Strip Silence ParamSpecs."""
-    return list(_REAPER_STRIP_PARAMS)
+    return build_strip_silence_params("reaper_strip_")
+
+
+def _finite_bound(value: Any, default: float, *, lo: float | None = None, hi: float | None = None) -> float:
+    if isinstance(value, bool):
+        return default
+    try:
+        fv = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if not math.isfinite(fv):
+        return default
+    if lo is not None:
+        fv = max(lo, fv)
+    if hi is not None:
+        fv = min(hi, fv)
+    return fv
 
 
 def reaper_host_limits(
@@ -299,14 +132,17 @@ def reaper_host_limits(
     leaf_trim_min_db: float | None = None,
     leaf_trim_max_db: float | None = None,
 ) -> HostGainLimits:
-    """Build REAPER ``HostGainLimits`` with per-template fader ceiling and Trim bounds."""
+    """Build REAPER ``HostGainLimits`` with sanitized per-template fader ceiling and Trim bounds."""
+    ceil = _finite_bound(fader_ceiling_db, 12.0, lo=0.0, hi=48.0)
+    lt_min = JSFX_VOLUME_MIN_DB if leaf_trim_min_db is None else _finite_bound(leaf_trim_min_db, JSFX_VOLUME_MIN_DB)
+    lt_max = JSFX_VOLUME_MAX_DB if leaf_trim_max_db is None else _finite_bound(leaf_trim_max_db, JSFX_VOLUME_MAX_DB)
     return HostGainLimits(
         fader_min_db=-144.0,
-        fader_max_db=float(fader_ceiling_db),
+        fader_max_db=ceil,
         clip_gain_min_db=-144.0,
         clip_gain_max_db=24.0,
-        leaf_trim_min_db=JSFX_VOLUME_MIN_DB if leaf_trim_min_db is None else float(leaf_trim_min_db),
-        leaf_trim_max_db=JSFX_VOLUME_MAX_DB if leaf_trim_max_db is None else float(leaf_trim_max_db),
+        leaf_trim_min_db=lt_min,
+        leaf_trim_max_db=lt_max,
         leaf_shift_floor_db=-136.0,
         parallel_inf_db=-140.0,
     )
@@ -339,6 +175,27 @@ def resolve_reaper_track_staging(
             clip_gain_db=0.0,
             trim_gain_db=0.0,
             fader_db=0.0,
+            baked_gain_db=plan.baked_gain_db,
+            prepared_fader_db=plan.prepared_fader_db,
+        )
+    if eff_mode in (GAIN_MODE_CLIP_AND_FADER, GAIN_MODE_TRIM_AND_FADER) and abs(plan.baked_gain_db) < 1e-9:
+        is_clip = eff_mode == GAIN_MODE_CLIP_AND_FADER
+        pre_gain = plan.clip_gain_db if is_clip else plan.trim_gain_db
+        lo_pre = limits.clip_gain_min_db if is_clip else limits.leaf_trim_min_db
+        hi_pre = limits.clip_gain_max_db if is_clip else limits.leaf_trim_max_db
+        target_net = pre_gain + plan.fader_db
+        fader = plan.fader_db
+        if fader > limits.fader_max_db:
+            pre_gain = max(lo_pre, min(hi_pre, target_net - limits.fader_max_db))
+            fader = max(limits.fader_min_db, min(limits.fader_max_db, target_net - pre_gain))
+        elif fader < limits.fader_min_db:
+            pre_gain = max(lo_pre, min(hi_pre, target_net - limits.fader_min_db))
+            fader = max(limits.fader_min_db, min(limits.fader_max_db, target_net - pre_gain))
+        return TrackStagingPlan(
+            filepath=plan.filepath,
+            clip_gain_db=(round(pre_gain, 4) + 0.0) if is_clip else 0.0,
+            trim_gain_db=(round(pre_gain, 4) + 0.0) if not is_clip else 0.0,
+            fader_db=round(fader, 4) + 0.0,
             baked_gain_db=plan.baked_gain_db,
             prepared_fader_db=plan.prepared_fader_db,
         )
@@ -522,8 +379,32 @@ def _build_mixer_track(
     # Signal-flow pan_stereo expects None/None for stereo unity passthrough and [-100, +100] for mono pan.
     pan_left = round(pan * 100.0, 2) if fmt == "Mono" else None
     slot1 = inspect_reaper_slot1_trim(trk) if meta.apply_trim_gain else None
-    if slot1 is not None and (not slot1.is_active or slot1.is_bypassed or not slot1.is_clean_donor):
-        slot1 = None
+    slot1_insp: Slot1Inspection | None = None
+    if meta.apply_trim_gain:
+        if slot1 is not None:
+            slot1_insp = Slot1Inspection(
+                status="supported_trim",
+                plugin_id=slot1.plugin_id,
+                plugin_name=slot1.plugin_name,
+                trim_info=slot1,
+            )
+        elif fx_entries:
+            known = identify_reaper_slot1_trim_plugin(trk)
+            if known is not None:
+                slot1_insp = Slot1Inspection(
+                    status="unpatchable_trim",
+                    plugin_id=known[0],
+                    plugin_name=known[1],
+                    detail_reason="unrecognized or corrupt plugin state block",
+                )
+            else:
+                slot1_insp = Slot1Inspection(
+                    status="occupied_other",
+                    plugin_id=fx_entries[0].plugin_kind,
+                    plugin_name=fx_entries[0].plugin_name,
+                )
+        else:
+            slot1_insp = Slot1Inspection(status="empty")
     trk_pan = track_pan_law(trk)
     return MixerTrack(
         name=meta.name,
@@ -542,6 +423,7 @@ def _build_mixer_track(
         inserts=inserts,
         sends=tuple(sends),
         slot_a_trim=slot1,
+        slot_a_inspection=slot1_insp,
         pan_law_db=trk_pan.depth_db if trk_pan is not None else None,
         pan_law_compensated=trk_pan.compensated if trk_pan is not None else None,
     )
@@ -559,8 +441,10 @@ class ReaperStageOptions:
     pan_law_db: float = 0.0
     remove_empty_folders: bool = True
     apply_track_colors: bool = True
+    link_template_vcas: bool = True
     fader_ceiling_db: float = 12.0
     bus_fader_overrides: dict[str, float] | None = None
+    bus_outlier_overrides: dict[str, bool] | None = None
 
 
 def _flatten_tree_in_order(nodes: list[RppTrackNode]) -> list[RppTrackNode]:
@@ -623,31 +507,42 @@ def _resolve_mainsend_output(
     return promoted.destination_bus, send_db
 
 
-def rpp_to_mixer_session(
-    root: RppChunk,
-    *,
-    preferred_trim_plugin: str = "jsfx_volume",
-    apply_trim_gain: bool = True,
-) -> ReaperMixerMap:
-    """Convert a parsed ``<REAPER_PROJECT>`` AST into a DAW-agnostic ``MixerSession``."""
-    tracks = root.find_chunks("TRACK")
-    tree = extract_folder_tree(tracks)
-    parent_uid_by_uid: dict[str, str | None] = {}
-    _collect_parent_uids(tree, None, parent_uid_by_uid)
-    flat_nodes = _flatten_tree_in_order(tree)
-    uid_to_idx, name_by_idx, bus_id_by_idx = _index_rpp_tracks(flat_nodes)
-    sends_by_src, receiving_indices = _collect_auxrecvs(tracks, bus_id_by_idx)
-    vca_by_idx, vca_offset_by_idx = _parse_vca_info(tracks)
-    donors = collect_reaper_vst3_donors(root)
-    _pid, _donor, resolved_trim = resolve_reaper_trim_donor(donors, preferred_trim_plugin)
-    donor_map = {"Mono": resolved_trim, "Stereo": resolved_trim} if (apply_trim_gain and resolved_trim) else None
+def _build_reaper_trim_policy(
+    donors: dict[str, ReaperVst3Donor],
+    preferred_trim_plugin: str,
+    apply_trim_gain: bool,
+) -> tuple[dict[str, TrimPluginInfo] | None, TrimPolicyConfig | None]:
+    """Build the donor map and unified ``TrimPolicyConfig`` for a REAPER session."""
+    if not apply_trim_gain:
+        return None, None
+    pref = normalize_reaper_trim_plugin(preferred_trim_plugin)
+    _pid, _donor, resolved_trim = resolve_reaper_trim_donor(donors, pref)
+    donor_map = {"Mono": resolved_trim, "Stereo": resolved_trim} if resolved_trim else None
+    policy = TrimPolicyConfig(
+        preferred_plugin_id=pref,
+        preferred_plugin_label=REAPER_TRIM_PLUGIN_LABELS.get(pref, pref),
+        slot_label="Slot 1",
+        next_slot_label="Slot 2",
+        pre_slot_a=False,
+        donor_by_format=donor_map or {},
+        auto_choice_label=REAPER_TRIM_PLUGIN_LABELS["auto"],
+        compatible_existing_ids={"jsfx_volume": frozenset({"jsfx_volume", "jsfx_volume_pan"})},
+    )
+    return donor_map, policy
 
-    mixer_tracks: list[MixerTrack] = []
-    chunk_by_name: dict[str, RppChunk] = {}
-    uid_by_name: dict[str, str] = {}
-    bus_by_name: dict[str, str] = {}
-    vca_by_name: dict[str, str] = {}
 
+def _collect_reaper_mixer_tracks(
+    flat_nodes: list[Any],
+    parent_uid_by_uid: dict[str, str | None],
+    uid_to_idx: dict[str, int],
+    name_by_idx: dict[int, str],
+    bus_id_by_idx: dict[int, str],
+    sends_by_src: dict[int, list[MixerSend]],
+    receiving_indices: set[int],
+    vca_offset_by_idx: dict[int, float],
+    apply_trim_gain: bool,
+) -> list[MixerTrack]:
+    """Build ``MixerTrack`` instances for all flattened REAPER tracks plus Master."""
     live_bus_ids = {
         bus_id_by_idx[i]
         for i, nd in enumerate(flat_nodes)
@@ -655,6 +550,7 @@ def rpp_to_mixer_session(
         and track_volpan(nd.chunk)[0] > -140.0
         and (track_mainsend(nd.chunk) or bool(sends_by_src.get(i)))
     }
+    mixer_tracks: list[MixerTrack] = []
     for idx, nd in enumerate(flat_nodes):
         nm = name_by_idx[idx]
         p_uid = parent_uid_by_uid.get(nd.uid)
@@ -677,17 +573,46 @@ def rpp_to_mixer_session(
             apply_trim_gain=apply_trim_gain,
         )
         mixer_tracks.append(_build_mixer_track(nd.chunk, meta, sends))
-        chunk_by_name[nm], uid_by_name[nm], bus_by_name[nm] = nd.chunk, nd.uid, bus_id_by_idx[idx]
-        if idx in vca_by_idx:
-            vca_by_name[nm] = vca_by_idx[idx]
-
     mixer_tracks.append(MixerTrack(
         name="Master", track_type="Master", format="Stereo", index=len(mixer_tracks),
         input_bus=None, input_is_bus=False, output_bus=REAPER_MASTER_BUS_ID, volume_db=0.0,
     ))
+    return mixer_tracks
+
+
+def rpp_to_mixer_session(
+    root: RppChunk,
+    *,
+    preferred_trim_plugin: str = "jsfx_volume",
+    apply_trim_gain: bool = True,
+) -> ReaperMixerMap:
+    """Convert a parsed ``<REAPER_PROJECT>`` AST into a DAW-agnostic ``MixerSession``."""
+    tracks = root.find_chunks("TRACK")
+    tree = extract_folder_tree(tracks)
+    parent_uid_by_uid: dict[str, str | None] = {}
+    _collect_parent_uids(tree, None, parent_uid_by_uid)
+    flat_nodes = _flatten_tree_in_order(tree)
+    uid_to_idx, name_by_idx, bus_id_by_idx = _index_rpp_tracks(flat_nodes)
+    sends_by_src, receiving_indices = _collect_auxrecvs(tracks, bus_id_by_idx)
+    vca_by_idx, vca_offset_by_idx = _parse_vca_info(tracks)
+    donors = collect_reaper_vst3_donors(root)
+    donor_map, trim_policy = _build_reaper_trim_policy(donors, preferred_trim_plugin, apply_trim_gain)
+    mixer_tracks = _collect_reaper_mixer_tracks(
+        flat_nodes, parent_uid_by_uid, uid_to_idx, name_by_idx,
+        bus_id_by_idx, sends_by_src, receiving_indices, vca_offset_by_idx, apply_trim_gain,
+    )
+    chunk_by_name = {name_by_idx[i]: nd.chunk for i, nd in enumerate(flat_nodes)}
+    uid_by_name = {name_by_idx[i]: nd.uid for i, nd in enumerate(flat_nodes)}
+    bus_by_name = {name_by_idx[i]: bus_id_by_idx[i] for i in range(len(flat_nodes))}
+    vca_by_name = {name_by_idx[i]: vca_by_idx[i] for i in vca_by_idx}
     proj_pan = project_pan_law(root)
     return ReaperMixerMap(
-        mixer=MixerSession(sample_rate=project_samplerate(root), tracks=tuple(mixer_tracks), donor_trim_by_format=donor_map),
+        mixer=MixerSession(
+            sample_rate=project_samplerate(root),
+            tracks=tuple(mixer_tracks),
+            donor_trim_by_format=donor_map,
+            trim_policy=trim_policy,
+        ),
         track_chunk_by_name=chunk_by_name,
         track_uid_by_name=uid_by_name,
         bus_id_by_track_name=bus_by_name,
@@ -727,6 +652,8 @@ def run_reaper_signal_flow(
     leaf_gains: Mapping[str, tuple[float, float, float, float]],
     opts: ReaperStageOptions,
     *,
+    leaf_tracks: Mapping[str, TrackContext] | None = None,
+    strict_slot_a: bool = False,
     progress_cb: Callable[[int, int, str], None] | None = None,
     cancel_cb: Callable[[], bool] | None = None,
 ) -> SignalFlowGraph:
@@ -749,11 +676,25 @@ def run_reaper_signal_flow(
     gs_mode = session.effective_gain_staging_mode()
     eff_mode = resolve_effective_gain_mode(normalize_reaper_gain_mode(opts.gain_mode), gain_staging_mode=gs_mode)
     eff_stage = bool(opts.stage_bus_faders and session.gain_staging_enabled)
-    allow_conv = eff_stage and (
+    uses_trim = eff_mode in (GAIN_MODE_TRIM_AND_FADER, GAIN_MODE_TRIM_UNITY)
+    allow_conv = (
         eff_mode == GAIN_MODE_CLIP_AND_FADER
         or (eff_mode == GAIN_MODE_TRIM_AND_FADER and opts.insert_track_trim and opts.apply_trim_gain and donor_info is not None)
     )
     attenuate_only = signal_flow_attenuate_only(eff_mode, gain_staging_mode=gs_mode)
+    from ..signal_flow import (
+        build_session_leaf_metadata,
+        extract_session_leaf_metadata,
+        extract_session_phase3_specs,
+    )
+
+    if leaf_tracks is not None:
+        leaf_meta, anchor_leaf = build_session_leaf_metadata(session, leaf_tracks, uses_trim=uses_trim)
+    else:
+        leaf_meta, anchor_leaf = extract_session_leaf_metadata(session, leaf_gains, uses_trim=uses_trim)
+    stem_taps, strict_groups, dry_null_specs = extract_session_phase3_specs(session)
+    leaf_sigs = leaf_file_signatures_from_entries(leaf_entries)
+    leaf_filepaths = {k: fp for k, (fp, _pl) in leaf_entries.items() if fp} if leaf_sigs is not None else {}
     return build_signal_flow(
         mmap.mixer,
         None,
@@ -763,13 +704,21 @@ def run_reaper_signal_flow(
         pan_law_compensated=eff_comp,
         stage_bus_faders=eff_stage,
         attenuate_only=attenuate_only,
-        strict_slot_a=False,
+        strict_slot_a=strict_slot_a,
         allow_leaf_convergence=allow_conv,
         leaf_loader=lambda nm: (
             load_reaper_leaf_audio(*leaf_entries[nm.lower()]) if nm.lower() in leaf_entries else None
         ),
         leaf_gains=dict(leaf_gains),
+        leaf_file_signatures=leaf_sigs,
+        leaf_filepaths=leaf_filepaths,
         bus_fader_overrides=opts.bus_fader_overrides,
+        bus_outlier_overrides=opts.bus_outlier_overrides,
+        leaf_metadata=leaf_meta,
+        named_anchor_leaf=anchor_leaf,
+        stem_print_taps=stem_taps or None,
+        strict_groups=strict_groups or None,
+        dry_null_specs=dry_null_specs or None,
         progress_cb=progress_cb,
         cancel_cb=cancel_cb,
     )

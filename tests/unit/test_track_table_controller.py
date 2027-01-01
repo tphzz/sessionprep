@@ -78,18 +78,18 @@ def test_track_table_controller_populates_setup_table_from_manifest(_font_app):
 
     track_table = QTableWidget(0, 8)
     setup_table = _SetupDragTable()
-    setup_table.setColumnCount(7)
+    setup_table.setColumnCount(6)
     shell = SimpleNamespace()
     ctrl = TrackTableController(state, shell, track_table=track_table, setup_table=setup_table)
     try:
         ctrl.populate_setup_table()
         assert setup_table.rowCount() == 1
+        assert setup_table.columnCount() == 6
         assert setup_table.item(0, 0).text() == "Kick"
         assert setup_table.item(0, 1).text() == "✓"
         assert setup_table.item(0, 2).text() == "kick.wav"
-        assert setup_table.item(0, 4).text() == "-4.0 dB"
-        assert setup_table.item(0, 5).text() == "+1.5 dB"
-        assert setup_table.item(0, 6).text() == "Drums"
+        assert setup_table.item(0, 3).text() == "1"
+        assert setup_table.item(0, 4).text() == "Drums"
     finally:
         track_table.deleteLater()
         setup_table.deleteLater()

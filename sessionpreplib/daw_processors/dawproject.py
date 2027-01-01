@@ -26,9 +26,7 @@ from ..signal_flow import (
     LeafAudioInput,
     SignalFlowGraph,
     TrackStagingPlan,
-    build_signal_flow,
     resolve_effective_gain_mode,
-    signal_flow_attenuate_only,
 )
 from ..strip_silence import (
     STRIP_SCOPE_GROUP_OPT_IN,
@@ -49,7 +47,6 @@ from .dawproject_signal_flow import (
     DawprojectTemplateAudit,
     audit_dawproject_template,
     dawproject_config_params,
-    dawproject_host_limits,
     dawproject_strip_silence_config_params,
     dawproject_xml_to_mixer_session,
     is_cubase_synthetic_io_folder,
@@ -57,18 +54,20 @@ from .dawproject_signal_flow import (
     normalize_dawproject_channel_order_xml,
     normalize_dawproject_trim_plugin,
     patch_dawproject_channel_volumes_xml,
-    prune_orphaned_submix_channels_xml,
+    prune_dawproject_orphans_xml,
     read_dawproject_project_xml,
     resolve_dawproject_track_staging,
     resolve_dawproject_track_strip,
+    run_dawproject_signal_flow,
     strip_known_audio_ext as _strip_known_audio_ext,
 )
 from .dawproject_vst3 import (
-    has_calibrated_vst3_trim_donor,
     insert_vst3_trim_slot1_xml,
     patch_vst3_trim_slot1_xml,
+    replace_vst3_trim_slot1_xml,
     resolve_vst3_trim_donor,
 )
+from .project_io import DestinationCheckSpec, validate_project_destination
 
 
 log = logging.getLogger(__name__)
@@ -218,254 +217,9 @@ def _is_folder_xml_element(elem: Any) -> bool:
     return any(tok.strip().lower() == "tracks" for tok in raw.split(","))
 
 
-def _collect_dependent_timeline_nodes(root: Any, subtree_ids: set[str]) -> list[Any]:
-    """Return Arrangement/Scene timeline nodes referencing any ID in *subtree_ids*."""
-    if not subtree_ids:
-        return []
-    nodes: list[Any] = []
-    seen: set[Any] = set()
-    for node in root.xpath("//*[@track]"):
-        if node.get("track") in subtree_ids and node not in seen:
-            nodes.append(node)
-            seen.add(node)
-    for target in root.xpath("//Target[@parameter]"):
-        if target.get("parameter") in subtree_ids:
-            owner = target.getparent()
-            if owner is not None and owner not in seen:
-                nodes.append(owner)
-                seen.add(owner)
-    return nodes
-
-
-def _has_external_routing_ref(
-    root: Any,
-    folder_elem: Any,
-    dep_nodes: list[Any],
-    all_removed_ids: set[str],
-) -> bool:
-    """Return True when any surviving element outside *folder_elem*/*dep_nodes* references *all_removed_ids*."""
-    if not all_removed_ids:
-        return False
-    excluded = set(folder_elem.iter())
-    for dep in dep_nodes:
-        excluded.update(dep.iter())
-    for attr in ("destination", "reference"):
-        for node in root.xpath(f"//*[@{attr}]"):
-            if node in excluded:
-                continue
-            if (
-                attr == "destination"
-                and node.tag == "Channel"
-                and (node.get("role") or "").strip().lower() == "vca"
-            ):
-                continue
-            if node.get(attr) in all_removed_ids:
-                return True
-    return False
-
-
-def _remove_dependent_nodes(dep_nodes: list[Any]) -> None:
-    """Remove dependent timeline nodes and prune any ``<Scene>`` left with zero children."""
-    scenes_to_check: list[Any] = []
-    for node in dep_nodes:
-        parent = node.getparent()
-        if parent is None:
-            continue
-        parent.remove(node)
-        if parent.tag == "Scene":
-            scenes_to_check.append(parent)
-    for scene in scenes_to_check:
-        if len(scene) == 0 and scene.getparent() is not None:
-            scene.getparent().remove(scene)
-
-
-def _is_vca_xml_element(elem: Any) -> bool:
-    """Return True when an XML ``<Track>`` element is a VCA-only track (``Channel/@role='vca'``)."""
-    if _is_folder_xml_element(elem):
-        return False
-    ch = elem.find("Channel")
-    return ch is not None and (ch.get("role") or "").strip().lower() == "vca"
-
-
-def _is_prunable_vca_only_folder(
-    elem: Any,
-    child_tracks: list[Any],
-    other_folder_names: set[str],
-    *,
-    surviving_ids: set[str] | None = None,
-    protected_organizers: set[Any] | None = None,
-) -> bool:
-    """Return True when a folder holding only VCA tracks is an empty folder (not a VCA-organizer folder)."""
-    if not child_tracks:
-        return True
-    if protected_organizers and elem in protected_organizers:
-        return False
-    if elem.find("Channel") is None:
-        if len(child_tracks) > 1:
-            return False
-        if surviving_ids:
-            subtree_ids = {nid for nid in elem.xpath(".//@id") if nid}
-            for vca in child_tracks:
-                ch = vca.find("Channel")
-                dest = (ch.get("destination") or "").strip() if ch is not None else ""
-                if dest and dest in surviving_ids and dest not in subtree_ids:
-                    return False
-    folder_low = (elem.get("name") or "").strip().lower()
-    for vca in child_tracks:
-        vlow = (vca.get("name") or "").strip().lower()
-        for other in other_folder_names:
-            if other and other != folder_low and vlow in (f"{other}-vca", f"{other} vca", f"{other}_vca"):
-                return False
-    return True
-
-
-def _prune_empty_dawproject_folders(
-    root: Any,
-    *,
-    protected_organizers: set[Any] | None = None,
-) -> tuple[list[str], set[str]]:
-    """Remove empty folder ``<Track>`` subtrees (bottom-up) and their dangling XML references.
-
-    Preserves folders with non-VCA child tracks, dedicated VCA-organizer folders,
-    and folders (or dependent lanes) referenced externally via ``@destination`` / ``@reference``.
-    Returns ``(removed_folder_names, removed_channel_destinations)``.
-    """
-    structure = root.find("Structure")
-    if structure is None:
-        return [], set()
-    removed_names: list[str] = []
-    removed_dests: set[str] = set()
-    changed = True
-    while changed:
-        changed = False
-        all_folders = [el for el in structure.iter("Track") if el.getparent() is not None and _is_folder_xml_element(el)]
-        surviving_ids = {nid for nid in structure.xpath(".//@id") if nid}
-        for elem in reversed(all_folders):
-            if elem.getparent() is None:
-                continue
-            child_tracks = elem.findall("Track")
-            if any(not _is_vca_xml_element(child) for child in child_tracks):
-                continue
-            other_names = {
-                (f.get("name") or "").strip().lower()
-                for f in all_folders
-                if f is not elem and f.getparent() is not None
-            }
-            if not _is_prunable_vca_only_folder(
-                elem, child_tracks, other_names,
-                surviving_ids=surviving_ids, protected_organizers=protected_organizers,
-            ):
-                continue
-            subtree_ids = {nid for nid in elem.xpath(".//@id") if nid}
-            dep_nodes = _collect_dependent_timeline_nodes(root, subtree_ids)
-            all_removed_ids = set(subtree_ids)
-            for dep in dep_nodes:
-                all_removed_ids.update(nid for nid in dep.xpath(".//@id") if nid)
-            if _has_external_routing_ref(root, elem, dep_nodes, all_removed_ids):
-                continue
-            for ch in elem.iter("Channel"):
-                dest = (ch.get("destination") or "").strip()
-                if dest:
-                    removed_dests.add(dest)
-            for snd in elem.iter("Send"):
-                sdest = (snd.get("destination") or "").strip()
-                if sdest:
-                    removed_dests.add(sdest)
-            name = elem.get("name") or elem.get("id") or "(unnamed)"
-            elem.getparent().remove(elem)
-            _remove_dependent_nodes(dep_nodes)
-            surviving_ids -= subtree_ids
-            removed_names.append(name)
-            changed = True
-    return removed_names, removed_dests
-
-
-def _prune_orphaned_vca_tracks_xml(root: Any, removed_channel_ids: set[str]) -> list[str]:
-    """Prune orphaned ``Channel/@role='vca'`` tracks & standalone VCA channels, clearing stale IDREFs."""
-    structure = root.find("Structure")
-    if structure is None or not removed_channel_ids:
-        return []
-    dead_ids = set(removed_channel_ids)
-    removed_names: list[str] = []
-    changed = True
-    while changed:
-        changed = False
-        candidates: list[tuple[Any, Any]] = [
-            (trk, trk.find("Channel"))
-            for trk in structure.iter("Track")
-            if trk.getparent() is not None and _is_vca_xml_element(trk)
-        ] + [
-            (ch, ch)
-            for ch in structure.findall("Channel")
-            if ch.getparent() is not None and (ch.get("role") or "").strip().lower() == "vca"
-        ]
-        for elem, ch in candidates:
-            if elem.getparent() is None or ch is None:
-                continue
-            dest = (ch.get("destination") or "").strip()
-            if not dest or dest not in dead_ids:
-                continue
-            subtree_ids = {nid for nid in elem.xpath(".//@id") if nid}
-            dep_nodes = _collect_dependent_timeline_nodes(root, subtree_ids)
-            all_removed = set(subtree_ids)
-            for dep in dep_nodes:
-                all_removed.update(nid for nid in dep.xpath(".//@id") if nid)
-            if _has_external_routing_ref(root, elem, dep_nodes, all_removed):
-                if "destination" in ch.attrib:
-                    del ch.attrib["destination"]
-                continue
-            name = elem.get("name") or elem.get("id") or "(unnamed)"
-            elem.getparent().remove(elem)
-            _remove_dependent_nodes(dep_nodes)
-            dead_ids.update(all_removed)
-            removed_names.append(name)
-            changed = True
-    # Strip any remaining stale @destination on surviving role='vca' channels (e.g. folder-level VCA channels).
-    for ch in structure.iter("Channel"):
-        if (ch.get("role") or "").strip().lower() == "vca":
-            dest = (ch.get("destination") or "").strip()
-            if dest and dest in dead_ids:
-                del ch.attrib["destination"]
-    return removed_names
-
-
-def _prune_dawproject_orphans(root: Any, *, remove_unused_buses: bool) -> tuple[list[str], list[str]]:
+def _prune_dawproject_orphans(root: Any, *, remove_unused_buses: bool) -> tuple[list[str], list[str], list[str]]:
     """Iteratively prune empty folders, orphaned submix channels, and dead VCA tracks to a fixed point."""
-    structure = root.find("Structure")
-    if structure is None:
-        return [], []
-    removed_folders: list[str] = []
-    removed_buses: list[str] = []
-    protected_organizers: set[Any] = set()
-    all_removed_ids: set[str] = set()
-    first_pass = True
-    changed = True
-    while changed:
-        changed = False
-        ids_before = {nid for nid in root.xpath("//@id") if nid}
-        rf, r_dests = _prune_empty_dawproject_folders(root, protected_organizers=protected_organizers)
-        if first_pass:
-            protected_organizers = {
-                el for el in structure.iter("Track")
-                if el.getparent() is not None and _is_folder_xml_element(el)
-                and el.findall("Track") and all(_is_vca_xml_element(c) for c in el.findall("Track"))
-            }
-            first_pass = False
-        if rf:
-            removed_folders.extend(rf)
-            changed = True
-        if remove_unused_buses and r_dests:
-            rb = prune_orphaned_submix_channels_xml(root, r_dests)
-            if rb:
-                removed_buses.extend(rb)
-                changed = True
-        ids_after = {nid for nid in root.xpath("//@id") if nid}
-        all_removed_ids |= (ids_before - ids_after)
-        rv = _prune_orphaned_vca_tracks_xml(root, all_removed_ids)
-        if rv:
-            all_removed_ids |= (ids_after - {nid for nid in root.xpath("//@id") if nid})
-            changed = True
-    return removed_folders, removed_buses
+    return prune_dawproject_orphans_xml(root, remove_unused_buses=remove_unused_buses)
 
 
 def _make_lxml_element(tag: str, attrib: dict[str, str] | None = None) -> Any:
@@ -607,15 +361,16 @@ def _patch_graph_bus_trims(
             if cid:
                 failed_cids.add(cid)
             continue
-        if node.slot_a_trim_auto_insert:
+        if node.slot_a_trim_auto_insert or node.slot_a_trim_replace:
             donor = resolve_vst3_trim_donor(
                 mmap.donors, node.format, require_calibrated=True, preferred_plugin_id=pref,
             )
             if donor is None:
-                log.warning("No calibrated VST3 donor (%s) to auto-insert Slot 1 Trim on bus %r.", pref, bus_name)
+                log.warning("No calibrated VST3 donor (%s) to insert Slot 1 Trim on bus %r.", pref, bus_name)
                 failed_cids.add(cid)
                 continue
-            meta = insert_vst3_trim_slot1_xml(
+            fn = replace_vst3_trim_slot1_xml if node.slot_a_trim_replace else insert_vst3_trim_slot1_xml
+            meta = fn(
                 ch_el, donor, make_element=_make_lxml_element, next_xml_id=patch_state.next_id,
                 used_members=patch_state.used_members, state_counter=patch_state.state_counter,
                 extra_archive_blobs=patch_state.extra_blobs, apply_gain_db=target_db,
@@ -623,7 +378,11 @@ def _patch_graph_bus_trims(
             if not meta.get("gain_applied"):
                 failed_cids.add(cid)
             elif patch_state.telemetry is not None:
-                patch_state.telemetry.bus_trims.append((bus_name, {**meta, "auto_inserted": True}))
+                patch_state.telemetry.bus_trims.append((bus_name, {
+                    **meta,
+                    "auto_inserted": node.slot_a_trim_auto_insert,
+                    "replaced": node.slot_a_trim_replaced_plugin or "",
+                }))
         elif not patch_vst3_trim_slot1_xml(
             ch_el, target_db, read_member, make_element=_make_lxml_element,
             next_xml_id=patch_state.next_id, used_members=patch_state.used_members,
@@ -641,6 +400,142 @@ def _patch_graph_bus_trims(
     return failed_cids
 
 
+def _make_gain_points_element(lin_str: str) -> Any:
+    pts = _make_lxml_element("Points", {"unit": "linear"})
+    pts.append(_make_lxml_element("Target", {"expression": "gain"}))
+    pts.append(_make_lxml_element("RealPoint", {"time": "0.0", "value": lin_str, "interpolation": "linear"}))
+    return pts
+
+
+def _patch_one_inner_clip_gain(inner_clip: Any, lin_str: str) -> None:
+    updated_existing = False
+    for pts in inner_clip.iter("Points"):
+        tgt = pts.find("Target")
+        if tgt is not None and (tgt.get("expression") or "").strip() == "gain":
+            rps = pts.findall("RealPoint")
+            if rps:
+                for rp in rps:
+                    rp.set("value", lin_str)
+            else:
+                pts.append(_make_lxml_element("RealPoint", {"time": "0.0", "value": lin_str, "interpolation": "linear"}))
+            updated_existing = True
+    if updated_existing:
+        return
+    inner_lanes = inner_clip.find("Lanes")
+    if inner_lanes is not None:
+        inner_lanes.append(_make_gain_points_element(lin_str))
+        return
+    audio_el = inner_clip.find("Audio")
+    if audio_el is not None:
+        idx = list(inner_clip).index(audio_el)
+        inner_clip.remove(audio_el)
+        wrapped = _make_lxml_element("Lanes")
+        wrapped.append(audio_el)
+        wrapped.append(_make_gain_points_element(lin_str))
+        inner_clip.insert(idx, wrapped)
+
+
+def _patch_dawproject_leaf_clip_gain_xml(root: Any, track_id: str, clip_gain_db: float) -> None:
+    if not track_id:
+        return
+    lin_str = f"{10.0 ** (clip_gain_db / 20.0):.6f}"
+    for lanes in root.iter("Lanes"):
+        if (lanes.get("track") or "").strip() != track_id:
+            continue
+        inner_clips = [
+            cl for cl in lanes.iter("Clip")
+            if cl.find("Audio") is not None or cl.find("Lanes") is not None
+        ]
+        if inner_clips:
+            for cl in inner_clips:
+                _patch_one_inner_clip_gain(cl, lin_str)
+        else:
+            for pts in lanes.iter("Points"):
+                tgt = pts.find("Target")
+                if tgt is not None and (tgt.get("expression") or "").strip() == "gain":
+                    for rp in pts.findall("RealPoint"):
+                        rp.set("value", lin_str)
+
+
+def _sync_dawproject_v13_command_log(
+    results: list[DawCommandResult],
+    graph: SignalFlowGraph,
+    session: SessionContext | None = None,
+) -> None:
+    """Update DAWproject command log entries with final v13-solved leaf faders and clip gains."""
+    if graph.solver_mode != "v13":
+        return
+    nodes_lc = {k.lower(): v for k, v in graph.nodes.items()}
+    eid_to_node: dict[str, Any] = {}
+    if session is not None:
+        for entry in getattr(session, "transfer_manifest", ()):
+            eid_lc = str(getattr(entry, "entry_id", "") or "").lower()
+            if not eid_lc:
+                continue
+            for cand in (
+                str(getattr(entry, "daw_track_name", "") or "").strip(),
+                os.path.splitext(str(getattr(entry, "daw_track_name", "") or "").strip())[0],
+                str(getattr(entry, "output_filename", "") or "").strip(),
+                os.path.splitext(str(getattr(entry, "output_filename", "") or "").strip())[0],
+            ):
+                if cand and cand.lower() in nodes_lc:
+                    eid_to_node[eid_lc] = nodes_lc[cand.lower()]
+                    break
+    for res in results:
+        cmd = res.command
+        if not res.success or cmd.command_type not in ("add_track", "set_clip_gain"):
+            continue
+        t_lc = cmd.target.lower()
+        nd = eid_to_node.get(t_lc) or nodes_lc.get(t_lc) or nodes_lc.get(os.path.splitext(t_lc)[0])
+        if nd is None:
+            continue
+        if cmd.command_type == "add_track" and "fader_db" in cmd.params:
+            cmd.params["fader_db"] = round(nd.recommended_fader_db, 1)
+        elif cmd.command_type == "set_clip_gain" and "clip_gain_db" in cmd.params:
+            cmd.params["clip_gain_db"] = round(nd.clip_gain_db, 1)
+
+
+def _patch_graph_leaf_pre_gains(
+    root: Any,
+    graph: SignalFlowGraph,
+    mmap: Any,
+    leaf_xml_records: list[tuple[str, Any, TrackContext, TrackStagingPlan, str]],
+    plan_overrides: Mapping[str, TrackStagingPlan],
+    read_member: Any,
+    patch_state: _ArchivePatchState,
+    mode_flags: tuple[bool, bool, bool],
+) -> set[str]:
+    insert_trim, apply_trim_gain, allow_leaf_convergence = mode_flags
+    failed_cids: set[str] = set()
+    if graph.solver_mode != "v13" or not allow_leaf_convergence:
+        return failed_cids
+    eps = 1e-4
+    for _tname, trk_el, _tc, plan, _fmt in leaf_xml_records:
+        ch_el = trk_el.find("Channel")
+        cid = (ch_el.get("id") or "").strip() if ch_el is not None else ""
+        nm = mmap.node_by_channel_id.get(cid) if cid else None
+        node = graph.nodes.get(nm) if nm else None
+        if node is None or ch_el is None:
+            continue
+        eff_plan = plan_overrides.get(cid, plan)
+        if insert_trim and apply_trim_gain and abs(node.leaf_trim_db - eff_plan.trim_gain_db) >= eps:
+            if not patch_vst3_trim_slot1_xml(
+                ch_el, node.leaf_trim_db, read_member, make_element=_make_lxml_element,
+                next_xml_id=patch_state.next_id, used_members=patch_state.used_members,
+                state_counter=patch_state.state_counter, extra_archive_blobs=patch_state.extra_blobs,
+            ):
+                log.warning("Could not patch Slot 1 VST3 Trim on leaf %r; skipping compensating fader.", nm)
+                failed_cids.add(cid)
+        elif (
+            (not insert_trim)
+            and abs(eff_plan.baked_gain_db) < 1e-9
+            and abs(eff_plan.prepared_fader_db) < 1e-9
+            and abs(node.clip_gain_db - eff_plan.clip_gain_db) >= eps
+        ):
+            _patch_dawproject_leaf_clip_gain_xml(root, (trk_el.get("id") or "").strip(), node.clip_gain_db)
+    return failed_cids
+
+
 def _patch_graph_channel_volumes(
     root: Any,
     graph: SignalFlowGraph,
@@ -648,16 +543,33 @@ def _patch_graph_channel_volumes(
     leaf_cids: list[str],
     next_id: Any,
     *,
+    leaf_entries: Mapping[str, tuple[TrackContext, TrackStagingPlan]] | None = None,
     skip_cids: set[str] | None = None,
+    allow_leaf_convergence: bool = True,
     telemetry: _DawprojectPatchTelemetry | None = None,
 ) -> None:
     blocked = skip_cids or set()
     vols_to_patch: dict[str, float] = {}
-    if abs(graph.leaf_fader_shift_db) >= 0.05 and not blocked:
-        for cid in leaf_cids:
-            nm = mmap.node_by_channel_id.get(cid)
-            if nm and nm in graph.nodes:
-                vols_to_patch[cid] = round(graph.nodes[nm].recommended_fader_db, 1)
+    is_v13_active = graph.solver_mode == "v13" and allow_leaf_convergence
+    for cid in leaf_cids:
+        if cid in blocked:
+            continue
+        nm = mmap.node_by_channel_id.get(cid)
+        if nm and nm in graph.nodes:
+            rec_fdr = round(graph.nodes[nm].recommended_fader_db, 1)
+            plan_pair = leaf_entries.get(nm.lower()) if leaf_entries else None
+            eff_plan = plan_pair[1] if plan_pair is not None else None
+            orig_fdr = float(eff_plan.fader_db) if eff_plan is not None else None
+            is_baked = eff_plan is not None and (
+                abs(eff_plan.baked_gain_db) > 1e-9 or abs(eff_plan.prepared_fader_db) > 1e-9
+            )
+            eps = 1e-4 if (is_v13_active and not is_baked) else 0.05
+            changed = (orig_fdr is None) or (abs(rec_fdr - orig_fdr) >= eps)
+            if changed and (
+                (is_v13_active and not is_baked)
+                or abs(graph.leaf_fader_shift_db) >= 0.05
+            ):
+                vols_to_patch[cid] = rec_fdr
     for bus_name, bus_db in graph.recommended_bus_faders().items():
         cid = mmap.channel_id_by_node.get(bus_name)
         if cid and cid not in blocked and cid not in vols_to_patch:
@@ -703,11 +615,13 @@ class _DawprojectStageOptions:
     remove_unused_buses: bool = True
     fader_ceiling_db: float = 6.0
     bus_fader_overrides: dict[str, float] | None = None
+    bus_outlier_overrides: dict[str, bool] | None = None
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any] | None) -> _DawprojectStageOptions:
         opts = raw or {}
         overrides = opts.get("bus_fader_overrides")
+        bus_out_ovr = opts.get("bus_outlier_overrides")
         return cls(
             gain_mode=str(opts.get("gain_mode", GAIN_MODE_TRIM_AND_FADER)),
             insert_track_trim=bool(opts.get("insert_track_trim", True)),
@@ -718,6 +632,7 @@ class _DawprojectStageOptions:
             remove_unused_buses=bool(opts.get("remove_unused_buses", True)),
             fader_ceiling_db=float(opts.get("fader_ceiling_db", 6.0)),
             bus_fader_overrides=overrides if isinstance(overrides, dict) else None,
+            bus_outlier_overrides=bus_out_ovr if isinstance(bus_out_ovr, dict) else None,
         )
 
 
@@ -740,7 +655,11 @@ def _apply_signal_flow_and_trims(
     names_lc = {m.replace("\\", "/").lower(): m for m in source.namelist()}
 
     def _read_member(rel: str) -> bytes | None:
-        actual = names_lc.get(rel.replace("\\", "/").lower())
+        norm = rel.replace("\\", "/").lower()
+        for ek, eb in extra_blobs.items():
+            if ek.replace("\\", "/").lower() == norm:
+                return eb
+        actual = names_lc.get(norm)
         return source.read(actual) if actual else None
 
     next_id = _next_xml_id_factory(root)
@@ -761,41 +680,29 @@ def _apply_signal_flow_and_trims(
         else {}
     )
     leaf_cids, leaf_entries, leaf_gains = _collect_leaf_signal_flow_inputs(leaf_xml_records, plan_overrides, mmap)
-    cal_donor = (
-        resolve_vst3_trim_donor(mmap.donors, "Stereo", require_calibrated=True, preferred_plugin_id=pref)
-        or resolve_vst3_trim_donor(mmap.donors, "Mono", require_calibrated=True, preferred_plugin_id=pref)
-    )
-    limits = dawproject_host_limits(
-        opts.fader_ceiling_db,
-        leaf_trim_min_db=cal_donor.trim_info.min_db if cal_donor else None,
-        leaf_trim_max_db=cal_donor.trim_info.max_db if cal_donor else None,
-    )
-    eff_stage_buses = bool(opts.stage_bus_faders and session.gain_staging_enabled)
-    has_trim_conv = (
-        opts.apply_trim_gain
-        and eff_insert_trim
-        and has_calibrated_vst3_trim_donor(mmap.donors, preferred_plugin_id=pref)
-        and eff_mode == GAIN_MODE_TRIM_AND_FADER
-    )
-    allow_conv = eff_stage_buses and (eff_mode == GAIN_MODE_CLIP_AND_FADER or has_trim_conv)
-    attenuate_only = signal_flow_attenuate_only(eff_mode, gain_staging_mode=gs_mode)
     sf_cb = progress.sub_callback(0.36, 0.64, prefix="Computing Signal Flow: ") if progress is not None else None
-    graph = build_signal_flow(
-        mmap.mixer, None, dict(session.config),
-        host_limits=limits, pan_law_db=opts.pan_law_db,
-        stage_bus_faders=eff_stage_buses, attenuate_only=attenuate_only,
-        strict_slot_a=False, allow_leaf_convergence=allow_conv,
+    graph = run_dawproject_signal_flow(
+        mmap.mixer, mmap.donors, session, leaf_entries, leaf_gains,
+        gain_mode=opts.gain_mode, insert_track_trim=opts.insert_track_trim, trim_plugin=pref,
+        apply_trim_gain=opts.apply_trim_gain, stage_bus_faders=opts.stage_bus_faders,
+        pan_law_db=opts.pan_law_db, fader_ceiling_db=opts.fader_ceiling_db, strict_slot_a=True,
         leaf_loader=lambda nm: _load_transfer_leaf_audio(*leaf_entries[nm.lower()]) if nm.lower() in leaf_entries else None,
-        leaf_gains=leaf_gains, bus_fader_overrides=opts.bus_fader_overrides,
+        bus_fader_overrides=opts.bus_fader_overrides, bus_outlier_overrides=opts.bus_outlier_overrides,
         progress_cb=sf_cb,
     )
     if progress is not None:
         progress.emit(0.65, "Applying bus trims and faders\u2026")
-    failed_bus_cids = (
-        _patch_graph_bus_trims(root, graph, mmap, _read_member, patch_state, trim_plugin=pref)
-        if opts.apply_trim_gain else set()
+    allow_leaf_conv = eff_mode in (GAIN_MODE_TRIM_AND_FADER, GAIN_MODE_CLIP_AND_FADER)
+    failed_bus_cids = _patch_graph_bus_trims(root, graph, mmap, _read_member, patch_state, trim_plugin=pref) if opts.apply_trim_gain else set()
+    failed_leaf_cids = _patch_graph_leaf_pre_gains(
+        root, graph, mmap, leaf_xml_records, plan_overrides, _read_member, patch_state,
+        (eff_insert_trim, opts.apply_trim_gain, allow_leaf_conv),
     )
-    _patch_graph_channel_volumes(root, graph, mmap, leaf_cids, next_id, skip_cids=failed_bus_cids, telemetry=telemetry)
+    _patch_graph_channel_volumes(
+        root, graph, mmap, leaf_cids, next_id,
+        leaf_entries=leaf_entries, skip_cids=(failed_bus_cids | failed_leaf_cids),
+        allow_leaf_convergence=allow_leaf_conv, telemetry=telemetry,
+    )
     return graph
 
 
@@ -855,7 +762,7 @@ def _save_template(
     source: zipfile.ZipFile,
     root: Any,
     spec: _TemplateSaveSpec,
-) -> tuple[list[str], list[str], SignalFlowGraph | None]:
+) -> tuple[list[str], list[str], list[str], SignalFlowGraph | None]:
     """Append new tracks, prune empty folders/buses, apply VST3 trims/signal flow, and write ZIP."""
     from lxml import etree
 
@@ -894,7 +801,7 @@ def _save_template(
             fmt = "Stereo" if (out_tc.channels and out_tc.channels >= 2) else "Mono"
             leaf_xml_records.append((track.name or "", trk_el, out_tc, plan, fmt))
 
-        removed_folders, removed_buses = _prune_dawproject_orphans(
+        removed_folders, removed_buses, removed_vcas = _prune_dawproject_orphans(
             root, remove_unused_buses=opts.remove_unused_buses,
         )
         graph: SignalFlowGraph | None = None
@@ -910,7 +817,7 @@ def _save_template(
             stream, source, root, extra_blobs, spec.embedded_files,
             metadata_bytes=meta_bytes, progress=spec.progress,
         )
-    return removed_folders, removed_buses, graph
+    return removed_folders, removed_buses, removed_vcas, graph
 
 
 def _allocate_archive_audio_path(
@@ -1151,6 +1058,7 @@ class DawProjectDawProcessor(DawProcessor):
             config.get("dawproject_strip_scope", STRIP_SCOPE_GROUP_OPT_IN) or STRIP_SCOPE_GROUP_OPT_IN
         )
         self._strip_params = StripSilenceParams.from_mapping(config, prefix="dawproject_strip_")
+        self._apply_track_colors: bool = bool(config.get("dawproject_apply_track_colors", True))
 
     # ── Lifecycle ──────────────────────────────────────────────────────
 
@@ -1261,6 +1169,8 @@ class DawProjectDawProcessor(DawProcessor):
             new_state["track_order"] = track_order
         if isinstance(dp_state.get("bus_fader_overrides"), dict) and dp_state["bus_fader_overrides"]:
             new_state["bus_fader_overrides"] = dict(dp_state["bus_fader_overrides"])
+        if isinstance(dp_state.get("bus_outlier_overrides"), dict) and dp_state["bus_outlier_overrides"]:
+            new_state["bus_outlier_overrides"] = dict(dp_state["bus_outlier_overrides"])
         if isinstance(dp_state.get("strip_overrides"), dict) and dp_state["strip_overrides"]:
             new_state["strip_overrides"] = dict(dp_state["strip_overrides"])
         session.daw_state[self.id] = dict(new_state)
@@ -1327,6 +1237,27 @@ class DawProjectDawProcessor(DawProcessor):
             base_dir = os.path.join(source_dir, output_folder) if source_dir else ""
         return self.output_path_in_dir(base_dir, session)
 
+    def validate_output_destination(
+        self,
+        session: SessionContext,
+        output_path: str,
+        *,
+        replace_existing: bool = True,
+    ) -> str | None:
+        if not (output_path or "").strip():
+            return None
+        dest = Path(output_path)
+        return validate_project_destination(DestinationCheckSpec(
+            output_path=dest,
+            project_root=dest,
+            output_kind="file",
+            daw_label="DAWproject",
+            template_path=self._template_path,
+            is_blank_project=self._is_blank_project,
+            replace_existing=replace_existing,
+            session=session,
+        ))
+
     @_with_model_registry
     def transfer(
         self,
@@ -1346,26 +1277,28 @@ class DawProjectDawProcessor(DawProcessor):
                 error="dawproject package not installed",
             )]
 
-        if (
-            not self._is_blank_project
-            and self._template_path
-            and output_path
-            and os.path.normcase(os.path.realpath(output_path))
-            == os.path.normcase(os.path.realpath(self._template_path))
-        ):
+        replace_existing = not session.config.get("_batch_transfer", False)
+        dest_err = self.validate_output_destination(session, output_path, replace_existing=replace_existing)
+        if dest_err:
             return [DawCommandResult(
                 command=DawCommand("save_project", output_path, {}),
                 success=False,
-                error="Choose a different output path to preserve the DAWproject template.",
+                error=dest_err,
             )]
 
         try:
             if self._is_blank_project:
                 dp_state = session.daw_state.get(self.id, {})
+                apply_colors = bool(
+                    (session.config or {}).get(
+                        "dawproject_apply_track_colors", getattr(self, "_apply_track_colors", True)
+                    )
+                )
                 raw_blank = build_blank_dawproject_bytes(
                     session,
                     list(dp_state.get("folders") or ()),
                     project_name=session.project_name,
+                    apply_track_colors=apply_colors,
                 )
                 template = zipfile.ZipFile(io.BytesIO(raw_blank))
             else:
@@ -1532,6 +1465,7 @@ class DawProjectDawProcessor(DawProcessor):
         cfg = session.config or {}
         dp_state = session.daw_state.get(self.id, {})
         overrides = dp_state.get("bus_fader_overrides")
+        bus_out_ovr = dp_state.get("bus_outlier_overrides")
         raw_method = cfg.get("dawproject_track_gain_method")
         if raw_method is None:
             raw_method = cfg.get("dawproject_gain_mode")
@@ -1550,6 +1484,7 @@ class DawProjectDawProcessor(DawProcessor):
             "remove_unused_buses": bool(cfg.get("dawproject_remove_unused_buses", True)),
             "fader_ceiling_db": float(self.fader_ceiling_db),
             "bus_fader_overrides": overrides if isinstance(overrides, dict) else None,
+            "bus_outlier_overrides": bus_out_ovr if isinstance(bus_out_ovr, dict) else None,
         }
 
     def _save_dawproject_output(
@@ -1568,11 +1503,23 @@ class DawProjectDawProcessor(DawProcessor):
             path.parent.mkdir(parents=True, exist_ok=True)
             telemetry = save_spec.telemetry or _DawprojectPatchTelemetry()
             eff_spec = save_spec if save_spec.telemetry is not None else replace(save_spec, telemetry=telemetry)
-            removed_folders, removed_buses, graph = _save_template(template, root, eff_spec)
+            removed_folders, removed_buses, removed_vcas, graph = _save_template(template, root, eff_spec)
             if save_spec.progress is not None:
                 save_spec.progress.emit(1.0, f"Saved {path.name}")
             if graph is not None:
-                session.daw_state.setdefault(self.id, {})["signal_flow"] = graph.to_dict()
+                sf_dict = graph.to_dict()
+                from .export_readback import attach_export_readback_to_signal_flow
+
+                eff_ins = bool(
+                    save_spec.stage_options is not None
+                    and save_spec.stage_options.insert_track_trim
+                    and save_spec.stage_options.apply_trim_gain
+                )
+                attach_export_readback_to_signal_flow(
+                    "dawproject", str(path), sf_dict, leaf_uses_trim=eff_ins,
+                )
+                session.daw_state.setdefault(self.id, {})["signal_flow"] = sf_dict
+                _sync_dawproject_v13_command_log(results, graph, session)
             for tname, info in telemetry.leaf_trims:
                 results.append(DawCommandResult(DawCommand("set_slot_a_trim", tname, {
                     "plugin": info.get("plugin"), "trim_db": info.get("target_db", 0.0),
@@ -1590,6 +1537,8 @@ class DawProjectDawProcessor(DawProcessor):
                 results.append(DawCommandResult(DawCommand("remove_empty_folder", fname, {}), True))
             for bname in removed_buses:
                 results.append(DawCommandResult(DawCommand("remove_unused_bus", bname, {}), True))
+            for vname in removed_vcas:
+                results.append(DawCommandResult(DawCommand("remove_unused_vca", vname, {}), True))
             results.append(DawCommandResult(DawCommand("save_project", output_path, {}), True))
             log.info("DAWproject saved to %s", output_path)
         except Exception as exc:
@@ -1834,6 +1783,12 @@ class DawProjectDawProcessor(DawProcessor):
         self, group_name: str | None, session: SessionContext,
     ) -> str | None:
         """Return ``#rrggbb`` for the track's group color, or ``None``."""
+        if not bool(
+            (session.config or {}).get(
+                "dawproject_apply_track_colors", getattr(self, "_apply_track_colors", True)
+            )
+        ):
+            return None
         if not group_name:
             return None
         groups = session.config.get("gui", {}).get("groups", [])

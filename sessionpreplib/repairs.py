@@ -7,36 +7,12 @@ from dataclasses import dataclass
 from functools import lru_cache, partial
 from hashlib import sha256
 import math
-from numbers import Real
 from threading import Lock
 from typing import Any
 
 import numpy as np
 
-
-@dataclass(frozen=True)
-class RepairRecipe:
-    """The resolved corrections for one routed source, in signal order."""
-
-    dc_remove: bool = False
-    low_cut_hz: float | None = None
-    ultrasonic: bool = False
-
-    def __post_init__(self):
-        if not isinstance(self.dc_remove, bool) or not isinstance(self.ultrasonic, bool):
-            raise ValueError("DC and ultrasonic selections must be true or false")
-        if self.low_cut_hz is not None:
-            if not isinstance(self.low_cut_hz, Real) or not 5 <= self.low_cut_hz <= 40:
-                raise ValueError("Low cut must be between 5 and 40 Hz")
-
-    @property
-    def active(self) -> bool:
-        return self.dc_remove or self.low_cut_hz is not None or self.ultrasonic
-
-    def applied_ids(self) -> list[str]:
-        return [name for name, selected in (
-            ("dc_remove", self.dc_remove), ("low_cut", self.low_cut_hz is not None),
-            ("ultrasonic", self.ultrasonic)) if selected]
+from .models import RepairRecipe as RepairRecipe
 
 
 @lru_cache(maxsize=16)

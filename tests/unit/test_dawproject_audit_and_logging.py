@@ -78,7 +78,8 @@ def test_audit_dawproject_template_reports_sr_mismatch_external_donor_and_multic
     joined = "\n".join(audit.warnings)
     assert "Sample-rate mismatch" in joined
     assert "external file" in joined
-    assert "No VST3 Trim donor" in joined
+    assert "No VST3 Trim donor" not in joined  # Auto (Template / TrackControl) synthesizes calibrated TrackControl
+    assert audit.has_calibrated_donor and audit.donor_plugin_name == "TrackControl"
     assert "exceed 2 channels" in joined
 
     # Explicit 'protility' on zero-donor template synthesizes cleanly (calibrated, no missing-donor warning)
@@ -126,6 +127,7 @@ def test_dawproject_transfer_emits_granular_strip_trim_and_fader_command_logs(tm
         zf.writestr("project.xml", CUBASE_MIX_TEMPLATE_XML)
         zf.writestr("metadata.xml", "<MetaData/>")
         zf.writestr("plugins/tc_vox.vstpreset", _make_trackcontrol_vstpreset(0.0, clean=True))
+        zf.writestr("plugins/tc_mix.vstpreset", _make_trackcontrol_vstpreset(0.0, clean=True))
         zf.writestr("plugins/tc_dirty.vstpreset", _make_trackcontrol_vstpreset(-4.0, clean=False))
 
     sr = 48000
@@ -205,9 +207,10 @@ def test_audit_dawproject_template_flags_unusable_explicit_donor_and_corrupt_def
     tpl = tmp_path / "Stateless.dawproject"
     with ZipFile(tpl, "w") as zf:
         zf.writestr("project.xml", stateless_xml)
-    # In 'auto' mode, missing .vstpreset member makes the template donor unusable -> warns
+    # In 'auto' mode, missing .vstpreset member falls back to calibrated TrackControl synthesis cleanly
     audit = audit_dawproject_template(tpl, trim_plugin="auto", insert_track_trim=True, apply_trim_gain=False)
-    assert audit.is_valid and any("No VST3 Trim donor" in w for w in audit.warnings)
+    assert audit.is_valid and audit.has_calibrated_donor and audit.donor_plugin_name == "TrackControl"
+    assert not any("No VST3 Trim donor" in w for w in audit.warnings)
     # In explicit 'trackcontrol' mode, hybrid synthesis recovers cleanly with calibrated TrackControl
     audit_synth = audit_dawproject_template(tpl, trim_plugin="trackcontrol", insert_track_trim=True, apply_trim_gain=True)
     assert audit_synth.is_valid and audit_synth.has_calibrated_donor and audit_synth.donor_plugin_name == "TrackControl"

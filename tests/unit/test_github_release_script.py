@@ -277,7 +277,7 @@ def test_release_script_replaces_branch_drafts_and_uploads_to_new_release_id(tmp
     sources = tmp_path / "platforms"
     expected = {}
     for platform in ("linux-x64", "linux-arm64", "macos-arm64", "macos-x64",
-                     "win-x64", "win-arm64", "win-universal"):
+                     "win-x64", "win-arm64"):
         directory = sources / f"sessionprep-{platform}-release"
         directory.mkdir(parents=True)
         suffixes = {"linux": ("tar.gz", "rpm", "deb"), "macos": ("dmg",),
@@ -286,8 +286,7 @@ def test_release_script_replaces_branch_drafts_and_uploads_to_new_release_id(tmp
             member = directory / f"sessionprep-{version}-{platform}.{suffix}"
             member.write_bytes(hashlib.sha256(member.name.encode()).digest())
         build["write_manifest"](directory, platform, version, "deadbeef", False)
-        if platform not in ("win-x64", "win-arm64"):
-            expected.update(json.loads((directory / "build-manifest.json").read_text())["files"])
+        expected.update(json.loads((directory / "build-manifest.json").read_text())["files"])
     collected = tmp_path / "collected"
     build["collect"](sources, collected, version, "deadbeef")
     allowlist = write_allowlist(tmp_path / "allowlist.txt", "sessionprep-*")
@@ -299,8 +298,66 @@ def test_release_script_replaces_branch_drafts_and_uploads_to_new_release_id(tmp
     assert final["releases"]["999"]["prerelease"] is True
     assert final["releases"]["999"]["tag_name"].startswith("branch-build-feature-release-test-")
     assert "Draft release ready: id=999" in result.stdout
-    assert len(expected) == 9
+    assert len(expected) == 10
     assert {a["name"]: a["digest"].removeprefix("sha256:") for a in final["assets"]} == expected
+
+
+def test_release_script_supports_concurrent_uploads_and_rolls_back_on_failure(tmp_path):
+    prior = owned_release(101)
+    state, environment = write_release_server(tmp_path, [prior])
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
+    for name in ("a.exe", "b.exe", "c.dmg", "d.deb"):
+        (artifacts / f"example-1.2.3-{name}").write_bytes(name.encode() * 10)
+    allowlist = write_allowlist(tmp_path / "allowlist.txt", "example-*")
+
+    result = run_script(
+        tmp_path,
+        *publish_args(tmp_path, artifacts, allowlist),
+        "--upload-concurrency",
+        "2",
+        extra_env=environment,
+    )
+    assert result.returncode == 0, result.stderr + result.stdout
+    final = json.loads(state.read_text())
+    assert final["deleted"] == [101]
+    assert len(final["assets"]) == 4
+
+    # A non-transient failure under 4-asset concurrent upload cancels queued futures,
+    # deletes candidate 999, and preserves prior draft 101.
+    fail_tmp = tmp_path / "fail_case"
+    fail_tmp.mkdir()
+    state2, env2 = write_release_server(
+        fail_tmp,
+        [owned_release(101)],
+        upload_events=[{"status": 403}, {"status": 201}, {"status": 201}, {"status": 201}],
+    )
+    art2 = fail_tmp / "artifacts"
+    art2.mkdir()
+    for name in ("a.exe", "b.exe", "c.dmg", "d.deb"):
+        (art2 / f"example-1.2.3-{name}").write_bytes(name.encode() * 10)
+    al2 = write_allowlist(fail_tmp / "allowlist.txt", "example-*")
+    res2 = run_script(
+        fail_tmp,
+        *publish_args(fail_tmp, art2, al2),
+        "--upload-concurrency",
+        "2",
+        extra_env=env2,
+    )
+    assert res2.returncode != 0
+    final2 = json.loads(state2.read_text())
+    assert final2["deleted"] == [999]
+    assert "101" in final2["releases"]
+    assert len(final2["upload_attempts"]) <= 3
+
+    bad_res = run_script(
+        fail_tmp,
+        *base_args(fail_tmp, art2, al2),
+        "--upload-concurrency",
+        "0",
+    )
+    assert bad_res.returncode != 0
+    assert "--upload-concurrency" in bad_res.stderr
 
 
 def test_equal_size_substitution_keeps_the_prior_branch_draft(tmp_path):
@@ -472,13 +529,28 @@ def write_release_server(tmp_path, releases, **settings):
     state.write_text(json.dumps(dict(releases={str(r["id"]):r for r in releases}, deleted=[], assets=[],
                                      upload_attempts=[], deleted_assets=[], **settings)))
     server=tmp_path/"api-server.py"
-    server.write_text(r"""import hashlib,json,sys,re
+    server.write_text(r"""import hashlib,json,os,sys,re,time
 from pathlib import Path
 from urllib.parse import urlparse,parse_qs
 state=Path(sys.argv[1]); tool=sys.argv[2]; args=sys.argv[3:]
+lock_dir=state.with_suffix('.lock')
+for _ in range(2000):
+    try:
+        os.mkdir(lock_dir)
+        break
+    except FileExistsError:
+        time.sleep(0.005)
+else:
+    raise SystemExit('Timed out waiting for fake server lock')
 data=json.loads(state.read_text())
 def finish(value=None,code=0,message='',output=''):
-    state.write_text(json.dumps(data))
+    try:
+        state.write_text(json.dumps(data))
+    finally:
+        try:
+            os.rmdir(lock_dir)
+        except OSError:
+            pass
     if value is not None: print(json.dumps(value))
     if message: print(message,file=sys.stderr)
     if output: print(output)

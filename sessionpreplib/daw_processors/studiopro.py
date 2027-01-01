@@ -14,11 +14,12 @@ from typing import Any
 
 import soundfile as sf
 import songlib
-from songlib.lowlevel import atomic_write_bytes, verify_song_archive
+from songlib.lowlevel import SongBuffer, atomic_write_bytes, verify_song_archive
 
 from ..daw_processor import DawProcessor, StageProgress
 from ..models import DawCommand, DawCommandResult, ParamSpec, SessionContext, StudioProDawState, TrackContext
 from ..signal_flow import (
+    GAIN_MODE_CLIP_AND_FADER,
     GAIN_MODE_TRIM_AND_FADER,
     GAIN_MODE_TRIM_UNITY,
     MixerSession,
@@ -36,6 +37,7 @@ from ..strip_silence import (
     compute_strip_regions_for_file,
     compute_strip_regions_from_envelope,
 )
+from .daw_topology_extractors import extract_studiopro_snapshot_from_session
 from .studiopro_audit import (
     STUDIOPRO_DEFAULT_PAN_LAW_DB,
     STUDIOPRO_FADER_MAX_DB,
@@ -48,9 +50,12 @@ from .studiopro_audit import (
 from .studiopro_signal_flow import (
     STUDIOPRO_MAIN_BUS_ID,
     TRIM_PLUGIN_MIXTOOL,
+    StudioProFolderVcaBinding,
     StudioProMixerMap,
     StudioProStageOptions,
+    _compute_vca_chain_state,
     collect_studiopro_assignable_folders,
+    discover_studiopro_folder_vcas,
     normalize_studiopro_gain_mode,
     normalize_studiopro_trim_plugin,
     resolve_studiopro_track_staging,
@@ -60,7 +65,10 @@ from .studiopro_signal_flow import (
     studiopro_donor_trim_info,
     studiopro_strip_silence_config_params,
     studiopro_to_mixer_session,
+    studiopro_trim_policy,
+    studiopro_vca_effective_state,
 )
+from .project_io import DestinationCheckSpec, canonical_project_path, validate_project_destination
 from .studiopro_writer import (
     StagedStudioProWav,
     apply_studiopro_bus_and_leaf_staging,
@@ -72,11 +80,12 @@ from .studiopro_writer import (
     commit_studiopro_project_atomic,
     extend_song_length_seconds,
     finalize_studiopro_song_bytes,
-    prune_empty_folders_and_vcas_exact,
+    prune_empty_folders_buses_and_vcas_exact,
     rename_folder_tracks_by_id,
     retarget_channel_destinations_by_uid,
     stage_studiopro_wav,
 )
+from .template_topology import evaluate_template_topology
 
 log = logging.getLogger(__name__)
 
@@ -109,6 +118,15 @@ class _StudioProLeafRecord:
 
 
 @dataclass(frozen=True)
+class _StudioProTemplateAddCtx:
+    main_out: str
+    doc_path_str: str
+    sentinel_by_tid: Mapping[str, str]
+    folder_by_id: Mapping[str, Mapping[str, Any]]
+    vca_bindings: Mapping[str, StudioProFolderVcaBinding]
+
+
+@dataclass(frozen=True)
 class _PlacedStudioProTrack:
     rec: _StudioProLeafRecord
     clips_created: int
@@ -125,12 +143,6 @@ class _StudioProMediaContext:
     staged_by_src: dict[str, StagedStudioProWav]
     clip_warnings: list[tuple[str, float]]
     project_bd: int = 24
-
-
-def _path_is_same_or_inside(child: Path, parent: Path) -> bool:
-    c = Path(os.path.normcase(os.path.realpath(str(child))))
-    p = Path(os.path.normcase(os.path.realpath(str(parent))))
-    return c == p or c.is_relative_to(p)
 
 
 def _safe_blank_bus_folder_name(raw_name: str, used_lc: set[str]) -> str:
@@ -362,13 +374,14 @@ class StudioProDawProcessor(DawProcessor):
         *,
         ignore_cache: bool = False,
     ) -> SessionContext:
+        prev = session.daw_state.get(self.id, {})
+        prev_assigned = frozenset((prev.get("assignments") or {}).values())
         if self._is_blank_project:
             folders = _blank_project_folders(session)
         else:
             song = songlib.SongSession.open(self._template_path)
-            folders = collect_studiopro_assignable_folders(song)
+            folders = collect_studiopro_assignable_folders(song, preserve_bus_ids=prev_assigned)
 
-        prev = session.daw_state.get(self.id, {})
         valid_ids = {f["id"] for f in folders}
         assignments = {eid: fid for eid, fid in (prev.get("assignments") or {}).items() if fid in valid_ids}
         old_order = prev.get("track_order") or {}
@@ -383,6 +396,8 @@ class StudioProDawProcessor(DawProcessor):
             new_state["track_order"] = track_order
         if isinstance(prev.get("bus_fader_overrides"), dict) and prev["bus_fader_overrides"]:
             new_state["bus_fader_overrides"] = dict(prev["bus_fader_overrides"])
+        if isinstance(prev.get("bus_outlier_overrides"), dict) and prev["bus_outlier_overrides"]:
+            new_state["bus_outlier_overrides"] = dict(prev["bus_outlier_overrides"])
         if isinstance(prev.get("strip_overrides"), dict) and prev["strip_overrides"]:
             new_state["strip_overrides"] = dict(prev["strip_overrides"])
         session.daw_state[self.id] = dict(new_state)
@@ -418,6 +433,7 @@ class StudioProDawProcessor(DawProcessor):
         cfg = session.config or {}
         s_state = session.daw_state.get(self.id, {})
         overrides = s_state.get("bus_fader_overrides")
+        bus_out_ovr = s_state.get("bus_outlier_overrides")
         raw_method = cfg.get("studiopro_track_gain_method")
         if raw_method is None:
             raw_method = cfg.get("studiopro_gain_mode")
@@ -433,8 +449,10 @@ class StudioProDawProcessor(DawProcessor):
             auto_route_folders=bool(cfg.get("studiopro_auto_route_folders", True)),
             remove_empty_folders=bool(cfg.get("studiopro_remove_empty_folders", True)),
             apply_track_colors=bool(cfg.get("studiopro_apply_track_colors", True)),
+            link_template_vcas=bool(cfg.get("studiopro_link_template_vcas", True)),
             fader_ceiling_db=float(self.fader_ceiling_db),
             bus_fader_overrides=dict(overrides) if isinstance(overrides, dict) else None,
+            bus_outlier_overrides=dict(bus_out_ovr) if isinstance(bus_out_ovr, dict) else None,
         )
 
     def _effective_strip_settings(
@@ -625,7 +643,7 @@ class StudioProDawProcessor(DawProcessor):
                 tracks.append(MixerTrack(
                     name=safe_fname, track_type="RoutingFolder", format="Stereo", index=idx,
                     input_bus=bid, input_is_bus=True, output_bus=STUDIOPRO_MAIN_BUS_ID,
-                    volume_db=0.0, slot_a_trim=None,
+                    volume_db=0.0, slot_a_trim=donor if (opts.apply_trim_gain and donor.pre_slot_a) else None,
                 ))
                 idx += 1
             fmt = "Stereo" if (rec.out_tc.channels and rec.out_tc.channels >= 2) else "Mono"
@@ -644,10 +662,61 @@ class StudioProDawProcessor(DawProcessor):
         rates, _depths = self._record_audio_formats(records)
         eff_sr = resolve_target_studiopro_samplerate(rates, template_sr=48000, has_existing_audio=False)
         dmap = {"Mono": donor, "Stereo": donor} if opts.apply_trim_gain else None
+        policy = studiopro_trim_policy(opts.trim_plugin, apply_trim_gain=opts.apply_trim_gain)
         return StudioProMixerMap(
-            mixer=MixerSession(sample_rate=eff_sr, tracks=tuple(tracks), donor_trim_by_format=dmap),
+            mixer=MixerSession(
+                sample_rate=eff_sr,
+                tracks=tuple(tracks),
+                donor_trim_by_format=dmap,
+                trim_policy=policy,
+            ),
             pan_law_db=STUDIOPRO_DEFAULT_PAN_LAW_DB,
         )
+
+    @staticmethod
+    def _read_song_xml_safe(song_bytes: bytes | None = None, song_path: str = "") -> str | None:
+        try:
+            raw = song_bytes if song_bytes is not None else (Path(song_path).read_bytes() if song_path and os.path.isfile(song_path) else None)
+            if not raw:
+                return None
+            buf = SongBuffer.from_bytes(raw)
+            return buf.read_text("Song/song.xml") if buf.has_entry("Song/song.xml") else None
+        except Exception:
+            return None
+
+    def _prune_preview_tracks(
+        self,
+        tracks: list[MixerTrack],
+        song: songlib.SongSession,
+        mmap: StudioProMixerMap,
+        records: list[_StudioProLeafRecord],
+        opts: StudioProStageOptions,
+        *,
+        song_xml: str | None = None,
+    ) -> list[MixerTrack]:
+        snap = extract_studiopro_snapshot_from_session(song, self._template_path, song_xml=song_xml)
+        assignments = {rec.entry_id: rec.folder_id for rec in records}
+        topo = evaluate_template_topology(
+            snap,
+            assignments,
+            cleanup_enabled=True,
+            auto_route_enabled=opts.auto_route_folders,
+            link_template_vcas=opts.link_template_vcas,
+        )
+        dropped_nids = {nid for nid, plan in topo.plans_by_id.items() if plan.fate in ("pruned_empty", "pruned_orphan")}
+        if not dropped_nids:
+            return tracks
+        uid_to_nid: dict[str, str] = {}
+        for trk in song.tracks:
+            if trk.tag == "FolderTrack" and trk.channel_id:
+                uid_to_nid[trk.channel_id.lower()] = f"folder:{trk.track_id or trk.index}"
+        for ch in song.channels:
+            if ch.uid:
+                uid_to_nid.setdefault(ch.uid.lower(), f"bus:{ch.uid}")
+        return [
+            mt for mt in tracks
+            if uid_to_nid.get((mmap.channel_uid_by_name.get(mt.name) or "").lower()) not in dropped_nids
+        ]
 
     def _build_template_preview_map(
         self,
@@ -660,19 +729,35 @@ class StudioProDawProcessor(DawProcessor):
         eff_sr = resolve_target_studiopro_samplerate(
             rates, template_sr=tpl_sr, has_existing_audio=song_has_existing_audio(song)
         )
+        song_xml = self._read_song_xml_safe(song_path=self._template_path)
         mmap = studiopro_to_mixer_session(
             song, sample_rate=eff_sr, trim_plugin=opts.trim_plugin, apply_trim_gain=opts.apply_trim_gain
         )
+        vca_bindings = (
+            discover_studiopro_folder_vcas(song, song_xml, auto_route_folders=opts.auto_route_folders)
+            if opts.link_template_vcas
+            else {}
+        )
+        vca_chain = _compute_vca_chain_state(song) if vca_bindings else {}
         tracks = list(mmap.mixer.tracks)
+        if opts.remove_empty_folders:
+            tracks = self._prune_preview_tracks(tracks, song, mmap, records, opts, song_xml=song_xml)
         idx = len(tracks)
         for rec in records:
             target_name = mmap.folder_id_to_track_name.get(rec.folder_id) if opts.auto_route_folders else None
             out_bus = mmap.bus_id_by_track_name.get(target_name) if target_name else STUDIOPRO_MAIN_BUS_ID
+            vca_bind = vca_bindings.get(rec.folder_id)
+            vca_off, vca_mut = (
+                studiopro_vca_effective_state(song, vca_bind.vca_uid, vca_chain_state=vca_chain)
+                if vca_bind is not None
+                else (0.0, False)
+            )
             fmt = "Stereo" if (rec.out_tc.channels and rec.out_tc.channels >= 2) else "Mono"
             tracks.append(MixerTrack(
                 name=rec.track_name, track_type="Audio", format=fmt, index=idx,
                 input_bus=None, input_is_bus=False, output_bus=out_bus or STUDIOPRO_MAIN_BUS_ID,
                 parent_folder=rec.folder_name, volume_db=rec.plan.fader_db,
+                is_muted=vca_mut, vca_offset_db=vca_off,
                 pan_left=0.0 if fmt == "Mono" else None,
             ))
             idx += 1
@@ -716,8 +801,10 @@ class StudioProDawProcessor(DawProcessor):
             r.track_name.lower(): (r.plan.clip_gain_db, r.plan.fader_db, r.plan.baked_gain_db, r.plan.trim_gain_db)
             for r in records
         }
+        leaf_tracks = {r.track_name: r.out_tc for r in records}
         return run_studiopro_signal_flow(
-            mmap, session, leaf_entries, leaf_gains, opts, progress_cb=progress_cb, cancel_cb=cancel_cb
+            mmap, session, leaf_entries, leaf_gains, opts,
+            leaf_tracks=leaf_tracks, progress_cb=progress_cb, cancel_cb=cancel_cb,
         )
 
     # ── Song Building, Template Patching & Bus Convergence ─────────────
@@ -840,7 +927,9 @@ class StudioProDawProcessor(DawProcessor):
                     idx += 1
                 media.used_names_lc.add(dst_name.lower())
                 shutil.copy2(cand, media.staged_media_dir / dst_name)
-                final_clip = (media.final_media_dir / dst_name).resolve(strict=False).as_posix()
+                final_clip = canonical_project_path(
+                    media.final_media_dir.parent, media.final_media_dir.name, dst_name
+                ).as_posix()
                 copied_by_src[src_key] = final_clip
             editor.relink_clip(media_id=clip.media_id, new_path=final_clip)
 
@@ -930,7 +1019,7 @@ class StudioProDawProcessor(DawProcessor):
         final_spec = replace(
             base_spec,
             length_seconds=max(base_spec.length_seconds, round(max_end_sec + 16.0, 2)),
-            document_path=final_song_path.resolve(strict=False).as_posix(),
+            document_path=canonical_project_path(final_song_path.parent, final_song_path.name).as_posix(),
         )
         song_bytes = songlib.build_song_bytes_from_spec(final_spec)
         return song_bytes, self._bind_placed_channel_uids(song_bytes, placed, set())
@@ -946,7 +1035,7 @@ class StudioProDawProcessor(DawProcessor):
         remove_empty_folders: bool,
         max_end_sec: float,
         tempo_bpm: float,
-    ) -> tuple[bytes, list[_PlacedStudioProTrack], int, int]:
+    ) -> tuple[bytes, list[_PlacedStudioProTrack], int, int, int]:
         out_bytes = rename_folder_tracks_by_id(raw_bytes, orig_by_tid) if orig_by_tid else raw_bytes
         bound = StudioProDawProcessor._bind_placed_channel_uids(out_bytes, placed, existing_uids_lc)
         retarget_map = {
@@ -962,9 +1051,9 @@ class StudioProDawProcessor(DawProcessor):
         }
         if retarget_map:
             out_bytes = retarget_channel_destinations_by_uid(out_bytes, retarget_map)
-        pruned_folders, pruned_vcas = 0, 0
+        pruned_folders, pruned_buses, pruned_vcas = 0, 0, 0
         if remove_empty_folders:
-            out_bytes, pruned_folders, pruned_vcas = prune_empty_folders_and_vcas_exact(out_bytes)
+            out_bytes, pruned_folders, pruned_buses, pruned_vcas = prune_empty_folders_buses_and_vcas_exact(out_bytes)
         if max_end_sec > 0.0:
             out_bytes = extend_song_length_seconds(
                 out_bytes, round(max_end_sec + 16.0, 2), tempo_bpm=tempo_bpm
@@ -972,7 +1061,62 @@ class StudioProDawProcessor(DawProcessor):
         check = verify_song_archive(out_bytes)
         if not check.is_valid:
             raise RuntimeError("; ".join(check.errors[:3]) or "Patched template archive verification failed")
-        return out_bytes, bound, pruned_folders, pruned_vcas
+        return out_bytes, bound, pruned_folders, pruned_buses, pruned_vcas
+
+    @staticmethod
+    def _record_vca_link_commands(
+        vca_members: Mapping[tuple[str, str], list[str]],
+        results: list[DawCommandResult],
+    ) -> None:
+        for (folder_name, vca_name), members in vca_members.items():
+            results.append(DawCommandResult(
+                DawCommand("link_vca", vca_name, {"folder": folder_name, "members": members}),
+                True,
+            ))
+
+    def _add_template_leaf_tracks(
+        self,
+        editor: songlib.SongSessionEditor,
+        records: list[_StudioProLeafRecord],
+        opts: StudioProStageOptions,
+        media: _StudioProMediaContext,
+        ctx: _StudioProTemplateAddCtx,
+        results: list[DawCommandResult],
+        progress: StageProgress | None = None,
+    ) -> tuple[list[_PlacedStudioProTrack], float]:
+        placed: list[_PlacedStudioProTrack] = []
+        vca_members: dict[tuple[str, str], list[str]] = {}
+        expanded_ids: set[str] = set()
+        max_end_sec = 0.0
+        total_rec = max(1, len(records))
+        for idx, rec in enumerate(records):
+            if progress is not None:
+                progress.step(0.15, 0.55, idx, total_rec, f"Staging audio ({idx + 1}/{total_rec}): {rec.track_name}\u2026")
+            clips, clip_end = self._stage_leaf_clips(rec, media)
+            max_end_sec = max(max_end_sec, clip_end)
+            fmt = "Stereo" if (rec.out_tc.channels and rec.out_tc.channels >= 2) else "Mono"
+            in_gain, inserts = self._leaf_trim_kwargs(rec, opts)
+            is_folder = rec.folder_id.startswith("folder:")
+            tid_lc = str(rec.folder_dict.get("track_id") or "").lower()
+            parent_folder = (ctx.sentinel_by_tid.get(tid_lc) or rec.folder_name) if is_folder else None
+            bus_name = str(rec.folder_dict.get("bus_name") or "").strip()
+            vca_bind = ctx.vca_bindings.get(rec.folder_id)
+            editor.add_audio_track(
+                rec.track_name, format=fmt,
+                volume_db=clamp_studiopro_fader_db(rec.plan.fader_db, ceiling_db=opts.fader_ceiling_db),
+                input_gain_db=in_gain,
+                output_name=bus_name if (opts.auto_route_folders and bus_name) else ctx.main_out,
+                vca_parent=(vca_bind.vca_lookup_name or vca_bind.vca_name) if vca_bind is not None else None,
+                color=rec.color_hex, parent_folder=parent_folder,
+                clips=clips, inserts=inserts, document_path=ctx.doc_path_str,
+            )
+            if vca_bind is not None:
+                vca_members.setdefault((rec.folder_name, vca_bind.vca_name), []).append(rec.track_name)
+            placed.append(_PlacedStudioProTrack(rec=rec, clips_created=len(clips), clip_end_seconds=clip_end))
+            if is_folder:
+                self._expand_folder_chain(rec.folder_id, ctx.folder_by_id, ctx.sentinel_by_tid, expanded_ids, editor)
+        self._record_vca_link_commands(vca_members, results)
+        return placed, max_end_sec
 
     def _patch_template_song_bytes(
         self,
@@ -986,7 +1130,7 @@ class StudioProDawProcessor(DawProcessor):
         final_song_path: Path,
         results: list[DawCommandResult],
         progress: StageProgress | None = None,
-    ) -> tuple[bytes, list[_PlacedStudioProTrack], int, int]:
+    ) -> tuple[bytes, list[_PlacedStudioProTrack], int, int, int]:
         tpl_sr, tpl_bd = int(tpl_song.info.sample_rate or 48000), int(tpl_song.info.bit_depth or 24)
         existing_uids_lc = {c.uid.lower() for c in tpl_song.channels if c.uid}
         main_out = next(
@@ -995,9 +1139,16 @@ class StudioProDawProcessor(DawProcessor):
         )
         sentinel_by_tid, orig_by_tid = self._duplicate_folder_sentinels(tpl_song)
         tpl_bytes = Path(self._template_path).read_bytes()
+        vca_bindings: dict[str, StudioProFolderVcaBinding] = (
+            discover_studiopro_folder_vcas(
+                tpl_song, self._read_song_xml_safe(song_bytes=tpl_bytes), auto_route_folders=opts.auto_route_folders,
+            )
+            if opts.link_template_vcas
+            else {}
+        )
         work_bytes = rename_folder_tracks_by_id(tpl_bytes, sentinel_by_tid) if sentinel_by_tid else tpl_bytes
         editor = songlib.SongSessionEditor.from_bytes(work_bytes)
-        doc_path_str = final_song_path.resolve(strict=False).as_posix()
+        doc_path_str = canonical_project_path(final_song_path.parent, final_song_path.name).as_posix()
         editor.set_document_path(doc_path_str)
         editor.set_metainfo("Document:Title", self._safe_project_stem(session))
         if media.project_sr != tpl_sr or project_bd != tpl_bd:
@@ -1010,32 +1161,13 @@ class StudioProDawProcessor(DawProcessor):
             ))
         self._stage_existing_template_media(tpl_song, self._template_path, media, editor)
         folder_by_id = {f["id"]: f for f in (session.daw_state.get(self.id, {}).get("folders") or [])}
-        placed: list[_PlacedStudioProTrack] = []
-        expanded_ids: set[str] = set()
-        max_end_sec = 0.0
-        total_rec = max(1, len(records))
-        for idx, rec in enumerate(records):
-            if progress is not None:
-                progress.step(0.15, 0.55, idx, total_rec, f"Staging audio ({idx + 1}/{total_rec}): {rec.track_name}\u2026")
-            clips, clip_end = self._stage_leaf_clips(rec, media)
-            max_end_sec = max(max_end_sec, clip_end)
-            fmt = "Stereo" if (rec.out_tc.channels and rec.out_tc.channels >= 2) else "Mono"
-            in_gain, inserts = self._leaf_trim_kwargs(rec, opts)
-            is_folder = rec.folder_id.startswith("folder:")
-            tid_lc = str(rec.folder_dict.get("track_id") or "").lower()
-            parent_folder = (sentinel_by_tid.get(tid_lc) or rec.folder_name) if is_folder else None
-            bus_name = str(rec.folder_dict.get("bus_name") or "").strip()
-            editor.add_audio_track(
-                rec.track_name, format=fmt,
-                volume_db=clamp_studiopro_fader_db(rec.plan.fader_db, ceiling_db=opts.fader_ceiling_db),
-                input_gain_db=in_gain,
-                output_name=bus_name if (opts.auto_route_folders and bus_name) else main_out,
-                color=rec.color_hex, parent_folder=parent_folder,
-                clips=clips, inserts=inserts, document_path=doc_path_str,
-            )
-            placed.append(_PlacedStudioProTrack(rec=rec, clips_created=len(clips), clip_end_seconds=clip_end))
-            if is_folder:
-                self._expand_folder_chain(rec.folder_id, folder_by_id, sentinel_by_tid, expanded_ids, editor)
+        add_ctx = _StudioProTemplateAddCtx(
+            main_out=main_out, doc_path_str=doc_path_str,
+            sentinel_by_tid=sentinel_by_tid, folder_by_id=folder_by_id, vca_bindings=vca_bindings,
+        )
+        placed, max_end_sec = self._add_template_leaf_tracks(
+            editor, records, opts, media, add_ctx, results, progress=progress,
+        )
         if progress is not None:
             progress.emit(0.60, f"Assembling Fender Studio Pro song ({len(placed)} tracks)\u2026")
         patch_res = editor.to_result(verify=False)
@@ -1047,6 +1179,39 @@ class StudioProDawProcessor(DawProcessor):
             max_end_sec=max_end_sec,
             tempo_bpm=float(tpl_song.info.tempo_bpm or 120.0),
         )
+
+    @staticmethod
+    def _collect_leaf_updates(
+        placed: list[_PlacedStudioProTrack],
+        placed_mname: Mapping[str, str],
+        uid_by_name: Mapping[str, str],
+        graph: SignalFlowGraph,
+        opts: StudioProStageOptions,
+    ) -> tuple[dict[str, float], dict[str, float], dict[str, float], dict[str, float]]:
+        faders: dict[str, float] = {}
+        trims: dict[str, float] = {}
+        clip_gains: dict[str, float] = {}
+        final_faders: dict[str, float] = {}
+        is_v13 = graph.solver_mode == "v13"
+        allow_conv = opts.gain_mode in (GAIN_MODE_TRIM_AND_FADER, GAIN_MODE_CLIP_AND_FADER)
+        for item in placed:
+            rec = item.rec
+            mname = placed_mname.get(rec.entry_id, rec.track_name)
+            node = graph.nodes.get(mname)
+            uid = item.channel_uid or uid_by_name.get(mname)
+            eps = 1e-4 if (is_v13 and allow_conv and abs(rec.plan.baked_gain_db) < 1e-9) else 0.05
+            if node is not None and is_v13 and allow_conv:
+                if opts.insert_track_trim and opts.apply_trim_gain and uid and abs(node.leaf_trim_db - rec.plan.trim_gain_db) >= eps:
+                    trims[uid] = node.leaf_trim_db
+                elif (not opts.insert_track_trim) and abs(rec.plan.baked_gain_db) < 1e-9 and abs(node.clip_gain_db - rec.plan.clip_gain_db) >= eps and item.clips_created > 0:
+                    clip_gains[uid or rec.track_name] = node.clip_gain_db
+            if node is not None and abs(node.recommended_fader_db - rec.plan.fader_db) >= eps:
+                if uid:
+                    faders[uid] = node.recommended_fader_db
+                final_faders[rec.entry_id] = node.recommended_fader_db
+            else:
+                final_faders[rec.entry_id] = rec.plan.fader_db
+        return faders, trims, clip_gains, final_faders
 
     def _apply_bus_staging_and_convergence(
         self,
@@ -1065,6 +1230,7 @@ class StudioProDawProcessor(DawProcessor):
         )
         leaf_entries: dict[str, tuple[str, TrackStagingPlan]] = {}
         leaf_gains: dict[str, tuple[float, float, float, float]] = {}
+        leaf_tracks: dict[str, TrackContext] = {}
         placed_mname: dict[str, str] = {}
         for item in placed:
             mname = (mmap.channel_name_by_uid.get(item.channel_uid.lower()) if item.channel_uid else None) or item.rec.track_name
@@ -1077,23 +1243,15 @@ class StudioProDawProcessor(DawProcessor):
                 item.rec.plan.clip_gain_db, item.rec.plan.fader_db,
                 item.rec.plan.baked_gain_db, item.rec.plan.trim_gain_db,
             )
-
+            leaf_tracks[mname] = item.rec.out_tc
         sf_cb = progress.sub_callback(0.68, 0.88, prefix="Computing Signal Flow: ") if progress is not None else None
-        graph = run_studiopro_signal_flow(mmap, session, leaf_entries, leaf_gains, opts, progress_cb=sf_cb)
-        leaf_fader_updates: dict[str, float] = {}
-        final_faders: dict[str, float] = {}
-        for item in placed:
-            rec = item.rec
-            mname = placed_mname.get(rec.entry_id, rec.track_name)
-            node = graph.nodes.get(mname)
-            if node is not None and abs(node.recommended_fader_db - rec.plan.fader_db) >= 0.05:
-                uid = item.channel_uid or mmap.channel_uid_by_name.get(mname)
-                if uid:
-                    leaf_fader_updates[uid] = node.recommended_fader_db
-                final_faders[rec.entry_id] = node.recommended_fader_db
-            else:
-                final_faders[rec.entry_id] = rec.plan.fader_db
-
+        graph = run_studiopro_signal_flow(
+            mmap, session, leaf_entries, leaf_gains, opts,
+            leaf_tracks=leaf_tracks, strict_slot_a=True, progress_cb=sf_cb,
+        )
+        leaf_fader_updates, leaf_trim_updates, leaf_clip_gains, final_faders = self._collect_leaf_updates(
+            placed, placed_mname, mmap.channel_uid_by_name, graph, opts,
+        )
         if progress is not None:
             progress.emit(0.90, "Applying bus trims and faders\u2026")
         updated, trim_log, fader_log = apply_studiopro_bus_and_leaf_staging(
@@ -1103,6 +1261,8 @@ class StudioProDawProcessor(DawProcessor):
             recommended_trims=graph.recommended_slot_a_trims(),
             recommended_faders=graph.recommended_bus_faders(),
             leaf_fader_updates=leaf_fader_updates,
+            leaf_trim_updates=leaf_trim_updates,
+            leaf_clip_gains=leaf_clip_gains,
             trim_plugin=opts.trim_plugin,
             apply_trim_gain=opts.apply_trim_gain,
             fader_ceiling_db=opts.fader_ceiling_db,
@@ -1122,21 +1282,33 @@ class StudioProDawProcessor(DawProcessor):
 
     # ── Transfer Execution (Atomic <Project>/<Project>.song + Media/) ──
 
-    def _validate_transfer_output_path(self, dest_song: Path) -> str | None:
-        dest_dir = dest_song.parent
-        dest_dir_res = dest_dir.resolve(strict=False)
-        if dest_dir_res == dest_dir_res.parent:
-            return "Choose a project subfolder (not a filesystem root) for the Fender Studio Pro song."
-        if dest_dir.is_file() or (dest_dir.is_symlink() and not dest_dir.is_dir()):
-            return f"Output Fender Studio Pro project folder path is an existing file: {dest_dir}"
-        if not self._is_blank_project and self._template_path:
-            tpl_path = Path(self._template_path)
-            if _path_is_same_or_inside(tpl_path, dest_song) or _path_is_same_or_inside(tpl_path, dest_dir):
-                return (
-                    "Choose a separate output project folder outside the template directory to "
-                    "preserve the Fender Studio Pro .song template."
-                )
-        return None
+    def _normalize_output_song_path(self, session: SessionContext, output_path: str) -> Path:
+        dest_song = Path(output_path)
+        if dest_song.suffix.lower() != ".song":
+            stem = self._safe_project_stem(session)
+            dest_song = dest_song / stem / f"{stem}.song"
+        return dest_song
+
+    def validate_output_destination(
+        self,
+        session: SessionContext,
+        output_path: str,
+        *,
+        replace_existing: bool = True,
+    ) -> str | None:
+        if not (output_path or "").strip():
+            return None
+        dest_song = self._normalize_output_song_path(session, output_path)
+        return validate_project_destination(DestinationCheckSpec(
+            output_path=dest_song,
+            project_root=dest_song.parent,
+            output_kind="folder",
+            daw_label="Fender Studio Pro",
+            template_path=self._template_path,
+            is_blank_project=self._is_blank_project,
+            replace_existing=replace_existing,
+            session=session,
+        ))
 
     def transfer(
         self,
@@ -1145,13 +1317,12 @@ class StudioProDawProcessor(DawProcessor):
         progress_cb: Callable[[int, int, str], None] | None = None,
         close_when_done: bool = True,
     ) -> list[DawCommandResult]:
+        del close_when_done
         if not session.daw_state.get(self.id, {}).get("assignments"):
             return []
-        dest_song = Path(output_path)
-        if dest_song.suffix.lower() != ".song":
-            stem = self._safe_project_stem(session)
-            dest_song = dest_song / stem / f"{stem}.song"
-        err_msg = self._validate_transfer_output_path(dest_song)
+        dest_song = self._normalize_output_song_path(session, output_path)
+        replace_existing = not session.config.get("_batch_transfer", False)
+        err_msg = self.validate_output_destination(session, str(dest_song), replace_existing=replace_existing)
         if err_msg:
             return [DawCommandResult(DawCommand("save_project", str(dest_song), {}), False, err_msg)]
         opts = self._stage_options_from_session(session)
@@ -1159,12 +1330,10 @@ class StudioProDawProcessor(DawProcessor):
         progress = StageProgress(progress_cb)
         progress.emit(0.01, "Building Fender Studio Pro song\u2026")
         dest_dir = dest_song.parent
-        dest_dir.parent.mkdir(parents=True, exist_ok=True)
-        tmp_root = Path(tempfile.mkdtemp(prefix=f".{dest_dir.name}.sp_stage_", dir=str(dest_dir.parent)))
+        tmp_root: Path | None = None
         try:
-            replace_existing = not session.config.get("_batch_transfer", False)
-            if not replace_existing and (dest_dir.exists() or dest_dir.is_symlink()):
-                raise FileExistsError(f"Output Fender Studio Pro project already exists: {dest_dir}")
+            dest_dir.parent.mkdir(parents=True, exist_ok=True)
+            tmp_root = Path(tempfile.mkdtemp(prefix=f".{dest_dir.name}.sp_stage_", dir=str(dest_dir.parent)))
             graph, placed, final_faders, pruned_counts, clip_warnings = self._execute_staged_transfer(
                 session, opts, dest_song, tmp_root, results,
                 replace_existing=replace_existing, progress=progress,
@@ -1173,9 +1342,16 @@ class StudioProDawProcessor(DawProcessor):
                 session.daw_command_log.extend(results)
                 return results
             if graph is not None:
-                session.daw_state.setdefault(self.id, {})["signal_flow"] = graph.to_dict()
+                sf_dict = graph.to_dict()
+                from .export_readback import attach_export_readback_to_signal_flow
+
+                attach_export_readback_to_signal_flow(
+                    "studiopro", str(dest_song), sf_dict,
+                    trim_plugin=opts.trim_plugin, leaf_uses_trim=(opts.insert_track_trim and opts.apply_trim_gain),
+                )
+                session.daw_state.setdefault(self.id, {})["signal_flow"] = sf_dict
             self._append_transfer_results(
-                results, placed, final_faders, pruned_counts, clip_warnings, str(dest_song)
+                results, placed, final_faders, pruned_counts, clip_warnings, str(dest_song), graph=graph, opts=opts,
             )
             progress.emit(1.0, f"Saved {dest_song.name}")
         except Exception as exc:
@@ -1185,7 +1361,8 @@ class StudioProDawProcessor(DawProcessor):
                     r.error = "Track could not be published because Fender Studio Pro song save failed."
             results.append(DawCommandResult(DawCommand("save_project", str(dest_song), {}), False, f"Failed to save: {exc}"))
         finally:
-            cleanup_dir_safe(tmp_root)
+            if tmp_root is not None:
+                cleanup_dir_safe(tmp_root)
         session.daw_command_log.extend(results)
         return results
 
@@ -1199,7 +1376,7 @@ class StudioProDawProcessor(DawProcessor):
         *,
         replace_existing: bool,
         progress: StageProgress | None = None,
-    ) -> tuple[SignalFlowGraph | None, list[_PlacedStudioProTrack], dict[str, float], tuple[int, int], list[tuple[str, float]]]:
+    ) -> tuple[SignalFlowGraph | None, list[_PlacedStudioProTrack], dict[str, float], tuple[int, int, int], list[tuple[str, float]]]:
         if progress is not None:
             progress.emit(0.03, "Preparing blank Fender Studio Pro song\u2026" if self._is_blank_project else "Loading Fender Studio Pro template\u2026")
         tpl_song = None if self._is_blank_project else songlib.SongSession.open(self._template_path)
@@ -1217,7 +1394,7 @@ class StudioProDawProcessor(DawProcessor):
             progress.emit(0.08, "Analyzing track layout and Strip Silence\u2026")
         records = self._resolve_leaf_records(session, opts, results, compute_strips=True, used_names_lc=used_names)
         if not records:
-            return None, [], {}, (0, 0), []
+            return None, [], {}, (0, 0, 0), []
 
         rates, depths = self._record_audio_formats(records)
         tpl_sr = int(tpl_song.info.sample_rate or 48000) if tpl_song is not None else 48000
@@ -1232,13 +1409,13 @@ class StudioProDawProcessor(DawProcessor):
             staged_media_dir=staged_dir / "Media", final_media_dir=dest_song.parent / "Media",
             project_sr=project_sr, project_bd=project_bd, used_names_lc=set(), staged_by_src={}, clip_warnings=[],
         )
-        pruned_folders, pruned_vcas = 0, 0
+        pruned_folders, pruned_buses, pruned_vcas = 0, 0, 0
         if tpl_song is None:
             song_bytes, placed = self._build_blank_song_bytes(
                 session, records, opts, media, project_bd=project_bd, final_song_path=dest_song, progress=progress,
             )
         else:
-            song_bytes, placed, pruned_folders, pruned_vcas = self._patch_template_song_bytes(
+            song_bytes, placed, pruned_folders, pruned_buses, pruned_vcas = self._patch_template_song_bytes(
                 tpl_song, session, records, opts, media, project_bd=project_bd,
                 final_song_path=dest_song, results=results, progress=progress,
             )
@@ -1251,17 +1428,22 @@ class StudioProDawProcessor(DawProcessor):
         final_bytes = finalize_studiopro_song_bytes(song_bytes)
         atomic_write_bytes(staged_dir / dest_song.name, final_bytes)
         commit_studiopro_project_atomic(staged_dir, dest_song.parent, replace_existing=replace_existing)
-        return graph, placed, final_faders, (pruned_folders, pruned_vcas), media.clip_warnings
+        return graph, placed, final_faders, (pruned_folders, pruned_buses, pruned_vcas), media.clip_warnings
 
     @staticmethod
     def _append_transfer_results(
         results: list[DawCommandResult],
         placed: list[_PlacedStudioProTrack],
         final_faders: Mapping[str, float],
-        pruned_counts: tuple[int, int],
+        pruned_counts: tuple[int, int, int],
         clip_warnings: list[tuple[str, float]],
         output_path: str,
+        *,
+        graph: SignalFlowGraph | None = None,
+        opts: StudioProStageOptions | None = None,
     ) -> None:
+        is_v13 = graph is not None and graph.solver_mode == "v13"
+        uses_trim = bool(opts is not None and opts.insert_track_trim and opts.apply_trim_gain)
         for item in placed:
             rec = item.rec
             fader_out = final_faders.get(rec.entry_id, rec.plan.fader_db)
@@ -1269,9 +1451,15 @@ class StudioProDawProcessor(DawProcessor):
                 DawCommand("add_track", rec.entry_id, {"folder": rec.folder_name, "fader_db": fader_out}),
                 True,
             ))
-            if abs(rec.plan.clip_gain_db) >= 0.05:
+            nd = graph.nodes.get(rec.track_name) if (is_v13 and graph is not None) else None
+            cg_val = (
+                nd.clip_gain_db
+                if (nd is not None and not uses_trim and abs(rec.plan.baked_gain_db) < 1e-9)
+                else rec.plan.clip_gain_db
+            )
+            if abs(cg_val) >= 0.05:
                 results.append(DawCommandResult(
-                    DawCommand("set_clip_gain", rec.track_name, {"clip_gain_db": round(rec.plan.clip_gain_db, 2)}),
+                    DawCommand("set_clip_gain", rec.track_name, {"clip_gain_db": round(cg_val, 2)}),
                     True,
                 ))
             if rec.strip_res is not None:
@@ -1290,11 +1478,12 @@ class StudioProDawProcessor(DawProcessor):
                 True,
                 f"Staged 24-bit PCM WAV for '{track_name}' exceeded 0 dBFS ({peak_db:+.2f} dBFS) and was clipped to full scale.",
             ))
-        if pruned_counts[0] > 0 or pruned_counts[1] > 0:
+        if any(pruned_counts):
             results.append(DawCommandResult(
                 DawCommand("prune_empty_folders", "template", {
                     "folders_pruned": pruned_counts[0],
-                    "vcas_pruned": pruned_counts[1],
+                    "buses_pruned": pruned_counts[1],
+                    "vcas_pruned": pruned_counts[2],
                 }),
                 True,
             ))

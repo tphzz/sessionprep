@@ -1,157 +1,37 @@
 from __future__ import annotations
 
-import fnmatch
 import math
 import os
-import re
-import sys
 from bisect import bisect_right
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from hashlib import file_digest, sha256
+from hashlib import sha256
 from typing import Any
 
 import numpy as np
 import soundfile as sf
 
+from .audio_utils import (
+    AES17_OFFSET as AES17_OFFSET,
+    AUDIO_EXTENSIONS as AUDIO_EXTENSIONS,
+    INACTIVE_NORMALIZATION_CLASSIFICATIONS as INACTIVE_NORMALIZATION_CLASSIFICATIONS,
+    NOISE_FLOOR_PEAK_DB as NOISE_FLOOR_PEAK_DB,
+    TIE_BREAK_EPS_DB as TIE_BREAK_EPS_DB,
+    SourceChangedError as SourceChangedError,
+    compute_peak_capped_gain as compute_peak_capped_gain,
+    db_to_linear as db_to_linear,
+    dbfs_offset as dbfs_offset,
+    file_revision as file_revision,
+    format_duration as format_duration,
+    legacy_patterns_to_regex as legacy_patterns_to_regex,
+    linear_to_db as linear_to_db,
+    migrate_legacy_override as migrate_legacy_override,
+    parse_rms_anchor_override as parse_rms_anchor_override,
+    validate_analysis_level as validate_analysis_level,
+)
 from .models import TrackContext
 from .paths import DEFAULT_STEREO_WINDOW_MS
 from .chunks import chunk_ids as _chunk_ids
-
-
-# Supported audio file extensions (lowercase, with leading dot)
-AUDIO_EXTENSIONS = ('.wav', '.aif', '.aiff')
-
-
-# ---------------------------------------------------------------------------
-# Conversion helpers
-# ---------------------------------------------------------------------------
-
-AES17_OFFSET = 10.0 * math.log10(2.0)  # dB offset: 20 * log10(sqrt(2)) ≈ 3.010299956639812
-NOISE_FLOOR_PEAK_DB = -70.0
-TIE_BREAK_EPS_DB = 1e-9
-INACTIVE_NORMALIZATION_CLASSIFICATIONS = frozenset(
-    {"Skip", "Silent", "Noise Floor", "Error", "Unknown"}
-)
-
-
-def migrate_legacy_override(value: str | None) -> str | None:
-    """Map legacy v7 classification_override values to Peak-Capped RMS modes.
-
-    ``"Transient"`` -> ``"Peak"``, ``"Sustained"`` -> ``None`` (Auto),
-    ``"Skip"`` -> ``"Skip"``; current modes ``"Peak"``, ``"RMS"``, ``None`` pass through.
-    """
-    if value is None or value == "" or value == "Auto":
-        return None
-    if value == "Transient":
-        return "Peak"
-    if value == "Sustained":
-        return None
-    if value in ("Peak", "RMS", "Skip"):
-        return value
-    return None
-
-
-def legacy_patterns_to_regex(raw: str | list[str] | None) -> str:
-    """Translate legacy substring/glob/suffix tokens into a single regex string."""
-    if not raw:
-        return ""
-    if isinstance(raw, str):
-        return raw.strip()
-    parts: list[str] = []
-    for item in raw:
-        tok = str(item).strip()
-        if not tok:
-            continue
-        if "*" in tok or "?" in tok:
-            translated = fnmatch.translate(tok)
-            parts.append(rf"\A{translated}" if not translated.startswith(r"\A") else translated)
-        elif tok.endswith("$") and len(tok) > 1:
-            parts.append(rf"\A{re.escape(tok[:-1])}(?:\.(?:wav|aiff?))?\Z")
-        else:
-            parts.append(re.escape(tok))
-    return "|".join(parts)
-
-
-def parse_rms_anchor_override(
-    override: str | None,
-    default_mode: str = "percentile",
-    default_percentile: float = 95.0,
-) -> tuple[str, float]:
-    """Safely resolve a per-track ``rms_anchor_override`` string to ``(mode, percentile)``."""
-    if not isinstance(override, str) or not override.strip():
-        return default_mode, float(default_percentile)
-    token = override.strip().lower()
-    if token == "max":
-        return "max", float(default_percentile)
-    if token.startswith("p") and len(token) > 1:
-        try:
-            pct = float(token[1:])
-        except ValueError:
-            return default_mode, float(default_percentile)
-        if math.isfinite(pct) and 0.0 < pct <= 100.0:
-            return "percentile", pct
-    return default_mode, float(default_percentile)
-
-
-def compute_peak_capped_gain(
-    peak_db: float,
-    rms_db: float,
-    target_peak_db: float,
-    target_rms_db: float,
-    *,
-    max_gain_db: float = 24.0,
-    mode: str = "Auto",
-) -> tuple[str, float, bool]:
-    """Pure Peak-Capped RMS gain decision shared by track and bus staging.
-
-    Returns ``(governing, clamped_gain_db, boost_clamped)`` where *governing* is
-    ``"Peak"``, ``"RMS"``, ``"NoiseFloor"``, or ``"Silent"``.
-    """
-    if not math.isfinite(peak_db):
-        return "Silent", 0.0, False
-    if peak_db <= NOISE_FLOOR_PEAK_DB or (mode != "Peak" and not math.isfinite(rms_db)):
-        return "NoiseFloor", 0.0, False
-    g_pk = target_peak_db - peak_db
-    g_rms = target_rms_db - rms_db if math.isfinite(rms_db) else g_pk
-    if mode == "Peak":
-        governing, raw = "Peak", g_pk
-    elif mode == "RMS":
-        governing, raw = "RMS", g_rms
-    elif g_pk <= g_rms + TIE_BREAK_EPS_DB:
-        governing, raw = "Peak", g_pk
-    else:
-        governing, raw = "RMS", g_rms
-    cap = float(max_gain_db)
-    return governing, min(raw, cap), raw > cap
-
-
-def db_to_linear(db: float) -> float:
-    return 10 ** (db / 20.0)
-
-
-def linear_to_db(linear: float) -> float:
-    if linear <= 0:
-        return float(-np.inf)
-    return float(20 * np.log10(linear))
-
-
-def dbfs_offset(config: dict) -> float:
-    """Return the dBFS offset for the configured convention.
-
-    Standard → 0.0; AES17 → +3.0103 dB.
-    """
-    return AES17_OFFSET if config.get("dbfs_convention") == "aes17" else 0.0
-
-
-def format_duration(samples: int, samplerate: int) -> str:
-    if samplerate <= 0:
-        return "00:00.000"
-    seconds = samples / samplerate
-    m = int(seconds // 60)
-    s = int(seconds % 60)
-    ms = int((seconds % 1) * 1000)
-    return f"{m:02d}:{s:02d}.{ms:03d}"
 
 
 # ---------------------------------------------------------------------------
@@ -165,37 +45,6 @@ _SUBTYPE_MAP = {
     'FLOAT': '32-bit Float',
     'DOUBLE': '64-bit Float',
 }
-
-
-if sys.platform == "win32":
-    import ctypes
-    import msvcrt
-    from ctypes import wintypes
-
-    class _FileBasicInfo(ctypes.Structure):
-        _fields_ = [(key, ctypes.c_int64) for key in
-                    ("creation", "access", "write", "change")] + [("attributes", wintypes.DWORD)]
-
-
-class SourceChangedError(ValueError):
-    """A source no longer matches the audio being read or its saved analysis."""
-
-
-def file_revision(path: str, stat: os.stat_result, *, allow_digest: bool = True) -> str | None:
-    """Detect replacements and rewrites that preserve the WAV size and mtime."""
-    if sys.platform == "win32":
-        with open(path, "rb") as stream:
-            info = _FileBasicInfo()
-            handle = wintypes.HANDLE(msvcrt.get_osfhandle(stream.fileno()))
-            if ctypes.windll.kernel32.GetFileInformationByHandleEx(
-                    handle, 0, ctypes.byref(info), ctypes.sizeof(info)) and info.change:
-                changed = info.change
-            else:
-                # Some remote filesystems provide no change timestamp.
-                return file_digest(stream, "sha256").hexdigest() if allow_digest else None
-    else:
-        changed = stat.st_ctime_ns
-    return f"{stat.st_dev}:{stat.st_ino}:{changed}"
 
 
 def sample_digest(data: np.ndarray) -> str:
@@ -338,14 +187,6 @@ def is_silent(track: TrackContext) -> bool:
     return peak == 0.0
 
 
-def validate_analysis_level(peak: float, samples: int) -> None:
-    """Require finite samples and room to square windowed spectral sums in DOUBLE."""
-    if not math.isfinite(peak):
-        raise ValueError("Source contains non-finite samples")
-    if samples and peak > math.sqrt(np.finfo(np.float64).max) / samples:
-        raise ValueError("Source level exceeds the finite range for analysis. Lower the source level.")
-
-
 def squared_sample_prefix(samples: np.ndarray) -> np.ndarray:
     """Cumulative channel energy with a zero prefix for arbitrary RMS windows."""
     prefix = np.empty(len(samples) + 1, dtype=np.float64)
@@ -376,7 +217,7 @@ def block_window_sums(power: np.ndarray, window_samples: int) -> np.ndarray:
         return np.array([float(np.sum(power, dtype=np.float64))], dtype=np.float64)
     count = len(power) - window_samples + 1
     out = np.empty(count, dtype=np.float64)
-    batch = window_samples * max(1, 65536 // window_samples)
+    batch = window_samples * max(1, 262144 // window_samples)
     for start in range(0, count, batch):
         chunk = power[start:start + batch + window_samples]
         padding = -len(chunk) % window_samples
@@ -440,9 +281,13 @@ def get_gated_rms_data(
     key = f"gated_rms_{window_ms}_{stereo_mode}_{gate_relative_db}"
     if key not in track._cache:
         window_means = get_rms_window_means(track, window_ms, stereo_mode)
-        if window_means.size and not np.all(np.isfinite(window_means)):
-            raise ValueError("Source contains non-finite samples")
-        max_mean = float(np.max(window_means)) if window_means.size else 0.0
+        if window_means.size:
+            min_mean = float(np.min(window_means))
+            max_mean = float(np.max(window_means))
+            if not (math.isfinite(min_mean) and math.isfinite(max_mean)):
+                raise ValueError("Source contains non-finite samples")
+        else:
+            max_mean = 0.0
         if max_mean <= 0.0:
             track._cache[key] = {
                 "active_means": np.zeros(0, dtype=np.float64),
@@ -451,14 +296,14 @@ def get_gated_rms_data(
                 "window_means": window_means,
             }
             return track._cache[key]
-        floor = np.finfo(np.float64).tiny
         positive = window_means > 0.0
-        window_rms_db = np.where(
-            positive, 10.0 * np.log10(np.maximum(window_means, floor)), float("-inf"),
-        )
         max_window_db = float(10.0 * math.log10(max_mean))
-        gate_threshold_db = max_window_db - float(gate_relative_db)
-        active_mask = window_rms_db >= gate_threshold_db
+        gate_db = float(gate_relative_db)
+        if not math.isfinite(gate_db):
+            active_mask = positive if gate_db > 0.0 else np.zeros(window_means.shape, dtype=bool)
+        else:
+            gate_lin = max_mean * (10.0 ** max(-300.0, min(300.0, -gate_db / 10.0)))
+            active_mask = positive & (window_means >= gate_lin)
         active_means = window_means[active_mask] if active_mask.size else window_means
         if active_means.size == 0:
             active_means = window_means[positive]

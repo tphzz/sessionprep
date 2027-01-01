@@ -4,13 +4,14 @@ from __future__ import annotations
 
 from collections.abc import Callable
 import os
-import platform
+import sys
 from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QStandardItemModel
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QHBoxLayout,
     QLabel,
@@ -25,6 +26,7 @@ from ptxlib import AaxTrimAvailability, probe_supported_trim_plugins
 from ptxlib.lowlevel import default_aax_cache_dirs, default_aax_plugin_dirs
 
 from ..theme import COLORS
+from .param_form import _set_param_row_enabled as _set_param_row_enabled, build_locked_param_row
 from .section_card import CollapsibleSectionCard, SettingsSectionCard
 from .signal_chain_preview import build_protools_signal_chain_preview
 from .templates_table import DawTemplatesTableWidget, TemplateTableSpec
@@ -126,7 +128,7 @@ _PROTOOLS_TEMPLATES_SPEC = ParamSpec(
             "Configures the Pro Tools mix templates offered in Phase 3 Session Assembly. "
             "Set an explicit .ptxt path, or leave Template Path empty on Windows/macOS to "
             "auto-resolve ~/Documents/Pro Tools/Session Templates/<Template Group>/<Name>.ptxt. "
-            "Fader Ceiling (dB) caps leaf and bus fader staging (0.0 to +12.0 dB, default +12.0 dB)."
+            "Fader Ceiling (dB) caps track and bus fader levels (0.0 to +12.0 dB, default +12.0 dB)."
         ),
         when_to_adjust=(
             "Add one row for each Pro Tools mix template you routinely start sessions from.",
@@ -134,8 +136,8 @@ _PROTOOLS_TEMPLATES_SPEC = ParamSpec(
             "Set Template Group (Col 4) for automatic ~/Documents/Pro Tools/Session Templates resolution or PTSL.",
         ),
         interactions=(
-            "Templates containing a supported gain plugin on Slot A can also act as donors "
-            "during Offline .ptx creation.",
+            "Templates with a supported gain plugin on Slot A supply their existing trim settings "
+            "automatically during Offline .ptx creation.",
             "Enable Blank Project Choice above adds a zero-template 'Blank Pro Tools Project' target (+12.0 dB default ceiling).",
         ),
         impact_scope="phase3",
@@ -173,7 +175,7 @@ _PROTOOLS_GROUP_TOOLTIP = (
 
 
 def _protools_path_placeholder() -> str:
-    if platform.system() not in ("Windows", "Darwin"):
+    if sys.platform not in ("win32", "darwin"):
         return "Path to .ptxt template file (required on Linux)"
     return "Optional .ptxt path (auto-resolved from Template Group on Win/macOS)"
 
@@ -244,38 +246,46 @@ class ProToolsTemplatesWidget(DawTemplatesTableWidget):
         )
 
 
-def build_protools_track_gain_info_row() -> QWidget:
-    """Read-only info row identifying Pro Tools's native pre-insert Clip Gain stage."""
-    row = QWidget()
-    row.setObjectName("protoolsTrackGainInfoRow")
-    h = QHBoxLayout(row)
-    h.setContentsMargins(6, 4, 6, 4)
-    h.setSpacing(8)
-    lbl = QLabel("Track Gain Stage")
-    lbl.setStyleSheet("font-weight: 600;")
-    val = QLabel("Native Clip Gain (pre-insert \u00b7 zero insert slots)")
-    val.setStyleSheet("color: #b8b8b8;")
-    val.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-    h.addWidget(lbl)
-    h.addStretch(1)
-    h.addWidget(val)
-    return row
+_PROTOOLS_TRACK_GAIN_LOCKED_SPEC = ParamSpec(
+    key="protools_track_gain_method_locked",
+    type=str,
+    default="Clip Gain (Native)",
+    label="Track Gain Method",
+    group="Gain Staging & Bus Calibration",
+    help=ParamHelp(
+        summary="Pro Tools audio tracks always apply pre-insert gain via native Clip Gain (zero insert slots).",
+        what_it_controls=(
+            "Pro Tools natively supports continuous pre-insert Clip Gain directly on every audio clip "
+            "before Slot A inserts. SessionPrep therefore always stages Pro Tools audio tracks via "
+            "native Clip Gain and reserves Slot A AAX Trim (Pre-Insert Trim below) for mix buses."
+        ),
+        interactions=(
+            "Fader policy (Preserve Mix vs. Unity vs. Off) is controlled by Session Gain Staging in Phase 1 / Phase 2.",
+            "Mix bus pre-insert trim is configured in Pre-Insert Trim directly below.",
+        ),
+        impact_scope="phase3",
+    ),
+)
 
 
-def _set_param_row_enabled(widget: QWidget, enabled: bool) -> None:
-    widget.setEnabled(enabled)
-    for companion in getattr(widget, "_param_row_widgets", ()):
-        companion.setEnabled(enabled)
+def build_protools_track_gain_locked_row(*, session_local: bool = False) -> tuple[QWidget, QWidget]:
+    """Build the locked Fusion row for Pro Tools's native pre-insert Clip Gain stage."""
+    return build_locked_param_row(
+        _PROTOOLS_TRACK_GAIN_LOCKED_SPEC,
+        daw_name="Pro Tools",
+        fixed_value_text="Clip Gain (Native)",
+        session_local=session_local,
+    )
 
 
-def install_protools_mode_wiring(
+def _mount_protools_cards(
     page: QWidget,
-    widgets: list[tuple[str, QWidget]],
+    by_key: dict[str, QWidget],
+    cards: dict[str, SettingsSectionCard],
     templates_widget: ProToolsTemplatesWidget,
 ) -> None:
-    """Mount templates table, live Signal Chain Preview, and optional PTSL Transfer Mode wiring."""
-    by_key = dict(widgets)
-    cards: dict[str, SettingsSectionCard] = getattr(page, "_section_cards", {})
+    session_local = bool(getattr(page, "_session_local", False))
+    extra_help: list[QWidget] = [templates_widget]
 
     general_card = cards.get("General & Mix Templates") or cards.get("Transfer & Templates")
     if general_card is not None:
@@ -284,14 +294,103 @@ def install_protools_mode_wiring(
         layout = page.layout()
         if isinstance(layout, QVBoxLayout):
             layout.insertWidget(min(3, layout.count()), templates_widget)
-    page._extra_help_widgets = [templates_widget]  # type: ignore[attr-defined]
 
     gain_card = cards.get("Gain Staging & Bus Calibration")
-    preview = build_protools_signal_chain_preview(widgets)
+    preview = build_protools_signal_chain_preview(list(by_key.items()))
     if gain_card is not None:
-        gain_card.add_extra_widget(build_protools_track_gain_info_row(), index=0)
+        locked_row, locked_ed = build_protools_track_gain_locked_row(session_local=session_local)
+        gain_card.add_row(locked_row, index=0)
         gain_card.add_extra_widget(preview)
+        extra_help.append(locked_ed)
     page._signal_chain_preview = preview  # type: ignore[attr-defined]
+
+    routing_card = cards.get("Routing, Cleanup & Colors")
+    if routing_card is not None:
+        group_keys = ("protools_auto_group_folders", "protools_group_type", "protools_link_template_vcas")
+        dep_rows = [
+            rc for k in group_keys
+            if (w := by_key.get(k)) is not None
+            and isinstance((rc := getattr(w, "_param_row_container", None)), QWidget)
+        ]
+        if dep_rows:
+            idx = routing_card.body_layout.indexOf(dep_rows[0])
+            routing_card.add_subsection_divider(
+                "PRO TOOLS GROUPS & VCAS",
+                dependent_rows=dep_rows,
+                index=idx if idx >= 0 else None,
+            )
+    page._extra_help_widgets = extra_help  # type: ignore[attr-defined]
+
+
+_EDIT_ONLY_VCA_TOOLTIP = (
+    "Disabled: Pro Tools Edit-only groups cannot link to VCA masters. "
+    "Choose Mix/Edit or Mix in Pro Tools Group Type to enable VCA linking."
+)
+
+
+def _set_vca_row_tooltip(vca_cb: QCheckBox, tip: str) -> None:
+    companions = tuple(getattr(vca_cb, "_param_row_widgets", ()))
+    row_container = getattr(vca_cb, "_param_row_container", None)
+    targets: list[QWidget] = [vca_cb, *(w for w in companions[:2] if isinstance(w, QWidget))]
+    if isinstance(row_container, QWidget):
+        targets.append(row_container)
+    for target in targets:
+        target.setToolTip(tip)
+
+
+def install_protools_group_wiring(widgets: list[tuple[str, QWidget]]) -> Callable[[], None]:
+    """Gate Pro Tools Group Type and VCA linking on Auto-group and Group Type != Edit."""
+    by_key = dict(widgets)
+    auto_cb = by_key.get("protools_auto_group_folders")
+    type_combo = by_key.get("protools_group_type")
+    vca_cb = by_key.get("protools_link_template_vcas")
+    trim_combo = by_key.get("protools_trim_plugin")
+    bus_cb = by_key.get("protools_stage_bus_faders")
+    base_vca_tip = [vca_cb.toolTip() if isinstance(vca_cb, QCheckBox) else ""]
+
+    def apply_state() -> None:
+        auto_on = not isinstance(auto_cb, QCheckBox) or auto_cb.isChecked()
+        gtype = str(type_combo.currentData() or "Mix/Edit") if isinstance(type_combo, QComboBox) else "Mix/Edit"
+        is_edit_only = gtype.strip().lower() == "edit"
+        if isinstance(type_combo, QComboBox):
+            _set_param_row_enabled(type_combo, auto_on)
+        if isinstance(vca_cb, QCheckBox):
+            _set_param_row_enabled(vca_cb, auto_on and not is_edit_only)
+            if auto_on and is_edit_only:
+                _set_vca_row_tooltip(vca_cb, _EDIT_ONLY_VCA_TOOLTIP)
+            elif base_vca_tip[0]:
+                _set_vca_row_tooltip(vca_cb, base_vca_tip[0])
+        if isinstance(trim_combo, QComboBox) and isinstance(bus_cb, QCheckBox):
+            _set_param_row_enabled(trim_combo, bus_cb.isChecked())
+
+    orig_set_ref = getattr(vca_cb, "_set_param_reference", None)
+    if isinstance(vca_cb, QCheckBox) and callable(orig_set_ref):
+        def _wrapped_vca_set_ref(*args: Any, **kwargs: Any) -> None:
+            orig_set_ref(*args, **kwargs)
+            base_vca_tip[0] = vca_cb.toolTip()
+            apply_state()
+
+        vca_cb._set_param_reference = _wrapped_vca_set_ref  # type: ignore[attr-defined]
+
+    if isinstance(auto_cb, QCheckBox):
+        auto_cb.toggled.connect(lambda _c: apply_state())
+    if isinstance(type_combo, QComboBox):
+        type_combo.currentIndexChanged.connect(lambda _i: apply_state())
+    if isinstance(bus_cb, QCheckBox):
+        bus_cb.toggled.connect(lambda _c: apply_state())
+    apply_state()
+    return apply_state
+
+
+def install_protools_mode_wiring(
+    page: QWidget,
+    widgets: list[tuple[str, QWidget]],
+    templates_widget: ProToolsTemplatesWidget,
+) -> None:
+    """Mount templates table, locked Track Gain row, divider, Signal Chain Preview, and PTSL wiring."""
+    by_key = dict(widgets)
+    cards: dict[str, SettingsSectionCard] = getattr(page, "_section_cards", {})
+    _mount_protools_cards(page, by_key, cards, templates_widget)
 
     ptsl_card = cards.get("PTSL Connection Settings")
     page._ptsl_section_card = ptsl_card  # type: ignore[attr-defined]
@@ -331,7 +430,7 @@ def install_strip_silence_wiring(
         if (k := f"{prefix}{suffix}") in by_key
     ]
     cards = getattr(page, "_section_cards", {})
-    strip_card = cards.get("Strip Silence (Subclip Placement)")
+    strip_card = cards.get("Strip Silence")
 
     def apply_scope() -> None:
         scope = str(scope_combo.currentData() or "group_opt_in") if isinstance(scope_combo, QComboBox) else "group_opt_in"
@@ -490,8 +589,9 @@ def install_protools_trim_plugin_wiring(
             base = base_labels.get(pid, pid)
             banner_label.setText(
                 f"\u26a0 {base} was not found in the local Pro Tools AAX plugin cache. "
-                "Your saved setting is preserved; donor-free Slot A auto-insertion will be skipped "
-                "unless the template provides a donor. Choose an installed plugin or click Reset to revert."
+                "Your saved setting is preserved; automatic Slot A insertion will be skipped "
+                "unless your template already includes that plugin. Choose an installed plugin "
+                "or click Reset to revert."
             )
             banner.setVisible(True)
             combo.setStyleSheet(_TRIM_WARNING_COMBO_STYLE)

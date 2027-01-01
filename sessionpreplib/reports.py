@@ -69,6 +69,8 @@ def _processing_outcomes(session: SessionContext) -> dict[str, dict[str, Any]]:
             "fader_db": _report_db(receipt["fader_db"]) if receipt else None,
             "gain_individual_db": _report_db(result.data.get("gain_db_individual", planned_gain))
                                   if result else _report_db(planned_gain),
+            "rebalance_outlier": bool(result.data.get("rebalance_outlier", False)) if result else False,
+            "outlier_relaxed_db": _report_db(result.data.get("outlier_relaxed_db", 0.0)) if result else 0.0,
             "group": track.group,
         }
     return outcomes
@@ -113,7 +115,13 @@ def _report_fader_lines(session: SessionContext, outcomes: dict[str, dict[str, A
         gain_str = f"{gain:+.2f} dB" if gain is not None else "—"
         fader_str = f"{fader:+.2f} dB" if fader is not None else "—"
         repairs = outcome["applied_repairs"] if outcome["status"] == "written" else outcome["planned_repairs"]
-        detail = ", ".join([outcome["classification"], *repairs])
+        tags = [outcome["classification"], *repairs]
+        relaxed = outcome.get("outlier_relaxed_db") or 0.0
+        if relaxed >= 0.05:
+            tags.append(f"outlier +{relaxed:.1f} dB")
+        elif outcome.get("rebalance_outlier"):
+            tags.append("outlier")
+        detail = ", ".join(tags)
         lines.append(f"{t.filename:<32} {outcome['status']:<8} {gain_str:>12} {fader_str:>12}  {detail}")
         lines.extend(f"  {warning}" for warning in format_boundary_settling(outcome["boundary_settling"]))
     return lines
@@ -192,6 +200,164 @@ def _report_overview_lines(session: SessionContext, outcomes: dict[str, dict[str
     return lines
 
 
+def _effective_rebalance_report_fields(
+    session: SessionContext,
+    config: dict[str, Any],
+) -> tuple[str, str, Any, Any, bool, bool, str]:
+    gs = session.gain_staging.get("bimodal_normalize")
+    if gs is not None:
+        return (
+            str(gs.headroom_mode),
+            str(gs.rebalance_mode),
+            gs.headroom_db,
+            gs.outlier_headroom_db,
+            bool(gs.outlier_relax_enabled),
+            bool(gs.strict_bus_relaxation),
+            str(gs.solver_mode),
+        )
+    return (
+        str(config.get("fader_headroom_mode", "auto_balanced")),
+        str(config.get("fader_rebalance_mode", "p95")),
+        config.get("fader_headroom_db", 8.0),
+        config.get("fader_outlier_headroom_db", 2.0),
+        bool(config.get("fader_rebalance_outlier_relax", True)),
+        bool(config.get("fader_strict_bus_relaxation", False)),
+        str(config.get("_rebalance_solver_mode", "v13")),
+    )
+
+
+def _taper_health_json(session: SessionContext) -> dict[str, Any] | None:
+    gs = session.gain_staging.get("bimodal_normalize")
+    if gs is None or gs.median_fader_db is None:
+        return None
+    return {
+        "unit_count": int(gs.taper_health_unit_count or gs.rebalance_unit_count),
+        "median_fader_db": _report_db(gs.median_fader_db),
+        "mean_abs_fader_db": _report_db(gs.mean_abs_fader_db),
+        "comfort_band_pct": _report_db(gs.comfort_band_pct),
+        "comfort_band_low_db": _report_db(gs.comfort_band_low_db),
+        "comfort_band_high_db": _report_db(gs.comfort_band_high_db),
+        "signed_shift_db": _report_db(gs.fader_rebalance_shift),
+        "reduced_allowance_disclosed": bool(gs.reduced_allowance_disclosed),
+    }
+
+
+def _report_signal_flow_verification_lines(session: SessionContext) -> list[str]:
+    """Render Phase 3 verification diagnostics (strict groups, Dry Null, stem prints, boundary)."""
+    lines: list[str] = []
+    for dp_id, dp_state in sorted((session.daw_state or {}).items()):
+        sf = dp_state.get("signal_flow") if isinstance(dp_state, dict) else None
+        bv = sf.get("balance_validation") if isinstance(sf, dict) else None
+        if not isinstance(bv, dict) or str(bv.get("solver_mode") or "") != "v13":
+            continue
+        b_lines: list[str] = []
+        boundary = str(bv.get("verification_boundary") or "plan")
+        b_lines.append(f"  Verification Boundary: {boundary}")
+        if bv.get("reduced_allowance_disclosed"):
+            b_lines.append("  Ride Room Reduced / Reduced Allowance: disclosed (host ceiling < preferred reserve)")
+        if bv.get("optional_cuts_split"):
+            b_lines.append("  Optional Cuts Split: yes (depth-merged cuts split into mandatory summing classes)")
+        c_nodes = bv.get("cancellation_silent_nodes") or []
+        if c_nodes:
+            b_lines.append(f"  Cancellation-Silent Nodes: {', '.join(str(n) for n in c_nodes)}")
+        for sg in bv.get("strict_group_results") or []:
+            if not isinstance(sg, dict):
+                continue
+            tag = "Exact Path Alignment" if sg.get("exact_path_alignment") else "Path Alignment Failed"
+            b_lines.append(
+                f"  Strict Group {sg.get('group_id')} @ {sg.get('comparison_tap')}: "
+                f"{tag} | status={sg.get('status')}"
+            )
+        for dn in bv.get("dry_null_results") or []:
+            if not isinstance(dn, dict):
+                continue
+            pk = dn.get("residual_peak_db")
+            rms = dn.get("residual_rms_db")
+            rel = dn.get("relative_energy_db")
+            phi = dn.get("compensation_db")
+            pk_s = f"{float(pk):+.2f} dBFS" if pk is not None else "exact 0"
+            rms_s = f"{float(rms):+.2f} dBFS" if rms is not None else "exact 0"
+            rel_s = f"{float(rel):+.2f} dB" if rel is not None else ("exact 0" if dn.get("exact_null") else "unavailable")
+            phi_s = f"{float(phi):+.3f} dB" if phi is not None else "n/a"
+            b_lines.append(
+                f"  Dry Null Measured ({dn.get('group_id')} @ {dn.get('comparison_tap')}): "
+                f"status={dn.get('status')} | peak={pk_s} | rms={rms_s} | rel={rel_s} | comp={phi_s}"
+            )
+        for sp in bv.get("stem_print_results") or []:
+            if not isinstance(sp, dict):
+                continue
+            b_lines.append(
+                f"  Stem Print Tap {sp.get('node_name')} ({sp.get('tap_point')}): "
+                f"status={sp.get('status')} | passed={bool(sp.get('passed'))}"
+            )
+        rb = bv.get("export_readback")
+        if isinstance(rb, dict):
+            b_lines.append(
+                f"  Serialized Export Readback ({rb.get('daw_mode')}): "
+                f"passed={bool(rb.get('passed'))} | max_err={float(rb.get('max_error_db') or 0.0):.3f} dB | "
+                f"checked={int(rb.get('checked_controls') or 0)}"
+            )
+        if b_lines:
+            lines.extend([f"DAW Signal Flow Verification ({dp_id}):", *b_lines, ""])
+    return lines
+
+
+def _safe_post_max_peak_db(raw: Any) -> float:
+    if isinstance(raw, bool):
+        return -1.0
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return -1.0
+    return round(max(-24.0, min(0.0, val)), 2) if math.isfinite(val) else -1.0
+
+
+def _effective_post_headroom_report_fields(
+    session: SessionContext,
+    config: dict[str, Any],
+) -> tuple[bool, float]:
+    gs = session.gain_staging.get("bimodal_normalize")
+    if gs is not None:
+        return bool(gs.post_headroom_enabled), _safe_post_max_peak_db(gs.post_max_peak_db)
+    return (
+        bool(config.get("fader_post_headroom_enabled", True)),
+        _safe_post_max_peak_db(config.get("fader_post_max_peak_db", -1.0)),
+    )
+
+
+def _post_headroom_json_summary(session: SessionContext) -> dict[str, Any] | None:
+    gs = session.gain_staging.get("bimodal_normalize")
+    if gs is None or not (gs.post_headroom_active or gs.post_headroom_clamped):
+        return None
+    return {
+        "active": bool(gs.post_headroom_active),
+        "max_peak_db": _safe_post_max_peak_db(gs.post_max_peak_db),
+        "extra_shift_db": round(float(gs.post_headroom_extra_shift_db), 2),
+        "driver": gs.post_headroom_driver,
+        "driver_peak_db": (
+            round(float(gs.post_headroom_driver_peak_db), 2)
+            if gs.post_headroom_driver_peak_db is not None and math.isfinite(gs.post_headroom_driver_peak_db)
+            else None
+        ),
+        "clamped": bool(gs.post_headroom_clamped),
+    }
+
+
+def _format_post_headroom_text(session: SessionContext, post_hr_en: bool, post_max_pk: float) -> str:
+    if not post_hr_en:
+        return "off"
+    gs = session.gain_staging.get("bimodal_normalize")
+    base = f"<= {post_max_pk:+.1f} dBFS"
+    if gs is None:
+        return base
+    if gs.post_headroom_clamped:
+        return f"{base} (rail-limited)"
+    if gs.post_headroom_active and gs.post_headroom_extra_shift_db <= -0.05:
+        drv = f", driven by {gs.post_headroom_driver}" if gs.post_headroom_driver else ""
+        return f"{base} ({gs.post_headroom_extra_shift_db:+.1f} dB extra shift{drv})"
+    return base
+
+
 def generate_report(
     session: SessionContext,
     config: dict[str, Any],
@@ -202,6 +368,17 @@ def generate_report(
     """Generate a text report with fader positions and diagnostics."""
     timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     outcomes = _processing_outcomes(session)
+    reb_hm, reb_mode, reb_hr, reb_out_hr, reb_relax, reb_strict_bus, _solver = _effective_rebalance_report_fields(session, config)
+    post_hr_en, post_max_pk = _effective_post_headroom_report_fields(session, config)
+    post_hr_txt = _format_post_headroom_text(session, post_hr_en, post_max_pk)
+    th = _taper_health_json(session)
+    th_line = (
+        f"Taper Health ({th['unit_count']} units): Med {th['median_fader_db']:+.1f} dB | "
+        f"Mean |f| {th['mean_abs_fader_db']:.1f} dB | "
+        f"{th['comfort_band_pct']:.0f}% in {th['comfort_band_low_db']:+.1f}..{th['comfort_band_high_db']:+.1f} dB"
+        if th is not None and th["median_fader_db"] is not None and th["mean_abs_fader_db"] is not None and th["comfort_band_pct"] is not None
+        else None
+    )
     lines = [
         "=" * 80, "SessionPrep Report", "=" * 80,
         f"Generated: {timestamp}",
@@ -210,6 +387,14 @@ def generate_report(
         f"Target RMS: {config.get('target_rms', -18.0)} dBFS (unweighted) | "
         f"Peak Ceiling: {config.get('target_peak', -6.0)} dBFS | "
         f"Max Boost: +{config.get('max_gain_db', 24.0)} dB",
+        f"Fader Rebalance: {str(reb_mode).upper()} | "
+        f"Profile: {reb_hm} | "
+        f"Headroom: {reb_hr} dB | "
+        f"Post-Fader Headroom: {post_hr_txt} | "
+        f"Outlier Headroom: {reb_out_hr} dB | "
+        f"Outlier Peak Relax: {'on' if reb_relax else 'off'}"
+        + (" | Strict Bus Protection: on" if reb_strict_bus else ""),
+        *([th_line] if th_line else []),
         f"Clipping Detection Threshold: {config.get('clip_consecutive', 3)} consecutive flat-topped full-scale samples",
         "",
     ]
@@ -218,6 +403,7 @@ def generate_report(
     lines.extend(_report_group_lines(session, outcomes))
     lines.extend(_report_fader_lines(session, outcomes))
     lines.extend(_report_tail_lines(session, config))
+    lines.extend(_report_signal_flow_verification_lines(session))
     lines.extend(_report_overview_lines(session, outcomes))
     lines.extend([
         "", "=" * 80, "HOW TO USE:",
@@ -246,6 +432,39 @@ def generate_report(
     return report_text
 
 
+def _json_session_config(
+    session: SessionContext,
+    config: dict[str, Any],
+) -> dict[str, Any]:
+    reb_hm, reb_mode, reb_hr, reb_out_hr, reb_relax, reb_strict_bus, reb_solver = _effective_rebalance_report_fields(
+        session, config,
+    )
+    post_hr_en, post_max_pk = _effective_post_headroom_report_fields(session, config)
+    return {
+        "target_rms": config.get("target_rms", -18.0),
+        "target_peak": config.get("target_peak", -6.0),
+        "max_gain_db": config.get("max_gain_db", 24.0),
+        "force_peak": config.get("force_peak", ""),
+        "dbfs_convention": config.get("dbfs_convention", "standard"),
+        "stereo_mode": config.get("stereo_mode", "avg"),
+        "window_ms": config.get("window", 400),
+        "rms_anchor": config.get("rms_anchor", "percentile"),
+        "rms_percentile": config.get("rms_percentile", 95.0),
+        "tail_hop_ms": config.get("tail_hop_ms", 10),
+        "preserve_incoming_balance": bool(session.preserve_incoming_balance),
+        "gain_staging_mode": session.effective_gain_staging_mode(),
+        "fader_headroom_mode": str(reb_hm),
+        "fader_headroom_db": reb_hr,
+        "fader_post_headroom_enabled": bool(post_hr_en),
+        "fader_post_max_peak_db": post_max_pk,
+        "fader_rebalance_mode": str(reb_mode),
+        "fader_outlier_headroom_db": reb_out_hr,
+        "fader_rebalance_outlier_relax": bool(reb_relax),
+        "fader_strict_bus_relaxation": bool(reb_strict_bus),
+        "solver_mode": str(reb_solver),
+    }
+
+
 def save_json(
     session: SessionContext,
     config: dict[str, Any],
@@ -255,7 +474,8 @@ def save_json(
     """Generate JSON output for automation tools."""
     source_dir = config.get("_source_dir", "")
     outcomes = _processing_outcomes(session)
-
+    taper_health = _taper_health_json(session)
+    post_hr_summary = _post_headroom_json_summary(session)
     tracks_data: list[dict[str, Any]] = []
     data: dict[str, Any] = {
         "schema_version": "3.0",
@@ -263,20 +483,9 @@ def save_json(
             "timestamp": datetime.now().isoformat(),
             "source_directory": os.path.abspath(source_dir),
             "warnings": warnings,
-            "config": {
-                "target_rms": config.get("target_rms", -18.0),
-                "target_peak": config.get("target_peak", -6.0),
-                "max_gain_db": config.get("max_gain_db", 24.0),
-                "force_peak": config.get("force_peak", ""),
-                "dbfs_convention": config.get("dbfs_convention", "standard"),
-                "stereo_mode": config.get("stereo_mode", "avg"),
-                "window_ms": config.get("window", 400),
-                "rms_anchor": config.get("rms_anchor", "percentile"),
-                "rms_percentile": config.get("rms_percentile", 95.0),
-                "tail_hop_ms": config.get("tail_hop_ms", 10),
-                "preserve_incoming_balance": bool(session.preserve_incoming_balance),
-                "gain_staging_mode": session.effective_gain_staging_mode(),
-            }
+            "config": _json_session_config(session, config),
+            **({"taper_health": taper_health} if taper_health is not None else {}),
+            **({"post_headroom": post_hr_summary} if post_hr_summary is not None else {}),
         },
         "tracks": tracks_data,
     }
@@ -318,6 +527,13 @@ def save_json(
     }
     if signal_flows:
         data["daw_signal_flow"] = signal_flows
+    phase3_cfg = {
+        "strict_phase_groups": list(getattr(session, "strict_phase_groups", None) or ()),
+        "dry_null_config": dict(getattr(session, "dry_null_config", None) or {}),
+        "stem_print_taps": list(getattr(session, "stem_print_taps", None) or ()),
+    }
+    if any(phase3_cfg.values()):
+        data["phase3_verification_config"] = _sanitize_json_value(phase3_cfg)
 
     with atomic_writer(output_path) as f:
         json.dump(data, f, indent=4, ensure_ascii=False, allow_nan=False)

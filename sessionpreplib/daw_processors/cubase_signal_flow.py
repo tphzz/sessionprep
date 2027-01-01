@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 import logging
 import math
@@ -31,25 +31,22 @@ from ..signal_flow import (
     SignalFlowGraph,
     TrackStagingPlan,
     TrimPluginInfo,
+    TrimPolicyConfig,
     build_signal_flow,
+    leaf_file_signatures_from_entries,
     normalize_track_gain_method,
     resolve_effective_gain_mode,
     resolve_track_staging,
     signal_flow_attenuate_only,
 )
 from ..strip_silence import (
-    STRIP_ALL_SILENT_KEEP_WHOLE,
-    STRIP_ALL_SILENT_SKIP_EMPTY,
-    STRIP_REF_POST_GAIN,
-    STRIP_REF_RAW,
-    STRIP_SCOPE_ALL_TRACKS,
-    STRIP_SCOPE_GROUP_OPT_IN,
-    STRIP_SCOPE_OFF,
     ResolvedTrackStrip,
     StripSilenceParams,
+    build_strip_silence_params,
     default_group_strip_silence,
     resolve_track_strip_decision,
 )
+from .config_specs import cubase_core_config_params
 from .cubase_audit import (
     CUBASE_DEFAULT_FADER_CEILING_DB,
     CUBASE_DEFAULT_PAN_LAW_DB,
@@ -86,185 +83,14 @@ def normalize_cubase_gain_mode(value: str | None) -> str:
     return GAIN_MODE_TRIM_AND_FADER if method == TRACK_GAIN_METHOD_TRIM else GAIN_MODE_CLIP_AND_FADER
 
 
-_CUBASE_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
-    ParamSpec(
-        key="cubase_enable_blank_project",
-        type=bool,
-        default=True,
-        label="Enable Blank Project Choice",
-        description=(
-            "Expose a built-in zero-template 'Blank Cubase / Nuendo Project' target that synthesizes "
-            "a complete 64-bit .cpr project from scratch with linked Folder + Group Channel pairs "
-            "auto-created from active SessionPrep groups."
-        ),
-    ),
-    ParamSpec(
-        key="cubase_track_gain_method",
-        type=str,
-        default=TRACK_GAIN_METHOD_CLIP,
-        label="Track Gain Method",
-        description=(
-            "How pre-insert track gain is applied to Cubase / Nuendo audio tracks when Session "
-            "Gain Staging is Preserve Mix or Unity: native Event Volume Clip Gain (zero insert "
-            "slots, default) or built-in Channel Strip Pre-Gain (\u00b148.0 dB, pre-Slot 1)."
-        ),
-        choices=[TRACK_GAIN_METHOD_CLIP, TRACK_GAIN_METHOD_TRIM],
-        choice_labels={
-            TRACK_GAIN_METHOD_CLIP: "Clip Gain (Native)",
-            TRACK_GAIN_METHOD_TRIM: "Channel Strip Pre-Gain",
-        },
-    ),
-    ParamSpec(
-        key="cubase_apply_trim_gain",
-        type=bool,
-        default=True,
-        label="Apply Gain to Pre-Gain (Bus / Track)",
-        description=(
-            "Write calibrated Peak-Capped RMS gain into Channel Strip Pre-Gain on active Group "
-            "Channels (and audio tracks when enabled). Uncheck to leave Pre-Gain at unity 0.0 dB."
-        ),
-    ),
-    ParamSpec(
-        key="cubase_stage_bus_faders",
-        type=bool,
-        default=True,
-        label="Stage Group Bus Faders",
-        description=(
-            "Compute and apply Signal Flow gain staging to active Cubase / Nuendo Group Channels "
-            "in the main summing tree using Channel Strip Pre-Gain and inverse bus faders "
-            "(FX sends and Direct Routing parallel destinations are excluded from main summing)."
-        ),
-    ),
-    ParamSpec(
-        key="cubase_auto_route_folders",
-        type=bool,
-        default=True,
-        label="Auto-route Tracks to Folder Group Bus",
-        description=(
-            "Automatically route each added audio track's output to its assigned folder's linked "
-            "Group Channel (or nearest enclosing linked Group Channel for nested plain folders)."
-        ),
-    ),
-    ParamSpec(
-        key="cubase_remove_empty_folders",
-        type=bool,
-        default=True,
-        label="Remove Empty Folders, Unused Buses & VCAs",
-        description=(
-            "Prune unassigned template Folder Tracks, their linked Group Channels, cascading "
-            "downstream Group buses left with zero surviving feeders, and unused VCA faders on "
-            "export while preserving FX return folders and active routing."
-        ),
-    ),
-    ParamSpec(
-        key="cubase_apply_track_colors",
-        type=bool,
-        default=True,
-        label="Apply Track Colors from SessionPrep Groups",
-        description=(
-            "Map SessionPrep group colors to the nearest project UColorSet palette slot in Mix "
-            "Template mode, or synthesize exact RGB UColorSet entries in Blank Project mode."
-        ),
-    ),
-)
-
-_CUBASE_STRIP_PARAMS: tuple[ParamSpec, ...] = (
-    ParamSpec(
-        key="cubase_strip_scope",
-        type=str,
-        default=STRIP_SCOPE_GROUP_OPT_IN,
-        label="Strip Silence Scope",
-        description=(
-            "Choose which Cubase / Nuendo audio tracks receive non-destructive Strip Silence "
-            "audio event subclips during project creation."
-        ),
-        choices=[STRIP_SCOPE_OFF, STRIP_SCOPE_GROUP_OPT_IN, STRIP_SCOPE_ALL_TRACKS],
-        choice_labels={
-            STRIP_SCOPE_OFF: "Off",
-            STRIP_SCOPE_GROUP_OPT_IN: "Opt-in by group (per-track override)",
-            STRIP_SCOPE_ALL_TRACKS: "All tracks (per-track override)",
-        },
-    ),
-    ParamSpec(
-        key="cubase_strip_threshold_db",
-        type=float,
-        default=-60.0,
-        min=-96.0,
-        max=-12.0,
-        label="Strip Threshold (dB)",
-        description="Signal level below which silence gaps are candidates for stripping.",
-    ),
-    ParamSpec(
-        key="cubase_strip_min_duration_ms",
-        type=int,
-        default=1500,
-        min=100,
-        max=10000,
-        label="Min Strip Duration (ms)",
-        description="Minimum continuous silence duration required before splitting into subclips.",
-    ),
-    ParamSpec(
-        key="cubase_strip_start_pad_ms",
-        type=int,
-        default=25,
-        min=0,
-        max=500,
-        label="Clip Start Pad (ms)",
-        description="Pre-roll padding kept before each detected audio event.",
-    ),
-    ParamSpec(
-        key="cubase_strip_end_pad_ms",
-        type=int,
-        default=100,
-        min=0,
-        max=2000,
-        label="Clip End Pad (ms)",
-        description="Tail padding kept after each detected audio event.",
-    ),
-    ParamSpec(
-        key="cubase_strip_micro_fade_ms",
-        type=float,
-        default=3.0,
-        min=0.0,
-        max=50.0,
-        label="Boundary Micro-Fade (ms)",
-        description="Non-destructive linear Fade In / Fade Out duration (ms) on stripped audio events.",
-    ),
-    ParamSpec(
-        key="cubase_strip_detection_ref",
-        type=str,
-        default=STRIP_REF_RAW,
-        label="Detection Reference",
-        description="Measure silence against raw source audio or post-Clip-Gain / post-Pre-Gain level.",
-        choices=[STRIP_REF_RAW, STRIP_REF_POST_GAIN],
-        choice_labels={
-            STRIP_REF_RAW: "Raw source audio (pre-Clip Gain)",
-            STRIP_REF_POST_GAIN: "Post-gain audio (after Clip Gain / Pre-Gain)",
-        },
-    ),
-    ParamSpec(
-        key="cubase_strip_all_silent_policy",
-        type=str,
-        default=STRIP_ALL_SILENT_KEEP_WHOLE,
-        label="If Entire Track Is Below Threshold",
-        description="Safety behavior when no sample on a track exceeds the strip threshold.",
-        choices=[STRIP_ALL_SILENT_KEEP_WHOLE, STRIP_ALL_SILENT_SKIP_EMPTY],
-        choice_labels={
-            STRIP_ALL_SILENT_KEEP_WHOLE: "Keep whole clip untouched + warn",
-            STRIP_ALL_SILENT_SKIP_EMPTY: "Create empty track (no audio events)",
-        },
-    ),
-)
-
-
 def cubase_config_params() -> list[ParamSpec]:
     """Return Cubase / Nuendo gain-staging, Pre-Gain, routing, and color ParamSpecs."""
-    return list(_CUBASE_CONFIG_PARAMS)
+    return cubase_core_config_params()
 
 
 def cubase_strip_silence_config_params() -> list[ParamSpec]:
     """Return Cubase / Nuendo non-destructive Strip Silence ParamSpecs."""
-    return list(_CUBASE_STRIP_PARAMS)
+    return build_strip_silence_params("cubase_strip_")
 
 
 def cubase_host_limits(fader_ceiling_db: float = CUBASE_DEFAULT_FADER_CEILING_DB) -> HostGainLimits:
@@ -383,8 +209,19 @@ class CubaseStageOptions:
     auto_route_folders: bool = True
     remove_empty_folders: bool = True
     apply_track_colors: bool = True
+    link_template_vcas: bool = True
     fader_ceiling_db: float = CUBASE_DEFAULT_FADER_CEILING_DB
     bus_fader_overrides: dict[str, float] | None = None
+    bus_outlier_overrides: dict[str, bool] | None = None
+
+
+@dataclass(frozen=True)
+class CubaseFolderVcaBinding:
+    """Validated mapping from an assignable Cubase folder to an unlinked template leaf VCA."""
+
+    vca_channel_index: int
+    vca_name: str
+    vca_group: str
 
 
 @dataclass
@@ -415,8 +252,8 @@ def _unique_name(base: str, used_lc: set[str], fallback: str) -> str:
     return cand
 
 
-def _compute_cubase_vca_chain_state(sess: CprSession) -> dict[int, tuple[float, bool]]:
-    """Compute cumulative ``(offset_db, muted)`` for every channel controlled by VCA faders."""
+def _build_cubase_parent_vca_map(sess: CprSession) -> dict[int, list[CprChannel]]:
+    """Map every channel index to the VCA channels directly controlling it."""
     vca_by_group: dict[str, list[CprChannel]] = {}
     for ch in sess.channels:
         if ch.channel_type == "vca" and ch.vca_controls_group:
@@ -438,6 +275,12 @@ def _compute_cubase_vca_chain_state(sess: CprSession) -> dict[int, tuple[float, 
                 if vc.index not in seen_i and vc.index != member_idx:
                     existing.append(vc)
                     seen_i.add(vc.index)
+    return parent_vcas
+
+
+def _compute_cubase_vca_chain_state(sess: CprSession) -> dict[int, tuple[float, bool]]:
+    """Compute cumulative ``(offset_db, muted)`` for every channel controlled by VCA faders."""
+    parent_vcas = _build_cubase_parent_vca_map(sess)
 
     def _walk(start_idx: int) -> tuple[float, bool]:
         total_db = 0.0
@@ -458,6 +301,226 @@ def _compute_cubase_vca_chain_state(sess: CprSession) -> dict[int, tuple[float, 
         return round(total_db, 4), muted
 
     return {ch.index: _walk(ch.index) for ch in sess.channels}
+
+
+def cubase_vca_effective_state(
+    sess: CprSession,
+    vca_ch_index: int,
+    *,
+    vca_chain_state: Mapping[int, tuple[float, bool]] | None = None,
+) -> tuple[float, bool]:
+    """Return cumulative ``(offset_db, muted)`` for a leaf track slaved to *vca_ch_index*."""
+    vca = next((c for c in sess.channels if c.index == vca_ch_index and c.channel_type == "vca"), None)
+    if vca is None:
+        return 0.0, False
+    chain = _compute_cubase_vca_chain_state(sess) if vca_chain_state is None else vca_chain_state
+    parent_db, parent_muted = chain.get(vca_ch_index, (0.0, False))
+    vdb = vca.volume_db
+    if vca.muted or vdb is None or not math.isfinite(vdb) or vdb <= CUBASE_FADER_MIN_DB or parent_muted:
+        return 0.0, True
+    return round(float(vdb) + float(parent_db), 4), False
+
+
+@dataclass(frozen=True)
+class _CubaseVcaIndex:
+    ch_by_idx: Mapping[int, CprChannel]
+    ch_by_uid: Mapping[int, CprChannel]
+    ch_by_name: Mapping[str, CprChannel]
+    trk_by_idx: Mapping[int, Any]
+    vca_by_idx: Mapping[int, CprChannel]
+    vca_by_name: Mapping[str, CprChannel]
+    vca_name_counts: Mapping[str, int]
+    members_by_group: Mapping[str, frozenset[int]]
+    parent_vcas: Mapping[int, list[CprChannel]]
+    folder_node_by_fid: Mapping[str, CprFolderNode]
+
+
+def _cubase_folder_nodes_by_fid(sess: CprSession) -> dict[str, CprFolderNode]:
+    used_fids: set[str] = set()
+    by_fid: dict[str, CprFolderNode] = {}
+
+    def _walk(nodes: Sequence[CprFolderNode]) -> None:
+        for nd in nodes:
+            if nd.is_system:
+                continue
+            fid = _next_unique_fid(f"folder:{'/'.join(nd.folder_path)}", used_fids)
+            by_fid[fid] = nd
+            _walk(nd.children)
+
+    _walk(sess.folders)
+    return by_fid
+
+
+def _build_cubase_vca_index(sess: CprSession) -> _CubaseVcaIndex:
+    ch_by_idx = {ch.index: ch for ch in sess.channels}
+    ch_by_uid: dict[int, CprChannel] = {}
+    ch_by_name: dict[str, CprChannel] = {}
+    vca_by_idx: dict[int, CprChannel] = {}
+    vca_by_name: dict[str, CprChannel] = {}
+    vca_name_counts: dict[str, int] = {}
+    members_by_group: dict[str, set[int]] = {}
+    for ch in sess.channels:
+        for uid in (ch.bus_uid, ch.output_bus_self_uid):
+            if uid is not None and uid > 0:
+                ch_by_uid.setdefault(uid, ch)
+        nm_lc = (ch.name or "").strip().lower()
+        if ch.channel_type == "vca":
+            vca_by_idx[ch.index] = ch
+            if nm_lc:
+                vca_by_name.setdefault(nm_lc, ch)
+                vca_name_counts[nm_lc] = vca_name_counts.get(nm_lc, 0) + 1
+        elif nm_lc:
+            ch_by_name.setdefault(nm_lc, ch)
+        if ch.vca_group:
+            members_by_group.setdefault(ch.vca_group, set()).add(ch.index)
+    for lg in sess.link_groups:
+        grp_names: set[str] = set()
+        for vi in lg.vca_channel_indices:
+            vch = vca_by_idx.get(vi)
+            if vch is not None and vch.vca_controls_group:
+                grp_names.add(vch.vca_controls_group)
+        for gn in grp_names:
+            bucket = members_by_group.setdefault(gn, set())
+            for mi in lg.member_channel_indices:
+                if mi not in lg.vca_channel_indices:
+                    bucket.add(mi)
+    return _CubaseVcaIndex(
+        ch_by_idx=ch_by_idx,
+        ch_by_uid=ch_by_uid,
+        ch_by_name=ch_by_name,
+        trk_by_idx={t.index: t for t in sess.tracks},
+        vca_by_idx=vca_by_idx,
+        vca_by_name=vca_by_name,
+        vca_name_counts=vca_name_counts,
+        members_by_group={k: frozenset(v) for k, v in members_by_group.items()},
+        parent_vcas=_build_cubase_parent_vca_map(sess),
+        folder_node_by_fid=_cubase_folder_nodes_by_fid(sess),
+    )
+
+
+def _cubase_vca_ancestors(start_vca_idx: int, parent_vcas: Mapping[int, list[CprChannel]]) -> set[int]:
+    ancestors: set[int] = set()
+    stack = [start_vca_idx]
+    while stack:
+        cur = stack.pop()
+        if cur in ancestors:
+            continue
+        ancestors.add(cur)
+        for pv in parent_vcas.get(cur, ()):
+            stack.append(pv.index)
+    return ancestors
+
+
+def _cubase_next_buses(ch: CprChannel, idx: _CubaseVcaIndex) -> list[CprChannel]:
+    out: list[CprChannel] = []
+    seen: set[int] = set()
+
+    def _add(hit: CprChannel | None) -> None:
+        if hit is not None and hit.index not in seen:
+            seen.add(hit.index)
+            out.append(hit)
+
+    if ch.output_bus_enabled:
+        if ch.output_bus_uid and ch.output_bus_uid in idx.ch_by_uid:
+            _add(idx.ch_by_uid[ch.output_bus_uid])
+        elif ch.output_bus_name:
+            _add(idx.ch_by_name.get(ch.output_bus_name.strip().lower()))
+    if ch.direct_routing is not None and not ch.direct_routing.bypassed:
+        for slot in sorted(ch.direct_routing.slots, key=lambda s: s.slot_index):
+            if slot.slot_index >= 1 and slot.enabled:
+                if slot.destination_uid and slot.destination_uid in idx.ch_by_uid:
+                    _add(idx.ch_by_uid[slot.destination_uid])
+                elif slot.destination_name:
+                    _add(idx.ch_by_name.get(slot.destination_name.strip().lower()))
+    return out
+
+
+def _cubase_bus_chain_vca_indices(start_ch_idx: int, idx: _CubaseVcaIndex) -> set[int]:
+    vcas: set[int] = set()
+    visited: set[int] = set()
+    start = idx.ch_by_idx.get(start_ch_idx)
+    queue: list[CprChannel] = [start] if start is not None else []
+    while queue:
+        cur = queue.pop(0)
+        if cur.index in visited or cur.channel_type == "output":
+            continue
+        visited.add(cur.index)
+        for pv in idx.parent_vcas.get(cur.index, ()):
+            vcas.update(_cubase_vca_ancestors(pv.index, idx.parent_vcas))
+        queue.extend(_cubase_next_buses(cur, idx))
+    return vcas
+
+
+def _cubase_candidate_vca(fdict: Mapping[str, Any], idx: _CubaseVcaIndex) -> CprChannel | None:
+    fid = str(fdict["id"])
+    nd = idx.folder_node_by_fid.get(fid)
+    if nd is not None:
+        child_vcas = [
+            idx.vca_by_idx[idx.trk_by_idx[ti].channel_index]
+            for ti in nd.track_indices
+            if ti in idx.trk_by_idx
+            and idx.trk_by_idx[ti].track_type == "vca"
+            and idx.trk_by_idx[ti].channel_index in idx.vca_by_idx
+        ]
+        if len(child_vcas) == 1:
+            return child_vcas[0]
+        if len(child_vcas) > 1:
+            return None
+    fname_lc = str(fdict.get("name") or "").strip().lower()
+    if not fname_lc:
+        return None
+    for pat in (f"{fname_lc}-vca", f"{fname_lc} vca", f"{fname_lc}_vca"):
+        if idx.vca_name_counts.get(pat, 0) == 1 and pat in idx.vca_by_name:
+            return idx.vca_by_name[pat]
+    return None
+
+
+def discover_cubase_folder_vcas(
+    sess: CprSession,
+    *,
+    auto_route_folders: bool = True,
+) -> dict[str, CubaseFolderVcaBinding]:
+    """Pair assignable Cubase folders with clean, unlinked template leaf VCA faders."""
+    idx = _build_cubase_vca_index(sess)
+    if not idx.vca_by_idx:
+        return {}
+    bindings: dict[str, CubaseFolderVcaBinding] = {}
+    claimed: set[int] = set()
+    for fdict in collect_cubase_assignable_folders(sess):
+        vca = _cubase_candidate_vca(fdict, idx)
+        if vca is None or vca.index in claimed:
+            continue
+        grp = (vca.vca_controls_group or "").strip()
+        if not grp:
+            log.debug("Skipping Cubase VCA '%s' (no GroupToControl link group configured)", vca.name)
+            continue
+        nd = idx.folder_node_by_fid.get(str(fdict["id"]))
+        folder_audio_ch_indices = {
+            idx.trk_by_idx[ti].channel_index
+            for ti in (nd.track_indices if nd is not None else ())
+            if ti in idx.trk_by_idx
+            and idx.trk_by_idx[ti].track_type == "audio"
+            and idx.trk_by_idx[ti].channel_index is not None
+        }
+        members = idx.members_by_group.get(grp, frozenset())
+        if any(
+            (mi not in idx.ch_by_idx)
+            or (idx.ch_by_idx[mi].channel_type != "audio")
+            or (mi not in folder_audio_ch_indices)
+            for mi in members
+        ):
+            continue
+        bus_ch_idx = fdict.get("bus_channel_index")
+        if auto_route_folders and isinstance(bus_ch_idx, int) and not isinstance(bus_ch_idx, bool):
+            if _cubase_vca_ancestors(vca.index, idx.parent_vcas) & _cubase_bus_chain_vca_indices(bus_ch_idx, idx):
+                continue
+        claimed.add(vca.index)
+        bindings[str(fdict["id"])] = CubaseFolderVcaBinding(
+            vca_channel_index=vca.index,
+            vca_name=vca.name or f"VCA {vca.index + 1}",
+            vca_group=grp,
+        )
+    return bindings
 
 
 def _resolve_folder_direct_group(
@@ -553,14 +616,19 @@ def _next_unique_fid(base_fid: str, used_fids: set[str]) -> str:
     return cand
 
 
-def collect_cubase_assignable_folders(sess: CprSession) -> list[dict[str, Any]]:
-    """Return Phase 3 assignable Folder Tracks (plain & linked Group) plus standalone Group Channels."""
+def collect_cubase_assignable_folders(
+    sess: CprSession,
+    *,
+    preserve_bus_ids: Collection[str] = (),
+) -> list[dict[str, Any]]:
+    """Return assignable Folder Tracks, falling back to standalone Group Channels when folderless or preserved."""
     ch_by_idx = {ch.index: ch for ch in sess.channels}
     ch_by_uid = {ch.bus_uid: ch for ch in sess.channels if ch.bus_uid is not None and ch.bus_uid > 0}
     trk_by_idx = {t.index: t for t in sess.tracks}
     folders: list[dict[str, Any]] = []
     bound_group_indices: set[int] = set()
     used_fids: set[str] = set()
+    preserved = frozenset(preserve_bus_ids)
 
     def _seed_explicit(nodes: Sequence[CprFolderNode]) -> None:
         for node in nodes:
@@ -596,17 +664,22 @@ def collect_cubase_assignable_folders(sess: CprSession) -> list[dict[str, Any]]:
     _seed_explicit(sess.folders)
     _walk(sess.folders, None, None)
 
-    for ch in sess.channels:
-        if ch.channel_type != "group" or ch.index in bound_group_indices:
-            continue
-        folders.append({
-            "id": _next_unique_fid(f"group:{ch.index}", used_fids),
-            "name": ch.name or f"Group {ch.index + 1}", "folder_type": "aux",
-            "index": len(folders), "parent_id": None, "folder_path": [], "folder_selector": "",
-            "bus_channel_index": ch.index, "bus_uid": ch.bus_uid,
-            "bus_name": ch.name or f"Group {ch.index + 1}", "has_direct_bus": True,
-            "output_bus_name": _resolve_bus_output_name(ch, ch_by_uid), "color": "",
-        })
+    include_all_buses = not folders
+    if include_all_buses or preserved:
+        for ch in sess.channels:
+            if ch.channel_type != "group" or ch.index in bound_group_indices:
+                continue
+            base_gid = f"group:{ch.index}"
+            if not include_all_buses and base_gid not in preserved:
+                continue
+            folders.append({
+                "id": _next_unique_fid(base_gid, used_fids),
+                "name": ch.name or f"Group {ch.index + 1}", "folder_type": "aux",
+                "index": len(folders), "parent_id": None, "folder_path": [], "folder_selector": "",
+                "bus_channel_index": ch.index, "bus_uid": ch.bus_uid,
+                "bus_name": ch.name or f"Group {ch.index + 1}", "has_direct_bus": True,
+                "output_bus_name": _resolve_bus_output_name(ch, ch_by_uid), "color": "",
+            })
     if not folders:
         folders.append(_top_level_folder_dict())
     return folders
@@ -736,17 +809,16 @@ def _cubase_channel_to_mixer_track(
         for ins in ch.inserts
         if not ins.post_fader
     )
-    # Only expose Pre-Gain as a stageable Slot A trim when apply_trim_gain is enabled
-    # so the shared solver does not stage/overwrite bus Pre-Gain when the user opted out.
+    # Always expose built-in Channel Strip Pre-Gain on stageable buses when apply_trim_gain is enabled
+    # so every active Folder Group and Submix/Stem bus is consistently calibrated (even at 0.0 dB default).
     pre_trim: TrimPluginInfo | None = None
-    if (
-        ctx.apply_trim_gain
-        and ttype in ("RoutingFolder", "Aux")
-        and ch.pre_gain_db is not None
-        and math.isfinite(ch.pre_gain_db)
-        and abs(ch.pre_gain_db) >= 0.05
-    ):
-        pre_trim = cubase_pre_gain_trim_info(ch.pre_gain_db)
+    if ctx.apply_trim_gain and ttype in ("RoutingFolder", "Aux"):
+        raw_pre = (
+            float(ch.pre_gain_db)
+            if (ch.pre_gain_db is not None and math.isfinite(ch.pre_gain_db))
+            else 0.0
+        )
+        pre_trim = cubase_pre_gain_trim_info(raw_pre)
     trk = MixerTrack(
         name=mname,
         track_type=ttype,
@@ -803,6 +875,15 @@ def _map_cubase_folders_to_mixer(
             folder_id_to_name[fid] = name_by_index[ch_idx]
         if bname:
             folder_id_to_bus[fid] = bname
+    # Preserve lookup for legacy saved .spsession assignments targeting standalone group:* IDs.
+    for ch in sess.channels:
+        if ch.channel_type != "group":
+            continue
+        gid = f"group:{ch.index}"
+        if ch.index in name_by_index:
+            folder_id_to_name.setdefault(gid, name_by_index[ch.index])
+        if ch.name:
+            folder_id_to_bus.setdefault(gid, ch.name)
     return folder_id_to_name, folder_id_to_bus
 
 
@@ -841,6 +922,21 @@ def _build_cubase_master_track(sess: CprSession, idx: int) -> tuple[MixerTrack, 
         inserts=m_inserts,
     )
     return trk, master_ch
+
+
+def cubase_trim_policy(*, apply_trim_gain: bool = True) -> TrimPolicyConfig | None:
+    """Build the shared :class:`TrimPolicyConfig` for Cubase / Nuendo native Channel Pre-Gain."""
+    if not apply_trim_gain:
+        return None
+    donor = cubase_pre_gain_trim_info(0.0)
+    return TrimPolicyConfig(
+        preferred_plugin_id=donor.plugin_id,
+        preferred_plugin_label=donor.plugin_name,
+        slot_label="Pre-Gain",
+        next_slot_label="Slot 1",
+        pre_slot_a=True,
+        donor_by_format={"Mono": donor, "Stereo": donor},
+    )
 
 
 def cubase_to_mixer_session(
@@ -892,11 +988,17 @@ def cubase_to_mixer_session(
     folder_id_to_name, folder_id_to_bus = _map_cubase_folders_to_mixer(sess, name_by_idx)
     donor = cubase_pre_gain_trim_info(0.0)
     donor_map = {"Mono": donor, "Stereo": donor} if apply_trim_gain else None
+    policy = cubase_trim_policy(apply_trim_gain=apply_trim_gain)
     raw_sr = sample_rate or sess.settings.sample_rate or sess.info.sample_rate or 48000
     eff_sr = int(round(float(raw_sr))) if float(raw_sr) > 0 else 48000
     pan_law = parse_cubase_pan_law_db(sess.settings.pan_law_code, sess.settings.pan_law_label)
     return CubaseMixerMap(
-        mixer=MixerSession(sample_rate=eff_sr, tracks=tuple(mixer_tracks), donor_trim_by_format=donor_map),
+        mixer=MixerSession(
+            sample_rate=eff_sr,
+            tracks=tuple(mixer_tracks),
+            donor_trim_by_format=donor_map,
+            trim_policy=policy,
+        ),
         channel_index_by_name=idx_by_name,
         channel_name_by_index=name_by_idx,
         raw_channel_name_by_index=raw_by_idx,
@@ -934,6 +1036,8 @@ def run_cubase_signal_flow(
     leaf_gains: Mapping[str, tuple[float, float, float, float]],
     opts: CubaseStageOptions,
     *,
+    leaf_tracks: Mapping[str, TrackContext] | None = None,
+    strict_slot_a: bool = False,
     progress_cb: Callable[[int, int, str], None] | None = None,
     cancel_cb: Callable[[], bool] | None = None,
 ) -> SignalFlowGraph:
@@ -942,11 +1046,25 @@ def run_cubase_signal_flow(
     gs_mode = session.effective_gain_staging_mode()
     eff_mode = resolve_effective_gain_mode(normalize_cubase_gain_mode(opts.gain_mode), gain_staging_mode=gs_mode)
     eff_stage = bool(opts.stage_bus_faders and session.gain_staging_enabled)
-    allow_conv = eff_stage and (
+    uses_trim = eff_mode in (GAIN_MODE_TRIM_AND_FADER, GAIN_MODE_TRIM_UNITY)
+    allow_conv = (
         eff_mode == GAIN_MODE_CLIP_AND_FADER
         or (eff_mode == GAIN_MODE_TRIM_AND_FADER and opts.insert_track_trim and opts.apply_trim_gain)
     )
     attenuate_only = signal_flow_attenuate_only(eff_mode, gain_staging_mode=gs_mode)
+    from ..signal_flow import (
+        build_session_leaf_metadata,
+        extract_session_leaf_metadata,
+        extract_session_phase3_specs,
+    )
+
+    if leaf_tracks is not None:
+        leaf_meta, anchor_leaf = build_session_leaf_metadata(session, leaf_tracks, uses_trim=uses_trim)
+    else:
+        leaf_meta, anchor_leaf = extract_session_leaf_metadata(session, leaf_gains, uses_trim=uses_trim)
+    stem_taps, strict_groups, dry_null_specs = extract_session_phase3_specs(session)
+    leaf_sigs = leaf_file_signatures_from_entries(leaf_entries)
+    leaf_filepaths = {k: fp for k, (fp, _pl) in leaf_entries.items() if fp} if leaf_sigs is not None else {}
     return build_signal_flow(
         mmap.mixer,
         None,
@@ -956,13 +1074,21 @@ def run_cubase_signal_flow(
         pan_law_compensated=False,
         stage_bus_faders=eff_stage,
         attenuate_only=attenuate_only,
-        strict_slot_a=False,
+        strict_slot_a=strict_slot_a,
         allow_leaf_convergence=allow_conv,
         leaf_loader=lambda nm: (
             load_cubase_leaf_audio(*leaf_entries[nm.lower()]) if nm.lower() in leaf_entries else None
         ),
         leaf_gains=dict(leaf_gains),
+        leaf_file_signatures=leaf_sigs,
+        leaf_filepaths=leaf_filepaths,
         bus_fader_overrides=opts.bus_fader_overrides,
+        bus_outlier_overrides=opts.bus_outlier_overrides,
+        leaf_metadata=leaf_meta,
+        named_anchor_leaf=anchor_leaf,
+        stem_print_taps=stem_taps or None,
+        strict_groups=strict_groups or None,
+        dry_null_specs=dry_null_specs or None,
         progress_cb=progress_cb,
         cancel_cb=cancel_cb,
     )

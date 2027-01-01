@@ -23,6 +23,15 @@ class FormSpinBox(QSpinBox):
         super().__init__(parent)
         self.setProperty("formNumericEditor", True)
 
+    def sizeHint(self) -> QSize:
+        size = super().sizeHint()
+        # Fusion's spin hint is 3 px shorter and its frame paints 1 px inside each edge.
+        return QSize(size.width(), size.height() + 5)
+
+    def minimumSizeHint(self) -> QSize:
+        size = super().minimumSizeHint()
+        return QSize(size.width(), size.height() + 5)
+
 
 class FormDoubleSpinBox(QDoubleSpinBox):
     """Decimal input with the same sizing as the integer form input."""
@@ -30,6 +39,14 @@ class FormDoubleSpinBox(QDoubleSpinBox):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setProperty("formNumericEditor", True)
+
+    def sizeHint(self) -> QSize:
+        size = super().sizeHint()
+        return QSize(size.width(), size.height() + 5)
+
+    def minimumSizeHint(self) -> QSize:
+        size = super().minimumSizeHint()
+        return QSize(size.width(), size.height() + 5)
 
 
 class FormActionButton(QPushButton):

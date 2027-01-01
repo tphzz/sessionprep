@@ -6,13 +6,21 @@ from typing import Any
 from collections.abc import Callable
 
 from PySide6.QtCore import QObject, Signal, Slot
+from sessionpreplib.config import FADER_REBALANCE_P100, HEADROOM_MODE_CUSTOM
+from sessionpreplib.gain_staging import apply_group_gains, sync_output_track_gain_state
 from sessionpreplib.models import SessionContext
 from sessionpreplib.daw_processor import DawProcessor
 from sessionpreplib.daw_processors import create_runtime_daw_processors
 
 from ..daw.capabilities import coerce_gui_daw_config
 from sessionprepgui.analysis.worker import DawCheckWorker, SessionAssemblyWorker
-from sessionprepgui.session.io import restore_layout_sources
+from sessionprepgui.export_sum_controller import build_companion_sum_config
+from sessionprepgui.session.io import (
+    LEGACY_P100_REBALANCE_BASELINE,
+    LEGACY_V12_REBALANCE_BASELINE,
+    LEGACY_V13_NO_POST_CAP_BASELINE,
+    restore_layout_sources,
+)
 
 from .panel import BatchItem
 
@@ -94,12 +102,36 @@ class BatchManager(QObject):
                 source_dir = item.session_state.get("source_dir")
                 if source_dir and not os.path.isdir(source_dir):
                     raise ValueError(f"Source directory is unavailable: {source_dir}")
-                if item.output_path and os.path.lexists(item.output_path):
-                    raise ValueError(f"Project already exists: {item.output_path}. Choose a new destination before retrying.")
                 self._current_session = self._rehydrate_session(item.session_state)
                 self._current_session.config["_batch_transfer"] = True
                 self._current_dp = self._get_daw_processor(
                     item.daw_processor_id, self._current_session.config)
+                effective_out = item.output_path or (
+                    self._current_dp.default_output_path(self._current_session)
+                    if self._current_dp is not None
+                    else ""
+                )
+                if effective_out:
+                    proj_root = (
+                        self._current_dp.project_root_for_output_path(effective_out)
+                        if (self._current_dp is not None and hasattr(self._current_dp, "project_root_for_output_path"))
+                        else ""
+                    )
+                    if os.path.lexists(effective_out) or (proj_root and os.path.lexists(proj_root)):
+                        existing = proj_root if (proj_root and os.path.lexists(proj_root)) else effective_out
+                        raise ValueError(
+                            f"Project already exists: {existing}. Choose a new destination before retrying."
+                        )
+                    if self._current_dp is not None and hasattr(self._current_dp, "validate_output_destination"):
+                        dest_err = self._current_dp.validate_output_destination(
+                            self._current_session, effective_out, replace_existing=False,
+                        )
+                        if dest_err:
+                            raise ValueError(dest_err)
+                if self._current_dp is not None:
+                    self._rebalance_session_for_processor(
+                        self._current_session, self._current_dp, item.session_state,
+                    )
             except Exception as exc:
                 self._complete_item("Failed", f"Failed to prepare job: {exc}")
                 continue
@@ -145,8 +177,38 @@ class BatchManager(QObject):
         self.item_finished.emit(item.id, item.status, item.result_text)
         self.batch_progress_message.emit(f"[{item.project_name}] Assembling...")
 
+        app_prefs = self._main_config().get("app", {})
+        flat_cfg = self._current_session.config if self._current_session is not None else {}
+        dp_id = str(getattr(self._current_dp, "id", "") or "")
+        cached_sf = (
+            (self._current_session.daw_state or {}).get(dp_id, {}).get("signal_flow")
+            if self._current_session is not None and dp_id
+            else None
+        )
+        effective_out = item.output_path
+        if not effective_out and self._current_dp is not None and self._current_session is not None:
+            default_fn = getattr(self._current_dp, "default_output_path", None)
+            if callable(default_fn):
+                effective_out = str(default_fn(self._current_session) or "")
+        companion = (
+            build_companion_sum_config(
+                self._current_dp,
+                self._current_session,
+                effective_out,
+                app_prefs,
+                flat_cfg,
+                cached_signal_flow=cached_sf,
+            )
+            if self._current_dp is not None and self._current_session is not None and effective_out
+            else None
+        )
         worker = SessionAssemblyWorker(
-            self._current_dp, self._current_session, item.output_path, parent=self)
+            self._current_dp,
+            self._current_session,
+            item.output_path,
+            parent=self,
+            companion_sum=companion,
+        )
         worker.progress.connect(self._on_transfer_progress)
         worker.progress_value.connect(self._on_transfer_progress_value)
         self._start_worker(worker, self._on_transfer_finished)
@@ -215,7 +277,11 @@ class BatchManager(QObject):
     def _build_rehydrated_flat_config(
         self, state_dict: dict[str, Any], main_config: dict[str, Any]
     ) -> dict[str, Any]:
-        from sessionpreplib.config import default_config, flatten_structured_config
+        from sessionpreplib.config import (
+            default_config,
+            flatten_structured_config,
+            resolve_session_config,
+        )
         from sessionpreplib.daw_processors import default_daw_processors
         from sessionpreplib.detectors import default_detectors
         from sessionpreplib.processors import default_processors
@@ -225,8 +291,30 @@ class BatchManager(QObject):
         for component in (*default_detectors(), *default_processors(), *default_daw_processors()):
             for param in getattr(component.__class__, "config_params", lambda: [])():
                 flat_config[param.key] = param.default
+        rebal_token = state_dict.get("rebalance_baseline")
+        if rebal_token == LEGACY_P100_REBALANCE_BASELINE:
+            flat_config["fader_headroom_mode"] = HEADROOM_MODE_CUSTOM
+            flat_config["fader_post_headroom_enabled"] = False
+            flat_config["fader_rebalance_mode"] = FADER_REBALANCE_P100
+            flat_config["fader_outlier_headroom_db"] = 2.0
+            flat_config["fader_rebalance_outlier_relax"] = False
+            flat_config["fader_strict_bus_relaxation"] = False
+            flat_config["_rebalance_solver_mode"] = LEGACY_P100_REBALANCE_BASELINE
+        elif rebal_token == LEGACY_V12_REBALANCE_BASELINE:
+            flat_config["fader_headroom_mode"] = HEADROOM_MODE_CUSTOM
+            flat_config["fader_post_headroom_enabled"] = False
+            flat_config["fader_strict_bus_relaxation"] = False
+            flat_config["_rebalance_solver_mode"] = LEGACY_V12_REBALANCE_BASELINE
+        elif rebal_token == LEGACY_V13_NO_POST_CAP_BASELINE:
+            flat_config["fader_post_headroom_enabled"] = False
+            flat_config["_rebalance_solver_mode"] = "v13"
+        else:
+            flat_config["_rebalance_solver_mode"] = "v13"
         if state_dict.get("session_config"):
             flat_config.update(flatten_structured_config(state_dict["session_config"]))
+        elif isinstance(state_dict.get("session_config_overrides"), dict) and state_dict["session_config_overrides"]:
+            resolved_ov = resolve_session_config({}, state_dict["session_config_overrides"])
+            flat_config.update(flatten_structured_config(resolved_ov))
         flat_config.setdefault("gui", {})["groups"] = state_dict.get("session_groups", [])
         flat_config["gui"]["colors"] = main_config.get("colors", PT_DEFAULT_COLORS)
         flat_config["_source_dir"] = state_dict.get("source_dir", "")
@@ -245,11 +333,12 @@ class BatchManager(QObject):
             SessionContext,
         )
         from sessionpreplib.processors import default_processors
+        from ..daw.capabilities import coerce_gui_daw_config
 
         main_config = self._main_config()
         app_config = main_config.get("app", {})
         restore_layout_sources(state_dict, app_config.get("phase1_output_folder", "sp_01_tracklayout"))
-        flat_config = self._build_rehydrated_flat_config(state_dict, main_config)
+        flat_config = coerce_gui_daw_config(self._build_rehydrated_flat_config(state_dict, main_config))
 
         all_detectors = default_detectors()
         for d in all_detectors:
@@ -275,15 +364,68 @@ class BatchManager(QObject):
             groups={},
             detectors=all_detectors,
             processors=all_processors,
+            topology=state_dict.get("topology"),
             daw_state=state_dict.get("daw_state", {}),
             prepare_state=state_dict.get("prepare_state", "none"),
             transfer_manifest=state_dict.get("transfer_manifest", []),
             base_transfer_manifest=state_dict.get("base_transfer_manifest", []),
             project_name=state_dict.get("project_name", ""),
             gain_staging_mode=gs_mode,
+            strict_phase_groups=list(state_dict.get("strict_phase_groups") or []),
+            dry_null_config=(
+                dict(state_dict["dry_null_config"])
+                if isinstance(state_dict.get("dry_null_config"), dict)
+                else {}
+            ),
+            stem_print_taps=list(state_dict.get("stem_print_taps") or []),
         )
         session.output_tracks = state_dict.get("output_tracks", [])
         return session
+
+    @staticmethod
+    def _rebalance_session_for_processor(
+        session: SessionContext,
+        dp: DawProcessor,
+        state_dict: dict[str, Any],
+    ) -> None:
+        ceiling = getattr(dp, "fader_ceiling_db", None)
+        if ceiling is None or isinstance(ceiling, bool):
+            return
+        daw_id = str(getattr(dp, "id", "") or "")
+        session.config["_active_daw_id"] = daw_id
+        session.config["_fader_ceiling_db"] = float(ceiling)
+        margin_fn = getattr(dp, "clip_gain_quant_margin_db", None)
+        if callable(margin_fn):
+            session.config["_clip_gain_quant_margin_db"] = float(margin_fn(session.config))
+        else:
+            from sessionpreplib.daw_processors.config_specs import daw_clip_gain_quant_margin_db
+
+            session.config["_clip_gain_quant_margin_db"] = daw_clip_gain_quant_margin_db(daw_id, session.config)
+        if not session.processors:
+            return
+        raw_groups = state_dict.get("session_groups") or ()
+        linked = {
+            str(g["name"])
+            for g in raw_groups
+            if isinstance(g, dict) and g.get("name") and g.get("gain_linked")
+        }
+        apply_group_gains(
+            session,
+            linked_groups=linked,
+            headroom_db=session.config.get("fader_headroom_db", 8.0),
+            anchor=session.config.get("anchor"),
+            headroom_mode=session.config.get("fader_headroom_mode"),
+            rebalance_mode=session.config.get("fader_rebalance_mode"),
+            outlier_headroom_db=session.config.get("fader_outlier_headroom_db"),
+            allow_outlier_relax=session.config.get("fader_rebalance_outlier_relax"),
+            strict_bus_relaxation=session.config.get("fader_strict_bus_relaxation"),
+            post_headroom_enabled=session.config.get("fader_post_headroom_enabled"),
+            post_max_peak_db=session.config.get("fader_post_max_peak_db"),
+            solver_mode=session.config.get("_rebalance_solver_mode"),
+            allow_disk_reload=False,
+        )
+        if sync_output_track_gain_state(session) and session.prepare_state == "ready":
+            session.prepare_state = "stale"
 
     def _get_daw_processor(self, dp_id: str, flat_config: dict[str, Any]) -> DawProcessor | None:
         processors = create_runtime_daw_processors(coerce_gui_daw_config(flat_config))

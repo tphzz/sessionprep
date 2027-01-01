@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Callable
-from .audio import INACTIVE_NORMALIZATION_CLASSIFICATIONS
+from collections.abc import Callable, Mapping
+from .audio_utils import INACTIVE_NORMALIZATION_CLASSIFICATIONS, file_revision
 from dataclasses import dataclass
 import math
 import os
 import stat
 from typing import Any
-from .audio import file_revision
 
 from .models import ParamSpec
 from .models import DawCommand, DawCommandResult, SessionContext, TrackContext
@@ -79,9 +78,27 @@ def track_has_baked_gain(track: TrackContext) -> bool:
 
 
 def is_legacy_baked_prepared_track(session: SessionContext, track: TrackContext) -> bool:
-    """Return True if a prepared WAV should be treated as carrying baked normalization gain."""
+    """Return True if *track* (or a prepared output it feeds) carries baked normalization gain."""
     if track_has_baked_gain(track):
         return True
+    if session.output_tracks:
+        baked_outputs = {
+            ot.filename for ot in session.output_tracks
+            if track_has_baked_gain(ot) and (
+                session.prepare_state == "ready"
+                or session.config.get("_use_processed") is True
+                or bool(ot.processed_filepath)
+            )
+        }
+        if baked_outputs:
+            if track.filename in baked_outputs:
+                return True
+            topo = getattr(session, "topology", None)
+            for entry in (getattr(topo, "entries", None) or ()):
+                if entry.output_filename in baked_outputs and any(
+                    s.input_filename == track.filename for s in entry.sources
+                ):
+                    return True
     return (
         session.config.get("_use_processed") is True
         and not track.applied_processors
@@ -224,8 +241,44 @@ class DawProcessor(ABC):
     name: str = ""
     fader_ceiling_db: float = 12.0
     output_kind: str = "folder"
+    is_bundle_output: bool = False
     output_file_filter: str = ""
     output_dialog_title: str = ""
+
+    @property
+    def supports_overwrite(self) -> bool:
+        """Whether interactive Create may replace an existing destination."""
+        return True
+
+    def project_root_for_output_path(self, output_path: str) -> str:
+        """Return the filesystem root (folder, bundle, or file) replaced on write."""
+        clean = (output_path or "").strip()
+        if not clean:
+            return ""
+        if self.output_kind == "file" or self.is_bundle_output:
+            return clean
+        from pathlib import Path
+
+        target = Path(clean)
+        has_parent = bool(target.anchor) or len(target.parts) > 1
+        return str(target.parent) if has_parent else clean
+
+    def validate_output_destination(
+        self,
+        session: SessionContext,
+        output_path: str,
+        *,
+        replace_existing: bool = True,
+    ) -> str | None:
+        """Validate *output_path* against safety/template/source-audio/Batch rules (None when safe)."""
+        del session, output_path, replace_existing
+        return None
+
+    def clip_gain_quant_margin_db(self, flat_config: Mapping[str, Any]) -> float:
+        """Return clip-gain quantization margin (dB) reserved below fader ceiling."""
+        from .daw_processors.config_specs import daw_clip_gain_quant_margin_db
+
+        return daw_clip_gain_quant_margin_db(self.id, flat_config)
 
     @classmethod
     def config_params(cls) -> list[ParamSpec]:

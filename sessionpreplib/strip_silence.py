@@ -18,49 +18,26 @@ from typing import Any
 import numpy as np
 import soundfile as sf
 
-STRIP_SCOPE_OFF = "off"
-STRIP_SCOPE_GROUP_OPT_IN = "group_opt_in"
-STRIP_SCOPE_ALL_TRACKS = "all_tracks"
-VALID_STRIP_SCOPES: frozenset[str] = frozenset({
-    STRIP_SCOPE_OFF,
-    STRIP_SCOPE_GROUP_OPT_IN,
-    STRIP_SCOPE_ALL_TRACKS,
-})
-
-STRIP_REF_RAW = "raw"
-STRIP_REF_POST_GAIN = "post_gain"
-VALID_STRIP_REFS: frozenset[str] = frozenset({
-    STRIP_REF_RAW,
-    STRIP_REF_POST_GAIN,
-})
-
-STRIP_ALL_SILENT_KEEP_WHOLE = "keep_whole_warn"
-STRIP_ALL_SILENT_SKIP_EMPTY = "skip_empty"
-VALID_STRIP_ALL_SILENT: frozenset[str] = frozenset({
-    STRIP_ALL_SILENT_KEEP_WHOLE,
-    STRIP_ALL_SILENT_SKIP_EMPTY,
-})
-
-STRIP_OVERRIDE_FOLLOW = "follow_group"
-STRIP_OVERRIDE_FORCE_ON = "force_on"
-STRIP_OVERRIDE_FORCE_OFF = "force_off"
-STRIP_OVERRIDE_CUSTOM = "custom"
-VALID_STRIP_OVERRIDES: frozenset[str] = frozenset({
-    STRIP_OVERRIDE_FOLLOW,
-    STRIP_OVERRIDE_FORCE_ON,
-    STRIP_OVERRIDE_FORCE_OFF,
-    STRIP_OVERRIDE_CUSTOM,
-})
-
-# Built-in conservative opt-in groups (spot mics & intermittent sources).
-DEFAULT_STRIP_OPT_IN_GROUPS: frozenset[str] = frozenset({
-    "kick",
-    "snare",
-    "toms",
-    "vox",
-    "bgs",
-    "fx",
-})
+from .audio_utils import (
+    DEFAULT_STRIP_OPT_IN_GROUPS as DEFAULT_STRIP_OPT_IN_GROUPS,
+    STRIP_ALL_SILENT_KEEP_WHOLE as STRIP_ALL_SILENT_KEEP_WHOLE,
+    STRIP_ALL_SILENT_SKIP_EMPTY as STRIP_ALL_SILENT_SKIP_EMPTY,
+    STRIP_OVERRIDE_CUSTOM as STRIP_OVERRIDE_CUSTOM,
+    STRIP_OVERRIDE_FOLLOW as STRIP_OVERRIDE_FOLLOW,
+    STRIP_OVERRIDE_FORCE_OFF as STRIP_OVERRIDE_FORCE_OFF,
+    STRIP_OVERRIDE_FORCE_ON as STRIP_OVERRIDE_FORCE_ON,
+    STRIP_REF_POST_GAIN as STRIP_REF_POST_GAIN,
+    STRIP_REF_RAW as STRIP_REF_RAW,
+    STRIP_SCOPE_ALL_TRACKS as STRIP_SCOPE_ALL_TRACKS,
+    STRIP_SCOPE_GROUP_OPT_IN as STRIP_SCOPE_GROUP_OPT_IN,
+    STRIP_SCOPE_OFF as STRIP_SCOPE_OFF,
+    VALID_STRIP_ALL_SILENT as VALID_STRIP_ALL_SILENT,
+    VALID_STRIP_OVERRIDES as VALID_STRIP_OVERRIDES,
+    VALID_STRIP_REFS as VALID_STRIP_REFS,
+    VALID_STRIP_SCOPES as VALID_STRIP_SCOPES,
+    build_strip_silence_params as build_strip_silence_params,
+    default_group_strip_silence as default_group_strip_silence,
+)
 
 
 def _clamp_finite(val: Any, default: float, lo: float, hi: float) -> float:
@@ -71,17 +48,6 @@ def _clamp_finite(val: Any, default: float, lo: float, hi: float) -> float:
     if not math.isfinite(num):
         return default
     return max(lo, min(hi, num))
-
-
-def default_group_strip_silence(group_name: str, *, is_new_group: bool = False) -> bool:
-    """Return default Strip Silence opt-in for a group.
-
-    Newly created user groups default to ``True``; existing built-in group names
-    use the conservative opt-in table; unknown legacy groups default to ``False``.
-    """
-    if is_new_group:
-        return True
-    return group_name.strip().lower() in DEFAULT_STRIP_OPT_IN_GROUPS
 
 
 @dataclass(frozen=True)

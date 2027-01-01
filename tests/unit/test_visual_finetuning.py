@@ -271,7 +271,7 @@ def _render(classification, method, compact=False, **data):
 
 
 def test_normalization_names_the_chosen_measure_in_text():
-    html = _render("Auto (RMS)", "RMS → -16.0 dBFS", governing="RMS", fader_rebalance_shift=2.0)
+    html = _render("Auto (RMS)", "RMS → -16.0 dBFS", governing="RMS", fader_rebalance_shift=-2.0)
     assert "Result: peak" in html
     assert re.search(r"RMS \(p95\)</td>.*Governs", html)
     for value in ("&minus;15.0 dBFS", "&minus;6.0 dBFS", "+9.0 dB", "&minus;21.0 dBFS", "&minus;16.0 dBFS", "+5.0 dB"):

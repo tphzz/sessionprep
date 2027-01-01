@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 
 import pytest
@@ -26,8 +25,6 @@ from sessionprepgui.daw.banners import (
 )
 from sessionprepgui.daw.page import SessionAssemblyPage
 from tests.unit.qt_helpers import dispose_window
-
-os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 
 @pytest.fixture(scope="module")
@@ -271,7 +268,7 @@ def test_reaper_trim_variants_cubase_pregain_dedup_and_all_auto_collapse_trigger
             elif trigger == "clear_workspace":
                 win.daw_controller.clear_workspace()
             else:
-                win._persistence_ctrl.clear_workspace()
+                win.persistence_controller.clear_workspace()
             assert not banner.is_expanded(), f"Trigger {trigger} failed to collapse banner"
     finally:
         dispose_window(win)

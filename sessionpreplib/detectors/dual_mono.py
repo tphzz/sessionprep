@@ -3,7 +3,6 @@ from __future__ import annotations
 from ..models import ParamSpec, LifecyclePhase
 from ..detector import TrackDetector
 from ..models import DetectorResult, Severity, TrackContext
-from ..audio import is_silent, stereo_layout_levels
 
 
 class DualMonoDetector(TrackDetector):
@@ -36,10 +35,11 @@ class DualMonoDetector(TrackDetector):
             "<b>INFO</b> – Left and right are identical."
             "<br/><br/>"
             "<b>Interpretation</b><br/>"
-            "A dual-mono file carries the same content on both channels, "
-            "wasting storage and bandwidth. It may be intentional (mono source "
-            "panned center) or indicate a routing error. Consider exporting as "
-            "a mono file."
+            "A dual-mono file carries the same mono signal on both channels, "
+            "using stereo tracks and stereo plugin processing unnecessarily. "
+            "It may be a mono source bounced as stereo or a routing oversight. "
+            "Collapse it to a mono track in Phase 1 Track Layout to keep your "
+            "mixer clean and save CPU."
         )
 
     def configure(self, config):
@@ -47,6 +47,8 @@ class DualMonoDetector(TrackDetector):
         self.eps = config.get("dual_mono_eps", 1e-5)
 
     def analyze(self, track: TrackContext) -> DetectorResult:
+        from ..audio import is_silent, stereo_layout_levels
+
         if is_silent(track):
             return DetectorResult(
                 detector_id=self.id,

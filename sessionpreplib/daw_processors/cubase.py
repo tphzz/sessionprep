@@ -31,6 +31,7 @@ import soundfile as sf
 from ..daw_processor import DawProcessor, StageProgress
 from ..models import CubaseDawState, DawCommand, DawCommandResult, ParamSpec, SessionContext, TrackContext
 from ..signal_flow import (
+    GAIN_MODE_CLIP_AND_FADER,
     GAIN_MODE_TRIM_AND_FADER,
     GAIN_MODE_TRIM_UNITY,
     MixerSession,
@@ -61,13 +62,18 @@ from .cubase_audit import (
 )
 from .cubase_signal_flow import (
     CUBASE_MAIN_BUS_ID,
+    CubaseFolderVcaBinding,
     CubaseMixerMap,
     CubaseStageOptions,
+    _compute_cubase_vca_chain_state,
     collect_cubase_assignable_folders,
     cubase_config_params,
     cubase_pre_gain_trim_info,
     cubase_strip_silence_config_params,
     cubase_to_mixer_session,
+    cubase_trim_policy,
+    cubase_vca_effective_state,
+    discover_cubase_folder_vcas,
     normalize_cubase_gain_mode,
     resolve_cubase_track_staging,
     resolve_cubase_track_strip,
@@ -87,6 +93,9 @@ from .cubase_writer import (
     rgb_hex_to_argb_u32,
     stage_cubase_wav,
 )
+from .daw_topology_extractors import _cpr_walk_folder_specs, extract_cubase_snapshot_from_session
+from .project_io import DestinationCheckSpec, canonical_project_path, validate_project_destination
+from .template_topology import evaluate_template_topology
 
 log = logging.getLogger(__name__)
 
@@ -130,6 +139,7 @@ class _PlacedCubaseTrack:
     rec: _CubaseLeafRecord
     clips_created: int
     channel_index: int | None = None
+    track_index: int | None = None
 
 
 @dataclass
@@ -142,12 +152,6 @@ class _CubaseMediaContext:
     clip_warnings: list[tuple[str, float]]
     project_bd: int = 24
     project_is_float: bool = False
-
-
-def _path_is_same_or_inside(child: Path, parent: Path) -> bool:
-    c = Path(os.path.normcase(os.path.realpath(str(child))))
-    p = Path(os.path.normcase(os.path.realpath(str(parent))))
-    return c == p or c.is_relative_to(p)
 
 
 _RESERVED_BLANK_NAMES_CF: frozenset[str] = frozenset({
@@ -392,13 +396,14 @@ class CubaseDawProcessor(DawProcessor):
         ignore_cache: bool = False,
     ) -> SessionContext:
         del ignore_cache
+        prev = session.daw_state.get(self.id, {})
+        prev_assigned = frozenset((prev.get("assignments") or {}).values())
         if self._is_blank_project:
             folders = _blank_project_folders(session)
         else:
             sess = CprSession.open(self._template_path, allow_legacy=False)
-            folders = collect_cubase_assignable_folders(sess)
+            folders = collect_cubase_assignable_folders(sess, preserve_bus_ids=prev_assigned)
 
-        prev = session.daw_state.get(self.id, {})
         valid_ids = {f["id"] for f in folders}
         assignments = {eid: fid for eid, fid in (prev.get("assignments") or {}).items() if fid in valid_ids}
         old_order = prev.get("track_order") or {}
@@ -413,6 +418,8 @@ class CubaseDawProcessor(DawProcessor):
             new_state["track_order"] = track_order
         if isinstance(prev.get("bus_fader_overrides"), dict) and prev["bus_fader_overrides"]:
             new_state["bus_fader_overrides"] = dict(prev["bus_fader_overrides"])
+        if isinstance(prev.get("bus_outlier_overrides"), dict) and prev["bus_outlier_overrides"]:
+            new_state["bus_outlier_overrides"] = dict(prev["bus_outlier_overrides"])
         if isinstance(prev.get("strip_overrides"), dict) and prev["strip_overrides"]:
             new_state["strip_overrides"] = dict(prev["strip_overrides"])
         session.daw_state[self.id] = dict(new_state)
@@ -448,6 +455,7 @@ class CubaseDawProcessor(DawProcessor):
         cfg = session.config or {}
         s_state = session.daw_state.get(self.id, {})
         overrides = s_state.get("bus_fader_overrides")
+        bus_out_ovr = s_state.get("bus_outlier_overrides")
         raw_method = cfg.get("cubase_track_gain_method")
         if raw_method is None:
             raw_method = cfg.get("cubase_gain_mode")
@@ -462,8 +470,10 @@ class CubaseDawProcessor(DawProcessor):
             auto_route_folders=bool(cfg.get("cubase_auto_route_folders", True)),
             remove_empty_folders=bool(cfg.get("cubase_remove_empty_folders", True)),
             apply_track_colors=bool(cfg.get("cubase_apply_track_colors", True)),
+            link_template_vcas=bool(cfg.get("cubase_link_template_vcas", True)),
             fader_ceiling_db=float(self.fader_ceiling_db),
             bus_fader_overrides=dict(overrides) if isinstance(overrides, dict) else None,
+            bus_outlier_overrides=dict(bus_out_ovr) if isinstance(bus_out_ovr, dict) else None,
         )
 
     def _effective_strip_settings(
@@ -655,7 +665,7 @@ class CubaseDawProcessor(DawProcessor):
                 tracks.append(MixerTrack(
                     name=safe_fname, track_type="RoutingFolder", format="Stereo", index=idx,
                     input_bus=bid, input_is_bus=True, output_bus=CUBASE_MAIN_BUS_ID,
-                    volume_db=0.0, slot_a_trim=None,
+                    volume_db=0.0, slot_a_trim=donor if opts.apply_trim_gain else None,
                 ))
                 idx += 1
             fmt = "Stereo" if (rec.out_tc.channels and rec.out_tc.channels >= 2) else "Mono"
@@ -674,10 +684,45 @@ class CubaseDawProcessor(DawProcessor):
         rates, _fmts = self._record_audio_formats(records)
         eff_sr = resolve_target_cubase_samplerate(rates, template_sr=48000, has_existing_audio=False)
         dmap = {"Mono": donor, "Stereo": donor} if opts.apply_trim_gain else None
+        policy = cubase_trim_policy(apply_trim_gain=opts.apply_trim_gain)
         return CubaseMixerMap(
-            mixer=MixerSession(sample_rate=eff_sr, tracks=tuple(tracks), donor_trim_by_format=dmap),
+            mixer=MixerSession(
+                sample_rate=eff_sr,
+                tracks=tuple(tracks),
+                donor_trim_by_format=dmap,
+                trim_policy=policy,
+            ),
             pan_law_db=CUBASE_DEFAULT_PAN_LAW_DB,
         )
+
+    def _prune_preview_tracks(
+        self,
+        tracks: list[MixerTrack],
+        sess: CprSession,
+        mmap: CubaseMixerMap,
+        records: list[_CubaseLeafRecord],
+        opts: CubaseStageOptions,
+    ) -> list[MixerTrack]:
+        snap = extract_cubase_snapshot_from_session(sess, self._template_path)
+        assignments = {rec.entry_id: rec.folder_id for rec in records}
+        topo = evaluate_template_topology(
+            snap,
+            assignments,
+            cleanup_enabled=True,
+            auto_route_enabled=opts.auto_route_folders,
+            link_template_vcas=opts.link_template_vcas,
+        )
+        dropped_nids = {nid for nid, plan in topo.plans_by_id.items() if plan.fate in ("pruned_empty", "pruned_orphan")}
+        if not dropped_nids:
+            return tracks
+        _specs, ch_idx_to_fid = _cpr_walk_folder_specs(sess)
+        kept: list[MixerTrack] = []
+        for mt in tracks:
+            ch_idx = mmap.channel_index_by_name.get(mt.name)
+            nid = ch_idx_to_fid.get(ch_idx, f"group:{ch_idx}") if ch_idx is not None else None
+            if nid not in dropped_nids:
+                kept.append(mt)
+        return kept
 
     def _build_template_preview_map(
         self,
@@ -692,16 +737,31 @@ class CubaseDawProcessor(DawProcessor):
             rates, template_sr=tpl_sr, has_existing_audio=cpr_has_existing_audio(sess)
         )
         mmap = cubase_to_mixer_session(sess, sample_rate=eff_sr, apply_trim_gain=opts.apply_trim_gain)
+        vca_bindings = (
+            discover_cubase_folder_vcas(sess, auto_route_folders=opts.auto_route_folders)
+            if opts.link_template_vcas
+            else {}
+        )
+        vca_chain = _compute_cubase_vca_chain_state(sess) if vca_bindings else {}
         tracks = list(mmap.mixer.tracks)
+        if opts.remove_empty_folders:
+            tracks = self._prune_preview_tracks(tracks, sess, mmap, records, opts)
         idx = len(tracks)
         for rec in records:
             target_name = mmap.folder_id_to_track_name.get(rec.folder_id) if opts.auto_route_folders else None
             out_bus = mmap.bus_id_by_track_name.get(target_name) if target_name else CUBASE_MAIN_BUS_ID
+            vca_bind = vca_bindings.get(rec.folder_id)
+            vca_off, vca_mut = (
+                cubase_vca_effective_state(sess, vca_bind.vca_channel_index, vca_chain_state=vca_chain)
+                if vca_bind is not None
+                else (0.0, False)
+            )
             fmt = "Stereo" if (rec.out_tc.channels and rec.out_tc.channels >= 2) else "Mono"
             tracks.append(MixerTrack(
                 name=rec.track_name, track_type="Audio", format=fmt, index=idx,
                 input_bus=None, input_is_bus=False, output_bus=out_bus or CUBASE_MAIN_BUS_ID,
                 parent_folder=rec.folder_name, volume_db=rec.plan.fader_db,
+                is_muted=vca_mut, vca_offset_db=vca_off,
                 pan_left=0.0 if fmt == "Mono" else None,
             ))
             idx += 1
@@ -746,8 +806,10 @@ class CubaseDawProcessor(DawProcessor):
             r.track_name.lower(): (r.plan.clip_gain_db, r.plan.fader_db, r.plan.baked_gain_db, r.plan.trim_gain_db)
             for r in records
         }
+        leaf_tracks = {r.track_name: r.out_tc for r in records}
         return run_cubase_signal_flow(
-            mmap, session, leaf_entries, leaf_gains, opts, progress_cb=progress_cb, cancel_cb=cancel_cb
+            mmap, session, leaf_entries, leaf_gains, opts,
+            leaf_tracks=leaf_tracks, progress_cb=progress_cb, cancel_cb=cancel_cb,
         )
 
     # ── Project Building, Template Patching & Bus Convergence ──────────
@@ -801,11 +863,17 @@ class CubaseDawProcessor(DawProcessor):
             key = (ch.name or "").strip().lower()
             if key:
                 by_name.setdefault(key, deque()).append(ch.index)
+        track_idx_by_ch = {
+            trk.channel_index: t_idx
+            for t_idx, trk in enumerate(sess.tracks)
+            if trk.track_type == "audio" and trk.channel_index is not None
+        }
         out: list[_PlacedCubaseTrack] = []
         for item in placed:
             cands = by_name.get(item.rec.track_name.strip().lower())
             idx = cands.popleft() if cands else None
-            out.append(replace(item, channel_index=idx))
+            t_idx = track_idx_by_ch.get(idx) if idx is not None else None
+            out.append(replace(item, channel_index=idx, track_index=t_idx))
         return out, sess
 
     @staticmethod
@@ -918,8 +986,8 @@ class CubaseDawProcessor(DawProcessor):
             bpm=120.0,
             pan_law_code=6,
             project_name=final_cpr_path.name,
-            project_dir=str(final_cpr_path.parent.resolve(strict=False)),
-            audio_dir=media.final_audio_dir.resolve(strict=False),
+            project_dir=str(canonical_project_path(final_cpr_path.parent)),
+            audio_dir=canonical_project_path(final_cpr_path.parent, "Audio"),
             copy_audio_files=False,
             colors=palette,
             folders=tuple(folder_reqs),
@@ -1010,25 +1078,34 @@ class CubaseDawProcessor(DawProcessor):
             ))
         return prune_res.output_bytes
 
-    def _patch_template_cpr_bytes(
+    @staticmethod
+    def _record_vca_link_commands(
+        vca_members: Mapping[tuple[str, str, str], list[str]],
+        results: list[DawCommandResult],
+    ) -> None:
+        for (folder_name, vca_name, vca_group), members in vca_members.items():
+            results.append(DawCommandResult(
+                DawCommand("link_vca", vca_name, {"folder": folder_name, "vca_group": vca_group, "members": members}),
+                True,
+            ))
+
+    def _build_template_track_requests(
         self,
         tpl_sess: CprSession,
         records: list[_CubaseLeafRecord],
         opts: CubaseStageOptions,
         media: _CubaseMediaContext,
-        *,
-        final_cpr_path: Path,
         results: list[DawCommandResult],
         progress: StageProgress | None = None,
-    ) -> tuple[bytes, list[_PlacedCubaseTrack], CprSession]:
-        existing_bus_uids = {ch.bus_uid for ch in tpl_sess.channels if ch.bus_uid is not None}
-        existing_id_strings = {ch.id_string for ch in tpl_sess.channels if ch.id_string}
-        base_bytes = self._maybe_patch_template_settings(
-            tpl_sess, Path(self._template_path).read_bytes(), media, final_cpr_path, results
+    ) -> tuple[list[OfflineAudioTrackRequest], list[_PlacedCubaseTrack]]:
+        vca_bindings: dict[str, CubaseFolderVcaBinding] = (
+            discover_cubase_folder_vcas(tpl_sess, auto_route_folders=opts.auto_route_folders)
+            if opts.link_template_vcas
+            else {}
         )
-        self._copy_existing_template_audio(tpl_sess, self._template_path, media)
         track_reqs: list[OfflineAudioTrackRequest] = []
         placed: list[_PlacedCubaseTrack] = []
+        vca_members: dict[tuple[str, str, str], list[str]] = {}
         total_rec = max(1, len(records))
         for idx, rec in enumerate(records):
             if progress is not None:
@@ -1050,6 +1127,7 @@ class CubaseDawProcessor(DawProcessor):
                 if opts.apply_track_colors
                 else None
             )
+            vca_bind = vca_bindings.get(rec.folder_id)
             track_reqs.append(OfflineAudioTrackRequest(
                 name=rec.track_name,
                 channels=ch_cnt,
@@ -1058,21 +1136,47 @@ class CubaseDawProcessor(DawProcessor):
                 volume_db=clamp_cubase_fader_db(rec.plan.fader_db, ceiling_db=opts.fader_ceiling_db),
                 pre_gain_db=self._leaf_pre_gain_db(rec, opts),
                 color_index=cidx,
+                vca_group=vca_bind.vca_group if vca_bind is not None else None,
                 events=events,
             ))
+            if vca_bind is not None:
+                vca_members.setdefault((rec.folder_name, vca_bind.vca_name, vca_bind.vca_group), []).append(rec.track_name)
             placed.append(_PlacedCubaseTrack(rec=rec, clips_created=len(events)))
+        self._record_vca_link_commands(vca_members, results)
+        return track_reqs, placed
 
+    def _patch_template_cpr_bytes(
+        self,
+        tpl_sess: CprSession,
+        records: list[_CubaseLeafRecord],
+        opts: CubaseStageOptions,
+        media: _CubaseMediaContext,
+        *,
+        final_cpr_path: Path,
+        results: list[DawCommandResult],
+        progress: StageProgress | None = None,
+    ) -> tuple[bytes, list[_PlacedCubaseTrack], CprSession]:
+        existing_bus_uids = {ch.bus_uid for ch in tpl_sess.channels if ch.bus_uid is not None}
+        existing_id_strings = {ch.id_string for ch in tpl_sess.channels if ch.id_string}
+        base_bytes = self._maybe_patch_template_settings(
+            tpl_sess, Path(self._template_path).read_bytes(), media, final_cpr_path, results
+        )
+        self._copy_existing_template_audio(tpl_sess, self._template_path, media)
+        track_reqs, placed = self._build_template_track_requests(
+            tpl_sess, records, opts, media, results, progress=progress,
+        )
         if progress is not None:
             progress.emit(0.55, f"Injecting {len(track_reqs)} tracks into Cubase / Nuendo project\u2026")
         req = OfflineCprWriteRequest(
             template_bytes=base_bytes,
             project_name=final_cpr_path.name,
-            project_dir=str(final_cpr_path.parent.resolve(strict=False)),
-            audio_dir=media.final_audio_dir.resolve(strict=False),
+            project_dir=str(canonical_project_path(final_cpr_path.parent)),
+            audio_dir=canonical_project_path(final_cpr_path.parent, "Audio"),
             copy_audio_files=False,
             tracks=tuple(track_reqs),
             initial_view=None,
             deselect_tracks=True,
+            folder_insert_position="before_vca",
         )
         cpr_bytes, _res = build_offline_cpr_bytes(req)
         if opts.remove_empty_folders:
@@ -1081,6 +1185,39 @@ class CubaseDawProcessor(DawProcessor):
             progress.emit(0.65, "Indexing mixer channels\u2026")
         bound, sess = self._bind_placed_channel_indices(cpr_bytes, placed, existing_bus_uids, existing_id_strings)
         return cpr_bytes, bound, sess
+
+    @staticmethod
+    def _collect_leaf_updates(
+        placed: list[_PlacedCubaseTrack],
+        placed_mname: Mapping[str, str],
+        channel_index_by_name: Mapping[str, int],
+        graph: SignalFlowGraph,
+        opts: CubaseStageOptions,
+    ) -> tuple[dict[int, float], dict[int, float], list[tuple[str, int | None, int, float]], dict[str, float]]:
+        faders: dict[int, float] = {}
+        trims: dict[int, float] = {}
+        ev_gains: list[tuple[str, int | None, int, float]] = []
+        final_faders: dict[str, float] = {}
+        is_v13 = graph.solver_mode == "v13"
+        allow_conv = opts.gain_mode in (GAIN_MODE_TRIM_AND_FADER, GAIN_MODE_CLIP_AND_FADER)
+        for item in placed:
+            rec = item.rec
+            mname = placed_mname.get(rec.entry_id, rec.track_name)
+            node = graph.nodes.get(mname)
+            ch_idx = item.channel_index if item.channel_index is not None else channel_index_by_name.get(mname)
+            eps = 1e-4 if (is_v13 and allow_conv and abs(rec.plan.baked_gain_db) < 1e-9) else 0.05
+            if node is not None and is_v13 and allow_conv:
+                if opts.insert_track_trim and opts.apply_trim_gain and ch_idx is not None and abs(node.leaf_trim_db - rec.plan.trim_gain_db) >= eps:
+                    trims[ch_idx] = node.leaf_trim_db
+                elif (not opts.insert_track_trim) and abs(rec.plan.baked_gain_db) < 1e-9 and abs(node.clip_gain_db - rec.plan.clip_gain_db) >= eps and item.clips_created > 0:
+                    ev_gains.append((rec.track_name, item.track_index, item.clips_created, node.clip_gain_db))
+            if node is not None and abs(node.recommended_fader_db - rec.plan.fader_db) >= eps:
+                if ch_idx is not None:
+                    faders[ch_idx] = node.recommended_fader_db
+                final_faders[rec.entry_id] = node.recommended_fader_db
+            else:
+                final_faders[rec.entry_id] = rec.plan.fader_db
+        return faders, trims, ev_gains, final_faders
 
     def _apply_bus_staging_and_convergence(
         self,
@@ -1098,12 +1235,11 @@ class CubaseDawProcessor(DawProcessor):
         mmap = cubase_to_mixer_session(sess, sample_rate=project_sr, apply_trim_gain=opts.apply_trim_gain)
         leaf_entries: dict[str, tuple[str, TrackStagingPlan]] = {}
         leaf_gains: dict[str, tuple[float, float, float, float]] = {}
+        leaf_tracks: dict[str, TrackContext] = {}
         placed_mname: dict[str, str] = {}
         for item in placed:
             mname = (
-                mmap.channel_name_by_index.get(item.channel_index)
-                if item.channel_index is not None
-                else None
+                mmap.channel_name_by_index.get(item.channel_index) if item.channel_index is not None else None
             ) or item.rec.track_name
             placed_mname[item.rec.entry_id] = mname
             if item.clips_created <= 0:
@@ -1114,23 +1250,15 @@ class CubaseDawProcessor(DawProcessor):
                 item.rec.plan.clip_gain_db, item.rec.plan.fader_db,
                 item.rec.plan.baked_gain_db, item.rec.plan.trim_gain_db,
             )
-
+            leaf_tracks[mname] = item.rec.out_tc
         sf_cb = progress.sub_callback(0.68, 0.88, prefix="Computing Signal Flow: ") if progress is not None else None
-        graph = run_cubase_signal_flow(mmap, session, leaf_entries, leaf_gains, opts, progress_cb=sf_cb)
-        leaf_fader_updates: dict[int, float] = {}
-        final_faders: dict[str, float] = {}
-        for item in placed:
-            rec = item.rec
-            mname = placed_mname.get(rec.entry_id, rec.track_name)
-            node = graph.nodes.get(mname)
-            if node is not None and abs(node.recommended_fader_db - rec.plan.fader_db) >= 0.05:
-                ch_idx = item.channel_index if item.channel_index is not None else mmap.channel_index_by_name.get(mname)
-                if ch_idx is not None:
-                    leaf_fader_updates[ch_idx] = node.recommended_fader_db
-                final_faders[rec.entry_id] = node.recommended_fader_db
-            else:
-                final_faders[rec.entry_id] = rec.plan.fader_db
-
+        graph = run_cubase_signal_flow(
+            mmap, session, leaf_entries, leaf_gains, opts,
+            leaf_tracks=leaf_tracks, strict_slot_a=True, progress_cb=sf_cb,
+        )
+        leaf_fader_updates, leaf_trim_updates, leaf_event_gains, final_faders = self._collect_leaf_updates(
+            placed, placed_mname, mmap.channel_index_by_name, graph, opts,
+        )
         if progress is not None:
             progress.emit(0.89, "Applying bus Pre-Gain and fader staging\u2026")
         current_channels = {ch.index: (ch.pre_gain_db, ch.volume_db) for ch in sess.channels}
@@ -1141,6 +1269,8 @@ class CubaseDawProcessor(DawProcessor):
             recommended_trims=graph.recommended_slot_a_trims(),
             recommended_faders=graph.recommended_bus_faders(),
             leaf_fader_updates=leaf_fader_updates,
+            leaf_trim_updates=leaf_trim_updates,
+            leaf_event_gains=leaf_event_gains,
             apply_trim_gain=opts.apply_trim_gain,
             fader_ceiling_db=opts.fader_ceiling_db,
             current_channels=current_channels,
@@ -1160,21 +1290,33 @@ class CubaseDawProcessor(DawProcessor):
 
     # ── Transfer Execution (Atomic <Project>/<Project>.cpr + Audio/) ───
 
-    def _validate_transfer_output_path(self, dest_cpr: Path) -> str | None:
-        dest_dir = dest_cpr.parent
-        dest_dir_res = dest_dir.resolve(strict=False)
-        if dest_dir_res == dest_dir_res.parent:
-            return "Choose a project subfolder (not a filesystem root) for the Cubase / Nuendo project."
-        if dest_dir.is_file() or (dest_dir.is_symlink() and not dest_dir.is_dir()):
-            return f"Output Cubase / Nuendo project folder path is an existing file: {dest_dir}"
-        if not self._is_blank_project and self._template_path:
-            tpl_path = Path(self._template_path)
-            if _path_is_same_or_inside(tpl_path, dest_cpr) or _path_is_same_or_inside(tpl_path, dest_dir):
-                return (
-                    "Choose a separate output project folder outside the template directory to "
-                    "preserve the Cubase / Nuendo .cpr template."
-                )
-        return None
+    def _normalize_output_cpr_path(self, session: SessionContext, output_path: str) -> Path:
+        dest_cpr = Path(output_path)
+        if dest_cpr.suffix.lower() != ".cpr":
+            stem = self._safe_project_stem(session)
+            dest_cpr = dest_cpr / stem / f"{stem}.cpr"
+        return dest_cpr
+
+    def validate_output_destination(
+        self,
+        session: SessionContext,
+        output_path: str,
+        *,
+        replace_existing: bool = True,
+    ) -> str | None:
+        if not (output_path or "").strip():
+            return None
+        dest_cpr = self._normalize_output_cpr_path(session, output_path)
+        return validate_project_destination(DestinationCheckSpec(
+            output_path=dest_cpr,
+            project_root=dest_cpr.parent,
+            output_kind="folder",
+            daw_label="Cubase / Nuendo",
+            template_path=self._template_path,
+            is_blank_project=self._is_blank_project,
+            replace_existing=replace_existing,
+            session=session,
+        ))
 
     def transfer(
         self,
@@ -1186,11 +1328,9 @@ class CubaseDawProcessor(DawProcessor):
         del close_when_done
         if not session.daw_state.get(self.id, {}).get("assignments"):
             return []
-        dest_cpr = Path(output_path)
-        if dest_cpr.suffix.lower() != ".cpr":
-            stem = self._safe_project_stem(session)
-            dest_cpr = dest_cpr / stem / f"{stem}.cpr"
-        err_msg = self._validate_transfer_output_path(dest_cpr)
+        dest_cpr = self._normalize_output_cpr_path(session, output_path)
+        replace_existing = not session.config.get("_batch_transfer", False)
+        err_msg = self.validate_output_destination(session, str(dest_cpr), replace_existing=replace_existing)
         if err_msg:
             return [DawCommandResult(DawCommand("save_project", str(dest_cpr), {}), False, err_msg)]
         opts = self._stage_options_from_session(session)
@@ -1202,9 +1342,6 @@ class CubaseDawProcessor(DawProcessor):
         try:
             dest_dir.parent.mkdir(parents=True, exist_ok=True)
             tmp_root = Path(tempfile.mkdtemp(prefix=f".{dest_dir.name}.sp_stage_", dir=str(dest_dir.parent)))
-            replace_existing = not session.config.get("_batch_transfer", False)
-            if not replace_existing and (dest_dir.exists() or dest_dir.is_symlink()):
-                raise FileExistsError(f"Output Cubase / Nuendo project already exists: {dest_dir}")
             graph, placed, final_faders, clip_warnings = self._execute_staged_transfer(
                 session, opts, dest_cpr, tmp_root, results,
                 replace_existing=replace_existing, progress=progress,
@@ -1213,8 +1350,14 @@ class CubaseDawProcessor(DawProcessor):
                 session.daw_command_log.extend(results)
                 return results
             if graph is not None:
-                session.daw_state.setdefault(self.id, {})["signal_flow"] = graph.to_dict()
-            self._append_transfer_results(results, placed, final_faders, clip_warnings, str(dest_cpr))
+                sf_dict = graph.to_dict()
+                from .export_readback import attach_export_readback_to_signal_flow
+
+                attach_export_readback_to_signal_flow(
+                    "cubase", str(dest_cpr), sf_dict, leaf_uses_trim=(opts.insert_track_trim and opts.apply_trim_gain),
+                )
+                session.daw_state.setdefault(self.id, {})["signal_flow"] = sf_dict
+            self._append_transfer_results(results, placed, final_faders, clip_warnings, str(dest_cpr), graph=graph, opts=opts)
             progress.emit(1.0, f"Saved {dest_cpr.name}")
         except Exception as exc:
             for r in results:
@@ -1310,7 +1453,12 @@ class CubaseDawProcessor(DawProcessor):
         final_faders: Mapping[str, float],
         clip_warnings: list[tuple[str, float]],
         output_path: str,
+        *,
+        graph: SignalFlowGraph | None = None,
+        opts: CubaseStageOptions | None = None,
     ) -> None:
+        is_v13 = graph is not None and graph.solver_mode == "v13"
+        uses_trim = bool(opts is not None and opts.insert_track_trim and opts.apply_trim_gain)
         for item in placed:
             rec = item.rec
             fader_out = final_faders.get(rec.entry_id, rec.plan.fader_db)
@@ -1318,9 +1466,15 @@ class CubaseDawProcessor(DawProcessor):
                 DawCommand("add_track", rec.entry_id, {"folder": rec.folder_name, "fader_db": fader_out}),
                 True,
             ))
-            if abs(rec.plan.clip_gain_db) >= 0.05:
+            nd = graph.nodes.get(rec.track_name) if (is_v13 and graph is not None) else None
+            cg_val = (
+                nd.clip_gain_db
+                if (nd is not None and not uses_trim and abs(rec.plan.baked_gain_db) < 1e-9)
+                else rec.plan.clip_gain_db
+            )
+            if abs(cg_val) >= 0.05:
                 results.append(DawCommandResult(
-                    DawCommand("set_clip_gain", rec.track_name, {"clip_gain_db": round(rec.plan.clip_gain_db, 2)}),
+                    DawCommand("set_clip_gain", rec.track_name, {"clip_gain_db": round(cg_val, 2)}),
                     True,
                 ))
             if rec.strip_res is not None:

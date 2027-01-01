@@ -22,7 +22,7 @@ import os
 import sys
 from logging.handlers import RotatingFileHandler
 
-from .config import get_app_dir
+from .paths import get_app_dir
 
 LOG_FILENAME = "sessionprep.log"
 _MAX_BYTES = 1 * 1024 * 1024  # 1 MB

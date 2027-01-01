@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal, Slot
 
 from sessionpreplib.mix_bands import NEUTRAL_MIX_BANDS, MixBandState, prepare_mix_band_coeffs
-from sessionpreplib.monitor import MonitorPlayback
+
+if TYPE_CHECKING:
+    from sessionpreplib.monitor import MonitorPlayback
 
 
 class _LazySoundDevice:
@@ -97,6 +99,8 @@ class PlaybackController(QObject):
         if audio_data is None or not audio_data.size:
             return
         prepare_mix_band_coeffs(samplerate)
+        from sessionpreplib.monitor import MonitorPlayback
+
         try:
             monitor = MonitorPlayback(
                 audio_data,

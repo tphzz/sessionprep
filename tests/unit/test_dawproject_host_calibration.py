@@ -110,8 +110,10 @@ def test_vst3_synthesizers_roundtrip_and_hybrid_donor_resolution():
         with pytest.raises(ValueError):
             synthesize_protility_vstpreset(bad)
 
-    # Hybrid rule: Auto stays donor-only; explicit TrackControl/Protility synthesize when template has no donors
-    assert resolve_vst3_trim_donor((), "Stereo", require_calibrated=True, preferred_plugin_id="auto") is None
+    # Unified Q3 rule: Auto falls back to synthesized calibrated TrackControl when template has no donors
+    assert resolve_vst3_trim_donor((), "Stereo", require_calibrated=True, preferred_plugin_id="auto", allow_synthesize=False) is None
+    synth_auto = resolve_vst3_trim_donor((), "Stereo", require_calibrated=True, preferred_plugin_id="auto")
+    assert synth_auto is not None and synth_auto.plugin_id == "trackcontrol" and synth_auto.is_calibrated
     synth_tc = resolve_vst3_trim_donor((), "Mono", require_calibrated=True, preferred_plugin_id="trackcontrol")
     synth_pr = resolve_vst3_trim_donor((), "Stereo", require_calibrated=True, preferred_plugin_id="protility")
     assert synth_tc is not None and synth_tc.plugin_id == "trackcontrol" and synth_tc.is_calibrated
@@ -232,7 +234,7 @@ def test_dawproject_clip_gain_modes_emit_xsd_valid_points_and_cubase_audit_warni
         gain_mode=GAIN_MODE_CLIP_AND_FADER, insert_track_trim=False, apply_trim_gain=False,
     )
     assert graph.nodes["Lead"].clip_gain_db == pytest.approx(6.0)
-    assert graph.nodes["Lead"].recommended_fader_db == pytest.approx(-6.0)
+    assert graph.nodes["Lead"].recommended_fader_db == pytest.approx(0.0)
     assert graph.balance_validation["converged"] is True
 
     out = tmp_path / "ClipGainStripped.dawproject"
@@ -247,7 +249,7 @@ def test_dawproject_clip_gain_modes_emit_xsd_valid_points_and_cubase_audit_warni
         trk = root.find(".//Track[@id='f_vox']/Track")
         assert trk is not None
         vol = trk.find("Channel/Volume")
-        assert float(vol.get("value")) == pytest.approx(10.0 ** (-6.0 / 20.0), rel=1e-4)
+        assert float(vol.get("value")) == pytest.approx(1.0, rel=1e-4)
         outer_clips = root.findall(f".//Lanes[@track='{trk.get('id')}']/Clips/Clip")
         assert len(outer_clips) == 2  # post_gain saw +6 dB Clip Gain -> 2 bursts kept!
         for oc in outer_clips:

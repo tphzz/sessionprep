@@ -14,6 +14,7 @@ from sessionpreplib.config import (
     migrate_legacy_config,
     migrate_legacy_overrides,
 )
+from sessionpreplib.daw_processors.ardour_signal_flow import resolve_ardour_track_staging
 from sessionpreplib.daw_processors.cubase_signal_flow import resolve_cubase_track_staging
 from sessionpreplib.daw_processors.dawproject_signal_flow import resolve_dawproject_track_staging
 from sessionpreplib.daw_processors.logic_signal_flow import resolve_logic_track_staging
@@ -82,8 +83,8 @@ def _make_track(tmp_path: Path, gain_db: float = 6.0, *, baked_fader_db: float =
     return tc
 
 
-def test_two_axis_matrix_session_policy_strictly_governs_all_six_daws(tmp_path: Path) -> None:
-    """Session Gain Staging (Preserve Mix / Unity / Off) strictly leads over Track Gain Method across all 6 DAWs."""
+def test_two_axis_matrix_session_policy_strictly_governs_all_seven_daws(tmp_path: Path) -> None:
+    """Session Gain Staging (Preserve Mix / Unity / Off) strictly leads over Track Gain Method across all 7 DAWs."""
     tc = _make_track(tmp_path, gain_db=6.0)
     cfg = default_config()
 
@@ -121,6 +122,7 @@ def test_two_axis_matrix_session_policy_strictly_governs_all_six_daws(tmp_path: 
             resolve_logic_track_staging,
             resolve_studiopro_track_staging,
             resolve_cubase_track_staging,
+            resolve_ardour_track_staging,
         ):
             r_clip = resolver(sess, tc, gain_mode="clip_gain", apply_trim_gain=True)
             assert r_clip.clip_gain_db == pytest.approx(exp_pre)
@@ -321,16 +323,21 @@ def test_phase2_session_config_header_live_sync_wrap_and_hidden_default_row(qapp
         page = cfg_ctrl.page
         header = cfg_ctrl.header_widget
 
-        # Session-local Analysis hides default_gain_staging_mode and titles the card "DAW Mix Headroom"
+        # Session-local Analysis keeps pure measurement keys; Gain Staging hides default_gain_staging_mode
         analysis_keys = [k for k, _w in cfg_ctrl.session_widgets["analysis"]]
         assert "default_gain_staging_mode" not in analysis_keys
-        assert "fader_headroom_db" in analysis_keys
-        analysis_scroll = cfg_ctrl.session_stack.widget(
-            cfg_ctrl.session_page_index[id(cfg_ctrl.session_tree.topLevelItem(0))]
+        assert "fader_headroom_db" not in analysis_keys
+        gs_keys = [k for k, _w in cfg_ctrl.session_widgets["gain_staging"]]
+        assert "default_gain_staging_mode" not in gs_keys
+        assert "fader_headroom_db" in gs_keys
+        assert "fader_post_headroom_enabled" in gs_keys
+        assert "fader_post_max_peak_db" in gs_keys
+        gs_scroll = cfg_ctrl.session_stack.widget(
+            cfg_ctrl.session_page_index[id(cfg_ctrl.session_tree.topLevelItem(1))]
         )
-        headroom_card = analysis_scroll.widget()._section_cards["DAW Mix Headroom"]
+        headroom_card = gs_scroll.widget()._section_cards["Post-Fader Placement & Headroom"]
         card_titles = [lbl.text() for lbl in headroom_card.findChildren(QLabel)]
-        assert "DAW Mix Headroom" in card_titles
+        assert "Post-Fader Placement & Headroom" in card_titles
         assert "Default Gain Staging & Headroom" not in card_titles
 
         # Live two-way sync between Phase 2 header, Phase 1 selector, and WorkspaceState with zero dirty overrides
@@ -363,13 +370,13 @@ def test_phase2_session_config_header_live_sync_wrap_and_hidden_default_row(qapp
 
 
 def test_preferences_daw_matrix_and_live_default_gain_staging_preview_reactivity(qapp) -> None:
-    """Preferences shows Pro Tools info row, 2-choice methods on 5 DAWs, and live-updates all 6 previews from Analysis."""
+    """Preferences shows Pro Tools info row, 2-choice methods on 6 DAWs, and live-updates all 7 previews from Gain Staging."""
     cfg = build_defaults()
-    dlg = PreferencesDialog(cfg, initial_preset_section="analysis")
+    dlg = PreferencesDialog(cfg, initial_preset_section="gain_staging")
     try:
-        # Analysis shows Default Gain Staging above Fader headroom in "Default Gain Staging & Headroom" card
-        analysis_fields = dict(dlg._cfg_widgets["analysis"])
-        default_gs_combo = analysis_fields["default_gain_staging_mode"]
+        # Gain Staging shows Default Gain Staging in "Post-Fader Placement & Headroom" card
+        gs_fields = dict(dlg._cfg_widgets["gain_staging"])
+        default_gs_combo = gs_fields["default_gain_staging_mode"]
         assert isinstance(default_gs_combo, QComboBox)
         assert [default_gs_combo.itemData(i) for i in range(default_gs_combo.count())] == [
             GAIN_STAGING_PRESERVE_MIX,
@@ -377,18 +384,23 @@ def test_preferences_daw_matrix_and_live_default_gain_staging_preview_reactivity
             GAIN_STAGING_OFF,
         ]
 
-        # Pro Tools has no gain_mode combo and shows the read-only Track Gain Stage info row
+        # Pro Tools has no editable gain_mode combo and shows the locked Track Gain Method Fusion row
         pt_fields = dict(dlg._cfg_widgets["daw_processors.protools"])
         assert "protools_gain_mode" not in pt_fields
         pt_page = dlg._preset_stack.widget(
             dlg._preset_page_index[id(dlg._preset_items["daw_processors.protools"])]
         ).widget()
         pt_texts = [lbl.text() for lbl in pt_page.findChildren(QLabel)]
-        assert "Track Gain Stage" in pt_texts
-        assert any("Native Clip Gain" in t for t in pt_texts)
+        assert any("Track Gain Method" in t for t in pt_texts)
+        assert "Fixed" in pt_texts
+        locked_combos = [
+            cb for cb in pt_page.findChildren(QComboBox)
+            if cb.property("lockedFixed") and cb.currentText() == "Clip Gain (Native)"
+        ]
+        assert len(locked_combos) == 1 and not locked_combos[0].isEnabled()
 
-        # Other 5 DAWs expose crisp 2-choice *_track_gain_method with zero *_insert_track_trim checkboxes
-        for daw_id in ("dawproject", "reaper", "logic", "studiopro", "cubase"):
+        # Other 6 DAWs expose crisp 2-choice *_track_gain_method with zero *_insert_track_trim checkboxes
+        for daw_id in ("dawproject", "reaper", "logic", "studiopro", "cubase", "ardour"):
             fields = dict(dlg._cfg_widgets[f"daw_processors.{daw_id}"])
             assert f"{daw_id}_gain_mode" not in fields
             assert f"{daw_id}_insert_track_trim" not in fields
@@ -397,8 +409,8 @@ def test_preferences_daw_matrix_and_live_default_gain_staging_preview_reactivity
             assert combo.count() == 2
             assert {combo.itemData(0), combo.itemData(1)} == {TRACK_GAIN_METHOD_CLIP, TRACK_GAIN_METHOD_TRIM}
 
-        # Changing Default Gain Staging on Analysis immediately updates all 6 DAW Signal Chain Previews
-        assert len(dlg._preset_signal_chain_previews) == 6
+        # Changing Default Gain Staging on Analysis immediately updates all 7 DAW Signal Chain Previews
+        assert len(dlg._preset_signal_chain_previews) == 7
         default_gs_combo.setCurrentIndex(default_gs_combo.findData(GAIN_STAGING_UNITY))
         qapp.processEvents()
         for prev in dlg._preset_signal_chain_previews:

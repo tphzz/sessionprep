@@ -18,7 +18,7 @@ from collections.abc import Collection
 
 import numpy as np
 
-from .gain_staging import apply_group_gains
+from .gain_staging import apply_group_gains, sync_output_track_gain_state
 from .processors.peak_capped_rms import update_post_gain_metrics
 from .models import (
     ConfigError,
@@ -403,10 +403,17 @@ class Pipeline:
 
         session.processors = list(self.audio_processors)
         self._emit("session.group_gains_start")
+        cfg = self.config
         apply_group_gains(
             session, linked_groups=session.config.get("_gain_linked_groups"),
-            headroom_db=self.config.get("fader_headroom_db", 8.0),
-            anchor=self.config.get("anchor"),
+            headroom_db=cfg.get("fader_headroom_db", 8.0), anchor=cfg.get("anchor"),
+            headroom_mode=cfg.get("fader_headroom_mode"), rebalance_mode=cfg.get("fader_rebalance_mode"),
+            outlier_headroom_db=cfg.get("fader_outlier_headroom_db"),
+            allow_outlier_relax=cfg.get("fader_rebalance_outlier_relax"),
+            strict_bus_relaxation=cfg.get("fader_strict_bus_relaxation"),
+            post_headroom_enabled=cfg.get("fader_post_headroom_enabled"),
+            post_max_peak_db=cfg.get("fader_post_max_peak_db"),
+            solver_mode=cfg.get("_rebalance_solver_mode"),
         )
         self._emit("session.group_gains_complete")
         return session
@@ -554,6 +561,7 @@ class Pipeline:
             source_sample_digest=src.source_sample_digest, detector_results=dict(src.detector_results),
             detector_analysis_key=src.detector_analysis_key, detector_sample_digest=src.detector_sample_digest,
             corrected_analysis=None, processor_results=deepcopy(src.processor_results), _cache={},
+            processor_skip=set(src.processor_skip),
             repair_overrides=dict(src.repair_overrides), repair_measurements=measurements,
         )
         src.processed_filepath = None
@@ -612,6 +620,7 @@ class Pipeline:
             detector_sample_digest=src.detector_sample_digest if identity else None,
             corrected_analysis=src.corrected_analysis if identity and src.repair_recipe.active else None,
             processor_results=deepcopy(src.processor_results), _cache={},
+            processor_skip=set(src.processor_skip),
             repair_overrides=dict(src.repair_overrides), repair_measurements=measurements,
         )
         out.prepared_file_signature, out.prepared_file_revision = _write_atomic(dest, audio, src.samplerate, write_subtype)
@@ -659,6 +668,8 @@ class Pipeline:
         """Render unity-gain repaired outputs atomically and build the transfer manifest."""
         from .topology import build_default_topology, build_transfer_manifest
 
+        if bake_gain:
+            self._ensure_bake_safe_gains(session)
         session.prepare_state = "stale" if session.output_tracks else "none"
         written: list[str] = []
         session.execution_receipts.prepared_files = written
@@ -716,6 +727,8 @@ class Pipeline:
         session.config["_prepare_errors"] = errors
         session.config["_output_gain_adjustments"] = gain_adjustments
         session.output_tracks = output_tracks
+        if not bake_gain and output_tracks:
+            sync_output_track_gain_state(session)
         manifest = build_transfer_manifest(topology, session.tracks, session.transfer_manifest or None)
         session.transfer_manifest = manifest
         session.base_transfer_manifest = deepcopy(manifest)
@@ -788,6 +801,41 @@ class Pipeline:
     # Phase 3: Execute (apply gains, write files)
     # ------------------------------------------------------------------
 
+    def _ensure_bake_safe_gains(self, session: SessionContext) -> None:
+        """Disable outlier peak relaxation before destructive WAV baking unless explicitly opted in."""
+        bake_opt_in = self.config.get("bake_outlier_relax", session.config.get("bake_outlier_relax", False))
+        if not session.gain_staging_enabled or bake_opt_in:
+            return
+        has_relaxed = any(
+            (pr := t.processor_results.get("bimodal_normalize")) is not None
+            and float(pr.data.get("outlier_relaxed_db", 0.0) or 0.0) > 1e-9
+            for t in session.tracks
+        )
+        gs_norm = session.gain_staging.get("bimodal_normalize")
+        if not has_relaxed and not (gs_norm is not None and gs_norm.outlier_relax_enabled):
+            return
+        headroom = self.config.get("fader_headroom_db", session.config.get("fader_headroom_db", 8.0))
+        anchor = self.config.get("anchor", session.config.get("anchor"))
+        reb_mode = self.config.get("fader_rebalance_mode", session.config.get("fader_rebalance_mode"))
+        out_hr = self.config.get("fader_outlier_headroom_db", session.config.get("fader_outlier_headroom_db"))
+        apply_group_gains(
+            session,
+            linked_groups=session.config.get("_gain_linked_groups"),
+            headroom_db=headroom,
+            anchor=anchor,
+            headroom_mode=self.config.get("fader_headroom_mode", session.config.get("fader_headroom_mode")),
+            rebalance_mode=reb_mode,
+            outlier_headroom_db=out_hr,
+            allow_outlier_relax=False,
+            strict_bus_relaxation=self.config.get("fader_strict_bus_relaxation", session.config.get("fader_strict_bus_relaxation")),
+            post_headroom_enabled=self.config.get("fader_post_headroom_enabled", session.config.get("fader_post_headroom_enabled")),
+            post_max_peak_db=self.config.get("fader_post_max_peak_db", session.config.get("fader_post_max_peak_db")),
+            solver_mode=self.config.get("_rebalance_solver_mode", session.config.get("_rebalance_solver_mode")),
+            allow_disk_reload=False,
+        )
+        if session.output_tracks:
+            sync_output_track_gain_state(session)
+
     def execute(
         self,
         session: SessionContext,
@@ -796,6 +844,7 @@ class Pipeline:
         is_overwriting: bool = False,
     ) -> SessionContext:
         """Apply audio processor gains and write files."""
+        self._ensure_bake_safe_gains(session)
         os.makedirs(output_dir, exist_ok=True)
         if backup_dir and is_overwriting:
             os.makedirs(backup_dir, exist_ok=True)

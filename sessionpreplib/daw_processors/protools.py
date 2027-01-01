@@ -7,7 +7,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 import math
 import os
-import platform
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -29,6 +29,12 @@ from ..strip_silence import (
     compute_strip_regions_from_envelope,
 )
 from . import ptsl_helpers as ptslh
+from .config_specs import (
+    PROTOOLS_PTSL_UI_ENABLED as PROTOOLS_PTSL_UI_ENABLED,
+    protools_all_config_params,
+    protools_ptsl_connection_params,
+)
+from .project_io import DestinationCheckSpec, validate_project_destination
 from .protools_blank import (
     BLANK_PROTOOLS_DISPLAY_NAME,
     BLANK_PROTOOLS_INSTANCE_ID,
@@ -42,12 +48,11 @@ from .protools_ptx import (
     execute_folder_output_routing,
     is_patchable_ptx_candidate,
     is_valid_ptx_file,
-    ptx_config_params,
     resolve_protools_track_staging,
     resolve_protools_track_strip,
     run_post_close_ptx_enhancement,
-    strip_silence_config_params,
 )
+from .protools_ptx_media import validate_session_name
 from .protools_ptx_offline import execute_offline_ptx_creation
 from .protools_ptx_plan import build_protools_creation_plan
 from .protools_ptx_preview import read_template_folders_from_ptxt
@@ -85,9 +90,19 @@ class _LiveImportBundle:
     import_failures: dict[str, str]
 
 
-# Master UI flag hiding Transfer Mode and PTSL Connection Settings in Preferences / Phase 2 Config
-# while keeping Live PTSL + .ptx Hybrid backend code and saved preset keys intact.
-PROTOOLS_PTSL_UI_ENABLED: bool = False
+@dataclass(frozen=True, slots=True)
+class _LiveProToolsOptions:
+    auto_route_folders: bool
+    trim_plugin: str
+    auto_group_folders: bool
+    link_template_vcas: bool
+    group_type: str
+    stage_bus_faders: bool
+    pan_law_db: float
+    remove_unused_aux_tracks: bool
+    apply_track_colors: bool
+    strip_scope: str
+    strip_params: StripSilenceParams
 
 
 def _sanitize_pt_ceiling(value: Any, *, default: float = 12.0) -> float:
@@ -105,87 +120,13 @@ def _sanitize_pt_ceiling(value: Any, *, default: float = 12.0) -> float:
 
 def default_protools_templates_dir() -> Path | None:
     """Return the default Pro Tools Session Templates directory on Windows/macOS, else ``None``."""
-    if platform.system() not in ("Windows", "Darwin"):
+    if sys.platform not in ("win32", "darwin"):
         return None
     return Path.home() / "Documents" / "Pro Tools" / "Session Templates"
 
 
 def _ptsl_connection_params() -> list[ParamSpec]:
-    hidden = not PROTOOLS_PTSL_UI_ENABLED
-    return [
-        ParamSpec(
-            key="protools_temp_dir",
-            type=str,
-            default="",
-            label="Temporary project directory",
-            description=(
-                "Directory for temporary Pro Tools sessions during Live PTSL inspection "
-                "(PTSL only; leave empty for system temp)."
-            ),
-            widget_hint="path_picker_folder",
-            gui_hidden=hidden,
-        ),
-        ParamSpec(
-            key="protools_company_name",
-            type=str,
-            default="github.com",
-            label="Company Name",
-            description="Company name sent during the PTSL handshake (PTSL only).",
-            gui_hidden=hidden,
-        ),
-        ParamSpec(
-            key="protools_application_name",
-            type=str,
-            default="sessionprep",
-            label="Application Name",
-            description="Application name sent during the PTSL handshake (PTSL only).",
-            gui_hidden=hidden,
-        ),
-        ParamSpec(
-            key="protools_host",
-            type=str,
-            default="localhost",
-            label="Host",
-            description="Hostname or IP address of the Pro Tools PTSL server (PTSL only).",
-            gui_hidden=hidden,
-        ),
-        ParamSpec(
-            key="protools_port",
-            type=int,
-            default=31416,
-            label="Port",
-            description="Port number of the Pro Tools PTSL server (PTSL only).",
-            min=1,
-            max=65535,
-            gui_hidden=hidden,
-        ),
-        ParamSpec(
-            key="protools_command_delay",
-            type=float,
-            default=0.5,
-            label="Command Delay (s)",
-            description=(
-                "Seconds to wait between Pro Tools commands "
-                "(folder select, import, etc.; PTSL only)."
-            ),
-            min=0.1,
-            max=5.0,
-            gui_hidden=hidden,
-        ),
-        ParamSpec(
-            key="protools_template_create_timeout",
-            type=float,
-            default=60.0,
-            label="Template Create Timeout (s)",
-            description=(
-                "Seconds to wait for Pro Tools to create and open a session "
-                "from a template (PTSL only)."
-            ),
-            min=5.0,
-            max=300.0,
-            gui_hidden=hidden,
-        ),
-    ]
+    return protools_ptsl_connection_params(ptsl_ui_enabled=PROTOOLS_PTSL_UI_ENABLED)
 
 
 class ProToolsDawProcessor(DawProcessor):
@@ -274,39 +215,7 @@ class ProToolsDawProcessor(DawProcessor):
 
     @classmethod
     def config_params(cls) -> list[ParamSpec]:
-        base = super().config_params()
-        transfer_mode = ParamSpec(
-            key="protools_transfer_backend",
-            type=str,
-            default="offline_ptx",
-            label="Transfer Mode",
-            description=(
-                "Write .ptx sessions and Audio Files/ directly offline (no Pro Tools required), "
-                "or control a running Pro Tools instance via PTSL + post-close .ptx patching."
-            ),
-            choices=["offline_ptx", "ptsl_hybrid"],
-            choice_labels={
-                "offline_ptx": "Offline .ptx Writer",
-                "ptsl_hybrid": "Live PTSL + .ptx Hybrid",
-            },
-            gui_hidden=not PROTOOLS_PTSL_UI_ENABLED,
-        )
-        enable_blank = ParamSpec(
-            key="protools_enable_blank_project",
-            type=bool,
-            default=True,
-            label="Enable Blank Project Choice",
-            description=(
-                "Expose a built-in zero-template 'Blank Pro Tools Project' target that synthesizes "
-                "a fresh .ptx session with Routing Folders auto-created from active SessionPrep groups."
-            ),
-        )
-        return (
-            [base[0], transfer_mode, *base[1:], enable_blank]
-            + ptx_config_params()
-            + strip_silence_config_params()
-            + _ptsl_connection_params()
-        )
+        return protools_all_config_params(ptsl_ui_enabled=PROTOOLS_PTSL_UI_ENABLED)
 
     def configure(self, config: dict[str, Any]) -> None:
         saved = config.get(f"{self.id}_enabled")
@@ -334,11 +243,41 @@ class ProToolsDawProcessor(DawProcessor):
         self._stage_bus_faders: bool = bool(config.get("protools_stage_bus_faders", True))
         self._pan_law_db: float = float(config.get("protools_pan_law_db", -3.0))
         self._remove_unused_aux_tracks: bool = bool(config.get("protools_remove_unused_aux_tracks", True))
+        self._apply_track_colors: bool = bool(config.get("protools_apply_track_colors", True))
         self._strip_scope: str = str(config.get("protools_strip_scope", STRIP_SCOPE_GROUP_OPT_IN) or STRIP_SCOPE_GROUP_OPT_IN)
         self._strip_params: StripSilenceParams = StripSilenceParams.from_mapping(config, prefix="protools_strip_")
         raw_backend = config.get("protools_transfer_backend")
         self._transfer_backend: str = (str(raw_backend).strip().lower() if raw_backend else "offline_ptx")
         self._connection_settings = ProToolsConnectionSettings.from_config(config)
+
+    def _live_ptx_options(self, session: SessionContext) -> _LiveProToolsOptions:
+        """Resolve live ``session.config`` overrides with fallback to configured defaults."""
+        cfg = session.config or {}
+        base_strip = getattr(self, "_strip_params", StripSilenceParams())
+        merged_strip = {f"protools_strip_{k}": v for k, v in base_strip.to_dict().items()}
+        for key, val in cfg.items():
+            if isinstance(key, str) and key.startswith("protools_strip_"):
+                merged_strip[key] = val
+        return _LiveProToolsOptions(
+            auto_route_folders=bool(cfg.get("protools_auto_route_folders", getattr(self, "_auto_route_folders", True))),
+            trim_plugin=str(cfg.get("protools_trim_plugin", getattr(self, "_trim_plugin", "auto")) or "auto").strip().lower(),
+            auto_group_folders=bool(cfg.get("protools_auto_group_folders", getattr(self, "_auto_group_folders", True))),
+            link_template_vcas=bool(cfg.get("protools_link_template_vcas", getattr(self, "_link_template_vcas", True))),
+            group_type=str(cfg.get("protools_group_type", getattr(self, "_group_type", "Mix/Edit"))),
+            stage_bus_faders=bool(cfg.get("protools_stage_bus_faders", getattr(self, "_stage_bus_faders", True))),
+            pan_law_db=float(cfg.get("protools_pan_law_db", getattr(self, "_pan_law_db", -3.0))),
+            remove_unused_aux_tracks=bool(
+                cfg.get("protools_remove_unused_aux_tracks", getattr(self, "_remove_unused_aux_tracks", True))
+            ),
+            apply_track_colors=bool(
+                cfg.get("protools_apply_track_colors", getattr(self, "_apply_track_colors", True))
+            ),
+            strip_scope=str(
+                cfg.get("protools_strip_scope", getattr(self, "_strip_scope", STRIP_SCOPE_GROUP_OPT_IN))
+                or STRIP_SCOPE_GROUP_OPT_IN
+            ),
+            strip_params=StripSilenceParams.from_mapping(merged_strip, prefix="protools_strip_"),
+        )
 
     def check_connectivity(self) -> tuple[bool, str]:
         if self._is_blank_project:
@@ -459,6 +398,9 @@ class ProToolsDawProcessor(DawProcessor):
         old_overrides = pt_state.get("bus_fader_overrides")
         if isinstance(old_overrides, dict) and old_overrides:
             new_state["bus_fader_overrides"] = dict(old_overrides)
+        old_bus_out = pt_state.get("bus_outlier_overrides")
+        if isinstance(old_bus_out, dict) and old_bus_out:
+            new_state["bus_outlier_overrides"] = dict(old_bus_out)
         old_order = pt_state.get("track_order")
         if isinstance(old_order, dict) and old_order:
             pruned_order = {fid: list(order) for fid, order in old_order.items() if fid in valid_ids and isinstance(order, list)}
@@ -632,7 +574,6 @@ class ProToolsDawProcessor(DawProcessor):
                 progress_cb(100, 100, "Auto-created blank Pro Tools folders")
             return session
         template_file, current_mtime = self._template_file_and_mtime()
-        cache_file, cache_data = self._load_template_cache()
         if self._instance_ptxt_path:
             norm_path = os.path.normcase(os.path.normpath(os.path.expanduser(self._instance_ptxt_path)))
             cache_key = f"{self._instance_group}/{self._instance_name}|{norm_path}"
@@ -640,6 +581,17 @@ class ProToolsDawProcessor(DawProcessor):
             cache_key = f"{self._instance_group}/{self._instance_name}"
         dbg(f"Pro Tools template fetch requested: key={cache_key} ignore_cache={ignore_cache}")
 
+        offline_folders = self._try_fetch_folders_offline(template_file, progress_cb) if current_mtime is not None else None
+        if offline_folders is not None:
+            self._apply_fetched_folders(session, offline_folders)
+            if progress_cb:
+                progress_cb(100, 100, "Fetch complete")
+            return session
+        if self._transfer_backend == "offline_ptx" or (self._instance_ptxt_path and not self._instance_group):
+            raise RuntimeError(
+                f"Pro Tools template file not found or invalid for offline fetch: {template_file or self._instance_name}"
+            )
+        cache_file, cache_data = self._load_template_cache()
         if not ignore_cache and current_mtime is not None and cache_key in cache_data:
             entry = cache_data[cache_key]
             if entry.get("mtime") == current_mtime:
@@ -648,30 +600,26 @@ class ProToolsDawProcessor(DawProcessor):
                     progress_cb(100, 100, f"Loaded structure for '{self._instance_name}' from cache.")
                 self._apply_fetched_folders(session, entry.get("folders", []))
                 return session
-
-        offline_folders = self._try_fetch_folders_offline(template_file, progress_cb) if current_mtime is not None else None
-        if offline_folders is not None:
-            folders = offline_folders
-        elif self._transfer_backend == "offline_ptx" or (self._instance_ptxt_path and not self._instance_group):
-            raise RuntimeError(
-                f"Pro Tools template file not found or invalid for offline fetch: {template_file or self._instance_name}"
-            )
+            folders = self._fetch_folders_live_validated(template_file, cache_key, current_mtime, progress_cb)
         else:
-            if not self._temp_dir:
-                raise RuntimeError("The 'Temporary project directory' is not configured in Preferences.")
-            if not os.path.isdir(self._temp_dir):
-                raise RuntimeError(f"The configured temporary project directory does not exist: {self._temp_dir}")
-            dbg(
-                f"Pro Tools template cache miss: key={cache_key!r} "
-                f"template_file={str(template_file) if template_file else None!r} mtime={current_mtime}"
-            )
-            folders = self._fetch_folders_live(progress_cb)
+            folders = self._fetch_folders_live_validated(template_file, cache_key, current_mtime, progress_cb)
         self._apply_fetched_folders(session, folders)
         if current_mtime is not None:
             self._save_template_cache(cache_file, cache_data, cache_key, current_mtime, folders)
         if progress_cb:
             progress_cb(100, 100, "Fetch complete")
         return session
+
+    def _fetch_folders_live_validated(self, template_file, cache_key: str, current_mtime, progress_cb) -> list[dict[str, Any]]:
+        if not self._temp_dir:
+            raise RuntimeError("The 'Temporary project directory' is not configured in Preferences.")
+        if not os.path.isdir(self._temp_dir):
+            raise RuntimeError(f"The configured temporary project directory does not exist: {self._temp_dir}")
+        dbg(
+            f"Pro Tools template cache miss: key={cache_key!r} "
+            f"template_file={str(template_file) if template_file else None!r} mtime={current_mtime}"
+        )
+        return self._fetch_folders_live(progress_cb)
 
     def _resolve_group_color(
         self,
@@ -790,6 +738,51 @@ class ProToolsDawProcessor(DawProcessor):
             return os.path.join(base, name, f"{name}.ptx")
         return base
 
+    @property
+    def supports_overwrite(self) -> bool:
+        """Offline ``.ptx`` supports atomic folder replacement; Live PTSL cannot overwrite."""
+        return self._is_blank_project or getattr(self, "_transfer_backend", "offline_ptx") == "offline_ptx"
+
+    def project_root_for_output_path(self, output_path: str) -> str:
+        clean = (output_path or "").strip()
+        if not clean:
+            return ""
+        if clean.lower().endswith(".ptx") and not os.path.isdir(clean):
+            target = Path(clean)
+            has_parent = bool(target.anchor) or len(target.parts) > 1
+            return str(target.parent) if has_parent else clean
+        return clean
+
+    def validate_output_destination(
+        self,
+        session: SessionContext,
+        output_path: str,
+        *,
+        replace_existing: bool = True,
+    ) -> str | None:
+        name = (session.project_name or "").strip()
+        if name:
+            try:
+                name = validate_session_name(name)
+            except ValueError as exc:
+                return str(exc)
+        project_dir = self._resolve_target_project_dir(output_path)
+        if not project_dir or not name:
+            return None
+        dest_root = Path(project_dir) / name
+        dest_ptx = dest_root / f"{name}.ptx"
+        tpl_file = None if self._is_blank_project else self._template_file_and_mtime()[0]
+        return validate_project_destination(DestinationCheckSpec(
+            output_path=dest_ptx,
+            project_root=dest_root,
+            output_kind="folder",
+            daw_label="Pro Tools",
+            template_path=str(tpl_file) if tpl_file is not None else "",
+            is_blank_project=self._is_blank_project,
+            replace_existing=replace_existing,
+            session=session,
+        ))
+
     def default_output_path(self, session: SessionContext) -> str:
         """Return ``<project_dir>/<ProjectName>/<ProjectName>.ptx`` when configured, else ``""``."""
         base = (self._project_dir or "").strip()
@@ -896,11 +889,12 @@ class ProToolsDawProcessor(DawProcessor):
         staging: ProToolsTrackStaging, *, src_sr: int, session_sr: int,
         envelopes: dict[str, StripPeakEnvelope] | None = None,
     ) -> StripSilenceResult | None:
+        opts = self._live_ptx_options(session)
         pt_state = session.daw_state.get(self.id, {})
         overrides = pt_state.get("strip_overrides")
         dec = resolve_protools_track_strip(
             session, entry_id or "", group_label,
-            scope=self._strip_scope, base_params=self._strip_params,
+            scope=opts.strip_scope, base_params=opts.strip_params,
             strip_overrides=overrides if isinstance(overrides, dict) else None,
         )
         if not dec.enabled:
@@ -976,6 +970,7 @@ class ProToolsDawProcessor(DawProcessor):
         work_by_folder: dict[str, list[tuple[str, TrackContext, list[str], list[str], ProToolsTrackStaging]]],
         entry_by_file_name: dict[tuple[str, str], Any],
     ) -> dict[str, StripPeakEnvelope]:
+        opts = self._live_ptx_options(session)
         pt_state = session.daw_state.get(self.id, {})
         strip_overrides = pt_state.get("strip_overrides")
         strip_paths: list[str] = []
@@ -985,7 +980,7 @@ class ProToolsDawProcessor(DawProcessor):
                 grp = (man_entry.group if man_entry else None) or track.group or ""
                 dec = resolve_protools_track_strip(
                     session, man_entry.entry_id if man_entry else "", grp,
-                    scope=self._strip_scope, base_params=self._strip_params,
+                    scope=opts.strip_scope, base_params=opts.strip_params,
                     strip_overrides=strip_overrides if isinstance(strip_overrides, dict) else None,
                 )
                 if dec.enabled and staging.filepath and os.path.isfile(staging.filepath):
@@ -1097,8 +1092,10 @@ class ProToolsDawProcessor(DawProcessor):
 
     def _apply_folder_output_routing(
         self, engine, created_session_path: str, created_tracks, progress_cb, record,
+        *, auto_route_folders: bool | None = None,
     ) -> None:
-        if not self._auto_route_folders or not created_tracks or not is_valid_ptx_file(created_session_path):
+        eff_auto_route = self._auto_route_folders if auto_route_folders is None else auto_route_folders
+        if not eff_auto_route or not created_tracks or not is_valid_ptx_file(created_session_path):
             return
         if not hasattr(engine, "track_list"):
             return
@@ -1123,8 +1120,10 @@ class ProToolsDawProcessor(DawProcessor):
 
     def _remove_empty_folders_and_vcas(
         self, engine, created_session_path: str, created_tracks, progress_cb, record,
+        *, remove_unused_aux_tracks: bool | None = None,
     ) -> None:
-        if not created_tracks or not is_valid_ptx_file(created_session_path):
+        eff_cleanup = self._remove_unused_aux_tracks if remove_unused_aux_tracks is None else remove_unused_aux_tracks
+        if not eff_cleanup or not created_tracks or not is_valid_ptx_file(created_session_path):
             return
         if not hasattr(engine, "track_list"):
             return
@@ -1137,7 +1136,7 @@ class ProToolsDawProcessor(DawProcessor):
             ptx = PtxSession.from_file(created_session_path)
             live_tracks = engine.track_list()
             del_folders, del_vcas, del_auxes, del_errors = execute_empty_folder_cleanup(
-                engine, ptx, live_tracks, remove_unused_aux_tracks=self._remove_unused_aux_tracks,
+                engine, ptx, live_tracks, remove_unused_aux_tracks=True,
             )
             for fname in del_folders:
                 record("remove_empty_folder", fname)
@@ -1180,19 +1179,23 @@ class ProToolsDawProcessor(DawProcessor):
         orig_bytes: bytes | None = None
         meta: PatchSummary = empty_patch_summary()
         graph = None
-        overrides = session.daw_state.get(self.id, {}).get("bus_fader_overrides")
+        opts = self._live_ptx_options(session)
+        pt_state = session.daw_state.get(self.id, {})
+        overrides = pt_state.get("bus_fader_overrides")
+        bus_out_ovr = pt_state.get("bus_outlier_overrides")
         try:
             orig_bytes, meta, graph = run_post_close_ptx_enhancement(
                 created_session_path, session, created_tracks,
                 gain_mode=self._gain_mode,
-                trim_plugin=self._trim_plugin,
-                auto_group_folders=self._auto_group_folders,
-                link_template_vcas=self._link_template_vcas,
-                group_type=self._group_type,
-                stage_bus_faders=self._stage_bus_faders,
-                pan_law_db=self._pan_law_db,
+                trim_plugin=opts.trim_plugin,
+                auto_group_folders=opts.auto_group_folders,
+                link_template_vcas=opts.link_template_vcas,
+                group_type=opts.group_type,
+                stage_bus_faders=opts.stage_bus_faders,
+                pan_law_db=opts.pan_law_db,
                 fader_ceiling_db=self.fader_ceiling_db,
                 bus_fader_overrides=overrides if isinstance(overrides, dict) else None,
+                bus_outlier_overrides=bus_out_ovr if isinstance(bus_out_ovr, dict) else None,
                 fades=strip_fades,
             )
         except Exception as exc:
@@ -1203,14 +1206,22 @@ class ProToolsDawProcessor(DawProcessor):
                 except Exception as reopen_exc:
                     record("reopen_session", session.project_name, error=f"Could not reopen session after patch failure: {reopen_exc}")
             return
+        sf_dict: dict[str, Any] | None = None
+        if graph is not None:
+            sf_dict = graph.to_dict()
+            from .export_readback import attach_export_readback_to_signal_flow
+
+            attach_export_readback_to_signal_flow(
+                "protools", created_session_path, sf_dict, leaf_uses_trim=False,
+            )
         if not close_when_done:
             try:
                 ptslh.open_session(engine, created_session_path)
             except Exception as exc:
                 self._rollback_and_reopen(engine, session.project_name, created_session_path, orig_bytes, exc, record)
                 return
-        if graph is not None:
-            session.daw_state.setdefault(self.id, {})["signal_flow"] = graph.to_dict()
+        if sf_dict is not None:
+            session.daw_state.setdefault(self.id, {})["signal_flow"] = sf_dict
         for tname, info in (meta.get("cleared_inputs") or {}).items():
             if info.get("cleared"):
                 record("clear_input", tname, previous_input=info.get("previous_input"))
@@ -1270,6 +1281,21 @@ class ProToolsDawProcessor(DawProcessor):
                 except Exception as exc:
                     record("reopen_session", session.project_name, error=str(exc))
 
+    def _preflight_ptsl_destination(
+        self,
+        session: SessionContext,
+        target_project_dir: str | None,
+        record,
+    ) -> bool:
+        project_dir = (target_project_dir if target_project_dir is not None else self._project_dir).strip()
+        if project_dir and session.project_name:
+            dest_hint = self.output_path_in_dir(project_dir, session)
+            dest_err = self.validate_output_destination(session, dest_hint, replace_existing=False)
+            if dest_err:
+                record("create_session", session.project_name, error=dest_err)
+                return False
+        return True
+
     def _execute_transfer_ptsl_hybrid(
         self,
         session: SessionContext,
@@ -1280,6 +1306,8 @@ class ProToolsDawProcessor(DawProcessor):
         record,
         target_project_dir: str | None = None,
     ) -> None:
+        if not self._preflight_ptsl_destination(session, target_project_dir, record):
+            return
         engine = None
         batch_job_id: str | None = None
         created_session_path: str | None = None
@@ -1297,7 +1325,8 @@ class ProToolsDawProcessor(DawProcessor):
             created_session_path = self._create_transfer_session(
                 engine, session, progress_cb, record, target_project_dir=target_project_dir,
             )
-            group_palette_idx = self._build_group_palette(engine, session)
+            opts = self._live_ptx_options(session)
+            group_palette_idx = self._build_group_palette(engine, session) if opts.apply_track_colors else {}
             batch_job_id = ptslh.create_batch_job(engine, "SessionPrep Create", f"Importing {len(valid_work)} tracks")
             if progress_cb:
                 progress_cb(20, 100, "Importing audio to clip list...")
@@ -1322,8 +1351,15 @@ class ProToolsDawProcessor(DawProcessor):
                     batch_job_id = None
                 except Exception as exc:
                     record("complete_batch", error=str(exc))
-            self._apply_folder_output_routing(engine, created_session_path, created_tracks, progress_cb, record)
-            self._remove_empty_folders_and_vcas(engine, created_session_path, created_tracks, progress_cb, record)
+            opts = self._live_ptx_options(session)
+            self._apply_folder_output_routing(
+                engine, created_session_path, created_tracks, progress_cb, record,
+                auto_route_folders=opts.auto_route_folders,
+            )
+            self._remove_empty_folders_and_vcas(
+                engine, created_session_path, created_tracks, progress_cb, record,
+                remove_unused_aux_tracks=opts.remove_unused_aux_tracks,
+            )
         except Exception as exc:
             record("transfer" if created_session_path else "create_session", session.project_name, error=str(exc))
         finally:
@@ -1364,7 +1400,11 @@ class ProToolsDawProcessor(DawProcessor):
         for grp in meta.get("groups") or ():
             record("set_group", grp["name"], vca_track=grp.get("vca_track"), members=grp.get("member_tracks", []))
         if plan.signal_flow is not None:
-            session.daw_state.setdefault(self.id, {})["signal_flow"] = plan.signal_flow.to_dict()
+            sf_dict = plan.signal_flow.to_dict()
+            from .export_readback import attach_export_readback_to_signal_flow
+
+            attach_export_readback_to_signal_flow("protools", str(staged.ptx_path), sf_dict, leaf_uses_trim=False)
+            session.daw_state.setdefault(self.id, {})["signal_flow"] = sf_dict
 
     def _resolve_offline_template_file(
         self,
@@ -1372,6 +1412,9 @@ class ProToolsDawProcessor(DawProcessor):
         session: SessionContext,
         pt_state: dict[str, Any],
         record,
+        *,
+        pan_law_db: float | None = None,
+        apply_track_colors: bool = True,
     ) -> Path | None:
         if self._is_blank_project:
             tmp_dir = stack.enter_context(tempfile.TemporaryDirectory(prefix="sp_pt_blank_"))
@@ -1379,7 +1422,8 @@ class ProToolsDawProcessor(DawProcessor):
                 session,
                 Path(tmp_dir) / "blank_template.ptxt",
                 folders=list(pt_state.get("folders") or ()),
-                pan_law_db=self._pan_law_db,
+                pan_law_db=self._pan_law_db if pan_law_db is None else pan_law_db,
+                apply_track_colors=apply_track_colors,
             )
         template_file, _mtime = self._template_file_and_mtime()
         if template_file is None or not is_valid_ptx_file(template_file):
@@ -1389,6 +1433,41 @@ class ProToolsDawProcessor(DawProcessor):
             )
             return None
         return template_file
+
+    def _build_offline_creation_plan(
+        self,
+        template_file: Path,
+        session: SessionContext,
+        pt_state: dict[str, Any],
+        opts: Any,
+        progress: StageProgress,
+    ):
+        overrides = pt_state.get("bus_fader_overrides")
+        bus_out_ovr = pt_state.get("bus_outlier_overrides")
+        strip_overrides = pt_state.get("strip_overrides")
+        return build_protools_creation_plan(
+            template_file, session,
+            pt_state.get("assignments") or {},
+            list(pt_state.get("folders") or ()),
+            track_order=pt_state.get("track_order"),
+            auto_route=opts.auto_route_folders,
+            gain_mode=self._gain_mode,
+            trim_plugin=opts.trim_plugin,
+            auto_group_folders=opts.auto_group_folders,
+            link_template_vcas=opts.link_template_vcas,
+            group_type=opts.group_type,
+            stage_bus_faders=opts.stage_bus_faders,
+            pan_law_db=opts.pan_law_db,
+            fader_ceiling_db=self.fader_ceiling_db,
+            remove_unused_aux_tracks=opts.remove_unused_aux_tracks,
+            apply_track_colors=opts.apply_track_colors,
+            bus_fader_overrides=overrides if isinstance(overrides, dict) else None,
+            bus_outlier_overrides=bus_out_ovr if isinstance(bus_out_ovr, dict) else None,
+            strip_scope=opts.strip_scope,
+            strip_params=opts.strip_params,
+            strip_overrides=strip_overrides if isinstance(strip_overrides, dict) else None,
+            progress_cb=progress.sub_callback(0.05, 0.35, prefix="Computing Signal Flow: "),
+        )
 
     def _execute_transfer_offline_ptx(
         self,
@@ -1400,46 +1479,33 @@ class ProToolsDawProcessor(DawProcessor):
         target_project_dir: str | None = None,
     ) -> None:
         del folder_map, valid_work
-        project_dir = (
-            target_project_dir if target_project_dir is not None else self._project_dir
-        ).strip()
+        project_dir = (target_project_dir if target_project_dir is not None else self._project_dir).strip()
         if not project_dir or not os.path.isdir(project_dir):
             record(
                 "create_session", session.project_name,
                 error="Pro Tools 'Project directory' is not configured or does not exist.",
             )
             return
+        replace_existing = not session.config.get("_batch_transfer", False)
+        dest_hint = self.output_path_in_dir(project_dir, session)
+        dest_err = self.validate_output_destination(session, dest_hint, replace_existing=replace_existing)
+        if dest_err:
+            record("create_session", session.project_name, error=dest_err)
+            return
+        opts = self._live_ptx_options(session)
         pt_state = session.daw_state.get(self.id, {})
-        overrides = pt_state.get("bus_fader_overrides")
-        strip_overrides = pt_state.get("strip_overrides")
         try:
             with ExitStack() as stack:
-                template_file = self._resolve_offline_template_file(stack, session, pt_state, record)
+                template_file = self._resolve_offline_template_file(
+                    stack, session, pt_state, record,
+                    pan_law_db=opts.pan_law_db,
+                    apply_track_colors=opts.apply_track_colors,
+                )
                 if template_file is None:
                     return
                 progress = StageProgress(progress_cb)
                 progress.emit(0.02, "Planning offline Pro Tools session\u2026")
-                plan = build_protools_creation_plan(
-                    template_file, session,
-                    pt_state.get("assignments") or {},
-                    list(pt_state.get("folders") or ()),
-                    track_order=pt_state.get("track_order"),
-                    auto_route=self._auto_route_folders,
-                    gain_mode=self._gain_mode,
-                    trim_plugin=self._trim_plugin,
-                    auto_group_folders=self._auto_group_folders,
-                    link_template_vcas=self._link_template_vcas,
-                    group_type=self._group_type,
-                    stage_bus_faders=self._stage_bus_faders,
-                    pan_law_db=self._pan_law_db,
-                    fader_ceiling_db=self.fader_ceiling_db,
-                    remove_unused_aux_tracks=self._remove_unused_aux_tracks,
-                    bus_fader_overrides=overrides if isinstance(overrides, dict) else None,
-                    strip_scope=self._strip_scope,
-                    strip_params=self._strip_params,
-                    strip_overrides=strip_overrides if isinstance(strip_overrides, dict) else None,
-                    progress_cb=progress.sub_callback(0.05, 0.35, prefix="Computing Signal Flow: "),
-                )
+                plan = self._build_offline_creation_plan(template_file, session, pt_state, opts, progress)
                 for fname, reason in plan.excluded_tracks.items():
                     record("plan_track", fname, error=reason)
                 for warn in plan.warnings:
@@ -1451,7 +1517,9 @@ class ProToolsDawProcessor(DawProcessor):
                     )
                     return
                 output = execute_offline_ptx_creation(
-                    plan, project_dir, progress_cb=progress.sub_callback(0.35, 0.98),
+                    plan, project_dir,
+                    replace_existing=replace_existing,
+                    progress_cb=progress.sub_callback(0.35, 0.98),
                 )
                 for warn in output.strip_warnings:
                     log.warning(warn)

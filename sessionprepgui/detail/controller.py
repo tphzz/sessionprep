@@ -68,6 +68,7 @@ class TrackDetailController(QObject):
     peak_prioritize_requested = Signal(str)       # source_key
     balance_toggle_requested = Signal(bool)       # True=Preserve Mix, False=Unity
     gain_staging_mode_requested = Signal(str)     # "preserve_mix" | "unity" | "off"
+    outlier_toggle_requested = Signal(str)        # track filename
     summary_rendered = Signal()
 
     def __init__(
@@ -114,6 +115,8 @@ class TrackDetailController(QObject):
         self._corrected_overlay_track: Any = None
         self._corrected_overlay_labels: set[str] = set()
         self._phase_active: bool = False
+        self._summary_dirty: bool = False
+        self._file_report_dirty: bool = False
         self._selected_tracks: list[Any] = []
         self._pending_single_load_track: Any = None
         self._summary_triage_filter: str = TRIAGE_FILTER_ALL
@@ -140,6 +143,9 @@ class TrackDetailController(QObject):
         )
         if self.detach_ctrl is not None:
             self._sync_detach_visibility()
+        self._connect_report_browsers()
+
+    def _connect_report_browsers(self) -> None:
         if self._summary_view is not None:
             if hasattr(self._summary_view, "gainStagingModeRequested"):
                 self._summary_view.gainStagingModeRequested.connect(self.gain_staging_mode_requested.emit)
@@ -150,11 +156,27 @@ class TrackDetailController(QObject):
                 self._file_report.gainStagingModeRequested.connect(self.gain_staging_mode_requested.emit)
             if hasattr(self._file_report, "balanceToggleRequested"):
                 self._file_report.balanceToggleRequested.connect(self.balance_toggle_requested.emit)
+            if hasattr(self._file_report, "outlierToggleRequested"):
+                self._file_report.outlierToggleRequested.connect(self._on_file_report_outlier_toggle)
 
     def set_phase_active(self, active: bool) -> None:
         """Follow Phase 2 visibility across all 4 detail tabs for any detached waveform window."""
         self._phase_active = bool(active)
         self._sync_detach_visibility()
+        if self._phase_active:
+            if self._summary_dirty:
+                self._summary_dirty = False
+                self.render_summary()
+            if self._file_report_dirty:
+                self._file_report_dirty = False
+                if self._state.current_track and self._state.current_track.status == "OK":
+                    self.refresh_file_report(self._state.current_track)
+
+    @Slot()
+    def _on_file_report_outlier_toggle(self) -> None:
+        track = self._state.current_track
+        if track is not None and track.status == "OK":
+            self.outlier_toggle_requested.emit(track.filename)
 
     def _sync_detach_visibility(self) -> None:
         if self.detach_ctrl is not None:
@@ -196,6 +218,8 @@ class TrackDetailController(QObject):
         self._cancel_load_workers()
         self._selected_tracks = []
         self._summary_triage_filter = TRIAGE_FILTER_ALL
+        self._summary_dirty = False
+        self._file_report_dirty = False
         self.multi_wf.clear(clear_cache=True)
         self.pending_detector_visualization = None
         self.waveform_context_generation = None
@@ -231,6 +255,7 @@ class TrackDetailController(QObject):
     def render_summary(self) -> None:
         if not self._state.summary or not self._state.session:
             return
+        self._summary_dirty = False
         self._summary_view.present_summary(
             self._state.summary,
             self._state.session,
@@ -238,6 +263,13 @@ class TrackDetailController(QObject):
             triage_filter=self._summary_triage_filter,
         )
         self.summary_rendered.emit()
+
+    def request_summary_refresh(self) -> None:
+        """Render Phase 2 Summary immediately when active, or defer until Phase 2 entry."""
+        if self._phase_active:
+            self.render_summary()
+        else:
+            self._summary_dirty = True
 
     def patch_summary_triage_in_place(
         self,
@@ -267,6 +299,7 @@ class TrackDetailController(QObject):
     def refresh_file_report(self, track: Any = None) -> None:
         target = track if track is not None else self._state.current_track
         if target is not None and self._state.session is not None:
+            self._file_report_dirty = False
             self._file_report.present_track(
                 target,
                 self._state.session,
@@ -274,6 +307,13 @@ class TrackDetailController(QObject):
                 verbose=self.verbose,
                 corrected=self.audition_is_corrected(),
             )
+
+    def request_file_report_refresh(self, track: Any = None) -> None:
+        """Refresh Phase 2 File report immediately when active, or defer until Phase 2 entry."""
+        if self._phase_active:
+            self.refresh_file_report(track)
+        else:
+            self._file_report_dirty = True
 
     def open_track_repairs(self, track: Any, detector_id: str | None = None) -> None:
         session = self._state.session

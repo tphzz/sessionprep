@@ -80,15 +80,23 @@ PARAM_CHOICE_LABELS: dict[str, dict[Any, str]] = {
 # ---------------------------------------------------------------------------
 
 PARAM_GROUP_REGISTRY: dict[str, str] = {
-    # Analysis
+    # Analysis (measurement & metering only)
     "window": "Loudness & RMS Windowing",
     "stereo_mode": "Loudness & RMS Windowing",
     "rms_anchor": "Loudness & RMS Windowing",
     "rms_percentile": "Loudness & RMS Windowing",
     "gate_relative_db": "Loudness & RMS Windowing",
     "dbfs_convention": "Metering & Display",
-    "default_gain_staging_mode": "Default Gain Staging & Headroom",
-    "fader_headroom_db": "Default Gain Staging & Headroom",
+    # Gain Staging (unified left-to-right console order: Pre-Fader -> Post-Fader -> Outliers)
+    "default_gain_staging_mode": "Post-Fader Placement & Headroom",
+    "fader_headroom_mode": "Post-Fader Placement & Headroom",
+    "fader_headroom_db": "Post-Fader Placement & Headroom",
+    "fader_post_headroom_enabled": "Post-Fader Placement & Headroom",
+    "fader_post_max_peak_db": "Post-Fader Placement & Headroom",
+    "fader_rebalance_mode": "Outlier Handling & Peak Relaxation",
+    "fader_outlier_headroom_db": "Outlier Handling & Peak Relaxation",
+    "fader_rebalance_outlier_relax": "Outlier Handling & Peak Relaxation",
+    "fader_strict_bus_relaxation": "Outlier Handling & Peak Relaxation",
     # Presentation
     "show_clean_detectors": "Diagnostic Visibility",
     # Repairs
@@ -119,13 +127,13 @@ PARAM_GROUP_REGISTRY: dict[str, str] = {
     "tail_min_exceed_db": "Thresholds & Sensitivity",
     "tail_max_regions": "Thresholds & Sensitivity",
     "tail_hop_ms": "Thresholds & Sensitivity",
-    # Peak-Capped RMS processor
+    # Peak-Capped RMS processor (unified under Gain Staging)
     "bimodal_normalize_enabled": "Activation",
     "bimodal_normalize_default": "Activation",
-    "target_rms": "Loudness Targets & Ceiling",
-    "target_peak": "Loudness Targets & Ceiling",
-    "max_gain_db": "Loudness Targets & Ceiling",
-    "force_peak": "Track Overrides",
+    "target_rms": "Pre-Fader Targets (To Inserts)",
+    "target_peak": "Pre-Fader Targets (To Inserts)",
+    "max_gain_db": "Pre-Fader Targets (To Inserts)",
+    "force_peak": "Pre-Fader Targets (To Inserts)",
     # Pro Tools
     "protools_enabled": "General & Mix Templates",
     "protools_transfer_backend": "General & Mix Templates",
@@ -134,19 +142,20 @@ PARAM_GROUP_REGISTRY: dict[str, str] = {
     "protools_trim_plugin": "Gain Staging & Bus Calibration",
     "protools_stage_bus_faders": "Gain Staging & Bus Calibration",
     "protools_pan_law_db": "Gain Staging & Bus Calibration",
-    "protools_auto_route_folders": "Routing, Groups & Cleanup",
-    "protools_auto_group_folders": "Routing, Groups & Cleanup",
-    "protools_link_template_vcas": "Routing, Groups & Cleanup",
-    "protools_group_type": "Routing, Groups & Cleanup",
-    "protools_remove_unused_aux_tracks": "Routing, Groups & Cleanup",
-    "protools_strip_scope": "Strip Silence (Subclip Placement)",
-    "protools_strip_threshold_db": "Strip Silence (Subclip Placement)",
-    "protools_strip_min_duration_ms": "Strip Silence (Subclip Placement)",
-    "protools_strip_start_pad_ms": "Strip Silence (Subclip Placement)",
-    "protools_strip_end_pad_ms": "Strip Silence (Subclip Placement)",
-    "protools_strip_micro_fade_ms": "Strip Silence (Subclip Placement)",
-    "protools_strip_detection_ref": "Strip Silence (Subclip Placement)",
-    "protools_strip_all_silent_policy": "Strip Silence (Subclip Placement)",
+    "protools_auto_route_folders": "Routing, Cleanup & Colors",
+    "protools_remove_unused_aux_tracks": "Routing, Cleanup & Colors",
+    "protools_apply_track_colors": "Routing, Cleanup & Colors",
+    "protools_auto_group_folders": "Routing, Cleanup & Colors",
+    "protools_group_type": "Routing, Cleanup & Colors",
+    "protools_link_template_vcas": "Routing, Cleanup & Colors",
+    "protools_strip_scope": "Strip Silence",
+    "protools_strip_threshold_db": "Strip Silence",
+    "protools_strip_min_duration_ms": "Strip Silence",
+    "protools_strip_start_pad_ms": "Strip Silence",
+    "protools_strip_end_pad_ms": "Strip Silence",
+    "protools_strip_micro_fade_ms": "Strip Silence",
+    "protools_strip_detection_ref": "Strip Silence",
+    "protools_strip_all_silent_policy": "Strip Silence",
     "protools_temp_dir": "PTSL Connection Settings",
     "protools_company_name": "PTSL Connection Settings",
     "protools_application_name": "PTSL Connection Settings",
@@ -158,94 +167,117 @@ PARAM_GROUP_REGISTRY: dict[str, str] = {
     "dawproject_enabled": "General & Mix Templates",
     "dawproject_project_dir": "General & Mix Templates",
     "dawproject_enable_blank_project": "General & Mix Templates",
-    "dawproject_track_gain_method": "Gain Staging & Slot 1 VST3 Trim",
-    "dawproject_trim_plugin": "Gain Staging & Slot 1 VST3 Trim",
-    "dawproject_apply_trim_gain": "Gain Staging & Slot 1 VST3 Trim",
-    "dawproject_stage_bus_faders": "Bus Staging & Cleanup",
-    "dawproject_pan_law_db": "Bus Staging & Cleanup",
-    "dawproject_remove_unused_buses": "Bus Staging & Cleanup",
-    "dawproject_strip_scope": "Strip Silence (Subclip Placement)",
-    "dawproject_strip_threshold_db": "Strip Silence (Subclip Placement)",
-    "dawproject_strip_min_duration_ms": "Strip Silence (Subclip Placement)",
-    "dawproject_strip_start_pad_ms": "Strip Silence (Subclip Placement)",
-    "dawproject_strip_end_pad_ms": "Strip Silence (Subclip Placement)",
-    "dawproject_strip_micro_fade_ms": "Strip Silence (Subclip Placement)",
-    "dawproject_strip_detection_ref": "Strip Silence (Subclip Placement)",
-    "dawproject_strip_all_silent_policy": "Strip Silence (Subclip Placement)",
+    "dawproject_track_gain_method": "Gain Staging & Bus Calibration",
+    "dawproject_trim_plugin": "Gain Staging & Bus Calibration",
+    "dawproject_apply_trim_gain": "Gain Staging & Bus Calibration",
+    "dawproject_stage_bus_faders": "Gain Staging & Bus Calibration",
+    "dawproject_pan_law_db": "Gain Staging & Bus Calibration",
+    "dawproject_remove_unused_buses": "Routing, Cleanup & Colors",
+    "dawproject_apply_track_colors": "Routing, Cleanup & Colors",
+    "dawproject_strip_scope": "Strip Silence",
+    "dawproject_strip_threshold_db": "Strip Silence",
+    "dawproject_strip_min_duration_ms": "Strip Silence",
+    "dawproject_strip_start_pad_ms": "Strip Silence",
+    "dawproject_strip_end_pad_ms": "Strip Silence",
+    "dawproject_strip_micro_fade_ms": "Strip Silence",
+    "dawproject_strip_detection_ref": "Strip Silence",
+    "dawproject_strip_all_silent_policy": "Strip Silence",
     # REAPER
     "reaper_enabled": "General & Mix Templates",
     "reaper_project_dir": "General & Mix Templates",
     "reaper_enable_blank_project": "General & Mix Templates",
-    "reaper_track_gain_method": "Gain Staging & Slot 1 Trim (JSFX / VST3)",
-    "reaper_trim_plugin": "Gain Staging & Slot 1 Trim (JSFX / VST3)",
-    "reaper_apply_trim_gain": "Gain Staging & Slot 1 Trim (JSFX / VST3)",
-    "reaper_stage_bus_faders": "Folder, Bus & VCA Cleanup",
-    "reaper_pan_law_db": "Folder, Bus & VCA Cleanup",
-    "reaper_remove_empty_folders": "Folder, Bus & VCA Cleanup",
-    "reaper_apply_track_colors": "Folder, Bus & VCA Cleanup",
-    "reaper_strip_scope": "Strip Silence (Subclip Placement)",
-    "reaper_strip_threshold_db": "Strip Silence (Subclip Placement)",
-    "reaper_strip_min_duration_ms": "Strip Silence (Subclip Placement)",
-    "reaper_strip_start_pad_ms": "Strip Silence (Subclip Placement)",
-    "reaper_strip_end_pad_ms": "Strip Silence (Subclip Placement)",
-    "reaper_strip_micro_fade_ms": "Strip Silence (Subclip Placement)",
-    "reaper_strip_detection_ref": "Strip Silence (Subclip Placement)",
-    "reaper_strip_all_silent_policy": "Strip Silence (Subclip Placement)",
+    "reaper_track_gain_method": "Gain Staging & Bus Calibration",
+    "reaper_trim_plugin": "Gain Staging & Bus Calibration",
+    "reaper_apply_trim_gain": "Gain Staging & Bus Calibration",
+    "reaper_stage_bus_faders": "Gain Staging & Bus Calibration",
+    "reaper_pan_law_db": "Gain Staging & Bus Calibration",
+    "reaper_remove_empty_folders": "Routing, Cleanup & Colors",
+    "reaper_apply_track_colors": "Routing, Cleanup & Colors",
+    "reaper_link_template_vcas": "Routing, Cleanup & Colors",
+    "reaper_strip_scope": "Strip Silence",
+    "reaper_strip_threshold_db": "Strip Silence",
+    "reaper_strip_min_duration_ms": "Strip Silence",
+    "reaper_strip_start_pad_ms": "Strip Silence",
+    "reaper_strip_end_pad_ms": "Strip Silence",
+    "reaper_strip_micro_fade_ms": "Strip Silence",
+    "reaper_strip_detection_ref": "Strip Silence",
+    "reaper_strip_all_silent_policy": "Strip Silence",
     # Logic Pro
     "logic_enabled": "General & Mix Templates",
     "logic_project_dir": "General & Mix Templates",
     "logic_enable_blank_project": "General & Mix Templates",
-    "logic_track_gain_method": "Gain Staging & Slot 1 Trim (Apple Utility \u2192 Gain)",
-    "logic_apply_trim_gain": "Gain Staging & Slot 1 Trim (Apple Utility \u2192 Gain)",
-    "logic_stage_bus_faders": "Stacks, Buses & Cleanup",
-    "logic_pan_law_db": "Stacks, Buses & Cleanup",
-    "logic_hide_unused_stacks": "Stacks, Buses & Cleanup",
-    "logic_apply_track_colors": "Stacks, Buses & Cleanup",
-    "logic_strip_scope": "Strip Silence (Non-Destructive Subclips)",
-    "logic_strip_threshold_db": "Strip Silence (Non-Destructive Subclips)",
-    "logic_strip_min_duration_ms": "Strip Silence (Non-Destructive Subclips)",
-    "logic_strip_start_pad_ms": "Strip Silence (Non-Destructive Subclips)",
-    "logic_strip_end_pad_ms": "Strip Silence (Non-Destructive Subclips)",
-    "logic_strip_micro_fade_ms": "Strip Silence (Non-Destructive Subclips)",
-    "logic_strip_detection_ref": "Strip Silence (Non-Destructive Subclips)",
-    "logic_strip_all_silent_policy": "Strip Silence (Non-Destructive Subclips)",
+    "logic_track_gain_method": "Gain Staging & Bus Calibration",
+    "logic_apply_trim_gain": "Gain Staging & Bus Calibration",
+    "logic_stage_bus_faders": "Gain Staging & Bus Calibration",
+    "logic_pan_law_db": "Gain Staging & Bus Calibration",
+    "logic_hide_unused_stacks": "Routing, Cleanup & Colors",
+    "logic_apply_track_colors": "Routing, Cleanup & Colors",
+    "logic_strip_scope": "Strip Silence",
+    "logic_strip_threshold_db": "Strip Silence",
+    "logic_strip_min_duration_ms": "Strip Silence",
+    "logic_strip_start_pad_ms": "Strip Silence",
+    "logic_strip_end_pad_ms": "Strip Silence",
+    "logic_strip_micro_fade_ms": "Strip Silence",
+    "logic_strip_detection_ref": "Strip Silence",
+    "logic_strip_all_silent_policy": "Strip Silence",
     # Fender Studio Pro
     "studiopro_enabled": "General & Mix Templates",
     "studiopro_project_dir": "General & Mix Templates",
     "studiopro_enable_blank_project": "General & Mix Templates",
-    "studiopro_track_gain_method": "Gain Staging & Pre-Insert Trim (InputFX / Mixtool)",
-    "studiopro_trim_plugin": "Gain Staging & Pre-Insert Trim (InputFX / Mixtool)",
-    "studiopro_apply_trim_gain": "Gain Staging & Pre-Insert Trim (InputFX / Mixtool)",
-    "studiopro_stage_bus_faders": "Folders, Buses & Cleanup",
-    "studiopro_auto_route_folders": "Folders, Buses & Cleanup",
-    "studiopro_remove_empty_folders": "Folders, Buses & Cleanup",
-    "studiopro_apply_track_colors": "Folders, Buses & Cleanup",
-    "studiopro_strip_scope": "Strip Silence (Non-Destructive Subclips)",
-    "studiopro_strip_threshold_db": "Strip Silence (Non-Destructive Subclips)",
-    "studiopro_strip_min_duration_ms": "Strip Silence (Non-Destructive Subclips)",
-    "studiopro_strip_start_pad_ms": "Strip Silence (Non-Destructive Subclips)",
-    "studiopro_strip_end_pad_ms": "Strip Silence (Non-Destructive Subclips)",
-    "studiopro_strip_micro_fade_ms": "Strip Silence (Non-Destructive Subclips)",
-    "studiopro_strip_detection_ref": "Strip Silence (Non-Destructive Subclips)",
-    "studiopro_strip_all_silent_policy": "Strip Silence (Non-Destructive Subclips)",
+    "studiopro_track_gain_method": "Gain Staging & Bus Calibration",
+    "studiopro_trim_plugin": "Gain Staging & Bus Calibration",
+    "studiopro_apply_trim_gain": "Gain Staging & Bus Calibration",
+    "studiopro_stage_bus_faders": "Gain Staging & Bus Calibration",
+    "studiopro_auto_route_folders": "Routing, Cleanup & Colors",
+    "studiopro_remove_empty_folders": "Routing, Cleanup & Colors",
+    "studiopro_apply_track_colors": "Routing, Cleanup & Colors",
+    "studiopro_link_template_vcas": "Routing, Cleanup & Colors",
+    "studiopro_strip_scope": "Strip Silence",
+    "studiopro_strip_threshold_db": "Strip Silence",
+    "studiopro_strip_min_duration_ms": "Strip Silence",
+    "studiopro_strip_start_pad_ms": "Strip Silence",
+    "studiopro_strip_end_pad_ms": "Strip Silence",
+    "studiopro_strip_micro_fade_ms": "Strip Silence",
+    "studiopro_strip_detection_ref": "Strip Silence",
+    "studiopro_strip_all_silent_policy": "Strip Silence",
     # Cubase / Nuendo
     "cubase_enabled": "General & Mix Templates",
     "cubase_project_dir": "General & Mix Templates",
     "cubase_enable_blank_project": "General & Mix Templates",
-    "cubase_track_gain_method": "Gain Staging & Pre-Gain (Channel Strip)",
-    "cubase_apply_trim_gain": "Gain Staging & Pre-Gain (Channel Strip)",
-    "cubase_stage_bus_faders": "Folders, Buses & Cleanup",
-    "cubase_auto_route_folders": "Folders, Buses & Cleanup",
-    "cubase_remove_empty_folders": "Folders, Buses & Cleanup",
-    "cubase_apply_track_colors": "Folders, Buses & Cleanup",
-    "cubase_strip_scope": "Strip Silence (Subclip Placement)",
-    "cubase_strip_threshold_db": "Strip Silence (Subclip Placement)",
-    "cubase_strip_min_duration_ms": "Strip Silence (Subclip Placement)",
-    "cubase_strip_start_pad_ms": "Strip Silence (Subclip Placement)",
-    "cubase_strip_end_pad_ms": "Strip Silence (Subclip Placement)",
-    "cubase_strip_micro_fade_ms": "Strip Silence (Subclip Placement)",
-    "cubase_strip_detection_ref": "Strip Silence (Subclip Placement)",
-    "cubase_strip_all_silent_policy": "Strip Silence (Subclip Placement)",
+    "cubase_track_gain_method": "Gain Staging & Bus Calibration",
+    "cubase_apply_trim_gain": "Gain Staging & Bus Calibration",
+    "cubase_stage_bus_faders": "Gain Staging & Bus Calibration",
+    "cubase_auto_route_folders": "Routing, Cleanup & Colors",
+    "cubase_remove_empty_folders": "Routing, Cleanup & Colors",
+    "cubase_apply_track_colors": "Routing, Cleanup & Colors",
+    "cubase_link_template_vcas": "Routing, Cleanup & Colors",
+    "cubase_strip_scope": "Strip Silence",
+    "cubase_strip_threshold_db": "Strip Silence",
+    "cubase_strip_min_duration_ms": "Strip Silence",
+    "cubase_strip_start_pad_ms": "Strip Silence",
+    "cubase_strip_end_pad_ms": "Strip Silence",
+    "cubase_strip_micro_fade_ms": "Strip Silence",
+    "cubase_strip_detection_ref": "Strip Silence",
+    "cubase_strip_all_silent_policy": "Strip Silence",
+    # Ardour
+    "ardour_enabled": "General & Mix Templates",
+    "ardour_project_dir": "General & Mix Templates",
+    "ardour_enable_blank_project": "General & Mix Templates",
+    "ardour_track_gain_method": "Gain Staging & Bus Calibration",
+    "ardour_apply_trim_gain": "Gain Staging & Bus Calibration",
+    "ardour_stage_bus_faders": "Gain Staging & Bus Calibration",
+    "ardour_auto_route_folders": "Routing, Cleanup & Colors",
+    "ardour_remove_empty_folders": "Routing, Cleanup & Colors",
+    "ardour_apply_track_colors": "Routing, Cleanup & Colors",
+    "ardour_link_template_vcas": "Routing, Cleanup & Colors",
+    "ardour_strip_scope": "Strip Silence",
+    "ardour_strip_threshold_db": "Strip Silence",
+    "ardour_strip_min_duration_ms": "Strip Silence",
+    "ardour_strip_start_pad_ms": "Strip Silence",
+    "ardour_strip_end_pad_ms": "Strip Silence",
+    "ardour_strip_micro_fade_ms": "Strip Silence",
+    "ardour_strip_detection_ref": "Strip Silence",
+    "ardour_strip_all_silent_policy": "Strip Silence",
 }
 
 # Explicit display ordering for pages whose ParamSpec list order differs from card order.
@@ -257,40 +289,31 @@ PREFERRED_GROUP_ORDER: tuple[str, ...] = (
     # Analysis
     "Loudness & RMS Windowing",
     "Metering & Display",
+    # Gain Staging (unified console order)
+    "Pre-Fader Targets (To Inserts)",
+    "Post-Fader Placement & Headroom",
+    "Outlier Handling & Peak Relaxation",
+    # Legacy aliases kept for backwards compatibility
     "Default Gain Staging & Headroom",
     "DAW Mix Headroom",
+    "Activation",
+    "Loudness Targets & Ceiling",
+    "Track Overrides",
     # Presentation / Detectors
     "Diagnostic Visibility",
     "Reporting",
     "Thresholds & Sensitivity",
     "Windowed Localization",
     "Low-End Spectral Threshold",
-    # Peak-Capped RMS
-    "Activation",
-    "Loudness Targets & Ceiling",
-    "Track Overrides",
     # Corrective processing
     "Automatic Repair Selection",
     "Subsonic Filter Cutoff",
-    # Shared top card across all DAW processors
+    # Unified 4-card structure across all 6 DAW processors
     "General & Mix Templates",
-    # Pro Tools
     "Gain Staging & Bus Calibration",
-    "Routing, Groups & Cleanup",
-    # DAWproject, REAPER, Logic Pro, Fender Studio Pro, Cubase / Nuendo
-    "Gain Staging & Slot 1 VST3 Trim",
-    "Gain Staging & Slot 1 Trim (JSFX / VST3)",
-    "Gain Staging & Slot 1 Trim (Apple Utility \u2192 Gain)",
-    "Gain Staging & Pre-Insert Trim (InputFX / Mixtool)",
-    "Gain Staging & Pre-Gain (Channel Strip)",
-    "Bus Staging & Cleanup",
-    "Folder, Bus & VCA Cleanup",
-    "Stacks, Buses & Cleanup",
-    "Folders, Buses & Cleanup",
-    # Shared DAW Strip Silence (4th card across Pro Tools, DAWproject, REAPER, Logic Pro, Fender Studio Pro, and Cubase / Nuendo)
-    "Strip Silence (Subclip Placement)",
-    "Strip Silence (Non-Destructive Subclips)",
-    # Pro Tools (collapsed drawer last)
+    "Routing, Cleanup & Colors",
+    "Strip Silence",
+    # Pro Tools (collapsed drawer last when PTSL UI enabled)
     "PTSL Connection Settings",
 )
 
@@ -417,56 +440,232 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         impact_scope="display",
     ),
     "default_gain_staging_mode": ParamHelp(
-        summary="Sets the initial session gain staging policy when opening a new folder with this preset.",
+        summary="Chooses the starting gain-staging mode when you open a new multitrack folder with this preset.",
         what_it_controls=(
-            "Chooses whether new unsaved sessions start in Preserve Mix (inverse faders), "
-            "Unity (0.0 dB faders), or Off (0.0 dB pre-insert & faders). Can be changed per "
-            "project in Phase 1 or the Phase 2 Session Config header without editing the preset."
+            "Sets whether new unsaved sessions start in Preserve Mix (inverse faders), "
+            "Unity (0.0 dB faders), or Off (no automatic gain staging). You can always switch "
+            "the mode for an individual song in Phase 1 or Phase 2 without editing your preset."
         ),
         option_effects={
             "preserve_mix": (
-                "Applies +g pre-insert gain (native Clip/Item/Region Gain or Trim) and writes "
-                "\u2212g inverse faders to preserve the client's rough-mix balance."
+                "Applies calibrated pre-insert clip or trim gain to hit your insert sweet spot, "
+                "then moves each track fader by the exact opposite amount so the client's rough-mix "
+                "balance stays intact."
             ),
             "unity": (
-                "Applies +g pre-insert gain and leaves track & bus faders at 0.0 dB unity "
-                "\u2014 ideal for raw or unmixed multitracks."
+                "Applies calibrated pre-insert clip or trim gain and leaves track and bus faders "
+                "at 0.0 dB unity \u2014 ideal for raw or unmixed multitracks."
             ),
             "off": (
-                "Bypasses Peak-Capped RMS gain staging session-wide (0.0 dB pre-insert & faders, "
-                "zero track plugins). Corrective Processing repairs remain available."
+                "Turns off automatic Peak-Capped RMS gain staging across the session (0.0 dB "
+                "pre-insert gain and 0.0 dB faders, with no track trim plugins inserted). "
+                "Corrective audio repairs remain available."
             ),
         },
         when_to_adjust=(
-            "Keep Preserve Mix for client mixes whose rough-mix balance you want intact.",
-            "Switch to Unity for raw multitracks where you prefer every fader starting at 0.0 dB.",
+            "Keep Preserve Mix for client mixes whose rough-mix balance you want to start from.",
+            "Switch to Unity for raw multitracks where you prefer every fader starting flat at 0.0 dB.",
         ),
         interactions=(
-            "Initializes new unsaved folders in the GUI (and programmatic configs without CLI override flags). Saved .spsession files always restore their own saved mode.",
+            "Sets the starting mode for newly opened folders only; saved .spsession files always restore their own saved mode.",
             "Switching Config Preset or clicking Revert to Preset in an open session preserves that session's active Gain Staging choice.",
-            "Live-drives Preferences \u203a DAW Processors Signal Chain Previews immediately.",
+            "Updates the Signal Chain Previews on every DAW Processor settings page immediately.",
         ),
-        impact_scope="display",
+        impact_scope="new_session",
+    ),
+    "fader_headroom_mode": ParamHelp(
+        summary="Automatically reserves positive fader travel above 0 dB for each DAW's fader ceiling.",
+        what_it_controls=(
+            "Sets how much positive fader travel above 0 dB is reserved for rides on each DAW "
+            "ceiling in Preserve Mix mode. Quiet banks move up toward 0 dB and hot banks move "
+            "down into the fine fader taper around unity, adapting automatically when you switch "
+            "between +6 dB, +10 dB, and +12 dB DAWs."
+        ),
+        option_effects={
+            "auto_balanced": (
+                "Reserves 60% above unity: Cubase/Logic/DAWproject/Ardour +6 dB \u2192 normal \u2264 +2.4 dB "
+                "(outlier +4.0 dB); Studio Pro +10 dB \u2192 +4.0 dB; Pro Tools/REAPER +12 dB \u2192 +4.8 dB; "
+                "capped at +6.0 dB on +24/+48 dB rails."
+            ),
+            "auto_extra_room": (
+                "Reserves 70% above unity (+1.8 dB on +6 dB DAWs, +3.6 dB on +12 dB DAWs) "
+                "for heavier upward fader rides."
+            ),
+            "auto_max_res": (
+                "Reserves 50% above unity (+3.0 dB on +6 dB DAWs, +6.0 dB on +12 dB DAWs) "
+                "to keep more faders right around 0 dB."
+            ),
+            "custom": (
+                "Uses the literal Custom headroom (dB) value below. Setting Custom to 0.0 dB "
+                "disables automatic cut shifts and relaxation while retaining dry-output safety."
+            ),
+        },
+        when_to_adjust=(
+            "Keep Balanced (60%) for automatic DAW switching across Cubase, Logic, Studio Pro, REAPER, Ardour, and Pro Tools.",
+            "Switch to Custom (dB) only when you want a fixed dB reserve independent of the active DAW ceiling.",
+        ),
+        interactions=(
+            "Custom headroom (dB) is dimmed while an automatic profile is selected and activates when Custom (dB) is chosen.",
+            "Target Peak and Target RMS remain user preferences; fixed output safety caps (\u22122 dBFS / \u22121 dBTP) guard blank and no-terminal exports.",
+            "Recalculates live in Phase 3 without re-running Phase 2 analysis.",
+        ),
+        impact_scope="phase3",
     ),
     "fader_headroom_db": ParamHelp(
-        summary="Reserves fader travel below your DAW's fader ceiling by shifting all inverse faders together.",
+        summary="Literal positive fader headroom reserve (dB) used when Ride-Room Profile is set to Custom (dB).",
         what_it_controls=(
-            "Inverse fader offsets preserve the original mix balance after clip/trim gain is applied. "
-            "If any track's inverse fader would land too close to the DAW's fader ceiling (+12 dB in Pro Tools, "
-            "template ceiling in DAWproject), SessionPrep shifts ALL track faders down uniformly so the highest "
-            "fader leaves at least this much mixing room. Set to 0 to disable shifting."
+            "Sets an explicit fader reserve below your DAW's positive fader ceiling when Ride-Room "
+            "Profile is set to Custom (dB). The normal fader target becomes ceiling \u2212 headroom "
+            "(a reserve larger than the ceiling intentionally permits a negative target). Setting "
+            "Custom headroom to 0.0 dB disables automatic cut shifts and outlier relaxation while "
+            "keeping configured terminal dry-output safety checks active."
         ),
-        effect_low="Less uniform fader shift; loud boosts can leave faders high near the top of the throw.",
-        effect_high="Pulls the whole mix bank further down for generous upward fader throw during mixing.",
+        effect_low="Less reserve; normal faders may sit higher and closer to the DAW's positive fader ceiling.",
+        effect_high="More upward ride room reserved below the fader ceiling, pulling hot banks further down.",
         when_to_adjust=(
-            "Keep at 8.0 dB so the highest fader sits around +4 dB on a +12 dB fader throw.",
-            "Set to 0.0 dB if you want exact 1:1 inverse fader offsets with no global bank shift.",
+            "Leave Ride-Room Profile on Balanced (60%) unless a studio delivery template specifies an exact dB reserve.",
+            "Set Custom headroom to 0.0 dB if you want exact 1:1 inverse faders with no automatic cut shifts.",
         ),
         interactions=(
-            "Applies to inverse fader offsets whenever Session Gain Staging is set to Preserve Mix.",
-            "Relative balance between tracks is always preserved because every track receives the same shift.",
+            "Only active when Ride-Room Profile = Custom (dB).",
+            "Applies live in Phase 3 without re-analyzing audio.",
         ),
-        impact_scope="phase2",
+        impact_scope="phase3",
+    ),
+    "fader_post_headroom_enabled": ParamHelp(
+        summary="Shifts each non-terminal fader bank symmetrically downward so active post-fader meters stay cleanly below 0 dBFS.",
+        what_it_controls=(
+            "When raw 32-bit float stems peak above 0 dBFS, an inverse fader restoring the client's "
+            "rough-mix balance can still push a channel or bus post-fader meter into the red even though "
+            "its pre-insert level is cleanly calibrated to Peak ceiling. Enabling this option shifts each "
+            "non-terminal bank (audio tracks and intermediate buses, including P95/P90 outliers) down "
+            "symmetrically by the exact amount needed so every active post-fader sample peak stays at or "
+            "below Max post-fader peak (dBFS). Pre-Fader Targets (To Inserts) and 0.00 dB dry relative "
+            "balance remain completely unchanged."
+        ),
+        when_to_adjust=(
+            "Keep enabled (default) for clean, non-clipping post-fader channel and bus meters on every DAW.",
+            "Disable if you want purely ride-room-driven fader placement even when hot float stems peak above 0 dBFS post-fader.",
+        ),
+        interactions=(
+            "Downstream summing buses automatically absorb the upstream headroom shift in Slot A Trim / Pre-Gain, keeping bus inserts at Target Peak/RMS and 0.00 dB relative balance.",
+            "Skipped, silent, Noise Floor, manually overridden, and terminal Mix Bus / Master channels are excluded; Unity, Off, named anchor, and Custom 0.0 dB modes take precedence.",
+            "If an extreme float stem collides with a downstream bus trim boost rail, only the post-fader shift relaxes to the tightest feasible rail bound without breaking 0.00 dB dry balance.",
+            "Applies live in Phase 3 using the cached streaming baseline without re-running Phase 2 analysis.",
+        ),
+        impact_scope="phase3",
+    ),
+    "fader_post_max_peak_db": ParamHelp(
+        summary="Maximum allowed post-fader sample peak (dBFS) across active tracks and intermediate buses.",
+        what_it_controls=(
+            "Sets the post-fader sample-peak ceiling for every non-terminal track and bus bank "
+            "(including P95/P90 outliers) when 'Shift faders for post-fader headroom' is enabled. "
+            "Because Pre-Fader Targets (To Inserts) stay untouched, lowering this value shifts the "
+            "fader bank symmetrically downward to open extra post-fader meter headroom while preserving "
+            "0.00 dB dry relative mix balance."
+        ),
+        effect_low="More post-fader headroom (e.g. \u22123 to \u22126 dBFS); shifts the whole bank further down.",
+        effect_high="Keeps faders closer to 0 dB unity (up to 0.0 dBFS); less post-fader meter margin.",
+        when_to_adjust=(
+            "Keep at \u22121.0 dBFS (default) for clean post-fader meters with minimal fader movement.",
+            "Lower to \u22123.0 dBFS if you prefer extra post-fader safety margin before downstream analog-modeled bus stages.",
+        ),
+        interactions=(
+            "Gated by 'Shift faders for post-fader headroom' (dimmed when disabled; help remains clickable).",
+            "Applies to all non-terminal cuts (audio tracks and intermediate buses, including outliers); terminal Mix Bus / Master outputs remain protected by \u22122.0 dBFS / \u22121.0 dBTP dry-output safety.",
+            "Downstream buses automatically compensate the shift via Slot A Trim / Pre-Gain without changing insert calibration.",
+            "Applies live in Phase 3 without re-running Phase 2 analysis.",
+        ),
+        impact_scope="phase3",
+    ),
+    "fader_rebalance_mode": ParamHelp(
+        summary="Prevents one or two unusually hot tracks from pulling the rest of your mix faders down too low.",
+        what_it_controls=(
+            "In Preserve Mix mode, one heavily cut outlier track (such as a slammed kick, snare, or "
+            "synth) would normally pull the entire fader bank down by 6\u201310 dB into the coarse lower "
+            "end of the fader scale. Robust rebalancing lets the top few outlier tracks sit slightly "
+            "higher \u2014 inside the reserved outlier zone \u2014 so the rest of your mix stays in the "
+            "0 to \u22126 dB fader sweet spot. Gain-linked groups and split-stereo L/R pairs count as "
+            "one track when counting outliers."
+        ),
+        option_effects={
+            "p100": "Anchors the shared fader shift to the single highest track with no automatic outliers. Matches older session recall behavior.",
+            "p95": "Activates once a session has at least 8 tracks or linked groups (allowing 1 outlier at 8\u201321 tracks, 2 at 22\u201341) so the hottest 5% can sit in the upper outlier band.",
+            "p90": "Activates at 5 or more tracks or linked groups (allowing 1 outlier at 5\u201311 tracks, 2 at 12\u201321) \u2014 helpful on sessions with several loud peak-heavy stems.",
+        },
+        when_to_adjust=(
+            "Keep P95 (default) so 1\u20132 hot stems never push dozens of instruments down out of the 0 to \u22126 dB fader sweet spot.",
+            "Use P100 if you strictly want every track fader kept below the normal fader target with zero automatic outliers.",
+        ),
+        interactions=(
+            "Can be overridden per session in Phase 3 Signal Flow (P100 / P95 / P90) without re-running Phase 2 analysis.",
+            "Use the per-track Outlier checkboxes in Phase 3 Signal Flow to manually include or exclude individual tracks (kept in sync across gain-linked groups).",
+            "Named fader anchors take priority over automatic headroom rebalancing.",
+        ),
+        impact_scope="phase3",
+    ),
+    "fader_outlier_headroom_db": ParamHelp(
+        summary="Minimum upward fader room kept below your DAW's top fader limit for outlier tracks.",
+        what_it_controls=(
+            "Sets how much room to ride up remains above outlier tracks so they never sit pinned "
+            "against the top of the fader travel. Outliers are also kept within 4.0 dB above the "
+            "normal fader target so they stay in the usable upper fader range. At the default 2.0 dB, "
+            "outliers stay at or below +4.0 dB on +6 dB DAWs (Cubase, Logic, DAWproject, Ardour), "
+            "+6.0 dB on +10 dB DAWs (Studio Pro), and +8.0 dB on +12 dB DAWs (Pro Tools, REAPER)."
+        ),
+        effect_low="Allows outlier faders closer to the top of the DAW's fader travel (still capped at 4.0 dB above normal tracks).",
+        effect_high="Reserves more upward ride room on outlier tracks, triggering slightly more peak relaxation or shared bank shift.",
+        when_to_adjust=(
+            "Keep at 2.0 dB so even hot outlier tracks retain immediate +2 dB of upward ride room.",
+            "Raise to 3.0\u20134.0 dB if you frequently push outlier stems above their starting rough-mix balance.",
+        ),
+        interactions=(
+            "Also ensures parent folder buses fed by a single track stay comfortably below the fader ceiling.",
+            "Updates immediately in Phase 3 Signal Flow without re-running Phase 2 analysis.",
+        ),
+        impact_scope="phase3",
+    ),
+    "fader_rebalance_outlier_relax": ParamHelp(
+        summary="Slightly eases peak attenuation on outlier tracks so they fit cleanly without dragging other faders down.",
+        what_it_controls=(
+            "When an outlier track's inverse fader would still sit above the outlier fader limit, "
+            "SessionPrep eases that track's clip or trim attenuation by only the minimum amount needed "
+            "to make it fit \u2014 keeping the exact mix balance without pulling down the rest of the mix. "
+            "Strict safety limits always keep the track well away from clipping: sample peaks stay at "
+            "or below \u22122.0 dBFS (and never more than 4.0 dB above Peak ceiling), true peaks stay at "
+            "or below \u22121.0 dBTP (or sample peaks stay at or below \u22125.5 dBFS and within 0.5 dB "
+            "of Peak ceiling if true peak was not measured), RMS stays within 3.0 dB of Target RMS, "
+            "cuts are never turned into boosts, and downstream folder buses stay within their fader limit."
+        ),
+        when_to_adjust=(
+            "Keep enabled for fast daily mixing so one loud, clipped snare or synth hit never drags 60 other faders down.",
+            "Disable if your channel-strip compressors or saturators require every single track to sit strictly at or below Peak ceiling.",
+        ),
+        interactions=(
+            "Automatically locked off on tracks with manual gain or RMS overrides, baked audio exports, and named fader-anchor sessions.",
+            "Applies live in Phase 3 and refreshes post-gain Strip Silence previews automatically.",
+        ),
+        impact_scope="phase3",
+    ),
+    "fader_strict_bus_relaxation": ParamHelp(
+        summary="Forbids peak relaxation on every summing bus while keeping track-level outlier relaxation available.",
+        what_it_controls=(
+            "Forces a 0.0 dB pre-insert relaxation budget on all summing buses (including mixed buses "
+            "driven by an outlier track) so every bus insert sees strictly calibrated pre-insert peaks "
+            "at or below Target Peak. When disabled (default), mixed buses containing a dominant outlier "
+            "may use protected relaxation (capped at \u22123.0 dBFS and +1.5 dB RMS) only when required "
+            "to stay within the outlier fader band."
+        ),
+        when_to_adjust=(
+            "Leave disabled (default) for high-throughput mixing so one hot stem in a vocal or drum bus does not drag sibling stem faders down.",
+            "Enable if fixed-threshold bus compressors or saturators require strict 0.0 dB peak relaxation on every summing bus.",
+        ),
+        interactions=(
+            "Gated by 'Allow bounded peak relaxation for outliers' (when track/bus relaxation is disabled globally, bus relaxation is already 0.0 dB).",
+            "Strictly independent of phase-sensitive strict path alignment and Dry Null verification.",
+            "Refreshes Signal Flow live in Phase 3 without re-running Phase 2 analysis.",
+        ),
+        impact_scope="phase3",
     ),
 
     # ── Presentation ────────────────────────────────────────────────────
@@ -488,10 +687,10 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
 
     # ── Corrective processing (Repairs) ─────────────────────────────────
     "repair_auto_dc": ParamHelp(
-        summary="Automatically pre-select 2 Hz DC offset removal on tracks with persistent signed bias.",
+        summary="Automatically pre-select 2 Hz DC offset removal on tracks with persistent DC offset.",
         what_it_controls=(
             "When enabled, Phase 2 automatically checks the DC Removal repair toggle for any track "
-            "whose DC Offset detector reports a persistent bias above threshold. Uses a transparent "
+            "whose DC Offset detector reports a persistent DC offset above threshold. Uses a transparent "
             "2 Hz high-pass filter during Phase 2 Prepare rendering."
         ),
         when_to_adjust=(
@@ -499,7 +698,7 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
             "Keep off if you prefer to review and opt in to DC removal track-by-track in Phase 2.",
         ),
         interactions=(
-            "Driven by the DC Offset detector's threshold (dc_offset_warn_db).",
+            "Driven by the DC Offset detector's warning threshold.",
             "Applied before subsonic filtering and normalization when rendering prepared audio.",
         ),
         impact_scope="phase2",
@@ -516,7 +715,7 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
             "Keep off on electronic/cinematic projects with intentional sub-30 Hz LFE or synth sub-bass.",
         ),
         interactions=(
-            "Corner frequency is set by Low-cut cutoff (Hz) (repair_low_cut_hz).",
+            "Corner frequency is set by Low-cut cutoff (Hz).",
             "Triggered by the Subsonic Energy detector.",
         ),
         impact_scope="phase2",
@@ -524,16 +723,16 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
     "repair_auto_ultrasonic": ParamHelp(
         summary="Automatically pre-select ultrasonic low-pass filtering on high sample-rate tracks with HF noise.",
         what_it_controls=(
-            "When enabled, Phase 2 automatically selects a linear-phase 22 kHz (−6 dB) low-pass filter "
-            "for high-rate sources (>= 50 kHz) that carry sustained non-musical energy above 24.1 kHz, "
-            "such as converter noise shaping or switch-mode power-supply whine."
+            "When enabled, Phase 2 automatically selects a linear-phase 22 kHz (\u22126 dB) low-pass filter "
+            "for high-sample-rate tracks (50 kHz and above, such as 88.2 or 96 kHz) that carry sustained "
+            "non-musical energy above 24.1 kHz, such as converter noise shaping or power-supply whine."
         ),
         when_to_adjust=(
             "Enable on 88.2/96 kHz sessions where ultrasonic noise can cause aliasing in nonlinear plugins.",
             "Leave off for sound-design stems meant to be pitched down aggressively.",
         ),
         interactions=(
-            "Applies only to tracks with sample rates >= 50 kHz flagged by the Ultrasonic Content detector.",
+            "Applies only to high-sample-rate tracks (50 kHz and above) flagged by the Ultrasonic Content detector.",
         ),
         impact_scope="phase2",
     ),
@@ -543,14 +742,14 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
             "Sets the cutoff frequency of the whole-track high-pass filter applied when a track's "
             "Subsonic Filter repair is active during Phase 2 Prepare."
         ),
-        effect_low="Gentle infrasonic cleanup (5–15 Hz); preserves lowest bass fundamentals and sub-synths.",
-        effect_high="Stronger low-end rolloff (25–40 Hz); removes aggressive mic stand thumps and room rumble.",
+        effect_low="Gentle infrasonic cleanup (5\u201315 Hz); preserves lowest bass fundamentals and sub-synths.",
+        effect_high="Stronger low-end rolloff (25\u201340 Hz); removes aggressive mic stand thumps and room rumble.",
         when_to_adjust=(
             "Keep at 10 Hz (default) for transparent DC/infrasonic protection without touching musical sub-bass.",
-            "Raise to 20–30 Hz if you only run auto low-cut on guitars, vocals, and room mics.",
+            "Raise to 20\u201330 Hz if you only run auto low-cut on guitars, vocals, and room mics.",
         ),
         interactions=(
-            "Used whenever Subsonic Filter is enabled (automatically via repair_auto_low_cut or manually per track).",
+            "Used whenever Subsonic Filter is enabled (automatically via Auto Subsonic Filter or manually per track).",
         ),
         impact_scope="phase2",
     ),
@@ -592,7 +791,7 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         impact_scope="phase2",
     ),
     "dc_offset_warn_db": ParamHelp(
-        summary="DC offset level (in dBFS) above which a track is flagged for signed bias.",
+        summary="DC offset level (in dBFS) above which a track is flagged for DC offset.",
         what_it_controls=(
             "Sets the warning threshold for the track's mean sample value (0 Hz offset) expressed in dBFS. "
             "Values closer to 0 dB represent larger constant voltage offsets that eat headroom and cause edit clicks."
@@ -604,20 +803,21 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
             "Lower to −50 dB for mastering-grade hygiene or synth stems with asymmetrical waveforms you want inspected.",
         ),
         interactions=(
-            "Determines which tracks are auto-selected when 'DC removal' (repair_auto_dc) is enabled.",
+            "Determines which tracks are auto-selected when Auto DC Removal is enabled under Corrective processing.",
         ),
         impact_scope="phase2",
     ),
     "corr_warn": ParamHelp(
         summary="Stereo phase correlation threshold below which mono-compatibility warnings trigger.",
         what_it_controls=(
-            "Sets the minimum acceptable L/R Pearson correlation (−1.0 = out of phase, 0.0 = uncorrelated wide "
-            "stereo, +1.0 = mono). Tracks or windows dipping below this value risk thinness or cancellation in mono."
+            "Sets the minimum acceptable left/right phase correlation (\u22121.0 = out of phase, 0.0 = wide "
+            "uncorrelated stereo, +1.0 = identical mono). Tracks or sections dipping below this value "
+            "risk sounding thin or disappearing when summed to mono."
         ),
-        effect_low="Less sensitive (closer to −1.0); flags only severe phase inversion.",
+        effect_low="Less sensitive (closer to \u22121.0); flags only severe phase inversion.",
         effect_high="More sensitive (closer to 0.0 or +0.2); warns earlier on wide stereo wideners or Haas delays.",
         when_to_adjust=(
-            "Keep at −0.3 to catch real phase cancellation without false alarms on wide reverbs.",
+            "Keep at \u22120.3 to catch real phase cancellation without false alarms on wide reverbs.",
             "Raise to 0.0 for broadcast/club deliveries that require strict mono compatibility.",
         ),
         interactions=(
@@ -628,14 +828,14 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
     "mono_loss_warn_db": ParamHelp(
         summary="Maximum acceptable RMS loudness drop (in dB) when summing a stereo track to mono.",
         what_it_controls=(
-            "Measures how many dB quieter a stereo track becomes when folded down via (L + R) / 2 "
-            "compared to its stereo RMS level. High loss indicates phase cancellation between left and right."
+            "Measures how many dB quieter a stereo track becomes when summed to mono "
+            "compared to its stereo level. High loss indicates phase cancellation between left and right."
         ),
-        effect_low="More sensitive (e.g. 3–4 dB); flags moderate stereo width loss in mono.",
-        effect_high="Less sensitive (e.g. 8–10 dB); warns only on severe collapse in mono.",
+        effect_low="More sensitive (e.g. 3\u20134 dB); flags moderate stereo width loss in mono.",
+        effect_high="Less sensitive (e.g. 8\u201310 dB); warns only on severe collapse in mono.",
         when_to_adjust=(
             "Keep at 6.0 dB for balanced pop/rock mixing.",
-            "Lower to 3.0–4.0 dB on lead instruments, bass stereo widens, or club/broadcast stems.",
+            "Lower to 3.0\u20134.0 dB on lead instruments, bass stereo widens, or club/broadcast stems.",
         ),
         interactions=(
             "Evaluated alongside Stereo correlation warning threshold on stereo tracks.",
@@ -646,7 +846,7 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         summary="Localizes stereo phase cancellation in both time and 1/3-octave frequency bands.",
         what_it_controls=(
             "When enabled, scans stereo correlation and mono fold-down loss across time windows "
-            "and 1/3-octave STFT bands so phase problems (such as out-of-phase sub-bass, "
+            "and 1/3-octave frequency bands so phase problems (such as out-of-phase sub-bass, "
             "widener artifacts, or phasey reverb tails) are highlighted as exact time \u00d7 frequency "
             "boxes on the Spectrogram. Whole-file metrics are always computed regardless."
         ),
@@ -668,10 +868,10 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         effect_high="Longer averaging; highlights only sustained out-of-phase sections.",
         when_to_adjust=(
             "Keep at 250 ms (~16th-note resolution) to catch widener artifacts without over-triggering.",
-            "Raise to 500–1000 ms if wide chorus effects create too many short regions.",
+            "Raise to 500\u20131000 ms if wide chorus effects create too many short regions.",
         ),
         interactions=(
-            "Only applies when Windowed analysis (corr_windowed) is enabled.",
+            "Only applies when Windowed analysis is enabled.",
         ),
         impact_scope="phase2",
     ),
@@ -687,7 +887,7 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
             "Keep at 20 for quick review; raise if inspecting an entire live concert stereo stem.",
         ),
         interactions=(
-            "Only applies when Windowed analysis (corr_windowed) is enabled.",
+            "Only applies when Windowed analysis is enabled.",
         ),
         impact_scope="phase2",
     ),
@@ -703,7 +903,7 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
             "Disable if you want identical correlation and mono-loss thresholds across all frequencies.",
         ),
         interactions=(
-            "Requires Windowed analysis (corr_windowed) to be enabled.",
+            "Requires Windowed analysis to be enabled.",
             "Enables Low-end crossover frequency (Hz), Low-end correlation threshold, and Low-end mono folddown loss (dB).",
         ),
         impact_scope="phase2",
@@ -769,11 +969,11 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
             "files whose left and right channels are identical (or differ only by dither noise) and can "
             "be safely collapsed to a single mono track."
         ),
-        effect_low="Stricter (e.g. 1e-9 = near bit-exact); even tiny dither differences keep the file stereo.",
-        effect_high="More tolerant (e.g. 1e-4 / −80 dBFS); collapses dithered or lightly processed dual-mono files.",
+        effect_low="Stricter (e.g. 1e-9 / ~−180 dBFS = virtually bit-exact); even tiny dither differences keep the file stereo.",
+        effect_high="More tolerant (e.g. 1e-4 / ~−80 dBFS); collapses dithered or lightly processed dual-mono files.",
         when_to_adjust=(
             "Keep at 1e-5 (~−100 dBFS) to catch bounced dual-mono stems including 24-bit dither.",
-            "Lower to 1e-9 if only virtually bit-identical L/R files should be auto-flagged (must stay > 0).",
+            "Lower to 1e-9 (~−180 dBFS) if only virtually bit-identical L/R files should be auto-flagged (must stay > 0).",
         ),
         interactions=(
             "Runs in Phase 1 Track Layout — changing this requires rerunning Track Layout.",
@@ -810,7 +1010,7 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
             "Lower to 20 Hz for EDM, hip-hop, or film mixes with intentional 25–30 Hz sub-bass.",
         ),
         interactions=(
-            "Detection boundary only — the actual repair filter cutoff is configured separately in Corrective processing (repair_low_cut_hz).",
+            "Detection boundary only \u2014 the actual repair filter cutoff is set separately under Corrective processing (Low-cut cutoff).",
         ),
         impact_scope="phase2",
     ),
@@ -818,18 +1018,18 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         summary="Subsonic-to-total energy ratio (in dB) that triggers a subsonic rumble warning.",
         what_it_controls=(
             "Compares energy below Subsonic cutoff frequency against the track's total energy. "
-            "At −20 dB (1% of total energy), a single track barely shows it, but summing 8–12 tracks "
+            "At \u221220 dB (1% of total energy), a single track barely shows it, but summing 8\u201312 tracks "
             "with correlated room rumble steals mix-bus headroom."
         ),
-        effect_low="More sensitive (e.g. −25 dB / ~0.3% energy); stricter low-end cleanliness check.",
-        effect_high="Less sensitive (e.g. −15 dB / ~3% energy); flags only obvious rumble or stand thumps.",
+        effect_low="More sensitive (e.g. \u221225 dB / ~0.3% energy); stricter low-end cleanliness check.",
+        effect_high="Less sensitive (e.g. \u221215 dB / ~3% energy); flags only obvious rumble or stand thumps.",
         when_to_adjust=(
-            "Keep at −20 dB for general mix prep.",
-            "Use −25 dB for dense live drum/band sessions where low-end buildup compounds across mics.",
-            "Use −15 dB to avoid flagging resonant acoustic instruments.",
+            "Keep at \u221220 dB for general mix prep.",
+            "Use \u221225 dB for dense live drum/band sessions where low-end buildup compounds across mics.",
+            "Use \u221215 dB to avoid flagging resonant acoustic instruments.",
         ),
         interactions=(
-            "Determines which tracks are auto-selected when 'Subsonic filter' (repair_auto_low_cut) is enabled.",
+            "Determines which tracks are auto-selected when Auto Subsonic Filter is enabled under Corrective processing.",
         ),
         impact_scope="phase2",
     ),
@@ -859,7 +1059,7 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
             "Keep at 500 ms for a reliable balance of low-frequency accuracy and timeline localization.",
         ),
         interactions=(
-            "Only applies when Windowed analysis (subsonic_windowed) is enabled.",
+            "Only applies when Windowed analysis is enabled.",
         ),
         impact_scope="phase2",
     ),
@@ -875,7 +1075,7 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
             "Keep at 20 for typical songs; increase when auditing long live-venue multitracks.",
         ),
         interactions=(
-            "Only applies when Windowed analysis (subsonic_windowed) is enabled.",
+            "Only applies when Windowed analysis is enabled.",
         ),
         impact_scope="phase2",
     ),
@@ -960,7 +1160,7 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         interactions=(
             "Has no effect if Peak-Capped RMS Enabled is turned off.",
         ),
-        impact_scope="display",
+        impact_scope="new_session",
     ),
     "target_rms": ParamHelp(
         summary="Nominal RMS operating level (in dBFS) for sustained tracks and analog-modeled inserts.",
@@ -994,7 +1194,7 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
             "Lower to −9.0 dBFS if using vintage plugins sensitive to hot transient peaks.",
         ),
         interactions=(
-            "Works together with Target RMS (dBFS): effective gain = min(gain_to_target_rms, gain_to_peak_ceiling, max_gain_db).",
+            "Works together with Target RMS (dBFS) and Max boost (dB): each track receives whichever gain is lowest so it never exceeds Peak ceiling or Max boost.",
             "Tracks matching Force peak pattern always target this ceiling directly.",
         ),
         impact_scope="phase2",
@@ -1003,13 +1203,13 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         summary="Upper cap (in dB) on automatic positive gain boost applied to very quiet stems.",
         what_it_controls=(
             "Prevents extreme automatic amplification of quiet ambience tracks, distant room mics, or "
-            "low-level noise floors. Tracks at or below −70.0 dBFS peak are treated as silent and held at 0.0 dB."
+            "low-level noise floors. Tracks at or below \u221270.0 dBFS peak are treated as silent and held at 0.0 dB."
         ),
-        effect_low="More conservative boost (e.g. 12–18 dB); keeps very quiet stems from pulling up noise floor.",
+        effect_low="More conservative boost (e.g. 12\u201318 dB); keeps very quiet stems from pulling up noise floor.",
         effect_high="Allows heavier recovery boost (up to 36 dB) on severely under-recorded stems.",
         when_to_adjust=(
             "Keep at 24.0 dB for balanced studio protection.",
-            "Lower to 12–15 dB if quiet bleed/ambience tracks are getting boosted too aggressively.",
+            "Lower to 12\u201315 dB if quiet bleed/ambience tracks are getting boosted too aggressively.",
         ),
         interactions=(
             "Caps positive gain only; attenuation (negative gain) on loud tracks is never capped.",
@@ -1017,10 +1217,11 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         impact_scope="phase2",
     ),
     "force_peak": ParamHelp(
-        summary="Optional regular expression forcing matching track names to normalize by peak ceiling.",
+        summary="Optional track-name pattern forcing matching tracks to normalize strictly to Peak ceiling.",
         what_it_controls=(
-            "Any track whose filename matches this case-insensitive regex bypasses Target RMS and is "
-            "always normalized directly to Peak ceiling (dBFS). Leave empty to let crest factor decide automatically."
+            "Any track whose filename matches this case-insensitive pattern (separate multiple keywords "
+            "with |, such as kick|snare|tom|clap) bypasses Target RMS and normalizes directly to "
+            "Peak ceiling (dBFS). Leave empty to let each track's crest factor decide automatically."
         ),
         when_to_adjust=(
             "Use patterns like 'kick|snare|tom|clap' if you want specific drum close mics strictly peak-aligned.",
@@ -1040,7 +1241,7 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
             "Disabling keeps your saved Pro Tools settings intact without cluttering Phase 3."
         ),
         when_to_adjust=(
-            "Disable if you transfer exclusively to DAWproject-compatible DAWs (Cubase, Studio One, Bitwig, etc.).",
+            "Disable if you export exclusively to other DAWs.",
         ),
         interactions=(
             "Affects Phase 3 Session Assembly availability only; never requires re-analyzing audio.",
@@ -1053,11 +1254,11 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
             "Chooses how SessionPrep builds the Pro Tools session in Phase 3. Offline .ptx Writer "
             "reads the template .ptxt directly and writes the complete .ptx session and Audio Files/ "
             "folder on disk with no Pro Tools running. Live PTSL + .ptx Hybrid automates a running "
-            "Pro Tools instance over gRPC and then applies post-close .ptx patches."
+            "Pro Tools instance via Pro Tools Scripting (PTSL) and applies post-close .ptx updates."
         ),
         option_effects={
-            "offline_ptx": "Fast, deterministic offline .ptx creation directly from the .ptxt template — no running Pro Tools instance, gRPC port, or temporary directory needed.",
-            "ptsl_hybrid": "Automates a running Pro Tools instance over PTSL gRPC, then patches advanced routing/gain staging on close. Uses the 7 PTSL Connection Settings.",
+            "offline_ptx": "Fast, deterministic offline .ptx creation directly from the .ptxt template \u2014 no running Pro Tools instance, network port, or temporary directory needed.",
+            "ptsl_hybrid": "Automates a running Pro Tools instance via Pro Tools Scripting (PTSL), then applies advanced routing and gain staging on close. Uses the 7 PTSL Connection Settings.",
         },
         when_to_adjust=(
             "Use Offline .ptx Writer (default) for fastest, zero-setup session creation on Windows, macOS, or Linux.",
@@ -1074,7 +1275,7 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
             "Sets the base directory for new Pro Tools sessions created in Phase 3. When set, "
             "clicking Create writes directly into <Project directory>/<ProjectName>/<ProjectName>.ptx "
             "plus Audio Files/ without a folder prompt. Leave empty to choose a parent folder on "
-            "each Create (starting from Global › Default project directory or the current session folder)."
+            "each Create (starting from Global \u203a Default project directory or the current session folder)."
         ),
         when_to_adjust=(
             "Set to your studio's main Mix Sessions drive/folder for one-click Phase 3 creation and Batch Mode.",
@@ -1088,7 +1289,7 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
     "protools_enable_blank_project": ParamHelp(
         summary="Expose the built-in zero-template 'Blank Pro Tools Project' target.",
         what_it_controls=(
-            "When checked, you can synthesize a fresh Pro Tools .ptx session from scratch without "
+            "When checked, you can create a fresh Pro Tools .ptx session from scratch without "
             "configuring a .ptxt template. Routing Folders and stereo buses routed to Out 1-2 are "
             "auto-created from active SessionPrep groups."
         ),
@@ -1102,61 +1303,65 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         impact_scope="phase3",
     ),
     "protools_trim_plugin": ParamHelp(
-        summary="Preferred Slot A gain-trim AAX plugin auto-inserted on busses when calibration requires trim.",
+        summary="Preferred Slot A AAX gain-trim plugin for Pro Tools mix buses during Signal Flow bus calibration.",
         what_it_controls=(
-            "Selects which supported AAX gain-trim plugin SessionPrep inserts into Slot A of Routing "
-            "Folders or Subgroup Aux busses when bus staging requires pre-insert gain trim. Third-party "
-            "choices are cross-validated against your local Pro Tools AAX plugin cache; stock Avid Trim "
-            "is always available."
+            "Selects which supported AAX gain-trim plugin SessionPrep uses in Slot A of Routing "
+            "Folders and Aux buses when Stage Mix Buses (Signal Flow) requires pre-insert bus trim. "
+            "Pro Tools audio tracks always use native pre-insert Clip Gain; Slot A AAX Trim applies "
+            "to mix buses only. Auto keeps any supported trim already in Slot A (activating, "
+            "unbypassing, and setting its gain in place) and falls back to stock Avid Trim on empty "
+            "slots; explicit choices update matching trims in place, replace other supported trim "
+            "plugins in Slot A, and insert a fresh calibrated instance automatically when Slot A is "
+            "empty. Unrelated plugins in Slot A block staging with a clear fix message."
         ),
         option_effects={
-            "auto": "Prefers the matching trim donor already present in your .ptxt template, falling back to stock Avid Trim if none is present.",
-            "trim": "Always use stock Avid Trim (ships with every Pro Tools installation).",
-            "trackcontrol": "Prefer DMG Audio TrackControl (requires AAX installation or template donor).",
-            "protility": "Prefer Process.Audio Protility (requires AAX installation or template donor).",
+            "auto": "Keeps any supported Slot A trim already present in your template (updating gain in place) and falls back to stock Avid Trim when empty.",
+            "trim": "Use stock Avid Trim everywhere (updating existing Avid Trim, replacing other supported Slot A trims, or inserting into empty Slot A).",
+            "trackcontrol": "Use DMG Audio TrackControl (updating existing TrackControl, replacing other supported Slot A trims, or inserting automatically when empty).",
+            "protility": "Use Process.Audio Protility (updating existing Protility, replacing other supported Slot A trims, or inserting automatically when empty).",
         },
         when_to_adjust=(
             "Keep Auto so templates with TrackControl or Protility stay consistent while fresh templates safely use Avid Trim.",
-            "Pick an explicit plugin if you standardize on one trim plugin across all sessions.",
+            "Pick an explicit plugin if you want to standardize on one trim plugin across all buses.",
         ),
         interactions=(
-            "Used when Stage Folder & Subgroup Bus Faders needs Slot A trim on a bus.",
-            "If a saved preset names a plugin missing from this machine's AAX cache, your saved value is preserved with an amber warning.",
+            "Active when Stage Mix Buses (Signal Flow) is checked; disabled automatically when bus staging is off.",
+            "Inactive or bypassed supported trims in Slot A are automatically activated and unbypassed when staged.",
         ),
         impact_scope="phase3",
     ),
     "protools_stage_bus_faders": ParamHelp(
-        summary="Simulates the template routing graph to calibrate Folder and Subgroup Aux bus levels.",
+        summary="Simulates your template's routing chain to calibrate Pro Tools Routing Folder and Aux mix buses.",
         what_it_controls=(
-            "Reconstructs your template's complete signal-flow DAG (tracks -> routing folders -> subgroup "
-            "auxes -> mix bus), sums the staged audio tracks through the configured Pan Law, and pre-sets "
-            "bus faders (and Slot A trim when needed) so subgroup inserts hit healthy operating levels "
-            "without clipping."
+            "Follows your template's complete signal path (tracks \u2192 routing folders \u2192 subgroup "
+            "auxes \u2192 mix bus), sums the staged audio tracks using the template's Pan Depth, "
+            "and calibrates mix bus Slot A Trim and bus faders so subgroup inserts hit healthy operating "
+            "levels without clipping."
         ),
         when_to_adjust=(
-            "Keep enabled for multi-bus mix templates so drum, vocal, and instrument busses don't overload when 20+ tracks sum.",
-            "Disable if you want all template bus faders left untouched at their template defaults.",
+            "Keep enabled for multi-bus mix templates so drum, vocal, and instrument buses don't overload when 20+ tracks sum.",
+            "Disable for track-only normalization leaving all template mix bus faders and Slot A trims untouched.",
         ),
         interactions=(
-            "Uses Signal-Flow Pan Law (dB) during summing and Gain Insert Plugin (Slot A) when bus trim is needed.",
+            "Uses Pre-Insert Trim (Slot A) on buses and automatically reads the template's Pan Depth.",
             "Previewed live in Phase 3's Signal Flow view.",
         ),
         impact_scope="phase3",
     ),
     "protools_pan_law_db": ParamHelp(
-        summary="Fallback pan depth (in dB) used when summing mono and panned tracks through the Pro Tools bus graph.",
+        summary="Fallback pan depth (in dB) used when summing mono and panned tracks through the Pro Tools bus chain.",
         what_it_controls=(
             "Offline .ptx/.ptxt templates automatically read and honor the session's declared Pro Tools Pan Depth "
-            "(−2.5, −3.0, −4.5, or −6.0 dB). This fallback is used for PTSL transfers or legacy files whose pan depth "
+            "(\u22122.5, \u22123.0, \u22124.5, or \u22126.0 dB). This fallback is used for PTSL transfers or legacy files whose pan depth "
             "cannot be read."
         ),
-        effect_low="Deeper center attenuation (e.g. −4.5 to −6.0 dB); mono tracks sum quieter into stereo busses.",
-        effect_high="Shallower center attenuation (e.g. 0.0 to −2.5 dB); mono tracks sum hotter into stereo busses.",
+        effect_low="Deeper center attenuation (e.g. \u22124.5 to \u22126.0 dB); mono tracks sum quieter into stereo buses.",
+        effect_high="Shallower center attenuation (e.g. 0.0 to \u22122.5 dB); mono tracks sum hotter into stereo buses.",
         when_to_adjust=(
             "Only needed for PTSL transfers or legacy templates without a readable pan depth; match Setup -> Session -> Pan Depth in Pro Tools (default −3.0 dB; legacy templates often use −2.5 dB).",
         ),
         interactions=(
-            "Only used when Stage Folder & Subgroup Bus Faders is enabled and the template does not declare a pan depth.",
+            "Only used when Stage Mix Buses (Signal Flow) is enabled and the template does not declare a pan depth.",
         ),
         impact_scope="phase3",
     ),
@@ -1171,7 +1376,7 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
             "Disable only if your template relies on manual routing or non-routing Basic Folders.",
         ),
         interactions=(
-            "Required for accurate downstream bus summing when Stage Folder & Subgroup Bus Faders is enabled.",
+            "Required for accurate downstream bus summing when Stage Mix Buses (Signal Flow) is enabled.",
         ),
         impact_scope="phase3",
     ),
@@ -1226,18 +1431,31 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         impact_scope="phase3",
     ),
     "protools_remove_unused_aux_tracks": ParamHelp(
-        summary="Removes template Aux busses left with zero surviving upstream tracks or sends.",
+        summary="Removes empty template folders, unused downstream Aux buses, and unused VCAs on export.",
         what_it_controls=(
-            "After empty template folders are pruned, walks the template's routing graph and removes "
-            "any downstream Aux bus that no longer receives audio from any populated track or send "
-            "(protecting master/print/monitor stems)."
+            "Checks your template's routing during export and removes unassigned template folders, "
+            "empty downstream Aux buses that no longer receive any audio, and unused VCA masters "
+            "while preserving template FX folders/returns, active parallel buses, and master outputs."
         ),
         when_to_adjust=(
-            "Keep enabled for a clean mixer showing only active busses for the current song's instrumentation.",
-            "Disable if you want unused FX returns or empty parallel busses kept ready in the mixer.",
+            "Keep enabled for a clean mixer showing only active folders, buses, and VCAs for the current song.",
+            "Disable if you want unused template folders, buses, and VCAs kept ready in the mixer.",
         ),
         interactions=(
-            "Runs after empty folder cleanup during Phase 3 session generation.",
+            "Directly drives the live Prune summary counter and Downstream Buses & Auxes status in Phase 3.",
+        ),
+        impact_scope="phase3",
+    ),
+    "protools_apply_track_colors": ParamHelp(
+        summary="Maps SessionPrep group colors onto created Pro Tools tracks and Blank Project folders.",
+        what_it_controls=(
+            "Converts SessionPrep group RGB colors to the nearest Pro Tools palette swatch on created "
+            "audio tracks (and Blank Project Routing Folders). Uncheck to leave tracks at Pro Tools' "
+            "default color."
+        ),
+        when_to_adjust=(
+            "Keep enabled so imported stems match your SessionPrep group color coding immediately.",
+            "Disable if you prefer Pro Tools' default track colors or manual coloring.",
         ),
         impact_scope="phase3",
     ),
@@ -1257,7 +1475,7 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         impact_scope="phase3",
     ),
     "protools_company_name": ParamHelp(
-        summary="Company identifier sent during the Pro Tools PTSL gRPC client registration handshake.",
+        summary="Company name sent when connecting to Pro Tools Scripting (PTSL).",
         what_it_controls=(
             "Identifies the client company string during Pro Tools Scripting Library (PTSL) session "
             "registration. Pro Tools requires non-empty company and application names."
@@ -1271,7 +1489,7 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         impact_scope="phase3",
     ),
     "protools_application_name": ParamHelp(
-        summary="Application identifier sent during the Pro Tools PTSL gRPC client registration handshake.",
+        summary="Application name sent when connecting to Pro Tools Scripting (PTSL).",
         what_it_controls=(
             "Identifies the client application name to Pro Tools' PTSL host when opening a live "
             "scripting connection."
@@ -1285,7 +1503,7 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         impact_scope="phase3",
     ),
     "protools_host": ParamHelp(
-        summary="Hostname or IP address where Pro Tools' PTSL gRPC server is listening.",
+        summary="Hostname or IP address where Pro Tools Scripting (PTSL) is listening.",
         what_it_controls=(
             "Network host target used by Live PTSL + .ptx Hybrid to connect to a running Pro Tools instance."
         ),
@@ -1299,9 +1517,9 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         impact_scope="phase3",
     ),
     "protools_port": ParamHelp(
-        summary="TCP port number of Pro Tools' PTSL gRPC server (Pro Tools default: 31416).",
+        summary="Network port number for Pro Tools Scripting (Pro Tools default: 31416).",
         what_it_controls=(
-            "Specifies the TCP port used for live Pro Tools PTSL communication."
+            "Specifies the port used for live Pro Tools PTSL communication."
         ),
         effect_low="Custom lower port number (must match Pro Tools PTSL host configuration).",
         effect_high="Custom higher port number (must match Pro Tools PTSL host configuration).",
@@ -1465,7 +1683,7 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
             "normalization changes; Post-Clip Gain matches the level audible after Pro Tools Clip Gain."
         ),
         option_effects={
-            "raw": "Evaluate peaks on the source audio transferred to the DAW (original file or auto-routed unity-gain repaired WAV). Recommended predictable default.",
+            "raw": "Evaluate peaks on the source audio transferred to the DAW (original file or repaired WAV from Phase 2). Recommended predictable default.",
             "post_gain": "Shift the effective detection level by each track's Phase 2 Clip Gain offset before comparing against Strip Threshold.",
         },
         when_to_adjust=(
@@ -1504,7 +1722,7 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
             "Studio One, Cubase, Nuendo, Bitwig Studio, and other DAWproject-compatible hosts."
         ),
         when_to_adjust=(
-            "Disable if you work exclusively in Pro Tools.",
+            "Disable if you do not export to DAWproject-compatible DAWs.",
         ),
         interactions=(
             "Affects Phase 3 Session Assembly availability only; never requires re-analyzing audio.",
@@ -1517,7 +1735,7 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
             "Sets the base directory for generated DAWproject exports in Phase 3. When set, "
             "clicking Create writes directly to <Project directory>/<ProjectName>.dawproject "
             "without a save dialog (confirming before overwriting an existing file). Leave empty "
-            "to choose a save location on each Create (starting from Global › Default project "
+            "to choose a save location on each Create (starting from Global \u203a Default project "
             "directory or the current session folder)."
         ),
         when_to_adjust=(
@@ -1533,7 +1751,7 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
     "dawproject_enable_blank_project": ParamHelp(
         summary="Expose the built-in zero-template 'Blank DAWproject' target.",
         what_it_controls=(
-            "When checked, you can synthesize a fresh .dawproject archive from scratch without "
+            "When checked, you can create a fresh .dawproject session from scratch without "
             "configuring a template file. Submix Folder tracks routed to Master are auto-created "
             "from active SessionPrep groups."
         ),
@@ -1542,7 +1760,7 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
             "Uncheck to hide 'Blank DAWproject' from the Phase 3 DAW target dropdown when you only use saved templates.",
         ),
         interactions=(
-            "Blank DAWproject uses the default +6.0 dB fader ceiling. In 'Auto (Template)' Slot 1 VST3 Trim method with no template VST3 donor, leaf tracks stay at 0.0 dB to protect mix balance; choose TrackControl/Protility or native Clip Gain to gain-stage leaf tracks.",
+            "Blank DAWproject uses the default +6.0 dB fader ceiling. In 'Auto (Template / TrackControl)' Slot 1 VST3 Trim mode, SessionPrep automatically inserts calibrated DMG Audio TrackControl presets on tracks and buses.",
         ),
         impact_scope="phase3",
     ),
@@ -1555,8 +1773,8 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
             "Session Config header."
         ),
         option_effects={
-            "trim": "Inserts a verified Slot 1 VST3 Trim plugin (TrackControl / Protility) carrying +g pre-insert on audio tracks. Recommended cross-DAW default (verified in Cubase 16 & Bitwig 6).",
-            "clip_gain": "Writes DAWproject Clip Gain (+g) directly on audio clips with zero track plugins. Verified in Bitwig Studio 6; Cubase 16 ignores DAWproject clip-gain lanes on import.",
+            "trim": "Inserts a verified Slot 1 VST3 Trim plugin (TrackControl or Protility) carrying pre-insert gain on audio tracks. Recommended cross-DAW default (verified in Cubase 16 & Bitwig 6).",
+            "clip_gain": "Writes DAWproject Clip Gain directly on audio clips with zero track plugins. Verified in Bitwig Studio 6; Cubase 16 ignores DAWproject clip-gain lanes on import.",
         },
         when_to_adjust=(
             "Keep Slot 1 VST3 Trim (cross-DAW) for projects opened in Cubase / Nuendo or mixed DAW workflows.",
@@ -1569,49 +1787,50 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         impact_scope="phase3",
     ),
     "dawproject_trim_plugin": ParamHelp(
-        summary="Selects which supported VST3 trim plugin to insert into Slot 1 (template donor or auto-synthesized).",
+        summary="Selects which supported VST3 trim plugin to use in Slot 1 (from your template or auto-created).",
         what_it_controls=(
             "Chooses the preferred VST3 trim plugin for Slot 1 on audio tracks (when Track Gain Method "
-            "is Slot 1 VST3 Trim) and calibrated submix busses. Auto uses the template's donor only "
-            "(never injecting an uninstalled plugin); explicit TrackControl or Protility clones from "
-            "the template when present or automatically synthesizes a calibrated VST3 .vstpreset on "
-            "zero-donor templates."
+            "is Slot 1 VST3 Trim) and calibrated mix buses. Auto keeps any supported VST3 trim already "
+            "in Slot 1 (activating, unbypassing, and updating its gain in place) and falls back to your "
+            "template's trim plugin or calibrated DMG Audio TrackControl when empty. Explicit "
+            "TrackControl or Protility updates matching Slot 1 trims in place, replaces other supported "
+            "trim plugins in Slot 1, and inserts calibrated presets automatically when empty. Unrelated "
+            "plugins in Slot 1 block bus staging with a clear fix message."
         ),
         option_effects={
-            "auto": "Automatically picks the most-used supported trim donor already present in the .dawproject template (donor-only; skips cleanly if none exists).",
-            "trackcontrol": "Use DMG Audio TrackControl VST3 (clones from template if present, or synthesizes a calibrated VST3 preset automatically).",
-            "protility": "Use Process.Audio Protility VST3 (clones from template if present, or synthesizes a calibrated VST3 preset automatically).",
+            "auto": "Keeps existing supported Slot 1 trims, prefers the template's clean VST3 trim plugin, and falls back to calibrated DMG Audio TrackControl.",
+            "trackcontrol": "Use DMG Audio TrackControl VST3 (updates existing TrackControl, replaces other supported Slot 1 trims, or inserts automatically when empty).",
+            "protility": "Use Process.Audio Protility VST3 (updates existing Protility, replaces other supported Slot 1 trims, or inserts automatically when empty).",
         },
         when_to_adjust=(
-            "Keep Auto when your template already carries your preferred trim donor.",
-            "Choose TrackControl or Protility explicitly to enable zero-donor synthesis on templates that do not contain a trim plugin yet.",
+            "Keep Auto (Template / TrackControl) so templates keep their existing trim plugin while fresh templates and Blank projects use TrackControl automatically.",
+            "Choose TrackControl or Protility explicitly to standardize Slot 1 across all tracks and buses.",
         ),
         interactions=(
-            "Active whenever Track Gain Method is Slot 1 VST3 Trim or Stage Folder & Submix Bus Faders is enabled.",
+            "Active whenever Track Gain Method is Pre-Insert Trim (Slot 1 VST3) or Stage Mix Buses (Signal Flow) is enabled.",
         ),
         impact_scope="phase3",
     ),
     "dawproject_apply_trim_gain": ParamHelp(
-        summary="Patches the computed dB gain directly into inserted VST3 .vstpreset state.",
+        summary="Writes the computed dB gain directly into inserted VST3 trim plugin settings.",
         what_it_controls=(
             "When enabled (default), SessionPrep writes the exact calibrated gain value directly into "
-            "TrackControl or Protility VST3 .vstpreset binary state for tracks (in Slot 1 VST3 Trim "
-            "mode) and staged busses (verified in Cubase 16 & Bitwig 6). Uncheck to insert plugins "
-            "safely at unity (0.0 dB)."
+            "TrackControl or Protility VST3 plugin settings for tracks (in Pre-Insert Trim mode) and "
+            "staged buses (verified in Cubase 16 & Bitwig 6). Uncheck to insert plugins safely at unity (0.0 dB)."
         ),
         when_to_adjust=(
-            "Keep enabled for full automatic pre-insert VST3 gain staging on tracks and busses.",
+            "Keep enabled for full automatic pre-insert VST3 gain staging on tracks and buses.",
             "Uncheck if you want Slot 1 TrackControl/Protility plugins inserted at unity (0.0 dB) for manual dialing.",
         ),
         interactions=(
-            "Active whenever Track Gain Method is Slot 1 VST3 Trim or Stage Folder & Submix Bus Faders is enabled.",
+            "Active whenever Track Gain Method is Pre-Insert Trim (Slot 1 VST3) or Stage Mix Buses (Signal Flow) is enabled.",
         ),
         impact_scope="phase3",
     ),
     "dawproject_stage_bus_faders": ParamHelp(
-        summary="Simulates the DAWproject routing graph to calibrate routing-folder and submix bus faders.",
+        summary="Simulates the DAWproject routing chain to calibrate routing-folder and submix bus faders.",
         what_it_controls=(
-            "Reconstructs the template's routing DAG, sums the staged audio tracks using the configured "
+            "Follows the template's routing chain, sums the staged audio tracks using the configured "
             "Pan Law, and pre-sets folder and submix bus faders within each template's Fader Ceiling (dB)."
         ),
         when_to_adjust=(
@@ -1624,41 +1843,54 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         impact_scope="phase3",
     ),
     "dawproject_pan_law_db": ParamHelp(
-        summary="Pan depth (in dB) used when summing mono and panned tracks through the DAWproject bus graph.",
+        summary="Pan depth (in dB) used when summing mono and panned tracks through the DAWproject bus chain.",
         what_it_controls=(
-            "Matches your target DAW's pan law (−3.0 dB constant power is standard in Cubase, Studio One, "
+            "Matches your target DAW's pan law (\u22123.0 dB constant power is standard in Cubase, Studio One, "
             "and Bitwig) so predicted bus sums match actual DAW playback."
         ),
-        effect_low="Deeper center attenuation (e.g. −4.5 to −6.0 dB); mono tracks sum quieter into stereo busses.",
-        effect_high="Shallower center attenuation (e.g. 0.0 to −2.5 dB); mono tracks sum hotter into stereo busses.",
+        effect_low="Deeper center attenuation (e.g. \u22124.5 to \u22126.0 dB); mono tracks sum quieter into stereo buses.",
+        effect_high="Shallower center attenuation (e.g. 0.0 to \u22122.5 dB); mono tracks sum hotter into stereo buses.",
         when_to_adjust=(
-            "Keep at −3.0 dB for constant-power stereo panning; adjust if your DAW project uses −4.5 dB or −6.0 dB.",
+            "Keep at \u22123.0 dB for constant-power stereo panning; adjust if your DAW project uses \u22124.5 dB or \u22126.0 dB.",
         ),
         interactions=(
-            "Only used when Stage Folder & Submix Bus Faders is enabled.",
+            "Only used when Stage Mix Buses (Signal Flow) is enabled.",
         ),
         impact_scope="phase3",
     ),
     "dawproject_remove_unused_buses": ParamHelp(
-        summary="Removes template submix buses that have no surviving upstream tracks or sends.",
+        summary="Removes empty template folders, unused submix buses, and unused VCAs on export.",
         what_it_controls=(
-            "After empty folder cleanup, strips out orphaned submix buses from the exported .dawproject "
-            "so your mixer stays uncluttered with only active instrument and FX paths."
+            "Checks the DAWproject routing chain on export and removes unassigned template folders, "
+            "empty submix buses that no longer receive any audio, and unused VCA tracks while "
+            "preserving template FX folders/returns and active parallel buses."
         ),
         when_to_adjust=(
             "Keep enabled for lean sessions tailored to the imported tracks.",
-            "Disable if you want empty template submix buses kept for later overdubs or FX routing.",
+            "Disable if you want empty template folders, submixes, and VCAs kept for later additions.",
         ),
         interactions=(
-            "Runs during Phase 3 DAWproject export after folder assignment.",
+            "Directly drives the live Prune summary counter and Downstream Buses & Auxes status in Phase 3.",
+        ),
+        impact_scope="phase3",
+    ),
+    "dawproject_apply_track_colors": ParamHelp(
+        summary="Applies SessionPrep group colors onto created DAWproject tracks, clips, and Blank Project folders.",
+        what_it_controls=(
+            "Applies your SessionPrep group colors onto created audio tracks, audio clips, and Blank "
+            "Project Submix Folders. Uncheck to leave track colors unset."
+        ),
+        when_to_adjust=(
+            "Keep enabled for consistent group color coding across DAWproject-compatible hosts.",
+            "Disable if you want your target DAW to assign its own default track colors on import.",
         ),
         impact_scope="phase3",
     ),
     "dawproject_strip_scope": ParamHelp(
         summary="Controls which audio tracks receive non-destructive Strip Silence subclip placement in DAWproject exports.",
         what_it_controls=(
-            "Splits silent gaps out of intermittent tracks by writing multiple non-destructive <Clip> regions "
-            "(playStart/playStop + micro-fades) referencing the single embedded audio file."
+            "Splits silent gaps out of intermittent tracks by creating non-destructive subclips with "
+            "editable start/end handles and micro-fades referencing the original embedded audio file."
         ),
         option_effects={
             "off": "Disables Strip Silence globally unless overridden per track in Phase 3.",
@@ -1679,10 +1911,10 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
             "Compares 1 ms channel-linked peak blocks against this threshold to decide which passages are active "
             "and which silent gaps can be removed non-destructively."
         ),
-        effect_low="More conservative (−72 to −96 dB); preserves very quiet detail and room tails.",
-        effect_high="More aggressive (−48 to −24 dB); cuts higher-level bleed between phrases.",
+        effect_low="More conservative (\u221272 to \u221296 dB); preserves very quiet detail and room tails.",
+        effect_high="More aggressive (\u221248 to \u221224 dB); cuts higher-level bleed between phrases.",
         when_to_adjust=(
-            "Keep at −60.0 dB for a conservative default; tune per track live in the Phase 3 waveform preview.",
+            "Keep at \u221260.0 dB for a conservative default; tune per track live in the Phase 3 waveform preview.",
         ),
         interactions=(
             "Evaluated against Raw source audio or Post-Slot 1 Trim audio depending on Detection Reference.",
@@ -1690,13 +1922,13 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         impact_scope="phase3",
     ),
     "dawproject_strip_min_duration_ms": ParamHelp(
-        summary="Minimum silent gap length (in ms) required before splitting a track into separate <Clip> subclips.",
+        summary="Minimum silent gap length (in ms) required before splitting a track into separate subclips.",
         what_it_controls=(
             "Prevents rapid micro-chopping between closely spaced hits or syllables; gaps shorter than this "
             "duration stay continuous inside one clip."
         ),
-        effect_low="Splits shorter pauses (100–500 ms); produces more individual clips.",
-        effect_high="Splits only long silent passages (2000–5000 ms); keeps phrases intact.",
+        effect_low="Splits shorter pauses (100\u2013500 ms); produces more individual clips.",
+        effect_high="Splits only long silent passages (2000\u20135000 ms); keeps phrases intact.",
         when_to_adjust=(
             "Keep at 1500 ms for clean musical phrasing; shorten for sparse spot hits if desired.",
         ),
@@ -1708,27 +1940,27 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
     "dawproject_strip_start_pad_ms": ParamHelp(
         summary="Pre-roll margin (in ms) preserved ahead of every detected audio onset.",
         what_it_controls=(
-            "Extends each kept <Clip> earlier than the first above-threshold block so breaths, pick attacks, "
+            "Extends each kept subclip earlier than the first above-threshold block so breaths, pick attacks, "
             "and soft transients are never truncated."
         ),
-        effect_low="Tighter leading edges (0–10 ms); higher risk of clipping soft attacks.",
-        effect_high="Generous pre-roll (50–250 ms); preserves inhales and swelling entrances.",
+        effect_low="Tighter leading edges (0\u201310 ms); higher risk of clipping soft attacks.",
+        effect_high="Generous pre-roll (50\u2013250 ms); preserves inhales and swelling entrances.",
         when_to_adjust=(
             "Keep at 25 ms (and >= Boundary Micro-Fade) so fade-ins complete before the main transient.",
         ),
         interactions=(
-            "Touching or overlapping padded subclips merge cleanly into one continuous <Clip>.",
+            "Touching or overlapping padded subclips merge cleanly into one continuous clip.",
         ),
         impact_scope="phase3",
     ),
     "dawproject_strip_end_pad_ms": ParamHelp(
         summary="Post-roll release margin (in ms) preserved after every active audio phrase.",
         what_it_controls=(
-            "Extends each kept <Clip> past the last above-threshold block so natural instrument sustain, "
+            "Extends each kept subclip past the last above-threshold block so natural instrument sustain, "
             "vocal tails, and room decay fade cleanly."
         ),
-        effect_low="Shorter tails (10–40 ms); tighter gating on dry percussive hits.",
-        effect_high="Longer tails (150–1000 ms); protects cymbal wash and resonant decays.",
+        effect_low="Shorter tails (10\u201340 ms); tighter gating on dry percussive hits.",
+        effect_high="Longer tails (150\u20131000 ms); protects cymbal wash and resonant decays.",
         when_to_adjust=(
             "Keep at 100 ms by default; raise for resonant toms, acoustic guitars, or reverberant vocals.",
         ),
@@ -1738,13 +1970,13 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         impact_scope="phase3",
     ),
     "dawproject_strip_micro_fade_ms": ParamHelp(
-        summary="Fade-in and fade-out duration (in ms) written via fadeInTime/fadeOutTime on internal Strip Silence cut edges.",
+        summary="Fade-in and fade-out duration (in ms) added at internal Strip Silence cut edges.",
         what_it_controls=(
             "Adds short, click-free boundary fades at every newly created internal subclip edge (never at "
             "file start or file end). Automatically clamped to at most half the clip length. Set to 0.0 ms to disable."
         ),
-        effect_low="Crisper cuts (0–2 ms); 0.0 ms omits fade attributes completely.",
-        effect_high="Softer transitions (5–20 ms); smoother room-tone transitions on noisy tracks.",
+        effect_low="Crisper cuts (0\u20132 ms); 0.0 ms omits boundary fades completely.",
+        effect_high="Softer transitions (5\u201320 ms); smoother room-tone transitions on noisy tracks.",
         when_to_adjust=(
             "Keep at 3.0 ms for transparent click-free edits.",
         ),
@@ -1758,17 +1990,18 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         what_it_controls=(
             "Determines whether the track's pre-insert gain (calibrated Slot 1 VST3 Trim or DAWproject "
             "Clip Gain) is applied before comparing peaks against Strip Threshold. When no pre-insert "
-            "gain is active (unity mode), post-gain is 0.0 dB so both options match."
+            "gain is active (for example, when Session Gain Staging is Off), post-gain is 0.0 dB so "
+            "both options match."
         ),
         option_effects={
-            "raw": "Evaluate peaks on the source audio transferred to the DAW (original file or auto-routed unity-gain repaired WAV). Recommended predictable default.",
+            "raw": "Evaluate peaks on the source audio transferred to the DAW (original file or repaired WAV from Phase 2). Recommended predictable default.",
             "post_gain": "Shift the effective detection level by the track's effective Slot 1 VST3 Trim or Clip Gain before comparing against Strip Threshold.",
         },
         when_to_adjust=(
             "Keep Raw source audio for predictable threshold behavior independent of trim or clip-gain changes.",
         ),
         interactions=(
-            "Differs from Raw when Apply Gain to Inserted VST3 Trim is enabled with a calibrated/synthesized VST3 plugin or when a Clip Gain mode is active.",
+            "Differs from Raw when a calibrated VST3 trim plugin or Clip Gain mode is active.",
         ),
         impact_scope="phase3",
     ),
@@ -1780,7 +2013,7 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         ),
         option_effects={
             "keep_whole_warn": "Keep the full original clip untouched on the track and log a warning. Recommended safe default.",
-            "skip_empty": "Create the track cleanly with an empty <Clips/> lane and no audio clip placed.",
+            "skip_empty": "Create the track cleanly with no audio clip placed on the timeline.",
         },
         when_to_adjust=(
             "Keep 'Keep whole clip untouched + warn' unless you intentionally want silent stems exported as empty tracks.",
@@ -1802,7 +2035,7 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
             "Sets the parent directory for REAPER projects created in Phase 3. When set, clicking "
             "Create writes directly into <Project directory>/<ProjectName>/<ProjectName>.rpp plus "
             "Media/ without a folder prompt (confirming before overwriting an existing project). "
-            "Leave empty to choose a parent folder on each Create (starting from Global › Default "
+            "Leave empty to choose a parent folder on each Create (starting from Global \u203a Default "
             "project directory or the current session folder); SessionPrep creates the <ProjectName>/ "
             "subfolder and Media/ automatically."
         ),
@@ -1817,7 +2050,7 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
     ),
     "reaper_enable_blank_project": ParamHelp(
         summary="Expose the built-in zero-template 'Blank REAPER Project' target.",
-        what_it_controls="When checked, you can export directly to a fresh .rpp project with top-level ISBUS Folder Tracks auto-created from active SessionPrep groups.",
+        what_it_controls="When checked, you can export directly to a fresh .rpp project with top-level Folder Tracks auto-created from active SessionPrep groups.",
         impact_scope="phase3",
     ),
     "reaper_track_gain_method": ParamHelp(
@@ -1828,8 +2061,8 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
             "by the Session Gain Staging selector in Phase 1 and Phase 2 Session Config."
         ),
         option_effects={
-            "clip_gain": "Apply calibrated Peak-Capped RMS gain via native Item Gain (<ITEM> VOLPAN) with zero track plugins (recommended default).",
-            "trim": "Insert a Slot 1 Trim plugin (JSFX or template VST3) carrying calibrated pre-insert gain on audio tracks.",
+            "clip_gain": "Apply calibrated Peak-Capped RMS gain via native Item Gain with zero track plugins (recommended default).",
+            "trim": "Insert a Slot 1 Trim plugin (JSFX or VST3) carrying calibrated pre-insert gain on audio tracks.",
         },
         interactions=(
             "When Session Gain Staging is Off, neither Item Gain nor Slot 1 track trims are written.",
@@ -1837,64 +2070,93 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         impact_scope="phase3",
     ),
     "reaper_trim_plugin": ParamHelp(
-        summary="Selects the Slot 1 Trim plugin inserted on staged REAPER buses (and audio tracks when Track Gain Method is Slot 1 Trim).",
-        what_it_controls="Defaults to REAPER's built-in JSFX utility/volume (zero third-party plugins). Also supports Auto (template VST3 / JSFX) or template TrackControl/Protility VST3 donors.",
+        summary="Selects the Pre-Insert Trim plugin used on staged REAPER buses (and audio tracks when Track Gain Method is Pre-Insert Trim).",
+        what_it_controls=(
+            "Defaults to REAPER's built-in JSFX utility/volume (zero third-party plugins). Also "
+            "supports Auto (keeps existing supported trims or falls back to JSFX) and explicit "
+            "TrackControl or Protility VST3 (using your template's trim plugin or inserting a "
+            "calibrated preset automatically). Explicit choices replace other supported trim plugins "
+            "in Slot 1, bring offline/bypassed trims online, and block on unrelated Slot 1 plugins."
+        ),
         option_effects={
-            "jsfx_volume": "Use REAPER's built-in JSFX utility/volume (exact dB pre-compensation, 150 dB ceiling, zero third-party plugins required).",
-            "auto": "Prefer a clean TrackControl or Protility VST3 donor already present in the .rpp template, falling back to built-in JSFX utility/volume.",
-            "trackcontrol": "Clone and calibrate a clean DMG Audio TrackControl VST3 donor from the .rpp template.",
-            "protility": "Clone and calibrate a clean Process.Audio Protility VST3 donor from the .rpp template.",
+            "jsfx_volume": "Use REAPER's built-in JSFX utility/volume (\u2212150 to +24 dB trim with internal clipping ceiling disabled; replaces other supported Slot 1 trims).",
+            "auto": "Keeps any supported JSFX or VST3 trim already in Slot 1, prefers the template's VST3 trim plugin when empty, and falls back to built-in JSFX utility/volume.",
+            "trackcontrol": "Use DMG Audio TrackControl VST3 (updates existing TrackControl, replaces other supported Slot 1 trims, or inserts automatically when empty).",
+            "protility": "Use Process.Audio Protility VST3 (updates existing Protility, replaces other supported Slot 1 trims, or inserts automatically when empty).",
         },
         interactions=(
-            "Active whenever Track Gain Method is Slot 1 Trim or Stage Folder & Submix Bus Faders is enabled.",
+            "Active whenever Track Gain Method is Pre-Insert Trim or Stage Mix Buses (Signal Flow) is enabled.",
         ),
         impact_scope="phase3",
     ),
     "reaper_apply_trim_gain": ParamHelp(
-        summary="Write calibrated Peak-Capped RMS trim gain into inserted Slot 1 Trim plugins.",
-        what_it_controls="When unchecked, inserted Slot 1 Trim plugins remain at unity 0.0 dB instead of carrying calibrated trim gain.",
+        summary="Write calibrated Peak-Capped RMS trim gain into inserted Pre-Insert Trim plugins.",
+        what_it_controls="When unchecked, inserted Pre-Insert Trim plugins remain at unity 0.0 dB instead of carrying calibrated trim gain.",
         interactions=(
-            "Active whenever Track Gain Method is Slot 1 Trim or Stage Folder & Submix Bus Faders is enabled.",
+            "Active whenever Track Gain Method is Pre-Insert Trim or Stage Mix Buses (Signal Flow) is enabled.",
         ),
         impact_scope="phase3",
     ),
     "reaper_stage_bus_faders": ParamHelp(
         summary="Stage active REAPER folder and submix buses via Signal Flow.",
-        what_it_controls="Computes bus sums across ISBUS folder routing and AUXRECV sends, applying Slot 1 Trim and inverse bus faders within the template fader ceiling.",
+        what_it_controls="Computes bus sums across folder routing and track sends, applying Slot 1 Trim and inverse bus faders within the template fader ceiling.",
         impact_scope="phase3",
     ),
     "reaper_pan_law_db": ParamHelp(
         summary="Fallback stereo pan law for REAPER Signal Flow calculations.",
         what_it_controls=(
-            "Used only when the .rpp template omits PANLAW (REAPER's default is 0.0 dB). "
-            "Declared project PANLAW (including gain-compensated PANLAW > 1.0 boost pans) and "
-            "per-track VOLPAN pan-law overrides are read and honored automatically."
+            "Used only when the .rpp template has no project pan law set (REAPER defaults to 0.0 dB). "
+            "Configured project pan laws (including gain-compensated modes) and per-track pan-law "
+            "overrides are read and honored automatically."
         ),
         impact_scope="phase3",
     ),
     "reaper_remove_empty_folders": ParamHelp(
-        summary="Prune empty template folders and orphaned submix buses on export.",
-        what_it_controls="Removes unassigned template folder tracks and dead receive buses while preserving balanced ISBUS nesting and remapping surviving AUXRECV send indices.",
+        summary="Removes empty template folders, unused submix buses, and unused VCA leaders on export.",
+        what_it_controls=(
+            "Removes unassigned template folder tracks, empty downstream receive and submix "
+            "buses with no audio feeding them (ignoring sidechain receives), and unused VCA "
+            "leader tracks while keeping folder nesting, FX folders/returns, active parallel "
+            "buses, and surviving sends intact."
+        ),
         impact_scope="phase3",
     ),
     "reaper_apply_track_colors": ParamHelp(
-        summary="Apply SessionPrep group colors to newly created REAPER tracks via PEAKCOL.",
-        what_it_controls="Writes BGR PEAKCOL values onto created audio tracks and Blank Project auto-folders.",
+        summary="Apply SessionPrep group colors to newly created REAPER tracks.",
+        what_it_controls="Applies SessionPrep group colors onto newly created REAPER audio tracks and Blank Project auto-folders.",
+        impact_scope="phase3",
+    ),
+    "reaper_link_template_vcas": ParamHelp(
+        summary="Links newly inserted REAPER audio tracks to their assigned folder's template leaf VCA leader.",
+        what_it_controls=(
+            "Links newly inserted audio tracks directly to their assigned folder's template leaf VCA "
+            "master (via REAPER VCA Track Groups) so VCA faders scale individual tracks and their "
+            "post-fader sends rather than the folder bus."
+        ),
+        when_to_adjust=(
+            "Keep enabled if your template uses per-folder leaf VCAs (e.g., KIK-VCA, VOX-VCA) feeding family VCAs.",
+            "Disable if you want inserted tracks unlinked from template VCAs for manual VCA wiring.",
+        ),
+        interactions=(
+            "Double-VCA protection: automatically skips leaf VCA linking if the folder bus or any downstream bus is already controlled by that VCA or a parent VCA, preventing double attenuation.",
+            "When disabled with Clean Up Unused Template Tracks enabled, unused leaf and parent VCAs with zero controlled tracks or buses are pruned (FX VCAs remain intact).",
+            "Applies in Mix Template mode only (Blank Project mode has no template VCAs); reflected live in Phase 3's summary strip (VCAs) and Signal Flow preview.",
+        ),
         impact_scope="phase3",
     ),
     "reaper_strip_scope": ParamHelp(
         summary="Choose which REAPER tracks receive non-destructive Strip Silence subclips.",
-        what_it_controls="Splits quiet regions into non-destructive <ITEM> subclips referencing Media/*.wav via SOFFS and FADEIN/FADEOUT.",
+        what_it_controls="Splits quiet gaps into non-destructive item subclips with boundary fades referencing the original audio files in the project's Media folder.",
         option_effects={
             "off": "Disable automatic Strip Silence for all tracks unless manually forced on per track in Phase 3.",
-            "group_opt_in": "Automatically strip only tracks belonging to groups checked for Strip Silence in Global › Groups (recommended default).",
+            "group_opt_in": "Automatically strip only tracks belonging to groups checked for Strip Silence in Global \u203a Groups (recommended default).",
             "all_tracks": "Enable Strip Silence on every assigned track unless forced off per track in Phase 3.",
         },
         impact_scope="phase3",
     ),
     "reaper_strip_threshold_db": ParamHelp(
         summary="Silence threshold (dBFS) below which REAPER Strip Silence removes gaps.",
-        what_it_controls="Audio blocks continuously below this threshold for at least Min Strip Duration are omitted between <ITEM> subclips.",
+        what_it_controls="Audio continuously below this threshold for at least Min Strip Duration is omitted between kept item subclips.",
         effect_low="Lower values keep quieter breaths, tails, and room tone intact.",
         effect_high="Higher values strip louder background bleed more aggressively.",
         impact_scope="phase3",
@@ -1921,7 +2183,7 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         impact_scope="phase3",
     ),
     "reaper_strip_micro_fade_ms": ParamHelp(
-        summary="Non-destructive FADEIN/FADEOUT length (ms) at stripped REAPER item boundaries.",
+        summary="Non-destructive fade-in and fade-out length (ms) at stripped REAPER item boundaries.",
         what_it_controls="Prevents clicks at subclip cuts while remaining fully editable inside REAPER.",
         effect_low="Shorter, sharper fade transitions at edit boundaries.",
         effect_high="Smoother, longer boundary fades.",
@@ -1929,9 +2191,9 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
     ),
     "reaper_strip_detection_ref": ParamHelp(
         summary="Select whether REAPER Strip Silence measures raw source audio or post-gain audio.",
-        what_it_controls="Raw mode measures the source WAV directly (pre-Item Gain); post-gain mode offsets by planned Item Gain / Slot 1 Trim.",
+        what_it_controls="Raw mode measures the source WAV directly (pre-Item Gain); post-gain mode offsets by planned Item Gain or Slot 1 Trim.",
         option_effects={
-            "raw": "Evaluate peaks on the source audio transferred to REAPER (original or auto-routed unity-gain repaired WAV).",
+            "raw": "Evaluate peaks on the source audio transferred to REAPER (original or repaired WAV from Phase 2).",
             "post_gain": "Offset peak detection by the track's planned Item Gain or Slot 1 Trim before comparing against Strip Threshold.",
         },
         impact_scope="phase3",
@@ -1962,7 +2224,7 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
     ),
     "logic_enable_blank_project": ParamHelp(
         summary="Expose the built-in zero-template 'Blank Logic Pro Project' target.",
-        what_it_controls="When checked, you can export directly to a fresh .logicx package built from SessionPrep's bundled blank seed with Summing Track Stacks auto-created from active SessionPrep groups.",
+        what_it_controls="When checked, you can export directly to a fresh .logicx project built from scratch with Summing Track Stacks auto-created from active SessionPrep groups.",
         impact_scope="phase3",
     ),
     "logic_track_gain_method": ParamHelp(
@@ -1973,8 +2235,8 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
             "the Session Gain Staging selector in Phase 1 and Phase 2 Session Config."
         ),
         option_effects={
-            "clip_gain": "Apply native integer 1 dB Region Gain (-30..+30 dB) with zero plugins on audio tracks (recommended default).",
-            "trim": "Insert built-in Apple Utility \u2192 Gain in Slot 1 (continuous float -96..+24 dB) on audio tracks.",
+            "clip_gain": "Apply native Region Gain in 0.1 dB steps (-30.0 to +30.0 dB) with zero plugins on audio tracks (recommended default).",
+            "trim": "Insert built-in Apple Utility \u2192 Gain in Slot 1 (smooth continuous -96 to +24 dB range) on audio tracks.",
         },
         interactions=(
             "When Session Gain Staging is Off, neither Region Gain nor Slot 1 Utility \u2192 Gain track trims are written.",
@@ -1983,9 +2245,9 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
     ),
     "logic_apply_trim_gain": ParamHelp(
         summary="Write calibrated Peak-Capped RMS gain into Slot 1 Utility \u2192 Gain inserts.",
-        what_it_controls="When checked, Summing Stack / Aux bus Utility \u2192 Gain inserts (and audio tracks when Track Gain Method is Slot 1 Utility \u2192 Gain) receive computed Signal Flow gain. Uncheck to insert Utility \u2192 Gain at unity 0.0 dB.",
+        what_it_controls="When checked, Summing Stack / Aux bus Utility \u2192 Gain inserts (and audio tracks when Track Gain Method is Pre-Insert Trim (Utility \u2192 Gain)) receive computed Signal Flow gain. Uncheck to insert Utility \u2192 Gain at unity 0.0 dB.",
         interactions=(
-            "Active whenever Track Gain Method is Slot 1 Utility \u2192 Gain or Stage Summing Stack & Aux Bus Faders is enabled.",
+            "Active whenever Track Gain Method is Pre-Insert Trim (Utility \u2192 Gain) or Stage Mix Buses (Signal Flow) is enabled.",
         ),
         impact_scope="phase3",
     ),
@@ -1995,19 +2257,31 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         impact_scope="phase3",
     ),
     "logic_pan_law_db": ParamHelp(
-        summary="Fallback mono-to-stereo pan law (dB) when a Logic Pro project's declared Pan Law cannot be read.",
+        summary="Fallback mono-to-stereo pan law (dB) when a Logic Pro project's configured Pan Law cannot be read.",
         what_it_controls=(
-            "SessionPrep automatically reads and honors each .logicx project's declared Pan Law from ProjectData "
-            "(including compensated modes such as Logic's default -3 dB compensated). This value is used only as "
-            "a fallback if the template's binary Pan Law cannot be decoded."
+            "SessionPrep automatically reads and honors each .logicx project's configured Pan Law "
+            "(including compensated modes such as Logic's default \u22123 dB compensated). This value "
+            "is used only as a fallback if a template's Pan Law cannot be read."
         ),
-        effect_low="Stronger fallback center attenuation assumed for mono tracks feeding stereo buses (-6.0 dB).",
+        effect_low="Stronger fallback center attenuation assumed for mono tracks feeding stereo buses (\u22126.0 dB).",
         effect_high="No fallback center attenuation assumed (0.0 dB pan law).",
         impact_scope="phase3",
     ),
     "logic_hide_unused_stacks": ParamHelp(
-        summary="Hide and power off unused template Track Stacks in the exported .logicx project.",
-        what_it_controls="Sets Hide and Track Power Off on unassigned template Summing/Folder Stacks and extra unused placeholders while keeping all template routing intact.",
+        summary="Hides and powers off unused template Track Stacks, empty placeholders, and arrange-row Auxes.",
+        what_it_controls=(
+            "Because Logic Pro templates keep mixer channels in place, SessionPrep sets Hide and "
+            "Track Power Off on unused template Track Stacks (Summing & Folder), empty member "
+            "placeholders, and unused arrange-window Auxes to save CPU while keeping template routing, "
+            "FX stacks, and mixer-only Auxes intact."
+        ),
+        when_to_adjust=(
+            "Keep enabled for an uncluttered Logic Tracks area with unused stacks powered off.",
+            "Disable if you want all template Track Stacks and arrange-row Auxes left visible and powered on.",
+        ),
+        interactions=(
+            "Directly drives the live Hide summary counter and Downstream Buses & Auxes status in Phase 3.",
+        ),
         impact_scope="phase3",
     ),
     "logic_apply_track_colors": ParamHelp(
@@ -2062,9 +2336,9 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
     ),
     "logic_strip_detection_ref": ParamHelp(
         summary="Select whether Logic Pro Strip Silence measures raw source audio or post-gain audio.",
-        what_it_controls="Raw mode evaluates the source WAV directly (pre-Region Gain); post-gain mode offsets by planned Region Gain / Slot 1 Utility -> Gain.",
+        what_it_controls="Raw mode evaluates the source WAV directly (pre-Region Gain); post-gain mode offsets by planned Region Gain or Slot 1 Utility -> Gain.",
         option_effects={
-            "raw": "Evaluate peaks on the source audio transferred to Logic Pro (original or auto-routed unity-gain repaired WAV).",
+            "raw": "Evaluate peaks on the source audio transferred to Logic Pro (original or repaired WAV from Phase 2).",
             "post_gain": "Offset peak detection by the track's planned Region Gain or Slot 1 Trim before comparing against Strip Threshold.",
         },
         impact_scope="phase3",
@@ -2096,7 +2370,7 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
     ),
     "studiopro_enable_blank_project": ParamHelp(
         summary="Expose the built-in zero-template 'Blank Fender Studio Pro Project' target.",
-        what_it_controls="When checked, you can synthesize a fresh Fender Studio Pro 8 .song archive from scratch with Bus Folders auto-created from active SessionPrep groups.",
+        what_it_controls="When checked, you can create a fresh Fender Studio Pro 8 song from scratch with Bus Folders auto-created from active SessionPrep groups.",
         impact_scope="phase3",
     ),
     "studiopro_track_gain_method": ParamHelp(
@@ -2107,8 +2381,8 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
             "controlled by the Session Gain Staging selector in Phase 1 and Phase 2 Session Config."
         ),
         option_effects={
-            "clip_gain": "Apply calibrated Peak-Capped RMS gain via native AudioEvent Clip Gain (volumeCurve) with zero plugins on audio tracks (recommended default).",
-            "trim": "Apply calibrated pre-insert gain via Channel Input Trim (InputFX) or Slot 1 Mixtool on audio tracks.",
+            "clip_gain": "Apply calibrated Peak-Capped RMS gain via native Clip Gain with zero plugins on audio tracks (recommended default).",
+            "trim": "Apply calibrated pre-insert gain via Channel Input Trim or Slot 1 Mixtool on audio tracks.",
         },
         interactions=(
             "When Session Gain Staging is Off, neither Clip Gain nor Pre-Insert Trim is written on audio tracks.",
@@ -2116,14 +2390,14 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         impact_scope="phase3",
     ),
     "studiopro_trim_plugin": ParamHelp(
-        summary="Selects the built-in pre-insert trim mechanism used on Studio Pro buses (and audio tracks when Track Gain Method is Pre-Insert Trim).",
-        what_it_controls="Choose between Studio Pro's native pre-insert Channel Input Trim (InputFX/@gain, -24..+24 dB, zero insert slots consumed) and stock PreSonus Mixtool in Slot 1 (-24..+24 dB).",
+        summary="Selects the built-in pre-insert trim stage used on Studio Pro mix buses (and audio tracks in Pre-Insert Trim mode).",
+        what_it_controls="Choose between Studio Pro's native pre-insert Channel Input Trim (-24 to +24 dB, zero insert slots consumed) and stock PreSonus Mixtool in Slot 1 (-24 to +24 dB).",
         option_effects={
-            "input_fx": "Use Studio Pro's native Console Channel Input Trim (InputFX/@gain, -24..+24 dB) pre-insert before FX01 without consuming an insert slot or colliding with Slot 1 plugins (recommended default).",
-            "mixtool": "Insert or update stock PreSonus Mixtool (-24..+24 dB) in Slot 1 (FX01), matching Slot 1 Trim workflows in other DAWs.",
+            "input_fx": "Use Studio Pro's native Console Channel Input Trim (-24 to +24 dB) before Slot 1 without consuming an insert slot or colliding with Slot 1 plugins (recommended default).",
+            "mixtool": "Insert or update stock PreSonus Mixtool (-24 to +24 dB) in Slot 1, matching Slot 1 Trim workflows in other DAWs.",
         },
         interactions=(
-            "Active whenever Track Gain Method is Pre-Insert Trim or Stage Bus Folder & Group Bus Faders is enabled.",
+            "Active whenever Track Gain Method is Pre-Insert Trim or Stage Mix Buses (Signal Flow) is enabled.",
         ),
         impact_scope="phase3",
     ),
@@ -2131,13 +2405,13 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         summary="Write calibrated Peak-Capped RMS trim gain into Studio Pro pre-insert trim stages.",
         what_it_controls="When checked, Bus Folder / Group / FX bus trims (and audio tracks when Track Gain Method is Pre-Insert Trim) receive computed Signal Flow gain. Uncheck to keep trim at unity 0.0 dB.",
         interactions=(
-            "Active whenever Track Gain Method is Pre-Insert Trim or Stage Bus Folder & Group Bus Faders is enabled.",
+            "Active whenever Track Gain Method is Pre-Insert Trim (Input Trim / Mixtool) or Stage Mix Buses (Signal Flow) is enabled.",
         ),
         impact_scope="phase3",
     ),
     "studiopro_stage_bus_faders": ParamHelp(
         summary="Calibrate active Fender Studio Pro Bus Folders and Group buses via Signal Flow.",
-        what_it_controls="Sums assigned tracks through the template's main bus hierarchy and VCA chains using Studio Pro's fixed -3.0 dB pan law and applies pre-insert trim + inverse bus faders (up to +10.0 dB). FX sends are excluded from linear main summing.",
+        what_it_controls="Sums assigned tracks through the template's main bus hierarchy and VCA chains using Studio Pro's fixed -3.0 dB pan law and applies pre-insert trim + inverse bus faders (up to +10.0 dB). FX sends are excluded from main mix-bus summing.",
         impact_scope="phase3",
     ),
     "studiopro_auto_route_folders": ParamHelp(
@@ -2146,20 +2420,42 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         impact_scope="phase3",
     ),
     "studiopro_remove_empty_folders": ParamHelp(
-        summary="Prune empty template folders, unused linked buses, and orphaned VCAs on export.",
-        what_it_controls="Removes unassigned template Folder Tracks, their unused linked Bus Channels, and orphaned VCA masters while keeping active routing intact.",
+        summary="Removes empty template folders, unused buses, and unused VCAs on export.",
+        what_it_controls=(
+            "Removes unassigned template Folder Tracks, their linked Bus Channels, empty downstream "
+            "Group buses with no audio feeding them, and unused VCA masters while keeping "
+            "FX folders/returns, active parallel buses, and active routing intact."
+        ),
         impact_scope="phase3",
     ),
     "studiopro_apply_track_colors": ParamHelp(
         summary="Apply SessionPrep group colors to newly created Studio Pro tracks and Blank Project Bus Folders.",
-        what_it_controls="Converts SessionPrep RGB group colors to Studio Pro AABBGGRR track and console channel colors.",
+        what_it_controls="Applies your SessionPrep group colors to created Studio Pro tracks, console channels, and Blank Project Bus Folders.",
+        impact_scope="phase3",
+    ),
+    "studiopro_link_template_vcas": ParamHelp(
+        summary="Links newly inserted Studio Pro audio tracks to their assigned folder's template leaf VCA channel.",
+        what_it_controls=(
+            "Links newly inserted audio tracks directly to their assigned folder's template leaf VCA "
+            "channel so VCA faders scale individual tracks and their post-fader sends rather than "
+            "the folder's bus channel."
+        ),
+        when_to_adjust=(
+            "Keep enabled if your template uses per-folder leaf VCAs (e.g., KIK-VCA, VOX-VCA) feeding family VCAs.",
+            "Disable if you want inserted tracks unlinked from template VCAs for manual VCA wiring.",
+        ),
+        interactions=(
+            "Double-VCA protection: automatically skips leaf VCA linking if the folder's bus or any downstream bus is already controlled by that VCA or a parent VCA, preventing double attenuation.",
+            "When disabled with Clean Up Unused Template Tracks enabled, unused leaf and parent VCAs with zero controlled tracks or buses are pruned (FX VCAs remain intact).",
+            "Applies in Mix Template mode only (Blank Project mode has no template VCAs); reflected live in Phase 3's summary strip (VCAs) and Signal Flow preview.",
+        ),
         impact_scope="phase3",
     ),
     "studiopro_strip_scope": ParamHelp(
-        summary="Choose which Fender Studio Pro tracks receive non-destructive Strip Silence AudioEvent subclips.",
-        what_it_controls="Splits quiet stretches into non-destructive AudioEvent subclips referencing deduplicated Media/*.wav clips with volumeCurve fades.",
+        summary="Choose which Fender Studio Pro tracks receive non-destructive Strip Silence subclips.",
+        what_it_controls="Splits quiet stretches into non-destructive audio event subclips referencing the shared WAV files in the song's Media folder, complete with editable fade-in and fade-out handles.",
         option_effects={
-            "off": "Place full unstripped AudioEvents on all Studio Pro tracks.",
+            "off": "Place full unstripped audio events on all Studio Pro tracks.",
             "group_opt_in": "Strip silence on opted-in SessionPrep groups (with per-track overrides in Phase 3).",
             "all_tracks": "Strip silence on every transferred track unless individually forced off.",
         },
@@ -2167,7 +2463,7 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
     ),
     "studiopro_strip_threshold_db": ParamHelp(
         summary="Silence threshold (dBFS) below which Studio Pro Strip Silence removes gaps.",
-        what_it_controls="Audio continuously below this threshold for at least Min Strip Duration is omitted between kept AudioEvent subclips.",
+        what_it_controls="Audio continuously below this threshold for at least Min Strip Duration is omitted between kept audio event subclips.",
         effect_low="Lower values keep quieter breaths, tails, and room tone intact.",
         effect_high="Higher values strip louder bleed and background noise.",
         impact_scope="phase3",
@@ -2181,21 +2477,21 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
     ),
     "studiopro_strip_start_pad_ms": ParamHelp(
         summary="Pre-roll padding (ms) preserved before each Studio Pro subclip.",
-        what_it_controls="Protects drum transients and vocal consonants at AudioEvent start boundaries.",
+        what_it_controls="Protects drum transients and vocal consonants at event start boundaries.",
         effect_low="Tighter clip starts right at threshold crossing.",
         effect_high="More pre-roll margin before each detected hit or phrase.",
         impact_scope="phase3",
     ),
     "studiopro_strip_end_pad_ms": ParamHelp(
         summary="Tail padding (ms) preserved after each Studio Pro subclip.",
-        what_it_controls="Preserves natural decay and room tails before the volumeCurve fade-out.",
+        what_it_controls="Preserves natural decay and room tails before the fade-out.",
         effect_low="Tighter clip endings immediately after audio drops below threshold.",
         effect_high="Longer decay tail preserved after each event.",
         impact_scope="phase3",
     ),
     "studiopro_strip_micro_fade_ms": ParamHelp(
-        summary="Non-destructive Fade In / Fade Out duration (ms) on stripped Studio Pro AudioEvents.",
-        what_it_controls="Writes editable volumeCurve fadeIn.length / fadeOut.length attributes at internal subclip cuts to prevent clicks.",
+        summary="Non-destructive Fade In / Fade Out duration (ms) on stripped Studio Pro audio events.",
+        what_it_controls="Writes editable fade-in and fade-out handles at internal subclip cuts to prevent clicks.",
         effect_low="Shorter, sharper fade transitions at edit boundaries.",
         effect_high="Smoother, longer boundary fades.",
         impact_scope="phase3",
@@ -2204,17 +2500,17 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         summary="Select whether Studio Pro Strip Silence measures raw source audio or post-gain audio.",
         what_it_controls="Raw mode evaluates the source WAV directly (pre-Clip Gain); post-gain mode offsets by planned Clip Gain or Pre-Insert Trim.",
         option_effects={
-            "raw": "Evaluate peaks on the source audio transferred to Studio Pro (original or auto-routed unity-gain repaired WAV).",
+            "raw": "Evaluate peaks on the source audio transferred to Studio Pro (original or repaired WAV from Phase 2).",
             "post_gain": "Offset peak detection by the track's planned Clip Gain or Pre-Insert Trim before comparing against Strip Threshold.",
         },
         impact_scope="phase3",
     ),
     "studiopro_strip_all_silent_policy": ParamHelp(
         summary="Safety rule when an opted-in Studio Pro track stays entirely below Strip Threshold.",
-        what_it_controls="Choose whether to keep the whole AudioEvent untouched with a warning or create an empty track with no events.",
+        what_it_controls="Choose whether to keep the whole audio event untouched with a warning or create an empty track with no events.",
         option_effects={
-            "keep_whole_warn": "Keep the full original AudioEvent untouched on the track and log a warning (recommended safe default).",
-            "skip_empty": "Create an empty Studio Pro audio track with zero AudioEvents and omit copying the silent WAV into Media/.",
+            "keep_whole_warn": "Keep the full original audio event untouched on the track and log a warning (recommended safe default).",
+            "skip_empty": "Create an empty Studio Pro audio track with zero events and omit copying the silent WAV into Media/.",
         },
         impact_scope="phase3",
     ),
@@ -2236,7 +2532,7 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
     ),
     "cubase_enable_blank_project": ParamHelp(
         summary="Expose the built-in zero-template 'Blank Cubase / Nuendo Project' target.",
-        what_it_controls="When checked, you can synthesize a fresh Cubase / Nuendo 12+ .cpr project from scratch with linked Folder + Group Channel pairs auto-created from active SessionPrep groups.",
+        what_it_controls="When checked, you can create a fresh Cubase / Nuendo 12+ .cpr project from scratch with linked Folder + Group Channel pairs auto-created from active SessionPrep groups.",
         impact_scope="phase3",
     ),
     "cubase_track_gain_method": ParamHelp(
@@ -2257,15 +2553,15 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
     ),
     "cubase_apply_trim_gain": ParamHelp(
         summary="Write calibrated Peak-Capped RMS trim gain into Channel Strip Pre-Gain stages.",
-        what_it_controls="When checked, active Group Channels (and audio tracks when Track Gain Method is Channel Strip Pre-Gain) receive computed Signal Flow Pre-Gain. Uncheck to leave Pre-Gain at unity 0.0 dB.",
+        what_it_controls="When checked, active Group Channels (and audio tracks when Track Gain Method is Pre-Insert Trim (Channel Strip)) receive computed Signal Flow Pre-Gain. Uncheck to leave Pre-Gain at unity 0.0 dB.",
         interactions=(
-            "Active whenever Track Gain Method is Channel Strip Pre-Gain or Stage Group Bus Faders is enabled.",
+            "Active whenever Track Gain Method is Pre-Insert Trim (Channel Strip) or Stage Mix Buses (Signal Flow) is enabled.",
         ),
         impact_scope="phase3",
     ),
     "cubase_stage_bus_faders": ParamHelp(
         summary="Calibrate active Cubase / Nuendo Group Channels via Signal Flow.",
-        what_it_controls="Sums assigned tracks through the template's Group Channel hierarchy and VCA chains using the template's native Pan Law and applies Channel Strip Pre-Gain + inverse bus faders (within the template's fader ceiling). FX sends and parallel Direct Routing destinations are excluded from linear main summing.",
+        what_it_controls="Sums assigned tracks through the template's Group Channel hierarchy and VCA chains using the template's native Pan Law and applies Channel Strip Pre-Gain + inverse bus faders (within the template's fader ceiling). FX sends and parallel Direct Routing destinations are excluded from main mix-bus summing.",
         impact_scope="phase3",
     ),
     "cubase_auto_route_folders": ParamHelp(
@@ -2274,12 +2570,11 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         impact_scope="phase3",
     ),
     "cubase_remove_empty_folders": ParamHelp(
-        summary="Prune empty template folders, orphaned downstream Group buses, and unused VCAs on export.",
+        summary="Removes empty template folders, unused downstream Group buses, and unused VCAs on export.",
         what_it_controls=(
-            "Removes unassigned template Folder Tracks, their linked Group Channels, cascading "
-            "downstream Group buses left with zero surviving feeders, and unused VCA faders while "
-            "keeping FX return folders and any bus targeted by active outputs, sends, or Direct "
-            "Routing intact."
+            "Removes unassigned template Folder Tracks, their linked Group Channels, empty downstream "
+            "Group buses with no audio feeding them, and unused VCA faders while keeping FX return "
+            "folders and any bus targeted by active outputs, sends, or Direct Routing intact."
         ),
         when_to_adjust=(
             "Keep checked for a clean MixConsole containing only active stems, buses, and VCAs.",
@@ -2290,12 +2585,30 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
     ),
     "cubase_apply_track_colors": ParamHelp(
         summary="Apply SessionPrep group colors to newly created Cubase / Nuendo tracks and Blank Project folders.",
-        what_it_controls="Maps SessionPrep group RGB colors to the nearest UColorSet palette slot in Mix Template mode, or writes exact SessionPrep RGB entries into UColorSet in Blank Project mode.",
+        what_it_controls="Maps SessionPrep group colors to the closest color in your template's project palette in Mix Template mode, or adds your exact SessionPrep group colors in Blank Project mode.",
+        impact_scope="phase3",
+    ),
+    "cubase_link_template_vcas": ParamHelp(
+        summary="Links newly inserted Cubase / Nuendo audio tracks to their assigned folder's template leaf VCA fader.",
+        what_it_controls=(
+            "Links newly inserted audio tracks directly to their assigned folder's template leaf VCA "
+            "fader so VCA faders scale individual tracks and their post-fader sends rather than "
+            "the folder's Group Channel."
+        ),
+        when_to_adjust=(
+            "Keep enabled if your template uses per-folder leaf VCAs (e.g., KIK-VCA, VOX-VCA) feeding family VCAs.",
+            "Disable if you want inserted tracks unlinked from template VCAs for manual VCA wiring.",
+        ),
+        interactions=(
+            "Double-VCA protection: automatically skips leaf VCA linking if the folder's Group Channel or any downstream bus is already controlled by that VCA or a parent VCA, preventing double attenuation.",
+            "When disabled with Clean Up Unused Template Tracks enabled, unused leaf and parent VCAs with zero controlled tracks or buses are pruned (FX VCAs remain intact).",
+            "Applies in Mix Template mode only (Blank Project mode has no template VCAs); reflected live in Phase 3's summary strip (VCAs) and Signal Flow preview.",
+        ),
         impact_scope="phase3",
     ),
     "cubase_strip_scope": ParamHelp(
         summary="Choose which Cubase / Nuendo tracks receive non-destructive Strip Silence audio event subclips.",
-        what_it_controls="Splits quiet stretches into non-destructive audio event subclips referencing deduplicated Audio/*.wav pool clips with linear Fade In / Fade Out.",
+        what_it_controls="Splits quiet stretches into non-destructive audio event subclips referencing the shared audio files in the project's Audio pool, with editable linear Fade In and Fade Out.",
         option_effects={
             "off": "Place full unstripped audio events on all Cubase / Nuendo tracks.",
             "group_opt_in": "Strip silence on opted-in SessionPrep groups (with per-track overrides in Phase 3).",
@@ -2342,7 +2655,7 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         summary="Select whether Cubase / Nuendo Strip Silence measures raw source audio or post-gain audio.",
         what_it_controls="Raw mode evaluates the source WAV directly (pre-Clip Gain); post-gain mode offsets by planned Clip Gain or Pre-Gain.",
         option_effects={
-            "raw": "Evaluate peaks on the source audio transferred to Cubase / Nuendo (original or auto-routed unity-gain repaired WAV).",
+            "raw": "Evaluate peaks on the source audio transferred to Cubase / Nuendo (original or repaired WAV from Phase 2).",
             "post_gain": "Offset peak detection by the track's planned Clip Gain or Pre-Gain before comparing against Strip Threshold.",
         },
         impact_scope="phase3",
@@ -2353,6 +2666,161 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
         option_effects={
             "keep_whole_warn": "Keep the full original audio event untouched on the track and log a warning (recommended safe default).",
             "skip_empty": "Create an empty Cubase / Nuendo audio track with zero audio events and omit copying the silent WAV into Audio/.",
+        },
+        impact_scope="phase3",
+    ),
+    # ── Ardour ──────────────────────────────────────────────────────────
+    "ardour_enabled": ParamHelp(
+        summary="Enable or hide Ardour (.ardour / .template) targets in Phase 3 Session Assembly.",
+        what_it_controls="Controls whether configured Ardour 7/8/9 mix templates and Blank Ardour Project appear in the Phase 3 DAW target dropdown.",
+        impact_scope="phase3",
+    ),
+    "ardour_project_dir": ParamHelp(
+        summary="Default parent directory for newly created Ardour session folders.",
+        what_it_controls=(
+            "Sets the parent directory for Ardour sessions created in Phase 3. When set, clicking "
+            "Create writes directly into <ProjectDir>/<ProjectName>/<ProjectName>.ardour plus "
+            "interchange/<ProjectName>/audiofiles/ without a folder prompt (confirming before "
+            "overwriting an existing session). Leave empty to choose a parent folder on each Create."
+        ),
+        impact_scope="phase3",
+    ),
+    "ardour_enable_blank_project": ParamHelp(
+        summary="Expose the built-in zero-template 'Blank Ardour Project' target.",
+        what_it_controls="When checked, you can create a fresh Ardour 7/8/9 session from scratch with subgroup buses and track groups auto-created from active SessionPrep groups.",
+        impact_scope="phase3",
+    ),
+    "ardour_track_gain_method": ParamHelp(
+        summary="Chooses how pre-insert track gain is written to Ardour audio tracks when Session Gain Staging is active.",
+        what_it_controls=(
+            "Selects Ardour's track-level pre-insert gain mechanism when Session Gain Staging is "
+            "Preserve Mix or Unity. Fader policy (Preserve Mix vs. Unity vs. Off) is controlled by "
+            "the Session Gain Staging selector in Phase 1 and Phase 2 Session Config."
+        ),
+        option_effects={
+            "clip_gain": "Apply calibrated Peak-Capped RMS gain via native Region Gain (zero insert slots, recommended default).",
+            "trim": "Apply calibrated pre-insert gain via built-in Input Trim (\u00b120.0 dB, pre-Slot 1, zero third-party plugins).",
+        },
+        interactions=(
+            "When Session Gain Staging is Off, neither Region Gain nor Input Trim is written on audio tracks.",
+        ),
+        impact_scope="phase3",
+    ),
+    "ardour_apply_trim_gain": ParamHelp(
+        summary="Write calibrated Peak-Capped RMS trim gain into built-in Ardour Input Trim stages.",
+        what_it_controls="When checked, active buses (and audio tracks when Track Gain Method is Pre-Insert Trim (Built-in)) receive computed Signal Flow Input Trim. Uncheck to leave Input Trim at unity 0.0 dB.",
+        interactions=(
+            "Active whenever Track Gain Method is Pre-Insert Trim (Built-in) or Stage Mix Buses (Signal Flow) is enabled.",
+        ),
+        impact_scope="phase3",
+    ),
+    "ardour_stage_bus_faders": ParamHelp(
+        summary="Calibrate active Ardour mix buses via Signal Flow.",
+        what_it_controls="Sums assigned tracks through the template's bus hierarchy and VCA chains using Ardour's fixed -3.0 dB equal-power pan law and applies built-in Input Trim (\u00b120.0 dB) + inverse bus faders (within the template's fader ceiling). Internal FX sends are excluded from main mix-bus summing.",
+        impact_scope="phase3",
+    ),
+    "ardour_auto_route_folders": ParamHelp(
+        summary="Automatically route added audio tracks to their assigned subgroup bus or track group bus.",
+        what_it_controls="When checked, tracks assigned to a bus or a track group owning a subgroup bus connect directly to that bus's inputs instead of Master.",
+        impact_scope="phase3",
+    ),
+    "ardour_remove_empty_folders": ParamHelp(
+        summary="Removes unused template buses, empty track groups, and unused VCAs on export.",
+        what_it_controls=(
+            "Removes unassigned template buses, empty track groups, empty downstream buses "
+            "with no audio feeding them, and unused VCAs while preserving Master, Monitor/Auditioner "
+            "routes, FX return buses, and active parallel sends."
+        ),
+        when_to_adjust=(
+            "Keep checked for a clean Ardour mixer containing only active stems, buses, and VCAs.",
+            "Uncheck to retain spare template buses, track groups, and VCAs for manual additions later.",
+        ),
+        interactions=("Applies in Mix Template mode only; Blank Project mode creates only active groups.",),
+        impact_scope="phase3",
+    ),
+    "ardour_apply_track_colors": ParamHelp(
+        summary="Apply SessionPrep group colors to newly created Ardour tracks and Blank Project buses.",
+        what_it_controls="Applies your exact SessionPrep group colors onto created Ardour audio tracks and Blank Project buses and track groups.",
+        impact_scope="phase3",
+    ),
+    "ardour_link_template_vcas": ParamHelp(
+        summary="Links newly inserted Ardour audio tracks to their assigned group's template leaf VCA master.",
+        what_it_controls=(
+            "Links newly inserted audio tracks directly to their assigned group's template leaf VCA "
+            "master so VCA faders scale individual tracks and their post-fader sends rather than "
+            "the subgroup bus."
+        ),
+        when_to_adjust=(
+            "Keep enabled if your template uses per-folder leaf VCAs (e.g., KIK-VCA, VOX-VCA) feeding family VCAs.",
+            "Disable if you want inserted tracks unlinked from template VCAs for manual VCA wiring.",
+        ),
+        interactions=(
+            "Double-VCA protection: automatically skips leaf VCA linking if the folder's bus or any downstream bus is already controlled by that VCA or a parent VCA, preventing double attenuation.",
+            "When disabled with Clean Up Unused Template Tracks enabled, unused leaf and parent VCAs with zero controlled tracks or buses are pruned (FX VCAs remain intact).",
+            "Applies in Mix Template mode only (Blank Project mode has no template VCAs); reflected live in Phase 3's summary strip (VCAs) and Signal Flow preview.",
+        ),
+        impact_scope="phase3",
+    ),
+    "ardour_strip_scope": ParamHelp(
+        summary="Choose which Ardour tracks receive non-destructive Strip Silence region subclips.",
+        what_it_controls="Splits quiet stretches into non-destructive region subclips referencing the shared WAV files in the session's audio folder, with editable Fade In and Fade Out curves.",
+        option_effects={
+            "off": "Place full unstripped regions on all Ardour tracks.",
+            "group_opt_in": "Strip silence on opted-in SessionPrep groups (with per-track overrides in Phase 3).",
+            "all_tracks": "Strip silence on every transferred track unless individually forced off.",
+        },
+        impact_scope="phase3",
+    ),
+    "ardour_strip_threshold_db": ParamHelp(
+        summary="Silence threshold (dBFS) below which Ardour Strip Silence removes gaps.",
+        what_it_controls="Audio continuously below this threshold for at least Min Strip Duration is omitted between kept region subclips.",
+        effect_low="Lower values keep quieter breaths, tails, and room tone intact.",
+        effect_high="Higher values strip louder bleed and background noise.",
+        impact_scope="phase3",
+    ),
+    "ardour_strip_min_duration_ms": ParamHelp(
+        summary="Minimum silence gap duration (ms) before splitting into Ardour region subclips.",
+        what_it_controls="Shorter pauses remain untouched so natural phrasing and breath pauses are preserved.",
+        effect_low="Lower values split shorter pauses into more subclips.",
+        effect_high="Higher values only strip longer silent gaps.",
+        impact_scope="phase3",
+    ),
+    "ardour_strip_start_pad_ms": ParamHelp(
+        summary="Pre-roll padding (ms) preserved before each Ardour region subclip.",
+        what_it_controls="Protects drum transients and vocal consonants at region start boundaries.",
+        effect_low="Tighter region starts right at threshold crossing.",
+        effect_high="More pre-roll margin before each detected hit or phrase.",
+        impact_scope="phase3",
+    ),
+    "ardour_strip_end_pad_ms": ParamHelp(
+        summary="Tail padding (ms) preserved after each Ardour region subclip.",
+        what_it_controls="Preserves natural decay and room tails before the fade-out curve.",
+        effect_low="Tighter region endings immediately after audio drops below threshold.",
+        effect_high="Longer decay tail preserved after each region.",
+        impact_scope="phase3",
+    ),
+    "ardour_strip_micro_fade_ms": ParamHelp(
+        summary="Non-destructive Fade In / Fade Out duration (ms) on stripped Ardour regions.",
+        what_it_controls="Writes editable fade-in and fade-out curves at internal subclip cuts to prevent clicks.",
+        effect_low="Shorter, sharper fade transitions at edit boundaries.",
+        effect_high="Smoother, longer boundary fades.",
+        impact_scope="phase3",
+    ),
+    "ardour_strip_detection_ref": ParamHelp(
+        summary="Select whether Ardour Strip Silence measures raw source audio or post-gain audio.",
+        what_it_controls="Raw mode evaluates the source WAV directly (pre-Region Gain); post-gain mode offsets by planned Region Gain or Input Trim.",
+        option_effects={
+            "raw": "Evaluate peaks on the source audio transferred to Ardour (original or repaired WAV from Phase 2).",
+            "post_gain": "Offset peak detection by the track's planned Region Gain or Input Trim before comparing against Strip Threshold.",
+        },
+        impact_scope="phase3",
+    ),
+    "ardour_strip_all_silent_policy": ParamHelp(
+        summary="Safety rule when an opted-in Ardour track stays entirely below Strip Threshold.",
+        what_it_controls="Choose whether to keep the whole region untouched with a warning or create an empty track with no regions.",
+        option_effects={
+            "keep_whole_warn": "Keep the full original region untouched on the track and log a warning (recommended safe default).",
+            "skip_empty": "Create an empty Ardour audio track with zero regions and omit copying the silent WAV into the session's audio folder.",
         },
         impact_scope="phase3",
     ),

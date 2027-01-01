@@ -25,7 +25,7 @@ def test_preferences_pages_render_grouped_section_cards_without_dev_metadata(qap
     cfg = build_defaults()
     dlg = PreferencesDialog(cfg, initial_preset_section="analysis")
     try:
-        # Analysis page has 3 semantic section cards
+        # Analysis page has 2 pure measurement/metering cards; Gain Staging holds the 3 staging cards
         analysis_scroll = dlg._preset_stack.widget(
             dlg._preset_page_index[id(dlg._preset_items["analysis"])]
         )
@@ -33,7 +33,15 @@ def test_preferences_pages_render_grouped_section_cards_without_dev_metadata(qap
         assert list(analysis_page._section_cards.keys()) == [
             "Loudness & RMS Windowing",
             "Metering & Display",
-            "Default Gain Staging & Headroom",
+        ]
+        gs_scroll = dlg._preset_stack.widget(
+            dlg._preset_page_index[id(dlg._preset_items["gain_staging"])]
+        )
+        gs_page = gs_scroll.widget()
+        assert list(gs_page._section_cards.keys()) == [
+            "Pre-Fader Targets (To Inserts)",
+            "Post-Fader Placement & Headroom",
+            "Outlier Handling & Peak Relaxation",
         ]
 
         # Compact rows hide inline help text in Preferences (summary lives in hover tooltip & Help Dock)
@@ -53,11 +61,12 @@ def test_preferences_pages_render_grouped_section_cards_without_dev_metadata(qap
         assert dlg._preset_help_btn.width() == dlg._preset_help_btn.height() == 26
         assert dlg._global_help_btn.focusPolicy() == Qt.FocusPolicy.TabFocus
 
-        # Global › General has its 3 semantic cards
+        # Global › General has its 4 semantic cards
         assert list(dlg._general_page.param_page._section_cards.keys()) == [
             "Folders & Output Paths",
             "Display & Scaling",
             "Waveform & Reports",
+            "Reference Sum Export",
         ]
     finally:
         dispose_window(dlg)
@@ -77,8 +86,8 @@ def test_protools_ptsl_drawer_auto_collapses_in_offline_and_expands_in_hybrid(qa
         assert list(pt_page_d._section_cards.keys()) == [
             "General & Mix Templates",
             "Gain Staging & Bus Calibration",
-            "Routing, Groups & Cleanup",
-            "Strip Silence (Subclip Placement)",
+            "Routing, Cleanup & Colors",
+            "Strip Silence",
         ]
         assert pt_page_d._ptsl_section_card is None
         pt_fields_d = dict(dlg_default._cfg_widgets["daw_processors.protools"])
@@ -98,8 +107,8 @@ def test_protools_ptsl_drawer_auto_collapses_in_offline_and_expands_in_hybrid(qa
         assert list(pt_page._section_cards.keys()) == [
             "General & Mix Templates",
             "Gain Staging & Bus Calibration",
-            "Routing, Groups & Cleanup",
-            "Strip Silence (Subclip Placement)",
+            "Routing, Cleanup & Colors",
+            "Strip Silence",
             "PTSL Connection Settings",
         ]
 

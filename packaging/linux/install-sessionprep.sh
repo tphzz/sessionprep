@@ -16,10 +16,8 @@ set -euo pipefail
 # Constants — filenames and the placeholder in the bundled .desktop template
 # ---------------------------------------------------------------------------
 
-readonly DIST_DIR="sessionprep.dist"
-readonly CLI_BIN="sessionprep-linux-x64"
-readonly GUI_BIN="sessionprep-gui-linux-x64"
-readonly CLI_CMD="sessionprep"
+readonly DIST_DIR="sessionprep-gui.dist"
+readonly LEGACY_CLI_CMD="sessionprep"
 readonly GUI_CMD="sessionprep-gui"
 readonly ICON_FILE="sessionprep.png"
 readonly DESKTOP_FILE="sessionprep.desktop"
@@ -39,6 +37,38 @@ die() {
     exit 1
 }
 
+# Detect the bundled GUI executable inside sessionprep-gui.dist (x64 or arm64).
+resolve_gui_bin() {
+    local matches=()
+    local candidate
+    for candidate in "$SCRIPT_DIR/$DIST_DIR"/sessionprep-gui-linux-*; do
+        if [ -f "$candidate" ]; then
+            matches+=("$(basename "$candidate")")
+        fi
+    done
+    if [ "${#matches[@]}" -ne 1 ]; then
+        die "Expected exactly one sessionprep-gui-linux-* binary in $SCRIPT_DIR/$DIST_DIR (found ${#matches[@]})."
+    fi
+    GUI_BIN="${matches[0]}"
+}
+
+# Remove an older tarball's CLI symlink only when it points inside $LIB_DIR/
+# (never delete a user-installed Python CLI binary at $BIN_DIR/sessionprep).
+remove_legacy_cli_symlink() {
+    local legacy_link="$BIN_DIR/$LEGACY_CLI_CMD"
+    if [ -L "$legacy_link" ]; then
+        local target
+        target="$(readlink "$legacy_link" 2>/dev/null || true)"
+        case "$target" in
+            "$LIB_DIR"/*)
+                rm -f "$legacy_link"
+                return 0
+                ;;
+        esac
+    fi
+    return 1
+}
+
 # Check that all source files are present next to this script.
 validate_sources() {
     local missing=0
@@ -49,6 +79,7 @@ validate_sources() {
         fi
     done
     [ "$missing" -eq 0 ] || die "Source files missing. Run this script from inside the extracted archive."
+    resolve_gui_bin
 }
 
 # Verify we can write to the target prefix (fail before touching anything).
@@ -109,8 +140,8 @@ do_install() {
     rm -rf "$LIB_DIR"/*
     cp -R "$SCRIPT_DIR/$DIST_DIR"/* "$LIB_DIR/"
 
-    # Symlink executables into PATH
-    ln -sf "$LIB_DIR/$CLI_BIN" "$BIN_DIR/$CLI_CMD"
+    # Symlink GUI executable into PATH and remove any legacy tarball CLI symlink
+    remove_legacy_cli_symlink || true
     ln -sf "$LIB_DIR/$GUI_BIN" "$BIN_DIR/$GUI_CMD"
 
     install -m 644 "$SCRIPT_DIR/$ICON_FILE" "$PIXMAPS_DIR/$ICON_FILE"
@@ -130,7 +161,6 @@ do_install() {
 
     echo ""
     echo "Done."
-    echo "  CLI: $BIN_DIR/$CLI_CMD"
     echo "  GUI: $BIN_DIR/$GUI_CMD"
     echo ""
     check_path
@@ -147,8 +177,11 @@ do_uninstall() {
 
     local found
     found=0
+    if remove_legacy_cli_symlink; then
+        echo "  Removed: $BIN_DIR/$LEGACY_CLI_CMD"
+        found=1
+    fi
     for f in \
-        "$BIN_DIR/$CLI_CMD" \
         "$BIN_DIR/$GUI_CMD" \
         "$PIXMAPS_DIR/$ICON_FILE" \
         "$APPS_DIR/$DESKTOP_FILE"

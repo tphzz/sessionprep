@@ -30,13 +30,18 @@ from PySide6.QtWidgets import (
     QWidgetAction,
 )
 
-from sessionpreplib.audio import format_duration
+from sessionpreplib.audio_utils import (
+    DEFAULT_FREQ_SCALE,
+    FREQ_SCALE_LOG,
+    VALID_FREQ_SCALES,
+    format_duration,
+)
 from sessionpreplib.mix_bands import NEUTRAL_MIX_BANDS, MixBandState
 from ..controls import FormActionButton
 from ..helpers import fmt_time
 from ..icons import icon, icon_path
-from ..theme import COLORS, CONTENT_INSET
-from .compute import DEFAULT_FREQ_SCALE, FREQ_SCALE_LOG, SPECTROGRAM_COLORMAPS, VALID_FREQ_SCALES
+from ..theme import COLORS, CONTENT_INSET, MONO_FONT_FAMILY
+from .constants import spectrogram_colormap_rgb
 from .loop_state import NEUTRAL_LOOP_STATE, WaveformLoopState
 from .mix_band_strip import MixBandStrip
 from .widget import WaveformWidget
@@ -732,11 +737,11 @@ class WaveformPanel(QWidget):
     def _update_power_legend(self):
         floor = self.floor_group.checkedAction().data()
         ceil = self.ceil_group.checkedAction().data()
-        cmap = SPECTROGRAM_COLORMAPS[self.cmap_group.checkedAction().data()]
+        cmap_name = str(self.cmap_group.checkedAction().data())
         labels = []
         for level in sorted({floor, ceil, *(db for db in (-60, -30) if floor < db < ceil)}):
             idx = max(0, min(255, round(255 * (level - floor) / max(1, ceil - floor))))
-            r, g, b = cmap[idx][:3]
+            r, g, b = spectrogram_colormap_rgb(cmap_name, idx)
             labels.append(f'<span style="color:#{r:02x}{g:02x}{b:02x}">■</span> {level:g}')
         self.power_legend.setText("dBFS &nbsp; " + " &nbsp; ".join(labels))
         description = f"dBFS  {floor:g} … {ceil:g} · both sources"
@@ -1196,7 +1201,7 @@ class WaveformPanel(QWidget):
         " background-color: #26282d; border-color: #444850; }"
         "QToolButton#waveformLoopSpanBtn {"
         " background: transparent; border: none; color: #a6d4ff;"
-        " font-family: Consolas, monospace; font-size: 8.5pt; padding: 1px 0 0 0; }"
+        f" font-family: {MONO_FONT_FAMILY}; font-size: 8.5pt; padding: 1px 0 0 0; }}"
         "QToolButton#waveformLoopSpanBtn:hover { color: #ffffff; }"
         "QToolButton#waveformLoopSpanBtn[bypassed=\"true\"] { color: #9aa0aa; }"
         "QToolButton#waveformLoopClearBtn {"
@@ -1331,7 +1336,7 @@ class WaveformPanel(QWidget):
 
         self.time_label = QLabel("00:00 / 00:00")
         self.time_label.setStyleSheet(
-            "color: #888888; font-family: Consolas, monospace; font-size: 9pt; padding: 0 6px;"
+            f"color: #888888; font-family: {MONO_FONT_FAMILY}; font-size: 9pt; padding: 0 6px;"
         )
         layout.addWidget(self.time_label)
 

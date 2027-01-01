@@ -130,8 +130,8 @@ def test_dawproject_blank_project_exports_xsd_valid_archive_with_auto_submix_fol
         assert 'name="Bass"' not in text
 
 
-def test_dawproject_blank_project_auto_trim_fails_closed_to_zero_db_while_clip_gain_stages(tmp_path: Path):
-    # Default Auto (Template) has no donor in Blank DAWproject -> leaf tracks fail closed to 0.0 dB / 0.0 dB!
+def test_dawproject_blank_project_auto_trim_synthesizes_trackcontrol_and_clip_gain_stages(tmp_path: Path):
+    # Auto (Template / TrackControl) synthesizes calibrated TrackControl on Blank DAWproject (+4.2 dB trim; v13 places fader at 0.0 dB unity)!
     sess_auto = _make_session(tmp_path, gain_mode="trim_and_fader")
     proc_auto = DawProjectDawProcessor(is_blank_project=True)
     proc_auto.configure(sess_auto.config)
@@ -143,11 +143,18 @@ def test_dawproject_blank_project_auto_trim_fails_closed_to_zero_db_while_clip_g
     res_auto = proc_auto.transfer(sess_auto, str(out_auto))
     assert res_auto and all(r.success for r in res_auto)
     add_res = next(r for r in res_auto if r.command.command_type == "add_track")
+    trim_res = next(
+        r for r in res_auto
+        if r.command.command_type == "set_slot_a_trim" and r.command.params.get("scope") == "track"
+    )
+    assert trim_res.command.params["trim_db"] == pytest.approx(4.2)
     assert add_res.command.params["fader_db"] == pytest.approx(0.0)
     with zipfile.ZipFile(out_auto, "r") as zf:
-        assert_valid_dawproject_xml(zf.read("project.xml"))
+        proj_bytes = zf.read("project.xml")
+        assert_valid_dawproject_xml(proj_bytes)
+        assert b"TrackControl" in proj_bytes
 
-    # Switching to Clip Gain + Inverse Fader stages +4.2 dB clip gain and -4.2 dB inverse fader cleanly!
+    # Switching to Clip Gain + Inverse Fader stages +4.2 dB clip gain (v13 places fader at 0.0 dB unity; legacy_p100 at -4.2 dB)
     sess_clip = _make_session(tmp_path, gain_mode="clip_gain_and_fader")
     proc_clip = DawProjectDawProcessor(is_blank_project=True)
     proc_clip.configure(sess_clip.config)
@@ -161,7 +168,13 @@ def test_dawproject_blank_project_auto_trim_fails_closed_to_zero_db_while_clip_g
     add_clip = next(r for r in res_clip if r.command.command_type == "add_track")
     cg_clip = next(r for r in res_clip if r.command.command_type == "set_clip_gain")
     assert cg_clip.command.params["clip_gain_db"] == pytest.approx(4.2)
-    assert add_clip.command.params["fader_db"] == pytest.approx(-4.2)
+    assert add_clip.command.params["fader_db"] == pytest.approx(0.0)
+
+    sess_clip.config["_rebalance_solver_mode"] = "legacy_p100"
+    res_clip_leg = proc_clip.transfer(sess_clip, str(tmp_path / "BlankClipLegacy.dawproject"))
+    assert res_clip_leg and all(r.success for r in res_clip_leg)
+    add_clip_leg = next(r for r in res_clip_leg if r.command.command_type == "add_track")
+    assert add_clip_leg.command.params["fader_db"] == pytest.approx(-4.2)
 
 
 def test_dawproject_blank_project_signal_flow_preview_and_phase3_ui_banner(tmp_path: Path):
@@ -183,7 +196,8 @@ def test_dawproject_blank_project_signal_flow_preview_and_phase3_ui_banner(tmp_p
     )
     assert "Kick_In" in graph.nodes
     assert "Kick" in graph.nodes
-    assert graph.nodes["Kick_In"].recommended_fader_db == pytest.approx(0.0)
+    assert graph.nodes["Kick_In"].recommended_fader_db == pytest.approx(-3.8, abs=0.1)
+    assert graph.balance_validation["max_balance_spread_db"] <= 0.1
 
     app = QApplication.instance() or QApplication([])
     win = SessionPrepWindow()
@@ -211,18 +225,16 @@ def test_dawproject_blank_project_signal_flow_preview_and_phase3_ui_banner(tmp_p
         assert win.daw_controller.page.daw_check_label.text() == "\u25cf Blank project ready"
         assert "Blank \u00b7 Trim + Fader" in win.daw_controller.page.ptx_summary_label.text()
         assert "DAWproject (Blank)" in win.daw_controller.page.ptx_summary_label.toolTip()
-        assert win.daw_controller.page.no_donor_banner.isVisibleTo(win.daw_controller.page)
-        assert "Blank project: No VST3 Trim donor" in win.daw_controller.page.no_donor_label.text()
-        assert "0.0 dB" in win.daw_controller.page.no_donor_banner.details_label.text()
+        assert not win.daw_controller.page.no_donor_banner.isVisibleTo(win.daw_controller.page)
         assert [f["name"] for f in sess.daw_state[proc.id]["folders"]] == ["Kick", "Bass", "Ungrouped"]
     finally:
         dispose_window(win)
 
 
 def test_dawproject_blank_audit_warnings_connectivity_sanitization_and_ceiling_pullback(tmp_path: Path):
-    # Audit warns about 0.0 dB only in trim modes with Auto (Template), NOT in Clip Gain or TrackControl!
+    # Auto (Template / TrackControl), Clip Gain, and explicit TrackControl all produce zero missing-donor warnings
     a_auto = audit_dawproject_template("", is_blank_project=True, gain_mode="trim_and_fader", trim_plugin="auto")
-    assert any("0.0 dB" in w for w in a_auto.warnings)
+    assert a_auto.warnings == () and a_auto.has_calibrated_donor and a_auto.donor_plugin_name == "TrackControl"
     a_clip = audit_dawproject_template(
         "", is_blank_project=True, gain_mode="clip_gain_and_fader", insert_track_trim=True, trim_plugin="auto",
     )
@@ -259,7 +271,7 @@ def test_dawproject_blank_audit_warnings_connectivity_sanitization_and_ceiling_p
     sess.config["gui"] = None
     assert build_blank_dawproject_folders(sess)
 
-    # +6.0 dB ceiling pulls back leaf clip gain (-9 -> -6 dB) and caps fader (+9 -> +6 dB) in exported project.xml
+    # +6.0 dB ceiling: v13 keeps -9 dB insert target with 0.0 dB ride-room fader; legacy_p100 pulls back (-6 / +6)
     sess_hi = _make_session(tmp_path, gain_mode="clip_gain_and_fader")
     sess_hi.output_tracks[0].processor_results["bimodal_normalize"] = ProcessorResult(
         processor_id="bimodal_normalize", classification="RMS", gain_db=-9.0, method="rms",
@@ -274,5 +286,14 @@ def test_dawproject_blank_audit_warnings_connectivity_sanitization_and_ceiling_p
     assert res_hi and all(r.success for r in res_hi)
     add_hi = next(r for r in res_hi if r.command.command_type == "add_track")
     cg_hi = next(r for r in res_hi if r.command.command_type == "set_clip_gain")
-    assert cg_hi.command.params["clip_gain_db"] == pytest.approx(-6.0)
-    assert add_hi.command.params["fader_db"] == pytest.approx(6.0)
+    assert cg_hi.command.params["clip_gain_db"] == pytest.approx(-9.0)
+    assert add_hi.command.params["fader_db"] == pytest.approx(0.0)
+    assert add_hi.command.params["fader_db"] <= 6.0
+
+    sess_hi.config["_rebalance_solver_mode"] = "legacy_p100"
+    res_leg = proc_hi.transfer(sess_hi, str(tmp_path / "Ceil6Legacy.dawproject"))
+    assert res_leg and all(r.success for r in res_leg)
+    add_leg = next(r for r in res_leg if r.command.command_type == "add_track")
+    cg_leg = next(r for r in res_leg if r.command.command_type == "set_clip_gain")
+    assert cg_leg.command.params["clip_gain_db"] == pytest.approx(-6.0)
+    assert add_leg.command.params["fader_db"] == pytest.approx(6.0)

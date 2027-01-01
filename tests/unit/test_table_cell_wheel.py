@@ -8,6 +8,7 @@ from PySide6.QtCore import QPoint, QPointF, Qt
 from PySide6.QtGui import QWheelEvent
 from PySide6.QtWidgets import QApplication, QTableWidgetItem
 
+from sessionprepgui.searchable_combo import SearchableBatchComboBox
 from sessionprepgui.widgets import (
     BatchComboBox,
     BatchEditTableWidget,
@@ -50,7 +51,7 @@ def _table_with_selected_first_row():
     return table
 
 
-@pytest.mark.parametrize("combo_cls", [TableCellComboBox, BatchComboBox])
+@pytest.mark.parametrize("combo_cls", [TableCellComboBox, BatchComboBox, SearchableBatchComboBox])
 def test_closed_table_cell_combo_ignores_wheel_without_changing_index(
     qapp, combo_cls
 ):
@@ -80,7 +81,7 @@ def test_table_cell_double_spin_box_ignores_wheel_without_changing_value(qapp):
     assert spin.focusPolicy() == Qt.ClickFocus
 
 
-@pytest.mark.parametrize("combo_cls", [TableCellComboBox, BatchComboBox])
+@pytest.mark.parametrize("combo_cls", [TableCellComboBox, BatchComboBox, SearchableBatchComboBox])
 def test_wheel_over_table_cell_combo_does_not_move_table_selection(
     qapp, combo_cls
 ):

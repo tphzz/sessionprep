@@ -230,22 +230,41 @@ def test_logic_blank_project_transfer_creates_summing_stacks_reuses_audio1_and_v
     assert "Audio 1" not in track_names
     assert {"Kick", "Snare", "Pad"}.issubset(set(track_names))
 
+    from sessionpreplib.daw_processors.export_readback import read_daw_export_controls
+    from sessionpreplib.daw_processors.logic_writer import read_logic_audio_region_gains_db
+
     regs = read_audio_regions(data)
     kick_regs = [r for r in regs if r.track == "Kick"]
     snare_regs = [r for r in regs if r.track == "Snare"]
     pad_regs = [r for r in regs if r.track == "Pad"]
     assert len(kick_regs) == 2
-    assert all(r.params.gain == 4 and r.fade.in_ms == 3 and r.fade.out_ms == 3 for r in kick_regs)
-    assert len(snare_regs) == 1 and snare_regs[0].params.gain == 6
-    assert len(pad_regs) == 1 and pad_regs[0].params.gain == -3
+    assert all(r.fade.in_ms == 3 and r.fade.out_ms == 3 for r in kick_regs)
+    assert len(snare_regs) == 1
+    assert len(pad_regs) == 1
 
-    # Verify exact inverse track fader (-applied_int_rg) -> 0.00 dB mix balance drift
+    rg_by_track: dict[str, list[float]] = {}
+    for _oid, tnm, gdb in read_logic_audio_region_gains_db(data):
+        rg_by_track.setdefault(tnm, []).append(gdb)
+    assert rg_by_track["Kick"] == [pytest.approx(4.4, abs=0.05), pytest.approx(4.4, abs=0.05)]
+    assert rg_by_track["Snare"] == [pytest.approx(5.6, abs=0.05)]
+    assert rg_by_track["Pad"] == [pytest.approx(-2.7, abs=0.05)]
+
+    # Export readback reads exact 0.1 dB Region Gains from binary entry bytes
+    _rb_fdr, _rb_trm, rb_clips = read_daw_export_controls("logic", str(dest))
+    assert list(rb_clips["Kick"]) == [pytest.approx(4.4, abs=0.05), pytest.approx(4.4, abs=0.05)]
+    assert list(rb_clips["Snare"]) == [pytest.approx(5.6, abs=0.05)]
+    assert list(rb_clips["Pad"]) == [pytest.approx(-2.7, abs=0.05)]
+
+    # Verify exact realized dry balance parity across all 3 tracks (RG + fader equal across Cut 0)
     bmap = bound_channels(data)
     lvls = read_levels(data)
     by_name = {t["name"]: int(t["object_id"]) for t in read_tracks(data)}
-    assert abs(lvls[bmap[by_name["Kick"]]]["fader_db"] - (-4.0)) < 0.15
-    assert abs(lvls[bmap[by_name["Snare"]]]["fader_db"] - (-6.0)) < 0.15
-    assert abs(lvls[bmap[by_name["Pad"]]]["fader_db"] - 3.0) < 0.15
+    nets = [
+        rg_by_track["Kick"][0] + lvls[bmap[by_name["Kick"]]]["fader_db"],
+        rg_by_track["Snare"][0] + lvls[bmap[by_name["Snare"]]]["fader_db"],
+        rg_by_track["Pad"][0] + lvls[bmap[by_name["Pad"]]]["fader_db"],
+    ]
+    assert max(nets) - min(nets) < 0.15
 
 
 def test_logic_template_transfer_reuses_placeholder_and_hides_unused_stacks(tmp_path: Path) -> None:
@@ -774,3 +793,103 @@ def test_logic_auto_samplerate_matching_and_existing_audio_guard(tmp_path: Path)
     locked_data = project_data(find_project(dest_locked))
     assert read_logic_project_samplerate_from_data(locked_data) == 48000
     assert sf.info(dest_locked / "Media" / "Audio Files" / "Kick44.wav").samplerate == 48000
+
+
+def test_logic_region_gain_delegates_tenths_db_and_preserves_entry_flags(tmp_path: Path) -> None:
+    """Logic Region Gain delegates 0.1 dB tenths to logicxkit, verifying +52/+48 bytes, Reverse bit, and multi-region patch."""
+    from logicxkit.logic.services.arrange.project_copy import find_project
+    from logicxkit.logic.services.arrange.stacks import read_tracks
+    from logicxkit.logic.services.regions.region_entry import _container, _entry
+    from logicxkit.logic.services.regions.region_locate import located
+    from logicxkit.logic.services.regions.region_params import REVERSE_BIT, RegionParams
+    from logicxkit.logic.services.regions.region_params_write import set_params
+    from logicxkit.logic.services.stream.stream import project_records
+    from logicxkit.logic.services.stream.validate import validate_project
+    from logicxkit.logicx.container import project_data
+    from sessionpreplib.daw_processors.logic_audit import resolve_blank_logic_seed
+    from sessionpreplib.daw_processors.logic_writer import (
+        logic_region_gain_to_tenths,
+        patch_track_regions_gain_db,
+        read_logic_audio_region_gains_db,
+        set_logic_region_gain_db,
+    )
+
+    # 1. Tenths clamping and non-finite guard
+    assert logic_region_gain_to_tenths(-4.0) == -40
+    assert logic_region_gain_to_tenths(-6.3) == -63
+    assert logic_region_gain_to_tenths(3.5) == 35
+    assert logic_region_gain_to_tenths(-45.0) == -300
+    assert logic_region_gain_to_tenths(45.0) == 300
+    assert logic_region_gain_to_tenths(float("nan")) == 0
+    assert logic_region_gain_to_tenths(float("inf")) == 0
+    assert logic_region_gain_to_tenths(float("-inf")) == 0
+
+    # 2. Live ProjectData write via logicxkit: verify raw +52 (whole dB) / +48 low5 (tenths) bytes & Reverse preservation
+    w = tmp_path / "Synth.wav"
+    _write_test_wav(w, 0.2 * np.sin(2 * np.pi * 220 * np.arange(48000) / 48000.0), sr=48000)
+    tc = _make_track_context(w, gain_db=-4.0, group="SYN")
+    cfg = default_config()
+    cfg["logic_strip_scope"] = "off"
+    sess = SessionContext(tracks=[tc], output_tracks=[tc], config=cfg, project_name="RgBytes")
+    sess.transfer_manifest = [TransferEntry("e1", "Synth.wav", "Synths_01", group="SYN")]
+    proc = LogicDawProcessor(is_blank_project=True)
+    proc.configure(cfg)
+    proc.fetch(sess)
+    sess.daw_state[proc.id]["assignments"] = {"e1": "blank_group:SYN"}
+    dest = tmp_path / "RgBytes.logicx"
+    assert all(r.success for r in proc.transfer(sess, str(dest)))
+
+    data = project_data(find_project(dest))
+    data = set_params(data, 1, RegionParams(gain_tenths=0, delay=-240, transpose=3, fine_tune=-15, reverse=True))
+    data = set_logic_region_gain_db(data, 1, -6.3)
+    assert validate_project(data) == []
+    recs = project_records(data)
+    _song, payload = _container(recs, None)
+    loc1 = located(data, 1, None)
+    ent = _entry(payload, loc1)
+    assert ent[52] == (-6 & 0xFF)
+    assert (ent[48] & 0x1F) == (-3 & 0x1F)
+    assert bool(ent[48] & REVERSE_BIT) is True
+    assert loc1.audio is not None
+    assert loc1.audio.params == RegionParams(gain_tenths=-63, delay=-240, transpose=3, fine_tune=-15, reverse=True)
+    assert read_logic_audio_region_gains_db(data)[0][2] == pytest.approx(-6.3, abs=1e-9)
+
+    assert patch_track_regions_gain_db(data, "NoSuchTrack", -4.0) is data
+    data = patch_track_regions_gain_db(data, "Synths_01", -4.0)
+    assert validate_project(data) == []
+    assert patch_track_regions_gain_db(data, "Synths_01", -4.0) is data
+    assert located(data, 1, None).audio.params == RegionParams(gain_tenths=-40, delay=-240, transpose=3, fine_tune=-15, reverse=True)
+    assert read_logic_audio_region_gains_db(data)[0][2] == pytest.approx(-4.0, abs=1e-9)
+
+    # 3. Empty blank project readback returns [] and multi-region object_id patching updates all subclips & resets to 0.0
+    blank_data = project_data(find_project(resolve_blank_logic_seed()))
+    assert read_logic_audio_region_gains_db(blank_data) == []
+
+    sr = 48000
+    t = np.arange(sr * 4) / sr
+    gated = np.zeros(sr * 4, dtype=np.float32)
+    gated[int(0.2 * sr):int(0.6 * sr)] = 0.25 * np.sin(2 * np.pi * 80 * t[: int(0.4 * sr)])
+    gated[int(2.6 * sr):int(3.2 * sr)] = 0.25 * np.sin(2 * np.pi * 80 * t[: int(0.6 * sr)])
+    w_multi = tmp_path / "GatedKick.wav"
+    _write_test_wav(w_multi, gated, sr=sr)
+    tc_m = _make_track_context(w_multi, gain_db=-3.5, group="KIK")
+    cfg_m = default_config()
+    cfg_m["logic_strip_scope"] = "all_tracks"
+    sess_m = SessionContext(tracks=[tc_m], output_tracks=[tc_m], config=cfg_m, project_name="MultiRg")
+    sess_m.transfer_manifest = [TransferEntry("e1", "GatedKick.wav", "GatedKick", group="KIK")]
+    proc_m = LogicDawProcessor(is_blank_project=True)
+    proc_m.configure(cfg_m)
+    proc_m.fetch(sess_m)
+    sess_m.daw_state[proc_m.id]["assignments"] = {"e1": "blank_group:KIK"}
+    dest_m = tmp_path / "MultiRg.logicx"
+    assert all(r.success for r in proc_m.transfer(sess_m, str(dest_m)))
+    dm = project_data(find_project(dest_m))
+    oid_m = next(int(tr["object_id"]) for tr in read_tracks(dm) if tr["name"] == "GatedKick")
+    assert len(read_logic_audio_region_gains_db(dm)) == 2
+
+    dm = patch_track_regions_gain_db(dm, "unused_name", -1.7, object_id=oid_m)
+    assert validate_project(dm) == []
+    assert [g for _, _, g in read_logic_audio_region_gains_db(dm)] == [pytest.approx(-1.7), pytest.approx(-1.7)]
+    dm = patch_track_regions_gain_db(dm, "unused_name", 0.0, object_id=oid_m)
+    assert validate_project(dm) == []
+    assert [g for _, _, g in read_logic_audio_region_gains_db(dm)] == [pytest.approx(0.0), pytest.approx(0.0)]

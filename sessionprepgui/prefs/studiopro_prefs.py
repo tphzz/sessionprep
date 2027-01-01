@@ -22,7 +22,7 @@ _STUDIOPRO_TEMPLATES_SPEC = ParamSpec(
         summary="Named Fender Studio Pro / Studio One mix templates (.song) selectable in Phase 3.",
         what_it_controls=(
             "Configures the .song mix templates offered in Phase 3 Session Assembly. "
-            "Fader Ceiling (dB) caps leaf and bus fader staging (0.0 to +10.0 dB, default +10.0 dB)."
+            "Fader Ceiling (dB) caps track and bus fader levels (0.0 to +10.0 dB, default +10.0 dB)."
         ),
         when_to_adjust=(
             "Add one row for each Studio Pro / Studio One .song template you use.",
@@ -55,21 +55,17 @@ class StudioProTemplatesWidget(DawTemplatesTableWidget):
 
 
 def install_studiopro_trim_wiring(widgets: list[tuple[str, QWidget]]) -> Callable[[], None]:
-    """Enable Studio Pro trim mechanism and apply-trim controls whenever track trim or bus staging is active."""
+    """Enable Studio Pro Pre-Insert Trim whenever track trim or bus staging is active."""
     by_key = dict(widgets)
     method_combo = by_key.get("studiopro_track_gain_method")
     trim_combo = by_key.get("studiopro_trim_plugin")
-    apply_cb = by_key.get("studiopro_apply_trim_gain")
     bus_cb = by_key.get("studiopro_stage_bus_faders")
 
     def _sync() -> None:
         method = str(method_combo.currentData() or "clip_gain") if isinstance(method_combo, QComboBox) else "clip_gain"
         bus_on = isinstance(bus_cb, QCheckBox) and bus_cb.isChecked()
-        uses_trim = (method == "trim") or bus_on
         if isinstance(trim_combo, QComboBox):
-            _set_param_row_enabled(trim_combo, uses_trim)
-        if isinstance(apply_cb, QCheckBox):
-            _set_param_row_enabled(apply_cb, uses_trim)
+            _set_param_row_enabled(trim_combo, (method == "trim") or bus_on)
 
     if isinstance(method_combo, QComboBox):
         method_combo.currentIndexChanged.connect(lambda _i: _sync())

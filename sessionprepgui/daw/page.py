@@ -13,7 +13,6 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
-    QMenu,
     QSizePolicy,
     QStackedWidget,
     QTableWidget,
@@ -44,34 +43,10 @@ _SETUP_TABLE_EXTRA_WIDTH = 30
 _SETUP_RIGHT_MIN_WIDTH = 360
 _SETUP_TRACK_NAME_MIN_WIDTH = 110
 
-_FETCH_BUTTON_STYLE = """
-QToolButton#fetchSplitButton {
-    color: #dddddd;
-    padding: 4px 18px 4px 8px;
-    background: transparent;
-    border: none;
-}
-QToolButton#fetchSplitButton:hover {
-    background-color: #3a3a3a;
-}
-QToolButton#fetchSplitButton:pressed {
-    background-color: #2a6db5;
-}
-QToolButton#fetchSplitButton:disabled {
-    color: #aaaaaa;
-    background: transparent;
-}
-QToolButton#fetchSplitButton::menu-button {
-    width: 14px;
-    border: none;
-    background: transparent;
-    subcontrol-origin: padding;
-    subcontrol-position: right center;
-}
-QToolButton#fetchSplitButton::menu-button:hover {
-    background-color: #3a3a3a;
-}
-"""
+FETCH_ACTION_TOOLTIP = "Reload folder structure and topology directly from the configured DAW template"
+FETCH_BLANK_MODE_TOOLTIP = (
+    "Fetch is not needed in Blank Project mode \u2014 folders are generated automatically from SessionPrep groups"
+)
 
 
 class _SpaceSafeToolButton(QToolButton):
@@ -187,7 +162,10 @@ class SessionAssemblyPage(QWidget):
         spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         toolbar.addWidget(spacer)
 
-        self._build_fetch_buttons(toolbar)
+        self.fetch_action = QAction("Fetch", self)
+        self.fetch_action.setToolTip(FETCH_ACTION_TOOLTIP)
+        self.fetch_action.setEnabled(False)
+        toolbar.addAction(self.fetch_action)
 
         self.auto_assign_action = QAction("Auto-Assign", self)
         self.auto_assign_action.setEnabled(False)
@@ -204,36 +182,11 @@ class SessionAssemblyPage(QWidget):
         bind_primary_action(toolbar, self.transfer_action)
         return toolbar
 
-    def _build_fetch_buttons(self, toolbar: QToolBar) -> None:
-        self.fetch_action = QToolButton(self)
-        self.fetch_action.setObjectName("fetchSplitButton")
-        self.fetch_action.setText("Fetch")
-        self.fetch_action.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
-        self.fetch_action.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
-        self.fetch_action.setStyleSheet(_FETCH_BUTTON_STYLE)
-        self.fetch_action.setEnabled(False)
-
-        fetch_menu = QMenu(self.fetch_action)
-        self.fetch_cached_action = fetch_menu.addAction("Fetch (cached)")
-        self.fetch_ignore_cache_action = fetch_menu.addAction("Fetch (ignore cache)")
-
-        self.fetch_menu_button = QToolButton(self)
-        self.fetch_menu_button.setText("v")
-        self.fetch_menu_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
-        self.fetch_menu_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-        self.fetch_menu_button.setMenu(fetch_menu)
-        self.fetch_menu_button.setFixedWidth(14)
-        self.fetch_menu_button.setEnabled(False)
-        self.fetch_menu_button.hide()
-
-        self.fetch_action.setMenu(fetch_menu)
-        toolbar.addWidget(self.fetch_action)
-
     def _build_setup_table(self) -> _SetupDragTable:
         table = _SetupDragTable()
-        table.setColumnCount(8)
+        table.setColumnCount(6)
         table.setHorizontalHeaderLabels(
-            ["Track Name", "\u2713", "File", "Ch", "Clip Gain", "Fader Gain", "Group", "Strip"]
+            ["Track Name", "\u2713", "File", "Ch", "Group", "Strip"]
         )
         table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         table.setSelectionMode(QTableWidget.SelectionMode.ExtendedSelection)
@@ -255,14 +208,10 @@ class SessionAssemblyPage(QWidget):
         sh.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
         sh.setSectionResizeMode(4, QHeaderView.ResizeMode.Interactive)
         sh.setSectionResizeMode(5, QHeaderView.ResizeMode.Interactive)
-        sh.setSectionResizeMode(6, QHeaderView.ResizeMode.Interactive)
-        sh.setSectionResizeMode(7, QHeaderView.ResizeMode.Interactive)
-        sh.resizeSection(2, 170)
+        sh.resizeSection(2, 164)
         sh.resizeSection(3, 30)
-        sh.resizeSection(4, 86)
-        sh.resizeSection(5, 86)
-        sh.resizeSection(6, 100)
-        sh.resizeSection(7, 124)
+        sh.resizeSection(4, 82)
+        sh.resizeSection(5, 124)
         return table
 
     def _build_left_pane(self) -> QWidget:
@@ -271,29 +220,7 @@ class SessionAssemblyPage(QWidget):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
         lay.addWidget(self.setup_table, 1)
-        self.setup_footer_label = QLabel("")
-        self.setup_footer_label.setObjectName("setupLeafBalanceFooter")
-        self.setup_footer_label.setStyleSheet(
-            f"QLabel#setupLeafBalanceFooter {{ background-color: {COLORS['surface']}; "
-            f"border-top: 1px solid {COLORS['accent']}; color: {COLORS['metadata']}; padding: 4px 8px; }}"
-        )
-        self.setup_footer_label.setWordWrap(True)
-        self.setup_footer_label.hide()
-        lay.addWidget(self.setup_footer_label)
         return pane
-
-    def set_leaf_balance_summary(self, text: str, *, shifted: bool = False) -> None:
-        if not text:
-            self.setup_footer_label.hide()
-            self.setup_footer_label.setText("")
-            return
-        col = COLORS["information"] if shifted else COLORS["metadata"]
-        self.setup_footer_label.setStyleSheet(
-            f"QLabel#setupLeafBalanceFooter {{ background-color: {COLORS['surface']}; "
-            f"border-top: 1px solid {COLORS['accent']}; color: {col}; padding: 4px 8px; }}"
-        )
-        self.setup_footer_label.setText(text)
-        self.setup_footer_label.show()
 
     def _build_right_stack(self) -> QStackedWidget:
         stack = QStackedWidget()
@@ -463,14 +390,14 @@ class SessionAssemblyPage(QWidget):
         self.right_tabs.tabBar().setVisible(enriched)
         self.ptx_summary_bar.setVisible(enriched)
         self.no_donor_banner.collapse()
-        if mode not in ("dawproject", "reaper", "logic", "studiopro", "cubase"):
+        if mode not in ("dawproject", "reaper", "logic", "studiopro", "cubase", "ardour"):
             self.no_donor_banner.hide()
         if mode != "protools":
             self.rollback_banner.hide()
         if not enriched:
             self.offline_not_ready_banner.hide()
         strip_supported = caps.supports_strip_silence
-        self.setup_table.setColumnHidden(7, not strip_supported)
+        self.setup_table.setColumnHidden(5, not strip_supported)
         self.wf_panel.set_header_control_wanted(self.strip_toggle_btn, strip_supported)
         self.wf_panel.set_transport_control_visible(self.gap_mode_selector, strip_supported)
         if not strip_supported:
@@ -486,10 +413,6 @@ class SessionAssemblyPage(QWidget):
             self.right_tabs.setStyleSheet(pane_css)
         self._routing_tab_layout.setContentsMargins(0, 6 if enriched else 0, 0, 0)
 
-        hdr_item = self.setup_table.horizontalHeaderItem(4)
-        if hdr_item is not None:
-            hdr_item.setText(caps.default_gain_col_label)
-
         if not enriched:
             self.right_tabs.setCurrentIndex(0)
             self.rollback_banner.hide()
@@ -499,24 +422,13 @@ class SessionAssemblyPage(QWidget):
             return
         self.folder_tree.setColumnCount(4)
         labels = caps.folder_tree_headers(is_blank_project=is_blank_project)
-        if mode == "cubase":
-            widths = (185, 165, 185, 260)
-        elif mode in ("dawproject", "reaper", "logic", "studiopro"):
-            widths = (210, 110, 270, 220)
-        else:
-            widths = (220, 115, 195, 210)
+        widths = (175, 100, 165, 320)
         self.folder_tree.setHeaderLabels(labels)
         hdr = self.folder_tree.header()
         for col, width in enumerate(widths):
             hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
             self.folder_tree.setColumnWidth(col, width)
-        hdr.setStretchLastSection(True)
-
-    def set_setup_gain_column_label(self, label: str) -> None:
-        """Update Setup Table column 4 header text (e.g., ``Slot 1 Trim`` vs. ``Clip Gain``)."""
-        hdr_item = self.setup_table.horizontalHeaderItem(4)
-        if hdr_item is not None and hdr_item.text() != label:
-            hdr_item.setText(label)
+        hdr.setStretchLastSection(False)
 
     def set_protools_mode(self, enabled: bool) -> None:
         """Backward-compatible wrapper for toggling Pro Tools enriched mode."""
@@ -583,6 +495,10 @@ class SessionAssemblyPage(QWidget):
         return width + self.setup_table.verticalHeader().width() + _SETUP_TABLE_EXTRA_WIDTH
 
     def fit_splitter_to_table(self) -> None:
+        from shiboken6 import isValid
+
+        if not isValid(self) or not isValid(self.splitter) or not isValid(self.setup_table):
+            return
         total_width = self.splitter.width() - self.splitter.handleWidth()
         if total_width <= 0:
             return
@@ -593,4 +509,4 @@ class SessionAssemblyPage(QWidget):
         self.splitter.setSizes([left_width, max(0, total_width - left_width)])
 
     def schedule_splitter_fit(self) -> None:
-        QTimer.singleShot(0, self.fit_splitter_to_table)
+        QTimer.singleShot(0, self, self.fit_splitter_to_table)

@@ -34,16 +34,20 @@ No app-specific dependencies.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+import contextlib
 import time as _time
 
 from PySide6.QtCore import Qt, QItemSelectionModel, QLocale, QTimer, Signal, QPoint
 from PySide6.QtGui import QBrush, QColor, QPainter, QPalette, QTextDocument
+from .theme import UI_SANS_FONT_FAMILY
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
     QDoubleSpinBox,
     QFrame,
     QGridLayout,
+    QHBoxLayout,
     QLabel,
     QProgressBar,
     QPushButton,
@@ -83,10 +87,31 @@ class ProgressPanel(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(horizontal_inset, CONTENT_INSET, horizontal_inset, CONTENT_INSET)
         layout.setSpacing(3)
+        header_row = QHBoxLayout()
+        header_row.setContentsMargins(0, 0, 0, 0)
+        header_row.setSpacing(8)
         self._label = QLabel("")
         self._label.setStyleSheet(
             f"color: {COLORS['text']}; font-size: 9pt;")
-        layout.addWidget(self._label)
+        header_row.addWidget(self._label, 1)
+        self._cancel_cb: Callable[[], None] | None = None
+        self._cancel_btn = QPushButton("Cancel")
+        self._cancel_btn.setObjectName("progressPanelCancelButton")
+        self._cancel_btn.setFixedHeight(20)
+        self._cancel_btn.setStyleSheet(
+            "QPushButton {"
+            " background-color: #343434; border: 1px solid #555555; border-radius: 3px;"
+            f" color: {COLORS['text']}; font-size: 8.5pt; padding: 0px 10px;"
+            "}"
+            "QPushButton:hover { background-color: #3e3e3e; border-color: #6a6a6a; }"
+            "QPushButton:pressed { background-color: #2b2b2b; }"
+            "QPushButton:disabled { color: #888888; border-color: #444444; background-color: #2a2a2a; }"
+            'QPushButton[keyboardFocus="true"]:focus { border: 2px solid #4499ff; }'
+        )
+        self._cancel_btn.setVisible(False)
+        self._cancel_btn.clicked.connect(self._on_cancel_clicked)
+        header_row.addWidget(self._cancel_btn, 0)
+        layout.addLayout(header_row)
         self._bar = QProgressBar()
         self._bar.setTextVisible(False)
         self._bar.setFixedHeight(14)
@@ -96,12 +121,34 @@ class ProgressPanel(QWidget):
         self._hide_timer.setSingleShot(True)
         self._hide_timer.timeout.connect(self._auto_hide)
 
-    def start(self, text: str = "Preparing\u2026"):
+    def _on_cancel_clicked(self) -> None:
+        cb = self._cancel_cb
+        self._cancel_btn.setEnabled(False)
+        self._cancel_btn.setText("Cancelling\u2026")
+        if cb is not None:
+            cb()
+
+    def start(
+        self,
+        text: str = "Preparing\u2026",
+        *,
+        on_cancel: Callable[[], None] | None = None,
+        cancelling: bool = False,
+    ):
         """Reset bar to 0 and show the panel with *text*."""
         self._hide_timer.stop()
+        self._cancel_cb = on_cancel
+        self._cancel_btn.setText("Cancelling\u2026" if cancelling else "Cancel")
+        self._cancel_btn.setEnabled(not cancelling)
+        self._cancel_btn.setVisible(on_cancel is not None)
         self._bar.setValue(0)
         self._label.setText(text)
         self.setVisible(True)
+
+    def clear_cancel(self) -> None:
+        """Clear any pending cancel callback and hide the cancel button."""
+        self._cancel_cb = None
+        self._cancel_btn.setVisible(False)
 
     def set_message(self, text: str):
         """Update the status label text."""
@@ -114,6 +161,8 @@ class ProgressPanel(QWidget):
 
     def finish(self, text: str, auto_hide: bool = True):
         """Mark operation as complete: fill the bar, show *text*, auto-hide."""
+        self._cancel_cb = None
+        self._cancel_btn.setVisible(False)
         self._label.setText(text)
         self._bar.setValue(self._bar.maximum())
         if auto_hide:
@@ -121,12 +170,21 @@ class ProgressPanel(QWidget):
 
     def fail(self, text: str, auto_hide: bool = True):
         """Show failure message and optionally auto-hide."""
+        self._cancel_cb = None
+        self._cancel_btn.setVisible(False)
         self._label.setText(f"Failed: {text}")
         if auto_hide:
             self._hide_timer.start(self.AUTO_HIDE_MS)
 
     def _auto_hide(self):
+        self._cancel_cb = None
+        self._cancel_btn.setVisible(False)
         self.setVisible(False)
+
+
+_STATE_SELECTED = QStyle.StateFlag.State_Selected
+_WHITE_COLOR = QColor("#ffffff")
+_DEFAULT_SELECTED_BRUSH = QBrush(QColor(42, 109, 181))
 
 
 class _RowTintDelegate(QStyledItemDelegate):
@@ -140,26 +198,63 @@ class _RowTintDelegate(QStyledItemDelegate):
 
     def initStyleOption(self, option, index):
         super().initStyleOption(option, index)
-        bg = index.data(Qt.BackgroundRole)
-        has_bg = (bg is not None and isinstance(bg, QBrush)
-                  and bg.style() != Qt.BrushStyle.NoBrush)
-        selected = bool(option.state & QStyle.State_Selected)
+        if not (option.state & _STATE_SELECTED):
+            return
 
-        if selected:
-            option.palette.setColor(QPalette.ColorRole.Text, QColor('#ffffff'))
-            option.palette.setColor(QPalette.ColorRole.HighlightedText, QColor('#ffffff'))
-            option.state &= ~QStyle.State_Selected
-            if has_bg:
-                gc = bg.color()
-                sc = _SELECTION_COLOR
-                a = sc.alphaF()
-                option.backgroundBrush = QBrush(QColor(
-                    int(sc.red() * a + gc.red() * (1.0 - a)),
-                    int(sc.green() * a + gc.green() * (1.0 - a)),
-                    int(sc.blue() * a + gc.blue() * (1.0 - a)),
-                ))
-            else:
-                option.backgroundBrush = QBrush(QColor(42, 109, 181))
+        option.palette.setColor(QPalette.ColorRole.Text, _WHITE_COLOR)
+        option.palette.setColor(QPalette.ColorRole.HighlightedText, _WHITE_COLOR)
+        option.state &= ~_STATE_SELECTED
+        bg = index.data(Qt.BackgroundRole)
+        if bg is not None and isinstance(bg, QBrush) and bg.style() != Qt.BrushStyle.NoBrush:
+            gc = bg.color()
+            sc = _SELECTION_COLOR
+            a = sc.alphaF()
+            option.backgroundBrush = QBrush(QColor(
+                int(sc.red() * a + gc.red() * (1.0 - a)),
+                int(sc.green() * a + gc.green() * (1.0 - a)),
+                int(sc.blue() * a + gc.blue() * (1.0 - a)),
+            ))
+        else:
+            option.backgroundBrush = _DEFAULT_SELECTED_BRUSH
+
+
+_SELECTED_ROW_MARKER = "\n/* selected-row foreground */"
+
+
+def _set_stylesheet_if_changed(widget: QWidget, css: str) -> None:
+    if widget.styleSheet() != css:
+        widget.setStyleSheet(css)
+
+
+def _selected_row_css_rule(widget: QWidget) -> str:
+    spin_selector = (
+        "QAbstractSpinBox:enabled"
+        if widget.property("tableNumericEditor")
+        else "QAbstractSpinBox"
+    )
+    return (
+        f"QComboBox, {spin_selector}, QToolButton, QPushButton, QLabel"
+        " { color: #ffffff; }"
+    )
+
+
+def _sync_label_semantic_html(widget: QWidget, selected: bool) -> None:
+    if not isinstance(widget, QLabel):
+        return
+    original = widget.property("_semantic_html")
+    if selected and original is None and widget.textFormat() == Qt.TextFormat.RichText:
+        original = widget.text()
+        widget.setProperty("_semantic_html", original)
+    if original is None:
+        return
+    if selected:
+        document = QTextDocument()
+        document.setHtml(original)
+        widget.setTextFormat(Qt.TextFormat.PlainText)
+        widget.setText(document.toPlainText())
+    else:
+        widget.setTextFormat(Qt.TextFormat.RichText)
+        widget.setText(original)
 
 
 class BatchEditTableWidget(QTableWidget):
@@ -188,7 +283,9 @@ class BatchEditTableWidget(QTableWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self._selected_widget_rows = set()
+        self._selected_widget_rows: set[int] = set()
+        self._batch_depth: int = 0
+        self._selection_sync_pending: bool = False
         self.setItemDelegate(_RowTintDelegate(self))
         # Sorting remaps persistent selections without selectionChanged.
         model = self.model()
@@ -197,11 +294,32 @@ class BatchEditTableWidget(QTableWidget):
         model.rowsRemoved.connect(self._sync_widget_selection)
         model.modelReset.connect(self._sync_widget_selection)
 
+    @contextlib.contextmanager
+    def batch_update(self):
+        """Defer repaints and intermediate selection syncs during bulk table population."""
+        outer = self._batch_depth == 0
+        was_enabled = self.updatesEnabled()
+        if outer:
+            self.setUpdatesEnabled(False)
+        self._batch_depth += 1
+        try:
+            yield
+        finally:
+            self._batch_depth -= 1
+            if outer:
+                if self._selection_sync_pending:
+                    self._selection_sync_pending = False
+                    self._sync_widget_selection()
+                self.setUpdatesEnabled(was_enabled)
+
     def selectionChanged(self, selected, deselected):
         super().selectionChanged(selected, deselected)
         self._sync_widget_selection()
 
     def _sync_widget_selection(self, *_args):
+        if self._batch_depth > 0:
+            self._selection_sync_pending = True
+            return
         rows = {index.row() for index in self.selectionModel().selectedIndexes()}
         previous = getattr(self, "_selected_widget_rows", set())
         self._selected_widget_rows = rows
@@ -211,42 +329,36 @@ class BatchEditTableWidget(QTableWidget):
 
     def setCellWidget(self, row, column, widget):
         super().setCellWidget(row, column, widget)
-        self._refresh_cell_selection(row)
+        if widget is not None:
+            selected = row in getattr(self, "_selected_widget_rows", set())
+            self._refresh_cell_widget_selection(widget, selected)
+
+    def _refresh_cell_widget_selection(self, widget: QWidget, selected: bool) -> None:
+        if widget.property("selectedRow") != selected:
+            widget.setProperty("selectedRow", selected)
+        if widget.property("preserveSemanticHtmlOnSelect"):
+            set_selected = getattr(widget, "set_selected", None)
+            if callable(set_selected):
+                set_selected(selected, force=True)
+            return
+        current_ss = widget.styleSheet()
+        if selected:
+            base = current_ss.split(_SELECTED_ROW_MARKER, 1)[0]
+            _set_stylesheet_if_changed(
+                widget, base + _SELECTED_ROW_MARKER + _selected_row_css_rule(widget)
+            )
+        elif _SELECTED_ROW_MARKER in current_ss:
+            base = current_ss.split(_SELECTED_ROW_MARKER, 1)[0]
+            _set_stylesheet_if_changed(widget, base)
+        if selected or widget.property("_semantic_html") is not None:
+            _sync_label_semantic_html(widget, selected)
 
     def _refresh_cell_selection(self, row):
         selected = row in getattr(self, "_selected_widget_rows", set())
-        marker = "\n/* selected-row foreground */"
         for col in range(self.columnCount()):
             widget = self.cellWidget(row, col)
-            if widget is None:
-                continue
-            widget.setProperty("selectedRow", selected)
-            if widget.property("preserveSemanticHtmlOnSelect"):
-                set_selected = getattr(widget, "set_selected", None)
-                if callable(set_selected):
-                    set_selected(selected, force=True)
-                continue
-            base = widget.styleSheet().split(marker, 1)[0]
-            spin_selector = ("QAbstractSpinBox:enabled"
-                             if widget.property("tableNumericEditor")
-                             else "QAbstractSpinBox")
-            rule = (f"QComboBox, {spin_selector}, QToolButton, QPushButton, QLabel"
-                    " { color: #ffffff; }")
-            widget.setStyleSheet(base + marker + rule if selected else base)
-            if isinstance(widget, QLabel):
-                original = widget.property("_semantic_html")
-                if selected and original is None and widget.textFormat() == Qt.TextFormat.RichText:
-                    original = widget.text()
-                    widget.setProperty("_semantic_html", original)
-                if original is not None:
-                    if selected:
-                        document = QTextDocument()
-                        document.setHtml(original)
-                        widget.setTextFormat(Qt.TextFormat.PlainText)
-                        widget.setText(document.toPlainText())
-                    else:
-                        widget.setTextFormat(Qt.TextFormat.RichText)
-                        widget.setText(original)
+            if widget is not None:
+                self._refresh_cell_widget_selection(widget, selected)
 
     # ── Row colouring ──────────────────────────────────────────────────────
 
@@ -265,6 +377,7 @@ class BatchEditTableWidget(QTableWidget):
         else:
             brush = QBrush()
             rgb_str = None
+        selected = row in getattr(self, "_selected_widget_rows", set())
 
         for col in range(self.columnCount()):
             item = self.item(row, col)
@@ -272,26 +385,48 @@ class BatchEditTableWidget(QTableWidget):
                 item.setBackground(brush)
             w = self.cellWidget(row, col)
             if w is not None:
-                # Snapshot the widget's original stylesheet on first visit
-                base_ss = w.property("_base_ss")
-                if base_ss is None:
-                    raw_ss = (w.styleSheet() or "").split("\n/* selected-row foreground */", 1)[0]
-                    base_ss = raw_ss.split("\n/* analysis-selected-capsule */", 1)[0]
-                    w.setProperty("_base_ss", base_ss)
+                self._apply_widget_row_color(w, rgb_str, selected)
 
-                if rgb_str:
-                    trimmed = base_ss.rstrip().rstrip("}").rstrip()
-                    if trimmed:
-                        w.setStyleSheet(
-                            f"{trimmed} background-color: {rgb_str}; }}")
-                    else:
-                        wtype = type(w).__name__
-                        w.setStyleSheet(
-                            f"{wtype} {{ background-color: {rgb_str}; }}")
-                else:
-                    w.setStyleSheet(base_ss)
+    def refresh_widget_row_color(self, row: int, widget: QWidget, color: QColor | None) -> None:
+        """Re-apply group tint and selection foreground to a single cell widget."""
+        rgb_str = f"rgb({color.red()}, {color.green()}, {color.blue()})" if color is not None else None
+        selected = row in getattr(self, "_selected_widget_rows", set())
+        self._apply_widget_row_color(widget, rgb_str, selected)
 
-        self._refresh_cell_selection(row)
+    def _apply_widget_row_color(
+        self, widget: QWidget, rgb_str: str | None, selected: bool
+    ) -> None:
+        base_ss = widget.property("_base_ss")
+        if base_ss is None:
+            raw_ss = (widget.styleSheet() or "").split(_SELECTED_ROW_MARKER, 1)[0]
+            base_ss = raw_ss.split("\n/* analysis-selected-capsule */", 1)[0]
+            widget.setProperty("_base_ss", base_ss)
+
+        if rgb_str:
+            trimmed = base_ss.rstrip().rstrip("}").rstrip()
+            if trimmed:
+                tinted_ss = f"{trimmed} background-color: {rgb_str}; }}"
+            else:
+                tinted_ss = f"{type(widget).__name__} {{ background-color: {rgb_str}; }}"
+        else:
+            tinted_ss = base_ss
+
+        if widget.property("selectedRow") != selected:
+            widget.setProperty("selectedRow", selected)
+        if widget.property("preserveSemanticHtmlOnSelect"):
+            _set_stylesheet_if_changed(widget, tinted_ss)
+            set_selected = getattr(widget, "set_selected", None)
+            if callable(set_selected):
+                set_selected(selected, force=True)
+            return
+        final_ss = (
+            tinted_ss + _SELECTED_ROW_MARKER + _selected_row_css_rule(widget)
+            if selected
+            else tinted_ss
+        )
+        _set_stylesheet_if_changed(widget, final_ss)
+        if selected or widget.property("_semantic_html") is not None:
+            _sync_label_semantic_html(widget, selected)
 
     def clear_row_color(self, row: int):
         """Remove any custom background from *row*."""
@@ -490,7 +625,7 @@ class _ColorCell(QPushButton):
             f"QPushButton {{"
             f"  background-color: {rgb}; color: {text_col};"
             f"  border: {border}; border-radius: 2px;"
-            f"  font-family: 'Segoe UI', 'Helvetica Neue', sans-serif;"
+            f"  font-family: {UI_SANS_FONT_FAMILY};"
             f"  font-size: 8pt; padding: 1px 2px;"
             f"  text-align: center;"
             f"}}"
@@ -573,10 +708,16 @@ class ColorPickerButton(QPushButton):
 
     colorChanged = Signal(str)
 
-    def __init__(self, colors: list[dict[str, str]], parent=None):
+    def __init__(
+        self,
+        colors: list[dict[str, str]],
+        parent=None,
+        *,
+        initial_color: str = "",
+    ):
         super().__init__(parent)
         self._colors = colors
-        self._current = ""
+        self._current = normalize_color_name(initial_color, colors) if initial_color else ""
         self._argb_map: dict[str, str] = {
             c["name"]: c.get("argb", "#ff888888") for c in colors
         }
@@ -611,22 +752,24 @@ class ColorPickerButton(QPushButton):
             text_col = _contrast_text(qc)
             rgb = f"rgb({qc.red()}, {qc.green()}, {qc.blue()})"
             self.setText(self._current)
-            self.setStyleSheet(
+            _set_stylesheet_if_changed(
+                self,
                 f"QPushButton {{"
                 f"  background-color: {rgb}; color: {text_col};"
                 f"  border: 1px solid #555; border-radius: 2px;"
                 f"  font-size: 8pt; padding: 2px 6px;"
                 f"  text-align: left;"
                 f"}}"
-                f"QPushButton:hover {{ border: 1px solid #aaa; }}"
+                f"QPushButton:hover {{ border: 1px solid #aaa; }}",
             )
         else:
             self.setText(self._current or "(no color)")
-            self.setStyleSheet(
+            _set_stylesheet_if_changed(
+                self,
                 "QPushButton { background-color: #3a3a3a; color: #dddddd;"
                 " border: 1px solid #555; border-radius: 2px;"
                 " font-size: 8pt; padding: 2px 6px; text-align: left; }"
-                "QPushButton:hover { border: 1px solid #aaa; }"
+                "QPushButton:hover { border: 1px solid #aaa; }",
             )
 
     def paintEvent(self, event):

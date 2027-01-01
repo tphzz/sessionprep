@@ -2,18 +2,19 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field
 import logging
 import math
 import os
+import re
 from typing import Any
 
 import numpy as np
 import soundfile as sf
 import songlib
 from songlib.constants import MIXTOOL_CLASS_ID
-from songlib.lowlevel import db_from_gain
+from songlib.lowlevel import db_from_gain, extract_xml_attr, find_balanced_blocks
 
 from ..models import ParamSpec, SessionContext, TrackContext
 from ..signal_flow import (
@@ -31,26 +32,30 @@ from ..signal_flow import (
     MixerSession,
     MixerTrack,
     SignalFlowGraph,
+    Slot1Inspection,
     TrackStagingPlan,
     TrimPluginInfo,
+    TrimPolicyConfig,
     build_signal_flow,
+    leaf_file_signatures_from_entries,
     normalize_track_gain_method,
     resolve_effective_gain_mode,
     resolve_track_staging,
     signal_flow_attenuate_only,
 )
 from ..strip_silence import (
-    STRIP_ALL_SILENT_KEEP_WHOLE,
-    STRIP_ALL_SILENT_SKIP_EMPTY,
-    STRIP_REF_POST_GAIN,
-    STRIP_REF_RAW,
-    STRIP_SCOPE_ALL_TRACKS,
-    STRIP_SCOPE_GROUP_OPT_IN,
-    STRIP_SCOPE_OFF,
     ResolvedTrackStrip,
     StripSilenceParams,
+    build_strip_silence_params,
     default_group_strip_silence,
     resolve_track_strip_decision,
+)
+from .config_specs import (
+    STUDIOPRO_TRIM_PLUGIN_LABELS as STUDIOPRO_TRIM_PLUGIN_LABELS,
+    TRIM_PLUGIN_INPUT_FX as TRIM_PLUGIN_INPUT_FX,
+    TRIM_PLUGIN_MIXTOOL as TRIM_PLUGIN_MIXTOOL,
+    VALID_STUDIOPRO_TRIM_PLUGINS as VALID_STUDIOPRO_TRIM_PLUGINS,
+    studiopro_core_config_params,
 )
 from .studiopro_audit import STUDIOPRO_DEFAULT_PAN_LAW_DB, STUDIOPRO_FADER_MAX_DB
 
@@ -62,17 +67,6 @@ STUDIOPRO_CLIP_GAIN_MAX_DB = 24.0
 STUDIOPRO_TRIM_MIN_DB = -24.0
 STUDIOPRO_TRIM_MAX_DB = 24.0
 STUDIOPRO_MAIN_BUS_ID = "__studiopro_main__"
-
-TRIM_PLUGIN_INPUT_FX = "input_fx"
-TRIM_PLUGIN_MIXTOOL = "mixtool"
-VALID_STUDIOPRO_TRIM_PLUGINS: tuple[str, ...] = (
-    TRIM_PLUGIN_INPUT_FX,
-    TRIM_PLUGIN_MIXTOOL,
-)
-STUDIOPRO_TRIM_PLUGIN_LABELS: dict[str, str] = {
-    TRIM_PLUGIN_INPUT_FX: "Channel Input Trim (Built-in InputFX)",
-    TRIM_PLUGIN_MIXTOOL: "PreSonus Mixtool (Slot 1, Built-in)",
-}
 
 VALID_STUDIOPRO_GAIN_MODES: tuple[str, ...] = (
     GAIN_MODE_CLIP_AND_FADER,
@@ -91,6 +85,7 @@ _BUS_CHANNEL_KINDS: frozenset[str] = frozenset({"AudioGroupChannel", "BusChannel
 _FX_CHANNEL_KINDS: frozenset[str] = frozenset({"AudioEffectChannel", "FXChannel"})
 _VCA_CHANNEL_KINDS: frozenset[str] = frozenset({"AudioVCAChannel", "VCAChannel"})
 _AUDIO_LEAF_KINDS: frozenset[str] = frozenset({"AudioTrackChannel", "AudioSynthChannel", "InstrumentChannel"})
+_AUTO_PARAM_UID_RE = re.compile(r"param:///AudioMixer/(\{[0-9A-Fa-f-]+\})/")
 
 
 def normalize_studiopro_gain_mode(value: str | None) -> str:
@@ -105,196 +100,14 @@ def normalize_studiopro_trim_plugin(value: str | None) -> str:
     return raw if raw in VALID_STUDIOPRO_TRIM_PLUGINS else TRIM_PLUGIN_INPUT_FX
 
 
-_STUDIOPRO_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
-    ParamSpec(
-        key="studiopro_enable_blank_project",
-        type=bool,
-        default=True,
-        label="Enable Blank Project Choice",
-        description=(
-            "Expose a built-in zero-template 'Blank Fender Studio Pro Project' target that synthesizes "
-            "a complete .song archive from scratch with Bus Folders auto-created from active SessionPrep groups."
-        ),
-    ),
-    ParamSpec(
-        key="studiopro_track_gain_method",
-        type=str,
-        default=TRACK_GAIN_METHOD_CLIP,
-        label="Track Gain Method",
-        description=(
-            "How pre-insert track gain is applied to Fender Studio Pro audio tracks when Session "
-            "Gain Staging is Preserve Mix or Unity: native Clip Gain (AudioEvent volumeCurve, zero "
-            "plugins on audio tracks, default) or Pre-Insert Trim (InputFX / Mixtool)."
-        ),
-        choices=[TRACK_GAIN_METHOD_CLIP, TRACK_GAIN_METHOD_TRIM],
-        choice_labels={
-            TRACK_GAIN_METHOD_CLIP: "Clip Gain (Native)",
-            TRACK_GAIN_METHOD_TRIM: "Pre-Insert Trim (InputFX / Mixtool)",
-        },
-    ),
-    ParamSpec(
-        key="studiopro_trim_plugin",
-        type=str,
-        default=TRIM_PLUGIN_INPUT_FX,
-        label="Pre-Insert Trim Mechanism (Bus / Track)",
-        description=(
-            "Built-in trim stage used for Signal Flow bus calibration (and audio tracks in Pre-Insert Trim mode). "
-            "Channel Input Trim uses Studio Pro's native pre-insert InputFX gain (zero insert slots consumed); "
-            "Mixtool inserts or updates stock PreSonus Mixtool in Slot 1."
-        ),
-        choices=list(VALID_STUDIOPRO_TRIM_PLUGINS),
-        choice_labels=dict(STUDIOPRO_TRIM_PLUGIN_LABELS),
-    ),
-    ParamSpec(
-        key="studiopro_apply_trim_gain",
-        type=bool,
-        default=True,
-        label="Apply Gain to Pre-Insert Trim (Bus / Track)",
-        description=(
-            "Write calibrated Peak-Capped RMS gain into bus (and optional track) pre-insert trim. "
-            "Uncheck to leave trim at unity 0.0 dB."
-        ),
-    ),
-    ParamSpec(
-        key="studiopro_stage_bus_faders",
-        type=bool,
-        default=True,
-        label="Stage Bus Folder & Group Bus Faders",
-        description=(
-            "Compute and apply Signal Flow gain staging to active Fender Studio Pro Bus Folders "
-            "and Group buses in the main summing tree using pre-insert trim and inverse bus faders "
-            "(FX sends are excluded from linear main summing)."
-        ),
-    ),
-    ParamSpec(
-        key="studiopro_auto_route_folders",
-        type=bool,
-        default=True,
-        label="Auto-route Tracks to Folder Bus",
-        description=(
-            "Automatically route each added audio track's output to its assigned Bus Folder "
-            "(or nearest enclosing Bus Folder for nested plain folders)."
-        ),
-    ),
-    ParamSpec(
-        key="studiopro_remove_empty_folders",
-        type=bool,
-        default=True,
-        label="Remove Empty Folders, Unused Buses & VCAs",
-        description=(
-            "Prune unassigned template Folder Tracks, their unused linked Bus Channels, and "
-            "orphaned VCA masters after populating tracks."
-        ),
-    ),
-    ParamSpec(
-        key="studiopro_apply_track_colors",
-        type=bool,
-        default=True,
-        label="Apply Track Colors from SessionPrep Groups",
-        description=(
-            "Write SessionPrep group RGB colors (converted to Studio Pro AABBGGRR) onto created "
-            "audio tracks and Blank Project Bus Folders."
-        ),
-    ),
-)
-
-_STUDIOPRO_STRIP_PARAMS: tuple[ParamSpec, ...] = (
-    ParamSpec(
-        key="studiopro_strip_scope",
-        type=str,
-        default=STRIP_SCOPE_GROUP_OPT_IN,
-        label="Strip Silence Scope",
-        description=(
-            "Choose which Fender Studio Pro audio tracks receive non-destructive Strip Silence "
-            "AudioEvent subclips during song creation."
-        ),
-        choices=[STRIP_SCOPE_OFF, STRIP_SCOPE_GROUP_OPT_IN, STRIP_SCOPE_ALL_TRACKS],
-        choice_labels={
-            STRIP_SCOPE_OFF: "Off",
-            STRIP_SCOPE_GROUP_OPT_IN: "Opt-in by group (per-track override)",
-            STRIP_SCOPE_ALL_TRACKS: "All tracks (per-track override)",
-        },
-    ),
-    ParamSpec(
-        key="studiopro_strip_threshold_db",
-        type=float,
-        default=-60.0,
-        min=-96.0,
-        max=-12.0,
-        label="Strip Threshold (dB)",
-        description="Signal level below which silence gaps are candidates for stripping.",
-    ),
-    ParamSpec(
-        key="studiopro_strip_min_duration_ms",
-        type=int,
-        default=1500,
-        min=100,
-        max=10000,
-        label="Min Strip Duration (ms)",
-        description="Minimum continuous silence duration required before splitting into subclips.",
-    ),
-    ParamSpec(
-        key="studiopro_strip_start_pad_ms",
-        type=int,
-        default=25,
-        min=0,
-        max=500,
-        label="Clip Start Pad (ms)",
-        description="Pre-roll padding kept before each detected audio event.",
-    ),
-    ParamSpec(
-        key="studiopro_strip_end_pad_ms",
-        type=int,
-        default=100,
-        min=0,
-        max=2000,
-        label="Clip End Pad (ms)",
-        description="Tail padding kept after each detected audio event.",
-    ),
-    ParamSpec(
-        key="studiopro_strip_micro_fade_ms",
-        type=float,
-        default=3.0,
-        min=0.0,
-        max=50.0,
-        label="Boundary Micro-Fade (ms)",
-        description="Non-destructive AudioEvent volumeCurve Fade In / Fade Out duration (ms).",
-    ),
-    ParamSpec(
-        key="studiopro_strip_detection_ref",
-        type=str,
-        default=STRIP_REF_RAW,
-        label="Detection Reference",
-        description="Measure silence against raw source audio or post-Clip-Gain / post-Trim level.",
-        choices=[STRIP_REF_RAW, STRIP_REF_POST_GAIN],
-        choice_labels={
-            STRIP_REF_RAW: "Raw source audio (pre-Clip Gain)",
-            STRIP_REF_POST_GAIN: "Post-gain audio (after Clip Gain / Pre-Insert Trim)",
-        },
-    ),
-    ParamSpec(
-        key="studiopro_strip_all_silent_policy",
-        type=str,
-        default=STRIP_ALL_SILENT_KEEP_WHOLE,
-        label="If Entire Track Is Below Threshold",
-        description="Safety behavior when no sample on a track exceeds the strip threshold.",
-        choices=[STRIP_ALL_SILENT_KEEP_WHOLE, STRIP_ALL_SILENT_SKIP_EMPTY],
-        choice_labels={
-            STRIP_ALL_SILENT_KEEP_WHOLE: "Keep whole clip untouched + warn",
-            STRIP_ALL_SILENT_SKIP_EMPTY: "Create empty track (no audio events)",
-        },
-    ),
-)
-
-
 def studiopro_config_params() -> list[ParamSpec]:
     """Return Fender Studio Pro gain-staging, pre-insert trim, and cleanup ParamSpecs."""
-    return list(_STUDIOPRO_CONFIG_PARAMS)
+    return studiopro_core_config_params()
 
 
 def studiopro_strip_silence_config_params() -> list[ParamSpec]:
     """Return Fender Studio Pro non-destructive Strip Silence ParamSpecs."""
-    return list(_STUDIOPRO_STRIP_PARAMS)
+    return build_strip_silence_params("studiopro_strip_")
 
 
 def studiopro_host_limits(fader_ceiling_db: float = STUDIOPRO_FADER_MAX_DB) -> HostGainLimits:
@@ -427,8 +240,19 @@ class StudioProStageOptions:
     auto_route_folders: bool = True
     remove_empty_folders: bool = True
     apply_track_colors: bool = True
+    link_template_vcas: bool = True
     fader_ceiling_db: float = STUDIOPRO_FADER_MAX_DB
     bus_fader_overrides: dict[str, float] | None = None
+    bus_outlier_overrides: dict[str, bool] | None = None
+
+
+@dataclass(frozen=True)
+class StudioProFolderVcaBinding:
+    """Validated mapping from an assignable Studio Pro folder to an unlinked template leaf VCA."""
+
+    vca_uid: str
+    vca_name: str
+    vca_lookup_name: str = ""
 
 
 @dataclass
@@ -446,7 +270,7 @@ class StudioProMixerMap:
 
 
 def inspect_studiopro_slot1_mixtool(ch: songlib.SongChannel) -> TrimPluginInfo | None:
-    """Inspect Slot 1 pre-fader insert on *ch* for a clean stock ``Mixtool``."""
+    """Inspect Slot 1 pre-fader insert on *ch* for stock ``Mixtool`` (clean or dirty, active or disabled/bypassed)."""
     slot1 = next((ins for ins in ch.inserts if not ins.post_fader and ins.slot_index == 0), None)
     if slot1 is None:
         return None
@@ -456,8 +280,10 @@ def inspect_studiopro_slot1_mixtool(ch: songlib.SongChannel) -> TrimPluginInfo |
     )
     if not is_mixtool:
         return None
+    if slot1.preset_missing or not slot1.preset_path:
+        return None
     params = slot1.parameters or {}
-    clean = not slot1.bypassed
+    clean = (not slot1.bypassed) and (not slot1.disabled)
     for flag_key in ("phaseflipleft", "phaseflipright", "dcblock", "channelflip", "mstransform"):
         raw = params.get(flag_key)
         if raw not in (None, 0, "0", False, 0.0):
@@ -470,16 +296,16 @@ def inspect_studiopro_slot1_mixtool(ch: songlib.SongChannel) -> TrimPluginInfo |
         if db_val is not None and math.isfinite(db_val):
             gain_db = round(float(db_val), 4)
         else:
-            clean = False
+            return None
     except (TypeError, ValueError):
-        clean = False
+        return None
     return TrimPluginInfo(
         plugin_id="studiopro:mixtool",
         plugin_name="Mixtool",
         gain_db=gain_db,
         min_db=STUDIOPRO_TRIM_MIN_DB,
         max_db=STUDIOPRO_TRIM_MAX_DB,
-        is_active=True,
+        is_active=not bool(slot1.disabled),
         is_bypassed=bool(slot1.bypassed),
         is_clean_donor=clean,
         precision_decimals=1,
@@ -499,13 +325,7 @@ def _compute_vca_chain_state(song: songlib.SongSession) -> dict[str, tuple[float
                 vca_by_name[lbl] = ch
 
     def _resolve_vca(uid_ref: str | None, name_ref: str | None) -> songlib.SongChannel | None:
-        if uid_ref:
-            found = vca_by_uid.get(uid_ref.lower())
-            if found is not None:
-                return found
-        if name_ref:
-            return vca_by_name.get(name_ref.strip().lower())
-        return None
+        return _resolve_studiopro_vca_ref(uid_ref, name_ref, vca_by_uid, vca_by_name)
 
     def _walk(ch: songlib.SongChannel) -> tuple[float, bool]:
         total_db = 0.0
@@ -532,11 +352,217 @@ def _compute_vca_chain_state(song: songlib.SongSession) -> dict[str, tuple[float
     return result
 
 
-def collect_studiopro_assignable_folders(song: songlib.SongSession) -> list[dict[str, Any]]:
-    """Return Phase 3 assignable Folder Tracks (plain & bus-linked) plus standalone Group Buses."""
+def studiopro_vca_effective_state(
+    song: songlib.SongSession,
+    vca_uid: str,
+    *,
+    vca_chain_state: Mapping[str, tuple[float, bool]] | None = None,
+) -> tuple[float, bool]:
+    """Return cumulative ``(offset_db, muted)`` for a leaf track slaved to *vca_uid*."""
+    target_lc = (vca_uid or "").strip().lower()
+    if not target_lc:
+        return 0.0, False
+    vca = next((c for c in song.channels if c.kind in _VCA_CHANNEL_KINDS and c.uid and c.uid.lower() == target_lc), None)
+    if vca is None:
+        return 0.0, False
+    chain = _compute_vca_chain_state(song) if vca_chain_state is None else vca_chain_state
+    parent_db, parent_muted = chain.get(target_lc, (0.0, False))
+    vdb = vca.volume_db
+    if vca.muted or vdb is None or not math.isfinite(vdb) or vdb <= STUDIOPRO_FADER_MIN_DB or parent_muted:
+        return 0.0, True
+    return round(float(vdb) + float(parent_db), 4), False
+
+
+@dataclass(frozen=True)
+class _StudioProVcaIndex:
+    ch_by_uid: Mapping[str, songlib.SongChannel]
+    ch_by_name: Mapping[str, songlib.SongChannel]
+    vca_by_uid: Mapping[str, songlib.SongChannel]
+    vca_by_name: Mapping[str, songlib.SongChannel]
+    vca_key_counts: Mapping[str, int]
+    controlled_channels: Mapping[str, tuple[songlib.SongChannel, ...]]
+    folder_child_ch_uids: Mapping[str, frozenset[str]]
+    auto_vcas_by_folder: Mapping[str, tuple[str, ...]]
+
+
+def _extract_studiopro_folder_auto_vcas(song_xml: str, vca_uids_lc: set[str]) -> dict[str, tuple[str, ...]]:
+    """Map lowercase ``FolderTrack`` IDs to ordered unique VCA UIDs targeted by child ``AutomationTrack``s."""
+    by_folder: dict[str, list[str]] = {}
+    for s, e, ot in find_balanced_blocks(song_xml, "AutomationTrack"):
+        pf = (extract_xml_attr(ot, "parentFolder") or "").strip().lower()
+        if not pf:
+            continue
+        bucket = by_folder.setdefault(pf, [])
+        for m in _AUTO_PARAM_UID_RE.finditer(song_xml[s:e]):
+            uid_lc = m.group(1).lower()
+            if uid_lc in vca_uids_lc and uid_lc not in bucket:
+                bucket.append(uid_lc)
+    return {k: tuple(v) for k, v in by_folder.items() if v}
+
+
+def _resolve_studiopro_vca_ref(
+    uid_ref: str | None,
+    name_ref: str | None,
+    vca_by_uid: Mapping[str, songlib.SongChannel],
+    vca_by_name: Mapping[str, songlib.SongChannel],
+) -> songlib.SongChannel | None:
+    if uid_ref:
+        hit = vca_by_uid.get(uid_ref.split("/", 1)[0].strip().lower())
+        if hit is not None:
+            return hit
+    if name_ref:
+        return vca_by_name.get(name_ref.strip().lower())
+    return None
+
+
+def _build_studiopro_vca_index(song: songlib.SongSession, song_xml: str | None) -> _StudioProVcaIndex:
+    ch_by_uid: dict[str, songlib.SongChannel] = {}
+    ch_by_name: dict[str, songlib.SongChannel] = {}
+    vca_by_uid: dict[str, songlib.SongChannel] = {}
+    vca_by_name: dict[str, songlib.SongChannel] = {}
+    vca_key_counts: dict[str, int] = {}
+    for ch in song.channels:
+        if ch.uid:
+            ch_by_uid[ch.uid.lower()] = ch
+        for raw_k in (ch.label, ch.name):
+            k = (raw_k or "").strip().lower()
+            if k and ch.kind not in _VCA_CHANNEL_KINDS:
+                ch_by_name.setdefault(k, ch)
+        if ch.kind in _VCA_CHANNEL_KINDS and ch.uid:
+            vca_by_uid[ch.uid.lower()] = ch
+            keys = {(raw_k or "").strip().lower() for raw_k in (ch.label, ch.name) if (raw_k or "").strip()}
+            for k in keys:
+                vca_by_name.setdefault(k, ch)
+                vca_key_counts[k] = vca_key_counts.get(k, 0) + 1
+
+    controlled: dict[str, list[songlib.SongChannel]] = {}
+    for ch in song.channels:
+        if not (ch.vca_parent_id or ch.vca_parent):
+            continue
+        parent_vca = _resolve_studiopro_vca_ref(ch.vca_parent_id, ch.vca_parent, vca_by_uid, vca_by_name)
+        if parent_vca is not None and parent_vca.uid:
+            controlled.setdefault(parent_vca.uid.lower(), []).append(ch)
+
+    child_ch: dict[str, set[str]] = {}
+    for trk in song.tracks:
+        if trk.tag in ("MediaTrack", "SynthTrack", "InstrumentTrack") and trk.parent_folder_id and trk.channel_id:
+            child_ch.setdefault(trk.parent_folder_id.lower(), set()).add(trk.channel_id.lower())
+
+    auto_vcas = _extract_studiopro_folder_auto_vcas(song_xml, set(vca_by_uid)) if song_xml else {}
+    return _StudioProVcaIndex(
+        ch_by_uid=ch_by_uid,
+        ch_by_name=ch_by_name,
+        vca_by_uid=vca_by_uid,
+        vca_by_name=vca_by_name,
+        vca_key_counts=vca_key_counts,
+        controlled_channels={k: tuple(v) for k, v in controlled.items()},
+        folder_child_ch_uids={k: frozenset(v) for k, v in child_ch.items()},
+        auto_vcas_by_folder=auto_vcas,
+    )
+
+
+def _studiopro_vca_ancestors(start_uid_lc: str, idx: _StudioProVcaIndex) -> set[str]:
+    ancestors: set[str] = set()
+    cur = idx.vca_by_uid.get(start_uid_lc)
+    while cur is not None and cur.uid:
+        uid_lc = cur.uid.lower()
+        if uid_lc in ancestors:
+            break
+        ancestors.add(uid_lc)
+        cur = _resolve_studiopro_vca_ref(cur.vca_parent_id, cur.vca_parent, idx.vca_by_uid, idx.vca_by_name)
+    return ancestors
+
+
+def _studiopro_bus_chain_vca_uids(start_bus_uid_lc: str, idx: _StudioProVcaIndex) -> set[str]:
+    vcas: set[str] = set()
+    visited: set[str] = set()
+    cur = idx.ch_by_uid.get(start_bus_uid_lc)
+    while cur is not None and cur.uid:
+        uid_lc = cur.uid.lower()
+        if uid_lc in visited or cur.kind == "AudioOutputChannel":
+            break
+        visited.add(uid_lc)
+        v_parent = _resolve_studiopro_vca_ref(cur.vca_parent_id, cur.vca_parent, idx.vca_by_uid, idx.vca_by_name)
+        if v_parent is not None and v_parent.uid:
+            vcas.update(_studiopro_vca_ancestors(v_parent.uid.lower(), idx))
+        nxt: songlib.SongChannel | None = None
+        if cur.output_id:
+            nxt = idx.ch_by_uid.get(cur.output_id.split("/", 1)[0].strip().lower())
+        if nxt is None and cur.output_name:
+            nxt = idx.ch_by_name.get(cur.output_name.strip().lower())
+        cur = nxt
+    return vcas
+
+
+def _studiopro_candidate_vca(fdict: Mapping[str, Any], idx: _StudioProVcaIndex) -> songlib.SongChannel | None:
+    tid_lc = str(fdict.get("track_id") or "").strip().lower()
+    if tid_lc:
+        auto_cands = idx.auto_vcas_by_folder.get(tid_lc, ())
+        if len(auto_cands) == 1:
+            return idx.vca_by_uid.get(auto_cands[0])
+        if len(auto_cands) > 1:
+            return None
+    fname_lc = str(fdict.get("name") or "").strip().lower()
+    if not fname_lc:
+        return None
+    for pat in (f"{fname_lc}-vca", f"{fname_lc} vca", f"{fname_lc}_vca"):
+        if idx.vca_key_counts.get(pat, 0) == 1 and pat in idx.vca_by_name:
+            return idx.vca_by_name[pat]
+    return None
+
+
+def discover_studiopro_folder_vcas(
+    song: songlib.SongSession,
+    song_xml: str | None = None,
+    *,
+    auto_route_folders: bool = True,
+) -> dict[str, StudioProFolderVcaBinding]:
+    """Pair assignable Studio Pro folders with clean, unlinked template leaf VCA channels."""
+    idx = _build_studiopro_vca_index(song, song_xml)
+    if not idx.vca_by_uid:
+        return {}
+    bindings: dict[str, StudioProFolderVcaBinding] = {}
+    claimed_uids: set[str] = set()
+    for fdict in collect_studiopro_assignable_folders(song):
+        vca = _studiopro_candidate_vca(fdict, idx)
+        if vca is None or not vca.uid:
+            continue
+        v_uid_lc = vca.uid.lower()
+        if v_uid_lc in claimed_uids:
+            continue
+        raw_vca_name = vca.label if (vca.label or "").strip() else (vca.name or "")
+        vca_name = raw_vca_name.strip()
+        if not vca_name or idx.vca_key_counts.get(vca_name.lower(), 0) != 1:
+            continue
+        tid_lc = str(fdict.get("track_id") or "").strip().lower()
+        folder_children = idx.folder_child_ch_uids.get(tid_lc, frozenset())
+        existing = idx.controlled_channels.get(v_uid_lc, ())
+        if any(
+            (ch.kind not in _AUDIO_LEAF_KINDS) or ((ch.uid or "").lower() not in folder_children)
+            for ch in existing
+        ):
+            continue
+        bus_uid_lc = str(fdict.get("bus_channel_uid") or "").strip().lower()
+        if auto_route_folders and bus_uid_lc:
+            if _studiopro_vca_ancestors(v_uid_lc, idx) & _studiopro_bus_chain_vca_uids(bus_uid_lc, idx):
+                continue
+        claimed_uids.add(v_uid_lc)
+        bindings[str(fdict["id"])] = StudioProFolderVcaBinding(
+            vca_uid=vca.uid, vca_name=vca_name, vca_lookup_name=raw_vca_name,
+        )
+    return bindings
+
+
+def collect_studiopro_assignable_folders(
+    song: songlib.SongSession,
+    *,
+    preserve_bus_ids: Collection[str] = (),
+) -> list[dict[str, Any]]:
+    """Return assignable Folder Tracks, falling back to standalone Group Buses when folderless or preserved."""
     ch_by_uid = {ch.uid.lower(): ch for ch in song.channels if ch.uid}
     folder_tracks = [t for t in song.tracks if t.tag == "FolderTrack"]
     folder_by_tid = {t.track_id.lower(): t for t in folder_tracks if t.track_id}
+    preserved = frozenset(preserve_bus_ids)
 
     def _nearest_bus(trk: songlib.SongTrack) -> songlib.SongChannel | None:
         cur: songlib.SongTrack | None = trk
@@ -578,24 +604,29 @@ def collect_studiopro_assignable_folders(song: songlib.SongSession) -> list[dict
             "color": trk.color or "",
         })
 
-    for ch in song.channels:
-        if ch.kind not in _BUS_CHANNEL_KINDS:
-            continue
-        if ch.uid and ch.uid.lower() in bound_bus_uids:
-            continue
-        bname = (ch.label or ch.name or f"Bus {ch.index + 1}").strip()
-        folders.append({
-            "id": f"bus:{ch.uid or ch.index}",
-            "name": bname,
-            "folder_type": "aux",
-            "index": len(folders),
-            "parent_id": None,
-            "track_id": "",
-            "bus_channel_uid": ch.uid or "",
-            "bus_name": bname,
-            "has_direct_bus": True,
-            "color": ch.color or "",
-        })
+    include_all_buses = not folders
+    if include_all_buses or preserved:
+        for ch in song.channels:
+            if ch.kind not in _BUS_CHANNEL_KINDS:
+                continue
+            if ch.uid and ch.uid.lower() in bound_bus_uids:
+                continue
+            bid = f"bus:{ch.uid or ch.index}"
+            if not include_all_buses and bid not in preserved:
+                continue
+            bname = (ch.label or ch.name or f"Bus {ch.index + 1}").strip()
+            folders.append({
+                "id": bid,
+                "name": bname,
+                "folder_type": "aux",
+                "index": len(folders),
+                "parent_id": None,
+                "track_id": "",
+                "bus_channel_uid": ch.uid or "",
+                "bus_name": bname,
+                "has_direct_bus": True,
+                "color": ch.color or "",
+            })
     return folders
 
 
@@ -680,38 +711,98 @@ def _build_channel_sends(
     return tuple(out)
 
 
-def _channel_slot1_trim(
+def _channel_slot1_trim_and_inspection(
     ch: songlib.SongChannel,
     ttype: str,
     *,
     trim_plugin: str,
     apply_trim_gain: bool,
-) -> TrimPluginInfo | None:
+) -> tuple[TrimPluginInfo | None, Slot1Inspection | None]:
     if not apply_trim_gain or ttype not in ("RoutingFolder", "Aux"):
+        return None, None
+    norm_trim = normalize_studiopro_trim_plugin(trim_plugin)
+    if norm_trim == TRIM_PLUGIN_INPUT_FX:
+        raw_in = (
+            float(ch.input_gain_db)
+            if (ch.input_gain_db is not None and math.isfinite(ch.input_gain_db))
+            else 0.0
+        )
+        info = TrimPluginInfo(
+            plugin_id="studiopro:input_fx",
+            plugin_name="Channel Input Trim",
+            gain_db=round(raw_in, 4),
+            min_db=STUDIOPRO_TRIM_MIN_DB,
+            max_db=STUDIOPRO_TRIM_MAX_DB,
+            is_active=True,
+            is_bypassed=False,
+            is_clean_donor=True,
+            precision_decimals=1,
+            pre_slot_a=True,
+        )
+        return info, Slot1Inspection(
+            status="native_pre_slot_a",
+            plugin_id=info.plugin_id,
+            plugin_name=info.plugin_name,
+            trim_info=info,
+        )
+    mixtool_info = inspect_studiopro_slot1_mixtool(ch)
+    if mixtool_info is not None:
+        return mixtool_info, Slot1Inspection(
+            status="supported_trim",
+            plugin_id=mixtool_info.plugin_id,
+            plugin_name=mixtool_info.plugin_name,
+            trim_info=mixtool_info,
+        )
+    slot1 = next((ins for ins in ch.inserts if not ins.post_fader and ins.slot_index == 0), None)
+    if slot1 is None:
+        return None, Slot1Inspection(status="empty")
+    is_mixtool = (
+        (slot1.class_id or "").upper() == MIXTOOL_CLASS_ID.upper()
+        or slot1.name.strip().lower() == "mixtool"
+    )
+    if is_mixtool:
+        return None, Slot1Inspection(
+            status="unpatchable_trim",
+            plugin_id="studiopro:mixtool",
+            plugin_name="Mixtool",
+            detail_reason="Mixtool preset file is missing or unreadable in the .song archive",
+        )
+    return None, Slot1Inspection(
+        status="occupied_other",
+        plugin_id=slot1.class_id or slot1.plugin_format,
+        plugin_name=slot1.name or slot1.class_id or "unknown plugin",
+    )
+
+
+def studiopro_trim_policy(
+    trim_plugin: str,
+    *,
+    apply_trim_gain: bool = True,
+) -> TrimPolicyConfig | None:
+    """Build the shared :class:`TrimPolicyConfig` for Fender Studio Pro."""
+    if not apply_trim_gain:
         return None
-    if normalize_studiopro_trim_plugin(trim_plugin) == TRIM_PLUGIN_INPUT_FX:
-        if ch.input_gain_db is not None and math.isfinite(ch.input_gain_db) and abs(ch.input_gain_db) >= 0.05:
-            return TrimPluginInfo(
-                plugin_id="studiopro:input_fx",
-                plugin_name="Channel Input Trim",
-                gain_db=round(float(ch.input_gain_db), 4),
-                min_db=STUDIOPRO_TRIM_MIN_DB,
-                max_db=STUDIOPRO_TRIM_MAX_DB,
-                is_active=True,
-                is_bypassed=False,
-                is_clean_donor=True,
-                precision_decimals=1,
-                pre_slot_a=True,
-            )
-        return None
-    info = inspect_studiopro_slot1_mixtool(ch)
-    if info is None:
-        return None
-    if info.is_bypassed:
-        return info
-    if not info.is_active or not info.is_clean_donor:
-        return None
-    return info
+    norm = normalize_studiopro_trim_plugin(trim_plugin)
+    donor = studiopro_donor_trim_info(norm)
+    dmap = {"Mono": donor, "Stereo": donor}
+    if norm == TRIM_PLUGIN_INPUT_FX:
+        return TrimPolicyConfig(
+            preferred_plugin_id=donor.plugin_id,
+            preferred_plugin_label=donor.plugin_name,
+            slot_label="InputFX",
+            next_slot_label="Slot 1",
+            pre_slot_a=True,
+            donor_by_format=dmap,
+        )
+    return TrimPolicyConfig(
+        preferred_plugin_id=donor.plugin_id,
+        preferred_plugin_label=donor.plugin_name,
+        slot_label="Slot 1",
+        next_slot_label="Slot 2",
+        pre_slot_a=False,
+        donor_by_format=dmap,
+        alternative_hint="switch Pre-Insert Trim to 'Channel Input Trim (InputFX)'",
+    )
 
 
 @dataclass(frozen=True)
@@ -750,14 +841,16 @@ def _channel_to_mixer_track(
         MixerInsert(
             slot_index=ins.slot_index,
             plugin_name=ins.name,
-            is_active=True,
+            is_active=not bool(ins.disabled),
             is_bypassed=bool(ins.bypassed),
             plugin_identifier=ins.class_id or ins.plugin_format,
         )
         for ins in ch.inserts
         if not ins.post_fader
     )
-    slot1 = _channel_slot1_trim(ch, ttype, trim_plugin=ctx.trim_plugin, apply_trim_gain=ctx.apply_trim_gain)
+    slot1, slot1_insp = _channel_slot1_trim_and_inspection(
+        ch, ttype, trim_plugin=ctx.trim_plugin, apply_trim_gain=ctx.apply_trim_gain,
+    )
     trk = MixerTrack(
         name=mname,
         track_type=ttype,
@@ -775,6 +868,7 @@ def _channel_to_mixer_track(
         inserts=inserts,
         sends=_build_channel_sends(ch, ctx.uid_to_bus_id, ctx.name_to_bus_id, ctx.main_uids),
         slot_a_trim=slot1,
+        slot_a_inspection=slot1_insp,
     )
     return trk, mname, in_bus
 
@@ -816,6 +910,16 @@ def _map_assignable_folders_to_mixer(
             folder_id_to_name[fid] = uid_to_mixer_name[buid]
         if bname:
             folder_id_to_bus[fid] = bname
+    # Preserve lookup for legacy saved .spsession assignments targeting standalone bus:* IDs.
+    for ch in song.channels:
+        if ch.kind not in _BUS_CHANNEL_KINDS:
+            continue
+        bid = f"bus:{ch.uid or ch.index}"
+        if ch.uid and ch.uid.lower() in uid_to_mixer_name:
+            folder_id_to_name.setdefault(bid, uid_to_mixer_name[ch.uid.lower()])
+        bname = (ch.label or ch.name or "").strip()
+        if bname:
+            folder_id_to_bus.setdefault(bid, bname)
     return folder_id_to_name, folder_id_to_bus
 
 
@@ -858,7 +962,7 @@ def studiopro_to_mixer_session(
     main_ch = next((c for c in song.channels if c.kind == "AudioOutputChannel"), None)
     main_vol = float(main_ch.volume_db) if (main_ch and main_ch.volume_db is not None and math.isfinite(main_ch.volume_db)) else 0.0
     main_inserts = tuple(
-        MixerInsert(ins.slot_index, ins.name, True, bool(ins.bypassed), ins.class_id or ins.plugin_format)
+        MixerInsert(ins.slot_index, ins.name, not bool(ins.disabled), bool(ins.bypassed), ins.class_id or ins.plugin_format)
         for ins in (main_ch.inserts if main_ch else ())
         if not ins.post_fader
     )
@@ -881,10 +985,16 @@ def studiopro_to_mixer_session(
     folder_id_to_name, folder_id_to_bus = _map_assignable_folders_to_mixer(song, name_by_uid)
     donor = studiopro_donor_trim_info(ctx.trim_plugin)
     donor_map = {"Mono": donor, "Stereo": donor} if apply_trim_gain else None
+    policy = studiopro_trim_policy(ctx.trim_plugin, apply_trim_gain=apply_trim_gain)
     eff_sr = int(sample_rate) if (sample_rate and sample_rate > 0) else int(song.info.sample_rate or 48000)
     pan_law = float(song.info.pan_law_db) if song.info.pan_law_db is not None else STUDIOPRO_DEFAULT_PAN_LAW_DB
     return StudioProMixerMap(
-        mixer=MixerSession(sample_rate=eff_sr, tracks=tuple(mixer_tracks), donor_trim_by_format=donor_map),
+        mixer=MixerSession(
+            sample_rate=eff_sr,
+            tracks=tuple(mixer_tracks),
+            donor_trim_by_format=donor_map,
+            trim_policy=policy,
+        ),
         channel_uid_by_name=uid_by_name,
         channel_name_by_uid=name_by_uid,
         bus_id_by_track_name=bus_id_by_name,
@@ -920,6 +1030,8 @@ def run_studiopro_signal_flow(
     leaf_gains: Mapping[str, tuple[float, float, float, float]],
     opts: StudioProStageOptions,
     *,
+    leaf_tracks: Mapping[str, TrackContext] | None = None,
+    strict_slot_a: bool = False,
     progress_cb: Callable[[int, int, str], None] | None = None,
     cancel_cb: Callable[[], bool] | None = None,
 ) -> SignalFlowGraph:
@@ -928,11 +1040,25 @@ def run_studiopro_signal_flow(
     gs_mode = session.effective_gain_staging_mode()
     eff_mode = resolve_effective_gain_mode(normalize_studiopro_gain_mode(opts.gain_mode), gain_staging_mode=gs_mode)
     eff_stage = bool(opts.stage_bus_faders and session.gain_staging_enabled)
-    allow_conv = eff_stage and (
+    uses_trim = eff_mode in (GAIN_MODE_TRIM_AND_FADER, GAIN_MODE_TRIM_UNITY)
+    allow_conv = (
         eff_mode == GAIN_MODE_CLIP_AND_FADER
         or (eff_mode == GAIN_MODE_TRIM_AND_FADER and opts.insert_track_trim and opts.apply_trim_gain)
     )
     attenuate_only = signal_flow_attenuate_only(eff_mode, gain_staging_mode=gs_mode)
+    from ..signal_flow import (
+        build_session_leaf_metadata,
+        extract_session_leaf_metadata,
+        extract_session_phase3_specs,
+    )
+
+    if leaf_tracks is not None:
+        leaf_meta, anchor_leaf = build_session_leaf_metadata(session, leaf_tracks, uses_trim=uses_trim)
+    else:
+        leaf_meta, anchor_leaf = extract_session_leaf_metadata(session, leaf_gains, uses_trim=uses_trim)
+    stem_taps, strict_groups, dry_null_specs = extract_session_phase3_specs(session)
+    leaf_sigs = leaf_file_signatures_from_entries(leaf_entries)
+    leaf_filepaths = {k: fp for k, (fp, _pl) in leaf_entries.items() if fp} if leaf_sigs is not None else {}
     return build_signal_flow(
         mmap.mixer,
         None,
@@ -942,13 +1068,21 @@ def run_studiopro_signal_flow(
         pan_law_compensated=False,
         stage_bus_faders=eff_stage,
         attenuate_only=attenuate_only,
-        strict_slot_a=False,
+        strict_slot_a=strict_slot_a,
         allow_leaf_convergence=allow_conv,
         leaf_loader=lambda nm: (
             load_studiopro_leaf_audio(*leaf_entries[nm.lower()]) if nm.lower() in leaf_entries else None
         ),
         leaf_gains=dict(leaf_gains),
+        leaf_file_signatures=leaf_sigs,
+        leaf_filepaths=leaf_filepaths,
         bus_fader_overrides=opts.bus_fader_overrides,
+        bus_outlier_overrides=opts.bus_outlier_overrides,
+        leaf_metadata=leaf_meta,
+        named_anchor_leaf=anchor_leaf,
+        stem_print_taps=stem_taps or None,
+        strict_groups=strict_groups or None,
+        dry_null_specs=dry_null_specs or None,
         progress_cb=progress_cb,
         cancel_cb=cancel_cb,
     )

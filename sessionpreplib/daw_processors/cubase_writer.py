@@ -9,17 +9,20 @@ import math
 import os
 from pathlib import Path
 import shutil
-import stat
-from typing import Any
 
 from cprlib import (
     ChannelMixerPatch,
     CprColorEntry,
+    CprCorruptFileError,
+    CprError,
+    CprNotFoundError,
     CprSession,
     OfflineAudioEventSpec,
     patch_channel_pre_gain,
     patch_channel_volume,
     patch_channels_mixer,
+    patch_event_gain,
+    patch_mixer_scroll,
     set_window_view,
     verify_cpr_container,
 )
@@ -27,6 +30,11 @@ import soundfile as sf
 
 from ..strip_silence import StripSilenceResult
 from .audio_src import convert_and_write_wav, verify_float_wav_finite
+from .project_io import (
+    canonical_project_path,
+    cleanup_dir_safe as cleanup_dir_safe,
+    commit_project_dir_atomic,
+)
 from .cubase_audit import CUBASE_DEFAULT_FADER_CEILING_DB, CUBASE_FADER_MAX_DB, CUBASE_FADER_MIN_DB
 from .cubase_signal_flow import (
     CUBASE_CLIP_GAIN_MAX_DB,
@@ -239,7 +247,7 @@ def build_cubase_event_specs(
     strip_res: StripSilenceResult | None = None,
 ) -> tuple[OfflineAudioEventSpec, ...]:
     """Build one whole-file or multi-subclip ``OfflineAudioEventSpec`` tuple for a Cubase audio track."""
-    wav_dir_str = str(staged.final_path.parent.resolve(strict=False))
+    wav_dir_str = str(canonical_project_path(staged.final_path.parent.parent, staged.final_path.parent.name))
     total_dur = staged.frames / float(staged.sample_rate)
     eff_gain = clamp_cubase_clip_gain_db(clip_gain_db)
 
@@ -361,7 +369,7 @@ def _collect_cubase_mixer_updates(
         trim_db = clamp_cubase_pre_gain_db(raw_trim) if apply_trim_gain else 0.0
         cur_pre = cur_map.get(ch_idx, (None, None))[0]
         cur_pre_val = 0.0 if cur_pre is None else float(cur_pre)
-        needs_write = not (ch_idx in cur_map and math.isfinite(cur_pre_val) and abs(trim_db - cur_pre_val) < 0.05)
+        needs_write = not (ch_idx in cur_map and math.isfinite(cur_pre_val) and abs(trim_db - cur_pre_val) < 1e-4)
         trim_ops.append((bname, ch_idx, raw_name, trim_db, needs_write))
 
     bus_fader_ops: list[tuple[str, int, str, float, bool]] = []
@@ -372,7 +380,7 @@ def _collect_cubase_mixer_updates(
             continue
         fdb = clamp_cubase_fader_db(raw_fader, ceiling_db=fader_ceiling_db)
         cur_vol = cur_map.get(ch_idx, (None, None))[1]
-        needs_write = cur_vol is None or not math.isfinite(cur_vol) or abs(fdb - float(cur_vol)) >= 0.05
+        needs_write = cur_vol is None or not math.isfinite(cur_vol) or abs(fdb - float(cur_vol)) >= 1e-4
         bus_fader_ops.append((bname, ch_idx, raw_name, fdb, needs_write))
 
     leaf_ops: list[tuple[int, str, float]] = []
@@ -382,7 +390,7 @@ def _collect_cubase_mixer_updates(
             continue
         fdb = clamp_cubase_fader_db(raw_fader, ceiling_db=fader_ceiling_db)
         cur_vol = cur_map.get(ch_idx, (None, None))[1]
-        if cur_vol is None or not math.isfinite(cur_vol) or abs(fdb - float(cur_vol)) >= 0.05:
+        if cur_vol is None or not math.isfinite(cur_vol) or abs(fdb - float(cur_vol)) >= 1e-4:
             leaf_ops.append((ch_idx, raw_name, fdb))
 
     return trim_ops, bus_fader_ops, leaf_ops
@@ -419,6 +427,23 @@ def _try_batch_cubase_mixer_patches(
         return None
 
 
+def _patch_cubase_leaf_clip_gains(
+    data: bytes,
+    leaf_event_gains: Sequence[tuple[str, int | None, int, float]],
+) -> bytes:
+    """Patch Event Volume Clip Gain across all placed events of updated v13 Cubase audio tracks."""
+    out = data
+    for track_name, track_index, clip_count, gain_db in leaf_event_gains:
+        clamped = clamp_cubase_clip_gain_db(gain_db)
+        for ev_idx in range(max(0, int(clip_count))):
+            try:
+                out = patch_event_gain(out, track_name, ev_idx, clamped, track_index=track_index)
+            except Exception as exc:
+                log.warning("Could not update Event Volume on Cubase track '%s' event %d: %s", track_name, ev_idx, exc)
+                break
+    return out
+
+
 def apply_cubase_bus_and_leaf_staging(
     cpr_bytes: bytes,
     *,
@@ -427,18 +452,26 @@ def apply_cubase_bus_and_leaf_staging(
     recommended_trims: Mapping[str, float],
     recommended_faders: Mapping[str, float],
     leaf_fader_updates: Mapping[int, float],
+    leaf_trim_updates: Mapping[int, float] | None = None,
+    leaf_event_gains: Sequence[tuple[str, int | None, int, float]] = (),
     apply_trim_gain: bool = True,
     fader_ceiling_db: float = CUBASE_DEFAULT_FADER_CEILING_DB,
     current_channels: Mapping[int, tuple[float | None, float | None]] | None = None,
 ) -> tuple[bytes, list[tuple[str, float, bool, str]], list[tuple[str, float]]]:
-    """Apply Signal Flow bus Pre-Gain, bus faders, and leaf convergence faders in-place."""
+    """Apply Signal Flow bus Pre-Gain, bus faders, and leaf pre-gains/faders in-place."""
     trim_ops, bus_fader_ops, leaf_ops = _collect_cubase_mixer_updates(
         channel_index_by_name, raw_name_by_index, recommended_trims, recommended_faders, leaf_fader_updates,
         apply_trim_gain=apply_trim_gain, fader_ceiling_db=fader_ceiling_db, cur_map=current_channels or {},
     )
+    for ch_idx, raw_trim in (leaf_trim_updates or {}).items():
+        rn = raw_name_by_index.get(ch_idx)
+        if rn:
+            trim_ops.append((rn, ch_idx, rn, clamp_cubase_pre_gain_db(raw_trim), True))
     batched = _try_batch_cubase_mixer_patches(cpr_bytes, trim_ops, bus_fader_ops, leaf_ops)
     if batched is not None:
-        trim_log = [(bname, trim_db, True, "Channel Pre-Gain") for bname, _i, _rn, trim_db, _nw in trim_ops]
+        if leaf_event_gains:
+            batched = _patch_cubase_leaf_clip_gains(batched, leaf_event_gains)
+        trim_log = [(bname, trim_db, True, "Channel Pre-Gain") for bname, _i, _rn, trim_db, _nw in trim_ops if bname in recommended_trims]
         fader_log = [(bname, fdb) for bname, _i, _rn, fdb, _nw in bus_fader_ops]
         return batched, trim_log, fader_log
 
@@ -446,17 +479,24 @@ def apply_cubase_bus_and_leaf_staging(
     trim_log = []
     fader_log = []
     failed_buses: set[str] = set()
+    failed_leaf_idxs: set[int] = set()
     for bname, ch_idx, raw_name, trim_db, needs_write in trim_ops:
+        is_bus = bname in recommended_trims
         if not needs_write:
-            trim_log.append((bname, trim_db, True, "Channel Pre-Gain"))
+            if is_bus:
+                trim_log.append((bname, trim_db, True, "Channel Pre-Gain"))
             continue
         try:
             data = patch_channel_pre_gain(data, raw_name, trim_db, channel_index=ch_idx)
-            trim_log.append((bname, trim_db, True, "Channel Pre-Gain"))
+            if is_bus:
+                trim_log.append((bname, trim_db, True, "Channel Pre-Gain"))
         except Exception as exc:
-            log.warning("Could not patch Pre-Gain on Cubase bus '%s' (idx %d): %s", bname, ch_idx, exc)
-            failed_buses.add(bname)
-            trim_log.append((bname, trim_db, False, "Channel Pre-Gain"))
+            log.warning("Could not patch Pre-Gain on Cubase channel '%s' (idx %d): %s", bname, ch_idx, exc)
+            if is_bus:
+                failed_buses.add(bname)
+                trim_log.append((bname, trim_db, False, "Channel Pre-Gain"))
+            else:
+                failed_leaf_idxs.add(ch_idx)
     for bname, ch_idx, raw_name, fdb, needs_write in bus_fader_ops:
         if bname in failed_buses:
             continue
@@ -464,43 +504,74 @@ def apply_cubase_bus_and_leaf_staging(
             data = patch_channel_volume(data, raw_name, fdb, channel_index=ch_idx)
         fader_log.append((bname, fdb))
     for ch_idx, raw_name, fdb in leaf_ops:
+        if ch_idx in failed_leaf_idxs:
+            continue
         data = patch_channel_volume(data, raw_name, fdb, channel_index=ch_idx)
+    if leaf_event_gains:
+        data = _patch_cubase_leaf_clip_gains(data, leaf_event_gains)
     return data, trim_log, fader_log
 
 
+def _reset_mixer_scroll_best_effort(cpr_bytes: bytes) -> bytes:
+    """Best-effort MixConsole horizontal & vertical scroll reset when full window-view patching is unavailable."""
+    try:
+        return patch_mixer_scroll(cpr_bytes, horizontal_scroll=0, vertical_scroll=0)
+    except CprCorruptFileError as mx_exc:
+        log.warning("Skipping Cubase MixConsole scroll reset due to non-standard Devices data: %s", mx_exc)
+    except CprError as mx_exc:
+        log.debug("Skipping Cubase MixConsole scroll reset: %s", mx_exc)
+    return cpr_bytes
+
+
 def finalize_cubase_cpr_bytes(cpr_bytes: bytes) -> bytes:
-    """Apply best-effort Project Window scroll reset and validate container + full session parse."""
+    """Reset Project Window & MixConsole view (closed, leftmost scroll) and validate container + session parse."""
     out = cpr_bytes
     try:
-        out = set_window_view(out, view="project", vertical_scroll=0, zoom_left=0.0, deselect_tracks=True)
-    except Exception as exc:
-        log.debug("Skipping Cubase window-view reset (template lacks WindowLayouts): %s", exc)
+        out = set_window_view(
+            out,
+            view="project",
+            vertical_scroll=0,
+            zoom_left=0.0,
+            deselect_tracks=True,
+            close_mixer=True,
+            mixer_horizontal_scroll=0,
+            mixer_vertical_scroll=0,
+        )
+    except CprCorruptFileError as exc:
+        log.warning("Skipping Cubase window-view reset due to non-standard layout data: %s", exc)
+        out = _reset_mixer_scroll_best_effort(out)
+    except CprNotFoundError as exc:
+        if "Zoom Left" in str(exc):
+            log.debug("Primary Cubase window-view reset fell back without zoom_left: %s", exc)
+            try:
+                out = set_window_view(
+                    out,
+                    view="project",
+                    vertical_scroll=0,
+                    zoom_left=None,
+                    deselect_tracks=True,
+                    close_mixer=True,
+                    mixer_horizontal_scroll=0,
+                    mixer_vertical_scroll=0,
+                )
+            except CprCorruptFileError as exc2:
+                log.warning("Skipping Cubase window-view reset due to non-standard layout data: %s", exc2)
+                out = _reset_mixer_scroll_best_effort(out)
+            except CprError as exc2:
+                log.debug("Skipping Cubase window-view reset after zoom_left fallback: %s", exc2)
+                out = _reset_mixer_scroll_best_effort(out)
+        else:
+            log.debug("Skipping Cubase window-view reset (template lacks WindowLayouts): %s", exc)
+            out = _reset_mixer_scroll_best_effort(out)
+    except CprError as exc:
+        log.debug("Skipping Cubase window-view reset: %s", exc)
+        out = _reset_mixer_scroll_best_effort(out)
     check = verify_cpr_container(out, allow_legacy=False)
     if not check.ok:
         preview = "; ".join(check.errors[:3]) or "container verification failed"
         raise RuntimeError(f"Generated Cubase / Nuendo .cpr failed validation: {preview}")
     CprSession.from_bytes(out, allow_legacy=False)
     return out
-
-
-def _on_rmtree_error(func: Any, path: str, _exc: BaseException) -> None:
-    try:
-        os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
-        func(path)
-    except OSError:
-        pass
-
-
-def cleanup_dir_safe(path: Path) -> None:
-    """Best-effort cleanup of a file, symlink, or directory tree (tolerating Windows read-only flags)."""
-    if path.is_symlink() or path.is_file():
-        try:
-            os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
-        except OSError:
-            pass
-        path.unlink(missing_ok=True)
-    elif path.exists():
-        shutil.rmtree(path, onexc=_on_rmtree_error)
 
 
 def commit_cubase_project_atomic(
@@ -510,27 +581,9 @@ def commit_cubase_project_atomic(
     replace_existing: bool = True,
 ) -> None:
     """Atomically publish *staged_project_dir* to *dest_project_dir* with rollback on failure."""
-    dest_res = dest_project_dir.resolve(strict=False)
-    if dest_res == dest_res.parent:
-        raise ValueError(f"Refusing to publish Cubase / Nuendo project to filesystem root: {dest_project_dir}")
-    if dest_project_dir.is_file() or (dest_project_dir.is_symlink() and not dest_project_dir.is_dir()):
-        raise FileExistsError(f"Output Cubase / Nuendo project folder path is an existing file: {dest_project_dir}")
-    dest_project_dir.parent.mkdir(parents=True, exist_ok=True)
-    if dest_project_dir.exists() or dest_project_dir.is_symlink():
-        if not replace_existing:
-            raise FileExistsError(f"Output Cubase / Nuendo project folder already exists: {dest_project_dir}")
-        backup = dest_project_dir.parent / f".{dest_project_dir.name}.sp_old_{os.getpid()}"
-        cleanup_dir_safe(backup)
-        os.replace(dest_project_dir, backup)
-        try:
-            os.replace(staged_project_dir, dest_project_dir)
-        except Exception:
-            if not dest_project_dir.exists() and backup.exists():
-                try:
-                    os.replace(backup, dest_project_dir)
-                except OSError:
-                    pass
-            raise
-        cleanup_dir_safe(backup)
-    else:
-        os.replace(staged_project_dir, dest_project_dir)
+    commit_project_dir_atomic(
+        staged_project_dir,
+        dest_project_dir,
+        replace_existing=replace_existing,
+        daw_label="Cubase / Nuendo",
+    )

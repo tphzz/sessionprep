@@ -182,11 +182,12 @@ def test_protools_per_template_fader_ceiling_clamps_track_staging_and_signal_flo
     assignments = {"e_kick": by_name["Kick"], "e_fx": by_name["Ungrouped"]}
     g12 = preview_protools_signal_flow(None, sess, assignments, folders, is_blank_project=True, fader_ceiling_db=12.0)
     g6 = preview_protools_signal_flow(None, sess, assignments, folders, is_blank_project=True, fader_ceiling_db=6.0)
-    assert g12.nodes["Kick_In"].recommended_fader_db == pytest.approx(9.0)
-    assert g6.nodes["Kick_In"].recommended_fader_db == pytest.approx(6.0)
-    assert g6.nodes["Kick_In"].net_gain_delta_db == pytest.approx(0.0, abs=0.05)
+    assert g12.nodes["Kick_In"].recommended_fader_db == pytest.approx(4.8, abs=0.1)
+    assert g6.nodes["Kick_In"].recommended_fader_db == pytest.approx(2.4, abs=0.1)
+    assert g6.nodes["Kick_In"].recommended_fader_db < g12.nodes["Kick_In"].recommended_fader_db
+    assert g6.balance_validation["max_balance_spread_db"] <= 0.1
 
-    # End-to-end .ptx export honors +6.0 dB ceiling on leaf track fader & pulled-back clip gain!
+    # End-to-end .ptx export honors +6.0 dB ceiling on leaf track fader & clip gain!
     out_parent = tmp_path / "CeilOut"
     out_parent.mkdir()
     proc6 = ProToolsDawProcessor(is_blank_project=True, fader_ceiling_db=6.0)
@@ -198,10 +199,10 @@ def test_protools_per_template_fader_ceiling_clamps_track_staging_and_signal_flo
     assert res and all(r.success for r in res)
     ptx6 = PtxSession.from_file(out_parent / "BlankPTDemo" / "BlankPTDemo.ptx")
     kick_ptx = next(t for t in ptx6.tracks if t.name == "Kick_In")
-    assert kick_ptx.volume_db == pytest.approx(6.0, abs=0.1)
+    assert kick_ptx.volume_db == pytest.approx(g6.nodes["Kick_In"].recommended_fader_db, abs=0.1)
     assert kick_ptx.clips
     kick_clip = next(c for c in ptx6.clips if c.index == kick_ptx.clips[0].clip_index)
-    assert kick_clip.gain_db == pytest.approx(-6.0, abs=0.1)
+    assert kick_clip.gain_db == pytest.approx(g6.nodes["Kick_In"].clip_gain_db, abs=0.1)
 
     # Config validation & create_instances sanitize bool/NaN/Inf/out-of-range ceilings
     errs = validate_structured_config({
@@ -292,9 +293,12 @@ def test_protools_blank_phase3_lifecycle_refreshes_folders_strip_overrides_and_s
         win.daw_controller.populate_folder_tree()
         assert win.daw_controller.page.right_stack.currentIndex() == 0
 
-        # Phase 3 Setup Table honors per-template fader_ceiling_db (+6.0 dB -> -6.0 dB clip / +6.0 dB fader)
-        win._table_ctrl.populate_setup_table()
-        assert win.daw_controller.page.setup_table.item(0, 4).text() == "-6.0 dB"
-        assert win.daw_controller.page.setup_table.item(0, 5).text() == "+6.0 dB"
+        # Phase 3 Setup Table is a pure 6-col assignment table; Signal Flow honors per-template fader_ceiling_db (+6.0 dB)
+        win.daw_controller.sync_protools_ui_mode()
+        win.track_table_controller.populate_setup_table()
+        assert win.daw_controller.page.setup_table.columnCount() == 6
+        assert win.daw_controller.page.setup_table.item(0, 4).text() == "Kick"
+        assert win.daw_controller._protools_ptx_options()["fader_ceiling_db"] == pytest.approx(6.0)
+        assert win.daw_controller.page.signal_flow_panel._fader_ceiling_db == pytest.approx(6.0)
     finally:
         dispose_window(win)

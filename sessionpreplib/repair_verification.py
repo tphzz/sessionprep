@@ -8,7 +8,7 @@ import json
 import os
 
 from .audio import compute_peak_capped_gain, get_peak_db, migrate_legacy_override, resolve_rms_anchor, sample_digest
-from .config import ANALYSIS_PARAMS
+from .config import ANALYSIS_PARAMS, REBALANCE_ONLY_CONFIG_PATHS
 from .detector import TrackDetector
 from .detectors.silence import SilenceDetector
 from .models import CorrectedAnalysis, DetectorResult, IssueLocation, LifecyclePhase, ProcessorResult, Severity
@@ -248,8 +248,11 @@ class RepairVerification:
         registered = [*self.support, *self.detectors]
         silence = next(d for d in registered if d.id == "silence")
         self.ordered = [silence, *(d for d in registered if d is not silence)]
+        rebalance_analysis_keys = {
+            p.removeprefix("analysis.") for p in REBALANCE_ONLY_CONFIG_PATHS
+        }
         settings = {s.key: config[s.key] for s in ANALYSIS_PARAMS
-                    if s.key in config and not s.presentation_only and s.key != "fader_headroom_db"}
+                    if s.key in config and not s.presentation_only and s.key not in rebalance_analysis_keys}
         for detector in (*self.support, *self.detectors):
             for spec in detector.config_params():
                 if not spec.presentation_only and spec.key in config:

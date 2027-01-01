@@ -160,6 +160,13 @@ def _apply_report_inset(document):
     """Inset report text by the shared detail-tab inset on every side."""
     root = document.rootFrame()
     fmt = root.frameFormat()
+    if (
+        fmt.leftMargin() == REPORT_INSET
+        and fmt.rightMargin() == REPORT_INSET
+        and fmt.topMargin() == REPORT_INSET
+        and fmt.bottomMargin() == REPORT_INSET
+    ):
+        return
     fmt.setLeftMargin(REPORT_INSET)
     fmt.setRightMargin(REPORT_INSET)
     fmt.setTopMargin(REPORT_INSET)
@@ -188,6 +195,7 @@ class ReportBrowser(_HelpBrowser):
     peakJumpRequested = Signal(int)
     balanceToggleRequested = Signal(bool)
     gainStagingModeRequested = Signal(str)
+    outlierToggleRequested = Signal()
     triageToggleRequested = Signal(str, str, str)
     triageNoteRequested = Signal(str, str, QPoint)
     copyPunchListRequested = Signal()
@@ -195,6 +203,7 @@ class ReportBrowser(_HelpBrowser):
 
     def __init__(self, help_map, parent=None):
         super().__init__(help_map, parent)
+        self.document().setDocumentMargin(REPORT_INSET)
         self.report_session = None
         self.report_track = None
         self._mode = None
@@ -476,7 +485,6 @@ class ReportBrowser(_HelpBrowser):
             QToolTip.hideText()
         super().setHtml(wrap_report_html(html))
         _apply_report_inset(self.document())
-        self.document().documentLayout().documentSize()
         ranges, hrefs, names = _scan_document(self.document())
         self._anchor_positions = hrefs
         self._named_positions = names
@@ -664,6 +672,7 @@ class ReportBrowser(_HelpBrowser):
             if len(cache) >= 12:  # wide/compact/narrow headers at a few fonts
                 cache.clear()
             document = QTextDocument()
+            document.setDocumentMargin(REPORT_INSET)
             document.setDefaultFont(self.font())
             document.setDefaultTextOption(self.document().defaultTextOption())
             document.setHtml(wrap_report_html(header))
@@ -923,7 +932,7 @@ class ReportBrowser(_HelpBrowser):
                                        "report-repair", "report-repairs", "report-original", "report-corrected",
                                        "report-retry", "report-triage-set", "report-triage-note",
                                        "report-triage-note-edit", "report-copy-punchlist", "report-normalization",
-                                       "peak", "balance", "gain_staging"}:
+                                       "peak", "balance", "gain_staging", "outlier"}:
                 self.activate_report_link(QUrl(href), from_keyboard=True)
                 event.accept()
                 return
@@ -942,6 +951,10 @@ class ReportBrowser(_HelpBrowser):
         scheme = url.scheme()
         raw_path = url.path(QUrl.ComponentFormattingOption.FullyEncoded)
         key = unquote(raw_path)
+        if scheme == "outlier":
+            if key == "toggle":
+                self.outlierToggleRequested.emit()
+            return
         if scheme == "gain_staging":
             if key in ("preserve_mix", "unity", "off"):
                 self.gainStagingModeRequested.emit(key)

@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import html
 import re
+import sys
 import shiboken6
-from PySide6.QtCore import QEvent, QObject, Qt
+from PySide6.QtCore import QEvent, QObject, QPoint, QRect, Qt
 from PySide6.QtGui import QColor, QFocusEvent, QKeyEvent, QPalette
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QApplication,
+    QComboBox,
     QLabel,
     QProxyStyle,
     QPushButton,
@@ -47,6 +51,23 @@ CONTENT_INSET = 6
 REPORT_INSET = 12
 WINDOW_MARGIN = CONTENT_INSET
 
+# OS-native concrete font families (avoid CSS generic fallback names on Windows/macOS,
+# which trigger synchronous full system font-database scans in Qt 6).
+MONO_FONT_FAMILY = (
+    "Consolas"
+    if sys.platform == "win32"
+    else "Menlo"
+    if sys.platform == "darwin"
+    else "monospace"
+)
+UI_SANS_FONT_FAMILY = (
+    "'Segoe UI'"
+    if sys.platform == "win32"
+    else "'Helvetica Neue'"
+    if sys.platform == "darwin"
+    else "sans-serif"
+)
+
 _SCROLLBAR_TRACK = QColor("#2d2d2d")
 _SCROLLBAR_THUMB = QColor("#7d7d7d")
 _SCROLLBAR_HOVER = QColor("#909090")
@@ -61,6 +82,9 @@ FILE_COLOR_WARNING = QColor(COLORS["attention"])
 FILE_COLOR_SILENT = QColor("#888888")
 FILE_COLOR_PEAK_CAPPED = QColor("#cc77ff")
 FILE_COLOR_RMS_TARGET = QColor("#44cccc")
+
+# Translucent violet full-row drop-target highlight shared by Phase 1 & Phase 3 trees
+DROP_TARGET_BG = QColor(120, 80, 180, 100)
 
 # ---------------------------------------------------------------------------
 # Default color palette (69 colors, ARGB format)
@@ -182,7 +206,7 @@ def normalize_color_name(
 
 STYLESHEET = """
     QMainWindow, QDialog { background-color: #1e1e1e; }
-    QMainWindow::separator { background-color: #555; }
+    QMainWindow::separator { background-color: #555; width: 1px; height: 1px; }
     QMenuBar { background-color: #252525; color: #dddddd; }
     QMenuBar::item:selected { background-color: #3a3a3a; }
     QMenu { background-color: #2d2d2d; color: #dddddd; border: 1px solid #555; }
@@ -206,10 +230,81 @@ STYLESHEET = """
     QToolBar QToolButton[primaryAction="true"][primaryBusy="true"]:disabled { color: #4499ff; }
     QToolBar QToolButton[primaryAction="true"][keyboardFocus="true"]:focus { border-color: #4499ff; }
     QComboBox {
+        combobox-popup: 0;
         color: #dddddd; background: #3a3a3a; border: 1px solid #555;
         border-radius: 2px; padding: 2px 0 2px 8px;
     }
+    QComboBox QAbstractItemView {
+        background-color: #2d2d2d;
+        color: #dddddd;
+        border: 1px solid #555;
+        selection-background-color: #2a6db5;
+        selection-color: #ffffff;
+        outline: 0;
+        padding: 2px 0;
+    }
+    QComboBox QAbstractItemView::item {
+        min-height: 22px;
+        padding: 2px 8px;
+    }
+    QComboBox QAbstractItemView::item:disabled {
+        color: #666666;
+    }
+    QFrame#searchableComboPopup {
+        background-color: #2d2d2d;
+        border: 1px solid #555555;
+        border-radius: 2px;
+    }
+    QWidget#searchableComboSearchBar {
+        background-color: #2d2d2d;
+        border-bottom: 1px solid #3a3a3a;
+    }
+    QFrame#searchableComboPopup QLineEdit#searchableComboFilter {
+        background-color: #252525;
+        color: #dddddd;
+        border: 1px solid #555555;
+        border-radius: 2px;
+        padding: 3px 6px;
+        selection-background-color: #2a6db5;
+        selection-color: #ffffff;
+    }
+    QFrame#searchableComboPopup QLineEdit#searchableComboFilter:focus {
+        border-color: #4499ff;
+    }
+    QFrame#searchableComboPopup QLineEdit#searchableComboFilter QToolButton {
+        background: transparent;
+        border: none;
+        padding: 0;
+        color: #aaaaaa;
+    }
+    QFrame#searchableComboPopup QListView#searchableComboList {
+        background-color: #2d2d2d;
+        color: #dddddd;
+        border: none;
+        outline: 0;
+        padding: 2px 0;
+    }
+    QFrame#searchableComboPopup QListView#searchableComboList::item {
+        min-height: 22px;
+        padding: 2px 8px;
+    }
+    QFrame#searchableComboPopup QListView#searchableComboList::item:selected,
+    QFrame#searchableComboPopup QListView#searchableComboList::item:selected:!active {
+        background-color: #2a6db5;
+        color: #ffffff;
+    }
+    QFrame#searchableComboPopup QLabel#searchableComboEmpty {
+        color: #888888;
+        background: transparent;
+        padding: 10px 8px;
+    }
     QComboBox:disabled { color: #aaaaaa; background: #2d2d2d; }
+    QComboBox[lockedFixed="true"] {
+        color: #aaaaaa; background: #2d2d2d; border: 1px solid #444444;
+        border-radius: 2px; padding: 2px 8px;
+    }
+    QComboBox[lockedFixed="true"]::drop-down { width: 0px; border: none; padding: 0; }
+    QComboBox[lockedFixed="true"]::down-arrow { image: none; width: 0px; height: 0px; }
     QComboBox:focus { border-color: #4499ff; }
     QDoubleSpinBox[tableNumericEditor="true"] {
         color: #dddddd; background: #3a3a3a; border: 1px solid #555;
@@ -388,6 +483,29 @@ STYLESHEET = """
         font-size: 8.5pt;
         background: transparent;
     }}
+    QLabel#paramFixedBadge {{
+        color: #a8b4c2;
+        background-color: #2b2f35;
+        border: 1px solid #434b56;
+        border-radius: 3px;
+        padding: 0px 6px;
+        font-size: 8pt;
+        font-weight: 600;
+    }}
+    QWidget#settingsSubsectionDivider {{
+        background: transparent;
+    }}
+    QFrame#settingsSubsectionLine {{
+        background-color: #3a3a3a;
+        border: none;
+    }}
+    QLabel#settingsSubsectionLabel {{
+        color: {COLORS["metadata"]};
+        font-size: 7.5pt;
+        font-weight: 600;
+        letter-spacing: 0.5px;
+        background: transparent;
+    }}
     QPushButton#paramHelpButton {{
         background-color: #2f2f2f;
         color: {COLORS["metadata"]};
@@ -443,20 +561,12 @@ def tune_toolbar_checkbox(checkbox) -> None:
 
 
 class _DesktopStyle(QProxyStyle):
-    def sizeFromContents(self, contents_type, option, contents_size, widget=None):
-        size = super().sizeFromContents(contents_type, option, contents_size, widget)
-        if (contents_type == QStyle.CT_SpinBox and widget is not None
-                and widget.property("formNumericEditor")):
-            # Fusion's spin hint is 3 px shorter and its frame paints 1 px
-            # inside each edge. Keep the font-dependent hint and add both gaps.
-            size.setHeight(size.height() + 5)
-        return size
-
-    def pixelMetric(self, metric, option=None, widget=None):
-        if metric == QStyle.PixelMetric.PM_DockWidgetSeparatorExtent:
-            # QMainWindow keeps its wider native drag target around the line.
-            return 1
-        return super().pixelMetric(metric, option, widget)
+    def styleHint(self, hint, option=None, widget=None, returnData=None):
+        # Match QComboBox { combobox-popup: 0; } before first QSS polish so Qt6
+        # never locks combo list views to ScrollBarAlwaysOff on initial open.
+        if hint == QStyle.StyleHint.SH_ComboBox_Popup:
+            return 0
+        return super().styleHint(hint, option, widget, returnData)
 
     def drawComplexControl(self, control, option, painter, widget=None):
         super().drawComplexControl(control, option, painter, widget)
@@ -512,6 +622,11 @@ _BUTTON_FOCUS_EVENTS = frozenset({
     QEvent.Type.MouseButtonPress,
     QEvent.Type.KeyPress,
 })
+_SHOW_OR_LAYOUT_EVENTS = frozenset({
+    QEvent.Type.Show,
+    QEvent.Type.LayoutRequest,
+})
+_POLISH_EVENTS = _SHOW_OR_LAYOUT_EVENTS | _BUTTON_FOCUS_EVENTS
 
 
 def _clamp_tooltip_to_screen(label: QLabel) -> None:
@@ -559,16 +674,146 @@ def _format_tooltip_label(label: QLabel) -> None:
             label.adjustSize()
 
 
+_COMBO_POPUP_SCREEN_MARGIN = 12
+
+
+@dataclass(frozen=True)
+class _ComboPopupMetrics:
+    """Measured inputs for screen-bounded list-mode QComboBox popup geometry."""
+
+    anchor: QRect
+    avail: QRect
+    row_heights: tuple[int, ...]
+    total_count: int
+    widest_item_w: int
+    scrollbar_w: int
+    chrome_w: int
+    chrome_h: int
+    margin: int = _COMBO_POPUP_SCREEN_MARGIN
+
+
+def _compute_combobox_popup_rect(m: _ComboPopupMetrics) -> tuple[QRect, bool]:
+    """Compute screen-bounded popup rect (snapped to whole rows on overflow) and vscroll flag."""
+    eff_margin = m.margin if m.avail.height() > 2 * m.margin else 0
+    max_total_h = max(1, m.avail.height() - 2 * eff_margin)
+    space_below = min(max_total_h, max(0, m.avail.bottom() - eff_margin - m.anchor.bottom() + 1))
+    space_above = min(max_total_h, max(0, m.anchor.top() - (m.avail.top() + eff_margin) + 1))
+
+    all_measured = len(m.row_heights) == m.total_count
+    full_h = sum(m.row_heights) + m.chrome_h
+    open_below = (all_measured and full_h <= space_below) or (space_below >= space_above)
+    side_space = space_below if open_below else space_above
+    max_content_h = max(0, side_space - m.chrome_h)
+
+    used_h = 0
+    shown = 0
+    for rh in m.row_heights:
+        if used_h + rh <= max_content_h:
+            used_h += rh
+            shown += 1
+        else:
+            break
+
+    first_h = m.row_heights[0] if m.row_heights else 24
+    if shown > 0:
+        height = used_h + m.chrome_h
+    else:
+        height = min(max(1, side_space), first_h + m.chrome_h)
+    height = min(height, max_total_h)
+    needs_vscroll = shown < m.total_count or not all_measured or height < full_h
+
+    raw_y = m.anchor.bottom() if open_below else (m.anchor.top() - height + 1)
+    min_y = m.avail.top() + eff_margin
+    max_y = max(min_y, m.avail.bottom() - eff_margin - height + 1)
+    y = max(min_y, min(raw_y, max_y))
+
+    sb_w = m.scrollbar_w if needs_vscroll else 0
+    max_w = max(m.anchor.width(), m.avail.width() - 16)
+    width = min(max(m.anchor.width(), m.widest_item_w + sb_w + m.chrome_w), max_w)
+    x = m.anchor.left()
+    if x + width > m.avail.right() + 1:
+        x = max(m.avail.left(), m.avail.right() - width + 1)
+    elif x < m.avail.left():
+        x = m.avail.left()
+    return QRect(x, y, width, height), needs_vscroll
+
+
+def _measure_combobox_row_heights(
+    view: QAbstractItemView, count: int, max_content_limit: int,
+) -> tuple[int, ...]:
+    """Measure combo popup row heights up to the largest available screen side."""
+    fallback = max(20, view.sizeHintForRow(0)) if count > 0 else 24
+    heights: list[int] = []
+    acc = 0
+    for row in range(count):
+        rh = view.sizeHintForRow(row)
+        rh = rh if rh > 0 else fallback
+        heights.append(rh)
+        acc += rh
+        if acc > max_content_limit + fallback:
+            break
+    return tuple(heights)
+
+
+def _fit_combobox_popup(container: QWidget) -> None:
+    """Size a list-mode QComboBox popup to available screen space with a working vertical scrollbar."""
+    combo = container.parent()
+    if not isinstance(combo, QComboBox) or combo.count() == 0:
+        return
+    view = combo.view()
+    if view is None:
+        return
+    if view.verticalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAlwaysOff:
+        view.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+    col_w = view.sizeHintForColumn(0)
+    if col_w <= 0:
+        return
+    sb = view.verticalScrollBar()
+    sb_w = sb.sizeHint().width() if sb is not None else 0
+    cm = container.contentsMargins()
+    vm = view.contentsMargins()
+    chrome_w = cm.left() + cm.right() + view.frameWidth() * 2 + 4
+    chrome_h = cm.top() + cm.bottom() + max(vm.top() + vm.bottom(), view.frameWidth() * 2)
+    anchor = QRect(combo.mapToGlobal(QPoint(0, 0)), combo.size())
+    screen = QApplication.screenAt(anchor.center()) or combo.screen() or QApplication.primaryScreen()
+    if screen is None:
+        wanted = max(combo.width(), col_w + (sb_w if combo.count() > combo.maxVisibleItems() else 0) + chrome_w)
+        if wanted > container.width():
+            container.resize(wanted, container.height())
+        return
+    avail = screen.availableGeometry()
+    max_side_h = max(avail.height(), container.height())
+    row_heights = _measure_combobox_row_heights(view, combo.count(), max_side_h)
+    rect, needs_vscroll = _compute_combobox_popup_rect(
+        _ComboPopupMetrics(
+            anchor=anchor,
+            avail=avail,
+            row_heights=row_heights,
+            total_count=combo.count(),
+            widest_item_w=col_w,
+            scrollbar_w=sb_w,
+            chrome_w=chrome_w,
+            chrome_h=chrome_h,
+        )
+    )
+    if container.geometry() != rect:
+        container.setGeometry(rect)
+    if needs_vscroll and combo.currentIndex() >= 0:
+        view.scrollTo(view.currentIndex(), QAbstractItemView.ScrollHint.EnsureVisible)
+
+
 class _AppUiPolishFilter(QObject):
-    """App-wide readable tooltip wrapping and keyboard-only button focus tracking."""
+    """App-wide readable tooltip wrapping, popup width fit, and keyboard-only button focus tracking."""
 
     def eventFilter(self, obj: QObject, event: QEvent) -> bool:
         etype = event.type()
-        if etype in (QEvent.Type.Show, QEvent.Type.LayoutRequest):
+        if etype not in _POLISH_EVENTS:
+            return False
+        if etype in _SHOW_OR_LAYOUT_EVENTS:
             if isinstance(obj, QLabel) and obj.inherits("QTipLabel"):
                 _format_tooltip_label(obj)
-            return False
-        if etype not in _BUTTON_FOCUS_EVENTS:
+            elif etype == QEvent.Type.Show and isinstance(obj, QWidget) and obj.inherits("QComboBoxPrivateContainer"):
+                _fit_combobox_popup(obj)
             return False
         if isinstance(obj, (QPushButton, QToolButton)) and obj.objectName() != "waveformPreviewDisclosure":
             if etype == QEvent.Type.FocusIn and isinstance(event, QFocusEvent):
@@ -605,9 +850,20 @@ def _has_desktop_style(app: QApplication) -> bool:
     )
 
 
-def apply_dark_app_style() -> None:
+def install_ui_polish_filter() -> None:
+    """Install the app-wide UI polish event filter (tooltips, popups, keyboard focus)."""
+    global _ui_polish_filter
+    app = QApplication.instance()
+    if not isinstance(app, QApplication):
+        return
+    if _ui_polish_filter is None or not shiboken6.isValid(_ui_polish_filter):
+        _ui_polish_filter = _AppUiPolishFilter(app)
+        app.installEventFilter(_ui_polish_filter)
+
+
+def apply_dark_app_style(*, install_event_filter: bool = True) -> None:
     """Install the dark Fusion proxy style and palette on the QApplication."""
-    global _desktop_style, _ui_polish_filter
+    global _desktop_style
     app = QApplication.instance()
     if not isinstance(app, QApplication):
         return
@@ -638,12 +894,14 @@ def apply_dark_app_style() -> None:
     palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.ButtonText, QColor("#666666"))
 
     if not _has_desktop_style(app):
-        style = _DesktopStyle("Fusion")
-        app.setStyle(style)
-        _desktop_style = style
-    if _ui_polish_filter is None or not shiboken6.isValid(_ui_polish_filter):
-        _ui_polish_filter = _AppUiPolishFilter(app)
-        app.installEventFilter(_ui_polish_filter)
+        for _ in range(2):
+            app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        if not _has_desktop_style(app):
+            style = _DesktopStyle("Fusion")
+            app.setStyle(style)
+            _desktop_style = style
+    if install_event_filter:
+        install_ui_polish_filter()
     app.setPalette(palette)
 
 

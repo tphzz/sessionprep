@@ -177,7 +177,10 @@ def test_studiopro_mixer_map_captures_vca_cascade_dual_pan_sends_and_filters_sid
     # Nested plain subfolder 'Overheads' maps to enclosing Bus Folder 'Drums'
     oh_fid = next(k for k, v in mmap.folder_id_to_bus_name.items() if v == "Drums" and k.startswith("folder:"))
     assert mmap.folder_id_to_track_name[oh_fid] == "Drums"
-    assert by_name["Drums"].slot_a_trim is None
+    assert by_name["Drums"].slot_a_trim is not None
+    assert by_name["Drums"].slot_a_trim.plugin_id == "studiopro:input_fx"
+    assert by_name["Drums"].slot_a_trim.gain_db == pytest.approx(0.0)
+    assert by_name["Drums"].slot_a_trim.pre_slot_a is True
     assert mmap.mixer.donor_trim_by_format is not None
     donor = mmap.mixer.donor_trim_by_format["Stereo"]
     assert donor.plugin_id == "studiopro:input_fx" and donor.pre_slot_a is True
@@ -189,16 +192,21 @@ def test_studiopro_signal_flow_stages_input_fx_even_with_slot1_compressor_and_de
     tpl_path = tmp_path / "BusCompTemplate.song"
     b = songlib.SongSessionBuilder(title="BusComp")
     b.add_bus("MixBus", kind="AudioGroupChannel", output_name="Main", inserts=(build_mixtool_insert_spec(0.0),))
-    b.add_bus_folder(
-        "Drums",
-        output_name="MixBus",
-        inserts=(songlib.SongInsertSpec(name="Compressor", class_id="{00000000-0000-0000-0000-000000000001}"),),
-    )
     b.add_bus(
         "DrumSub",
         kind="AudioGroupChannel",
         output_name="MixBus",
         inserts=(songlib.SongInsertSpec(name="Compressor", class_id="{00000000-0000-0000-0000-000000000002}"),),
+    )
+    b.add_bus_folder(
+        "Drums",
+        output_name="DrumSub",
+        inserts=(songlib.SongInsertSpec(name="Compressor", class_id="{00000000-0000-0000-0000-000000000001}"),),
+    )
+    b.add_bus_folder(
+        "Bass",
+        output_name="DrumSub",
+        inserts=(songlib.SongInsertSpec(name="Compressor", class_id="{00000000-0000-0000-0000-000000000003}"),),
     )
     b.save(tpl_path)
 
@@ -221,8 +229,9 @@ def test_studiopro_signal_flow_stages_input_fx_even_with_slot1_compressor_and_de
     proc.fetch(sess)
     folders = sess.daw_state["studiopro_0"]["folders"]
     drums_fid = next(f["id"] for f in folders if f["name"] == "Drums")
-    sub_fid = next(f["id"] for f in folders if f["name"] == "DrumSub")
-    sess.daw_state["studiopro_0"]["assignments"] = {"e1": drums_fid, "e2": drums_fid, "e3": sub_fid}
+    bass_fid = next(f["id"] for f in folders if f["name"] == "Bass")
+    assert not any(f["name"] == "DrumSub" for f in folders)
+    sess.daw_state["studiopro_0"]["assignments"] = {"e1": drums_fid, "e2": drums_fid, "e3": bass_fid}
 
     # With InputFX trim, existing Slot 1 Compressors NEVER block bus staging
     graph_fx = proc.preview_signal_flow(sess)
@@ -238,7 +247,7 @@ def test_studiopro_signal_flow_stages_input_fx_even_with_slot1_compressor_and_de
     assert graph_mt.nodes["DrumSub"].slot_a_blocked_error is not None
 
 
-def test_studiopro_input_fx_leaves_zero_insert_summing_folders_at_unity(tmp_path: Path) -> None:
+def test_studiopro_input_fx_stages_all_active_folders_and_buses_uniformly(tmp_path: Path) -> None:
     tpl_path = tmp_path / "PureFolders.song"
     b = songlib.SongSessionBuilder(title="PureFolders")
     b.add_bus(
@@ -272,13 +281,14 @@ def test_studiopro_input_fx_leaves_zero_insert_summing_folders_at_unity(tmp_path
 
     graph = proc.preview_signal_flow(sess)
     assert graph is not None
-    assert "Drums" not in graph.recommended_slot_a_trims()
-    assert "Bass" not in graph.recommended_slot_a_trims()
-    assert "Drums" not in graph.recommended_bus_faders()
-    assert "Bass" not in graph.recommended_bus_faders()
-    assert not graph.nodes["Drums"].staged and not graph.nodes["Bass"].staged
+    assert graph.balance_validation["status"] == "verified"
+    for bname in ("Drums", "Bass", "MixBus"):
+        assert graph.nodes[bname].staged is True
+        assert graph.nodes[bname].governing in ("Peak", "RMS")
+        assert graph.nodes[bname].slot_a_trim_plugin == "Channel Input Trim"
+        assert bname in graph.recommended_slot_a_trims()
     assert graph.nodes["MixBus"].slot_a_blocked_error is None
-    assert "MixBus" in graph.recommended_slot_a_trims() and graph.recommended_slot_a_trims()["MixBus"] < 0.0
+    assert graph.recommended_slot_a_trims()["MixBus"] < 0.0
 
     # Pre-existing non-zero InputFX gain IS preserved as slot_a_trim
     ed = songlib.SongSessionEditor.open(tpl_path)

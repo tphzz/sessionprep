@@ -12,6 +12,7 @@ import json
 import os
 from typing import TYPE_CHECKING
 
+import shiboken6
 from PySide6.QtCore import QByteArray, QMimeData, QPoint, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QDrag, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
@@ -31,7 +32,7 @@ from PySide6.QtWidgets import (
 from sessionpreplib.topology import ChannelRoute, TopologySource
 
 from ..controls import FormSpinBox
-from ..theme import COLORS, CONTENT_INSET, FILE_COLOR_OK
+from ..theme import COLORS, CONTENT_INSET, DROP_TARGET_BG, FILE_COLOR_OK
 from .dialogs import output_name_dialog
 from .input_tree import MIME_CHANNEL, COL_NAME, COL_CH, COL_SR, COL_BIT, COL_DUR
 from .operations import (
@@ -59,7 +60,7 @@ if TYPE_CHECKING:
 _DIM = QColor(COLORS["metadata"])
 _EMPTY = "\u2014"  # em-dash for unwired slots
 _HIGHLIGHT_BG = QColor(120, 70, 180, 100)  # violet usage highlight
-_DROP_TARGET_BG = QColor(120, 80, 180, 100)  # brighter violet for drop target
+_DROP_TARGET_BG = DROP_TARGET_BG  # brighter violet for drop target
 _TRANSPARENT = QBrush(Qt.BrushStyle.NoBrush)
 
 # Internal MIME type for channel reorder within the output tree
@@ -118,6 +119,7 @@ class OutputTree(QTreeWidget):
         self._track_map: dict[str, TrackContext] = {}
         self._drop_target_item: QTreeWidgetItem | None = None
         self._insert_line_y: int | None = None
+        self._highlighted_items: list[QTreeWidgetItem] = []
 
     # ------------------------------------------------------------------
     # Inline rename (double-click)
@@ -241,26 +243,28 @@ class OutputTree(QTreeWidget):
         state = self._save_state()
         self._topo = topology
         self._track_map = track_map
-        self.clear()
+        self._highlighted_items.clear()
+        was_updates = self.updatesEnabled()
+        self.setUpdatesEnabled(False)
+        try:
+            self.clear()
+            if not topology:
+                return
 
-        if not topology:
-            return
-
-        for entry in topology.entries:
-            file_item = self._build_file_item(entry)
-            self.addTopLevelItem(file_item)
-
-        # Add a few invisible spacer rows so the user can always scroll
-        # past the last real item and has empty space to drop onto.
-        for _ in range(6):
-            spacer = QTreeWidgetItem()
-            spacer.setFlags(Qt.ItemFlag.NoItemFlags)
-            spacer.setText(COL_NAME, "")
-            spacer.setData(COL_NAME, Qt.ItemDataRole.UserRole, ("spacer",))
-            self.addTopLevelItem(spacer)
-
-        self.expandAll()
-        self._restore_state(state)
+            top_items = [self._build_file_item(entry) for entry in topology.entries]
+            # Add a few invisible spacer rows so the user can always scroll
+            # past the last real item and has empty space to drop onto.
+            for _ in range(6):
+                spacer = QTreeWidgetItem()
+                spacer.setFlags(Qt.ItemFlag.NoItemFlags)
+                spacer.setText(COL_NAME, "")
+                spacer.setData(COL_NAME, Qt.ItemDataRole.UserRole, ("spacer",))
+                top_items.append(spacer)
+            self.addTopLevelItems(top_items)
+            self.expandAll()
+            self._restore_state(state)
+        finally:
+            self.setUpdatesEnabled(was_updates)
 
     def _build_file_item(self, entry) -> QTreeWidgetItem:
         """Build a top-level file item with channel children."""
@@ -423,6 +427,7 @@ class OutputTree(QTreeWidget):
         if input_filename is None:
             return
         hl = QBrush(_HIGHLIGHT_BG)
+        highlighted = self._highlighted_items
         for i in range(self.topLevelItemCount()):
             fi = self.topLevelItem(i)
             if fi is None:
@@ -432,12 +437,14 @@ class OutputTree(QTreeWidget):
                 if self._item_references(ch_item, input_filename,
                                          source_channel):
                     self._set_row_bg(ch_item, hl)
+                    highlighted.append(ch_item)
                 # Also check grandchildren (source items in summed channels)
                 for k in range(ch_item.childCount()):
                     src_item = ch_item.child(k)
                     if self._item_references(src_item, input_filename,
                                              source_channel):
                         self._set_row_bg(src_item, hl)
+                        highlighted.append(src_item)
 
     def find_item_for_source(self, input_filename: str) -> QTreeWidgetItem | None:
         """Return the first output item (file, channel, or source) referencing `input_filename`."""
@@ -460,16 +467,12 @@ class OutputTree(QTreeWidget):
 
     def clear_highlights(self) -> None:
         """Remove all usage-highlight backgrounds."""
-        for i in range(self.topLevelItemCount()):
-            fi = self.topLevelItem(i)
-            if fi is None:
-                continue
-            self._set_row_bg(fi, _TRANSPARENT)
-            for j in range(fi.childCount()):
-                ch = fi.child(j)
-                self._set_row_bg(ch, _TRANSPARENT)
-                for k in range(ch.childCount()):
-                    self._set_row_bg(ch.child(k), _TRANSPARENT)
+        if not self._highlighted_items:
+            return
+        for item in self._highlighted_items:
+            if shiboken6.isValid(item):
+                self._set_row_bg(item, _TRANSPARENT)
+        self._highlighted_items.clear()
 
     def _set_row_bg(self, item: QTreeWidgetItem, brush) -> None:
         """Apply *brush* to every column of *item*."""

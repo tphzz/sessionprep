@@ -60,6 +60,8 @@ def export_project(media, tmp_path):
 def test_dawproject_references_selected_file_and_only_compensates_rendered_gain(media, export_project, processed):
     output, session, export = export_project
     session.config["_use_processed"] = processed
+    # Disable live Slot 1 Trim gain so only gain rendered into the prepared file is compensated on the fader
+    session.config["dawproject_apply_trim_gain"] = False
     results = export()
     assert all(result.success for result in results)
     expected = Path(media.processed_filepath if processed else media.filepath)
@@ -219,10 +221,11 @@ def test_rendered_and_original_samples_survive_reopening_with_exactly_one_gain(t
     assert auto.fader_db == 0.0
     np.testing.assert_allclose(sf.read(auto.filepath)[0], corrected, atol=1e-7)
     staging = resolve_track_staging(reopened, output, GAIN_MODE_CLIP_AND_FADER)
+    shift = session.gain_staging["bimodal_normalize"].fader_rebalance_shift
     assert staging.clip_gain_db == pytest.approx(gain)
-    assert staging.fader_db == pytest.approx(-gain)
+    assert staging.fader_db == pytest.approx(-gain + shift)
     np.testing.assert_allclose(
-        sf.read(auto.filepath)[0] * 10 ** ((staging.clip_gain_db + staging.fader_db) / 20),
+        sf.read(auto.filepath)[0] * 10 ** ((staging.clip_gain_db + staging.fader_db - shift) / 20),
         corrected,
         atol=1e-7,
     )

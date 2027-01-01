@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import ctypes.util
 import hashlib
 import json
@@ -119,7 +120,7 @@ def compile_app(args):
         raise ValueError(f"Runner prerequisites missing: {', '.join(missing)}; provision them on the runner image")
     if sys.platform == "win32":
         run(sys.executable, ROOT / "packaging/windows/build_installer.py", "check", cwd=ROOT)
-    command = [sys.executable, str(ROOT / "build_nuitka.py"), "all", "--build-version", args.version]
+    command = [sys.executable, str(ROOT / "build_nuitka.py"), "gui", "--build-version", args.version]
     if sys.platform == "win32":
         # Bound peak MSVC/SciPy compilation memory on shared Windows workers.
         command.append("--low-memory")
@@ -134,7 +135,7 @@ def compile_app(args):
 
 def linux_package(args):
     dist = ROOT / "dist_nuitka"
-    shutil.copytree(dist / "sessionprep-gui.dist", dist / "sessionprep.dist", dirs_exist_ok=True)
+    gui_dist = dist / "sessionprep-gui.dist"
     env = {**os.environ, "VERSION": args.version, "SUFFIX": args.platform,
            "NFPM_ARCH": "amd64" if args.platform.endswith("x64") else "arm64",
            "DIST_DIR": "dist_nuitka"}
@@ -144,30 +145,46 @@ def linux_package(args):
     with tempfile.TemporaryDirectory(prefix="sessionprep-linux-") as temporary:
         config_path = Path(temporary) / "nfpm.yaml"
         config_path.write_text(config, encoding="utf-8")
-        for kind in ("deb", "rpm"):
-            run("nfpm", "package", "--config", config_path, "--packager", kind,
-                "--target", args.output, cwd=ROOT, env=env)
         stage = Path(temporary) / "stage"
         stage.mkdir()
-        shutil.copytree(dist / "sessionprep.dist", stage / "sessionprep.dist")
+        shutil.copytree(gui_dist, stage / "sessionprep-gui.dist")
         for source in ("sessionprepgui/res/sessionprep.png", "packaging/linux/sessionprep.desktop",
                        "packaging/linux/install-sessionprep.sh"):
             shutil.copy2(ROOT / source, stage / Path(source).name)
         (stage / "install-sessionprep.sh").chmod(0o755)
         archive = args.output / f"sessionprep-{args.version}-{args.platform}.tar.gz"
-        run("tar", "-czf", archive, "-C", stage, ".")
+        jobs = (
+            lambda: run("nfpm", "package", "--config", config_path, "--packager", "deb",
+                        "--target", args.output, cwd=ROOT, env=env),
+            lambda: run("nfpm", "package", "--config", config_path, "--packager", "rpm",
+                        "--target", args.output, cwd=ROOT, env=env),
+            lambda: run("tar", "-czf", archive, "-C", stage, "."),
+        )
+        with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+            futures = [pool.submit(job) for job in jobs]
+            for future in futures:
+                future.result()
 
 
 def package(args):
     args.output = args.output.resolve()
     args.output.mkdir(parents=True, exist_ok=False)
+    raw_kit_output = getattr(args, "kit_output", None)
+    kit_output = raw_kit_output.resolve() if (raw_kit_output is not None and args.platform.startswith("win-")) else None
+    if kit_output is not None:
+        kit_output.mkdir(parents=True, exist_ok=False)
     if args.platform.startswith("linux-"):
         linux_package(args)
     elif args.platform.startswith("win-"):
-        run(sys.executable, ROOT / "packaging/windows/build_installer.py", "single",
+        cmd = [
+            sys.executable, ROOT / "packaging/windows/build_installer.py", "single",
             "--architecture", args.platform.removeprefix("win-"), "--version", args.version,
             "--sha", args.sha, "--configuration", "debug" if args.debug else "release",
-            "--output", args.output)
+            "--output", args.output,
+        ]
+        if kit_output is not None:
+            cmd.extend(["--kit-output", kit_output])
+        run(*cmd)
     else:
         env = {**os.environ, "BUILD_VERSION": args.version, "BUILD_PLATFORM": args.platform,
                "ARTIFACT_DIR": str(args.output)}
@@ -176,22 +193,22 @@ def package(args):
         for report in (ROOT / "dist_nuitka").glob("*-report.xml"):
             shutil.copy2(report, args.output / report.name)
     write_manifest(args.output, args.platform, args.version, args.sha, args.debug)
+    if kit_output is not None and args.platform.startswith("win-"):
+        write_manifest(kit_output, args.platform, args.version, args.sha, args.debug)
 
 
 def collect(artifact_root, destination, version, sha):
     artifact_root, destination = Path(artifact_root), Path(destination)
     selected = []
-    for platform in (*PLATFORMS, "win-universal"):
+    for platform in PLATFORMS:
         paths = verify_manifest(artifact_root / f"sessionprep-{platform}-release",
                                 platform, version, sha, False)
         if platform.startswith("linux-"):
             expected = {".deb", ".rpm", ".gz"}
         elif platform.startswith("macos-"):
             expected = {".dmg"}
-        elif platform == "win-universal":
-            expected = {".exe"}
         else:
-            continue  # per-architecture Windows artifacts are assembly inputs
+            expected = {".exe"}
         deliverables = [path for path in paths if path.suffix in expected]
         if len(deliverables) != len(expected) or {p.suffix for p in deliverables} != expected:
             raise ValueError(f"Incomplete release deliverables: {platform}")
@@ -220,10 +237,12 @@ def main():
         if name == "collect":
             child.add_argument("--artifact-root", type=Path, required=True)
         else:
-            child.add_argument("--platform", choices=(*PLATFORMS, "win-universal"), required=True)
+            child.add_argument("--platform", choices=PLATFORMS, required=True)
             child.add_argument("--debug", action="store_true")
         if name != "compile":
             child.add_argument("--output", type=Path, required=True)
+        if name == "package":
+            child.add_argument("--kit-output", type=Path)
     args = parser.parse_args()
     if args.command == "metadata":
         metadata(args)

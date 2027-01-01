@@ -234,10 +234,12 @@ def test_topology_controller_preview_workers_delete_later_after_completion(_font
         assert worker.wait(5000)
         for _ in range(10):
             _font_app.processEvents()
-        if ctrl.wf_worker is not None:
-            assert ctrl.wf_worker.wait(5000)
-            for _ in range(10):
-                _font_app.processEvents()
+        for child in list(ctrl.findChildren(QThread)):
+            assert child.wait(5000)
+        from PySide6.QtCore import QEvent
+        for _ in range(10):
+            _font_app.processEvents()
+            _font_app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         # Finished workers must be deleted via QThread.finished -> deleteLater(),
         # not retained as dead QThread children holding PCM buffers.
         assert ctrl.findChildren(QThread) == []

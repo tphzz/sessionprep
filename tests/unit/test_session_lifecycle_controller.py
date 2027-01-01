@@ -448,11 +448,11 @@ def test_phase_switches_stop_active_playback(_font_app, monkeypatch):
 
         # Phase 2 -> Phase 3 stops Phase 2 playback, clears pending_play, disables Space shortcut
         win.topology_controller.page.wf_panel.waveform.set_cursor(567)
-        win._repair_preview.pending_play = (100, "as_is", None)
+        win.repair_preview.pending_play = (100, "as_is", None)
         playing[0] = True
         win.switch_to_phase(_PHASE_SETUP)
         assert not playing[0] and len(stop_calls) == 2
-        assert win._repair_preview.pending_play is None
+        assert win.repair_preview.pending_play is None
         assert win.topology_controller.page.wf_panel.waveform._cursor_sample == 567
         assert not win._space_shortcut.isEnabled()
 
@@ -521,5 +521,177 @@ def test_topology_apply_overwrite_and_clear_stop_preview(_font_app, tmp_path, mo
         assert not playing[0]
         assert not win.topology_controller.page.wf_panel.stop_btn.isEnabled()
         assert not win.topology_controller.page.wf_panel.play_btn.isEnabled()
+    finally:
+        dispose_window(win)
+
+
+def test_save_session_overwrites_saved_path_in_place_and_save_as_prompts(_font_app, tmp_path, monkeypatch):
+    import os
+    from PySide6.QtWidgets import QFileDialog, QMessageBox
+    from sessionprepgui.analysis import persistence_controller as pc_mod
+    from sessionprepgui.session.io import load_session
+
+    state = WorkspaceState(config=build_defaults())
+    shell = _StubShell()
+    persistence, analysis, _phase2, widgets = _make_controllers(state, shell)
+    try:
+        track = TrackContext("kick.wav", str(tmp_path / "kick.wav"), None, 48000, 1, 48000, "24-bit", "PCM_24", 1.0)
+        state.source_dir = str(tmp_path)
+        proj_name = ["FirstSave"]
+        persistence._daw_ctrl.page.project_name_edit.text = lambda: proj_name[0]
+        state.session = SessionContext([track], {}, project_name="FirstSave")
+
+        first_path = tmp_path / "mix_v1.spsession"
+        second_path = tmp_path / "mix_v2.spsession"
+        dialog_calls: list[tuple[str, str]] = []
+        chosen = iter([str(first_path), "", str(second_path)])
+
+        def _fake_save_dialog(_parent, title, default_path, _filt):
+            dialog_calls.append((title, default_path))
+            return (next(chosen), "")
+
+        monkeypatch.setattr(QFileDialog, "getSaveFileName", _fake_save_dialog)
+
+        # First Save prompts for a filename and records session_file_path
+        persistence.save_session()
+        assert len(dialog_calls) == 1
+        assert dialog_calls[0][0] == "Save Session"
+        assert state.session_file_path == os.path.abspath(str(first_path))
+        assert load_session(str(first_path))["project_name"] == "FirstSave"
+        assert f"Session saved to {first_path}" in shell.status_messages[-1]
+
+        # Second Save overwrites directly without opening a dialog
+        proj_name[0] = "SecondSave"
+        persistence.save_session()
+        assert len(dialog_calls) == 1
+        assert load_session(str(first_path))["project_name"] == "SecondSave"
+        assert f"Session saved to {os.path.abspath(str(first_path))}" in shell.status_messages[-1]
+
+        # Cancelled Save As keeps original session_file_path untouched
+        persistence.save_session_as_dialog()
+        assert len(dialog_calls) == 2
+        assert dialog_calls[1] == ("Save Session As", os.path.abspath(str(first_path)))
+        assert state.session_file_path == os.path.abspath(str(first_path))
+
+        # Successful Save As switches active session_file_path so next Save overwrites new path
+        proj_name[0] = "ThirdSave"
+        persistence.save_session_as_dialog()
+        assert len(dialog_calls) == 3
+        assert state.session_file_path == os.path.abspath(str(second_path))
+        assert load_session(str(second_path))["project_name"] == "ThirdSave"
+
+        proj_name[0] = "FourthSave"
+        persistence.save_session()
+        assert len(dialog_calls) == 3
+        assert load_session(str(second_path))["project_name"] == "FourthSave"
+        assert load_session(str(first_path))["project_name"] == "SecondSave"
+
+        # Failed Save As must not clobber existing session_file_path
+        errors: list[str] = []
+        monkeypatch.setattr(QMessageBox, "critical", lambda _p, _t, m: errors.append(m))
+        bad_path = tmp_path / "fail.spsession"
+        monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_a: (str(bad_path), ""))
+        with monkeypatch.context() as fault:
+            fault.setattr(pc_mod, "_save_session_file", lambda *_a, **_k: (_ for _ in ()).throw(OSError("disk full")))
+            persistence.save_session_as_dialog()
+        assert errors and "disk full" in errors[0]
+        assert state.session_file_path == os.path.abspath(str(second_path))
+    finally:
+        analysis.dispose()
+        persistence.dispose()
+        analysis.deleteLater()
+        persistence.deleteLater()
+        for w in widgets:
+            w.deleteLater()
+        _font_app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        _font_app.processEvents()
+
+
+def test_loaded_session_tracks_path_sync_and_async_and_clears_on_reset(_font_app, tmp_path, monkeypatch):
+    import os
+    from PySide6.QtWidgets import QFileDialog
+    from sessionprepgui.mainwindow import SessionPrepWindow
+    from sessionprepgui.session.io import load_session, save_session
+
+    audio_dir = tmp_path / "audio"
+    audio_dir.mkdir()
+    wav = audio_dir / "bass.wav"
+    sf.write(wav, np.zeros(4800), 48000)
+
+    session_file = tmp_path / "loaded_mix.spsession"
+    track = TrackContext("bass.wav", str(wav), None, 48000, 1, 4800, "16-bit", "PCM_16", 0.1)
+    save_session(str(session_file), {
+        "source_dir": str(audio_dir),
+        "project_name": "InitialLoaded",
+        "tracks": [track],
+    })
+
+    win = SessionPrepWindow()
+    try:
+        assert not win._save_session_action.isEnabled()
+        assert not win._save_session_as_action.isEnabled()
+        assert win._save_session_action.shortcut().toString() == "Ctrl+S"
+        assert win._save_session_as_action.shortcut().toString() == "Ctrl+Shift+S"
+
+        # 1. Sync Load Session binds session_file_path and enables both Save & Save As
+        monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *_a: (str(session_file), ""))
+        save_dialogs: list[tuple[str, str]] = []
+        monkeypatch.setattr(
+            QFileDialog,
+            "getSaveFileName",
+            lambda _p, title, default_path, *_a: (save_dialogs.append((title, default_path)) or "", ""),
+        )
+        win.persistence_controller.load_session_dialog(async_load=False)
+        assert win.state.session_file_path == os.path.abspath(str(session_file))
+        assert win._save_session_action.isEnabled()
+        assert win._save_session_as_action.isEnabled()
+
+        # Triggering File -> Save Session (Ctrl+S) overwrites loaded file with zero dialog
+        win._ensure_phase3()
+        win.daw_controller.page.project_name_edit.setText("ResavedViaCtrlS")
+        win._save_session_action.trigger()
+        assert save_dialogs == []
+        assert load_session(str(session_file))["project_name"] == "ResavedViaCtrlS"
+        assert f"Session saved to {os.path.abspath(str(session_file))}" in win.statusBar().currentMessage()
+
+        # 2. Async Load Session disables both Save actions in-flight and binds path on completion
+        win.persistence_controller.clear_workspace()
+        assert win.state.session_file_path is None
+        assert not win._save_session_action.isEnabled()
+        assert not win._save_session_as_action.isEnabled()
+
+        assert win.persistence_controller.load_session_async(str(session_file)) is True
+        assert not win._save_session_action.isEnabled()
+        assert not win._save_session_as_action.isEnabled()
+        deadline = 150
+        while win.persistence_controller.is_loading_session() and deadline > 0:
+            _font_app.processEvents()
+            deadline -= 1
+            if win.persistence_controller.is_loading_session():
+                import time
+                time.sleep(0.02)
+        assert win.state.session_file_path == os.path.abspath(str(session_file))
+        assert win._save_session_action.isEnabled()
+        assert win._save_session_as_action.isEnabled()
+
+        # Missing parent dir or directory-at-target safely falls back with a file default_path
+        win.state.session_file_path = str(tmp_path / "vanished_dir" / "gone.spsession")
+        win._save_session_action.trigger()
+        assert save_dialogs[-1] == ("Save Session", os.path.join(str(audio_dir), "session.spsession"))
+
+        dir_target = tmp_path / "became_dir.spsession"
+        dir_target.mkdir()
+        win.state.session_file_path = str(dir_target)
+        win._save_session_action.trigger()
+        assert save_dialogs[-1] == ("Save Session", os.path.join(str(audio_dir), "session.spsession"))
+
+        # Batch Queue restore (session_path=None) and reanalyze/open-folder drop session_file_path
+        win.state.session_file_path = os.path.abspath(str(session_file))
+        assert win.persistence_controller.restore_session_state(load_session(str(session_file))) is True
+        assert win.state.session_file_path is None
+
+        win.state.session_file_path = os.path.abspath(str(session_file))
+        win.persistence_controller.reanalyze_topology()
+        assert win.state.session_file_path is None
     finally:
         dispose_window(win)

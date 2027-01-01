@@ -28,6 +28,15 @@ from sessionpreplib.spectrum import (
     log_to_hz as _log_to_hz,  # noqa: F401 (re-export)
     mel_to_hz as _mel_to_hz,  # noqa: F401 (re-export)
 )
+from .constants import (
+    SPEC_DB_FLOOR as _SPEC_DB_FLOOR,  # noqa: F401 (re-export)
+    SPEC_F_MAX as _SPEC_F_MAX,
+    SPEC_F_MIN as _SPEC_F_MIN,  # noqa: F401 (re-export)
+    SPEC_HOP as _SPEC_HOP,  # noqa: F401 (re-export)
+    SPEC_N_FFT as _SPEC_N_FFT,
+    SPEC_N_MELS as _SPEC_N_MELS,
+    SPECTROGRAM_COLORMAP_CONTROLS,
+)
 from .peakcache import peak_source_key
 
 
@@ -41,7 +50,7 @@ SPECTROGRAM_COLORMAPS: dict[str, np.ndarray] = {}  # name → (256, 4) uint8 RGB
 
 
 def _register_colormap(name: str,
-                       controls: list[tuple[float, tuple[int, int, int]]]):
+                       controls: tuple[tuple[float, tuple[int, int, int]], ...]):
     """Build a 256-entry RGBA LUT from control points via linear interpolation."""
     lut = np.zeros((256, 4), dtype=np.uint8)
     lut[:, 3] = 255  # fully opaque
@@ -54,38 +63,13 @@ def _register_colormap(name: str,
     SPECTROGRAM_COLORMAPS[name] = lut
 
 
-_register_colormap("magma", [
-    (0.0, (0, 0, 4)),
-    (0.25, (81, 18, 124)),
-    (0.5, (183, 55, 121)),
-    (0.75, (254, 159, 109)),
-    (1.0, (252, 253, 191)),
-])
-
-_register_colormap("viridis", [
-    (0.0, (68, 1, 84)),
-    (0.25, (59, 82, 139)),
-    (0.5, (33, 145, 140)),
-    (0.75, (94, 201, 98)),
-    (1.0, (253, 231, 37)),
-])
-
-_register_colormap("grayscale", [
-    (0.0, (0, 0, 0)),
-    (1.0, (255, 255, 255)),
-])
+for _cmap_name, _cmap_controls in SPECTROGRAM_COLORMAP_CONTROLS.items():
+    _register_colormap(_cmap_name, _cmap_controls)
 
 
 # ---------------------------------------------------------------------------
 # Spectrogram computation (used by background workers)
 # ---------------------------------------------------------------------------
-
-_SPEC_N_FFT = 2048
-_SPEC_HOP = 512
-_SPEC_N_MELS = 256
-_SPEC_F_MIN = 20.0
-_SPEC_F_MAX = 22050.0
-_SPEC_DB_FLOOR = -80.0  # dB floor for normalization
 
 
 def compute_mel_spectrogram(channels: list[np.ndarray], sr: int, *,

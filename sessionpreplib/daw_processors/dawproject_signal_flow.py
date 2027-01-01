@@ -15,6 +15,7 @@ import logging
 import math
 import os
 from pathlib import Path
+import re
 from typing import Any
 from xml.etree import ElementTree as ET
 import zipfile
@@ -40,25 +41,27 @@ from ..signal_flow import (
     MixerSession,
     MixerTrack,
     SignalFlowGraph,
+    Slot1Inspection,
     TrackStagingPlan,
+    TrimPolicyConfig,
     build_signal_flow,
+    leaf_file_signatures_from_entries,
     normalize_track_gain_method,
     resolve_effective_gain_mode,
     resolve_track_staging,
     signal_flow_attenuate_only,
 )
 from ..strip_silence import (
-    STRIP_ALL_SILENT_KEEP_WHOLE,
-    STRIP_ALL_SILENT_SKIP_EMPTY,
-    STRIP_REF_POST_GAIN,
-    STRIP_REF_RAW,
-    STRIP_SCOPE_ALL_TRACKS,
-    STRIP_SCOPE_GROUP_OPT_IN,
-    STRIP_SCOPE_OFF,
     ResolvedTrackStrip,
     StripSilenceParams,
+    build_strip_silence_params,
     default_group_strip_silence,
     resolve_track_strip_decision,
+)
+from .config_specs import (
+    DAWPROJECT_TRIM_PLUGIN_LABELS as DAWPROJECT_TRIM_PLUGIN_LABELS,
+    VALID_DAWPROJECT_TRIM_PLUGINS as VALID_DAWPROJECT_TRIM_PLUGINS,
+    dawproject_core_config_params,
 )
 from .dawproject_vst3 import (
     Vst3TrimDonor,
@@ -140,14 +143,6 @@ _XSD_CHILD_ORDER_BY_PARENT: dict[str, dict[str, int]] = {
     },
 }
 
-VALID_DAWPROJECT_TRIM_PLUGINS = ("auto", "trackcontrol", "protility")
-DAWPROJECT_TRIM_PLUGIN_LABELS: dict[str, str] = {
-    "auto": "Auto (Template)",
-    "trackcontrol": "DMG Audio TrackControl",
-    "protility": "Process.Audio Protility",
-}
-
-
 def normalize_dawproject_trim_plugin(value: str | None) -> str:
     pid = (value or "auto").strip().lower()
     return pid if pid in VALID_DAWPROJECT_TRIM_PLUGINS else "auto"
@@ -155,139 +150,12 @@ def normalize_dawproject_trim_plugin(value: str | None) -> str:
 
 def dawproject_config_params() -> list[ParamSpec]:
     """Return DAWproject blank-project, gain-staging, VST3 Trim, and signal-flow bus parameters."""
-    return [
-        ParamSpec(
-            key="dawproject_enable_blank_project", type=bool, default=True,
-            label="Enable Blank Project Choice",
-            description=(
-                "Expose a built-in zero-template 'Blank DAWproject' target that synthesizes "
-                "a fresh .dawproject archive with Submix Folder tracks auto-created from active SessionPrep groups."
-            ),
-        ),
-        ParamSpec(
-            key="dawproject_track_gain_method",
-            type=str,
-            default=TRACK_GAIN_METHOD_TRIM,
-            choices=[TRACK_GAIN_METHOD_TRIM, TRACK_GAIN_METHOD_CLIP],
-            choice_labels={
-                TRACK_GAIN_METHOD_TRIM: "Slot 1 VST3 Trim (cross-DAW)",
-                TRACK_GAIN_METHOD_CLIP: "Clip Gain (Bitwig / spec)",
-            },
-            label="Track Gain Method",
-            description=(
-                "How pre-insert track gain is applied in DAWproject when Session Gain Staging is "
-                "Preserve Mix or Unity: Slot 1 VST3 Trim (cross-DAW, default) or native Clip Gain "
-                "(Bitwig / spec, zero plugins on audio tracks)."
-            ),
-        ),
-        ParamSpec(
-            key="dawproject_trim_plugin", type=str, default="auto",
-            choices=list(VALID_DAWPROJECT_TRIM_PLUGINS),
-            choice_labels=dict(DAWPROJECT_TRIM_PLUGIN_LABELS),
-            label="Gain Insert Plugin (Slot 1)",
-            description=(
-                "Preferred VST3 gain-trim plugin inserted into Slot 1. Auto uses the template's "
-                "donor (donor-only); explicit TrackControl/Protility clones from the template or "
-                "synthesizes a calibrated VST3 preset automatically when no donor is present."
-            ),
-        ),
-        ParamSpec(
-            key="dawproject_apply_trim_gain", type=bool, default=True,
-            label="Apply Gain to Inserted VST3 Trim",
-            description=(
-                "Patch the calibrated VST3 .vstpreset gain value directly for TrackControl and "
-                "Protility (verified in Cubase 16 & Bitwig 6). Uncheck to insert unity (0.0 dB) instances."
-            ),
-        ),
-        ParamSpec(
-            key="dawproject_stage_bus_faders", type=bool, default=True,
-            label="Stage Folder & Submix Bus Faders",
-            description=(
-                "Reconstruct the template signal-flow DAG, sum adjusted audio tracks, and pre-set "
-                "routing folder and submix bus faders within the template fader ceiling."
-            ),
-        ),
-        ParamSpec(
-            key="dawproject_pan_law_db", type=float, default=-3.0, min=-6.0, max=0.0,
-            label="Signal-Flow Pan Law (dB)",
-            description="Pan depth used when summing mono/panned tracks through the signal-flow DAG.",
-        ),
-        ParamSpec(
-            key="dawproject_remove_unused_buses", type=bool, default=True,
-            label="Remove Orphaned Submix Buses",
-            description=(
-                "Remove template submix channels that have no surviving upstream tracks or sends "
-                "after empty folder cleanup."
-            ),
-        ),
-    ]
+    return dawproject_core_config_params()
 
 
 def dawproject_strip_silence_config_params() -> list[ParamSpec]:
     """Return conservative DAWproject Strip Silence (non-destructive subclip) parameters."""
-    return [
-        ParamSpec(
-            key="dawproject_strip_scope", type=str, default=STRIP_SCOPE_GROUP_OPT_IN,
-            choices=[STRIP_SCOPE_OFF, STRIP_SCOPE_GROUP_OPT_IN, STRIP_SCOPE_ALL_TRACKS],
-            choice_labels={
-                STRIP_SCOPE_OFF: "Off (disabled globally)",
-                STRIP_SCOPE_GROUP_OPT_IN: "Opt-in by group (per-track override)",
-                STRIP_SCOPE_ALL_TRACKS: "All audio tracks (per-track override)",
-            },
-            label="Strip Silence Scope",
-            description="Controls which audio tracks receive non-destructive Strip Silence subclip placement.",
-        ),
-        ParamSpec(
-            key="dawproject_strip_threshold_db", type=float, default=-60.0, min=-96.0, max=-6.0,
-            widget_hint="slider",
-            label="Strip Threshold (dB)",
-            description="Peak level below which audio is treated as silence when creating non-destructive subclips.",
-        ),
-        ParamSpec(
-            key="dawproject_strip_min_duration_ms", type=int, default=1500, min=10, max=10000,
-            widget_hint="slider",
-            label="Min Strip Duration (ms)",
-            description="Minimum silent gap duration between active phrases before splitting into separate subclips.",
-        ),
-        ParamSpec(
-            key="dawproject_strip_start_pad_ms", type=int, default=25, min=0, max=2000,
-            widget_hint="slider",
-            label="Clip Start Pad (ms)",
-            description="Pre-roll margin added before each detected audio onset to preserve breath and attack transients.",
-        ),
-        ParamSpec(
-            key="dawproject_strip_end_pad_ms", type=int, default=100, min=0, max=5000,
-            widget_hint="slider",
-            label="Clip End Pad (ms)",
-            description="Release margin added after each active phrase to protect natural decay and room tails.",
-        ),
-        ParamSpec(
-            key="dawproject_strip_micro_fade_ms", type=float, default=3.0, min=0.0, max=50.0,
-            widget_hint="slider",
-            label="Boundary Micro-Fade (ms)",
-            description="Non-overlapping fade-in/fade-out length written on internal Strip Silence cut edges (0 disables).",
-        ),
-        ParamSpec(
-            key="dawproject_strip_detection_ref", type=str, default=STRIP_REF_RAW,
-            choices=[STRIP_REF_RAW, STRIP_REF_POST_GAIN],
-            choice_labels={
-                STRIP_REF_RAW: "Raw source audio (pre-Trim / Clip Gain)",
-                STRIP_REF_POST_GAIN: "Post-Trim / Clip Gain audio",
-            },
-            label="Detection Reference",
-            description="Whether Strip Threshold is evaluated against raw source peaks or post-Slot 1 Trim / Clip Gain peaks.",
-        ),
-        ParamSpec(
-            key="dawproject_strip_all_silent_policy", type=str, default=STRIP_ALL_SILENT_KEEP_WHOLE,
-            choices=[STRIP_ALL_SILENT_KEEP_WHOLE, STRIP_ALL_SILENT_SKIP_EMPTY],
-            choice_labels={
-                STRIP_ALL_SILENT_KEEP_WHOLE: "Keep whole clip untouched + warn",
-                STRIP_ALL_SILENT_SKIP_EMPTY: "Skip empty track (no clip placed)",
-            },
-            label="If Entire Track Is Below Threshold",
-            description="Safety behavior when every block of an opted-in track falls below Strip Threshold.",
-        ),
-    ]
+    return build_strip_silence_params("dawproject_strip_")
 
 
 def resolve_dawproject_group_strip_opt_in(group_name: str | None, session: SessionContext) -> bool:
@@ -359,6 +227,20 @@ def is_cubase_template_app(root: Any) -> bool:
         return False
     app_name = str(app_el.get("name") or "").strip().lower()
     return app_name.startswith("cubase") or app_name.startswith("nuendo")
+
+
+_FX_FOLDER_NAME_RE = re.compile(r"^(?:fx[\s_-]*|fx(?:rv|dly|mod)|reverb|delay|effects?)\b", re.IGNORECASE)
+
+
+def is_dawproject_fx_folder_name(name: str) -> bool:
+    """Return True for canonical FX folder names when Cubase flattens effect channels on export."""
+    clean = (name or "").strip()
+    if not clean:
+        return False
+    low = clean.lower()
+    if low in ("fx", "fxrv", "fxdly", "fxmod", "allfx"):
+        return True
+    return bool(_FX_FOLDER_NAME_RE.match(clean))
 
 
 def is_cubase_synthetic_io_folder(
@@ -472,6 +354,7 @@ class DawProjectMixerMap:
     master_channel_id: str | None
     donors: tuple[Vst3TrimDonor, ...]
     sample_rate: int
+    has_explicit_sample_rate: bool = True
 
 
 def dawproject_host_limits(
@@ -690,6 +573,71 @@ def _identify_master_channel_id(
     return candidates[0] if candidates else None
 
 
+def _is_active_builtin_equalizer(dev_el: Any) -> bool:
+    """Return True when a built-in DAWproject ``<Equalizer>`` actively alters audio (non-flat)."""
+    if not _xml_bool(dev_el.get("loaded"), True):
+        return False
+    en_el = dev_el.find("Enabled")
+    if en_el is not None and not _xml_bool(en_el.get("value"), True):
+        return False
+    for gain_tag in ("InputGain", "OutputGain"):
+        gel = dev_el.find(gain_tag)
+        if gel is not None:
+            try:
+                if abs(float(gel.get("value") or 0.0)) >= 0.05:
+                    return True
+            except ValueError:
+                pass
+    for band in dev_el.findall("Band"):
+        b_en = band.find("Enabled")
+        if b_en is not None and not _xml_bool(b_en.get("value"), True):
+            continue
+        b_type = (band.get("type") or "").strip().lower()
+        if b_type in ("highpass", "lowpass", "bandpass", "notch"):
+            return True
+        g_el = band.find("Gain")
+        if g_el is not None:
+            try:
+                if abs(float(g_el.get("value") or 0.0)) >= 0.05:
+                    return True
+            except ValueError:
+                pass
+    return False
+
+
+def _inspect_dawproject_slot1_device(
+    dev_el: Any | None,
+    donor: Vst3TrimDonor | None,
+) -> Slot1Inspection:
+    if dev_el is None:
+        return Slot1Inspection(status="empty")
+    tag = _local_tag(dev_el.tag)
+    dev_name = str(dev_el.get("deviceName") or dev_el.get("name") or tag)
+    dev_id = str(dev_el.get("deviceID") or "")
+    if donor is not None:
+        if donor.is_calibrated and donor.has_valid_state:
+            return Slot1Inspection(
+                status="supported_trim",
+                plugin_id=donor.plugin_id,
+                plugin_name=donor.plugin_name,
+                trim_info=donor.trim_info,
+            )
+        return Slot1Inspection(
+            status="unpatchable_trim",
+            plugin_id=donor.plugin_id,
+            plugin_name=donor.plugin_name,
+            detail_reason="missing, external, or uncalibrated .vstpreset state",
+        )
+    if tag == "Vst2Plugin":
+        return Slot1Inspection(
+            status="occupied_other",
+            plugin_id=dev_id,
+            plugin_name=dev_name,
+            detail_reason="legacy VST2 plugin; only VST3 Trim plugins are supported",
+        )
+    return Slot1Inspection(status="occupied_other", plugin_id=dev_id, plugin_name=dev_name)
+
+
 def _parse_channel_devices(
     ch_el: Any,
     read_member: Callable[[str], bytes | None],
@@ -697,34 +645,52 @@ def _parse_channel_devices(
     track_format: str,
     cid: str,
     idx: int,
-) -> tuple[tuple[MixerInsert, ...], Vst3TrimDonor | None]:
+) -> tuple[tuple[MixerInsert, ...], Vst3TrimDonor | None, Slot1Inspection]:
     devices_el = ch_el.find("Devices")
     if devices_el is None:
-        return (), None
+        return (), None, Slot1Inspection(status="empty")
     inserts: list[MixerInsert] = []
     donor: Vst3TrimDonor | None = None
+    first_plugin_el: Any | None = None
     device_elems = [el for el in devices_el if isinstance(getattr(el, "tag", None), str)]
-    for slot_i, dev_el in enumerate(device_elems):
-        dev_name = str(dev_el.get("deviceName") or dev_el.get("name") or _local_tag(dev_el.tag))
+    plug_slot_i = 0
+    for dev_el in device_elems:
+        tag = _local_tag(dev_el.tag)
+        if tag == "Equalizer":
+            if _is_active_builtin_equalizer(dev_el):
+                inserts.append(
+                    MixerInsert(
+                        slot_index=max(1, plug_slot_i + 1),
+                        plugin_name=str(dev_el.get("deviceName") or dev_el.get("name") or "EQ"),
+                        is_active=True,
+                        is_bypassed=False,
+                        plugin_identifier=str(dev_el.get("deviceID") or ""),
+                    )
+                )
+            continue
+        dev_name = str(dev_el.get("deviceName") or dev_el.get("name") or tag)
         dev_id = str(dev_el.get("deviceID") or "")
         loaded = _xml_bool(dev_el.get("loaded"), True)
         en_el = dev_el.find("Enabled")
         enabled = _xml_bool(en_el.get("value"), True) if en_el is not None else True
-        if slot_i == 0:
+        if plug_slot_i == 0:
+            first_plugin_el = dev_el
             donor = inspect_vst3_slot1_trim(
                 dev_el, read_member, track_format=track_format, source_channel_id=cid, source_index=idx,
             )
-        slot_bypassed = (not enabled) or (slot_i == 0 and donor is not None and donor.trim_info.is_bypassed)
+        slot_bypassed = (not enabled) or (plug_slot_i == 0 and donor is not None and donor.trim_info.is_bypassed)
         inserts.append(
             MixerInsert(
-                slot_index=slot_i,
+                slot_index=plug_slot_i,
                 plugin_name=dev_name,
                 is_active=loaded,
                 is_bypassed=slot_bypassed,
                 plugin_identifier=dev_id,
             )
         )
-    return tuple(inserts), donor
+        plug_slot_i += 1
+    insp = _inspect_dawproject_slot1_device(first_plugin_el, donor)
+    return tuple(inserts), donor, insp
 
 
 def _parse_channel_sends(ch_el: Any) -> tuple[MixerSend, ...]:
@@ -824,7 +790,8 @@ def _build_mixer_track_from_xml(
     if ttype is None:
         return None
     raw_name = (trk_el.get("name") if trk_el is not None else None) or ch_el.get("name") or cid
-    node_name = _unique_node_name(str(raw_name), used_names, "Bus" if trk_el is None else cid)
+    suffix = "Bus" if trk_el is None else ("Track" if ttype == "Audio" else cid)
+    node_name = _unique_node_name(str(raw_name), used_names, suffix)
     ch_count_s = ch_el.get("audioChannels")
     try:
         ch_count = int(ch_count_s) if ch_count_s is not None else 2
@@ -840,7 +807,7 @@ def _build_mixer_track_from_xml(
         in_bus = cid if ttype in ("RoutingFolder", "Aux") else None
         out_bus = dest or master_cid
     mute_el = ch_el.find("Mute")
-    inserts, donor = _parse_channel_devices(ch_el, reader, track_format=fmt, cid=cid, idx=idx)
+    inserts, donor, slot1_insp = _parse_channel_devices(ch_el, reader, track_format=fmt, cid=cid, idx=idx)
     track = MixerTrack(
         name=node_name,
         track_type=ttype,
@@ -859,6 +826,7 @@ def _build_mixer_track_from_xml(
         inserts=inserts,
         sends=_parse_channel_sends(ch_el),
         slot_a_trim=donor.trim_info if (donor is not None and apply_trim_gain and donor.is_calibrated) else None,
+        slot_a_inspection=slot1_insp if apply_trim_gain else None,
     )
     return track, donor
 
@@ -875,7 +843,8 @@ def dawproject_xml_to_mixer_session(
     reader = read_member or (lambda _p: None)
     raw_entries = _collect_raw_channels(root)
     master_cid = _identify_master_channel_id(raw_entries)
-    sample_rate = _detect_template_sample_rate(root)
+    explicit_sr = _detect_optional_template_sample_rate(root)
+    sample_rate = explicit_sr or 48000
 
     tracks: list[MixerTrack] = []
     donors: list[Vst3TrimDonor] = []
@@ -898,7 +867,7 @@ def dawproject_xml_to_mixer_session(
         node_by_ch_id[cid] = track.name
 
     donor_by_fmt: dict[str, Any] | None = None
-    if apply_trim_gain and (donors or pref != "auto"):
+    if apply_trim_gain:
         donor_by_fmt = {}
         for fmt in ("Mono", "Stereo"):
             chosen = resolve_vst3_trim_donor(
@@ -906,13 +875,25 @@ def dawproject_xml_to_mixer_session(
             )
             if chosen is not None:
                 donor_by_fmt[fmt] = chosen.trim_info
-        if not donor_by_fmt and pref == "auto":
-            donor_by_fmt = None
+    trim_policy = (
+        TrimPolicyConfig(
+            preferred_plugin_id=pref,
+            preferred_plugin_label=DAWPROJECT_TRIM_PLUGIN_LABELS.get(pref, pref),
+            slot_label="Slot 1",
+            next_slot_label="Slot 2",
+            pre_slot_a=False,
+            donor_by_format=donor_by_fmt or {},
+            auto_choice_label=DAWPROJECT_TRIM_PLUGIN_LABELS["auto"],
+        )
+        if apply_trim_gain
+        else None
+    )
 
     mixer = MixerSession(
         sample_rate=sample_rate,
         tracks=tuple(tracks),
-        donor_trim_by_format=donor_by_fmt,
+        donor_trim_by_format=donor_by_fmt or None,
+        trim_policy=trim_policy,
     )
     return DawProjectMixerMap(
         mixer=mixer,
@@ -921,6 +902,7 @@ def dawproject_xml_to_mixer_session(
         master_channel_id=master_cid,
         donors=tuple(donors),
         sample_rate=sample_rate,
+        has_explicit_sample_rate=explicit_sr is not None,
     )
 
 
@@ -1153,6 +1135,8 @@ def _load_dawproject_audit_snapshot(
                 root, _read_member, apply_trim_gain=True, preferred_trim_plugin=pref,
             )
             topo = _inspect_topology_from_root(root, mmap, path, preferred_trim_plugin=pref)
+            if cache_key is not None:
+                _warm_dawproject_topology_snapshot(root, path, _read_member, pref, cache_key)
     except (OSError, zipfile.BadZipFile, ET.ParseError, zlib.error, RuntimeError, NotImplementedError, ValueError) as exc:
         return None, f"Invalid DAWproject template: {exc}"
 
@@ -1171,6 +1155,21 @@ def _load_dawproject_audit_snapshot(
     return snap, None
 
 
+def _warm_dawproject_topology_snapshot(
+    root: ET.Element,
+    path: Path,
+    read_member: Callable[[str], bytes | None],
+    pref: str,
+    cache_key: tuple[tuple[str, int, int], str],
+) -> None:
+    """Populate the shared topology snapshot cache from an already-parsed DAWproject XML root."""
+    from .template_audit_cache import warm_topology_snapshot_from_parsed
+
+    warm_topology_snapshot_from_parsed(
+        "dawproject", "dawproject_topo", cache_key, root, path, read_member=read_member, trim_plugin=pref,
+    )
+
+
 def _audit_blank_dawproject(
     *,
     pref: str,
@@ -1179,15 +1178,11 @@ def _audit_blank_dawproject(
     apply_trim_gain: bool,
     track_channel_counts: tuple[int, ...],
 ) -> DawprojectTemplateAudit:
+    del mode, insert_track_trim, apply_trim_gain
     warnings: list[str] = []
-    has_cal = has_calibrated_vst3_trim_donor((), preferred_plugin_id=pref)
-    donor_name = DAWPROJECT_TRIM_PLUGIN_LABELS.get(pref) if (pref != "auto" and has_cal) else None
-    trim_mode_active = mode in (GAIN_MODE_TRIM_AND_FADER, GAIN_MODE_TRIM_UNITY)
-    if trim_mode_active and pref == "auto" and (insert_track_trim or apply_trim_gain):
-        warnings.append(
-            "Blank DAWproject has no template VST3 donor \u2014 Auto (Template) leaves leaf tracks at 0.0 dB "
-            "to preserve balance; select TrackControl/Protility or Clip Gain (Bitwig / spec)."
-        )
+    chosen = resolve_vst3_trim_donor((), "Stereo", require_calibrated=True, preferred_plugin_id=pref)
+    has_cal = chosen is not None
+    donor_name = chosen.plugin_name if chosen is not None else None
     multi_n = sum(1 for ch in track_channel_counts if ch > 2)
     if multi_n > 0:
         warnings.append(
@@ -1364,28 +1359,88 @@ def _collect_submix_dependents(
     return dep_nodes
 
 
+def _send_is_enabled(send_el: Any) -> bool:
+    en_el = send_el.find("Enable")
+    return _xml_bool(en_el.get("value"), True) if en_el is not None else True
+
+
+def _collect_xml_ids(elem: Any) -> set[str]:
+    return {eid for el in elem.iter() if (eid := (el.get("id") or "").strip())}
+
+
+def _is_vca_track_elem(elem: Any) -> bool:
+    if _is_folder_elem(elem):
+        return False
+    ch = elem.find("Channel")
+    return ch is not None and (ch.get("role") or "").strip().lower() == "vca"
+
+
 def _has_external_submix_refs(
     root: Any,
     ch_el: Any,
     dep_nodes: list[Any],
     all_removed_ids: set[str],
 ) -> bool:
+    if not all_removed_ids:
+        return False
     excluded = set(ch_el.iter())
     for dep in dep_nodes:
         excluded.update(dep.iter())
     for el in root.iter():
         if el in excluded:
             continue
-        is_vca_ch = (
-            _local_tag(getattr(el, "tag", "")) == "Channel"
-            and (el.get("role") or "").strip().lower() == "vca"
-        )
+        tag = _local_tag(getattr(el, "tag", ""))
+        is_vca_ch = tag == "Channel" and (el.get("role") or "").strip().lower() == "vca"
+        is_disabled_send = tag == "Send" and not _send_is_enabled(el)
         for attr in ("destination", "reference", "track", "parameter"):
-            if attr == "destination" and is_vca_ch:
+            if attr == "destination" and (is_vca_ch or is_disabled_send):
                 continue
             if el.get(attr) in all_removed_ids:
                 return True
     return False
+
+
+def _strip_dangling_disabled_sends(
+    root: Any,
+    dead_ids: set[str],
+    parent_map: dict[Any, Any],
+) -> None:
+    """Remove disabled ``<Send>`` elements referencing deleted IDs (plus any dependent automation)."""
+    if not dead_ids:
+        return
+    to_remove = [
+        el for el in root.iter()
+        if _local_tag(getattr(el, "tag", "")) == "Send"
+        and not _send_is_enabled(el)
+        and (el.get("destination") or "").strip() in dead_ids
+    ]
+    for snd in to_remove:
+        parent = parent_map.get(snd)
+        if parent is None:
+            continue
+        snd_ids = _collect_xml_ids(snd)
+        deps = _collect_submix_dependents(root, snd_ids, parent_map)
+        try:
+            parent.remove(snd)
+        except ValueError:
+            continue
+        _remove_xml_nodes_and_empty_scenes(deps, parent_map)
+
+
+def _collect_outgoing_destinations(elem: Any) -> set[str]:
+    dests: set[str] = set()
+    for ch in elem.iter("Channel"):
+        if (ch.get("role") or "").strip().lower() == "vca":
+            continue
+        dest = (ch.get("destination") or "").strip()
+        if dest:
+            dests.add(dest)
+    for snd in elem.iter("Send"):
+        if _send_is_enabled(snd):
+            sdest = (snd.get("destination") or "").strip()
+            if sdest:
+                dests.add(sdest)
+    return dests
 
 
 def _remove_xml_nodes_and_empty_scenes(nodes: list[Any], parent_map: dict[Any, Any]) -> None:
@@ -1410,11 +1465,27 @@ def _remove_xml_nodes_and_empty_scenes(nodes: list[Any], parent_map: dict[Any, A
                     pass
 
 
+def _iter_submix_candidates(structure: Any) -> list[tuple[Any, Any]]:
+    """Return ``(removable_elem, channel_elem)`` for standalone and track-wrapped submixes."""
+    out: list[tuple[Any, Any]] = [
+        (ch_el, ch_el)
+        for ch_el in list(structure.findall("Channel"))
+        if (ch_el.get("role") or "").strip().lower() == "submix"
+    ]
+    for trk_el in list(structure.iter("Track")):
+        if _is_folder_elem(trk_el) or trk_el.findall("Track"):
+            continue
+        ch_el = trk_el.find("Channel")
+        if ch_el is not None and (ch_el.get("role") or "").strip().lower() == "submix":
+            out.append((trk_el, ch_el))
+    return out
+
+
 def prune_orphaned_submix_channels_xml(
     root: Any,
     previously_fed_destinations: set[str],
 ) -> list[str]:
-    """Remove standalone ``<Structure><Channel role='submix'>`` buses orphaned by empty folder cleanup.
+    """Remove standalone and track-wrapped ``role='submix'`` buses orphaned by empty folder cleanup.
 
     Protects effect returns, master channels, channels referenced externally via
     ``@destination`` / ``@reference`` / ``@track`` / ``@parameter``, and channels never fed
@@ -1429,31 +1500,237 @@ def prune_orphaned_submix_channels_xml(
     while changed:
         changed = False
         parent_map = {child: parent for parent in root.iter() for child in parent}
-        for ch_el in list(structure.findall("Channel")):
+        for elem, ch_el in _iter_submix_candidates(structure):
+            parent = parent_map.get(elem)
             cid = (ch_el.get("id") or "").strip()
-            role = (ch_el.get("role") or "").strip().lower()
-            if not cid or role != "submix" or cid not in candidate_ids:
+            if parent is None or not cid or cid not in candidate_ids:
                 continue
-            subtree_ids = {el.get("id") for el in ch_el.iter() if el.get("id")}
+            subtree_ids = _collect_xml_ids(elem)
             dep_nodes = _collect_submix_dependents(root, subtree_ids, parent_map)
             all_removed_ids = set(subtree_ids)
             for dep in dep_nodes:
-                all_removed_ids.update(el.get("id") for el in dep.iter() if el.get("id"))
-            if _has_external_submix_refs(root, ch_el, dep_nodes, all_removed_ids):
+                all_removed_ids.update(_collect_xml_ids(dep))
+            if _has_external_submix_refs(root, elem, dep_nodes, all_removed_ids):
                 continue
-            dest = (ch_el.get("destination") or "").strip()
-            if dest:
-                candidate_ids.add(dest)
-            for snd in ch_el.findall(".//Send"):
-                sdest = (snd.get("destination") or "").strip()
-                if sdest:
-                    candidate_ids.add(sdest)
-            name = ch_el.get("name") or cid
-            structure.remove(ch_el)
+            candidate_ids.update(_collect_outgoing_destinations(elem))
+            name = (elem.get("name") if elem is not ch_el else None) or ch_el.get("name") or cid
+            parent.remove(elem)
             _remove_xml_nodes_and_empty_scenes(dep_nodes, parent_map)
+            _strip_dangling_disabled_sends(root, all_removed_ids, parent_map)
             removed_names.append(str(name))
             changed = True
     return removed_names
+
+
+@dataclass(frozen=True, slots=True)
+class _DawprojectFxPruneCtx:
+    is_cubase_app: bool
+    has_top_effects: bool
+    effect_dest_cids: frozenset[str]
+
+
+def _build_fx_prune_ctx(root: Any, structure: Any) -> _DawprojectFxPruneCtx:
+    has_top_fx = any((ch.get("role") or "").strip().lower() == "effect" for ch in structure.findall("Channel"))
+    fx_dests = frozenset(
+        dest for ch in structure.iter("Channel")
+        if (ch.get("role") or "").strip().lower() == "effect" and (dest := (ch.get("destination") or "").strip())
+    )
+    return _DawprojectFxPruneCtx(is_cubase_template_app(root), has_top_fx, fx_dests)
+
+
+def _is_protected_fx_folder(elem: Any, fx_ctx: _DawprojectFxPruneCtx) -> bool:
+    for ch in elem.iter("Channel"):
+        if (ch.get("role") or "").strip().lower() == "effect":
+            return True
+    own_ch = elem.find("Channel")
+    own_cid = (own_ch.get("id") or "").strip() if own_ch is not None else ""
+    if own_cid and own_cid in fx_ctx.effect_dest_cids:
+        return True
+    return (
+        fx_ctx.is_cubase_app
+        and fx_ctx.has_top_effects
+        and not elem.findall("Track")
+        and is_dawproject_fx_folder_name(str(elem.get("name") or ""))
+    )
+
+
+def _is_prunable_vca_only_folder_xml(
+    elem: Any,
+    child_tracks: list[Any],
+    other_folder_names: set[str],
+    *,
+    surviving_ids: set[str],
+    protected_organizers: set[Any],
+) -> bool:
+    if not child_tracks:
+        return True
+    if elem in protected_organizers:
+        return False
+    if elem.find("Channel") is None:
+        if len(child_tracks) > 1:
+            return False
+        subtree_ids = _collect_xml_ids(elem)
+        for vca in child_tracks:
+            ch = vca.find("Channel")
+            dest = (ch.get("destination") or "").strip() if ch is not None else ""
+            if dest and dest in surviving_ids and dest not in subtree_ids:
+                return False
+    folder_low = (elem.get("name") or "").strip().lower()
+    for vca in child_tracks:
+        vlow = (vca.get("name") or "").strip().lower()
+        for other in other_folder_names:
+            if other and other != folder_low and vlow in (f"{other}-vca", f"{other} vca", f"{other}_vca"):
+                return False
+    return True
+
+
+def _prune_empty_folders_xml(
+    root: Any,
+    fx_ctx: _DawprojectFxPruneCtx,
+    protected_organizers: set[Any],
+    populated_folder_ids: frozenset[str],
+) -> tuple[list[str], set[str]]:
+    structure = root.find("Structure")
+    if structure is None:
+        return [], set()
+    removed_names: list[str] = []
+    removed_dests: set[str] = set()
+    changed = True
+    while changed:
+        changed = False
+        parent_map = {child: parent for parent in root.iter() for child in parent}
+        all_folders = [el for el in structure.iter("Track") if el in parent_map and _is_folder_elem(el)]
+        surviving_ids = _collect_xml_ids(structure)
+        for elem in reversed(all_folders):
+            parent = parent_map.get(elem)
+            if parent is None:
+                continue
+            if (elem.get("id") or "").strip() in populated_folder_ids or _is_protected_fx_folder(elem, fx_ctx):
+                continue
+            child_tracks = elem.findall("Track")
+            if any(not _is_vca_track_elem(c) for c in child_tracks):
+                continue
+            other_names = {(f.get("name") or "").strip().lower() for f in all_folders if f is not elem and f in parent_map}
+            if not _is_prunable_vca_only_folder_xml(
+                elem, child_tracks, other_names, surviving_ids=surviving_ids, protected_organizers=protected_organizers,
+            ):
+                continue
+            subtree_ids = _collect_xml_ids(elem)
+            dep_nodes = _collect_submix_dependents(root, subtree_ids, parent_map)
+            all_removed = set(subtree_ids)
+            for dep in dep_nodes:
+                all_removed.update(_collect_xml_ids(dep))
+            if _has_external_submix_refs(root, elem, dep_nodes, all_removed):
+                continue
+            removed_dests.update(_collect_outgoing_destinations(elem))
+            parent.remove(elem)
+            del parent_map[elem]
+            _remove_xml_nodes_and_empty_scenes(dep_nodes, parent_map)
+            _strip_dangling_disabled_sends(root, all_removed, parent_map)
+            surviving_ids -= subtree_ids
+            removed_names.append(str(elem.get("name") or elem.get("id") or "(unnamed)"))
+            changed = True
+    return removed_names, removed_dests
+
+
+def _prune_orphaned_vcas_xml(root: Any, removed_channel_ids: set[str]) -> list[str]:
+    structure = root.find("Structure")
+    if structure is None or not removed_channel_ids:
+        return []
+    dead_ids = set(removed_channel_ids)
+    removed_names: list[str] = []
+    changed = True
+    while changed:
+        changed = False
+        parent_map = {child: parent for parent in root.iter() for child in parent}
+        candidates: list[tuple[Any, Any]] = [
+            (trk, trk.find("Channel"))
+            for trk in list(structure.iter("Track"))
+            if trk in parent_map and _is_vca_track_elem(trk)
+        ] + [
+            (ch, ch)
+            for ch in list(structure.findall("Channel"))
+            if ch in parent_map and (ch.get("role") or "").strip().lower() == "vca"
+        ]
+        for elem, ch in candidates:
+            parent = parent_map.get(elem)
+            if parent is None or ch is None:
+                continue
+            dest = (ch.get("destination") or "").strip()
+            if not dest or dest not in dead_ids:
+                continue
+            subtree_ids = _collect_xml_ids(elem)
+            dep_nodes = _collect_submix_dependents(root, subtree_ids, parent_map)
+            all_removed = set(subtree_ids)
+            for dep in dep_nodes:
+                all_removed.update(_collect_xml_ids(dep))
+            if _has_external_submix_refs(root, elem, dep_nodes, all_removed):
+                ch.attrib.pop("destination", None)
+                continue
+            parent.remove(elem)
+            del parent_map[elem]
+            _remove_xml_nodes_and_empty_scenes(dep_nodes, parent_map)
+            dead_ids.update(all_removed)
+            removed_names.append(str(elem.get("name") or elem.get("id") or "(unnamed)"))
+            changed = True
+    for ch in structure.iter("Channel"):
+        if (ch.get("role") or "").strip().lower() == "vca" and (ch.get("destination") or "").strip() in dead_ids:
+            ch.attrib.pop("destination", None)
+    return removed_names
+
+
+def prune_dawproject_orphans_xml(
+    root: Any,
+    *,
+    remove_unused_buses: bool = True,
+    populated_folder_ids: set[str] | None = None,
+) -> tuple[list[str], list[str], list[str]]:
+    """Iteratively prune empty folders, orphaned submix buses, and dead VCA tracks to a fixed point.
+
+    When *remove_unused_buses* is ``False``, no folders, buses, or VCAs are pruned.
+    Preserves template FX folders (including Cubase-flattened FX folders) and FX return buses.
+    Works identically on both ``xml.etree.ElementTree`` and ``lxml.etree`` element trees.
+    """
+    structure = root.find("Structure")
+    if structure is None or not remove_unused_buses:
+        return [], [], []
+    fx_ctx = _build_fx_prune_ctx(root, structure)
+    pop_fids = frozenset(populated_folder_ids or ())
+    removed_folders: list[str] = []
+    removed_buses: list[str] = []
+    removed_vcas: list[str] = []
+    protected_organizers: set[Any] = set()
+    all_removed_ids: set[str] = set()
+    all_removed_dests: set[str] = set()
+    first_pass = True
+    changed = True
+    while changed:
+        changed = False
+        ids_before = _collect_xml_ids(root)
+        rf, r_dests = _prune_empty_folders_xml(root, fx_ctx, protected_organizers, pop_fids)
+        if first_pass:
+            protected_organizers = {
+                el for el in structure.iter("Track")
+                if _is_folder_elem(el) and el.findall("Track") and all(_is_vca_track_elem(c) for c in el.findall("Track"))
+            }
+            first_pass = False
+        if rf:
+            removed_folders.extend(rf)
+            all_removed_dests.update(r_dests)
+            changed = True
+        if all_removed_dests:
+            rb = prune_orphaned_submix_channels_xml(root, all_removed_dests)
+            if rb:
+                removed_buses.extend(rb)
+                changed = True
+        ids_after = _collect_xml_ids(root)
+        all_removed_ids |= (ids_before - ids_after)
+        rv = _prune_orphaned_vcas_xml(root, all_removed_ids)
+        if rv:
+            removed_vcas.extend(rv)
+            all_removed_ids |= (ids_after - _collect_xml_ids(root))
+            changed = True
+    return removed_folders, removed_buses, removed_vcas
 
 
 def _load_preview_leaf(
@@ -1555,10 +1832,19 @@ def _inject_virtual_preview_leaves(
         leaf_entries[vname.lower()] = (track, plan)
         leaf_gains[vname] = (plan.clip_gain_db, plan.fader_db, plan.baked_gain_db, plan.trim_gain_db)
 
+    eff_sr = mmap.mixer.sample_rate
+    if not mmap.has_explicit_sample_rate:
+        first_sr = next(
+            (int(tc.samplerate) for tc, _pl in leaf_entries.values() if tc.samplerate and tc.samplerate > 0),
+            0,
+        )
+        if first_sr > 0:
+            eff_sr = first_sr
     combined = MixerSession(
-        sample_rate=mmap.mixer.sample_rate,
+        sample_rate=eff_sr,
         tracks=mmap.mixer.tracks + tuple(extra_tracks),
         donor_trim_by_format=mmap.mixer.donor_trim_by_format,
+        trim_policy=mmap.mixer.trim_policy,
     )
     return combined, leaf_entries, leaf_gains
 
@@ -1611,6 +1897,8 @@ def _load_preview_dawproject(
     is_blank_project: bool,
     apply_trim_gain: bool,
     preferred_trim_plugin: str,
+    remove_unused_buses: bool = True,
+    populated_folder_ids: set[str] | None = None,
 ) -> tuple[DawProjectMixerMap, DawProjectTopologySummary]:
     if is_blank_project:
         from .dawproject_blank import build_blank_dawproject_bytes
@@ -1618,6 +1906,10 @@ def _load_preview_dawproject(
         raw = build_blank_dawproject_bytes(session, folders)
         with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
             root = ET.fromstring(read_dawproject_project_xml(zf))
+            if remove_unused_buses and populated_folder_ids:
+                prune_dawproject_orphans_xml(
+                    root, remove_unused_buses=True, populated_folder_ids=populated_folder_ids,
+                )
             mmap = dawproject_xml_to_mixer_session(
                 root, lambda _rel: None, apply_trim_gain=apply_trim_gain, preferred_trim_plugin=preferred_trim_plugin,
             )
@@ -1628,6 +1920,10 @@ def _load_preview_dawproject(
     path = Path(template_path)
     with zipfile.ZipFile(path, "r") as zf:
         root = ET.fromstring(read_dawproject_project_xml(zf))
+        if remove_unused_buses and populated_folder_ids:
+            prune_dawproject_orphans_xml(
+                root, remove_unused_buses=True, populated_folder_ids=populated_folder_ids,
+            )
         names_lc = {m.replace("\\", "/").lower(): m for m in zf.namelist()}
 
         def _read_member(rel: str) -> bytes | None:
@@ -1638,6 +1934,75 @@ def _load_preview_dawproject(
             root, _read_member, apply_trim_gain=apply_trim_gain, preferred_trim_plugin=preferred_trim_plugin,
         )
     return mmap, _inspect_topology_from_root(root, mmap, path, preferred_trim_plugin=preferred_trim_plugin)
+
+
+def run_dawproject_signal_flow(
+    mixer: MixerSession,
+    donors: tuple[Vst3TrimDonor, ...],
+    session: SessionContext,
+    leaf_entries: Mapping[str, tuple[TrackContext, TrackStagingPlan]],
+    leaf_gains: Mapping[str, tuple[float, float, float, float]],
+    *,
+    gain_mode: str = GAIN_MODE_TRIM_AND_FADER,
+    insert_track_trim: bool = True,
+    trim_plugin: str = "auto",
+    apply_trim_gain: bool = True,
+    stage_bus_faders: bool = True,
+    pan_law_db: float = -3.0,
+    fader_ceiling_db: float = 6.0,
+    strict_slot_a: bool = False,
+    leaf_loader: Callable[[str], LeafAudioInput | None] | None = None,
+    bus_fader_overrides: Mapping[str, float] | None = None,
+    bus_outlier_overrides: Mapping[str, bool] | None = None,
+    progress_cb: Callable[[int, int, str], None] | None = None,
+    cancel_cb: Callable[[], bool] | None = None,
+) -> SignalFlowGraph:
+    """Shared DAWproject signal-flow solver entry point used by both preview and export."""
+    pref = normalize_dawproject_trim_plugin(trim_plugin)
+    gs_mode = session.effective_gain_staging_mode()
+    eff_mode = resolve_effective_gain_mode(
+        gain_mode, gain_staging_mode=gs_mode, default_method=TRACK_GAIN_METHOD_TRIM,
+    )
+    eff_insert_trim = bool(insert_track_trim) and eff_mode in (GAIN_MODE_TRIM_AND_FADER, GAIN_MODE_TRIM_UNITY)
+    cal_bounds = (
+        calibrated_vst3_donor_bounds(donors, preferred_plugin_id=pref)
+        if (apply_trim_gain and eff_insert_trim)
+        else {}
+    )
+    st_bounds = cal_bounds.get("Stereo") or next(iter(cal_bounds.values()), None)
+    lt_min, lt_max = st_bounds if st_bounds is not None else (None, None)
+    limits = dawproject_host_limits(fader_ceiling_db, leaf_trim_min_db=lt_min, leaf_trim_max_db=lt_max)
+    eff_stage_buses = bool(stage_bus_faders and session.gain_staging_enabled)
+    uses_trim = eff_mode in (GAIN_MODE_TRIM_AND_FADER, GAIN_MODE_TRIM_UNITY)
+    from ..signal_flow import build_session_leaf_metadata, extract_session_phase3_specs
+
+    leaf_tracks = {k: tc for k, (tc, _pl) in leaf_entries.items()}
+    leaf_meta, anchor_leaf = build_session_leaf_metadata(session, leaf_tracks, uses_trim=uses_trim)
+    stem_taps, strict_groups, dry_null_specs = extract_session_phase3_specs(session)
+    has_trim_conv = (
+        apply_trim_gain and eff_insert_trim and eff_mode == GAIN_MODE_TRIM_AND_FADER
+        and has_calibrated_vst3_trim_donor(donors, preferred_plugin_id=pref)
+    )
+    allow_convergence = (eff_mode == GAIN_MODE_CLIP_AND_FADER or has_trim_conv) and any(
+        m.get("has_intrinsic") for m in leaf_meta.values()
+    )
+    leaf_sigs = leaf_file_signatures_from_entries(leaf_entries)
+    leaf_filepaths = {k: pl.filepath for k, (_tc, pl) in leaf_entries.items() if pl.filepath} if leaf_sigs is not None else {}
+    return build_signal_flow(
+        mixer, None, dict(session.config),
+        host_limits=limits, pan_law_db=pan_law_db, stage_bus_faders=eff_stage_buses,
+        attenuate_only=signal_flow_attenuate_only(eff_mode, gain_staging_mode=gs_mode),
+        strict_slot_a=strict_slot_a, allow_leaf_convergence=allow_convergence,
+        leaf_loader=leaf_loader, leaf_gains=dict(leaf_gains),
+        leaf_file_signatures=leaf_sigs,
+        leaf_filepaths=leaf_filepaths,
+        bus_fader_overrides=bus_fader_overrides, bus_outlier_overrides=bus_outlier_overrides,
+        leaf_metadata=leaf_meta, named_anchor_leaf=anchor_leaf,
+        stem_print_taps=stem_taps or None,
+        strict_groups=strict_groups or None,
+        dry_null_specs=dry_null_specs or None,
+        progress_cb=progress_cb, cancel_cb=cancel_cb,
+    )
 
 
 def preview_dawproject_signal_flow(
@@ -1654,17 +2019,22 @@ def preview_dawproject_signal_flow(
     pan_law_db: float = -3.0,
     fader_ceiling_db: float = 6.0,
     is_blank_project: bool = False,
+    remove_unused_buses: bool = True,
     bus_fader_overrides: Mapping[str, float] | None = None,
+    bus_outlier_overrides: Mapping[str, bool] | None = None,
     progress_cb: Callable[[int, int, str], None] | None = None,
     cancel_cb: Callable[[], bool] | None = None,
 ) -> SignalFlowGraph:
     """Compute an offline annotated DAWproject signal-flow preview from a ``.dawproject`` or blank session."""
     pref = normalize_dawproject_trim_plugin(trim_plugin)
+    pop_fids = {str(fid) for fid in assignments.values() if fid}
     mmap, topo = _load_preview_dawproject(
         template_path, session, folders,
         is_blank_project=is_blank_project,
         apply_trim_gain=apply_trim_gain,
         preferred_trim_plugin=pref,
+        remove_unused_buses=remove_unused_buses,
+        populated_folder_ids=pop_fids,
     )
     gs_mode = session.effective_gain_staging_mode()
     eff_mode = resolve_effective_gain_mode(
@@ -1675,7 +2045,6 @@ def preview_dawproject_signal_flow(
     st_bounds = cal_bounds.get("Stereo") or next(iter(cal_bounds.values()), None)
     lt_min, lt_max = st_bounds if st_bounds is not None else (None, None)
 
-    eff_stage_buses = bool(stage_bus_faders and session.gain_staging_enabled)
     excluded: dict[str, str] = {}
     mixer, leaf_entries, leaf_gains = _inject_virtual_preview_leaves(
         mmap, topo, session, assignments, folders,
@@ -1686,22 +2055,13 @@ def preview_dawproject_signal_flow(
         ),
         excluded,
     )
-    limits = dawproject_host_limits(fader_ceiling_db, leaf_trim_min_db=lt_min, leaf_trim_max_db=lt_max)
-    attenuate_only = signal_flow_attenuate_only(eff_mode, gain_staging_mode=gs_mode)
-    allow_convergence = eff_stage_buses and (
-        eff_mode == GAIN_MODE_CLIP_AND_FADER
-        or (
-            apply_trim_gain and eff_insert_trim and eff_mode == GAIN_MODE_TRIM_AND_FADER
-            and has_calibrated_vst3_trim_donor(mmap.donors, preferred_plugin_id=pref)
-        )
-    )
-    graph = build_signal_flow(
-        mixer, None, dict(session.config),
-        host_limits=limits, pan_law_db=pan_law_db,
-        stage_bus_faders=eff_stage_buses, attenuate_only=attenuate_only,
-        strict_slot_a=False, allow_leaf_convergence=allow_convergence,
+    graph = run_dawproject_signal_flow(
+        mixer, mmap.donors, session, leaf_entries, leaf_gains,
+        gain_mode=gain_mode, insert_track_trim=insert_track_trim, trim_plugin=pref,
+        apply_trim_gain=apply_trim_gain, stage_bus_faders=stage_bus_faders,
+        pan_law_db=pan_law_db, fader_ceiling_db=fader_ceiling_db, strict_slot_a=False,
         leaf_loader=lambda name: _load_preview_leaf(name, leaf_entries, excluded),
-        leaf_gains=leaf_gains, bus_fader_overrides=bus_fader_overrides,
+        bus_fader_overrides=bus_fader_overrides, bus_outlier_overrides=bus_outlier_overrides,
         progress_cb=progress_cb, cancel_cb=cancel_cb,
     )
     graph.excluded_tracks = excluded

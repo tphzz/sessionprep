@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 import logging
 import os
@@ -31,25 +31,27 @@ from ..signal_flow import (
     GAIN_MODE_CLIP_UNITY,
     GAIN_MODE_NONE,
     TRACK_GAIN_METHOD_CLIP,
+    build_session_leaf_metadata,
+    extract_session_phase3_specs,
+    leaf_file_signatures_from_entries,
     resolve_effective_gain_mode,
     resolve_track_staging,
     signal_flow_attenuate_only,
     protools_host_limits,
 )
 from ..strip_silence import (
-    STRIP_ALL_SILENT_KEEP_WHOLE,
-    STRIP_ALL_SILENT_SKIP_EMPTY,
-    STRIP_REF_POST_GAIN,
-    STRIP_REF_RAW,
-    STRIP_SCOPE_ALL_TRACKS,
-    STRIP_SCOPE_GROUP_OPT_IN,
-    STRIP_SCOPE_OFF,
     ResolvedTrackStrip,
     StripSilenceParams,
+    build_strip_silence_params,
     default_group_strip_silence,
     resolve_track_strip_decision,
 )
 from . import ptsl_helpers as ptslh
+from .config_specs import (
+    PROTOOLS_TRIM_PLUGIN_LABELS as PROTOOLS_TRIM_PLUGIN_LABELS,
+    VALID_PROTOOLS_TRIM_PLUGINS as VALID_PROTOOLS_TRIM_PLUGINS,
+    protools_ptx_config_params,
+)
 
 log = logging.getLogger(__name__)
 _PTX_MAGIC = b"\x030010111100101011"
@@ -60,21 +62,16 @@ VALID_GAIN_MODES = (
     GAIN_MODE_NONE,
 )
 
-VALID_PROTOOLS_TRIM_PLUGINS = ("auto", "trim", "trackcontrol", "protility")
-PROTOOLS_TRIM_PLUGIN_LABELS: dict[str, str] = {
-    "auto": "Auto (Template / Avid Trim)",
-    "trim": "Avid Trim",
-    "trackcontrol": "DMG Audio TrackControl",
-    "protility": "Process.Audio Protility",
-}
-
-
 def resolve_protools_trim_availability(
     trim_plugin: str,
     *,
     aax_availability: AaxTrimAvailability | None = None,
 ) -> tuple[str, bool, AaxTrimAvailability | None, str | None]:
-    """Validate *trim_plugin* against local AAX cache; return ``(pid, allow_synthesis, avail, warning)``."""
+    """Normalize *trim_plugin* and optionally report an advisory AAX cache note.
+
+    Always returns ``allow_synthesis=True`` so configured plugins are instantiated
+    directly without blocking on local plugin-cache discovery.
+    """
     pid = (trim_plugin or "auto").strip().lower()
     if pid not in VALID_PROTOOLS_TRIM_PLUGINS:
         pid = "auto"
@@ -85,139 +82,20 @@ def resolve_protools_trim_availability(
         return pid, True, avail, None
     label = PROTOOLS_TRIM_PLUGIN_LABELS.get(pid, pid)
     warning = (
-        f"Selected Pro Tools gain insert '{label}' was not found in the local AAX plugin cache; "
-        "skipping donor-free Slot A auto-insertion."
+        f"Selected Pro Tools Pre-Insert Trim '{label}' was not found in the local AAX plugin cache; "
+        "instantiating configured plugin anyway (ensure it is installed on the Pro Tools workstation)."
     )
-    return pid, False, avail, warning
+    return pid, True, avail, warning
 
 
 def ptx_config_params() -> list[ParamSpec]:
     """Return Pro Tools ``.ptx`` routing, clip-gain, VCA grouping, and bus-staging parameters."""
-    return [
-        ParamSpec(
-            key="protools_auto_route_folders", type=bool, default=True,
-            label="Auto-route Tracks to Folder Bus",
-            description="Route each inserted audio track's Main Output to its parent Routing Folder's input bus.",
-        ),
-        ParamSpec(
-            key="protools_trim_plugin", type=str, default="auto",
-            choices=list(VALID_PROTOOLS_TRIM_PLUGINS),
-            choice_labels=dict(PROTOOLS_TRIM_PLUGIN_LABELS),
-            label="Gain Insert Plugin (Slot A)",
-            description=(
-                "Preferred Slot A gain-trim plugin auto-inserted on busses when needed. "
-                "Auto prefers the template's donor and falls back to stock Avid Trim; "
-                "third-party choices are cross-validated against the local AAX plugin cache."
-            ),
-        ),
-        ParamSpec(
-            key="protools_auto_group_folders", type=bool, default=True,
-            label="Auto-group Folder Tracks",
-            description="Create or update a Pro Tools group for the inserted audio tracks inside each folder.",
-        ),
-        ParamSpec(
-            key="protools_link_template_vcas", type=bool, default=True,
-            label="Link Groups to Template VCAs",
-            description="Automatically wire each folder's Pro Tools group to its matching template VCA master.",
-        ),
-        ParamSpec(
-            key="protools_group_type", type=str, default="Mix/Edit",
-            choices=["Mix/Edit", "Mix", "Edit"],
-            label="Pro Tools Group Type",
-            description="Group type created for populated folders.",
-        ),
-        ParamSpec(
-            key="protools_stage_bus_faders", type=bool, default=True,
-            label="Stage Folder & Subgroup Bus Faders",
-            description=(
-                "Reconstruct the template signal-flow DAG, sum adjusted audio tracks, and pre-set "
-                "Routing Folder and multi-input subgroup/stem Aux faders."
-            ),
-        ),
-        ParamSpec(
-            key="protools_pan_law_db", type=float, default=-3.0, min=-6.0, max=0.0,
-            label="Signal-Flow Pan Law (dB)",
-            description=(
-                "Fallback Pro Tools pan depth used when summing mono/panned tracks through the signal-flow "
-                "DAG (offline .ptx/.ptxt templates honor the session's declared Pan Depth automatically)."
-            ),
-        ),
-        ParamSpec(
-            key="protools_remove_unused_aux_tracks", type=bool, default=True,
-            label="Remove Orphaned Downstream Aux Busses",
-            description=(
-                "Automatically delete template Aux busses that have no surviving upstream tracks or "
-                "sends feeding them after empty folder cleanup."
-            ),
-        ),
-    ]
+    return protools_ptx_config_params()
 
 
 def strip_silence_config_params() -> list[ParamSpec]:
     """Return conservative Pro Tools Strip Silence (non-destructive subclip) parameters."""
-    return [
-        ParamSpec(
-            key="protools_strip_scope", type=str, default=STRIP_SCOPE_GROUP_OPT_IN,
-            choices=[STRIP_SCOPE_OFF, STRIP_SCOPE_GROUP_OPT_IN, STRIP_SCOPE_ALL_TRACKS],
-            choice_labels={
-                STRIP_SCOPE_OFF: "Off (disabled globally)",
-                STRIP_SCOPE_GROUP_OPT_IN: "Opt-in by group (per-track override)",
-                STRIP_SCOPE_ALL_TRACKS: "All audio tracks (per-track override)",
-            },
-            label="Strip Silence Scope",
-            description="Controls which audio tracks receive non-destructive Strip Silence subclip placement.",
-        ),
-        ParamSpec(
-            key="protools_strip_threshold_db", type=float, default=-60.0, min=-96.0, max=-6.0,
-            widget_hint="slider",
-            label="Strip Threshold (dB)",
-            description="Peak level below which audio is treated as silence when creating non-destructive subclips.",
-        ),
-        ParamSpec(
-            key="protools_strip_min_duration_ms", type=int, default=1500, min=10, max=10000,
-            widget_hint="slider",
-            label="Min Strip Duration (ms)",
-            description="Minimum silent gap duration between active phrases before splitting into separate subclips.",
-        ),
-        ParamSpec(
-            key="protools_strip_start_pad_ms", type=int, default=25, min=0, max=2000,
-            widget_hint="slider",
-            label="Clip Start Pad (ms)",
-            description="Pre-roll margin added before each detected audio onset to preserve breath and attack transients.",
-        ),
-        ParamSpec(
-            key="protools_strip_end_pad_ms", type=int, default=100, min=0, max=5000,
-            widget_hint="slider",
-            label="Clip End Pad (ms)",
-            description="Release margin added after each active phrase to protect natural decay and room tails.",
-        ),
-        ParamSpec(
-            key="protools_strip_micro_fade_ms", type=float, default=3.0, min=0.0, max=50.0,
-            widget_hint="slider",
-            label="Boundary Micro-Fade (ms)",
-            description="Non-overlapping fade-in/fade-out length written on internal Strip Silence cut edges (0 disables).",
-        ),
-        ParamSpec(
-            key="protools_strip_detection_ref", type=str, default=STRIP_REF_RAW,
-            choices=[STRIP_REF_RAW, STRIP_REF_POST_GAIN],
-            choice_labels={
-                STRIP_REF_RAW: "Raw source audio (pre-Clip Gain)",
-                STRIP_REF_POST_GAIN: "Post-Clip Gain audio",
-            },
-            label="Detection Reference",
-            description="Whether Strip Threshold is evaluated against raw source peaks or post-Clip Gain peaks.",
-        ),
-        ParamSpec(
-            key="protools_strip_all_silent_policy", type=str, default=STRIP_ALL_SILENT_KEEP_WHOLE,
-            choices=[STRIP_ALL_SILENT_KEEP_WHOLE, STRIP_ALL_SILENT_SKIP_EMPTY],
-            choice_labels={
-                STRIP_ALL_SILENT_KEEP_WHOLE: "Keep whole clip untouched + warn",
-                STRIP_ALL_SILENT_SKIP_EMPTY: "Skip empty track (no clip placed)",
-            },
-            label="If Entire Track Is Below Threshold",
-            description="Safety behavior when every block of an opted-in track falls below Strip Threshold.",
-        ),
-    ]
+    return build_strip_silence_params("protools_strip_")
 
 
 def resolve_group_strip_opt_in(group_name: str | None, session: SessionContext) -> bool:
@@ -926,6 +804,7 @@ def apply_post_close_ptx_patches(
     clip_gains_db: dict[str, float] | None = None,
     slot_a_trims_db: dict[str, float] | None = None,
     slot_a_trim_plugin: str = "auto",
+    replace_slot_a_trim_tracks: Sequence[str] | None = None,
     allow_donorless_trim_synthesis: bool = True,
     track_volumes_db: dict[str, float] | None = None,
     group_actions: list[FolderGroupAction] | None = None,
@@ -940,10 +819,13 @@ def apply_post_close_ptx_patches(
             builder.clear_track_inputs(clear_input_tracks)
         if clip_gains_db:
             builder.set_clip_gains(clip_gains_db, skip_empty_tracks=True)
+        for rep_track in (replace_slot_a_trim_tracks or ()):
+            builder.remove_insert(rep_track, "A")
         if slot_a_trims_db:
             builder.set_slot_a_trim_gains(
                 slot_a_trims_db,
                 activate_if_inactive=True,
+                unbypass_if_bypassed=True,
                 preferred_plugin_id=slot_a_trim_plugin,
                 allow_donorless_synthesis=allow_donorless_trim_synthesis,
             )
@@ -1022,19 +904,97 @@ def _apply_group_actions_in_memory(raw_ptx: bytes, group_actions: list[FolderGro
     return PtxSession.from_bytes(patched)
 
 
+def run_protools_signal_flow(
+    ptx: PtxSession,
+    session: SessionContext,
+    leaf_entries: Mapping[str, tuple[TrackContext, ProToolsTrackStaging]],
+    leaf_gains: Mapping[str, tuple[float, ...]],
+    *,
+    stage_bus_faders: bool = True,
+    pan_law_db: float = -3.0,
+    fader_ceiling_db: float = 12.0,
+    strict_slot_a: bool = False,
+    allow_missing_donor: bool = False,
+    leaf_loader: Callable[[str], LeafAudioInput | None] | None = None,
+    bus_fader_overrides: Mapping[str, float] | None = None,
+    bus_outlier_overrides: Mapping[str, bool] | None = None,
+    preferred_trim_plugin: str = "auto",
+    allow_donorless_synthesis: bool = False,
+    aax_availability: AaxTrimAvailability | None = None,
+    progress_cb: Callable[[int, int, str], None] | None = None,
+    cancel_cb: Callable[[], bool] | None = None,
+) -> SignalFlowGraph:
+    """Shared Pro Tools signal-flow solver entry point for preview, offline plan, and PTSL post-close."""
+    sf_cfg = {**session.config, "protools_pan_law_db": pan_law_db}
+    gs_mode = session.effective_gain_staging_mode()
+    eff_mode = resolve_effective_gain_mode(
+        TRACK_GAIN_METHOD_CLIP, gain_staging_mode=gs_mode, default_method=TRACK_GAIN_METHOD_CLIP,
+    )
+    eff_stage_buses = bool(stage_bus_faders and session.gain_staging_enabled)
+    leaf_tracks = {k: tc for k, (tc, _st) in leaf_entries.items()}
+    leaf_meta, anchor_leaf = build_session_leaf_metadata(session, leaf_tracks, uses_trim=False)
+    stem_taps, strict_groups, dry_null_specs = extract_session_phase3_specs(session)
+    leaf_sigs = leaf_file_signatures_from_entries(leaf_entries)
+    leaf_filepaths = (
+        {k: st.filepath for k, (_tc, st) in leaf_entries.items() if st.filepath}
+        if leaf_sigs is not None
+        else {}
+    )
+    loader = leaf_loader or (
+        lambda name: _load_leaf_audio_input(*leaf_entries[name.lower()]) if name.lower() in leaf_entries else None
+    )
+    return build_annotated_signal_flow(
+        ptx, None, sf_cfg,
+        stage_bus_faders=eff_stage_buses,
+        attenuate_only=signal_flow_attenuate_only(eff_mode, gain_staging_mode=gs_mode),
+        strict_slot_a=strict_slot_a,
+        allow_missing_donor=allow_missing_donor,
+        allow_leaf_convergence=(eff_mode == GAIN_MODE_CLIP_AND_FADER),
+        leaf_loader=loader,
+        leaf_gains=dict(leaf_gains),
+        leaf_file_signatures=leaf_sigs,
+        leaf_filepaths=leaf_filepaths,
+        bus_fader_overrides=bus_fader_overrides,
+        bus_outlier_overrides=bus_outlier_overrides,
+        leaf_metadata=leaf_meta,
+        named_anchor_leaf=anchor_leaf,
+        stem_print_taps=stem_taps or None,
+        strict_groups=strict_groups or None,
+        dry_null_specs=dry_null_specs or None,
+        preferred_trim_plugin=preferred_trim_plugin,
+        allow_donorless_synthesis=allow_donorless_synthesis,
+        aax_availability=aax_availability,
+        fader_ceiling_db=fader_ceiling_db,
+        progress_cb=progress_cb,
+        cancel_cb=cancel_cb,
+    )
+
+
 def _merge_graph_volumes(
     graph: SignalFlowGraph,
     created_names: list[str],
     track_volumes_db: dict[str, float],
+    clip_gains_db: dict[str, float] | None = None,
+    leaf_entries: Mapping[str, tuple[TrackContext, ProToolsTrackStaging]] | None = None,
 ) -> dict[str, float]:
     nodes_lc = {k.lower(): v for k, v in graph.nodes.items()}
+    is_v13 = graph.solver_mode == "v13"
     for created_name in created_names:
         leaf_node = nodes_lc.get(created_name.lower())
         if leaf_node is None:
             continue
+        if is_v13 and clip_gains_db is not None:
+            pair = leaf_entries.get(created_name.lower()) if leaf_entries else None
+            baked = pair[1].baked_gain_db if pair is not None else 0.0
+            if abs(baked) < 1e-9:
+                new_cg = round(leaf_node.clip_gain_db, 2)
+                cur_cg = round(clip_gains_db.get(created_name, 0.0), 2)
+                if abs(new_cg - cur_cg) >= 1e-4:
+                    clip_gains_db[created_name] = new_cg
         rec = round(leaf_node.recommended_fader_db, 1)
-        cur = round(track_volumes_db.get(created_name, 0.0), 1)
-        if abs(graph.leaf_fader_shift_db) >= 0.05 or abs(rec - cur) >= 0.05:
+        cur = float(track_volumes_db.get(created_name, 0.0))
+        eps = 1e-4 if is_v13 else 0.05
+        if abs(graph.leaf_fader_shift_db) >= eps or abs(rec - cur) >= eps:
             track_volumes_db[created_name] = rec
     for bus_name, bus_db in graph.recommended_bus_faders().items():
         if bus_name not in track_volumes_db:
@@ -1092,6 +1052,7 @@ def run_post_close_ptx_enhancement(
     pan_law_db: float = -3.0,
     fader_ceiling_db: float = 12.0,
     bus_fader_overrides: Mapping[str, float] | None = None,
+    bus_outlier_overrides: Mapping[str, bool] | None = None,
     aax_availability: AaxTrimAvailability | None = None,
     fades: Sequence[OfflineFadeRequest] | None = None,
 ) -> tuple[bytes | None, PatchSummary, SignalFlowGraph | None]:
@@ -1115,28 +1076,26 @@ def run_post_close_ptx_enhancement(
         if auto_group_folders else []
     )
     dag_ptx = _apply_group_actions_in_memory(raw_bytes, group_actions) if group_actions else ptx
-    sf_cfg = {**session.config, "protools_pan_law_db": pan_law_db}
-    gs_mode = session.effective_gain_staging_mode()
-    eff_mode = resolve_effective_gain_mode(
-        TRACK_GAIN_METHOD_CLIP, gain_staging_mode=gs_mode, default_method=TRACK_GAIN_METHOD_CLIP,
-    )
-    eff_stage_buses = bool(stage_bus_faders and session.gain_staging_enabled)
     graph: SignalFlowGraph | None = None
     slot_a_trims_db: dict[str, float] = {}
+    replace_trims: tuple[str, ...] = ()
     if leaf_entries:
-        graph = build_annotated_signal_flow(
-            dag_ptx, None, sf_cfg,
-            stage_bus_faders=eff_stage_buses,
-            attenuate_only=signal_flow_attenuate_only(eff_mode, gain_staging_mode=gs_mode),
-            strict_slot_a=True,
-            allow_missing_donor=(trim_warn is not None),
-            allow_leaf_convergence=(eff_mode == GAIN_MODE_CLIP_AND_FADER and eff_stage_buses),
-            leaf_loader=lambda name: _load_leaf_audio_input(*leaf_entries[name.lower()]) if name.lower() in leaf_entries else None,
-            leaf_gains=leaf_gains, bus_fader_overrides=bus_fader_overrides,
-            preferred_trim_plugin=resolved_trim, allow_donorless_synthesis=allow_synth, aax_availability=avail,
+        graph = run_protools_signal_flow(
+            dag_ptx, session, leaf_entries, leaf_gains,
+            stage_bus_faders=stage_bus_faders,
+            pan_law_db=pan_law_db,
             fader_ceiling_db=fader_ceiling_db,
+            strict_slot_a=True,
+            bus_fader_overrides=bus_fader_overrides,
+            bus_outlier_overrides=bus_outlier_overrides,
+            preferred_trim_plugin=resolved_trim,
+            allow_donorless_synthesis=allow_synth,
+            aax_availability=avail,
         )
-        slot_a_trims_db = _merge_graph_volumes(graph, created_names, track_volumes_db)
+        slot_a_trims_db = _merge_graph_volumes(
+            graph, created_names, track_volumes_db, clip_gains_db, leaf_entries,
+        )
+        replace_trims = graph.replace_slot_a_trim_tracks()
 
     if not (created_names or clip_gains_db or slot_a_trims_db or track_volumes_db or group_actions or fades):
         return None, empty_patch_summary(), graph
@@ -1147,6 +1106,7 @@ def run_post_close_ptx_enhancement(
         clip_gains_db=clip_gains_db or None,
         slot_a_trims_db=slot_a_trims_db or None,
         slot_a_trim_plugin=resolved_trim,
+        replace_slot_a_trim_tracks=replace_trims or None,
         allow_donorless_trim_synthesis=allow_synth,
         track_volumes_db=track_volumes_db or None,
         group_actions=group_actions or None,

@@ -15,6 +15,7 @@ from ..daw_processor import DawProcessor, StageProgress
 from ..file_io import atomic_writer
 from ..models import DawCommand, DawCommandResult, ParamSpec, ReaperDawState, SessionContext, TrackContext
 from ..signal_flow import (
+    GAIN_MODE_CLIP_AND_FADER,
     GAIN_MODE_TRIM_AND_FADER,
     GAIN_MODE_TRIM_UNITY,
     SignalFlowGraph,
@@ -31,6 +32,12 @@ from ..strip_silence import (
     compute_strip_regions_from_envelope,
 )
 from .dawproject_signal_flow import strip_known_audio_ext as _strip_known_audio_ext
+from .project_io import (
+    DestinationCheckSpec,
+    commit_project_dir_atomic,
+    staged_project_dir,
+    validate_project_destination,
+)
 from .reaper_audit import ReaperTemplateAudit, audit_reaper_template
 from .reaper_rpp import (
     REAPER_GF_MUTE_FOLLOW,
@@ -53,6 +60,7 @@ from .reaper_rpp import (
     hex_color_to_peakcol,
     is_pure_vca_control_track,
     new_reaper_guid,
+    parse_auxrecv_audio_line,
     parse_rpp,
     read_project_group_names,
     read_track_all_group_bits,
@@ -65,10 +73,13 @@ from .reaper_rpp import (
     set_project_group_name,
     set_track_fader_db,
     set_track_group_field_bits,
+    track_mainsend,
     track_name,
+    track_volpan,
 )
 from .reaper_signal_flow import (
     ReaperStageOptions,
+    _track_is_muted,
     normalize_reaper_gain_mode,
     reaper_config_params,
     reaper_strip_silence_config_params,
@@ -201,6 +212,48 @@ def _build_rpp_item_chunk(spec: _ReaperItemSpec) -> RppChunk:
             ),
         ],
     )
+
+
+def _patch_rpp_track_item_gains(chunk: RppChunk, item_gain_db: float) -> None:
+    """Update ``VOLPAN`` amplitude on every child ``<ITEM>`` chunk of a REAPER track."""
+    amp_str = f"{db_to_reaper_amp(item_gain_db):.14f}"
+    for item in chunk.find_chunks("ITEM"):
+        line = item.find_line("VOLPAN")
+        if line is None:
+            continue
+        toks = line.tokens
+        rest = toks[2:] if len(toks) >= 2 else ["0", "1", "-1"]
+        line.raw = format_rpp_tokens(["VOLPAN", amp_str, *rest])
+
+
+def _reconcile_reaper_leaf_staging(
+    leaf_by_uid: Mapping[str, tuple[RppChunk, _ReaperLeafRecord]],
+    mixer_name_by_uid: Mapping[str, str],
+    graph: SignalFlowGraph,
+    opts: ReaperStageOptions,
+    donors: Any,
+) -> dict[str, float]:
+    final_faders: dict[str, float] = {}
+    is_v13 = graph.solver_mode == "v13"
+    allow_conv = opts.gain_mode in (GAIN_MODE_TRIM_AND_FADER, GAIN_MODE_CLIP_AND_FADER)
+    for uid, (chunk, rec) in leaf_by_uid.items():
+        mname = mixer_name_by_uid.get(uid, rec.track_name)
+        node = graph.nodes.get(mname)
+        eps = 1e-4 if (is_v13 and allow_conv and abs(rec.plan.baked_gain_db) < 1e-9) else 0.05
+        trim_failed = False
+        if node is not None and is_v13 and allow_conv:
+            if opts.insert_track_trim and opts.apply_trim_gain and abs(node.leaf_trim_db - rec.plan.trim_gain_db) >= eps:
+                tr_res = apply_reaper_slot1_trim(chunk, node.leaf_trim_db, preferred_plugin=opts.trim_plugin, donors=donors)
+                if not tr_res.get("gain_applied"):
+                    trim_failed = True
+            elif (not opts.insert_track_trim) and abs(rec.plan.baked_gain_db) < 1e-9 and abs(node.clip_gain_db - rec.plan.clip_gain_db) >= eps:
+                _patch_rpp_track_item_gains(chunk, node.clip_gain_db)
+        if node is not None and not trim_failed and abs(node.recommended_fader_db - rec.plan.fader_db) >= eps:
+            set_track_fader_db(chunk, node.recommended_fader_db)
+            final_faders[rec.entry_id] = node.recommended_fader_db
+        else:
+            final_faders[rec.entry_id] = rec.plan.fader_db
+    return final_faders
 
 
 def _build_rpp_track_chunk(
@@ -355,19 +408,44 @@ def _collect_subtree_uids(node: RppTrackNode, out: set[str]) -> None:
         _collect_subtree_uids(child, out)
 
 
+def _is_fx_return_rpp_node(node: RppTrackNode, n_tracks: int) -> bool:
+    """Return True for template FX return tracks (all audio receives parked <= 1e-6, active fader)."""
+    recvs = node.chunk.find_lines("AUXRECV")
+    if not recvs or node.chunk.find_chunk("ITEM") is not None:
+        return False
+    amps = [parsed[2] for ln in recvs if (parsed := parse_auxrecv_audio_line(ln, n_tracks)) is not None]
+    if not amps or not all(a <= 1e-6 for a in amps):
+        return False
+    vol_db, _pan = track_volpan(node.chunk)
+    return vol_db > -90.0 and not _track_is_muted(node.chunk)
+
+
 def _subtree_has_active_content(
     node: RppTrackNode,
     protected_uids: set[str],
     *,
     subtree_uids: set[str] | None = None,
     vca_followers_by_lead: dict[str, set[str]] | None = None,
+    old_uid_by_index: dict[int, str] | None = None,
+    pruned_uids: set[str] | None = None,
 ) -> bool:
     if node.uid in protected_uids:
         return True
     if node.chunk.find_chunk("ITEM") is not None:
         return True
-    if not node.was_folder and not node.children and bool(node.chunk.find_lines("AUXRECV")):
-        return True
+    if not node.was_folder and not node.children:
+        recvs = node.chunk.find_lines("AUXRECV")
+        if recvs:
+            n_tracks = len(old_uid_by_index) if old_uid_by_index is not None else 10_000
+            if _is_fx_return_rpp_node(node, n_tracks):
+                return True
+            if old_uid_by_index is not None:
+                dead = pruned_uids or set()
+                live_srcs = [u for u in _valid_auxrecv_source_uids(recvs, old_uid_by_index) if u not in dead]
+                if live_srcs:
+                    return True
+            elif any(parse_auxrecv_audio_line(ln, n_tracks) is not None for ln in recvs):
+                return True
     if vca_followers_by_lead and subtree_uids is not None:
         if vca_followers_by_lead.get(node.uid, set()) - subtree_uids:
             return True
@@ -375,6 +453,7 @@ def _subtree_has_active_content(
         _subtree_has_active_content(
             child, protected_uids,
             subtree_uids=subtree_uids, vca_followers_by_lead=vca_followers_by_lead,
+            old_uid_by_index=old_uid_by_index, pruned_uids=pruned_uids,
         )
         for child in node.children
     )
@@ -386,6 +465,8 @@ def _prune_empty_rpp_folders(
     *,
     empty_entry_uids: set[str] | None = None,
     vca_followers_by_lead: dict[str, set[str]] | None = None,
+    old_uid_by_index: dict[int, str] | None = None,
+    pruned_uids: set[str] | None = None,
 ) -> tuple[list[RppTrackNode], list[str], set[str]]:
     """Prune template folders (including empty entry-point bus folders) with no active content."""
     removed_names: list[str] = []
@@ -402,6 +483,7 @@ def _prune_empty_rpp_folders(
                 if not _subtree_has_active_content(
                     nd, protected_uids,
                     subtree_uids=sub_uids, vca_followers_by_lead=vca_followers_by_lead,
+                    old_uid_by_index=old_uid_by_index, pruned_uids=pruned_uids,
                 ):
                     removed_names.append(track_name(nd.chunk) or nd.uid)
                     removed_uids.update(sub_uids)
@@ -418,16 +500,14 @@ def _valid_auxrecv_source_uids(
     recvs: list[RppLine],
     old_uid_by_index: dict[int, str],
 ) -> list[str]:
+    """Return source track UIDs for main audio (ch 1/2) ``AUXRECV`` lines, filtering sidechain/MIDI."""
+    n_tracks = len(old_uid_by_index)
     uids: list[str] = []
     for ln in recvs:
-        toks = ln.tokens
-        if len(toks) < 2:
+        parsed = parse_auxrecv_audio_line(ln, n_tracks)
+        if parsed is None:
             continue
-        try:
-            src_idx = int(toks[1])
-        except ValueError:
-            continue
-        uid = old_uid_by_index.get(src_idx)
+        uid = old_uid_by_index.get(parsed[0])
         if uid is not None:
             uids.append(uid)
     return uids
@@ -438,10 +518,11 @@ def _prune_orphaned_rpp_buses(
     old_uid_by_index: dict[int, str],
     removed_uids: set[str],
 ) -> tuple[list[RppTrackNode], list[str], set[str]]:
-    """Iteratively prune template receive-only buses whose upstream feeders were all pruned."""
+    """Iteratively prune template receive-only buses whose upstream audio feeders were all pruned."""
     removed_names: list[str] = []
     if not removed_uids:
         return roots, removed_names, set(removed_uids)
+    n_tracks = len(old_uid_by_index)
     pruned = set(removed_uids)
     changed = True
     while changed:
@@ -454,7 +535,12 @@ def _prune_orphaned_rpp_buses(
                 if nd.children:
                     nd.children = _walk(nd.children)
                 recvs = nd.chunk.find_lines("AUXRECV")
-                if recvs and not nd.children and nd.chunk.find_chunk("ITEM") is None:
+                if (
+                    recvs
+                    and not nd.children
+                    and nd.chunk.find_chunk("ITEM") is None
+                    and not _is_fx_return_rpp_node(nd, n_tracks)
+                ):
                     valid_src_uids = _valid_auxrecv_source_uids(recvs, old_uid_by_index)
                     if valid_src_uids and all(uid in pruned for uid in valid_src_uids):
                         removed_names.append(track_name(nd.chunk) or nd.uid)
@@ -524,6 +610,7 @@ class _TemplatePruneContext:
     incoming_uids: set[str]
     outgoing_uids: set[str]
     vca_bindings: dict[str, _FolderVcaBinding]
+    rejected_vca_uids: frozenset[str] = frozenset()
 
 
 def _build_template_vca_index(
@@ -676,11 +763,89 @@ def _bind_child_and_nested_vcas(
             blocked.add(vca.uid)
 
 
+def _reaper_vca_ancestor_uids(start_uid: str, vca_idx: _TemplateVcaIndex) -> set[str]:
+    ancestors: set[str] = set()
+    stack = [start_uid]
+    while stack:
+        cur = stack.pop()
+        if cur in ancestors:
+            continue
+        ancestors.add(cur)
+        f_mask = vca_idx.follow_by_uid.get(cur, 0)
+        for g in range(REAPER_MAX_TRACK_GROUPS):
+            if f_mask & (1 << g):
+                stack.extend(vca_idx.vca_leads_by_group.get(g, ()))
+    return ancestors
+
+
+def _reaper_main_output_map(
+    tree: list[RppTrackNode],
+    all_nodes: list[RppTrackNode],
+) -> dict[str, str | None]:
+    """Map each REAPER track UID to its main downstream bus UID (enclosing folder or promoted MAINSEND 0 send)."""
+    parent_by_uid: dict[str, str | None] = {}
+
+    def _walk(nodes: list[RppTrackNode], puid: str | None) -> None:
+        for nd in nodes:
+            parent_by_uid[nd.uid] = puid
+            _walk(nd.children, nd.uid)
+
+    _walk(tree, None)
+    outgoing: dict[str, list[tuple[str, float, bool]]] = {}
+    n_tracks = len(all_nodes)
+    for dst in all_nodes:
+        for line in dst.chunk.find_lines("AUXRECV"):
+            parsed = parse_auxrecv_audio_line(line, n_tracks)
+            if parsed is None:
+                continue
+            src_idx, _mode, vol, muted = parsed
+            outgoing.setdefault(all_nodes[src_idx].uid, []).append((dst.uid, vol, muted))
+    live_bus = {
+        nd.uid for nd in all_nodes
+        if not _track_is_muted(nd.chunk) and track_volpan(nd.chunk)[0] > -90.0
+        and (track_mainsend(nd.chunk) or bool(outgoing.get(nd.uid)))
+    }
+    main_out: dict[str, str | None] = {}
+    for nd in all_nodes:
+        if track_mainsend(nd.chunk):
+            main_out[nd.uid] = parent_by_uid.get(nd.uid)
+        else:
+            cands = [(dst, vol) for dst, vol, mut in outgoing.get(nd.uid, ()) if not mut and vol > 1e-6]
+            pick = next((dst for dst, vol in cands if abs(vol - 1.0) < 0.02 and dst in live_bus), None)
+            if pick is None:
+                pick = next((dst for dst, _v in cands if dst in live_bus), None)
+            if pick is None and cands:
+                pick = cands[0][0]
+            main_out[nd.uid] = pick
+    return main_out
+
+
+def _reaper_bus_chain_vcas(
+    start_uid: str,
+    main_out: Mapping[str, str | None],
+    vca_idx: _TemplateVcaIndex,
+) -> set[str]:
+    vcas: set[str] = set()
+    visited: set[str] = set()
+    cur: str | None = start_uid
+    while cur is not None and cur not in visited:
+        visited.add(cur)
+        f_mask = vca_idx.follow_by_uid.get(cur, 0)
+        for g in range(REAPER_MAX_TRACK_GROUPS):
+            if f_mask & (1 << g):
+                for lead_uid in vca_idx.vca_leads_by_group.get(g, ()):
+                    vcas.update(_reaper_vca_ancestor_uids(lead_uid, vca_idx))
+        cur = main_out.get(cur)
+    return vcas
+
+
 def _discover_template_folder_vcas(
     tree: list[RppTrackNode],
     empty_entry_uids: set[str],
     incoming_uids: set[str],
     outgoing_uids: set[str],
+    *,
+    rejected_vca_uids: set[str] | None = None,
 ) -> dict[str, _FolderVcaBinding]:
     """Pair assignable REAPER folders with template leaf VCA tracks structurally (zero name matching)."""
     all_nodes: list[RppTrackNode] = []
@@ -693,6 +858,15 @@ def _discover_template_folder_vcas(
     blocked = _bind_direct_folder_vcas(assignable, vca_idx, bindings)
     adjacent_vcas = _bind_adjacent_entry_vcas(tree, empty_entry_uids, vca_idx, bindings, blocked)
     _bind_child_and_nested_vcas(assignable, empty_entry_uids, vca_idx, bindings, blocked, adjacent_vcas)
+    main_out = _reaper_main_output_map(tree, all_nodes)
+    for fuid in list(bindings):
+        bind = bindings[fuid]
+        if bind.controls_folder_directly:
+            continue
+        if _reaper_vca_ancestor_uids(bind.vca_uid, vca_idx) & _reaper_bus_chain_vcas(fuid, main_out, vca_idx):
+            if rejected_vca_uids is not None:
+                rejected_vca_uids.add(bind.vca_uid)
+            del bindings[fuid]
     return bindings
 
 
@@ -894,7 +1068,7 @@ def _prune_orphaned_rpp_vcas(
             in_active_folder = parent_by_uid.get(nd.uid) in active_folder_uids
             dead_unbound_leaf = (
                 (l_mask == 0)
-                and (f_mask != 0)
+                and (f_mask != 0 or nd.uid in paired_vca_uids)
                 and not (f_mask & active_leaf_vca_mask)
                 and (not in_active_folder or nd.uid in paired_vca_uids)
             )
@@ -921,7 +1095,7 @@ def _prune_template_orphans(
     linked_vca_uids: set[str],
 ) -> tuple[list[RppTrackNode], list[str], list[str], list[str]]:
     _, initial_lead_masks = _collect_vca_followers_by_lead(tree, ctx.incoming_uids, ctx.outgoing_uids)
-    paired_vca_uids = {b.vca_uid for b in ctx.vca_bindings.values()}
+    paired_vca_uids = {b.vca_uid for b in ctx.vca_bindings.values()} | set(ctx.rejected_vca_uids)
     removed_folders, removed_buses, removed_vcas = list[str](), list[str](), list[str]()
     all_pruned_uids: set[str] = set()
     changed = True
@@ -931,6 +1105,7 @@ def _prune_template_orphans(
         tree, rf, rf_uids = _prune_empty_rpp_folders(
             tree, protected_uids | linked_vca_uids,
             empty_entry_uids=ctx.empty_entry_uids, vca_followers_by_lead=vca_followers,
+            old_uid_by_index=ctx.old_uid_by_idx, pruned_uids=all_pruned_uids,
         )
         if rf or rf_uids:
             removed_folders.extend(rf)
@@ -1190,6 +1365,8 @@ class ReaperDawProcessor(DawProcessor):
             new_state["track_order"] = track_order
         if isinstance(prev.get("bus_fader_overrides"), dict) and prev["bus_fader_overrides"]:
             new_state["bus_fader_overrides"] = dict(prev["bus_fader_overrides"])
+        if isinstance(prev.get("bus_outlier_overrides"), dict) and prev["bus_outlier_overrides"]:
+            new_state["bus_outlier_overrides"] = dict(prev["bus_outlier_overrides"])
         if isinstance(prev.get("strip_overrides"), dict) and prev["strip_overrides"]:
             new_state["strip_overrides"] = dict(prev["strip_overrides"])
         session.daw_state[self.id] = dict(new_state)
@@ -1225,6 +1402,7 @@ class ReaperDawProcessor(DawProcessor):
         cfg = session.config or {}
         r_state = session.daw_state.get(self.id, {})
         overrides = r_state.get("bus_fader_overrides")
+        bus_out_ovr = r_state.get("bus_outlier_overrides")
         raw_method = cfg.get("reaper_track_gain_method")
         if raw_method is None:
             raw_method = cfg.get("reaper_gain_mode")
@@ -1239,8 +1417,10 @@ class ReaperDawProcessor(DawProcessor):
             pan_law_db=float(cfg.get("reaper_pan_law_db", 0.0)),
             remove_empty_folders=bool(cfg.get("reaper_remove_empty_folders", True)),
             apply_track_colors=bool(cfg.get("reaper_apply_track_colors", True)),
+            link_template_vcas=bool(cfg.get("reaper_link_template_vcas", True)),
             fader_ceiling_db=float(self.fader_ceiling_db),
             bus_fader_overrides=dict(overrides) if isinstance(overrides, dict) else None,
+            bus_outlier_overrides=dict(bus_out_ovr) if isinstance(bus_out_ovr, dict) else None,
         )
 
     def _effective_strip_settings(
@@ -1440,8 +1620,13 @@ class ReaperDawProcessor(DawProcessor):
         orig_flat = flatten_folder_tree(tree)
         old_uid_by_idx = {idx: nd.uid for idx, nd in enumerate(orig_flat)}
         in_uids, out_uids = collect_raw_auxrecv_uid_sets(orig_flat, old_uid_by_idx)
-        bindings = _discover_template_folder_vcas(tree, empty_entry_uids, in_uids, out_uids)
-        ctx = _TemplatePruneContext(old_uid_by_idx, empty_entry_uids, in_uids, out_uids, bindings)
+        rejected_vcas: set[str] = set()
+        bindings = _discover_template_folder_vcas(
+            tree, empty_entry_uids, in_uids, out_uids, rejected_vca_uids=rejected_vcas,
+        )
+        ctx = _TemplatePruneContext(
+            old_uid_by_idx, empty_entry_uids, in_uids, out_uids, bindings, frozenset(rejected_vcas),
+        )
         return root, tree, collect_reaper_vst3_donors(root), ctx
 
     def _assemble_project_ast(
@@ -1451,6 +1636,7 @@ class ReaperDawProcessor(DawProcessor):
         results: list[DawCommandResult],
         *,
         compute_strips: bool,
+        strict_slot_a: bool = False,
         progress_cb: Callable[[int, int, str], None] | None = None,
         cancel_cb: Callable[[], bool] | None = None,
         stage_progress: StageProgress | None = None,
@@ -1474,7 +1660,11 @@ class ReaperDawProcessor(DawProcessor):
         leaf_by_uid, protected_uids = self._insert_leaf_nodes(session, tree, records, opts, donors)
         removed_folders, removed_buses, removed_vcas = list[str](), list[str](), list[str]()
         if prune_ctx is not None:
-            linked_vca_uids = _link_active_folder_vcas(root, tree, prune_ctx.vca_bindings, leaf_by_uid, results)
+            linked_vca_uids = (
+                _link_active_folder_vcas(root, tree, prune_ctx.vca_bindings, leaf_by_uid, results)
+                if opts.link_template_vcas
+                else set()
+            )
             if opts.remove_empty_folders:
                 tree, removed_folders, removed_buses, removed_vcas = _prune_template_orphans(
                     root, tree, prune_ctx, protected_uids, linked_vca_uids,
@@ -1488,8 +1678,8 @@ class ReaperDawProcessor(DawProcessor):
 
         sf_cb = stage_progress.sub_callback(0.30, 0.65, prefix="Computing Signal Flow: ") if stage_progress is not None else progress_cb
         graph, final_faders = self._apply_signal_flow(
-            root, session, leaf_by_uid, opts, donors, results,
-            progress_cb=sf_cb, cancel_cb=cancel_cb,
+            root, session, leaf_by_uid, opts, results,
+            strict_slot_a=strict_slot_a, progress_cb=sf_cb, cancel_cb=cancel_cb,
         )
         if stage_progress is not None:
             stage_progress.emit(0.68, "Applied bus trims and faders\u2026")
@@ -1503,9 +1693,9 @@ class ReaperDawProcessor(DawProcessor):
         session: SessionContext,
         leaf_by_uid: dict[str, tuple[RppChunk, _ReaperLeafRecord]],
         opts: ReaperStageOptions,
-        donors: dict[str, Any],
         results: list[DawCommandResult],
         *,
+        strict_slot_a: bool = False,
         progress_cb: Callable[[int, int, str], None] | None = None,
         cancel_cb: Callable[[], bool] | None = None,
     ) -> tuple[SignalFlowGraph | None, dict[str, float]]:
@@ -1515,16 +1705,20 @@ class ReaperDawProcessor(DawProcessor):
         mixer_name_by_uid = {uid: nm for nm, uid in mmap.track_uid_by_name.items()}
         leaf_entries: dict[str, tuple[str, TrackStagingPlan]] = {}
         leaf_gains: dict[str, tuple[float, float, float, float]] = {}
+        leaf_tracks: dict[str, TrackContext] = {}
         for uid, (_chunk, rec) in leaf_by_uid.items():
             if rec.media_rel_path is None:
                 continue
-            mname = mixer_name_by_uid.get(uid, rec.track_name).lower()
+            mname_raw = mixer_name_by_uid.get(uid, rec.track_name)
+            mname = mname_raw.lower()
             leaf_entries[mname] = (rec.plan.filepath, rec.plan)
             leaf_gains[mname] = (
                 rec.plan.clip_gain_db, rec.plan.fader_db, rec.plan.baked_gain_db, rec.plan.trim_gain_db,
             )
+            leaf_tracks[mname_raw] = rec.out_tc
         graph = run_reaper_signal_flow(
-            mmap, session, leaf_entries, leaf_gains, opts, progress_cb=progress_cb, cancel_cb=cancel_cb,
+            mmap, session, leaf_entries, leaf_gains, opts,
+            leaf_tracks=leaf_tracks, strict_slot_a=strict_slot_a, progress_cb=progress_cb, cancel_cb=cancel_cb,
         )
         failed_bus_names: set[str] = set()
         if opts.apply_trim_gain:
@@ -1532,7 +1726,14 @@ class ReaperDawProcessor(DawProcessor):
                 chunk = mmap.track_chunk_by_name.get(bname)
                 if chunk is None:
                     continue
-                info = apply_reaper_slot1_trim(chunk, trim_db, preferred_plugin=opts.trim_plugin, donors=donors)
+                node = graph.nodes.get(bname)
+                info = apply_reaper_slot1_trim(
+                    chunk,
+                    trim_db,
+                    preferred_plugin=opts.trim_plugin,
+                    donors=mmap.donors,
+                    replace_existing=bool(node is not None and node.slot_a_trim_replace),
+                )
                 applied = bool(info.get("gain_applied"))
                 if not applied:
                     failed_bus_names.add(bname)
@@ -1550,15 +1751,7 @@ class ReaperDawProcessor(DawProcessor):
             if chunk is not None:
                 set_track_fader_db(chunk, fader_db)
                 results.append(DawCommandResult(DawCommand("set_fader", bname, {"fader_db": fader_db}), True))
-        final_faders: dict[str, float] = {}
-        for uid, (chunk, rec) in leaf_by_uid.items():
-            mname = mixer_name_by_uid.get(uid, rec.track_name)
-            node = graph.nodes.get(mname)
-            if node is not None and abs(node.recommended_fader_db - rec.plan.fader_db) >= 0.05:
-                set_track_fader_db(chunk, node.recommended_fader_db)
-                final_faders[rec.entry_id] = node.recommended_fader_db
-            else:
-                final_faders[rec.entry_id] = rec.plan.fader_db
+        final_faders = _reconcile_reaper_leaf_staging(leaf_by_uid, mixer_name_by_uid, graph, opts, mmap.donors)
         return graph, final_faders
 
     # ── Preview & Transfer ─────────────────────────────────────────────
@@ -1581,6 +1774,34 @@ class ReaperDawProcessor(DawProcessor):
         )
         return asm.graph
 
+    def _normalize_output_rpp_path(self, session: SessionContext, output_path: str) -> Path:
+        dest_rpp = Path(output_path)
+        if dest_rpp.suffix.lower() != ".rpp":
+            stem = self._safe_project_stem(session)
+            dest_rpp = dest_rpp / stem / f"{stem}.rpp"
+        return dest_rpp
+
+    def validate_output_destination(
+        self,
+        session: SessionContext,
+        output_path: str,
+        *,
+        replace_existing: bool = True,
+    ) -> str | None:
+        if not (output_path or "").strip():
+            return None
+        dest_rpp = self._normalize_output_rpp_path(session, output_path)
+        return validate_project_destination(DestinationCheckSpec(
+            output_path=dest_rpp,
+            project_root=dest_rpp.parent,
+            output_kind="folder",
+            daw_label="REAPER",
+            template_path=self._template_path,
+            is_blank_project=self._is_blank_project,
+            replace_existing=replace_existing,
+            session=session,
+        ))
+
     def transfer(
         self,
         session: SessionContext,
@@ -1588,45 +1809,51 @@ class ReaperDawProcessor(DawProcessor):
         progress_cb: Callable[[int, int, str], None] | None = None,
         close_when_done: bool = True,
     ) -> list[DawCommandResult]:
+        del close_when_done
         if not session.daw_state.get(self.id, {}).get("assignments"):
             return []
-        path = Path(output_path)
-        if not self._is_blank_project and self._template_path:
-            if path.resolve() == Path(self._template_path).resolve():
-                return [DawCommandResult(
-                    DawCommand("save_project", output_path, {}), False,
-                    "Choose a different output path to preserve the REAPER .rpp template.",
-                )]
+        path = self._normalize_output_rpp_path(session, output_path)
+        replace_existing = not session.config.get("_batch_transfer", False)
+        dest_err = self.validate_output_destination(session, str(path), replace_existing=replace_existing)
+        if dest_err:
+            return [DawCommandResult(DawCommand("save_project", str(path), {}), False, dest_err)]
         opts = self._stage_options_from_session(session)
         results: list[DawCommandResult] = []
         progress = StageProgress(progress_cb)
         progress.emit(0.01, "Building REAPER project\u2026")
         try:
-            replace_existing = not session.config.get("_batch_transfer", False)
-            if not replace_existing and path.exists():
-                raise FileExistsError(f"Output file already exists: {path}")
             asm = self._assemble_project_ast(
-                session, opts, results, compute_strips=True, stage_progress=progress,
+                session, opts, results, compute_strips=True, strict_slot_a=True, stage_progress=progress,
             )
             if not asm.records:
                 session.daw_command_log.extend(results)
                 return results
             rpp_text = serialize_rpp(asm.root)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            _stage_media_files(path.parent, asm.staged_media, progress=progress)
-            progress.emit(0.96, f"Saving {path.name}\u2026")
-            with atomic_writer(path, binary=False, replace_existing=replace_existing) as stream:
-                stream.write(rpp_text)
+            with staged_project_dir(path.parent) as staged_dir:
+                staged_dir.mkdir(parents=True, exist_ok=True)
+                _stage_media_files(staged_dir, asm.staged_media, progress=progress)
+                progress.emit(0.96, f"Saving {path.name}\u2026")
+                with atomic_writer(staged_dir / path.name, binary=False, replace_existing=True) as stream:
+                    stream.write(rpp_text)
+                commit_project_dir_atomic(
+                    staged_dir, path.parent, replace_existing=replace_existing, daw_label="REAPER",
+                )
             if asm.graph is not None:
-                session.daw_state.setdefault(self.id, {})["signal_flow"] = asm.graph.to_dict()
-            self._append_transfer_results(results, asm, output_path)
+                sf_dict = asm.graph.to_dict()
+                from .export_readback import attach_export_readback_to_signal_flow
+
+                attach_export_readback_to_signal_flow(
+                    "reaper", str(path), sf_dict, leaf_uses_trim=(opts.insert_track_trim and opts.apply_trim_gain),
+                )
+                session.daw_state.setdefault(self.id, {})["signal_flow"] = sf_dict
+            self._append_transfer_results(results, asm, str(path), opts=opts)
             progress.emit(1.0, f"Saved {path.name}")
         except Exception as exc:
             for r in results:
                 if r.success:
                     r.success = False
                     r.error = "Track could not be published because REAPER project save failed."
-            results.append(DawCommandResult(DawCommand("save_project", output_path, {}), False, f"Failed to save: {exc}"))
+            results.append(DawCommandResult(DawCommand("save_project", str(path), {}), False, f"Failed to save: {exc}"))
         session.daw_command_log.extend(results)
         return results
 
@@ -1635,16 +1862,27 @@ class ReaperDawProcessor(DawProcessor):
         results: list[DawCommandResult],
         asm: _ReaperAssemblyResult,
         output_path: str,
+        *,
+        opts: ReaperStageOptions | None = None,
     ) -> None:
+        graph = asm.graph
+        is_v13 = graph is not None and graph.solver_mode == "v13"
+        uses_trim = bool(opts is not None and opts.insert_track_trim and opts.apply_trim_gain)
         for rec in asm.records:
             fader_out = asm.final_faders.get(rec.entry_id, rec.plan.fader_db)
             results.append(DawCommandResult(
                 DawCommand("add_track", rec.entry_id, {"folder": rec.folder_name, "fader_db": fader_out}),
                 True,
             ))
-            if abs(rec.plan.clip_gain_db) >= 0.05:
+            nd = graph.nodes.get(rec.track_name) if (is_v13 and graph is not None) else None
+            cg_val = (
+                nd.clip_gain_db
+                if (nd is not None and not uses_trim and abs(rec.plan.baked_gain_db) < 1e-9)
+                else rec.plan.clip_gain_db
+            )
+            if abs(cg_val) >= 0.05:
                 results.append(DawCommandResult(
-                    DawCommand("set_item_gain", rec.track_name, {"item_gain_db": round(rec.plan.clip_gain_db, 1)}),
+                    DawCommand("set_item_gain", rec.track_name, {"item_gain_db": round(cg_val, 1)}),
                     True,
                 ))
             if rec.strip_res is not None:

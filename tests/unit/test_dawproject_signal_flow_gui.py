@@ -184,7 +184,6 @@ def _build_daw_fixture(tmp_path: Path, *, apply_trim_gain: bool = False):
         state, shell,  # type: ignore[arg-type]
         track_table=dummy_track_table,  # type: ignore[arg-type]
         setup_table=ctrl.page.setup_table,
-        on_get_dawproject_topology=lambda: ctrl.signal_flow_ctrl.current_topology,
     )
     return state, session, ctrl, table_ctrl, dummy_track_table
 
@@ -202,12 +201,16 @@ def test_preferences_exposes_all_6_dawproject_params_and_preserves_widgets():
         dp_widgets = dlg._cfg_widgets.get("daw_processors.dawproject", [])
         keys = [k for k, _w in dp_widgets]
         for spec in dawproject_config_params():
-            assert spec.key in keys
+            if spec.gui_hidden:
+                assert spec.key not in keys
+            else:
+                assert spec.key in keys
         assert "dawproject" in dlg._cfg_daw_custom_widgets
         nav_labels = [item.text(0) for item in dlg._preset_items.values()]
+        assert "Gain Staging" in nav_labels
         assert "DAWproject" in nav_labels
         assert "Subsonic Content" in nav_labels
-        assert "Corrective processing" in nav_labels
+        assert "Corrective Processing" in nav_labels
     finally:
         dispose_window(dlg)
 
@@ -233,23 +236,25 @@ def test_dawproject_routing_tree_nested_basic_folder_and_unity_table(tmp_path):
         ctrl.populate_folder_tree()
         table_ctrl.populate_setup_table()
 
-        assert ctrl.page.setup_table.horizontalHeaderItem(4).text() == "Slot 1 Trim"
-        assert ctrl.page.setup_table.item(0, 4).text() == "0.0 dB"
-        assert ctrl.page.setup_table.item(0, 5).text() == "0.0 dB"
-        assert "TrackControl (0 dB)" in ctrl.page.ptx_summary_label.text()
-        assert "TrackControl (unity 0.0 dB" in ctrl.page.ptx_summary_label.toolTip()
+        assert ctrl.page.setup_table.columnCount() == 6
+        assert [ctrl.page.setup_table.horizontalHeaderItem(c).text() for c in range(6)] == [
+            "Track Name", "\u2713", "File", "Ch", "Group", "Strip",
+        ]
+        assert ctrl.page.signal_flow_panel.table.horizontalHeaderItem(4).text() == "Slot 1 Trim"
+        assert "TrackControl" in ctrl.page.ptx_summary_label.text()
+        assert "TrackControl (calibrated" in ctrl.page.ptx_summary_label.toolTip()
         assert ctrl.page.no_donor_banner.isHidden()
 
         vox_item = ctrl.page.folder_tree.topLevelItem(0)
         sub_item = vox_item.child(0)
         eb_item = ctrl.page.folder_tree.topLevelItem(1)
         # Parent VOX has 0 direct tracks but populated child Sub-Vox -> must NOT be marked pruned!
-        assert "pruned" not in vox_item.text(3)
-        assert "pruned" in eb_item.text(3)
+        assert "pruned" not in vox_item.text(3).lower()
+        assert "pruned (empty)" in eb_item.text(3).lower()
         # Track inside Basic folder Sub-Vox resolves human-readable ancestor channel name "VOX", not raw ID "ch_vox"
         child_trk = sub_item.child(0)
-        assert child_trk.text(2) == "TrackControl (VST3, 0.0 dB)"
-        assert child_trk.text(3) == "Route \u2192 Ch: VOX"
+        assert child_trk.text(2) == "TrackControl (+8.0 dB)"
+        assert child_trk.text(3) == "\u2192 Bus: VOX"
 
         seen_daw: list[str] = []
         ctrl.edit_daw_config_requested.connect(seen_daw.append)
@@ -266,35 +271,28 @@ def test_dawproject_calibrated_donorless_fallback_missing_tpl_and_daw_switch_hyg
     _qapp()
     state, session, ctrl, table_ctrl, dummy_tbl = _build_daw_fixture(tmp_path, apply_trim_gain=True)
     try:
-        # Clean calibrated template shows non-zero Slot 1 Trim (+8.0 dB / -8.0 dB)
+        # Clean calibrated template shows 6-column setup table & calibrated TrackControl summary
         _select_combo(ctrl, "Cubase Mix")
         table_ctrl.populate_setup_table()
-        assert ctrl.page.setup_table.item(0, 4).text() == "+8.0 dB"
-        assert ctrl.page.setup_table.item(0, 5).text() == "-8.0 dB"
+        assert ctrl.page.setup_table.columnCount() == 6
+        assert "TrackControl" in ctrl.page.ptx_summary_label.text()
 
-        # Simulate Pro Tools rollback banner & leaf shift, then switch to VST2-only DAWproject template
+        # Simulate Pro Tools rollback banner, then switch to VST2-only DAWproject template:
+        # Auto (Template / TrackControl) synthesizes calibrated TrackControl cleanly (no amber no-donor banner!)
         ctrl.page.show_rollback_notice("PTX rollback error")
-        ctrl._last_leaf_shift_db = -3.0
         _select_combo(ctrl, "Legacy VST2")
         table_ctrl.populate_setup_table()
         assert ctrl.page.rollback_banner.isHidden()
-        assert ctrl._last_leaf_shift_db == 0.0
-        assert not ctrl.page.no_donor_banner.isHidden()
-        assert "No VST3 Trim donor" in ctrl.page.no_donor_label.text()
-        # Fail-closed parity: Setup Table displays unity 0.0 dB instead of misleading +8/-8 dB
-        assert ctrl.page.setup_table.item(0, 4).text() == "0.0 dB"
-        assert ctrl.page.setup_table.item(0, 5).text() == "0.0 dB"
+        assert ctrl.page.no_donor_banner.isHidden()
 
-        # Missing template file shows "Template unavailable", hides no-donor banner, and fails closed to 0.0 dB
+        # Missing template file shows "Template unavailable" and hides no-donor banner
         _select_combo(ctrl, "Missing Tpl")
         table_ctrl.populate_setup_table()
         assert ctrl.page.no_donor_banner.isHidden()
         assert "Template unavailable" in ctrl.page.ptx_summary_label.text()
-        assert ctrl.page.setup_table.item(0, 4).text() == "0.0 dB"
 
-        # Workspace clear resets amber no-donor banner cleanly
+        # Workspace clear keeps amber no-donor banner hidden cleanly
         _select_combo(ctrl, "Legacy VST2")
-        assert not ctrl.page.no_donor_banner.isHidden()
         ctrl.clear_workspace()
         assert ctrl.page.no_donor_banner.isHidden()
     finally:
@@ -322,7 +320,7 @@ def test_dawproject_signal_flow_table_graph_and_unity_path_equation(tmp_path):
     try:
         panel.set_daw_context("dawproject", fader_ceiling_db=6.0, apply_trim_gain=True)
         panel.show_graph(g_cal, staging_enabled=True)
-        assert panel.table.horizontalHeaderItem(3).text() == "Slot 1 Trim"
+        assert panel.table.horizontalHeaderItem(4).text() == "Slot 1 Trim"
         assert "Trim: Calibrated" in panel.status_pill.toolTip()
         assert "(Exp.)" not in panel.status_pill.toolTip()
         assert "Ceiling: +6.0 dB" in panel.status_pill.toolTip()
@@ -381,8 +379,9 @@ def test_dawproject_signal_flow_controller_async_worker(tmp_path):
         app.processEvents()
         assert done and "nodes" in done[-1]
         assert tabs.tabText(1) == "Signal Flow"
-        assert "staged" in panel.status_pill.text()
-        assert "buses" in panel.status_pill.toolTip() or "1 bus" in panel.status_pill.toolTip()
+        assert "Dry Balance Verified" in panel.status_pill.text() or "staged" in panel.status_pill.text()
+        assert "Dry Balance Verified" in panel.status_pill.toolTip() or "buses" in panel.status_pill.toolTip()
+        assert "Atomic .dawproject ZIP export" in panel.status_pill.toolTip()
     finally:
         sf_ctrl.dispose()
         dispose_window(tabs)
@@ -409,8 +408,8 @@ def test_dawproject_graduated_default_per_track_tree_db_and_clip_gain_gui_mode(t
         assert "Trim + Fader \u00b7 TrackControl \u00b7" in ctrl.page.ptx_summary_label.text()
         assert "TrackControl (calibrated" in ctrl.page.ptx_summary_label.toolTip()
         vox_item = ctrl.page.folder_tree.topLevelItem(0)
-        assert vox_item.text(2) == "Children: TrackControl (VST3, calibrated)"
-        assert vox_item.child(0).text(2) == "TrackControl (VST3, +8.0 dB)"
+        assert vox_item.text(2) == "Children: TrackControl (calibrated)"
+        assert vox_item.child(0).text(2) == "TrackControl (+8.0 dB)"
 
         # Switch to Clip Gain track gain method (leaves audio tracks clean without Slot 1 Trim)
         dp_cfg = state.config["config_presets"]["Default"]["daw_processors"]["dawproject"]
@@ -419,11 +418,10 @@ def test_dawproject_graduated_default_per_track_tree_db_and_clip_gain_gui_mode(t
         ctrl.populate_folder_tree()
         table_ctrl.populate_setup_table()
 
-        assert ctrl.page.setup_table.horizontalHeaderItem(4).text() == "Clip Gain"
-        assert ctrl.page.setup_table.item(0, 4).text() == "+8.0 dB"
-        assert ctrl.page.setup_table.item(0, 5).text() == "-8.0 dB"
+        assert ctrl.page.setup_table.columnCount() == 6
+        assert ctrl.page.signal_flow_panel.table.horizontalHeaderItem(4).text() == "Slot 1 Trim / Clip"
         assert "Trim Off" in ctrl.page.ptx_summary_label.text()
-        assert ctrl.page.folder_tree.topLevelItem(0).text(2) == "Insert off (Clip Gain)"
+        assert ctrl.page.folder_tree.topLevelItem(0).text(2) == "Clip Gain"
         assert ctrl.page.folder_tree.topLevelItem(0).child(0).text(2) == "\u2014"
 
         # Session Gain Staging: Off suppresses audio track Slot 1 Trim and leaves calibrated tracks untouched

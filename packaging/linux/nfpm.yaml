@@ -13,7 +13,7 @@ description: Batch audio analyzer and normalizer for mix session preparation
 license: LGPL-3.0-or-later
 
 contents:
-  - src: "${DIST_DIR}/sessionprep.dist/"
+  - src: "${DIST_DIR}/sessionprep-gui.dist/"
     dst: /opt/sessionprep/
     type: tree
 
@@ -26,10 +26,6 @@ contents:
     dst: /usr/local/share/applications/sessionprep.desktop
     file_info:
       mode: 0644
-
-  - src: /opt/sessionprep/sessionprep-${SUFFIX}
-    dst: /usr/local/bin/sessionprep
-    type: symlink
 
   - src: /opt/sessionprep/sessionprep-gui-${SUFFIX}
     dst: /usr/local/bin/sessionprep-gui

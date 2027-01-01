@@ -55,6 +55,11 @@ jobs:
         # Self-hosted runners keep uv's local cache. The remote cache only held
         # a pruned copy, and saving it pruned downloaded wheels locally.
         enable-cache: false
+    - name: Configure timing log
+      shell: bash
+      run: |
+        set -euo pipefail
+        printf 'SESSIONPREP_TIMING_LOG=%s\n' "$RUNNER_TEMP/sessionprep-timings-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-checks.jsonl" >> "$GITHUB_ENV"
     - name: Validate version and build tooling
       id: metadata
       shell: bash
@@ -62,11 +67,11 @@ jobs:
         set -euo pipefail
         cd "$SOURCE_DIR"
         for tool in gh unzip; do command -v "$tool" >/dev/null || { echo "Missing runner prerequisite: $tool" >&2; exit 1; }; done
-        uv sync --frozen --extra cli --extra gui
+        python3 packaging/github/ci_timings.py run --log "$SESSIONPREP_TIMING_LOG" --phase "uv sync" -- uv sync --frozen --extra cli --extra gui
         flags=()
         if [[ "$RELEASE_DRAFTS" == "true" ]]; then flags+=(--release-drafts); fi
         if [[ "$HAS_RELEASE_TOKEN" == "true" ]]; then flags+=(--release-token-available); fi
-        uv run --frozen python packaging/github/build.py metadata --ref-type "$REF_TYPE" --ref-name "$REF_NAME" --sha "$SOURCE_SHA" --github-output "$GITHUB_OUTPUT" "${flags[@]}"
+        python3 packaging/github/ci_timings.py run --log "$SESSIONPREP_TIMING_LOG" --phase "Validate metadata" -- uv run --frozen python packaging/github/build.py metadata --ref-type "$REF_TYPE" --ref-name "$REF_NAME" --sha "$SOURCE_SHA" --github-output "$GITHUB_OUTPUT" "${flags[@]}"
       env:
         UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/sessionprep-env-${{ github.run_id }}-${{ github.run_attempt }}-checks
         RELEASE_DRAFTS: ${{ inputs.publish_drafts }}
@@ -78,8 +83,8 @@ jobs:
       run: |
         set -euo pipefail
         cd "$SOURCE_DIR"
-        uv run --frozen ruff check sessionpreplib sessionprepgui sessionprep.py sessionprep-gui.py packaging build_conf.py build_nuitka.py
-        uv run --frozen mypy
+        python3 packaging/github/ci_timings.py run --log "$SESSIONPREP_TIMING_LOG" --phase "Static analysis (ruff)" -- uv run --frozen ruff check sessionpreplib sessionprepgui sessionprep.py sessionprep-gui.py packaging build_conf.py build_nuitka.py
+        python3 packaging/github/ci_timings.py run --log "$SESSIONPREP_TIMING_LOG" --phase "Type checks (mypy)" -- uv run --frozen mypy
     - name: Run non-live regression tests
       shell: bash
       env:
@@ -87,7 +92,16 @@ jobs:
       run: |
         set -euo pipefail
         cd "$SOURCE_DIR"
-        uv run --frozen pytest -m "not ptsl_live" --durations=15 -rs
+        python3 packaging/github/ci_timings.py pytest --log "$SESSIONPREP_TIMING_LOG" --phase "Regression tests (pytest)" --top 15 -- uv run --frozen pytest -m "not ptsl_live" -n auto --maxprocesses=4 --dist worksteal --durations=15 -rs
+    - name: Publish timing summary
+      if: ${{ always() && env.SESSIONPREP_TIMING_LOG != '' }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        trap 'rm -f "$SESSIONPREP_TIMING_LOG"' EXIT
+        if [[ -f "$SOURCE_DIR/packaging/github/ci_timings.py" ]]; then
+          python3 "$SOURCE_DIR/packaging/github/ci_timings.py" summary --log "$SESSIONPREP_TIMING_LOG" --title "Build checks" --github-step-summary "${GITHUB_STEP_SUMMARY:-}" || echo "::warning::Timing summary failed"
+        fi
     - name: Clean only run-owned workspace
       if: ${{ always() }}
       shell: bash

@@ -12,11 +12,9 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 import logging
 import math
-import os
 from pathlib import Path
 import plistlib
 import shutil
-import stat
 import struct
 import unicodedata
 from typing import Any
@@ -25,6 +23,7 @@ import soundfile as sf
 
 from ..strip_silence import StripSilenceResult
 from .audio_src import convert_and_write_wav
+from .project_io import cleanup_dir_safe as cleanup_dir_safe, commit_project_dir_atomic
 from .logic_audit import (
     GNOS_BASE_44100_WORD,
     GNOS_BASE_48000_WORD,
@@ -145,11 +144,13 @@ def apply_slot1_utility_gain(
 ) -> tuple[bytes, bool]:
     """Insert or update built-in Slot 1 ``Utility -> Gain`` on *owner*.
 
-    Returns ``(updated_data, applied)``. Never overwrites a non-Gain, bypassed,
-    automated, or non-neutral Slot 1 plugin.
+    Returns ``(updated_data, applied)``. Activates/unbypasses and patches Gain
+    in place while preserving non-gain settings; never overwrites a non-Gain or
+    automated Slot 1 plugin.
     """
     from logicxkit.logic.services.mixer.add_plugin import add_plugin
     from logicxkit.logic.services.mixer.plugin_params import set_by_name
+    from logicxkit.logic.services.mixer.slots import set_slot_bypass
     from logicxkit.logic.services.mixer.transplant import slot_at
     from logicxkit.logic.services.stream.stream import HEADER, project_records, reassemble
 
@@ -174,12 +175,14 @@ def apply_slot1_utility_gain(
     info = inspect_logic_slot1_gain(
         data, owner, automated_slot1_objects=automated_slot1_objects, object_id=object_id
     )
-    if info is None or not info.is_clean_donor:
+    automated = object_id is not None and bool(automated_slot1_objects and object_id in automated_slot1_objects)
+    if info is None or automated:
         return data, False
 
     new_payload = set_by_name(table, existing.raw[HEADER:], {"Gain": round(clamped, 4)})
+    patched_rec = set_slot_bypass(existing.raw[:HEADER] + new_payload, False)
     out = [
-        existing.raw[:HEADER] + new_payload
+        patched_rec
         if (r.owner == existing.owner and r.key == existing.key and r.raw == existing.raw)
         else r.raw
         for r in project_records(data)
@@ -428,11 +431,100 @@ def _normalize_strip_spans(
     return merged
 
 
+def logic_region_gain_to_tenths(gain_db: float) -> int:
+    """Convert dB gain to clamped Logic Pro Region Gain tenths (``-300..+300``)."""
+    val = 0.0 if not math.isfinite(gain_db) else float(gain_db)
+    clamped = max(LOGIC_REGION_GAIN_MIN_DB, min(LOGIC_REGION_GAIN_MAX_DB, val))
+    return int(round(clamped * 10.0))
+
+
+def set_logic_region_gain_db(
+    data: bytes,
+    number: int,
+    region_gain_db: float,
+    *,
+    track_count: int | None = None,
+) -> bytes:
+    """Write Logic Pro Region Gain (0.1 dB steps, ``-30.0..+30.0 dB``) via ``logicxkit``."""
+    from dataclasses import replace
+
+    from logicxkit.logic.services.regions.region_locate import located
+    from logicxkit.logic.services.regions.region_params_write import set_params
+
+    loc = located(data, number, track_count)
+    if loc.audio is None:
+        raise ValueError(f"region {number} is not an audio region")
+    tenths = logic_region_gain_to_tenths(region_gain_db)
+    return set_params(data, number, replace(loc.audio.params, gain_tenths=tenths), track_count=track_count)
+
+
+def read_logic_audio_region_gains_db(
+    data: bytes,
+    *,
+    track_count: int | None = None,
+) -> list[tuple[int, str, float]]:
+    """Return ``[(object_id, track_name, gain_db), ...]`` via ``logicxkit``."""
+    from logicxkit.logic.services.regions.audio_regions import read_audio_regions
+
+    return [
+        (int(reg.object_id), str(reg.track or ""), round(float(reg.params.gain), 1) + 0.0)
+        for reg in read_audio_regions(data, track_count)
+    ]
+
+
+def patch_track_regions_gain_db(
+    data: bytes,
+    track_name: str,
+    region_gain_db: float,
+    *,
+    object_id: int | None = None,
+    track_count: int | None = None,
+) -> bytes:
+    """Update Region Gain (0.1 dB steps) across all audio regions placed on *track_name* (or exact *object_id*)."""
+    from dataclasses import replace
+
+    from logicxkit.logic.services.arrange.tracklist import arrange_run
+    from logicxkit.logic.services.regions.audio_regions import read_audio_regions
+    from logicxkit.logic.services.regions.region_params import with_params
+    from logicxkit.logic.services.regions.regions import ENTRY, song_container
+    from logicxkit.logic.services.stream.recbuild import rec
+    from logicxkit.logic.services.stream.stream import HEADER, project_records, reassemble
+    from logicxkit.logic.services.stream.validate import require_valid
+
+    tenths = logic_region_gain_to_tenths(region_gain_db)
+    targets = [
+        reg
+        for reg in read_audio_regions(data, track_count)
+        if reg.params.gain_tenths != tenths
+        and (
+            (object_id is not None and reg.object_id == object_id)
+            or (object_id is None and reg.track == track_name)
+        )
+    ]
+    if not targets:
+        return data
+    records = project_records(data)
+    song = song_container(records, arrange_run(records, track_count))
+    if song is None:
+        raise ValueError("no song container")
+    buf = bytearray(records[song.end].raw[HEADER:])
+    for reg in targets:
+        at = reg.at
+        if at < 0 or at + ENTRY > len(buf):
+            raise ValueError(f"audio region entry offset {at} out of bounds")
+        buf[at:at + ENTRY] = with_params(bytes(buf[at:at + ENTRY]), replace(reg.params, gain_tenths=tenths))
+    out = [r.raw for r in records]
+    out[song.end] = rec(b"qSvE", records[song.end].raw, bytes(buf))
+    result = reassemble(data, out)
+    require_valid(result)
+    return result
+
+
 def _style_region(
     data: bytes,
     region_num: int,
     *,
-    region_gain_db: int,
+    region_gain_db: float,
     colour: int | None,
     fade_in_ms: int = 0,
     fade_out_ms: int = 0,
@@ -441,12 +533,10 @@ def _style_region(
 ) -> bytes:
     from logicxkit.logic.services.regions.fades import Fade
     from logicxkit.logic.services.regions.region_edit import set_fade
-    from logicxkit.logic.services.regions.region_params import RegionParams
-    from logicxkit.logic.services.regions.region_params_write import set_colour, set_params
+    from logicxkit.logic.services.regions.region_params_write import set_colour
 
-    if region_gain_db != 0:
-        clamped = max(int(LOGIC_REGION_GAIN_MIN_DB), min(int(LOGIC_REGION_GAIN_MAX_DB), int(region_gain_db)))
-        data = set_params(data, region_num, RegionParams(gain=clamped), track_count=track_count)
+    if abs(region_gain_db) >= 0.05:
+        data = set_logic_region_gain_db(data, region_num, region_gain_db, track_count=track_count)
     if colour is not None:
         data = set_colour(data, region_num, colour, track_count=track_count)
     if fade_in_ms > 0 or fade_out_ms > 0:
@@ -470,7 +560,7 @@ class LogicRegionSpotSpec:
     project_sr: int
     src_sr: int
     total_frames: int
-    region_gain_db: int = 0
+    region_gain_db: float = 0.0
     colour: int | None = None
     strip_res: StripSilenceResult | None = None
 
@@ -614,31 +704,6 @@ def hide_and_power_off_tracks(
     return data
 
 
-def _on_rmtree_exc(func: Any, path: str, _exc: BaseException) -> None:
-    try:
-        os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
-        func(path)
-    except OSError:
-        pass
-
-
-def cleanup_dir_safe(path: Path) -> None:
-    """Safely remove a temporary directory without following symlinks/junctions."""
-    is_link = path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction())
-    if path.exists() and not is_link:
-        shutil.rmtree(path, onexc=_on_rmtree_exc)
-
-
-def _remove_path_safe(path: Path) -> None:
-    """Remove a directory, file, or symlink safely without traversing symlink targets."""
-    if path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction()):
-        path.unlink(missing_ok=True)
-    elif path.is_dir():
-        cleanup_dir_safe(path)
-    elif path.exists():
-        path.unlink(missing_ok=True)
-
-
 def commit_logicx_bundle_atomic(
     staged_bundle: Path,
     dest_bundle: Path,
@@ -646,26 +711,13 @@ def commit_logicx_bundle_atomic(
     replace_existing: bool,
 ) -> None:
     """Atomically replace *dest_bundle* with *staged_bundle* using same-filesystem ``os.replace``."""
-    dest_bundle.parent.mkdir(parents=True, exist_ok=True)
-    dest_present = dest_bundle.exists() or dest_bundle.is_symlink()
-    if dest_present:
-        if not replace_existing:
-            raise FileExistsError(f"Logic Pro project already exists: {dest_bundle}")
-        if dest_bundle.exists() and not dest_bundle.is_symlink() and not dest_bundle.is_dir():
-            raise IsADirectoryError(f"Cannot overwrite non-directory file with .logicx bundle: {dest_bundle}")
-        backup = dest_bundle.with_name(f".{dest_bundle.name}.sp_bak_{os.getpid()}")
-        _remove_path_safe(backup)
-        os.replace(dest_bundle, backup)
-        try:
-            os.replace(staged_bundle, dest_bundle)
-        except BaseException:
-            _remove_path_safe(dest_bundle)
-            if backup.exists() or backup.is_symlink():
-                os.replace(backup, dest_bundle)
-            raise
-        _remove_path_safe(backup)
-    else:
-        os.replace(staged_bundle, dest_bundle)
+    commit_project_dir_atomic(
+        staged_bundle,
+        dest_bundle,
+        replace_existing=replace_existing,
+        daw_label="Logic Pro",
+        file_collision_error=IsADirectoryError,
+    )
 
 
 def collect_logic_assignable_folders(

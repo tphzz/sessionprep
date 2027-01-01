@@ -24,13 +24,7 @@
 #define AppName         "SessionPrep"
 #define AppPublisher    "Benjamin Zeiss"
 #define AppPublisherURL "https://github.com/bzeiss/sessionprep"
-#if ARCH_SUFFIX == "win-universal"
-  #define AppExe "{code:GetGuiExe}"
-  #define AppCli "{code:GetCliExe}"
-#else
-  #define AppExe "sessionprep-gui-" + ARCH_SUFFIX + ".exe"
-  #define AppCli "sessionprep-" + ARCH_SUFFIX + ".exe"
-#endif
+#define AppExe          "sessionprep-gui-" + ARCH_SUFFIX + ".exe"
 #define AppIconSrc      "..\..\sessionprepgui\res\sessionprep.ico"
 #if VER >= 0x06040000
   #define AppIconHash   GetSHA256OfFile(AddBackslash(SourcePath) + AppIconSrc)
@@ -63,11 +57,13 @@ SetupIconFile={#AppIconSrc}
 UninstallDisplayName={#AppName}
 UninstallDisplayIcon={app}\sessionprep.ico
 
-Compression=lzma
+Compression=lzma2
+LZMANumBlockThreads=4
 SolidCompression=yes
 WizardStyle=modern
 
-; Tell Inno Setup to broadcast WM_SETTINGCHANGE so Explorer picks up PATH changes.
+; Tell Inno Setup to broadcast WM_SETTINGCHANGE so uninstalling a legacy
+; installation that added PATH refreshes Explorer cleanly.
 ChangesEnvironment=yes
 
 ; lowest = per-user by default; the dialog lets the user switch to all-users (admin).
@@ -76,9 +72,6 @@ PrivilegesRequiredOverridesAllowed=dialog
 #if ARCH_SUFFIX == "win-arm64"
 ArchitecturesAllowed=arm64
 ArchitecturesInstallIn64BitMode=arm64
-#elif ARCH_SUFFIX == "win-universal"
-ArchitecturesAllowed=x64compatible or arm64
-ArchitecturesInstallIn64BitMode=x64compatible or arm64
 #else
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
@@ -107,38 +100,30 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "startmenu"; \
-  Description: "Create a Start Menu shortcut for SessionPrep GUI"; \
+  Description: "Create a Start Menu shortcut for SessionPrep"; \
   GroupDescription: "Shortcuts:"
-Name: "addtopath"; \
-  Description: "Add installation directory to PATH (enables 'sessionprep' CLI in any terminal)"; \
-  GroupDescription: "System:"
 
 ; ---------------------------------------------------------------------------
 ; Files
 ; ---------------------------------------------------------------------------
 
+[InstallDelete]
+; Clean up standalone CLI binaries left over from earlier 0.4.x upgrades.
+Type: files; Name: "{app}\sessionprep-win-x64.exe"
+Type: files; Name: "{app}\sessionprep-win-arm64.exe"
+
 [Files]
 ; Icon, used by the uninstaller entry and shortcuts.
-; Placed before architecture-specific solid blocks so x64 installs never
-; decompress the skipped arm64 payload to reach it, and skipped on upgrades
-; when an identical icon already exists so Windows shell/taskhostw icon handles
-; cannot stall DeleteFileW. Note: restartreplace applies in admin (all-users)
-; mode and is ignored in non-admin per-user installs.
+; Skipped on upgrades when an identical icon already exists so Windows
+; shell/taskhostw icon handles cannot stall DeleteFileW. Note: restartreplace
+; applies in admin (all-users) mode and is ignored in non-admin per-user installs.
 Source: "{#AppIconSrc}"; \
   DestDir: "{app}"; \
   DestName: "sessionprep.ico"; \
   Flags: ignoreversion restartreplace; \
   Check: NeedsIconInstall
 
-#if ARCH_SUFFIX == "win-universal"
-Source: "..\..\{#DIST_DIR}\x64\sessionprep-gui.dist\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs solidbreak; Check: not IsArm64
-Source: "..\..\{#DIST_DIR}\x64\sessionprep.dist\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs; Check: not IsArm64
-Source: "..\..\{#DIST_DIR}\arm64\sessionprep-gui.dist\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs solidbreak; Check: IsArm64
-Source: "..\..\{#DIST_DIR}\arm64\sessionprep.dist\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs; Check: IsArm64
-#else
 Source: "..\..\{#DIST_DIR}\sessionprep-gui.dist\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs solidbreak
-Source: "..\..\{#DIST_DIR}\sessionprep.dist\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs
-#endif
 
 ; ---------------------------------------------------------------------------
 ; Shortcuts
@@ -188,22 +173,8 @@ begin
   end;
 end;
 
-#if ARCH_SUFFIX == "win-universal"
-function GetGuiExe(Param: String): String;
-begin
-  if IsArm64 then Result := 'sessionprep-gui-win-arm64.exe'
-  else Result := 'sessionprep-gui-win-x64.exe';
-end;
-
-function GetCliExe(Param: String): String;
-begin
-  if IsArm64 then Result := 'sessionprep-win-arm64.exe'
-  else Result := 'sessionprep-win-x64.exe';
-end;
-#endif
-
 const
-  { Registry sub-keys for the two PATH locations. }
+  { Registry sub-keys for cleaning up legacy PATH entries on uninstall. }
   AdminEnvKey = 'SYSTEM\CurrentControlSet\Control\Session Manager\Environment';
   UserEnvKey  = 'Environment';
 
@@ -255,26 +226,14 @@ begin
               (Pos(';' + Needle + '\;', Haystack) > 0);
 end;
 
-{ Append Dir to PATH only if it is not already present. }
-procedure AddDirToPath(const Dir: string);
-var
-  OldPath: string;
-begin
-  OldPath := GetPath;
-  if DirInPath(Dir, OldPath) then
-    Exit;  { idempotent - already present }
-  if OldPath = '' then
-    SetPath(Dir)
-  else
-    SetPath(OldPath + ';' + Dir);
-end;
-
-{ Remove Dir from PATH, handling all trailing-backslash variants. }
+{ Clean up legacy PATH entries added by older 0.4.x installers on uninstall. }
 procedure RemoveDirFromPath(const Dir: string);
 var
   OldPath, D, P: string;
 begin
   OldPath := GetPath;
+  if not DirInPath(Dir, OldPath) then
+    Exit;
   D := RemoveBackslash(Dir);
   P := OldPath;
   { middle of PATH:  ;DIR\ -> ;  and  ;DIR -> empty, merges with next ; }
@@ -291,15 +250,6 @@ begin
   end;
 end;
 
-{ Called by the installer after files are laid down. }
-procedure CurStepChanged(CurStep: TSetupStep);
-begin
-  if CurStep = ssPostInstall then
-    if WizardIsTaskSelected('addtopath') then
-      AddDirToPath(ExpandConstant('{app}'));
-end;
-
-{ Called by the uninstaller after files are removed. }
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep = usPostUninstall then

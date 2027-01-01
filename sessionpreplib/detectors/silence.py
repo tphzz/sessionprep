@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from ..detector import TrackDetector
 from ..models import DetectorResult, IssueLocation, Severity, TrackContext, LifecyclePhase
-from ..audio import is_silent
 
 
 class SilenceDetector(TrackDetector):
@@ -24,11 +23,13 @@ class SilenceDetector(TrackDetector):
             "<br/><br/>"
             "<b>Interpretation</b><br/>"
             "Silent files may be placeholders, accidentally empty exports, "
-            "or intentionally blank tracks. Confirm with the mix engineer "
-            "before mastering."
+            "or intentionally blank tracks. Confirm with the client or producer "
+            "whether the track should be dropped or replaced before mixing."
         )
 
     def analyze(self, track: TrackContext) -> DetectorResult:
+        from ..audio import is_silent
+
         if is_silent(track):
             return DetectorResult(
                 detector_id=self.id,

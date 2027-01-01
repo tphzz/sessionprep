@@ -15,4 +15,5 @@ sessionprep_*.deb
 sessionprep-*.rpm
 
 # Windows installers
-sessionprep-*-win-universal-setup.exe
+sessionprep-*-win-x64-setup.exe
+sessionprep-*-win-arm64-setup.exe

@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-import math
 from typing import TYPE_CHECKING, Any
 
 from PySide6.QtCore import QObject, QSignalBlocker, Qt, Signal, Slot
@@ -18,7 +17,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from sessionpreplib.audio import NOISE_FLOOR_PEAK_DB
+from sessionpreplib.audio_utils import NOISE_FLOOR_PEAK_DB
 from sessionpreplib.daw_processor import is_repaired_transfer_track
 from sessionpreplib.models import GAIN_STAGING_OFF
 from sessionpreplib.processors.peak_capped_rms import update_post_gain_metrics
@@ -40,7 +39,14 @@ from ..theme import (
 from ..widgets import BatchComboBox, BatchToolButton, TableCellDoubleSpinBox
 from . import group_utils
 from .table_layout import TRACK_TABLE_RIGHT_MIN_WIDTH, apply_track_table_layout
-from .table_widgets import AnalysisCellLabel, TrackCol, _PAGE_TABS, _SortableItem, _make_analysis_cell
+from .table_widgets import (
+    AnalysisCellLabel,
+    TrackCol,
+    _PAGE_TABS,
+    _PHASE_SETUP,
+    _SortableItem,
+    _make_analysis_cell,
+)
 
 if TYPE_CHECKING:
     from PySide6.QtWidgets import QSplitter, QStackedWidget, QTabWidget
@@ -56,9 +62,6 @@ class _SetupRowContext:
     group_color_map: dict[str, str]
     group_color_rank: dict[str, int]
     group_link_map: dict[str, bool]
-    pt_gain_mode: str
-    leaf_shift_db: float
-    fader_ceiling_db: float
 _ANCHOR_TO_OVERRIDE: dict[str, str | None] = {
     "Default": None,
     "Max": "max",
@@ -127,7 +130,27 @@ def _mode_display_info(track: Any, pr: Any) -> tuple[str, str | None, str, str]:
         tips.append("Matched by force_peak pattern")
     if data.get("boost_clamped"):
         tips.append("Auto gain clamped to max boost ceiling")
+    relaxed_db = float(data.get("outlier_relaxed_db", 0.0) or 0.0)
+    if relaxed_db >= 0.05:
+        tips.append(f"Outlier peak relaxed +{relaxed_db:.1f} dB under fader rebalancing")
+    elif data.get("rebalance_outlier"):
+        tips.append("Classified as fader rebalance outlier")
     return label, override, color, "\n".join(tips)
+
+
+def apply_gain_spinbox_tooltip(spin: QDoubleSpinBox, pr: Any, *, gs_off: bool = False) -> None:
+    """Set or clear the Phase 2 Gain spinbox outlier-relaxation tooltip."""
+    if gs_off or pr is None or not isinstance(getattr(pr, "data", None), dict):
+        spin.setToolTip("")
+        return
+    relaxed_db = float(pr.data.get("outlier_relaxed_db", 0.0) or 0.0)
+    if relaxed_db >= 0.05:
+        unrel = float(pr.data.get("gain_db_before_outlier_relax", float(pr.gain_db) - relaxed_db))
+        spin.setToolTip(
+            f"Outlier peak relaxed +{relaxed_db:.1f} dB (unrelaxed {unrel:+.1f} dB \u2192 {float(pr.gain_db):+.1f} dB)"
+        )
+    else:
+        spin.setToolTip("")
 
 
 class TrackTableController(QObject):
@@ -161,7 +184,6 @@ class TrackTableController(QObject):
         on_create_group_combo: Callable[[int, Any], None] | None = None,
         on_is_analysis_running: Callable[[], bool] | None = None,
         on_is_repair_running: Callable[[], bool] | None = None,
-        on_get_dawproject_topology: Callable[[], Any] | None = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
@@ -175,9 +197,60 @@ class TrackTableController(QObject):
         self._on_create_group_combo = on_create_group_combo
         self._on_is_analysis_running = on_is_analysis_running
         self._on_is_repair_running = on_is_repair_running
-        self._on_get_dawproject_topology = on_get_dawproject_topology
 
         self.batch_filenames: set[str] = set()
+        self._setup_table_dirty: bool = False
+        self._file_tab_refresh_seq: int = 0
+        self._mode_refresh_seq: int = 0
+
+    def bind_setup_table(self, table: _SetupDragTable) -> None:
+        """Attach Phase 3's setup table after lazy Phase 3 materialization."""
+        self._setup_table = table
+
+    def mark_setup_table_dirty(self) -> None:
+        """Mark Phase 3's setup table for deferred refresh on next Phase 3 entry."""
+        self._setup_table_dirty = True
+
+    def clear_setup_table_dirty(self) -> None:
+        """Clear any pending deferred Phase 3 setup-table refresh flag."""
+        self._setup_table_dirty = False
+
+    @Slot()
+    def request_setup_table_refresh(self) -> None:
+        """Refresh Phase 3's setup table immediately if Phase 3 is active, else defer."""
+        current_phase = getattr(self._shell, "current_phase", None)
+        if self._setup_table is not None and callable(current_phase) and current_phase() == _PHASE_SETUP:
+            self.populate_setup_table()
+        else:
+            self._setup_table_dirty = True
+
+    def flush_setup_table_if_dirty(self) -> None:
+        """Populate Phase 3's setup table if any Phase 2 changes were deferred."""
+        if self._setup_table_dirty:
+            self.populate_setup_table()
+
+    def refresh_setup_repaired_tooltips(self) -> None:
+        """Update [R] repaired-track tooltips in place on Gain Staging switches without rebuilding rows."""
+        session = self._state.session
+        table = self._setup_table
+        if not session or table is None:
+            return
+        manifest = session.transfer_manifest
+        if self._setup_table_dirty or table.rowCount() != len(manifest):
+            self.request_setup_table_refresh()
+            return
+        out_map = {t.filename: t for t in session.output_tracks}
+        entry_by_id = {e.entry_id: e for e in manifest}
+        for row in range(table.rowCount()):
+            item = table.item(row, 2)
+            if item is None:
+                continue
+            entry = entry_by_id.get(item.data(Qt.ItemDataRole.UserRole))
+            if entry is None:
+                continue
+            track = out_map.get(entry.output_filename)
+            if track is not None and is_repaired_transfer_track(session, track):
+                item.setToolTip(self._repaired_setup_tooltip(session, track))
 
     # ── Track selection & row lookup ─────────────────────────────────────
 
@@ -241,7 +314,14 @@ class TrackTableController(QObject):
             if isinstance(w, AnalysisCellLabel):
                 w.set_selected(row in selected_rows)
 
-    def set_analysis_cell(self, row: int, track: Any, detectors: Any = None) -> None:
+    def set_analysis_cell(
+        self,
+        row: int,
+        track: Any,
+        detectors: Any = None,
+        *,
+        defer_style: bool = False,
+    ) -> None:
         session = self._state.session
         triage_map = session.detection_triage if session is not None else None
         config = session.config if session is not None else None
@@ -251,18 +331,16 @@ class TrackTableController(QObject):
             track, detectors, triage_map, config=config
         )
         tooltip = track_analysis_tooltip(track, detectors, triage_map, config=config)
-        lbl, item = _make_analysis_cell(html, sort_key, tooltip)
+        lbl, item = _make_analysis_cell(html, sort_key, tooltip, defer_style=defer_style)
         if prev_bg is not None and prev_bg.style() != Qt.BrushStyle.NoBrush:
             item.setBackground(prev_bg)
-            c = prev_bg.color()
-            lbl.setProperty("_base_ss", lbl.styleSheet())
-            trimmed = lbl.styleSheet().rstrip().rstrip("}").rstrip()
-            lbl.setStyleSheet(f"{trimmed} background-color: rgb({c.red()}, {c.green()}, {c.blue()}); }}")
+            if not defer_style:
+                c = prev_bg.color()
+                lbl.setProperty("_base_ss", lbl.styleSheet())
+                trimmed = lbl.styleSheet().rstrip().rstrip("}").rstrip()
+                lbl.setStyleSheet(f"{trimmed} background-color: rgb({c.red()}, {c.green()}, {c.blue()}); }}")
         self._track_table.setItem(row, TrackCol.ANALYSIS, item)
         self._track_table.setCellWidget(row, TrackCol.ANALYSIS, lbl)
-        sel_model = self._track_table.selectionModel()
-        if sel_model is not None:
-            lbl.set_selected(any(idx.row() == row for idx in sel_model.selectedRows()), force=True)
 
     def find_table_row(self, filename: str) -> int:
         for row in range(self._track_table.rowCount()):
@@ -287,34 +365,45 @@ class TrackTableController(QObject):
                 self._track_table.setItem(row, col, cell)
         self._track_table.setSortingEnabled(True)
 
-    def populate_table(self, session: Any) -> None:
+    def populate_table(self, session: Any, *, auto_fit: bool = True) -> None:
         """Update the Phase 2 track table with analysis results."""
         self._track_table.setSortingEnabled(False)
         track_map = {t.filename: t for t in session.tracks}
         dets = session.detectors if hasattr(session, "detectors") else None
-        for row in range(self._track_table.rowCount()):
-            for col in (
-                TrackCol.CLASSIFICATION,
-                TrackCol.GAIN,
-                TrackCol.ANCHOR,
-                TrackCol.GROUP,
-                TrackCol.PROCESSING,
-            ):
-                self._track_table.removeCellWidget(row, col)
-            fname_item = self._track_table.item(row, TrackCol.FILE)
-            track = track_map.get(fname_item.text()) if fname_item else None
-            if track is not None:
-                self.populate_track_row(row, track, dets)
+        gcm = group_utils.group_color_map(self._state)
+        with self._track_table.batch_update():
+            for row in range(self._track_table.rowCount()):
+                for col in (
+                    TrackCol.CLASSIFICATION,
+                    TrackCol.GAIN,
+                    TrackCol.ANCHOR,
+                    TrackCol.GROUP,
+                    TrackCol.PROCESSING,
+                ):
+                    if self._track_table.cellWidget(row, col) is not None:
+                        self._track_table.removeCellWidget(row, col)
+                fname_item = self._track_table.item(row, TrackCol.FILE)
+                track = track_map.get(fname_item.text()) if fname_item else None
+                if track is not None:
+                    self.populate_track_row(row, track, dets, gcm=gcm)
         self._track_table.setSortingEnabled(True)
         self.sync_analysis_selection_capsules()
-        self.auto_fit_track_table()
+        if auto_fit:
+            self.auto_fit_track_table()
 
-    def populate_track_row(self, row: int, track: Any, detectors: Any) -> None:
+    def populate_track_row(
+        self,
+        row: int,
+        track: Any,
+        detectors: Any,
+        *,
+        gcm: dict[str, str] | None = None,
+    ) -> None:
         ch_item = _SortableItem(str(track.channels), track.channels)
         ch_item.setForeground(QColor(COLORS["metadata"]))
         self._track_table.setItem(row, TrackCol.CHANNELS, ch_item)
 
-        self.set_analysis_cell(row, track, detectors)
+        self.set_analysis_cell(row, track, detectors, defer_style=(track.status == "OK"))
 
         pr = track.processor_results.get("bimodal_normalize") if track.processor_results else None
         if track.status != "OK":
@@ -322,8 +411,8 @@ class TrackTableController(QObject):
         elif pr and pr.classification == "Silent":
             self._set_static_cls_gain(row, "Silent", "silent", FILE_COLOR_SILENT, "0.0 dB", 0.0)
         elif pr:
-            self._install_classification_and_gain_widgets(row, track, pr)
-            self.create_anchor_combo(row, track)
+            self._install_classification_and_gain_widgets(row, track, pr, defer_style=(track.status == "OK"))
+            self.create_anchor_combo(row, track, defer_style=(track.status == "OK"))
         else:
             gain = track.manual_gain_db
             self._track_table.setItem(row, TrackCol.CLASSIFICATION, _SortableItem("", "zzz"))
@@ -336,8 +425,8 @@ class TrackTableController(QObject):
         if track.status == "OK":
             if self._on_create_group_combo is not None:
                 self._on_create_group_combo(row, track)
-            self.create_processing_button(row, track)
-            group_utils.apply_row_group_color(self._track_table, self._state, row, track.group)
+            self.create_processing_button(row, track, defer_style=True)
+            group_utils.apply_row_group_color(self._track_table, self._state, row, track.group, gcm)
 
     def _set_static_cls_gain(
         self, row: int, cls_text: str, cls_sort: str, cls_color: QColor, gain_text: str, gain_val: float
@@ -355,10 +444,17 @@ class TrackTableController(QObject):
             return session.effective_gain_staging_mode() == GAIN_STAGING_OFF
         return self._state.gain_staging_mode == GAIN_STAGING_OFF
 
-    def _install_classification_and_gain_widgets(self, row: int, track: Any, pr: Any) -> None:
+    def _install_classification_and_gain_widgets(
+        self,
+        row: int,
+        track: Any,
+        pr: Any,
+        *,
+        defer_style: bool = False,
+    ) -> None:
         label, override, _color, _tip = _mode_display_info(track, pr)
         self._track_table.setItem(row, TrackCol.CLASSIFICATION, _SortableItem(label, label.lower()))
-        self.replace_classification_combo(row, track, pr)
+        self.replace_classification_combo(row, track, pr, defer_style=defer_style)
 
         gs_off = self._gain_staging_is_off()
         gain_db = 0.0 if gs_off else pr.gain_db
@@ -373,138 +469,51 @@ class TrackTableController(QObject):
         spin.blockSignals(False)
         spin.setProperty("track_filename", track.filename)
         spin.setEnabled(not gs_off and override != "Skip" and pr.classification != "Skip")
+        apply_gain_spinbox_tooltip(spin, pr, gs_off=gs_off)
         spin.valueChanged.connect(lambda value, s=spin: self.on_gain_changed(value, s))
         self._track_table.setCellWidget(row, TrackCol.GAIN, spin)
 
     # ── Phase 3 setup table population ───────────────────────────────────
 
-    def _resolve_clip_trim_daw_context(
-        self,
-        dp_state: dict[str, Any],
-        prefix: str,
-        raw_method: Any,
-        ceiling: float,
-    ) -> tuple[str, float, float]:
-        from sessionpreplib.signal_flow import resolve_effective_gain_mode
-
-        flat = self._state.flat_config()
-        gs_mode = self._state.gain_staging_mode
-        mode = resolve_effective_gain_mode(raw_method, gain_staging_mode=gs_mode)
-        stage_buses = gs_mode != GAIN_STAGING_OFF and bool(flat.get(f"{prefix}_stage_bus_faders", True))
-        can_shift = stage_buses and (
-            mode == "clip_gain_and_fader"
-            or (bool(flat.get(f"{prefix}_apply_trim_gain", True)) and mode == "trim_and_fader")
-        )
-        return mode, (self._read_leaf_shift_db(dp_state) if can_shift else 0.0), ceiling
-
-    def _resolve_setup_staging_context(
-        self, dp_state: dict[str, Any],
-    ) -> tuple[str, float, float]:
-        from sessionpreplib.daw_processors.cubase import CubaseDawProcessor
-        from sessionpreplib.daw_processors.dawproject import DawProjectDawProcessor
-        from sessionpreplib.daw_processors.logic import LogicDawProcessor
-        from sessionpreplib.daw_processors.protools import ProToolsDawProcessor
-        from sessionpreplib.daw_processors.reaper import ReaperDawProcessor
-        from sessionpreplib.daw_processors.studiopro import StudioProDawProcessor
-        from sessionpreplib.signal_flow import (
-            TRACK_GAIN_METHOD_CLIP,
-            TRACK_GAIN_METHOD_TRIM,
-            resolve_effective_gain_mode,
-        )
-
-        active_dp = self._state.active_daw_processor
-        gs_mode = self._state.gain_staging_mode
-        if not isinstance(
-            active_dp,
-            (
-                ProToolsDawProcessor,
-                LogicDawProcessor,
-                ReaperDawProcessor,
-                StudioProDawProcessor,
-                CubaseDawProcessor,
-                DawProjectDawProcessor,
-            ),
-        ):
-            return resolve_effective_gain_mode(TRACK_GAIN_METHOD_CLIP, gain_staging_mode=gs_mode), 0.0, 12.0
-        flat = self._state.flat_config()
-        if isinstance(active_dp, ProToolsDawProcessor):
-            mode = resolve_effective_gain_mode(TRACK_GAIN_METHOD_CLIP, gain_staging_mode=gs_mode)
-            can_shift = (
-                gs_mode != GAIN_STAGING_OFF
-                and mode == "clip_gain_and_fader"
-                and bool(flat.get("protools_stage_bus_faders", True))
-            )
-            return mode, (self._read_leaf_shift_db(dp_state) if can_shift else 0.0), float(active_dp.fader_ceiling_db)
-        for cls, prefix in (
-            (LogicDawProcessor, "logic"),
-            (ReaperDawProcessor, "reaper"),
-            (StudioProDawProcessor, "studiopro"),
-            (CubaseDawProcessor, "cubase"),
-        ):
-            if isinstance(active_dp, cls):
-                raw_method = flat.get(f"{prefix}_track_gain_method")
-                if raw_method is None:
-                    raw_method = flat.get(f"{prefix}_gain_mode")
-                return self._resolve_clip_trim_daw_context(
-                    dp_state, prefix, raw_method, float(active_dp.fader_ceiling_db)
-                )
-        raw_method = flat.get("dawproject_track_gain_method")
-        if raw_method is None:
-            raw_method = flat.get("dawproject_gain_mode")
-        mode = resolve_effective_gain_mode(
-            raw_method, gain_staging_mode=gs_mode, default_method=TRACK_GAIN_METHOD_TRIM,
-        )
-        ceiling = float(active_dp.fader_ceiling_db)
-        topo = self._on_get_dawproject_topology() if self._on_get_dawproject_topology is not None else None
-        has_cal = bool(getattr(topo, "has_calibrated_donor", False))
-        stage_buses = gs_mode != GAIN_STAGING_OFF and bool(flat.get("dawproject_stage_bus_faders", True))
-        can_shift = stage_buses and (
-            mode == "clip_gain_and_fader"
-            or (bool(flat.get("dawproject_apply_trim_gain", True)) and has_cal and mode == "trim_and_fader")
-        )
-        return mode, (self._read_leaf_shift_db(dp_state) if can_shift else 0.0), ceiling
-
     @Slot()
     def populate_setup_table(self) -> None:
-        """Refresh the Session Setup track table from the transfer manifest."""
+        """Refresh the Phase 3 template-assignment sources table from the transfer manifest."""
         session = self._state.session
         table = self._setup_table
         if not session or table is None:
             return
+        self._setup_table_dirty = False
         self.setup_table_populating_changed.emit(True)
         table.setSortingEnabled(False)
         try:
-            table.setRowCount(0)
-            manifest = session.transfer_manifest
-            if not manifest:
-                return
+            with table.batch_update():
+                table.setRowCount(0)
+                manifest = session.transfer_manifest
+                if not manifest:
+                    return
 
-            out_map = {t.filename: t for t in session.output_tracks}
-            table.setRowCount(len(manifest))
-            gcm = group_utils.group_color_map(self._state)
-            gcm_rank = group_utils.group_rank_map(self._state)
-            glm = group_utils.gain_linked_map(self._state)
+                out_map = {t.filename: t for t in session.output_tracks}
+                table.setRowCount(len(manifest))
+                gcm = group_utils.group_color_map(self._state)
+                gcm_rank = group_utils.group_rank_map(self._state)
+                glm = group_utils.gain_linked_map(self._state)
 
-            dp_state = (
-                session.daw_state.get(self._state.active_daw_processor.id, {})
-                if session.daw_state and self._state.active_daw_processor
-                else {}
-            )
-            assignments: dict[str, str] = dp_state.get("assignments", {})
-            pt_gain_mode, leaf_shift_db, fader_ceiling_db = self._resolve_setup_staging_context(dp_state)
+                dp_state = (
+                    session.daw_state.get(self._state.active_daw_processor.id, {})
+                    if session.daw_state and self._state.active_daw_processor
+                    else {}
+                )
+                assignments: dict[str, str] = dp_state.get("assignments", {})
 
-            setup_ctx = _SetupRowContext(
-                out_map=out_map,
-                assignments=assignments,
-                group_color_map=gcm,
-                group_color_rank=gcm_rank,
-                group_link_map=glm,
-                pt_gain_mode=pt_gain_mode,
-                leaf_shift_db=leaf_shift_db,
-                fader_ceiling_db=fader_ceiling_db,
-            )
-            for row, entry in enumerate(manifest):
-                self._populate_setup_row(row, entry, setup_ctx)
+                setup_ctx = _SetupRowContext(
+                    out_map=out_map,
+                    assignments=assignments,
+                    group_color_map=gcm,
+                    group_color_rank=gcm_rank,
+                    group_link_map=glm,
+                )
+                for row, entry in enumerate(manifest):
+                    self._populate_setup_row(row, entry, setup_ctx)
         finally:
             table.setSortingEnabled(True)
             self.setup_table_populating_changed.emit(False)
@@ -520,18 +529,6 @@ class TrackTableController(QObject):
         table.resizeColumnsToContents()
         self.setup_column_modes_requested.emit()
         self.setup_splitter_fit_requested.emit()
-
-    @staticmethod
-    def _read_leaf_shift_db(dp_state: dict[str, Any]) -> float:
-        sf = dp_state.get("signal_flow")
-        if not isinstance(sf, dict):
-            return 0.0
-        raw_sh = sf.get("leaf_fader_shift_db", 0.0)
-        try:
-            sh_f = float(raw_sh) if raw_sh is not None and not isinstance(raw_sh, bool) else 0.0
-        except (TypeError, ValueError):
-            sh_f = 0.0
-        return sh_f if math.isfinite(sh_f) else 0.0
 
     def _live_repair_labels(self, session: Any, track: Any) -> list[str]:
         ids: list[str] = list(track.repair_recipe.applied_ids())
@@ -553,6 +550,20 @@ class TrackTableController(QObject):
             ids = [k for k in (track.applied_processors or ()) if k in REPAIR_NAMES]
         return [REPAIR_NAMES[k] for k in ids if k in REPAIR_NAMES]
 
+    def _repaired_setup_tooltip(self, session: Any, track: Any) -> str:
+        names = self._live_repair_labels(session, track)
+        detail = ", ".join(names) if names else "Corrective repairs"
+        gs_note = (
+            "Gain Staging is Off (0.0 dB pre-insert & faders)."
+            if self._state.gain_staging_mode == GAIN_STAGING_OFF
+            else "Peak-Capped RMS gain staging is applied non-destructively."
+        )
+        if session.prepare_state != "ready":
+            return (
+                f"Pending Prepare \u2014 run Phase 2 Prepare to render unity-gain repaired WAV ({detail}).\n{gs_note}"
+            )
+        return f"Auto-routed unity-gain repaired WAV ({detail}).\n{gs_note}"
+
     def _make_setup_file_item(self, entry: Any, track: Any) -> _SortableItem:
         session = self._state.session
         is_repaired = bool(track is not None and session is not None and is_repaired_transfer_track(session, track))
@@ -562,19 +573,7 @@ class TrackTableController(QObject):
         fname_item.setFlags(fname_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
         fname_item.setData(Qt.ItemDataRole.UserRole, entry.entry_id)
         if is_repaired and track is not None and session is not None:
-            names = self._live_repair_labels(session, track)
-            detail = ", ".join(names) if names else "Corrective repairs"
-            gs_note = (
-                "Gain Staging is Off (0.0 dB pre-insert & faders)."
-                if self._state.gain_staging_mode == GAIN_STAGING_OFF
-                else "Peak-Capped RMS gain staging is applied non-destructively."
-            )
-            if session.prepare_state != "ready":
-                fname_item.setToolTip(
-                    f"Pending Prepare \u2014 run Phase 2 Prepare to render unity-gain repaired WAV ({detail}).\n{gs_note}"
-                )
-            else:
-                fname_item.setToolTip(f"Auto-routed unity-gain repaired WAV ({detail}).\n{gs_note}")
+            fname_item.setToolTip(self._repaired_setup_tooltip(session, track))
         return fname_item
 
     def _populate_setup_row(
@@ -585,11 +584,9 @@ class TrackTableController(QObject):
     ) -> None:
         out_map, assignments = ctx.out_map, ctx.assignments
         gcm, gcm_rank, glm = ctx.group_color_map, ctx.group_color_rank, ctx.group_link_map
-        pt_gain_mode, leaf_shift_db, fader_ceiling_db = ctx.pt_gain_mode, ctx.leaf_shift_db, ctx.fader_ceiling_db
         table = self._setup_table
         assert table is not None
         track = out_map.get(entry.output_filename)
-        pr = next(iter(track.processor_results.values()), None) if track and track.processor_results else None
 
         tn_item = _SortableItem(entry.daw_track_name, protools_sort_key(entry.daw_track_name))
         tn_item.setForeground(QColor(COLORS["text"]))
@@ -612,239 +609,46 @@ class TrackTableController(QObject):
         ch_item.setForeground(QColor(COLORS["metadata"]))
         table.setItem(row, 3, ch_item)
 
-        clip_text, clip_val, fader_text, fader_val = self._setup_gain_display(track, pr, pt_gain_mode)
-        shifted_row = assigned and abs(leaf_shift_db) >= 0.05
-        if shifted_row:
-            fader_val = round(max(-144.0, min(fader_ceiling_db, fader_val + leaf_shift_db)), 1)
-            fader_text = self._fmt_signed_db(fader_val)
-        cg_item = _SortableItem(clip_text, clip_val)
-        cg_item.setFlags(cg_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-        cg_muted = "(baked)" in clip_text or (self._state.gain_staging_mode == GAIN_STAGING_OFF and abs(clip_val) < 0.05)
-        cg_item.setForeground(QColor(COLORS["metadata"] if cg_muted else COLORS["text"]))
-        table.setItem(row, 4, cg_item)
-
-        fg_item = self._make_setup_fader_item(
-            fader_text, fader_val, pt_gain_mode=pt_gain_mode, shifted_row=shifted_row, leaf_shift_db=leaf_shift_db,
-        )
-        table.setItem(row, 5, fg_item)
-
         grp = entry.group
         grp_label = group_utils.group_display_name(self._state, grp, glm) if grp else ""
         grp_rank = gcm_rank.get(grp, len(gcm_rank)) if grp else len(gcm_rank)
         grp_item = _SortableItem(grp_label, grp_rank)
         grp_item.setFlags(grp_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
         grp_item.setForeground(QColor(COLORS["text"]))
-        table.setItem(row, 6, grp_item)
+        table.setItem(row, 4, grp_item)
 
-        if table.columnCount() > 7:
+        if table.columnCount() > 5:
             strip_item = _SortableItem("", (3, 0, entry.daw_track_name))
             strip_item.setFlags(strip_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
             strip_item.setForeground(QColor(COLORS["dim"]))
-            table.setItem(row, 7, strip_item)
+            table.setItem(row, 5, strip_item)
 
         group_utils.apply_row_group_color(table, self._state, row, grp, gcm)
-
-    def _make_setup_fader_item(
-        self,
-        fader_text: str,
-        fader_val: float,
-        *,
-        pt_gain_mode: str,
-        shifted_row: bool,
-        leaf_shift_db: float,
-    ) -> _SortableItem:
-        fg_item = _SortableItem(fader_text, fader_val)
-        fg_item.setFlags(fg_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-        is_unity_fader = (not self._state.preserve_incoming_balance) or pt_gain_mode in (
-            "clip_gain_unity", "trim_unity", "none",
-        )
-        fg_color = (
-            COLORS["information"] if shifted_row
-            else COLORS["metadata"] if (is_unity_fader and abs(fader_val) < 0.05)
-            else COLORS["text"]
-        )
-        fg_item.setForeground(QColor(fg_color))
-        if shifted_row:
-            from ..daw.capabilities import capabilities_for_processor
-
-            bus_word = capabilities_for_processor(self._state.active_daw_processor).bus_plural
-            fg_item.setToolTip(
-                f"Includes {leaf_shift_db:+.1f} dB global leaf headroom shift so downstream {bus_word} converge."
-            )
-        return fg_item
-
-    @staticmethod
-    def _fmt_signed_db(val: float) -> str:
-        return "0.0 dB" if abs(val) < 0.05 else f"{val:+.1f} dB"
-
-    def _format_plan_display(
-        self, staging: Any, gain_mode: str, *, clip_modes: tuple[str, ...],
-    ) -> tuple[str, float, str, float]:
-        pre_gain = staging.clip_gain_db if gain_mode in clip_modes else staging.trim_gain_db
-        if abs(staging.baked_gain_db) >= 0.05 and abs(pre_gain) < 0.05:
-            pre_text = "0.0 dB (baked)"
-        else:
-            pre_text = self._fmt_signed_db(pre_gain)
-        return pre_text, pre_gain, self._fmt_signed_db(staging.fader_db), staging.fader_db
-
-    def _fallback_gain_display(
-        self, clip_gain: float, fader_gain: float, gain_mode: str, *, apply_trim: bool,
-    ) -> tuple[str, float, str, float]:
-        if gain_mode in ("none", "fader_only"):
-            return "0.0 dB", 0.0, "0.0 dB", 0.0
-        if gain_mode in ("trim_and_fader", "trim_unity") and not apply_trim:
-            return "0.0 dB", 0.0, "0.0 dB", 0.0
-        if gain_mode in ("trim_unity", "clip_gain_unity"):
-            fader_gain = 0.0
-        return self._fmt_signed_db(clip_gain), clip_gain, self._fmt_signed_db(fader_gain), fader_gain
-
-    def _setup_logic_gain_display(
-        self, dp: Any, session: Any, track: Any, clip_gain: float, fader_gain: float, pt_gain_mode: str,
-    ) -> tuple[str, float, str, float]:
-        from sessionpreplib.daw_processors.logic_signal_flow import resolve_logic_track_staging
-
-        flat = self._state.flat_config()
-        is_trim = pt_gain_mode in ("trim_and_fader", "trim_unity")
-        apply_trim = bool(flat.get("logic_apply_trim_gain", True)) and is_trim
-        try:
-            lp_staging = resolve_logic_track_staging(
-                session, track, gain_mode=pt_gain_mode,
-                apply_trim_gain=apply_trim, fader_ceiling_db=float(dp.fader_ceiling_db),
-            )
-        except ValueError:
-            lp_staging = None
-        if lp_staging is not None:
-            c_txt, c_val, f_txt, f_val = self._format_plan_display(
-                lp_staging, pt_gain_mode, clip_modes=("clip_gain_and_fader", "clip_gain_unity"),
-            )
-            if pt_gain_mode in ("clip_gain_and_fader", "clip_gain_unity") and abs(lp_staging.baked_gain_db) < 1e-9:
-                c_txt = f"{int(round(c_val)):+d} dB" if abs(c_val) >= 0.5 else "0 dB"
-            return c_txt, c_val, f_txt, f_val
-        return self._fallback_gain_display(clip_gain, fader_gain, pt_gain_mode, apply_trim=apply_trim)
-
-    def _setup_studiopro_gain_display(
-        self, dp: Any, session: Any, track: Any, clip_gain: float, fader_gain: float, pt_gain_mode: str,
-    ) -> tuple[str, float, str, float]:
-        from sessionpreplib.daw_processors.studiopro_signal_flow import resolve_studiopro_track_staging
-
-        flat = self._state.flat_config()
-        is_trim = pt_gain_mode in ("trim_and_fader", "trim_unity")
-        apply_trim = bool(flat.get("studiopro_apply_trim_gain", True)) and is_trim
-        try:
-            sp_staging = resolve_studiopro_track_staging(
-                session, track, gain_mode=pt_gain_mode,
-                apply_trim_gain=apply_trim, fader_ceiling_db=float(dp.fader_ceiling_db),
-            )
-        except ValueError:
-            sp_staging = None
-        if sp_staging is not None:
-            return self._format_plan_display(
-                sp_staging, pt_gain_mode, clip_modes=("clip_gain_and_fader", "clip_gain_unity"),
-            )
-        return self._fallback_gain_display(clip_gain, fader_gain, pt_gain_mode, apply_trim=apply_trim)
-
-    def _setup_cubase_gain_display(
-        self, dp: Any, session: Any, track: Any, clip_gain: float, fader_gain: float, pt_gain_mode: str,
-    ) -> tuple[str, float, str, float]:
-        from sessionpreplib.daw_processors.cubase_signal_flow import resolve_cubase_track_staging
-
-        flat = self._state.flat_config()
-        is_trim = pt_gain_mode in ("trim_and_fader", "trim_unity")
-        apply_trim = bool(flat.get("cubase_apply_trim_gain", True)) and is_trim
-        try:
-            cb_staging = resolve_cubase_track_staging(
-                session, track, gain_mode=pt_gain_mode,
-                apply_trim_gain=apply_trim, fader_ceiling_db=float(dp.fader_ceiling_db),
-            )
-        except ValueError:
-            cb_staging = None
-        if cb_staging is not None:
-            return self._format_plan_display(
-                cb_staging, pt_gain_mode, clip_modes=("clip_gain_and_fader", "clip_gain_unity"),
-            )
-        return self._fallback_gain_display(clip_gain, fader_gain, pt_gain_mode, apply_trim=apply_trim)
-
-    def _setup_gain_display(self, track: Any, pr: Any, pt_gain_mode: str) -> tuple[str, float, str, float]:
-        from sessionpreplib.daw_processors.cubase import CubaseDawProcessor
-        from sessionpreplib.daw_processors.dawproject import DawProjectDawProcessor
-        from sessionpreplib.daw_processors.dawproject_signal_flow import resolve_dawproject_track_staging
-        from sessionpreplib.daw_processors.logic import LogicDawProcessor
-        from sessionpreplib.daw_processors.protools import ProToolsDawProcessor
-        from sessionpreplib.daw_processors.protools_ptx import resolve_protools_track_staging
-        from sessionpreplib.daw_processors.reaper import ReaperDawProcessor
-        from sessionpreplib.daw_processors.reaper_signal_flow import resolve_reaper_track_staging
-        from sessionpreplib.daw_processors.studiopro import StudioProDawProcessor
-
-        dp = self._state.active_daw_processor
-        session = self._state.session
-        clip_gain = pr.gain_db if pr else 0.0
-        fader_gain = pr.data.get("fader_offset", 0.0) if pr else 0.0
-        if isinstance(dp, CubaseDawProcessor) and track is not None and session is not None:
-            return self._setup_cubase_gain_display(dp, session, track, clip_gain, fader_gain, pt_gain_mode)
-        if isinstance(dp, StudioProDawProcessor) and track is not None and session is not None:
-            return self._setup_studiopro_gain_display(dp, session, track, clip_gain, fader_gain, pt_gain_mode)
-        if isinstance(dp, LogicDawProcessor) and track is not None and session is not None:
-            return self._setup_logic_gain_display(dp, session, track, clip_gain, fader_gain, pt_gain_mode)
-        if isinstance(dp, ReaperDawProcessor) and track is not None and session is not None:
-            flat = self._state.flat_config()
-            is_trim = pt_gain_mode in ("trim_and_fader", "trim_unity")
-            apply_trim = bool(flat.get("reaper_apply_trim_gain", True)) and is_trim
-            try:
-                rp_staging = resolve_reaper_track_staging(
-                    session, track, gain_mode=pt_gain_mode,
-                    apply_trim_gain=apply_trim, fader_ceiling_db=float(dp.fader_ceiling_db),
-                )
-            except ValueError:
-                rp_staging = None
-            if rp_staging is not None:
-                return self._format_plan_display(
-                    rp_staging, pt_gain_mode, clip_modes=("clip_gain_and_fader", "clip_gain_unity"),
-                )
-            return self._fallback_gain_display(clip_gain, fader_gain, pt_gain_mode, apply_trim=apply_trim)
-        if isinstance(dp, DawProjectDawProcessor) and track is not None and session is not None:
-            flat = self._state.flat_config()
-            topo = self._on_get_dawproject_topology() if self._on_get_dawproject_topology is not None else None
-            has_cal = bool(getattr(topo, "has_calibrated_donor", False))
-            is_trim = pt_gain_mode in ("trim_and_fader", "trim_unity")
-            apply_trim = bool(flat.get("dawproject_apply_trim_gain", True)) and is_trim and has_cal
-            try:
-                dp_staging = resolve_dawproject_track_staging(
-                    session, track, gain_mode=pt_gain_mode,
-                    apply_trim_gain=apply_trim, fader_ceiling_db=float(dp.fader_ceiling_db),
-                    leaf_trim_min_db=getattr(topo, "donor_min_db", None) if has_cal else None,
-                    leaf_trim_max_db=getattr(topo, "donor_max_db", None) if has_cal else None,
-                )
-            except ValueError:
-                dp_staging = None
-            if dp_staging is not None:
-                return self._format_plan_display(
-                    dp_staging, pt_gain_mode, clip_modes=("clip_gain_and_fader", "clip_gain_unity"),
-                )
-            return self._fallback_gain_display(clip_gain, fader_gain, pt_gain_mode, apply_trim=apply_trim)
-        if isinstance(dp, ProToolsDawProcessor) and track is not None and session is not None:
-            try:
-                staging = resolve_protools_track_staging(
-                    session, track, gain_mode=pt_gain_mode, fader_ceiling_db=float(dp.fader_ceiling_db),
-                )
-            except ValueError:
-                staging = None
-            if staging is not None:
-                return self._format_plan_display(
-                    staging, "clip_gain_and_fader", clip_modes=("clip_gain_and_fader",),
-                )
-            return self._fallback_gain_display(clip_gain, fader_gain, pt_gain_mode, apply_trim=False)
-        return self._fmt_signed_db(clip_gain), clip_gain, self._fmt_signed_db(fader_gain), fader_gain
 
     # ── Mode & gain overrides ────────────────────────────────────────────
 
     @staticmethod
-    def style_classification_combo(combo: QComboBox, color_hex: str) -> None:
-        combo.setStyleSheet(f"QComboBox {{ color: {color_hex}; font-weight: bold; }}")
+    def style_classification_combo(combo: QComboBox, color_hex: str, *, defer_style: bool = False) -> None:
+        css = f"QComboBox {{ color: {color_hex}; font-weight: bold; }}"
+        combo.setProperty("_base_ss", css)
+        if not defer_style and combo.styleSheet() != css:
+            combo.setStyleSheet(css)
 
-    def _populate_mode_combo_items(self, combo: BatchComboBox, track: Any, pr: Any) -> str:
-        """Populate/update *combo* items in place and return the displayed Gain Mode label."""
+    def _sync_mode_combo_items(
+        self,
+        combo: BatchComboBox,
+        track: Any,
+        pr: Any,
+        *,
+        defer_style: bool = False,
+    ) -> tuple[str, bool]:
+        """Update *combo* items only when its rendered mode state changed."""
         label, override, color_hex, tooltip = _mode_display_info(track, pr)
         gs_off = self._gain_staging_is_off()
+        state = (gs_off, override, label, color_hex, tooltip)
+        if combo.property("_mode_render_state") == state and combo.count() > 0:
+            combo.setProperty("track_filename", track.filename)
+            return label, False
         selected_idx = 0
         marker = change_marker_icon()
         with QSignalBlocker(combo):
@@ -865,13 +669,33 @@ class TrackTableController(QObject):
                 combo.setCurrentIndex(selected_idx)
         combo.setEnabled(not gs_off)
         combo.setProperty("track_filename", track.filename)
+        combo.setProperty("_mode_render_state", state)
         combo.setToolTip(tooltip)
-        self.style_classification_combo(combo, color_hex)
+        self.style_classification_combo(combo, color_hex, defer_style=defer_style)
+        return label, True
+
+    def _populate_mode_combo_items(
+        self,
+        combo: BatchComboBox,
+        track: Any,
+        pr: Any,
+        *,
+        defer_style: bool = False,
+    ) -> str:
+        """Populate/update *combo* items in place and return the displayed Gain Mode label."""
+        label, _changed = self._sync_mode_combo_items(combo, track, pr, defer_style=defer_style)
         return label
 
-    def replace_classification_combo(self, row: int, track: Any, pr: Any) -> BatchComboBox:
+    def replace_classification_combo(
+        self,
+        row: int,
+        track: Any,
+        pr: Any,
+        *,
+        defer_style: bool = False,
+    ) -> BatchComboBox:
         combo = BatchComboBox()
-        self._populate_mode_combo_items(combo, track, pr)
+        self._populate_mode_combo_items(combo, track, pr, defer_style=defer_style)
         combo.activated.connect(lambda idx, c=combo: self.on_classification_changed(idx, c))
         self._track_table.setCellWidget(row, TrackCol.CLASSIFICATION, combo)
         return combo
@@ -909,9 +733,15 @@ class TrackTableController(QObject):
             if track.classification_override == new_override:
                 return
             track.classification_override = new_override
-            self.recalculate_processor(track)
-            self.update_track_row(fname)
-            self.refresh_file_tab(track)
+            mode_seq = self._mode_refresh_seq
+            file_seq = self._file_tab_refresh_seq
+            synced = self.recalculate_processor(track)
+            if not synced or self._mode_refresh_seq == mode_seq:
+                self.update_track_row(fname)
+            else:
+                self.update_track_analysis_cell(fname)
+            if self._file_tab_refresh_seq == file_seq:
+                self.refresh_file_tab(track)
         self.prepare_stale_requested.emit()
 
     def on_gain_changed(self, value: float, spin: Any = None) -> None:
@@ -933,6 +763,7 @@ class TrackTableController(QObject):
             pr.data["gain_db_individual"] = float(value)
             update_post_gain_metrics(pr, track, float(value), allow_disk_reload=False)
             needs_tp_hydration = bool(pr.data.get("true_peak_unverified"))
+        file_seq = self._file_tab_refresh_seq
         self.linked_group_levels_requested.emit()
         if needs_tp_hydration or (self._on_is_repair_running is not None and self._on_is_repair_running()):
             self.repair_plan_requested.emit([track], False)
@@ -945,12 +776,44 @@ class TrackTableController(QObject):
                 effective = float(pr.gain_db) if pr else float(value)
                 gain_sort.setText(f"{effective:+.1f}")
                 gain_sort._sort_key = effective
-        if self._state.current_track and self._state.current_track.filename == fname:
+        if (
+            self._file_tab_refresh_seq == file_seq
+            and self._state.current_track
+            and self._state.current_track.filename == fname
+        ):
             self.file_report_refresh_requested.emit(track)
+
+    def sync_gain_spinboxes(self, session: Any) -> None:
+        """Update Phase 2 Gain column spinboxes in place without triggering manual_gain_db overrides."""
+        track_map = {t.filename: t for t in (session.tracks or ())}
+        sorting = self._track_table.isSortingEnabled()
+        self._track_table.setSortingEnabled(False)
+        try:
+            for row in range(self._track_table.rowCount()):
+                fname_item = self._track_table.item(row, TrackCol.FILE)
+                if fname_item is None:
+                    continue
+                trk = track_map.get(fname_item.text())
+                if trk is None or trk.status != "OK":
+                    continue
+                pr = trk.processor_results.get("bimodal_normalize")
+                if pr is None:
+                    continue
+                spin = self._track_table.cellWidget(row, TrackCol.GAIN)
+                if isinstance(spin, QDoubleSpinBox):
+                    with QSignalBlocker(spin):
+                        spin.setValue(float(pr.gain_db))
+                    apply_gain_spinbox_tooltip(spin, pr, gs_off=self._gain_staging_is_off())
+                gain_sort = self._track_table.item(row, TrackCol.GAIN)
+                if isinstance(gain_sort, _SortableItem):
+                    gain_sort.setText(f"{pr.gain_db:+.1f}")
+                    gain_sort._sort_key = float(pr.gain_db)
+        finally:
+            self._track_table.setSortingEnabled(sorting)
 
     # ── RMS Anchor column ────────────────────────────────────────────────
 
-    def create_anchor_combo(self, row: int, track: Any) -> None:
+    def create_anchor_combo(self, row: int, track: Any, *, defer_style: bool = False) -> None:
         anchor_label = _OVERRIDE_TO_LABEL.get(track.rms_anchor_override, "Default")
         self._track_table.setItem(row, TrackCol.ANCHOR, _SortableItem(anchor_label, anchor_label.lower()))
         combo = BatchComboBox()
@@ -960,7 +823,10 @@ class TrackTableController(QObject):
         combo.blockSignals(False)
         combo.setProperty("track_filename", track.filename)
         combo.setEnabled(not self._gain_staging_is_off())
-        combo.setStyleSheet(f"QComboBox {{ color: {COLORS['text']}; }}")
+        css = f"QComboBox {{ color: {COLORS['text']}; }}"
+        combo.setProperty("_base_ss", css)
+        if not defer_style and combo.styleSheet() != css:
+            combo.setStyleSheet(css)
         combo.textActivated.connect(lambda text, c=combo: self.on_rms_anchor_changed(text, c))
         self._track_table.setCellWidget(row, TrackCol.ANCHOR, combo)
 
@@ -991,7 +857,7 @@ class TrackTableController(QObject):
 
     # ── Processing column ────────────────────────────────────────────────
 
-    def create_processing_button(self, row: int, track: Any) -> None:
+    def create_processing_button(self, row: int, track: Any, *, defer_style: bool = False) -> None:
         if track.status != "OK":
             self._track_table.setItem(row, TrackCol.PROCESSING, _SortableItem("", "zzz"))
             return
@@ -1011,9 +877,9 @@ class TrackTableController(QObject):
         btn.repair_action.triggered.connect(lambda _c=False, t=track: self.track_repairs_requested.emit(t))
         btn.setMenu(menu)
         menu.aboutToShow.connect(lambda b=btn, t=track: self.update_processing_button_label(b, t, []))
-        self.update_processing_button_label(btn, track, [])
         applied_count = len(track.repair_recipe.applied_ids())
         self._track_table.setItem(row, TrackCol.PROCESSING, _SortableItem("", -applied_count))
+        self.update_processing_button_label(btn, track, [], row=row, defer_style=defer_style)
         self._track_table.setCellWidget(row, TrackCol.PROCESSING, btn)
 
     def _format_processing_tooltip(self, track: Any, applied: list[str], recommended: set[str]) -> str:
@@ -1037,7 +903,15 @@ class TrackTableController(QObject):
         lines.append("Click to toggle per-track repairs or configure & A/B in the File pane.")
         return "\n".join(lines)
 
-    def update_processing_button_label(self, btn: Any, track: Any, processors: Any = ()) -> None:
+    def update_processing_button_label(
+        self,
+        btn: Any,
+        track: Any,
+        processors: Any = (),
+        *,
+        row: int | None = None,
+        defer_style: bool = False,
+    ) -> None:
         del processors
         options = track_repair_options(track, self._state.session)
         recipe = track.repair_recipe
@@ -1067,17 +941,24 @@ class TrackTableController(QObject):
         applied = recipe.applied_ids()
         if not applied:
             btn.setText("None")
-            btn.setStyleSheet(f"QToolButton {{ color: {COLORS['dim']}; }}")
+            css = f"QToolButton {{ color: {COLORS['dim']}; }}"
         elif len(applied) <= 2:
             btn.setText("+".join(REPAIR_SHORT_LABELS[k] for k in applied))
-            btn.setStyleSheet(f"QToolButton {{ color: {COLORS['text']}; font-weight: 600; }}")
+            css = f"QToolButton {{ color: {COLORS['text']}; font-weight: 600; }}"
         else:
             btn.setText(f"{len(applied)} active")
-            btn.setStyleSheet(f"QToolButton {{ color: {COLORS['text']}; font-weight: 600; }}")
+            css = f"QToolButton {{ color: {COLORS['text']}; font-weight: 600; }}"
+        btn.setProperty("_base_ss", css)
         btn.setToolTip(self._format_processing_tooltip(track, applied, options.recommended))
-        row = self.find_table_row(track.filename)
-        if row >= 0:
-            sort_item = self._track_table.item(row, TrackCol.PROCESSING)
+        target_row = self.find_table_row(track.filename) if row is None else row
+        if not defer_style:
+            if target_row >= 0 and self._track_table.cellWidget(target_row, TrackCol.PROCESSING) is btn:
+                tint = group_utils.tint_group_color(self._state, track.group)
+                self._track_table.refresh_widget_row_color(target_row, btn, tint)
+            elif btn.styleSheet() != css:
+                btn.setStyleSheet(css)
+        if target_row >= 0:
+            sort_item = self._track_table.item(target_row, TrackCol.PROCESSING)
             if isinstance(sort_item, _SortableItem):
                 sort_item._sort_key = -len(applied)
 
@@ -1196,14 +1077,14 @@ class TrackTableController(QObject):
         self._track_table.setSortingEnabled(True)
         self._track_table.restore_selection(self.batch_filenames)
         self.batch_filenames = set()
-        self.populate_setup_table()
+        self.request_setup_table_refresh()
         if self._state.current_track:
             self.refresh_file_tab(self._state.current_track)
 
-    def recalculate_processor(self, track: Any) -> None:
+    def recalculate_processor(self, track: Any) -> bool:
         session = self._state.session
         if not session or not session.processors:
-            return
+            return False
         if (
             track.audio_data is None
             or track.repair_recipe.active
@@ -1212,12 +1093,46 @@ class TrackTableController(QObject):
             or (self._on_is_repair_running is not None and self._on_is_repair_running())
         ):
             self.repair_plan_requested.emit([track], False)
-            return
+            return False
         for proc in session.processors:
             result = proc.process(track)
             result.data["gain_db_individual"] = result.gain_db
             track.processor_results[proc.id] = result
         self.linked_group_levels_requested.emit()
+        return True
+
+    def _sync_gain_and_anchor_cells(
+        self,
+        row: int,
+        track: Any,
+        pr: Any,
+        *,
+        gs_off: bool,
+    ) -> None:
+        gain_val = 0.0 if gs_off else (pr.gain_db if pr else (track.manual_gain_db or 0.0))
+        is_skip = (track.classification_override == "Skip") or (pr is not None and pr.classification == "Skip")
+        want_enabled = not gs_off and not is_skip
+        spin = self._track_table.cellWidget(row, TrackCol.GAIN)
+        if isinstance(spin, QDoubleSpinBox):
+            if abs(spin.value() - gain_val) > 1e-9:
+                with QSignalBlocker(spin):
+                    spin.setValue(gain_val)
+            if spin.isEnabled() != want_enabled:
+                spin.setEnabled(want_enabled)
+            apply_gain_spinbox_tooltip(spin, pr, gs_off=gs_off)
+        gain_sort = self._track_table.item(row, TrackCol.GAIN)
+        if isinstance(gain_sort, _SortableItem):
+            text = (
+                f"{gain_val:+.1f}"
+                if isinstance(spin, QDoubleSpinBox)
+                else (f"{gain_val:+.1f} dB" if pr or track.manual_gain_db is not None else "")
+            )
+            if gain_sort.text() != text:
+                gain_sort.setText(text)
+            gain_sort._sort_key = gain_val
+        anchor_w = self._track_table.cellWidget(row, TrackCol.ANCHOR)
+        if isinstance(anchor_w, QComboBox) and anchor_w.isEnabled() != (not gs_off):
+            anchor_w.setEnabled(not gs_off)
 
     @Slot()
     def refresh_mode_column(self) -> None:
@@ -1225,91 +1140,100 @@ class TrackTableController(QObject):
         session = self._state.session
         if not session:
             return
+        self._mode_refresh_seq += 1
         gs_off = self._gain_staging_is_off()
         track_map = {t.filename: t for t in session.tracks}
+        gcm = group_utils.group_color_map(self._state)
         sorting = self._track_table.isSortingEnabled()
         self._track_table.setSortingEnabled(False)
-        for row in range(self._track_table.rowCount()):
-            fname_item = self._track_table.item(row, TrackCol.FILE)
-            track = track_map.get(fname_item.text()) if fname_item else None
-            if not track or track.status != "OK":
-                continue
-            pr = track.processor_results.get("bimodal_normalize")
-            if not pr or pr.classification == "Silent":
-                continue
+        try:
+            with self._track_table.batch_update():
+                for row in range(self._track_table.rowCount()):
+                    fname_item = self._track_table.item(row, TrackCol.FILE)
+                    track = track_map.get(fname_item.text()) if fname_item else None
+                    if not track or track.status != "OK":
+                        continue
+                    pr = track.processor_results.get("bimodal_normalize")
+                    if not pr:
+                        continue
+                    if pr.classification == "Silent":
+                        self._sync_gain_and_anchor_cells(row, track, pr, gs_off=gs_off)
+                        continue
+                    existing = self._track_table.cellWidget(row, TrackCol.CLASSIFICATION)
+                    if isinstance(existing, BatchComboBox):
+                        label, mode_changed = self._sync_mode_combo_items(existing, track, pr, defer_style=True)
+                    else:
+                        self.replace_classification_combo(row, track, pr, defer_style=True)
+                        label, _, _, _ = _mode_display_info(track, pr)
+                        mode_changed = True
+                    sort_item = self._track_table.item(row, TrackCol.CLASSIFICATION)
+                    if isinstance(sort_item, _SortableItem) and sort_item.text() != label:
+                        sort_item.setText(label)
+                        sort_item._sort_key = label.lower()
+                    self._sync_gain_and_anchor_cells(row, track, pr, gs_off=gs_off)
+                    if mode_changed:
+                        group_utils.apply_row_group_color(self._track_table, self._state, row, track.group, gcm)
+        finally:
+            self._track_table.setSortingEnabled(sorting)
+
+    def _update_single_track_row(
+        self,
+        row: int,
+        track: Any,
+        detectors: Any,
+        *,
+        gs_off: bool,
+        gcm: dict[str, str],
+    ) -> None:
+        self.set_analysis_cell(row, track, detectors, defer_style=(track.status == "OK"))
+        pr = track.processor_results.get("bimodal_normalize")
+        self._sync_gain_and_anchor_cells(row, track, pr, gs_off=gs_off)
+        if pr is not None and pr.classification != "Silent":
             existing = self._track_table.cellWidget(row, TrackCol.CLASSIFICATION)
             if isinstance(existing, BatchComboBox):
-                label = self._populate_mode_combo_items(existing, track, pr)
+                label, _changed = self._sync_mode_combo_items(existing, track, pr, defer_style=True)
             else:
-                self.replace_classification_combo(row, track, pr)
-                label, _, _, _ = _mode_display_info(track, pr)
+                self.replace_classification_combo(row, track, pr, defer_style=True)
+                label, _override, _color, _tip = _mode_display_info(track, pr)
             sort_item = self._track_table.item(row, TrackCol.CLASSIFICATION)
             if isinstance(sort_item, _SortableItem):
                 sort_item.setText(label)
                 sort_item._sort_key = label.lower()
-            is_skip = (track.classification_override == "Skip") or (pr.classification == "Skip")
-            gain_val = 0.0 if gs_off else pr.gain_db
-            spin = self._track_table.cellWidget(row, TrackCol.GAIN)
-            if isinstance(spin, QDoubleSpinBox):
-                spin.blockSignals(True)
-                spin.setValue(gain_val)
-                spin.setEnabled(not gs_off and not is_skip)
-                spin.blockSignals(False)
-            gain_sort = self._track_table.item(row, TrackCol.GAIN)
-            if isinstance(gain_sort, _SortableItem):
-                gain_sort.setText(f"{gain_val:+.1f}")
-                gain_sort._sort_key = gain_val
-            anchor_w = self._track_table.cellWidget(row, TrackCol.ANCHOR)
-            if isinstance(anchor_w, QComboBox):
-                anchor_w.setEnabled(not gs_off)
-            group_utils.apply_row_group_color(self._track_table, self._state, row, track.group)
-        self._track_table.setSortingEnabled(sorting)
+        group_utils.apply_row_group_color(self._track_table, self._state, row, track.group, gcm)
+
+    def update_track_rows(self, filenames: Iterable[str]) -> None:
+        """Batch-update Phase 2 table rows for *filenames* with one column fit and setup-table sync."""
+        session = self._state.session
+        targets = set(filenames)
+        if not session or not targets:
+            return
+        track_map = {t.filename: t for t in session.tracks if t.filename in targets}
+        if not track_map:
+            return
+        row_map: dict[str, int] = {}
+        for row in range(self._track_table.rowCount()):
+            item = self._track_table.item(row, TrackCol.FILE)
+            if item is not None and item.text() in track_map:
+                row_map[item.text()] = row
+        if not row_map:
+            return
+        gs_off = self._gain_staging_is_off()
+        gcm = group_utils.group_color_map(self._state)
+        sorting = self._track_table.isSortingEnabled()
+        self._track_table.setSortingEnabled(False)
+        try:
+            with self._track_table.batch_update():
+                for fname, row in row_map.items():
+                    self._update_single_track_row(
+                        row, track_map[fname], session.detectors, gs_off=gs_off, gcm=gcm
+                    )
+        finally:
+            self._track_table.setSortingEnabled(sorting)
+        self.ensure_analysis_column_fits()
+        self.request_setup_table_refresh()
 
     def update_track_row(self, filename: str) -> None:
-        session = self._state.session
-        if not session:
-            return
-        track = next((t for t in session.tracks if t.filename == filename), None)
-        row = self.find_table_row(filename) if track else -1
-        if not track or row < 0:
-            return
-
-        self.set_analysis_cell(row, track, session.detectors)
-
-        gs_off = self._gain_staging_is_off()
-        pr = track.processor_results.get("bimodal_normalize")
-        new_gain = 0.0 if gs_off else (pr.gain_db if pr else (track.manual_gain_db or 0.0))
-        is_skip = (track.classification_override == "Skip") or (pr is not None and pr.classification == "Skip")
-
-        spin = self._track_table.cellWidget(row, TrackCol.GAIN)
-        if isinstance(spin, QDoubleSpinBox):
-            spin.blockSignals(True)
-            spin.setValue(new_gain)
-            spin.setEnabled(not gs_off and not is_skip)
-            spin.blockSignals(False)
-        anchor_w = self._track_table.cellWidget(row, TrackCol.ANCHOR)
-        if isinstance(anchor_w, QComboBox):
-            anchor_w.setEnabled(not gs_off)
-        gain_sort = self._track_table.item(row, TrackCol.GAIN)
-        if isinstance(gain_sort, _SortableItem):
-            gain_sort.setText(
-                f"{new_gain:+.1f}"
-                if isinstance(spin, QDoubleSpinBox)
-                else (f"{new_gain:+.1f} dB" if pr or track.manual_gain_db is not None else "")
-            )
-            gain_sort._sort_key = new_gain
-
-        if pr is not None and pr.classification != "Silent":
-            label, _override, _color, _tip = _mode_display_info(track, pr)
-            self.replace_classification_combo(row, track, pr)
-            sort_item = self._track_table.item(row, TrackCol.CLASSIFICATION)
-            if isinstance(sort_item, _SortableItem):
-                sort_item.setText(label)
-                sort_item._sort_key = label.lower()
-
-        self.ensure_analysis_column_fits()
-        group_utils.apply_row_group_color(self._track_table, self._state, row, track.group)
-        self.populate_setup_table()
+        self.update_track_rows((filename,))
 
     def update_track_analysis_cell(self, filename: str) -> None:
         """Update only the Analysis column badge for *filename* in place without rebuilding widgets."""
@@ -1370,6 +1294,7 @@ class TrackTableController(QObject):
     def refresh_file_tab(self, track: Any) -> None:
         if not self._state.current_track or self._state.current_track.filename != track.filename:
             return
+        self._file_tab_refresh_seq += 1
         self.file_report_refresh_requested.emit(track)
         self.waveform_issues_refresh_requested.emit()
 

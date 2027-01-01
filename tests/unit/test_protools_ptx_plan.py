@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-import platform
+import sys
 
 import numpy as np
 import pytest
@@ -155,7 +155,7 @@ def test_explicit_ptxt_path_cross_platform_offline_connectivity_and_fetch(tmp_pa
     proj_dir.mkdir()
 
     # Backward-compatible group + name entry alongside two same-basename explicit ptxt_path entries on Linux
-    monkeypatch.setattr(platform, "system", lambda: "Linux")
+    monkeypatch.setattr(sys, "platform", "linux")
     instances = ProToolsDawProcessor.create_instances({
         "protools_templates": [
             {"group": "bnz", "name": "LegacyTpl"},
@@ -189,8 +189,10 @@ def test_explicit_ptxt_path_cross_platform_offline_connectivity_and_fetch(tmp_pa
     sess = SessionContext(tracks=[], output_tracks=[], config={})
     proc_a.fetch(sess, ignore_cache=False)
     proc_b.fetch(sess, ignore_cache=False)
-    assert len(cache_store) == 2  # Distinct cache keys for same-basename explicit paths!
+    # Offline .ptxt fetch reads directly from each source file without populating legacy JSON cache
+    assert cache_store == {}
     assert [f["name"] for f in sess.daw_state[proc_a.id]["folders"]] == ["KIK", "Sub"]
+    assert [f["name"] for f in sess.daw_state[proc_b.id]["folders"]] == ["KIK", "Sub"]
 
     # Missing project_dir, directory-as-ptxt_path, corrupt file, invalid path chars, and unknown backend
     proc_a.configure({"protools_transfer_backend": "offline_ptx", "protools_project_dir": str(tmp_path / "nope")})

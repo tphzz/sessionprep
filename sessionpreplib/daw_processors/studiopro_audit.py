@@ -104,19 +104,14 @@ def song_has_existing_audio(song: songlib.SongSession) -> bool:
     return bool(song.media)
 
 
-def _is_clean_slot1_mixtool(ch: songlib.SongChannel) -> bool:
-    """Return True if Slot 1 pre-fader insert on *ch* is a clean active Mixtool."""
+def _is_patchable_slot1_mixtool(ch: songlib.SongChannel) -> bool:
+    """Return True if Slot 1 pre-fader insert on *ch* is a patchable stock Mixtool."""
     slot1 = next((ins for ins in ch.inserts if not ins.post_fader and ins.slot_index == 0), None)
-    if slot1 is None or slot1.bypassed:
+    if slot1 is None:
         return False
     if (slot1.class_id or "").upper() != MIXTOOL_CLASS_ID.upper() and slot1.name.lower() != "mixtool":
         return False
-    params = slot1.parameters or {}
-    for flag_key in ("phaseflipleft", "phaseflipright", "dcblock", "channelflip", "mstransform"):
-        raw = params.get(flag_key)
-        if raw not in (None, 0, "0", False, 0.0):
-            return False
-    return True
+    return not slot1.preset_missing and bool(slot1.preset_path)
 
 
 @dataclass(frozen=True)
@@ -168,7 +163,7 @@ def _collect_template_warnings(
         more = f" (+{len(snap.blocked_slot1_buses) - 4} more)" if len(snap.blocked_slot1_buses) > 4 else ""
         warnings.append(
             f"Slot 1 is occupied by a non-Mixtool insert on bus(es): {sample}{more}. "
-            "Switch Pre-Insert Trim to 'Channel Input Trim (Built-in InputFX)' or free Slot 1."
+            "Switch Pre-Insert Trim to 'Channel Input Trim (Built-in)' or free Slot 1."
         )
     return warnings
 
@@ -259,7 +254,7 @@ def _load_studiopro_template_snapshot(
         for ch in song.channels
         if ch.kind in _AUDIO_BUS_KINDS
         and any(not ins.post_fader and ins.slot_index == 0 for ins in ch.inserts)
-        and not _is_clean_slot1_mixtool(ch)
+        and not _is_patchable_slot1_mixtool(ch)
     )
     snap = _StudioProTemplateSnapshot(
         generator=song.info.generator or "",
@@ -275,7 +270,15 @@ def _load_studiopro_template_snapshot(
     )
     if sig is not None:
         store_cached_template_snapshot("studiopro", sig, snap)
+        _warm_studiopro_topology_snapshot(song, path, sig)
     return snap, []
+
+
+def _warm_studiopro_topology_snapshot(song: object, path: Path, sig: tuple[str, int, int]) -> None:
+    """Populate the shared topology snapshot cache from an already-parsed ``songlib.SongSession``."""
+    from .template_audit_cache import warm_topology_snapshot_from_parsed
+
+    warm_topology_snapshot_from_parsed("studiopro", "studiopro_topo", sig, song, path)
 
 
 @dataclass(frozen=True)

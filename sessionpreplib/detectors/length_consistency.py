@@ -4,7 +4,7 @@ from collections import Counter
 
 from ..detector import SessionDetector
 from ..models import DetectorResult, Severity, SessionContext
-from ..audio import format_duration
+from ..audio_utils import format_duration
 
 
 class LengthConsistencyDetector(SessionDetector):
@@ -16,9 +16,9 @@ class LengthConsistencyDetector(SessionDetector):
     def html_help(cls) -> str:
         return (
             "<b>Description</b><br/>"
-            "Compares file lengths across all session files, normalised to a "
-            "common sample rate, to identify deviations from the most common "
-            "length."
+            "Compares track durations across all session files (even if sample "
+            "rates differ) to flag files that are shorter or longer than the "
+            "rest of the session."
             "<br/><br/>"
             "<b>Results</b><br/>"
             "<b>OK</b> – File length matches the session's most common length.<br/>"

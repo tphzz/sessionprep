@@ -47,6 +47,8 @@ class Phase2Page(QWidget):
     ) -> None:
         super().__init__(parent)
         self._detector_help = detector_help
+        self._phase_active = False
+        self._modal_suspended = False
 
         self.main_layout = QVBoxLayout(self)
         self.main_layout.setContentsMargins(0, 0, 0, 0)
@@ -75,6 +77,7 @@ class Phase2Page(QWidget):
         self.v_splitter.setStretchFactor(1, 1)
         self.v_splitter.setSizes([640, 260])
         self.main_layout.addWidget(self.v_splitter, 1)
+        self._sync_file_help_owner_active()
 
     def _build_toolbar(self) -> None:
         self.toolbar = QToolBar("Analysis", self)
@@ -197,8 +200,28 @@ class Phase2Page(QWidget):
         self.file_report.refresh_font(target)
         self.file_report_pane.refresh_fonts(target)
 
+    def set_phase_active(self, active: bool) -> None:
+        self._phase_active = bool(active)
+        self._sync_file_help_owner_active()
+
+    def set_modal_suspended(self, suspended: bool) -> None:
+        self._modal_suspended = bool(suspended)
+        self._sync_file_help_owner_active()
+
+    def _sync_file_help_owner_active(self) -> None:
+        pane = getattr(self, "file_report_pane", None)
+        tabs = getattr(self, "detail_tabs", None)
+        if pane is None or tabs is None:
+            return
+        pane.set_owner_active(
+            self._phase_active
+            and not self._modal_suspended
+            and tabs.currentIndex() == _TAB_FILE
+        )
+
     @Slot(int)
     def _on_detail_tab_changed(self, index: int) -> None:
         fs = getattr(self, "file_splitter", None)
         if fs is not None:
             fs.setVisible(index == _TAB_FILE)
+        self._sync_file_help_owner_active()

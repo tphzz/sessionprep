@@ -22,6 +22,7 @@ from sessionpreplib.mix_bands import (
     MixBandSpec,
     MixBandState,
 )
+from ..theme import MONO_FONT_FAMILY
 
 _WIDE_THRESHOLD = 1220
 _SHORT_NAME_THRESHOLD = 760
@@ -29,65 +30,65 @@ _TWO_ROW_THRESHOLD = 560
 
 _COMPACT_NAMES: tuple[str, ...] = ("SUB", "BASS", "UBAS", "LMID", "MIDS", "UMID", "TRBL", "UTRB")
 
-_STRIP_STYLE = """
-#mixBandStrip {
+_STRIP_STYLE = f"""
+#mixBandStrip {{
     background-color: #232528;
     border-top: 1px solid #444444;
-}
-QFrame#mixBandCell {
+}}
+QFrame#mixBandCell {{
     background-color: #2b2d31;
     border: 1px solid #3c3f45;
     border-radius: 3px;
-}
-QFrame#mixBandCell[audible="false"] {
+}}
+QFrame#mixBandCell[audible="false"] {{
     background-color: #1e2023;
     border: 1px solid #303237;
-}
-QFrame#mixBandCell[soloed="true"] {
+}}
+QFrame#mixBandCell[soloed="true"] {{
     background-color: #232f3e;
     border: 1px solid #4499ff;
-}
-QPushButton#mixBandSoloBtn, QPushButton#mixBandMuteBtn {
+}}
+QPushButton#mixBandSoloBtn, QPushButton#mixBandMuteBtn {{
     background-color: #34373d;
     color: #cccccc;
     border: 1px solid #4a4e56;
     border-radius: 2px;
-    font-family: Consolas, monospace;
+    font-family: {MONO_FONT_FAMILY};
     font-size: 8pt;
     font-weight: 600;
     padding: 0px;
-}
-QPushButton#mixBandSoloBtn:hover, QPushButton#mixBandMuteBtn:hover {
+}}
+QPushButton#mixBandSoloBtn:hover, QPushButton#mixBandMuteBtn:hover {{
     background-color: #42464e;
     color: #ffffff;
-}
-QPushButton#mixBandSoloBtn:checked {
+}}
+QPushButton#mixBandSoloBtn:checked {{
     background-color: #2a6db5;
     color: #ffffff;
     border: 1px solid #5caeff;
-}
-QPushButton#mixBandMuteBtn:checked {
+}}
+QPushButton#mixBandMuteBtn:checked {{
     background-color: #9e2f2f;
     color: #ffffff;
     border: 1px solid #ff6b6b;
-}
-QToolButton#mixBandResetBtn {
+}}
+QToolButton#mixBandResetBtn {{
     background-color: #32353b;
     color: #dddddd;
     border: 1px solid #4a4e56;
     border-radius: 3px;
     padding: 2px 8px;
     font-size: 8.5pt;
-}
-QToolButton#mixBandResetBtn:hover:enabled {
+}}
+QToolButton#mixBandResetBtn:hover:enabled {{
     background-color: #3f434b;
     color: #ffffff;
-}
-QToolButton#mixBandResetBtn:disabled {
+}}
+QToolButton#mixBandResetBtn:disabled {{
     background-color: #26282b;
     color: #666a70;
     border-color: #35383e;
-}
+}}
 """
 
 
@@ -128,7 +129,9 @@ class _MixBandCell(QFrame):
 
         self._range_lbl = QLabel(spec.range_label, self)
         self._range_lbl.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-        self._range_lbl.setStyleSheet("color: #9aa0a8; font-family: Consolas, monospace; font-size: 6.5pt;")
+        self._range_lbl.setStyleSheet(
+            f"color: #9aa0a8; font-family: {MONO_FONT_FAMILY}; font-size: 6.5pt;"
+        )
         row.addWidget(self._range_lbl)
 
         row.addStretch(1)
@@ -182,7 +185,7 @@ class _MixBandCell(QFrame):
             f"color: {title_color}; font-size: 7pt; font-weight: 700; padding: 0;"
         )
         self._range_lbl.setStyleSheet(
-            f"color: {'#9aa0a8' if audible else '#585c63'}; font-family: Consolas, monospace; font-size: 6.5pt;"
+            f"color: {'#9aa0a8' if audible else '#585c63'}; font-family: {MONO_FONT_FAMILY}; font-size: 6.5pt;"
         )
         self.style().unpolish(self)
         self.style().polish(self)

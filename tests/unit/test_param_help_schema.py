@@ -96,10 +96,10 @@ def test_explicit_param_help_and_group_override_registry():
 
 def test_all_builtin_params_have_complete_structured_help_and_groups():
     specs = _collect_all_specs()
-    # 166 library specs + 8 GUI Global General specs = 174 total
-    assert len(_collect_library_specs()) == 166
-    if len(specs) > 166:
-        assert len(specs) == 174
+    # 196 library specs + 11 GUI Global General specs = 207 total
+    assert len(_collect_library_specs()) == 196
+    if len(specs) > 196:
+        assert len(specs) == 207
 
     seen_keys: set[str] = set()
     for spec in specs:
@@ -150,8 +150,8 @@ def test_group_param_specs_orders_protools_and_general_cleanly():
     assert pt_groups == [
         "General & Mix Templates",
         "Gain Staging & Bus Calibration",
-        "Routing, Groups & Cleanup",
-        "Strip Silence (Subclip Placement)",
+        "Routing, Cleanup & Colors",
+        "Strip Silence",
         "PTSL Connection Settings",
     ]
     pt_counts: dict[str, int] = {
@@ -160,8 +160,8 @@ def test_group_param_specs_orders_protools_and_general_cleanly():
     assert pt_counts == {
         "General & Mix Templates": 4,
         "Gain Staging & Bus Calibration": 3,
-        "Routing, Groups & Cleanup": 5,
-        "Strip Silence (Subclip Placement)": 8,
+        "Routing, Cleanup & Colors": 6,
+        "Strip Silence": 8,
         "PTSL Connection Settings": 7,
     }
 
@@ -181,3 +181,116 @@ def test_resolve_param_help_handles_custom_report_as_key():
     assert resolve_param_group(custom_det) == "Reporting"
     labels: dict[Any, str] = resolve_choice_labels(custom_det)
     assert labels["skip"] == "Ignore (disable)"
+
+
+def test_gain_staging_and_headroom_params_report_phase3_impact_scope():
+    specs_by_key = {spec.key: spec for spec in _collect_library_specs()}
+    for key in (
+        "fader_headroom_db",
+        "fader_post_headroom_enabled",
+        "fader_post_max_peak_db",
+        "fader_rebalance_mode",
+        "fader_outlier_headroom_db",
+        "fader_rebalance_outlier_relax",
+    ):
+        scope = resolve_impact_scope(specs_by_key[key])
+        assert scope == "phase3", f"{key} should report phase3 impact scope, got {scope!r}"
+        assert impact_scope_label(scope) == "Applies in Phase 3"
+    for key in ("default_gain_staging_mode", "bimodal_normalize_default"):
+        scope = resolve_impact_scope(specs_by_key[key])
+        assert scope == "new_session", f"{key} should report new_session impact scope, got {scope!r}"
+        assert impact_scope_label(scope) == "New sessions"
+
+
+def _collect_gui_extra_specs() -> list[ParamSpec]:
+    try:
+        from sessionprepgui.prefs.ardour_prefs import _ARDOUR_TEMPLATES_SPEC, _ARDOUR_TRIM_LOCKED_SPEC
+        from sessionprepgui.prefs.config_pages import _DAWPROJECT_TEMPLATES_SPEC
+        from sessionprepgui.prefs.cubase_prefs import _CUBASE_TEMPLATES_SPEC, _CUBASE_TRIM_LOCKED_SPEC
+        from sessionprepgui.prefs.logic_prefs import _LOGIC_TEMPLATES_SPEC, _LOGIC_TRIM_LOCKED_SPEC
+        from sessionprepgui.prefs.protools_prefs import (
+            _PROTOOLS_TEMPLATES_SPEC,
+            _PROTOOLS_TRACK_GAIN_LOCKED_SPEC,
+        )
+        from sessionprepgui.prefs.reaper_prefs import _REAPER_TEMPLATES_SPEC
+        from sessionprepgui.prefs.studiopro_prefs import _STUDIOPRO_TEMPLATES_SPEC
+    except ImportError:
+        return []
+    return [
+        _PROTOOLS_TEMPLATES_SPEC,
+        _PROTOOLS_TRACK_GAIN_LOCKED_SPEC,
+        _DAWPROJECT_TEMPLATES_SPEC,
+        _REAPER_TEMPLATES_SPEC,
+        _LOGIC_TEMPLATES_SPEC,
+        _LOGIC_TRIM_LOCKED_SPEC,
+        _STUDIOPRO_TEMPLATES_SPEC,
+        _CUBASE_TEMPLATES_SPEC,
+        _CUBASE_TRIM_LOCKED_SPEC,
+        _ARDOUR_TEMPLATES_SPEC,
+        _ARDOUR_TRIM_LOCKED_SPEC,
+    ]
+
+
+_BANNED_HELP_JARGON: tuple[str, ...] = (
+    r"\bT_out\b", r"\bT_bulk\b", r"\bISBUS\b", r"\bAUXRECV\b", r"\bVOLPAN\b",
+    r"\bPEAKCOL\b", r"\bSOFFS\b", r"\bAABBGGRR\b", r"\bUColorSet\b",
+    r"\bvolumeCurve\b", r"fadeIn\.length", r"fadeOut\.length", r"\bplayStart\b",
+    r"<Clip>", r"<Clips/>", r"<ITEM>", r"scale-amplitude", r"\bProjectData\b",
+    r"\bDAG\b", r"\bSTFT\b", r"\bPearson\b", r"IEC 61260", r"\bdonor\b",
+    r"donor-free", r"donorless", r"fail-closed", r"non-finite", r"\bgRPC\b",
+    r"\bAudioEvent", r"\bAudioRegion", r"\bAudioBus", r"\bRouteGroup",
+    r"\bARGB\b", r"\bRGBA\b", r"#RRGGBB", r"\bBGR\b", r"logical gain unit",
+    r"logical unit", r"v1[–-]v11", r"self-cancellation", r"Order-statistic",
+    r"\bleaf-only\b", r"\bleaf and bus\b", r"\bNyquist\b", r"hop-based",
+    r"continuous float", r"bundled blank seed", r"binary mixer",
+    r"version < 7000", r"dc_offset_warn_db", r"repair_low_cut_hz",
+    r"repair_auto_dc", r"repair_auto_low_cut", r"corr_windowed",
+    r"subsonic_windowed", r"\btarget_peak\b", r"\btarget_rms\b", r"\bmax_gain_db\b",
+    r"max\(0\.0", r"\bmin\(", r"\+g\b", r"−g\b", r"before mastering",
+    r"Qt interface", r"perceptually uniform", r"\bInputFX\b", r"\bFX01\b",
+    r"deduplicated", r"programmatic configs", r"\bsynthesiz",
+)
+
+
+def test_help_texts_avoid_developer_jargon_and_format_internals():
+    import re
+
+    compiled = [(pat, re.compile(pat, re.IGNORECASE)) for pat in _BANNED_HELP_JARGON]
+    violations: list[str] = []
+
+    for spec in _collect_all_specs() + _collect_gui_extra_specs():
+        h = resolve_param_help(spec)
+        fields = (
+            ("description", spec.description or ""),
+            ("summary", h.summary),
+            ("what_it_controls", h.what_it_controls),
+            ("effect_low", h.effect_low or ""),
+            ("effect_high", h.effect_high or ""),
+            ("when_to_adjust", " ".join(h.when_to_adjust)),
+            ("interactions", " ".join(h.interactions)),
+            ("option_effects", " ".join((h.option_effects or {}).values())),
+        )
+        for field_name, text in fields:
+            for pat, rx in compiled:
+                if rx.search(text):
+                    violations.append(f"{spec.key}.{field_name} matched {pat}")
+
+    for det in default_detectors():
+        html = det.html_help()
+        for heading in ("<b>Description</b>", "<b>Results</b>", "<b>Interpretation</b>"):
+            assert heading in html, f"Detector {det.id} html_help() missing {heading}"
+        for pat, rx in compiled:
+            if rx.search(html):
+                violations.append(f"detector.{det.id}.html_help matched {pat}")
+
+    try:
+        from sessionprepgui.prefs.help_dock import _STATIC_PAGE_HELP
+    except ImportError:
+        _STATIC_PAGE_HELP = {}
+    for page, (summary, tips) in _STATIC_PAGE_HELP.items():
+        text = summary + " " + " ".join(tips)
+        for pat, rx in compiled:
+            if rx.search(text):
+                violations.append(f"static_page.{page} matched {pat}")
+
+    assert not violations, "Developer jargon found in user-facing help:\n" + "\n".join(violations)

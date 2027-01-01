@@ -9,7 +9,6 @@ from typing import Any
 from xml.etree import ElementTree as ET
 import zipfile
 
-from .._version import __version__
 from ..models import SessionContext
 
 BLANK_DAWPROJECT_INSTANCE_ID = "dawproject_blank"
@@ -170,11 +169,14 @@ def build_blank_dawproject_bytes(
     folders: Sequence[Mapping[str, Any]] | None = None,
     *,
     project_name: str = "",
+    apply_track_colors: bool = True,
 ) -> bytes:
     """Synthesize a strict DAWProject 1.0 XSD-valid in-memory ``.dawproject`` ZIP archive."""
     effective_folders = list(folders) if folders else build_blank_dawproject_folders(session)
     next_id = [0]
     used_ids: set[str] = set()
+
+    from .._version import __version__
 
     project = ET.Element("Project", {"version": "1.0"})
     ET.SubElement(project, "Application", {"name": "SessionPrep", "version": __version__})
@@ -203,7 +205,7 @@ def build_blank_dawproject_bytes(
         else:
             used_ids.add(fid)
         grp_name = str(fdict.get("group_name") or fname)
-        color = _resolve_group_rgb(grp_name, session)
+        color = _resolve_group_rgb(grp_name, session) if apply_track_colors else None
         t_attrs: dict[str, str] = {
             "id": fid,
             "name": fname,

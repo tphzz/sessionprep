@@ -6,12 +6,12 @@ All builds are manually dispatched. Nuitka is the only executable builder.
 
 | Actions workflow | Deliverables |
 | --- | --- |
-| 00 Full - All Platforms | Every platform, one adaptive Windows installer, then an unpublished release draft. |
-| 10 Build - Windows x64 | x64 installer and rebuild kit attached to this workflow run. |
-| 11 Build - Windows ARM64 | ARM64 installer and rebuild kit attached to this workflow run. |
+| 00 Full - All Platforms | Every platform (GUI-only standalone builds: separate Windows x64/ARM64 installers, macOS ARM64/Intel DMGs, Linux x64/ARM64 packages), then an unpublished release draft. |
+| 10 Build - Windows x64 | x64 GUI installer and separate signing rebuild kit attached to this workflow run. |
+| 11 Build - Windows ARM64 | ARM64 GUI installer and separate signing rebuild kit attached to this workflow run. |
 | 12 Build - macOS | Separate ARM64/Intel DMGs; select both (default), ARM64 or x64. |
-| 13 Build - Linux x64 | x64 tarball, DEB and RPM attached to this workflow run. |
-| 14 Build - Linux ARM64 | ARM64 tarball, DEB and RPM attached to this workflow run. |
+| 13 Build - Linux x64 | x64 GUI tarball, DEB and RPM attached to this workflow run. |
+| 14 Build - Linux ARM64 | ARM64 GUI tarball, DEB and RPM attached to this workflow run. |
 
 Every entry point offers Debug, default off. Debug retains native symbols and
 build reports, attaches an existing Windows GUI console, and never creates a
@@ -28,9 +28,9 @@ Linux x64   -> Windows x64
 Linux ARM64 -> Windows ARM64 -> macOS ARM64 -> macOS Intel
 ```
 
-The Windows assembly waits for both Windows architectures. The draft collector
-waits for assembly and both macOS packages; transitive dependencies include Linux.
-Only the collector has release-write permissions.
+The draft collector waits directly on `checks`, `linux-x64`, `windows-x64`,
+`linux-arm64`, `windows-arm64`, and `macos`. Only the collector has
+release-write permissions.
 
 Linux runners use self-hosted/Linux/X64 or ARM64/jammy/docker. Windows uses
 self-hosted/Windows/X64 or ARM64. Both macOS builds run sequentially on the
@@ -58,12 +58,9 @@ reset `build-<platform>`, every later run on that runner fails the same way: sto
 the process and delete `build-<platform>` (and `env-<platform>` if `uv sync` was
 interrupted) by hand. Folders named `src-<run>-<platform>` left by older killed
 runs are no longer cleaned automatically and can be deleted once.
-Checks, Windows assembly and release collection keep run-scoped checkouts and
+Checks, release collection and workflow summary keep run-scoped checkouts and
 environments; their cleanup is restricted to those paths and never removes
-signing state. Windows always-run cleanup (Windows assembly only) uses PowerShell to invoke the existing guarded
-Python cleanup directly. It can use Python on PATH when native validation
-fails before exporting CI_PYTHON, without depending on Git Bash setup.
-Cleanup is architecture-independent; the build still requires native Python.
+signing state.
 
 ## Runner prerequisites
 
@@ -110,22 +107,21 @@ python packaging/windows/build_installer.py check
 ```
 
 Windows native compilation checks installer discovery before running Nuitka.
-The adaptive installer also checks it before staging/extracting payloads.
 
-Windows CI uses Nuitka's `--low-memory` mode for both executables and both build
-configurations. On its own this selects one C compiler job and reduces peak
-memory use when compiling SciPy with MSVC on shared workers. Windows x64 adds
-`--jobs 4`: with a warm clcache almost every file is a cache lookup, and serial
-lookups took about 30 minutes. Windows ARM64 keeps one job because of its SciPy
-compiler-memory limits. Local builds can use
-`uv run python build_nuitka.py all --low-memory [--jobs N]`. See
+Windows CI uses Nuitka's `--low-memory` mode for the GUI executable in both
+Debug and Release builds. On its own this selects one C compiler job and reduces
+peak memory use when compiling SciPy with MSVC on shared workers. Windows x64
+adds `--jobs 4`: with a warm clcache almost every file is a cache lookup, and
+serial lookups took about 30 minutes. Windows ARM64 keeps one job because of its
+SciPy compiler-memory limits. Local builds can use
+`uv run python build_nuitka.py gui --low-memory [--jobs N]`. See
 [Nuitka's documented memory controls](https://nuitka.net/user-documentation/common-issue-solutions.html#memory-issues-and-compiler-bugs).
 
 Native Windows ARM64 also bundles `scipy.integrate._lebedev` as Python bytecode.
 This preserves the imported module while avoiding its oversized C translation
 unit, which can trigger MSVC C1002 even in serial builds. `build_conf.py` owns
-this narrow policy for both executables and build configurations; SciPy signal
-processing and native libraries remain available.
+this narrow policy for Debug and Release GUI builds; SciPy signal processing and
+native libraries remain available.
 
 The locked PySide6 6.10.2 ARM64 Linux wheels require glibc 2.39 or newer, so that
 worker needs Ubuntu 24.04 (Noble) or a compatible newer runtime. x64 wheels work
@@ -190,19 +186,22 @@ metadata command. Invalid CI identity fails before stale metadata can be reused.
 
 Artifacts are named `sessionprep-<platform>-release` or `-debug`, where platform is
 `linux-x64`, `linux-arm64`, `win-x64`, `win-arm64`, `macos-arm64`, or `macos-x64`.
-All Platforms adds `sessionprep-win-universal-<configuration>`.
+Windows builds also attach a separate signing rebuild kit artifact named
+`sessionprep-win-<arch>-<configuration>-signing-kit` (excluded from the
+collector's `sessionprep-*-release` download glob).
 
 Each artifact includes a checksummed manifest binding its file set to platform,
-configuration, version and commit. Windows assembly verifies both payload kits
-and native PE architectures before compiling one installer. It selects ARM64 on
-ARM64 Windows and x64 otherwise, retaining stable product identity, install
-scope, shortcuts and PATH integration. Individual architecture installers remain
-available in their run artifacts, alongside manual Certum rebuild inputs.
+configuration, version and commit. Windows installers use multithreaded LZMA2
+compression (`LZMANumBlockThreads=4`), keep stable product identity (`AppId`)
+across upgrades, clean up any legacy CLI executables on in-place upgrades, and
+preserve uninstall PATH cleanup. Linux packaging builds `.deb`, `.rpm`, and
+`.tar.gz` concurrently from `sessionprep-gui.dist`.
 
-The collector verifies all seven artifact manifests before staging the nine
+The collector verifies all six platform artifact manifests before staging the ten
 end-user downloads: two Linux archives, four Linux packages, two macOS DMGs and
-one adaptive Windows installer. Rebuild kits and diagnostics are not release
-assets. Windows CI installers remain unsigned; existing manual signing remains
+two platform-specific Windows installers (`win-x64` and `win-arm64`), then
+uploads them with `--upload-concurrency 2`. Rebuild kits and diagnostics are not
+release assets. Windows CI installers remain unsigned; local signing remains
 available.
 
 ## Release ownership and credentials
@@ -243,13 +242,13 @@ See [the publisher CLI](README.md) for isolated local staging/dry-run commands.
 
 ### Runtime and performance checks
 
-Windows and Linux builds exercise the newly compiled CLI on a generated WAV
-and verify its rendered samples and JSON report. On every platform, including
-the GUI-only macOS bundles, the GUI must enter the Qt event loop, load its
-packaged icon, decode the WAV with the expected sample digest and close.
-The packaged Pro Tools Utils worker must answer its PTSL self-test on
-platforms that ship `py-ptsl`. The ordinary regression gate collects both unit and
-offline integration tests and lists skip reasons and the slowest tests.
+On every platform (Windows, Linux, and macOS), native smoke verifies the
+compiled desktop GUI: it must enter the Qt event loop, load its packaged icon,
+decode a generated WAV with the expected sample digest, verify the bundled
+PortAudio library (Windows/macOS), and close cleanly. The packaged Pro Tools
+Utils worker must answer its PTSL self-test on platforms that ship `py-ptsl`.
+The ordinary regression gate collects both unit and offline integration tests
+(including the source CLI tests) and lists skip reasons and the slowest tests.
 
 The manually dispatched **Check fresh installs and DSP performance** job runs
 separately from platform builds. It checks the CLI wheel in a new environment

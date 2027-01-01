@@ -34,9 +34,8 @@ import struct
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-import numpy as np
-
 if TYPE_CHECKING:
+    import numpy as np
     from sessionpreplib.topology import TopologyEntry
 
 # Samples-per-bin for each mip level (ascending = coarser)
@@ -86,6 +85,8 @@ def build_peaks(
     source_mtime : int
         Nanosecond mtime of the source file (for staleness check).
     """
+    import numpy as np
+
     if audio_data.ndim == 1:
         audio_data = audio_data[:, np.newaxis]
 
@@ -157,6 +158,8 @@ def load_peaks(path: str, expected_mtime: int | None = None) -> PeakData | None:
     """
     if not os.path.isfile(path):
         return None
+    import numpy as np
+
     try:
         with open(path, "rb") as f:
             raw_header = f.read(_HEADER_SIZE)
@@ -232,6 +235,8 @@ def query_peaks(
     width : int
         Pixel width of the waveform draw area.
     """
+    import numpy as np
+
     view_len = view_end - view_start
     if view_len <= 0 or width <= 0 or not peak_data.levels:
         return [(np.zeros(width, dtype=np.float64),
@@ -282,6 +287,8 @@ def query_peaks_fast(
     Returns the same ``[(mins, maxs), ...]`` per-channel list but uses
     NumPy reduceat for the inner loop, giving ~50-100× speedup on large views.
     """
+    import numpy as np
+
     view_len = view_end - view_start
     if view_len <= 0 or width <= 0 or not peak_data.levels:
         return [(np.zeros(width, dtype=np.float64),
@@ -409,6 +416,8 @@ def compose_entry_peaks(
     collected = _collect_single_target_routes(entry, source_peaks)
     if collected is None:
         return None
+    import numpy as np
+
     target_map, used = collected
     out_ch = entry.output_channels
 
@@ -507,6 +516,8 @@ def compose_multi_peaks(
     validated = _validate_multi_peak_sources(sources)
     if validated is None:
         return None
+    import numpy as np
+
     ref_sr, target_spbs, max_samples, normalized = validated
     if len(normalized) == 1 and normalized[0][1] == list(range(normalized[0][0].channels)):
         return normalized[0][0]

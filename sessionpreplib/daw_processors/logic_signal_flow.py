@@ -29,26 +29,27 @@ from ..signal_flow import (
     MixerSession,
     MixerTrack,
     SignalFlowGraph,
+    Slot1Inspection,
     TrackStagingPlan,
     TrimPluginInfo,
+    TrimPolicyConfig,
     build_signal_flow,
+    leaf_file_signatures_from_entries,
     normalize_track_gain_method,
     resolve_effective_gain_mode,
     resolve_track_staging,
     signal_flow_attenuate_only,
 )
 from ..strip_silence import (
-    STRIP_ALL_SILENT_KEEP_WHOLE,
-    STRIP_ALL_SILENT_SKIP_EMPTY,
-    STRIP_REF_POST_GAIN,
-    STRIP_REF_RAW,
-    STRIP_SCOPE_ALL_TRACKS,
-    STRIP_SCOPE_GROUP_OPT_IN,
-    STRIP_SCOPE_OFF,
     ResolvedTrackStrip,
     StripSilenceParams,
+    build_strip_silence_params,
     default_group_strip_silence,
     resolve_track_strip_decision,
+)
+from .config_specs import (
+    LOGIC_DEFAULT_PAN_LAW_DB as LOGIC_DEFAULT_PAN_LAW_DB,
+    logic_core_config_params,
 )
 from .logic_audit import LogicPanLaw, read_logic_pan_law
 
@@ -60,7 +61,7 @@ LOGIC_GAIN_PLUGIN_MIN_DB = -96.0
 LOGIC_GAIN_PLUGIN_MAX_DB = 24.0
 LOGIC_REGION_GAIN_MIN_DB = -30.0
 LOGIC_REGION_GAIN_MAX_DB = 30.0
-LOGIC_DEFAULT_PAN_LAW_DB = -3.0
+LOGIC_REGION_GAIN_STEP_DB = 0.1
 LOGIC_STEREO_OUT_BUS_ID = "__logic_stereo_out__"
 LOGIC_GAIN_PLUGIN_NAME = "Utility -> Gain"
 _LOGIC_GAIN_TYPE_ID = 183
@@ -91,185 +92,14 @@ def normalize_logic_gain_mode(value: str | None) -> str:
     return GAIN_MODE_TRIM_AND_FADER if method == TRACK_GAIN_METHOD_TRIM else GAIN_MODE_CLIP_AND_FADER
 
 
-_LOGIC_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
-    ParamSpec(
-        key="logic_enable_blank_project",
-        type=bool,
-        default=True,
-        label="Enable Blank Project Choice",
-        description=(
-            "Expose a built-in 'Blank Logic Pro Project' target using SessionPrep's bundled "
-            "blank .logicx seed that automatically creates Summing Track Stacks from active SessionPrep groups."
-        ),
-    ),
-    ParamSpec(
-        key="logic_track_gain_method",
-        type=str,
-        default=TRACK_GAIN_METHOD_CLIP,
-        label="Track Gain Method",
-        description=(
-            "How pre-insert track gain is applied to Logic Pro audio tracks when Session Gain Staging "
-            "is Preserve Mix or Unity: native Region Gain (1 dB integer steps, zero plugins on audio "
-            "tracks, default) or Slot 1 Apple Utility \u2192 Gain."
-        ),
-        choices=[TRACK_GAIN_METHOD_CLIP, TRACK_GAIN_METHOD_TRIM],
-        choice_labels={
-            TRACK_GAIN_METHOD_CLIP: "Region Gain (1 dB Native)",
-            TRACK_GAIN_METHOD_TRIM: "Slot 1 Utility \u2192 Gain",
-        },
-    ),
-    ParamSpec(
-        key="logic_apply_trim_gain",
-        type=bool,
-        default=True,
-        label="Apply Gain to Inserted Trim (Bus / Track)",
-        description=(
-            "Write calibrated Peak-Capped RMS gain into Slot 1 Utility -> Gain on Summing Stacks / Auxes "
-            "(and audio tracks when Slot 1 Trim mode is active). Uncheck to insert Utility -> Gain at unity 0.0 dB."
-        ),
-    ),
-    ParamSpec(
-        key="logic_stage_bus_faders",
-        type=bool,
-        default=True,
-        label="Stage Summing Stack & Aux Bus Faders",
-        description=(
-            "Compute and apply Signal Flow gain staging to active Logic Pro Summing Track Stacks and "
-            "Aux buses using built-in Slot 1 Utility -> Gain and inverse bus faders."
-        ),
-    ),
-    ParamSpec(
-        key="logic_pan_law_db",
-        type=float,
-        default=LOGIC_DEFAULT_PAN_LAW_DB,
-        min=-6.0,
-        max=0.0,
-        label="Fallback Signal-Flow Pan Law (dB)",
-        description=(
-            "Fallback mono-to-stereo pan law used by Logic Pro Signal Flow only if the "
-            ".logicx project's declared Pan Law cannot be read from ProjectData (otherwise "
-            "SessionPrep honors the project's exact declared Pan Law, including compensated modes)."
-        ),
-    ),
-    ParamSpec(
-        key="logic_hide_unused_stacks",
-        type=bool,
-        default=True,
-        label="Hide & Power Off Unused Stacks",
-        description=(
-            "Hide unused template Track Stacks and their empty placeholders from Logic's Tracks area "
-            "and switch their Track Power off to save CPU while keeping template routing intact."
-        ),
-    ),
-    ParamSpec(
-        key="logic_apply_track_colors",
-        type=bool,
-        default=True,
-        label="Apply Track Colors from SessionPrep Groups",
-        description=(
-            "Map SessionPrep group colors to Logic Pro's calibrated 96-swatch palette on created "
-            "audio tracks and Blank Project Summing Stacks."
-        ),
-    ),
-)
-
-_LOGIC_STRIP_PARAMS: tuple[ParamSpec, ...] = (
-    ParamSpec(
-        key="logic_strip_scope",
-        type=str,
-        default=STRIP_SCOPE_GROUP_OPT_IN,
-        label="Strip Silence Scope",
-        description=(
-            "Choose which tracks receive non-destructive Strip Silence audio subclips "
-            "during Logic Pro project creation."
-        ),
-        choices=[STRIP_SCOPE_OFF, STRIP_SCOPE_GROUP_OPT_IN, STRIP_SCOPE_ALL_TRACKS],
-        choice_labels={
-            STRIP_SCOPE_OFF: "Off",
-            STRIP_SCOPE_GROUP_OPT_IN: "Opt-in by group (per-track override)",
-            STRIP_SCOPE_ALL_TRACKS: "All tracks (per-track override)",
-        },
-    ),
-    ParamSpec(
-        key="logic_strip_threshold_db",
-        type=float,
-        default=-60.0,
-        min=-96.0,
-        max=-12.0,
-        label="Strip Threshold (dB)",
-        description="Signal level below which silence gaps are candidates for stripping.",
-    ),
-    ParamSpec(
-        key="logic_strip_min_duration_ms",
-        type=int,
-        default=1500,
-        min=100,
-        max=10000,
-        label="Min Strip Duration (ms)",
-        description="Minimum continuous silence duration required before splitting into subclips.",
-    ),
-    ParamSpec(
-        key="logic_strip_start_pad_ms",
-        type=int,
-        default=25,
-        min=0,
-        max=500,
-        label="Clip Start Pad (ms)",
-        description="Pre-roll padding kept before each detected audio event.",
-    ),
-    ParamSpec(
-        key="logic_strip_end_pad_ms",
-        type=int,
-        default=100,
-        min=0,
-        max=2000,
-        label="Clip End Pad (ms)",
-        description="Tail padding kept after each detected audio event.",
-    ),
-    ParamSpec(
-        key="logic_strip_micro_fade_ms",
-        type=float,
-        default=3.0,
-        min=0.0,
-        max=50.0,
-        label="Boundary Micro-Fade (ms)",
-        description="Non-destructive region Fade In / Fade Out duration (ms) applied to stripped subclips.",
-    ),
-    ParamSpec(
-        key="logic_strip_detection_ref",
-        type=str,
-        default=STRIP_REF_RAW,
-        label="Detection Reference",
-        description="Measure silence against raw source audio or post-Region-Gain / post-Trim level.",
-        choices=[STRIP_REF_RAW, STRIP_REF_POST_GAIN],
-        choice_labels={
-            STRIP_REF_RAW: "Raw source audio (pre-Region Gain)",
-            STRIP_REF_POST_GAIN: "Post-gain audio (after Region Gain / Slot 1 Trim)",
-        },
-    ),
-    ParamSpec(
-        key="logic_strip_all_silent_policy",
-        type=str,
-        default=STRIP_ALL_SILENT_KEEP_WHOLE,
-        label="If Entire Track Is Below Threshold",
-        description="Safety behavior when no sample on a track exceeds the strip threshold.",
-        choices=[STRIP_ALL_SILENT_KEEP_WHOLE, STRIP_ALL_SILENT_SKIP_EMPTY],
-        choice_labels={
-            STRIP_ALL_SILENT_KEEP_WHOLE: "Keep whole clip untouched + warn",
-            STRIP_ALL_SILENT_SKIP_EMPTY: "Create empty track (no regions)",
-        },
-    ),
-)
-
-
 def logic_config_params() -> list[ParamSpec]:
     """Return Logic Pro gain-staging, Utility -> Gain, and stack cleanup ParamSpecs."""
-    return list(_LOGIC_CONFIG_PARAMS)
+    return logic_core_config_params()
 
 
 def logic_strip_silence_config_params() -> list[ParamSpec]:
     """Return Logic Pro non-destructive Strip Silence ParamSpecs."""
-    return list(_LOGIC_STRIP_PARAMS)
+    return build_strip_silence_params("logic_strip_")
 
 
 def logic_host_limits(fader_ceiling_db: float = LOGIC_FADER_MAX_DB) -> HostGainLimits:
@@ -302,6 +132,211 @@ def logic_donor_trim_info() -> TrimPluginInfo:
     )
 
 
+def _opt_finite_float(val: Any) -> float | None:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    f = float(val)
+    return f if math.isfinite(f) else None
+
+
+def _is_active_norm_track(session: SessionContext, track: TrackContext) -> bool:
+    """Return True when *track* actively participates in Peak-Capped RMS normalization."""
+    from ..audio_utils import INACTIVE_NORMALIZATION_CLASSIFICATIONS
+
+    if not bool(session.config.get("bimodal_normalize_enabled", True)):
+        return False
+    if track.status != "OK" or "bimodal_normalize" in track.processor_skip:
+        return False
+    pr = track.processor_results.get("bimodal_normalize")
+    return pr is not None and not pr.error and pr.classification not in INACTIVE_NORMALIZATION_CLASSIFICATIONS
+
+
+def _quantize_logic_rg(val: float, *, mode: str = "nearest") -> float:
+    """Quantize *val* to Logic Pro's 0.1 dB Region Gain grid within ``[-30.0, +30.0] dB``."""
+    if not math.isfinite(val):
+        return 0.0
+    scaled = float(val) * 10.0
+    if mode == "floor":
+        tenths = math.floor(scaled + 1e-9)
+    elif mode == "ceil":
+        tenths = math.ceil(scaled - 1e-9)
+    else:
+        tenths = round(scaled)
+    lo = int(round(LOGIC_REGION_GAIN_MIN_DB * 10.0))
+    hi = int(round(LOGIC_REGION_GAIN_MAX_DB * 10.0))
+    return round(max(lo, min(hi, tenths)) / 10.0, 1) + 0.0
+
+
+def _rg_cap_from_levels(
+    det_pk: float | None,
+    src_tp: float | None,
+    det_rms: float | None,
+    *,
+    tgt_pk: float,
+    tgt_rms: float,
+    tp_missing: bool = False,
+) -> float:
+    from ..processors.peak_capped_rms import TRUE_PEAK_CHECK_THRESHOLD_DB
+
+    caps: list[float] = [0.0]
+    if det_pk is not None:
+        if src_tp is not None and not tp_missing:
+            caps.append(min(-2.0, tgt_pk + 4.0) - det_pk)
+            caps.append(-1.0 - src_tp)
+        else:
+            caps.append(min(TRUE_PEAK_CHECK_THRESHOLD_DB, tgt_pk + 0.5) - det_pk)
+            if src_tp is not None:
+                caps.append(-1.0 - src_tp)
+    if det_rms is not None:
+        caps.append((tgt_rms + 3.0) - det_rms)
+    return _quantize_logic_rg(min(caps), mode="floor")
+
+
+def _single_track_relaxed_rg_cap(track: TrackContext, *, require_relaxed: bool = True) -> float | None:
+    """Return strict 0.1 dB Region Gain upper bound for one track, else None."""
+    pr = track.processor_results.get("bimodal_normalize")
+    if pr is None or pr.classification in ("Silent", "Error", "Unknown"):
+        return None
+    data = pr.data if isinstance(pr.data, Mapping) else {}
+    relaxed = _opt_finite_float(data.get("outlier_relaxed_db")) or 0.0
+    if require_relaxed and relaxed <= 1e-9:
+        return None
+    tgt_pk = _opt_finite_float(data.get("target_peak"))
+    tgt_rms = _opt_finite_float(data.get("target_rms"))
+    return _rg_cap_from_levels(
+        _opt_finite_float(data.get("detected_peak_db")),
+        _opt_finite_float(data.get("source_true_peak_db")),
+        _opt_finite_float(data.get("detected_rms_db")),
+        tgt_pk=-6.0 if tgt_pk is None else tgt_pk,
+        tgt_rms=-18.0 if tgt_rms is None else tgt_rms,
+    )
+
+
+def _resolve_logic_rg_active_members(
+    session: SessionContext,
+    track: TrackContext,
+    by_name: Mapping[str, TrackContext],
+    entry: Any,
+    *,
+    is_output_track: bool,
+) -> list[TrackContext]:
+    """Resolve live active normalization source tracks for *track* (avoiding stale output_tracks metadata)."""
+    if is_output_track:
+        live_sources: list[TrackContext] = []
+        seen_src: set[int] = set()
+        if entry is not None:
+            for s in (getattr(entry, "sources", None) or ()):
+                st = by_name.get(getattr(s, "input_filename", ""))
+                if st is not None and id(st) not in seen_src:
+                    seen_src.add(id(st))
+                    live_sources.append(st)
+        elif track.filename in by_name:
+            live_sources.append(by_name[track.filename])
+        if live_sources:
+            return [st for st in live_sources if _is_active_norm_track(session, st)]
+    return [track] if _is_active_norm_track(session, track) else []
+
+
+def _logic_relaxed_rg_cap(session: SessionContext, track: TrackContext) -> float | None:
+    """Return shared minimum 0.1 dB Region Gain cap across active *track*, routed outputs, and linked siblings."""
+    from ..gain_staging import compute_routed_channel_envelopes, entry_needs_routed_envelope
+
+    if not _is_active_norm_track(session, track):
+        return None
+    by_name = {t.filename: t for t in session.tracks if t.status == "OK"}
+    is_output_track = any(ot is track for ot in (session.output_tracks or ()))
+    topo_entries = getattr(getattr(session, "topology", None), "entries", None) or ()
+    entry = (
+        next((e for e in topo_entries if getattr(e, "output_filename", None) == track.filename), None)
+        if is_output_track
+        else None
+    )
+    active_members = _resolve_logic_rg_active_members(
+        session, track, by_name, entry, is_output_track=is_output_track,
+    )
+    if not active_members:
+        return None
+
+    linked_groups = session.config.get("_gain_linked_groups")
+    active_groups = {
+        m.group for m in active_members
+        if m.group and (linked_groups is None or m.group in linked_groups)
+    }
+    linked_siblings: list[TrackContext] = []
+    seen_ids = {id(m) for m in active_members}
+    if active_groups:
+        for sibling in session.tracks:
+            if id(sibling) not in seen_ids and sibling.group in active_groups and _is_active_norm_track(session, sibling):
+                seen_ids.add(id(sibling))
+                linked_siblings.append(sibling)
+
+    any_relaxed = any(
+        (_opt_finite_float((pr.data if isinstance(pr.data, Mapping) else {}).get("outlier_relaxed_db")) or 0.0) > 1e-9
+        for m in (*active_members, *linked_siblings)
+        for pr in (m.processor_results.get("bimodal_normalize"),)
+        if pr is not None
+    )
+    if not any_relaxed:
+        return None
+
+    caps: list[float] = []
+    if entry is not None and entry_needs_routed_envelope(entry):
+        pr = track.processor_results.get("bimodal_normalize")
+        data = pr.data if (pr is not None and isinstance(pr.data, Mapping)) else {}
+        tgt_pk = _opt_finite_float(data.get("target_peak"))
+        tgt_rms = _opt_finite_float(data.get("target_rms"))
+        for env in compute_routed_channel_envelopes(entry, by_name):
+            caps.append(_rg_cap_from_levels(
+                env.peak_db, env.true_peak_db, env.rms_db,
+                tgt_pk=-6.0 if tgt_pk is None else tgt_pk,
+                tgt_rms=-18.0 if tgt_rms is None else tgt_rms,
+                tp_missing=env.true_peak_missing,
+            ))
+        for sib in linked_siblings:
+            c = _single_track_relaxed_rg_cap(sib, require_relaxed=False)
+            if c is not None:
+                caps.append(c)
+    else:
+        for m in (*active_members, *linked_siblings):
+            c = _single_track_relaxed_rg_cap(m, require_relaxed=False)
+            if c is not None:
+                caps.append(c)
+    return min(caps) if caps else None
+
+
+def _resolve_logic_region_gain_plan(
+    session: SessionContext,
+    track: TrackContext,
+    plan: TrackStagingPlan,
+    eff_mode: str,
+    limits: HostGainLimits,
+) -> TrackStagingPlan:
+    safe_cap = _logic_relaxed_rg_cap(session, track)
+    upper = safe_cap if safe_cap is not None else LOGIC_REGION_GAIN_MAX_DB
+    q_rg = min(upper, _quantize_logic_rg(plan.clip_gain_db))
+    if eff_mode == GAIN_MODE_CLIP_AND_FADER:
+        target_net = plan.clip_gain_db + plan.fader_db
+        raw_fader = target_net - q_rg
+        if raw_fader > limits.fader_max_db:
+            needed = _quantize_logic_rg(target_net - limits.fader_max_db, mode="ceil")
+            q_rg = min(upper, needed)
+            raw_fader = target_net - q_rg
+        elif raw_fader < limits.fader_min_db:
+            q_rg = min(upper, _quantize_logic_rg(target_net - limits.fader_min_db, mode="floor"))
+            raw_fader = target_net - q_rg
+        fader = round(max(limits.fader_min_db, min(limits.fader_max_db, raw_fader)), 4)
+    else:
+        fader = 0.0
+    return TrackStagingPlan(
+        filepath=plan.filepath,
+        clip_gain_db=q_rg + 0.0,
+        trim_gain_db=0.0,
+        fader_db=fader + 0.0,
+        baked_gain_db=plan.baked_gain_db,
+        prepared_fader_db=plan.prepared_fader_db,
+    )
+
+
 def resolve_logic_track_staging(
     session: SessionContext,
     track: TrackContext,
@@ -313,10 +348,10 @@ def resolve_logic_track_staging(
     """Resolve transfer media path and Logic Pro Region Gain / Slot 1 Gain / Fader plan.
 
     In Region Gain modes (``clip_gain_and_fader`` / ``clip_gain_unity``), Logic Pro stores
-    Region Gain in integer 1 dB steps (``-30..+30 dB``). Preserves session-level rebalance
+    Region Gain in 0.1 dB steps (``-30.0..+30.0 dB``). Preserves session-level rebalance
     shifts and named anchors in ``plan.fader_db`` by absorbing only the quantization residual
-    and bounding pre-insert gain whenever the fader would otherwise exceed host limits so
-    per-track and bus-sum rough-mix balance stays at 0.00 dB drift.
+    and bounding pre-insert gain whenever the fader would otherwise exceed host limits, while
+    guaranteeing relaxed outliers never round up past pre-insert peak/true-peak safety ceilings.
     """
     eff_mode = resolve_effective_gain_mode(
         normalize_logic_gain_mode(gain_mode),
@@ -325,33 +360,7 @@ def resolve_logic_track_staging(
     limits = logic_host_limits(fader_ceiling_db)
     plan = resolve_track_staging(session, track, eff_mode, limits=limits)
     if eff_mode in REGION_GAIN_LOGIC_MODES and abs(plan.baked_gain_db) < 1e-9:
-        int_rg = max(int(LOGIC_REGION_GAIN_MIN_DB), min(int(LOGIC_REGION_GAIN_MAX_DB), round(plan.clip_gain_db)))
-        if eff_mode == GAIN_MODE_CLIP_AND_FADER:
-            target_net = plan.clip_gain_db + plan.fader_db
-            raw_fader = target_net - float(int_rg)
-            if raw_fader > limits.fader_max_db:
-                int_rg = max(
-                    int(LOGIC_REGION_GAIN_MIN_DB),
-                    min(int(LOGIC_REGION_GAIN_MAX_DB), math.ceil(target_net - limits.fader_max_db)),
-                )
-                raw_fader = target_net - float(int_rg)
-            elif raw_fader < limits.fader_min_db:
-                int_rg = max(
-                    int(LOGIC_REGION_GAIN_MIN_DB),
-                    min(int(LOGIC_REGION_GAIN_MAX_DB), math.floor(target_net - limits.fader_min_db)),
-                )
-                raw_fader = target_net - float(int_rg)
-            fader = round(max(limits.fader_min_db, min(limits.fader_max_db, raw_fader)), 4)
-        else:
-            fader = 0.0
-        return TrackStagingPlan(
-            filepath=plan.filepath,
-            clip_gain_db=float(int_rg),
-            trim_gain_db=0.0,
-            fader_db=fader + 0.0,
-            baked_gain_db=plan.baked_gain_db,
-            prepared_fader_db=plan.prepared_fader_db,
-        )
+        return _resolve_logic_region_gain_plan(session, track, plan, eff_mode, limits)
     if not apply_trim_gain and abs(plan.baked_gain_db) < 1e-9 and abs(plan.trim_gain_db) > 1e-9:
         return TrackStagingPlan(
             filepath=plan.filepath,
@@ -420,6 +429,7 @@ class LogicStageOptions:
     apply_track_colors: bool = True
     fader_ceiling_db: float = LOGIC_FADER_MAX_DB
     bus_fader_overrides: dict[str, float] | None = None
+    bus_outlier_overrides: dict[str, bool] | None = None
 
 
 @dataclass
@@ -563,7 +573,10 @@ def _channel_inserts_for_owner(data: bytes, owner: int) -> tuple[MixerInsert, ..
     for rec in channel_slots(data, owner):
         pos = slot_position(data, rec)
         ident = plugin_identity(rec.raw[HEADER:])
-        pname = str(ident[-1]) if isinstance(ident, tuple) and ident else (str(ident) if ident else f"Slot {pos}")
+        if ident == ("native", _LOGIC_GAIN_TYPE_ID):
+            pname = LOGIC_GAIN_PLUGIN_NAME
+        else:
+            pname = str(ident[-1]) if isinstance(ident, tuple) and ident else (str(ident) if ident else f"Slot {pos}")
         inserts.append(
             MixerInsert(
                 slot_index=max(0, pos - 1),
@@ -692,7 +705,44 @@ class _LogicParseContext:
     name_by_oid: Mapping[int, str]
     bus_label_to_id: Mapping[str, str]
     vca_by_oid: Mapping[int, tuple[float, bool]]
+    off_oids: frozenset[int]
     apply_trim_gain: bool
+
+
+def _inspect_logic_slot1(
+    ctx: _LogicParseContext,
+    owner: int,
+    oid: int | None,
+    inserts: tuple[MixerInsert, ...],
+) -> tuple[TrimPluginInfo | None, Slot1Inspection | None]:
+    if not ctx.apply_trim_gain:
+        return None, None
+    slot1 = inspect_logic_slot1_gain(
+        ctx.data, owner, automated_slot1_objects=ctx.auto_slot1, object_id=oid,
+    )
+    automated = oid is not None and oid in ctx.auto_slot1
+    if slot1 is not None:
+        if automated:
+            return None, Slot1Inspection(
+                status="unpatchable_trim",
+                plugin_id=slot1.plugin_id,
+                plugin_name=slot1.plugin_name,
+                detail_reason="Slot 1 automation lane is present and would override static Gain",
+            )
+        return slot1, Slot1Inspection(
+            status="supported_trim",
+            plugin_id=slot1.plugin_id,
+            plugin_name=slot1.plugin_name,
+            trim_info=slot1,
+        )
+    slot0 = next((ins for ins in inserts if ins.slot_index == 0), None)
+    if slot0 is None:
+        return None, Slot1Inspection(status="empty")
+    return None, Slot1Inspection(
+        status="occupied_other",
+        plugin_id=slot0.plugin_identifier,
+        plugin_name=slot0.plugin_name or slot0.plugin_identifier or "unknown plugin",
+    )
 
 
 def _build_logic_mixer_track(
@@ -715,13 +765,8 @@ def _build_logic_mixer_track(
     fmt = "Stereo" if (is_stack or is_aux or ch.stereo_input) else "Mono"
     vol_db, pan_left, muted = _parse_logic_levels(ctx.lvls.get(ow), fmt=fmt)
     vca_off, vca_muted = ctx.vca_by_oid.get(oid, (0.0, False)) if oid is not None else (0.0, False)
-    slot1 = (
-        inspect_logic_slot1_gain(ctx.data, ow, automated_slot1_objects=ctx.auto_slot1, object_id=oid)
-        if ctx.apply_trim_gain
-        else None
-    )
-    if slot1 is not None and (not slot1.is_active or slot1.is_bypassed or not slot1.is_clean_donor):
-        slot1 = None
+    inserts = _channel_inserts_for_owner(ctx.data, ow)
+    slot1, slot1_insp = _inspect_logic_slot1(ctx, ow, oid, inserts)
     trk = MixerTrack(
         name=mname,
         track_type=ttype,
@@ -734,10 +779,12 @@ def _build_logic_mixer_track(
         pan_left=pan_left,
         pan_right=None,
         is_muted=muted or vca_muted,
+        is_inactive=(oid is not None and oid in ctx.off_oids),
         vca_offset_db=vca_off,
-        inserts=_channel_inserts_for_owner(ctx.data, ow),
+        inserts=inserts,
         sends=_build_sends_for_owner(ctx.sends_map.get(ow, []), ctx.bus_label_to_id),
         slot_a_trim=slot1,
+        slot_a_inspection=slot1_insp,
     )
     folder_id = f"stack:{st.object_id}" if st is not None else (f"aux:{ow}" if is_aux else None)
     return trk, mname, oid, in_bus, folder_id
@@ -796,13 +843,8 @@ def _build_stereo_out_track(ctx: _LogicParseContext, idx: int) -> tuple[MixerTra
         )
     vol_db, _pan, muted = _parse_logic_levels(ctx.lvls.get(out_owner), fmt="Stereo")
     oid = ctx.oid_by_owner.get(out_owner)
-    slot1 = (
-        inspect_logic_slot1_gain(ctx.data, out_owner, automated_slot1_objects=ctx.auto_slot1, object_id=oid)
-        if ctx.apply_trim_gain
-        else None
-    )
-    if slot1 is not None and (not slot1.is_active or slot1.is_bypassed or not slot1.is_clean_donor):
-        slot1 = None
+    inserts = _channel_inserts_for_owner(ctx.data, out_owner)
+    slot1, slot1_insp = _inspect_logic_slot1(ctx, out_owner, oid, inserts)
     return (
         MixerTrack(
             name="Stereo Out",
@@ -814,8 +856,9 @@ def _build_stereo_out_track(ctx: _LogicParseContext, idx: int) -> tuple[MixerTra
             output_bus=LOGIC_STEREO_OUT_BUS_ID,
             volume_db=vol_db,
             is_muted=muted,
-            inserts=_channel_inserts_for_owner(ctx.data, out_owner),
+            inserts=inserts,
             slot_a_trim=slot1,
+            slot_a_inspection=slot1_insp,
         ),
         out_owner,
     )
@@ -842,14 +885,31 @@ def _map_nested_folder_stacks(
             cur = stack_by_oid.get(int(cur.parent)) if cur.parent is not None else None
 
 
-def logic_to_mixer_session(
+def _build_logic_trim_policy(
+    apply_trim_gain: bool,
+) -> tuple[dict[str, TrimPluginInfo] | None, TrimPolicyConfig | None]:
+    """Build the donor map and unified ``TrimPolicyConfig`` for a Logic Pro session."""
+    if not apply_trim_gain:
+        return None, None
+    donor_info = logic_donor_trim_info()
+    donor_map = {"Mono": donor_info, "Stereo": donor_info}
+    policy = TrimPolicyConfig(
+        preferred_plugin_id=donor_info.plugin_id,
+        preferred_plugin_label=LOGIC_GAIN_PLUGIN_NAME,
+        slot_label="Slot 1",
+        next_slot_label="Slot 2",
+        pre_slot_a=False,
+        donor_by_format=donor_map,
+    )
+    return donor_map, policy
+
+
+def _build_logic_parse_context(
     data: bytes,
-    *,
-    sample_rate: int = 48000,
-    apply_trim_gain: bool = True,
-    track_count: int | None = None,
-) -> LogicMixerMap:
-    """Convert a Logic Pro ``ProjectData`` binary image into a DAW-agnostic ``MixerSession``."""
+    apply_trim_gain: bool,
+    track_count: int | None,
+) -> tuple[_LogicParseContext, list[dict[str, Any]], list[Any], dict[int, int], dict[str, tuple[float, bool]]]:
+    """Read Logic mixer/arrange tables into a ``_LogicParseContext`` bundle."""
     from logicxkit.logic.services.arrange.environment import channel_objects
     from logicxkit.logic.services.arrange.stacks import read_stacks, read_tracks
     from logicxkit.logic.services.mixer.binding import bound_channels, channels, input_labels, output_labels
@@ -867,20 +927,26 @@ def logic_to_mixer_session(
     )
     vca_by_oid, folder_vca_by_id = _compute_folder_vca_state(stacks, tracks, lvls)
     ctx = _LogicParseContext(
-        data=data,
-        chans=chans,
-        in_lbls=in_lbls,
-        out_lbls=output_labels(data),
-        lvls=lvls,
-        sends_map=read_sends(data),
-        auto_slot1=_automated_slot1_objects(data),
+        data=data, chans=chans, in_lbls=in_lbls, out_lbls=output_labels(data),
+        lvls=lvls, sends_map=read_sends(data), auto_slot1=_automated_slot1_objects(data),
         stack_by_oid={int(st.object_id): st for st in stacks},
-        oid_by_owner=oid_by_owner,
-        name_by_oid=name_by_oid,
-        bus_label_to_id=bus_label_to_id,
+        oid_by_owner=oid_by_owner, name_by_oid=name_by_oid, bus_label_to_id=bus_label_to_id,
         vca_by_oid=vca_by_oid,
+        off_oids=frozenset(int(t["object_id"]) for t in tracks if t.get("on") is False),
         apply_trim_gain=apply_trim_gain,
     )
+    return ctx, tracks, stacks, bmap, folder_vca_by_id
+
+
+def logic_to_mixer_session(
+    data: bytes,
+    *,
+    sample_rate: int = 48000,
+    apply_trim_gain: bool = True,
+    track_count: int | None = None,
+) -> LogicMixerMap:
+    """Convert a Logic Pro ``ProjectData`` binary image into a DAW-agnostic ``MixerSession``."""
+    ctx, tracks, stacks, bmap, folder_vca_by_id = _build_logic_parse_context(data, apply_trim_gain, track_count)
     mixer_tracks: list[MixerTrack] = []
     owner_by_name: dict[str, int] = {}
     oid_by_name: dict[str, int] = {}
@@ -889,7 +955,7 @@ def logic_to_mixer_session(
     folder_id_to_name: dict[str, str] = {}
     used_lc: set[str] = {"stereo out", "master"}
 
-    for idx, ow in enumerate(_ordered_mixer_owners(chans, tracks, bmap)):
+    for idx, ow in enumerate(_ordered_mixer_owners(ctx.chans, tracks, bmap)):
         trk, mname, oid, in_bus, folder_id = _build_logic_mixer_track(ctx, ow, idx, used_lc)
         mixer_tracks.append(trk)
         owner_by_name[mname] = ow
@@ -907,13 +973,17 @@ def logic_to_mixer_session(
     if out_owner is not None:
         owner_by_name["Stereo Out"] = out_owner
         owner_to_name[out_owner] = "Stereo Out"
-        if out_owner in oid_by_owner:
-            oid_by_name["Stereo Out"] = oid_by_owner[out_owner]
+        if out_owner in ctx.oid_by_owner:
+            oid_by_name["Stereo Out"] = ctx.oid_by_owner[out_owner]
 
-    donor_info = logic_donor_trim_info()
-    donor_map = {"Mono": donor_info, "Stereo": donor_info} if apply_trim_gain else None
+    donor_map, trim_policy = _build_logic_trim_policy(apply_trim_gain)
     return LogicMixerMap(
-        mixer=MixerSession(sample_rate=sample_rate, tracks=tuple(mixer_tracks), donor_trim_by_format=donor_map),
+        mixer=MixerSession(
+            sample_rate=sample_rate,
+            tracks=tuple(mixer_tracks),
+            donor_trim_by_format=donor_map,
+            trim_policy=trim_policy,
+        ),
         owner_by_track_name=owner_by_name,
         object_id_by_track_name=oid_by_name,
         bus_id_by_track_name=bus_id_by_name,
@@ -976,6 +1046,8 @@ def run_logic_signal_flow(
     leaf_gains: Mapping[str, tuple[float, float, float, float]],
     opts: LogicStageOptions,
     *,
+    leaf_tracks: Mapping[str, TrackContext] | None = None,
+    strict_slot_a: bool = False,
     progress_cb: Callable[[int, int, str], None] | None = None,
     cancel_cb: Callable[[], bool] | None = None,
 ) -> SignalFlowGraph:
@@ -984,7 +1056,8 @@ def run_logic_signal_flow(
     gs_mode = session.effective_gain_staging_mode()
     eff_mode = resolve_effective_gain_mode(normalize_logic_gain_mode(opts.gain_mode), gain_staging_mode=gs_mode)
     eff_stage = bool(opts.stage_bus_faders and session.gain_staging_enabled)
-    allow_conv = eff_stage and (
+    uses_trim = eff_mode in (GAIN_MODE_TRIM_AND_FADER, GAIN_MODE_TRIM_UNITY)
+    allow_conv = (
         eff_mode == GAIN_MODE_CLIP_AND_FADER
         or (eff_mode == GAIN_MODE_TRIM_AND_FADER and opts.insert_track_trim and opts.apply_trim_gain)
     )
@@ -995,6 +1068,20 @@ def run_logic_signal_flow(
     else:
         eff_pan_db = float(opts.pan_law_db)
         eff_pan_comp = False
+    from ..signal_flow import (
+        build_session_leaf_metadata,
+        extract_session_leaf_metadata,
+        extract_session_phase3_specs,
+    )
+
+    if leaf_tracks is not None:
+        leaf_meta, anchor_leaf = build_session_leaf_metadata(session, leaf_tracks, uses_trim=uses_trim)
+    else:
+        leaf_meta, anchor_leaf = extract_session_leaf_metadata(session, leaf_gains, uses_trim=uses_trim)
+    stem_taps, strict_groups, dry_null_specs = extract_session_phase3_specs(session)
+    leaf_sigs = leaf_file_signatures_from_entries(leaf_entries)
+    leaf_filepaths = {k: fp for k, (fp, _pl) in leaf_entries.items() if fp} if leaf_sigs is not None else {}
+    leaf_q = LOGIC_REGION_GAIN_STEP_DB if eff_mode == GAIN_MODE_CLIP_AND_FADER else 0.0
     return build_signal_flow(
         mmap.mixer,
         None,
@@ -1004,13 +1091,22 @@ def run_logic_signal_flow(
         pan_law_compensated=eff_pan_comp,
         stage_bus_faders=eff_stage,
         attenuate_only=attenuate_only,
-        strict_slot_a=False,
+        strict_slot_a=strict_slot_a,
         allow_leaf_convergence=allow_conv,
         leaf_loader=lambda nm: (
             load_logic_leaf_audio(*leaf_entries[nm.lower()]) if nm.lower() in leaf_entries else None
         ),
         leaf_gains=dict(leaf_gains),
+        leaf_file_signatures=leaf_sigs,
+        leaf_filepaths=leaf_filepaths,
         bus_fader_overrides=opts.bus_fader_overrides,
+        bus_outlier_overrides=opts.bus_outlier_overrides,
+        leaf_metadata=leaf_meta,
+        leaf_quant_step_db=leaf_q,
+        named_anchor_leaf=anchor_leaf,
+        stem_print_taps=stem_taps or None,
+        strict_groups=strict_groups or None,
+        dry_null_specs=dry_null_specs or None,
         progress_cb=progress_cb,
         cancel_cb=cancel_cb,
     )

@@ -386,14 +386,18 @@ def test_signal_flow_declutter_pill_popover_wrap_per_path_check_and_busy_focus()
     assert panel._pill_wrapped is True
     assert panel.controls_bar.minimumSizeHint().width() <= 360
 
-    # Disabling ANY focused trigger entering busy must not transfer focus onto Cancel
+    # Entering busy from ANY focused trigger must not transfer focus onto Cancel
     for trigger in (panel.refresh_btn, panel.status_pill):
         panel.show_graph(graph, staging_enabled=True)
         trigger.setFocus(Qt.FocusReason.TabFocusReason)
-        panel.show_busy(2, 10, "Summing...")
+        panel.show_busy(0, 0, "Summing...")
         app.processEvents()
         assert not panel.cancel_busy_btn.hasFocus()
         assert panel.status_pill.text() == "Calculating\u2026"
+        panel.show_busy(2, 10, "Summing...")
+        app.processEvents()
+        assert not panel.cancel_busy_btn.hasFocus()
+        assert panel.status_pill.text() == "Calculating\u2026 20%"
     panel.show_empty(assigned_count=2, folder_count=1)
     panel.compute_empty_btn.setFocus(Qt.FocusReason.TabFocusReason)
     panel.show_busy(1, 4, "Summing...")

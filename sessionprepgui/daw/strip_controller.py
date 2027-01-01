@@ -18,6 +18,7 @@ from shiboken6 import isValid
 import soundfile as sf
 
 from sessionpreplib.monitor import DEFAULT_MONITOR_PAN_LAW, parse_monitor_pan_law_db
+from sessionpreplib.daw_processors.ardour_signal_flow import resolve_ardour_track_staging
 from sessionpreplib.daw_processors.cubase_signal_flow import resolve_cubase_track_staging
 from sessionpreplib.daw_processors.dawproject_signal_flow import resolve_dawproject_track_staging
 from sessionpreplib.daw_processors.protools_ptx import resolve_protools_track_staging
@@ -58,6 +59,7 @@ from ..waveform.compute import WaveformLoadWorker
 from ..waveform.detach import WaveformDetachController
 from ..waveform.panel import WaveformPanel
 from ..waveform.peakcache import compose_multi_peaks, peak_source_key
+from .capabilities import coerce_gui_daw_config
 from .gap_mode_selector import GAP_MODE_PLAY, GAP_MODE_SKIP, GAP_MODE_STOP
 from .strip_multi import (
     Phase3MultiAudioWorker,
@@ -77,7 +79,7 @@ log = logging.getLogger(__name__)
 
 _MAX_ENVELOPE_CACHE = 128
 _MAX_AUDIO_CACHE_BYTES = 128 * 1024 * 1024
-_STRIP_COL = 7
+_STRIP_COL = 5
 
 
 def next_kept_playback_sample(sample: int, regions: tuple[StripRegion, ...]) -> int | None:
@@ -341,6 +343,7 @@ class StripSilencePreviewController(QObject):
         self._multi_mix_raw: np.ndarray | None = None
         self._multi_mix_masked: np.ndarray | None = None
         self._current_result: StripSilenceResult | None = None
+        self._cells_dirty: bool = False
         self._audio_request_id: int = 0
         self._env_generation: int = 0
         self._playing: bool = False
@@ -411,6 +414,7 @@ class StripSilencePreviewController(QObject):
         self._cached_audio = None
         self._clear_multi_state()
         self._current_result = None
+        self._cells_dirty = False
         self._active_clip_end = None
         self._auto_expanded_this_session = False
         self._user_manually_collapsed = False
@@ -519,6 +523,10 @@ class StripSilencePreviewController(QObject):
         dp = self._state.active_daw_processor
         return dp is not None and str(getattr(dp, "id", "")).startswith("cubase")
 
+    def is_ardour_active(self) -> bool:
+        dp = self._state.active_daw_processor
+        return dp is not None and str(getattr(dp, "id", "")).startswith("ardour")
+
     def is_strip_silence_supported(self) -> bool:
         return (
             self.is_protools_active()
@@ -527,6 +535,7 @@ class StripSilencePreviewController(QObject):
             or self.is_logic_active()
             or self.is_studiopro_active()
             or self.is_cubase_active()
+            or self.is_ardour_active()
         )
 
     def _active_strip_key_prefix(self) -> str:
@@ -540,16 +549,18 @@ class StripSilencePreviewController(QObject):
             return "studiopro_strip_"
         if self.is_cubase_active():
             return "cubase_strip_"
+        if self.is_ardour_active():
+            return "ardour_strip_"
         return "protools_strip_"
 
-    def _strip_scope(self) -> str:
+    def _strip_scope(self, *, flat: dict[str, Any] | None = None) -> str:
         key = f"{self._active_strip_key_prefix()}scope"
-        return str(self._state.flat_config().get(key, STRIP_SCOPE_GROUP_OPT_IN))
+        cfg = self._state.flat_config() if flat is None else flat
+        return str(cfg.get(key, STRIP_SCOPE_GROUP_OPT_IN))
 
-    def _base_params(self) -> StripSilenceParams:
-        return StripSilenceParams.from_mapping(
-            self._state.flat_config(), prefix=self._active_strip_key_prefix()
-        )
+    def _base_params(self, *, flat: dict[str, Any] | None = None) -> StripSilenceParams:
+        cfg = self._state.flat_config() if flat is None else flat
+        return StripSilenceParams.from_mapping(cfg, prefix=self._active_strip_key_prefix())
 
     def _strip_overrides(self, *, create: bool = False) -> dict[str, dict[str, Any]]:
         session, dp = self._state.session, self._state.active_daw_processor
@@ -574,13 +585,14 @@ class StripSilencePreviewController(QObject):
                 return default_group_strip_silence(group_name, is_new_group=False)
         return default_group_strip_silence(group_name, is_new_group=False)
 
-    def resolve_entry(self, entry: Any) -> ResolvedTrackStrip:
+    def resolve_entry(self, entry: Any, *, flat: dict[str, Any] | None = None) -> ResolvedTrackStrip:
+        cfg = self._state.flat_config() if flat is None else flat
         overrides = self._strip_overrides(create=False)
         raw_ov = overrides.get(entry.entry_id)
         return resolve_track_strip_decision(
-            scope=self._strip_scope(),
+            scope=self._strip_scope(flat=cfg),
             group_opt_in=self._group_opt_in(entry.group),
-            base_params=self._base_params(),
+            base_params=self._base_params(flat=cfg),
             override=raw_ov if isinstance(raw_ov, dict) else None,
         )
 
@@ -652,7 +664,7 @@ class StripSilencePreviewController(QObject):
         trk = next((t for t in session.output_tracks if t.filename == entry.output_filename), None)
         if trk is None:
             return 0.0
-        flat = self._state.flat_config()
+        flat = coerce_gui_daw_config(self._state.flat_config())
         if self.is_dawproject_active():
             dp = self._state.active_daw_processor
             raw_method = flat.get("dawproject_track_gain_method")
@@ -700,6 +712,10 @@ class StripSilencePreviewController(QObject):
             return self._resolve_clip_trim_gain_db(
                 session, trk, flat, prefix="cubase", default_ceiling=6.0, resolver=resolve_cubase_track_staging
             )
+        if self.is_ardour_active():
+            return self._resolve_clip_trim_gain_db(
+                session, trk, flat, prefix="ardour", default_ceiling=6.0, resolver=resolve_ardour_track_staging
+            )
         eff_pt_mode = resolve_effective_gain_mode(
             TRACK_GAIN_METHOD_CLIP, gain_staging_mode=session.effective_gain_staging_mode(),
         )
@@ -746,10 +762,26 @@ class StripSilencePreviewController(QObject):
     def on_daw_mode_deactivated(self) -> None:
         """Clear Strip Silence playback/overlay state when switching to a DAW without Strip Silence."""
         self._current_result = None
+        self._cells_dirty = False
         self._active_clip_end = None
 
+    def request_setup_table_cells_refresh(self) -> None:
+        """Refresh Column 5 (Strip) and waveform overlay now if on Phase 3, else defer to Phase 3 entry."""
+        current_phase = getattr(self._shell, "current_phase", None)
+        if callable(current_phase) and current_phase() == _PHASE_SETUP:
+            self.refresh_setup_table_cells()
+        else:
+            self._cells_dirty = True
+
+    def flush_setup_table_cells_if_dirty(self) -> None:
+        """Flush a deferred Strip Silence Column 5 / overlay refresh on Phase 3 entry."""
+        if self._cells_dirty:
+            self._cells_dirty = False
+            self.refresh_setup_table_cells()
+
     def refresh_setup_table_cells(self) -> None:
-        """Populate Column 7 (Strip) for all rows and schedule missing envelopes."""
+        """Populate Column 5 (Strip) for all rows and schedule missing envelopes."""
+        self._cells_dirty = False
         table = self._page.setup_table
         session = self._state.session
         if session is None or not self.is_strip_silence_supported():
@@ -798,6 +830,18 @@ class StripSilencePreviewController(QObject):
         current_phase = getattr(self._shell, "current_phase", None)
         if callable(current_phase) and current_phase() == _PHASE_SETUP:
             self.maybe_auto_expand_for_strip_silence()
+
+    def entry_strip_text(self, entry_id: str) -> str:
+        """Return the current formatted Strip Silence label for *entry_id*, or ``""``."""
+        if not self.is_strip_silence_supported():
+            return ""
+        entry = self._find_entry(entry_id)
+        if entry is None:
+            return ""
+        dec = self.resolve_entry(entry)
+        res = self._compute_result(entry, dec)
+        text, _sort, _col, _tip = _format_strip_cell(entry, dec, res)
+        return text
 
     def _set_strip_cell(
         self, row: int, entry: Any, decision: ResolvedTrackStrip, result: StripSilenceResult | None
@@ -873,11 +917,12 @@ class StripSilencePreviewController(QObject):
                 self._recompute_active_overlay()
         self.strip_summary_changed.emit()
 
-    def _strip_summary_counts(self) -> tuple[bool, str, int, int, int, bool]:
+    def _strip_summary_counts(self, *, flat: dict[str, Any] | None = None) -> tuple[bool, str, int, int, int, bool]:
         """Return ``(supported, scope, active_n, total_n, total_clips, pending)`` (O(N) cached)."""
         if not self.is_strip_silence_supported():
             return False, STRIP_SCOPE_OFF, 0, 0, 0, False
-        scope = self._strip_scope()
+        cfg = self._state.flat_config() if flat is None else flat
+        scope = self._strip_scope(flat=cfg)
         session = self._state.session
         if session is None or not session.transfer_manifest:
             return True, scope, 0, 0, 0, False
@@ -887,7 +932,7 @@ class StripSilencePreviewController(QObject):
         for entry in session.transfer_manifest:
             cached = self._entry_summary.get(entry.entry_id)
             if cached is None:
-                dec = self.resolve_entry(entry)
+                dec = self.resolve_entry(entry, flat=cfg)
                 res = self._compute_result(entry, dec) if dec.enabled else None
                 cached = (dec.enabled, len(res.regions) if (dec.enabled and res is not None) else None)
                 self._entry_summary[entry.entry_id] = cached
@@ -900,32 +945,35 @@ class StripSilencePreviewController(QObject):
                     total_clips += clip_count
         return True, scope, active_n, len(session.transfer_manifest), total_clips, pending
 
+    @staticmethod
+    def _format_summary_from_counts(
+        counts: tuple[bool, str, int, int, int, bool],
+    ) -> tuple[str, str]:
+        supported, scope, active_n, total_n, total_clips, pending = counts
+        if not supported:
+            return "", ""
+        if total_n == 0:
+            if scope == STRIP_SCOPE_OFF:
+                return "Strip Off", "Strip Silence: Off"
+            return "Strip On", "Strip Silence: On"
+        if scope == STRIP_SCOPE_OFF and active_n == 0:
+            return "Strip Off", "Strip Silence: Off"
+        if pending and total_clips == 0:
+            return f"Strip {active_n}/{total_n}\u2026", f"Strip Silence: {active_n}/{total_n} tracks (scanning\u2026)"
+        clip_word = "subclip" if total_clips == 1 else "subclips"
+        return f"Strip {active_n}/{total_n}", f"Strip Silence: {active_n}/{total_n} tracks ({total_clips} {clip_word})"
+
+    def format_summary_pair(self, *, flat: dict[str, Any] | None = None) -> tuple[str, str]:
+        """Return ``(compact_token, full_tooltip_fragment)`` in a single cached pass."""
+        return self._format_summary_from_counts(self._strip_summary_counts(flat=flat))
+
     def format_summary_fragment(self) -> str:
         """Return full Strip Silence summary fragment for hover tooltips (O(N) cached)."""
-        supported, scope, active_n, total_n, total_clips, pending = self._strip_summary_counts()
-        if not supported:
-            return ""
-        if total_n == 0:
-            return "Strip Silence: Off" if scope == STRIP_SCOPE_OFF else "Strip Silence: On"
-        if scope == STRIP_SCOPE_OFF and active_n == 0:
-            return "Strip Silence: Off"
-        if pending and total_clips == 0:
-            return f"Strip Silence: {active_n}/{total_n} tracks (scanning\u2026)"
-        clip_word = "subclip" if total_clips == 1 else "subclips"
-        return f"Strip Silence: {active_n}/{total_n} tracks ({total_clips} {clip_word})"
+        return self.format_summary_pair()[1]
 
     def format_compact_summary_fragment(self) -> str:
         """Return concise single-line Strip Silence token (e.g. ``Strip 7/12`` or ``Strip Off``)."""
-        supported, scope, active_n, total_n, total_clips, pending = self._strip_summary_counts()
-        if not supported:
-            return ""
-        if total_n == 0:
-            return "Strip Off" if scope == STRIP_SCOPE_OFF else "Strip On"
-        if scope == STRIP_SCOPE_OFF and active_n == 0:
-            return "Strip Off"
-        if pending and total_clips == 0:
-            return f"Strip {active_n}/{total_n}\u2026"
-        return f"Strip {active_n}/{total_n}"
+        return self.format_summary_pair()[0]
 
     # ── Selection, expansion & live slider handlers ──────────────────────
 
@@ -1308,6 +1356,8 @@ class StripSilencePreviewController(QObject):
             section, key_prefix, label = "daw_processors.studiopro.", "studiopro_strip_", "Fender Studio Pro"
         elif self.is_cubase_active():
             section, key_prefix, label = "daw_processors.cubase.", "cubase_strip_", "Cubase / Nuendo"
+        elif self.is_ardour_active():
+            section, key_prefix, label = "daw_processors.ardour.", "ardour_strip_", "Ardour"
         else:
             section, key_prefix, label = "daw_processors.protools.", "protools_strip_", "Pro Tools"
         ov[f"{section}{key_prefix}threshold_db"] = params.threshold_db

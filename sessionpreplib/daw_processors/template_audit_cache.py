@@ -8,16 +8,17 @@ changes its ``(mtime_ns, size)`` signature and automatically invalidates the ent
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Hashable, Mapping
+from collections.abc import Callable, Hashable, Mapping
 import os
 from pathlib import Path
 import plistlib
 import threading
 from typing import Any
 
-_CACHE_MAXSIZE = 32
+_CACHE_MAXSIZE = 64
 _CACHE_LOCK = threading.RLock()
 _SNAPSHOT_CACHE: OrderedDict[tuple[str, Hashable], Any] = OrderedDict()
+_TOPOLOGY_WARMERS: dict[str, Callable[..., Any]] = {}
 
 ASYNC_AUDIT_SIZE_THRESHOLD_BYTES = 64 * 1024
 _DAWPROJECT_TRIM_IDS: frozenset[str] = frozenset({"auto", "trackcontrol", "protility"})
@@ -131,10 +132,58 @@ def has_cached_template_snapshot(kind: str, key: Hashable) -> bool:
         return (kind, key) in _SNAPSHOT_CACHE
 
 
+def register_topology_snapshot_warmer(mode: str, builder: Callable[..., Any]) -> None:
+    """Register a higher-layer topology snapshot builder for *mode* without cyclic imports."""
+    with _CACHE_LOCK:
+        _TOPOLOGY_WARMERS[mode] = builder
+
+
+def warm_topology_snapshot_from_parsed(
+    mode: str,
+    topo_kind: str,
+    cache_key: Hashable,
+    *args: Any,
+    **kwargs: Any,
+) -> None:
+    """Populate ``(topo_kind, cache_key)`` from an already-parsed template object if registered."""
+    with _CACHE_LOCK:
+        builder = _TOPOLOGY_WARMERS.get(mode)
+        if builder is None or (topo_kind, cache_key) in _SNAPSHOT_CACHE:
+            return
+    try:
+        snap = builder(*args, **kwargs)
+    except Exception:
+        return
+    if snap is not None:
+        store_cached_template_snapshot(topo_kind, cache_key, snap)
+
+
 def clear_template_audit_cache() -> None:
     """Clear all cached template audit snapshots (primarily for unit tests)."""
     with _CACHE_LOCK:
         _SNAPSHOT_CACHE.clear()
+
+
+def _key_references_norm_path(key: Any, norm_path: str) -> bool:
+    if isinstance(key, str):
+        return key == norm_path
+    if isinstance(key, tuple):
+        return any(_key_references_norm_path(item, norm_path) for item in key)
+    return False
+
+
+def invalidate_template_audit_cache(path: Path | str | None = None) -> int:
+    """Evict cached audit/topology snapshots for *path* (or all entries when ``None``)."""
+    with _CACHE_LOCK:
+        if path is None:
+            removed = len(_SNAPSHOT_CACHE)
+            _SNAPSHOT_CACHE.clear()
+            return removed
+        norm = os.path.normcase(os.path.realpath(str(path)))
+        drop = [full_key for full_key in _SNAPSHOT_CACHE if _key_references_norm_path(full_key[1], norm)]
+        for full_key in drop:
+            _SNAPSHOT_CACHE.pop(full_key, None)
+        return len(drop)
 
 
 def template_audit_requires_async(
@@ -160,14 +209,15 @@ def template_audit_requires_async(
         if sig is None or has_cached_template_snapshot("logic", (False, sig)):
             return False
     else:
-        ext_map = {
-            "cubase": ".cpr",
-            "studiopro": ".song",
-            "reaper": ".rpp",
-            "dawproject": ".dawproject",
+        ext_map: dict[str, tuple[str, ...]] = {
+            "cubase": (".cpr",),
+            "studiopro": (".song",),
+            "reaper": (".rpp",),
+            "dawproject": (".dawproject",),
+            "ardour": (".ardour", ".template"),
         }
-        expected_ext = ext_map.get(kind)
-        if expected_ext and path.suffix.lower() != expected_ext:
+        expected_exts = ext_map.get(kind)
+        if expected_exts and path.suffix.lower() not in expected_exts:
             return False
         sig_file = file_stat_signature(path)
         if sig_file is None:

@@ -7,8 +7,12 @@ from dataclasses import dataclass
 from PySide6.QtCore import QLineF, QRect, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
 
+from sessionpreplib.audio_utils import (
+    FREQ_SCALE_LOG,
+    hz_to_log_scalar as _hz_to_log,
+    hz_to_mel_scalar as _hz_to_mel,
+)
 from ..theme import COLORS
-from .compute import FREQ_SCALE_LOG, _hz_to_log, _hz_to_mel
 
 _PILL_MIN_WIDTH_PX = 44.0
 _PILL_MIN_HEIGHT_PX = 13.0

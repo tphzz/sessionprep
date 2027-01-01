@@ -112,6 +112,32 @@ def test_sessionpreplib_has_no_gui_or_cli_imports():
     assert not violations, "Library boundary violations:\n" + "\n".join(violations)
 
 
+def test_signal_flow_is_daw_format_agnostic():
+    """sessionpreplib/signal_flow must never import DAW format libraries or DAW processors."""
+    forbidden = frozenset({"ptxlib", "cprlib", "songlib", "logicxkit", "dawproject"})
+    violations: list[str] = []
+    for path in sorted((REPO_ROOT / "sessionpreplib" / "signal_flow").rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        for node in ast.walk(tree):
+            names: list[str] = []
+            if isinstance(node, ast.Import):
+                names = [a.name for a in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                names = [node.module]
+            elif isinstance(node, ast.Call):
+                dyn = _extract_dynamic_import_arg(node)
+                if dyn:
+                    names = [dyn]
+            for name in names:
+                if rel == "sessionpreplib/signal_flow/trim_codecs.py" and name == "ptxlib._core.trim_codecs":
+                    continue
+                top = name.lstrip(".").split(".", 1)[0]
+                if top in forbidden or "daw_processors" in name or "sessionpreplib.ptx" in name:
+                    violations.append(f"{rel}:{getattr(node, 'lineno', 0)} imports {name}")
+    assert not violations, "signal_flow DAW-layering violations:\n" + "\n".join(violations)
+
+
 def test_sessionpreplib_import_graph_is_acyclic():
     """Internal module imports inside sessionpreplib must form a DAG (no circular imports)."""
     lib_dir = REPO_ROOT / "sessionpreplib"

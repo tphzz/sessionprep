@@ -688,11 +688,25 @@ def _append_track_metadata_parts(parts: list, track, *, include_samples: bool = 
         f"{fmt} &nbsp;&middot;&nbsp; {dur}{sample_suffix}</div>"
     )
 
-    try:
-        notable = [(name, size) for name, size in chunk_sizes(track.filepath) if name not in STANDARD_CHUNKS]
-    except (ValueError, OSError):
-        notable = []
-    origin = detect_origin(track.chunk_ids, track.filepath)
+    cache = getattr(track, "_cache", None)
+    meta_key = (
+        track.filepath,
+        getattr(track, "source_file_signature", None),
+        tuple(getattr(track, "chunk_ids", None) or ()),
+        chunk_sizes,
+        detect_origin,
+    )
+    cached = cache.get("_report_file_meta") if isinstance(cache, dict) else None
+    if isinstance(cached, tuple) and len(cached) == 2 and cached[0] == meta_key:
+        notable, origin = cached[1]
+    else:
+        try:
+            notable = [(name, size) for name, size in chunk_sizes(track.filepath) if name not in STANDARD_CHUNKS]
+        except (ValueError, OSError):
+            notable = []
+        origin = detect_origin(track.chunk_ids, track.filepath)
+        if isinstance(cache, dict):
+            cache["_report_file_meta"] = (meta_key, (notable, origin))
     meta_parts = []
     if notable:
         chunk_parts = [f"{esc(name.strip())} ({_fmt_chunk_size(size)})" for name, size in notable]

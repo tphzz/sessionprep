@@ -31,11 +31,16 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from shiboken6 import isValid
+
 from sessionpreplib.models import GAIN_STAGING_PRESERVE_MIX, VALID_GAIN_STAGING_MODES
 
+from ..help_window import DetachedHelpWindow, HELP_FAMILY_SETTING, HelpWindowStore
 from ..settings import _build_default_config_preset
 from .config_pages import (
     TemplateEditorWidget,
+    _config_section_values,
+    apply_section_values_to_preset,
     load_config_widgets,
     merge_config_widgets,
     read_section_values,
@@ -64,6 +69,7 @@ class PreferencesDialog(QDialog):
         parent=None,
         *,
         initial_preset_section: str | None = None,
+        help_store: HelpWindowStore | None = None,
     ):
         super().__init__(parent)
         self.setWindowTitle("Preferences")
@@ -77,6 +83,7 @@ class PreferencesDialog(QDialog):
         self._preset_items: dict[str, QTreeWidgetItem] = {}
         self._loading_cfg_widgets = False
         self._dirty_signals_ready = False
+        self._init_help_support(help_store)
 
         # Config presets working copy {name: structured_dict}
         self._config_presets_data: dict[str, dict[str, Any]] = copy.deepcopy(
@@ -116,12 +123,55 @@ class PreferencesDialog(QDialog):
         self._update_dirty_indicators()
         if initial_preset_section:
             self.select_preset_section(initial_preset_section)
+        self._sync_help_tab_ownership()
+
+    def _init_help_support(self, help_store: HelpWindowStore | None) -> None:
+        if help_store is not None:
+            self._help_store = help_store
+            self._help_store.register_live_config(self._config)
+        else:
+            self._help_store = HelpWindowStore.from_config(self._config, persist_to_disk=False)
+        self._help_disposed = False
+        self._active_help_tab_index = 0
+        self._shared_help_window = DetachedHelpWindow(
+            "SessionPrep \u2014 Setting Help", parent=self
+        )
+
+    def _sync_help_tab_ownership(self) -> None:
+        cur = self._tabs.currentIndex()
+        self._active_help_tab_index = cur
+        self._global_help_ctrl.set_owner_active(cur == self._global_tab_index)
+        self._preset_help_ctrl.set_owner_active(cur == self._preset_tab_index)
+
+    def _dispose_help(self) -> None:
+        if self._help_disposed:
+            return
+        self._help_disposed = True
+        if isValid(self._shared_help_window):
+            geom = self._shared_help_window.capture_geometry()
+            if geom is not None:
+                self._help_store.set_geometry(HELP_FAMILY_SETTING, geom, persist=True)
+        self._global_help_ctrl.dispose()
+        self._preset_help_ctrl.dispose()
+        if isValid(self._shared_help_window):
+            self._shared_help_window.close_for_teardown()
+            self._shared_help_window.deleteLater()
+        self._help_store.unregister_live_config(self._config)
+
+    def done(self, result: int) -> None:
+        self._dispose_help()
+        super().done(result)
+
+    def closeEvent(self, event) -> None:
+        self._dispose_help()
+        super().closeEvent(event)
 
     # ── Public API ────────────────────────────────────────────────────
 
     def select_preset_section(self, section_key: str) -> bool:
         """Switch to the Config Presets tab and select *section_key* if present."""
-        item = self._preset_items.get(section_key)
+        resolved = "gain_staging" if section_key == "processors.bimodal_normalize" else section_key
+        item = self._preset_items.get(resolved)
         if item is None:
             return False
         self._preset_tree.setCurrentItem(item)
@@ -199,7 +249,13 @@ class PreferencesDialog(QDialog):
         layout.setContentsMargins(WINDOW_MARGIN, WINDOW_MARGIN, WINDOW_MARGIN, 0)
         layout.setSpacing(0)
 
-        self._global_help_ctrl = SettingsHelpController(tab, dock_parent=tab)
+        self._global_help_ctrl = SettingsHelpController(
+            tab,
+            dock_parent=tab,
+            help_store=self._help_store,
+            window_parent=self,
+            shared_floating_window=self._shared_help_window,
+        )
         hdr = QHBoxLayout()
         hdr.setContentsMargins(0, 0, 0, 4)
         hdr.setSpacing(8)
@@ -299,7 +355,13 @@ class PreferencesDialog(QDialog):
         layout.setContentsMargins(WINDOW_MARGIN, WINDOW_MARGIN, WINDOW_MARGIN, 0)
         layout.setSpacing(0)
 
-        self._preset_help_ctrl = SettingsHelpController(tab, dock_parent=tab)
+        self._preset_help_ctrl = SettingsHelpController(
+            tab,
+            dock_parent=tab,
+            help_store=self._help_store,
+            window_parent=self,
+            shared_floating_window=self._shared_help_window,
+        )
         self._cfg_panel = NamedPresetPanel(
             list(self._config_presets_data),
             label="Config Preset:",
@@ -359,14 +421,31 @@ class PreferencesDialog(QDialog):
         return tab
 
     def _on_main_tab_changed(self, index: int) -> None:
-        if index != self._preset_tab_index:
+        prev_index = self._active_help_tab_index
+        self._active_help_tab_index = index
+        if index == self._preset_tab_index:
+            cur = self._preset_tree.currentItem()
+            if cur is not None:
+                self._preset_book.materialize_item(cur)
+                key = self._preset_item_keys.get(id(cur))
+                if key:
+                    self._preset_help_ctrl.set_active_page(key)
+        if prev_index == index:
             return
-        cur = self._preset_tree.currentItem()
-        if cur is not None:
-            self._preset_book.materialize_item(cur)
-            key = self._preset_item_keys.get(id(cur))
-            if key:
-                self._preset_help_ctrl.set_active_page(key)
+        outgoing = (
+            self._global_help_ctrl
+            if prev_index == self._global_tab_index
+            else self._preset_help_ctrl
+        )
+        incoming = (
+            self._global_help_ctrl
+            if index == self._global_tab_index
+            else self._preset_help_ctrl
+        )
+        if outgoing.transfer_shared_floating_out():
+            incoming.adopt_shared_floating()
+        else:
+            incoming.set_owner_active(True)
 
     def _on_preset_tree_changed(
         self, cur: QTreeWidgetItem | None, _prev: QTreeWidgetItem | None
@@ -402,7 +481,7 @@ class PreferencesDialog(QDialog):
             self._preset_signal_chain_previews.append(preview)
             if hasattr(preview, "refresh"):
                 preview.refresh()
-        if section_key == "analysis":
+        if section_key == "gain_staging":
             combo = dict(section_widgets).get("default_gain_staging_mode")
             if isinstance(combo, QComboBox):
                 combo.currentIndexChanged.connect(lambda _i: self._refresh_preset_signal_chain_previews())
@@ -421,9 +500,9 @@ class PreferencesDialog(QDialog):
             )
 
     def _current_preset_default_gain_staging_mode(self) -> str:
-        if self._cfg_widgets.is_built("analysis"):
-            analysis_widgets = dict(self._cfg_widgets["analysis"])
-            combo = analysis_widgets.get("default_gain_staging_mode")
+        if self._cfg_widgets.is_built("gain_staging"):
+            gs_widgets = dict(self._cfg_widgets["gain_staging"])
+            combo = gs_widgets.get("default_gain_staging_mode")
             if isinstance(combo, QComboBox):
                 val = combo.currentData()
                 if val in VALID_GAIN_STAGING_MODES:
@@ -499,10 +578,8 @@ class PreferencesDialog(QDialog):
 
     @staticmethod
     def _get_preset_section(preset: dict[str, Any], section_key: str) -> Any:
-        if section_key == "analysis":
-            return preset.get("analysis")
-        if section_key == "_presentation":
-            return preset.get("presentation")
+        if section_key in ("analysis", "gain_staging", "_presentation"):
+            return _config_section_values(preset, section_key)
         for prefix, bucket in (
             ("detectors.", "detectors"),
             ("processors.", "processors"),
@@ -514,16 +591,7 @@ class PreferencesDialog(QDialog):
 
     @staticmethod
     def _set_preset_section(preset: dict[str, Any], section_key: str, value: dict[str, Any]) -> None:
-        if section_key == "analysis":
-            preset["analysis"] = value
-        elif section_key == "_presentation":
-            preset["presentation"] = value
-        elif section_key.startswith("detectors."):
-            preset.setdefault("detectors", {})[section_key.removeprefix("detectors.")] = value
-        elif section_key.startswith("processors."):
-            preset.setdefault("processors", {})[section_key.removeprefix("processors.")] = value
-        elif section_key.startswith("daw_processors."):
-            preset.setdefault("daw_processors", {})[section_key.removeprefix("daw_processors.")] = value
+        apply_section_values_to_preset(preset, section_key, value)
 
     def _calibrate_section_baseline(
         self,
@@ -607,8 +675,10 @@ class PreferencesDialog(QDialog):
         merge_config_widgets(current_preset, self._cfg_widgets, self._cfg_daw_custom_widgets)
 
         dirty_keys: set[str] = set()
-        if current_preset.get("analysis") != original_preset.get("analysis"):
+        if _config_section_values(current_preset, "analysis") != _config_section_values(original_preset, "analysis"):
             dirty_keys.add("analysis")
+        if _config_section_values(current_preset, "gain_staging") != _config_section_values(original_preset, "gain_staging"):
+            dirty_keys.add("gain_staging")
         if current_preset.get("presentation") != original_preset.get("presentation"):
             dirty_keys.add("_presentation")
 
@@ -636,8 +706,6 @@ class PreferencesDialog(QDialog):
 
         if any(key.startswith("detectors.") for key in dirty_keys):
             dirty_keys.add("_presentation")
-        if any(key.startswith("processors.") for key in dirty_keys):
-            dirty_keys.add("_processors")
         if any(key.startswith("daw_processors.") for key in dirty_keys):
             dirty_keys.add("_daw_processors")
         return dirty_keys

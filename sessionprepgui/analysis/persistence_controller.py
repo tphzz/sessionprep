@@ -38,6 +38,7 @@ from sessionpreplib.triage import collect_active_triage_keys, prune_stale_triage
 
 from ..prefs.config_pages import _config_section_values
 from ..session.io import (
+    VALID_REBALANCE_BASELINES,
     capture_phase1_sources,
     load_session as _load_session_file,
     restore_layout_sources,
@@ -60,6 +61,11 @@ from ..tracks.table_widgets import (
 from ..waveform.compute import PeakBuildWorker
 from ..waveform.peakcache import get_source_mtime, load_peaks, peak_source_key, peaks_path_for
 from .analysis_controller import repair_settings_can_apply
+from .session_load_worker import (
+    PreloadedSessionInputs,
+    SessionLoadResult,
+    SessionLoadWorker,
+)
 
 if TYPE_CHECKING:
     from ..daw.controller import SessionAssemblyController
@@ -98,6 +104,7 @@ class SessionPersistenceController(QObject):
     repair_plan_requested = Signal(object, bool)    # (tracks, verification_only)
     prepare_button_refresh_requested = Signal()
     tools_menu_refresh_requested = Signal()
+    session_load_busy_changed = Signal(bool)
 
     def __init__(
         self,
@@ -106,7 +113,8 @@ class SessionPersistenceController(QObject):
         *,
         phase2_page: Phase2Page,
         topology_ctrl: TopologyController,
-        daw_ctrl: SessionAssemblyController,
+        daw_ctrl: SessionAssemblyController | None = None,
+        get_daw_ctrl: Callable[[], SessionAssemblyController] | None = None,
         detail_ctrl: TrackDetailController,
         table_ctrl: TrackTableController,
         groups_ctrl: GroupsController,
@@ -114,6 +122,8 @@ class SessionPersistenceController(QObject):
         save_session_action: QAction,
         on_progress_owner: Callable[[], Any] | None = None,
         on_is_save_blocked: Callable[[], bool] | None = None,
+        on_is_load_blocked: Callable[[], bool] | None = None,
+        on_rebalance_for_active_daw: Callable[[], Any] | None = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
@@ -122,6 +132,7 @@ class SessionPersistenceController(QObject):
         self._phase2 = phase2_page
         self._topology_ctrl = topology_ctrl
         self._daw_ctrl = daw_ctrl
+        self._get_daw_ctrl = get_daw_ctrl
         self._detail_ctrl = detail_ctrl
         self._table_ctrl = table_ctrl
         self._groups_ctrl = groups_ctrl
@@ -129,8 +140,38 @@ class SessionPersistenceController(QObject):
         self._save_session_action = save_session_action
         self._on_progress_owner = on_progress_owner
         self._on_is_save_blocked = on_is_save_blocked
+        self._on_is_load_blocked = on_is_load_blocked
+        self._on_rebalance_for_active_daw = on_rebalance_for_active_daw
+        self._pending_project_name: str = ""
 
         self.peak_build_worker: PeakBuildWorker | None = None
+        self.session_load_worker: SessionLoadWorker | None = None
+        self._retired_load_workers: list[SessionLoadWorker] = []
+        self._load_generation: int = 0
+
+    def bind_daw_ctrl(self, daw_ctrl: SessionAssemblyController) -> None:
+        """Attach Phase 3's controller after lazy Phase 3 materialization."""
+        pending_name = self.current_project_name()
+        self._daw_ctrl = daw_ctrl
+        if pending_name and not daw_ctrl.page.project_name_edit.text().strip():
+            edit = daw_ctrl.page.project_name_edit
+            edit.blockSignals(True)
+            edit.setText(pending_name)
+            edit.blockSignals(False)
+
+    def _require_daw_ctrl(self) -> SessionAssemblyController:
+        if self._daw_ctrl is None and self._get_daw_ctrl is not None:
+            self._daw_ctrl = self._get_daw_ctrl()
+        assert self._daw_ctrl is not None, "SessionAssemblyController is not attached"
+        return self._daw_ctrl
+
+    def current_project_name(self) -> str:
+        """Return the current project name from Phase 3 if built, else pending/session state."""
+        if self._daw_ctrl is not None:
+            return self._daw_ctrl.page.project_name_edit.text().strip()
+        if self._state.session is not None and self._state.session.project_name:
+            return self._state.session.project_name.strip()
+        return self._pending_project_name
 
     # ── Worker lifecycle & shutdown ──────────────────────────────────────
 
@@ -147,8 +188,62 @@ class SessionPersistenceController(QObject):
         if not worker.isRunning():
             worker.deleteLater()
 
+    def is_loading_session(self) -> bool:
+        """Return True while an asynchronous ``.spsession`` load worker is in flight."""
+        return self.session_load_worker is not None and isValid(self.session_load_worker)
+
+    def _is_load_blocked(self) -> bool:
+        if self.is_loading_session():
+            return True
+        if self._on_is_load_blocked is not None:
+            return bool(self._on_is_load_blocked())
+        return False
+
+    @staticmethod
+    def _disconnect_load_worker_payload(worker: SessionLoadWorker) -> None:
+        for sig in (
+            worker.progress_message,
+            worker.progress_value,
+            worker.completed,
+            worker.missing_source_dir,
+            worker.failed,
+        ):
+            try:
+                sig.disconnect()
+            except (RuntimeError, TypeError):
+                pass
+
+    def cancel_session_load_worker(self, *, wait: bool = False) -> None:
+        self._load_generation += 1
+        worker = self.session_load_worker
+        self.session_load_worker = None
+        if worker is not None and isValid(worker):
+            self._disconnect_load_worker_payload(worker)
+            worker.cancel()
+            if worker.isRunning():
+                if wait:
+                    worker.wait()
+                    if worker in self._retired_load_workers:
+                        self._retired_load_workers.remove(worker)
+                    worker.deleteLater()
+                else:
+                    self._retired_load_workers.append(worker)
+            else:
+                worker.deleteLater()
+            self.session_load_busy_changed.emit(False)
+
     def dispose(self) -> None:
-        """Stop all peak-cache worker threads cleanly before window close."""
+        """Stop all session-load and peak-cache worker threads cleanly before window close."""
+        self.cancel_session_load_worker(wait=True)
+        for lw in list(self._retired_load_workers):
+            if isValid(lw) and lw.isRunning():
+                lw.cancel()
+                lw.wait()
+        self._retired_load_workers.clear()
+        for child_lw in self.findChildren(SessionLoadWorker):
+            if isValid(child_lw) and child_lw.isRunning():
+                child_lw.cancel()
+                child_lw.wait()
         for child in self.findChildren(PeakBuildWorker):
             if isValid(child) and child.isRunning():
                 child.cancel()
@@ -162,14 +257,25 @@ class SessionPersistenceController(QObject):
     # ── Clear workspace ──────────────────────────────────────────────────
 
     @Slot()
-    def clear_workspace(self, *, keep_session_config: bool = False) -> None:
+    def clear_workspace(
+        self,
+        *,
+        keep_session_config: bool = False,
+        clear_progress: bool = True,
+    ) -> None:
         """Clear all UI state and cancel in-flight workers."""
+        if self.session_load_worker is not None:
+            self.cancel_session_load_worker()
         self.workspace_clearing.emit()
         self.cancel_peak_worker()
         self._table_ctrl.batch_filenames = set()
+        if hasattr(self._table_ctrl, "clear_setup_table_dirty"):
+            self._table_ctrl.clear_setup_table_dirty()
         self._phase2.track_table.setSortingEnabled(True)
 
-        self._shell.clear_progress()
+        if clear_progress:
+            self._shell.clear_progress()
+        self._pending_project_name = ""
         self._state.reset_workspace(keep_session_config=keep_session_config)
         self.workspace_cleared.emit(keep_session_config)
 
@@ -209,18 +315,15 @@ class SessionPersistenceController(QObject):
 
     def load_directory(self, path: str, *, keep_session_config: bool = False) -> None:
         log.info("Open folder: %s", path)
-        previous_name = (
-            self._daw_ctrl.page.project_name_edit.text().strip()
-            if keep_session_config
-            else ""
-        )
+        previous_name = self.current_project_name() if keep_session_config else ""
         self.clear_workspace(keep_session_config=keep_session_config)
         self._state.source_dir = path
         self._phase2.track_table.set_source_dir(path)
         self._topology_ctrl.page.input_tree.set_source_dir(path)
         self._config_ctrl.populate_config_preset_combo()
         self._config_ctrl.load_session_widgets(self._state.effective_session_config())
-        self._daw_ctrl.refresh_from_config()
+        if self._daw_ctrl is not None:
+            self._daw_ctrl.refresh_from_config()
         self.tools_menu_refresh_requested.emit()
 
         tracks = self.discover_source_tracks(path, recursive=self._state.recursive_scan)
@@ -230,10 +333,12 @@ class SessionPersistenceController(QObject):
             return
 
         project_name = previous_name or _default_project_name(path)
-        edit = self._daw_ctrl.page.project_name_edit
-        edit.blockSignals(True)
-        edit.setText(project_name)
-        edit.blockSignals(False)
+        self._pending_project_name = project_name
+        if self._daw_ctrl is not None:
+            edit = self._daw_ctrl.page.project_name_edit
+            edit.blockSignals(True)
+            edit.setText(project_name)
+            edit.blockSignals(False)
 
         self._state.topo_source_tracks = list(tracks)
         self._state.topo_topology = None
@@ -265,36 +370,79 @@ class SessionPersistenceController(QObject):
 
     # ── Save & load session ──────────────────────────────────────────────
 
+    def _can_save_session(self) -> bool:
+        return bool(
+            self._state.session
+            and self._state.source_dir
+            and not self.is_loading_session()
+            and not (self._on_is_save_blocked is not None and self._on_is_save_blocked())
+        )
+
+    def _usable_session_file_path(self) -> str | None:
+        existing = self._state.session_file_path
+        if not existing:
+            return None
+        abs_existing = os.path.abspath(existing)
+        parent_dir = os.path.dirname(abs_existing)
+        if parent_dir and os.path.isdir(parent_dir) and not os.path.isdir(abs_existing):
+            return abs_existing
+        return None
+
+    def _write_session_to_path(self, path: str) -> bool:
+        abs_path = os.path.abspath(path)
+        try:
+            _save_session_file(abs_path, self.capture_session_state())
+        except Exception as exc:
+            QMessageBox.critical(
+                self._shell.dialog_parent(), "Save Session Failed", f"Could not save session:\n\n{exc}"
+            )
+            return False
+        self._state.session_file_path = abs_path
+        self._shell.show_status(f"Session saved to {abs_path}")
+        return True
+
+    @Slot()
+    def save_session(self) -> None:
+        """Overwrite the active ``.spsession`` file in place, or prompt on first save."""
+        if not self._can_save_session():
+            return
+        existing = self._usable_session_file_path()
+        if existing is not None:
+            log.info("Save session: %s", existing)
+            self._write_session_to_path(existing)
+            return
+        self.save_session_as_dialog(prompt_title="Save Session")
+
     @Slot()
     def save_session_dialog(self) -> None:
-        if (
-            not self._state.session
-            or not self._state.source_dir
-            or (self._on_is_save_blocked is not None and self._on_is_save_blocked())
-        ):
+        """Save to the active ``.spsession`` path in place, or prompt when unsaved."""
+        self.save_session()
+
+    @Slot()
+    def save_session_as_dialog(self, *, prompt_title: str = "Save Session As") -> None:
+        """Prompt for a target ``.spsession`` path and save the current workspace there."""
+        if not self._can_save_session():
             return
-        log.info("Save session")
-        default_path = os.path.join(self._state.source_dir, "session.spsession")
+        assert self._state.source_dir is not None
+        log.info("%s", prompt_title)
+        default_path = (
+            self._usable_session_file_path()
+            or os.path.join(self._state.source_dir, "session.spsession")
+        )
         path, _ = QFileDialog.getSaveFileName(
             self._shell.dialog_parent(),
-            "Save Session",
+            prompt_title,
             default_path,
             "SessionPrep Session (*.spsession);;All Files (*)",
         )
         if not path:
             return
-        try:
-            _save_session_file(path, self.capture_session_state())
-            self._shell.show_status(f"Session saved to {path}")
-        except Exception as exc:
-            QMessageBox.critical(
-                self._shell.dialog_parent(), "Save Session Failed", f"Could not save session:\n\n{exc}"
-            )
+        self._write_session_to_path(path)
 
     def capture_session_state(self) -> dict[str, Any]:
         session = self._state.session
         if session:
-            session.project_name = self._daw_ctrl.page.project_name_edit.text().strip()
+            session.project_name = self.current_project_name()
         active_dp = self._state.active_daw_processor
         triage_to_save = (
             prune_stale_triage_entries(
@@ -328,10 +476,33 @@ class SessionPersistenceController(QObject):
             "gain_staging_mode": self._state.gain_staging_mode,
             "project_name": session.project_name if session else "",
             "detection_triage": triage_to_save,
+            "rebalance_baseline": (
+                self._state.rebalance_baseline_token
+                if self._state.rebalance_baseline_token in VALID_REBALANCE_BASELINES
+                else None
+            ),
+            "strict_phase_groups": copy.deepcopy(
+                session.strict_phase_groups
+                if session is not None and session.strict_phase_groups
+                else self._state.strict_phase_groups
+            ),
+            "dry_null_config": copy.deepcopy(
+                session.dry_null_config
+                if session is not None and session.dry_null_config is not None
+                else self._state.dry_null_config
+            ),
+            "stem_print_taps": copy.deepcopy(
+                session.stem_print_taps
+                if session is not None and session.stem_print_taps
+                else self._state.stem_print_taps
+            ),
         }
 
     @Slot()
-    def load_session_dialog(self) -> None:
+    def load_session_dialog(self, *, async_load: bool = False) -> None:
+        if self._is_load_blocked():
+            self._shell.show_status("Cannot load session while another operation is running.")
+            return
         start_dir = (
             self._state.source_dir
             or self._state.config.get("app", {}).get("default_project_dir", "")
@@ -346,6 +517,9 @@ class SessionPersistenceController(QObject):
         if not path:
             return
         log.info("Load session: %s", path)
+        if async_load:
+            self.load_session_async(path)
+            return
         try:
             data = _load_session_file(path)
         except Exception as exc:
@@ -353,9 +527,144 @@ class SessionPersistenceController(QObject):
                 self._shell.dialog_parent(), "Load Session Failed", f"Could not load session:\n\n{exc}"
             )
             return
-        self.restore_session_state(data)
+        self.restore_session_state(data, session_path=path)
 
-    def restore_session_state(self, data: dict[str, Any]) -> bool:
+    def load_session_async(self, path: str) -> bool:
+        """Load *path* on a background thread while reporting determinate progress."""
+        if self._is_load_blocked():
+            self._shell.show_status("Cannot load session while another operation is running.")
+            return False
+        self._load_generation += 1
+        gen = self._load_generation
+        app_cfg = copy.deepcopy(self._state.config.get("app", {}))
+        worker = SessionLoadWorker(gen, path, app_cfg, parent=self)
+        self.session_load_worker = worker
+        worker.progress_message.connect(self._on_load_progress_message, Qt.ConnectionType.QueuedConnection)
+        worker.progress_value.connect(self._on_load_progress_value, Qt.ConnectionType.QueuedConnection)
+        worker.completed.connect(self._on_load_completed, Qt.ConnectionType.QueuedConnection)
+        worker.missing_source_dir.connect(self._on_load_missing_source_dir, Qt.ConnectionType.QueuedConnection)
+        worker.failed.connect(self._on_load_failed, Qt.ConnectionType.QueuedConnection)
+        worker.finished.connect(self._on_load_worker_finished)
+        self._shell.progress_start("Loading session\u2026", owner=worker)
+        self.session_load_busy_changed.emit(True)
+        worker.start()
+        return True
+
+    def _is_active_load_owner(self, generation: int) -> bool:
+        worker = self.session_load_worker
+        if worker is None or not isValid(worker) or generation != self._load_generation:
+            return False
+        owner = self._on_progress_owner() if self._on_progress_owner else None
+        return owner is worker
+
+    @Slot(int, str)
+    def _on_load_progress_message(self, generation: int, message: str) -> None:
+        if self._is_active_load_owner(generation):
+            self._shell.progress_message(message)
+
+    @Slot(int, int, int)
+    def _on_load_progress_value(self, generation: int, current: int, total: int) -> None:
+        if self._is_active_load_owner(generation):
+            self._shell.progress_value(current, total)
+
+    @Slot(object)
+    def _on_load_completed(self, result: Any) -> None:
+        if not isinstance(result, SessionLoadResult) or result.generation != self._load_generation:
+            return
+        worker = self.session_load_worker
+        self.session_load_worker = None
+        if worker is not None:
+            self._retired_load_workers.append(worker)
+        owner_matches = (
+            worker is not None
+            and (self._on_progress_owner() if self._on_progress_owner else None) is worker
+        )
+        if owner_matches:
+            self._shell.progress_message("Restoring workspace\u2026")
+        try:
+            ok = self.restore_session_state(
+                result.data,
+                preloaded=result.preloaded,
+                preserve_progress=owner_matches,
+                session_path=result.path,
+            )
+        except Exception as exc:
+            log.exception("Failed to restore session %s", result.path)
+            if owner_matches:
+                self._shell.progress_fail("Load session failed")
+            QMessageBox.critical(
+                self._shell.dialog_parent(), "Load Session Failed", f"Could not load session:\n\n{exc}"
+            )
+            self.session_load_busy_changed.emit(False)
+            return
+        self.session_load_busy_changed.emit(False)
+        still_owner = (
+            owner_matches
+            and (self._on_progress_owner() if self._on_progress_owner else None) is worker
+        )
+        if not still_owner:
+            return
+        if not ok:
+            self._shell.clear_progress()
+        elif self.peak_build_worker is None:
+            tracks = self._state.session.tracks if self._state.session is not None else []
+            ok_count = sum(1 for t in tracks if t.status == "OK")
+            self._shell.progress_finish(f"Session loaded: {ok_count}/{len(tracks)} tracks OK")
+
+    @Slot(int, str)
+    def _on_load_missing_source_dir(self, generation: int, source_dir: str) -> None:
+        if generation != self._load_generation:
+            return
+        worker = self.session_load_worker
+        self.session_load_worker = None
+        if worker is not None:
+            self._retired_load_workers.append(worker)
+        self._shell.clear_progress()
+        self.session_load_busy_changed.emit(False)
+        QMessageBox.warning(
+            self._shell.dialog_parent(),
+            "Load Session",
+            f"The session's audio directory no longer exists:\n\n{source_dir}\n\n"
+            "Please move the files back or open the directory manually.",
+        )
+
+    @Slot(int, str)
+    def _on_load_failed(self, generation: int, error_message: str) -> None:
+        if generation != self._load_generation:
+            return
+        worker = self.session_load_worker
+        self.session_load_worker = None
+        if worker is not None:
+            self._retired_load_workers.append(worker)
+        self._shell.progress_fail("Load session failed")
+        self.session_load_busy_changed.emit(False)
+        QMessageBox.critical(
+            self._shell.dialog_parent(),
+            "Load Session Failed",
+            f"Could not load session:\n\n{error_message}",
+        )
+
+    @Slot()
+    def _on_load_worker_finished(self) -> None:
+        sender = self.sender()
+        if not isinstance(sender, SessionLoadWorker):
+            return
+        if self.session_load_worker is sender:
+            self.session_load_worker = None
+            self.session_load_busy_changed.emit(False)
+        if sender in self._retired_load_workers:
+            self._retired_load_workers.remove(sender)
+        if isValid(sender):
+            sender.deleteLater()
+
+    def restore_session_state(
+        self,
+        data: dict[str, Any],
+        *,
+        preloaded: PreloadedSessionInputs | None = None,
+        preserve_progress: bool = False,
+        session_path: str | None = None,
+    ) -> bool:
         source_dir = data["source_dir"]
         if not os.path.isdir(source_dir):
             QMessageBox.warning(
@@ -366,7 +675,9 @@ class SessionPersistenceController(QObject):
             )
             return False
 
-        source_tracks = self._restore_workspace_inputs(data, source_dir)
+        source_tracks = self._restore_workspace_inputs(
+            data, source_dir, preloaded=preloaded, clear_progress=not preserve_progress,
+        )
         effective, daw_state = self._restore_config_and_daw(data)
         flat = self._state.flat_config()
         pipeline = Pipeline(default_detectors(), default_processors(), flat)
@@ -377,19 +688,32 @@ class SessionPersistenceController(QObject):
         )
         self._state.session = session
         self._finish_restore_ui(
-            data, session, source_dir, source_tracks, pipeline, analysis_changed, repair_defaults_changed, flat
+            data, session, source_dir, source_tracks, pipeline,
+            analysis_changed, repair_defaults_changed, flat, preloaded=preloaded,
         )
+        self._state.session_file_path = os.path.abspath(session_path) if session_path else None
         return True
 
-    def _restore_workspace_inputs(self, data: dict[str, Any], source_dir: str) -> list[TrackContext]:
-        self.clear_workspace()
+    def _restore_workspace_inputs(
+        self,
+        data: dict[str, Any],
+        source_dir: str,
+        *,
+        preloaded: PreloadedSessionInputs | None = None,
+        clear_progress: bool = True,
+    ) -> list[TrackContext]:
+        self.clear_workspace(clear_progress=clear_progress)
         self._state.source_dir = source_dir
         self._phase2.track_table.set_source_dir(source_dir)
         self._topology_ctrl.page.input_tree.set_source_dir(source_dir)
         was_recursive = data.get("recursive_scan", False)
         self._state.recursive_scan = was_recursive
         self._topology_ctrl.page.recursive_cb.setChecked(was_recursive)
-        source_tracks = self.discover_source_tracks(source_dir, recursive=was_recursive)
+        source_tracks = (
+            list(preloaded.source_tracks)
+            if preloaded is not None
+            else self.discover_source_tracks(source_dir, recursive=was_recursive)
+        )
         self._state.topo_source_tracks = source_tracks
         self._state.topo_topology = data.get("topology")
         return source_tracks
@@ -397,19 +721,41 @@ class SessionPersistenceController(QObject):
     def _restore_config_and_daw(self, data: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
         preset_name = data.get("active_config_preset", "Default")
         self._state.active_config_preset_name = self._state.existing_config_preset_name(preset_name)
-        overrides = data.get("session_config_overrides")
-        self._state.session_overrides = (
-            copy.deepcopy(overrides)
-            if isinstance(overrides, dict)
-            else infer_session_overrides(self._state.active_preset(), data.get("session_config"))
+        token = data.get("rebalance_baseline")
+        self._state.set_legacy_rebalance_baseline(
+            token if token in VALID_REBALANCE_BASELINES else None
         )
+        baseline = self._state.session_baseline_preset()
+        overrides = data.get("session_config_overrides")
+        if isinstance(overrides, dict):
+            cleaned = copy.deepcopy(overrides)
+            if token in VALID_REBALANCE_BASELINES:
+                base_analysis = baseline.get("analysis", {})
+                for key in (
+                    "fader_rebalance_mode",
+                    "fader_rebalance_outlier_relax",
+                    "fader_headroom_mode",
+                    "fader_post_headroom_enabled",
+                    "fader_post_max_peak_db",
+                    "fader_strict_bus_relaxation",
+                ):
+                    path = f"analysis.{key}"
+                    if path in cleaned and cleaned[path] == base_analysis.get(key):
+                        cleaned.pop(path, None)
+            self._state.session_overrides = cleaned
+        else:
+            self._state.session_overrides = infer_session_overrides(baseline, data.get("session_config"))
         self._state.session_groups = data.get("session_groups", [])
+        self._state.strict_phase_groups = copy.deepcopy(data.get("strict_phase_groups") or [])
+        self._state.dry_null_config = copy.deepcopy(data.get("dry_null_config"))
+        self._state.stem_print_taps = copy.deepcopy(data.get("stem_print_taps") or [])
         self._config_ctrl.populate_config_preset_combo()
         effective = self._state.effective_session_config()
         self._config_ctrl.load_session_widgets(effective)
-        self._daw_ctrl.configure_daw_processors()
-        daw_state, active_daw_id = self._daw_ctrl.restore_daw_bindings(data)
-        self._daw_ctrl.populate_daw_combo(active_daw_id)
+        daw_ctrl = self._require_daw_ctrl()
+        daw_ctrl.configure_daw_processors()
+        daw_state, active_daw_id = daw_ctrl.restore_daw_bindings(data)
+        daw_ctrl.populate_daw_combo(active_daw_id, defer_ui_sync=True)
         return effective, daw_state
 
     def _restore_phase1_source_records(
@@ -469,6 +815,7 @@ class SessionPersistenceController(QObject):
             groups={},
             detectors=pipeline.repair_verification.detectors + pipeline.session_detectors,
             processors=pipeline.audio_processors,
+            topology=data.get("topology"),
             daw_state=daw_state,
             prepare_state=prepare_state,
             transfer_manifest=data.get("transfer_manifest", []),
@@ -476,6 +823,13 @@ class SessionPersistenceController(QObject):
             project_name=data.get("project_name", ""),
             gain_staging_mode=gs_mode,
             detection_triage=dict(data.get("detection_triage") or {}),
+            strict_phase_groups=copy.deepcopy(data.get("strict_phase_groups") or []),
+            dry_null_config=(
+                copy.deepcopy(data["dry_null_config"])
+                if isinstance(data.get("dry_null_config"), dict)
+                else {}
+            ),
+            stem_print_taps=copy.deepcopy(data.get("stem_print_taps") or []),
         )
         return session, analysis_changed, repair_defaults_changed
 
@@ -489,8 +843,12 @@ class SessionPersistenceController(QObject):
         analysis_changed: bool,
         repair_defaults_changed: bool,
         flat: dict[str, Any],
+        *,
+        preloaded: PreloadedSessionInputs | None = None,
     ) -> None:
-        edit = self._daw_ctrl.page.project_name_edit
+        daw_ctrl = self._require_daw_ctrl()
+        self._pending_project_name = session.project_name
+        edit = daw_ctrl.page.project_name_edit
         edit.blockSignals(True)
         edit.setText(session.project_name)
         edit.blockSignals(False)
@@ -499,18 +857,21 @@ class SessionPersistenceController(QObject):
         self._table_ctrl.rebuild_track_table_rows(session.tracks)
         self._groups_ctrl.populate_groups_tab()
         self._groups_ctrl.populate_group_preset_combo()
-        self._table_ctrl.populate_table(session)
-        self._detail_ctrl.render_summary()
 
         app_cfg = self._state.config.get("app", {})
         layout_dir = restore_layout_sources(data, app_cfg.get("phase1_output_folder", "sp_01_tracklayout"))
         if layout_dir and os.path.isdir(layout_dir):
             self._state.topology_dir = layout_dir
-        session.output_tracks = (
-            data["output_tracks"]
-            if data.get("output_tracks")
-            else self._rebuild_output_tracks_from_layout(session, source_dir)
-        )
+        if data.get("output_tracks"):
+            session.output_tracks = data["output_tracks"]
+        elif preloaded is not None and preloaded.output_tracks is not None:
+            session.output_tracks = list(preloaded.output_tracks)
+        else:
+            session.output_tracks = self._rebuild_output_tracks_from_layout(session, source_dir)
+        if self._on_rebalance_for_active_daw is not None:
+            self._on_rebalance_for_active_daw()
+        self._table_ctrl.populate_table(session, auto_fit=False)
+        self._detail_ctrl.render_summary()
 
         self._restore_phase_tabs_and_daw(data, session)
         self._table_ctrl.auto_fit_track_table()
@@ -524,7 +885,12 @@ class SessionPersistenceController(QObject):
             hint = ""
         self._shell.show_status(f"Session loaded: {ok_count}/{len(session.tracks)} tracks OK{hint}")
         self._shell.set_window_title("SessionPrep")
-        self.start_peak_build(source_tracks, source_dir, (session.tracks, self._state.topology_dir))
+        if preloaded is not None:
+            self.start_peak_build(
+                source_tracks, source_dir, (session.tracks, self._state.topology_dir), preloaded=preloaded,
+            )
+        else:
+            self.start_peak_build(source_tracks, source_dir, (session.tracks, self._state.topology_dir))
 
         if repair_defaults_changed:
             self.repair_plan_requested.emit(session.tracks, False)
@@ -555,13 +921,20 @@ class SessionPersistenceController(QObject):
         self._save_session_action.setEnabled(True)
         self.prepare_button_refresh_requested.emit()
 
-        self._daw_ctrl.sync_protools_ui_mode()
-        self._daw_ctrl.update_lifecycle_buttons()
+        daw_ctrl = self._require_daw_ctrl()
+        daw_ctrl.signal_flow_ctrl.on_daw_processor_changed()
+        daw_ctrl.sync_protools_ui_mode()
+        daw_ctrl._refresh_offline_ptx_readiness()
+        daw_ctrl.update_lifecycle_buttons()
         if has_manifest and self._state.active_daw_processor:
             dp_state = session.daw_state.get(self._state.active_daw_processor.id, {})
             if dp_state.get("folders"):
-                self._daw_ctrl.populate_folder_tree()
-                self._daw_ctrl.page.right_stack.setCurrentIndex(_SETUP_RIGHT_TREE)
+                daw_ctrl.populate_folder_tree()
+                daw_ctrl.page.right_stack.setCurrentIndex(_SETUP_RIGHT_TREE)
+            else:
+                daw_ctrl.populate_folder_tree()
+        else:
+            daw_ctrl.populate_folder_tree()
 
     def _rebuild_output_tracks_from_layout(self, session: SessionContext, source_dir: str) -> list[TrackContext]:
         if not self._state.topology_dir or not self._state.topo_topology:
@@ -603,7 +976,12 @@ class SessionPersistenceController(QObject):
     def on_peak_build_requested(self, tracks: Any, base_dir: Any, additional_groups: Any) -> None:
         self.start_peak_build(tracks, base_dir, *additional_groups)
 
-    def start_peak_build(self, tracks: list[Any], base_dir: str | None, *additional_groups: Any) -> None:
+    def _collect_sync_peak_items(
+        self,
+        tracks: list[Any],
+        base_dir: str | None,
+        additional_groups: tuple[Any, ...],
+    ) -> tuple[list[tuple[str, str, str]], set[str]]:
         peaks_folder = self._state.config.get("app", {}).get("peak_cache_folder", "sp_peaks")
         items: list[tuple[str, str, str]] = []
         seen: set[str] = set()
@@ -627,6 +1005,21 @@ class SessionPersistenceController(QObject):
                 else:
                     self._state.peak_cache.pop(key, None)
                     items.append((filepath, track.filename, pp))
+        return items, seen
+
+    def start_peak_build(
+        self,
+        tracks: list[Any],
+        base_dir: str | None,
+        *additional_groups: Any,
+        preloaded: PreloadedSessionInputs | None = None,
+    ) -> None:
+        if preloaded is not None:
+            self._state.peak_cache.update(preloaded.peak_cache)
+            items = list(preloaded.missing_peak_items)
+            seen = set(preloaded.seen_peak_keys)
+        else:
+            items, seen = self._collect_sync_peak_items(tracks, base_dir, additional_groups)
         if not seen:
             return
 

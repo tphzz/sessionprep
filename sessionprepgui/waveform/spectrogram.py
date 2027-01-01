@@ -4,34 +4,38 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
-
-import numpy as np
+from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QImage, QPainter, QPen
 from shiboken6 import isValid
 
+from sessionpreplib.audio_utils import (
+    DEFAULT_FREQ_SCALE,
+    FREQ_SCALE_LOG,
+    VALID_FREQ_SCALES,
+    hz_to_log_scalar as _hz_to_log_scalar,
+    hz_to_mel_scalar as _hz_to_mel_scalar,
+    log_to_hz_scalar as _log_to_hz_scalar,
+    mel_to_hz_scalar as _mel_to_hz_scalar,
+)
 from sessionpreplib.mix_bands import (
     MIX_BAND_CROSSOVERS,
     MIX_BANDS,
     MixBandState,
 )
 from ..theme import COLORS
-from .compute import (
-    DEFAULT_FREQ_SCALE,
-    FREQ_SCALE_LOG,
-    SPECTROGRAM_COLORMAPS,
-    VALID_FREQ_SCALES,
-    SpectrogramRecomputeWorker,
-    _SPEC_DB_FLOOR,
-    _SPEC_F_MAX,
-    _SPEC_F_MIN,
-    _SPEC_N_FFT,
-    _hz_to_log,
-    _hz_to_mel,
-    _log_to_hz,
-    _mel_to_hz,
+from .constants import (
+    SPEC_DB_FLOOR as _SPEC_DB_FLOOR,
+    SPEC_F_MAX as _SPEC_F_MAX,
+    SPEC_F_MIN as _SPEC_F_MIN,
+    SPEC_N_FFT as _SPEC_N_FFT,
+    SPECTROGRAM_COLORMAP_CONTROLS,
 )
+
+if TYPE_CHECKING:
+    import numpy as np
+    from .compute import SpectrogramRecomputeWorker
 
 MIX_BAND_GUTTER_WIDTH = 124
 _MIX_BAND_GUTTER_MIN_WIDGET_W = 480
@@ -68,8 +72,42 @@ class SpecRenderCtx:
     gutter_width: int = 0
 
 
+def _hz_to_mel(hz):
+    if isinstance(hz, (int, float)):
+        return _hz_to_mel_scalar(hz)
+    from .compute import _hz_to_mel as _arr_hz_to_mel
+
+    return _arr_hz_to_mel(hz)
+
+
+def _mel_to_hz(val):
+    if isinstance(val, (int, float)):
+        return _mel_to_hz_scalar(val)
+    from .compute import _mel_to_hz as _arr_mel_to_hz
+
+    return _arr_mel_to_hz(val)
+
+
+def _hz_to_log(hz):
+    if isinstance(hz, (int, float)):
+        return _hz_to_log_scalar(hz)
+    from .compute import _hz_to_log as _arr_hz_to_log
+
+    return _arr_hz_to_log(hz)
+
+
+def _log_to_hz(val):
+    if isinstance(val, (int, float)):
+        return _log_to_hz_scalar(val)
+    from .compute import _log_to_hz as _arr_log_to_hz
+
+    return _arr_log_to_hz(val)
+
+
 def _peak_pixels(values, centers, edges, axis):
     """Hold the maximum of every source cell intersecting each pixel interval."""
+    import numpy as np
+
     boundaries = (centers[:-1] + centers[1:]) / 2
     first = np.searchsorted(boundaries, edges[:-1], side="right")
     last = np.searchsorted(boundaries, edges[1:], side="left")
@@ -638,6 +676,8 @@ class SpectrogramRenderer:
         self._spec_cache_key = ()
         self._on_done_callback = on_done
         self._on_progress_callback = on_progress
+        from .compute import SpectrogramRecomputeWorker
+
         worker = SpectrogramRecomputeWorker(
             channels, sr,
             n_fft=self._spec_n_fft, window=self._spec_window,
@@ -653,7 +693,7 @@ class SpectrogramRenderer:
         worker.start()
 
     def set_colormap(self, name: str):
-        if name not in SPECTROGRAM_COLORMAPS:
+        if name not in SPECTROGRAM_COLORMAP_CONTROLS:
             return
         self._colormap = name
         self._spec_image = None
@@ -748,6 +788,9 @@ class SpectrogramRenderer:
         if not rows or not columns:
             self._spec_image = None
             return
+        import numpy as np
+        from .compute import SPECTROGRAM_COLORMAPS
+
         centers = self._column_times
         if centers is None:
             centers = (np.arange(columns) + 0.5) * ctx.total_samples / (columns * ctx.samplerate)
@@ -805,7 +848,7 @@ class SpectrogramRenderer:
         grid_pen = QPen(grid_color, 1, Qt.PenStyle.DotLine)
         used_ys: list[int] = []
         tick_values: list[float] = (
-            [float(v) for v in np.linspace(mel_min, mel_max, 3)]
+            [mel_min, 0.5 * (mel_min + mel_max), mel_max]
             if self.band != "full"
             else [float(v) for v in ticks if mel_min - 1e-6 <= float(self.hz_to_axis(v)) <= mel_max + 1e-6]
         )

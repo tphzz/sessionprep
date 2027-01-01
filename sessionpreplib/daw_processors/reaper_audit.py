@@ -16,7 +16,6 @@ from .reaper_rpp import (
 )
 from .reaper_trim import (
     collect_reaper_vst3_donors,
-    normalize_reaper_trim_plugin,
 )
 from .template_audit_cache import (
     file_stat_signature,
@@ -65,20 +64,7 @@ def _collect_audit_warnings(
             f"Sample-rate mismatch: template SAMPLERATE is {tpl_sr} Hz while assigned tracks use "
             f"{rates_str} (REAPER will resample on playback)."
         )
-    if tpl_pan_law is not None and (
-        abs(tpl_pan_law.depth_db - float(configured_pan_law_db)) >= 0.05 or tpl_pan_law.compensated
-    ):
-        warnings.append(
-            f"Project pan law: template sets PANLAW {tpl_pan_law.label} while "
-            f"fallback Signal-Flow Pan Law is {configured_pan_law_db:.1f} dB — Signal Flow "
-            f"estimates will use template {tpl_pan_law.label}."
-        )
-    pref = normalize_reaper_trim_plugin(trim_plugin)
-    if pref in ("trackcontrol", "protility") and (insert_track_trim or apply_trim_gain) and pref not in donor_keys:
-        warnings.append(
-            f"Template has no calibrated {pref} VST3 donor; bus/track Slot 1 Trim will not "
-            "insert VST3 until a donor track exists or JSFX utility/volume is selected."
-        )
+    del tpl_pan_law, configured_pan_law_db, trim_plugin, insert_track_trim, apply_trim_gain, donor_keys
     return warnings
 
 
@@ -113,7 +99,15 @@ def _load_reaper_template_snapshot(path: Path) -> _ReaperTemplateSnapshot:
     )
     if sig is not None:
         store_cached_template_snapshot("reaper", sig, snap)
+        _warm_reaper_topology_snapshot(root, path, sig)
     return snap
+
+
+def _warm_reaper_topology_snapshot(root: object, path: Path, sig: tuple[str, int, int]) -> None:
+    """Populate the shared topology snapshot cache from an already-parsed REAPER root chunk."""
+    from .template_audit_cache import warm_topology_snapshot_from_parsed
+
+    warm_topology_snapshot_from_parsed("reaper", "reaper_topo", sig, root, path)
 
 
 def audit_reaper_template(
