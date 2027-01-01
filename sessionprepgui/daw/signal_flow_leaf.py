@@ -523,10 +523,6 @@ def resolve_leaf_pre_gain(
         tag = "RG"
     else:
         tag = "CG"
-    if mode == "logic":
-        iv = int(round(cg))
-        sv = "0" if iv == 0 else f"{iv:+d}"
-        return tag, sv, f"{sv} dB ({tag})", FILE_COLOR_PEAK_CAPPED.name(), True, ""
     sv = format_num(cg, signed=True)
     return tag, sv, f"{format_db(cg, signed=True)} ({tag})", FILE_COLOR_PEAK_CAPPED.name(), True, ""
 

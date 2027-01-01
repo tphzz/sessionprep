@@ -1339,7 +1339,7 @@ Flow staging:
 | Processor | Format & Blank Mode | Key Modules | Native Track Gain / Bus Trim |
 |---|---|---|---|
 | `ReaperDawProcessor` | `.rpp` + `Media/` (Blank `ISBUS` folders) | `reaper.py`, `reaper_audit.py`, `reaper_rpp.py`, `reaper_trim.py`, `reaper_signal_flow.py` | Item Gain (`VOLPAN`) / JSFX `utility/volume` (or VST3) |
-| `LogicDawProcessor` | `.logicx` bundle + `Media/Audio Files/` (Blank Summing Stacks) | `logic.py`, `logic_audit.py`, `logic_colors.py`, `logic_writer.py`, `logic_signal_flow.py` | Region Gain (`1 dB` steps) / Apple `Utility → Gain` |
+| `LogicDawProcessor` | `.logicx` bundle + `Media/Audio Files/` (Blank Summing Stacks) | `logic.py`, `logic_audit.py`, `logic_colors.py`, `logic_writer.py`, `logic_signal_flow.py` | Region Gain (`0.1 dB` steps) / Apple `Utility → Gain` |
 | `StudioProDawProcessor` | `.song` + `Media/` (zero-donor Blank Bus Folders via `songlib`) | `studiopro.py`, `studiopro_audit.py`, `studiopro_writer.py`, `studiopro_signal_flow.py` | Clip Gain (`volumeCurve`) / `InputFX` Input Trim or `Mixtool` |
 | `CubaseDawProcessor` | `.cpr` + `Audio/` (zero-donor Blank Folder+Group via `cprlib`) | `cubase.py`, `cubase_audit.py`, `cubase_writer.py`, `cubase_signal_flow.py` | Event Volume Clip Gain / Channel Strip Pre-Gain (`±48 dB`) |
 | `ArdourDawProcessor` | `.ardour`/`.template` + `interchange/` (zero-donor Blank XML) | `ardour.py`, `ardour_audit.py`, `ardour_xml.py`, `ardour_writer.py`, `ardour_signal_flow.py` | Region Gain / Built-in Input Trim (`±20 dB`) |

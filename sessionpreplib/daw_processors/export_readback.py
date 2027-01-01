@@ -380,10 +380,9 @@ def _readback_logic(
     trim_plugin: str | None = None,
 ) -> tuple[dict[str, float], dict[str, float], dict[str, list[float]]]:
     del trim_plugin
-    from logicxkit.logic.services.regions.region_locate import listed
-
     from .logic_audit import resolve_active_alternative
     from .logic_signal_flow import logic_to_mixer_session
+    from .logic_writer import read_logic_audio_region_gains_db
 
     p = Path(artifact_path)
     if p.is_dir():
@@ -402,13 +401,10 @@ def _readback_logic(
             trims[mtrk.name] = float(mtrk.slot_a_trim.gain_db)
     name_by_obj = {oid: nm for nm, oid in mmap.object_id_by_track_name.items()}
     clips: dict[str, list[float]] = {}
-    for loc in listed(data):
-        if loc.kind != "audio" or loc.audio is None:
-            continue
-        nm = name_by_obj.get(loc.audio.object_id) or getattr(loc.audio, "track", None)
+    for obj_id, track_nm, gain_db in read_logic_audio_region_gains_db(data):
+        nm = name_by_obj.get(obj_id) or track_nm
         if nm:
-            gain = getattr(loc.audio.params, "gain", 0)
-            clips.setdefault(str(nm), []).append(float(gain))
+            clips.setdefault(str(nm), []).append(float(gain_db))
     return faders, trims, clips
 
 

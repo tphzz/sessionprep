@@ -194,7 +194,7 @@ Centering a bank would be trivial if faders and trims had infinite range. Real s
 
 **Host control-grid quantization (exact DAW steps):**
 
-DAWs do not store infinite-precision numbers: Pro Tools and Cubase store fine steps, while **Logic Pro Region Gain** snaps strictly to **1 dB integers** (`-4 dB`, `-3 dB`, …). After solving the continuous optimum, SessionPrep snaps each pre-insert control and fader onto your target DAW's real control grid and transfers any sub-step rounding residual onto the paired fader so dry mix balance stays exact (`0.00 dB` drift). Signal Flow keeps **outlier relaxation**, **grid rounding**, **ride-room shortfall**, and **dry balance spread** separated so you always know why any single number moved.
+DAWs do not store infinite-precision numbers: each host snaps clip/region gains, trims, and faders onto finite control steps (e.g. `0.1 dB` steps for Logic Pro Region Gain and `0.01 dB`–`0.1 dB` steps for bus trims and faders). After solving the continuous optimum, SessionPrep snaps each pre-insert control and fader onto your target DAW's real control grid and transfers any sub-step rounding residual onto the paired fader so dry mix balance stays exact (`0.00 dB` drift). Signal Flow keeps **outlier relaxation**, **grid rounding**, **ride-room shortfall**, and **dry balance spread** separated so you always know why any single number moved.
 
 ### 4.3 Topological Cuts (Why Multi-Bus Mixes Can Center Independently)
 

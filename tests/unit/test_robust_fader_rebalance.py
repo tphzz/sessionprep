@@ -803,13 +803,13 @@ def test_auto_rms_and_group_limited_relaxed_readouts_logic_rg_and_prepare_bake_g
     lg_mild.processor_results["bimodal_normalize"].gain_db = -5.1
     lg_mild.processor_results["bimodal_normalize"].data.update({"outlier_relaxed_db": 0.05, "fader_offset": 2.1, "target_rms": 0.0})
     st_mild = resolve_logic_track_staging(sess, lg_mild, gain_mode=GAIN_MODE_CLIP_AND_FADER, fader_ceiling_db=6.0)
-    assert st_mild.clip_gain_db == -5.0  # rounded, not over-floored to -6.0
+    assert st_mild.clip_gain_db == pytest.approx(-5.1)  # 0.1 dB quantized, not over-floored
 
     lg_hot = _make_peak_track("LgTight.wav", +4.1, rms_db=-24.0, src_tp_db=+4.1)
     lg_hot.filepath = lg_mild.filepath
     s_tight = _make_session([_make_peak_track(f"LT{i}.wav", -4.0, src_tp_db=-3.9) for i in range(9)] + [lg_hot],
                             ceiling=6.0, headroom=0.5, mode=FADER_REBALANCE_P95, outlier_hr=0.0, relax=True)
-    s_tight.config["_clip_gain_quant_margin_db"] = 1.0
+    s_tight.config["_clip_gain_quant_margin_db"] = 0.1
     _rebalance(s_tight)
     st_tight = resolve_logic_track_staging(s_tight, lg_hot, gain_mode=GAIN_MODE_CLIP_AND_FADER, fader_ceiling_db=6.0)
     pr_t = lg_hot.processor_results["bimodal_normalize"]
@@ -824,7 +824,7 @@ def test_auto_rms_and_group_limited_relaxed_readouts_logic_rg_and_prepare_bake_g
         "daw_processors.logic.logic_enabled": True,
         "daw_processors.logic.logic_track_gain_method": "clip_gain",
     }
-    assert ws_lg.flat_config()["_clip_gain_quant_margin_db"] == 1.0
+    assert ws_lg.flat_config()["_clip_gain_quant_margin_db"] == pytest.approx(0.1)
 
     # 3. Pipeline.prepare(..., bake_gain=True) disables outlier relaxation and reports reflect applied state
     for i in range(9):
@@ -892,7 +892,7 @@ def test_baked_multisource_rebalance_invariance_logic_linked_stereo_and_tight_he
         actual_nets.append((disk_pk - orig_pk) + plan.clip_gain_db + plan.fader_db)
     assert max(actual_nets) - min(actual_nets) <= 1e-3
 
-    # 2. Logic Pro linked split-stereo .L/.R relaxed outliers receive identical integer Region Gain
+    # 2. Logic Pro linked split-stereo .L/.R relaxed outliers receive identical 0.1 dB Region Gain
     dummy_wav = tmp_path / "dummy.wav"
     sf.write(str(dummy_wav), np.zeros(256, dtype=np.float32), sr, subtype="FLOAT")
     syn_l = _make_peak_track("Synth.L.wav", +3.4, rms_db=-20.0, group="Synth", src_tp_db=+6.4)
@@ -900,11 +900,12 @@ def test_baked_multisource_rebalance_invariance_logic_linked_stereo_and_tight_he
     syn_l.filepath = syn_r.filepath = str(dummy_wav)
     bulks_lg = [_make_peak_track(f"LG{i}.wav", -2.6, rms_db=-22.0, src_tp_db=-2.5) for i in range(8)]
     s_link = _make_session(bulks_lg + [syn_l, syn_r], ceiling=6.0, headroom=8.0, mode=FADER_REBALANCE_P95, outlier_hr=2.0, relax=True)
-    s_link.config["_clip_gain_quant_margin_db"] = 1.0
+    s_link.config["_clip_gain_quant_margin_db"] = 0.1
     _rebalance(s_link, linked_groups={"Synth"})
     pl_l = resolve_logic_track_staging(s_link, syn_l, gain_mode=GAIN_MODE_CLIP_AND_FADER, fader_ceiling_db=6.0)
     pl_r = resolve_logic_track_staging(s_link, syn_r, gain_mode=GAIN_MODE_CLIP_AND_FADER, fader_ceiling_db=6.0)
-    assert pl_l.clip_gain_db == pl_r.clip_gain_db == -8.0
+    assert pl_l.clip_gain_db == pl_r.clip_gain_db == pytest.approx(-7.4)
+    assert 6.4 + pl_l.clip_gain_db <= -1.0 + 1e-6
     assert pl_l.fader_db == pytest.approx(pl_r.fader_db, abs=1e-6)
 
     # 3. Logic tight-headroom (0 < headroom < 1.0) preserves <= -1.0 dBTP & P100 >= P95 monotonicity
@@ -1284,18 +1285,18 @@ def test_logic_rg_unlinked_preview_snapshot_and_inactive_linked_siblings_isolati
     for t in (oh_l, oh_skip, oh_sil):
         t.filepath = str(dummy)
     s_oh = _make_session(bulks + [oh_l, oh_skip, oh_sil], ceiling=6.0, headroom=8.0, mode=FADER_REBALANCE_P95, outlier_hr=2.0, relax=True)
-    s_oh.config["_clip_gain_quant_margin_db"] = 1.0
+    s_oh.config["_clip_gain_quant_margin_db"] = 0.1
     _rebalance(s_oh, linked_groups={"OH"})
     pl_l = resolve_logic_track_staging(s_oh, oh_l, gain_mode=GAIN_MODE_CLIP_AND_FADER, fader_ceiling_db=6.0)
     pl_skip = resolve_logic_track_staging(s_oh, oh_skip, gain_mode=GAIN_MODE_CLIP_AND_FADER, fader_ceiling_db=6.0)
     pl_sil = resolve_logic_track_staging(s_oh, oh_sil, gain_mode=GAIN_MODE_CLIP_AND_FADER, fader_ceiling_db=6.0)
     assert pl_skip.clip_gain_db == 0.0 and pl_skip.fader_db == 0.0
     assert pl_sil.clip_gain_db == 0.0 and pl_sil.fader_db == 0.0
-    assert pl_l.clip_gain_db == -7.0  # -9.4 + 2.0 relax -> -7.0 dB, NOT dragged to OH_Cue's -10.0!
+    assert pl_l.clip_gain_db == pytest.approx(-7.4)  # -9.4 + 2.0 relax -> -7.4 dB, NOT dragged to OH_Cue's -9.5!
 
 
 def test_post_prepare_group_edits_sync_output_group_and_logic_rg_caps(tmp_path: Path) -> None:
-    """Post-Prepare group removal & linking sync output_tracks.group and Logic Pro integer Region Gain caps."""
+    """Post-Prepare group removal & linking sync output_tracks.group and Logic Pro 0.1 dB Region Gain caps."""
     from sessionpreplib.audio import db_to_linear, load_track
     from sessionpreplib.topology import ChannelRoute, TopologyEntry, TopologyMapping, TopologySource
 
@@ -1319,7 +1320,7 @@ def test_post_prepare_group_edits_sync_output_group_and_logic_rg_caps(tmp_path: 
     cfg_p = {
         "target_peak": -6.0, "target_rms": -18.0, "fader_headroom_db": 8.0,
         "fader_rebalance_mode": FADER_REBALANCE_P90, "fader_outlier_headroom_db": 2.0,
-        "fader_rebalance_outlier_relax": True, "_fader_ceiling_db": 6.0, "_clip_gain_quant_margin_db": 1.0,
+        "fader_rebalance_outlier_relax": True, "_fader_ceiling_db": 6.0, "_clip_gain_quant_margin_db": 0.1,
     }
     s_p = SessionContext(
         tracks=all_t, config=cfg_p, processors=[PeakCappedRmsProcessor()],
@@ -1342,4 +1343,5 @@ def test_post_prepare_group_edits_sync_output_group_and_logic_rg_caps(tmp_path: 
     assert resolve_logic_track_staging(s_p, ot_map["PPad.wav"], gain_mode=GAIN_MODE_CLIP_AND_FADER, fader_ceiling_db=6.0).clip_gain_db == 12.0
     rg_sl = resolve_logic_track_staging(s_p, ot_map["PSL.wav"], gain_mode=GAIN_MODE_CLIP_AND_FADER, fader_ceiling_db=6.0).clip_gain_db
     rg_sr = resolve_logic_track_staging(s_p, ot_map["PSR.wav"], gain_mode=GAIN_MODE_CLIP_AND_FADER, fader_ceiling_db=6.0).clip_gain_db
-    assert rg_sl == rg_sr == -8.0
+    assert rg_sl == rg_sr == pytest.approx(-8.4)
+    assert 6.4 + rg_sl <= -1.0 + 1e-6

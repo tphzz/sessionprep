@@ -1088,7 +1088,7 @@ class LogicDawProcessor(DawProcessor):
             project_sr=media.project_sr,
             src_sr=staged.src_sr,
             total_frames=staged.frames,
-            region_gain_db=int(round(rec.plan.clip_gain_db)),
+            region_gain_db=round(float(rec.plan.clip_gain_db), 1) + 0.0,
             colour=rec.colour,
             strip_res=rec.strip_res,
         )
@@ -1161,9 +1161,9 @@ class LogicDawProcessor(DawProcessor):
                     data, ok_tr = apply_slot1_utility_gain(data, cur_owner, node.leaf_trim_db, stereo=stereo, object_id=item.object_id)
                     if not ok_tr:
                         trim_failed = True
-                elif (not opts.insert_track_trim) and abs(item.rec.plan.baked_gain_db) < 1e-9 and int(round(node.clip_gain_db)) != int(round(item.rec.plan.clip_gain_db)):
+                elif (not opts.insert_track_trim) and abs(item.rec.plan.baked_gain_db) < 1e-9 and abs(round(node.clip_gain_db, 1) - round(item.rec.plan.clip_gain_db, 1)) >= 0.05:
                     data = patch_track_regions_gain_db(
-                        data, item.rec.track_name, int(round(node.clip_gain_db)), object_id=item.object_id,
+                        data, item.rec.track_name, round(float(node.clip_gain_db), 1) + 0.0, object_id=item.object_id,
                     )
             if node is not None and not trim_failed and abs(node.recommended_fader_db - item.rec.plan.fader_db) >= eps:
                 data = set_channel_fader_db(data, cur_owner, node.recommended_fader_db, ceiling_db=opts.fader_ceiling_db)
@@ -1364,9 +1364,9 @@ class LogicDawProcessor(DawProcessor):
                 if (nd is not None and not uses_trim and abs(rec.plan.baked_gain_db) < 1e-9)
                 else rec.plan.clip_gain_db
             )
-            if abs(cg_val) >= 0.5:
+            if abs(cg_val) >= 0.05:
                 results.append(DawCommandResult(
-                    DawCommand("set_region_gain", rec.track_name, {"region_gain_db": int(round(cg_val))}),
+                    DawCommand("set_region_gain", rec.track_name, {"region_gain_db": round(float(cg_val), 1) + 0.0}),
                     True,
                 ))
             if rec.strip_res is not None:

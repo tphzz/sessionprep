@@ -452,12 +452,12 @@ _LOGIC_CONFIG_PARAMS: tuple[ParamSpec, ...] = (
         label="Track Gain Method",
         description=(
             "How pre-insert track gain is applied to Logic Pro audio tracks when Session Gain Staging "
-            "is Preserve Mix or Unity: native Region Gain (1 dB integer steps, zero plugins on audio "
+            "is Preserve Mix or Unity: native Region Gain (0.1 dB steps, -30.0 to +30.0 dB, zero plugins on audio "
             "tracks, default) or Pre-Insert Trim (Apple Utility \u2192 Gain)."
         ),
         choices=[_TRACK_GAIN_METHOD_CLIP, _TRACK_GAIN_METHOD_TRIM],
         choice_labels={
-            _TRACK_GAIN_METHOD_CLIP: "Region Gain (Native \u00b7 1 dB Steps)",
+            _TRACK_GAIN_METHOD_CLIP: "Region Gain (Native \u00b7 0.1 dB Steps)",
             _TRACK_GAIN_METHOD_TRIM: "Pre-Insert Trim (Utility \u2192 Gain)",
         },
     ),
@@ -983,7 +983,7 @@ def default_active_daw_fader_ceiling_db(flat_config: Mapping[str, Any]) -> float
 
 
 def daw_clip_gain_quant_margin_db(daw_id: str, flat_config: Mapping[str, Any]) -> float:
-    """Return worst-case integer clip-gain quantization margin (dB) for *daw_id* without loading numpy."""
+    """Return worst-case clip-gain quantization margin (dB) for *daw_id* without loading numpy."""
     if not str(daw_id or "").startswith("logic"):
         return 0.0
     from ..signal_flow.models import TRACK_GAIN_METHOD_CLIP, normalize_track_gain_method
@@ -992,7 +992,7 @@ def daw_clip_gain_quant_margin_db(daw_id: str, flat_config: Mapping[str, Any]) -
         flat_config.get("logic_track_gain_method"),
         default=TRACK_GAIN_METHOD_CLIP,
     )
-    return 1.0 if method == TRACK_GAIN_METHOD_CLIP else 0.0
+    return 0.1 if method == TRACK_GAIN_METHOD_CLIP else 0.0
 
 
 def default_active_daw_clip_gain_quant_margin_db(flat_config: Mapping[str, Any]) -> float:

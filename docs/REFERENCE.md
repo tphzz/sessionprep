@@ -777,17 +777,17 @@ Configured via `logic_templates` (name, `.logicx` template bundle path, and `fad
 
 #### Track Gain Method & built-in Apple `Utility → Gain` (`logic_track_gain_method`)
 
-Logic Pro host limits: Native Region Gain `-30` to `+30 dB` (integer 1 dB steps), Track/Bus Fader `-96.0` to per-template `fader_ceiling_db` (default `+6.0 dB`), built-in Apple `Utility → Gain` `-96.0` to `+24.0 dB` (continuous float, Mono & Stereo). Session Gain Staging (`Preserve Mix` / `Unity` / `Off`) governs fader offsets and bypass:
+Logic Pro host limits: Native Region Gain `-30.0` to `+30.0 dB` (`0.1 dB` steps), Track/Bus Fader `-96.0` to per-template `fader_ceiling_db` (default `+6.0 dB`), built-in Apple `Utility → Gain` `-96.0` to `+24.0 dB` (continuous float, Mono & Stereo). Session Gain Staging (`Preserve Mix` / `Unity` / `Off`) governs fader offsets and bypass:
 
 | Method | Track Pre-Insert Gain | Track Fader (`Preserve Mix` / `Unity` / `Off`) | Notes |
 |---|---|---|---|
-| `clip_gain` *(default)* | Native Region Gain (rounded integer dB) | Exact inverse (`-int_gain`) / `0.0 dB` / `0.0 dB` | Zero plugins on audio tracks; `0.00 dB` mix balance drift |
+| `clip_gain` *(default)* | Native Region Gain (`0.1 dB` steps) | Exact inverse (`-rg`) / `0.0 dB` / `0.0 dB` | Zero plugins on audio tracks; `0.00 dB` mix balance drift |
 | `trim` | Slot 1 Apple `Utility → Gain` (`+g`, float, auto-inserted) | Inverse (`-g`) / `0.0 dB` / `0.0 dB` | Continuous float track calibration; zero audio-track plugins in `Off` |
 
 | Parameter | Default | Choices | Description |
 |---|---|---|---|
 | `logic_enable_blank_project` | `true` | bool | Expose built-in `Blank Logic Pro Project` target with auto-created Summing Track Stacks from SessionPrep groups |
-| `logic_track_gain_method` | `clip_gain` | `clip_gain`, `trim` | Per-DAW pre-insert track gain mechanism (`Region Gain (Native · 1 dB Steps)` vs. `Pre-Insert Trim (Utility → Gain)`) |
+| `logic_track_gain_method` | `clip_gain` | `clip_gain`, `trim` | Per-DAW pre-insert track gain mechanism (`Region Gain (Native · 0.1 dB Steps)` vs. `Pre-Insert Trim (Utility → Gain)`) |
 | `logic_apply_trim_gain` *(CLI/config only)* | `true` | bool | Write calibrated gain into Slot 1 `Utility → Gain` on Summing Stacks / Auxes and tracks (always enabled in GUI; configurable via CLI/config) |
 | `logic_stage_bus_faders` | `true` | bool | **Stage Mix Buses (Signal Flow):** Compute and apply Signal Flow staging to active Summing Stacks and Aux buses (respecting `+6.0 dB` ceiling) |
 | `logic_pan_law_db` *(CLI/config fallback)* | `-3.0` | `-6.0` to `0.0` | Fallback Signal Flow mono-to-stereo pan law when a template's binary Pan Law cannot be decoded (otherwise SessionPrep automatically honors the project's declared Pan Law, including compensated modes) |

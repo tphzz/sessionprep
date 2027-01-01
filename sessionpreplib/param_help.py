@@ -2235,7 +2235,7 @@ PARAM_HELP_REGISTRY: dict[str, ParamHelp] = {
             "the Session Gain Staging selector in Phase 1 and Phase 2 Session Config."
         ),
         option_effects={
-            "clip_gain": "Apply native Region Gain in 1 dB steps (-30 to +30 dB) with zero plugins on audio tracks (recommended default).",
+            "clip_gain": "Apply native Region Gain in 0.1 dB steps (-30.0 to +30.0 dB) with zero plugins on audio tracks (recommended default).",
             "trim": "Insert built-in Apple Utility \u2192 Gain in Slot 1 (smooth continuous -96 to +24 dB range) on audio tracks.",
         },
         interactions=(

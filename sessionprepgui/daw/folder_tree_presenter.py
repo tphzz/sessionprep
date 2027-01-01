@@ -426,7 +426,7 @@ def _track_slot_cell(
                 fader_ceiling_db=float(opts["fader_ceiling_db"]),
             )
             if opts["gain_mode"] in REGION_GAIN_LOGIC_MODES:
-                return f"Region Gain ({int(round(plan.clip_gain_db)):+d} dB)", COLORS["metadata"]
+                return f"Region Gain ({plan.clip_gain_db:+.1f} dB)", COLORS["metadata"]
             return (f"Utility \u2192 Gain ({plan.trim_gain_db:+.1f} dB)", COLORS["metadata"]) if opts["insert_track_trim"] else ("\u2014", COLORS["dim"])
         if mode == "studiopro":
             plan = resolve_studiopro_track_staging(

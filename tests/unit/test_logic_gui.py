@@ -84,7 +84,7 @@ def test_logic_prefs_page_templates_widget_trim_wiring_and_signal_chain(qapp: An
     labels = [lbl for lbl, _active in stages]
     assert labels == [
         "Source WAV",
-        "Region Gain (+g \u00b7 1 dB)",
+        "Region Gain (+g \u00b7 0.1 dB)",
         "Track Inserts",
         "Track Fader (\u2212g)",
         "Mix Bus (Project Pan Law \u00b7 Utility \u2192 Gain \u00b7 staged)",
@@ -153,13 +153,13 @@ def test_logic_phase3_blank_mode_and_template_readiness(qapp: Any, tmp_path: Pat
             "Track Name", "\u2713", "File", "Ch", "Group", "Strip",
         ]
 
-        # Integer Region Gain formatting lives in Signal Flow TIER 0 for Logic Pro
+        # 0.1 dB Region Gain formatting lives in Signal Flow TIER 0 for Logic Pro
         from sessionprepgui.daw.signal_flow_leaf import resolve_leaf_pre_gain
 
         tag, sv, tbl_txt, _col, _bold, _tip = resolve_leaf_pre_gain(
             {"clip_gain_db": 4.4, "classification": "Peak"}, None, daw_mode="logic", gain_mode="clip_gain_and_fader",
         )
-        assert tag == "RG" and sv == "+4" and tbl_txt == "+4 dB (RG)"
+        assert tag == "RG" and sv == "+4.4" and tbl_txt == "+4.4 dB (RG)"
 
         # Missing template shows blocking "▲ Template not ready" and "Open Logic Pro Settings…"
         missing_dp = LogicDawProcessor(instance_index=0, template_name="Missing", template_path=str(tmp_path / "missing.logicx"))

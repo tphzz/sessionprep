@@ -104,7 +104,7 @@ def test_logic_track_staging_preserves_rebalance_anchor_and_ceiling_balance(tmp_
     # (e) Unity, Off, apply_trim_gain=False, and mode aliases
     sess_u = SessionContext(tracks=[tc_quiet], output_tracks=[tc_quiet], config=cfg, gain_staging_mode=GAIN_STAGING_UNITY)
     pu = resolve_logic_track_staging(sess_u, tc_quiet, gain_mode="clip_gain_and_fader")
-    assert pu.clip_gain_db == pytest.approx(4.0) and pu.fader_db == pytest.approx(0.0)
+    assert pu.clip_gain_db == pytest.approx(4.4) and pu.fader_db == pytest.approx(0.0)
     sess_off = SessionContext(tracks=[tc_quiet], output_tracks=[tc_quiet], config=cfg, gain_staging_mode=GAIN_STAGING_OFF)
     poff = resolve_logic_track_staging(sess_off, tc_quiet, gain_mode="clip_gain_and_fader")
     assert poff.clip_gain_db == 0.0 and poff.trim_gain_db == 0.0 and poff.fader_db == 0.0

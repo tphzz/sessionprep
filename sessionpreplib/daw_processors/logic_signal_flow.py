@@ -61,6 +61,7 @@ LOGIC_GAIN_PLUGIN_MIN_DB = -96.0
 LOGIC_GAIN_PLUGIN_MAX_DB = 24.0
 LOGIC_REGION_GAIN_MIN_DB = -30.0
 LOGIC_REGION_GAIN_MAX_DB = 30.0
+LOGIC_REGION_GAIN_STEP_DB = 0.1
 LOGIC_STEREO_OUT_BUS_ID = "__logic_stereo_out__"
 LOGIC_GAIN_PLUGIN_NAME = "Utility -> Gain"
 _LOGIC_GAIN_TYPE_ID = 183
@@ -150,6 +151,22 @@ def _is_active_norm_track(session: SessionContext, track: TrackContext) -> bool:
     return pr is not None and not pr.error and pr.classification not in INACTIVE_NORMALIZATION_CLASSIFICATIONS
 
 
+def _quantize_logic_rg(val: float, *, mode: str = "nearest") -> float:
+    """Quantize *val* to Logic Pro's 0.1 dB Region Gain grid within ``[-30.0, +30.0] dB``."""
+    if not math.isfinite(val):
+        return 0.0
+    scaled = float(val) * 10.0
+    if mode == "floor":
+        tenths = math.floor(scaled + 1e-9)
+    elif mode == "ceil":
+        tenths = math.ceil(scaled - 1e-9)
+    else:
+        tenths = round(scaled)
+    lo = int(round(LOGIC_REGION_GAIN_MIN_DB * 10.0))
+    hi = int(round(LOGIC_REGION_GAIN_MAX_DB * 10.0))
+    return round(max(lo, min(hi, tenths)) / 10.0, 1) + 0.0
+
+
 def _rg_cap_from_levels(
     det_pk: float | None,
     src_tp: float | None,
@@ -158,7 +175,7 @@ def _rg_cap_from_levels(
     tgt_pk: float,
     tgt_rms: float,
     tp_missing: bool = False,
-) -> int:
+) -> float:
     from ..processors.peak_capped_rms import TRUE_PEAK_CHECK_THRESHOLD_DB
 
     caps: list[float] = [0.0]
@@ -172,12 +189,11 @@ def _rg_cap_from_levels(
                 caps.append(-1.0 - src_tp)
     if det_rms is not None:
         caps.append((tgt_rms + 3.0) - det_rms)
-    safe_floor = math.floor(min(caps) + 1e-9)
-    return max(int(LOGIC_REGION_GAIN_MIN_DB), min(int(LOGIC_REGION_GAIN_MAX_DB), safe_floor))
+    return _quantize_logic_rg(min(caps), mode="floor")
 
 
-def _single_track_relaxed_rg_cap(track: TrackContext, *, require_relaxed: bool = True) -> int | None:
-    """Return strict integer Region Gain upper bound for one track, else None."""
+def _single_track_relaxed_rg_cap(track: TrackContext, *, require_relaxed: bool = True) -> float | None:
+    """Return strict 0.1 dB Region Gain upper bound for one track, else None."""
     pr = track.processor_results.get("bimodal_normalize")
     if pr is None or pr.classification in ("Silent", "Error", "Unknown"):
         return None
@@ -221,8 +237,8 @@ def _resolve_logic_rg_active_members(
     return [track] if _is_active_norm_track(session, track) else []
 
 
-def _logic_relaxed_rg_cap(session: SessionContext, track: TrackContext) -> int | None:
-    """Return shared minimum integer Region Gain cap across active *track*, routed outputs, and linked siblings."""
+def _logic_relaxed_rg_cap(session: SessionContext, track: TrackContext) -> float | None:
+    """Return shared minimum 0.1 dB Region Gain cap across active *track*, routed outputs, and linked siblings."""
     from ..gain_staging import compute_routed_channel_envelopes, entry_needs_routed_envelope
 
     if not _is_active_norm_track(session, track):
@@ -263,7 +279,7 @@ def _logic_relaxed_rg_cap(session: SessionContext, track: TrackContext) -> int |
     if not any_relaxed:
         return None
 
-    caps: list[int] = []
+    caps: list[float] = []
     if entry is not None and entry_needs_routed_envelope(entry):
         pr = track.processor_results.get("bimodal_normalize")
         data = pr.data if (pr is not None and isinstance(pr.data, Mapping)) else {}
@@ -296,24 +312,24 @@ def _resolve_logic_region_gain_plan(
     limits: HostGainLimits,
 ) -> TrackStagingPlan:
     safe_cap = _logic_relaxed_rg_cap(session, track)
-    upper = safe_cap if safe_cap is not None else int(LOGIC_REGION_GAIN_MAX_DB)
-    int_rg = max(int(LOGIC_REGION_GAIN_MIN_DB), min(upper, round(plan.clip_gain_db)))
+    upper = safe_cap if safe_cap is not None else LOGIC_REGION_GAIN_MAX_DB
+    q_rg = min(upper, _quantize_logic_rg(plan.clip_gain_db))
     if eff_mode == GAIN_MODE_CLIP_AND_FADER:
         target_net = plan.clip_gain_db + plan.fader_db
-        raw_fader = target_net - float(int_rg)
+        raw_fader = target_net - q_rg
         if raw_fader > limits.fader_max_db:
-            needed = math.ceil(target_net - limits.fader_max_db)
-            int_rg = max(int(LOGIC_REGION_GAIN_MIN_DB), min(upper, needed))
-            raw_fader = target_net - float(int_rg)
+            needed = _quantize_logic_rg(target_net - limits.fader_max_db, mode="ceil")
+            q_rg = min(upper, needed)
+            raw_fader = target_net - q_rg
         elif raw_fader < limits.fader_min_db:
-            int_rg = max(int(LOGIC_REGION_GAIN_MIN_DB), min(upper, math.floor(target_net - limits.fader_min_db)))
-            raw_fader = target_net - float(int_rg)
+            q_rg = min(upper, _quantize_logic_rg(target_net - limits.fader_min_db, mode="floor"))
+            raw_fader = target_net - q_rg
         fader = round(max(limits.fader_min_db, min(limits.fader_max_db, raw_fader)), 4)
     else:
         fader = 0.0
     return TrackStagingPlan(
         filepath=plan.filepath,
-        clip_gain_db=float(int_rg),
+        clip_gain_db=q_rg + 0.0,
         trim_gain_db=0.0,
         fader_db=fader + 0.0,
         baked_gain_db=plan.baked_gain_db,
@@ -332,7 +348,7 @@ def resolve_logic_track_staging(
     """Resolve transfer media path and Logic Pro Region Gain / Slot 1 Gain / Fader plan.
 
     In Region Gain modes (``clip_gain_and_fader`` / ``clip_gain_unity``), Logic Pro stores
-    Region Gain in integer 1 dB steps (``-30..+30 dB``). Preserves session-level rebalance
+    Region Gain in 0.1 dB steps (``-30.0..+30.0 dB``). Preserves session-level rebalance
     shifts and named anchors in ``plan.fader_db`` by absorbing only the quantization residual
     and bounding pre-insert gain whenever the fader would otherwise exceed host limits, while
     guaranteeing relaxed outliers never round up past pre-insert peak/true-peak safety ceilings.
@@ -1065,7 +1081,7 @@ def run_logic_signal_flow(
     stem_taps, strict_groups, dry_null_specs = extract_session_phase3_specs(session)
     leaf_sigs = leaf_file_signatures_from_entries(leaf_entries)
     leaf_filepaths = {k: fp for k, (fp, _pl) in leaf_entries.items() if fp} if leaf_sigs is not None else {}
-    leaf_q = 1.0 if eff_mode == GAIN_MODE_CLIP_AND_FADER else 0.0
+    leaf_q = LOGIC_REGION_GAIN_STEP_DB if eff_mode == GAIN_MODE_CLIP_AND_FADER else 0.0
     return build_signal_flow(
         mmap.mixer,
         None,

@@ -473,7 +473,7 @@ def compute_logic_signal_chain(
     if gs_off:
         track_stage = ("Slot 1 Utility \u2192 Gain (off)" if method == TRACK_GAIN_METHOD_TRIM else "Region Gain (off)", False)
     elif mode in ("clip_gain_and_fader", "clip_gain_unity"):
-        track_stage = ("Region Gain (+g \u00b7 1 dB)", True)
+        track_stage = ("Region Gain (+g \u00b7 0.1 dB)", True)
     elif eff_insert_trim and apply_trim_gain:
         track_stage = ("Slot 1 Utility \u2192 Gain (+g)", True)
     elif eff_insert_trim:

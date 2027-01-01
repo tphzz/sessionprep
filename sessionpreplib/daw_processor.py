@@ -275,7 +275,7 @@ class DawProcessor(ABC):
         return None
 
     def clip_gain_quant_margin_db(self, flat_config: Mapping[str, Any]) -> float:
-        """Return integer clip-gain quantization margin (dB) reserved below fader ceiling."""
+        """Return clip-gain quantization margin (dB) reserved below fader ceiling."""
         from .daw_processors.config_specs import daw_clip_gain_quant_margin_db
 
         return daw_clip_gain_quant_margin_db(self.id, flat_config)
