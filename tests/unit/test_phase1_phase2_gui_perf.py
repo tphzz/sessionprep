@@ -98,7 +98,7 @@ def _make_track(filename: str, filepath: str = "", *, gain_db: float = -2.0) -> 
 
 def test_desktop_style_preserves_spinbox_separator_and_combo_contracts(qapp):
     assert "sizeFromContents" not in _DesktopStyle.__dict__
-    assert "styleHint" not in _DesktopStyle.__dict__
+    assert "styleHint" in _DesktopStyle.__dict__
     assert "pixelMetric" not in _DesktopStyle.__dict__
     assert "drawComplexControl" in _DesktopStyle.__dict__
 

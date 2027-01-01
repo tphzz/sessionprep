@@ -1703,12 +1703,17 @@ def test_inline_updating_progress_bar_zero_shift_percentage_and_active_only_pres
 
         # Narrow 360 px resize keeps flush 3 px bar at bottom of wrapped controls_bar with 0 px shift
         panel.resize(360, 620)
-        qapp.processEvents()
+        for _ in range(3):
+            qapp.processEvents()
+            if panel.layout() is not None:
+                panel.layout().activate()
         narrow_h_updating = panel.controls_bar.height()
+        assert narrow_h_updating > wide_h_before
         assert bar.geometry().height() == 3
         assert bar.geometry().bottom() == narrow_h_updating - 2
         panel.set_updating(False)
-        qapp.processEvents()
+        for _ in range(2):
+            qapp.processEvents()
         assert bar.isVisible() is False
         assert panel.controls_bar.height() == narrow_h_updating
     finally:
