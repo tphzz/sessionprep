@@ -345,8 +345,9 @@ class SessionAssemblyController(QObject):
 
     @Slot()
     def on_balance_mode_changed(self) -> None:
-        """Refresh Phase 3 summaries, warnings, and Signal Flow staleness on Gain Staging switch."""
+        """Refresh Phase 3 summaries, Strip Silence post-gain state, and Signal Flow staleness on switch."""
         self.signal_flow_ctrl.mark_stale(all_daws=True, reason="gain_staging_mode")
+        self.strip_ctrl.request_setup_table_cells_refresh()
         self._refresh_active_daw_summary_text()
 
     def _repaired_wav_counts(self) -> tuple[int, int, bool]:
@@ -933,6 +934,8 @@ class SessionAssemblyController(QObject):
 
     def on_phase_entered(self) -> None:
         """Evaluate Phase 3 default UI state (such as Strip Silence waveform auto-expand)."""
+        if self._state.session is not None:
+            self.strip_ctrl.flush_setup_table_cells_if_dirty()
         if self._leaf_meta_timer.isActive():
             self._leaf_meta_timer.stop()
             self.signal_flow_ctrl.mark_leaf_metadata_dirty()
@@ -940,25 +943,25 @@ class SessionAssemblyController(QObject):
             self._refresh_auto_blank_folders()
             self.signal_flow_ctrl.flush_deferred_render()
             if self.signal_flow_ctrl.current_topology is None:
-                self.sync_protools_ui_mode()
+                self.sync_protools_ui_mode(defer_start=True)
                 if self._state.session.transfer_manifest:
                     self.populate_folder_tree()
             elif self._state.session.transfer_manifest:
                 if getattr(self._state.active_daw_processor, "is_blank_project", False):
-                    self.signal_flow_ctrl.sync_from_session()
+                    self.signal_flow_ctrl.sync_from_session(defer_start=True)
                 else:
-                    self.signal_flow_ctrl.recheck_staleness()
+                    self.signal_flow_ctrl.recheck_staleness(defer_start=True)
                 if self.audit_ctrl.is_prewarming or self.audit_ctrl.ready is None:
                     mode = self.signal_flow_ctrl.active_daw_mode()
                     if mode in ("dawproject", "reaper", "logic", "studiopro", "cubase", "ardour"):
                         self.audit_ctrl.refresh(mode)
                 self.populate_folder_tree()
                 self._refresh_active_daw_summary_text()
-            self.signal_flow_ctrl.flush_pending_auto_refresh()
+            self.signal_flow_ctrl.flush_pending_auto_refresh(defer_start=True)
             self.update_lifecycle_buttons()
         self.strip_ctrl.maybe_auto_expand_for_strip_silence()
 
-    def sync_protools_ui_mode(self) -> None:
+    def sync_protools_ui_mode(self, *, defer_start: bool = False) -> None:
         mode = self.signal_flow_ctrl.active_daw_mode()
         pt = self.signal_flow_ctrl.active_protools_processor()
         dp = self.signal_flow_ctrl.active_dawproject_processor()
@@ -997,12 +1000,14 @@ class SessionAssemblyController(QObject):
             self.signal_flow_ctrl.sync_from_session(
                 defer_panel_render=(not in_phase3),
                 allow_sync_topology_parse=False,
+                defer_start=defer_start,
             )
             summary_dispatch[mode]()
             return
         self.signal_flow_ctrl.sync_from_session(
             defer_panel_render=(not in_phase3),
             allow_sync_topology_parse=False,
+            defer_start=defer_start,
         )
         self._refresh_protools_summary_text()
         self.update_lifecycle_buttons()

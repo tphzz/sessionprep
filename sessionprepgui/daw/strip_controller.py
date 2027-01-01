@@ -343,6 +343,7 @@ class StripSilencePreviewController(QObject):
         self._multi_mix_raw: np.ndarray | None = None
         self._multi_mix_masked: np.ndarray | None = None
         self._current_result: StripSilenceResult | None = None
+        self._cells_dirty: bool = False
         self._audio_request_id: int = 0
         self._env_generation: int = 0
         self._playing: bool = False
@@ -413,6 +414,7 @@ class StripSilencePreviewController(QObject):
         self._cached_audio = None
         self._clear_multi_state()
         self._current_result = None
+        self._cells_dirty = False
         self._active_clip_end = None
         self._auto_expanded_this_session = False
         self._user_manually_collapsed = False
@@ -760,10 +762,26 @@ class StripSilencePreviewController(QObject):
     def on_daw_mode_deactivated(self) -> None:
         """Clear Strip Silence playback/overlay state when switching to a DAW without Strip Silence."""
         self._current_result = None
+        self._cells_dirty = False
         self._active_clip_end = None
+
+    def request_setup_table_cells_refresh(self) -> None:
+        """Refresh Column 5 (Strip) and waveform overlay now if on Phase 3, else defer to Phase 3 entry."""
+        current_phase = getattr(self._shell, "current_phase", None)
+        if callable(current_phase) and current_phase() == _PHASE_SETUP:
+            self.refresh_setup_table_cells()
+        else:
+            self._cells_dirty = True
+
+    def flush_setup_table_cells_if_dirty(self) -> None:
+        """Flush a deferred Strip Silence Column 5 / overlay refresh on Phase 3 entry."""
+        if self._cells_dirty:
+            self._cells_dirty = False
+            self.refresh_setup_table_cells()
 
     def refresh_setup_table_cells(self) -> None:
         """Populate Column 5 (Strip) for all rows and schedule missing envelopes."""
+        self._cells_dirty = False
         table = self._page.setup_table
         session = self._state.session
         if session is None or not self.is_strip_silence_supported():

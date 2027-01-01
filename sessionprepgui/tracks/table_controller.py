@@ -229,6 +229,29 @@ class TrackTableController(QObject):
         if self._setup_table_dirty:
             self.populate_setup_table()
 
+    def refresh_setup_repaired_tooltips(self) -> None:
+        """Update [R] repaired-track tooltips in place on Gain Staging switches without rebuilding rows."""
+        session = self._state.session
+        table = self._setup_table
+        if not session or table is None:
+            return
+        manifest = session.transfer_manifest
+        if self._setup_table_dirty or table.rowCount() != len(manifest):
+            self.request_setup_table_refresh()
+            return
+        out_map = {t.filename: t for t in session.output_tracks}
+        entry_by_id = {e.entry_id: e for e in manifest}
+        for row in range(table.rowCount()):
+            item = table.item(row, 2)
+            if item is None:
+                continue
+            entry = entry_by_id.get(item.data(Qt.ItemDataRole.UserRole))
+            if entry is None:
+                continue
+            track = out_map.get(entry.output_filename)
+            if track is not None and is_repaired_transfer_track(session, track):
+                item.setToolTip(self._repaired_setup_tooltip(session, track))
+
     # ── Track selection & row lookup ─────────────────────────────────────
 
     @Slot(int, int)
@@ -527,6 +550,20 @@ class TrackTableController(QObject):
             ids = [k for k in (track.applied_processors or ()) if k in REPAIR_NAMES]
         return [REPAIR_NAMES[k] for k in ids if k in REPAIR_NAMES]
 
+    def _repaired_setup_tooltip(self, session: Any, track: Any) -> str:
+        names = self._live_repair_labels(session, track)
+        detail = ", ".join(names) if names else "Corrective repairs"
+        gs_note = (
+            "Gain Staging is Off (0.0 dB pre-insert & faders)."
+            if self._state.gain_staging_mode == GAIN_STAGING_OFF
+            else "Peak-Capped RMS gain staging is applied non-destructively."
+        )
+        if session.prepare_state != "ready":
+            return (
+                f"Pending Prepare \u2014 run Phase 2 Prepare to render unity-gain repaired WAV ({detail}).\n{gs_note}"
+            )
+        return f"Auto-routed unity-gain repaired WAV ({detail}).\n{gs_note}"
+
     def _make_setup_file_item(self, entry: Any, track: Any) -> _SortableItem:
         session = self._state.session
         is_repaired = bool(track is not None and session is not None and is_repaired_transfer_track(session, track))
@@ -536,19 +573,7 @@ class TrackTableController(QObject):
         fname_item.setFlags(fname_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
         fname_item.setData(Qt.ItemDataRole.UserRole, entry.entry_id)
         if is_repaired and track is not None and session is not None:
-            names = self._live_repair_labels(session, track)
-            detail = ", ".join(names) if names else "Corrective repairs"
-            gs_note = (
-                "Gain Staging is Off (0.0 dB pre-insert & faders)."
-                if self._state.gain_staging_mode == GAIN_STAGING_OFF
-                else "Peak-Capped RMS gain staging is applied non-destructively."
-            )
-            if session.prepare_state != "ready":
-                fname_item.setToolTip(
-                    f"Pending Prepare \u2014 run Phase 2 Prepare to render unity-gain repaired WAV ({detail}).\n{gs_note}"
-                )
-            else:
-                fname_item.setToolTip(f"Auto-routed unity-gain repaired WAV ({detail}).\n{gs_note}")
+            fname_item.setToolTip(self._repaired_setup_tooltip(session, track))
         return fname_item
 
     def _populate_setup_row(

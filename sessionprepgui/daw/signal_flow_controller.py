@@ -136,6 +136,14 @@ def _reconcile_overrides(
     return cleaned
 
 
+def _format_preview_progress(cur: int, tot: int, nm: str) -> str:
+    """Format human-readable progress copy for v13 block streaming vs. legacy node evaluation."""
+    pct = max(0, min(99, int((cur * 100) // tot))) if tot > 0 else 0
+    if nm.startswith("Block "):
+        return f"Summing signal flow \u2014 streaming block {cur} / {tot} ({pct}%)\u2026"
+    return f"Summing signal flow \u2014 evaluating {tot} nodes ({cur} / {tot}) \u00b7 {nm}\u2026"
+
+
 class SignalFlowWorker(QThread):
     """Runs offline Pro Tools (``.ptxt``) or DAWproject (``.dawproject``) signal-flow summing off the GUI thread."""
 
@@ -361,7 +369,7 @@ class SignalFlowWorker(QThread):
 
     def _run_preview(self) -> Any:
         cb = lambda cur, tot, nm: self.progress.emit(  # noqa: E731
-            cur, tot, f"Summing signal flow — evaluating {tot} nodes ({cur} / {tot}) · {nm}…"
+            cur, tot, _format_preview_progress(cur, tot, nm),
         )
         if self.daw_kind == "ardour":
             return self._run_ardour_preview(cb)
@@ -509,6 +517,7 @@ class SignalFlowController(QObject):
         self._get_strip_text = get_strip_text
 
         self._worker: SignalFlowWorker | None = None
+        self._pending_start_worker: SignalFlowWorker | None = None
         self._current_snapshot: DawTemplateSnapshot | None = None
         self._current_topology: DawTemplateTopology | None = None
         self._stale_ids: dict[str, set[str]] = {}
@@ -536,6 +545,11 @@ class SignalFlowController(QObject):
         self._auto_refresh_timer.setSingleShot(True)
         self._auto_refresh_timer.setInterval(_AUTO_REFRESH_DEBOUNCE_MS)
         self._auto_refresh_timer.timeout.connect(self._flush_auto_refresh)
+
+        self._deferred_start_timer = QTimer(self)
+        self._deferred_start_timer.setSingleShot(True)
+        self._deferred_start_timer.setInterval(0)
+        self._deferred_start_timer.timeout.connect(self._launch_pending_worker)
 
         panel.compute_requested.connect(self._on_manual_compute_requested)
         panel.cancel_requested.connect(self._on_user_cancel_requested)
@@ -571,7 +585,10 @@ class SignalFlowController(QObject):
         was_active = self._phase_active
         self._phase_active = bool(active)
         if not self._phase_active:
-            if self._auto_refresh_timer.isActive():
+            had_pending_start = self._pending_start_worker is not None
+            if had_pending_start:
+                self._cancel_pending_start()
+            if self._auto_refresh_timer.isActive() or had_pending_start:
                 self._auto_refresh_timer.stop()
                 if not self.is_running() and self._panel.is_updating():
                     self.recheck_staleness()
@@ -584,6 +601,25 @@ class SignalFlowController(QObject):
     def mark_leaf_metadata_dirty(self) -> None:
         """Mark TIER 0 leaf annotations dirty for deferred refresh on next Phase 3 activation."""
         self._leaf_metadata_dirty = True
+
+    def _stale_auto_refresh_imminent(self) -> bool:
+        dp = self.active_signal_flow_processor()
+        if dp is None or not self._phase_active or self.is_running():
+            return False
+        graph_dict = self._dp_state().get("signal_flow")
+        if not isinstance(graph_dict, dict):
+            return False
+        opts = self._active_options()
+        if self._is_graph_mode_mismatched(graph_dict, opts) and dp.id not in self._failed_auto_fingerprint:
+            return (
+                self._assignment_counts()[0] > 0
+                and dp.id not in self._cancelled_ids
+                and not self._is_busy_blocked()
+                and self._template_is_available(dp)
+            )
+        ctx = self._preview_context(opts)
+        reasons = self.active_graph_stale_reasons(graph_dict, opts=opts, preview_ctx=ctx)
+        return self._can_auto_refresh(dp, graph_dict, opts, reasons, preview_ctx=ctx)
 
     def flush_deferred_render(self) -> None:
         """Render any Signal Flow table/graph or leaf metadata deferred while Phase 3 was hidden."""
@@ -601,7 +637,8 @@ class SignalFlowController(QObject):
             )
         elif self._leaf_metadata_dirty:
             self._leaf_metadata_dirty = False
-            self.refresh_leaf_metadata()
+            if not self._stale_auto_refresh_imminent():
+                self.refresh_leaf_metadata()
 
     def _cancel_topology_warm_worker(self, *, wait: bool = False) -> None:
         self._topo_warm_generation += 1
@@ -1286,8 +1323,15 @@ class SignalFlowController(QObject):
     def _is_graph_mode_mismatched(self, graph_dict: dict[str, Any], opts: dict[str, Any]) -> bool:
         return self._mode_mismatch_reason(graph_dict, opts) is not None
 
-    def _graph_context_reasons(self, graph_dict: dict[str, Any], opts: dict[str, Any]) -> list[str]:
-        return signal_flow_staleness_reasons(graph_dict, self._preview_context(opts))
+    def _graph_context_reasons(
+        self,
+        graph_dict: dict[str, Any],
+        opts: dict[str, Any],
+        *,
+        preview_ctx: dict[str, Any] | None = None,
+    ) -> list[str]:
+        ctx = self._preview_context(opts) if preview_ctx is None else preview_ctx
+        return signal_flow_staleness_reasons(graph_dict, ctx)
 
     def _is_graph_context_stale(self, graph_dict: dict[str, Any], opts: dict[str, Any]) -> bool:
         return bool(self._graph_context_reasons(graph_dict, opts))
@@ -1297,6 +1341,7 @@ class SignalFlowController(QObject):
         graph_dict: dict[str, Any] | None = None,
         *,
         opts: dict[str, Any] | None = None,
+        preview_ctx: dict[str, Any] | None = None,
     ) -> list[str]:
         """Return ordered stale reason keys for the active DAW's cached Signal Flow graph."""
         dp = self.active_signal_flow_processor()
@@ -1307,7 +1352,7 @@ class SignalFlowController(QObject):
         if not isinstance(graph, dict):
             return []
         eff_opts = self._active_options() if opts is None else opts
-        reasons = self._graph_context_reasons(graph, eff_opts)
+        reasons = self._graph_context_reasons(graph, eff_opts, preview_ctx=preview_ctx)
         if graph is active_graph:
             manual = self._stale_ids.get(dp.id)
             if manual:
@@ -1349,16 +1394,28 @@ class SignalFlowController(QObject):
             return False
         return tpl_path.is_dir() if isinstance(dp, LogicDawProcessor) else tpl_path.is_file()
 
-    def _context_hash(self, opts: dict[str, Any]) -> str:
-        return hash_canonical_json(self._preview_context(opts))
+    def _context_hash(
+        self,
+        opts: dict[str, Any],
+        *,
+        preview_ctx: dict[str, Any] | None = None,
+    ) -> str:
+        ctx = self._preview_context(opts) if preview_ctx is None else preview_ctx
+        return hash_canonical_json(ctx)
 
-    def _running_context_matches(self, dp: Any, opts: dict[str, Any]) -> bool:
+    def _running_context_matches(
+        self,
+        dp: Any,
+        opts: dict[str, Any],
+        *,
+        preview_ctx: dict[str, Any] | None = None,
+    ) -> bool:
         worker = self._worker
         if not self.is_running() or worker is None or worker.processor_id != dp.id:
             return False
         if worker.session_ref is not self._state.session or worker.preview_context is None:
             return False
-        return hash_canonical_json(worker.preview_context) == self._context_hash(opts)
+        return hash_canonical_json(worker.preview_context) == self._context_hash(opts, preview_ctx=preview_ctx)
 
     def _can_auto_refresh(
         self,
@@ -1366,6 +1423,8 @@ class SignalFlowController(QObject):
         graph_dict: Any,
         opts: dict[str, Any],
         reasons: Sequence[str],
+        *,
+        preview_ctx: dict[str, Any] | None = None,
     ) -> bool:
         if not self._phase_active or not isinstance(graph_dict, dict) or not reasons:
             return False
@@ -1373,13 +1432,19 @@ class SignalFlowController(QObject):
             return False
         if self._is_busy_blocked() or not self._template_is_available(dp):
             return False
-        return self._failed_auto_fingerprint.get(dp.id) != self._context_hash(opts)
+        return self._failed_auto_fingerprint.get(dp.id) != self._context_hash(opts, preview_ctx=preview_ctx)
 
-    def _is_showing_same_failed_context(self, dp: Any, opts: dict[str, Any]) -> bool:
+    def _is_showing_same_failed_context(
+        self,
+        dp: Any,
+        opts: dict[str, Any],
+        *,
+        preview_ctx: dict[str, Any] | None = None,
+    ) -> bool:
         return (
             self._error_dp_id == dp.id
             and self._panel.stack.currentIndex() == _STACK_ERROR
-            and self._failed_auto_fingerprint.get(dp.id) == self._context_hash(opts)
+            and self._failed_auto_fingerprint.get(dp.id) == self._context_hash(opts, preview_ctx=preview_ctx)
         )
 
     def _tier0_state_key(self, dp_id: str) -> tuple[int, str] | None:
@@ -1466,8 +1531,16 @@ class SignalFlowController(QObject):
         opts: dict[str, Any],
         *,
         skip_metadata_rerender: bool = False,
+        keep_stale_rendered: bool = False,
     ) -> None:
         staging_on = bool(opts.get("stage_bus_faders", True))
+        if (
+            keep_stale_rendered
+            and self._panel.stack.currentIndex() == _STACK_CONTENT
+            and self._last_shown_graph_ref is graph_dict
+            and self._panel._last_graph is graph_dict
+        ):
+            return
         shown_key = self._shown_graph_key(dp_id, opts, staging_on)
         if (
             self._panel.stack.currentIndex() != _STACK_CONTENT
@@ -1494,7 +1567,9 @@ class SignalFlowController(QObject):
         lock_editors: bool,
         emit_update: bool,
     ) -> None:
-        self._ensure_graph_displayed(dp_id, graph_dict, opts, skip_metadata_rerender=True)
+        self._ensure_graph_displayed(
+            dp_id, graph_dict, opts, skip_metadata_rerender=True, keep_stale_rendered=True,
+        )
         self._panel.set_updating(True, reasons=reasons, lock_editors=lock_editors)
         staging_on = bool(opts.get("stage_bus_faders", True))
         overrides = (self._dp_state().get("bus_fader_overrides") or {}) if staging_on else {}
@@ -1504,7 +1579,18 @@ class SignalFlowController(QObject):
         if emit_update:
             self.signal_flow_updated.emit(graph_dict)
 
+    def _cancel_pending_start(self) -> None:
+        self._deferred_start_timer.stop()
+        pending = self._pending_start_worker
+        self._pending_start_worker = None
+        if pending is not None and isValid(pending):
+            _disconnect_worker(pending)
+            if pending is self._worker:
+                self._worker = None
+            pending.deleteLater()
+
     def _stop_running_worker_only(self) -> None:
+        self._cancel_pending_start()
         worker = self._worker
         self._worker = None
         if worker is not None and isValid(worker):
@@ -1520,17 +1606,31 @@ class SignalFlowController(QObject):
         reasons: Sequence[str],
         *,
         immediate: bool,
+        preview_ctx: dict[str, Any] | None = None,
+        defer_start: bool = False,
     ) -> None:
         self._override_timer.stop()
         self._stop_running_worker_only()
+        if immediate:
+            self._auto_refresh_timer.stop()
+            session = self._state.session
+            if session is not None:
+                self._start_preview_worker(
+                    dp,
+                    session,
+                    opts,
+                    in_place=True,
+                    lock_editors=True,
+                    reasons=reasons,
+                    preview_ctx=preview_ctx,
+                    defer_start=defer_start,
+                )
+                self.signal_flow_updated.emit(graph_dict)
+                return
         self._enter_updating_chrome(
             dp.id, graph_dict, opts, reasons, lock_editors=True, emit_update=True,
         )
-        if immediate:
-            self._auto_refresh_timer.stop()
-            self._flush_auto_refresh()
-        else:
-            self._auto_refresh_timer.start()
+        self._auto_refresh_timer.start()
 
     @Slot()
     def _flush_auto_refresh(self) -> None:
@@ -1542,16 +1642,17 @@ class SignalFlowController(QObject):
         if not isinstance(graph_dict, dict):
             return
         opts = self._sync_panel_daw_context()
-        reasons = self.active_graph_stale_reasons(graph_dict, opts=opts)
-        if not reasons or not self._can_auto_refresh(dp, graph_dict, opts, reasons):
+        ctx = self._preview_context(opts)
+        reasons = self.active_graph_stale_reasons(graph_dict, opts=opts, preview_ctx=ctx)
+        if not reasons or not self._can_auto_refresh(dp, graph_dict, opts, reasons, preview_ctx=ctx):
             self._panel.set_updating(False)
-            self._apply_stale_chrome(graph_dict, opts, emit_update=True)
+            self._apply_stale_chrome(graph_dict, opts, emit_update=True, preview_ctx=ctx)
             return
         self._start_preview_worker(
-            dp, session, opts, in_place=True, lock_editors=True, reasons=reasons,
+            dp, session, opts, in_place=True, lock_editors=True, reasons=reasons, preview_ctx=ctx,
         )
 
-    def flush_pending_auto_refresh(self) -> None:
+    def flush_pending_auto_refresh(self, *, defer_start: bool = False) -> None:
         """Immediately refresh an eligible stale graph when entering Phase 3 or the Signal Flow tab."""
         dp = self.active_signal_flow_processor()
         if dp is None or self.is_running():
@@ -1560,9 +1661,12 @@ class SignalFlowController(QObject):
         if not isinstance(graph_dict, dict):
             return
         opts = self._sync_panel_daw_context()
-        reasons = self.active_graph_stale_reasons(graph_dict, opts=opts)
-        if self._can_auto_refresh(dp, graph_dict, opts, reasons):
-            self._schedule_auto_refresh(dp, graph_dict, opts, reasons, immediate=True)
+        ctx = self._preview_context(opts)
+        reasons = self.active_graph_stale_reasons(graph_dict, opts=opts, preview_ctx=ctx)
+        if self._can_auto_refresh(dp, graph_dict, opts, reasons, preview_ctx=ctx):
+            self._schedule_auto_refresh(
+                dp, graph_dict, opts, reasons, immediate=True, preview_ctx=ctx, defer_start=defer_start,
+            )
 
     def _apply_stale_chrome(
         self,
@@ -1570,10 +1674,11 @@ class SignalFlowController(QObject):
         opts: dict[str, Any],
         *,
         emit_update: bool = True,
+        preview_ctx: dict[str, Any] | None = None,
     ) -> list[str]:
         staging_on = bool(opts.get("stage_bus_faders", True))
         overrides = (self._dp_state().get("bus_fader_overrides") or {}) if staging_on else {}
-        reasons = self.active_graph_stale_reasons(graph_dict, opts=opts)
+        reasons = self.active_graph_stale_reasons(graph_dict, opts=opts, preview_ctx=preview_ctx)
         self._panel.set_stale(bool(reasons), reasons=reasons, has_overrides=bool(overrides))
         self._update_tab_chrome(
             graph_dict, overrides, staging_enabled=staging_on, stale_reasons=reasons,
@@ -1586,7 +1691,7 @@ class SignalFlowController(QObject):
         """Record an explicit stale *reason* for a legacy graph missing modern fingerprints."""
         self._stale_ids.setdefault(processor_id, set()).add(reason)
 
-    def recheck_staleness(self) -> None:
+    def recheck_staleness(self, *, defer_start: bool = False) -> None:
         """Re-evaluate fingerprint staleness and trigger immediate auto-refresh if Phase 3 is active."""
         dp = self.active_signal_flow_processor()
         if dp is None or self.is_running():
@@ -1595,13 +1700,16 @@ class SignalFlowController(QObject):
         if not isinstance(graph_dict, dict):
             return
         opts = self._sync_panel_daw_context()
-        reasons = self.active_graph_stale_reasons(graph_dict, opts=opts)
-        if self._can_auto_refresh(dp, graph_dict, opts, reasons):
-            self._schedule_auto_refresh(dp, graph_dict, opts, reasons, immediate=True)
+        ctx = self._preview_context(opts)
+        reasons = self.active_graph_stale_reasons(graph_dict, opts=opts, preview_ctx=ctx)
+        if self._can_auto_refresh(dp, graph_dict, opts, reasons, preview_ctx=ctx):
+            self._schedule_auto_refresh(
+                dp, graph_dict, opts, reasons, immediate=True, preview_ctx=ctx, defer_start=defer_start,
+            )
             return
         self._auto_refresh_timer.stop()
         self._panel.set_updating(False)
-        if reasons and self._is_showing_same_failed_context(dp, opts):
+        if reasons and self._is_showing_same_failed_context(dp, opts, preview_ctx=ctx):
             self._update_tab_chrome(None, {}, error_state=True)
             self.signal_flow_updated.emit(graph_dict)
             return
@@ -1610,7 +1718,7 @@ class SignalFlowController(QObject):
             if self._panel.stack.currentIndex() != _STACK_CONTENT:
                 self.sync_from_session(suppress_auto_refresh=True)
                 return
-        self._apply_stale_chrome(graph_dict, opts, emit_update=True)
+        self._apply_stale_chrome(graph_dict, opts, emit_update=True, preview_ctx=ctx)
 
     def _stamp_all_daws_stale(self, reason: str | None) -> None:
         if self._state.session is None:
@@ -1633,11 +1741,12 @@ class SignalFlowController(QObject):
         opts = self._sync_panel_daw_context()
         dp_state = self._dp_state()
         cur_graph = dp_state.get("signal_flow")
+        ctx = self._preview_context(opts) if isinstance(cur_graph, dict) else None
         if (
             reason is not None
             and isinstance(cur_graph, dict)
             and graph_has_full_fingerprints(cur_graph)
-            and self._running_context_matches(dp, opts)
+            and self._running_context_matches(dp, opts, preview_ctx=ctx)
         ):
             return
         self._override_timer.stop()
@@ -1661,16 +1770,16 @@ class SignalFlowController(QObject):
         graph_dict = dp_state.get("signal_flow")
         if isinstance(graph_dict, dict):
             if reason is None:
-                if not self._graph_context_reasons(graph_dict, opts):
+                if not self._graph_context_reasons(graph_dict, opts, preview_ctx=ctx):
                     self._stale_ids.setdefault(dp.id, set()).add("external")
             elif not graph_has_full_fingerprints(graph_dict):
                 self._stale_ids.setdefault(dp.id, set()).add(reason)
-            reasons = self.active_graph_stale_reasons(graph_dict, opts=opts)
-            if self._can_auto_refresh(dp, graph_dict, opts, reasons):
-                self._schedule_auto_refresh(dp, graph_dict, opts, reasons, immediate=False)
+            reasons = self.active_graph_stale_reasons(graph_dict, opts=opts, preview_ctx=ctx)
+            if self._can_auto_refresh(dp, graph_dict, opts, reasons, preview_ctx=ctx):
+                self._schedule_auto_refresh(dp, graph_dict, opts, reasons, immediate=False, preview_ctx=ctx)
                 return
             self._panel.set_updating(False)
-            if reasons and self._is_showing_same_failed_context(dp, opts):
+            if reasons and self._is_showing_same_failed_context(dp, opts, preview_ctx=ctx):
                 self._update_tab_chrome(None, {}, error_state=True)
                 self.signal_flow_updated.emit(graph_dict)
                 return
@@ -1679,7 +1788,7 @@ class SignalFlowController(QObject):
             if was_running or self._panel.stack.currentIndex() != _STACK_CONTENT:
                 self.sync_from_session(suppress_auto_refresh=True)
             else:
-                self._apply_stale_chrome(graph_dict, opts, emit_update=True)
+                self._apply_stale_chrome(graph_dict, opts, emit_update=True, preview_ctx=ctx)
         else:
             self._cancelled_ids.discard(dp.id)
             self._failed_auto_fingerprint.pop(dp.id, None)
@@ -1700,6 +1809,7 @@ class SignalFlowController(QObject):
         suppress_auto_refresh: bool = False,
         defer_panel_render: bool = False,
         allow_sync_topology_parse: bool = True,
+        defer_start: bool = False,
     ) -> None:
         dp = self.active_signal_flow_processor()
         if dp is None:
@@ -1726,7 +1836,13 @@ class SignalFlowController(QObject):
         self._panel_render_dirty = False
         self._leaf_metadata_dirty = False
         self._sync_rendered_panel(
-            dp, graph_dict, overrides, opts, staging_on, suppress_auto_refresh=suppress_auto_refresh,
+            dp,
+            graph_dict,
+            overrides,
+            opts,
+            staging_on,
+            suppress_auto_refresh=suppress_auto_refresh,
+            defer_start=defer_start,
         )
 
     def _sync_rendered_panel(
@@ -1738,23 +1854,44 @@ class SignalFlowController(QObject):
         staging_on: bool,
         *,
         suppress_auto_refresh: bool,
+        defer_start: bool = False,
     ) -> None:
-        reasons: list[str] = []
+        ctx = self._preview_context(opts) if isinstance(graph_dict, dict) else None
+        reasons: list[str] = (
+            self.active_graph_stale_reasons(graph_dict, opts=opts, preview_ctx=ctx)
+            if isinstance(graph_dict, dict)
+            else []
+        )
+        if self.is_running() and self._worker is not None and self._worker.processor_id == dp.id:
+            if isinstance(graph_dict, dict) and self._worker.silent_refresh:
+                self._ensure_graph_displayed(
+                    dp.id, graph_dict, opts, skip_metadata_rerender=True, keep_stale_rendered=True,
+                )
+            self._update_tab_chrome(
+                graph_dict if isinstance(graph_dict, dict) else None,
+                overrides if staging_on else {},
+                staging_enabled=staging_on,
+                stale_reasons=reasons,
+                updating=True,
+            )
+            self.signal_flow_updated.emit(graph_dict if isinstance(graph_dict, dict) else None)
+            return
         if isinstance(graph_dict, dict):
-            reasons = self.active_graph_stale_reasons(graph_dict, opts=opts)
-            if reasons and self._is_showing_same_failed_context(dp, opts):
+            if reasons and self._is_showing_same_failed_context(dp, opts, preview_ctx=ctx):
                 self._update_tab_chrome(None, {}, error_state=True)
                 self.signal_flow_updated.emit(graph_dict)
                 return
             if not reasons:
                 self._failed_auto_fingerprint.pop(dp.id, None)
-            self._ensure_graph_displayed(dp.id, graph_dict, opts)
-            if (
+            will_refresh = (
                 not suppress_auto_refresh
-                and not self.is_running()
-                and self._can_auto_refresh(dp, graph_dict, opts, reasons)
-            ):
-                self._schedule_auto_refresh(dp, graph_dict, opts, reasons, immediate=True)
+                and self._can_auto_refresh(dp, graph_dict, opts, reasons, preview_ctx=ctx)
+            )
+            self._ensure_graph_displayed(dp.id, graph_dict, opts, keep_stale_rendered=will_refresh)
+            if will_refresh:
+                self._schedule_auto_refresh(
+                    dp, graph_dict, opts, reasons, immediate=True, preview_ctx=ctx, defer_start=defer_start,
+                )
                 return
             eff_ov = overrides if staging_on else {}
             self._panel.set_stale(bool(reasons), reasons=reasons, has_overrides=bool(eff_ov))
@@ -1913,6 +2050,26 @@ class SignalFlowController(QObject):
             "and Create will still inspect the saved .ptx during session assembly."
         )
 
+    def _launch_worker_now(self, worker: SignalFlowWorker) -> None:
+        try:
+            worker.start()
+        except Exception:
+            if self._worker is worker:
+                self._worker = None
+            _disconnect_worker(worker)
+            worker.deleteLater()
+            self._panel.set_updating(False)
+            self.sync_from_session(suppress_auto_refresh=True)
+            raise
+
+    @Slot()
+    def _launch_pending_worker(self) -> None:
+        worker = self._pending_start_worker
+        self._pending_start_worker = None
+        if worker is None or not isValid(worker) or worker is not self._worker:
+            return
+        self._launch_worker_now(worker)
+
     def _start_preview_worker(
         self,
         dp: Any,
@@ -1922,6 +2079,8 @@ class SignalFlowController(QObject):
         in_place: bool,
         lock_editors: bool,
         reasons: Sequence[str],
+        preview_ctx: dict[str, Any] | None = None,
+        defer_start: bool = False,
     ) -> None:
         tpl_path = self._active_template_path()
         self._override_timer.stop()
@@ -1930,7 +2089,7 @@ class SignalFlowController(QObject):
         dp_state = self._dp_state()
         snapshot = _snapshot_session_for_preview(session, self._state.flat_config())
         snapshot.set_gain_staging_mode(self._state.gain_staging_mode)
-        preview_ctx = self._preview_context(opts)
+        eff_ctx = self._preview_context(opts) if preview_ctx is None else preview_ctx
         worker = SignalFlowWorker(
             tpl_path if tpl_path is not None else Path(),
             snapshot,
@@ -1944,7 +2103,7 @@ class SignalFlowController(QObject):
             daw_kind=self.active_daw_mode(),
             silent_refresh=in_place,
             track_order=dp_state.get("track_order") or None,
-            preview_context=preview_ctx,
+            preview_context=eff_ctx,
             parent=self,
         )
         worker.progress.connect(self._on_worker_progress)
@@ -1961,17 +2120,19 @@ class SignalFlowController(QObject):
         else:
             self._clear_shown_graph_cache()
             self._panel.show_busy(0, 0, "Summing template signal flow\u2026")
+            self._update_tab_chrome(
+                None,
+                {},
+                staging_enabled=bool(opts.get("stage_bus_faders", True)),
+                stale_reasons=reasons,
+                updating=True,
+            )
         self._worker = worker
-        try:
-            worker.start()
-        except Exception:
-            if self._worker is worker:
-                self._worker = None
-            _disconnect_worker(worker)
-            worker.deleteLater()
-            self._panel.set_updating(False)
-            self.sync_from_session(suppress_auto_refresh=True)
-            raise
+        if defer_start:
+            self._pending_start_worker = worker
+            self._deferred_start_timer.start()
+        else:
+            self._launch_worker_now(worker)
 
     @Slot()
     def compute_preview(
@@ -1996,8 +2157,9 @@ class SignalFlowController(QObject):
             self._clear_shown_graph_cache()
             self._panel.show_empty(assigned_count=0, folder_count=0)
             return
+        ctx = self._preview_context(opts)
         if not self._template_is_available(dp):
-            self._failed_auto_fingerprint[dp.id] = self._context_hash(opts)
+            self._failed_auto_fingerprint[dp.id] = self._context_hash(opts, preview_ctx=ctx)
             self._error_dp_id = dp.id
             self._clear_shown_graph_cache()
             self._panel.show_error(
@@ -2014,9 +2176,13 @@ class SignalFlowController(QObject):
         )
         in_place = bool(silent or has_visible_graph)
         eff_lock = (not silent) if lock_editors is None else bool(lock_editors)
-        reasons = self.active_graph_stale_reasons(graph_dict, opts=opts) if isinstance(graph_dict, dict) else ()
+        reasons = (
+            self.active_graph_stale_reasons(graph_dict, opts=opts, preview_ctx=ctx)
+            if isinstance(graph_dict, dict)
+            else ()
+        )
         self._start_preview_worker(
-            dp, session, opts, in_place=in_place, lock_editors=eff_lock, reasons=reasons,
+            dp, session, opts, in_place=in_place, lock_editors=eff_lock, reasons=reasons, preview_ctx=ctx,
         )
 
     @Slot()
@@ -2025,6 +2191,7 @@ class SignalFlowController(QObject):
     ) -> None:
         self._override_timer.stop()
         self._auto_refresh_timer.stop()
+        self._cancel_pending_start()
         worker = self._worker
         self._worker = None
         if worker is not None and isValid(worker):
@@ -2065,7 +2232,10 @@ class SignalFlowController(QObject):
     @Slot(int, int, str)
     def _on_worker_progress(self, current: int, total: int, message: str) -> None:
         worker = self._matches_active_worker(self.sender())
-        if worker is None or worker.silent_refresh:
+        if worker is None:
+            return
+        if worker.silent_refresh:
+            self._panel.set_updating_progress(current, total, message)
             return
         self._clear_shown_graph_cache()
         self._panel.show_busy(current, total, message)

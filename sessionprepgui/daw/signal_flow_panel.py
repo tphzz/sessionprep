@@ -143,6 +143,24 @@ class _ControlsBarWidget(QWidget):
     def __init__(self, primary_row_widgets: Callable[[], tuple[QWidget, ...]], parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._primary_widgets = primary_row_widgets
+        self._bottom_progress_bar: QProgressBar | None = None
+
+    def set_bottom_progress_bar(self, bar: QProgressBar) -> None:
+        self._bottom_progress_bar = bar
+        self.position_bottom_progress_bar()
+
+    def position_bottom_progress_bar(self) -> None:
+        bar = self._bottom_progress_bar
+        if bar is None:
+            return
+        w = max(0, self.width() - 2)
+        h = 3
+        bar.setGeometry(1, max(0, self.height() - h - 1), w, h)
+        bar.raise_()
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        self.position_bottom_progress_bar()
 
     def minimumSizeHint(self) -> QSize:
         hint = super().minimumSizeHint()
@@ -1202,6 +1220,10 @@ class SignalFlowPanel(QWidget):
         self._stale_args: tuple[str, tuple[str, ...], bool] | None = None
         self._is_updating = False
         self._updating_args: tuple[tuple[str, ...], bool] | None = None
+        self._updating_base_tip: str = ""
+        self._updating_progress: tuple[int, int, str] | None = None
+        self._updating_has_pct: bool = False
+        self._busy_has_pct: bool = False
         self._has_overrides = False
         self._fresh_pill_state: tuple[str, str, str, str, str, str, str] | None = None
         self._has_balance_banner = False
@@ -1324,6 +1346,12 @@ class SignalFlowPanel(QWidget):
     def _clear_updating_visuals(self) -> None:
         self._is_updating = False
         self._updating_args = None
+        self._updating_base_tip = ""
+        self._updating_progress = None
+        self._updating_has_pct = False
+        self.updating_progress_bar.hide()
+        self.updating_progress_bar.setRange(0, 100)
+        self.updating_progress_bar.setValue(0)
         self.cancel_inline_btn.hide()
         self.refresh_btn.show()
         self._set_row_editors_enabled(True)
@@ -1355,7 +1383,7 @@ class SignalFlowPanel(QWidget):
         fg_lay.addWidget(self.rebalance_toggle)
         return grp
 
-    def _build_controls_bar(self) -> QWidget:
+    def _build_controls_bar(self) -> _ControlsBarWidget:
         bar = _ControlsBarWidget(lambda: (self.view_toggle, self._visible_action_btn(), self.reset_all_btn))
         bar.setObjectName("sfControlsBar")
         bar.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
@@ -1364,7 +1392,7 @@ class SignalFlowPanel(QWidget):
             f"border: 1px solid {COLORS['accent']}; border-radius: 2px; }}"
         )
         self._ctrl_grid = QGridLayout(bar)
-        self._ctrl_grid.setContentsMargins(6, 4, 8, 4)
+        self._ctrl_grid.setContentsMargins(6, 4, 8, 5)
         self._ctrl_grid.setHorizontalSpacing(6)
         self._ctrl_grid.setVerticalSpacing(4)
 
@@ -1414,6 +1442,20 @@ class SignalFlowPanel(QWidget):
         self.status_pill.clicked.connect(self._toggle_status_popover)
         self.status_pill.hide()
         self._ctrl_grid.addWidget(self.status_pill, 0, 5, Qt.AlignmentFlag.AlignRight)
+
+        self.updating_progress_bar = QProgressBar(bar)
+        self.updating_progress_bar.setObjectName("sfInlineProgressBar")
+        self.updating_progress_bar.setRange(0, 100)
+        self.updating_progress_bar.setValue(0)
+        self.updating_progress_bar.setTextVisible(False)
+        self.updating_progress_bar.setFixedHeight(3)
+        self.updating_progress_bar.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.updating_progress_bar.setStyleSheet(
+            "QProgressBar#sfInlineProgressBar { background-color: #181a1e; border: none; }"
+            f"QProgressBar#sfInlineProgressBar::chunk {{ background-color: {COLORS['information']}; }}"
+        )
+        self.updating_progress_bar.hide()
+        bar.set_bottom_progress_bar(self.updating_progress_bar)
         return bar
 
     def set_rebalance_context(
@@ -1893,6 +1935,7 @@ class SignalFlowPanel(QWidget):
             return
         was_updating = self._is_updating
         updating_args = self._updating_args
+        updating_progress = self._updating_progress
         was_stale = self._is_stale
         stale_args = self._stale_args
         self.show_graph(
@@ -1905,6 +1948,8 @@ class SignalFlowPanel(QWidget):
         if was_updating and updating_args is not None:
             reasons, lock_editors = updating_args
             self.set_updating(True, reasons=reasons, lock_editors=lock_editors)
+            if updating_progress is not None:
+                self.set_updating_progress(*updating_progress)
         elif was_stale and stale_args is not None:
             msg, reasons, has_ov = stale_args
             self.set_stale(True, msg, reasons=reasons, has_overrides=has_ov)
@@ -2096,6 +2141,7 @@ class SignalFlowPanel(QWidget):
             self._stale_args = None
             self._fresh_pill_state = None
             self._has_balance_banner = False
+            self._busy_has_pct = False
             self._clear_updating_visuals()
             self._hide_all_banners()
             self._status_popover.hide()
@@ -2103,19 +2149,36 @@ class SignalFlowPanel(QWidget):
             self.refresh_btn.setEnabled(False)
             self.reset_all_btn.setEnabled(False)
             self._pill_html = ""
+            self._pill_wide_text = ""
+            self._pill_compact_text = ""
             self.status_pill.setCursor(Qt.CursorShape.ArrowCursor)
             self.status_pill.setText("Calculating\u2026")
             self.status_pill.setToolTip("")
-            self.status_pill.setEnabled(False)
+            self.status_pill.setAccessibleName("Calculating Signal Flow")
+            self.status_pill.setAccessibleDescription("")
+            self.status_pill.setEnabled(True)
             self.status_pill.setStyleSheet(_pill_qss("#252525", "#444444", COLORS["metadata"]))
             self.status_pill.show()
             self._sync_pill_wrap(self.width())
         self.busy_label.setText(message)
+        had_pct = self._busy_has_pct
         if total > 0:
+            pct = max(0, min(99, int((current * 100) // total)))
             self.busy_bar.setRange(0, total)
-            self.busy_bar.setValue(min(current, total))
+            self.busy_bar.setValue(max(0, min(current, total)))
+            pill_txt = f"Calculating\u2026 {pct}%"
+            self._busy_has_pct = True
         else:
             self.busy_bar.setRange(0, 0)
+            pill_txt = "Calculating\u2026"
+            self._busy_has_pct = False
+        if self.status_pill.text() != pill_txt:
+            self.status_pill.setText(pill_txt)
+        if message:
+            self.status_pill.setToolTip(message)
+            self.status_pill.setAccessibleDescription(message)
+        if self._busy_has_pct != had_pct:
+            self._sync_pill_wrap(self.width())
         self.stack.setCurrentIndex(_STACK_BUSY)
 
     def show_error(self, title: str, detail: str) -> None:
@@ -2240,6 +2303,9 @@ class SignalFlowPanel(QWidget):
             self._set_row_editors_enabled(not lock_editors)
             short = format_stale_reasons_short(reason_tuple)
             tip = f"Updating Signal Flow ({short})\u2026" if short else "Updating Signal Flow\u2026"
+            self._updating_base_tip = tip
+            self._updating_progress = None
+            self._updating_has_pct = False
             self._pill_html = ""
             self._pill_wide_text = ""
             self._pill_compact_text = ""
@@ -2251,6 +2317,9 @@ class SignalFlowPanel(QWidget):
             self.status_pill.setAccessibleDescription(tip)
             self.status_pill.setStyleSheet(_pill_qss(_INFO_BG, _INFO_BORDER, "#78b7ff"))
             self.status_pill.show()
+            self.updating_progress_bar.setRange(0, 0)
+            self.updating_progress_bar.show()
+            self.controls_bar.position_bottom_progress_bar()
             self._sync_pill_wrap(self.width())
             return
         was_updating = self._is_updating
@@ -2258,6 +2327,37 @@ class SignalFlowPanel(QWidget):
         self._sync_esc_shortcut()
         if was_updating:
             self.reset_all_btn.setEnabled(self._has_overrides)
+            self._sync_pill_wrap(self.width())
+
+    def set_updating_progress(self, current: int, total: int, message: str = "") -> None:
+        """Update the flush 3 px inline progress strip and % pill during in-place refresh."""
+        if not self._is_updating:
+            return
+        self._updating_progress = (int(current), int(total), str(message))
+        had_pct = self._updating_has_pct
+        if total > 0:
+            pct = max(0, min(99, int((current * 100) // total)))
+            self.updating_progress_bar.setRange(0, total)
+            self.updating_progress_bar.setValue(max(0, min(current, total)))
+            pill_txt = f"\u27f3 Updating\u2026 {pct}%"
+            self._updating_has_pct = True
+        else:
+            self.updating_progress_bar.setRange(0, 0)
+            pill_txt = "\u27f3 Updating\u2026"
+            self._updating_has_pct = False
+        if self.status_pill.text() != pill_txt:
+            self.status_pill.setText(pill_txt)
+        tip = (
+            f"{self._updating_base_tip}\n{message}"
+            if (self._updating_base_tip and message)
+            else (message or self._updating_base_tip)
+        )
+        self.status_pill.setToolTip(tip)
+        self.status_pill.setAccessibleDescription(tip)
+        if not self.updating_progress_bar.isVisible():
+            self.updating_progress_bar.show()
+        self.controls_bar.position_bottom_progress_bar()
+        if self._updating_has_pct != had_pct:
             self._sync_pill_wrap(self.width())
 
     def set_stale(

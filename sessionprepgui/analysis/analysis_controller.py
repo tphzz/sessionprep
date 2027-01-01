@@ -564,11 +564,11 @@ class AnalysisPrepareController(QObject):
                     self.update_prepare_button()
                     self.prepare_state_changed.emit()
             self._table_ctrl.refresh_mode_column()
-            self._detail_ctrl.render_summary()
+            self._detail_ctrl.request_summary_refresh()
             if self._state.current_track and self._state.current_track.status == "OK":
-                self._detail_ctrl.refresh_file_report(self._state.current_track)
+                self._detail_ctrl.request_file_report_refresh(self._state.current_track)
             if session.transfer_manifest:
-                self._table_ctrl.request_setup_table_refresh()
+                self._table_ctrl.refresh_setup_repaired_tooltips()
         self._config_ctrl.refresh_signal_chain_previews()
         self.gain_staging_mode_changed.emit(mode)
         self.balance_mode_changed.emit(mode == GAIN_STAGING_PRESERVE_MIX)

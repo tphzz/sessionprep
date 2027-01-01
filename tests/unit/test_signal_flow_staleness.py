@@ -1119,8 +1119,11 @@ def test_off_phase_deferral_flushes_immediately_on_phase3_entry_and_updates_setu
         # MainWindow Phase 3 entry sequence: set_phase_active(True, trigger=False) -> on_phase_entered()
         ctrl.signal_flow_ctrl.set_phase_active(True, trigger=False)
         ctrl.on_phase_entered()
-        assert launched[0] == 1
+        assert ctrl.signal_flow_ctrl.is_running() is True
+        assert launched[0] == 0  # Paint-first 0 ms deferral keeps setCurrentIndex free of worker GIL contention
         _assert_updating_in_place_chrome(ctrl, "Gain Staging mode changed")
+        qapp.processEvents()
+        assert launched[0] == 1
         _pump_until_idle(qapp, ctrl)
         _assert_fresh_surfaces(ctrl)
         assert "unity 0 db" in ctrl.page.signal_flow_panel.status_pill.text().lower()
@@ -1643,4 +1646,323 @@ def test_fast_worker_completion_before_gui_delivery_stays_in_flight_and_blocks_d
         _assert_stale_surfaces_red(ctrl, "Track routing changed")
     finally:
         ctrl.dispose()
+
+
+def test_inline_updating_progress_bar_zero_shift_percentage_and_active_only_preservation(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Flush 3 px inline progress bar adds 0 px height shift, tracks 0..99%, and survives Active only."""
+    from sessionprepgui.daw.signal_flow_controller import _format_preview_progress
+    from sessionprepgui.daw.signal_flow_panel import SignalFlowPanel
+
+    assert _format_preview_progress(35, 84, "Block 35/84") == "Summing signal flow \u2014 streaming block 35 / 84 (41%)\u2026"
+    assert _format_preview_progress(84, 84, "Block 84/84") == "Summing signal flow \u2014 streaming block 84 / 84 (99%)\u2026"
+    assert _format_preview_progress(12, 55, "DRUMS") == "Summing signal flow \u2014 evaluating 55 nodes (12 / 55) \u00b7 DRUMS\u2026"
+
+    state, ctrl, pt, _rf_id, _ptxt = _make_two_track_env(qapp, tmp_path, monkeypatch)
+    assert state.session is not None
+    graph_dict = state.session.daw_state[pt.id]["signal_flow"]
+    panel = SignalFlowPanel()
+    panel.resize(960, 620)
+    panel.show()
+    try:
+        panel.show_graph(graph_dict, staging_enabled=True)
+        qapp.processEvents()
+        bar = panel.updating_progress_bar
+        assert bar.isVisible() is False
+        wide_h_before = panel.controls_bar.height()
+
+        panel.set_updating(True, reasons=("gain_staging_mode",), lock_editors=True)
+        qapp.processEvents()
+        assert bar.isVisible() is True
+        assert bar.minimum() == 0 and bar.maximum() == 0  # indeterminate during debounce/init
+        assert panel.controls_bar.height() == wide_h_before  # 0 px vertical shift
+        assert bar.geometry().height() == 3
+        assert bar.geometry().x() == 1
+        assert bar.geometry().bottom() == panel.controls_bar.height() - 2
+        assert panel.status_pill.text() == "\u27f3 Updating\u2026"
+
+        msg = _format_preview_progress(35, 84, "Block 35/84")
+        panel.set_updating_progress(35, 84, msg)
+        qapp.processEvents()
+        assert bar.maximum() == 84 and bar.value() == 35
+        assert panel.status_pill.text() == "\u27f3 Updating\u2026 41%"
+        assert "Gain Staging mode changed" in panel.status_pill.toolTip()
+        assert "streaming block 35 / 84 (41%)" in panel.status_pill.toolTip()
+
+        # Clamped to 99% at 84/84 until completion replaces the graph
+        panel.set_updating_progress(84, 84, _format_preview_progress(84, 84, "Block 84/84"))
+        assert panel.status_pill.text() == "\u27f3 Updating\u2026 99%"
+
+        # Toggling Active only mid-refresh preserves progress bar value & % pill
+        panel.active_only_cb.setChecked(False)
+        qapp.processEvents()
+        assert panel.is_updating() is True
+        assert bar.isVisible() is True and bar.value() == 84
+        assert panel.status_pill.text() == "\u27f3 Updating\u2026 99%"
+
+        # Narrow 360 px resize keeps flush 3 px bar at bottom of wrapped controls_bar with 0 px shift
+        panel.resize(360, 620)
+        qapp.processEvents()
+        narrow_h_updating = panel.controls_bar.height()
+        assert bar.geometry().height() == 3
+        assert bar.geometry().bottom() == narrow_h_updating - 2
+        panel.set_updating(False)
+        qapp.processEvents()
+        assert bar.isVisible() is False
+        assert panel.controls_bar.height() == narrow_h_updating
+    finally:
+        panel.close()
+        panel.deleteLater()
+        ctrl.dispose()
+
+
+def test_initial_busy_compute_shows_blue_tab_dot_and_sync_preserves_running_chrome(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Initial _STACK_BUSY compute sets blue tab dot + Calculating %, and sync_from_session preserves running chrome."""
+    from sessionprepgui.daw import signal_flow_controller as sf_mod
+
+    # 1. Initial compute (_STACK_BUSY): blue tab dot must be ON and Calculating % must update
+    state, ctrl, pt, _rf_id, _ptxt = _make_two_track_env(qapp, tmp_path, monkeypatch)
+    assert state.session is not None
+    panel = ctrl.page.signal_flow_panel
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(sf_mod.SignalFlowWorker, "start", lambda _self: None)
+            state.session.daw_state[pt.id].pop("signal_flow", None)
+            ctrl.signal_flow_ctrl.sync_from_session()
+            ctrl.page.right_tabs.setCurrentIndex(0)
+            ctrl.signal_flow_ctrl.set_phase_active(True)
+            ctrl.page.right_tabs.setCurrentIndex(1)
+
+            assert ctrl.signal_flow_ctrl.is_running() is True
+            assert panel.stack.currentIndex() == 1
+            assert is_tab_marked(ctrl.page.right_tabs, 1) is True
+            assert tab_marker_color(ctrl.page.right_tabs, 1) == COLORS["information"]
+            assert panel.status_pill.text() == "Calculating\u2026"
+
+            w_init = ctrl.signal_flow_ctrl._worker
+            assert w_init is not None
+            mp.setattr(ctrl.signal_flow_ctrl, "sender", lambda: w_init)
+            ctrl.signal_flow_ctrl._on_worker_progress(
+                35, 84, "Summing signal flow \u2014 streaming block 35 / 84 (41%)\u2026",
+            )
+            assert panel.status_pill.text() == "Calculating\u2026 41%"
+            assert panel.status_pill.isEnabled() is True
+            assert "streaming block 35 / 84 (41%)" in panel.status_pill.toolTip()
+            assert panel.busy_bar.maximum() == 84 and panel.busy_bar.value() == 35
+
+            # Resizing during initial busy after a prior graph must NOT clobber Calculating % with stale pill text
+            panel.resize(700, 500)
+            qapp.processEvents()
+            assert panel.status_pill.text() == "Calculating\u2026 41%"
+
+            # Concurrent sync_from_session while initial compute is running must NOT clear blue dot
+            ctrl.signal_flow_ctrl.sync_from_session()
+            assert is_tab_marked(ctrl.page.right_tabs, 1) is True
+            assert tab_marker_color(ctrl.page.right_tabs, 1) == COLORS["information"]
+            ctrl.signal_flow_ctrl.cancel_preview(restore_ui=True)
+    finally:
+        ctrl.dispose()
+
+    # 2. In-place refresh: worker.progress drives inline bar + sync_from_session never wipes updating chrome
+    p2_dir = tmp_path / "p2"
+    p2_dir.mkdir()
+    state2, ctrl2, _pt2, _rf2, _ptxt2 = _make_two_track_env(qapp, p2_dir, monkeypatch)
+    assert state2.session is not None
+    panel2 = ctrl2.page.signal_flow_panel
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(sf_mod.SignalFlowWorker, "start", lambda _self: None)
+            ctrl2.signal_flow_ctrl.set_phase_active(True)
+            panel2.refresh_btn.click()
+            assert ctrl2.signal_flow_ctrl.is_running() is True
+            assert panel2.is_updating() is True
+            assert panel2.updating_progress_bar.isHidden() is False
+            assert tab_marker_color(ctrl2.page.right_tabs, 1) == COLORS["information"]
+
+            w_ref = ctrl2.signal_flow_ctrl._worker
+            assert w_ref is not None
+            mp.setattr(ctrl2.signal_flow_ctrl, "sender", lambda: w_ref)
+            ctrl2.signal_flow_ctrl._on_worker_progress(
+                21, 84, "Summing signal flow \u2014 streaming block 21 / 84 (25%)\u2026",
+            )
+            assert panel2.updating_progress_bar.maximum() == 84 and panel2.updating_progress_bar.value() == 21
+            assert panel2.status_pill.text() == "\u27f3 Updating\u2026 25%"
+
+            ctrl2.signal_flow_ctrl.sync_from_session()
+            assert panel2.is_updating() is True
+            assert panel2.updating_progress_bar.isHidden() is False
+            assert tab_marker_color(ctrl2.page.right_tabs, 1) == COLORS["information"]
+            ctrl2.signal_flow_ctrl.cancel_preview(restore_ui=True)
+    finally:
+        ctrl2.dispose()
+
+
+def test_phase3_entry_avoids_stale_rerender_dedupes_context_and_cancels_prestart_on_leave(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Phase 3 entry performs 0 stale show_graph calls, 1 _preview_context call, and cancels unstarted workers on leave."""
+    from sessionprepgui.daw import signal_flow_controller as sf_mod
+
+    state, ctrl, _pt, _rf_id, _ptxt = _make_two_track_env(qapp, tmp_path, monkeypatch)
+    assert state.session is not None
+    launched = [0]
+    show_calls = [0]
+    ctx_calls = [0]
+    orig_start = sf_mod.SignalFlowWorker.start
+    orig_show = ctrl.page.signal_flow_panel.show_graph
+    orig_ctx = ctrl.signal_flow_ctrl._preview_context
+
+    monkeypatch.setattr(
+        sf_mod.SignalFlowWorker,
+        "start",
+        lambda self: (launched.__setitem__(0, launched[0] + 1), orig_start(self))[1],
+    )
+    monkeypatch.setattr(
+        ctrl.page.signal_flow_panel,
+        "show_graph",
+        lambda *a, **kw: (show_calls.__setitem__(0, show_calls[0] + 1), orig_show(*a, **kw))[1],
+    )
+    monkeypatch.setattr(
+        ctrl.signal_flow_ctrl,
+        "_preview_context",
+        lambda *a, **kw: (ctx_calls.__setitem__(0, ctx_calls[0] + 1), orig_ctx(*a, **kw))[1],
+    )
+    try:
+        # Simulate off-phase Gain Staging switch + dirty leaf metadata
+        state.gain_staging_mode = GAIN_STAGING_UNITY
+        state.session.set_gain_staging_mode(GAIN_STAGING_UNITY)
+        apply_group_gains(state.session, linked_groups=set(), headroom_db=6.0, anchor=None, allow_disk_reload=False)
+        ctrl.signal_flow_ctrl.mark_leaf_metadata_dirty()
+        ctrl.on_balance_mode_changed()
+
+        show_calls[0] = 0
+        ctx_calls[0] = 0
+        launched[0] = 0
+
+        # Enter Phase 3: 0 redundant stale show_graph rebuilds, 1 _preview_context call, 0 sync thread starts
+        ctrl.signal_flow_ctrl.set_phase_active(True, trigger=False)
+        ctrl.on_phase_entered()
+        assert show_calls[0] == 0
+        assert ctx_calls[0] == 1
+        assert launched[0] == 0
+        assert ctrl.signal_flow_ctrl.is_running() is True
+        _assert_updating_in_place_chrome(ctrl, "Gain Staging mode changed")
+
+        # Leaving Phase 3 BEFORE the 0 ms deferred start fires cancels cleanly with 0 workers started
+        ctrl.signal_flow_ctrl.set_phase_active(False)
+        qapp.processEvents()
+        assert launched[0] == 0
+        assert ctrl.signal_flow_ctrl.is_running() is False
+        assert ctrl.page.signal_flow_panel.is_updating() is False
+        assert ctrl.page.signal_flow_panel.updating_progress_bar.isHidden() is True
+        _assert_stale_surfaces_red(ctrl, "Gain Staging mode changed")
+
+        # Re-entering Phase 3 and letting the event loop tick launches once and renders fresh graph once
+        show_calls[0] = 0
+        ctrl.signal_flow_ctrl.set_phase_active(True, trigger=False)
+        ctrl.on_phase_entered()
+        assert show_calls[0] == 0
+        qapp.processEvents()
+        assert launched[0] == 1
+        _pump_until_idle(qapp, ctrl)
+        assert show_calls[0] == 1
+        _assert_fresh_surfaces(ctrl)
+    finally:
+        ctrl.dispose()
+
+
+def test_phase1_gain_staging_switch_defers_phase2_reports_and_updates_setup_tooltips_in_place(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Phase 1 Gain Staging switch skips hidden Phase 2 HTML & Setup Table rebuilds while updating [R] tooltips in place."""
+    from sessionpreplib.audio import discover_track
+    from sessionpreplib.models import GAIN_STAGING_OFF, RepairRecipe, TransferEntry
+    from sessionprepgui.mainwindow import SessionPrepWindow
+
+    win = SessionPrepWindow()
+    try:
+        win._ensure_phase2()
+        win._ensure_phase3()
+        src_dir = tmp_path / "src"
+        src_dir.mkdir()
+        wav = src_dir / "Bass.wav"
+        sf.write(str(wav), _sustained_tone(48000, 0.25, 0.15), 48000, subtype="PCM_24")
+
+        tc = discover_track(str(wav))
+        tc.repair_recipe = RepairRecipe(dc_remove=True)
+        session = SessionContext(
+            tracks=[tc],
+            output_tracks=[tc],
+            transfer_manifest=[TransferEntry(entry_id="e1", output_filename="Bass.wav", daw_track_name="Bass")],
+            config=win.state.flat_config(),
+            prepare_state="ready",
+        )
+        win.state.session = session
+        win.state.summary = {"tracks": [], "detectors": {}}
+        win.state.current_track = tc
+        win.track_table_controller.populate_setup_table()
+        assert win.daw_controller.page.setup_table.rowCount() == 1
+        assert "non-destructively" in win.daw_controller.page.setup_table.item(0, 2).toolTip()
+
+        # Stay on Phase 1 (Phase 2 & Phase 3 inactive)
+        win._phase_tabs.setCurrentIndex(0)
+        qapp.processEvents()
+        summary_renders = [0]
+        file_renders = [0]
+        setup_rebuilds = [0]
+        orig_sum = win.detail_controller._summary_view.present_summary
+        orig_file = win.detail_controller._file_report.present_track
+        orig_pop = win.track_table_controller.populate_setup_table
+
+        monkeypatch.setattr(
+            win.detail_controller._summary_view,
+            "present_summary",
+            lambda *a, **kw: (summary_renders.__setitem__(0, summary_renders[0] + 1), orig_sum(*a, **kw))[1],
+        )
+        monkeypatch.setattr(
+            win.detail_controller._file_report,
+            "present_track",
+            lambda *a, **kw: (file_renders.__setitem__(0, file_renders[0] + 1), orig_file(*a, **kw))[1],
+        )
+        monkeypatch.setattr(
+            win.track_table_controller,
+            "populate_setup_table",
+            lambda *a, **kw: (setup_rebuilds.__setitem__(0, setup_rebuilds[0] + 1), orig_pop(*a, **kw))[1],
+        )
+
+        # Switch Gain Staging mode while on Phase 1 -> 0 hidden HTML renders, 0 Setup Table rebuilds, tooltip updated!
+        strip_refreshes = [0]
+        orig_strip = win.daw_controller.strip_ctrl.refresh_setup_table_cells
+        monkeypatch.setattr(
+            win.daw_controller.strip_ctrl,
+            "refresh_setup_table_cells",
+            lambda: (strip_refreshes.__setitem__(0, strip_refreshes[0] + 1), orig_strip())[1],
+        )
+
+        win.analysis_controller.set_gain_staging_mode(GAIN_STAGING_OFF)
+        assert summary_renders[0] == 0
+        assert file_renders[0] == 0
+        assert setup_rebuilds[0] == 0
+        assert strip_refreshes[0] == 0
+        assert win.daw_controller.strip_ctrl._cells_dirty is True
+        assert "Gain Staging is Off" in win.daw_controller.page.setup_table.item(0, 2).toolTip()
+
+        # Switching to Phase 2 flushes deferred Summary & File report renders automatically once
+        win._phase_tabs.setCurrentIndex(1)
+        qapp.processEvents()
+        assert summary_renders[0] == 1
+        assert file_renders[0] == 1
+
+        # Entering Phase 3 flushes deferred Strip Silence post-gain cells without rebuilding Setup Table rows
+        win._phase_tabs.setCurrentIndex(2)
+        qapp.processEvents()
+        assert setup_rebuilds[0] == 0
+        assert strip_refreshes[0] == 1
+        assert win.daw_controller.strip_ctrl._cells_dirty is False
+    finally:
+        dispose_window(win)
+
 
