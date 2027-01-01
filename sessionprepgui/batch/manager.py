@@ -14,6 +14,7 @@ from sessionpreplib.daw_processors import create_runtime_daw_processors
 
 from ..daw.capabilities import coerce_gui_daw_config
 from sessionprepgui.analysis.worker import DawCheckWorker, SessionAssemblyWorker
+from sessionprepgui.export_sum_controller import build_companion_sum_config
 from sessionprepgui.session.io import (
     LEGACY_P100_REBALANCE_BASELINE,
     LEGACY_V12_REBALANCE_BASELINE,
@@ -176,8 +177,38 @@ class BatchManager(QObject):
         self.item_finished.emit(item.id, item.status, item.result_text)
         self.batch_progress_message.emit(f"[{item.project_name}] Assembling...")
 
+        app_prefs = self._main_config().get("app", {})
+        flat_cfg = self._current_session.config if self._current_session is not None else {}
+        dp_id = str(getattr(self._current_dp, "id", "") or "")
+        cached_sf = (
+            (self._current_session.daw_state or {}).get(dp_id, {}).get("signal_flow")
+            if self._current_session is not None and dp_id
+            else None
+        )
+        effective_out = item.output_path
+        if not effective_out and self._current_dp is not None and self._current_session is not None:
+            default_fn = getattr(self._current_dp, "default_output_path", None)
+            if callable(default_fn):
+                effective_out = str(default_fn(self._current_session) or "")
+        companion = (
+            build_companion_sum_config(
+                self._current_dp,
+                self._current_session,
+                effective_out,
+                app_prefs,
+                flat_cfg,
+                cached_signal_flow=cached_sf,
+            )
+            if self._current_dp is not None and self._current_session is not None and effective_out
+            else None
+        )
         worker = SessionAssemblyWorker(
-            self._current_dp, self._current_session, item.output_path, parent=self)
+            self._current_dp,
+            self._current_session,
+            item.output_path,
+            parent=self,
+            companion_sum=companion,
+        )
         worker.progress.connect(self._on_transfer_progress)
         worker.progress_value.connect(self._on_transfer_progress_value)
         self._start_worker(worker, self._on_transfer_finished)

@@ -96,10 +96,10 @@ def test_explicit_param_help_and_group_override_registry():
 
 def test_all_builtin_params_have_complete_structured_help_and_groups():
     specs = _collect_all_specs()
-    # 196 library specs + 8 GUI Global General specs = 204 total
+    # 196 library specs + 11 GUI Global General specs = 207 total
     assert len(_collect_library_specs()) == 196
     if len(specs) > 196:
-        assert len(specs) == 204
+        assert len(specs) == 207
 
     seen_keys: set[str] = set()
     for spec in specs:

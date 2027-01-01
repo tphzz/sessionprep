@@ -43,6 +43,7 @@ from sessionpreplib.config import (
     migrate_legacy_config,
     validate_structured_config,
 )
+from sessionpreplib.raw_sum import VALID_RAW_SUM_FORMATS, VALID_RAW_SUM_PAN_LAW_MODES
 from .theme import PT_DEFAULT_COLORS
 
 log = logging.getLogger(__name__)
@@ -73,6 +74,11 @@ _APP_DEFAULTS: dict[str, Any] = {
     "default_project_dir": "",
     "invert_scroll": "default",
     "monitor_pan_law_db": DEFAULT_MONITOR_PAN_LAW,
+    "export_reference_sum_on_create": False,
+    "reference_sum_format": "float32",
+    "reference_sum_pan_law": "match_daw",
+    "export_sum_last_format": "float32",
+    "export_sum_last_pan_law": "match_daw",
     "setting_help_detached": False,
     "setting_help_geometry": None,
     "detector_help_detached": False,
@@ -527,6 +533,49 @@ def update_app_ui_preferences(updates: dict[str, Any]) -> None:
         log.warning("Could not persist Help UI preferences: %s", exc)
 
 
+_EXPORT_SUM_PREF_KEYS: frozenset[str] = frozenset({
+    "export_sum_last_format",
+    "export_sum_last_pan_law",
+})
+
+
+def persist_export_sum_prefs(updates: dict[str, Any]) -> None:
+    """Atomically persist last-used Export Unaltered Sum dialog preferences in ``app``."""
+    filtered: dict[str, Any] = {}
+    for k, v in updates.items():
+        if k not in _EXPORT_SUM_PREF_KEYS:
+            continue
+        if k == "export_sum_last_format" and v in VALID_RAW_SUM_FORMATS:
+            filtered[k] = str(v)
+        elif k == "export_sum_last_pan_law" and str(v) in VALID_RAW_SUM_PAN_LAW_MODES:
+            filtered[k] = str(v)
+    if not filtered:
+        return
+    path = config_path()
+    try:
+        if os.path.isfile(path):
+            with open(path, encoding="utf-8") as f:
+                loaded = json.load(f)
+            data = loaded if isinstance(loaded, dict) else build_defaults()
+        else:
+            data = build_defaults()
+        app_section = data.setdefault("app", {})
+        if not isinstance(app_section, dict):
+            app_section = {}
+            data["app"] = app_section
+        if all(app_section.get(k) == v for k, v in filtered.items()):
+            return
+        app_section.update(filtered)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp_path = f"{path}.tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=4, ensure_ascii=False)
+            f.write("\n")
+        os.replace(tmp_path, path)
+    except (OSError, ValueError) as exc:
+        log.warning("Could not persist Export Sum preferences: %s", exc)
+
+
 # ---------------------------------------------------------------------------
 # Internal helpers
 # ---------------------------------------------------------------------------
@@ -557,8 +606,14 @@ def _merge_structured(
         )
         if app_defaults.get("spectrogram_freq_scale") not in VALID_FREQ_SCALES:
             app_defaults["spectrogram_freq_scale"] = DEFAULT_FREQ_SCALE
-        for det_key in ("setting_help_detached", "detector_help_detached"):
+        for det_key in ("setting_help_detached", "detector_help_detached", "export_reference_sum_on_create"):
             app_defaults[det_key] = bool(app_defaults.get(det_key, False))
+        for fmt_key in ("reference_sum_format", "export_sum_last_format"):
+            if app_defaults.get(fmt_key) not in VALID_RAW_SUM_FORMATS:
+                app_defaults[fmt_key] = "float32"
+        for pan_key in ("reference_sum_pan_law", "export_sum_last_pan_law"):
+            if str(app_defaults.get(pan_key)) not in VALID_RAW_SUM_PAN_LAW_MODES:
+                app_defaults[pan_key] = "match_daw"
         for geom_key in ("setting_help_geometry", "detector_help_geometry"):
             app_defaults[geom_key] = sanitize_window_rect(app_defaults.get(geom_key))
 

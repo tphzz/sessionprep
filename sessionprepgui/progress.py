@@ -29,6 +29,8 @@ class ProgressCoordinator(QObject):
         self.text: str = ""
         self.current: int = 0
         self.total: int = 1
+        self._on_cancel: Callable[[], None] | None = None
+        self._cancelling: bool = False
 
     def register_phase_layout(self, phase_index: int, layout: QVBoxLayout) -> None:
         self.phase_layouts[phase_index] = layout
@@ -47,7 +49,7 @@ class ProgressCoordinator(QObject):
         for other_phase, other_panel in self.phase_panels.items():
             if other_phase != phase_index:
                 other_panel.setVisible(False)
-        panel.start(self.text)
+        panel.start(self.text, on_cancel=self._on_cancel, cancelling=self._cancelling)
         panel.set_progress(self.current, self.total)
         self.active_phase = phase_index
 
@@ -57,6 +59,7 @@ class ProgressCoordinator(QObject):
 
     def clear(self) -> None:
         for panel in self.phase_panels.values():
+            panel.clear_cancel()
             panel.hide()
         self.active_phase = None
         self.owner = None
@@ -64,13 +67,30 @@ class ProgressCoordinator(QObject):
         self.text = ""
         self.current = 0
         self.total = 1
+        self._on_cancel = None
+        self._cancelling = False
 
-    def start(self, text: str, *, owner: Any = None) -> None:
+    def start(
+        self,
+        text: str,
+        *,
+        owner: Any = None,
+        on_cancel: Callable[[], None] | None = None,
+    ) -> None:
         self.owner = owner
         self.running = True
         self.text = text
         self.current = 0
         self.total = 1
+        self._cancelling = False
+        if on_cancel is not None:
+            def _wrapped_cancel() -> None:
+                self._cancelling = True
+                on_cancel()
+
+            self._on_cancel = _wrapped_cancel
+        else:
+            self._on_cancel = None
         self.show_on_phase(self._current_phase_fn())
 
     def message(self, text: str) -> None:
@@ -86,10 +106,14 @@ class ProgressCoordinator(QObject):
         self.owner = None
         self.running = False
         self.text = text
+        self._on_cancel = None
+        self._cancelling = False
         self.panel_for_phase(self.active_phase).finish(text)
 
     def fail(self, text: str) -> None:
         self.owner = None
         self.running = False
         self.text = text
+        self._on_cancel = None
+        self._cancelling = False
         self.panel_for_phase(self.active_phase).fail(text)

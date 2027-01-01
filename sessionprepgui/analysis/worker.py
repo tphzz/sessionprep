@@ -7,6 +7,7 @@ from dataclasses import dataclass, replace
 import logging
 import os
 import threading
+from typing import Any
 
 import numpy as np
 
@@ -132,16 +133,58 @@ class SessionAssemblyWorker(QThread):
     progress_value = Signal(int, int)   # (current, total)
     result = Signal(bool, str, object)  # (ok, message, results_list)
 
-    def __init__(self, processor: DawProcessor, session, output_path: str, parent=None, close_session: bool = True):
+    def __init__(
+        self,
+        processor: DawProcessor,
+        session,
+        output_path: str,
+        parent=None,
+        close_session: bool = True,
+        companion_sum: Any | None = None,
+    ):
         super().__init__(parent)
         self._processor = processor
         self._session = session
         self._output_path = output_path
         self._close_session = close_session
+        self._companion_sum = companion_sum
 
     def _on_progress(self, current: int, total: int, message: str):
         self.progress.emit(message)
-        self.progress_value.emit(current, total)
+        if self._companion_sum is None:
+            self.progress_value.emit(current, total)
+        else:
+            frac = current / max(total, 1)
+            self.progress_value.emit(min(90, int(round(frac * 90))), 100)
+
+    def _run_companion_sum(self, base_message: str) -> str:
+        from pathlib import Path
+        from sessionpreplib.raw_sum import export_unaltered_sum
+
+        cfg = self._companion_sum
+        if cfg is None:
+            return base_message
+        self.progress.emit("Exporting unaltered reference sum\u2026")
+        self.progress_value.emit(90, 100)
+
+        def _sum_progress(cur: int, tot: int, _msg: str) -> None:
+            frac = cur / max(tot, 1)
+            self.progress_value.emit(min(100, 90 + int(round(frac * 10))), 100)
+
+        try:
+            res = export_unaltered_sum(
+                cfg.sources,
+                cfg.output_path,
+                cfg.options,
+                progress_cb=_sum_progress,
+            )
+        except Exception as exc:
+            log.warning("Companion unaltered reference sum failed (DAW project intact): %s", exc)
+            return f"{base_message} (reference sum skipped: {exc})"
+
+        self.progress_value.emit(100, 100)
+        clip_note = f", {res.clipped_samples:,} clipped" if res.clipped_samples > 0 else ""
+        return f"{base_message} + unaltered sum ({Path(res.output_path).name}{clip_note})"
 
     def run(self):
         try:
@@ -157,7 +200,9 @@ class SessionAssemblyWorker(QThread):
 
         failures = [result for result in results if not result.success]
         if not failures:
-            self.result.emit(True, f"Session assembly complete ({len(results)} operations)", results)
+            base_msg = f"Session assembly complete ({len(results)} operations)"
+            final_msg = self._run_companion_sum(base_msg) if self._companion_sum is not None else base_msg
+            self.result.emit(True, final_msg, results)
             return
 
         for failure in failures:

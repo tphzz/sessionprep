@@ -55,6 +55,7 @@ from sessionpreplib.signal_flow import (
 )
 
 from ..analysis.worker import DawCheckWorker, DawFetchWorker, SessionAssemblyWorker
+from ..export_sum_controller import build_companion_sum_config
 from ..controls import set_action_busy
 from ..shell import MainWindowShell
 from ..state import WorkspaceState
@@ -1911,8 +1912,14 @@ class SessionAssemblyController(QObject):
             return
 
         self._shell.progress_start(f"Assembling session for {processor.name}\u2026")
+        app_prefs = self._state.config.get("app", {})
+        flat_cfg = coerce_gui_daw_config(self._state.flat_config())
+        cached_sf = (source.daw_state or {}).get(processor.id, {}).get("signal_flow")
+        companion = build_companion_sum_config(
+            processor, snapshot, output_path, app_prefs, flat_cfg, cached_signal_flow=cached_sf,
+        )
         worker = SessionAssemblyWorker(
-            processor, snapshot, output_path, parent=self, close_session=False
+            processor, snapshot, output_path, parent=self, close_session=False, companion_sum=companion,
         )
         worker._origin_session = source  # type: ignore[attr-defined]
         worker._preview_context = (  # type: ignore[attr-defined]

@@ -15,11 +15,13 @@ from PySide6.QtWidgets import (
 
 from sessionpreplib.models import ParamHelp, ParamSpec
 from sessionpreplib.monitor import DEFAULT_MONITOR_PAN_LAW, VALID_MONITOR_PAN_LAWS
+from sessionpreplib.raw_sum import VALID_RAW_SUM_FORMATS, VALID_RAW_SUM_PAN_LAW_MODES
 from sessionprepgui.settings import DEFAULT_SCALE_FACTOR
 
 from .param_form import (
     _build_param_page,
     _read_widget,
+    _set_param_row_enabled,
     _set_widget_value,
     sanitize_output_folder,
 )
@@ -263,6 +265,107 @@ _APP_PARAMS = [
             impact_scope="display",
         ),
     ),
+    ParamSpec(
+        key="export_reference_sum_on_create", type=bool, default=False,
+        label="Export unaltered reference sum on Phase 3 Create",
+        description=(
+            "Automatically writes <ProjectName>_Unaltered_Sum.wav alongside every "
+            "assembled DAW project (interactive Create and Batch Mode)."
+        ),
+        group="Reference Sum Export",
+        help=ParamHelp(
+            summary="Automatically exports a pure, unaltered stereo WAV sum alongside each assembled DAW session.",
+            what_it_controls=(
+                "When enabled, Phase 3 Create and Batch Mode write <ProjectName>_Unaltered_Sum.wav "
+                "immediately after DAW assembly succeeds, summing only the exact tracks exported to "
+                "that DAW directly from raw, unrepaired, 0.0 dB source audio."
+            ),
+            when_to_adjust=(
+                "Enable if you routinely run polarity-inverted DAW null tests against your staged "
+                "session or keep a delivered rough-balance reference track in every project.",
+                "Keep Off if you only need an unaltered sum occasionally via File \u203a Export Unaltered Sum\u2026",
+            ),
+            interactions=(
+                "Writes inside the project folder for folder-based DAWs (Pro Tools, REAPER, Cubase/Nuendo, "
+                "Fender Studio Pro, Ardour) and beside .logicx / .dawproject bundles.",
+                "If companion export fails (e.g., mixed sample rates or >2 ch tracks), the assembled DAW "
+                "project stays intact and a non-destructive warning is reported.",
+            ),
+            impact_scope="phase3",
+        ),
+    ),
+    ParamSpec(
+        key="reference_sum_format", type=str, default="float32",
+        choices=list(VALID_RAW_SUM_FORMATS),
+        choice_labels={
+            "float32": "32-bit Float WAV (Recommended)",
+            "float64": "64-bit Float WAV",
+            "pcm24": "24-bit PCM WAV",
+        },
+        label="Reference sum format",
+        description="Output bit depth and sample encoding for automatic companion unaltered sum exports.",
+        group="Reference Sum Export",
+        help=ParamHelp(
+            summary="Output WAV sample encoding for automatic Phase 3 companion unaltered sum files.",
+            what_it_controls=(
+                "Selects the file encoding written after internal 64-bit float summation. "
+                "Container switches automatically from WAV to RF64 above 3.9 GB."
+            ),
+            option_effects={
+                "float32": "32-bit IEEE float WAV (recommended). Preserves full headroom above 0 dBFS without clipping (< -140 dB null residual relative to peak).",
+                "float64": "64-bit IEEE float WAV for maximum double-precision null-test archival (< -300 dB relative to peak; 2x file size).",
+                "pcm24": "24-bit fixed-point PCM WAV. Clips sums exceeding 0 dBFS to [-1.0, 1.0]; choose 32-bit Float for lossless null testing.",
+            },
+            when_to_adjust=(
+                "Keep 32-bit Float WAV for virtually every studio workflow and DAW null test.",
+                "Choose 64-bit Float WAV only for ultra-strict double-precision verification.",
+            ),
+            interactions=(
+                "Only active when 'Export unaltered reference sum on Phase 3 Create' is enabled.",
+            ),
+            impact_scope="phase3",
+        ),
+    ),
+    ParamSpec(
+        key="reference_sum_pan_law", type=str, default="match_daw",
+        choices=list(VALID_RAW_SUM_PAN_LAW_MODES),
+        choice_labels={
+            "match_daw": "Match active DAW / template (Recommended)",
+            "0.0": "0.0 dB (Pure unweighted)",
+            "-2.5": "\u22122.5 dB",
+            "-3.0": "\u22123.0 dB",
+            "-4.5": "\u22124.5 dB",
+            "-6.0": "\u22126.0 dB",
+        },
+        label="Mono pan law",
+        description="Center gain applied to mono tracks in automatic companion unaltered sum exports.",
+        group="Reference Sum Export",
+        help=ParamHelp(
+            summary="Mono center pan law applied when exporting automatic Phase 3 companion reference sums.",
+            what_it_controls=(
+                "Sets how mono tracks are summed into stereo L/R so your unaltered sum matches the "
+                "target DAW's pan-law center gain during polarity-inverted null tests. Stereo tracks "
+                "always sum at exact 0.0 dB unity."
+            ),
+            option_effects={
+                "match_daw": "Auto-resolves the active DAW or template pan law (including compensated laws like Logic Pro -3.0 dB compensated -> 0.0 dB center unity).",
+                "0.0": "Pure unweighted unity sum (0.0 dB center gain on mono tracks).",
+                "-2.5": "-2.5 dB center attenuation on mono tracks (classic Pro Tools / analog console option).",
+                "-3.0": "-3.0 dB equal-power center attenuation on mono tracks.",
+                "-4.5": "-4.5 dB center attenuation on mono tracks (SSL-style compromise).",
+                "-6.0": "-6.0 dB linear center attenuation on mono tracks.",
+            },
+            when_to_adjust=(
+                "Keep 'Match active DAW / template' so every DAW project's companion WAV nulls cleanly out of the box.",
+                "Pick a fixed pan law only if you want identical pan-law weighting across different DAWs.",
+            ),
+            interactions=(
+                "Only active when 'Export unaltered reference sum on Phase 3 Create' is enabled.",
+                "Has no effect on sessions containing only stereo tracks.",
+            ),
+            impact_scope="phase3",
+        ),
+    ),
 ]
 
 
@@ -289,6 +392,7 @@ class GeneralPage(QWidget):
         for key, widget in self._widgets:
             if key in values:
                 _set_widget_value(widget, values[key])
+        self._sync_reference_sum_enabled()
 
     def commit(self, config: dict) -> None:
         app = config.setdefault("app", {})
@@ -325,6 +429,20 @@ class GeneralPage(QWidget):
         layout.addWidget(self._param_page)
         for _key, widget in self._widgets:
             self._connect_change_signal(widget)
+        by_key = dict(self._widgets)
+        toggle = by_key.get("export_reference_sum_on_create")
+        if isinstance(toggle, QCheckBox):
+            toggle.toggled.connect(lambda _checked: self._sync_reference_sum_enabled())
+        self._sync_reference_sum_enabled()
+
+    def _sync_reference_sum_enabled(self) -> None:
+        by_key = dict(self._widgets)
+        toggle = by_key.get("export_reference_sum_on_create")
+        enabled = isinstance(toggle, QCheckBox) and toggle.isChecked()
+        for dep_key in ("reference_sum_format", "reference_sum_pan_law"):
+            dep_widget = by_key.get(dep_key)
+            if dep_widget is not None:
+                _set_param_row_enabled(dep_widget, enabled)
 
     @property
     def param_page(self) -> QWidget:

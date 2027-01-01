@@ -30,7 +30,9 @@ from sessionpreplib.models import VALID_GAIN_STAGING_MODES
 from .detail.playback import PlaybackController
 from .help_window import HelpWindowStore
 from .log import dbg
+from .daw.capabilities import coerce_gui_daw_config
 from .progress import ProgressCoordinator
+from .export_sum_controller import ExportUnalteredSumController
 from .settings import DEFAULT_SCALE_FACTOR, build_defaults, load_config, save_config
 from .state import WorkspaceState
 from .status_prompt import StatusBarPromptCoordinator
@@ -445,8 +447,10 @@ class SessionPrepWindow(QMainWindow):
             restore_focus=restore_focus,
         )
 
-    def progress_start(self, text: str, *, owner: Any = None) -> None:
-        self._progress.start(text, owner=owner)
+    def progress_start(
+        self, text: str, *, owner: Any = None, on_cancel: Callable[[], None] | None = None
+    ) -> None:
+        self._progress.start(text, owner=owner, on_cancel=on_cancel)
 
     def progress_message(self, text: str) -> None:
         self._progress.message(text)
@@ -509,6 +513,13 @@ class SessionPrepWindow(QMainWindow):
         self._progress = ProgressCoordinator(self._phase_tabs.currentIndex, parent=self)
 
         self._topology_ctrl = TopologyController(self._state, self, self._playback, parent=self)
+        self._export_sum_ctrl = ExportUnalteredSumController(
+            self._state,
+            self,
+            is_busy_fn=self._is_export_sum_busy,
+            get_daw_context_fn=self._export_sum_daw_context,
+            parent=self,
+        )
         self._wire_phase1()
 
         self._phase_tabs.addTab(self._topology_ctrl.page, "Phase 1: Track Layout")
@@ -548,12 +559,16 @@ class SessionPrepWindow(QMainWindow):
             lambda: self._save_session_as_action.setEnabled(self._save_session_action.isEnabled())
         )
         self._save_batch_action.triggered.connect(self._on_save_batch_requested)
+        self._export_sum_action.triggered.connect(self._export_sum_ctrl.open_dialog_and_export)
+        self._export_sum_ctrl.running_changed.connect(self._on_export_sum_running_changed)
         self._batch_mode_action.toggled.connect(self._on_batch_mode_action_toggled)
 
         self._playback.cursor_updated.connect(self._on_playback_cursor_updated)
         self._playback.playback_finished.connect(self._on_playback_finished)
         self._playback.error.connect(self._on_playback_error)
         self._state.config_changed.connect(self._update_tools_menu)
+        self._state.session_changed.connect(lambda _s: self._update_export_sum_action())
+        self._state.topology_changed.connect(self._update_export_sum_action)
 
         self._topology_ctrl.open_folder_requested.connect(self._on_open_folder_requested)
         self._topology_ctrl.reanalyze_requested.connect(self._on_reanalyze_topology_requested)
@@ -631,26 +646,26 @@ class SessionPrepWindow(QMainWindow):
 
     @Slot()
     def _on_open_folder_requested(self) -> None:
+        if self._is_session_load_blocked():
+            return
         self._ensure_phase2()
         assert self._persistence_ctrl is not None
-        if self._persistence_ctrl.is_loading_session():
-            return
         self._persistence_ctrl.open_directory_dialog()
 
     @Slot()
     def _on_load_session_requested(self) -> None:
+        if self._is_session_load_blocked():
+            return
         self._ensure_phase2()
         assert self._persistence_ctrl is not None
-        if self._persistence_ctrl.is_loading_session():
-            return
         self._persistence_ctrl.load_session_dialog(async_load=True)
 
     @Slot()
     def _on_load_batch_requested(self) -> None:
+        if self._is_session_load_blocked():
+            return
         self._ensure_phase2()
         assert self._batch_ctrl is not None
-        if self._persistence_ctrl is not None and self._persistence_ctrl.is_loading_session():
-            return
         self._batch_ctrl.load_queue()
 
     @Slot()
@@ -670,17 +685,57 @@ class SessionPrepWindow(QMainWindow):
         self._persistence_ctrl.save_session_as_dialog()
 
     def _is_session_load_blocked(self) -> bool:
+        if self._export_sum_ctrl.is_running():
+            return True
         if self._persistence_ctrl is not None and self._persistence_ctrl.is_loading_session():
             return True
         return self._daw_ctrl is not None and self._daw_ctrl.has_running_workers()
 
-    @Slot(bool)
-    def _on_session_load_busy_changed(self, busy: bool) -> None:
+    def _is_export_sum_busy(self) -> bool:
+        if self._export_sum_ctrl.is_running():
+            return True
+        if self._topology_ctrl.apply_worker is not None:
+            return True
+        if self._persistence_ctrl is not None and self._persistence_ctrl.is_loading_session():
+            return True
+        if self._analysis_ctrl is not None and (
+            self._analysis_ctrl.is_save_blocked()
+            or self._analysis_ctrl.is_analysis_running()
+            or self._analysis_ctrl.p1_worker is not None
+        ):
+            return True
+        if self._daw_ctrl is not None and self._daw_ctrl.has_running_workers():
+            return True
+        return self._batch_ctrl is not None and self._batch_ctrl.is_running
+
+    def _export_sum_daw_context(self) -> tuple[Any | None, dict[str, Any], Any | None]:
+        dp = self._state.active_daw_processor
+        flat = coerce_gui_daw_config(self._state.flat_config()) if dp is not None else {}
+        cached_sf = None
+        if dp is not None and self._state.session is not None:
+            cached_sf = (self._state.session.daw_state or {}).get(dp.id, {}).get("signal_flow")
+        return dp, flat, cached_sf
+
+    def _update_export_sum_action(self) -> None:
+        can_export = self._export_sum_ctrl.has_exportable_tracks() and not self._is_export_sum_busy()
+        self._export_sum_action.setEnabled(can_export)
+
+    def _sync_workspace_busy_actions(self, *, busy: bool) -> None:
         enabled = not busy
         self._open_action.setEnabled(enabled)
         self._load_session_action.setEnabled(enabled)
         self._load_batch_action.setEnabled(enabled)
         self._batch_mode_action.setEnabled(enabled)
+        if busy:
+            self._topology_ctrl.page.apply_action.setEnabled(False)
+            self._topology_ctrl.page.reset_action.setEnabled(False)
+        else:
+            has_topo = bool(self._state.topo_source_tracks)
+            has_entries = bool(getattr(self._state.topo_topology, "entries", ()))
+            self._topology_ctrl.page.apply_action.setEnabled(
+                has_entries and self._topology_ctrl.apply_worker is None
+            )
+            self._topology_ctrl.page.reset_action.setEnabled(has_topo)
         if self._phase2_page is not None:
             if busy:
                 self._phase2_page.analyze_action.setEnabled(False)
@@ -691,11 +746,25 @@ class SessionPrepWindow(QMainWindow):
                     self._analysis_ctrl.update_prepare_button()
         if self._daw_ctrl is not None:
             self._daw_ctrl.update_lifecycle_buttons()
+
+    @Slot(bool)
+    def _on_export_sum_running_changed(self, running: bool) -> None:
+        busy = running or (
+            self._persistence_ctrl is not None and self._persistence_ctrl.is_loading_session()
+        )
+        self._sync_workspace_busy_actions(busy=busy)
+        self._update_export_sum_action()
+
+    @Slot(bool)
+    def _on_session_load_busy_changed(self, busy: bool) -> None:
+        effective_busy = busy or self._export_sum_ctrl.is_running()
+        self._sync_workspace_busy_actions(busy=effective_busy)
         if busy:
             self._save_session_action.setEnabled(False)
         else:
             save_blocked = self._analysis_ctrl is not None and self._analysis_ctrl.is_save_blocked()
             self._save_session_action.setEnabled(bool(self._state.session and not save_blocked))
+        self._update_export_sum_action()
 
     @Slot()
     def _on_save_batch_requested(self) -> None:
@@ -705,18 +774,18 @@ class SessionPrepWindow(QMainWindow):
 
     @Slot(bool)
     def _on_batch_mode_action_toggled(self, checked: bool) -> None:
+        if self._is_session_load_blocked():
+            return
         self._ensure_phase2()
         assert self._batch_ctrl is not None
-        if self._persistence_ctrl is not None and self._persistence_ctrl.is_loading_session():
-            return
         self._batch_ctrl.on_batch_mode_toggled(checked)
 
     @Slot()
     def _on_reanalyze_topology_requested(self) -> None:
+        if self._is_session_load_blocked():
+            return
         self._ensure_phase2()
         assert self._persistence_ctrl is not None
-        if self._persistence_ctrl.is_loading_session():
-            return
         self._persistence_ctrl.reanalyze_topology()
 
     @Slot()
@@ -726,10 +795,10 @@ class SessionPrepWindow(QMainWindow):
 
     @Slot(str)
     def _on_layout_applied(self, _out_dir: str) -> None:
+        if self._is_session_load_blocked():
+            return
         self._ensure_phase2()
         assert self._analysis_ctrl is not None
-        if self._persistence_ctrl is not None and self._persistence_ctrl.is_loading_session():
-            return
         self._analysis_ctrl.analyze()
 
     @Slot(str)
@@ -1123,7 +1192,8 @@ class SessionPrepWindow(QMainWindow):
             on_capture_session_state=lambda: self._persistence_ctrl.capture_session_state() if self._persistence_ctrl else {},
             on_enqueue_batch_item=self._batch_ctrl.enqueue_item,
             on_is_prepare_running=lambda: (
-                (self._analysis_ctrl is not None and self._analysis_ctrl.is_prepare_running())
+                self._export_sum_ctrl.is_running()
+                or (self._analysis_ctrl is not None and self._analysis_ctrl.is_prepare_running())
                 or (self._persistence_ctrl is not None and self._persistence_ctrl.is_loading_session())
             ),
             on_daw_ceiling_changed=(
@@ -1318,6 +1388,14 @@ class SessionPrepWindow(QMainWindow):
 
         self._save_batch_action = QAction("Save Batch Queue...", self)
         file_menu.addAction(self._save_batch_action)
+
+        file_menu.addSeparator()
+
+        self._export_sum_action = QAction("Export &Unaltered Sum\u2026", self)
+        self._export_sum_action.setShortcut("Ctrl+Shift+E")
+        self._export_sum_action.setEnabled(False)
+        file_menu.addAction(self._export_sum_action)
+        file_menu.aboutToShow.connect(self._update_export_sum_action)
 
         file_menu.addSeparator()
 
@@ -1670,6 +1748,7 @@ class SessionPrepWindow(QMainWindow):
         if self._repair_preview is not None:
             self._repair_preview.close()
 
+        self._export_sum_ctrl.dispose()
         if self._analysis_ctrl is not None:
             self._analysis_ctrl.dispose()
         if self._persistence_ctrl is not None:

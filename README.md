@@ -127,6 +127,7 @@ Sort out messy client exports before analysis runs. Compare incoming and planned
 - **DAWproject export:** Audits your `.dawproject` template offline (or uses built-in **Blank DAWproject** mode), embeds audio, writes Slot 1 VST3 trims (or optional clip-gain lanes) and faders, and prunes empty folders for Fender Studio Pro, Cubase, Bitwig Studio, and other compatible hosts.
 - **Non-destructive Strip Silence:** Opt-in per group (for spot mics, vocals, and intermittent tracks) with a live waveform preview, sliders, and gap-skipping playback. Pro Tools, Cubase / Nuendo, Fender Studio Pro, Logic Pro, REAPER, Ardour, and DAWproject exports keep the full audio file intact with micro-faded subclips so clip edges can always be dragged back out.
 - **Signal Flow inspector & Batch Queue:** Inspect every staged bus as a table or auto-routed graph, override any bus fader, or queue multiple sessions (`.spbatch`) for unattended export.
+- **Unaltered Sum Reference WAV (`File → Export Unaltered Sum…`, `Ctrl+Shift+E`):** Export a pure, unaltered `float64`-summed stereo WAV (32-bit Float default, 64-bit Float, or 24-bit PCM; auto-matching your active DAW/template mono pan law) for polarity-inverted DAW null testing or delivered rough-balance referencing — on demand from any phase, or automatically alongside every Phase 3 / Batch Mode project via `Preferences › Global › General › Reference Sum Export`.
 
 ## How the Gain Staging Works
 

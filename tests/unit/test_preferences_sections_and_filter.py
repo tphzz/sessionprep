@@ -61,11 +61,12 @@ def test_preferences_pages_render_grouped_section_cards_without_dev_metadata(qap
         assert dlg._preset_help_btn.width() == dlg._preset_help_btn.height() == 26
         assert dlg._global_help_btn.focusPolicy() == Qt.FocusPolicy.TabFocus
 
-        # Global › General has its 3 semantic cards
+        # Global › General has its 4 semantic cards
         assert list(dlg._general_page.param_page._section_cards.keys()) == [
             "Folders & Output Paths",
             "Display & Scaling",
             "Waveform & Reports",
+            "Reference Sum Export",
         ]
     finally:
         dispose_window(dlg)

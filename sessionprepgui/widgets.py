@@ -34,6 +34,7 @@ No app-specific dependencies.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import contextlib
 import time as _time
 
@@ -46,6 +47,7 @@ from PySide6.QtWidgets import (
     QDoubleSpinBox,
     QFrame,
     QGridLayout,
+    QHBoxLayout,
     QLabel,
     QProgressBar,
     QPushButton,
@@ -85,10 +87,31 @@ class ProgressPanel(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(horizontal_inset, CONTENT_INSET, horizontal_inset, CONTENT_INSET)
         layout.setSpacing(3)
+        header_row = QHBoxLayout()
+        header_row.setContentsMargins(0, 0, 0, 0)
+        header_row.setSpacing(8)
         self._label = QLabel("")
         self._label.setStyleSheet(
             f"color: {COLORS['text']}; font-size: 9pt;")
-        layout.addWidget(self._label)
+        header_row.addWidget(self._label, 1)
+        self._cancel_cb: Callable[[], None] | None = None
+        self._cancel_btn = QPushButton("Cancel")
+        self._cancel_btn.setObjectName("progressPanelCancelButton")
+        self._cancel_btn.setFixedHeight(20)
+        self._cancel_btn.setStyleSheet(
+            "QPushButton {"
+            " background-color: #343434; border: 1px solid #555555; border-radius: 3px;"
+            f" color: {COLORS['text']}; font-size: 8.5pt; padding: 0px 10px;"
+            "}"
+            "QPushButton:hover { background-color: #3e3e3e; border-color: #6a6a6a; }"
+            "QPushButton:pressed { background-color: #2b2b2b; }"
+            "QPushButton:disabled { color: #888888; border-color: #444444; background-color: #2a2a2a; }"
+            'QPushButton[keyboardFocus="true"]:focus { border: 2px solid #4499ff; }'
+        )
+        self._cancel_btn.setVisible(False)
+        self._cancel_btn.clicked.connect(self._on_cancel_clicked)
+        header_row.addWidget(self._cancel_btn, 0)
+        layout.addLayout(header_row)
         self._bar = QProgressBar()
         self._bar.setTextVisible(False)
         self._bar.setFixedHeight(14)
@@ -98,12 +121,34 @@ class ProgressPanel(QWidget):
         self._hide_timer.setSingleShot(True)
         self._hide_timer.timeout.connect(self._auto_hide)
 
-    def start(self, text: str = "Preparing\u2026"):
+    def _on_cancel_clicked(self) -> None:
+        cb = self._cancel_cb
+        self._cancel_btn.setEnabled(False)
+        self._cancel_btn.setText("Cancelling\u2026")
+        if cb is not None:
+            cb()
+
+    def start(
+        self,
+        text: str = "Preparing\u2026",
+        *,
+        on_cancel: Callable[[], None] | None = None,
+        cancelling: bool = False,
+    ):
         """Reset bar to 0 and show the panel with *text*."""
         self._hide_timer.stop()
+        self._cancel_cb = on_cancel
+        self._cancel_btn.setText("Cancelling\u2026" if cancelling else "Cancel")
+        self._cancel_btn.setEnabled(not cancelling)
+        self._cancel_btn.setVisible(on_cancel is not None)
         self._bar.setValue(0)
         self._label.setText(text)
         self.setVisible(True)
+
+    def clear_cancel(self) -> None:
+        """Clear any pending cancel callback and hide the cancel button."""
+        self._cancel_cb = None
+        self._cancel_btn.setVisible(False)
 
     def set_message(self, text: str):
         """Update the status label text."""
@@ -116,6 +161,8 @@ class ProgressPanel(QWidget):
 
     def finish(self, text: str, auto_hide: bool = True):
         """Mark operation as complete: fill the bar, show *text*, auto-hide."""
+        self._cancel_cb = None
+        self._cancel_btn.setVisible(False)
         self._label.setText(text)
         self._bar.setValue(self._bar.maximum())
         if auto_hide:
@@ -123,11 +170,15 @@ class ProgressPanel(QWidget):
 
     def fail(self, text: str, auto_hide: bool = True):
         """Show failure message and optionally auto-hide."""
+        self._cancel_cb = None
+        self._cancel_btn.setVisible(False)
         self._label.setText(f"Failed: {text}")
         if auto_hide:
             self._hide_timer.start(self.AUTO_HIDE_MS)
 
     def _auto_hide(self):
+        self._cancel_cb = None
+        self._cancel_btn.setVisible(False)
         self.setVisible(False)
 
 
